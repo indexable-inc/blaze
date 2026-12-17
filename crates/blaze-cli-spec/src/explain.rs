@@ -663,12 +663,9 @@ fn explain_command_in<'a>(
         tok.text.as_str()
     };
 
-    let mut details = Vec::new();
-
+    let spec = spec.filter(|sp| !sp.is_empty());
     if let Some(bs) = builtin_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-            push_spec_count_detail(&mut details, sp);
-        }
+        let details = spec_count_details(spec)?;
         return Some(TokenExplanation {
             alloc,
             badge: "BUILTIN",
@@ -680,9 +677,7 @@ fn explain_command_in<'a>(
     }
 
     if let Some(ms) = man_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-            push_spec_count_detail(&mut details, sp);
-        }
+        let details = spec_count_details(spec)?;
         let mut note = String::from_str("man ");
         note.push_str(cmd);
         return Some(TokenExplanation {
@@ -696,10 +691,8 @@ fn explain_command_in<'a>(
     }
 
     if let Some(curated) = curated_command_summary(cmd) {
-        if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-            push_spec_count_detail(&mut details, sp);
-        }
-        let source_note = match spec.filter(|sp| !sp.is_empty()) {
+        let details = spec_count_details(spec)?;
+        let source_note = match spec {
             Some(sp) => spec_source_note(sp, tok),
             None => String::from_str("curated spec"),
         };
@@ -713,53 +706,43 @@ fn explain_command_in<'a>(
         });
     }
 
-    if let Some(sp) = spec.filter(|sp| !sp.is_empty()) {
-        let mut summary = FixedString::<96>::new();
-        match (sp.flags.len(), sp.subcommands.len()) {
-            (f, 0) => {
-                write!(summary, "Command with {f} flags").expect("at most two usize counts and fixed text");
-            }
-            (0, s) => {
-                write!(summary, "Command with {s} subcommands").expect("at most two usize counts and fixed text");
-            }
-            (f, s) => {
-                write!(summary, "Command with {f} flags and {s} subcommands").expect("at most two usize counts and fixed text");
-            }
-        }
-        return Some(TokenExplanation {
-            alloc,
-            badge: "COMMAND",
-            title: String::from_str(cmd),
-            summary: String::from_str(summary.as_str()),
-            details,
-            source_note: spec_source_note(sp, tok),
-        });
+    let sp = spec?;
+    let mut summary = FixedString::<96>::new();
+    let result = match (sp.flags.len(), sp.subcommands.len()) {
+        (f, 0) => write!(summary, "Command with {f} flags"),
+        (0, s) => write!(summary, "Command with {s} subcommands"),
+        (f, s) => write!(summary, "Command with {f} flags and {s} subcommands"),
+    };
+    if result.is_err() {
+        return None;
     }
-
-    details.drop_with_alloc_elems(alloc);
-    None
+    Some(TokenExplanation {
+        alloc,
+        badge: "COMMAND",
+        title: String::from_str(cmd),
+        summary: String::from_str(summary.as_str()),
+        details: Vec::new(),
+        source_note: spec_source_note(sp, tok),
+    })
 }
 
-fn push_spec_count_detail<'a>(
-    details: &mut Vec<ExplainLine>,
-    sp: &CliSpec<'_>,
-) using alloc: Alloc<'a> {
+fn spec_count_details(spec: Option<&CliSpec<'_>>) -> Option<Vec<ExplainLine>> using alloc: Alloc<'_> {
+    let Some(sp) = spec else { return Some(Vec::new()) };
     let mut text = FixedString::<96>::new();
-    match (sp.flags.len(), sp.subcommands.len()) {
-        (f, 0) => {
-            write!(text, "{f} flags available").expect("at most two usize counts and fixed text");
-        }
-        (0, s) => {
-            write!(text, "{s} subcommands available").expect("at most two usize counts and fixed text");
-        }
-        (f, s) => {
-            write!(text, "{f} flags, {s} subcommands available").expect("at most two usize counts and fixed text");
-        }
+    let result = match (sp.flags.len(), sp.subcommands.len()) {
+        (f, 0) => write!(text, "{f} flags available"),
+        (0, s) => write!(text, "{s} subcommands available"),
+        (f, s) => write!(text, "{f} flags, {s} subcommands available"),
+    };
+    if result.is_err() {
+        return None;
     }
+    let mut details = Vec::new();
     details.push(ExplainLine {
         tag: String::from_str("spec"),
         text: String::from_str(text.as_str()),
     });
+    Some(details)
 }
 
 fn explain_subcommand_in<'a>(
@@ -917,8 +900,10 @@ fn explain_flag_in<'a>(
         aliases.free();
         if matched_count > 0 {
             let mut summary = FixedString::<96>::new();
-            write!(summary, "Combined short flags ({total_count} options)")
-                .expect("one usize count and fixed text");
+            if write!(summary, "Combined short flags ({total_count} options)").is_err() {
+                details.drop_with_alloc_elems(alloc);
+                return None;
+            }
             return Some(TokenExplanation {
                 alloc,
                 badge: "FLAG",
@@ -1068,7 +1053,7 @@ fn explain_flag_value_in<'a>(
 
     let source_note = match (spec, matched) {
         (Some(sp), Some(_)) => spec_source_note(sp, tok),
-        (None, _) | (Some(_), None) => String::from_str("command syntax"),
+        (None, None) | (None, Some(_)) | (Some(_), None) => String::from_str("command syntax"),
     };
 
     Some(TokenExplanation {

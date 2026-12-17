@@ -50,9 +50,10 @@ pub(crate) fn thread() -> System {
         Err(errno) => System { minor_faults: Reading::Unavailable(Why::NotPerThread), major_faults: Reading::Unavailable(Why::NotPerThread), ..System::none(Why::Refused(errno.name())) },
         Ok(counts) => {
             let ran = counts.user_mach != 0 || counts.system_mach != 0;
-            let (instructions, cycles) = match (counts.instructions, counts.cycles, ran) {
-                (0, 0, true) => (Reading::Unavailable(Why::ZeroOnThisHardware), Reading::Unavailable(Why::ZeroOnThisHardware)),
-                (instructions, cycles, _) => (Reading::Got(instructions), Reading::Got(cycles)),
+            let (instructions, cycles) = if ran && counts.instructions == 0 && counts.cycles == 0 {
+                (Reading::Unavailable(Why::ZeroOnThisHardware), Reading::Unavailable(Why::ZeroOnThisHardware))
+            } else {
+                (Reading::Got(counts.instructions), Reading::Got(counts.cycles))
             };
             System {
                 instructions,

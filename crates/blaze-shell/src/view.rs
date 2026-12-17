@@ -557,15 +557,12 @@ pub fn extract_visual_lines(runs: &[TextRun], m: CellMetrics, min_y: f32, max_y:
         return Vec::new();
     }
     eligible.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(core::cmp::Ordering::Equal)
-            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal))
+        a.y.total_cmp(&b.y)
+            .then_with(|| a.x.total_cmp(&b.x))
     });
     let mut grouped: Vec<(f32, Vec<&TextRun>)> = Vec::new();
     for run in eligible {
-        if let Some((ly, row)) = grouped.last_mut()
-            && (run.y - *ly).abs() <= m.ch * 0.45
-        {
+        if let Some((_, row)) = grouped.last_mut().filter(|line| (run.y - line.0).abs() <= m.ch * 0.45) {
             row.push(run);
         } else {
             grouped.push((run.y, vec![run]));
@@ -573,13 +570,11 @@ pub fn extract_visual_lines(runs: &[TextRun], m: CellMetrics, min_y: f32, max_y:
     }
     let mut out = Vec::with_capacity(grouped.len());
     for (ly, mut row) in grouped {
-        row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut chars: Vec<(f32, char)> = Vec::new();
         let mut prev_end_x: Option<f32> = None;
         for run in row {
-            if let Some(pe) = prev_end_x
-                && run.x - pe >= m.cw * 0.65
-            {
+            if let Some(pe) = prev_end_x.filter(|&pe| run.x - pe >= m.cw * 0.65) {
                 chars.push((pe, ' '));
             }
             for (ci, ch) in run.text.chars().enumerate() {
@@ -662,24 +657,21 @@ pub fn compute_text_selection(
         return (Vec::new(), String::new());
     }
     eligible.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
-            .unwrap_or(core::cmp::Ordering::Equal)
-            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal))
+        a.y.total_cmp(&b.y)
+            .then_with(|| a.x.total_cmp(&b.x))
     });
 
     // Group runs into visual lines by vertical proximity.
     let mut lines: Vec<(f32, Vec<&TextRun>)> = Vec::new();
     for run in eligible {
-        if let Some((ly, row)) = lines.last_mut()
-            && (run.y - *ly).abs() <= m.ch * 0.45
-        {
+        if let Some((_, row)) = lines.last_mut().filter(|line| (run.y - line.0).abs() <= m.ch * 0.45) {
             row.push(run);
         } else {
             lines.push((run.y, vec![run]));
         }
     }
     for (_, row) in &mut lines {
-        row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
     }
 
     // Normalize anchor/head into top-to-bottom, left-to-right order.
@@ -745,9 +737,7 @@ pub fn compute_text_selection(
             }
             let sx0 = run_x0 + c0 as f32 * m.cw;
             let sx1 = run_x0 + c1 as f32 * m.cw;
-            if let Some(pe) = prev_end_x
-                && sx0 - pe >= m.cw * 0.65
-            {
+            if prev_end_x.is_some_and(|pe| sx0 - pe >= m.cw * 0.65) {
                 line_txt.push(' ');
             }
             for ch in run.text.chars().skip(c0).take(c1 - c0) {
@@ -758,9 +748,7 @@ pub fn compute_text_selection(
             rect_x1 = rect_x1.max(sx1);
         }
 
-        if let Some(rx0) = rect_x0
-            && rect_x1 > rx0
-        {
+        if let Some(rx0) = rect_x0.filter(|&rx0| rect_x1 > rx0) {
             rects.push([rx0, *ly, rect_x1, *ly + m.ch]);
             out_lines.push(line_txt);
         }
@@ -788,7 +776,7 @@ pub fn select_at_point(
     if row.is_empty() {
         return None;
     }
-    row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(core::cmp::Ordering::Equal));
+    row.sort_by(|a, b| a.x.total_cmp(&b.x));
     let ly = row[0].y + m.ch * 0.5;
     if whole_line {
         let min_x = row.first()?.x;
@@ -1065,7 +1053,6 @@ impl Scene {
     styled_text!(overlay_text_with_face, overlay_ui_text, Ui);
     styled_text!(overlay_text_with_face, overlay_ui_small, UiSmall);
 
-    #[allow(clippy::too_many_arguments)]
     pub fn over_round_rect(
         &mut self,
         x0: f32,
@@ -1103,7 +1090,6 @@ impl Scene {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn svg_icon_alpha(
         &mut self,
         x: f32,
@@ -1118,7 +1104,6 @@ impl Scene {
 
     /// Draw a full-color Retina emoji or custom Unicode symbol (e.g. `"🦑"`, `"👋🌎"`), returning
     /// its logical horizontal width in pixels.
-    #[allow(clippy::too_many_arguments)]
     pub fn emoji_symbol(
         &mut self,
         x: f32,
@@ -1141,7 +1126,6 @@ impl Scene {
         w
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn custom_symbol(
         &mut self,
         x: f32,
@@ -1156,7 +1140,6 @@ impl Scene {
         self.custom_symbols.push(CustomSymbolQuad { x, y, w, h, name, tint, alpha, clip_id });
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn heading_text(
         &mut self,
         x: f32,
@@ -1169,7 +1152,6 @@ impl Scene {
     }
 
     /// Fixed-size native macOS titlebar & pane-header SF Pro text (immune to `Cmd+`/`Cmd-` zoom).
-    #[allow(clippy::too_many_arguments)]
     pub fn chrome_text(
         &mut self,
         x: f32,
@@ -1429,7 +1411,9 @@ pub fn format_value_cell_at(val: &Value<'_>, now_ns: Option<i64>) -> String {
             }
             out
         }
-        _ => {
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
+        | Value::Size(_) | Value::Duration(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+        | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
             let mut out = String::new();
             let _ = val.format_cell(&mut out);
             out

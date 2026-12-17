@@ -143,7 +143,8 @@ pub(crate) fn compact<'a, T: DropWith<Alloc<'a>>>(
         }
     }
     while items.len() > end {
-        items.pop().expect("nonempty discarded suffix").drop_with(alloc);
+        let Some(discarded) = items.pop() else { break };
+        discarded.drop_with(alloc);
     }
 }
 
@@ -219,8 +220,8 @@ fn parse_flag_line(
 fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
-    let mut angle_depth = 0u32;
-    let mut bracket_depth = 0u32;
+    let mut angle_depth = 0usize;
+    let mut bracket_depth = 0usize;
     while i < bytes.len() {
         match bytes[i] {
             b'<' => angle_depth += 1,
@@ -261,7 +262,7 @@ fn parse_flag_spec_chunk(
     let mut raw_tokens: Vec<&str> = Vec::new();
     let bytes = spec_part.as_bytes();
     let mut start = None;
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'<' | b'[' => {

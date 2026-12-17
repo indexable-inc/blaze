@@ -946,7 +946,7 @@ fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(),
         sorted.push(name.as_str());
     }
     sorted.as_mut_slice().sort_unstable();
-    if sorted.as_slice().windows(2).any(|pair| pair[0] == pair[1]) {
+    if sorted.iter().zip(sorted.iter().skip(1)).any(|(left, right)| left == right) {
         return Err("package names must be distinct");
     }
     Ok(())

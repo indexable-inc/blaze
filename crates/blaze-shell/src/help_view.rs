@@ -15,7 +15,6 @@ use crate::view::{CellMetrics, HitAction, HitRect, HoverKind, Scene, TextFace, t
 
 /// Render a syntax-highlighted CLI usage line with clickable flags (`--foo`, `-C`), amber
 /// placeholders (`<path>`), and muted brackets (`[`, `]`, `|`). Returns vertical height consumed.
-#[allow(clippy::too_many_arguments)]
 fn layout_usage_line(
     scene: &mut Scene,
     line: &str,
@@ -46,27 +45,26 @@ fn layout_usage_line(
 
         let mut rest = tok;
         while !rest.is_empty() {
-            if let Some(ch) = rest.chars().next()
-                && matches!(ch, '[' | ']' | '|' | '(' | ')')
-            {
+            if let Some(ch) = rest.chars().next().filter(|&ch| matches!(ch, '[' | ']' | '|' | '(' | ')')) {
                 let s = &rest[..ch.len_utf8()];
                 scene.text(cx, cy, s, theme::INK_4, false, false, clip_id);
                 cx += m.cw;
                 rest = &rest[ch.len_utf8()..];
                 continue;
             }
-            if rest.starts_with('<')
-                && let Some(end) = rest.find('>')
-            {
-                let seg = &rest[..=end];
-                scene.text(cx, cy, seg, arg_col, false, false, clip_id);
-                cx += seg.chars().count() as f32 * m.cw;
-                rest = &rest[end + 1..];
-                continue;
+            if rest.starts_with('<') {
+                if let Some(end) = rest.find('>') {
+                    let seg = &rest[..=end];
+                    scene.text(cx, cy, seg, arg_col, false, false, clip_id);
+                    cx += seg.chars().count() as f32 * m.cw;
+                    rest = &rest[end + 1..];
+                    continue;
+                }
             }
             let seg_end = rest
                 .find(|c: char| matches!(c, '[' | ']' | '|' | '(' | ')' | '<'))
-                .unwrap_or(rest.len());
+                .unwrap_or(rest.len())
+                .max(1); // A lone '<' is literal text. Always consume it.
             let seg = &rest[..seg_end];
             let seg_w = seg.chars().count() as f32 * m.cw;
             if ti == 0 && seg == root_cmd.split_whitespace().next().unwrap_or("") {
@@ -99,7 +97,6 @@ fn layout_usage_line(
 /// Render a structured [`HelpDoc`] as a native GPU manual card with Usage, runnable Examples,
 /// grouped subcommands/flags aligned on a single vertical spine, inline Markdown chips, and
 /// clickable footer links.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_help_doc(
     scene: &mut Scene,
     doc: &HelpDoc<'_>,
@@ -270,8 +267,8 @@ pub fn layout_help_doc(
             let spans = highlight(&cmd_shown, Alloc::global());
             let mut prev_b = 0usize;
             for sp in spans.iter() {
-                let s = (sp.span.start as usize).min(cmd_shown.len());
-                let e = (sp.span.end as usize).min(cmd_shown.len());
+                let s = cmd_shown.floor_char_boundary(sp.span.start as usize);
+                let e = cmd_shown.floor_char_boundary(sp.span.end as usize);
                 if s > prev_b {
                     let gap = &cmd_shown[prev_b..s];
                     scene.text(sx, ty, gap, theme::INK_2, false, false, clip_id);

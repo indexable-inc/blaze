@@ -113,9 +113,9 @@ fn symbol_display_width(sym: &str, h: f32) -> f32 {
     if let Some(reg) = crate::term_server::lookup_global_symbol(key) {
         return (reg.width_cells.max(1) as f32 * h).max(h);
     }
-    if sym.chars().count() == 1
-        && let Some(ch) = sym.chars().next()
-        && let Some(reg) = crate::term_server::lookup_global_codepoint(ch as u32)
+    if let Some(reg) = sym.chars().next()
+        .filter(|ch| ch.len_utf8() == sym.len())
+        .and_then(|ch| crate::term_server::lookup_global_codepoint(ch as u32))
     {
         return (reg.width_cells.max(1) as f32 * h).max(h);
     }
@@ -124,7 +124,6 @@ fn symbol_display_width(sym: &str, h: f32) -> f32 {
 
 /// Draw either a registered Blaze Terminal API custom symbol (SVG, in-memory font glyph, PNG, or
 /// composite text) OR a Unicode/emoji badge, returning its logical horizontal width.
-#[allow(clippy::too_many_arguments)]
 fn draw_symbol_or_emoji(
     scene: &mut Scene,
     x: f32,
@@ -142,9 +141,9 @@ fn draw_symbol_or_emoji(
         scene.custom_symbol(x, y, w, h, reg.name, eff_tint, alpha, clip_id);
         return w;
     }
-    if sym.chars().count() == 1
-        && let Some(ch) = sym.chars().next()
-        && let Some(reg) = crate::term_server::lookup_global_codepoint(ch as u32)
+    if let Some(reg) = sym.chars().next()
+        .filter(|ch| ch.len_utf8() == sym.len())
+        .and_then(|ch| crate::term_server::lookup_global_codepoint(ch as u32))
     {
         let w = (reg.width_cells.max(1) as f32 * h).max(h);
         let eff_tint = if reg.monochrome { tint } else { None };
@@ -300,9 +299,7 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
                     let li = nav.line.min(vlines.len().saturating_sub(1));
                     let mut sel_x0 = cx0;
                     let mut sel_x1 = cx1;
-                    if let Some(row) = vlines.get(li)
-                        && !row.chars.is_empty()
-                    {
+                    if let Some(row) = vlines.get(li).filter(|row| !row.chars.is_empty()) {
                         let ci = nav.col.min(row.chars.len() - 1);
                         let is_word = |ch: char| !ch.is_whitespace();
                         if is_word(row.chars[ci].1) {
@@ -413,21 +410,21 @@ fn build_scene_inner(input: &LayoutInput<'_>, draw_top_bar: bool) -> Scene {
         );
     } else if let Some(pop) = input.active_popover {
         layout_active_popover(&mut scene, pop, vw, vh, m, input.mouse_pos, input.now_ns);
-    } else if !input.pty_focused
-        && let Some(hint) = input.editor.live_inline_hint()
-    {
-        layout_live_hint_strip(
-            &mut scene,
-            &hint,
-            input.editor,
-            col_x0,
-            prompt_y0,
-            prompt_y1,
-            vh,
-            col_x1,
-            m,
-            input.mouse_pos,
-        );
+    } else if !input.pty_focused {
+        if let Some(hint) = input.editor.live_inline_hint() {
+            layout_live_hint_strip(
+                &mut scene,
+                &hint,
+                input.editor,
+                col_x0,
+                prompt_y0,
+                prompt_y1,
+                vh,
+                col_x1,
+                m,
+                input.mouse_pos,
+            );
+        }
     }
     if let Some(drag) = input.drag {
         layout_drag_overlay(&mut scene, drag, m);
@@ -615,7 +612,6 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
     let mut visited = vec![false; branches.len()];
     let mut out = Vec::with_capacity(branches.len());
 
-    #[allow(clippy::too_many_arguments)]
     fn dfs(
         store: &BlockStore,
         branches: &[crate::blocks::Branch],
@@ -938,7 +934,7 @@ impl Chrome {
         let c = self.content(vw, vh);
         match self.sidebar_rect(vh) {
             Some(r) if self.floating() => HitRect::new((r.x1 + PEEK_INSET).max(c.x0).min(c.x1), c.y0, c.x1, c.y1),
-            _ => c,
+            Some(_) | None => c,
         }
     }
 
@@ -977,7 +973,6 @@ pub struct SidebarStatus {
 /// over the window's blurred backdrop, holding the traffic lights, the sidebar toggle and
 /// `+` in its header, every workspace with its CoW fork tree, and split and zoom controls
 /// in its footer. The window has no toolbar; this is all of its chrome.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_workspace_sidebar(
     scene: &mut Scene,
     tabs: &[TabBarItem<'_>],
@@ -1328,7 +1323,6 @@ pub fn draw_split_dividers(scene: &mut Scene, handles: &[SplitHandle], dragging:
 /// Draw the plain Starship-like prompt capsule with 1px hairline dividers: directory, git
 /// branch and text status counts. No icons by default; the host shows only when configured or
 /// remote, and toolchain icons and live processes only when `[prompt]` turns them on.
-#[allow(clippy::too_many_arguments)]
 fn layout_starship_line(
     scene: &mut Scene,
     prompt: &PromptInfo,
@@ -1458,9 +1452,7 @@ fn layout_starship_line(
     if !raw_dir_lbl.is_empty() {
         let max_dir = ((max_w * 0.58) / m.cw).floor().max(16.0) as usize;
         let dir_lbl = truncate_chars(raw_dir_lbl, max_dir);
-        if let Some(slash) = dir_lbl.rfind('/')
-            && slash + 1 < dir_lbl.len()
-        {
+        if let Some(slash) = dir_lbl.rfind('/').filter(|&s| s + 1 < dir_lbl.len()) {
             let parent = &dir_lbl[..=slash];
             let leaf = &dir_lbl[slash + 1..];
             scene.text(cx, ty, parent, meta_col, false, false, clip_id);
@@ -1472,9 +1464,7 @@ fn layout_starship_line(
             cx += dir_lbl.chars().count() as f32 * m.cw;
         }
     }
-    if let Some(badge) = prompt.project_badge.as_deref()
-        && !badge.is_empty()
-    {
+    if let Some(badge) = prompt.project_badge.as_deref().filter(|s| !s.is_empty()) {
         cx += 6.0;
         let bw = m.measure(badge, TextFace::MonoSmall) + 10.0;
         let bh = m.ch - 2.0;
@@ -1525,10 +1515,7 @@ fn layout_starship_line(
             }
             // Compact inline divergence indicator + mini visual bar vs `main` / `origin/main`
             // right on the branch segment (hovering opens the full visual commit graph popover!).
-            if is_live
-                && let Some(rel) = &st.branch_relation
-                && (rel.ahead > 0 || rel.behind > 0)
-            {
+            if let (true, Some(rel)) = (is_live, st.branch_relation.as_ref().filter(|r| r.ahead > 0 || r.behind > 0)) {
                 cx += 7.0;
                 let a_col = theme::rgb(0x57, 0xc7, 0x85);
                 let b_col = if rel.behind >= 10 {
@@ -1555,7 +1542,7 @@ fn layout_starship_line(
                 let bar_h = 3.5f32;
                 let bar_y0 = ty + (m.ch - bar_h) * 0.5;
                 scene.fill_rect([cx, bar_y0, cx + bar_w, bar_y0 + bar_h], 1.75, theme::BG_TRACK, clip_id);
-                let total_d = (rel.ahead + rel.behind) as f32;
+                let total_d = rel.ahead as f32 + rel.behind as f32;
                 let fill_scale = ((total_d + 1.0).ln() / 20.0f32.ln()).clamp(0.28, 1.0);
                 let fill_w = (bar_w * fill_scale).max(4.0);
                 if rel.ahead > 0 && rel.behind > 0 {
@@ -1841,7 +1828,6 @@ fn layout_starship_line(
     cap_h
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_block(
     scene: &mut Scene,
     block: &Block,
@@ -1882,34 +1868,35 @@ fn layout_block(
     rx = fx0 - 12.0;
 
     // Quiet icon-only table/grid view toggle on file-entry tables (`ls`, `ls -l`, `ls | sort-by ...`).
-    if let BlockBody::Value(Value::Table(t)) = &block.body
-        && is_file_table(t)
-    {
-        let in_grid = block.is_grid_view(t.default_grid);
-        let toggle_icon = if in_grid { Icon::Table } else { Icon::Grid };
-        let mx0 = rx - act_s;
-        let toggle_hit = HitRect::new(mx0 - 4.0, cur_y - 2.0, rx + 4.0, cur_y + m.ch + 2.0);
-        draw_icon(scene, toggle_icon, mx0, act_iy, act_s, theme::INK_4, clip_id);
-        scene.push_hit_clipped(toggle_hit, clip_id, HitAction::ToggleTableView(block.id));
-        scene.push_hover_clipped(
-            toggle_hit,
-            clip_id,
-            HoverKind::Tooltip {
-                title: if in_grid {
-                    "Switch to detailed table".to_owned()
-                } else {
-                    "Switch to compact grid".to_owned()
+    if let BlockBody::Value(Value::Table(t)) = &block.body {
+        if is_file_table(t) {
+            let in_grid = block.is_grid_view(t.default_grid);
+            let toggle_icon = if in_grid { Icon::Table } else { Icon::Grid };
+            let mx0 = rx - act_s;
+            let toggle_hit = HitRect::new(mx0 - 4.0, cur_y - 2.0, rx + 4.0, cur_y + m.ch + 2.0);
+            draw_icon(scene, toggle_icon, mx0, act_iy, act_s, theme::INK_4, clip_id);
+            scene.push_hit_clipped(toggle_hit, clip_id, HitAction::ToggleTableView(block.id));
+            scene.push_hover_clipped(
+                toggle_hit,
+                clip_id,
+                HoverKind::Tooltip {
+                    title: if in_grid {
+                        "Switch to detailed table".to_owned()
+                    } else {
+                        "Switch to compact grid".to_owned()
+                    },
+                    subtitle: None,
                 },
-                subtitle: None,
-            },
-        );
-        rx = mx0 - 12.0;
+            );
+            rx = mx0 - 12.0;
+        }
     }
 
     let running_pid: Option<u32> = match &block.body {
         BlockBody::Running { run, .. } => run.pid(),
         BlockBody::Terminal { pid, running: true, .. } => *pid,
-        _ => None,
+        BlockBody::Terminal { running: false, .. } | BlockBody::Value(_) | BlockBody::StreamAndValue { .. }
+        | BlockBody::Error { .. } | BlockBody::RustCell { .. } | BlockBody::SysMon(_) => None,
     };
     if matches!(&block.body, BlockBody::Running { .. } | BlockBody::Terminal { running: true, .. }) {
         if matches!(&block.body, BlockBody::Terminal { running: true, .. }) {
@@ -2033,8 +2020,10 @@ fn layout_block(
     let prompt_col = match &block.body {
         BlockBody::Error { .. } | BlockBody::Value(Value::Error(_)) => theme::DANGER,
         BlockBody::RustCell { .. } => theme::FIRE,
-        _ if block.exit_code != 0 => theme::DANGER,
-        _ => theme::INK_3,
+        BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::Terminal { .. }
+        | BlockBody::Running { .. } | BlockBody::SysMon(_) => {
+            if block.exit_code != 0 { theme::DANGER } else { theme::INK_3 }
+        }
     };
     scene.text(x0, cur_y, "❯", prompt_col, true, false, clip_id);
 
@@ -2166,7 +2155,6 @@ fn layout_block(
     (cur_y - y0).max(m.ch)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_highlighted_source(
     scene: &mut Scene,
     source: &str,
@@ -2189,8 +2177,8 @@ fn layout_highlighted_source(
 
     let mut byte_colors: Vec<[f32; 4]> = vec![theme::INK_1; source.len()];
     for sp in spans {
-        let s = (sp.span.start as usize).min(source.len());
-        let e = (sp.span.end as usize).min(source.len());
+        let s = source.floor_char_boundary(sp.span.start as usize);
+        let e = source.floor_char_boundary(sp.span.end as usize).max(s);
         let col = if sp.kind == blaze_sh::lex::HighlightKind::Command && s < e {
             let tok = &source[s..e];
             match crate::editor::classify_command_token(tok, abbrevs) {
@@ -2332,7 +2320,6 @@ fn layout_highlighted_source(
     (cur_y - y0 - 4.0).max(m.ch)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_value(
     scene: &mut Scene,
     block: &Block,
@@ -2384,7 +2371,9 @@ fn layout_value(
         Value::Output(out) => {
             layout_command_output(scene, block.id.0, &block.source, out, x0, y0, width, m, clip_id)
         }
-        scalar => layout_scalar(scene, scalar, x0, y0, width, m, clip_id, now_ns),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
+        | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
+        | Value::Closure(_) | Value::CellPath(_) => layout_scalar(scene, val, x0, y0, width, m, clip_id, now_ns),
     }
 }
 
@@ -2406,10 +2395,10 @@ fn with_cached_open_preview<R>(
     CACHE.with(|cell| {
         let key = (block_id, fname.to_owned(), bytes.len());
         let mut map = cell.borrow_mut();
-        if !map.contains_key(&key) {
-            if map.len() >= 32 {
-                map.clear();
-            }
+        if map.len() >= 32 && !map.contains_key(&key) {
+            map.clear();
+        }
+        let doc = map.entry(key).or_insert_with(|| {
             let open_limits = blaze_preview::PreviewLimits {
                 max_rows: 64,
                 max_cols: 8,
@@ -2420,9 +2409,8 @@ fn with_cached_open_preview<R>(
             let doc = with alloc = alloc {
                 blaze_preview::build_preview(fname, bytes, bytes.len() as u64, open_limits)
             };
-            map.insert(key.clone(), Scoped::new(doc, alloc));
-        }
-        let doc = map.get(&key).expect("just inserted");
+            Scoped::new(doc, alloc)
+        });
         f(doc)
     })
 }
@@ -2491,10 +2479,10 @@ fn full_path_for_entry(block_cwd: &str, block_source: &str, entry_name: &str) ->
     if rel.starts_with('/') {
         return rel;
     }
-    if let Some(rest) = rel.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return format!("{}/{rest}", home.trim_end_matches('/'));
+    if let Some(rest) = rel.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return format!("{}/{rest}", home.trim_end_matches('/'));
+        }
     }
     if block_cwd.is_empty() {
         rel
@@ -2508,10 +2496,10 @@ fn resolve_ls_target_dir(block_cwd: &str, block_source: &str) -> std::path::Path
         if prefix.starts_with('/') {
             return std::path::PathBuf::from(prefix);
         }
-        if let Some(rest) = prefix.strip_prefix("~/")
-            && let Ok(home) = std::env::var("HOME")
-        {
-            return std::path::PathBuf::from(home).join(rest);
+        if let Some(rest) = prefix.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                return std::path::PathBuf::from(home).join(rest);
+            }
         }
         return std::path::PathBuf::from(block_cwd).join(prefix);
     }
@@ -2603,7 +2591,6 @@ fn git_status_style(st: GitFileStatus, is_dir: bool) -> (f32, [f32; 4], Option<(
 
 /// Compact `eza --grid`-style multi-column file & directory view using authentic macOS blue
 /// folders and IntelliJ New UI dark SVG icons — dense, instant scan, zero wasted height.
-#[allow(clippy::too_many_arguments)]
 fn layout_file_grid(
     scene: &mut Scene,
     block: &Block,
@@ -2854,7 +2841,10 @@ fn effective_col_display(table: &Table<'_>, c: usize, visible_rows: usize) -> Co
                 Value::Date(_) => return ColDisplay::HumanTime,
                 Value::Duration(_) => return ColDisplay::Duration,
                 Value::Bool(_) => return ColDisplay::Status,
-                _ => break,
+                Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
+                | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_)
+                | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+                | Value::Error(_) => break,
             }
         }
     }
@@ -2863,7 +2853,6 @@ fn effective_col_display(table: &Table<'_>, c: usize, visible_rows: usize) -> Co
 
 /// Typed editorial dataframe renderer: custom icons per column type, inline folder/rust chips,
 /// proportional micro-bars for byte sizes, human relative time for timestamps, and status dots.
-#[allow(clippy::too_many_arguments)]
 fn layout_table(
     scene: &mut Scene,
     block: &Block,
@@ -2912,9 +2901,7 @@ fn layout_table(
     let time_col_idx = col_displays.iter().position(|&d| d == ColDisplay::HumanTime);
     let mut all_row_dust: Vec<Option<blaze_dust::DustProgress>> = vec![None; total_rows];
     let mut dust_max_bytes: u64 = 0;
-    if (size_col_idx.is_some() || time_col_idx.is_some())
-        && let Some(fc) = file_entry_col
-    {
+    if let Some(fc) = file_entry_col.filter(|_| size_col_idx.is_some() || time_col_idx.is_some()) {
         // Always scan up to 512 rows when sorting by size or modified so folder order is exact!
         let dust_scan_rows = if block
             .table_sort
@@ -2952,48 +2939,45 @@ fn layout_table(
 
     // Non-mutating row permutation when the user clicks a column header to sort!
     let mut row_order: Vec<usize> = (0..total_rows).collect();
-    if depth <= 1
-        && let Some((sort_col, desc)) = block.table_sort
-        && sort_col < ncols
-    {
+    if let (true, Some((sort_col, desc))) = (depth <= 1, block.table_sort.filter(|&(col, _)| col < ncols)) {
         let sort_is_file_size = col_displays.get(sort_col) == Some(&ColDisplay::FileSize);
         let sort_is_human_time = col_displays.get(sort_col) == Some(&ColDisplay::HumanTime);
+        // Mixing numeric and textual comparisons pairwise can make a cycle
+        // (2 < 10 < "11" < 2) and panic in sort_by. Choose once per column.
+        let sort_as_text = !sort_is_file_size && !sort_is_human_time && {
+            let mut cells = (0..total_rows).filter_map(|r| table.cell(r, sort_col));
+            cells.next().is_some_and(|first| cells.any(|v| first.compare(v).is_none()))
+        };
         row_order.sort_by(|&a, &b| {
             let ord = if sort_is_file_size {
                 let eff_bytes = |row_idx: usize| -> i64 {
                     if let Some(prog) = all_row_dust.get(row_idx).copied().flatten() {
                         return prog.bytes.min(i64::MAX as u64) as i64;
                     }
-                    match table.cell(row_idx, sort_col) {
-                        Some(Value::Size(Bytes(n))) => *n,
-                        Some(Value::Int(n)) => *n,
-                        _ => -1,
+                    if let Some(Value::Size(Bytes(n)) | Value::Int(n)) = table.cell(row_idx, sort_col) {
+                        *n
+                    } else {
+                        -1
                     }
                 };
                 eff_bytes(a).cmp(&eff_bytes(b))
             } else if sort_is_human_time {
                 let eff_ns = |row_idx: usize| -> i64 {
-                    let base = match table.cell(row_idx, sort_col) {
-                        Some(Value::Date(dt)) => dt.utc_ns,
-                        _ => i64::MIN,
-                    };
-                    if let Some(prog) = all_row_dust.get(row_idx).copied().flatten()
-                        && prog.max_mtime_ns > base
-                    {
-                        prog.max_mtime_ns
+                    let base = if let Some(Value::Date(dt)) = table.cell(row_idx, sort_col) {
+                        dt.utc_ns
                     } else {
-                        base
-                    }
+                        i64::MIN
+                    };
+                    all_row_dust.get(row_idx).copied().flatten().map_or(base, |p| p.max_mtime_ns.max(base))
                 };
                 eff_ns(a).cmp(&eff_ns(b))
             } else {
                 let va = table.cell(a, sort_col);
                 let vb = table.cell(b, sort_col);
                 match (va, vb) {
-                    (Some(x), Some(y)) => x.compare(y).unwrap_or_else(|| {
-                        format_value_cell_at(x, Some(now_ns))
-                            .cmp(&format_value_cell_at(y, Some(now_ns)))
-                    }),
+                    (Some(x), Some(y)) if sort_as_text => format_value_cell_at(x, Some(now_ns))
+                        .cmp(&format_value_cell_at(y, Some(now_ns))),
+                    (Some(x), Some(y)) => x.compare(y).unwrap_or(core::cmp::Ordering::Equal),
                     (Some(_), None) => core::cmp::Ordering::Greater,
                     (None, Some(_)) => core::cmp::Ordering::Less,
                     (None, None) => core::cmp::Ordering::Equal,
@@ -3021,7 +3005,7 @@ fn layout_table(
                 rows: with alloc = Alloc::global() { git_status_tree_rows(&entries) },
             })
         }
-        _ => None,
+        Some(_) | None => None,
     };
     // Rows drawn: the table's rows, or the tree's directory and entry rows.
     let disp_rows = git_tree.as_ref().map_or(total_rows, |t| t.rows.len());
@@ -3084,25 +3068,18 @@ fn layout_table(
                     .and_then(Value::as_str)
                     .is_some_and(blaze_sniff::is_dir_label);
                 if !is_icon_only_bool {
-                    let mut txt = if disp == ColDisplay::FileSize
-                        && row_is_dir
-                        && let Some(prog) = all_row_dust.get(r).copied().flatten()
-                    {
+                    let dust = all_row_dust.get(r).copied().flatten().filter(|_| row_is_dir);
+                    let mut txt = if let (ColDisplay::FileSize, Some(prog)) = (disp, dust) {
                         if !prog.done && prog.bytes == 0 {
                             "…".to_owned()
                         } else {
                             let base = crate::dust_driver::format_bytes_compact(prog.bytes);
                             if !prog.done { format!("~{base}") } else { base }
                         }
-                    } else if disp == ColDisplay::HumanTime
-                        && row_is_dir
-                        && let Value::Date(dt) = cell
-                        && let Some(prog) = all_row_dust.get(r).copied().flatten()
-                        && prog.max_mtime_ns > dt.utc_ns
-                    {
+                    } else if let (ColDisplay::HumanTime, Value::Date(dt), Some(prog)) = (disp, cell, dust) {
                         format_value_cell_at(
                             &Value::Date(blaze_sh::DateTime {
-                                utc_ns: prog.max_mtime_ns,
+                                utc_ns: prog.max_mtime_ns.max(dt.utc_ns),
                                 offset_secs: dt.offset_secs,
                             }),
                             Some(now_ns),
@@ -3139,14 +3116,14 @@ fn layout_table(
                     if theme::is_right_aligned(cell) {
                         numeric_votes += 1;
                     }
-                    match cell {
-                        Value::Size(Bytes(b)) if !row_is_dir => {
-                            max_num = max_num.max((*b).max(0) as f64)
+                    if let Value::Size(Bytes(b)) = cell {
+                        if !row_is_dir {
+                            max_num = max_num.max((*b).max(0) as f64);
                         }
-                        Value::Float(f) if disp == ColDisplay::Percent => {
-                            max_num = max_num.max(f.max(0.0))
+                    } else if let Value::Float(f) = cell {
+                        if disp == ColDisplay::Percent {
+                            max_num = max_num.max(f.max(0.0));
                         }
-                        _ => {}
                     }
                 }
             }
@@ -3183,7 +3160,8 @@ fn layout_table(
                     SIZE_BAR_W + 10.0
                 }
                 ColDisplay::Percent if max_num > 0.0 => SIZE_BAR_W + 10.0,
-                _ => 0.0,
+                ColDisplay::Auto | ColDisplay::Duration | ColDisplay::HumanTime
+                | ColDisplay::FileSize | ColDisplay::Percent | ColDisplay::GitCommit => 0.0,
             }
         };
         col_extra_px.push(extra);
@@ -3260,9 +3238,7 @@ fn layout_table(
         if !auto_hidden.is_empty() {
             has_hidden_toggle = true;
             for &c in &auto_hidden {
-                if let Some(name) = table.columns.get(c).map(|s| s.as_ref())
-                    && !hidden_col_names.contains(&name)
-                {
+                if let Some(name) = table.columns.get(c).map(|s| s.as_ref()).filter(|s| !hidden_col_names.contains(s)) {
                     hidden_col_names.push(name);
                 }
                 if !block.show_hidden_cols {
@@ -3544,9 +3520,7 @@ fn layout_table(
     } else {
         None
     };
-    let table_git_statuses: Option<Vec<GitFileStatus>> = if !has_status_col
-        && let Some(fc) = file_entry_col
-    {
+    let table_git_statuses: Option<Vec<GitFileStatus>> = if let Some(fc) = file_entry_col.filter(|_| !has_status_col) {
         let mut raw_entries = Vec::with_capacity(total_rows);
         for r in 0..total_rows {
             let raw = table
@@ -3563,9 +3537,7 @@ fn layout_table(
     };
 
     // Ensure scrolled-into-view directories beyond the initial 64-row window also trigger `blaze-dust`.
-    if size_col_idx.is_some()
-        && let Some(fc) = file_entry_col
-    {
+    if let Some(fc) = file_entry_col.filter(|_| size_col_idx.is_some()) {
         for vis_i in 0..visible_rows {
             let Some(r) = disp_table_row(first_row + vis_i) else {
                 continue;
@@ -3875,7 +3847,7 @@ fn layout_table(
                                         ),
                                         Some(leaf),
                                     ),
-                                    _ => (0.0, None),
+                                    Some(_) | None => (0.0, None),
                                 };
                                 let rx = rx + tree_pref_w;
                                 let content_w = (content_w - tree_pref_w).max(m.cw * 2.0);
@@ -4258,8 +4230,8 @@ fn layout_table(
                                     }
                                 } else {
                                     let raw = format_value_cell_at(cell, Some(now_ns));
-                                    let bytes = if let Value::Size(Bytes(b)) = cell && *b >= 0 {
-                                        Some(*b as u64)
+                                    let bytes = if let Value::Size(Bytes(b)) = cell {
+                                        (*b >= 0).then_some(*b as u64)
                                     } else {
                                         None
                                     };
@@ -4301,7 +4273,7 @@ fn layout_table(
                                     );
                                 }
                             }
-                            _ => {
+                            ColDisplay::Auto | ColDisplay::Duration | ColDisplay::Percent => {
                                 let raw = format_value_cell_at(cell, Some(now_ns));
                                 let max_ch = (content_w / m.cw).floor().max(2.0) as usize;
                                 let txt = truncate_chars(&raw, max_ch);
@@ -4314,10 +4286,9 @@ fn layout_table(
                                 };
                                 // Render registered PUA custom symbols (`U+E100..=U+EFFF`) live inside
                                 // table cells (e.g. `term symbol list`'s `preview` column!).
-                                if raw.chars().count() == 1
-                                    && let Some(ch) = raw.chars().next()
-                                    && let Some(sym) =
-                                        crate::term_server::lookup_global_codepoint(ch as u32)
+                                if let Some(sym) = raw.chars().next()
+                                    .filter(|ch| ch.len_utf8() == raw.len())
+                                    .and_then(|ch| crate::term_server::lookup_global_codepoint(ch as u32))
                                 {
                                     let sh = m.icon_md();
                                     let sw = (sym.width_cells.max(1) as f32 * sh).max(sh);
@@ -4357,10 +4328,7 @@ fn layout_table(
                 }
                 rx += cw;
             }
-            if show_ls_commit_col
-                && let Some(snap) = ls_dir_commits.as_ref()
-                && let Some(fc) = file_entry_col
-            {
+            if let (true, Some(snap), Some(fc)) = (show_ls_commit_col, ls_dir_commits.as_ref(), file_entry_col) {
                 let content_w = (ls_commit_col_w - col_gap).max(m.cw * 6.0);
                 let raw_name = table
                     .cell(r, fc)
@@ -4717,7 +4685,6 @@ fn parse_tree_prefix(prefix: &str) -> (usize, u64, Option<bool>) {
 /// parent-folder drop-stems for `ColDisplay::TreeEntry` rows.
 ///
 /// Returns the horizontal pixel offset (`pref_w`) at which the entry's file/folder icon starts.
-#[allow(clippy::too_many_arguments)]
 fn draw_dataframe_tree_guides(
     scene: &mut Scene,
     rx: f32,
@@ -4751,9 +4718,7 @@ fn draw_dataframe_tree_guides(
     }
 
     // Final L (`└── `) or T (`├── `) elbow connecting the ancestor rail to this entry's icon.
-    if let Some(is_last) = last_is_elbow_last
-        && segments_count > 0
-    {
+    if let Some(is_last) = last_is_elbow_last.filter(|_| segments_count > 0) {
         let elbow_lvl = segments_count - 1;
         let sx = (rx + 6.0 + elbow_lvl as f32 * TREE_STEP).round();
         let branch_x1 = (sx + TREE_STEP - 5.0).round();
@@ -4789,7 +4754,6 @@ fn draw_dataframe_tree_guides(
 /// - Secondary lock/backup/log files (`Cargo.lock`, `blaze.lock`, `*.bak`, `*.tmp`, `*.log`): gently
 ///   calmer stem + muted `.ext` so primary files naturally pop during visual scanning
 /// - Directories (`src/`): crisp folder name + softly muted trailing `/`
-#[allow(clippy::too_many_arguments)]
 fn draw_shaded_filename(
     scene: &mut Scene,
     x: f32,
@@ -4803,9 +4767,7 @@ fn draw_shaded_filename(
     let scale_alpha = |c: [f32; 4], factor: f32| [c[0], c[1], c[2], (c[3] * factor).clamp(0.15, 1.0)];
 
     if is_dir {
-        if let Some(stem) = name.strip_suffix('/')
-            && !stem.is_empty()
-        {
+        if let Some(stem) = name.strip_suffix('/').filter(|s| !s.is_empty()) {
             scene.text(x, y, stem, base_col, false, false, clip_id);
             let sx = x + stem.chars().count() as f32 * m.cw;
             scene.text(sx, y, "/", scale_alpha(base_col, 0.50), false, false, clip_id);
@@ -4904,7 +4866,6 @@ fn with_cached_help_doc<R>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_command_output(
     scene: &mut Scene,
     block_id: u64,
@@ -4992,9 +4953,7 @@ fn layout_command_output(
         for seg in text.split('\n') {
             let s = seg.trim_end_matches('\r');
             if first_seg && !prev_ended_nl {
-                if let Some(last) = lines.last_mut()
-                    && last.1 == ch.stream
-                {
+                if let Some(last) = lines.last_mut().filter(|last| last.1 == ch.stream) {
                     last.2.push_str(s);
                     first_seg = false;
                     continue;
@@ -5176,9 +5135,7 @@ fn layout_command_output(
                                 last_space_b = Some(bi);
                             }
                         }
-                        if let Some(sb) = last_space_b
-                            && sb > 0
-                        {
+                        if let Some(sb) = last_space_b.filter(|&sb| sb > 0) {
                             (&rest[..sb], rest[sb + 1..].trim_start_matches(' '))
                         } else {
                             (&rest[..cut_b], &rest[cut_b..])
@@ -5423,7 +5380,6 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
 
 /// Draw a circular Retina GitHub user avatar (when cached on disk) or an instant deterministic
 /// colored monogram circle (`AG`) with a subtle 1px border ring.
-#[allow(clippy::too_many_arguments)]
 fn draw_git_avatar(
     scene: &mut Scene,
     x: f32,
@@ -5451,9 +5407,7 @@ fn draw_git_avatar(
         let (init_bytes, len) = blaze_git_meta::author_initials(author_name);
         // Fit cleanly inside the circular badge: measure exact `UiSmall` bold advance horizontally
         // and compensate for `UiSmall`'s mono-baseline vertical nudge (`baseline - cap_h/2 ≈ 0.565 * ch`).
-        if len >= 1
-            && let Ok(init_str) = core::str::from_utf8(&init_bytes[..1])
-        {
+        if let (true, Ok(init_str)) = (len >= 1, core::str::from_utf8(&init_bytes[..1])) {
             let tw = m.measure_styled(init_str, TextFace::UiSmall, true);
             let tx = cx - tw * 0.5;
             let ty = cy - m.ch * 0.565;
@@ -5609,12 +5563,14 @@ fn push_exact_value_hover(
             );
             true
         }
-        _ => false,
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Size(_)
+        | Value::String(_) | Value::Path { .. } | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+        | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+        | Value::Error(_) => false,
     }
 }
 
 /// Editorial borderless record with semantic SDF icons per known key + live memory bar.
-#[allow(clippy::too_many_arguments)]
 fn layout_record(
     scene: &mut Scene,
     block: &Block,
@@ -5646,9 +5602,10 @@ fn layout_record(
     let val_w = (width - key_col_w).max(80.0);
     let max_val_cols = (val_w / m.cw).floor().max(12.0) as usize;
 
-    let mem_total_bytes = match rec.get("mem_total") {
-        Some(Value::Size(Bytes(b))) if *b > 0 => Some(*b as f64),
-        _ => None,
+    let mem_total_bytes = if let Some(Value::Size(Bytes(b))) = rec.get("mem_total") {
+        (*b > 0).then_some(*b as f64)
+    } else {
+        None
     };
 
     let row_h = m.ch + TABLE_ROW_PAD_Y * 2.0;
@@ -5683,23 +5640,22 @@ fn layout_record(
                 );
             }
             // Live proportional usage bar right beside `mem_used` when `mem_total` is present.
-            if k == "mem_used"
-                && let (Some(total), Value::Size(Bytes(used))) = (mem_total_bytes, v)
-                && *used > 0
-            {
-                let frac = (*used as f64 / total).clamp(0.0, 1.0) as f32;
-                let bar_x0 = val_x + (formatted.chars().count() as f32 * m.cw) + 14.0;
-                let bar_w = 88.0f32.min((val_w - (bar_x0 - val_x) - 42.0).max(0.0));
-                if bar_w >= 24.0 {
-                    let by0 = ty + m.ch * 0.5 - 2.5;
-                    scene.fill_rect([bar_x0, by0, bar_x0 + bar_w, by0 + 5.0], 2.5, theme::BG_TRACK, clip_id);
-                    let fill_col = if frac > 0.85 { theme::FIRE } else { theme::INK_3 };
-                    scene.fill_rect(
-                        [bar_x0, by0, bar_x0 + (bar_w * frac).max(3.0), by0 + 5.0],
-                        2.5, fill_col, clip_id,
-                    );
-                    let pct = format!("{:.0}%", frac * 100.0);
-                    scene.text(bar_x0 + bar_w + 8.0, ty, pct, theme::INK_4, false, false, clip_id);
+            if let ("mem_used", Some(total), Value::Size(Bytes(used))) = (k, mem_total_bytes, v) {
+                if *used > 0 {
+                    let frac = (*used as f64 / total).clamp(0.0, 1.0) as f32;
+                    let bar_x0 = val_x + (formatted.chars().count() as f32 * m.cw) + 14.0;
+                    let bar_w = 88.0f32.min((val_w - (bar_x0 - val_x) - 42.0).max(0.0));
+                    if bar_w >= 24.0 {
+                        let by0 = ty + m.ch * 0.5 - 2.5;
+                        scene.fill_rect([bar_x0, by0, bar_x0 + bar_w, by0 + 5.0], 2.5, theme::BG_TRACK, clip_id);
+                        let fill_col = if frac > 0.85 { theme::FIRE } else { theme::INK_3 };
+                        scene.fill_rect(
+                            [bar_x0, by0, bar_x0 + (bar_w * frac).max(3.0), by0 + 5.0],
+                            2.5, fill_col, clip_id,
+                        );
+                        let pct = format!("{:.0}%", frac * 100.0);
+                        scene.text(bar_x0 + bar_w + 8.0, ty, pct, theme::INK_4, false, false, clip_id);
+                    }
                 }
             }
             let text_h = lines.len() as f32 * (m.ch + 2.0) + TABLE_ROW_PAD_Y * 2.0 - 2.0;
@@ -5717,7 +5673,6 @@ fn layout_record(
     cur_y - y0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_list(
     scene: &mut Scene,
     block: &Block,
@@ -5820,7 +5775,6 @@ fn layout_list(
     cur_y - y0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_scalar(
     scene: &mut Scene,
     val: &Value<'_>,
@@ -5871,9 +5825,7 @@ fn layout_scalar(
         scene.fill_rect([x0 - 4.0, y0 - 2.0, x0 - 4.0 + chip_w, y0 + m.ch + 2.0], 5.0, theme::BG_CHIP, clip_id);
         scene.svg_icon(x0 + 2.0, y0 + (m.ch - icon_s) * 0.5, icon_s, icon_name, clip_id);
         let tx = x0 + 2.0 + icon_pad;
-        if let Some(slash) = shown.rfind('/')
-            && slash + 1 < shown.len()
-        {
+        if let Some(slash) = shown.rfind('/').filter(|&s| s + 1 < shown.len()) {
             let parent = &shown[..=slash];
             let leaf = &shown[slash + 1..];
             scene.text(tx, y0, parent, theme::INK_3, false, false, clip_id);
@@ -5918,7 +5870,6 @@ fn layout_scalar(
     (cur_y - y0).max(m.ch + 2.0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_error_panel(
     scene: &mut Scene,
     source: &str,
@@ -5983,8 +5934,8 @@ fn layout_error_panel(
         scene.text(px, cur_y, gutter, theme::INK_4, false, false, clip_id);
         scene.text(px + gutter_w, cur_y, line_text, theme::INK_2, false, false, clip_id);
 
-        let start_b = (err.span.start as usize).clamp(lc.line_start, lc.line_end);
-        let end_b = (err.span.end as usize).clamp(start_b, lc.line_end);
+        let start_b = source.floor_char_boundary((err.span.start as usize).clamp(lc.line_start, lc.line_end));
+        let end_b = source.ceil_char_boundary((err.span.end as usize).clamp(start_b, lc.line_end));
         let col0 = source[lc.line_start..start_b].chars().count();
         let span_chars = source[start_b..end_b].chars().count().max(1);
         let ux0 = px + gutter_w + col0 as f32 * m.cw;
@@ -6031,7 +5982,6 @@ fn layout_error_panel(
     cur_y - y0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_rust_cell_body(
     scene: &mut Scene,
     block: &Block,
@@ -6085,7 +6035,6 @@ fn layout_rust_cell_body(
     end_y - y0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_inline_terminal(
     scene: &mut Scene,
     block_id: BlockId,
@@ -6162,7 +6111,6 @@ fn layout_inline_terminal(
 
 /// Lay out a full-screen `blaze-vt` terminal when an interactive program enters alternate screen
 /// (`claude`, `vim`, `htop`, etc.), keeping the unified session tab bar live and clickable at top!
-#[allow(clippy::too_many_arguments)]
 pub fn layout_fullscreen_terminal(
     term: &Terminal<'_>,
     store: &BlockStore,
@@ -6188,7 +6136,6 @@ pub fn layout_fullscreen_terminal(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn layout_fullscreen_terminal_pane(
     term: &Terminal<'_>,
     store: &BlockStore,
@@ -6204,7 +6151,6 @@ pub fn layout_fullscreen_terminal_pane(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_fullscreen_terminal_inner(
     term: &Terminal<'_>,
     store: &BlockStore,
@@ -6244,7 +6190,6 @@ fn layout_fullscreen_terminal_inner(
     scene
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_terminal_rows(
     scene: &mut Scene,
     term: &Terminal<'_>,
@@ -6355,7 +6300,6 @@ fn draw_terminal_rows(
 ///
 /// Bleeds cell-boundary edges by `0.38px` to counter the SDF shader's `±0.5px` linear edge feather
 /// so adjacent `█` / quadrant / box cells fuse with zero visible dark grid hairlines.
-#[allow(clippy::too_many_arguments)]
 fn draw_custom_terminal_glyph(
     scene: &mut Scene,
     cp: u32,
@@ -6582,7 +6526,6 @@ fn resolve_vt_color(c: VtColor, colors: &Colors, fallback: VtRgb, bold_bright: b
 /// `dir │ branch │ !2?1` followed directly by `❯ <editable input + Fish ghost>`.
 /// (Replaced default: `folder dir on branch [?] ✦`.)
 /// Zero separate bottom box; lights up softly as a drop target only when dragging an item.
-#[allow(clippy::too_many_arguments)]
 fn layout_inline_prompt(
     scene: &mut Scene,
     editor: &Editor,
@@ -6598,7 +6541,8 @@ fn layout_inline_prompt(
 ) -> f32 {
     let trimmed = editor.text.trim_start();
     let is_rust_mode = trimmed.starts_with("rust") || trimmed.starts_with(":rs");
-    let drop_hover = drag.is_some_and(|d| d.over_composer);
+    let over_composer = drag.filter(|d| d.over_composer);
+    let drop_hover = over_composer.is_some();
     let vim_mode = editor.vim_mode();
     let vim_pending = editor.vim_pending();
 
@@ -6626,8 +6570,8 @@ fn layout_inline_prompt(
         rx = mx0 - 10.0;
     }
 
-    let right_txt = if drop_hover {
-        format!("drop `{}` to insert", drag.unwrap().payload.label)
+    let right_txt = if let Some(drag) = over_composer {
+        format!("drop `{}` to insert", drag.payload.label)
     } else if is_rust_mode {
         "rust · blaze run".to_owned()
     } else if prompt.last_exit != 0 {
@@ -6696,8 +6640,8 @@ fn layout_inline_prompt(
         for (li, line) in editor.text.split('\n').enumerate() {
             let line_end_b = line_start_b + line.len();
             if sel_e > line_start_b && sel_s < line_end_b {
-                let s_in = sel_s.saturating_sub(line_start_b).min(line.len());
-                let e_in = sel_e.saturating_sub(line_start_b).min(line.len());
+                let s_in = line.floor_char_boundary(sel_s.saturating_sub(line_start_b));
+                let e_in = line.ceil_char_boundary(sel_e.saturating_sub(line_start_b));
                 let col_s = line[..s_in].chars().count();
                 let col_e = line[..e_in].chars().count();
                 let sx0 = text_x + col_s as f32 * m.cw;
@@ -6729,11 +6673,9 @@ fn layout_inline_prompt(
         );
 
         // Fish/Nushell inline ghost autosuggestion directly after the cursor on single-line input.
-        if vim_mode == VimMode::Insert
-            && let Some(ghost) = &editor.ghost
-            && !editor.text.contains('\n')
-            && editor.cursor == editor.text.len()
-        {
+        if let Some(ghost) = editor.ghost.as_ref().filter(|_| {
+            vim_mode == VimMode::Insert && !editor.text.contains('\n') && editor.cursor == editor.text.len()
+        }) {
             let gx = text_x + editor.text.chars().count() as f32 * m.cw;
             let avail_ch = ((x1 - gx) / m.cw).floor().max(0.0) as usize;
             if avail_ch > 0 {
@@ -6768,9 +6710,7 @@ fn layout_inline_prompt(
         };
 
         // Ghostty `crt.glsl` eased sweep trail (`DURATION = 0.2s`, `TRAIL_LENGTH = 0.5`, `EaseOutCubic`).
-        if let Some(trail) = cursor_trail
-            && trail.progress < 1.0
-        {
+        if let Some(trail) = cursor_trail.filter(|trail| trail.progress < 1.0) {
             layout_ghostty_cursor_trail(scene, trail.prev_rect, cur_rect, trail.progress, cur_col, clip_id);
         }
 
@@ -6789,8 +6729,9 @@ fn layout_inline_prompt(
             CursorShape::Block => {
                 // Solid Vim block behind text + re-render character under block in inverted dark ink.
                 scene.fill_rect(cur_rect, 1.5, cur_col, clip_id);
-                if let Some(ch) = editor.text.get(editor.cursor..).and_then(|s| s.chars().next())
-                    && ch != '\n'
+                if let Some(ch) = editor.text.get(editor.cursor..)
+                    .and_then(|s| s.chars().next())
+                    .filter(|&ch| ch != '\n')
                 {
                     let mut tmp = [0u8; 4];
                     let s = ch.encode_utf8(&mut tmp);
@@ -6892,7 +6833,6 @@ fn layout_ghostty_cursor_trail(
 ///   + clickable flag chips + quiet `Tab` cue.
 /// - `LiveHint::Candidates`: 1–5 row calm preview card of matching subcommands/flags + descriptions
 ///   (clickable, never hijacking `Enter`, `↑`/`↓`, or `→` Fish ghost text).
-#[allow(clippy::too_many_arguments)]
 fn layout_live_hint_strip(
     scene: &mut Scene,
     hint: &LiveHint,
@@ -7065,7 +7005,6 @@ fn layout_live_hint_strip(
 
 /// IntelliJ-style live autocomplete popup anchored directly below the inline prompt
 /// (or flipped above it automatically when the prompt is near the bottom of the viewport).
-#[allow(clippy::too_many_arguments)]
 fn layout_completion_popup(
     scene: &mut Scene,
     editor: &Editor,
@@ -7126,9 +7065,9 @@ fn layout_completion_popup(
         let mut bytes_done = true;
         let mut bytes_capped = false;
         let mut mtime_ns = item.fs_meta.as_ref().and_then(|f| f.mtime_ns);
-        if item.kind == CompletionKind::Dir
-            && let Some(fs) = item.fs_meta.as_ref()
-            && let Some(prog) = crate::dust_driver::request_dir_size(std::path::Path::new(&fs.path))
+        if let Some(prog) = item.fs_meta.as_ref()
+            .filter(|_| item.kind == CompletionKind::Dir)
+            .and_then(|fs| crate::dust_driver::request_dir_size(std::path::Path::new(&fs.path)))
         {
             if prog.bytes > 0 {
                 bytes = Some(prog.bytes);
@@ -7139,16 +7078,11 @@ fn layout_completion_popup(
                 mtime_ns = Some(mtime_ns.unwrap_or(0).max(prog.max_mtime_ns));
             }
         }
-        if let Some(b) = bytes
-            && b > 0
-        {
+        if let Some(b) = bytes.filter(|&b| b > 0) {
             max_bytes = max_bytes.max(b);
             any_size_bar = true;
         }
-        let detail_raw = if item.kind == CompletionKind::Dir
-            && let Some(b) = bytes
-            && b > 0
-        {
+        let detail_raw = if let (CompletionKind::Dir, Some(b)) = (item.kind, bytes.filter(|&b| b > 0)) {
             let compact = crate::dust_driver::format_bytes_compact(b);
             let sz_s = if !bytes_done {
                 format!("~{compact}")
@@ -7168,10 +7102,7 @@ fn layout_completion_popup(
         let detail_txt = truncate_chars(&detail_raw, 28);
         max_detail_w = max_detail_w.max(m.measure(&detail_txt, TextFace::UiSmall));
 
-        let (age_txt, heat) = if let Some(mt) = mtime_ns
-            && mt > 0
-            && now_ns > 0
-        {
+        let (age_txt, heat) = if let (true, Some(mt)) = (now_ns > 0, mtime_ns.filter(|&mt| mt > 0)) {
             let age_secs = now_ns.saturating_sub(mt).max(0) as u64 / 1_000_000_000;
             let hcol = theme::recency_heat_color(age_secs);
             let blend = if age_secs < 600 {
@@ -7247,7 +7178,7 @@ fn layout_completion_popup(
 
     // Anchor horizontally to the start of the active token being completed (rock-steady while typing),
     // shifting gently left if needed so the right-hand preview card stays fully visible inside the window.
-    let tok_start = editor.completion_replace_start.min(editor.text.len());
+    let tok_start = editor.text.floor_char_boundary(editor.completion_replace_start);
     let anchor_col = editor.text[..tok_start]
         .rsplit('\n')
         .next()
@@ -7490,10 +7421,7 @@ fn layout_completion_popup(
             if any_size_bar {
                 let bar_x0 = col_left - COMP_SIZE_BAR_W;
                 col_left = bar_x0 - 12.0;
-                if let Some(b) = vis.bytes
-                    && b > 0
-                    && max_bytes > 0
-                {
+                if let (true, Some(b)) = (max_bytes > 0, vis.bytes.filter(|&b| b > 0)) {
                     let frac = blaze_dust::bar_fraction(b, max_bytes);
                     let by0 = ry + row_h * 0.5 - 2.0;
                     let by1 = by0 + 4.0;
@@ -7514,9 +7442,7 @@ fn layout_completion_popup(
             }
 
             if any_age {
-                if let Some(age_s) = vis.age_txt.as_deref()
-                    && let Some((heat_col, _)) = vis.heat
-                {
+                if let (Some(age_s), Some((heat_col, _))) = (vis.age_txt.as_deref(), vis.heat) {
                     let aw = m.measure(age_s, TextFace::UiSmall);
                     scene.overlay_ui_small(col_left - aw, ty_small, age_s, heat_col, false, false, 0);
                 }
@@ -7528,14 +7454,14 @@ fn layout_completion_popup(
         // blended with `ls`-matching recency heat warmth when recently modified.
         let max_label_ch = ((col_left - label_x) / m.cw).floor().max(6.0) as usize;
         let label_txt = truncate_chars(&item.label, max_label_ch);
-        let mut base_col = match item.kind {
-            CompletionKind::Keyword if !is_sel => theme::rgb(0xd8, 0xa8, 0x8c),
-            _ if is_sel => theme::INK_1,
-            _ => theme::INK_2,
+        let mut base_col = if is_sel {
+            theme::INK_1
+        } else if item.kind == CompletionKind::Keyword {
+            theme::rgb(0xd8, 0xa8, 0x8c)
+        } else {
+            theme::INK_2
         };
-        if let Some((heat, blend)) = vis.heat
-            && blend > 0.0
-        {
+        if let Some((heat, blend)) = vis.heat.filter(|&(_, blend)| blend > 0.0) {
             base_col = [
                 base_col[0] + (heat[0] - base_col[0]) * blend,
                 base_col[1] + (heat[1] - base_col[1]) * blend,
@@ -7624,16 +7550,13 @@ fn layout_completion_popup(
 
     // Docked right-hand Live Result Preview card showing what selecting the highlighted
     // completion will actually produce (table slice, record fields, list values, or `[]` flatten).
-    if show_preview_pane
-        && let Some(preview) = sel_preview
-    {
+    if let Some(preview) = sel_preview.filter(|_| show_preview_pane) {
         let pv_x0 = px1 + preview_gap;
         let pv_x1 = (pv_x0 + preview_w).min(x1);
         layout_completion_preview_card(scene, preview, pv_x0, py0, pv_x1, popup_h, vh, m);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_completion_preview_card(
     scene: &mut Scene,
     preview: &crate::editor::CompletionPreview,
@@ -7663,7 +7586,7 @@ fn layout_completion_preview_card(
     let body_rows = preview.rows.len().max(1);
     let content_h = header_h + 6.0 + table_hdr_h + body_rows as f32 * row_h + 6.0 + footer_h;
     let max_h = (vh - y0 - 12.0).max(min_h.min(220.0));
-    let card_h = content_h.clamp(min_h.min(content_h.max(120.0)), max_h);
+    let card_h = content_h.clamp(min_h.min(content_h.max(120.0)).min(max_h), max_h);
     let y1 = y0 + card_h;
 
     scene.overlay_shadow(x0, y0 + 4.0, x1, y1 + 4.0, 8.0, 18.0, theme::SHADOW_SOFT, 0);
@@ -7834,7 +7757,6 @@ fn layout_completion_preview_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_overlay_scrollbar(
     scene: &mut Scene,
     x: f32,
@@ -8696,7 +8618,7 @@ fn layout_active_popover(
                         let bar_h = 3.5f32;
                         let bar_x0 = cur_rx - bar_w;
                         let bar_y0 = cy - bar_h * 0.5;
-                        let total = (added + deleted) as f32;
+                        let total = added as f32 + deleted as f32;
                         if added > 0 && deleted > 0 {
                             let gap = 1.0;
                             let avail = bar_w - gap;
@@ -9257,7 +9179,7 @@ fn layout_active_popover(
                             }
                             (Some(sz), _) => crate::dust_driver::format_bytes_compact(sz),
                             (None, k) if !k.is_empty() => k.to_owned(),
-                            _ => String::new(),
+                            (None, _) => String::new(),
                         };
                         if !meta_s.is_empty() {
                             let mw = m.measure(&meta_s, TextFace::UiSmall);
@@ -9723,9 +9645,7 @@ fn layout_active_popover(
                     && !item.origin_app_name.eq_ignore_ascii_case(&item.name)
                 {
                     let app_short = truncate_chars(&item.origin_app_name, 16);
-                    if !used_origin_as_main
-                        && let Some(orig_ic) = item.origin_app_icon_path.as_deref()
-                    {
+                    if let Some(orig_ic) = item.origin_app_icon_path.as_deref().filter(|_| !used_origin_as_main) {
                         let tw = m.measure(&app_short, TextFace::UiSmall);
                         Some((Some(orig_ic), app_short, 5.0 + 12.0 + 4.0 + tw + 6.0))
                     } else {
@@ -9989,7 +9909,6 @@ pub fn layout_command_palette(
 ///
 /// Returns the currently focused [`crate::find::FindMatch`] (if any) so the caller can
 /// smoothly auto-scroll off-screen matches into view when navigating.
-#[allow(clippy::too_many_arguments)]
 pub fn apply_find_overlay(
     scene: &mut Scene,
     fb: &mut crate::find::FindBar,
@@ -10159,7 +10078,7 @@ pub fn apply_find_overlay(
         let display_q = truncate_chars(&fb.query, max_ch);
         scene.overlay_text_run(text_x, ty, &display_q, theme::INK_1, false, false, 0);
         if cursor_visible {
-            let cur_cols = fb.query[..fb.cursor.min(fb.query.len())].chars().count().min(max_ch);
+            let cur_cols = fb.query[..fb.query.floor_char_boundary(fb.cursor)].chars().count().min(max_ch);
             let cx = text_x + cur_cols as f32 * m.cw;
             scene.overlay_fill_rect([cx, ty + 1.0, cx + 1.5, ty + m.ch - 1.0], 0.5, theme::INK_1, 0);
         }
@@ -10188,7 +10107,6 @@ fn is_shell_name(name: &str) -> bool {
 /// Render a git branch name with subtle semantic syntax highlighting on `<prefix>/` namespaces
 /// (`feat/`, `fix/`, `perf/`, `refactor/`, `chore/`, `docs/`) so the important leaf name after
 /// the slash stands out cleanly in bright primary ink. Returns logical width consumed.
-#[allow(clippy::too_many_arguments)]
 fn draw_styled_branch_name(
     scene: &mut Scene,
     x: f32,
@@ -10206,10 +10124,7 @@ fn draw_styled_branch_name(
             scene.text(cx, y, txt, col, bold, false, clip_id);
         }
     };
-    if let Some(slash) = branch.rfind('/')
-        && slash > 0
-        && slash + 1 < branch.len()
-    {
+    if let Some(slash) = branch.rfind('/').filter(|&s| (1..branch.len() - 1).contains(&s)) {
         let prefix = &branch[..slash];
         let leaf = &branch[slash + 1..];
         let head = prefix.split('/').next().unwrap_or(prefix);
@@ -10259,9 +10174,7 @@ fn proc_badge_icon(item: &crate::sysmon_driver::FolderProcItem) -> ProcBadgeIcon
     if let Some(app_ic) = item.app_icon_path.as_deref() {
         return ProcBadgeIcon::Image(app_ic);
     }
-    if is_shell_name(&item.name)
-        && let Some(orig_ic) = item.origin_app_icon_path.as_deref()
-    {
+    if let Some(orig_ic) = item.origin_app_icon_path.as_deref().filter(|_| is_shell_name(&item.name)) {
         return ProcBadgeIcon::Image(orig_ic);
     }
     let lc = item.name.to_ascii_lowercase();

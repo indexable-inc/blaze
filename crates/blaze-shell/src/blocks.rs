@@ -282,7 +282,9 @@ impl BlockStore {
             | BlockBody::RustCell { value: Value::List(l), .. } => {
                 (l.len() > TABLE_FOLD_ROWS, None)
             }
-            _ => (false, None),
+            BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
+            | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+            | BlockBody::SysMon(_) => (false, None),
         };
         let block = Block {
             id: BlockId(0),
@@ -316,7 +318,9 @@ impl BlockStore {
                 BlockBody::Value(Value::Table(t))
                 | BlockBody::StreamAndValue { value: Value::Table(t), .. }
                 | BlockBody::RustCell { value: Value::Table(t), .. } => t.default_grid,
-                _ => false,
+                BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
+                | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+                | BlockBody::SysMon(_) => false,
             };
             let cur = blk.grid_override.unwrap_or(default_grid);
             blk.grid_override = Some(!cur);
@@ -430,7 +434,7 @@ impl BlockStore {
         self.next_branch_id += 1;
         let name = match label {
             Some(l) if !l.trim().is_empty() => l.trim().to_owned(),
-            _ => format!("fork-{}", id.0 - 1),
+            Some(_) | None => format!("fork-{}", id.0 - 1),
         };
         self.branches.push(Branch {
             id,
@@ -474,11 +478,13 @@ impl BlockStore {
                         | Value::Date(_)
                 )
             ),
-            _ => false,
+            BlockBody::Value(_) | BlockBody::StreamAndValue { .. } | BlockBody::RustCell { .. }
+            | BlockBody::Error { .. } | BlockBody::Terminal { .. } | BlockBody::Running { .. }
+            | BlockBody::SysMon(_) => false,
         };
         blk.table_sort = match blk.table_sort {
             Some((c, desc)) if c == col => Some((col, !desc)),
-            _ => Some((col, desc_first)),
+            Some(_) | None => Some((col, desc_first)),
         };
         blk.table_scroll_y = 0.0;
         true

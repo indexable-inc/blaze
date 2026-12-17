@@ -1124,6 +1124,19 @@ fn run_child(
     cmd.process_group(0);
 
     let started = Instant::now();
+    // Public RunOpts callers can supply durations beyond the config parser's range.
+    // Reject them before starting a child that would have no enforceable deadline.
+    let deadline = match bound {
+        RunBound::Watched => None,
+        RunBound::Deadline(limit) => {
+            let at = started.checked_add(limit).ok_or_else(|| ExternalError::Spawn {
+                program: program.to_owned(),
+                errno: None,
+                kind: std::io::ErrorKind::InvalidInput,
+            })?;
+            Some((at, limit))
+        }
+    };
     let mut child = cmd.spawn().map_err(|e| ExternalError::Spawn {
         program: program.to_owned(),
         errno: e.raw_os_error(),
@@ -1159,10 +1172,6 @@ fn run_child(
     }
     // `tx` stays alive here, so the channel never disconnects: the wait ends by its events.
 
-    let deadline = match bound {
-        RunBound::Watched => None,
-        RunBound::Deadline(limit) => Some((started + limit, limit)),
-    };
     let mut chunks: Vec<RunChunk> = Vec::new();
     let mut capture_errors = Vec::new();
     let mut reaped: Option<ExitStatus> = None;
@@ -1277,8 +1286,8 @@ fn run_child(
         (None | Some(Stop { why: StopWhy::CaptureFailed, .. }), Some(status)) => match (status.code(), status.signal()) {
             (Some(code), _) => ExternalOutcome::Exited(code),
             (None, Some(signal)) => ExternalOutcome::Signaled(signal),
-            // An exit status is a code or a signal; a stopped child is not reaped by `wait`.
-            (None, None) => unreachable!("`wait` returned a status with neither a code nor a signal"),
+            // A traced child can report a stop instead of a terminal wait status.
+            (None, None) => return Err(ExternalError::Wait { program: program.to_owned(), pid, errno: None }),
         },
         (None | Some(Stop { why: StopWhy::CaptureFailed, .. }), None) => {
             unreachable!("the wait ends only with the child reaped or stopped")

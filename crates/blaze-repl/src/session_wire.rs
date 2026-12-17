@@ -331,7 +331,7 @@ pub fn decode_session_request(
         Ok(())
     });
     match parsed {
-        Ok(()) => Ok(built.expect("fields callback populated SessionRequest")),
+        Ok(()) => built.ok_or_else(|| CompactString::from_str("session request was not decoded")),
         Err(err) => {
             if let Some(req) = built {
                 req.free();
@@ -450,7 +450,7 @@ pub fn decode_session_reply(
         Ok(())
     });
     match parsed {
-        Ok(()) => Ok(built.expect("fields callback populated SessionReply")),
+        Ok(()) => built.ok_or_else(|| CompactString::from_str("session reply was not decoded")),
         Err(err) => {
             if let Some(reply) = built {
                 reply.free();

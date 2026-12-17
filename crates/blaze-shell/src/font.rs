@@ -4,12 +4,11 @@
 //! incrementally to Metal.
 
 use std::collections::HashMap;
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use blaze_ui::shaders::GlyphInst;
 use objc2_core_foundation::{CFRange, CFRetained, CFString, CGFloat, CGPoint, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
+use objc2_core_graphics::CGContext;
 use objc2_core_text::{CTFont, CTFontOrientation, CTFontUIFontType};
 
 use crate::view::{CellMetrics, FontSetId, TextFace, TextRun};
@@ -107,8 +106,11 @@ impl GlyphAtlas {
     }
 
     /// Where a `w`×`h` bitmap would go, wrapping to a new row first; `None` when the atlas is full.
-    /// The space is only taken by [`GlyphAtlas::commit`].
+    /// The space is only taken by [`GlyphAtlas::take`].
     fn reserve(&mut self, w: usize, h: usize) -> Option<(usize, usize)> {
+        if w == 0 || h == 0 || w > ATLAS || h > ATLAS {
+            return None;
+        }
         if self.next_x + w > ATLAS {
             self.next_x = 0;
             self.next_y += self.row_h.max(h) + 1;
@@ -206,7 +208,8 @@ fn measure_face_metrics(f: &CTFont, mono_cell_h: usize, mono_baseline: f64) -> F
 
 impl Fonts {
     fn new(points: f64, scale: f64) -> Fonts {
-        let px = points * scale;
+        // Keep invalid sizes out of CoreText. Larger glyphs cannot fit the atlas.
+        let px = (points * scale).max(f64::MIN_POSITIVE).min(ATLAS as f64);
         let mono = [
             pick_font(
                 &[
@@ -289,7 +292,7 @@ impl Fonts {
         let ui_small = [pick_ui_font(px * 0.84, false), pick_ui_font(px * 0.84, true)];
         let heading = pick_ui_font(px * 1.18, true);
         // Fixed native macOS 12pt SF Pro for titlebar tabs & pane headers (never overflows on Cmd+ zoom!).
-        let chrome_px = 12.0 * scale;
+        let chrome_px = (12.0 * scale).max(f64::MIN_POSITIVE).min(ATLAS as f64);
         let chrome = [pick_ui_font(chrome_px, false), pick_ui_font(chrome_px, true)];
 
         let ui_m = measure_face_metrics(&ui[0], cell_h, baseline);
@@ -383,10 +386,13 @@ impl Fonts {
             plain_gids[idx] = glyph_of(&font, b as char)?;
         }
 
-        let w = self.metrics.cell_w * seq.len();
+        let w = self.metrics.cell_w.checked_mul(seq.len())?;
         let h = self.metrics.cell_h;
+        if w > ATLAS || h > ATLAS {
+            return None;
+        }
         let buf = crate::image_atlas::shape_and_raster_ligature_alpha(
-            CFRetained::as_ptr(&font).as_ptr().cast::<c_void>(),
+            &font,
             text,
             &plain_gids[..seq.len()],
             w,
@@ -556,40 +562,33 @@ impl Fonts {
         };
 
         let (w, advance, pad_l) = if key.face == TextFace::Mono {
-            let cw = if key.wide { self.metrics.cell_w * 2 } else { self.metrics.cell_w };
+            let cw = if key.wide { self.metrics.cell_w.checked_mul(2)? } else { self.metrics.cell_w };
             (cw, cw as f32, 0.0f64)
         } else if key.face == TextFace::MonoSmall {
-            let cw = if key.wide { self.mono_small_cell_w * 2 } else { self.mono_small_cell_w };
+            let cw = if key.wide { self.mono_small_cell_w.checked_mul(2)? } else { self.mono_small_cell_w };
             (cw, cw as f32, 0.0f64)
         } else {
             let adv = advance_of(&font, glyph);
             // 2px horizontal pad on each side prevents italic/kerning overhang clipping in SF Pro!
             let pad = 2.0f64;
-            let bw = (adv.ceil() as usize + 4).max(4).min(self.metrics.cell_w * 4);
+            let bw = (adv.ceil() as usize).checked_add(4)?.min(self.metrics.cell_w.checked_mul(4)?);
             (bw, adv as f32, pad)
         };
 
         let (x, y) = atlas.reserve(w, h)?;
 
-        let mut buf = vec![0u8; w * h];
-        {
-            let space = CGColorSpace::new_device_gray()?;
-            // SAFETY: `buf` is `w * h` bytes (8-bit alpha-only bitmap, kCGImageAlphaOnly = 7);
-            // the `CGContext` is dropped at the end of this block before `buf` is read.
-            let ctx = unsafe {
-                CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, w, Some(&space), 7)
-            }?;
-            CGContext::set_should_antialias(Some(&ctx), true);
-            CGContext::set_allows_font_smoothing(Some(&ctx), false);
-            CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
+        let buf = crate::image_atlas::with_gray_bitmap(w, h, |ctx| {
+            CGContext::set_should_antialias(Some(ctx), true);
+            CGContext::set_allows_font_smoothing(Some(ctx), false);
+            CGContext::set_gray_fill_color(Some(ctx), 1.0, 1.0);
             let mut g = glyph;
             // CoreGraphics origin is bottom-left; baseline sits `descent` above bottom.
             let mut at = CGPoint { x: pad_l, y: h as f64 - baseline };
             // SAFETY: one glyph and one point; `ctx` is a valid bitmap context.
             unsafe {
-                font.draw_glyphs(NonNull::from(&mut g), NonNull::from(&mut at), 1, &ctx);
+                font.draw_glyphs(NonNull::from(&mut g), NonNull::from(&mut at), 1, ctx);
             }
-        }
+        })?;
         if buf.iter().all(|&a| a == 0) {
             return None;
         }
@@ -623,16 +622,19 @@ impl FontBook {
     }
 
     /// The id text runs carry to be drawn at `points`, making that size's set on first use.
+    /// After all 256 ids are taken, new sizes render with the window's font.
     pub fn set_id(&mut self, points: f64) -> FontSetId {
         let bits = points.to_bits();
-        let idx = match self.sets.iter().position(|(b, _)| *b == bits) {
-            Some(idx) => idx,
-            None => {
-                self.sets.push((bits, Fonts::new(points, self.scale)));
-                self.sets.len() - 1
-            }
+        if let Some(idx) = self.sets.iter().position(|(b, _)| *b == bits) {
+            return FontSetId(idx as u8);
+        }
+        let Ok(id) = u8::try_from(self.sets.len()) else {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "blaze-shell: all font ids in use, using window font for {points}pt");
+            return FontSetId::WINDOW;
         };
-        FontSetId(u8::try_from(idx).expect("more than 255 distinct font sizes in one window"))
+        self.sets.push((bits, Fonts::new(points, self.scale)));
+        FontSetId(id)
     }
 
     /// Device-pixel monospace cell of text set at `points`.

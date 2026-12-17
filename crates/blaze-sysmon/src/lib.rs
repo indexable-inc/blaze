@@ -328,21 +328,24 @@ impl<'a> DropWith<Alloc<'a>> for ProcessRow {
     }
 }
 
+#[blaze::pure]
+fn app_stem(component: &str) -> Option<&str> {
+    match component.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case("app") => Some(stem),
+        Some(_) | None => None,
+    }
+}
+
 /// Finds the outermost `.app` bundle directory containing `exe_path`, so nested helper apps
 /// (such as `Google Chrome Helper (GPU).app`) inherit their parent app's icon.
 pub fn extract_app_bundle_path(exe_path: &str) -> Option<&str> {
-    let bytes = exe_path.as_bytes();
-    let mut seg_start = 0usize;
-    while seg_start < bytes.len() {
-        let seg_end = match bytes[seg_start..].iter().position(|&b| b == b'/') {
-            Some(rel) => seg_start + rel,
-            None => bytes.len(),
-        };
-        let seg_len = seg_end - seg_start;
-        if seg_len > 4 && bytes[seg_end - 4..seg_end].eq_ignore_ascii_case(b".app") {
-            return Some(&exe_path[..seg_end]);
+    let mut start = 0;
+    for segment in exe_path.split_inclusive('/') {
+        let component = segment.trim_end_matches('/');
+        if app_stem(component).is_some() {
+            return exe_path.get(..start + component.len());
         }
-        seg_start = seg_end.saturating_add(1);
+        start += segment.len();
     }
     None
 }
@@ -355,11 +358,7 @@ pub fn app_display_name(bundle_path: &str) -> &str {
         Some((_, name)) => name,
         None => trimmed,
     };
-    if last.len() > 4 && last.as_bytes()[last.len() - 4..].eq_ignore_ascii_case(b".app") {
-        &last[..last.len() - 4]
-    } else {
-        last
-    }
+    app_stem(last).unwrap_or(last)
 }
 
 #[inline]
@@ -384,10 +383,7 @@ pub fn path_is_within(path: &str, folder: &str) -> bool {
     if folder == "/" {
         return path.starts_with('/');
     }
-    path == folder
-        || (path.len() > folder.len()
-            && path.starts_with(folder)
-            && path.as_bytes()[folder.len()] == b'/')
+    path == folder || path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Returns `"."` if `path` equals `folder`, the relative subpath (e.g. `"crates/blaze-shell"`)
@@ -408,11 +404,11 @@ pub fn relative_subpath<'a>(path: &'a str, folder: &str) -> &'a str {
         }
         return path;
     }
-    if trimmed_path.len() > trimmed_folder.len()
-        && trimmed_path.starts_with(trimmed_folder)
-        && trimmed_path.as_bytes()[trimmed_folder.len()] == b'/'
+    if let Some(rest) = trimmed_path
+        .strip_prefix(trimmed_folder)
+        .and_then(|suffix| suffix.strip_prefix('/'))
     {
-        let rest = trimmed_path[trimmed_folder.len() + 1..].trim_start_matches('/');
+        let rest = rest.trim_start_matches('/');
         return if rest.is_empty() { "." } else { rest };
     }
     path
@@ -1422,12 +1418,16 @@ impl<'a> MonitorState<'a> {
             children.push(Vec::new());
         }
         let mut roots: Vec<usize> = Vec::new();
-        for i in 0..n {
-            if let Some(p) = parent_idx[i] {
-                children.get_mut_at(p).expect("parent index comes from the PID map").push(i);
-            } else {
-                roots.push(i);
+        for (i, parent) in parent_idx.as_mut_slice().iter_mut().enumerate() {
+            if let Some(p) = *parent {
+                if let Some(list) = children.get_mut_at(p) {
+                    list.push(i);
+                    continue;
+                }
+                // Keep traversal and bottom-up aggregation consistent for orphan nodes.
+                *parent = None;
             }
+            roots.push(i);
         }
 
         // 5. Compute top-down order iteratively so its reverse is a valid bottom-up post-order.

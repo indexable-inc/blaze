@@ -1088,8 +1088,6 @@ impl CellValue {
     pub fn cmp_order(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Null, Self::Null) => Ordering::Equal,
-            (Self::Null, _) => Ordering::Less,
-            (_, Self::Null) => Ordering::Greater,
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             (Self::Int(a), Self::Int(b)) => a.cmp(b),
             (Self::Float(a), Self::Float(b)) => canonical_f64(*a).total_cmp(&canonical_f64(*b)),
@@ -1105,7 +1103,13 @@ impl CellValue {
                 }
                 a.len().cmp(&b.len())
             }
-            (a, b) => a.type_rank().cmp(&b.type_rank()),
+            (Self::Null, Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::Text(_) | Self::List(_))
+            | (Self::Bool(_), Self::Null | Self::Int(_) | Self::Float(_) | Self::Text(_) | Self::List(_))
+            | (Self::Int(_) | Self::Float(_), Self::Null | Self::Bool(_) | Self::Text(_) | Self::List(_))
+            | (Self::Text(_), Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::List(_))
+            | (Self::List(_), Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) | Self::Text(_)) => {
+                self.type_rank().cmp(&other.type_rank())
+            }
         }
     }
 
@@ -1503,16 +1507,11 @@ impl TableValue {
         for _ in 0..right_count {
             columns.push(CompactString::new());
         }
-        let mut pending = &mut columns.as_mut_slice()[self.columns.len()..];
+        let pending = columns.as_mut_slice().iter_mut().skip(self.columns.len());
         let mut next_suffix = BTreeMap::new();
-        for (ri, c) in other.columns.iter().enumerate() {
-            if ri == r_idx && shared_key {
-                continue;
-            }
-            let [candidate, rest @ ..] = pending else {
-                unreachable!("one slot per projected right-hand column");
-            };
-            pending = rest;
+        let projected = other.columns.iter().enumerate()
+            .filter(|(ri, _)| !shared_key || *ri != r_idx);
+        for ((_, c), candidate) in projected.zip(pending) {
             let name = c.as_str();
             if names.insert(name) {
                 candidate.push_str(name);
@@ -1643,9 +1642,10 @@ impl TableValue {
             keys: blaze_tab::KeyOrder::Insertion,
             ..blaze_tab::WriteOptions::COMPACT
         };
-        let rendered = blaze_tab::write_with(&val, opts, alloc)
-            .expect("table depth is bounded by rows, maps and scalar lists");
-        CompactString::from_str(rendered.as_str())
+        match blaze_tab::write_with(&val, opts, alloc) {
+            Ok(rendered) => CompactString::from_str(rendered.as_str()),
+            Err(_) => CompactString::from_str("\"failed to encode Tab table\""),
+        }
     }
 
     /// Render a clean aligned human table over the exact same typed rows (for interactive TTY).
@@ -2070,8 +2070,10 @@ pub(crate) fn push_tab_text(out: &mut CompactString, key: &str) using alloc: All
         out.push('"');
     } else {
         let text = Value::Text(DataString::from_str_in(key, alloc));
-        let encoded = blaze_tab::write(&text, alloc).expect("scalar text has no nesting");
-        out.push_str(encoded.as_str());
+        match blaze_tab::write(&text, alloc) {
+            Ok(encoded) => out.push_str(encoded.as_str()),
+            Err(_) => out.push_str("\"failed to encode Tab text\""),
+        }
     }
 }
 
@@ -2123,7 +2125,8 @@ pub(crate) fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
     let b_trunc = b as i64;
     match a.cmp(&b_trunc) {
         Ordering::Equal => (0.0_f64).total_cmp(&(b - (b_trunc as f64))),
-        other => other,
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
     }
 }
 
@@ -2144,6 +2147,10 @@ pub(crate) fn push_f64(
     use fmt::Write as _;
     // Shortest round-trip decimal, including subnormals with up to 324 fractional digits.
     let mut sb = FixedString::<327>::new();
-    write!(&mut sb, "{val}").expect("f64 display fits in 327 bytes");
-    out.push_str(sb.as_str());
+    if write!(&mut sb, "{val}").is_ok() {
+        out.push_str(sb.as_str());
+    } else {
+        let decimal = blaze_own::format_in!(alloc, "{val}");
+        out.push_str(decimal.as_str());
+    }
 }

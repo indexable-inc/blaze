@@ -146,26 +146,22 @@ impl<'a> Record<'a> {
 
     /// Return a new record with `key` removed (preserves order of remaining keys).
     pub fn without(&self, key: &str) -> Record<'a> {
+        debug_assert_eq!(self.keys.len(), self.values.len());
         if !self.contains_key(key) {
             return self.share();
         }
         let mut out = Record::new(self.alloc());
-        for i in 0..self.len() {
-            let k = self.keys.get(i).unwrap();
+        for (k, v) in self.keys.iter().zip(self.values.iter()) {
             if k.as_ref() != key {
-                out.insert(k.share(), self.values.get(i).unwrap().share());
+                out.insert(k.share(), v.share());
             }
         }
         out
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value<'a>)> {
-        (0..self.len()).map(|i| {
-            (
-                self.keys.get(i).unwrap().as_ref(),
-                self.values.get(i).unwrap(),
-            )
-        })
+        debug_assert_eq!(self.keys.len(), self.values.len());
+        self.keys.iter().map(|key| key.as_ref()).zip(self.values.iter())
     }
 }
 
@@ -363,42 +359,40 @@ impl<'a> Table<'a> {
         self.cell(row, ci)
     }
 
+    fn push_cells(&mut self, mut cell: impl FnMut(usize, &str) -> Value<'a>) {
+        let alloc = self.alloc();
+        for (c, name) in self.columns.iter().enumerate() {
+            let mut col = self.cols.get(c).map(Share::share).unwrap_or_else(|| PVec::new(alloc));
+            while col.len() < self.nrows {
+                col.push(Value::Nothing);
+            }
+            let val = cell(c, name.as_ref());
+            col.push(val);
+            if c == self.cols.len() {
+                self.cols.push(col);
+            } else {
+                self.cols.set(c, col);
+            }
+        }
+        self.nrows = self.nrows.saturating_add(1);
+    }
+
     /// Push a row of values aligned with `self.columns` (missing cells padded with `Nothing`).
     pub fn push_row_values(&mut self, row: &[Value<'a>]) {
-        let ncols = self.columns.len();
-        for c in 0..ncols {
-            let val = row.get(c).map(Share::share).unwrap_or(Value::Nothing);
-            let mut col = self.cols.get(c).unwrap().share();
-            col.push(val);
-            self.cols.set(c, col);
-        }
-        self.nrows += 1;
+        self.push_cells(|c, _| row.get(c).map(Share::share).unwrap_or(Value::Nothing));
     }
 
     /// Push a record as a row, extending columns if the record introduces new keys.
     pub fn push_record(&mut self, rec: &Record<'a>) {
         let alloc = self.alloc();
-        // Ensure any new keys from `rec` get a column padded with `Nothing` for prior rows.
+        // push_cells pads newly introduced columns with Nothing for prior rows.
         for (k, _) in rec.iter() {
             if self.col_index(k).is_none() {
-                let mut new_col = PVec::new(alloc);
-                for _ in 0..self.nrows {
-                    new_col.push(Value::Nothing);
-                }
                 self.columns.push(Rc::from_str_in(k, alloc));
-                self.cols.push(new_col);
                 self.col_display.push(ColDisplay::Auto);
             }
         }
-        let ncols = self.columns.len();
-        for c in 0..ncols {
-            let col_name = self.columns.get(c).unwrap().as_ref();
-            let val = rec.get(col_name).map(Share::share).unwrap_or(Value::Nothing);
-            let mut col = self.cols.get(c).unwrap().share();
-            col.push(val);
-            self.cols.set(c, col);
-        }
-        self.nrows += 1;
+        self.push_cells(|_, name| rec.get(name).map(Share::share).unwrap_or(Value::Nothing));
     }
 
     /// Materialize row `row` as a [`Record`].
@@ -407,12 +401,20 @@ impl<'a> Table<'a> {
             return None;
         }
         let mut rec = Record::new(self.alloc());
-        for c in 0..self.columns.len() {
-            let k = self.columns.get(c).unwrap().share();
+        for (c, name) in self.columns.iter().enumerate() {
             let v = self.cell(row, c).map(Share::share).unwrap_or(Value::Nothing);
-            rec.insert(k, v);
+            rec.insert(name.share(), v);
         }
         Some(rec)
+    }
+
+    pub(crate) fn require_row(&self, index: usize, span: Span) -> Result<Record<'a>, ShellError<'a>> {
+        self.row_record(index).ok_or_else(|| ShellError::formatted(
+            ErrorKind::IndexOutOfBounds,
+            span,
+            format_args!("row index {index} out of bounds for table with {} rows", self.nrows),
+            self.alloc(),
+        ))
     }
 
     /// Project a subset of columns in O(k) (shares each column's persistent vector!).
@@ -422,7 +424,9 @@ impl<'a> Table<'a> {
         let mut cols = PVec::new(alloc);
         let mut col_display = PVec::new(alloc);
         for &n in names {
-            let Some(ci) = self.col_index(n) else {
+            let Some((ci, name, col)) = self.col_index(n).and_then(|ci| {
+                Some((ci, self.columns.get(ci)?, self.cols.get(ci)?))
+            }) else {
                 return Err(ShellError::formatted(
                     ErrorKind::MissingColumn,
                     Span::ZERO,
@@ -430,8 +434,8 @@ impl<'a> Table<'a> {
                     alloc,
                 ));
             };
-            columns.push(self.columns.get(ci).unwrap().share());
-            cols.push(self.cols.get(ci).unwrap().share());
+            columns.push(name.share());
+            cols.push(col.share());
             col_display.push(self.col_display(ci));
         }
         Ok(Table {
@@ -452,12 +456,11 @@ impl<'a> Table<'a> {
         let mut cols = PVec::new(alloc);
         let mut col_display = PVec::new(alloc);
         let mut hidden_mask = 0u64;
-        for c in 0..self.columns.len() {
-            let cname = self.columns.get(c).unwrap();
+        for (c, cname) in self.columns.iter().enumerate() {
             if !names.iter().any(|&drop| drop == cname.as_ref()) {
                 let new_idx = columns.len();
                 columns.push(cname.share());
-                cols.push(self.cols.get(c).unwrap().share());
+                cols.push(self.cols.get(c).map(Share::share).unwrap_or_else(|| PVec::new(alloc)));
                 col_display.push(self.col_display(c));
                 if self.is_col_hidden(c) && new_idx < 64 {
                     hidden_mask |= 1u64 << new_idx;
@@ -595,8 +598,7 @@ impl<'a> CommandOutput<'a> {
     pub fn stream_bytes(&self, stream: OutputStream, alloc: Alloc<'a>) -> Scoped<'a, Vec<u8>> {
         let mut out = Scoped::new(Vec::new(), alloc);
         with alloc = alloc {
-            for i in 0..self.chunks.len() {
-                let ch = self.chunks.get(i).unwrap();
+            for ch in self.chunks.iter() {
                 if ch.stream == stream {
                     out.extend_from_slice(ch.bytes.as_ref());
                 }
@@ -623,13 +625,17 @@ impl<'a> CommandOutput<'a> {
 
     pub fn stdout_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut out = Scoped::new(String::new(), alloc);
-        self.write_stream(OutputStream::Stdout, &mut out, alloc).expect("writing to a string");
+        if self.write_stream(OutputStream::Stdout, &mut out, alloc).is_err() {
+            return Scoped::new(with alloc = alloc { String::from_str("<stdout formatting failed>") }, alloc);
+        }
         out
     }
 
     pub fn stderr_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut out = Scoped::new(String::new(), alloc);
-        self.write_stream(OutputStream::Stderr, &mut out, alloc).expect("writing to a string");
+        if self.write_stream(OutputStream::Stderr, &mut out, alloc).is_err() {
+            return Scoped::new(with alloc = alloc { String::from_str("<stderr formatting failed>") }, alloc);
+        }
         out
     }
 
@@ -654,8 +660,7 @@ impl<'a> CommandOutput<'a> {
         let mut tbl = Table::from_col_names(&["at", "stream", "text"], alloc);
         tbl.set_col_display("at", ColDisplay::Duration);
         tbl.set_col_display("stream", ColDisplay::Status);
-        for i in 0..self.chunks.len() {
-            let ch = self.chunks.get(i).unwrap();
+        for ch in self.chunks.iter() {
             let text_val = match core::str::from_utf8(ch.bytes.as_ref()) {
                 Ok(s) => Value::string(s, alloc),
                 Err(_) => Value::binary(ch.bytes.as_ref(), alloc),
@@ -840,8 +845,8 @@ impl<'a> Value<'a> {
                         ))
                     }
                 },
-                Value::Table(t) => match t.col_index(name.as_ref()) {
-                    Some(ci) => Ok(Value::List(t.cols.get(ci).unwrap().share())),
+                Value::Table(t) => match t.col_index(name.as_ref()).and_then(|ci| t.cols.get(ci)) {
+                    Some(col) => Ok(Value::List(col.share())),
                     None if *optional => Ok(Value::Nothing),
                     None => {
                         Err(ShellError::formatted(
@@ -871,8 +876,8 @@ impl<'a> Value<'a> {
                 Value::List(items) => {
                     // Column extraction across a list of records.
                     let mut out = PVec::new(alloc);
-                    for i in 0..items.len() {
-                        match items.get(i).unwrap() {
+                    for item in items.iter() {
+                        match item {
                             Value::Record(r) => match r.get(name.as_ref()) {
                                 Some(v) => out.push(v.share()),
                                 None if *optional => out.push(Value::Nothing),
@@ -885,8 +890,15 @@ impl<'a> Value<'a> {
                                     ));
                                 }
                             },
-                            _ if *optional => out.push(Value::Nothing),
-                            other => {
+                            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                            | Value::List(_) | Value::Table(_) | Value::Closure(_)
+                            | Value::CellPath(_) | Value::Error(_)) => {
+                                if *optional {
+                                    out.push(Value::Nothing);
+                                    continue;
+                                }
                                 return Err(ShellError::formatted(
                                     ErrorKind::Type,
                                     span,
@@ -967,7 +979,12 @@ impl<'a> Value<'a> {
             | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
             | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
             | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_), _) => None,
+            | Value::CellPath(_) | Value::Error(_),
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => None,
         }
     }
 
@@ -1026,7 +1043,9 @@ impl<'a> Value<'a> {
 
     pub fn to_display_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut s = Scoped::new(String::new(), alloc);
-        self.format_cell(&mut s).expect("formatting a shell value failed");
+        if self.format_cell(&mut s).is_err() {
+            return Scoped::new(with alloc = alloc { String::from_str("<value formatting failed>") }, alloc);
+        }
         s
     }
 
@@ -1035,7 +1054,7 @@ impl<'a> Value<'a> {
     pub fn to_blaze_data(&self, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
         match self.try_to_blaze_data(Span::ZERO, alloc) {
             Ok(data) => data,
-            Err(error) => Value::error(error, alloc).encode_data(alloc),
+            Err(error) => Self::encode_error(&error, alloc),
         }
     }
 
@@ -1046,7 +1065,9 @@ impl<'a> Value<'a> {
     ) -> Result<blaze_data::Value<Alloc<'a>>, ShellError<'a>> {
         // A closure serializes as a scalar. Its captured environment stays local.
         self.check_expansion(span, alloc, None)?;
-        Ok(self.encode_data(alloc))
+        self.encode_data(alloc).map_err(|_| {
+            ShellError::new(ErrorKind::Format, span, "formatting a data value failed", alloc)
+        })
     }
 
     pub(crate) fn check_structure(&self, span: Span, alloc: Alloc<'a>) -> Result<(), ShellError<'a>> {
@@ -1150,12 +1171,19 @@ impl<'a> Value<'a> {
         Some(left)
     }
 
-    fn encode_data(&self, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
+    fn encode_error(error: &ShellError<'a>, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
+        blaze_data::value!(in alloc; {
+            "kind": error.kind.as_str(),
+            "message": error.message.as_str(),
+        })
+    }
+
+    fn encode_data(&self, alloc: Alloc<'a>) -> Result<blaze_data::Value<Alloc<'a>>, fmt::Error> {
         // The data format owns map keys and payloads in its allocator-parameterized containers.
         use blaze_data::ToValue;
         use blaze_own::{String as DataString, Vec as DataVec};
 
-        match self {
+        Ok(match self {
             Value::Nothing => blaze_data::Value::Null,
             Value::Bool(b) => blaze_data::Value::Bool(*b),
             Value::Int(n) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
@@ -1166,7 +1194,7 @@ impl<'a> Value<'a> {
             Value::Duration(Nanos(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Date(_) | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => {
                 let mut text = DataString::new_in(alloc);
-                self.format_cell(&mut text).expect("formatting a data value failed");
+                self.format_cell(&mut text)?;
                 blaze_data::Value::Text(text)
             }
             Value::Binary(b) => blaze_data::Value::Bytes(DataVec::from_slice_in(b.as_ref(), alloc)),
@@ -1176,22 +1204,22 @@ impl<'a> Value<'a> {
                 map.insert(DataString::from_str_in("duration_ns", alloc), o.duration.0.to_value(alloc));
                 for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
                     let mut text = DataString::new_in(alloc);
-                    o.write_stream(stream, &mut text, alloc).expect("writing to a string");
+                    o.write_stream(stream, &mut text, alloc)?;
                     map.insert(DataString::from_str_in(key, alloc), blaze_data::Value::Text(text));
                 }
                 blaze_data::Value::Map(map)
             }
             Value::List(items) => {
                 let mut out = DataVec::with_capacity_in(items.len(), alloc);
-                for i in 0..items.len() {
-                    out.push(items.get(i).unwrap().encode_data(alloc));
+                for item in items.iter() {
+                    out.push(item.encode_data(alloc)?);
                 }
                 blaze_data::Value::List(out)
             }
             Value::Record(rec) => {
                 let mut map = blaze_data::Map::new_in(alloc);
                 for (k, v) in rec.iter() {
-                    map.insert(DataString::from_str_in(k, alloc), v.encode_data(alloc));
+                    map.insert(DataString::from_str_in(k, alloc), v.encode_data(alloc)?);
                 }
                 blaze_data::Value::Map(map)
             }
@@ -1199,20 +1227,19 @@ impl<'a> Value<'a> {
                 let mut out = DataVec::with_capacity_in(t.nrows(), alloc);
                 for r in 0..t.nrows() {
                     let mut map = blaze_data::Map::new_in(alloc);
-                    for c in 0..t.ncols() {
-                        let k = t.columns.get(c).unwrap().as_ref();
-                        let v = t.cell(r, c).unwrap();
-                        map.insert(DataString::from_str_in(k, alloc), v.encode_data(alloc));
+                    for (c, name) in t.columns.iter().enumerate() {
+                        let data = match t.cell(r, c) {
+                            Some(v) => v.encode_data(alloc)?,
+                            None => blaze_data::Value::Null,
+                        };
+                        map.insert(DataString::from_str_in(name.as_ref(), alloc), data);
                     }
                     out.push(blaze_data::Value::Map(map));
                 }
                 blaze_data::Value::List(out)
             }
-            Value::Error(e) => blaze_data::value!(in alloc; {
-                "kind": e.kind.as_str(),
-                "message": e.message.as_str(),
-            }),
-        }
+            Value::Error(e) => Self::encode_error(e, alloc),
+        })
     }
 
     /// Convert a `blaze_data::Value` (from `blaze-json` or `blaze-toml`) into a `blaze-sh` Value,
@@ -1304,7 +1331,12 @@ impl PartialEq for Value<'_> {
             | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
             | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
             | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
-            | Value::CellPath(_) | Value::Error(_), _) => false,
+            | Value::CellPath(_) | Value::Error(_),
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => false,
         }
     }
 }

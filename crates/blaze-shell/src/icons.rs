@@ -102,7 +102,6 @@ pub fn icon_for_record_key(key: &str) -> Option<(Icon, [f32; 4])> {
 }
 
 /// Draw `icon` inside the square box `[x, y, x + s, y + s]` using GPU SDF primitives.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_icon(
     scene: &mut Scene,
     icon: Icon,

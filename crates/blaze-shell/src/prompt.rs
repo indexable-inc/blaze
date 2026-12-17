@@ -396,9 +396,7 @@ pub fn abbreviate_home(cwd: &str, home: &str) -> String {
     if cwd == home_trimmed {
         return "~".to_owned();
     }
-    if let Some(rest) = cwd.strip_prefix(home_trimmed)
-        && rest.starts_with('/')
-    {
+    if let Some(rest) = cwd.strip_prefix(home_trimmed).filter(|s| s.starts_with('/')) {
         return format!("~{rest}");
     }
     cwd.to_owned()
@@ -514,7 +512,9 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
                     | RepoState::AmOrRebase { step: Some(s), total: Some(t) } => {
                         format!("{lbl} {s}/{t}")
                     }
-                    _ => lbl.to_owned(),
+                    RepoState::Clean | RepoState::Merge | RepoState::CherryPick
+                    | RepoState::Revert | RepoState::Bisect | RepoState::Rebase { .. }
+                    | RepoState::Am { .. } | RepoState::AmOrRebase { .. } => lbl.to_owned(),
                 });
                 let c = status.counts;
                 let staged = c.staged();
@@ -579,10 +579,8 @@ pub fn query_blaze_git_status(cwd: &str) -> Option<GitStatusSummary> {
 
                 if !tracked_diff_paths.is_empty() {
                     let diff_stats = read_git_diff_numstat(&head.work_tree, &tracked_diff_paths);
-                    for detail in &mut changed_details {
-                        if detail.tag != "?"
-                            && let Some(&(added, deleted)) = diff_stats.get(detail.path.as_str())
-                        {
+                    for detail in changed_details.iter_mut().filter(|d| d.tag != "?") {
+                        if let Some(&(added, deleted)) = diff_stats.get(detail.path.as_str()) {
                             detail.added_lines = Some(added);
                             detail.deleted_lines = Some(deleted);
                         }
@@ -666,9 +664,7 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
     };
     let res = blaze_sniff::sniff_file(leaf, &head_buf[..n]);
     if matches!(res.label, "Plain text" | "Empty") {
-        if let Some((_, ext)) = leaf.rsplit_once('.')
-            && ext.eq_ignore_ascii_case("env")
-        {
+        if leaf.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("env")) {
             return "Env";
         }
         if sym_meta.is_none() && res.label == "Empty" {
@@ -824,12 +820,10 @@ fn read_git_stash_entries(
         .unwrap_or((0, 0));
 
     let map = STASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock()
-        && let Some(hit) = guard.get(common_dir)
-        && hit.mtime_ns == mtime_ns
-        && hit.len == len
-    {
-        return hit.entries.clone();
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(common_dir).filter(|h| h.mtime_ns == mtime_ns && h.len == len) {
+            return hit.entries.clone();
+        }
     }
 
     let mut entries = Vec::new();
@@ -847,38 +841,39 @@ fn read_git_stash_entries(
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            && out.status.success()
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let mut parts = line.splitn(3, '\t');
-                let (Some(a_s), Some(r_s), Some(path)) = (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                if path.trim().is_empty() {
-                    continue;
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let mut parts = line.splitn(3, '\t');
+                    let (Some(a_s), Some(r_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    if path.trim().is_empty() {
+                        continue;
+                    }
+                    total_files = total_files.saturating_add(1);
+                    let is_binary = a_s == "-" || r_s == "-";
+                    let added = a_s.parse::<u32>().unwrap_or(0);
+                    let removed = r_s.parse::<u32>().unwrap_or(0);
+                    total_added = total_added.saturating_add(added);
+                    total_removed = total_removed.saturating_add(removed);
+                    if files.len() < 8 {
+                        let leaf = path.rsplit('/').next().unwrap_or(path);
+                        let icon = crate::svg_icons::icon_name_for_file(leaf, Some("file"));
+                        files.push(GitStashFileStat {
+                            path: path.to_owned(),
+                            icon,
+                            added,
+                            removed,
+                            is_binary,
+                        });
+                    }
                 }
-                total_files += 1;
-                let is_binary = a_s == "-" || r_s == "-";
-                let added = a_s.parse::<u32>().unwrap_or(0);
-                let removed = r_s.parse::<u32>().unwrap_or(0);
-                total_added = total_added.saturating_add(added);
-                total_removed = total_removed.saturating_add(removed);
-                if files.len() < 8 {
-                    let leaf = path.rsplit('/').next().unwrap_or(path);
-                    let icon = crate::svg_icons::icon_name_for_file(leaf, Some("file"));
-                    files.push(GitStashFileStat {
-                        path: path.to_owned(),
-                        icon,
-                        added,
-                        removed,
-                        is_binary,
-                    });
-                }
+                // Sort by largest churn first so the most meaningful files show at the top.
+                files.sort_by_key(|f| core::cmp::Reverse(u64::from(f.added) + u64::from(f.removed)));
             }
-            // Sort by largest churn first so the most meaningful files show at the top.
-            files.sort_by(|a, b| (b.added + b.removed).cmp(&(a.added + a.removed)));
         }
 
         entries.push(GitStashEntry {
@@ -934,9 +929,7 @@ fn read_local_branches(common_dir: &Path, current: &str, limit: usize) -> Vec<St
             if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
                 continue;
             }
-            if let Some((_, refname)) = line.split_once(' ')
-                && let Some(branch) = refname.strip_prefix("refs/heads/")
-            {
+            if let Some(branch) = line.split_once(' ').and_then(|(_, name)| name.strip_prefix("refs/heads/")) {
                 names.push(branch.to_owned());
             }
         }
@@ -992,11 +985,10 @@ fn resolve_git_ref_oid(git_dir: &Path, common_dir: &Path, refname: &str) -> Opti
             if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
                 continue;
             }
-            if let Some((oid, name)) = line.split_once(' ')
-                && name == current
-                && is_git_oid_hex(oid)
-            {
-                return Some(oid.to_owned());
+            if let Some((oid, name)) = line.split_once(' ') {
+                if name == current && is_git_oid_hex(oid) {
+                    return Some(oid.to_owned());
+                }
             }
         }
         return None;
@@ -1088,13 +1080,12 @@ fn read_branch_relation(
         pick_base_branch_ref(&head.common_dir, current_branch, detached)?;
 
     let cache = BRANCH_REL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&head.work_tree)
-        && hit.head_oid == head_oid
-        && hit.base_ref == base_ref
-        && hit.base_oid == base_oid
-    {
-        return hit.relation.clone();
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&head.work_tree) {
+            if hit.head_oid == head_oid && hit.base_ref == base_ref && hit.base_oid == base_oid {
+                return hit.relation.clone();
+            }
+        }
     }
 
     let (ahead, behind, merge_base_oid) = if head_oid == base_oid {
@@ -1566,14 +1557,11 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
                 [] => {}
                 ["-n", n] => limit = n.parse().ok()?,
                 [tok] => {
-                    if let Some(d) = tok.strip_prefix("-n").or_else(|| tok.strip_prefix('-'))
-                        && !d.is_empty()
-                        && d.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        limit = d.parse().ok()?;
-                    } else {
+                    let d = tok.strip_prefix("-n").or_else(|| tok.strip_prefix('-'))?;
+                    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_digit()) {
                         return None;
                     }
+                    limit = d.parse().ok()?;
                 }
                 _ => return None,
             }
@@ -1701,7 +1689,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             for r in &rows {
                 let st_buf = [r.status as u8];
                 let st_str = core::str::from_utf8(&st_buf).unwrap_or("M");
-                let total = r.insertions + r.deletions;
+                let total = r.insertions.saturating_add(r.deletions);
                 let scale = if total > 24 { 24.0 / total as f32 } else { 1.0 };
                 let plus_n = ((r.insertions as f32 * scale).round() as usize).min(24);
                 let minus_n = ((r.deletions as f32 * scale).round() as usize).min(24 - plus_n);
@@ -1792,12 +1780,10 @@ fn load_cached_index_paths(git_dir: &Path) -> Option<Arc<Vec<String>>> {
         .map_or(0, |d| d.as_nanos());
 
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock()
-        && let Some(hit) = guard.get(git_dir)
-        && hit.mtime_ns == mtime_ns
-        && hit.len == len
-    {
-        return Some(Arc::clone(&hit.paths));
+    if let Ok(guard) = map.lock() {
+        if let Some(hit) = guard.get(git_dir).filter(|h| h.mtime_ns == mtime_ns && h.len == len) {
+            return Some(Arc::clone(&hit.paths));
+        }
     }
 
     let bytes = fs::read(&index_path).ok()?;
@@ -1949,10 +1935,10 @@ pub fn git_ls_entry_statuses(
     // Build IgnoreStack from global ignore, `.git/info/exclude`, and `.gitignore` chain down to `dir`.
     let alloc = Alloc::global();
     let mut ignore = blaze_git::ignore::IgnoreStack::new(blaze_git::Limits::SHIPPED, alloc);
-    if let Ok(home) = std::env::var("HOME")
-        && let Ok(bytes) = fs::read(Path::new(&home).join(".config/git/ignore"))
-    {
-        ignore.set_global_exclude(&bytes, NoPlant);
+    if let Ok(home) = std::env::var("HOME") {
+        if let Ok(bytes) = fs::read(Path::new(&home).join(".config/git/ignore")) {
+            ignore.set_global_exclude(&bytes, NoPlant);
+        }
     }
     if let Ok(bytes) = fs::read(head.common_dir.join("info/exclude")) {
         ignore.set_info_exclude(&bytes, NoPlant);

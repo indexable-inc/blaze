@@ -273,8 +273,10 @@ impl<'a> DocNode<'a> {
     /// otherwise the plain status badge (`current`, `plan`, `record`, `superseded`, `unmarked`).
     pub fn effective_status<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
         with alloc = alloc {
-            if let Some(phase) = self.phase.as_ref().filter(|p| self.status == DocStatus::Plan && !p.is_empty()) {
-                return Text::formatted(format_args!("plan:{}", phase.as_str()));
+            if self.status == DocStatus::Plan {
+                if let Some(phase) = self.phase.as_ref().filter(|p| !p.is_empty()) {
+                    return Text::formatted(format_args!("plan:{}", phase.as_str()));
+                }
             }
             Text::from_str(self.status.as_str())
         }
@@ -553,13 +555,13 @@ impl<'a> CtxIndex<'a> {
         let mut out = KbSummary::default();
         for n in self.notes.as_slice() {
             if n.fresh {
-                out.fresh += 1;
+                out.fresh = out.fresh.saturating_add(1);
             } else {
-                out.stale += 1;
+                out.stale = out.stale.saturating_add(1);
             }
             match n.kind {
-                NoteKind::DeadEnd => out.dead_ends += 1,
-                NoteKind::Baseline => out.baselines += 1,
+                NoteKind::DeadEnd => out.dead_ends = out.dead_ends.saturating_add(1),
+                NoteKind::Baseline => out.baselines = out.baselines.saturating_add(1),
                 NoteKind::Invariant | NoteKind::Gotcha | NoteKind::Howto => {}
             }
         }
@@ -603,14 +605,13 @@ impl<'a> CtxIndex<'a> {
                 let previous = existing.and_then(|old| prev_crates.get(snap.dir).map(|&i| &old.crates[i]));
                 if let Some(node) = previous.filter(|node| node.hash == hash) {
                     crates.push(node.clone_in(alloc));
-                    reused += 1;
+                    reused = reused.saturating_add(1);
                 } else {
                     crates.push(parse_crate(snap, is_excluded, hash));
-                    reindexed += 1;
+                    reindexed = reindexed.saturating_add(1);
                 }
             }
-            bstd::sort::sort_stable_by_in(alloc, crates.as_mut_slice(), |a, b| a.name < b.name)
-                .expect("sorting indexed crates");
+            crates.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
 
             // 2. Docs.
             let mut docs = Scratch::with_capacity(snapshot.docs.len());
@@ -620,14 +621,13 @@ impl<'a> CtxIndex<'a> {
                 let previous = existing.and_then(|old| prev_docs.get(snap.path).map(|&i| &old.docs[i]));
                 if let Some(node) = previous.filter(|node| node.hash == hash) {
                     docs.push(node.clone_in(alloc));
-                    reused += 1;
+                    reused = reused.saturating_add(1);
                 } else {
                     docs.push(parse_doc(snap, hash));
-                    reindexed += 1;
+                    reindexed = reindexed.saturating_add(1);
                 }
             }
-            bstd::sort::sort_stable_by_in(alloc, docs.as_mut_slice(), |a, b| a.path < b.path)
-                .expect("sorting indexed documents");
+            docs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
             // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
             let mut anchors: ABTreeMap<'a, Text<'a>, [u8; 32]> = ABTreeMap::new_in(alloc);
@@ -666,7 +666,7 @@ impl<'a> CtxIndex<'a> {
                             if n.path.as_str() == snap.path {
                                 alive_note_ids.insert(Text::from_str(n.id.as_str()));
                                 notes.push(n.clone_in(alloc));
-                                reused += 1;
+                                reused = reused.saturating_add(1);
                             }
                         }
                         reused_from_file = true;
@@ -677,46 +677,42 @@ impl<'a> CtxIndex<'a> {
                     for n in parsed {
                         alive_note_ids.insert(Text::from_str(n.id.as_str()));
                         notes.push(n);
-                        reindexed += 1;
+                        reindexed = reindexed.saturating_add(1);
                     }
                 }
             }
-            bstd::sort::sort_stable_by_in(alloc, notes.as_mut_slice(), |a, b| {
-                (&a.path, a.line, &a.id) < (&b.path, b.line, &b.id)
-            })
-            .expect("sorting indexed notes");
+            notes.sort_unstable_by(|a, b| {
+                (&a.path, a.line, &a.id).cmp(&(&b.path, b.line, &b.id))
+            });
 
             // Wait for the entire snapshot: a later duplicate invalidates an earlier match.
             let dim = existing.map_or(0, |old| old.embeddings.dim());
-            let mut embeddings = EmbeddingStore::with_dim_in(dim, alloc);
-            if let Some(old) = existing.filter(|old| !old.embeddings.is_empty()) {
+            let embeddings = if let Some(old) = existing.filter(|old| !old.embeddings.is_empty()) {
                 let previous = embedding_inputs(old.crates.as_slice(), old.docs.as_slice(), old.notes.as_slice(), alloc);
                 let current = embedding_inputs(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc);
-                for (&id, input) in current.iter() {
-                    if let Some(vector) = old.embeddings.get(id) {
-                        if previous.get(id).is_some_and(|prev| input.unchanged(prev)) {
-                            embeddings.insert(id, vector).expect("validated vector from same-dimension store");
-                        }
-                    }
-                }
-            }
+                old.embeddings.clone_filtered_in(alloc, |id| {
+                    current.get(id).zip(previous.get(id)).is_some_and(|(input, prev)| input.unchanged(prev))
+                })
+            } else {
+                EmbeddingStore::with_dim_in(dim, alloc)
+            };
 
             // Count removed paths/notes from previous index.
             let mut removed = 0u32;
             if let Some(old) = existing {
                 for c in old.crates.as_slice() {
                     if !alive_paths.contains(c.path.as_str()) {
-                        removed += 1;
+                        removed = removed.saturating_add(1);
                     }
                 }
                 for d in old.docs.as_slice() {
                     if !alive_paths.contains(d.path.as_str()) {
-                        removed += 1;
+                        removed = removed.saturating_add(1);
                     }
                 }
                 for n in old.notes.as_slice() {
                     if !alive_note_ids.contains(n.id.as_str()) {
-                        removed += 1;
+                        removed = removed.saturating_add(1);
                     }
                 }
             }
@@ -1686,18 +1682,13 @@ fn parse_kb_jsonl<'a>(
 
         // Freshness check against `anchor_sha256`.
         let fresh = match source {
-            KbSource::Facts => {
-                let scope = json_str(map, "scope");
-                match map.get("path_hashes") {
-                    Some(Value::Map(ph)) if !ph.is_empty() => path_hashes_all_match(ph, anchors),
-                    Some(Value::Map(_)) | None => scope == Some("host"),
-                    Some(_) => false,
-                }
-            }
-            KbSource::DeadEnds => match map.get("path_hashes") {
+            KbSource::Facts | KbSource::DeadEnds => match map.get("path_hashes") {
                 Some(Value::Map(ph)) if !ph.is_empty() => path_hashes_all_match(ph, anchors),
-                Some(Value::Map(_)) | None => true,
-                Some(_) => false,
+                Some(Value::Map(_)) | None => {
+                    matches!(source, KbSource::DeadEnds) || json_str(map, "scope") == Some("host")
+                }
+                Some(Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                    | Value::Text(_) | Value::Bytes(_) | Value::List(_)) => false,
             },
             KbSource::Baselines => true,
         };
@@ -1784,8 +1775,8 @@ fn parse_kb_jsonl<'a>(
                         (Some(w), Some(r), Some(n)) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB — {n}")),
                         (Some(w), Some(r), None) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB")),
                         (Some(w), None, Some(n)) => Text::formatted(format_args!("{workload}: {w} ms — {n}")),
-                        (None, _, Some(n)) => Text::formatted(format_args!("{workload}: {n}")),
-                        (None, _, None) | (Some(_), None, None) => Text::from_str(workload),
+                        (None, Some(_) | None, Some(n)) => Text::formatted(format_args!("{workload}: {n}")),
+                        (None, Some(_) | None, None) | (Some(_), None, None) => Text::from_str(workload),
                     };
                     summary = clean_single_line(raw_sum.as_str(), 220);
                 }
@@ -1987,9 +1978,9 @@ fn build_domains<'a>(
         ensure(&mut by_domain, c.domain.as_str());
         if let Some(acc) = by_domain.get_mut(c.domain.as_str()) {
             match c.status {
-                CrateStatus::Live => acc.live += 1,
-                CrateStatus::Parked => acc.parked += 1,
-                CrateStatus::Experimental => acc.experimental += 1,
+                CrateStatus::Live => acc.live = acc.live.saturating_add(1),
+                CrateStatus::Parked => acc.parked = acc.parked.saturating_add(1),
+                CrateStatus::Experimental => acc.experimental = acc.experimental.saturating_add(1),
             }
             let deg = in_degree.get(c.id.as_str()).copied().unwrap_or(0);
             acc.crates.push((deg, Text::from_str(c.name.as_str())));
@@ -2011,9 +2002,9 @@ fn build_domains<'a>(
     for n in notes {
         ensure(&mut by_domain, n.domain.as_str());
         if let Some(acc) = by_domain.get_mut(n.domain.as_str()) {
-            acc.note_count += 1;
+            acc.note_count = acc.note_count.saturating_add(1);
             if n.fresh {
-                acc.kb_fresh += 1;
+                acc.kb_fresh = acc.kb_fresh.saturating_add(1);
             }
         }
     }

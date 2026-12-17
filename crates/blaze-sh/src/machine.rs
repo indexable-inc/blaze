@@ -419,8 +419,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         span: Span,
     ) -> Result<Answer<'a>, Control<'a>> {
         self.charge(1, span)?;
-        if self.answer_cursor < self.answers.len() {
-            let (ans, failure_code) = self.answers[self.answer_cursor].clone();
+        if let Some((ans, failure_code)) = self.answers.get(self.answer_cursor).cloned() {
             self.answer_cursor += 1;
             if let Answer::Err(mut err) = ans {
                 self.state.last_exit = failure_code;
@@ -607,9 +606,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         match iterable {
             Value::Nothing => Ok(()),
             Value::List(items) => {
-                for i in 0..items.len() {
+                for value in items.iter() {
                     self.charge(1, span)?;
-                    let item = items.get(i).unwrap().share();
+                    let item = value.share();
                     match self.eval_block_scoped(body, Value::Nothing, &[(var, item)]) {
                         Ok(_) => {}
                         Err(Control::Break(_)) => break,
@@ -622,7 +621,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Value::Table(t) => {
                 for r in 0..t.nrows() {
                     self.charge(1, span)?;
-                    let item = Value::Record(t.row_record(r).unwrap());
+                    let item = Value::Record(t.require_row(r, span).map_err(Control::Error)?);
                     match self.eval_block_scoped(body, Value::Nothing, &[(var, item)]) {
                         Ok(_) => {}
                         Err(Control::Break(_)) => break,
@@ -686,8 +685,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     ) -> Result<(), Control<'a>> {
         let alloc = self.alloc;
         // `$env.VAR = value`
-        if target.var.as_ref() == "env" && target.path.len() == 1 {
-            if let PathKey::Field(key) = &target.path[0].key {
+        if target.var.as_ref() == "env" {
+            if let [PathStep { key: PathKey::Field(key), .. }] = target.path.as_slice() {
                 if matches!(key.as_ref(), "PWD" | "LAST_EXIT") {
                     return Err(Control::Error(ShellError::formatted(
                         ErrorKind::Immutable, span, format_args!("the shell manages `$env.{}`", key.as_ref()), alloc,
@@ -772,7 +771,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         span: Span,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
-        let (first, rest) = (&steps[0], &steps[1..]);
+        let Some((first, rest)) = steps.split_first() else {
+            return self.apply_assign_op(op, container, rhs, span);
+        };
         match (&first.key, container) {
             (PathKey::Field(name), Value::Record(mut rec)) => {
                 if rest.is_empty() {
@@ -813,11 +814,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 Ok(Value::List(items))
             }
             (PathKey::Index(row), Value::Table(mut table)) => {
-                let Some(rec) = table.row_record(*row) else {
-                    return Err(Control::Error(ShellError::formatted(
-                        ErrorKind::IndexOutOfBounds, first.span, format_args!("row index {} out of bounds for table with {} rows", row, table.nrows()), alloc,
-                    )));
-                };
+                let rec = table.require_row(*row, first.span).map_err(Control::Error)?;
                 let updated_rec = if rest.is_empty() {
                     self.apply_assign_op(op, Value::Record(rec), rhs, span)?
                 } else {
@@ -831,16 +828,29 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         alloc,
                     )));
                 };
-                for c in 0..table.ncols() {
-                    let cname = table.columns.get(c).unwrap().as_ref();
+                for (c, name) in table.columns.iter().enumerate() {
+                    let cname = name.as_ref();
                     let cell = new_rec.get(cname).map(Share::share).unwrap_or(Value::Nothing);
-                    let mut col = table.cols.get(c).unwrap().share();
-                    col.set(*row, cell);
+                    let Some(mut col) = table.cols.get(c).map(Share::share) else {
+                        return Err(Control::Error(ShellError::formatted(
+                            ErrorKind::MissingColumn, first.span, format_args!("missing table column `{cname}`"), alloc,
+                        )));
+                    };
+                    if col.set(*row, cell).is_none() {
+                        return Err(Control::Error(ShellError::formatted(
+                            ErrorKind::IndexOutOfBounds, first.span, format_args!("missing row {row} in column `{cname}`"), alloc,
+                        )));
+                    }
                     table.cols.set(c, col);
                 }
                 Ok(Value::Table(table))
             }
-            (_, other) => {
+            (PathKey::Field(_) | PathKey::Index(_),
+            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_))) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, first.span, format_args!("cannot assign through path on {}", other.type_name()), alloc,
                 )))
@@ -1238,14 +1248,13 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Value::Nothing => Ok(Value::List(PVec::new(alloc))),
             Value::List(items) => {
                 let mut out = PVec::new(alloc);
-                for i in 0..items.len() {
+                for item in items.iter() {
                     self.charge(1, span)?;
-                    match items.get(i).unwrap() {
+                    match item {
                         Value::Nothing => {}
                         Value::List(inner) => {
-                            for j in 0..inner.len() {
+                            for v in inner.iter() {
                                 self.charge(1, span)?;
-                                let v = inner.get(j).unwrap();
                                 if !matches!(v, Value::Nothing) {
                                     out.push(v.share());
                                 }
@@ -1304,6 +1313,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         span: Span,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
+        let out_of_bounds = || Control::Error(ShellError::new(
+            ErrorKind::IndexOutOfBounds, span, "index out of bounds", alloc,
+        ));
         match index {
             Value::String(k) => {
                 let member = PathMember::Field { name: k, optional: false };
@@ -1312,34 +1324,30 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Value::Int(i) => {
                 let resolve_idx = |len: usize| -> Result<usize, Control<'a>> {
                     let pos = if i < 0 {
-                        (len as i64).checked_add(i)
+                        let distance = usize::try_from(i.unsigned_abs()).map_err(|_| out_of_bounds())?;
+                        len.checked_sub(distance)
                     } else {
-                        Some(i)
+                        Some(usize::try_from(i).map_err(|_| out_of_bounds())?)
                     };
                     match pos {
-                        Some(p) if p >= 0 && p < len as i64 => Ok(p as usize),
-                        Some(_) | None => Err(Control::Error(ShellError::new(
-                            ErrorKind::IndexOutOfBounds,
-                            span,
-                            "index out of bounds",
-                            alloc,
-                        ))),
+                        Some(p) if p < len => Ok(p),
+                        Some(_) | None => Err(out_of_bounds()),
                     }
                 };
                 match val {
                     Value::List(l) => {
                         let idx = resolve_idx(l.len())?;
-                        Ok(l.get(idx).unwrap().share())
+                        l.get(idx).map(Share::share).ok_or_else(out_of_bounds)
                     }
                     Value::Table(t) => {
                         let idx = resolve_idx(t.nrows())?;
-                        Ok(Value::Record(t.row_record(idx).unwrap()))
+                        t.require_row(idx, span).map(Value::Record).map_err(Control::Error)
                     }
                     Value::String(s) => {
                         self.charge_bytes(s.len(), span)?;
                         let len = s.as_ref().chars().count();
                         let idx = resolve_idx(len)?;
-                        let ch = s.as_ref().chars().nth(idx).unwrap();
+                        let ch = s.as_ref().chars().nth(idx).ok_or_else(out_of_bounds)?;
                         let mut buf = [0u8; 4];
                         Ok(Value::string(ch.encode_utf8(&mut buf), alloc))
                     }
@@ -1352,7 +1360,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             Value::Range(r) => {
                 let clamp_bounds = |len: usize| -> (usize, usize) {
-                    let n = len as i64;
+                    let n = i64::try_from(len).unwrap_or(i64::MAX);
                     let start_i = if r.start < 0 { (n + r.start).max(0) } else { r.start.min(n) };
                     let end_i = match r.end {
                         None => n,
@@ -1372,7 +1380,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         let mut out = PVec::new(alloc);
                         for idx in s..e {
                             self.charge(1, span)?;
-                            out.push(l.get(idx).unwrap().share());
+                            out.push(l.get(idx).ok_or_else(out_of_bounds)?.share());
                         }
                         Ok(Value::List(out))
                     }
@@ -1381,7 +1389,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         let mut out = t.empty_like();
                         for idx in s..e {
                             self.charge(1, span)?;
-                            out.push_record(&t.row_record(idx).unwrap());
+                            out.push_record(&t.require_row(idx, span).map_err(Control::Error)?);
                         }
                         Ok(Value::Table(out))
                     }
@@ -1390,8 +1398,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         let len = st.as_ref().chars().count();
                         let (s, e) = clamp_bounds(len);
                         let start = st.chars().take(s).map(char::len_utf8).sum::<usize>();
-                        let width = st[start..].chars().take(e.saturating_sub(s)).map(char::len_utf8).sum::<usize>();
-                        Ok(Value::string(&st[start..start + width], alloc))
+                        let tail = st.as_ref().get(start..).ok_or_else(out_of_bounds)?;
+                        let width = tail.chars().take(e.saturating_sub(s)).map(char::len_utf8).sum::<usize>();
+                        Ok(Value::string(tail.get(..width).ok_or_else(out_of_bounds)?, alloc))
                     }
                     other => {
                         Err(Control::Error(ShellError::formatted(
@@ -1421,7 +1430,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let mut out = t.empty_like();
                 for r in 0..t.nrows() {
                     self.charge(1, span)?;
-                    let rec = t.row_record(r).unwrap();
+                    let rec = t.require_row(r, span).map_err(Control::Error)?;
                     let keep = self.eval_expr_with_row(pred, Value::Record(rec.share()))?;
                     if keep.is_truthy() {
                         out.push_record(&rec);
@@ -1431,9 +1440,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             Value::List(items) => {
                 let mut out = PVec::new(alloc);
-                for i in 0..items.len() {
+                for value in items.iter() {
                     self.charge(1, span)?;
-                    let item = items.get(i).unwrap().share();
+                    let item = value.share();
                     let keep = self.eval_expr_with_row(pred, item.share())?;
                     if keep.is_truthy() {
                         out.push(item);
@@ -1483,7 +1492,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let mut out = Table::new(cols, alloc);
                 for r in 0..t.nrows() {
                     self.charge(1, span)?;
-                    let row = Value::Record(t.row_record(r).unwrap());
+                    let row = Value::Record(t.require_row(r, span).map_err(Control::Error)?);
                     let projected = eval_one_row(self, row)?;
                     out.push_record(&projected);
                 }
@@ -1495,9 +1504,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     cols.push(name.share());
                 }
                 let mut out = Table::new(cols, alloc);
-                for i in 0..items.len() {
+                for value in items.iter() {
                     self.charge(1, span)?;
-                    let item = items.get(i).unwrap().share();
+                    let item = value.share();
                     let projected = eval_one_row(self, item)?;
                     out.push_record(&projected);
                 }
@@ -1582,9 +1591,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Ok(with alloc = alloc { concat_text(a.as_ref(), b.as_ref()) })
                 }
                 (Value::List(mut a), Value::List(b)) => {
-                    for i in 0..b.len() {
+                    for item in b.iter() {
                         self.charge(1, span)?;
-                        a.push(b.get(i).unwrap().share());
+                        a.push(item.share());
                     }
                     Ok(Value::List(a))
                 }
@@ -1941,9 +1950,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let found = match &rhs {
                     Value::List(items) => {
                         let mut hit = false;
-                        for i in 0..items.len() {
+                        for item in items.iter() {
                             self.charge(1, span)?;
-                            if items.get(i).unwrap() == &lhs {
+                            if item == &lhs {
                                 hit = true;
                                 break;
                             }
@@ -2007,17 +2016,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             BinaryOp::StartsWith => match (lhs.as_str(), rhs.as_str()) {
                 (Some(a), Some(b)) => Ok(Value::Bool(a.starts_with(b))),
-                (None, _) | (Some(_), None) => binary_type_err("starts-with", &lhs, &rhs, span, alloc),
+                (None, Some(_) | None) | (Some(_), None) => binary_type_err("starts-with", &lhs, &rhs, span, alloc),
             },
             BinaryOp::EndsWith => match (lhs.as_str(), rhs.as_str()) {
                 (Some(a), Some(b)) => Ok(Value::Bool(a.ends_with(b))),
-                (None, _) | (Some(_), None) => binary_type_err("ends-with", &lhs, &rhs, span, alloc),
+                (None, Some(_) | None) | (Some(_), None) => binary_type_err("ends-with", &lhs, &rhs, span, alloc),
             },
             BinaryOp::Append => match (lhs, rhs) {
                 (Value::List(mut a), Value::List(b)) => {
-                    for i in 0..b.len() {
+                    for item in b.iter() {
                         self.charge(1, span)?;
-                        a.push(b.get(i).unwrap().share());
+                        a.push(item.share());
                     }
                     Ok(Value::List(a))
                 }
@@ -2033,7 +2042,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     }
                     for r in 0..b.nrows() {
                         self.charge(1, span)?;
-                        a.push_record(&b.row_record(r).unwrap());
+                        a.push_record(&b.require_row(r, span).map_err(Control::Error)?);
                     }
                     Ok(Value::Table(a))
                 }
@@ -2203,16 +2212,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
         }
 
-        let stdin = input.as_ref().map(|value| match value {
-            Value::Nothing => Scoped::new(Vec::new(), alloc),
-            Value::Binary(b) => Scoped::new(with alloc = alloc { Vec::from_slice(b.as_ref()) }, alloc),
-            Value::Output(o) => o.stdout_bytes(alloc),
-            Value::String(s) => Scoped::new(with alloc = alloc { Vec::from_slice(s.as_bytes()) }, alloc),
-            other => {
-                let text = to_text_string(other, alloc);
-                Scoped::new(with alloc = alloc { Vec::from_slice(text.as_bytes()) }, alloc)
+        let stdin = match input.as_ref() {
+            None => None,
+            Some(Value::Nothing) => Some(Scoped::new(Vec::new(), alloc)),
+            Some(Value::Binary(b)) => Some(Scoped::new(with alloc = alloc { Vec::from_slice(b.as_ref()) }, alloc)),
+            Some(Value::Output(o)) => Some(o.stdout_bytes(alloc)),
+            Some(Value::String(s)) => Some(Scoped::new(with alloc = alloc { Vec::from_slice(s.as_bytes()) }, alloc)),
+            Some(other) => {
+                let text = to_text_string(other, call.head_span, alloc).map_err(Control::Error)?;
+                Some(Scoped::new(with alloc = alloc { Vec::from_slice(text.as_bytes()) }, alloc))
             }
-        });
+        };
 
         if let Some(bytes) = &stdin {
             self.charge_bytes(bytes.len(), call.head_span)?;
@@ -2277,8 +2287,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
         let mut parsed = crate::parse::parse(expansion, alloc).map_err(Control::Error)?;
         // Append invocation args onto the expanded head call if applicable.
-        if parsed.stmts.len() == 1 && !call.args.is_empty() {
-            if let Stmt::Expr(expr) = &mut parsed.stmts[0] {
+        if !call.args.is_empty() {
+            if let [Stmt::Expr(expr)] = parsed.stmts.as_mut_slice() {
                 if let ExprKind::Call(target) = &mut expr.kind {
                     for arg in call.args.iter() {
                         with alloc = alloc { target.args.push(arg.clone()); }
@@ -2331,8 +2341,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         let mut pos_vals = Scoped::new(Vec::new(), alloc);
         let mut flag_vals = Scoped::new(Vec::new(), alloc);
         let mut arg_i = 0usize;
-        while arg_i < call.args.len() {
-            match &call.args[arg_i] {
+        while let Some(arg) = call.args.get(arg_i) {
+            match arg {
                 CallArg::Positional(e) => {
                     let v = self.eval_expr_inner(e, None, false)?;
                     with alloc = alloc { pos_vals.push((v, e.span)); }
@@ -2396,8 +2406,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 ParamKind::Rest => {
                     let mut rest = PVec::new(alloc);
-                    while pos_idx < pos_vals.len() {
-                        rest.push(pos_vals[pos_idx].0.share());
+                    while let Some((value, _)) = pos_vals.get(pos_idx) {
+                        rest.push(value.share());
                         pos_idx += 1;
                     }
                     Value::List(rest)
@@ -2462,8 +2472,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         let alloc = self.alloc;
         let input_json = to_json_string(&input, true, span, alloc).map_err(Control::Error)?;
         let mut prior_cells = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.rust_cells.len()) }, alloc);
-        for i in 0..self.state.rust_cells.len() {
-            with alloc = alloc { prior_cells.push(self.state.rust_cells.get(i).unwrap().code.share()); }
+        for cell in self.state.rust_cells.iter() {
+            with alloc = alloc { prior_cells.push(cell.code.share()); }
         }
         let req = Request::EvalRust {
             prior_cells,

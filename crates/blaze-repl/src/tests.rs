@@ -1582,7 +1582,8 @@ fn session_wire_validates_names_paths_and_round_trips_frames() {
                 assert_eq!(format, crate::OutputFormat::Tab);
                 code.free();
             }
-            other => {
+            other @ (crate::SessionRequest::Reset | crate::SessionRequest::Close
+                | crate::SessionRequest::Ping) => {
                 other.free();
                 panic!("expected Eval");
             }

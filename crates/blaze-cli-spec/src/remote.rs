@@ -1030,8 +1030,8 @@ impl<'b> JsonScanner<'b> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.input.len() {
-            match self.input[self.pos] {
+        while let Some(&byte) = self.input.get(self.pos) {
+            match byte {
                 b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
                 _ => break,
             }
@@ -1055,7 +1055,7 @@ impl<'b> JsonScanner<'b> {
 
     fn consume_literal(&mut self, lit: &[u8]) -> bool {
         self.skip_ws();
-        if self.input[self.pos..].starts_with(lit) {
+        if self.input.get(self.pos..).is_some_and(|rest| rest.starts_with(lit)) {
             self.pos += lit.len();
             true
         } else {
@@ -1175,10 +1175,11 @@ impl<'b> JsonScanner<'b> {
         }
         let start = self.pos + 1;
         let mut i = start;
-        while i < self.input.len() {
-            let b = self.input[i];
+        while let Some(&b) = self.input.get(i) {
             if b == b'"' {
-                let s = core::str::from_utf8(&self.input[start..i]).ok()?;
+                let Ok(s) = core::str::from_utf8(self.input.get(start..i)?) else {
+                    return None;
+                };
                 self.pos = i + 1;
                 return Some(s);
             }
@@ -1232,11 +1233,10 @@ impl<'b> JsonScanner<'b> {
         }
         let mut chunk_start = self.pos;
 
-        while self.pos < self.input.len() {
-            let b = self.input[self.pos];
+        while let Some(&b) = self.input.get(self.pos) {
             if matches!(b, b'"' | b'\\') {
                 if self.pos > chunk_start {
-                    let Ok(s) = core::str::from_utf8(&self.input[chunk_start..self.pos]) else {
+                    let Ok(s) = core::str::from_utf8(self.input.get(chunk_start..self.pos)?) else {
                         return None;
                     };
                     emit(s);
@@ -1258,7 +1258,7 @@ impl<'b> JsonScanner<'b> {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
                             // High surrogate: consume paired low surrogate if present.
-                            if self.input[self.pos..].starts_with(b"\\u") {
+                            if self.input.get(self.pos..)?.starts_with(b"\\u") {
                                 let saved = self.pos;
                                 self.pos += 2;
                                 if let Some(low) = self.parse_hex4().filter(|low| (0xDC00..=0xDFFF).contains(low))
@@ -1295,11 +1295,9 @@ impl<'b> JsonScanner<'b> {
     }
 
     fn parse_hex4(&mut self) -> Option<u16> {
-        if self.pos + 4 > self.input.len() {
-            return None;
-        }
+        let end = self.pos.checked_add(4)?;
         let mut val = 0u16;
-        for &b in &self.input[self.pos..self.pos + 4] {
+        for &b in self.input.get(self.pos..end)? {
             let digit = match b {
                 b'0'..=b'9' => (b - b'0') as u16,
                 b'a'..=b'f' => (b - b'a' + 10) as u16,
@@ -1308,7 +1306,7 @@ impl<'b> JsonScanner<'b> {
             };
             val = (val << 4) | digit;
         }
-        self.pos += 4;
+        self.pos = end;
         Some(val)
     }
 
@@ -1323,7 +1321,7 @@ impl<'b> JsonScanner<'b> {
         if !first.is_ascii_digit() {
             return Some(None);
         }
-        let Ok(token) = core::str::from_utf8(&self.input[start..self.pos]) else {
+        let Ok(token) = core::str::from_utf8(self.input.get(start..self.pos)?) else {
             return None;
         };
         match token.parse::<u64>() {
@@ -1332,27 +1330,27 @@ impl<'b> JsonScanner<'b> {
         }
     }
 
-    fn skip_number_fraction_and_exp(&mut self) -> bool {
-        if self.pos < self.input.len() && self.input[self.pos] == b'.' {
+    fn skip_digits(&mut self) -> bool {
+        let start = self.pos;
+        while self.input.get(self.pos).is_some_and(u8::is_ascii_digit) {
             self.pos += 1;
-            if self.pos >= self.input.len() || !self.input[self.pos].is_ascii_digit() {
+        }
+        self.pos > start
+    }
+
+    fn skip_number_fraction_and_exp(&mut self) -> bool {
+        if self.input.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !self.skip_digits() {
                 return false;
-            }
-            while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
-                self.pos += 1;
             }
         }
-        if self.pos < self.input.len() && matches!(self.input[self.pos], b'e' | b'E') {
+        if matches!(self.input.get(self.pos).copied(), Some(b'e' | b'E')) {
             self.pos += 1;
-            if self.pos < self.input.len() && matches!(self.input[self.pos], b'+' | b'-') {
+            if matches!(self.input.get(self.pos).copied(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            if self.pos >= self.input.len() || !self.input[self.pos].is_ascii_digit() {
-                return false;
-            }
-            while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
+            return self.skip_digits();
         }
         true
     }
@@ -1363,19 +1361,12 @@ impl<'b> JsonScanner<'b> {
 
     fn skip_number(&mut self) -> bool {
         self.skip_ws();
-        if self.pos < self.input.len() && self.input[self.pos] == b'-' {
+        if self.input.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
-        if self.pos >= self.input.len() {
-            return false;
-        }
-        if self.input[self.pos] == b'0' {
+        if self.input.get(self.pos) == Some(&b'0') {
             self.pos += 1;
-        } else if self.input[self.pos].is_ascii_digit() {
-            while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
-        } else {
+        } else if !self.skip_digits() {
             return false;
         }
         self.skip_number_fraction_and_exp()

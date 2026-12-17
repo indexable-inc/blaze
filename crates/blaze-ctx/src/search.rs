@@ -89,6 +89,7 @@ pub enum SearchError {
     EmptyQuery,
     NoEmbeddingsLoaded,
     Embed(EmbedError),
+    BudgetRender,
 }
 
 impl fmt::Display for SearchError {
@@ -99,6 +100,7 @@ impl fmt::Display for SearchError {
                 f.write_str("dense query vector provided, but index has no embeddings loaded")
             }
             SearchError::Embed(e) => write!(f, "{e}"),
+            SearchError::BudgetRender => f.write_str("failed to render search results as blaze-tab for budgeting"),
         }
     }
 }
@@ -247,8 +249,8 @@ pub fn tokenize<'a>(text: &str, alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
         }
         with alloc = alloc {
             // Search bounds its stack tokens. Keep Ctx's unbounded ASCII identifiers.
-            let source = &text[start..end];
-            if source.len() > token.len() && source.is_ascii() {
+            let full_source = text.get(start..end).filter(|s| s.len() > token.len() && s.is_ascii());
+            if let Some(source) = full_source {
                 let mut full = Text::new();
                 for byte in source.bytes() {
                     full.push(byte.to_ascii_lowercase() as char);
@@ -552,9 +554,9 @@ pub fn search<'a>(
         let corpus = prepare_corpus(index);
         let n_docs = corpus.len();
         if n_docs == 0 {
-            return Ok(pack_to_budget(
+            return pack_to_budget(
                 opts.query, opts.budget_tokens, 0, 0, Scratch::new(), Scratch::new(), Scratch::new(),
-            ));
+            );
         }
 
         // Compute corpus average weighted length & document frequencies for query terms.
@@ -668,8 +670,8 @@ pub fn search<'a>(
             }
 
             let match_source = match (bm25_raw > 0.0, tri_sim >= 0.25, dense_sim > 0.2) {
-                (true, _, true) => "hybrid",
-                (false, _, true) => "dense",
+                (true, true | false, true) => "hybrid",
+                (false, true | false, true) => "dense",
                 (true, true, false) => "bm25+tri",
                 (true, false, false) => "bm25",
                 (false, true, false) => "trigram",
@@ -904,7 +906,7 @@ pub fn search<'a>(
             });
         }
 
-        Ok(pack_to_budget(
+        pack_to_budget(
             opts.query,
             opts.budget_tokens,
             total_candidates,
@@ -912,7 +914,7 @@ pub fn search<'a>(
             primary_hits,
             kb_hits,
             section_hits,
-        ))
+        )
     }
 }
 
@@ -1008,7 +1010,7 @@ fn pack_to_budget<'a>(
     primary_hits: Scratch<'a, SearchHit<'a>>,
     kb_hits: Scratch<'a, SearchHit<'a>>,
     all_sections: Scratch<'a, SectionHit<'a>>,
-) -> SearchResult<'a> using alloc: Alloc<'a> {
+) -> Result<SearchResult<'a>, SearchError> using alloc: Alloc<'a> {
     let kb_budget = (budget_tokens / 100) * QUERY_KB_BUDGET_PCT
         + (budget_tokens % 100) * QUERY_KB_BUDGET_PCT / 100;
     let mut kept_primary = primary_hits;
@@ -1020,7 +1022,7 @@ fn pack_to_budget<'a>(
         let ranked_kb = merge_ranked_hits(&[], kept_kb.as_slice());
         let kb_val = ranked_kb.as_slice().to_value(alloc);
         let rendered_kb = render_value(&kb_val, OutputFormat::Tab, alloc)
-            .expect("rendering the search budget as blaze-tab");
+            .map_err(|_| SearchError::BudgetRender)?;
         let raw_tokens = estimate_tokens(rendered_kb.as_str());
         let marginal_tokens = if kept_primary.is_empty() {
             raw_tokens
@@ -1053,7 +1055,7 @@ fn pack_to_budget<'a>(
         };
         let val = search_result_to_value(&probe, alloc);
         let rendered = render_value(&val, OutputFormat::Tab, alloc)
-            .expect("rendering the search budget as blaze-tab");
+            .map_err(|_| SearchError::BudgetRender)?;
         probe.used_tokens = estimate_tokens(rendered.as_str());
         // The probe rendered a single '0'. Account for the extra decimal digits
         // until writing the count no longer changes its own token estimate.
@@ -1067,7 +1069,7 @@ fn pack_to_budget<'a>(
         }
         if probe.used_tokens <= budget_tokens {
             if first_over - primary_count <= 1 {
-                return probe;
+                return Ok(probe);
             }
             last_fit = primary_count;
             primary_count += (first_over - primary_count) / 2;
@@ -1095,7 +1097,7 @@ fn pack_to_budget<'a>(
                 kept_kb.pop();
             } else {
                 // The query and metadata alone exceed the budget.
-                return probe;
+                return Ok(probe);
             }
         }
         kept_sections = probe.sections;
@@ -1407,9 +1409,10 @@ fn pack_area_kb<'a>(
             summary: Text::from_str(n.summary.as_str()),
         });
         let val = kb.as_slice().to_value(alloc);
-        let rendered = render_value(&val, OutputFormat::Tab, alloc)
-            .expect("rendering the search budget as blaze-tab");
-        if estimate_tokens(rendered.as_str()) > AREA_KB_BUDGET_TOKENS {
+        // Admit a candidate only if its complete rendered prefix fits the budget.
+        if !render_value(&val, OutputFormat::Tab, alloc)
+            .is_ok_and(|rendered| estimate_tokens(rendered.as_str()) <= AREA_KB_BUDGET_TOKENS)
+        {
             kb.pop();
             break;
         }

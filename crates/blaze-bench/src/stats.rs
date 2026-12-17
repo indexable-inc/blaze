@@ -293,10 +293,10 @@ fn mad_and_iqr_sorted(sorted: &[f64], scratch: &mut [f64]) -> (f64, f64) {
 
 /// Counts pairs `(i, j)` with `0 <= i <= j < sorted.len()` such that
 /// their average is at most `target` in `O(N)` time using a monotone two-pointer walk.
-fn count_walsh_le(sorted: &[f64], target: f64) -> u128 {
+fn count_walsh_le(sorted: &[f64], target: f64) -> Result<u128, core::num::TryFromIntError> {
     let n = sorted.len();
     if n == 0 {
-        return 0;
+        return Ok(0);
     }
     let mut count = 0u128;
     let mut j = n - 1;
@@ -307,13 +307,13 @@ fn count_walsh_le(sorted: &[f64], target: f64) -> u128 {
         }
         if sorted[i].midpoint(sorted[j]) <= target {
             let span = (j - i) + 1;
-            count += u128::try_from(span).expect("slice span fits in u128");
+            count += u128::try_from(span)?;
         } else {
             break;
         }
         i += 1;
     }
-    count
+    Ok(count)
 }
 
 /// Finds the 1-indexed `rank`-th smallest Walsh average `0.5 * (sorted[i] + sorted[j])` (`i <= j`)
@@ -338,10 +338,10 @@ fn select_walsh_average(sorted: &[f64], rank: u128) -> f64 {
     let mut hi = key(sorted[n - 1]);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if count_walsh_le(sorted, value(mid)) >= rank {
-            hi = mid;
-        } else {
-            lo = mid + 1;
+        match count_walsh_le(sorted, value(mid)) {
+            Ok(count) if count >= rank => hi = mid,
+            Ok(_) => lo = mid + 1,
+            Err(_) => return f64::NAN,
         }
     }
     value(lo)
@@ -349,7 +349,7 @@ fn select_walsh_average(sorted: &[f64], rank: u128) -> f64 {
 
 /// Exact Hodges-Lehmann location estimator (median of all `N*(N+1)/2` Walsh averages
 /// `(d_i + d_j) / 2`, `i <= j`) over a sorted slice `sorted`.
-/// Returns NaN if any Walsh average is undefined.
+/// Returns NaN if any Walsh average is undefined or a rank cannot be represented.
 pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
     if n == 0 {
@@ -364,7 +364,10 @@ pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
         return f64::NAN;
     }
     // Widen before multiplying. Even a 2^32-element slice overflows u64 here.
-    let len = u128::try_from(n).expect("slice length fits in u128");
+    let len = match u128::try_from(n) {
+        Ok(len) => len,
+        Err(_) => return f64::NAN,
+    };
     let total_pairs = len * (len + 1) / 2;
     if total_pairs % 2 == 1 {
         select_walsh_average(sorted, total_pairs / 2 + 1)

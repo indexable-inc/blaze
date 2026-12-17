@@ -353,13 +353,15 @@ pub fn rank_bottlenecks_table(
                         let pb = b.as_slice().first();
                         match (pa, pb) {
                             (Some(x), Some(y)) => x.cmp_order(y),
-                            (None, _) | (Some(_), None) => Ordering::Equal,
+                            (None, None | Some(_)) | (Some(_), None) => Ordering::Equal,
                         }
                     }
-                    other => other,
+                    Ordering::Less => Ordering::Less,
+                    Ordering::Greater => Ordering::Greater,
                 }
             }
-            other => other,
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
         }
     });
 
@@ -1264,12 +1266,15 @@ pub fn detect_changepoints_table(
     let mut suffixes = CompactVec::with_capacity(n);
     for (i, &value) in values.iter().enumerate().rev() {
         let key = stratum_at(tb, stratum_idx, i);
-        if !strata.contains_key(key) {
-            let _ = strata.insert(key, Split::default());
+        if let Some(group) = strata.get_mut(key) {
+            suffixes.push((group.right_sum, overall.right_sum));
+            group.add_right(value);
+        } else {
+            let mut group = Split::default();
+            suffixes.push((group.right_sum, overall.right_sum));
+            group.add_right(value);
+            let _ = strata.insert(key, group);
         }
-        let group = strata.get_mut(key).expect("inserted stratum");
-        suffixes.push((group.right_sum, overall.right_sum));
-        group.add_right(value);
         overall.add_right(value);
     }
     let mut total_shared = 0usize;
@@ -1285,7 +1290,15 @@ pub fn detect_changepoints_table(
                 .iter().all(|&other| other <= p_cps[i]);
         let (raw_delta, adjusted_delta, confounded) = if i > 0 {
             let key = stratum_at(tb, stratum_idx, i - 1);
-            let group = strata.get_mut(key).expect("counted stratum");
+            let Some(group) = strata.get_mut(key) else {
+                TableValue::new(columns, rows).free();
+                suffixes.free();
+                strata.free();
+                p_cps.free();
+                map_lengths.free();
+                values.free();
+                return Err(CompactString::from_str("`.changepoints`: missing counted stratum"));
+            };
             if group.shared() {
                 total_shared -= group.len();
                 weighted_sum -= group.len() as f64 * group.delta();

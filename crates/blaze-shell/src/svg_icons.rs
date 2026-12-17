@@ -533,11 +533,12 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
         let num = |k: &str| -> Result<f64, SvgError<'s>> {
             match attr(k)? {
                 None => Ok(0.0),
-                Some(value) => value.trim().parse::<f64>().map_err(|_| SvgError::NotANumber {
-                    tag: name,
-                    attr: attr_name(attrs, k),
-                    value,
-                }),
+                Some(value) => value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+                    .ok_or_else(|| SvgError::NotANumber {
+                        tag: name,
+                        attr: attr_name(attrs, k),
+                        value,
+                    }),
             }
         };
         // Every attribute is checked once, so a malformed one is refused even when no rule
@@ -558,7 +559,8 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
                 .filter(|t| !t.is_empty())
             {
-                let n = token.parse::<f64>().map_err(|_| SvgError::ViewBoxNumber { token })?;
+                let n = token.parse::<f64>().ok().filter(|v| v.is_finite())
+                    .ok_or(SvgError::ViewBoxNumber { token })?;
                 if found == 4 {
                     return Err(SvgError::ViewBoxCount { found: 5 });
                 }
@@ -599,7 +601,8 @@ pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .filter(|t| !t.is_empty())
                 {
-                    let n = token.parse::<f64>().map_err(|_| SvgError::PointNumber { token })?;
+                    let n = token.parse::<f64>().ok().filter(|v| v.is_finite())
+                        .ok_or(SvgError::PointNumber { token })?;
                     match held.take() {
                         None => held = Some(n),
                         Some(x) => {
@@ -716,13 +719,17 @@ fn parse_color<'s>(v: &'s str) -> Result<Option<[f32; 4]>, SvgError<'s>> {
                 let d = |i: usize| byte(&h[i..=i]).map(|one| f32::from(one * 17) / 255.0);
                 [d(0)?, d(1)?, d(2)?, 1.0]
             }
-            _ => return Err(SvgError::UnsupportedColor { color: v }),
+            Some(_) | None => return Err(SvgError::UnsupportedColor { color: v }),
         },
     }))
 }
 
 fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>)
     -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
+    // A negative extent is not drawable and would invert the radius clamp.
+    if w < 0.0 || h < 0.0 {
+        return Ok(());
+    }
     let (rx, ry) = (rx.clamp(0.0, w * 0.5), ry.clamp(0.0, h * 0.5));
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (r, b) = (x + w, y + h);
@@ -810,7 +817,8 @@ impl PathLex<'_> {
         self.i = i;
         core::str::from_utf8(&self.s[start..i])
             .ok()
-            .and_then(|t| t.parse().ok())
+            .and_then(|t| t.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
             .ok_or(SvgError::PathNumber { at: start })
     }
 
@@ -821,7 +829,7 @@ impl PathLex<'_> {
         match c {
             Some(b'0') => Ok(false),
             Some(b'1') => Ok(true),
-            _ => Err(SvgError::ArcFlag { at: self.i - 1 }),
+            Some(_) | None => Err(SvgError::ArcFlag { at: self.i - 1 }),
         }
     }
 }
@@ -844,7 +852,7 @@ fn parse_path_d(d: &str, out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static
         };
         let reflect = |kind: u8| match last_c {
             Some((k, c)) if k == kind => [2.0 * cur[0] - c[0], 2.0 * cur[1] - c[1]],
-            _ => cur,
+            Some(_) | None => cur,
         };
         match up {
             b'M' => {
@@ -1168,8 +1176,8 @@ impl IconAtlas {
     }
 
     fn enqueue(&mut self, w_px: usize, h_px: usize, rgba: Vec<u8>) -> Option<IconSlot> {
-        let step_w = w_px + 2;
-        let step_h = h_px + 2;
+        let step_w = w_px.checked_add(2)?;
+        let step_h = h_px.checked_add(2)?;
         if step_w > ICON_ATLAS_SIZE || step_h > ICON_ATLAS_SIZE {
             return None;
         }
@@ -1212,6 +1220,10 @@ impl IconAtlas {
     fn rasterize(&mut self, name: &'static str) -> Option<IconSlot> {
         let art = match parse_vendored_svg(name, self.alloc)? {
             Ok(art) => art,
+            Err(e @ SvgError::Alloc(_)) => {
+                eprintln!("blaze-shell: cannot allocate icon `{name}`: {}", blaze_text::Shown(e));
+                return None;
+            }
             // The binary's own icons: `vendored_svg_icons_parse_and_grid_toggles_to_table`
             // parses every one, so this is a bug in the vendored data and fails the frame.
             Err(e) => panic!("vendored SVG icon `{name}` failed to parse: {}", blaze_text::Shown(e)),
@@ -1237,22 +1249,12 @@ fn rasterize_svg_art_rgba(
         return None;
     }
 
-    let mut buf = vec![0u8; w_px * h_px * 4];
-    {
-        use objc2_core_graphics::{
-            CGBitmapContextCreate, CGColorSpace, CGContext, CGLineCap, CGLineJoin,
-        };
-
-        let space = CGColorSpace::new_device_rgb()?;
-        // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (0).
-        // SAFETY: `buf` holds `w_px * h_px * 4` bytes and lives past context drop.
-        let ctx = unsafe {
-            CGBitmapContextCreate(buf.as_mut_ptr().cast(), w_px, h_px, 8, w_px * 4, Some(&space), 1)
-        }?;
-        CGContext::set_should_antialias(Some(&ctx), true);
-        CGContext::set_allows_antialiasing(Some(&ctx), true);
-        CGContext::set_line_cap(Some(&ctx), CGLineCap::Round);
-        CGContext::set_line_join(Some(&ctx), CGLineJoin::Round);
+    use objc2_core_graphics::{CGContext, CGLineCap, CGLineJoin};
+    crate::image_atlas::with_rgba_bitmap(w_px, h_px, |ctx| {
+        CGContext::set_should_antialias(Some(ctx), true);
+        CGContext::set_allows_antialiasing(Some(ctx), true);
+        CGContext::set_line_cap(Some(ctx), CGLineCap::Round);
+        CGContext::set_line_join(Some(ctx), CGLineJoin::Round);
 
         let s = (w_px as f64 / vw).min(h_px as f64 / vh);
         let ox = (w_px as f64 - vw * s) * 0.5 - vx * s;
@@ -1297,41 +1299,24 @@ fn rasterize_svg_art_rgba(
             };
 
             if let Some(ink) = layer.fill {
-                emit_path(&ctx);
+                emit_path(ctx);
                 let [r, g, b, a] = color(ink);
-                CGContext::set_rgb_fill_color(Some(&ctx), r, g, b, a);
+                CGContext::set_rgb_fill_color(Some(ctx), r, g, b, a);
                 if layer.even_odd {
-                    CGContext::eo_fill_path(Some(&ctx));
+                    CGContext::eo_fill_path(Some(ctx));
                 } else {
-                    CGContext::fill_path(Some(&ctx));
+                    CGContext::fill_path(Some(ctx));
                 }
             }
             if let Some((ink, w)) = layer.stroke {
-                emit_path(&ctx);
+                emit_path(ctx);
                 let [r, g, b, a] = color(ink);
-                CGContext::set_rgb_stroke_color(Some(&ctx), r, g, b, a);
-                CGContext::set_line_width(Some(&ctx), (w * s).max(0.75));
-                CGContext::stroke_path(Some(&ctx));
+                CGContext::set_rgb_stroke_color(Some(ctx), r, g, b, a);
+                CGContext::set_line_width(Some(ctx), (w * s).max(0.75));
+                CGContext::stroke_path(Some(ctx));
             }
         }
-    }
-
-    // Convert premultiplied RGBA from CoreGraphics into straight RGBA for `ui_sprite_fs`.
-    for px in buf.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a < 255 {
-            let af = f32::from(a) / 255.0;
-            px[0] = ((f32::from(px[0]) / af).round().clamp(0.0, 255.0)) as u8;
-            px[1] = ((f32::from(px[1]) / af).round().clamp(0.0, 255.0)) as u8;
-            px[2] = ((f32::from(px[2]) / af).round().clamp(0.0, 255.0)) as u8;
-        }
-    }
-
-    Some(buf)
+    })
 }
 
 #[cfg(test)]

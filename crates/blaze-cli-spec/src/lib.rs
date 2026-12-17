@@ -254,14 +254,14 @@ impl<'a> CliSpec<'a> {
                 }
             }
             for sub in other.subcommands.iter() {
-                let slot = names.get_mut(sub.name.as_str()).expect("indexed incoming subcommand");
-                if let Some(i) = *slot {
+                let key = sub.name.as_str();
+                if let Some(i) = names.get(key).copied().flatten() {
                     let existing = &mut self.subcommands[i];
                     if existing.description.is_empty() {
                         existing.description.push_str(&sub.description);
                     }
                 } else {
-                    *slot = Some(self.subcommands.len());
+                    let _previous = names.insert(key, Some(self.subcommands.len()));
                     self.subcommands.push(sub.clone_in());
                 }
             }

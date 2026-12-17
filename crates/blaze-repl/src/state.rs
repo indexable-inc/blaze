@@ -76,8 +76,10 @@ impl VarAccess {
     /// Join two access requirements for the same variable within one cell.
     pub const fn join(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Move, _) | (_, Self::Move) => Self::Move,
-            (Self::BorrowMut, _) | (_, Self::BorrowMut) => Self::BorrowMut,
+            (Self::Move, Self::Move | Self::BorrowMut | Self::Borrow)
+            | (Self::BorrowMut | Self::Borrow, Self::Move) => Self::Move,
+            (Self::BorrowMut, Self::BorrowMut | Self::Borrow)
+            | (Self::Borrow, Self::BorrowMut) => Self::BorrowMut,
             (Self::Borrow, Self::Borrow) => Self::Borrow,
         }
     }

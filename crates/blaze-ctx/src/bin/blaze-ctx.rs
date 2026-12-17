@@ -10,6 +10,7 @@
 //! absolute paths, so the old `--root <dir>` flag is that grant now).
 
 #![feature(macro_attr)]
+#![forbid(unsafe_code)]
 
 use core::fmt;
 
