@@ -31,9 +31,9 @@ use blaze_own::cap::Vec;
 use crate::model::{
     AbiRow, BaseRow, ConstRow, DeclKind, DeclsBuilder, EnumRow, FieldRow, FnRow, HeaderRow, MOST_DEPTH, MacroRow,
     ModelError, Name, NamespaceRow, RecordRow, TypeId, TypeRow, TypedefRow, UnexpressedRow, UnitRow, VarRow,
-    tag,
+    count, tag,
 };
-use crate::{NONE, at, narrow};
+use crate::{NONE, at};
 
 blaze_format_core::record! {
     /// The declaration record's root: every column (see [`crate::model`] for each row).
@@ -127,11 +127,22 @@ fn too_large(what: &'static str) -> ModelError {
     ModelError::TooLarge { what }
 }
 
-fn count(len: usize, what: &'static str) -> Result<u32, ModelError> {
-    narrow(len).ok_or(too_large(what))
+/// A field's relative offset must fit the format's signed 32-bit displacement.
+pub(crate) fn column<T>(placed: Placed, root: u64, offset: usize) -> Option<Slice<T>> {
+    let offset = blaze_format_core::derive_record::usize_to_u64(offset);
+    match placed.slice_as(root.checked_add(offset)?) {
+        Ok(slice) => Some(slice),
+        Err(_) => None,
+    }
 }
 
-/// `NONE` stays `NONE`; anything else through `map`.
+fn rows<'b, T>(items: &'b [T], start: u32, len: u32, what: &'static str) -> Result<&'b [T], ModelError> {
+    let end = at(start).checked_add(at(len)).ok_or(too_large(what))?;
+    items.get(at(start)..end).ok_or(ModelError::Dangling { what, index: start })
+}
+
+/// `NONE` stays `NONE`. The builder validates each nonempty reference at insertion,
+/// and each map is sized to its entire corresponding builder column.
 fn opt(map: &[u32], old: u32) -> u32 {
     match old {
         NONE => NONE,
@@ -142,22 +153,25 @@ fn opt(map: &[u32], old: u32) -> u32 {
 impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
     /// The new number of record `old`, numbering an anonymous one now (first reach).
     fn record(&mut self, old: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
-        if self.rec_map[at(old)] == NONE {
+        let slot = self.rec_map.get_mut_at(at(old)).ok_or(ModelError::Dangling { what: "a record", index: old })?;
+        if *slot == NONE {
             let new = count(self.rec_order.len(), "records")?;
-            self.rec_map[at(old)] = new;
+            *slot = new;
             self.rec_order.push(old);
         }
-        Ok(self.rec_map[at(old)])
+        Ok(*slot)
     }
 
     fn ty(&mut self, old: u32, depth: u32) -> Result<u32, ModelError> using alloc: Alloc<'_> {
         if depth > MOST_DEPTH {
             return Err(ModelError::TooDeep { ty: TypeId(old) });
         }
-        if self.type_memo[at(old)] != NONE && !self.plant.has(CanonPlant::TypesNotShared) {
-            return Ok(self.type_memo[at(old)]);
+        let missing = ModelError::Dangling { what: "a type", index: old };
+        let memo = *self.type_memo.get(at(old)).ok_or(missing)?;
+        if memo != NONE && !self.plant.has(CanonPlant::TypesNotShared) {
+            return Ok(memo);
         }
-        let mut row = self.model.types[at(old)];
+        let mut row = *self.model.types.get(at(old)).ok_or(missing)?;
         let mut params = ContentId::default();
         let mut list = crate::scoped(Vec::<u32>::new());
         match row.kind {
@@ -165,8 +179,8 @@ impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
             tag::FUNCTION => {
                 row.a = self.ty(row.a, depth + 1)?;
                 let model = self.model;
-                for k in at(row.b)..at(row.b) + at(row.c) {
-                    let param = self.ty(model.type_lists[k], depth + 1)?;
+                for &ty in rows(&model.type_lists, row.b, row.c, "parameter lists")? {
+                    let param = self.ty(ty, depth + 1)?;
                     list.push(param);
                 }
                 let mut h = Hasher::new("blaze-c parameter list");
@@ -177,8 +191,12 @@ impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
                 row.b = 0;
             }
             tag::RECORD => row.a = self.record(row.a)?,
-            tag::ENUM => row.a = self.enum_map[at(row.a)],
-            tag::TYPEDEF => row.a = self.typedef_map[at(row.a)],
+            tag::ENUM => {
+                row.a = *self.enum_map.get(at(row.a)).ok_or(ModelError::Dangling { what: "an enum", index: row.a })?;
+            }
+            tag::TYPEDEF => {
+                row.a = *self.typedef_map.get(at(row.a)).ok_or(ModelError::Dangling { what: "a typedef", index: row.a })?;
+            }
             _ => {}
         }
         let key = TypeKey { row, params };
@@ -200,21 +218,20 @@ impl<'m, 'd, 'a, P: Planted<CanonPlant>> Canon<'m, 'd, 'a, P> {
                 new
             }
         };
-        self.type_memo[at(old)] = new;
+        *self.type_memo.get_mut_at(at(old)).ok_or(missing)? = new;
         Ok(new)
     }
 
     /// Walks the fields and bases of every record numbered and not yet walked.
     fn drain(&mut self) -> Result<(), ModelError> using alloc: Alloc<'_> {
-        while self.rec_walked < self.rec_order.len() {
-            let old = self.rec_order[self.rec_walked];
+        while let Some(&old) = self.rec_order.get(self.rec_walked) {
             self.rec_walked += 1;
-            let row = self.model.records[at(old)];
+            let row = *self.model.records.get(at(old)).ok_or(ModelError::Dangling { what: "a record", index: old })?;
             let model = self.model;
-            for field in &model.fields[at(row.fields_start)..at(row.fields_start) + at(row.fields_len)] {
+            for field in rows(&model.fields, row.fields_start, row.fields_len, "fields")? {
                 self.ty(field.ty, 0)?;
             }
-            for base in &model.bases[at(row.bases_start)..at(row.bases_start) + at(row.bases_len)] {
+            for base in rows(&model.bases, row.bases_start, row.bases_len, "bases")? {
                 self.record(base.record)?;
             }
         }
@@ -251,14 +268,14 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     for k in 0..names {
         name_order.push(count(k, "names")?);
     }
-    name_order.sort_unstable_by(|x, y| model.text(Name(*x)).cmp(model.text(Name(*y))));
+    name_order.sort_unstable_by_key(|x| model.text(Name(*x)));
     let mut name_map = crate::scoped(Vec::<u32>::with_capacity(names));
     name_map.resize(names, NONE);
     let mut name_bytes = crate::scoped(Vec::<u8>::new());
     let mut name_ends = crate::scoped(Vec::<u32>::new());
     let mut last: Option<&str> = None;
     for old in name_order.iter() {
-        let text = model.text(Name(*old));
+        let text = model.text(Name(*old)).ok_or(ModelError::BadName { name: Name(*old) })?;
         if last != Some(text) {
             name_bytes.extend_from_slice(text.as_bytes());
             name_ends.push(count(name_bytes.len(), "name bytes")?);
@@ -290,7 +307,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     for row in model.namespaces.iter() {
         let d = match row.parent {
             NONE => 0,
-            parent => depth[at(parent)] + 1,
+            parent => *depth.get(at(parent)).ok_or(ModelError::Dangling { what: "a namespace", index: parent })? + 1,
         };
         if d > MOST_DEPTH {
             return Err(ModelError::TooDeep { ty: TypeId(NONE) });
@@ -305,11 +322,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
         by_depth.push(count(k, "namespaces")?);
     }
     by_depth.sort_unstable_by_key(|k| depth[at(*k)]);
-    let mut start = 0;
-    while start < by_depth.len() {
-        let d = depth[at(by_depth[start])];
-        let end = start + by_depth[start..].iter().take_while(|k| depth[at(**k)] == d).count();
-        let level = &mut by_depth[start..end];
+    for level in by_depth.as_mut_slice().chunk_by_mut(|a, b| depth[at(*a)] == depth[at(*b)]) {
         {
             let (parents, names) = (&ns_map, &name_map);
             level.sort_unstable_by_key(|k| {
@@ -330,7 +343,6 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
             };
             ns_map[at(*k)] = new;
         }
-        start = end;
     }
     let ns = |old: u32| opt(&ns_map, old);
     let nm = |old: u32| opt(&name_map, old);
@@ -525,18 +537,23 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
         let fields_start = count(fields.len(), "fields")?;
         let units_start = count(units.len(), "units")?;
         let bases_start = count(bases.len(), "bases")?;
-        for field in &model.fields[at(row.fields_start)..at(row.fields_start) + at(row.fields_len)] {
+        for field in rows(&model.fields, row.fields_start, row.fields_len, "fields")? {
             let mut f = *field;
             f.name = opt(&c.name_map, f.name);
-            f.ty = c.type_memo[at(f.ty)];
+            f.ty = *c.type_memo.get(at(f.ty)).ok_or(ModelError::Dangling { what: "a type", index: f.ty })?;
             if f.unit != NONE {
-                f.unit = units_start + (f.unit - row.units_start);
+                f.unit = f.unit.checked_sub(row.units_start)
+                    .filter(|&unit| unit < row.units_len)
+                    .and_then(|unit| units_start.checked_add(unit))
+                    .ok_or(ModelError::Dangling { what: "a storage unit", index: f.unit })?;
             }
             fields.push(f);
         }
-        units.extend_from_slice(&model.units[at(row.units_start)..at(row.units_start) + at(row.units_len)]);
-        for base in &model.bases[at(row.bases_start)..at(row.bases_start) + at(row.bases_len)] {
-            bases.push(BaseRow { record: c.rec_map[at(base.record)], ..*base });
+        units.extend_from_slice(rows(&model.units, row.units_start, row.units_len, "units")?);
+        for base in rows(&model.bases, row.bases_start, row.bases_len, "bases")? {
+            let record = *c.rec_map.get(at(base.record))
+                .ok_or(ModelError::Dangling { what: "a base record", index: base.record })?;
+            bases.push(BaseRow { record, ..*base });
         }
         row.name = opt(&c.name_map, row.name);
         row.ns = opt(&c.ns_map, row.ns);
@@ -551,7 +568,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     for (k, old) in enum_order.iter().enumerate() {
         let mut row = model.enums[at(*old)];
         let start = count(consts.len(), "enum constants")?;
-        for cst in &model.consts[at(row.consts_start)..at(row.consts_start) + at(row.consts_len)] {
+        for cst in rows(&model.consts, row.consts_start, row.consts_len, "enum constants")? {
             consts.push(ConstRow { name: opt(&c.name_map, cst.name), ..*cst });
         }
         row.name = opt(&c.name_map, row.name);
@@ -577,7 +594,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     for (k, old) in fn_order.iter().enumerate() {
         let row = model.fns[at(*old)];
         let start = count(name_lists.len(), "parameter names")?;
-        for name in &model.name_lists[at(row.params_start)..at(row.params_start) + at(row.params_len)] {
+        for name in rows(&model.name_lists, row.params_start, row.params_len, "parameter names")? {
             name_lists.push(opt(&c.name_map, *name));
         }
         fns.push(FnRow {
@@ -614,7 +631,7 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     for (k, old) in macro_order.iter().enumerate() {
         let row = model.macros[at(*old)];
         let str_start = count(strings.len(), "string bytes")?;
-        strings.extend_from_slice(&model.strings[at(row.str_start)..at(row.str_start) + at(row.str_len)]);
+        strings.extend_from_slice(rows(&model.strings, row.str_start, row.str_len, "string bytes")?);
         macros.push(MacroRow {
             name: opt(&c.name_map, row.name),
             ty: macro_types[k],
@@ -656,28 +673,28 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     let p_strings = Placed::push(&mut out, strings.as_slice());
     let p_unexpressed = Placed::push(&mut out, unexpressed.as_slice());
     let root_at = out.next::<DeclsRoot>();
-    let f = |offset: usize| root_at + u64::try_from(offset).expect("an offset fits u64");
+    let oversized = too_large("declaration record");
     use core::mem::offset_of;
     let root = DeclsRoot {
-        name_bytes: p_name_bytes.slice(f(offset_of!(DeclsRoot, name_bytes))),
-        name_ends: p_name_ends.slice(f(offset_of!(DeclsRoot, name_ends))),
-        headers: p_headers.slice(f(offset_of!(DeclsRoot, headers))),
-        namespaces: p_namespaces.slice(f(offset_of!(DeclsRoot, namespaces))),
-        types: p_types.slice(f(offset_of!(DeclsRoot, types))),
-        type_lists: p_type_lists.slice(f(offset_of!(DeclsRoot, type_lists))),
-        records: p_records.slice(f(offset_of!(DeclsRoot, records))),
-        fields: p_fields.slice(f(offset_of!(DeclsRoot, fields))),
-        units: p_units.slice(f(offset_of!(DeclsRoot, units))),
-        bases: p_bases.slice(f(offset_of!(DeclsRoot, bases))),
-        enums: p_enums.slice(f(offset_of!(DeclsRoot, enums))),
-        consts: p_consts.slice(f(offset_of!(DeclsRoot, consts))),
-        fns: p_fns.slice(f(offset_of!(DeclsRoot, fns))),
-        name_lists: p_name_lists.slice(f(offset_of!(DeclsRoot, name_lists))),
-        vars: p_vars.slice(f(offset_of!(DeclsRoot, vars))),
-        typedefs: p_typedefs.slice(f(offset_of!(DeclsRoot, typedefs))),
-        macros: p_macros.slice(f(offset_of!(DeclsRoot, macros))),
-        strings: p_strings.slice(f(offset_of!(DeclsRoot, strings))),
-        unexpressed: p_unexpressed.slice(f(offset_of!(DeclsRoot, unexpressed))),
+        name_bytes: column(p_name_bytes, root_at, offset_of!(DeclsRoot, name_bytes)).ok_or(oversized)?,
+        name_ends: column(p_name_ends, root_at, offset_of!(DeclsRoot, name_ends)).ok_or(oversized)?,
+        headers: column(p_headers, root_at, offset_of!(DeclsRoot, headers)).ok_or(oversized)?,
+        namespaces: column(p_namespaces, root_at, offset_of!(DeclsRoot, namespaces)).ok_or(oversized)?,
+        types: column(p_types, root_at, offset_of!(DeclsRoot, types)).ok_or(oversized)?,
+        type_lists: column(p_type_lists, root_at, offset_of!(DeclsRoot, type_lists)).ok_or(oversized)?,
+        records: column(p_records, root_at, offset_of!(DeclsRoot, records)).ok_or(oversized)?,
+        fields: column(p_fields, root_at, offset_of!(DeclsRoot, fields)).ok_or(oversized)?,
+        units: column(p_units, root_at, offset_of!(DeclsRoot, units)).ok_or(oversized)?,
+        bases: column(p_bases, root_at, offset_of!(DeclsRoot, bases)).ok_or(oversized)?,
+        enums: column(p_enums, root_at, offset_of!(DeclsRoot, enums)).ok_or(oversized)?,
+        consts: column(p_consts, root_at, offset_of!(DeclsRoot, consts)).ok_or(oversized)?,
+        fns: column(p_fns, root_at, offset_of!(DeclsRoot, fns)).ok_or(oversized)?,
+        name_lists: column(p_name_lists, root_at, offset_of!(DeclsRoot, name_lists)).ok_or(oversized)?,
+        vars: column(p_vars, root_at, offset_of!(DeclsRoot, vars)).ok_or(oversized)?,
+        typedefs: column(p_typedefs, root_at, offset_of!(DeclsRoot, typedefs)).ok_or(oversized)?,
+        macros: column(p_macros, root_at, offset_of!(DeclsRoot, macros)).ok_or(oversized)?,
+        strings: column(p_strings, root_at, offset_of!(DeclsRoot, strings)).ok_or(oversized)?,
+        unexpressed: column(p_unexpressed, root_at, offset_of!(DeclsRoot, unexpressed)).ok_or(oversized)?,
         abi: model.abi,
     };
     let root = out.push(&root);

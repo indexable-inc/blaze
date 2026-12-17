@@ -1,3 +1,13 @@
+/// Lossless on 32-bit and 64-bit targets.
+#[inline]
+pub(crate) fn usize_to_u64(value: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    for (byte, src) in bytes.iter_mut().zip(value.to_le_bytes()) {
+        *byte = src;
+    }
+    u64::from_le_bytes(bytes)
+}
+
 /// Lossless widening `u32 -> usize` without `as` casts (blaze targets 32/64-bit platforms).
 #[inline]
 pub(crate) const fn u32_to_usize(v: u32) -> usize {

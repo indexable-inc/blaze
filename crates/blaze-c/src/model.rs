@@ -1451,8 +1451,23 @@ impl Drop for DeclsBuilder<'_> {
 /// The domain of a header's path digest.
 pub const PATH_DOMAIN: &str = "blaze-c header path";
 
-fn count(len: usize, what: &'static str) -> Result<u32, ModelError> {
+pub(crate) fn count(len: usize, what: &'static str) -> Result<u32, ModelError> {
     narrow(len).ok_or(ModelError::TooLarge { what })
+}
+
+fn check_growth(len: usize, extra: usize, what: &'static str) -> Result<(), ModelError> {
+    count(len.checked_add(extra).ok_or(ModelError::TooLarge { what })?, what)?;
+    Ok(())
+}
+
+/// Builder and mapped names use the same exclusive end offsets.
+pub(crate) fn name_text<'b>(bytes: &'b [u8], ends: &[u32], name: u32) -> Option<&'b str> {
+    let (previous, rest) = ends.split_at_checked(at(name))?;
+    let start = previous.last().copied().map_or(0, at);
+    match core::str::from_utf8(bytes.get(start..at(*rest.first()?))?) {
+        Ok(text) => Some(text),
+        Err(_) => None,
+    }
 }
 
 fn origin_parts(origin: Origin) -> (u32, u32, u32) {
@@ -1491,15 +1506,9 @@ impl<'a> DeclsBuilder<'a> {
         self.abi
     }
 
-    /// The text of `name`.
-    pub fn text(&self, name: Name) -> &str {
-        let k = at(name.0);
-        let start = match k {
-            0 => 0,
-            k => at(self.name_ends[k - 1]),
-        };
-        let bytes = &self.name_bytes[start..at(self.name_ends[k])];
-        core::str::from_utf8(bytes).expect("the builder takes names as `&str`")
+    /// The text of `name`, if this builder has that row.
+    pub fn text(&self, name: Name) -> Option<&str> {
+        name_text(&self.name_bytes, &self.name_ends, name.0)
     }
 
     /// A name for `text`. Names are not shared here: [`crate::canon::encode`] numbers them once.
@@ -1579,7 +1588,7 @@ impl<'a> DeclsBuilder<'a> {
                 }
                 let start = count(self.type_lists.len(), "parameter lists")?;
                 let len = count(params.len(), "parameters")?;
-                count(self.type_lists.len() + params.len(), "parameter lists")?;
+                check_growth(self.type_lists.len(), params.len(), "parameter lists")?;
                 for param in params {
                     with alloc = self.alloc { self.type_lists.push(param.0); }
                 }
@@ -1655,8 +1664,8 @@ impl<'a> DeclsBuilder<'a> {
 
     /// The definition of `record`, once.
     pub fn define_record(&mut self, record: RecordId, body: RecordBody<'_>) -> Result<(), ModelError> {
-        self.record_ok(record)?;
-        if self.records[at(record.0)].complete != 0 {
+        let missing = ModelError::Dangling { what: "a record", index: record.0 };
+        if self.records.get(at(record.0)).ok_or(missing)?.complete != 0 {
             return Err(ModelError::Redefined { what: "a record", index: record.0 });
         }
         for (k, field) in body.fields.iter().enumerate() {
@@ -1684,12 +1693,12 @@ impl<'a> DeclsBuilder<'a> {
         let fields_start = count(self.fields.len(), "fields")?;
         let units_start = count(self.units.len(), "units")?;
         let bases_start = count(self.bases.len(), "bases")?;
-        count(self.fields.len() + body.fields.len(), "fields")?;
-        count(self.units.len() + body.units.len(), "units")?;
-        count(self.bases.len() + body.bases.len(), "bases")?;
+        check_growth(self.fields.len(), body.fields.len(), "fields")?;
+        check_growth(self.units.len(), body.units.len(), "units")?;
+        check_growth(self.bases.len(), body.bases.len(), "bases")?;
         for field in body.fields {
             let (width, unit, bitfield) = match field.bitfield {
-                Some(bits) => (bits.width, units_start + bits.unit, 1),
+                Some(bits) => (bits.width, units_start.checked_add(bits.unit).ok_or(ModelError::TooLarge { what: "units" })?, 1),
                 None => (0, NONE, 0),
             };
             with alloc = self.alloc {
@@ -1712,7 +1721,7 @@ impl<'a> DeclsBuilder<'a> {
         for &(base, offset, virt) in body.bases {
             with alloc = self.alloc { self.bases.push(BaseRow { offset, record: base.0, flags: u8::from(virt), pad: [0; 3] }); }
         }
-        let row = &mut self.records[at(record.0)];
+        let row = self.records.get_mut_at(at(record.0)).ok_or(missing)?;
         row.size = body.size;
         row.align = body.align;
         row.pack = body.pack.unwrap_or(0);
@@ -1763,10 +1772,8 @@ impl<'a> DeclsBuilder<'a> {
         complete: bool,
         scoped: bool,
     ) -> Result<(), ModelError> {
-        if at(decl.0) >= self.enums.len() {
-            return Err(ModelError::Dangling { what: "an enum", index: decl.0 });
-        }
-        if self.enums[at(decl.0)].underlying != NONE {
+        let missing = ModelError::Dangling { what: "an enum", index: decl.0 };
+        if self.enums.get(at(decl.0)).ok_or(missing)?.underlying != NONE {
             return Err(ModelError::Redefined { what: "an enum", index: decl.0 });
         }
         self.ty_ok(underlying)?;
@@ -1781,11 +1788,11 @@ impl<'a> DeclsBuilder<'a> {
             }
         }
         let start = count(self.consts.len(), "enum constants")?;
-        count(self.consts.len() + consts.len(), "enum constants")?;
+        check_growth(self.consts.len(), consts.len(), "enum constants")?;
         for c in consts {
             with alloc = self.alloc { self.consts.push(ConstRow { value: c.value, name: c.name.0, at: c.at, len: c.len, pad: [0; 4] }); }
         }
-        let row = &mut self.enums[at(decl.0)];
+        let row = self.enums.get_mut_at(at(decl.0)).ok_or(missing)?;
         row.underlying = underlying.0;
         row.consts_start = start;
         row.consts_len = count(consts.len(), "enum constants")?;
@@ -1809,9 +1816,8 @@ impl<'a> DeclsBuilder<'a> {
         self.name_ok(f.name)?;
         self.name_ok(f.symbol)?;
         self.ns_ok(f.ns)?;
-        self.ty_ok(f.ty)?;
         self.header_ok(f.origin.header)?;
-        let fn_ty = self.types[at(f.ty.0)];
+        let fn_ty = self.types.get(at(f.ty.0)).ok_or(ModelError::Dangling { what: "a type", index: f.ty.0 })?;
         if fn_ty.kind != tag::FUNCTION && fn_ty.kind != tag::UNEXPRESSIBLE {
             return Err(ModelError::NotAFunction { name: f.name });
         }
@@ -1829,7 +1835,7 @@ impl<'a> DeclsBuilder<'a> {
             None => (NONE, MethodKind::Free.byte()),
         };
         let start = count(self.name_lists.len(), "parameter names")?;
-        count(self.name_lists.len() + f.param_names.len(), "parameter names")?;
+        check_growth(self.name_lists.len(), f.param_names.len(), "parameter names")?;
         for name in f.param_names {
             with alloc = self.alloc { self.name_lists.push(name.map_or(NONE, |n| n.0)); }
         }
@@ -1864,10 +1870,12 @@ impl<'a> DeclsBuilder<'a> {
         self.ty_ok(v.ty)?;
         self.header_ok(v.origin.header)?;
         match (v.linkage, v.init) {
-            (Linkage::Inline, _) | (Linkage::Internal, VarInit::Absent) => {
+            (Linkage::Inline, VarInit::Absent | VarInit::Zero | VarInit::Int(_) | VarInit::Other)
+            | (Linkage::Internal, VarInit::Absent) => {
                 return Err(ModelError::BadLinkage { name: v.name });
             }
-            (Linkage::External, _) | (Linkage::Internal, VarInit::Zero | VarInit::Int(_) | VarInit::Other) => {}
+            (Linkage::External, VarInit::Absent | VarInit::Zero | VarInit::Int(_) | VarInit::Other)
+            | (Linkage::Internal, VarInit::Zero | VarInit::Int(_) | VarInit::Other) => {}
         }
         let (init, init_bits) = match v.init {
             VarInit::Absent => (init::ABSENT, 0),
@@ -1913,14 +1921,14 @@ impl<'a> DeclsBuilder<'a> {
             }
             MacroValue::Str { bytes, ty } => {
                 let start = count(self.strings.len(), "string bytes")?;
-                count(self.strings.len() + bytes.len(), "string bytes")?;
+                check_growth(self.strings.len(), bytes.len(), "string bytes")?;
                 with alloc = self.alloc { self.strings.extend_from_slice(bytes); }
                 (value::STR, ty, 0, NONE, 0, start, count(bytes.len(), "string bytes")?)
             }
             MacroValue::Slot { table, index, ty, deref } => {
-                self.var_ok(table)?;
+                let table_type = self.var_type(table)?;
                 self.ty_ok(ty)?;
-                let table_ty = TypeRow::resolved(&self.types, &self.typedefs, TypeId(self.vars[at(table.0)].ty))?;
+                let table_ty = TypeRow::resolved(&self.types, &self.typedefs, table_type)?;
                 let cast = TypeRow::resolved(&self.types, &self.typedefs, ty)?;
                 if !matches!(table_ty.kind, tag::POINTER | tag::ARRAY) || cast.kind != tag::POINTER {
                     return Err(ModelError::NotASlot { name });
@@ -1928,8 +1936,7 @@ impl<'a> DeclsBuilder<'a> {
                 (value::SLOT, ty, index, table.0, u8::from(deref), 0, 0)
             }
             MacroValue::AddressOf { variable } => {
-                self.var_ok(variable)?;
-                let ty = TypeId(self.vars[at(variable.0)].ty);
+                let ty = self.var_type(variable)?;
                 (value::ADDRESS_OF, ty, 0, variable.0, 0, 0, 0)
             }
         };
@@ -1955,11 +1962,9 @@ impl<'a> DeclsBuilder<'a> {
         Ok(())
     }
 
-    fn var_ok(&self, var: VarId) -> Result<(), ModelError> {
-        match at(var.0) < self.vars.len() {
-            true => Ok(()),
-            false => Err(ModelError::Dangling { what: "a variable", index: var.0 }),
-        }
+    fn var_type(&self, var: VarId) -> Result<TypeId, ModelError> {
+        let row = self.vars.get(at(var.0)).ok_or(ModelError::Dangling { what: "a variable", index: var.0 })?;
+        Ok(TypeId(row.ty))
     }
 
     /// A declaration the model cannot hold, by its cause.
@@ -2029,9 +2034,8 @@ impl<'a> DeclsBuilder<'a> {
 
 /// `n`'s low and high words.
 pub(crate) fn split(n: u64) -> (u32, u32) {
-    let lo = u32::try_from(n & u64::from(u32::MAX)).expect("masked to 32 bits");
-    let hi = u32::try_from(n >> 32).expect("shifted to 32 bits");
-    (lo, hi)
+    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+    (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h]))
 }
 
 /// The `u64` of a low and a high word.
@@ -2042,15 +2046,16 @@ pub(crate) fn join(lo: u32, hi: u32) -> u64 {
 /// `v` as the nearest `f32`: what a C front end gives for a `float`-typed macro.
 fn to_f32(v: f64) -> f32 {
     let bits = v.to_bits();
-    let sign = u32::try_from(bits >> 63).expect("one sign bit") << 31;
-    let exponent = u32::try_from((bits >> 52) & 0x7ff).expect("eleven exponent bits");
+    let (_, high) = split(bits);
+    let sign = high & 0x8000_0000;
+    let exponent = (high >> 20) & 0x7ff;
     let fraction = bits & 0x000f_ffff_ffff_ffff;
     if exponent == 0x7ff {
         let payload = if fraction == 0 {
             0
         } else {
             // Keep the high payload bits and quiet even a NaN with only low bits set.
-            u32::try_from(fraction >> 29).expect("23 payload bits") | 0x0040_0000
+            split(fraction >> 29).0 | 0x0040_0000
         };
         return f32::from_bits(sign | 0x7f80_0000 | payload);
     }
@@ -2070,7 +2075,8 @@ fn to_f32(v: f64) -> f32 {
     let remainder = significand & ((1u64 << shift) - 1);
     let halfway = 1u64 << (shift - 1);
     let round_up = remainder > halfway || (remainder == halfway && retained & 1 != 0);
-    let rounded = u32::try_from(retained + u64::from(round_up)).expect("at most 25 significand bits");
+    // The shift is 29..=53, so rounding retains at most 25 bits.
+    let rounded = split(retained + u64::from(round_up)).0;
     let magnitude = if exponent >= 897 {
         // Addition carries into the exponent at powers of two and at overflow.
         ((exponent - 897) << 23) + rounded

@@ -129,37 +129,27 @@ const fn fnv_byte(hash: u64, byte: u8) -> u64 {
 }
 
 #[inline]
-const fn fnv_u32(mut hash: u64, value: u32) -> u64 {
-    let bytes = value.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        hash = fnv_byte(hash, bytes[i]);
-        i += 1;
+const fn fnv_bytes(mut hash: u64, mut bytes: &[u8]) -> u64 {
+    while let Some((byte, rest)) = bytes.split_first() {
+        hash = fnv_byte(hash, *byte);
+        bytes = rest;
     }
     hash
 }
 
 #[inline]
-const fn fnv_u64(mut hash: u64, value: u64) -> u64 {
-    let bytes = value.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        hash = fnv_byte(hash, bytes[i]);
-        i += 1;
-    }
-    hash
+const fn fnv_u32(hash: u64, value: u32) -> u64 {
+    fnv_bytes(hash, &value.to_le_bytes())
 }
 
 #[inline]
-const fn fnv_str(mut hash: u64, s: &str) -> u64 {
-    let bytes = s.as_bytes();
-    hash = fnv_u64(hash, bytes.len() as u64);
-    let mut i = 0;
-    while i < bytes.len() {
-        hash = fnv_byte(hash, bytes[i]);
-        i += 1;
-    }
-    hash
+const fn fnv_u64(hash: u64, value: u64) -> u64 {
+    fnv_bytes(hash, &value.to_le_bytes())
+}
+
+#[inline]
+const fn fnv_str(hash: u64, s: &str) -> u64 {
+    fnv_bytes(fnv_u64(hash, s.len() as u64), s.as_bytes())
 }
 
 impl<'a> UnifiedKernelDesc<'a> {
@@ -169,7 +159,7 @@ impl<'a> UnifiedKernelDesc<'a> {
             return Err(fmt::Error);
         }
         for (index, field) in self.root_fields.iter().enumerate() {
-            if field.name.is_empty() || self.root_fields[..index].iter().any(|f| f.name == field.name) {
+            if field.name.is_empty() || self.root_fields.iter().take(index).any(|f| f.name == field.name) {
                 return Err(fmt::Error);
             }
         }
@@ -195,11 +185,11 @@ impl<'a> UnifiedKernelDesc<'a> {
         let mut h = FNV_OFFSET_BASIS;
         h = fnv_str(h, self.name);
         match self.kind {
-            UnifiedKernelKind::Compute { workgroup } => {
+            UnifiedKernelKind::Compute { workgroup: [x, y, z] } => {
                 h = fnv_byte(h, 1);
-                h = fnv_u32(h, workgroup[0]);
-                h = fnv_u32(h, workgroup[1]);
-                h = fnv_u32(h, workgroup[2]);
+                h = fnv_u32(h, x);
+                h = fnv_u32(h, y);
+                h = fnv_u32(h, z);
             }
             UnifiedKernelKind::ProgrammableVertex { vertex_ptr_field } => {
                 h = fnv_byte(h, 2);
@@ -212,12 +202,11 @@ impl<'a> UnifiedKernelDesc<'a> {
         }
         h = fnv_str(h, self.root_struct_name);
         h = fnv_u64(h, self.root_fields.len() as u64);
-        let mut i = 0;
-        while i < self.root_fields.len() {
-            let field = self.root_fields[i];
+        let mut fields = self.root_fields;
+        while let Some((field, rest)) = fields.split_first() {
             h = fnv_str(h, field.name);
             h = fnv_byte(h, field.ty.tag());
-            i += 1;
+            fields = rest;
         }
         h = fnv_str(h, self.body);
         h

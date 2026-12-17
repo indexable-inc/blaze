@@ -197,7 +197,8 @@ pub fn slug_site_vs(
 }
 
 /// Unified fragment stage (`den` Slug Bézier glyphs + per-corner SDF plates + selection fillets +
-/// copy-pulse sweep + inset rings + soft drop shadows + SVG sprite atlas) written in real Rust!
+/// copy-pulse sweep + inset rings + soft drop shadows + SVG sprite atlas).
+/// Malformed glyph ranges produce a transparent fragment.
 #[gpu::fragment(ir)]
 pub fn slug_site_fs(
     v: SlugSiteVaryings,
@@ -218,18 +219,43 @@ pub fn slug_site_fs(
         let max_h: u32 = v.gdata.0.z;
         let bx_f: f32 = floor(render.x * v.band_tf.0.x + v.band_tf.0.z).clamp(0.0, to_f32(max_v));
         let by_f: f32 = floor(render.y * v.band_tf.0.y + v.band_tf.0.w).clamp(0.0, to_f32(max_h));
-        let bx: u32 = to_u32(bx_f);
-        let by: u32 = to_u32(by_f);
+        let bx: u32 = to_u32(bx_f).min(max_v);
+        let by: u32 = to_u32(by_f).min(max_h);
+
+        // Each band header holds two words. Prove that both tables fit before
+        // computing their indices, including the second word of the last pair.
+        let clear: Vec4 = vec4(0.0, 0.0, 0.0, 0.0);
+        if at_off == 0xffffffffu32 {
+            return clear;
+        }
+        let last_pair: u32 = (0xfffffffeu32 - at_off) / 2u32;
+        if max_h >= last_pair || max_v >= last_pair - max_h {
+            return clear;
+        }
+        let hb: u32 = at_off + 2u32 * by;
+        let vb: u32 = at_off + 2u32 * (max_h + 1u32 + bx);
+        if (vb + 1u32) as usize >= bands.len() {
+            return clear;
+        }
 
         // Horizontal ray pass
         let mut xcov: f32 = 0.0;
         let mut xwgt: f32 = 0.0;
-        let hb: u32 = at_off + 2u32 * by;
         let hcount: u32 = at(bands, hb);
-        let hlist: u32 = at_off + at(bands, hb + 1u32);
+        let hoff: u32 = at(bands, hb + 1u32);
+        if hoff > 0xffffffffu32 - at_off {
+            return clear;
+        }
+        let hlist: u32 = at_off + hoff;
+        if hcount > 0xffffffffu32 - hlist || (hlist + hcount) as usize > bands.len() {
+            return clear;
+        }
         let mut hi: u32 = 0u32;
         while hi < hcount {
             let slot: u32 = at(bands, hlist + hi);
+            if slot == 0xffffffffu32 || (slot + 1u32) as usize >= curves.len() {
+                return clear;
+            }
             let c0: Vec4 = at(curves, slot);
             let c1: Vec4 = at(curves, slot + 1u32);
             let p12: Vec4 = c0 - vec4(render.x, render.y, render.x, render.y);
@@ -258,12 +284,21 @@ pub fn slug_site_fs(
         // Vertical ray pass
         let mut ycov: f32 = 0.0;
         let mut ywgt: f32 = 0.0;
-        let vb: u32 = at_off + 2u32 * (max_h + 1u32 + bx);
         let vcount: u32 = at(bands, vb);
-        let vlist: u32 = at_off + at(bands, vb + 1u32);
+        let voff: u32 = at(bands, vb + 1u32);
+        if voff > 0xffffffffu32 - at_off {
+            return clear;
+        }
+        let vlist: u32 = at_off + voff;
+        if vcount > 0xffffffffu32 - vlist || (vlist + vcount) as usize > bands.len() {
+            return clear;
+        }
         let mut vi_idx: u32 = 0u32;
         while vi_idx < vcount {
             let slot: u32 = at(bands, vlist + vi_idx);
+            if slot == 0xffffffffu32 || (slot + 1u32) as usize >= curves.len() {
+                return clear;
+            }
             let c0: Vec4 = at(curves, slot);
             let c1: Vec4 = at(curves, slot + 1u32);
             let p12: Vec4 = c0 - vec4(render.x, render.y, render.x, render.y);

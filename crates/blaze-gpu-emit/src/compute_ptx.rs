@@ -148,6 +148,10 @@ fn emit_tensor_core_comment<W: Write>(out: &mut W, opts: ComputePtxOpts) -> fmt:
 /// Emits Aaltonen single-root-pointer register declarations and loads matching `emit_compute_msl`'s
 /// exact `#[repr(C)]` `<Name>Root` layout (`in0..in{N-1}`, `out0`, `dim0`, `dim1`, `dim2`).
 fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::Result {
+    let out_off = num_inputs.checked_mul(8).ok_or(fmt::Error)?;
+    let dim0_off = out_off.checked_add(8).ok_or(fmt::Error)?;
+    let dim1_off = out_off.checked_add(12).ok_or(fmt::Error)?;
+    let dim2_off = out_off.checked_add(16).ok_or(fmt::Error)?;
     writeln!(out, "    .reg .u64 %rd_root;")?;
     for slot in 0..num_inputs {
         writeln!(out, "    .reg .u64 %rd_in{slot};")?;
@@ -161,13 +165,9 @@ fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::
     )?;
     writeln!(out, "    ld.param.u64    %rd_root, [root_ptr];")?;
     for slot in 0..num_inputs {
-        let offset = slot * 8;
+        let offset = slot.checked_mul(8).ok_or(fmt::Error)?;
         writeln!(out, "    ld.global.u64   %rd_in{slot}, [%rd_root + {offset}];")?;
     }
-    let out_off = num_inputs * 8;
-    let dim0_off = out_off + 8;
-    let dim1_off = out_off + 12;
-    let dim2_off = out_off + 16;
     writeln!(out, "    ld.global.u64   %rd_out0, [%rd_root + {out_off}];")?;
     writeln!(out, "    ld.global.u32   %r_dim0, [%rd_root + {dim0_off}];")?;
     writeln!(out, "    ld.global.u32   %r_dim1, [%rd_root + {dim1_off}];")?;
@@ -218,6 +218,7 @@ pub fn emit_compute_ptx<W: Write>(
     }
 
     let tile = PtxTileConfig::from_op_and_schedule(out_node.op, schedule);
+    // Graph verification rejects dead operands. The live input span covers every slot.
     let num_inputs = count_live_inputs(graph);
 
     writeln!(
@@ -238,10 +239,9 @@ pub fn emit_compute_ptx<W: Write>(
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
             let lhs_slot = input_slot_of(graph, lhs)?;
             let rhs_slot = input_slot_of(graph, rhs)?;
-            let min_inputs = num_inputs.max(lhs_slot + 1).max(rhs_slot + 1);
             emit_ptx_matmul(
                 out,
-                min_inputs,
+                num_inputs,
                 lhs_slot,
                 rhs_slot,
                 m,
@@ -266,14 +266,13 @@ pub fn emit_compute_ptx<W: Write>(
             let q_slot = input_slot_of(graph, q)?;
             let k_slot = input_slot_of(graph, k)?;
             let v_slot = input_slot_of(graph, v)?;
-            let min_inputs = num_inputs.max(q_slot + 1).max(k_slot + 1).max(v_slot + 1);
             // Cap KV tile so `2 * eff_tk * head_dim * 4 <= 48 KiB` static shared memory.
-            let max_tk_for_sram = MAX_STATIC_SMEM_BYTES / (head_dim.max(1) * 8);
+            let max_tk_for_sram = (MAX_STATIC_SMEM_BYTES / 8) / head_dim.max(1);
             let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
             let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
             emit_ptx_flash_attention(
                 out,
-                min_inputs,
+                num_inputs,
                 q_slot,
                 k_slot,
                 v_slot,
@@ -302,39 +301,37 @@ pub fn emit_compute_ptx<W: Write>(
                 out_node.shape.elem_count(),
                 shape.dim(axis).ok_or(fmt::Error)?,
                 reduction_stride(shape, axis)?,
-                shape.dims[1].max(1),
+                shape.dim(1).unwrap_or(1).max(1),
                 map_op,
                 reduce_op,
             )?;
         }
         ComputeOp::Softmax { input, axis, rows, cols } => {
             let in_slot = input_slot_of(graph, input)?;
-            let min_inputs = num_inputs.max(in_slot + 1);
             let columnwise = out_node.shape.rank == 2 && axis == 0;
-            emit_ptx_softmax(out, min_inputs, in_slot, rows, cols, columnwise)?;
+            emit_ptx_softmax(out, num_inputs, in_slot, rows, cols, columnwise)?;
         }
         ComputeOp::Map { inputs: [a, b], arity, kind, .. } => {
             let a_slot = input_slot_of(graph, a)?;
             let b_slot = if arity == 2 { Some(input_slot_of(graph, b)?) } else { None };
-            let min_inputs = num_inputs.max(a_slot + 1).max(b_slot.map_or(0, |s| s + 1));
             let elems = out_node.shape.elem_count();
-            let cols = if out_node.shape.rank >= 2 { out_node.shape.dims[1].max(1) } else { 1 };
-            emit_ptx_map(out, min_inputs, a_slot, b_slot, elems, cols, kind)?;
+            let cols = out_node.shape.dim(1).unwrap_or(1).max(1);
+            emit_ptx_map(out, num_inputs, a_slot, b_slot, elems, cols, kind)?;
         }
         ComputeOp::Input { slot, .. } => {
             let s = usize::from(slot);
-            emit_ptx_copy(out, num_inputs.max(s + 1), s, out_node.shape.elem_count())?;
+            emit_ptx_copy(out, num_inputs, s, out_node.shape.elem_count())?;
         }
         ComputeOp::Worklist { initial, .. } => {
             let s = input_slot_of(graph, initial)?;
-            emit_ptx_copy(out, num_inputs.max(s + 1), s, out_node.shape.elem_count())?;
+            emit_ptx_copy(out, num_inputs, s, out_node.shape.elem_count())?;
         }
         ComputeOp::Fft2d { .. } => return Err(fmt::Error),
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
             let s = input_slot_of(graph, input)?;
             emit_ptx_stencil2d(
                 out,
-                num_inputs.max(s + 1),
+                num_inputs,
                 s,
                 width,
                 height,
@@ -347,7 +344,7 @@ pub fn emit_compute_ptx<W: Write>(
             let s = input_slot_of(graph, input)?;
             emit_ptx_stencil2d(
                 out,
-                num_inputs.max(s + 1),
+                num_inputs,
                 s,
                 width,
                 height,
@@ -1184,15 +1181,12 @@ fn emit_ptx_stencil2d<W: Write>(
     let r = u32::from(radius);
     let diam = r * 2 + 1;
     let inv_area = 1.0_f32 / crate::numeric::u32_to_f32(diam * diam);
-    let tile_halo_w = 16 + 2 * r;
-    let smem_bytes = tile_halo_w.saturating_mul(tile_halo_w).saturating_mul(4).max(16);
 
     writeln!(
         out,
         "    // 2D Stencil (width={width}, height={height}, radius={radius}, boundary={boundary:?}, fused={})",
         fused_map.is_some()
     )?;
-    writeln!(out, "    .shared .align 16 .b8 smem_tile[{smem_bytes}];")?;
     writeln!(out)?;
     emit_root_pointer_preamble(out, num_inputs)?;
 

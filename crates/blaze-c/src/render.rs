@@ -218,11 +218,11 @@ fn scalar_name(row: TypeRow) -> Result<(&'static str, usize), Fail> {
     match row.kind {
         tag::BOOL => Ok(("::core::primitive::bool", 0)),
         tag::INT => {
-            let kind = IntKind::from_byte(row.extra).expect("checked by open");
+            let kind = IntKind::from_byte(row.extra).ok_or_else(|| fail(Unexpressed::NotAValue))?;
             Ok((c_int_name(kind), 1 + usize::from(kind.byte())))
         }
         tag::FLOAT => {
-            let kind = FloatKind::from_byte(row.extra).expect("checked by open");
+            let kind = FloatKind::from_byte(row.extra).ok_or_else(|| fail(Unexpressed::NotAValue))?;
             let name = match (kind, row.a) {
                 (FloatKind::Float, 4) => "::core::primitive::f32",
                 (FloatKind::Double | FloatKind::LongDouble, 8) => "::core::primitive::f64",
@@ -305,6 +305,9 @@ impl<'a> DropWith<Alloc<'a>> for R<'_, '_> {
 }
 
 impl<'v, 'r> R<'v, 'r> {
+    // Only render constructs R. It opens canonical bytes before allocating
+    // each status column to match its table. All cross-table indices below
+    // come from these checked rows or from iterating their own table.
     fn ty(&self, k: u32) -> TypeRow {
         self.v.types[at(k)]
     }
@@ -504,7 +507,7 @@ impl<'v, 'r> R<'v, 'r> {
                 Ok(())
             }
             tag::VA_LIST => self.type_text(out, row.a, by_value, call, depth + 1),
-            tag::UNEXPRESSIBLE => Err(fail(Unexpressed::from_byte(row.extra).expect("checked by open"))),
+            tag::UNEXPRESSIBLE => Err(fail(Unexpressed::from_byte(row.extra).unwrap_or(Unexpressed::NotAValue))),
             _ => Err(fail(Unexpressed::NotAValue)),
         }
     }
@@ -515,7 +518,7 @@ impl<'v, 'r> R<'v, 'r> {
         if row.flags & tag::PROTOTYPED == 0 {
             return Err(fail(Unexpressed::Unprototyped));
         }
-        let conv = Conv::from_byte(row.extra).expect("checked by open");
+        let conv = Conv::from_byte(row.extra).ok_or_else(|| fail(Unexpressed::CallingConvention))?;
         let variadic = row.flags & tag::VARIADIC != 0;
         if variadic && conv != Conv::C {
             return Err(fail(Unexpressed::VariadicConvention));
@@ -585,6 +588,10 @@ impl<'v, 'r> R<'v, 'r> {
         self.rec_ident(&mut name, k)?;
         let fields = self.v.fields_of(&r);
         let units = self.v.units_of(&r);
+        let storage = |index: u32| -> Option<(usize, crate::model::UnitRow)> {
+            let u = at(index.checked_sub(r.units_start)?);
+            Some((u, *units.get(u)?))
+        };
         // Slots in offset order: each plain field, and each unit (once, at its first bitfield).
         let mut pad = 0usize;
         let mut unit_done = crate::scoped(Vec::<bool>::new());
@@ -596,12 +603,12 @@ impl<'v, 'r> R<'v, 'r> {
                 // The following field's recorded offset already includes the barrier.
                 1 if field.width == 0 => continue,
                 1 => {
-                    let u = at(field.unit - r.units_start);
-                    if unit_done[u] {
+                    let (u, unit) = storage(field.unit).ok_or(Fail { cause: Unexpressed::BitfieldWindow, part })?;
+                    let done = unit_done.get_mut(u).ok_or(Fail { cause: Unexpressed::BitfieldWindow, part })?;
+                    if *done {
                         continue;
                     }
-                    unit_done[u] = true;
-                    let unit = units[u];
+                    *done = true;
                     let mut text = crate::scoped(String::new());
                     let align = match unsigned_of(unit.size, unit.offset, r.pack) {
                         Some((prim, _, _)) => {
@@ -733,8 +740,7 @@ impl<'v, 'r> R<'v, 'r> {
                 parts.push(Fail { cause: Unexpressed::Bitfield, part });
                 continue;
             }
-            let u = at(field.unit - r.units_start);
-            let unit = units[u];
+            let (u, unit) = storage(field.unit).ok_or(Fail { cause: Unexpressed::BitfieldWindow, part })?;
             let Some((prim, signed_prim, bits)) = unsigned_of(unit.size, unit.offset, r.pack) else {
                 parts.push(Fail { cause: Unexpressed::BitfieldWindow, part });
                 continue;
@@ -742,11 +748,11 @@ impl<'v, 'r> R<'v, 'r> {
             let width = u64::from(field.width);
             let start = u64::from(unit.offset) * 8;
             // DeclsView checked the field lies wholly inside this unit.
-            let within = field.offset_bits - start;
-            let shift = match little {
-                true => within,
-                false => u64::from(bits) - within - width,
-            };
+            let window = Fail { cause: Unexpressed::BitfieldWindow, part };
+            let within = field.offset_bits.checked_sub(start).ok_or(window)?;
+            let available = u64::from(bits).checked_sub(width).ok_or(window)?;
+            let reverse = available.checked_sub(within).ok_or(window)?;
+            let shift = if little { within } else { reverse };
             let mut ty = crate::scoped(String::new());
             if self.type_text(&mut ty, field.ty, true, false, 0).is_err() {
                 parts.push(Fail { cause: Unexpressed::Bitfield, part });
@@ -758,6 +764,9 @@ impl<'v, 'r> R<'v, 'r> {
                 tag::INT if width <= u64::from(target.a) * 8 => (target.flags & tag::SIGNED != 0, Conv2::Int),
                 tag::ENUM => {
                     let e = self.v.enums[at(target.a)];
+                    if e.underlying == NONE {
+                        return Err(Fail { cause: Unexpressed::IncompleteByValue, part });
+                    }
                     let under = self.ty(self.resolve(e.underlying));
                     if under.kind != tag::INT || width > u64::from(under.a) * 8 {
                         parts.push(Fail { cause: Unexpressed::Bitfield, part });
@@ -785,8 +794,8 @@ impl<'v, 'r> R<'v, 'r> {
                 if signed {
                     append(s, core::format_args!(
                         "((((self.__bitfield_{u} >> {shift}) << {}) as ::core::primitive::{signed_prim}) >> {})",
-                        u64::from(bits) - width,
-                        u64::from(bits) - width
+                        available,
+                        available
                     ));
                 } else {
                     append(s, core::format_args!("((self.__bitfield_{u} >> {shift}) & {mask_text:#x})"));
@@ -1011,12 +1020,12 @@ impl<'v, 'r> R<'v, 'r> {
         let f = self.v.fns[k];
         let ty = self.ty(f.ty);
         if ty.kind == tag::UNEXPRESSIBLE {
-            return Err(fail(Unexpressed::from_byte(ty.extra).expect("checked by open")));
+            return Err(fail(Unexpressed::from_byte(ty.extra).unwrap_or(Unexpressed::NotAValue)));
         }
         if ty.flags & tag::PROTOTYPED == 0 {
             return Err(fail(Unexpressed::Unprototyped));
         }
-        let conv = Conv::from_byte(ty.extra).expect("checked by open");
+        let conv = Conv::from_byte(ty.extra).ok_or_else(|| fail(Unexpressed::CallingConvention))?;
         abi_name(conv)?;
         let variadic = ty.flags & tag::VARIADIC != 0;
         if variadic && conv != Conv::C {
@@ -1584,7 +1593,8 @@ pub fn render<'a>(
     }
     for (k, row) in v.fns.iter().enumerate() {
         let attrs = FnAttrs(row.attrs);
-        let overloaded = (k > 0 && same_set(&v.fns[k - 1], row)) || v.fns.get(k + 1).is_some_and(|n| same_set(n, row));
+        let overloaded = k.checked_sub(1).and_then(|i| v.fns.get(i)).is_some_and(|n| same_set(n, row))
+            || v.fns.get(k + 1).is_some_and(|n| same_set(n, row));
         let cause = cpp_cause(row.ns)
             .or((row.method != MethodKind::Free.byte()).then_some(Unexpressed::CppMethod))
             .or(overloaded.then_some(Unexpressed::CppOverloads))
@@ -1652,7 +1662,7 @@ pub fn render<'a>(
             return Err(refuse(MacroFnFault::IsAFunction));
         }
         let row = v.unexpressed.iter().find(|u| u.kind == DeclKind::Macro.byte() && u.ns == NONE && v.name(u.name) == f.name);
-        match row.map(|u| Unexpressed::from_byte(u.cause).expect("checked by open")) {
+        match row.and_then(|u| Unexpressed::from_byte(u.cause)) {
             None => return Err(refuse(MacroFnFault::NoSuchMacro)),
             Some(Unexpressed::FunctionLikeMacro) => {}
             Some(cause) => return Err(refuse(MacroFnFault::NotAFunction(cause))),
@@ -1765,7 +1775,7 @@ pub fn render<'a>(
                 let status = name_status(&mut types, text);
                 r.enums[k] = match status {
                     Status::Keep => name_status(&mut values, text),
-                    other => other,
+                    Status::Drop(cause) => Status::Drop(cause),
                 };
             }
         }
@@ -1800,7 +1810,10 @@ pub fn render<'a>(
 
     // Until nothing more drops: render each kept declaration into scratch; one that fails drops
     // with its cause, and those that use it drop in a later round.
-    let total = v.records.len() + v.enums.len() + v.typedefs.len() + v.fns.len() + v.vars.len() + v.macros.len();
+    let total = [v.records.len(), v.enums.len(), v.typedefs.len(), v.fns.len(), v.vars.len(), v.macros.len()]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or(RenderError::TooLarge)?;
     for _round in 0..=total {
         let mut changed = false;
         for k in 0..v.records.len() {
@@ -1894,7 +1907,7 @@ pub fn render<'a>(
             }
         }
         let text = |out: &mut String, t: &MacroType<'_>, part: u32| macro_type_text(out, t).map_err(|_| unknown(part));
-        let symbol = unit.expect("refused above without a unit");
+        let symbol = unit.ok_or(RenderError::MacroFn { index, fault: MacroFnFault::NoUnit })?;
         wrappers.push_str("    #[link_name = \"");
         symbol.symbol(f.name, &mut wrappers);
         wrappers.push_str("\"]\n    pub unsafe fn ");
@@ -1922,18 +1935,23 @@ pub fn render<'a>(
     // The front end's own findings, then each dropped declaration's, in the record's order. A
     // macro row of a name a function has is no finding: the function is the macro's meaning
     // (cpython object.h:234-235, `Py_Is` both); nor is one a `macro_fn` rendered.
-    for row in v.unexpressed.iter() {
+    for (k, row) in v.unexpressed.iter().enumerate() {
         if row.kind == DeclKind::Macro.byte() && row.ns == NONE {
             let text = v.name(row.name);
             if fn_names.get(&text).is_some() || request.macro_fns.iter().any(|f| f.name == text) {
                 continue;
             }
         }
+        let invalid = |what: &'static str| RenderError::View(ViewError::Invalid {
+            table: crate::view::Table::Unexpressed,
+            row: narrow(k).unwrap_or(NONE),
+            what,
+        });
         r.findings.push(Finding {
-            kind: DeclKind::from_byte(row.kind).expect("checked by open"),
+            kind: DeclKind::from_byte(row.kind).ok_or_else(|| invalid("invalid declaration kind"))?,
             name: row.name,
             ns: row.ns,
-            cause: Unexpressed::from_byte(row.cause).expect("checked by open"),
+            cause: Unexpressed::from_byte(row.cause).ok_or_else(|| invalid("invalid finding cause"))?,
             header: row.header,
             at: row.at,
             len: row.len,

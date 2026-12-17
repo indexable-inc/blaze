@@ -38,7 +38,7 @@
         "crates/blaze-c-front/src/lib.rs",
         "crates/blaze-c/src/lib.rs"
       ],
-      "blocked_by": "The physical merge needs manifest, lockfile, directory and workspace metadata edits outside H120. No new dependency or independent caller blocks it."
+      "blocked_by": "Merge #14 (blaze-c-front -> blaze-c) remains pending because manifest, lockfile, directory and workspace metadata edits are outside H185. No new dependency or independent caller blocks it."
     }
   ],
   "placement": {
@@ -75,6 +75,8 @@
     "Merge #14 pending verification 3. Run blaze check -p blaze-c --features model-front-end and blaze check -p blaze-manifest --features native. Inspect the resolved graph for no aro activation or new dependencies.",
     "Merge #14 pending verification 4. Run blaze check -p blaze-c --features aro, blaze test -p blaze-c --features aro and blaze test -p blaze-c --features aro,model-front-end. Compare standalone cases with front_aro::tests and front_aro::lex, including Counting and all three blaze-sim oracles.",
     "Merge #14 pending verification 5. Compare LP64 Darwin/Linux, LLP64 Windows and big-endian ILP32 predefines, #if versus AST literal typing, pack markers, spans, include search/replay and diagnostics. Require identical canonical bytes, request/read keys, first_difference results and rendered layouts for unchanged core inputs.",
-    "Merge #14 pending verification 6. Inspect manifests, lockfile and source imports for stale package references. Run the Stage-0 workspace library pass, dups check, dups vocab-check, dups jank and exact-tree blaze-smoke 2 before landing."
+    "Merge #14 pending verification 6. Inspect manifests, lockfile and source imports for stale package references. Run the Stage-0 workspace library pass, dups check, dups vocab-check, dups jank and exact-tree blaze-smoke 2 before landing.",
+    "H185 reviewed all production sources after #4018 and found 0 remaining P0/P1 panic paths. Verification was manual. No builds or tests ran. Only P2 Merge #14 remains open.",
+    "H185 checked source offsets, literal widths, macro argument ranges and token pasting, include and pragma positions, parser bindings and AST column access. Regression cases cover the four-byte character constant limit after UTF-8 escape expansion."
   ]
 }

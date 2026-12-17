@@ -105,6 +105,21 @@ impl GpuTileConfig {
         self
     }
 
+    // A partial final workgroup still computes an index for every lane.
+    // Reject schedules where the padded lanes would wrap back to index zero.
+    fn grid_fits(self, op: ComputeOp) -> bool {
+        let fits = |extent: u32, lanes: u32| {
+            lanes != 0 && u64::from(extent.div_ceil(lanes)) * u64::from(lanes) <= (1u64 << 32)
+        };
+        if let ComputeOp::MatMul { m, n, .. } = op {
+            return fits(m, self.tile_m.min(16)) && fits(n, self.tile_n.min(16));
+        }
+        if let ComputeOp::FusedFlashAttention { seq_len, .. } = op {
+            return fits(seq_len, self.tile_m.min(64));
+        }
+        true
+    }
+
     fn from_graph_and_schedule(op: ComputeOp, schedule: Option<&SynthesizedSchedule>) -> Self {
         if let Some(s) = schedule {
             return Self {
@@ -162,8 +177,8 @@ pub(crate) fn reduction_stride(shape: Shape, axis: u8) -> Result<u32, fmt::Error
 /// Number of input pointer slots, including holes in the slot numbering.
 pub(crate) fn count_live_inputs(graph: &ComputeGraph) -> usize {
     let mut max_slot_plus_one = 0usize;
-    for (idx, node) in graph.nodes().iter().enumerate() {
-        if graph.is_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx))) {
+    for (node, &dead) in graph.nodes().iter().zip(graph.dead_flags()) {
+        if dead {
             continue;
         }
         if let ComputeOp::Input { slot, .. } = node.op {
@@ -313,6 +328,14 @@ impl ResolvedMsl41Mode {
             Msl41ElemMode::Fp8E4M3 => Self::Fp8E4M3,
             Msl41ElemMode::Int8ToInt32 => Self::Int8ToInt32,
         };
+        if let ComputeOp::MatMul { m, n, k, .. } = node.op {
+            // A packed tensor cannot fall back to a float-pointer kernel.
+            if !use_msl41_matmul(m, n, k)
+                && !matches!(resolved, Self::Fp32Strict | Self::Fp32Relaxed)
+            {
+                return None;
+            }
+        }
         // FP32 can use the ordered scalar kernel. Its float root pointers are
         // incompatible with packed formats, so refuse those instead of changing ABI.
         if matches!(node.op, ComputeOp::MatMul { .. }) && !allows_matrix_accumulate(node.policy) {
@@ -412,7 +435,8 @@ pub const fn use_simd_flash_attention(head_dim: u32) -> bool {
 /// `mpp::tensor_ops::matmul2d` emission.
 #[inline]
 pub const fn use_msl41_matmul(m: u32, n: u32, k: u32) -> bool {
-    m > 0 && n > 0 && k > 0
+    // Metal tensor extents and slice coordinates use signed int32_t.
+    m > 0 && n > 0 && k > 0 && m <= 0x7fff_ffff && n <= 0x7fff_ffff && k <= 0x7fff_ffff
 }
 
 /// Returns `true` when `FusedFlashAttention` qualifies for Metal 4.1 Neural Accelerator
@@ -491,7 +515,7 @@ pub fn msl_dispatch_grid_for_target(
     mode: Msl41ElemMode,
     batch: usize,
 ) -> ([usize; 3], [usize; 3]) {
-    let Some(out_node) = primary_output_node(graph) else {
+    let Ok(out_node) = verify_direct_output(graph) else {
         return ([0, 0, 0], [1, 1, 1]);
     };
 
@@ -517,6 +541,9 @@ pub fn msl_dispatch_grid_for_target(
             ComputeOp::FusedFlashAttention { seq_len, head_dim, causal, .. }
                 if use_msl41_flash_attention(seq_len, head_dim) =>
             {
+                if u32::try_from(batch).is_err() {
+                    return ([0, 0, 0], [1, 1, 1]);
+                }
                 if let Some(plan) = zero_sram_fa3_plan(resolved, seq_len, head_dim, causal) {
                     let bq_tg = u32_to_usize(plan.bq_sg * plan.nsg);
                     return (
@@ -535,6 +562,9 @@ pub fn msl_dispatch_grid_for_target(
     }
 
     let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
+    if !tile.grid_fits(out_node.op) {
+        return ([0, 0, 0], [1, 1, 1]);
+    }
     match out_node.op {
         ComputeOp::MatMul { m, n, k, .. } => {
             if allows_matrix_accumulate(out_node.policy) && use_simdgroup_matmul(m, n, k) {
@@ -546,6 +576,9 @@ pub fn msl_dispatch_grid_for_target(
             }
         }
         ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
+            if head_dim == 0 || head_dim > 4096 {
+                return ([0, 0, 0], [1, 1, 1]);
+            }
             if use_simd_flash_attention(head_dim) {
                 ([u32_to_usize(seq_len).div_ceil(4), 1, 1], [128, 1, 1])
             } else {
@@ -554,7 +587,9 @@ pub fn msl_dispatch_grid_for_target(
             }
         }
         ComputeOp::FusedMapReduce { .. } | ComputeOp::Reduce { .. } => {
-            let rows = usize::try_from(out_node.shape.elem_count()).unwrap_or(usize::MAX);
+            let Ok(rows) = usize::try_from(out_node.shape.elem_count()) else {
+                return ([0, 0, 0], [1, 1, 1]);
+            };
             ([rows.div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Softmax { axis, rows, cols, .. } => {
@@ -562,7 +597,9 @@ pub fn msl_dispatch_grid_for_target(
             ([u32_to_usize(slices).div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Map { .. } | ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => {
-            let elems = usize::try_from(out_node.shape.elem_count()).unwrap_or(usize::MAX);
+            let Ok(elems) = usize::try_from(out_node.shape.elem_count()) else {
+                return ([0, 0, 0], [1, 1, 1]);
+            };
             ([elems.div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Fft2d { width, height, .. } => {
@@ -1606,6 +1643,9 @@ fn emit_compute_msl24<W: Write>(
     out: &mut W,
 ) -> fmt::Result {
     let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
+    if !tile.grid_fits(out_node.op) {
+        return Err(fmt::Error);
+    }
     let num_inputs = count_live_inputs(graph);
     let root_ty = PascalIdent(name);
 
@@ -1770,7 +1810,7 @@ fn emit_compute_msl24<W: Write>(
                     u64::from(looplet.hi).min(out_node.shape.elem_count())
                 }
             };
-            let cols = if out_node.shape.rank >= 2 { out_node.shape.dims[1].max(1) } else { 1 };
+            let cols = out_node.shape.dim(1).unwrap_or(1).max(1);
             emit_msl_map(
                 out,
                 input_slot_of(graph, a)?,
@@ -1803,7 +1843,7 @@ fn emit_compute_msl24<W: Write>(
             emit_msl_copy(out, input_slot_of(graph, initial)?, out_node.shape.elem_count())?;
         }
         ComputeOp::Fft2d { input, width, height, inverse } => {
-            let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
+            let is_complex = out_node.shape.rank == 3 && out_node.shape.dim(2) == Some(2);
             emit_msl_fft2d(out, input_slot_of(graph, input)?, width, height, inverse, is_complex)?;
         }
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
@@ -2441,7 +2481,7 @@ fn emit_msl_fused_map_reduce<W: Write>(
 ) -> fmt::Result {
     let cols = shape.dim(axis).ok_or(fmt::Error)?;
     let stride = reduction_stride(shape, axis)?;
-    let width = shape.dims[1].max(1);
+    let width = shape.dim(1).unwrap_or(1).max(1);
     writeln!(
         out,
         "    // Fused Map-Reduce (rows={rows}, cols={cols}, zero intermediate global buffer)"
@@ -2774,6 +2814,9 @@ pub fn emit_compute_wgsl<W: Write>(
         }
     }
     let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule).wgsl_tile(out_node.op);
+    if !tile.grid_fits(out_node.op) {
+        return Err(fmt::Error);
+    }
     let num_inputs = count_live_inputs(graph);
     let params_ty = PascalIdent(name);
 
@@ -2916,7 +2959,7 @@ pub fn emit_compute_wgsl<W: Write>(
                     u64::from(looplet.hi).min(out_node.shape.elem_count())
                 }
             };
-            let cols = if out_node.shape.rank >= 2 { out_node.shape.dims[1].max(1) } else { 1 };
+            let cols = out_node.shape.dim(1).unwrap_or(1).max(1);
             out.write_str("@compute @workgroup_size(64, 1, 1)\nfn ")?;
             out.write_str(name)?;
             out.write_str("(@builtin(global_invocation_id) gid: vec3<u32>) {\n")?;
@@ -2997,7 +3040,7 @@ pub fn emit_compute_wgsl<W: Write>(
             emit_wgsl_copy(out, name, input_slot_of(graph, initial)?, out_node.shape.elem_count())
         }
         ComputeOp::Fft2d { input, width, height, inverse } => {
-            let is_complex = out_node.shape.rank == 3 && out_node.shape.dims[2] == 2;
+            let is_complex = out_node.shape.rank == 3 && out_node.shape.dim(2) == Some(2);
             emit_wgsl_fft2d(
                 out,
                 name,
@@ -3467,7 +3510,7 @@ fn emit_wgsl_fused_map_reduce<W: Write>(
 ) -> fmt::Result {
     let cols = shape.dim(axis).ok_or(fmt::Error)?;
     let stride = reduction_stride(shape, axis)?;
-    let width = shape.dims[1].max(1);
+    let width = shape.dim(1).unwrap_or(1).max(1);
     writeln!(out, "    let row: u32 = gid.x;")?;
     writeln!(out, "    if (row >= {rows}u) {{ return; }}")?;
     writeln!(out, "    var acc: f32 = {};", WgslF32(reduce_op.identity_f32()))?;
@@ -3563,23 +3606,8 @@ fn emit_wgsl_elem_expr<W: Write>(
 // Finch 8-Looplet Algebra -> GPU MSL & WGSL Emitters
 // ============================================================================
 
-fn put_u64<W: Write>(out: &mut W, mut v: u64) -> EmitResult {
-    if v == 0 {
-        return out.write_str("0");
-    }
-    let mut buf = [0u8; 20];
-    let mut idx = buf.len();
-    while v > 0 {
-        idx = idx.saturating_sub(1);
-        let rem = v % 10;
-        let [lo, ..] = rem.to_le_bytes();
-        if let Some(slot) = buf.get_mut(idx) {
-            *slot = b'0' + lo;
-        }
-        v /= 10;
-    }
-    let digits = buf.get(idx..).unwrap_or(b"0");
-    if let Ok(s) = core::str::from_utf8(digits) { out.write_str(s) } else { Ok(()) }
+fn put_u64<W: Write>(out: &mut W, v: u64) -> EmitResult {
+    write!(out, "{v}")
 }
 
 #[inline]
@@ -3594,34 +3622,11 @@ fn put_u16<W: Write>(out: &mut W, v: u16) -> EmitResult {
 
 #[inline]
 fn put_usize<W: Write>(out: &mut W, v: usize) -> EmitResult {
-    let n = if let Ok(x) = u64::try_from(v) { x } else { u64::MAX };
-    put_u64(out, n)
+    write!(out, "{v}")
 }
 
 fn put_pascal_ident<W: Write>(out: &mut W, name: &str) -> EmitResult {
-    let mut cap_next = true;
-    let mut wrote_any = false;
-    for b in name.bytes() {
-        if b == b'_' || b == b'-' || b == b' ' {
-            cap_next = true;
-            continue;
-        }
-        if b.is_ascii_alphanumeric() {
-            let ch = if cap_next { b.to_ascii_uppercase() } else { b };
-            let one = [ch];
-            if let Ok(s) = core::str::from_utf8(&one) {
-                out.write_str(s)?;
-            } else {
-                return Ok(());
-            }
-            cap_next = false;
-            wrote_any = true;
-        }
-    }
-    if !wrote_any {
-        out.write_str("Kernel")?;
-    }
-    Ok(())
+    write!(out, "{}", PascalIdent(name))
 }
 
 fn put_looplet_space_comment<W: Write>(
@@ -3662,6 +3667,13 @@ const fn elem_op_label(op: ElemOp) -> &'static str {
     }
 }
 
+// The thunk interval controls idx when a lookup is inlined as a scalar.
+fn verify_lookup_extent(hi: u32, stride: u32, offset: u32) -> EmitResult {
+    let last = hi.checked_sub(1).ok_or(fmt::Error)?;
+    last.checked_mul(stride).and_then(|n| n.checked_add(offset)).ok_or(fmt::Error)?;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum GpuLoopletWork {
     Visit { id: LoopletId, depth: usize },
@@ -3672,20 +3684,25 @@ enum GpuLoopletWork {
 struct LoopletWorkStack {
     buf: [Option<GpuLoopletWork>; 128],
     len: usize,
+    visits_left: usize,
 }
 
 impl LoopletWorkStack {
     #[inline]
     const fn new() -> Self {
-        Self { buf: [None; 128], len: 0 }
+        // Repeated references in a shallow DAG can expand exponentially.
+        // Match the Looplet LIR limit and charge every inlined occurrence.
+        Self { buf: [None; 128], len: 0, visits_left: 65_536 }
     }
 
     #[inline]
-    fn push(&mut self, item: GpuLoopletWork) {
-        if let Some(slot) = self.buf.get_mut(self.len) {
-            *slot = Some(item);
-            self.len += 1;
+    fn push(&mut self, item: GpuLoopletWork) -> EmitResult {
+        if matches!(item, GpuLoopletWork::Visit { .. }) {
+            self.visits_left = self.visits_left.checked_sub(1).ok_or(fmt::Error)?;
         }
+        *self.buf.get_mut(self.len).ok_or(fmt::Error)? = Some(item);
+        self.len += 1;
+        Ok(())
     }
 
     #[inline]
@@ -3740,7 +3757,7 @@ fn emit_msl_looplet_iter<W: Write>(
     out: &mut W,
 ) -> EmitResult {
     let mut stack = LoopletWorkStack::new();
-    stack.push(GpuLoopletWork::Visit { id: root_id, depth: 0 });
+    stack.push(GpuLoopletWork::Visit { id: root_id, depth: 0 })?;
 
     while let Some(step) = stack.pop() {
         match step {
@@ -3757,11 +3774,9 @@ fn emit_msl_looplet_iter<W: Write>(
             }
             GpuLoopletWork::Visit { id, depth } => {
                 if depth >= 32 {
-                    continue;
+                    return Err(fmt::Error);
                 }
-                let Some(&node) = program.node(id) else {
-                    continue;
-                };
+                let &node = program.node(id).ok_or(fmt::Error)?;
                 if node.lo >= node.hi {
                     out.write_str("    // Looplet empty interval [")?;
                     put_u32(out, node.lo)?;
@@ -3789,6 +3804,7 @@ fn emit_msl_looplet_iter<W: Write>(
                         out.write_str(";\n    }\n")?;
                     }
                     LoopletKind::Lookup { buf_slot, stride, offset } => {
+                        verify_lookup_extent(node.hi, stride, offset)?;
                         out.write_str("    // Looplet::Lookup [")?;
                         put_u32(out, node.lo)?;
                         out.write_str("..")?;
@@ -3820,9 +3836,9 @@ fn emit_msl_looplet_iter<W: Write>(
                         out.write_str(") tail=")?;
                         put_msl_f32(out, tail)?;
                         out.write_str("\n")?;
-                        stack.push(GpuLoopletWork::SpikeTail { last: node.hi - 1, tail_bits });
+                        stack.push(GpuLoopletWork::SpikeTail { last: node.hi - 1, tail_bits })?;
                         if node.hi > node.lo.saturating_add(1) {
-                            stack.push(GpuLoopletWork::Visit { id: body, depth: depth + 1 });
+                            stack.push(GpuLoopletWork::Visit { id: body, depth: depth + 1 })?;
                         }
                     }
                     LoopletKind::Sequence { split, first, second } => {
@@ -3835,10 +3851,10 @@ fn emit_msl_looplet_iter<W: Write>(
                         out.write_str("\n    if (idx < ")?;
                         put_u32(out, split)?;
                         out.write_str("u) {\n")?;
-                        stack.push(GpuLoopletWork::WriteStr("    }\n"));
-                        stack.push(GpuLoopletWork::Visit { id: second, depth: depth + 1 });
-                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"));
-                        stack.push(GpuLoopletWork::Visit { id: first, depth: depth + 1 });
+                        stack.push(GpuLoopletWork::WriteStr("    }\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: second, depth: depth + 1 })?;
+                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: first, depth: depth + 1 })?;
                     }
                     LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch } => {
                         out.write_str("    // Looplet::Switch cond_slot=")?;
@@ -3850,10 +3866,10 @@ fn emit_msl_looplet_iter<W: Write>(
                         out.write_str("[0]) < ")?;
                         put_u32(out, threshold)?;
                         out.write_str("u) {\n")?;
-                        stack.push(GpuLoopletWork::WriteStr("    }\n"));
-                        stack.push(GpuLoopletWork::Visit { id: else_branch, depth: depth + 1 });
-                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"));
-                        stack.push(GpuLoopletWork::Visit { id: then_branch, depth: depth + 1 });
+                        stack.push(GpuLoopletWork::WriteStr("    }\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: else_branch, depth: depth + 1 })?;
+                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: then_branch, depth: depth + 1 })?;
                     }
                     LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. } => {
                         out.write_str("    // Looplet::Stepper [")?;
@@ -3904,11 +3920,13 @@ fn emit_msl_looplet_iter<W: Write>(
                         put_u16(out, idx_slot)?;
                         out.write_str(");\n        uint p = ")?;
                         put_u32(out, pos)?;
-                        out.write_str("u;\n        while (p + ")?;
+                        out.write_str("u;\n        while (p < ")?;
+                        put_u32(out, nnz)?;
+                        out.write_str("u && ")?;
                         put_u32(out, stride)?;
                         out.write_str("u < ")?;
                         put_u32(out, nnz)?;
-                        out.write_str("u && coords[p + ")?;
+                        out.write_str("u - p && coords[p + ")?;
                         put_u32(out, stride)?;
                         out.write_str("u] < ")?;
                         put_u32(out, node.lo)?;
@@ -3927,6 +3945,9 @@ fn emit_msl_looplet_iter<W: Write>(
                         out.write_str("[p]; }\n        }\n    }\n")?;
                     }
                     LoopletKind::Thunk { expr_op, lhs, rhs } => {
+                        if (expr_op.expected_arity() == 2) != rhs.is_some() {
+                            return Err(fmt::Error);
+                        }
                         if let (Some(ln), Some(rn)) =
                             (program.node(lhs), rhs.and_then(|r| program.node(r)))
                         {
@@ -4000,12 +4021,12 @@ fn emit_msl_looplet_iter<W: Write>(
                                 out.write_str("[pa] * root->in")?;
                                 put_u16(out, b_val)?;
                                 out.write_str(
-                                    "[pb]; }\n                ++pa; ++pb;\n            } else if (ca < cb) {\n                ++pa;\n            } else {\n                if (pb + ",
+                                    "[pb]; }\n                ++pa; ++pb;\n            } else if (ca < cb) {\n                ++pa;\n            } else {\n                if (",
                                 )?;
                                 put_u32(out, gallop)?;
                                 out.write_str("u < ")?;
                                 put_u32(out, b_nnz)?;
-                                out.write_str("u && cb_ptr[pb + ")?;
+                                out.write_str("u - pb && cb_ptr[pb + ")?;
                                 put_u32(out, gallop)?;
                                 out.write_str("u] < ca) { pb += ")?;
                                 put_u32(out, gallop)?;
@@ -4027,10 +4048,10 @@ fn emit_msl_looplet_iter<W: Write>(
                         out.write_str("u && idx < ")?;
                         put_u32(out, node.hi)?;
                         out.write_str("u) {\n        float a_val = ")?;
-                        emit_msl_looplet_scalar_expr(program, lhs, out)?;
+                        emit_msl_looplet_scalar_expr(program, lhs, node.lo, node.hi, out)?;
                         out.write_str(";\n        float b_val = ")?;
                         let rhs_id = rhs.unwrap_or(lhs);
-                        emit_msl_looplet_scalar_expr(program, rhs_id, out)?;
+                        emit_msl_looplet_scalar_expr(program, rhs_id, node.lo, node.hi, out)?;
                         out.write_str(";\n        root->out0[idx] = ")?;
                         emit_msl_elem_expr(out, expr_op, "a_val", "b_val", "0u", "idx")?;
                         out.write_str(";\n    }\n")?;
@@ -4045,14 +4066,18 @@ fn emit_msl_looplet_iter<W: Write>(
 fn emit_msl_looplet_scalar_expr<W: Write>(
     program: &LoopletProgram,
     id: LoopletId,
+    lo: u32,
+    hi: u32,
     out: &mut W,
 ) -> EmitResult {
-    let Some(&node) = program.node(id) else {
-        return out.write_str("0.0f");
-    };
+    let &node = program.node(id).ok_or(fmt::Error)?;
+    if node.lo > lo || node.hi < hi {
+        return Err(fmt::Error);
+    }
     match node.kind {
         LoopletKind::Run { value_bits } => put_msl_f32(out, f32::from_bits(value_bits)),
         LoopletKind::Lookup { buf_slot, stride, offset } => {
+            verify_lookup_extent(hi, stride, offset)?;
             out.write_str("root->in")?;
             put_u16(out, buf_slot)?;
             out.write_str("[")?;
@@ -4063,7 +4088,7 @@ fn emit_msl_looplet_scalar_expr<W: Write>(
         }
         LoopletKind::Spike { .. } | LoopletKind::Switch { .. }
         | LoopletKind::Thunk { .. } | LoopletKind::Sequence { .. }
-        | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => out.write_str("root->out0[idx]"),
+        | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => Err(fmt::Error),
     }
 }
 
@@ -4116,7 +4141,7 @@ fn emit_wgsl_looplet_iter<W: Write>(
     out: &mut W,
 ) -> EmitResult {
     let mut stack = LoopletWorkStack::new();
-    stack.push(GpuLoopletWork::Visit { id: root_id, depth: 0 });
+    stack.push(GpuLoopletWork::Visit { id: root_id, depth: 0 })?;
 
     while let Some(step) = stack.pop() {
         match step {
@@ -4133,11 +4158,9 @@ fn emit_wgsl_looplet_iter<W: Write>(
             }
             GpuLoopletWork::Visit { id, depth } => {
                 if depth >= 32 {
-                    continue;
+                    return Err(fmt::Error);
                 }
-                let Some(&node) = program.node(id) else {
-                    continue;
-                };
+                let &node = program.node(id).ok_or(fmt::Error)?;
                 if node.lo >= node.hi {
                     out.write_str("    // Looplet empty interval [")?;
                     put_u32(out, node.lo)?;
@@ -4165,6 +4188,7 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         out.write_str("; }\n")?;
                     }
                     LoopletKind::Lookup { buf_slot, stride, offset } => {
+                        verify_lookup_extent(node.hi, stride, offset)?;
                         out.write_str("    // Looplet::Lookup [")?;
                         put_u32(out, node.lo)?;
                         out.write_str("..")?;
@@ -4196,9 +4220,9 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         out.write_str(") tail=")?;
                         put_wgsl_f32(out, tail)?;
                         out.write_str("\n")?;
-                        stack.push(GpuLoopletWork::SpikeTail { last: node.hi - 1, tail_bits });
+                        stack.push(GpuLoopletWork::SpikeTail { last: node.hi - 1, tail_bits })?;
                         if node.hi > node.lo.saturating_add(1) {
-                            stack.push(GpuLoopletWork::Visit { id: body, depth: depth + 1 });
+                            stack.push(GpuLoopletWork::Visit { id: body, depth: depth + 1 })?;
                         }
                     }
                     LoopletKind::Sequence { split, first, second } => {
@@ -4211,10 +4235,10 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         out.write_str("\n    if (idx < ")?;
                         put_u32(out, split)?;
                         out.write_str("u) {\n")?;
-                        stack.push(GpuLoopletWork::WriteStr("    }\n"));
-                        stack.push(GpuLoopletWork::Visit { id: second, depth: depth + 1 });
-                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"));
-                        stack.push(GpuLoopletWork::Visit { id: first, depth: depth + 1 });
+                        stack.push(GpuLoopletWork::WriteStr("    }\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: second, depth: depth + 1 })?;
+                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: first, depth: depth + 1 })?;
                     }
                     LoopletKind::Switch { cond_slot, threshold, then_branch, else_branch } => {
                         out.write_str("    // Looplet::Switch cond_slot=")?;
@@ -4226,10 +4250,10 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         out.write_str("[0]) < ")?;
                         put_u32(out, threshold)?;
                         out.write_str("u) {\n")?;
-                        stack.push(GpuLoopletWork::WriteStr("    }\n"));
-                        stack.push(GpuLoopletWork::Visit { id: else_branch, depth: depth + 1 });
-                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"));
-                        stack.push(GpuLoopletWork::Visit { id: then_branch, depth: depth + 1 });
+                        stack.push(GpuLoopletWork::WriteStr("    }\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: else_branch, depth: depth + 1 })?;
+                        stack.push(GpuLoopletWork::WriteStr("    } else {\n"))?;
+                        stack.push(GpuLoopletWork::Visit { id: then_branch, depth: depth + 1 })?;
                     }
                     LoopletKind::Stepper { idx_slot, val_slot, pos, nnz, .. } => {
                         out.write_str("    // Looplet::Stepper [")?;
@@ -4274,11 +4298,13 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         put_u32(out, stride)?;
                         out.write_str("\n    if (idx == 0u) {\n        var p: u32 = ")?;
                         put_u32(out, pos)?;
-                        out.write_str("u;\n        while (p + ")?;
+                        out.write_str("u;\n        while (p < ")?;
+                        put_u32(out, nnz)?;
+                        out.write_str("u && ")?;
                         put_u32(out, stride)?;
                         out.write_str("u < ")?;
                         put_u32(out, nnz)?;
-                        out.write_str("u && bitcast<u32>(in")?;
+                        out.write_str("u - p && bitcast<u32>(in")?;
                         put_u16(out, idx_slot)?;
                         out.write_str("[p + ")?;
                         put_u32(out, stride)?;
@@ -4301,6 +4327,9 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         out.write_str("[p]; }\n        }\n    }\n")?;
                     }
                     LoopletKind::Thunk { expr_op, lhs, rhs } => {
+                        if (expr_op.expected_arity() == 2) != rhs.is_some() {
+                            return Err(fmt::Error);
+                        }
                         if let (Some(ln), Some(rn)) =
                             (program.node(lhs), rhs.and_then(|r| program.node(r)))
                         {
@@ -4376,12 +4405,12 @@ fn emit_wgsl_looplet_iter<W: Write>(
                                 out.write_str("[pa] * in")?;
                                 put_u16(out, b_val)?;
                                 out.write_str(
-                                    "[pb]; }\n                pa = pa + 1u; pb = pb + 1u;\n            } else if (ca < cb) {\n                pa = pa + 1u;\n            } else {\n                if (pb + ",
+                                    "[pb]; }\n                pa = pa + 1u; pb = pb + 1u;\n            } else if (ca < cb) {\n                pa = pa + 1u;\n            } else {\n                if (",
                                 )?;
                                 put_u32(out, gallop)?;
                                 out.write_str("u < ")?;
                                 put_u32(out, b_nnz)?;
-                                out.write_str("u && bitcast<u32>(in")?;
+                                out.write_str("u - pb && bitcast<u32>(in")?;
                                 put_u16(out, b_idx)?;
                                 out.write_str("[pb + ")?;
                                 put_u32(out, gallop)?;
@@ -4402,10 +4431,10 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         out.write_str("u && idx < ")?;
                         put_u32(out, node.hi)?;
                         out.write_str("u) {\n        let a_val: f32 = ")?;
-                        emit_wgsl_looplet_scalar_expr(program, lhs, out)?;
+                        emit_wgsl_looplet_scalar_expr(program, lhs, node.lo, node.hi, out)?;
                         out.write_str(";\n        let b_val: f32 = ")?;
                         let rhs_id = rhs.unwrap_or(lhs);
-                        emit_wgsl_looplet_scalar_expr(program, rhs_id, out)?;
+                        emit_wgsl_looplet_scalar_expr(program, rhs_id, node.lo, node.hi, out)?;
                         out.write_str(";\n        out0[idx] = ")?;
                         emit_wgsl_elem_expr(out, expr_op, "a_val", "b_val", "0u", "idx")?;
                         out.write_str(";\n    }\n")?;
@@ -4420,14 +4449,18 @@ fn emit_wgsl_looplet_iter<W: Write>(
 fn emit_wgsl_looplet_scalar_expr<W: Write>(
     program: &LoopletProgram,
     id: LoopletId,
+    lo: u32,
+    hi: u32,
     out: &mut W,
 ) -> EmitResult {
-    let Some(&node) = program.node(id) else {
-        return out.write_str("0.0");
-    };
+    let &node = program.node(id).ok_or(fmt::Error)?;
+    if node.lo > lo || node.hi < hi {
+        return Err(fmt::Error);
+    }
     match node.kind {
         LoopletKind::Run { value_bits } => put_wgsl_f32(out, f32::from_bits(value_bits)),
         LoopletKind::Lookup { buf_slot, stride, offset } => {
+            verify_lookup_extent(hi, stride, offset)?;
             out.write_str("in")?;
             put_u16(out, buf_slot)?;
             out.write_str("[")?;
@@ -4438,7 +4471,7 @@ fn emit_wgsl_looplet_scalar_expr<W: Write>(
         }
         LoopletKind::Spike { .. } | LoopletKind::Switch { .. }
         | LoopletKind::Thunk { .. } | LoopletKind::Sequence { .. }
-        | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => out.write_str("out0[idx]"),
+        | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => Err(fmt::Error),
     }
 }
 

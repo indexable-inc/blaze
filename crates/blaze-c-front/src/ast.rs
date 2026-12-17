@@ -486,10 +486,10 @@ impl Ast {
         Some(NodeRow {
             id,
             kind,
-            flags: self.flags[i],
-            lhs: self.lhs[i],
-            rhs: self.rhs[i],
-            span: self.spans[i],
+            flags: *self.flags.get(i)?,
+            lhs: *self.lhs.get(i)?,
+            rhs: *self.rhs.get(i)?,
+            span: *self.spans.get(i)?,
         })
     }
 

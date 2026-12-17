@@ -96,7 +96,7 @@ pub const NONE: u32 = u32::MAX;
 
 /// `value` as an index.
 pub(crate) fn at(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on")
+    blaze_own::LenIdx::to_usize(value)
 }
 
 /// `value` as a `u32` count or index, refused past `u32::MAX - 1` (the last value is [`NONE`]).
@@ -113,15 +113,13 @@ fn scoped<'a, T: DropWith<Alloc<'a>>>(
 
 /// Compact adjacent equal keys in a sorted column of copyable rows.
 fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, key: impl Fn(T) -> K) {
-    let mut kept = 0;
-    for i in 0..rows.len() {
-        let row = rows[i];
-        if kept == 0 || key(rows[kept - 1]) != key(row) {
-            rows[kept] = row;
-            kept += 1;
-        }
-    }
-    rows.truncate(kept);
+    let mut last = None;
+    rows.retain_mut(|row| {
+        let current = key(*row);
+        let keep = last.as_ref() != Some(&current);
+        last = Some(current);
+        keep
+    });
 }
 
 /// A declaration or read-list record. The format writer grows this buffer directly,

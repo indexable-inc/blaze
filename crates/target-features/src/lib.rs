@@ -20,7 +20,7 @@
 
 use core::fmt;
 
-use blaze_ids::bits::{BitArray, BitIndex};
+use blaze_ids::bits::BitArray;
 
 pub mod cpus;
 pub mod multiversion;
@@ -38,8 +38,8 @@ const fn index_from_le_bytes<const N: usize>(bytes: [u8; N]) -> usize {
     usize::from_le_bytes(index)
 }
 
-// Keep the low bits, matching the table builders' narrowing operation.
-const fn low_u16(value: usize) -> u16 {
+// COUNT, ENTRY_COUNT and MOST_LEVELS each have a compile-time u16 bound.
+const fn table_index(value: usize) -> u16 {
     let bytes = value.to_le_bytes();
     u16::from_le_bytes([bytes[0], bytes[1]])
 }
@@ -71,13 +71,18 @@ impl TargetFeature {
     /// compare.
     #[inline]
     pub fn from_name(name: &str) -> Option<Self> {
-        BY_NAME_TABLE.get(name).map(|at| Self(u16::try_from(at).expect("feature index fits u16")))
+        BY_NAME_TABLE.get(name).and_then(Self::from_bit)
     }
 
-    /// The feature named `name`, in a `const`: a name no table has fails to compile.
-    pub const fn named(name: &str) -> Self {
+    /// A raw mask position may be in the unused tail of the last word.
+    pub const fn from_bit(bit: usize) -> Option<Self> {
+        if bit < COUNT { Some(Self(table_index(bit))) } else { None }
+    }
+
+    /// Only for this module's constant tables. An unknown name fails compilation.
+    const fn named(name: &str) -> Self {
         match BY_NAME.index_const(name.as_bytes()) {
-            Some(at) => Self(low_u16(at)),
+            Some(at) => Self(table_index(at)),
             None => panic!("not a target feature of rustc's tables"),
         }
     }
@@ -94,7 +99,7 @@ impl TargetFeature {
 
     /// Every target feature, in the order of their names' bytes.
     pub fn all() -> impl Iterator<Item = Self> {
-        (0..COUNT).map(|at| Self(u16::try_from(at).expect("feature index fits u16")))
+        (0..table_index(COUNT)).map(Self)
     }
 
     /// The feature and every feature it implies on `arch`, transitively: what rustc's
@@ -202,7 +207,7 @@ impl TargetArch {
     #[inline]
     fn entry_of(self, feature: TargetFeature) -> Option<usize> {
         let table = ENTRY_OF.get(self.index())?;
-        match table[feature.index()] {
+        match *table.get(feature.index())? {
             NO_ENTRY => None,
             entry => Some(usize::from(entry)),
         }
@@ -215,36 +220,22 @@ impl fmt::Debug for TargetFeature {
     }
 }
 
-impl BitIndex for TargetFeature {
-    #[inline]
-    fn to_bit(self) -> usize {
-        self.index()
-    }
-
-    #[inline]
-    fn from_bit(bit: usize) -> Self {
-        // The final storage word has spare bits that do not name features.
-        assert!(bit < COUNT, "bit outside the target feature table");
-        Self(<u16 as BitIndex>::from_bit(bit))
-    }
-}
-
 /// A set of target features, one bit each: 72 bytes, a test is one load and a shift. A struct
 /// of its own for a `Debug` that names the features.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct TargetFeatureSet(BitArray<WORDS, TargetFeature>);
+pub struct TargetFeatureSet(BitArray<WORDS, u16>);
 
 const _: () = assert!(size_of::<TargetFeatureSet>() == 72);
 
 impl TargetFeatureSet {
-    pub const EMPTY: Self = Self(BitArray::<WORDS, TargetFeature>::EMPTY);
+    pub const EMPTY: Self = Self(BitArray::<WORDS, u16>::EMPTY);
 
     pub const fn of(features: &[TargetFeature]) -> Self {
         let mut set = Self::EMPTY;
-        let mut i = 0;
-        while i < features.len() {
-            set = set.with(features[i]);
-            i += 1;
+        let mut rest = features;
+        while let Some((&feature, tail)) = rest.split_first() {
+            set = set.with(feature);
+            rest = tail;
         }
         set
     }
@@ -256,7 +247,7 @@ impl TargetFeatureSet {
 
     #[inline]
     pub fn insert(&mut self, feature: TargetFeature) {
-        self.0.insert(feature);
+        self.0.insert(feature.0);
     }
 
     #[inline]
@@ -287,7 +278,8 @@ impl TargetFeatureSet {
 
     /// The features, in the order of their names' bytes.
     pub fn iter(&self) -> impl Iterator<Item = TargetFeature> + '_ {
-        self.0.iter()
+        // Only with/insert set bits, and both require a validated feature.
+        self.0.iter().map(TargetFeature)
     }
 
     /// The names of the features, sorted by their bytes.
@@ -480,7 +472,7 @@ const ENTRY_OF_TABLE: [[u16; COUNT]; ARCHES] = {
     let mut at = 0;
     while at < ENTRY_COUNT {
         let (feature, arch, _) = entries[at];
-        table[index_from_le_bytes([arch])][index_from_le_bytes(feature.to_le_bytes())] = low_u16(at);
+        table[index_from_le_bytes([arch])][index_from_le_bytes(feature.to_le_bytes())] = table_index(at);
         at += 1;
     }
     table
@@ -513,7 +505,7 @@ const EDGES: [(u16, u16); EDGE_COUNT] = {
             let implied = table[i].2;
             let mut j = 0;
             while j < implied.len() {
-                edges[at] = (low_u16(entry), TargetFeature::named(implied[j]).0);
+                edges[at] = (table_index(entry), TargetFeature::named(implied[j]).0);
                 at += 1;
                 j += 1;
             }

@@ -27,6 +27,7 @@
 
 use core::fmt;
 
+use blaze_format_core::derive_record::usize_to_u64;
 use blaze_format_core::{FormatError, Placed, Slice, Writer, WriterOpts, open_as, schema_of, Part, Record, SchemaHash};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Alloc;
@@ -170,9 +171,8 @@ impl CAbi {
             [self.endian.byte(), u8::from(self.char_signed)],
             [self.max_align, u8::from(self.int128.is_some())],
         ];
-        for (k, pair) in parts.iter().enumerate() {
-            out[2 * k] = pair[0];
-            out[2 * k + 1] = pair[1];
+        for (slot, byte) in out.iter_mut().zip(parts.into_iter().flatten()) {
+            *slot = byte;
         }
         out
     }
@@ -323,17 +323,17 @@ impl RequestKey {
         let request = inputs.request;
         let mut h = Hasher::new("blaze-c request key");
         h.part(b"headers");
-        h.part(&u64::try_from(request.headers.len()).expect("a count fits u64").to_le_bytes());
+        h.part(&usize_to_u64(request.headers.len()).to_le_bytes());
         for header in request.headers.iter() {
             h.part(header.as_str().as_bytes());
         }
         h.part(b"include");
-        h.part(&u64::try_from(request.include.len()).expect("a count fits u64").to_le_bytes());
+        h.part(&usize_to_u64(request.include.len()).to_le_bytes());
         for dir in request.include.iter() {
             h.part(dir.as_str().as_bytes());
         }
         h.part(b"define");
-        h.part(&u64::try_from(request.defines.len()).expect("a count fits u64").to_le_bytes());
+        h.part(&usize_to_u64(request.defines.len()).to_le_bytes());
         for define in request.defines.iter() {
             h.part(define.name.as_bytes());
             match define.value {
@@ -369,7 +369,7 @@ impl RenderKey {
         h.opt_part(request.link.map(str::as_bytes));
         for (label, list) in [(b"allow".as_slice(), &request.allow), (b"block".as_slice(), &request.block)] {
             h.part(label);
-            h.part(&u64::try_from(list.len()).expect("a count fits u64").to_le_bytes());
+            h.part(&usize_to_u64(list.len()).to_le_bytes());
             for pattern in list.iter() {
                 h.part(pattern.text.as_bytes());
                 h.part(&[u8::from(pattern.prefix)]);
@@ -426,8 +426,11 @@ impl UnitKey {
     /// own symbol is one.
     pub fn symbol(&self, name: &str, out: &mut String) using alloc: Alloc<'_> {
         out.push_str("__blaze_c_");
-        let mut hex = [0; 2 * SYMBOL_KEY_BYTES];
-        out.push_str(blaze_hex::encode_into(&self.0.0[..SYMBOL_KEY_BYTES], &mut hex).expect("two digits per byte"));
+        for &byte in self.0.0.iter().take(SYMBOL_KEY_BYTES) {
+            let [hi, lo] = blaze_hex::byte(byte);
+            out.push(char::from(hi));
+            out.push(char::from(lo));
+        }
         out.push('_');
         out.push_str(name);
     }
@@ -438,7 +441,7 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
     h.part(b"inline_bodies");
     h.part(&[u8::from(request.inline_bodies)]);
     h.part(b"macro_fn");
-    h.part(&u64::try_from(request.macro_fns.len()).expect("a count fits u64").to_le_bytes());
+    h.part(&usize_to_u64(request.macro_fns.len()).to_le_bytes());
     let ty = |h: &mut Hasher, t: &MacroType<'_>| {
         h.part(t.name.as_bytes());
         h.part(&[t.depth, t.muts]);
@@ -453,7 +456,7 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
             h.part(&f.params_len.to_le_bytes());
             continue;
         };
-        h.part(&u64::try_from(params.len()).expect("a count fits u64").to_le_bytes());
+        h.part(&usize_to_u64(params.len()).to_le_bytes());
         for p in params {
             h.part(p.name.as_bytes());
             ty(h, &p.ty);
@@ -518,9 +521,10 @@ impl<'a> ReadsBuilder<'a> {
     pub(crate) fn push(&mut self, place: Place<'_>, bytes: Option<&[u8]>) -> Result<(), ReadsError> {
         with alloc = self.alloc {
             let start = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
-            self.text.extend_from_slice(place.path.as_str().as_bytes());
-            let end = narrow(self.text.len()).ok_or(ReadsError::TooMany)?;
+            let path = place.path.as_str().as_bytes();
+            let end = self.text.len().checked_add(path.len()).and_then(narrow).ok_or(ReadsError::TooMany)?;
             narrow(self.entries.len()).ok_or(ReadsError::TooMany)?;
+            self.text.extend_from_slice(path);
             self.entries.push(Entry { root: place.root, start, end, digest: bytes.map(crate::model::content_digest) });
             Ok(())
         }
@@ -531,7 +535,7 @@ impl<'a> ReadsBuilder<'a> {
     pub(crate) fn seal(mut self) -> Result<ReadList<'a>, ReadsError> {
         with alloc = self.alloc {
             let text = &self.text;
-            let path = |e: &Entry| &text[at(e.start)..at(e.end)];
+            let path = |e: &Entry| text.as_slice().get(at(e.start)..at(e.end));
             self.entries.sort_unstable_by(|x, y| (x.root, path(x)).cmp(&(y.root, path(y))));
             let mut list = ReadList { text: Vec::new(), entries: Vec::new(), alloc: self.alloc };
             let kept = &mut list.entries;
@@ -550,7 +554,7 @@ impl<'a> ReadsBuilder<'a> {
             let packed = &mut list.text;
             for entry in kept.iter_mut() {
                 let start = narrow(packed.len()).ok_or(ReadsError::TooMany)?;
-                packed.extend_from_slice(&self.text[at(entry.start)..at(entry.end)]);
+                packed.extend_from_slice(path(entry).ok_or(ReadsError::TooMany)?);
                 entry.start = start;
                 entry.end = narrow(packed.len()).ok_or(ReadsError::TooMany)?;
             }
@@ -586,13 +590,16 @@ impl<'a> ReadList<'a> {
 
     pub fn get(&self, k: usize) -> Option<Read<'_>> {
         let e = self.entries.get(k)?;
-        let text = core::str::from_utf8(&self.text[at(e.start)..at(e.end)]).expect("pushed as a RelPath's text");
-        let path = RelPath::new(text).expect("pushed as a RelPath");
+        let bytes = self.text.as_slice().get(at(e.start)..at(e.end))?;
+        let Ok(text) = core::str::from_utf8(bytes) else { return None };
+        let Ok(path) = RelPath::new(text) else { return None };
         Some(Read { place: Place { root: e.root, path }, digest: e.digest })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Read<'_>> + '_ {
-        (0..self.entries.len()).map(|k| self.get(k).expect("in range"))
+        // seal copies each complete RelPath into an immutable packed range.
+        // Every in-range index therefore yields exactly one read.
+        (0..self.entries.len()).filter_map(move |k| self.get(k))
     }
 
     /// The list's digest: what the import key holds of it.
@@ -607,8 +614,16 @@ impl<'a> ReadList<'a> {
     }
 
     /// The list as a record (equal lists, equal bytes), read back by [`ReadsView::open`].
-    pub fn encode<'b>(&self) -> crate::RecordBytes<'b> using alloc: Alloc<'b> {
-        let mut out = Writer::new(WriterOpts { schema: reads_schema(), alloc: crate::RecordIn(alloc), capacity: None });
+    pub fn encode<'b>(&self) -> Result<crate::RecordBytes<'b>, ReadsError> using alloc: Alloc<'b> {
+        // All three columns have byte alignment. Bound the relative offsets
+        // and the complete allocation before materializing the wire rows.
+        let bytes = self.entries.len().checked_mul(core::mem::size_of::<ReadRow>())
+            .and_then(|n| n.checked_add(self.text.len()))
+            .and_then(|n| n.checked_add(core::mem::size_of::<ReadsRoot>()))
+            .and_then(|n| n.checked_add(blaze_format_core::HEADER_LEN + blaze_format_core::ALIGN - 1))
+            .ok_or(ReadsError::TooMany)?;
+        i32::try_from(bytes).map_err(|_| ReadsError::TooMany)?;
+        let mut out = Writer::new(WriterOpts { schema: reads_schema(), alloc: crate::RecordIn(alloc), capacity: Some(bytes) });
         let rows = {
             let mut rows = crate::scoped(Vec::<ReadRow>::with_capacity(self.entries.len()));
             for e in self.entries.iter() {
@@ -626,13 +641,14 @@ impl<'a> ReadList<'a> {
         let text = Placed::push(&mut out, self.text.as_slice());
         let rows = Placed::push(&mut out, rows.as_slice());
         let root_at = out.next::<ReadsRoot>();
-        let field = |offset: usize| root_at + u64::try_from(offset).expect("an offset fits u64");
         let root = ReadsRoot {
-            text: text.slice(field(core::mem::offset_of!(ReadsRoot, text))),
-            rows: rows.slice(field(core::mem::offset_of!(ReadsRoot, rows))),
+            text: crate::canon::column(text, root_at, core::mem::offset_of!(ReadsRoot, text))
+                .ok_or(ReadsError::TooMany)?,
+            rows: crate::canon::column(rows, root_at, core::mem::offset_of!(ReadsRoot, rows))
+                .ok_or(ReadsError::TooMany)?,
         };
         let at = out.push(&root);
-        out.finish(at)
+        Ok(out.finish(at))
     }
 }
 
@@ -713,18 +729,22 @@ impl<'b> ReadsView<'b> {
 
     pub fn get(&self, k: usize) -> Option<Read<'b>> {
         let row = self.rows.get(k)?;
-        let text = core::str::from_utf8(&self.text[at(row.start)..at(row.end)]).expect("checked by open");
+        let bytes = self.text.get(at(row.start)..at(row.end))?;
+        let Ok(text) = core::str::from_utf8(bytes) else { return None };
+        let Ok(path) = RelPath::new(text) else { return None };
         Some(Read {
             place: Place {
-                root: Root::from_byte(row.root).expect("checked by open"),
-                path: RelPath::new(text).expect("checked by open"),
+                root: Root::from_byte(row.root)?,
+                path,
             },
             digest: (row.present == 1).then_some(row.digest),
         })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Read<'b>> + '_ {
-        (0..self.rows.len()).map(|k| self.get(k).expect("in range"))
+        // open validated every root, range and path against these same
+        // immutable bytes. Each in-range lookup yields exactly one read.
+        (0..self.rows.len()).filter_map(move |k| self.get(k))
     }
 
     /// The first read whose place holds something else today (`today` gives a place's digest

@@ -109,6 +109,8 @@ struct Parser<'a> {
     visible: &'a mut CompactVec<Option<bool>>,
     bindings: &'a mut CompactVec<Binding>,
     pack_markers: &'a mut CompactVec<NodeId>,
+    // Advances consume matched tokens only. The cursor is bounded by the
+    // length of the non-ZST PpToken slice, including at EOF.
     pos: usize,
 }
 
@@ -343,7 +345,7 @@ impl BuiltinSpec {
 
 impl Parser<'_> {
     fn token(&self, offset: usize) -> Option<PpToken> {
-        self.pp.tokens().get(self.pos + offset).copied()
+        self.pp.tokens().get(self.pos.checked_add(offset)?).copied()
     }
 
     fn kind(&self, offset: usize) -> T {
@@ -394,7 +396,7 @@ impl Parser<'_> {
         true
     }
 
-    fn expect(&mut self, kind: T) -> Result<(), ParseError> {
+    fn require_token(&mut self, kind: T) -> Result<(), ParseError> {
         if self.eat(kind) {
             Ok(())
         } else {
@@ -449,17 +451,24 @@ impl Parser<'_> {
             while self.visible.len() <= index {
                 self.visible.try_push(None)?;
             }
-            self.bindings.try_push(Binding { name, previous: self.visible[index] })?;
-            self.visible[index] = Some(is_typedef);
+            let Some(slot) = self.visible.as_mut_slice().get_mut(index) else {
+                return Err(self.expected("valid binding slot"));
+            };
+            self.bindings.try_push(Binding { name, previous: *slot })?;
+            *slot = Some(is_typedef);
         }
         Ok(())
     }
 
-    fn leave_scope(&mut self, scope: usize) {
+    fn leave_scope(&mut self, scope: usize) -> Result<(), ParseError> {
         while self.bindings.len() > scope {
-            let binding = self.bindings.pop().expect("binding above scope");
-            self.visible[binding.name.0 as usize] = binding.previous;
+            let binding = self.bindings.pop().ok_or_else(|| self.expected("scoped binding"))?;
+            let Some(slot) = self.visible.as_mut_slice().get_mut(binding.name.0 as usize) else {
+                return Err(self.expected("valid binding slot"));
+            };
+            *slot = binding.previous;
         }
+        Ok(())
     }
 
     fn translation_unit(&mut self) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
@@ -493,15 +502,15 @@ impl Parser<'_> {
 
     fn safety_attribute(&mut self, safety: &mut Option<CSafetyMode>) -> Result<(), ParseError> {
         while self.eat_word(K::Attribute) {
-            self.expect(T::LParen)?;
-            self.expect(T::LParen)?;
+            self.require_token(T::LParen)?;
+            self.require_token(T::LParen)?;
             if !self.token(0).is_some_and(|token| {
                 token.kind == T::Ident && self.bytes(token) == b"blaze_safety"
             }) {
                 return Err(self.expected("blaze_safety attribute"));
             }
             self.pos += 1;
-            self.expect(T::LParen)?;
+            self.require_token(T::LParen)?;
             let mode = self.token(0)
                 .filter(|token| token.kind == T::StrLit)
                 .and_then(|token| {
@@ -513,9 +522,9 @@ impl Parser<'_> {
                 return Err(self.expected("a single blaze_safety attribute"));
             }
             self.pos += 1;
-            self.expect(T::RParen)?;
-            self.expect(T::RParen)?;
-            self.expect(T::RParen)?;
+            self.require_token(T::RParen)?;
+            self.require_token(T::RParen)?;
+            self.require_token(T::RParen)?;
         }
         Ok(())
     }
@@ -659,7 +668,7 @@ impl Parser<'_> {
                         break;
                     }
                 }
-                self.expect(T::Semi)?;
+                self.require_token(T::Semi)?;
             }
             let range = self.ast.push_list(fields.as_slice())?;
             let span = self.through_previous(start);
@@ -678,9 +687,11 @@ impl Parser<'_> {
     fn record_pack(&self, start_pos: usize) -> Option<u32> {
         let events = self.pp.pack_events();
         let start = events.partition_point(|event| event.token_index as usize <= start_pos);
-        let previous = start.checked_sub(1).and_then(|i| events[i].pack);
+        let previous = start.checked_sub(1)
+            .and_then(|i| events.get(i))
+            .and_then(|event| event.pack);
         previous.or_else(|| {
-            events[start..].iter()
+            events.get(start..)?.iter()
                 .take_while(|event| (event.token_index as usize) < self.pos)
                 .find_map(|event| event.pack)
         })
@@ -710,7 +721,7 @@ impl Parser<'_> {
         {
             self.pos += 1;
             let name = self.declarator(mode, ops, depth + 1)?;
-            self.expect(T::RParen)?;
+            self.require_token(T::RParen)?;
             name
         } else if matches!(mode, DeclaratorMode::Named)
             || (matches!(mode, DeclaratorMode::Parameter) && self.is_name())
@@ -730,7 +741,7 @@ impl Parser<'_> {
                     } else {
                         self.expression(ASSIGNMENT, depth + 1)?
                     };
-                    self.expect(T::RBracket)?;
+                    self.require_token(T::RBracket)?;
                     Derived::Array { len, span: self.through_previous(span) }
                 }
                 T::LParen => {
@@ -756,12 +767,10 @@ impl Parser<'_> {
         }
         // Operators are ordered from the name outwards. Move the pointer
         // prefix after the direct declarator and reverse its lexical order.
-        let pointers = pointer_end - start;
-        if pointers != 0 {
-            let ops = &mut ops.as_mut_slice()[start..];
-            ops.rotate_left(pointers);
-            let suffix_end = ops.len() - pointers;
-            ops[suffix_end..].reverse();
+        if pointer_end != start {
+            let ops = ops.as_mut_slice();
+            ops.get_mut(pointer_end..).ok_or_else(|| self.expected("direct declarator"))?.reverse();
+            ops.get_mut(start..).ok_or_else(|| self.expected("declarator"))?.reverse();
         }
         Ok(name)
     }
@@ -852,8 +861,8 @@ impl Parser<'_> {
                 break false;
             }
         };
-        self.expect(T::RParen)?;
-        self.leave_scope(scope);
+        self.require_token(T::RParen)?;
+        self.leave_scope(scope)?;
         Ok((self.ast.push_list(params.as_slice())?, variadic))
     }
 
@@ -941,7 +950,7 @@ impl Parser<'_> {
             }
             first = false;
         }
-        self.expect(T::Semi)
+        self.require_token(T::Semi)
     }
 
     fn function_body(
@@ -951,12 +960,13 @@ impl Parser<'_> {
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let scope = self.bindings.len();
         for index in 0..params.len as usize {
-            let param = self.ast.list(params)[index];
+            let &param = self.ast.list(params).get(index)
+                .ok_or_else(|| self.expected("valid function parameter"))?;
             let row = self.ast.get(param).ok_or(AstError::InvalidNode { id: param })?;
             self.bind(Sym(row.lhs), false)?;
         }
         let body = self.compound(depth)?;
-        self.leave_scope(scope);
+        self.leave_scope(scope)?;
         Ok(body)
     }
 
@@ -977,7 +987,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        self.expect(T::RBrace)?;
+        self.require_token(T::RBrace)?;
         let list = self.ast.push_list(values.as_slice())?;
         Ok(self.ast.push_init_list(list, self.through_previous(span))?)
     }
@@ -985,7 +995,7 @@ impl Parser<'_> {
     fn compound(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         check_depth(depth)?;
         let start = self.span();
-        self.expect(T::LBrace)?;
+        self.require_token(T::LBrace)?;
         let scope = self.bindings.len();
         let mut statements = LinearGuard::new(
             CompactVec::new(),
@@ -999,7 +1009,7 @@ impl Parser<'_> {
                 statements.try_push(statement)?;
             }
         }
-        self.leave_scope(scope);
+        self.leave_scope(scope)?;
         let list = self.ast.push_list(statements.as_slice())?;
         Ok(self.ast.push_compound_stmt(list, self.through_previous(start))?)
     }
@@ -1014,7 +1024,7 @@ impl Parser<'_> {
         } else {
             self.expression(COMMA, depth)?
         };
-        self.expect(end)?;
+        self.require_token(end)?;
         Ok(expr)
     }
 
@@ -1022,9 +1032,9 @@ impl Parser<'_> {
         &mut self,
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
-        self.expect(T::LParen)?;
+        self.require_token(T::LParen)?;
         let expr = self.expression(COMMA, depth)?;
-        self.expect(T::RParen)?;
+        self.require_token(T::RParen)?;
         Ok(expr)
     }
 
@@ -1033,7 +1043,7 @@ impl Parser<'_> {
         start: Span,
         depth: usize,
     ) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
-        self.expect(T::LParen)?;
+        self.require_token(T::LParen)?;
         let scope = self.bindings.len();
         let init_start = self.span();
         let init = if self.starts_declaration() {
@@ -1061,7 +1071,7 @@ impl Parser<'_> {
         let cond = self.optional_expression(T::Semi, depth)?;
         let step = self.optional_expression(T::RParen, depth)?;
         let body = self.statement(depth)?;
-        self.leave_scope(scope);
+        self.leave_scope(scope)?;
         Ok(self.ast.push_for_stmt(init, cond, step, body, self.through_previous(start))?)
     }
 
@@ -1074,7 +1084,7 @@ impl Parser<'_> {
                 self.pos += 1;
             }
         }
-        self.expect(T::LParen)?;
+        self.require_token(T::LParen)?;
         if !self.kind(0).is_string_lit() {
             return Err(self.expected("assembly template string"));
         }
@@ -1102,7 +1112,7 @@ impl Parser<'_> {
             }
             self.pos += 1;
         }
-        self.expect(T::Semi)?;
+        self.require_token(T::Semi)?;
         Ok(self.through_previous(start))
     }
 
@@ -1141,7 +1151,7 @@ impl Parser<'_> {
                     return Err(self.expected("while after do body"));
                 }
                 let cond = self.parenthesized_expression(child)?;
-                self.expect(T::Semi)?;
+                self.require_token(T::Semi)?;
                 self.ast.push_do_while_stmt(body, cond, self.through_previous(start))?
             }
             Some(K::For) => {
@@ -1155,7 +1165,7 @@ impl Parser<'_> {
             }
             Some(word @ (K::Break | K::Continue)) => {
                 self.pos += 1;
-                self.expect(T::Semi)?;
+                self.require_token(T::Semi)?;
                 let span = self.through_previous(start);
                 if word == K::Break {
                     self.ast.push_break_stmt(span)?
@@ -1185,7 +1195,7 @@ impl Parser<'_> {
                 | K::Char16T | K::Char32T
             ) => {
                 let expr = self.expression(COMMA, child)?;
-                self.expect(T::Semi)?;
+                self.require_token(T::Semi)?;
                 self.ast.push_expr_stmt(expr, self.through_previous(start))?
             }
         })
@@ -1202,7 +1212,7 @@ impl Parser<'_> {
         loop {
             if minimum <= CONDITIONAL && self.eat(T::Question) {
                 let yes = self.expression(COMMA, depth + 1)?;
-                self.expect(T::Colon)?;
+                self.require_token(T::Colon)?;
                 let no = self.expression(CONDITIONAL, depth + 1)?;
                 lhs = self.ast.push_ternary(lhs, yes, no, self.through_previous(start))?;
                 continue;
@@ -1228,7 +1238,7 @@ impl Parser<'_> {
             if self.kind(0) == T::LParen && self.starts_type(1) {
                 self.pos += 1;
                 let ty = self.type_name(depth + 1)?;
-                self.expect(T::RParen)?;
+                self.require_token(T::RParen)?;
                 return Ok(self.ast.push_sizeof_type(ty, self.through_previous(start))?);
             }
             let expr = self.prefix(depth + 1)?;
@@ -1237,7 +1247,7 @@ impl Parser<'_> {
         if self.kind(0) == T::LParen && self.starts_type(1) {
             self.pos += 1;
             let ty = self.type_name(depth + 1)?;
-            self.expect(T::RParen)?;
+            self.require_token(T::RParen)?;
             let expr = self.prefix(depth + 1)?;
             return Ok(self.ast.push_cast(ty, expr, self.through_previous(start))?);
         }
@@ -1289,7 +1299,7 @@ impl Parser<'_> {
                                 break;
                             }
                         }
-                        self.expect(T::RParen)?;
+                        self.require_token(T::RParen)?;
                     }
                     let list = self.ast.push_list(args.as_slice())?;
                     self.ast.push_call(expr, list, self.through_previous(start))?
@@ -1297,7 +1307,7 @@ impl Parser<'_> {
                 T::LBracket => {
                     self.pos += 1;
                     let index = self.expression(COMMA, depth + 1)?;
-                    self.expect(T::RBracket)?;
+                    self.require_token(T::RBracket)?;
                     self.ast.push_index(expr, index, self.through_previous(start))?
                 }
                 kind @ (T::Dot | T::Arrow) => {
@@ -1341,6 +1351,8 @@ impl Parser<'_> {
         } else if token.kind.is_char_lit() {
             let value = self.pp.char_literal(token)
                 .ok_or_else(|| self.expected("character literal"))?;
+            // The lexer returns a sign- or zero-extended 32-bit C value.
+            // Store its bit pattern, including negative plain-char promotions.
             self.ast.push_char_lit(value as u32, span)?
         } else if token.kind == T::Ident {
             let keyword = self.keyword(0);

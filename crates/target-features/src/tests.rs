@@ -245,9 +245,12 @@ fn constants_name_their_features() {
 }
 
 #[test]
-#[should_panic(expected = "bit outside the target feature table")]
 fn spare_mask_bits_cannot_become_features() {
-    let _ = TargetFeature::from_bit(COUNT);
+    assert_eq!(TargetFeature::from_bit(COUNT), None);
+    assert_eq!(TargetFeature::from_bit(usize::MAX), None);
+    for feature in TargetFeature::all() {
+        assert_eq!(TargetFeature::from_bit(feature.index()), Some(feature));
+    }
 }
 
 #[test]

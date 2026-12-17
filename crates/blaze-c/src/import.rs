@@ -190,7 +190,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     pub fn next_effect(&self) -> Option<ImportEffect<'_>> {
         match self.state {
             ImportState::Probing => {
-                let path = RelPath::new(self.probe.as_str()).expect("a join of two RelPaths");
+                let Ok(path) = RelPath::new(self.probe.as_str()) else { return None };
                 Some(ImportEffect::Read { place: Place { root: self.probe_root, path } })
             }
             ImportState::Waiting | ImportState::Done | ImportState::Failed => None,
@@ -212,34 +212,42 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     fn advance(&mut self, now: u64, event: ImportEvent<'_>) -> Result<(), ImportError<'a>> {
         match (self.state, event) {
             (ImportState::Probing, ImportEvent::Present { text }) => {
-                let path = RelPath::new(self.probe.as_str()).expect("a join of two RelPaths");
+                let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
+                    place: None, at: 0, fault: FrontFault::Path(error), alloc: self.alloc,
+                })?;
                 let place = Place { root: self.probe_root, path };
-                self.reads.as_mut().expect("kept until done").push(place, Some(text)).map_err(ImportError::Reads)?;
+                self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
+                    .push(place, Some(text)).map_err(ImportError::Reads)?;
                 let file = FileNo(narrow(self.opened_at.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?);
                 let start = narrow(self.opened.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?;
+                let end = self.opened.len().checked_add(path.as_str().len()).and_then(narrow)
+                    .ok_or(ImportError::Reads(ReadsError::TooMany))?;
                 with alloc = self.alloc { self.opened.push_str(path.as_str()); }
-                let end = narrow(self.opened.len()).ok_or(ImportError::Reads(ReadsError::TooMany))?;
                 with alloc = self.alloc { self.opened_at.push((place.root, start, end)); }
                 // The field, not `front_mut`: `place` borrows the probe's text beside it.
-                let stepped = self.front.as_mut().expect("kept until done").step(now, FrontInput::File { file, place, text });
+                let stepped = self.front.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
+                    .step(now, FrontInput::File { file, place, text });
                 self.stepped(stepped)
             }
             (ImportState::Probing, ImportEvent::Absent) => {
-                let path = RelPath::new(self.probe.as_str()).expect("a join of two RelPaths");
+                let path = RelPath::new(self.probe.as_str()).map_err(|error| ImportError::Front {
+                    place: None, at: 0, fault: FrontFault::Path(error), alloc: self.alloc,
+                })?;
                 let place = Place { root: self.probe_root, path };
-                self.reads.as_mut().expect("kept until done").push(place, None).map_err(ImportError::Reads)?;
-                self.dir += 1;
+                self.reads.as_mut().ok_or(ImportError::OutOfState { state: self.state })?
+                    .push(place, None).map_err(ImportError::Reads)?;
+                self.dir = self.dir.checked_add(1).ok_or(ImportError::Reads(ReadsError::TooMany))?;
                 if self.probe_next()? {
                     return Ok(());
                 }
-                let stepped = self.front_mut().step(now, FrontInput::Missing);
+                let stepped = self.front_mut()?.step(now, FrontInput::Missing);
                 self.stepped(stepped)
             }
             (ImportState::Waiting | ImportState::Probing, ImportEvent::Tick) => {
                 if self.next_deadline().is_some_and(|d| now >= d) || self.state == ImportState::Waiting {
                     // Empty searches yield to the driver between Missing replies.
                     let waiting = self.state == ImportState::Waiting;
-                    let front = self.front_mut();
+                    let front = self.front_mut()?;
                     let input = if front.state() == FrontState::Reading && waiting {
                         FrontInput::Missing
                     } else {
@@ -250,23 +258,23 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
                 }
                 Ok(())
             }
-            (state, _) => {
-                self.state = ImportState::Failed;
-                Err(ImportError::OutOfState { state })
+            (ImportState::Done | ImportState::Failed, ImportEvent::Tick | ImportEvent::Present { .. } | ImportEvent::Absent)
+            | (ImportState::Waiting, ImportEvent::Present { .. } | ImportEvent::Absent) => {
+                Err(ImportError::OutOfState { state: self.state })
             }
         }
     }
 
     /// What the import made, once [`ImportState::Done`].
     pub fn finish(mut self) -> Result<Imported<'a>, ImportError<'a>> {
-        match (self.state, take_option(&mut self.done)) {
-            (ImportState::Done, Some(done)) => Ok(done),
-            (state, _) => Err(ImportError::OutOfState { state }),
+        if self.state != ImportState::Done {
+            return Err(ImportError::OutOfState { state: self.state });
         }
+        take_option(&mut self.done).ok_or(ImportError::OutOfState { state: self.state })
     }
 
-    fn front_mut(&mut self) -> &mut F {
-        self.front.as_mut().expect("kept until done")
+    fn front_mut(&mut self) -> Result<&mut F, ImportError<'a>> {
+        self.front.as_mut().ok_or(ImportError::OutOfState { state: self.state })
     }
 
     fn stepped(&mut self, stepped: Result<(), FrontError>) -> Result<(), ImportError<'a>> {
@@ -278,9 +286,10 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
 
     fn front_error(&mut self, e: FrontError) -> ImportError<'a> {
         self.state = ImportState::Failed;
-        let place = e.file.and_then(|f| self.opened_at.get(at(f.0))).map(|&(root, start, end)| {
-            let text = with alloc = self.alloc { String::from_str(&self.opened.as_str()[at(start)..at(end)]) };
-            (root, text)
+        let place = e.file.and_then(|f| self.opened_at.get(at(f.0))).and_then(|&(root, start, end)| {
+            let path = self.opened.as_str().get(at(start)..at(end))?;
+            let text = with alloc = self.alloc { String::from_str(path) };
+            Some((root, text))
         });
         ImportError::Front { alloc: self.alloc, place, at: e.at, fault: e.fault }
     }
@@ -288,7 +297,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
     /// Starts the probe of folder `self.dir` of the front end's ask; `false` when the search has
     /// no such folder.
     fn probe_next(&mut self) -> Result<bool, ImportError<'a>> {
-        let front = self.front.as_ref().expect("kept until done");
+        let front = self.front.as_ref().ok_or(ImportError::OutOfState { state: self.state })?;
         let Some(FrontEffect::Read { name, search }) = front.next_effect() else {
             return Err(self.front_error(FrontError {
                 file: None, at: 0, fault: FrontFault::OutOfState { state: FrontState::Reading },
@@ -308,7 +317,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
 
     /// After the front end was stepped: probe its new ask, wait for it, or finish.
     fn after_front(&mut self) -> Result<(), ImportError<'a>> {
-        let state = self.front.as_ref().expect("kept until done").state();
+        let state = self.front.as_ref().ok_or(ImportError::OutOfState { state: self.state })?.state();
         match state {
             FrontState::Reading => {
                 self.dir = 0;
@@ -327,7 +336,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
                 Err(self.front_error(FrontError { file: None, at: 0, fault: FrontFault::OutOfState { state } }))
             }
             FrontState::Done => {
-                let front = take_option(&mut self.front).expect("kept until done");
+                let front = take_option(&mut self.front).ok_or(ImportError::OutOfState { state: self.state })?;
                 let decls = match front.finish() {
                     Ok(decls) => decls,
                     Err(e) => return Err(self.front_error(e)),
@@ -337,13 +346,15 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
                     self.state = ImportState::Failed;
                     ImportError::Model(e)
                 })?;
-                let reads = take_option(&mut self.reads).expect("kept until done").seal().map_err(|e| {
+                let reads = take_option(&mut self.reads).ok_or(ImportError::OutOfState { state: self.state })?.seal().map_err(|e| {
                     self.state = ImportState::Failed;
                     ImportError::Reads(e)
                 })?;
                 let key = ImportKey::of(self.request_key, &reads);
                 let imported = Imported { request_key: self.request_key, key, record, reads };
-                assert!(self.done.is_none(), "an import must complete only once");
+                if self.done.is_some() {
+                    return Err(ImportError::OutOfState { state: self.state });
+                }
                 self.done = Some(imported);
                 self.state = ImportState::Done;
                 Ok(())

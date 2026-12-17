@@ -20,7 +20,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
 use crate::gpu::{
     AirGpuModule, AirGpuTy, BinaryOp, FusedSink, FusedStage, MonoidOp, NodeId, NodeKind,
-    NumericPolicy, RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
+    NumericPolicy, RegionId, ScalarTy, UnaryOp, ValId,
 };
 
 /// Maximum parameters, returns, or carried values on one lowered LIR function/block.
@@ -220,8 +220,8 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
     let sig = b.sig(
         Conv::C,
         Variadic::No,
-        sig_params.get(..sp_len).unwrap_or(&[]),
-        sig_rets.get(..sr_len).unwrap_or(&[]),
+        lir_prefix(&sig_params, sp_len)?,
+        lir_prefix(&sig_rets, sr_len)?,
     );
     b.set_signature(sig);
 
@@ -234,7 +234,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
     for &p in root_params {
         if let Some(lty) = module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten() {
             let lv = b.param(lty);
-            set_val(val_map.as_mut_slice(), p, lv);
+            set_val(val_map.as_mut_slice(), p, lv)?;
         }
     }
 
@@ -247,7 +247,9 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
         if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
 
-            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+            let &kind = module.node_kinds().get(nid.index()).ok_or(
+                LowerLirError::UnsupportedFeature { what: "missing AIR node" },
+            )?;
             let policy =
                 module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
             let outputs = module.node_outputs(nid);
@@ -256,8 +258,9 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     air_gpu_to_lir_ty(ty)?;
                 }
             }
-            let out_range =
-                module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
+            let &out_range = module.node_output_ranges().get(nid.index()).ok_or(
+                LowerLirError::UnsupportedFeature { what: "missing AIR output range" },
+            )?;
 
             match kind {
                 NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -296,7 +299,8 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         return Err(LowerLirError::LimitExceeded { what: "switch arms" });
                     }
                     let mut arm_blocks = [Block(0); MAX_SWITCH_ARMS];
-                    let mut cases = [(0u128, (Block(0), &[][..])); MAX_SWITCH_ARMS];
+                    let mut cases: [(u128, (Block, &[Value])); MAX_SWITCH_ARMS] =
+                        [(0, (Block(0), &[])); MAX_SWITCH_ARMS];
                     for ((arm, ab), cs) in
                         arm_slice.iter().zip(arm_blocks.iter_mut()).zip(cases.iter_mut())
                     {
@@ -306,35 +310,25 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     }
                     let default_bb = b.create_block(BlockKind::Normal);
                     let merge_bb = b.create_block(BlockKind::Normal);
-                    b.switch(sc_v, (default_bb, &[]), cases.get(..arm_slice.len()).unwrap_or(&[]));
+                    b.switch(sc_v, (default_bb, &[]), lir_prefix(&cases, arm_slice.len())?);
 
                     if stack.len() >= MAX_REGION_DEPTH {
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
-                    if arm_slice.is_empty() {
-                        b.begin(default_bb);
-                        bind_region_inputs(module, default_region, inputs, val_map.as_mut_slice())?;
-                        stack.push(
-                            LowerFrame {
-                                region: default_region,
-                                next_node: 0,
-                                finish: RegionFinish::SwitchDefault {
-                                    merge_bb,
-                                    node_outputs: out_range,
-                                },
-                            },
-                        );
-                    } else {
-                        b.begin(arm_blocks[0]);
+                    if let Some(first_arm) = arm_slice.first() {
+                        let first_block = arm_blocks.first().ok_or(
+                            LowerLirError::LimitExceeded { what: "switch arms" },
+                        )?;
+                        b.begin(*first_block);
                         bind_region_inputs(
                             module,
-                            arm_slice[0].region,
+                            first_arm.region,
                             inputs,
                             val_map.as_mut_slice(),
                         )?;
                         stack.push(
                             LowerFrame {
-                                region: arm_slice[0].region,
+                                region: first_arm.region,
                                 next_node: 0,
                                 finish: RegionFinish::SwitchArm {
                                     arms,
@@ -344,6 +338,19 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                                     default_bb,
                                     merge_bb,
                                     inputs,
+                                    node_outputs: out_range,
+                                },
+                            },
+                        );
+                    } else {
+                        b.begin(default_bb);
+                        bind_region_inputs(module, default_region, inputs, val_map.as_mut_slice())?;
+                        stack.push(
+                            LowerFrame {
+                                region: default_region,
+                                next_node: 0,
+                                finish: RegionFinish::SwitchDefault {
+                                    merge_bb,
                                     node_outputs: out_range,
                                 },
                             },
@@ -360,8 +367,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let iv_ty = scalar_to_lir_ty(iv_scalar)?;
 
                     let inits = module.val_slice(init_vals);
-                    let mut jump_args = [Value(0); MAX_PORTS + 1];
-                    jump_args[0] = start_v;
+                    let mut jump_args = [start_v; MAX_PORTS + 1];
                     let mut arg_len = 1usize;
 
                     let mut carried_tys = [Ty::I32; MAX_PORTS];
@@ -387,7 +393,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let hdr_bb = b.create_block(BlockKind::Normal);
                     let body_bb = b.create_block(BlockKind::Normal);
                     let exit_bb = b.create_block(BlockKind::Normal);
-                    b.jump((hdr_bb, jump_args.get(..arg_len).unwrap_or(&[])));
+                    b.jump((hdr_bb, lir_prefix(&jump_args, arg_len)?));
 
                     b.begin(hdr_bb);
                     let iv_lir = b.param(iv_ty);
@@ -405,7 +411,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     b.begin(body_bb);
                     let bp = module.region_params(body_region);
                     if let Some((&iv_param, rest_params)) = bp.split_first() {
-                        set_val(val_map.as_mut_slice(), iv_param, iv_lir);
+                        set_val(val_map.as_mut_slice(), iv_param, iv_lir)?;
                         let mut ci = 0usize;
                         for &p in rest_params {
                             if module
@@ -416,7 +422,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                                 .is_some()
                             {
                                 if let Some(&hv) = carried_hdr.get(ci) {
-                                    set_val(val_map.as_mut_slice(), p, hv);
+                                    set_val(val_map.as_mut_slice(), p, hv)?;
                                     ci += 1;
                                 }
                             }
@@ -469,7 +475,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let cond_bb = b.create_block(BlockKind::Normal);
                     let body_bb = b.create_block(BlockKind::Normal);
                     let exit_bb = b.create_block(BlockKind::Normal);
-                    b.jump((cond_bb, jump_args.get(..carried_count).unwrap_or(&[])));
+                    b.jump((cond_bb, lir_prefix(&jump_args, carried_count)?));
 
                     b.begin(cond_bb);
                     let mut carried_hdr = [Value(0); MAX_PORTS];
@@ -484,7 +490,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
-                                set_val(val_map.as_mut_slice(), p, hv);
+                                set_val(val_map.as_mut_slice(), p, hv)?;
                                 ci += 1;
                             }
                         }
@@ -607,7 +613,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             rc += 1;
                         }
                     }
-                    b.ret(rets.get(..rc).unwrap_or(&[]));
+                    b.ret(lir_prefix(&rets, rc)?);
                 }
 
                 RegionFinish::IfThen { else_region, else_bb, merge_bb, inputs, node_outputs } => {
@@ -618,7 +624,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         val_map.as_slice(),
                         &mut edge_vals,
                     )?;
-                    b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
+                    b.jump((merge_bb, lir_prefix(&edge_vals, ec)?));
 
                     b.begin(else_bb);
                     bind_region_inputs(module, else_region, inputs, val_map.as_mut_slice())?;
@@ -640,7 +646,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         val_map.as_slice(),
                         &mut edge_vals,
                     )?;
-                    b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
+                    b.jump((merge_bb, lir_prefix(&edge_vals, ec)?));
 
                     b.begin(merge_bb);
                     for &ov in module.val_slice(node_outputs) {
@@ -648,7 +654,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten()
                         {
                             let pv = b.param(lty);
-                            set_val(val_map.as_mut_slice(), ov, pv);
+                            set_val(val_map.as_mut_slice(), ov, pv)?;
                         }
                     }
                 }
@@ -670,7 +676,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         val_map.as_slice(),
                         &mut edge_vals,
                     )?;
-                    b.jump((merge_bb, edge_vals.get(..ec).unwrap_or(&[])));
+                    b.jump((merge_bb, lir_prefix(&edge_vals, ec)?));
 
                     let arm_slice = module.switch_arm_slice(arms);
                     if let (Some(&arm), Some(&arm_bb)) =
@@ -717,15 +723,16 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     node_outputs,
                 } => {
                     let next_iv = b.binary(Op::Add, Flags::NONE, iv_lir, step_lir);
-                    let mut back_args = [Value(0); MAX_PORTS + 1];
-                    back_args[0] = next_iv;
+                    let mut back_args = [next_iv; MAX_PORTS + 1];
                     let ec = collect_non_state_vals(
                         module,
                         results,
                         val_map.as_slice(),
-                        &mut back_args[1..],
+                        back_args.get_mut(1..).ok_or(LowerLirError::LimitExceeded {
+                            what: "For carried values",
+                        })?,
                     )?;
-                    b.jump((hdr_bb, back_args.get(..1 + ec).unwrap_or(&[])));
+                    b.jump((hdr_bb, lir_prefix(&back_args, 1 + ec)?));
 
                     b.begin(exit_bb);
                     let mut ci = 0usize;
@@ -734,7 +741,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             && ci < carried_count
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
-                                set_val(val_map.as_mut_slice(), ov, hv);
+                                set_val(val_map.as_mut_slice(), ov, hv)?;
                                 ci += 1;
                             }
                         }
@@ -750,7 +757,10 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     carried_count,
                     node_outputs,
                 } => {
-                    let cond_v = lookup_val(val_map.as_slice(), results[0])?;
+                    let cond = results.first().ok_or(LowerLirError::UnsupportedFeature {
+                        what: "while condition has no result",
+                    })?;
+                    let cond_v = lookup_val(val_map.as_slice(), *cond)?;
                     b.br(Flags::NONE, cond_v, (body_bb, &[]), (exit_bb, &[]));
 
                     b.begin(body_bb);
@@ -761,7 +771,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             && ci < carried_count
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
-                                set_val(val_map.as_mut_slice(), p, hv);
+                                set_val(val_map.as_mut_slice(), p, hv)?;
                                 ci += 1;
                             }
                         }
@@ -795,7 +805,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                         val_map.as_slice(),
                         &mut back_args,
                     )?;
-                    b.jump((cond_bb, back_args.get(..ec).unwrap_or(&[])));
+                    b.jump((cond_bb, lir_prefix(&back_args, ec)?));
 
                     b.begin(exit_bb);
                     let mut ci = 0usize;
@@ -804,7 +814,7 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                             && ci < carried_count
                         {
                             if let Some(&hv) = carried_hdr.get(ci) {
-                                set_val(val_map.as_mut_slice(), ov, hv);
+                                set_val(val_map.as_mut_slice(), ov, hv)?;
                                 ci += 1;
                             }
                         }
@@ -822,10 +832,14 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
 }
 
 #[inline]
-fn set_val(val_map: &mut [Value], v: ValId, lv: Value) {
-    if let Some(slot) = val_map.get_mut(v.index()) {
-        *slot = lv;
-    }
+fn lir_prefix<T>(table: &[T], len: usize) -> Result<&[T], LowerLirError> {
+    table.get(..len).ok_or(LowerLirError::LimitExceeded { what: "LIR argument table" })
+}
+
+#[inline]
+fn set_val(val_map: &mut [Value], v: ValId, lv: Value) -> Result<(), LowerLirError> {
+    *val_map.get_mut(v.index()).ok_or(LowerLirError::MissingValue { val: v })? = lv;
+    Ok(())
 }
 
 #[inline]
@@ -845,7 +859,7 @@ fn bind_region_inputs(
     for (p, &iv) in params.iter().zip(in_vals.iter()) {
         if module.val_ty(*p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some() {
             let lv = lookup_val(val_map, iv)?;
-            set_val(val_map, *p, lv);
+            set_val(val_map, *p, lv)?;
         }
     }
     Ok(())
@@ -969,10 +983,9 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
             FusedStage::Map { region } => {
                 let ps = module.region_params(region);
                 if let Some(&p0) = ps.first() {
-                    set_val(val_map, p0, cur_val);
+                    set_val(val_map, p0, cur_val)?;
                 }
-                lower_pure_inline_region(module, b, val_map, region)?;
-                let res_v = module.region_results(region)[0];
+                let res_v = lower_pure_inline_region(module, b, val_map, region)?;
                 cur_val = lookup_val(val_map, res_v)?;
                 if let Some(s) = module.val_ty(res_v).and_then(AirGpuTy::scalar) {
                     cur_scalar = s;
@@ -981,13 +994,12 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
             FusedStage::ZipMap { region } => {
                 let ps = module.region_params(region);
                 if let Some(&p0) = ps.first() {
-                    set_val(val_map, p0, cur_val);
+                    set_val(val_map, p0, cur_val)?;
                 }
                 if let (Some(rv), Some(&p1)) = (rhs_val, ps.get(1)) {
-                    set_val(val_map, p1, rv);
+                    set_val(val_map, p1, rv)?;
                 }
-                lower_pure_inline_region(module, b, val_map, region)?;
-                let res_v = module.region_results(region)[0];
+                let res_v = lower_pure_inline_region(module, b, val_map, region)?;
                 cur_val = lookup_val(val_map, res_v)?;
                 if let Some(s) = module.val_ty(res_v).and_then(AirGpuTy::scalar) {
                     cur_scalar = s;
@@ -996,10 +1008,10 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
             FusedStage::Filter { region } => {
                 let ps = module.region_params(region);
                 if let Some(&p0) = ps.first() {
-                    set_val(val_map, p0, cur_val);
+                    set_val(val_map, p0, cur_val)?;
                 }
-                lower_pure_inline_region(module, b, val_map, region)?;
-                let pred = lookup_val(val_map, module.region_results(region)[0])?;
+                let res_v = lower_pure_inline_region(module, b, val_map, region)?;
+                let pred = lookup_val(val_map, res_v)?;
                 let pass_bb = b.create_block(BlockKind::Normal);
                 b.br(Flags::NONE, pred, (pass_bb, &[]), (latch_bb, &[acc]));
                 b.begin(pass_bb);
@@ -1041,7 +1053,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
 
     b.begin(exit_bb);
     if let Some(&ov) = outputs.first() {
-        set_val(val_map, ov, acc);
+        set_val(val_map, ov, acc)?;
     }
     Ok(())
 }
@@ -1051,15 +1063,19 @@ fn lower_pure_inline_region<A: Allocator + Copy>(
     b: &mut Builder<A, Full>,
     val_map: &mut [Value],
     region: RegionId,
-) -> Result<(), LowerLirError> {
+) -> Result<ValId, LowerLirError> {
     for &nid in module.region_nodes(region) {
-        let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+        let &kind = module.node_kinds().get(nid.index()).ok_or(
+            LowerLirError::UnsupportedFeature { what: "missing AIR node" },
+        )?;
         let policy =
             module.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
         let outs = module.node_outputs(nid);
         lower_simple_node(module, b, val_map, kind, policy, outs)?;
     }
-    Ok(())
+    module.region_results(region).first().copied().ok_or(LowerLirError::UnsupportedFeature {
+        what: "fused stage has no result",
+    })
 }
 
 #[inline]
@@ -1390,7 +1406,7 @@ fn lower_simple_node<A: Allocator + Copy>(
     };
 
     if let (Some(lv), Some(&ov)) = (out_v, outputs.first()) {
-        set_val(val_map, ov, lv);
+        set_val(val_map, ov, lv)?;
     }
     Ok(())
 }

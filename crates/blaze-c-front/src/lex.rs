@@ -815,7 +815,7 @@ impl<'src> Lexer<'src> {
                     }
                     break;
                 };
-                self.pos += consumed as u32;
+                self.pos += consumed;
                 flags = flags.with(TokenFlags::HAS_UCN);
             } else {
                 break;
@@ -1182,8 +1182,8 @@ fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
     }
     let mut i = 0;
     let radix: u32;
-    if bytes[0] == b'0' && bytes.len() >= 2 {
-        match bytes[1] {
+    if let [b'0', second, ..] = bytes {
+        match *second {
             b'x' | b'X' => {
                 radix = 16;
                 i = 2;
@@ -1208,8 +1208,8 @@ fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
 
     let mut value: u64 = 0;
     let mut saw_digit = radix == 8; // leading `0` itself is a digit for octal `0`
-    while i < bytes.len() {
-        let separator = bytes[i] == b'\'';
+    while let Some(&current) = bytes.get(i) {
+        let separator = current == b'\'';
         if separator && !saw_digit {
             return None;
         }
@@ -1235,19 +1235,19 @@ fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
     }
 
     // Parse optional integer suffix (`u`/`U`, `l`/`L`, `ll`/`LL`, `wb`/`WB`).
-    let suffix = &bytes[i..];
+    let suffix = bytes.get(i..)?;
     let mut unsigned = false;
     let mut j = 0;
     let mut longs = 0;
     let mut seen_wb = false;
-    while j < suffix.len() {
-        match suffix[j] {
+    while let Some(&letter) = suffix.get(j) {
+        match letter {
             b'u' | b'U' if !unsigned => {
                 unsigned = true;
                 j += 1;
             }
             b'l' | b'L' if longs == 0 && !seen_wb => {
-                if j + 1 < suffix.len() && suffix[j + 1] == suffix[j] {
+                if suffix.get(j + 1) == Some(&letter) {
                     longs = 2;
                     j += 2;
                 } else {
@@ -1258,8 +1258,10 @@ fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
             b'w' | b'W'
                 if !seen_wb
                     && longs == 0
-                    && j + 1 < suffix.len()
-                    && matches!((suffix[j], suffix[j + 1]), (b'w', b'b') | (b'W', b'B')) =>
+                    && matches!(
+                        (letter, suffix.get(j + 1)),
+                        (b'w', Some(b'b')) | (b'W', Some(b'B'))
+                    ) =>
             {
                 seen_wb = true;
                 j += 2;
@@ -1287,7 +1289,8 @@ pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
 
 pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: IntKind) -> Option<i64> {
     let start_quote = bytes.iter().position(|&b| b == b'\'')?;
-    let escape_max = match &bytes[..start_quote] {
+    let prefix = bytes.get(..start_quote)?;
+    let escape_max = match prefix {
         b"" | b"u8" => u8::MAX as u32,
         b"L" if wchar == IntKind::UShort => u16::MAX as u32,
         b"u" => u16::MAX as u32,
@@ -1303,17 +1306,15 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
     }
     let mut i = 0;
     let mut acc: u32 = 0;
-    while i < body.len() {
+    let mut remaining = 4u8;
+    while let Some(&current) = body.get(i) {
         let first = i == 0;
         if !first && start_quote != 0 {
             return None;
         }
-        let ch: u32 = if body[i] == b'\\' {
+        let ch: u32 = if current == b'\\' {
             i += 1;
-            if i >= body.len() {
-                return None;
-            }
-            let esc = body[i];
+            let esc = *body.get(i)?;
             i += 1;
             match esc {
                 b'\'' => b'\'' as u32,
@@ -1331,8 +1332,9 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
                 b'0'..=b'7' => {
                     let mut val = (esc - b'0') as u32;
                     let mut count = 1;
-                    while count < 3 && i < body.len() && matches!(body[i], b'0'..=b'7') {
-                        val = (val << 3) | (body[i] - b'0') as u32;
+                    while count < 3 {
+                        let Some(digit @ b'0'..=b'7') = body.get(i).copied() else { break };
+                        val = (val << 3) | u32::from(digit - b'0');
                         i += 1;
                         count += 1;
                     }
@@ -1344,8 +1346,7 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
                 b'x' => {
                     let mut val: u32 = 0;
                     let mut saw = false;
-                    while i < body.len() {
-                        let Some(d) = hex_digit(body[i]) else { break };
+                    while let Some(d) = body.get(i).copied().and_then(hex_digit) {
                         val = val.checked_mul(16)?.checked_add(d)?;
                         i += 1;
                         saw = true;
@@ -1359,10 +1360,7 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
                     let need = if esc == b'u' { 4 } else { 8 };
                     let mut val: u32 = 0;
                     for _ in 0..need {
-                        if i >= body.len() {
-                            return None;
-                        }
-                        let d = hex_digit(body[i])?;
+                        let d = hex_digit(*body.get(i)?)?;
                         val = (val << 4) | d;
                         i += 1;
                     }
@@ -1371,6 +1369,7 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
                         // Pack the same execution bytes as the UTF-8 source spelling.
                         let mut encoded = [0; 4];
                         for &byte in scalar.encode_utf8(&mut encoded).as_bytes() {
+                            remaining = remaining.checked_sub(1)?;
                             acc = (acc << 8) | u32::from(byte);
                         }
                         continue;
@@ -1382,8 +1381,8 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
                 }
                 other => other as u32,
             }
-        } else if start_quote != 0 && !body[i].is_ascii() {
-            let Ok(text) = core::str::from_utf8(&body[i..]) else { return None };
+        } else if start_quote != 0 && !current.is_ascii() {
+            let Ok(text) = core::str::from_utf8(body.get(i..)?) else { return None };
             let scalar = text.chars().next()?;
             if start_quote == 2 || scalar as u32 > escape_max {
                 return None;
@@ -1391,23 +1390,25 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
             i += scalar.len_utf8();
             scalar as u32
         } else {
-            if matches!(body[i], b'\'' | b'\n' | b'\r') {
+            if matches!(current, b'\'' | b'\n' | b'\r') {
                 return None;
             }
-            let v = body[i] as u32;
             i += 1;
-            v
+            u32::from(current)
         };
         // Ordinary single-byte constants are promoted through plain char.
         // Multicharacter constants instead pack the original byte values.
-        if first && i == body.len() && start_quote == 0 && char_signed && ch <= u8::MAX as u32 {
-            return Some(ch as i8 as i64);
+        if first && i == body.len() && start_quote == 0 && char_signed {
+            let Ok(byte) = u8::try_from(ch) else { return None };
+            return Some(i64::from(i8::from_ne_bytes([byte])));
         }
+        // A fifth execution byte would discard the high byte of the C int.
+        remaining = remaining.checked_sub(1)?;
         acc = (acc << 8) | ch;
     }
     // An ordinary multicharacter constant has type int, even in #if.
-    let signed = start_quote == 0 || (bytes[0] == b'L' && wchar == IntKind::Int);
-    Some(if signed { acc as i32 as i64 } else { i64::from(acc) })
+    let signed = start_quote == 0 || (prefix == b"L" && wchar == IntKind::Int);
+    Some(if signed { i64::from(i32::from_ne_bytes(acc.to_ne_bytes())) } else { i64::from(acc) })
 }
 
 #[test]
@@ -1463,23 +1464,20 @@ fn hex_digit(b: u8) -> Option<u32> {
 }
 
 /// Checks for `\uXXXX` (6 bytes) or `\UXXXXXXXX` (10 bytes) starting at `src[pos] == b'\\'`.
-fn scan_ucn(src: &[u8], pos: usize) -> Option<usize> {
+fn scan_ucn(src: &[u8], pos: usize) -> Option<u32> {
     if src.get(pos) != Some(&b'\\') {
         return None;
     }
-    let need = match src.get(pos + 1) {
-        Some(b'u') => 4usize,
-        Some(b'U') => 8usize,
+    let width = match src.get(pos + 1) {
+        Some(b'u') => 6u32,
+        Some(b'U') => 10u32,
         Some(_) | None => return None,
     };
-    let end = pos.checked_add(2 + need)?;
-    if end > src.len() {
-        return None;
-    }
-    for &b in &src[pos + 2..end] {
+    let end = pos.checked_add(width as usize)?;
+    for &b in src.get(pos + 2..end)? {
         if !b.is_ascii_hexdigit() {
             return None;
         }
     }
-    Some(2 + need)
+    Some(width)
 }

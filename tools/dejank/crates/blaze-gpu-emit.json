@@ -2,7 +2,7 @@
   "crate": "blaze-gpu-emit",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3953,
+  "last_pr": 4018,
   "fixed": [
     {
       "pr": 3923,
@@ -63,6 +63,34 @@
         "crates/blaze-gpu-emit/src/tests.rs",
         "crates/blaze-gpu-emit/src/verify.rs"
       ]
+    },
+    {
+      "lane": "H185",
+      "severity": "P1",
+      "summary": "Reject malformed graph references, invalid AIR ports and unrepresentable shader sizes before they cause host panics or corrupt output.",
+      "mechanism": "Replace recursive parsing with explicit stacks and check UTF-8 token boundaries. Bound Looplet expansion and propagate graph, port and allocation failures. Check tensor and gradient buffer sizes, ANE reduction axes, LIR temporaries, PTX offsets, workgroup products, dispatch geometry and shared storage. Enforce SPIR-V ID bounds and instruction word counts, validate operands and keep branch targets and local values within their function. Pair hot-reload snapshots without unchecked indexing.",
+      "files": [
+        "crates/blaze-gpu-emit/src/compute_gpu.rs",
+        "crates/blaze-gpu-emit/src/compute_lir.rs",
+        "crates/blaze-gpu-emit/src/compute_lower.rs",
+        "crates/blaze-gpu-emit/src/compute_ptx.rs",
+        "crates/blaze-gpu-emit/src/diff.rs",
+        "crates/blaze-gpu-emit/src/egraph.rs",
+        "crates/blaze-gpu-emit/src/eval.rs",
+        "crates/blaze-gpu-emit/src/frontend.rs",
+        "crates/blaze-gpu-emit/src/fuse.rs",
+        "crates/blaze-gpu-emit/src/gpu.rs",
+        "crates/blaze-gpu-emit/src/gpu_compute.rs",
+        "crates/blaze-gpu-emit/src/hot_gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_ane.rs",
+        "crates/blaze-gpu-emit/src/lower_gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_lir.rs",
+        "crates/blaze-gpu-emit/src/lower_ptx.rs",
+        "crates/blaze-gpu-emit/src/lower_spirv.rs",
+        "crates/blaze-gpu-emit/src/msl_coop.rs",
+        "crates/blaze-gpu-emit/src/numeric.rs",
+        "crates/blaze-gpu-emit/src/verify.rs"
+      ]
     }
   ],
   "open": [],
@@ -72,6 +100,7 @@
     "notes": "Shared IR verification and backend lowering belong together so emitters can enforce the same input contract."
   },
   "conclusions": [
+    "H185 extended the H155 audit from #4018 across production sources. Review covered source and callers only. Compilation, tests and device execution remain unverified.",
     "H89 source audit — Barrier lowering must cover both shared and storage accesses. Sparse binding numbers cannot be treated as dense declaration indices.",
     "The hot shader blob key and the Metal pipeline archive path have separate consumers. Only the latter selects a compiled Metal archive and includes the Metal language version.",
     "H120 source audit — Workgroup AIR barriers order shared and storage accesses between participants. SPIR-V uses acquire-release with both memory classes. PTX bar.sync already orders both. Private tile staging needs only shared-memory visibility.",

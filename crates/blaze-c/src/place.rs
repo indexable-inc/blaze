@@ -70,19 +70,19 @@ impl<'t> RelPath<'t> {
         }
         // Joining a drive-relative path (even C:foo) can replace the selected root.
         if text.starts_with('/')
-            || (text.as_bytes()[0].is_ascii_alphabetic() && text.as_bytes().get(1) == Some(&b':'))
+            || matches!(text.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
         {
             return Err(PlaceError::Absolute);
         }
-        let position = |at: usize| u32::try_from(at).expect("under RelPath::MOST");
+        let position = |at: usize| u32::try_from(at).map_err(|_| PlaceError::TooLong);
         if let Some(at) = text.bytes().position(|b| b == b'\\' || b == 0) {
-            return Err(PlaceError::Byte { at: position(at) });
+            return Err(PlaceError::Byte { at: position(at)? });
         }
         let mut start = 0;
         for part in text.split('/') {
             match part {
-                ".." => return Err(PlaceError::Parent { at: position(start) }),
-                "" | "." => return Err(PlaceError::NotCanonical { at: position(start) }),
+                ".." => return Err(PlaceError::Parent { at: position(start)? }),
+                "" | "." => return Err(PlaceError::NotCanonical { at: position(start)? }),
                 _ => {}
             }
             start += part.len() + 1;
@@ -96,7 +96,7 @@ impl<'t> RelPath<'t> {
 
     /// The folder this path is in, `None` for a path at its root's top.
     pub fn parent(self) -> Option<RelPath<'t>> {
-        self.0.rfind('/').map(|at| RelPath(&self.0[..at]))
+        self.0.rsplit_once('/').map(|(parent, _)| RelPath(parent))
     }
 }
 

@@ -19,13 +19,14 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{FixedVec, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, FixedVec, String as OwnString, Vec as OwnVec};
 
 use crate::{TargetArch, TargetFeature, TargetFeatureSet, cpus};
 
 /// The most levels one function names: a bound on the clones of one function, well under the
 /// code generator's feature sets per process.
 pub const MOST_LEVELS: usize = 8;
+const _: () = assert!(MOST_LEVELS <= crate::index_from_le_bytes(u16::MAX.to_le_bytes()));
 
 /// What [`Plan::key`] hashes in.
 pub const KEY_DOMAIN: &str = "blaze v2 multiversion plan 1";
@@ -93,6 +94,8 @@ impl<A: Allocator> Eq for Level<A> {}
 /// Why a function's levels are no plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal<'a> {
+    /// Storage for the plan or a level name could not be allocated.
+    Allocation(AllocFailure),
     /// The requested feature table disagrees with the target triple.
     ArchMismatch { triple: &'a str, arch: TargetArch },
     /// Level `at` (from 0) is empty, or names an empty feature (`"avx2,,fma"`).
@@ -110,6 +113,7 @@ pub enum Refusal<'a> {
 impl fmt::Display for Refusal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Refusal::Allocation(error) => write!(f, "cannot store multiversion plan: {error}"),
             Refusal::ArchMismatch { triple, arch } => write!(
                 f,
                 "target `{triple}` cannot use the {arch:?} feature table for `#[blaze::multiversion]`"
@@ -234,7 +238,8 @@ impl<A: Allocator + Clone> Plan<A> {
             return Err(Refusal::TooMany { levels: levels.len() });
         }
         let unit = unit.implied_in(arch);
-        let mut clones: OwnVec<Level<A>, A> = OwnVec::with_capacity_in(levels.len(), alloc.clone());
+        let mut clones: OwnVec<Level<A>, A> =
+            OwnVec::try_with_capacity_in(levels.len(), alloc.clone()).map_err(Refusal::Allocation)?;
         let mut names: FixedVec<&'a str, MOST_LEVELS> = FixedVec::new();
         for (at, &name) in levels.iter().enumerate() {
             let named = level_features(triple, cpus, arch, at, name)?;
@@ -252,11 +257,15 @@ impl<A: Allocator + Clone> Plan<A> {
                 // The unit already has the level: its clone would be the baseline again.
                 continue;
             }
-            if let Some(first_at) = clones.iter().position(|it| it.features == features) {
-                return Err(Refusal::Same { first: names[first_at], second: name });
+            for (clone, &first) in clones.iter().zip(names.iter()) {
+                if clone.features == features {
+                    return Err(Refusal::Same { first, second: name });
+                }
             }
-            let _ = names.push(name);
-            clones.push(Level { name: OwnString::from_str_in(name, alloc.clone()), features, added });
+            names.push(name).map_err(|_| Refusal::TooMany { levels: levels.len() })?;
+            let name = OwnString::try_from_str_in(name, alloc.clone()).map_err(Refusal::Allocation)?;
+            // Capacity for every input level was reserved before the loop.
+            clones.push(Level { name, features, added });
         }
         Ok(Plan { arch, unit, clones })
     }
@@ -288,9 +297,8 @@ impl<A: Allocator> Plan<A> {
         let mut hasher = Hasher::new(KEY_DOMAIN);
         hasher.update(&[self.arch.discriminant()]);
         hash_set(&mut hasher, &self.unit);
-        hasher.update(
-            &u32::try_from(self.clones.len()).expect("at most MOST_LEVELS clones").to_le_bytes(),
-        );
+        // MOST_LEVELS fits u16. Preserve the key's four-byte count.
+        hasher.update(&u32::from(crate::table_index(self.clones.len())).to_le_bytes());
         for clone in &self.clones {
             hasher.part(clone.name.as_bytes());
             hash_set(&mut hasher, &clone.features);
@@ -301,7 +309,8 @@ impl<A: Allocator> Plan<A> {
 
 /// `set` by its features' names, in the order of their bytes, counted.
 fn hash_set(hasher: &mut Hasher, set: &TargetFeatureSet) {
-    hasher.update(&u32::try_from(set.iter().count()).expect("feature count fits u16").to_le_bytes());
+    let count: u32 = set.0.array().iter().map(|word| word.count_ones()).sum();
+    hasher.update(&count.to_le_bytes());
     for name in set.names() {
         hasher.part(name.as_bytes());
     }

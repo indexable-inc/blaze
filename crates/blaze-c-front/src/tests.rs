@@ -315,6 +315,11 @@ fn lexer_c11_c23_gnu_and_cxx_gating() {
     assert_eq!(parse_char_literal(b"'\\x41'"), Some(65));
     assert_eq!(parse_char_literal(b"'\\101'"), Some(65));
     assert_eq!(parse_char_literal(b"u8'Z'"), Some(90));
+    // The four-byte limit counts UTF-8 execution bytes after escape expansion.
+    assert_eq!(parse_char_literal(b"'abcd'"), Some(0x6162_6364));
+    assert_eq!(parse_char_literal(br"'ab\u00e9'"), Some(0x6162_c3a9));
+    assert_eq!(parse_char_literal(b"'abcde'"), None);
+    assert_eq!(parse_char_literal(br"'abc\u00e9'"), None);
 }
 
 #[test]

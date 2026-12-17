@@ -46,6 +46,8 @@
     "H120 source fix in front.rs, grammar.rs, import.rs, key.rs, place.rs, render.rs, tests.rs. Make search and request failures explicit. Share SearchDir decoding and Dir membership, reset reusable search storage and validate model replies. Preserve the including file on misses. Reject Reading without a read effect and yield between empty searches. Failed advances are terminal. Reject defined as a macro name. Request::params_of now returns Option, invalid slices have a separate key marker and a typed render error, and excessive pointer depth cannot shift past the mask.",
     "The importer drives CFrontEnd with FrontInput and answers FrontEffect::Read. The provider supplies layouts. Import validates target facts and the renderer checks representability. No parallel layout engine exists in the parser.",
     "CAbi is the key material for scalar dimensions. Platform typedef defaults also use the keyed triple. There is no independent wchar_t override in this API.",
-    "Clean describes the reviewed source findings. The H120 edits remain uncompiled and unexecuted."
+    "Clean describes the reviewed source findings. The H120 edits remain uncompiled and unexecuted.",
+    "H185 reviewed all production sources after #4018 and found 0 remaining P0/P1 panic paths. Verification was manual. No builds or tests ran.",
+    "H185 checked declaration IDs, column ranges, relative record offsets, import transitions and bitfield windows. DeclsBuilder::text returns None for invalid names. ReadList::encode returns an error for records that exceed the wire format limits. Regression cases cover foreign name IDs and field ranges."
   ]
 }

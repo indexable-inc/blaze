@@ -222,7 +222,14 @@ pub fn apply_independence_proof_to_nest(
 fn schedule_error(error: ScheduleError) -> PolyhedralBridgeError {
     match error {
         ScheduleError::BankConflict(conflict) => PolyhedralBridgeError::BankConflict(conflict),
-        other => PolyhedralBridgeError::Schedule(other),
+        ScheduleError::ZeroTileDim
+        | ScheduleError::SharedMemExceeded { .. }
+        | ScheduleError::AsyncCopyUnsupported
+        | ScheduleError::WarpSpecializationUnsupported
+        | ScheduleError::InvalidPipelineStages
+        | ScheduleError::UnalignedToWarp
+        | ScheduleError::ExceedsMaxThreads { .. }
+        | ScheduleError::BufferTooSmall { .. } => PolyhedralBridgeError::Schedule(error),
     }
 }
 

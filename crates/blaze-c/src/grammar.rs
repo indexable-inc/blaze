@@ -376,10 +376,10 @@ impl<'k, 't> Cursor<'k, 't> {
     }
 
     /// A C identifier (a macro's or a parameter's name).
-    fn c_name(&mut self, arg: Arg) -> Result<&'t str, GrammarError> {
+    fn c_name(&mut self, arg: Arg) -> Result<(&'t str, Tok<'t>), GrammarError> {
         let (text, tok) = self.ident(arg)?;
         match is_c_identifier(text) {
-            true => Ok(text),
+            true => Ok((text, tok)),
             false => Err(self.error(Some(arg), Some(tok), GrammarFault::Type)),
         }
     }
@@ -454,7 +454,9 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                     return Err(c.error(Some(arg), Some(word), GrammarFault::Repeated));
                 }
                 let bare = text.strip_prefix("r#").unwrap_or(text);
-                if bare.is_empty() || bare.as_bytes()[0].is_ascii_digit() || !bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                if bare.as_bytes().first().is_none_or(u8::is_ascii_digit)
+                    || !bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::Name));
                 }
                 module = Some(text);
@@ -517,8 +519,8 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                 inline_bodies = Some(on);
             }
             Arg::MacroFn => {
-                let name_tok = c.peek();
-                let name = c.c_name(arg)?;
+                let (name, tok) = c.c_name(arg)?;
+                let name_tok = Some(tok);
                 c.punct(arg, '(')?;
                 let params_start = narrow_count(written_params.len(), &c, arg, name_tok)?;
                 while !c.at_punct(')') {
@@ -527,7 +529,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                     if count > MOST_ARGUMENTS {
                         return Err(c.error(Some(arg), name_tok, GrammarFault::TooMany));
                     }
-                    let param = c.c_name(arg)?;
+                    let (param, _) = c.c_name(arg)?;
                     c.punct(arg, ':')?;
                     let ty = c.macro_type(arg)?;
                     written_params.push(MacroParam { name: param, ty });
@@ -544,8 +546,9 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                     }
                     false => None,
                 };
-                let params_len = narrow_count(written_params.len(), &c, arg, name_tok)? - params_start;
-                let tok = name_tok.expect("a name was taken");
+                let params_len = narrow_count(written_params.len(), &c, arg, name_tok)?
+                    .checked_sub(params_start)
+                    .ok_or_else(|| c.error(Some(arg), name_tok, GrammarFault::TooMany))?;
                 if !seen.insert((arg, name)) {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::DefinedTwice));
                 }
@@ -572,7 +575,10 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
     for (f, tok) in macro_fns.iter() {
         let start = narrow_count(result.macro_params.len(), &c, Arg::MacroFn, Some(*tok))?;
         let first = crate::at(f.params_start);
-        result.macro_params.extend_from_slice(&written_params[first..first + crate::at(f.params_len)]);
+        let params = first.checked_add(crate::at(f.params_len))
+            .and_then(|end| written_params.as_slice().get(first..end))
+            .ok_or_else(|| c.error(Some(Arg::MacroFn), Some(*tok), GrammarFault::TooMany))?;
+        result.macro_params.extend_from_slice(params);
         result.macro_fns.push(MacroFn { params_start: start, ..*f });
     }
     result.module = module;

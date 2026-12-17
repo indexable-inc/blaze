@@ -268,19 +268,18 @@ fn push_u32(
     out: &mut String,
     mut v: u32,
 ) using alloc: Alloc<'_> {
+    // Every u32 fits in ten decimal places. Emit zero as one digit.
     let mut buf = [0u8; 10];
-    let mut i = buf.len();
-    if v == 0 {
-        out.push_str("0");
-        return;
-    }
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10).to_le_bytes()[0];
+    for digit in buf.iter_mut().rev() {
+        let [ones, ..] = (v % 10).to_le_bytes();
+        *digit = b'0' + ones;
         v /= 10;
+        if v == 0 {
+            break;
+        }
     }
-    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(s);
+    for digit in buf.into_iter().skip_while(|&byte| byte == 0) {
+        out.push(char::from(digit));
     }
 }
 

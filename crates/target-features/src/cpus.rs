@@ -23,8 +23,11 @@ pub struct Cpus {
 impl Cpus {
     /// The `target_feature`s of `cpu`, sorted; `None` for a name of no CPU of the target.
     pub fn features(&self, cpu: &str) -> Option<&'static [&'static str]> {
-        let at = self.names.binary_search_by(|(it, _)| (*it).cmp(cpu)).ok()?;
-        self.sets.get(usize::from(self.names[at].1)).copied()
+        let Ok(at) = self.names.binary_search_by(|(it, _)| (*it).cmp(cpu)) else {
+            return None;
+        };
+        let &(_, set) = self.names.get(at)?;
+        self.sets.get(usize::from(set)).copied()
     }
 
     /// Each CPU's name and the index of its features in [`Self::sets`], sorted by name.
@@ -40,8 +43,10 @@ impl Cpus {
 
 /// The CPUs of the target `triple`; `None` for a target blaze has no data of.
 pub fn of(triple: &str) -> Option<&'static Cpus> {
-    let at = table::TARGETS.binary_search_by(|(it, _)| (*it).cmp(triple)).ok()?;
-    Some(&table::TARGETS[at].1)
+    let Ok(at) = table::TARGETS.binary_search_by(|(it, _)| (*it).cmp(triple)) else {
+        return None;
+    };
+    table::TARGETS.get(at).map(|(_, cpus)| cpus)
 }
 
 /// A `-C target-cpu` that names no CPU blaze knows of the target.

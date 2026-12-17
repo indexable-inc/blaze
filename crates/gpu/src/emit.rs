@@ -9,38 +9,41 @@
 #![forbid(unsafe_code)]
 
 use crate::entry::{EntryDesc, Field, FieldKind, Interp, Kind, Out, Stage, ValueTy};
+use blaze_own::FixedString;
 use core::fmt::{self, Write};
+
+// Also applies to hand-built IR, whose references can form cycles.
+const MAX_IR_DEPTH: usize = 64;
 
 /// Fixed-capacity stack-backed [`core::fmt::Write`] buffer for `#![no_std]` shader emission.
 pub struct StackWriter<const N: usize> {
-    buf: [u8; N],
-    len: usize,
+    buf: FixedString<N>,
 }
 
 impl<const N: usize> StackWriter<N> {
     #[inline]
     pub const fn new() -> Self {
-        Self { buf: [0u8; N], len: 0 }
+        Self { buf: FixedString::new() }
     }
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).expect("StackWriter appends complete UTF-8 strings")
+        self.buf.as_str()
     }
 
     #[inline]
     pub const fn len(&self) -> usize {
-        self.len
+        self.buf.len()
     }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.buf.is_empty()
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.buf.clear();
     }
 }
 
@@ -53,13 +56,11 @@ impl<const N: usize> Default for StackWriter<N> {
 
 impl<const N: usize> Write for StackWriter<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
-        if bytes.len() > N - self.len {
+        // FixedString refusals are sticky. Keep StackWriter retryable after a short write.
+        if self.len().checked_add(s.len()).ok_or(fmt::Error)? > N {
             return Err(fmt::Error);
         }
-        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-        Ok(())
+        self.buf.write_str(s)
     }
 }
 
@@ -330,7 +331,8 @@ impl IrTy {
                 let index = structs.iter().position(|s| s.name == name).ok_or(fmt::Error)?;
                 let mut bytes = 0u32;
                 let mut align = 1u32;
-                let fields = structs[index].fields;
+                let fields = structs.get(index).ok_or(fmt::Error)?.fields;
+                let earlier = structs.get(..index).ok_or(fmt::Error)?;
                 for (i, field) in fields.iter().enumerate() {
                     if matches!(field.ty, Self::Vec3 | Self::IVec3 | Self::UVec3) {
                         // A packed host triple occupies 12 bytes, unlike a Metal member.
@@ -338,7 +340,7 @@ impl IrTy {
                     }
                     // MSL requires nested records to be defined before use.
                     let (width, required) =
-                        field.ty.buffer_layout(&structs[..index], next, wgsl_uniform)?;
+                        field.ty.buffer_layout(earlier, next, wgsl_uniform)?;
                     if wgsl_uniform {
                         // Uniform aggregate members start on a 16-byte boundary. A nested
                         // record also needs its size rounded up before the next member.
@@ -383,7 +385,7 @@ impl IrEntry<'_> {
         };
         let ty = *self.param_types.get(i).ok_or(fmt::Error)?;
         let wgsl_uniform = matches!(lang, ShaderLang::Wgsl) && matches!(kind, Kind::Uniform { .. });
-        if bytes != ty.buffer_layout(structs, 64, wgsl_uniform)?.0 {
+        if bytes != ty.buffer_layout(structs, MAX_IR_DEPTH, wgsl_uniform)?.0 {
             return Err(fmt::Error);
         }
         Ok(ty)
@@ -473,6 +475,7 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     }
 
     for helper in module.helpers {
+        inspect_body(helper.body, MAX_IR_DEPTH)?;
         write_msl_ty(out, helper.ret)?;
         write!(out, " {}(", helper.name)?;
         for (i, p) in helper.params.iter().enumerate() {
@@ -489,6 +492,7 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     }
 
     for entry in module.entries {
+        inspect_body(entry.body, MAX_IR_DEPTH)?;
         let d = entry.desc;
         match d.stage {
             Stage::Vertex => {
@@ -616,6 +620,11 @@ fn write_msl_varyings_struct(out: &mut dyn Write, entry_name: &str, suffix: &str
 }
 
 fn write_msl_ty(out: &mut dyn Write, ty: IrTy) -> fmt::Result {
+    write_msl_ty_inner(out, ty, MAX_IR_DEPTH)
+}
+
+fn write_msl_ty_inner(out: &mut dyn Write, ty: IrTy, depth: usize) -> fmt::Result {
+    let next = depth.checked_sub(1).ok_or(fmt::Error)?;
     match ty {
         IrTy::Void => write!(out, "void"),
         IrTy::Bool => write!(out, "bool"),
@@ -637,7 +646,7 @@ fn write_msl_ty(out: &mut dyn Write, ty: IrTy) -> fmt::Result {
         IrTy::Struct(name) => write!(out, "{name}"),
         IrTy::Array(elem, n) => {
             write!(out, "array<")?;
-            write_msl_ty(out, *elem)?;
+            write_msl_ty_inner(out, *elem, next)?;
             write!(out, ", {n}>")
         }
     }
@@ -678,6 +687,9 @@ pub(crate) fn write_stmt(
     stmt: &IrStmt<'_>,
     depth: usize,
 ) -> fmt::Result {
+    if depth > MAX_IR_DEPTH {
+        return Err(fmt::Error);
+    }
     // WGSL hoists `var<workgroup>` declarations to module scope before entry points.
     if matches!((lang, stmt), (ShaderLang::Wgsl, IrStmt::SharedArray { .. })) {
         return Ok(());
@@ -846,7 +858,7 @@ fn storage_index_and_stride(desc: Option<&EntryDesc>, param_name: &str) -> Optio
                 if p.name == param_name {
                     return (stride != 0).then_some((storage_idx, stride));
                 }
-                storage_idx += 1;
+                storage_idx = storage_idx.checked_add(1)?;
             }
             Kind::VertexIndex | Kind::InstanceIndex | Kind::Varyings(_) | Kind::Thread
             | Kind::Uniform { .. } | Kind::Texture2d | Kind::Texture2dWrite | Kind::Sampler | Kind::Tlas => {}
@@ -1048,43 +1060,61 @@ pub fn emit_wgsl_pipeline(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt
     emit_wgsl_inner(module, out, true)
 }
 
-fn stmts_reference_var(stmts: &[IrStmt<'_>], var_name: &str) -> bool {
-    let uses = |e: &IrExpr<'_>| expr_references_var(e, var_name);
-    stmts.iter().any(|stmt| match stmt {
-        IrStmt::Let { init, .. } | IrStmt::Return(Some(init)) | IrStmt::Expr(init) => uses(init),
-        IrStmt::Assign { target, value } => uses(target) || uses(value),
-        IrStmt::If { cond, then_body, else_body } => {
-            uses(cond) || stmts_reference_var(then_body, var_name) || stmts_reference_var(else_body, var_name)
-        }
-        IrStmt::ForRange { start, end, body, .. } => {
-            uses(start) || uses(end) || stmts_reference_var(body, var_name)
-        }
-        IrStmt::While { cond, body } => uses(cond) || stmts_reference_var(body, var_name),
-        IrStmt::SharedArray { .. } | IrStmt::WorkgroupBarrier | IrStmt::Break | IrStmt::Continue
-        | IrStmt::Discard | IrStmt::Return(None) => false,
-    })
+// Validate nesting before the recursive writers and WGSL declaration hoist.
+// The result also tells WGSL whether to bind _gpu_sizes. Never short-circuit
+// after a reference: a later sibling may still be cyclic.
+fn inspect_body(stmts: &[IrStmt<'_>], depth: usize) -> Result<bool, fmt::Error> {
+    let mut sizes = false;
+    for stmt in stmts {
+        let next = depth.checked_sub(1).ok_or(fmt::Error)?;
+        let uses = |e: &IrExpr<'_>| inspect_expr(e, next);
+        sizes |= match stmt {
+            IrStmt::Let { init, .. } | IrStmt::Return(Some(init)) | IrStmt::Expr(init) => uses(init)?,
+            IrStmt::Assign { target, value } => uses(target)? | uses(value)?,
+            IrStmt::If { cond, then_body, else_body } => {
+                uses(cond)? | inspect_body(then_body, next)? | inspect_body(else_body, next)?
+            }
+            IrStmt::ForRange { start, end, body, .. } => {
+                uses(start)? | uses(end)? | inspect_body(body, next)?
+            }
+            IrStmt::While { cond, body } => uses(cond)? | inspect_body(body, next)?,
+            IrStmt::SharedArray { .. } | IrStmt::WorkgroupBarrier | IrStmt::Break | IrStmt::Continue
+            | IrStmt::Discard | IrStmt::Return(None) => false,
+        };
+    }
+    Ok(sizes)
 }
 
-fn expr_references_var(root: &IrExpr<'_>, var_name: &str) -> bool {
-    let uses = |e: &IrExpr<'_>| expr_references_var(e, var_name);
-    match root {
-        IrExpr::Var(name) => *name == var_name,
+fn inspect_expr(root: &IrExpr<'_>, depth: usize) -> Result<bool, fmt::Error> {
+    let next = depth.checked_sub(1).ok_or(fmt::Error)?;
+    let uses = |e: &IrExpr<'_>| inspect_expr(e, next);
+    Ok(match root {
+        IrExpr::Var(name) => *name == "_gpu_sizes",
         IrExpr::Unary(_, a) | IrExpr::Field(a, _) | IrExpr::Cast(_, a)
-        | IrExpr::LoadTexel2d { coord: a, .. } => uses(a),
+        | IrExpr::LoadTexel2d { coord: a, .. } => uses(a)?,
         IrExpr::Binary(_, a, b) | IrExpr::Index(a, b)
         | IrExpr::Load2d { coord: a, level: b, .. }
-        | IrExpr::Store2d { coord: a, value: b, .. } => uses(a) || uses(b),
-        IrExpr::Construct(_, args) | IrExpr::Call(_, args) => args.iter().any(uses),
-        IrExpr::Select { cond, then_val, else_val } => uses(cond) || uses(then_val) || uses(else_val),
-        IrExpr::Sample2d { uv, level, .. } => uses(uv) || level.is_some_and(uses),
+        | IrExpr::Store2d { coord: a, value: b, .. } => uses(a)? | uses(b)?,
+        IrExpr::Construct(_, args) | IrExpr::Call(_, args) => {
+            let mut sizes = false;
+            for arg in *args {
+                sizes |= uses(arg)?;
+            }
+            sizes
+        }
+        IrExpr::Select { cond, then_val, else_val } => uses(cond)? | uses(then_val)? | uses(else_val)?,
+        IrExpr::Sample2d { uv, level, .. } => uses(uv)? | match level {
+            Some(lod) => uses(lod)?,
+            None => false,
+        },
         IrExpr::TraceClosest { origin, dir, t_min, t_max, mask, .. }
         | IrExpr::TraceOccluded { origin, dir, t_min, t_max, mask, .. } => {
-            uses(origin) || uses(dir) || uses(t_min) || uses(t_max) || uses(mask)
+            uses(origin)? | uses(dir)? | uses(t_min)? | uses(t_max)? | uses(mask)?
         }
         IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_) | IrExpr::LitBool(_)
         | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
         | IrExpr::ThreadGroup(_) => false,
-    }
+    })
 }
 
 fn write_wgsl_binding_decl(
@@ -1196,10 +1226,10 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
         }
     }
 
-    let helpers_use_sizes = module
-        .helpers
-        .iter()
-        .any(|h| stmts_reference_var(h.body, "_gpu_sizes"));
+    let mut helpers_use_sizes = false;
+    for helper in module.helpers {
+        helpers_use_sizes |= inspect_body(helper.body, MAX_IR_DEPTH)?;
+    }
 
     let mut bindings = [None; 64];
     let mut next_binding = 0u32;
@@ -1220,9 +1250,10 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
                 register_decl(&mut bindings, p.name, (p.kind, elem_ty))?
             } else {
                 let mut fresh = true;
-                for (index, earlier) in module.entries[..=entry_index].iter().enumerate() {
+                let entries = module.entries.get(..=entry_index).ok_or(fmt::Error)?;
+                for (index, earlier) in entries.iter().enumerate() {
                     let params = earlier.desc.params;
-                    let prefix = if index == entry_index { &params[..i] } else { params };
+                    let prefix = if index == entry_index { params.get(..i).ok_or(fmt::Error)? } else { params };
                     for (j, prev) in prefix.iter().enumerate() {
                         if prev.name == p.name && prev.slot.table != crate::entry::Table::None {
                             if prev.kind != p.kind
@@ -1244,7 +1275,8 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
             }
             next_binding = next_binding.checked_add(1).ok_or(fmt::Error)?;
         }
-        if d.sizes.is_some() && (helpers_use_sizes || stmts_reference_var(entry.body, "_gpu_sizes")) {
+        let entry_uses_sizes = inspect_body(entry.body, MAX_IR_DEPTH)?;
+        if d.sizes.is_some() && (helpers_use_sizes || entry_uses_sizes) {
             if !unified_pipeline && sizes_binding.is_some_and(|prev| prev != next_binding) {
                 return Err(fmt::Error);
             }
@@ -1392,6 +1424,11 @@ fn write_wgsl_varyings_struct(out: &mut dyn Write, entry_name: &str, suffix: &st
 }
 
 fn write_wgsl_ty(out: &mut dyn Write, ty: IrTy) -> fmt::Result {
+    write_wgsl_ty_inner(out, ty, MAX_IR_DEPTH)
+}
+
+fn write_wgsl_ty_inner(out: &mut dyn Write, ty: IrTy, depth: usize) -> fmt::Result {
+    let next = depth.checked_sub(1).ok_or(fmt::Error)?;
     match ty {
         IrTy::Void => Ok(()),
         IrTy::Bool => write!(out, "bool"),
@@ -1413,7 +1450,7 @@ fn write_wgsl_ty(out: &mut dyn Write, ty: IrTy) -> fmt::Result {
         IrTy::Struct(name) => write!(out, "{name}"),
         IrTy::Array(elem, n) => {
             write!(out, "array<")?;
-            write_wgsl_ty(out, *elem)?;
+            write_wgsl_ty_inner(out, *elem, next)?;
             write!(out, ", {n}>")
         }
     }
@@ -1649,7 +1686,10 @@ mod resource_tests {
     use super::*;
     use crate::entry::{ParamDesc, layout, sizes_slot};
 
-    const PARAMS: [ParamDesc; 1] = layout(["buf"], [Kind::Storage { stride: 48 }]);
+    const PARAMS: [ParamDesc; 1] = match layout(["buf"], [Kind::Storage { stride: 48 }]) {
+        Ok(params) => params,
+        Err(_) => panic!("invalid storage fixture"),
+    };
     const DESC: EntryDesc = EntryDesc {
         name: "read_buf",
         stage: Stage::Compute { x: 1, y: 1, z: 1 },
@@ -1684,7 +1724,10 @@ mod resource_tests {
 
     #[test]
     fn wgsl_uniform_arrays_need_a_sixteen_byte_stride() {
-        const UNIFORM: [ParamDesc; 1] = layout(["buf"], [Kind::Uniform { size: 48 }]);
+        const UNIFORM: [ParamDesc; 1] = match layout(["buf"], [Kind::Uniform { size: 48 }]) {
+            Ok(params) => params,
+            Err(_) => panic!("invalid uniform fixture"),
+        };
         let desc = EntryDesc { params: &UNIFORM, sizes: sizes_slot(&UNIFORM), ..DESC };
         let scalar = IrEntry { desc: &desc, param_types: &[IrTy::Array(&IrTy::F32, 12)], body: &[] };
         let vector = IrEntry { desc: &desc, param_types: &[IrTy::Array(&IrTy::Vec4, 3)], body: &[] };
