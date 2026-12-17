@@ -36,6 +36,7 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
+use crate::ScratchVec;
 use crate::bits::{self, BitWorklist, BlockBits};
 use crate::flow::{Block, Bound, Flow, Local, Operand, Place, Stmt, StmtKind};
 use crate::moves::{Inits, for_each_operand, inits};
@@ -102,17 +103,11 @@ pub(crate) fn saved_planted<A: Allocator + Copy>(
     saved_with(flow, plant != SavedPlant::NoBorrows, false, alloc).map(|p| p.saved)
 }
 
-fn zeroed<A: Allocator>(words: usize, alloc: A) -> Vec<u64, A> {
-    let mut v = Vec::with_capacity_in(words, alloc);
-    v.resize(words, 0u64);
-    v
-}
-
 fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts: bool, alloc: A) -> Result<SavedPlan<A>, Bound> {
     flow.validate()?;
     let locals = usize::try_from(flow.locals).unwrap_or(usize::MAX);
     let words = crate::bits::words_for(locals);
-    let mut out = zeroed(words, alloc);
+    let mut out = Vec::from_elem_in(0u64, words, alloc);
     let suspends =
         u32::try_from(flow.stmts.iter().filter(|row| matches!(row.kind, StmtKind::Suspend { .. })).count()).unwrap_or(u32::MAX);
     if suspends == 0 {
@@ -126,13 +121,13 @@ fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts
     let limit = blocks_u64.saturating_mul(u64::from(flow.locals)).saturating_add(1);
 
     // A lone StorageDead ends an implicit entry lifetime, even on a cancel edge.
-    let mut named = zeroed(words, alloc);
+    let mut named = ScratchVec::from_elem_in(0u64, words, alloc);
     for row in flow.stmts.iter() {
         if let StmtKind::StorageLive(l) = row.kind {
             bits::put(&mut named, l.index(), true);
         }
     }
-    let mut entry = zeroed(words, alloc);
+    let mut entry = ScratchVec::from_elem_in(0u64, words, alloc);
     let args = usize::try_from(flow.args).unwrap_or(usize::MAX);
     for l in 1..locals {
         if l <= args || !bits::test(&named, l) {
@@ -140,14 +135,14 @@ fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts
         }
     }
     let storage = forward(flow, &entry, storage_step, limit, "maybe storage-live passes", alloc)?;
-    let none = zeroed(words, alloc);
+    let none = ScratchVec::from_elem_in(0u64, words, alloc);
     let borrowed = forward(flow, &none, borrow_step, limit, "maybe borrowed passes", alloc)?;
     let init = inits(flow, Plant::None, alloc)?;
     let live = live_by_use(flow, &init, limit, alloc)?;
 
-    let mut st = zeroed(words, alloc);
-    let mut bo = zeroed(words, alloc);
-    let mut keep = zeroed(words, alloc);
+    let mut st = ScratchVec::from_elem_in(0u64, words, alloc);
+    let mut bo = ScratchVec::from_elem_in(0u64, words, alloc);
+    let mut keep = ScratchVec::from_elem_in(0u64, words, alloc);
     for (s, row) in flow.stmts.iter().enumerate() {
         let StmtKind::Suspend { resume, cancel } = row.kind else {
             continue;
@@ -193,7 +188,7 @@ fn each_bit(words: &[u64], mut f: impl FnMut(usize)) {
     for (w, &word) in words.iter().enumerate() {
         let mut rest = word;
         while rest != 0 {
-            f(w * 64 + rest.trailing_zeros() as usize);
+            f(w * 64 + crate::wide(rest.trailing_zeros()));
             rest &= rest - 1;
         }
     }
@@ -213,22 +208,21 @@ fn compute_conflicts<A: Allocator + Copy>(
         return Vec::new_in(alloc);
     }
     let locals = usize::try_from(flow.locals).unwrap_or(usize::MAX);
-    let mut ordinal: Vec<u32, A> = Vec::with_capacity_in(locals, alloc);
-    ordinal.resize(locals, u32::MAX);
+    let mut ordinal = ScratchVec::from_elem_in(u32::MAX, locals, alloc);
     for (i, &local) in saved_locals.iter().enumerate() {
         if local.index() < locals {
-            ordinal[local.index()] = i as u32;
+            ordinal[local.index()] = crate::low32(i);
         }
     }
     let rw = crate::bits::words_for(n);
-    let mut matrix = zeroed(n * rw, alloc);
-    let mut cur = zeroed(rw, alloc);
+    let mut matrix = Vec::from_elem_in(0u64, n * rw, alloc);
+    let mut cur = ScratchVec::from_elem_in(0u64, rw, alloc);
     let mark_live = |local: Local, ordinal: &[u32], cur: &mut [u64], matrix: &mut [u64]| {
         let ord = ordinal.get(local.index()).copied().unwrap_or(u32::MAX);
         if ord == u32::MAX {
             return;
         }
-        let i = ord as usize;
+        let i = crate::wide(ord);
         let (word, bit) = (i / 64, 1u64 << (i % 64));
         if cur[word] & bit != 0 {
             return;
@@ -242,7 +236,7 @@ fn compute_conflicts<A: Allocator + Copy>(
     };
     for b in 0..flow.blocks.len() {
         cur.fill(0);
-        let blk = Block(b as u32);
+        let blk = Block(crate::low32(b));
         for (i, &local) in saved_locals.iter().enumerate() {
             if storage.get(blk, local.index()) {
                 cur[i / 64] |= 1u64 << (i % 64);
@@ -261,7 +255,7 @@ fn compute_conflicts<A: Allocator + Copy>(
                 StmtKind::StorageDead(l) => {
                     let ord = ordinal.get(l.index()).copied().unwrap_or(u32::MAX);
                     if ord != u32::MAX {
-                        let i = ord as usize;
+                        let i = crate::wide(ord);
                         cur[i / 64] &= !(1u64 << (i % 64));
                     }
                 }
@@ -325,20 +319,18 @@ fn borrow_step<A: Allocator>(flow: &Flow<A>, s: Stmt, row: &mut [u64]) {
 
 /// Iterative DFS postorder over `0..blocks` (starting from `Block(0)` then any remaining
 /// blocks), returning `(postorder, post_rank)` in `O(B + E)`.
-fn cfg_postorder<A: Allocator + Copy>(flow: &Flow<A>, alloc: A) -> (Vec<u32, A>, Vec<u32, A>) {
+fn cfg_postorder<A: Allocator + Copy>(flow: &Flow<A>, alloc: A) -> (ScratchVec<u32, A>, ScratchVec<u32, A>) {
     let nb = flow.blocks.len();
-    let mut postorder = Vec::with_capacity_in(nb, alloc);
-    let mut post_rank = Vec::with_capacity_in(nb, alloc);
-    post_rank.resize(nb, 0u32);
-    let mut visited = Vec::with_capacity_in(nb, alloc);
-    visited.resize(nb, 0u8);
-    let mut dfs: Vec<(u32, u32), A> = Vec::with_capacity_in(nb, alloc);
+    let mut postorder = ScratchVec::with_capacity_in(nb, alloc);
+    let mut post_rank = ScratchVec::from_elem_in(0u32, nb, alloc);
+    let mut visited = ScratchVec::from_elem_in(0u8, nb, alloc);
+    let mut dfs: ScratchVec<(u32, u32), A> = ScratchVec::with_capacity_in(nb, alloc);
     for root in 0..nb {
         if visited[root] != 0 {
             continue;
         }
         visited[root] = 1;
-        dfs.push((root as u32, 0));
+        dfs.push((crate::low32(root), 0));
         while let Some((node, next)) = dfs.last_mut() {
             let b = Block(*node);
             if let Some(t) = flow.nth_block_succ(b, *next) {
@@ -356,7 +348,7 @@ fn cfg_postorder<A: Allocator + Copy>(flow: &Flow<A>, alloc: A) -> (Vec<u32, A>,
         }
     }
     for (r, &b) in postorder.iter().enumerate() {
-        post_rank[b as usize] = r as u32;
+        post_rank[crate::wide(b)] = crate::low32(r);
     }
     (postorder, post_rank)
 }
@@ -386,11 +378,11 @@ fn forward<A: Allocator + Copy>(
     let last_mask = if cols % 64 == 0 { u64::MAX } else { (1u64 << (cols % 64)) - 1 };
     let mut block_out = BlockBits::new_in(flow, cols, alloc);
     let mut block_keep = BlockBits::new_ones_in(flow, cols, alloc);
-    let mut gen_row = zeroed(words, alloc);
-    let mut keep = zeroed(words, alloc);
+    let mut gen_row = ScratchVec::from_elem_in(0u64, words, alloc);
+    let mut keep = ScratchVec::from_elem_in(0u64, words, alloc);
 
     for b in 0..blocks {
-        let blk = Block(b as u32);
+        let blk = Block(crate::low32(b));
         let range = flow.blocks[b];
         if range.end <= range.start {
             continue;
@@ -415,21 +407,21 @@ fn forward<A: Allocator + Copy>(
     let (postorder, post_rank) = cfg_postorder(flow, alloc);
     let mut worklist = BitWorklist::new_in(blocks, alloc);
     for b in 0..blocks {
-        if flow.blocks[b].end > flow.blocks[b].start && block_out.row_is_nonempty(Block(b as u32)) {
-            let rpo_rank = (blocks - 1) - (post_rank[b] as usize);
+        if flow.blocks[b].end > flow.blocks[b].start && block_out.row_is_nonempty(Block(crate::low32(b))) {
+            let rpo_rank = (blocks - 1) - crate::wide(post_rank[b]);
             worklist.push(rpo_rank);
         }
     }
 
-    let pop_limit = limit.saturating_mul(blocks as u64).saturating_add(blocks as u64 + 1);
+    let pop_limit = limit.saturating_mul(crate::count64(blocks)).saturating_add(crate::count64(blocks) + 1);
     let mut pops = 0u64;
     while let Some(rpo_rank) = worklist.pop_min() {
         if pops >= pop_limit {
             return Err(Bound::Passes { what, limit });
         }
         pops += 1;
-        let b = postorder[(blocks - 1) - rpo_rank] as usize;
-        let blk = Block(b as u32);
+        let b = crate::wide(postorder[(blocks - 1) - rpo_rank]);
+        let blk = Block(crate::low32(b));
         let range = flow.blocks[b];
         if range.end <= range.start {
             continue;
@@ -440,7 +432,7 @@ fn forward<A: Allocator + Copy>(
                 && flow.blocks[to.index()].end > flow.blocks[to.index()].start
                 && block_out.union_and_from(to, &rows, to, &block_keep, to)
             {
-                let to_rpo = (blocks - 1) - (post_rank[to.index()] as usize);
+                let to_rpo = (blocks - 1) - crate::wide(post_rank[to.index()]);
                 worklist.push(to_rpo);
             }
         });
@@ -532,12 +524,11 @@ fn live_by_use<A: Allocator + Copy>(
     let last_mask = if cols % 64 == 0 { u64::MAX } else { (1u64 << (cols % 64)) - 1 };
     let mut block_live_out = BlockBits::new_in(flow, cols, alloc);
     let mut block_keep = BlockBits::new_ones_in(flow, cols, alloc);
-    let mut gen_row = zeroed(words, alloc);
-    let mut keep = zeroed(words, alloc);
+    let mut gen_row = ScratchVec::from_elem_in(0u64, words, alloc);
+    let mut keep = ScratchVec::from_elem_in(0u64, words, alloc);
 
     // Build reverse CFG CSR once in `O(B + E)` so backward worklist propagation never scans all blocks.
-    let mut pred_off = Vec::with_capacity_in(blocks + 1, alloc);
-    pred_off.resize(blocks + 1, 0usize);
+    let mut pred_off = ScratchVec::from_elem_in(0usize, blocks + 1, alloc);
     for b in 0..blocks {
         let range = flow.blocks[b];
         if range.end <= range.start {
@@ -550,16 +541,15 @@ fn live_by_use<A: Allocator + Copy>(
     }
     let mut total_preds = 0usize;
     for c in pred_off[..blocks].iter_mut() {
-        let max_edges = (isize::MAX as usize) / core::mem::size_of::<u32>();
+        let max_edges = (usize::MAX / 2) / core::mem::size_of::<u32>();
         total_preds = total_preds.checked_add(*c).filter(|&n| n <= max_edges).ok_or(Bound::Passes {
             what: "suspend predecessor edges",
-            limit: max_edges as u64,
+            limit: crate::count64(max_edges),
         })?;
         *c = total_preds;
     }
     pred_off[blocks] = total_preds;
-    let mut pred_entries = Vec::with_capacity_in(total_preds, alloc);
-    pred_entries.resize(total_preds, 0u32);
+    let mut pred_entries = ScratchVec::from_elem_in(0u32, total_preds, alloc);
     for b in 0..blocks {
         let range = flow.blocks[b];
         if range.end <= range.start {
@@ -568,12 +558,12 @@ fn live_by_use<A: Allocator + Copy>(
         flow.for_each_succ(Stmt(range.end - 1), |t| {
             let ti = flow.stmt_block[t.index()].index();
             pred_off[ti] -= 1;
-            pred_entries[pred_off[ti]] = b as u32;
+            pred_entries[pred_off[ti]] = crate::low32(b);
         });
     }
 
     for b in 0..blocks {
-        let blk = Block(b as u32);
+        let blk = Block(crate::low32(b));
         let range = flow.blocks[b];
         if range.end <= range.start {
             continue;
@@ -595,7 +585,7 @@ fn live_by_use<A: Allocator + Copy>(
     let (postorder, post_rank) = cfg_postorder(flow, alloc);
     let mut worklist = BitWorklist::new_in(blocks, alloc);
     for b in 0..blocks {
-        let blk = Block(b as u32);
+        let blk = Block(crate::low32(b));
         if !rows.row_is_nonempty(blk) {
             continue;
         }
@@ -604,27 +594,27 @@ fn live_by_use<A: Allocator + Copy>(
         for &pred in &pred_entries[p_lo..p_hi] {
             let pb = Block(pred);
             if block_live_out.union_from_other(pb, &rows, blk) {
-                worklist.push(post_rank[pb.index()] as usize);
+                worklist.push(crate::wide(post_rank[pb.index()]));
             }
         }
     }
 
-    let pop_limit = limit.saturating_mul(blocks as u64).saturating_add(blocks as u64 + 1);
+    let pop_limit = limit.saturating_mul(crate::count64(blocks)).saturating_add(crate::count64(blocks) + 1);
     let mut pops = 0u64;
     while let Some(rank) = worklist.pop_min() {
         if pops >= pop_limit {
             return Err(Bound::Passes { what: "live-by-use passes", limit });
         }
         pops += 1;
-        let b = postorder[rank] as usize;
-        let blk = Block(b as u32);
+        let b = crate::wide(postorder[rank]);
+        let blk = Block(crate::low32(b));
         if rows.union_and_from(blk, &block_live_out, blk, &block_keep, blk) {
             let p_lo = pred_off[b];
             let p_hi = pred_off[b + 1];
             for &pred in &pred_entries[p_lo..p_hi] {
                 let pb = Block(pred);
                 if block_live_out.union_from_other(pb, &rows, blk) {
-                    worklist.push(post_rank[pb.index()] as usize);
+                    worklist.push(crate::wide(post_rank[pb.index()]));
                 }
             }
         }

@@ -29,15 +29,16 @@
 //! `blaze_impls::lang_item`) are blaze-impls'.
 
 use core::fmt;
+#[cfg(test)]
 use core::mem::offset_of;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Int};
 
 use crate::scratch::ScratchVec;
 
-use crate::column::{RecordBytes, field_at};
+use crate::column::{RecordBytes, field_at, wide};
 use crate::kind::Edition;
 
 /// The most crates a graph holds: each bit matrix is `n * n` bits, 8 MiB at this bound.
@@ -51,9 +52,9 @@ const MAX_EDGES: usize = 1 << 20;
 
 // The builder checks these limits before packing crate ranks, edge runs and
 // name offsets. The reader's decreasing stack stores crate ranks in u16.
-const _: () = assert!(MAX_CRATES <= u16::MAX as usize);
+const _: () = assert!(MAX_CRATES <= blaze_own::blaze_int::Cast::<u16, usize>::widen(u16::MAX));
 const _: () = assert!(words_for(MAX_CRATES) <= 128);
-const _: () = assert!(MAX_EDGES <= u32::MAX as usize / MAX_EXTERN_NAME);
+const _: () = assert!(MAX_EDGES <= wide(u32::MAX) / MAX_EXTERN_NAME);
 
 /// An edition's year, as a crate row holds it.
 const fn year_of(edition: Edition) -> u16 {
@@ -88,14 +89,17 @@ impl CrateIndex {
     }
 
     const fn at(self) -> usize {
-        self.0 as usize
+        wide(self.0)
     }
 
     /// The index at bit `at` of a row of this graph's ([`CrateGraphView::closure_row`],
     /// [`CrateGraphView::dependents_row`]): what a walk over a row gives.
     /// Positions beyond u32 stay out of range instead of aliasing a valid bit.
     pub const fn of_bit(at: usize) -> CrateIndex {
-        CrateIndex(if at > u32::MAX as usize { u32::MAX } else { at as u32 })
+        CrateIndex(match blaze_own::blaze_int::len32(at) {
+            Ok(index) => index,
+            Err(_) => u32::MAX,
+        })
     }
 }
 
@@ -312,7 +316,7 @@ pub const GRAPH_SCHEMA: SchemaHash =
 
 /// Words in a row of `bits` bits.
 pub(crate) const fn words_for(bits: usize) -> usize {
-    bits / 64 + (bits % 64 != 0) as usize
+    bits / 64 + if bits % 64 == 0 { 0 } else { 1 }
 }
 
 /// The slice a field `offset` bytes into a record at `record_at` holds of `len` values at
@@ -347,16 +351,16 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     }
     // The crates by key: input places sorted by key, which sorts them by prefix as well.
     let mut by_key: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(n, alloc);
-    by_key.extend_from_iter((0..n).map(|p| p as u32));
-    by_key.sort_unstable_by_key(|&p| crates[p as usize].key);
+    by_key.extend_from_iter(0..n.truncate_to::<u32>());
+    by_key.sort_unstable_by_key(|&p| crates[wide(p)].key);
     for &p in by_key.iter() {
-        let krate = crates[p as usize].key;
+        let krate = crates[wide(p)].key;
         if krate.prefix() == [0; 8] {
             return Err(GraphError::ReservedPrefix { krate });
         }
     }
     for pair in by_key.windows(2) {
-        let (first, second) = (crates[pair[0] as usize].key, crates[pair[1] as usize].key);
+        let (first, second) = (crates[wide(pair[0])].key, crates[wide(pair[1])].key);
         if first == second {
             return Err(GraphError::DuplicateCrate { krate: first });
         }
@@ -366,13 +370,13 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     }
     let mut rank = ScratchVec::from_elem_in(0u32, n, alloc);
     for (r, &p) in by_key.iter().enumerate() {
-        rank[p as usize] = r as u32;
+        rank[wide(p)] = r.truncate_to::<u32>();
     }
     let place_of = |key: CrateItemKey| {
         by_key
-            .binary_search_by_key(&key, |&p| crates[p as usize].key)
+            .binary_search_by_key(&key, |&p| crates[wide(p)].key)
             .ok()
-            .map(|r| by_key[r] as usize)
+            .map(|r| wide(by_key[r]))
     };
     // Each edge's target, by input place, in each crate's run of `starts`.
     let mut starts = ScratchVec::from_elem_in(0usize, n + 1, alloc);
@@ -389,14 +393,14 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
             if dep.name.is_empty() || dep.name.len() > MAX_EXTERN_NAME {
                 return Err(GraphError::ExternName { krate: krate.key, on: dep.on, len: dep.name.len() });
             }
-            targets.push(q as u32);
+            targets.push(q.truncate_to::<u32>());
         }
     }
     starts[n] = targets.len();
     // Who depends on each crate, by input place: the reverse edges, as runs.
     let mut rev_starts = ScratchVec::from_elem_in(0usize, n + 1, alloc);
     for &q in targets.iter() {
-        rev_starts[q as usize + 1] += 1;
+        rev_starts[wide(q) + 1] += 1;
     }
     for q in 0..n {
         rev_starts[q + 1] += rev_starts[q];
@@ -405,8 +409,8 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     let mut rev = ScratchVec::from_elem_in(0u32, targets.len(), alloc);
     for p in 0..n {
         for &q in &targets[starts[p]..starts[p + 1]] {
-            rev[rev_fill[q as usize]] = p as u32;
-            rev_fill[q as usize] += 1;
+            rev[rev_fill[wide(q)]] = p.truncate_to::<u32>();
+            rev_fill[wide(q)] += 1;
         }
     }
     // Kahn's order, the ready crate of least key first: a bit per rank.
@@ -417,7 +421,7 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     for p in 0..n {
         remaining[p] = starts[p + 1] - starts[p];
         if remaining[p] == 0 {
-            let r = rank[p] as usize;
+            let r = wide(rank[p]);
             ready[r / 64] |= 1 << (r % 64);
             ready_words |= 1u128 << (r / 64);
         }
@@ -427,24 +431,24 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     let mut order: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(n, alloc);
     for i in 0..n {
         if ready_words == 0 {
-            let left = by_key.iter().find(|&&p| index[p as usize] == UNPLACED);
-            let krate = crates[left.map_or(0, |&p| p as usize)].key;
+            let left = by_key.iter().find(|&&p| index[wide(p)] == UNPLACED);
+            let krate = crates[left.map_or(0, |&p| wide(p))].key;
             return Err(GraphError::Cycle { krate });
         }
-        let word = ready_words.trailing_zeros() as usize;
-        let r = word * 64 + ready[word].trailing_zeros() as usize;
+        let word = wide(ready_words.trailing_zeros());
+        let r = word * 64 + wide(ready[word].trailing_zeros());
         ready[word] &= ready[word] - 1;
         if ready[word] == 0 {
             ready_words &= ready_words - 1;
         }
-        let p = by_key[r] as usize;
-        index[p] = i as u32;
-        order.push(p as u32);
+        let p = wide(by_key[r]);
+        index[p] = i.truncate_to::<u32>();
+        order.push(p.truncate_to::<u32>());
         for &d in &rev[rev_starts[p]..rev_starts[p + 1]] {
-            let d = d as usize;
+            let d = wide(d);
             remaining[d] -= 1;
             if remaining[d] == 0 {
-                let r = rank[d] as usize;
+                let r = wide(rank[d]);
                 ready[r / 64] |= 1 << (r % 64);
                 ready_words |= 1u128 << (r / 64);
             }
@@ -456,10 +460,10 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     let mut names: ScratchVec<'a, u8> = ScratchVec::new_in(alloc);
     let mut slots: ScratchVec<'a, usize> = ScratchVec::new_in(alloc);
     for &p in order.iter() {
-        let krate = &crates[p as usize];
+        let krate = &crates[wide(p)];
         slots.clear();
         slots.extend_from_iter(0..krate.deps.len());
-        let target_index = |slot: usize| index[targets[starts[p as usize] + slot] as usize];
+        let target_index = |slot: usize| index[wide(targets[starts[wide(p)] + slot])];
         slots.sort_unstable_by(|&a, &b| {
             (krate.deps[a].name.as_bytes(), target_index(a))
                 .cmp(&(krate.deps[b].name.as_bytes(), target_index(b)))
@@ -475,16 +479,16 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
         }
         crate_rows.push(CrateRow {
             key: krate.key.0,
-            edges_at: edge_rows.len() as u32,
-            edges_len: slots.len() as u32,
+            edges_at: edge_rows.len().truncate_to::<u32>(),
+            edges_len: slots.len().truncate_to::<u32>(),
             edition: year_of(krate.edition),
             flags: krate.flags.bits(),
         });
         for &slot in slots.iter() {
             let dep = &krate.deps[slot];
             edge_rows.push(EdgeRow {
-                name_at: names.len() as u32,
-                name_len: dep.name.len() as u32,
+                name_at: names.len().truncate_to::<u32>(),
+                name_len: dep.name.len().truncate_to::<u32>(),
                 dep: target_index(slot),
                 flags: u32::from(dep.flags.bits()),
             });
@@ -497,7 +501,7 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     for i in 0..n {
         let (done, rest) = closure.split_at_mut(i * words);
         let row = &mut rest[..words];
-        let edges = &edge_rows[crate_rows[i].edges_at as usize..][..crate_rows[i].edges_len as usize];
+        let edges = &edge_rows[wide(crate_rows[i].edges_at)..][..wide(crate_rows[i].edges_len)];
         fill_closure(row, i, &crate_rows, edges, done);
     }
     let mut dependents = ScratchVec::from_elem_in(0u64, n * words, alloc);
@@ -508,8 +512,8 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     }
     let mut prefix_rows: ScratchVec<'a, PrefixRow> = ScratchVec::with_capacity_in(n, alloc);
     prefix_rows.extend_from_iter(by_key.iter().map(|&p| PrefixRow {
-        prefix: crates[p as usize].key.prefix(),
-        index: index[p as usize],
+        prefix: crates[wide(p)].key.prefix(),
+        index: index[wide(p)],
     }));
 
     let mut out = Writer::new(WriterOpts { schema: GRAPH_SCHEMA, alloc: alloc, capacity: None });
@@ -521,13 +525,13 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     let dependents_at = out.push_slice(&dependents);
     let at = out.next::<GraphRoot>();
     let root = GraphRoot {
-        crates: slice_field(at, offset_of!(GraphRoot, crates), crates_at, crate_rows.len()),
-        edges: slice_field(at, offset_of!(GraphRoot, edges), edges_at, edge_rows.len()),
-        names: slice_field(at, offset_of!(GraphRoot, names), names_at, names.len()),
-        prefixes: slice_field(at, offset_of!(GraphRoot, prefixes), prefixes_at, prefix_rows.len()),
-        closure: slice_field(at, offset_of!(GraphRoot, closure), closure_at, closure.len()),
-        dependents: slice_field(at, offset_of!(GraphRoot, dependents), dependents_at, dependents.len()),
-        words: words as u32,
+        crates: slice_field(at, record_offset!(GraphRoot, crates), crates_at, crate_rows.len()),
+        edges: slice_field(at, record_offset!(GraphRoot, edges), edges_at, edge_rows.len()),
+        names: slice_field(at, record_offset!(GraphRoot, names), names_at, names.len()),
+        prefixes: slice_field(at, record_offset!(GraphRoot, prefixes), prefixes_at, prefix_rows.len()),
+        closure: slice_field(at, record_offset!(GraphRoot, closure), closure_at, closure.len()),
+        dependents: slice_field(at, record_offset!(GraphRoot, dependents), dependents_at, dependents.len()),
+        words: words.truncate_to::<u32>(),
     };
     let written = out.push(&root);
     debug_assert_eq!(written, at);
@@ -540,7 +544,7 @@ fn fill_closure(row: &mut [u64], i: usize, crates: &[CrateRow], edges: &[EdgeRow
     let words = row.len();
     row[i / 64] |= 1 << (i % 64);
     for edge in edges {
-        let t = edge.dep as usize;
+        let t = wide(edge.dep);
         if !CrateFlags(crates[t].flags).contains(CrateFlags::PROC_MACRO) {
             for (it, from) in row.iter_mut().zip(&done[t * words..][..words]) {
                 *it |= *from;
@@ -575,7 +579,7 @@ impl Iterator for Members<'_> {
             if self.bits != 0 {
                 let bit = self.bits.trailing_zeros();
                 self.bits &= self.bits - 1;
-                return Some(CrateIndex(((self.at - 1) * 64) as u32 + bit));
+                return Some(CrateIndex(((self.at - 1) * 64).truncate_to::<u32>() + bit));
             }
             self.bits = *self.words.get(self.at)?;
             self.at += 1;
@@ -611,7 +615,7 @@ impl<'a> CrateGraphView<'a> {
             prefixes: layout.pushed(&root.prefixes)?,
             closure: layout.pushed(&root.closure)?,
             dependents: layout.pushed(&root.dependents)?,
-            words: root.words as usize,
+            words: wide(root.words),
         };
         layout.finish::<GraphRoot>()?;
         let n = view.crates.len();
@@ -642,34 +646,34 @@ impl<'a> CrateGraphView<'a> {
             if CrateFlags::from_bits(krate.flags).is_none() {
                 return Err(bad("a crate with flags blaze does not know"));
             }
-            if krate.edges_at as usize != next_edge {
+            if wide(krate.edges_at) != next_edge {
                 return Err(bad("crate runs do not partition the edges"));
             }
-            let end = next_edge.checked_add(krate.edges_len as usize).ok_or(bad("edge run overflow"))?;
+            let end = next_edge.checked_add(wide(krate.edges_len)).ok_or(bad("edge run overflow"))?;
             let edges = view.edges.get(next_edge..end).ok_or(bad("edge run past the table"))?;
             next_edge = end;
             let mut previous: Option<&[u8]> = None;
             let mut ready_at = 0usize;
             for edge in edges {
-                if edge.dep as usize >= i {
+                if wide(edge.dep) >= i {
                     return Err(bad("an edge to a crate not before its dependent"));
                 }
-                ready_at = ready_at.max(edge.dep as usize + 1);
+                ready_at = ready_at.max(wide(edge.dep) + 1);
                 if edge.flags & !u32::from(EdgeFlags::ALL) != 0 {
                     return Err(bad("an edge with flags blaze does not know"));
                 }
-                if edge.name_at as usize != next_name
-                    || !(1..=MAX_EXTERN_NAME).contains(&(edge.name_len as usize))
+                if wide(edge.name_at) != next_name
+                    || !(1..=MAX_EXTERN_NAME).contains(&wide(edge.name_len))
                 {
                     return Err(bad("invalid extern name run"));
                 }
-                let end = next_name.checked_add(edge.name_len as usize).ok_or(bad("extern name overflow"))?;
+                let end = next_name.checked_add(wide(edge.name_len)).ok_or(bad("extern name overflow"))?;
                 let name = view.names.get(next_name..end).ok_or(bad("extern name past the table"))?;
                 next_name = end;
                 if core::str::from_utf8(name).is_err() {
                     return Err(bad("an extern name that is not UTF-8"));
                 }
-                if previous.is_some_and(|last| last >= name) {
+                if previous.map_or(false, |last| last >= name) {
                     return Err(bad("extern names not sorted strictly"));
                 }
                 previous = Some(name);
@@ -680,7 +684,7 @@ impl<'a> CrateGraphView<'a> {
             if depth != 0 && usize::from(larger[depth - 1]) >= ready_at {
                 return Err(bad("a ready crate skipped in key order"));
             }
-            larger[depth] = i as u16;
+            larger[depth] = i.truncate_to::<u16>();
             depth += 1;
 
             let index = CrateIndex::of_bit(i);
@@ -702,7 +706,7 @@ impl<'a> CrateGraphView<'a> {
         if next_edge != view.edges.len() || next_name != view.names.len() {
             return Err(bad("unclaimed edges or extern name bytes"));
         }
-        if loaded != view.dependents.iter().map(|word| word.count_ones() as usize).sum::<usize>() {
+        if loaded != view.dependents.iter().map(|word| wide(word.count_ones())).sum::<usize>() {
             return Err(bad("an extra dependent in the transpose"));
         }
         for pair in view.prefixes.windows(2) {
@@ -714,7 +718,7 @@ impl<'a> CrateGraphView<'a> {
             if row.prefix == [0; 8] {
                 return Err(bad("a reserved crate prefix"));
             }
-            match view.crates.get(row.index as usize) {
+            match view.crates.get(wide(row.index)) {
                 Some(krate) if CrateItemKey(krate.key).prefix() == row.prefix => {}
                 Some(_) | None => return Err(bad("a prefix row naming a crate of another prefix")),
             }
@@ -733,7 +737,7 @@ impl<'a> CrateGraphView<'a> {
 
     /// Every crate, in index order: each after the crates it depends on.
     pub fn crates(&self) -> impl Iterator<Item = CrateIndex> + 'static {
-        (0..self.crates.len() as u32).map(CrateIndex)
+        (0..self.crates.len().truncate_to::<u32>()).map(CrateIndex)
     }
 
     pub fn key(&self, of: CrateIndex) -> CrateItemKey {
@@ -755,13 +759,13 @@ impl<'a> CrateGraphView<'a> {
     pub fn deps(&self, of: CrateIndex) -> impl Iterator<Item = DepEdge<'a>> + 'a {
         let krate = self.crates[of.at()];
         let (names, edges): (&'a [u8], &'a [EdgeRow]) = (self.names, self.edges);
-        edges[krate.edges_at as usize..][..krate.edges_len as usize].iter().map(move |edge| {
-            let bytes = &names[edge.name_at as usize..][..edge.name_len as usize];
+        edges[wide(krate.edges_at)..][..wide(krate.edges_len)].iter().map(move |edge| {
+            let bytes = &names[wide(edge.name_at)..][..wide(edge.name_len)];
             let name = match core::str::from_utf8(bytes) {
                 Ok(name) => name,
                 Err(_) => unreachable!("a name checked when the graph was read"),
             };
-            DepEdge { on: CrateIndex(edge.dep), name, flags: EdgeFlags(edge.flags as u16) }
+            DepEdge { on: CrateIndex(edge.dep), name, flags: EdgeFlags(edge.flags.truncate_to::<u16>()) }
         })
     }
 

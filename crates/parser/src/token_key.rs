@@ -61,11 +61,11 @@ impl fmt::Display for TokenKeyError {
 pub fn token_digest(text: &str, edition: Edition) -> Result<ContentId, TokenKeyError> {
     fits(text)?;
     let mut h = Hasher::of(&TOKENS);
-    h.update(&[edition as u8]);
+    h.update(&[crate::input::edition_byte(edition)]);
     let malformed = key_tokens(text, edition, |token| {
         let mut head = [0u8; 7];
         head[0] = 1;
-        head[1..3].copy_from_slice(&(token.kind as u16).to_le_bytes());
+        head[1..3].copy_from_slice(&token.kind.raw().to_le_bytes());
         head[3..7].copy_from_slice(&narrow(token.lexeme.len()).to_le_bytes());
         h.update(&head).update(token.lexeme.as_bytes()).update(&[u8::from(token.joined)]);
     });
@@ -98,7 +98,7 @@ pub fn line_map_digest(text: &str, edition: Edition) -> Result<ContentId, TokenK
 pub fn adjacency_digest(text: &str, edition: Edition) -> Result<ContentId, TokenKeyError> {
     fits(text)?;
     let mut h = Hasher::of(&ADJACENCY);
-    h.update(&[edition as u8]);
+    h.update(&[crate::input::edition_byte(edition)]);
     let (mut byte, mut bits, mut count) = (0u8, 0u32, 0u32);
     // A token's bit is put once the next token is seen, so the last token's is 0.
     let mut pending: Option<bool> = None;
@@ -132,7 +132,7 @@ fn line_map(text: &str, edition: Edition) -> Result<ContentId, TokenKeyError> {
     fits(text)?;
     let lexed = LexedStr::new(edition, text);
     let mut h = Hasher::of(&LINES);
-    h.update(&[edition as u8]);
+    h.update(&[crate::input::edition_byte(edition)]);
     let (mut at, mut line, mut column) = (0usize, 0u32, 0u32);
     let mut first_line = None;
     for (kind, len) in lexed.kinds_and_lens() {
@@ -273,21 +273,21 @@ impl TokenPlace {
         let bounds = |&(start, len): &(u32, u32)| {
             let at = start.checked_sub(tokens.item)?;
             let end = at.checked_add(len)?;
-            (wide(end) <= text.len()).then_some((at, end))
+            (crate::wide(end) <= text.len()).then_some((at, end))
         };
         let lookup = |index: u32| {
-            let Some((at, end)) = tokens.keys.get(wide(index)).and_then(bounds) else {
+            let Some((at, end)) = tokens.keys.get(crate::wide(index)).and_then(bounds) else {
                 // Only a failed lookup needs the count. Successful lookups stay O(1).
                 let count = tokens.keys.partition_point(|key| bounds(key).is_some());
                 return Err(PlaceError::PastEnd { last, tokens: narrow(count) });
             };
             let len = end - at;
             for (byte, offset) in [(at, 0), (end, len)] {
-                if !text.is_char_boundary(wide(byte)) {
+                if !text.is_char_boundary(crate::wide(byte)) {
                     return Err(PlaceError::NotCharBoundary { token: index, at: offset });
                 }
             }
-            Ok((wide(at), wide(len)))
+            Ok((crate::wide(at), crate::wide(len)))
         };
         let end = lookup(last)?;
         let start = if first == last { end.0 } else { lookup(first)?.0 };
@@ -310,7 +310,7 @@ impl TokenPlace {
                 if hi < lo || hi > lexeme {
                     return Err(PlaceError::InsidePastLexeme { token: last, inside: (lo, hi), lexeme });
                 }
-                let (lo_at, hi_at) = (start + wide(lo), start + wide(hi));
+                let (lo_at, hi_at) = (start + crate::wide(lo), start + crate::wide(hi));
                 for (offset, byte) in [(lo, lo_at), (hi, hi_at)] {
                     if !text.is_char_boundary(byte) {
                         return Err(PlaceError::NotCharBoundary { token: last, at: offset });
@@ -493,8 +493,8 @@ fn key_tokens<'t>(text: &'t str, edition: Edition, mut each: impl FnMut(KeyToken
             continue;
         }
         let next = raw.peek().copied();
-        let joined = next.is_some_and(|(next, _)| joined(kind, next));
-        let separated = next.is_some_and(|(next, len)| !counts(next, &text[at..at + len]));
+        let joined = next.map_or(false, |(next, _)| joined(kind, next));
+        let separated = next.map_or(false, |(next, len)| !counts(next, &text[at..at + len]));
         each(KeyToken { index, start, lexeme, kind, joined, separated });
         index += 1;
     }
@@ -561,10 +561,6 @@ fn fits(text: &str) -> Result<(), TokenKeyError> {
 /// A count or offset within a text [`fits`] checked.
 fn narrow(n: usize) -> u32 {
     u32::try_from(n).expect("a count within a text of at most u32::MAX bytes (checked by `fits`)")
-}
-
-fn wide(n: u32) -> usize {
-    n as usize
 }
 
 #[cfg(test)]

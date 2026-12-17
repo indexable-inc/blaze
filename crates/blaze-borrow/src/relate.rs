@@ -30,8 +30,7 @@ use core::alloc::Allocator;
 use core::cell::Cell;
 use core::hash::{Hash, Hasher};
 
-use blaze_flow::flow::Origin;
-use blaze_own::Vec;
+use blaze_flow::{ScratchVec, flow::Origin};
 use blaze_typeck::region_facts::Outlives;
 use blaze_typeck::regions::Region;
 use blaze_typeck::{IntTy, ItemKey, PNode, PTy, UintTy};
@@ -271,7 +270,7 @@ struct Walk<'w, 'c, A: Allocator + Copy> {
     /// Active and already-proven `(imp, env)` pairs whose impl parameters are all bound,
     /// preventing coinductive self-referential `impl_where` cycles and redundant re-proofs
     /// across giant trait stacks.
-    impl_seen: &'w mut Vec<(ItemKey, EnvId), A>,
+    impl_seen: &'w mut ScratchVec<(ItemKey, EnvId), A>,
     walk_stack: [Option<WalkFrame<'c>>; WALK_STACK_CAP],
     walk_sp: usize,
     comp_stack: [Option<CompFrame<'c>>; COMP_STACK_CAP],
@@ -3419,7 +3418,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
 
     /// Count occurrences, including the projection term itself. A partial walk
     /// cannot establish that the term is the only use of an impl parameter.
-    fn index_param_uses(&self, root: PTy, uses: &mut Vec<u32, A>) -> Result<(), Refused> {
+    fn index_param_uses(&self, root: PTy, uses: &mut ScratchVec<u32, A>) -> Result<(), Refused> {
         self.any_node(self.sig_types, root, |node| {
             if let PNode::Param(p) = node {
                 uses.push(p);
@@ -3524,7 +3523,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         return Err(err);
                     }
                     if param_uses.is_none() {
-                        let mut uses = Vec::new_in(self.envs.alloc());
+                        let mut uses = ScratchVec::new_in(self.envs.alloc());
                         for other in w.views {
                             self.index_param_uses(other.col.ty(), &mut uses)?;
                         }
@@ -4577,7 +4576,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             if fresh(long) {
                 for &(upper, target) in e_arg {
                     if target == long && upper != long {
-                        if witness.is_some_and(|prev| prev != upper) {
+                        if witness.map_or(false, |prev| prev != upper) {
                             witness = None;
                             break;
                         }
@@ -4590,7 +4589,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 // and call == short (emitted), output: input suffices.
                 for &(upper, call) in a_goal {
                     if e_arg.contains(&(call, short)) && e_arg.contains(&(short, call)) {
-                        if witness.is_some_and(|prev| prev != upper) {
+                        if witness.map_or(false, |prev| prev != upper) {
                             witness = None;
                             break;
                         }
@@ -5018,7 +5017,12 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
                 PNode::Float(f) => {
                     mix(&mut h, 9);
-                    mix(&mut h, f as u64);
+                    mix(&mut h, match f {
+                        blaze_typeck::FloatTy::F16 => 0,
+                        blaze_typeck::FloatTy::F32 => 1,
+                        blaze_typeck::FloatTy::F64 => 2,
+                        blaze_typeck::FloatTy::F128 => 3,
+                    });
                 }
                 PNode::Param(p) => {
                     mix(&mut h, 10);
@@ -5034,12 +5038,12 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
                 PNode::Ref(m, _) => {
                     mix(&mut h, 13);
-                    mix(&mut h, m as u64);
+                    mix(&mut h, u64::from(m == blaze_typeck::Mutbl::Mut));
                 }
                 PNode::OutRef(_) => mix(&mut h, 14),
                 PNode::Ptr(m, _) => {
                     mix(&mut h, 15);
-                    mix(&mut h, m as u64);
+                    mix(&mut h, u64::from(m == blaze_typeck::Mutbl::Mut));
                 }
                 PNode::Slice(_) => mix(&mut h, 16),
                 PNode::Array(..) => mix(&mut h, 17),
@@ -6086,7 +6090,7 @@ fn is_const(n: PNode) -> bool {
 fn walker<'w, 'c, 'k: 'c, A: Allocator + Copy>(
     cx: &'w mut Cx<'k, '_>,
     envs: &'w mut Envs<'c, A>,
-    impl_seen: &'w mut Vec<(ItemKey, EnvId), A>,
+    impl_seen: &'w mut ScratchVec<(ItemKey, EnvId), A>,
     item: ItemKey,
 ) -> Walk<'w, 'c, A> {
     Walk {
@@ -6131,7 +6135,7 @@ pub(crate) fn prove_operator_impl<'c, 'k: 'c, A: Allocator + Copy>(
     alloc: A,
 ) -> Result<(), Refused> {
     let mut envs = Envs::new_in(alloc);
-    let mut seen = Vec::new_in(alloc);
+    let mut seen = ScratchVec::new_in(alloc);
     let mut w = walker(cx, &mut envs, &mut seen, head.imp);
     let ty = head.trait_ref.ty;
     let env = w.envs.impl_env(head.lifetimes, head.types).ok_or(w.malformed(ty, Bad::StepBound))?;
@@ -6171,7 +6175,7 @@ pub(crate) fn run_call<'c, 'k: 'c, A: Allocator + Copy>(
     dest: Arg,
     clauses: &[Clause<'c>],
     envs: &mut Envs<'c, A>,
-    impl_seen: &mut Vec<(ItemKey, EnvId), A>,
+    impl_seen: &mut ScratchVec<(ItemKey, EnvId), A>,
 ) -> Result<(), Refused> {
     impl_seen.clear();
     let mut w = walker(cx, envs, impl_seen, item);
@@ -6200,7 +6204,7 @@ pub fn relate_sides<'c, 'k: 'c, A: Allocator + Copy>(
     b: Side<'c>,
     v: Variance,
 ) -> Result<(), Refused> {
-    let mut impl_seen = Vec::new_in(envs.alloc());
+    let mut impl_seen = ScratchVec::new_in(envs.alloc());
     walker(cx, envs, &mut impl_seen, item).walk(a, b, v, 0)
 }
 
@@ -6215,7 +6219,7 @@ pub fn relate<A: Allocator + Copy>(cx: &mut Cx<'_, '_>, a: Arg, b: Arg, v: Varia
 /// promised the callee.
 pub fn well_formed<'c, 'k: 'c, A: Allocator + Copy>(cx: &mut Cx<'k, '_>, inst: &mut Inst<'c, A>) -> Result<(), Refused> {
     let item = inst.item;
-    let mut impl_seen = Vec::new_in(inst.envs.alloc());
+    let mut impl_seen = ScratchVec::new_in(inst.envs.alloc());
     let mut w = walker(cx, &mut inst.envs, &mut impl_seen, item);
     for &input in inst.inputs.iter() {
         w.wf(input, 0)?;
@@ -6226,7 +6230,7 @@ pub fn well_formed<'c, 'k: 'c, A: Allocator + Copy>(cx: &mut Cx<'k, '_>, inst: &
 /// The instantiated clauses of `inst` turned into outlives constraints.
 pub fn clauses<'c, 'k: 'c, A: Allocator + Copy>(cx: &mut Cx<'k, '_>, inst: &mut Inst<'c, A>) -> Result<(), Refused> {
     let item = inst.item;
-    let mut impl_seen = Vec::new_in(inst.envs.alloc());
+    let mut impl_seen = ScratchVec::new_in(inst.envs.alloc());
     let mut w = walker(cx, &mut inst.envs, &mut impl_seen, item);
     w.clauses(inst.clauses.as_slice())
 }

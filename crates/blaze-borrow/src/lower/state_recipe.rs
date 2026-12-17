@@ -36,6 +36,7 @@
 //! rustc's layout.rs `compute_storage_conflicts` does, owed with a size comparison on tempo's
 //! largest futures.
 
+use blaze_flow::ScratchVec;
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
@@ -83,13 +84,13 @@ pub fn state_recipe<A: Allocator + Copy, B: Allocator + Clone>(body: &BodyView<'
     let plan = blaze_flow::saved_plan(flow, *flow.stmts.allocator()).map_err(|_| Refusal { form: Form::Bound, range })?;
     let mut out = Vec::with_capacity_in(plan.locals.len(), alloc);
     for &Local(l) in plan.locals.iter() {
-        let ty = *lowered.local_ty.get(l as usize).ok_or(Refusal { form: Form::Malformed, range })?;
-        let wrap = lowered.local_wrap.get(l as usize).copied().ok_or(Refusal { form: Form::Malformed, range })?;
-        let identity = lowered.identity.get(l as usize).copied().ok_or(Refusal { form: Form::Malformed, range })?;
+        let ty = *lowered.local_ty.get(crate::index32(l)).ok_or(Refusal { form: Form::Malformed, range })?;
+        let wrap = lowered.local_wrap.get(crate::index32(l)).copied().ok_or(Refusal { form: Form::Malformed, range })?;
+        let identity = lowered.identity.get(crate::index32(l)).copied().ok_or(Refusal { form: Form::Malformed, range })?;
         out.push(SavedLocal { ty, wrap, identity });
     }
     // One saved local per key (identity.rs): sorted keys, a neighbour equal is the second.
-    let mut keys: Vec<Identity, B> = Vec::with_capacity_in(out.len(), out.allocator().clone());
+    let mut keys: ScratchVec<Identity, B> = ScratchVec::with_capacity_in(out.len(), out.allocator().clone());
     keys.extend(out.iter().map(|s| s.identity));
     keys.sort_unstable();
     if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {

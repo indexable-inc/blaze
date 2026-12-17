@@ -1,6 +1,4 @@
-//! Assemble UTF-8 in a preallocated vector, then copy it into shared text.
-
-use std::sync::Arc;
+//! Assemble UTF-8 in a preallocated string, then copy it into shared text.
 
 use syntax_tree::{Text, TextRange};
 
@@ -36,16 +34,11 @@ fn joined_from<'a>(parts: impl Iterator<Item = &'a str> + Clone) -> Text {
         .clone()
         .try_fold(0usize, |len, part| len.checked_add(part.len()))
         .expect("joined text length exceeds usize");
-    let mut bytes = Vec::with_capacity(len);
+    let mut text = String::with_capacity(len);
     for part in parts {
-        bytes.extend_from_slice(part.as_bytes());
+        text.push_str(part);
     }
-    assert_eq!(bytes.len(), len, "joined text length changed between passes");
-    let bytes: Arc<[u8]> = Arc::from(bytes);
-    // SAFETY: whole strings concatenate to UTF-8. The wide cast preserves provenance
-    // and byte length, str and [u8] have identical size and alignment, and from_raw
-    // reclaims the one strong count transferred by into_raw exactly once.
-    let text: Arc<str> = unsafe { Arc::from_raw(Arc::into_raw(bytes) as *const str) };
+    assert_eq!(text.len(), len, "joined text length changed between passes");
     Text::from(text)
 }
 

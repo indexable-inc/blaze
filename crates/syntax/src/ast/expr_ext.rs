@@ -278,9 +278,9 @@ pub(crate) use binary_details;
 macro_rules! pipe_has_placeholder {
     ($bin:expr) => {
         $bin.op_kind() == Some(BinaryOp::Pipe)
-            && $bin.rhs().is_some_and(|rhs| {
+            && $bin.rhs().map_or(false, |rhs| {
                 CallableExpr::can_cast(rhs.syntax().kind())
-                    && support::child::<ast::ArgList>(rhs.syntax()).is_some_and(|list| {
+                    && support::child::<ast::ArgList>(rhs.syntax()).map_or(false, |list| {
                         list.args().any(|arg| matches!(arg, ast::Expr::UnderscoreExpr(_)))
                     })
             })

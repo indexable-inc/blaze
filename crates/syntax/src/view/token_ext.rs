@@ -103,14 +103,14 @@ impl<'t> AnyComment<'t> {
     pub fn text(self) -> &'t str {
         let prefix_len = if self.doc_kind().is_some() { 3 } else { 2 };
         marked_comment_contents(self.text_with_markers(), prefix_len, || {
-            self.syntax.next_token().is_some_and(|it| it.text().starts_with('\n'))
+            self.syntax.next_token().map_or(false, |it| it.text().starts_with('\n'))
         })
     }
 }
 
 impl<'t> ast::Whitespace<'t> {
     pub fn spans_multiple_lines(self) -> bool {
-        self.text().split_once('\n').is_some_and(|(_, rest)| rest.contains('\n'))
+        self.text().split_once('\n').map_or(false, |(_, rest)| rest.contains('\n'))
     }
 }
 
@@ -179,7 +179,7 @@ impl<'t> ast::IntNumber<'t> {
     /// removed, the same value and the same error, without building the string.
     pub fn value(self) -> Result<u128, ParseIntError> {
         let (_, text, _) = self.split_into_parts();
-        digits_value(text, self.radix() as u32)
+        digits_value(text, self.radix().base())
     }
 
     pub fn suffix(self) -> Option<&'t str> {

@@ -25,7 +25,7 @@ use crate::flow::{
 };
 use crate::moves::{OutTargets, for_each_init_effect};
 use crate::semiring::{
-    BitMatrixMut, BitMatrixView, alloc_bit_matrix, apply_closure_to_rows,
+    BitMatrixMut, BitMatrixView, bit_matrix_words, scratch_words, apply_closure_to_rows,
     reflexive_transitive_closure,
 };
 
@@ -112,7 +112,7 @@ impl FlowSafetyWitness {
     pub fn is_place_uninit(&self, stmt: Stmt, place: Place) -> bool {
         let w = self.place_words();
         row_slice(&self.uninit_bits, stmt.index(), w)
-            .is_some_and(|row| bit_get(row, place.index()))
+            .map_or(false, |row| bit_get(row, place.index()))
     }
 
     #[inline]
@@ -137,7 +137,7 @@ impl FlowSafetyWitness {
     pub fn is_loan_live(&self, stmt: Stmt, loan: Loan) -> bool {
         let w = self.loan_words();
         row_slice(&self.live_loans_at_point, stmt.index(), w)
-            .is_some_and(|row| bit_get(row, loan.index()))
+            .map_or(false, |row| bit_get(row, loan.index()))
     }
 
     #[inline]
@@ -157,7 +157,7 @@ impl FlowSafetyWitness {
     pub fn is_linear_live(&self, stmt: Stmt, local: Local) -> bool {
         let w = self.local_words();
         row_slice(&self.linear_live_at_point, stmt.index(), w)
-            .is_some_and(|row| bit_get(row, local.index()))
+            .map_or(false, |row| bit_get(row, local.index()))
     }
 
     #[inline]
@@ -172,14 +172,14 @@ impl FlowSafetyWitness {
     pub fn is_local_live(&self, stmt: Stmt, local: Local) -> bool {
         let w = self.local_words();
         row_slice(&self.live_locals_at_point, stmt.index(), w)
-            .is_some_and(|row| bit_get(row, local.index()))
+            .map_or(false, |row| bit_get(row, local.index()))
     }
 
     #[inline]
     pub fn is_loan_active(&self, stmt: Stmt, loan: Loan) -> bool {
         let w = self.loan_words();
         row_slice(&self.active_loans_at_point, stmt.index(), w)
-            .is_some_and(|row| bit_get(row, loan.index()))
+            .map_or(false, |row| bit_get(row, loan.index()))
     }
 
     #[inline]
@@ -187,7 +187,7 @@ impl FlowSafetyWitness {
         let lw = self.loan_words();
         let row_idx = stmt.index().saturating_mul(self.num_origins).saturating_add(origin.index());
         row_slice(&self.origin_loans_at_point, row_idx, lw)
-            .is_some_and(|row| bit_get(row, loan.index()))
+            .map_or(false, |row| bit_get(row, loan.index()))
     }
 }
 
@@ -279,7 +279,7 @@ impl fmt::Display for FlowCertError {
 
 #[inline]
 fn bit_get(words: &[u64], idx: usize) -> bool {
-    words.get(idx / 64).is_some_and(|w| (w >> (idx % 64)) & 1 == 1)
+    words.get(idx / 64).map_or(false, |w| (w >> (idx % 64)) & 1 == 1)
 }
 
 #[inline]
@@ -410,7 +410,7 @@ fn places_overlap<F: Allocator>(flow: &Flow<F>, a: Place, a_shallow: bool, b: Pl
             (Some(Proj::Fields(mx)), Some(Proj::Field(y)))
             | (Some(Proj::Field(y)), Some(Proj::Fields(mx))) => {
                 !crate::view_borrows::FieldMask::try_bit(y)
-                    .is_some_and(|bit| flow.field_mask(mx).is_disjoint(bit))
+                    .map_or(false, |bit| flow.field_mask(mx).is_disjoint(bit))
             }
             (Some(Proj::Downcast(x)), Some(Proj::Downcast(y))) if x != y => false,
             (Some(x), Some(y)) => !constant_disjoint(x, y),
@@ -533,7 +533,7 @@ fn origin_is_live_fast<F: Allocator>(
                 let off = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
                 bits &= bits - 1;
                 if u32::try_from(base + off)
-                    .is_ok_and(|lu| flow.local_origins.binary_search(&(Local(lu), o)).is_ok())
+                    .map_or(false, |lu| flow.local_origins.binary_search(&(Local(lu), o)).is_ok())
                 {
                     return true;
                 }
@@ -716,7 +716,7 @@ fn post_origin_word<F: Allocator>(
         while scan != 0 {
             let off = usize::try_from(scan.trailing_zeros()).unwrap_or(0);
             scan &= scan - 1;
-            if u32::try_from(base + off).is_ok_and(|lu| stmt_kills_loan(flow, s, Loan(lu))) {
+            if u32::try_from(base + off).map_or(false, |lu| stmt_kills_loan(flow, s, Loan(lu))) {
                 word &= !(1u64 << off);
             }
         }
@@ -1092,7 +1092,7 @@ fn check_edge<F: Allocator, A: Allocator + Copy>(
         let mut word = u_s[wi] & word_mask(wi, w.num_places);
         for_each_init_effect(flow, out_targets, s, |p, initialized| {
             for r in base..end {
-                if u32::try_from(r).is_ok_and(|ru| value_contains(flow, p, Place(ru))) {
+                if u32::try_from(r).map_or(false, |ru| value_contains(flow, p, Place(ru))) {
                     let bit = 1u64 << (r - base);
                     if initialized {
                         word &= !bit;
@@ -1266,7 +1266,7 @@ fn check_edge<F: Allocator, A: Allocator + Copy>(
             while scan != 0 {
                 let off = usize::try_from(scan.trailing_zeros()).unwrap_or(0);
                 scan &= scan - 1;
-                if u32::try_from(base + off).is_ok_and(|lu| stmt_kills_loan(flow, s, Loan(lu))) {
+                if u32::try_from(base + off).map_or(false, |lu| stmt_kills_loan(flow, s, Loan(lu))) {
                     word &= !(1u64 << off);
                 }
             }
@@ -1379,12 +1379,12 @@ using alloc: Alloc<'a> {
     let lw_pt = crate::bits::words_for(num_points);
 
     flow.validate().map_err(|_| CandidateError::Emit(EmitWitnessError::UnsafeFlow))?;
-    let max_words = (isize::MAX as usize) / core::mem::size_of::<u64>();
+    let max_words = (usize::MAX / 2) / core::mem::size_of::<u64>();
     let matrix_len = |rows: usize, stride: usize| {
         rows.checked_mul(stride).filter(|&n| n <= max_words).ok_or(
             CandidateError::Emit(EmitWitnessError::BoundExceeded {
                 what: "certificate matrix words",
-                limit: max_words as u64,
+                limit: crate::count64(max_words),
             }),
         )
     };
@@ -1476,7 +1476,7 @@ using alloc: Alloc<'a> {
         }
     }
     for li in 0..num_locals {
-        if !u32::try_from(li).is_ok_and(|lu| lu >= 1 && lu <= flow.args) || !bit_get(&linear_mask, li) {
+        if !u32::try_from(li).map_or(false, |lu| lu >= 1 && lu <= flow.args) || !bit_get(&linear_mask, li) {
             continue;
         }
         if let Some(r) = row_slice_mut(&mut linear_live_at_point, entry.index(), lw_loc) {
@@ -1493,7 +1493,7 @@ using alloc: Alloc<'a> {
     }
     let fwd_limit = u64::try_from(num_points)
         .unwrap_or(u64::MAX)
-        .saturating_mul((num_places as u64).saturating_add(num_locals as u64).saturating_add(2))
+        .saturating_mul(crate::count64(num_places).saturating_add(crate::count64(num_locals)).saturating_add(2))
         .saturating_mul(4)
         .saturating_add(64);
     let mut steps = 0u64;
@@ -1547,7 +1547,7 @@ using alloc: Alloc<'a> {
                 grew |= union_slice(r, &post_lin);
             }
             if grew && post_rank[qi] != u32::MAX {
-                worklist.push(num_reach - 1 - post_rank[qi] as usize);
+                worklist.push(num_reach - 1 - crate::wide(post_rank[qi]));
             }
         });
     }
@@ -1566,11 +1566,11 @@ using alloc: Alloc<'a> {
     for c in pred_counts[..num_points].iter_mut() {
         let v = *c;
         *c = total_edges;
-        let max_edges = (isize::MAX as usize) / core::mem::size_of::<Stmt>();
+        let max_edges = (usize::MAX / 2) / core::mem::size_of::<Stmt>();
         total_edges = total_edges.checked_add(v).filter(|&n| n <= max_edges).ok_or(
             CandidateError::Emit(EmitWitnessError::BoundExceeded {
                 what: "certificate predecessor edges",
-                limit: max_edges as u64,
+                limit: crate::count64(max_edges),
             }),
         )?;
     }
@@ -1600,13 +1600,13 @@ using alloc: Alloc<'a> {
             });
         }
         if any {
-            worklist.push(post_rank[si] as usize);
+            worklist.push(crate::wide(post_rank[si]));
         }
     }
     let mut needed = guarded(Vec::from_elem(0u64, lw_loc));
     let bwd_limit = u64::try_from(num_points)
         .unwrap_or(u64::MAX)
-        .saturating_mul((num_locals as u64).saturating_add(2))
+        .saturating_mul(crate::count64(num_locals).saturating_add(2))
         .saturating_mul(4)
         .saturating_add(64);
     steps = 0;
@@ -1630,9 +1630,9 @@ using alloc: Alloc<'a> {
                 bit_put(&mut needed, d.index(), false);
             }
             let grew = row_slice_mut(&mut live_locals_at_point, pi, lw_loc)
-                .is_some_and(|rp| union_slice(rp, &needed));
+                .map_or(false, |rp| union_slice(rp, &needed));
             if grew && post_rank[pi] != u32::MAX {
-                worklist.push(post_rank[pi] as usize);
+                worklist.push(crate::wide(post_rank[pi]));
             }
         }
     }
@@ -1737,13 +1737,13 @@ using alloc: Alloc<'a> {
                 flow.stmt(s).kind,
                 StmtKind::Assign { value: Value::Borrow { .. }, .. } | StmtKind::Activate(_)
             ) {
-                worklist.push(num_reach - 1 - post_rank[si] as usize);
+                worklist.push(num_reach - 1 - crate::wide(post_rank[si]));
             }
         }
         let loan_limit = u64::try_from(num_points)
             .unwrap_or(u64::MAX)
-            .saturating_mul((num_origins as u64).saturating_mul(num_loans as u64)
-                .saturating_add(num_loans as u64).saturating_add(2))
+            .saturating_mul(crate::count64(num_origins).saturating_mul(crate::count64(num_loans))
+                .saturating_add(crate::count64(num_loans)).saturating_add(2))
             .saturating_mul(4)
             .saturating_add(64);
         steps = 0;
@@ -1814,7 +1814,7 @@ using alloc: Alloc<'a> {
             }
             let mut squared = None;
             if s_subs.len() >= min_subset_edges && (2..=256).contains(&num_origins) {
-                let mut adjacency_data = alloc_bit_matrix(num_origins, num_origins, alloc);
+                let mut adjacency_data = scratch_words(bit_matrix_words(num_origins, num_origins), alloc);
                 let mut adjacency = BitMatrixMut::new(num_origins, num_origins, &mut adjacency_data);
                 for &(from, into) in s_subs {
                     if from.index() < num_origins && into.index() < num_origins {
@@ -1858,7 +1858,7 @@ using alloc: Alloc<'a> {
                     let f_off = ui * lw_loan;
                     let mut ei = sub_head[ui];
                     while ei != u32::MAX {
-                        let (_, into) = s_subs[ei as usize];
+                        let (_, into) = s_subs[crate::wide(ei)];
                         let ii = into.index();
                         let i_off = ii * lw_loan;
                         let mut grew = false;
@@ -1873,7 +1873,7 @@ using alloc: Alloc<'a> {
                             sub_in_q[ii] = 1;
                             sub_q.push(into);
                         }
-                        ei = sub_next[ei as usize];
+                        ei = sub_next[crate::wide(ei)];
                     }
                 }
                 for &(from, _) in s_subs {
@@ -1944,7 +1944,7 @@ using alloc: Alloc<'a> {
                     grew |= union_slice(dst, &act_for_q);
                 }
                 if grew && post_rank[qi] != u32::MAX {
-                    worklist.push(num_reach - 1 - post_rank[qi] as usize);
+                    worklist.push(num_reach - 1 - crate::wide(post_rank[qi]));
                 }
             });
 
@@ -2074,7 +2074,7 @@ pub(crate) fn try_certify_linear_flow<F: Allocator>(flow: &Flow<F>) -> Option<Fl
         }
         visited_blocks |= 1u64 << bi;
         let range = flow.blocks[bi];
-        if range.start >= range.end || range.end as usize > num_points {
+        if range.start >= range.end || crate::wide(range.end) > num_points {
             return None;
         }
         for s_raw in range.start..range.end {
@@ -2085,7 +2085,7 @@ pub(crate) fn try_certify_linear_flow<F: Allocator>(flow: &Flow<F>) -> Option<Fl
             }
             let pos_u16 = u16::try_from(n).ok()?;
             order[n] = Stmt(s_raw);
-            stmt_pos[s_raw as usize] = pos_u16;
+            stmt_pos[crate::wide(s_raw)] = pos_u16;
             n += 1;
         }
         let term = flow.stmt(Stmt(range.end - 1)).kind;

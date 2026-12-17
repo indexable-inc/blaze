@@ -265,7 +265,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         return Ok(Err(AwaitUnrelated::NoWrittenReturn));
                     }
                     let list = self.head_list(args, e)?;
-                    let is_box = facts.adt(k).is_some_and(|a| a.is_box);
+                    let is_box = facts.adt(k).map_or(false, |a| a.is_box);
                     // Only peel `Pin<P>` (single-param zero-lifetime wrapper) or `Box<T, A>`
                     // (`is_box`); `call_one` still checks `term` against the `.await` expr's type.
                     if is_box || (facts.is_pin_adt(k) && list.len() == 1) {

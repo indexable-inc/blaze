@@ -206,7 +206,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.pos += count;
         debug_assert!(self.pos <= self.inp.len(), "a bump past the end of the input");
         self.steps = 0;
-        if previous <= u32::MAX as usize && self.pos > u32::MAX as usize {
+        if previous <= crate::wide(u32::MAX) && self.pos > crate::wide(u32::MAX) {
             self.sink.error("parser token position exceeds u32".into(), u32::MAX);
         }
     }
@@ -444,7 +444,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn bump_lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32) {
         let at = self.at_token();
         self.sink.lazy(kind, n_input_tokens, at);
-        self.advance(n_input_tokens as usize);
+        self.advance(crate::wide(n_input_tokens));
     }
 
     /// Runs `parse` with every body in it parsed, in an outline too.
@@ -715,7 +715,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// grammar is in a loop that makes no progress.
     #[inline]
     fn step(&mut self) {
-        assert!((self.steps as usize) < PARSER_STEP_LIMIT, "the parser seems stuck");
+        assert!(crate::wide(self.steps) < PARSER_STEP_LIMIT, "the parser seems stuck");
         self.steps += 1;
     }
 
@@ -767,37 +767,37 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     // EOF never occurs inside a composite. Recognition and consumption use the same parts.
     fn composite(kind: SyntaxKind) -> [SyntaxKind; 3] {
-        static PARTS: [[SyntaxKind; 3]; SyntaxKind::__LAST as usize + 1] = {
-            let mut parts = [[EOF; 3]; SyntaxKind::__LAST as usize + 1];
-            parts[T![-=] as usize] = [T![-], T![=], EOF];
-            parts[T![->] as usize] = [T![-], T![>], EOF];
-            parts[T![::] as usize] = [T![:], T![:], EOF];
-            parts[T![!=] as usize] = [T![!], T![=], EOF];
-            parts[T![..] as usize] = [T![.], T![.], EOF];
-            parts[T![*=] as usize] = [T![*], T![=], EOF];
-            parts[T![/=] as usize] = [T![/], T![=], EOF];
-            parts[T![&&] as usize] = [T![&], T![&], EOF];
-            parts[T![&=] as usize] = [T![&], T![=], EOF];
-            parts[T![%=] as usize] = [T![%], T![=], EOF];
-            parts[T![^=] as usize] = [T![^], T![=], EOF];
-            parts[T![+=] as usize] = [T![+], T![=], EOF];
-            parts[T![<<] as usize] = [T![<], T![<], EOF];
-            parts[T![<=] as usize] = [T![<], T![=], EOF];
-            parts[T![==] as usize] = [T![=], T![=], EOF];
-            parts[T![=>] as usize] = [T![=], T![>], EOF];
-            parts[T![>=] as usize] = [T![>], T![=], EOF];
-            parts[T![>>] as usize] = [T![>], T![>], EOF];
-            parts[T![|=] as usize] = [T![|], T![=], EOF];
-            parts[T![||] as usize] = [T![|], T![|], EOF];
-            parts[T![|>] as usize] = [T![|], T![>], EOF];
-            parts[T![?:] as usize] = [T![?], T![:], EOF];
-            parts[T![...] as usize] = [T![.], T![.], T![.]];
-            parts[T![..=] as usize] = [T![.], T![.], T![=]];
-            parts[T![<<=] as usize] = [T![<], T![<], T![=]];
-            parts[T![>>=] as usize] = [T![>], T![>], T![=]];
+        static PARTS: [[SyntaxKind; 3]; SyntaxKind::__LAST.index() + 1] = {
+            let mut parts = [[EOF; 3]; SyntaxKind::__LAST.index() + 1];
+            parts[T![-=].index()] = [T![-], T![=], EOF];
+            parts[T![->].index()] = [T![-], T![>], EOF];
+            parts[T![::].index()] = [T![:], T![:], EOF];
+            parts[T![!=].index()] = [T![!], T![=], EOF];
+            parts[T![..].index()] = [T![.], T![.], EOF];
+            parts[T![*=].index()] = [T![*], T![=], EOF];
+            parts[T![/=].index()] = [T![/], T![=], EOF];
+            parts[T![&&].index()] = [T![&], T![&], EOF];
+            parts[T![&=].index()] = [T![&], T![=], EOF];
+            parts[T![%=].index()] = [T![%], T![=], EOF];
+            parts[T![^=].index()] = [T![^], T![=], EOF];
+            parts[T![+=].index()] = [T![+], T![=], EOF];
+            parts[T![<<].index()] = [T![<], T![<], EOF];
+            parts[T![<=].index()] = [T![<], T![=], EOF];
+            parts[T![==].index()] = [T![=], T![=], EOF];
+            parts[T![=>].index()] = [T![=], T![>], EOF];
+            parts[T![>=].index()] = [T![>], T![=], EOF];
+            parts[T![>>].index()] = [T![>], T![>], EOF];
+            parts[T![|=].index()] = [T![|], T![=], EOF];
+            parts[T![||].index()] = [T![|], T![|], EOF];
+            parts[T![|>].index()] = [T![|], T![>], EOF];
+            parts[T![?:].index()] = [T![?], T![:], EOF];
+            parts[T![...].index()] = [T![.], T![.], T![.]];
+            parts[T![..=].index()] = [T![.], T![.], T![=]];
+            parts[T![<<=].index()] = [T![<], T![<], T![=]];
+            parts[T![>>=].index()] = [T![>], T![>], T![=]];
             parts
         };
-        PARTS[kind as usize]
+        PARTS[kind.index()]
     }
 
     pub(crate) fn nth_at(&self, n: usize, kind: SyntaxKind) -> bool {

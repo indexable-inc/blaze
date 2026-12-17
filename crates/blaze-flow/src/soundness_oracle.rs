@@ -709,7 +709,7 @@ impl MachineState {
                 if s != 0 || m != 0 {
                     // Sparse hashing must preserve position. Otherwise all permutations of
                     // occupied cells with the same loan sequence share one collision chain.
-                    mix(&mut h, (li * CELLS_PER_LOCAL + c) as u64);
+                    mix(&mut h, crate::count64(li * CELLS_PER_LOCAL + c));
                     mix(&mut h, u64::from(s) | (u64::from(m) << 32));
                 }
             }

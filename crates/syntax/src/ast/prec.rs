@@ -258,7 +258,7 @@ macro_rules! expression_precedence {
                     | MethodCallExpr(_) | TryExpr(_) => {}
                     IndexExpr(ref index) => {
                         // Only the base is exterior. Brackets protect the index.
-                        if !index.base().is_some_and(|base| {
+                        if !index.base().map_or(false, |base| {
                             base.syntax().text_range().contains_range(place)
                         }) {
                             return false;
@@ -378,7 +378,7 @@ macro_rules! expression_parens {
                             return true;
                         }
                     }
-                    return self.syntax().last_token().is_some_and(|t| t.kind() == T!['}']);
+                    return self.syntax().last_token().map_or(false, |t| t.kind() == T!['}']);
                 }
             }
             false

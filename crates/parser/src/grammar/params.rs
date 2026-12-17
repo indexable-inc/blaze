@@ -336,7 +336,7 @@ fn at_comptime_param<S: Sink>(p: &Parser<'_, S>) -> bool {
 /// Whether the parser is at a prefix view list `{fields}` immediately followed by a type
 /// inside a reference type (`&{vel} Body`, `&'a mut {pos} Body`).
 pub(super) fn at_prefix_view_type<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.prefix_view_end(0).is_some_and(|after| types::TYPE_FIRST.contains(p.peek_kind(after)))
+    p.prefix_view_end(0).map_or(false, |after| types::TYPE_FIRST.contains(p.peek_kind(after)))
 }
 
 /// Parses an optional prefix partial-struct view qualifier on a named parameter

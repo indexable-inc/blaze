@@ -54,23 +54,22 @@ unsafe impl Plain for u32 {}
 // SAFETY: as for `u32`.
 unsafe impl Plain for u64 {}
 
-/// The stored layout of a pair of `u32`s ([`Block::borrow`] reads `(u32, u32)` columns from
-/// bytes written as two `u32`s): checked here, as a tuple's layout is the compiler's choice.
-const _: () = assert!(
-    size_of::<(u32, u32)>() == 8
-        && align_of::<(u32, u32)>() == 4
-        && core::mem::offset_of!((u32, u32), 0) == 0
-        && core::mem::offset_of!((u32, u32), 1) == 4
-);
+/// Tuple layout is the compiler's choice. Check both stored columns at compile time,
+/// including the two bytes of trailing padding in a kind's side-table entry.
+const fn check_pair<T>(pair: &(u32, T)) {
+    assert!(size_of::<(u32, T)>() == 8 && align_of::<(u32, T)>() == 4);
+    let base: *const (u32, T) = pair;
+    let first: *const u32 = &pair.0;
+    let second: *const T = &pair.1;
+    // SAFETY: both fields are within the same tuple allocation as the base.
+    unsafe {
+        assert!(first.cast::<u8>().offset_from(base.cast::<u8>()) == 0);
+        assert!(second.cast::<u8>().offset_from(base.cast::<u8>()) == 4);
+    }
+}
 
-/// A kind's side-table entry as stored: the element's `u32`, the kind's `u16`, two bytes of
-/// padding written as 0 ([`Block::borrow`] reads it; it is never written as bytes).
-const _: () = assert!(
-    size_of::<(u32, u16)>() == 8
-        && align_of::<(u32, u16)>() == 4
-        && core::mem::offset_of!((u32, u16), 0) == 0
-        && core::mem::offset_of!((u32, u16), 1) == 4
-);
+const _: () = check_pair(&(0, 0u32));
+const _: () = check_pair(&(0, 0u16));
 
 /// Values a column may be borrowed from stored bytes of: any bytes of their size are a valid
 /// one (padding included, which reads are never made of).

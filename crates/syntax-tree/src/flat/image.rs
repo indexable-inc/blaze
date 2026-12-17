@@ -29,7 +29,7 @@ use blaze_ids::bits::words_for;
 
 use super::{
     block::{bytes_of, Block, Col, Viewable},
-    Expand, FlatTree, Kept, Lazy, Part, Slot, FAR, FAR_KIND, HUGE, LAZY, LONG, MARK, NODE,
+    wide, Expand, FlatTree, Kept, Lazy, Part, Slot, FAR, FAR_KIND, HUGE, LAZY, LONG, MARK, NODE,
     NO_PARENT, TAG, TOKEN, UP, VALUE,
 };
 use crate::{Text, TextRange, TextSize};
@@ -65,7 +65,30 @@ enum Column {
     Messages,
 }
 
-const COLUMNS: usize = Column::Messages as usize + 1;
+impl Column {
+    const fn index(self) -> usize {
+        match self {
+            Self::Nodes => 0,
+            Self::KeptBits => 1,
+            Self::KeptHashes => 2,
+            Self::Words => 3,
+            Self::Ranks => 4,
+            Self::NodeParents => 5,
+            Self::Far => 6,
+            Self::Kinds => 7,
+            Self::Big => 8,
+            Self::Marks => 9,
+            Self::KeptRanks => 10,
+            Self::KeptElements => 11,
+            Self::LazyNodes => 12,
+            Self::Parts => 13,
+            Self::Errors => 14,
+            Self::Messages => 15,
+        }
+    }
+}
+
+const COLUMNS: usize = Column::Messages.index() + 1;
 /// The head's length in `u32`s.
 const HEAD: usize = FIXED + 2 * COLUMNS;
 /// A [`Column::Parts`] row's `u32`s.
@@ -212,7 +235,7 @@ impl FlatTree {
         if head[0] != MAGIC {
             return Err(wrong("not a tree record of this layout"));
         }
-        let len = head[1] as usize;
+        let len = wide(head[1]);
         if len < HEAD * 4 || at.checked_add(len).map_or(true, |end| end > bytes.len()) {
             return Err(wrong("a record's length past the end of its bytes"));
         }
@@ -221,7 +244,7 @@ impl FlatTree {
             return Err(wrong("a parsed part cannot have lazy nodes"));
         }
         let parts_start = record.layout(bytes)?;
-        let elements = head[2] as usize;
+        let elements = wide(head[2]);
         let kept = record.count(Column::KeptHashes);
         if kept > record.count(Column::NodeParents) || kept > elements
             || record.count(Column::KeptElements) != kept
@@ -253,7 +276,7 @@ impl FlatTree {
             && words.len() == elements
             && nodes.len() == words_for(elements)
             && ranks.len() == nodes.len()
-            && marks.len() == elements / MARK as usize + 1
+            && marks.len() == elements / wide(MARK) + 1
             && bits.len() == kept_words
             && kept_ranks.len() == kept_words;
         if !fits {
@@ -319,8 +342,8 @@ impl Writer<'_> {
         pad(self.out);
         let at = to_u32(self.out.len() - self.start);
         write(self.out);
-        self.head[FIXED + 2 * column as usize] = at;
-        self.head[FIXED + 2 * column as usize + 1] = to_u32(count);
+        self.head[FIXED + 2 * column.index()] = at;
+        self.head[FIXED + 2 * column.index() + 1] = to_u32(count);
     }
 }
 
@@ -347,7 +370,7 @@ impl Record<'_> {
     }
 
     fn count(&self, column: Column) -> usize {
-        self.head[FIXED + 2 * column as usize + 1] as usize
+        wide(self.head[FIXED + 2 * column.index() + 1])
     }
 
     /// Reproduce the writer's placement before any allocation. Only the space
@@ -364,7 +387,7 @@ impl Record<'_> {
             (Column::Errors, ERROR * 4), (Column::Messages, 1),
         ] {
             let (start, count) = self.span(column, width)?;
-            if self.head[3] == 0 && column as usize >= Column::LazyNodes as usize {
+            if self.head[3] == 0 && column.index() >= Column::LazyNodes.index() {
                 if start != self.at || count != 0 {
                     return Err(self.wrong("lazy columns without an expander"));
                 }
@@ -393,8 +416,8 @@ impl Record<'_> {
         }
         if next != self.at + self.len || self.head[7] != 0
             || self.head[3] > 1 || (self.head[3] == 0 && self.head[4] != 0)
-            || self.count(Column::Parts) != self.head[5] as usize
-            || self.count(Column::Errors) != self.head[6] as usize
+            || self.count(Column::Parts) != wide(self.head[5])
+            || self.count(Column::Errors) != wide(self.head[6])
         {
             return Err(self.wrong("inconsistent tree header"));
         }
@@ -410,10 +433,10 @@ impl Record<'_> {
             let mut before = 0usize;
             for (i, &word) in bits.iter().enumerate() {
                 let remaining = len - i * 64;
-                if ranks[i] as usize != before || (remaining < 64 && word >> remaining != 0) {
+                if wide(ranks[i]) != before || (remaining < 64 && word >> remaining != 0) {
                     return Err(self.wrong("invalid bit column rank or padding"));
                 }
-                before += word.count_ones() as usize;
+                before += wide(word.count_ones());
             }
             if before != count {
                 return Err(self.wrong("invalid bit column population"));
@@ -429,12 +452,12 @@ impl Record<'_> {
         let mut saved = kept.elements.iter();
         let mut rank = 0usize;
         let mut offset = tree.marks[0];
-        if !tree.source.is_char_boundary(offset as usize) {
+        if !tree.source.is_char_boundary(wide(offset)) {
             return Err(self.wrong("tree starts outside a source character boundary"));
         }
         for (at, &word) in (0..tree.len()).zip(tree.words.iter()) {
-            let i = at as usize;
-            if at % MARK == 0 && tree.marks[i / MARK as usize] != offset {
+            let i = wide(at);
+            if at % MARK == 0 && tree.marks[i / wide(MARK)] != offset {
                 return Err(self.wrong("incorrect tree text mark"));
             }
             let tag = word & TAG;
@@ -489,7 +512,7 @@ impl Record<'_> {
                     return Err(self.wrong("leaf parent before the tree"));
                 }
                 offset = offset.checked_add(value).ok_or(self.wrong("tree text overflow"))?;
-                if !tree.source.is_char_boundary(offset as usize) {
+                if !tree.source.is_char_boundary(wide(offset)) {
                     return Err(self.wrong("leaf ends outside a source character boundary"));
                 }
             }
@@ -516,7 +539,7 @@ impl Record<'_> {
             {
                 return Err(self.wrong("inconsistent parent or crossing subtrees"));
             }
-            if tree.words[at as usize] & TAG == NODE {
+            if tree.words[wide(at)] & TAG == NODE {
                 parent = at;
                 end = child_end;
             }
@@ -527,7 +550,7 @@ impl Record<'_> {
     /// Where `column`'s values of `size` bytes start in the bytes, and how many there are:
     /// inside the record, or an error.
     fn span(&self, column: Column, size: usize) -> Result<(usize, usize), ImageError> {
-        let (offset, count) = (self.head[FIXED + 2 * column as usize] as usize, self.count(column));
+        let (offset, count) = (wide(self.head[FIXED + 2 * column.index()]), self.count(column));
         let end = count.checked_mul(size).and_then(|it| it.checked_add(offset));
         if end.map_or(true, |end| end > self.len) || (count != 0 && offset < HEAD * 4) {
             return Err(self.wrong("a column outside its record"));
@@ -551,7 +574,7 @@ impl Record<'_> {
     ) -> Result<Box<Lazy>, ImageError> {
         let nodes: Col<u32> = self.view(block, Column::LazyNodes)?;
         let ascending = nodes.windows(2).all(|it| it[0] < it[1]);
-        if nodes.is_empty() || !ascending || nodes.last().is_some_and(|&it| it as usize >= elements)
+        if nodes.is_empty() || !ascending || nodes.last().map_or(false, |&it| wide(it) >= elements)
         {
             return Err(self.wrong("lazy nodes out of order or past the tree"));
         }
@@ -585,16 +608,16 @@ impl Record<'_> {
         let mut next_message = 0usize;
         for part in 0..parts {
             let at = rows + PART * 4 * part;
-            let index = row(at, 0)? as usize;
-            let offset = row(at, 1)? as usize;
+            let index = wide(row(at, 0)?);
+            let offset = wide(row(at, 1)?);
             let length = row(at, 2)?;
-            let len = length as usize;
-            let first = row(at, 3)? as usize;
-            let count = row(at, 4)? as usize;
+            let len = wide(length);
+            let first = wide(row(at, 3)?);
+            let count = wide(row(at, 4)?);
             let Some(&node) = lazy.nodes.get(index) else {
                 return Err(self.wrong("a part of no lazy node"));
             };
-            if previous.is_some_and(|prior| prior >= index) || row(at, 5)? != 0 {
+            if previous.map_or(false, |prior| prior >= index) || row(at, 5)? != 0 {
                 return Err(self.wrong("invalid or unordered part rows"));
             }
             previous = Some(index);
@@ -624,12 +647,12 @@ impl Record<'_> {
             for error in first..next_error {
                 let at = errors_at + ERROR * 4 * error;
                 let (start, end) = (row(at, 0)?, row(at, 1)?);
-                if row(at, 2)? as usize != next_message
-                    || tree.source.as_str().get(start as usize..end as usize).is_none()
+                if wide(row(at, 2)?) != next_message
+                    || tree.source.as_str().get(wide(start)..wide(end)).is_none()
                 {
                     return Err(self.wrong("an error of a part that is not one"));
                 }
-                let until = next_message.checked_add(row(at, 3)? as usize)
+                let until = next_message.checked_add(wide(row(at, 3)?))
                     .ok_or(self.wrong("part message length overflow"))?;
                 let message = messages.get(next_message..until)
                     .ok_or(self.wrong("part message outside its record"))?;

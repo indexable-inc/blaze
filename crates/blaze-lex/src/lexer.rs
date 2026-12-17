@@ -889,21 +889,11 @@ impl<'a> Cursor<'a> {
 /// Class of a byte inside a hexadecimal literal: `0` = stop, `1` = `_`, `2` = hex digit.
 const HEX_BYTE: [u8; 256] = {
     let mut table = [0u8; 256];
-    table[b'_' as usize] = 1;
-    let mut b = b'0';
-    while b <= b'9' {
-        table[b as usize] = 2;
-        b += 1;
-    }
-    let mut b = b'a';
-    while b <= b'f' {
-        table[b as usize] = 2;
-        b += 1;
-    }
-    let mut b = b'A';
-    while b <= b'F' {
-        table[b as usize] = 2;
-        b += 1;
+    let mut i = 0usize;
+    while i < table.len() {
+        let byte = i.to_le_bytes()[0];
+        table[i] = if byte == b'_' { 1 } else if byte.is_ascii_hexdigit() { 2 } else { 0 };
+        i += 1;
     }
     table
 };

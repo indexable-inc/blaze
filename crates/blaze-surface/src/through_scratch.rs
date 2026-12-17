@@ -24,10 +24,10 @@
 //! declaration order. A map's order never reaches an answer: the key index is a
 //! lookup only. The memo lives for one call; the scratch holds no answer between calls.
 
-use core::ptr;
+use crate::column::wide;
 
 use blaze_id::ItemKey;
-use blaze_own::{Alloc, cap::Vec, swap_linear};
+use blaze_own::{Alloc, Int, cap::Vec, swap_linear};
 
 use crate::scratch::{ScratchMap, ScratchVec, scratch_map};
 
@@ -183,7 +183,7 @@ impl<'w> Walk<'_, '_, 'w> {
         self.reached.clear();
         debug_assert!(self.scratch.reached.is_empty());
         let stored = with alloc = self.scratch.alloc {
-            ptr::from_mut(&mut *self.scratch.reached).cast::<Vec<Reached<'w>>>()
+            core::ptr::addr_of_mut!(*self.scratch.reached).cast::<Vec<Reached<'w>>>()
         };
         // SAFETY: the cast preserves the exclusive borrow of the disjoint stored
         // vector and changes only a lifetime. Both vectors use scratch.alloc.
@@ -296,7 +296,7 @@ fn walk_sources<'w, W: Sources<'w>>(
     }
     // Every edge was walked once, in the order the nodes and their edges were reached:
     // `edge_slots[reached[i].first_edge + j]` is node i's edge j's.
-    debug_assert_eq!(walk.scratch.edge_slots.len(), walk.edges as usize);
+    debug_assert_eq!(walk.scratch.edge_slots.len(), wide(walk.edges));
     let reached = &mut walk.reached;
     let scratch = &mut *walk.scratch;
     let ThroughScratch { edge_slots, rev_edges, vals, .. } = scratch;
@@ -306,7 +306,7 @@ fn walk_sources<'w, W: Sources<'w>>(
     // at row starts, without a second array of offsets. The total fits walk.edges.
     rev_edges.resize(edge_slots.len(), 0);
     for &target in edge_slots.iter() {
-        reached[target as usize].first_importer += 1;
+        reached[wide(target)].first_importer += 1;
     }
     let bound = 4 * n + 2;
     let mut end = 0;
@@ -324,22 +324,22 @@ fn walk_sources<'w, W: Sources<'w>>(
             Node::Value(None) => {}
             Node::Edges { chain, .. } => {
                 // A slot is popped at most once per wave, even for a longer chain.
-                updates += (chain.len().min(bound) + 2 + AmbiguityKind::ALL.len()) as u64;
+                updates += (chain.len().min(bound) + 2 + AmbiguityKind::ALL.len()).widen_to::<u64>();
             }
         }
     }
-    updates += terminals * n as u64;
+    updates += terminals * n.widen_to::<u64>();
     let mut head = 0;
     let mut pending = 0;
     for i in 0..n {
         let importer = u32::try_from(i).map_err(|_| Through::Unbounded)?;
-        let start = reached[i].first_edge as usize;
-        let stop = reached.get(i + 1).map_or(walk.edges, |r| r.first_edge) as usize;
+        let start = wide(reached[i].first_edge);
+        let stop = wide(reached.get(i + 1).map_or(walk.edges, |r| r.first_edge));
         let mut seeded = false;
         for &target in &edge_slots[start..stop] {
-            let row = &mut reached[target as usize];
+            let row = &mut reached[wide(target)];
             row.first_importer -= 1;
-            rev_edges[row.first_importer as usize] = importer;
+            rev_edges[wide(row.first_importer)] = importer;
             seeded |= matches!(row.node, Node::Value(Some(_)));
         }
         if seeded {
@@ -359,7 +359,7 @@ fn walk_sources<'w, W: Sources<'w>>(
             };
         }
         for _ in 0..pending {
-            let i = reached[head].queue_slot as usize;
+            let i = wide(reached[head].queue_slot);
             head = (head + 1) % n;
             pending -= 1;
             // Clear before recomputing so even a self-loop can requeue.
@@ -375,7 +375,7 @@ fn walk_sources<'w, W: Sources<'w>>(
             let asker = Asker { krate, chain };
             let mut acc = None;
             for (j, e) in edges.iter().enumerate() {
-                let Some(p) = vals[edge_slots[row.first_edge as usize + j] as usize] else { continue };
+                let Some(p) = vals[wide(edge_slots[wide(row.first_edge) + j])] else { continue };
                 // A re-export must be visible to its own importer. Keeping both
                 // scopes on the importer's ancestor chain (or crate or Public)
                 // makes narrowing and joining monotone on a module tree, so
@@ -388,10 +388,10 @@ fn walk_sources<'w, W: Sources<'w>>(
             if acc != vals[i] {
                 updates = updates.checked_sub(1).ok_or(Through::Unbounded)?;
                 vals[i] = acc;
-                let stop = reached.get(i + 1).map_or(walk.edges, |r| r.first_importer) as usize;
-                for &importer in &rev_edges[row.first_importer as usize..stop] {
-                    if !reached[importer as usize].queued {
-                        reached[importer as usize].queued = true;
+                let stop = wide(reached.get(i + 1).map_or(walk.edges, |r| r.first_importer));
+                for &importer in &rev_edges[wide(row.first_importer)..stop] {
+                    if !reached[wide(importer)].queued {
+                        reached[wide(importer)].queued = true;
                         reached[(head + pending) % n].queue_slot = importer;
                         pending += 1;
                     }

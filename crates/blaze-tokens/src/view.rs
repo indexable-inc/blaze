@@ -306,7 +306,7 @@ impl<'a> Tokens<'a> {
                     tokens,
                 });
             }
-            if last.is_some_and(|last| !in_order(last, group)) {
+            if matches!(last, Some(prev) if !in_order(prev, group)) {
                 return Err(OpenError::Invalid {
                     column: Column::Groups,
                     row: u64::from(row),

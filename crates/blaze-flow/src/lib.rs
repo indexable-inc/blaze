@@ -32,6 +32,150 @@ pub(crate) fn test_alloc() -> blaze_own::Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+use blaze_own::blaze_int::Cast;
+#[cfg(not(target_pointer_width = "16"))]
+use blaze_own::blaze_int::idx as wide;
+use blaze_own::{Erased, cap};
+use core::alloc::Allocator;
+use core::mem::ManuallyDrop;
+
+/// Preserve the low native word of a packed index on targets without blaze_int::idx.
+#[cfg(target_pointer_width = "16")]
+#[doc(hidden)]
+#[inline]
+pub const fn wide(index: u32) -> usize {
+    let [lo, hi, ..] = index.to_le_bytes();
+    usize::from_le_bytes([lo, hi])
+}
+
+#[inline]
+fn low32(index: usize) -> u32 {
+    Cast::<usize, u32>::truncate(index)
+}
+
+#[inline]
+fn count64(count: usize) -> u64 {
+    Cast::<usize, u64>::widen(count)
+}
+
+/// Keep the original allocator for growth and teardown. Expose only the slice
+/// so a caller cannot exchange buffers across allocators.
+#[doc(hidden)]
+#[blaze::covariant(T, A)]
+pub struct ScratchVec<T, A: Allocator> {
+    // Shield the linear owner without a callback type that would make T and A invariant.
+    values: ManuallyDrop<cap::Vec<T>>,
+    alloc: A,
+}
+
+impl<T, A: Allocator> Drop for ScratchVec<T, A> {
+    fn drop(&mut self) {
+        // Detach and free the buffer before Rust drops the allocator field.
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.values.clear_and_free(); }
+    }
+}
+
+impl<T, A: Allocator> ScratchVec<T, A> {
+    // Only the allocation-free initial state is constructed under ManuallyDrop.
+    // No live linear buffer passes through ManuallyDrop::new at runtime.
+    const EMPTY: ManuallyDrop<cap::Vec<T>> = ManuallyDrop::new(cap::Vec::new());
+
+    pub fn new_in(alloc: A) -> Self {
+        Self { values: Self::EMPTY, alloc }
+    }
+
+    pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
+        let mut out = Self::new_in(alloc);
+        let erased = Erased::new(&out.alloc);
+        with alloc = erased.handle() { out.values.reserve_exact(capacity); }
+        out
+    }
+
+    pub fn from_elem_in(value: T, len: usize, alloc: A) -> Self where T: Clone {
+        let mut out = Self::with_capacity_in(len, alloc);
+        out.resize(len, value);
+        out
+    }
+
+    pub fn from_slice_in(slice: &[T], alloc: A) -> Self where T: Clone {
+        let mut out = Self::with_capacity_in(slice.len(), alloc);
+        out.extend_from_slice(slice);
+        out
+    }
+
+    pub fn from_iter_in(iter: impl IntoIterator<Item = T>, alloc: A) -> Self {
+        let mut out = Self::new_in(alloc);
+        out.extend(iter);
+        out
+    }
+
+    pub fn allocator(&self) -> &A { &self.alloc }
+    pub fn as_slice(&self) -> &[T] { self.values.as_slice() }
+    pub fn as_mut_slice(&mut self) -> &mut [T] { self.values.as_mut_slice() }
+    pub fn clear(&mut self) { self.values.clear(); }
+    pub fn truncate(&mut self, len: usize) { self.values.truncate(len); }
+    pub fn pop(&mut self) -> Option<T> { self.values.pop() }
+    pub fn remove_shift(&mut self, index: usize) -> T { self.values.remove_shift(index) }
+    pub fn dedup(&mut self) where T: Copy + PartialEq { self.values.dedup(); }
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.values.retain_mut(|value| keep(value));
+    }
+
+    pub fn push(&mut self, value: T) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.values.push(value); }
+    }
+
+    pub fn insert_shift(&mut self, index: usize, value: T) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.values.insert_shift(index, value); }
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.values.reserve(additional); }
+    }
+
+    pub fn resize(&mut self, len: usize, value: T) where T: Clone {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.values.resize(len, value); }
+    }
+
+    pub fn extend_from_slice(&mut self, slice: &[T]) where T: Clone {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.values.extend_from_slice(slice); }
+    }
+}
+
+impl<T, A: Allocator> Extend<T> for ScratchVec<T, A> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.values.extend_from_iter(iter); }
+    }
+}
+
+impl<T, A: Allocator> core::ops::Deref for ScratchVec<T, A> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { self.as_slice() }
+}
+
+impl<T, A: Allocator> core::ops::DerefMut for ScratchVec<T, A> {
+    fn deref_mut(&mut self) -> &mut [T] { self.as_mut_slice() }
+}
+
+impl<'a, T, A: Allocator> IntoIterator for &'a ScratchVec<T, A> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl<'a, T, A: Allocator> IntoIterator for &'a mut ScratchVec<T, A> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+}
+
 pub mod bits;
 pub mod cert;
 pub mod flow;

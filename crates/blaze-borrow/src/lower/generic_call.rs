@@ -5,7 +5,8 @@
 //! General signature instantiation and clause solving live in `one_call`.
 
 use blaze_flow::flow::Place;
-use blaze_own::{BTreeMap, Vec};
+use blaze_flow::ScratchVec;
+use blaze_own::BTreeMap;
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ExprId, ItemKey, PNode, PTy};
 use core::alloc::Allocator;
@@ -62,8 +63,8 @@ fn schedule_output<A: Allocator + Copy>(
     decl: PTy,
     node: PNode,
     slots: &mut &[Region],
-    stack: &mut Vec<PTy, A>,
-    out: &mut Vec<ImplAssocSlot, A>,
+    stack: &mut ScratchVec<PTy, A>,
+    out: &mut ScratchVec<ImplAssocSlot, A>,
     map: impl Fn(Region) -> Option<ImplAssocSlot>,
 ) -> Option<()> {
     match node {
@@ -108,12 +109,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         self_pos_count: u32,
         expected_out: u32,
         e: ExprId,
-    ) -> Result<Option<Vec<ImplAssocSlot, A>>, Refusal> {
+    ) -> Result<Option<ScratchVec<ImplAssocSlot, A>>, Refusal> {
         const MAX_ASSOC_DEPTH: usize = 8;
         struct AssocFrame<'r, A: Allocator + Copy> {
             param_span: BTreeMap<u32, (u32, u32, PTy), A>,
             reg_pos: Positions<A>,
-            ostack: Vec<PTy, A>,
+            ostack: ScratchVec<PTy, A>,
             slots: &'r [Region],
             pos_base: u32,
             pos_len: u32,
@@ -144,7 +145,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             if !self.align_impl_ty(&heads, self_col.ty(), self_col.as_slice(), frame_arg_ty, pos_len, bindings, e)? {
                 return Ok(None);
             }
-            let mut ostack = Vec::new_in(self.alloc);
+            let mut ostack = ScratchVec::new_in(self.alloc);
             ostack.push(assoc_col.ty());
             Ok(Some(AssocFrame { param_span, reg_pos, ostack, slots: assoc_col.as_slice(), pos_base, pos_len }))
         };
@@ -156,8 +157,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let Ok(cap) = usize::try_from(expected_out) else {
             return Ok(None);
         };
-        let mut out: Vec<ImplAssocSlot, A> = Vec::with_capacity_in(cap, self.alloc);
-        let mut frames: Vec<AssocFrame<'b, A>, A> = Vec::new_in(self.alloc);
+        let mut out: ScratchVec<ImplAssocSlot, A> = ScratchVec::with_capacity_in(cap, self.alloc);
+        let mut frames: ScratchVec<AssocFrame<'b, A>, A> = ScratchVec::new_in(self.alloc);
         frames.push(root_frame);
         let mut osteps = 0u32;
         while let Some(frame) = frames.last_mut() {
@@ -285,7 +286,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         idx_has_slots: bool,
         base_pos_count: u32,
         expected_out: u32,
-    ) -> Result<Option<Vec<ImplAssocSlot, A>>, Refusal> {
+    ) -> Result<Option<ScratchVec<ImplAssocSlot, A>>, Refusal> {
         let out_name = blaze_typeck::Name::of("Output");
         let facts: &'b F = self.facts;
         let regions = facts.regions();
@@ -329,7 +330,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 continue;
             }
             let blaze_typeck::Selected::Impl { imp, .. } = row.selected else { return Ok(None) };
-            if inner.replace(imp).is_some_and(|prev| prev != imp) {
+            if inner.replace(imp).map_or(false, |prev| prev != imp) {
                 return Ok(None);
             }
         }
@@ -362,7 +363,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         for row in self.ck.selected_at(e) {
             if row.name == Some(blaze_typeck::Name::of("Output")) && self.list(row.args, e)? == [base, idx] {
                 let blaze_typeck::Selected::Impl { imp, .. } = row.selected else { return Ok(None) };
-                if found.replace(imp).is_some_and(|prev| prev != imp) {
+                if found.replace(imp).map_or(false, |prev| prev != imp) {
                     return Ok(None);
                 }
             }
@@ -530,7 +531,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         outer_params: &Spans<A>,
         inner_params: &mut Spans<A>,
     ) -> bool {
-        let mut work: Vec<(PTy, PTy), A> = Vec::with_capacity_in(16, self.alloc);
+        let mut work: ScratchVec<(PTy, PTy), A> = ScratchVec::with_capacity_in(16, self.alloc);
         work.push((pat_root, arg_root));
         let mut steps = 0u32;
         while let Some((pat, arg)) = work.pop() {
@@ -569,7 +570,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if len != 0 || crate::RegionTypes::count(heads, pat).ok().map(|c| c.get()) != Some(0) {
                         return false;
                     }
-                    let mut pwork: Vec<PTy, A> = Vec::with_capacity_in(16, self.alloc);
+                    let mut pwork: ScratchVec<PTy, A> = ScratchVec::with_capacity_in(16, self.alloc);
                     pwork.push(pat);
                     let mut psteps = 0u32;
                     while let Some(sub) = pwork.pop() {
@@ -632,10 +633,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         reg_pos: &Positions<A>,
         self_pos_count: u32,
         expected_out: u32,
-    ) -> Option<Vec<ImplAssocSlot, A>> {
+    ) -> Option<ScratchVec<ImplAssocSlot, A>> {
         let cap = usize::try_from(expected_out).ok()?;
-        let mut out: Vec<ImplAssocSlot, A> = Vec::with_capacity_in(cap, self.alloc);
-        let mut ostack = Vec::new_in(self.alloc);
+        let mut out: ScratchVec<ImplAssocSlot, A> = ScratchVec::with_capacity_in(cap, self.alloc);
+        let mut ostack = ScratchVec::new_in(self.alloc);
         let mut slots = assoc_slots;
         ostack.push(assoc_ty);
         let mut osteps = 0u32;

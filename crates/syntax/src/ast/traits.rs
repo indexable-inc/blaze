@@ -109,7 +109,7 @@ pub trait HasAttrs: AstNode {
                 // outer ones may go), but a body's, which are its function's. The parser puts
                 // them in the block's statement list.
                 ast::BlockExpr(it) => {
-                    if syntax.parent().is_some_and(|it| it.kind() == SyntaxKind::FN) {
+                    if syntax.parent().map_or(false, |it| it.kind() == SyntaxKind::FN) {
                         return None;
                     }
                     it.stmt_list()?.syntax().clone()

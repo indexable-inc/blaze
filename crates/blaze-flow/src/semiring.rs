@@ -86,18 +86,24 @@ pub fn alloc_bit_matrix<A: Allocator>(rows: usize, cols: usize, alloc: A) -> Vec
     zero_words(bit_matrix_words(rows, cols), alloc)
 }
 
-fn zero_words<A: Allocator>(count: usize, alloc: A) -> Vec<u64, A> {
+fn checked_words(count: usize) -> usize {
     assert!(core::alloc::Layout::array::<u64>(count).is_ok(), "matrix exceeds addressable storage");
-    let mut words = Vec::with_capacity_in(count, alloc);
-    words.resize(count, 0);
-    words
+    count
+}
+
+pub(crate) fn scratch_words<A: Allocator>(count: usize, alloc: A) -> crate::ScratchVec<u64, A> {
+    crate::ScratchVec::from_elem_in(0, checked_words(count), alloc)
+}
+
+fn zero_words<A: Allocator>(count: usize, alloc: A) -> Vec<u64, A> {
+    Vec::from_elem_in(0, checked_words(count), alloc)
 }
 
 fn set_columns(row: &[u64], mut visit: impl FnMut(usize)) {
     for (word, &packed) in row.iter().enumerate() {
         let mut bits = packed;
         while bits != 0 {
-            let col = word * 64 + bits.trailing_zeros() as usize;
+            let col = word * 64 + crate::wide(bits.trailing_zeros());
             visit(col);
             bits &= bits - 1;
         }
@@ -142,7 +148,7 @@ pub struct SquaringStats {
 }
 
 fn squaring_limit(n: usize) -> usize {
-    usize::BITS as usize - n.saturating_sub(1).leading_zeros() as usize
+    crate::wide(usize::BITS) - crate::wide(n.saturating_sub(1).leading_zeros())
 }
 
 /// Squares the reflexive adjacency relation until stable. Once the exponent reaches
@@ -209,14 +215,14 @@ pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
     }
 
     let pairs = n.saturating_mul(n);
-    let mut transfers = zero_words(pairs, alloc);
-    let mut next_transfers = zero_words(pairs, alloc);
-    let mut active_data = alloc_bit_matrix(n, n, alloc);
-    let mut next_active_data = alloc_bit_matrix(n, n, alloc);
+    let mut transfers = scratch_words(pairs, alloc);
+    let mut next_transfers = scratch_words(pairs, alloc);
+    let mut active_data = scratch_words(bit_matrix_words(n, n), alloc);
+    let mut next_active_data = scratch_words(bit_matrix_words(n, n), alloc);
     let mut active = BitMatrixMut::new(n, n, &mut active_data);
     let mut next_active = BitMatrixMut::new(n, n, &mut next_active_data);
-    let mut generated = zero_words(n, alloc);
-    let mut next_generated = zero_words(n, alloc);
+    let mut generated = scratch_words(n, alloc);
+    let mut next_generated = scratch_words(n, alloc);
     for word in 0..fact_words {
         for b in 0..n {
             generated[b] = gen_words[b * fact_words + word];

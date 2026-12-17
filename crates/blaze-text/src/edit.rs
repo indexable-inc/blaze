@@ -15,17 +15,15 @@
 use core::alloc::Allocator;
 use core::cmp;
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{AllocFailure, BrandedAlloc, LinearGuard, cap::BrandedVec};
 
 /// rustc's distance between `a` and `b` in code points, `None` when it is over `limit` (which
 /// also ends the work early when the lengths alone differ by more). See the module for the cost.
 pub fn osa_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
     if a.is_ascii() && b.is_ascii() {
-        return distance_in(a.as_bytes(), b.as_bytes(), limit, alloc);
+        return BrandedAlloc::scope(alloc, |cx| distance_in(a.as_bytes(), b.as_bytes(), limit, cx));
     }
-    let a = chars_in(a, Lower::AsWritten, alloc.clone())?;
-    let b = chars_in(b, Lower::AsWritten, alloc.clone())?;
-    distance_in(&a, &b, limit, alloc)
+    distance_chars_in(a, b, limit, Lower::AsWritten, alloc)
 }
 
 /// cargo's distance (`src/util/edit_distance.rs` of cargo 1.99.0): [`osa_distance_in`] of `a` and
@@ -42,40 +40,43 @@ pub fn osa_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, all
 pub fn cargo_distance_in<A: Allocator + Clone>(a: &str, b: &str, limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
     let plain = |text: &str| text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_uppercase());
     if plain(a) && plain(b) {
-        return distance_in(a.as_bytes(), b.as_bytes(), limit, alloc);
+        return BrandedAlloc::scope(alloc, |cx| distance_in(a.as_bytes(), b.as_bytes(), limit, cx));
     }
-    let a = chars_in(a, Lower::Lowered, alloc.clone())?;
-    let b = chars_in(b, Lower::Lowered, alloc.clone())?;
-    distance_in(&a, &b, limit, alloc)
+    distance_chars_in(a, b, limit, Lower::Lowered, alloc)
 }
 
-/// Whether [`chars_in`] lowercases.
+/// Whether [`distance_chars_in`] lowercases.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lower {
     AsWritten,
     Lowered,
 }
 
-/// `text`'s code points, lowercased as `str::to_lowercase` when asked, in `alloc`.
-fn chars_in<A: Allocator>(text: &str, lower: Lower, alloc: A) -> Result<Vec<char, A>, AllocFailure> {
-    let mut out = Vec::try_with_capacity_in(text.len(), alloc)?;
-    for (at, ch) in text.char_indices() {
-        if lower == Lower::AsWritten {
-            out.try_reserve(1)?;
-            out.push(ch);
-            continue;
-        }
-        if ch == 'Σ' {
-            out.try_reserve(1)?;
-            out.push(if word_final(text, at) { 'ς' } else { 'σ' });
-            continue;
-        }
-        for lowered in ch.to_lowercase() {
-            out.try_reserve(1)?;
-            out.push(lowered);
-        }
-    }
-    Ok(out)
+fn distance_chars_in<A: Allocator>(
+    a: &str, b: &str, limit: usize, lower: Lower, alloc: A,
+) -> Result<Option<usize>, AllocFailure> {
+    BrandedAlloc::scope(alloc, |cx| {
+        let chars = |text: &str| {
+            let buf = BrandedVec::try_with_capacity_in(cx, text.len())?;
+            let mut out = LinearGuard::new(buf, |v| v.free(cx));
+            for (at, ch) in text.char_indices() {
+                if lower == Lower::AsWritten {
+                    out.try_push(cx, ch).map_err(|e| e.why)?;
+                } else if ch == 'Σ' {
+                    let sigma = if word_final(text, at) { 'ς' } else { 'σ' };
+                    out.try_push(cx, sigma).map_err(|e| e.why)?;
+                } else {
+                    for lowered in ch.to_lowercase() {
+                        out.try_push(cx, lowered).map_err(|e| e.why)?;
+                    }
+                }
+            }
+            Ok::<_, AllocFailure>(out)
+        };
+        let a = chars(a)?;
+        let b = chars(b)?;
+        distance_in(a.as_slice(), b.as_slice(), limit, cx)
+    })
 }
 
 /// std's `map_uppercase_sigma` test, with the properties core lacks approximated (the doc of
@@ -88,12 +89,14 @@ fn word_final(text: &str, at: usize) -> bool {
 
 fn cased_first(chars: impl Iterator<Item = char>) -> bool {
     let ignorable = |ch: char| matches!(ch, '\'' | '.' | ':' | '^' | '`' | '\u{300}'..='\u{36f}');
-    chars.skip_while(|&ch| ignorable(ch)).next().is_some_and(|ch| ch.is_lowercase() || ch.is_uppercase())
+    matches!(chars.skip_while(|&ch| ignorable(ch)).next(), Some(ch) if ch.is_lowercase() || ch.is_uppercase())
 }
 
 /// The distance over code units (bytes when both are ASCII, else `char`s): stdx's
 /// `edit_distance::distance`, three rows in one buffer.
-fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc: A) -> Result<Option<usize>, AllocFailure> {
+fn distance_in<T: PartialEq, A: Allocator>(
+    a: &[T], b: &[T], limit: usize, cx: &BrandedAlloc<'_, A>,
+) -> Result<Option<usize>, AllocFailure> {
     let (mut a, mut b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let min_dist = a.len() - b.len();
     if min_dist > limit {
@@ -122,10 +125,9 @@ fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc
         len: 0,
         additional: usize::MAX,
     })?;
-    let mut rows = Vec::try_with_capacity_in(cells, alloc)?;
-    for _ in 0..cells {
-        rows.push(usize::MAX);
-    }
+    let buf = BrandedVec::try_from_elem_in(cx, usize::MAX, cells)?;
+    let mut guard = LinearGuard::new(buf, |v| v.free(cx));
+    let rows = guard.as_mut_slice();
     let (mut prev_prev, mut prev, mut current) = (0, width, 2 * width);
     for (j, cell) in rows[prev..prev + width].iter_mut().enumerate() {
         *cell = j;

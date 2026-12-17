@@ -12,7 +12,6 @@
 //! and the path columns are laid out in the record's own order as it is written.
 
 use core::fmt;
-use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
@@ -472,16 +471,16 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
             krate: info.krate.0,
             parent: key_word(info.parent),
             name,
-            items: items.try_slice(at, offset_of!(ModuleDeclsRoot, items))?,
-            mods: mods.try_slice(at, offset_of!(ModuleDeclsRoot, mods))?,
-            uses: uses.try_slice(at, offset_of!(ModuleDeclsRoot, uses))?,
-            externs: externs.try_slice(at, offset_of!(ModuleDeclsRoot, externs))?,
-            rules: rules.try_slice(at, offset_of!(ModuleDeclsRoot, rules))?,
-            calls: calls.try_slice(at, offset_of!(ModuleDeclsRoot, calls))?,
-            paths: path_rows.try_slice(at, offset_of!(ModuleDeclsRoot, paths))?,
-            segments: segments.try_slice(at, offset_of!(ModuleDeclsRoot, segments))?,
-            macro_use_names: macro_use_names.try_slice(at, offset_of!(ModuleDeclsRoot, macro_use_names))?,
-            strings: text.try_slice(at, offset_of!(ModuleDeclsRoot, strings))?,
+            items: items.try_slice(at, record_offset!(ModuleDeclsRoot, items))?,
+            mods: mods.try_slice(at, record_offset!(ModuleDeclsRoot, mods))?,
+            uses: uses.try_slice(at, record_offset!(ModuleDeclsRoot, uses))?,
+            externs: externs.try_slice(at, record_offset!(ModuleDeclsRoot, externs))?,
+            rules: rules.try_slice(at, record_offset!(ModuleDeclsRoot, rules))?,
+            calls: calls.try_slice(at, record_offset!(ModuleDeclsRoot, calls))?,
+            paths: path_rows.try_slice(at, record_offset!(ModuleDeclsRoot, paths))?,
+            segments: segments.try_slice(at, record_offset!(ModuleDeclsRoot, segments))?,
+            macro_use_names: macro_use_names.try_slice(at, record_offset!(ModuleDeclsRoot, macro_use_names))?,
+            strings: text.try_slice(at, record_offset!(ModuleDeclsRoot, strings))?,
             has_name: info.name.is_some(),
             no_implicit_prelude: info.no_implicit_prelude,
             pad: 0,

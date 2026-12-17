@@ -10,9 +10,9 @@
 
 use core::fmt;
 use core::hash::BuildHasher;
-use core::mem::{offset_of, size_of_val};
+use core::mem::size_of_val;
 
-use blaze_format_core::{Own, Placed, Writer, WriterOpts};
+use blaze_format_core::{Own, Placed, Slice, Writer, WriterOpts};
 use blaze_hash::{FixedState, FrameMap};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, Arena, LinearGuard, replace_linear};
@@ -245,7 +245,7 @@ impl<'b> TokensBuilder<'b> {
         if range.end < range.start {
             return Err(BuildError::Group { row, what: "a range that ends before it starts" });
         }
-        if self.groups.last().is_some_and(|last| !in_order(*last, range)) {
+        if matches!(self.groups.last(), Some(last) if !in_order(*last, range)) {
             return Err(BuildError::Group {
                 row,
                 what: "a group before one it follows: groups are sorted by start, outer first",
@@ -311,20 +311,28 @@ impl<'b> TokensBuilder<'b> {
         let nodes = Placed::push(&mut out, &self.nodes);
         let groups = Placed::push(&mut out, &self.groups);
         let at = out.next::<TokensRoot>();
-        let field = |offset: usize| at + wide(offset);
+        // record! guarantees padding-free repr(C). Each Slice<T> has the same
+        // offset and length words. Advance in TokensRoot declaration order.
+        let mut next = at;
+        let mut field = || {
+            let here = next;
+            next += wide(size_of::<Slice<u8>>());
+            here
+        };
         let too_far = |_| BuildError::TooLarge { what: "bytes in a relative column offset" };
         let root = TokensRoot {
-            words: words.slice_as(field(offset_of!(TokensRoot, words))).map_err(too_far)?,
-            lexeme_of: lexeme_of.slice_as(field(offset_of!(TokensRoot, lexeme_of))).map_err(too_far)?,
-            ctxs: ctxs.slice_as(field(offset_of!(TokensRoot, ctxs))).map_err(too_far)?,
-            origin_values: origin_values.slice_as(field(offset_of!(TokensRoot, origin_values))).map_err(too_far)?,
-            origin_tags: origin_tags.slice_as(field(offset_of!(TokensRoot, origin_tags))).map_err(too_far)?,
-            joined: joined.slice_as(field(offset_of!(TokensRoot, joined))).map_err(too_far)?,
-            lexeme_ends: lexeme_ends.slice_as(field(offset_of!(TokensRoot, lexeme_ends))).map_err(too_far)?,
-            lexeme_bytes: lexeme_bytes.slice_as(field(offset_of!(TokensRoot, lexeme_bytes))).map_err(too_far)?,
-            nodes: nodes.slice_as(field(offset_of!(TokensRoot, nodes))).map_err(too_far)?,
-            groups: groups.slice_as(field(offset_of!(TokensRoot, groups))).map_err(too_far)?,
+            words: words.slice_as(field()).map_err(too_far)?,
+            lexeme_of: lexeme_of.slice_as(field()).map_err(too_far)?,
+            ctxs: ctxs.slice_as(field()).map_err(too_far)?,
+            origin_values: origin_values.slice_as(field()).map_err(too_far)?,
+            origin_tags: origin_tags.slice_as(field()).map_err(too_far)?,
+            joined: joined.slice_as(field()).map_err(too_far)?,
+            lexeme_ends: lexeme_ends.slice_as(field()).map_err(too_far)?,
+            lexeme_bytes: lexeme_bytes.slice_as(field()).map_err(too_far)?,
+            nodes: nodes.slice_as(field()).map_err(too_far)?,
+            groups: groups.slice_as(field()).map_err(too_far)?,
         };
+        debug_assert_eq!(next, at + wide(size_of::<TokensRoot>()));
         let written = out.push(&root);
         debug_assert_eq!(written, at);
         Ok(out.finish(at).into_bump_slice())

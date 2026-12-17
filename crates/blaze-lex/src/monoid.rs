@@ -42,7 +42,10 @@ impl StackMonoid {
     }
 
     pub const fn from_byte(byte: u8, open: u8, close: u8) -> Self {
-        Self { close: ((byte != open) & (byte == close)) as u32, open: (byte == open) as u32 }
+        Self {
+            close: if byte != open && byte == close { 1 } else { 0 },
+            open: if byte == open { 1 } else { 0 },
+        }
     }
 
     /// A close reaches depth zero exactly when the result is Ok(None).
@@ -129,9 +132,9 @@ pub fn classify_brace_lanes_16(chunk: &[u8; 16]) -> u32 {
 /// Each mask stores one byte per lane, with values of zero or one.
 pub fn classify_brace_masks_16(chunk: &[u8; 16]) -> ([u8; 16], [u8; 16], [u8; 16]) {
     (
-        core::array::from_fn(|lane| (chunk[lane] == b'{') as u8),
-        core::array::from_fn(|lane| (chunk[lane] == b'}') as u8),
-        core::array::from_fn(|lane| hazard(chunk[lane]) as u8),
+        core::array::from_fn(|lane| u8::from(chunk[lane] == b'{')),
+        core::array::from_fn(|lane| u8::from(chunk[lane] == b'}')),
+        core::array::from_fn(|lane| u8::from(hazard(chunk[lane]))),
     )
 }
 
@@ -358,14 +361,19 @@ impl Nesting {
         open: bool,
     ) {
         let result = &mut scan.result;
-        let index = kind as usize;
+        let code: u8 = match kind {
+            BracketKind::Brace => 0,
+            BracketKind::Paren => 1,
+            BracketKind::Bracket => 2,
+        };
+        let index = usize::from(code);
         if open {
             let Some(slot) = self.stack.get_mut(self.depth / 4) else {
                 scan.error = Some(BracketScanError::NestingLimit { at });
                 return;
             };
             let shift = (self.depth % 4) * 2;
-            *slot = (*slot & !(3 << shift)) | ((kind as u8) << shift);
+            *slot = (*slot & !(3 << shift)) | (code << shift);
             self.depths[index] += 1;
             result.max_depths[index] = result.max_depths[index].max(self.depths[index]);
             self.depth += 1;
@@ -375,7 +383,7 @@ impl Nesting {
         if self.depth != 0 {
             self.depth -= 1;
             let shift = (self.depth % 4) * 2;
-            if (self.stack[self.depth / 4] >> shift) & 3 == kind as u8 {
+            if (self.stack[self.depth / 4] >> shift) & 3 == code {
                 result.matched += 1;
                 return;
             }

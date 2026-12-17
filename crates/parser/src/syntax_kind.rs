@@ -14,7 +14,7 @@ pub use self::generated::SyntaxKind;
 impl From<SyntaxKind> for u16 {
     #[inline]
     fn from(k: SyntaxKind) -> u16 {
-        k as u16
+        k.raw()
     }
 }
 

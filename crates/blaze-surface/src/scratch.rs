@@ -26,14 +26,14 @@ pub(crate) fn scratch_map<'a, K, V>(alloc: Alloc<'a>) -> ScratchMap<'a, K, V> {
     fn release<K, V>(#[blaze::consumes] (map, alloc): WithAlloc<'_, Map<K, V>>) {
         map.drop_with(alloc);
     }
-    LinearGuard::new((Map::new(), alloc), release::<K, V> as fn(_))
+    ScratchMap::<K, V>::new((Map::new(), alloc), release::<K, V>)
 }
 
 pub(crate) fn scratch_string(alloc: Alloc<'_>) -> ScratchString<'_> {
     fn release(#[blaze::consumes] (text, alloc): WithAlloc<'_, String>) {
         text.drop_with(alloc);
     }
-    LinearGuard::new((String::new(), alloc), release as fn(_))
+    ScratchString::new((String::new(), alloc), release)
 }
 
 pub(crate) struct ScratchVec<'a, T>(Cleanup<'a, Vec<T>>);
@@ -90,7 +90,7 @@ impl<'a, T> ScratchVec<'a, T> {
         fn release<T>(#[blaze::consumes] (values, alloc): (Vec<T>, Alloc<'_>)) {
             values.drop_with(alloc);
         }
-        Self(LinearGuard::new((values, alloc), release::<T> as fn(_)))
+        Self(Cleanup::<Vec<T>>::new((values, alloc), release::<T>))
     }
 
     pub(crate) fn dedup_by(&mut self, same: impl FnMut(&T, &T) -> bool)

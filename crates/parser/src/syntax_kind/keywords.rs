@@ -195,7 +195,7 @@ const WINDOW2_MASKS: [(u64, u64); 17] = {
 /// An identifier of 1 to 8 bytes as one little-endian word, zero above `bytes.len()`.
 #[inline(always)]
 const fn window_1_to_8(bytes: &[u8]) -> u64 {
-    if bytes.len() == 1 { bytes[0] as u64 } else { window(bytes) }
+    if bytes.len() == 1 { u64::from_le_bytes([bytes[0], 0, 0, 0, 0, 0, 0, 0]) } else { window(bytes) }
 }
 
 /// An identifier of 2 to 15 bytes as two little-endian words `(lo, hi)`, zero above its length.
@@ -219,9 +219,11 @@ fn window2_in(text: &[u8], start: usize, len: usize) -> Option<(u64, u64)> {
     let tail = text.get(start..)?;
     match crate::byte_prefix::<16>(tail) {
         Some(sixteen) => {
-            let raw = u128::from_le_bytes(*sixteen);
+            let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *sixteen;
+            let lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+            let hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
             let (mask_lo, mask_hi) = WINDOW2_MASKS[len];
-            Some(((raw as u64) & mask_lo, ((raw >> 64) as u64) & mask_hi))
+            Some((lo & mask_lo, hi & mask_hi))
         }
         None => Some(window2(tail.get(..len)?)),
     }
@@ -229,7 +231,7 @@ fn window2_in(text: &[u8], start: usize, len: usize) -> Option<(u64, u64)> {
 
 #[inline(always)]
 const fn contextual_slot(lo: u64, hi: u64, len: usize, multiplier: u64) -> usize {
-    ((lo ^ hi.rotate_left(17) ^ len as u64).wrapping_mul(multiplier) >> 56) as usize
+    strict_slot(lo ^ hi.rotate_left(17), len, multiplier)
 }
 
 #[derive(Clone, Copy)]
@@ -293,12 +295,12 @@ const CONTEXTUAL_MULTIPLIER: u64 = {
 
 /// Each slot's entry in [`CONTEXTUAL_ENTRIES`]; an empty slot names the sentinel entry (`len == 0`).
 static CONTEXTUAL_SLOTS: [u8; 256] = {
-    let mut slots = [CONTEXTUAL.len() as u8; 256];
+    let mut slots = [CONTEXTUAL.len().to_le_bytes()[0]; 256];
     let mut i = 0;
     while i < CONTEXTUAL.len() {
         let bytes = CONTEXTUAL[i].0.as_bytes();
         let (lo, hi) = window2(bytes);
-        slots[contextual_slot(lo, hi, bytes.len(), CONTEXTUAL_MULTIPLIER)] = i as u8;
+        slots[contextual_slot(lo, hi, bytes.len(), CONTEXTUAL_MULTIPLIER)] = i.to_le_bytes()[0];
         i += 1;
     }
     slots
@@ -314,7 +316,7 @@ static CONTEXTUAL_ENTRIES: [ContextualEntry; CONTEXTUAL.len() + 1] = {
         entries[i] = ContextualEntry {
             lo,
             hi,
-            len: name.len() as u8,
+            len: name.len().to_le_bytes()[0],
             kind,
             last: contextual_last_edition(until),
         };
@@ -336,7 +338,7 @@ const fn window(bytes: &[u8]) -> u64 {
 
 #[inline(always)]
 const fn pair(bytes: &[u8], at: usize) -> u64 {
-    (bytes[at] as u64 | (bytes[at + 1] as u64) << 8) << (8 * at)
+    u64::from_le_bytes([bytes[at], bytes[at + 1], 0, 0, 0, 0, 0, 0]) << (8 * at)
 }
 
 /// [`window`] of `text[start..start + len]` (`len` 2 to 8) with one 8-byte load, when `text`
@@ -351,7 +353,10 @@ fn window_in(text: &[u8], start: usize, len: usize) -> u64 {
 
 #[inline(always)]
 const fn strict_slot(window: u64, len: usize, multiplier: u64) -> usize {
-    ((window ^ len as u64).wrapping_mul(multiplier) >> 56) as usize
+    // Each keyword occupies at most 16 bytes. The hash uses its high byte as the slot.
+    let length = u64::from_le_bytes([len.to_le_bytes()[0], 0, 0, 0, 0, 0, 0, 0]);
+    let slot = (window ^ length).wrapping_mul(multiplier).to_be_bytes()[0];
+    crate::wide(u32::from_le_bytes([slot, 0, 0, 0]))
 }
 
 #[derive(Clone, Copy)]
@@ -400,11 +405,11 @@ const STRICT_MULTIPLIER: u64 = {
 /// Each slot's entry in [`STRICT_ENTRIES`]; an empty slot names the last entry, whose length
 /// (0) no looked-up identifier has.
 static STRICT_SLOTS: [u8; 256] = {
-    let mut slots = [STRICT.len() as u8; 256];
+    let mut slots = [STRICT.len().to_le_bytes()[0]; 256];
     let mut i = 0;
     while i < STRICT.len() {
         let bytes = STRICT[i].0.as_bytes();
-        slots[strict_slot(window(bytes), bytes.len(), STRICT_MULTIPLIER)] = i as u8;
+        slots[strict_slot(window(bytes), bytes.len(), STRICT_MULTIPLIER)] = i.to_le_bytes()[0];
         i += 1;
     }
     slots
@@ -416,7 +421,7 @@ static STRICT_ENTRIES: [StrictEntry; STRICT.len() + 1] = {
     let mut i = 0;
     while i < STRICT.len() {
         let (name, kind, since) = STRICT[i];
-        let (window, len) = (window(name.as_bytes()), name.len() as u8);
+        let (window, len) = (window(name.as_bytes()), name.len().to_le_bytes()[0]);
         entries[i] = StrictEntry { window, len, kind, since };
         i += 1;
     }
@@ -460,7 +465,7 @@ pub(super) fn strict_in(
 pub(crate) fn ident_window(text: &[u8], start: usize, len: usize) -> u64 {
     debug_assert!((1..=8).contains(&len));
     match len {
-        1 => text[start] as u64,
+        1 => u64::from(text[start]),
         _ => window_in(text, start, len),
     }
 }
@@ -479,14 +484,14 @@ pub(crate) fn strict_by_window(window: u64, len: usize, edition: Edition) -> Opt
 /// lexer gives an identifier.
 #[inline]
 pub(crate) fn is_strict_kind(kind: SyntaxKind) -> bool {
-    STRICT_KINDS.get(kind as u16 as usize).copied().unwrap_or(false)
+    STRICT_KINDS.get(kind.index()).copied().unwrap_or(false)
 }
 
-static STRICT_KINDS: [bool; SyntaxKind::__LAST as usize + 1] = {
-    let mut kinds = [false; SyntaxKind::__LAST as usize + 1];
+static STRICT_KINDS: [bool; SyntaxKind::__LAST.index() + 1] = {
+    let mut kinds = [false; SyntaxKind::__LAST.index() + 1];
     let mut i = 0;
     while i < STRICT.len() {
-        kinds[STRICT[i].1 as u16 as usize] = true;
+        kinds[STRICT[i].1.index()] = true;
         i += 1;
     }
     kinds
@@ -494,16 +499,16 @@ static STRICT_KINDS: [bool; SyntaxKind::__LAST as usize + 1] = {
 
 #[inline(always)]
 fn strict_window(window: u64, len: usize, edition: Edition) -> Option<SyntaxKind> {
-    let entry = STRICT_ENTRIES[STRICT_SLOTS[strict_slot(window, len, STRICT_MULTIPLIER)] as usize];
-    let found = entry.window == window && entry.len as usize == len && entry.since <= edition;
+    let entry = STRICT_ENTRIES[usize::from(STRICT_SLOTS[strict_slot(window, len, STRICT_MULTIPLIER)])];
+    let found = entry.window == window && usize::from(entry.len) == len && entry.since <= edition;
     found.then_some(entry.kind)
 }
 
 #[inline(always)]
 fn contextual_window(lo: u64, hi: u64, len: usize, edition: Edition) -> Option<SyntaxKind> {
     let entry = CONTEXTUAL_ENTRIES
-        [CONTEXTUAL_SLOTS[contextual_slot(lo, hi, len, CONTEXTUAL_MULTIPLIER)] as usize];
-    let found = entry.lo == lo && entry.hi == hi && entry.len as usize == len && edition <= entry.last;
+        [usize::from(CONTEXTUAL_SLOTS[contextual_slot(lo, hi, len, CONTEXTUAL_MULTIPLIER)])];
+    let found = entry.lo == lo && entry.hi == hi && usize::from(entry.len) == len && edition <= entry.last;
     found.then_some(entry.kind)
 }
 

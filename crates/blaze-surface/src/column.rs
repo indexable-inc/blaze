@@ -52,7 +52,7 @@ impl<'a> Layout<'a> {
         let misplaced = || invalid("a table outside its writer position");
         let expected = start.checked_add_signed(-i64::from(field.offset)).ok_or_else(misplaced)?;
         let index = usize::try_from(expected).map_err(|_| misplaced())?;
-        if self.buffer.get(index..).map(<[u8]>::as_ptr) != Some(core::ptr::from_ref(field).cast()) {
+        if self.buffer.get(index..).map(<[u8]>::as_ptr) != Some(core::ptr::addr_of!(*field).cast()) {
             return Err(misplaced());
         }
         let rows = field.follow(self.buffer)?;
@@ -111,7 +111,7 @@ impl Text {
 pub(crate) fn at_of(bytes: &[u8], buffer: &[u8]) -> u64 {
     // Record::check can be called with unrelated slices. Compare byte positions
     // without assuming common provenance, even for an empty slice at the end.
-    let at = buffer.partition_point(|byte| core::ptr::from_ref(byte) < bytes.as_ptr());
+    let at = buffer.partition_point(|byte| core::ptr::addr_of!(*byte) < bytes.as_ptr());
     at.widen_to::<u64>()
 }
 

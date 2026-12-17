@@ -183,8 +183,9 @@ fn sized<T>(x: &T, out: &mut dyn Put, plant: TextPlant) {
     // One constant per type, its own form found first: a type with one is never reflected on,
     // so a field reflection cannot read (`NonNull`'s pattern type in a `Vec`) is never asked.
     let form: Form = const { form::<T>() };
+    let at: *const T = x;
     // SAFETY: the form was read from T's own reflection; x is live and aligned.
-    unsafe { walk(form, ptr::from_ref(x).cast::<u8>(), out, plant) }
+    unsafe { walk(form, at.cast::<u8>(), out, plant) }
 }
 
 /// A field: its name (a tuple's is its index), its offset in its parent, and its type's

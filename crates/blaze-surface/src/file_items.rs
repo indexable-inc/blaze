@@ -25,7 +25,6 @@
 //! (rule 25).
 
 use core::fmt;
-use core::mem::offset_of;
 use core::ops::Deref;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
@@ -753,7 +752,7 @@ fn fault_of(
     let inside = |range: Range| forwards(range) && range.end <= len;
     if !item.own_ranges().into_iter().flatten().all(inside)
         || item.signature.start != 0
-        || item.body.is_some_and(|body| body.start < item.signature.end)
+        || item.body.map_or(false, |body| body.start < item.signature.end)
     {
         return Some(Fault::Range);
     }
@@ -913,11 +912,11 @@ impl FileItems<'_> {
         let own_flags = self.file_flags;
         finish_with(out, "FileItems column offset", |at| Ok(FileItemsRoot {
             file,
-            items: items.try_slice(at, offset_of!(FileItemsRoot, items))?,
-            attrs: attrs.try_slice(at, offset_of!(FileItemsRoot, attrs))?,
-            errors: errors.try_slice(at, offset_of!(FileItemsRoot, errors))?,
-            names: names.try_slice(at, offset_of!(FileItemsRoot, names))?,
-            messages: messages.try_slice(at, offset_of!(FileItemsRoot, messages))?,
+            items: items.try_slice(at, record_offset!(FileItemsRoot, items))?,
+            attrs: attrs.try_slice(at, record_offset!(FileItemsRoot, attrs))?,
+            errors: errors.try_slice(at, record_offset!(FileItemsRoot, errors))?,
+            names: names.try_slice(at, record_offset!(FileItemsRoot, names))?,
+            messages: messages.try_slice(at, record_offset!(FileItemsRoot, messages))?,
             file_attrs,
             own_flags,
             flags,

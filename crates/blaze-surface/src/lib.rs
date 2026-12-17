@@ -52,6 +52,25 @@
 #[cfg(not(test))]
 extern crate std;
 
+// Compute each record offset at compile time, including on Stage-0. Project
+// the actual field so layout changes cannot leave a numeric offset behind.
+macro_rules! record_offset {
+    ($record:ty, $field:ident) => {{
+        const OFFSET: usize = {
+            let slot = core::mem::MaybeUninit::<$record>::uninit();
+            let base = slot.as_ptr();
+            // SAFETY: the raw projection neither reads nor borrows the uninitialized
+            // field. Both byte pointers are in the same slot and the field is at
+            // or after its base, so the distance is nonnegative and fits isize.
+            let bytes = unsafe {
+                core::ptr::addr_of!((*base).$field).cast::<u8>().offset_from(base.cast::<u8>())
+            };
+            usize::from_ne_bytes(bytes.to_ne_bytes())
+        };
+        OFFSET
+    }};
+}
+
 mod column;
 mod crate_graph;
 mod crate_root;

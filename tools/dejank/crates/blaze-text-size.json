@@ -2,7 +2,7 @@
   "crate": "blaze-text-size",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3926,
+  "last_pr": 4170,
   "fixed": [
     {
       "pr": 3926,
@@ -15,6 +15,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P3",
       "summary": "Audit text arithmetic and UTF-8 range contracts",
@@ -22,6 +23,7 @@
       "files": []
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P3",
       "summary": "Audit UTF-8 offsets and range interfaces",
@@ -39,6 +41,7 @@
     "TextSize and TextRange arithmetic is wrap-safe in release builds and exposes fallible UTF-8-safe slicing helpers (#3926).",
     "H183 static review found no remaining P0 or P1 issues. Infallible constructors, conversions, operators and indexing preserve their documented bounds. No compilation or tests ran.",
     "H215 rechecked overflow, inverted bounds, UTF-8 slicing and Stage-0 syntax. No source change needed. Static review only.",
-    "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found."
+    "H286 static review only. No requested Stage-0 calls or cap vector or box teardown found.",
+    "H351 Static review found no production casts targeted by blaze_edition_as_cast, stored allocator vectors or listed Stage-0 traps. No source changes, compilation or tests."
   ]
 }

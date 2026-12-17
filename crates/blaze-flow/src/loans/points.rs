@@ -2,16 +2,16 @@
 //! even in disconnected blocks, so reverse postorder covers the whole DFS forest.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
 use core::alloc::Allocator;
 
 use super::solver::{Exhausted, Meter};
+use crate::ScratchVec;
 use crate::flow::{Flow, Point, Stmt};
 
 pub(super) struct Points<A: Allocator> {
-    offsets: Vec<usize, A>,
-    edges: Vec<usize, A>,
-    postorder: Vec<usize, A>,
+    offsets: ScratchVec<usize, A>,
+    edges: ScratchVec<usize, A>,
+    postorder: ScratchVec<usize, A>,
     cycles: Option<Ready<A>>,
 }
 
@@ -20,20 +20,20 @@ pub(super) struct Points<A: Allocator> {
 /// at most six word operations to locate, independent of the distance between
 /// the changed points. No ready entry can occur twice.
 struct Ready<A: Allocator> {
-    rank: Vec<usize, A>,
+    rank: ScratchVec<usize, A>,
     // At rank r, largest exclusive end of a back-edge interval starting at or before r.
-    back_until: Vec<usize, A>,
-    levels: Vec<usize, A>,
-    bits: Vec<u64, A>,
+    back_until: ScratchVec<usize, A>,
+    levels: ScratchVec<usize, A>,
+    bits: ScratchVec<u64, A>,
 }
 
 impl<A: Allocator + Copy> Ready<A> {
     fn new(postorder: &[usize], offsets: &[usize], edges: &[usize], alloc: A) -> Self {
-        let mut rank = Vec::from_elem_in(0, postorder.len(), alloc);
+        let mut rank = ScratchVec::from_elem_in(0, postorder.len(), alloc);
         for (i, &point) in postorder.iter().rev().enumerate() {
             rank[point] = i;
         }
-        let mut back_until = Vec::from_elem_in(0, postorder.len(), alloc);
+        let mut back_until = ScratchVec::from_elem_in(0, postorder.len(), alloc);
         for (p, &from) in rank.iter().enumerate() {
             for &q in &edges[offsets[p]..offsets[p + 1]] {
                 let to = rank[q];
@@ -45,8 +45,8 @@ impl<A: Allocator + Copy> Ready<A> {
             end = end.max(*interval);
             *interval = end;
         }
-        let mut levels = Vec::new_in(alloc);
-        let mut bits = Vec::new_in(alloc);
+        let mut levels = ScratchVec::new_in(alloc);
+        let mut bits = ScratchVec::new_in(alloc);
         let mut count = postorder.len();
         loop {
             let start = bits.len();
@@ -68,7 +68,7 @@ impl<A: Allocator + Copy> Ready<A> {
         for &start in self.levels.iter().rev() {
             let word = self.bits[start + index];
             if word == 0 { return None; }
-            index = index * 64 + word.trailing_zeros() as usize;
+            index = index * 64 + crate::wide(word.trailing_zeros());
         }
         let rank = index;
         for &start in &self.levels {
@@ -98,11 +98,11 @@ impl<A: Allocator + Copy> Points<A> {
         // Count and fill the CSR rows, initialise marks, and enter and finish each
         // point once. The edges are charged for counting, filling and DFS separately.
         meter.charge(points.saturating_mul(6))?;
-        let mut offsets = Vec::with_capacity_in(points + 1, alloc);
+        let mut offsets = ScratchVec::with_capacity_in(points + 1, alloc);
         offsets.push(0usize);
         let mut edge_count = 0usize;
         for s in 0..flow.stmts.len() {
-            let stmt = Stmt(s as u32);
+            let stmt = Stmt(crate::low32(s));
             let before = edge_count;
             edge_count += 1;
             offsets.push(edge_count);
@@ -110,9 +110,9 @@ impl<A: Allocator + Copy> Points<A> {
             meter.charge((edge_count - before).saturating_mul(3))?;
             offsets.push(edge_count);
         }
-        let mut edges = Vec::with_capacity_in(edge_count, alloc);
+        let mut edges = ScratchVec::with_capacity_in(edge_count, alloc);
         for s in 0..flow.stmts.len() {
-            let stmt = Stmt(s as u32);
+            let stmt = Stmt(crate::low32(s));
             edges.push(Point::mid(stmt).index());
             flow.for_each_succ(stmt, |to| edges.push(Point::start(to).index()));
         }
@@ -121,10 +121,10 @@ impl<A: Allocator + Copy> Points<A> {
         // still on the stack is exactly a cycle, including in disconnected code.
         #[derive(Clone, Copy, PartialEq)]
         enum Mark { New, Visiting, Done }
-        let mut marks = Vec::with_capacity_in(points, alloc);
+        let mut marks = ScratchVec::with_capacity_in(points, alloc);
         marks.resize(points, Mark::New);
-        let mut stack = Vec::with_capacity_in(points, alloc);
-        let mut pending = Vec::with_capacity_in(points, alloc);
+        let mut stack = ScratchVec::with_capacity_in(points, alloc);
+        let mut pending = ScratchVec::with_capacity_in(points, alloc);
         let mut acyclic = true;
         for root in 0..points {
             if marks[root] != Mark::New {
@@ -169,7 +169,7 @@ impl<A: Allocator + Copy> Points<A> {
     /// the point first runs. Any subsequent change would have to cross this rank
     /// backwards, and the scheduler always takes the lowest ready rank first.
     pub(super) fn can_revisit(&self, p: usize) -> bool {
-        self.cycles.as_ref().is_some_and(|ready| {
+        self.cycles.as_ref().map_or(false, |ready| {
             let rank = ready.rank[p];
             rank < ready.back_until[rank]
         })

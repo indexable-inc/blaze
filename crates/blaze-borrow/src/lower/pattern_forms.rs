@@ -51,6 +51,7 @@
 //! mark), so a move out of it is refused (E0508; blaze-flow moves.rs `move_out`).
 
 use blaze_flow::flow::{Block, BorrowKind, Local, Place, Proj, StmtKind};
+use blaze_flow::ScratchVec;
 use blaze_own::{BTreeSet, Vec};
 use blaze_typeck::{ExprId, List, Mutbl, Name, PNode, Pat, PatId};
 use core::alloc::Allocator;
@@ -106,14 +107,14 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             no_peel: bool,
             explicit_ref: bool,
         }
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
+        let mut todo: ScratchVec<PatId, A> = ScratchVec::new_in(self.alloc);
         let mut binds = BTreeSet::new_in(self.alloc);
         let mut no_peel = BTreeSet::new_in(self.alloc);
         // A standalone binding has neither alternatives nor projections to index.
         if matches!(self.pattern(root)?, Pat::Bind { sub: None, .. } | Pat::Wild) {
             return Ok((binds, no_peel));
         }
-        let mut pending: Vec<Subtree, A> = Vec::new_in(self.alloc);
+        let mut pending: ScratchVec<Subtree, A> = ScratchVec::new_in(self.alloc);
         let mut firsts: blaze_own::BTreeMap<Name, PatId, A> = blaze_own::BTreeMap::new_in(self.alloc);
         // Pending siblings below this depth are outside the outermost or-pattern.
         let mut outside = None;
@@ -153,7 +154,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             pending.push(subtree);
             // When only outside siblings remain, fold each completed subtree
             // into its parent once, even along deeply nested field projections.
-            while pending.last().is_some_and(|s| s.siblings == todo.len()) {
+            while pending.last().map_or(false, |s| s.siblings == todo.len()) {
                 let Some(done) = pending.pop() else { return self.refuse_pat(Form::Malformed, q) };
                 if done.binds {
                     binds.insert(done.pat);
@@ -182,7 +183,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         if let Some(l) = previous {
             // The alternatives agree on the type (rules/pat.rs checks each against the scrutinee
             // and unifies a name's bindings); a disagreement here is a malformed table.
-            let same = match self.local_ty.get(l as usize).map(|t| t.ty) {
+            let same = match self.local_ty.get(crate::index32(l)).map(|t| t.ty) {
                 Some(pt) if pt == lt.ty => true,
                 Some(pt) => self.same_up_to_alias(pt, lt.ty, root)?,
                 None => false,
@@ -255,7 +256,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         place: Place,
         ty: TyD,
         mode: u8,
-        stack: &mut Vec<BindItem, A>,
+        stack: &mut ScratchVec<BindItem, A>,
         binds: &BTreeSet<PatId, A>,
     ) -> Result<(), Refusal> {
         let body = self.body;
@@ -265,7 +266,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         if !binds.contains(&p) {
             return Ok(());
         }
-        let mut blocks: Vec<Block, A> = Vec::with_capacity_in(list.len(), self.alloc);
+        let mut blocks: ScratchVec<Block, A> = ScratchVec::with_capacity_in(list.len(), self.alloc);
         for _ in list {
             blocks.push(self.b.block());
         }
@@ -298,7 +299,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         place: Place,
         ty: TyD,
         mode: u8,
-        stack: &mut Vec<BindItem, A>,
+        stack: &mut ScratchVec<BindItem, A>,
         binds: &BTreeSet<PatId, A>,
     ) -> Result<(), Refusal> {
         let root = self.body.root;
@@ -314,7 +315,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         let Ok(n) = u32::try_from(es.len()) else {
             return self.refuse_pat(Form::Bound, p);
         };
-        if rest.is_some_and(|r| r >= n) {
+        if rest.map_or(false, |r| r >= n) {
             return self.refuse_pat(Form::Malformed, p);
         }
         let fixed = n - u32::from(rest.is_some());

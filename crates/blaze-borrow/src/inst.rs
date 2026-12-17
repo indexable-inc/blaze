@@ -26,7 +26,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_flow::flow::Origin;
+use blaze_flow::{ScratchVec, flow::Origin};
 use blaze_own::{FixedVec, Vec};
 use blaze_query::Answer;
 use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, RegionsUnread};
@@ -330,10 +330,10 @@ pub(crate) enum TypeAt<'c> {
 }
 
 /// Contiguous inline-first buffer: zero heap allocation up to `N` items, spilling to a single
-/// `Vec<T, A>` only past `N`. Always exposes a contiguous slice for `env_types`, inputs, clauses.
+/// `ScratchVec<T, A>` only past `N`. Always exposes a contiguous slice for `env_types`, inputs, clauses.
 pub(crate) enum SmallBuf<T, const N: usize, A: Allocator> {
     Inline { buf: FixedVec<T, N>, alloc: A },
-    Heap(Vec<T, A>),
+    Heap(ScratchVec<T, A>),
 }
 
 impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
@@ -391,7 +391,7 @@ impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
         let Self::Inline { buf, alloc } = self else { return };
         let alloc = *alloc;
         let cap = N.saturating_mul(2).max(buf.len().saturating_add(extra));
-        let mut v = Vec::with_capacity_in(cap, alloc);
+        let mut v = ScratchVec::with_capacity_in(cap, alloc);
         while !buf.is_empty() {
             v.push(buf.remove_shift(0));
         }
@@ -459,9 +459,9 @@ impl<T: Copy, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
 /// `truncate` and `clear` reclaim space without per-environment allocation.
 /// `types` stays inline up to 16 entries so typical calls never allocate on the heap for it.
 pub struct Envs<'c, A: Allocator> {
-    envs: Vec<EnvMeta, A>,
-    regs: Vec<Option<Reg>, A>,
-    late: Vec<(u32, u32, Origin), A>,
+    envs: ScratchVec<EnvMeta, A>,
+    regs: ScratchVec<Option<Reg>, A>,
+    late: ScratchVec<(u32, u32, Origin), A>,
     types: SmallBuf<Option<Side<'c>>, 16, A>,
     changes: SmallBuf<Change<'c>, 4, A>,
     free_change: usize,
@@ -472,14 +472,14 @@ pub struct Envs<'c, A: Allocator> {
 
 /// Lifetime-free storage pools of [`Envs`], moved in and out of [`crate::CallScratch`].
 pub(crate) struct EnvPools<A: Allocator> {
-    envs: Vec<EnvMeta, A>,
-    regs: Vec<Option<Reg>, A>,
-    late: Vec<(u32, u32, Origin), A>,
+    envs: ScratchVec<EnvMeta, A>,
+    regs: ScratchVec<Option<Reg>, A>,
+    late: ScratchVec<(u32, u32, Origin), A>,
 }
 
 impl<A: Allocator + Copy> EnvPools<A> {
     pub(crate) fn new_in(alloc: A) -> Self {
-        Self { envs: Vec::new_in(alloc), regs: Vec::new_in(alloc), late: Vec::new_in(alloc) }
+        Self { envs: ScratchVec::new_in(alloc), regs: ScratchVec::new_in(alloc), late: ScratchVec::new_in(alloc) }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -525,9 +525,9 @@ fn late_origin(late: &[(u32, u32, Origin)], binder: u32, var: u32) -> Option<Ori
 impl<'c, A: Allocator + Copy> Envs<'c, A> {
     pub fn new_in(alloc: A) -> Envs<'c, A> {
         Envs {
-            envs: Vec::new_in(alloc),
-            regs: Vec::new_in(alloc),
-            late: Vec::new_in(alloc),
+            envs: ScratchVec::new_in(alloc),
+            regs: ScratchVec::new_in(alloc),
+            late: ScratchVec::new_in(alloc),
             types: SmallBuf::new_in(alloc),
             changes: SmallBuf::new_in(alloc),
             free_change: END_CHANGE,
@@ -580,7 +580,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         let meta = self.envs.get(env.index())?;
         // Only impl roots have contiguous cache keys. Never compare forks
         // using their underlying root's (possibly newer) substitution.
-        if meta.delta.is_some_and(|d| d.parent.is_some()) {
+        if meta.delta.map_or(false, |d| d.parent.is_some()) {
             return None;
         }
         self.regs.get(range_of(meta.regs_start, meta.regs_len)?)
@@ -588,14 +588,14 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
 
     pub(crate) fn env_types(&self, env: EnvId) -> Option<&[Option<Side<'c>>]> {
         let meta = self.envs.get(env.index())?;
-        if meta.delta.is_some_and(|d| d.parent.is_some()) {
+        if meta.delta.map_or(false, |d| d.parent.is_some()) {
             return None;
         }
         self.types.get(range_of(meta.types_start, meta.types_len)?)
     }
 
     pub(crate) fn all_types_bound(&self, env: EnvId) -> bool {
-        self.envs.get(env.index()).is_some_and(|meta| meta.open_types == 0)
+        self.envs.get(env.index()).map_or(false, |meta| meta.open_types == 0)
     }
 
     pub(crate) fn all_impl_bound(&self, env: EnvId, lifetimes: u32) -> bool {
@@ -612,9 +612,9 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
 
     pub(crate) fn truncate(&mut self, len: usize) {
         if let Some(first_dropped) = self.envs.get(len) {
-            self.regs.truncate(first_dropped.regs_mark as usize);
-            self.late.truncate(first_dropped.late_start as usize);
-            self.types.truncate(first_dropped.types_mark as usize);
+            self.regs.truncate(crate::index32(first_dropped.regs_mark));
+            self.late.truncate(crate::index32(first_dropped.late_start));
+            self.types.truncate(crate::index32(first_dropped.types_mark));
             // A committed parent write may follow a discarded child write
             // in the pool. Reclaim by ownership, never by allocation time.
             for env in self.envs.iter().skip(len) {
@@ -630,7 +630,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
                 }
             }
         }
-        if self.owner.is_some_and(|id| id.index() >= len) {
+        if self.owner.map_or(false, |id| id.index() >= len) {
             self.owner = None;
         }
         self.envs.truncate(len);
@@ -835,13 +835,13 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
             Binding::Region(i, r) => {
                 env.open_regs -= 1;
                 if dense {
-                    self.regs[env.regs_start as usize + i as usize] = Some(r);
+                    self.regs[crate::index32(env.regs_start) + crate::index32(i)] = Some(r);
                 }
             }
             Binding::Type(i, t) => {
                 env.open_types -= 1;
                 if dense {
-                    self.types.as_mut_slice()[env.types_start as usize + i as usize] = Some(t);
+                    self.types.as_mut_slice()[crate::index32(env.types_start) + crate::index32(i)] = Some(t);
                 }
             }
         }
@@ -976,7 +976,7 @@ enum Lifetimes<'c> {
     Early(u32),
 }
 
-/// Push/clear/reserve sink shared by `Vec` (`instantiate_into`) and `SmallBuf` (`call_in`).
+/// Shared sink for public output vectors, lowering scratch and inline call buffers.
 pub(crate) trait PushBuf<T> {
     fn clear_buf(&mut self);
     fn reserve_buf(&mut self, additional: usize);
@@ -984,6 +984,21 @@ pub(crate) trait PushBuf<T> {
 }
 
 impl<T, A: Allocator> PushBuf<T> for Vec<T, A> {
+    #[inline]
+    fn clear_buf(&mut self) {
+        self.clear();
+    }
+    #[inline]
+    fn reserve_buf(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+    #[inline]
+    fn push_buf(&mut self, value: T) {
+        self.push(value);
+    }
+}
+
+impl<T, A: Allocator> PushBuf<T> for ScratchVec<T, A> {
     #[inline]
     fn clear_buf(&mut self) {
         self.clear();
@@ -1217,7 +1232,16 @@ pub fn split_fn_col_into<'c, A: Allocator>(
     col: ColView<'c>,
     inputs_out: &mut Vec<Typed<'c>, A>,
 ) -> Result<Typed<'c>, Refused> {
-    inputs_out.clear();
+    split_fn_col_buf(types, item, col, inputs_out)
+}
+
+pub(crate) fn split_fn_col_buf<'c>(
+    types: &dyn RegionTypes,
+    item: ItemKey,
+    col: ColView<'c>,
+    inputs_out: &mut impl PushBuf<Typed<'c>>,
+) -> Result<Typed<'c>, Refused> {
+    inputs_out.clear_buf();
     let root = col.ty();
     let kids = types.kids(root).map_err(|unknown| Refused::Count { item, unknown })?;
     let n = kids.len();
@@ -1233,9 +1257,9 @@ pub fn split_fn_col_into<'c, A: Allocator>(
     };
     let output = n - 1;
     let capacity = pool_end(0, output).ok_or(Refused::Malformed { item, node: root, what: Bad::StepBound })?;
-    inputs_out.reserve(capacity);
+    inputs_out.reserve_buf(capacity);
     for k in 0..output {
-        inputs_out.push(typed(k)?);
+        inputs_out.push_buf(typed(k)?);
     }
     typed(output)
 }

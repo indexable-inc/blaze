@@ -2,7 +2,7 @@
   "crate": "blaze-surface",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 3943,
+  "last_pr": 4170,
   "fixed": [
     {
       "pr": 3902,
@@ -43,6 +43,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P1",
       "summary": "Handle invalid source spans and unrepresentable record offsets",
@@ -68,6 +69,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P1",
       "summary": "Avoid repeated visibility and ready-set scans",
@@ -79,6 +81,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Preserve image alignment and duplicate impl diagnostics",
@@ -91,6 +94,7 @@
       ]
     },
     {
+      "pr": 4170,
       "lane": "H286",
       "severity": "P2",
       "summary": "Brand temporary record columns and digest buffers and remove pointer addr calls",
@@ -130,7 +134,8 @@
     "crate_graph, file_items, impl_index, and lang_items readers enforce fail-closed checked bounds, non-overlapping layouts, strict ordering, and valid invariants up front (#3943).",
     "H183 source review found no remaining P0/P1 issues. Compact table constructors now return Result. A crates-wide search found only internal test callers, which were adapted. Infallible graph accessors require indices from the same validated graph. No compilation or runtime checks ran.",
     "H215 static review only. The crate uses flat records and iterative graph walks. Compilation and runtime checks remain pending.",
-    "H286 static review only. No BrandedStore API or surface cap::Box owner was found. Public builder and path types, derives and DropWith<Alloc> signatures remain unchanged. LinksBuilder, OwnedFileItems, CrateImpls and other escaping scratch owners also retain their existing allocator contracts."
-  ],
-  "lane": "H286"
+    "H286 static review only. No BrandedStore API or surface cap::Box owner was found. Public builder and path types, derives and DropWith<Alloc> signatures remain unchanged. LinksBuilder, OwnedFileItems, CrateImpls and other escaping scratch owners also retain their existing allocator contracts.",
+    "H351 Project fields from a MaybeUninit record and compute byte offsets without reading the record. Use explicit integer conversions and enum matches for graph and wire data, and map_or for optional predicates. Static review covered production casts and Stage-0 calls. Existing scratch vectors use cap storage. Direct offset_of! calls were removed from production code, but external blaze-format-core record! and field! expansions still depend on offset_of!. No compilation or tests.",
+    "H351 P2 files under crates/blaze-surface/src include column.rs, crate_graph.rs, crate_root.rs, crate_root/in_place.rs, file_items.rs, impl_index.rs, impl_row.rs, key_index.rs, lang_items.rs, lib.rs, macro_def.rs, module_decls.rs, module_scope.rs, names.rs, scratch.rs, shape.rs, through_scratch.rs."
+  ]
 }

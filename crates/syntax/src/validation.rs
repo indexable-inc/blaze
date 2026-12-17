@@ -344,7 +344,7 @@ fn validate_path_keywords<'t>(
         // Siblings in nested pathless lists share the same prefix search. Keep only
         // enclosing lists in preorder, with the innermost shared list on top.
         let range = path.syntax().text_range();
-        while prefixes.last().is_some_and(|(list, _)| !list.text_range().contains_range(range)) {
+        while prefixes.last().map_or(false, |(list, _)| !list.text_range().contains_range(range)) {
             prefixes.pop();
         }
         let cached = prefixes.last().copied();
@@ -484,7 +484,7 @@ fn validate_let_expr<'t>(
     // A left-associated chain of N lets otherwise checks N + (N-1) + ... parents.
     // In preorder, a binary ancestor left behind can never be visited again.
     let range = let_.syntax().text_range();
-    while chains.last().is_some_and(|(node, _)| !node.text_range().contains_range(range)) {
+    while chains.last().map_or(false, |(node, _)| !node.text_range().contains_range(range)) {
         chains.pop();
     }
     let cached = chains.last().copied();

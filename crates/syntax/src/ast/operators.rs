@@ -66,25 +66,32 @@ pub enum ArithOp {
     BitAnd,
 }
 
-impl ArithOp {
-    /// Every operator, in declaration order: persisted codes index into it.
-    pub const ALL: [ArithOp; 10] = [
-        ArithOp::Add,
-        ArithOp::Mul,
-        ArithOp::Sub,
-        ArithOp::Div,
-        ArithOp::Rem,
-        ArithOp::Shl,
-        ArithOp::Shr,
-        ArithOp::BitXor,
-        ArithOp::BitOr,
-        ArithOp::BitAnd,
-    ];
+// Keep both directions of the persisted arithmetic codes const without indexing
+// with a narrowed input. Binary and compound assignment codes share this table.
+macro_rules! arithmetic_codes {
+    ($($op:ident = $code:literal),+ $(,)?) => {
+        impl ArithOp {
+            /// Every operator, in declaration order.
+            pub const ALL: [ArithOp; 10] = [$(Self::$op),+];
 
-    /// Its place in [`ArithOp::ALL`]: a persisted code, which never changes.
-    pub const fn code(self) -> u32 {
-        self as u32
-    }
+            /// Its place in [`ArithOp::ALL`]: a persisted code, which never changes.
+            pub const fn code(self) -> u32 {
+                match self { $(Self::$op => $code),+ }
+            }
+
+            const fn decode(code: u32) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$op),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+arithmetic_codes! {
+    Add = 0, Mul = 1, Sub = 2, Div = 3, Rem = 4,
+    Shl = 5, Shr = 6, BitXor = 7, BitOr = 8, BitAnd = 9,
 }
 
 impl BinaryOp {
@@ -99,9 +106,13 @@ impl BinaryOp {
             BinaryOp::LogicOp(LogicOp::And) => 0,
             BinaryOp::LogicOp(LogicOp::Or) => 1,
             BinaryOp::ArithOp(op) => 2 + op.code(),
-            BinaryOp::CmpOp(CmpOp::Eq { negated }) => 12 + negated as u32,
+            BinaryOp::CmpOp(CmpOp::Eq { negated }) => if negated { 13 } else { 12 },
             BinaryOp::CmpOp(CmpOp::Ord { ordering, strict }) => {
-                14 + 2 * ordering as u32 + strict as u32
+                let base = match ordering {
+                    Ordering::Less => 14,
+                    Ordering::Greater => 16,
+                };
+                if strict { base + 1 } else { base }
             }
             BinaryOp::Assignment { op: None } => 18,
             BinaryOp::Assignment { op: Some(op) } => 19 + op.code(),
@@ -115,14 +126,20 @@ impl BinaryOp {
         Some(match code {
             0 => BinaryOp::LogicOp(LogicOp::And),
             1 => BinaryOp::LogicOp(LogicOp::Or),
-            2..12 => BinaryOp::ArithOp(ArithOp::ALL[code as usize - 2]),
+            2..12 => {
+                let Some(op) = ArithOp::decode(code - 2) else { return None };
+                BinaryOp::ArithOp(op)
+            }
             12 | 13 => BinaryOp::CmpOp(CmpOp::Eq { negated: code == 13 }),
             14..18 => BinaryOp::CmpOp(CmpOp::Ord {
                 ordering: if code >= 16 { Ordering::Greater } else { Ordering::Less },
                 strict: code % 2 == 1,
             }),
             18 => BinaryOp::Assignment { op: None },
-            19..29 => BinaryOp::Assignment { op: Some(ArithOp::ALL[code as usize - 19]) },
+            19..29 => {
+                let Some(op) = ArithOp::decode(code - 19) else { return None };
+                BinaryOp::Assignment { op: Some(op) }
+            }
             29 => BinaryOp::Coalesce,
             30 => BinaryOp::Pipe,
             _ => return None,

@@ -623,7 +623,7 @@ fn n_attached_trivias<'a>(
     while let Some((i, (kind, text))) = trivias.next() {
         if kind == WHITESPACE && text.contains("\n\n") {
             // A blank line may still separate two outer doc comments.
-            let outer = trivias.peek().is_some_and(|(_, (k, t))| *k == COMMENT && is_outer(t));
+            let outer = trivias.peek().map_or(false, |(_, (k, t))| *k == COMMENT && is_outer(t));
             if !outer {
                 break;
             }

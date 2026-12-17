@@ -434,9 +434,9 @@ const CORE_FLOAT_BYTES: usize = 768;
 #[inline]
 fn plain_float(bytes: &[u8]) -> bool {
     let first = usize::from(bytes.first() == Some(&b'-'));
-    let digit_at = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let digit_at = |i: usize| matches!(bytes.get(i), Some(byte) if byte.is_ascii_digit());
     digit_at(first)
-        && bytes.last().is_some_and(u8::is_ascii_digit)
+        && matches!(bytes.last(), Some(byte) if byte.is_ascii_digit())
         && match bytes.iter().position(|&b| b == b'.') {
             Some(point) => digit_at(point + 1),
             None => true,

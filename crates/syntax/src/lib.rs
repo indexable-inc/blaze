@@ -35,7 +35,6 @@ mod c_string;
 mod node_schema;
 mod parsing;
 mod ptr;
-#[expect(unsafe_code, reason = "raw initializes a shared UTF-8 allocation from complete strings")]
 mod raw;
 #[expect(unsafe_code, reason = "an inline text is read back as `str` without checking its UTF-8 again")]
 mod small_str;

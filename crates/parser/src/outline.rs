@@ -19,12 +19,12 @@ use crate::{
 
 /// The kinds [`lazy_block_len`] watches. Every other token, most of a body,
 /// only moves the scan on, unless it is the one right after an attribute.
-const WATCHED: [bool; SyntaxKind::__LAST as usize + 1] = {
-    let mut watched = [false; SyntaxKind::__LAST as usize + 1];
+const WATCHED: [bool; SyntaxKind::__LAST.index() + 1] = {
+    let mut watched = [false; SyntaxKind::__LAST.index() + 1];
     let kinds = [EOF, T!['{'], T!['}'], T!['['], T![']'], T![#], T![<], OUTER_DOC_COMMENT, IDENT];
     let mut i = 0;
     while i < kinds.len() {
-        watched[kinds[i] as usize] = true;
+        watched[kinds[i].index()] = true;
         i += 1;
     }
     watched
@@ -60,7 +60,7 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
     let mut at = start;
     loop {
         let kind = input.kind(at);
-        if !after_attribute && !WATCHED[kind as usize] {
+        if !after_attribute && !WATCHED[kind.index()] {
             at += 1;
             continue;
         }

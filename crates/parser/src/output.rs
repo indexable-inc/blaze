@@ -116,21 +116,21 @@ impl Output {
             if event & Self::EVENT_MASK == 0 {
                 return Some((
                     OutlineStep::Step(Step::Error {
-                        msg: self.error.get((event >> Self::ERROR_SHIFT) as usize)?.as_ref(),
+                        msg: self.error.get(crate::wide(event >> Self::ERROR_SHIFT))?.as_ref(),
                     }),
                     at,
                 ));
             }
-            let tag = ((event & Self::TAG_MASK) >> Self::TAG_SHIFT) as u8;
+            let tag = ((event & Self::TAG_MASK) >> Self::TAG_SHIFT).to_le_bytes()[0];
             // A caller can supply any word index, including the length word of a lazy node.
-            let raw = ((event & Self::KIND_MASK) >> Self::KIND_SHIFT) as u16;
-            if raw > SyntaxKind::__LAST as u16 {
+            let raw = crate::low_u16((event & Self::KIND_MASK) >> Self::KIND_SHIFT);
+            if raw > SyntaxKind::__LAST.raw() {
                 return None;
             }
             let step = match tag {
                 Self::TOKEN_EVENT => {
                     let n_input_tokens =
-                        ((event & Self::N_INPUT_TOKEN_MASK) >> Self::N_INPUT_TOKEN_SHIFT) as u8;
+                        ((event & Self::N_INPUT_TOKEN_MASK) >> Self::N_INPUT_TOKEN_SHIFT).to_le_bytes()[0];
                     Step::Token { kind: raw.into(), n_input_tokens }
                 }
                 Self::ENTER_EVENT => Step::Enter { kind: raw.into() },
@@ -175,7 +175,7 @@ impl Output {
                     tokens = tokens.checked_add(usize::from(n_input_tokens))?;
                 }
                 OutlineStep::Lazy { n_input_tokens, .. } => {
-                    tokens = tokens.checked_add(n_input_tokens as usize)?;
+                    tokens = tokens.checked_add(crate::wide(n_input_tokens))?;
                 }
                 OutlineStep::Step(Step::Error { .. }) => {}
             }
@@ -188,34 +188,34 @@ impl Output {
     }
 
     pub(crate) fn token(&mut self, kind: SyntaxKind, n_tokens: u8) {
-        let e = ((kind as u16 as u32) << Self::KIND_SHIFT)
-            | ((n_tokens as u32) << Self::N_INPUT_TOKEN_SHIFT)
+        let e = (kind.bits() << Self::KIND_SHIFT)
+            | (u32::from(n_tokens) << Self::N_INPUT_TOKEN_SHIFT)
             | Self::EVENT_MASK;
         self.event.push(e)
     }
 
     pub(crate) fn float_split_hack(&mut self, ends_in_dot: bool) {
-        let e = ((Self::SPLIT_EVENT as u32) << Self::TAG_SHIFT)
-            | ((ends_in_dot as u32) << Self::N_INPUT_TOKEN_SHIFT)
+        let e = (u32::from(Self::SPLIT_EVENT) << Self::TAG_SHIFT)
+            | (u32::from(ends_in_dot) << Self::N_INPUT_TOKEN_SHIFT)
             | Self::EVENT_MASK;
         self.event.push(e);
     }
 
     pub(crate) fn enter_node(&mut self, kind: SyntaxKind) {
-        let e = ((kind as u16 as u32) << Self::KIND_SHIFT)
-            | ((Self::ENTER_EVENT as u32) << Self::TAG_SHIFT)
+        let e = (kind.bits() << Self::KIND_SHIFT)
+            | (u32::from(Self::ENTER_EVENT) << Self::TAG_SHIFT)
             | Self::EVENT_MASK;
         self.event.push(e)
     }
 
     pub(crate) fn leave_node(&mut self) {
-        let e = ((Self::EXIT_EVENT as u32) << Self::TAG_SHIFT) | Self::EVENT_MASK;
+        let e = (u32::from(Self::EXIT_EVENT) << Self::TAG_SHIFT) | Self::EVENT_MASK;
         self.event.push(e)
     }
 
     pub(crate) fn lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32) {
-        let e = ((kind as u16 as u32) << Self::KIND_SHIFT)
-            | ((Self::LAZY_EVENT as u32) << Self::TAG_SHIFT)
+        let e = (kind.bits() << Self::KIND_SHIFT)
+            | (u32::from(Self::LAZY_EVENT) << Self::TAG_SHIFT)
             | Self::EVENT_MASK;
         self.event.push(e);
         self.event.push(n_input_tokens);

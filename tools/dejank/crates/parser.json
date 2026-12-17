@@ -2,7 +2,7 @@
   "crate": "parser",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3952,
+  "last_pr": 4185,
   "fixed": [
     {
       "pr": 3869,
@@ -87,6 +87,7 @@
       ]
     },
     {
+      "pr": 4049,
       "lane": "H183",
       "severity": "P1",
       "summary": "Recover from malformed spans, incomplete patterns and event overflow without losing source coverage",
@@ -124,6 +125,7 @@
       ]
     },
     {
+      "pr": 4076,
       "lane": "H215",
       "severity": "P1",
       "summary": "Bound outline access and avoid repeated parser lookahead",
@@ -151,6 +153,7 @@
       ]
     },
     {
+      "pr": 4120,
       "lane": "H243",
       "severity": "P2",
       "summary": "Keep full SIMD blocks and short tails distinct on Stage-0",
@@ -168,6 +171,7 @@
       ]
     },
     {
+      "pr": 4170,
       "lane": "H286",
       "severity": "P2",
       "summary": "Use Stage-0 byte offsets and token repetition",
@@ -179,6 +183,7 @@
       ]
     },
     {
+      "pr": 4185,
       "lane": "H337",
       "severity": "P2",
       "summary": "Parse postfix and piped matches and align pipe precedence",
@@ -210,7 +215,8 @@
     "H337 exhaustive SyntaxKind coverage in crates/blaze-tool-prove/src/prove_command.rs uses proof_syntax! at 2092, including PIPE_GT at 2205. The proof_syntax!(remaining) arms are at 2268, 2395, 2477, 2580, 2633, 2768, 2845, 3081, 3102, 3301, 3702, 4016, 4168, 4546, 4592, 4620, 4690, 4698, 7600.",
     "H337 exhaustive BinaryOp matches are in crates/blaze-fmt/src/parse/lower/expr.rs:282,971, with view::Expr at line 71. Exhaustive ast::Expr matches are in crates/blaze-bstd-convert/src/sm_compiler/effects.rs:139 and crates/blaze-bstd-convert/src/sm_compiler/lower.rs:250. Reusing existing variants avoids changes to those matches.",
     "H337 downstream limits remain. MATCH_EXPR keeps the first expression child as the scrutinee for ZIR. The formatter normalizes matches to prefix form (crates/blaze-fmt/src/parse/lower/expr.rs:222) and rejects PIPE_GT (crates/blaze-fmt/src/parse/lower/mod.rs:42). ZIR pipe_op prepends the input without replacing _ (crates/blaze-zir/src/body/desugar.rs:282,317).",
-    "H337 static safety review covered casts, indexing, error paths, overflow, dead code and unsafe blocks. Production unsafe blocks have SAFETY comments. No compilation or tests ran."
-  ],
-  "lane": "H337"
+    "H337 static safety review covered casts, indexing, error paths, overflow, dead code and unsafe blocks. Production unsafe blocks have SAFETY comments. No compilation or tests ran.",
+    "H351 Use the repr(u16) SyntaxKind representation, exhaustive edition codes and const byte conversions for packed words and indices. Preserve SIMD mask bits with native-endian conversions. Replace is_some_and with map_or. Static review found no remaining production casts targeted by blaze_edition_as_cast. Parser has no blaze-own dependency. No compilation or tests.",
+    "H351 P2 files under crates/parser/src include cook.rs, event.rs, grammar/params.rs, input.rs, lexed_str.rs, lexed_str/classify.rs, lexed_str/pmull_outline.rs, lexed_str/scan.rs, lib.rs, line_break.rs, outline.rs, output.rs, parser.rs, shortcuts.rs, sink.rs, syntax_kind.rs, syntax_kind/generated.rs, syntax_kind/keywords.rs, syntax_kind/raw.rs, token_key.rs, token_set.rs."
+  ]
 }
