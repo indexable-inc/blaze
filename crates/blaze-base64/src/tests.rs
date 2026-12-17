@@ -67,6 +67,15 @@ fn the_url_safe_alphabet_differs_only_in_its_last_two_symbols() {
 }
 
 #[test]
+fn malformed_input_allocates_nothing() {
+    let alloc = blaze_own::testing::Counting::new(heap());
+    for text in [b"Zm9vZm!v", b"Zm9vZ=9v", b"Zm9vZh==", b"Zm9vZm9="] {
+        assert!(STANDARD.decode_in(text, &alloc).is_err());
+    }
+    assert_eq!(alloc.allocations(), 0);
+}
+
+#[test]
 fn every_refusal_names_its_offset() {
     // A padded engine needs a multiple of four; an unpadded one never one past a multiple.
     assert_eq!(dec(STANDARD, "Zg"), Err(DecodeError::Length { len: 2 }));

@@ -219,6 +219,17 @@ fn sparse_union_schema_table_distinguishes_absent_from_null_and_underscore_text(
 }
 
 #[test]
+fn sparse_rows_clear_cells_after_nested_values() {
+    let rows = parse("[[z a];[[1] 2] [_ _] [3 _]]");
+    assert_eq!(round_trip(&rows).as_str(), "[[a z];[2 [1]] [_ _] [_ 3]]");
+    let options = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
+    assert_eq!(write_with(&rows, options, heap()).unwrap().as_str(), "[[z a];[[1] 2] [_ _] [3 _]]");
+    let err = refuse(br#"[[z a "\u0061"];]"#);
+    assert_eq!(err.what, What::DuplicateColumn);
+    assert_eq!(err.at, 6);
+}
+
+#[test]
 fn nested_tables_in_tables_and_nested_lists() {
     let a = heap();
     let v = value!(in a; [

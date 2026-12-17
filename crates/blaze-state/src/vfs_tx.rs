@@ -260,11 +260,21 @@ impl<A: Allocator> Request for VfsTxEffect<A> {
     type Answer<'s> = VfsTxEvent<A>;
 }
 
+// Driver-provided schemas can be discarded before validation, including on a
+// phase mismatch. Keep the drop guard private so SchemaDesc fields stay movable.
+pub(crate) struct ReceivedSchema<A: Allocator + Copy>(pub(crate) SchemaDesc<A>);
+
+impl<A: Allocator + Copy> Drop for ReceivedSchema<A> {
+    fn drop(&mut self) {
+        self.0.clear_iteratively();
+    }
+}
+
 /// Sans-IO commit-per-transaction verification gate (`bgit tx commit --verify`).
 pub struct VfsTxGate<A: Allocator + Copy> {
     tx_id: u64,
     base: Option<CommittedGen>,
-    base_schema: SchemaDesc<A>,
+    base_schema: ReceivedSchema<A>,
     live_sample: Value<A>,
     tx_root_b3: ContentId,
     max_sample_rows: usize,
@@ -294,7 +304,7 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
         Self {
             tx_id,
             base,
-            base_schema,
+            base_schema: ReceivedSchema(base_schema),
             live_sample,
             tx_root_b3,
             max_sample_rows,
@@ -440,8 +450,8 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                     // Planted bug: prematurely emits AtomicCommitAndFlipVfs before blaze check
                     // and migration verification have completed!
                     let effect = self.emit_commit_effect(
-                        self.base_schema.hash,
-                        self.base_schema.hash.0,
+                        self.base_schema.0.hash,
+                        self.base_schema.0.hash.0,
                     )?;
                     return Ok(Some(effect));
                 }
@@ -464,6 +474,7 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 }
             }
             VfsTxEvent::SchemaExtracted { result } => {
+                let result = result.map(ReceivedSchema);
                 if self.phase != VfsTxPhase::ExtractingSchema {
                     return Err(StateError::invalid_phase(
                         "SchemaExtracted requires ExtractingSchema phase",
@@ -473,8 +484,8 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                     Ok(s) => s,
                     Err(reason) => return Ok(Some(self.emit_abort_effect(reason)?)),
                 };
-                self.target_schema_hash = Some(v2_schema.hash);
-                let plan = match diff_schemas(&self.base_schema, &v2_schema, self.alloc) {
+                self.target_schema_hash = Some(v2_schema.0.hash);
+                let plan = match diff_schemas(&self.base_schema.0, &v2_schema.0, self.alloc) {
                     Ok(p) => p,
                     Err(reason) => return Ok(Some(self.emit_abort_effect(reason)?)),
                 };
@@ -503,8 +514,8 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                         self.phase = VfsTxPhase::AwaitingSynthesizedMigration;
                         Ok(Some(VfsTxEffect::RequestLlmMigration {
                             prompt_tab,
-                            v1: self.base_schema.hash,
-                            v2: v2_schema.hash,
+                            v1: self.base_schema.0.hash,
+                            v2: v2_schema.0.hash,
                         }))
                     }
                 }
@@ -547,7 +558,7 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 self.phase = VfsTxPhase::VerifyingSynthesizedMigration;
                 Ok(Some(VfsTxEffect::CompileAndVerifyMigration {
                     source_rust,
-                    v1: self.base_schema.hash,
+                    v1: self.base_schema.0.hash,
                     v2: v2_hash,
                 }))
             }
@@ -632,6 +643,9 @@ impl<A: Allocator + Copy> DoWorkflow for VfsTxGate<A> {
         // AbortTx transfers the lease to the driver. Its acknowledgement must not
         // replace the original failure with a second cancellation error.
         if let (VfsTxPhase::RolledBack, Some(reason)) = (self.phase, self.failure_reason) {
+            if let Some(VfsTxEvent::SchemaExtracted { result: Ok(schema) }) = answer {
+                drop(ReceivedSchema(schema));
+            }
             return DoStep::Done(Err(reason));
         }
         let ev = match answer {

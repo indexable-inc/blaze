@@ -13,6 +13,7 @@
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
+use core::cell::OnceCell;
 use core::fmt;
 use core::iter;
 
@@ -25,7 +26,7 @@ use crate::funcs::{self, Args, Function, Gives};
 // The one bound on nesting, the parser's: typing recurses once per level, and a tree past it
 // (built by hand; the parser makes none) is refused rather than recursed into.
 use crate::parse::MAX_DEPTH;
-use crate::same::same_expr;
+use crate::same::{compare_expr, same_expr};
 use crate::schema::{Column, Schema, Table};
 
 /// The subset's keywords as the checker's messages and the rendered text spell them: lower
@@ -731,57 +732,146 @@ fn run<'s, A: Allocator + Copy>(
     Ok(cx.finish(returns))
 }
 
-/// A name as written against a name of the schema: an unquoted one without regard to ASCII
-/// case (the schema's rule), a quoted one exactly.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn names_schema(name: &Name<'_>, schema_name: &str) -> bool {
-    if name.quoted { name.text == schema_name } else { name.text.eq_ignore_ascii_case(schema_name) }
+/// Compressed byte trie shared by inference and rendering. Edges borrow their
+/// spelling, even when a common prefix ends inside a UTF-8 character. Each
+/// sibling list has at most 256 entries. Traversal and teardown are iterative.
+pub(crate) struct NameIndex<'s, V, A: Allocator> {
+    nodes: Vec<NameNode<'s, V>, A>,
 }
 
-/// Two names as written, by Postgres's rule, which is SQLite's narrowed: an unquoted name folds
-/// to lower case, a quoted one is exact.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn names_same(a: &Name<'_>, b: &Name<'_>) -> bool {
-    match (a.quoted, b.quoted) {
-        (false, false) => a.text.eq_ignore_ascii_case(b.text),
-        (true, true) => a.text == b.text,
-        (true, false) => Unquoted(b.text).folds_to(a.text),
-        (false, true) => Unquoted(a.text).folds_to(b.text),
-    }
-}
-
-/// The text of an unquoted name, which folds to lower case.
 #[derive(Clone, Copy)]
-struct Unquoted<'a>(&'a str);
+struct NameNode<'s, V> {
+    key: &'s str,
+    fold: bool,
+    end: usize,
+    child: usize,
+    sibling: usize,
+    value: Option<V>,
+}
 
-impl Unquoted<'_> {
-    /// Whether it folds to the quoted name `quoted`.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    fn folds_to(self, quoted: &str) -> bool {
-        self.0.len() == quoted.len()
-            && self.0.bytes().zip(quoted.bytes()).all(|(u, q)| u.to_ascii_lowercase() == q)
+// Zero is the root, never a child or sibling.
+impl<'s, V: Copy, A: Allocator> NameIndex<'s, V, A> {
+    pub(crate) fn new(alloc: A) -> Self {
+        Self { nodes: Vec::new_in(alloc) }
+    }
+
+    fn byte(text: &str, fold: bool, at: usize) -> u8 {
+        let byte = text.as_bytes()[at];
+        if fold { byte.to_ascii_lowercase() } else { byte }
+    }
+
+    /// Return the deepest matching node and the byte where the match ends.
+    /// A partial match inside a compressed edge splits that edge on insertion.
+    fn locate(&self, text: &str, fold: bool) -> (usize, usize) {
+        let mut parent = 0;
+        let mut at = 0;
+        while at < text.len() {
+            let first = Self::byte(text, fold, at);
+            let mut child = self.nodes[parent].child;
+            while child != 0 {
+                let node = &self.nodes[child];
+                if Self::byte(node.key, node.fold, at) == first {
+                    break;
+                }
+                child = node.sibling;
+            }
+            if child == 0 {
+                break;
+            }
+            parent = child;
+            let node = &self.nodes[parent];
+            at += 1;
+            while at < node.end {
+                if at == text.len()
+                    || Self::byte(text, fold, at) != Self::byte(node.key, node.fold, at)
+                {
+                    return (parent, at);
+                }
+                at += 1;
+            }
+        }
+        (parent, at)
+    }
+
+    pub(crate) fn get(&self, text: &str, fold: bool) -> Option<V> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let (index, at) = self.locate(text, fold);
+        let node = &self.nodes[index];
+        if at == text.len() && at == node.end { node.value } else { None }
+    }
+
+    pub(crate) fn insert(&mut self, key: &'s str, fold: bool, value: V) -> Option<V> {
+        if self.nodes.is_empty() {
+            self.nodes.push(NameNode {
+                key: "", fold: false, end: 0, child: 0, sibling: 0, value: None,
+            });
+        }
+        let (index, at) = self.locate(key, fold);
+        let node = self.nodes[index];
+        if at < node.end {
+            let suffix = self.nodes.len();
+            self.nodes.push(NameNode { sibling: 0, ..node });
+            self.nodes[index] = NameNode { end: at, child: suffix, value: None, ..node };
+        }
+        if at == key.len() {
+            return self.nodes[index].value.replace(value);
+        }
+        let sibling = self.nodes[index].child;
+        let child = self.nodes.len();
+        self.nodes.push(NameNode {
+            key, fold, end: key.len(), child: 0, sibling, value: Some(value),
+        });
+        self.nodes[index].child = child;
+        None
     }
 }
 
-/// The unique column of `table` that `name` names. Only absence permits searching another table.
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn column_of<'s>(
-    table: &'s Table<'s>,
-    name: &Name<'s>,
-) -> Result<Option<&'s Column<'s>>, TypeError<'s>> {
-    let mut hits = table.columns.iter().filter(|column| names_schema(name, column.name));
-    let first = hits.next();
-    if hits.next().is_some() {
-        return err(TypeErrorKind::ColumnTwice { column: name.text }, name.span);
+/// Schema identifiers match exactly when quoted, ignoring ASCII case otherwise.
+/// Retain ambiguity separately in both indexes, reporting it only upon use.
+struct SchemaNames<'s, A: Allocator> {
+    exact: NameIndex<'s, Option<usize>, A>,
+    folded: NameIndex<'s, Option<usize>, A>,
+}
+
+impl<'s, A: Allocator + Copy> SchemaNames<'s, A> {
+    fn new(alloc: A, names: impl Iterator<Item = &'s str>) -> Self {
+        let mut exact = NameIndex::new(alloc);
+        let mut folded = NameIndex::new(alloc);
+        for (i, name) in names.enumerate() {
+            for (index, fold) in [(&mut exact, false), (&mut folded, true)] {
+                if index.insert(name, fold, Some(i)).is_some() {
+                    let _ = index.insert(name, fold, None);
+                }
+            }
+        }
+        Self { exact, folded }
     }
-    Ok(first)
+
+    fn lookup(&self, name: &Name<'_>) -> Option<Option<usize>> {
+        if name.quoted { self.exact.get(name.text, false) } else { self.folded.get(name.text, true) }
+    }
+}
+
+pub(crate) fn aliases<'s, X: Allocator, A: Allocator>(
+    columns: &[ResultColumn<'s, X>],
+    alloc: A,
+) -> NameIndex<'s, Name<'s>, A> {
+    let mut names = NameIndex::new(alloc);
+    for result in columns.iter().rev() {
+        if let ResultColumn::Expr { alias: Some(alias), .. } = result {
+            let _ = names.insert(alias.text, !alias.quoted, *alias);
+        }
+    }
+    names
+}
+
+impl<'s, A: Allocator> NameIndex<'s, Name<'s>, A> {
+    pub(crate) fn order_alias<X: Allocator>(&self, expr: &Expr<'s, X>) -> Option<Name<'s>> {
+        let ExprKind::Column { table: None, column } = &expr.kind else { return None };
+        self.get(column.text, !column.quoted)
+    }
 }
 
 /// The one primary key column of `table` when it is an Integer: the engine assigns it, so an
@@ -1030,12 +1120,88 @@ struct Unified<'s> {
     all_nullable: bool,
 }
 
+/// First two tables exposing a spelling, enough to diagnose ambiguity in scope order.
+#[derive(Clone, Copy)]
+enum Visible<'s> {
+    One(usize, &'s Column<'s>),
+    Ambiguous(usize, usize),
+    Duplicate,
+}
+
+impl<'s, A: Allocator> NameIndex<'s, Visible<'s>, A> {
+    fn expose(&mut self, entry: usize, column: &'s Column<'s>, fold: bool) {
+        let hit = match self.get(column.name, fold) {
+            None => Visible::One(entry, column),
+            Some(Visible::One(first, _)) if first != entry => Visible::Ambiguous(first, entry),
+            Some(Visible::Ambiguous(_, second)) if second != entry => return,
+            Some(Visible::One(..) | Visible::Ambiguous(..) | Visible::Duplicate) => Visible::Duplicate,
+        };
+        let _ = self.insert(column.name, fold, hit);
+    }
+}
+
+/// Coverage by GROUP BY terms or DISTINCT results. Index plain columns by
+/// resolved table and exact schema spelling. Sort compound terms once for
+/// binary search using the same structural comparison as tree equality.
+struct Coverage<'e, 's, X: Allocator, A: Allocator> {
+    columns: Vec<(bool, NameIndex<'s, (), A>), A>,
+    expressions: Vec<&'e Expr<'s, X>, A>,
+}
+
+impl<'e, 's, X: Allocator, A: Allocator + Copy> Coverage<'e, 's, X, A> {
+    fn new(cx: &Cx<'s, A>) -> Self {
+        let mut columns = Vec::new_in(cx.alloc);
+        for _ in &cx.scope {
+            columns.push((false, NameIndex::new(cx.alloc)));
+        }
+        Self { columns, expressions: Vec::new_in(cx.alloc) }
+    }
+
+    fn add(&mut self, cx: &Cx<'s, A>, expr: &'e Expr<'s, X>) -> Result<(), TypeError<'s>> {
+        if let ExprKind::Column { table, column } = &expr.kind {
+            let resolved = cx.resolve(table.as_ref(), column)?;
+            let _ = self.columns[resolved.entry].1.insert(resolved.column.name, false, ());
+        } else {
+            self.expressions.push(expr);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Self {
+        self.expressions.sort_unstable_by(|a, b| compare_expr(*a, *b));
+        self
+    }
+
+    fn covers(&self, index: usize, column: &'s Column<'s>) -> bool {
+        let (star, names) = &self.columns[index];
+        *star || names.get(column.name, false).is_some()
+    }
+
+    fn contains(&self, cx: &Cx<'s, A>, expr: &Expr<'s, X>) -> Result<bool, TypeError<'s>> {
+        if let ExprKind::Column { table, column } = &expr.kind {
+            let resolved = cx.resolve(table.as_ref(), column)?;
+            Ok(self.covers(resolved.entry, resolved.column))
+        } else {
+            // Only a complete comparison establishes equality.
+            Ok(self.expressions
+                .binary_search_by(|candidate| compare_expr(*candidate, expr))
+                .is_ok_and(|i| same_expr(self.expressions[i], expr)))
+        }
+    }
+}
+
 /// The typer of one statement: its scope, the parameters typed so far, and what the current
 /// position allows.
 pub(crate) struct Cx<'s, A: Allocator + Copy> {
     schema: Schema<'s>,
     plant: Option<Plant>,
     alloc: A,
+    tables: SchemaNames<'s, A>,
+    columns: Vec<(OnceCell<SchemaNames<'s, A>>, u8), A>,
+    exact_columns: NameIndex<'s, Visible<'s>, A>,
+    folded_columns: NameIndex<'s, Visible<'s>, A>,
+    entries: NameIndex<'s, usize, A>,
+    bindings: NameIndex<'s, usize, A>,
     scope: Vec<Entry<'s>, A>,
     params: Vec<Seen<'s>, A>,
     /// Where an aggregate here would stand, when it may not; `None` where it may.
@@ -1048,12 +1214,21 @@ pub(crate) struct Cx<'s, A: Allocator + Copy> {
 }
 
 impl<'s, A: Allocator + Copy> Cx<'s, A> {
-    #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn new(schema: &Schema<'s>, plant: Option<Plant>, alloc: A) -> Self {
+        let mut columns = Vec::new_in(alloc);
+        for _ in schema.tables {
+            columns.push((OnceCell::new(), 0));
+        }
         Cx {
             schema: *schema,
+            tables: SchemaNames::new(alloc, schema.tables.iter().map(|table| table.name)),
+            columns,
+            exact_columns: NameIndex::new(alloc),
+            folded_columns: NameIndex::new(alloc),
+            entries: NameIndex::new(alloc),
+            bindings: NameIndex::new(alloc),
             plant,
             alloc,
             scope: Vec::new_in(alloc),
@@ -1086,20 +1261,46 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn table(&self, name: &Name<'s>) -> Result<&'s Table<'s>, TypeError<'s>> {
-        let mut hits =
-            self.schema.tables.iter().copied().filter(|table| names_schema(name, table.name));
-        let Some(table) = hits.next() else {
-            return err(TypeErrorKind::NoSuchTable { table: name.text }, name.span);
-        };
-        if hits.next().is_some() {
-            return err(TypeErrorKind::TableTwice { name: name.text }, name.span);
+        match self.tables.lookup(name) {
+            Some(Some(i)) => Ok(self.schema.tables[i]),
+            Some(None) => err(TypeErrorKind::TableTwice { name: name.text }, name.span),
+            None => err(TypeErrorKind::NoSuchTable { table: name.text }, name.span),
         }
-        Ok(table)
+    }
+
+    /// Index only referenced tables. A resolved table has a unique exact spelling.
+    pub(crate) fn column_of(
+        &self,
+        table: &'s Table<'s>,
+        name: &Name<'s>,
+    ) -> Result<Option<&'s Column<'s>>, TypeError<'s>> {
+        let Some(Some(i)) = self.tables.exact.get(table.name, false) else {
+            return err(TypeErrorKind::TableTwice { name: table.name }, name.span);
+        };
+        let columns = self.columns[i].0.get_or_init(|| {
+            SchemaNames::new(self.alloc, table.columns.iter().map(|column| column.name))
+        });
+        match columns.lookup(name) {
+            Some(Some(i)) => Ok(Some(&table.columns[i])),
+            Some(None) => err(TypeErrorKind::ColumnTwice { column: name.text }, name.span),
+            None => Ok(None),
+        }
     }
 
     fn push_entry(&mut self, entry: Entry<'s>) -> Result<(), TypeError<'s>> {
-        if self.scope.iter().any(|seen| names_same(&seen.name, &entry.name)) {
+        if self.entries.insert(entry.name.text, !entry.name.quoted, self.scope.len()).is_some() {
             return err(TypeErrorKind::TableTwice { name: entry.name.text }, entry.name.span);
+        }
+        // Later aliases of the same table cannot change either of the first two matches.
+        let Some(Some(i)) = self.tables.exact.get(entry.table.name, false) else {
+            return err(TypeErrorKind::TableTwice { name: entry.table.name }, entry.name.span);
+        };
+        if self.columns[i].1 < 2 {
+            self.columns[i].1 += 1;
+            for column in entry.table.columns {
+                self.exact_columns.expose(self.scope.len(), column, false);
+                self.folded_columns.expose(self.scope.len(), column, true);
+            }
         }
         self.scope.push(entry);
         Ok(())
@@ -1158,7 +1359,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn find_entry(&self, name: &Name<'s>) -> Result<usize, TypeError<'s>> {
-        match self.scope.iter().position(|entry| names_same(&entry.name, name)) {
+        match self.entries.get(name.text, !name.quoted) {
             Some(index) => Ok(index),
             None => err(TypeErrorKind::NotInScope { table: name.text }, name.span),
         }
@@ -1184,7 +1385,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 let Some(entry) = self.scope.get(index) else {
                     return err(TypeErrorKind::NotInScope { table: table.text }, table.span);
                 };
-                match column_of(entry.table, column)? {
+                match self.column_of(entry.table, column)? {
                     Some(found) => {
                         Ok(Resolved { entry: index, column: found, ty: column_ty(found, entry) })
                     }
@@ -1195,26 +1396,28 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 }
             }
             None => {
-                let mut found: Option<(Resolved<'s>, &'s str)> = None;
-                for (index, entry) in self.scope.iter().enumerate() {
-                    let Some(hit) = column_of(entry.table, column)? else { continue };
-                    if let Some((_, first)) = found {
-                        return err(
-                            TypeErrorKind::AmbiguousColumn {
-                                column: column.text,
-                                first,
-                                second: entry.name.text,
-                            },
-                            column.span,
-                        );
+                let hit = if column.quoted {
+                    self.exact_columns.get(column.text, false)
+                } else {
+                    self.folded_columns.get(column.text, true)
+                };
+                match hit {
+                    Some(Visible::One(index, field)) => Ok(Resolved {
+                        entry: index,
+                        column: field,
+                        ty: column_ty(field, &self.scope[index]),
+                    }),
+                    Some(Visible::Ambiguous(first, second)) => err(
+                        TypeErrorKind::AmbiguousColumn {
+                            column: column.text,
+                            first: self.scope[first].name.text,
+                            second: self.scope[second].name.text,
+                        },
+                        column.span,
+                    ),
+                    Some(Visible::Duplicate) => {
+                        err(TypeErrorKind::ColumnTwice { column: column.text }, column.span)
                     }
-                    found = Some((
-                        Resolved { entry: index, column: hit, ty: column_ty(hit, entry) },
-                        entry.name.text,
-                    ));
-                }
-                match found {
-                    Some((resolved, _)) => Ok(resolved),
                     None => err(TypeErrorKind::UnknownColumn { column: column.text }, column.span),
                 }
             }
@@ -1224,22 +1427,22 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     /// Records that parameter `name` has type `ty` (a list of it, for [`Form::List`]) at this
     /// use.
     fn bind(&mut self, name: Name<'s>, ty: Ty<'s>, form: Form) -> Result<(), TypeError<'s>> {
-        for seen in self.params.iter_mut() {
-            if seen.name == name.text {
-                if seen.ty != ty || seen.form != form {
-                    return err(
-                        TypeErrorKind::ParamConflict {
-                            name: name.text,
-                            first: TyName::of(seen.ty, seen.form),
-                            second: TyName::of(ty, form),
-                        },
-                        name.span,
-                    );
-                }
-                seen.first = seen.first.min(name.span.start);
-                return Ok(());
+        if let Some(index) = self.bindings.get(name.text, false) {
+            let seen = &mut self.params[index];
+            if seen.ty != ty || seen.form != form {
+                return err(
+                    TypeErrorKind::ParamConflict {
+                        name: name.text,
+                        first: TyName::of(seen.ty, seen.form),
+                        second: TyName::of(ty, form),
+                    },
+                    name.span,
+                );
             }
+            seen.first = seen.first.min(name.span.start);
+            return Ok(());
         }
+        let _ = self.bindings.insert(name.text, false, self.params.len());
         self.params.push(Seen { name: name.text, first: name.span.start, ty, form });
         Ok(())
     }
@@ -1383,6 +1586,10 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             ExprKind::Unary { op: UnaryOp::Neg, operand } => {
                 // `-9223372036854775808` is the one literal above `i64::MAX` that is an integer.
                 if matches!(operand.kind, ExprKind::Integer(n) if n == i64::MIN.unsigned_abs()) {
+                    // This literal bypasses synth, but still occupies one more level.
+                    if self.depth >= MAX_DEPTH {
+                        return err(TypeErrorKind::TooDeep { limit: MAX_DEPTH }, operand.span);
+                    }
                     plain(Storage::Integer)
                 } else {
                     let place = Place::Operand("-");
@@ -1961,6 +2168,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         columns: &[ResultColumn<'s, X>],
         out: &mut Vec<ResultCol<'s>, A>,
     ) -> Result<(), TypeError<'s>> {
+        let mut names = NameIndex::new(self.alloc);
         for column in columns {
             match column {
                 ResultColumn::Star { span } => {
@@ -1970,7 +2178,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     for entry in self.scope.iter() {
                         for field in entry.table.columns.iter() {
                             let col = ResultCol { name: field.name, ty: column_ty(field, entry) };
-                            push_result(out, col, *span)?;
+                            push_result(&mut names, out, col, *span)?;
                         }
                     }
                 }
@@ -1981,7 +2189,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     };
                     for field in entry.table.columns.iter() {
                         let col = ResultCol { name: field.name, ty: column_ty(field, entry) };
-                        push_result(out, col, table.span)?;
+                        push_result(&mut names, out, col, table.span)?;
                     }
                 }
                 ResultColumn::Expr { expr, alias } => {
@@ -2015,7 +2223,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                             }
                         },
                     };
-                    push_result(out, ResultCol { name, ty }, expr.span)?;
+                    push_result(&mut names, out, ResultCol { name, ty }, expr.span)?;
                 }
             }
         }
@@ -2029,7 +2237,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         if columns.is_empty() {
             return Ok(Returns::Count);
         }
-        let mut out = Vec::with_capacity_in(columns.len(), self.alloc);
+        let mut out = Vec::with_capacity_in(columns.len().min(128), self.alloc);
         self.within(Some(Place::Clause(keyword::RETURNING)), None, |cx| {
             cx.result_columns(columns, &mut out)
         })?;
@@ -2045,7 +2253,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         if let Some(from) = &select.from {
             self.enter_from(from)?;
         }
-        let mut out = Vec::with_capacity_in(select.columns.len(), self.alloc);
+        let mut out = Vec::with_capacity_in(select.columns.len().min(128), self.alloc);
         self.within(None, None, |cx| cx.result_columns(&select.columns, &mut out))?;
         if let Some(filter) = &select.filter {
             let place = Place::Clause(keyword::WHERE);
@@ -2060,9 +2268,14 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             let place = Place::Clause(keyword::HAVING);
             self.within(None, None, |cx| cx.boolean(having, place))?;
         }
+        let aliases = (!select.order_by.is_empty())
+            .then(|| aliases(&select.columns, self.alloc));
+        let is_alias = |expr: &Expr<'s, X>| {
+            aliases.as_ref().is_some_and(|names| names.order_alias(expr).is_some())
+        };
         for term in select.order_by.iter() {
             positional(&term.expr, "order by")?;
-            if order_alias(&term.expr, &select.columns).is_some() {
+            if is_alias(&term.expr) {
                 continue;
             }
             let place = Place::Clause("order by");
@@ -2080,34 +2293,52 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             return err(TypeErrorKind::HavingWithoutGroup, having.span);
         }
         if grouped {
+            let mut groups = Coverage::new(self);
+            for group in &select.group_by {
+                groups.add(self, group)?;
+            }
+            let groups = groups.finish();
             for column in select.columns.iter() {
                 match column {
                     ResultColumn::Star { span } => {
                         for index in 0..self.scope.len() {
-                            self.entry_grouped(index, &select.group_by, *span)?;
+                            self.entry_grouped(index, &groups, *span)?;
                         }
                     }
                     ResultColumn::TableStar { table } => {
                         let index = self.find_entry(table)?;
-                        self.entry_grouped(index, &select.group_by, table.span)?;
+                        self.entry_grouped(index, &groups, table.span)?;
                     }
-                    ResultColumn::Expr { expr, .. } => self.grouped(expr, &select.group_by, 0)?,
+                    ResultColumn::Expr { expr, .. } => self.grouped(expr, &groups, 0)?,
                 }
             }
             if let Some(having) = &select.having {
-                self.grouped(having, &select.group_by, 0)?;
+                self.grouped(having, &groups, 0)?;
             }
             for term in select.order_by.iter() {
-                if order_alias(&term.expr, &select.columns).is_none() {
-                    self.grouped(&term.expr, &select.group_by, 0)?;
+                if !is_alias(&term.expr) {
+                    self.grouped(&term.expr, &groups, 0)?;
                 }
             }
         }
-        if select.distinct {
+        if select.distinct && !select.order_by.is_empty() {
+            let mut results = Coverage::new(self);
+            for column in &select.columns {
+                match column {
+                    ResultColumn::Star { .. } => {
+                        for (star, _) in &mut results.columns {
+                            *star = true;
+                        }
+                    }
+                    ResultColumn::TableStar { table } => {
+                        results.columns[self.find_entry(table)?].0 = true;
+                    }
+                    ResultColumn::Expr { expr, .. } => results.add(self, expr)?,
+                }
+            }
+            let results = results.finish();
             for term in select.order_by.iter() {
-                if order_alias(&term.expr, &select.columns).is_none()
-                    && !self.in_results(&term.expr, &select.columns)?
-                {
+                if !is_alias(&term.expr) && !results.contains(self, &term.expr)? {
                     return err(
                         TypeErrorKind::NotInDistinct { what: what(&term.expr) },
                         term.expr.span,
@@ -2118,51 +2349,16 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         Ok(Returns::Rows(out))
     }
 
-    /// Whether `group by` has a plain column that resolves to column `column` of entry `entry`.
-    fn column_grouped<X: Allocator>(
-        &self,
-        entry: usize,
-        column: &'s Column<'s>,
-        group_by: &[Expr<'s, X>],
-    ) -> bool {
-        group_by.iter().any(|group| match &group.kind {
-            ExprKind::Column { table, column: name } => {
-                self.resolve(table.as_ref(), name).is_ok_and(|resolved| {
-                    resolved.entry == entry && core::ptr::eq(resolved.column, column)
-                })
-            }
-            ExprKind::Null
-            | ExprKind::Boolean(_)
-            | ExprKind::Integer(_)
-            | ExprKind::Real(_)
-            | ExprKind::Text(_)
-            | ExprKind::Blob(_)
-            | ExprKind::Param(_)
-            | ExprKind::Unary { .. }
-            | ExprKind::Chain { .. }
-            | ExprKind::Compare { .. }
-            | ExprKind::IsNull { .. }
-            | ExprKind::InList { .. }
-            | ExprKind::InParam { .. }
-            | ExprKind::Between { .. }
-            | ExprKind::Like { .. }
-            | ExprKind::Case { .. }
-            | ExprKind::Cast { .. }
-            | ExprKind::Call { .. }
-            | ExprKind::Analytic(_) => false,
-        })
-    }
-
     /// Every column of entry `index` is grouped (`*` in a grouped `select`).
     fn entry_grouped<X: Allocator>(
         &self,
         index: usize,
-        group_by: &[Expr<'s, X>],
+        group_by: &Coverage<'_, 's, X, A>,
         at: Span,
     ) -> Result<(), TypeError<'s>> {
         let Some(entry) = self.scope.get(index) else { return Ok(()) };
         for column in entry.table.columns.iter() {
-            if !self.column_grouped(index, column, group_by) {
+            if !group_by.covers(index, column) {
                 return err(TypeErrorKind::NotGrouped { column: column.name }, at);
             }
         }
@@ -2175,7 +2371,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     fn grouped<X: Allocator>(
         &self,
         e: &Expr<'s, X>,
-        group_by: &[Expr<'s, X>],
+        group_by: &Coverage<'_, 's, X, A>,
         depth: u32,
     ) -> Result<(), TypeError<'s>> {
         #[cfg(test)]
@@ -2183,17 +2379,13 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         if depth >= MAX_DEPTH {
             return err(TypeErrorKind::TooDeep { limit: MAX_DEPTH }, e.span);
         }
-        if group_by.iter().any(|group| same_expr(group, e)) {
+        if group_by.contains(self, e)? {
             return Ok(());
         }
         match &e.kind {
             ExprKind::Column { table, column } => {
                 let resolved = self.resolve(table.as_ref(), column)?;
-                if self.column_grouped(resolved.entry, resolved.column, group_by) {
-                    Ok(())
-                } else {
-                    err(TypeErrorKind::NotGrouped { column: column.text }, e.span)
-                }
+                err(TypeErrorKind::NotGrouped { column: resolved.column.name }, e.span)
             }
             ExprKind::Call { function, .. }
                 if funcs::lookup(function).is_some_and(|f| f.aggregate) =>
@@ -2224,51 +2416,6 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         }
     }
 
-    /// Whether `e` is one of the result columns `columns` (an `order by` term of a `select
-    /// distinct`): the same expression, or a column `*` or `t.*` covers.
-    fn in_results<X: Allocator>(
-        &self,
-        e: &Expr<'s, X>,
-        columns: &[ResultColumn<'s, X>],
-    ) -> Result<bool, TypeError<'s>> {
-        let resolved = match &e.kind {
-            ExprKind::Column { table, column } => Some(self.resolve(table.as_ref(), column)?),
-            ExprKind::Null
-            | ExprKind::Boolean(_)
-            | ExprKind::Integer(_)
-            | ExprKind::Real(_)
-            | ExprKind::Text(_)
-            | ExprKind::Blob(_)
-            | ExprKind::Param(_)
-            | ExprKind::Unary { .. }
-            | ExprKind::Chain { .. }
-            | ExprKind::Compare { .. }
-            | ExprKind::IsNull { .. }
-            | ExprKind::InList { .. }
-            | ExprKind::InParam { .. }
-            | ExprKind::Between { .. }
-            | ExprKind::Like { .. }
-            | ExprKind::Case { .. }
-            | ExprKind::Cast { .. }
-            | ExprKind::Call { .. }
-            | ExprKind::Analytic(_) => None,
-        };
-        Ok(columns.iter().any(|column| match column {
-            ResultColumn::Expr { expr, .. } => {
-                same_expr(expr, e)
-                    || resolved.is_some_and(|want| {
-                        let ExprKind::Column { table, column } = &expr.kind else { return false };
-                        self.resolve(table.as_ref(), column).is_ok_and(|got| {
-                            got.entry == want.entry && core::ptr::eq(got.column, want.column)
-                        })
-                    })
-            }
-            ResultColumn::Star { .. } => resolved.is_some(),
-            ResultColumn::TableStar { table } => resolved
-                .is_some_and(|want| self.find_entry(table).is_ok_and(|index| index == want.entry)),
-        }))
-    }
-
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn insert<X: Allocator>(
@@ -2277,22 +2424,23 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     ) -> Result<Returns<'s, A>, TypeError<'s>> {
         let table = self.table(&insert.table)?;
         let mut listed: Vec<&'s Column<'s>, A> =
-            Vec::with_capacity_in(insert.columns.len(), self.alloc);
+            Vec::with_capacity_in(insert.columns.len().min(128), self.alloc);
+        let mut given = NameIndex::new(self.alloc);
         for name in insert.columns.iter() {
-            let Some(column) = column_of(table, name)? else {
+            let Some(column) = self.column_of(table, name)? else {
                 return err(
                     TypeErrorKind::NoSuchColumn { table: insert.table.text, column: name.text },
                     name.span,
                 );
             };
-            if listed.iter().any(|seen| core::ptr::eq(*seen, column)) {
+            if given.insert(column.name, false, ()).is_some() {
                 return err(TypeErrorKind::ColumnTwice { column: name.text }, name.span);
             }
             listed.push(column);
         }
         let key = integer_key(table);
         for column in table.columns.iter() {
-            let given = listed.iter().any(|seen| core::ptr::eq(*seen, column));
+            let given = given.get(column.name, false).is_some();
             let assigned = key.is_some_and(|key| core::ptr::eq(key, column));
             if !column.nullable && !given && !assigned {
                 return err(
@@ -2335,10 +2483,10 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         update: &ast::Update<'s, X>,
     ) -> Result<Returns<'s, A>, TypeError<'s>> {
         let table = self.enter_table(&update.table)?;
-        let mut set: Vec<&'s Column<'s>, A> = Vec::with_capacity_in(update.sets.len(), self.alloc);
+        let mut set = NameIndex::new(self.alloc);
         let place = Place::Clause(keyword::SET);
         for assignment in update.sets.iter() {
-            let Some(column) = column_of(table, &assignment.column)? else {
+            let Some(column) = self.column_of(table, &assignment.column)? else {
                 return err(
                     TypeErrorKind::NoSuchColumn {
                         table: update.table.text,
@@ -2347,13 +2495,12 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     assignment.column.span,
                 );
             };
-            if set.iter().any(|seen| core::ptr::eq(*seen, column)) {
+            if set.insert(column.name, false, ()).is_some() {
                 return err(
                     TypeErrorKind::ColumnTwice { column: assignment.column.text },
                     assignment.column.span,
                 );
             }
-            set.push(column);
             self.within(Some(place), None, |cx| cx.assign(&assignment.value, column))?;
         }
         if let Some(filter) = &update.filter {
@@ -2381,7 +2528,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     fn finish(self, returns: Returns<'s, A>) -> Description<'s, A> {
         let mut seen = self.params;
         seen.sort_unstable_by_key(|param| param.first);
-        let mut params = Vec::with_capacity_in(seen.len(), self.alloc);
+        let mut params = Vec::with_capacity_in(seen.len().min(128), self.alloc);
         for param in seen.iter() {
             params.push(Param { name: param.name, ty: param.ty, list: param.form.is_list() });
         }
@@ -2391,11 +2538,12 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
 
 /// Pushes a result column, refusing a second of one name without regard to ASCII case.
 fn push_result<'s, A: Allocator>(
+    names: &mut NameIndex<'s, (), A>,
     out: &mut Vec<ResultCol<'s>, A>,
     column: ResultCol<'s>,
     at: Span,
 ) -> Result<(), TypeError<'s>> {
-    if out.iter().any(|seen| seen.name.eq_ignore_ascii_case(column.name)) {
+    if names.insert(column.name, true, ()).is_some() {
         return err(TypeErrorKind::DuplicateResultName { name: column.name }, at);
     }
     out.push(column);
@@ -2430,23 +2578,6 @@ fn positional<'s, X: Allocator>(
         | ExprKind::Call { .. }
         | ExprKind::Analytic(_) => Ok(()),
     }
-}
-
-/// The result column alias an `order by` term names: a bare unquoted or quoted name equal to
-/// an alias, which both engines read as that result column before any table's column.
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn order_alias<'a, 's, X: Allocator>(
-    e: &Expr<'s, X>,
-    columns: &'a [ResultColumn<'s, X>],
-) -> Option<&'a Name<'s>> {
-    let ExprKind::Column { table: None, column } = &e.kind else { return None };
-    columns.iter().find_map(|result| match result {
-        ResultColumn::Expr { alias: Some(alias), .. } if names_same(alias, column) => Some(alias),
-        ResultColumn::Expr { .. } | ResultColumn::Star { .. } | ResultColumn::TableStar { .. } => {
-            None
-        }
-    })
 }
 
 /// Calls `f` on each direct child expression of `e`, stopping at the first error.

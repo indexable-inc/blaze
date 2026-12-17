@@ -13,7 +13,8 @@ use core::alloc::Allocator;
 use blaze_own::Vec as OwnVec;
 
 use crate::{
-    AlgebraError, ExprGraph, ExprId, Op, VarId, diff, simplify, simplify_poly_expr, u32_to_usize,
+    AlgebraError, ExprGraph, ExprId, Op, VarId, diff, filled_table, simplify, simplify_poly_expr,
+    u32_to_usize,
 };
 
 /// Symbolic solution of `lhs = rhs` with respect to a target variable `x`.
@@ -106,7 +107,7 @@ fn polynomial_in<A: Allocator + Copy>(
     }
     use Form::{Coefficient, Invalid, Polynomial};
 
-    let mut forms: OwnVec<Form, A> = OwnVec::with_capacity_in(u32_to_usize(root.0) + 1, g.alloc());
+    let mut forms = filled_table(g.root_len(root)?, Invalid, g.alloc())?;
     for index in 0..=root.0 {
         let form = |id: ExprId| forms.get(u32_to_usize(id.0)).copied().unwrap_or(Invalid);
         let current = match g.node(ExprId(index))? {
@@ -128,7 +129,9 @@ fn polynomial_in<A: Allocator + Copy>(
                 if form(a) == Coefficient { Coefficient } else { Invalid }
             }
         };
-        forms.push(current);
+        if let Some(slot) = forms.get_mut(u32_to_usize(index)) {
+            *slot = current;
+        }
     }
     Ok(forms.as_slice().last().is_some_and(|&form| form != Invalid))
 }
@@ -145,8 +148,32 @@ fn solve_candidate<A: Allocator + Copy>(
         }
     }
     // 1. Try direct structural isolation when `target` appears on only one side.
-    let in_l = g.contains_var(lhs, target);
-    let in_r = g.contains_var(rhs, target);
+    // Every peel follows an original operand. Compute target dependence once
+    // for the validated prefix, independent of nodes added while isolating.
+    let last = lhs.0.max(rhs.0);
+    let node_count = g.root_len(ExprId(last))?;
+    let mut depends = filled_table(node_count, false, g.alloc())?;
+    let lookup = |table: &[bool], expr: ExprId| {
+        table.get(u32_to_usize(expr.0)).copied().ok_or(AlgebraError::InvalidExpr { expr, node_count })
+    };
+    for index in 0..=last {
+        let has = |id| lookup(depends.as_slice(), id);
+        let current = match g.node(ExprId(index))? {
+            Op::Const(_) => false,
+            Op::Var(v) => v == target,
+            Op::Neg(a) | Op::Sin(a) | Op::Cos(a) | Op::Tan(a) | Op::Exp(a)
+            | Op::Ln(a) | Op::Sqrt(a) | Op::Tanh(a) | Op::Abs(a) => has(a)?,
+            Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b)
+            | Op::Pow(a, b) => has(a)? || has(b)?,
+            Op::Select(a, b, c) | Op::Fma(a, b, c) => has(a)? || has(b)? || has(c)?,
+        };
+        if let Some(slot) = depends.get_mut(u32_to_usize(index)) {
+            *slot = current;
+        }
+    }
+    let has = |id| lookup(depends.as_slice(), id);
+    let in_l = has(lhs)?;
+    let in_r = has(rhs)?;
     if !in_l && !in_r {
         let diff_lr = g.sub(lhs, rhs);
         let diff_lr = simplify(g, diff_lr)?;
@@ -158,12 +185,12 @@ fn solve_candidate<A: Allocator + Copy>(
     }
     match (in_l, in_r) {
         (true, false) => {
-            if let Some(solution) = try_isolate(g, lhs, rhs, target)? {
+            if let Some(solution) = try_isolate(g, lhs, rhs, target, has)? {
                 return Ok(solution);
             }
         }
         (false, true) => {
-            if let Some(solution) = try_isolate(g, rhs, lhs, target)? {
+            if let Some(solution) = try_isolate(g, rhs, lhs, target, has)? {
                 return Ok(solution);
             }
         }
@@ -264,6 +291,7 @@ fn try_isolate<A: Allocator + Copy>(
     mut expr: ExprId,
     mut rhs: ExprId,
     target: VarId,
+    has: impl Fn(ExprId) -> Result<bool, AlgebraError>,
 ) -> Result<Option<Solution>, AlgebraError> {
     for _ in 0..=64 {
         let value = g.node(rhs)?.as_const();
@@ -279,7 +307,7 @@ fn try_isolate<A: Allocator + Copy>(
                 rhs = g.neg(rhs);
                 expr = u;
             }
-            Op::Add(a, b) => match (g.contains_var(a, target), g.contains_var(b, target)) {
+            Op::Add(a, b) => match (has(a)?, has(b)?) {
                 (true, false) => {
                     rhs = g.sub(rhs, b);
                     expr = a;
@@ -290,7 +318,7 @@ fn try_isolate<A: Allocator + Copy>(
                 }
                 (true, true) | (false, false) => return Ok(None),
             },
-            Op::Sub(a, b) => match (g.contains_var(a, target), g.contains_var(b, target)) {
+            Op::Sub(a, b) => match (has(a)?, has(b)?) {
                 (true, false) => {
                     rhs = g.add(rhs, b);
                     expr = a;
@@ -301,7 +329,7 @@ fn try_isolate<A: Allocator + Copy>(
                 }
                 (true, true) | (false, false) => return Ok(None),
             },
-            Op::Mul(a, b) => match (g.contains_var(a, target), g.contains_var(b, target)) {
+            Op::Mul(a, b) => match (has(a)?, has(b)?) {
                 (true, false) => {
                     if g.node(b)?.as_const() == Some(0.0) {
                         return Ok(None);
@@ -318,7 +346,7 @@ fn try_isolate<A: Allocator + Copy>(
                 }
                 (true, true) | (false, false) => return Ok(None),
             },
-            Op::Div(a, b) => match (g.contains_var(a, target), g.contains_var(b, target)) {
+            Op::Div(a, b) => match (has(a)?, has(b)?) {
                 (true, false) => {
                     if g.node(b)?.as_const() == Some(0.0) {
                         return Ok(Some(Solution::NoSolution));
@@ -361,7 +389,7 @@ fn try_isolate<A: Allocator + Copy>(
                 rhs = g.pow(rhs, two);
                 expr = u;
             }
-            Op::Pow(u, e) => match (g.contains_var(u, target), g.contains_var(e, target)) {
+            Op::Pow(u, e) => match (has(u)?, has(e)?) {
                 (true, false) => {
                     let Some(power) = g.node(e)?.as_const() else {
                         return Ok(None);

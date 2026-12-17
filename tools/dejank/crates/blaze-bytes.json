@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bytes",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [],
   "open": [],
   "placement": {
@@ -11,6 +11,7 @@
     "notes": "Compact canonical crate for zero-copy held bytes/text and little-endian offset reads shared by blaze-std, syntax, and syntax-tree; audited clean in H49 (#3909) and synced in H75 (#3935)."
   },
   "conclusions": [
-    "Deep H49 audit (#3909) found zero P0/P1 soundness, UTF-8, slice-bound, or endianness defects in crates/blaze-bytes/src/{le.rs,lib.rs,tests.rs}; ledger synced in H75 (#3935)."
+    "Deep H49 audit (#3909) found zero P0/P1 soundness, UTF-8, slice-bound, or endianness defects in crates/blaze-bytes/src/{le.rs,lib.rs,tests.rs}; ledger synced in H75 (#3935).",
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
   ]
 }

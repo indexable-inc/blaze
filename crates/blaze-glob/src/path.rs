@@ -105,7 +105,24 @@ impl<'p> PathPattern<'p> {
 
     /// Whether the file `path` matches.
     pub fn matches(self, path: &str) -> bool {
-        let (pattern, path) = (self.text, path);
+        let (mut pattern, mut path) = (self.text, path);
+        // Every segment after the last globstar has one fixed position.
+        // Consume it once instead of retrying a long suffix at every depth.
+        let mut suffix = false;
+        if !pattern.starts_with('/') && !path.starts_with('/') {
+            while let Some((prefix, segment)) = pattern.rsplit_once('/') {
+                if segment == "**" {
+                    break;
+                }
+                let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                if path.is_empty() || !segment_matches(segment, name) {
+                    return false;
+                }
+                pattern = prefix;
+                path = parent;
+                suffix = true;
+            }
+        }
         let (mut p, mut s) = (start(pattern), start(path));
         // The last `**` seen: the pattern position after it and the path position it next
         // tries to swallow one more segment from.
@@ -137,11 +154,11 @@ impl<'p> PathPattern<'p> {
             p = after;
             s = next;
         }
-        // The path is used up: so must the pattern be, but for `**` segments that match none, and
-        // a last `**` needs one, so none may be left at all but middle ones.
+        // A globstar before the peeled suffix can still match zero segments.
+        // A globstar at the end of the original pattern requires one.
         while !done(pattern, p) {
             let Some((segment, after)) = segment_at(pattern, p) else { return false };
-            if segment != "**" || done(pattern, after) {
+            if segment != "**" || (!suffix && done(pattern, after)) {
                 return false;
             }
             p = after;
@@ -214,8 +231,30 @@ fn char_at(text: &str, at: usize) -> Option<(char, usize)> {
     Some((ch, ch.len_utf8()))
 }
 
+/// An ordinary star separates literal runs. Matching each interior run
+/// at its earliest position leaves the most room for subsequent runs.
+pub(super) fn literal_runs(pattern: &str, text: &str) -> bool {
+    let Some((head, tail)) = pattern.split_once('*') else {
+        return pattern == text;
+    };
+    let Some(text) = text.strip_prefix(head) else { return false };
+    let mut runs = tail.rsplit('*');
+    let Some(suffix) = runs.next() else { return false };
+    let Some(mut remaining) = text.strip_suffix(suffix) else { return false };
+    for run in runs.rev() {
+        if !run.is_empty() {
+            let Some((_, rest)) = remaining.split_once(run) else { return false };
+            remaining = rest;
+        }
+    }
+    true
+}
+
 /// One segment against one pattern segment, `*` with one point to go back to.
 fn segment_matches(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['?', '[', '\\']) {
+        return literal_runs(pattern, text);
+    }
     let pat = pattern.as_bytes();
     let (mut p, mut t) = (0, 0);
     let mut back: Option<(usize, usize)> = None;

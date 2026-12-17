@@ -4,9 +4,10 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Vec as OwnVec;
 
-use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, det_tanh, u32_to_usize};
+use crate::{AlgebraError, ExprGraph, ExprId, Op, VarId, det_tanh, filled_table, u32_to_usize};
 
 /// Planted bugs for oracle controls (`dst-not-review`, rule 43).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -167,14 +168,8 @@ pub fn eval_dual<A: Allocator + Copy>(
     env: &[f64],
     wrt: VarId,
 ) -> Result<Dual, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
-    let mut cache: OwnVec<Option<Dual>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        cache.push(None);
-    }
+    let n = g.root_len(root)?;
+    let mut cache: OwnVec<Option<Dual>, A> = filled_table(n, None, g.alloc())?;
     let get_d = |cache: &[Option<Dual>], e: ExprId| -> Dual {
         cache
             .get(u32_to_usize(e.0))
@@ -338,14 +333,8 @@ fn forward<A: Allocator + Copy>(
     plant: AlgebraPlant,
     seed: impl Fn(&mut ExprGraph<A>, VarId) -> ExprId,
 ) -> Result<ExprId, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
-    let mut cache: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        cache.push(None);
-    }
+    let n = g.root_len(root)?;
+    let mut cache: OwnVec<Option<ExprId>, A> = filled_table(n, None, g.alloc())?;
     let zero = g.lit(0.0);
     let get_d = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
         cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(zero)
@@ -547,16 +536,22 @@ fn forward<A: Allocator + Copy>(
 }
 
 /// Compute the `order`-th symbolic derivative `∂^n(root) / ∂(wrt)^n`.
+/// Returns `SaturationBoundHit` if repeated sweeps exhaust the expansion budget.
 pub fn nth_diff<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
     wrt: VarId,
     order: u32,
 ) -> Result<ExprId, AlgebraError> {
-    g.node(root)?;
+    let mut charge = crate::expansion_budget(g.root_len(root)?);
     let mut cur = root;
     for _ in 0..order {
-        cur = diff(g, cur, wrt)?;
+        charge(g.root_len(cur)?)?;
+        let next = diff(g, cur, wrt)?;
+        if next == cur {
+            return Ok(next);
+        }
+        cur = next;
     }
     Ok(cur)
 }
@@ -594,15 +589,9 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     vars: &[VarId],
     plant: AlgebraPlant,
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
+    let n = g.root_len(root)?;
     // 1. Collect reachable nodes in post-order (children always precede parents).
-    let mut visited: OwnVec<bool, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        visited.push(false);
-    }
+    let mut visited: OwnVec<bool, A> = filled_table(n, false, g.alloc())?;
     let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
@@ -610,10 +599,7 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     // Store a path predicate alongside each adjoint. A numerically zero adjoint
     // alone cannot mask an inactive branch's singular local derivative.
     type Adjoint = Option<(ExprId, ExprId)>;
-    let mut adj: OwnVec<Adjoint, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        adj.push(None);
-    }
+    let mut adj: OwnVec<Adjoint, A> = filled_table(n, None, g.alloc())?;
     let always = g.lit(1.0);
     let zero = g.lit(0.0);
     if let Some(slot) = adj.get_mut(u32_to_usize(root.0)) {
@@ -769,7 +755,7 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     Ok(out)
 }
 
-fn collect_reachable_postorder<A: Allocator + Copy>(
+pub(super) fn collect_reachable_postorder<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
     visited: &mut OwnVec<bool, A>,
@@ -832,6 +818,9 @@ pub fn jacobian<A: Allocator + Copy>(
         .ok_or(AlgebraError::SaturationBoundHit { limit })?;
     let mut out = OwnVec::try_with_capacity_in(cells, g.alloc())
         .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    if cells == 0 {
+        return Ok(out);
+    }
     for &f in outputs {
         let row = grad_reverse(g, f, vars)?;
         for &d in row.iter() {
@@ -863,11 +852,14 @@ pub fn jvp<A: Allocator + Copy>(
     for &seed in dir {
         g.node(seed)?;
     }
+    let mut seeds: Map<VarId, ExprId, FixedState, A> =
+        Map::new(MapOpts { hasher: FixedState, alloc: g.alloc(), capacity: None });
+    // Insert backwards so the first seed for a duplicate variable still wins.
+    for (&var, &seed) in vars.iter().zip(dir).rev() {
+        seeds.insert(var, seed);
+    }
     forward(g, root, AlgebraPlant::None, |g, v| {
-        vars.iter()
-            .zip(dir)
-            .find_map(|(&var, &seed)| (var == v).then_some(seed))
-            .unwrap_or_else(|| g.lit(0.0))
+        seeds.get(&v).copied().unwrap_or_else(|| g.lit(0.0))
     })
 }
 
@@ -891,27 +883,16 @@ pub fn active_vars<A: Allocator + Copy>(
     root: ExprId,
     nvars: usize,
 ) -> Result<OwnVec<bool, A>, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
+    let n = g.root_len(root)?;
     let limit = isize::MAX.cast_unsigned();
     if nvars > limit {
         return Err(AlgebraError::SaturationBoundHit { limit });
     }
-    let mut visited: OwnVec<bool, A> = OwnVec::try_with_capacity_in(n, g.alloc())
-        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
-    for _ in 0..n {
-        visited.push(false);
-    }
+    let mut visited: OwnVec<bool, A> = filled_table(n, false, g.alloc())?;
     let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
-    let mut active: OwnVec<bool, A> = OwnVec::try_with_capacity_in(nvars, g.alloc())
-        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
-    for _ in 0..nvars {
-        active.push(false);
-    }
+    let mut active = filled_table(nvars, false, g.alloc())?;
     for &id in order.iter() {
         let Op::Var(v) = g.node(id)? else { continue };
         if let Some(slot) = active.get_mut(u32_to_usize(v.0)) {
@@ -922,6 +903,7 @@ pub fn active_vars<A: Allocator + Copy>(
 }
 
 /// Compute the symbolic Taylor polynomial of `root` around `wrt = center` up to degree `order`.
+/// Returns `SaturationBoundHit` if repeated sweeps exhaust the expansion budget.
 pub fn taylor<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
@@ -929,7 +911,7 @@ pub fn taylor<A: Allocator + Copy>(
     center: ExprId,
     order: u32,
 ) -> Result<ExprId, AlgebraError> {
-    g.node(root)?;
+    let mut charge = crate::expansion_budget(g.root_len(root)?);
     g.node(center)?;
     let x = g.intern(Op::Var(wrt));
     let dx = g.sub(x, center);
@@ -939,10 +921,12 @@ pub fn taylor<A: Allocator + Copy>(
     // (infinite from 171 onward) and dx^k separately.
     let mut lower = OwnVec::new_in(g.alloc());
     for k in 1..=order {
+        charge(g.root_len(deriv)?)?;
         deriv = diff(g, deriv, wrt)?;
         if g.node(deriv)?.as_const() == Some(0.0) {
             break;
         }
+        charge(g.root_len(deriv)?)?;
         lower.push((k, sum));
         sum = g.substitute(deriv, wrt, center)?;
     }

@@ -1,6 +1,6 @@
 //! The compatibility search and iterator entry points against byte-at-a-time models.
 
-use std::{format, vec::Vec};
+use alloc::{format, vec::Vec};
 
 use blaze_sim::{Broke, Config, Tape};
 
@@ -71,7 +71,38 @@ fn case(tape: &Tape) -> Result<(), Broke> {
         let len = tape.index(haystack.len() - from + 1, "needle length").min(20);
         haystack[from..from + len].to_vec()
     };
-    same("memmem::find", memmem::find(haystack, &needle), naive_find_bytes(haystack, &needle))
+    let want = naive_find_bytes(haystack, &needle);
+    same("memmem::find", memmem::find(haystack, &needle), want)?;
+    same("Two-Way", crate::find_two_way(haystack, &needle), want)
+}
+
+#[test]
+fn dense_candidates_preserve_the_first_match_and_nonoverlapping_iteration() {
+    let mut haystack = [b'a'; 4096];
+    let mut needle = [b'a'; 257];
+    for period in [2, 6, 16, 127, 256] {
+        needle.fill(b'a');
+        for index in (1..needle.len()).step_by(period) {
+            needle[index] = b'b';
+        }
+        haystack.fill(b'a');
+        let finder = memmem::Finder::new(&needle);
+        assert_eq!(finder.find(&haystack), None);
+        for start in [1023, 2048] {
+            haystack[start..start + needle.len()].copy_from_slice(&needle);
+        }
+        assert_eq!(finder.find(&haystack), naive_find_bytes(&haystack, &needle));
+        assert_eq!(
+            finder.find_iter(&haystack).collect::<Vec<_>>(),
+            naive_find_all(&haystack, &needle)
+        );
+    }
+    // Long common prefixes force expensive failed verifications before the switch.
+    needle.fill(b'a');
+    needle[255] = b'b';
+    haystack.fill(b'a');
+    haystack[4094] = b'b';
+    assert_eq!(memmem::find(&haystack, &needle), Some(haystack.len() - needle.len()));
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -2,7 +2,8 @@
 //!
 //! The [`simd`] module picks NEON, AVX2, SSE2, or SWAR at compile time. The
 //! substring search uses its byte chunks to reject starts whose first or last
-//! byte differs before comparing the interior.
+//! byte differs before comparing the interior. Dense candidates for long
+//! needles switch to linear-time Two-Way search.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -10,10 +11,17 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![deny(unsafe_code)]
+#![cfg_attr(
+    not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    )),
+    forbid(unsafe_code)
+)]
 #![blaze::trust(unsafe, reason = "audited NEON/SSE2/AVX2 SIMD intrinsics isolated inside simd::{neon, x86} with explicit SAFETY invariants")]
 
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 pub mod simd;
 
@@ -50,6 +58,71 @@ pub mod paths {
     }
 }
 
+/// Start and period of the maximal suffix under one of the two byte orders.
+/// Both starts advance monotonically. Equal runs reuse the known period.
+fn maximal_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
+    let (mut best, mut candidate, mut offset, mut period) = (0, 1, 0, 1);
+    while candidate + offset < needle.len() {
+        let a = needle[best + offset];
+        let b = needle[candidate + offset];
+        if a == b {
+            offset += 1;
+            if offset == period {
+                candidate += period;
+                offset = 0;
+            }
+        } else if (a < b) != reverse {
+            best = candidate;
+            candidate += 1;
+            offset = 0;
+            period = 1;
+        } else {
+            candidate += offset + 1;
+            offset = 0;
+            period = candidate - best;
+        }
+    }
+    (best, period)
+}
+
+/// Crochemore–Perrin Two-Way search, with constant auxiliary space.
+fn find_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let last = haystack.len().checked_sub(needle.len())?;
+    // The later maximal suffix gives a critical split. If its period extends
+    // across the left half, shifting by it preserves a known prefix. Each
+    // suffix period is at most the suffix length, so cut + period fits.
+    let forward = maximal_suffix(needle, false);
+    let reverse = maximal_suffix(needle, true);
+    let (cut, period) = if forward.0 >= reverse.0 { forward } else { reverse };
+    let (shift, overlap) = if needle[..cut] == needle[period..period + cut] {
+        (period, needle.len() - period)
+    } else {
+        (cut.max(needle.len() - cut) + 1, 0)
+    };
+
+    let mut start = 0;
+    let mut known = 0;
+    while start <= last {
+        let window = &haystack[start..start + needle.len()];
+        let right = cut.max(known);
+        let end = right + simd::common_prefix_len(&window[right..], &needle[right..]);
+        if end < needle.len() {
+            // A right-side mismatch rules out all intervening starts.
+            start += end - cut + 1;
+            known = 0;
+        } else if known >= cut || window[known..cut] == needle[known..cut] {
+            return Some(start);
+        } else {
+            start += shift;
+            known = overlap;
+        }
+    }
+    None
+}
+
 /// The first start of the needle in the haystack, or 0 for an empty needle.
 #[inline]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -68,6 +141,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let first_byte = ByteChunk::splat(first);
     let last_byte = ByteChunk::splat(last_byte);
 
+    // Short comparisons cost at most one chunk. For longer needles bound
+    // failed comparisons to one chunk of candidates plus the current block.
+    let mut budget = ByteChunk::WIDTH;
     let mut at = 0;
     for (a, b) in firsts.chunks_exact(ByteChunk::WIDTH).zip(lasts.chunks_exact(ByteChunk::WIDTH)) {
         let a = ByteChunk::load_unaligned(a)?;
@@ -83,6 +159,12 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             return found;
         }
         at += ByteChunk::WIDTH;
+        if needle.len() > ByteChunk::WIDTH {
+            budget = budget.saturating_sub(mask.count_ones());
+            if budget == 0 {
+                return Some(at + find_two_way(haystack.get(at..)?, needle)?);
+            }
+        }
     }
     (at..firsts.len()).find(|&start| haystack.get(start..start + needle.len()) == Some(needle))
 }
@@ -144,7 +226,11 @@ impl Iterator for Memchr<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<usize> {
-        let at = self.start + memchr(self.needle, self.haystack.get(self.start..self.end)?)?;
+        let Some(offset) = memchr(self.needle, self.haystack.get(self.start..self.end)?) else {
+            self.start = self.end;
+            return None;
+        };
+        let at = self.start + offset;
         self.start = at + 1;
         Some(at)
     }
@@ -153,7 +239,11 @@ impl Iterator for Memchr<'_> {
 impl DoubleEndedIterator for Memchr<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<usize> {
-        let at = self.start + memrchr(self.needle, self.haystack.get(self.start..self.end)?)?;
+        let Some(offset) = memrchr(self.needle, self.haystack.get(self.start..self.end)?) else {
+            self.start = self.end;
+            return None;
+        };
+        let at = self.start + offset;
         self.end = at;
         Some(at)
     }
@@ -195,7 +285,12 @@ pub mod memmem {
         #[inline]
         fn next(&mut self) -> Option<usize> {
             let rest = self.haystack.get(self.at..)?;
-            let found = self.at + find(rest, self.needle)?;
+            let Some(offset) = find(rest, self.needle) else {
+                // A byte slice is at most isize::MAX bytes long.
+                self.at = self.haystack.len() + 1;
+                return None;
+            };
+            let found = self.at + offset;
             self.at = found + self.needle.len().max(1);
             Some(found)
         }

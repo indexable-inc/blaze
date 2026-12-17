@@ -24,7 +24,7 @@ use core::fmt;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{Alloc, AllocFailure, Erased, Provide, String, Vec};
 
-use crate::{Map, Value};
+use crate::{Map, Value, map::MapBuilder};
 
 const REMOVE_ESCAPED_STACK_CAP: usize = 4096;
 
@@ -260,14 +260,7 @@ fn get_mut_planted<'a, A: Allocator>(
                         None => return Ok(None),
                     }
                 } else {
-                    let mut found = None;
-                    for (k, v) in map.values_mut() {
-                        if eq_unescaped(k, token, plant_wrong_unescape_order) {
-                            found = Some(v);
-                            break;
-                        }
-                    }
-                    match found {
+                    match map.get_mut_by(|k| cmp_unescaped(k, token, plant_wrong_unescape_order)) {
                         Some(next) => next,
                         None => return Ok(None),
                     }
@@ -555,10 +548,6 @@ fn cmp_unescaped(key: &str, raw_token: &str, plant_wrong_order: bool) -> Orderin
     }
 }
 
-fn eq_unescaped(key: &str, raw_token: &str, plant_wrong_order: bool) -> bool {
-    cmp_unescaped(key, raw_token, plant_wrong_order) == Ordering::Equal
-}
-
 fn find_in_map_unescaped<'a, A: Allocator>(
     map: &'a Map<A>,
     raw_token: &str,
@@ -605,23 +594,41 @@ fn unescape_token_to_string<A: Allocator + Copy>(
 
 struct MergeFrame<A: Allocator> {
     parent_key: Option<String<A>>,
-    target_map: Map<A>,
-    pending: Vec<(String<A>, Value<A>), A>,
+    target_map: MapBuilder<A>,
+    pending: Vec<(String<A>, Value<A>, Value<A>), A>,
 }
 
-fn drain_map_entries<A: Allocator + Copy>(
-    map: &mut Map<A>,
+// Partition the target in one pass. Scalar replacements keep their position,
+// nested maps rejoin in patch order, and deletions never shift the remaining keys.
+fn merge_frame<A: Allocator + Copy>(
+    parent_key: Option<String<A>>,
+    target: Map<A>,
+    mut patch: Map<A>,
     alloc: A,
-) -> Result<Vec<(String<A>, Value<A>), A>, PointerError> {
-    let mut out = Vec::try_with_capacity_in(map.len(), alloc)?;
-    for (k, v) in map.values_mut() {
-        let key = String::try_from_str_in(k, alloc)?;
-        let val = core::mem::replace(v, Value::Null);
-        out.try_push((key, val))
+) -> Result<MergeFrame<A>, PointerError> {
+    let mut target_map = MapBuilder::new(target.len(), alloc)?;
+    // Keep the patch keys in place for lookup until the partition is complete.
+    let mut pending = Vec::try_with_capacity_in(patch.len(), alloc)?;
+    for (_, value) in patch.values_mut() {
+        let patch_val = core::mem::replace(value, Value::Null);
+        pending.try_push((String::new_in(alloc), patch_val, Value::Null))
             .map_err(|r| PointerError::Alloc(r.why))?;
     }
-    out.as_mut_slice().reverse();
-    Ok(out)
+    for (key, value) in target.into_entries() {
+        if let Some(index) = patch.position(key.as_str()) {
+            let (_, patch_val, prior) = pending.get_mut(index).ok_or(PointerError::InvalidArrayIndex)?;
+            if matches!(patch_val, Value::Null | Value::Map(_)) {
+                *prior = value;
+                continue;
+            }
+        }
+        target_map.try_insert(key, value)?;
+    }
+    for ((key, _), slot) in patch.into_entries().into_iter().zip(pending.iter_mut()) {
+        slot.0 = key;
+    }
+    pending.reverse();
+    Ok(MergeFrame { parent_key, target_map, pending })
 }
 
 /// Apply an RFC 7396 JSON Merge Patch to `target`, iteratively up to `max_depth` nested objects.
@@ -650,7 +657,7 @@ pub fn merge_patch<A: Allocator + Copy>(
         return Err(PointerError::MaxDepthExceeded { limit: max_depth });
     }
 
-    let mut root_patch_map = match patch.into_map() {
+    let root_patch_map = match patch.into_map() {
         Some(m) => m,
         None => return Ok(Value::Null),
     };
@@ -658,15 +665,9 @@ pub fn merge_patch<A: Allocator + Copy>(
         Some(m) => m,
         None => Map::new_in(alloc),
     };
-    let root_pending = drain_map_entries(&mut root_patch_map, alloc)?;
-
     let mut stack: Vec<MergeFrame<A>, A> = Vec::new_in(alloc);
     stack
-        .try_push(MergeFrame {
-            parent_key: None,
-            target_map: root_target_map,
-            pending: root_pending,
-        })
+        .try_push(merge_frame(None, root_target_map, root_patch_map, alloc)?)
         .map_err(|r| PointerError::Alloc(r.why))?;
 
     loop {
@@ -674,34 +675,23 @@ pub fn merge_patch<A: Allocator + Copy>(
         let Some(top) = stack.last_mut() else {
             break;
         };
-        if let Some((key, patch_val)) = top.pending.pop() {
+        if let Some((key, patch_val, prior)) = top.pending.pop() {
             match patch_val {
-                Value::Null => {
-                    let _ = top.target_map.remove(key.as_str());
-                }
+                Value::Null => {}
                 Value::Map(_) => {
                     if depth >= max_depth {
                         return Err(PointerError::MaxDepthExceeded { limit: max_depth });
                     }
-                    let existing_child = top.target_map.remove(key.as_str());
-                    let child_target_map = match existing_child {
-                        Some(v) => match v.into_map() {
-                            Some(m) => m,
-                            None => Map::new_in(alloc),
-                        },
-                        None => Map::new_in(alloc),
-                    };
-                    let mut child_patch_map = match patch_val.into_map() {
+                    let child_target_map = match prior.into_map() {
                         Some(m) => m,
                         None => Map::new_in(alloc),
                     };
-                    let child_pending = drain_map_entries(&mut child_patch_map, alloc)?;
+                    let child_patch_map = match patch_val.into_map() {
+                        Some(m) => m,
+                        None => Map::new_in(alloc),
+                    };
                     stack
-                        .try_push(MergeFrame {
-                            parent_key: Some(key),
-                            target_map: child_target_map,
-                            pending: child_pending,
-                        })
+                        .try_push(merge_frame(Some(key), child_target_map, child_patch_map, alloc)?)
                         .map_err(|r| PointerError::Alloc(r.why))?;
                 }
                 Value::Bool(_)
@@ -710,17 +700,17 @@ pub fn merge_patch<A: Allocator + Copy>(
                 | Value::Text(_)
                 | Value::Bytes(_)
                 | Value::List(_) => {
-                    drop(top.target_map.try_insert(key, patch_val)?);
+                    top.target_map.try_insert(key, patch_val)?;
                 }
             }
         } else {
             let Some(done) = stack.pop() else {
                 break;
             };
-            let finished = Value::Map(done.target_map);
+            let finished = Value::Map(done.target_map.finish()?);
             match (done.parent_key, stack.last_mut()) {
                 (Some(key), Some(parent)) => {
-                    drop(parent.target_map.try_insert(key, finished)?);
+                    parent.target_map.try_insert(key, finished)?;
                 }
                 (None, None) | (Some(_), None) | (None, Some(_)) => {
                     return Ok(finished);

@@ -1,7 +1,7 @@
 //! JSON (RFC 8259) as one format over [`blaze_data::Value`], in place of `serde_json`.
 //!
-//! - [`Reader`]: bytes to [`Event`]s, a pull state machine that allocates nothing; strings come
-//!   back as [`Str`]s borrowed from the text, decoded only when asked.
+//! - [`Reader`]: bytes to [`Event`]s, allocating only for nesting past 1024 levels. Strings
+//!   come back as [`Str`]s borrowed from the text, decoded only when asked.
 //! - [`read_in`]: bytes to a [`Value`](blaze_data::Value), over the reader.
 //! - [`write_into`] / [`to_string_in`]: a `Value` to text; [`Writer`]: events to text.
 //! - [`from_slice`] / [`to_string`] (and their `_in` forms): bytes straight to a

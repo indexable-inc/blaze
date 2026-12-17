@@ -83,7 +83,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_ext)]
+#![feature(allocator_api, allocator_ext, btreemap_alloc)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 

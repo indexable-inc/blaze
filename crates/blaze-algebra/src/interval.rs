@@ -12,7 +12,7 @@ use blaze_own::Vec as OwnVec;
 
 pub use blaze_math::Interval;
 
-use crate::{AlgebraError, ExprGraph, ExprId, Op, u32_to_usize};
+use crate::{AlgebraError, ExprGraph, ExprId, Op, filled_table, u32_to_usize};
 
 #[inline]
 fn is_finite(iv: Interval) -> bool {
@@ -38,16 +38,8 @@ pub fn eval_intervals<A: Allocator + Copy>(
     root: ExprId,
     var_bounds: &[Interval],
 ) -> Result<OwnVec<Option<Interval>, A>, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
-    let mut memo: OwnVec<Option<Interval>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        memo.push(None);
-    }
-    eval_interval_iter(g, root, var_bounds, &mut memo)?;
-    Ok(memo)
+    g.node(root)?;
+    eval_interval_iter(g, root, var_bounds, g.len())
 }
 
 /// Evaluate the conservative outward-rounded [`Interval`] enclosure of `root`.
@@ -56,7 +48,7 @@ pub fn eval_interval<A: Allocator + Copy>(
     root: ExprId,
     var_bounds: &[Interval],
 ) -> Result<Interval, AlgebraError> {
-    let memo = eval_intervals(g, root, var_bounds)?;
+    let memo = eval_interval_iter(g, root, var_bounds, g.root_len(root)?)?;
     Ok(memo.get(u32_to_usize(root.0)).copied().flatten().unwrap_or(Interval::ENTIRE))
 }
 
@@ -64,8 +56,11 @@ fn eval_interval_iter<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
     var_bounds: &[Interval],
-    memo: &mut OwnVec<Option<Interval>, A>,
-) -> Result<(), AlgebraError> {
+    n: usize,
+) -> Result<OwnVec<Option<Interval>, A>, AlgebraError> {
+    // Public eval_intervals returns one slot per graph node. Private callers
+    // need only the prefix ending at root, since every operand precedes it.
+    let mut memo: OwnVec<Option<Interval>, A> = filled_table(n, None, g.alloc())?;
     let get_iv = |memo: &[Option<Interval>], e: ExprId| -> Interval {
         memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(Interval::ENTIRE)
     };
@@ -254,7 +249,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
             }
         }
     }
-    Ok(())
+    Ok(memo)
 }
 
 /// Sound interval-guided simplification pass over `g`:
@@ -267,12 +262,9 @@ pub fn prune_branches<A: Allocator + Copy>(
     root: ExprId,
     var_bounds: &[Interval],
 ) -> Result<ExprId, AlgebraError> {
-    let intervals = eval_intervals(g, root, var_bounds)?;
-    let n = g.len();
-    let mut memo: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        memo.push(None);
-    }
+    let n = g.root_len(root)?;
+    let intervals = eval_interval_iter(g, root, var_bounds, n)?;
+    let mut memo = filled_table(n, None, g.alloc())?;
     prune_iter(g, root, &intervals, &mut memo)
 }
 

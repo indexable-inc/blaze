@@ -132,6 +132,14 @@ fn escapes_and_surrogate_pairs() {
 }
 
 #[test]
+fn escaped_text_reserves_its_decoded_byte_length() {
+    let value = read(r#""é\n\u0061\u20AC\uD83D\uDE00""#);
+    let Value::Text(text) = &value else { panic!("expected text") };
+    assert_eq!(text.as_str(), "é\na€😀");
+    assert_eq!(text.capacity(), text.len());
+}
+
+#[test]
 fn invalid_utf8_is_refused_where_it_starts() {
     assert_eq!(refused(b"\"ab\xff\""), Error { at: 3, what: What::Utf8 });
     assert_eq!(refused(b"[\"\xc3\"]"), Error { at: 2, what: What::Utf8 }, "a cut sequence");

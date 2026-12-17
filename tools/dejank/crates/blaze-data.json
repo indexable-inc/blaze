@@ -1,8 +1,8 @@
 {
   "crate": "blaze-data",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3909,
@@ -36,6 +36,24 @@
         "crates/blaze-data/src/lossy_tests.rs",
         "crates/blaze-data/src/path.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Harden value/path iteration, cap decoded reservations, and index map/pointer operations",
+      "mechanism": "Replaced recursive Value equality/Debug and Path formatting with iterative bounded traversals, capped decoded list/map allocation hints while preserving explicit reservation semantics, indexed bulk map construction and lossy field tracking, and batched JSON merge-patch / binary-search pointer lookups.",
+      "files": [
+        "crates/blaze-data/src/lib.rs",
+        "crates/blaze-data/src/lossy.rs",
+        "crates/blaze-data/src/map.rs",
+        "crates/blaze-data/src/path.rs",
+        "crates/blaze-data/src/pointer.rs",
+        "crates/blaze-data/src/std_types.rs",
+        "crates/blaze-data/src/traits.rs",
+        "crates/blaze-data/src/value.rs",
+        "crates/blaze-data/src/walk.rs"
+      ]
     }
   ],
   "open": [],
@@ -46,6 +64,7 @@
   },
   "conclusions": [
     "Map equality is order-independent, Value float equality preserves bit patterns including -0.0 vs +0.0, and CBOR canonicalizes NaNs; archived unknown-field metadata in blaze-state aligns with these semantics (#3935).",
-    "Strict decoding, nested cursor validation, lossy child unknown-field rejection, bounded JSONPath queues, iterative Value clone, and non-allocating drop are verified by construction (#3909, #3935)."
+    "Strict decoding, nested cursor validation, lossy child unknown-field rejection, bounded JSONPath queues, iterative Value clone, and non-allocating drop are verified by construction (#3909, #3935).",
+    "Wave-3 H188 audit bounded traversal depth, pre-allocations, and O(N^2) map/pointer loops and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

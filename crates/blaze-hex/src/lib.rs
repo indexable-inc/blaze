@@ -446,10 +446,13 @@ pub fn decode_into(text: &[u8], out: &mut [u8]) -> Result<usize, DecodeError> {
     Ok(need)
 }
 
-/// The bytes `text` (either case) writes, in `alloc`.
+/// The bytes `text` (either case) writes, in `alloc`. Invalid input allocates nothing.
 pub fn decode_in<A: Allocator>(text: &[u8], alloc: A) -> Result<Vec<u8, A>, DecodeError> {
     if !text.len().is_multiple_of(2) {
         return Err(DecodeError::OddLength { len: text.len() });
+    }
+    if let Some(at) = text.iter().position(|&byte| nibble(byte).is_none()) {
+        return Err(DecodeError::NotADigit { at, byte: text[at] });
     }
     let mut out = Vec::new_in(alloc);
     out.resize(text.len() / 2, 0);

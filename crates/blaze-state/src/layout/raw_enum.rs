@@ -9,7 +9,7 @@ use blaze_own::{Alloc, Arena, Bump, DropWith, TextHead};
 
 use super::{
     HotReloadRefused, MAX_LAYOUT_VARIANTS, ReflectedFieldInfo, TYPE_LAYOUT_DOMAIN, TypeLayoutId,
-    usize_to_u64, validate_reflected_fields,
+    usize_to_u64, validate_layout_fields,
 };
 
 /// Input descriptor for one variant passed to [`RawEnumLayout::try_new`]. Zero stored allocator.
@@ -102,20 +102,31 @@ impl RawEnumLayout {
         } else {
             max_unsigned
         };
-        for (i, v) in specs.iter().enumerate() {
+        // Validate uniqueness on scratch indices, retaining declaration order in the hash.
+        let mut indices = [0usize; MAX_LAYOUT_VARIANTS];
+        let order = &mut indices[..specs.len()];
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i;
+        }
+        order.sort_unstable_by_key(|&i| specs[i].name);
+        for pair in order.windows(2) {
+            let variant = specs[pair[0]].name;
+            if variant == specs[pair[1]].name {
+                return Err(HotReloadRefused::DuplicateFieldName {
+                    type_name: TextHead::of(name),
+                    field_name: TextHead::of(variant),
+                });
+            }
+        }
+        order.sort_unstable_by_key(|&i| specs[i].discriminant);
+        for pair in order.windows(2) {
+            if specs[pair[0]].discriminant == specs[pair[1]].discriminant {
+                return Err(crate::StateError::invalid_phase("duplicate raw enum tag").into());
+            }
+        }
+        for v in specs {
             if !(min_tag..=max_tag).contains(&v.discriminant) {
                 return Err(crate::StateError::invalid_phase("invalid raw enum tag value").into());
-            }
-            for previous in specs.iter().take(i) {
-                if previous.name == v.name {
-                    return Err(HotReloadRefused::DuplicateFieldName {
-                        type_name: TextHead::of(name),
-                        field_name: TextHead::of(v.name),
-                    });
-                }
-                if previous.discriminant == v.discriminant {
-                    return Err(crate::StateError::invalid_phase("duplicate raw enum tag").into());
-                }
             }
             if v.payload_offset > size {
                 return Err(HotReloadRefused::FieldOutOfBounds {
@@ -125,7 +136,10 @@ impl RawEnumLayout {
                     struct_size: size,
                 });
             }
-            validate_reflected_fields(v.name, size, align, v.fields)?;
+            validate_layout_fields(v.name, size, align, v.fields.len(), |i| {
+                let f = &v.fields[i];
+                (f.name, f.offset, f.size, f.align)
+            })?;
             for field in v.fields {
                 // Reflected offsets are absolute. Validation above proved the sum fits.
                 if field.size > 0 && discriminant_size > 0 && field.offset < disc_end

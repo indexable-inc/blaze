@@ -15,7 +15,7 @@ use blaze_own::{String, Vec};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 use crate::{
-    doc::{Document, Item, Kind, NONE, Origin, low, widen},
+    doc::{Document, Item, Kind, NONE, Origin, high, low, widen},
     write::{WriteError, write_inline, write_key},
 };
 
@@ -196,12 +196,11 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 // a newline the table closes with, so the text stays TOML whichever it has.
                 // An empty one becomes `{ k = v }`; one holding only comments keeps them intact
                 // by inserting the new entry before the closing `}`.
-                let last = self.value_end_before(table.id, span.end);
-                let bare = self.doc.text()[span.start + 1..span.end - 1].trim().is_empty();
+                let last = low(table.payload());
+                let bare = last == 0 && self.doc.text()[span.start + 1..span.end - 1].trim().is_empty();
                 let (at, end, lead, tail) = match last {
-                    Some(at) => (at, at, ", ", ""),
-                    None if bare => (span.start, span.end, "{ ", " }"),
-                    None => {
+                    0 if bare => (span.start, span.end, "{ ", " }"),
+                    0 => {
                         let bytes = self.doc.text().as_bytes();
                         let mut before_close = span.end - 1;
                         while before_close > span.start + 1 && blank(bytes[before_close - 1]) {
@@ -210,6 +209,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                         // Claim the closing delimiter so a second first entry overlaps.
                         (before_close, span.end, "", "\n")
                     }
+                    at => (widen(at), widen(at), ", ", ""),
                 };
                 text.push_str(lead);
                 let start = text.len();
@@ -218,7 +218,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 text.push_str(" = ");
                 write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
                 text.push_str(tail);
-                if last.is_none() && !bare {
+                if last == 0 && !bare {
                     text.push_str(&self.doc.text()[at..end]);
                 }
                 self.splice_entry(at, end, text, Some((written_key, None)));
@@ -253,7 +253,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let item = self.text_of(value, span.start)?;
         let source = self.doc.text();
         let bytes = source.as_bytes();
-        let Some(last) = array.children().last() else {
+        let Some(last) = len.checked_sub(1).and_then(|i| array.at(i)) else {
             let mut text = String::new_in(self.alloc.clone());
             if source[span.start + 1..span.end - 1].trim().is_empty() {
                 text.push('[');
@@ -383,7 +383,8 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 until += 1;
             }
             self.splice(start, until, text);
-        } else if let Some(before) = self.value_end_before(table.id, start) {
+        } else if high(table.payload()) != 0 {
+            let before = widen(high(table.payload()));
             // The last written, with no comma after: the comma before it goes, and what
             // stood between the two (a comment, a newline) stays, less the entry's indent.
             let invalid = || EditError::<B> { at: start, what: EditWhat::NotEditable { origin: Origin::Inline } };
@@ -410,23 +411,6 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             }
         }
         Ok(())
-    }
-
-    /// Where the last value written inside the inline table `table` before byte `limit` ends:
-    /// the end of the entry before `limit`, whatever table of dotted keys it went into.
-    fn value_end_before(&self, table: u32, limit: usize) -> Option<usize> {
-        let nodes = &self.doc.nodes;
-        let within = nodes.spans()[widen(table)].range();
-        let mut last = None;
-        for id in 0..nodes.spans().len() {
-            let span = nodes.spans()[id].range();
-            // A table of dotted keys has no text of its own; a value under it has.
-            let dotted = nodes.kinds()[id] == Kind::Table && nodes.origins()[id] == Origin::Dotted;
-            if !dotted && span.start > within.start && span.end <= limit && span.end < within.end {
-                last = last.max(Some(span.end));
-            }
-        }
-        last
     }
 
     /// The section of every header table at or under `item` and the line of every key/value

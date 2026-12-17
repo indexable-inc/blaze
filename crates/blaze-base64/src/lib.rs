@@ -407,6 +407,16 @@ impl Engine {
         let Some(out) = out.get_mut(..need) else {
             return Err(DecodeError::OutputTooSmall(OutputTooSmall { need, have: out.len() }));
         };
+        self.decode_symbols(input, symbols, |at, byte| out[at] = byte)
+    }
+
+    /// The same canonical checks apply when validating before allocation and when writing.
+    fn decode_symbols(
+        &self,
+        input: &[u8],
+        symbols: usize,
+        mut write: impl FnMut(usize, u8),
+    ) -> Result<usize, DecodeError> {
         let values = &self.alphabet.values;
         let value = |at: usize| -> Result<u8, DecodeError> {
             let byte = input[at];
@@ -421,9 +431,9 @@ impl Engine {
         let mut i = 0;
         while i < full {
             let (v0, v1, v2, v3) = (value(i)?, value(i + 1)?, value(i + 2)?, value(i + 3)?);
-            out[o] = (v0 << 2) | (v1 >> 4);
-            out[o + 1] = (v1 << 4) | (v2 >> 2);
-            out[o + 2] = (v2 << 6) | v3;
+            write(o, (v0 << 2) | (v1 >> 4));
+            write(o + 1, (v1 << 4) | (v2 >> 2));
+            write(o + 2, (v2 << 6) | v3);
             i += 4;
             o += 3;
         }
@@ -434,7 +444,7 @@ impl Engine {
                 if v1 & 0x0F != 0 {
                     return Err(DecodeError::TrailingBits { at: i + 1 });
                 }
-                out[o] = (v0 << 2) | (v1 >> 4);
+                write(o, (v0 << 2) | (v1 >> 4));
                 o += 1;
             }
             3 => {
@@ -442,8 +452,8 @@ impl Engine {
                 if v2 & 0x03 != 0 {
                     return Err(DecodeError::TrailingBits { at: i + 2 });
                 }
-                out[o] = (v0 << 2) | (v1 >> 4);
-                out[o + 1] = (v1 << 4) | (v2 >> 2);
+                write(o, (v0 << 2) | (v1 >> 4));
+                write(o + 1, (v1 << 4) | (v2 >> 2));
                 o += 2;
             }
             _ => return Err(DecodeError::Length { len: input.len() }),
@@ -451,13 +461,12 @@ impl Engine {
         Ok(o)
     }
 
-    /// The decoding of `input`, in `alloc`.
+    /// The decoding of `input`, in `alloc`. Invalid input allocates nothing.
     pub fn decode_in<A: Allocator>(&self, input: &[u8], alloc: A) -> Result<Vec<u8, A>, DecodeError> {
         let symbols = self.symbols_of(input)?;
-        let mut out = Vec::new_in(alloc);
-        out.resize(self.decoded_len_most(symbols), 0);
-        let n = self.decode_into(input, out.as_mut_slice())?;
-        out.truncate(n);
+        let need = self.decode_symbols(input, symbols, |_, _| {})?;
+        let mut out = Vec::with_capacity_in(need, alloc);
+        self.decode_symbols(input, symbols, |_, byte| out.push(byte))?;
         Ok(out)
     }
 

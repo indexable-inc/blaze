@@ -10,7 +10,7 @@
 //! no [`HostPort`] host (so no `%`-escape, no non-ASCII name: no IDNA, nothing normalised), a
 //! port outside 1 to 65535. An IPv6 address is taken in brackets only (`https://[::1]:443/`).
 
-use alloc::{borrow::ToOwned, format, string::String, sync::Arc};
+use alloc::{borrow::ToOwned, string::String, sync::Arc};
 use core::fmt;
 
 use crate::host::HostPort;
@@ -85,19 +85,21 @@ fn is_scheme(raw: &str) -> bool {
 
 impl Scheme {
     /// `raw`, checked and put in lower case.
-    #[blaze::pure(trusted = "alloc::sync::Arc::from(String) constructs a fresh Arc<str> without mutating ambient state")]
+    #[blaze::pure(trusted = "lowercasing only mutates a freshly allocated Arc<str>")]
     #[blaze::nonblocking]
     pub fn new(raw: &str) -> Result<Scheme, UrlError> {
         if !is_scheme(raw) {
             // alloc: an error's message.
             return Err(UrlError { url: raw.to_owned(), why: UrlWhy::BadScheme });
         }
-        // alloc: once per name, its text in lower case.
-        let mut lower = String::with_capacity(raw.len());
-        for byte in raw.bytes() {
-            lower.push(char::from(byte.to_ascii_lowercase()));
-        }
-        Ok(Scheme(Arc::from(lower)))
+        Ok(Self::from_valid(raw))
+    }
+
+    fn from_valid(raw: &str) -> Scheme {
+        // alloc: lowercase the unique copy in place.
+        let mut name = Arc::<str>::from(raw);
+        Arc::make_mut(&mut name).make_ascii_lowercase();
+        Scheme(name)
     }
 
     /// `http`.
@@ -193,7 +195,14 @@ pub struct Url {
     origin: Option<Origin>,
     /// The path and query, `/` when there is none; for a URL with no authority, what follows
     /// the scheme up to the fragment.
-    target: Arc<str>,
+    target: Target,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Target {
+    Root,
+    InRaw(core::ops::Range<usize>),
+    WithSlash(Arc<String>),
 }
 
 impl Url {
@@ -206,8 +215,6 @@ impl Url {
         if !is_scheme(name) {
             return Err(refuse(UrlWhy::BadScheme));
         }
-        // alloc: once per name, its scheme in lower case.
-        let scheme = Scheme(Arc::from(name.to_ascii_lowercase()));
         if rest.is_empty() {
             return Err(refuse(UrlWhy::Empty));
         }
@@ -221,6 +228,7 @@ impl Url {
         } else {
             (None, rest)
         };
+        let scheme = Scheme::from_valid(name);
         let origin = if let Some(host) = authority.filter(|name| !name.is_empty()) {
             if host.contains('@') {
                 return Err(refuse(UrlWhy::UserInfo));
@@ -245,14 +253,19 @@ impl Url {
                 return Err(refuse(UrlWhy::Forbidden));
             }
         }
+        // The suffix begins and ends at UTF-8 boundaries in raw, including for opaque URLs.
+        let start = raw.len() - tail.len();
         let tail = tail.split_once('#').map_or(tail, |(target, _)| target);
-        // alloc: once per name, its target. Opaque schemes do not gain a leading slash.
-        let target: Arc<str> = if tail.is_empty() {
-            Arc::from("/")
+        let target = if tail.is_empty() {
+            Target::Root
         } else if authority.is_none() || tail.starts_with('/') {
-            Arc::from(tail)
+            Target::InRaw(start..start + tail.len())
         } else {
-            Arc::from(format!("/{tail}"))
+            // alloc: only a query immediately after an authority needs an inserted slash.
+            let mut path = String::with_capacity(1 + tail.len());
+            path.push('/');
+            path.push_str(tail);
+            Target::WithSlash(Arc::new(path))
         };
         // alloc: once per name, its text.
         Ok(Url { raw: Arc::from(raw), scheme, origin, target })
@@ -281,11 +294,15 @@ impl Url {
     }
 
     /// Its path and query, `/` when it has none.
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "parse stores UTF-8 subrange bounds from the same immutable raw URL")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn target(&self) -> &str {
-        &self.target
+        match &self.target {
+            Target::Root => "/",
+            Target::InRaw(range) => &self.raw[range.clone()],
+            Target::WithSlash(path) => path.as_str(),
+        }
     }
 }
 

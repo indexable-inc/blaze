@@ -1,8 +1,12 @@
 //! Pure `#![no_std]` linear-time Thompson NFA / PikeVM regular expression engine and AST.
 //!
-//! Guaranteed `O(n * m)` worst-case matching time (where `n` is the input length and `m` is the
+//! Each search visits `O(n * m)` states (where `n` is the input length and `m` is the
 //! compiled NFA state count) — never catastrophic backtracking — with explicit compile-time
 //! ([`RegexLimits`]) and match-time (`max_steps`) budgets and caller-named allocators.
+//! Captures copy the requested slots per live thread. Multi-match operations share one
+//! step budget across searches. Irregular failed suffixes can require repeated scans,
+//! so the effective budget is `min(max_steps, 32 * (text.len() + 1) * state_count)`.
+//! Exhaustion returns [`RegexErrorKind::StepLimitExceeded`] with that effective limit.
 //!
 //! # Supported syntax
 //!
@@ -124,7 +128,7 @@ pub enum RegexErrorKind {
     TooManyCaptures { limit: usize },
     /// Counted repetition `{m,n}` exceeded `RegexLimits::most_repeat`.
     RepeatTooLarge { count: usize, limit: usize },
-    /// PikeVM execution exceeded the caller's `max_steps` budget.
+    /// PikeVM exhausted the effective step budget, including any multi-search ceiling.
     StepLimitExceeded { steps: usize, limit: usize },
     /// The caller's allocator refused an allocation.
     Alloc(AllocFailure),
@@ -341,6 +345,7 @@ impl<A: Allocator> Regex<A> {
         Self::compile_planted_with_options(pattern, limits, options, alloc, RegexPlant::None)
     }
 
+    #[cfg(test)]
     pub(crate) fn compile_planted(
         pattern: &str,
         limits: RegexLimits,
@@ -449,15 +454,24 @@ impl<A: Allocator> Regex<A> {
         Ok(vm.match_zero())
     }
 
-    /// Find all non-overlapping leftmost-first matches in `text`, sharing `max_steps` across the
-    /// entire scan.
+    // At each boundary one pass charges a position and a seed, at most one
+    // thread and one consuming edge per state, and at most two epsilon edges
+    // per visited state. Allow several passes for overlapping failed suffixes.
+    fn scan_limit(&self, text: &str, max_steps: usize) -> usize {
+        let boundaries = text.len().saturating_add(1);
+        max_steps.min(boundaries.saturating_mul(self.state_count()).saturating_mul(32))
+    }
+
+    /// Find all non-overlapping leftmost-first matches in `text`.
+    /// The scan shares the smaller of `max_steps` and `32 * (text.len() + 1) * state_count`.
     pub fn find_all<S: Allocator + Copy>(
         &self,
         text: &str,
         max_steps: usize,
         alloc: S,
     ) -> Result<Vec<Match, S>, RegexError> {
-        let mut vm = PikeVmScratch::new(self.nfa.state_count(), 2, alloc)?;
+        let max_steps = self.scan_limit(text, max_steps);
+        let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
         let mut out = Vec::new_in(alloc);
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
@@ -516,6 +530,7 @@ impl<A: Allocator> Regex<A> {
     }
 
     /// Replace every non-overlapping match in `text` with `replacement`.
+    /// Uses the same shared step ceiling as [`Self::find_all`].
     ///
     /// Supports capture-group expansion in `replacement`: `$0`, `$N`, `${N}`, and `$$` (literal
     /// `$`). An unescaped `$` not followed by digits, `{digits}`, or `$` is emitted literally.
@@ -528,7 +543,8 @@ impl<A: Allocator> Regex<A> {
     ) -> Result<String<S>, RegexError> {
         let uses_captures = replacement.as_bytes().contains(&b'$');
         let slots = if uses_captures { self.nfa.num_slots() } else { 2 };
-        let mut vm = PikeVmScratch::new(self.nfa.state_count(), slots, alloc)?;
+        let max_steps = self.scan_limit(text, max_steps);
+        let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), slots, alloc)?;
         let mut out = String::try_with_capacity_in(text.len(), alloc).map_err(RegexError::alloc)?;
         let mut remaining = max_steps;
         let mut search_pos = 0usize;
@@ -571,13 +587,15 @@ impl<A: Allocator> Regex<A> {
     }
 
     /// Split `text` on every non-overlapping match, returning borrowed slices of `text`.
+    /// Uses the same shared step ceiling as [`Self::find_all`].
     pub fn split<'t, S: Allocator + Copy>(
         &self,
         text: &'t str,
         max_steps: usize,
         alloc: S,
     ) -> Result<Vec<&'t str, S>, RegexError> {
-        let mut vm = PikeVmScratch::new(self.nfa.state_count(), 2, alloc)?;
+        let max_steps = self.scan_limit(text, max_steps);
+        let mut vm = PikeVmScratch::for_scan(self.nfa.state_count(), 2, alloc)?;
         let mut out = Vec::new_in(alloc);
         let mut remaining = max_steps;
         let mut search_pos = 0usize;

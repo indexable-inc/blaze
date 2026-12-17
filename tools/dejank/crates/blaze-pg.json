@@ -1,8 +1,8 @@
 {
   "crate": "blaze-pg",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3909,
@@ -30,6 +30,18 @@
         "crates/blaze-pg/src/error.rs",
         "crates/blaze-pg/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Bound wire pre-allocations and inbox/event memory; index statements and preserve non-allocating next_event",
+      "mechanism": "Validated wire array counts against remaining bytes and preflighted encoded sizes in codec.rs; bounded incoming chunks and queued event memory, indexed live statements via BTreeMap with AllocatorClone bound, preflighted outgoing frames, and preserved non-allocating next_event retrieval in conn.rs.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -40,6 +52,7 @@
   },
   "conclusions": [
     "Scalar and array OIDs, big-endian widths, -1 NULL framing, array flags, parameter count and type validation, failed-bind rollback, statement generations, and failed-query deadlines verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
-    "Binary text decoding rejects embedded NUL bytes with their exact offset for both scalar text and array elements (#3935)."
+    "Binary text decoding rejects embedded NUL bytes with their exact offset for both scalar text and array elements (#3935).",
+    "Wave-3 H188 audit hardened wire pre-allocation, bounded event buffering, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

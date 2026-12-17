@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 use core::{cell::RefCell, fmt, fmt::Write as _};
 
-use blaze_own::{String, Vec};
+use blaze_own::{BTreeSet, String, Vec};
 
 use crate::{FromValue, Kind, Map, Value};
 
@@ -23,36 +23,54 @@ pub enum Step<'p> {
 }
 
 /// Where a value is: its step and the place it was stepped from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct At<'p> {
     parent: Option<&'p At<'p>>,
     step: Step<'p>,
+    depth: usize,
+}
+
+const MAX_DEPTH: usize = 64;
+
+impl fmt::Debug for At<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("At(")?;
+        self.write_into(f)?;
+        f.write_str(")")
+    }
 }
 
 impl<'p> At<'p> {
-    pub const ROOT: At<'static> = At { parent: None, step: Step::Root };
+    pub const ROOT: At<'static> = At { parent: None, step: Step::Root, depth: 0 };
 
     pub fn key(&'p self, key: &'p str) -> At<'p> {
-        At { parent: Some(self), step: Step::Key(key) }
+        At { parent: Some(self), step: Step::Key(key), depth: self.depth.saturating_add(1) }
     }
 
     pub fn index(&'p self, index: usize) -> At<'p> {
-        At { parent: Some(self), step: Step::Index(index) }
+        At { parent: Some(self), step: Step::Index(index), depth: self.depth.saturating_add(1) }
     }
 
     /// The path as `a.b[3]`; a key that is not `[A-Za-z0-9_-]+` is quoted (`a."x.y"`); the
     /// root alone is empty.
     pub fn write_into<W: fmt::Write + ?Sized>(&self, out: &mut W) -> fmt::Result {
-        self.write_steps(out).map(|_| ())
-    }
-
-    /// Writes the steps, and says whether any was written.
-    fn write_steps<W: fmt::Write + ?Sized>(&self, out: &mut W) -> Result<bool, fmt::Error> {
-        let before = match self.parent {
-            Some(parent) => parent.write_steps(out)?,
-            None => false,
-        };
-        write_step(out, self.step, before)
+        // Include the first refused step in an error. Standalone paths can be
+        // longer than a cursor path, so explicitly mark an omitted prefix.
+        let mut steps = [Step::Root; MAX_DEPTH + 1];
+        let mut at = self;
+        for slot in &mut steps {
+            let Some(parent) = at.parent else { break };
+            *slot = at.step;
+            at = parent;
+        }
+        let mut before = at.parent.is_some();
+        if before {
+            out.write_str("…")?;
+        }
+        for step in steps.iter().rev() {
+            before = write_step(out, *step, before)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn render_in<A: Allocator>(&self, alloc: A) -> String<A> {
@@ -154,6 +172,28 @@ enum FieldPolicy {
     RejectExtra,
 }
 
+/// Membership for decoding, with first-request order retained for diagnostics.
+pub(crate) struct Asked<A: Allocator> {
+    names: Vec<&'static str, A>,
+    index: BTreeSet<&'static str, A>,
+}
+
+impl<A: Allocator> Asked<A> {
+    pub(crate) fn new(alloc: A) -> Self where A: Clone {
+        Self { names: Vec::new_in(alloc.clone()), index: BTreeSet::new_in(alloc) }
+    }
+
+    pub(crate) fn ask(&mut self, key: &'static str) {
+        if self.index.insert(key) {
+            self.names.push(key);
+        }
+    }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.index.contains(key)
+    }
+}
+
 /// A value, the path to it, and the allocator errors and read values are made in.
 pub struct Cursor<'v, 'p, A: Allocator + Clone> {
     value: &'v Value<A>,
@@ -168,8 +208,12 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
         Cursor { value, at: At::ROOT, alloc, policy: FieldPolicy::ReaderChoice }
     }
 
-    fn child<'q>(&self, value: &'v Value<A>, at: At<'q>) -> Cursor<'v, 'q, A> {
-        Cursor { value, at, alloc: self.alloc.clone(), policy: self.policy }
+    fn child<'q>(&self, value: &'v Value<A>, at: At<'q>) -> Result<Cursor<'v, 'q, A>, ShapeError<A>> {
+        let child = Cursor { value, at, alloc: self.alloc.clone(), policy: self.policy };
+        if at.depth > MAX_DEPTH {
+            return Err(child.invalid("value", &"cursor nesting exceeds 64 steps"));
+        }
+        Ok(child)
     }
 
     /// Require struct readers at this cursor and its descendants to reject extra
@@ -179,7 +223,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
         Cursor { value: self.value, at: self.at, alloc: self.alloc.clone(), policy: FieldPolicy::RejectExtra }
     }
 
-    pub(crate) fn check_lossy_fields(&self, map: &'v Map<A>, asked: &[&'static str]) -> Result<(), ShapeError<A>> {
+    pub(crate) fn check_lossy_fields(&self, map: &'v Map<A>, asked: &Asked<A>) -> Result<(), ShapeError<A>> {
         if self.policy == FieldPolicy::RejectExtra {
             self.extra(map, asked, FieldPolicy::RejectExtra)?;
         }
@@ -189,18 +233,18 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     fn extra(
         &self,
         map: &'v Map<A>,
-        asked: &[&'v str],
+        asked: &Asked<A>,
         policy: FieldPolicy,
     ) -> Result<Vec<&'v str, A>, ShapeError<A>> {
         let mut extra = Vec::new_in(self.alloc.clone());
         for (key, _) in map.iter() {
-            if !asked.contains(&key) {
+            if !asked.contains(key) {
                 extra.push(key);
             }
         }
         if policy == FieldPolicy::RejectExtra && !extra.is_empty() {
             let mut error = self.error(Shape::UnknownFields { count: extra.len() });
-            note_unknown(&mut error.note, "field", extra.as_slice(), asked.iter().copied());
+            note_unknown(&mut error.note, "field", extra.as_slice(), asked.names.iter().copied());
             return Err(error);
         }
         Ok(extra)
@@ -244,7 +288,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<T, E> {
         let fields = Fields::new(self)?;
         let out = read(&fields)?;
-        self.extra(fields.map, fields.asked.borrow().as_slice(), FieldPolicy::RejectExtra)?;
+        self.extra(fields.map, &fields.asked.borrow(), FieldPolicy::RejectExtra)?;
         Ok(out)
     }
 
@@ -257,7 +301,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<(T, Extra<'v, A>), E> {
         let fields = Fields::new(self)?;
         let out = read(&fields)?;
-        let keys = self.extra(fields.map, fields.asked.borrow().as_slice(), self.policy)?;
+        let keys = self.extra(fields.map, &fields.asked.borrow(), self.policy)?;
         Ok((out, Extra { keys }))
     }
 
@@ -326,22 +370,22 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
         let map = self.map()?;
         let at = self.at.key(key);
         match map.get(key) {
-            Some(value) => Ok(self.child(value, at)),
-            None => Err(self.child(self.value, at).error(Shape::Missing)),
+            Some(value) => self.child(value, at),
+            None => Err(self.child(self.value, at)?.error(Shape::Missing)),
         }
     }
 
     /// The field `key` of this map, if it is there.
     pub fn field_opt<'q>(&'q self, key: &'q str) -> Result<Option<Cursor<'v, 'q, A>>, ShapeError<A>> {
         let map = self.map()?;
-        Ok(map.get(key).map(|value| self.child(value, self.at.key(key))))
+        map.get(key).map(|value| self.child(value, self.at.key(key))).transpose()
     }
 
     /// The element `index` of this list.
     pub fn index<'q>(&'q self, index: usize) -> Result<Cursor<'v, 'q, A>, ShapeError<A>> {
         let list = self.list()?;
         match list.get(index) {
-            Some(value) => Ok(self.child(value, self.at.index(index))),
+            Some(value) => self.child(value, self.at.index(index)),
             None => Err(self.error(Shape::NoIndex { len: list.len() })),
         }
     }
@@ -353,7 +397,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<(), E> {
         let list = self.list()?;
         for (i, value) in list.iter().enumerate() {
-            each(self.child(value, self.at.index(i)))?;
+            each(self.child(value, self.at.index(i))?)?;
         }
         Ok(())
     }
@@ -365,7 +409,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<(), E> {
         let map = self.map()?;
         for (key, value) in map.iter() {
-            each(key, self.child(value, self.at.key(key)))?;
+            each(key, self.child(value, self.at.key(key))?)?;
         }
         Ok(())
     }
@@ -387,19 +431,16 @@ pub struct Fields<'c, 'v, 'p, A: Allocator + Clone> {
     cursor: &'c Cursor<'v, 'p, A>,
     map: &'v Map<A>,
     /// The names asked for, taken or not, in the order asked: the known names an error lists.
-    asked: RefCell<Vec<&'static str, A>>,
+    asked: RefCell<Asked<A>>,
 }
 
 impl<'c, 'v, 'p, A: Allocator + Clone> Fields<'c, 'v, 'p, A> {
     fn new(cursor: &'c Cursor<'v, 'p, A>) -> Result<Fields<'c, 'v, 'p, A>, ShapeError<A>> {
-        Ok(Fields { map: cursor.map()?, asked: RefCell::new(Vec::new_in(cursor.alloc.clone())), cursor })
+        Ok(Fields { map: cursor.map()?, asked: RefCell::new(Asked::new(cursor.alloc.clone())), cursor })
     }
 
     fn ask(&self, key: &'static str) {
-        let mut asked = self.asked.borrow_mut();
-        if !asked.contains(&key) {
-            asked.push(key);
-        }
+        self.asked.borrow_mut().ask(key);
     }
 
     /// The field `key`, which must be there; when it is not and a key near it is, the error
@@ -465,7 +506,8 @@ fn write_unknown<'k, A: Allocator>(
             out.write_str(", ")?;
         }
         write!(out, "{name:?}")?;
-        if let Some(near) = closest(name, known.clone()) {
+        // Bound the product of unknown and known names spent on spelling hints.
+        if let Some(near) = closest(name, known.clone().take(128)) {
             write!(out, " (did you mean {near:?}?)")?;
         }
     }

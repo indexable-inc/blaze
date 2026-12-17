@@ -324,6 +324,7 @@ fn max_pat_var(pat: &[PatNode]) -> Option<u8> {
 }
 
 enum LeanFmtStep {
+    Bind(usize),
     Node(usize),
     Str(&'static str),
 }
@@ -334,15 +335,48 @@ fn fmt_pat_lean<A: Allocator + Copy>(
     out: &mut OwnString<A>,
     alloc: A,
 ) {
+    // A shared subterm can have exponentially many paths from the root. Bind each
+    // repeated non-leaf once, in postorder. Names are local to this side of the
+    // equality and disjoint from pattern variables x0, x1, ...
+    let mut uses = OwnVec::with_capacity_in(pat.len(), alloc);
+    for _ in pat {
+        uses.push(0u8);
+    }
     let mut stack: OwnVec<LeanFmtStep, A> = OwnVec::new_in(alloc);
     stack.push(LeanFmtStep::Node(root));
+    for (idx, &node) in pat.iter().enumerate().rev() {
+        if idx != root && uses.get(idx) == Some(&0) {
+            continue;
+        }
+        if matches!(node, PatNode::Var(_) | PatNode::Const(_)) {
+            continue;
+        }
+        if uses.get(idx).is_some_and(|&n| n > 1) {
+            stack.push(LeanFmtStep::Bind(idx));
+        }
+        for child in node.children().into_iter().flatten() {
+            let count = uses.get_mut(child).expect("validated postorder child");
+            *count = count.saturating_add(1);
+        }
+    }
+    let shared = stack.len() > 1;
+    if shared {
+        out.push('(');
+    }
     while let Some(step) = stack.pop() {
         match step {
             LeanFmtStep::Str(s) => out.push_str(s),
-            LeanFmtStep::Node(idx) => {
-                let Some(&node) = pat.get(idx) else {
+            LeanFmtStep::Bind(idx) | LeanFmtStep::Node(idx) => {
+                let node = *pat.get(idx).expect("validated postorder node");
+                if matches!(step, LeanFmtStep::Bind(_)) {
+                    let _ = write!(out, "let p{idx} : ℝ := ");
+                    stack.push(LeanFmtStep::Str("; "));
+                } else if uses.get(idx).is_some_and(|&n| n > 1)
+                    && !matches!(node, PatNode::Var(_) | PatNode::Const(_))
+                {
+                    let _ = write!(out, "p{idx}");
                     continue;
-                };
+                }
                 match node {
                     PatNode::Var(v) => {
                         let _ = write!(out, "x{v}");
@@ -455,6 +489,9 @@ fn fmt_pat_lean<A: Allocator + Copy>(
                 }
             }
         }
+    }
+    if shared {
+        out.push(')');
     }
 }
 

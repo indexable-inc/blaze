@@ -6,7 +6,7 @@
 //! and structural path.
 
 use blaze_data::{Build, Int, Step, Value};
-use blaze_own::{Alloc, BTreeSet, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String, Vec, btree::Entry};
 
 use crate::{
     Duplicates, Expected, Limits, ReadError, What, append_path_step, is_bare_key_cont, is_bare_start, is_bare_value_cont,
@@ -578,8 +578,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             return Err(self.err(outer_at, What::TooDeep { most: self.limits.most_depth }));
         }
         self.at = inner_lbracket + 1;
-        let mut cols = Vec::new_in(self.alloc);
-        let mut seen = BTreeSet::new_in(self.alloc);
+        let mut positions = BTreeMap::new_in(self.alloc);
         let mut need_sep = false;
 
         loop {
@@ -591,17 +590,21 @@ impl<'t, 'a> Parser<'t, 'a> {
                 SepResult::Continue => {
                     let col_at = self.at;
                     let col = self.parse_key(Expected::ColumnName)?;
-                    let col_check = String::from_str_in(col.as_str(), self.alloc);
-                    if !seen.insert(col_check) {
-                        return Err(self.err_with_key(col_at, col.as_str(), What::DuplicateColumn));
+                    let index = positions.len();
+                    match positions.entry(col) {
+                        Entry::Occupied(entry) => {
+                            return Err(self.err_with_key(col_at, entry.key().as_str(), What::DuplicateColumn));
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(index);
+                        }
                     }
-                    cols.push(col);
                     need_sep = true;
                 }
             }
         }
 
-        if cols.is_empty() {
+        if positions.is_empty() {
             return Err(self.err(inner_lbracket, What::EmptyTableHeader));
         }
 
@@ -611,6 +614,12 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         self.at += 1;
 
+        // Move the decoded names into header order without copying their bytes.
+        let mut cols = Vec::with_capacity_in(positions.len(), self.alloc);
+        cols.resize_with(positions.len(), || String::new_in(self.alloc));
+        for (name, index) in positions {
+            cols[index] = name;
+        }
         self.build.start_list(0);
         self.frames.push(Frame::Table { cols, row_index: 0, need_sep: false });
         Ok(())

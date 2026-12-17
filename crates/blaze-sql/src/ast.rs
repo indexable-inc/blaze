@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
+use core::fmt;
 use core::ops::Range;
 
 use crate::desc::Storage;
@@ -167,10 +168,25 @@ pub struct Delete<'s, A: Allocator> {
     pub returning: Vec<ResultColumn<'s, A>, A>,
 }
 
-#[derive(Debug)]
 pub struct Expr<'s, A: Allocator> {
     pub kind: ExprKind<'s, A>,
     pub span: Span,
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for Expr<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Self-comparison completes only for bounded subset trees. In particular
+        // never re-enter query formatting through an analytic expression.
+        let mut out = f.debug_struct("Expr");
+        if let ExprKind::Analytic(form) = &self.kind {
+            out.field("kind", &form.what());
+        } else if crate::same::same_expr(self, self) {
+            out.field("kind", &self.kind);
+        } else {
+            out.field("kind", &"...");
+        }
+        out.field("span", &self.span).finish()
+    }
 }
 
 #[derive(Debug)]

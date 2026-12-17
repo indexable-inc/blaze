@@ -96,43 +96,79 @@ impl<A: Allocator> fmt::Debug for Ident<A> {
     }
 }
 
-/// One identifier against another by the rule both pre-releases and build metadata use:
-/// numeric ones by value (compared as digit strings, so any length works), numeric before
-/// alphanumeric, alphanumeric ones by ASCII; with leading zeros (build metadata only) the
-/// values tie and the shorter writing comes first, so distinct texts never order equal.
-fn cmp_identifier(a: &str, b: &str) -> Ordering {
-    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    match (numeric(a), numeric(b)) {
-        (true, true) => {
-            let (ta, tb) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+/// A component whose scan cannot be charged to the preceding equal prefix.
+/// Store the significant digits too, so repeated comparisons never rescan leading zeros.
+#[derive(Clone, Copy)]
+pub(crate) struct Long {
+    start: usize,
+    end: usize,
+    digits: Option<usize>,
+}
+
+fn significant(word: &str) -> Option<&str> {
+    (!word.is_empty() && word.bytes().all(|c| c.is_ascii_digit())).then(|| word.trim_start_matches('0'))
+}
+
+/// Each retained component more than doubles the next offset. Even the longest
+/// addressable string therefore fits in one entry per bit, with no heap allocation.
+#[inline(never)]
+pub(crate) fn with_long_components(text: &str, compare: impl FnOnce(&[Long]) -> bool) -> bool {
+    let mut entries = [Long { start: 0, end: 0, digits: None }; core::mem::size_of::<usize>() * 8];
+    let (mut count, mut start) = (0, 0);
+    for word in text.split('.') {
+        let end = start + word.len();
+        if word.len() > start {
+            entries[count] = Long { start, end, digits: significant(word).map(str::len) };
+            count += 1;
+        }
+        start = end + 1;
+    }
+    compare(&entries[..count])
+}
+
+/// Numeric identifiers sort by value then spelling length, before alphanumeric ones.
+fn cmp_identifier(a: &str, digits: Option<&str>, b: &str) -> Ordering {
+    match (digits, significant(b)) {
+        (Some(ta), Some(tb)) => {
             ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| a.len().cmp(&b.len()))
         }
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => a.cmp(b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.cmp(b),
     }
 }
 
-/// Dotted identifiers in order, a shorter list first when it is a prefix of the other (SemVer
-/// 2.0.0, section 11.4.4). Under [`SemverPlant::NumbersAsText`] each pair compares as text.
-fn cmp_dotted(a: &str, b: &str, plant: impl Planted<SemverPlant>) -> Ordering {
-    let one: fn(&str, &str) -> Ordering = match plant.has(SemverPlant::NumbersAsText) {
-        true => <str as Ord>::cmp,
-        false => cmp_identifier,
-    };
-    let (mut xs, mut ys) = (a.split('.'), b.split('.'));
-    loop {
-        match (xs.next(), ys.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) => match one(x, y) {
-                Ordering::Equal => {}
-                Ordering::Less => return Ordering::Less,
-                Ordering::Greater => return Ordering::Greater,
-            },
+/// Dotted identifiers in order, a shorter list first when it is a prefix of the other.
+/// Every component before the first mismatch costs its matching bytes in b. At the
+/// mismatch a longer scan of a is covered by the index shared by all comparators.
+fn cmp_dotted(a: &str, b: &str, plant: impl Planted<SemverPlant>, mut long: &[Long]) -> Ordering {
+    let as_text = plant.has(SemverPlant::NumbersAsText);
+    let mut start = 0;
+    for y in b.split('.') {
+        if start >= a.len() {
+            return Ordering::Less;
         }
+        let (x, digits) = match long.split_first() {
+            Some((entry, rest)) if entry.start == start => {
+                long = rest;
+                (&a[start..entry.end], entry.digits.map(|len| &a[entry.end - len..entry.end]))
+            }
+            Some(_) | None => {
+                let tail = &a[start..];
+                let word = tail.split_once('.').map_or(tail, |(word, _)| word);
+                (word, significant(word))
+            }
+        };
+        let order = match as_text {
+            true => x.cmp(y),
+            false => cmp_identifier(x, digits, y),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+        start += x.len() + 1;
     }
+    (a.len() + 1).cmp(&start)
 }
 
 macro_rules! dotted {
@@ -159,7 +195,7 @@ macro_rules! dotted {
                     (true, true) => Ordering::Equal,
                     (true, false) => if $empty_first { Ordering::Less } else { Ordering::Greater },
                     (false, true) => if $empty_first { Ordering::Greater } else { Ordering::Less },
-                    (false, false) => cmp_dotted(self.as_str(), other.as_str(), plant),
+                    (false, false) => cmp_dotted(self.as_str(), other.as_str(), plant, &[]),
                 }
             }
         }
@@ -257,6 +293,6 @@ impl<A: Allocator> BuildMetadata<A> {
 
 /// The order of two pre-releases' texts, both non-empty and validated, whatever allocators
 /// hold them.
-pub(crate) fn cmp_pre_text(a: &str, b: &str) -> Ordering {
-    cmp_dotted(a, b, NoPlant)
+pub(crate) fn cmp_pre_text(a: &str, b: &str, long: &[Long]) -> Ordering {
+    cmp_dotted(a, b, NoPlant, long)
 }

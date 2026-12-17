@@ -76,13 +76,18 @@ fn authority_and_target_syntax() {
         assert_eq!(Url::parse(raw).unwrap_err().why, UrlWhy::Forbidden, "{raw}");
     }
     for (raw, target) in [
+        ("HTTP://h#fragment", "/"),
+        ("https://h?x=é#字", "/?x=é"),
         ("mailto:é@x?x=%25#frag", "é@x?x=%25"),
         ("https://[::1]?x=%2f#é", "/?x=%2f"),
         ("https://h/é%20字#frag", "/é%20字"),
         ("file:///dir/name", "/dir/name"),
     ] {
         let url = Url::parse(raw).expect("valid URL");
-        assert_eq!((url.as_str(), url.target()), (raw, target));
+        let copy = url.clone();
+        drop(url);
+        assert_eq!((copy.as_str(), copy.target()), (raw, target));
+        assert_eq!(copy.scheme().as_str(), raw.split_once(':').unwrap().0.to_ascii_lowercase());
     }
 }
 

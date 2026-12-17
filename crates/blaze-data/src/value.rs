@@ -7,7 +7,7 @@ use core::{cmp::Ordering, fmt, ops::ControlFlow};
 
 use blaze_own::{String, Vec};
 
-use crate::{Map, map::MapCopy};
+use crate::{Map, Order, Visit, Walk, map::MapCopy};
 
 /// An integer as written: any `u64` or any `i64`, one representation per number (a
 /// non-negative one is always held as `u64`), so equality is the numbers' equality.
@@ -431,9 +431,17 @@ impl<A: Allocator + Clone> Clone for Value<A> {
     }
 }
 
-/// Structural; floats by bits; maps by content, whatever their insertion orders.
-impl<A: Allocator, B: Allocator> PartialEq<Value<B>> for Value<A> {
-    fn eq(&self, other: &Value<B>) -> bool {
+impl<A: Allocator> Value<A> {
+    fn scratch(&self) -> Option<&A> {
+        match self {
+            Value::List(list) => Some(list.allocator()),
+            Value::Map(map) => Some(map.allocator()),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) => None,
+        }
+    }
+
+    fn leaf_eq<B: Allocator>(&self, other: &Value<B>) -> bool {
         match self {
             Value::Null => other.is_null(),
             Value::Bool(a) => other.as_bool() == Some(*a),
@@ -441,11 +449,32 @@ impl<A: Allocator, B: Allocator> PartialEq<Value<B>> for Value<A> {
             Value::Float(a) => matches!(other, Value::Float(b) if a.to_bits() == b.to_bits()),
             Value::Text(a) => other.as_str() == Some(a.as_str()),
             Value::Bytes(a) => other.as_bytes() == Some(a.as_slice()),
-            Value::List(a) => matches!(other, Value::List(b) if
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
-            ),
-            Value::Map(a) => matches!(other, Value::Map(b) if a == b),
+            Value::List(_) | Value::Map(_) => false,
         }
+    }
+}
+
+/// Structural, with floats compared by bits and maps in sorted key order.
+impl<A: Allocator, B: Allocator> PartialEq<Value<B>> for Value<A> {
+    fn eq(&self, other: &Value<B>) -> bool {
+        let Some(scratch) = self.scratch() else { return self.leaf_eq(other) };
+        let mut right = Walk::new_in(other, Order::Sorted, scratch);
+        for event in Walk::new_in(self, Order::Sorted, scratch) {
+            let next = right.next();
+            let same = match event {
+                Visit::Leaf(a) => matches!(next, Some(Visit::Leaf(b)) if a.leaf_eq(b)),
+                Visit::StartList(a) => matches!(next, Some(Visit::StartList(b)) if a.len() == b.len()),
+                Visit::StartMap(a) => matches!(next, Some(Visit::StartMap(b)) if a.len() == b.len()),
+                Visit::Item(_) => matches!(next, Some(Visit::Item(_))),
+                Visit::Key(_, a) => matches!(next, Some(Visit::Key(_, b)) if a == b),
+                Visit::EndList(_) => matches!(next, Some(Visit::EndList(_))),
+                Visit::EndMap(_) => matches!(next, Some(Visit::EndMap(_))),
+            };
+            if !same {
+                return false;
+            }
+        }
+        right.next().is_none()
     }
 }
 
@@ -491,6 +520,30 @@ impl<A: Allocator> PartialEq<i32> for Value<A> {
 /// insertion order. For tests and messages; a format's writer is that format's crate.
 impl<A: Allocator> fmt::Debug for Value<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(scratch) = self.scratch() else { return self.fmt_leaf(f) };
+        for event in Walk::new_in(self, Order::Insertion, scratch) {
+            match event {
+                Visit::Leaf(value) => value.fmt_leaf(f)?,
+                Visit::StartList(_) => f.write_str("[")?,
+                Visit::StartMap(_) => f.write_str("{")?,
+                Visit::Item(0) => {}
+                Visit::Item(_) => f.write_str(", ")?,
+                Visit::Key(i, key) => {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{key:?}: ")?;
+                }
+                Visit::EndList(_) => f.write_str("]")?,
+                Visit::EndMap(_) => f.write_str("}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<A: Allocator> Value<A> {
+    fn fmt_leaf(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Null => f.write_str("null"),
             Value::Bool(b) => write!(f, "{b}"),
@@ -502,17 +555,7 @@ impl<A: Allocator> fmt::Debug for Value<A> {
             Value::Float(x) => write!(f, "{x:?}"),
             Value::Text(text) => write!(f, "{:?}", text.as_str()),
             Value::Bytes(bytes) => write!(f, "h'{}'", blaze_hex::Hex(bytes.as_slice())),
-            Value::List(list) => {
-                f.write_str("[")?;
-                for (i, item) in list.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{item:?}")?;
-                }
-                f.write_str("]")
-            }
-            Value::Map(map) => write!(f, "{map:?}"),
+            Value::List(_) | Value::Map(_) => Err(fmt::Error),
         }
     }
 }

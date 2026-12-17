@@ -1,8 +1,8 @@
 {
   "crate": "blaze-toml",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -29,6 +29,20 @@
         "crates/blaze-toml/src/parse.rs",
         "crates/blaze-toml/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Make TOML lowering iterative and eliminate repeated document scans",
+      "mechanism": "Replaced recursive lowering with iterative shared value construction in lower.rs, eliminated repeated document scans in edit.rs, retained indexed lookups/child counts in doc.rs and parse.rs, and added regression tests.",
+      "files": [
+        "crates/blaze-toml/src/doc.rs",
+        "crates/blaze-toml/src/edit.rs",
+        "crates/blaze-toml/src/lower.rs",
+        "crates/blaze-toml/src/parse.rs",
+        "crates/blaze-toml/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -40,6 +54,7 @@
   "conclusions": [
     "Zero BrandedAlloc::new or with_brand occurrences remain in crates/blaze-toml/src/** (#3947, H92).",
     "Node limits, linear duplicate-key lookup, implicit-table conflicts, deterministic NaNs, and UTF-8 splice boundary edits are hardened by construction (#3925, H43).",
-    "Cross-crate seam audit with blaze-tab over shared blaze-data::Value representation found zero interface mismatches (#3947, H92)."
+    "Cross-crate seam audit with blaze-tab over shared blaze-data::Value representation found zero interface mismatches (#3947, H92).",
+    "Wave-3 H188 audit removed recursive lowering and quadratic edit scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

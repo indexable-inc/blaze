@@ -363,7 +363,7 @@ impl<A: Allocator + Copy> Monomial<A> {
     pub fn total_cmp(&self, other: &Self) -> Ordering {
         match self.total_degree().cmp(&other.total_degree()) {
             Ordering::Equal => {}
-            ord => return ord,
+            ord @ (Ordering::Less | Ordering::Greater) => return ord,
         }
         let a = self.powers.as_slice();
         let b = other.powers.as_slice();
@@ -549,20 +549,16 @@ impl<A: Allocator + Copy> Poly<A> {
         if coeff.is_zero() {
             return Ok(());
         }
-        let mut pos = 0usize;
-        while let Some((cur_m, cur_c)) = self.terms.get_mut(pos) {
-            match mono.total_cmp(cur_m) {
-                Ordering::Greater => break,
-                Ordering::Equal => {
-                    let sum = cur_c.checked_add(coeff)?;
-                    if sum.is_zero() {
-                        let _ = self.terms.remove_shift(pos);
-                    } else {
-                        *cur_c = sum;
-                    }
-                    return Ok(());
+        let pos = self.terms.as_slice().partition_point(|(m, _)| m.total_cmp(&mono).is_gt());
+        if let Some((cur_m, cur_c)) = self.terms.get_mut(pos) {
+            if *cur_m == mono {
+                let sum = cur_c.checked_add(coeff)?;
+                if sum.is_zero() {
+                    let _ = self.terms.remove_shift(pos);
+                } else {
+                    *cur_c = sum;
                 }
-                Ordering::Less => pos += 1,
+                return Ok(());
             }
         }
         if self.terms.len() >= MAX_POLY_TERMS {
@@ -584,11 +580,39 @@ impl<A: Allocator + Copy> Poly<A> {
     }
 
     pub fn add(&self, rhs: &Self) -> Result<Self, PolyError> {
-        let mut out = self.clone_in(self.alloc);
+        // Both inputs are canonical. Merge once, counting the unconsumed left
+        // suffix toward the same intermediate term budget as insertion.
+        let capacity = (self.term_count() + rhs.term_count()).min(MAX_POLY_TERMS);
+        let mut terms = OwnVec::with_capacity_in(capacity, self.alloc);
+        let mut left = self.terms.as_slice();
         for (m, c) in rhs.terms.iter() {
-            out.add_term(m.clone_in(self.alloc), *c)?;
+            let mut coeff = *c;
+            while let Some(((lm, lc), tail)) = left.split_first() {
+                match lm.total_cmp(m) {
+                    Ordering::Less => break,
+                    Ordering::Greater => {
+                        terms.push((lm.clone_in(self.alloc), *lc));
+                        left = tail;
+                    }
+                    Ordering::Equal => {
+                        coeff = lc.checked_add(coeff)?;
+                        left = tail;
+                        break;
+                    }
+                }
+            }
+            if !coeff.is_zero() {
+                let count = terms.len() + left.len() + 1;
+                if count > MAX_POLY_TERMS {
+                    return Err(PolyError::TermLimitExceeded { terms: count, limit: MAX_POLY_TERMS });
+                }
+                terms.push((m.clone_in(self.alloc), coeff));
+            }
         }
-        Ok(out)
+        for (m, c) in left {
+            terms.push((m.clone_in(self.alloc), *c));
+        }
+        Ok(Self { terms, alloc: self.alloc })
     }
 
     pub fn sub(&self, rhs: &Self) -> Result<Self, PolyError> {
@@ -656,7 +680,10 @@ impl<A: Allocator + Copy> Poly<A> {
                     Rat::from_i64(i64::from(e))
                 };
                 let new_c = c.checked_mul(factor)?;
-                out.add_term(reduced_m, new_c)?;
+                // Removing the same power preserves graded lexicographic order.
+                if !new_c.is_zero() {
+                    out.terms.push((reduced_m, new_c));
+                }
             }
         }
         Ok(out)
@@ -802,12 +829,11 @@ pub fn expr_to_poly<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
 ) -> Result<Option<Poly<A>>, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-    }
+    let n = g.root_len(root)?;
     let alloc = g.alloc();
-    let mut cache: OwnVec<Option<Option<Poly<A>>>, A> = OwnVec::with_capacity_in(n, alloc);
+    let limit = isize::MAX.cast_unsigned() / core::mem::size_of::<Option<Option<Poly<A>>>>();
+    let mut cache: OwnVec<Option<Option<Poly<A>>>, A> = OwnVec::try_with_capacity_in(n, alloc)
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for _ in 0..n {
         cache.push(None);
     }

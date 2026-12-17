@@ -33,11 +33,63 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Arc, Vec as OwnVec, VecDeque};
 
 use crate::StateError;
-use crate::diff::{MAX_SCHEMA_WALK, MigrationPlan};
+use crate::diff::{AutoOp, BreakingDelta, MAX_SCHEMA_WALK, MigrationPlan};
 use crate::plant::StatePlant;
 use crate::root::{StateSnapshot, decode_snapshot_envelope, encode_snapshot_envelope};
-use crate::schema::SchemaDesc;
-use crate::vfs_tx::CommittedGen;
+use crate::schema::{SchemaDesc, compute_type_hash};
+use crate::vfs_tx::{CommittedGen, ReceivedSchema};
+
+// A driver may deliver an arbitrarily deep plan even on a stale generation.
+// Release only a verified, depth-bounded plan into the host state machine.
+struct ReceivedPlan<A: Allocator + Copy>(MigrationPlan<A>);
+
+impl<A: Allocator + Copy> Drop for ReceivedPlan<A> {
+    fn drop(&mut self) {
+        let ops = match &mut self.0 {
+            MigrationPlan::Trivial { .. } => return,
+            MigrationPlan::AutoMigratable(auto) => &mut auto.ops,
+            MigrationPlan::NeedsSynthesizedMigration { report, prompt_spec } => {
+                prompt_spec.from_schema.clear_iteratively();
+                prompt_spec.to_schema.clear_iteratively();
+                for delta in report.breaking.as_mut_slice().iter_mut()
+                    .chain(prompt_spec.breaking.as_mut_slice().iter_mut())
+                {
+                    match delta {
+                        BreakingDelta::AddedRequiredFieldNoDefault { ty, .. } => ty.clear_iteratively(),
+                        BreakingDelta::IncompatibleTypeChange { old_ty, new_ty, .. } => {
+                            old_ty.clear_iteratively();
+                            new_ty.clear_iteratively();
+                        }
+                        BreakingDelta::NarrowingConversion { .. }
+                        | BreakingDelta::RemovedEnumVariant { .. }
+                        | BreakingDelta::AmbiguousRenameOrSplit { .. } => {}
+                    }
+                }
+                &mut report.auto_ops
+            }
+        };
+        // Use the vacated child vectors as back links. Only empty variant lists
+        // reach ordinary drop, even when the allocator refused an earlier request.
+        let mut parents = OwnVec::new_in(*ops.allocator());
+        loop {
+            if let Some(AutoOp::EnumPreserve { variant_ops, .. }) = ops.last_mut() {
+                if !variant_ops.is_empty() {
+                    core::mem::swap(variant_ops, &mut parents);
+                    core::mem::swap(ops, &mut parents);
+                    continue;
+                }
+            }
+            if ops.is_empty() {
+                let Some(AutoOp::EnumPreserve { variant_ops, .. }) = parents.last_mut() else {
+                    return;
+                };
+                core::mem::swap(variant_ops, ops);
+                core::mem::swap(ops, &mut parents);
+            }
+            drop(ops.pop());
+        }
+    }
+}
 
 /// Bounded progress caps for [`ReloadHost`] (rule 18 `bounded-progress`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -624,6 +676,8 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                 }
             }
             ReloadEvent::VfsFlipped { target, new_schema, plan, synthesized_code } => {
+                let new_schema = ReceivedSchema(new_schema);
+                let mut received = ReceivedPlan(plan);
                 if !matches!(self.state, HostState::Running) {
                     return Err(ReloadError::State(StateError::invalid_phase(
                         "cannot start reload while another reload is in progress",
@@ -642,10 +696,14 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         observed: target.generation,
                     }));
                 }
-                new_schema.verify_hash(self.alloc)?;
-                let (from, to) = match &plan {
+                let limit = self.limits.max_schema_walk.min(MAX_SCHEMA_WALK);
+                new_schema.0.verify_hash_with_limit(self.alloc, limit)?;
+                let (from, to) = match &received.0 {
                     MigrationPlan::Trivial { schema_hash } => (*schema_hash, *schema_hash),
                     MigrationPlan::AutoMigratable(auto) => {
+                        if auto.ops.len() > limit {
+                            return Err(StateError::WalkLimitExceeded { limit }.into());
+                        }
                         auto.verify(self.alloc)?;
                         (auto.from_hash, auto.to_hash)
                     }
@@ -658,6 +716,52 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                                 "unverified synthesized migration",
                             )));
                         }
+                        prompt_spec.from_schema.verify_hash_with_limit(self.alloc, limit)?;
+                        prompt_spec.to_schema.verify_hash_with_limit(self.alloc, limit)?;
+                        if report.auto_ops.len() > limit
+                            || report.breaking.len() > limit
+                            || prompt_spec.breaking.len() > limit
+                        {
+                            return Err(StateError::WalkLimitExceeded { limit }.into());
+                        }
+                        for op in report.auto_ops.as_slice() {
+                            if let AutoOp::EnumPreserve { path, variant_ops } = op {
+                                if !variant_ops.is_empty() {
+                                    return Err(StateError::migration_failed(
+                                        path.as_str(), "missing variant selector",
+                                    ).into());
+                                }
+                            }
+                        }
+                        let report_limit = |err| {
+                            if matches!(err, StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK }) {
+                                StateError::WalkLimitExceeded { limit }
+                            } else {
+                                err
+                            }
+                        };
+                        for deltas in [&report.breaking, &prompt_spec.breaking] {
+                            // Each side may independently use the full schema budget.
+                            let mut from_steps = MAX_SCHEMA_WALK - limit;
+                            let mut to_steps = MAX_SCHEMA_WALK - limit;
+                            for delta in deltas.as_slice() {
+                                match delta {
+                                    BreakingDelta::AddedRequiredFieldNoDefault { ty, .. } => {
+                                        compute_type_hash(ty, &mut to_steps, self.alloc)
+                                            .map_err(report_limit)?;
+                                    }
+                                    BreakingDelta::IncompatibleTypeChange { old_ty, new_ty, .. } => {
+                                        compute_type_hash(old_ty, &mut from_steps, self.alloc)
+                                            .map_err(report_limit)?;
+                                        compute_type_hash(new_ty, &mut to_steps, self.alloc)
+                                            .map_err(report_limit)?;
+                                    }
+                                    BreakingDelta::NarrowingConversion { .. }
+                                    | BreakingDelta::RemovedEnumVariant { .. }
+                                    | BreakingDelta::AmbiguousRenameOrSplit { .. } => {}
+                                }
+                            }
+                        }
                         (report.from_hash, report.to_hash)
                     }
                 };
@@ -667,10 +771,10 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         wanted: self.current_schema,
                     }));
                 }
-                if to != new_schema.hash {
+                if to != new_schema.0.hash {
                     return Err(ReloadError::State(StateError::SchemaMismatch {
                         found: to,
-                        wanted: new_schema.hash,
+                        wanted: new_schema.0.hash,
                     }));
                 }
                 self.migration.try_reserve(1)?;
@@ -678,8 +782,10 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                 push_effect(&mut out, ReloadEffect::StageJit { target, synthesized_code })?;
                 self.state = HostState::ReloadPending {
                     target,
-                    target_schema: new_schema.hash,
-                    plan,
+                    target_schema: to,
+                    plan: core::mem::replace(
+                        &mut received.0, MigrationPlan::Trivial { schema_hash: to },
+                    ),
                 };
             }
             ReloadEvent::JitStaged { txn_id } => {

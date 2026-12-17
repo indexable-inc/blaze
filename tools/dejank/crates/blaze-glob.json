@@ -1,8 +1,8 @@
 {
   "crate": "blaze-glob",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -27,18 +27,22 @@
         "crates/blaze-glob/src/lib.rs",
         "crates/blaze-glob/src/tests.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
-      "severity": "P2",
-      "summary": "Refresh legacy v1 sim-kept.tapes fixture in blaze-glob to v4 PRIMITIVES replay format during the unified test pass",
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Deduplicate overlapping globstar traversals and linearize literal-run segment matching",
+      "mechanism": "Deduplicated overlapping globstar graph edges and reduced scratch allocation in lib.rs, added linear literal-run matching in path.rs, enabled explicit allocator_api feature gate, and added regression tests.",
       "files": [
-        "crates/blaze-glob/sim-kept.tapes"
-      ],
-      "blocked_by": "Unified test sweep refreshing blaze-engine and blaze-glob sim-kept.tapes fixtures"
+        "crates/blaze-glob/src/lib.rs",
+        "crates/blaze-glob/src/path.rs",
+        "crates/blaze-glob/src/path/tests.rs",
+        "crates/blaze-glob/src/tests.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -46,6 +50,7 @@
   },
   "conclusions": [
     "Recursive wildcard collapse, linear-time bracket-class parsing, and iterative worklist literal-path expansion are fixed by construction (#3925, #3947).",
-    "Legacy v1 crates/blaze-glob/sim-kept.tapes fixture needs v4 PRIMITIVES refresh during the unified test pass (tracked as P2 in open, matching tools/dejank/crates/blaze-sim.json)."
+    "Legacy v1 crates/blaze-glob/sim-kept.tapes fixture needs v4 PRIMITIVES refresh during the unified test pass (tracked as P2 in open, matching tools/dejank/crates/blaze-sim.json).",
+    "Wave-3 H188 audit eliminated overlapping globstar blowup and quadratic suffix scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-sql",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3909,
@@ -33,6 +33,23 @@
         "crates/blaze-sql/src/render.rs",
         "crates/blaze-sql/src/tests/infer.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Bound SQL recursion depth, comparison, and formatting; index name/parameter resolution",
+      "mechanism": "Enforced shared MAX_DEPTH recursion budgets across expressions, subqueries, aggregates, window clauses, structural comparisons, and Debug formatting; replaced quadratic name/duplicate/grouping/placeholder scans with indexed lookups and capped initial reservations; enabled explicit allocator_api feature gate.",
+      "files": [
+        "crates/blaze-sql/src/ast.rs",
+        "crates/blaze-sql/src/infer.rs",
+        "crates/blaze-sql/src/lib.rs",
+        "crates/blaze-sql/src/parse.rs",
+        "crates/blaze-sql/src/parse/script.rs",
+        "crates/blaze-sql/src/query.rs",
+        "crates/blaze-sql/src/render.rs",
+        "crates/blaze-sql/src/same.rs"
+      ]
     }
   ],
   "open": [],
@@ -43,6 +60,7 @@
   },
   "conclusions": [
     "Identifier quoting, doubled quotes, PostgreSQL backslash escaping, NUL rejection, dollar-token grammar, repeated parameters, slot numbering, NULL-safe comparisons, and aggregate wire casts verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
-    "PostgreSQL backend restrictions on invalid UTF-8, embedded text NULs, and out-of-range integer conversions remain explicit backend limitations rather than silent mismatches (#3935)."
+    "PostgreSQL backend restrictions on invalid UTF-8, embedded text NULs, and out-of-range integer conversions remain explicit backend limitations rather than silent mismatches (#3935).",
+    "Wave-3 H188 audit bounded recursion depth, pre-allocation, and O(N^2) scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

@@ -17,13 +17,14 @@ use crate::{Error, Expected, Limits, What, stack::Stack};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Str<'t> {
     raw: &'t str,
-    escaped: bool,
+    // Every JSON escape shortens the spelling, including surrogate pairs.
+    decoded_len: usize,
 }
 
 impl<'t> Str<'t> {
     /// Text to be written: no escapes in it yet (a writer escapes it).
     pub const fn plain(text: &'t str) -> Str<'t> {
-        Str { raw: text, escaped: false }
+        Str { raw: text, decoded_len: text.len() }
     }
 
     /// The text as written, escapes and all; for a [`Str::plain`], the text itself.
@@ -32,20 +33,21 @@ impl<'t> Str<'t> {
     }
 
     pub fn has_escapes(&self) -> bool {
-        self.escaped
+        self.decoded_len != self.raw.len()
     }
 
     /// The text borrowed, when it has no escapes.
     pub fn as_plain(&self) -> Option<&'t str> {
-        (!self.escaped).then_some(self.raw)
+        (!self.has_escapes()).then_some(self.raw)
     }
 
     /// The decoded text appended to `out`.
     pub fn decode_into<A: Allocator>(&self, out: &mut String<A>) {
-        if !self.escaped {
+        if !self.has_escapes() {
             out.push_str(self.raw);
             return;
         }
+        out.reserve(self.decoded_len);
         let mut rest = self.raw;
         while let Some(i) = find_byte(rest.as_bytes(), b'\\') {
             // The reader accepted this exact escape. Keep the remaining text intact
@@ -61,7 +63,7 @@ impl<'t> Str<'t> {
 
     /// The decoded text in `alloc`.
     pub fn to_string_in<A: Allocator>(&self, alloc: A) -> String<A> {
-        let mut out = String::with_capacity_in(self.raw.len(), alloc);
+        let mut out = String::with_capacity_in(self.decoded_len, alloc);
         self.decode_into(&mut out);
         out
     }
@@ -254,7 +256,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     };
                 }
                 State::AfterValue => match (self.stack.top(), self.peek()) {
-                    (None, _) => self.state = State::Done,
+                    (None, None | Some(_)) => self.state = State::Done,
                     (Some(true), Some(b',')) => {
                         self.at += 1;
                         self.state = State::Key;
@@ -265,8 +267,8 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     }
                     (Some(true), Some(b'}')) => return Ok(Some(self.close(Event::EndMap))),
                     (Some(false), Some(b']')) => return Ok(Some(self.close(Event::EndList))),
-                    (Some(true), _) => return Err(self.unexpected(at, Expected::CommaOrEndMap)),
-                    (Some(false), _) => return Err(self.unexpected(at, Expected::CommaOrEndList)),
+                    (Some(true), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndMap)),
+                    (Some(false), None | Some(_)) => return Err(self.unexpected(at, Expected::CommaOrEndList)),
                 },
                 State::FirstInList if self.peek() == Some(b']') => {
                     return Ok(Some(self.close(Event::EndList)));
@@ -356,7 +358,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         let bytes = self.text.as_bytes();
         let start = self.at + 1;
         let mut i = start;
-        let mut escaped = false;
+        let mut saved = 0;
         loop {
             if let Some(rest) = bytes.get(i..) {
                 i += find_json_string_special(rest);
@@ -365,8 +367,9 @@ impl<'t, S: Allocator> Reader<'t, S> {
                 None => return Err(self.err(i, What::End { expected: Expected::Quote })),
                 Some(b'"') => break,
                 Some(b'\\') => {
-                    escaped = true;
-                    i = escape(self.text, i)?.1;
+                    let (ch, end) = escape(self.text, i)?;
+                    saved += end - i - ch.len_utf8();
+                    i = end;
                 }
                 // Apart from quotes and escapes, the scan stops at control bytes.
                 Some(&byte) => return Err(self.err(i, What::Control { byte })),
@@ -374,7 +377,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         }
         self.at = i + 1;
         let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
-        Ok(Str { raw, escaped })
+        Ok(Str { raw, decoded_len: raw.len() - saved })
     }
 
     /// The number at the cursor: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.

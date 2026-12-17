@@ -1,8 +1,8 @@
 {
   "crate": "blaze-leb128",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -24,6 +24,7 @@
   },
   "conclusions": [
     "5th-byte u32 and 10th-byte signed/unsigned 64-bit LEB128 overflow checks are deterministic and strict (#3925, H43).",
-    "Cross-crate seam audit with blaze-parquet confirmed exact integer widths and exhaustive error mapping (#3947, H92)."
+    "Cross-crate seam audit with blaze-parquet confirmed exact integer widths and exhaustive error mapping (#3947, H92).",
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
   ]
 }

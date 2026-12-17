@@ -62,8 +62,8 @@ pub fn write_into_planted<A: Allocator, B: Allocator, S: Allocator + Clone>(
 
 /// One value read from `bytes` in `alloc`, within `limits`; every rule in the crate's docs
 /// held (a key twice among them), and nothing after the value. The decoder's and the build's
-/// stacks are in `alloc` too. Decoder stack growth and payload copies report [`why::ALLOCATION`].
-/// [`Build`] still requires sufficient space for its stack and containers.
+/// stacks are in `alloc` too. Refused stack growth, container reservations and payload
+/// copies report [`why::ALLOCATION`] at the current event.
 pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> Result<Value<A>, Error> {
     let mut decoder = Decoder::new_in(bytes, limits, alloc)?;
     let mut build = Build::new_in(alloc, alloc);

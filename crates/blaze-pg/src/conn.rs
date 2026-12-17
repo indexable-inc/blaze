@@ -34,9 +34,9 @@
 #![blaze::sans_io]
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::alloc::Allocator;
+use core::alloc::{Allocator, AllocatorClone};
 use core::fmt;
 use core::ops::Range;
 
@@ -58,9 +58,9 @@ use crate::scram;
 /// The most rounds (prepares, queries and closes) in flight on one connection.
 pub const PIPELINE_MOST: usize = 1024;
 
-/// The most bytes of the server's stream held for events not yet taken, beyond one message
-/// still arriving: a driver that does not drain [`Connection::next_event`] closes the
-/// connection here instead of growing it without end.
+/// Budget for completed stream bytes pinned by pending events and their queue records.
+/// One frame may exceed it on its own up to [`MESSAGE_MOST`]. Drain its event before
+/// the next complete frame. A partial frame is bounded separately by the inbox limit.
 pub const HELD_MOST: usize = 64 << 20;
 
 /// A message's type byte and its `int32` length: where its body starts.
@@ -224,6 +224,7 @@ pub struct Columns<'a> {
     /// The `DataRow`'s values, after their count.
     body: &'a [u8],
     storages: &'a [Storage],
+    offsets: &'a [usize],
 }
 
 impl<'a> Columns<'a> {
@@ -256,7 +257,12 @@ impl<'a> Columns<'a> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn get(&self, index: usize) -> Option<Result<ValueRef<'a>, ValueError>> {
-        self.iter().nth(index)
+        let storage = *self.storages.get(index)?;
+        let Some(&at) = self.offsets.get(index) else {
+            return Some(Err(ValueError::Truncated { field: VALUE }));
+        };
+        let mut rest = self.body.get(at..)?;
+        Some(codec::split_value(&mut rest, VALUE).and_then(|value| codec::decode(storage, value)))
     }
 }
 
@@ -355,17 +361,17 @@ enum StoredFatal {
     SentTooMuch { len: usize, pending: usize },
 }
 
-/// A statement is named in events and errors by `key`, unique for the connection's life: an id
+/// A statement is named in events and errors by `key`, valid through its close: an id
 /// closed and prepared again is another statement.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Ready,
     Notice(Fields),
-    Prepared { statement: StatementId, key: u64 },
-    PrepareFailed { statement: StatementId, key: u64, error: Stored },
-    Row { id: QueryId, key: u64, body: Span },
+    Prepared { statement: StatementId, key: usize },
+    PrepareFailed { statement: StatementId, key: usize, error: Stored },
+    Row { id: QueryId, key: usize, body: Span },
     Done { id: QueryId, changed: Option<u64> },
-    Failed { id: QueryId, key: u64, error: Stored },
+    Failed { id: QueryId, key: usize, error: Stored },
     Close(StoredFatal),
 }
 
@@ -408,11 +414,7 @@ enum Prepare {
 
 /// A statement the connection holds, from its `prepare` until its close's round is let go.
 struct Statement<A: Allocator> {
-    id: StatementId,
-    key: u64,
     prepare: Prepare,
-    /// `close_statement` was called: nothing more may use it, and the id may be prepared again.
-    closing: bool,
     /// Each parameter's type.
     params: Box<[ParamType], A>,
     /// How many parameters: `params`' length, checked to fit the protocol's `int16`.
@@ -442,7 +444,7 @@ impl<A: Allocator> Statement<A> {
 struct InFlight {
     round: Round,
     /// The statement it is of.
-    key: u64,
+    key: usize,
     /// Active through ReadyForQuery, even after an early failure event.
     /// `None` for a close, which nobody awaits, or an answered round.
     deadline: Option<u64>,
@@ -485,7 +487,7 @@ impl From<What> for Fail {
 }
 
 /// One Postgres connection: bytes and time in; bytes to send, events and the next deadline out.
-pub struct Connection<A: Allocator + Copy> {
+pub struct Connection<A: AllocatorClone + Copy> {
     alloc: A,
     now: u64,
     phase: Phase,
@@ -505,10 +507,13 @@ pub struct Connection<A: Allocator + Copy> {
     /// In the order sent. The first `answering` the server has answered.
     rounds: VecDeque<InFlight, A>,
     answering: usize,
-    /// Sorted by id, oldest first within an id. Only the last may still be open.
-    statements: Vec<Statement<A>, A>,
-    next_key: u64,
+    /// Only open ids are indexed. Closing slots remain valid for pending rows.
+    live: BTreeMap<StatementId, usize, A>,
+    statements: Vec<Option<Statement<A>>, A>,
+    vacant: Vec<usize, A>,
     events: VecDeque<Pending, A>,
+    /// Only one event can be borrowed at once. Reuse its column index across rows.
+    row_offsets: Vec<usize, A>,
     key: Option<BackendKey>,
     #[cfg(test)]
     plant: Option<Plant>,
@@ -571,7 +576,7 @@ fn put_server_name<A: Allocator>(out: &mut Vec<u8, A>, statement: StatementId) {
     out.push(0);
 }
 
-impl<A: Allocator + Copy> Connection<A> {
+impl<A: AllocatorClone + Copy> Connection<A> {
     /// A connection that has written its startup message. `nonce` is the caller's randomness,
     /// SCRAM's client nonce: 18 bytes from the system's random source, new for each connection.
     #[blaze::pure]
@@ -595,8 +600,10 @@ impl<A: Allocator + Copy> Connection<A> {
             rounds: VecDeque::new_in(alloc),
             answering: 0,
             statements: Vec::new_in(alloc),
-            next_key: 0,
+            live: BTreeMap::new_in(alloc),
+            vacant: Vec::new_in(alloc),
             events: VecDeque::new_in(alloc),
+            row_offsets: Vec::new_in(alloc),
             key: None,
             #[cfg(test)]
             plant: None,
@@ -625,30 +632,26 @@ impl<A: Allocator + Copy> Connection<A> {
     }
 
     fn write_startup(&mut self, config: Config<'_>) -> Result<(), StoredFatal> {
-        let out = &mut self.outbox;
-        let at = out.len();
-        put_u32(out, 0);
-        put_u32(out, PROTOCOL_3_0);
-        for (name, value) in
-            [(USER, config.user), (DATABASE, config.database), ("client_encoding", "UTF8")]
-        {
-            put_cstr(out, name.as_bytes());
-            put_cstr(out, value.as_bytes());
-        }
-        out.push(0);
-        let len = out.len().saturating_sub(at);
+        let fields = [(USER, config.user), (DATABASE, config.database), ("client_encoding", "UTF8")];
+        // Length, protocol, terminated pairs and one final NUL.
+        let len = fields.iter().fold(2 * INT32_BYTES + 1, |sum, (name, value)| {
+            sum.saturating_add(name.len() + 2).saturating_add(value.len())
+        });
         if len > STARTUP_MESSAGE_MOST {
-            out.truncate(at);
             return Err(StoredFatal::StartupTooLong { len });
         }
         // At most `STARTUP_MESSAGE_MOST`, so this refuses nothing more.
         let Ok(field) = u32::try_from(len) else {
-            out.truncate(at);
             return Err(StoredFatal::StartupTooLong { len });
         };
-        if let Some(slot) = out.get_mut(at..at + INT32_BYTES) {
-            slot.copy_from_slice(&field.to_be_bytes());
+        let out = &mut self.outbox;
+        put_u32(out, field);
+        put_u32(out, PROTOCOL_3_0);
+        for (name, value) in fields {
+            put_cstr(out, name.as_bytes());
+            put_cstr(out, value.as_bytes());
         }
+        out.push(0);
         Ok(())
     }
 
@@ -712,7 +715,8 @@ impl<A: Allocator + Copy> Connection<A> {
                     return;
                 }
             }
-            let take = rest.len().min(space);
+            // Inspect headers before copying a whole coalesced read into the inbox.
+            let take = rest.len().min(space).min(SHRINK_ABOVE);
             let Some((chunk, tail)) = rest.split_at_checked(take) else {
                 break;
             };
@@ -806,6 +810,20 @@ impl<A: Allocator + Copy> Connection<A> {
     pub fn next_event(&mut self) -> Option<Event<'_>> {
         self.settle();
         let pending = self.events.pop_front()?;
+        if let Kind::Row { body, .. } = pending.kind {
+            // data_row already validated every field, including its length prefix.
+            let mut offsets = core::mem::replace(&mut self.row_offsets, Vec::new_in(self.alloc));
+            offsets.clear();
+            let mut rest = self.span(body);
+            while !rest.is_empty() {
+                offsets.push(body.len - rest.len());
+                if codec::split_value(&mut rest, VALUE).is_err() {
+                    // The failing offset remains indexed so get() reports the same error.
+                    break;
+                }
+            }
+            self.row_offsets = offsets;
+        }
         let round = match pending.kind {
             Kind::Done { id, .. } | Kind::Failed { id, .. } => Some(Round::Query(id)),
             Kind::Prepared { statement, .. } | Kind::PrepareFailed { statement, .. } => {
@@ -837,22 +855,12 @@ impl<A: Allocator + Copy> Connection<A> {
         Ok(())
     }
 
-    /// The statement `id` names now (the one not closing), by its index.
-    fn live(&self, id: StatementId) -> Option<usize> {
-        let first = self.statements.partition_point(|s| s.id < id);
-        let run = self.statements.get(first..)?;
-        let within = run.iter().take_while(|s| s.id == id).position(|s| !s.closing)?;
-        Some(first + within)
+    fn statement(&self, key: usize) -> Option<&Statement<A>> {
+        self.statements.get(key)?.as_ref()
     }
 
-    /// The statement of `key`, closing or not. A linear scan: the driver bounds the statements
-    /// a connection holds (the driver contract, step 6), so the scan is over that bound.
-    fn statement(&self, key: u64) -> Option<&Statement<A>> {
-        self.statements.iter().find(|s| s.key == key)
-    }
-
-    fn statement_mut(&mut self, key: u64) -> Option<&mut Statement<A>> {
-        self.statements.iter_mut().find(|s| s.key == key)
+    fn statement_mut(&mut self, key: usize) -> Option<&mut Statement<A>> {
+        self.statements.get_mut(key)?.as_mut()
     }
 
     /// Prepares `text` as `statement`, to end by `deadline`: `params` are its parameters'
@@ -873,7 +881,7 @@ impl<A: Allocator + Copy> Connection<A> {
     ) -> Result<(), Refused> {
         self.settle();
         self.can_send()?;
-        if self.live(statement).is_some() {
+        if self.live.contains_key(&statement) {
             return Err(Refused::StatementExists { statement });
         }
         if deadline <= self.now {
@@ -902,6 +910,9 @@ impl<A: Allocator + Copy> Connection<A> {
             self.outbox.truncate(mark);
             return Err(refused);
         }
+        // next_event indexes only validated rows and must not grow either buffer.
+        self.row_offsets.clear();
+        self.row_offsets.reserve(columns.len());
         let mut types = Vec::with_capacity_in(params.len(), self.alloc);
         types.extend_from_slice(params);
         let mut storages = Vec::with_capacity_in(columns.len(), self.alloc);
@@ -912,35 +923,29 @@ impl<A: Allocator + Copy> Connection<A> {
             names.extend_from_slice(name.as_bytes());
             name_ends.push(names.len());
         }
-        let mut key = self.next_key;
-        if let Some(next) = key.checked_add(1) {
-            self.next_key = next;
-        } else {
-            // Once the counter is exhausted, reuse only vacant keys. A Vec of statements
-            // cannot hold every u64 key, so a vacant one exists before the end.
-            key = 0;
-            while self.statement(key).is_some() {
-                key = key.wrapping_add(1);
+        let held = Statement {
+            prepare: Prepare::Preparing,
+            params: types.into_boxed_slice(),
+            param_count,
+            rows: matches!(returns, Expect::Rows(_)),
+            storages: storages.into_boxed_slice(),
+            column_count,
+            names: names.into_boxed_slice(),
+            name_ends: name_ends.into_boxed_slice(),
+        };
+        let key = match self.vacant.pop() {
+            Some(key) => {
+                self.statements[key] = Some(held);
+                key
             }
-        }
-        // After every statement of a smaller id, and after this id's closing ones.
-        let at = self.statements.partition_point(|s| s.id <= statement);
-        self.statements.insert(
-            at,
-            Statement {
-                id: statement,
-                key,
-                prepare: Prepare::Preparing,
-                closing: false,
-                params: types.into_boxed_slice(),
-                param_count,
-                rows: matches!(returns, Expect::Rows(_)),
-                storages: storages.into_boxed_slice(),
-                column_count,
-                names: names.into_boxed_slice(),
-                name_ends: name_ends.into_boxed_slice(),
-            },
-        );
+            None => {
+                self.statements.push(Some(held));
+                // A new slot is created only when the free list is empty.
+                self.vacant.reserve(self.statements.len());
+                self.statements.len() - 1
+            }
+        };
+        self.live.insert(statement, key);
         self.rounds.push_back(InFlight {
             round: Round::Prepare(statement),
             key,
@@ -976,7 +981,10 @@ impl<A: Allocator + Copy> Connection<A> {
         if deadline <= self.now {
             return Err(Refused::DeadlinePassed { deadline, now: self.now });
         }
-        let Some(held) = self.live(statement).and_then(|index| self.statements.get(index)) else {
+        let Some(&key) = self.live.get(&statement) else {
+            return Err(Refused::NotPrepared { statement });
+        };
+        let Some(held) = self.statements.get(key).and_then(Option::as_ref) else {
             return Err(Refused::NotPrepared { statement });
         };
         match held.prepare {
@@ -987,7 +995,6 @@ impl<A: Allocator + Copy> Connection<A> {
         if values.len() != held.params.len() {
             return Err(Refused::ValueCount { expected: held.params.len(), got: values.len() });
         }
-        let key = held.key;
         let mark = self.outbox.len();
         if let Err(refused) = write_query(&mut self.outbox, statement, &held.params, values) {
             self.outbox.truncate(mark);
@@ -1015,10 +1022,7 @@ impl<A: Allocator + Copy> Connection<A> {
     pub fn close_statement(&mut self, statement: StatementId) -> Result<(), Refused> {
         self.settle();
         self.can_send()?;
-        let Some(index) = self.live(statement) else {
-            return Err(Refused::NotPrepared { statement });
-        };
-        let Some(held) = self.statements.get_mut(index) else {
+        let Some(&key) = self.live.get(&statement) else {
             return Err(Refused::NotPrepared { statement });
         };
         let mark = self.outbox.len();
@@ -1026,8 +1030,7 @@ impl<A: Allocator + Copy> Connection<A> {
             self.outbox.truncate(mark);
             return Err(refused);
         }
-        held.closing = true;
-        let key = held.key;
+        self.live.remove(&statement);
         self.rounds.push_back(InFlight {
             round: Round::Close(statement),
             key,
@@ -1060,9 +1063,8 @@ impl<A: Allocator + Copy> Connection<A> {
             }
             if let Round::Close(_) = front.round {
                 let key = front.key;
-                if let Some(at) = self.statements.iter().position(|s| s.key == key) {
-                    self.statements.remove(at);
-                }
+                self.statements[key] = None;
+                self.vacant.push(key);
             }
             self.rounds.pop_front();
             self.answering = self.answering.saturating_sub(1);
@@ -1193,7 +1195,22 @@ impl<A: Allocator + Copy> Connection<A> {
                 Phase::Closed => Ok(()),
             };
             match handled {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Charge the complete frame and its event now, even at the end of a read.
+                    // Keep events in wire order ahead of any failures and Close.
+                    if let Some(first) = self.events.front() {
+                        let through = self.read_to();
+                        let bytes = usize::try_from(through.wrapping_sub(first.from))
+                            .unwrap_or(usize::MAX);
+                        let records = self.events.len().saturating_mul(size_of::<Pending>());
+                        let held = bytes.saturating_add(records);
+                        let alone = first.from == from && self.events.len() == 1;
+                        if held > HELD_MOST && !alone {
+                            self.close(through, StoredFatal::NotDrained { held, most: HELD_MOST });
+                            break;
+                        }
+                    }
+                }
                 Err(Fail::Protocol(
                     what @ (What::NotAllowed
                     | What::Length { .. }
@@ -1311,6 +1328,10 @@ impl<A: Allocator + Copy> Connection<A> {
             }
             (Auth::Request, 3) => {
                 reader.end()?;
+                let len = self.password.len().saturating_add(INT32_BYTES + 1);
+                if len > STARTUP_MESSAGE_MOST {
+                    return Err(Fail::Fatal(StoredFatal::StartupTooLong { len }));
+                }
                 let (mark, at) = self.begin_password()?;
                 let out = &mut self.outbox;
                 put_cstr(out, &self.password);
@@ -1374,6 +1395,11 @@ impl<A: Allocator + Copy> Connection<A> {
                     out.truncate(mark);
                 }
                 let signature = written.map_err(|error| Fail::Fatal(StoredFatal::Auth(error)))?;
+                let len = out.len() - at;
+                if len > STARTUP_MESSAGE_MOST {
+                    out.truncate(mark);
+                    return Err(Fail::Fatal(StoredFatal::StartupTooLong { len }));
+                }
                 if let Err(len) = proto::finish(out, at) {
                     out.truncate(mark);
                     return Err(Fail::Fatal(StoredFatal::StartupTooLong { len }));
@@ -1529,7 +1555,7 @@ impl<A: Allocator + Copy> Connection<A> {
         &mut self,
         index: usize,
         statement: StatementId,
-        key: u64,
+        key: usize,
         stage: Stage,
         tag: u8,
         from: u64,
@@ -1604,7 +1630,7 @@ impl<A: Allocator + Copy> Connection<A> {
         &mut self,
         index: usize,
         id: QueryId,
-        key: u64,
+        key: usize,
         stage: Stage,
         tag: u8,
         from: u64,
@@ -1740,7 +1766,8 @@ impl<A: Allocator + Copy> Connection<A> {
             } => Event::PrepareFailed { statement, error: self.error(key, error) },
             Kind::Row { id, key, body } => {
                 let storages = self.statement(key).map_or(&[][..], |s| &s.storages[..]);
-                Event::Row { id, columns: Columns { body: self.span(body), storages } }
+                let columns = Columns { body: self.span(body), storages, offsets: &self.row_offsets };
+                Event::Row { id, columns }
             }
             Kind::Done { id, changed } => Event::Done { id, changed },
             Kind::Failed {
@@ -1774,7 +1801,7 @@ impl<A: Allocator + Copy> Connection<A> {
         }
     }
 
-    fn error(&self, key: u64, error: Stored) -> Error<'_> {
+    fn error(&self, key: usize, error: Stored) -> Error<'_> {
         let name =
             |index: u16| Text(self.statement(key).map_or(&[][..], |s| s.name(usize::from(index))));
         match error {
@@ -1897,6 +1924,11 @@ fn write_prepare<A: Allocator>(
 ) -> Result<(), Refused> {
     let at = proto::begin(out, b'P');
     put_server_name(out, statement);
+    let len = (out.len() - at + 1 + COUNT_BYTES + params.len() * INT32_BYTES)
+        .saturating_add(text.len());
+    if len > MESSAGE_MOST {
+        return Err(Refused::TooLong { message: "Parse", len });
+    }
     put_cstr(out, text.as_bytes());
     put_u16(out, param_count);
     for param in params {
@@ -1931,6 +1963,19 @@ fn write_query<A: Allocator>(
         return Err(Refused::TooManyParams { count: params.len() });
     };
     put_u16(out, count);
+    // Account for the result format pair and all parameters before copying any
+    // payload. Several parameters can refer to the same large slice.
+    let mut len = out.len() - at + 2 * COUNT_BYTES;
+    for value in values {
+        let payload = match *value {
+            Bound::Value(item) => codec::body_len(item),
+            Bound::Array(items) => codec::array_len(items),
+        };
+        len = len.saturating_add(INT32_BYTES).saturating_add(payload);
+        if len > MESSAGE_MOST {
+            return Err(Refused::TooLong { message: BIND, len });
+        }
+    }
     for (index, (&param, &value)) in params.iter().zip(values).enumerate() {
         let written = match (param, value) {
             (ParamType::Scalar(..) | ParamType::Array(..), Bound::Value(ValueRef::Null)) => {
@@ -1981,10 +2026,6 @@ fn write_query<A: Allocator>(
             }
         };
         written.map_err(|why| Refused::Param { index, why })?;
-        let len = out.len().saturating_sub(at);
-        if len > MESSAGE_MOST {
-            return Err(Refused::TooLong { message: BIND, len });
-        }
     }
     // One format code for every result column: binary.
     put_u16(out, 1);

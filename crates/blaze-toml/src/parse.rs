@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, Erased, LinearGuard,
+    Alloc, BrandedAlloc, Erased, LinearGuard,
     cap::{CompactString, CompactVec},
     planted::{NoPlant, Planted},
 };
@@ -11,7 +11,7 @@ use blaze_own::{
 use crate::{
     Error, Expected, Limits, MOST_FLOAT_LEN, MOST_KEY_PARTS, TomlPlant, What,
     doc::{
-        Date, Datetime, Document, Kind, NONE, Node, Nodes, Offset, Origin, Span, Text, Time, narrow, pack, widen,
+        Date, Datetime, Document, Kind, NONE, Node, Nodes, Offset, Origin, Span, Text, Time, low, narrow, pack, widen,
     },
 };
 
@@ -127,6 +127,7 @@ impl<'t, 'id> Document<'t, 'id> {
                 nodes: Nodes::new(),
                 arena: CompactString::new(),
                 datetimes: CompactVec::new(),
+                index: CompactVec::new(),
             },
             move |d| d.free(alloc),
         );
@@ -143,15 +144,13 @@ impl<'t, 'id> Document<'t, 'id> {
                     payload: 0,
                     first_child: NONE,
                     last_child: NONE,
+                    child_count: 0,
                     next_sibling: NONE,
                 },
             )
             .map_err(|refused| Error { at: 0, what: What::Memory(refused.why) })?;
         let erased = Erased::new(alloc.alloc());
-        let handle = erased.handle();
-        let mut index = LinearGuard::new(CompactVec::<u32>::new(), move |v| v.drop_with(handle));
         let parser = Parser {
-            index: &mut *index,
             text,
             b: text.as_bytes(),
             at: 0,
@@ -174,9 +173,6 @@ struct Parser<'t, 'd, 'id, P: Planted<TomlPlant>> {
     b: &'t [u8],
     at: usize,
     limits: Limits,
-    /// Keyed nodes only, in sorted runs whose sizes are the set bits of the length,
-    /// largest first. No key copies or references into the growable string arena.
-    index: &'d mut CompactVec<u32>,
     doc: &'d mut Document<'t, 'id>,
     /// The table key/values go into: the last header's, or the root.
     table: u32,
@@ -404,7 +400,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             parent = self.descend_dotted(parent, *part, branded)?;
         }
         let last = key.last();
-        if let Some(existing) = self.lookup(parent, last.text) {
+        if let Some(existing) = self.doc.child(parent, self.doc.text_of(last.text)) {
             let first = self.first(existing);
             return Err(self.err(widen(last.span.start), What::Duplicate { first }));
         }
@@ -420,29 +416,8 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
         }
     }
 
-    fn order<'a>(doc: &'a Document<'t, 'id>, id: u32) -> (u32, u32, &'a str) {
-        let key = doc.nodes.keys()[widen(id)];
-        (doc.nodes.parents()[widen(id)], key.len, doc.text_of(key))
-    }
-
-    /// Search at most one sorted run per bit instead of rescanning all siblings.
-    fn lookup(&self, parent: u32, key: Text) -> Option<u32> {
-        let wanted = (parent, key.len, self.doc.text_of(key));
-        let ids = self.index.as_slice();
-        let mut end = ids.len();
-        while end != 0 {
-            let start = end & (end - 1);
-            let run = &ids[start..end];
-            if let Ok(i) = run.binary_search_by(|&id| Self::order(self.doc, id).cmp(&wanted)) {
-                return Some(run[i]);
-            }
-            end = start;
-        }
-        None
-    }
-
     fn found(&self, parent: u32, part: Part) -> Option<(u32, Existing)> {
-        let id = self.lookup(parent, part.text)?;
+        let id = self.doc.child(parent, self.doc.text_of(part.text))?;
         let origin = self.doc.nodes.origins()[widen(id)];
         let existing = match self.doc.nodes.kinds()[widen(id)] {
             Kind::Table => Existing::Table(origin),
@@ -541,6 +516,7 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
                     payload,
                     first_child: NONE,
                     last_child: NONE,
+                    child_count: 0,
                     next_sibling: NONE,
                 },
             )
@@ -551,17 +527,11 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             last => nodes.next_siblings_mut()[widen(last)] = id,
         }
         nodes.last_children_mut()[widen(parent)] = id;
+        nodes.child_counts_mut()[widen(parent)] += 1;
         if nodes.kinds()[widen(parent)] == Kind::Table {
-            self.index.try_push(id)
+            self.doc.index.try_push(id)
                 .map_err(|refused| Error { at: widen(span.start), what: What::Memory(refused.why) })?;
-            // A binary carry combines only the trailing runs. Each ID participates
-            // at most once per size, and document sibling order never changes.
-            let end = self.index.len();
-            let start = end & (end - 1);
-            let doc = &*self.doc;
-            self.index.as_mut_slice()[start..].sort_unstable_by(|&a, &b| {
-                Self::order(doc, a).cmp(&Self::order(doc, b))
-            });
+            self.doc.sort_new_run();
         }
         Ok(id)
     }
@@ -584,6 +554,12 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             };
             // One layout for both: TOML 1.1 gave an inline table the newlines, comments and
             // trailing comma an array has, and Cargo reads 1.1.
+            if !array && matches!(at, Within::After) {
+                // The last two value ends in source order, even for interleaved dotted
+                // keys. Appending needs the last, removing the final entry needs both.
+                let ends = &mut self.doc.nodes.payloads_mut()[widen(open)];
+                *ends = pack(low(*ends), narrow(self.at));
+            }
             self.blanks()?;
             let close = match at {
                 Within::Start => self.peek() == Some(closer),

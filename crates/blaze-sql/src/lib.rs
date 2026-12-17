@@ -22,7 +22,7 @@
 
 // Under test the crate has std, which its tests and blaze-sim's checks run on.
 #![cfg_attr(not(test), no_std)]
-#![feature(allocator_ext)]
+#![feature(allocator_api, allocator_ext)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
