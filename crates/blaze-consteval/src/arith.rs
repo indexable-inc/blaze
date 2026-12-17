@@ -4,6 +4,7 @@
 
 use core::cmp::Ordering;
 
+use blaze_ty::{PtrBytes, TargetLayout};
 use blaze_typeck::{BinOp, FloatTy, IntTy, PNode, UintTy};
 
 use crate::error::{Op as Arith, Refusal};
@@ -17,9 +18,14 @@ pub(crate) fn integer_overflow(reason: Refusal<'static>) -> impl FnOnce(core::nu
 
 /// Bits, signedness of an integer type (`bool` and `char` as unsigned 8 and 32).
 pub fn int_info(n: PNode) -> Option<(u32, bool)> {
+    int_info_for_layout(n, TargetLayout::new(PtrBytes::B8))
+}
+
+/// Integer width and signedness on the compilation target.
+pub fn int_info_for_layout(n: PNode, layout: TargetLayout) -> Option<(u32, bool)> {
     let info = match n {
-        PNode::Int(i) => (int_bits(i), true),
-        PNode::Uint(u) => (uint_bits(u), false),
+        PNode::Int(i) => (int_bits(i, layout), true),
+        PNode::Uint(u) => (uint_bits(u, layout), false),
         PNode::Bool => (8, false),
         PNode::Char => (32, false),
         PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
@@ -35,23 +41,25 @@ pub fn int_info(n: PNode) -> Option<(u32, bool)> {
     (info.0 <= 128).then_some(info)
 }
 
-pub(crate) fn int_bits(i: IntTy) -> u32 {
+fn int_bits(i: IntTy, layout: TargetLayout) -> u32 {
     match i {
         IntTy::I8 => 8,
         IntTy::I16 => 16,
         IntTy::I32 => 32,
-        IntTy::I64 | IntTy::Isize => 64,
+        IntTy::I64 => 64,
+        IntTy::Isize => layout.ptr_bits(),
         IntTy::I128 => 128,
         IntTy::Bits(w) => u32::from(w.get()),
     }
 }
 
-fn uint_bits(u: UintTy) -> u32 {
+fn uint_bits(u: UintTy, layout: TargetLayout) -> u32 {
     match u {
         UintTy::U8 => 8,
         UintTy::U16 => 16,
         UintTy::U32 => 32,
-        UintTy::U64 | UintTy::Usize => 64,
+        UintTy::U64 => 64,
+        UintTy::Usize => layout.ptr_bits(),
         UintTy::U128 => 128,
         UintTy::Bits(w) => u32::from(w.get()),
     }
@@ -246,8 +254,13 @@ pub fn float_binop(op: BinOp, ty: FloatTy, a: u128, b: u128) -> Result<u128, Ref
 /// and an integer to a raw pointer (as through `usize`). `bits` is the value of type `from`; the result
 /// is of type `to`. A pointer, reference or enum source is the caller's (it is no number).
 pub fn num_cast(from: PNode, to: PNode, bits: u128) -> Result<u128, Refusal<'static>> {
+    num_cast_for_layout(from, to, bits, TargetLayout::new(PtrBytes::B8))
+}
+
+/// Cast scalar bits using the target width for both word integers and raw pointers.
+pub fn num_cast_for_layout(from: PNode, to: PNode, value: u128, layout: TargetLayout) -> Result<u128, Refusal<'static>> {
     let malformed = |what: &'static str| Refusal::Malformed { what };
-    let a = bits;
+    let a = value;
     if from != to && (to == PNode::Bool || (to == PNode::Char && from != PNode::Uint(UintTy::U8))) {
         return Err(malformed("an invalid cast to bool or char"));
     }
@@ -262,13 +275,13 @@ pub fn num_cast(from: PNode, to: PNode, bits: u128) -> Result<u128, Refusal<'sta
         if let PNode::Float(tf) = to {
             return Ok(Format::of(ff).convert(Format::of(tf), a));
         }
-        let (width, signed) = int_info(to).ok_or(malformed("a float cast to this type"))?;
+        let (width, signed) = int_info_for_layout(to, layout).ok_or(malformed("a float cast to this type"))?;
         return Ok(Format::of(ff).to_int(a, width, signed));
     }
     if matches!(from, PNode::Bool | PNode::Char) && matches!(to, PNode::Float(_) | PNode::Ptr(..)) {
         return Err(malformed("a bool or char cast to a float or pointer"));
     }
-    let (width, signed) = int_info(from).ok_or(malformed("a cast from this type"))?;
+    let (width, signed) = int_info_for_layout(from, layout).ok_or(malformed("a cast from this type"))?;
     let wide = if signed { u128::from_ne_bytes(sext(a, width).to_ne_bytes()) } else { mask(a, width) };
     if let PNode::Float(tf) = to {
         let negative = signed && wide >> 127 != 0;
@@ -276,8 +289,51 @@ pub fn num_cast(from: PNode, to: PNode, bits: u128) -> Result<u128, Refusal<'sta
         return Ok(Format::of(tf).from_int(negative, magnitude));
     }
     if matches!(to, PNode::Ptr(..)) {
-        return Ok(mask(wide, 64));
+        return Ok(mask(wide, layout.ptr_bits()));
     }
-    let (target, _) = int_info(to).ok_or(malformed("a cast to this type"))?;
+    let (target, _) = int_info_for_layout(to, layout).ok_or(malformed("a cast to this type"))?;
     Ok(mask(wide, target))
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_ty::{PtrBytes, TargetLayout};
+    use blaze_typeck::{FloatTy, IntTy, Mutbl, PNode, PTy, UintTy};
+
+    use super::{int_info, int_info_for_layout, num_cast, num_cast_for_layout};
+
+    const SIGNED: PNode = PNode::Int(IntTy::Isize);
+    const UNSIGNED: PNode = PNode::Uint(UintTy::Usize);
+
+    #[test]
+    fn word_widths_follow_the_target() {
+        for (width, bits) in [(PtrBytes::B4, 32), (PtrBytes::B8, 64)] {
+            let layout = TargetLayout::new(width);
+            assert_eq!(int_info_for_layout(SIGNED, layout), Some((bits, true)));
+            assert_eq!(int_info_for_layout(UNSIGNED, layout), Some((bits, false)));
+            assert_eq!(int_info_for_layout(PNode::Uint(UintTy::U64), layout), Some((64, false)));
+            assert_eq!(int_info_for_layout(PNode::Str, layout), None);
+        }
+        assert_eq!(int_info(SIGNED), Some((64, true)));
+    }
+
+    #[test]
+    fn casts_resolve_both_source_and_destination_widths() {
+        let narrow = TargetLayout::new(PtrBytes::B4);
+        let wide = TargetLayout::new(PtrBytes::B8);
+        let int = PNode::Int(IntTy::I128);
+        let low = u128::from(u32::MAX);
+        assert_eq!(num_cast_for_layout(SIGNED, int, low, narrow), Ok(u128::MAX));
+        assert_eq!(num_cast_for_layout(SIGNED, int, low, wide), Ok(low));
+        assert_eq!(num_cast(SIGNED, int, low), Ok(low));
+        let ptr = PNode::Ptr(Mutbl::Not, PTy(0));
+        let float = PNode::Float(FloatTy::F64);
+        let infinity = u128::from(f64::INFINITY.to_bits());
+        for (layout, max) in [(narrow, low), (wide, u128::from(u64::MAX))] {
+            assert_eq!(num_cast_for_layout(int, UNSIGNED, u128::MAX, layout), Ok(max));
+            assert_eq!(num_cast_for_layout(int, ptr, u128::MAX, layout), Ok(max));
+            assert_eq!(num_cast_for_layout(float, UNSIGNED, infinity, layout), Ok(max));
+            assert!(num_cast_for_layout(PNode::Bool, ptr, 1, layout).is_err());
+        }
+    }
 }

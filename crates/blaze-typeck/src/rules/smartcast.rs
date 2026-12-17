@@ -37,7 +37,7 @@ use blaze_ty::lit_union::{LiteralAtom, LiteralUnionSet};
 use crate::body::{BinOp, Expr, Pat, UnOp};
 use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, Mutbl, Name, PatId};
-use crate::machine::{Lower, Machine};
+use crate::machine::{Lower, Machine, Node};
 use crate::ty::{Cause, Ty, TyView, TypeCtx};
 use crate::world::{AdtKind, Def, World};
 
@@ -1928,6 +1928,54 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(None)
     }
 
+    /// Parentheses pass the place context through. Inspect only the current
+    /// continuation chain so another use of the same local remains a value read.
+    fn smartcast_place_operand(&self, mut child: ExprId) -> Result<bool, Stop> {
+        for frame in self.frames.iter().rev() {
+            let Node::Expr(parent) = frame.node else { break };
+            let expr = self.body.expr(parent)?;
+            if matches!(expr, Expr::Paren(inner) if inner == child) {
+                child = parent;
+                continue;
+            }
+            return Ok(matches!(expr,
+                Expr::Ref { operand, .. } | Expr::RawRef { operand, .. } | Expr::OutRef { operand }
+                | Expr::Assign { lhs: operand, .. } | Expr::AssignOp { lhs: operand, .. }
+                if operand == child
+            ));
+        }
+        Ok(false)
+    }
+
+    /// Select a proven payload only at a read. Keep the storage type for
+    /// explicit whole-value uses and ordinary enum operations.
+    pub(super) fn smartcast_value_ty(
+        &mut self,
+        expr: ExprId,
+        declared: Ty,
+        expected: Option<Ty>,
+    ) -> Result<Ty, Stop> {
+        if self.smartcast_env.active.entries.is_empty() || !self.body.package_edition().allows_is_pattern_expr() {
+            return Ok(declared);
+        }
+        let Some(place) = self.extract_place_key(expr)? else { return Ok(declared) };
+        let selected = self.smartcast_env.active_narrowed_ty(place, declared);
+        if selected == declared || self.smartcast_place_operand(expr)? {
+            return Ok(declared);
+        }
+        let storage = self.ty.shallow_resolve(declared);
+        let want = expected.map(|ty| self.ty.shallow_resolve(ty));
+        if want == Some(storage) {
+            return Ok(declared);
+        }
+        if matches!(self.view(storage), TyView::Union(_))
+            || (want == Some(selected) && matches!(self.view(storage), TyView::Adt(..)))
+        {
+            return Ok(selected);
+        }
+        Ok(declared)
+    }
+
     fn ensure_place_registered(&mut self, place: PlaceKey, expr: ExprId) -> Result<(), Stop> {
         if self.smartcast_env.is_registered(place) {
             return Ok(());
@@ -2318,7 +2366,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 break;
             }
         }
-        match self.body.expr(cond)? {
+        // ZIR proves both the provenance bit and canonical true/false arms.
+        // Reuse the typed let predicate, never infer it from match shape alone.
+        let expr = match self.body.is_pattern_expr(cond) {
+            Some(origin) if self.body.package_edition().allows_is_pattern_expr() =>
+                Expr::Let { pat: origin.pat, init: origin.scrutinee },
+            Some(_) => return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?),
+            None => self.body.expr(cond)?,
+        };
+        match expr {
             Expr::Unary { op: UnOp::Not, operand } => {
                 let raw = self.expr_ty.get(operand.ix()).copied()
                     .ok_or(crate::error::CheckError::Malformed(crate::error::Malformed::Expr(operand)))?;
@@ -2507,7 +2563,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 mod tests {
     use super::{
         BinOp, CheckError, CondArena, CondNode, DropWith, Expr, InteriorMutKind, LinearGuard,
-        LiteralAtom, LiteralUnionSet, MAX_PLACE_PEEL_DEPTH, Machine, Name, NarrowEnv, NarrowFact,
+        LiteralAtom, LiteralUnionSet, MAX_PLACE_PEEL_DEPTH, Machine, Mutbl, Name, NarrowEnv, NarrowFact,
         NarrowMap, NarrowRefusal, Pat, PatId, PlaceDomain, PlaceEligibility, PlaceKey, Stop, Ty,
         TyView, UnOp, classify_interior_mut_name, table_alloc,
     };
@@ -2999,10 +3055,133 @@ mod tests {
         m.smartcast_begin_cond()?;
         m.smartcast_enter_if_then(cond)?;
         assert_eq!(m.smartcast_env.lookup(place), Some(&NarrowFact::Exact(selected)));
+        assert_eq!(m.smartcast_value_ty(init, union, None)?, selected);
+        assert_eq!(m.smartcast_value_ty(init, union, Some(union))?, union);
+        m.smartcast_on_assign(init)?;
+        assert_eq!(m.smartcast_value_ty(init, union, None)?, union);
         m.smartcast_finish_if_no_else(true)?;
         assert_eq!(m.smartcast_env.lookup(place), Some(&NarrowFact::Exact(other)));
         m.smartcast_exit_block(true)?;
         assert_eq!(m.smartcast_env.lookup(place), None);
+        Ok(())
+    }
+
+    #[test]
+    fn is_pattern_let_chain_narrows_rhs_binding_and_while_body() -> Result<(), Stop> {
+        check_is_flow(true, false, true)
+    }
+
+    #[test]
+    fn shared_and_raw_borrows_after_is_keep_storage_and_preserve_value_narrowing() -> Result<(), Stop> {
+        check_is_flow(false, false, true)
+    }
+
+    #[test]
+    fn canonical_is_match_narrows_if_and_negated_while_but_plain_match_does_not() -> Result<(), Stop> {
+        check_is_flow(false, true, true)?;
+        check_is_flow(false, false, false)
+    }
+
+    fn check_is_flow(chain: bool, negated: bool, marked: bool) -> Result<(), Stop> {
+        use crate::body::{BindAnn, Lit};
+        use crate::error::Malformed;
+        use crate::fixture::{Bb, Fx};
+        use crate::ids::ItemKey;
+        use crate::infer::InferCtx;
+        use crate::machine::{Expectation, Plant, Then};
+        use crate::world::Reads;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        fx.finish();
+        let mut b = Bb::new();
+        b.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let x = b.param("x");
+        let init = b.local(x);
+        let pat = b.bind("member");
+        let annotation = b.ty(crate::portable::PNode::Bool);
+        let test = if chain {
+            b.e(Expr::Let { pat, init })
+        } else {
+            let yes = b.bool();
+            let no = b.e(Expr::Lit(Lit::Bool(false)));
+            let wild = b.wild();
+            b.match_(init, &[(pat, yes), (wild, no)])
+        };
+        let mut cond = test;
+        if negated {
+            let operand = b.e(Expr::Paren(test));
+            cond = b.e(Expr::Unary { op: UnOp::Not, operand });
+        }
+        let rhs = if chain {
+            let binding = b.local(pat);
+            let read = b.local(x);
+            cond = b.bin(BinOp::And, cond, binding);
+            cond = b.bin(BinOp::And, cond, read);
+            Some((binding, read))
+        } else {
+            None
+        };
+        let borrowed = b.local(x);
+        let reference = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: borrowed });
+        let borrow_stmt = b.semi(reference);
+        let addressed = b.local(x);
+        let wrapped = b.e(Expr::Paren(addressed));
+        let raw = b.e(Expr::RawRef { mutbl: Mutbl::Not, operand: wrapped });
+        let raw_stmt = b.semi(raw);
+        let read = b.local(x);
+        let stmt = b.semi(read);
+        let then = b.block(&[borrow_stmt, raw_stmt, stmt], None);
+        let root = if chain || negated {
+            // ZIR lowers while to loop { if cond { body } else { break } }.
+            let target = b.e(Expr::Missing);
+            let exit = b.break_(target);
+            let body = b.if_(cond, then, Some(exit));
+            *b.exprs.get_mut(target.ix()).ok_or(CheckError::Malformed(Malformed::Expr(target)))? = Expr::Loop { body };
+            target
+        } else {
+            b.if_(cond, then, None)
+        };
+        let mut view = b.view(ItemKey(42), root);
+        let mut pats = view.pats.to_vec();
+        *pats.get_mut(pat.ix()).ok_or(CheckError::Malformed(Malformed::Pat(pat)))? = Pat::Bind {
+            ann: BindAnn { by_ref: None, mutable: false },
+            name: Name::of("member"), sub: None, ty: Some(annotation),
+        };
+        view.pats = &pats;
+        let rows = [(test, blaze_zir::body::view::IsPatternExpr {
+            scrutinee: init, pat, in_condition_chain: chain,
+        })];
+        if marked {
+            view.types = view.types.with_is_patterns(&rows);
+        }
+        let mut cx = InferCtx::new_in(alloc);
+        let reads = Reads::new_in(&fx, alloc);
+        let mut m = Machine::new_in(view, reads, &mut cx, Plant::None, alloc)?;
+        let selected = m.common.bool_;
+        let other = m.common.u8_;
+        let list = m.mk_list(&[selected, other])?;
+        let union = m.mk(TyView::Union(list))?;
+        *m.local_ty.get_mut(x.ix()).ok_or(CheckError::Malformed(Malformed::Pat(x)))? = union;
+        m.push_expr(root, Expectation::None, Then::Nothing)?;
+        m.run()?;
+        assert!(m.diags.is_empty());
+        assert_eq!(m.checked_expr_ty(test)?, selected);
+        assert_eq!(m.checked_local_ty(pat)?, selected);
+        if let Some((binding, value)) = rhs {
+            assert_eq!(m.checked_expr_ty(binding)?, selected);
+            assert_eq!(m.checked_expr_ty(value)?, selected);
+        }
+        let expected = if !marked { union } else if negated { other } else { selected };
+        assert_eq!(m.checked_expr_ty(borrowed)?, union);
+        assert_eq!(m.checked_expr_ty(addressed)?, union);
+        let reference_ty = m.checked_expr_ty(reference)?;
+        let raw_ty = m.checked_expr_ty(raw)?;
+        assert_eq!(m.view(reference_ty), TyView::Ref(Mutbl::Not, union));
+        assert_eq!(m.view(raw_ty), TyView::Ptr(Mutbl::Not, union));
+        assert_eq!(m.checked_expr_ty(read)?, expected);
+        assert_eq!(m.checked_local_ty(x)?, union);
+        assert_eq!(m.smartcast_env.lookup(PlaceKey::Local(x)), None);
         Ok(())
     }
 

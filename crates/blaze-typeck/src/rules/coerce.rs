@@ -118,6 +118,17 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return self.unify(a, b);
         }
         let cause = e.map_or(Cause::Body, Cause::Expr);
+        // Literal membership is evidence about this expression only. The
+        // reverse LUB probe reuses one type proof for all previous arms.
+        if let TyView::Pat(base, ranges) = self.view(b) {
+            if a != b && self.body.package_edition().allows_pattern_widening()
+                && self.commit_if(|m| -> Result<_, Stop> {
+                    Ok(m.refinement_accepts(a, base, ranges, cause)?.then_some(()))
+                })?.is_some()
+            {
+                return Ok(true);
+            }
+        }
         let got = self.commit_if(|m| m.try_coerce(a, b, two_phase, cause))?;
         if got.is_none() {
             return Ok(false);
@@ -198,6 +209,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return self.coerce_to_union(a, b, lb);
         }
         let pair = (self.view(a), target);
+        if a != b && self.integer_widens(a, b) {
+            return Ok(Some(()));
+        }
         // `coerce_from_fn_item`: the fn's own header (`extern "C" fn` reifies to
         // `extern "C" fn(..)`), then, to an `unsafe` target, `UnsafeFnPointer` after it.
         if let (TyView::FnDef(k, args), TyView::FnPtr(_, hb)) = pair {
@@ -238,7 +252,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // the Rust ABI and the target's safety (rustc's `ClosureFnPointer(safety)`).
         if let (TyView::Closure(c, sig), TyView::FnPtr(_, hb)) = pair {
             let TyView::FnPtr(l, _) = self.view(sig) else { return Ok(None) };
-            if !self.can_reify_closure(c)? {
+            // Single-site Blaze coercions defer environment checking to the
+            // committed argument or annotation. Async closures still need a
+            // coroutine calling convention, even without any captures.
+            let deferred = self.body.package_edition().unifies_callable_effects()
+                && matches!(cause, Cause::Expr(_))
+                && matches!(self.body.expr(c)?, crate::body::Expr::Closure { is_async: false, .. });
+            if !deferred && !self.can_reify_closure(c)? {
                 return Ok(None);
             }
             // A local closure starts with the empty lower bound. The committed

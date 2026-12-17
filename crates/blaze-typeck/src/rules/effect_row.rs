@@ -1,8 +1,9 @@
-//! Effect rows on intrinsic operations and settled calls. A signature's single tail ranges over the
-//! union of its callbacks, including any variables they forward.
+//! Effect rows on intrinsic operations and settled calls. Each formal tail joins
+//! the rows of callbacks that bind it, including any variables they forward.
 
 use blaze_air::const_eval_seam::ConstUsingCaps;
 use blaze_own::{Alloc, blaze_int::idx, cap::Vec};
+use blaze_ty::CallableCapture;
 use blaze_ty::effect_ty::{EffectPolyError, EffectRow, EffectRowSet, EffectSet, EffectVar};
 use blaze_zir::body::{BadRow, EffectEntryKind, EffectRowRef, NameIdx, TextAt};
 
@@ -58,7 +59,7 @@ pub fn check_effect_subset(required: EffectRow, allowed: EffectRow) -> Result<()
     subset(required.into(), allowed.into())
 }
 
-/// The least binding satisfying every callback. No callback leaves the tail free,
+/// The least binding for callbacks sharing the given tail. No callback leaves the tail free,
 /// whereas a known pure callback binds it to the empty set.
 pub fn unify_callback_row_vars(
     callee_row: EffectRow,
@@ -105,8 +106,54 @@ impl From<BadRow> for EffectRowDecodeError {
     }
 }
 
-/// Decode every tail, using the first occurrence of each name as a binder-local
-/// identity. This avoids truncating a name hash or merging all tails into one.
+// The function's declared tail owns slot zero, as in the driver's FnHeader.
+// Number other tails by first use among row variables only. Repeated references
+// to a name can have different NameIdx values in the same signature.
+fn binder_var(
+    view: &blaze_zir::ZirBodyView<'_>, name: NameIdx,
+) -> Result<EffectVar, EffectRowDecodeError> {
+    let wanted = view.name(name)?;
+    let mut owner = None;
+    if let Some(row) = view.fn_effect_row()?
+        && let Some(&last) = view.rows(row.entries)?.last()
+    {
+        let entry = view.effect_entry(last)?;
+        if entry.kind == EffectEntryKind::RowVar {
+            owner = Some(view.name(entry.name)?);
+        }
+    }
+    if owner == Some(wanted) {
+        return Ok(EffectVar(0));
+    }
+    let tails = view.rows.iter().filter_map(|&node| {
+        let Ok(entry) = view.effect_entry(node) else { return None };
+        (entry.kind == EffectEntryKind::RowVar).then_some(entry.name)
+    });
+    // Keep the common case linear without an allocator. MAX_ROW_VARS limits
+    // one union, not the number of separate variables in a whole signature.
+    let mut seen = [None; blaze_ty::effect_ty::MAX_ROW_VARS];
+    let mut distinct = 0usize;
+    for (index, var) in tails.clone().enumerate() {
+        let key = view.name(var)?;
+        if key == wanted {
+            let slot = distinct + usize::from(owner.is_some());
+            return blaze_own::blaze_int::len32(slot).map(EffectVar)
+                .map_err(|cause| EffectRowDecodeError::VariableIndex { name, cause });
+        }
+        if Some(key) == owner || seen.contains(&Some(key)) {
+            continue;
+        }
+        if let Some(next) = seen.get_mut(distinct) {
+            *next = Some(key);
+        } else if tails.clone().take(index).any(|prev| view.name(prev) == Ok(key)) {
+            continue;
+        }
+        distinct += 1;
+    }
+    Err(EffectRowDecodeError::InvalidVariable(name))
+}
+
+/// Decode each row in the enclosing signature's binder.
 pub fn decode_zir_effect_row(
     view: &blaze_zir::ZirBodyView<'_>,
     row: EffectRowRef,
@@ -125,12 +172,7 @@ pub fn decode_zir_effect_row(
                 EffectRowSet::concrete(bit)
             }
             EffectEntryKind::RowVar => {
-                let name = view.name(entry.name)?;
-                let first = view.names.iter().position(|&n| n == name)
-                    .ok_or(Error::InvalidVariable(entry.name))?;
-                let id = blaze_own::blaze_int::len32(first)
-                    .map_err(|cause| Error::VariableIndex { name: entry.name, cause })?;
-                EffectRowSet::poly(EffectSet::PURE, EffectVar(id))
+                EffectRowSet::poly(EffectSet::PURE, binder_var(view, entry.name)?)
             }
         };
         result = result.union(part).map_err(Error::Row)?;
@@ -139,6 +181,58 @@ pub fn decode_zir_effect_row(
         return Err(Error::MissingVariable);
     }
     Ok(result)
+}
+
+/// A written callable may have several free effect variables. Keep those
+/// variables until invocation instead of projecting onto a packed FnHeader.
+pub type Callable = (CallableCapture, EffectRowSet);
+
+fn capture_from_zir(capture: blaze_zir::CallableCapture) -> CallableCapture {
+    match capture {
+        blaze_zir::CallableCapture::None => CallableCapture::None,
+        blaze_zir::CallableCapture::Ref => CallableCapture::Ref,
+        blaze_zir::CallableCapture::RefMut => CallableCapture::RefMut,
+        blaze_zir::CallableCapture::Move => CallableCapture::Move,
+    }
+}
+
+/// Decode one written signature slot or local annotation before type interning.
+/// An omitted row on a Blaze function pointer is pure. A path without a
+/// callable row retains the existing trait-bound semantics.
+pub fn decode_zir_callable(
+    view: &blaze_zir::ZirBodyView<'_>, ty: blaze_zir::body::TypeId,
+) -> Result<Option<Callable>, EffectRowDecodeError> {
+    use blaze_zir::body::{Segment, TypeRef};
+    let node = view.ty(ty)?;
+    if let TypeRef::FnPtr { effects, .. } = node {
+        let capture = view.fn_ptr_capture(ty)
+            .ok_or(BadRow { column: "fn pointer capture", tag: 0 })?;
+        let effects = match effects {
+            Some(index) => decode_zir_effect_row(view, view.effect_row(index)?)?,
+            None => EffectRowSet::PURE,
+        };
+        return Ok(Some((capture_from_zir(capture), effects)));
+    }
+    let TypeRef::Path(path) = node else { return Ok(None) };
+    let Some(&last) = view.segments(view.path(path)?)?.last() else { return Ok(None) };
+    let Some(row) = view.callable_path_effect_row(last)? else { return Ok(None) };
+    let name = Segment::decode(last)?.name.ok_or(BadRow { column: "callable path name", tag: last.tag })?;
+    let word = view.name_text(name).map_err(EffectRowDecodeError::InvalidZir)?;
+    let capture = if word == "Fn" {
+        CallableCapture::Ref
+    } else if word == "FnMut" {
+        CallableCapture::RefMut
+    } else if word == "FnOnce" {
+        CallableCapture::Move
+    } else {
+        return Err(BadRow { column: "callable path", tag: last.tag }.into());
+    };
+    Ok(Some((capture, decode_zir_effect_row(view, row)?)))
+}
+
+pub(crate) fn contract<K: Copy + Ord>(slots: &[(K, Callable)], key: K) -> Option<Callable> {
+    let Ok(index) = slots.binary_search_by_key(&key, |slot| slot.0) else { return None };
+    slots.get(index).map(|slot| slot.1)
 }
 
 // Each call contributes to the closure containing it. A closure contributes to
@@ -221,17 +315,120 @@ impl FreshVars {
 }
 
 impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
+    pub(super) fn captures_fit(&self, closure: crate::ExprId, allowed: CallableCapture) -> bool {
+        use crate::columns::CaptureKind;
+        let first = self.captures.partition_point(|row| row.0 < closure);
+        self.captures.iter().skip(first).take_while(|row| row.0 == closure).all(|row| {
+            let actual = match row.2 {
+                CaptureKind::ByRef => CallableCapture::Ref,
+                CaptureKind::ByMutRef => CallableCapture::RefMut,
+                CaptureKind::ByValue => CallableCapture::Move,
+            };
+            actual.compatible_with(allowed)
+        })
+    }
+
+    // Resolve by syntax slot before inference erases the environment or row
+    // tail. Named arguments are indexed in source order, signatures in ABI order.
+    fn callable_slots(
+        &mut self, targets: &mut Vec<(crate::ExprId, Callable)>, locals: &mut Vec<(crate::PatId, Callable)>,
+    ) -> Result<(), Stop> {
+        let alloc = self.alloc;
+        for &entry in self.body.types.callables {
+            with alloc = alloc { targets.try_push(entry) }.map_err(|e| table_alloc(e.why))?;
+        }
+        if !self.body.params.is_empty() {
+            let own = self.reads.fn_param_callables(self.body.owner)?;
+            for (index, &pat) in self.body.params.iter().enumerate() {
+                let written = contract(self.body.types.param_callables, index);
+                if let Some(slot) = written.or_else(|| own.get(index).copied().flatten()) {
+                    with alloc = alloc { locals.try_push((pat, slot)) }.map_err(|e| table_alloc(e.why))?;
+                }
+            }
+        }
+        if !locals.is_empty() || !self.body.types.callables.is_empty() {
+            let mut aliases = crate::scratch_vec(alloc);
+            for &stmt in self.body.stmts {
+                let crate::body::Stmt::Let { pat, init: Some(init), .. } = stmt else { continue };
+                if let Some(slot) = self.body.types.callable(init) {
+                    with alloc = alloc { locals.try_push((pat, slot)) }.map_err(|e| table_alloc(e.why))?;
+                } else if let Some(source) = self.callable_binding(init)? {
+                    with alloc = alloc { aliases.try_push((source, pat)) }.map_err(|e| table_alloc(e.why))?;
+                }
+            }
+            // Each unannotated binding has one initializer. Use the growing
+            // local table as a queue so nested blocks need no ordering rule.
+            aliases.sort_unstable_by_key(|edge| edge.0);
+            let limit = locals.len().checked_add(aliases.len()).ok_or(TABLE_LIMIT)?;
+            let mut next = 0;
+            while let Some(&(source, slot)) = locals.get(next) {
+                next += 1;
+                let first = aliases.partition_point(|edge| edge.0 < source);
+                for &(_, pat) in aliases.iter().skip(first).take_while(|edge| edge.0 == source) {
+                    if locals.len() == limit {
+                        return Err(CheckError::Malformed(crate::Malformed::Pat(pat)).into());
+                    }
+                    with alloc = alloc { locals.try_push((pat, slot)) }.map_err(|e| table_alloc(e.why))?;
+                }
+            }
+        }
+        for site in self.call_sites.iter() {
+            let slots = self.reads.fn_param_callables(site.callee)?;
+            if slots.is_empty() {
+                continue;
+            }
+            for (source, &expr) in self.body.expr_list(site.args)?.iter().enumerate() {
+                let index = self.source_to_param(site.call, source).checked_add(usize::from(site.has_self))
+                    .ok_or(TABLE_LIMIT)?;
+                if let Some(&Some(slot)) = slots.get(index) {
+                    with alloc = alloc { targets.try_push((expr, slot)) }.map_err(|e| table_alloc(e.why))?;
+                }
+            }
+        }
+        locals.sort_unstable_by_key(|slot| slot.0);
+        Ok(())
+    }
+
+    fn local_callable(
+        &self, expr: crate::ExprId, locals: &[(crate::PatId, Callable)],
+    ) -> Result<Option<Callable>, Stop> {
+        if locals.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.callable_binding(expr)?.and_then(|pat| contract(locals, pat)))
+    }
+
+    fn callable_binding(&self, mut expr: crate::ExprId) -> Result<Option<crate::PatId>, Stop> {
+        use crate::body::Expr;
+        for _ in 0..=crate::machine::RECURSION_LIMIT {
+            let node = self.body.expr(expr)?;
+            if let Expr::Local(pat) = node {
+                return Ok(Some(pat));
+            }
+            let (Expr::Paren(inner) | Expr::Ref { operand: inner, .. }) = node else { return Ok(None) };
+            expr = inner;
+        }
+        Err(CheckError::Limit(Limit::Steps).into())
+    }
+
     fn invocation_row(
         &mut self, item: crate::ItemKey, fresh: &mut FreshVars, allowed: EffectRowSet,
-        ranked: bool, default: EffectRow,
+        default: EffectRow,
     ) -> Result<EffectRow, Stop> {
-        let row = self.reads.fn_effect_row(item)?.unwrap_or(default);
+        let row = self.declared_invocation_row(item, false, default)?;
         if item != self.body.owner {
             return Ok(fresh.freshen_callee_row(row, allowed)?);
         }
+        Ok(row)
+    }
+
+    fn declared_invocation_row(
+        &mut self, item: crate::ItemKey, ranked: bool, default: EffectRow,
+    ) -> Result<EffectRow, Stop> {
+        let row = self.reads.fn_effect_row(item)?.unwrap_or(default);
         // Only direct calls outside closures participate in the descent proof.
         // Keep the owner's tail when charging an unranked recursive invocation.
-        if ranked {
+        if ranked || item != self.body.owner {
             return Ok(row);
         }
         let base = row.base().union(EffectSet::DIVERGE);
@@ -369,13 +566,39 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let trapping = self.arith_policy != crate::CheckedArithPolicy::DenyUnproved
             && !self.arith_report.witnesses.is_empty();
         let loops = self.expr_buckets.has(ExprArchetype::Loop);
-        if count == 0 && !trapping && !loops && !self.adjust.column::<1>().contains(&AdjustKind::ReifyFnPointer) {
+        let alloc = self.alloc;
+        let mut targets = crate::scratch_vec(alloc);
+        let mut locals = crate::scratch_vec(alloc);
+        let mut assignments = crate::scratch_vec(alloc);
+        if self.body.package_edition().unifies_callable_effects() {
+            self.callable_slots(&mut targets, &mut locals)?;
+            // The initializer fixes a local's contract. Check every write
+            // against it, including writes on branches and loop backedges.
+            if !locals.is_empty() {
+                for &expr in self.expr_buckets.of(ExprArchetype::Assign) {
+                    let crate::body::Expr::Assign { lhs, rhs } = self.body.expr(expr)? else {
+                        return Err(CheckError::Malformed(crate::Malformed::Expr(expr)).into());
+                    };
+                    if let Some(slot) = self.local_callable(lhs, &locals)? {
+                        with alloc = alloc { targets.try_push((rhs, slot)) }.map_err(|e| table_alloc(e.why))?;
+                        with alloc = alloc { assignments.try_push(rhs) }.map_err(|e| table_alloc(e.why))?;
+                    }
+                }
+                assignments.sort_unstable();
+            }
+            targets.sort_unstable_by_key(|slot| slot.0);
+            self.check_committed_captures(&targets)?;
+        }
+        if count == 0 && targets.is_empty() && !trapping && !loops
+            && !self.adjust.column::<1>().contains(&AdjustKind::ReifyFnPointer)
+        {
             return Ok(());
         }
         let owner_row = self.reads.fn_effect_row(self.body.owner)?;
         let allowed = match owner_row {
             Some(row) => EffectRowSet::from_row(row),
             None if self.reads.tracks_effect_rows() => EffectRowSet::PURE,
+            None if !targets.is_empty() => EffectRowSet::concrete(EffectSet::ALL_HOST_AND_DEVICE),
             None => {
                 // Arithmetic reports still include explicit traps without effect tracking.
                 for i in 0..direct {
@@ -386,10 +609,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             }
         };
         let mut fresh = FreshVars::default();
-        let alloc = self.alloc;
         let mut nodes = crate::scratch_vec(alloc);
         let mut edges = crate::scratch_vec(alloc);
-        let mut callbacks = crate::scratch_vec(alloc);
         // Plain calls need no graph allocation. Return-site IDs address the
         // coerce_many column. Calls occupy the prefix of the same scratch array.
         if !self.closures.is_empty() {
@@ -413,11 +634,19 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let ranked = self.recursion_decreases(descent)?;
         for i in 0..count {
             let (call, enclosing, row, arithmetic) = if let Some(&site) = self.call_sites.get(i) {
-                let callee = self.invocation_row(
-                    site.callee, &mut fresh, allowed, ranked && site.enclosing_closure.is_none(), EffectRow::PURE,
+                let callee = self.declared_invocation_row(
+                    site.callee, ranked && site.enclosing_closure.is_none(), EffectRow::PURE,
                 )?;
-                callbacks.clear();
-                if let EffectRow::Poly { .. } = callee {
+                let mut subst = None;
+                if let EffectRow::Poly { var, .. } = callee {
+                    // EffectRow exposes one result tail. Compute only its binding
+                    // in the formal binder, before freshening any unbound tail.
+                    let slots = self.reads.fn_param_callables(site.callee)?;
+                    let mut bind = |row: EffectRowSet| -> Result<(), CheckError> {
+                        let (_, binding) = subst.get_or_insert((var, EffectRowSet::PURE));
+                        *binding = binding.union(row).map_err(row_limit)?;
+                        Ok(())
+                    };
                     // The receiver occupies signature slot zero but has no
                     // entry in the explicit input list or named-argument plan.
                     let receiver = if site.has_self {
@@ -443,6 +672,17 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         } else {
                             (0, false)
                         };
+                        // Only legacy signatures without a slot table infer a
+                        // shared tail. Filter before adding deferred closure edges.
+                        if !slots.is_empty()
+                            && !matches!(slots.get(param), Some(Some((_, formal))) if formal.vars().contains(&var))
+                        {
+                            continue;
+                        }
+                        if let Some((_, row)) = self.local_callable(arg, &locals)? {
+                            bind(row)?;
+                            continue;
+                        }
                         let actual = self.checked_expr_ty(arg)?;
                         let raw = self.peel_refs_resolved(actual)?;
                         let mut raw_callback = callable_formal || self.callback_input(raw)?;
@@ -461,18 +701,21 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                         }
                         for ty in raw_callback.then_some(raw).into_iter().chain(adjusted) {
                             let row = if let TyView::FnDef(item, _) = self.view(ty) {
-                                self.invocation_row(item, &mut fresh, allowed, false, EffectRow::PURE)?
+                                self.invocation_row(item, &mut fresh, allowed, EffectRow::PURE)?
                             } else if let Some(row) = self.indirect_row(ty, count, i, &mut nodes, &mut edges)? {
                                 row
                             } else {
                                 EffectRow::concrete(EffectSet::HOST_ALL)
                             };
-                            with alloc = alloc { callbacks.try_push(row) }.map_err(|e| table_alloc(e.why))?;
+                            bind(row.into())?;
                         }
                     }
                 }
-                let subst = unify_callback_row_vars(callee, &callbacks).map_err(row_limit)?;
-                let mut row = instantiate_effect_row(callee, subst).map_err(row_limit)?;
+                let mut row = if subst.is_none() && site.callee != self.body.owner {
+                    fresh.freshen_callee_row(callee, allowed)?.into()
+                } else {
+                    instantiate_effect_row(callee, subst).map_err(row_limit)?
+                };
                 let arithmetic = self.is_trapping_integer_call(site)?;
                 if arithmetic {
                     row = row.union(EffectSet::PANIC.into()).map_err(row_limit)?;
@@ -484,10 +727,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 let inferred = if let Some((expr, ty)) = receiver {
                     let ty = if self.is_err(ty) { self.checked_expr_ty(expr)? } else { ty };
                     let ty = self.peel_refs_resolved(ty)?;
-                    if let TyView::FnDef(item, _) = self.view(ty) {
-                        Some(self.invocation_row(item, &mut fresh, allowed, false, EffectRow::PURE)?)
+                    if let Some((_, row)) = self.local_callable(expr, &locals)? {
+                        Some(row)
+                    } else if let TyView::FnDef(item, _) = self.view(ty) {
+                        Some(self.invocation_row(item, &mut fresh, allowed, EffectRow::PURE)?.into())
                     } else {
-                        self.indirect_row(ty, count, i, &mut nodes, &mut edges)?
+                        self.indirect_row(ty, count, i, &mut nodes, &mut edges)?.map(EffectRowSet::from_row)
                     }
                 } else {
                     None
@@ -495,11 +740,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 let row = if let Some(row) = inferred {
                     row
                 } else if let Some(item) = method {
-                    self.invocation_row(item, &mut fresh, allowed, false, EffectRow::concrete(EffectSet::HOST_ALL))?
+                    self.invocation_row(item, &mut fresh, allowed, EffectRow::concrete(EffectSet::HOST_ALL))?.into()
                 } else {
-                    EffectRow::concrete(EffectSet::HOST_ALL)
+                    EffectRowSet::concrete(EffectSet::HOST_ALL)
                 };
-                (call, enclosing_closure, EffectRowSet::from_row(row), false)
+                (call, enclosing_closure, row, false)
             };
             if nodes.is_empty() {
                 self.require_effects(call, row, allowed, arithmetic);
@@ -516,10 +761,59 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if !edges.is_empty() {
             with alloc = alloc { propagate(&mut nodes, &edges) }?;
         }
+        // Function items and already-erased parameters need not have a closure
+        // adjustment. Check their original contract, before erasing the source.
+        for &(expr, (capture, budget)) in targets.iter() {
+            let source = self.checked_expr_ty(expr)?;
+            let raw = self.peel_refs_resolved(source)?;
+            let actual = if let Some(slot) = self.local_callable(expr, &locals)? {
+                slot
+            } else if let TyView::Closure(id, _) = self.view(raw) {
+                if !self.adjust.rows_rev(expr).any(|i| self.adjust.column::<1>().get(i) == Some(&AdjustKind::ClosureFnPointer))
+                    && !self.captures_fit(id, capture)
+                {
+                    self.diag(DiagCode::Mismatch, At::Expr(expr), About::found(source));
+                }
+                let index = self.closure_effect_node(id, count)?;
+                (CallableCapture::None, nodes.get(index).ok_or(TABLE_LIMIT)?.row)
+            } else if let TyView::FnDef(item, _) = self.view(raw) {
+                let row = self.invocation_row(item, &mut fresh, allowed, EffectRow::PURE)?;
+                (CallableCapture::None, row.into())
+            } else if let TyView::FnPtr(..) = self.view(raw) {
+                let ptr = self.ty.shallow_resolve(raw);
+                let row = self.ty.declared_fn_effects(ptr).unwrap_or(EffectSet::HOST_ALL);
+                (CallableCapture::None, row.into())
+            } else {
+                continue;
+            };
+            let fits = if let (Some(required), Some(allowed)) = (actual.1.as_concrete(), budget.as_concrete()) {
+                let src = blaze_ty::CallableSpec { capture: actual.0, effects: EffectRow::concrete(required) };
+                let dst = blaze_ty::CallableSpec { capture, effects: EffectRow::concrete(allowed) };
+                src.compatible_with(dst)
+            } else {
+                actual.0.compatible_with(capture) && subset(actual.1, budget).is_ok()
+            };
+            if fits {
+                continue;
+            }
+            if !actual.0.compatible_with(capture) {
+                self.diag(DiagCode::Mismatch, At::Expr(expr), About::found(source));
+            }
+            // A formal tail binds the supplied row at this call. A local
+            // annotation has the caller's own binders, so requires inclusion.
+            if budget.vars().is_empty() || self.body.types.callable(expr).is_some()
+                || assignments.binary_search(&expr).is_ok()
+            {
+                self.require_effects(expr, actual.1, budget, false);
+            }
+        }
         // A pointer contract applies even when the pointer is never called.
         // Only committed adjustments survive inference and branch joins.
         for i in 0..self.adjust.len() {
             let (&expr, &kind, &target) = self.adjust.get(i).ok_or(TABLE_LIMIT)?;
+            if contract(&targets, expr).is_some() {
+                continue;
+            }
             if kind == AdjustKind::ReifyFnPointer {
                 // Reification erases the identity needed to prove recursive descent.
                 let source = self.checked_expr_ty(expr)?;
@@ -680,14 +974,308 @@ mod tests {
         Ok(())
     }
 
+    struct Cfg;
+    impl blaze_zir::body::Cfg for Cfg {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
+            blaze_zir::body::CfgAnswer::Yes
+        }
+    }
+
     #[test]
-    fn decode_retains_intrinsics_and_tail_and_rejects_capabilities() -> Result<(), EffectRowDecodeError> {
-        struct Cfg;
-        impl blaze_zir::body::Cfg for Cfg {
-            fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
-                blaze_zir::body::CfgAnswer::Yes
+    fn written_callable_rows_preserve_capture_and_tail() -> Result<(), &'static str> {
+        use blaze_ty::CallableCapture::{Move, None, Ref, RefMut};
+        use blaze_zir::body::{TypeId, head};
+        for (src, capture) in [
+            ("type F = fn() -> B / e;", None),
+            ("type F = fn[&]() -> B / e;", Ref),
+            ("type F = fn[&mut]() -> B / e;", RefMut),
+            ("type F = fn[move]() -> B / e;", Move),
+            ("type F = Fn() -> B / e;", Ref),
+            ("type F = FnMut() -> B / e;", RefMut),
+            ("type F = FnOnce() -> B / e;", Move),
+        ] {
+            let lowered = blaze_zir::body::lower_signature_with_extensions(
+                src, blaze_surface::Edition::E2024, blaze_zir::Extensions::ALL_BLAZE,
+                &mut Cfg, blaze_own::testing::heap().alloc(),
+            ).map_err(|_| "signature lowering")?;
+            let view = lowered.view();
+            let id = TypeId(view.head_opt(head::TY).ok_or("missing alias")?);
+            let (mode, row) = super::decode_zir_callable(&view, id)
+                .map_err(|_| "bad callable")?.ok_or("missing callable")?;
+            assert_eq!(mode, capture, "{src}");
+            assert_eq!(row.var_count(), 1);
+            assert!(subset(row, row).is_ok());
+            assert!(subset(row, EffectRowSet::PURE).is_err());
+            assert!(subset(EffectSet::BLOCK.into(), row).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closure_arguments_obey_the_written_environment() -> Result<(), CheckError> {
+        use blaze_ty::CallableCapture::{Move, None, Ref, RefMut};
+        let alloc = blaze_own::testing::heap().alloc();
+        for (actual, expected) in [
+            (None, [true, true, true, true]),
+            (Ref, [false, true, true, false]),
+            (RefMut, [false, false, true, false]),
+            (Move, [false, false, false, true]),
+        ] {
+            for (capture, ok) in [None, Ref, RefMut, Move].into_iter().zip(expected) {
+                let mut fx = Fx::new();
+                let unit = fx.unit();
+                let io = fx.list(&[unit]);
+                let ptr = fx.ty(crate::PNode::FnPtr(io, crate::FnPtrHeader::RUST));
+                let consume = fx.func("consume", 0, &[ptr], unit, [].into());
+                let owner = fx.func("owner", 0, &[unit], unit, [].into());
+                fx.param_callables.insert(consume, std::vec![Some((capture, EffectRowSet::PURE))]);
+                fx.finish();
+                let mut body = Bb::new();
+                body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+                let param = body.param_mut("x");
+                let value = if actual == None {
+                    body.tuple(&[])
+                } else {
+                    let local = body.local(param);
+                    let mode = if actual == RefMut { crate::Mutbl::Mut } else { crate::Mutbl::Not };
+                    let borrowed = body.borrow(mode, local);
+                    let discard = body.semi(borrowed);
+                    body.block(&[discard], Option::None)
+                };
+                let closure = if actual == Move { body.move_closure(&[], value) } else { body.closure(&[], value) };
+                let path = body.path(&["consume"]);
+                let root = body.call(path, &[closure]);
+                let mut types = InferCtx::analysis_in(alloc);
+                let result = check(&body.view(owner, root), &fx, &mut types, &Needs::new_in(alloc), alloc)?;
+                let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+                assert_eq!(checked.diags.is_empty(), ok, "{actual:?} -> {capture:?}: {:?}", checked.diags);
+                assert!(checked.diags.iter().all(|d| d.code == DiagCode::Mismatch));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn callback_and_owner_share_the_first_row_binder() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let lowered = blaze_zir::body::lower_signature_with_extensions(
+            "fn run(cb: fn() / e) / e { cb() }",
+            blaze_surface::Edition::E2024, blaze_zir::Extensions::ALL_BLAZE, &mut Cfg, alloc,
+        ).map_err(|_| "signature lowering")?;
+        let view = lowered.view();
+        let params = view.rows(view.fn_param_rows().ok_or("parameters")?).map_err(|_| "parameter rows")?;
+        let &[param] = params else { return Err("expected one callback") };
+        let ty = blaze_zir::body::Param::decode(param).map_err(|_| "parameter")?.ty.ok_or("type")?;
+        let cb = super::decode_zir_callable(&view, ty).map_err(|_| "callable")?.ok_or("callback")?;
+        let tail = EffectRow::poly(EffectSet::PURE, EffectVar(0));
+        let row = view.fn_effect_row().map_err(|_| "owner")?.ok_or("owner row")?;
+        assert_eq!(decode_zir_effect_row(&view, row), Ok(EffectRowSet::from_row(tail)));
+        assert_eq!(cb.1, EffectRowSet::from_row(tail));
+
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let io = fx.list(&[unit]);
+        let ptr = fx.ty(crate::PNode::FnPtr(io, crate::FnPtrHeader::RUST));
+        let owner = fx.func("run", 0, &[ptr], unit, [].into());
+        fx.set_effect_row(owner, tail);
+        fx.param_callables.insert(owner, std::vec![Some(cb)]);
+        fx.finish();
+        let mut body = Bb::new();
+        body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let param = body.param("cb");
+        let callee = body.local(param);
+        let root = body.call(callee, &[]);
+        let mut types = InferCtx::analysis_in(alloc);
+        let result = check(&body.view(owner, root), &fx, &mut types, &Needs::new_in(alloc), alloc)
+            .map_err(|_| "type check")?;
+        let Outcome::Done(checked) = result else { return Err("incomplete check") };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_tail_names_share_slots_and_distinct_tails_stay_separate() -> Result<(), &'static str> {
+        let lowered = blaze_zir::body::lower_signature_with_extensions(
+            "fn run(a: fn() / x, b: fn() / x, c: fn() / y, d: fn() / e) / e {}",
+            blaze_surface::Edition::E2024, blaze_zir::Extensions::ALL_BLAZE,
+            &mut Cfg, blaze_own::testing::heap().alloc(),
+        ).map_err(|_| "signature lowering")?;
+        let view = lowered.view();
+        let params = view.rows(view.fn_param_rows().ok_or("parameters")?).map_err(|_| "parameter rows")?;
+        assert_eq!(params.len(), 4);
+        for (&param, slot) in params.iter().zip([1, 1, 2, 0]) {
+            let ty = blaze_zir::body::Param::decode(param).map_err(|_| "parameter")?.ty.ok_or("type")?;
+            let cb = super::decode_zir_callable(&view, ty).map_err(|_| "callable")?.ok_or("callback")?;
+            assert_eq!(cb.1.vars(), &[EffectVar(slot)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aliases_keep_the_callback_capture_and_effect_tail() -> Result<(), Stop> {
+        use crate::machine::Plant;
+        use crate::world::Reads;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let io = fx.list(&[unit]);
+        let ptr = fx.ty(crate::PNode::FnPtr(io, crate::FnPtrHeader::RUST));
+        let owner = fx.func("run", 0, &[ptr], unit, [].into());
+        let tail = EffectRow::poly(EffectSet::PURE, EffectVar(0));
+        let slot = (blaze_ty::CallableCapture::RefMut, EffectRowSet::from_row(tail));
+        fx.set_effect_row(owner, tail);
+        fx.param_callables.insert(owner, std::vec![Some(slot)]);
+        fx.finish();
+        let mut body = Bb::new();
+        body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let f = body.param("f");
+        let g = body.bind("g");
+        let h = body.bind("h");
+        let init = body.local(f);
+        let first = body.let_(g, None, init);
+        let alias = body.local(g);
+        let second = body.let_(h, None, alias);
+        let callee = body.local(h);
+        let call = body.call(callee, &[]);
+        let root = body.block(&[first, second], Some(call));
+        let mut types = InferCtx::analysis_in(alloc);
+        let reads = Reads::new_in(&fx, alloc);
+        let mut m = Machine::new_in(body.view(owner, root), reads, &mut types, Plant::None, alloc)?;
+        let mut targets = crate::scratch_vec(alloc);
+        let mut locals = crate::scratch_vec(alloc);
+        m.callable_slots(&mut targets, &mut locals)?;
+        assert_eq!(m.local_callable(alias, &locals)?, Some(slot));
+        assert_eq!(m.local_callable(callee, &locals)?, Some(slot));
+        let output = m.start_body()?;
+        m.run()?;
+        m.finish_body(output)?;
+        m.end_sequence()?;
+        assert!(m.diags.is_empty(), "{:?}", m.diags);
+        Ok(())
+    }
+
+    #[test]
+    fn callable_reassignment_must_fit_the_local_tail() -> Result<(), CheckError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for effect in [EffectSet::PURE, EffectSet::BLOCK] {
+            let mut fx = Fx::new();
+            let unit = fx.unit();
+            let io = fx.list(&[unit]);
+            let ptr = fx.ty(crate::PNode::FnPtr(io, crate::FnPtrHeader::RUST));
+            let owner = fx.func("owner", 0, &[ptr, ptr], unit, [].into());
+            let tail = EffectRow::poly(EffectSet::PURE, EffectVar(0));
+            fx.set_effect_row(owner, tail);
+            fx.param_callables.insert(owner, std::vec![
+                Some((blaze_ty::CallableCapture::None, tail.into())),
+                Some((blaze_ty::CallableCapture::None, effect.into())),
+            ]);
+            fx.finish();
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let a = body.param("a");
+            let b = body.param("b");
+            let g = body.bind("g");
+            let init = body.local(a);
+            let decl = body.let_(g, None, init);
+            let lhs = body.local(g);
+            let rhs = body.local(b);
+            let assign = body.e(crate::body::Expr::Assign { lhs, rhs });
+            let write = body.semi(assign);
+            let callee = body.local(g);
+            let call = body.call(callee, &[]);
+            let root = body.block(&[decl, write], Some(call));
+            let mut view = body.view(owner, root);
+            let mut pats = view.pats.to_vec();
+            let Some(crate::body::Pat::Bind { ann, .. }) = pats.get_mut(g.ix()) else {
+                return Err(CheckError::Malformed(Malformed::Pat(g)));
+            };
+            ann.mutable = true;
+            view.pats = &pats;
+            let mut types = InferCtx::analysis_in(alloc);
+            let result = check(&view, &fx, &mut types, &Needs::new_in(alloc), alloc)?;
+            let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+            assert_eq!(checked.diags.len(), usize::from(effect == EffectSet::BLOCK), "{:?}", checked.diags);
+            for diag in checked.diags.iter() {
+                assert_eq!(diag.code, DiagCode::EffectRowViolation);
+                assert_eq!(diag.node, Some(crate::Node::Expr(rhs)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_callbacks_binding_the_result_tail_charge_the_call() -> Result<(), CheckError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let x = EffectVar(1);
+        let e = EffectVar(0);
+        for first in [None, Some(x), Some(e)] {
+            let mut fx = Fx::new();
+            let unit = fx.unit();
+            let io = fx.list(&[unit]);
+            let ptr = fx.ty(crate::PNode::FnPtr(io, crate::FnPtrHeader::RUST));
+            let select = fx.func("select", 0, &[ptr, ptr], unit, [].into());
+            fx.set_param_name_texts(select, &[Some("_a"), Some("_b")]);
+            let owner = fx.func("owner", 0, &[ptr, ptr], unit, [].into());
+            fx.set_effect_row(select, EffectRow::poly(EffectSet::PURE, e));
+            fx.set_effect_row(owner, EffectRow::PURE);
+            let slot = |row| Some((blaze_ty::CallableCapture::None, row));
+            fx.param_callables.insert(select, std::vec![
+                first.and_then(|var| slot(EffectRowSet::poly(EffectSet::PURE, var))),
+                slot(EffectRowSet::poly(EffectSet::PURE, e)),
+            ]);
+            fx.param_callables.insert(owner, std::vec![slot(EffectSet::BLOCK.into()), slot(EffectRowSet::PURE)]);
+            fx.finish();
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let a = body.param("a");
+            let b = body.param("b");
+            let arg_a = body.local(a);
+            let arg_b = body.local(b);
+            let callee = body.path(&["select"]);
+            let root = body.call(callee, &[arg_a, arg_b]);
+            let mut types = InferCtx::analysis_in(alloc);
+            let result = check(&body.view(owner, root), &fx, &mut types, &Needs::new_in(alloc), alloc)?;
+            let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+            assert_eq!(checked.diags.len(), usize::from(first == Some(e)), "{:?}", checked.diags);
+            for diag in checked.diags.iter() {
+                assert_eq!(diag.code, DiagCode::EffectRowViolation);
+                assert_eq!(diag.node, Some(crate::Node::Expr(root)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invoking_a_callable_parameter_forwards_its_declared_tail() -> Result<(), CheckError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let tail = EffectVar(17);
+        for (allowed, valid) in [(tail, true), (EffectVar(18), false)] {
+            let mut fx = Fx::new();
+            let unit = fx.unit();
+            let io = fx.list(&[unit]);
+            let ptr = fx.ty(crate::PNode::FnPtr(io, crate::FnPtrHeader::RUST));
+            let owner = fx.func("owner", 0, &[ptr], unit, [].into());
+            fx.set_effect_row(owner, EffectRow::poly(EffectSet::PURE, allowed));
+            let contract = (blaze_ty::CallableCapture::Ref, EffectRowSet::poly(EffectSet::PURE, tail));
+            fx.param_callables.insert(owner, std::vec![Some(contract)]);
+            fx.finish();
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let param = body.param("cb");
+            let local = body.local(param);
+            let root = body.call(local, &[]);
+            let mut types = InferCtx::analysis_in(alloc);
+            let result = check(&body.view(owner, root), &fx, &mut types, &Needs::new_in(alloc), alloc)?;
+            let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+            assert_eq!(checked.diags.is_empty(), valid, "{:?}", checked.diags);
+            assert!(checked.diags.iter().all(|d| d.code == DiagCode::EffectRowViolation));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_retains_intrinsics_and_tail_and_rejects_capabilities() -> Result<(), EffectRowDecodeError> {
         let decode = |source: &str| {
             let lowered = match blaze_zir::body::lower_signature_with_extensions(
                 source,

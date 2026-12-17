@@ -56,6 +56,63 @@ pub(super) struct AdvFacts {
 
 impl crate::lower::LowerFacts for AdvFacts {}
 
+#[test]
+fn callable_coercion_keeps_capture_loans_and_exclusive_ownership() -> Result<(), crate::lower::Refusal> {
+    let mut fx = Fx::new();
+    let key = fx.strukt("Token", 0, &[]);
+    let token = fx.adt(key, &[]);
+    let unit = fx.unit();
+    let owner = fx.func("owner", 0, &[token, token], unit, Default::default());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[token, token], output: unit, slots: &[] });
+
+    // let c = || { &mut x; }; x = y; c; c;
+    // The signature has no regions. Only the environment can keep x borrowed.
+    for (mode, owned) in [(None, false), (Some(Mutbl::Not), false), (Some(Mutbl::Mut), false), (Some(Mutbl::Not), true)] {
+        let mut b = Bb::new();
+        let x = b.param_mut("x");
+        let y = b.param("y");
+        let body = if let Some(m) = mode {
+            let place = b.local(x);
+            let borrow = b.borrow(m, place);
+            let stmt = b.semi(borrow);
+            b.block(&[stmt], None)
+        } else {
+            b.tuple(&[])
+        };
+        let closure = if owned { b.move_closure(&[], body) } else { b.closure(&[], body) };
+        let c = b.bind("c");
+        let init = b.let_(c, None, closure);
+        let lhs = b.local(x);
+        let rhs = b.local(y);
+        let write = b.assign_expr(lhs, rhs);
+        let set = b.semi(write);
+        let first = b.local(c);
+        let read = b.semi(first);
+        let second = b.local(c);
+        let reuse = b.semi(second);
+        let root = b.block(&[init, set, read, reuse], None);
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        // Fx's callable contracts are typeck-private. Supply the committed
+        // adjustment and its result types, retaining typeck's real captures.
+        let ptr = crate::must_some(ck.closures.column::<2>().first().copied(), "closure signature");
+        assert!(ck.adjusts.is_empty());
+        ck.adjusts.push((closure, blaze_typeck::AdjustKind::ClosureFnPointer, ptr));
+        *crate::must_some(ck.pat_ty.get_mut(c.ix()), "pattern") = ptr;
+        *crate::must_some(ck.local_ty.get_mut(c.ix()), "binding") = ptr;
+        for expr in [first, second] {
+            *crate::must_some(ck.expr_ty.get_mut(expr.ix()), "read") = ptr;
+        }
+        let run = super::region_fixture::lower(&fx, &view, &mut ck, &AdvFacts::default(), &decls, Plant::None)?;
+        assert_eq!(run.lines.iter().any(|s| s.starts_with("borrow Invalidated")), mode.is_some() && !owned, "{:?}", run.lines);
+        assert_eq!(run.lines.iter().any(|s| s.contains("UseOfMoved")), owned || mode == Some(Mutbl::Mut), "{:?}", run.lines);
+        assert!(mode.is_some() || run.lines.is_empty(), "{:?}", run.lines);
+    }
+    Ok(())
+}
+
 impl Facts for AdvFacts {
     fn regions(&self) -> &dyn crate::lower::RegionFacts {
         &crate::lower::NoRegions

@@ -29,7 +29,7 @@ use crate::lower::{At, Facts, Form, Lower, MOST_POSITIONS, PInfo, Refusal, TyD, 
 #[derive(Clone, Copy)]
 pub(crate) struct CallSite<'s> {
     pub(crate) e: ExprId,
-    /// The value arguments, in input order (a method's receiver first).
+    /// The value arguments in source order, receiver first and implicit capabilities last.
     pub(crate) vs: &'s [Val],
     /// The arguments that are places.
     pub(crate) ins: &'s [Place],
@@ -150,6 +150,7 @@ pub(crate) struct CallOneScratch<'b, A: Allocator> {
     one: Params<A>,
     laid: BTreeSet<u32, A>,
     inputs: ScratchVec<Typed<'b>, A>,
+    supplied_inputs: ScratchVec<Typed<'b>, A>,
     clauses: ScratchVec<ClauseIn<'b>, A>,
     subjects: ScratchVec<u32, A>,
     clause_index: ScratchVec<(u32, usize), A>,
@@ -176,6 +177,7 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
             one: Params::new_in(alloc),
             laid: BTreeSet::new_in(alloc),
             inputs: ScratchVec::new_in(alloc),
+            supplied_inputs: ScratchVec::new_in(alloc),
             clauses: ScratchVec::new_in(alloc),
             subjects: ScratchVec::new_in(alloc),
             clause_index: ScratchVec::new_in(alloc),
@@ -200,6 +202,7 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
         self.one.clear();
         self.laid.clear();
         self.inputs.clear();
+        self.supplied_inputs.clear();
         self.clauses.clear();
         self.subjects.clear();
         self.clause_index.clear();
@@ -1975,8 +1978,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
             }
         }
-        let sig = Sig { item, params, inputs: &sc.inputs, output, clauses: &sc.clauses };
-
         // The caller's regions the rule may name: `'static`, its own lifetimes, the `ρ_P` of
         // each type parameter its values hold. Made now, as the old paths make them when met.
         let owner = self.body.owner;
@@ -1986,6 +1987,25 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let use_filtered = reify.is_none() && !c_variadic
             && sc.args.len() > sc.inputs.len()
             && self.strip_legacy_const_args(e, g, &heads, &sc.args, &sc.inputs, &mut sc.filtered_args)?;
+        // Keep operands and their synthetic autoref IDs in evaluation order. Select the
+        // corresponding formal columns *after* splitting the full signature, so a default
+        // contributes no caller place and cannot shift a later input or the result.
+        let supplied = sc.args.len();
+        let formal = sc.inputs.len();
+        let inputs = if reify.is_none() && !c_variadic && supplied <= formal
+            && matches!(self.expr(e)?, blaze_typeck::Expr::Call { .. } | blaze_typeck::Expr::MethodCall { .. })
+            && self.validate_call_slots(e, supplied, formal)?
+        {
+            for source in 0..supplied {
+                let slot = self.call_param_slot(e, source, supplied, formal)?;
+                let Some(&input) = sc.inputs.get(slot) else { return self.refuse(Form::Malformed, e) };
+                sc.supplied_inputs.push(input);
+            }
+            &sc.supplied_inputs[..]
+        } else {
+            &sc.inputs[..]
+        };
+        let sig = Sig { item, params, inputs, output, clauses: &sc.clauses };
         if !self.in_nested && self.sig_alias_outlives.is_none() {
             let collected = self.collect_sig_alias_outlives(head_tys, own.regions().col, own.params().outlives(), e)?;
             self.sig_alias_outlives = Some(collected);

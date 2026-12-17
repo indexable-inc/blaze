@@ -11,6 +11,7 @@ use blaze_build::{Instance, InstanceKey};
 pub use blaze_build::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Vec;
+use blaze_ty::TargetLayout;
 use blaze_typeck::{ItemKey, PTy};
 
 /// The key of a value's record: code identity, ground generic arguments and target pointer width,
@@ -25,6 +26,11 @@ impl RecordKey {
     /// The key for the default 64-bit layout used by bootstrap.
     pub fn of(instance: InstanceKey) -> RecordKey {
         Self::for_ptr_bytes(instance, blaze_build::layout::PTR_BYTES)
+    }
+
+    /// Use the same width encoding as existing on-disk records.
+    pub fn for_target_layout(key: InstanceKey, layout: TargetLayout) -> RecordKey {
+        Self::for_ptr_bytes(key, layout.ptr_bytes.bytes_u64())
     }
 
     /// Bind the layout before lookup. Relocation bounds alone cannot distinguish

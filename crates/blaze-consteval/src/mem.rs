@@ -17,10 +17,10 @@ use blaze_typeck::{ItemKey, PTy};
 
 use crate::arith::integer_overflow;
 use crate::error::Refusal;
-use crate::{host_count, host_index};
+use crate::{PtrBytes, TargetLayout, host_count, host_index};
 
 /// Default pointer width in bytes for standalone memory.
-pub const PTR: u64 = 8;
+pub const PTR: u64 = PtrBytes::B8.bytes_u64();
 
 /// An allocation of one evaluation, by its index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -108,7 +108,7 @@ impl Allocation {
 /// [`Memory::reset`] empties it and keeps its vectors' room, so an evaluation grows nothing it
 /// grew before.
 pub struct Memory<A: Allocator + Clone> {
-    pub(crate) ptr_bytes: u64,
+    layout: TargetLayout,
     pub(crate) allocs: Vec<Allocation>,
     /// Each allocation's pointer slots, sorted by offset, by id. The vectors outlive
     /// [`Memory::reset`] with their room, so storing a pointer allocates nothing once warm.
@@ -149,6 +149,15 @@ fn memory_failure(error: AllocFailure, limit: u64) -> Refusal<'static> {
     }
 }
 
+/// Both the alignment and extent must fit in the target's `isize`.
+pub(crate) fn check_extent(layout: TargetLayout, size: u64, align_log2: u8) -> Result<(), Refusal<'static>> {
+    let ptr_bits = layout.ptr_bits();
+    if u32::from(align_log2) >= ptr_bits - 1 || size >= (1u64 << (ptr_bits - 1)) {
+        return Err(Refusal::Malformed { what: "an alignment or extent outside the target address space" });
+    }
+    Ok(())
+}
+
 fn heap_index(offset: u64) -> Result<usize, Refusal<'static>> {
     usize::try_from(offset).map_err(integer_overflow(Refusal::Malformed { what: "heap offset outside host range" }))
 }
@@ -160,8 +169,13 @@ const BAD_RELOC: Refusal<'static> = Refusal::Malformed { what: "relocation range
 impl<A: Allocator + Clone> Memory<A> {
     /// An empty memory holding at most `limit` live bytes, its vectors in `alloc`.
     pub fn new_in(limit: u64, alloc: A) -> Memory<A> {
+        Self::new_for_layout_in(limit, TargetLayout::new(PtrBytes::B8), alloc)
+    }
+
+    /// An empty memory whose pointer slots use the target width.
+    pub fn new_for_layout_in(limit: u64, layout: TargetLayout, alloc: A) -> Memory<A> {
         Memory {
-            ptr_bytes: PTR,
+            layout,
             allocs: Vec::new(),
             relocs: Vec::new(),
             heap: Vec::new(),
@@ -173,6 +187,15 @@ impl<A: Allocator + Clone> Memory<A> {
             limit,
             alloc: Erased::new(alloc),
         }
+    }
+
+    pub const fn target_layout(&self) -> TargetLayout {
+        self.layout
+    }
+
+    /// Select the layout for a fresh evaluation, before any allocations.
+    pub(crate) fn set_target_layout(&mut self, layout: TargetLayout) {
+        self.layout = layout;
     }
 
     /// The machine's persistent columns share the heap lifetime and allocator.
@@ -324,9 +347,7 @@ impl<A: Allocator + Clone> Memory<A> {
 
     /// A new allocation of `size` bytes, none written.
     pub fn allocate(&mut self, size: u64, align_log2: u8, mutable: bool, origin: Origin) -> Result<AllocId, Refusal<'static>> {
-        if align_log2 >= 64 {
-            return Err(Refusal::Malformed { what: "allocation alignment outside pointer width" });
-        }
+        check_extent(self.layout, size, align_log2)?;
         if self.allocs.len() >= host_index(INT_META) {
             return Err(Refusal::MemoryLimit { limit: self.limit });
         }
@@ -435,10 +456,11 @@ impl<A: Allocator + Clone> Memory<A> {
         let r = self.relocs.get(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         let mut ptr = None;
         if !r.is_empty() {
-            let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
+            let width = self.layout.ptr_bytes.bytes_u64();
+            let lo = r.partition_point(|&(at, _)| at.saturating_add(width) <= p.offset);
             if let Some(&(at, target)) = r.get(lo) {
                 if at < end {
-                    if at == p.offset && size == self.ptr_bytes && r.get(lo + 1).map_or(true, |&(at2, _)| at2 >= end) {
+                    if at == p.offset && size == width && r.get(lo + 1).map_or(true, |&(at2, _)| at2 >= end) {
                         ptr = Some(target);
                     } else {
                         return Err(Refusal::PartialPointer { offset: at });
@@ -470,7 +492,8 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let r = self.relocs.get(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         if !r.is_empty() {
-            let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
+            let width = self.layout.ptr_bytes.bytes_u64();
+            let lo = r.partition_point(|&(at, _)| at.saturating_add(width) <= p.offset);
             if let Some(&(at, _)) = r.get(lo) {
                 if at < end {
                     return Err(Refusal::PartialPointer { offset: at });
@@ -496,7 +519,8 @@ impl<A: Allocator + Clone> Memory<A> {
         if p.offset == end {
             return Ok((0, 0));
         }
-        let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
+        let width = self.layout.ptr_bytes.bytes_u64();
+        let lo = r.partition_point(|&(at, _)| at.saturating_add(width) <= p.offset);
         let hi = lo + r.get(lo..).ok_or(BAD_RELOC)?.partition_point(|&(at, _)| at < end);
         if incoming > hi - lo {
             with alloc = self.alloc.handle() {
@@ -515,7 +539,8 @@ impl<A: Allocator + Clone> Memory<A> {
             let a = self.get(p.alloc)?;
             let start = a.start;
             let first = r.get(lo).ok_or(BAD_RELOC)?.0;
-            let last_end = r.get(hi - 1).ok_or(BAD_RELOC)?.0.saturating_add(self.ptr_bytes).min(a.len);
+            let width = self.layout.ptr_bytes.bytes_u64();
+            let last_end = r.get(hi - 1).ok_or(BAD_RELOC)?.0.saturating_add(width).min(a.len);
             if first < p.offset {
                 self.set_init(start + first, start + p.offset, false)?;
             }
@@ -535,10 +560,10 @@ impl<A: Allocator + Clone> Memory<A> {
         let bits = match v {
             Scalar::Int(b) => b,
             Scalar::Ptr(q) => {
-                if size != self.ptr_bytes {
+                if size != self.layout.ptr_bytes.bytes_u64() {
                     return Err(Refusal::PointerAsInt);
                 }
-                if size == 4 && q.offset > u64::from(u32::MAX) {
+                if self.layout.ptr_bytes == PtrBytes::B4 && q.offset > u64::from(u32::MAX) {
                     return Err(Refusal::Malformed { what: "pointer offset outside target width" });
                 }
                 self.get(q.alloc)?;
@@ -613,12 +638,13 @@ impl<A: Allocator + Clone> Memory<A> {
         let src_end = src.offset + size;
         let src_r = self.relocs.get(host_index(src.alloc.0)).ok_or(BAD_RELOC)?;
         if !src_r.is_empty() {
-            let lo = src_r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= src.offset);
+            let width = self.layout.ptr_bytes.bytes_u64();
+            let lo = src_r.partition_point(|&(at, _)| at.saturating_add(width) <= src.offset);
             for &(at, t) in src_r.iter().skip(lo) {
                 if at >= src_end {
                     break;
                 }
-                if at >= src.offset && at + self.ptr_bytes <= src_end {
+                if at >= src.offset && at + width <= src_end {
                     with alloc = self.alloc.handle() {
                         self.scratch.try_push((at - src.offset, t))
                             .map_err(|error| memory_failure(error.why, self.limit))?;
@@ -724,13 +750,14 @@ impl<A: Allocator + Clone> Memory<A> {
         if host_count(bytes.len()) != len {
             return Err(Refusal::Malformed { what: "a record's allocation of another size than its type" });
         }
+        let width = self.layout.ptr_bytes.bytes_u64();
         let mut end = 0;
         for &(at, target) in relocs {
-            if at < end || at.checked_add(self.ptr_bytes).map_or(true, |n| n > len) {
+            if at < end || at.checked_add(width).map_or(true, |n| n > len) {
                 return Err(Refusal::Malformed { what: "a record's overlapping or out-of-bounds relocation" });
             }
             self.get(target)?;
-            end = at + self.ptr_bytes;
+            end = at + width;
             if let Some(mask) = mask {
                 // fill_masked requires one bit per byte, and end <= bytes.len().
                 for i in at..end {
@@ -826,11 +853,24 @@ fn splice_relocs_shifted(
 #[cfg(test)]
 mod tests {
     use super::{Memory, Origin, PTR, Pointer, Refusal, Scalar};
+    use crate::{PtrBytes, TargetLayout};
+
+    #[test]
+    fn allocation_checks_target_bounds_before_memory_limit() {
+        let target = TargetLayout::new(PtrBytes::B4);
+        let mut mem = Memory::new_for_layout_in(1, target, blaze_own::testing::heap().alloc());
+        assert!(matches!(mem.allocate(1, 32, true, Origin::Local), Err(Refusal::Malformed { .. })));
+        assert!(matches!(mem.allocate(1, 31, true, Origin::Local), Err(Refusal::Malformed { .. })));
+        assert!(matches!(mem.allocate(1 << 31, 0, true, Origin::Local), Err(Refusal::Malformed { .. })));
+        assert_eq!(mem.live_bytes(), 0);
+        assert!(matches!(mem.allocate((1 << 31) - 1, 0, true, Origin::Local), Err(Refusal::MemoryLimit { .. })));
+        assert!(mem.allocate(1, 30, true, Origin::Local).is_ok());
+    }
 
     #[test]
     fn invalid_ranges_do_not_wrap_or_modify_memory() -> Result<(), Refusal<'static>> {
         let mut mem = Memory::new_in(u64::MAX, blaze_own::testing::heap().alloc());
-        assert!(matches!(mem.allocate(u64::MAX, 0, true, Origin::Data), Err(Refusal::MemoryLimit { .. })));
+        assert!(matches!(mem.allocate(u64::MAX, 0, true, Origin::Data), Err(Refusal::Malformed { .. })));
         assert_eq!(mem.live_bytes(), 0);
         let id = mem.allocate(17, 0, true, Origin::Data)?;
         let p = Pointer { alloc: id, offset: 0 };

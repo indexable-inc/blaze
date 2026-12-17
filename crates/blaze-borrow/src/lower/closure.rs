@@ -250,7 +250,9 @@ fn lower_closure_with_override<A: Allocator + Copy, F: LowerFacts>(
     alloc: A,
 ) -> Result<ClosureFlow<A>, Refusal> {
     let range = range_of(body, closure);
-    let (mut l, mut externals) = closure_walk(body, ck, closure, kind_override, facts, facts.from_trait(), false, alloc)?;
+    let (mut l, mut externals) = closure_walk(
+        body, ck, closure, kind_override, facts, facts.from_trait(), facts.call_arguments().0, false, alloc,
+    )?;
     l.export_universals(&mut externals);
     for (&ord, &o) in l.dyn_bound_placeholders.iter() {
         externals.push((o, External::DynPlaceholder(ord)));
@@ -273,7 +275,7 @@ pub(crate) fn lower_closure_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     alloc: A,
 ) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, Production>, A>, blaze_flow::flow::Flow<A>), Refusal> {
     let range = range_of(body, closure);
-    let (mut l, _) = closure_walk(body, ck, closure, None, facts, None, true, alloc)?;
+    let (mut l, _) = closure_walk(body, ck, closure, None, facts, None, &[], true, alloc)?;
     let flow = l.take_flow(range)?;
     Ok((l, flow))
 }
@@ -290,6 +292,7 @@ fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts>(
     kind_override: Option<ClosureKind>,
     facts: &'b F,
     from_trait: Option<ItemKey>,
+    bindings: &'b [blaze_typeck::CallArgBinding],
     lin: bool,
     alloc: A,
 ) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, Production>, A>, Vec<(Origin, External), A>), Refusal> {
@@ -334,6 +337,7 @@ fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts>(
     }
     let Some(row) = row else { return Err(Refusal { form: Form::Malformed, range }) };
     let mut l = Lower::new_nested(body, ck, facts, inner, alloc);
+    l.inherit_call_bindings(bindings);
     l.from_trait = from_trait;
     if lin {
         l.lin = Some(crate::lower::linear::Hooks::new_in(alloc));
@@ -357,6 +361,9 @@ pub fn lower_async_fn<A: Allocator + Copy, F: LowerFacts>(
         return Err(Refusal { form: Form::Malformed, range });
     }
     let mut l: blaze_own::Box<Lower<'_, '_, F, A, Production>, A> = Lower::new(body, ck, facts, alloc);
+    let (bindings, specs) = facts.call_arguments();
+    l.set_call_bindings(bindings, specs)?;
+    l.check_nested_plans(true)?;
     l.from_trait = facts.from_trait();
     l.async_root = Some(body.root);
     l.run()?;
@@ -1242,7 +1249,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             }
                             Some(Def::Fn(item)) => {
                                 let Ok(sig) = facts.sig(item) else { return None };
-                                let Ok(param_i) = u32::try_from(arg_i) else { return None };
+                                let Ok(param_i) = u32::try_from(self.call_explicit_slot(pe, arg_i)?) else { return None };
                                 let in_slots = sig.input(param_i)?;
                                 let Ok(in_ty) = self.sig_declared(sig, param_i, e) else { return None };
                                 let binder = self.fn_sig_param_binder(sig, param_i, heads);
@@ -1255,7 +1262,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 Expr::MethodCall { .. } => {
                     if let Some(arg_i) = self.operand_index(operand) {
-                        let Ok(param_i) = u32::try_from(arg_i.checked_add(1)?) else { return None };
+                        let slot = self.call_explicit_slot(pe, arg_i)?.checked_add(1)?;
+                        let Ok(param_i) = u32::try_from(slot) else { return None };
                         let (item, _) = self.callee_of(pe)?;
                         let Ok(sig) = facts.sig(item) else { return None };
                         let in_slots = sig.input(param_i)?;
@@ -1380,7 +1388,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 let Some(item) = self.call_item(pe, callee) else { continue };
                 let Ok(sig) = facts.sig(item) else { continue };
-                let Ok(in_ty) = self.sig_declared(sig, 0, e) else { continue };
+                let Ok(slot) = u32::try_from(self.call_explicit_slot(pe, 0)?) else { return None };
+                let Ok(in_ty) = self.sig_declared(sig, slot, e) else { continue };
                 let Ok(PNode::Param(p)) = self.head_node(in_ty, e) else { continue };
                 let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e) else { continue };
                 let Ok(PNode::Adt(k, _)) = self.head_node(out_ty, e) else { continue };
@@ -1463,8 +1472,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         return None;
                     };
                     let sig = facts.sig(item).ok()?;
-                    let param_i = arg_i.checked_add(usize::from(receiver.is_some()))?;
-                    let input = to_u32(param_i);
+                    let offset = usize::from(receiver.is_some());
+                    let param_i = self.call_explicit_slot(pe, arg_i)?.checked_add(offset)?;
+                    let Ok(input) = u32::try_from(param_i) else { return None };
                     let in_slots = sig.input(input)?;
                     let in_ty = self.sig_declared(sig, input, e).ok()?;
                     let base = self.fn_sig_param_binder(sig, input, heads);
@@ -1476,11 +1486,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // the output. Multiple successful siblings must agree on slots and binder.
                     let (param, rem) = self.match_head_path_to_param(in_ty, &path, heads, e)?;
                     let mut prefix = ScratchVec::new_in(self.alloc);
-                    for (j, other) in receiver.into_iter().chain(es.iter().copied()).enumerate() {
+                    for (source, other) in receiver.into_iter().chain(es.iter().copied()).enumerate() {
+                        let j = match source.checked_sub(offset) {
+                            None => 0, // receiver
+                            Some(i) => self.call_explicit_slot(pe, i)?.checked_add(offset)?,
+                        };
                         if j == param_i {
                             continue;
                         }
-                        let Ok(other_ty) = self.sig_declared(sig, to_u32(j), e) else { continue };
+                        let Ok(other_slot) = u32::try_from(j) else { return None };
+                        let Ok(other_ty) = self.sig_declared(sig, other_slot, e) else { continue };
                         if !self.find_unique_param_path(other_ty, param, heads, &mut prefix, e) {
                             continue;
                         }
@@ -2815,7 +2830,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                     let Some(input) = source else { return Ok(None) };
                     let Some((param, rem)) = self.match_head_path_to_param(out_ty, &path, heads, e) else { return Ok(None) };
-                    let Ok(in_ty) = self.sig_declared(sig, 0, e) else { return Ok(None) };
+                    let slot = if matches!(expr, Expr::MethodCall { .. }) {
+                        0
+                    } else {
+                        let Some(slot) = self.call_explicit_slot(cur, 0) else { return Ok(None) };
+                        let Ok(slot) = u32::try_from(slot) else { return Ok(None) };
+                        slot
+                    };
+                    let Ok(in_ty) = self.sig_declared(sig, slot, e) else { return Ok(None) };
                     let mut prefix = ScratchVec::new_in(self.alloc);
                     if !self.find_unique_param_path(in_ty, param, heads, &mut prefix, e) {
                         return Ok(None);

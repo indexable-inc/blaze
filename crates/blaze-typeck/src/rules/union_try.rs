@@ -1,4 +1,4 @@
-//! First-class structural error-union `?` widening & flow-sensitive `match` narrowing
+//! Structural value unions, error-union `?` widening and flow-sensitive `match` narrowing
 //! (`blaze-typeck::rules::union_try`).
 //!
 //! Connects `blaze_ty::union_ty`'s canonical union algebra to type-checker adjustment and pattern
@@ -33,6 +33,79 @@ use crate::columns::{AdjustKind, UnionPat};
 use crate::ids::ExprId;
 #[cfg(test)]
 use crate::ids::PatId;
+
+impl crate::PortableTys<'_> {
+    /// Lower a union at any type position. ZIR stores singleton literals
+    /// separately, so interleave them before assigning the source tags.
+    /// The two callbacks resolve names and singleton types in the caller's scope.
+    pub fn lower_zir_union(
+        &mut self,
+        view: &blaze_zir::ZirBodyView<'_>,
+        ty: blaze_zir::body::TypeId,
+        mut lower_type: impl FnMut(&mut Self, blaze_zir::body::TypeId) -> Result<crate::PTy, crate::zir::Refused>,
+        mut lower_literal: impl FnMut(&mut Self, blaze_zir::body::UnionLiteral) -> Result<crate::PTy, crate::zir::Refused>,
+    ) -> Result<crate::PTy, crate::zir::Refused> {
+        use blaze_zir::body::{BadRow, TypeId, TypeRef};
+        use crate::zir::Refused;
+        let TypeRef::Union(list) = view.ty(ty)? else {
+            return Err(Refused::Form { what: "expected union", range: view.site(view.type_range(ty)?)? });
+        };
+        let mut types = view.ids(list)?.iter().copied().map(TypeId);
+        let alloc = self.alloc();
+        let mut members = crate::scratch_vec(alloc);
+        let mut push = |member| {
+            with alloc = alloc { members.try_push(member) }.map_err(|r| crate::error::table_alloc(r.why))
+        };
+        let mut position = 0;
+        for literal in view.union_literal_members(ty)? {
+            let literal = literal?;
+            while position < literal.position {
+                let id = types.next().ok_or(BadRow { column: "union members", tag: u16::MAX })?;
+                push(lower_type(self, id)?)?;
+                position += 1;
+            }
+            push(lower_literal(self, literal)?)?;
+            position = literal.position.checked_add(1).ok_or(crate::CheckError::Limit(crate::Limit::Table))?;
+        }
+        for id in types {
+            push(lower_type(self, id)?)?;
+        }
+        let members = self.intern_list(&members)?;
+        Ok(self.intern(crate::PNode::Union(members))?)
+    }
+}
+
+impl crate::PTys<'_> {
+    /// Instantiate a portable union from a signature or inferred output.
+    /// The caller maps each portable member to its arena handle and applies
+    /// its substitution, including substitutions inside aggregate members.
+    /// The result uses the concrete arena's canonical tag order.
+    pub fn instantiate_union<E>(
+        &self,
+        members: crate::List,
+        cx: &mut TyCx<'_>,
+        mut lower: impl FnMut(&mut TyCx<'_>, crate::PTy) -> Result<Ty, E>,
+        mut substitute: impl FnMut(Ty) -> Ty,
+        alloc: Alloc<'_>,
+    ) -> Result<Ty, E>
+    where
+        E: From<crate::CheckError> + From<UnionError>,
+    {
+        let mut raw = crate::scratch_vec(alloc);
+        for &member in self.list(members)? {
+            let ty = lower(cx, member)?;
+            if ty != Ty::NEVER {
+                with alloc = alloc { raw.try_push(substitute(ty)) }.map_err(|r| crate::error::table_alloc(r.why))?;
+            }
+        }
+        let union = UnionTy::from_members(cx, &raw, alloc)?;
+        Ok(match union.members() {
+            [] => Ty::NEVER,
+            [only] => only.ty,
+            [_, _, ..] => union.to_ty(cx),
+        })
+    }
+}
 
 #[cfg(test)]
 /// Failures materializing the arm-by-arm narrowing trace.
@@ -300,6 +373,80 @@ mod tests {
     };
     use crate::infer::item_key;
     use blaze_ty::{List, Mutability, Region, UintTy};
+
+    enum InstanceError {
+        Type(crate::CheckError),
+        Union(UnionError),
+    }
+
+    impl core::fmt::Debug for InstanceError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Type(error) => core::fmt::Debug::fmt(error, f),
+                Self::Union(error) => core::fmt::Debug::fmt(error, f),
+            }
+        }
+    }
+
+    blaze_own::enum_from!(InstanceError { Type(crate::CheckError), Union(UnionError) });
+
+    #[test]
+    fn instantiate_generic_error_member_before_assigning_tags() -> Result<(), InstanceError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let mut types = crate::PortableTys::new_in(alloc);
+        let parameter = types.intern(crate::PNode::Param(0))?;
+        let other = types.intern(crate::PNode::Char)?;
+        let members = types.intern_list(&[parameter, other])?;
+        let e = cx.tys.param(0);
+        let b = Ty::uint(UintTy::U8);
+        let c = Ty::CHAR;
+        let bc = UnionTy::from_members(&mut cx, &[b, c], alloc)?.to_ty(&mut cx);
+        for (argument, expected) in [(b, bc), (bc, bc), (c, c), (Ty::NEVER, c)] {
+            let result = types.view().instantiate_union::<InstanceError>(
+                members,
+                &mut cx,
+                |_, member| Ok(if member == parameter { e } else { c }),
+                |member| if member == e { argument } else { member },
+                alloc,
+            )?;
+            assert_eq!(result, expected);
+        }
+        let all_never = types.view().instantiate_union::<InstanceError>(
+            members,
+            &mut cx,
+            |_, member| Ok(if member == parameter { e } else { Ty::NEVER }),
+            |_| Ty::NEVER,
+            alloc,
+        )?;
+        assert_eq!(all_never, Ty::NEVER);
+        Ok(())
+    }
+
+    #[test]
+    fn value_match_residual_agrees_with_direct_member_removal() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let (a, b, c) = (Ty::BOOL, Ty::CHAR, Ty::uint(UintTy::U8));
+        let abc = UnionTy::from_members(&mut cx, &[a, b, c], alloc)?;
+        let NarrowResult::Union(bc) = abc.narrow_without_member(&mut cx, a, alloc)? else {
+            return Err(UnionError::UnknownMember { key: a });
+        };
+        let mut remaining = super::UnionRemaining::new(3, alloc).map_err(UnionError::AllocationRefused)?;
+        for member in [a, b] {
+            let tag = abc.tag_of_key(member).ok_or(UnionError::UnknownMember { key: member })?;
+            let pat = UnionPat::Variant(u32::from(tag));
+            assert_eq!(super::check_union_match_narrowing(&mut remaining, pat, false), Some(pat));
+            let rest = remaining.snapshot(&abc, alloc);
+            if member == a {
+                assert!(matches!(rest, NarrowResult::Union(ref u) if u.eq_canonical(&bc)));
+            } else {
+                assert!(matches!(rest, NarrowResult::Single(t) if t == c));
+                assert!(matches!(bc.narrow_without_member(&mut cx, b, alloc)?, NarrowResult::Single(t) if t == c));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn chained_try_operator_widens_three_distinct_errors_and_sub_unions() {

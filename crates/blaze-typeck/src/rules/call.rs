@@ -223,6 +223,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// runs before lexical resolution, so validate committed adjustments against the
     /// final capture rows. The source may be a local holding the closure.
     pub(super) fn check_closure_pointer_captures(&mut self) -> Result<(), Stop> {
+        // Unified callables are checked alongside their written effect row once
+        // the argument plans and all captures have settled.
+        if self.body.package_edition().unifies_callable_effects() {
+            return Ok(());
+        }
+        self.check_committed_captures(&[])
+    }
+
+    pub(super) fn check_committed_captures(
+        &mut self, targets: &[(ExprId, crate::effect_row::Callable)],
+    ) -> Result<(), Stop> {
         if self.captures.is_empty() {
             return Ok(());
         }
@@ -235,8 +246,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if self.is_err(source) {
                 continue;
             }
-            // A committed closure adjustment must still identify a capture-free owner.
-            if owner.map_or(true, |id| self.captures.binary_search_by_key(&id, |row| row.0).is_ok()) {
+            let permitted = crate::effect_row::contract(targets, expr)
+                .map_or(blaze_ty::CallableCapture::None, |(capture, _)| capture);
+            if !owner.is_some_and(|id| self.captures_fit(id, permitted)) {
                 self.diag(DiagCode::Mismatch, At::Expr(expr), About::types(target, source));
             }
         }
@@ -553,6 +565,58 @@ mod tests {
     use crate::portable::PNode;
     use crate::{BodyView, Def, DiagCode, Edition, InferCtx, LangItem, Needs, Outcome, check};
     use edition::PackageEdition;
+
+    #[test]
+    fn direct_defaults_require_every_unfilled_slot_to_have_a_default() -> Result<(), crate::CheckError> {
+        use blaze_own::DropWith;
+        use crate::body::IntSuffix;
+        use crate::ids::{IntTy, Name};
+        use crate::{CallArgSpec, CheckError, Malformed, check_with_named_args};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let i32_ty = world.ty(PNode::Int(IntTy::I32));
+        let boolean = world.ty(PNode::Bool);
+        let unit = world.unit();
+        let f = world.func("f", 0, &[i32_ty, i32_ty], unit, [].into());
+        world.set_param_name_texts(f, &[Some("a"), Some("b")]);
+        world.set_param_defaults(f, &[false, true]);
+        let g = world.func("g", 0, &[boolean, i32_ty], unit, [].into());
+        world.set_param_name_texts(g, &[Some("flag"), Some("value")]);
+        world.set_param_defaults(g, &[true, false]);
+        let owner = world.func("caller", 0, &[], unit, [].into());
+        world.finish();
+        for (function, blaze, supplied, label, missing) in [
+            ("f", true, true, None, false),
+            ("f", true, false, None, true),
+            ("f", false, true, None, true),
+            ("f", true, true, Some("b"), true),
+            ("g", true, true, Some("value"), false),
+        ] {
+            let mut body = Bb::new();
+            body.blaze_edition(blaze.then_some(edition::BlazeEdition::Blaze2026_11));
+            let callee = body.path(&[function]);
+            let argument = supplied.then(|| body.int_valued(Some(IntSuffix::Int(IntTy::I32)), 1));
+            let call = body.call(callee, argument.as_slice());
+            let spec = argument.zip(label).map(|(expr, name)| CallArgSpec {
+                expr, label: Some(Name::of(name)), span_start: None,
+            });
+            let mut cx = InferCtx::analysis_in(alloc);
+            let (outcome, report) = check_with_named_args(
+                &body.view(owner, call), &world, &mut cx, &Needs::new_in(alloc), spec.as_slice(), alloc,
+            )?;
+            report.drop_with(alloc);
+            let Outcome::Done(result) = outcome else {
+                return Err(CheckError::Malformed(Malformed::HoleInAnswer));
+            };
+            assert_eq!(result.diags.iter().any(|d| d.code == DiagCode::ArgCount), missing,
+                "{function} {blaze} {label:?} {:?}", result.diags);
+            if !missing {
+                assert!(result.diags.is_empty(), "{:?}", result.diags);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn labels_require_declared_parameters() -> Result<(), crate::CheckError> {

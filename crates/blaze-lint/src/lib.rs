@@ -641,7 +641,8 @@ pub enum Rule {
     ForbidUnsafeByDefault = 133,
     /// Declarative or procedural macro definition in a Blaze edition that denies macros.
     NoMacrosInBlazeEdition = 134,
-    /// Discarded pattern or unused binding in a production error conversion.
+    /// Discarded pattern or unused binding in a production error conversion,
+    /// except for wildcard conversions to a unit `AllocFailure` path.
     LossyMapErr = 135,
     /// A wildcard binding discards a fallible operation in production.
     IgnoredFallibleResult = 136,
@@ -659,7 +660,7 @@ pub enum Rule {
     AmbiguousPositionalArgs = 142,
     /// Potentially overflowing arithmetic on size and offset values in production.
     UncheckedIntArith = 143,
-    /// A manual guard or allocator-carrying container wrapper.
+    /// Legacy container wrappers. Track 1B still needs explicit `LinearGuard` cleanup.
     LegacyContainerWrapper = 144,
     /// Rust async syntax in a Blaze edition.
     AsyncAwaitInEdition = 145,

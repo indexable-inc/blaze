@@ -14,7 +14,12 @@
 use core::fmt;
 use core::net::Ipv4Addr;
 
+use blaze_air::checked_arith::TargetPtrBits;
 use blaze_own::{Alloc, DropWith, LinearGuard, TextHead, cap::Vec};
+use blaze_ty::{PtrBytes, TargetLayout, pat_ty::{IdxIntTy, IntInterval}};
+use crate::machine::Machine;
+use crate::ty::{Ty, TyView, TypeCtx};
+use crate::world::World;
 use blaze_zir::{
     FnMode, ItemIdx, ItemKind, SyntaxKind, ZirProofKind, ZirView, extract_impl_proofs, extract_trait_laws,
 };
@@ -46,7 +51,7 @@ impl BuiltinDomainKind {
             "IntIntervalDomain" | "IntInterval" => Some(Self::IntInterval),
             "SemverDomain" | "Semver" => Some(Self::Semver),
             "Ipv4CidrDomain" | "Ipv4Cidr" => Some(Self::Ipv4Cidr),
-            _ => None,
+            _name => None,
         }
     }
 }
@@ -141,6 +146,31 @@ pub enum DomainSubtypeVerdict {
     NotSubtype { witness: DomainWitness },
 }
 
+/// Counterexamples for integer aliases preserve the full range of both i128 and u128.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WideDomainWitness {
+    Signed(i128),
+    Unsigned(u128),
+    Base(DomainWitness),
+}
+
+impl fmt::Display for WideDomainWitness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Signed(v) => write!(f, "{v}"),
+            Self::Unsigned(v) => write!(f, "{v}"),
+            Self::Base(witness) => write!(f, "{witness}"),
+        }
+    }
+}
+
+/// Alias subtyping is separate from the exhaustive built-in domain API.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WideDomainSubtypeVerdict {
+    Subtype,
+    NotSubtype { witness: WideDomainWitness },
+}
+
 /// Planted-bug seam for `blaze-typeck` pattern-domain oracle controls (Rule 53).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TypeckDomainPlant {
@@ -209,6 +239,380 @@ pub struct TraitLawCheckReport {
 /// Compiler entry point for `PatternDomain<T>` refinement subtyping, exhaustive `match` checking,
 /// and ZIR trait-law proof discharge checking.
 pub struct PatternDomainCheck;
+
+pub(crate) fn target_layouts(bits: Option<TargetPtrBits>) -> &'static [TargetLayout] {
+    const SMALL: TargetLayout = TargetLayout::new(PtrBytes::B4);
+    const LARGE: TargetLayout = TargetLayout::new(PtrBytes::B8);
+    match bits {
+        Some(TargetPtrBits::Bits32) => &[SMALL],
+        Some(TargetPtrBits::Bits64) => &[LARGE],
+        None => &[SMALL, LARGE],
+    }
+}
+
+fn fits(layout: TargetLayout, domain: IntInterval, dst: IdxIntTy) -> bool {
+    match dst {
+        IdxIntTy::Int(i) => layout.domain_fits_int(domain.lo, domain.hi, i),
+        IdxIntTy::Uint(u) => layout.domain_fits_uint(domain.lo, domain.hi, u),
+    }
+}
+
+fn can_widen_int_domain(
+    layout: TargetLayout, src: IdxIntTy, domain: Option<IntInterval>, dst: IdxIntTy,
+) -> bool {
+    if let Some(interval) = domain {
+        return fits(layout, interval, src) && fits(layout, interval, dst);
+    }
+    match src {
+        IdxIntTy::Int(i) => {
+            let (lo, hi) = layout.int_ty_bounds(i);
+            fits(layout, IntInterval { lo, hi }, dst)
+        }
+        IdxIntTy::Uint(u) => {
+            let max = layout.uint_ty_max(u);
+            match dst {
+                IdxIntTy::Int(i) => i128::try_from(max).is_ok_and(|hi| layout.domain_fits_int(0, hi, i)),
+                IdxIntTy::Uint(v) => layout.domain_fits_uint_u128(0, max, v),
+            }
+        }
+    }
+}
+
+/// The ordered union of all integer domains. Negative values precede every
+/// unsigned value, and even u128::MAX has an exact representation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Endpoint {
+    Negative(i128),
+    Nonnegative(u128),
+}
+
+impl Default for Endpoint {
+    fn default() -> Self { Self::Nonnegative(0) }
+}
+
+impl Endpoint {
+    fn signed(n: i128) -> Self {
+        if n < 0 { Self::Negative(n) } else { Self::Nonnegative(n.unsigned_abs()) }
+    }
+
+    fn negated(magnitude: u128) -> Option<Self> {
+        if magnitude == i128::MIN.unsigned_abs() {
+            return Some(Self::Negative(i128::MIN));
+        }
+        Some(Self::signed(i128::try_from(magnitude).ok()?.checked_neg()?))
+    }
+
+    fn bits(self) -> u128 {
+        match self {
+            Self::Negative(n) => u128::from_ne_bytes(n.to_ne_bytes()),
+            Self::Nonnegative(n) => n,
+        }
+    }
+
+    fn witness(self) -> WideDomainWitness {
+        let base = |v| WideDomainWitness::Base(DomainWitness::Int(v));
+        match self {
+            Self::Negative(n) => i64::try_from(n).map_or(WideDomainWitness::Signed(n), base),
+            Self::Nonnegative(n) => i64::try_from(n).map_or(WideDomainWitness::Unsigned(n), base),
+        }
+    }
+
+    fn bounds(layout: TargetLayout, kind: IdxIntTy) -> Interval<Self> {
+        match kind {
+            IdxIntTy::Int(i) => {
+                let (lo, hi) = layout.int_ty_bounds(i);
+                Interval { lo: Self::signed(lo), hi: Self::signed(hi) }
+            }
+            IdxIntTy::Uint(u) => Interval {
+                lo: Self::Nonnegative(0), hi: Self::Nonnegative(layout.uint_ty_max(u)),
+            },
+        }
+    }
+
+    fn decode(layout: TargetLayout, kind: IdxIntTy, bits: u128) -> Option<Self> {
+        match kind {
+            IdxIntTy::Int(i) => {
+                let shift = u128::BITS - layout.int_ty_bits(i);
+                let raw = i128::from_ne_bytes(bits.to_ne_bytes());
+                let value = (raw << shift) >> shift;
+                // Accept canonical target bits or a sign-extended portable endpoint.
+                (bits <= u128::MAX >> shift || raw == value).then_some(Self::signed(value))
+            }
+            IdxIntTy::Uint(u) => (bits <= layout.uint_ty_max(u)).then_some(Self::Nonnegative(bits)),
+        }
+    }
+}
+
+impl Interval<Endpoint> {
+    fn contains(self, n: Endpoint) -> bool { self.lo <= n && n <= self.hi }
+
+    /// Canonical bit runs can cross the signed or unsigned numeric boundary.
+    /// Split at that boundary before comparing runs from different bases.
+    fn covered_by(self, bounds: Self, mut covers: impl FnMut(Self) -> bool) -> bool {
+        if self.lo <= self.hi {
+            covers(self)
+        } else {
+            covers(Self { lo: self.lo, hi: bounds.hi }) && covers(Self { lo: bounds.lo, hi: self.hi })
+        }
+    }
+}
+
+impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
+    fn refinement_run(
+        &self, layout: TargetLayout, kind: IdxIntTy, list: crate::TyList, i: u32,
+    ) -> Option<Interval<Endpoint>> {
+        let end = |index| {
+            let TyView::ConstValue { bits, .. } = self.ty.view(self.ty.list_get(list, index)) else { return None };
+            Endpoint::decode(layout, kind, bits)
+        };
+        Some(Interval { lo: end(i)?, hi: end(i.checked_add(1)?)? })
+    }
+
+    fn valid_run_count(&self, list: crate::TyList) -> bool {
+        let n = self.ty.list_len(list);
+        n > 0 && n % 2 == 0 && usize::try_from(n / 2).is_ok_and(|v| v <= crate::MAX_PATTERN_RANGES)
+    }
+
+    /// Keep the termination measure unsigned. Only refinement membership
+    /// interprets unary minus, including the asymmetric signed minimum.
+    fn refinement_literal(&self, expr: crate::ExprId) -> Result<Option<Endpoint>, crate::Stop> {
+        let expr = self.unparen(expr)?;
+        if let crate::Expr::Unary { op: crate::UnOp::Neg, operand } = self.body.expr(expr)? {
+            return Ok(self.measure_literal(operand)?.and_then(Endpoint::negated));
+        }
+        Ok(self.measure_literal(expr)?.map(Endpoint::Nonnegative))
+    }
+
+    pub(super) fn refinement_accepts(
+        &mut self, a: Ty, base: Ty, ranges: crate::TyList, cause: crate::Cause,
+    ) -> Result<bool, crate::Stop> {
+        let Some(kind) = self.idx_int_ty_of(base) else { return Ok(false) };
+        if !self.valid_run_count(ranges) { return Ok(false) }
+        let source = if let TyView::Pat(_, list) = self.view(a) {
+            let Some(src) = self.idx_int_ty_of(a) else { return Ok(false) };
+            Some((src, list))
+        } else { None };
+        let layouts = target_layouts(self.target_ptr_bits);
+        let covered = |layout, part: Interval<Endpoint>| {
+            let dst = Endpoint::bounds(layout, kind);
+            if !dst.contains(part.lo) || !dst.contains(part.hi) { return false }
+            let mut found = false;
+            for i in (0..self.ty.list_len(ranges)).step_by(2) {
+                let Some(run) = self.refinement_run(layout, kind, ranges, i) else { return false };
+                found |= if run.lo <= run.hi {
+                    run.lo <= part.lo && part.hi <= run.hi
+                } else {
+                    // The full signed bit run 0..=MAX decodes to 0..=-1.
+                    run.lo <= part.lo || part.hi <= run.hi
+                        || (run.lo == Endpoint::Nonnegative(0) && run.hi == Endpoint::Negative(-1))
+                };
+            }
+            found
+        };
+        if let Some((src, list)) = source {
+            return Ok(self.valid_run_count(list) && layouts.iter().all(|&layout| {
+                let bounds = Endpoint::bounds(layout, src);
+                (0..self.ty.list_len(list)).step_by(2).all(|i| {
+                    self.refinement_run(layout, src, list, i)
+                        .is_some_and(|run| run.covered_by(bounds, |part| covered(layout, part)))
+                })
+            }));
+        }
+        let crate::Cause::Expr(e) = cause else { return Ok(false) };
+        let Some(n) = self.refinement_literal(e)? else { return Ok(false) };
+        let accepted = layouts.iter().all(|&layout| covered(layout, Interval { lo: n, hi: n }));
+        Ok(accepted && self.unify(a, base)?)
+    }
+
+    pub(super) fn integer_widens(&mut self, a: Ty, b: Ty) -> bool {
+        let edition = self.body.package_edition();
+        if !edition.allows_pattern_widening() || !matches!(self.view(b), TyView::Int(_) | TyView::Uint(_)) {
+            return false;
+        }
+        let Some(src) = self.idx_int_ty_of(a) else { return false };
+        let Some(dst) = self.idx_int_ty_of(b) else { return false };
+        let TyView::Pat(_, list) = self.view(a) else {
+            return PatternDomainCheck::check_int_widening(src, None, dst, self.target_ptr_bits, edition);
+        };
+        self.valid_run_count(list) && target_layouts(self.target_ptr_bits).iter().all(|&layout| {
+            let bounds = Endpoint::bounds(layout, src);
+            let dest = Endpoint::bounds(layout, dst);
+            (0..self.ty.list_len(list)).step_by(2).all(|i| {
+                self.refinement_run(layout, src, list, i).is_some_and(|run| {
+                    run.covered_by(bounds, |part| dest.contains(part.lo) && dest.contains(part.hi))
+                })
+            })
+        })
+    }
+}
+
+/// A lowered integer `where` predicate intersected with its declared base.
+pub struct RefinementAlias {
+    base: IdxIntTy,
+    predicate: Parsed<Endpoint>,
+    target: Option<TargetPtrBits>,
+}
+
+impl RefinementAlias {
+    /// Emit the canonical pattern representation consumed by body checking.
+    pub fn lower(&self, types: &mut crate::PortableTys<'_>) -> Result<crate::PTy, crate::CheckError> {
+        use crate::{IntTy, PNode, UintTy};
+        let node = match self.base {
+            IdxIntTy::Int(i) => PNode::Int(match i {
+                blaze_ty::IntTy::I8 => IntTy::I8,
+                blaze_ty::IntTy::I16 => IntTy::I16,
+                blaze_ty::IntTy::I32 => IntTy::I32,
+                blaze_ty::IntTy::I64 => IntTy::I64,
+                blaze_ty::IntTy::I128 => IntTy::I128,
+                blaze_ty::IntTy::Isize => IntTy::Isize,
+            }),
+            IdxIntTy::Uint(u) => PNode::Uint(match u {
+                blaze_ty::UintTy::U8 => UintTy::U8,
+                blaze_ty::UintTy::U16 => UintTy::U16,
+                blaze_ty::UintTy::U32 => UintTy::U32,
+                blaze_ty::UintTy::U64 => UintTy::U64,
+                blaze_ty::UintTy::U128 => UintTy::U128,
+                blaze_ty::UintTy::Usize => UintTy::Usize,
+            }),
+        };
+        let base = types.intern(node)?;
+        let limit = crate::CheckError::Limit(crate::Limit::PatternRanges);
+        // A portable isize has no single truncation width. Keep the full
+        // two's-complement sign extension so both decoders see the same value.
+        let width = match (self.target, self.base) {
+            (None, IdxIntTy::Int(blaze_ty::IntTy::Isize)) => i128::BITS,
+            (_, IdxIntTy::Int(i)) => target_layouts(self.target).first().ok_or(limit)?.int_ty_bits(i),
+            (_, IdxIntTy::Uint(u)) => target_layouts(self.target).last().ok_or(limit)?.uint_ty_bits(u),
+        };
+        let mut pairs = [(0, 0); MAX_BRANCHES];
+        let pairs = pairs.get_mut(..self.predicate.len).ok_or(limit)?;
+        for (pair, range) in pairs.iter_mut().zip(self.predicate.data.iter()) {
+            *pair = (range.lo.bits(), range.hi.bits());
+        }
+        types.pattern(base, base, width, pairs)
+    }
+
+    pub fn contains(&self, value: i128) -> bool {
+        self.predicate.intervals().is_ok_and(|rs| rs.iter().any(|r| r.contains(Endpoint::signed(value))))
+    }
+
+    /// A conjunction of two unary constraints represents exactly one interval.
+    /// Refuse disjunctions instead of proving membership in their convex hull.
+    #[cfg(feature = "contracts")]
+    pub fn verify_membership(
+        &self, var: blaze_formal::octagon::VarId, expr: crate::ExprId, var_count: u16,
+        facts: &[blaze_formal::octagon::OctConstraint], alloc: Alloc<'_>,
+    ) -> Result<blaze_formal::ProofDigest, super::contracts::ContractViolation> {
+        use blaze_formal::octagon::OctConstraint;
+        let Ok([range]) = self.predicate.intervals() else {
+            return Err(super::contracts::ContractViolation::UnsupportedClause { expr });
+        };
+        use WideDomainWitness::Base;
+        let (Base(DomainWitness::Int(lo)), Base(DomainWitness::Int(hi))) =
+            (range.lo.witness(), range.hi.witness())
+        else {
+            return Err(super::contracts::ContractViolation::UnsupportedClause { expr });
+        };
+        super::contracts::verify_call_precondition(var_count, facts, &[
+            (expr, OctConstraint::Lower { var, bound: lo }),
+            (expr, OctConstraint::Upper { var, bound: hi }),
+        ], alloc)
+    }
+}
+
+impl PatternDomainCheck {
+    /// A portable alias must describe the same IntInterval values on both targets.
+    pub fn check_refinement_alias_predicate(
+        base: IdxIntTy, predicate: RefinedDomainTy<'_>, target: Option<TargetPtrBits>,
+        edition: edition::PackageEdition,
+    ) -> Result<RefinementAlias, DomainCheckError> {
+        if !edition.allows_pattern_widening() {
+            return Err(DomainCheckError::RequiresBlazeEdition);
+        }
+        if predicate.domain != BuiltinDomainKind::IntInterval {
+            return Err(DomainCheckError::DomainMismatch {
+                expected: BuiltinDomainKind::IntInterval, found: predicate.domain,
+            });
+        }
+        let parsed = parse_integer_ranges(
+            predicate.pattern, Endpoint::Negative(i128::MIN), Endpoint::Nonnegative(u128::MAX),
+            |s| {
+                let t = s.trim();
+                if t.starts_with('-') {
+                    t.parse::<i128>().map(Endpoint::signed)
+                } else {
+                    t.parse::<u128>().map(Endpoint::Nonnegative)
+                }.map_err(|error| number_error(t, error))
+            },
+            |end| match end {
+                Endpoint::Negative(n) => n.checked_sub(1).map(Endpoint::Negative),
+                Endpoint::Nonnegative(0) => Some(Endpoint::Negative(-1)),
+                Endpoint::Nonnegative(n) => n.checked_sub(1).map(Endpoint::Nonnegative),
+            },
+        )?;
+        let mut ranges = Parsed::new();
+        let (&first, rest) = target_layouts(target).split_first().ok_or(DomainSyntaxError::InvalidRange)?;
+        for &range in parsed.intervals()? {
+            let clip = |layout| {
+                let Interval { lo, hi } = Endpoint::bounds(layout, base);
+                let interval = Interval { lo: lo.max(range.lo), hi: hi.min(range.hi) };
+                (interval.lo <= interval.hi).then_some(interval)
+            };
+            let clipped = clip(first);
+            if rest.iter().any(|&layout| clip(layout) != clipped) {
+                return Err(DomainSyntaxError::InvalidRange.into());
+            }
+            if let Some(interval) = clipped {
+                ranges.push(interval)?;
+            }
+        }
+        if ranges.len == 0 {
+            return Err(DomainSyntaxError::InvalidRange.into());
+        }
+        Ok(RefinementAlias { base, predicate: ranges, target })
+    }
+
+    /// No destination predicate means a plain integer base.
+    pub fn check_refinement_subtyping(
+        sub: &RefinementAlias, base: IdxIntTy, sup: Option<&RefinementAlias>,
+    ) -> Result<WideDomainSubtypeVerdict, DomainCheckError> {
+        let ranges = sub.predicate.intervals()?;
+        for r in ranges {
+            for &layout in target_layouts(sub.target) {
+                let bounds = Endpoint::bounds(layout, base);
+                for value in [r.lo, r.hi] {
+                    if !bounds.contains(value) {
+                        return Ok(WideDomainSubtypeVerdict::NotSubtype { witness: value.witness() });
+                    }
+                }
+            }
+        }
+        if let Some(alias) = sup {
+            if alias.base != base || alias.target != sub.target {
+                return Err(DomainSyntaxError::InvalidRange.into());
+            }
+            let covered = alias.predicate.intervals()?;
+            for &range in ranges {
+                if let Some(n) = gap_by(range, covered, |x| match x {
+                    Endpoint::Negative(n) => Endpoint::signed(n + 1),
+                    Endpoint::Nonnegative(n) => Endpoint::Nonnegative(n + 1),
+                }) {
+                    return Ok(WideDomainSubtypeVerdict::NotSubtype { witness: n.witness() });
+                }
+            }
+        }
+        Ok(WideDomainSubtypeVerdict::Subtype)
+    }
+
+    /// With no refinement, prove inclusion of the entire source domain.
+    pub fn check_int_widening(
+        src: IdxIntTy, domain: Option<IntInterval>, dst: IdxIntTy,
+        target: Option<TargetPtrBits>, edition: edition::PackageEdition,
+    ) -> bool {
+        edition.allows_pattern_widening() && target_layouts(target).iter()
+            .all(|&layout| can_widen_int_domain(layout, src, domain, dst))
+    }
+}
 
 impl DropWith<Alloc<'_>> for TraitLawCheckReport {
     fn drop_with(self, alloc: Alloc<'_>) {
@@ -522,6 +926,10 @@ fn gap<T>(iv: Interval<T>, covered: &[Interval<T>]) -> Option<T>
 where
     T: Copy + Ord + From<u8> + core::ops::Add<Output = T>,
 {
+    gap_by(iv, covered, |n| n + T::from(1u8))
+}
+
+fn gap_by<T: Copy + Ord>(iv: Interval<T>, covered: &[Interval<T>], next: impl Fn(T) -> T) -> Option<T> {
     let mut cur = iv.lo;
     for c in covered {
         if c.lo > cur {
@@ -532,7 +940,7 @@ where
         }
         if c.hi >= cur {
             // Strictly below iv.hi, including at the maximum representable endpoint.
-            cur = c.hi + T::from(1u8);
+            cur = next(c.hi);
         }
     }
     Some(cur)
@@ -601,17 +1009,26 @@ fn parse_i64(s: &str) -> Result<i64, DomainSyntaxError> {
     if t.is_empty() {
         return Err(DomainSyntaxError::InvalidNumber);
     }
-    t.parse::<i64>().map_err(|error| {
-        use core::num::IntErrorKind;
-        if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
-            DomainSyntaxError::NumberOutOfRange { negative: t.starts_with('-') }
-        } else {
-            DomainSyntaxError::InvalidNumber
-        }
-    })
+    t.parse::<i64>().map_err(|error| number_error(t, error))
+}
+
+fn number_error(t: &str, error: core::num::ParseIntError) -> DomainSyntaxError {
+    use core::num::IntErrorKind;
+    if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
+        DomainSyntaxError::NumberOutOfRange { negative: t.starts_with('-') }
+    } else {
+        DomainSyntaxError::InvalidNumber
+    }
 }
 
 fn parse_int_pat(src: &str) -> Result<Parsed<i64>, DomainSyntaxError> {
+    parse_integer_ranges(src, i64::MIN, i64::MAX, parse_i64, |end| end.checked_sub(1))
+}
+
+fn parse_integer_ranges<T: Copy + Ord + Default>(
+    src: &str, min: T, max: T, parse: impl Fn(&str) -> Result<T, DomainSyntaxError>,
+    predecessor: impl Fn(T) -> Option<T>,
+) -> Result<Parsed<T>, DomainSyntaxError> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(DomainSyntaxError::Empty);
@@ -623,31 +1040,31 @@ fn parse_int_pat(src: &str) -> Result<Parsed<i64>, DomainSyntaxError> {
             return Err(DomainSyntaxError::Empty);
         }
         let iv_opt = if s == "*" || s == ".." {
-            Some(Interval { lo: i64::MIN, hi: i64::MAX })
+            Some(Interval { lo: min, hi: max })
         } else if let Some((lhs, rhs)) = s.split_once("..=") {
-            let lo = if lhs.trim().is_empty() { i64::MIN } else { parse_i64(lhs)? };
-            let hi = parse_i64(rhs)?;
+            let lo = if lhs.trim().is_empty() { min } else { parse(lhs)? };
+            let hi = parse(rhs)?;
             if lo > hi {
                 return Err(DomainSyntaxError::InvalidRange);
             }
             Some(Interval { lo, hi })
         } else if let Some((lhs, rhs)) = s.split_once("..") {
-            let lo = if lhs.trim().is_empty() { i64::MIN } else { parse_i64(lhs)? };
+            let lo = if lhs.trim().is_empty() { min } else { parse(lhs)? };
             if rhs.trim().is_empty() {
-                Some(Interval { lo, hi: i64::MAX })
+                Some(Interval { lo, hi: max })
             } else {
-                let end = parse_i64(rhs)?;
+                let end = parse(rhs)?;
                 if lo > end {
                     return Err(DomainSyntaxError::InvalidRange);
                 }
                 if lo == end {
                     None
                 } else {
-                    Some(Interval { lo, hi: end - 1 })
+                    Some(Interval { lo, hi: predecessor(end).ok_or(DomainSyntaxError::InvalidRange)? })
                 }
             }
         } else {
-            let v = parse_i64(s)?;
+            let v = parse(s)?;
             Some(Interval { lo: v, hi: v })
         };
         if let Some(iv) = iv_opt {
@@ -855,7 +1272,7 @@ mod tests {
         BuiltinDomainKind, DomainCheckError, DomainSubtypeVerdict, DomainSyntaxError,
         DomainWitness, Extensions, Ipv4Addr, ItemIdx, ItemKind, LawDischargeKind,
         PatternDomainCheck, RefinedDomainTy, TypeckDomainPlant, TypeckPatternDomain,
-        parse_cidr_one, parse_i64, parse_u32_part,
+        WideDomainSubtypeVerdict, WideDomainWitness, parse_cidr_one, parse_i64, parse_u32_part,
     };
     use crate::tests::success;
     use blaze_zir::{Edition, lower_file};
@@ -863,6 +1280,138 @@ mod tests {
 
     fn blaze_ext() -> Extensions {
         BlazeEdition::Blaze2026_11.default_extensions()
+    }
+
+    #[test]
+    fn widening_checks_both_bounds_and_each_target() {
+        use super::{IdxIntTy as I, IntInterval, TargetPtrBits};
+        let ed = success(edition::PackageEdition::of_manifest("blaze-2026.11"));
+        let rust = success(edition::PackageEdition::of_manifest("2024"));
+        for bits in [Some(TargetPtrBits::Bits32), Some(TargetPtrBits::Bits64), None] {
+            let widen = |src, domain, dst| PatternDomainCheck::check_int_widening(src, domain, dst, bits, ed);
+            assert!(widen(I::U32, None, I::USIZE));
+            assert_eq!(widen(I::U64, None, I::USIZE), bits == Some(TargetPtrBits::Bits64));
+            assert_eq!(widen(I::USIZE, None, I::U32), bits == Some(TargetPtrBits::Bits32));
+            assert!(widen(I::USIZE, Some(IntInterval { lo: 0, hi: i128::from(u32::MAX) }), I::U32));
+            assert!(widen(I::I32, Some(IntInterval { lo: 0, hi: 255 }), I::U8));
+            for (lo, hi) in [(-1, 255), (0, 256), (256, 255)] {
+                assert!(!widen(I::I32, Some(IntInterval { lo, hi }), I::U8));
+            }
+            assert!(!widen(I::U128, None, I::I128));
+            assert!(!PatternDomainCheck::check_int_widening(I::U32, None, I::USIZE, bits, rust));
+        }
+    }
+
+    #[test]
+    fn machine_compares_refinements_and_signed_literals_on_both_layouts() -> Result<(), crate::Stop> {
+        use super::{IdxIntTy as I, TargetPtrBits};
+        use crate::fixture::{Bb, Fx};
+        use crate::machine::{Lower, Plant};
+        use crate::{Cause, Expr, IntTy, ItemKey, Reads, TyView, UnOp};
+
+        let ed = success(edition::PackageEdition::of_manifest("blaze-2026.11"));
+        let alloc = blaze_own::testing::heap().alloc();
+        let fx = Fx::new();
+        let mut body = Bb::new();
+        body.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let mut negative = |value| {
+            let operand = body.int_valued(None, value);
+            body.e(Expr::Unary { op: UnOp::Neg, operand })
+        };
+        let minus_one = negative(1);
+        let minus_three = negative(3);
+        let min_byte = negative(128);
+        let min_int = negative(i128::MIN.unsigned_abs());
+        let mut cx = crate::InferCtx::new_in(alloc);
+        let mut machine = crate::machine_boxed(
+            body.view(ItemKey(42), minus_one), Reads::new_in(&fx, alloc), &mut cx, Plant::None, alloc,
+        )?;
+        let mut types = crate::PortableTys::new_in(alloc);
+        let mut lower = |kind, pattern| -> Result<crate::Ty, crate::Stop> {
+            let alias = success(PatternDomainCheck::check_refinement_alias_predicate(
+                kind, RefinedDomainTy::new(BuiltinDomainKind::IntInterval, pattern), None, ed,
+            ));
+            let ty = alias.lower(&mut types)?;
+            machine.lower(types.view(), ty, Lower::Body, Cause::Body)
+        };
+        let narrow = lower(I::U8, "1..=2")?;
+        let wide = lower(I::U16, "1..=3")?;
+        let signed = lower(I::I8, "-2..=0")?;
+        let portable = lower(I::ISIZE, "-2..=-1")?;
+        let all_signed = lower(I::I16, "*")?;
+        let byte_min = lower(I::I8, "-128")?;
+        let int_min = lower(I::I128, "-170141183460469231731687303715884105728")?;
+        let byte = machine.mk(TyView::Int(IntTy::I8))?;
+        let int = machine.mk(TyView::Int(IntTy::I128))?;
+        for bits in [None, Some(TargetPtrBits::Bits32), Some(TargetPtrBits::Bits64)] {
+            machine.target_ptr_bits = bits;
+            assert!(machine.coerce(None, narrow, wide, false)?);
+            assert!(machine.coerce(None, signed, all_signed, false)?);
+            assert!(!machine.coerce(None, wide, narrow, false)?);
+            assert!(machine.coerce(Some(minus_one), byte, signed, false)?);
+            assert!(!machine.coerce(Some(minus_three), byte, signed, false)?);
+            assert!(machine.coerce(Some(min_byte), byte, byte_min, false)?);
+            assert!(machine.coerce(Some(min_int), int, int_min, false)?);
+            assert!(machine.coerce(None, portable, signed, false)?);
+            assert!(machine.integer_widens(portable, byte));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_alias_open_bounds_preserve_the_unsigned_maximum() -> Result<(), DomainCheckError> {
+        use super::IdxIntTy as I;
+        let ed = success(edition::PackageEdition::of_manifest("blaze-2026.11"));
+        let alias = |kind, pattern| PatternDomainCheck::check_refinement_alias_predicate(
+            kind, RefinedDomainTy::new(BuiltinDomainKind::IntInterval, pattern), None, ed,
+        );
+        let signed = alias(I::I128, "*")?;
+        assert!(signed.contains(i128::MIN) && signed.contains(i128::MAX));
+        let top = alias(I::U128, "340282366920938463463374607431768211455..")?;
+        let below = alias(I::U128, "..340282366920938463463374607431768211455")?;
+        assert_eq!(PatternDomainCheck::check_refinement_subtyping(&top, I::U128, Some(&below))?,
+            WideDomainSubtypeVerdict::NotSubtype { witness: WideDomainWitness::Unsigned(u128::MAX) });
+        assert_eq!(PatternDomainCheck::check_refinement_subtyping(&signed, I::I64, None)?,
+            WideDomainSubtypeVerdict::NotSubtype { witness: WideDomainWitness::Signed(i128::MIN) });
+        // The second branch is empty on both layouts, despite different clipped maxima.
+        assert!(alias(I::USIZE, "1 | 18446744073709551616..")?.contains(1));
+        assert!(alias(I::USIZE, "1 | 4294967296..").is_err());
+        assert!(alias(I::U64, "9223372036854775808..")?.contains(i128::from(u64::MAX)));
+        Ok(())
+    }
+
+    #[test]
+    fn port_alias_checks_satisfiability_membership_and_inclusion() -> Result<(), DomainCheckError> {
+        use super::IdxIntTy as I;
+        let ed = success(edition::PackageEdition::of_manifest("blaze-2026.11"));
+        let alias = |pattern| PatternDomainCheck::check_refinement_alias_predicate(
+            I::U16, RefinedDomainTy::new(BuiltinDomainKind::IntInterval, pattern), None, ed,
+        );
+        let port = alias("1..")?;
+        let service = alias("80 | 443")?;
+        assert!(port.contains(1) && port.contains(65535));
+        assert!(!port.contains(0) && !port.contains(65536));
+        assert!(!service.contains(81));
+        assert!(alias("0..0").is_err());
+        assert!(alias("65536..").is_err());
+        assert_eq!(PatternDomainCheck::check_refinement_subtyping(&port, I::U16, None)?,
+            WideDomainSubtypeVerdict::Subtype);
+        assert_eq!(PatternDomainCheck::check_refinement_subtyping(&service, I::U16, Some(&port))?,
+            WideDomainSubtypeVerdict::Subtype);
+        assert_eq!(PatternDomainCheck::check_refinement_subtyping(&port, I::U16, Some(&service))?,
+            WideDomainSubtypeVerdict::NotSubtype {
+                witness: WideDomainWitness::Base(DomainWitness::Int(1)),
+            });
+        #[cfg(feature = "contracts")]
+        {
+            use blaze_formal::octagon::{OctConstraint, VarId};
+            let alloc = blaze_own::testing::heap().alloc();
+            let check = |value| port.verify_membership(VarId(0), crate::ExprId(0), 1,
+                &[OctConstraint::EqConst { var: VarId(0), value }], alloc);
+            assert!(check(80).is_ok());
+            assert!(check(0).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1037,7 +1586,7 @@ mod tests {
                     "4xx" => Ok(ClassMask(1 << 3)),
                     "5xx" => Ok(ClassMask(1 << 4)),
                     "4xx|5xx" => Ok(ClassMask((1 << 3) | (1 << 4))),
-                    _ => Err(DomainSyntaxError::InvalidRange),
+                    _pattern => Err(DomainSyntaxError::InvalidRange),
                 }
             }
 

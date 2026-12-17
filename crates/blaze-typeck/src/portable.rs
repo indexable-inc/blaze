@@ -3,7 +3,7 @@
 //! before parents in one node column, lists of children in one side column. Becomes blaze-ty's
 //! portable type table; what this crate needs of it is exactly this shape.
 
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec, blaze_int::Cast};
+use blaze_own::{Alloc, CloneIn, DropWith, LinearGuard, Vec, blaze_int::Cast};
 use blaze_own::cap::Vec as CapVec;
 use crate::{scratch_vec, table_index, u32_to_usize};
 use crate::checked_record::{float_tag, mutbl_tag};
@@ -139,6 +139,13 @@ pub enum PNode {
 /// the snapshot's: a later entry is found by its id, never by counting.
 #[derive(Clone, Copy, Debug)]
 pub struct PTys<'a> {
+    // These columns describe occurrences, never interned type identities.
+    pub(crate) block_hazards: &'a [(ExprId, blaze_zir::UnsafeHazards)],
+    pub(crate) fn_hazards: Option<blaze_zir::UnsafeHazards>,
+    pub(crate) is_patterns: &'a [(ExprId, blaze_zir::body::view::IsPatternExpr)],
+    pub(crate) callables: &'a [(ExprId, crate::effect_row::Callable)],
+    pub(crate) param_callables: &'a [(usize, crate::effect_row::Callable)],
+    default_slot: Option<usize>,
     nodes: Col<'a, PNode>,
     lists: Col<'a, PTy>,
     record_schemas: Col<'a, (RecordSchema, List)>,
@@ -256,6 +263,28 @@ impl<'a, T> Col<'a, T> {
 }
 
 impl<'a> PTys<'a> {
+    pub(crate) fn with_hazards(
+        self, blocks: &'a [(ExprId, blaze_zir::UnsafeHazards)], function: Option<blaze_zir::UnsafeHazards>,
+    ) -> Self {
+        Self { block_hazards: blocks, fn_hazards: function, ..self }
+    }
+
+    pub(crate) fn with_is_patterns(self, patterns: &'a [(ExprId, blaze_zir::body::view::IsPatternExpr)]) -> Self {
+        Self { is_patterns: patterns, ..self }
+    }
+
+    pub(crate) fn with_param_default(self, slot: usize) -> Self {
+        Self { default_slot: Some(slot), ..self }
+    }
+
+    pub(crate) fn param_default(self) -> Option<usize> {
+        self.default_slot
+    }
+
+    pub(crate) fn callable(&self, expr: ExprId) -> Option<crate::effect_row::Callable> {
+        crate::effect_row::contract(self.callables, expr)
+    }
+
     pub(crate) fn collect_children(
         &self, node: PNode, out: &mut blaze_own::cap::Vec<PTy>,
     ) -> Result<(), CheckError> using alloc: Alloc<'_> {
@@ -315,6 +344,12 @@ impl<'a> PTys<'a> {
 
     /// The empty table.
     pub const EMPTY: PTys<'static> = PTys {
+        block_hazards: &[],
+        fn_hazards: None,
+        is_patterns: &[],
+        callables: &[],
+        param_callables: &[],
+        default_slot: None,
         nodes: Col::EMPTY,
         lists: Col::EMPTY,
         record_schemas: Col::EMPTY,
@@ -332,6 +367,12 @@ impl<'a> PTys<'a> {
             record_names: Col::EMPTY,
             record_defaults: Col::EMPTY,
             schema_index: None,
+            block_hazards: &[],
+            fn_hazards: None,
+            is_patterns: &[],
+            callables: &[],
+            param_callables: &[],
+            default_slot: None,
         }
     }
 
@@ -349,6 +390,12 @@ impl<'a> PTys<'a> {
             record_names: Col { base: record_names, own: &[], live: None },
             record_defaults: Col { base: record_defaults, own: &[], live: None },
             schema_index: None,
+            block_hazards: &[],
+            fn_hazards: None,
+            is_patterns: &[],
+            callables: &[],
+            param_callables: &[],
+            default_slot: None,
         }
     }
 
@@ -369,6 +416,7 @@ impl<'a> PTys<'a> {
             record_names: Col { base: base.record_names.base, own: own_record_names, live: None },
             record_defaults: Col { base: base.record_defaults.base, own: own_record_defaults, live: None },
             schema_index: None,
+            ..base
         }
     }
 
@@ -1059,6 +1107,58 @@ pub(crate) fn sorted_digests_is_subset(sub: &[u128], sup: &[u128]) -> bool {
     sub.iter().all(|a| remaining.find(|&b| b >= a) == Some(a))
 }
 
+/// Source occurrences belong to one body's table, independent of type interning.
+#[derive(Debug)]
+pub(crate) struct BodyMetadata<'a> {
+    pub(crate) block_hazards: Vec<(ExprId, blaze_zir::UnsafeHazards), Alloc<'a>>,
+    pub(crate) fn_hazards: Option<blaze_zir::UnsafeHazards>,
+    pub(crate) is_patterns: Vec<(ExprId, blaze_zir::body::view::IsPatternExpr), Alloc<'a>>,
+    pub(crate) callables: Vec<(ExprId, crate::effect_row::Callable), Alloc<'a>>,
+    pub(crate) param_callables: Vec<(usize, crate::effect_row::Callable), Alloc<'a>>,
+}
+
+impl<'a> BodyMetadata<'a> {
+    pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
+        Self {
+            block_hazards: Vec::new_in(alloc),
+            fn_hazards: None,
+            is_patterns: Vec::new_in(alloc),
+            callables: Vec::new_in(alloc),
+            param_callables: Vec::new_in(alloc),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.block_hazards.clear();
+        self.fn_hazards = None;
+        self.is_patterns.clear();
+        self.callables.clear();
+        self.param_callables.clear();
+    }
+
+    pub(crate) fn view<'b>(&'b self, types: PTys<'b>) -> PTys<'b> {
+        PTys {
+            callables: &self.callables,
+            param_callables: &self.param_callables,
+            ..types.with_hazards(&self.block_hazards, self.fn_hazards).with_is_patterns(&self.is_patterns)
+        }
+    }
+}
+
+impl<'a> CloneIn<Alloc<'a>> for BodyMetadata<'_> {
+    type In = BodyMetadata<'a>;
+
+    fn try_clone_in(&self, alloc: Alloc<'a>) -> Result<Self::In, blaze_own::AllocFailure> {
+        let mut out = BodyMetadata::new_in(alloc);
+        out.fn_hazards = self.fn_hazards;
+        out.block_hazards.try_extend_from_slice(&self.block_hazards)?;
+        out.is_patterns.try_extend_from_slice(&self.is_patterns)?;
+        out.callables.try_extend_from_slice(&self.callables)?;
+        out.param_callables.try_extend_from_slice(&self.param_callables)?;
+        Ok(out)
+    }
+}
+
 /// An owned portable table, hash-consed: equal structure is an equal `PTy`, and an equal list
 /// is an equal `List`, so the table's bytes depend on structure and the order of first use
 /// only (rule 25).
@@ -1086,6 +1186,7 @@ pub struct PortableTys<'a> {
     /// The allocator of the index and the owned columns.
     alloc: Alloc<'a>,
     own: Own<'a>,
+    pub(crate) body: BodyMetadata<'a>,
     // Error-path payload conversions, separate from success-value adjustments.
     pub(crate) try_adjusts: crate::columns::Adjusts<'a>,
 }
@@ -1385,9 +1486,10 @@ const _: () = assert!(core::mem::size_of::<StableCols<'static>>() <= 328);
 // Five 32-byte allocator-carrying vectors plus the index and a full tag word.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Own<'static>>() <= 360);
-// One word each for the base, stable overlay lease and Alloc, plus residual adjustments.
+// One word each for the base, stable overlay lease and Alloc, plus body columns and residual adjustments.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<PortableTys<'static>>() <= 384 + core::mem::size_of::<crate::columns::Adjusts<'static>>());
+const _: () = assert!(core::mem::size_of::<PortableTys<'static>>() <= 384
+    + core::mem::size_of::<BodyMetadata<'static>>() + core::mem::size_of::<crate::columns::Adjusts<'static>>());
 
 /// [`StableCols`] with its lifetime behind the object.
 trait StableOwn {
@@ -1959,6 +2061,7 @@ impl<'a> PortableTys<'a> {
             base: None,
             lease: None,
             alloc,
+            body: BodyMetadata::new_in(alloc),
             try_adjusts: blaze_own::Soa::new_in(alloc),
             own: Own::Owned {
                 nodes: CapVec::new(),
@@ -1993,6 +2096,7 @@ impl<'a> PortableTys<'a> {
             base: None,
             lease: None,
             alloc,
+            body: BodyMetadata::new_in(alloc),
             try_adjusts: blaze_own::Soa::new_in(alloc),
             own: Own::Owned {
                 nodes: LinearGuard::dismiss(node_column),
@@ -2038,6 +2142,7 @@ impl<'a> PortableTys<'a> {
         ).map_err(|refused| table_alloc(refused.why))?;
         Ok(PortableTys {
             base: None, lease: None, alloc, own: Own::Stable(cols),
+            body: BodyMetadata::new_in(alloc),
             try_adjusts: blaze_own::Soa::new_in(alloc),
         })
     }
@@ -2047,6 +2152,7 @@ impl<'a> PortableTys<'a> {
     pub fn clear(&mut self) {
         self.base = None;
         self.lease = None;
+        self.body.clear();
         self.try_adjusts.clear();
         match &mut self.own {
             Own::Owned { nodes, lists, record_schemas, record_names, record_defaults, index } => {
@@ -2176,6 +2282,7 @@ impl<'a> PortableTys<'a> {
                 self.own.record_defaults(),
             ),
         };
+        snap = self.body.view(snap);
         snap.schema_index = Some(self);
         match &self.own {
             Own::Owned { .. } => snap,
@@ -2270,6 +2377,7 @@ impl<'a> PortableTys<'a> {
             Ok(out)
         }
         Ok(OwnTys {
+            body: self.body.try_clone_in(alloc).map_err(table_alloc)?,
             base_nodes: table_index(bn)?,
             base_lists: table_index(bl)?,
             base_record_schemas: table_index(brs)?,
@@ -2563,6 +2671,7 @@ impl<'a> PortableTys<'a> {
         }
         self.each_list_row(&mut |l| out.intern_list(view.list(l)?).map(drop))?;
         out.copy_record_schemas_from(view)?;
+        out.body = self.body.try_clone_in(alloc).map_err(table_alloc)?;
         out.try_adjusts = self.try_adjusts.try_clone_in(alloc).map_err(table_alloc)?;
         Ok(out)
     }
@@ -2576,6 +2685,8 @@ impl<'a> PartialEq for PortableTys<'a> {
             && a.record_schemas_len() == b.record_schemas_len()
             && a.record_names_len() == b.record_names_len()
             && a.record_defaults_len() == b.record_defaults_len()
+            && a.block_hazards == b.block_hazards && a.fn_hazards == b.fn_hazards && a.is_patterns == b.is_patterns
+            && a.callables == b.callables && a.param_callables == b.param_callables
             && self.try_adjusts.column::<0>() == other.try_adjusts.column::<0>()
             && self.try_adjusts.column::<1>() == other.try_adjusts.column::<1>()
             && self.try_adjusts.column::<2>() == other.try_adjusts.column::<2>()
@@ -2593,6 +2704,7 @@ impl<'a> core::fmt::Debug for PortableTys<'a> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (bn, bl) = self.base_lens();
         f.debug_struct("PortableTys")
+            .field("body", &self.body)
             .field("try_adjusts", &self.try_adjusts)
             .field("base_nodes", &bn)
             .field("base_lists", &bl)
@@ -2611,6 +2723,7 @@ impl<'a> core::fmt::Debug for PortableTys<'a> {
 /// `base_nodes` nodes still mean what they meant, and the ids it gained since are never read
 /// through this body (its own ids occupy that range).
 pub struct OwnTys<'a> {
+    body: BodyMetadata<'a>,
     base_nodes: u32,
     base_lists: u32,
     base_record_schemas: u32,
@@ -2629,6 +2742,7 @@ impl<'a> OwnTys<'a> {
     /// No types: a body whose types went into another table (`lower_again`).
     pub fn none(alloc: Alloc<'a>) -> OwnTys<'a> {
         OwnTys {
+            body: BodyMetadata::new_in(alloc),
             base_nodes: 0,
             base_lists: 0,
             base_record_schemas: 0,
@@ -2659,6 +2773,7 @@ impl<'a> OwnTys<'a> {
     /// Copies the kept own columns into `alloc`.
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> OwnTys<'b> {
         OwnTys {
+            body: self.body.clone_in(alloc),
             base_nodes: self.base_nodes,
             base_lists: self.base_lists,
             base_record_schemas: self.base_record_schemas,
@@ -2757,7 +2872,7 @@ impl<'a> OwnTys<'a> {
             (base_nodes, base_lists, base_record_schemas, base_record_names, base_record_defaults)
         };
         Ok(PTys::overlay(
-            PTys::flat_with_record_defaults(nodes, lists, rs, rn, rd),
+            self.body.view(PTys::flat_with_record_defaults(nodes, lists, rs, rn, rd)),
             &self.nodes,
             &self.lists,
             &self.record_schemas,

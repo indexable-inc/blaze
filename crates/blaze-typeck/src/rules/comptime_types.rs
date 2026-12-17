@@ -38,6 +38,156 @@ use blaze_zir::{
 use edition::{Edition as SyntaxEdition, Extensions};
 
 use crate::ids::{ItemKey, Name};
+use blaze_ty::{ComptimeArg, LinearConstError, LinearConstExpr, Ty, TyCx};
+
+/// The spelling belongs to the declaration only. Evaluated values are keyed by
+/// their complete type and payload, including for user-defined pure types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComptimeParam {
+    Type,
+    Const(Ty),
+    Comptime(Ty),
+}
+
+impl ComptimeParam {
+    /// Accept only evaluated arguments. The evaluator checks purity before
+    /// supplying a value. An unresolved parameter is never a zero-valued const.
+    pub fn check(self, edition: edition::PackageEdition, arg: ComptimeArg) -> Option<ComptimeArg> {
+        if !edition.unifies_const_comptime_params() {
+            return None;
+        }
+        match (self, arg) {
+            (Self::Type, ComptimeArg::Type(_)) => Some(arg),
+            (Self::Const(expected) | Self::Comptime(expected), ComptimeArg::Value(value)) => {
+                (expected == value.ty).then_some(arg)
+            }
+            (Self::Type, ComptimeArg::Value(_))
+            | (Self::Const(_) | Self::Comptime(_), ComptimeArg::Type(_)) => None,
+        }
+    }
+}
+
+const USIZE: Ty = Ty::uint(blaze_ty::UintTy::Usize);
+
+fn linear_error(err: LinearConstError) -> crate::CheckError {
+    match err {
+        LinearConstError::Alloc(why) => crate::error::table_alloc(why),
+        LinearConstError::Overflow => crate::CheckError::Limit(crate::Limit::Table),
+    }
+}
+
+/// Read an already type-checked usize sum. Resolve paths by parameter identity
+/// in the owner's scope, never by spelling. Only reassociate addition, since
+/// cancelling subtraction could hide an intermediate underflow.
+pub fn normalize_array_len_expr<'a>(
+    body: &crate::BodyView<'_>,
+    root: crate::ExprId,
+    param: impl Fn(crate::ExprId) -> Option<u32>,
+    alloc: Alloc<'a>,
+) -> Result<Option<LinearConstExpr<'a>>, crate::CheckError> {
+    use crate::{BinOp, CheckError, Expr, Limit, Lit, error::table_alloc};
+    if !body.package_edition().unifies_const_comptime_params() {
+        return Ok(None);
+    }
+    let mut pending = blaze_own::Vec::new_in(alloc);
+    pending.try_push(root).map_err(|e| table_alloc(e.why))?;
+    let mut steps = body.exprs.len().saturating_mul(2);
+    let mut sums = blaze_own::Vec::new_in(alloc);
+    let mut count = 0usize;
+    while let Some(id) = pending.pop() {
+        steps = steps.checked_sub(1).ok_or(CheckError::Limit(Limit::Table))?;
+        let expr = body.expr(id)?;
+        let mut term = if let Expr::Paren(inner) = expr {
+            pending.try_push(inner).map_err(|e| table_alloc(e.why))?;
+            continue;
+        } else if let Expr::Binary { op: BinOp::Add, lhs, rhs } = expr {
+            pending.try_push(rhs).map_err(|e| table_alloc(e.why))?;
+            pending.try_push(lhs).map_err(|e| table_alloc(e.why))?;
+            continue;
+        } else if let Expr::Lit(Lit::Int(_)) = expr {
+            let Some(bits) = body.call_arg_int(id) else { return Ok(None) };
+            let Ok(value) = i128::try_from(bits) else { return Ok(None) };
+            LinearConstExpr::constant(value, alloc)
+        } else if let Expr::Path(_) = expr {
+            let Some(index) = param(id) else { return Ok(None) };
+            LinearConstExpr::param(index, alloc).map_err(linear_error)?
+        } else {
+            return Ok(None);
+        };
+        // Pair equal-sized runs so long sums merge in O(n log n).
+        count = count.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
+        for _ in 0..count.trailing_zeros() {
+            let prev = sums.pop().ok_or(CheckError::Limit(Limit::Table))?;
+            term = term.add(&prev).map_err(linear_error)?;
+        }
+        sums.try_push(term).map_err(|e| table_alloc(e.why))?;
+    }
+    let Some(mut sum) = sums.pop() else { return Ok(None) };
+    while let Some(prev) = sums.pop() {
+        sum = sum.add(&prev).map_err(linear_error)?;
+    }
+    Ok(Some(sum))
+}
+
+/// Intern a normalized sum using the caller's arithmetic definition. Its
+/// operands are the offset followed by (coefficient, parameter) pairs. Supply
+/// evaluated arguments by generic index to fold a partial or full substitution.
+pub fn instantiate_array_ty(
+    cx: &mut TyCx<'_>,
+    element: Ty,
+    sum_def: blaze_ty::Def,
+    length: &LinearConstExpr<'_>,
+    target: blaze_ty::TargetLayout,
+    argument: impl Fn(u32) -> Option<ComptimeArg>,
+) -> Result<Option<Ty>, LinearConstError> {
+    let mut offset = length.offset();
+    let mut operands = blaze_own::Vec::new_in(cx.tys.allocator());
+    if offset < 0 {
+        return Ok(None);
+    }
+    for term in length.terms() {
+        if term.coeff <= 0 {
+            return Ok(None);
+        }
+        if let Some(arg) = argument(term.param) {
+            let ComptimeArg::Value(value) = arg else { return Ok(None) };
+            if value.ty != USIZE {
+                return Ok(None);
+            }
+            let value = i128::try_from(value.bits).map_err(|_| LinearConstError::Overflow)?;
+            let add = value.checked_mul(term.coeff).ok_or(LinearConstError::Overflow)?;
+            offset = offset.checked_add(add).ok_or(LinearConstError::Overflow)?;
+        } else {
+            let coeff = u128::try_from(term.coeff).map_err(|_| LinearConstError::Overflow)?;
+            if coeff > target.uint_ty_max(blaze_ty::UintTy::Usize) {
+                return Err(LinearConstError::Overflow);
+            }
+            let c = cx.tys.const_value(USIZE, coeff);
+            let p = cx.tys.const_param(term.param);
+            operands.try_push(c.arg()).map_err(|e| LinearConstError::Alloc(e.why))?;
+            operands.try_push(p.arg()).map_err(|e| LinearConstError::Alloc(e.why))?;
+        }
+    }
+    if !target.domain_fits_uint(offset, offset, blaze_ty::UintTy::Usize) {
+        return Err(LinearConstError::Overflow);
+    }
+    let offset = u128::try_from(offset).map_err(|_| LinearConstError::Overflow)?;
+    let value = cx.tys.const_value(USIZE, offset);
+    if operands.is_empty() {
+        return Ok(Some(cx.tys.array(element, value)));
+    }
+    if let [coeff, param] = operands.as_slice() {
+        if offset == 0 && *coeff == cx.tys.const_value(USIZE, 1).arg() {
+            let Some(len) = param.konst() else { return Ok(None) };
+            return Ok(Some(cx.tys.array(element, len)));
+        }
+    }
+    operands.try_push(value.arg()).map_err(|e| LinearConstError::Alloc(e.why))?;
+    operands.as_mut_slice().rotate_right(1);
+    let args = cx.tys.mk_list(&operands);
+    let len = cx.tys.const_unevaluated(sum_def, args);
+    Ok(Some(cx.tys.array(element, len)))
+}
 
 /// Maximum nesting depth for recursive comptime type expressions such as
 /// `Required<Partial<Omit<User, "password">>>` (Rule 18).
@@ -3989,6 +4139,79 @@ mod tests {
                 )
                 .map(|r| r.drop_with(alloc)));
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod generic_tests {
+    use super::{ComptimeArg, ComptimeParam, LinearConstError, Ty, TyCx, USIZE,
+        instantiate_array_ty, normalize_array_len_expr};
+    use blaze_own::testing::heap;
+    use blaze_ty::{ComptimeValue, PtrBytes, TargetLayout};
+    use crate::{BinOp, Expr, ItemKey, fixture::Bb};
+    use edition::{BlazeEdition, Edition, PackageEdition};
+
+    #[test]
+    fn evaluated_const_and_comptime_share_typed_arguments() {
+        let mut cx = TyCx::new_in(heap().alloc());
+        let edition = PackageEdition { syntax: Edition::Edition2024, blaze: Some(BlazeEdition::LATEST) };
+        let pair = cx.tys.tuple_of(&[Ty::BOOL, Ty::BOOL]);
+        for ty in [USIZE, pair] {
+            let arg = ComptimeArg::Value(ComptimeValue { ty, bits: 1 });
+            let old = ComptimeParam::Const(ty).check(edition, arg);
+            let new = ComptimeParam::Comptime(ty).check(edition, arg);
+            assert_eq!(old, Some(arg));
+            assert_eq!(old, new);
+            let kind = arg.to_arg_kind(&mut cx);
+            assert_eq!(ComptimeArg::from_arg_kind(&cx, kind), new);
+            assert_eq!(ComptimeParam::Type.check(edition, arg), None);
+            assert_eq!(ComptimeParam::Comptime(Ty::CHAR).check(edition, arg), None);
+            assert_eq!(ComptimeParam::Const(ty).check(PackageEdition { blaze: None, ..edition }, arg), None);
+        }
+        let arg = ComptimeArg::Type(pair);
+        assert_eq!(ComptimeParam::Type.check(edition, arg), Some(arg));
+    }
+
+    #[test]
+    fn sums_share_arrays_before_and_after_substitution() -> Result<(), crate::CheckError> {
+        let alloc = heap().alloc();
+        let mut b = Bb::new();
+        let n = b.path(&["N"]);
+        let m = b.path(&["M"]);
+        let nm = b.bin(BinOp::Add, n, m);
+        let mn = b.bin(BinOp::Add, m, n);
+        let one = b.int_valued(None, 1);
+        let two = b.int_valued(None, 2);
+        let three = b.int_valued(None, 3);
+        let plus_one = b.bin(BinOp::Add, n, one);
+        let paren = b.e(Expr::Paren(plus_one));
+        let nested = b.bin(BinOp::Add, paren, two);
+        let flat = b.bin(BinOp::Add, n, three);
+        let mut body = b.view(ItemKey(1), flat);
+        body.blaze_edition = Some(BlazeEdition::LATEST);
+        let resolve = |id| if id == n { Some(0) } else if id == m { Some(1) } else { None };
+        let mut cx = TyCx::new_in(alloc);
+        let def = cx.tys.def(blaze_id::ItemKey(blaze_id::ContentId([2; 32])));
+        let target = TargetLayout::new(PtrBytes::B4);
+        let value = |bits| Some(ComptimeArg::Value(ComptimeValue { ty: USIZE, bits }));
+        for (lhs, rhs, expected) in [(nm, mn, 9), (nested, flat, 7)] {
+            let a = normalize_array_len_expr(&body, lhs, resolve, alloc)?;
+            let b = normalize_array_len_expr(&body, rhs, resolve, alloc)?;
+            let (Some(a), Some(b)) = (a, b) else { return Err(crate::CheckError::Unported("usize sum")) };
+            assert_eq!(a, b);
+            let x = instantiate_array_ty(&mut cx, Ty::BOOL, def, &a, target, |_| None);
+            let y = instantiate_array_ty(&mut cx, Ty::BOOL, def, &b, target, |_| None);
+            assert!(matches!(x, Ok(Some(_))));
+            assert_eq!(x, y);
+            let concrete = cx.tys.array_n(Ty::BOOL, expected);
+            for len in [&a, &b] {
+                let array = instantiate_array_ty(&mut cx, Ty::BOOL, def, len, target, |i| value(4 + u128::from(i)));
+                assert_eq!(array, Ok(Some(concrete)));
+                assert_eq!(instantiate_array_ty(&mut cx, Ty::BOOL, def, len, target,
+                    |_| value(u128::from(u32::MAX))), Err(LinearConstError::Overflow));
+            }
         }
         Ok(())
     }

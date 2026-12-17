@@ -12,7 +12,8 @@
 use core::alloc::Allocator;
 
 pub use blaze_build::layout::{IntRepr, LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
-use blaze_own::{Alloc, DropWith, cap::Vec};
+use blaze_own::{Alloc, DropWith, blaze_int::Cast, cap::Vec};
+pub use blaze_ty::{PtrBytes, TargetLayout};
 use blaze_typeck::{Adt, IntTy, ItemKey, List, PNode, PTy, PortableTys, UintTy};
 
 use crate::arith::integer_overflow;
@@ -47,6 +48,10 @@ pub trait Layout {
     /// Target pointer width in bytes (`4` for 32-bit targets like `wasm32-wasip1`, `8` for 64-bit targets).
     fn ptr_bytes(&self) -> u64 {
         8
+    }
+    /// Unsupported provider widths have no target layout.
+    fn target_layout(&self) -> Option<TargetLayout> {
+        PtrBytes::from_u64(self.ptr_bytes()).map(TargetLayout::new)
     }
     /// Size and alignment (log 2) of a sized ground type.
     fn size_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<(u64, u8), Stop>;
@@ -384,8 +389,13 @@ enum Decode {
     TbiTopByte { count: u32 },
 }
 
+/// Integer storage size in bytes, including target-sized integers.
+pub const fn int_size_for_layout(n: PNode, layout: TargetLayout) -> Option<u64> {
+    int_size(n, layout.ptr_bytes.bytes_u64())
+}
+
 /// The size in bytes of an integer type (`isize`/`usize`: `ptr_bytes`).
-pub(crate) fn int_size(n: PNode, ptr_bytes: u64) -> Option<u64> {
+pub(crate) const fn int_size(n: PNode, ptr_bytes: u64) -> Option<u64> {
     Some(match n {
         PNode::Int(IntTy::I8) | PNode::Uint(UintTy::U8) | PNode::Bool => 1,
         PNode::Int(IntTy::I16) | PNode::Uint(UintTy::U16) => 2,
@@ -393,8 +403,9 @@ pub(crate) fn int_size(n: PNode, ptr_bytes: u64) -> Option<u64> {
         PNode::Int(IntTy::I64) | PNode::Uint(UintTy::U64) => 8,
         PNode::Int(IntTy::Isize) | PNode::Uint(UintTy::Usize) => ptr_bytes,
         PNode::Int(IntTy::I128) | PNode::Uint(UintTy::U128) => 16,
-        PNode::Int(IntTy::Bits(w)) => u64::from(IntTy::Bits(w).storage_bytes(64)),
-        PNode::Uint(UintTy::Bits(w)) => u64::from(UintTy::Bits(w).storage_bytes(64)),
+        PNode::Int(IntTy::Bits(w)) | PNode::Uint(UintTy::Bits(w)) if w.get() > 128 => return None,
+        PNode::Int(IntTy::Bits(w)) => Cast::<u8, u64>::widen(IntTy::Bits(w).storage_bytes(64)),
+        PNode::Uint(UintTy::Bits(w)) => Cast::<u8, u64>::widen(UintTy::Bits(w).storage_bytes(64)),
         PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
         | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
         | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
@@ -501,6 +512,60 @@ pub(crate) fn field_ty(key: ItemKey, adt: &Adt<'_>, field: u32, args: List, grou
 
 #[cfg(test)]
 mod field_ground_tests;
+
+#[cfg(test)]
+#[test]
+fn integer_storage_rejects_widths_above_128_bits() {
+    let w = core::num::NonZeroU8::MAX;
+    let target = TargetLayout::new(PtrBytes::B8);
+    assert_eq!(int_size_for_layout(PNode::Int(IntTy::Bits(w)), target), None);
+    assert_eq!(int_size_for_layout(PNode::Uint(UintTy::Bits(w)), target), None);
+}
+
+#[cfg(test)]
+#[test]
+fn target_width_agrees_across_layout_memory_predicates_and_records() -> Result<(), Refusal<'static>> {
+    use blaze_build::{InstanceKey, layout::LayoutArch};
+    use blaze_ids::ContentId;
+    use crate::RecordKey;
+    use crate::const_requires::RequiresPredicate;
+    use crate::mem::{Memory, Origin, Pointer, Scalar};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let key = InstanceKey(ContentId([9; 32]));
+    let wide = TargetLayout::new(PtrBytes::B8);
+    assert_eq!(Layouts::with_ptr_bytes_in(0, alloc).target_layout(), None);
+    let invalid = RequiresPredicate { item: ItemKey(0), alloc, ptr_bytes: 0, arch: LayoutArch::Other };
+    assert_eq!(invalid.target_layout(), None);
+    assert_eq!(Memory::new_in(8, alloc).target_layout(), wide);
+    assert_eq!(RecordKey::of(key), RecordKey::for_target_layout(key, wide));
+    for (width, bytes, wrong_size) in [(PtrBytes::B4, 4, 8), (PtrBytes::B8, 8, 4)] {
+        let target = TargetLayout::new(width);
+        let layouts = Layouts::with_ptr_bytes_in(bytes, alloc);
+        assert_eq!(layouts.target_layout(), Some(target));
+        let rule = RequiresPredicate { item: ItemKey(0), alloc, ptr_bytes: 0, arch: LayoutArch::Other }
+            .with_target_layout(target);
+        assert_eq!(rule.target_layout(), Some(target));
+        assert_eq!(rule.ptr_bytes, bytes);
+        assert_eq!(rule.arch, LayoutArch::Other);
+
+        let size = u64::from(bytes);
+        assert_eq!(int_size_for_layout(PNode::Int(IntTy::Isize), target), Some(size));
+        assert_eq!(int_size_for_layout(PNode::Uint(UintTy::Usize), target), Some(size));
+        assert_eq!(int_size_for_layout(PNode::Uint(UintTy::U64), target), Some(8));
+        assert_eq!(int_size_for_layout(PNode::Str, target), None);
+        assert_eq!(RecordKey::for_target_layout(key, target), RecordKey::for_ptr_bytes(key, size));
+
+        let mut mem = Memory::new_for_layout_in(8, target, alloc);
+        assert_eq!(mem.target_layout(), target);
+        let ptr = Pointer { alloc: mem.allocate(8, 3, true, Origin::Local)?, offset: 0 };
+        let value = Scalar::Ptr(ptr.at(7));
+        mem.write(ptr, size, value)?;
+        assert_eq!(mem.read(ptr, size), Ok(value));
+        assert_eq!(mem.write(ptr, wrong_size, value), Err(Refusal::PointerAsInt));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[test]
