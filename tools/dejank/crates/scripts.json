@@ -226,6 +226,19 @@
         "scripts/src/bin/thirdparty/atomic.rs",
         "scripts/src/bin/thirdparty/lock.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H278",
+      "severity": "P2",
+      "summary": "Restore script coverage for extracted crates and world constructors.",
+      "mechanism": "Route blaze-air and blaze-regex-dfa to the ladder canary, and detect both world constructors outside the worker. Group adjacent steps without chunk_by and correct two stale lint source references.",
+      "files": [
+        "scripts/src/bin/allocs.rs",
+        "scripts/src/bin/changed.rs",
+        "scripts/src/bin/homes.rs",
+        "scripts/src/bin/untyped.rs"
+      ]
     }
   ],
   "open": [],
@@ -242,6 +255,7 @@
     "Cross-crate follow-up (blaze-core): crates/blaze-core/src/temp.rs removes predictable pre-existing temporary paths.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited Stage-0 compatibility, script path/symlink security, error propagation, ARM64 atomics, and quadratic scans.",
-    "H241 reviewed workspace APIs and Stage-0 compatibility by source only. PR #3436 removed swarm.rs and tools/orc. Perfladder still writes KPI tables."
+    "H241 reviewed workspace APIs and Stage-0 compatibility by source only. PR #3436 removed swarm.rs and tools/orc. Perfladder still writes KPI tables.",
+    "H278 source review, 32 binaries and 33 helper files. No src/lib.rs. Verified 127 rules including unchecked_nan_partial_cmp_sort, 350 Blaze definitions and 1,463 total registry entries. The nine lint ratchet specs select a subset. Kept the ambient patterns unchanged because two blaze-swiss into_boxed_slice calls would exceed its zero implicit allowance."
   ]
 }

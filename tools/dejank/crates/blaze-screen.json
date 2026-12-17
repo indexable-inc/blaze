@@ -126,6 +126,7 @@
     "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894, #3949).",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ANSI/VT escape safety, zero-size terminal geometry, and Stage-0 compatibility.",
-    "H241 found no signature drift in blaze-report, blaze-unicode or blaze-sim by static review."
+    "H241 found no signature drift in blaze-report, blaze-unicode or blaze-sim by static review.",
+    "H278 source review, 14 files. Report, Unicode and simulation APIs match. No Stage-0 changes needed."
   ]
 }

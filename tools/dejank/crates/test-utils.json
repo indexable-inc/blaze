@@ -60,6 +60,7 @@
     "Diff search bounds, UTF-8 slicing, snapshot patching, and marker extraction are fixed by construction in H54 (#3908).",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited ARM64 atomic ordering, diff/patch complexity, and Stage-0 compatibility.",
-    "H241 reviewed all four source files against workspace APIs without compiling or running tests. No signature changes were needed."
+    "H241 reviewed all four source files against workspace APIs without compiling or running tests. No signature changes were needed.",
+    "H278 source review, 4 files. Text ranges, paths, lock re-exports and simulation APIs match. No Stage-0 changes needed."
   ]
 }

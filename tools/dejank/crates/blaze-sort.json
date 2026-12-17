@@ -98,6 +98,7 @@
     "The 256-bucket passes preserve equal-key order. Pair capacity is checked before allocation and the gather reuses scratch only when both size and alignment fit. Allocation failure precedes ownership transfer.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited worst-case O(N log N) bounds, ZST/edge cases, and Stage-0 compatibility.",
-    "H241 found no workspace API drift in allocation, hashing, byte search, RNG or simulation calls."
+    "H241 found no workspace API drift in allocation, hashing, byte search, RNG or simulation calls.",
+    "H278 source review, 9 files. Allocator, hash, byte search, RNG and simulation APIs match. No Stage-0 changes needed."
   ]
 }

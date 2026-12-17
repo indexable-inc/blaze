@@ -9,7 +9,7 @@
 //! The rule (2026-11-13): don't allocate where a borrow or a buffer does; where an allocation is
 //! needed, name its allocator, the global heap as `Global` (`Vec::new_in(Global)`); no comment
 //! stands in for it. `blaze::implicit_allocator` and `blaze::hot_alloc` no longer read
-//! `// alloc: <why>` (crates/blaze-lints/src/blaze/exempt.rs), and the lint's fix writes the
+//! `// alloc: <why>` (crates/blaze-lint/src/engine.rs), and the lint's fix writes the
 //! explicit form. This counts, per crate, what is left to convert: the `// alloc:` lines (to 0,
 //! after which a crate with no row is refused any), the `allow`/`expect`s of the lint, and the
 //! lines that name `Global` (the number moving to frames brings down later). Each column of
@@ -260,7 +260,7 @@ impl Patterns {
     }
 }
 
-/// Whether `line` has `// alloc: <reason>` with a reason that isn't empty: exempt.rs's `keeps`.
+/// Whether `line` has `// alloc: <reason>` with a reason that isn't empty: `blaze-lint`’s `alloc_comment`.
 fn keeps(line: &str) -> bool {
     let mut rest = line;
     while let Some((_, tail)) = rest.split_once("//") {
@@ -950,7 +950,7 @@ fn sites_of(path_lines: &[(&str, usize, Kind)]) -> Vec<Hit<Kind>> {
 }
 
 fn selftest(p: &Patterns) {
-    // What is a site: the comment as exempt.rs reads it, and the attributes.
+    // What is a site: the comment as `alloc_comment` reads it, and the attributes.
     expect(keeps("let v = Vec::new(); // alloc: once, at start"), "a comment with a reason keeps");
     expect(keeps("//alloc:x"), "no space is needed");
     expect(!keeps("let v = Vec::new(); // alloc:"), "an empty reason keeps nothing");

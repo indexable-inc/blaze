@@ -113,6 +113,7 @@
     "Encoder scratch uses blaze-own guards with the allocating context. Neither blaze-radix nor blaze-sort is a direct dependency.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
     "H214 (#4071) audited worst-case complexity, overflow/edge cases, and Stage-0 compatibility.",
-    "H241 found no workspace signature mismatch in static review. The blaze-kit probing changes preserve the Dict API used by all three dictionary encoders."
+    "H241 found no workspace signature mismatch in static review. The blaze-kit probing changes preserve the Dict API used by all three dictionary encoders.",
+    "H278 source review, 16 files. Allocator, dictionary, LEB128 and deflate interfaces match. No Stage-0 changes needed."
   ]
 }
