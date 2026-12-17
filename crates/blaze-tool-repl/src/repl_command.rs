@@ -41,7 +41,7 @@ use bstd::args::Args;
 use bstd::clock::Clock;
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Content, Dir, EntryKind, Fs, FsKind, ReadWrite, Unsynced};
+use bstd::fs::{Dir, EntryKind, FileLock, Fs, FsKind, ReadWrite, Unsynced};
 use bstd::host::Host;
 use bstd::local::{Local, SOCKET_PATH_MOST};
 use bstd::mem::{Bytes, Frame};
@@ -177,9 +177,16 @@ fn probe_crate_targets(cx: &Cx, root: &Dir<ReadWrite>, dir: &str) -> Result<(boo
     } else {
         bstd::mem::format_in!(cx.frame(), "{dir}/src/main.rs")
     };
-    let has_lib = root.stat(cx, &Path::new(lib_rel.as_str())?)?.is_some_and(|m| !m.dir);
-    let has_bin = root.stat(cx, &Path::new(bin_rel.as_str())?)?.is_some_and(|m| !m.dir);
-    Ok((has_lib, has_bin))
+    let mut probe = Bytes::new_in(cx.frame(), "REPL target probe");
+    let mut regular_file = |rel: &str| -> Result<bool, CliError> {
+        probe.clear();
+        match root.read_range_confined(cx, &Path::new(rel)?, 0, 1, &mut probe) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind == FsKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    };
+    Ok((regular_file(lib_rel.as_str())?, regular_file(bin_rel.as_str())?))
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +745,9 @@ fn private_mode() -> Result<bstd::fs::FileMode, CliError> {
 
 fn ensure_private_repl_dir(cx: &Cx, home_dir: &Dir<ReadWrite>) -> Result<(), CliError> {
     let repl_folder = Path::new(REPL_SESSION_FOLDER)?;
+    if !matches!(home_dir.look(cx, &repl_folder)?.look.kind, EntryKind::Dir | EntryKind::Gone) {
+        return Err(CliError::Usage("expected a real directory for REPL sessions"));
+    }
     home_dir.make_private(cx, &repl_folder)
         .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
     Ok(())
@@ -783,7 +793,7 @@ fn load_snapshot_into_driver(
 
 fn save_snapshot_from_driver(
     cx: &Cx,
-    home_dir: &Dir<ReadWrite>,
+    owner: &FileLock,
     snap_rel: &str,
     driver: &ReplDriver<'_, 'static>,
 ) -> Result<(), CliError> using alloc: Alloc<'_> {
@@ -799,11 +809,10 @@ fn save_snapshot_from_driver(
         json.free();
         return Err(CliError::Text { what: "REPL snapshot exceeds the session size limit" });
     }
-    let pub_res = home_dir.publish_synced(cx, &path, Content::bytes(json.as_bytes()));
+    // The native lock publishes via a private 0600 temporary under the pinned root.
+    let pub_res = owner.publish_synced(cx, &path, json.as_bytes());
     json.free();
     pub_res?;
-    #[cfg(unix)]
-    home_dir.set_mode_synced(cx, &path, private_mode()?)?;
     Ok(())
 }
 
@@ -822,12 +831,14 @@ fn corrupt_snapshot_does_not_replace_live_state() {
         let mut driver = LinearGuard::new(ReplDriver::new(scratch, alloc), |d| d.drop_with(alloc));
         driver.set_workspace_catalog(WorkspaceCatalog::empty());
         driver.set_edition(ReplEdition::Blaze2026_11);
-        save_snapshot_from_driver(&cx, &root, rel, &driver).expect("save");
+        let owner = root.lock_exclusive(&cx, &Path::new("session.lock").expect("lock path")).expect("lock");
+        save_snapshot_from_driver(&cx, &owner, rel, &driver).expect("save");
+        owner.unlock(&cx).expect("unlock");
         driver.set_edition(ReplEdition::Rust2024);
         load_snapshot_into_driver(&cx, &root, rel, &mut driver).expect("reload");
         assert_eq!(driver.edition(), ReplEdition::Blaze2026_11);
         for bad in [b"{".as_slice(), &[0xff]] {
-            root.publish_unsynced(&cx, &path, Content::bytes(bad), Unsynced::No).expect("seed corruption");
+            root.publish_unsynced(&cx, &path, bstd::fs::Content::bytes(bad), Unsynced::No).expect("seed corruption");
             assert!(load_snapshot_into_driver(&cx, &root, rel, &mut driver).is_err());
             assert_eq!(driver.edition(), ReplEdition::Blaze2026_11);
             assert!(driver.workspace_catalog().is_some());
@@ -883,6 +894,15 @@ fn send_session_rpc(
     timeout: Duration,
 ) -> Result<SessionReply, SessionRpcError> using alloc: Alloc<'_> {
     let sock_path = Path::new(sock_rel).map_err(|e| SessionRpcError::Failed(CliError::from(e)))?;
+    let entry = home_dir.look(cx, &sock_path)
+        .map_err(|err| SessionRpcError::Failed(CliError::from(err)))?;
+    match entry.look.kind {
+        EntryKind::Gone => return Err(SessionRpcError::ConnectFailed),
+        EntryKind::Other => {}
+        EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Unknown => {
+            return Err(SessionRpcError::Failed(CliError::Usage("invalid REPL socket entry")));
+        }
+    }
     let local = Local::beneath(home_dir).connect_only();
     let conn = local
         .connect(&cx.until(clock.after(CONNECT_TIMEOUT)), &sock_path)
@@ -1104,7 +1124,7 @@ pub fn run(
         } else {
             // Read expression from stdin for `echo '...' | blaze eval`.
             use std::io::Read as _;
-            std::io::stdin().lock().read_to_string(&mut buf)
+            std::io::stdin().lock().take((MAX_SESSION_FRAME_BYTES + 1) as u64).read_to_string(&mut buf)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
             Some(buf.as_str())
         }
@@ -1122,6 +1142,9 @@ pub fn run(
 
     // Non-interactive single-expression evaluation (`blaze repl -e '...'` or `blaze eval '...'`).
     if let Some(code) = eval_code {
+        if code.len() > MAX_SESSION_FRAME_BYTES {
+            return Err(CliError::Usage("REPL input exceeds the session frame limit"));
+        }
         if let Some(name) = session_name {
             return eval_in_named_session(
                 cx,
@@ -1323,7 +1346,7 @@ fn eval_in_named_session(
         let resp = repl.eval_formatted(
             cx, code, reset, edition, format, fs, env, net, host, clock, rng, phases, heap,
         );
-        let save_res = save_snapshot_from_driver(cx, home_dir, snap_rel.as_str(), &repl);
+        let save_res = save_snapshot_from_driver(cx, &owner, snap_rel.as_str(), &repl);
 
         let ok = resp.ok;
         let write_res = emit_eval_output(cx, out, &resp, json_mode);
@@ -1408,9 +1431,15 @@ fn serve_session_worker(
 
         let owner = lock_session(cx, clock, home_dir, sock_rel.as_str())?;
         let sock_path = Path::new(sock_rel.as_str())?;
-        if let Err(e) = home_dir.remove_unsynced(cx, &sock_path, Unsynced::No) {
-            if e.kind != FsKind::NotFound {
-                return Err(CliError::from(e));
+        match home_dir.look(cx, &sock_path)?.look.kind {
+            EntryKind::Gone => {}
+            EntryKind::Other => match home_dir.remove_unsynced(cx, &sock_path, Unsynced::No) {
+                Ok(()) => {}
+                Err(err) if err.kind == FsKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            },
+            EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Unknown => {
+                return Err(CliError::Usage("invalid REPL socket entry"));
             }
         }
 
@@ -1499,7 +1528,7 @@ fn serve_session_worker(
                                     heap,
                                 );
                                 if let Err(err) = save_snapshot_from_driver(
-                                    cx, home_dir, snap_rel.as_str(), &repl,
+                                    cx, &owner, snap_rel.as_str(), &repl,
                                 ) {
                                     shutdown = Some(Status::FAILED);
                                     resp.drop_with(raw_alloc);
@@ -1514,7 +1543,7 @@ fn serve_session_worker(
                                 repl.reset_all(cx, fs);
                                 repl.set_edition(ReplEdition::Rust2024);
                                 if let Err(err) = save_snapshot_from_driver(
-                                    cx, home_dir, snap_rel.as_str(), &repl,
+                                    cx, &owner, snap_rel.as_str(), &repl,
                                 ) {
                                     shutdown = Some(Status::FAILED);
                                     let msg = bstd::mem::format_in!(frame, "failed saving reset snapshot: {err}");
@@ -1535,7 +1564,7 @@ fn serve_session_worker(
                                 }
                             }
                             SessionRequest::Close => {
-                                match save_snapshot_from_driver(cx, home_dir, snap_rel.as_str(), &repl) {
+                                match save_snapshot_from_driver(cx, &owner, snap_rel.as_str(), &repl) {
                                     Ok(()) => {
                                         shutdown = Some(Status::OK);
                                         SessionReply::Closed
@@ -1700,7 +1729,7 @@ fn run_interactive_repl(
     phases: &mut Phases,
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
-    use std::io::BufRead as _;
+    use std::io::{BufRead as _, Read as _};
 
     let raw_alloc = heap.alloc();
     let home = if session_name.is_some() {
@@ -1765,8 +1794,12 @@ fn run_interactive_repl(
                 out.flush(cx)?;
             }
             let start = line.len();
-            let n = reader.read_line(&mut line)
+            let remaining = MAX_SESSION_FRAME_BYTES + 1 - start;
+            let n = reader.by_ref().take(remaining as u64).read_line(&mut line)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+            if line.len() > MAX_SESSION_FRAME_BYTES {
+                return Err(CliError::Usage("REPL cell exceeds the session frame limit"));
+            }
             if n == 0 {
                 if !line.is_empty() {
                     return Err(CliError::Text { what: "unexpected EOF in unfinished REPL cell" });
@@ -1792,8 +1825,8 @@ fn run_interactive_repl(
             );
             line.clear();
             failed |= !resp.ok;
-            let save_res = if let (Some(h), Some(sr)) = (&home, snap_rel.as_ref()) {
-                save_snapshot_from_driver(cx, h.dir(), sr.as_str(), &repl)
+            let save_res = if let (Some(lock), Some(sr)) = (&owner, snap_rel.as_ref()) {
+                save_snapshot_from_driver(cx, lock, sr.as_str(), &repl)
             } else {
                 Ok(())
             };
@@ -1841,7 +1874,7 @@ fn list_sessions(
     let mut names = std::collections::BTreeMap::new();
     if let Some(entries) = &entries {
         for i in 0..entries.len() {
-            if entries.kind(i) == EntryKind::Dir {
+            if !matches!(entries.kind(i), EntryKind::File | EntryKind::Other) {
                 continue;
             }
             let fname = entries.name(i);

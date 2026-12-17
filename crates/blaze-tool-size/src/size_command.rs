@@ -17,13 +17,17 @@ use bstd::cli::ParseOutcome;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Content, Dir, Durable, Fs, ReadWrite};
+use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::CliError;
 use blaze_tool_rt::guarded::{Guarded, Scratch, format_scratch, guard};
+
+// Bound owned rows independently of file size. A small on-disk symbol can
+// become two owned strings, a diff entry and a map in the rendered report.
+const MAX_REPORT_ROWS: usize = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -246,6 +250,9 @@ fn render_size_json<'a>(report: &SizeReport, alloc: Alloc<'a>) -> Result<blaze_o
 
 fn parse_report_rows(value: &Value<Alloc<'_>>, symbols: bool, rows: &mut Vec<Row>) -> Option<()> using alloc: Alloc<'_> {
     let list = value.as_list()?;
+    if list.len() > MAX_REPORT_ROWS {
+        return None;
+    }
     rows.reserve(list.len());
     for item in list {
         let row = item.as_map()?;
@@ -264,10 +271,20 @@ fn parse_report_rows(value: &Value<Alloc<'_>>, symbols: bool, rows: &mut Vec<Row
 }
 
 fn parse_baseline<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Guarded<'a, SizeReport>, CliError> {
-    let value = bstd::json::read_in(bytes, bstd::json::Limits::SHIPPED, alloc)
-        .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
-            &format_args!("blaze size: invalid baseline JSON: {err}"),
-        )))?;
+    let invalid = |err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+        &format_args!("blaze size: invalid baseline JSON: {err}"),
+    ));
+    let limits = bstd::json::Limits { most_depth: 3, ..bstd::json::Limits::SHIPPED };
+    // Check before building a tree. A dense list of scalar values can amplify
+    // the JSON byte limit many times over. Each three-field row uses 8 events.
+    let mut reader = bstd::json::Reader::new_in(bytes, limits, alloc).map_err(invalid)?;
+    let mut remaining = 12 + 8 * MAX_REPORT_ROWS;
+    while reader.next().map_err(invalid)?.is_some() {
+        remaining = remaining.checked_sub(1).ok_or(CliError::Text {
+            what: "blaze size: baseline exceeds the report limit",
+        })?;
+    }
+    let value = bstd::json::read_in(bytes, limits, alloc).map_err(invalid)?;
     baseline_report(&value, alloc).ok_or(CliError::Text { what: "blaze size: invalid baseline report" })
 }
 
@@ -419,6 +436,9 @@ fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<R
         return Err(CliError::Usage("blaze size: use a workspace-relative or drive-absolute path"));
     }
     let relative = absolute.unwrap_or(raw);
+    if cfg!(windows) && relative.contains(':') {
+        return Err(CliError::Usage("blaze size: nested drive names and alternate streams are unsupported"));
+    }
     let normalized = with alloc = alloc {
         let mut normalized = guard(String::with_capacity(relative.len()), alloc);
         for part in relative.split(is_separator) {
@@ -445,6 +465,9 @@ fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<R
     Ok((dir, Path::new(leaf)?))
 }
 
+// A sparse file's metadata alone must not authorize an address-space-sized frame.
+const MAX_BINARY_BYTES: usize = 1 << 30;
+
 fn read_input<T>(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
@@ -452,14 +475,19 @@ fn read_input<T>(
     limit: usize,
     decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
-    let file = dir.open_read(cx, path)?;
-    let Some(stat) = dir.stat(cx, path)? else {
-        return Err(CliError::Text { what: "blaze size: input vanished before reading" });
-    };
+    let before = dir.look(cx, path)?;
+    if before.look.kind != bstd::fs::EntryKind::File {
+        return Err(CliError::Usage("blaze size: expected a regular input file"));
+    }
     let oversized = || CliError::Text { what: "blaze size: input exceeds this machine's address space" };
-    let size = usize::try_from(stat.len).map_err(|_| oversized())?;
+    let size = usize::try_from(before.look.len).map_err(|_| oversized())?;
     if size > limit {
-        return Err(CliError::Text { what: "blaze size: baseline exceeds the JSON input limit" });
+        let what = if limit == MAX_BINARY_BYTES {
+            "blaze size: binary exceeds the 1 GiB input limit"
+        } else {
+            "blaze size: baseline exceeds the JSON input limit"
+        };
+        return Err(CliError::Text { what });
     }
     let reserve = size.checked_add(64 << 10).filter(|&n| n <= isize::MAX as usize).ok_or_else(oversized)?;
     // This command reads arbitrary binaries, which can exceed the normal request frame.
@@ -467,8 +495,9 @@ fn read_input<T>(
     let input = Frame::with_reserve(reserve, Tag::Other)
         .map_err(|_| CliError::Text { what: "blaze size: could not reserve input memory" })?;
     let mut bytes = Bytes::new_in(&input, "blaze size input");
-    file.read_all(cx, &mut bytes)?;
-    if bytes.as_slice().len() != size || dir.stat(cx, path)? != Some(stat) {
+    if dir.read_range_confined(cx, path, 0, size + 1, &mut bytes)? != size
+        || bytes.len() != size || dir.look(cx, path)? != before
+    {
         return Err(CliError::Text { what: "blaze size: input changed while reading" });
     }
     decode(bytes.as_slice())
@@ -488,7 +517,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
         return Err(CliError::Usage("blaze size requires exactly one binary path"));
     };
     let (bin_dir, bin_path) = file_location(cx, fs, bin, alloc)?;
-    let mut report = read_input(cx, &bin_dir, &bin_path, usize::MAX, |bytes| match formats::analyze(bytes, alloc) {
+    let mut report = read_input(cx, &bin_dir, &bin_path, MAX_BINARY_BYTES, |bytes| match formats::analyze(bytes, alloc) {
         Some(report) => Ok(report),
         None => Err(CliError::Text { what: "blaze size: malformed or unsupported binary (expected Mach-O 64, ELF 64, or PE)" }),
     })?;
@@ -531,7 +560,10 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
     };
     if let Some(path) = parsed.opt("save-baseline") {
         let (dir, path) = file_location(cx, fs, path, alloc)?;
-        if let (Some(input), Some(output)) = (bin_dir.stat(cx, &bin_path)?, dir.stat(cx, &path)?) {
+        let input = bin_dir.stat(cx, &bin_path)?.ok_or(CliError::Text {
+            what: "blaze size: input vanished before saving baseline",
+        })?;
+        if let Some(output) = dir.stat(cx, &path)? {
             if (input.stamp.dev, input.stamp.ino) == (output.stamp.dev, output.stamp.ino) {
                 return Err(CliError::Usage("blaze size: baseline output would overwrite the input binary"));
             }
@@ -546,7 +578,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
         if json.len() > bstd::json::Limits::SHIPPED.most_bytes {
             return Err(CliError::Text { what: "blaze size: report exceeds the baseline JSON input limit" });
         }
-        dir.publish(cx, &path, Content::bytes(json.as_bytes()), Durable::Yes)?;
+        blaze_tool_rt::env_files::replace_synced(cx, &dir, &path, json.as_bytes())?;
     }
     out.write_all(cx, rendered.as_bytes())?;
     if !rendered.ends_with('\n') {
@@ -560,6 +592,7 @@ mod tests {
     use super::*;
     use blaze_own::Erased;
     use bstd::args::ArgList;
+    use bstd::fs::{Content, Durable};
     use bstd::io::{Io, Limits, SimWorld};
 
     #[derive(Clone, Copy)]

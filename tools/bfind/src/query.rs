@@ -79,7 +79,9 @@ impl<'a> QueryTerm<'a> {
             return None;
         }
         let mut raw = OwnString::new_in(alloc);
-        let _ = raw.try_push_str(raw_str);
+        if raw.try_push_str(raw_str).is_err() {
+            return None;
+        }
         // Cross-script Unicode/diacritic/Kana/Hanzi folding via `blaze-search`:
         // pure ASCII takes the zero-overhead ASCII lowercase fast path (identical result).
         let lower = if raw_str.is_ascii() {
@@ -195,8 +197,9 @@ impl<'a> Query<'a> {
                         }
                         if let Ok(tok_str) = core::str::from_utf8(span.slice(phrase_raw.as_bytes())) {
                             if let Some(qt) = QueryTerm::new(tok_str, clause_count, alloc) {
-                                let _ = terms.try_push(qt);
-                                clause_count = clause_count.saturating_add(1);
+                                if terms.try_push(qt).is_ok() {
+                                    clause_count += 1;
+                                }
                             }
                         }
                     }
@@ -260,13 +263,12 @@ impl<'a> Query<'a> {
                     let alt = alt.trim();
                     if !alt.is_empty() && terms.len() < MAX_TERMS {
                         if let Some(qt) = QueryTerm::new(alt, clause_count, alloc) {
-                            let _ = terms.try_push(qt);
-                            added_any = true;
+                            added_any |= terms.try_push(qt).is_ok();
                         }
                     }
                 }
                 if added_any {
-                    clause_count = clause_count.saturating_add(1);
+                    clause_count += 1;
                 }
                 continue;
             }
@@ -278,8 +280,9 @@ impl<'a> Query<'a> {
             }
             if terms.len() < MAX_TERMS {
                 if let Some(qt) = QueryTerm::new(cleaned, clause_count, alloc) {
-                    let _ = terms.try_push(qt);
-                    clause_count = clause_count.saturating_add(1);
+                    if terms.try_push(qt).is_ok() {
+                        clause_count += 1;
+                    }
                 }
             }
         }

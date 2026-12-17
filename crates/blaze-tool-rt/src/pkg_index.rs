@@ -3,7 +3,7 @@
 use blaze_fetch::pkg_index::{MAX_INDEX_BYTES, PkgIndexView};
 use bstd::Cx;
 use bstd::env::Env;
-use bstd::fs::{Fs, FsKind};
+use bstd::fs::{EntryKind, Fs, FsKind};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
@@ -77,22 +77,31 @@ pub fn load_home_pkg_index_bytes<'f>(
             return None;
         }
     };
-    let len = match blaze_dir.stat(cx, &leaf) {
-        Ok(Some(meta)) if !meta.dir => match usize::try_from(meta.len) {
-            Ok(len) if len <= MAX_INDEX_BYTES => len,
-            Ok(_) | Err(_) => return None,
-        },
-        Ok(Some(_) | None) => return None,
+    let stamp = match blaze_dir.look(cx, &leaf) {
+        Ok(stamp) => stamp,
         Err(err) if matches!(err.kind, FsKind::NotFound) => return None,
         Err(err) => {
             bstd::error::ignored(err, Ignore::PkgIndexIo);
             return None;
         }
     };
+    if stamp.look.kind != EntryKind::File {
+        return None;
+    }
+    let len = match usize::try_from(stamp.look.len) {
+        Ok(len) if len <= MAX_INDEX_BYTES => len,
+        Ok(_) | Err(_) => return None,
+    };
     let mut raw = Bytes::new_in(frame, "pkg-index.bzix read");
     // Read one extra byte to detect growth without allocating for an unbounded replacement.
     match blaze_dir.read_range_confined(cx, &leaf, 0, len.checked_add(1)?, &mut raw) {
-        Ok(read) if read == len => Some(raw),
+        Ok(read) if read == len => match blaze_dir.look(cx, &leaf) {
+            Ok(after) => (after == stamp).then_some(raw),
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::PkgIndexIo);
+                None
+            }
+        },
         Ok(_) => None,
         Err(err) if matches!(err.kind, FsKind::NotFound) => None,
         Err(err) => {

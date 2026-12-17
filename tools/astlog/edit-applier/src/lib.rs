@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 mod myers;
@@ -102,21 +103,19 @@ pub fn check_overlaps(paths: &[PathBuf], edits: &[Edit]) -> Result<(), OverlapEr
 /// insertions at one offset, the one given first comes first in the text.
 #[must_use]
 pub fn apply(files: &[Source], edits: &[Edit]) -> Vec<FileRewrite> {
-    let mut by_file: Vec<Vec<&Edit>> = vec![Vec::new(); files.len()];
+    // Allocate buckets only for edited files, regardless of corpus size.
+    let mut by_file: BTreeMap<usize, Vec<&Edit>> = BTreeMap::new();
     for edit in edits {
         // An edit naming a file outside `files` has no text to splice into, so
         // there is nothing to apply it to; see the `file` note on [`Edit`].
-        if let Some(bucket) = by_file.get_mut(edit.file) {
-            bucket.push(edit);
+        if edit.file < files.len() {
+            by_file.entry(edit.file).or_default().push(edit);
         }
     }
-    // `by_file` was built with one bucket per file, so zipping pairs each
-    // bucket with its own source without indexing either.
-    files
-        .iter()
-        .zip(by_file)
-        .filter(|(_, edits)| !edits.is_empty())
-        .filter_map(|((path, text), mut file_edits)| {
+    by_file
+        .into_iter()
+        .filter_map(|(file, mut file_edits)| {
+            let (path, text) = files.get(file)?;
             // Stable and by place alone: their text never decides the order.
             file_edits.sort_by_key(|edit| (edit.start, edit.end));
             // Read only from the original. A reversed gap signals an overlap.
@@ -149,14 +148,24 @@ pub fn apply(files: &[Source], edits: &[Edit]) -> Vec<FileRewrite> {
 #[must_use]
 pub fn unified_diff(files: &[Source], rewrites: &[FileRewrite]) -> String {
     let mut out = String::new();
+    // Keep the first source for each requested path without rescanning the
+    // corpus for every rewrite.
+    let mut originals = BTreeMap::new();
     for rewrite in rewrites {
-        let original = files
-            .iter()
-            .find(|(path, _)| *path == rewrite.path)
-            .map_or("", |(_, text)| text.as_str());
+        originals.insert(rewrite.path.as_path(), None);
+    }
+    for (path, text) in files {
+        if let Some(entry) = originals.get_mut(path.as_path()) {
+            entry.get_or_insert(text.as_str());
+        }
+    }
+    // All files in one patch draw from the same search budget.
+    let mut remaining = 64 << 20;
+    for rewrite in rewrites {
+        let original = originals.get(rewrite.path.as_path()).copied().flatten().unwrap_or("");
         let label = rewrite.path.display();
         let (old_label, new_label) = (format!("a/{label}"), format!("b/{label}"));
-        myers::unified(&mut out, original, &rewrite.content, &old_label, &new_label, 3);
+        myers::unified(&mut out, original, &rewrite.content, &old_label, &new_label, 3, &mut remaining);
     }
     out
 }
@@ -200,6 +209,18 @@ mod tests {
         let error = check_overlaps(&paths, &edits).unwrap_err();
         assert_eq!(error.first_end, 5);
         assert_eq!(error.second_start, 3);
+    }
+
+    #[test]
+    fn invalid_spans_leave_the_entire_file_out() {
+        let files = [file("a.rs", "éx")];
+        for (start, end) in [(1, 2), (2, 1), (2, usize::MAX)] {
+            let edits = [
+                Edit { file: 0, start: 0, end: 0, replacement: "prefix".to_owned() },
+                Edit { file: 0, start, end, replacement: String::new() },
+            ];
+            assert!(apply(&files, &edits).is_empty());
+        }
     }
 
     #[test]

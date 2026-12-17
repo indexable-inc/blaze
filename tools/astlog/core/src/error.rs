@@ -26,6 +26,8 @@ pub enum SourceError {
 
     ParseFile { path: PathBuf },
 
+    CorpusLimit { path: PathBuf, resource: &'static str },
+
     UnknownLangName { name: String, line: usize },
 
     Query { line: usize, source: tree_sitter::QueryError },
@@ -62,6 +64,9 @@ impl fmt::Display for SourceError {
                 write!(f, "grammar rejected by tree-sitter for {}", path.display())
             }
             Self::ParseFile { path } => write!(f, "tree-sitter failed to parse {}", path.display()),
+            Self::CorpusLimit { path, resource } => {
+                write!(f, "corpus {resource} limit exceeded in {}", path.display())
+            }
             Self::UnknownLangName { name, line } => {
                 write!(f, "rules:{line}: unknown language `{name}`")
             }
@@ -104,6 +109,7 @@ impl core::error::Error for SourceError {
             Self::UnknownLanguage { .. }
             | Self::PathNotUtf8 { .. }
             | Self::ParseFile { .. }
+            | Self::CorpusLimit { .. }
             | Self::UnknownLangName { .. }
             | Self::PredicateUnsupported { .. }
             | Self::CaptureIndex { .. }

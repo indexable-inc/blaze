@@ -84,9 +84,23 @@ fn parse_match(args: &[Sexpr], line: usize) -> Result<Parsed<Atom>, Error> {
         let message = "match form is (match <lang> \"<query>\")".to_owned();
         return Err(Error::Dsl { line, message });
     };
+    // Native query steps use 16-bit indices, including generated steps for
+    // alternation and repetition. Bound the source before extracting names.
+    if query.len() > 8192 || query.contains('\0') {
+        return Err(Error::Dsl {
+            line,
+            message: "tree-sitter query exceeds 8192 bytes or contains NUL".to_owned(),
+        });
+    }
     let mut captures: Vec<String> = Vec::new();
     for name in capture_names(query) {
         if !captures.iter().any(|seen| seen == name) {
+            if captures.len() >= 128 {
+                return Err(Error::Dsl {
+                    line,
+                    message: "tree-sitter query exceeds 128 capture columns".to_owned(),
+                });
+            }
             captures.push(name.to_owned());
         }
     }

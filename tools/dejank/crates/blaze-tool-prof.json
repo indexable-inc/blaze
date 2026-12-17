@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-prof",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -33,6 +33,15 @@
       "files": [
         "crates/blaze-tool-prof/src/prof.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Bound profiler inputs and validate live socket paths.",
+      "mechanism": "Lease child frames for RPC, snapshot, JIT and probe buffers. Reject linked sockets, confine profile listings and check file sizes and metadata around reads.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +53,7 @@
   "conclusions": [
     "Trace/PID validation, RPC bounds, and deterministic snapshot selection hardened in H41 (#3924).",
     "Shared RPC framing, typed error preservation, and flag conflict checks closed in H91 (#3948); zero open P0/P1 findings.",
-    "Wave-4 H176 production panic-free and Stage-0 audit closed arithmetic/slicing and finite-enum wildcard issues (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit closed arithmetic/slicing and finite-enum wildcard issues (#4048).",
+    "H216 covered live profiling and saved profile inputs. No P0 or P1 findings remain."
   ]
 }

@@ -16,6 +16,8 @@ use blaze_own::fixed::TextHead;
 use blaze_screen::{Theme, ThemePreset};
 #[cfg(unix)]
 use blaze_sys::{Errno, Fd};
+#[cfg(unix)]
+use blaze_sys::posix::io::{OpenFlags, OwnedFd, open, openat, read};
 use blaze_screen::{
     LIVE_FLAG_AOT, LIVE_FLAG_JIT, LIVE_FLAG_LIVE_RELOAD, LiveKind, LiveSlot, SLOT_BYTES,
 };
@@ -24,10 +26,6 @@ use bstd::args::Args;
 use bstd::env::Env;
 use bstd::fs::{Dir, FileLock, Fs, ReadWrite};
 use bstd::path::Path;
-
-/// Maximum byte length of a NUL-terminated host path stored inline for drop cleanup.
-#[cfg(unix)]
-const MAX_HOST_PATH_BYTES: usize = 512;
 
 /// Why the monitor ignores optional telemetry registration errors without failing a build.
 #[derive(Clone, Copy)]
@@ -63,23 +61,10 @@ fn read_opt_env<'e>(env: Option<&'e Env>, name: &str) -> Option<&'e str> {
     }
 }
 
-fn live_home<'e>(env: Option<&'e Env>) -> Option<HomeRoot<'e>> {
-    match HomeRoot::from_env(env) {
-        Ok(home) => home,
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::EnvReadOptional);
-            None
-        }
-    }
-}
-
-/// Opens or creates `<blaze_home>/v2/live` through `bstd::fs::Fs`.
-///
-/// Honors `BLAZE_HOME` first (`<BLAZE_HOME>/v2/live`), falling back to `<user_home>/.blaze/v2/live`.
-/// Returns `None` if neither home is configured or the directory cannot be opened.
+/// Best-effort directory access for callers that only publish telemetry.
 pub fn open_live_dir(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Option<Dir<ReadWrite>> {
-    match live_home(env)?.open_subpath(cx, fs, blaze_paths::home::V2_LIVE, cx.frame()) {
-        Ok(dir) => Some(dir),
+    match LiveDirectory::open(cx, fs, env) {
+        Ok(live) => Some(live.dir),
         Err(err) => {
             bstd::error::ignored(err, Ignore::SlotOptional);
             None
@@ -87,27 +72,113 @@ pub fn open_live_dir(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Option<Dir<ReadWrit
     }
 }
 
-/// Computes the host-filesystem NUL-terminated path of `<blaze_home>/v2/live/<pid>.slot` for
-/// async/unwind-safe `unlink_at` cleanup in [`LiveSlotGuard::drop`].
-#[cfg(unix)]
-fn format_host_slot_path(
-    cx: &Cx,
-    env: Option<&Env>,
-    name: &str,
-    buf: &mut [u8; MAX_HOST_PATH_BYTES],
-) -> Option<usize> {
-    let base = live_home(env)?.format_subpath(blaze_paths::home::V2_LIVE, cx.frame());
-    // Cleanup must use the exact path, even if a display buffer would truncate it.
-    let start = base.len().checked_add(1)?;
-    let end = start.checked_add(name.len())?;
-    if end >= buf.len() || base.as_bytes().contains(&0) || name.as_bytes().contains(&0) {
-        return None;
+/// Keep the validated home and the directory capability together for reaping.
+pub struct LiveDirectory<'e> {
+    dir: Dir<ReadWrite>,
+    #[cfg(unix)]
+    home: HomeRoot<'e>,
+    #[cfg(not(unix))]
+    lifetime: core::marker::PhantomData<&'e Env>,
+}
+
+impl<'e> LiveDirectory<'e> {
+    pub fn open(cx: &Cx, fs: &Fs, env: Option<&'e Env>) -> Result<Self, CliError> {
+        let home = HomeRoot::from_env(env)?
+            .ok_or(CliError::Text { what: "missing BLAZE_HOME or HOME for live slots" })?;
+        let dir = home.open_subpath(cx, fs, blaze_paths::home::V2_LIVE, cx.frame())
+            .map_err(|err| CliError::UsageText(crate::cli_util::format_usage_text(&err)))?;
+        Ok(Self {
+            dir,
+            #[cfg(unix)]
+            home,
+            #[cfg(not(unix))]
+            lifetime: core::marker::PhantomData,
+        })
     }
-    buf.get_mut(..base.len())?.copy_from_slice(base.as_bytes());
-    *buf.get_mut(base.len())? = b'/';
-    buf.get_mut(start..end)?.copy_from_slice(name.as_bytes());
-    *buf.get_mut(end)? = 0;
-    end.checked_add(1)
+
+    pub fn dir(&self) -> &Dir<ReadWrite> {
+        &self.dir
+    }
+
+    #[cfg(unix)]
+    fn pin(&self) -> Result<OwnedFd, CliError> {
+        use blaze_paths::home::names::{V2, V2_LIVE};
+        let (base, folder) = self.home.split_for_fs()
+            .map_err(|err| CliError::UsageText(crate::cli_util::format_usage_text(&err)))?;
+        pin_directory(base, &[folder, V2, V2_LIVE])
+            .map_err(|err| CliError::UsageText(crate::cli_util::format_usage_text(&err)))
+    }
+
+    /// Compare and unlink through the same pinned parent. A replaced parent
+    /// cannot redirect the unlink between the final read and removal.
+    pub fn reap_if_unchanged(
+        &self,
+        cx: &Cx,
+        rel: &Path,
+        original: &[u8; SLOT_BYTES],
+        raw: &mut bstd::mem::Bytes<'_>,
+    ) -> Result<bool, CliError> {
+        use bstd::fs::{FsKind, Unsynced};
+        let slot = LiveSlot::decode(original)
+            .ok_or(CliError::Text { what: "invalid live slot record" })?;
+        if !valid_slot_name(rel.as_str(), slot.pid) {
+            return Err(CliError::Text { what: "invalid live slot filename" });
+        }
+        with_live_slot_lock(cx, &self.dir, |_| {
+            #[cfg(unix)]
+            if !cx.is_simulated() {
+                let parent = self.pin()?;
+                let reap = || -> Result<bool, Errno> {
+                    let mut buf = [0u8; 32];
+                    let name = blaze_sys::Path::in_buffer(rel.as_str().as_bytes(), &mut buf)?;
+                    let fd = open_regular(parent.fd(), name)?;
+                    let mut bytes = [0u8; SLOT_BYTES + 1];
+                    let len = read_complete(&mut bytes, |out| read(fd.fd(), out))?;
+                    if bytes.get(..len) != Some(original.as_slice()) {
+                        return Ok(false);
+                    }
+                    blaze_sys::posix::proc::unlink_at(parent.fd(), name, blaze_sys::posix::proc::Unlink::File)?;
+                    Ok(true)
+                };
+                return match reap() {
+                    Ok(removed) => Ok(removed),
+                    Err(Errno::NoEnt | Errno::FBig) => Ok(false),
+                    Err(err) => Err(CliError::UsageText(crate::cli_util::format_usage_text(
+                        &format_args!("cannot reap {rel}: {err}"),
+                    ))),
+                };
+            }
+            raw.clear();
+            match self.dir.read_range_confined(cx, rel, 0, SLOT_BYTES + 1, raw) {
+                Ok(_) if raw.as_slice() != original.as_slice() => return Ok(false),
+                Ok(_) => {}
+                Err(err) if err.kind == FsKind::NotFound => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+            self.dir.remove_unsynced(cx, rel, Unsynced::No)?;
+            Ok(true)
+        })
+    }
+}
+
+/// Pin the configured root and walk only direct, non-symlink children.
+/// Keep the descriptor for cleanup so renaming a parent cannot redirect unlink.
+#[cfg(unix)]
+fn pin_directory(root: &str, children: &[&str]) -> Result<OwnedFd, Errno> {
+    if !root.starts_with('/') || root.split('/').any(|part| part == "." || part == "..") {
+        return Err(Errno::Inval);
+    }
+    let mut buf = [0u8; 4096];
+    let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
+    let mut dir = open(blaze_sys::Path::in_buffer(root.as_bytes(), &mut buf)?, flags, 0)?;
+    for &child in children {
+        if matches!(child, "" | "." | "..") || child.contains('/') {
+            return Err(Errno::Inval);
+        }
+        let path = blaze_sys::Path::in_buffer(child.as_bytes(), &mut buf)?;
+        dir = openat(dir.fd(), path, flags.with(OpenFlags::NO_FOLLOW), 0)?;
+    }
+    Ok(dir)
 }
 
 /// RAII guard that publishes `<blaze_home>/v2/live/<pid>.slot` on entry and removes it on drop.
@@ -120,9 +191,9 @@ pub struct LiveSlotGuard {
 
 struct ActiveSlot {
     #[cfg(unix)]
-    host_path_nul: [u8; MAX_HOST_PATH_BYTES],
+    dir: OwnedFd,
     #[cfg(unix)]
-    host_path_len: usize,
+    name: blaze_screen::LineBuf<32>,
 }
 
 impl LiveSlotGuard {
@@ -165,8 +236,12 @@ impl LiveSlotGuard {
         workspace: &str,
         phase: &str,
     ) -> LiveSlotGuard {
-        let Some(dir) = open_live_dir(cx, fs, env) else {
-            return LiveSlotGuard::inert();
+        let live = match LiveDirectory::open(cx, fs, env) {
+            Ok(live) => live,
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::SlotOptional);
+                return Self::inert();
+            }
         };
         let (pid, ppid) = blaze_sys::current_pid_ppid();
         if pid == 0 {
@@ -209,31 +284,23 @@ impl LiveSlotGuard {
             return LiveSlotGuard::inert();
         }
 
-        #[cfg(unix)]
-        let mut host_path_nul = [0u8; MAX_HOST_PATH_BYTES];
-        #[cfg(unix)]
-        let host_path_len = if cx.is_simulated() {
-            // Simulated files must never cause host filesystem cleanup.
-            0
-        } else {
-            // Never publish a host slot that the guard cannot name during cleanup.
-            let Some(len) = format_host_slot_path(cx, env, name_buf.as_str(), &mut host_path_nul) else {
-                return Self::inert();
-            };
-            len
-        };
-
-        if write_slot_file(cx, &dir, name_buf.as_str(), &slot).is_err() {
-            return Self::inert();
-        }
-
-        LiveSlotGuard {
-            active: Some(ActiveSlot {
-                #[cfg(unix)]
-                host_path_nul,
-                #[cfg(unix)]
-                host_path_len,
-            }),
+        let result = publish_slot(cx, live.dir(), name_buf.as_str(), &slot, || {
+            #[cfg(unix)]
+            if !cx.is_simulated() {
+                return live.pin().map(Some);
+            }
+            Ok(None)
+        });
+        match result {
+            #[cfg(unix)]
+            Ok(Some(dir)) => Self { active: Some(ActiveSlot { dir, name: name_buf }) },
+            #[cfg(not(unix))]
+            Ok(Some(())) => Self::inert(),
+            Ok(None) => Self::inert(),
+            Err(err) => {
+                bstd::error::ignored(err, Ignore::SlotOptional);
+                Self::inert()
+            }
         }
     }
 }
@@ -246,15 +313,13 @@ impl Drop for LiveSlotGuard {
         #[cfg(not(unix))]
         let ActiveSlot {} = active;
         #[cfg(unix)]
-        if let Some(sys_path) = active.host_path_nul.get(..active.host_path_len)
-            .filter(|slice| slice.len() > 1)
-            .and_then(blaze_sys::Path::from_bytes_with_nul)
         {
-            if let Err(err) = blaze_sys::posix::proc::unlink_at(
-                blaze_sys::posix::io::CWD,
-                sys_path,
-                blaze_sys::posix::proc::Unlink::File,
-            ) {
+            let mut buf = [0u8; 32];
+            let removed = blaze_sys::Path::in_buffer(active.name.as_str().as_bytes(), &mut buf)
+                .and_then(|name| blaze_sys::posix::proc::unlink_at(
+                    active.dir.fd(), name, blaze_sys::posix::proc::Unlink::File,
+                ));
+            if let Err(err) = removed {
                 bstd::error::ignored(err, Ignore::SlotOptional);
             }
         }
@@ -300,16 +365,37 @@ pub fn valid_slot_name(file_name: &str, pid: u32) -> bool {
 
 /// Publishes a live slot under its PID filename.
 pub fn write_slot_file(cx: &Cx, dir: &Dir<ReadWrite>, file_name: &str, slot: &LiveSlot) -> Result<(), ()> {
+    publish_slot(cx, dir, file_name, slot, || Ok(()))
+        .map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))
+}
+
+fn publish_slot<T>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    file_name: &str,
+    slot: &LiveSlot,
+    prepare: impl FnOnce() -> Result<T, CliError>,
+) -> Result<T, CliError> {
     if !valid_slot_name(file_name, slot.pid) {
-        return Err(());
+        return Err(CliError::Text { what: "invalid live slot name" });
     }
-    let rel = Path::new(file_name).map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))?;
+    if !valid_slot_text(slot) {
+        return Err(CliError::Text { what: "control character in live slot" });
+    }
+    let rel = Path::new(file_name)?;
     let mut encoded = [0u8; SLOT_BYTES];
     slot.encode(&mut encoded);
     with_live_slot_lock(cx, dir, |lock| {
+        // Acquiring the lock creates the parent directory on first publication.
+        let prepared = prepare()?;
         lock.publish_unsynced(cx, &rel, &encoded)?;
-        Ok(())
-    }).map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))
+        Ok(prepared)
+    })
+}
+
+pub fn valid_slot_text(slot: &LiveSlot) -> bool {
+    [slot.phase_str(), slot.target_str(), slot.workspace_str()]
+        .iter().all(|text| !text.chars().any(char::is_control))
 }
 
 fn summarize_args<'a>(kind: LiveKind, args: &'a Args) -> (u8, &'a str, &'static str) {
@@ -384,9 +470,7 @@ pub fn load_user_theme<'a>(
     let mut raw = [0u8; MAX_THEME_TOML_BYTES + 1];
     #[cfg(unix)]
     let toml_text: Option<&str> = {
-        let mut path_buf = [0u8; 512];
-        build_theme_config_path(&var, &mut path_buf)
-            .and_then(|path| read_bounded_file(path, &mut raw))
+        read_theme(&var, &mut raw)
             .and_then(|len| raw.get(..len))
             .map(|bytes| {
                 core::str::from_utf8(bytes).map_err(|err| blaze_screen::ThemeParseError {
@@ -403,30 +487,29 @@ pub fn load_user_theme<'a>(
 }
 
 #[cfg(unix)]
-fn build_theme_config_path<'a, 'b>(
-    var: &impl Fn(&str) -> Option<&'a str>,
-    buf: &'b mut [u8; 512],
-) -> Option<blaze_sys::Path<'b>> {
-    let (base, suffix) = if let Some(xdg) = var("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        (xdg.as_bytes(), b"/blaze/theme.toml" as &[u8])
-    } else if let Some(home) = var("HOME").filter(|s| !s.is_empty()) {
-        (home.as_bytes(), b"/.config/blaze/theme.toml" as &[u8])
-    } else {
-        return None;
-    };
-    let end = base.len().checked_add(suffix.len())?;
-    let path = buf.get_mut(..=end)?;
-    path.get_mut(..base.len())?.copy_from_slice(base);
-    path.get_mut(base.len()..end)?.copy_from_slice(suffix);
-    *path.get_mut(end)? = 0;
-    blaze_sys::Path::from_bytes_with_nul(path)
+fn open_regular(dir: Fd, path: blaze_sys::Path<'_>) -> Result<OwnedFd, Errno> {
+    use blaze_sys::posix::proc::{S_IFMT, S_IFREG, stat_fd};
+    let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC)
+        .with(OpenFlags::NONBLOCK).with(OpenFlags::NO_FOLLOW);
+    let fd = openat(dir, path, flags, 0)?;
+    if stat_fd(fd.fd())?.st_mode & S_IFMT != S_IFREG {
+        return Err(Errno::Inval);
+    }
+    Ok(fd)
 }
 
 #[cfg(unix)]
-fn read_bounded_file(path: blaze_sys::Path<'_>, buf: &mut [u8]) -> Option<usize> {
-    use blaze_sys::posix::io::{OpenFlags, open, read};
-    let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NONBLOCK);
-    let fd = match open(path, flags, 0) {
+fn read_theme<'a>(var: &impl Fn(&str) -> Option<&'a str>, buf: &mut [u8]) -> Option<usize> {
+    let dir = if let Some(xdg) = var("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        pin_directory(xdg, &["blaze"])
+    } else {
+        pin_directory(var("HOME")?, &[".config", "blaze"])
+    };
+    let file = dir.and_then(|dir| {
+        let path = blaze_sys::Path::from_bytes_with_nul(b"theme.toml\0").ok_or(Errno::Inval)?;
+        open_regular(dir.fd(), path)
+    });
+    let fd = match file {
         Ok(fd) => fd,
         Err(Errno::NoEnt) => return None,
         Err(err) => {

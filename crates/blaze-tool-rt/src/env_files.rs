@@ -1,10 +1,10 @@
-//! Local lock and version cache reads shared by the startup warning and environment commands.
+//! Local lock and version cache reads and atomic sibling-tool file replacements.
 
 #![blaze::host_glue]
 
 use bstd::Cx;
 use bstd::env::Env;
-use bstd::fs::{Dir, Fs, FsKind, ReadWrite};
+use bstd::fs::{Confined, Dir, EntryKind, FileLock, Fs, FsError, FsKind, FsOp, ReadWrite};
 use bstd::mem::Bytes;
 use bstd::path::Path;
 
@@ -15,6 +15,47 @@ use crate::home::HomeRoot;
 pub const REPO_LOCK_FILE: &str = "blaze.lock";
 pub const GLOBAL_LOCK_FILE: &str = "env.lock";
 pub const LATEST_STABLE_FILE: &str = "latest-stable.json";
+pub const MAX_ENV_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const REPLACEMENT_LOCK_FILE: &str = ".blaze-write.lock";
+
+/// Lock beside the destination, so that commands working from different roots
+/// coordinate on the same inode. Keep that inode stable between writers.
+pub fn replacement_lock(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    path: &Path,
+) -> Result<FileLock, FsError> {
+    // Replacing the lock itself would split writers across two inodes.
+    let invalid_path = || FsError {
+        op: FsOp::Publish,
+        path: dir.name().clone(),
+        kind: FsKind::Confined(Confined::PrefixNotPath),
+    };
+    if path.file_name().eq_ignore_ascii_case(REPLACEMENT_LOCK_FILE) {
+        return Err(invalid_path());
+    }
+    let leaf = Path::new(REPLACEMENT_LOCK_FILE).map_err(|_| invalid_path())?;
+    let lock_path = match path.parent_str() {
+        Some(raw) => Path::new(raw).map_err(|_| invalid_path())?.join(&leaf),
+        None => leaf,
+    };
+    dir.lock_exclusive(cx, &lock_path)
+}
+
+/// The native Linux and macOS lock publisher walks from the root descriptor
+/// without following links, creates an exclusive sibling, and unlinks it on
+/// write, sync or rename failure.
+pub fn replace_synced(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), FsError> {
+    let lock = replacement_lock(cx, dir, path)?;
+    let result = lock.publish_synced(cx, path, bytes);
+    let unlock = lock.unlock(cx);
+    result.and(unlock)
+}
 
 /// Why `env_cmd` deliberately ignores optional cache/banner probes (never aborts a user command).
 #[derive(Clone, Copy)]
@@ -72,9 +113,32 @@ pub fn read_opt_file<'a, E>(
     arena: blaze_own::Arena<'a>,
 ) -> Result<Option<&'a str>, CliError<E>> {
     let path = Path::new(rel_name)?;
+    let stamp = dir.look(cx, &path)?;
+    match stamp.look.kind {
+        EntryKind::Gone => return Ok(None),
+        EntryKind::File => {}
+        EntryKind::Link | EntryKind::Dir | EntryKind::Other | EntryKind::Unknown => {
+            return Err(CliError::UsageText(crate::cli_util::format_usage_text(&format_args!(
+                "{rel_name} must be a regular file"
+            ))));
+        }
+    }
+    let len = match usize::try_from(stamp.look.len) {
+        Ok(len) if len <= MAX_ENV_FILE_BYTES => len,
+        Ok(_) | Err(_) => {
+            return Err(CliError::UsageText(crate::cli_util::format_usage_text(&format_args!(
+                "{rel_name} exceeds {MAX_ENV_FILE_BYTES} bytes"
+            ))));
+        }
+    };
     let mut bytes = Bytes::new_in(cx.frame(), "blaze-env file read");
-    match dir.read_all_confined(cx, &path, &mut bytes) {
-        Ok(_) => {
+    match dir.read_range_confined(cx, &path, 0, len + 1, &mut bytes) {
+        Ok(read) => {
+            if read != len || bytes.len() != len || dir.look(cx, &path)? != stamp {
+                return Err(CliError::UsageText(crate::cli_util::format_usage_text(&format_args!(
+                    "{rel_name} changed while reading"
+                ))));
+            }
             let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| {
                 CliError::UsageText(crate::cli_util::format_usage_text(&format_args!(
                     "invalid UTF-8 in {rel_name}"
@@ -86,7 +150,40 @@ pub fn read_opt_file<'a, E>(
                 )))
             })
         }
-        Err(error) if error.kind == FsKind::NotFound => Ok(None),
         Err(error) => Err(CliError::Fs(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::convert::Infallible;
+
+    #[test]
+    fn reject_oversized_env_file_before_reading_it() {
+        let io = bstd::Io::sim(40);
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let root = io.need_fs().expect("filesystem").root();
+        let file = root.name().child(REPO_LOCK_FILE).expect("file");
+        io.with_sim(|sim| sim.grow(&file, 1 << 40)).expect("simulation");
+        let read = read_opt_file::<Infallible>(&cx, &root, REPO_LOCK_FILE, cx.frame().arena());
+        assert!(matches!(read, Err(CliError::UsageText(msg)) if msg.as_str().contains("exceeds")));
+    }
+
+    #[test]
+    fn failed_replacement_keeps_previous_file_and_releases_lock() {
+        let io = bstd::Io::sim(41);
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let root = io.need_fs().expect("filesystem").root();
+        let path = bstd::path!("repo/blaze.lock");
+        let read = || read_opt_file::<Infallible>(&cx, &root, "repo/blaze.lock", cx.frame().arena());
+        assert_eq!(read().expect("absent"), None);
+        replace_synced(&cx, &root, &path, b"before").expect("first publish");
+        let reserved = bstd::path!("repo/.blaze-write.lock");
+        assert!(replace_synced(&cx, &root, &reserved, b"replacement").is_err());
+        assert!(replace_synced(&cx, &root.quota(1), &path, b"too long").is_err());
+        assert_eq!(read().expect("retained"), Some("before"));
+        replace_synced(&cx, &root, &path, b"ok").expect("lock released");
+        assert_eq!(read().expect("replaced"), Some("ok"));
     }
 }

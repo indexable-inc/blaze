@@ -1,14 +1,14 @@
 //! Zero-overhead noise directory pruning, file-type classification, project-root detection,
 //! and pre-compiled hierarchical `.gitignore` / `.ignore` rule evaluation.
 //!
-//! Every `.gitignore` rule is compiled ONCE when loaded into the fastest matcher variant:
+//! Each rule is classified once when loaded:
 //! `Exact` -> `Suffix` (`*.o`, `*.log`) -> `Prefix` (`build-*`) -> `Contains` (`*cache*`) ->
-//! `Glob` (complex `blaze_glob::Pattern` compiled once).
+//! `Glob` (iterative, allocation-free `blaze_glob::PathPattern`).
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
-use blaze_glob::Pattern;
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_glob::PathPattern;
+use blaze_own::{SharedAlloc, ThinStr, Vec as OwnVec};
 
 use crate::tokenize::{eq_ignore_ascii_case, file_extension};
 
@@ -246,22 +246,22 @@ enum MatchMode {
     Prefix,
     /// `*mid*` -> `target.contains(s)` in ~2 ns!
     Contains,
-    /// Complex glob compiled ONCE when `.gitignore` is parsed!
+    /// Complex or anchored glob with segment-aware wildcards.
     Glob,
 }
 
 fn has_glob_wildcard(s: &str) -> bool {
-    s.bytes().any(|b| b == b'*' || b == b'?' || b == b'[')
+    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
 }
 
 /// One pre-compiled `.gitignore` / `.ignore` rule.
 #[derive(Clone, Debug)]
 pub struct IgnoreRule<'a> {
     /// Directory prefix where this `.gitignore` lives (`""` for search root).
-    pub base_dir: OwnString<SharedAlloc<'a>>,
+    pub base_dir: ThinStr<SharedAlloc<'a>>,
     mode: MatchMode,
     /// Exact literal, suffix, prefix, contains substring, or raw glob pattern (for `MatchMode::Glob`).
-    literal: OwnString<SharedAlloc<'a>>,
+    literal: ThinStr<SharedAlloc<'a>>,
     pub negated: bool,
     pub dir_only: bool,
     pub anchored: bool,
@@ -269,13 +269,13 @@ pub struct IgnoreRule<'a> {
 
 impl<'a> IgnoreRule<'a> {
     #[inline(always)]
-    fn matches(&self, target: &str, alloc: SharedAlloc<'a>) -> bool {
+    fn matches(&self, target: &str) -> bool {
         match self.mode {
             MatchMode::Exact => target == self.literal.as_str(),
             MatchMode::Suffix => target.ends_with(self.literal.as_str()),
             MatchMode::Prefix => target.starts_with(self.literal.as_str()),
             MatchMode::Contains => target.contains(self.literal.as_str()),
-            MatchMode::Glob => match Pattern::new_in(self.literal.as_str(), alloc) {
+            MatchMode::Glob => match PathPattern::new(self.literal.as_str()) {
                 Ok(p) => p.matches(target),
                 Err(_) => false,
             },
@@ -295,11 +295,15 @@ impl<'a> IgnoreStack<'a> {
     }
 
     /// Parses and classifies lines of a `.gitignore` or `.ignore` file ONCE.
-    pub fn push_gitignore_bytes(&mut self, base_dir: &str, bytes: &[u8], alloc: SharedAlloc<'a>) {
-        let Ok(text) = core::str::from_utf8(bytes) else {
-            return;
+    pub fn push_gitignore_bytes(&mut self, base_dir: &str, bytes: &[u8], alloc: SharedAlloc<'a>) -> bool {
+        // A long directory prefix is shared by every rule and inherited stack.
+        let Ok(base_dir) = ThinStr::try_from_str_in(base_dir, alloc) else {
+            return false;
         };
-        for raw_line in text.lines() {
+        for bytes in bytes.split(|&b| b == b'\n') {
+            let Ok(raw_line) = core::str::from_utf8(bytes) else {
+                continue;
+            };
             let line = raw_line.trim_end_matches(['\r', ' ', '\t']);
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -324,6 +328,9 @@ impl<'a> IgnoreStack<'a> {
             let mut lit_slice = rest;
             if !has_glob_wildcard(rest) {
                 mode = MatchMode::Exact;
+            } else if anchored {
+                // A single star cannot cross a path separator, even in /*.log.
+                mode = MatchMode::Glob;
             } else if let Some(after_star) = rest.strip_prefix('*') {
                 if let Some(mid) = after_star.strip_suffix('*') {
                     if !mid.is_empty() && !has_glob_wildcard(mid) {
@@ -341,24 +348,27 @@ impl<'a> IgnoreStack<'a> {
                 }
             }
 
-            let mut literal = OwnString::new_in(alloc);
-            let _ = literal.try_push_str(lit_slice);
-            let mut bd = OwnString::new_in(alloc);
-            let _ = bd.try_push_str(base_dir);
-            let _ = self.rules.try_push(IgnoreRule {
-                base_dir: bd,
+            let Ok(literal) = ThinStr::try_from_str_in(lit_slice, alloc) else {
+                return false;
+            };
+            let rule = IgnoreRule {
+                base_dir: base_dir.clone(),
                 mode,
                 literal,
                 negated,
                 dir_only,
                 anchored,
-            });
+            };
+            if self.rules.try_push(rule).is_err() {
+                return false;
+            }
         }
+        true
     }
 
     /// Evaluates whether `rel_path` (with basename `leaf`, `is_dir`) is ignored by any rule.
     #[inline]
-    pub fn is_ignored(&self, rel_path: &str, leaf: &str, is_dir: bool, alloc: SharedAlloc<'a>) -> bool {
+    pub fn is_ignored(&self, rel_path: &str, leaf: &str, is_dir: bool, _alloc: SharedAlloc<'a>) -> bool {
         if self.rules.is_empty() {
             return false;
         }
@@ -387,7 +397,7 @@ impl<'a> IgnoreStack<'a> {
             } else {
                 leaf
             };
-            if rule.matches(target, alloc) {
+            if rule.matches(target) {
                 ignored = !rule.negated;
             }
         }

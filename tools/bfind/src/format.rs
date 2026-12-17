@@ -16,8 +16,8 @@ use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 
 use crate::rank::{ClusterKind, CorpusStats, EntryKind, MatchTags, RankedHit, SearchOutcome, ln_f32};
 use crate::tokenize::{
-    TokenIter, eq_ignore_ascii_case, file_extension, find_token_sequence_span_from, split_path,
-    starts_with_ignore_ascii_case, to_ascii_lowercase_in,
+    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, file_extension, find_literal,
+    find_token_sequence_span_from, split_path, starts_with_ignore_ascii_case, to_ascii_lowercase_in,
 };
 
 /// Peak-heat bold crimson TrueColor escape emitted for top-scoring match spans (`heat == 1.0`).
@@ -117,14 +117,6 @@ impl ColorSupport {
         }
         Self::Ansi16
     }
-}
-
-#[inline]
-fn contains_ignore_ascii_case(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return false;
-    }
-    hay.windows(needle.len()).any(|win| eq_ignore_ascii_case(win, needle))
 }
 
 /// 24-bit sRGB color triple for TrueColor ANSI formatting (zero heap allocations).
@@ -902,25 +894,33 @@ pub fn collect_highlight_spans<'a>(
         return spans;
     }
     let hay = text.as_bytes();
-    let hlen = hay.len();
 
-    for &term in terms {
+    'terms: for &term in terms {
+        if spans.len() >= MAX_SPANS {
+            break;
+        }
         let tb = term.as_bytes();
         let tlen = tb.len();
         if tlen == 0 {
             continue;
         }
         // 1. Direct substring matches (case-insensitive ASCII or case-sensitive).
-        if tlen <= hlen {
-            for (i, win) in hay.windows(tlen).enumerate() {
-                if spans.len() >= MAX_SPANS {
-                    break;
-                }
-                let hit = if case_sensitive { win == tb } else { eq_ignore_ascii_case(win, tb) };
-                if hit && text.is_char_boundary(i) && text.is_char_boundary(i + tlen) {
-                    let _ = spans.try_push((i, i + tlen));
+        // Keep overlapping occurrences, but bound restarts even if allocation fails.
+        let mut from = 0usize;
+        for _ in spans.len()..MAX_SPANS {
+            let Some(rest) = hay.get(from..) else { break };
+            if tlen > rest.len() {
+                break;
+            }
+            let Some(offset) = find_literal(rest, tb, case_sensitive) else { break };
+            let start = from + offset;
+            let end = start + tlen;
+            if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                if spans.try_push((start, end)).is_err() {
+                    break 'terms;
                 }
             }
+            from = start + 1;
         }
         // 2. Cross-style identifier-sequence / phrase matches (e.g. `"this is cool"` or `ThisIsCool`
         //    highlighting `this_is_cool`, `THIS_IS_COOL`, `this-is-cool`, `ThisIsCool`).
@@ -931,7 +931,9 @@ pub fn collect_highlight_spans<'a>(
                     break;
                 };
                 if text.is_char_boundary(sp.start) && text.is_char_boundary(sp.end) {
-                    let _ = spans.try_push((sp.start, sp.end));
+                    if spans.try_push((sp.start, sp.end)).is_err() {
+                        break 'terms;
+                    }
                 }
                 pos = sp.end.max(pos + 1);
             }
@@ -951,7 +953,9 @@ pub fn collect_highlight_spans<'a>(
                         starts_with_ignore_ascii_case(tb, tok_bytes)
                     };
                     if hit && text.is_char_boundary(tok.start) && text.is_char_boundary(tok.end) {
-                        let _ = spans.try_push((tok.start, tok.end));
+                        if spans.try_push((tok.start, tok.end)).is_err() {
+                            break 'terms;
+                        }
                     }
                 }
             }

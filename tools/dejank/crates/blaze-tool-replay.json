@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-replay",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -33,6 +33,15 @@
       "files": [
         "crates/blaze-tool-replay/src/replay_command.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Bound trace allocation and detect changing inputs.",
+      "mechanism": "Reject Windows stream and nested drive paths, require regular traces up to 256 MiB, decode the header before full allocation and verify confined read lengths and file stamps.",
+      "files": [
+        "crates/blaze-tool-replay/src/replay_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +53,7 @@
   "conclusions": [
     "Trace allocation bounds, header/EOF framing, and range checks hardened in H41 (#3924).",
     "Version handling and inspection-only flag validation closed in H91 (#3948); zero open P0/P1 findings.",
-    "Wave-4 H176 production panic-free and Stage-0 audit hardened untrusted trace decoding (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened untrusted trace decoding (#4048).",
+    "H216 covered trace paths, header validation and snapshot reads. No P0 or P1 findings remain."
   ]
 }

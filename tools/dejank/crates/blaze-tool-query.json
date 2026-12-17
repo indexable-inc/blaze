@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-query",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -36,6 +36,16 @@
       "files": [
         "crates/blaze-tool-query/src/query_command.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Validate branch components and top-level response fields.",
+      "mechanism": "Reject empty and dot branch components and bare carriage returns in JSON output. Use reader depth to distinguish top-level fields from nested keys and add regression cases.",
+      "files": [
+        "crates/blaze-tool-query/src/query_command.rs",
+        "crates/blaze-tool-query/src/tests/query_command_tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -47,6 +57,7 @@
   "conclusions": [
     "Auth logout, option ordering, response validation, and help/version behavior hardened in H41 (#3924).",
     "Contradictory response format header rejection closed in H91 (#3948); zero open P0/P1 findings.",
-    "Wave-4 H176 production panic-free and Stage-0 audit confirmed panic-free production code and exhaustive matches (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit confirmed panic-free production code and exhaustive matches (#4048).",
+    "H216 covered branch validation and JSON response handling. No P0 or P1 findings remain."
   ]
 }

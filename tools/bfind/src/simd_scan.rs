@@ -12,13 +12,13 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
-use blaze_memchr::{memchr, memchr2, memrchr};
+use blaze_memchr::{memchr, memrchr};
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::normalize::{ScriptKind, dominant_script, for_each_token};
 
 use crate::query::{MAX_TERMS, Query, QueryTerm};
 use crate::tokenize::{
-    find_token_sequence_span, find_token_sequence_span_from, is_token_end_boundary,
+    find_literal, find_literal_anchored, find_token_sequence_span, find_token_sequence_span_from, is_token_end_boundary,
     is_token_start_boundary,
 };
 
@@ -615,66 +615,45 @@ fn scan_term_simd(
         return;
     }
 
-    let anchor_idx = term.anchor_idx.min(nlen - 1);
-    let Some(&anchor) = needle.get(anchor_idx) else { return };
-    let anchor_lo = if case_sensitive { anchor } else { term.anchor_lo };
-    let anchor_hi = if case_sensitive { anchor } else { term.anchor_hi };
-    let same_case = anchor_lo == anchor_hi;
-
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = bytes.len() - (nlen - anchor_idx);
     let mut recorded_for_term = 0usize;
-
-    while search_from <= max_anchor_pos {
-        let Some(slice) = bytes.get(search_from..=max_anchor_pos) else { break };
-        let rel = if same_case {
-            memchr(anchor_lo, slice)
-        } else {
-            memchr2(anchor_lo, anchor_hi, slice)
-        };
-        let Some(rel_pos) = rel else {
+    let mut from = 0usize;
+    while let Some(rest) = bytes.get(from..) {
+        let Some(offset) = find_literal_anchored(rest, needle, case_sensitive, term.anchor_idx) else {
             break;
         };
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
+        let start = from + offset;
+        let end = start + nlen;
+        let left_ok = is_token_start_boundary(bytes, start);
+        let right_ok = is_token_end_boundary(bytes, end);
 
-        if matches_at(bytes, start, needle, case_sensitive) {
-            let end = start + nlen;
-            let left_ok = is_token_start_boundary(bytes, start);
-            let right_ok = is_token_end_boundary(bytes, end);
-
-            if out.first_offset == u32::MAX {
-                out.first_offset = u32::try_from(start).unwrap_or(u32::MAX);
-            }
-            if left_ok && right_ok {
-                out.exact_word += 1;
-            } else if left_ok {
-                out.prefix_word += 1;
-            } else {
-                out.substring += 1;
-            }
-
-            // Record up to 4 representative candidate positions per term (preferring exact matches).
-            if *cand_len < candidates.len() && (recorded_for_term < 3 || (left_ok && right_ok && recorded_for_term < 5)) {
-                let Some(slot) = candidates.get_mut(*cand_len) else { return };
-                *slot = CandidatePos {
-                    offset: start,
-                    clause_id: term.clause_id,
-                    is_exact: left_ok && right_ok,
-                    is_phrase: false,
-                };
-                *cand_len += 1;
-                recorded_for_term += 1;
-            }
-
-            if out.total() >= MAX_HITS_PER_TERM {
-                break;
-            }
-            // Advance past this match.
-            search_from = end + anchor_idx;
-        } else {
-            search_from = anchor_pos + 1;
+        if out.first_offset == u32::MAX {
+            out.first_offset = u32::try_from(start).unwrap_or(u32::MAX);
         }
+        if left_ok && right_ok {
+            out.exact_word += 1;
+        } else if left_ok {
+            out.prefix_word += 1;
+        } else {
+            out.substring += 1;
+        }
+
+        // Record up to 4 representative candidate positions per term (preferring exact matches).
+        if *cand_len < candidates.len() && (recorded_for_term < 3 || (left_ok && right_ok && recorded_for_term < 5)) {
+            let Some(slot) = candidates.get_mut(*cand_len) else { return };
+            *slot = CandidatePos {
+                offset: start,
+                clause_id: term.clause_id,
+                is_exact: left_ok && right_ok,
+                is_phrase: false,
+            };
+            *cand_len += 1;
+            recorded_for_term += 1;
+        }
+
+        if out.total() >= MAX_HITS_PER_TERM {
+            break;
+        }
+        from = end;
     }
 }
 
@@ -685,82 +664,23 @@ pub fn has_term_simd(bytes: &[u8], term: &QueryTerm<'_>, case_sensitive: bool) -
         return true;
     }
     let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
-    let nlen = needle.len();
-    if nlen == 0 || bytes.len() < nlen {
-        return false;
-    }
-    let anchor_idx = term.anchor_idx.min(nlen - 1);
-    let Some(&anchor) = needle.get(anchor_idx) else { return false };
-    let anchor_lo = if case_sensitive { anchor } else { term.anchor_lo };
-    let anchor_hi = if case_sensitive { anchor } else { term.anchor_hi };
-    let same_case = anchor_lo == anchor_hi;
-
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = bytes.len() - (nlen - anchor_idx);
-    while search_from <= max_anchor_pos {
-        let Some(slice) = bytes.get(search_from..=max_anchor_pos) else { return false };
-        let rel = if same_case {
-            memchr(anchor_lo, slice)
-        } else {
-            memchr2(anchor_lo, anchor_hi, slice)
-        };
-        let Some(rel_pos) = rel else {
-            return false;
-        };
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
-        if matches_at(bytes, start, needle, case_sensitive) {
-            return true;
-        }
-        search_from = anchor_pos + 1;
-    }
-    false
+    !needle.is_empty() && find_literal_anchored(bytes, needle, case_sensitive, term.anchor_idx).is_some()
 }
 
 /// Fast SIMD search for a quoted phrase (literal match first, then identifier-style token
 /// sequence when `!case_sensitive`, so `"this is cool"` matches `ThisIsCool`, `this_is_cool`,
 /// `THIS_IS_COOL`, `this-is-cool`, and `this is cool`).
 fn find_phrase_simd(bytes: &[u8], phrase_lower: &[u8], case_sensitive: bool) -> Option<usize> {
-    if let Some(off) = find_literal_phrase_simd(bytes, phrase_lower, case_sensitive) {
+    if phrase_lower.is_empty() {
+        return None;
+    }
+    if let Some(off) = find_literal(bytes, phrase_lower, case_sensitive) {
         return Some(off);
     }
     if !case_sensitive {
         return find_token_sequence_span(bytes, phrase_lower).map(|sp| sp.start);
     }
     None
-}
-
-fn find_literal_phrase_simd(bytes: &[u8], phrase_lower: &[u8], case_sensitive: bool) -> Option<usize> {
-    let nlen = phrase_lower.len();
-    if nlen == 0 || bytes.len() < nlen {
-        return None;
-    }
-    let anchor_idx = crate::tokenize::pick_rarest_byte_index(phrase_lower);
-    let lo = *phrase_lower.get(anchor_idx)?;
-    let hi = if !case_sensitive && lo.is_ascii_lowercase() { lo - 32 } else { lo };
-    let same = lo == hi;
-
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = bytes.len() - (nlen - anchor_idx);
-    while search_from <= max_anchor_pos {
-        let slice = bytes.get(search_from..=max_anchor_pos)?;
-        let rel = if same { memchr(lo, slice) } else { memchr2(lo, hi, slice) };
-        let rel_pos = rel?;
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
-        if matches_at(bytes, start, phrase_lower, case_sensitive) {
-            return Some(start);
-        }
-        search_from = anchor_pos + 1;
-    }
-    None
-}
-
-#[inline(always)]
-fn matches_at(bytes: &[u8], start: usize, needle: &[u8], case_sensitive: bool) -> bool {
-    bytes.get(start..).and_then(|tail| tail.get(..needle.len())).is_some_and(|sub| {
-        if case_sensitive { sub == needle } else { sub.eq_ignore_ascii_case(needle) }
-    })
 }
 
 #[inline]

@@ -13,7 +13,7 @@ use blaze_text::{DebugForm, Put, Show, Writes};
 use bstd::{
     cx::Cx,
     env::Env,
-    fs::{Content, Dir, Durable, EntryKind, FileMode, Fs, FsKind, ReadWrite, Unsynced},
+    fs::{Content, Dir, Durable, EntryKind, FileMode, Fs, ReadWrite, Unsynced},
     json::{Event, Reader},
     mem::{Bytes, Frame},
     path::Path,
@@ -29,7 +29,7 @@ pub struct RedactedToken(FixedString<MAX_OIDC_JWT_BYTES>);
 
 impl RedactedToken {
     pub fn parse(text: &str) -> Result<Self, AuthError> {
-        if text.is_empty()
+        if text.is_empty() || text.len() > MAX_OIDC_JWT_BYTES
             || text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
         {
             return Err(AuthError::InvalidToken);
@@ -284,6 +284,24 @@ pub fn save_auth_json(
         return Err(AuthError::InvalidJson);
     }
     let path = auth_path()?;
+    // A pinned Linux/macOS driver creates its exclusive sibling with mode
+    // 0600 and writes through that descriptor until rename. Other drivers
+    // need the explicit permission transition before any secret bytes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !cx.is_simulated() && home.native_bulk_anchor().is_some() {
+        crate::env_files::replace_synced(cx, home, &path, json.as_str().as_bytes())
+            .map_err(|_| AuthError::Write)?;
+        let stamp = home.look(cx, &path).map_err(|_| AuthError::Read)?;
+        if stamp.look.kind != EntryKind::File {
+            return Err(AuthError::NotAFile);
+        }
+        // A restrictive umask can remove owner permissions even at creation.
+        let mode = stamp.mode & 0o7777;
+        if mode != 0o600 {
+            return Err(AuthError::OpenMode { mode });
+        }
+        return Ok(());
+    }
     let nonce = rng.next_u64();
     let tmp_name = bstd::mem::format_in!(frame, ".auth.{nonce:016x}.tmp");
     let tmp_path = Path::new(tmp_name.as_str()).map_err(|_| AuthError::Write)?;
@@ -336,14 +354,13 @@ pub fn load_auth_json(cx: &Cx, home: &Dir<ReadWrite>, frame: &Frame) -> Result<O
         return Err(AuthError::InvalidJson);
     }
     let mut bytes = Bytes::new_in(frame, "Code DB credentials");
-    match home.read_range_confined(cx, &path, 0, MAX_AUTH_JSON_BYTES + 1, &mut bytes) {
+    match home.read_range_confined(cx, &path, 0, len + 1, &mut bytes) {
         Ok(read) => {
-            if read != len || home.look(cx, &path).map_err(|_| AuthError::Read)? != stamp {
+            if read != len || bytes.len() != len || home.look(cx, &path).map_err(|_| AuthError::Read)? != stamp {
                 return Err(AuthError::Read);
             }
             parse_auth_json(bytes.as_slice(), frame).map(Some)
         }
-        Err(error) if error.kind == FsKind::NotFound => Ok(None),
         Err(_) => Err(AuthError::Read),
     }
 }

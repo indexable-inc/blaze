@@ -5,7 +5,11 @@ use blaze_own::cap::String;
 
 use blaze_tool_rt::guarded::{Guarded, Scratch, format_into, guard};
 
-use super::{Format, Row, SizeReport, demangle::demangle};
+use super::{Format, MAX_REPORT_ROWS, Row, SizeReport, demangle::demangle};
+
+fn name_budget(file_bytes: usize) -> usize {
+    file_bytes.saturating_mul(8).min(bstd::json::Limits::SHIPPED.most_bytes)
+}
 
 pub(super) fn analyze<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<Guarded<'a, SizeReport>> {
     let total = u64::try_from(bytes.len()).ok()?;
@@ -103,7 +107,7 @@ fn rows<'a>(
     });
     blaze_tool_rt::guarded::dedup_sorted_by_key(&mut symbols, |s| (s.section, s.address, s.name));
     let Ok(file_bytes) = usize::try_from(total) else { return None };
-    let mut section_bytes = file_bytes.saturating_mul(8);
+    let mut section_bytes = name_budget(file_bytes);
     let mut report = SizeReport::new(total, format, alloc);
     report.0.symbols.reserve(symbols.len());
     for section_symbols in symbols.chunk_by(|a, b| a.section == b.section) {
@@ -150,7 +154,7 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
     if count > commands.len() / 8 {
         return None;
     }
-    let mut name_bytes = bytes.len().saturating_mul(8);
+    let mut name_bytes = name_budget(bytes.len());
     let mut sections = Scratch::new();
     let mut symtab = None;
     let mut image_header = None;
@@ -159,8 +163,8 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
         if len < 8 || !len.is_multiple_of(8) {
             return None;
         }
-        let (cmd, remaining) = commands.split_at_checked(len)?;
-        commands = remaining;
+        let cmd = commands.get(..len)?;
+        commands = commands.get(len..)?;
         match le32(cmd, 0)? {
             LC_SEGMENT_64 => {
                 let base = le64(cmd, 24)?;
@@ -174,6 +178,9 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
                     }
                 }
                 let entries = table(cmd, 72, index(le32(cmd, 64)?)?, 80)?;
+                if entries.len() / 80 > MAX_REPORT_ROWS - sections.len() {
+                    return None;
+                }
                 for entry in entries.chunks_exact(80) {
                     let mut name = display_name(fixed_name(span(entry, 16, 16)?));
                     name.0.push(',');
@@ -223,6 +230,9 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
                 return None;
             }
             if !name.is_empty() {
+                if symbols.len() >= MAX_REPORT_ROWS - sections.len() {
+                    return None;
+                }
                 symbols.push(Symbol { name, section, address, size: None });
             }
         }
@@ -286,7 +296,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
     let first = span(bytes, section_at, stride)?;
     let count = if count == 0 { usize::try_from(le64(first, 32)?).ok()? } else { count };
     let names_at = if names_at == SHN_XINDEX { index(le32(first, 40)?)? } else { usize::from(names_at) };
-    if count == 0 || le32(first, 4)? != 0 {
+    if count == 0 || count - 1 > MAX_REPORT_ROWS || le32(first, 4)? != 0 {
         return None;
     }
     if program_count == u16::MAX {
@@ -307,7 +317,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
         section_data(header)
     };
     let names = if names_at == 0 { None } else { Some(strings(names_at)?) };
-    let mut name_bytes = bytes.len().saturating_mul(8);
+    let mut name_bytes = name_budget(bytes.len());
     let mut sections = Scratch::new();
     let mut extended = Scratch::new();
     extended.resize(count, None);
@@ -387,6 +397,9 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
                 return None;
             }
             if !name.is_empty() {
+                if symbols.len() >= MAX_REPORT_ROWS - sections.len() {
+                    return None;
+                }
                 symbols.push(Symbol { name, section, address, size: Some(size) });
             }
         }
@@ -426,7 +439,7 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
         (entries, span(bytes, strings_at, len)?)
     };
     let section_headers = table(bytes, optional_at.checked_add(optional.len())?, usize::from(le16(coff, 2)?), 40)?;
-    let mut name_bytes = bytes.len().saturating_mul(8);
+    let mut name_bytes = name_budget(bytes.len());
     let mut sections = Scratch::new();
     for (number, entry) in section_headers.chunks_exact(40).enumerate() {
         let short = fixed_name(span(entry, 0, 8)?);
@@ -493,6 +506,9 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
             None
         };
         let address = owner.address.checked_add(value)?;
+        if symbols.len() >= MAX_REPORT_ROWS - sections.len() {
+            return None;
+        }
         symbols.push(Symbol { name, section, address, size: explicit });
     }
     rows(total, format, sections, symbols)
@@ -597,6 +613,8 @@ mod tests {
         put64(&mut bytes, 72, u64::MAX);
         assert!(analyze(&bytes, erased.handle()).is_none());
         put64(&mut bytes, 72, 208);
+        put32(&mut bytes, 36, 184);
+        assert!(analyze(&bytes, erased.handle()).is_none());
         put32(&mut bytes, 36, 0);
         assert!(analyze(&bytes, erased.handle()).is_none());
     }

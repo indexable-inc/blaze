@@ -2,22 +2,48 @@
 //! ([`args`]) whose refusals it renders: the two ends of a command the person runs.
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::fmt::{self, Write as _};
+use std::io::Write as _;
 
 pub mod args;
 
+const MAX_CAUSES: usize = 64;
+const MAX_BYTES: usize = 64 * 1024;
+
+struct Diagnostic(String);
+
+impl fmt::Write for Diagnostic {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let mut end = MAX_BYTES - self.0.len();
+        if text.len() <= end {
+            self.0.push_str(text);
+            return Ok(());
+        }
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.0.push_str(text.get(..end).ok_or(fmt::Error)?);
+        Err(fmt::Error)
+    }
+}
+
 /// Render `error: source: deeper source` without internal type or backtrace
-/// noise. This is suitable for terminal errors and language-binding exceptions.
+/// noise. Bound both cyclic source chains and oversized individual messages.
 #[must_use]
 pub fn format(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
+    let mut message = Diagnostic(String::new());
+    let mut cause = error;
+    for depth in 0..MAX_CAUSES {
+        let separator = if depth == 0 { "" } else { ": " };
+        if write!(message, "{separator}{cause}").is_err() {
+            message.0.push_str("…");
+            return message.0;
+        }
+        let Some(next) = cause.source() else { return message.0 };
+        cause = next;
     }
-    message
+    message.0.push_str(": …");
+    message.0
 }
 
 /// Run a CLI body, render any chained error with its command prefix, and
@@ -39,6 +65,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::format;
+
+    #[derive(Debug)]
+    struct Cycle;
+
+    impl std::fmt::Display for Cycle {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("loop")
+        }
+    }
+
+    impl std::error::Error for Cycle {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn truncates_cycles_and_large_unicode_messages() {
+        assert_eq!(format(&Cycle), "loop: ".repeat(super::MAX_CAUSES) + "…");
+        let error = std::io::Error::other("界".repeat(super::MAX_BYTES));
+        let message = format(&error);
+        assert!(message.ends_with('…'));
+        assert!(message.len() <= super::MAX_BYTES + '…'.len_utf8());
+    }
 
     #[derive(Debug)]
     struct Layer {

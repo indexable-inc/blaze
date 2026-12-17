@@ -286,6 +286,7 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
         Command::Query { rules, paths, relation, json } => {
             let analysis = load(rules, paths)?;
             let selected = select(&analysis, relation.as_deref())?;
+            check_query_output(&analysis, &selected, *json)?;
             if *json {
                 print_json(&analysis, &selected, alloc)?;
             } else {
@@ -337,6 +338,10 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
 fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
     let files = &analysis.corpus.files;
     let rewrites = analysis.rewritten();
+    let expected = analysis.edits.iter().map(|edit| edit.file).collect::<std::collections::BTreeSet<_>>();
+    if rewrites.len() != expected.len() {
+        return Err(Error::InvalidOutput("could not apply every file's edits"));
+    }
     let mut seen = std::collections::BTreeMap::new();
     let mut pending = Vec::new();
     for fixed in &rewrites {
@@ -346,7 +351,7 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
             .map_err(|_| fail(io::Error::other("rewrite has no original in the corpus")))?;
         let original = files.get(index)
             .ok_or_else(|| fail(io::Error::other("invalid original file index")))?;
-        let meta = fs::symlink_metadata(&fixed.path).map_err(fail)?;
+        let meta = original.rewrite_metadata().map_err(fail)?;
         check_snapshot(&original.metadata, &meta).map_err(fail)?;
         #[cfg(unix)]
         let key = (meta.dev(), meta.ino());
@@ -403,6 +408,8 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
     options.create_new(true).write(true);
     #[cfg(unix)]
     options.mode(0o600);
+    #[cfg(target_os = "macos")]
+    options.custom_flags(0x2000_0000); // O_NOFOLLOW_ANY
     for nonce in 0..128 {
         let temp = path.with_file_name(format!(".astlog-{}-{nonce}.tmp", std::process::id()));
         match options.open(&temp) {
@@ -423,6 +430,32 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
     let mut locked = original.open_for_rewrite()?;
     locked.lock()?;
     check_snapshot(meta, &locked.metadata()?)?;
+    check_snapshot(meta, &original.rewrite_metadata()?)?;
+    #[cfg(unix)]
+    let directory = {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x2000_0000); // O_NOFOLLOW_ANY
+        #[cfg(target_os = "linux")]
+        options.custom_flags(0o4000); // O_NONBLOCK
+        let directory = options.open(parent)?;
+        if !directory.metadata()?.is_dir() {
+            return Err(Error::other("rewrite parent is no longer a directory"));
+        }
+        directory
+    };
+    // On Linux keep both names relative to the opened directory through rename and
+    // cleanup, even if another process moves an ancestor in the meantime.
+    #[cfg(target_os = "linux")]
+    let anchored = {
+        use std::os::fd::AsRawFd;
+        let name = path.file_name().ok_or_else(|| Error::other("missing rewrite filename"))?;
+        PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name)
+    };
+    #[cfg(target_os = "linux")]
+    let path = anchored.as_path();
     check_snapshot(meta, &fs::symlink_metadata(path)?)?;
     let (temp, mut file) = create_temp(path)?;
     let mut publish = || {
@@ -434,6 +467,7 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
             }
         }
         file.write_all(content.as_bytes())?;
+        file.flush()?;
         file.set_permissions(meta.permissions())?;
         file.sync_all()?;
         let replacement = file.metadata()?;
@@ -454,22 +488,39 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
         }
         check_snapshot(&replacement, &fs::symlink_metadata(&temp)?)?;
         check_snapshot(meta, &locked.metadata()?)?;
+        check_snapshot(meta, &original.rewrite_metadata()?)?;
+        #[cfg(target_os = "linux")]
         check_snapshot(meta, &fs::symlink_metadata(path)?)?;
         fs::rename(&temp, path)
     };
     if let Err(source) = publish() {
-        if let Err(cleanup) = fs::remove_file(&temp) {
+        let cleanup = || -> io::Result<()> {
+            #[cfg(unix)]
+            {
+                let named = fs::symlink_metadata(&temp)?;
+                let created = file.metadata()?;
+                if named.dev() != created.dev() || named.ino() != created.ino() {
+                    return Err(Error::other("temporary file was replaced"));
+                }
+            }
+            fs::remove_file(&temp)
+        };
+        if let Err(cleanup) = cleanup() {
             return Err(Error::other(format!(
                 "{source}, also failed to remove {}: {cleanup}", temp.display()
             )));
         }
         return Err(source);
     }
+    #[cfg(unix)]
+    directory.sync_all().map_err(|source| Error::new(
+        source.kind(), format!("replacement published but parent directory sync failed: {source}"),
+    ))?;
     Ok(())
 }
 
 fn load(rules: &Path, paths: &[PathBuf]) -> Result<Analysis, Error> {
-    let source = std::fs::read_to_string(rules)
+    let source = astlog_core::read_rules(rules)
         .map_err(|source| Error::ReadRules { path: rules.to_path_buf(), source })?;
     Ok(astlog_core::analyze(&source, paths)?)
 }
@@ -508,6 +559,7 @@ fn print_findings_text(findings: &[Finding]) -> io::Result<()> {
 /// `{"rule","severity","message","file","line","column","endLine",
 /// "endColumn","text"}` objects.
 fn print_findings_json(findings: &[Finding], alloc: Alloc<'static>) -> Result<(), Error> {
+    check_findings_json(findings.iter().map(|finding| (finding, "")))?;
     let mut rows = blaze_own::Vec::with_capacity_in(findings.len(), alloc);
     for finding in findings {
         rows.push(finding_json(finding, alloc));
@@ -562,6 +614,7 @@ fn print_suppressed_text(suppressed: &[SuppressedFinding]) -> io::Result<()> {
 /// The `suppressions --json` shape: the `scan --json` fields plus the
 /// suppressing comment's line and text.
 fn print_suppressed_json(suppressed: &[SuppressedFinding], alloc: Alloc<'static>) -> Result<(), Error> {
+    check_findings_json(suppressed.iter().map(|entry| (&entry.finding, entry.comment_text.as_str())))?;
     let mut rows = blaze_own::Vec::with_capacity_in(suppressed.len(), alloc);
     for entry in suppressed {
         let mut row = finding_json(&entry.finding, alloc);
@@ -597,6 +650,64 @@ fn node_parts(analysis: &Analysis, node: NodeRef) -> Result<(&Path, &NodeInfo, &
     let info = file.nodes.get(node.node).ok_or(Error::InvalidOutput("invalid node index"))?;
     let text = file.text.get(info.start..info.end).ok_or(Error::InvalidOutput("invalid node span"))?;
     Ok((&file.path, info, text))
+}
+
+// Charge raw bytes before scanning them. A JSON control byte can take six bytes.
+fn charge_output(remaining: &mut usize, overhead: usize, bytes: &[u8], json: bool) -> Result<(), Error> {
+    let limit = || Error::InvalidOutput("output exceeds storage limit");
+    *remaining = remaining.checked_sub(overhead).and_then(|n| n.checked_sub(bytes.len()))
+        .ok_or_else(limit)?;
+    if json {
+        for &byte in bytes {
+            let extra = match byte {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+                0..=31 => 5,
+                _ => 0,
+            };
+            *remaining = remaining.checked_sub(extra).ok_or_else(limit)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_findings_json<'a>(entries: impl Iterator<Item = (&'a Finding, &'a str)>) -> Result<(), Error> {
+    let mut remaining = 128usize << 20;
+    for (finding, comment) in entries {
+        charge_output(&mut remaining, 768, finding.file.as_os_str().as_encoded_bytes(), true)?;
+        for text in [finding.rule.as_str(), &finding.message, &finding.text, comment] {
+            charge_output(&mut remaining, 0, text.as_bytes(), true)?;
+        }
+    }
+    Ok(())
+}
+
+// A cheap NodeRef can expand into the entire file, repeated across many rows.
+fn check_query_output(analysis: &Analysis, selected: &[(&str, &Relation)], json: bool) -> Result<(), Error> {
+    let mut remaining = 128usize << 20;
+    for &(name, relation) in selected {
+        if json {
+            charge_output(&mut remaining, 128, name.as_bytes(), true)?;
+        }
+        for row in relation.rows() {
+            charge_output(&mut remaining, 128, if json { &[] } else { name.as_bytes() }, false)?;
+            for (column, value) in relation.columns.iter().zip(row) {
+                charge_output(&mut remaining, 128, column.as_bytes(), json)?;
+                match value {
+                    Value::Node(node) => {
+                        let (path, info, text) = node_parts(analysis, *node)?;
+                        charge_output(&mut remaining, 768, path.as_os_str().as_encoded_bytes(), json)?;
+                        if json {
+                            charge_output(&mut remaining, 0, info.kind.as_bytes(), true)?;
+                        }
+                        charge_output(&mut remaining, 0, text.as_bytes(), json)?;
+                    }
+                    Value::Text(text) => charge_output(&mut remaining, 0, text.as_bytes(), json)?,
+                    Value::Int(_) => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn render_value(analysis: &Analysis, value: &Value) -> Result<String, Error> {
@@ -677,6 +788,36 @@ mod tests {
     use astlog_core::{Finding, Severity};
 
     use super::blocking_count;
+
+    #[test]
+    fn output_budget_counts_json_escapes() {
+        let mut remaining = 8;
+        assert!(super::charge_output(&mut remaining, 0, b"\0\n", true).is_ok());
+        assert_eq!(remaining, 0);
+        assert!(super::charge_output(&mut remaining, 0, b"x", true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_replaces_one_inode_and_refuses_a_stale_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = std::env::temp_dir().canonicalize()?
+            .join(format!("astlog-rewrite-{}.rs", std::process::id()));
+        let mut source = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        source.write_all(b"fn before() {}")?;
+        drop(source);
+        let corpus = astlog_core::Corpus::load(std::slice::from_ref(&path))?;
+        let original = corpus.files.first().ok_or("missing source")?;
+        super::write_fixed(original, "fn after() {}")?;
+        assert_ne!(original.metadata.ino(), fs::metadata(&path)?.ino());
+        assert!(super::write_fixed(original, "stale").is_err());
+        assert_eq!(fs::read_to_string(&path)?, "fn after() {}");
+        fs::remove_file(path)?;
+        Ok(())
+    }
 
     fn finding(severity: Severity) -> Finding {
         Finding {

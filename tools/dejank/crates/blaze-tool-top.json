@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-top",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -35,6 +35,16 @@
       "files": [
         "crates/blaze-tool-top/src/top_command.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Protect live slot scans from unsafe text and stale deletion.",
+      "mechanism": "Use LiveDirectory for confined listings, validate slot text and reap only unchanged records. Exercise invalid text, lock contention and replacement during scanning.",
+      "files": [
+        "crates/blaze-tool-top/src/live_slot.rs",
+        "crates/blaze-tool-top/src/top_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -46,6 +56,7 @@
   "conclusions": [
     "Corrupt slot handling, linear PID lookup, clock/terminal bounds, and telemetry error propagation landed in H41 (#3924).",
     "Serialized stale-slot cleanup, lock-file scan exclusion, process identity checks, and Ctrl-C exit 130 closed in H91 (#3948); zero open P0/P1 findings.",
-    "Wave-4 H176 production panic-free and Stage-0 audit hardened host sampling and TUI timeout conversions (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened host sampling and TUI timeout conversions (#4048).",
+    "H216 covered live slot display and reaping. No P0 or P1 findings remain."
   ]
 }

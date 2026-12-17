@@ -28,17 +28,24 @@ impl Args {
     ///
     /// # Errors
     ///
-    /// [`ArgError::NotUnicode`] for an argument that is not UTF-8.
+    /// See [`Self::new`] for encoding and size errors.
     pub fn from_env() -> Result<Self, ArgError> {
         Self::new(std::env::args_os().skip(1))
     }
 
     /// # Errors
     ///
-    /// [`ArgError::NotUnicode`] for an argument that is not UTF-8.
+    /// [`ArgError::NotUnicode`] for an argument that is not UTF-8, or
+    /// [`ArgError::TooLarge`] if the argument list exceeds the storage budget.
     pub fn new(args: impl IntoIterator<Item = OsString>) -> Result<Self, ArgError> {
         let mut items = Vec::new();
+        // Include the slot so even a stream of empty arguments has a finite cost.
+        let mut remaining = 8 * 1024 * 1024usize;
         for (at, arg) in args.into_iter().enumerate() {
+            remaining = remaining
+                .checked_sub(std::mem::size_of::<Option<String>>())
+                .and_then(|left| left.checked_sub(arg.capacity()))
+                .ok_or(ArgError::TooLarge)?;
             let arg = arg.into_string().map_err(|arg| ArgError::NotUnicode { at: at + 1, arg })?;
             items.push(Some(arg));
         }
@@ -148,6 +155,7 @@ fn is_flag(arg: &str) -> bool {
 /// A command line its command does not accept.
 #[derive(Debug)]
 pub enum ArgError {
+    TooLarge,
     /// Argument `at` (1-based, after the program name) is not UTF-8.
     NotUnicode { at: usize, arg: OsString },
     UnknownFlag { flag: String },
@@ -166,6 +174,7 @@ pub enum ArgError {
 impl fmt::Display for ArgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::TooLarge => f.write_str("argument list exceeds 8 MiB storage limit"),
             Self::NotUnicode { at, arg } => write!(f, "argument {at} is not UTF-8: {arg:?}"),
             Self::UnknownFlag { flag } => write!(f, "unknown flag `{flag}`"),
             Self::MissingValue { flag } => write!(f, "`{flag}` needs a value"),
@@ -189,6 +198,12 @@ mod tests {
 
     fn args(line: &[&str]) -> Args {
         Args::new(line.iter().map(Into::into)).expect("UTF-8 arguments")
+    }
+
+    #[test]
+    fn rejects_excessive_argument_storage() {
+        let arg = std::ffi::OsString::with_capacity(8 * 1024 * 1024);
+        assert!(matches!(Args::new([arg]), Err(ArgError::TooLarge)));
     }
 
     #[test]

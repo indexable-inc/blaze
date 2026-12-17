@@ -9,7 +9,7 @@
 //! - **Thin driver** (`command`, `read_target`, `drive_deploy`): parses CLI args through
 //!   `bstd::cli::parse_in(&BLAZE_APP, ...)`, reads `BLAZE_DEPLOY_URL`/`IX_HOST` and
 //!   `BLAZE_DEPLOY_TOKEN`/`IX_TOKEN` only from the explicit `env: Option<&bstd::env::Env>` capability,
-//!   walks the project via bounded `bstd::fs::Dir::walk`, and drives either the 3-step source sync
+//!   walks the project via bounded `checkout::walk_confined`, and drives either the 3-step source sync
 //!   protocol (`/_deploy/negotiate` -> optional `/_deploy/upload` -> `/_deploy/build`) or the `/v1/*`
 //!   binary/control endpoints over `bstd::requests::Http::over` (plain `http://<ip>:<port>`) or
 //!   `blaze-http` (`https://` / DNS hostnames under `feature = "fetch"`), chosen once up front with
@@ -34,7 +34,7 @@ use bstd::cx::Cx;
 use bstd::data::Value;
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, EntryKind, Fs, FsError, ReadWrite, WalkError, WalkLimits};
+use bstd::fs::{Dir, EntryKind, Fs, FsError, ReadWrite, WalkLimits};
 use bstd::json::{Event, Limits as JsonLimits, Str as JsonStr, Writer as JsonWriter, read_in as read_json_in};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::net::Net;
@@ -76,6 +76,10 @@ const MAX_DEPLOY_FILE_BYTES: u64 = 16 << 20;
 const MAX_DEPLOY_TOTAL_BYTES: u64 = 128 << 20;
 /// Maximum byte length of a server HTTP response body (4 MiB, rule 18).
 const MAX_RESPONSE_BYTES: usize = 4 << 20;
+const RESPONSE_LIMITS: JsonLimits = JsonLimits {
+    most_bytes: MAX_RESPONSE_BYTES,
+    ..JsonLimits::SHIPPED
+};
 /// Maximum number of HTTP exchanges in one deploy session: negotiate + upload + build (rule 18).
 const MAX_PROTOCOL_STEPS: usize = 3;
 /// Per-request network deadline (rule 18).
@@ -592,9 +596,14 @@ pub(crate) fn is_valid_relative_posix_path(rel_path: &str) -> bool {
 /// - Must be a valid relative POSIX path with zero excluded directory components
 ///   (`.git`, `target`, `.blaze`, `node_modules`).
 /// - Includes top-level `Cargo.toml`, `Cargo.lock`, `build.rs`, and all regular files under
-///   `src/**` and `crates/**`.
+///   `src/**` and `crates/**` except persistent local writer locks.
 pub(crate) fn should_include_path(rel_path: &str) -> bool {
     if !is_valid_relative_posix_path(rel_path) {
+        return false;
+    }
+    if rel_path.rsplit('/').next().is_some_and(|leaf| {
+        leaf.eq_ignore_ascii_case(blaze_tool_rt::env_files::REPLACEMENT_LOCK_FILE)
+    }) {
         return false;
     }
     let mut parts = rel_path.split('/');
@@ -982,7 +991,7 @@ pub(crate) fn encode_build_request_in<'a>(
 
 /// Extracts `"error"` (and optional `"detail"`) from a JSON error body, or falls back to trimmed UTF-8 text.
 fn extract_error_reason(body: &[u8], alloc: Alloc<'_>) -> std::string::String {
-    if let Ok(Value::Map(ref map)) = read_json_in(body, JsonLimits::SHIPPED, alloc) {
+    if let Ok(Value::Map(ref map)) = read_json_in(body, RESPONSE_LIMITS, alloc) {
         if let Some(Value::Text(err)) = map.get("error") {
             let message = err.as_str().trim();
             if !message.is_empty() {
@@ -1065,7 +1074,7 @@ pub(crate) fn decode_negotiate_response_in<'a>(
     body: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<Scratch<'a, FileDigest>, DeployError> {
-    let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::Negotiate,
         detail: std::format!("invalid JSON in negotiate response: {err}"),
     })?;
@@ -1120,7 +1129,7 @@ fn decode_upload_receipt(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::Upload,
         detail: std::format!("invalid JSON in upload response: {err}"),
     })?;
@@ -1175,7 +1184,7 @@ pub(crate) fn decode_build_response_in<'a>(
         });
     }
     let endpoint = DeployEndpoint::Build;
-    let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
         endpoint,
         detail: std::format!("invalid JSON in build response: {err}"),
     })?;
@@ -1487,7 +1496,7 @@ pub(crate) fn decode_binary_deploy_response_in<'a>(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::V1Deploy,
         detail: std::format!("invalid JSON in /v1/deploy response: {err}"),
     })?;
@@ -1592,7 +1601,7 @@ pub(crate) fn decode_rollback_response_in<'a>(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::V1Rollback,
         detail: std::format!("invalid JSON in /v1/rollback response: {err}"),
     })?;
@@ -1680,7 +1689,7 @@ pub(crate) fn decode_services_response_in<'a>(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::V1Services,
         detail: std::format!("invalid JSON in /v1/services response: {err}"),
     })?;
@@ -1697,7 +1706,8 @@ pub(crate) fn decode_services_response_in<'a>(
             detail: owned_heap("/v1/services response missing required `services` array"),
         });
     };
-    let mut services = with alloc = alloc { Scratch::with_capacity(items.len()) };
+    // Validate each record before allocating its much larger decoded representation.
+    let mut services = with alloc = alloc { Scratch::new() };
     for (idx, item) in items.iter().enumerate() {
         let Value::Map(smap) = item else {
             return Err(DeployError::Protocol {
@@ -1801,7 +1811,7 @@ fn open_project_dir(
         if rel_str.is_empty() {
             return Err(DeployError::Usage("cannot deploy `/` directly; pass a project directory"));
         }
-        let rel = Path::new(rel_str).map_err(DeployError::Path)?;
+        let rel = crate::checkout::checked_path(rel_str).map_err(DeployError::Path)?;
         return fs.home(cx, "/", &rel).map_err(|err| DeployError::WalkLimit {
             why: std::format!("cannot open `{raw}`: {err}"),
         });
@@ -1819,24 +1829,27 @@ fn read_file_bounded<'a>(
     rel: &Path,
     alloc: Alloc<'a>,
 ) -> Result<Scratch<'a, u8>, DeployError> {
-    let before = dir.stat(cx, rel).map_err(DeployError::Fs)?
-        .ok_or_else(|| DeployError::WalkLimit { why: std::format!("{} disappeared", rel.as_str()) })?;
-    if before.len > MAX_DEPLOY_FILE_BYTES {
+    let before = dir.look(cx, rel).map_err(DeployError::Fs)?;
+    if before.look.kind != EntryKind::File {
+        return Err(DeployError::WalkLimit {
+            why: std::format!("{} must be a regular file, found {:?}", rel.as_str(), before.look.kind),
+        });
+    }
+    if before.look.len > MAX_DEPLOY_FILE_BYTES {
         return Err(DeployError::FileTooLarge {
             path: owned_heap(rel.as_str()),
-            size: before.len,
+            size: before.look.len,
             max: MAX_DEPLOY_FILE_BYTES,
         });
     }
-    // The confined reader reserves one extra byte to detect a file that grew.
-    // Keep that probe outside the accepted payload size.
-    let capacity = usize::try_from(MAX_DEPLOY_FILE_BYTES + 1)
+    // Bound the driver request too, even if the file grows between stat and open.
+    let probe = usize::try_from(before.look.len + 1)
         .map_err(|_| DeployError::Usage("file limit exceeds address space"))?;
-    let scratch = Frame::with_reserve(capacity, Tag::Other).map_err(|err| DeployError::WalkLimit {
+    let scratch = Frame::with_reserve(probe.max(4096), Tag::Other).map_err(|err| DeployError::WalkLimit {
         why: std::format!("cannot reserve file buffer: {err}"),
     })?;
     let mut bytes = Bytes::new_in(&scratch, "deploy source file");
-    let read = dir.read_all_confined(cx, rel, &mut bytes).map_err(DeployError::Fs)?;
+    let read = dir.read_range_confined(cx, rel, 0, probe, &mut bytes).map_err(DeployError::Fs)?;
     let size = u64::try_from(read).map_err(|_| DeployError::Usage("file size exceeds u64"))?;
     if size > MAX_DEPLOY_FILE_BYTES {
         return Err(DeployError::FileTooLarge {
@@ -1845,8 +1858,8 @@ fn read_file_bounded<'a>(
             max: MAX_DEPLOY_FILE_BYTES,
         });
     }
-    if read != bytes.len() || size != before.len
-        || dir.stat(cx, rel).map_err(DeployError::Fs)? != Some(before)
+    if read != bytes.len() || size != before.look.len
+        || dir.look(cx, rel).map_err(DeployError::Fs)? != before
     {
         return Err(DeployError::WalkLimit {
             why: std::format!("{} changed while reading", rel.as_str()),
@@ -1855,7 +1868,7 @@ fn read_file_bounded<'a>(
     Ok(with alloc = alloc { copy_bytes(bytes.as_slice()) })
 }
 
-/// Walks the project directory deterministically using bounded `Dir::walk` and builds a
+/// Walks the project directory deterministically using bounded no-follow listings and builds a
 /// [`DeploySnapshot`].
 fn read_project_snapshot<'a>(
     cx: &Cx,
@@ -1866,75 +1879,61 @@ fn read_project_snapshot<'a>(
 ) -> Result<DeploySnapshot<'a>, DeployError> {
     let mut paths = with alloc = alloc { crate::guarded::Scratch::new() };
 
-    let walk_res = dir.walk(cx, None, WALK_LIMITS, frame, |entries, enter| -> Result<(), DeployError> {
-        let is_root = entries.folder().is_none();
-        for i in 0..entries.len() {
-            let name = entries.name(i);
-            match entries.kind(i) {
-                EntryKind::Dir => {
-                    if is_excluded_dir(name) {
-                        continue;
-                    }
-                    if is_root {
-                        // A directory in a manifest slot must not turn the project
-                        // into a manifest-free deployment with a different app name.
-                        if should_include_path(name) {
-                            return Err(DeployError::WalkLimit {
-                                why: std::format!("{name} must be a regular file, found a directory"),
-                            });
-                        }
-                        if matches!(name, "src" | "crates") {
-                            enter.enter(i);
-                        }
-                    } else {
-                        enter.enter(i);
-                    }
+    use crate::checkout::{WalkFailure, walk_confined};
+    let walk = walk_confined(cx, dir, None, WALK_LIMITS, frame, |path, kind, size| {
+        let name = path.file_name();
+        let is_root = path.parent_str().is_none();
+        match kind {
+            EntryKind::Dir => {
+                if is_root && should_include_path(name) {
+                    return Err(DeployError::WalkLimit {
+                        why: std::format!("{name} must be a regular file, found a directory"),
+                    });
                 }
-                EntryKind::File => {
-                    let path = entries.path(i).map_err(DeployError::Path)?;
-                    if !is_root && !is_valid_relative_posix_path(path.as_str()) {
-                        return Err(DeployError::InvalidSnapshotPath { path: owned_heap(path.as_str()) });
-                    }
-                    if !should_include_path(path.as_str()) {
-                        continue;
-                    }
-                    if paths.len() >= MAX_DEPLOY_FILES {
-                        return Err(DeployError::TooManyFiles {
-                            count: paths.len() + 1,
-                            max: MAX_DEPLOY_FILES,
-                        });
-                    }
-                    if entries.len_of(i) > MAX_DEPLOY_FILE_BYTES {
-                        return Err(DeployError::FileTooLarge {
-                            path: owned_heap(path.as_str()),
-                            size: entries.len_of(i),
-                            max: MAX_DEPLOY_FILE_BYTES,
-                        });
-                    }
-                    with alloc = alloc { paths.push(path); }
+                return Ok(!is_excluded_dir(name) && (!is_root || matches!(name, "src" | "crates")));
+            }
+            EntryKind::File => {
+                if !is_root && !is_valid_relative_posix_path(path.as_str()) {
+                    return Err(DeployError::InvalidSnapshotPath { path: owned_heap(path.as_str()) });
                 }
-                EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {
-                    if !is_root || matches!(name, "Cargo.toml" | "Cargo.lock" | "build.rs" | "src" | "crates") {
-                        let path = entries.path(i).map_err(DeployError::Path)?;
-                        return Err(DeployError::WalkLimit {
-                            why: std::format!("{} is not a stable regular file or directory", path.as_str()),
-                        });
-                    }
+                if !should_include_path(path.as_str()) {
+                    return Ok(false);
+                }
+                if paths.len() >= MAX_DEPLOY_FILES {
+                    return Err(DeployError::TooManyFiles {
+                        count: paths.len() + 1,
+                        max: MAX_DEPLOY_FILES,
+                    });
+                }
+                if size > MAX_DEPLOY_FILE_BYTES {
+                    return Err(DeployError::FileTooLarge {
+                        path: owned_heap(path.as_str()),
+                        size,
+                        max: MAX_DEPLOY_FILE_BYTES,
+                    });
+                }
+                with alloc = alloc { paths.push(path); }
+            }
+            EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {
+                if !is_root || matches!(name, "Cargo.toml" | "Cargo.lock" | "build.rs" | "src" | "crates") {
+                    return Err(DeployError::WalkLimit {
+                        why: std::format!("{} is not a stable regular file or directory", path.as_str()),
+                    });
                 }
             }
         }
-        Ok(())
+        Ok(false)
     });
-
-    match walk_res {
-        Ok(_) => {}
-        Err(WalkError::Fs(err)) => return Err(DeployError::Fs(err)),
-        Err(WalkError::Name(err)) => return Err(DeployError::Path(err)),
-        Err(WalkError::Visit(err)) => return Err(err),
-        Err(other @ (WalkError::Limit { .. } | WalkError::NotAFolder { .. } | WalkError::NoSuchEntry { .. })) => {
-            return Err(DeployError::WalkLimit { why: std::format!("{other}") });
-        }
-    }
+    walk.map_err(|error| match error {
+        WalkFailure::Fs(err) => DeployError::Fs(err),
+        WalkFailure::Path(err) => DeployError::Path(err),
+        WalkFailure::Visit(err) => err,
+        WalkFailure::Missing(err) => DeployError::WalkLimit { why: std::format!("{err}") },
+        WalkFailure::Limit(why) => DeployError::WalkLimit { why: owned_heap(why) },
+        WalkFailure::Absent(path) => DeployError::WalkLimit {
+            why: std::format!("{} disappeared during deploy", path.as_str()),
+        },
+    })?;
 
     let mut raw_entries = with alloc = alloc { Scratch::with_capacity(paths.len()) };
     let mut running_total: u64 = 0;
@@ -1988,8 +1987,8 @@ fn read_target<'a, 'p>(
     if let Some((stem, ext @ ("rs" | "bl" | "ixa64"))) = leaf.rsplit_once('.') {
         let parent = if parent.is_empty() { "/" } else { parent };
         let dir = open_project_dir(cx, fs, Some(parent), frame)?;
-        let path = Path::new(leaf).map_err(DeployError::Path)?;
-        if !dir.stat(cx, &path).map_err(DeployError::Fs)?.is_some_and(|meta| meta.dir) {
+        let path = crate::checkout::checked_path(leaf).map_err(DeployError::Path)?;
+        if dir.look(cx, &path).map_err(DeployError::Fs)?.look.kind != EntryKind::Dir {
             let bytes = read_file_bounded(cx, &dir, &path, alloc)?;
             if ext == "ixa64" {
                 if bytes.is_empty() {
@@ -2028,8 +2027,11 @@ fn infer_rollback_app(
     if let Some((stem, "rs" | "bl" | "ixa64")) = leaf.rsplit_once('.') {
         let parent = if parent.is_empty() { "/" } else { parent };
         let dir = open_project_dir(cx, fs, Some(parent), frame)?;
-        let path = Path::new(leaf).map_err(DeployError::Path)?;
-        if matches!(dir.stat(cx, &path).map_err(DeployError::Fs)?, Some(meta) if !meta.dir) {
+        let path = crate::checkout::checked_path(leaf).map_err(DeployError::Path)?;
+        if dir.look(cx, &path).map_err(DeployError::Fs)?.look.kind == EntryKind::File {
+            // Check the parent chain before deriving a rollback target from its name.
+            let mut probe = Bytes::new_in(frame, "deploy rollback target");
+            dir.read_range_confined(cx, &path, 0, 1, &mut probe).map_err(DeployError::Fs)?;
             return AppName::parse_normalized(stem).map_err(|err| DeployError::InvalidAppName {
                 raw: owned_heap(stem),
                 err,
@@ -2038,7 +2040,7 @@ fn infer_rollback_app(
     }
     let dir = open_project_dir(cx, fs, path_arg, frame)?;
     let manifest_path = Path::new("Cargo.toml").map_err(DeployError::Path)?;
-    if matches!(dir.stat(cx, &manifest_path).map_err(DeployError::Fs)?, Some(meta) if !meta.dir) {
+    if dir.look(cx, &manifest_path).map_err(DeployError::Fs)?.look.kind == EntryKind::File {
         let toml_bytes = read_file_bounded(cx, &dir, &manifest_path, alloc)?;
         let pkg = parse_package_name_from_cargo_toml(toml_bytes.as_slice(), alloc)?;
         return AppName::parse_normalized(pkg.0.as_str()).map_err(|err| DeployError::InvalidAppName {
@@ -2777,6 +2779,8 @@ mod tests {
         assert!(!should_include_path("node_modules/pkg/index.js"));
         assert!(!should_include_path("crates/sub/target/debug/lib.rlib"));
         assert!(!should_include_path("src/.git/config"));
+        assert!(!should_include_path("src/.blaze-write.lock"));
+        assert!(!should_include_path("crates/sub/src/.blaze-write.lock"));
         assert!(!should_include_path("/abs/path/src/main.rs"));
         assert!(!should_include_path("../escape/Cargo.toml"));
         assert!(!should_include_path("src/../Cargo.toml"));
@@ -3094,6 +3098,18 @@ mod tests {
         assert_eq!(fallback_name, "game");
         assert_eq!(project.files.len(), 2);
 
+        let game = fs.open_dir(&cx, &Path::new("game").unwrap()).unwrap();
+        for limits in [
+            WalkLimits { folders: 1, ..WALK_LIMITS },
+            WalkLimits { entries: 1, ..WALK_LIMITS },
+            WalkLimits { depth: 0, ..WALK_LIMITS },
+        ] {
+            assert!(matches!(
+                crate::checkout::walk_confined(&cx, &game, None, limits, cx.frame(), |_, _, _| Ok::<_, ()>(true)),
+                Err(crate::checkout::WalkFailure::Limit(_))
+            ));
+        }
+
         root.publish(&cx, &Path::new("game/src/main.rs").unwrap(), Content::bytes(b"fn main() {}"), Durable::No).unwrap();
         assert!(matches!(
             read_target(&cx, &fs, "game", cx.frame(), alloc),
@@ -3290,6 +3306,14 @@ mod tests {
     // Localhost Ephemeral Mock Server Integration Test
     // -----------------------------------------------------------------------
 
+    fn publish_fixture(root: &std::path::Path, rel: &str, bytes: &[u8]) {
+        let io = bstd::test::native(root).expect("fixture io");
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("fixture context");
+        let fs = io.need_fs().expect("fixture fs");
+        fs.root().publish(&cx, &Path::new(rel).unwrap(), Content::bytes(bytes), Durable::No)
+            .expect("publish deploy fixture");
+    }
+
     struct MockServerState {
         blobs: BTreeMap<[u8; 32], std::vec::Vec<u8>>,
         negotiate_calls: usize,
@@ -3321,10 +3345,12 @@ mod tests {
         let mut auth_header: Option<OwnString<blaze_own::SharedAlloc<'static>>> = None;
 
         while header_end.is_none() {
+            assert!(raw.len() < 16 * 1024, "oversized mock headers");
             let n = stream.read(&mut chunk).expect("mock request read");
             assert_ne!(n, 0, "truncated mock request");
             raw.extend_from_slice(&chunk[..n]);
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                assert!(pos + 4 <= 16 * 1024, "oversized mock headers");
                 header_end = Some(pos + 4);
                 let head = core::str::from_utf8(&raw[..pos]).expect("valid mock request head");
                 for line in head.lines().skip(1) {
@@ -3338,6 +3364,7 @@ mod tests {
                 }
             }
         }
+        assert!(content_len <= MAX_RESPONSE_BYTES, "oversized mock request");
         let body_start = header_end.expect("complete request headers");
         let end = body_start.checked_add(content_len).expect("request length overflow");
         while raw.len() < end {
@@ -3536,25 +3563,32 @@ mod tests {
             .unwrap_or_default()
             .subsec_nanos();
         let proj_dir = std::env::temp_dir().join(std::format!("blaze-deploy-test-{pid}-{nanos}"));
-        std::fs::create_dir_all(proj_dir.join("src")).unwrap();
-        std::fs::create_dir_all(proj_dir.join(".git")).unwrap();
-        std::fs::create_dir_all(proj_dir.join("target/debug")).unwrap();
-        std::fs::create_dir_all(proj_dir.join(".blaze/cache")).unwrap();
-        std::fs::create_dir_all(proj_dir.join("node_modules/pkg")).unwrap();
-
-        std::fs::write(
-            proj_dir.join("Cargo.toml"),
-            "[package]\nname = \"Demo_App\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        std::fs::write(proj_dir.join("Cargo.lock"), "version = 4\n").unwrap();
-        std::fs::write(proj_dir.join("src/main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
-        std::fs::write(proj_dir.join("src/lib.rs"), "pub fn helper() -> u32 { 42 }\n").unwrap();
+        std::fs::create_dir(&proj_dir).unwrap();
+        publish_fixture(
+            &proj_dir,
+            "Cargo.toml",
+            b"[package]\nname = \"Demo_App\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        publish_fixture(&proj_dir, "Cargo.lock", b"version = 4\n");
+        publish_fixture(&proj_dir, "src/main.rs", b"fn main() { println!(\"v1\"); }\n");
+        publish_fixture(&proj_dir, "src/lib.rs", b"pub fn helper() -> u32 { 42 }\n");
         // Excluded files that MUST NEVER be synced:
-        std::fs::write(proj_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(proj_dir.join("target/debug/bin"), "binary artifact").unwrap();
-        std::fs::write(proj_dir.join(".blaze/cache/state"), "local cache").unwrap();
-        std::fs::write(proj_dir.join("node_modules/pkg/index.js"), "module.exports = 1;").unwrap();
+        publish_fixture(&proj_dir, ".git/HEAD", b"ref: refs/heads/main\n");
+        publish_fixture(&proj_dir, "target/debug/bin", b"binary artifact");
+        publish_fixture(&proj_dir, ".blaze/cache/state", b"local cache");
+        publish_fixture(&proj_dir, "node_modules/pkg/index.js", b"module.exports = 1;");
+
+        #[cfg(unix)]
+        {
+            let alias = proj_dir.join("alias");
+            std::os::unix::fs::symlink(".", &alias).unwrap();
+            let io = bstd::test::native(&proj_dir).unwrap();
+            let cx = io.cx(BUDGET, TASK_FRAME).unwrap();
+            let fs = io.need_fs().unwrap();
+            assert!(read_target(&cx, &fs, "alias", cx.frame(), heap.alloc()).is_err());
+            assert!(infer_rollback_app(&cx, &fs, Some("alias/src/main.rs"), cx.frame(), heap.alloc()).is_err());
+            std::fs::remove_file(alias).unwrap();
+        }
 
         let server_url = std::format!("http://{addr}");
 
@@ -3625,7 +3659,7 @@ mod tests {
 
         // Deploy 3: edit 1 file (`src/main.rs`) — uploads ONLY the 1 changed file!
         let edited_main = "fn main() { println!(\"v2\"); }\n";
-        std::fs::write(proj_dir.join("src/main.rs"), edited_main).unwrap();
+        publish_fixture(&proj_dir, "src/main.rs", edited_main.as_bytes());
         let out3 = run_deploy().expect("deploy 3 must succeed");
         assert!(out3.contains("synced 1/4 files"), "{out3}");
         assert!(out3.contains("https://demo-app.app.ix.dev [gen #3, 2 migrated]"), "{out3}");
@@ -3643,7 +3677,7 @@ mod tests {
         }
 
         // Deploy 4: introduce `unsafe { }` -> server refuses loudly, CLI returns typed DeployError.
-        std::fs::write(proj_dir.join("src/main.rs"), "fn main() { unsafe { } }\n").unwrap();
+        publish_fixture(&proj_dir, "src/main.rs", b"fn main() { unsafe { } }\n");
         let err4 = run_deploy().expect_err("unsafe code must be refused loudly by server");
         let err4_msg = std::format!("{err4}");
         assert!(err4_msg.contains("unsafe code violation"), "{err4_msg}");
@@ -3654,20 +3688,7 @@ mod tests {
             st.required_bearer = Some(MOCK_DEPLOY_BEARER);
             st.seen_auth_headers.clear();
         }
-        // Rewrite `src/main.rs` via `bstd::fs` (zero extra `std::fs`) to a fresh safe body so upload triggers too.
-        {
-            let io: Io = bstd::test::native(proj_dir.as_path()).expect("native io over temp proj");
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-            let fs = io.need_fs().expect("fs");
-            fs.root()
-                .publish(
-                    &cx,
-                    &Path::new("src/main.rs").unwrap(),
-                    Content::bytes(b"fn main() { println!(\"v3-auth\"); }\n"),
-                    Durable::No,
-                )
-                .unwrap();
-        }
+        publish_fixture(&proj_dir, "src/main.rs", b"fn main() { println!(\"v3-auth\"); }\n");
 
         // 5. Missing token -> server refuses 401 cleanly on `/_deploy/negotiate`.
         let err5 = run_deploy_with(&[], None).expect_err("missing token must fail with 401");
@@ -3766,10 +3787,12 @@ mod tests {
                 let mut content_type = std::string::String::new();
                 let mut auth = std::string::String::new();
                 while header_end.is_none() {
+                    assert!(raw.len() < 16 * 1024, "oversized mock headers");
                     let n = stream.read(&mut chunk).expect("mock request read");
                     assert_ne!(n, 0, "truncated mock request");
                     raw.extend_from_slice(&chunk[..n]);
                     if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        assert!(pos + 4 <= 16 * 1024, "oversized mock headers");
                         header_end = Some(pos + 4);
                         let head = core::str::from_utf8(&raw[..pos]).expect("valid mock request head");
                         for line in head.lines().skip(1) {
@@ -3785,6 +3808,7 @@ mod tests {
                         }
                     }
                 }
+                assert!(content_len <= MAX_RESPONSE_BYTES, "oversized mock request");
                 let body_start = header_end.expect("complete request headers");
                 let end = body_start.checked_add(content_len).expect("request length overflow");
                 while raw.len() < end {
@@ -3884,10 +3908,10 @@ mod tests {
             .unwrap_or_default()
             .subsec_nanos();
         let proj_dir = std::env::temp_dir().join(std::format!("blaze-deploy-v1-test-{pid}-{nanos}"));
-        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir(&proj_dir).unwrap();
         let bin_v1 = [0x00u8, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
         let bin_v2 = [0x20u8, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6];
-        std::fs::write(proj_dir.join("my_game.ixa64"), bin_v1).unwrap();
+        publish_fixture(&proj_dir, "my_game.ixa64", &bin_v1);
 
         let server_url = std::format!("http://{addr}");
         let vars = bstd::env::Vars::from_pairs_in(
@@ -3936,7 +3960,7 @@ mod tests {
         }
 
         // 2. Second `.ixa64` deploy with `--no-supervisor` triggers live reload.
-        std::fs::write(proj_dir.join("my_game.ixa64"), bin_v2).unwrap();
+        publish_fixture(&proj_dir, "my_game.ixa64", &bin_v2);
         let out2 = run_cli(&["blaze", "deploy", "my_game.ixa64", "--no-supervisor"]).expect("v1 deploy 2");
         assert!(out2.contains("deployed my-game (8 B) -> 127.0.0.1:8080 [reloaded, epoch #2"), "{out2}");
         assert_eq!(state.lock().unwrap().last_query, "service=my-game&port=0&supervisor=false");

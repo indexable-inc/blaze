@@ -59,6 +59,18 @@ pub type Database = astlog_engine::Database<NodeRef>;
 pub type Relation = astlog_engine::Relation<NodeRef>;
 pub type Row = astlog_engine::Row<NodeRef>;
 
+/// Read a regular rules file within the parser's byte limit.
+///
+/// # Errors
+///
+/// Returns an I/O error for invalid paths, oversized input or invalid UTF-8.
+pub fn read_rules(path: &std::path::Path) -> std::io::Result<String> {
+    let (bytes, _) = walk::read_regular(path, astlog_engine::MAX_RULE_BYTES)?;
+    String::from_utf8(bytes).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+    })
+}
+
 /// A finished run: the checked program, the loaded corpus, every derived
 /// relation, and the edits every `(rewrite ...)` produced.
 #[derive(Debug)]

@@ -17,7 +17,7 @@ use blaze_repl::{
 use bstd::Cx;
 use bstd::clock::{Clock, Instant};
 use bstd::env::Env;
-use bstd::fs::{Content, Dir, Fs, FsKind, ReadWrite, Unsynced};
+use bstd::fs::{Dir, FileLock, Fs, FsKind, ReadWrite, Unsynced};
 use bstd::host::Host;
 use bstd::net::Net;
 use bstd::path::Path;
@@ -57,25 +57,6 @@ impl<'a> DropWith<Alloc<'a>> for CommittedCell {
     }
 }
 
-#[blaze::linear]
-struct CachedFiles {
-    cargo_toml: String,
-    defs_rs: String,
-    state_rt_rs: String,
-}
-
-impl CachedFiles {
-    fn new() -> Self {
-        Self { cargo_toml: String::new(), defs_rs: String::new(), state_rt_rs: String::new() }
-    }
-
-    fn clear(&mut self) {
-        self.cargo_toml.clear();
-        self.defs_rs.clear();
-        self.state_rt_rs.clear();
-    }
-}
-
 struct WrittenCell<'a> {
     path: Guarded<'a, String>,
     turn: u64,
@@ -88,7 +69,6 @@ pub struct ReplDriver<'id, 'a> {
     workspace_catalog: Option<WorkspaceCatalog>,
     pipeline_turns: u64,
     committed_cells: Vec<CommittedCell>,
-    cached_files: CachedFiles,
     // Keep branded evaluation and teardown in the same allocator scope.
     _brand: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
     session_rel: Guarded<'a, String>,
@@ -102,10 +82,6 @@ impl<'id, 'a> DropWith<Alloc<'a>> for ReplDriver<'id, 'a> {
         self.pipeline_env.drop_with(alloc);
         self.workspace_catalog.drop_with(alloc);
         self.committed_cells.drop_with_alloc_elems(alloc);
-        let CachedFiles { cargo_toml, defs_rs, state_rt_rs } = self.cached_files;
-        cargo_toml.drop_with(alloc);
-        defs_rs.drop_with(alloc);
-        state_rt_rs.drop_with(alloc);
     }
 }
 
@@ -117,7 +93,6 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             workspace_catalog: None,
             pipeline_turns: 0,
             committed_cells: Vec::new(),
-            cached_files: CachedFiles::new(),
             _brand: core::marker::PhantomData,
             session_rel,
             dir_initialized: false,
@@ -180,14 +155,23 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         self.reset_state(cx, fs);
     }
 
+    /// Only an exclusively created session directory belongs to this driver.
+    pub fn owns_workspace(&self) -> bool {
+        self.dir_initialized
+    }
+
     pub fn cleanup_scratch(&mut self, cx: &Cx, fs: &Fs, raw_alloc: Alloc<'a>) {
         if !self.dir_initialized {
+            return;
+        }
+        if let Err(err) = self.check_workspace(cx, fs) {
+            bstd::error::ignored(err, Ignore::CleanupCell);
             return;
         }
         self.clear_generated_cells(cx, fs, raw_alloc);
         let root = fs.root();
         let base = self.session_rel.0.as_str();
-        for tail in ["Cargo.toml", "src/main.rs", "src/defs.rs", "src/state_rt.rs"] {
+        for tail in [".stage.lock", "Cargo.toml", "src/main.rs", "src/defs.rs", "src/state_rt.rs"] {
             let rel = join_rel(base, tail, raw_alloc);
             remove_rel_file(cx, &root, rel.0.as_str());
         }
@@ -207,15 +191,38 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
     fn clear_generated_cells(&mut self, cx: &Cx, fs: &Fs, alloc: Alloc<'a>) {
         if self.dir_initialized {
-            let root = fs.root();
-            for cell in self.committed_cells.iter() {
-                remove_cell_file(cx, &root, self.session_rel.0.as_str(), cell.turn, alloc);
+            match self.check_workspace(cx, fs) {
+                Ok(()) => {
+                    let root = fs.root();
+                    for cell in self.committed_cells.iter() {
+                        remove_cell_file(cx, &root, self.session_rel.0.as_str(), cell.turn, alloc);
+                    }
+                }
+                Err(err) => bstd::error::ignored(err, Ignore::CleanupCell),
             }
         }
         while let Some(cell) = self.committed_cells.pop() {
             cell.drop_with(alloc);
         }
-        self.cached_files.clear();
+    }
+
+    // A previous run can change the workspace. Check each component without
+    // following the leaf before any path-based cleanup or reuse.
+    fn check_workspace(&self, cx: &Cx, fs: &Fs) -> Result<(), crate::CliError> {
+        let root = fs.root();
+        let base = Path::new(self.session_rel.0.as_str())?;
+        let src = base.join(&bstd::path!("src"));
+        let entries = root.entries_confined(cx, &src)?
+            .ok_or(crate::CliError::Usage("REPL source directory missing"))?;
+        // Previously committed cells can be reused without a write.
+        if entries.iter().any(|(name, kind)| name.ends_with(".rs") && kind != bstd::fs::EntryKind::File) {
+            return Err(crate::CliError::Usage("expected regular REPL source files"));
+        }
+        let manifest = root.look(cx, &base.join(&bstd::path!("Cargo.toml")))?;
+        if !matches!(manifest.look.kind, bstd::fs::EntryKind::File | bstd::fs::EntryKind::Gone) {
+            return Err(crate::CliError::Usage("expected a regular REPL manifest"));
+        }
+        Ok(())
     }
 
     fn reset_state(&mut self, cx: &Cx, fs: &Fs) using alloc: Alloc<'a> {
@@ -238,10 +245,21 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             return Err(guard(String::from_str("REPL directory cannot be a command option"), alloc));
         }
         if !self.dir_initialized {
-            let src_rel = join_rel(base, "src", alloc);
-            ensure_dirs(cx, &root, src_rel.0.as_str())?;
+            if let Some(parent) = session_path.parent_str() {
+                ensure_dirs(cx, &root, parent)?;
+            }
+            let session = root.make_dir_unsynced(cx, &session_path, Unsynced::No)
+                .map_err(|err| crate::guarded::format_scratch(alloc, format_args!("creating REPL workspace: {err}")))?;
+            if let Err(err) = session.make_dir_unsynced(cx, &bstd::path!("src"), Unsynced::No) {
+                if let Err(cleanup) = root.remove_dir_unsynced(cx, &session_path, Unsynced::No) {
+                    bstd::error::ignored(cleanup, Ignore::CleanupCell);
+                }
+                return Err(crate::guarded::format_scratch(alloc, format_args!("creating REPL source directory: {err}")));
+            }
             self.dir_initialized = true;
         }
+        self.check_workspace(cx, fs)
+            .map_err(|err| crate::guarded::format_scratch(alloc, format_args!("checking REPL workspace: {err}")))?;
         Ok(root.subdir(&session_path))
     }
 
@@ -305,6 +323,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
     where
         'a: 'static,
     {
+        if code.len() > blaze_repl::MAX_SESSION_FRAME_BYTES {
+            return error_eval_response(self.turn(), "REPL input exceeds the session frame limit", "", "", 0);
+        }
         if reset {
             self.reset_state(cx, fs);
         }
@@ -386,6 +407,11 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         let units = LinearGuard::new(split_snippet_units(code), |units: CompactVec<CompactString>| {
             units.drop_with_alloc_elems(alloc);
         });
+        // Bound file creation even for batches of read-only expressions, which
+        // can otherwise bypass the stateful turn limit in ReplSession::stage.
+        if units.len() > 4096 {
+            return error_eval_response(self.turn(), "REPL batch exceeds 4096 units", "", "", 0);
+        }
         if units.is_empty() {
             return EvalResponse::ok(
                 self.turn(),
@@ -419,6 +445,13 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             }
         };
 
+        let stage = match session_dir.lock_exclusive(cx, &bstd::path!(".stage.lock")) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "locking REPL workspace: {err}");
+                return error_eval_response(self.turn(), msg.as_str(), "", "", elapsed_ms(phases, started));
+            }
+        };
         let mut candidate = LinearGuard::new(self.session.clone_in(), |session: ReplSession| {
             session.drop_with(alloc);
         });
@@ -479,10 +512,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                     None
                 };
                 let cell_write = write_file(
-                    cx, &session_dir, cell_rel.0.as_str(),
+                    cx, &stage, cell_rel.0.as_str(),
                     separated.as_ref().map_or(source, |text| text.as_str()),
                 );
-                written_cells.push(WrittenCell { path: cell_rel, turn });
                 if let Err(msg) = cell_write {
                     staged.free();
                     cleanup_written_cells(cx, &session_dir, &written_cells);
@@ -494,6 +526,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                         elapsed_ms(phases, started),
                     );
                 }
+                written_cells.push(WrittenCell { path: cell_rel, turn });
                 active_turns.push(turn);
                 last_cargo_toml = Some(guard(String::from_str(rc.cargo_toml.as_str()), alloc));
                 last_defs_rs = Some(guard(String::from_str(rc.defs_rs.as_str()), alloc));
@@ -591,13 +624,14 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             }
         }
 
-        for (path, source, cache) in [
-            ("Cargo.toml", last_cargo_toml.as_ref(), &mut self.cached_files.cargo_toml),
-            ("src/state_rt.rs", last_state_rt_rs.as_ref(), &mut self.cached_files.state_rt_rs),
-            ("src/defs.rs", last_defs_rs.as_ref(), &mut self.cached_files.defs_rs),
+        // A previous run can remove or rewrite regular files. Republish the generated inputs.
+        for (path, source) in [
+            ("Cargo.toml", last_cargo_toml.as_ref()),
+            ("src/state_rt.rs", last_state_rt_rs.as_ref()),
+            ("src/defs.rs", last_defs_rs.as_ref()),
         ] {
             if let Some(text) = source {
-                if let Err(msg) = write_if_changed(cx, &session_dir, path, text.0.as_str(), cache) {
+                if let Err(msg) = write_file(cx, &stage, path, text.0.as_str()) {
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
                         self.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started),
@@ -635,15 +669,24 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         main_rs.push_str("    print!(\"");
         main_rs.push_str(end_marker.as_str());
         main_rs.push_str("\");\n}\n");
-        let main_write = write_file(cx, &session_dir, "src/main.rs", main_rs.as_str());
+        let main_write = write_file(cx, &stage, "src/main.rs", main_rs.as_str());
         main_rs.free();
         if let Err(msg) = main_write {
             cleanup_written_cells(cx, &session_dir, &written_cells);
             return error_eval_response(self.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
         }
 
+        if let Err(err) = stage.unlock(cx) {
+            cleanup_written_cells(cx, &session_dir, &written_cells);
+            let msg = bstd::mem::format_in!(cx.frame(), "unlocking REPL workspace: {err}");
+            return error_eval_response(self.turn(), msg.as_str(), "", "", elapsed_ms(phases, started));
+        }
         let run_res = run(self.session_rel.0.as_str(), phases);
         let wall_ms = elapsed_ms(phases, started);
+        if let Err(err) = self.check_workspace(cx, fs) {
+            let msg = bstd::mem::format_in!(cx.frame(), "checking REPL workspace after execution: {err}");
+            return error_eval_response(self.turn(), msg.as_str(), "", "", wall_ms);
+        }
 
         let (exit_code, run_stdout, run_stderr) = match run_res {
             Ok(tuple) => tuple,
@@ -926,32 +969,16 @@ fn ensure_dirs<'a>(
 
 fn write_file<'a>(
     cx: &Cx,
-    dir: &Dir<ReadWrite>,
+    stage: &FileLock,
     rel: &str,
     content: &str,
 ) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
     let path = Path::new(rel)
         .map_err(|_| guard(String::from_str("invalid REPL session file path"), alloc))?;
-    if let Err(error) = dir.publish_unsynced(cx, &path, Content::bytes(content.as_bytes()), Unsynced::No) {
+    if let Err(error) = stage.publish_unsynced(cx, &path, content.as_bytes()) {
         let msg = bstd::mem::format_in!(cx.frame(), "failed writing `{rel}`: {error}");
         return Err(guard(String::from_str(msg.as_str()), alloc));
     }
-    Ok(())
-}
-
-fn write_if_changed<'a>(
-    cx: &Cx,
-    dir: &Dir<ReadWrite>,
-    rel: &str,
-    content: &str,
-    cache: &mut String,
-) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
-    if cache.as_str() == content {
-        return Ok(());
-    }
-    write_file(cx, dir, rel, content)?;
-    cache.clear();
-    cache.push_str(content);
     Ok(())
 }
 
@@ -1050,6 +1077,18 @@ mod tests {
                 Ok(dir) => dir,
                 Err(msg) => panic!("workspace creation failed: {}", msg.0.as_str()),
             };
+            assert!(repl.owns_workspace());
+            let mut collision = LinearGuard::new(
+                ReplDriver::new(
+                    crate::guarded::format_scratch(raw_alloc, format_args!("repl")),
+                    raw_alloc,
+                ),
+                |driver| driver.free(branded),
+            );
+            let rejected = with alloc = raw_alloc { collision.ensure_workspace(&cx, &fs) };
+            assert!(rejected.is_err());
+            assert!(!collision.owns_workspace());
+            collision.cleanup_scratch(&cx, &fs, raw_alloc);
 
             let turns = [
                 ("fn helper() -> u32 { 1 }", false, Some("{ 1 }"), 0),
@@ -1077,6 +1116,9 @@ mod tests {
                                 .expect("read defs.rs");
                             let defs = core::str::from_utf8(bytes.as_slice()).expect("utf8");
                             assert!(defs.contains(expected_defs.expect("executable turn")));
+                            // A later turn must restore even unchanged definitions.
+                            session_dir.remove_unsynced(&cx, &bstd::path!("src/defs.rs"), Unsynced::No)
+                                .expect("remove generated definitions");
                             let mut main = bstd::mem::Bytes::new_in(cx.frame(), "REPL entry point");
                             session_dir
                                 .read_all(&cx, &Path::new("src/main.rs").expect("main"), &mut main)

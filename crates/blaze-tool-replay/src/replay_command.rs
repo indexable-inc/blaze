@@ -23,6 +23,9 @@ use crate::CliError;
 use blaze_tool_rt::guarded::guard;
 
 const DEFAULT_INSPECT_LIMIT: usize = 64;
+// The verifier needs one contiguous snapshot. A valid header alone does not
+// justify allocating an arbitrary (possibly sparse) file's entire length.
+const MAX_TRACE_BYTES: usize = 256 << 20;
 
 fn trace_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<ReadWrite>, Path), CliError> {
     let is_separator = |ch| ch == '/' || (cfg!(windows) && ch == '\\');
@@ -35,6 +38,9 @@ fn trace_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<
         return Err(CliError::Usage("blaze replay: use a workspace-relative or drive-absolute path"));
     }
     let relative = absolute.unwrap_or(raw);
+    if cfg!(windows) && relative.contains(':') {
+        return Err(CliError::Usage("blaze replay: nested drive names and alternate streams are unsupported"));
+    }
     let mut normalized = with alloc = alloc { guard(String::with_capacity(relative.len()), alloc) };
     with alloc = alloc {
         for part in relative.split(is_separator) {
@@ -68,37 +74,38 @@ fn read_trace<T>(
     path: &Path,
     decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
-    let file = dir.open_read(cx, path)?;
     // A contiguous byte slice and the driver's extra EOF probe must fit in isize.
     let too_large = || CliError::Text { what: "blaze replay: trace exceeds this machine's address space" };
-    let size = usize::try_from(file.len(cx)?).map_err(|_| too_large())?;
+    let before = dir.look(cx, path)?;
+    if before.look.kind != bstd::fs::EntryKind::File {
+        return Err(CliError::Usage("blaze replay: expected a regular trace file"));
+    }
+    let size = usize::try_from(before.look.len).map_err(|_| too_large())?;
+    if size > MAX_TRACE_BYTES {
+        return Err(CliError::Text { what: "blaze replay: trace exceeds the 256 MiB input limit" });
+    }
     let reserve = size.checked_add(64 << 10)
         .filter(|&n| isize::try_from(n).is_ok())
         .ok_or_else(too_large)?;
     // Reject large unrelated or sparse files before allocating their entire length.
     // verify_all still validates the actual bytes read, including the header.
     if size > MAX_EVENT_BODY_LEN {
-        let mut header = [0; HEADER_LEN];
-        let mut filled = 0usize;
-        while filled < HEADER_LEN {
-            let offset = u64::try_from(filled).map_err(|_| too_large())?;
-            let invalid_read = || CliError::Text { what: "blaze replay: invalid trace header read length" };
-            let tail = header.get_mut(filled..).ok_or_else(invalid_read)?;
-            let read = file.read_into(tail, offset).wait(cx)?;
-            if read == 0 {
-                return Err(CliError::Text { what: "blaze replay: short read of trace header" });
-            }
-            filled = filled.checked_add(read).filter(|&end| end <= HEADER_LEN)
-                .ok_or_else(invalid_read)?;
+        let mut header = Bytes::new_in(cx.frame(), "blaze replay header");
+        if dir.read_range_confined(cx, path, 0, HEADER_LEN, &mut header)? != HEADER_LEN
+            || header.len() != HEADER_LEN
+        {
+            return Err(CliError::Text { what: "blaze replay: short read of trace header" });
         }
-        LogHeader::decode(&header)
+        LogHeader::decode(header.as_slice())
             .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
     }
     let input = Frame::with_reserve(reserve, Tag::Other)
         .map_err(|_| CliError::Text { what: "blaze replay: could not reserve trace buffer" })?;
     let mut bytes = Bytes::new_in(&input, "blaze replay input");
-    if file.read_all(cx, &mut bytes)? != size {
-        return Err(CliError::Text { what: "blaze replay: trace length changed while reading" });
+    if dir.read_range_confined(cx, path, 0, size + 1, &mut bytes)? != size
+        || bytes.len() != size || dir.look(cx, path)? != before
+    {
+        return Err(CliError::Text { what: "blaze replay: trace changed while reading" });
     }
     decode(bytes.as_slice())
 }
@@ -258,6 +265,9 @@ mod tests {
             run(&cx, &args, &fs, &out, heap)
         };
         let path = Path::new("trace").expect("path");
+        for raw in ["../trace", "nested/../trace", "/nested/../trace"] {
+            assert!(matches!(invoke(&["blaze", "replay", raw]), Err(CliError::Path(_))));
+        }
         let mut rec = ReplayRecorder::new(FixedLogBuf::<512>::new(), 74, [0; 32]).expect("rec");
         rec.record(&BoundaryEvent::ClockTick { mono_ns: 1 }).expect("tick");
         rec.seal().expect("seal");

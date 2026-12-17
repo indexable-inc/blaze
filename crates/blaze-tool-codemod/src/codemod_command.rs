@@ -11,12 +11,12 @@
 //! - `--add-use <path>` (idempotently insert `use <path>;` in matched files)
 //! - `--in <dir|file.rs>` (restrict scope; default `.`)
 //! - `--skip-tests` (exclude `tests/` directories and `*_test.rs` / `*_tests.rs` / `tests.rs`)
-//! - `--apply` (atomically publish rewritten files via `Dir::publish_synced`; dry-run otherwise)
+//! - `--apply` (atomically publish rewritten files via `FileLock::publish_synced`; dry-run otherwise)
 //! - `--json` (emit deterministic JSON summary and hunks)
 
 use blaze_cli_spec::blaze_app::BLAZE_APP;
 use blaze_codemod::{
-    FilePlan, RuleKind, StringMatch, apply_rule_to_file_in, format_plan_json_into,
+    RuleKind, StringMatch, apply_rule_to_file_in, format_plan_json_into,
     format_plan_text_into, validate_rule,
 };
 use blaze_own::{Alloc, Erased, Heap, String as OwnString, Vec as OwnVec};
@@ -25,9 +25,10 @@ use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
 use bstd::digest::blake3;
 use bstd::entry::Status;
-use bstd::fs::{Content, Dir, EntryKind, Fs, FsError, FsKind, HomeWhy, ReadWrite, WalkError, WalkLimits};
+use bstd::fs::{Dir, EntryKind, Fs, FsError, FsKind, HomeWhy, LookAt, ReadWrite, WalkLimits};
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
+use bstd::ownership::ArenaStrBuilder;
 use bstd::path::Path;
 
 use crate::CliError;
@@ -38,7 +39,11 @@ const MAX_FILES: usize = 8192;
 /// Maximum size of a single `.rs` source file processed by `blaze codemod` (16 MiB).
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Bounded directory walk limits for `bstd::fs::Dir::walk` (Rule 18).
+/// Bound tokenization, expanded replacements and previews together. A single long
+/// source line can otherwise be repeated once for every match on that line.
+const MAX_PLAN_BYTES: usize = 512 << 20;
+
+/// Bounded directory walk limits (Rule 18).
 const WALK_LIMITS: WalkLimits = WalkLimits {
     folders: 16_384,
     entries: 131_072,
@@ -97,7 +102,14 @@ pub(crate) fn command(
     let heap_alloc = heap.alloc();
     let scope = resolve_target_scope(cx, fs, target_arg, frame)?;
 
-    let mut plans: OwnVec<FilePlan<Alloc<'static>>, Alloc<'static>> = OwnVec::new_in(heap_alloc);
+    let root = fs.root();
+    let mem = root.world().need_mem()?;
+    let planning = mem.arena("codemod plan", MAX_PLAN_BYTES).map_err(|err| {
+        CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: cannot reserve planning memory: {err}"
+        )))
+    })?;
+    let mut plans = OwnVec::new_in(heap_alloc);
     let mut sources = OwnVec::new_in(heap_alloc);
     let mut raw_buf = Bytes::new_in(frame, "codemod source");
     let mut candidates: OwnVec<Path, Alloc<'static>> = OwnVec::new_in(heap_alloc);
@@ -108,12 +120,9 @@ pub(crate) fn command(
         }
         TargetScope::Walk { dir, start, display_prefix } => {
             let in_tests = target_arg.is_some_and(|path| path.split('/').any(|p| p == "tests"));
-            if !skip_tests || !in_tests {
-                collect_rs_files(cx, &dir, start.as_ref(), skip_tests, frame, &mut candidates)?;
-            } else if start.is_none() && dir.own_entries_if_there(cx)?.is_none() {
-                // Fs::home permits a missing directory. A skipped walk would hide it.
-                return Err(CliError::Usage("`blaze codemod`: target directory does not exist"));
-            }
+            collect_rs_files(
+                cx, &dir, start.as_ref(), skip_tests, skip_tests && in_tests, frame, &mut candidates,
+            )?;
             (dir, display_prefix)
         }
     };
@@ -133,51 +142,64 @@ pub(crate) fn command(
         if skip_tests && is_test_path(display) {
             continue;
         }
-        read_source(cx, &dir, rel, &mut raw_buf)?;
+        let original = read_source(cx, &dir, rel, &mut raw_buf)?;
         let src = core::str::from_utf8(raw_buf.as_slice()).map_err(|err| {
             CliError::UsageText(crate::format_usage_text(&format_args!(
                 "`blaze codemod`: invalid UTF-8 in `{display}`: {err}"
             )))
         })?;
-        let plan = apply_rule_to_file_in(display, src, &rule, add_use, heap_alloc)
+        let plan = apply_rule_to_file_in(display, src, &rule, add_use, planning.alloc())
             .map_err(|err| CliError::UsageText(crate::format_usage_text(&format_args!(
                 "`blaze codemod`: {err} in `{display}`"
             ))))?;
         if let Some(plan) = plan {
             if apply {
-                sources.push((rel.clone(), blake3(src.as_bytes())));
+                if src == plan.rewritten.as_str() {
+                    sources.push(None);
+                } else if original.mode & 0o111 != 0 {
+                    return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                        "`blaze codemod`: cannot preserve executable mode on `{display}`"
+                    ))));
+                } else {
+                    sources.push(Some((rel.clone(), original, blake3(src.as_bytes()))));
+                }
             }
             plans.push(plan);
         }
     }
 
-    let mut rendered: OwnString<Alloc<'static>> = OwnString::new_in(heap_alloc);
+    let mut rendered = ArenaStrBuilder::new(planning.as_arena());
     let fmt_res = if json {
         format_plan_json_into(plans.as_slice(), apply, &mut rendered)
     } else {
         format_plan_text_into(plans.as_slice(), apply, &mut rendered)
     };
     if fmt_res.is_err() {
-        return Err(CliError::Text { what: "`blaze codemod`: failed to format output" });
+        return Err(CliError::Text {
+            what: "`blaze codemod`: preview exceeds planning budget; narrow scope with `--in`",
+        });
     }
     // Finish planning and rendering before the first mutation. Recheck each
     // source immediately before replacement to catch edits made during the walk.
     if apply {
-        for ((rel, digest), plan) in sources.as_slice().iter().zip(plans.as_slice()) {
+        for (source, plan) in sources.as_slice().iter().zip(plans.as_slice()) {
+            let Some((rel, original, digest)) = source else { continue };
             crate::check_cancelled()?;
-            read_source(cx, &dir, rel, &mut raw_buf)?;
-            if &blake3(raw_buf.as_slice()) != digest {
-                return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-                    "`blaze codemod`: source changed during planning: `{}`", rel.as_str()
-                ))));
-            }
-            if raw_buf.as_slice() != plan.rewritten.as_bytes() {
-                dir.publish_synced(cx, rel, Content::bytes(plan.rewritten.as_bytes()))?;
-            }
+            let lock = blaze_tool_rt::env_files::replacement_lock(cx, &dir, rel)?;
+            let result = read_source(cx, &dir, rel, &mut raw_buf).and_then(|current| {
+                if current != *original || &blake3(raw_buf.as_slice()) != digest {
+                    return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                        "`blaze codemod`: source changed during planning: `{}`", rel.as_str()
+                    ))));
+                }
+                lock.publish_synced(cx, rel, plan.rewritten.as_bytes()).map_err(CliError::Fs)
+            });
+            let unlock = lock.unlock(cx).map_err(CliError::Fs);
+            result.and(unlock)?;
         }
     }
-    if !rendered.is_empty() {
-        out.write_all(cx, rendered.as_bytes())?;
+    if !rendered.as_str().is_empty() {
+        out.write_all(cx, rendered.as_str().as_bytes())?;
     }
     Ok(Status::OK)
 }
@@ -291,17 +313,16 @@ fn resolve_target_scope<'a>(
         let relative = trimmed.strip_prefix('/').ok_or(CliError::Usage(
             "`blaze codemod`: expected an absolute target",
         ))?;
-        Path::new(relative)?;
-        let open = |base: &str, folder: &Path| {
-            fs.home(cx, if base.is_empty() { "/" } else { base }, folder)
-        };
+        // Keep all absolute path components beneath the driver's root so that
+        // confined listings and reads also check links in the parent chain.
+        let folder = crate::checkout::checked_path(relative)?;
         let cannot_open = |err: bstd::fs::HomeError| {
             CliError::UsageText(crate::format_usage_text(&format_args!(
                 "`blaze codemod`: cannot open `{trimmed}`: {err}"
             )))
         };
-        let rel = Path::new(leaf)?;
-        match open(parent, &rel) {
+        let rel = crate::checkout::checked_path(leaf)?;
+        match fs.home(cx, "/", &folder) {
             Ok(dir) => {
                 return Ok(TargetScope::Walk { dir, start: None, display_prefix: Some(trimmed) });
             }
@@ -310,12 +331,12 @@ fn resolve_target_scope<'a>(
             }) if !raw.ends_with('/') => {}
             Err(err) => return Err(cannot_open(err)),
         }
-        let Some((base, name)) = parent.rsplit_once('/') else {
+        let Some(name) = parent.strip_prefix('/') else {
             return Err(CliError::Usage(
                 "`blaze codemod`: target file directly in `/` is not supported",
             ));
         };
-        let dir = open(base, &Path::new(name)?).map_err(cannot_open)?;
+        let dir = fs.home(cx, "/", &crate::checkout::checked_path(name)?).map_err(cannot_open)?;
         return Ok(TargetScope::SingleFile { dir, rel, display_prefix: Some(parent) });
     }
     let dir = fs.root();
@@ -359,67 +380,54 @@ fn collect_rs_files(
     dir: &Dir<ReadWrite>,
     start: Option<&Path>,
     skip_tests: bool,
+    skip_root: bool,
     frame: &Frame,
     out: &mut OwnVec<Path, Alloc<'static>>,
 ) -> Result<(), CliError> {
-    let walk_res = dir.walk(cx, start, WALK_LIMITS, frame, |entries, enter| -> Result<(), CliError> {
+    use crate::checkout::{WalkFailure, walk_confined};
+
+    walk_confined(cx, dir, start, WALK_LIMITS, frame, |path, kind, size| {
         crate::check_cancelled()?;
-        for i in 0..entries.len() {
-            let name = entries.name(i);
-            match entries.kind(i) {
-                EntryKind::Dir => {
-                    if !is_skipped_dir(name, skip_tests) {
-                        enter.enter(i);
-                    }
+        if skip_root {
+            return Ok(false);
+        }
+        let name = path.file_name();
+        match kind {
+            EntryKind::Dir => return Ok(!is_skipped_dir(name, skip_tests)),
+            EntryKind::File => {
+                if !name.ends_with(".rs") || (skip_tests && is_test_rs_file(name)) {
+                    return Ok(false);
                 }
-                EntryKind::File => {
-                    if !name.ends_with(".rs") {
-                        continue;
-                    }
-                    if skip_tests && is_test_rs_file(name) {
-                        continue;
-                    }
-                    if out.len() >= MAX_FILES {
-                        return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-                            "`blaze codemod`: exceeded {MAX_FILES}-file limit; narrow scope with `--in <dir>`"
-                        ))));
-                    }
-                    if entries.len_of(i) > MAX_FILE_BYTES {
-                        return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-                            "`blaze codemod`: `{name}` exceeds {MAX_FILE_BYTES}-byte safety cap"
-                        ))));
-                    }
-                    let path = entries.path(i)?;
-                    out.push(path);
-                }
-                EntryKind::Link | EntryKind::Other => {}
-                EntryKind::Gone | EntryKind::Unknown => {
+                if out.len() >= MAX_FILES {
                     return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-                        "`blaze codemod`: cannot classify `{}` ({:?})",
-                        entries.path(i)?.as_str(), entries.kind(i)
+                        "`blaze codemod`: exceeded {MAX_FILES}-file limit; narrow scope with `--in <dir>`"
                     ))));
                 }
+                if size > MAX_FILE_BYTES {
+                    return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                        "`blaze codemod`: `{name}` exceeds {MAX_FILE_BYTES}-byte safety cap"
+                    ))));
+                }
+                out.push(path);
+            }
+            EntryKind::Link | EntryKind::Other => {}
+            EntryKind::Gone | EntryKind::Unknown => {
+                return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                    "`blaze codemod`: cannot classify `{}` ({kind:?})", path.as_str()
+                ))));
             }
         }
-        Ok(())
-    });
-
-    match walk_res {
-        Ok(walked) if walked.folders == 0 => Err(CliError::Usage(
-            "`blaze codemod`: target directory does not exist",
-        )),
-        Ok(_) => Ok(()),
-        Err(WalkError::Fs(err)) => Err(CliError::Fs(err)),
-        Err(WalkError::Name(err)) => Err(CliError::Path(err)),
-        Err(WalkError::Visit(err)) => Err(err),
-        Err(
-            other @ (WalkError::Limit { .. }
-            | WalkError::NotAFolder { .. }
-            | WalkError::NoSuchEntry { .. }),
-        ) => Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-            "`blaze codemod`: {other}"
-        )))),
-    }
+        Ok(false)
+    }).map_err(|error| match error {
+        WalkFailure::Fs(err) => CliError::Fs(err),
+        WalkFailure::Path(err) => CliError::Path(err),
+        WalkFailure::Missing(err) => CliError::Missing(err),
+        WalkFailure::Visit(err) => err,
+        WalkFailure::Absent(path) => CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: missing directory `{}`", path.as_str()
+        ))),
+        WalkFailure::Limit(message) => CliError::Usage(message),
+    })
 }
 
 fn read_source(
@@ -427,13 +435,15 @@ fn read_source(
     dir: &Dir<ReadWrite>,
     rel: &Path,
     buf: &mut Bytes<'_>,
-) -> Result<(), CliError> {
+) -> Result<LookAt, CliError> {
     buf.clear();
-    let Some(meta) = dir.stat(cx, rel)? else {
+    let original = dir.look(cx, rel)?;
+    let meta = original.look;
+    if meta.kind != EntryKind::File {
         return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-            "`blaze codemod`: missing source `{}`", rel.as_str()
+            "`blaze codemod`: expected regular source `{}`, found {:?}", rel.as_str(), meta.kind
         ))));
-    };
+    }
     if meta.len > MAX_FILE_BYTES {
         return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
             "`blaze codemod`: `{}` exceeds {MAX_FILE_BYTES}-byte safety cap", rel.as_str()
@@ -444,13 +454,13 @@ fn read_source(
     // One extra byte detects growth without allocating for an unbounded file.
     if dir.read_range_confined(cx, rel, 0, expected.saturating_add(1), buf)? != expected
         || buf.len() != expected
-        || dir.stat(cx, rel)? != Some(meta)
+        || dir.look(cx, rel)? != original
     {
         return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
             "`blaze codemod`: source changed while reading `{}`", rel.as_str()
         ))));
     }
-    Ok(())
+    Ok(original)
 }
 
 #[cfg(test)]
@@ -498,6 +508,33 @@ mod tests {
             }
             super::TargetScope::Walk { .. } => panic!("file treated as a directory"),
         }
+    }
+
+    #[test]
+    fn apply_refuses_to_drop_execute_bits_before_replacing_any_source() {
+        let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("files");
+        let dir = fs.root();
+        let out = io.need_out().expect("stdout");
+        let heap = blaze_own::testing::heap();
+        let first = bstd::path::Path::new("repo/src/a.rs").expect("first path");
+        let script = bstd::path::Path::new("repo/src/z.rs").expect("script path");
+        for path in [&first, &script] {
+            dir.publish_synced(&cx, path, bstd::fs::Content::bytes(b"old()")).expect("source");
+        }
+        dir.set_mode_synced(&cx, &script, bstd::fs::FileMode::EXECUTABLE).expect("executable");
+        let args = Args::from_list(ArgList::from_slices_in(
+            &["blaze", "codemod", "--rename-path", "old", "--to", "new", "--in", "/repo", "--apply"],
+            heap.shared(),
+        ));
+        assert!(matches!(
+            command(&cx, &args, &fs, &out, heap),
+            Err(CliError::UsageText(message)) if message.as_str().contains("executable mode")
+        ));
+        let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "source");
+        super::read_source(&cx, &dir, &first, &mut bytes).expect("unchanged source");
+        assert_eq!(bytes.as_slice(), b"old()");
     }
 
     #[test]

@@ -17,12 +17,25 @@ struct TempDir {
 impl TempDir {
     fn new() -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("astlog-core-rules-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        let base = std::env::temp_dir().canonicalize()?;
+        for _ in 0..64 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("astlog-core-rules-{}-{id}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
     }
 
     fn path(&self) -> &Path {
@@ -56,6 +69,11 @@ fn analyze(
     fixture: &Path,
     place: &Path,
 ) -> Result<(TempDir, Analysis), Box<dyn std::error::Error>> {
+    if place.file_name().is_none()
+        || !place.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(format!("invalid relative fixture path: {}", place.display()).into());
+    }
     let dir = TempDir::new()?;
     let source = dir.path().join(place);
     if let Some(parent) = source.parent() {
@@ -78,10 +96,10 @@ fn check(name: &str) -> TestResult {
     // Where the fixtures are placed: `fixture.rs`, or the path a `path` file names (a rule
     // scoped by `file-path` to one tree).
     let named = fixtures.join("path");
-    let place = if named.exists() {
-        PathBuf::from(std::fs::read_to_string(&named)?.trim())
-    } else {
-        PathBuf::from("fixture.rs")
+    let place = match std::fs::read_to_string(&named) {
+        Ok(path) => PathBuf::from(path.trim()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathBuf::from("fixture.rs"),
+        Err(e) => return Err(e.into()),
     };
 
     let (_dir, analysis) = analyze(&rules, &bad, &place)?;

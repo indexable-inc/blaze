@@ -62,6 +62,9 @@ const GITHUB_RESPONSE_MAX_BYTES: u64 = 256 * 1024;
 /// Maximum workspace members scanned during `-p` / `--bin` dynamic completion.
 const MAX_WORKSPACE_MEMBERS: usize = 512;
 
+/// Bound both successful suggestions and directory probes that produce none.
+const MAX_WORKSPACE_BINS: usize = 512;
+
 /// Maximum ranked `pkg_index` entries emitted during `blaze run <prefix>` target completion.
 const MAX_PKG_INDEX_CANDIDATES: usize = 12;
 
@@ -77,8 +80,8 @@ const MAX_WARM_CANDIDATES: usize = 20;
 /// Maximum bytes read from any single `Cargo.toml` during dynamic completion.
 const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 
-/// Maximum display length of a GitHub candidate description in shell Tab menus.
-const MAX_GITHUB_DESC_BYTES: usize = 84;
+/// Maximum display length of a package or GitHub description in shell Tab menus.
+const MAX_DESC_BYTES: usize = 84;
 
 /// User-Agent header for GitHub repository completion lookups.
 const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
@@ -149,7 +152,7 @@ fn install_base(raw: &str) -> Result<&str, CliError> {
     if base.chars().any(char::is_control) {
         return Err(CliError::Usage("control character in installation path"));
     }
-    Path::new(relative)?;
+    checkout::checked_path(relative)?;
     Ok(base)
 }
 
@@ -173,47 +176,33 @@ fn xdg_data_home<'a>(env: Option<&'a Env>, home: &'a str, alloc: Alloc<'a>) -> R
     Ok(out)
 }
 
-/// Opens `abs_dir` as a writable [`Dir`] via `bstd::fs::Fs::home`, preferring `home` as the base
-/// tree when `abs_dir` sits beneath it (so both native macOS/Linux and `SimWorld` work identically).
+/// Anchor the confined walk at / so a link in HOME itself cannot redirect installation.
 fn open_abs_dir(
     cx: &Cx,
     fs: &Fs,
-    home: Option<&str>,
     abs_dir: &str,
     heap: &'static Heap,
 ) -> Result<Dir<ReadWrite>, CliError> {
-    let trimmed = install_base(abs_dir)?;
-    let relative = home.map(|v| v.trim_end_matches('/')).filter(|v| !v.is_empty()).and_then(|h| {
-        let rel = trimmed.strip_prefix(h)?.strip_prefix('/')?;
-        (!rel.is_empty()).then_some((h, rel))
-    });
-    let (root, rel) = relative.unwrap_or(("/", trimmed.trim_start_matches('/')));
-    let open = |path: &Path| {
-        fs.home(cx, root, path).map_err(|err| {
-            shell_err(format_args!("cannot open directory `{abs_dir}`: {err}"), heap)
-        })
-    };
-    if let Some((parent, leaf)) = rel.rsplit_once('/') {
-        let dir = open(&Path::new(parent)?)?;
-        let leaf = Path::new(leaf)?;
-        // Check the entire target relative to the native driver root before publication.
-        drop(dir.entries_confined(cx, &leaf)?);
-        return Ok(dir.subdir(&leaf));
-    }
-    open(&Path::new(rel)?)
+    let rel = install_base(abs_dir)?.trim_start_matches('/');
+    let path = Path::new(rel)?;
+    let dir = fs.home(cx, "/", &path).map_err(|err| {
+        shell_err(format_args!("cannot open directory `{abs_dir}`: {err}"), heap)
+    })?;
+    // Check the directory itself, independent of which man pages exist.
+    drop(dir.world().need_fs()?.root().entries_confined(cx, &path)?);
+    Ok(dir)
 }
 
 /// Opens an absolute OR checkout-relative output directory via `bstd::fs::Fs`.
 fn open_target_dir(
     cx: &Cx,
     fs: &Fs,
-    home: Option<&str>,
     raw_dir: &str,
     frame: &Frame,
     heap: &'static Heap,
 ) -> Result<Dir<ReadWrite>, CliError> {
     if raw_dir.starts_with('/') {
-        return open_abs_dir(cx, fs, home, raw_dir, heap);
+        return open_abs_dir(cx, fs, raw_dir, heap);
     }
     match checkout::checkout(Some(raw_dir), frame)? {
         checkout::Checkout::Here => Ok(fs.root()),
@@ -229,13 +218,12 @@ fn open_target_dir(
 fn publish_in_abs_dir(
     cx: &Cx,
     fs: &Fs,
-    home: Option<&str>,
     abs_dir: &str,
     filename: &str,
     bytes: &[u8],
     heap: &'static Heap,
 ) -> Result<(), CliError> {
-    let dir = open_abs_dir(cx, fs, home, abs_dir, heap)?;
+    let dir = open_abs_dir(cx, fs, abs_dir, heap)?;
     let leaf = Path::new(filename)?;
     dir.publish_unsynced(cx, &leaf, Content::bytes(bytes), Unsynced::No)
         .map_err(|err| {
@@ -395,7 +383,6 @@ fn completions(
         publish_in_abs_dir(
             cx,
             fs,
-            Some(home),
             dir_abs.as_str(),
             filename,
             script.as_bytes(),
@@ -424,12 +411,8 @@ fn install_optional_zsh_site_functions(
 ) -> Result<(), CliError> {
     let leaf = Path::new("_blaze")?;
     let site_rel = Path::new("site-functions")?;
-    let zsh_rel = Path::new("zsh")?;
-    for (share_root, full_dir) in [
-        ("/opt/homebrew/share", "/opt/homebrew/share/zsh/site-functions"),
-        ("/usr/local/share", "/usr/local/share/zsh/site-functions"),
-    ] {
-        let zsh_dir = match fs.home(cx, share_root, &zsh_rel) {
+    for zsh in ["opt/homebrew/share/zsh", "usr/local/share/zsh"] {
+        let zsh_dir = match fs.home(cx, "/", &Path::new(zsh)?) {
             Ok(d) => d,
             Err(err) => {
                 bstd::error::ignored(err, Ignore::OptionalZshSiteDir);
@@ -450,7 +433,7 @@ fn install_optional_zsh_site_functions(
         let site_dir = zsh_dir.subdir(&site_rel);
         match site_dir.publish_unsynced(cx, &leaf, Content::bytes(script_bytes), Unsynced::No) {
             Ok(_) => {
-                out.line(cx, format_args!("installed zsh completion: {full_dir}/_blaze"))?;
+                out.line(cx, format_args!("installed zsh completion: /{zsh}/site-functions/_blaze"))?;
             }
             Err(err) => {
                 bstd::error::ignored(err, Ignore::OptionalZshSiteDir);
@@ -498,7 +481,6 @@ fn man(
                 "`blaze man`: `--install` and `--out-dir` write all man pages; omit `[command]`",
             ));
         }
-        let home_opt = non_empty_env(env, "HOME")?;
         let target_label: OwnString<Alloc<'_>> = if install {
             let home = require_home(env, "`blaze man --install`", heap)?;
             let mut dir = xdg_data_home(env, home, erased.handle())?;
@@ -508,7 +490,7 @@ fn man(
             OwnString::from_str_in(out_dir.unwrap_or("."), erased.handle())
         };
 
-        let dir = open_target_dir(cx, fs, home_opt, target_label.as_str(), frame, heap)?;
+        let dir = open_target_dir(cx, fs, target_label.as_str(), frame, heap)?;
         let pages = render_all_man_pages_in(&BLAZE_APP, &opts, erased.handle())
             .map_err(|_| CliError::Text { what: "cannot allocate man pages" })?;
         for page in pages.as_slice() {
@@ -843,6 +825,10 @@ fn resolve_run_targets<'a>(
 
     let mut desc = OwnString::new_in(alloc);
     for m in matches.iter().take(count) {
+        // BZIX checks string offsets, but its targets can still be paths or flags.
+        if !valid_github_target(m.entry.target) {
+            continue;
+        }
         desc.clear();
         if let Err(err) = write_completion_description(m.entry, &mut desc) {
             bstd::error::ignored(err, Ignore::WorkspaceScanIo);
@@ -868,7 +854,7 @@ fn resolve_github_repos<'a>(
     alloc: Alloc<'a>,
     heap: &'static Heap,
 ) {
-    let cache_dir = match completion_cache_dir(cx, fs, env) {
+    let cache = match completion_cache_dir(cx, fs, env) {
         Ok(dir) => dir,
         Err(err) => {
             bstd::error::ignored(err, Ignore::CompletionCacheIo);
@@ -879,12 +865,13 @@ fn resolve_github_repos<'a>(
     // Short queries (< 2 chars and no `owner/`) never hit the network: serve any matching cached
     // entries so Tab stays instant and never blocks.
     if query.chars().nth(1).is_none() && !query.contains('/') {
-        if let Some(ref dir) = cache_dir {
-            collect_cached_github_prefix(cx, dir, query, now_secs, out, frame, alloc);
+        if let Some(ref root) = cache {
+            collect_cached_github_prefix(cx, root, query, now_secs, out, frame, alloc);
         }
         return;
     }
 
+    let cache_dir = cache.map(|(root, path)| root.subdir(&path));
     let cache_leaf = github_cache_path(query, alloc);
     let mut stale_entry = None;
     if let (Some(dir), Some(leaf)) = (&cache_dir, &cache_leaf) {
@@ -961,14 +948,14 @@ fn completion_cache_dir(
     cx: &Cx,
     fs: &Fs,
     env: Option<&Env>,
-) -> Result<Option<Dir<ReadWrite>>, CliError> {
+) -> Result<Option<(Dir<ReadWrite>, Path)>, CliError> {
     let Some(root) = blaze_tool_rt::home::HomeRoot::from_env(env)? else { return Ok(None) };
     let dir = root.open_private(cx, fs)
         .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
     let path = Path::new(blaze_paths::home::names::COMPLETIONS)?;
     // Inspect the single component without listing every cached query.
     match dir.look(cx, &path)?.look.kind {
-        EntryKind::Dir | EntryKind::Gone => Ok(Some(dir.subdir(&path))),
+        EntryKind::Dir | EntryKind::Gone => Ok(Some((dir, path))),
         EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {
             Err(CliError::Text { what: "expected a real completion cache directory" })
         }
@@ -1047,20 +1034,23 @@ fn valid_github_target(value: &str) -> bool {
 
 fn collect_cached_github_prefix<'a>(
     cx: &Cx,
-    cache_dir: &Dir<ReadWrite>,
+    cache: &(Dir<ReadWrite>, Path),
     query: &str,
     now_secs: u64,
     out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
     frame: &Frame,
     alloc: Alloc<'a>,
 ) {
-    let entries = match cache_dir.own_entries(cx) {
-        Ok(e) => e,
+    let (root, path) = cache;
+    let entries = match root.entries_confined(cx, path) {
+        Ok(Some(e)) => e,
+        Ok(None) => return,
         Err(err) => {
             bstd::error::ignored(err, Ignore::CompletionCacheIo);
             return;
         }
     };
+    let cache_dir = root.subdir(path);
     let mut prefix = OwnString::from_str_in("github:", alloc);
     prefix.push_str(query);
 
@@ -1081,7 +1071,7 @@ fn collect_cached_github_prefix<'a>(
             continue;
         };
         scanned += 1;
-        let Some(entry) = read_github_cache(cx, cache_dir, &leaf, now_secs, frame, alloc) else {
+        let Some(entry) = read_github_cache(cx, &cache_dir, &leaf, now_secs, frame, alloc) else {
             continue;
         };
         for cand in entry.candidates {
@@ -1203,9 +1193,9 @@ fn fetch_github_candidates_live<'a>(
         value.push_str(item.insert.as_str());
         if valid_github_target(value.as_str()) {
             let mut desc = OwnString::new_in(alloc);
-            push_truncated_str(&mut desc, item.detail.as_str(), MAX_GITHUB_DESC_BYTES);
+            push_truncated_str(&mut desc, item.detail.as_str(), MAX_DESC_BYTES);
             let sep = if desc.is_empty() { "" } else { " · " };
-            let room = MAX_GITHUB_DESC_BYTES.saturating_sub(desc.len()).saturating_sub(sep.len());
+            let room = MAX_DESC_BYTES.saturating_sub(desc.len()).saturating_sub(sep.len());
             if !item.doc.is_empty() && room >= '…'.len_utf8() {
                 desc.push_str(sep);
                 push_truncated_str(&mut desc, item.doc.as_str(), room);
@@ -1239,6 +1229,10 @@ fn completion_words_and_description_bounds() {
     }
     assert!(safe_completion_word("fs=ro:."));
     assert!(safe_completion_word("./café.rs"));
+    for target in ["--flag", "../x", ".", "..", "github:user/name", "a=b", "/etc"] {
+        assert!(!workspace_target(target));
+    }
+    assert!(workspace_target("café-cli"));
     assert!(!valid_github_target("github:../../a"));
     assert!(valid_github_target("github:owner/repo.rs"));
     let mut desc = OwnString::new_in(blaze_own::testing::heap().alloc());
@@ -1258,7 +1252,7 @@ fn read_manifest_text<'b>(
     rel_path: &str,
     buf: &'b mut Bytes<'_>,
 ) -> Option<&'b str> {
-    let path = match Path::new(rel_path) {
+    let path = match checkout::checked_path(rel_path) {
         Ok(path) => path,
         Err(err) => {
             bstd::error::ignored(err, Ignore::WorkspaceScanIo);
@@ -1289,7 +1283,7 @@ fn workspace_entries(cx: &Cx, root: &Dir<ReadWrite>, rel: &str) -> Option<bstd::
     let result = if rel.is_empty() {
         root.own_entries(cx).map(Some)
     } else {
-        let path = match Path::new(rel) {
+        let path = match checkout::checked_path(rel) {
             Ok(path) => path,
             Err(err) => {
                 bstd::error::ignored(err, Ignore::WorkspaceScanIo);
@@ -1333,7 +1327,8 @@ fn collect_member_dirs<'a>(
         }
         excluded.as_mut_slice().sort_unstable();
     }
-    for &pattern in patterns.as_slice() {
+    // Empty or inaccessible globs still cost a directory walk.
+    for &pattern in patterns.as_slice().iter().take(MAX_WORKSPACE_MEMBERS) {
         if dirs.len() >= MAX_WORKSPACE_MEMBERS {
             break;
         }
@@ -1426,11 +1421,19 @@ fn resolve_workspace_packages<'a>(
     alloc: Alloc<'a>,
 ) {
     visit_workspace(cx, &fs.root(), frame, alloc, |_, manifest, name| {
-        if name.starts_with(query) {
+        if name.starts_with(query) && workspace_target(name) {
             let description = manifest.get("package").and_then(|p| p.get("description")).and_then(|v| v.as_str());
-            push_grouped(out, name, description.unwrap_or(""), "packages", alloc);
+            let mut desc = OwnString::new_in(alloc);
+            push_truncated_str(&mut desc, description.unwrap_or(""), MAX_DESC_BYTES);
+            push_grouped(out, name, desc.as_str(), "packages", alloc);
         }
     });
+}
+
+// Manifest names are inserted as bare arguments, including at a run target.
+fn workspace_target(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.starts_with('-') && name.len() <= 255
+        && name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
 fn find_selected_package<'w>(words: &[&'w str]) -> Option<&'w str> {
@@ -1478,18 +1481,27 @@ fn resolve_workspace_bins<'a>(
 ) {
     let root = fs.root();
     let selected = find_selected_package(words);
+    let mut probes = MAX_WORKSPACE_BINS;
+    let limit = out.len().saturating_add(MAX_WORKSPACE_BINS);
     visit_workspace(cx, &root, frame, alloc, |dir, manifest, name| {
-        if selected.is_some_and(|wanted| wanted != name) {
+        if out.len() >= limit || selected.is_some_and(|wanted| wanted != name) {
             return;
         }
         if let Some(bins) = manifest.get("bin").filter(|v| v.is_array()) {
             for bin in bins.children() {
-                if let Some(target) = bin.get("name").and_then(|v| v.as_str()).filter(|s| s.starts_with(query)) {
+                if out.len() >= limit {
+                    return;
+                }
+                if let Some(target) = bin.get("name").and_then(|v| v.as_str())
+                    .filter(|s| s.starts_with(query) && workspace_target(s))
+                {
                     push_grouped(out, target, "binary target", "bins", alloc);
                 }
             }
         }
-        if manifest.get("package").and_then(|p| p.get("autobins")).and_then(|v| v.as_bool()) == Some(false) {
+        if out.len() >= limit
+            || manifest.get("package").and_then(|p| p.get("autobins")).and_then(|v| v.as_bool()) == Some(false)
+        {
             return;
         }
         let mut src = OwnString::new_in(alloc);
@@ -1498,23 +1510,32 @@ fn resolve_workspace_bins<'a>(
             src.push('/');
         }
         src.push_str("src");
-        if name.starts_with(query) && has_main(cx, &root, src.as_str()) {
+        if name.starts_with(query) && workspace_target(name) && has_main(cx, &root, src.as_str()) {
             push_grouped(out, name, "default binary", "bins", alloc);
         }
         src.push_str("/bin");
         let Some(entries) = workspace_entries(cx, &root, src.as_str()) else { return };
         for i in 0..entries.len() {
+            if out.len() >= limit {
+                break;
+            }
             let entry = entries.name(i);
             if !entry.starts_with(query) {
                 continue;
             }
             match entries.kind(i) {
                 EntryKind::File => {
-                    if let Some((stem, _)) = edition::strip_source_ext(entry).filter(|(s, _)| s.starts_with(query)) {
+                    if let Some((stem, _)) = edition::strip_source_ext(entry)
+                        .filter(|(s, _)| s.starts_with(query) && workspace_target(s))
+                    {
                         push_grouped(out, stem, "src/bin target", "bins", alloc);
                     }
                 }
                 EntryKind::Dir => {
+                    if probes == 0 || !workspace_target(entry) {
+                        continue;
+                    }
+                    probes -= 1;
                     let mut subdir = OwnString::from_str_in(src.as_str(), alloc);
                     subdir.push('/');
                     subdir.push_str(entry);
