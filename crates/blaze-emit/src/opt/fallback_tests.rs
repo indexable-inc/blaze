@@ -49,9 +49,7 @@ fn add(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     must_ok_msg(b.finish_verified(), "add LIR verifies")
 }
 
-/// `fn(a: f64, b: f64) -> f64 { a.copysign(b) }`: a `fcopysign` (instruction 2), which neither
-/// `misel`'s subset nor `isel`'s takes, in a function the record path does not route to
-/// Reference (no `asm`, not naked).
+/// Two independent parameters keep the sign transfer live through the mid-end.
 fn copysign(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64), Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
@@ -228,15 +226,20 @@ fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
     );
 }
 
-/// A function neither selector covers is `Covers::No` in `a64_covers`, asked BEFORE either
-/// selector runs, and goes to the Reference record form as the stated route
-/// `ReferenceRoute::NotCovered` naming `isel`'s refusal (`fcopysign`, instruction 2): a decision,
-/// not a failure caught. A failure planted on the `isel` run is never reached (no selector ran),
-/// so the route is not a reaction to a selector failing. Control: the plain add, with the same
-/// options, is made by the opt pipeline through `misel`. Removing the `Covers::No` arm from
-/// `try_emit_opt_a64_core` (or the `isel::check_subset` call from `a64_covers`) makes this fail.
 #[test]
-fn neither_selector_covers_routes_to_reference_naming_the_reason() {
+fn copysign_routes_through_misel() {
+    let heap = blaze_own::testing::heap();
+    let func = copysign(heap.alloc());
+    for opts in [OptRecordAbiOpts::for_machine_fast(MAC_ARM64), OptRecordAbiOpts::for_machine(MAC_ARM64)] {
+        let tier = must_ok_msg(made(&func, &NoNames, opts, Plant::None, heap.alloc()), "fcopysign emits");
+        assert_eq!(tier, RecordTier::Opt(SelectorChoice::Misel));
+    }
+}
+
+/// Reference encodes `isb sy` in `pass/target.rs`. The coverage check must choose that
+/// route before running the selector, so a failure planted on misel never fires.
+#[test]
+fn uncovered_barrier_routes_to_reference_naming_the_reason() {
     let heap = blaze_own::testing::heap();
     let opts = OptRecordAbiOpts::for_machine_fast(MAC_ARM64);
     let control = must_ok_msg(
@@ -244,18 +247,29 @@ fn neither_selector_covers_routes_to_reference_naming_the_reason() {
         "control: the add emits",
     );
     assert_eq!(control, RecordTier::Opt(SelectorChoice::Misel), "control: misel covers the add");
-    let func = copysign(heap.alloc());
+    let mut b: Builder<_, Full> = Builder::new_in(64, heap.alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let barrier = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[]);
+    let isb = b.intrinsic("llvm.aarch64.isb", barrier);
+    let sy = b.iconst(Ty::I32, 15);
+    b.target_intrinsic(isb, &[sy]);
+    b.ret(&[]);
+    let func = must_ok_msg(b.finish_verified(), "isb sy LIR verifies");
     for plant in [Plant::None, Plant::SelectorFails(Selector::Misel)] {
         let tier = must_ok_msg(
             made(&func, &NoNames, opts, plant, heap.alloc()),
-            "fcopysign goes to the Reference record form",
+            "isb sy goes to the Reference record form",
         );
         let RecordTier::Reference(route @ ReferenceRoute::NotCovered(NotCovered { inst, op, what, misel_refused })) = tier else {
             panic!("expected the NotCovered route ({plant:?}), got {tier:?}");
         };
-        assert_eq!((inst, op, what), (Some(2), Some(Op::Fcopysign), "fcopysign"), "misel's refusal, op named ({plant:?})");
+        assert_eq!((inst, op), (Some(1), Some(Op::TargetIntrinsic)), "misel's refusal, op named ({plant:?})");
+        assert_eq!(what, "unsupported target_intrinsic");
         assert!(matches!(misel_refused, TierError::Refused { tier: TierName::Optimizer, .. }), "misel refused: {misel_refused:?}");
-        assert_eq!(route.reason(), "fcopysign", "the reason a build counts per function");
+        assert_eq!(route.reason(), what, "the reason a build counts per function");
     }
 }
 

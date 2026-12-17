@@ -21,13 +21,14 @@ use blaze_code::record::{Held, Space, TrapKind};
 use blaze_lir::flags::{BulkAccess, NonvolatileBulk};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
-    LirTablesView, Op, Sink, Ty, Value,
+    LegalOp, LirTablesView, Op, Sink, Ty, Value,
     func::{Conv, FnAttrs, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
     op::{Layout, WalkError, Word, walk},
 };
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Int, LinearGuard, cap::{self, BrandedVec}};
 use blaze_tier::{CallClobbers, Emitted, Machine, Names, Os, Outside, TierError, TierName};
 
+use crate::lower_shared::{A64Shuffle, vector_alu};
 use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE};
 use crate::scalar::{to_idx, trunc_u32, u8_of, u16_of, u32_of};
 
@@ -39,7 +40,11 @@ use super::mfunc::{
 };
 use super::plans::{AbiLoc, AbiWalk, ArgumentPlan};
 use super::misel::{
-    BitcastMove, ConversionAction, ConversionPlan, ConversionShape, mask_size as direct_mask_size,
+    BitcastMove, ConversionAction, ConversionShape, mask_size as direct_mask_size,
+    canonical_mask_lane, conversion_vector_kind as direct_vector_kind, resize_mask, emit_vec_conversion_lanes_raw,
+    vec_constant_bytes,
+    emit_int_reduce_raw, emit_fp_reduce_raw, emit_fcopysign_raw,
+    memory_access_ty as direct_mem_ty,
     INLINE_BULK_MAX, INLINE_MEMMOVE_MAX, IncomingStackParam, RelroData,
     TargetTable, VerifyStage, align_up_u32, bind_call_clobbers, bit_mask, build_emitted,
     emit_abi_value_raw, emit_addr_base_off_raw, emit_addr_sp_off_raw, emit_atomic_load_raw, emit_atomic_rmw_raw,
@@ -55,17 +60,16 @@ use super::misel::{
     emit_scalar_sat_arith_raw, emit_scalar_shift_const_raw, emit_scalar_shift_var_raw,
     emit_scalar_store_raw, emit_scalar_umulhi_smulhi_raw, emit_sign_extend_raw, emit_sp_plus_off_raw,
     emit_tail_call_site_raw, emit_tls_addr_raw,
-    fits_base_off_checked, float_cond_to_mcond, insert_prologue_epilogue, int_bits, is_scalar_fp, is_scalar_int_or_ptr,
+    emit_fcmp_bool, emit_vec_fcmp_raw, fits_base_off_checked, insert_prologue_epilogue, int_bits, is_scalar_fp, is_scalar_int_or_ptr,
     is_supported_scalar, lookup_lir_call_clobbers, map_encode_err, map_mra_err, mem_size_for_ty,
     mverify_refusal, quiet_numeric_operand, sign_extend_u64, vreg_class_for_ty,
 };
 use super::mra::{MRaOpts, MRaStats};
 use super::misel::{
-    SplatKind, emit_q128_select_raw, emit_vec_alu_raw, emit_vec_bitmask_raw,
-    emit_vec_extract_raw, emit_vec_icmp_raw, emit_vec_insert_raw, emit_vec_minmax64_raw,
-    emit_vec_mul64_raw, emit_vec_shuffle_raw,
+    SplatKind, emit_q128_select_raw, emit_vec_bitmask_raw, push_vec_alu, supports_bitmask,
+    emit_vec_extract_raw, emit_vec_icmp_raw, emit_vec_insert_raw, emit_vec_shuffle_raw,
     emit_vec_splat_raw, is_vec128,
-    materialize_vec16_bytes_raw, vec128_alu_op, vec_alu_is_unary,
+    materialize_vec16_bytes_raw,
 };
 use super::mra::mra_fast::{allocate_mfunc_fast_with_traffic, allocate_mfunc_tpde_forward};
 
@@ -79,189 +83,24 @@ pub fn direct_type_admitted(ty: Ty) -> bool {
 
 /// Operation-only filter for callers that have not decoded operands or resolved names.
 pub fn cold_direct_op(op: Op) -> bool {
-    !matches!(direct_op_rule(op), DirectOpRule::Unsupported)
+    !matches!(op.legal_op(),
+        LegalOp::TargetIntrinsic | LegalOp::FrameAddress | LegalOp::ReturnAddress
+        | LegalOp::StackPointer | LegalOp::DynAlloca | LegalOp::Asm | LegalOp::AsmBr
+        | LegalOp::Invoke | LegalOp::InvokeIndirect | LegalOp::Resume | LegalOp::NonCpu(_))
 }
 
-enum DirectOpRule {
-    Supported,
-    Unsupported,
-    Constant,
-    Atomic,
-    Param,
-    IntAlu,
-    NarrowIntAlu,
-    FloatSpecial,
-    FloatAlu(FpAluOp),
-    Load,
-    Store,
-    Select,
-    Conversion,
-    IntCompare,
-    FloatCompare,
-    Overflow,
-    AtomicStore,
-    CompareExchange,
-    Freeze,
-    Return,
-    ScalarIdentity,
-    PtrAdd,
-    BulkMemory,
-    Switch,
-    Trap,
-    Tls,
-    VectorResult,
-    VectorLanes,
-    VectorSwizzle,
-    IntReduce(Op),
-    FloatReduce(FpAluOp),
-    VectorShuffle,
-    VectorExtract,
-    VectorMask,
-}
-
-fn direct_op_rule(op: Op) -> DirectOpRule {
-    match op {
-        Op::Load => DirectOpRule::Load,
-        Op::Store => DirectOpRule::Store,
-        Op::Select => DirectOpRule::Select,
-        Op::Zext | Op::Sext | Op::Trunc | Op::UitoFp | Op::SitoFp | Op::FptoUi | Op::FptoSi
-        | Op::Fpext | Op::Fptrunc | Op::Bitcast => DirectOpRule::Conversion,
-        Op::Icmp => DirectOpRule::IntCompare,
-        Op::Fcmp => DirectOpRule::FloatCompare,
-        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-            | Op::UmulOverflow | Op::SmulOverflow => DirectOpRule::Overflow,
-        Op::AtomicLoad | Op::AtomicRmw => DirectOpRule::Atomic,
-        Op::AtomicStore => DirectOpRule::AtomicStore,
-        Op::Cmpxchg => DirectOpRule::CompareExchange,
-        Op::Freeze => DirectOpRule::Freeze,
-        Op::PtrAddr | Op::Expose | Op::FromExposed => DirectOpRule::ScalarIdentity,
-        Op::PtrAdd => DirectOpRule::PtrAdd,
-        Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => DirectOpRule::BulkMemory,
-        Op::Switch => DirectOpRule::Switch,
-        Op::Trap => DirectOpRule::Trap,
-        Op::TlsAddr => DirectOpRule::Tls,
-        Op::Vconst => DirectOpRule::VectorResult,
-        Op::Splat | Op::Insert => DirectOpRule::VectorLanes,
-        Op::Shuffle => DirectOpRule::VectorShuffle,
-        Op::Swizzle => DirectOpRule::VectorSwizzle,
-        Op::ReduceAdd => DirectOpRule::IntReduce(Op::Add),
-        Op::ReduceMul => DirectOpRule::IntReduce(Op::Mul),
-        Op::ReduceAnd => DirectOpRule::IntReduce(Op::And),
-        Op::ReduceOr => DirectOpRule::IntReduce(Op::Or),
-        Op::ReduceXor => DirectOpRule::IntReduce(Op::Xor),
-        Op::ReduceUmin => DirectOpRule::IntReduce(Op::Umin),
-        Op::ReduceUmax => DirectOpRule::IntReduce(Op::Umax),
-        Op::ReduceSmin => DirectOpRule::IntReduce(Op::Smin),
-        Op::ReduceSmax => DirectOpRule::IntReduce(Op::Smax),
-        Op::ReduceFadd => DirectOpRule::FloatReduce(FpAluOp::Add),
-        Op::ReduceFmul => DirectOpRule::FloatReduce(FpAluOp::Mul),
-        Op::ReduceFmin => DirectOpRule::FloatReduce(FpAluOp::FminNm),
-        Op::ReduceFmax => DirectOpRule::FloatReduce(FpAluOp::FmaxNm),
-        Op::Extract => DirectOpRule::VectorExtract,
-        Op::Bitmask => DirectOpRule::VectorMask,
-        Op::Param => DirectOpRule::Param,
-        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide => DirectOpRule::Constant,
-        Op::Add | Op::Sub | Op::Mul | Op::Neg
-            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
-            | Op::Rotl | Op::Rotr | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
-            | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
-            | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
-            | Op::Bitrev | Op::Umin | Op::Umax | Op::Smin | Op::Smax => DirectOpRule::IntAlu,
-        Op::Umulhi | Op::Smulhi => DirectOpRule::NarrowIntAlu,
-        Op::Frem | Op::Fcopysign => DirectOpRule::FloatSpecial,
-        Op::Fadd => DirectOpRule::FloatAlu(FpAluOp::Add),
-        Op::Fsub => DirectOpRule::FloatAlu(FpAluOp::Sub),
-        Op::Fmul => DirectOpRule::FloatAlu(FpAluOp::Mul),
-        Op::Fdiv => DirectOpRule::FloatAlu(FpAluOp::Div),
-        Op::FminNum => DirectOpRule::FloatAlu(FpAluOp::FminNm),
-        Op::FmaxNum => DirectOpRule::FloatAlu(FpAluOp::FmaxNm),
-        Op::Fminimum => DirectOpRule::FloatAlu(FpAluOp::Fmin),
-        Op::Fmaximum => DirectOpRule::FloatAlu(FpAluOp::Fmax),
-        Op::Fneg => DirectOpRule::FloatAlu(FpAluOp::Neg),
-        Op::Fabs => DirectOpRule::FloatAlu(FpAluOp::Abs),
-        Op::Sqrt => DirectOpRule::FloatAlu(FpAluOp::Sqrt),
-        Op::Floor => DirectOpRule::FloatAlu(FpAluOp::RintM),
-        Op::Ceil => DirectOpRule::FloatAlu(FpAluOp::RintP),
-        Op::Ftrunc => DirectOpRule::FloatAlu(FpAluOp::RintZ),
-        Op::Nearest => DirectOpRule::FloatAlu(FpAluOp::RintN),
-        Op::Fround => DirectOpRule::FloatAlu(FpAluOp::RintA),
-        Op::Fma | Op::Fmuladd => DirectOpRule::FloatAlu(FpAluOp::Madd),
-        Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress
-            | Op::StackPointer | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke
-            | Op::InvokeIndirect | Op::Resume | Op::Suspend | Op::Cancelled
-            | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
-            | Op::AddrSpaceCast | Op::GpuBarrier
-            | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
-            | Op::TexSample | Op::RayQuery => DirectOpRule::Unsupported,
-        Op::Null | Op::Uninit | Op::Assume
-            | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr
-            | Op::SlotLive | Op::SlotDead | Op::Fence | Op::Call | Op::CallIndirect
-            | Op::Project | Op::Jump | Op::Br
-            | Op::Unreachable | Op::TailCall | Op::TailCallIndirect
-            | Op::StackSave | Op::StackRestore => DirectOpRule::Supported,
-        Op::Return => DirectOpRule::Return,
-    }
-}
-
-// Partial vectors still need Q registers for lane inserts and table lookups.
-fn direct_vector_kind(ty: Ty) -> Option<SplatKind> {
-    if ty.form() != blaze_lir::ty::Form::Vector || ty.bits(64) > 128 || ty.lanes() > 16 {
-        return None;
-    }
-    let lane = ty.lane();
-    if lane == Ty::I1 {
-        let elem_size = direct_mask_size(ty)?;
-        Some(SplatKind::Int { elem_size })
-    } else if lane == Ty::I128 {
-        Some(SplatKind::Identity128)
-    } else if is_scalar_fp(lane) {
-        Some(SplatKind::Float { elem_size: if lane == Ty::F64 { 3 } else { 2 } })
-    } else if is_scalar_int_or_ptr(lane) {
-        Some(SplatKind::Int { elem_size: u8_of(int_bits(lane).trailing_zeros().checked_sub(3)?)? })
-    } else {
-        None
-    }
-}
-
-fn direct_value_class(ty: Ty) -> Option<VRegClass> {
-    if ty.is_vector() {
-        direct_vector_kind(ty).map(|_| VRegClass::Vec128)
-    } else {
-        vreg_class_for_ty(ty)
-    }
-}
-
-fn canonical_mask_lane(mfunc: &mut MFunc<'_>, src: MReg, elem_size: u8) -> MReg {
-    emit_sign_extend_raw(mfunc, src, 1, elem_size == 3)
-}
-
-// Every byte of a predicate lane is identical. Replicate its first byte
-// when changing between packed arithmetic and full-width predicate lanes.
-fn resize_mask(mfunc: &mut MFunc<'_>, src: MReg, lanes: u32, from_size: u8, to_size: u8) -> Option<MReg> {
-    if lanes == 0 || from_size > 4 || to_size > 4 || lanes > (16 >> from_size.max(to_size)) {
-        return None;
-    }
-    if from_size == to_size {
-        return Some(src);
-    }
-    // Both byte offsets are below 16 by the checked vector widths above.
-    let mut indices = [0xff; 16];
-    for lane in 0..lanes {
-        indices.get_mut(to_idx(lane << to_size)..to_idx((lane + 1) << to_size))?
-            .fill(u8_of(lane << from_size)?);
-    }
-    let idx = materialize_vec16_bytes_raw(mfunc, indices);
-    let dst = MReg::V(mfunc.alloc_vreg(VRegClass::Vec128));
-    mfunc.push_inst(
-        MOp::VecAlu { op: VecAluOp::Tbl1, dst, rn: src, rm: Some(MReg::V(idx)), elem_size: 0 },
-        MInstFlags::NONE,
-    );
-    Some(dst)
-}
-
-/// Shared operation admission for direct selection.
+/// Preflight happens before the caller resolves the cold calling convention.
+/// Admit only operations safe under either choice. An ABI-specific sink can
+/// still lower singleton i128 helper calls when it knows the frame is ordinary.
 pub fn direct_op_admission(
     op: Op, ty: Ty, data: u32, extra: &[u32], value_ty: impl Fn(Value) -> Ty, has_tls: bool,
+) -> Result<(), &'static str> {
+    direct_op_admission_for_abi(op, ty, data, extra, value_ty, has_tls, true)
+}
+
+fn direct_op_admission_for_abi(
+    op: Op, ty: Ty, data: u32, extra: &[u32], value_ty: impl Fn(Value) -> Ty,
+    has_tls: bool, preserve_all_cold: bool,
 ) -> Result<(), &'static str> {
     if !direct_type_admitted(ty) {
         return Err("unsupported float type");
@@ -269,48 +108,62 @@ pub fn direct_op_admission(
     let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(Value(word)));
     let data_ty = || value_ty(Value(data));
     let check = |admitted: bool, what| admitted.then_some(()).ok_or(what);
-    let vector_alu = || direct_vec_alu(op, ty).is_some() || is_direct_vec64_alu(op, ty);
-    match direct_op_rule(op) {
-        DirectOpRule::Supported => Ok(()),
-        DirectOpRule::Constant => check(
+    match op.legal_op() {
+        LegalOp::Null | LegalOp::Uninit | LegalOp::Assume
+            | LegalOp::PtrWithAddr | LegalOp::FuncAddr | LegalOp::DataAddr | LegalOp::SlotAddr
+            | LegalOp::SlotLive | LegalOp::SlotDead | LegalOp::Fence | LegalOp::Call | LegalOp::CallIndirect
+            | LegalOp::Project | LegalOp::Jump | LegalOp::Br
+            | LegalOp::Unreachable | LegalOp::TailCall | LegalOp::TailCallIndirect
+            | LegalOp::StackSave | LegalOp::StackRestore => Ok(()),
+        LegalOp::Iconst | LegalOp::IconstWide | LegalOp::Fconst | LegalOp::FconstWide => check(
             (op == Op::Iconst && ty.is_scalar() && ty.is_int())
                 || (op == Op::IconstWide && matches!(ty, Ty::I64 | Ty::I128))
                 || (op == Op::Fconst && ty == Ty::F32)
                 || (op == Op::FconstWide && ty == Ty::F64),
             "constant type does not match encoding",
         ),
-        DirectOpRule::Atomic => {
+        LegalOp::AtomicLoad | LegalOp::AtomicRmw => {
             check(is_scalar_int_or_ptr(ty), "unsupported atomic type")?;
             check(op != Op::AtomicRmw || extra.first().is_some_and(|&kind| AtomicRmw::from_word(kind).is_some()),
                 "invalid atomic_rmw kind")
         }
-        DirectOpRule::Trap => check(data < BRK_DIV_ZERO, "trap code in reserved range"),
-        DirectOpRule::Unsupported => Err("outside DirectFastIselSink cold scalar subset"),
-        DirectOpRule::Param => check(direct_value_class(ty).is_some(), "unsupported block parameter type"),
-        DirectOpRule::Return => {
+        LegalOp::Trap => check(data < BRK_DIV_ZERO, "trap code in reserved range"),
+        LegalOp::TargetIntrinsic | LegalOp::FrameAddress | LegalOp::ReturnAddress
+        | LegalOp::StackPointer | LegalOp::DynAlloca | LegalOp::Asm | LegalOp::AsmBr
+        | LegalOp::Invoke | LegalOp::InvokeIndirect | LegalOp::Resume | LegalOp::NonCpu(_) => Err("outside DirectFastIselSink cold scalar subset"),
+        LegalOp::Param => check(vreg_class_for_ty(ty).is_some(), "unsupported block parameter type"),
+        LegalOp::Return => {
             let Some((&count, words)) = extra.split_first() else { return Err("missing return count") };
             check(to_idx(count) == words.len(), "mismatched return count")?;
             direct_return_masks(words.iter().map(|&w| value_ty(Value(w)))).map(|_| ())
         }
-        DirectOpRule::IntAlu => check(is_scalar_int_or_ptr(ty) || ty == Ty::I128 || vector_alu(), "unsupported integer operation type"),
-        DirectOpRule::NarrowIntAlu => check((is_scalar_int_or_ptr(ty) && ty != Ty::PTR) || vector_alu(), "unsupported narrow integer operation type"),
-        DirectOpRule::FloatSpecial => check(is_scalar_fp(ty)
+        LegalOp::Add | LegalOp::Sub | LegalOp::Mul | LegalOp::Neg
+            | LegalOp::And | LegalOp::Or | LegalOp::Xor | LegalOp::Not | LegalOp::Shl | LegalOp::Lshr | LegalOp::Ashr
+            | LegalOp::Rotl | LegalOp::Rotr | LegalOp::Clz | LegalOp::Ctz | LegalOp::Popcnt | LegalOp::Bswap
+            | LegalOp::Udiv | LegalOp::Sdiv | LegalOp::Urem | LegalOp::Srem
+            | LegalOp::UaddSat | LegalOp::SaddSat | LegalOp::UsubSat | LegalOp::SsubSat
+            | LegalOp::Bitrev | LegalOp::Umin | LegalOp::Umax | LegalOp::Smin | LegalOp::Smax => check(is_scalar_int_or_ptr(ty) || ty == Ty::I128 || vector_alu(op, ty).is_some(), "unsupported integer operation type"),
+        LegalOp::Umulhi | LegalOp::Smulhi => check((is_scalar_int_or_ptr(ty) && ty != Ty::PTR) || vector_alu(op, ty).is_some(), "unsupported narrow integer operation type"),
+        LegalOp::Frem | LegalOp::Fcopysign => check(is_scalar_fp(ty)
             || (op == Op::Fcopysign && matches!(direct_vector_kind(ty), Some(SplatKind::Float { .. }))),
             "unsupported float operation type"),
-        DirectOpRule::FloatAlu(_) => check(is_scalar_fp(ty)
-            || matches!(direct_vector_kind(ty), Some(SplatKind::Float { .. })), "unsupported float operation type"),
-        DirectOpRule::Load => check(direct_mem_ty(ty).is_some(), "unsupported load type"),
-        DirectOpRule::Store => check(direct_mem_ty(operand_ty(0)).is_some(), "unsupported store type"),
-        DirectOpRule::Select => {
+        LegalOp::Fadd | LegalOp::Fsub | LegalOp::Fmul | LegalOp::Fdiv | LegalOp::FminNum
+        | LegalOp::FmaxNum | LegalOp::Fminimum | LegalOp::Fmaximum | LegalOp::Fneg
+        | LegalOp::Fabs | LegalOp::Sqrt | LegalOp::Floor | LegalOp::Ceil | LegalOp::Ftrunc
+        | LegalOp::Nearest | LegalOp::Fround | LegalOp::Fma | LegalOp::Fmuladd => check(is_scalar_fp(ty)
+            || vector_alu(op, ty).is_some(), "unsupported float operation type"),
+        LegalOp::Load => check(direct_mem_ty(ty).is_some(), "unsupported load type"),
+        LegalOp::Store => check(direct_mem_ty(operand_ty(0)).is_some(), "unsupported store type"),
+        LegalOp::Select => {
             let cond = operand_ty(0);
             check(operand_ty(1) == ty && operand_ty(2) == ty, "select operand types differ")?;
-            check(direct_value_class(ty).is_some(), "unsupported select result type")?;
+            check(vreg_class_for_ty(ty).is_some(), "unsupported select result type")?;
             check(cond == Ty::I1 || (direct_mask_size(cond).is_some()
                 && cond.lanes() == ty.lanes() && direct_vector_kind(ty).is_some()),
                 "select requires i1 or a matching lane mask")
         }
-        DirectOpRule::Conversion => check(ConversionPlan::plan_op(op, data_ty(), ty).is_ok(), "unsupported conversion types"),
-        DirectOpRule::IntCompare => {
+        LegalOp::Conversion(_) => super::misel::plan_a64_conversion(op, data_ty(), ty, preserve_all_cold).map(|_| ()),
+        LegalOp::Icmp => {
             let src = operand_ty(1);
             check(extra.first().is_some_and(|&w| IntCond::from_word(w).is_some()), "invalid icmp condition")?;
             check(src == operand_ty(2) && ty == src.with_elem(blaze_lir::ty::Scalar::I1)
@@ -318,37 +171,38 @@ pub fn direct_op_admission(
                     || (matches!(direct_vector_kind(src), Some(SplatKind::Int { .. }))
                         && direct_mask_size(ty).is_some())), "unsupported icmp operand type")
         }
-        DirectOpRule::FloatCompare => {
+        LegalOp::Fcmp => {
             let src = operand_ty(1);
             check(extra.first().is_some_and(|&w| FloatCond::from_word(w).is_some()), "invalid fcmp condition")?;
             check(src == operand_ty(2) && ty == src.with_elem(blaze_lir::ty::Scalar::I1)
                 && (is_scalar_fp(src) || (matches!(direct_vector_kind(src), Some(SplatKind::Float { .. }))
                     && direct_mask_size(ty).is_some())), "unsupported fcmp operand type")
         }
-        DirectOpRule::Overflow => {
+        LegalOp::UaddOverflow | LegalOp::SaddOverflow | LegalOp::UsubOverflow | LegalOp::SsubOverflow
+            | LegalOp::UmulOverflow | LegalOp::SmulOverflow => {
             let src = operand_ty(0);
             check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-scalar overflow arithmetic")
         }
-        DirectOpRule::AtomicStore => check(is_scalar_int_or_ptr(operand_ty(0)), "non-scalar-64 atomic_store"),
-        DirectOpRule::CompareExchange => check(is_scalar_int_or_ptr(operand_ty(1)), "non-scalar-64 cmpxchg"),
-        DirectOpRule::Freeze => check(direct_value_class(ty).is_some(), "unsupported freeze type"),
-        DirectOpRule::ScalarIdentity => check(is_supported_scalar(ty), "unsupported pointer cast type"),
-        DirectOpRule::PtrAdd => check(ty == Ty::PTR && is_scalar_int_or_ptr(operand_ty(1)), "unsupported ptr_add operands"),
-        DirectOpRule::BulkMemory => {
+        LegalOp::AtomicStore => check(is_scalar_int_or_ptr(operand_ty(0)), "non-scalar-64 atomic_store"),
+        LegalOp::Cmpxchg => check(is_scalar_int_or_ptr(operand_ty(1)), "non-scalar-64 cmpxchg"),
+        LegalOp::Freeze => check(vreg_class_for_ty(ty).is_some(), "unsupported freeze type"),
+        LegalOp::PtrAddr | LegalOp::Expose | LegalOp::FromExposed => check(is_supported_scalar(ty), "unsupported pointer cast type"),
+        LegalOp::PtrAdd => check(ty == Ty::PTR && is_scalar_int_or_ptr(operand_ty(1)), "unsupported ptr_add operands"),
+        LegalOp::Memcpy | LegalOp::Memmove | LegalOp::Memset | LegalOp::Memcmp => {
             check(op != Op::Memcmp || ty == Ty::I32, "unsupported memcmp return type")?;
             check(is_scalar_int_or_ptr(operand_ty(2)), "unsupported bulk memory length")
         }
-        DirectOpRule::Switch => {
+        LegalOp::Switch => {
             let src = operand_ty(0);
             check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-integer switch")
         }
-        DirectOpRule::Tls => {
+        LegalOp::TlsAddr => {
             check(ty == Ty::PTR, "non-ptr tls_addr")?;
             check(has_tls, "TLS symbol resolution is unavailable")
         }
-        DirectOpRule::VectorResult => check(direct_vector_kind(ty).is_some()
+        LegalOp::Vconst => check(direct_vector_kind(ty).is_some()
             && extra.len() == to_idx(ty.const_words()), "unsupported vector constant"),
-        DirectOpRule::VectorLanes => {
+        LegalOp::Splat | LegalOp::Insert => {
             check(direct_vector_kind(ty).is_some(), "unsupported vector lanes")?;
             if op == Op::Insert {
                 check(operand_ty(0) == ty && operand_ty(1) == ty.lane()
@@ -357,75 +211,34 @@ pub fn direct_op_admission(
                 check(data_ty() == ty.lane(), "invalid vector splat")
             }
         }
-        DirectOpRule::VectorSwizzle => check(is_vec128(ty) && ty.lane() == Ty::I8
+        LegalOp::Swizzle => check(is_vec128(ty) && ty.lane() == Ty::I8
             && operand_ty(0) == ty && operand_ty(1) == ty, "swizzle requires 16 byte lanes"),
-        DirectOpRule::IntReduce(binary) => {
+        LegalOp::ReduceAdd | LegalOp::ReduceMul | LegalOp::ReduceAnd | LegalOp::ReduceOr
+        | LegalOp::ReduceXor | LegalOp::ReduceUmin | LegalOp::ReduceUmax | LegalOp::ReduceSmin
+        | LegalOp::ReduceSmax => {
             let src = data_ty();
             check(src.lane() == ty && ty.is_int() && ty != Ty::I1
-                && (direct_vec_alu(binary, src).is_some() || is_direct_vec64_alu(binary, src)),
+                && matches!(direct_vector_kind(src), Some(SplatKind::Int { .. })),
                 "unsupported integer reduction")
         }
-        DirectOpRule::FloatReduce(_) => {
+        LegalOp::ReduceFadd | LegalOp::ReduceFmul | LegalOp::ReduceFmin | LegalOp::ReduceFmax => {
             let ordered = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
             let src = if ordered { operand_ty(1) } else { data_ty() };
             check(matches!(direct_vector_kind(src), Some(SplatKind::Float { .. }))
                 && src.lane() == ty && (!ordered || operand_ty(0) == ty), "unsupported float reduction")
         }
-        DirectOpRule::VectorShuffle => {
-            let src = operand_ty(0);
-            check(direct_vector_kind(src).is_some() && direct_vector_kind(ty).is_some()
-                && operand_ty(1) == src && src.lane() == ty.lane()
-                && (src.lane() != Ty::I1 || src == ty)
-                && extra.get(2) == Some(&ty.lanes())
+        LegalOp::Shuffle => {
+            check(extra.get(2) == Some(&ty.lanes())
                 && extra.get(3..).is_some_and(|mask| {
-                    mask.len() == to_idx(ty.lanes()) && mask.iter().all(|&lane| lane < 2 * src.lanes())
+                    A64Shuffle::plan(operand_ty(0), operand_ty(1), ty, mask).is_some()
                 }), "shuffle on unsupported vector type or mask")
         }
-        DirectOpRule::VectorExtract => {
+        LegalOp::Extract => {
             let src = operand_ty(0);
             check(direct_vector_kind(src).is_some() && src.lane() == ty
                 && extra.get(1).is_some_and(|&lane| lane < src.lanes()), "unsupported vector extract lanes")
         }
-        DirectOpRule::VectorMask => check(direct_mask_size(data_ty()).is_some()
-            && ty.is_scalar() && ty.is_int() && ty.bits(64) >= data_ty().lanes(), "unsupported vector mask lanes"),
-    }
-}
-
-// Lane-local instructions can operate on a full Q register even when only its
-// low lanes are live. Masks already occupy the whole register.
-fn direct_vec_alu(op: Op, ty: Ty) -> Option<(VecAluOp, u8)> {
-    if !ty.is_vector() {
-        return None;
-    }
-    let kind = direct_vector_kind(ty)?;
-    if let SplatKind::Float { elem_size } = kind {
-        if matches!(op, Op::Fma | Op::Fmuladd) {
-            return Some((VecAluOp::Fmla, elem_size));
-        }
-    }
-    if ty.lane() == Ty::I1 || is_vec128(ty) {
-        return vec128_alu_op(op, ty);
-    }
-    let full = Ty::vector(ty.elem(), 128 / ty.lane().bits(64))?;
-    vec128_alu_op(op, full)
-}
-
-fn is_direct_vec64_alu(op: Op, ty: Ty) -> bool {
-    matches!(direct_vector_kind(ty), Some(SplatKind::Int { elem_size: 3 }))
-        && ty.lane() != Ty::I1
-        && matches!(op, Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
-}
-
-// Sub-Q vector values use the low bits of a Q register. Access exactly their
-// storage width even when the following byte is on an unmapped page.
-fn direct_mem_ty(ty: Ty) -> Option<Ty> {
-    direct_value_class(ty)?;
-    if !ty.is_vector() || is_vec128(ty) {
-        Some(ty)
-    } else if ty.lane() == Ty::I1 {
-        None
-    } else {
-        Ty::int(ty.bits(64))
+        LegalOp::Bitmask => check(supports_bitmask(data_ty(), ty), "unsupported vector mask lanes"),
     }
 }
 
@@ -444,7 +257,7 @@ pub fn direct_entry_admission(
     for param in sig.params {
         walk.next_param(param, tables.param_facts).map_err(|err| (Op::Param, err.why()))?;
         let ty = Ty(param.ty);
-        if direct_value_class(ty).is_none() {
+        if vreg_class_for_ty(ty).is_none() {
             return Err((Op::Param, "unsupported block/function parameter type"));
         }
     }
@@ -460,7 +273,7 @@ fn direct_return_masks(rets: impl Iterator<Item = Ty>) -> Result<(u32, u32), &'s
     for ty in rets {
         if ty == Ty::I128 {
             gr += 2;
-        } else if direct_value_class(ty).is_some_and(VRegClass::is_fp_or_vec) {
+        } else if vreg_class_for_ty(ty).is_some_and(VRegClass::is_fp_or_vec) {
             fr += 1;
         } else if is_supported_scalar(ty) {
             gr += 1;
@@ -502,7 +315,7 @@ fn plan_direct_call(
     let mut walk = AbiWalk::new(os.unwrap_or(Os::Linux), false);
     for param in sig.params {
         let ty = Ty(param.ty);
-        if direct_value_class(ty).is_none() {
+        if vreg_class_for_ty(ty).is_none() {
             return Err("unsupported call parameter type");
         }
         let plan = walk.next_param(param, tables.param_facts).map_err(|err| err.why())?;
@@ -920,33 +733,6 @@ impl<'a> DirectFastIselSink<'a> {
         id
     }
 
-    fn emit_fcmp_bool(&mut self, dst: VReg, fc: FloatCond, rn: MReg, rm: MReg, double: bool) {
-        if matches!(fc, FloatCond::False | FloatCond::True) {
-            self.mfunc.push_inst(
-                MOp::MovImm { dst: MReg::V(dst), imm: u64::from(fc == FloatCond::True), wide: false },
-                MInstFlags::REMATERIALIZABLE,
-            );
-            return;
-        }
-        let (_, vf) = self.push_flag_writer(MOp::FpCmp { rn, rm, double }, MInstFlags::NONE);
-        if let Some(mc) = float_cond_to_mcond(fc) {
-            emit_cset_raw(&mut self.mfunc, dst, vf, mc);
-            return;
-        }
-        // Ordered unequal = less or greater. Unordered equal = equal or NaN.
-        let (c1, c2) = if fc == FloatCond::One { (MCond::Mi, MCond::Gt) } else { (MCond::Eq, MCond::Vs) };
-        let t1 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-        emit_cset_raw(&mut self.mfunc, t1, vf, c1);
-        let t2 = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-        emit_cset_raw(&mut self.mfunc, t2, vf, c2);
-        self.mfunc.push_inst(
-            MOp::LogicalReg {
-                dst: MReg::V(dst), rn: MReg::V(t1), rm: MReg::V(t2), shift: None,
-                invert_rm: false, kind: LogicalKind::Orr, wide: false,
-            },
-            MInstFlags::NONE,
-        );
-    }
 
     #[inline]
     fn push_flag_writer(&mut self, op: MOp, flags: MInstFlags) -> (MInst, u32) {
@@ -957,7 +743,7 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn alloc_res_vreg(&mut self, val: Value, ty: Ty) -> Option<VReg> {
-        Some(self.alloc_result_class(val, direct_value_class(ty)?))
+        Some(self.alloc_result_class(val, vreg_class_for_ty(ty)?))
     }
 
     fn alloc_result_class(&mut self, val: Value, cls: VRegClass) -> VReg {
@@ -972,7 +758,7 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn bind_alias(&mut self, op: Op, val: Value, reg: MReg, ty: Ty) {
-        let Some(cls) = direct_value_class(ty) else {
+        let Some(cls) = vreg_class_for_ty(ty) else {
             self.fail_unsupported(op, val, "invalid alias result type");
             return;
         };
@@ -1128,9 +914,12 @@ impl<'a> DirectFastIselSink<'a> {
 
     fn lower_conversion(&mut self, val: Value, op: Op, flags: Flags, a: Value, ty: Ty) {
         let src_ty = self.columns.vals.get(a.index()).map_or(Ty::NONE, |entry| entry.ty);
-        let Ok(plan) = ConversionPlan::plan_op(op, src_ty, ty) else {
-            self.fail_unsupported(op, val, "unsupported conversion types");
-            return;
+        let plan = match super::misel::plan_a64_conversion(op, src_ty, ty, self.opts.preserve_all_cold) {
+            Ok(plan) => plan,
+            Err(why) => {
+                self.fail_unsupported(op, val, why);
+                return;
+            }
         };
         if let ConversionAction::Bitcast(transfer) = plan.action {
             self.lower_bitcast(val, op, a, ty, transfer);
@@ -1251,70 +1040,82 @@ impl<'a> DirectFastIselSink<'a> {
             return;
         }
         let source = self.get_val(a, false);
-        let Some(from) = direct_vector_kind(src_ty) else {
-            self.fail_unsupported(op, val, "invalid conversion source vector");
+        match emit_vec_conversion_lanes_raw(&mut self.mfunc, &mut self.next_vflag, plan, src_ty, ty, source) {
+            Ok(result) => self.bind_alias(op, val, result, ty),
+            Err(why) => self.fail_unsupported(op, val, why),
+        }
+    }
+
+    fn lower_int_reduce(&mut self, val: Value, op: Op, ty: Ty, data: u32) {
+        let src = Value(data);
+        let vec_ty = self.columns.vals.get(src.index()).map_or(Ty::NONE, |entry| entry.ty);
+        let source = self.get_val(src, false);
+        let Some(dst) = self.alloc_res_vreg(val, ty) else {
+            self.fail_unsupported(op, val, "invalid integer reduction result");
             return;
         };
-        let Some(to) = direct_vector_kind(ty) else {
-            self.fail_unsupported(op, val, "invalid conversion result vector");
+        if let Err(why) = emit_int_reduce_raw(&mut self.mfunc, dst, op, vec_ty, source) {
+            self.fail_unsupported(op, val, why);
+        }
+    }
+
+    fn lower_fp_reduce(&mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32], fp: FpAluOp) {
+        let ordered = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
+        let (first_word, second_word) = if !ordered {
+            (data, data)
+        } else if let &[first_word, second_word, ..] = extra {
+            (first_word, second_word)
+        } else {
+            self.fail_unsupported(op, val, "truncated 2-word operand list");
             return;
         };
-        if let (ConversionShape::Mask { from: x, to: y }, ConversionAction::Extend { signed: true, .. }) =
-            (plan.shape, plan.action)
-        {
-            let Some(mask) = resize_mask(&mut self.mfunc, source, ty.lanes(), x, y) else {
-                self.fail_unsupported(op, val, "invalid mask dimensions");
+        let src = Value(second_word);
+        let vec_ty = self.columns.vals.get(src.index()).map_or(Ty::NONE, |entry| entry.ty);
+        let vector = self.get_val(src, false);
+        let init = ordered.then(|| self.get_val(Value(first_word), false));
+        match emit_fp_reduce_raw(&mut self.mfunc, fp, vec_ty, vector, init, false) {
+            Ok(result) => self.bind_alias(op, val, result, ty),
+            Err(why) => self.fail_unsupported(op, val, why),
+        }
+    }
+
+    fn lower_fp_alu(&mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32], fp_op: FpAluOp) {
+        let double = ty.lane() == Ty::F64;
+        let Some(dst) = self.alloc_res_vreg(val, ty) else {
+            self.fail_unsupported(op, val, "invalid float result");
+            return;
+        };
+        let unary = matches!(op, Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+            | Op::Ftrunc | Op::Nearest | Op::Fround);
+        let (first_word, second_word) = if unary {
+            (data, data)
+        } else if let &[first_word, second_word, ..] = extra {
+            (first_word, second_word)
+        } else {
+            self.fail_unsupported(op, val, "truncated 2-word operand list");
+            return;
+        };
+        let rn = self.get_val(Value(first_word), false);
+        let mut rm = (!unary).then(|| self.get_val(Value(second_word), false));
+        let rn = if matches!(op, Op::FminNum | Op::FmaxNum) {
+            rm = rm.map(|src| quiet_numeric_operand(&mut self.mfunc, src, ty));
+            quiet_numeric_operand(&mut self.mfunc, rn, ty)
+        } else {
+            rn
+        };
+        let ra = if fp_op == FpAluOp::Madd {
+            let Some(&third_word) = extra.get(2) else {
+                self.fail_unsupported(op, val, "missing multiply-add operand");
                 return;
             };
-            self.bind_alias(op, val, mask, ty);
-            return;
-        }
-        let Some(result) = self.alloc_res_vreg(val, ty) else {
-            self.fail_unsupported(op, val, "invalid vector result");
-            return;
+            Some(self.get_val(Value(third_word), false))
+        } else {
+            None
         };
-        let Some(lane_count) = u8_of(ty.lanes()) else {
-            self.fail_unsupported(op, val, "invalid fixed NEON lanes");
-            return;
-        };
-        for lane in 0..lane_count {
-            let input = if src == Ty::I128 {
-                self.get_i128_pair(a, false).0
-            } else {
-                let Some(class) = vreg_class_for_ty(src) else {
-                    self.fail_unsupported(op, val, "invalid scalar lane");
-                    return;
-                };
-                let tmp = self.mfunc.alloc_vreg(class);
-                emit_vec_extract_raw(&mut self.mfunc, tmp, source, from, lane);
-                MReg::V(tmp)
-            };
-            let Some(mut value) = emit_conversion_lane(&mut self.mfunc, &mut self.next_vflag, plan, src, dst, input) else {
-                self.fail_unsupported(op, val, "invalid lane conversion");
-                return;
-            };
-            let (insert, elem_size) = match to {
-                SplatKind::Int { elem_size } => {
-                    if dst == Ty::I1 {
-                        value = canonical_mask_lane(&mut self.mfunc, value, elem_size);
-                    }
-                    (VecAluOp::InsGpr { lane }, elem_size)
-                }
-                SplatKind::Float { elem_size } => (VecAluOp::InsElem0 { lane }, elem_size),
-                SplatKind::Identity128 => {
-                    self.fail_unsupported(op, val, "unexpected wide conversion result");
-                    return;
-                }
-            };
-            if lane == 0 {
-                emit_vec_splat_raw(&mut self.mfunc, result, value, to);
-            } else {
-                self.mfunc.push_inst(
-                    MOp::VecAlu { op: insert, dst: MReg::V(result), rn: value, rm: None, elem_size },
-                    MInstFlags::NONE,
-                );
-            }
-        }
+        self.mfunc.push_inst(
+            MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn, rm, ra, double },
+            MInstFlags::NONE,
+        );
     }
 
     fn lower_i128_alu(&mut self, val: Value, op: Op, a: Value, b: Value) {
@@ -1365,7 +1166,7 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn defer_def(&mut self, val: Value, op: Op, recipe: DeferredRecipe) {
-        let Some(class) = direct_value_class(self.columns.vals.get(val.index()).map_or(Ty::NONE, |entry| entry.ty)) else {
+        let Some(class) = vreg_class_for_ty(self.columns.vals.get(val.index()).map_or(Ty::NONE, |entry| entry.ty)) else {
             self.fail_unsupported(op, val, "invalid deferred register type");
             return;
         };
@@ -1483,7 +1284,7 @@ impl<'a> DirectFastIselSink<'a> {
             ));
         }
         // Uninit has an arbitrary but stable zero representation.
-        if direct_value_class(entry.ty) == Some(VRegClass::Vec128) {
+        if vreg_class_for_ty(entry.ty) == Some(VRegClass::Vec128) {
             self.uses_fp = true;
             MReg::V(materialize_vec16_bytes_raw(&mut self.mfunc, [0; 16]))
         } else if is_scalar_fp(entry.ty) {
@@ -1623,7 +1424,7 @@ impl<'a> DirectFastIselSink<'a> {
                     with alloc = self.columns.alloc { self.columns.param_vregs.push((lo, Some(hi))); }
                     continue;
                 }
-                let Some(cls) = direct_value_class(ty) else {
+                let Some(cls) = vreg_class_for_ty(ty) else {
                     self.fail_unsupported(op, inst, "unsupported block-argument type");
                     return false;
                 };
@@ -2148,7 +1949,7 @@ impl<'a> DirectFastIselSink<'a> {
             let mut narrow_rets = LinearGuard::new(cap::Vec::<(VReg, VReg, u32)>::new(), |v| v.drop_with(alloc));
             for r in sig.rets {
                 let rty = Ty(r.ty);
-                let Some(cls) = direct_value_class(rty) else {
+                let Some(cls) = vreg_class_for_ty(rty) else {
                     self.fail_unsupported(op, val, "unsupported multi-return member type");
                     return;
                 };
@@ -2806,7 +2607,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
         let value_ty = |v: Value| self.columns.vals.get(v.index()).map_or(Ty::NONE, |entry| entry.ty);
-        if let Err(what) = direct_op_admission(op, ty, data, extra, value_ty, true) {
+        if let Err(what) = direct_op_admission_for_abi(
+            op, ty, data, extra, value_ty, true, self.opts.preserve_all_cold,
+        ) {
             self.fail_unsupported(op, val, what);
             return;
         }
@@ -2834,65 +2637,29 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
 
-        if let Some((vec_op, elem_size)) = direct_vec_alu(op, ty) {
-            let unary = vec_alu_is_unary(op);
-            let (first_word, second_word) = if unary {
-                (data, data)
-            } else if let &[first_word, second_word, ..] = extra {
-                (first_word, second_word)
-            } else {
-                self.fail_unsupported(op, val, "truncated 2-word operand list");
+        if let Some(plan) = vector_alu(op, ty) {
+            let layout = op.info().layout;
+            let words = if matches!(layout, Layout::Data(_)) { core::slice::from_ref(&data) } else { extra };
+            let Some(operands) = words.get(..layout.fields().len()) else {
+                self.fail_unsupported(op, val, "truncated vector ALU operands");
                 return;
             };
-            let a = Value(first_word);
-            let mut rn = self.get_val(a, false);
-            let mut rm = (!unary).then(|| self.get_val(Value(second_word), false));
-            if matches!(op, Op::FminNum | Op::FmaxNum) {
-                rn = quiet_numeric_operand(&mut self.mfunc, rn, ty);
-                rm = rm.map(|src| quiet_numeric_operand(&mut self.mfunc, src, ty));
-            }
-            let Some(dst) = self.alloc_res_vreg(val, ty) else {
-                self.fail_unsupported(op, val, "invalid vector ALU result");
+            let Some(&first) = operands.first() else {
+                self.fail_unsupported(op, val, "missing vector ALU input");
                 return;
             };
-            if vec_op == VecAluOp::Fmla {
-                let &[_, _, third_word, ..] = extra else {
-                    self.fail_unsupported(op, val, "truncated 3-word operand list");
-                    return;
-                };
-                let acc = self.get_val(Value(third_word), false);
-                if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, acc, None, None) {
-                    self.fail_unsupported(op, val, what);
-                    return;
-                }
-            }
-            if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, None) {
+            let rn = self.get_val(Value(first), false);
+            let rm = operands.get(1).map(|&word| self.get_val(Value(word), false));
+            let ra = operands.get(2).map(|&word| self.get_val(Value(word), false));
+            let dst = self.alloc_result_class(val, VRegClass::Vec128);
+            if let Err(what) = plan.emit(&mut self.mfunc, dst, op, ty, rn, rm, ra, None, false) {
                 self.fail_unsupported(op, val, what);
             }
             return;
         }
 
-        if is_direct_vec64_alu(op, ty) {
-            let &[first_word, second_word, ..] = extra else {
-                self.fail_unsupported(op, val, "truncated 2-word operand list");
-                return;
-            };
-            let a = self.get_val(Value(first_word), false);
-            let b = self.get_val(Value(second_word), false);
-            let Some(dst) = self.alloc_res_vreg(val, ty) else {
-                self.fail_unsupported(op, val, "invalid 64-bit lane ALU result");
-                return;
-            };
-            if op == Op::Mul {
-                emit_vec_mul64_raw(&mut self.mfunc, dst, a, b, false);
-            } else {
-                emit_vec_minmax64_raw(&mut self.mfunc, dst, op, a, b);
-            }
-            return;
-        }
-
-        match op {
-            Op::Param => {
+        match op.legal_op() {
+            LegalOp::Param => {
                 let p_idx = to_idx(self.cur_param_idx);
                 self.cur_param_idx = self.cur_param_idx.saturating_add(1);
                 if self.is_entry_block {
@@ -3017,7 +2784,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Iconst => {
+            LegalOp::Iconst => {
                 let bits = int_bits(ty);
                 let c = if bits == 64 || ty == Ty::I128 {
                     i64::from(data.cast_signed()).cast_unsigned()
@@ -3030,7 +2797,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::IconstWide => {
+            LegalOp::IconstWide => {
                 let w0 = extra.first().copied().unwrap_or(0);
                 let w1 = extra.get(1).copied().unwrap_or(0);
                 let c = u64::from(w0) | (u64::from(w1) << 32);
@@ -3043,25 +2810,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Vconst => {
-                let mut bytes = [0; 16];
-                if ty.lane() == Ty::I1 {
-                    let lanes = to_idx(ty.lanes());
-                    let width = (16 / lanes).min(8);
-                    let &[first_word, ..] = extra else {
-                        self.fail_unsupported(op, val, "truncated 1-word operand list");
-                        return;
-                    };
-                    for (i, lane) in bytes.chunks_exact_mut(width).take(lanes).enumerate() {
-                        if first_word & (1 << i) != 0 {
-                            lane.fill(0xff);
-                        }
-                    }
-                } else {
-                    for (chunk, word) in bytes.chunks_exact_mut(4).zip(extra) {
-                        chunk.copy_from_slice(&word.to_le_bytes());
-                    }
-                }
+            LegalOp::Vconst => {
+                let Some(bytes) = vec_constant_bytes(ty, extra) else {
+                    self.fail_unsupported(op, val, "invalid vector constant");
+                    return;
+                };
                 let reg = materialize_vec16_bytes_raw(&mut self.mfunc, bytes);
                 self.uses_fp = true;
                 if let Some(dst_entry) = self.columns.vals.get_mut(val.index()) {
@@ -3071,7 +2824,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Splat | Op::Insert => {
+            LegalOp::Splat | LegalOp::Insert => {
                 let Some(kind) = direct_vector_kind(ty) else {
                     self.fail_unsupported(op, val, "invalid vector lanes");
                     return;
@@ -3109,7 +2862,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Extract => {
+            LegalOp::Extract => {
                 let &[first_word, second_word, ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 2-word operand list");
                     return;
@@ -3142,7 +2895,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Swizzle => {
+            LegalOp::Swizzle => {
                 let &[first_word, second_word, ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 2-word operand list");
                     return;
@@ -3153,12 +2906,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.fail_unsupported(op, val, "invalid byte swizzle");
                     return;
                 };
-                if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Tbl1, 0, rn, Some(rm), None) {
-                    self.fail_unsupported(op, val, what);
-                }
+                push_vec_alu(&mut self.mfunc, dst, VecAluOp::Tbl1, rn, Some(rm), 0);
             }
 
-            Op::Shuffle => {
+            LegalOp::Shuffle => {
                 let [first_word, second_word, _, mask @ ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 3-word operand list");
                     return;
@@ -3166,172 +2917,59 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let a = Value(*first_word);
                 let b = Value(*second_word);
                 let src = self.columns.vals.get(a.index()).map_or(Ty::NONE, |entry| entry.ty);
-                let capacity = if let Some(size) = direct_mask_size(src) { 16 >> size }
-                    else { 128 / src.lane().bits(64) };
-                // The two source registers each occupy a full Q, including the
-                // unused high bytes of partial vectors. Skip that gap in B indices.
-                let mut indices = [0u32; 16];
-                for (dst, &lane) in indices.iter_mut().zip(mask) {
-                    *dst = if lane < src.lanes() { lane } else { lane - src.lanes() + capacity };
-                }
-                let ar = self.get_val(a, false);
-                let br = self.get_val(b, false);
-                let Some(mask) = indices.get(..to_idx(ty.lanes())) else {
-                    self.fail_unsupported(op, val, "invalid shuffle lane count");
+                let rhs = self.columns.vals.get(b.index()).map_or(Ty::NONE, |entry| entry.ty);
+                let Some(indices) = A64Shuffle::plan(src, rhs, ty, mask).and_then(A64Shuffle::byte_indices) else {
+                    self.fail_unsupported(op, val, "invalid shuffle operands");
                     return;
                 };
+                let ar = self.get_val(a, false);
+                let br = self.get_val(b, false);
                 let result = emit_vec_shuffle_raw(
-                    &mut self.mfunc, ar, br, to_idx(capacity), mask, materialize_vec16_bytes_raw,
+                    &mut self.mfunc, ar, br, indices, materialize_vec16_bytes_raw,
                 );
                 self.bind_alias(op, val, result, ty);
             }
 
-            Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax => {
-                let DirectOpRule::IntReduce(binary) = direct_op_rule(op) else {
-                    self.fail_unsupported(op, val, "invalid integer reduction");
-                    return;
-                };
-                let src = Value(data);
-                let vec_ty = self.columns.vals.get(src.index()).map_or(Ty::NONE, |entry| entry.ty);
-                let Some(kind @ SplatKind::Int { elem_size }) = direct_vector_kind(vec_ty) else {
-                    self.fail_unsupported(op, val, "invalid integer reduction lanes");
-                    return;
-                };
-                let mut acc = self.get_val(src, false);
-                // Each step folds the upper half of the live lanes onto the lower half.
-                let mut lanes = vec_ty.lanes();
-                let alu = direct_vec_alu(binary, vec_ty);
-                while lanes > 1 {
-                    lanes /= 2;
-                    let Some(imm4) = u8_of(lanes << elem_size) else {
-                        self.fail_unsupported(op, val, "reduction offset exceeds EXT immediate");
-                        return;
-                    };
-                    let shifted = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, shifted, op, VecAluOp::Ext { imm4 }, 0, acc, Some(acc), None) {
-                        self.fail_unsupported(op, val, what);
-                        return;
-                    }
-                    let next = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                    let rhs = MReg::V(shifted);
-                    if let Some((vec_op, size)) = alu {
-                        if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, next, binary, vec_op, size, acc, Some(rhs), None) {
-                            self.fail_unsupported(op, val, what);
-                            return;
-                        }
-                    } else if binary == Op::Mul {
-                        emit_vec_mul64_raw(&mut self.mfunc, next, acc, rhs, false);
-                    } else {
-                        emit_vec_minmax64_raw(&mut self.mfunc, next, binary, acc, rhs);
-                    }
-                    acc = MReg::V(next);
-                }
-                let Some(dst) = self.alloc_res_vreg(val, ty) else {
-                    self.fail_unsupported(op, val, "invalid integer reduction result");
-                    return;
-                };
-                emit_vec_extract_raw(&mut self.mfunc, dst, acc, kind, 0);
-            }
+            LegalOp::ReduceAdd | LegalOp::ReduceMul | LegalOp::ReduceAnd | LegalOp::ReduceOr
+            | LegalOp::ReduceXor | LegalOp::ReduceUmin | LegalOp::ReduceUmax | LegalOp::ReduceSmin
+            | LegalOp::ReduceSmax => self.lower_int_reduce(val, op, ty, data),
 
-            Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax => {
-                let DirectOpRule::FloatReduce(fp) = direct_op_rule(op) else {
-                    self.fail_unsupported(op, val, "invalid float reduction");
-                    return;
-                };
-                let ordered = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
-                let (first_word, second_word) = if !ordered {
-                    (data, data)
-                } else if let &[first_word, second_word, ..] = extra {
-                    (first_word, second_word)
-                } else {
-                    self.fail_unsupported(op, val, "truncated 2-word operand list");
-                    return;
-                };
-                let src = Value(second_word);
-                let vec_ty = self.columns.vals.get(src.index()).map_or(Ty::NONE, |entry| entry.ty);
-                let Some(kind) = direct_vector_kind(vec_ty) else {
-                    self.fail_unsupported(op, val, "invalid float lanes");
-                    return;
-                };
-                let Some(cls) = direct_value_class(ty) else {
-                    self.fail_unsupported(op, val, "invalid scalar float result");
-                    return;
-                };
-                let vector = self.get_val(src, false);
-                let vector = if !ordered && vec_ty.lanes() > 1 {
-                    quiet_numeric_operand(&mut self.mfunc, vector, vec_ty)
-                } else {
-                    vector
-                };
-                let mut acc = ordered.then(|| self.get_val(Value(first_word), false));
-                // Preserve source order even when reassociation would be permitted.
-                for lane in 0..vec_ty.lanes() {
-                    let value = self.mfunc.alloc_vreg(cls);
-                    let Some(lane) = u8_of(lane) else {
-                        self.fail_unsupported(op, val, "invalid float lane");
-                        return;
-                    };
-                    emit_vec_extract_raw(&mut self.mfunc, value, vector, kind, lane);
-                    acc = Some(if let Some(rn) = acc {
-                        let dst = MReg::V(self.mfunc.alloc_vreg(cls));
-                        self.mfunc.push_inst(MOp::FpAlu {
-                            op: fp, dst, rn, rm: Some(MReg::V(value)), ra: None, double: ty == Ty::F64,
-                        }, MInstFlags::NONE);
-                        dst
-                    } else {
-                        MReg::V(value)
-                    });
-                }
-                let Some(reduced) = acc else {
-                    self.fail_unsupported(op, val, "empty floating-point reduction");
-                    return;
-                };
-                self.bind_alias(op, val, reduced, ty);
-            }
+            LegalOp::ReduceFadd => self.lower_fp_reduce(val, op, ty, data, extra, FpAluOp::Add),
+            LegalOp::ReduceFmul => self.lower_fp_reduce(val, op, ty, data, extra, FpAluOp::Mul),
+            LegalOp::ReduceFmin => self.lower_fp_reduce(val, op, ty, data, extra, FpAluOp::FminNm),
+            LegalOp::ReduceFmax => self.lower_fp_reduce(val, op, ty, data, extra, FpAluOp::FmaxNm),
 
-            Op::Bitmask => {
+            LegalOp::Bitmask => {
                 let source = Value(data);
                 let src = self.columns.vals.get(source.index()).map_or(Ty::NONE, |entry| entry.ty);
-                let Some(elem_size) = direct_mask_size(src) else {
-                    self.fail_unsupported(op, val, "invalid mask lanes");
+                let mask = self.get_val(source, false);
+                let dst = if ty == Ty::I128 {
+                    let (lo, hi) = self.alloc_i128_pair(val);
+                    (lo, Some(hi))
+                } else if let Some(result) = self.alloc_res_vreg(val, ty) {
+                    (result, None)
+                } else {
+                    self.fail_unsupported(op, val, "invalid integer bitmask result");
                     return;
                 };
-                let mask = self.get_val(source, false);
-                let dst = if ty == Ty::I128 { self.mfunc.alloc_vreg(VRegClass::Gpr64) }
-                    else {
-                        let Some(result) = self.alloc_res_vreg(val, ty) else {
-                            self.fail_unsupported(op, val, "invalid integer bitmask result");
-                            return;
-                        };
-                        result
-                    };
-                if src.lanes() == 1 {
-                    let raw = self.mfunc.alloc_vreg(VRegClass::Gpr64);
-                    emit_vec_extract_raw(&mut self.mfunc, raw, mask, SplatKind::Int { elem_size }, 0);
-                    emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(raw), 1);
-                } else if let Err(what) = emit_vec_bitmask_raw(&mut self.mfunc, dst, mask, elem_size) {
+                if let Err(what) = emit_vec_bitmask_raw(&mut self.mfunc, dst, mask, src) {
                     self.fail_unsupported(op, val, what);
-                    return;
-                }
-                if ty == Ty::I128 {
-                    self.bind_i128_pair(val, MReg::V(dst), MReg::XZR);
                 }
             }
 
-            Op::Null => {
+            LegalOp::Null => {
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
                     slot.payload = ValPayload::Int { lo: 0, hi: 0 };
                 }
             }
 
-            Op::Fconst => {
+            LegalOp::Fconst => {
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
                     slot.payload = ValPayload::Fp(u64::from(data));
                 }
             }
 
-            Op::FconstWide => {
+            LegalOp::FconstWide => {
                 let w0 = extra.first().copied().unwrap_or(0);
                 let w1 = extra.get(1).copied().unwrap_or(0);
                 if let Some(slot) = self.columns.vals.get_mut(val.index()) {
@@ -3339,9 +2977,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Uninit | Op::Assume | Op::SlotLive | Op::SlotDead => {}
+            LegalOp::Uninit | LegalOp::Assume | LegalOp::SlotLive | LegalOp::SlotDead => {}
 
-            Op::Freeze | Op::PtrAddr | Op::Expose | Op::FromExposed => {
+            LegalOp::Freeze | LegalOp::PtrAddr | LegalOp::Expose | LegalOp::FromExposed => {
                 if op == Op::Freeze && ty == Ty::I128 {
                     let Some(&src) = self.columns.vals.get(Value(data).index()) else {
                         self.fail(Self::missing_value(Value(data)));
@@ -3359,20 +2997,20 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.bind_alias(op, val, ar, ty);
             }
 
-            Op::PtrWithAddr => {
+            LegalOp::PtrWithAddr => {
                 let addr = Value(extra.get(1).copied().unwrap_or(0));
                 let ar = self.get_val(addr, false);
                 self.bind_alias(op, val, ar, ty);
             }
 
-            Op::SlotAddr => {
+            LegalOp::SlotAddr => {
                 self.defer_def(val, op, DeferredRecipe::Address(AddressRecipe::Slot {
                     slot: SlotId(data),
                     disp: 0,
                 }));
             }
 
-            Op::PtrAdd => {
+            LegalOp::PtrAdd => {
                 let p = Value(extra.first().copied().unwrap_or(0));
                 let by = Value(extra.get(1).copied().unwrap_or(0));
                 let by_bits = int_bits(self.columns.vals.get(by.index()).map_or(Ty::I64, |entry| entry.ty));
@@ -3417,7 +3055,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Add | Op::Sub => {
+            LegalOp::Add | LegalOp::Sub => {
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -3460,7 +3098,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 emit_scalar_add_sub_raw(&mut self.mfunc, dst, ar, eff_br, b_const, bits, op == Op::Sub);
             }
 
-            Op::Umulhi | Op::Smulhi => {
+            LegalOp::Umulhi | LegalOp::Smulhi => {
                 let &[first_word, second_word, ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 2-word operand list");
                     return;
@@ -3472,7 +3110,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Mul => {
+            LegalOp::Mul => {
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 if self.fold_binary_consts(val, op, a, b) {
@@ -3505,7 +3143,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem if ty == Ty::I128 => {
+            LegalOp::Udiv | LegalOp::Sdiv | LegalOp::Urem | LegalOp::Srem if ty == Ty::I128 => {
                 let Some(name) = super::misel::i128_div_rem_name(op) else {
                     self.fail_unsupported(op, val, "invalid i128 division operation");
                     return;
@@ -3536,27 +3174,27 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 );
             }
 
-            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
+            LegalOp::Udiv | LegalOp::Sdiv | LegalOp::Urem | LegalOp::Srem => {
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 self.lower_div_rem_direct(val, op, flags, a, b, ty);
             }
 
-            Op::Neg => {
+            LegalOp::Neg => {
                 let ar = self.get_val(Value(data), true);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_scalar_neg_raw(&mut self.mfunc, dst, ar, int_bits(ty));
                 }
             }
 
-            Op::Not => {
+            LegalOp::Not => {
                 let ar = self.get_val(Value(data), true);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_scalar_not_raw(&mut self.mfunc, dst, ar, int_bits(ty));
                 }
             }
 
-            Op::And | Op::Or | Op::Xor => {
+            LegalOp::And | LegalOp::Or | LegalOp::Xor => {
                 let mut a = Value(extra.first().copied().unwrap_or(0));
                 let mut b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -3598,7 +3236,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.folded_imms += u32::from(handled_by_imm);
             }
 
-            Op::Shl | Op::Lshr | Op::Ashr => {
+            LegalOp::Shl | LegalOp::Lshr | LegalOp::Ashr => {
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -3635,7 +3273,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Rotl | Op::Rotr => {
+            LegalOp::Rotl | LegalOp::Rotr => {
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -3666,7 +3304,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
+            LegalOp::Clz | LegalOp::Ctz | LegalOp::Popcnt | LegalOp::Bswap | LegalOp::Bitrev => {
                 let bits = int_bits(ty);
                 if (op == Op::Bswap && bits <= 8) || (op == Op::Bitrev && bits == 1) {
                     let ar = self.get_val(Value(data), false);
@@ -3682,7 +3320,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+            LegalOp::Umin | LegalOp::Umax | LegalOp::Smin | LegalOp::Smax => {
                 if ty == Ty::I128 {
                     let &[first_word, second_word, ..] = extra else {
                         self.fail_unsupported(op, val, "truncated 2-word operand list");
@@ -3721,7 +3359,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat if ty == Ty::I128 => {
+            LegalOp::UaddSat | LegalOp::UsubSat | LegalOp::SaddSat | LegalOp::SsubSat if ty == Ty::I128 => {
                 let &[first_word, second_word, ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 2-word operand list");
                     return;
@@ -3734,7 +3372,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
+            LegalOp::UaddSat | LegalOp::UsubSat | LegalOp::SaddSat | LegalOp::SsubSat => {
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 let bits = int_bits(ty);
@@ -3762,12 +3400,12 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::UaddOverflow
-            | Op::UsubOverflow
-            | Op::SaddOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow => {
+            LegalOp::UaddOverflow
+            | LegalOp::UsubOverflow
+            | LegalOp::SaddOverflow
+            | LegalOp::SsubOverflow
+            | LegalOp::UmulOverflow
+            | LegalOp::SmulOverflow => {
                 let a = Value(extra.first().copied().unwrap_or(0));
                 let b = Value(extra.get(1).copied().unwrap_or(0));
                 let op_ty = self.columns.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
@@ -3815,7 +3453,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 );
             }
 
-            Op::Frem | Op::Fcopysign => {
+            LegalOp::Frem | LegalOp::Fcopysign => {
                 self.uses_fp = true;
                 let double = ty.lane() == Ty::F64;
                 let &[first_word, second_word, ..] = extra else {
@@ -3825,161 +3463,51 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let lhs = self.get_val(Value(first_word), false);
                 let rhs = self.get_val(Value(second_word), false);
                 let Some(dst) = self.alloc_res_vreg(val, ty) else { return };
-                if let Some(SplatKind::Float { elem_size }) = direct_vector_kind(ty) {
-                    if op != Op::Fcopysign {
-                        self.fail_unsupported(op, val, "unsupported vector floating-point operation");
-                        return;
-                    }
-                    let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
-                    let bits = emit_materialize_int_const(&mut self.mfunc, sign, double);
-                    emit_vec_splat_raw(&mut self.mfunc, dst, MReg::V(bits), SplatKind::Int { elem_size });
-                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, rhs, Some(lhs), None) {
-                        self.fail_unsupported(op, val, what);
-                    }
+                if op == Op::Fcopysign {
+                    emit_fcopysign_raw(&mut self.mfunc, dst, ty, lhs, rhs);
                     return;
                 }
-                let (fp_op, src) = if op == Op::Frem {
-                    let target = match self.targets.intern_c_name(if double { "fmod" } else { "fmodf" }) {
-                        Ok(target) => target,
-                        Err(err) => {
-                            self.fail(DirectIselError::Tier(err));
-                            return;
-                        }
-                    };
-                    if self.mfunc.try_push_parallel_copy(
-                        &[(MReg::vec(0), lhs), (MReg::vec(1), rhs)],
-                        MInstFlags::NONE,
-                    ).is_none() {
-                        self.fail(Self::COPY_LIMIT);
+                let target = match self.targets.intern_c_name(if double { "fmod" } else { "fmodf" }) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        self.fail(DirectIselError::Tier(err));
                         return;
                     }
-                    self.has_calls = true;
-                    emit_direct_call_site_raw(&mut self.mfunc, self.opts.call_mode, target, CallClobbers::C_ABI_ARM64);
-                    (FpAluOp::Mov, MReg::vec(0))
-                } else {
-                    let cls = if double { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
-                    let magnitude = MReg::V(self.mfunc.alloc_vreg(cls));
-                    let sign = MReg::V(self.mfunc.alloc_vreg(cls));
-                    for (dst, rn) in [(magnitude, lhs), (sign, rhs)] {
-                        self.mfunc.push_inst(
-                            MOp::FpAlu { op: FpAluOp::MovToGpr, dst, rn, rm: None, ra: None, double },
-                            MInstFlags::NONE,
-                        );
-                    }
-                    let sign_bit = if double { 1u64 << 63 } else { 1u64 << 31 };
-                    let magnitude_mask = sign_bit - 1;
-                    let mag_bits = MReg::V(self.mfunc.alloc_vreg(cls));
-                    let sign_bits = MReg::V(self.mfunc.alloc_vreg(cls));
-                    for (dst, rn, imm) in [(mag_bits, magnitude, magnitude_mask), (sign_bits, sign, sign_bit)] {
-                        self.mfunc.push_inst(
-                            MOp::LogicalImm { dst, rn, imm, kind: LogicalKind::And, wide: double },
-                            MInstFlags::NONE,
-                        );
-                    }
-                    let merged = MReg::V(self.mfunc.alloc_vreg(cls));
-                    self.mfunc.push_inst(
-                        MOp::LogicalReg {
-                            dst: merged, rn: mag_bits, rm: sign_bits, shift: None,
-                            invert_rm: false, kind: LogicalKind::Orr, wide: double,
-                        },
-                        MInstFlags::NONE,
-                    );
-                    (FpAluOp::MovFromGpr, merged)
                 };
+                if self.mfunc.try_push_parallel_copy(
+                    &[(MReg::vec(0), lhs), (MReg::vec(1), rhs)],
+                    MInstFlags::NONE,
+                ).is_none() {
+                    self.fail(Self::COPY_LIMIT);
+                    return;
+                }
+                self.has_calls = true;
+                emit_direct_call_site_raw(&mut self.mfunc, self.opts.call_mode, target, CallClobbers::C_ABI_ARM64);
                 self.mfunc.push_inst(
-                    MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn: src, rm: None, ra: None, double },
+                    MOp::FpAlu { op: FpAluOp::Mov, dst: MReg::V(dst), rn: MReg::vec(0), rm: None, ra: None, double },
                     MInstFlags::NONE,
                 );
             }
 
-            Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::Fma
-            | Op::Fmuladd => {
-                let DirectOpRule::FloatAlu(fp_op) = direct_op_rule(op) else {
-                    self.fail_unsupported(op, val, "missing floating-point operation mapping");
-                    return;
-                };
-                let double = ty.lane() == Ty::F64;
-                let Some(dst) = self.alloc_res_vreg(val, ty) else {
-                    self.fail_unsupported(op, val, "invalid float result");
-                    return;
-                };
-                let unary = matches!(op, Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
-                    | Op::Ftrunc | Op::Nearest | Op::Fround);
-                let (first_word, second_word) = if unary {
-                    (data, data)
-                } else if let &[first_word, second_word, ..] = extra {
-                    (first_word, second_word)
-                } else {
-                    self.fail_unsupported(op, val, "truncated 2-word operand list");
-                    return;
-                };
-                let rn = self.get_val(Value(first_word), false);
-                if let Some(kind) = direct_vector_kind(ty) {
-                    // Only rounding operations lack a native VecAluOp.
-                    if !unary {
-                        self.fail_unsupported(op, val, "unsupported vector rounding operation");
-                        return;
-                    }
-                    let class = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
-                    let Some(lane_count) = u8_of(ty.lanes()) else {
-                        self.fail_unsupported(op, val, "invalid fixed SIMD width");
-                        return;
-                    };
-                    for lane in 0..lane_count {
-                        let input = self.mfunc.alloc_vreg(class);
-                        emit_vec_extract_raw(&mut self.mfunc, input, rn, kind, lane);
-                        let result = MReg::V(self.mfunc.alloc_vreg(class));
-                        self.mfunc.push_inst(
-                            MOp::FpAlu { op: fp_op, dst: result, rn: MReg::V(input), rm: None, ra: None, double },
-                            MInstFlags::NONE,
-                        );
-                        let element = if lane == 0 { VecAluOp::DupElem0 } else { VecAluOp::InsElem0 { lane } };
-                        if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, element, if double { 3 } else { 2 }, result, None, None) {
-                            self.fail_unsupported(op, val, what);
-                            return;
-                        }
-                    }
-                    return;
-                }
-                let mut rm = (!unary).then(|| self.get_val(Value(second_word), false));
-                let rn = if matches!(op, Op::FminNum | Op::FmaxNum) {
-                    rm = rm.map(|src| quiet_numeric_operand(&mut self.mfunc, src, ty));
-                    quiet_numeric_operand(&mut self.mfunc, rn, ty)
-                } else {
-                    rn
-                };
-                let ra = if fp_op == FpAluOp::Madd {
-                    let Some(&third_word) = extra.get(2) else {
-                        self.fail_unsupported(op, val, "missing multiply-add operand");
-                        return;
-                    };
-                    Some(self.get_val(Value(third_word), false))
-                } else {
-                    None
-                };
-                self.mfunc.push_inst(
-                    MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn, rm, ra, double },
-                    MInstFlags::NONE,
-                );
-            }
+            LegalOp::Fadd => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Add),
+            LegalOp::Fsub => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Sub),
+            LegalOp::Fmul => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Mul),
+            LegalOp::Fdiv => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Div),
+            LegalOp::FminNum => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::FminNm),
+            LegalOp::FmaxNum => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::FmaxNm),
+            LegalOp::Fminimum => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Fmin),
+            LegalOp::Fmaximum => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Fmax),
+            LegalOp::Fneg => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Neg),
+            LegalOp::Fabs => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Abs),
+            LegalOp::Sqrt => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Sqrt),
+            LegalOp::Floor => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::RintM),
+            LegalOp::Ceil => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::RintP),
+            LegalOp::Ftrunc => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::RintZ),
+            LegalOp::Nearest => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::RintN),
+            LegalOp::Fround => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::RintA),
+            LegalOp::Fma | LegalOp::Fmuladd => self.lower_fp_alu(val, op, ty, data, extra, FpAluOp::Madd),
 
-            Op::Icmp => {
+            LegalOp::Icmp => {
                 let &[first_word, second_word, third_word, ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 3-word operand list");
                     return;
@@ -4046,7 +3574,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Fcmp => {
+            LegalOp::Fcmp => {
                 self.uses_fp = true;
                 let &[first_word, second_word, third_word, ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 3-word operand list");
@@ -4065,36 +3593,18 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.fail_unsupported(op, val, "invalid fcmp result");
                     return;
                 };
-                if let Some(kind) = direct_vector_kind(op_ty) {
-                    let Some(elem_size) = direct_mask_size(ty) else {
-                        self.fail_unsupported(op, val, "invalid fcmp mask");
-                        return;
-                    };
-                    let class = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
-                    let Some(lane_count) = u8_of(ty.lanes()) else {
-                        self.fail_unsupported(op, val, "invalid fixed SIMD width");
-                        return;
-                    };
-                    for lane in 0..lane_count {
-                        let lhs = self.mfunc.alloc_vreg(class);
-                        let rhs = self.mfunc.alloc_vreg(class);
-                        emit_vec_extract_raw(&mut self.mfunc, lhs, ar, kind, lane);
-                        emit_vec_extract_raw(&mut self.mfunc, rhs, br, kind, lane);
-                        let bit = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                        self.emit_fcmp_bool(bit, fc, MReg::V(lhs), MReg::V(rhs), double);
-                        let mask = canonical_mask_lane(&mut self.mfunc, MReg::V(bit), elem_size);
-                        let vec_op = if lane == 0 { VecAluOp::DupGen } else { VecAluOp::InsGpr { lane } };
-                        if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, mask, None, None) {
-                            self.fail_unsupported(op, val, what);
-                            return;
-                        }
+                if op_ty.is_vector() {
+                    if let Err(what) = emit_vec_fcmp_raw(
+                        &mut self.mfunc, &mut self.next_vflag, dst, fc, op_ty, (ar, br), ty,
+                    ) {
+                        self.fail_unsupported(op, val, what);
                     }
                 } else {
-                    self.emit_fcmp_bool(dst, fc, ar, br, double);
+                    emit_fcmp_bool(&mut self.mfunc, &mut self.next_vflag, dst, fc, ar, br, double);
                 }
             }
 
-            Op::Select => {
+            LegalOp::Select => {
                 let &[first_word, second_word, third_word, ..] = extra else {
                     self.fail_unsupported(op, val, "truncated 3-word operand list");
                     return;
@@ -4122,13 +3632,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         self.fail_unsupported(op, val, "invalid vector select result");
                         return;
                     };
-                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, mask, None, None) {
-                        self.fail_unsupported(op, val, what);
-                        return;
-                    }
-                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, tr, Some(fr), None) {
-                        self.fail_unsupported(op, val, what);
-                    }
+                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, mask, None, 0);
+                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Bsl, tr, Some(fr), 0);
                     return;
                 }
                 if ty.is_vector() || (ty == Ty::I128
@@ -4193,12 +3698,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.mfunc.set_vflag_use(mi, vf);
             }
 
-            Op::Sext | Op::Zext | Op::Trunc | Op::Bitcast | Op::SitoFp | Op::UitoFp
-            | Op::FptoSi | Op::FptoUi | Op::Fpext | Op::Fptrunc => {
+            LegalOp::Conversion(_) => {
                 self.lower_conversion(val, op, flags, Value(data), ty);
             }
 
-            Op::Load => {
+            LegalOp::Load => {
                 let ptr = Value(extra.first().copied().unwrap_or(0));
                 let off = extra.get(1).copied().unwrap_or(0).cast_signed();
                 let Some(mem_ty) = direct_mem_ty(ty) else {
@@ -4223,7 +3727,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Store => {
+            LegalOp::Store => {
                 let v = Value(extra.first().copied().unwrap_or(0));
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
                 let off = extra.get(2).copied().unwrap_or(0).cast_signed();
@@ -4268,7 +3772,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 emit_scalar_store_raw(&mut self.mfunc, vr, addr, mem_ty, flags.contains(Flags::VOLATILE));
             }
 
-            Op::Memcpy | Op::Memmove | Op::Memset => {
+            LegalOp::Memcpy | LegalOp::Memmove | LegalOp::Memset => {
                 let proof = match flags.bulk_access() {
                     BulkAccess::Plain(proof) => proof,
                     BulkAccess::Volatile => {
@@ -4306,7 +3810,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Memcmp => {
+            LegalOp::Memcmp => {
                 let proof = match flags.bulk_access() {
                     BulkAccess::Plain(proof) => proof,
                     BulkAccess::Volatile => {
@@ -4334,7 +3838,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::AtomicLoad => {
+            LegalOp::AtomicLoad => {
                 let Some(size) = mem_size_for_ty(ty) else {
                     self.fail_unsupported(op, val, "invalid atomic width");
                     return;
@@ -4345,7 +3849,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::AtomicStore => {
+            LegalOp::AtomicStore => {
                 let v = Value(extra.first().copied().unwrap_or(0));
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
                 let val_ty = self.columns.vals.get(v.index()).map_or(Ty::NONE, |e| e.ty);
@@ -4358,7 +3862,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 emit_atomic_store_raw(&mut self.mfunc, val_r, ptr_r, size, int_bits(val_ty), flags);
             }
 
-            Op::AtomicRmw => {
+            LegalOp::AtomicRmw => {
                 let Some(size) = mem_size_for_ty(ty) else {
                     self.fail_unsupported(op, val, "invalid atomic width");
                     return;
@@ -4394,7 +3898,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Cmpxchg => {
+            LegalOp::Cmpxchg => {
                 let ptr = Value(extra.first().copied().unwrap_or(0));
                 let exp = Value(extra.get(1).copied().unwrap_or(0));
                 let new_v = Value(extra.get(2).copied().unwrap_or(0));
@@ -4427,13 +3931,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 );
             }
 
-            Op::StackSave => {
+            LegalOp::StackSave => {
                 if let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) {
                     self.mfunc.push_inst(MOp::MovSp { dst: MReg::V(dst), src: MReg::SP }, MInstFlags::PINNED);
                 }
             }
 
-            Op::StackRestore => {
+            LegalOp::StackRestore => {
                 let saved = self.get_val(Value(data), false);
                 self.mfunc.push_inst(
                     MOp::MovSp { dst: MReg::SP, src: saved },
@@ -4441,11 +3945,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 );
             }
 
-            Op::Fence => {
+            LegalOp::Fence => {
                 emit_fence_raw(&mut self.mfunc, flags);
             }
 
-            Op::TlsAddr => {
+            LegalOp::TlsAddr => {
                 let Some(ref_rec) = tables.refs.get(RefId(data).index()) else {
                     self.fail_unsupported(op, val, "tls_addr ref out of bounds");
                     return;
@@ -4474,7 +3978,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::DataAddr => {
+            LegalOp::DataAddr => {
                 let ref_rec = tables.reference(RefId(data));
                 let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) else {
                     return;
@@ -4512,7 +4016,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::FuncAddr => {
+            LegalOp::FuncAddr => {
                 let ref_rec = tables.reference(RefId(data));
                 match self.targets.intern_outside_func(ref_rec.place, self.names) {
                     Ok(target) => {
@@ -4524,7 +4028,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect => {
+            LegalOp::Call | LegalOp::CallIndirect | LegalOp::TailCall | LegalOp::TailCallIndirect => {
                 let callee_word = extra.first().copied().unwrap_or(0);
                 let sig_id = SigId(extra.get(1).copied().unwrap_or(0));
                 let n_args = to_idx(extra.get(2).copied().unwrap_or(0));
@@ -4533,7 +4037,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.lower_call_direct(val, op, indirect, callee_word, sig_id, arg_words, ty, tables);
             }
 
-            Op::Project => {
+            LegalOp::Project => {
                 let src = Value(extra.first().copied().unwrap_or(0));
                 let field = to_idx(extra.get(1).copied().unwrap_or(0));
                 let Some(&entry) = self.columns.vals.get(src.index()) else {
@@ -4552,7 +4056,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         1 => {
                             self.bind_alias(op, val, MReg::V(VReg(entry.vreg)), ty);
                         }
-                        _ => self.fail_unsupported(op, val, "project field out of bounds"),
+                        2.. => self.fail_unsupported(op, val, "project field out of bounds"),
                     }
                     return;
                 }
@@ -4567,7 +4071,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.bind_alias(op, val, MReg::V(v), ty);
             }
 
-            Op::Jump => {
+            LegalOp::Jump => {
                 let target_blk = Block(extra.first().copied().unwrap_or(0));
                 let argc = to_idx(extra.get(1).copied().unwrap_or(0));
                 let arg_words = extra.get(2..2 + argc).unwrap_or(&[]);
@@ -4586,7 +4090,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.mfunc.push_inst(MOp::B { target: target_mblk }, MInstFlags::TERMINATOR);
             }
 
-            Op::Br => {
+            LegalOp::Br => {
                 let cond_val = Value(extra.first().copied().unwrap_or(0));
                 let then_blk = Block(extra.get(1).copied().unwrap_or(0));
                 let then_argc = to_idx(extra.get(2).copied().unwrap_or(0));
@@ -4626,7 +4130,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.mfunc.push_inst(MOp::B { target: else_mblk }, MInstFlags::TERMINATOR);
             }
 
-            Op::Switch => {
+            LegalOp::Switch => {
                 let scrut = Value(extra.first().copied().unwrap_or(0));
                 let scrut_ty = self.columns.vals.get(scrut.index()).map_or(Ty::NONE, |e| e.ty);
                 let scrut_words = to_idx(scrut_ty.const_words());
@@ -4714,7 +4218,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.mfunc.push_inst(MOp::B { target: def_mblk }, MInstFlags::TERMINATOR);
             }
 
-            Op::Return => {
+            LegalOp::Return => {
                 let n_rets = to_idx(extra.first().copied().unwrap_or(0));
                 let ret_words = extra.get(1..1 + n_rets).unwrap_or(&[]);
                 let alloc = self.columns.alloc;
@@ -4760,7 +4264,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.mfunc.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
             }
 
-            Op::Unreachable => {
+            LegalOp::Unreachable => {
                 // This sink sees every unreachable in LIR order before pruning dead blocks.
                 let Some(trap_idx) = u32_of(self.columns.trap_kinds.len()) else {
                     self.fail_unsupported(op, val, "too many trap rows");
@@ -4778,7 +4282,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.mfunc.attach_note(brk, MNoteKind::Trap { trap_idx });
             }
 
-            Op::Trap => {
+            LegalOp::Trap => {
                 let Some(imm) = u16_of(data) else {
                     self.fail_unsupported(op, val, "trap code exceeds BRK imm16");
                     return;
@@ -4789,30 +4293,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 );
             }
 
-            Op::TargetIntrinsic
-            | Op::FrameAddress
-            | Op::ReturnAddress
-            | Op::StackPointer
-            | Op::DynAlloca
-            | Op::Asm
-            | Op::AsmBr
-            | Op::Invoke
-            | Op::InvokeIndirect
-            | Op::Resume
-            | Op::Suspend
-            | Op::Cancelled
-            | Op::MaskedLoad
-            | Op::MaskedStore
-            | Op::Gather
-            | Op::Scatter
-            | Op::AddrSpaceCast
-            | Op::GpuBarrier
-            | Op::SubgroupOp
-            | Op::GpuBuiltin
-            | Op::GpuDiscard
-            | Op::GpuDeriv
-            | Op::TexSample
-            | Op::RayQuery => {
+            LegalOp::TargetIntrinsic
+            | LegalOp::FrameAddress
+            | LegalOp::ReturnAddress
+            | LegalOp::StackPointer
+            | LegalOp::DynAlloca
+            | LegalOp::Asm
+            | LegalOp::AsmBr
+            | LegalOp::Invoke
+            | LegalOp::InvokeIndirect
+            | LegalOp::Resume
+            | LegalOp::NonCpu(_) => {
                 self.fail_unsupported(op, val, "outside DirectFastIselSink cold scalar subset");
             }
         }
@@ -5019,26 +4510,11 @@ mod tests {
     #[test]
     fn direct_numeric_conversion_matrix() {
         let alloc = heap().alloc();
-        let check = |op: Op, src: Ty, dst: Ty, flags: Flags| {
-            assert_eq!(
-                direct_op_admission(op, dst, 0, &[], |_| src, false),
-                Ok(()), "{op:?} {src} -> {dst}",
-            );
-            let out = compile_via_direct_sink_with_machine(MAC_A64, CallMode::GotSlot, |b| {
-                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(src)], &[Param::of(dst)]);
-                b.set_signature(sig);
-                let entry = b.create_block(BlockKind::Normal);
-                b.begin(entry);
-                let input = b.param(src);
-                let result = b.convert(op, flags, dst, input);
-                b.ret(&[result]);
-            }, alloc);
-            assert!(out.stats.mverify_runs > 0 && !out.emitted.code.is_empty(), "{op:?} {src} -> {dst}");
-        };
+        let check = crate::opt::tests::check_a64_conversion;
 
         // Derive pairs from LIR widths independently of the selector's admission predicates.
         let mut types = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
-        for scalar in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::F32, Ty::F64, Ty::PTR] {
+        for scalar in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::F32, Ty::F64] {
             with alloc = alloc { types.push(scalar); }
             for lanes in [1, 2, 4, 8, 16] {
                 if scalar.bits(64) * lanes <= 128 {
@@ -5064,7 +4540,7 @@ mod tests {
                             check(op, dst, src, flags);
                         }
                     }
-                } else if (src.is_int() || src.is_ptr()) && (dst.is_int() || dst.is_ptr()) && from < to {
+                } else if src.is_int() && dst.is_int() && from < to {
                     check(Op::Sext, src, dst, Flags::NONE);
                     check(Op::Zext, src, dst, Flags::NONE);
                     check(Op::Trunc, dst, src, Flags::NONE);
@@ -6794,6 +6270,35 @@ mod tests {
                     assert_eq!(run(a.as_ptr(), rhs.as_ptr()), 1 << i, "{count} lanes, lane {i}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn direct_shared_neon_sequences() {
+        for (op, lane, lanes) in [
+            (Op::Popcnt, Ty::I8, 16),
+            (Op::Popcnt, Ty::I16, 8),
+            (Op::Popcnt, Ty::I32, 4),
+            (Op::Popcnt, Ty::I64, 2),
+            (Op::Umulhi, Ty::I32, 4),
+            (Op::Rotl, Ty::I64, 2),
+        ] {
+            let ty = must_some(Ty::vector(lane.elem(), lanes));
+            let out = compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty); 2], &[Param::of(ty)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let a = b.param(ty);
+                let rhs = b.param(ty);
+                let result = if op == Op::Popcnt {
+                    b.unary(op, Flags::NONE, a)
+                } else {
+                    b.binary(op, Flags::NONE, a, rhs)
+                };
+                b.ret(&[result]);
+            }, heap().alloc());
+            assert!(out.stats.mverify_runs > 0 && !out.emitted.code.is_empty(), "{op:?} {ty}");
         }
     }
 

@@ -241,8 +241,8 @@ pub use func::PositionField;
 pub use flags::{AlgebraicLaws, AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
 pub use func::{Block, BlockKind, Func, Head, LirTables, LirTablesView, Value, View};
 pub use op::{
-    End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind,
-    TexSampleKind, gpu_barrier,
+    ALL_OPS, ConversionOp, End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, LegalOp, NonCpuOp,
+    Op, Operands, RayQueryKind, Res, SubgroupKind, TexSampleKind, gpu_barrier,
 };
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;

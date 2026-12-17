@@ -2405,3 +2405,38 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
         }
     }
 }
+
+#[test]
+fn x64_conversion_lanes_and_aliased_spills_run_on_hardware() {
+    use super::{tests::conversion_runs::probes, x86_64::emit_opt_x64};
+    use crate::lower_shared::{X64VecConvKind as Kind, X64VecConvPlan as Plan};
+
+    let alloc = test_alloc();
+    for (machine, wide) in [(LINUX_X64, false), (LINUX_AVX2, true)] {
+        if wide && !host_has_avx2() {
+            return;
+        }
+        for probe in probes(wide) {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            probe.build(&mut b, Conv::SysV64);
+            let function = must_ok(b.finish_verified());
+            let emitted = must_ok(emit_opt_x64(
+                function.view(), &NoNames, CallMode::GotSlot, machine.features, false, alloc,
+            ));
+            if let Plan::Packed(kind) = must_some(Plan::plan_op(probe.op, probe.src, probe.dst, probe.flags, wide)) {
+                // ModRM 0xf6 with REX.RB proves both sides used the XMM14 spill scratch.
+                let opcode: &[u8] = match kind {
+                    Kind::DqToPs => &[0x45, 0x0f, 0x5b, 0xf6],
+                    Kind::PsToDq => &[0xf3, 0x45, 0x0f, 0x5b, 0xf6],
+                    Kind::PsToPd => &[0x45, 0x0f, 0x5a, 0xf6],
+                    Kind::PdToPs => &[0x66, 0x45, 0x0f, 0x5a, 0xf6],
+                    Kind::DqToPd => &[0xf3, 0x45, 0x0f, 0xe6, 0xf6],
+                };
+                assert!(emitted.code.windows(opcode.len()).any(|bytes| bytes == opcode), "{probe:?}");
+            }
+            let exec = must_some(place_x64(&emitted));
+            // SAFETY: this mapping implements the verified SysV two-pointer probe.
+            unsafe { probe.check(&exec) };
+        }
+    }
+}
