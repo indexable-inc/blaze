@@ -192,7 +192,8 @@ struct Op {
 fn myers<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
     // Bound both diagonal storage and search on unrelated multiline snapshots.
     // Every character-level hunk still fits in the full search.
-    let max_d = old.len().saturating_add(new.len()).min(CHAR_DIFF_LIMIT).div_ceil(2) + 1;
+    let budget = old.len().saturating_add(new.len()).min(CHAR_DIFF_LIMIT);
+    let max_d = budget / 2 + budget % 2 + 1;
     let mut forward = V::new(max_d);
     let mut backward = V::new(max_d);
     let mut ops = Vec::new();

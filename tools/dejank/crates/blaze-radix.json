@@ -68,6 +68,18 @@
       "files": [
         "crates/blaze-radix/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Remove Stage-0 rounding and sortedness methods.",
+      "mechanism": "Count partial groups with quotient and remainder arithmetic and compare adjacent values in the sortedness oracle.",
+      "files": [
+        "crates/blaze-radix/src/csr.rs",
+        "crates/blaze-radix/src/lib.rs",
+        "crates/blaze-radix/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -80,6 +92,7 @@
     "H85 static review found consistent sign-bit bias and high-first tuple packing across the two sorting APIs. Float total ordering is provided by blaze-sort.",
     "The 256- and 2048-bucket plans preserve stable chunk order. Serial counters widen beyond u32 capacity. Scratch uses typed Vec storage with standard allocation failure behavior.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited ARM64 ordering, worst-case complexity, and Stage-0 compatibility."
+    "H214 (#4071) audited ARM64 ordering, worst-case complexity, and Stage-0 compatibility.",
+    "H241 found no workspace API drift in allocation counting, RNG or simulation calls."
   ]
 }

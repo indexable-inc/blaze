@@ -61,7 +61,7 @@ pub struct Table {
 /// Up to 8 bytes of `s` from `at`, little-endian, and how many.
 #[inline(always)]
 fn window(s: &[u8], at: usize) -> (u64, usize) {
-    match s.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+    match super::array_at::<8>(s, at) {
         Some(b) => (u64::from_le_bytes(*b), 8),
         None => {
             let rest = &s[at.min(s.len())..];

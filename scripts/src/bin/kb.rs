@@ -1722,7 +1722,7 @@ struct QueryResult {
 }
 
 fn approx_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
+    text.len() / 4 + usize::from(text.len() % 4 != 0)
 }
 
 fn sanitize_tsv_cell(s: &str) -> String {

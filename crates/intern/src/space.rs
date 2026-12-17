@@ -429,7 +429,9 @@ mod tests {
     #[test]
     fn slots_commit_as_set() {
         let slots = Slots::<u64>::new();
-        assert!(slots.get(0).is_none_or(|slot| slot.load(Ordering::Relaxed).is_null()));
+        if let Some(slot) = slots.get(0) {
+            assert!(slot.load(Ordering::Relaxed).is_null());
+        }
         let value = place(5u64);
         let far = 1 << 20;
         slots.ensure(far).store(core::ptr::from_ref(value).cast_mut(), Ordering::Release);

@@ -929,7 +929,7 @@ impl TestTui {
         }
         let tenth = self.now_ms / 100;
         let rested = entering_alt
-            || self.last_draw_ms.is_none_or(|at| self.now_ms.saturating_sub(at) >= RUN_EVERY_MS);
+            || self.last_draw_ms.map_or(true, |at| self.now_ms.saturating_sub(at) >= RUN_EVERY_MS);
         if !rested || (self.is_drawn() && !self.changed && tenth == self.tenth) {
             return None;
         }
@@ -1492,7 +1492,7 @@ fn render_wide_body(
                 } else if let Some(entry) = recent.get(rel - 1) {
                     render_recent_row(&mut right, entry, frame.unicode, terminal)?;
                 }
-            } else if recent_start_row.is_none_or(|rec_start| r - 1 < rec_start.saturating_sub(1)) {
+            } else if recent_start_row.map_or(true, |rec_start| r - 1 < rec_start.saturating_sub(1)) {
                 render_executing_slot(&mut right, r - 1, exec_data_rows, exec_order, executing, show_jit, frame, terminal)?;
             }
         }

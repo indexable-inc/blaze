@@ -70,7 +70,7 @@ impl<T, const CAP: usize> Block<T, CAP> {
         // are const, and no payload is initialized or needs dropping here.
         // SAFETY: MaybeUninit has the block's layout and permits the fresh bytes.
         let mut storage = unsafe { Box::from_non_null_in(block.cast::<MaybeUninit<Self>>(), alloc) };
-        let raw = MaybeUninit::as_mut_ptr(&mut *storage);
+        let raw = (*storage).as_mut_ptr();
         // SAFETY: fresh, aligned storage for this exact block. Initialize each
         // atomic in place without forming a reference to an uninitialized block.
         // UnsafeCell<MaybeUninit<T>> permits uninitialized payload bytes.

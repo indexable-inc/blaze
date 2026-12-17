@@ -776,8 +776,9 @@ pub(crate) fn run_dag_iteration(
                 }
                 // Join finished workers promptly. A failed worker can leave a crate in flight
                 // forever, so waiting for every peer to finish first can deadlock the driver.
-                for worker in workers.extract_if(.., |handle| handle.is_finished()) {
-                    if worker.join().is_err() {
+                // Traverse backwards so each swap moves an already visited handle.
+                for slot in (0..workers.len()).rev() {
+                    if workers[slot].is_finished() && workers.swap_remove(slot).join().is_err() {
                         super::fail(SCRIPT, "DAG worker panicked during corpus iteration");
                     }
                 }

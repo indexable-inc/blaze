@@ -80,10 +80,10 @@ pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFa
             v.sort_unstable_by(T::cmp_image);
             return Ok(());
         }
-        if v.is_sorted_by(|a, b| a.cmp_image(b).is_le()) {
+        if crate::is_sorted(v) {
             return Ok(());
         }
-        if v.is_sorted_by(|a, b| a.cmp_image(b).is_ge()) {
+        if v.windows(2).all(|pair| pair[0].cmp_image(&pair[1]).is_ge()) {
             v.reverse();
             return Ok(());
         }

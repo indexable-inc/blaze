@@ -507,7 +507,11 @@ fn count_distinct_sorted<T>(items: &[T], key: impl Fn(&T) -> f64) -> usize {
     let mut prev: Option<f64> = None;
     for item in items {
         let v = key(item);
-        if prev.is_none_or(|p| (v - p).abs() > 1e-12) {
+        let distinct = match prev {
+            Some(p) => (v - p).abs() > 1e-12,
+            None => true,
+        };
+        if distinct {
             count += 1;
             prev = Some(v);
         }
@@ -1050,7 +1054,7 @@ fn walsh_median(xs: &[f64], walsh: &mut Vec<f64>) -> f64 {
     }
     let len = walsh.len();
     let (left, upper, _) = walsh.select_nth_unstable_by(len / 2, f64::total_cmp);
-    if len.is_multiple_of(2) {
+    if len & 1 == 0 {
         let lower = left.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         median_sorted(&[lower, *upper])
     } else {
@@ -1338,7 +1342,7 @@ fn jzs_paired_bf10(deltas: &[f64]) -> f64 {
         let u = (i as f64) * h;
         let w = if i == steps {
             1.0
-        } else if !i.is_multiple_of(2) {
+        } else if i & 1 != 0 {
             4.0
         } else {
             2.0
@@ -1610,7 +1614,7 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
             .into_iter()
             .enumerate()
             .map(|(i, c)| {
-                let noise = if i.is_multiple_of(2) { 1.005 } else { 0.995 };
+                let noise = if i & 1 == 0 { 1.005 } else { 0.995 };
                 let wall = t1 * (true_s + (1.0 - true_s) / f64::from(c)) * noise;
                 CorePoint { cores: c, wall_ms: wall }
             })
@@ -1702,7 +1706,7 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
         for (idx, &order_ab) in schedule.iter().enumerate() {
             // Symmetric paired noise (+/- delta) under linear thermal drift: exact null effect.
             let mag = 0.012 + 0.004 * ((idx / 2) % 3) as f64;
-            let eps = if idx.is_multiple_of(2) { mag } else { -mag };
+            let eps = if idx & 1 == 0 { mag } else { -mag };
             let drift = 1.0 + 0.02 * (step as f64);
             let a_ms = 100.0 * drift * (1.0 + eps);
             let b_ms = 100.0 * drift * (1.0 - eps);

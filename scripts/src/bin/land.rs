@@ -292,7 +292,7 @@ fn pr_state(number: u64, cwd: &Path) -> Result<PrState, String> {
 fn parse_required_checks(text: &str) -> Result<Vec<RequiredCheck>, String> {
     let trimmed = text.trim();
     let parsed = json::parse(trimmed).map_err(|e| format!("invalid required-checks JSON: {e}"))?;
-    let Value::List(items) = parsed else {
+    let Some(items) = parsed.as_list() else {
         return Err("required-checks response is not a JSON array".to_owned());
     };
     let mut out = Vec::with_capacity(items.len());
@@ -756,7 +756,7 @@ fn wait_for_merge(number: u64, cwd: &Path) -> ! {
 
 fn parse_first_pr_number(text: &str) -> Result<Option<u64>, String> {
     let parsed = json::parse(text).map_err(|e| format!("invalid PR list JSON: {e}"))?;
-    let Value::List(list) = parsed else {
+    let Some(list) = parsed.as_list() else {
         return Err("PR list response is not a JSON array".to_owned());
     };
     let Some(first) = list.first() else {
@@ -770,7 +770,7 @@ fn parse_first_pr_number(text: &str) -> Result<Option<u64>, String> {
 
 fn parse_open_pr(text: &str) -> Result<Option<OpenPr>, String> {
     let parsed = json::parse(text).map_err(|e| format!("invalid open PR JSON: {e}"))?;
-    let Value::List(list) = parsed else {
+    let Some(list) = parsed.as_list() else {
         return Err("open PR response is not a JSON array".to_owned());
     };
     let Some(first) = list.first() else {

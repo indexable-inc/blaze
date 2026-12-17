@@ -80,6 +80,25 @@
         "crates/blaze-columns/src/enc/ef.rs",
         "crates/blaze-columns/src/factored_tree.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Remove Stage-0 method dependencies from column layouts and reads.",
+      "mechanism": "Count partial groups without overflow, borrow bounded array fields, use blaze-own POD casts for nonzero-width tables and express the size oracle with map_or.",
+      "files": [
+        "crates/blaze-columns/src/elias_fano.rs",
+        "crates/blaze-columns/src/enc/bits.rs",
+        "crates/blaze-columns/src/enc/block.rs",
+        "crates/blaze-columns/src/enc/ef.rs",
+        "crates/blaze-columns/src/enc/front.rs",
+        "crates/blaze-columns/src/enc/fsst.rs",
+        "crates/blaze-columns/src/enc/ids.rs",
+        "crates/blaze-columns/src/enc/ints.rs",
+        "crates/blaze-columns/src/enc/mod.rs",
+        "crates/blaze-columns/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -93,6 +112,7 @@
     "FactoredTree uses checked u32 positions and sorts wide branch records after each root. Its recursive encoder consumes stack proportional to tree depth.",
     "Encoder scratch uses blaze-own guards with the allocating context. Neither blaze-radix nor blaze-sort is a direct dependency.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited worst-case complexity, overflow/edge cases, and Stage-0 compatibility."
+    "H214 (#4071) audited worst-case complexity, overflow/edge cases, and Stage-0 compatibility.",
+    "H241 found no workspace signature mismatch in static review. The blaze-kit probing changes preserve the Dict API used by all three dictionary encoders."
   ]
 }

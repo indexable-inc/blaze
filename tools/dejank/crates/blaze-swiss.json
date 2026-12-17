@@ -57,6 +57,7 @@
     "Index grows at three quarters occupancy, caps insertions during growth at seven eighths and rechecks the log under the writer lock. Dropping an unpublished growth clears the growth flag.",
     "Static review found no remaining P0 or P1 issue in this pair.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited ARM64 weak-memory ordering, bulk rehash complexity, and Stage-0 compatibility."
+    "H214 (#4071) audited ARM64 weak-memory ordering, bulk rehash complexity, and Stage-0 compatibility.",
+    "H241 found no signature mismatch in integer conversions, allocation, model synchronization or simulation calls against origin/main and no listed Stage-0 traps."
   ]
 }

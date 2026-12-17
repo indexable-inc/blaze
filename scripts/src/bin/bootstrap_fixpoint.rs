@@ -483,7 +483,7 @@ fn main() {
 
 mod selftest {
     use super::*;
-    use blaze_export::sign;
+    use blaze_export::{SequentialExportRunner, sign};
     use blaze_own::cap;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
@@ -507,12 +507,12 @@ mod selftest {
 
     // MH_EXECUTE with one __TEXT section and one N_SECT symbol. Each optional
     // command changes just the gate that the fixture is meant to exercise.
-    fn macho(section: &str, symbol: &str, library: Option<&str>, bad_signature: bool, alloc: Alloc<'_>) -> Vec<u8> {
+    fn macho(section: &str, symbol: &str, library: Option<&str>, bad_signature: bool, alloc: Alloc<'_>) -> Result<Vec<u8>, String> {
         const IDENTIFIER: &str = "bootstrap-fixture";
-        let code_limit = (STRTAB + symbol.len() + 2).next_multiple_of(16);
+        let code_limit = (STRTAB + symbol.len() + 2 + 15) & !15;
         let signature_size = sign::len(IDENTIFIER, code_limit as u64);
         let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
-        with alloc = alloc { bytes.resize(code_limit, 0); }
+        with alloc = alloc { bytes.try_resize(code_limit, 0) }.map_err(|e| format!("allocating Mach-O fixture: {e:?}"))?;
         word(&mut bytes, 0, 0xfeed_facf);
         word(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
         word(&mut bytes, 12, 2); // MH_EXECUTE
@@ -553,7 +553,7 @@ mod selftest {
         let mut command = sym + 24;
         let mut count = 2;
         if let Some(library) = library {
-            let size = (24 + library.len() + 1).next_multiple_of(8);
+            let size = (24 + library.len() + 1 + 7) & !7;
             word(&mut bytes, command, 0xc); // LC_LOAD_DYLIB
             word(&mut bytes, command + 4, size as u32);
             word(&mut bytes, command + 8, 24);
@@ -582,12 +582,17 @@ mod selftest {
         word(&mut bytes, 16, count + 2);
         word(&mut bytes, 20, (command - 32) as u32);
         // The exporter emits the SuperBlob and hashes the signed pages with SHA-256.
-        with alloc = alloc { sign::sign(&mut bytes, IDENTIFIER, file_size, true); }
+        let signed = with alloc = alloc {
+            sign::sign_par(&mut bytes, IDENTIFIER, file_size, true, &SequentialExportRunner)
+        }.map_err(|e| format!("signing Mach-O fixture: {e}"))?;
+        if !signed {
+            return Err("Mach-O fixture signature is not representable".to_owned());
+        }
         if bad_signature {
             let first_hash = code_limit + sign::BLOB_HEADER + sign::DIRECTORY_HEADER + IDENTIFIER.len() + 1;
             bytes[first_hash] ^= 1;
         }
-        bytes.as_slice().to_vec()
+        Ok(bytes.as_slice().to_vec())
     }
 
     // Sectionless ELF64 with a PT_NOTE containing a four-byte GNU build ID.
@@ -628,7 +633,7 @@ mod selftest {
         let tmp = TempDir::new("bootstrap-fixpoint-").map_err(|error| error.to_string())?;
         let left = tmp.path().join("stage2");
         let right = tmp.path().join("stage3");
-        let mut clean = macho("__text", "_main", None, false, alloc);
+        let mut clean = macho("__text", "_main", None, false, alloc)?;
         // Cross two 64 KiB read boundaries, then end with a short read.
         clean.resize(2 * 64 * 1024 + 17, 0xa5);
         path_result(&left, fs::write(&left, &clean))?;
@@ -649,10 +654,10 @@ mod selftest {
     }
 
     pub(super) fn release_gates(alloc: Alloc<'_>) -> Result<(), String> {
-        let clean = macho("__text", "_main", Some("/usr/lib/libSystem.B.dylib"), false, alloc);
+        let clean = macho("__text", "_main", Some("/usr/lib/libSystem.B.dylib"), false, alloc)?;
         check_release_gates(&clean, false, alloc)?;
         require_rejection(check_release_gates(&clean, true, alloc), "missing PGO cold section")?;
-        check_release_gates(&macho("__text_cold", "_main", None, false, alloc), true, alloc)?;
+        check_release_gates(&macho("__text_cold", "_main", None, false, alloc)?, true, alloc)?;
         for (symbol, library, bad_signature, expected) in [
             ("_main", Some("/usr/lib/libiconv.2.dylib"), false, "unexpected libiconv"),
             ("_main", Some("@rpath/libcustom.dylib"), false, "unexpected dynamic library"),
@@ -660,7 +665,7 @@ mod selftest {
             ("__blaze_trap_stub", None, false, "stub symbol __blaze_trap_stub"),
             ("_main", None, true, "invalid Mach-O code signature on page 0"),
         ] {
-            let bytes = macho("__text", symbol, library, bad_signature, alloc);
+            let bytes = macho("__text", symbol, library, bad_signature, alloc)?;
             require_rejection(check_release_gates(&bytes, false, alloc), expected)?;
         }
         check_release_gates(&elf(true), false, alloc)?;

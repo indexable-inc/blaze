@@ -238,7 +238,7 @@ fn env_problems(envs: &BTreeMap<String, String>, doc: &str) -> Vec<String> {
         match cells(line) {
             Some(row) => {
                 let switches = row.first().map(|it| names(it)).unwrap_or_default();
-                if row.len() < 3 || row.last().is_none_or(|it| it.is_empty() || *it == "-") {
+                if row.len() < 3 || row.last().map_or(true, |it| it.is_empty() || *it == "-") {
                     if let Some(first) = switches.first() {
                         out.push(format!(
                             "{LEDGER}: the switch `{first}` has no last cell: say who removes it and when, or why it stays"

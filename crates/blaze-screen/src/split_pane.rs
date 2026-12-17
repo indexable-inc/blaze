@@ -165,7 +165,7 @@ pub(super) fn fold_core_samples(
     samples: &[u8],
     bucket: impl Fn(&[u8]) -> u8,
 ) -> u8 {
-    let step = samples.len().div_ceil(MAX_HUD_CORES).max(1);
+    let step = samples.chunks(MAX_HUD_CORES).len().max(1);
     let mut count = 0u8;
     for (dst, chunk) in output.iter_mut().zip(samples.chunks(step)) {
         *dst = match chunk {
@@ -1371,7 +1371,7 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
             let min_cells = cores.len().min(8);
             if max_cells >= min_cells {
                 let group = choose_cores_per_cell::<8>(cores.len(), max_cells).max(preferred_group);
-                let cells = cores.len().div_ceil(group).min(max_cells);
+                let cells = cores.chunks(group).len().min(max_cells);
                 let w = sep_w + 2 + cells;
                 if cells > 0 && w <= avail(used) {
                     write_sep(out, ctx.theme, ctx.terminal, sep)?;

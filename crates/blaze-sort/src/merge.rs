@@ -104,8 +104,8 @@ unsafe fn merge<T>(
     is_less: &mut impl FnMut(&T, &T) -> bool,
 ) {
     let len = v.len();
-    let range = v.as_mut_ptr_range();
-    let base = range.start;
+    let base = v.as_mut_ptr();
+    let end = base.wrapping_add(len);
     let split = base.wrapping_add(mid);
     if mid <= len - mid {
         // Forward: the left run out to the scratch, merged with the right run into `v` from
@@ -114,7 +114,7 @@ unsafe fn merge<T>(
         unsafe { ptr::copy_nonoverlapping(base, scratch, mid) };
         let mut gap = Gap { start: scratch, end: scratch.wrapping_add(mid), dest: base };
         let mut right = split;
-        while gap.start < gap.end && right < range.end {
+        while gap.start < gap.end && right < end {
             // SAFETY: right is before the end of the initialized right run.
             let right_value = unsafe { &*right };
             // SAFETY: gap.start still points to an initialized scratch value.
@@ -140,7 +140,7 @@ unsafe fn merge<T>(
         // SAFETY: the contract: the scratch holds `right_len` values, apart from `v`.
         unsafe { ptr::copy_nonoverlapping(split, scratch, right_len) };
         let mut gap = Gap { start: scratch, end: scratch.wrapping_add(right_len), dest: split };
-        let mut back = range.end;
+        let mut back = end;
         while base < gap.dest && gap.start < gap.end {
             let right = gap.end.wrapping_sub(1);
             let left = gap.dest.wrapping_sub(1);

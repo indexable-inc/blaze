@@ -689,7 +689,7 @@ fn parallel<E: Copy + Send + Sync, K: Key>(
 ) {
     let n = items.len();
     let jobs = workers.threads().min(n / MIN_CHUNK).clamp(1, MAX_JOBS);
-    let chunk = n.div_ceil(jobs);
+    let chunk = n / jobs + usize::from(n % jobs != 0);
     let range = move |job: usize| chunk_range(n, chunk, job);
 
     let surveys: Vec<_> = (0..jobs).map(|_| OnceLock::new()).collect();

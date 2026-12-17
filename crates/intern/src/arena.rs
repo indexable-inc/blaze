@@ -410,7 +410,9 @@ impl Bump {
         // size are bounded by LAST_CHUNK, and the claimed chunk bounds cursor.
         let mut pad = (align - (self.cursor & (align - 1))) & (align - 1);
         if pad + size > self.left {
-            let bytes = self.next.max(size.next_multiple_of(CHUNK_ALIGN));
+            // The small-allocation bound above leaves room to round up.
+            let rounded = (size + (CHUNK_ALIGN - 1)) & !(CHUNK_ALIGN - 1);
+            let bytes = self.next.max(rounded);
             self.next = self.next.saturating_mul(2).min(LAST_CHUNK);
             self.cursor = space::claim_offset(
                 Layout::from_size_align(bytes, CHUNK_ALIGN)

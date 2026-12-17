@@ -167,7 +167,7 @@ impl Case for [u16; 3] {
 impl Case for (u128, i64) {
     const NAME: &'static str = "(u128, i64)";
     fn make(raw: u64, extra: u64) -> (u128, i64) {
-        (u128::from(extra >> 60) << 100 | u128::from(raw >> 40), raw.cast_signed())
+        (u128::from(extra >> 60) << 100 | u128::from(raw >> 40), raw as i64)
     }
     fn order(a: &(u128, i64), b: &(u128, i64)) -> Ordering {
         a.cmp(b)
@@ -268,7 +268,7 @@ fn kernels<T: Case>(v: &[T]) -> Result<(), Broke> {
 
     ensure(crate::is_sorted(&expect), || format!("is_sorted differs: says the sorted {name} {expect:?} is not"))?;
     let says = crate::is_sorted(v);
-    let truth = v.is_sorted_by(|a, b| T::order(a, b).is_le());
+    let truth = v.windows(2).all(|pair| T::order(&pair[0], &pair[1]).is_le());
     ensure(says == truth, || format!("is_sorted differs for {name} {v:?}: {says}"))?;
 
     let mut deduped = expect.clone();
@@ -450,7 +450,7 @@ fn wrapped_wide_key_uses_the_high_bytes() {
     let mut keys: Vec<Wide> = (0..64u64).rev().map(|i| Wide([i, 0, 0])).collect();
     keys.swap(0, 1); // Exercise the byte scatter past the descending-run shortcut.
     crate::sort_in(blaze_own::testing::heap().alloc(), &mut keys).unwrap();
-    assert!(keys.is_sorted());
+    assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(keys[1].byte(16), 1);
 }
 
@@ -725,7 +725,7 @@ fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() {
     let mut rng = Rng::new(9);
     let mut v: Vec<u32> = (0..n).map(|_| rng.next_u32()).collect();
     crate::sort_in(counting.handle(), &mut v).unwrap();
-    assert!(v.is_sorted());
+    assert!(v.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(counting.inner().allocations(), 1, "one scratch buffer for a sort of random keys");
     // In order, reversed, or all one value: no scratch.
     crate::sort_in(counting.handle(), &mut v).unwrap();
@@ -737,7 +737,7 @@ fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() {
     crate::sort_in(counting.handle(), &mut wide).unwrap();
     wide.reverse();
     crate::sort_in(counting.handle(), &mut wide).unwrap();
-    assert!(wide.is_sorted());
+    assert!(wide.windows(2).all(|pair| pair[0] <= pair[1]));
     let calls = core::cell::Cell::new(0);
     crate::sort_by_key_in(counting.handle(), &mut [7u32], |value| {
         calls.set(calls.get() + 1);

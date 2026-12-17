@@ -19,7 +19,7 @@ use core::fmt;
 use blaze_int::{Int, idx};
 use blaze_own::{Alloc, cap::Vec};
 
-use crate::enc::{EncError, Output, bits, ef, len32, patch32, read32, read64};
+use crate::enc::{EncError, Output, bits, ef, groups, len32, patch32, read32, read64};
 use crate::enc::ef::{Bit, QUANTUM};
 
 const MAGIC: &[u8; 6] = b"BZEF01";
@@ -80,10 +80,10 @@ impl Layout {
         let low_bits = n.checked_mul(usize::from(width)).ok_or_else(too_long)?;
         // Both bit lengths fit usize. The two rounded word sections and
         // both sample arrays together use less than a third of usize::MAX.
-        let high = HEADER + 8 * low_bits.div_ceil(64);
-        let ones = high + 8 * high_bits.div_ceil(64);
-        let zeros = ones + 4 * n.div_ceil(QUANTUM);
-        let end = zeros + 4 * buckets.div_ceil(QUANTUM);
+        let high = HEADER + 8 * groups(low_bits, 64);
+        let ones = high + 8 * groups(high_bits, 64);
+        let zeros = ones + 4 * groups(n, QUANTUM);
+        let end = zeros + 4 * groups(buckets, QUANTUM);
         Ok(Self { width, high_bits, high, ones, zeros, end })
     }
 }
@@ -159,7 +159,7 @@ pub struct EliasFanoView<'a> {
 
 impl<'a> EliasFanoView<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, EliasFanoError> {
-        let header = bytes.first_chunk::<HEADER>().ok_or_else(|| corrupt("short Elias-Fano header", bytes.len()))?;
+        let header = bytes.get(..HEADER).ok_or_else(|| corrupt("short Elias-Fano header", bytes.len()))?;
         if &header[..6] != MAGIC || header[7] != 0 {
             return Err(corrupt("Elias-Fano magic, version or reserved field", 0));
         }

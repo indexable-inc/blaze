@@ -951,7 +951,7 @@ impl RunStatus {
         }
         let tenth = self.now / 100;
         let entering_alt = self.wants_alt_screen() && !self.in_alt_screen;
-        let rested = entering_alt || self.last_draw.is_none_or(|at| self.now.saturating_sub(at) >= RUN_EVERY_MS);
+        let rested = entering_alt || self.last_draw.map_or(true, |at| self.now.saturating_sub(at) >= RUN_EVERY_MS);
         let on_screen = self.drawn_rows > 0 || self.in_alt_screen;
         if !rested || (on_screen && !self.changed && tenth == self.tenth) {
             return None;

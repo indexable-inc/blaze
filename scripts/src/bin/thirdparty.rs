@@ -840,7 +840,8 @@ fn lock_index(lock: &[Locked], text: &str, of: &str) -> Result<usize, DepsError>
         .take_while(|it| it.name == name)
         .enumerate()
         .filter(|(_, it)| {
-            version.is_none_or(|v| it.version == v) && source.is_none_or(|s| it.source.as_deref() == Some(s))
+            !matches!(version, Some(v) if it.version != v)
+                && !matches!(source, Some(s) if it.source.as_deref() != Some(s))
         })
         .map(|(at, _)| start + at)
         .collect();

@@ -96,6 +96,22 @@
         "crates/blaze-screen/src/test_tui.rs",
         "crates/blaze-screen/src/top_view.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Remove Stage-0 method dependencies from rendering.",
+      "mechanism": "Count partial groups with arithmetic or slice chunks, walk UTF-8 boundaries, use map_or for optional times and rows, and convert color channels through bytes.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/lib.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
     }
   ],
   "open": [],
@@ -109,6 +125,7 @@
     "All four Wave-1 P2 findings (split-pane fragmented PTY interleaving, sparkline counter width in split_pane.rs, long test-name slot removal, and top-view right-border clipping) were resolved in H77 (#3949; source-only review pending runtime execution).",
     "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894, #3949).",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited ANSI/VT escape safety, zero-size terminal geometry, and Stage-0 compatibility."
+    "H214 (#4071) audited ANSI/VT escape safety, zero-size terminal geometry, and Stage-0 compatibility.",
+    "H241 found no signature drift in blaze-report, blaze-unicode or blaze-sim by static review."
   ]
 }

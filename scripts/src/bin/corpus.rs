@@ -1852,7 +1852,7 @@ fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateS
 
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let expected_pages = limit.div_ceil(CRATES_IO_PAGE_SIZE).max(1);
+    let expected_pages = 1 + limit.saturating_sub(1) / CRATES_IO_PAGE_SIZE;
     let max_pages = expected_pages.saturating_add(2);
     for page in 1..=max_pages {
         if out.len() >= limit {
@@ -3749,7 +3749,7 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
         if bytes[i] == b'c'
             && src[i..].starts_with("cfg")
             && (i == 0 || (!is_ident_continue(bytes[i - 1]) && bytes[i - 1] != b'.'))
-            && bytes.get(i + 3).is_none_or(|&b| !is_ident_continue(b))
+            && bytes.get(i + 3).map_or(true, |&b| !is_ident_continue(b))
         {
             let bang_pos = skip_ws_and_comments(bytes, i + 3);
             if bytes.get(bang_pos) == Some(&b'!') {
@@ -5142,7 +5142,8 @@ fn wall_quantiles(results: &[CrateResult]) -> (u64, u64, u64) {
     walls.sort_unstable();
     let median = walls.get(walls.len() / 2).copied().unwrap_or(0);
     // floor(95 * n / 100) without overflowing the intermediate product.
-    let p95_index = walls.len() - walls.len().div_ceil(20);
+    let last = walls.len().saturating_sub(1);
+    let p95_index = last - last / 20;
     let p95 = walls.get(p95_index).copied().unwrap_or(0);
     let max = walls.last().copied().unwrap_or(0);
     (median, p95, max)

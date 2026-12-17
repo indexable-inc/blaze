@@ -128,14 +128,14 @@ const fn widen_channel(channel: u8) -> u16 {
 }
 
 const fn signed_channel(channel: u8) -> i32 {
-    crate::u16_to_u32(widen_channel(channel)).cast_signed()
+    i32::from_le_bytes([channel, 0, 0, 0])
 }
 
 const fn lerp_channel(a: u8, b: u8, num: u16, den: u16) -> u8 {
     let a = signed_channel(a);
     let b = signed_channel(b);
-    let n = crate::u16_to_u32(num).cast_signed();
-    let d = crate::u16_to_u32(den).cast_signed();
+    let n = i32::from_le_bytes(crate::u16_to_u32(num).to_le_bytes());
+    let d = i32::from_le_bytes(crate::u16_to_u32(den).to_le_bytes());
     let diff = b - a;
     let delta = if diff >= 0 {
         (diff * n + d / 2) / d
@@ -167,7 +167,7 @@ const fn dist_sq(a: Rgb, b: Rgb) -> u32 {
     let dr = signed_channel(a.r) - signed_channel(b.r);
     let dg = signed_channel(a.g) - signed_channel(b.g);
     let db = signed_channel(a.b) - signed_channel(b.b);
-    (dr * dr + dg * dg + db * db).cast_unsigned()
+    u32::from_le_bytes((dr * dr + dg * dg + db * db).to_le_bytes())
 }
 
 /// Built-in named theme presets selectable via `BLAZE_THEME=<name>` or `preset = "..."` in

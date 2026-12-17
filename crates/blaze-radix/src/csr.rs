@@ -85,7 +85,7 @@ impl<T, A: Allocator> Csr<T, A> {
         let csr = Csr { starts, items };
         let end = csr.starts.last().copied().unwrap_or(0);
         if csr.starts.first().is_some_and(|&it| it != 0)
-            || !csr.starts.is_sorted()
+            || csr.starts.windows(2).any(|pair| pair[0] > pair[1])
             || usize::try_from(end) != Ok(csr.items.len())
         {
             panic!("CSR starts that are not a prefix sum over {} items", csr.items.len());

@@ -407,7 +407,7 @@ fn get_searched(e: &Entry, bodies: &[u8], j: usize) -> u64 {
 
 /// A `Delta2` body's least second delta, its first 8 bytes (`check` saw them).
 fn least_of(body: &[u8]) -> u64 {
-    body.first_chunk::<8>().map_or(0, |b| u64::from_le_bytes(*b))
+    super::array_at::<8>(body, 0).map_or(0, |b| u64::from_le_bytes(*b))
 }
 
 /// Calls `each` on the first `take` values of width `w` packed at the start of `data`, in
@@ -518,7 +518,7 @@ pub fn pfor_estimate(values: &[u64]) -> (usize, usize) {
             + above.widen_to::<u128>() * (10 + usize::from(full) - b).widen_to::<u128>();
         // Two bytes for the exception count beside `For`'s entry.
         // At most 74 bits per input u64, so the byte count fits usize.
-        best = best.min(ENTRY + 2 + bits.div_ceil(8).truncate_to::<usize>());
+        best = best.min(ENTRY + 2 + ((bits + 7) / 8).truncate_to::<usize>());
         above += by_width[b];
     }
     (best, plain)

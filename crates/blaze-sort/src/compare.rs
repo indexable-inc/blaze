@@ -91,35 +91,37 @@ impl<T: Ord + PlainKey> CompareOrd for T {
 pub(crate) fn mismatch(a: &[u8], b: &[u8]) -> Option<usize> {
     type V = Simd<u8, 16>;
     debug_assert_eq!(a.len(), b.len());
-    let (blocks_a, rest_a) = a.as_chunks::<64>();
-    let (blocks_b, rest_b) = b.as_chunks::<64>();
-    for (k, (x, y)) in blocks_a.iter().zip(blocks_b).enumerate() {
-        let (xs, _) = x.as_chunks::<16>();
-        let (ys, _) = y.as_chunks::<16>();
+    let blocks_a = a.chunks_exact(64);
+    let blocks_b = b.chunks_exact(64);
+    let (rest_a, rest_b) = (blocks_a.remainder(), blocks_b.remainder());
+    for (k, (x, y)) in blocks_a.zip(blocks_b).enumerate() {
         let differ = [
-            V::from_array(xs[0]).simd_ne(V::from_array(ys[0])),
-            V::from_array(xs[1]).simd_ne(V::from_array(ys[1])),
-            V::from_array(xs[2]).simd_ne(V::from_array(ys[2])),
-            V::from_array(xs[3]).simd_ne(V::from_array(ys[3])),
+            V::from_slice(x).simd_ne(V::from_slice(y)),
+            V::from_slice(&x[16..]).simd_ne(V::from_slice(&y[16..])),
+            V::from_slice(&x[32..]).simd_ne(V::from_slice(&y[32..])),
+            V::from_slice(&x[48..]).simd_ne(V::from_slice(&y[48..])),
         ];
         let first = usize::from(plant::on(Plant::MismatchSkipsVector));
         if (differ[first] | differ[1] | differ[2] | differ[3]).any() {
             for (v, mask) in differ.iter().enumerate().skip(first) {
-                if let Some(lane) = mask.first_set() {
-                    return Some(k * 64 + v * 16 + lane);
+                let bits = mask.to_bitmask();
+                if bits != 0 {
+                    return Some(k * 64 + v * 16 + bits.trailing_zeros() as usize);
                 }
             }
         }
     }
-    let done = blocks_a.len() * 64;
-    let (vectors_a, tail_a) = rest_a.as_chunks::<16>();
-    let (vectors_b, tail_b) = rest_b.as_chunks::<16>();
-    for (k, (x, y)) in vectors_a.iter().zip(vectors_b).enumerate() {
-        if let Some(lane) = V::from_array(*x).simd_ne(V::from_array(*y)).first_set() {
-            return Some(done + k * 16 + lane);
+    let done = a.len() - rest_a.len();
+    let vectors_a = rest_a.chunks_exact(16);
+    let vectors_b = rest_b.chunks_exact(16);
+    let (tail_a, tail_b) = (vectors_a.remainder(), vectors_b.remainder());
+    for (k, (x, y)) in vectors_a.zip(vectors_b).enumerate() {
+        let bits = V::from_slice(x).simd_ne(V::from_slice(y)).to_bitmask();
+        if bits != 0 {
+            return Some(done + k * 16 + bits.trailing_zeros() as usize);
         }
     }
-    let done = done + vectors_a.len() * 16;
+    let done = a.len() - tail_a.len();
     tail_a.iter().zip(tail_b).position(|(x, y)| x != y).map(|at| done + at)
 }
 
@@ -148,7 +150,7 @@ pub fn is_sorted<T: RadixKey>(v: &[T]) -> bool {
     } else if const { T::BYTES <= 16 } {
         is_sorted_word::<T, u128>(v)
     } else {
-        v.is_sorted_by(|a, b| a.cmp_image(b).is_le())
+        v.windows(2).all(|pair| pair[0].cmp_image(&pair[1]).is_le())
     }
 }
 

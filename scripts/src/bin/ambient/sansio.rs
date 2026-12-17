@@ -1612,7 +1612,7 @@ fn count_sans_from(root: &Path, walked: &Walked, allowed: &AllowedStatics) -> Re
     let n = crate_of_file.len();
     let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
     let mut results: Vec<Option<Result<FileScan, TreeError>>> = (0..n).map(|_| None).collect();
-    let chunk = n.div_ceil(workers).max(1);
+    let chunk = 1 + n.saturating_sub(1) / workers;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut status = Ok(());
