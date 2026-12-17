@@ -515,7 +515,7 @@ pub fn order_functions_with_cap(
     let page_cap = page.clamp(4096, MAX_CHAIN_BYTES);
     let n = sizes.len();
     let Ok(count) = u32::try_from(n) else { return CapVec::new() };
-    let Ok(mut order) = CapVec::try_with_capacity(n) else { return CapVec::new() };
+    let Ok(mut order) = CapVec::<u32>::try_with_capacity(n) else { return CapVec::new() };
     if n < 2 {
         if n == 1 {
             order.push(0);

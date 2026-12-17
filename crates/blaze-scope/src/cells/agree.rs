@@ -55,7 +55,7 @@ pub struct Agreed {
 
 impl Agreed {
     pub fn unfollowed_total(&self) -> u64 {
-        self.unfollowed.iter().copied().fold(0u64, u64::saturating_add)
+        self.unfollowed.iter().fold(0u64, |sum, &count| sum.saturating_add(count))
     }
 
     /// Another crate's totals added.

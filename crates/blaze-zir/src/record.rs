@@ -393,7 +393,7 @@ impl ZirFile {
 
     pub fn view(&self) -> ZirView<'_> {
         let tree = self.item_bp_bytes.get(4..8).and_then(|count| {
-            let nodes = u32::from_le_bytes(count.try_into().ok()?);
+            let nodes = u32::from_le_bytes(<[u8; 4]>::try_from(count).ok()?);
             Some(BpTreeView::from_built(&self.item_bp_bytes, nodes))
         });
         ZirView {

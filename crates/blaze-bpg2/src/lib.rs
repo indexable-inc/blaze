@@ -717,7 +717,7 @@ impl Bpg2Profile {
         ) else {
             return blaze_own::Vec::new_in(alloc);
         };
-        let Ok(mut out) = blaze_own::Vec::<u8, _>::try_with_capacity_in(total, alloc) else {
+        let Ok(mut out) = blaze_own::Vec::<u8, Alloc<'a>>::try_with_capacity_in(total, alloc) else {
             return blaze_own::Vec::new_in(alloc);
         };
         out.extend_from_slice(&BPG2_MAGIC);

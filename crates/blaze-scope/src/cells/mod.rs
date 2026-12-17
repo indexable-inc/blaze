@@ -1058,7 +1058,7 @@ struct DenseMap<'a, K: Copy, V: Copy> {
     touched: GuardedVec<'a, K>,
 }
 
-impl<'a, K: Copy + TryInto<usize>, V: Copy> DenseMap<'a, K, V> {
+impl<'a, K: Copy, V: Copy> DenseMap<'a, K, V> where usize: TryFrom<K> {
     fn new_in(alloc: Alloc<'a>) -> Self {
         DenseMap {
             slots: GuardedVec::new_in(alloc),
@@ -1068,8 +1068,8 @@ impl<'a, K: Copy + TryInto<usize>, V: Copy> DenseMap<'a, K, V> {
 
     #[inline]
     fn get(&self, key: &K) -> Option<&V> {
-        let Ok(i) = (*key).try_into() else { return None };
-        self.slots.get(i).and_then(Option::as_ref)
+        let i = usize::try_from(*key).ok()?;
+        self.slots.get(i)?.as_ref()
     }
 
     #[inline]
@@ -1079,9 +1079,9 @@ impl<'a, K: Copy + TryInto<usize>, V: Copy> DenseMap<'a, K, V> {
 
     #[inline]
     fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let Ok(i) = key.try_into() else { return None };
+        let i = usize::try_from(key).ok()?;
         if i >= self.slots.len() {
-            self.slots.resize(i + 1, None);
+            self.slots.resize(i.checked_add(1)?, None);
         }
         let slot = self.slots.get_mut(i)?;
         let prev = slot.replace(value);
@@ -1099,7 +1099,7 @@ impl<'a, K: Copy + TryInto<usize>, V: Copy> DenseMap<'a, K, V> {
     #[inline]
     fn clear(&mut self) {
         for &key in self.touched.iter() {
-            if let Ok(i) = key.try_into() {
+            if let Ok(i) = usize::try_from(key) {
                 if let Some(slot) = self.slots.get_mut(i) {
                     *slot = None;
                 }

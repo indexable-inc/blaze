@@ -705,7 +705,11 @@ impl<'a> Cursor<'a> {
     // Split only at UTF-8 boundaries and never re-lex the tail as Rust source.
     fn oversized_fragment(&mut self) -> Token {
         let limit = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
-        let bytes = self.as_str().floor_char_boundary(self.oversized.min(limit));
+        let text = self.as_str();
+        let mut bytes = self.oversized.min(limit).min(text.len());
+        while !text.is_char_boundary(bytes) {
+            bytes -= 1;
+        }
         self.bump_bytes(bytes);
         self.oversized = self.oversized.saturating_sub(bytes);
         self.reset_pos_within_token();

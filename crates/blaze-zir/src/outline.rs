@@ -270,7 +270,7 @@ impl OutlineErrors<'_> {
     pub fn errors(&self) -> &[SyntaxError] { &self.rows }
 
     pub fn message(&self, error: &SyntaxError) -> &str {
-        core::str::from_utf8(self.messages.get(error.message.to_usize()).unwrap_or_default()).unwrap_or_default()
+        core::str::from_utf8(self.messages.get(error.message.to_usize()).unwrap_or_default()).unwrap_or("")
     }
 }
 

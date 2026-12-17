@@ -1111,7 +1111,7 @@ fn fill_bindings<'a, 'buf>(
     match binding {
         ItemForBinding::Wildcard => {}
         ItemForBinding::Single(name) => {
-            *out.first_mut().ok_or(invalid)? = (name, *elems.first().ok_or(invalid)?);
+            *out.get_mut(0).ok_or(invalid)? = (name, *elems.first().ok_or(invalid)?);
             count = 1;
         }
         ItemForBinding::Tuple { names, .. } => {

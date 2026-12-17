@@ -1583,10 +1583,14 @@ using alloc: Alloc<'_>
     // Sort slices canonically without passing linear `CfgSlice` values through a non-linear
     // generic slice sort (`core::slice::sort_unstable_by`), keeping every linear move explicit.
     while !slices.is_empty() {
-        let best = slices.as_slice().iter().enumerate()
-            .min_by(|(_, a), (_, b)| a.atoms.as_slice().cmp(b.atoms.as_slice()))
-            .map(|(index, _)| index)
-            .ok_or(CfgMatrixError::SolverInvariant)?;
+        let mut best = 0usize;
+        let mut minimum = slices.as_slice().first().ok_or(CfgMatrixError::SolverInvariant)?;
+        for (index, candidate) in slices.as_slice().iter().enumerate().skip(1) {
+            if candidate.atoms.as_slice().iter().cmp(minimum.atoms.as_slice().iter()) == Ordering::Less {
+                best = index;
+                minimum = candidate;
+            }
+        }
         let next = slices.remove_swap(best);
         push_owned(&mut plan.slices, next)?;
     }

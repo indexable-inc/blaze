@@ -254,6 +254,10 @@ fn is_test(kind: &UnitKind<'_>) -> bool {
     crate::extra::has_test_cfg(kind)
 }
 
+fn sorted<T: Ord>(values: &[T]) -> bool {
+    values.iter().zip(values.iter().skip(1)).all(|(a, b)| a <= b)
+}
+
 /// Whether `unit`'s cfg is the exact sorted, deduplicated set [`crate::resolve::unit_cfg`] makes
 /// on `desc`, verified in-place with zero heap allocations.
 fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>) -> bool {
