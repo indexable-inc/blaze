@@ -8,6 +8,7 @@ use core::time::Duration;
 use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
 use blaze_tls::{HandshakeError, QuicTicketData, TlsError, derive_initial_keys};
 
+use crate::Buffer;
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
 use crate::conn::{ClientOpen, Connection, ServerOpen};
 use crate::types::{
@@ -16,7 +17,7 @@ use crate::types::{
     TransportError, TransportErrorCode,
 };
 use crate::wire::{
-    LongPacketType, PacketHeader, QUIC_VERSION_1, StatelessResetToken, inspect_packet, put_connection_close_transport,
+    FrameSink, LongPacketType, PacketHeader, QUIC_VERSION_1, StatelessResetToken, inspect_packet,
     write_long_packet,
 };
 
@@ -192,13 +193,12 @@ impl<'a> Endpoint<'a> {
             Ok(PacketHeader::Long { dcid, .. } | PacketHeader::Short { dcid, .. }) => self.cid_map.get(&dcid),
             Err(()) => None,
         };
-        let copy_datagram = || {
-            let mut bytes = Vec::new_in(self.alloc);
+        fn copy_datagram<B: FrameSink>(mut bytes: B, datagram: &[u8]) -> Option<B> {
             match bytes.try_extend_from_slice(datagram) {
                 Ok(()) => Some(bytes),
                 Err(_) => None,
             }
-        };
+        }
         // A reset can be too short for header protection and has a random prefix.
         // Prefer normal CID routing. Connection verifies the full token after
         // packet processing fails, so a digest hit alone never closes a connection.
@@ -211,7 +211,7 @@ impl<'a> Endpoint<'a> {
                 ConnectionEvent::Datagram {
                     now,
                     remote,
-                    bytes: copy_datagram()?,
+                    bytes: copy_datagram(Vec::new_in(self.alloc), datagram)?,
                 },
             ));
         }
@@ -230,7 +230,7 @@ impl<'a> Endpoint<'a> {
             remote,
             dcid,
             scid,
-            bytes: copy_datagram()?,
+            bytes: copy_datagram(Buffer::new(self.alloc), datagram)?,
         }))
     }
 
@@ -369,9 +369,8 @@ impl<'a> Endpoint<'a> {
         };
         let start = response_out.len();
         let keys = derive_initial_keys(incoming.dcid.as_bytes(), false);
-        let mut payload = Vec::new_in(self.alloc);
-        put_connection_close_transport(
-            &mut payload,
+        let mut payload = Buffer::new(self.alloc);
+        payload.put_connection_close_transport(
             TransportErrorCode::CONNECTION_REFUSED,
             b"connection refused",
         );

@@ -48,11 +48,11 @@ use core::{fmt, time::Duration};
 use core::net::IpAddr;
 
 use blaze_h1::{HeaderFault, Limits, Out, Range};
-use blaze_own::{AllocFailure, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in};
+use blaze_own::{AllocFailure, BTreeMap, SharedAlloc, String, Vec, VecDeque, format_in};
 use blaze_url::{Url, UrlWhy};
 
 use crate::{
-    Method,
+    Method, Scratch,
     gzip::Gunzip,
     pool::{Origin, Pool},
     proxy::{Handshake, Proxies, ProxyKind, TunnelWhy},
@@ -582,7 +582,7 @@ struct Conn<'a> {
     /// The tunnel through the proxy still being opened: until it is, the session's bytes wait.
     tunnel: Option<Handshake<'a>>,
     /// A plain session's bytes sent before the tunnel opened, held for it.
-    held: Vec<u8, SharedAlloc<'a>>,
+    held: Scratch<'a, u8>,
     session: Session<'a>,
     /// Whether the driver said it is open.
     connected: bool,
@@ -593,7 +593,7 @@ struct Conn<'a> {
     /// Bytes to send once the send in flight is done.
     out: Vec<u8, SharedAlloc<'a>>,
     /// Plaintext received and not read yet.
-    plain: Vec<u8, SharedAlloc<'a>>,
+    plain: Scratch<'a, u8>,
     /// Whether the peer closed it (or said it is done sending).
     eof: bool,
     work: Work<'a>,
@@ -614,6 +614,16 @@ enum Work<'a> {
     /// Reading a redirect's body to its end, for no one, to be kept if it can be; at most
     /// `left` bytes more, by `until`.
     Draining { answer: Answer<'a>, left: u64, until: Duration },
+}
+
+impl Out for Scratch<'_, u8> {
+    fn try_reserve_more(&mut self, more: usize) -> Result<(), AllocFailure> {
+        self.try_reserve(more)
+    }
+
+    fn try_put(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        self.try_extend_from_slice(bytes)
+    }
 }
 
 /// A redirect's body as it is drained: counted, never kept.
@@ -641,13 +651,13 @@ impl<'a> Conn<'a> {
             origin,
             via: None,
             tunnel: None,
-            held: Vec::new_in(alloc),
+            held: Scratch::new(alloc),
             session,
             connected: false,
             sending: false,
             receiving: false,
             out: Vec::new_in(alloc),
-            plain: Vec::new_in(alloc),
+            plain: Scratch::new(alloc),
             eof: false,
             work: Work::Idle,
             reused: false,
@@ -716,13 +726,11 @@ impl<'a> Client<'a> {
         let now = self.now;
         let alloc = self.config.alloc;
         // The requests due now, usually none.
-        let late: Vec<RequestId, SharedAlloc<'a>> = self
-            .exchanges
-            .iter()
-            .filter(|(_, it)| it.deadline.is_some_and(|due| due <= now))
-            .map(|(id, _)| *id)
-            .collect_in(alloc);
-        for request in late {
+        let late = Scratch::from_iter_in(
+            self.exchanges.iter().filter(|(_, it)| it.deadline.is_some_and(|due| due <= now)).map(|(id, _)| *id),
+            alloc,
+        );
+        for &request in late.iter() {
             let Some(exchange) = self.exchanges.get(&request) else { continue };
             let after = self.config.timeout;
             let (host, port) = match &exchange.origin {
@@ -737,13 +745,14 @@ impl<'a> Client<'a> {
             self.fail(request, kind);
         }
         // The connections due now, usually none.
-        let drained: Vec<ConnId, SharedAlloc<'a>> = self
-            .conns
-            .iter()
-            .filter(|(_, it)| matches!(it.work, Work::Draining { until, .. } if until <= now))
-            .map(|(id, _)| *id)
-            .collect_in(alloc);
-        for conn in drained {
+        let drained = Scratch::from_iter_in(
+            self.conns
+                .iter()
+                .filter(|(_, it)| matches!(it.work, Work::Draining { until, .. } if until <= now))
+                .map(|(id, _)| *id),
+            alloc,
+        );
+        for &conn in drained.iter() {
             self.close(conn);
         }
         self.expire_idle();
@@ -972,9 +981,13 @@ impl<'a> Client<'a> {
         let proxy_authorization = forward.and_then(|it| it.auth.as_ref()).map(|it| it.basic(alloc));
         let host = host_of(&exchange.url, alloc);
         let method = exchange.request.method;
+        let body = match u64::try_from(exchange.request.body.len()) {
+            Ok(n) => n,
+            Err(_) => return self.fail(id, Kind::TooBig { most: u64::MAX, said: None, decoded: false }),
+        };
         // One per exchange, its headers as blaze-h1 takes them: the client's, then the
         // caller's, names as given (the client's in lower case, as hyper wrote them).
-        let mut headers: Vec<(&str, &str), SharedAlloc<'a>> = Vec::new_in(alloc);
+        let mut headers = Scratch::new(alloc);
         if let Some(credentials) = proxy_authorization.as_deref() {
             headers.push(("proxy-authorization", credentials));
         }
@@ -990,10 +1003,6 @@ impl<'a> Client<'a> {
                 headers.push((name.as_str(), value.as_str()));
             }
         }
-        let body = match u64::try_from(exchange.request.body.len()) {
-            Ok(n) => n,
-            Err(_) => return self.fail(id, Kind::TooBig { most: u64::MAX, said: None, decoded: false }),
-        };
         let head = blaze_h1::Request {
             method: method.as_str(),
             target: &target,
@@ -1008,11 +1017,10 @@ impl<'a> Client<'a> {
             n.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4)
         });
         let over = blaze_h1::Error { at: 0, why: blaze_h1::Why::HeadOver { most: ANSWER.most_head } };
-        if fields > MAX_HEAD {
-            return self.fail(id, Kind::Header(HeaderRefused::Written(over)));
-        }
-        let mut written: Vec<u8, SharedAlloc<'a>> = Vec::new_in(alloc);
-        if let Err(e) = blaze_h1::write_request(&head, &mut written) {
+        let mut written = Scratch::new(alloc);
+        let result = if fields > MAX_HEAD { Err(over) } else { blaze_h1::write_request(&head, &mut written) };
+        drop(headers);
+        if let Err(e) = result {
             return self.fail(id, Kind::Header(HeaderRefused::Written(e)));
         }
         if written.len() > MAX_HEAD {
@@ -1110,8 +1118,9 @@ impl<'a> Client<'a> {
         let Conn { session, out, held, tunnel, .. } = it;
         // A tunnel still opening holds a plain request's bytes until it is open (TLS holds its
         // own, its handshake not begun).
-        let into = if tunnel.is_some() { held } else { out };
-        if let Err(why) = session.send(&written, into) {
+        if tunnel.is_some() && matches!(session, Session::Plain) {
+            *held = written;
+        } else if let Err(why) = session.send(&written, out) {
             return self.conn_failed(conn, Step::Send, IoWhy::Tls(why));
         }
         self.pump(conn);
@@ -1182,7 +1191,11 @@ impl<'a> Client<'a> {
                 Ok(None) => return self.pump(id),
                 Ok(Some(rest)) => {
                     conn.tunnel = None;
-                    conn.out.append(&mut conn.held);
+                    if let Err(why) = conn.out.try_extend_from_slice(&conn.held) {
+                        return self.conn_failed(id, Step::Send, IoWhy::Tls(TlsError::OutOfMemory(why)));
+                    }
+                    // A pooled connection never needs the tunnel's request buffer again.
+                    conn.held = Scratch::new(alloc);
                     if rest.is_empty() {
                         return self.pump(id);
                     }
@@ -1251,7 +1264,7 @@ impl<'a> Client<'a> {
                     if fed.consumed > conn.plain.len() {
                         return self.close(id);
                     }
-                    conn.plain.drain(..fed.consumed);
+                    conn.plain.discard_prefix(fed.consumed);
                     let Some(remaining) = left.checked_sub(dropped.0) else { return self.close(id) };
                     *left = remaining;
                     if fed.done && answer.reusable() && conn.plain.is_empty() && !conn.eof {
@@ -1274,7 +1287,7 @@ impl<'a> Client<'a> {
                         let why = IoWhy::System(String::from_str_in("HTTP head parser consumed past input", alloc));
                         return self.conn_failed(id, Step::Head, why);
                     }
-                    conn.plain.drain(..fed.consumed);
+                    conn.plain.discard_prefix(fed.consumed);
                     if !answer.has_head() {
                         if conn.eof {
                             let why = if conn.got { IoWhy::ClosedInHead } else { IoWhy::ClosedBeforeAnswer };
@@ -1306,7 +1319,7 @@ impl<'a> Client<'a> {
                         let why = IoWhy::System(String::from_str_in("HTTP body parser consumed past input", alloc));
                         return self.conn_failed(id, Step::Body, why);
                     }
-                    conn.plain.drain(..fed.consumed);
+                    conn.plain.discard_prefix(fed.consumed);
                     if fed.consumed > 0 {
                         exchange.deadline = Some(self.now.saturating_add(self.config.timeout));
                     }
@@ -1421,16 +1434,11 @@ impl<'a> Client<'a> {
         self.events.push_back(Event::Head { request, url, status, headers });
     }
 
-    /// `request`'s body ended whole on `conn`: the rest of its gzip, then `Done`, and `conn`
+    /// `request`'s body ended whole on `conn`: verify its gzip trailer, then `Done`, and `conn`
     /// back to the pool if `keep`.
     fn finish(&mut self, request: RequestId, conn: ConnId, keep: bool) {
-        let Some(exchange) = self.exchanges.get_mut(&request) else { return };
-        let ended = match exchange.gzip.as_mut().map(Gunzip::finish) {
-            None => Ok(()),
-            Some(Ok(rest)) => give(exchange, rest, &mut self.events, request),
-            Some(Err(kind)) => Err(kind),
-        };
-        if let Err(kind) = ended {
+        let Some(exchange) = self.exchanges.get(&request) else { return };
+        if let Some(Err(kind)) = exchange.gzip.as_ref().map(Gunzip::finish) {
             return self.fail(request, kind);
         }
         self.exchanges.remove(&request);
@@ -1466,11 +1474,10 @@ impl<'a> Client<'a> {
 
     /// Idle connections past their expiry, closed.
     fn expire_idle(&mut self) {
-        // Empty, nothing allocated, unless a connection expired.
-        let mut gone = Vec::new_in(self.config.alloc);
-        self.pool.expire(self.now, &mut gone);
-        for conn in gone {
-            self.close(conn);
+        while let Some(conn) = self.pool.pop_expired(self.now) {
+            if self.conns.remove(&conn).is_some() {
+                self.io.push_back(Io::Close { conn });
+            }
         }
     }
 
@@ -1532,7 +1539,7 @@ fn deliver<'a>(
     let Ok(count) = u64::try_from(data.len()) else { return Err(too_big()) };
     exchange.raw = exchange.raw.checked_add(count).filter(|n| *n <= most).ok_or_else(too_big)?;
     let bytes = match exchange.gzip.as_mut() {
-        Some(gzip) => gzip.feed(&data)?,
+        Some(gzip) => gzip.feed(&data, *data.allocator())?,
         None => data,
     };
     give(exchange, bytes, events, request)

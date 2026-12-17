@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
-  "lane": "H339",
+  "lane": "H365",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -77,7 +77,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] SSH config, known_hosts, and BSH1 wire protocol crate; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] SSH config, known_hosts, and BSH1 wire protocol crate; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 confirmed that List already guards cap::Vec and uses the same allocator for growth and cleanup."
   },
   "conclusions": [
     "BSH1 framing enforces incremental header validation, bounded buffering, exact payload consumption, and terminal codec errors (#3913).",
@@ -87,6 +87,7 @@
     "H276 static audit. Reviewed configuration, known hosts, BSH1 framing, allocator calls and simulation imports, including bstd test helpers. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static review. Cursor::take preserves FrameError::Truncated on short reads and advances only on success. No compilation or tests ran.",
     "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
-    "H339 static audit. All five encode calls handle the result. The shell-facing config and host suggestion APIs retain their documented allocation failure behavior. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran."
+    "H339 static audit. All five encode calls handle the result. The shell-facing config and host suggestion APIs retain their documented allocation failure behavior. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran.",
+    "H365 static audit. All 15 production map_err sites retain their causes, including the AllocFailure in Refused. No stored-allocator vectors, macro_rules definitions, production as casts or allow attributes found. No source edits, builds or tests."
   ]
 }

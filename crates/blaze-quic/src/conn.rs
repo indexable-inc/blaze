@@ -5,13 +5,14 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 
-use blaze_own::{Arc, BTreeMap, BTreeSet, Box, SharedAlloc, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, BTreeSet, Box, DropWith, LinearGuard, SharedAlloc, Vec, VecDeque, cap};
 use blaze_tls::{
     AlertDescription, CertVerifier, ClientEntropy, MAX_QUIC_TRANSPORT_PARAMS_LEN,
     QuicEncryptionLevel, QuicKeyPair, QuicPacketKeys, QuicTicketData, QuicTlsClient, QuicTlsOutput,
     QuicTlsServer, ServerEntropy, ServerName, TlsError, derive_initial_keys,
 };
 
+use crate::Buffer;
 use crate::config::{ClientConfig, ServerConfig, TransportConfig};
 use crate::types::{
     ApplicationClose, CloseReason, ClosedStream, ConnectError, ConnectionClose, ConnectionError,
@@ -23,9 +24,7 @@ use crate::varint::VarInt;
 use crate::wire::{
     AckFrame, FRAME_HANDSHAKE_DONE, FRAME_PATH_RESPONSE, FRAME_PING, Frame, LongPacketType,
     MAX_PACKET_NUMBER, OpenPacketError, PacketHeader, QUIC_VERSION_1, TransportParams,
-    decode_frame_inner, inspect_packet, put_ack, put_connection_close_app,
-    put_connection_close_transport, put_crypto, put_datagram, put_max_data, put_max_stream_data,
-    put_max_streams, put_reset_stream, put_stop_sending, put_stream, unprotect_and_open,
+    FrameSink, decode_frame_detailed, inspect_packet, unprotect_and_open,
     write_long_packet, write_long_packet_with_token, write_short_packet,
 };
 
@@ -87,8 +86,8 @@ struct SentPacket<'a> {
     size: usize,
     is_zero_rtt: bool,
     crypto_range: Option<(QuicEncryptionLevel, usize, usize)>,
-    stream_chunks: Vec<(StreamId, u64, usize, bool), SharedAlloc<'a>>,
-    controls: Vec<RetransmitControl, SharedAlloc<'a>>,
+    stream_chunks: Buffer<'a, (StreamId, u64, usize, bool)>,
+    controls: Buffer<'a, RetransmitControl>,
 }
 
 struct PnSpace<'a> {
@@ -98,7 +97,7 @@ struct PnSpace<'a> {
     largest_recv_pn: Option<u64>,
     largest_recv_time: Duration,
     /// Sorted, merged inclusive ranges `[start, end]` of received packet numbers.
-    recv_ranges: Vec<(u64, u64), SharedAlloc<'a>>,
+    recv_ranges: Buffer<'a, (u64, u64)>,
     last_recv_reordered: bool,
     ack_eliciting_since_ack: u32,
     ack_needed: bool,
@@ -116,7 +115,7 @@ impl<'a> PnSpace<'a> {
             recv_floor: 0,
             largest_recv_pn: None,
             largest_recv_time: Duration::ZERO,
-            recv_ranges: Vec::new_in(alloc),
+            recv_ranges: Buffer::new(alloc),
             last_recv_reordered: false,
             ack_eliciting_since_ack: 0,
             ack_needed: false,
@@ -149,7 +148,7 @@ impl<'a> PnSpace<'a> {
             right.0 = pn;
         } else {
             // partition_point always returns an insertion position in 0..=len.
-            if self.recv_ranges.try_insert_slice_shift(idx, &[(pn, pn)]).is_err() {
+            if self.recv_ranges.try_insert_shift(idx, (pn, pn)).is_err() {
                 return false;
             }
         }
@@ -188,7 +187,7 @@ fn queue_retransmit_range<T>(
 }
 
 struct CryptoSend<'a> {
-    buf: Vec<u8, SharedAlloc<'a>>,
+    buf: Buffer<'a, u8>,
     next_send: usize,
     retransmit: VecDeque<(usize, usize), SharedAlloc<'a>>,
 }
@@ -196,7 +195,7 @@ struct CryptoSend<'a> {
 impl<'a> CryptoSend<'a> {
     fn new(alloc: SharedAlloc<'a>) -> Self {
         Self {
-            buf: Vec::new_in(alloc),
+            buf: Buffer::new(alloc),
             next_send: 0,
             retransmit: VecDeque::new_in(alloc),
         }
@@ -253,7 +252,7 @@ impl<'a> CryptoSend<'a> {
 struct CryptoRecv<'a> {
     next_offset: u64,
     buffered_bytes: usize,
-    chunks: BTreeMap<u64, Vec<u8, SharedAlloc<'a>>, SharedAlloc<'a>>,
+    chunks: BTreeMap<u64, Buffer<'a, u8>, SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
 }
 
@@ -263,7 +262,7 @@ impl<'a> CryptoRecv<'a> {
     }
 
     fn insert(&mut self, offset: u64, data: &[u8], past_level: bool) -> Result<(), TransportFailure> {
-        let len = u64::try_from(data.len()).map_err(TransportErrorCode::frame_length)?;
+        let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
         let end = offset
             .checked_add(len)
             .filter(|&end| end <= crate::varint::VARINT_MAX)
@@ -282,7 +281,7 @@ impl<'a> CryptoRecv<'a> {
             return Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED.into());
         }
         let (eff_off, eff_data) = if offset < self.next_offset {
-            let skip = usize::try_from(self.next_offset.saturating_sub(offset)).map_err(TransportErrorCode::frame_length)?;
+            let skip = usize::try_from(self.next_offset.saturating_sub(offset)).map_err(TransportFailure::FrameLength)?;
             (self.next_offset, data.get(skip..).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?)
         } else {
             (offset, data)
@@ -295,10 +294,11 @@ impl<'a> CryptoRecv<'a> {
             eff_off,
             eff_data,
             self.alloc,
+            Buffer::new,
         )
     }
 
-    fn drain_contiguous(&mut self, out: &mut Vec<u8, SharedAlloc<'a>>) -> Result<(), TransportFailure> {
+    fn drain_contiguous(&mut self, out: &mut impl FrameSink) -> Result<(), TransportFailure> {
         while let Some((&off, chunk)) = self.chunks.first_key_value() {
             if off > self.next_offset {
                 break;
@@ -325,20 +325,22 @@ impl<'a> CryptoRecv<'a> {
 
 /// Insert `[offset, offset + data.len())` into `chunks` as strictly disjoint non-overlapping slices,
 /// preventing overlapping retransmits from duplicating buffered memory.
-fn insert_disjoint_chunk<'a>(
-    chunks: &mut BTreeMap<u64, Vec<u8, SharedAlloc<'a>>, SharedAlloc<'a>>,
+fn insert_disjoint_chunk<'a, B: FrameSink>(
+    chunks: &mut BTreeMap<u64, B, SharedAlloc<'a>>,
     buffered_bytes: &mut usize,
     max_bytes: usize,
     limit_error: TransportErrorCode,
     offset: u64,
     data: &[u8],
     alloc: SharedAlloc<'a>,
+    new_segment: impl Fn(SharedAlloc<'a>) -> B,
 ) -> Result<(), TransportFailure> {
     let mut cur = offset;
-    let len = u64::try_from(data.len()).map_err(TransportErrorCode::frame_length)?;
+    let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
     let total_end = offset.checked_add(len)
         .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-    let mut to_add: Vec<(u64, &[u8]), SharedAlloc<'a>> = Vec::new_in(alloc);
+    let grant = alloc.local();
+    let mut to_add = LinearGuard::new(cap::Vec::<(u64, &[u8])>::new(), move |values| values.drop_with(grant));
     let relative = |pos: u64, base: u64| {
         let delta = pos.checked_sub(base).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
         usize::try_from(delta).map_err(TransportFailure::from)
@@ -353,7 +355,7 @@ fn insert_disjoint_chunk<'a>(
         }
         retained = retained.checked_add(bytes.len()).filter(|&n| n <= max_bytes)
             .ok_or(limit_error)?;
-        to_add.try_push((start, bytes)).map_err(TransportFailure::from)
+        with alloc = grant { to_add.try_push((start, bytes)).map_err(TransportFailure::from) }
     };
 
     // Only the immediate predecessor can extend into the new interval.
@@ -387,7 +389,7 @@ fn insert_disjoint_chunk<'a>(
     }
 
     for (committed, &(seg_off, bytes)) in to_add.iter().enumerate() {
-        let mut segment = Vec::new_in(alloc);
+        let mut segment = new_segment(alloc);
         if let Err(error) = segment.try_extend_from_slice(bytes)
             .and_then(|()| chunks.try_insert(seg_off, segment).map_err(|e| e.why))
         {
@@ -402,7 +404,7 @@ fn insert_disjoint_chunk<'a>(
 }
 
 struct SendStreamState<'a> {
-    buf: Vec<u8, SharedAlloc<'a>>,
+    buf: Buffer<'a, u8>,
     /// Index and stream offset of the first byte still awaiting acknowledgment.
     buf_head: usize,
     buf_base: u64,
@@ -428,7 +430,7 @@ struct SendStreamState<'a> {
 impl<'a> SendStreamState<'a> {
     fn new(max_stream_data: u64, alloc: SharedAlloc<'a>) -> Self {
         Self {
-            buf: Vec::new_in(alloc),
+            buf: Buffer::new(alloc),
             buf_head: 0,
             buf_base: 0,
             write_end: 0,
@@ -582,8 +584,11 @@ impl<'a> SendStreamState<'a> {
                 self.buf_head = self.buf_index(end).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
                 self.buf_base = end;
                 // Compact only when each copied byte can be charged to one ACKed byte.
-                if self.buf_head >= self.buf.len().saturating_sub(self.buf_head) {
-                    self.buf.drain(..self.buf_head);
+                let remaining = self.buf.len().checked_sub(self.buf_head)
+                    .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+                if self.buf_head >= remaining {
+                    self.buf.copy_within(self.buf_head.., 0);
+                    self.buf.truncate(remaining);
                     self.buf_head = 0;
                 }
             }
@@ -664,7 +669,7 @@ impl<'a> RecvStreamState<'a> {
         fin: bool,
         conn_credit: u64,
     ) -> Result<(u64, bool), TransportFailure> {
-        let len = u64::try_from(data.len()).map_err(TransportErrorCode::frame_length)?;
+        let len = u64::try_from(data.len()).map_err(TransportFailure::FrameLength)?;
         let end = offset.checked_add(len)
             .filter(|&end| end <= crate::varint::VARINT_MAX)
             .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
@@ -686,7 +691,7 @@ impl<'a> RecvStreamState<'a> {
             && end > self.read_offset
         {
             let (eff_off, eff_data) = if offset < self.read_offset {
-                let skip = usize::try_from(self.read_offset.saturating_sub(offset)).map_err(TransportErrorCode::frame_length)?;
+                let skip = usize::try_from(self.read_offset.saturating_sub(offset)).map_err(TransportFailure::FrameLength)?;
                 (self.read_offset, data.get(skip..).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?)
             } else {
                 (offset, data)
@@ -702,6 +707,7 @@ impl<'a> RecvStreamState<'a> {
                 eff_off,
                 eff_data,
                 self.alloc,
+                Vec::new_in,
             )?;
         }
         if fin {
@@ -769,26 +775,26 @@ enum CloseCode {
 }
 
 impl CloseCode {
-    fn encode<A: core::alloc::Allocator>(
+    fn encode(
         self,
         space: PnSpaceId,
         reason: &[u8],
         frame_limit: usize,
-        out: &mut Vec<u8, A>,
+        out: &mut impl FrameSink,
     ) {
         match self {
             Self::Application(code) if space == PnSpaceId::AppData => {
-                put_connection_close_app(out, code, reason);
+                out.put_connection_close_app(code, reason);
             }
             // RFC 9000 §10.2.3: never expose application details at lower levels.
             Self::Application(_) => {
-                put_connection_close_transport(out, TransportErrorCode::APPLICATION_ERROR, &[]);
+                out.put_connection_close_transport(TransportErrorCode::APPLICATION_ERROR, &[]);
             }
             Self::Transport(code) => {
                 // A large Retry token may leave little room for an Initial.
                 // Drop the entire reason to avoid splitting a UTF-8 code point.
                 let reason: &[u8] = if reason.len().saturating_add(12) > frame_limit { &[] } else { reason };
-                put_connection_close_transport(out, code, reason);
+                out.put_connection_close_transport(code, reason);
             }
         }
     }
@@ -804,7 +810,7 @@ enum CloseState {
 
 struct AcceptedRetry<'a> {
     source_connection_id: ConnectionId,
-    token: Vec<u8, SharedAlloc<'a>>,
+    token: Buffer<'a, u8>,
 }
 
 // RFC 9001 §6.5. Reordering can lower the smallest current PN and raise
@@ -972,12 +978,12 @@ pub struct Connection<'a> {
     pending_path_responses: VecDeque<[u8; 8], SharedAlloc<'a>>,
 
     // RFC 9221 unreliable datagrams.
-    send_datagrams: VecDeque<Vec<u8, SharedAlloc<'a>>, SharedAlloc<'a>>,
+    send_datagrams: VecDeque<Buffer<'a, u8>, SharedAlloc<'a>>,
     recv_datagrams: VecDeque<Vec<u8, SharedAlloc<'a>>, SharedAlloc<'a>>,
     recv_datagram_bytes: usize,
 
     // Buffered 0-RTT packets received by server before ClientHello / replay check completed.
-    buffered_0rtt: Vec<Vec<u8, SharedAlloc<'a>>, SharedAlloc<'a>>,
+    buffered_0rtt: Buffer<'a, Buffer<'a, u8>>,
 
     // Outbound events.
     events: VecDeque<Event<'a>, SharedAlloc<'a>>,
@@ -1214,7 +1220,7 @@ impl<'a> Connection<'a> {
             send_datagrams: VecDeque::new_in(alloc),
             recv_datagrams: VecDeque::new_in(alloc),
             recv_datagram_bytes: 0,
-            buffered_0rtt: Vec::new_in(alloc),
+            buffered_0rtt: Buffer::new(alloc),
             events,
             endpoint_events,
         })
@@ -1330,14 +1336,18 @@ impl<'a> Connection<'a> {
         }
         let drain_dur = self.pto_duration(true).saturating_mul(3);
         // Never expose allocator layouts or type names to the peer.
-        let (code, reason, local) = match failure.into() {
-            TransportFailure::Code(code) => (code, reason, None),
+        let failure = failure.into();
+        let code = failure.code();
+        let (reason, local): (&[u8], Option<&dyn core::fmt::Display>) = match &failure {
+            TransportFailure::Code(_) => (reason, None),
+            TransportFailure::FrameLength(error) => (b"frame length or offset out of range", Some(error)),
+            TransportFailure::Integer(error) => (b"transport integer out of range", Some(error)),
             TransportFailure::Allocation(error) => {
                 let public: &[u8] = match error {
                     blaze_own::AllocFailure::CapacityOverflow { .. } => b"capacity overflow",
                     blaze_own::AllocFailure::Refused { .. } => b"allocation refused",
                 };
-                (TransportErrorCode::INTERNAL_ERROR, public, Some(error))
+                (public, Some(error))
             }
         };
         self.close_reason = CloseReason::from_bytes(reason);
@@ -1350,7 +1360,7 @@ impl<'a> Connection<'a> {
         self.emit_lost(ConnectionError::TransportError(TransportError {
             code,
             reason: match local {
-                Some(error) => CloseReason::from_display(&error),
+                Some(error) => CloseReason::from_display(error),
                 None => self.close_reason.clone(),
             },
         }));
@@ -1687,7 +1697,7 @@ impl<'a> Connection<'a> {
             return;
         }
 
-        let mut saved_token = Vec::new_in(self.alloc);
+        let mut saved_token = Buffer::new(self.alloc);
         if saved_token.try_extend_from_slice(token).is_err() {
             self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"Retry token allocation failed");
             return;
@@ -1783,7 +1793,7 @@ impl<'a> Connection<'a> {
             let Some(packet) = slice.get(..pkt_end).filter(|p| !p.is_empty()) else { break };
             let Some(rest) = slice.get(pkt_end..) else { break };
             slice = rest;
-            let mut pkt_buf = Vec::new_in(self.alloc);
+            let mut pkt_buf = Buffer::new(self.alloc);
             if pkt_buf.try_extend_from_slice(packet).is_err() {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet allocation failed");
                 break;
@@ -1981,7 +1991,7 @@ impl<'a> Connection<'a> {
                             if let Some((old, expiry)) = self.previous_remote_keys.as_ref() {
                                 if now < *expiry {
                                     if pkt_buf.len() != packet.len() { break }
-                                    pkt_buf.as_mut_slice().copy_from_slice(packet);
+                                    pkt_buf.copy_from_slice(packet);
                                     match unprotect_and_open(&mut pkt_buf, pn_offset, false, largest, old) {
                                         Ok(o) => {
                                             if o.key_phase == self.one_rtt_key_phase
@@ -2007,7 +2017,7 @@ impl<'a> Connection<'a> {
                             } else {
                                 let Some(next) = self.next_one_rtt_keys.as_ref() else { continue };
                                 if pkt_buf.len() != packet.len() { break }
-                                pkt_buf.as_mut_slice().copy_from_slice(packet);
+                                pkt_buf.copy_from_slice(packet);
                                 let o = match unprotect_and_open(
                                     &mut pkt_buf, pn_offset, false, largest, &next.remote,
                                 ) {
@@ -2086,12 +2096,14 @@ impl<'a> Connection<'a> {
         if self.side != Side::Server || self.buffered_0rtt.is_empty() {
             return;
         }
-        let buffered = core::mem::replace(&mut self.buffered_0rtt, Vec::new_in(self.alloc));
+        let mut buffered = core::mem::replace(&mut self.buffered_0rtt, Buffer::new(self.alloc));
         if self.zero_rtt_keys.is_some() && !self.pending_replay_check {
-            for mut pkt in buffered {
+            for slot in buffered.iter_mut() {
                 if !matches!(self.close_state, CloseState::Open) {
                     break;
                 }
+                // Release each packet before replaying the next one.
+                let mut pkt = core::mem::replace(slot, Buffer::new(self.alloc));
                 if let Ok(PacketHeader::Long { pn_offset, .. }) =
                     inspect_packet(&pkt, self.local_cid.len())
                 {
@@ -2181,7 +2193,7 @@ impl<'a> Connection<'a> {
         let mut consumed_nonce = None;
 
         while !remaining.is_empty() {
-            let (frame, used) = match decode_frame_inner(remaining, self.alloc) {
+            let (frame, used) = match decode_frame_detailed(remaining, self.alloc) {
                 Ok(v) => v,
                 Err(code) => {
                     self.close_transport(now, code, b"malformed QUIC frame");
@@ -2416,7 +2428,7 @@ impl<'a> Connection<'a> {
             QuicEncryptionLevel::OneRtt => 2,
             QuicEncryptionLevel::ZeroRtt => return None,
         };
-        let mut bytes = Vec::new_in(self.alloc);
+        let mut bytes = Buffer::new(self.alloc);
         let Some(recv) = self.crypto_recv.get_mut(level_idx) else {
             self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"missing CRYPTO level");
             return None;
@@ -2685,7 +2697,8 @@ impl<'a> Connection<'a> {
             return Err(TransportErrorCode::PROTOCOL_VIOLATION.into());
         }
         let mut newly_acked_largest: Option<Duration> = None;
-        let mut newly_acked_pns = Vec::new_in(self.alloc);
+        let grant = self.alloc.local();
+        let mut newly_acked_pns = LinearGuard::new(cap::Vec::<u64>::new(), move |values| values.drop_with(grant));
 
         // The decoder guarantees disjoint ranges. Seek each range once,
         // visiting only tracked packets, even across huge numeric gaps.
@@ -2696,7 +2709,7 @@ impl<'a> Connection<'a> {
             }
             upper_bound = start;
             for (&pn, _) in space.sent.range(start..=end) {
-                newly_acked_pns.try_push(pn)?;
+                with alloc = grant { newly_acked_pns.try_push(pn)? };
             }
         }
         let prev_largest = space.largest_acked;
@@ -2716,8 +2729,8 @@ impl<'a> Connection<'a> {
 
         let mut acked_eliciting = false;
         let mut acked_for_cc = 0usize;
-        let mut fin_acked_streams = Vec::new_in(self.alloc);
-        for pn in newly_acked_pns {
+        let mut fin_acked_streams = LinearGuard::new(cap::Vec::<StreamId>::new(), move |values| values.drop_with(grant));
+        for &pn in newly_acked_pns.iter() {
             let pkt = self.spaces.get_mut(space_idx)
                 .and_then(|space| space.sent.remove(&pn))
                 .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
@@ -2736,12 +2749,12 @@ impl<'a> Connection<'a> {
             if pn == ack.largest {
                 newly_acked_largest = Some(pkt.time_sent);
             }
-            for (sid, off, len, fin) in pkt.stream_chunks {
+            for &(sid, off, len, fin) in pkt.stream_chunks.iter() {
                 if let Some(st) = self.send_streams.get_mut(&sid) {
                     let (emit_fin, became_writable) = st.on_acked(off, len, fin)?;
                     if emit_fin {
                         self.queue_event(Event::Stream(StreamEvent::Finished { id: sid }));
-                        fin_acked_streams.try_push(sid)?;
+                        with alloc = grant { fin_acked_streams.try_push(sid)? };
                     }
                     if became_writable {
                         self.queue_event(Event::Stream(StreamEvent::Writable { id: sid }));
@@ -2749,7 +2762,7 @@ impl<'a> Connection<'a> {
                 }
             }
         }
-        for sid in fin_acked_streams {
+        for &sid in fin_acked_streams.iter() {
             self.maybe_replenish_peer_streams(sid);
         }
 
@@ -2820,7 +2833,8 @@ impl<'a> Connection<'a> {
         };
         let loss_delay = max_rtt.saturating_add(margin).max(GRANULARITY);
 
-        let mut lost_pns = Vec::new_in(self.alloc);
+        let grant = self.alloc.local();
+        let mut lost_pns = LinearGuard::new(cap::Vec::<u64>::new(), move |values| values.drop_with(grant));
         let mut next_loss_time: Option<Duration> = None;
 
         let collected = space.sent.range(..largest_acked).try_for_each(|(&pn, pkt)| {
@@ -2829,7 +2843,7 @@ impl<'a> Connection<'a> {
             if now.saturating_sub(pkt.time_sent) >= loss_delay
                 || largest_acked.saturating_sub(pn) >= PACKET_THRESHOLD
             {
-                return lost_pns.try_push(pn);
+                return with alloc = grant { lost_pns.try_push(pn) };
             }
             if let Some(due) = pkt.time_sent.checked_add(loss_delay) {
                 next_loss_time = Some(next_loss_time.map_or(due, |prev| prev.min(due)));
@@ -2846,7 +2860,7 @@ impl<'a> Connection<'a> {
             return;
         }
         let mut largest_lost_sent_time: Option<Duration> = None;
-        for pn in lost_pns {
+        for &pn in lost_pns.iter() {
             let Some(pkt) = self.spaces.get_mut(space_idx).and_then(|sp| sp.sent.remove(&pn)) else {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"lost packet missing");
                 return;
@@ -2874,8 +2888,8 @@ impl<'a> Connection<'a> {
         let Some(pkt) = self.spaces.get(space_idx)
             .and_then(|space| space.sent.values().find(|p| p.ack_eliciting)) else { return };
         let crypto_range = pkt.crypto_range;
-        let mut stream_chunks = Vec::new_in(self.alloc);
-        let mut controls = Vec::new_in(self.alloc);
+        let mut stream_chunks = Buffer::new(self.alloc);
+        let mut controls = Buffer::new(self.alloc);
         if stream_chunks.try_extend_from_slice(&pkt.stream_chunks).is_err()
             || controls.try_extend_from_slice(&pkt.controls).is_err()
         {
@@ -2892,8 +2906,8 @@ impl<'a> Connection<'a> {
     fn requeue_frames(
         &mut self,
         crypto_range: Option<(QuicEncryptionLevel, usize, usize)>,
-        stream_chunks: Vec<(StreamId, u64, usize, bool), SharedAlloc<'a>>,
-        controls: Vec<RetransmitControl, SharedAlloc<'a>>,
+        stream_chunks: Buffer<'a, (StreamId, u64, usize, bool)>,
+        controls: Buffer<'a, RetransmitControl>,
     ) {
         if let Some((lvl, off, len)) = crypto_range {
             let [initial, handshake, app] = &mut self.crypto_send;
@@ -2911,7 +2925,7 @@ impl<'a> Connection<'a> {
                 return;
             }
         }
-        for (sid, off, len, fin) in stream_chunks {
+        for &(sid, off, len, fin) in stream_chunks.iter() {
             if let Some(st) = self.send_streams.get_mut(&sid) {
                 if let Err(code) = st.queue_lost(off, len, fin) {
                     self.close_transport(self.last_activity, code, b"STREAM retransmission failed");
@@ -2927,7 +2941,7 @@ impl<'a> Connection<'a> {
                 }
             }
         }
-        for ctrl in controls {
+        for &ctrl in controls.iter() {
             self.queue_control(ctrl);
         }
     }
@@ -3235,7 +3249,7 @@ impl<'a> Connection<'a> {
         // Send one datagram per available level, preserving the Initial padding
         // and anti-amplification checks on every poll.
         if let CloseState::Closing { code, next, .. } = &mut self.close_state {
-            let mut payload = Vec::new_in(self.alloc);
+            let mut payload = Buffer::new(self.alloc);
             if payload.try_reserve(MAX_CLOSE_REASON_LEN.saturating_add(12)).is_err() {
                 return None;
             }
@@ -3409,7 +3423,7 @@ impl<'a> Connection<'a> {
         if !can_send && ty == LongPacketType::Initial && self.side == Side::Client {
             return None;
         }
-        let mut payload = Vec::new_in(self.alloc);
+        let mut payload = Buffer::new(self.alloc);
         if payload.try_reserve(frame_limit).is_err() {
             return None;
         }
@@ -3420,7 +3434,7 @@ impl<'a> Connection<'a> {
             let ranges = state.recv_ranges.as_slice();
             // Worst case 19 bytes for the first range, 16 per extra range.
             let count = frame_limit.checked_sub(20)?.checked_div(16)?.checked_add(1)?;
-            put_ack(&mut payload, ranges.get(ranges.len().saturating_sub(count)..)?, 0);
+            payload.put_ack(ranges.get(ranges.len().saturating_sub(count)..)?, 0);
             if payload.is_empty() {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"ACK encoding");
                 return None;
@@ -3443,7 +3457,7 @@ impl<'a> Connection<'a> {
                 return None;
             };
             let before = payload.len();
-            put_crypto(&mut payload, offset, bytes);
+            payload.put_crypto(offset, bytes);
             if payload.len() == before {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto frame");
                 return None;
@@ -3495,8 +3509,8 @@ impl<'a> Connection<'a> {
                 size,
                 is_zero_rtt: false,
                 crypto_range,
-                stream_chunks: Vec::new_in(self.alloc),
-                controls: Vec::new_in(self.alloc),
+                stream_chunks: Buffer::new(self.alloc),
+                controls: Buffer::new(self.alloc),
             };
             if self.spaces.get_mut(space_idx).map_or(true, |s| s.sent.try_insert(pn, packet).is_err()) {
                 out.truncate(start);
@@ -3545,11 +3559,11 @@ impl<'a> Connection<'a> {
         let can_send_data = probe
             || (state.sent.len() < MAX_SENT_PACKETS.saturating_sub(1)
                 && self.cwnd.saturating_sub(self.bytes_in_flight) >= 1200);
-        let mut payload = Vec::new_in(self.alloc);
+        let mut payload = Buffer::new(self.alloc);
         let mut ack_eliciting = false;
         let mut crypto_range = None;
-        let mut stream_chunks = Vec::new_in(self.alloc);
-        let mut controls = Vec::new_in(self.alloc);
+        let mut stream_chunks = Buffer::new(self.alloc);
+        let mut controls = Buffer::new(self.alloc);
 
         // 1. ACK (1-RTT only; never in 0-RTT per RFC 9000 §12.5).
         let send_ack = !is_zero_rtt && state.ack_needed && !state.recv_ranges.is_empty();
@@ -3567,7 +3581,7 @@ impl<'a> Connection<'a> {
             // Default ack_delay_exponent = 3.
             let delay = delay_us.checked_shr(3)?.min(u128::from(crate::VARINT_MAX));
             let Ok(delay_enc) = u64::try_from(delay) else { return None };
-            put_ack(&mut payload, &state.recv_ranges, delay_enc);
+            payload.put_ack(&state.recv_ranges, delay_enc);
             if payload.is_empty() {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"ACK encoding");
                 return None;
@@ -3599,7 +3613,7 @@ impl<'a> Connection<'a> {
                     return None;
                 };
                 let before = payload.len();
-                put_crypto(&mut payload, offset, bytes);
+                payload.put_crypto(offset, bytes);
                 if payload.len() == before {
                     self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto frame");
                     return None;
@@ -3620,19 +3634,19 @@ impl<'a> Connection<'a> {
                         payload.push(done);
                     }
                     RetransmitControl::ResetStream { id, code, final_size } => {
-                        put_reset_stream(&mut payload, id, code, final_size);
+                        payload.put_reset_stream(id, code, final_size);
                     }
                     RetransmitControl::StopSending { id, code } => {
-                        put_stop_sending(&mut payload, id, code);
+                        payload.put_stop_sending(id, code);
                     }
                     RetransmitControl::MaxData(limit) => {
-                        put_max_data(&mut payload, limit);
+                        payload.put_max_data(limit);
                     }
                     RetransmitControl::MaxStreamData { id, limit } => {
-                        put_max_stream_data(&mut payload, id, limit);
+                        payload.put_max_stream_data(id, limit);
                     }
                     RetransmitControl::MaxStreams { dir, limit } => {
-                        put_max_streams(&mut payload, dir, limit);
+                        payload.put_max_streams(dir, limit);
                     }
                 }
                 if payload.len() == before || controls.try_push(ctrl).is_err() {
@@ -3655,7 +3669,7 @@ impl<'a> Connection<'a> {
                 }
                 let Some(dgram) = self.send_datagrams.pop_front() else { break };
                 let before = payload.len();
-                put_datagram(&mut payload, &dgram);
+                payload.put_datagram(&dgram);
                 if payload.len() == before {
                     self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"datagram frame");
                     return None;
@@ -3669,7 +3683,8 @@ impl<'a> Connection<'a> {
             let mut conn_credit = self.peer_max_data.saturating_sub(self.total_sent_data);
             // Keep connection-blocked streams pending. Stream-blocked ones
             // are reactivated by MAX_STREAM_DATA, and completed ones leave the set.
-            let mut inactive = Vec::new_in(self.alloc);
+            let grant = self.alloc.local();
+            let mut inactive = LinearGuard::new(cap::Vec::<StreamId>::new(), move |values| values.drop_with(grant));
             let mut stream_error: Option<&[u8]> = None;
             for &id in self.pending_streams.iter() {
                 let budget = MAX_FRAME_PAYLOAD.saturating_sub(payload.len()).saturating_sub(24);
@@ -3686,7 +3701,7 @@ impl<'a> Connection<'a> {
                             break;
                         };
                         let before = payload.len();
-                        put_stream(&mut payload, id, off, fin, bytes);
+                        payload.put_stream(id, off, fin, bytes);
                         if payload.len() == before || stream_chunks.try_push((id, off, len, fin)).is_err() {
                             stream_error = Some(b"stream frame");
                             break;
@@ -3699,7 +3714,8 @@ impl<'a> Connection<'a> {
                         continue;
                     }
                 }
-                if inactive.try_push(id).is_err() {
+                let staged = with alloc = grant { inactive.try_push(id) };
+                if staged.is_err() {
                     stream_error = Some(b"inactive stream list");
                     break;
                 }
@@ -3708,7 +3724,7 @@ impl<'a> Connection<'a> {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, reason);
                 return None;
             }
-            for id in inactive {
+            for &id in inactive.iter() {
                 self.pending_streams.remove(&id);
             }
         }
@@ -4056,16 +4072,20 @@ impl<'a> Datagrams<'_, 'a> {
             return Err(SendDatagramError::UnsupportedByPeer);
         };
         // RFC 9221 §3: max_datagram_frame_size applies to the encoded DATAGRAM frame (type + len + payload).
-        let too_large = |_: core::num::TryFromIntError| SendDatagramError::TooLarge;
-        let len = u64::try_from(data.len()).map_err(too_large)?;
-        let len_vi = VarInt::from_u64(len).map_err(|crate::VarIntBoundsExceeded| SendDatagramError::TooLarge)?.encoded_len();
+        if data.len() > MAX_FRAME_PAYLOAD {
+            return Err(SendDatagramError::TooLarge);
+        }
+        let Ok(len) = u32::try_from(data.len()) else {
+            return Err(SendDatagramError::TooLarge);
+        };
+        let len_vi = VarInt::from_u32(len).encoded_len();
         let encoded_len = 1usize.saturating_add(len_vi).saturating_add(data.len());
         if encoded_len > MAX_FRAME_PAYLOAD
-            || u64::try_from(encoded_len).map_err(too_large)? > peer_max
+            || !u64::try_from(encoded_len).is_ok_and(|len| len <= peer_max)
         {
             return Err(SendDatagramError::TooLarge);
         }
-        let mut payload = Vec::new_in(self.conn.alloc);
+        let mut payload = Buffer::new(self.conn.alloc);
         payload.try_extend_from_slice(data).map_err(SendDatagramError::Allocation)?;
         if self.conn.send_datagrams.len() >= MAX_SEND_DATAGRAMS {
             self.conn.send_datagrams.pop_front();

@@ -88,7 +88,7 @@ use blaze_core::{
 use blaze_own::{Arc, BTreeMap, BTreeSet, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in, format_into};
 
 use crate::{
-    Client, Completion, ConnId, Error, Event, Io, Kind, NetDone, Request, RequestId,
+    Client, Completion, ConnId, Error, Event, Io, Kind, NetDone, Request, RequestId, Scratch,
     client::Retries,
     mailbox::{self, Unanswered},
 };
@@ -1348,7 +1348,7 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
     let mut askers: BTreeMap<RequestId, Asker, SharedAlloc<'static>> = BTreeMap::new_in(alloc);
     let mut sleeps: BTreeMap<u64, Sender<()>, SharedAlloc<'static>> = BTreeMap::new_in(alloc);
     let mut next_sleep = 0u64;
-    let mut messages = Vec::new_in(alloc);
+    let mut messages = Scratch::new(alloc);
     // `std` vectors: `Driver::submit` and `Driver::poll` take them.
     let mut effects = std::vec::Vec::new();
     let mut done = std::vec::Vec::new();
@@ -1356,11 +1356,11 @@ fn serve_with_peer(driver: &mut impl Driver, mut core: Loop<'static>, mut peer: 
         ps.first_recv(&mut effects);
     }
     loop {
-        shared.inbox.take(&mut messages);
+        shared.inbox.take_batch(&mut messages);
         if shared.inbox.overloaded() {
             core.fail("HTTP driver inbox overloaded");
         }
-        for message in messages.drain(..) {
+        while let Some(message) = messages.pop() {
             match message {
                 Message::Ask { id, mut request, within, asker } => {
                     if matches!(&asker, Asker::Collect { .. }) {

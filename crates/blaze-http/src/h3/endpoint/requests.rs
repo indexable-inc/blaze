@@ -15,6 +15,7 @@ use blaze_h1::valid_authority;
 use blaze_own::{BTreeMap, SharedAlloc, String, Vec, format_in};
 use blaze_quic::{ConnectionError, Dir, Side, StreamId, TransportErrorCode};
 
+use crate::Scratch;
 use super::{
     super::{
         Error, Step, Ticket,
@@ -96,7 +97,7 @@ impl Regular {
 const REQUEST_FIELDS: &[&str] = &[":method", ":scheme", ":authority", ":path", ":protocol"];
 
 /// Enforce pseudo-field uniqueness and ordering before using first-value lookups.
-fn valid_section(fields: &qpack::Section<'_, SharedAlloc<'_>>, pseudo: &[&str]) -> Option<Regular> {
+fn valid_section(fields: &qpack::Section<'_, '_>, pseudo: &[&str]) -> Option<Regular> {
     let mut regular = false;
     let mut seen = 0u8;
     let mut headers = Regular::default();
@@ -123,12 +124,12 @@ fn valid_section(fields: &qpack::Section<'_, SharedAlloc<'_>>, pseudo: &[&str]) 
     Some(headers)
 }
 
-pub(super) fn valid_request(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> Option<Regular> {
+pub(super) fn valid_request(fields: &qpack::Section<'_, '_>) -> Option<Regular> {
     let headers = valid_section(fields, REQUEST_FIELDS)?;
     valid_request_target(fields).then_some(headers)
 }
 
-fn valid_request_target(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> bool {
+fn valid_request_target(fields: &qpack::Section<'_, '_>) -> bool {
     let Some(method) = fields.get(":method") else { return false };
     let host = fields.get("host");
     let Some(authority) = fields.get(":authority").or(host) else { return false };
@@ -158,11 +159,11 @@ fn valid_request_target(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> bool {
         && ((method == "OPTIONS" && path == "*") || valid_target(authority, path))
 }
 
-fn valid_trailers(fields: &qpack::Section<'_, SharedAlloc<'_>>, head_etag: bool) -> bool {
+fn valid_trailers(fields: &qpack::Section<'_, '_>, head_etag: bool) -> bool {
     valid_section(fields, &[]).is_some() && !(head_etag && fields.get("etag").is_some())
 }
 
-pub(super) fn valid_response(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> Option<(u16, Option<u64>)> {
+pub(super) fn valid_response(fields: &qpack::Section<'_, '_>) -> Option<(u16, Option<u64>)> {
     let length = valid_section(fields, &[":status"])?.length;
     let text = fields.get(":status")?;
     if text.len() != 3 || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -645,10 +646,10 @@ impl<'a> Endpoint<'a> {
             }
             conn.reqs.served.remove(&request.n);
             let status = format_in!(alloc, "{status}");
-            let mut fields = Vec::with_capacity_in(headers.len().saturating_add(1), alloc);
+            let mut fields = Scratch::with_capacity_in(headers.len().saturating_add(1), alloc);
             fields.push((":status", status.as_str()));
             fields.extend_from_slice(headers);
-            let mut head = Vec::new_in(alloc);
+            let mut head = Scratch::new(alloc);
             qpack::encode(fields.as_slice(), &mut head);
             frame::put(&mut stream.out, frame::HEADERS, &head);
             for chunk in body.chunks(DATA_FRAME) {
@@ -683,7 +684,7 @@ impl<'a> Endpoint<'a> {
                     conn.error(Step::Request, format_args!("the control stream is not open yet"))
                 );
             };
-            let mut payload = Vec::new_in(conn.alloc);
+            let mut payload = Scratch::new(conn.alloc);
             conn.reqs.goaway_sent = Some(last);
             varint::put(&mut payload, last);
             conn.send_frame(control, frame::GOAWAY, &payload, cx);
@@ -720,7 +721,7 @@ impl<'a> Conn<'a> {
         let early = !self.connected;
         let request = &get.request;
         let range = request.range.map(|it| it.header());
-        let mut fields = Vec::with_capacity_in(6, alloc);
+        let mut fields = Scratch::with_capacity_in(6, alloc);
         fields.push((":method", request.method.as_str()));
         fields.push((":scheme", "https"));
         fields.push((":authority", request.authority.as_str()));
@@ -729,8 +730,9 @@ impl<'a> Conn<'a> {
             fields.push(("range", range.as_str()));
         }
         fields.push(("user-agent", USER_AGENT));
-        let mut head = Vec::new_in(alloc);
+        let mut head = Scratch::new(alloc);
         qpack::encode(fields.as_slice(), &mut head);
+        drop(fields);
         let mut stream = Stream::new(Kind::Get(n), alloc);
         frame::put(&mut stream.out, frame::HEADERS, &head);
         stream.fin = true;
@@ -746,7 +748,7 @@ impl<'a> Conn<'a> {
     /// Sends the requests that wait, in the order asked, as far as the peer allows streams
     /// and the handshake allows them (only those that may go early go before it).
     pub(super) fn send_waiting(&mut self, cx: &mut Cx<'_, 'a>) {
-        let waiting = Vec::from_iter_in(
+        let waiting = Scratch::from_iter_in(
             self.reqs
                 .gets
                 .iter()
@@ -757,7 +759,7 @@ impl<'a> Conn<'a> {
                 .map(|(n, _)| *n),
             self.alloc,
         );
-        for n in waiting {
+        for n in waiting.iter().copied() {
             self.send_get(n, cx);
             if self.reqs.gets.get(&n).is_some_and(|it| it.stream.is_none()) {
                 // No stream allowed: the rest wait for StreamsAvailable.
@@ -810,8 +812,8 @@ impl<'a> Conn<'a> {
         if self.reqs.plant == Plant::NoOutcomeOnClose {
             return;
         }
-        let numbers = Vec::from_iter_in(self.reqs.gets.keys().copied(), self.alloc);
-        for n in numbers {
+        let numbers = Scratch::from_iter_in(self.reqs.gets.keys().copied(), self.alloc);
+        for n in numbers.iter().copied() {
             let Some(get) = self.reqs.gets.get(&n) else { continue };
             let end = match (get.stream, self.reqs.goaway) {
                 (None, Some(_) | None) => RequestEnd::NotStarted { why: NotStarted::Unsent(error.clone()) },
@@ -827,11 +829,11 @@ impl<'a> Conn<'a> {
 
     /// Ends each request whose deadline is past.
     pub(super) fn request_deadlines(&mut self, cx: &mut Cx<'_, 'a>) {
-        let due = Vec::from_iter_in(
+        let due = Scratch::from_iter_in(
             self.reqs.gets.iter().filter(|(_, it)| it.request.deadline <= cx.now).map(|(n, _)| *n),
             self.alloc,
         );
-        for n in due {
+        for n in due.iter().copied() {
             self.end_get(n, RequestEnd::TimedOut, cx);
         }
     }
@@ -860,7 +862,7 @@ impl<'a> Conn<'a> {
             // A client's GOAWAY names push IDs, and no push is ever allowed here.
             return;
         }
-        let excluded = Vec::from_iter_in(
+        let excluded = Scratch::from_iter_in(
             self.reqs
                 .gets
                 .iter()
@@ -868,7 +870,7 @@ impl<'a> Conn<'a> {
                 .map(|(n, _)| *n),
             self.alloc,
         );
-        for n in excluded {
+        for n in excluded.iter().copied() {
             self.end_get(n, RequestEnd::NotStarted { why: NotStarted::GoAway { last } }, cx);
         }
     }
@@ -1144,7 +1146,7 @@ impl<'a> Conn<'a> {
     pub(super) fn serve_came(
         &mut self,
         id: StreamId,
-        fields: &qpack::Section<'_, SharedAlloc<'a>>,
+        fields: &qpack::Section<'_, 'a>,
         remaining: Option<u64>,
         cx: &mut Cx<'_, 'a>,
     ) -> bool {
@@ -1198,7 +1200,7 @@ impl<'a> Conn<'a> {
             && self.streams.get(&id).is_some_and(|stream| stream.recv_open)
             && fields.iter().any(|(name, value)| name == "expect" && value.eq_ignore_ascii_case("100-continue"))
         {
-            let mut interim = Vec::new_in(alloc);
+            let mut interim = Scratch::new(alloc);
             qpack::encode(&[(":status", "100")], &mut interim);
             self.send_frame(id, frame::HEADERS, &interim, cx);
         }

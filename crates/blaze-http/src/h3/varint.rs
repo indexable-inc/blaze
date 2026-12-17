@@ -4,8 +4,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::alloc::Allocator;
-
+#[cfg(test)]
 use blaze_own::Vec;
 
 /// The largest value a variable-length integer holds.
@@ -23,7 +22,7 @@ pub(crate) fn len(value: u64) -> usize {
 
 /// Appends `value`, which is at most [`MAX`]: every value the core writes is a `u32`, a stream
 /// ID or a length, all below it.
-pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
+pub(crate) fn put(out: &mut impl super::Bytes, value: u64) {
     // Stream IDs have passed QUIC's VarInt check, and lengths are bounded by
     // the frame and datagram limits. Select whole bytes without narrowing.
     let [a, b, c, d, e, f, g, h] = value.to_be_bytes();

@@ -25,6 +25,8 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
+use types::Buffer;
+
 pub use config::{ClientConfig, DEFAULT_MAX_UDP_PAYLOAD, EndpointConfig, ServerConfig, TransportConfig};
 pub use conn::{Chunk, Chunks, Connection, Datagrams, RecvStream, SendStream, Streams};
 pub use endpoint::Endpoint;

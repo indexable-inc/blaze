@@ -8,7 +8,7 @@
 
 use core::time::Duration;
 
-use blaze_own::{SharedAlloc, String, Vec, VecDeque};
+use blaze_own::{SharedAlloc, String, VecDeque};
 
 use crate::client::ConnId;
 
@@ -68,13 +68,12 @@ impl<'a> Pool<'a> {
         self.idle.retain(|it| it.conn != conn);
     }
 
-    /// The connections idle for `keep` or longer at `now`, taken out, idle longest first.
-    pub(crate) fn expire(&mut self, now: Duration, gone: &mut Vec<ConnId, SharedAlloc<'a>>) {
-        while self.next_expiry().is_some_and(|due| due <= now) {
-            if let Some(it) = self.idle.pop_front() {
-                gone.push(it.conn);
-            }
+    /// Take the oldest idle connection if it has expired.
+    pub(crate) fn pop_expired(&mut self, now: Duration) -> Option<ConnId> {
+        if self.next_expiry()? > now {
+            return None;
         }
+        self.idle.pop_front().map(|it| it.conn)
     }
 
     /// When the connection idle longest expires.

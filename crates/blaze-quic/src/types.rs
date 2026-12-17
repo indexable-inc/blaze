@@ -4,13 +4,95 @@
 
 use core::fmt;
 use core::net::SocketAddr;
-use core::ops::Deref;
+use core::num::TryFromIntError;
+use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 
-use blaze_own::{AllocFailure, Box, Refused, SharedAlloc, Vec};
+use blaze_own::{AllocFailure, Box, DropWith, Refused, SharedAlloc, Vec, cap, replace_linear};
 use blaze_tls::QuicTicketData;
 
 use crate::varint::VarInt;
+
+/// Keep the shared grant with each independently owned QUIC buffer. Borrow its
+/// local capability only for growth and teardown so packets can cross threads.
+pub(crate) struct Buffer<'a, T> {
+    values: cap::Vec<T>,
+    alloc: SharedAlloc<'a>,
+}
+
+impl<'a, T> Buffer<'a, T> {
+    pub(crate) fn new(alloc: SharedAlloc<'a>) -> Self {
+        Self { values: cap::Vec::new(), alloc }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+    }
+
+    pub(crate) fn remove_shift(&mut self, index: usize) -> T {
+        self.values.remove_shift(index)
+    }
+
+    pub(crate) fn try_insert_shift(&mut self, index: usize, value: T) -> Result<(), Refused<T>> {
+        with alloc = self.alloc.local() { self.values.try_insert_shift(index, value) }
+    }
+
+    pub(crate) fn try_push(&mut self, value: T) -> Result<(), Refused<T>> {
+        with alloc = self.alloc.local() { self.values.try_push(value) }
+    }
+
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        with alloc = self.alloc.local() { self.values.try_reserve(additional) }
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        with alloc = self.alloc.local() { self.values.push(value) }
+    }
+}
+
+impl<T: Clone> Buffer<'_, T> {
+    pub(crate) fn try_extend_from_slice(&mut self, data: &[T]) -> Result<(), AllocFailure> {
+        with alloc = self.alloc.local() { self.values.try_extend_from_slice(data) }
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, data: &[T]) {
+        with alloc = self.alloc.local() { self.values.extend_from_slice(data) }
+    }
+}
+
+impl<T> Drop for Buffer<'_, T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc.local());
+    }
+}
+
+impl<T> Deref for Buffer<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> DerefMut for Buffer<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.values.as_mut_slice()
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Buffer<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
 
 /// Maximum Connection ID length permitted by RFC 9000 §17.2 (20 bytes).
 pub const MAX_CID_LEN: usize = 20;
@@ -210,11 +292,27 @@ pub struct ConnectionHandle(pub usize);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TransportErrorCode(pub u64);
 
-/// Keep local resource failures distinct from peer errors until connection close.
+/// Detailed QUIC transport failure before conversion to a wire error code.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TransportFailure {
+pub enum TransportFailure {
     Code(TransportErrorCode),
     Allocation(AllocFailure),
+    /// A frame length or offset exceeds the representable range.
+    FrameLength(TryFromIntError),
+    /// A local integer conversion failed during transport processing.
+    Integer(TryFromIntError),
+}
+
+impl TransportFailure {
+    /// RFC 9000 error code reported to the peer for this failure.
+    #[must_use]
+    pub fn code(&self) -> TransportErrorCode {
+        match self {
+            Self::Code(code) => *code,
+            Self::FrameLength(_) => TransportErrorCode::FRAME_ENCODING_ERROR,
+            Self::Allocation(_) | Self::Integer(_) => TransportErrorCode::INTERNAL_ERROR,
+        }
+    }
 }
 
 impl From<TransportErrorCode> for TransportFailure {
@@ -229,15 +327,11 @@ impl<T> From<Refused<T>> for TransportFailure {
     fn from(error: Refused<T>) -> Self { Self::Allocation(error.why) }
 }
 
-impl From<core::num::TryFromIntError> for TransportFailure {
-    fn from(_: core::num::TryFromIntError) -> Self { Self::Code(TransportErrorCode::INTERNAL_ERROR) }
+impl From<TryFromIntError> for TransportFailure {
+    fn from(error: TryFromIntError) -> Self { Self::Integer(error) }
 }
 
 impl TransportErrorCode {
-    pub(crate) fn frame_length(_: core::num::TryFromIntError) -> Self {
-        Self::FRAME_ENCODING_ERROR
-    }
-
     pub const NO_ERROR: Self = Self(0x00);
     pub const INTERNAL_ERROR: Self = Self(0x01);
     pub const CONNECTION_REFUSED: Self = Self(0x02);
@@ -544,7 +638,7 @@ pub struct Incoming<'a> {
     pub(crate) remote: SocketAddr,
     pub(crate) dcid: ConnectionId,
     pub(crate) scid: ConnectionId,
-    pub(crate) bytes: Vec<u8, SharedAlloc<'a>>,
+    pub(crate) bytes: Buffer<'a, u8>,
 }
 
 /// Result of [`crate::Endpoint::handle`].

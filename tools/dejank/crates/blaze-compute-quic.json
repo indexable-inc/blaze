@@ -1,7 +1,7 @@
 {
   "crate": "blaze-compute-quic",
   "status": "clean",
-  "lane": "H339",
+  "lane": "H365",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -67,7 +67,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] compute RPC framing and LPT work scheduler; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] compute RPC framing and LPT work scheduler; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 confirmed all vector storage uses cap::Vec."
   },
   "conclusions": [
     "Wire framing enforces checked aggregate lengths, exact trailing-byte consumption, and constant-time tag validation (#3913).",
@@ -77,6 +77,7 @@
     "H276 static audit. Reviewed BLAKE3 digests, content IDs, allocator ownership, scheduler actions and simulation calls. The verifier and signed response retain their equality implementations. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. All six production rules pass review. All five capacity requests are bounded to 4,096 entries. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No source changes, compilation or tests.",
     "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
-    "H339 static audit. The remote driver still uses the frame helpers. Linear pushes retain their allocation-refusal cleanup. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran."
+    "H339 static audit. The remote driver still uses the frame helpers. Linear pushes retain their allocation-refusal cleanup. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran.",
+    "H365 static audit. All 14 production map_err sites preserve causes, including Refused.why. No macro_rules!, production casts or allow attributes found. No builds or tests ran."
   ]
 }

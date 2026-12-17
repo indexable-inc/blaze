@@ -79,6 +79,33 @@ mod qpack;
 pub mod request;
 mod varint;
 
+/// Codecs write into endpoint scratch or a caller's test vector.
+pub(crate) trait Bytes {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+}
+
+impl Bytes for crate::Scratch<'_, u8> {
+    fn push(&mut self, byte: u8) {
+        crate::Scratch::push(self, byte);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        crate::Scratch::extend_from_slice(self, bytes);
+    }
+}
+
+#[cfg(test)]
+impl<A: core::alloc::Allocator> Bytes for blaze_own::Vec<u8, A> {
+    fn push(&mut self, byte: u8) {
+        blaze_own::Vec::push(self, byte);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        blaze_own::Vec::extend_from_slice(self, bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

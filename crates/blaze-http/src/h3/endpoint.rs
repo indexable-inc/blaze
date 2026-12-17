@@ -26,6 +26,7 @@ use blaze_quic::{
     Side, StreamEvent, StreamId, TransportErrorCode, VarInt, WriteError,
 };
 
+use crate::Scratch;
 use super::{
     ClientConfig, Error, ServerConfig, Step, Ticket, config,
     frame::{self, Settings, code},
@@ -242,6 +243,7 @@ struct Conn<'a> {
     /// The endpoint's allocator: the connection's tables, buffers and errors are in it.
     alloc: SharedAlloc<'a>,
     quic: blaze_quic::Connection<'a>,
+    pin_check: Option<config::PinCheck<'a>>,
     handle: ConnectionHandle,
     peer: SocketAddr,
     server_name: String<SharedAlloc<'a>>,
@@ -273,7 +275,7 @@ struct Conn<'a> {
 
 struct Connect<'a> {
     /// Validated, static-table-only QPACK field section awaiting peer SETTINGS.
-    head: Vec<u8, SharedAlloc<'a>>,
+    head: Scratch<'a, u8>,
 }
 
 enum State<'a> {
@@ -293,7 +295,7 @@ enum State<'a> {
 struct Session<'a> {
     state: State<'a>,
     /// The CONNECT stream's DATA bytes, read as capsules.
-    capsules: Vec<u8, SharedAlloc<'a>>,
+    capsules: Scratch<'a, u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -323,7 +325,7 @@ struct Stream<'a> {
     /// Bytes read and not yet parsed, or held for a session not yet open.
     inbuf: Vec<u8, SharedAlloc<'a>>,
     /// Bytes to send, from `out_at` on.
-    out: Vec<u8, SharedAlloc<'a>>,
+    out: Scratch<'a, u8>,
     out_at: usize,
     /// Finish once `out` is sent.
     fin: bool,
@@ -351,7 +353,7 @@ impl<'a> Stream<'a> {
         Stream {
             kind,
             inbuf: Vec::new_in(alloc),
-            out: Vec::new_in(alloc),
+            out: Scratch::new(alloc),
             out_at: 0,
             fin: false,
             finished: false,
@@ -446,8 +448,8 @@ impl<'a> Endpoint<'a> {
     /// Moves the core's time to `since` the epoch, and does what fell due.
     pub fn advance_clock(&mut self, since: Duration) {
         self.now = self.now.max(since);
-        let ids = Vec::from_iter_in(self.conns.keys().copied(), self.alloc);
-        for id in ids {
+        let ids = Scratch::from_iter_in(self.conns.keys().copied(), self.alloc);
+        for id in ids.iter().copied() {
             let Some(conn) = self.conns.get_mut(&id) else { continue };
             if conn.quic.poll_timeout().is_some_and(|due| due <= self.now) {
                 conn.quic.handle_timeout(self.now);
@@ -493,8 +495,8 @@ impl<'a> Endpoint<'a> {
     pub fn next_transmit(&mut self) -> Option<Transmit> {
         if self.transmits.is_empty() && core::mem::take(&mut self.transmits_pending) {
             // Resume polling after a full queue without losing a QUIC transmit.
-            let ids = Vec::from_iter_in(self.conns.keys().copied(), self.alloc);
-            for id in ids {
+            let ids = Scratch::from_iter_in(self.conns.keys().copied(), self.alloc);
+            for id in ids.iter().copied() {
                 self.drive(id);
                 if self.transmits.len() == MOST_TRANSMITS {
                     break;
@@ -561,7 +563,7 @@ impl<'a> Endpoint<'a> {
                 };
                 match self.quic.accept(incoming, self.now, seed, now_unix_secs, &mut buf) {
                     Ok((handle, quic)) => {
-                        let id = self.add(handle, quic, from, "", Side::Server, None);
+                        let id = self.add(handle, quic, from, "", Side::Server, None, None);
                         self.drive(id);
                     }
                     Err(refused) => {
@@ -605,10 +607,11 @@ impl<'a> Endpoint<'a> {
         let step = if connect.is_some() { Step::Connect } else { Step::Handshake };
         let (seed, now) = handshake(alloc, to, step)?;
         let ticket = client.tickets.take(name);
+        let (config, pin_check) = client.connection();
         let (handle, quic) = self.quic
-            .connect(self.now, client.quic.clone(), to, name, ticket.as_deref(), seed, now)
+            .connect(self.now, config, to, name, ticket.as_deref(), seed, now)
             .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
-        Ok(self.add(handle, quic, to, name, Side::Client, connect))
+        Ok(self.add(handle, quic, to, name, Side::Client, connect, pin_check))
     }
 
     fn add(
@@ -619,6 +622,7 @@ impl<'a> Endpoint<'a> {
         server_name: &str,
         side: Side,
         connect: Option<Connect<'a>>,
+        pin_check: Option<config::PinCheck<'a>>,
     ) -> ConnId {
         let id = ConnId(self.next_conn);
         // All admissions checked can_connect before creating the QUIC handle.
@@ -628,6 +632,7 @@ impl<'a> Endpoint<'a> {
         let conn = Conn {
             alloc,
             quic,
+            pin_check,
             handle,
             peer,
             server_name: String::from_str_in(server_name, alloc),
@@ -787,7 +792,7 @@ impl<'a> Endpoint<'a> {
         if count > qpack::MOST_FIELDS {
             return Err(fail(format_args!("too many CONNECT fields")));
         }
-        let mut fields = Vec::with_capacity_in(count, alloc);
+        let mut fields = Scratch::with_capacity_in(count, alloc);
         fields.extend_from_slice(&pseudo);
         fields.extend_from_slice(headers);
         let mut size = 0usize;
@@ -809,14 +814,14 @@ impl<'a> Endpoint<'a> {
                 return Err(fail(format_args!("Host differs from :authority")));
             }
         }
-        let mut head = Vec::new_in(alloc);
+        let mut head = Scratch::new(alloc);
         qpack::encode(fields.as_slice(), &mut head);
         let connect = Connect { head };
         let id = self.connect_quic(to, name, Some(connect))?;
         let stream = StreamId::new(Side::Client, Dir::Bi, 0);
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.sessions
-                .insert(stream, Session { state: State::Waiting, capsules: Vec::new_in(alloc) });
+                .insert(stream, Session { state: State::Waiting, capsules: Scratch::new(alloc) });
         }
         self.drive(id);
         Ok(SessionId { conn: id, stream: u64::from(stream) })
@@ -839,7 +844,7 @@ impl<'a> Endpoint<'a> {
                 ));
             };
             entry.state = State::Open;
-            let mut head = Vec::new_in(alloc);
+            let mut head = Scratch::new(alloc);
             if draft02 {
                 qpack::encode(
                     &[(":status", "200"), ("sec-webtransport-http3-draft", "draft02")],
@@ -947,7 +952,7 @@ impl<'a> Endpoint<'a> {
                 return Err(conn.error(Step::Stream, format_args!("send queue limit reached")));
             }
             if entry.out.len().saturating_add(bytes.len()) > MOST_SEND {
-                entry.out.drain(..entry.out_at);
+                entry.out.discard_prefix(entry.out_at);
                 entry.out_at = 0;
             }
             entry.out.extend_from_slice(bytes);
@@ -1060,7 +1065,7 @@ impl<'a> Endpoint<'a> {
             if size > usize::from(u16::MAX) {
                 return Err(conn.error(Step::Datagram, format_args!("prefixed datagram exceeds UDP limits")));
             }
-            let mut payload = Vec::with_capacity_in(size, alloc);
+            let mut payload = Scratch::with_capacity_in(size, alloc);
             varint::put(&mut payload, quarter);
             payload.extend_from_slice(bytes);
             let peer = conn.peer;
@@ -1087,11 +1092,11 @@ impl<'a> Endpoint<'a> {
     /// that is stopping runs until [`Endpoint::all_closed`].
     pub fn close_all(&mut self, code: u32, reason: &str) {
         let reason = frame::close_reason(reason);
-        let ids = Vec::from_iter_in(self.conns.keys().copied(), self.alloc);
-        for id in ids {
+        let ids = Scratch::from_iter_in(self.conns.keys().copied(), self.alloc);
+        for id in ids.iter().copied() {
             self.with_or(id, || (), |conn, cx| {
-                let sessions = Vec::from_iter_in(conn.sessions.keys().copied(), conn.alloc);
-                for sid in sessions {
+                let sessions = Scratch::from_iter_in(conn.sessions.keys().copied(), conn.alloc);
+                for sid in sessions.iter().copied() {
                     conn.close_session(sid, code, reason, cx);
                 }
                 if conn.linger.is_none() {
@@ -1258,8 +1263,8 @@ impl<'a> Conn<'a> {
     }
 
     fn end_sessions(&mut self, closed: &Closed<'a>, cx: &mut Cx<'_, 'a>) {
-        let sessions = Vec::from_iter_in(self.sessions.keys().copied(), self.alloc);
-        for sid in sessions {
+        let sessions = Scratch::from_iter_in(self.sessions.keys().copied(), self.alloc);
+        for sid in sessions.iter().copied() {
             // A clean connection close cannot complete a pending CONNECT.
             let outcome = if matches!(closed, Closed::ByPeer { .. })
                 && self.sessions.get(&sid).is_some_and(|s| !matches!(s.state, State::Open))
@@ -1296,7 +1301,7 @@ impl<'a> Conn<'a> {
 
     /// Resets and forgets every stream of session `sid`, telling the asker of each it knew.
     fn drop_session_streams(&mut self, sid: StreamId, cx: &mut Cx<'_, 'a>) {
-        let ids = Vec::from_iter_in(
+        let ids = Scratch::from_iter_in(
             self.streams
                 .iter()
                 .filter(|(_, it)| matches!(it.kind, Kind::Wt { session, .. } if session == sid))
@@ -1306,7 +1311,7 @@ impl<'a> Conn<'a> {
         // The session's end is its streams' last word: no acknowledgement is told after it.
         self.acking.retain(|_, session| *session != sid);
         let gone = h3_code(code::WEBTRANSPORT_SESSION_GONE);
-        for id in ids {
+        for id in ids.iter().copied() {
             let Some(stream) = self.streams.remove(&id) else { continue };
             let told = matches!(stream.kind, Kind::Wt { open: true, .. });
             let (sends, receives) = (self.sends(id), self.receives(id));
@@ -1362,7 +1367,7 @@ impl<'a> Conn<'a> {
     /// Answers the CONNECT on `id` with `status` and finishes it, reading no more of it.
     fn answer(&mut self, id: StreamId, status: u16, cx: &mut Cx<'_, 'a>) {
         let status = format_in!(self.alloc, "{status}");
-        let mut head = Vec::new_in(self.alloc);
+        let mut head = Scratch::new(self.alloc);
         qpack::encode(&[(":status", status.as_str())], &mut head);
         if let Some(stream) = self.streams.get_mut(&id) {
             frame::put(&mut stream.out, frame::HEADERS, &head);
@@ -1487,10 +1492,11 @@ impl<'a> Conn<'a> {
                 let error = if let (Some(error), ConnectionError::LocallyClosed) = (&self.failed, &reason) {
                     error.clone()
                 } else if !self.connected {
-                    self.error(
-                        Step::Handshake,
-                        format_args!("{}", requests::HandshakeFailure(&reason)),
-                    )
+                    let failure = requests::HandshakeFailure(&reason);
+                    match self.pin_check.as_ref().and_then(|check| check.refusal()) {
+                        Some(why) => self.error(Step::Handshake, format_args!("{failure}: {why}")),
+                        None => self.error(Step::Handshake, format_args!("{failure}")),
+                    }
                 } else {
                     self.error(Step::Session, format_args!("{reason}"))
                 };
@@ -1679,7 +1685,7 @@ impl<'a> Conn<'a> {
                 return;
             }
             // One read's bytes, at most WINDOW.
-            let mut got = Vec::new_in(self.alloc);
+            let mut got = Scratch::new(self.alloc);
             let mut end = None;
             let mut invalid_chunk = false;
             {
@@ -1997,14 +2003,14 @@ impl<'a> Conn<'a> {
 
     /// Session `sid` opened: the streams held for it are its now.
     fn release(&mut self, sid: StreamId, cx: &mut Cx<'_, 'a>) {
-        let held = Vec::from_iter_in(
+        let held = Scratch::from_iter_in(
             self.streams
                 .iter()
                 .filter(|(_, it)| it.kind == Kind::Wt { session: sid, open: false })
                 .map(|(id, _)| *id),
             self.alloc,
         );
-        for id in held {
+        for id in held.iter().copied() {
             self.opened(sid, id, cx);
         }
     }
@@ -2114,14 +2120,14 @@ impl<'a> Conn<'a> {
     /// The peer's SETTINGS came: a server hands over the CONNECTs that waited for them, and a
     /// client sends its CONNECT if the server takes WebTransport.
     fn settings_came(&mut self, cx: &mut Cx<'_, 'a>) {
-        let held = Vec::from_iter_in(
+        let held = Scratch::from_iter_in(
             self.sessions
                 .iter()
                 .filter(|(_, it)| matches!(it.state, State::Held(_)))
                 .map(|(id, _)| *id),
             self.alloc,
         );
-        for sid in held {
+        for sid in held.iter().copied() {
             let Some(session) = self.sessions.get_mut(&sid) else { continue };
             let State::Held(request) =
                 core::mem::replace(&mut session.state, State::Requested { draft02: false })
@@ -2329,7 +2335,7 @@ impl<'a> Conn<'a> {
         } else {
             State::Held(request)
         };
-        self.sessions.insert(id, Session { state, capsules: Vec::new_in(alloc) });
+        self.sessions.insert(id, Session { state, capsules: Scratch::new(alloc) });
     }
 
     /// The answer to this client's CONNECT came.
@@ -2439,7 +2445,7 @@ impl<'a> Conn<'a> {
             // Unknown capsules are ignored (RFC 9297, 3.2).
         }
         if at != 0 {
-            session.capsules.drain(..at);
+            session.capsules.discard_prefix(at);
         }
     }
 }
