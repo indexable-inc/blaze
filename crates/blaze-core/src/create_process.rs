@@ -144,7 +144,7 @@ fn upper(units: &[u16]) -> Vec<u16> {
             let mut up = c.to_uppercase();
             match (up.next(), up.next()) {
                 (Some(one), None) => u16::try_from(u32::from(one)).unwrap_or(unit),
-                _ => unit,
+                (None, _) | (Some(_), Some(_)) => unit,
             }
         })
         // alloc: once per variable of a process spawned, its name's sort key

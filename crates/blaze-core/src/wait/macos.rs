@@ -230,7 +230,7 @@ fn address_once(word: &AtomicU32, expected: u32, left: Option<Duration>) -> io::
         // is never a bad address): waited for again.
         Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => Ok(Once::Spurious),
         // alloc: an error.
-        _ => Err(io::Error::new(
+        Some(_) | None => Err(io::Error::new(
             error.kind(),
             format!("os_sync_wait_on_address_with_deadline: {error}"),
         )),
@@ -283,7 +283,7 @@ pub(crate) fn wait_shared(
             // The header's transient returns under low memory: waited for again.
             Some(code) if code == i32::from(Errno::NoMem.raw()) || code == i32::from(Errno::Fault.raw()) => Ok(Once::Spurious),
             // alloc: an error.
-            _ => Err(io::Error::new(
+            Some(_) | None => Err(io::Error::new(
                 error.kind(),
                 format!("os_sync_wait_on_address_with_deadline, shared: {error}"),
             )),
@@ -309,7 +309,7 @@ pub(crate) fn wake_shared(word: &AtomicU64) {
 /// # Safety
 ///
 /// `changes` points at `nchanges` `kevent`s to read and `events` at room for `room` to write,
-/// both valid until this returns.
+/// both aligned, mutually disjoint and valid until this returns. The output is exclusively borrowed.
 pub(crate) unsafe fn kevent(
     what: &'static str,
     kq: RawFd,
@@ -322,8 +322,9 @@ pub(crate) unsafe fn kevent(
 ) -> Result<Waited<usize>, WaitError> {
     let too_many =
         || WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "too many kevents"));
-    let mut nchanges = c_int::try_from(nchanges).map_err(|_| too_many())? as usize;
-    let room = c_int::try_from(room).map_err(|_| too_many())? as usize;
+    c_int::try_from(nchanges).map_err(|_| too_many())?;
+    c_int::try_from(room).map_err(|_| too_many())?;
+    let mut nchanges = nchanges;
     until(what, clock, deadline, |left| {
         // SAFETY: the caller's changes and room, valid for the counts given.
         let got = unsafe { kevent_once(kq, changes, nchanges, events, room, left.map(Timespec::from_duration)) };

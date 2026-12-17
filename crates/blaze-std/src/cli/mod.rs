@@ -507,10 +507,10 @@ impl<'a, A: Allocator> Matches<'a, A> {
                 out.try_push(val).map_err(|r| r.why)?;
             }
         }
-        if out.is_empty()
-            && let Some(default) = self.default_for_opt(long)
-        {
-            out.try_push(default).map_err(|r| r.why)?;
+        if out.is_empty() {
+            if let Some(default) = self.default_for_opt(long) {
+                out.try_push(default).map_err(|r| r.why)?;
+            }
         }
         Ok(out)
     }
@@ -658,11 +658,10 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
             return Ok(ParseOutcome::Help { command: active, path: command_path });
         }
 
-        if arg == "--version"
-            && !has_long(active, "version")
-            && let Some(version) = active.version
-        {
-            return Ok(ParseOutcome::Version { name: active.name, version });
+        if arg == "--version" && !has_long(active, "version") {
+            if let Some(version) = active.version {
+                return Ok(ParseOutcome::Version { name: active.name, version });
+            }
         }
 
         if let Some(rest) = arg.strip_prefix("--") {
@@ -739,18 +738,15 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
             return Err(CliError::UnknownFlag { flag: name, suggestion });
         }
 
-        if let Some(rest) = arg.strip_prefix('-')
-            && !rest.is_empty()
-        {
+        if let Some(rest) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
             for (byte_pos, ch) in rest.char_indices() {
                 if ch == 'h' && !has_short(active, 'h') {
                     return Ok(ParseOutcome::Help { command: active, path: command_path });
                 }
-                if ch == 'V'
-                    && !has_short(active, 'V')
-                    && let Some(version) = active.version
-                {
-                    return Ok(ParseOutcome::Version { name: active.name, version });
+                if ch == 'V' && !has_short(active, 'V') {
+                    if let Some(version) = active.version {
+                        return Ok(ParseOutcome::Version { name: active.name, version });
+                    }
                 }
                 if let Some(flag_spec) = find_short_flag(active, ch) {
                     bump_flag(&mut flags, flag_spec.long)?;
@@ -1014,10 +1010,10 @@ fn validate_positionals<'a>(
 ) -> Result<(), CliError<'a>> {
     let pre = positionals.get(..passthrough_start).unwrap_or(positionals);
     let accepts_multiple = spec.positionals.iter().any(|p| p.multiple);
-    if !accepts_multiple
-        && let Some(&extra) = pre.get(spec.positionals.len())
-    {
-        return Err(CliError::UnexpectedPositional { value: extra });
+    if !accepts_multiple {
+        if let Some(&extra) = pre.get(spec.positionals.len()) {
+            return Err(CliError::UnexpectedPositional { value: extra });
+        }
     }
     for (idx, pos_spec) in spec.positionals.iter().enumerate() {
         if pos_spec.required && positionals.get(idx).is_none() {
@@ -1428,7 +1424,7 @@ const fn positional_label_len(pos: &PositionalSpec<'_>) -> usize {
 const fn option_col_len(long: &str, value_name: Option<&str>) -> usize {
     let base = 4 + 2 + long.len();
     match value_name {
-        Some(v) => base + 3 + v.len(),
+        Some(v) => (base + 3).saturating_add(v.len()),
         None => base,
     }
 }
@@ -1468,7 +1464,7 @@ fn write_option_row<W: fmt::Write>(
     let has_right =
         !row.help.is_empty() || row.default.is_some() || row.env.is_some() || has_pv || row.required;
     if has_right {
-        write_spaces(out, max_col_w.saturating_sub(col_w) + 2)?;
+        write_spaces(out, max_col_w.saturating_sub(col_w).saturating_add(2))?;
         let mut wrote_any = false;
         if !row.help.is_empty() {
             out.write_str(row.help)?;

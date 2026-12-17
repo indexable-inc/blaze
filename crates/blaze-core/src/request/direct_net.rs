@@ -293,7 +293,10 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
             n = n.min(cap);
         }
         if let (Some(peer), Some(chunk)) = (self.conns.get_mut(peer_idx), src.get(..n)) {
-            peer.inbox.extend_from_slice(chunk);
+            peer.inbox.try_extend_from_slice(chunk).map_err(|error| NetError::Io {
+                addr: None,
+                message: fmt_into(format_args!("growing in-memory inbox: {error}")),
+            })?;
         }
         Ok(n)
     }
@@ -722,17 +725,17 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
         let mut unconfirmed = 0u32;
         let conn_count = self.conns.reclaim_cancelled(self.task, |tok| {
             if backend.close_conn(tok).is_err() {
-                unconfirmed += 1;
+                unconfirmed = unconfirmed.saturating_add(1);
             }
         });
         let listener_count = self.listeners.reclaim_cancelled(self.task, |tok| {
             if backend.unlisten(tok).is_err() {
-                unconfirmed += 1;
+                unconfirmed = unconfirmed.saturating_add(1);
             }
         });
         self.listener_addrs.clear();
 
-        let total = conn_count + listener_count;
+        let total = conn_count.saturating_add(listener_count);
         let count = match exit {
             ExitKind::Cancelled => unconfirmed,
             ExitKind::Normal => total,

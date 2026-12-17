@@ -360,14 +360,26 @@ pub(crate) fn start(
     })?;
     let executed = Instant::now();
     let pid = spawned.pid;
+    let listed = Listed::new(pid, n, &command.program);
     #[cfg(target_os = "linux")]
     let limit = cgroup.map_or(Limit::None, Limit::Cgroup);
     #[cfg(target_os = "macos")]
     let limit = match command.memory {
-        Some(bytes) => Limit::Footprint(crate::footprint::Watch::start(pid, bytes)),
+        Some(bytes) => match crate::footprint::Watch::start(pid, bytes) {
+            Ok(watch) => Limit::Footprint(watch),
+            Err(error) => {
+                // The child is already running. Never hand it out without its limit.
+                kill(pid);
+                let error = match reap(pid) {
+                    Ok(_) => error,
+                    // alloc: an error path.
+                    Err(reap_error) => io::Error::other(format!("{error}; reaping {pid}: {reap_error}")),
+                };
+                return Err(removing(error));
+            }
+        },
         None => Limit::None,
     };
-    let listed = Listed::new(pid, n, &command.program);
     Ok(Started {
         pid,
         #[cfg(target_os = "linux")]
@@ -478,7 +490,9 @@ impl Finish {
                     ))
                 }))
             }
-            _ => None,
+            (Sandbox::Off | Sandbox::On { trace: false, .. }, _, _)
+            | (Sandbox::On { trace: true, .. }, None, _)
+            | (Sandbox::On { trace: true, .. }, Some(_), None) => None,
         };
         if let Some(scratch) = &self.scratch {
             _ = std::fs::remove_dir_all(scratch);
@@ -499,7 +513,7 @@ fn cpu_duration(sec: i64, usec: i64) -> Duration {
 #[cfg(target_os = "linux")]
 fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, Duration, u64, u64, u64, u64) {
     let count = |it: i64| u64::try_from(it).unwrap_or(0);
-    let peak_rss = count(rusage.max_rss_kb) * 1024;
+    let peak_rss = count(rusage.max_rss_kb).saturating_mul(1024);
     let user = cpu_duration(rusage.user[0], rusage.user[1]);
     let system = cpu_duration(rusage.system[0], rusage.system[1]);
     // `rest` is `ru_ixrss`..=`ru_nivcsw`: minflt=3, majflt=4, nvcsw=11, nivcsw=12.
@@ -529,7 +543,7 @@ pub(crate) fn reap(pid: pid_t) -> io::Result<(core::ffi::c_int, blaze_sys::posix
         match crate::wait::reap("a child's exit, to reap it", pid, None, &clock) {
             Ok(crate::wait::Waited::Ready(reaped)) => Ok(reaped),
             Ok(crate::wait::Waited::Deadline) => {
-                unreachable!("a reap with no deadline ended at one")
+                Err(io::Error::other("a reap with no deadline ended at one"))
             }
             Err(error) => Err(io::Error::from(error)),
         }

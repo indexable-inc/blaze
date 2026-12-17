@@ -71,7 +71,7 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{Slab, Tag as MemTag};
-use crate::chan::{Receiver, Sender};
+use crate::chan::{Receiver, Sender, TrySendError};
 use std::alloc::Global;
 use blaze_sys::windows::{
     Handle, Socket,
@@ -323,7 +323,7 @@ impl Request {
             Op::Send { socket, bytes, put, .. } => unsafe {
                 net::send(*socket, &bytes[*put..], head.reset(0))
             },
-            Op::Connect { .. } => unreachable!("a connect is asked for once, as it is made"),
+            Op::Connect { .. } => Err(io::Error::other("a connect cannot be issued twice")),
         };
         pending.map(|()| false)
     }
@@ -483,9 +483,6 @@ struct Spawned {
     /// has ended once its answer comes.
     process: Option<OwnedHandle>,
     job: OwnedHandle,
-    /// What the thread pool's wait reads as the process ends: in this entry, which stays where
-    /// it is until `waiting` is dropped (`end_wait`).
-    waiter: process::Waiter,
     waiting: Option<process::Waiting>,
     out: Vec<u8>,
     err: Vec<u8>,
@@ -508,9 +505,6 @@ struct Spawned {
 struct Warm {
     process: OwnedHandle,
     pid: u32,
-    /// What the thread pool's wait reads as the launcher ends, posting [`KEY_WARM`]: in this
-    /// entry, which stays where it is until `waiting` is dropped (`Iocp::end_warm`, `Drop`).
-    waiter: process::Waiter,
     waiting: Option<process::Waiting>,
     /// Its control pipe between frames; the writing request's while one is in flight.
     control: Option<OwnedHandle>,
@@ -767,11 +761,28 @@ impl Iocp {
 
     /// `work` onto the threads' queue, which has room: at most [`WORK`] are there.
     fn send_work(&mut self, work: Work) {
-        let queue = self.work.as_ref().expect("the driver is running");
-        if queue.try_send(work).is_err() {
-            panic!("the driver's threads have stopped, or their queue is past its room");
+        let (work, why) = match &self.work {
+            Some(queue) => match queue.try_send(work) {
+                Ok(()) => {
+                    self.at_threads += 1;
+                    return;
+                }
+                Err(TrySendError::Full(work)) => (work, "the driver's work queue is full"),
+                Err(TrySendError::Disconnected(work)) => (work, "the driver's threads stopped"),
+            },
+            None => (work, "the driver's work queue is closed"),
+        };
+        match work {
+            Work::File { effect, .. } => self.fail(effect.tag(), why),
+            Work::Connect { tag, at } => self.connected(tag, &at, Err(io::Error::other(why))),
+            Work::Open { tag, .. } | Work::Took { tag, .. } => {
+                self.unjournal(tag, why);
+                self.fail(tag, why);
+            }
+            Work::Mark { journal, flush, .. } => {
+                self.marked(journal, flush, Err(io::Error::other(why)))
+            }
         }
-        self.at_threads += 1;
     }
 
     /// The handles of `file` let go, so the next request opens the file now there: it is
@@ -1118,7 +1129,11 @@ impl Iocp {
             return Ok(());
         }
         // alloc: the bytes read, `Done::Read`'s payload, which the kernel writes in place.
-        let bytes = Vec::with_capacity(len);
+        let mut bytes = Vec::new();
+        if let Err(error) = bytes.try_reserve_exact(len) {
+            release(&mut self.files, id);
+            return Err(io::Error::other(error));
+        }
         let request = self.request(tag, Op::Read { file: id, raw, bytes, at, want: len });
         self.put(request);
         Ok(())
@@ -1160,12 +1175,10 @@ impl Iocp {
         job: OwnedHandle,
         finish: process::Finish,
     ) -> SpawnId {
-        let port = &self.port;
-        self.spawns.insert_with(|id| Spawned {
+        self.spawns.insert(Spawned {
             tag,
             process,
             job,
-            waiter: process::Waiter::new(port, KEY_EXIT, id.to_bits()),
             waiting: None,
             // alloc: none until output comes, `Exit`'s payload.
             out: Vec::new(),
@@ -1207,9 +1220,7 @@ impl Iocp {
         let followed = process::follow(&spawned.job, &self.port, spawn.to_bits() as usize)
             .and_then(|()| {
                 let process = spawned.process.as_ref().expect("a started process");
-                // SAFETY: the waiter is in the spawn's entry of the slab, which never moves while it
-                // is there; `waiting` is dropped before the spawn leaves it (`end_wait`).
-                unsafe { process::Waiting::new(process, &spawned.waiter) }
+                process::Waiting::new(process, &self.port, KEY_EXIT, spawn.to_bits())
             });
         let resumed = followed.and_then(|waiting| {
             spawned.waiting = Some(waiting);
@@ -1278,7 +1289,7 @@ impl Iocp {
         let confine = self.confine.as_ref().expect("a warm launcher is a confine's");
         let program = &self.warm.as_ref().expect("handed only with a warm launcher").program;
         let process = &self.warms.get(launcher).expect("started above").process;
-        self.run += 1;
+        self.run = self.run.checked_add(1).ok_or_else(|| io::Error::other("run IDs exhausted"))?;
         let handing = warm::hand(&mut self.dirs, command, confine, process, program, self.run)?;
         let warm::Handing { job, stdin, stdout, stderr, frame, remote, mut finish } = handing;
         let port = &self.port;
@@ -1333,11 +1344,9 @@ impl Iocp {
         self.port.associate(handle_of(&control))?;
         self.port.associate(handle_of(&answers))?;
         let buffer = self.buffers.take()?;
-        let port = &self.port;
-        let id = self.warms.insert_with(|id| Warm {
+        let id = self.warms.insert(Warm {
             process,
             pid,
-            waiter: process::Waiter::new(port, KEY_WARM, id.to_bits()),
             waiting: None,
             control: Some(control),
             writing: None,
@@ -1347,9 +1356,7 @@ impl Iocp {
             unanswered: None,
         });
         let warm = self.warms.get_mut(id).expect("just made");
-        // SAFETY: the waiter is in the launcher's entry of the slab, which never moves while it
-        // is there; `waiting` is dropped before the entry leaves it (`end_warm`, `Drop`).
-        match unsafe { process::Waiting::new(&warm.process, &warm.waiter) } {
+        match process::Waiting::new(&warm.process, &self.port, KEY_WARM, id.to_bits()) {
             Ok(waiting) => warm.waiting = Some(waiting),
             Err(error) => {
                 // Its input closes with it: it exits.
@@ -1486,8 +1493,7 @@ impl Iocp {
         self.failing = failing;
     }
 
-    /// The spawn `id` taken out of the slab, its wait unregistered first, so the thread pool
-    /// reads its waiter no more.
+    /// Unregister the process wait before releasing the spawn's slot.
     fn end_wait(&mut self, id: SpawnId) -> Option<Spawned> {
         drop(self.spawns.get_mut(id)?.waiting.take());
         self.spawns.remove(id)
@@ -2072,7 +2078,7 @@ impl Iocp {
             match entry.lpCompletionKey {
                 KEY_IO => {
                     let Some(id) = self.owner(&entry) else {
-                        self.stale += 1;
+                        self.stale = self.stale.saturating_add(1);
                         continue;
                     };
                     #[cfg(test)]

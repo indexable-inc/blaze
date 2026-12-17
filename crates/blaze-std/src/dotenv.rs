@@ -56,7 +56,8 @@ impl<A: Allocator> PartialEq for DotenvValue<'_, A> {
         match (self, other) {
             (DotenvValue::Borrowed(a), DotenvValue::Borrowed(b)) => a == b,
             (DotenvValue::Owned(a), DotenvValue::Owned(b)) => a.as_str() == b.as_str(),
-            _ => false,
+            (DotenvValue::Borrowed(_), DotenvValue::Owned(_))
+            | (DotenvValue::Owned(_), DotenvValue::Borrowed(_)) => false,
         }
     }
 }
@@ -261,7 +262,7 @@ fn parse_in_planted<'a, A: Allocator + Copy>(
             Some(&b'"') => {
                 parse_double_quoted(input, bytes, &mut i, &mut line, alloc, plant_skip_escape)?
             }
-            _ => parse_unquoted(input, bytes, &mut i, &mut line, saw_space_after_eq),
+            Some(_) | None => parse_unquoted(input, bytes, &mut i, &mut line, saw_space_after_eq),
         };
 
         entries

@@ -89,7 +89,8 @@ impl Field {
             Field::HeapBytes | Field::FreedBytes | Field::FrameBytes | Field::Mapped | Field::StoreRead | Field::StorePutBytes | Field::Hashed => {
                 Unit::Bytes
             }
-            _ => Unit::Count,
+            Field::Instructions | Field::Cycles | Field::Faults | Field::Allocs | Field::Frees
+            | Field::StoreGets | Field::StorePuts | Field::Calls | Field::Waits => Unit::Count,
         }
     }
 }
@@ -134,11 +135,11 @@ impl Brief {
             v[Field::Faults as usize] = got(system.faults());
         }
         let count = |c: Count| cells.counts[c as usize];
-        v[Field::Allocs as usize] = cells.sizes.iter().fold(0u64, |sum, n| sum.wrapping_add(*n));
+        v[Field::Allocs as usize] = cells.sizes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
         v[Field::HeapBytes as usize] = count(Count::HeapBytes);
         v[Field::Frees as usize] = count(Count::HeapFrees);
         v[Field::FreedBytes as usize] = count(Count::HeapFreedBytes);
-        v[Field::FrameBytes as usize] = cells.frame_bytes.iter().fold(0u64, |sum, n| sum.wrapping_add(*n));
+        v[Field::FrameBytes as usize] = cells.frame_bytes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
         v[Field::Mapped as usize] = count(Count::Mapped);
         v[Field::StoreGets as usize] = count(Count::StoreGets);
         v[Field::StoreRead as usize] = count(Count::StoreRead);
@@ -148,8 +149,8 @@ impl Brief {
         let mut calls = 0u64;
         let mut call_ns = 0u64;
         for call in Call::ALL {
-            calls = calls.wrapping_add(cells.calls[call as usize]);
-            call_ns = call_ns.wrapping_add(cells.call_ns[call as usize]);
+            calls = calls.saturating_add(cells.calls[call as usize]);
+            call_ns = call_ns.saturating_add(cells.call_ns[call as usize]);
         }
         v[Field::Calls as usize] = calls;
         v[Field::CallNs as usize] = call_ns;
@@ -188,7 +189,7 @@ impl Brief {
 
     pub fn plus(&mut self, other: &Brief) {
         for (mine, theirs) in self.v.iter_mut().zip(other.v.iter()) {
-            *mine = mine.wrapping_add(*theirs);
+            *mine = mine.saturating_add(*theirs);
         }
     }
 

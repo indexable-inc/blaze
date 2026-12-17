@@ -343,10 +343,10 @@ impl Answer {
     }
 
     pub fn from_bytes(bytes: [u8; Answer::LEN]) -> Answer {
-        let (run, code) = bytes.split_at(8);
+        let [a, b, c, d, e, f, g, h, i, j, k, l] = bytes;
         Answer {
-            run: u64::from_le_bytes(run.try_into().expect("8 bytes")),
-            code: i32::from_le_bytes(code.try_into().expect("4 bytes")),
+            run: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+            code: i32::from_le_bytes([i, j, k, l]),
         }
     }
 }
@@ -1297,11 +1297,11 @@ impl Ancestors {
         let Some(toward) = self.toward.get(usize::from(up.get()) - 1) else {
             return Err(AboveRefused::PastTop { up: up.get(), depth: self.depth() });
         };
-        if let Some(rest) = &rest
-            && rest.as_str().split('/').next() == Some(&**toward)
-        {
-            // clone: an error's name, a refcount.
-            return Err(AboveRefused::IntoStart { up: up.get(), toward: toward.clone() });
+        if let Some(rest) = &rest {
+            if rest.as_str().split('/').next() == Some(&**toward) {
+                // clone: an error's name, a refcount.
+                return Err(AboveRefused::IntoStart { up: up.get(), toward: toward.clone() });
+            }
         }
         Ok(Above { up, rest })
     }

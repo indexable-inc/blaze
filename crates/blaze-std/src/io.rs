@@ -1092,16 +1092,15 @@ impl Io {
     /// the host offers no randomness.
     pub fn rng(&self) -> Option<Rng> {
         self.offered(|it| it.rng).then(|| {
-            let seeded = self.world().lock().rng.is_some();
+            if let Some(rng) = &mut self.world().lock().rng {
+                return Rng::new(rng.next_u64());
+            }
             // The seed is one `Effect::Random` through the driver, drawn at the first ask and
             // kept: every later number is the generator's, so a run is replayed by its seed.
-            let seed = if seeded { None } else { Some(self.draw_seed()) };
+            // Draw outside the lock. Another caller may install the generator meanwhile.
+            let seed = self.draw_seed();
             let mut world = self.world().lock();
-            let rng = match (&mut world.rng, seed) {
-                (Some(rng), _) => rng,
-                (slot @ None, Some(seed)) => slot.insert(SplitMix64::new(seed)),
-                (None, None) => unreachable!("the generator was there under the lock, and nothing takes it away"),
-            };
+            let rng = world.rng.get_or_insert_with(|| SplitMix64::new(seed));
             Rng::new(rng.next_u64())
         })
     }

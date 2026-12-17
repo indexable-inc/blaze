@@ -432,15 +432,9 @@ impl Socket {
     /// ring's accepts go into its table of slots, so only that driver makes one this way).
     #[cfg(target_os = "macos")]
     pub(crate) fn from_fd(fd: OwnedFd, unix: bool) -> Socket {
-        use std::os::fd::IntoRawFd as _;
-        let raw = fd.into_raw_fd();
         match unix {
-            // SAFETY: `raw` came from `fd.into_raw_fd()`, a connected socket of the kind `unix`
-            // names, so it is owned once, here; a wrong kind would make std's stream calls fail,
-            // not UB.
-            true => Socket::Unix(unsafe { UnixStream::from_raw_fd(raw) }),
-            // SAFETY: as above, a TCP socket.
-            false => Socket::Tcp(unsafe { TcpStream::from_raw_fd(raw) }),
+            true => Socket::Unix(UnixStream::from(fd)),
+            false => Socket::Tcp(TcpStream::from(fd)),
         }
     }
 
@@ -480,6 +474,9 @@ impl Socket {
                 usize::try_from(got).map_err(|_| blaze_sys::posix::signal::errno())
             };
             match res {
+                Ok(got) if got > most => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "recv exceeded its buffer"));
+                }
                 Ok(got) => {
                     // SAFETY: the call wrote `got` bytes, at most `most`, from the start of the
                     // spare room, right after `into`'s length.

@@ -472,7 +472,8 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
             // SAFETY: as above.
             false => unsafe { &*table }.slots.len(),
         };
-        if (writer.used + 1) * 4 > room * 3 {
+        // Tables have power-of-two sizes. Grow before passing three quarters full.
+        if writer.used >= room - room.div_ceil(4) {
             match self.grow(shard, table, room) {
                 Ok(grown) => table = grown,
                 Err(error) => {
@@ -486,7 +487,11 @@ impl<K: Hash + Eq, V, A: AllocatorClone, L: ShardLock, const S: usize> Core<K, V
         let current = unsafe { &*table };
         let at = match current.probe(hash, &ours.key) {
             Probe::Empty(at) => at,
-            Probe::Found(_) => unreachable!("bstd::sync::Memo: a key absent under the writer lock was found after the copy"),
+            Probe::Found(kept) => {
+                // A key with interior mutability can change equality between probes.
+                self.len.fetch_sub(1, Ordering::Relaxed);
+                return Ok(Publish::Lost { kept: &kept.value, ours });
+            }
         };
         let (raw, _) = Box::into_raw_with_allocator(ours);
         let order = match plant.has(MemoPlant::RelaxedPublish) {

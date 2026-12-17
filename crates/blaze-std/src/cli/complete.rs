@@ -330,9 +330,7 @@ pub fn resolve_complete_target<'a>(
             }
             continue;
         }
-        if let Some(rest) = tok.strip_prefix('-')
-            && !rest.is_empty()
-        {
+        if let Some(rest) = tok.strip_prefix('-').filter(|s| !s.is_empty()) {
             for (byte_pos, ch) in rest.char_indices() {
                 if find_short_flag(active, ch).is_some() {
                     continue;
@@ -357,11 +355,12 @@ pub fn resolve_complete_target<'a>(
         if !active.subcommands.is_empty()
             && positional_index == 0
             && depth < MAX_SUBCOMMAND_DEPTH
-            && let Some(sub) = find_subcommand(active, tok)
         {
-            active = sub.spec;
-            depth += 1;
-            continue;
+            if let Some(sub) = find_subcommand(active, tok) {
+                active = sub.spec;
+                depth += 1;
+                continue;
+            }
         }
 
         positional_index += 1;
@@ -382,18 +381,18 @@ pub fn resolve_complete_target<'a>(
         return CompleteTarget::OptValue { command: active, opt, prefix: cur, inline_flag: None };
     }
 
-    if let Some(opt) = rest_opt
-        && !cur.starts_with("--")
-    {
-        return CompleteTarget::OptValue { command: active, opt, prefix: cur, inline_flag: None };
+    if !cur.starts_with("--") {
+        if let Some(opt) = rest_opt {
+            return CompleteTarget::OptValue { command: active, opt, prefix: cur, inline_flag: None };
+        }
     }
 
     if let Some(rest) = cur.strip_prefix("--") {
-        if let Some((name, val)) = rest.split_once('=')
-            && let Some(opt) = find_long_opt(active, name)
-        {
-            let inline_flag = cur.get(..2 + name.len() + 1);
-            return CompleteTarget::OptValue { command: active, opt, prefix: val, inline_flag };
+        if let Some((name, val)) = rest.split_once('=') {
+            if let Some(opt) = find_long_opt(active, name) {
+                let inline_flag = cur.get(..2 + name.len() + 1);
+                return CompleteTarget::OptValue { command: active, opt, prefix: val, inline_flag };
+            }
         }
         return CompleteTarget::FlagName { command: active, prefix: cur };
     }
@@ -1183,7 +1182,12 @@ fn render_fish_command<W: fmt::Write>(
                     write_fish_condition(path_subs, cmd, out)?;
                     out.write_str(" -F\n")?;
                 }
-                _ => {}
+                ValueHint::Any
+                | ValueHint::CommandName
+                | ValueHint::Url
+                | ValueHint::Email
+                | ValueHint::Host
+                | ValueHint::Username => {}
             }
         }
     }
@@ -1402,7 +1406,12 @@ fn write_nu_type<W: fmt::Write>(
             ValueHint::FilePath | ValueHint::AnyPath | ValueHint::ExecutablePath => {
                 out.write_str("path")
             }
-            _ => out.write_str("string"),
+            ValueHint::Any
+            | ValueHint::CommandName
+            | ValueHint::Url
+            | ValueHint::Email
+            | ValueHint::Host
+            | ValueHint::Username => out.write_str("string"),
         }
     }
 }
@@ -1707,7 +1716,12 @@ fn write_bash_value_action<W: fmt::Write>(
             ValueHint::FilePath | ValueHint::AnyPath | ValueHint::ExecutablePath => {
                 writeln!(out, "{indent}COMPREPLY=( $(compgen -f -- \"${val_var}\") )")?;
             }
-            _ => {}
+            ValueHint::Any
+            | ValueHint::CommandName
+            | ValueHint::Url
+            | ValueHint::Email
+            | ValueHint::Host
+            | ValueHint::Username => {}
         }
     }
 
@@ -1919,7 +1933,12 @@ fn render_bash_command_branch<W: fmt::Write>(
             ValueHint::FilePath | ValueHint::AnyPath | ValueHint::ExecutablePath => {
                 writeln!(out, "{inner_indent}COMPREPLY=( $(compgen -f -- \"$cur\") )")?;
             }
-            _ => {}
+            ValueHint::Any
+            | ValueHint::CommandName
+            | ValueHint::Url
+            | ValueHint::Email
+            | ValueHint::Host
+            | ValueHint::Username => {}
         }
     }
 

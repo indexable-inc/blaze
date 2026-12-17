@@ -144,7 +144,6 @@ mod other;
 )]
 mod ring;
 #[cfg(unix)]
-#[expect(unsafe_code, reason = "poll of the caller's descriptors, one call")]
 mod unix;
 #[cfg(windows)]
 #[expect(

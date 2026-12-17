@@ -244,7 +244,7 @@ impl Precision {
             Precision::City => 100_000,
             Precision::Country => 10_000_000,
         };
-        let round = |at: i64| at.div_euclid(grain) * grain;
+        let round = |at: i64| at.div_euclid(grain).saturating_mul(grain);
         Position { lat_e7: round(position.lat_e7), lon_e7: round(position.lon_e7) }
     }
 }

@@ -1062,11 +1062,11 @@ impl SimBootDriver {
     }
 
     fn take_injected_failure(&mut self, op: BootOp) -> Result<(), BootError> {
-        if let Some((fail_op, errno)) = self.injected_failure
-            && fail_op == op
-        {
-            self.injected_failure = None;
-            return Err(BootError::DriverFailed { op, errno });
+        if let Some((fail_op, errno)) = self.injected_failure {
+            if fail_op == op {
+                self.injected_failure = None;
+                return Err(BootError::DriverFailed { op, errno });
+            }
         }
         Ok(())
     }
@@ -1540,12 +1540,12 @@ mod tests {
                                     "env mutation allowed after runtime started".into(),
                                 ));
                             }
-                            if let Some(frozen) = env_mutations_at_runtime
-                                && driver.env_mutation_count() != frozen
-                            {
-                                return Err(Broke::Oracle(
-                                    "env mutation allowed after runtime started".into(),
-                                ));
+                            if let Some(frozen) = env_mutations_at_runtime {
+                                if driver.env_mutation_count() != frozen {
+                                    return Err(Broke::Oracle(
+                                        "env mutation allowed after runtime started".into(),
+                                    ));
+                                }
                             }
                         }
                         BootPhase::DaemonSpawned => {
@@ -1579,12 +1579,12 @@ mod tests {
                                     "env mutation allowed after runtime started".into(),
                                 ));
                             }
-                            if let Some(frozen) = env_mutations_at_runtime
-                                && driver.env_mutation_count() != frozen
-                            {
-                                return Err(Broke::Oracle(
-                                    "env mutation allowed after runtime started".into(),
-                                ));
+                            if let Some(frozen) = env_mutations_at_runtime {
+                                if driver.env_mutation_count() != frozen {
+                                    return Err(Broke::Oracle(
+                                        "env mutation allowed after runtime started".into(),
+                                    ));
+                                }
                             }
                         }
                         BootPhase::DaemonSpawned => {

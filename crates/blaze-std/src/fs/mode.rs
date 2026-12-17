@@ -102,7 +102,11 @@ impl<P: Rights> Dir<P> {
         let looks = self.looks(cx, [path])?;
         match looks.get(0) {
             Some(look) => Ok(LookAt { look, mode: looks.mode(0) }),
-            None => unreachable!("bstd::fs look: Dir::looks of one path answers one look"),
+            None => Err(FsError::new(
+                FsOp::Stat,
+                &self.beneath(path),
+                super::FsKind::Answered(super::Answered::Other("missing stamp for one path".into())),
+            )),
         }
     }
 }

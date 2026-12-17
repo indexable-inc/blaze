@@ -141,7 +141,8 @@ struct Owned<'f>(CfRef, &'f Frameworks);
 
 impl<'f> Owned<'f> {
     fn new(frameworks: &'f Frameworks, it: CfRef) -> Option<Owned<'f>> {
-        (!it.is_null()).then_some(Owned(it, frameworks))
+        // Construct lazily: dropping an eagerly built Owned would call CFRelease(NULL).
+        (!it.is_null()).then(|| Owned(it, frameworks))
     }
 }
 
@@ -209,8 +210,9 @@ fn decide(f: &Frameworks, settings: CfRef, keys: &Keys<'_>) -> Option<Decision> 
         let result = unsafe {
             let number = (f.dictionary_get_value)(entry, keys.result.0);
             let mut value = RESULT_TRUST_ROOT;
-            if !number.is_null() {
-                (f.number_get_value)(number, CF_NUMBER_SINT32, (&raw mut value).cast());
+            if !number.is_null() && (f.number_get_value)(number, CF_NUMBER_SINT32, (&raw mut value).cast()) == 0 {
+                // An unrepresentable decision cannot authorize a root.
+                return Some(Decision::Deny);
             }
             value
         };
@@ -283,7 +285,7 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
             if decided.iter().any(|(it, _)| f.bytes(it) == f.bytes(&der)) {
                 continue;
             }
-            trusted += u32::from(decision == Decision::Trust);
+            trusted = trusted.saturating_add(u32::from(decision == Decision::Trust));
             decided.push((der, decision));
         }
         looked.push(Looked { place: Place::System(name), why: Why::Gave(trusted) });
@@ -313,16 +315,16 @@ pub fn roots<A: Allocator + Clone>(alloc: A) -> Result<Roots<A>, TrustError> {
                 looked.push(Looked { place: place.clone(), why: Why::Over(over) });
                 return fail(looked);
             }
-            gave += 1;
+            gave = gave.saturating_add(1);
         }
     }
     looked.push(Looked { place, why: Why::Gave(gave) });
     for (der, decision) in &decided {
-        if *decision == Decision::Trust
-            && let Err(over) = roots.add(f.bytes(der))
-        {
-            looked.push(Looked { place: Place::System("the trust settings"), why: Why::Over(over) });
-            return fail(looked);
+        if *decision == Decision::Trust {
+            if let Err(over) = roots.add(f.bytes(der)) {
+                looked.push(Looked { place: Place::System("the trust settings"), why: Why::Over(over) });
+                return fail(looked);
+            }
         }
     }
     if roots.is_empty() {

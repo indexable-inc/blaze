@@ -178,8 +178,10 @@ impl AudioOut {
         if let Some(why) = pcm.refused() {
             return Err(refuse(why));
         }
+        let played = periods
+            .checked_mul(PERIOD)
+            .ok_or_else(|| refuse(Refused::Host("play sample count overflow")))?;
         let cx = cx.span("bstd::audio play");
-        let mut played = 0;
         for _ in 0..periods {
             let mut period = [0i16; PERIOD];
             // The device's pull: nothing is held while the callback runs.
@@ -188,11 +190,12 @@ impl AudioOut {
                 if !host.audio.outputs.contains(device) {
                     return Err(Refused::NotFound);
                 }
+                host.audio.played.try_reserve(PERIOD)
+                    .map_err(|_| Refused::Host("cannot grow the playback buffer"))?;
                 host.audio.played.extend_from_slice(&period);
                 Ok(())
             })
             .map_err(&refuse)?;
-            played += PERIOD;
         }
         Ok(played)
     }
@@ -236,8 +239,10 @@ impl AudioIn {
         if let Some(why) = pcm.refused() {
             return Err(refuse(why));
         }
+        let recorded = periods
+            .checked_mul(PERIOD)
+            .ok_or_else(|| refuse(Refused::Host("record sample count overflow")))?;
         let cx = cx.span("bstd::audio record");
-        let mut recorded = 0;
         for _ in 0..periods {
             let mut period = [0i16; PERIOD];
             hosted::call(&self.io, &cx, |host| {
@@ -253,7 +258,6 @@ impl AudioIn {
             .map_err(&refuse)?;
             // The device's call: nothing is held while the callback runs.
             take(&period);
-            recorded += PERIOD;
         }
         Ok(recorded)
     }

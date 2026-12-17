@@ -158,7 +158,7 @@ pub struct SimPort<'s, 'o, 'a> {
     pending: Option<Pending>,
     /// The plan as started: (text at, len, subtree, access).
     rule_text: Vec<u8>,
-    rules: Vec<(u32, u32, bool, Access)>,
+    rules: Vec<(usize, usize, bool, Access)>,
     /// The environment as given, `key=value\n` a pair: what the oracle compares.
     env: Vec<u8>,
     /// Every byte read, and each reported read's spelling, `\n` after each.
@@ -241,9 +241,9 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
         if self.confined.is_none() {
             return true;
         }
-        self.rules.iter().any(|&(at, len, subtree, rule)| {
+        self.rules.iter().any(|&(at, end, subtree, rule)| {
             let granted = matches!((rule, access), (Access::Write, _) | (Access::Exec, Access::Exec | Access::Read) | (Access::Read, Access::Read));
-            granted && super::plan::covers(&self.rule_text[at as usize..(at + len) as usize], subtree, path)
+            granted && super::plan::covers(&self.rule_text[at..end], subtree, path)
         })
     }
 
@@ -302,7 +302,7 @@ impl<'s, 'o, 'a> SimPort<'s, 'o, 'a> {
                 Ok(false)
             }
             other => {
-                self.now += STEP;
+                self.now = self.now.saturating_add(STEP);
                 self.at += 1;
                 match other {
                     Act::Read { path } => {
@@ -364,11 +364,11 @@ impl Port for SimPort<'_, '_, '_> {
         match start.confine {
             Some(plan) => {
                 for rule in plan.rules() {
-                    let at = self.rule_text.len() as u32;
+                    let at = self.rule_text.len();
                     with alloc = self.alloc { self.rule_text.try_extend_from_slice(rule.path.as_bytes()) }.map_err(|_| Fault::OutOfMemory)?;
-                    with alloc = self.alloc { self.rules.try_push((at, rule.path.len() as u32, rule.subtree, rule.access)) }.map_err(|_| Fault::OutOfMemory)?;
+                    with alloc = self.alloc { self.rules.try_push((at, self.rule_text.len(), rule.subtree, rule.access)) }.map_err(|_| Fault::OutOfMemory)?;
                 }
-                self.confined = Some(plan.len() as u32);
+                self.confined = Some(u32::try_from(plan.len()).map_err(|_| Fault::PlanOver { most: super::plan::MOST_RULES })?);
             }
             None => self.confined = None,
         }

@@ -432,9 +432,7 @@ const fn next_separated_byte(
         return None;
     };
     if is_ascii_upper(b) {
-        if let Some(p) = prev
-            && !emitted_sep
-        {
+        if let (Some(p), false) = (prev, emitted_sep) {
             let next = match tail.first() {
                 Some(&n) => n,
                 None => 0,
@@ -484,7 +482,7 @@ const fn separated_eq(a: &str, b: &str, sep: u8, upper: bool) -> bool {
                 b_prev = npb;
                 b_sep = nbs;
             }
-            _ => return false,
+            (Some(_), None) | (None, Some(_)) => return false,
         }
     }
 }

@@ -36,11 +36,13 @@ pub struct Names {
     bytes: Vec<u8>,
     /// Where each name starts in `bytes`; it ends at the NUL before the next start.
     starts: Vec<u32>,
+    /// Only offsets beyond 4 GiB need a wider index. Starts increase strictly.
+    wide: Vec<usize>,
 }
 
 impl Names {
     pub fn with_capacity(names: usize, bytes: usize) -> Names {
-        Names { bytes: Vec::with_capacity(bytes), starts: Vec::with_capacity(names) }
+        Names { bytes: Vec::with_capacity(bytes), starts: Vec::with_capacity(names), wide: Vec::new() }
     }
 
     pub fn push(&mut self, name: &FileName) {
@@ -82,7 +84,7 @@ impl Names {
             "not names laid out as Names keeps them"
         );
         // alloc: one copy per sweep of a whole column.
-        Names { bytes: bytes.to_vec(), starts }
+        Names { bytes: bytes.to_vec(), starts, wide: Vec::new() }
     }
 
     /// `dir`, a `/`, then `rest`, if that is a name.
@@ -97,52 +99,63 @@ impl Names {
             .is_ok_and(|it| FileName::is_valid(it) && !it.as_bytes().contains(&0));
         if ok {
             self.bytes.push(0);
-            self.starts.push(u32::try_from(start).expect("names of under 4 GiB"));
+            self.record_start(start);
         } else {
             self.bytes.truncate(start);
         }
         ok
     }
 
-    #[expect(
-        blaze::narrowed_len,
-        reason = "name starts are u32 offsets into one buffer of names: past 4 GiB of names this \
-                  needs a typed refusal like `push`'s"
-    )]
+    fn record_start(&mut self, start: usize) {
+        match u32::try_from(start) {
+            Ok(offset) => self.starts.push(offset),
+            Err(_) => self.wide.push(start),
+        }
+    }
+
     fn push_unchecked(&mut self, name: &str) {
-        let start = u32::try_from(self.bytes.len()).expect("names of under 4 GiB");
+        let start = self.bytes.len();
         self.bytes.extend_from_slice(name.as_bytes());
         self.bytes.push(0);
-        self.starts.push(start);
+        self.record_start(start);
     }
 
     pub fn len(&self) -> usize {
-        self.starts.len()
+        self.starts.len() + self.wide.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.starts.is_empty()
+        self.starts.is_empty() && self.wide.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.starts.clear();
+        self.wide.clear();
     }
 
-    /// The name at `at` with its NUL.
+    /// The name at `at` with its NUL. An absent row is the empty C string,
+    /// which cannot be a valid file name.
     pub fn with_nul(&self, at: usize) -> &[u8] {
-        let start = self.starts[at] as usize;
-        let end = self.starts.get(at + 1).map_or(self.bytes.len(), |&it| it as usize);
+        if at >= self.len() {
+            return b"\0";
+        }
+        let offset = |i: usize| match self.starts.get(i) {
+            Some(&start) => start as usize,
+            None => self.wide.get(i - self.starts.len()).copied().unwrap_or(self.bytes.len()),
+        };
+        let start = offset(at);
+        let end = offset(at + 1);
         &self.bytes[start..end]
     }
 
-    /// The name at `at`.
+    /// The name at `at`, or the empty string for an absent row.
     pub fn get(&self, at: usize) -> &str {
         let bytes = self.with_nul(at);
         core::str::from_utf8(&bytes[..bytes.len() - 1]).expect("pushed as a str")
     }
 
-    /// The name at `at` as a C string, for the system's calls.
+    /// The name at `at` as a C string, or the empty C string for an absent row.
     pub fn c_str(&self, at: usize) -> &core::ffi::CStr {
         core::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).expect("one NUL, at the end")
     }
@@ -242,15 +255,18 @@ impl Stamp {
 
     /// Of [`Stamp::encode`]'s bytes, read in place; `None` when fewer than `BYTES`.
     pub fn decode(bytes: &[u8]) -> Option<Stamp> {
-        let bytes: &[u8; Stamp::BYTES] = bytes.get(..Stamp::BYTES)?.try_into().ok()?;
-        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+        let (ino, rest) = bytes.split_first_chunk::<8>()?;
+        let (size, rest) = rest.split_first_chunk::<8>()?;
+        let (mtime, rest) = rest.split_first_chunk::<8>()?;
+        let (ctime, rest) = rest.split_first_chunk::<8>()?;
+        let (dev, rest) = rest.split_first_chunk::<8>()?;
         Some(Stamp {
-            ino: word(0),
-            size: word(8),
-            mtime_ns: word(16),
-            ctime_ns: word(24),
-            dev: word(32),
-            mode: u32::from_le_bytes(bytes[40..44].try_into().expect("4 bytes")),
+            ino: u64::from_le_bytes(*ino),
+            size: u64::from_le_bytes(*size),
+            mtime_ns: u64::from_le_bytes(*mtime),
+            ctime_ns: u64::from_le_bytes(*ctime),
+            dev: u64::from_le_bytes(*dev),
+            mode: u32::from_le_bytes(*rest.first_chunk::<4>()?),
         })
     }
 }
@@ -285,42 +301,46 @@ impl Cursor {
     /// [`Cursor::encode`]'s bytes, with no allocation: the one encoder of the form (the
     /// journal helper's wire carries them opaque, blaze-watch helper.rs `JournalAt`).
     pub fn to_bytes(&self) -> [u8; Cursor::BYTES] {
-        let (kind, words): (u8, [u64; 3]) = match *self {
-            Cursor::None => (0, [0; 3]),
-            Cursor::FsEvents { event, volume } => (
-                1,
-                [
-                    event,
-                    u64::from_le_bytes(volume[..8].try_into().expect("8 bytes")),
-                    u64::from_le_bytes(volume[8..].try_into().expect("8 bytes")),
-                ],
-            ),
-            Cursor::Usn { volume, journal, next } => (2, [volume, journal, next as u64]),
-            Cursor::Sim { journal, next } => (3, [journal, next, 0]),
-        };
         let mut out = [0u8; Cursor::BYTES];
-        out[0] = kind;
-        for (n, word) in words.iter().enumerate() {
-            out[1 + n * 8..9 + n * 8].copy_from_slice(&word.to_le_bytes());
+        match *self {
+            Cursor::None => {}
+            Cursor::FsEvents { event, volume } => {
+                out[0] = 1;
+                out[1..9].copy_from_slice(&event.to_le_bytes());
+                out[9..].copy_from_slice(&volume);
+            }
+            Cursor::Usn { volume, journal, next } => {
+                out[0] = 2;
+                out[1..9].copy_from_slice(&volume.to_le_bytes());
+                out[9..17].copy_from_slice(&journal.to_le_bytes());
+                out[17..].copy_from_slice(&next.to_le_bytes());
+            }
+            Cursor::Sim { journal, next } => {
+                out[0] = 3;
+                out[1..9].copy_from_slice(&journal.to_le_bytes());
+                out[9..17].copy_from_slice(&next.to_le_bytes());
+            }
         }
         out
     }
 
     /// Of [`Cursor::encode`]'s bytes; `None` for fewer than `BYTES` or an unknown kind.
     pub fn decode(bytes: &[u8]) -> Option<Cursor> {
-        let bytes = bytes.get(..Cursor::BYTES)?;
-        let word =
-            |n: usize| u64::from_le_bytes(bytes[1 + n * 8..9 + n * 8].try_into().expect("8 bytes"));
-        Some(match bytes[0] {
+        let (&kind, rest) = bytes.split_first()?;
+        let (first, rest) = rest.split_first_chunk::<8>()?;
+        let tail = rest.first_chunk::<16>()?;
+        let (second, last) = tail.split_first_chunk::<8>()?;
+        let first = u64::from_le_bytes(*first);
+        let second = u64::from_le_bytes(*second);
+        Some(match kind {
             0 => Cursor::None,
-            1 => {
-                let mut volume = [0; 16];
-                volume[..8].copy_from_slice(&word(1).to_le_bytes());
-                volume[8..].copy_from_slice(&word(2).to_le_bytes());
-                Cursor::FsEvents { event: word(0), volume }
-            }
-            2 => Cursor::Usn { volume: word(0), journal: word(1), next: word(2) as i64 },
-            3 => Cursor::Sim { journal: word(0), next: word(1) },
+            1 => Cursor::FsEvents { event: first, volume: *tail },
+            2 => Cursor::Usn {
+                volume: first,
+                journal: second,
+                next: i64::from_le_bytes(*last.first_chunk::<8>()?),
+            },
+            3 => Cursor::Sim { journal: first, next: second },
             _ => return None,
         })
     }
@@ -400,7 +420,7 @@ pub struct Journaled {
 pub(crate) fn first_on_linux(since: &Cursor) -> crate::Done {
     let whole = match since {
         Cursor::None => None,
-        _ => Some(Lost::NoJournal),
+        Cursor::FsEvents { .. } | Cursor::Usn { .. } | Cursor::Sim { .. } => Some(Lost::NoJournal),
     };
     // alloc: once per batch the system told, handed to the asker.
     crate::Done::Journaled(Box::new(Journaled {

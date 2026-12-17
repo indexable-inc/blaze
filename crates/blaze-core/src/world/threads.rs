@@ -378,7 +378,7 @@ thread_local! {
 fn here() -> Option<Member> {
     ROLE.with_borrow(|role| match role {
         Some(member) if !std::thread::panicking() => Some(member.clone()),
-        _ => None,
+        Some(_) | None => None,
     })
 }
 
@@ -653,12 +653,11 @@ impl Member {
             );
         };
         // A run of `two_weak` asks nothing of `World.fits`.
-        if let Some(cell) = cell
-            && baton.weakly.is_none()
-            && !baton.touch(cell, &[])
-        {
-            let cells = baton.used.len();
-            self.run.refuse(baton, Refused { who, cell, why: Why::Unfit { cells } });
+        if let Some(cell) = cell {
+            if baton.weakly.is_none() && !baton.touch(cell, &[]) {
+                let cells = baton.used.len();
+                self.run.refuse(baton, Refused { who, cell, why: Why::Unfit { cells } });
+            }
         }
         match act(&mut baton, pick) {
             Ok(out) => {
@@ -1329,7 +1328,7 @@ pub mod scheduled {
                             |_| self.0.load(order),
                             |got| <$int>::of_world(got.value),
                         ),
-                        _ => self.0.load(order),
+                        Some(_) | None => self.0.load(order),
                     }
                 }
 
@@ -1342,7 +1341,7 @@ pub mod scheduled {
                             |_| self.0.store(value, order),
                             |_| (),
                         ),
-                        _ => self.0.store(value, order),
+                        Some(_) | None => self.0.store(value, order),
                     }
                 }
 
@@ -1384,7 +1383,7 @@ pub mod scheduled {
                             |_| self.0.compare_exchange(current, new, success, failure),
                             |got| compared(got),
                         ),
-                        _ => self.0.compare_exchange(current, new, success, failure),
+                        Some(_) | None => self.0.compare_exchange(current, new, success, failure),
                     }
                 }
 
@@ -1418,7 +1417,7 @@ pub mod scheduled {
                             },
                             |got| compared(got),
                         ),
-                        _ => self.0.compare_exchange_weak(current, new, success, failure),
+                        Some(_) | None => self.0.compare_exchange_weak(current, new, success, failure),
                     }
                 }
 

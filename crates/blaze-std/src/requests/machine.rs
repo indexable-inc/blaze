@@ -401,7 +401,7 @@ impl<'a> HttpExchangeMachine<'a> {
         };
         let h1_method = match opts.method {
             Method::Head => blaze_h1::Method::Head,
-            _ => blaze_h1::Method::Other,
+            Method::Get | Method::Post | Method::Put | Method::Patch | Method::Delete => blaze_h1::Method::Other,
         };
         let parser = blaze_h1::Response::new(blaze_h1::ResponseOpts {
             limits,
@@ -551,18 +551,17 @@ impl<'a> HttpExchangeMachine<'a> {
                 );
                 if !checked_range && (active.parser.has_head() || head_over) {
                     checked_range = true;
-                    if let Some(asked) = active.range
-                        && !blaze_h1::is_redirect(active.parser.status())
-                        && !active.range_unchecked
-                    {
-                        match active.parser.ranged(asked) {
-                            Ok(cr) => range_out = Some(cr),
-                            Err(err) => {
-                                return Self::close_with_err(
-                                    active.conn,
-                                    HttpExchangeError::Protocol(err),
-                                    active.plant,
-                                );
+                    if let Some(asked) = active.range {
+                        if !blaze_h1::is_redirect(active.parser.status()) && !active.range_unchecked {
+                            match active.parser.ranged(asked) {
+                                Ok(cr) => range_out = Some(cr),
+                                Err(err) => {
+                                    return Self::close_with_err(
+                                        active.conn,
+                                        HttpExchangeError::Protocol(err),
+                                        active.plant,
+                                    );
+                                }
                             }
                         }
                     }
@@ -570,11 +569,12 @@ impl<'a> HttpExchangeMachine<'a> {
 
                 match fed {
                     Err(err) => {
-                        let mapped = match err.why {
-                            blaze_h1::Why::BodyOver { .. } => HttpExchangeError::TooBig {
+                        let mapped = if head_over {
+                            HttpExchangeError::TooBig {
                                 most: usize::try_from(active.most_body).unwrap_or(usize::MAX),
-                            },
-                            _ => HttpExchangeError::Protocol(err),
+                            }
+                        } else {
+                            HttpExchangeError::Protocol(err)
                         };
                         Self::close_with_err(active.conn, mapped, active.plant)
                     }
@@ -964,23 +964,25 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                             RaceOutcome::First(Ok(slice.len())),
                         ))))
                     }
-                    Err(err) => match err.kind {
-                        crate::net::NetKind::Stopped(crate::Stopped::Deadline { .. })
+                    Err(err) => match super::net_stop(&err.kind) {
+                        Some(crate::Stopped::Deadline { .. })
                             if own_timeout =>
                         {
                             Ok(deliver(Perform::Answered(HttpStepAns::Sent(
                                 RaceOutcome::Second(()),
                             ))))
                         }
-                        crate::net::NetKind::Stopped(crate::Stopped::Cancelled { .. }) => {
+                        Some(crate::Stopped::Cancelled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::cancelled(
                                 GraceBudget::DEFAULT,
                             ))))
                         }
-                        crate::net::NetKind::Stopped(_) => Ok(deliver(Perform::Stopped(
-                            Stopped::deadline(GraceBudget::DEFAULT),
-                        ))),
-                        _ => Ok(deliver(Perform::Answered(HttpStepAns::Sent(
+                        Some(crate::Stopped::Deadline { .. })
+                        | Some(crate::Stopped::OutOfMemory { .. })
+                        | Some(crate::Stopped::Stalled { .. }) => {
+                            Ok(deliver(Perform::Stopped(Stopped::deadline(GraceBudget::DEFAULT))))
+                        }
+                        None => Ok(deliver(Perform::Answered(HttpStepAns::Sent(
                             RaceOutcome::First(Err(TransportError::WriteFailed)),
                         )))),
                     },
@@ -1003,23 +1005,25 @@ impl blaze_machine::Handler<HttpStepReq> for NetHttpHandler<'_, '_> {
                     Ok(_) => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                         RaceOutcome::First(Ok(received.as_slice())),
                     )))),
-                    Err(err) => match err.kind {
-                        crate::net::NetKind::Stopped(crate::Stopped::Deadline { .. })
+                    Err(err) => match super::net_stop(&err.kind) {
+                        Some(crate::Stopped::Deadline { .. })
                             if own_timeout =>
                         {
                             Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                                 RaceOutcome::Second(()),
                             ))))
                         }
-                        crate::net::NetKind::Stopped(crate::Stopped::Cancelled { .. }) => {
+                        Some(crate::Stopped::Cancelled { .. }) => {
                             Ok(deliver(Perform::Stopped(Stopped::cancelled(
                                 GraceBudget::DEFAULT,
                             ))))
                         }
-                        crate::net::NetKind::Stopped(_) => Ok(deliver(Perform::Stopped(
-                            Stopped::deadline(GraceBudget::DEFAULT),
-                        ))),
-                        _ => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
+                        Some(crate::Stopped::Deadline { .. })
+                        | Some(crate::Stopped::OutOfMemory { .. })
+                        | Some(crate::Stopped::Stalled { .. }) => {
+                            Ok(deliver(Perform::Stopped(Stopped::deadline(GraceBudget::DEFAULT))))
+                        }
+                        None => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                             RaceOutcome::First(Err(TransportError::ReadFailed)),
                         )))),
                     },
@@ -1127,15 +1131,19 @@ impl blaze_machine::Handler<HttpStepReq> for BorrowedConnHttpHandler<'_, '_> {
                     Ok(_) => Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                         RaceOutcome::First(Ok(self.received.as_slice())),
                     )))),
-                    Err(err) => match &err.kind {
-                        crate::net::NetKind::Stopped(crate::Stopped::Deadline { .. })
+                    Err(err) => match super::net_stop(&err.kind) {
+                        Some(crate::Stopped::Deadline { .. })
                             if own_timeout =>
                         {
                             Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                                 RaceOutcome::Second(()),
                             ))))
                         }
-                        _ => {
+                        None
+                        | Some(crate::Stopped::Deadline { .. })
+                        | Some(crate::Stopped::Cancelled { .. })
+                        | Some(crate::Stopped::OutOfMemory { .. })
+                        | Some(crate::Stopped::Stalled { .. }) => {
                             self.last_net_err = Some(err);
                             Ok(deliver(Perform::Answered(HttpStepAns::RecvOrTimeout(
                                 RaceOutcome::First(Err(TransportError::ReadFailed)),

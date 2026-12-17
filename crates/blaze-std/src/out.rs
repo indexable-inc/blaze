@@ -404,13 +404,13 @@ impl<'a> Held<'a> {
     /// because this is on the hosted hello's path and every helper is one more function the
     /// new compiler must build (ladder README, "What the hosted hello executes").
     fn hand(&mut self, end: bool) {
-        if let None = self.failed
-            && (self.len > 0 || (end && self.handed))
-        {
-            if let Err(error) = self.out.hand(self.cx, &self.bytes[..self.len], end) {
-                self.failed = Some(error);
+        if let None = self.failed {
+            if self.len > 0 || (end && self.handed) {
+                if let Err(error) = self.out.hand(self.cx, &self.bytes[..self.len], end) {
+                    self.failed = Some(error);
+                }
+                self.handed = true;
             }
-            self.handed = true;
         }
         self.len = 0;
     }

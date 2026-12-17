@@ -183,18 +183,16 @@ impl core::ops::Deref for TempDir {
 }
 
 impl Drop for TempDir {
-    #[expect(
-        clippy::print_stderr,
-        reason = "a drop returns nothing and must not panic: a directory left behind is said on stderr, \
-                  the one place blaze-core, which has no tracing, can say it"
-    )]
     fn drop(&mut self) {
-        // A directory already gone is what drop wants; anything else is said, not hidden, and
-        // never panics a drop.
+        use std::io::Write;
+
         match std::fs::remove_dir_all(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("blaze: {} could not be removed: {e}", self.path.display()),
+            Err(e) => {
+                // Drop may already be unwinding. A failed diagnostic must not panic.
+                let _ = writeln!(io::stderr().lock(), "blaze: {} could not be removed: {e}", self.path.display());
+            }
         }
     }
 }

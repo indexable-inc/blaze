@@ -251,11 +251,11 @@ impl Cut {
     /// The next whole answer in `bytes`, which is moved past what it took; `None` once all of
     /// them are taken, a part of one at their end kept.
     pub(super) fn next(&mut self, bytes: &mut &[u8]) -> Option<Answer> {
-        if self.len == 0
-            && let Some((record, rest)) = bytes.split_first_chunk::<{ Answer::LEN }>()
-        {
-            *bytes = rest;
-            return Some(Answer::from_bytes(*record));
+        if self.len == 0 {
+            if let Some((record, rest)) = bytes.split_first_chunk::<{ Answer::LEN }>() {
+                *bytes = rest;
+                return Some(Answer::from_bytes(*record));
+            }
         }
         let take = (Answer::LEN - self.len).min(bytes.len());
         self.carry[self.len..self.len + take].copy_from_slice(&bytes[..take]);

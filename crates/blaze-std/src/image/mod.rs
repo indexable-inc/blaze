@@ -108,8 +108,9 @@ impl<A: Allocator> Image<A> {
         if !(1..=MAX_SIDE).contains(&height) {
             return Err(ImageError::Header { field: "height", value: height });
         }
-        let expected =
-            u64::from(width) * u64::from(height) * u64::from(color.channels()) * u64::from(depth.bytes());
+        let stride = u64::from(width) * u64::from(color.channels()) * u64::from(depth.bytes());
+        // The full product can exceed u64. No byte vector can match the saturated size.
+        let expected = stride.saturating_mul(u64::from(height));
         if expected != pixels.len() as u64 {
             return Err(ImageError::Pixels { width, height, color, depth, expected, got: pixels.len() as u64 });
         }

@@ -487,13 +487,32 @@ fn step(cx: &Cx, line: &Line) -> Cx {
     cx.until(line.clock.after(line.wire.wait_most))
 }
 
+fn net_stop(kind: &NetKind) -> Option<&Stopped> {
+    match kind {
+        NetKind::Stopped(stop) => Some(stop),
+        NetKind::NotAllowed
+        | NetKind::PeerNotAllowed { .. }
+        | NetKind::NotStream
+        | NetKind::Unavailable(_)
+        | NetKind::Datagrams(_)
+        | NetKind::NoLookup
+        | NetKind::NoSuchName
+        | NetKind::OverLimit(_)
+        | NetKind::Unending { .. }
+        | NetKind::Driver(_)
+        | NetKind::Transport(_)
+        | NetKind::Answered(_) => None,
+    }
+}
+
 /// `error` of a step under `wait`, a child of `cx`: [`HttpKind::Silent`] when it is the step's
 /// own deadline that passed, not `cx`'s.
 fn waited(cx: &Cx, wait: &Cx, wire: Wire, error: NetError) -> HttpKind {
     let own = wait.deadline() != cx.deadline();
-    match error.kind {
-        NetKind::Stopped(Stopped::Deadline { .. }) if own => HttpKind::Silent { waited: wire.wait_most },
-        _ => HttpKind::Net(error),
+    if own && matches!(net_stop(&error.kind), Some(Stopped::Deadline { .. })) {
+        HttpKind::Silent { waited: wire.wait_most }
+    } else {
+        HttpKind::Net(error)
     }
 }
 

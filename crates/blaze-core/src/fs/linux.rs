@@ -111,11 +111,15 @@ pub(crate) fn read_full(
     into: &mut [u8],
     at: u64,
 ) -> Result<usize, Errno> {
+    if !crate::valid_positional_span(at, into.len()) {
+        return Err(Errno::Inval);
+    }
     let mut read = 0;
     // Bounded: every pass reads at least one byte or ends the loop.
     while let Some(left) = into.get_mut(read..).filter(|left| !left.is_empty()) {
         match uninterrupted(|| calls.pread(fd, left, at + read as u64))? {
             0 => break,
+            n if n > left.len() => return Err(Errno::Io),
             n => read += n,
         }
     }
@@ -131,6 +135,9 @@ pub(crate) fn write_all(
     at: Option<u64>,
     plant: Plant,
 ) -> io::Result<()> {
+    if at.is_some_and(|offset| !crate::valid_positional_span(offset, bytes.len())) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let mut written = 0;
     // Bounded: every pass writes at least one byte or ends the loop.
     while let Some(left) = bytes.get(written..).filter(|left| !left.is_empty()) {
@@ -141,6 +148,9 @@ pub(crate) fn write_all(
         .map_err(|errno| os_error(errno, plant))?;
         if wrote == 0 {
             return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        if wrote > left.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "write exceeded source"));
         }
         written += wrote;
         #[cfg(test)]
@@ -155,7 +165,9 @@ pub(crate) fn write_all(
 pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
     let file = open(path, OpenFlags::READ, Plant::None)?;
     // alloc: the read's payload.
-    let mut bytes = vec![0; len];
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    bytes.resize(len, 0);
     let read = read_full(&Kernel, file.fd(), &mut bytes, at)
         .map_err(|errno| os_error(errno, Plant::None))?;
     bytes.truncate(read);

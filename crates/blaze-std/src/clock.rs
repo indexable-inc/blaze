@@ -83,7 +83,7 @@ impl Wall {
     }
 
     pub fn subsec_nanos(self) -> u32 {
-        (self.ns % 1_000_000_000) as u32
+        self.since_epoch().subsec_nanos()
     }
 
     /// Time since the Unix epoch: std's `SystemTime::now().duration_since(UNIX_EPOCH)`, which

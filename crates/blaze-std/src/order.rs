@@ -423,8 +423,9 @@ pub fn check_ord_laws<T: Copy, O: OrdStrategy<T> + ?Sized>(
                 let ac = ord.cmp(&a, &c);
                 let violated = match (ab, bc) {
                     (Ordering::Equal, Ordering::Equal) => ac != Ordering::Equal,
-                    (Ordering::Less, _) | (_, Ordering::Less) => ac != Ordering::Less,
-                    _ => false,
+                    (Ordering::Less, Ordering::Less | Ordering::Equal)
+                    | (Ordering::Equal, Ordering::Less) => ac != Ordering::Less,
+                    (Ordering::Greater, _) | (_, Ordering::Greater) => false,
                 };
                 if violated {
                     return Err(OrdLawViolation::NotTransitive { a, b, c, ab, bc, ac });
@@ -608,10 +609,11 @@ impl<'a, K, V, H: HashStrategy<K>> StrategyMap<'a, K, V, H> {
 
     fn grow_if_needed(&mut self) {
         let cap = self.buckets.len();
-        if cap == 0 || (self.len + self.tombstones + 1) * 4 >= cap * 3 {
+        // A nonempty table has power-of-two capacity >= 8, so quarters are exact.
+        if cap == 0 || self.len + self.tombstones + 1 >= cap - cap / 4 {
             let new_cap = if cap == 0 {
                 8
-            } else if self.len * 4 < cap {
+            } else if self.len < cap / 4 {
                 // Rehash in place to clear tombstones without doubling unnecessarily.
                 cap
             } else {
@@ -689,7 +691,7 @@ impl<'a, K, V, H: HashStrategy<K>> StrategyMap<'a, K, V, H> {
         let ix = self.find_slot(hash, key)?;
         match &self.buckets[ix] {
             Bucket::Occupied { value, .. } => Some(value),
-            _ => None,
+            Bucket::Empty | Bucket::Tombstone => None,
         }
     }
 
@@ -700,7 +702,7 @@ impl<'a, K, V, H: HashStrategy<K>> StrategyMap<'a, K, V, H> {
         let ix = self.find_slot(hash, key)?;
         match &mut self.buckets[ix] {
             Bucket::Occupied { value, .. } => Some(value),
-            _ => None,
+            Bucket::Empty | Bucket::Tombstone => None,
         }
     }
 
@@ -719,7 +721,7 @@ impl<'a, K, V, H: HashStrategy<K>> StrategyMap<'a, K, V, H> {
         self.tombstones += 1;
         match prev {
             Bucket::Occupied { value, .. } => Some(value),
-            _ => None,
+            Bucket::Empty | Bucket::Tombstone => None,
         }
     }
 }

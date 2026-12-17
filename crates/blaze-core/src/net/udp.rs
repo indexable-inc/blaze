@@ -346,15 +346,17 @@ const C_INT_LEN: usize = size_of::<c_int>();
 fn decode_byte_or_int(payload: &[u8]) -> Option<u8> {
     if payload.len() == 1 {
         Some(payload[0])
-    } else if let Some(&bytes) = payload.first_chunk::<C_INT_LEN>() {
-        Some(c_int::from_ne_bytes(bytes) as u8)
     } else {
-        None
+        decode_int_as_u8(payload)
     }
 }
 
 fn decode_int_as_u8(payload: &[u8]) -> Option<u8> {
-    payload.first_chunk::<C_INT_LEN>().map(|&bytes| c_int::from_ne_bytes(bytes) as u8)
+    let &bytes = payload.first_chunk::<C_INT_LEN>()?;
+    match u8::try_from(c_int::from_ne_bytes(bytes)) {
+        Ok(byte) => Some(byte),
+        Err(_) => None,
+    }
 }
 
 fn decode(msg: &net::msghdr) -> Said {
@@ -538,7 +540,8 @@ fn send_into(
         };
         let error = match sent {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmmsg sent 0 datagrams")),
-            Ok(n) => return Ok(messages.after[n - 1]),
+            Ok(n) if n <= messages.len => return Ok(messages.after[n - 1]),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "sendmmsg exceeded message count")),
             Err(error) => io::Error::from_raw_os_error(i32::from(error.raw())),
         };
         if error.kind() != io::ErrorKind::Interrupted {
@@ -620,7 +623,8 @@ fn send_into(
         let sent =
             unsafe { sendmsg_x(socket.as_raw_fd(), xs.as_ptr(), messages.len as c_uint, 0) };
         match sent {
-            n if n > 0 => return Ok(messages.after[n as usize - 1]),
+            n if n > 0 && n as usize <= messages.len => return Ok(messages.after[n as usize - 1]),
+            n if n > 0 => return Err(io::Error::new(io::ErrorKind::InvalidData, "sendmsg_x exceeded message count")),
             0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg_x sent 0 datagrams")),
             _ => {
                 let error = io::Error::last_os_error();
@@ -637,6 +641,9 @@ fn send_into(
 /// socket asked for them, the address it arrived at where it asked, and whether the slot cut
 /// it short.
 pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::Result<usize> {
+    if let Some(why) = slots.refused(false) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
     let (most, size) = (usize::from(slots.most).min(MESSAGES), slots.size as usize);
     batch.clear();
     batch.bytes.reserve(most * size);
@@ -660,6 +667,9 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
         // outside the mutable borrows passed to the syscall adapter.
         recv_into(socket, &mut messages.msgs, &mut messages.got, most)?
     };
+    if messages.msgs[..got].iter().any(|msg| msg.msg_controllen as usize > CONTROL) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP control data exceeds its buffer"));
+    }
     let base = batch.bytes.spare_capacity_mut().as_mut_ptr();
     // Each message's bytes moved down to follow the last's, so the batch's bytes are its runs
     // end to end; a move to a lower address, which `ptr::copy` makes whole however they
@@ -714,6 +724,7 @@ fn recv_into(
             )
         };
         match got {
+            Ok(n) if n > most => return Err(io::Error::new(io::ErrorKind::InvalidData, "recvmmsg exceeded message count")),
             Ok(n) => {
                 for (at, mmsg) in mmsgs[..n].iter().enumerate() {
                     // The kernel's view of the header: its address and control lengths.
@@ -754,6 +765,9 @@ fn recv_into(
         let got =
             unsafe { recvmsg_x(socket.as_raw_fd(), xs.as_mut_ptr(), most as c_uint, 0) };
         match got {
+            n if n >= 0 && n as usize > most => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "recvmsg_x exceeded message count"));
+            }
             n if n >= 0 => {
                 let n = n as usize;
                 for (at, x) in xs[..n].iter().enumerate() {

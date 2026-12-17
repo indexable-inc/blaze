@@ -134,8 +134,8 @@ pub(crate) fn build_hunks<'a, A: Allocator + Copy>(
         let first_change_op = change_indices.get(group_start).copied().unwrap_or(0);
         let last_change_op = change_indices.get(group_end).copied().unwrap_or(0);
 
-        let (lead_old_start, lead_new_start, lead_len) = if first_change_op > 0
-            && let Some(&Op::Equal { old_start, new_start, len }) = ops.get(first_change_op - 1)
+        let preceding = first_change_op.checked_sub(1).and_then(|idx| ops.get(idx));
+        let (lead_old_start, lead_new_start, lead_len) = if let Some(&Op::Equal { old_start, new_start, len }) = preceding
         {
             let take = len.min(context);
             (old_start + len - take, new_start + len - take, take)
@@ -460,7 +460,6 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
             let add_end = i;
             let del_count = del_end - del_start;
             let add_count = add_end - add_start;
-            let paired = del_count.min(add_count);
 
             // Render deleted lines, word-diffing paired indices against their corresponding `+` line.
             for idx in 0..del_count {
@@ -468,9 +467,7 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
                 let (dl, d_nl) = strip_lf(dr);
                 let d_body = dl.strip_prefix('-').unwrap_or(dl);
                 write!(out, "{}", DEL.paint('-'))?;
-                if idx < paired
-                    && let Some(&ar) = raw_lines.get(add_start + idx)
-                {
+                if let Some(&ar) = raw_lines.get(add_start..add_end).and_then(|lines| lines.get(idx)) {
                     let (al, _) = strip_lf(ar);
                     let a_body = al.strip_prefix('+').unwrap_or(al);
                     if let Ok(word_changes) = super::words(
@@ -508,9 +505,7 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
                 let (al, a_nl) = strip_lf(ar);
                 let a_body = al.strip_prefix('+').unwrap_or(al);
                 write!(out, "{}", ADD.paint('+'))?;
-                if idx < paired
-                    && let Some(&dr) = raw_lines.get(del_start + idx)
-                {
+                if let Some(&dr) = raw_lines.get(del_start..del_end).and_then(|lines| lines.get(idx)) {
                     let (dl, _) = strip_lf(dr);
                     let d_body = dl.strip_prefix('-').unwrap_or(dl);
                     if let Ok(word_changes) = super::words(
@@ -614,9 +609,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
             || line.starts_with("old mode ")
             || line.starts_with("new mode ")
         {
-            if let Some(patch) = current.take()
-                && (!patch.hunks.is_empty() || patch.old_name.is_some())
-            {
+            if let Some(patch) = current.take().filter(|p| !p.hunks.is_empty() || p.old_name.is_some()) {
                 patches
                     .try_push(patch)
                     .map_err(|_| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory })?;
@@ -626,9 +619,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
         }
 
         if let Some(old_rest) = line.strip_prefix("--- ") {
-            if let Some(patch) = current.take()
-                && (!patch.hunks.is_empty() || patch.old_name.is_some())
-            {
+            if let Some(patch) = current.take().filter(|p| !p.hunks.is_empty() || p.old_name.is_some()) {
                 patches
                     .try_push(patch)
                     .map_err(|_| ParsePatchError { line: line_no, why: ParseWhy::OutOfMemory })?;
@@ -683,7 +674,7 @@ pub(crate) fn parse_multi_patch<'a, A: Allocator + Copy>(
                             old_no_newline = true;
                             new_no_newline = true;
                         }
-                        _ => {
+                        Some(_) | None => {
                             return Err(ParsePatchError {
                                 line: cur_line_no,
                                 why: ParseWhy::UnexpectedNoNewlineMarker,
@@ -973,27 +964,26 @@ fn find_hunk_position<B: Allocator>(
     reverse: bool,
     hunk_idx: usize,
 ) -> Result<usize, ApplyPatchError> {
-    if ideal_pos >= cursor
-        && ideal_pos + src_count <= base_lines.len()
-        && hunk_matches_at(base_lines, ideal_pos, hunk, src_no_nl, reverse)
-    {
-        return Ok(ideal_pos);
-    }
-
-    for delta in 1..=max_offset {
-        if let Some(pos) = ideal_pos.checked_add(delta)
-            && pos >= cursor
-            && pos + src_count <= base_lines.len()
-            && hunk_matches_at(base_lines, pos, hunk, src_no_nl, reverse)
-        {
-            return Ok(pos);
-        }
-        if let Some(pos) = ideal_pos.checked_sub(delta)
-            && pos >= cursor
-            && pos + src_count <= base_lines.len()
-            && hunk_matches_at(base_lines, pos, hunk, src_no_nl, reverse)
-        {
-            return Ok(pos);
+    // Intersect the search window with positions where the source fits. Both
+    // the header position and the offset limit may be as large as usize::MAX.
+    if let Some(last) = base_lines.len().checked_sub(src_count) {
+        let lo = cursor.max(ideal_pos.saturating_sub(max_offset));
+        let hi = last.min(ideal_pos.saturating_add(max_offset));
+        if lo <= hi {
+            let center = ideal_pos.clamp(lo, hi);
+            if hunk_matches_at(base_lines, center, hunk, src_no_nl, reverse) {
+                return Ok(center);
+            }
+            let left = center - lo;
+            let right = hi - center;
+            for delta in 1..=left.max(right) {
+                if delta <= right && hunk_matches_at(base_lines, center + delta, hunk, src_no_nl, reverse) {
+                    return Ok(center + delta);
+                }
+                if delta <= left && hunk_matches_at(base_lines, center - delta, hunk, src_no_nl, reverse) {
+                    return Ok(center - delta);
+                }
+            }
         }
     }
 

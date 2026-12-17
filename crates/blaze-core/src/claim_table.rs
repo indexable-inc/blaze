@@ -365,7 +365,9 @@ impl<A: Allocator> ClaimTable<A> {
                                 slot.state.store(state(RESERVING, me.0), SeqCst);
                                 true
                             }
-                            _ => slot.state.compare_exchange(word, state(RESERVING, me.0), SeqCst, SeqCst).is_ok(),
+                            ClaimPlant::None | ClaimPlant::WalkBeforeEdge | ClaimPlant::CloseByLoad => {
+                                slot.state.compare_exchange(word, state(RESERVING, me.0), SeqCst, SeqCst).is_ok()
+                            }
                         };
                         if !reserved {
                             // Another task reserved it first: look at it again.
@@ -435,7 +437,7 @@ impl<A: Allocator> ClaimTable<A> {
                 row.waiting_on.store(edge, SeqCst);
                 cycle
             }
-            _ => {
+            ClaimPlant::None | ClaimPlant::ReserveByStore | ClaimPlant::CloseByLoad => {
                 row.waiting_on.store(edge, SeqCst);
                 self.closes(at, me)
             }
@@ -472,7 +474,7 @@ impl<A: Allocator> ClaimTable<A> {
                 slot.waiters.store(CLOSED, SeqCst);
                 head
             }
-            _ => slot.waiters.swap(CLOSED, SeqCst),
+            ClaimPlant::None | ClaimPlant::ReserveByStore | ClaimPlant::WalkBeforeEdge => slot.waiters.swap(CLOSED, SeqCst),
         }
     }
 

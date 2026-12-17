@@ -414,7 +414,18 @@ pub(super) fn fs_err_to_fault(call: &'static str, err: crate::fs::FsError) -> Fa
         crate::fs::FsKind::NotFound => Fault::Host { call, code: 2 },
         crate::fs::FsKind::IsADirectory => Fault::Host { call, code: 21 },
         crate::fs::FsKind::NotADirectory => Fault::Host { call, code: 20 },
-        _ => Fault::Host { call, code: 5 },
+        crate::fs::FsKind::Exists
+        | crate::fs::FsKind::OverQuota(_)
+        | crate::fs::FsKind::Stale { .. }
+        | crate::fs::FsKind::Moved { .. }
+        | crate::fs::FsKind::Driver(_)
+        | crate::fs::FsKind::Answered(_)
+        | crate::fs::FsKind::Reserve(_)
+        | crate::fs::FsKind::Reserving(_)
+        | crate::fs::FsKind::TooLong { .. }
+        | crate::fs::FsKind::Confined(_)
+        | crate::fs::FsKind::NoRootDescriptor
+        | crate::fs::FsKind::TwoContents { .. } => Fault::Host { call, code: 5 },
     }
 }
 
@@ -540,7 +551,19 @@ impl VerifiedExecError {
             crate::fs::FsKind::Stopped(s) => VerifiedExecError::Stopped(s),
             crate::fs::FsKind::NotFound => VerifiedExecError::NotFound,
             crate::fs::FsKind::IsADirectory => VerifiedExecError::NotRegular,
-            _ => VerifiedExecError::Os { call: "bstd::fs read", errno: blaze_sys::Errno::Io },
+            crate::fs::FsKind::NotADirectory
+            | crate::fs::FsKind::Exists
+            | crate::fs::FsKind::OverQuota(_)
+            | crate::fs::FsKind::Stale { .. }
+            | crate::fs::FsKind::Moved { .. }
+            | crate::fs::FsKind::Driver(_)
+            | crate::fs::FsKind::Answered(_)
+            | crate::fs::FsKind::Reserve(_)
+            | crate::fs::FsKind::Reserving(_)
+            | crate::fs::FsKind::TooLong { .. }
+            | crate::fs::FsKind::Confined(_)
+            | crate::fs::FsKind::NoRootDescriptor
+            | crate::fs::FsKind::TwoContents { .. } => VerifiedExecError::Os { call: "bstd::fs read", errno: blaze_sys::Errno::Io },
         }
     }
 }
@@ -695,11 +718,11 @@ impl<T> ReaperCore<T> {
     /// recover items queued during an earlier transient `thread::spawn` failure).
     pub fn take_spawnable(&mut self) -> Option<T> {
         let cap = self.effective_cap();
-        if self.active < cap
-            && let Some(item) = self.pending.pop_front()
-        {
-            self.active += 1;
-            return Some(item);
+        if self.active < cap {
+            if let Some(item) = self.pending.pop_front() {
+                self.active += 1;
+                return Some(item);
+            }
         }
         None
     }
@@ -844,12 +867,12 @@ impl<T> StandbyReaperCore<T> {
 
     /// Polls for the next action for a parked `idle` worker under the pool lock.
     pub fn worker_poll(&mut self) -> StandbyWorkerStep<T> {
-        if self.active < self.max_workers
-            && let Some(item) = self.pending.pop_front()
-        {
-            self.idle = self.idle.saturating_sub(1);
-            self.active += 1;
-            return StandbyWorkerStep::Work(item);
+        if self.active < self.max_workers {
+            if let Some(item) = self.pending.pop_front() {
+                self.idle = self.idle.saturating_sub(1);
+                self.active += 1;
+                return StandbyWorkerStep::Work(item);
+            }
         }
         let exit_now = match self.plant {
             StandbyReaperPlant::None => self.pending.is_empty() && self.idle > self.needed_standby(),
@@ -1089,7 +1112,7 @@ impl<'a> HermeticSpec<'a> {
         let mut last: Option<&str> = None;
         let mut epoch: Option<&str> = None;
         for (at, &(key, value)) in opts.env.iter().enumerate() {
-            let at = at as u32;
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
             if key.is_empty() || key.bytes().any(|b| b == b'=' || b == 0) || value.bytes().any(|b| b == 0) {
                 return refuse(Fault::EnvSpelling { at });
             }
@@ -1105,7 +1128,8 @@ impl<'a> HermeticSpec<'a> {
             (ClockSpec::Fixed { unix_secs }, Some(value)) if parse_u64(value) == Some(unix_secs) => {}
             (ClockSpec::NeverAsks, None) => {}
             (ClockSpec::InvalidEnv, Some(value)) if opts.level == Level::Inputs && parse_u64(value).is_none() => {}
-            _ => return refuse(Fault::ClockNotInEnv),
+            (ClockSpec::Fixed { .. } | ClockSpec::InvalidEnv, Some(_) | None)
+            | (ClockSpec::NeverAsks, Some(_)) => return refuse(Fault::ClockNotInEnv),
         }
         if opts.level == Level::Inputs && opts.budget.steps.is_some() {
             return refuse(Fault::StepsNotMetered);
@@ -1124,12 +1148,12 @@ impl<'a> HermeticSpec<'a> {
         }
         for (at, folder) in opts.helper_folders.iter().enumerate() {
             if mount_under(opts.mounts, folder.as_bytes()).is_none_or(|(root, _)| root != output) {
-                return refuse(Fault::HelperFolderOutside { at: at as u32 });
+                return refuse(Fault::HelperFolderOutside { at: u32::try_from(at).unwrap_or(u32::MAX) });
             }
         }
         for (at, channel) in opts.channels.iter().enumerate() {
             if !channel.starts_with('/') || mount_under(opts.mounts, channel.as_bytes()).is_some() {
-                return refuse(Fault::ChannelUnderRoot { at: at as u32 });
+                return refuse(Fault::ChannelUnderRoot { at: u32::try_from(at).unwrap_or(u32::MAX) });
             }
         }
         Ok(HermeticSpec {
@@ -1305,7 +1329,7 @@ pub struct Output<'o> {
 #[blaze::linear]
 pub struct Outputs {
     text: Vec<u8>,
-    rows: Vec<(u32, u32, Digest, u64)>,
+    rows: Vec<(usize, usize, Digest, u64)>,
 }
 
 impl DropWith<Alloc<'_>> for Outputs {
@@ -1325,17 +1349,17 @@ impl Outputs {
         if self.rows.len() >= most as usize {
             return Err(Fault::OutputsOver { most });
         }
-        let at = self.text.len() as u32;
+        let at = self.text.len();
         let bytes = path.as_str().as_bytes();
         self.text.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
-        self.rows.try_push((at, bytes.len() as u32, digest, len)).map_err(|_| Fault::OutOfMemory)?;
+        self.rows.try_push((at, self.text.len(), digest, len)).map_err(|_| Fault::OutOfMemory)?;
         Ok(())
     }
 
     pub(crate) fn sort(&mut self) {
         let text = &self.text;
         self.rows.sort_unstable_by(|a, b| {
-            text[a.0 as usize..(a.0 + a.1) as usize].cmp(&text[b.0 as usize..(b.0 + b.1) as usize])
+            text[a.0..a.1].cmp(&text[b.0..b.1])
         });
     }
 
@@ -1354,8 +1378,8 @@ impl Outputs {
 
     /// Each file, in byte order of its path.
     pub fn entries(&self) -> impl Iterator<Item = Output<'_>> + '_ {
-        self.rows.iter().map(|&(at, len, digest, size)| {
-            let bytes = &self.text[at as usize..(at + len) as usize];
+        self.rows.iter().map(|&(at, end, digest, size)| {
+            let bytes = &self.text[at..end];
             // The text was a `RelPath`'s when pushed: valid by construction.
             let path = RelPath::from_bytes(bytes, u32::MAX).expect("blaze-std hermetic outputs: a row's text was a `RelPath` when pushed");
             Output { path, digest, len: size }
@@ -1825,7 +1849,7 @@ pub fn confinement<'a, 's>(spec: &'s HermeticSpec<'s>, files: &'s dyn RootFiles,
         let mut digits = [0u8; 20];
         put(b"RLIMIT_CPU ")?;
         // As landlock.rs's `prepare` sets it: whole seconds, rounded up, at least one.
-        let seconds = budget.cpu.as_secs() + u64::from(budget.cpu.subsec_nanos() > 0);
+        let seconds = budget.cpu.as_secs().saturating_add(u64::from(budget.cpu.subsec_nanos() > 0));
         put(machine::decimal(seconds.max(1), &mut digits).as_bytes())?;
         put(b" s each process; RLIMIT_AS ")?;
         put(machine::decimal(budget.memory, &mut digits).as_bytes())?;

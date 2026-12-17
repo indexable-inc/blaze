@@ -192,9 +192,9 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let lock_count = self.locks.reclaim_cancelled(self.task, |lk| leaked_locks.push(lk));
 
         let mut first_error = None;
-        let mut unconfirmed = 0;
+        let mut unconfirmed = 0u32;
         let mut record = |result: Result<u32, DriverHandlerError>| match result {
-            Ok(count) => unconfirmed += count,
+            Ok(count) => unconfirmed = unconfirmed.saturating_add(count),
             Err(error) => {
                 first_error.get_or_insert(error);
             }
@@ -223,7 +223,11 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             return Err(error);
         }
 
-        let total = file_count + conn_count + listener_count + socket_count + lock_count;
+        let total = file_count
+            .saturating_add(conn_count)
+            .saturating_add(listener_count)
+            .saturating_add(socket_count)
+            .saturating_add(lock_count);
         let count = match exit {
             ExitKind::Cancelled => unconfirmed,
             ExitKind::Normal => total,

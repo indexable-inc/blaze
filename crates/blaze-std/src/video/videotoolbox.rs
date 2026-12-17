@@ -93,7 +93,8 @@ unsafe extern "C-unwind" fn encoded(
     // the session (`Live`, its first field) before the outbox can drop, and no callback runs
     // after Invalidate returns. Lock is Sync, so the encoder's threads may share it.
     let outbox = unsafe { &*refcon.cast_const().cast::<Lock<Outbox>>() };
-    let time = frame.addr() as i64;
+    // The refcon carries the signed timestamp's bits, including negative times.
+    let time = i64::from_ne_bytes((frame.addr() as u64).to_ne_bytes());
     let result = if status != 0 {
         Err(VideoError::Platform { call: "VTCompressionOutputCallback", status })
     } else if flags.contains(VTEncodeInfoFlags::FrameDropped) {
@@ -109,7 +110,7 @@ unsafe extern "C-unwind" fn encoded(
     let mut outbox = outbox.lock();
     // alloc: the outbox's ring, on the encoder's thread, which has no caller's allocator.
     outbox.ready.push_back(result);
-    outbox.done += 1;
+    outbox.done = outbox.done.saturating_add(1);
 }
 
 /// A CoreFoundation or VideoToolbox status, as a result naming the call.
@@ -302,6 +303,9 @@ impl Session {
         if self.last_time.is_some_and(|last| at <= last) {
             return Err(VideoError::Frame { time: at, why: "its time is not after the frame before" });
         }
+        let sent = self.sent.checked_add(1).ok_or(VideoError::Frame { time: at, why: "too many frames" })?;
+        let refcon = usize::try_from(u64::from_ne_bytes(at.to_ne_bytes()))
+            .map_err(|_| VideoError::Frame { time: at, why: "its time cannot fit the callback context" })?;
         let buffer = self.pixel_buffer(at)?;
         self.copy_in(&buffer, frame)?;
         tag(&buffer, self.colour);
@@ -315,24 +319,24 @@ impl Session {
                 pts,
                 duration,
                 None,
-                core::ptr::without_provenance_mut(at as usize),
+                core::ptr::without_provenance_mut(refcon),
                 core::ptr::null_mut(),
             )
         };
         checked("VTCompressionSessionEncodeFrame", status)?;
-        self.sent += 1;
+        self.sent = sent;
         self.last_time = Some(at);
         self.recent.push_back(at);
         // The bound on pool buffers held: when more than IN_FLIGHT frames are still inside,
         // have the encoder finish every frame up to the one sent IN_FLIGHT frames ago.
-        if self.recent.len() > IN_FLIGHT
-            && let Some(oldest) = self.recent.pop_front()
-        {
-            let done = self.outbox.lock().done;
-            if self.sent - done > IN_FLIGHT as u64 {
-                // SAFETY: a live session; a numeric time completes the frames up to it.
-                let status = unsafe { self.session.0.complete_frames(time(oldest, self.config.timescale)) };
-                checked("VTCompressionSessionCompleteFrames", status)?;
+        if self.recent.len() > IN_FLIGHT {
+            if let Some(oldest) = self.recent.pop_front() {
+                let done = self.outbox.lock().done;
+                if self.sent.saturating_sub(done) > IN_FLIGHT as u64 {
+                    // SAFETY: a live session; a numeric time completes the frames up to it.
+                    let status = unsafe { self.session.0.complete_frames(time(oldest, self.config.timescale)) };
+                    checked("VTCompressionSessionCompleteFrames", status)?;
+                }
             }
         }
         Ok(())
@@ -366,7 +370,9 @@ impl Session {
         for (index, (plane, rows)) in frame.planes().iter().zip(rows).enumerate() {
             let base = CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>();
             let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
-            if base.is_null() || stride < row || CVPixelBufferGetHeightOfPlane(buffer, index) < rows {
+            if base.is_null() || stride < row || CVPixelBufferGetHeightOfPlane(buffer, index) < rows
+                || stride > (isize::MAX as usize) / rows
+            {
                 copied = Err(VideoError::Frame { time: at, why: "the pool's buffer has a plane smaller than the frame's" });
                 break;
             }

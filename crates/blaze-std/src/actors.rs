@@ -1546,8 +1546,8 @@ impl<const CAP: usize> TimerQueue<CAP> {
         for entry in self.entries.iter().flatten() {
             let due = entry.due_ms();
             earliest = Some(match earliest {
-                Some(cur) if cur <= due => cur,
-                _ => due,
+                Some(cur) => cur.min(due),
+                None => due,
             });
         }
         earliest
@@ -1584,11 +1584,11 @@ impl<const CAP: usize> TimerQueue<CAP> {
         for (idx, slot) in self.entries.iter().enumerate() {
             let Some(entry) = slot else { continue };
             let due = entry.due_ms();
-            if now_ms >= due
-                && let Some(dst) = due_list.get_mut(due_count)
-            {
-                *dst = (due, entry.id, idx);
-                due_count += 1;
+            if now_ms >= due {
+                if let Some(dst) = due_list.get_mut(due_count) {
+                    *dst = (due, entry.id, idx);
+                    due_count += 1;
+                }
             }
         }
         let due_slice = &mut due_list[..due_count];
@@ -3487,7 +3487,7 @@ impl<
         if slot.closed {
             return Err(TcpError::ConnectionClosed { conn });
         }
-        if slot.client_to_server.len() + bytes.len() > BUF_CAP {
+        if bytes.len() > BUF_CAP.saturating_sub(slot.client_to_server.len()) {
             return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
         }
         for &b in bytes {
@@ -3584,12 +3584,13 @@ impl<
             Ok(Some(reason))
         } else if slot.cancel.is_cancelled() {
             Ok(Some(ScopeShutdownReason::Cancelled))
-        } else if let Some(deadline) = slot.deadline
-            && deadline.passed(now)
-        {
-            Ok(Some(ScopeShutdownReason::Deadline { at_ms: deadline_to_ms(deadline) }))
         } else {
-            Ok(None)
+            match slot.deadline {
+                Some(deadline) if deadline.passed(now) => {
+                    Ok(Some(ScopeShutdownReason::Deadline { at_ms: deadline_to_ms(deadline) }))
+                }
+                Some(_) | None => Ok(None),
+            }
         }
     }
 
@@ -3634,10 +3635,10 @@ impl<
     }
 
     fn signal_actor_shutdown(&mut self, actor: ActorId, reason: ScopeShutdownReason) {
-        if let Some(slot) = self.actors.iter_mut().flatten().find(|a| a.id == actor)
-            && slot.shutdown_reason.is_none()
-        {
-            slot.shutdown_reason = Some(reason);
+        if let Some(slot) = self.actors.iter_mut().flatten().find(|a| a.id == actor) {
+            if slot.shutdown_reason.is_none() {
+                slot.shutdown_reason = Some(reason);
+            }
         }
     }
 
@@ -3792,7 +3793,7 @@ impl<
         match slot.owner {
             Some(owner) if owner == caller => {
                 slot.owner = Some(target_id);
-                slot.rebind_count += 1;
+                slot.rebind_count = slot.rebind_count.saturating_add(1);
                 Ok(())
             }
             Some(owner) => Err(TcpError::NotOwner { conn, caller, owner }),
@@ -3850,7 +3851,7 @@ impl<
             Some(owner) => return Err(TcpError::NotOwner { conn, caller, owner }),
             None => return Err(TcpError::UnknownConnection { conn }),
         }
-        if slot.server_to_client.len() + bytes.len() > BUF_CAP {
+        if bytes.len() > BUF_CAP.saturating_sub(slot.server_to_client.len()) {
             return Err(TcpError::BufferFull { conn, capacity: BUF_CAP });
         }
         for &b in bytes {
@@ -4336,7 +4337,12 @@ impl<
             slot.slice_ram_bytes = 0;
             slot.lifecycle = match reason {
                 ExitReason::Hibernated => ActorLifecycle::Hibernated,
-                other => ActorLifecycle::Stopped(other),
+                ExitReason::Normal
+                | ExitReason::Stopped
+                | ExitReason::Killed
+                | ExitReason::OutOfFuel
+                | ExitReason::Panicked
+                | ExitReason::Migrated => ActorLifecycle::Stopped(reason),
             };
             slot.restart_gen
         };
@@ -4346,15 +4352,15 @@ impl<
         let mut watcher_count = 0usize;
         let retire_monitor = reason.is_terminal();
         for slot in &mut self.monitors {
-            if let Some(mon) = slot.as_ref()
-                && mon.target == target
-            {
-                if watcher_count < SIM_DEFAULT_MAX_MONITORS {
-                    watchers[watcher_count] = Some(mon.watcher);
-                    watcher_count += 1;
-                }
-                if retire_monitor {
-                    *slot = None;
+            if let Some(mon) = slot.as_ref() {
+                if mon.target == target {
+                    if watcher_count < SIM_DEFAULT_MAX_MONITORS {
+                        watchers[watcher_count] = Some(mon.watcher);
+                        watcher_count += 1;
+                    }
+                    if retire_monitor {
+                        *slot = None;
+                    }
                 }
             }
         }

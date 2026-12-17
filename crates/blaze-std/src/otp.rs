@@ -681,12 +681,10 @@ pub mod pem {
             let Ok(n) = STANDARD.encode_into(chunk, &mut line_buf) else {
                 return Err(PemError::Write(fmt::Error));
             };
-            if let Some(encoded_bytes) = line_buf.get(..n)
-                && let Ok(text) = core::str::from_utf8(encoded_bytes)
-            {
-                out.write_str(text)?;
-                out.write_char('\n')?;
-            }
+            let encoded_bytes = line_buf.get(..n).ok_or(PemError::Write(fmt::Error))?;
+            let text = core::str::from_utf8(encoded_bytes).map_err(|_| PemError::Write(fmt::Error))?;
+            out.write_str(text)?;
+            out.write_char('\n')?;
         }
 
         out.write_str("-----END ")?;
@@ -828,7 +826,7 @@ fn dynamic_truncate(mac: &[u8], digits: u8, plant_missing_msb_mask: bool) -> Res
     let offset = usize::from(last & 0x0f);
     let [b0, b1, b2, b3] = match mac.get(offset..offset + 4) {
         Some(&[x0, x1, x2, x3]) => [x0, x1, x2, x3],
-        _ => [0, 0, 0, 0],
+        Some(_) | None => [0, 0, 0, 0],
     };
     let top = if plant_missing_msb_mask { b0 } else { b0 & 0x7f };
     let bin_code = u32::from_be_bytes([top, b1, b2, b3]);

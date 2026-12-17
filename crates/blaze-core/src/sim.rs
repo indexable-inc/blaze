@@ -792,9 +792,24 @@ pub struct Sim {
     inject: every_cut::Inject,
 }
 
+/// Inclusive draw, including the full u64 domain where the count cannot fit.
+fn draw_through(rng: &mut Rng, last: u64) -> u64 {
+    match last.checked_add(1) {
+        Some(bound) => rng.below(bound),
+        None => rng.next_u64(),
+    }
+}
+
 /// A delay drawn up to the simulation's latency.
-fn latency(rng: &mut Rng, faults: &Faults) -> Duration {
-    Duration::from_nanos(rng.below(faults.max_latency.as_nanos() as u64 + 1))
+fn latency(rng: &mut Rng, max_delay: Duration) -> Duration {
+    Duration::from_nanos(draw_through(rng, u64::try_from(max_delay.as_nanos()).unwrap_or(u64::MAX)))
+}
+
+/// A simulated write may be materialized in a single byte vector.
+fn fits_image(at: u64, len: usize) -> bool {
+    usize::try_from(at)
+        .map(|start| start.checked_add(len).is_some_and(|end| isize::try_from(end).is_ok()))
+        .unwrap_or(false)
 }
 
 /// `at`, or later: after everything told of `a` or `b`.
@@ -825,6 +840,96 @@ fn file_mut<'a>(
         files.insert(name.share(), SimFile::default());
     }
     files.get_mut(name).expect("there now")
+}
+
+// Shared patterns keep the dispatchers and their handlers exhaustive over Effect.
+macro_rules! sim_effects {
+    (read) => {
+        (Effect::ReadAll { .. }
+        | Effect::Read { .. }
+        | Effect::ReadLink { .. }
+        | Effect::ReadInto { .. }
+        | Effect::ReadMany { .. }
+        | Effect::Prewarm { .. }
+        | Effect::ReadAdvise { .. }
+        | Effect::Map { .. })
+    };
+    (write) => {
+        (Effect::WriteFrom { .. }
+        | Effect::Append { .. }
+        | Effect::Truncate { .. }
+        | Effect::TruncateExisting { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
+        | Effect::MapWrite { .. }
+        | Effect::Write { .. }
+        | Effect::WriteUnsynced { .. }
+        | Effect::WriteAt { .. }
+        | Effect::WriteMany { .. })
+    };
+    (sync) => {
+        (Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. }
+        | Effect::SyncDir { .. })
+    };
+    (attrs) => {
+        (Effect::RenameUnsynced { .. }
+        | Effect::Rename { .. }
+        | Effect::Swap { .. }
+        | Effect::Seal { .. }
+        | Effect::Mode { .. }
+        | Effect::Times { .. }
+        | Effect::Remove { .. }
+        | Effect::MakeDir { .. }
+        | Effect::RemoveDir { .. })
+    };
+    (copy) => {
+        (Effect::CopyData { .. }
+        | Effect::Clone { .. }
+        | Effect::Link { .. })
+    };
+    (meta) => {
+        (Effect::Stat { .. }
+        | Effect::Lstat { .. }
+        | Effect::List { .. }
+        | Effect::Private { .. }
+        | Effect::Stamp { .. }
+        | Effect::Entries { .. }
+        | Effect::Lock { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. }
+        | Effect::Timer { .. })
+    };
+    (watch) => {
+        (Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Pressure { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Unlock { .. })
+    };
+    (net) => {
+        (Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. })
+    };
+    (host) => {
+        (Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. })
+    };
 }
 
 impl Sim {
@@ -1006,12 +1111,11 @@ impl Sim {
 
     /// The peer outside sends `bytes` to the end `conn` of the simulation's.
     pub fn peer_send(&mut self, conn: Conn, bytes: &[u8]) {
-        if let Some(end) = self.ends.get_mut(end_of(conn))
-            && end.peer.is_none()
-            && !end.peer_closed
-        {
-            end.inbox.extend_from_slice(bytes);
-            self.wake();
+        if let Some(end) = self.ends.get_mut(end_of(conn)) {
+            if end.peer.is_none() && !end.peer_closed {
+                end.inbox.extend_from_slice(bytes);
+                self.wake();
+            }
         }
     }
 
@@ -1028,16 +1132,16 @@ impl Sim {
     /// The peer outside hangs up: a receive of `conn` then gets nothing.
     pub fn peer_hangup(&mut self, conn: Conn) {
         let end = end_of(conn);
-        if let Some(it) = self.ends.get_mut(end)
-            && it.peer.is_none()
-        {
-            it.peer_closed = true;
-            // Both sides hung up: nothing names it any more.
-            if it.closed {
-                self.ends.remove(end);
+        if let Some(it) = self.ends.get_mut(end) {
+            if it.peer.is_none() {
+                it.peer_closed = true;
+                // Both sides hung up: nothing names it any more.
+                if it.closed {
+                    self.ends.remove(end);
+                }
+                self.let_go_sends(conn);
+                self.wake();
             }
-            self.let_go_sends(conn);
-            self.wake();
         }
     }
 
@@ -1181,8 +1285,9 @@ impl Sim {
             let len = match self.rng.below(3) {
                 0 => high,
                 1 => low,
-                _ => low + self.rng.below(high - low + 1),
-            } as usize;
+                _ => low + draw_through(&mut self.rng, high - low),
+            };
+            let len = usize::try_from(len).unwrap_or(usize::MAX);
             let count = crate::world::disk::sectors(len);
             // alloc: a crash, not an op: one bit for each sector of the file kept.
             let mut landed: Vec<bool> = Vec::with_capacity_in(count, Global);
@@ -1396,8 +1501,11 @@ impl Sim {
 
     /// `bytes` at `at` of `file` changed on the disk, durably and silently, by nothing the
     /// simulation runs: a block that rotted, or a file another program wrote. No watch hears of
-    /// it, and what was not synced stays on top of it. A file not there is left so.
+    /// it, and what was not synced stays on top of it. A file not there is left so. An unrepresentable change is ignored.
     pub fn rot(&mut self, file: &FileName, at: u64, bytes: &[u8]) {
+        if !fits_image(at, bytes.len()) {
+            return;
+        }
         if let Some(sim) = self.files.get_mut(file) {
             Op::At(at, bytes.to_vec()).apply(&mut sim.durable); // alloc: the world changed by the test, not an op.
         }
@@ -1576,11 +1684,11 @@ impl Sim {
     /// modelled.
     fn followed(&self, file: &FileName) -> Result<Option<FileName>, IoError> {
         let led = self.led_to(file)?;
-        if let Some(at) = &led
-            && self.is_dir(at)
-        {
-            // alloc: an error's message.
-            return Err(IoError(format!("{file}: Is a directory (os error 21)")));
+        if let Some(at) = &led {
+            if self.is_dir(at) {
+                // alloc: an error's message.
+                return Err(IoError(format!("{file}: Is a directory (os error 21)")));
+            }
         }
         Ok(led)
     }
@@ -1718,7 +1826,10 @@ impl Sim {
                 let mut names: Vec<(FileName, Meta)> = Vec::new();
                 if name.rest().is_none() {
                     // The way down to the root is a folder in it.
-                    names.push((FileName::new(&level.toward).expect("a folder's name"), meta(0, true)));
+                    let Some(toward) = FileName::new(&level.toward) else {
+                        return Done::Failed(IoError(format!("invalid ancestor name: {:?}", level.toward)));
+                    };
+                    names.push((toward, meta(0, true)));
                 }
                 for (it, bytes) in &level.files {
                     if name.rest().is_some_and(|dir| !it.is_under(dir) || it == dir) {
@@ -1832,7 +1943,7 @@ impl Sim {
     }
 
     fn delay(&mut self) -> Duration {
-        latency(&mut self.rng, &self.faults)
+        latency(&mut self.rng, self.faults.max_latency)
     }
 
     /// Tells the watches of `file` it changed, in their slab's order, which is the seed's as
@@ -1873,7 +1984,7 @@ impl Sim {
                 // alloc: the change's payload, the one name it tells.
                 false => Done::Changed { files: vec![file.share()], lost: false },
             };
-            let at = self.now + latency(&mut self.rng, &self.faults);
+            let at = self.now.saturating_add(latency(&mut self.rng, self.faults.max_latency));
             self.told.push(Told { at, completion: Completion { tag, done }, of: Of::Change(id) });
         }
     }
@@ -1887,7 +1998,7 @@ impl Sim {
             }
             let dropped = self.rng.one_in(u64::from(self.faults.lose_change_one_in));
             if let Some(batch) = self.disk.live(&watch.dir, dropped) {
-                let at = self.now + latency(&mut self.rng, &self.faults);
+                let at = self.now.saturating_add(latency(&mut self.rng, self.faults.max_latency));
                 let at = after_told(&self.told, at, tag, tag);
                 // alloc: the batch's payload.
                 let done = Done::Journaled(Box::new(batch));
@@ -2080,7 +2191,19 @@ impl Sim {
             | Effect::TruncateExisting { file, .. }
             | Effect::Allocate { file, .. }
             | Effect::Discard { file, .. } => file,
-            _ => return None,
+            sim_effects!(read)
+            | Effect::MapWrite { .. }
+            | Effect::Write { .. }
+            | Effect::WriteUnsynced { .. }
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => return None,
         };
         let sim = self.files.get(file)?;
         if sim.link || sim.mode & OWNER_WRITES != 0 {
@@ -2111,7 +2234,24 @@ impl Sim {
             Effect::WriteFrom { file, from, .. } if self.files.contains_key(file) => {
                 (file, u64::from(from.len))
             }
-            _ => return Ok(effect),
+            sim_effects!(read)
+            | Effect::WriteFrom { .. }
+            | Effect::Truncate { .. }
+            | Effect::TruncateExisting { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
+            | Effect::MapWrite { .. }
+            | Effect::WriteAt { .. }
+            | Effect::WriteMany { .. }
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => return Ok(effect),
         };
         if !file.is_under(dir) {
             return Ok(effect);
@@ -2120,7 +2260,7 @@ impl Sim {
             *room -= len;
             return Ok(effect);
         }
-        let fits = *room as usize;
+        let fits = usize::try_from(*room).unwrap_or(usize::MAX);
         *room = 0;
         // alloc: an error's message.
         let full = Done::Failed(IoError(format!("{file}: No space left on device (os error 28)")));
@@ -2149,7 +2289,26 @@ impl Sim {
                 }
             }
             // A whole-file write leaves the file as it was.
-            _ => {}
+            sim_effects!(read)
+            | Effect::WriteFrom { .. }
+            | Effect::Truncate { .. }
+            | Effect::TruncateExisting { .. }
+            | Effect::Allocate { .. }
+            | Effect::Discard { .. }
+            | Effect::MapWrite { .. }
+            | Effect::Write { .. }
+            | Effect::WriteUnsynced { .. }
+            | Effect::WriteAt { .. }
+            | Effect::WriteMany { .. }
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => {}
         }
         Err(full)
     }
@@ -2168,10 +2327,10 @@ impl Sim {
     /// The span of a read into memory just submitted written over with [`SCRIBBLE`]: what the
     /// asker would see of it while the kernel writes there.
     fn scribble(effect: &Effect) {
-        if let Effect::ReadInto { file, at, into, cache, .. } = effect
-            && let Ok(span) = Sim::resolve(into, file, *at, *cache, "a read into memory of")
-        {
-            span.with_mut(|bytes| bytes.fill(SCRIBBLE));
+        if let Effect::ReadInto { file, at, into, cache, .. } = effect {
+            if let Ok(span) = Sim::resolve(into, file, *at, *cache, "a read into memory of") {
+                span.with_mut(|bytes| bytes.fill(SCRIBBLE));
+            }
         }
         if let Effect::ReadMany { parts, cache, .. } = effect {
             for part in parts {
@@ -2202,15 +2361,9 @@ impl Sim {
     /// [`Effect::ReadInto`] of `into` from `at` of `file`, done now through its kept
     /// descriptor: the file at the name, opened at its first read, or the bytes the file held
     /// when another process unlinked it.
-    fn read_into(&mut self, file: &FileName, at: u64, into: &Span, cache: Cache) -> Done {
-        let span = match Sim::resolve(into, file, at, cache, "a read into memory of") {
-            Ok(span) => span,
-            Err(why) => return Done::Failed(why),
-        };
-        let followed = match self.followed(file) {
-            Ok(followed) => followed,
-            Err(why) => return Done::Failed(why),
-        };
+    fn read_into(&mut self, file: &FileName, at: u64, into: &Span, cache: Cache) -> Result<u32, IoError> {
+        let span = Sim::resolve(into, file, at, cache, "a read into memory of")?;
+        let followed = self.followed(file)?;
         let asked = file;
         let file = followed.as_ref().unwrap_or(file);
         let orphan = match self.descriptors.read(asked, cache) {
@@ -2218,7 +2371,7 @@ impl Sim {
             None => {
                 if !self.files.contains_key(file) {
                     // alloc: an error's message.
-                    return Done::Failed(IoError(format!(
+                    return Err(IoError(format!(
                         "{file}: No such file or directory (os error 2)"
                     )));
                 }
@@ -2229,7 +2382,7 @@ impl Sim {
         };
         if Sim::drawn(&mut self.rng, &self.fail_reads, file) {
             // alloc: an error's message.
-            return Done::Failed(IoError(format!("{file}: Input/output error (os error 5)")));
+            return Err(IoError(format!("{file}: Input/output error (os error 5)")));
         }
         let bytes = match orphan {
             Some(held) => {
@@ -2237,17 +2390,16 @@ impl Sim {
                 // alloc: the read's bytes, as `Sim::read` makes them.
                 held[from..from.saturating_add(span.len()).min(held.len())].to_vec()
             }
-            None => match self.read(file, at, span.len()) {
-                Ok(bytes) => bytes,
-                Err(why) => return Done::Failed(why),
-            },
+            None => self.read(file, at, span.len())?,
         };
         let mut len = bytes.len();
         if len > 0 && Sim::drawn(&mut self.rng, &self.short_reads, file) {
-            len = self.rng.below(len as u64) as usize;
+            len = self.rng.index(len);
         }
+        let read = u32::try_from(len).map_err(|_| IoError(format!("{file}: read length overflow")))?;
         span.with_mut(|into| into[..len].copy_from_slice(&bytes[..len]));
-        Done::ReadInto { len: len as u32 }
+        self.bytes_read = self.bytes_read.saturating_add(u64::from(read));
+        Ok(read)
     }
 
     /// The bytes of `from` as they are now, for a write from memory to `file` at `at`.
@@ -2287,7 +2439,7 @@ impl Sim {
 
     /// `done` of `tag`, ready after a delay, and after everything told of the same tag before.
     fn tell(&mut self, tag: Tag, done: Done, of: Of) {
-        let at = self.now + self.delay();
+        let at = self.now.saturating_add(self.delay());
         let at = after_told(&self.told, at, tag, tag);
         self.told.push(Told { at, completion: Completion { tag, done }, of });
     }
@@ -2295,7 +2447,7 @@ impl Sim {
     /// `done` of `tag`, ready after a delay, and after everything told of `tag` or of `after`
     /// before: a watch's end or flush after the watch's changes.
     fn tell_after(&mut self, after: Tag, tag: Tag, done: Done, of: Of) {
-        let at = self.now + self.delay();
+        let at = self.now.saturating_add(self.delay());
         let at = after_told(&self.told, at, after, tag);
         self.told.push(Told { at, completion: Completion { tag, done }, of });
     }
@@ -2359,21 +2511,21 @@ impl Sim {
             )));
         };
         let mut ran = program(command, &mut self.rng);
-        if let Some(limit) = command.memory
-            && ran.exit.peak_memory > limit
-        {
-            // Killed as it passed its limit: by then it had run a part of its time.
-            ran.takes = Duration::from_nanos(self.rng.below(ran.takes.as_nanos() as u64 + 1));
-            ran.exit = Exit {
-                code: None,
-                signal: Some(KILLED),
-                // alloc: none, empty output.
-                stdout: Vec::new(),
-                // alloc: none, empty output.
-                stderr: Vec::new(),
-                traced: None,
-                peak_memory: limit,
-            };
+        if let Some(limit) = command.memory {
+            if ran.exit.peak_memory > limit {
+                // Killed as it passed its limit: by then it had run a part of its time.
+                ran.takes = latency(&mut self.rng, ran.takes);
+                ran.exit = Exit {
+                    code: None,
+                    signal: Some(KILLED),
+                    // alloc: none, empty output.
+                    stdout: Vec::new(),
+                    // alloc: none, empty output.
+                    stderr: Vec::new(),
+                    traced: None,
+                    peak_memory: limit,
+                };
+            }
         }
         Ok(ran)
     }
@@ -2396,7 +2548,7 @@ impl Sim {
                 if was.get(from..from + sector.len()) != Some(sector) {
                     // alloc: the sector's bytes, as a write from memory carries them.
                     sim.push_op(Op::Sectors(from as u64, sector.to_vec()));
-                    self.bytes_written += sector.len() as u64;
+                    self.bytes_written = self.bytes_written.saturating_add(sector.len() as u64);
                 }
             }
             self.changed(&file);
@@ -2439,6 +2591,13 @@ impl Sim {
             }
         }
         // Before any fault: a torn append never lands in a file the kernel would not open.
+        if let Effect::Append { file, bytes, .. } = &effect {
+            let start = self.files.get(file).map_or(0, SimFile::len);
+            if !fits_image(start, bytes.len()) {
+                let why = IoError(format!("{file}: append exceeds the simulated file size limit"));
+                return Completion { tag, done: Done::Failed(why) };
+            }
+        }
         if let Some(done) = self.refused_write(&effect) {
             return Completion { tag, done };
         }
@@ -2459,82 +2618,20 @@ impl Sim {
         };
         let changed = crate::threads::changes(&effect);
         let done = match effect {
-            Effect::ReadAll { .. }
-            | Effect::Read { .. }
-            | Effect::ReadLink { .. }
-            | Effect::ReadInto { .. }
-            | Effect::ReadMany { .. }
-            | Effect::Prewarm { .. }
-            | Effect::ReadAdvise { .. }
-            | Effect::Map { .. } => self.complete_fs_read(effect),
+            sim_effects!(read) => self.complete_fs_read(effect),
 
-            Effect::WriteFrom { .. }
-            | Effect::Append { .. }
-            | Effect::Truncate { .. }
-            | Effect::TruncateExisting { .. }
-            | Effect::Allocate { .. }
-            | Effect::Discard { .. }
-            | Effect::MapWrite { .. }
-            | Effect::Write { .. }
-            | Effect::WriteUnsynced { .. }
-            | Effect::WriteAt { .. }
-            | Effect::WriteMany { .. } => self.complete_fs_write(effect),
+            sim_effects!(write) => self.complete_fs_write(effect),
 
-            Effect::Sync { .. }
-            | Effect::SyncExisting { .. }
-            | Effect::Barrier { .. }
-            | Effect::WriteBack { .. }
-            | Effect::SyncDir { .. } => self.complete_fs_sync(effect, covers.changes),
+            sim_effects!(sync) => self.complete_fs_sync(effect, covers.changes),
 
-            Effect::RenameUnsynced { .. }
-            | Effect::Rename { .. }
-            | Effect::Swap { .. }
-            | Effect::Seal { .. }
-            | Effect::Mode { .. }
-            | Effect::Times { .. }
-            | Effect::Remove { .. }
-            | Effect::MakeDir { .. }
-            | Effect::RemoveDir { .. } => self.complete_fs_rename_and_attrs(effect),
+            sim_effects!(attrs) => self.complete_fs_rename_and_attrs(effect),
 
-            Effect::CopyData { .. } | Effect::Clone { .. } | Effect::Link { .. } => {
+            sim_effects!(copy) => {
                 self.complete_fs_copy_and_link(effect)
             }
 
-            Effect::Stat { .. }
-            | Effect::Lstat { .. }
-            | Effect::List { .. }
-            | Effect::Private { .. }
-            | Effect::Stamp { .. }
-            | Effect::Entries { .. }
-            | Effect::Lock { .. }
-            | Effect::Ancestors { .. }
-            | Effect::Above { .. }
-            | Effect::Timer { .. }
-            | Effect::Spawn { .. } => self.complete_fs_meta_and_misc(effect, spawn),
-
-            Effect::Watch { .. }
-            | Effect::Journal { .. }
-            | Effect::Unwatch { .. }
-            | Effect::Flush { .. }
-            | Effect::Kill { .. }
-            | Effect::Listen { .. }
-            | Effect::Unlisten { .. }
-            | Effect::Connect { .. }
-            | Effect::Recv { .. }
-            | Effect::Send { .. }
-            | Effect::Hangup { .. }
-            | Effect::Pressure { .. }
-            | Effect::Unlock { .. }
-            | Effect::Bind { .. }
-            | Effect::SendTo { .. }
-            | Effect::RecvFrom { .. }
-            | Effect::Unbind { .. }
-            | Effect::Resolve { .. }
-            | Effect::ReadStdin { .. }
-            | Effect::WriteOut { .. }
-            | Effect::Now { .. }
-            | Effect::Random { .. }
-            | Effect::Roots { .. } => Done::Failed(IoError(
+            sim_effects!(meta) | Effect::Spawn { .. } => self.complete_fs_meta_and_misc(effect, spawn),
+            sim_effects!(watch) | sim_effects!(net) | sim_effects!(host) | Effect::Kill { .. } => Done::Failed(IoError(
                 "watches, kills, sockets, unlocks and the host's effects are not pending effects"
                     .into(),
             )),
@@ -2580,7 +2677,7 @@ impl Sim {
         match effect {
             Effect::ReadAll { file, .. } => match self.read(&file, 0, usize::MAX) {
                 Ok(bytes) => {
-                    self.bytes_read += bytes.len() as u64;
+                    self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
                     Done::Read(bytes)
                 }
                 Err(why) => Done::Failed(why),
@@ -2592,18 +2689,17 @@ impl Sim {
                         let short = usize::try_from(self.rng.below(span)).unwrap_or(0) + 1;
                         bytes.truncate(short);
                     }
-                    self.bytes_read += bytes.len() as u64;
+                    self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
                     Done::Read(bytes)
                 }
                 Err(why) => Done::Failed(why),
             },
             Effect::ReadLink { file, .. } => self.read_link(&file),
             Effect::ReadInto { file, at, into, cache, .. } => {
-                let done = self.read_into(&file, at, &into, cache);
-                if let Done::ReadInto { len } = &done {
-                    self.bytes_read += u64::from(*len);
+                match self.read_into(&file, at, &into, cache) {
+                    Ok(len) => Done::ReadInto { len },
+                    Err(why) => Done::Failed(why),
                 }
-                done
             }
             Effect::ReadMany { mut parts, cache, .. } => {
                 for part in &mut parts {
@@ -2614,16 +2710,12 @@ impl Sim {
                             part.file, part.at, part.into.len, FAULT
                         ))),
                         false => match self.read_into(&part.file, part.at, &part.into, cache) {
-                            Done::ReadInto { len } => {
-                                self.bytes_read += u64::from(len);
-                                crate::Got::Read(len)
-                            }
+                            Ok(len) => crate::Got::Read(len),
                             // alloc: an error's message, naming the part's offset.
-                            Done::Failed(why) => crate::Got::Failed(IoError(format!(
+                            Err(why) => crate::Got::Failed(IoError(format!(
                                 "{} at {} ({} bytes): {}",
                                 part.file, part.at, part.into.len, why.0
                             ))),
-                            other => unreachable!("a read into memory ends as one: {other:?}"),
                         },
                     };
                 }
@@ -2673,13 +2765,22 @@ impl Sim {
                 };
                 match range {
                     Ok(range) => {
-                        self.bytes_read += u64::try_from(range.len()).unwrap_or(u64::MAX);
+                        self.bytes_read = self.bytes_read.saturating_add(u64::try_from(range.len()).unwrap_or(u64::MAX));
                         Done::Mapped(crate::Mapping::copy(range))
                     }
                     Err(why) => Done::Failed(why),
                 }
             }
-            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_read".into())),
+            sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => Done::Failed(IoError("unexpected effect in Sim::complete_fs_read".into())),
         }
     }
 
@@ -2692,7 +2793,7 @@ impl Sim {
                     Ok(bytes) => match self.files.get_mut(&file) {
                         Some(_) if bytes.is_empty() => Done::Written,
                         Some(sim) => {
-                            self.bytes_written += bytes.len() as u64;
+                            self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
                             sim.push_op(Op::Sectors(at, bytes));
                             self.changed(&file);
                             Done::Written
@@ -2703,7 +2804,7 @@ impl Sim {
                 }
             }
             Effect::Append { file, bytes, .. } => {
-                self.bytes_written += bytes.len() as u64;
+                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
                 self.made(&file);
                 file_mut(&mut self.files, &file).push_op(Op::Append(bytes));
                 self.changed(&file);
@@ -2739,7 +2840,9 @@ impl Sim {
                     let cur = sim.len();
                     if offset < cur && len > 0 {
                         let end = offset.saturating_add(len).min(cur);
-                        let span = (end - offset) as usize;
+                        let Ok(span) = usize::try_from(end - offset) else {
+                            return Done::Failed(IoError(format!("{file}: discard length overflow")));
+                        };
                         // alloc: zeroed range representing punched hole bytes.
                         sim.push_op(Op::At(offset, vec![0u8; span]));
                         let sector = SECTOR as u64;
@@ -2776,7 +2879,7 @@ impl Sim {
             // The directories it is made in are made too, durably, as every effect makes
             // them ([`Sim::make_parents`]): the write is durable from the root down.
             Effect::Write { file, bytes, .. } => {
-                self.bytes_written += bytes.len() as u64;
+                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
                 self.make_parents(&file, host::Maker::Effect);
                 *file_mut(&mut self.files, &file) = SimFile::whole(bytes);
                 self.sync_names(parent_of(&file));
@@ -2788,7 +2891,7 @@ impl Sim {
             // As a write, but nothing of it is on the disk: its bytes are a change not synced,
             // torn by sectors at a crash, and the name may go back to what it held.
             Effect::WriteUnsynced { file, bytes, .. } => {
-                self.bytes_written += bytes.len() as u64;
+                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
                 let was = self.files.remove(&file);
                 let new = SimFile {
                     // alloc: none, an empty vector.
@@ -2819,7 +2922,7 @@ impl Sim {
             Effect::WriteAt { file, at, bytes, .. } => match self.files.get_mut(&file) {
                 Some(_) if bytes.is_empty() => Done::Written,
                 Some(sim) => {
-                    self.bytes_written += bytes.len() as u64;
+                    self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
                     sim.push_op(Op::At(at, bytes));
                     self.changed(&file);
                     Done::Written
@@ -2834,7 +2937,7 @@ impl Sim {
                     for chunk in chunks {
                         let n = chunk.len() as u64;
                         if n > 0 {
-                            self.bytes_written += n;
+                            self.bytes_written = self.bytes_written.saturating_add(n);
                             sim.push_op(Op::At(pos, chunk));
                             pos = pos.saturating_add(n);
                             total += n;
@@ -2848,7 +2951,16 @@ impl Sim {
                 // alloc: an error's message.
                 None => Done::Failed(IoError(format!("{file}: no such file"))),
             },
-            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_write".into())),
+            sim_effects!(read)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => Done::Failed(IoError("unexpected effect in Sim::complete_fs_write".into())),
         }
     }
 
@@ -2916,7 +3028,16 @@ impl Sim {
                 self.flushed();
                 Done::Synced
             }
-            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_sync".into())),
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => Done::Failed(IoError("unexpected effect in Sim::complete_fs_sync".into())),
         }
     }
 
@@ -3034,7 +3155,16 @@ impl Sim {
             }
             Effect::MakeDir { dir, .. } => self.make_dir(dir),
             Effect::RemoveDir { dir, .. } => self.remove_dir(&dir),
-            _ => Done::Failed(IoError(
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => Done::Failed(IoError(
                 "unexpected effect in Sim::complete_fs_rename_and_attrs".into(),
             )),
         }
@@ -3063,7 +3193,7 @@ impl Sim {
                 let (len, sector) = (source.len(), SECTOR as u64);
                 let bytes: u64 =
                     source.blocks.iter().map(|it| len.saturating_sub(it * sector).min(sector)).sum();
-                self.bytes_copied += bytes;
+                self.bytes_copied = self.bytes_copied.saturating_add(bytes);
                 self.copy(&from, &to);
                 // A new file's mode whatever its source's, as a clone's: `Effect::CopyData`.
                 file_mut(&mut self.files, &to).mode = SimFile::default().mode;
@@ -3092,7 +3222,7 @@ impl Sim {
                 // The file system writes the source's dirty data out before it shares the
                 // blocks: charged to the clone, and the source is clean after.
                 if let Some(source) = self.files.get_mut(&from) {
-                    self.bytes_forced += source.dirty();
+                    self.bytes_forced = self.bytes_forced.saturating_add(source.dirty());
                     source.write_back();
                 }
                 self.copy(&from, &to);
@@ -3117,7 +3247,16 @@ impl Sim {
                 self.changed(&to);
                 Done::Linked
             }
-            _ => Done::Failed(IoError("unexpected effect in Sim::complete_fs_copy_and_link".into())),
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => Done::Failed(IoError("unexpected effect in Sim::complete_fs_copy_and_link".into())),
         }
     }
 
@@ -3175,9 +3314,8 @@ impl Sim {
                     .collect(),
             ),
             Effect::Entries { dir, .. } => match self.disk.entries(&dir, journal::Tree { files: &self.files, dirs: &self.host.made }) {
-                Some(entries) => Done::Entries(Box::new(entries)),
-                // alloc: an error's message.
-                None => Done::Failed(IoError(format!("{dir}: no such directory"))),
+                Ok(entries) => Done::Entries(Box::new(entries)),
+                Err(error) => Done::Failed(error),
             },
             Effect::Lock { file, mode, tag } => self.lock(&file, mode, tag),
             Effect::Ancestors { most, .. } => Done::Ancestors(crate::Ancestors::answered(
@@ -3192,7 +3330,15 @@ impl Sim {
                 Some((_, spawning)) => Done::Exited(Box::new(spawning.exit)),
                 None => Done::Failed(IoError("a spawn in flight had no run".into())),
             },
-            _ => Done::Failed(IoError(
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Kill { .. } => Done::Failed(IoError(
                 "unexpected effect in Sim::complete_fs_meta_and_misc".into(),
             )),
         }
@@ -3214,7 +3360,7 @@ impl Sim {
             Of::Op | Of::Flush(_) => Some(completion),
             Of::Change(watch) if self.watches.by_id(watch).is_some() => Some(completion),
             Of::Change(_) => {
-                self.stale += 1;
+                self.stale = self.stale.saturating_add(1);
                 None
             }
             Of::End(watch) => {
@@ -3228,7 +3374,7 @@ impl Sim {
             }
             Of::Recv { kept, .. } => match completion.done {
                 Done::Read(mut bytes) if bytes.len() > kept => {
-                    self.stale += 1;
+                    self.stale = self.stale.saturating_add(1);
                     bytes.truncate(kept);
                     Some(Completion { tag: completion.tag, done: Done::Read(bytes) })
                 }
@@ -3262,7 +3408,7 @@ impl Sim {
             // An interrupt comes while the call blocks, and the call took some time: the clock
             // moves at least a nanosecond, so every rate of interrupts still ends the wait.
             if one_in > 0 && wake > at && rng.below(one_in) == 0 {
-                let span = wake.saturating_sub(at).as_nanos() as u64;
+                let span = u64::try_from(wake.saturating_sub(at).as_nanos()).unwrap_or(u64::MAX);
                 now.set(at + Duration::from_nanos(1 + rng.below(span)));
                 return Ok(match rng.below(2) {
                     0 => Once::Interrupted,
@@ -3286,34 +3432,20 @@ impl Sim {
     #[inline(never)]
     fn submit_one(&mut self, effect: Effect) {
         match effect {
-            Effect::Watch { .. }
-            | Effect::Journal { .. }
-            | Effect::Pressure { .. }
-            | Effect::Unwatch { .. }
-            | Effect::Flush { .. }
-            | Effect::Unlock { .. } => self.submit_watch_and_misc(effect),
+            sim_effects!(watch) => self.submit_watch_and_misc(effect),
 
             Effect::Kill { .. } | Effect::Spawn { .. } => self.submit_proc(effect),
 
-            Effect::Listen { .. }
-            | Effect::Unlisten { .. }
-            | Effect::Connect { .. }
-            | Effect::Recv { .. }
-            | Effect::Send { .. }
-            | Effect::Hangup { .. } => self.submit_net(effect),
+            sim_effects!(net) => self.submit_net(effect),
 
-            Effect::Bind { .. }
-            | Effect::SendTo { .. }
-            | Effect::RecvFrom { .. }
-            | Effect::Unbind { .. }
-            | Effect::Resolve { .. }
-            | Effect::ReadStdin { .. }
-            | Effect::WriteOut { .. }
-            | Effect::Now { .. }
-            | Effect::Random { .. }
-            | Effect::Roots { .. } => self.hosted(effect),
+            sim_effects!(host) => self.hosted(effect),
 
-            other => self.submit_fs(other),
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta) => self.submit_fs(effect),
         }
     }
 
@@ -3352,14 +3484,14 @@ impl Sim {
                         watch.ending = true;
                         true
                     }
-                    _ => false,
+                    Some(_) | None => false,
                 };
                 let (done, of) = match self.watches.id(tag) {
                     Some(id) if ended => {
                         self.ending += 1;
                         (Done::Unwatched, Of::End(id))
                     }
-                    _ => (
+                    Some(_) | None => (
                         Done::Failed(IoError(format!("nothing is watched as {tag:?}"))),
                         Of::Op,
                     ),
@@ -3389,7 +3521,16 @@ impl Sim {
                 };
                 self.tell(tag, done, Of::Op);
             }
-            _ => {}
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(net)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => {}
         }
     }
 
@@ -3397,17 +3538,15 @@ impl Sim {
     fn submit_proc(&mut self, effect: Effect) {
         match effect {
             Effect::Kill { tag } => {
-                if let Some(spawning) = self.spawns.get_mut(tag)
-                    && let Some(handle) = spawning.pending
-                    && let Some(ready) = self.pending.deadline(handle)
-                {
-                    let delay = latency(&mut self.rng, &self.faults);
-                    spawning.exit.code = None;
-                    spawning.exit.signal = Some(KILLED);
-                    let sooner = wheel::ticks(self.now).saturating_add(wheel::ticks(delay));
-                    if sooner < ready
-                        && let Some(pending) = self.pending.cancel(handle)
-                    {
+                let Some(spawning) = self.spawns.get_mut(tag) else { return };
+                let Some(handle) = spawning.pending else { return };
+                let Some(ready) = self.pending.deadline(handle) else { return };
+                let delay = latency(&mut self.rng, self.faults.max_latency);
+                spawning.exit.code = None;
+                spawning.exit.signal = Some(KILLED);
+                let sooner = wheel::ticks(self.now).saturating_add(wheel::ticks(delay));
+                if sooner < ready {
+                    if let Some(pending) = self.pending.cancel(handle) {
                         spawning.pending = Some(self.pending.insert(sooner, pending));
                     }
                 }
@@ -3429,7 +3568,15 @@ impl Sim {
                     self.tell(tag, Done::Failed(why), Of::Op);
                 }
             },
-            _ => {}
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(net)
+            | sim_effects!(host) => {}
         }
     }
 
@@ -3553,7 +3700,7 @@ impl Sim {
                         it.closed = true;
                         Some((it.peer, it.peer_closed))
                     }
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 self.let_go_sends(conn);
                 let done = match hung {
@@ -3574,7 +3721,16 @@ impl Sim {
                 self.wake();
                 self.tell(tag, done, Of::Op);
             }
-            _ => {}
+            sim_effects!(read)
+            | sim_effects!(write)
+            | sim_effects!(sync)
+            | sim_effects!(attrs)
+            | sim_effects!(copy)
+            | sim_effects!(meta)
+            | sim_effects!(watch)
+            | sim_effects!(host)
+            | Effect::Spawn { .. }
+            | Effect::Kill { .. } => {}
         }
     }
 
@@ -3601,11 +3757,16 @@ impl Sim {
         } else if let Effect::ReadInto { file, at, into: span, .. }
             | Effect::WriteFrom { file, at, from: span, .. } = &effect
         {
-            (!crate::valid_positional_span(*at, span.len as usize)).then_some((file, at))
+            let valid = usize::try_from(span.len).is_ok_and(|len| {
+                crate::valid_positional_span(*at, len)
+                    && (matches!(&effect, Effect::ReadInto { .. }) || fits_image(*at, len))
+            });
+            (!valid).then_some((file, at))
         } else if let Effect::WriteAt { file, at, bytes, .. } = &effect {
-            (!crate::valid_positional_span(*at, bytes.len())).then_some((file, at))
+            (!fits_image(*at, bytes.len())).then_some((file, at))
         } else if let Effect::WriteMany { file, at, chunks, .. } = &effect {
-            (!crate::valid_write_many(*at, chunks)).then_some((file, at))
+            let len = chunks.iter().try_fold(0usize, |n, chunk| n.checked_add(chunk.len()));
+            (!len.is_some_and(|len| fits_image(*at, len))).then_some((file, at))
         } else {
             None
         };
@@ -3621,7 +3782,23 @@ impl Sim {
             (Effect::ReadMany { parts, .. }, Some(dir)) => {
                 parts.iter().any(|part| part.file.is_under(dir))
             }
-            _ => false,
+            (Effect::ReadInto { .. } | Effect::ReadMany { .. }, None)
+            | (Effect::ReadAll { .. }
+                | Effect::Read { .. }
+                | Effect::ReadLink { .. }
+                | Effect::Prewarm { .. }
+                | Effect::ReadAdvise { .. }
+                | Effect::Map { .. }
+                | sim_effects!(write)
+                | sim_effects!(sync)
+                | sim_effects!(attrs)
+                | sim_effects!(copy)
+                | sim_effects!(meta)
+                | sim_effects!(watch)
+                | sim_effects!(net)
+                | sim_effects!(host)
+                | Effect::Spawn { .. }
+                | Effect::Kill { .. }, _) => false,
         };
         if held {
             self.held_reads.push(effect);
@@ -3642,7 +3819,25 @@ impl Sim {
                 | Effect::TruncateExisting { file, .. },
                 Some((dir, by)),
             ) if file.is_under(dir) => *by,
-            _ => self.delay(),
+            (sim_effects!(read)
+                | sim_effects!(write)
+                | sim_effects!(sync)
+                | sim_effects!(attrs)
+                | sim_effects!(copy)
+                | Effect::Stat { .. }
+                | Effect::Lstat { .. }
+                | Effect::List { .. }
+                | Effect::Private { .. }
+                | Effect::Stamp { .. }
+                | Effect::Entries { .. }
+                | Effect::Lock { .. }
+                | Effect::Ancestors { .. }
+                | Effect::Above { .. }
+                | sim_effects!(watch)
+                | sim_effects!(net)
+                | sim_effects!(host)
+                | Effect::Spawn { .. }
+                | Effect::Kill { .. }, _) => self.delay(),
         };
         if let Effect::Sync { file, tag }
             | Effect::SyncExisting { file, tag }
@@ -3681,25 +3876,24 @@ impl Sim {
             }
             return;
         }
-        if let (Effect::List { dir, tag }, Some(held)) = (&effect, &self.hold_lists)
-            && dir.name() == Some(held)
-        {
-            // clone: the held list keeps its directory's name
-            self.held_lists.push((dir.share(), *tag));
-            return;
+        if let (Effect::List { dir, tag }, Some(held)) = (&effect, &self.hold_lists) {
+            if dir.name() == Some(held) {
+                // clone: the held list keeps its directory's name
+                self.held_lists.push((dir.share(), *tag));
+                return;
+            }
         }
         // A directory the user may not read fails both listings: names alone, and names
         // with stamps (bstd's `Dir::facts_of` lists folders by the second).
         if let (Effect::List { dir, tag } | Effect::Entries { dir, tag }, Some((failing, left))) =
-            (&effect, &mut self.fail_lists)
-            && dir.name() == Some(&*failing)
-            && *left > 0
-        {
-            *left -= 1;
-            let done = Done::Failed(IoError(format!("{dir}: Permission denied (os error 13)")));
-            let tag = *tag;
-            self.tell(tag, done, Of::Op);
-            return;
+            (&effect, &mut self.fail_lists) {
+            if dir.name() == Some(&*failing) && *left > 0 {
+                *left -= 1;
+                let done = Done::Failed(IoError(format!("{dir}: Permission denied (os error 13)")));
+                let tag = *tag;
+                self.tell(tag, done, Of::Op);
+                return;
+            }
         }
         self.pend(delay, effect, Coverage::default());
     }
@@ -3731,30 +3925,28 @@ impl Sim {
                 )),
             });
         }
-        if !self.files.contains_key(path)
-            && let Some(other) = self.folds_onto(path)
-            && rename_from != Some(other)
-        {
-            return Err(crate::request::FsError::Io {
-                path: Some(path.share()),
-                message: crate::request::fmt_into(format_args!(
-                    "{path}: {other} {}",
-                    host::ONE_NAME_FOLDED
-                )),
-            });
+        if !self.files.contains_key(path) {
+            if let Some(other) = self.folds_onto(path).filter(|&other| rename_from != Some(other)) {
+                return Err(crate::request::FsError::Io {
+                    path: Some(path.share()),
+                    message: crate::request::fmt_into(format_args!(
+                        "{path}: {other} {}",
+                        host::ONE_NAME_FOLDED
+                    )),
+                });
+            }
         }
         Ok(())
     }
 
     fn direct_check_writable(&self, path: &FileName) -> Result<(), crate::request::FsError> {
-        if let Some(sim) = self.files.get(path)
-            && !sim.link
-            && sim.mode & OWNER_WRITES == 0
-        {
-            return Err(crate::request::FsError::Io {
-                path: Some(path.share()),
-                message: crate::request::fmt_into(format_args!("{path}: {PERMISSION_DENIED}")),
-            });
+        if let Some(sim) = self.files.get(path) {
+            if !sim.link && sim.mode & OWNER_WRITES == 0 {
+                return Err(crate::request::FsError::Io {
+                    path: Some(path.share()),
+                    message: crate::request::fmt_into(format_args!("{path}: {PERMISSION_DENIED}")),
+                });
+            }
         }
         Ok(())
     }
@@ -3926,7 +4118,7 @@ impl Sim {
         if let (Some(dst_slice), Some(src_slice)) = (dst.get_mut(..n), bytes.get(start..start + n)) {
             dst_slice.copy_from_slice(src_slice);
         }
-        self.bytes_read += u64::try_from(n).unwrap_or(u64::MAX);
+        self.bytes_read = self.bytes_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         Ok(n)
     }
 
@@ -3937,7 +4129,7 @@ impl Sim {
         at: u64,
         src: &[u8],
     ) -> Result<(), crate::request::FsError> {
-        if !crate::valid_positional_span(at, src.len()) {
+        if !fits_image(at, src.len()) {
             return Err(crate::request::FsError::Io {
                 path: Some(path.share()),
                 message: crate::request::fmt_into(format_args!("invalid positional span at {at}")),
@@ -3974,15 +4166,15 @@ impl Sim {
             });
         }
         let mut out_of_space_fits = None;
-        if let Some((dir, room)) = &mut self.room
-            && path.is_under(dir)
-        {
-            let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
-            if len <= *room {
-                *room -= len;
-            } else {
-                out_of_space_fits = Some(usize::try_from(*room).unwrap_or(usize::MAX));
-                *room = 0;
+        if let Some((dir, room)) = &mut self.room {
+            if path.is_under(dir) {
+                let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
+                if len <= *room {
+                    *room -= len;
+                } else {
+                    out_of_space_fits = Some(usize::try_from(*room).unwrap_or(usize::MAX));
+                    *room = 0;
+                }
             }
         }
         if let Some(fits) = out_of_space_fits {
@@ -4004,7 +4196,7 @@ impl Sim {
         if src.is_empty() {
             return Ok(());
         }
-        self.bytes_written += u64::try_from(src.len()).unwrap_or(u64::MAX);
+        self.bytes_written = self.bytes_written.saturating_add(u64::try_from(src.len()).unwrap_or(u64::MAX));
         sim.push_op(Op::Sectors(at, src.iter().copied().collect()));
         self.changed(path);
         self.descriptors.forget(path);
@@ -4315,13 +4507,30 @@ impl Sim {
                     | Effect::WriteUnsynced { file, .. }
                     | Effect::WriteAt { file, .. }
                     | Effect::WriteFrom { file, .. } => Some((file, false)),
-                    _ => None,
+                    sim_effects!(read)
+                    | Effect::Append { .. }
+                    | Effect::Truncate { .. }
+                    | Effect::TruncateExisting { .. }
+                    | Effect::Allocate { .. }
+                    | Effect::Discard { .. }
+                    | Effect::MapWrite { .. }
+                    | Effect::WriteMany { .. }
+                    | Effect::WriteBack { .. }
+                    | Effect::SyncDir { .. }
+                    | sim_effects!(attrs)
+                    | sim_effects!(copy)
+                    | sim_effects!(meta)
+                    | sim_effects!(watch)
+                    | sim_effects!(net)
+                    | sim_effects!(host)
+                    | Effect::Spawn { .. }
+                    | Effect::Kill { .. } => None,
                 };
-                if let Some((file, sync)) = file
-                    && self.recording.iter().any(|dir| file.is_under(dir))
-                {
-                    // clone: a test's record, once a completion recorded
-                    self.recorded.push((self.now, file.share(), sync));
+                if let Some((file, sync)) = file {
+                    if self.recording.iter().any(|dir| file.is_under(dir)) {
+                        // clone: a test's record, once a completion recorded
+                        self.recorded.push((self.now, file.share(), sync));
+                    }
                 }
             }
             let completion = self.complete(pending);

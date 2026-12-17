@@ -137,7 +137,7 @@ pub struct Report<A: Allocator + Copy> {
 }
 
 fn grow<T, A: Allocator>(rows: &mut Vec<T, A>, more: usize, what: &'static str) -> Result<(), TelemetryError> {
-    rows.try_reserve(more).map_err(|_| TelemetryError::Reserve { what, bytes: more * size_of::<T>() })
+    rows.try_reserve(more).map_err(|_| TelemetryError::Reserve { what, bytes: more.saturating_mul(size_of::<T>()) })
 }
 
 impl<A: Allocator + Copy> Report<A> {
@@ -202,17 +202,29 @@ impl<A: Allocator + Copy> Report<A> {
             return Err(TelemetryError::MergedTwice { worker });
         }
         *mark = true;
-        self.merges += 1;
+        self.merges = self.merges.saturating_add(1);
         self.finished = false;
-        self.cells = self.cells.plus(tally.cells());
+        // Cells::plus uses modular arithmetic for live readings. Finished worker totals saturate.
+        let add = |into: &mut [u64], from: &[u64]| {
+            for (dst, src) in into.iter_mut().zip(from) {
+                *dst = dst.saturating_add(*src);
+            }
+        };
+        let cells = tally.cells();
+        add(&mut self.cells.counts, &cells.counts);
+        add(&mut self.cells.sizes, &cells.sizes);
+        add(&mut self.cells.frame_bytes, &cells.frame_bytes);
+        add(&mut self.cells.frame_resets, &cells.frame_resets);
+        add(&mut self.cells.calls, &cells.calls);
+        add(&mut self.cells.call_ns, &cells.call_ns);
         let waits_of = tally.waits();
         grow(&mut self.wait_rows, waits_of.rows.len(), "the report's wait rows")?;
         for row in waits_of.rows.iter().flatten() {
             self.wait_rows.push(*row);
         }
-        self.wait_other = (self.wait_other.0.wrapping_add(waits_of.other_count), self.wait_other.1.wrapping_add(waits_of.other_ns));
+        self.wait_other = (self.wait_other.0.saturating_add(waits_of.other_count), self.wait_other.1.saturating_add(waits_of.other_ns));
         let (spans, waits, effects, pool, chain, sites) = cell.parts();
-        self.open_spans = self.open_spans.wrapping_add(cell.open_spans());
+        self.open_spans = self.open_spans.saturating_add(cell.open_spans());
         let rows: usize = spans.rows().count();
         grow(&mut self.spans, rows, "the report's spans")?;
         for row in spans.rows() {
@@ -237,8 +249,8 @@ impl<A: Allocator + Copy> Report<A> {
         grow(&mut self.wait_recs, chain.waits().len(), "the report's chain waits")?;
         self.wait_recs.extend_from_slice(chain.waits());
         let past = chain.partial();
-        self.partial.tasks_past += past.tasks_past;
-        self.partial.waits_past += past.waits_past;
+        self.partial.tasks_past = self.partial.tasks_past.saturating_add(past.tasks_past);
+        self.partial.waits_past = self.partial.waits_past.saturating_add(past.waits_past);
         grow(&mut self.sites, sites.rows().len(), "the report's sites")?;
         for row in sites.rows() {
             self.sites.push(*row);
@@ -302,19 +314,19 @@ impl<A: Allocator + Copy> Report<A> {
         let mut accounted_ns = 0u64;
         let mut working_ns = 0u64;
         for row in self.workers.iter() {
-            lifetime_ns = lifetime_ns.wrapping_add(row.pool.lifetime().unwrap_or(0));
-            accounted_ns = accounted_ns.wrapping_add(row.pool.accounted());
-            working_ns = working_ns.wrapping_add(row.pool.working_ns);
+            lifetime_ns = lifetime_ns.saturating_add(row.pool.lifetime().unwrap_or(0));
+            accounted_ns = accounted_ns.saturating_add(row.pool.accounted());
+            working_ns = working_ns.saturating_add(row.pool.working_ns);
         }
         let used = ended.system.since(begun.system);
         let process_cpu_ns = match (used.user_ns.got(), used.system_ns.got()) {
-            (Some(user), Some(system)) => Some(user.wrapping_add(system)),
-            _ => None,
+            (Some(user), Some(system)) => Some(user.saturating_add(system)),
+            (None, _) | (Some(_), None) => None,
         };
         let span_cpu_ns = if self.level.keeps(Level::Detail) {
             let mut sum = 0u64;
             for row in self.spans.iter().filter(|row| row.path.depth() == 1) {
-                sum = sum.wrapping_add(row.sum.get(Field::UserNs)).wrapping_add(row.sum.get(Field::SystemNs));
+                sum = sum.saturating_add(row.sum.get(Field::UserNs)).saturating_add(row.sum.get(Field::SystemNs));
             }
             Some(sum)
         } else {
@@ -413,7 +425,7 @@ impl<A: Allocator + Copy> Report<A> {
     /// The last [`DEPTH_SAMPLES`] ready-queue samples of all workers, by time then worker.
     pub fn depth_samples(&self, into: &mut Vec<DepthSample, A>) -> Result<(), TelemetryError> {
         into.clear();
-        let all: usize = self.workers.iter().map(|row| row.pool.samples().count()).sum();
+        let all: usize = self.workers.iter().fold(0usize, |sum, row| sum.saturating_add(row.pool.samples().count()));
         grow(into, all, "the report's depth samples")?;
         for row in self.workers.iter() {
             for sample in row.pool.samples() {

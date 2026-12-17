@@ -110,10 +110,10 @@ impl<A: Allocator> Roots<A> {
         if self.holds(der) {
             return Ok(());
         }
-        if self.ends.len() as u32 >= MOST_ROOTS {
+        if self.ends.len() >= MOST_ROOTS as usize {
             return Err(Over::Roots);
         }
-        let end = self.bytes.len() + der.len();
+        let end = self.bytes.len().checked_add(der.len()).ok_or(Over::Roots)?;
         let Ok(end) = u32::try_from(end) else { return Err(Over::Roots) };
         self.bytes.extend_from_slice(der);
         self.ends.push(end);

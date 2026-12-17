@@ -231,10 +231,10 @@ impl Vars {
         match &self.0 {
             Source::Process(entries) => {
                 for entry in *entries {
-                    if let Some((it, value)) = split(entry.to_bytes())
-                        && process_var_eq(it.as_bytes(), name.as_bytes())
-                    {
-                        return Some(value);
+                    if let Some((it, value)) = split(entry.to_bytes()) {
+                        if process_var_eq(it.as_bytes(), name.as_bytes()) {
+                            return Some(value);
+                        }
                     }
                 }
                 None
@@ -268,10 +268,10 @@ impl Vars {
         match &self.0 {
             Source::Process(entries) => {
                 for entry in *entries {
-                    if let Some((it, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=')
-                        && process_var_eq(it.as_bytes(), name)
-                    {
-                        return Some(value);
+                    if let Some((it, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if process_var_eq(it.as_bytes(), name) {
+                            return Some(value);
+                        }
                     }
                 }
                 None
@@ -438,10 +438,10 @@ impl Env {
         match &self.vars.0 {
             Source::Process(entries) => {
                 for entry in *entries {
-                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=')
-                        && self.may_read_bytes(name.as_bytes())
-                    {
-                        f((name, value));
+                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
+                        if self.may_read_bytes(name.as_bytes()) {
+                            f((name, value));
+                        }
                     }
                 }
             }

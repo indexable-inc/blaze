@@ -65,11 +65,12 @@ impl Shared {
             why,
         };
         let io = |op: &'static str| move |source: io::Error| error(SharedWhy::Io { op, source });
-        assert!(
-            initial.len() <= len && identity <= initial.len() && len > 0,
-            "a shared file of {len} words with {} initial and {identity} identity words",
-            initial.len()
-        );
+        if len == 0 || initial.len() > len || identity > initial.len() {
+            return Err(io("size the mapping")(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("a shared file of {len} words with {} initial and {identity} identity words", initial.len()),
+            )));
+        }
         // Check both multiplication and the isize::MAX bound of from_raw_parts
         // before creating a file or interpreting an existing one.
         let layout = core::alloc::Layout::array::<AtomicU64>(len).map_err(|_| {
@@ -125,12 +126,18 @@ impl Shared {
         deadline: Deadline,
         clock: &impl Clock,
     ) -> Result<Waited<()>, WaitError> {
-        crate::wait::wait_shared(what, &self.words()[index], expected, deadline, clock)
+        let word = self.words().get(index).ok_or_else(|| {
+            WaitError::io(what, io::Error::new(io::ErrorKind::InvalidInput, "shared word index out of bounds"))
+        })?;
+        crate::wait::wait_shared(what, word, expected, deadline, clock)
     }
 
-    /// Wakes every thread of every process sleeping on word `index`.
+    /// Wakes every thread of every process sleeping on word `index`. An index
+    /// outside this mapping has no waiters.
     pub fn wake_all(&self, index: usize) {
-        crate::wait::wake_shared(&self.words()[index]);
+        if let Some(word) = self.words().get(index) {
+            crate::wait::wake_shared(word);
+        }
     }
 }
 
@@ -169,7 +176,9 @@ fn create(path: &Path, initial: &[u64], layout: core::alloc::Layout) -> io::Resu
     };
     let written = (|| {
         // alloc: the file's bytes, once the file is made (a page)
-        let mut bytes = vec![0u8; layout.size()];
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(layout.size()).map_err(io::Error::other)?;
+        bytes.resize(layout.size(), 0u8);
         for (chunk, word) in bytes.chunks_exact_mut(WORD).zip(initial) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }

@@ -43,6 +43,7 @@ use std::{
 
 use super::{
     CallError, Clock, Deadline, Monotonic, Once, WaitError, Waited,
+    direct::monotonic,
     linux::{KERNEL_SIGSET, WAITING_MASK},
     parking::Futex,
     reaping::Children,
@@ -134,14 +135,12 @@ impl Map {
     }
 
     /// The `T` at `offset`, checked against the mapping.
-    fn at<T>(&self, offset: usize) -> *mut T {
-        assert!(
-            offset + size_of::<T>() <= self.len,
-            "offset {offset} of a {}-byte value is past the {}-byte wait ring mapping",
-            size_of::<T>(),
-            self.len,
-        );
-        self.at.as_ptr().wrapping_add(offset).cast()
+    fn at<T>(&self, offset: usize) -> io::Result<*mut T> {
+        let at = self.at.as_ptr().wrapping_add(offset).cast::<T>();
+        if !at.is_aligned() || offset.checked_add(size_of::<T>()).is_none_or(|end| end > self.len) {
+            return Err(io::Error::other("wait ring: misaligned or out-of-bounds mapping offset"));
+        }
+        Ok(at)
     }
 }
 
@@ -240,16 +239,6 @@ struct WaitRing {
     _sqe_map: Map,
 }
 
-/// `CLOCK_MONOTONIC` now.
-fn monotonic() -> io::Result<Duration> {
-    let now = linux::clock_gettime(linux::ClockId::Monotonic)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(Duration::new(
-        u64::try_from(now.sec).unwrap_or(0),
-        u32::try_from(now.nsec).unwrap_or(0),
-    ))
-}
-
 impl WaitRing {
     fn new() -> io::Result<WaitRing> {
         Self::new_with_override(None)
@@ -276,25 +265,32 @@ impl WaitRing {
         };
         let fd = linux::io_uring_setup(ENTRIES, &mut params).map_err(|error| {
             // The sandbox's filter answers so, as a kernel with no io_uring does.
-            let step = match error {
-                Errno::NoSys => {
-                    "io_uring_setup (a kernel with no io_uring answers so, and so does blaze's sandbox to what it \
-                     runs: a blaze the sandbox launched waits with direct system calls when its environment has \
-                     the launcher's `__BLAZE_SANDBOXED=1`, which this process's has not)"
-                }
-                _ => "io_uring_setup",
+            let step = if error == Errno::NoSys {
+                "io_uring_setup (a kernel with no io_uring answers so, and so does blaze's sandbox to what it \
+                 runs: a blaze the sandbox launched waits with direct system calls when its environment has \
+                 the launcher's `__BLAZE_SANDBOXED=1`, which this process's has not)"
+            } else {
+                "io_uring_setup"
             };
             refused(step, io::Error::from_raw_os_error(i32::from(error.raw())))
         })?;
         let (sq, cq) = (&params.sq_off, &params.cq_off);
-        let sq_len = u32_usize(sq.array) + u32_usize(params.sq_entries) * size_of::<u32>();
-        let cq_len = u32_usize(cq.cqes) + u32_usize(params.cq_entries) * size_of::<Cqe>();
+        let extent = |offset: u32, count: u32, stride: usize| {
+            u32_usize(count)
+                .checked_mul(stride)
+                .and_then(|bytes| u32_usize(offset).checked_add(bytes))
+                .filter(|&len| isize::try_from(len).is_ok())
+                .ok_or_else(|| io::Error::other("wait ring: mapping size overflow"))
+        };
+        let sq_len = extent(sq.array, params.sq_entries, size_of::<u32>())?;
+        let cq_len = extent(cq.cqes, params.cq_entries, size_of::<Cqe>())?;
+        let sqe_len = extent(0, params.sq_entries, size_of::<Sqe>())?;
         let rings = Map::new(fd.fd().raw(), sq_len.max(cq_len), OFF_SQ_RING)
             .map_err(|error| refused("mapping its rings", error))?;
         let sqe_map =
-            Map::new(fd.fd().raw(), u32_usize(params.sq_entries) * size_of::<Sqe>(), OFF_SQES)
+            Map::new(fd.fd().raw(), sqe_len, OFF_SQES)
                 .map_err(|error| refused("mapping its requests", error))?;
-        let array: *mut u32 = rings.at(u32_usize(sq.array));
+        let array: *mut u32 = rings.at(u32_usize(sq.array))?;
         for index in 0..params.sq_entries {
             // SAFETY: the kernel's array has `sq_entries` slots in `rings`, not yet read by it.
             unsafe { array.add(u32_usize(index)).write(index) };
@@ -304,10 +300,10 @@ impl WaitRing {
         } else {
             let region =
                 Map::new(-1, REGION, 0).map_err(|error| refused("its wait region", error))?;
-            let mask: *mut u64 = region.at(MASK_AT);
+            let mask: *mut u64 = region.at(MASK_AT)?;
             // SAFETY: in the region, aligned, and no one else's.
             unsafe { mask.write(WAITING_MASK) };
-            let wait: *mut linux::RegWait = region.at(0);
+            let wait: *mut linux::RegWait = region.at(0)?;
             // SAFETY: as above; the kernel reads it at each waiting enter.
             unsafe {
                 wait.write(linux::RegWait {
@@ -352,19 +348,22 @@ impl WaitRing {
             |error| refused("enabling it", io::Error::from_raw_os_error(i32::from(error.raw()))),
         )?;
         // SAFETY: the kernel put each ring's mask, a `u32` it never changes, at its offset.
-        let sq_mask = unsafe { *rings.at::<u32>(u32_usize(sq.ring_mask)) };
+        let sq_mask = unsafe { *rings.at::<u32>(u32_usize(sq.ring_mask))? };
         // SAFETY: as above.
-        let cq_mask = unsafe { *rings.at::<u32>(u32_usize(cq.ring_mask)) };
+        let cq_mask = unsafe { *rings.at::<u32>(u32_usize(cq.ring_mask))? };
+        if sq_mask.checked_add(1) != Some(params.sq_entries) || cq_mask.checked_add(1) != Some(params.cq_entries) {
+            return Err(io::Error::other("wait ring: masks disagree with entry counts"));
+        }
         Ok(WaitRing {
-            sq_head: rings.at(u32_usize(sq.head)),
-            sq_tail: rings.at(u32_usize(sq.tail)),
+            sq_head: rings.at::<AtomicU32>(u32_usize(sq.head))?.cast_const(),
+            sq_tail: rings.at::<AtomicU32>(u32_usize(sq.tail))?.cast_const(),
             sq_mask,
             sq_entries: params.sq_entries,
-            sqes: sqe_map.at(0),
-            cq_head: rings.at(u32_usize(cq.head)),
-            cq_tail: rings.at(u32_usize(cq.tail)),
+            sqes: sqe_map.at::<Sqe>(0)?,
+            cq_head: rings.at::<AtomicU32>(u32_usize(cq.head))?.cast_const(),
+            cq_tail: rings.at::<AtomicU32>(u32_usize(cq.tail))?.cast_const(),
             cq_mask,
-            cqes: rings.at(u32_usize(cq.cqes)),
+            cqes: rings.at::<Cqe>(u32_usize(cq.cqes))?.cast_const(),
             tail: 0,
             arg,
             info: Box::new_in(siginfo_t::ZERO, Global), // alloc: once per thread's ring.
@@ -695,10 +694,10 @@ fn with_ring<T>(
                 io::Error::other("this thread's wait ring is held by a wait it is inside"),
             )
         })?;
-        if held.is_none() {
-            *held = Some(WaitRing::new().map_err(|error| WaitError::io(what, error))?);
-        }
-        let Some(ring) = held.as_mut() else { unreachable!("made above") };
+        let ring = match &mut *held {
+            Some(ring) => ring,
+            slot @ None => slot.insert(WaitRing::new().map_err(|error| WaitError::io(what, error))?),
+        };
         let done = f(ring);
         if ring.lost {
             *held = None;

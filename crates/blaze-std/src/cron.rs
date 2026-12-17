@@ -344,11 +344,11 @@ impl Schedule {
             let mut found_day = None;
             let mut cand_day = day;
             while cand_day <= dim {
-                if let Ok(candidate_date) = Date::new(year, month, cand_day)
-                    && self.matches_date_planted(candidate_date, plant_drop_or_rule)
-                {
-                    found_day = Some(cand_day);
-                    break;
+                if let Ok(candidate_date) = Date::new(year, month, cand_day) {
+                    if self.matches_date_planted(candidate_date, plant_drop_or_rule) {
+                        found_day = Some(cand_day);
+                        break;
+                    }
                 }
                 cand_day += 1;
             }

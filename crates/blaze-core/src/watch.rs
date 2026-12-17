@@ -151,7 +151,68 @@ pub(crate) fn looks_under(effect: &crate::Effect, mut under: impl FnMut(&str) ->
             None => true,
         },
         Effect::Stamp { files, .. } => files.iter().any(&mut under),
-        _ => false,
+        Effect::ReadInto { .. }
+        | Effect::ReadMany { .. }
+        | Effect::WriteFrom { .. }
+        | Effect::Append { .. }
+        | Effect::Sync { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Truncate { .. }
+        | Effect::Write { .. }
+        | Effect::WriteUnsynced { .. }
+        | Effect::WriteAt { .. }
+        | Effect::Rename { .. }
+        | Effect::RenameUnsynced { .. }
+        | Effect::Mode { .. }
+        | Effect::Seal { .. }
+        | Effect::Private { .. }
+        | Effect::Times { .. }
+        | Effect::Clone { .. }
+        | Effect::CopyData { .. }
+        | Effect::Prewarm { .. }
+        | Effect::Link { .. }
+        | Effect::Remove { .. }
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Timer { .. }
+        | Effect::Map { .. }
+        | Effect::MapWrite { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. }
+        | Effect::MakeDir { .. }
+        | Effect::RemoveDir { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
+        | Effect::ReadAdvise { .. }
+        | Effect::Swap { .. }
+        | Effect::WriteMany { .. }
+        | Effect::TruncateExisting { .. }
+        | Effect::SyncExisting { .. } => false,
     }
 }
 
@@ -227,13 +288,13 @@ impl Walk {
 #[derive(Default)]
 pub(crate) struct Names {
     text: String,
-    ends: Vec<u32>,
+    ends: Vec<usize>,
 }
 
 impl Names {
     fn push(&mut self, name: &str) {
         self.text.push_str(name);
-        self.ends.push(self.text.len() as u32);
+        self.ends.push(self.text.len());
     }
 
     fn len(&self) -> usize {
@@ -245,8 +306,8 @@ impl Names {
     }
 
     fn get(&self, at: usize) -> &str {
-        let start = if at == 0 { 0 } else { self.ends[at - 1] as usize };
-        &self.text[start..self.ends[at] as usize]
+        let start = if at == 0 { 0 } else { self.ends[at - 1] };
+        &self.text[start..self.ends[at]]
     }
 
     fn clear(&mut self) {
@@ -476,7 +537,7 @@ impl Tree {
     /// and what was kept meanwhile told, as a [`Done::Changed`].
     pub(crate) fn grown(&mut self, grown: Grown) -> Done {
         match &mut self.0 {
-            Kind::Fanotify(_) => unreachable!("a fanotify watch marks the file system, never grows"),
+            Kind::Fanotify(_) => lost(),
             Kind::Inotify(it) => it.grown(grown),
         }
     }
@@ -533,7 +594,7 @@ impl Tree {
                 Err(error) => match error.raw_os_error() {
                     Some(code) if code == i32::from(Errno::Intr.raw()) => {}
                     Some(code) if code == i32::from(Errno::Again.raw()) => return Ok(()),
-                    _ => return Err(error),
+                    Some(_) | None => return Err(error),
                 },
             }
         }
@@ -579,7 +640,13 @@ impl Strings {
         Ok(Strings { bytes, holes: 0, moves: Vec::new() })
     }
 
+    /// Reserve before pushing a name or a key/name pair, so exhaustion is a watch error.
+    pub(crate) fn reserve(&mut self, additional: usize) -> io::Result<()> {
+        self.bytes.reserve(additional).map_err(io::Error::other)
+    }
+
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Span {
+        // Both offsets fit because the region is bounded by NAMES (256 MiB).
         let start = self.bytes.len() as u32;
         self.bytes.extend_from_slice(bytes);
         Span { start, len: bytes.len() as u32 }
@@ -654,7 +721,7 @@ impl Strings {
 #[derive(Default)]
 pub(crate) struct Batch {
     names: String,
-    spans: Vec<(u32, u32)>,
+    spans: Vec<(usize, usize)>,
 }
 
 impl Batch {
@@ -663,9 +730,9 @@ impl Batch {
         if !valid(name) {
             return;
         }
-        let start = self.names.len() as u32;
+        let start = self.names.len();
         self.names.push_str(name);
-        self.spans.push((start, name.len() as u32));
+        self.spans.push((start, self.names.len()));
     }
 
     /// Adds each name of `other`.
@@ -702,8 +769,8 @@ pub(crate) fn lost() -> Done {
     Done::Changed { files: Vec::new_in(Global), lost: true }
 }
 
-fn at<'a>(names: &'a str, &(start, len): &(u32, u32)) -> &'a str {
-    &names[start as usize..(start + len) as usize]
+fn at<'a>(names: &'a str, &(start, end): &(usize, usize)) -> &'a str {
+    &names[start..end]
 }
 
 /// Whether `name` is a [`FileName`], as [`FileName::new`] says, without making one.
@@ -731,7 +798,7 @@ pub(crate) struct Walker {
     /// The directories still to visit, relative to the root, one after another; each of `ends`
     /// says where one ends.
     todo: String,
-    ends: Vec<u32>,
+    ends: Vec<usize>,
     /// The directory being visited, relative to the root, and an entry of it.
     dir: String,
     child: String,
@@ -761,12 +828,12 @@ impl Walker {
         todo.clear();
         ends.clear();
         todo.push_str(rel);
-        ends.push(todo.len() as u32);
+        ends.push(todo.len());
         let mut first = true;
         while let Some(end) = ends.pop() {
-            let start = ends.last().map_or(0, |&it| it as usize);
+            let start = ends.last().copied().unwrap_or(0);
             dir.clear();
-            dir.push_str(&todo[start..end as usize]);
+            dir.push_str(&todo[start..end]);
             todo.truncate(start);
             path.clear();
             join(path, root, dir.as_bytes());
@@ -799,7 +866,7 @@ impl Walker {
                 push_lossy(child, name);
                 if is_dir {
                     todo.push_str(child.as_str());
-                    ends.push(todo.len() as u32);
+                    ends.push(todo.len());
                 } else {
                     file(child.as_str());
                 }
@@ -861,7 +928,7 @@ fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) -> io::
             let is_dir = match entry.kind {
                 EntryKind::Dir => true,
                 EntryKind::Unknown => is_dir_at(fd, entry.name)?,
-                _ => false,
+                EntryKind::Regular | EntryKind::Link | EntryKind::Other(_) => false,
             };
             each(entry.name, is_dir);
         }
@@ -1016,7 +1083,12 @@ impl Inotify {
             let Room { dirs, names, batch, top, growing, .. } = &mut self.room;
             *growing = false;
             for at in 0..grown.dirs.len() {
-                let span = names.push(grown.dirs.get(at).as_bytes());
+                let name = grown.dirs.get(at).as_bytes();
+                if let Err(error) = names.reserve(name.len()) {
+                    grown.error = Some(error);
+                    break;
+                }
+                let span = names.push(name);
                 if let Some(was) = dirs.insert(grown.wds[at], span) {
                     names.free(was);
                 }
@@ -1084,6 +1156,7 @@ impl Inotify {
                         return Err(error);
                     }
                 };
+                names.reserve(rel.len())?;
                 let span = names.push(rel.as_bytes());
                 if let Some(was) = dirs.insert(wd, span) {
                     names.free(was);
@@ -1109,15 +1182,25 @@ impl Inotify {
 
     /// Each event in `bytes` into the batch, `rel` the room a name is made in.
     fn events(&mut self, bytes: &[u8], rel: &mut String, lost: &mut bool) {
-        let mut at = 0;
-        while at + HEAD <= bytes.len() {
-            let word = |n: usize| {
-                u32::from_ne_bytes(bytes[at + n..at + n + 4].try_into().expect("four bytes"))
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let Some(head) = remaining.first_chunk::<HEAD>() else {
+                *lost = true;
+                return;
             };
-            let (wd, mask, len) = (word(0) as i32, word(4), word(12) as usize);
-            let event = &bytes[at..(at + HEAD + len).min(bytes.len())];
+            let wd = i32::from_ne_bytes([head[0], head[1], head[2], head[3]]);
+            let mask = u32::from_ne_bytes([head[4], head[5], head[6], head[7]]);
+            let len = u32::from_ne_bytes([head[12], head[13], head[14], head[15]]);
+            let Some(end) = usize::try_from(len).ok().and_then(|len| HEAD.checked_add(len)) else {
+                *lost = true;
+                return;
+            };
+            let Some((event, rest)) = remaining.split_at_checked(end) else {
+                *lost = true;
+                return;
+            };
             let name_bytes = &event[HEAD..];
-            at += HEAD + len;
+            remaining = rest;
             if mask & InotifyMask::OVERFLOW.bits() != 0 {
                 // What was dropped may be the watched directory's own end.
                 self.room.batch.push(&self.room.top);
@@ -1127,7 +1210,7 @@ impl Inotify {
             let known = self.room.dirs.contains_key(&wd);
             // Of a directory a grow out watched: kept until the grow is merged.
             if !known && self.room.growing {
-                if self.room.parked.len() + event.len() > PARKED {
+                if event.len() > PARKED.saturating_sub(self.room.parked.len()) {
                     self.room.batch.push(&self.room.top);
                     *lost = true;
                 } else {

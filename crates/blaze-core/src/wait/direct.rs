@@ -131,7 +131,7 @@ fn futex_once<S: FutexCalls>(
             Some(code) if code == i32::from(Errno::Again.raw()) => Ok(Once::Ready(())),
             Some(code) if code == i32::from(Errno::Intr.raw()) => Ok(Once::Interrupted),
             Some(code) if code == i32::from(Errno::TimedOut.raw()) => Ok(Once::TimedOut),
-            _ => Err(error),
+            Some(_) | None => Err(error),
         },
     }
 }
@@ -210,10 +210,10 @@ impl<S: ChildCalls> Children for Direct<'_, S> {
 pub(crate) struct Kernel;
 
 /// `CLOCK_MONOTONIC` now.
-fn monotonic() -> io::Result<Duration> {
+pub(super) fn monotonic() -> io::Result<Duration> {
     let now = linux::clock_gettime(linux::ClockId::Monotonic)
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(Duration::new(u64::try_from(now.sec).unwrap_or(0), now.nsec as u32))
+    now.to_duration().ok_or_else(|| io::Error::other("clock_gettime(CLOCK_MONOTONIC): invalid timespec"))
 }
 
 /// One `ppoll` of `fd` for `events`, for up to `left` (no limit for `None`), under

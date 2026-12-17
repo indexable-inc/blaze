@@ -593,14 +593,17 @@ impl<'a> InMemoryDirectFs<'a> {
 
     fn next_tick(&mut self) -> u64 {
         let t = self.tick;
-        self.tick += 1;
+        self.tick = self.tick.saturating_add(1);
         t
     }
 
-    fn next_ino(&mut self) -> u64 {
+    fn next_ino(&mut self) -> Result<u64, FsError> {
         let ino = self.next_ino;
-        self.next_ino += 1;
-        ino
+        self.next_ino = ino.checked_add(1).ok_or_else(|| FsError::Io {
+            path: None,
+            message: "in-memory inode numbers exhausted".into(),
+        })?;
+        Ok(ino)
     }
 
     fn find_live(&self, path: &FileName) -> Option<usize> {
@@ -630,7 +633,7 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         if !create {
             return Err(FsError::NotFound { path: path.share() });
         }
-        let ino = self.next_ino();
+        let ino = self.next_ino()?;
         let tick = self.next_tick();
         self.live.push(MemFile {
             path: path.share(),
@@ -700,6 +703,11 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
             return Err(FsError::NotFound { path: path.share() });
         };
         if end > entry.live_bytes.len() {
+            let additional = end - entry.live_bytes.len();
+            entry.live_bytes.try_reserve(additional).map_err(|error| FsError::Io {
+                path: Some(path.share()),
+                message: fmt_into(format_args!("growing in-memory file to {end} bytes: {error}")),
+            })?;
             entry.live_bytes.resize(end, 0);
         }
         if let Some(dst_slice) = entry.live_bytes.as_mut_slice().get_mut(start..end) {

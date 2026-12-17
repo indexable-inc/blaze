@@ -15,7 +15,7 @@
 //! its length: the worker alone writes (no read-modify-write, no lock), and the stop's report
 //! reads a consistent pair or says it was changing.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 /// How many joiners outside the pool may steal at once.
 pub(crate) const SEATS: u32 = 8;
@@ -65,7 +65,7 @@ impl Seats {
 /// A worker's running task's name, written by that worker alone, read by the stop's report.
 pub(crate) struct Current {
     /// Even when the pair below is whole, odd while it is written.
-    version: AtomicU32,
+    version: AtomicU64,
     bytes: AtomicPtr<u8>,
     len: AtomicUsize,
 }
@@ -80,7 +80,7 @@ pub(crate) enum Named {
 
 impl Current {
     pub(crate) fn new() -> Current {
-        Current { version: AtomicU32::new(0), bytes: AtomicPtr::new("".as_ptr().cast_mut()), len: AtomicUsize::new(0) }
+        Current { version: AtomicU64::new(0), bytes: AtomicPtr::new("".as_ptr().cast_mut()), len: AtomicUsize::new(0) }
     }
 
     /// The name now, read by its own worker (the only writer, so no other write races).
@@ -96,12 +96,14 @@ impl Current {
     pub(crate) fn set(&self, name: &'static str) -> &'static str {
         let outer = self.own();
         let version = self.version.load(Ordering::Relaxed);
-        self.version.store(version.wrapping_add(1), Ordering::Relaxed);
+        // Never reuse an even version. A reader suspended across a wrap could otherwise
+        // combine one name's bytes with another's length. Exhaustion stays odd (Changing).
+        self.version.store(version.saturating_add(1), Ordering::Relaxed);
         // The odd version is seen before either half changes (a sequence lock's writer).
         fence(Ordering::Release);
         self.bytes.store(name.as_ptr().cast_mut(), Ordering::Relaxed);
         self.len.store(name.len(), Ordering::Relaxed);
-        self.version.store(version.wrapping_add(2), Ordering::Release);
+        self.version.store(version.saturating_add(2), Ordering::Release);
         outer
     }
 

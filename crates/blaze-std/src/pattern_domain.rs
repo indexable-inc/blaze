@@ -753,7 +753,7 @@ fn parse_semver_conjunction(branch: &str) -> Result<Option<SemverRange>, DomainP
         let parsed = parse_semver_comparator(comp)?;
         acc = match (acc, parsed) {
             (Some(a), Some(b)) => a.intersect(b),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
     }
     Ok(acc)

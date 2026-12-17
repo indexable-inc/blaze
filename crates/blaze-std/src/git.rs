@@ -92,9 +92,9 @@ impl Repo {
     /// whose `.git` file points to a relative path beneath `dir`, or bare repo containing `HEAD`
     /// and `objects/`).
     pub fn open(cx: &Cx, dir: &Dir<ReadOnly>) -> Result<Repo, RepoError> {
-        let dot_git = Path::new(".git").expect("valid path");
-        let head = Path::new("HEAD").expect("valid path");
-        let objects = Path::new("objects").expect("valid path");
+        let dot_git = crate::path!(".git");
+        let head = crate::path!("HEAD");
+        let objects = crate::path!("objects");
         let looks = dir.looks(cx, [&dot_git, &head, &objects])?;
 
         match looks.get(0).map(|l| l.kind) {
@@ -114,7 +114,7 @@ impl Repo {
                 let rel_git = Path::new(target).map_err(|_| RepoError::GitDirOutsideGrant)?;
                 let gd = dir.subdir(&rel_git);
                 // Check optional `commondir` file inside `gd`.
-                let common_path = Path::new("commondir").expect("valid path");
+                let common_path = crate::path!("commondir");
                 let common = if gd.stat(cx, &common_path)?.is_some() {
                     let mut cb = Bytes::new_in(cx.frame(), "bstd::git");
                     gd.read_all(cx, &common_path, &mut cb)?;
@@ -137,7 +137,7 @@ impl Repo {
                     kind: WorktreeKind::LinkedWorktree,
                 });
             }
-            _ => {}
+            Some(EntryKind::Link | EntryKind::Other | EntryKind::Unknown | EntryKind::Gone) | None => {}
         }
 
         // Check for bare repository (`HEAD` file + `objects` dir).
@@ -182,52 +182,36 @@ impl Repo {
             .map_err(|_| RepoError::OutOfMemory)?;
         let mut machine = StatusMachine::new(opts, self.kind, alloc, NoPlant);
         let mut timing = StatusTiming::default();
+        let elapsed_us = |start: crate::clock::Instant| {
+            let micros = clock.now().since(start).unwrap_or_default().as_micros();
+            u64::try_from(micros).unwrap_or(u64::MAX)
+        };
         loop {
             let t0 = clock.now();
             let step = machine.poll()?;
-            let t1 = clock.now();
-            timing.machine_us += t1.since(t0).unwrap_or_default().as_micros() as u64;
+            timing.machine_us = timing.machine_us.saturating_add(elapsed_us(t0));
             match step {
                 Step::Done(status) => return Ok((status, timing)),
                 Step::Need(want) => {
-                    timing.rounds += 1;
-                    let kind_tag = match &want {
-                        Want::ReadFiles(v) => (0u8, v.len() as u32),
-                        Want::ReadWithStat(v) => (1, v.len() as u32),
-                        Want::ListDirs(v) => (2, v.len() as u32),
-                        Want::StatPaths(v) => (3, v.len() as u32),
-                        Want::ReadLinks(v) => (4, v.len() as u32),
-                        Want::ReadRanges(v) => (5, v.len() as u32),
+                    timing.rounds = timing.rounds.saturating_add(1);
+                    let (total_us, batch) = match &want {
+                        Want::ReadFiles(v) => (&mut timing.read_files_us, Some((&mut timing.read_files_count, v.len()))),
+                        Want::ReadWithStat(v) => (&mut timing.read_with_stat_us, Some((&mut timing.read_with_stat_count, v.len()))),
+                        Want::ListDirs(v) => (&mut timing.list_dirs_us, Some((&mut timing.list_dirs_count, v.len()))),
+                        Want::StatPaths(v) => (&mut timing.stat_paths_us, Some((&mut timing.stat_paths_count, v.len()))),
+                        Want::ReadLinks(_) => (&mut timing.read_links_us, None),
+                        Want::ReadRanges(_) => (&mut timing.read_ranges_us, None),
                     };
+                    if let Some((count, len)) = batch {
+                        *count = count.saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
+                    }
                     let io0 = clock.now();
                     let got = with alloc = alloc { self.execute(cx, &scratch, want) }?;
                     scratch.reset();
-                    let io1 = clock.now();
-                    let us = io1.since(io0).unwrap_or_default().as_micros() as u64;
-                    match kind_tag.0 {
-                        0 => {
-                            timing.read_files_us += us;
-                            timing.read_files_count += kind_tag.1;
-                        }
-                        1 => {
-                            timing.read_with_stat_us += us;
-                            timing.read_with_stat_count += kind_tag.1;
-                        }
-                        2 => {
-                            timing.list_dirs_us += us;
-                            timing.list_dirs_count += kind_tag.1;
-                        }
-                        3 => {
-                            timing.stat_paths_us += us;
-                            timing.stat_paths_count += kind_tag.1;
-                        }
-                        4 => timing.read_links_us += us,
-                        _ => timing.read_ranges_us += us,
-                    }
+                    *total_us = total_us.saturating_add(elapsed_us(io0));
                     let f0 = clock.now();
                     machine.feed(got)?;
-                    let f1 = clock.now();
-                    timing.machine_us += f1.since(f0).unwrap_or_default().as_micros() as u64;
+                    timing.machine_us = timing.machine_us.saturating_add(elapsed_us(f0));
                 }
             }
         }
@@ -411,11 +395,16 @@ impl Repo {
             }
             let listings = base.entries_many(cx, &refs, scratch)?;
             for (k, &slot) in slots.iter().enumerate() {
-                let Some(entries) = &listings[k] else {
+                let Some(entries) = listings.get(k).ok_or(GitError {
+                    file: GitFile::Worktree,
+                    at: 0,
+                    kind: ErrorKind::UnexpectedReply,
+                })? else {
                     continue;
                 };
                 // Flat packed DirListing: zero per-entry String heap allocations!
-                let mut dl = DirListing::with_capacity(entries.len(), entries.len() * 16, alloc);
+                let name_bytes = entries.len().checked_mul(16).ok_or(RepoError::OutOfMemory)?;
+                let mut dl = DirListing::with_capacity(entries.len(), name_bytes, alloc);
                 for j in 0..entries.len() {
                     let look = entries.look(j);
                     let mode = entries.mode(j);
@@ -462,12 +451,19 @@ impl Repo {
                         dir.facts_of(cx, path_chunk, scratch).map_err(|e| match e {
                         crate::fs::FactsError::Fs(fs) => RepoError::Fs(fs),
                         crate::fs::FactsError::OutOfMemory(_) => RepoError::OutOfMemory,
-                        crate::fs::FactsError::Unsorted { .. } => {
-                            unreachable!("bstd::git checked strict sortedness before calling Dir::facts_of")
-                        }
-                        crate::fs::FactsError::TooMany { .. } => {
-                            unreachable!("bstd::git chunked paths to blaze_core::STAMP_MOST before calling Dir::facts_of")
-                        }
+                        crate::fs::FactsError::Unsorted { .. } => RepoError::Git(GitError {
+                            file: GitFile::Worktree,
+                            at: 0,
+                            kind: ErrorKind::Malformed,
+                        }),
+                        crate::fs::FactsError::TooMany { asked, most } => RepoError::Git(GitError {
+                            file: GitFile::Worktree,
+                            at: 0,
+                            kind: ErrorKind::TooManyEntries {
+                                count: u32::try_from(asked).unwrap_or(u32::MAX),
+                                most: u32::try_from(most).unwrap_or(u32::MAX),
+                            },
+                        }),
                     })?;
                     for (k, &slot) in slot_chunk.iter().enumerate() {
                         if let Some(look) = facts.get(k) {
@@ -543,7 +539,7 @@ impl Repo {
             };
             match dir.open_read(cx, &p) {
                 Ok(file) => {
-                    let len = usize::try_from(rr.len).unwrap_or(usize::MAX);
+                    let len = usize::try_from(rr.len).map_err(|_| RepoError::OutOfMemory)?;
                     let mut buf = Bytes::new_in(scratch, "bstd::git");
                     file.read_at(cx, rr.offset, len, &mut buf)?;
                     let slice = buf.as_slice();

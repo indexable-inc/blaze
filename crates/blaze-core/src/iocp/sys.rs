@@ -247,23 +247,23 @@ impl Paths {
 /// `std::path::absolute` asks of it.
 fn full_path(wide: &[u16], into: &mut Vec<u16>) -> io::Result<()> {
     loop {
-        let room = into.capacity().max(260);
-        into.resize(room, 0);
+        let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
+        into.resize(room as usize, 0);
         // SAFETY: a NUL-terminated path, a buffer of the length given, and no part asked for.
         let len = unsafe {
-            GetFullPathNameW(wide.as_ptr(), room as u32, into.as_mut_ptr(), core::ptr::null_mut())
+            GetFullPathNameW(wide.as_ptr(), room, into.as_mut_ptr(), core::ptr::null_mut())
         };
         let len = len as usize;
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
-        if len < room {
+        if len < room as usize {
             into.truncate(len);
             return Ok(());
         }
         // Too short: `len` is the room it needs, its NUL too.
         // alloc: grown once to the longest path.
-        into.reserve(len - into.len() + 1);
+        into.try_reserve(len - into.len() + 1).map_err(io::Error::other)?;
     }
 }
 
@@ -434,7 +434,8 @@ impl Head {
         let status = overlapped.Internal as i32;
         match status < 0 {
             true => Err(WinError::from_ntstatus(status).code()),
-            false => Ok(overlapped.InternalHigh as u32),
+            false => u32::try_from(overlapped.InternalHigh)
+                .map_err(|_| blaze_sys::windows::foundation::ERROR_INVALID_PARAMETER),
         }
     }
 

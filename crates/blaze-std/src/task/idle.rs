@@ -358,11 +358,11 @@ impl Idle {
 
         // Tail scan only for machines with more than 512 workers.
         for at in BITMAP_WORKERS..workers {
-            if let Some(mark) = mark_of(at)
-                && mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
-            {
-                self.parked.0.fetch_sub(1, Ordering::SeqCst);
-                return Some(at);
+            if let Some(mark) = mark_of(at) {
+                if mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    self.parked.0.fetch_sub(1, Ordering::SeqCst);
+                    return Some(at);
+                }
             }
         }
         None
@@ -415,11 +415,11 @@ impl Idle {
         while bits != 0 {
             let bit = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
             let at = word_idx * 64 + bit;
-            if let Some(mark) = mark_of(at)
-                && mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
-            {
-                self.parked.0.fetch_sub(1, Ordering::SeqCst);
-                return Some(at);
+            if let Some(mark) = mark_of(at) {
+                if mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    self.parked.0.fetch_sub(1, Ordering::SeqCst);
+                    return Some(at);
+                }
             }
             bits &= bits - 1;
         }

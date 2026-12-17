@@ -133,7 +133,7 @@ fn read_dir<A: Allocator, S: Allocator>(path: &Path, roots: &mut Roots<A>, scrat
             continue;
         }
         match read_file(name, roots, scratch) {
-            Why::Gave(n) => gave += n,
+            Why::Gave(n) => gave = gave.saturating_add(n),
             Why::NoCertificate | Why::Absent => {}
             other => return other,
         }

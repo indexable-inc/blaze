@@ -318,10 +318,10 @@ impl<Shared: UniqueSet, Own, A: AllocatorClone + Copy> Archetype<Shared, Own, A>
 
         let removed = self.own.remove_swap(row);
         self.row_to_slot.remove_swap(row);
-        if let Some(&moved_slot) = self.row_to_slot.get(row)
-            && let Some(moved) = self.slots.get_mut(idx_usize(moved_slot))
-        {
-            moved.row = row_u32;
+        if let Some(&moved_slot) = self.row_to_slot.get(row) {
+            if let Some(moved) = self.slots.get_mut(idx_usize(moved_slot)) {
+                moved.row = row_u32;
+            }
         }
         Some(removed)
     }

@@ -134,10 +134,10 @@ pub fn glob_dir<P: Rights, A: Allocator + Copy>(
         let count = entries.len();
         let mut child_dirs: Vec<Path, A> = Vec::new_in(alloc);
         for i in 0..count {
-            visited += 1;
-            if visited > max_entries {
-                return Err(GlobDirError::LimitExceeded { visited, max_entries });
+            if visited == max_entries {
+                return Err(GlobDirError::LimitExceeded { visited: visited.saturating_add(1), max_entries });
             }
+            visited += 1;
             let path = entries.path(i).map_err(GlobDirError::Path)?;
             let kind = entries.kind(i);
             if pattern.matches(path.as_str()) {

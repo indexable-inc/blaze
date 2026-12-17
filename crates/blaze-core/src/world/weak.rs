@@ -558,8 +558,10 @@ impl World {
     /// reading, which it takes (with the script empty it stays).
     pub fn now(&mut self, who: Who, moves: bool) -> u128 {
         self.enter(who);
-        if moves && let Some(reading) = self.readings.pop() {
-            self.clock = self.clock.max(reading);
+        if moves {
+            if let Some(reading) = self.readings.pop() {
+                self.clock = self.clock.max(reading);
+            }
         }
         self.clock
     }
@@ -589,12 +591,12 @@ impl World {
                 self.asleep.remove(at);
                 return Ok(Waited::Returned(Woke::Spurious));
             }
-            if let Some(deadline) = deadline
-                && pick == 2
-            {
-                self.asleep.remove(at);
-                self.clock = deadline;
-                return Ok(Waited::Returned(Woke::TimedOut));
+            if pick == 2 {
+                if let Some(deadline) = deadline {
+                    self.asleep.remove(at);
+                    self.clock = deadline;
+                    return Ok(Waited::Returned(Woke::TimedOut));
+                }
             }
             return Ok(Waited::Asleep);
         }

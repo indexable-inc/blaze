@@ -155,7 +155,7 @@ pub struct HermeticMachine<'a, P> {
     /// Whether the reads are the package roots' (no report, or a crash).
     whole_roots: bool,
     env_text: Vec<u8>,
-    env_rows: Vec<(u32, u32, u32, u32)>,
+    env_rows: Vec<(usize, usize, usize)>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     reads: Option<ReadList<'a>>,
@@ -222,7 +222,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
             State::Running if !self.killed => Some(self.spec.deadline().get().min(self.next_meter)),
             // Killed: the end comes from the port's wait, by the kill's grace at the latest.
             State::Running => Some(self.kill_by),
-            _ => None,
+            State::Prepared | State::Started | State::Collecting | State::Ended => None,
         }
     }
 
@@ -238,20 +238,20 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
 
     /// The child's environment, as the start must give it: exactly the spec's pairs.
     pub fn env(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.env_rows.iter().map(|&(k, kl, v, vl)| {
+        self.env_rows.iter().map(|&(k, v, end)| {
             const PUSHED: &str = "blaze-std hermetic machine: the env text was pushed from `&str`s";
-            let key = core::str::from_utf8(&self.env_text[k as usize..(k + kl) as usize]).expect(PUSHED);
-            let value = core::str::from_utf8(&self.env_text[v as usize..(v + vl) as usize]).expect(PUSHED);
+            let key = core::str::from_utf8(&self.env_text[k..v]).expect(PUSHED);
+            let value = core::str::from_utf8(&self.env_text[v..end]).expect(PUSHED);
             (key, value)
         })
     }
 
     fn push_env(&mut self, key: &str, value: &str) -> Result<(), Fault> using alloc: Alloc<'_> {
-        let k = self.env_text.len() as u32;
+        let k = self.env_text.len();
         self.env_text.try_extend_from_slice(key.as_bytes()).map_err(|_| Fault::OutOfMemory)?;
-        let v = self.env_text.len() as u32;
+        let v = self.env_text.len();
         self.env_text.try_extend_from_slice(value.as_bytes()).map_err(|_| Fault::OutOfMemory)?;
-        self.env_rows.try_push((k, key.len() as u32, v, value.len() as u32)).map_err(|_| Fault::OutOfMemory)?;
+        self.env_rows.try_push((k, v, self.env_text.len())).map_err(|_| Fault::OutOfMemory)?;
         Ok(())
     }
 
@@ -324,7 +324,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
                 };
                 let mut over = None;
                 if let Capture::Keep { most } = capture {
-                    if buffer.len() + bytes.len() > most as usize {
+                    if buffer.len().checked_add(bytes.len()).is_none_or(|len| len > most as usize) {
                         over = Some(Stop::Stream { stream, most });
                     } else {
                         buffer.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)?;
@@ -344,7 +344,7 @@ impl<'a, P: Planted<HermeticPlant>> HermeticMachine<'a, P> {
                 } else {
                     match (usage.steps, budget.steps) {
                         (Some(used), Some(most)) if used > most => Some(Over::Steps { used, most }),
-                        _ => None,
+                        (None, _) | (Some(_), None) | (Some(_), Some(_)) => None,
                     }
                 };
                 if let Some(over) = over {

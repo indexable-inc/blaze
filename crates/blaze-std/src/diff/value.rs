@@ -97,7 +97,7 @@ fn unescape_pointer_segment<A: Allocator>(
             match chars.next() {
                 Some('0') => out.try_push('~')?,
                 Some('1') => out.try_push('/')?,
-                _ => return Ok(None),
+                Some(_) | None => return Ok(None),
             }
         } else {
             out.try_push(ch)?;
@@ -192,17 +192,22 @@ pub fn diff_values<A: Allocator + Copy>(
                 let mut i = common;
                 while i > 0 {
                     i -= 1;
-                    if let (Some(ov), Some(nv)) = (ol.get(i), nl.get(i))
-                        && ov != nv
-                    {
-                        let child_path = append_pointer_index(task.path.as_str(), i, alloc)?;
-                        stack
-                            .try_push(DiffTask { path: child_path, old: ov, new: nv })
-                            .map_err(|r| r.why)?;
+                    if let (Some(ov), Some(nv)) = (ol.get(i), nl.get(i)) {
+                        if ov != nv {
+                            let child_path = append_pointer_index(task.path.as_str(), i, alloc)?;
+                            stack
+                                .try_push(DiffTask { path: child_path, old: ov, new: nv })
+                                .map_err(|r| r.why)?;
+                        }
                     }
                 }
             }
-            _ => {
+            (Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_), _)
+            | (Value::Map(_), Value::List(_))
+            | (Value::List(_), Value::Map(_))
+            | (Value::Map(_) | Value::List(_), Value::Null | Value::Bool(_) | Value::Int(_)
+            | Value::Float(_) | Value::Text(_) | Value::Bytes(_)) => {
                 ops.try_push(ValuePatchOp::Replace {
                     path: task.path,
                     value: task.new.copy_in(alloc),

@@ -111,7 +111,7 @@ impl Disk {
     /// nanosecond apart: change times never repeat here, so the racy rule is exercised by
     /// looks inside the window, not by a second write under an equal stamp.
     fn tick(&mut self) -> u64 {
-        self.clock = self.wall_ns.max(self.clock + 1);
+        self.clock = self.wall_ns.max(self.clock.saturating_add(1));
         self.clock
     }
 
@@ -275,7 +275,7 @@ impl Disk {
             return false;
         }
         let now = self.tick();
-        let inode = self.inodes.get_mut(name).expect("stamped, so it has an inode");
+        let Some(inode) = self.inodes.get_mut(name) else { return false };
         (inode.mtime, inode.ctime) = (modified_ns, now);
         self.share(name);
         // clone: the simulated journal's entry.
@@ -340,11 +340,11 @@ impl Disk {
         Stamp::GONE
     }
 
-    /// What is directly in `dir`, sorted; `None` when it is no directory.
-    pub(super) fn entries(&mut self, dir: &crate::DirName, tree: Tree<'_>) -> Option<crate::Listing> {
+    /// What is directly in `dir`, sorted, or the directory or listing error.
+    pub(super) fn entries(&mut self, dir: &crate::DirName, tree: Tree<'_>) -> Result<crate::Listing, crate::IoError> {
         // The root is always there; any other is a directory made and not removed.
         if dir.name().is_some_and(|name| !tree.is_dir(name)) {
-            return None;
+            return Err(crate::IoError(format!("{dir}: no such directory")));
         }
         // Each entry directly in `dir`, once: a file's or a directory's own name, or the first
         // part of a deeper one (a directory).
@@ -352,18 +352,18 @@ impl Disk {
         let under = tree.files.keys().chain(tree.dirs.iter());
         firsts.extend(under.filter(|it| Some(*it) != dir.name() && dir.holds(it)).map(|it| {
             let rest = &it.as_str()[dir.start()..];
-            rest.split('/').next().expect("a part")
+            rest.split_once('/').map_or(rest, |(part, _)| part)
         }));
         firsts.sort_unstable();
         firsts.dedup();
         // clone: the listing's directory, a refcount.
         let mut listing = crate::ListingBuilder::new(dir.share());
         for first in firsts {
-            let name = dir.child(first).expect("a directory's name and one part are a name");
+            let name = dir.child(first).ok_or_else(|| crate::IoError(format!("{dir}: invalid child {first:?}")))?;
             let stamp = self.stamp(&name, tree);
-            listing.push(first.as_bytes(), stamp).expect("the simulation's names are names, under the caps");
+            listing.push(first.as_bytes(), stamp).map_err(|error| crate::IoError(format!("{dir}: {error}")))?;
         }
-        Some(listing.finish().expect("the simulation's names, sorted, each once"))
+        listing.finish().map_err(|error| crate::IoError(format!("{dir}: {error}")))
     }
 
     /// The batches an [`crate::Effect::Journal`] of `dir` from `since` is told first: the
@@ -388,20 +388,23 @@ impl Disk {
             Cursor::None => return vec![whole(None)],
             Cursor::Sim { journal, next } if journal == self.id && next <= self.end() => next,
             // alloc: the batches' payload.
-            Cursor::Sim { journal, .. } if journal == self.id => {
+            Cursor::Sim { .. } | Cursor::FsEvents { .. } | Cursor::Usn { .. } => {
                 return vec![whole(Some(Lost::Reset))];
             }
-            // alloc: the batches' payload.
-            _ => return vec![whole(Some(Lost::Reset))],
         };
         if next < self.first {
             // alloc: the batches' payload.
             return vec![whole(Some(Lost::Truncated))];
         }
-        let entries = &self.log[(next - self.first) as usize..];
+        let Ok(offset) = usize::try_from(next - self.first) else {
+            return vec![whole(Some(Lost::Reset))];
+        };
+        let Some(entries) = self.log.get(offset..) else {
+            return vec![whole(Some(Lost::Reset))];
+        };
         let parts = match self.kind {
-            Journal::FsEvents => parts.clamp(1, entries.len().max(1) as u64) as usize,
-            _ => 1,
+            Journal::FsEvents => usize::try_from(parts).unwrap_or(usize::MAX).clamp(1, entries.len().max(1)),
+            Journal::None | Journal::Usn => 1,
         };
         let each = entries.len().div_ceil(parts).max(1);
         // alloc: the batches' payload.
@@ -697,13 +700,11 @@ mod tests {
                 }
                 _ => {
                     let to = pick("the rename's destination");
-                    if let Some(bytes) = model.get(file).copied()
-                        && to != file
-                        && !model.contains_key(to)
-                    {
-                        sim.rename(&name(file), &name(to));
-                        model.remove(file);
-                        model.insert(to, bytes);
+                    if to != file && !model.contains_key(to) {
+                        if let Some(bytes) = model.remove(file) {
+                            sim.rename(&name(file), &name(to));
+                            model.insert(to, bytes);
+                        }
                     }
                 }
             }

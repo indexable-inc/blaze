@@ -258,10 +258,10 @@ impl<'a, A: Allocator> ZipReader<'a, A> {
         let eocd_pos = find_eocd(bytes)?;
 
         // Reject Zip64 if a Zip64 EOCD Locator immediately precedes EOCD.
-        if let Some(locator_pos) = eocd_pos.checked_sub(ZIP64_LOCATOR_LEN)
-            && read_u32_le(bytes, locator_pos)? == ZIP64_EOCD_LOCATOR_SIG
-        {
-            return Err(ZipError::UnsupportedZip64);
+        if let Some(locator_pos) = eocd_pos.checked_sub(ZIP64_LOCATOR_LEN) {
+            if read_u32_le(bytes, locator_pos)? == ZIP64_EOCD_LOCATOR_SIG {
+                return Err(ZipError::UnsupportedZip64);
+            }
         }
 
         let disk_num = read_u16_le(bytes, eocd_pos + 4)?;
@@ -676,7 +676,7 @@ impl<A: Allocator + Copy> ZipWriter<A> {
         is_dir: bool,
     ) -> Result<(), ZipError> {
         // Non-Zip64 EOCD reserves 0xFFFF as the Zip64 sentinel, so at most 65,534 entries fit.
-        if self.entries.len() + 1 >= usize::from(u16::MAX) {
+        if self.entries.len() >= usize::from(u16::MAX - 1) {
             return Err(ZipError::UnsupportedZip64);
         }
 
@@ -874,11 +874,10 @@ fn validate_entry_name(name: &str) -> Result<(), ZipError> {
         return Err(ZipError::UnsafePath);
     }
     let raw = name.as_bytes();
-    if let (Some(&b0), Some(&b1)) = (raw.first(), raw.get(1))
-        && b0.is_ascii_alphabetic()
-        && b1 == b':'
-    {
-        return Err(ZipError::UnsafePath);
+    if let (Some(&b0), Some(&b1)) = (raw.first(), raw.get(1)) {
+        if b0.is_ascii_alphabetic() && b1 == b':' {
+            return Err(ZipError::UnsafePath);
+        }
     }
     for &b in raw {
         if b == 0 || b == b'\\' {

@@ -316,7 +316,7 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
     pub fn lane(&self, class: Lane) -> Lane {
         match class {
             Lane::Device if self.plant.has(LanePlant::DeviceOnFast) => Lane::Fast,
-            class => S::lane(class),
+            Lane::Fast | Lane::Device => S::lane(class),
         }
     }
 
@@ -335,14 +335,15 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
             state.backlog += 1;
             Placed::Backlog
         } else {
-            self.waits.lanes[lane.index()].refused += 1;
+            let refused = &mut self.waits.lanes[lane.index()].refused;
+            *refused = (*refused).saturating_add(1);
             return Err(Full { lane, limits: state.limits });
         };
         if class == Lane::Device {
             state.device += 1;
         }
         if class == Lane::Fast && behind_device {
-            self.waits.fast_behind_device += 1;
+            self.waits.fast_behind_device = self.waits.fast_behind_device.saturating_add(1);
         }
         let threads = state.started;
         let most = &mut self.waits.lanes[lane.index()].threads;
@@ -394,7 +395,7 @@ impl<S: Split, P: Planted<LanePlant>> Dispatch<S, P> {
             state.device -= 1;
         }
         let waits = &mut self.waits.lanes[ticket.lane.index()];
-        waits.taken += 1;
+        waits.taken = waits.taken.saturating_add(1);
         waits.waited_ns = waits.waited_ns.saturating_add(waited_ns);
         waits.most_ns = waits.most_ns.max(waited_ns);
         if ticket.class == Lane::Fast && ticket.behind_device {
@@ -504,11 +505,11 @@ mod tests {
             for lane in Lane::ALL {
                 let i = lane.index();
                 for slot in &mut self.threads[i] {
-                    if slot.is_none()
-                        && let Some(job) = self.queues[i].pop_front()
-                    {
-                        self.ran[job.id].taken_ns = self.now;
-                        *slot = Some((job, self.now + job.takes_ns));
+                    if slot.is_none() {
+                        if let Some(job) = self.queues[i].pop_front() {
+                            self.ran[job.id].taken_ns = self.now;
+                            *slot = Some((job, self.now + job.takes_ns));
+                        }
                     }
                 }
             }
@@ -522,18 +523,18 @@ mod tests {
             for lane in Lane::ALL {
                 let i = lane.index();
                 for t in 0..self.threads[i].len() {
-                    if let Some((job, ends)) = self.threads[i][t]
-                        && ends == at
-                    {
-                        self.threads[i][t] = None;
-                        self.ran[job.id].ended_ns = at;
-                        self.dispatch.ended(job.ticket, self.ran[job.id].taken_ns - job.asked_ns);
-                        while let Some(start) = self.dispatch.promote(lane) {
-                            let job = self.backlogs[i].pop_front().expect("the core's backlog is the model's");
-                            if start {
-                                self.threads[i].push(None);
+                    if let Some((job, ends)) = self.threads[i][t] {
+                        if ends == at {
+                            self.threads[i][t] = None;
+                            self.ran[job.id].ended_ns = at;
+                            self.dispatch.ended(job.ticket, self.ran[job.id].taken_ns - job.asked_ns);
+                            while let Some(start) = self.dispatch.promote(lane) {
+                                let job = self.backlogs[i].pop_front().expect("the core's backlog is the model's");
+                                if start {
+                                    self.threads[i].push(None);
+                                }
+                                self.queues[i].push_back(job);
                             }
-                            self.queues[i].push_back(job);
                         }
                     }
                 }

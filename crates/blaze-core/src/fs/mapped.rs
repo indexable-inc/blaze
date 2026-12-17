@@ -197,11 +197,14 @@ impl MapOptions {
         }
         let granule = granularity() as u64;
         let from = at - at % granule;
-        let slack = usize::try_from(at - from).expect("below the granularity, a usize");
+        let slack = usize::try_from(at - from).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "mapping alignment exceeds address space")
+        })?;
         let len = usize::try_from(len).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "a range larger than memory")
         })?;
-        let mapped = slack.checked_add(len).ok_or_else(|| {
+        // A Rust slice and every pointer offset within the mapping must fit isize.
+        let mapped = slack.checked_add(len).filter(|&n| isize::try_from(n).is_ok()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "a range larger than memory")
         })?;
         // SAFETY: the caller's contract above; `mapped` is not 0, and `from` is a whole number of
@@ -377,12 +380,14 @@ pub(crate) fn map_write(path: &Path, len: u64) -> io::Result<crate::MappingWrite
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd as _;
+        // Reject lengths that cannot form a Rust slice before truncating the file.
+        let size = isize::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a writable mapping larger than memory"))?;
         let open = || std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path);
         let file = super::making_parent_unsynced(path, open)?;
         // Zero bytes of `len`: a hole, which takes no block until written.
         file.set_len(len)?;
-        let len = usize::try_from(len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a writable mapping larger than memory"))?;
+        let len = size.cast_unsigned();
         if len == 0 {
             return Ok(crate::MappingWrite::file(MappedWrite { base: NonNull::dangling(), len: 0 }));
         }
@@ -444,7 +449,7 @@ mod sys {
             sys_io::mmap(None, len, sys_io::Prot::READ, flags, Some(Fd::new(file.as_raw_fd())), offset as u64)
         }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-        advise(base.as_ptr().cast(), len, options);
+        advise(base, len, options);
         Ok(base)
     }
 
@@ -475,8 +480,7 @@ mod sys {
 
     /// The mapping's advice, which is only advice: a call the system refuses changes nothing
     /// of the bytes read, so its result is not looked at.
-    fn advise(at: *mut core::ffi::c_void, len: usize, options: MapOptions) {
-        let at = NonNull::new(at.cast()).expect("mmap mapped a file at address 0");
+    fn advise(at: NonNull<u8>, len: usize, options: MapOptions) {
         #[cfg(target_os = "linux")]
         if options.huge && len >= super::HUGE {
             // SAFETY: the whole mapping `map` just made; the advice changes how its pages are

@@ -311,7 +311,7 @@ pub fn for_each_dynamic<T: Sync>(
         cx.check().map_err(ParError::Stopped)?;
         return Ok(());
     }
-    let workers = (scope.workers() as usize).max(1).min(len.div_ceil(min_grain.get()));
+    let workers = usize::try_from(scope.workers()).unwrap_or(usize::MAX).max(1).min(len.div_ceil(min_grain.get()));
     let next = AtomicUsize::new(0);
     let min_g = min_grain.get();
     let run_worker = |wcx: &Cx| -> Result<(), ParError> {
@@ -322,12 +322,13 @@ pub fn for_each_dynamic<T: Sync>(
                 return Ok(());
             }
             let remaining = len - cur;
-            let take = (remaining / (workers * 2)).max(min_g).min(remaining);
-            let start = next.fetch_add(take, Ordering::AcqRel);
-            if start >= len {
-                return Ok(());
+            let take = (remaining / workers / 2).max(min_g).min(remaining);
+            // Claim only the range measured above. A stale fetch_add could wrap the cursor.
+            let start = cur;
+            let end = cur + take;
+            if next.compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                continue;
             }
-            let end = (start + take).min(len);
             work(wcx, start, &items[start..end]);
         }
     };
@@ -406,7 +407,8 @@ fn dispatch_groups<G: Send>(
         _ => {
             let mid = groups.len() / 2;
             let (left, right) = groups.split_at_mut(mid);
-            let target_cluster = (base as u32) % cluster_count;
+            // Reduce before narrowing so large group indices keep their cluster.
+            let target_cluster = (base as u128 % u128::from(cluster_count)) as u32;
             let task = scope.may_overlap_in_group(target_cluster, "bstd.par.by_group", scratch, move |wcx| {
                 let res = match wcx.scope_with(|inner| dispatch_groups(wcx, inner, left, base, cluster_count, scratch, work)) {
                     Ok(res) => res,
@@ -454,33 +456,32 @@ where
     // Which half runs first: under `Inline` one after the other, so the simulation draws it, and
     // a native world takes the left; a pool runs them at once.
     let right_first = cx.io().with_sim(|sim| sim.rng().coin()).unwrap_or(false);
-    let mut right = Some(right);
-    let mut ran_right = None;
-    if right_first && let Some(right) = right.take() {
-        ran_right = Some(cut(cx, scope, right, len - at, ops));
-    }
     // The left half's task cuts its own half in a scope of its own: a scope is its thread's
     // (not `Sync`), so the task, which may run on another worker, cannot spawn on `scope`.
-    let task = scope.may_overlap("bstd.par", ops.grain.scratch, move |cx| {
+    let spawn_left = || scope.may_overlap("bstd.par", ops.grain.scratch, move |cx| {
         let left = match cx.scope_with(|inner| cut(cx, inner, left, at, ops)) {
             Ok(left) => left,
             Err(failed) => Err(ParError::Task(failed)),
         };
         Ok::<_, Infallible>(left)
     });
-    if let Some(right) = right.take() {
-        ran_right = Some(cut(cx, scope, right, len - at, ops));
-    }
+    let (task, right) = if right_first {
+        let result = cut(cx, scope, right, len - at, ops);
+        (spawn_left(), result)
+    } else {
+        let task = spawn_left();
+        (task, cut(cx, scope, right, len - at, ops))
+    };
     let left = match task.join(cx) {
         Ok(left) => left,
         Err(failed) => Err(ParError::Task(failed)),
     };
-    let right = ran_right.expect("bstd::par: the right half ran, before or after the left");
     let (left, right) = (left?, right?);
-    Ok(match (cx.plant(), right_first) {
-        // The planted bug: joined in the order they ran.
-        (Plant::ParJoinsInRunOrder, true) => (ops.join)(right, left),
-        _ => (ops.join)(left, right),
+    // The planted bug: joined in the order they ran.
+    Ok(if right_first && matches!(cx.plant(), Plant::ParJoinsInRunOrder) {
+        (ops.join)(right, left)
+    } else {
+        (ops.join)(left, right)
     })
 }
 
@@ -766,11 +767,12 @@ where
             }
             let remaining = len - cur;
             let take = (remaining / divisor).max(min_g).min(remaining);
-            let start = next.fetch_add(take, Ordering::AcqRel);
-            if start >= len {
-                return Ok(());
+            // Claim only the range measured above. A stale fetch_add could wrap the cursor.
+            let start = cur;
+            let end = cur + take;
+            if next.compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                continue;
             }
-            let end = start.saturating_add(take).min(len);
             if let Err(err) = work(wcx, start..end, &mut state) {
                 failed.store(true, Ordering::Release);
                 return Err(err);

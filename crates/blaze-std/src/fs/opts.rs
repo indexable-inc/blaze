@@ -169,7 +169,7 @@ const fn normalize_block_size(raw: u32) -> BlockSize {
     }
     match raw.checked_next_power_of_two() {
         Some(pow2) if pow2 <= MAX_BLOCK_SIZE => BlockSize(pow2),
-        _ => BlockSize(MAX_BLOCK_SIZE),
+        Some(_) | None => BlockSize(MAX_BLOCK_SIZE),
     }
 }
 
@@ -885,7 +885,8 @@ impl FsCaps {
         let bs = self.block_size.bytes();
         let min_page = match self.kind {
             FsKind::Apfs => AlignBytes::PAGE_16K.bytes(),
-            _ => AlignBytes::PAGE_4K.bytes(),
+            FsKind::Ext4 | FsKind::Xfs | FsKind::Btrfs | FsKind::Zfs | FsKind::Tmpfs
+            | FsKind::Ntfs | FsKind::Refs | FsKind::Unknown => AlignBytes::PAGE_4K.bytes(),
         };
         if bs > min_page {
             AlignBytes(bs)
@@ -939,7 +940,7 @@ impl FsCaps {
                                     None => max_chunk,
                                 }
                             }
-                            _ => max_chunk,
+                            Some(_) | None => max_chunk,
                         }
                     };
                     Ok(CopyPlan::KernelCopyRange { chunk_bytes })

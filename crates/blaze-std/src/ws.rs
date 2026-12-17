@@ -200,7 +200,11 @@ impl<A: Allocator, B: Allocator> PartialEq<Message<B>> for Message<A> {
                 Message::Close { code: ca, reason: ra },
                 Message::Close { code: cb, reason: rb },
             ) => ca == cb && ra.as_str() == rb.as_str(),
-            _ => false,
+            (Message::Text(_), Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Close { .. })
+            | (Message::Binary(_), Message::Text(_) | Message::Ping(_) | Message::Pong(_) | Message::Close { .. })
+            | (Message::Ping(_), Message::Text(_) | Message::Binary(_) | Message::Pong(_) | Message::Close { .. })
+            | (Message::Pong(_), Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Close { .. })
+            | (Message::Close { .. }, Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_)) => false,
         }
     }
 }
@@ -553,7 +557,7 @@ impl<A: Allocator + Copy> WsDecoder<A> {
                         .map_err(|r| WsError::Alloc(r.why))?;
                 }
             }
-            _ => {
+            Some(_) | None => {
                 payload
                     .try_extend_from_slice(raw_payload)
                     .map_err(WsError::Alloc)?;
@@ -629,12 +633,12 @@ impl<A: Allocator + Copy> WsDecoder<A> {
                     let Some(open_op) = self.frag_opcode else {
                         return Err(WsError::UnexpectedContinuation);
                     };
-                    self.frag_count += 1;
-                    if self.frag_count > self.limits.most_fragments {
+                    if self.frag_count >= self.limits.most_fragments {
                         return Err(WsError::TooManyFragments {
                             limit: self.limits.most_fragments,
                         });
                     }
+                    self.frag_count += 1;
                     let new_len = self
                         .frag_buf
                         .len()

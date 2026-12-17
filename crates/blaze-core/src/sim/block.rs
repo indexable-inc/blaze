@@ -138,13 +138,13 @@ impl Shape {
         }
         match bad {
             Some(bad) if bad >= blocks => Err(ShapeError::Bad { bad, blocks }),
-            _ => Ok(self),
+            Some(_) | None => Ok(self),
         }
     }
 
     /// The device's bytes.
     pub const fn bytes(&self) -> u64 {
-        self.blocks * self.logical as u64
+        self.blocks.saturating_mul(self.logical as u64)
     }
 
     /// The atomic unit's bytes.
@@ -155,7 +155,9 @@ impl Shape {
     /// A shape drawn by `below(n)` (a number under `n`): every field over its whole range, the
     /// device at most `most_blocks` (a test's own cap, at most [`MOST_BLOCKS`]). What the D182
     /// limits were sized by: see `docs/plan/design/store-next.md`, "D182".
-        pub fn drawn(mut below: impl FnMut(u64) -> u64, most_blocks: u64) -> Shape {
+    pub fn drawn(mut below: impl FnMut(u64) -> u64, most_blocks: u64) -> Shape {
+        // All draw bounds are positive. Contain out-of-range draws before shifts and products.
+        let mut below = |bound: u64| below(bound).min(bound - 1);
         let logical = 512u32 << below(4); // 512 to 4096: the sizes devices ship.
         let physical = logical << below(4); // up to 8x: 512e drives are 8 (512 over 4096).
         let atomic = 1u32 << below(4); // 1 to 8 blocks: NVMe AWUPF is often 0 (one block).
@@ -207,10 +209,10 @@ impl fmt::Display for SimBlockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             SimBlockError::Unaligned { at, len, logical } => {
-                write!(f, "simulated block device: bytes {at}..{} are not whole {logical}-byte blocks", at + len)
+                write!(f, "simulated block device: bytes {at}..{} are not whole {logical}-byte blocks", u128::from(at) + u128::from(len))
             }
             SimBlockError::Past { at, len, bytes } => {
-                write!(f, "simulated block device: bytes {at}..{} past its {bytes}", at + len)
+                write!(f, "simulated block device: bytes {at}..{} past its {bytes}", u128::from(at) + u128::from(len))
             }
             SimBlockError::QueueFull { queue_depth } => {
                 write!(f, "simulated block device: {queue_depth} writes in flight, its whole queue")
@@ -307,7 +309,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
         }
         match at.checked_add(len) {
             Some(end) if end <= self.shape.bytes() => Ok(()),
-            _ => Err(SimBlockError::Past { at, len, bytes: self.shape.bytes() }),
+            Some(_) | None => Err(SimBlockError::Past { at, len, bytes: self.shape.bytes() }),
         }
     }
 
@@ -332,7 +334,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
         if self.flight.is_empty() {
             return None;
         }
-        let at = self.rng.below(self.flight.len() as u64) as usize;
+        let at = self.rng.index(self.flight.len());
         let held = self.flight.swap_remove(at);
         let ticket = held.ticket;
         self.landed(held);
@@ -413,10 +415,10 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
     pub fn read(&self, at: u64, into: &mut [u8]) -> Result<(), SimBlockError> {
         self.range(at, into.len() as u64)?;
         let logical = u64::from(self.shape.logical);
-        if let Some(bad) = self.bad
-            && (at / logical..(at + into.len() as u64) / logical).contains(&bad)
-        {
-            return Err(SimBlockError::Unreadable { lba: bad });
+        if let Some(bad) = self.bad {
+            if (at / logical..(at + into.len() as u64) / logical).contains(&bad) {
+                return Err(SimBlockError::Unreadable { lba: bad });
+            }
         }
         into.copy_from_slice(&self.seen[at as usize..at as usize + into.len()]);
         Ok(())
@@ -435,7 +437,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
         let mut flight = core::mem::replace(&mut self.flight, Vec::new_in(self.alloc.clone()));
         let mut order = Vec::with_capacity_in(flight.len(), self.alloc.clone());
         while !flight.is_empty() {
-            let at = self.rng.below(flight.len() as u64) as usize;
+            let at = self.rng.index(flight.len());
             order.push(flight.swap_remove(at));
         }
         let cached = core::mem::replace(&mut self.cached, Vec::new_in(self.alloc.clone()));
@@ -519,27 +521,41 @@ pub struct NotWholeUnits {
 impl<A: Allocator + Copy> History<A> {
     /// The oracle of a device of `bytes` bytes, all zeros, torn at most by `unit` bytes.
     pub fn new(bytes: u64, unit: u64, alloc: A) -> History<A> {
-        let count = (bytes / unit) as usize;
+        // Invalid geometry leaves a rejecting oracle. There is no fallible constructor.
+        let (Ok(unit), Ok(bytes)) = (usize::try_from(unit), usize::try_from(bytes)) else {
+            return History { unit: 0, units: Vec::new_in(alloc), alloc };
+        };
+        if unit == 0 || bytes % unit != 0 || bytes > isize::MAX as usize {
+            return History { unit: 0, units: Vec::new_in(alloc), alloc };
+        }
+        let count = bytes / unit;
+        if core::alloc::Layout::array::<Vec<Vec<u8, A>, A>>(count).is_err() {
+            return History { unit: 0, units: Vec::new_in(alloc), alloc };
+        }
         let mut units = Vec::with_capacity_in(count, alloc);
         for _ in 0..count {
-            let mut zero = Vec::with_capacity_in(unit as usize, alloc);
-            zero.resize(unit as usize, 0);
+            let mut zero = Vec::with_capacity_in(unit, alloc);
+            zero.resize(unit, 0);
             let mut versions = Vec::new_in(alloc);
             versions.push(zero);
             units.push(versions);
         }
-        History { unit: unit as usize, units, alloc }
+        History { unit, units, alloc }
     }
 
     /// `bytes` written at `at`; `durable`: acknowledged durable, so its units have no other
     /// version a crash may leave.
     pub fn write(&mut self, at: u64, bytes: &[u8], durable: bool) -> Result<(), NotWholeUnits> {
         let unit = self.unit as u64;
-        if at % unit != 0 || bytes.len() as u64 % unit != 0 {
-            return Err(NotWholeUnits { at, len: bytes.len() as u64, unit });
+        let len = bytes.len() as u64;
+        let invalid = NotWholeUnits { at, len, unit };
+        if unit == 0 || at % unit != 0 || len % unit != 0 {
+            return Err(invalid);
         }
-        for (n, chunk) in bytes.chunks(self.unit).enumerate() {
-            let versions = &mut self.units[(at / unit) as usize + n];
+        let first = usize::try_from(at / unit).map_err(|_| invalid)?;
+        let end = first.checked_add(bytes.len() / self.unit).ok_or(invalid)?;
+        let affected = self.units.get_mut(first..end).ok_or(invalid)?;
+        for (versions, chunk) in affected.iter_mut().zip(bytes.chunks(self.unit)) {
             let mut version = Vec::with_capacity_in(self.unit, self.alloc);
             version.extend_from_slice(chunk);
             if durable {
@@ -571,6 +587,13 @@ impl<A: Allocator + Copy> History<A> {
     /// As [`History::seen`], unit `unreadable` not judged (a latent error kept the reader from
     /// it; its bytes in `image` are anything): it keeps every version it had.
     pub fn seen_but(&mut self, image: &[u8], crashed: bool, unreadable: Option<u64>) -> Result<(), Seen> {
+        if self.unit == 0 {
+            return Err(Seen::ReadDiffers { unit: 0 });
+        }
+        let expected = self.units.len() * self.unit;
+        if image.len() != expected {
+            return Err(Seen::ReadDiffers { unit: (image.len().min(expected) / self.unit) as u64 });
+        }
         for (n, (versions, got)) in self.units.iter_mut().zip(image.chunks(self.unit)).enumerate() {
             let unit = n as u64;
             if unreadable == Some(unit) {

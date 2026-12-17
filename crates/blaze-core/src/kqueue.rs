@@ -589,7 +589,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let (watched_done, watched) = crate::chan::bounded(WATCHED); // alloc: as above.
         let (fast_work, fast_queue) = crate::chan::bounded::<Queued>(room[0]); // alloc: as above.
         let (device_work, device_queue) = crate::chan::bounded::<Queued>(room[1]); // alloc: as above.
-        let limits = |at_threads| Limits { threads: threads.max(1), at_threads, backlog: BACKLOG };
+        // At most FILES effects can reach a lane's threads at once.
+        let threads = threads.clamp(1, FILES);
+        let limits = |at_threads| Limits { threads, at_threads, backlog: BACKLOG };
         let notify = Arc::new(Notify {
             kq,
             files: files_done,
@@ -622,7 +624,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         // No file thread yet: each is started when a file effect finds every one of its lane
         // busy ([`Kqueue::to_threads`]), up to `threads` a lane.
         // alloc: setup, once per driver: the handles, at their most.
-        let workers = Vec::with_capacity(threads.max(1) * if S::TWO { 2 } else { 1 });
+        let workers = Vec::with_capacity(threads * if S::TWO { 2 } else { 1 });
         // Each table of tags, the backlog, the spares and the output buffer are empty until
         // their first use, then made at their usual most at once (`LazySlab`'s reason: a
         // program that never watches, spawns or listens dirties none of their pages; measured
@@ -867,7 +869,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                 Ok(())
             }
             Effect::Kill { .. } | Effect::Unwatch { .. } | Effect::Unlisten { .. } => {
-                unreachable!("taken where they are submitted")
+                Err(io::Error::other("kqueue control effect passed to begin"))
             }
         }
     }
@@ -876,7 +878,8 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// threads where they have room and its backlog is empty, else into its backlog, else
     /// refused naming the lane and its caps.
     fn to_lane(&mut self, effect: Effect) -> io::Result<()> {
-        let class = lanes::lane_of(&effect).expect("a file effect, which a lane's threads run");
+        let class = lanes::lane_of(&effect)
+            .ok_or_else(|| io::Error::other("kqueue file effect has no lane"))?;
         // Under a held lock, the driver's class ([`Kqueue::locks_held`]).
         let asker = if self.locks_held > 0 { self.class.0 } else { qos::this_thread()?.0 };
         let (ticket, placed) = self.dispatch.place(class).map_err(io::Error::other)?;
@@ -1065,10 +1068,15 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     /// The process's pipes and its end registered on the kqueue.
     fn follow(&mut self, spawned: &Spawned) -> io::Result<()> {
-        let pipe = |it: &Option<OwnedFd>| it.as_ref().expect("a pipe just made").as_raw_fd();
+        let pipe = |it: &Option<OwnedFd>| {
+            it.as_ref().map(|fd| fd.as_raw_fd()).ok_or_else(|| io::Error::other("missing child pipe"))
+        };
         let ids = &spawned.ids;
-        let outputs = [(pipe(&spawned.stdout), ids.stdout), (pipe(&spawned.stderr), ids.stderr)];
-        let stdin = ids.stdin.map(|id| (pipe(&spawned.stdin), id));
+        let outputs = [(pipe(&spawned.stdout)?, ids.stdout), (pipe(&spawned.stderr)?, ids.stderr)];
+        let stdin = match ids.stdin {
+            Some(id) => Some((pipe(&spawned.stdin)?, id)),
+            None => None,
+        };
         // Finish all fallible setup before queuing any changes.
         for (fd, _) in outputs.into_iter().chain(stdin) {
             set_nonblocking(fd)?;
@@ -1484,7 +1492,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let Some(owner) = self.owners.get(id) else { return };
         if event.flags & KeventFlags::ERROR.bits() != 0 {
             if event.data != 0 {
-                self.refused(id, owner, io::Error::from_raw_os_error(event.data as i32));
+                let error = match i32::try_from(event.data) {
+                    Ok(code) => io::Error::from_raw_os_error(code),
+                    Err(_) => io::Error::new(io::ErrorKind::InvalidData, "invalid kevent errno"),
+                };
+                self.refused(id, owner, error);
             }
             return;
         }

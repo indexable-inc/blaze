@@ -258,7 +258,7 @@ impl<'a> Cursor<'a> {
                 }
                 true
             }
-            _ => false,
+            Some(_) | None => false,
         }
     }
 
@@ -554,10 +554,10 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
     }
 
     fn count_node(&mut self) -> Result<(), YamlError> {
-        self.nodes += 1;
-        if self.nodes > self.limits.most_nodes {
+        if self.nodes >= self.limits.most_nodes {
             return Err(self.cur.err(YamlWhy::TooManyNodes { limit: self.limits.most_nodes }));
         }
+        self.nodes += 1;
         Ok(())
     }
 
@@ -730,7 +730,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
                 None | Some(b'\n' | b'\r' | b'#') => {
                     return self.finish_inline_tail();
                 }
-                _ => {}
+                Some(_) => {}
             }
             if self.cur.at_seq_entry() {
                 let sub_indent = self.cur.indent();
@@ -889,7 +889,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
                 }
                 Ok(key)
             }
-            _ => {
+            Some(_) | None => {
                 let Some(colon_pos) = self.scan_plain_mapping_colon() else {
                     return Err(self.cur.err(YamlWhy::UnexpectedToken));
                 };
@@ -983,7 +983,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
                 Some(b'#') => {
                     self.cur.skip_to_eol();
                 }
-                _ => return,
+                Some(_) | None => return,
             }
         }
     }
@@ -1348,7 +1348,7 @@ impl<'a, A: Allocator + Copy> Parser<'a, A> {
                     explicit_indent = Some(usize::from(b - b'0'));
                     self.cur.bump_byte();
                 }
-                _ => break,
+                Some(_) | None => break,
             }
         }
 

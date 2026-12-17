@@ -37,8 +37,8 @@ fn slice_text<'a>(bytes: &'a [u8], ends: &[u32], i: usize) -> &'a str {
     core::str::from_utf8(&bytes[start..end]).expect("listing names are UTF-8")
 }
 
-fn names_strictly_sorted(bytes: &[u8], ends: &[u32]) -> bool {
-    (1..ends.len()).all(|i| slice_text(bytes, ends, i - 1) < slice_text(bytes, ends, i))
+fn first_unordered(bytes: &[u8], ends: &[u32]) -> Option<usize> {
+    (1..ends.len()).find(|&i| slice_text(bytes, ends, i - 1) >= slice_text(bytes, ends, i))
 }
 
 /// Entries one listing holds at most: 2^20. A directory past it is a tree to split, not one to
@@ -201,15 +201,16 @@ impl ListingBuilder {
         if self.name_ends.len() >= MOST_ENTRIES {
             return Err(ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES });
         }
-        if self.name_bytes.len() + text.len() > MOST_NAME_BYTES {
-            return Err(ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES });
-        }
+        let too_long = || ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES };
+        let end = self.name_bytes.len().checked_add(text.len())
+            .filter(|&end| end <= MOST_NAME_BYTES)
+            .ok_or_else(too_long)?;
+        let end = u32::try_from(end).map_err(|_| too_long())?;
         let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
         self.stamps.try_reserve(1).map_err(|_| refused(size_of::<Stamp>()))?;
         self.name_ends.try_reserve(1).map_err(|_| refused(size_of::<u32>()))?;
         self.name_bytes.try_reserve(text.len()).map_err(|_| refused(text.len()))?;
         self.name_bytes.extend_from_slice(text.as_bytes());
-        let end = u32::try_from(self.name_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
         self.name_ends.push(end);
         self.stamps.push(stamp);
         Ok(())
@@ -220,7 +221,7 @@ impl ListingBuilder {
     /// systems'). Fails on a name listed twice.
     pub fn finish(self) -> Result<Listing, ListingError> {
         let ListingBuilder { dir, name_bytes, name_ends, stamps } = self;
-        let (name_bytes, name_ends, stamps) = if names_strictly_sorted(&name_bytes, &name_ends) {
+        let (name_bytes, name_ends, stamps) = if first_unordered(&name_bytes, &name_ends).is_none() {
             (name_bytes, name_ends, stamps)
         } else {
             let refused = |bytes| ListingError::OutOfMemory { dir: dir.share(), bytes };
@@ -248,11 +249,8 @@ impl ListingBuilder {
                 sorted_ends.push(end);
                 in_order.push(stamps[idx]);
             }
-            if !names_strictly_sorted(&sorted_bytes, &sorted_ends) {
-                let twice = (1..sorted_ends.len())
-                    .find(|&i| slice_text(&sorted_bytes, &sorted_ends, i - 1) == slice_text(&sorted_bytes, &sorted_ends, i))
-                    .map(|i| slice_text(&sorted_bytes, &sorted_ends, i))
-                    .expect("sorted strings not strictly increasing hold one twice");
+            if let Some(i) = first_unordered(&sorted_bytes, &sorted_ends) {
+                let twice = slice_text(&sorted_bytes, &sorted_ends, i);
                 // alloc: an error path.
                 return Err(ListingError::Twice { dir, name: twice.to_owned() });
             }

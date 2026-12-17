@@ -397,7 +397,8 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
     let mut interrupted = 0;
     loop {
         match sys_io::pread_uninit(Fd::new(file.as_raw_fd()), &mut into[..count], at) {
-            Ok(n) => return Ok(n),
+            Ok(n) if n <= count => return Ok(n),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "pread exceeded destination")),
             Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
                 interrupted += 1;
             }
@@ -411,6 +412,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
     for b in into.iter_mut() {
         b.write(0);
     }
+    // SAFETY: every byte was initialized above and the slice keeps the exclusive borrow.
     #[expect(unsafe_code, reason = "all elements were initialized to 0 immediately above")]
     let slice = unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast::<u8>(), into.len()) };
     super::read_at(file, slice, at)
@@ -503,6 +505,7 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
         }
         filled += n;
     }
+    // SAFETY: each read initialized its returned prefix of the remaining reserved bytes.
     #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes at `start..start + filled` within reserved capacity")]
     unsafe {
         into.set_len(start + filled);
@@ -655,6 +658,9 @@ fn for_each_entry(
     #[expect(unsafe_code, reason = "dirfd borrows the valid DIR* held by guard")]
     // SAFETY: `guard.0` is a live `DIR *` for the duration of this scope.
     let borrowed_raw = unsafe { cold::dirfd(guard.0) };
+    if borrowed_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
     #[expect(unsafe_code, reason = "borrowed_raw is the valid fd owned by guard for the loop duration")]
     // SAFETY: `borrowed_raw` stays open until `guard` drops at the end of this function.
     let borrowed = unsafe { BorrowedFd::borrow_raw(borrowed_raw) };
@@ -681,7 +687,7 @@ fn for_each_entry(
         #[expect(unsafe_code, reason = "ent is non-null from readdir; d_name is NUL-terminated C string")]
         // SAFETY: `ent` is a valid non-null Darwin `struct dirent *` live until the next `readdir`
         // call, and `d_name` is guaranteed NUL-terminated within its 1024-byte array.
-        let cname = unsafe { core::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let cname = unsafe { core::ffi::CStr::from_ptr((&raw const (*ent).d_name).cast()) };
         let bytes = cname.to_bytes();
         if bytes == b"." || bytes == b".." {
             continue;

@@ -76,7 +76,7 @@ fn waited<B: Allocator>(out: &mut Vec<u8, B>, waited: &Waited) {
     let rows = &mut rows[..held];
     rows.sort_unstable_by(|a, b| match (a, b) {
         (Some(a), Some(b)) => a.on.cmp(b.on).then(a.id.cmp(&b.id)),
-        _ => core::cmp::Ordering::Equal,
+        (None, _) | (Some(_), None) => core::cmp::Ordering::Equal,
     });
     array(out, 3);
     array(out, held as u64);

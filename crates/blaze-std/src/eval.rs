@@ -1002,7 +1002,7 @@ impl Memo {
                 // The value, not its box: `**entry` is the `dyn Any` the box holds.
                 match call.supply(&**entry) {
                     Ok(()) => {
-                        self.hits.set(self.hits.get() + 1);
+                        self.hits.set(self.hits.get().saturating_add(1));
                         return;
                     }
                     // Two values of two types under one point and key: refused, never
@@ -1013,7 +1013,7 @@ impl Memo {
         }
         // No borrow is held here: the body's nested calls come back through this evaluator.
         call.compute();
-        self.computed.set(self.computed.get() + 1);
+        self.computed.set(self.computed.get().saturating_add(1));
         self.keep(plant, slot, call);
     }
 
@@ -1024,7 +1024,7 @@ impl Memo {
         let evicts = plant != Plant::MemoNeverEvicts;
         let mut kept = self.kept.borrow_mut();
         if half == 0 {
-            self.uncached.set(self.uncached.get() + 1);
+            self.uncached.set(self.uncached.get().saturating_add(1));
             return;
         }
         if kept.young.len() >= half && evicts {
@@ -1041,14 +1041,14 @@ impl Memo {
                 return;
             }
         }
-        self.uncached.set(self.uncached.get() + 1);
+        self.uncached.set(self.uncached.get().saturating_add(1));
     }
 
     /// Drops the old generation whole; the young one becomes the old, and the emptied one
     /// the young.
     fn rotate(&self, kept: &mut Generations) {
         let dropped = kept.old.empty();
-        self.evicted.set(self.evicted.get() + dropped as u64);
+        self.evicted.set(self.evicted.get().saturating_add(dropped as u64));
         core::mem::swap(&mut kept.young, &mut kept.old);
     }
 }

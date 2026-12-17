@@ -18,10 +18,8 @@
 //! started one's are, and no process of the driver's.
 
 use std::{
-    cell::UnsafeCell,
     ffi::{OsString, c_void},
     io,
-    marker::PhantomPinned,
     os::windows::io::OwnedHandle,
     path::{Path, PathBuf},
     sync::{
@@ -257,7 +255,7 @@ pub(super) fn create(
     let mut line = crate::create_process::command_line(launch.program, launch.args)?;
     let env = crate::create_process::environment(launch.env)?;
     let dir = sys::wide(launch.dir.as_os_str())?;
-    let attributes = Attributes::new(inherited)?;
+    let mut attributes = Attributes::new(inherited)?;
     // SAFETY: all zeros is a valid `STARTUPINFOEXW` before its fields are set.
     let mut startup: STARTUPINFOEXW = unsafe { core::mem::zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -460,12 +458,18 @@ impl Attributes {
         let mut size = 0;
         // SAFETY: a query of the size, writing nothing but `size`; it fails, as it must.
         unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
         // alloc: per process, made once as it starts (CreateProcessW costs a thousand times more).
-        let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let words = size.div_ceil(size_of::<usize>());
+        let mut memory = Vec::new();
+        memory.try_reserve_exact(words).map_err(io::Error::other)?;
+        memory.resize(words, 0usize);
         let list: LPPROC_THREAD_ATTRIBUTE_LIST = memory.as_mut_ptr().cast();
         // SAFETY: memory of the size asked for, aligned for the pointers it holds.
         sys::check(unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) })?;
-        let attributes = Attributes { memory };
+        let mut attributes = Attributes { memory };
         // SAFETY: the list just made; the handles live in the caller's array for as long as
         // the list is used.
         sys::check(unsafe {
@@ -482,8 +486,8 @@ impl Attributes {
         Ok(attributes)
     }
 
-    fn list(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.memory.as_ptr().cast_mut().cast()
+    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.memory.as_mut_ptr().cast()
     }
 }
 impl Drop for Attributes {
@@ -493,81 +497,72 @@ impl Drop for Attributes {
     }
 }
 
-/// What the thread pool's wait posts once the process has ended: its key
-/// ([`super::sys::KEY_EXIT`] with the bits of its spawn's handle, or
-/// [`super::sys::KEY_WARM`] with the warm launcher's), to the driver's port. Inline in the
-/// entry of the driver's slab it is in, which never moves while it is there, and read by a
-/// thread of the pool's while the wait is registered (`UnsafeCell`; no `&mut` of the entry may
-/// assume it alone reaches it: `PhantomPinned`). The driver drops the entry's [`Waiting`],
-/// which waits out a call in progress, before the entry leaves the slab.
-pub(super) struct Waiter {
-    posted: UnsafeCell<Posted>,
-    _pinned: PhantomPinned,
-}
-
-#[derive(Clone, Copy)]
+/// Own both handles independently of the driver's slab. A failed unregister can
+/// leave the thread pool using the process handle or posting to the port.
 struct Posted {
-    port: Handle,
+    process: OwnedHandle,
+    port: Arc<Port>,
     key: usize,
     id: u64,
 }
 
-impl Waiter {
-    /// Posting to `port`, which outlives every wait of the driver's, `id` with `key`.
-    pub(super) fn new(port: &Port, key: usize, id: u64) -> Waiter {
-        Waiter {
-            posted: UnsafeCell::new(Posted { port: port.raw(), key, id }),
-            _pinned: PhantomPinned,
-        }
-    }
-}
-
-/// Asks the thread pool to post as its [`Waiter`] says once the process has ended;
-/// unregistered, and waited out, when dropped.
+/// The process wait and the callback's immutable context.
 pub(super) struct Waiting {
     wait: Handle,
+    posted: Arc<Posted>,
 }
 
 /// # Safety
-/// `context` is a [`Waiter`] that stays where it is until the wait that calls this is
-/// unregistered by `Waiting::drop`, which waits for a call in progress.
+/// `context` points to a live [`Posted`] until this callback returns.
 unsafe extern "system" fn ended(context: *mut c_void, _timed_out: bool) {
-    // SAFETY: as above; the waiter is written only as it is made, before its wait.
-    let Posted { port, key, id } = unsafe { *context.cast::<Posted>() };
-    _ = sys::post(port, key, 0, id as usize);
+    // SAFETY: Waiting keeps this Arc allocation alive and immutable through unregister.
+    let posted = unsafe { &*context.cast::<Posted>() };
+    _ = posted.port.post(posted.key, 0, posted.id as usize);
 }
 
 impl Waiting {
-    /// # Safety
-    ///
-    /// `waiter` stays where it is, alive, until the `Waiting` is dropped.
-    pub(super) unsafe fn new(process: &OwnedHandle, waiter: &Waiter) -> io::Result<Waiting> {
-        let context = waiter.posted.get();
+    pub(super) fn new(
+        process: &OwnedHandle,
+        port: &Arc<Port>,
+        key: usize,
+        id: u64,
+    ) -> io::Result<Waiting> {
+        // alloc: one stable callback context per started process, none per handed run.
+        let posted = Arc::new(Posted {
+            process: process.try_clone()?,
+            port: Arc::clone(port),
+            key,
+            id,
+        });
         let mut wait = Handle::NULL;
-        // SAFETY: an open process, a callback of the signature asked for, and a context that
-        // lives until the wait is unregistered (the caller's word).
+        // SAFETY: the Arc owns the open process and the callback context. On success
+        // Waiting takes that Arc even if the callback has already started.
         let ok = unsafe {
             RegisterWaitForSingleObject(
                 &mut wait,
-                handle_of(process),
+                handle_of(&posted.process),
                 Some(ended),
-                context.cast_const().cast(),
+                Arc::as_ptr(&posted).cast(),
                 INFINITE,
                 WT_EXECUTEONLYONCE,
             )
         };
         match ok.is_true() {
             false => Err(io::Error::last_os_error()),
-            true => Ok(Waiting { wait }),
+            true => Ok(Waiting { wait, posted }),
         }
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        // SAFETY: the wait `new` registered; `INVALID_HANDLE_VALUE` waits for a callback in
-        // progress to return, after which no call reads the waiter.
-        unsafe { UnregisterWaitEx(self.wait, Handle::INVALID) };
+        // SAFETY: this is the registered wait. INVALID_HANDLE_VALUE requests synchronous
+        // teardown, so success proves the callback can no longer access the context.
+        if !unsafe { UnregisterWaitEx(self.wait, Handle::INVALID) }.is_true() {
+            // Failure gives no such guarantee. Retain the context and both handles
+            // permanently, even if the driver drops or reuses this spawn's slab slot.
+            core::mem::forget(Arc::clone(&self.posted));
+        }
     }
 }
 
@@ -586,9 +581,10 @@ impl Finish {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     ) -> io::Result<Exit> {
-        let ended = code.and_then(|code| Ok((code, peak(job)?)));
-        let traced = match (&ended, &self.command.sandbox, &self.confine, &self.scratch) {
-            (Ok(_), Sandbox::On { trace: true, .. }, Some(confine), Some(scratch)) => {
+        let code = code?;
+        let peak_memory = peak(job)?;
+        let traced = match (&self.command.sandbox, &self.confine, &self.scratch) {
+            (Sandbox::On { trace: true, .. }, Some(confine), Some(scratch)) => {
                 Some(confine.traced(&self.command, scratch).map_err(|why| {
                     // alloc: an error path.
                     io::Error::other(format!(
@@ -597,9 +593,10 @@ impl Finish {
                     ))
                 }))
             }
-            _ => None,
+            (Sandbox::Off | Sandbox::On { trace: false, .. }, _, _)
+            | (Sandbox::On { trace: true, .. }, None, _)
+            | (Sandbox::On { trace: true, .. }, Some(_), None) => None,
         };
-        let (code, peak_memory) = ended?;
         let traced = traced.transpose()?;
         Ok(Exit { code: Some(code), signal: None, stdout, stderr, traced, peak_memory })
     }

@@ -79,7 +79,7 @@ pub struct PlanOpts<'a, 's> {
 #[blaze::linear]
 pub struct Plan {
     text: Vec<u8>,
-    rows: Vec<(u32, u32, bool, Access, Why)>,
+    rows: Vec<(usize, usize, bool, Access, Why)>,
 }
 
 impl DropWith<Alloc<'_>> for Plan {
@@ -143,7 +143,7 @@ impl Plan {
     }
 
     fn push(&mut self, parts: &[&[u8]], subtree: bool, access: Access, why: Why) -> Result<(), Fault> using alloc: Alloc<'_> {
-        let at = self.rows.len() as u32;
+        let at = u32::try_from(self.rows.len()).map_err(|_| Fault::PlanOver { most: MOST_RULES })?;
         if at >= MOST_RULES {
             return Err(Fault::PlanOver { most: MOST_RULES });
         }
@@ -156,8 +156,7 @@ impl Plan {
             self.text.truncate(start);
             return Err(Fault::PathRefused { at });
         }
-        let len = (self.text.len() - start) as u32;
-        self.rows.try_push((start as u32, len, subtree, access, why)).map_err(|_| Fault::OutOfMemory)?;
+        self.rows.try_push((start, self.text.len(), subtree, access, why)).map_err(|_| Fault::OutOfMemory)?;
         Ok(())
     }
 
@@ -171,10 +170,10 @@ impl Plan {
 
     /// Each rule, in the order made.
     pub fn rules(&self) -> impl Iterator<Item = Rule<'_>> + '_ {
-        self.rows.iter().map(|&(at, len, subtree, access, why)| {
+        self.rows.iter().map(|&(at, end, subtree, access, why)| {
             // Checked UTF-8 when pushed. Never a stand-in spelling: a wrong one would widen the
             // sandbox.
-            let path = core::str::from_utf8(&self.text[at as usize..(at + len) as usize])
+            let path = core::str::from_utf8(&self.text[at..end])
                 .expect("blaze-std hermetic plan: a rule's text was checked UTF-8 when pushed");
             Rule { path, subtree, access, why }
         })

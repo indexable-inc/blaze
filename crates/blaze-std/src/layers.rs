@@ -35,12 +35,50 @@ use blaze_core::{Done, Effect, FileName, IoError};
 
 use crate::hosting::Called;
 
-/// Whether `effect` changes the world (the module's rule). Every effect is placed here by
-/// name, so a new one is placed before it compiles.
-pub fn changes(effect: &Effect) -> bool {
+// Keep the hosted operations and the extra dry-run completions in one exhaustive
+// projection. The remaining effects differ here only in whether they change the world.
+enum LayerEffect<'a> {
+    ReadAll(&'a FileName),
+    Timer,
+    Random,
+    Roots,
+    Now,
+    Write(&'a FileName, &'a [u8]),
+    Append(&'a FileName, &'a [u8]),
+    Remove(&'a FileName),
+    Rename(&'a FileName, &'a FileName),
+    MakeDir(&'a FileName),
+    WriteUnsynced(&'a FileName),
+    RenameUnsynced(&'a FileName, &'a FileName),
+    Swap(&'a FileName, &'a FileName),
+    Allocate(&'a FileName),
+    Discard(&'a FileName),
+    WriteMany(&'a FileName, &'a [Vec<u8>]),
+    RemoveDir,
+    OtherRead,
+    OtherChange,
+}
+
+fn classify(effect: &Effect) -> LayerEffect<'_> {
     match effect {
-        Effect::ReadAll { .. }
-        | Effect::Read { .. }
+        Effect::ReadAll { file, .. } => LayerEffect::ReadAll(file),
+        Effect::Timer { .. } => LayerEffect::Timer,
+        Effect::Random { .. } => LayerEffect::Random,
+        Effect::Roots { .. } => LayerEffect::Roots,
+        Effect::Now { .. } => LayerEffect::Now,
+        Effect::Write { file, bytes, .. } => LayerEffect::Write(file, bytes),
+        Effect::Append { file, bytes, .. } => LayerEffect::Append(file, bytes),
+        Effect::Remove { file, .. } => LayerEffect::Remove(file),
+        Effect::Rename { from, to, .. } => LayerEffect::Rename(from, to),
+        Effect::MakeDir { dir, .. } => LayerEffect::MakeDir(dir),
+        Effect::WriteUnsynced { file, .. } => LayerEffect::WriteUnsynced(file),
+        Effect::RenameUnsynced { from, to, .. } => LayerEffect::RenameUnsynced(from, to),
+        Effect::Swap { a, b, .. } => LayerEffect::Swap(a, b),
+        Effect::Allocate { file, .. } => LayerEffect::Allocate(file),
+        Effect::Discard { file, .. } => LayerEffect::Discard(file),
+        Effect::WriteMany { file, chunks, .. } => LayerEffect::WriteMany(file, chunks),
+        Effect::RemoveDir { .. } => LayerEffect::RemoveDir,
+        Effect::Read { .. }
         | Effect::ReadInto { .. }
         | Effect::ReadMany { .. }
         | Effect::ReadLink { .. }
@@ -55,7 +93,6 @@ pub fn changes(effect: &Effect) -> bool {
         | Effect::Unwatch { .. }
         | Effect::Stamp { .. }
         | Effect::Entries { .. }
-        | Effect::Timer { .. }
         | Effect::Map { .. }
         | Effect::Recv { .. }
         | Effect::Pressure { .. }
@@ -63,13 +100,9 @@ pub fn changes(effect: &Effect) -> bool {
         | Effect::Resolve { .. }
         | Effect::ReadStdin { .. }
         | Effect::WriteOut { .. }
-        | Effect::Now { .. }
-        | Effect::Random { .. }
-        | Effect::Roots { .. }
         | Effect::Ancestors { .. }
-        | Effect::Above { .. } => false,
+        | Effect::Above { .. } => LayerEffect::OtherRead,
         Effect::WriteFrom { .. }
-        | Effect::Append { .. }
         | Effect::Sync { .. }
         | Effect::SyncExisting { .. }
         | Effect::Barrier { .. }
@@ -78,19 +111,13 @@ pub fn changes(effect: &Effect) -> bool {
         | Effect::Truncate { .. }
         | Effect::TruncateExisting { .. }
         | Effect::MapWrite { .. }
-        | Effect::Write { .. }
-        | Effect::WriteUnsynced { .. }
         | Effect::WriteAt { .. }
-        | Effect::Rename { .. }
-        | Effect::RenameUnsynced { .. }
         | Effect::Mode { .. }
         | Effect::Seal { .. }
         | Effect::Times { .. }
         | Effect::Clone { .. }
         | Effect::CopyData { .. }
         | Effect::Link { .. }
-        | Effect::Remove { .. }
-        // A lock makes its file when it is missing, and holds it against other processes.
         | Effect::Lock { .. }
         | Effect::Unlock { .. }
         | Effect::Flush { .. }
@@ -103,40 +130,54 @@ pub fn changes(effect: &Effect) -> bool {
         | Effect::Hangup { .. }
         | Effect::Bind { .. }
         | Effect::SendTo { .. }
-        | Effect::Unbind { .. }
-        | Effect::MakeDir { .. }
-        | Effect::RemoveDir { .. }
-        | Effect::Allocate { .. }
-        | Effect::Discard { .. }
-        | Effect::Swap { .. }
-        | Effect::WriteMany { .. } => true,
+        | Effect::Unbind { .. } => LayerEffect::OtherChange,
+    }
+}
+
+/// Whether `effect` changes the world (the module's rule).
+pub fn changes(effect: &Effect) -> bool {
+    match classify(effect) {
+        LayerEffect::ReadAll(_) | LayerEffect::Timer | LayerEffect::Random
+        | LayerEffect::Roots | LayerEffect::Now | LayerEffect::OtherRead => false,
+        LayerEffect::Write(..) | LayerEffect::Append(..) | LayerEffect::Remove(_)
+        | LayerEffect::Rename(..) | LayerEffect::MakeDir(_) | LayerEffect::WriteUnsynced(_)
+        | LayerEffect::RenameUnsynced(..) | LayerEffect::Swap(..) | LayerEffect::Allocate(_)
+        | LayerEffect::Discard(_) | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
+        | LayerEffect::OtherChange => true,
     }
 }
 
 /// The kind of an effect the hosted wire carries, as a person reads it: the first half of
 /// what `ask` asks and keeps.
 pub fn kind(effect: &Effect) -> &'static str {
-    match effect {
-        Effect::Timer { .. } => "timer",
-        Effect::Random { .. } => "random",
-        Effect::Roots { .. } => "roots",
-        Effect::ReadAll { .. } => "read",
-        Effect::Write { .. } => "write",
-        Effect::Append { .. } => "append",
-        Effect::Remove { .. } => "remove",
-        Effect::Rename { .. } => "rename",
-        Effect::MakeDir { .. } => "make dir",
-        _ => "an effect the hosted wire does not carry",
+    match classify(effect) {
+        LayerEffect::Timer => "timer",
+        LayerEffect::Random => "random",
+        LayerEffect::Roots => "roots",
+        LayerEffect::ReadAll(..) => "read",
+        LayerEffect::Write(..) => "write",
+        LayerEffect::Append(..) => "append",
+        LayerEffect::Remove(..) => "remove",
+        LayerEffect::Rename(..) => "rename",
+        LayerEffect::MakeDir(..) => "make dir",
+        LayerEffect::Now | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
+        | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
+        | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
+        | LayerEffect::OtherRead | LayerEffect::OtherChange => "an effect the hosted wire does not carry",
     }
 }
 
 /// The capability an effect the hosted wire carries is a reach of: what a fake stands in for.
 pub fn capability(effect: &Effect) -> &'static str {
-    match effect {
-        Effect::Timer { .. } | Effect::Now { .. } => "clock",
-        Effect::Random { .. } => "rng",
-        Effect::ReadAll { .. } | Effect::Write { .. } | Effect::Append { .. } | Effect::Remove { .. } | Effect::Rename { .. } | Effect::MakeDir { .. } => "fs",
-        _ => "an effect the hosted wire does not carry",
+    match classify(effect) {
+        LayerEffect::Timer | LayerEffect::Now => "clock",
+        LayerEffect::Random => "rng",
+        LayerEffect::ReadAll(..) | LayerEffect::Write(..) | LayerEffect::Append(..)
+        | LayerEffect::Remove(..) | LayerEffect::Rename(..) | LayerEffect::MakeDir(..) => "fs",
+        LayerEffect::Roots | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
+        | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
+        | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
+        | LayerEffect::OtherRead | LayerEffect::OtherChange => "an effect the hosted wire does not carry",
     }
 }
 
@@ -163,11 +204,16 @@ impl core::fmt::Display for Scope<'_> {
 
 /// What an effect reaches: the second half of what `ask` asks and keeps.
 pub fn scope(effect: &Effect) -> Scope<'_> {
-    match effect {
-        Effect::ReadAll { file, .. } | Effect::Write { file, .. } | Effect::Append { file, .. } | Effect::Remove { file, .. } => Scope::Name(file),
-        Effect::Rename { from, to, .. } => Scope::Rename { from, to },
-        Effect::MakeDir { dir, .. } => Scope::Name(dir),
-        _ => Scope::Nothing,
+    match classify(effect) {
+        LayerEffect::ReadAll(file) | LayerEffect::Write(file, _)
+        | LayerEffect::Append(file, _) | LayerEffect::Remove(file) => Scope::Name(file),
+        LayerEffect::Rename(from, to) => Scope::Rename { from, to },
+        LayerEffect::MakeDir(dir) => Scope::Name(dir),
+        LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
+        | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
+        | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
+        | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
+        | LayerEffect::OtherRead | LayerEffect::OtherChange => Scope::Nothing,
     }
 }
 
@@ -175,20 +221,33 @@ pub fn scope(effect: &Effect) -> Scope<'_> {
 /// An effect whose success carries what only the world could say (a spawned process, a
 /// connection) cannot be made up, and fails, naming why.
 pub fn performed(effect: &Effect) -> Done {
-    match effect {
-        Effect::Write { .. } | Effect::WriteUnsynced { .. } => Done::Written,
-        Effect::Append { .. } => Done::Appended,
-        Effect::Remove { .. } => Done::Removed,
-        Effect::Rename { .. } | Effect::RenameUnsynced { .. } => Done::Renamed,
-        Effect::MakeDir { .. } => Done::MadeDir,
-        Effect::RemoveDir { .. } => Done::RemovedDir,
-        Effect::Allocate { .. } => Done::Allocated,
-        Effect::Discard { .. } => Done::Discarded,
-        Effect::Swap { .. } => Done::Swapped,
-        Effect::WriteMany { chunks, .. } => Done::WrittenMany { bytes: chunks.iter().map(|c| c.len() as u64).sum() },
-        other => Done::Failed(IoError(alloc::format!(
+    match classify(effect) {
+        LayerEffect::Write(..) | LayerEffect::WriteUnsynced(..) => Done::Written,
+        LayerEffect::Append(..) => Done::Appended,
+        LayerEffect::Remove(..) => Done::Removed,
+        LayerEffect::Rename(..) | LayerEffect::RenameUnsynced(..) => Done::Renamed,
+        LayerEffect::MakeDir(..) => Done::MadeDir,
+        LayerEffect::RemoveDir => Done::RemovedDir,
+        LayerEffect::Allocate(..) => Done::Allocated,
+        LayerEffect::Discard(..) => Done::Discarded,
+        LayerEffect::Swap(..) => Done::Swapped,
+        LayerEffect::WriteMany(_, chunks) => {
+            let mut bytes = 0u64;
+            for chunk in chunks {
+                let Ok(len) = u64::try_from(chunk.len()) else {
+                    return Done::Failed(IoError(String::from("bstd: WriteMany chunk exceeds u64 bytes")));
+                };
+                let Some(total) = bytes.checked_add(len) else {
+                    return Done::Failed(IoError(String::from("bstd: WriteMany exceeds u64 bytes")));
+                };
+                bytes = total;
+            }
+            Done::WrittenMany { bytes }
+        }
+        LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
+        | LayerEffect::ReadAll(_) | LayerEffect::OtherRead | LayerEffect::OtherChange => Done::Failed(IoError(alloc::format!(
             "bstd: `{}` was withheld (not performed), and what it would answer cannot be made up",
-            kind(other)
+            kind(effect)
         ))),
     }
 }
@@ -264,7 +323,7 @@ pub struct Gate {
     planted_unasked: bool,
     /// A test's control: a `No` is answered as performed.
     planted_no_says_ok: bool,
-    seen: usize,
+    seen: bool,
 }
 
 /// What a dry or asked run did not perform, for the person: [`Gate::report`].
@@ -297,18 +356,20 @@ impl core::fmt::Display for Report {
 
 /// The names `effect` would change, at most two: borrowed, none allocated.
 fn changed_names(effect: &Effect) -> [Option<&FileName>; 2] {
-    match effect {
-        Effect::Write { file, .. }
-        | Effect::WriteUnsynced { file, .. }
-        | Effect::Append { file, .. }
-        | Effect::Remove { file, .. }
-        | Effect::Allocate { file, .. }
-        | Effect::Discard { file, .. }
-        | Effect::WriteMany { file, .. } => [Some(file), None],
-        Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => [Some(from), Some(to)],
-        Effect::Swap { a, b, .. } => [Some(a), Some(b)],
-        Effect::MakeDir { dir, .. } => [Some(dir), None],
-        _ => [None, None],
+    match classify(effect) {
+        LayerEffect::Write(file, _)
+        | LayerEffect::WriteUnsynced(file)
+        | LayerEffect::Append(file, _)
+        | LayerEffect::Remove(file)
+        | LayerEffect::Allocate(file)
+        | LayerEffect::Discard(file)
+        | LayerEffect::WriteMany(file, _) => [Some(file), None],
+        LayerEffect::Rename(from, to) | LayerEffect::RenameUnsynced(from, to) => [Some(from), Some(to)],
+        LayerEffect::Swap(a, b) => [Some(a), Some(b)],
+        LayerEffect::MakeDir(dir) => [Some(dir), None],
+        LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
+        | LayerEffect::ReadAll(_) | LayerEffect::OtherRead | LayerEffect::OtherChange
+        | LayerEffect::RemoveDir => [None, None],
     }
 }
 
@@ -325,17 +386,17 @@ impl Gate {
             planted_lets_through: false,
             planted_unasked: false,
             planted_no_says_ok: false,
-            seen: 0,
+            seen: false,
         }
     }
 
     /// `effect`, which changes nothing, is about to be performed: a read of a name a pretended
     /// effect would have changed is counted, as it may differ from a real run's.
     pub fn read(&mut self, effect: &Effect) {
-        if let Effect::ReadAll { file, .. } = effect
-            && self.pretended.contains(file)
-        {
-            self.stale_reads += 1;
+        if let Effect::ReadAll { file, .. } = effect {
+            if self.pretended.contains(file) {
+                self.stale_reads = self.stale_reads.saturating_add(1);
+            }
         }
     }
 
@@ -363,8 +424,8 @@ impl Gate {
 
     /// What becomes of `effect`, the `at`th call's, which changes the world ([`changes`]).
     pub fn pass(&mut self, at: usize, effect: &Effect) -> Pass {
-        self.seen += 1;
-        let first = self.seen == 1;
+        let first = !self.seen;
+        self.seen = true;
         if self.dry {
             if self.planted_lets_through && first {
                 return Pass::Perform;
@@ -483,14 +544,14 @@ impl Folder {
     /// `effect` answered from the folder; `None` for an effect that is not a file's.
     pub fn answer(&mut self, effect: &Effect) -> Option<Done> {
         let failed = |why: String| Some(Done::Failed(IoError(why)));
-        match effect {
-            Effect::ReadAll { file, .. } => match self.entries.get(file) {
+        match classify(effect) {
+            LayerEffect::ReadAll(file) => match self.entries.get(file) {
                 Some(Entry::File(bytes)) => Some(Done::Read(bytes.clone())),
                 // A file that is not there reads as empty (`Effect::ReadAll`).
                 None => Some(Done::Read(Vec::new())),
                 Some(Entry::Dir) => failed(alloc::format!("bstd fake fs: `{file}` is a directory")),
             },
-            Effect::Write { file, bytes, .. } | Effect::Append { file, bytes, .. } => {
+            LayerEffect::Write(file, bytes) | LayerEffect::Append(file, bytes) => {
                 if self.entries.get(file) == Some(&Entry::Dir) {
                     return failed(alloc::format!("bstd fake fs: `{file}` is a directory"));
                 }
@@ -506,7 +567,7 @@ impl Folder {
                 }
                 Some(if appends { Done::Appended } else { Done::Written })
             }
-            Effect::Remove { file, .. } => match self.entries.get(file) {
+            LayerEffect::Remove(file) => match self.entries.get(file) {
                 Some(Entry::File(_)) => {
                     self.entries.remove(file);
                     Some(Done::Removed)
@@ -514,7 +575,7 @@ impl Folder {
                 Some(Entry::Dir) => failed(alloc::format!("bstd fake fs: `{file}` is a directory")),
                 None => failed(alloc::format!("bstd fake fs: no file `{file}` to remove")),
             },
-            Effect::Rename { from, to, .. } => match self.entries.get(from) {
+            LayerEffect::Rename(from, to) => match self.entries.get(from) {
                 Some(Entry::File(_)) if self.parent_is_there(to) && self.entries.get(to) != Some(&Entry::Dir) => {
                     let moved = self.entries.remove(from);
                     if let Some(moved) = moved {
@@ -526,7 +587,7 @@ impl Folder {
                 Some(Entry::File(_)) => failed(alloc::format!("bstd fake fs: `{to}` cannot be renamed onto (its directory is not there, or it is one)")),
                 Some(Entry::Dir) | None => failed(alloc::format!("bstd fake fs: no file `{from}` to rename")),
             },
-            Effect::MakeDir { dir, .. } => {
+            LayerEffect::MakeDir(dir) => {
                 if self.entries.contains_key(dir) {
                     return failed(alloc::format!("bstd fake fs: `{dir}` is there already"));
                 }
@@ -537,7 +598,11 @@ impl Folder {
                 self.entries.insert(dir.clone(), Entry::Dir);
                 Some(Done::MadeDir)
             }
-            _ => None,
+            LayerEffect::Timer | LayerEffect::Now | LayerEffect::Random | LayerEffect::Roots
+            | LayerEffect::WriteUnsynced(_) | LayerEffect::RenameUnsynced(..)
+            | LayerEffect::Swap(..) | LayerEffect::Allocate(_) | LayerEffect::Discard(_)
+            | LayerEffect::WriteMany(..) | LayerEffect::RemoveDir
+            | LayerEffect::OtherRead | LayerEffect::OtherChange => None,
         }
     }
 }
@@ -569,12 +634,12 @@ impl Recorded {
         let mut at = self.next;
         while at < self.calls.len() {
             let called = &self.calls[at];
-            if let crate::hosting::Call::Effect { bytes: recorded, .. } = &called.call
-                && recorded == bytes
-            {
-                self.next = at + 1;
-                // clone: the answer's bytes, put in the exchange.
-                return Some((called.code, called.value, called.back.clone()));
+            if let crate::hosting::Call::Effect { bytes: recorded, .. } = &called.call {
+                if recorded == bytes {
+                    self.next = at + 1;
+                    // clone: the answer's bytes, put in the exchange.
+                    return Some((called.code, called.value, called.back.clone()));
+                }
             }
             at += 1;
         }

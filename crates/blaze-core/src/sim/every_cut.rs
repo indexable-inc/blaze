@@ -197,7 +197,7 @@ pub(super) fn short_receive(inject: Inject, rng: &mut Rng, all: usize) -> usize 
     if !inject.has(Kind::ShortReceive) || all < 2 || !rng.one_in(2) {
         return all;
     }
-    1 + rng.below(all as u64 - 1) as usize
+    1 + rng.index(all - 1)
 }
 
 /// With `clock-jump` on, one poll in [`JUMP_ONE_IN`] starts with the clock moved forward by a
@@ -496,10 +496,11 @@ impl Steps<'_> {
     /// `effect` given to the simulation alone and waited for: its completion. The moment after
     /// it is kept. A write from memory and a mapping for writing are refused by name.
     pub fn step(&mut self, what: &'static str, effect: Effect) -> Result<Done, Refused> {
-        match &effect {
-            Effect::WriteFrom { .. } => return Err(Refused::NotEnumerated { step: what, effect: "write from memory" }),
-            Effect::MapWrite { .. } => return Err(Refused::NotEnumerated { step: what, effect: "mapping for writing" }),
-            _ => {}
+        if let Effect::WriteFrom { .. } = &effect {
+            return Err(Refused::NotEnumerated { step: what, effect: "write from memory" });
+        }
+        if let Effect::MapWrite { .. } = &effect {
+            return Err(Refused::NotEnumerated { step: what, effect: "mapping for writing" });
         }
         let tag = effect.tag();
         let mut effects = Vec::with_capacity_in(1, Global);
@@ -677,16 +678,17 @@ fn groups(moment: &Moment) -> Result<Vec<(Vec<Vec<(usize, usize)>>, Vec<Vec<bool
 /// epoch up to `names`, sorted, each once.
 fn closed_tuples(moment: &Moment, names: Option<u64>) -> Result<Vec<Vec<(usize, usize)>>, Refused> {
     let disk = &moment.disk;
-    let mut lists = Vec::with_capacity_in(disk.files.len(), Global);
     let mut tuples: u128 = 1;
     for (_, file) in &disk.files {
-        let pairs = pairs_of(file.ops.len());
-        tuples = tuples.saturating_mul(pairs.len() as u128);
-        lists.push(pairs);
+        // Count before allocating the quadratic list, including for a single long log.
+        let all = file.ops.len() as u128;
+        tuples = tuples.saturating_mul((all + 1) * (all + 2) / 2);
     }
     if tuples > TUPLES_MOST {
         return Err(Refused::TooManyTuples { after: moment.after, tuples });
     }
+    let mut lists = Vec::with_capacity_in(disk.files.len(), Global);
+    lists.extend(disk.files.iter().map(|(_, file)| pairs_of(file.ops.len())));
     let stamps = disk.stamps();
     let mut closed: Vec<Vec<(usize, usize)>> = Vec::new_in(Global);
     let mut index = Vec::with_capacity_in(lists.len(), Global);
@@ -741,18 +743,19 @@ fn tear_count(file: &SimFile, kept: usize, upto: usize) -> u128 {
     if upto <= kept {
         return 1;
     }
-    let (old, new) = (file.len_after(kept) as usize, file.len_after(upto) as usize);
+    let Ok(old) = usize::try_from(file.len_after(kept)) else { return u128::MAX };
+    let Ok(new) = usize::try_from(file.len_after(upto)) else { return u128::MAX };
     let (low, high) = (old.min(new), old.max(new));
     let mut total: u128 = 0;
     let mut len = low;
     while len <= high {
         let count = sectors(len);
         // The lengths with as many sectors as `len`: up to the end of its last sector.
-        let last = (count * SECTOR).min(high).max(len);
+        let last = count.saturating_mul(SECTOR).min(high).max(len);
         let lengths = (last - len + 1) as u128;
         let each = if count >= 127 { u128::MAX } else { 1u128 << count };
         total = total.saturating_add(lengths.saturating_mul(each));
-        if total == u128::MAX {
+        if total == u128::MAX || last == high {
             break;
         }
         len = last + 1;
@@ -863,11 +866,12 @@ fn left_by(disk: &DiskCopy, files: &[FileCut], undone: &[bool]) -> AfterCrash {
                 dirs.retain(|it| !it.is_under(dir));
             }
             // As `Sim::undo_removed_dir`: back, empty but for the names undone after.
-            Named::RemovedDir { dir } => match dirs.binary_search(dir) {
-                Ok(_) => unreachable!("{dir}: a directory whose removal is undone is not there: a later make of it was undone first"),
-                // clone: a refcount.
-                Err(at) => dirs.insert(at, dir.share()),
-            },
+            Named::RemovedDir { dir } => {
+                if let Err(at) = dirs.binary_search(dir) {
+                    // clone: a refcount.
+                    dirs.insert(at, dir.share());
+                }
+            }
         }
     }
     AfterCrash { files: left, dirs }

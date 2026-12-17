@@ -300,25 +300,23 @@ pub fn merge3<'a, A: Allocator + Copy>(
         // Expand the active window to absorb any overlapping or touching spans on either side.
         loop {
             let mut grew = false;
-            if let Some(o) = ours_spans.get(o_end).copied()
-                && (o.base_start < win_end
-                    || (o.base_start == win_end && (o.base_start == o.base_end || win_start == win_end)))
-            {
-                if o.base_end > win_end {
-                    win_end = o.base_end;
+            if let Some(o) = ours_spans.get(o_end).copied() {
+                if o.base_start < win_end
+                    || (o.base_start == win_end && (o.base_start == o.base_end || win_start == win_end))
+                {
+                    win_end = win_end.max(o.base_end);
+                    o_end += 1;
+                    grew = true;
                 }
-                o_end += 1;
-                grew = true;
             }
-            if let Some(t) = theirs_spans.get(t_end).copied()
-                && (t.base_start < win_end
-                    || (t.base_start == win_end && (t.base_start == t.base_end || win_start == win_end)))
-            {
-                if t.base_end > win_end {
-                    win_end = t.base_end;
+            if let Some(t) = theirs_spans.get(t_end).copied() {
+                if t.base_start < win_end
+                    || (t.base_start == win_end && (t.base_start == t.base_end || win_start == win_end))
+                {
+                    win_end = win_end.max(t.base_end);
+                    t_end += 1;
+                    grew = true;
                 }
-                t_end += 1;
-                grew = true;
             }
             if !grew {
                 break;

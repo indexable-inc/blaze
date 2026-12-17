@@ -735,6 +735,9 @@ impl OutPipe {
             Ok(Read::Deadline) if until < deadline && until.passed(self.io.now()) => {
                 Err(error(RunFault::Stopped(Stopped::Deadline { span: RUN_SPAN, at: until.get() })))
             }
+            Ok(Read::Bytes(len)) if len > into.len() => {
+                Err(error(RunFault::Host { what: "pipe read exceeded the supplied buffer", os: 0 }))
+            }
             Ok(read) => Ok(read),
             Err(fault) => Err(error(channel_fault(fault))),
         }

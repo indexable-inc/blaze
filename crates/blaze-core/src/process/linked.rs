@@ -132,7 +132,7 @@ pub fn start_linked(command: &Command, link: &Link<'_>) -> Result<Piped, LinkErr
     match (stdout, stderr) {
         (Some(stdout), Some(stderr)) => Ok(Piped { child, stdout, stderr }),
         // `child` drops here: killed and reaped.
-        _ => Err(child.error(LinkOp::NoPipe, 0)),
+        (None, _) | (Some(_), None) => Err(child.error(LinkOp::NoPipe, 0)),
     }
 }
 

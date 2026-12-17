@@ -138,16 +138,15 @@ pub(super) fn prepare_with_exec(
     let has_helper_folder = plan.rules().any(|rule| rule.why == Why::HelperFolder);
     let mut name = [0u8; 4096];
     for (at, rule) in plan.rules().enumerate() {
+        let at = u32::try_from(at).map_err(|_| Fault::PlanOver { most: super::plan::MOST_RULES })?;
         let bytes = rule.path.as_bytes();
-        if bytes.len() + 1 > name.len() {
-            return Err(Fault::PathRefused { at: at as u32 });
+        if bytes.len() >= name.len() {
+            return Err(Fault::PathRefused { at });
         }
         name[..bytes.len()].copy_from_slice(bytes);
         name[bytes.len()] = 0;
-        let path = CStr::from_bytes_with_nul(&name[..=bytes.len()]).map_err(|_| Fault::PathRefused { at: at as u32 })?;
-        if rule.why == Why::Program
-            && let Some(efd) = exec_fd
-        {
+        let path = CStr::from_bytes_with_nul(&name[..=bytes.len()]).map_err(|_| Fault::PathRefused { at })?;
+        if let (Why::Program, Some(efd)) = (rule.why, exec_fd) {
             // `efd` is a kernel-sealed anonymous `memfd` executed via `execveat(..., AT_EMPTY_PATH)`:
             // it lives outside any mounted filesystem (so Landlock does not gate `AT_EMPTY_PATH`
             // exec on it and rejects `memfd` in `PathBeneath` with EBADFD). We therefore omit
@@ -184,9 +183,9 @@ pub(super) fn prepare_with_exec(
     }
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
     let filter_len = confine::build(Filter { processes }, &mut filter).len();
-    let seconds = budget.cpu.as_secs() + u64::from(budget.cpu.subsec_nanos() > 0);
+    let seconds = budget.cpu.as_secs().saturating_add(u64::from(budget.cpu.subsec_nanos() > 0));
     let limits = [
-        (Resource::Cpu, Rlimit { soft: seconds.max(1), hard: seconds.max(1) + 1 }),
+        (Resource::Cpu, Rlimit { soft: seconds.max(1), hard: seconds.max(1).saturating_add(1) }),
         (Resource::AddressSpace, Rlimit { soft: budget.memory, hard: budget.memory }),
         (Resource::Core, Rlimit { soft: 0, hard: 0 }),
     ];
@@ -614,7 +613,7 @@ fn walk_nix_elf_closure(
     // On non-Nix FHS Linux, BOTH confinement (`ruleset.is_some()`) and closure hashing
     // (`feed.is_some()`) also load `/etc/ld.so.cache` so custom configured library directories
     // (e.g. `/opt/vendor` or `glibc-hwcaps`) are both hashed AND granted `READ_FILE` in Landlock.
-    if is_nix && let Some(rs) = ruleset {
+    if let (true, Some(rs)) = (is_nix, ruleset) {
         add_nix_loader_rule(rs, interp_cstr)?;
         if is_nix_ld {
             add_nix_loader_rule(rs, NIX_LD_SO)?;
@@ -811,8 +810,8 @@ fn walk_nix_elf_closure(
                 eff_chain.push(anc_idx)?;
             }
             for &pool_idx in eff_chain.as_slice() {
-                if let Some((src_buf, src_len)) = rpath_pool.get(usize::from(pool_idx))
-                    && let Some(slot) = search_dirs.get_mut(search_count)
+                if let (Some((src_buf, src_len)), Some(slot)) =
+                    (rpath_pool.get(usize::from(pool_idx)), search_dirs.get_mut(search_count))
                 {
                     if let (Some(d), Some(s)) = (slot.0.get_mut(..*src_len), src_buf.get(..*src_len)) {
                         d.copy_from_slice(s);
@@ -932,10 +931,10 @@ fn load_or_compute_elf_record(
         Some(_) => InodeStamp::from_fd(fd)?,
         None => None,
     };
-    if let (Some(io), Some(st)) = (record_io, stamp)
-        && let Some(hit) = lookup_inode_record(io, st, now_sec, need_digest, InodeRecordPlant::None)?
-    {
-        return Ok(Some(hit));
+    if let (Some(io), Some(st)) = (record_io, stamp) {
+        if let Some(hit) = lookup_inode_record(io, st, now_sec, need_digest, InodeRecordPlant::None)? {
+            return Ok(Some(hit));
+        }
     }
     let Some(meta) = parse_elf64_meta(reader, cx, fd)? else {
         return Ok(None);
@@ -989,9 +988,7 @@ fn load_or_compute_elf_record(
                 _ => {}
             }
         }
-        if let Some(strtab_vaddr) = strtab_vaddr
-            && let Some(strtab_file_off) = meta.vaddr_to_offset(strtab_vaddr)
-        {
+        if let Some(strtab_file_off) = strtab_vaddr.and_then(|addr| meta.vaddr_to_offset(addr)) {
             has_dyn = true;
             if let Some(rp_off) = runpath_off {
                 let mut rp_vec = OwnVec::new_in(shared);
@@ -1007,9 +1004,7 @@ fn load_or_compute_elf_record(
                     }
                 }
                 runpath = Some(rp_vec);
-            } else if let Some(rp_off) = rpath_off
-                && let Some(at) = strtab_file_off.checked_add(rp_off)
-            {
+            } else if let Some(at) = rpath_off.and_then(|off| strtab_file_off.checked_add(off)) {
                 let mut rp_buf = [0u8; 2048];
                 let n = read_nix_at(reader, cx, fd, &mut rp_buf, at, "pread (nix ELF DT_RPATH)")?;
                 let raw = rp_buf.get(..n).unwrap_or(&[]);
@@ -1138,7 +1133,7 @@ fn parse_elf64_meta(
     let in_head = ph_total
         .and_then(|tot| usize::try_from(e_phoff).ok().and_then(|off| off.checked_add(tot)))
         .is_some_and(|end| end <= head_n);
-    if in_head && let Ok(base) = usize::try_from(e_phoff) {
+    if let (true, Ok(base)) = (in_head, usize::try_from(e_phoff)) {
         for i in 0..e_phnum {
             let start = base + i * e_phentsize;
             let Some(ph) = head.get(start..start + 56) else {
@@ -1148,9 +1143,7 @@ fn parse_elf64_meta(
         }
         return Ok(Some(meta));
     }
-    if let Some(tot) = ph_total
-        && tot <= 4096
-    {
+    if let Some(tot) = ph_total.filter(|&tot| tot <= 4096) {
         let mut ph_table = [0u8; 4096];
         if let Some(dst) = ph_table.get_mut(..tot) {
             let got = read_nix_at(reader, cx, fd, dst, e_phoff, "pread (nix ELF program header)")?;
@@ -1261,7 +1254,7 @@ pub fn expand_rpath_tokens(
         } else {
             (rest.get(..1).unwrap_or(&[]), 1)
         };
-        if len + chunk.len() + 2 > out.len() {
+        if chunk.len() > out.len().saturating_sub(len).saturating_sub(2) {
             return Ok(0);
         }
         if let Some(dst) = out.get_mut(len..len + chunk.len()) {
@@ -1373,10 +1366,7 @@ fn is_authorized_nix_dep_path(path: &[u8], nix_ld_dir: &[u8], plan: &Plan) -> bo
 
 fn intern_rpath_dir(dir: &[u8], pool: &mut [([u8; 320], usize); 32], pool_len: &mut usize) -> Result<u8, Fault> {
     for idx in 0..*pool_len {
-        if let Some((buf, len)) = pool.get(idx)
-            && *len == dir.len()
-            && buf.get(..*len) == Some(dir)
-        {
+        if pool.get(idx).is_some_and(|(buf, len)| *len == dir.len() && buf.get(..*len) == Some(dir)) {
             return u8::try_from(idx).map_err(|_| Fault::Host { call: "landlock (NixOS ELF RPATH pool index)", code: 7 });
         }
     }
@@ -1681,7 +1671,7 @@ pub fn parse_ld_so_cache_match(
             .checked_add(7)
             .map(|n| n & !7)
             .ok_or(Fault::Host { call: "ld.so.cache (compat align overflow)", code: 22 })?;
-        if cache_bytes.get(aligned..aligned + NEW_MAGIC.len()) != Some(NEW_MAGIC) {
+        if !cache_bytes.get(aligned..).is_some_and(|rest| rest.starts_with(NEW_MAGIC)) {
             return Err(Fault::Host { call: "ld.so.cache (missing glibc-ld.so.cache1.1 header)", code: 22 });
         }
         aligned
@@ -1794,10 +1784,10 @@ fn enqueue_nix_soname<const N: usize>(
         }
     }
     if is_nix {
-        if is_nix_ld
-            && try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)?
-        {
-            return Ok(());
+        if is_nix_ld {
+                        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, nix_ld_dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+                            return Ok(());
+                        }
         }
         if let Some(dir) = glibc_dir {
             if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, dir, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
@@ -1809,9 +1799,7 @@ fn enqueue_nix_soname<const N: usize>(
         // select ONLY the single active entry in `/etc/ld.so.cache` matching glibc `ld.so`'s
         // priority order and `host_caps` (`glibc-hwcaps` / `AT_HWCAP`), falling back to standard
         // FHS dirs only when no matching cache entry exists.
-        if let Some(cache_bytes) = ld_cache
-            && !cache_bytes.is_empty()
-        {
+        if let Some(cache_bytes) = ld_cache.filter(|bytes| !bytes.is_empty()) {
             let found = parse_ld_so_cache_match(cache_bytes, soname, host_caps, |resolved_path| {
                 try_grant_and_enqueue_lib(
                     reader,
@@ -1869,10 +1857,10 @@ fn enqueue_nix_soname<const N: usize>(
                     if let Some(tail) = joined.get_mut(fhs_dir.len()..jlen) {
                         tail.copy_from_slice(sub);
                     }
-                    if let Some(prefix) = joined.get(..jlen)
-                        && try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, prefix, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)?
-                    {
-                        return Ok(());
+                    if let Some(prefix) = joined.get(..jlen) {
+                        if try_grant_and_enqueue_lib(reader, record_io, cx, now_sec, ruleset, prefix, soname, child_chain, nix_ld_dir, is_nix, false, plan, queue, q_len, feed)? {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1968,7 +1956,7 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     check_nix_cx(cx)?;
     let mut candidate = [0u8; 320];
     let total = dir_prefix.len().saturating_add(soname.len());
-    if total + 1 > candidate.len() {
+    if total >= candidate.len() {
         return Ok(false);
     }
     if let Some(head) = candidate.get_mut(..dir_prefix.len()) {
@@ -2048,7 +2036,7 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     let first_seen_path = !queue
         .get(..*q_len)
         .is_some_and(|used| used.iter().any(|(b, l, _)| *l == res_slice.len() && b.get(..*l) == Some(res_slice)));
-    if first_seen_path && let Some(f) = feed.as_deref_mut() {
+    if let (true, Some(f)) = (first_seen_path, feed.as_deref_mut()) {
         if let Some((total_len, sha256)) = record_hit.as_ref().and_then(|rec| rec.digest) {
             feed_framed_digest(res_slice, &sha256, total_len, f);
         } else {

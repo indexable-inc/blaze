@@ -57,8 +57,8 @@ pub(super) struct Scratch {
 /// A record's name in [`Scratch::joined`], and whether it says the name came in (made, or
 /// renamed to), so a directory it names is walked.
 struct Span {
-    start: u32,
-    end: u32,
+    start: usize,
+    end: usize,
     came: bool,
 }
 
@@ -128,15 +128,15 @@ impl Watching {
         spans.clear();
         let dir = self.dir.as_str();
         let mut lost = parse(bytes, name, |action, name| {
-            let start = joined.len() as u32;
+            let start = joined.len();
             joined.push_str(dir);
             joined.push('/');
             joined.push_str(name);
             let came = matches!(action, FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME);
             // alloc: grown once to the most records a buffer holds, then kept.
-            spans.push(Span { start, end: joined.len() as u32, came });
+            spans.push(Span { start, end: joined.len(), came });
         });
-        let text = |span: &Span| &joined[span.start as usize..span.end as usize];
+        let text = |span: &Span| &joined[span.start..span.end];
         spans.sort_unstable_by(|a, b| text(a).cmp(text(b)));
         spans.dedup_by(|later, kept| {
             let same = text(later) == text(kept);
@@ -200,17 +200,21 @@ fn is_dir(paths: &mut Paths, name: &FileName) -> bool {
 /// reused), to `each`. Whether changes were lost: where a record runs past the end or its
 /// name is not Unicode, the rest is.
 fn parse(bytes: &[u8], name: &mut String, mut each: impl FnMut(u32, &str)) -> bool {
-    let mut at = 0usize;
-    let u32_at =
-        |at: usize| bytes.get(at..at + 4).map(|it| u32::from_ne_bytes(it.try_into().unwrap()));
+    let mut rest = bytes;
     loop {
-        let (Some(next), Some(action), Some(len)) = (u32_at(at), u32_at(at + 4), u32_at(at + 8))
-        else {
+        let Some((header, payload)) = rest.split_first_chunk::<12>() else {
             return true;
         };
-        let Some(wide) = bytes.get(at + 12..at + 12 + len as usize) else {
+        let ([next, action, len], []) = header.as_chunks::<4>() else { return true };
+        let next = u32::from_ne_bytes(*next) as usize;
+        let action = u32::from_ne_bytes(*action);
+        let len = u32::from_ne_bytes(*len) as usize;
+        let Some(wide) = payload.get(..len) else {
             return true;
         };
+        if len % 2 != 0 || (next != 0 && next < header.len() + len) {
+            return true;
+        }
         name.clear();
         let units = wide.chunks_exact(2).map(|it| u16::from_ne_bytes([it[0], it[1]]));
         for unit in char::decode_utf16(units) {
@@ -224,7 +228,8 @@ fn parse(bytes: &[u8], name: &mut String, mut each: impl FnMut(u32, &str)) -> bo
         if next == 0 {
             return false;
         }
-        at += next as usize;
+        let Some(tail) = rest.get(next..) else { return true };
+        rest = tail;
     }
 }
 

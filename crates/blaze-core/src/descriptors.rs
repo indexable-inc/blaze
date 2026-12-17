@@ -258,13 +258,13 @@ impl<H: Send + Sync + 'static> Table<H> {
                         evicted = owned.files.remove(&oldest);
                     }
                 }
-                if plant.has(TablePlant::Lingers)
-                    && let Some(evicted) = evicted.take()
-                {
-                    owned.lingering.push(evicted);
-                    self.closed.fetch_add(1, Ordering::Relaxed);
+                if plant.has(TablePlant::Lingers) {
+                    if let Some(evicted) = evicted.take() {
+                        owned.lingering.push(evicted);
+                        self.closed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-                let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+                let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                 // alloc: an entry of each half, once a descriptor kept.
                 pinned.insert((key.0.share(), key.1, key.2), Found { file: Arc::downgrade(&opened), used: AtomicU64::new(now) }); // clone: a refcount
                 owned.files.insert(key, Arc::clone(&opened)); // clone: a refcount, the table's
@@ -415,9 +415,11 @@ impl Descriptors {
 /// The process's descriptor limit, as a count of descriptors.
 #[cfg(unix)]
 fn limit() -> usize {
-    let limit = crate::raw::nofile()
-        .expect("getrlimit(RLIMIT_NOFILE) into a live rlimit fails only for an unknown resource");
-    usize::try_from(limit).unwrap_or(usize::MAX)
+    match crate::raw::nofile() {
+        Ok(limit) => usize::try_from(limit).unwrap_or(usize::MAX),
+        // With no known budget, keep only the single descriptor minimum in `new`.
+        Err(_) => 0,
+    }
 }
 
 /// Windows has no small per-process limit of handles (about 16 million), and WASI none blaze

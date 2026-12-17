@@ -594,10 +594,10 @@ pub fn wrap_ansi_in<A: Allocator + Copy>(
 ) -> Result<String<A>, AllocFailure> {
     let mut out = String::try_with_capacity_in(input.len(), alloc)?;
     let mut writer = TryStringWriter { out: &mut out, err: None };
-    if wrap_ansi_into(input, max_width, &mut writer).is_err()
-        && let Some(why) = writer.err
-    {
-        return Err(why);
+    if wrap_ansi_into(input, max_width, &mut writer).is_err() {
+        if let Some(why) = writer.err {
+            return Err(why);
+        }
     }
     Ok(out)
 }
@@ -750,10 +750,8 @@ fn compute_col_width<H: AsRef<str>, R: AsRef<[C]>, C: AsRef<str>>(
     if matches!(opts.style, BoxStyle::Markdown) && w < 3 {
         w = 3;
     }
-    if let Some(cap) = opts.max_col_width
-        && w > cap
-    {
-        w = cap;
+    if let Some(cap) = opts.max_col_width {
+        w = w.min(cap);
     }
     w
 }
@@ -939,7 +937,7 @@ fn write_rule<W: fmt::Write, H: AsRef<str>, R: AsRef<[C]>, C: AsRef<str>>(
             out.write_char(mid)?;
         }
         let w = col_width_at(col, cached, headers, rows, opts, plant_use_byte_len);
-        write_repeat(horiz, w + opts.padding.saturating_mul(2), out)?;
+        write_repeat(horiz, w.saturating_add(opts.padding.saturating_mul(2)), out)?;
     }
     out.write_char(right)
 }
@@ -1123,9 +1121,7 @@ fn render_table_into_planted<W: fmt::Write, H: AsRef<str>, R: AsRef<[C]>, C: AsR
         )?;
         match opts.style {
             BoxStyle::Unicode | BoxStyle::Rounded | BoxStyle::Ascii => {
-                if let Some(bc) = box_chars
-                    && !rows.is_empty()
-                {
+                if let (Some(bc), false) = (box_chars, rows.is_empty()) {
                     newline_if(&mut wrote_any, out)?;
                     write_rule(
                         bc.mid_left,
@@ -1204,10 +1200,10 @@ pub fn render_table_in<A: Allocator + Copy, H: AsRef<str>, R: AsRef<[C]>, C: AsR
 ) -> Result<String<A>, AllocFailure> {
     let mut out = String::new_in(alloc);
     let mut writer = TryStringWriter { out: &mut out, err: None };
-    if render_table_into(headers, rows, aligns, opts, &mut writer).is_err()
-        && let Some(why) = writer.err
-    {
-        return Err(why);
+    if render_table_into(headers, rows, aligns, opts, &mut writer).is_err() {
+        if let Some(why) = writer.err {
+            return Err(why);
+        }
     }
     Ok(out)
 }
