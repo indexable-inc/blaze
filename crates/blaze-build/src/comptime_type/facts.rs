@@ -87,6 +87,13 @@ impl<F: LayoutFacts + ?Sized> LayoutFacts for ComptimeLayoutFacts<'_, F> {
         }
     }
 
+    fn discriminant_for_target(&self, key: ItemKey, variant: u32, ptr_bytes: u64) -> Result<Option<i128>, Missing> {
+        match self.types.get(key) {
+            Some(entry) => entry.discriminant(key, variant),
+            None => self.inner.discriminant_for_target(key, variant, ptr_bytes),
+        }
+    }
+
     fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
         match self.types.get(key) {
             Some(_) => Ok(ValidRange::default()),

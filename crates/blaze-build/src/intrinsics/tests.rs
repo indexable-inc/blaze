@@ -448,6 +448,43 @@ fn discriminant_value_decodes_each_encoding() {
     }
 }
 
+#[test]
+fn discriminant_value_compares_slot_pointers_with_null() {
+    for (width, rty) in [(4u8, Ty::I32), (8, Ty::I64)] {
+        let mut env = Env::new();
+        env.ls = Layouts::with_ptr_bytes_in(width, Global);
+        let option = env.w.option();
+        let byte = env.g.n(U8);
+        let reference = env.g.r(byte);
+        let ty = env.g.adt(option, &[reference]);
+        let ret = env.g.n(ISIZE);
+        for (present, expected) in [(false, 0u128), (true, 1)] {
+            let mut b = Builder::<Global, Full>::new_in(u32::from(width) * 8, Global);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(rty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let slot = b.slot(u32::from(width), 0, SlotKind::Temp);
+            let at = b.slot_addr(slot);
+            let value = if present {
+                let pointee = b.slot(1, 0, SlotKind::Temp);
+                let addr = b.slot_addr(pointee);
+                let one = b.iconst(Ty::I8, 1);
+                b.store(Flags::NONE, one, addr, 0, MemAttrs::aligned(0));
+                addr
+            } else {
+                b.null()
+            };
+            b.store(Flags::NONE, value, at, 0, MemAttrs::aligned(0));
+            let call = Call { which: Which::DiscriminantValue, generics: &[GenericArg::Ty(ty)], args: &[Arg::Scalar(at)], ret, site: None };
+            let result = scalar(env.built(&mut b, &call));
+            b.ret(&[result]);
+            let Ok(f) = b.finish_checked() else { panic!("invalid pointer discriminant LIR") };
+            assert_eq!(eval(&f, &[]), [expected], "width {width}, present {present}");
+        }
+    }
+}
+
 /// Each atomic is the LIR operation with the ordering asked; orderings an operation cannot
 /// have are refused by name.
 #[test]

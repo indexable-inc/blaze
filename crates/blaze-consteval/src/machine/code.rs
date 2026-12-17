@@ -1596,7 +1596,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             self.ground.intern_list(&all).map_err(super::ground_failure)?
         };
         let (item, args) = if args.len == 0 { (item, List::EMPTY) } else { self.resolve(item, args)? };
-        let key = RecordKey::of(self.instance(item, args)?);
+        let key = RecordKey::for_ptr_bytes(self.instance(item, args)?, self.layout.ptr_bytes());
         let k = code_index(code.consts.len())?;
         with alloc = code.alloc.handle() { code.consts.try_push((item, args, key))?; }
         let dst = self.reg(cc, Kind::P);
@@ -2473,7 +2473,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         if idx_usize >= field_count || vals.iter().any(|&(f, _, _)| f == idx) {
                             return Err(malformed("a field default past its variant, or of a field the expression writes"));
                         }
-                        let key = RecordKey::of(self.instance(k, default_args)?);
+                        let key = RecordKey::for_ptr_bytes(self.instance(k, default_args)?, self.layout.ptr_bytes());
                         with alloc = code.alloc.handle() { code.consts.try_push((k, default_args, key))?; }
                         let dst = self.reg(cc, Kind::P);
                         let ck = u32::from_usize(code.consts.len() - 1).ok_or(malformed("const table past `u32`"))?;

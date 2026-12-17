@@ -95,7 +95,7 @@ pub fn state_row_niche(n: StateNiche, state: StateShape) -> Result<Option<Niche>
         return Err(NicheRefused::RangePastWidth);
     }
     let niche = row_niche(n);
-    Ok((niche.available() > 0).then_some(niche))
+    Ok((niche.available(crate::layout::DEFAULT_PTR_BYTES) > 0).then_some(niche))
 }
 
 /// Why a state's niche was refused.

@@ -813,8 +813,8 @@ fn poly_witness_descriptor_matches_header_words_and_keys_slot_mask() {
         panic!("unexpected witness relocations {:?}", masked_vt.relocs);
     };
     let spec = SinglePayloadTagSpec::Direct { tag_bytes: 8 };
-    assert_eq!(VwtEnumTag::of(*get, g.view()), Some(VwtEnumTag { is_store: false, spec }));
-    assert_eq!(VwtEnumTag::of(*store, g.view()), Some(VwtEnumTag { is_store: true, spec }));
+    assert_eq!(VwtEnumTag::of(*get, g.view()), Some(VwtEnumTag { is_store: false, ptr_bytes: 8, spec }));
+    assert_eq!(VwtEnumTag::of(*store, g.view()), Some(VwtEnumTag { is_store: true, ptr_bytes: 8, spec }));
 }
 
 #[test]
@@ -832,7 +832,10 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
     let Ok(ref_u8) = g.intern(PNode::Ref(Mutbl::Not, u8_)) else { panic!("failed to intern ref_u8") };
     let Ok(bool_) = g.intern(PNode::Bool) else { panic!("failed to intern bool_") };
     let Ok(char_) = g.intern(PNode::Char) else { panic!("failed to intern char_") };
-    let null = Niche { offset: 0, prim_bytes: 8, start: 0 };
+    let Ok(slice) = g.intern(PNode::Slice(u8_)) else { panic!("failed to intern [u8]") };
+    let Ok(ref_slice) = g.intern(PNode::Ref(Mutbl::Not, slice)) else { panic!("failed to intern &[u8]") };
+    let mut wasm32 = Layouts::with_ptr_bytes_in(4, alloc);
+    let null = SinglePayloadTagSpec::Pointer { offset: 0, start: 0 };
     let mut layouts = Layouts::new_in(alloc);
     let shape = match Shape::of(WITNESS_LAYOUT_PRINCIPAL, |_| None, alloc) {
         Ok(value) => value,
@@ -842,6 +845,7 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
     for (ty, expected, extra) in [
         (ref_u64, null, 1),
         (ref_u8, null, 1),
+        (ref_slice, null, 1),
         (bool_, Niche { offset: 0, prim_bytes: 1, start: 2 }, 254),
         (char_, Niche { offset: 0, prim_bytes: 4, start: 0xFFFF_FFFF }, 0xFFEF_0000),
         (zst, Direct { tag_bytes: 1 }, 0),
@@ -849,11 +853,20 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
         (u64_, Direct { tag_bytes: 8 }, 0),
         (align16, Direct { tag_bytes: 16 }, 0),
     ] {
+        let (layouts, ptr_bytes) = if ty == ref_slice { (&mut wasm32, 4) } else { (&mut layouts, 8) };
         let id = match layouts.of(ty, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }) {
             Ok(value) => value,
             Err(err) => panic!("unexpected error: {err:?}"),
         };
         let layout = *layouts.get(id);
+        if ty == ref_slice {
+            // The adjacent length makes an erroneous eight-byte pointer access fit.
+            assert_eq!(layout.size, 8);
+            let Some(niche) = layout.niche else { panic!("missing slice address niche") };
+            assert_eq!(niche.offset, 0);
+            assert_eq!(niche.scalar.prim, crate::layout::Prim::Ptr);
+            assert_eq!(niche.scalar.valid.end, u128::from(u32::MAX));
+        }
         let spec = match SinglePayloadTagSpec::of(&layout) {
             Ok(value) => value,
             Err(err) => panic!("unexpected error: {err:?}"),
@@ -879,9 +892,28 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
         };
         for (f, is_store) in [(*get, false), (*store, true)] {
             let Some(tag) = VwtEnumTag::of(f, g.view()) else { panic!("missing enum tag") };
-            assert_eq!(tag, VwtEnumTag { is_store, spec: expected });
-            if let Err(err) = tag.build(alloc) {
-                panic!("verified tag LIR: {err:?}");
+            assert_eq!(tag, VwtEnumTag { is_store, ptr_bytes, spec: expected });
+            let built = match tag.build(alloc) {
+                Ok(built) => built,
+                Err(err) => panic!("verified tag LIR: {err:?}"),
+            };
+            assert_eq!(built.func.view().head.ptr_bits, u32::from(ptr_bytes) * 8);
+            if expected == null {
+                if ty == ref_slice {
+                    assert_ne!(tag.key(), VwtEnumTag { ptr_bytes: 8, ..tag }.key());
+                    let mut changed = tag;
+                    changed.spec = SinglePayloadTagSpec::Pointer { offset: 0, start: 1u64 << 32 };
+                    assert!(matches!(changed.build(alloc), Err(crate::BuildError::Malformed { .. })));
+                }
+                let integer = VwtEnumTag { is_store, ptr_bytes, spec: Niche { offset: 0, prim_bytes: ptr_bytes, start: 0 } };
+                assert_ne!(tag.key(), integer.key());
+                if !is_store {
+                    let view = built.func.view();
+                    assert!((0..view.len()).any(|i| {
+                        let Ok(index) = u32::try_from(i) else { panic!("fixture index") };
+                        view.op(i) == blaze_lir::Op::Load && view.ty(blaze_lir::Value(index)) == blaze_lir::Ty::PTR
+                    }));
+                }
             }
         }
         if ty == ref_u64 {

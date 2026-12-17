@@ -13,6 +13,7 @@ use core::alloc::Allocator;
 
 use blaze_air::const_eval_seam::{ConstTryFailure, ConstTryPayload};
 use blaze_build::code_hash::{self, FnCode, FnCodeHashError};
+use blaze_build::data::DataRead;
 use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
 use blaze_build::{Instance, InstanceKey, instance_key};
 use blaze_hash::{HashMap, HashSet, IndexSet};
@@ -449,7 +450,7 @@ fn discriminant_planted<'a, W: ConstWorld>(
     let mut from = 0u32;
     let mut j = variant;
     loop {
-        if let Some(d) = explicit_discriminant(world, adt, j, repr, reads, alloc)? {
+        if let Some(d) = explicit_discriminant(world, layout, adt, j, repr, reads, alloc)? {
             base = d;
             from = j;
             break;
@@ -505,7 +506,7 @@ fn discriminants_planted<'a, W: ConstWorld>(
     let mut previous = None;
     let mut next: Option<i128> = Some(0);
     for v in 0..n {
-        let d = match explicit_discriminant(world, adt, v, repr, reads, alloc)? {
+        let d = match explicit_discriminant(world, layout, adt, v, repr, reads, alloc)? {
             Some(d) => d,
             None => next.ok_or(Stop::Refused(Refusal::DiscriminantOverflow { variant: v }))?,
         };
@@ -545,7 +546,7 @@ fn discriminant_repr<'a, W: ConstWorld>(world: &W, layout: &impl Layout, adt: It
 /// Variant `v`'s written discriminant `= n`; `None`: none written.
 ///
 /// ONE home (rule 30): the value the layout writes and reads the variant's tag by
-/// (`LayoutFacts::discriminant`, blaze-build layout.rs `enum_`), so the machine's variant of a
+/// (`LayoutFacts::discriminant_for_target`, blaze-build layout.rs `enum_`), so the machine's variant of a
 /// tag and the tag of a variant agree with every other reader of the enum. The class: the
 /// machine read its own answer (`ConstWorld::explicit_discriminant`'s record), front2's world
 /// answers that `None` for every variant (its discriminants are the head's, front2 heads.rs
@@ -555,11 +556,27 @@ fn discriminant_repr<'a, W: ConstWorld>(world: &W, layout: &impl Layout, adt: It
 /// read of the enum's discriminant found no variant's discriminant" in
 /// `Layout::from_size_align_unchecked`). The record a world names for the discriminant, when it
 /// names one, joins `reads` (the record's key covers it, rule 21).
-fn explicit_discriminant<'a, W: ConstWorld>(world: &W, adt: ItemKey, v: u32, (bits, signed): (u32, bool), reads: &mut cap::Vec<ContentId>, alloc: Alloc<'a>) -> R<'a, Option<i128>> {
-    let written = crate::layout::LayoutFacts::discriminant(world, adt, v).map_err(|m| Stop::Need(Need { kind: NeedKind::Value, item: m.item, args: List::EMPTY }))?;
+fn explicit_discriminant<'a, W: ConstWorld>(
+    world: &W,
+    layout: &impl Layout,
+    adt: ItemKey,
+    v: u32,
+    (bits, signed): (u32, bool),
+    reads: &mut cap::Vec<ContentId>,
+    alloc: Alloc<'a>,
+) -> R<'a, Option<i128>> {
+    let ptr_bytes = layout.ptr_bytes();
+    let written = world.discriminant_for_target(adt, v, ptr_bytes)
+        .map_err(|m| Stop::Need(Need { kind: NeedKind::Value, item: m.item, args: List::EMPTY }))?;
     let Some(d) = written else { return Ok(None) };
     if let Some(item) = world.explicit_discriminant(adt, v) {
-        let key = RecordKey::of(instance_key(world.code_id(item), List::EMPTY, PTys::EMPTY, alloc).map_err(key_failure)?);
+        let instance = instance_key(world.code_id(item), List::EMPTY, PTys::EMPTY, alloc).map_err(key_failure)?;
+        let key = RecordKey::for_ptr_bytes(instance, ptr_bytes);
+        // A head can supply the number before its target record exists.
+        let rec = world.record(key).map_err(|_| Stop::Need(Need { kind: NeedKind::Value, item, args: List::EMPTY }))?;
+        if rec.key != key {
+            return Err(malformed("a discriminant record for another instance"));
+        }
         with alloc = alloc { reads.try_push(key.0)?; }
     }
     // LayoutFacts supplies an evaluated value. Truncating it here would
@@ -1263,7 +1280,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             let c = codes.list.get(host_index(ci)).ok_or(malformed("a root past the code table"))?;
             (c.code_id, c.ret)
         };
-        let key = RecordKey::of(instance_key(code_id, args, self.ground.view(), self.alloc).map_err(key_failure)?);
+        let instance = instance_key(code_id, args, self.ground.view(), self.alloc).map_err(key_failure)?;
+        let key = RecordKey::for_ptr_bytes(instance, width);
         if self.work.frames.is_empty() {
             self.enter(codes, ci, 0, 0)?;
         }
@@ -2389,7 +2407,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             return Ok(());
         }
         let Origin::Static(item) = a.origin else { return Ok(()) };
-        let key = RecordKey::of(self.instance(item, List::EMPTY)?);
+        let key = RecordKey::for_ptr_bytes(self.instance(item, List::EMPTY)?, self.layout.ptr_bytes());
         let world = self.world;
         let rec = world.record(key).map_err(|_| Stop::Need(Need { kind: NeedKind::Value, item, args: List::EMPTY }))?;
         self.read_add(key.0);
@@ -2767,11 +2785,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         // In particular, a bad relocation must not register a static or fn.
         for a in rec.allocs.iter() {
             self.charge_steps(host_count(a.relocs.len()))?;
-            if !a.relocs.is_empty() && self.layout.ptr_bytes() != 8 {
-                return Err(unsupported("constant record relocations require 64-bit pointers"));
-            }
         }
-        rec.check().map_err(data_failure)?;
+        rec.check_for_ptr_size(self.layout.ptr_bytes()).map_err(data_failure)?;
         // The record's binary searches need a unique row for each key.
         if !record.mut_statics.windows(2).all(|w| matches!(w, [a, b] if a < b)) {
             return Err(malformed("a record with unsorted or duplicate mutable static targets"));
@@ -4923,11 +4938,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             // Back edges reuse an index, but every relocation and every
             // allocation (even a zero-sized one) still consumes work.
             let slots = self.work.mem.relocs(id)?.len();
-            // DataRead::check and image placement both require eight-byte slots,
-            // even when a narrow pointer happens to have enough padding after it.
-            if slots != 0 && self.layout.ptr_bytes() != 8 {
-                return Err(unsupported("constant record relocations require 64-bit pointers"));
-            }
             self.charge_steps(1 + host_count(slots))?;
             let limit = self.limits.memory;
             let mut bytes = alloc::vec::Vec::new_in(self.alloc);
@@ -4971,7 +4981,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         mut_statics.sort_unstable();
         mut_statics.dedup();
         let data = DataRecord { allocs };
-        data.check().map_err(data_failure)?;
+        data.check_for_ptr_size(self.layout.ptr_bytes()).map_err(data_failure)?;
         let mut reads = Vec::new_in(self.alloc);
         reads.try_reserve(self.work.reads.len())?;
         reads.extend(self.work.reads.iter().copied());
@@ -5045,7 +5055,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let ju = host_index(j);
                     let target = allocs.get(ju).ok_or(malformed("a relocation to an allocation past the record"))?;
                     // The word holds the addend: where in the target the pointee starts.
-                    let addend = word(&a.bytes, base)?;
+                    let width = self.layout.ptr_bytes();
+                    let addend = word(&a.bytes, base, width)?;
                     *typed.get_mut(ju).ok_or(malformed("missing static type flag"))? = true;
                     let writable = written.get_mut(ju).ok_or(malformed("missing static write flag"))?;
                     *writable |= m == Mutbl::Mut;
@@ -5053,7 +5064,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         PNode::Str => {}
                         PNode::Slice(e) => {
                             *writable |= self.interior_mut(e)?;
-                            let len = word(&a.bytes, project(8)?)?;
+                            let len = word(&a.bytes, project(width)?, width)?;
                             let es = self.size_align(e)?.0;
                             let first = target.relocs.partition_point(|r| u64::from(r.offset) < addend);
                             // Only elements containing a relocation can lead to more
@@ -5357,11 +5368,18 @@ enum Held {
 }
 
 /// The little-endian word at `at` of `bytes` (a relocation's addend, a slice's length).
-fn word<'a>(bytes: &[u8], at: u64) -> R<'a, u64> {
+fn word<'a>(bytes: &[u8], at: u64, width: u64) -> R<'a, u64> {
     let at = usize::try_from(at).map_err(malformed_integer("a word past its allocation"))?;
-    let w = bytes.get(at..).and_then(|rest| rest.get(..8))
-        .ok_or(malformed("a word past its allocation"))?;
-    Ok(u64::from_le_bytes(w.try_into().map_err(|_| malformed("an incomplete record word"))?))
+    let rest = bytes.get(at..).ok_or(malformed("a word past its allocation"))?;
+    let mut buf = [0; 8];
+    let n = match width {
+        4 => 4,
+        8 => 8,
+        _ => return Err(malformed("an unsupported target pointer width")),
+    };
+    let src = rest.get(..n).ok_or(malformed("a word past its allocation"))?;
+    buf.get_mut(..n).ok_or(malformed("a word wider than 64 bits"))?.copy_from_slice(src);
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// Keep the constructor private even to the interpreter. A proof travels with
@@ -6180,8 +6198,10 @@ fn a_principal_vtable_cannot_prove_other_existential_predicates() -> Result<(), 
 fn record_readers_reject_invalid_masks_layout_and_metadata_order() -> Result<(), blaze_typeck::CheckError> {
     // A relocation can carry an arbitrary offset, including one whose
     // exclusive end cannot be represented by the host.
-    assert!(matches!(word(&[0; 8], u64::MAX), Err(Stop::Refused(Refusal::Malformed { .. }))));
-    assert!(matches!(word(&[0; 8], 1), Err(Stop::Refused(Refusal::Malformed { .. }))));
+    assert!(matches!(word(&[0; 8], u64::MAX, 8), Err(Stop::Refused(Refusal::Malformed { .. }))));
+    assert!(matches!(word(&[0; 8], 1, 8), Err(Stop::Refused(Refusal::Malformed { .. }))));
+    assert!(matches!(word(&[0; 4], 1, 4), Err(Stop::Refused(Refusal::Malformed { .. }))));
+    assert!(matches!(word(&[0x34, 0x12, 0, 0, 1, 2, 3, 4], 0, 4), Ok(0x1234)));
     let mut world = crate::fixture::World::new();
     let item = world.konst("LEN", "usize", "42");
     world.build();

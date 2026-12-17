@@ -199,7 +199,8 @@ impl VerifiedAbiProjection {
         if let Some(niche) = layout.niche {
             let width = niche.scalar.prim.size();
             if !matches!(width, 1 | 2 | 4 | 8 | 16)
-                || niche.offset.checked_add(width).ok_or_else(invalid)? > layout.size || niche.available() == 0
+                || niche.offset.checked_add(width).ok_or_else(invalid)? > layout.size
+                || niche.available(crate::layout::DEFAULT_PTR_BYTES) == 0
             {
                 return Err(invalid());
             }

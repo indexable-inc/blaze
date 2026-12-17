@@ -2190,6 +2190,15 @@ fn normalize_const_bits(bits: u128, storage_bits: u32, signed: bool, width: u8) 
     }
 }
 
+/// Construct a pointer niche sentinel without exposing the payload pointer.
+pub(crate) fn pointer_tag<A: Allocator + Clone, S: Sink<A>>(builder: &mut Builder<A, S>, bits: u128) -> Ssa {
+    if bits == 0 {
+        return builder.null();
+    }
+    let address = builder.iconst(builder.usize_ty(), bits);
+    builder.convert(Op::FromExposed, Flags::NONE, Ty::PTR, address)
+}
+
 struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
     view: LoweringView<'b>,
     tys: &'b PortableTys,
@@ -3923,12 +3932,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
     fn tag_bits(&mut self, ty: Ty, bits: u128) -> Result<Ssa, StageBError> {
         if ty.is_int() {
             Ok(self.builder.iconst(ty, bits))
-        } else if ty.is_ptr() {
-            if bits == 0 {
-                return Ok(self.builder.null());
-            }
-            let address = self.builder.iconst(self.builder.usize_ty(), bits);
-            Ok(self.builder.convert(Op::FromExposed, Flags::NONE, ty, address))
+        } else if ty == Ty::PTR {
+            Ok(pointer_tag(&mut self.builder, bits))
         } else {
             Err(self.unsupported("enum tag representation"))
         }

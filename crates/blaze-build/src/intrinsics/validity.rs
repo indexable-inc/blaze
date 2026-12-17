@@ -68,9 +68,8 @@ impl Check {
         }
     }
 
-    fn holds(self, s: Scalar) -> bool {
-        let bits = s.prim.bits();
-        s.valid.contains(self.fill(bits), bits)
+    fn holds(self, s: Scalar, ptr_bytes: u8) -> bool {
+        s.prim.bits_for(ptr_bytes).is_some_and(|bits| s.valid.contains(self.fill(bits), bits))
     }
 }
 

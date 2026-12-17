@@ -165,6 +165,21 @@ fn references_and_a_slice_are_followed() {
 }
 
 #[test]
+fn a_relocation_free_wasm32_empty_slice_is_refused() {
+    let w = World::default();
+    let mut g = G::new();
+    let byte = g.n(PNode::Uint(UintTy::U8));
+    let slice = g.n(PNode::Slice(byte));
+    let wide = g.r(slice);
+    let mut ls = Layouts::with_ptr_bytes_in(4, Global);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    // A non-null dangling address followed by a zero length, both u32.
+    let rec = record(vec![(vec![1, 0, 0, 0, 0, 0, 0, 0], 2, vec![])]);
+    assert!(matches!(read_back(wide, &rec, &mut ls, &mut cx),
+        Err(super::ReadBackError::Refused { ty, .. }) if ty == wide));
+}
+
+#[test]
 fn reads_must_fit_one_allocation_including_after_relocation() {
     let w = World::default();
     let mut g = G::new();
@@ -175,6 +190,14 @@ fn reads_must_fit_one_allocation_including_after_relocation() {
     let mut ls = Layouts::new_in(Global);
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
     let local = DataReloc { offset: 0, target: DataTarget::Local(1) };
+    let mut narrow = Layouts::with_ptr_bytes_in(4, Global);
+    for len in [4, 8] {
+        let rec = record(vec![(vec![0; len], 2, vec![local]), (vec![0; 2], 1, vec![])]);
+        assert!(matches!(
+            read_back(reference, &rec, &mut narrow, &mut cx),
+            Err(super::ReadBackError::Refused { ty, .. }) if ty == reference
+        ));
+    }
     assert!(matches!(
         read_back(word, &record(vec![]), &mut ls, &mut cx),
         Err(super::ReadBackError::Data(crate::data::DataError::Empty))

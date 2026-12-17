@@ -8,11 +8,10 @@
 //! A record is a list of allocations; the first is the value itself, the rest what it points
 //! to (a `&[&str]`'s slice and strings, a `&'static T`'s target). Each allocation is its bytes
 //! (padding and uninitialised bytes written 0), its alignment, whether it may be written (a
-//! `static mut`, or a static with interior mutability), and its relocations: at `offset`, an
-//! 8-byte little-endian word that holds the *addend* and becomes the address of the target plus
-//! that addend. A target is another allocation of the record, a `static` (by item: statics are
-//! never generic), or a fn instance (by [`InstanceKey`]). Pointers are 8 bytes, little-endian
-//! (AArch64 and x86-64).
+//! `static mut`, or a static with interior mutability), and its relocations. At `offset`, a
+//! little-endian pointer word holds the *addend* and becomes the target address plus that
+//! addend. The target ABI determines the word size (4 or 8 bytes). Records do not store it.
+//! [`StaticImage`] places 64-bit records only.
 //!
 //! A string or byte string literal is a record of one allocation of its bytes, alignment 1, no
 //! relocation ([`DataRecord::literal`]); a function using one keeps it in its own data row
@@ -55,7 +54,7 @@ pub enum DataTarget {
     Vtable(crate::vtable::VtableKey),
 }
 
-/// At `offset`, an 8-byte word holding the addend, to become the target's address plus it.
+/// At `offset`, a target pointer word holding the addend to the target's address.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DataReloc {
     pub offset: u32,
@@ -157,7 +156,7 @@ impl<A: Allocator + Copy> DataRecord<A> {
 }
 
 impl<A: Allocator> DataRecord<A> {
-    /// Checks the form ([`DataRead::check`], its one home).
+    /// Checks the form for 64-bit placement. See [`DataRead::check_for_ptr_size`] for other targets.
     pub fn check(&self) -> Result<(), DataError> {
         DataRead::check(self)
     }
@@ -184,9 +183,18 @@ pub trait DataRead {
     /// Allocation `k` (`0` is the value itself), or none past the record's end.
     fn alloc(&self, k: usize) -> Option<DataAllocRef<'_>>;
 
-    /// Checks the form: an allocation at least, alignments, relocations in bounds, sorted and
-    /// apart, `Local` targets in range.
+    /// Checks the form for 64-bit placement.
     fn check(&self) -> Result<(), DataError> {
+        self.check_for_ptr_size(8)
+    }
+
+    /// Checks allocations, alignments, sorted disjoint pointer slots and local targets.
+    /// Packed fields may have unaligned slots. Use the target's pointer size in bytes
+    /// even when padding would accommodate a wider slot.
+    fn check_for_ptr_size(&self, ptr_bytes: u64) -> Result<(), DataError> {
+        if !matches!(ptr_bytes, 4 | 8) {
+            return Err(DataError::Placement);
+        }
         let n = self.allocs();
         if n == 0 {
             return Err(DataError::Empty);
@@ -201,11 +209,12 @@ pub trait DataRead {
             let mut next = 0u64;
             for (r, reloc) in alloc.relocs.iter().enumerate() {
                 let at = u64::from(reloc.offset);
-                if at < next || at + 8 > len {
+                let end = at + ptr_bytes;
+                if at < next || end > len {
                     let reloc = u32::try_from(r).map_err(|_| DataError::TooLarge)?;
                     return Err(DataError::Reloc { alloc: a, reloc });
                 }
-                next = at + 8;
+                next = end;
                 if let DataTarget::Local(t) = reloc.target {
                     if usize::try_from(t).map_err(|_| DataError::Local { alloc: a, target: t })? >= n {
                         return Err(DataError::Local { alloc: a, target: t });
@@ -509,6 +518,30 @@ mod tests {
         assert!(matches!(StaticImage::new(&[(ItemKey(1), &r)], TestHeap), Err(DataError::NoStatic { .. })));
         let lit = DataRecord::literal(b"x", TestHeap);
         assert!(matches!(StaticImage::new(&[(ItemKey(1), &lit), (ItemKey(1), &lit)], TestHeap), Err(DataError::Twice { .. })));
+    }
+
+    #[test]
+    fn relocation_spans_use_the_target_pointer_size() {
+        let local = |offset| DataReloc { offset, target: DataTarget::Local(0) };
+        let word = record(vec![alloc(&[0; 4], 2, &[local(0)])]);
+        let read: &dyn DataRead = &word;
+        assert_eq!(read.check_for_ptr_size(4), Ok(()));
+        assert_eq!(read.check(), Err(DataError::Reloc { alloc: 0, reloc: 0 }));
+        for width in [0, 2, 16] {
+            assert_eq!(read.check_for_ptr_size(width), Err(DataError::Placement));
+        }
+
+        let pair = record(vec![alloc(&[0; 8], 2, &[local(0), local(4)])]);
+        assert_eq!(pair.check_for_ptr_size(4), Ok(()));
+        assert_eq!(pair.check_for_ptr_size(8), Err(DataError::Reloc { alloc: 0, reloc: 1 }));
+        let packed = record(vec![alloc(&[0; 5], 0, &[local(1)])]);
+        assert_eq!(packed.check_for_ptr_size(4), Ok(()));
+        let overlap = record(vec![alloc(&[0; 8], 2, &[local(0), local(3)])]);
+        assert_eq!(overlap.check_for_ptr_size(4), Err(DataError::Reloc { alloc: 0, reloc: 1 }));
+        for offset in [1, u32::MAX] {
+            let past = record(vec![alloc(&[0; 4], 2, &[local(offset)])]);
+            assert_eq!(past.check_for_ptr_size(4), Err(DataError::Reloc { alloc: 0, reloc: 0 }));
+        }
     }
 
     /// A record read through [`DataRead`] (what the walk reads, allocator erased) gives the

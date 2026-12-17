@@ -463,7 +463,7 @@ fn primitives_have_their_sizes_and_valid_ranges() {
     let b = g.n(PNode::Bool);
     let Ok(id) = lay(&w, &mut g, &mut ls, b) else { panic!("expected valid layout") };
     let Some(niche) = ls.get(id).niche else { panic!("expected bool niche") };
-    assert_eq!(niche.available(), 254, "bool: 0 and 1 are valid, 254 values are a niche");
+    assert_eq!(niche.available(ls.ptr_bytes()), 254, "bool: 0 and 1 are valid, 254 values are a niche");
     let never = g.n(PNode::Never);
     let Ok(id) = lay(&w, &mut g, &mut ls, never) else { panic!("expected valid layout") };
     assert!(ls.get(id).is_zst() && ls.get(id).uninhabited, "`!` is zero-sized and uninhabited");
@@ -741,6 +741,11 @@ fn unsafe_cell_hides_its_niche() {
     let oc = g.adt(option, &[c]);
     let Ok(id) = lay(&w, &mut g, &mut ls, oc) else { panic!("expected valid layout") };
     assert_eq!(ls.get(id).size, 16, "Option<UnsafeCell<&u8>> uses no niche of its field");
+
+    let mut wasm = Layouts::with_ptr_bytes_in(4, Global);
+    let Ok(id) = lay(&w, &mut g, &mut wasm, c) else { panic!("expected a cell layout") };
+    assert_eq!(wasm.get(id).scalar, Some(Scalar { prim: Prim::Ptr, valid: super::WrappingRange::full(32) }));
+    assert!(wasm.get(id).niche.is_none());
 }
 
 #[test]
@@ -899,6 +904,69 @@ fn a_type_that_holds_itself_by_value_is_refused() {
     assert!(lay(&w, &mut g, &mut ls, t).is_ok());
 }
 
+#[test]
+fn fixed_width_option_niches_ignore_pointer_width() -> Result<(), super::LayoutError> {
+    let mut w = World::default();
+    let option = w.option();
+    let nonzero = w.strukt(0, &[F::Leaf(U32)], ReprAttrs::RUST);
+    w.def_mut(nonzero).valid = ValidRange { start: Some(1), end: None };
+    let mut g = G::new();
+    for (payload, size, none) in [
+        (g.n(PNode::Bool), 1, 2),
+        (g.n(PNode::Char), 4, u128::from(u32::MAX)),
+        (g.adt(nonzero, &[]), 4, 0),
+    ] {
+        let ty = g.adt(option, &[payload]);
+        for bytes in [1, 2, 4, 8, 16] {
+            let mut ls = Layouts::with_ptr_bytes_in(bytes, Global);
+            let id = lay(&w, &mut g, &mut ls, ty)?;
+            assert_eq!(ls.get(id).size, size);
+            assert_eq!(ls.tag_write(id, 0).map(|tag| tag.value), Some(none));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pointer_niche_reserves_only_target_values() {
+    use super::{Niche, WrappingRange};
+
+    let pointer = |start, end| Niche {
+        offset: 0,
+        scalar: Scalar { prim: Prim::Ptr, valid: WrappingRange { start, end } },
+    };
+    for bytes in [1, 2, 4, 8, 16] {
+        let bits = u32::from(bytes) * 8;
+        let nonnull = pointer(1, super::mask(bits));
+        let Some(niche) = Niche::of(0, nonnull.scalar, bytes) else { panic!("expected null niche") };
+        assert_eq!(niche.scalar.prim, Prim::Ptr);
+        assert_eq!(niche.available(bytes), 1);
+        let Some((start, reserved)) = niche.reserve(1, bytes) else { panic!("expected null reservation") };
+        assert_eq!(reserved.prim, Prim::Ptr);
+        assert_eq!((start, reserved.valid), (0, WrappingRange::full(bits)));
+    }
+    for bytes in [0, 3, 32] {
+        assert_eq!(pointer(1, 255).reserve(1, bytes), None);
+        let boolean = Scalar { prim: Prim::Int { bytes: 1, signed: false }, valid: WrappingRange { start: 0, end: 1 } };
+        assert_eq!(Niche::of(0, boolean, bytes).and_then(|n| n.reserve(1, bytes)).map(|(start, _)| start), Some(2));
+    }
+    let max = u128::from(u32::MAX);
+    let full = pointer(0, max);
+    assert_eq!(full.reserve(1, 4), None);
+    assert_eq!(full.reserve(1, 8).map(|(start, _)| start), Some(u128::from(u64::MAX)));
+    assert_eq!(pointer(0, max + 1).reserve(1, 4), None);
+    assert_eq!(pointer(max + 1, 0).reserve(1, 4), None);
+    assert_eq!(pointer(0, 0).reserve(max + 1, 4), None);
+    let nonnull = pointer(1, max);
+    assert_eq!(nonnull.reserve(0, 4), None);
+    assert_eq!(nonnull.reserve(2, 4), None);
+    // For 0..=MAX-2 the nearest invalid signed value is -1.
+    let Some((start, reserved)) = pointer(0, max - 2).reserve(1, 4) else { panic!("expected a niche") };
+    assert_eq!(start, max);
+    assert_eq!(reserved, Scalar { prim: Prim::Ptr, valid: WrappingRange { start: max, end: max - 2 } });
+    assert_eq!(pointer(max, max - 2).reserve(1, 4).map(|(start, _)| start), Some(max - 1));
+}
+
 /// 32-bit target layouts (`Layouts::with_ptr_bytes_in(4, ..)`, used for `Side::Macro` on
 /// `wasm32-wasip1`): `usize`, `isize`, thin references/pointers, and `fn()` are 4 bytes (align 4),
 /// and wide slice references `&[u8]` are 8 bytes (align 4), while 64-bit `Layouts::new_in` keeps
@@ -941,8 +1009,15 @@ fn pointer_width_32_lays_out_usize_isize_and_pointers_at_4_bytes() {
         let t = g.adt(option, &[payload]);
         let Ok(id) = lay(&w, &mut g, &mut ls32, t) else { panic!("expected valid layout") };
         let Some(none) = ls32.tag_write(id, 0) else { panic!("expected a tag write") };
-        assert_eq!((none.offset, none.scalar.prim.size(), none.value), (0, 4, 0));
+        assert_eq!((none.offset, none.scalar.prim, none.value), (0, Prim::Ptr, 0));
+        assert_eq!(none.scalar.prim.size_for(ls32.ptr_bytes()), Some(4));
+        assert_eq!(ls32.read_tag(id), Some((0, none.scalar)));
+        assert_eq!(ls32.variant_of_tag(id, 1u128 << 32), Some(0));
+        assert_eq!(ls32.variant_of_tag(id, 1), Some(1));
         assert!(ls32.get(id).niche.is_none());
+        let Ok(native) = lay(&w, &mut g, &mut ls64, t) else { panic!("expected native layout") };
+        assert_eq!(ls64.read_tag(native).map(|(_, tag)| tag.prim), Some(Prim::Ptr));
+        assert_eq!(ls64.variant_of_tag(native, 1u128 << 32), Some(1));
         if payload != thin {
             let Some((_, metadata)) = ls32.get(id).pair else { panic!("expected scalar pair") };
             assert_eq!(metadata.valid, super::WrappingRange::full(32));
@@ -1068,7 +1143,12 @@ fn random_types(tape: &Tape) -> Result<(), Broke> {
         } else {
             vec![(id, (0..parts.len()).collect())]
         };
-        let tag = ls.read_tag(id).map(|(o, s)| (o, o + s.prim.size()));
+        let tag = if let Some((o, s)) = ls.read_tag(id) {
+            let width = s.prim.size_for(ls.ptr_bytes()).ok_or_else(|| oracle(format!("invalid tag width for {t:?}")))?;
+            Some((o, o + width))
+        } else {
+            None
+        };
         for (row, fields) in variant_fields {
             let mut spans = Vec::new();
             if let Some(tag) = tag.filter(|_| adt::kind(&l) == adt::Kind::Direct) {

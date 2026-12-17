@@ -2911,11 +2911,7 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clon
     };
     let (ptr, offset) = at?;
     let offset = offset.checked_add(i32::try_from(tag_offset).ok()?)?;
-    // A pointer niche is read as its address bits.
-    let (tty, tsigned) = match lir(tag.prim) {
-        (Ty::PTR, _) => (Ty::I64, false),
-        other => other,
-    };
+    let (tty, tsigned) = lir(tag.prim);
     // A niche may come from a packed field. The address carries no stronger alignment proof.
     let bits = b.load(tty, Flags::NONE, ptr, offset, MemAttrs::aligned(0));
     let identity = (0..count).all(|v| layouts.discriminant(id, v) == Some(i128::from(v)));
@@ -2926,6 +2922,22 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clon
             let shift = b.iconst(Ty::I64, u128::from(TBI_TAG_SHIFT));
             let index = b.binary(Op::Lshr, Flags::NONE, bits, shift);
             resize_in(b, index, rty, false)
+        }
+        TagEncoding::Niche { untagged, first, last, .. } if tty.is_ptr() => {
+            // A slot pointer has provenance but no numeric address in LIR eval.
+            // Compare it directly with each encoded sentinel, usually just null.
+            let mut result = constant(b, layouts.discriminant(id, untagged)?);
+            for v in first..=last {
+                if v == untagged {
+                    continue;
+                }
+                let value = layouts.tag_write(id, v)?.value;
+                let sentinel = crate::lower_lir::pointer_tag(b, value);
+                let equal = b.icmp(IntCond::Eq, bits, sentinel);
+                let discriminant = constant(b, layouts.discriminant(id, v)?);
+                result = b.select(Flags::NONE, equal, discriminant, result);
+            }
+            return Some(result);
         }
         TagEncoding::Niche { untagged, first, last, start } => {
             let start = b.iconst(tty, start);

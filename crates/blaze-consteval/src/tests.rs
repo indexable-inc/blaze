@@ -284,27 +284,62 @@ fn wasm32_casts_use_target_pointer_width() {
 }
 
 #[test]
-fn wasm32_references_work_locally_but_cannot_publish_fixed_width_relocations() {
-    let mut w = world();
-    let wide = w.konst("WIDE", "&str", "\"h\\u{e9}\"");
-    let thin = w.konst("THIN", "&u16", "&0x1234u16");
-    let local = w.konst("LOCAL", "u16", "{ let s: &[u8] = &[1u8, 2, 3]; let p = &0x1234u16; *p + s[2] as u16 }");
-    w.build();
+fn cached_str_records_are_specific_to_pointer_width() -> Result<(), ConstError<'static>> {
+    use blaze_typeck::List;
+    use crate::{Need, NeedKind};
+
     let alloc = blaze_own::testing::heap().alloc();
-    let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
-    let mut codes = Codes::new_in(alloc);
-    let mut ground = PortableTys::new_in(alloc);
-    let mut eval = |item| crate::value_of(&w, &mut layouts, &mut codes, item, blaze_typeck::List::EMPTY, &mut ground, Limits::DEFAULT, alloc);
-    match eval(local) {
-        Ok(Answer::Done(record)) => assert_eq!(int_of(&record), Ok(0x1237)),
-        Ok(Answer::Need(need)) => panic!("unexpected dependency: {need:?}"),
-        Err(error) => panic!("wasm32 local references failed: {error:?}"),
+    let mut w = world();
+    let source = w.konst("SOURCE", "&str", "\"abc\"");
+    let copy = w.konst("COPY", "&str", "SOURCE");
+    w.build();
+    for (producer, other) in [(8, 4), (4, 8)] {
+        w.reset_with_ptr_bytes(producer);
+        let cached = w.eval_item(source)?;
+        let Some(root) = cached.data.allocs.first() else { panic!("missing string root") };
+        assert_eq!(root.bytes.len(), 2 * usize::from(producer));
+        assert_eq!(root.relocs.len(), 1);
+        let key = cached.key;
+
+        // Only the record store is shared. The compiled-code width guard cannot mask a hit.
+        let read = |width| {
+            let mut layouts = Layouts::with_ptr_bytes_in(width, alloc);
+            let mut codes = Codes::new_in(alloc);
+            let mut ground = PortableTys::new_in(alloc);
+            crate::value_of(&w, &mut layouts, &mut codes, copy, List::EMPTY, &mut ground, Limits::DEFAULT, alloc)
+        };
+        let Answer::Need(need) = read(other)? else { panic!("reused a foreign string record") };
+        assert_eq!(need, Need { kind: NeedKind::Value, item: source, args: List::EMPTY });
+        let Answer::Done(record) = read(producer)? else { panic!("missed a same-target string record") };
+        assert!(record.reads.contains(&key.0));
     }
-    for item in [thin, wide] {
-        assert!(matches!(eval(item), Err(ConstError {
-            refusal: Refusal::Unsupported { what: "constant record relocations require 64-bit pointers" }, ..
-        })), "{item:?}");
+    Ok(())
+}
+
+#[test]
+fn wasm32_references_round_trip_through_records() -> Result<(), ConstError<'static>> {
+    let mut w = world();
+    w.konst("WIDE", "&str", "\"h\\u{e9}\"");
+    w.konst("THIN", "&u16", "&0x1234u16");
+    let local = w.konst("LOCAL", "u16", "{ let s: &[u16] = &[1u16, 2, 3]; let p = &0x1234u16; *p + s[2] }");
+    w.konst("READ", "u16", "*THIN");
+    w.stat("SLICE", "&[u8]", "&[1u8, 2, 3]");
+    w.build();
+    w.reset_with_ptr_bytes(4);
+    assert_eq!(int_of(w.eval_item(local)?), Ok(0x1237));
+    for (name, size) in [("THIN", 4), ("WIDE", 8), ("SLICE", 8)] {
+        let record = w.eval(name)?;
+        let Some(root) = record.data.allocs.first() else { panic!("missing root for {name}") };
+        assert_eq!(root.bytes.len(), size);
+        let [reloc] = root.relocs.as_slice() else { panic!("expected one relocation for {name}") };
+        assert_eq!(reloc.offset, 0);
+        assert_eq!(reloc.target, DataTarget::Local(1));
+        if size == 8 {
+            assert_eq!(root.bytes.get(4..), Some(3u32.to_le_bytes().as_slice()));
+        }
     }
+    assert_eq!(int_of(w.eval("READ")?), Ok(0x1234));
+    Ok(())
 }
 
 #[test]
@@ -2935,18 +2970,51 @@ fn discriminant_successors_use_target_word_width() -> Result<(), ConstError<'sta
     let signed = w.enum_("Signed", None, &[("A", &[], Some("2147483647")), ("B", &[], None)]);
     let unsigned = w.enum_("Unsigned", Some("usize"), &[("A", &[], Some("4294967295")), ("B", &[], None)]);
     w.build();
-    w.eval("Signed_A_DISC")?;
-    w.eval("Unsigned_A_DISC")?;
     let alloc = blaze_own::testing::heap().alloc();
-    let wasm = Layouts::with_ptr_bytes_in(4, alloc);
-    let wide = Layouts::with_ptr_bytes_in(8, alloc);
-    for (adt, max) in [(signed, i128::from(i32::MAX)), (unsigned, i128::from(u32::MAX))] {
-        assert!(matches!(eval_discriminant(&w, &wasm, adt, 0, alloc), Ok(Answer::Done(d)) if d == max));
+    for width in [4, 8] {
+        w.reset_with_ptr_bytes(width);
+        w.eval("Signed_A_DISC")?;
+        w.eval("Unsigned_A_DISC")?;
+        let layouts = Layouts::with_ptr_bytes_in(width, alloc);
+        for (adt, max) in [(signed, i128::from(i32::MAX)), (unsigned, i128::from(u32::MAX))] {
+            assert!(matches!(eval_discriminant(&w, &layouts, adt, 0, alloc)?, Answer::Done(d) if d == max));
+            let next = eval_discriminant(&w, &layouts, adt, 1, alloc);
+            if width == 4 {
+                assert!(matches!(next, Err(ConstError { refusal: Refusal::DiscriminantOverflow { variant: 1 }, .. })));
+            } else {
+                assert!(matches!(next?, Answer::Done(d) if d == max + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn discriminant_reads_require_the_target_record() -> Result<(), ConstError<'static>> {
+    use blaze_typeck::List;
+    use crate::{Need, NeedKind};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut w = world();
+    let adt = w.enum_("Word", Some("usize"), &[("Bytes", &[], Some("size_of::<usize>()")), ("Next", &[], None)]);
+    w.konst("IS_BYTES", "bool", "match Word::Bytes { Word::Bytes => true, Word::Next => false }");
+    w.build();
+    let item = w.key("Word_Bytes_DISC");
+    for (width, other) in [(8, 4), (4, 8)] {
+        w.reset_with_ptr_bytes(width);
+        let key = w.eval_item(item)?.key;
         assert!(matches!(
-            eval_discriminant(&w, &wasm, adt, 1, alloc),
-            Err(ConstError { refusal: Refusal::DiscriminantOverflow { variant: 1 }, .. })
+            crate::LayoutFacts::discriminant_for_target(&w, adt, 0, u64::from(other)),
+            Err(missing) if missing.item == item
         ));
-        assert!(matches!(eval_discriminant(&w, &wide, adt, 1, alloc), Ok(Answer::Done(d)) if d == max + 1));
+        let foreign = Layouts::with_ptr_bytes_in(other, alloc);
+        let expected = Need { kind: NeedKind::Value, item, args: List::EMPTY };
+        assert!(matches!(eval_discriminant(&w, &foreign, adt, 0, alloc)?, Answer::Need(need) if need == expected));
+        let layouts = Layouts::with_ptr_bytes_in(width, alloc);
+        assert!(matches!(eval_discriminant(&w, &layouts, adt, 0, alloc)?, Answer::Done(d) if d == i128::from(width)));
+        let record = w.eval("IS_BYTES")?;
+        assert_eq!(int_of(record), Ok(1));
+        assert!(record.reads.contains(&key.0));
     }
     Ok(())
 }
