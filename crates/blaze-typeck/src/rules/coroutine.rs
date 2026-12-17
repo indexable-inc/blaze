@@ -31,7 +31,7 @@ use core::ops::Range;
 
 use crate::body::{Capture, Expr, Pat, Stmt};
 use crate::columns::CaptureKind;
-use crate::diag::At;
+use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId};
 use crate::machine::{Expectation, Flow, Frame, Machine, PendingFuture, Then};
@@ -68,10 +68,23 @@ impl crate::columns::Checked<'_> {
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    pub(crate) fn deny_edition_async(&mut self, at: At) {
+        if self.body.blaze_edition.is_some_and(edition::BlazeEdition::forces_explicit_effects) {
+            let code = DiagCode::BlazeEditionAsyncDenied;
+            self.diag(code, at, About::Rule {
+                rule: code.code(),
+                says: "Use the suspend effect and .do in place of async and .await.",
+            });
+        }
+    }
+
     /// `async { body }`: `f.t` is the future, `f.u` its output, `f.a` the body's return site,
     /// `f.b` the divergence before it.
     pub(crate) fn expr_async_block(&mut self, mut f: Frame, e: ExprId, body: ExprId, capture: Capture) -> Result<Flow, Stop> {
         if f.state == 0 {
+            if e != self.body.root || self.body.coroutine.is_none() {
+                self.deny_edition_async(At::Expr(e));
+            }
             // The root block of an `async fn` returns the fn's written type (the Reference,
             // "Async functions"; rules/opaque_def.rs `async_fn_output`).
             let written = self.async_fn_output(e)?;

@@ -366,7 +366,7 @@ struct TestWorld {
     statics: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ItemKey, StaticItem)>>,
     /// The `const` items and their evaluated values (`None`: the evaluator gave none).
     consts: Vec<(ItemKey, Option<DataRecord<Global>>), Global>,
-    const_block: Option<(ExprId, DataRecord<Global>)>,
+    const_block: Option<(ItemKey, ExprId, DataRecord<Global>)>,
     /// The promoted borrows and their evaluated values (`None`: the evaluator gave none).
     promoted: Vec<(ExprId, Option<DataRecord<Global>>), Global>,
     /// Every item's const generic parameters (`World::const_params`), by index, their types of
@@ -996,8 +996,8 @@ impl Adts for TestAdts<'_> {
     }
 
     fn const_block_record(&self, owner: ItemKey, block: ExprId, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
-        let (expr, value) = self.world.const_block.as_ref()?;
-        (owner == MAIN && *expr == block).then_some::<&dyn crate::data::DataRead>(value)
+        let (item, expr, value) = self.world.const_block.as_ref()?;
+        (owner == *item && *expr == block).then_some::<&dyn crate::data::DataRead>(value)
     }
 
     fn promoted_record(&self, _: ItemKey, borrow: ExprId, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
@@ -2384,7 +2384,7 @@ fn constant_block_and_instance_indices_use_their_evaluated_values() {
     let rhs = b.int(2, None);
     let sum = b.bin(BinOp::Add, lhs, rhs);
     let block = b.e(Expr::ConstBlock { stmts: List::EMPTY, tail: Some(sum), scope: ScopeId(0) });
-    w.const_block = Some((block, record(&3u64.to_le_bytes(), 3)));
+    w.const_block = Some((MAIN, block, record(&3u64.to_le_bytes(), 3)));
     let last = b.index(base, block);
     let base = b.local(a);
     let path = b.path("N");
@@ -2398,6 +2398,114 @@ fn constant_block_and_instance_indices_use_their_evaluated_values() {
         let built = build_instance(&w, &b, MAIN, root, &[arg], &mut ground).unwrap_or_else(|e| panic!("{e}"));
         assert!(built.refs.is_empty());
         assert_eq!(one(&built, &[]), expected);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConstTryRoot {
+    Inline(u32),
+    Item,
+    WrongBreakType,
+    WrongCallType,
+}
+
+fn build_const_try(root: ConstTryRoot) -> Result<Built<Global>, BuildError> {
+    use blaze_typeck::fixture::{Bb, Fx, rung_7c};
+
+    let (mut fx, items) = rung_7c();
+    let n = fx.u32();
+    let result = Fx::adt(&mut fx, items.result, &[n, n]);
+    let ok = fx.func("ok_fn", 0, &[], result, Default::default());
+    let owner = fx.func("read_ok", 0, &[], n, Default::default());
+    fx.set_const_strict(true);
+    for function in [ok, fx.key_of("branch"), fx.key_of("from_residual")] {
+        fx.set_const_fn(function);
+    }
+
+    let mut world = TestWorld::new();
+    world.func(owner.0, "read_ok", &[], U32);
+    let mut b = Bb::new();
+    let callee = b.path(&["ok_fn"]);
+    let operand = b.call(callee, &[]);
+    let question = b.try_op(operand);
+    let expr = match root {
+        ConstTryRoot::Inline(value) => {
+            let block = b.e_const_block(&[], Some(question));
+            world.const_block = Some((owner, block, record(&value.to_le_bytes(), 2)));
+            block
+        }
+        ConstTryRoot::Item | ConstTryRoot::WrongBreakType | ConstTryRoot::WrongCallType => {
+            fx.set_const_initializer(owner);
+            question
+        }
+    };
+    fx.finish();
+    let view = b.view(owner, expr);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ty = InferCtx::new_in(alloc);
+    let outcome = fixture_ok(
+        blaze_typeck::check(&view, &fx, &mut ty, &Needs::new_in(alloc), alloc),
+        "check const try",
+    );
+    let Outcome::Done(mut checked) = outcome else { panic!("incomplete const try fixture") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(site) = blaze_typeck::const_try::detect_desugared_try_match(&view, question) else {
+        panic!("expected a desugared try match");
+    };
+    assert!(!checked.callees.column::<0>().contains(&site.residual_call));
+    let corrupt = match root {
+        ConstTryRoot::Inline(_) | ConstTryRoot::Item => None,
+        ConstTryRoot::WrongBreakType => Some(site.break_body),
+        ConstTryRoot::WrongCallType => Some(site.residual_call),
+    };
+    if let Some(id) = corrupt {
+        let Some(&output) = checked.expr_ty.get(question.ix()) else { panic!("missing try output") };
+        let Some(slot) = checked.expr_ty.get_mut(id.ix()) else { panic!("missing residual type") };
+        *slot = output;
+    }
+    let Some(sig) = fx.sig_of(owner) else { panic!("missing read_ok signature") };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let body = BodyBuf::new();
+    crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &world, body: &body }, Global)
+}
+
+#[test]
+fn inline_const_try_uses_only_the_evaluated_record() -> Result<(), BuildError> {
+    use blaze_lir::Op;
+
+    let built = build_const_try(ConstTryRoot::Inline(42))?;
+    let view = built.func.view();
+    fixture_ok(blaze_lir::verify(view), "verify inline const try");
+    emits(&built, &[]);
+    assert!(built.refs.is_empty());
+    for i in 0..view.len() {
+        assert!(
+            !matches!(
+                view.op(i),
+                Op::Call | Op::Invoke | Op::TailCall | Op::CallIndirect | Op::InvokeIndirect
+                    | Op::TailCallIndirect | Op::Br | Op::Trap | Op::Unreachable
+            ),
+            "{}", blaze_lir::print(view),
+        );
+    }
+    assert_eq!(one(&built, &[]), 42);
+    Ok(())
+}
+
+#[test]
+fn discharged_try_cannot_enter_runtime_lowering() {
+    assert!(matches!(build_const_try(ConstTryRoot::Item), Err(BuildError::Malformed {
+        what: "const-context `?` reached runtime lowering without compile-time const evaluation",
+    })));
+}
+
+#[test]
+fn missing_residual_callee_requires_both_never_types() {
+    for root in [ConstTryRoot::WrongBreakType, ConstTryRoot::WrongCallType] {
+        assert!(matches!(build_const_try(root), Err(BuildError::Malformed {
+            what: "missing FromResidual callee without both never types",
+        })));
     }
 }
 

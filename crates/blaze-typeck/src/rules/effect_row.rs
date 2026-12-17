@@ -101,7 +101,7 @@ pub fn decode_zir_effect_row(
         let part = match entry.kind {
             EffectEntryKind::Concrete => {
                 let word = view.name_text(entry.name).map_err(Error::InvalidZir)?.trim();
-                let bit = EffectSet::from_row_word(word).ok_or(Error::UnknownEffect(entry.name))?;
+                let bit = EffectSet::from_intrinsic_word(word).ok_or(Error::UnknownEffect(entry.name))?;
                 if result.base().contains(bit) {
                     return Err(Error::RepeatedEffect(entry.name));
                 }
@@ -471,7 +471,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CheckError, DiagCode, EffectPolyError, EffectRow, EffectRowDecodeError, EffectRowSet,
+        EffectSet, EffectVar, Machine, Stop, TyView, TypeCtx, World, check_effect_subset,
+        decode_zir_effect_row, instantiate_effect_row, subset, unify_callback_row_vars,
+    };
     use crate::fixture::{Bb, Fx};
     use crate::ids::{ItemKey, LangItem, Name, PathIdx, ScopeId};
     use crate::portable::{PTy, PTys};
@@ -546,57 +550,68 @@ mod tests {
 
     #[test]
     fn subset_preserves_fixed_effects_and_free_variables() -> Result<(), EffectPolyError> {
-        let alloc = EffectSet::ALLOC;
-        let fs = EffectSet::FS;
-        let both = EffectRow::concrete(alloc.union(fs));
-        assert_eq!(check_effect_subset(EffectRow::concrete(alloc), both), Ok(()));
-        assert!(check_effect_subset(EffectRow::concrete(alloc.union(EffectSet::NET)), both).is_err());
+        let state = EffectSet::STATE;
+        let block = EffectSet::BLOCK;
+        let both = EffectRow::concrete(state.union(block));
+        assert_eq!(check_effect_subset(EffectRow::concrete(state), both), Ok(()));
+        assert!(check_effect_subset(EffectRow::concrete(state.union(EffectSet::SUSPEND)), both).is_err());
         let e = EffectVar(1);
         let other = EffectVar(2);
-        let open = EffectRow::poly(alloc, e);
+        let open = EffectRow::poly(state, e);
         for base in [EffectSet::HOST_ALL, EffectSet::ALL_HOST_AND_DEVICE] {
             for allowed in [EffectRow::concrete(base), EffectRow::poly(base, other)] {
                 assert_eq!(check_effect_subset(open, allowed).is_ok(), open.is_subrow_of(allowed));
             }
         }
-        assert!(check_effect_subset(EffectRow::poly(alloc, other), open).is_err());
+        assert!(check_effect_subset(EffectRow::poly(state, other), open).is_err());
         assert!(check_effect_subset(open, both).is_err());
-        assert!(check_effect_subset(EffectRow::poly(EffectSet::NET, e), open).is_err());
+        assert!(check_effect_subset(EffectRow::poly(EffectSet::SUSPEND, e), open).is_err());
         assert_eq!(check_effect_subset(EffectRow::poly(EffectSet::PURE, e), open), Ok(()));
-        for base in [EffectSet::PURE, alloc] {
+        for base in [EffectSet::PURE, state] {
             let row = EffectRow::poly(base, e);
             assert_eq!(unify_callback_row_vars(row, &[])?, None);
-            let subst = unify_callback_row_vars(row, &[EffectRow::concrete(fs)])?;
+            let subst = unify_callback_row_vars(row, &[EffectRow::concrete(block)])?;
             let required = instantiate_effect_row(row, subst)?;
-            assert_eq!(required.as_concrete(), Some(base.union(fs)));
+            assert_eq!(required.as_concrete(), Some(base.union(block)));
             assert_eq!(subset(required, both.into()), Ok(()));
-            assert!(subset(required, alloc.into()).is_err());
-            let subst = unify_callback_row_vars(row, &[EffectRow::poly(fs, other), EffectRow::PURE])?;
-            assert_eq!(instantiate_effect_row(row, subst)?, EffectRowSet::poly(base.union(fs), other));
+            assert!(subset(required, state.into()).is_err());
+            let subst = unify_callback_row_vars(row, &[EffectRow::poly(block, other), EffectRow::PURE])?;
+            assert_eq!(instantiate_effect_row(row, subst)?, EffectRowSet::poly(base.union(block), other));
+            let callbacks = [EffectRow::poly(block, other), EffectRow::poly(state, EffectVar(3))];
+            let subst = unify_callback_row_vars(row, &callbacks)?;
+            let combined = instantiate_effect_row(row, subst)?;
+            assert_eq!(combined.base(), state.union(block));
+            assert_eq!(combined.vars(), &[other, EffectVar(3)]);
         }
         Ok(())
     }
 
     #[test]
-    fn decode_retains_distinct_tail_variables() -> Result<(), EffectRowDecodeError> {
+    fn decode_retains_intrinsics_and_tail_and_rejects_capabilities() -> Result<(), EffectRowDecodeError> {
         struct Cfg;
         impl blaze_zir::body::Cfg for Cfg {
             fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
                 blaze_zir::body::CfgAnswer::Yes
             }
         }
-        let lowered = blaze_zir::body::lower_signature_with_extensions(
-            "fn open<E, F>() ! {Alloc, Fs | E | F} {}",
-            blaze_surface::Edition::E2024,
-            blaze_zir::Extensions::ALL_BLAZE,
-            &mut Cfg,
-            blaze_own::testing::heap().alloc(),
-        ).map_err(|_| EffectRowDecodeError::MissingVariable)?;
-        let view = lowered.view();
-        let row = view.fn_effect_row()?.ok_or(EffectRowDecodeError::MissingVariable)?;
-        let decoded = decode_zir_effect_row(&view, row)?;
-        assert_eq!(decoded.base(), EffectSet::ALLOC.union(EffectSet::FS));
-        assert_eq!(decoded.var_count(), 2);
+        let decode = |source: &str| {
+            let lowered = blaze_zir::body::lower_signature_with_extensions(
+                source,
+                blaze_surface::Edition::E2024,
+                blaze_zir::Extensions::ALL_BLAZE,
+                &mut Cfg,
+                blaze_own::testing::heap().alloc(),
+            ).map_err(|_| EffectRowDecodeError::MissingVariable)?;
+            let view = lowered.view();
+            let row = view.fn_effect_row()?.ok_or(EffectRowDecodeError::MissingVariable)?;
+            decode_zir_effect_row(&view, row)
+        };
+        let decoded = decode("fn open<E>() / {state, block | E} {}")?;
+        assert_eq!(decoded.base(), EffectSet::STATE.union(EffectSet::BLOCK));
+        assert_eq!(decoded.var_count(), 1);
+        for source in ["fn f() / {alloc} {}", "fn f() / {fs} {}", "fn f() / {net} {}"] {
+            assert!(matches!(decode(source), Err(EffectRowDecodeError::UnknownEffect(_))));
+        }
         Ok(())
     }
 
@@ -611,8 +626,8 @@ mod tests {
         let read = fx.impl_fn(imp, "read", true, &[file], unit);
         let new = fx.func("new_file", 0, &[], file, [].into());
         let caller = fx.func("caller", 0, &[], unit, [].into());
-        fx.set_effect_row(read, EffectRow::concrete(EffectSet::FS));
-        fx.set_effect_row(new, EffectRow::concrete(EffectSet::ALLOC));
+        fx.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
+        fx.set_effect_row(new, EffectRow::concrete(EffectSet::STATE));
         fx.finish();
         for blaze in [true, false] {
             let mut body = Bb::new();
@@ -627,7 +642,7 @@ mod tests {
             assert_eq!(checked.diags.len(), if blaze { 2 } else { 0 }, "{:?}", checked.diags);
             assert!(checked.diags.iter().all(|d| d.code == DiagCode::EffectRowViolation));
             if blaze {
-                for word in ["fs", "alloc"] {
+                for word in ["block", "state"] {
                     assert!(checked.diags.iter().any(|d| d.name == Some(crate::Name::of(word))));
                 }
             }
@@ -732,7 +747,7 @@ mod tests {
     #[test]
     fn unmarked_pointer_calls_require_all_host_effects() -> Result<(), CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
-        for allowed in [EffectSet::PURE, EffectSet::FS, EffectSet::HOST_ALL] {
+        for allowed in [EffectSet::PURE, EffectSet::BLOCK, EffectSet::HOST_ALL] {
             let mut fx = Fx::new();
             let unit = fx.unit();
             let io = fx.list(&[unit]);
@@ -793,7 +808,7 @@ mod tests {
         let unit = fx.unit();
         let read = fx.func("read", 0, &[], unit, [].into());
         let owner = fx.func("owner", 0, &[], unit, [].into());
-        fx.set_effect_row(read, EffectRow::concrete(EffectSet::FS));
+        fx.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
         fx.finish();
         for (invoked, async_body) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut body = Bb::new();
@@ -817,10 +832,16 @@ mod tests {
             let mut types = InferCtx::analysis_in(alloc);
             let result = check(&body.view(owner, root), &fx, &mut types, &Needs::new_in(alloc), alloc)?;
             let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
-            assert_eq!(checked.diags.len(), usize::from(invoked), "{:?}", checked.diags);
-            for diag in checked.diags.iter() {
-                assert_eq!(diag.code, DiagCode::EffectRowViolation);
-                assert_eq!(diag.node, tail.map(crate::Node::Expr));
+            assert_eq!(checked.diags.len(), usize::from(invoked) + usize::from(async_body), "{:?}", checked.diags);
+            if async_body {
+                assert!(checked.diags.iter().any(|diag| {
+                    diag.code == DiagCode::BlazeEditionAsyncDenied && diag.node == Some(crate::Node::Expr(value))
+                }), "{:?}", checked.diags);
+            }
+            if let Some(call) = tail {
+                assert!(checked.diags.iter().any(|diag| {
+                    diag.code == DiagCode::EffectRowViolation && diag.node == Some(crate::Node::Expr(call))
+                }), "{:?}", checked.diags);
             }
         }
         Ok(())
@@ -873,9 +894,9 @@ mod tests {
         let unit = fx.unit();
         let read = fx.func("read", 0, &[], unit, [].into());
         let owner = fx.func("owner", 0, &[], unit, [].into());
-        fx.set_effect_row(read, EffectRow::concrete(EffectSet::FS));
+        fx.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
         fx.finish();
-        for budget in [EffectSet::PURE, EffectSet::FS] {
+        for budget in [EffectSet::PURE, EffectSet::BLOCK] {
             let mut body = Bb::new();
             body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
             let path = body.path(&["read"]);
@@ -925,7 +946,7 @@ mod tests {
         let bound = tys.re_bound(0, 0);
         let input = tys.reference(bound, blaze_ty::Ty::BOOL, blaze_ty::Mutability::Not);
         let io = tys.mk_ty_list(&[input, blaze_ty::Ty::UNIT]);
-        let header = blaze_ty::FnHeader::new(0, false, false, 1).with_effects(EffectSet::FS);
+        let header = blaze_ty::FnHeader::new(0, false, false, 1).with_effects(EffectSet::BLOCK);
         let ptr = crate::Ty(tys.fn_ptr(io, header).node().bits());
         let reads = Reads::new_in(&fx, alloc);
         let mut m = Machine::new_in(body.view(owner, closure), reads, &mut types, Plant::None, alloc)?;
@@ -952,9 +973,9 @@ mod tests {
                 let map = fx.func("map", 1, &[callback], unit, [].into());
                 let read = fx.func("read", 0, &[], unit, [].into());
                 let owner = fx.func("owner", 0, &[], unit, [].into());
-                fx.set_effect_row(read, EffectRow::concrete(EffectSet::FS));
-                fx.set_effect_row(map, EffectRow::poly(EffectSet::ALLOC, EffectVar(0)));
-                let allowed = if permitted { EffectSet::ALLOC.union(EffectSet::FS) } else { EffectSet::ALLOC };
+                fx.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
+                fx.set_effect_row(map, EffectRow::poly(EffectSet::STATE, EffectVar(0)));
+                let allowed = if permitted { EffectSet::STATE.union(EffectSet::BLOCK) } else { EffectSet::STATE };
                 fx.set_effect_row(owner, EffectRow::concrete(allowed));
                 fx.finish();
                 let mut body = Bb::new();
@@ -977,7 +998,7 @@ mod tests {
                 for diag in checked.diags.iter() {
                     assert_eq!(diag.code, DiagCode::EffectRowViolation);
                     assert_eq!(diag.node, Some(crate::Node::Expr(root)));
-                    assert_eq!(diag.name, Some(crate::Name::of("fs")));
+                    assert_eq!(diag.name, Some(crate::Name::of("block")));
                 }
             }
         }
@@ -1002,7 +1023,7 @@ fn fn_pointer_effect_coercion_is_directional() -> Result<(), Stop> {
     let noop = world.func("noop", 0, &[], unit, [].into());
     let poly = world.func("poly", 0, &[], unit, [].into());
     world.set_effect_row(poly, EffectRow::poly(EffectSet::PURE, EffectVar(0)));
-    world.set_effect_row(read, EffectRow::concrete(EffectSet::FS));
+    world.set_effect_row(read, EffectRow::concrete(EffectSet::BLOCK));
     world.set_effect_row(noop, EffectRow::PURE);
     world.finish();
     let mut body = Bb::new();
@@ -1012,11 +1033,11 @@ fn fn_pointer_effect_coercion_is_directional() -> Result<(), Stop> {
     let tys = &mut cx.terms.cx.tys;
     let io = tys.mk_ty_list(&[blaze_ty::Ty::UNIT]);
     let pure = Ty(tys.fn_ptr(io, FnHeader::RUST.with_effects(EffectSet::PURE)).node().bits());
-    let fs = Ty(tys.fn_ptr(io, FnHeader::RUST.with_effects(EffectSet::FS)).node().bits());
+    let block = Ty(tys.fn_ptr(io, FnHeader::RUST.with_effects(EffectSet::BLOCK)).node().bits());
     let unmarked = Ty(tys.fn_ptr(io, FnHeader::RUST).node().bits());
     let all = Ty(tys.fn_ptr(io, FnHeader::RUST.with_effects(EffectSet::ALL_HOST_AND_DEVICE)).node().bits());
     let other_io = tys.mk_ty_list(&[blaze_ty::Ty::BOOL]);
-    let other = Ty(tys.fn_ptr(other_io, FnHeader::RUST.with_effects(EffectSet::FS)).node().bits());
+    let other = Ty(tys.fn_ptr(other_io, FnHeader::RUST.with_effects(EffectSet::BLOCK)).node().bits());
     let reads = Reads::new_in(&world, alloc);
     let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)?;
     let args = m.mk_list(&[])?;
@@ -1026,11 +1047,11 @@ fn fn_pointer_effect_coercion_is_directional() -> Result<(), Stop> {
     assert!(!m.coerce(None, poly_item, unmarked, false)?);
     assert!(m.coerce(None, poly_item, all, false)?);
     assert!(!m.coerce(None, read_item, pure, false)?);
-    assert!(m.coerce(None, noop_item, fs, false)?);
-    assert!(m.coerce(None, pure, fs, false)?);
-    assert!(!m.coerce(None, fs, pure, false)?);
-    assert!(m.coerce(None, fs, unmarked, false)?);
-    assert!(!m.coerce(None, unmarked, fs, false)?);
+    assert!(m.coerce(None, noop_item, block, false)?);
+    assert!(m.coerce(None, pure, block, false)?);
+    assert!(!m.coerce(None, block, pure, false)?);
+    assert!(m.coerce(None, block, unmarked, false)?);
+    assert!(!m.coerce(None, unmarked, block, false)?);
     assert!(!m.coerce(None, pure, other, false)?);
     Ok(())
 }

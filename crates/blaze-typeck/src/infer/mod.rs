@@ -3496,7 +3496,7 @@ mod tests {
         let ptr = cx.mk(TyView::FnPtr(io, crate::ids::FnPtrHeader::RUST))?;
         let TyKind::FnPtr(sig, h) = cx.terms.cx.tys.ty_kind(cx.bty(ptr)) else { panic!("expected fn") };
         assert_eq!(h.bound_vars(), 1);
-        let effects = blaze_ty::effect_ty::EffectSet::FS;
+        let effects = blaze_ty::effect_ty::EffectSet::BLOCK;
         let marked = cx.with_fn_effects(ptr, effects)?;
         assert_eq!(cx.fn_ptr_header(marked), Some(h.with_effects(effects)));
         assert_eq!(cx.declared_fn_effects(ptr), None);

@@ -149,6 +149,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// `operand.await`.
     pub(crate) fn expr_await(&mut self, f: Frame, e: ExprId, operand: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
+            self.deny_edition_async(At::Expr(e));
             self.resume(f, 1)?;
             self.push_expr(operand, Expectation::None, Then::Nothing)?;
             return Ok(Flow::Wait);

@@ -29,6 +29,7 @@ extern crate alloc;
 pub mod arith;
 pub mod code_id;
 pub mod comptime_types;
+pub mod const_requires;
 mod drop_ask;
 mod error;
 pub mod layout;
@@ -62,6 +63,17 @@ pub use layout::{IntRepr, Layout, LayoutCx, LayoutFacts, Layouts, Missing, ReprA
 pub use lit::LitError;
 pub use machine::{Answer, Codes, Need, NeedKind, Outcome, Settle, eval_discriminant, eval_len, value_of};
 pub use record::{ConstFn, ConstRecord, ConstTypeId, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey, TypeIdTarget, frt_hash};
+
+pub(crate) fn call_kind(world: &impl ConstWorld, caller: ItemKey, item: ItemKey) -> FnKind {
+    let kind = world.fn_kind(item);
+    if matches!(kind, FnKind::Const | FnKind::NotConst) && world.const_purity_denied(caller, item) {
+        FnKind::NotConst
+    } else if kind == FnKind::NotConst && world.is_pure_consteval(caller, item) {
+        FnKind::Const
+    } else {
+        kind
+    }
+}
 
 /// The written text of every literal of a body, read where the literal was written: the item's
 /// own text or a macro expansion's (`ZirBodyView::text_at` of the literal's range). A
@@ -204,7 +216,7 @@ impl<'b> Typed<'b> {
 pub enum FnKind {
     /// A `const fn` with a body: interpreted.
     Const,
-    /// Not `const`: refused (`NotConstFn`).
+    /// Unmarked. Refused unless [`ConstWorld::is_pure_consteval`] authorizes the call.
     NotConst,
     /// A `#[rustc_intrinsic]` fn whose name blaze's one intrinsic table does not hold: refused
     /// as such (`Refusal::UnknownIntrinsic`), a reason the unit's kept code keeps.
@@ -295,6 +307,27 @@ pub trait ConstWorld: LayoutFacts {
     fn entered_body(&self, _item: ItemKey) {}
     /// What a call of fn item `item` does.
     fn fn_kind(&self, item: ItemKey) -> FnKind;
+    /// In explicit-effect editions, reject impure rows or host authority even for `const fn`.
+    fn const_purity_denied(&self, _caller: ItemKey, _callee: ItemKey) -> bool {
+        false
+    }
+    /// Known `Option` ADT key. Worlds without this lang item fall back to a shape check.
+    fn option_adt(&self) -> Option<ItemKey> {
+        None
+    }
+    /// Known `Result` ADT key. Worlds without this lang item fall back to a shape check.
+    fn result_adt(&self) -> Option<ItemKey> {
+        None
+    }
+    /// In explicit-effect editions, a pure callee with no host authority
+    /// (`using ()` or `using alloc`) is evaluable without a `const fn` qualifier.
+    fn is_pure_consteval(&self, _caller: ItemKey, _callee: ItemKey) -> bool {
+        false
+    }
+    /// Resolve a precondition to its predicate body, never by spelling.
+    fn requires_predicate(&self, _callee: ItemKey, _pred_expr: ExprId) -> Option<const_requires::RequiresPredicate<'_>> {
+        None
+    }
     /// Checks `#[rustc_const_unstable]` stability when `caller` calls `callee` in const-eval.
     /// Returns `Some(feature)` when `callee` is `#[rustc_const_unstable(feature = ..)]` and
     /// `caller` does not enable that feature (via `#![feature(..)]`,

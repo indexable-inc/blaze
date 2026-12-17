@@ -16,6 +16,7 @@ use crate::{ConstError, Intrinsic, Layouts, Limits, Op, PanicPart, Refusal, eval
 
 mod byte_intrinsics;
 mod closure_fn_ptr;
+mod const_try_and_requires;
 mod dst_tail;
 mod fn_fact;
 mod needs_drop;
@@ -2626,6 +2627,9 @@ fn overloaded_deref_and_deref_mut_in_constants() -> Result<(), String> {
 
     let e = eval_refusal(&mut w, "NON_CONST")?;
     assert!(matches!(e.refusal, Refusal::NotConstFn { item } if item == nc_deref), "expected NotConstFn, got {:?}", e.refusal);
+    w.blaze_edition(blaze_typeck::BlazeEdition::Blaze2026_11);
+    w.fn_effects(nc_deref, blaze_ty::effect_ty::EffectRow::PURE, blaze_air::const_eval_seam::ConstUsingCaps::EMPTY);
+    assert_eq!(eval_int(&mut w, "NON_CONST"), Ok(5));
     Ok(())
 }
 

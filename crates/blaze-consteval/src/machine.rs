@@ -11,6 +11,7 @@ mod late_tests;
 
 use core::alloc::Allocator;
 
+use blaze_air::const_eval_seam::{ConstTryFailure, ConstTryPayload};
 use blaze_build::code_hash::{self, FnCode, FnCodeHashError};
 use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
 use blaze_build::{Instance, InstanceKey, instance_key};
@@ -246,6 +247,73 @@ pub fn value_of<'a, W: ConstWorld, L: Layout, A: Allocator + Copy>(
         Err(Stop::Need(n)) => Ok(Answer::Need(n)),
         Err(Stop::Refused(refusal)) => Err(ConstError { constant: item, at, refusal }),
     }
+}
+
+/// Execute a resolved, monomorphic predicate with ordinary call registers.
+/// A missing dependency, refusal or non-boolean result leaves the runtime check intact.
+pub(crate) fn eval_predicate<'a>(
+    world: &impl ConstWorld,
+    rule: crate::const_requires::RequiresPredicate<'a>,
+    args: &[blaze_air::const_eval_seam::RequiresArgBinding<'_>],
+) -> Option<bool> {
+    use blaze_air::const_eval_seam::RequiresConstVal as Arg;
+
+    let Ok(Some(body)) = world.body(rule.item) else { return None };
+    if body.body.params.len() != args.len() || !matches!(rule.ptr_bytes, 4 | 8) {
+        return None;
+    }
+    let alloc = rule.alloc;
+    let mut layout = crate::Layouts::with_target_in(rule.ptr_bytes, rule.arch, alloc);
+    let mut ground = PortableTys::new_in(alloc);
+    let Codes { mut table, mut work } = Codes::new_in(alloc);
+    let mut m = Machine::new(world, &mut layout, &mut ground, Limits::DEFAULT, alloc, &mut work);
+    let result = (|| -> R<'a, Val> {
+        table.ptr_bytes = Some(u64::from(rule.ptr_bytes));
+        table.begin_evaluation();
+        let ci = m.code(&mut table, rule.item, List::EMPTY, &[])?;
+        let code = table.list.get(host_index(ci)).ok_or(malformed("missing predicate code"))?;
+        if m.node(code.ret)? != PNode::Bool || host_index(code.params) != args.len() || code.params > code.regs {
+            return Err(malformed("invalid predicate signature"));
+        }
+        m.enter(&table, ci, 0, 0)?;
+        let mismatch = || malformed("predicate binding does not match its parameter");
+        for (reg, (&pat, arg)) in (0..code.params).zip(body.body.params.iter().zip(args)) {
+            let ty = *body.pat_ty.get(pat.ix()).ok_or_else(mismatch)?;
+            let node = m.numeric_node(portable::node(body.types, ty)?)?;
+            let value = match arg.value {
+                Arg::Bool(b) if node == PNode::Bool => Val::int(u128::from(b)),
+                Arg::Char(c) if node == PNode::Char => Val::int(u128::from(u32::from(c))),
+                Arg::Unit if matches!(node, PNode::Tuple(list) if list.len == 0) => Val::Zst,
+                Arg::Int(i) if matches!(node, PNode::Int(_)) => {
+                    let (bits, _) = int_info(node).ok_or_else(mismatch)?;
+                    if !(smin(bits)..=smax(bits)).contains(&i) { return Err(mismatch()) }
+                    Val::int(mask(u128::from_ne_bytes(i.to_ne_bytes()), bits))
+                }
+                Arg::Uint(i) if matches!(node, PNode::Uint(_)) => {
+                    let (bits, _) = int_info(node).ok_or_else(mismatch)?;
+                    if i > umax(bits) { return Err(mismatch()) }
+                    Val::int(i)
+                }
+                Arg::Str(s) => {
+                    let PNode::Ref(Mutbl::Not, inner) = node else { return Err(mismatch()) };
+                    if portable::node(body.types, inner)? != PNode::Str { return Err(mismatch()) }
+                    m.static_str(s.as_bytes())?
+                }
+                Arg::Bytes(bytes) => {
+                    let PNode::Ref(Mutbl::Not, inner) = node else { return Err(mismatch()) };
+                    let PNode::Slice(elem) = portable::node(body.types, inner)? else { return Err(mismatch()) };
+                    if portable::node(body.types, elem)? != PNode::Uint(UintTy::U8) { return Err(mismatch()) }
+                    m.static_str(bytes)?
+                }
+                Arg::Bool(_) | Arg::Char(_) | Arg::Unit | Arg::Int(_) | Arg::Uint(_) => return Err(mismatch()),
+            };
+            m.set(0, reg, Out::val(value))?;
+        }
+        m.run(&mut table)
+    })();
+    let Ok(value) = result else { return None };
+    let bits = value.as_int()?;
+    (bits <= 1).then_some(bits == 1)
 }
 
 /// An array length or a const generic argument of type `usize`: the value of the anonymous
@@ -1041,6 +1109,14 @@ impl<A: Allocator + Copy> CodeTable<A> {
 
 /// Bound both typed walks of a constant, including pending work.
 const MOST_PARTS: usize = 1 << 20;
+
+struct ResidualVariant<'w> {
+    key: ItemKey,
+    adt: blaze_typeck::Adt<'w>,
+    active: &'w blaze_typeck::Variant,
+    tag: u32,
+    packed: bool,
+}
 
 struct Machine<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> {
     world: &'w W,
@@ -1852,6 +1928,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     self.intrinsic(codes, i, call.args, call.ret, &vals)?
                 };
                 self.set(b, dst, Out::val(v))?;
+            }
+            Op::ConstTryFail { place, ty, expr } => {
+                let range = code_row(&code.at, f.pc, "missing const try range")?;
+                let pl = self.place(b, place)?;
+                let failure = self.try_failure(pl, ty, expr.0, range)?;
+                let mut parts = Vec::new_in(self.alloc);
+                parts.try_push(PanicPart::ConstTry(failure))?;
+                return Err(Stop::Refused(Refusal::Panic { parts }));
             }
             Op::Panic { k } => {
                 let call = code.calls.get(host_index(k)).ok_or(malformed("call past its code table"))?;
@@ -2902,17 +2986,144 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     // ---- Calls ----
 
+    /// Use the validity walk's tag decoder, including niches and single-variant layouts.
+    fn try_variant(&mut self, pl: Place, ty: PTy, key: ItemKey) -> R<'a, Option<ResidualVariant<'w>>> {
+        let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+        let (tag, packed) = match adt.kind {
+            AdtKind::Struct => (0, false),
+            AdtKind::Union => return Ok(None),
+            AdtKind::Enum => {
+                let count = u32::from_usize(adt.variants.len()).ok_or(malformed("too many enum variants"))?;
+                Self::variant_reader(self.alloc)(self, pl, ty, Some(key), count)?
+            }
+        };
+        let active = adt.variants.get(host_index(tag)).ok_or(malformed("missing residual variant"))?;
+        Ok(Some(ResidualVariant { key, adt, active, tag, packed }))
+    }
+
+    fn try_field(&mut self, pl: Place, ty: PTy, tag: u32) -> R<'a, (Place, PTy)> {
+        let field = self.field_ty(ty, tag, 0)?;
+        let offset = self.field_offset(ty, tag, 0)?;
+        Ok((self.field_place(pl, offset, false)?, field))
+    }
+
+    fn try_failure(&mut self, pl: Place, ty: PTy, expr: u32, range: blaze_typeck::Range) -> R<'a, ConstTryFailure> {
+        let failure = |payload| ConstTryFailure::result_err(expr, range.start, range.end, payload);
+        let PNode::Adt(key, _) = self.node(ty)? else { return Ok(failure(self.try_scalar(pl, ty)?)) };
+        let Some(v) = self.try_variant(pl, ty, key)? else { return Ok(failure(ConstTryPayload::Opaque)) };
+        let paired_with = |other: &str| {
+            v.adt.variants.len() == 2
+                && v.adt.variants.iter().any(|s| s.name == Name::of(other) && s.fields.len == 1)
+        };
+        if v.adt.kind == AdtKind::Enum {
+            if v.active.name == Name::of("None") && v.active.fields.len == 0 {
+                let option = if let Some(option) = self.world.option_adt() {
+                    key == option
+                } else if let (1, Some(names)) = (v.adt.variants.len(), self.world.type_names()) {
+                    let mut path = scratch_vec(self.alloc);
+                    collect_name(&mut path, self.alloc, |out| names.item_path(key, out))?
+                        && (path.as_slice() == b"Option" || path.ends_with(b"::Option"))
+                } else {
+                    paired_with("Some")
+                };
+                if option {
+                    return Ok(ConstTryFailure::option_none(expr, range.start, range.end));
+                }
+            }
+            if v.active.name == Name::of("Err") && v.active.fields.len == 1
+                && self.world.result_adt().map_or_else(|| paired_with("Ok"), |result| key == result)
+            {
+                if v.packed {
+                    return Ok(failure(ConstTryPayload::Opaque));
+                }
+                let (error, error_ty) = self.try_field(pl, ty, v.tag)?;
+                return Ok(failure(self.try_payload(error, error_ty)?));
+            }
+        }
+        // The seam has only two kinds. Preserve the entire custom residual as
+        // the failure payload instead of stripping a field as for Err.
+        Ok(failure(self.try_variant_payload(pl, ty, v)?))
+    }
+
+    fn try_payload(&mut self, pl: Place, ty: PTy) -> R<'a, ConstTryPayload> {
+        let PNode::Adt(key, _) = self.node(ty)? else { return self.try_scalar(pl, ty) };
+        let Some(v) = self.try_variant(pl, ty, key)? else { return Ok(ConstTryPayload::Opaque) };
+        self.try_variant_payload(pl, ty, v)
+    }
+
+    fn try_variant_payload(&mut self, pl: Place, ty: PTy, v: ResidualVariant<'_>) -> R<'a, ConstTryPayload> {
+        let ResidualVariant { key, tag, active, packed, .. } = v;
+        let mut number = None;
+        // A packed pointer still has a tag, but no independently addressable field.
+        if active.fields.len == 1 && !packed {
+            let (field, ft) = self.try_field(pl, ty, tag)?;
+            number = match self.try_scalar(field, ft)? {
+                ConstTryPayload::Int(n) => Some(n),
+                ConstTryPayload::Uint(n) => match i128::try_from(n) {
+                    Ok(value) => Some(value),
+                    Err(_) => None,
+                },
+                ConstTryPayload::Char(c) => Some(i128::from(u32::from(c))),
+                ConstTryPayload::Bool(b) => Some(i128::from(b)),
+                ConstTryPayload::Unit | ConstTryPayload::Str { .. } | ConstTryPayload::Variant { .. }
+                | ConstTryPayload::None | ConstTryPayload::Opaque => None,
+            };
+        }
+        let mut text = scratch_vec(self.alloc);
+        if let Some(names) = self.world.type_names() {
+            collect_name(&mut text, self.alloc, |out| {
+                names.variant_name(key, tag, out) || names.item_path(key, out)
+            })?;
+        }
+        let name = core::str::from_utf8(&text).map_err(|_| malformed("invalid variant name"))?;
+        Ok(ConstTryPayload::from_variant(name, tag, number))
+    }
+
+    fn try_scalar(&mut self, pl: Place, ty: PTy) -> R<'a, ConstTryPayload> {
+        let node = self.numeric_node(self.node(ty)?)?;
+        if matches!(node, PNode::Tuple(l) if l.len == 0) {
+            return Ok(ConstTryPayload::Unit);
+        }
+        if let PNode::Ref(_, inner) = node {
+            if self.node(inner)? == PNode::Str {
+                let v = self.load(pl, ty)?;
+                let Some(bytes) = self.message_bytes(v)? else { return Ok(ConstTryPayload::Opaque) };
+                let Ok(text) = core::str::from_utf8(bytes) else { return Ok(ConstTryPayload::Opaque) };
+                return Ok(ConstTryPayload::from_str_trunc(text));
+            }
+        }
+        if !matches!(node, PNode::Int(_) | PNode::Uint(_) | PNode::Bool | PNode::Char) {
+            return Ok(ConstTryPayload::Opaque);
+        }
+        let Some(bits) = self.load(pl, ty)?.as_int() else { return Ok(ConstTryPayload::Opaque) };
+        if let PNode::Int(i) = node {
+            return Ok(ConstTryPayload::Int(sext(bits, int_bits(i))));
+        }
+        if node == PNode::Bool {
+            return Ok(ConstTryPayload::Bool(bits != 0));
+        }
+        if node == PNode::Char {
+            let c = u32::try_from(bits).map_err(malformed_integer("oversized char in residual"))?;
+            return Ok(char::from_u32(c).map_or(ConstTryPayload::Opaque, ConstTryPayload::Char));
+        }
+        Ok(ConstTryPayload::Uint(bits))
+    }
+
+    fn message_bytes(&mut self, v: Val) -> R<'a, Option<&[u8]>> {
+        let Val::Pair(pair) = v else { return Ok(None) };
+        let Scalar::Int(n) = pair.second() else { return Ok(None) };
+        let ptr = self.deref(v)?.ptr()?;
+        self.ensure_loaded(ptr.alloc)?;
+        let n = u64::try_from(n).map_err(malformed_integer("a message length wider than a word"))?;
+        Ok(Some(self.work.mem.read_bytes(ptr, n)?))
+    }
+
     fn panic_part(&mut self, v: Val, t: PTy) -> R<'a, PanicPart<'a>> {
         let node = self.numeric_node(self.node(t)?)?;
         Ok(match node {
             PNode::Ref(_, s) if self.node(s)? == PNode::Str => {
-                let Val::Pair(pair) = v else { return Ok(PanicPart::Other) };
-                let Scalar::Int(n) = pair.second() else { return Ok(PanicPart::Other) };
-                let ptr = self.deref(Val::Pair(pair))?.ptr()?;
-                self.ensure_loaded(ptr.alloc)?;
-                let n = u64::try_from(n).map_err(malformed_integer("a panic string length wider than a word"))?;
-                let slice = self.work.mem.read_bytes(ptr, n)?;
                 let mut bytes = Vec::new_in(self.alloc);
+                let Some(slice) = self.message_bytes(v)? else { return Ok(PanicPart::Other) };
                 bytes.try_extend_from_slice(slice)?;
                 PanicPart::Str(bytes)
             }
@@ -5303,7 +5514,7 @@ mod validity {
             Ok(false)
         }
 
-        fn variant_reader(alloc: Alloc<'a>) -> impl FnMut(&mut Self, Place, PTy, Option<ItemKey>, u32) -> R<'a, (u32, bool)> {
+        pub(super) fn variant_reader(alloc: Alloc<'a>) -> impl FnMut(&mut Self, Place, PTy, Option<ItemKey>, u32) -> R<'a, (u32, bool)> {
             // Reuse one discriminant table across adjacent elements of the same enum.
             let mut discrs = scratch_vec(alloc);
             let mut reads = scratch_vec(alloc);

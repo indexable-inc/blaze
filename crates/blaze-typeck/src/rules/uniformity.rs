@@ -120,7 +120,7 @@ pub enum UniformityPlant {
     None,
     /// Planted bug: silently skips `CONVERGENT` control-flow verification.
     SkipConvergenceCheck,
-    /// Planted bug: silently permits host `ALLOC`/`BLOCK`/`SUSPEND` inside a `DEVICE` body.
+    /// Planted bug: permits a blocking call inside a device body.
     AllowHostAllocInDevice,
 }
 
@@ -137,7 +137,7 @@ pub struct ConvergenceError {
     pub required: Uniformity,
 }
 
-/// Error returned when a `DEVICE` body performs host-only effects (`alloc`, `block`, `suspend`).
+/// Error returned when a `DEVICE` body performs host-only effects (`block`, `suspend`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceEffectError {
     /// Call expression performing the forbidden host effect.
@@ -334,7 +334,7 @@ impl<'a> UniformityTracker<'a> {
     }
 
     /// Verifies that a callee invoked inside a `DEVICE` body does not carry host-only effects
-    /// (`alloc`, `block`, `suspend`).
+    /// (`block`, `suspend`).
     pub fn check_device_callee_effects(
         &self,
         in_device_body: bool,
@@ -348,7 +348,7 @@ impl<'a> UniformityTracker<'a> {
         if forbidden.is_pure() {
             return Ok(());
         }
-        if self.plant == UniformityPlant::AllowHostAllocInDevice && forbidden == EffectSet::ALLOC {
+        if self.plant == UniformityPlant::AllowHostAllocInDevice && forbidden == EffectSet::BLOCK {
             return Ok(());
         }
         Err(DeviceEffectError { call_expr, forbidden })
@@ -550,8 +550,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ConvergenceError, Uniformity, UniformityPlant, UniformityTracker};
     use blaze_own::testing::heap;
+    use blaze_ty::effect_ty::EffectSet;
+    use crate::body::Expr;
+    use crate::diag::{Because, DiagCode};
+    use crate::ids::{ExprId, ItemKey};
 
     #[test]
     fn uniformity_lattice_laws_hold_exhaustively() {
@@ -692,11 +696,10 @@ mod tests {
                 &crate::world::Needs::new_in(alloc),
                 crate::machine::Plant::None,
                 alloc,
-            )
-            .expect("check")
-            {
-                crate::Outcome::Done(c) => c,
-                crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+            ) {
+                Ok(crate::Outcome::Done(c)) => c,
+                Ok(crate::Outcome::Need(n)) => panic!("unexpected need: {n:?}"),
+                Err(err) => panic!("kernel check failed: {err:?}"),
             }
         };
 
@@ -713,7 +716,7 @@ mod tests {
             let w_pat = b.bind("w");
             let u_expr = b.local(p_u);
             let f32_b = b.ty(PNode::Float(FloatTy::F32));
-            let f32_b_list = b.t.intern_list(&[f32_b]).expect("list");
+            let Ok(f32_b_list) = b.t.intern_list(&[f32_b]) else { panic!("failed to intern varying arguments") };
             let var_f32_b = b.ty(PNode::Adt(var_adt, f32_b_list));
             let s1 = b.let_(w_pat, Some(var_f32_b), u_expr);
 
@@ -759,7 +762,7 @@ mod tests {
             let bad_pat = b.bind("bad");
             let v_expr = b.local(p_v);
             let f32_b = b.ty(PNode::Float(FloatTy::F32));
-            let f32_b_list = b.t.intern_list(&[f32_b]).expect("list");
+            let Ok(f32_b_list) = b.t.intern_list(&[f32_b]) else { panic!("failed to intern uniform arguments") };
             let uni_f32_b = b.ty(PNode::Adt(uni_adt, f32_b_list));
             let s1 = b.let_(bad_pat, Some(uni_f32_b), v_expr);
 
@@ -780,11 +783,9 @@ mod tests {
                 "expected UniformityNarrowing diag, got {:?}",
                 checked.diags
             );
-            let div_diag = checked
-                .diags
-                .iter()
-                .find(|d| d.code == DiagCode::DivergentConvergentCall)
-                .expect("expected DivergentConvergentCall diag");
+            let Some(div_diag) = checked.diags.iter().find(|d| d.code == DiagCode::DivergentConvergentCall) else {
+                panic!("expected DivergentConvergentCall diag")
+            };
             assert!(
                 matches!(
                     div_diag.because,
@@ -797,7 +798,7 @@ mod tests {
     }
 
     /// `blaze-sim` DST property testing random nested `DEVICE` CFGs with divergent branches,
-    /// early breaks/returns, `CONVERGENT` calls, and host-only effects (`ALLOC`/`BLOCK`/`SUSPEND`)
+    /// early breaks/returns, `CONVERGENT` calls, and host-only effects (`BLOCK`/`SUSPEND`)
     /// against an independent reference oracle.
     fn device_uniformity_dst_property(tape: &blaze_sim::Tape, plant: UniformityPlant) -> Result<(), blaze_sim::Broke> {
         let h = heap();
@@ -809,12 +810,13 @@ mod tests {
 
         let steps = tape.range(1..25, "steps");
         for step in 0..steps {
-            let expr = ExprId(u32::try_from(step).expect("at most 24 steps") + 1);
+            let Ok(id) = u32::try_from(step + 1) else { panic!("at most 24 steps") };
+            let expr = ExprId(id);
             match tape.range(0..6, "action") {
                 // Enter branch with random uniformity level (0..=2).
                 0 => {
-                    let code = u8::try_from(tape.range(0..3, "cond_u")).expect("three levels");
-                    let cond_u = Uniformity::of_code(code).expect("valid uniformity");
+                    let Ok(code) = u8::try_from(tape.range(0..3, "cond_u")) else { panic!("three levels") };
+                    let Some(cond_u) = Uniformity::of_code(code) else { panic!("invalid uniformity level {code}") };
                     tr.enter_branch(cond_u, expr);
                     oracle_stack.push((oracle_cur, false));
                     oracle_cur = oracle_cur.join(cond_u);
@@ -841,7 +843,8 @@ mod tests {
                 // Leave innermost scope.
                 2 if !oracle_stack.is_empty() => {
                     tr.leave_scope();
-                    oracle_cur = oracle_stack.pop().unwrap().0;
+                    let Some((prev, _)) = oracle_stack.pop() else { panic!("expected a saved scope") };
+                    oracle_cur = prev;
                     if tr.current() != oracle_cur {
                         return Err(blaze_sim::Broke::Oracle(std::format!(
                             "leave_scope mismatch: got {:?}, expected {:?}",
@@ -884,10 +887,14 @@ mod tests {
                 }
                 // Call a callee with random effect bits inside a DEVICE body.
                 _ => {
-                    let bits = u16::try_from(tape.range(0..1024, "callee_eff")).unwrap_or(0);
-                    let callee_eff = EffectSet::from_bits(bits);
+                    let mut callee_eff = EffectSet::PURE;
+                    for (name, effect) in EffectSet::INTRINSIC_WORDS {
+                        if tape.range(0..2, name) == 1 {
+                            callee_eff = callee_eff.union(effect);
+                        }
+                    }
                     let res = tr.check_device_callee_effects(true, expr, callee_eff);
-                    let expect_ok = callee_eff.intersection(EffectSet::DEVICE_FORBIDDEN).is_pure();
+                    let expect_ok = !callee_eff.contains(EffectSet::BLOCK) && !callee_eff.contains(EffectSet::SUSPEND);
                     if expect_ok && res.is_err() {
                         return Err(blaze_sim::Broke::Oracle(std::format!(
                             "valid device callee rejected: {callee_eff}"
@@ -933,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn dst_control_catches_allow_host_alloc_in_device() {
+    fn dst_control_catches_blocking_call_in_device() {
         blaze_sim::control(
             blaze_sim::Config::cases(256),
             UniformityPlant::None,

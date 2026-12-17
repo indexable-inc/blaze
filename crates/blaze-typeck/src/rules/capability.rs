@@ -1122,7 +1122,7 @@ pub struct SansIoBodyFinding {
 /// - Fast path: non-`#![blaze::sans_io]` items and `#[blaze::capability]` definitions pass
 ///   immediately without restriction.
 /// - `#![blaze::sans_io]` bodies (including pure methods on inert `#[blaze::handle]` tokens):
-///   permits pure, allocating, panicking, or diverging computation with [`SyscallSet::EMPTY`],
+///   permits pure, stateful, panicking, or diverging computation with [`SyscallSet::EMPTY`],
 ///   and refuses any non-empty [`SyscallSet`], [`EffectSet::BLOCK`], or [`EffectSet::SUSPEND`]
 ///   with [`SansIoBodyFinding`] carrying [`SyscallPolicyError::SansIoViolation`].
 #[inline]
@@ -1192,8 +1192,7 @@ pub(crate) fn check_sans_io_body_in<'a, W: World>(
 pub struct PreExecBodyFinding {
     /// The body's owner item.
     pub owner: ItemKey,
-    /// The typed async-signal-safety error (`AllocNotSignalSafe`, `BlockNotSignalSafe`,
-    /// `SuspendNotSignalSafe`, or `DisallowedSyscalls`).
+    /// The effect or syscall violation reported by [`check_async_signal_safe`].
     pub error: AsyncSignalSafetyError,
 }
 
@@ -1201,9 +1200,8 @@ pub struct PreExecBodyFinding {
 /// async-signal-safety via [`check_async_signal_safe`].
 ///
 /// Permits pure, panicking (trap/abort), or diverging (`_exit`) bodies whose syscall authority
-/// stays within [`SyscallSet::ASYNC_SIGNAL_SAFE`], and rejects [`EffectSet::ALLOC`],
-/// [`EffectSet::BLOCK`], [`EffectSet::SUSPEND`], and any disallowed syscall domain with a typed
-/// [`PreExecBodyFinding`].
+/// stays within [`SyscallSet::ASYNC_SIGNAL_SAFE`]. All other intrinsic effects, including
+/// [`EffectSet::STATE`], [`EffectSet::BLOCK`], and [`EffectSet::SUSPEND`], are rejected.
 #[inline]
 pub const fn check_pre_exec_body(
     owner: ItemKey,
@@ -1280,28 +1278,28 @@ mod tests {
         let sans_io = TypeAttrs(TypeAttrs::SANS_IO);
         let sans_io_handle = TypeAttrs(TypeAttrs::SANS_IO | TypeAttrs::HANDLE);
 
-        // Pure, allocating, panicking, and diverging computation with zero syscalls passes.
+        // Shared state is allowed in sans-IO code even though it is not signal-safe.
         let allowed_effects = [
             EffectSet::PURE,
-            EffectSet::ALLOC,
+            EffectSet::STATE,
             EffectSet::PANIC,
             EffectSet::DIVERGE,
-            EffectSet::ALLOC.union(EffectSet::PANIC).union(EffectSet::DIVERGE),
+            EffectSet::STATE.union(EffectSet::PANIC).union(EffectSet::DIVERGE),
         ];
         for effects in allowed_effects {
             assert_eq!(check_sans_io_effects(owner, sans_io, effects, SyscallSet::EMPTY), Ok(()));
             assert_eq!(check_sans_io_effects(owner, sans_io_handle, effects, SyscallSet::EMPTY), Ok(()));
         }
 
-        // BLOCK and SUSPEND (alone or combined with pure effects) are refused on `#![blaze::sans_io]`.
+        // Blocking and suspension are forbidden even without syscalls.
         let forbidden_effects = [
             EffectSet::BLOCK,
             EffectSet::SUSPEND,
             EffectSet::BLOCK.union(EffectSet::SUSPEND),
-            EffectSet::ALLOC.union(EffectSet::SUSPEND),
+            EffectSet::STATE.union(EffectSet::SUSPEND),
             EffectSet::PANIC.union(EffectSet::BLOCK),
             EffectSet::DIVERGE.union(EffectSet::SUSPEND),
-            EffectSet::HOST_ALL,
+            EffectSet::INTRINSIC_HOST_ALL,
         ];
         for effects in forbidden_effects {
             let expected = Err(SansIoBodyFinding {
@@ -1313,9 +1311,9 @@ mod tests {
         }
 
         // Every one of the 8 kernel syscall domains (plus tier masks and ALL) is refused under
-        // `#![blaze::sans_io]`, whether paired with PURE, ALLOC|PANIC|DIVERGE, BLOCK, or SUSPEND.
+        // `#![blaze::sans_io]`, regardless of the intrinsic effects.
         for domain in ALL_DOMAINS {
-            for effects in [EffectSet::PURE, EffectSet::ALLOC, EffectSet::BLOCK, EffectSet::SUSPEND] {
+            for effects in [EffectSet::PURE, EffectSet::STATE, EffectSet::BLOCK, EffectSet::SUSPEND] {
                 assert_eq!(
                     check_sans_io_effects(owner, sans_io, effects, domain),
                     Err(SansIoBodyFinding {
@@ -1343,7 +1341,7 @@ mod tests {
             TypeAttrs(TypeAttrs::CAPABILITY),
             TypeAttrs(TypeAttrs::SANS_IO | TypeAttrs::CAPABILITY),
         ] {
-            assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::HOST_ALL, SyscallSet::ALL), Ok(()));
+            assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::INTRINSIC_HOST_ALL, SyscallSet::ALL), Ok(()));
             assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::SUSPEND, SyscallSet::FS), Ok(()));
             assert_eq!(check_sans_io_effects(owner, exempt, EffectSet::BLOCK, SyscallSet::SYNC), Ok(()));
         }
@@ -2063,15 +2061,16 @@ mod tests {
             assert_eq!(check_pre_exec_body(owner, effects, SyscallSet::ASYNC_SIGNAL_SAFE), Ok(()));
         }
 
-        // Allocating bodies are rejected (`AllocNotSignalSafe`).
-        assert_eq!(
-            check_pre_exec_body(owner, EffectSet::ALLOC, SyscallSet::EMPTY),
-            Err(PreExecBodyFinding { owner, error: AsyncSignalSafetyError::AllocNotSignalSafe })
-        );
-        assert_eq!(
-            check_pre_exec_body(owner, EffectSet::ALLOC.union(EffectSet::DIVERGE), SyscallSet::EMPTY),
-            Err(PreExecBodyFinding { owner, error: AsyncSignalSafetyError::AllocNotSignalSafe })
-        );
+        // The diagnostic isolates shared state even when the body may also diverge.
+        for effects in [EffectSet::STATE, EffectSet::STATE.union(EffectSet::DIVERGE)] {
+            assert_eq!(
+                check_pre_exec_body(owner, effects, SyscallSet::EMPTY),
+                Err(PreExecBodyFinding {
+                    owner,
+                    error: AsyncSignalSafetyError::DisallowedEffects { disallowed: EffectSet::STATE },
+                })
+            );
+        }
 
         // Blocking bodies are rejected (`BlockNotSignalSafe`).
         assert_eq!(
@@ -2390,7 +2389,7 @@ mod tests {
         // 4. Body-level `check_body_rcap_classifier` bridges `(EffectSet, SyscallSet)` into `RcapSet`.
         assert_eq!(
             check_body_rcap_classifier(
-                EffectSet::ALLOC,
+                EffectSet::STATE,
                 SyscallSet::EMPTY,
                 &CapClassifier::SANS_IO_PURE,
             ),
@@ -2409,11 +2408,18 @@ mod tests {
         );
         assert_eq!(
             check_body_rcap_classifier(
-                EffectSet::NET,
+                EffectSet::PURE,
                 SyscallSet::NET,
                 &CapClassifier::ACTOR_SPAWN_SAFE,
             ),
             Ok(())
+        );
+        assert_eq!(
+            check_body_rcap_classifier(EffectSet::PURE, SyscallSet::NET, &CapClassifier::SANS_IO_PURE),
+            Err(CapClassifierError::DisallowedCapability {
+                cap: ReachCap::direct(CapClassId::IoNet),
+                classifier: CapClassifier::SANS_IO_PURE,
+            })
         );
     }
 

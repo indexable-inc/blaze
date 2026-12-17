@@ -144,7 +144,7 @@ pub use trait_bitmat::{BitMatVerdict, ObligationFilter, TraitBitMatrix, TraitBit
 #[doc(hidden)]
 pub use instance::OwnClosures;
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
-pub use rules::{checked_arith, comptime_types, context, effect_row, named_args};
+pub use rules::{checked_arith, comptime_types, const_requires, const_try, context, effect_row, named_args};
 pub use checked_arith::{CheckedArithPolicy, CheckedArithReport};
 pub use named_args::{
     AdjacentSameTypeRun, ArgBindingError, ArgBindingPlan, ArgSlotMapping, CallArgSpec, NamedArgFix,

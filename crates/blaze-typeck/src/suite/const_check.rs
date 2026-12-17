@@ -7,18 +7,21 @@
 //! - `#[rustc_const_unstable(feature = "..")]` gating (`DiagCode::UnstableConstFn`) with
 //!   `#[rustc_allow_const_fn_unstable(..)]`, `#![feature(..)]`, `implied_by`, and `staged_api`;
 //! - `#[rustc_do_not_const_check]` exemption;
-//! - `Question::ConstCall` recorded in the body's read list (rule 21).
+//! - `Question::ConstCall` recorded in the body's read list (rule 21);
+//! - purity and async restrictions in explicit-effect editions, with legacy controls.
 
 use super::check_body;
-use crate::body::{Expr, IntSuffix};
-use crate::diag::{Because, ConstCallOp, DiagCode};
+use crate::body::{Capture, Expr, IntSuffix};
+use crate::diag::{Because, ConstCallOp, DiagCode, Node};
 use crate::fixture::{Bb, Fx};
-use crate::ids::{FnPtrHeader, ItemKey, LangItem, Name, UintTy};
-use crate::infer::{InferCtx, InferPlant};
+use crate::ids::{FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, UintTy};
+use crate::infer::InferPlant;
 use crate::machine::Plant;
 use crate::portable::PNode;
-use crate::world::{CtorKind, Def, Needs, Question};
-use crate::{Outcome, check};
+use crate::world::{CtorKind, Def, Question};
+use blaze_air::const_eval_seam::ConstUsingCaps;
+use blaze_ty::effect_ty::{EffectRow, EffectSet, EffectVar};
+use edition::BlazeEdition;
 
 struct Env {
     fx: Fx,
@@ -62,10 +65,10 @@ fn base_world() -> Env {
     fx.set_const_fn(const_owner);
 
     let const_item = fx.func("CONST_ITEM", 0, &[], u32_, Default::default());
-    fx.set_const_body(const_item);
+    fx.set_const_initializer(const_item);
 
     let static_item = fx.func("STATIC_ITEM", 0, &[], u32_, Default::default());
-    fx.set_const_body(static_item);
+    fx.set_const_initializer(static_item);
 
     let normal_owner = fx.func("normal_owner", 0, &[], u32_, Default::default());
 
@@ -292,14 +295,7 @@ fn const_call_question_is_recorded_in_read_list() {
     let mut b = Bb::new();
     let callee = b.path(&["const_helper"]);
     let call = b.call(callee, &[]);
-    let view = b.view(env.const_owner, call);
-
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut ctx = InferCtx::new_in(alloc);
-    let hints = Needs::new_in(alloc);
-    let Outcome::Done(checked) = check(&view, &env.fx, &mut ctx, &hints, alloc).expect("check") else {
-        panic!("expected Done");
-    };
+    let checked = check_body(&env.fx, &b, env.const_owner, call, Plant::None, InferPlant::None);
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
     assert!(
         checked.reads.holds(&Question::ConstCall(env.const_helper)),
@@ -313,4 +309,240 @@ fn const_call_question_is_recorded_in_read_list() {
     let cnt_call = b2.call(cnt_path, &[]);
     let len_hole = b2.ty(PNode::Infer);
     let _ = Expr::Repeat { elem, len: len_hole, count: Some(cnt_call) };
+}
+
+#[test]
+fn explicit_effects_accept_pure_calls_with_empty_or_alloc_authority() {
+    for (row, caps) in [
+        (None, None),
+        (Some(EffectRow::PURE), Some(ConstUsingCaps::EMPTY)),
+        (Some(EffectRow::PURE), Some(ConstUsingCaps::ALLOC)),
+    ] {
+        let mut env = base_world();
+        if let Some(row) = row {
+            env.fx.set_effect_row(env.non_const, row);
+        }
+        if let Some(caps) = caps {
+            env.fx.set_using_caps(env.non_const, caps);
+        }
+        env.fx.finish();
+
+        let mut b = Bb::new();
+        let path = b.path(&["non_const"]);
+        let call = b.call(path, &[]);
+        b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let c = check_body(&env.fx, &b, env.const_item, call, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{row:?} {caps:?}: {:?}", c.diags);
+
+        b.blaze_edition(None);
+        let legacy = check_body(&env.fx, &b, env.const_item, call, Plant::None, InferPlant::None);
+        assert!(legacy.diags.iter().map(|d| d.code).eq([DiagCode::NonConstCall]), "{:?}", legacy.diags);
+    }
+}
+
+#[test]
+fn pure_row_without_capability_metadata_requires_const_qualification() {
+    let mut env = base_world();
+    env.fx.set_tracks_using_caps(false);
+    env.fx.set_effect_row(env.non_const, EffectRow::PURE);
+    env.fx.finish();
+    let mut b = Bb::new();
+    b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+    let path = b.path(&["non_const"]);
+    let call = b.call(path, &[]);
+    let checked = check_body(&env.fx, &b, env.const_item, call, Plant::None, InferPlant::None);
+    assert!(checked.diags.iter().map(|d| d.code).eq([DiagCode::NonConstCall]), "{:?}", checked.diags);
+
+    env.fx.set_using_caps(env.non_const, ConstUsingCaps::EMPTY);
+    let explicit = check_body(&env.fx, &b, env.const_item, call, Plant::None, InferPlant::None);
+    assert!(explicit.diags.is_empty(), "{:?}", explicit.diags);
+}
+
+#[test]
+fn pure_trait_and_inherent_string_parsing_need_no_const_qualifier() {
+    let mut env = base_world();
+    let fx = &mut env.fx;
+    let u32_ty = fx.u32();
+    let string = fx.ty(PNode::Str);
+    let text = fx.r(Mutbl::Not, string);
+    let param = fx.param(0);
+    let err = fx.param(1);
+    let (result, _) = fx.enum_("Result", 2, &[("Ok", &[param]), ("Err", &[err])]);
+    let error = fx.unit();
+    let generic = fx.adt(result, &[param, error]);
+    let parsed = fx.adt(result, &[u32_ty, error]);
+    let owner = fx.func("PARSED", 0, &[], parsed, Default::default());
+    fx.set_const_initializer(owner);
+    let tr = fx.tr("FromStr", 1, Default::default(), &[]);
+    let from_str = fx.trait_fn(tr, "from_str", false, &[text], generic);
+    fx.use_path("from_str", Def::Fn(from_str));
+    let imp = fx.imp("impl FromStr for u32", 0, u32_ty, Some((tr, &[])), &[], Default::default());
+    fx.impl_fn(imp, "from_str", false, &[text], parsed);
+    let inherent = fx.imp("impl str", 0, string, None, &[], Default::default());
+    let parses = fx.bound(tr, &[param]);
+    let parse = fx.impl_fn_own(inherent, "parse", true, 1, &[text], generic, std::vec![parses]);
+    fx.finish();
+
+    for method in [false, true] {
+        let mut b = Bb::new();
+        b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let literal = b.str_();
+        let call = if method {
+            b.method(literal, "parse", &[])
+        } else {
+            let path = b.path(&["from_str"]);
+            b.call(path, &[literal])
+        };
+        let c = check_body(fx, &b, owner, call, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        let callee = if method { parse } else { from_str };
+        assert!(c.reads.holds(&Question::ConstCall(callee)));
+    }
+}
+
+#[test]
+fn const_rejects_intrinsic_effects_unresolved_rows_and_host_authority() {
+    for (row, caps) in [
+        (Some(EffectRow::concrete(EffectSet::STATE)), None),
+        (Some(EffectRow::poly(EffectSet::PURE, EffectVar(0))), None),
+        (None, Some(ConstUsingCaps::FS)),
+        (Some(EffectRow::concrete(EffectSet::STATE)), Some(ConstUsingCaps::EMPTY)),
+        (Some(EffectRow::concrete(EffectSet::PANIC)), Some(ConstUsingCaps::EMPTY)),
+        (Some(EffectRow::poly(EffectSet::PURE, EffectVar(0))), Some(ConstUsingCaps::EMPTY)),
+        (Some(EffectRow::PURE), Some(ConstUsingCaps::FS)),
+        (Some(EffectRow::PURE), Some(ConstUsingCaps::FS.union(ConstUsingCaps::ALLOC))),
+    ] {
+        let mut env = base_world();
+        if let Some(row) = row {
+            env.fx.set_effect_row(env.non_const, row);
+        } else {
+            env.fx.set_tracks_effect_rows(false);
+        }
+        if let Some(caps) = caps {
+            env.fx.set_using_caps(env.non_const, caps);
+        } else {
+            env.fx.set_tracks_using_caps(false);
+        }
+        env.fx.finish();
+        let mut b = Bb::new();
+        b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let path = b.path(&["non_const"]);
+        let call = b.call(path, &[]);
+        let c = check_body(&env.fx, &b, env.const_item, call, Plant::None, InferPlant::None);
+        assert!(
+            c.diags.iter().any(|d| d.code == DiagCode::ConstCallImpure
+                && d.node == Some(Node::Expr(call))
+                && d.because == Some(Because::ConstCall(ConstCallOp::NonConst(Some(env.non_const))))),
+            "{row:?} {caps:?}: {:?}", c.diags
+        );
+    }
+}
+
+#[test]
+fn explicit_effects_preserve_stability_gates_and_recheck_declared_const_calls() {
+    let mut env = base_world();
+    env.fx.set_using_caps(env.const_helper, ConstUsingCaps::FS);
+    env.fx.finish();
+    for (name, code) in [
+        ("unstable_fn", DiagCode::UnstableConstFn),
+        ("const_helper", DiagCode::ConstCallImpure),
+    ] {
+        let mut b = Bb::new();
+        b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let path = b.path(&[name]);
+        let call = b.call(path, &[]);
+        let c = check_body(&env.fx, &b, env.const_item, call, Plant::None, InferPlant::None);
+        assert!(c.diags.iter().map(|d| d.code).eq([code]), "{:?}", c.diags);
+    }
+}
+
+#[test]
+fn async_blocks_and_closures_are_denied_once_only_in_explicit_effect_editions() {
+    let mut env = base_world();
+    env.fx.finish();
+    for (capture, closure) in [
+        (Capture::Ref, false),
+        (Capture::Move, false),
+        (Capture::Ref, true),
+        (Capture::Move, true),
+    ] {
+        let mut b = Bb::new();
+        let inner = b.block(&[], None);
+        let expr = if closure {
+            b.e(Expr::Closure {
+                params: List::EMPTY,
+                param_tys: List::EMPTY,
+                ret: None,
+                body: inner,
+                is_async: true,
+                is_move: matches!(capture, Capture::Move),
+            })
+        } else {
+            b.async_block(inner, capture)
+        };
+        let stmt = b.semi(expr);
+        let value = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let root = b.block(&[stmt], Some(value));
+        let legacy = check_body(&env.fx, &b, env.normal_owner, root, Plant::None, InferPlant::None);
+        assert!(legacy.diags.is_empty(), "{:?}", legacy.diags);
+
+        b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let c = check_body(&env.fx, &b, env.normal_owner, root, Plant::None, InferPlant::None);
+        let denied = DiagCode::BlazeEditionAsyncDenied;
+        assert_eq!(denied.code(), "blaze-edition-async-denied");
+        assert!(
+            c.diags.iter().map(|d| (d.code, d.node)).eq([(denied, Some(Node::Expr(expr)))]),
+            "{:?}", c.diags
+        );
+    }
+}
+
+#[test]
+fn async_fn_reports_once_for_the_body_and_separately_for_await() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let future = fx.tr("Future", 1, Default::default(), &["Output"]);
+    fx.lang(LangItem::Future, future);
+    let into = fx.tr("IntoFuture", 1, Default::default(), &["Output", "IntoFuture"]);
+    fx.lang(LangItem::IntoFuture, into);
+    let param = fx.param(0);
+    let held = fx.alias(into, "IntoFuture", &[param]);
+    let convert = fx.trait_fn(into, "into_future", true, &[param], held);
+    fx.lang_def(LangItem::IntoFutureIntoFuture, Def::Fn(convert));
+    fx.set_effect_row(convert, EffectRow::PURE);
+    let ready = fx.strukt("Ready", 0, &[]);
+    let input = fx.adt(ready, &[]);
+    let output = fx.u32();
+    fx.imp("impl IntoFuture for Ready", 0, input, Some((into, &[])),
+        &[("Output", output), ("IntoFuture", input)], Default::default());
+
+    // ZIR represents the async fn itself by an async move block returning an opaque future.
+    let key = fx.opaque_key("wait::{opaque#0}");
+    let args = fx.list(&[]);
+    let opaque = fx.ty(PNode::Opaque(key, args));
+    let is_future = fx.bound(future, &[opaque]);
+    let projection = fx.proj(future, &[opaque], "Output", output);
+    let is_sized = fx.bound(sized, &[opaque]);
+    fx.set_opaque_bounds(key, std::vec![is_future, projection, is_sized]);
+    let owner = fx.func("wait", 0, &[input], opaque, Default::default());
+    fx.finish();
+
+    let mut b = Bb::new();
+    let ready = b.param("ready");
+    let written = b.ty(PNode::Uint(UintTy::U32));
+    b.async_fn(written);
+    let operand = b.local(ready);
+    let awaited = b.await_(operand);
+    let body = b.block(&[], Some(awaited));
+    let root = b.async_block(body, Capture::Move);
+    let legacy = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
+    assert!(legacy.diags.is_empty(), "{:?}", legacy.diags);
+
+    b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+    let c = check_body(&fx, &b, owner, root, Plant::None, InferPlant::None);
+    let denied = DiagCode::BlazeEditionAsyncDenied;
+    assert_eq!(c.diags.iter().filter(|d| d.code == denied).count(), 2, "{:?}", c.diags);
+    assert!(c.diags.iter().any(|d| d.code == denied && d.node.is_none()));
+    assert!(c.diags.iter().any(|d| d.code == denied && d.node == Some(Node::Expr(awaited))));
 }

@@ -10,6 +10,7 @@
 
 #![blaze::sans_io]
 
+use blaze_air::const_eval_seam::{RequiresConstEvaluator, RequiresConstVal};
 use blaze_formal::octagon::{
     BoundsCheckElidedProof, BoundsProofError, OctAssign, OctConstraint, Octagon, VarId,
 };
@@ -17,10 +18,10 @@ use blaze_formal::{FormalError, ProofDigest};
 use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, cap::Vec};
 
 use crate::body::{BinOp, BodyView, Expr, Pat, Stmt, UnOp};
-use crate::ids::{ExprId, PatId, StmtId};
+use crate::ids::{ExprId, ItemKey, PatId, StmtId};
+use super::const_requires::{ConstRequiresCheckOutcome, ConstRequiresProof};
 
-/// Maximum number of tracked integer variables per verified function contract (Rule 18).
-pub const MAX_CONTRACT_VARS: usize = 64;
+pub use super::const_requires::MAX_CONTRACT_VARS;
 /// Maximum expression nesting depth during octagonal extraction (Rule 18).
 const MAX_CONTRACT_DEPTH: usize = 32;
 /// Maximum statements walked in one contract verification pass (Rule 18).
@@ -49,6 +50,8 @@ pub enum ContractViolation {
     BodyRead(crate::CheckError),
     /// `requires(...)` clauses are mutually contradictory (`Octagon::is_bottom()`).
     UnsatisfiableRequires { expr: ExprId },
+    /// A concrete call failed its precondition during constant evaluation.
+    ConstRequiresViolated(blaze_air::const_eval_seam::RequiresFailureWitness),
     /// A `requires(...)` precondition at a call site is provably violated or not entailed.
     PreconditionViolated { expr: ExprId, constraint: OctConstraint, provably_false: bool },
     /// An `ensures(...)` postcondition is provably violated (`!post` entailed by exit state).
@@ -647,6 +650,54 @@ pub fn verify_contract_clauses<'a>(
     })
 }
 
+/// One resolved predicate and its complete lowering in the caller's variable space.
+/// An empty lowering means this predicate has no Octagon representation.
+pub struct CallRequires<'a> {
+    pub callee: ItemKey,
+    pub call_expr: ExprId,
+    pub pred_expr: ExprId,
+    pub pred_name: &'a str,
+    pub referenced_param_indices: &'a [usize],
+    pub param_names: &'a [&'a str],
+    /// Actual arguments in formal parameter order, including any receiver.
+    pub args: &'a [ExprId],
+    pub constraints: &'a [(ExprId, OctConstraint)],
+}
+
+/// Check a single call-site obligation. Only an Octagon proof returns `Ok(None)`.
+pub fn verify_call_requires_with_consteval<'b>(
+    body: &'b BodyView<'b>,
+    call: &CallRequires<'_>,
+    const_lookup: &impl Fn(ExprId) -> Option<RequiresConstVal<'b>>,
+    evaluator: &mut impl RequiresConstEvaluator,
+    var_count: u16,
+    caller_facts: &[OctConstraint],
+    alloc: Alloc<'_>,
+) -> Result<Option<ConstRequiresProof>, ContractViolation> {
+    match crate::rules::const_requires::check_call_requires_const(
+        body,
+        call.callee,
+        call.call_expr,
+        call.pred_expr,
+        call.pred_name,
+        call.referenced_param_indices,
+        call.param_names,
+        call.args,
+        const_lookup,
+        evaluator,
+    ) {
+        ConstRequiresCheckOutcome::Discharged(proof) => Ok(Some(proof)),
+        ConstRequiresCheckOutcome::Violated(witness) => Err(ContractViolation::ConstRequiresViolated(witness)),
+        ConstRequiresCheckOutcome::RuntimeFallback => {
+            if call.constraints.is_empty() {
+                return Err(ContractViolation::UnsupportedClause { expr: call.pred_expr });
+            }
+            verify_call_precondition(var_count, caller_facts, call.constraints, alloc)?;
+            Ok(None)
+        }
+    }
+}
+
 /// Checks at a call site whether the caller's known `caller_facts` satisfy a callee's
 /// `callee_requires` preconditions via `blaze-formal`'s [`Octagon`] DBM.
 pub fn verify_call_precondition<'a>(
@@ -816,12 +867,61 @@ pub fn prove_wire_offset<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BinOp, BoundsProofError, CallRequires, ContractViolation, Expr, ExprId, ItemKey,
+        MAX_BODY_STMTS, MAX_CONTRACT_DEPTH, OctAssign, OctConstraint, ProofDigest,
+        VarId, WireOffsetCheck, prove_wire_offset, verify_body_contracts, verify_call_precondition,
+        verify_call_requires_with_consteval, verify_contract_clauses,
+    };
     use crate::fixture::Bb;
-    use crate::ids::ItemKey;
 
     #[test]
-    fn contract_scopes_release_octagons_and_probes_before_returning() {
+    fn call_requires_checks_constants_before_octagon_and_preserves_unknown_goals() {
+        use crate::const_requires::{BuiltinRequiresEvaluator, BuiltinRequiresOp, BuiltinRequiresRegistry};
+
+        let h = blaze_own::testing::heap();
+        let mut b = Bb::new();
+        let p = b.param("x");
+        let x = b.local(p);
+        let zero = b.int_valued(None, 0);
+        let one = b.int_valued(None, 1);
+        let f = b.path(&["f"]);
+        let good = b.call(f, &[one, one]);
+        let bad = b.call(f, &[zero, one]);
+        let dynamic = b.call(f, &[x, one]);
+        let body = b.view(ItemKey(1), dynamic);
+        let callee = ItemKey(2);
+        let pred = ExprId(7);
+        let entries = [(callee, pred, BuiltinRequiresOp::Ge)];
+        let registry = BuiltinRequiresRegistry::new(&entries);
+        let constraint = OctConstraint::Lower { var: VarId(0), bound: 1 };
+        let goals = [(pred, constraint)];
+        let check = |call_expr, arg, facts: &[OctConstraint], constraints: &[(ExprId, OctConstraint)]| {
+            verify_call_requires_with_consteval(
+                &body,
+                &CallRequires {
+                    callee, call_expr, pred_expr: pred, pred_name: "x >= min",
+                    referenced_param_indices: &[0, 1], param_names: &["x", "min"],
+                    args: &[arg, one], constraints,
+                },
+                &|_| None,
+                &mut BuiltinRequiresEvaluator::new(registry),
+                1, facts, h.alloc(),
+            )
+        };
+        assert!(matches!(check(good, one, &[], &[]), Ok(Some(proof))
+            if proof.call_expr == good && proof.pred_expr == pred && proof.callee == callee));
+        assert!(matches!(check(bad, zero, &[constraint], &goals),
+            Err(ContractViolation::ConstRequiresViolated(witness)) if witness.predicate_str() == "x >= min"));
+        assert_eq!(check(dynamic, x, &[constraint], &goals), Ok(None));
+        assert_eq!(check(dynamic, x, &[], &goals), Err(ContractViolation::PreconditionViolated {
+            expr: pred, constraint, provably_false: false,
+        }));
+        assert_eq!(check(dynamic, x, &[], &[]), Err(ContractViolation::UnsupportedClause { expr: pred }));
+    }
+
+    #[test]
+    fn contract_scopes_release_octagons_and_probes_before_returning() -> Result<(), ContractViolation> {
         use blaze_own::Erased;
         use blaze_own::testing::{Counting, TestHeap};
 
@@ -847,9 +947,10 @@ mod tests {
         ));
         heap.inner().assert_empty();
 
-        let proof = prove_wire_offset(2, &facts, off, 4, len, alloc).expect("four bytes available");
+        let proof = prove_wire_offset(2, &facts, off, 4, len, alloc)?;
         heap.inner().assert_empty();
         assert_eq!(proof.width(), 4);
+        Ok(())
     }
 
     #[test]
@@ -923,7 +1024,7 @@ mod tests {
             body.ensures = &ensures;
             verify_body_contracts(&body, |_| None, &[], h.alloc())
         };
-        assert_eq!(verify(valid, eq).expect("r = y = x").ensures_count(), 1);
+        assert_eq!(verify(valid, eq).map(|proof| proof.ensures_count()), Ok(1));
         assert_eq!(verify(result, eq), Err(ContractViolation::UnsupportedTail { expr: result }));
         assert_eq!(verify(valid, leaked), Err(ContractViolation::UnsupportedClause { expr: leaked }));
     }
@@ -992,7 +1093,7 @@ mod tests {
             body.ensures = &clauses;
             verify_body_contracts(&body, |id| Some(i64::from(id == one)), &[], h.alloc())
         };
-        assert_eq!(verify(valid).expect("identity preserves x").ensures_count(), 1);
+        assert_eq!(verify(valid).map(|proof| proof.ensures_count()), Ok(1));
         assert_eq!(verify(block), Err(ContractViolation::UnsupportedBodyStmt { stmt }));
         assert_eq!(verify(nested), Err(ContractViolation::UnsupportedBodyStmt { stmt: init }));
         for expr in [assign, update, call, branch] {
@@ -1049,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn octagon_proves_valid_requires_ensures_and_wire_offset() {
+    fn octagon_proves_valid_requires_ensures_and_wire_offset() -> Result<(), ContractViolation> {
         let h = blaze_own::testing::heap();
         let off = VarId(0);
         let len = VarId(1);
@@ -1064,12 +1165,12 @@ mod tests {
         let wire_checks = [WireOffsetCheck { expr: ExprId(3), offset_var: off, width: 8, cap_var: len }];
         let ensures = [(ExprId(4), OctConstraint::Diff { lhs: ret, rhs: len, bound: -4 })];
 
-        let proof = verify_contract_clauses(3, &reqs, &assigns, &wire_checks, &ensures, h.alloc())
-            .expect("valid relational contract and 8-byte wire offset must verify");
+        let proof = verify_contract_clauses(3, &reqs, &assigns, &wire_checks, &ensures, h.alloc())?;
         assert_eq!(proof.requires_count(), 2);
         assert_eq!(proof.ensures_count(), 1);
         assert_eq!(proof.elided_bounds_checks(), 1);
         assert_ne!(proof.octagon_digest(), ProofDigest::ZERO);
+        Ok(())
     }
 
     #[test]

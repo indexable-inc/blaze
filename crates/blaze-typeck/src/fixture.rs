@@ -6,11 +6,12 @@
 //! contract (`World::impls_of`): the impls whose self type has the shape, then the blanket ones,
 //! in key order, which is declaration order here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::format;
 use std::string::String;
 use std::vec::Vec;
 
+use blaze_air::const_eval_seam::ConstUsingCaps;
 use blaze_own::Alloc;
 use blaze_ty::effect_ty::EffectRow;
 use blaze_ty::{ImplId, SelfShapeKey, TraitId, TraitImplIndex, TraitImplIndexBuilder};
@@ -125,9 +126,8 @@ pub struct Fx {
     adts: Vec<AdtRow>,
     traits: Vec<TraitRow>,
     impls: Vec<ImplRow>,
-    /// The fn rows that are associated consts ([`Fx::impl_const`]): no inputs, the output their
-    /// type.
-    consts: Vec<ItemKey>,
+    /// Free and associated constants recorded as signatures with their type as output.
+    consts: HashSet<ItemKey>,
     paths: Vec<(Vec<Name>, Def)>,
     lang: Vec<(LangItem, ItemKey)>,
     lang_paths: Vec<(LangItem, Def)>,
@@ -161,7 +161,10 @@ pub struct Fx {
     /// Declared `using` capability parameters per fn ([`Fx::set_using_params`]).
     fn_using: HashMap<ItemKey, Vec<crate::world::UsingParam>>,
     param_names: HashMap<ItemKey, Vec<Option<Name>>>,
+    tracks_effect_rows: bool,
     effect_rows: HashMap<ItemKey, EffectRow>,
+    tracks_using_caps: bool,
+    using_caps: HashMap<ItemKey, ConstUsingCaps>,
     /// Declared return region `-> T in r` per fn ([`Fx::set_return_region`]).
     fn_return_region: Vec<(ItemKey, Name)>,
     /// The members (a struct's field, an inherent impl's fn) the checked body may not name
@@ -334,7 +337,7 @@ impl Fx {
             adts: Vec::new(),
             traits: Vec::new(),
             impls: Vec::new(),
-            consts: Vec::new(),
+            consts: HashSet::new(),
             paths: Vec::new(),
             lang: Vec::new(),
             lang_paths: Vec::new(),
@@ -353,7 +356,10 @@ impl Fx {
             param_views: Vec::new(),
             fn_using: HashMap::new(),
             param_names: HashMap::new(),
+            tracks_effect_rows: true,
             effect_rows: HashMap::new(),
+            tracks_using_caps: true,
+            using_caps: HashMap::new(),
             fn_return_region: Vec::new(),
             hidden_members: Vec::new(),
             const_strict: false,
@@ -454,6 +460,12 @@ impl Fx {
     pub fn set_const_body(&mut self, item: ItemKey) {
         let cur = self.attrs.iter().find(|(k, _)| *k == item).map_or(TypeAttrs(0), |&(_, a)| a);
         self.set_attrs(item, TypeAttrs(cur.0 | TypeAttrs::CONST_BODY));
+    }
+
+    /// Marks a const/static initializer, distinct from a const function body.
+    pub fn set_const_initializer(&mut self, item: ItemKey) {
+        let cur = self.attrs.iter().find(|(k, _)| *k == item).map_or(TypeAttrs(0), |&(_, a)| a);
+        self.set_attrs(item, TypeAttrs(cur.0 | TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER));
     }
 
     /// Marks `item` with `#[rustc_do_not_const_check]`.
@@ -1129,6 +1141,18 @@ impl Fx {
         self.effect_rows.insert(item, row);
     }
 
+    pub fn set_tracks_effect_rows(&mut self, tracks: bool) {
+        self.tracks_effect_rows = tracks;
+    }
+
+    pub fn set_tracks_using_caps(&mut self, tracks: bool) {
+        self.tracks_using_caps = tracks;
+    }
+
+    pub fn set_using_caps(&mut self, item: ItemKey, caps: ConstUsingCaps) {
+        self.using_caps.insert(item, caps);
+    }
+
     /// An explicitly empty slice declares `using {}`. Omitting this setter leaves it implicit.
     pub fn set_using_params(&mut self, item: ItemKey, params: &[crate::world::UsingParam]) {
         self.fn_using.insert(item, params.to_vec());
@@ -1225,14 +1249,14 @@ impl Fx {
     /// `assoc_item(tr, name)` answers it as `AssocKind::Const`, its type the row's output.
     pub fn trait_const(&mut self, tr: ItemKey, name: &str, ty: PTy) -> ItemKey {
         let key = self.trait_fn_own(tr, name, false, 0, &[], ty, Vec::new());
-        self.consts.push(key);
+        self.consts.insert(key);
         key
     }
 
     /// `const name: ty;` in the impl `imp` (core's `impl u32 { pub const MAX: Self = ..; }`).
     pub fn impl_const(&mut self, imp: ItemKey, name: &str, ty: PTy) -> ItemKey {
         let key = self.impl_fn_own(imp, name, false, 0, &[], ty, Vec::new());
-        self.consts.push(key);
+        self.consts.insert(key);
         key
     }
 
@@ -1243,7 +1267,7 @@ impl Fx {
         if let Some(row) = self.paths.iter_mut().rev().find(|(_, d)| *d == Def::Fn(key)) {
             row.1 = Def::Const(key);
         }
-        self.consts.push(key);
+        self.consts.insert(key);
         key
     }
 
@@ -1395,11 +1419,19 @@ impl World for Fx {
     }
 
     fn tracks_effect_rows(&self, _: Seal) -> bool {
-        true
+        self.tracks_effect_rows
     }
 
     fn fn_effect_row(&self, _: Seal, item: ItemKey) -> Fetch<Option<EffectRow>> {
         Ok(self.effect_rows.get(&item).copied())
+    }
+
+    fn tracks_using_caps(&self, _: Seal) -> bool {
+        self.tracks_using_caps
+    }
+
+    fn fn_using_caps(&self, _: Seal, item: ItemKey) -> Fetch<Option<ConstUsingCaps>> {
+        Ok(self.using_caps.get(&item).copied())
     }
 
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
@@ -1497,6 +1529,10 @@ impl World for Fx {
 
     fn lang_path(&self, _: Seal, item: LangItem) -> Fetch<Option<Def>> {
         Ok(self.lang_paths.iter().find(|(l, _)| *l == item).map(|&(_, d)| d))
+    }
+
+    fn const_(&self, _: Seal, item: ItemKey) -> Fetch<Option<()>> {
+        Ok(self.consts.contains(&item).then_some(()))
     }
 
     fn const_value(&self, _: Seal, _: ItemKey) -> Fetch<Option<u64>> {

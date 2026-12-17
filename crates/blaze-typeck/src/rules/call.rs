@@ -621,7 +621,7 @@ mod tests {
         use crate::{CheckError, Malformed, Mutbl};
 
         let alloc = blaze_own::testing::heap().alloc();
-        for allowed in [EffectSet::PURE, EffectSet::FS] {
+        for allowed in [EffectSet::PURE, EffectSet::STATE] {
             let mut world = Fx::new();
             let boolean = world.ty(PNode::Bool);
             let eq = world.tr("PartialEq", 2, Default::default(), &[]);
@@ -629,7 +629,7 @@ mod tests {
             let (a, b) = (world.param(0), world.param(1));
             let inputs = [world.r(Mutbl::Not, a), world.r(Mutbl::Not, b)];
             let method = world.trait_fn(eq, "eq", true, &inputs, boolean);
-            world.set_effect_row(method, EffectRow::concrete(EffectSet::FS));
+            world.set_effect_row(method, EffectRow::concrete(EffectSet::STATE));
             let bound = world.bound(eq, &[a, a]);
             let owner = world.func("compare", 1, &[a, a], boolean, [bound].into());
             world.set_effect_row(owner, EffectRow::concrete(allowed));

@@ -214,6 +214,7 @@ pub(super) enum Op {
     Intrinsic { dst: Reg, k: u32 },
     /// A panic with the call's arguments as its message (`Code::calls[k]`'s registers).
     Panic { k: u32 },
+    ConstTryFail { place: Reg, ty: PTy, expr: ExprId },
     Ret { src: Reg },
     /// The temporaries live at a statement's start, in `dst`; `Kill` ends those made since.
     Mark { dst: Reg },
@@ -573,6 +574,7 @@ enum C {
     LoopEnd(ExprId),
     Break(ExprId),
     Return(ExprId),
+    ConstTryFail { e: ExprId, residual: ExprId },
     Match(ExprId),
     Arm { e: ExprId, arm: u32, place: Reg, ty: PTy, dst: Reg, ends: u32 },
     Guard { e: ExprId, arm: u32, place: Reg, ty: PTy, dst: Reg, ends: u32, fail: u32 },
@@ -621,6 +623,7 @@ impl C {
             | C::LoopEnd(e)
             | C::Break(e)
             | C::Return(e)
+            | C::ConstTryFail { e, .. }
             | C::Match(e)
             | C::Arm { e, .. }
             | C::Guard { e, .. }
@@ -2667,6 +2670,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             C::Call(e) => self.call_c(cc, code, e)?,
             C::CondLink { .. } | C::CondLet { .. } | C::CondBool { .. } | C::IfLetEnd { .. } => self.let_c(cc, code, task)?,
+            C::ConstTryFail { e, residual } => {
+                let r = self.pop_r(cc)?;
+                let ty = self.final_ty_c(cc, residual)?;
+                let place = self.as_place(cc, code, r, ty)?;
+                self.emit(code, cc, Op::ConstTryFail { place, ty, expr: e });
+                // Like Return, leave a dead result for the enclosing arm.
+                let d = self.reg(cc, Kind::V);
+                with alloc = self.alloc { cc.rs.try_push(d)?; }
+            }
             C::Match(e) => {
                 let Expr::Match { scrutinee, .. } = self.expr_c(cc, e)? else { return Err(malformed("a match task")) };
                 let s = self.pop_r(cc)?;
@@ -2699,7 +2711,26 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             None => {
                                 with alloc = self.alloc {
                                     cc.tasks.try_push(C::ArmBody { e, arm, place, ty, dst, ends, fail })?;
-                                    cc.tasks.try_push(C::Eval(a.body, Mode::Value))?;
+                                    // Ordinary propagation still has a FromResidual callee.
+                                    let discharged = blaze_typeck::const_try::detect_desugared_try_match(&body, e)
+                                        .filter(|site| site.break_arm == arm
+                                            && rows(typed.callees.0, site.residual_call).next().is_none());
+                                    if let Some(site) = discharged {
+                                        for id in [site.break_body, site.residual_call] {
+                                            let node = typed.expr_ty.get(id.ix()).and_then(|&ty| typed.types.get(ty));
+                                            if !matches!(node, Some(PNode::Never)) {
+                                                return Err(malformed("missing FromResidual callee without both never types"));
+                                            }
+                                        }
+                                        let residual = site.residual_operand(&body)
+                                            .ok_or(malformed("a const try without a residual operand"))?;
+                                        cc.tasks.try_push(C::ConstTryFail { e, residual })?;
+                                        // Spill register locals only on failure, without restarting compilation.
+                                        let mode = if self.reg_local(cc, residual).is_some() { Mode::Value } else { Mode::Place };
+                                        cc.tasks.try_push(C::Eval(residual, mode))?;
+                                    } else {
+                                        cc.tasks.try_push(C::Eval(a.body, Mode::Value))?;
+                                    }
                                 }
                             }
                         }
@@ -3252,7 +3283,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Panic,
             Intrinsic(Intrinsic),
         }
-        let call_kind = match self.world.fn_kind(item) {
+        let call_kind = match crate::call_kind(self.world, code.item, item) {
             FnKind::Const => {
                 if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
                     return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
@@ -3579,7 +3610,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         };
         let (item, args) = self.resolve(item, args)?;
         let ret = self.ety_c(cc, e)?;
-        let dst = match self.world.fn_kind(item) {
+        let dst = match crate::call_kind(self.world, code.item, item) {
             FnKind::Const => {
                 if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
                     return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
@@ -4136,7 +4167,7 @@ fn set_target(op: &mut Op, to: u32) {
         | Op::UnsizeDynUpcast { .. } | Op::FnPtr { .. } | Op::Unary { .. } | Op::Binary { .. }
         | Op::Cast { .. } | Op::Discr { .. } | Op::Field { .. } | Op::FieldWide { .. } | Op::Index { .. }
         | Op::Build { .. } | Op::Update { .. } | Op::Repeat { .. } | Op::Store { .. } | Op::StoreOp { .. }
-        | Op::Call { .. } | Op::Intrinsic { .. } | Op::Panic { .. } | Op::Ret { .. } | Op::Mark { .. }
+        | Op::Call { .. } | Op::Intrinsic { .. } | Op::Panic { .. } | Op::ConstTryFail { .. } | Op::Ret { .. } | Op::Mark { .. }
         | Op::Kill { .. } | Op::Nop | Op::FromEnd { .. } | Op::Subslice { .. } | Op::Copy { .. }
         | Op::Late { .. } => {}
     }
@@ -4164,6 +4195,7 @@ fn shape<'a>(task: C, typed: &Typed<'_>) -> R<'a, (u32, bool)> {
         | C::BlockEnd(_)
         | C::Break(_)
         | C::Return(_)
+        | C::ConstTryFail { .. }
         | C::Match(_)
         | C::Guard { .. }
         | C::ArmBody { .. } => (1, true),

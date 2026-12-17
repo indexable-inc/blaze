@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use blaze_air::const_eval_seam::ConstTryFailure;
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{ItemKey, Range};
 
@@ -32,6 +33,8 @@ pub enum Op {
 /// One part of a panic's message, in order: a string argument, or an integer one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanicPart<'a> {
+    /// A discharged `?` stopped evaluation before any runtime conversion.
+    ConstTry(ConstTryFailure),
     Str(Vec<u8, Alloc<'a>>),
     Int(i128),
     Uint(u128),
@@ -149,8 +152,19 @@ pub struct ConstError<'a> {
     pub refusal: Refusal<'a>,
 }
 
+impl ConstError<'_> {
+    pub fn as_const_try_failure(&self) -> Option<ConstTryFailure> {
+        let Refusal::Panic { parts } = &self.refusal else { return None };
+        let PanicPart::ConstTry(failure) = parts.first()? else { return None };
+        Some(*failure)
+    }
+}
+
 impl fmt::Display for ConstError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(failure) = self.as_const_try_failure() {
+            return write!(f, "{failure}");
+        }
         write!(f, "constant {:#x}", self.constant.0)?;
         if let Some(at) = self.at {
             write!(f, " (body {:#x}, bytes {}..{})", at.body.0, at.range.start, at.range.end)?;
@@ -199,6 +213,7 @@ impl fmt::Display for ConstError<'_> {
                 write!(f, "the constant panicked: ")?;
                 for p in parts.iter() {
                     match p {
+                        PanicPart::ConstTry(failure) => write!(f, "{failure}")?,
                         PanicPart::Str(s) => write!(f, "{}", core::str::from_utf8(s).unwrap_or("<not UTF-8>"))?,
                         PanicPart::Int(v) => write!(f, "{v}")?,
                         PanicPart::Uint(v) => write!(f, "{v}")?,

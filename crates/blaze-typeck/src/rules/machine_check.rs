@@ -193,29 +193,50 @@ impl VerifiedMachine {
     }
 }
 
-fn intern_event_label(
-    interned: &mut FixedVec<Name, MAX_MACHINE_EVENTS>,
-    event: Name,
-) -> Result<&'static str, MachineCheckError> {
-    for (idx, &existing) in interned.as_slice().iter().enumerate() {
-        if existing == event {
-            return EVENT_LABELS
-                .get(idx)
-                .copied()
-                .ok_or(MachineCheckError::TooManyEvents { count: idx + 1, max: MAX_MACHINE_EVENTS });
+// Names are already hashed. Keep the probe table at most half full, and
+// assign labels in encounter order independently of collisions.
+const EVENT_SLOTS: usize = 2 * MAX_MACHINE_EVENTS;
+
+#[derive(Clone, Copy)]
+struct EventLabel {
+    name: Name,
+    label: &'static str,
+    bit: u64,
+}
+
+struct EventIndex {
+    slots: [Option<EventLabel>; EVENT_SLOTS],
+    count: usize,
+}
+
+impl EventIndex {
+    fn slot(&mut self, event: Name) -> Option<&mut Option<EventLabel>> {
+        let [low, ..] = event.0.to_le_bytes();
+        let (before, after) = self.slots.split_at_mut(usize::from(low) % EVENT_SLOTS);
+        for slot in after.iter_mut().chain(before) {
+            if slot.is_none_or(|entry| entry.name == event) {
+                return Some(slot);
+            }
         }
+        None
     }
-    let next_idx = interned.len();
-    if interned.push(event).is_err() {
-        return Err(MachineCheckError::TooManyEvents {
-            count: next_idx + 1,
+
+    fn intern(&mut self, name: Name) -> Result<EventLabel, MachineCheckError> {
+        let index = self.count;
+        let overflow = || MachineCheckError::TooManyEvents {
+            count: index + 1,
             max: MAX_MACHINE_EVENTS,
-        });
+        };
+        let slot = self.slot(name).ok_or_else(overflow)?;
+        if let Some(existing) = *slot {
+            return Ok(existing);
+        }
+        let label = EVENT_LABELS.get(index).copied().ok_or_else(overflow)?;
+        let entry = EventLabel { name, label, bit: 1u64 << index };
+        *slot = Some(entry);
+        self.count += 1;
+        Ok(entry)
     }
-    EVENT_LABELS.get(next_idx).copied().ok_or(MachineCheckError::TooManyEvents {
-        count: next_idx + 1,
-        max: MAX_MACHINE_EVENTS,
-    })
 }
 
 /// Verifies a lowered `machine` specification through `blaze-machine`'s full pipeline:
@@ -295,13 +316,15 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     };
 
     const { assert!(MAX_MACHINE_EVENTS <= 64); }
-    let mut events: FixedVec<Name, MAX_MACHINE_EVENTS> = FixedVec::new();
+    let mut events = EventIndex { slots: [None; EVENT_SLOTS], count: 0 };
+    let mut outgoing = [0u64; MAX_GRAPH_STATES];
     let mut edges: FixedVec<GraphEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
 
-    for (node, st) in nodes.as_slice().iter().zip(spec.states) {
+    for ((node, st), mask) in nodes.as_slice().iter().zip(spec.states).zip(&mut outgoing) {
         let from_id = node.id;
         for tr in st.transitions {
-            let label = intern_event_label(&mut events, tr.event)?;
+            let EventLabel { label, bit, .. } = events.intern(tr.event)?;
+            *mask |= bit;
             let kind = match tr.target {
                 TransitionTarget::State(target_name) => {
                     let Some(to_id) = find_state(target_name) else {
@@ -364,13 +387,11 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
                 let Some(from_id) = find_state(from) else {
                     return Err(MachineCheckError::UnknownFairnessState(from));
                 };
-                let label = events.as_slice().iter().position(|&e| e == event)
-                    .and_then(|pos| EVENT_LABELS.get(pos).copied())
+                let entry = events.slot(event).and_then(|slot| *slot)
+                    .filter(|entry| outgoing.get(usize::from(from_id.0))
+                        .is_some_and(|mask| mask & entry.bit != 0))
                     .ok_or(MachineCheckError::UnknownFairnessEvent(event))?;
-                if !edges.as_slice().iter().any(|edge| edge.from == from_id && edge.label == label) {
-                    return Err(MachineCheckError::UnknownFairnessEvent(event));
-                }
-                FairnessRule::StrongEdge { from: from_id, label }
+                FairnessRule::StrongEdge { from: from_id, label: entry.label }
             }
             MachineFairnessSpec::WeakState { state } => {
                 let Some(sid) = find_state(state) else {
@@ -531,10 +552,24 @@ pub const fn handle_op_from_attr(kind: u8, slot: u8) -> Option<HandleOp> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        EVENT_SLOTS, EventIndex, GraphError, HandleOp, HandleSlot, MachineCheckError,
+        MachineFairnessSpec, MachineSpec, MachineStateSpec, MachineTransitionSpec, Name,
+        TransitionTarget, check_machine_spec,
+    };
 
     #[test]
-    fn valid_machine_with_terminal_state_verifies_minimizes_and_proves_liveness() {
+    fn colliding_events_keep_first_seen_labels_across_wraparound() -> Result<(), MachineCheckError> {
+        let mut events = EventIndex { slots: [None; EVENT_SLOTS], count: 0 };
+        assert_eq!(events.intern(Name(127))?.label, "e0");
+        assert_eq!(events.intern(Name(255))?.label, "e1");
+        assert_eq!(events.intern(Name(127))?.bit, 1);
+        assert_eq!(events.intern(Name(255))?.bit, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn valid_machine_with_terminal_state_verifies_minimizes_and_proves_liveness() -> Result<(), MachineCheckError> {
         let idle = Name::of("Idle");
         let open = Name::of("Open");
         let closed_ok = Name::of("ClosedOk");
@@ -613,12 +648,18 @@ mod tests {
             fairness: &[],
         };
 
-        let verified = check_machine_spec(&spec).expect("valid machine must verify");
+        let verified = check_machine_spec(&spec)?;
         assert_eq!(verified.state_count(), 4);
         assert_eq!(verified.terminal_count(), 2);
         // Equivalent absorbing terminal states collapse in Myhill-Nerode minimization (4 -> 3).
         assert_eq!(verified.minimality().minimized_states(), 3);
         assert_eq!(verified.liveness().states_explored(), 4);
+        let event = Name::of("Connect");
+        let fairness = [MachineFairnessSpec::StrongEdge { from: open, event }];
+        let invalid = MachineSpec { fairness: &fairness, ..spec };
+        assert!(matches!(check_machine_spec(&invalid),
+            Err(MachineCheckError::UnknownFairnessEvent(name)) if name == event));
+        Ok(())
     }
 
     #[test]
