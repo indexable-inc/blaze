@@ -238,10 +238,9 @@ pub(super) fn literal_runs(pattern: &str, text: &str) -> bool {
         return pattern == text;
     };
     let Some(text) = text.strip_prefix(head) else { return false };
-    let mut runs = tail.rsplit('*');
-    let Some(suffix) = runs.next() else { return false };
+    let (interior, suffix) = tail.rsplit_once('*').unwrap_or(("", tail));
     let Some(mut remaining) = text.strip_suffix(suffix) else { return false };
-    for run in runs.rev() {
+    for run in interior.split('*') {
         if !run.is_empty() {
             let Some((_, rest)) = remaining.split_once(run) else { return false };
             remaining = rest;
