@@ -212,6 +212,8 @@ pub enum LayoutError {
     FieldIndexOutOfBounds { field_idx: u16, field_count: usize },
     /// Byte offset, struct size or rounded traffic byte count overflowed `u32`.
     LayoutOverflow,
+    /// An input or computed value does not fit its destination integer type.
+    IntegerConversion(core::num::TryFromIntError),
 }
 
 /// One field placed inside a synthesized `HotPart` or `ColdPart` struct.
@@ -430,7 +432,7 @@ pub fn synthesize_layout(
     let mut cursor = 0u32;
     let mut orig_align = 1u32;
     for (fi, field) in decl.fields.iter().enumerate() {
-        let field_idx_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
+        let field_idx_u16 = u16::try_from(fi).map_err(LayoutError::IntegerConversion)?;
         if !field.align.is_power_of_two() || field.byte_size.checked_rem(field.align) != Some(0) {
             return Err(LayoutError::InvalidAlignment {
                 field_idx: field_idx_u16,
@@ -456,7 +458,7 @@ pub fn synthesize_layout(
             if u64::from(bits) > u64::from(field.byte_size) * 8 {
                 return Err(LayoutError::RangeExceedsFieldWidth {
                     field_idx: field_idx_u16,
-                    required_bits: u8::try_from(bits).map_err(|_| LayoutError::LayoutOverflow)?,
+                    required_bits: u8::try_from(bits).map_err(LayoutError::IntegerConversion)?,
                     field_bits: field.byte_size.checked_mul(8).ok_or(LayoutError::LayoutOverflow)?,
                 });
             }
@@ -523,8 +525,8 @@ pub fn synthesize_layout(
         for (b, &weight) in row.iter().take(field_count).enumerate() {
             if a < b && weight > strongest_affinity.map_or(0, |prev| prev.weight) {
                 strongest_affinity = Some(AffinityPair {
-                    field_a: u16::try_from(a).map_err(|_| LayoutError::LayoutOverflow)?,
-                    field_b: u16::try_from(b).map_err(|_| LayoutError::LayoutOverflow)?,
+                    field_a: u16::try_from(a).map_err(LayoutError::IntegerConversion)?,
+                    field_b: u16::try_from(b).map_err(LayoutError::IntegerConversion)?,
                     weight,
                 });
             }
@@ -576,7 +578,7 @@ pub fn synthesize_layout(
     // candidate. Missing proofs and zero-width constants both rule out BitPacked.
     let all_narrow = bit_pack.field_count == field_count
         && bit_pack.fields_slice().iter().all(|f| layout_policy::narrow(u16::from(f.bit_width)));
-    let rows = usize::try_from(decl.array_len_hint).map_err(|_| LayoutError::LayoutOverflow)?;
+    let rows = usize::try_from(decl.array_len_hint).map_err(LayoutError::IntegerConversion)?;
     let table_layout = site.choice(field_count, rows, all_narrow);
 
     // 6. Build SoaPlan by inspecting the hottest loop's touched struct fraction.
@@ -756,7 +758,7 @@ fn pack_field_subset(
     for (i, &fi) in indices.iter().enumerate() {
         let f = fields.get(fi).ok_or(LayoutError::LayoutOverflow)?;
         let aligned = place_field(&mut cursor, &mut max_align, f)?;
-        let f_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
+        let f_u16 = u16::try_from(fi).map_err(LayoutError::IntegerConversion)?;
         *packed.get_mut(i).ok_or(LayoutError::LayoutOverflow)? = PackedField {
             field_idx: f_u16, offset: aligned, size: f.byte_size, align: f.align,
         };
@@ -786,7 +788,7 @@ fn synthesize_bit_pack(fields: &[FieldDecl<'_>]) -> Result<BitPackPlan, LayoutEr
 
     for (fi, field) in fields.iter().enumerate() {
         if let Some(range) = field.valid_range {
-            let field_idx = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
+            let field_idx = u16::try_from(fi).map_err(LayoutError::IntegerConversion)?;
             let bits = range.required_bits().ok_or(LayoutError::InvalidRange {
                 field_idx, min: range.min, max: range.max,
             })?;
@@ -819,9 +821,9 @@ fn synthesize_bit_pack(fields: &[FieldDecl<'_>]) -> Result<BitPackPlan, LayoutEr
             }
         };
         let word = words.get_mut(target).ok_or(LayoutError::LayoutOverflow)?;
-        word.word_idx = u16::try_from(target).map_err(|_| LayoutError::LayoutOverflow)?;
+        word.word_idx = u16::try_from(target).map_err(LayoutError::IntegerConversion)?;
         *placement = BitPackedField {
-            field_idx: u16::try_from(idx).map_err(|_| LayoutError::LayoutOverflow)?,
+            field_idx: u16::try_from(idx).map_err(LayoutError::IntegerConversion)?,
             word_idx: word.word_idx,
             bit_offset: if width == 0 { 0 } else { word.bits_used },
             bit_width: width,
@@ -884,7 +886,7 @@ fn synthesize_soa(
         10_000
     } else {
         let bps = u64::from(touched_bytes) * 10_000 / u64::from(orig_struct_bytes);
-        u32::try_from(bps).map_err(|_| LayoutError::LayoutOverflow)?
+        u32::try_from(bps).map_err(LayoutError::IntegerConversion)?
     };
 
     let promoted = hottest.is_some()
@@ -899,7 +901,7 @@ fn synthesize_soa(
     let active = columns.get_mut(..field_count).ok_or(LayoutError::LayoutOverflow)?;
     for (fi, (column, field)) in active.iter_mut().zip(decl.fields).enumerate() {
         *column = SoaColumn {
-            field_idx: u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?,
+            field_idx: u16::try_from(fi).map_err(LayoutError::IntegerConversion)?,
             elem_bytes: field.byte_size,
             align: field.align,
             weight: *field_weights.get(fi).ok_or(LayoutError::LayoutOverflow)?,
@@ -1025,8 +1027,9 @@ fn compute_cache_traffic(
     } else {
         (weighted_before_lines, weighted_after_lines, total_loop_weight)
     };
+    let divisor = core::num::NonZeroU128::new(divisor).ok_or(LayoutError::LayoutOverflow)?;
     let lines = |sum| u32::try_from(crate::ceil_ratio(sum, divisor))
-        .map_err(|_| LayoutError::LayoutOverflow);
+        .map_err(LayoutError::IntegerConversion);
     let before_lines_per_iter = lines(before)?;
     let after_lines_per_iter = lines(after)?;
 
@@ -1064,7 +1067,7 @@ fn compute_savings_bps_pct(before: u32, after: u32) -> Result<(u32, u32), Layout
     }
     let saved = before.checked_sub(after).ok_or(LayoutError::LayoutOverflow)?;
     let bps_u64 = u64::from(saved) * 10_000 / u64::from(before);
-    let bps = u32::try_from(bps_u64).map_err(|_| LayoutError::LayoutOverflow)?;
+    let bps = u32::try_from(bps_u64).map_err(LayoutError::IntegerConversion)?;
     let pct = bps / 100;
     Ok((bps, pct))
 }
@@ -1083,8 +1086,8 @@ mod tests {
     }
 
     #[test]
-    fn malformed_counts_and_alignments_do_not_panic() {
-        let mut result = plan(&[BYTE], &[]).expect("valid byte");
+    fn malformed_counts_and_alignments_do_not_panic() -> Result<(), LayoutError> {
+        let mut result = plan(&[BYTE], &[])?;
         result.hot_cold.hot_count = usize::MAX;
         result.hot_cold.cold_count = usize::MAX;
         result.soa.column_count = usize::MAX;
@@ -1098,6 +1101,7 @@ mod tests {
         assert_eq!(align_up(1, 0), Err(LayoutError::LayoutOverflow));
         assert_eq!(align_up(1, 3), Err(LayoutError::LayoutOverflow));
         assert_eq!(align_up(u32::MAX, 2), Err(LayoutError::LayoutOverflow));
+        Ok(())
     }
 
     #[test]
@@ -1117,17 +1121,18 @@ mod tests {
     }
 
     #[test]
-    fn constant_after_full_word_has_no_shift_or_storage_cost() {
+    fn constant_after_full_word_has_no_shift_or_storage_cost() -> Result<(), LayoutError> {
         let half = FieldDecl {
             byte_size: 8, align: 8, valid_range: ValidRange::new(0, i64::from(u32::MAX)), ..BYTE
         };
         let constant = FieldDecl { valid_range: ValidRange::new(-1, -1), ..BYTE };
-        let packed = plan(&[half, half, constant], &[]).expect("valid bounds").bit_pack;
+        let packed = plan(&[half, half, constant], &[])?.bit_pack;
         assert_eq!(packed.word_count, 1);
         assert_eq!(packed.words[0].bits_used, 64);
         assert_eq!(packed.fields[2].bit_width, 0);
         assert_eq!(packed.fields[2].bit_offset, 0);
         assert_eq!(packed.fields[2].bias, -1);
+        Ok(())
     }
 
     #[test]
@@ -1141,9 +1146,9 @@ mod tests {
     }
 
     #[test]
-    fn traffic_uses_reordered_stride_and_counts_accessed_cold_parts() {
+    fn traffic_uses_reordered_stride_and_counts_accessed_cold_parts() -> Result<(), LayoutError> {
         let aligned = FieldDecl { byte_size: 56, align: 8, ..BYTE };
-        let reordered = plan(&[BYTE, aligned, BYTE], &[]).expect("valid layout");
+        let reordered = plan(&[BYTE, aligned, BYTE], &[])?;
         assert_eq!(reordered.traffic.before_lines_per_iter, 2);
         assert_eq!(reordered.traffic.after_lines_per_iter, 1);
 
@@ -1151,13 +1156,14 @@ mod tests {
             FieldAccessProfile { loop_id: 1, field_idx: 0, weight: 100 },
             FieldAccessProfile { loop_id: 1, field_idx: 1, weight: 1 },
         ];
-        let mixed = plan(&[BYTE, BYTE], &samples).expect("valid layout");
+        let mixed = plan(&[BYTE, BYTE], &samples)?;
         assert_eq!(mixed.traffic.streaming_after_bytes_per_elem, 2);
         assert!(!mixed.hot_cold.split_recommended);
+        Ok(())
     }
 
     #[test]
-    fn cluster_selection_counts_every_previous_member() {
+    fn cluster_selection_counts_every_previous_member() -> Result<(), LayoutError> {
         let fields = [FieldDecl { byte_size: 20, ..BYTE }; 4];
         let mut weights = [0; MAX_FIELDS];
         weights[..4].copy_from_slice(&[100, 80, 70, 60]);
@@ -1167,24 +1173,25 @@ mod tests {
         affinity[2][1] = 5;
         affinity[3][1] = 29;
         let mut order = [0, 1, 2, 3];
-        order_by_affinity_clusters(&mut order, &fields, &weights, &affinity, 64)
-            .expect("valid cluster indices");
+        order_by_affinity_clusters(&mut order, &fields, &weights, &affinity, 64)?;
         // 25 + 5 beats 29 for the third and final slot on line one.
         assert_eq!(order, [0, 1, 2, 3]);
+        Ok(())
     }
 
     #[test]
-    fn tied_loops_choose_lowest_id_and_zero_stride_blocks_promotion() {
+    fn tied_loops_choose_lowest_id_and_zero_stride_blocks_promotion() -> Result<(), LayoutError> {
         let large = FieldDecl { byte_size: 128, ..BYTE };
         let small_loop = FieldAccessProfile { loop_id: 1, field_idx: 0, weight: 10 };
         let large_loop = FieldAccessProfile { loop_id: 2, field_idx: 1, weight: 10 };
         let fields = [BYTE, large];
-        let first = plan(&fields, &[large_loop, small_loop]).expect("valid layout");
+        let first = plan(&fields, &[large_loop, small_loop])?;
         assert_eq!(Ok(first), plan(&fields, &[small_loop, large_loop]));
         assert!(first.soa.promoted);
         assert_eq!(first.soa.hottest_loop_id, 1);
         let zero = FieldDecl { byte_size: 0, ..BYTE };
-        let mixed = plan(&[BYTE, large, zero], &[small_loop]).expect("valid ZST");
+        let mixed = plan(&[BYTE, large, zero], &[small_loop])?;
         assert!(!mixed.soa.promoted);
+        Ok(())
     }
 }

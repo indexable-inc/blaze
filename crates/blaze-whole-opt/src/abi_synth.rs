@@ -331,8 +331,11 @@ pub fn synthesize_custom_abis(
     let n = funcs.len();
     let capacity_error = AbiError::TooManyFuncs { count: n, max: MAX_FUNCS };
     let function_bit = |idx: usize| {
-        let shift = u32::try_from(idx).map_err(|_| capacity_error)?;
-        1u64.checked_shl(shift).ok_or(capacity_error)
+        if idx < 64 {
+            Ok(1u64 << idx)
+        } else {
+            Err(capacity_error)
+        }
     };
 
     let allocatable = target.allocatable_mask();
@@ -357,9 +360,7 @@ pub fn synthesize_custom_abis(
         }
     }
     let resolve = |id: u32| {
-        let slot = index.binary_search_by_key(&id, |entry| entry.0)
-            .map_err(|_| AbiError::UnknownFuncId { func_id: id })?;
-        index.get(slot).map(|entry| entry.1).ok_or(capacity_error)
+        crate::function_index(index, id).ok_or(AbiError::UnknownFuncId { func_id: id })
     };
 
     // Register-only plans cannot describe omitted stack arguments or indirect returns.
@@ -640,12 +641,12 @@ pub fn synthesize_custom_abis(
         let (weighted_base_spills, weighted_custom_spills, edge_weight_sum) = spills;
         plan.estimated_moves_saved =
             u64::try_from(base_moves.saturating_sub(custom_moves)).unwrap_or(u64::MAX);
-        if edge_weight_sum > 0 {
+        if let Some(divisor) = core::num::NonZeroU128::new(edge_weight_sum) {
             plan.baseline_spills_per_call =
-                u32::try_from(crate::ceil_ratio(weighted_base_spills, edge_weight_sum))
+                u32::try_from(crate::ceil_ratio(weighted_base_spills, divisor))
                     .unwrap_or(u32::MAX);
             plan.custom_spills_per_call =
-                u32::try_from(crate::ceil_ratio(weighted_custom_spills, edge_weight_sum))
+                u32::try_from(crate::ceil_ratio(weighted_custom_spills, divisor))
                     .unwrap_or(u32::MAX);
         }
         plan.estimated_spills_saved =
@@ -705,7 +706,7 @@ mod tests {
     };
 
     #[test]
-    fn full_cluster_propagates_the_highest_function_bit() {
+    fn full_cluster_propagates_the_highest_function_bit() -> Result<(), AbiError> {
         let mut funcs = [FUNC; MAX_FUNCS];
         for (id, f) in (0u32..).zip(&mut funcs) {
             f.func_id = id;
@@ -718,10 +719,10 @@ mod tests {
             arg_regs: RegMask::EMPTY,
             ret_regs: RegMask::EMPTY,
         };
-        let plan = synthesize_custom_abis(TargetAbi::Aapcs64, &funcs, &[edge])
-            .expect("full cluster");
-        assert!(plan.plan_for(0).expect("caller").clobber_mask.contains(28));
-        assert_eq!(plan.plan_for(63).expect("callee").baseline_spills_per_call, 1);
+        let plan = synthesize_custom_abis(TargetAbi::Aapcs64, &funcs, &[edge])?;
+        assert_eq!(plan.plan_for(0).map(|p| p.clobber_mask.contains(28)), Some(true));
+        assert_eq!(plan.plan_for(63).map(|p| p.baseline_spills_per_call), Some(1));
+        Ok(())
     }
 
     #[test]
@@ -745,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_affinities_cannot_alias_arguments_results_or_scratch() {
+    fn overlapping_affinities_cannot_alias_arguments_results_or_scratch() -> Result<(), AbiError> {
         let f = FuncAbiSpec { scratch_regs_needed: 13, ..FUNC };
         assert_eq!(
             synthesize_custom_abis(TargetAbi::Win64, &[f], &[]),
@@ -753,16 +754,17 @@ mod tests {
         );
         let affinity = RegMask::from_slice(&[3]);
         let edge = CallEdge { caller: 1, callee: 1, weight: 1, arg_regs: affinity, ret_regs: affinity };
-        let result = synthesize_custom_abis(TargetAbi::Win64, &[FUNC], &[edge]).expect("self edge");
+        let result = synthesize_custom_abis(TargetAbi::Win64, &[FUNC], &[edge])?;
         let plan = result.plans[0];
         assert_eq!(plan.param_slice(), &[3]);
         assert_ne!(plan.param_slice(), plan.ret_slice());
         assert!(plan.clobber_mask.contains(3));
         assert_eq!(plan.clobber_mask.count(), 3);
+        Ok(())
     }
 
     #[test]
-    fn shuffle_savings_charge_sites_that_lose_the_standard_register() {
+    fn shuffle_savings_charge_sites_that_lose_the_standard_register() -> Result<(), AbiError> {
         let hot = CallEdge {
             caller: 1,
             callee: 1,
@@ -771,13 +773,13 @@ mod tests {
             ret_regs: RegMask::EMPTY,
         };
         let cold = CallEdge { weight: 1, arg_regs: RegMask::from_slice(&[1]), ..hot };
-        let result = synthesize_custom_abis(TargetAbi::Win64, &[FUNC], &[hot, cold])
-            .expect("two sites calling the same function");
+        let result = synthesize_custom_abis(TargetAbi::Win64, &[FUNC], &[hot, cold])?;
         assert_eq!(result.total_moves_saved, 1);
+        Ok(())
     }
 
     #[test]
-    fn recursive_clobbers_include_cold_edges_and_stop_at_ffi() {
+    fn recursive_clobbers_include_cold_edges_and_stop_at_ffi() -> Result<(), AbiError> {
         let first = FuncAbiSpec { live_across_calls: RegMask::from_slice(&[0]), ..FUNC };
         let second = FuncAbiSpec { func_id: 2, body_clobbers: RegMask::from_slice(&[21]), ..FUNC };
         let ffi = FuncAbiSpec { func_id: 3, boundary: AbiBoundary::ExternC, ..FUNC };
@@ -789,8 +791,7 @@ mod tests {
             ret_regs: RegMask::EMPTY,
         };
         let edges = [edge, CallEdge { caller: 2, callee: 1, ..edge }, CallEdge { caller: 3, ..edge }];
-        let result = synthesize_custom_abis(TargetAbi::Aapcs64, &[first, second, ffi], &edges)
-            .expect("recursive cluster");
+        let result = synthesize_custom_abis(TargetAbi::Aapcs64, &[first, second, ffi], &edges)?;
         for plan in &result.plans[..2] {
             assert!(plan.clobber_mask.contains(21));
             assert!(plan.clobber_mask.contains(16));
@@ -798,5 +799,6 @@ mod tests {
             assert!(!plan.clobber_mask.contains(0));
         }
         assert_eq!(result.plans[2].clobber_mask, TargetAbi::Aapcs64.std_caller_saved());
+        Ok(())
     }
 }

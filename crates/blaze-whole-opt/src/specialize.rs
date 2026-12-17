@@ -267,7 +267,7 @@ impl CallSite {
         if arg_slice.len() > MAX_SPEC_PARAMS {
             return Err(SpecializeError::TooManyParams {
                 func_id: callee_func_id,
-                count: u8::try_from(arg_slice.len()).unwrap_or(u8::MAX),
+                count: arg_slice.len(),
                 max: MAX_SPEC_PARAMS,
             });
         }
@@ -275,9 +275,7 @@ impl CallSite {
         for (slot, &arg) in args.iter_mut().zip(arg_slice) {
             *slot = arg;
         }
-        let arg_count = u8::try_from(arg_slice.len()).map_err(|_| SpecializeError::TooManyParams {
-            func_id: callee_func_id, count: u8::MAX, max: MAX_SPEC_PARAMS,
-        })?;
+        let arg_count = u8::try_from(arg_slice.len()).map_err(SpecializeError::IntegerConversion)?;
         Ok(Self { site_id, caller_func_id, callee_func_id, boundary, weight, args, arg_count })
     }
 }
@@ -410,7 +408,8 @@ pub enum SpecializeError {
     TooManyCallSites { count: usize, max: usize },
     DuplicateFuncId { func_id: u32 },
     DuplicateSiteId { site_id: u32 },
-    TooManyParams { func_id: u32, count: u8, max: usize },
+    TooManyParams { func_id: u32, count: usize, max: usize },
+    IntegerConversion(core::num::TryFromIntError),
     UnknownFuncId { func_id: u32 },
     InvalidRange { min: i64, max: i64 },
     ParamIndexOutOfBounds { func_id: u32, param_idx: u8, param_count: u8 },
@@ -483,7 +482,7 @@ pub fn specialize_whole_program(
         if usize::from(f.param_count) > MAX_SPEC_PARAMS {
             return Err(SpecializeError::TooManyParams {
                 func_id: f.func_id,
-                count: f.param_count,
+                count: usize::from(f.param_count),
                 max: MAX_SPEC_PARAMS,
             });
         }
@@ -498,8 +497,7 @@ pub fn specialize_whole_program(
     // 2. Resolve edges once. Site IDs are unique so each can bind at most once.
     let resolve = |func_id| {
         let missing = SpecializeError::UnknownFuncId { func_id };
-        let pos = order.binary_search_by_key(&func_id, |&(id, _)| id).map_err(|_| missing)?;
-        let &(_, idx) = order.get(pos).ok_or(missing)?;
+        let idx = crate::function_index(order, func_id).ok_or(missing)?;
         Ok::<_, SpecializeError>((idx, funcs.get(idx).ok_or(missing)?.param_count))
     };
     for (id, site) in ids.iter_mut().zip(call_sites) {
@@ -665,7 +663,7 @@ pub fn specialize_whole_program(
                 }
 
                 clone_count = clone_count.checked_add(1).ok_or(site_limit)?;
-                let clone_id = u32::try_from(clone_count).map_err(|_| site_limit)?;
+                let clone_id = u32::try_from(clone_count).map_err(SpecializeError::IntegerConversion)?;
                 *slot = SpecializedClone {
                     clone_id,
                     orig_func_id: callee.func_id,
@@ -1293,34 +1291,45 @@ mod tests {
         }
     }
 
-    fn site(id: u32, caller: u32, callee: u32, arg: CallArgExpr) -> CallSite {
-        CallSite::new(id, caller, callee, CallBoundary::SameModule, 1, &[arg]).expect("one arg")
+    fn site(id: u32, caller: u32, callee: u32, arg: CallArgExpr) -> Result<CallSite, SpecializeError> {
+        CallSite::new(id, caller, callee, CallBoundary::SameModule, 1, &[arg])
     }
 
     #[test]
-    fn joined_site_has_one_binding_and_includes_cold_and_recursive_inputs() {
+    fn joined_site_has_one_binding_and_includes_cold_and_recursive_inputs() -> Result<(), SpecializeError> {
         let funcs = [function(1, &[]), function(2, &[BRANCH])];
-        let a = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(1)));
-        let b = site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(3)));
-        let out = site(3, 1, 2, CallArgExpr::ForwardParam(0));
-        let plan = specialize_whole_program(&funcs, &[a, b, out], &POLICY).expect("diamond");
+        let a = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(1)))?;
+        let b = site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(3)))?;
+        let out = site(3, 1, 2, CallArgExpr::ForwardParam(0))?;
+        let plan = specialize_whole_program(&funcs, &[a, b, out], &POLICY)?;
         assert_eq!(plan.binding_count, 3);
-        assert_eq!(
-            plan.clone_for_site(3).expect("joined clone").facts_slice(),
-            &[ArgFact::Range(ValidRange { min: 1, max: 3 })],
-        );
+        let expected: &[ArgFact] = &[ArgFact::Range(ValidRange { min: 1, max: 3 })];
+        assert_eq!(plan.clone_for_site(3).map(SpecializedClone::facts_slice), Some(expected));
         assert_eq!(Ok(plan), specialize_whole_program(&funcs, &[out, b, a], &POLICY));
-        let cold = CallSite { weight: 0, ..site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::Unknown)) };
-        let cycle = site(2, 1, 1, CallArgExpr::ForwardParamAdd { param_idx: 0, delta: 1 });
+        let cold = CallSite {
+            weight: 0,
+            ..site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::Unknown))?
+        };
+        let cycle = site(2, 1, 1, CallArgExpr::ForwardParamAdd { param_idx: 0, delta: 1 })?;
         for input in [cold, cycle] {
-            let result = specialize_whole_program(&funcs, &[a, input, out], &POLICY).expect("graph");
+            let result = specialize_whole_program(&funcs, &[a, input, out], &POLICY)?;
             assert!(result.clone_for_site(3).is_none());
             assert!(result.clone_for_site(2).is_none());
         }
+        Ok(())
     }
 
     #[test]
-    fn entry_identity_and_capability_must_match_exactly() {
+    fn oversized_call_reports_the_full_argument_count() {
+        let args = [CallArgExpr::Literal(ArgFact::Unknown); 256];
+        assert_eq!(
+            CallSite::new(1, ENTRY_CALLER_ID, 2, CallBoundary::SameModule, 1, &args),
+            Err(SpecializeError::TooManyParams { func_id: 2, count: 256, max: MAX_SPEC_PARAMS }),
+        );
+    }
+
+    #[test]
+    fn entry_identity_and_capability_must_match_exactly() -> Result<(), SpecializeError> {
         let entry = function(ENTRY_CALLER_ID, &[]);
         assert_eq!(
             specialize_whole_program(&[entry], &[], &POLICY),
@@ -1333,45 +1342,48 @@ mod tests {
             ..BRANCH
         }];
         let arg = ArgFact::Capability(CapabilityWitness::StaticToken(2));
-        let call = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(arg));
-        let plan = specialize_whole_program(&[function(1, &guards)], &[call], &POLICY).expect("token");
+        let call = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(arg))?;
+        let plan = specialize_whole_program(&[function(1, &guards)], &[call], &POLICY)?;
         assert_eq!(plan.clone_count, 0);
+        Ok(())
     }
 
     #[test]
-    fn invalid_join_noninteger_clamp_and_overflow_cannot_create_proofs() {
+    fn invalid_join_noninteger_clamp_and_overflow_cannot_create_proofs() -> Result<(), SpecializeError> {
         let invalid = ArgFact::Range(ValidRange { min: 1, max: -1 });
         assert_eq!(invalid.join(ArgFact::ConstInt(0)), ArgFact::Unknown);
         let clamp = ValidRange { min: 0, max: 5 };
-        let call = site(1, 1, 2, CallArgExpr::ForwardParamClamp { param_idx: 0, clamp });
+        let call = site(1, 1, 2, CallArgExpr::ForwardParamClamp { param_idx: 0, clamp })?;
         for fact in [ArgFact::Unknown, ArgFact::ConstBool(true), ArgFact::Capability(CapabilityWitness::BumpAlloc)] {
-            assert_eq!(eval_call_args(&call, &[fact; MAX_SPEC_PARAMS])[0], ArgFact::Unknown);
+            assert_eq!(eval_call_args(&call, &[fact; MAX_SPEC_PARAMS]).first(), Some(&ArgFact::Unknown));
         }
-        let add = site(2, 1, 2, CallArgExpr::ForwardParamAdd { param_idx: 0, delta: 1 });
+        let add = site(2, 1, 2, CallArgExpr::ForwardParamAdd { param_idx: 0, delta: 1 })?;
         let range = ArgFact::Range(ValidRange { min: 0, max: i64::MAX });
         for fact in [range, ArgFact::ConstInt(i64::MAX)] {
-            assert_eq!(eval_call_args(&add, &[fact; MAX_SPEC_PARAMS])[0], ArgFact::Unknown);
+            assert_eq!(eval_call_args(&add, &[fact; MAX_SPEC_PARAMS]).first(), Some(&ArgFact::Unknown));
         }
+        Ok(())
     }
 
     #[test]
-    fn saturated_limit_and_impossible_guard_savings_do_not_admit_extra_clones() {
-        let a = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(1)));
-        let b = site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(2)));
+    fn saturated_limit_and_impossible_guard_savings_do_not_admit_extra_clones() -> Result<(), SpecializeError> {
+        let a = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(1)))?;
+        let b = site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(2)))?;
         let huge = FuncSpecDecl { base_code_bytes: u32::MAX, ..function(1, &[BRANCH]) };
-        let result = specialize_whole_program(&[huge], &[b, a], &POLICY).expect("full budget");
+        let result = specialize_whole_program(&[huge], &[b, a], &POLICY)?;
         assert_eq!(result.total_added_bytes, u32::MAX);
         assert_eq!(result.budget_rejected_count, 1);
         assert!(result.clone_for_site(1).is_some());
         let guards = [GuardSpec { dead_branch_bytes: u32::MAX, ..BRANCH }; 2];
         let funcs = [function(1, &guards)];
         let tight = SpecializeConfig { max_code_growth_bps: 5_000, ..POLICY };
-        let plan = specialize_whole_program(&funcs, &[a], &tight).expect("bad estimates");
+        let plan = specialize_whole_program(&funcs, &[a], &tight)?;
         assert_eq!(plan.clone_count, 0);
+        Ok(())
     }
 
     #[test]
-    fn inconsistent_unproven_guard_invalidates_the_discount() {
+    fn inconsistent_unproven_guard_invalidates_the_discount() -> Result<(), SpecializeError> {
         let guards = [
             GuardSpec { dead_branch_bytes: 80, ..BRANCH },
             GuardSpec {
@@ -1382,12 +1394,12 @@ mod tests {
                 ..BRANCH
             },
         ];
-        let call = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(9)));
+        let call = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(9)))?;
         let tight = SpecializeConfig { max_code_growth_bps: 5_000, ..POLICY };
-        let plan = specialize_whole_program(&[function(1, &guards)], &[call], &tight)
-            .expect("one guard remains");
+        let plan = specialize_whole_program(&[function(1, &guards)], &[call], &tight)?;
         assert_eq!(plan.budget_rejected_count, 1);
         assert_eq!(plan.clone_count, 0);
+        Ok(())
     }
 
     #[test]
@@ -1405,17 +1417,18 @@ mod tests {
     }
 
     #[test]
-    fn priority_distinguishes_large_clones_with_small_benefits() {
+    fn priority_distinguishes_large_clones_with_small_benefits() -> Result<(), SpecializeError> {
         let funcs = [
             FuncSpecDecl { base_code_bytes: 300_000, ..function(1, &[BRANCH]) },
             FuncSpecDecl { base_code_bytes: 200_000, ..function(2, &[BRANCH]) },
         ];
         let arg = CallArgExpr::Literal(ArgFact::ConstInt(9));
-        let sites = [site(1, ENTRY_CALLER_ID, 1, arg), site(2, ENTRY_CALLER_ID, 2, arg)];
+        let sites = [site(1, ENTRY_CALLER_ID, 1, arg)?, site(2, ENTRY_CALLER_ID, 2, arg)?];
         let policy = SpecializeConfig { max_code_growth_bps: 6_000, ..POLICY };
-        let plan = specialize_whole_program(&funcs, &sites, &policy).expect("one clone");
+        let plan = specialize_whole_program(&funcs, &sites, &policy)?;
         assert!(plan.clone_for_site(2).is_some());
         assert!(plan.clone_for_site(1).is_none());
+        Ok(())
     }
 
     #[test]

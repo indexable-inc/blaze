@@ -53,10 +53,17 @@ pub mod specialize;
 mod tests;
 
 /// Round a ratio up without adding the denominator to a possibly maximal sum.
-/// Both consumers establish a positive divisor before calculating the ratio.
+/// A nonzero remainder implies the quotient is strictly below u128::MAX.
 #[blaze::pure]
-fn ceil_ratio(sum: u128, divisor: u128) -> u128 {
-    sum / divisor + u128::from(sum % divisor != 0)
+fn ceil_ratio(sum: u128, divisor: core::num::NonZeroU128) -> u128 {
+    sum / divisor.get() + u128::from(sum % divisor.get() != 0)
+}
+
+/// Resolve a function ID in a directory sorted by unique ID to its original input index.
+#[blaze::pure]
+fn function_index(directory: &[(u32, usize)], id: u32) -> Option<usize> {
+    let slot = directory.partition_point(|entry| entry.0 < id);
+    directory.get(slot).filter(|entry| entry.0 == id).map(|entry| entry.1)
 }
 
 /// Public plan counts can be modified after synthesis. An oversized count yields an

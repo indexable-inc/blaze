@@ -19,7 +19,7 @@ use crate::specialize::{
 };
 
 #[test]
-fn hot_cold_splitting_reduces_cache_lines_on_256b_struct_with_24b_hot_fields() {
+fn hot_cold_splitting_reduces_cache_lines_on_256b_struct_with_24b_hot_fields() -> Result<(), LayoutError> {
     // Realistic 256B struct with 24B of hot fields (offsets 0, 96, 192 -> cache lines 0, 1, 3)
     // interleaved with 232B of cold debug/error/audit/metadata fields.
     let fields = [
@@ -44,10 +44,7 @@ fn hot_cold_splitting_reduces_cache_lines_on_256b_struct_with_24b_hot_fields() {
     ];
     let config = LayoutConfig::standard_64b();
 
-    let plan = match synthesize_layout(&decl, &profiles, &config) {
-        Ok(p) => p,
-        Err(e) => panic!("layout synthesis failed: {e:?}"),
-    };
+    let plan = synthesize_layout(&decl, &profiles, &config)?;
 
     assert_eq!(plan.hot_cold.orig_struct_bytes, 256);
     assert_eq!(plan.orig_offsets[0], 0);
@@ -84,10 +81,11 @@ fn hot_cold_splitting_reduces_cache_lines_on_256b_struct_with_24b_hot_fields() {
         plan.strongest_affinity,
         Some(AffinityPair { field_a: 0, field_b: 3, weight: 1_000_000 })
     );
+    Ok(())
 }
 
 #[test]
-fn range_bit_packing_packs_four_fields_into_one_u32_and_rejects_invalid_ranges() {
+fn range_bit_packing_packs_four_fields_into_one_u32_and_rejects_invalid_ranges() -> Result<(), LayoutError> {
     // 4 bounded 4B fields (16B total) needing 4 + 6 + 10 + 6 = 26 bits -> packs into 1 u32 (4B).
     let fields = [
         FieldDecl {
@@ -123,10 +121,7 @@ fn range_bit_packing_packs_four_fields_into_one_u32_and_rejects_invalid_ranges()
     };
     let config = LayoutConfig::standard_64b();
 
-    let plan = match synthesize_layout(&decl, &[], &config) {
-        Ok(p) => p,
-        Err(e) => panic!("bit-pack synthesis failed: {e:?}"),
-    };
+    let plan = synthesize_layout(&decl, &[], &config)?;
 
     assert_eq!(plan.bit_pack.original_bounded_bytes, 16);
     assert_eq!(plan.bit_pack.packed_bytes, 4);
@@ -141,6 +136,7 @@ fn range_bit_packing_packs_four_fields_into_one_u32_and_rejects_invalid_ranges()
     let mut saw_biased_field = false;
     for pf in plan.bit_pack.fields_slice() {
         assert_eq!(pf.word_idx, 0);
+        assert!(u16::from(pf.bit_offset) + u16::from(pf.bit_width) <= 26);
         let field_mask = ((1u32 << pf.bit_width) - 1) << pf.bit_offset;
         assert_eq!(covered_mask & field_mask, 0, "overlapping bit-packed fields");
         covered_mask |= field_mask;
@@ -198,10 +194,11 @@ fn range_bit_packing_packs_four_fields_into_one_u32_and_rejects_invalid_ranges()
             field_bits: 8,
         })
     );
+    Ok(())
 }
 
 #[test]
-fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() {
+fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() -> Result<(), AbiError> {
     let funcs = [
         FuncAbiSpec {
             func_id: 1,
@@ -268,26 +265,14 @@ fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() {
         },
     ];
 
-    let res = match synthesize_custom_abis(TargetAbi::Aapcs64, &funcs, &edges) {
-        Ok(r) => r,
-        Err(e) => panic!("ABI synthesis failed: {e:?}"),
-    };
+    let res = synthesize_custom_abis(TargetAbi::Aapcs64, &funcs, &edges)?;
 
     assert_eq!(res.internal_customized_count, 3);
     assert_eq!(res.extern_c_preserved_count, 1);
 
-    let mid = match res.plan_for(2) {
-        Some(p) => p,
-        None => panic!("missing plan for hot_mid"),
-    };
-    let leaf = match res.plan_for(3) {
-        Some(p) => p,
-        None => panic!("missing plan for hot_leaf"),
-    };
-    let ffi = match res.plan_for(4) {
-        Some(p) => p,
-        None => panic!("missing plan for c_ffi_export"),
-    };
+    let mid = res.plan_for(2).ok_or(AbiError::UnknownFuncId { func_id: 2 })?;
+    let leaf = res.plan_for(3).ok_or(AbiError::UnknownFuncId { func_id: 3 })?;
+    let ffi = res.plan_for(4).ok_or(AbiError::UnknownFuncId { func_id: 4 })?;
 
     // Internal chain eliminates ALL caller-save spills (4 -> 0 and 2 -> 0) and arg/ret shuffles!
     assert!(!mid.preserved_standard_abi);
@@ -319,27 +304,15 @@ fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() {
     assert_eq!(ffi.estimated_moves_saved, 0);
 
     // Verify SysV64 and Win64 also strictly preserve their platform ExternC ABIs.
-    let sysv_res = match synthesize_custom_abis(TargetAbi::SysV64, &funcs, &edges) {
-        Ok(r) => r,
-        Err(e) => panic!("SysV64 ABI synthesis failed: {e:?}"),
-    };
-    let sysv_ffi = match sysv_res.plan_for(4) {
-        Some(p) => p,
-        None => panic!("missing SysV64 ffi plan"),
-    };
+    let sysv_res = synthesize_custom_abis(TargetAbi::SysV64, &funcs, &edges)?;
+    let sysv_ffi = sysv_res.plan_for(4).ok_or(AbiError::UnknownFuncId { func_id: 4 })?;
     assert!(sysv_ffi.preserved_standard_abi);
     assert_eq!(sysv_ffi.param_slice(), &[7, 6, 2]);
     assert_eq!(sysv_ffi.ret_slice(), &[0]);
     assert_eq!(sysv_ffi.clobber_mask, TargetAbi::SysV64.std_caller_saved());
 
-    let win_res = match synthesize_custom_abis(TargetAbi::Win64, &funcs, &edges) {
-        Ok(r) => r,
-        Err(e) => panic!("Win64 ABI synthesis failed: {e:?}"),
-    };
-    let win_ffi = match win_res.plan_for(4) {
-        Some(p) => p,
-        None => panic!("missing Win64 ffi plan"),
-    };
+    let win_res = synthesize_custom_abis(TargetAbi::Win64, &funcs, &edges)?;
+    let win_ffi = win_res.plan_for(4).ok_or(AbiError::UnknownFuncId { func_id: 4 })?;
     assert!(win_ffi.preserved_standard_abi);
     assert_eq!(win_ffi.param_slice(), &[1, 2, 8]);
     assert_eq!(win_ffi.ret_slice(), &[0]);
@@ -357,10 +330,11 @@ fn custom_internal_abi_eliminates_spills_and_strictly_preserves_extern_c() {
         synthesize_custom_abis(TargetAbi::Aapcs64, &funcs, &bad_edges),
         Err(AbiError::UnknownFuncId { func_id: 999 })
     );
+    Ok(())
 }
 
 #[test]
-fn live_body_writes_force_spills_even_with_free_argument_and_return_registers() {
+fn live_body_writes_force_spills_even_with_free_argument_and_return_registers() -> Result<(), AbiError> {
     let live = RegMask::from_slice(&[0, 1]);
     let caller = FuncAbiSpec {
         func_id: 1,
@@ -386,18 +360,16 @@ fn live_body_writes_force_spills_even_with_free_argument_and_return_registers() 
         arg_regs: RegMask::from_slice(&[9]),
         ret_regs: RegMask::from_slice(&[10]),
     };
-    let result = match synthesize_custom_abis(TargetAbi::Aapcs64, &[caller, callee], &[edge]) {
-        Ok(result) => result,
-        Err(e) => panic!("ABI synthesis failed: {e:?}"),
-    };
+    let result = synthesize_custom_abis(TargetAbi::Aapcs64, &[caller, callee], &[edge])?;
     let plan = &result.plans_slice()[1];
     assert_eq!(plan.clobber_mask.intersect(live), live);
     assert_eq!(plan.custom_spills_per_call, 2);
     assert_eq!(result.total_spills_saved, 0);
+    Ok(())
 }
 
 #[test]
-fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
+fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() -> Result<(), SpecializeError> {
     // Part A: 3-hop chain propagating ValidRange + CapabilityWitness across RPC & module seams.
     let hop1_guards = [GuardSpec {
         kind: GuardKind::CapabilityBranch { param_idx: 1, witness: CapabilityWitness::BumpAlloc },
@@ -458,7 +430,7 @@ fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
         },
     ];
 
-    let site1 = match CallSite::new(
+    let site1 = CallSite::new(
         1,
         ENTRY_CALLER_ID,
         10,
@@ -468,11 +440,8 @@ fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
             CallArgExpr::Literal(ArgFact::Range(ValidRange { min: 0, max: 100 })),
             CallArgExpr::Literal(ArgFact::Capability(CapabilityWitness::BumpAlloc)),
         ],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("site1 build failed: {e:?}"),
-    };
-    let site2 = match CallSite::new(
+    )?;
+    let site2 = CallSite::new(
         2,
         10,
         20,
@@ -482,11 +451,8 @@ fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
             CallArgExpr::ForwardParamAdd { param_idx: 0, delta: 4 },
             CallArgExpr::ForwardParam(1),
         ],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("site2 build failed: {e:?}"),
-    };
-    let site3 = match CallSite::new(
+    )?;
+    let site3 = CallSite::new(
         3,
         20,
         30,
@@ -499,18 +465,12 @@ fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
             },
             CallArgExpr::ForwardParam(1),
         ],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("site3 build failed: {e:?}"),
-    };
+    )?;
     let sites = [site1, site2, site3];
 
     let generous =
         SpecializeConfig { max_code_growth_bps: 10_000, max_clones_per_func: 4, min_call_weight: 1 };
-    let res = match specialize_whole_program(&funcs, &sites, &generous) {
-        Ok(r) => r,
-        Err(e) => panic!("3-hop specialization failed: {e:?}"),
-    };
+    let res = specialize_whole_program(&funcs, &sites, &generous)?;
 
     assert_eq!(res.clone_count, 3);
     assert_eq!(res.total_added_bytes, 160 + 208 + 228);
@@ -519,33 +479,30 @@ fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
     assert_eq!(res.total_dead_branch_bytes_saved, 144);
     assert_eq!(res.budget_rejected_count, 0);
 
-    let c1 = match res.clone_for_site(1) {
-        Some(c) => c,
-        None => panic!("missing hop1 clone"),
-    };
-    let c2 = match res.clone_for_site(2) {
-        Some(c) => c,
-        None => panic!("missing hop2 clone"),
-    };
-    let c3 = match res.clone_for_site(3) {
-        Some(c) => c,
-        None => panic!("missing hop3 clone"),
-    };
+    let c1 = res.clone_for_site(1);
+    let c2 = res.clone_for_site(2);
+    let c3 = res.clone_for_site(3);
+    let forwarded = ArgFact::Range(ValidRange { min: 4, max: 104 });
+    assert_eq!(c1.map(|c| c.hop_depth), Some(1));
+    assert_eq!(
+        c1.and_then(|c| c.facts_slice().first()).copied(),
+        Some(ArgFact::Range(ValidRange { min: 0, max: 100 }))
+    );
+    assert_eq!(c1.map(|c| c.dead_branches_deleted), Some(1));
 
-    assert_eq!(c1.hop_depth, 1);
-    assert_eq!(c1.facts_slice()[0], ArgFact::Range(ValidRange { min: 0, max: 100 }));
-    assert_eq!(c1.dead_branches_deleted, 1);
+    assert_eq!(c2.map(|c| c.hop_depth), Some(2));
+    assert_eq!(c2.and_then(|c| c.facts_slice().first()).copied(), Some(forwarded));
+    assert_eq!(c2.map(|c| c.checks_eliminated), Some(1));
 
-    assert_eq!(c2.hop_depth, 2);
-    assert_eq!(c2.facts_slice()[0], ArgFact::Range(ValidRange { min: 4, max: 104 }));
-    assert_eq!(c2.checks_eliminated, 1);
-
-    assert_eq!(c3.hop_depth, 3);
-    assert_eq!(c3.facts_slice()[0], ArgFact::Range(ValidRange { min: 4, max: 104 }));
-    assert_eq!(c3.facts_slice()[1], ArgFact::Capability(CapabilityWitness::BumpAlloc));
-    assert_eq!(c3.checks_eliminated, 1);
-    assert_eq!(c3.dead_branches_deleted, 1);
-    assert_eq!(c3.clone_code_bytes, 228);
+    assert_eq!(c3.map(|c| c.hop_depth), Some(3));
+    assert_eq!(c3.and_then(|c| c.facts_slice().first()).copied(), Some(forwarded));
+    assert_eq!(
+        c3.and_then(|c| c.facts_slice().get(1)).copied(),
+        Some(ArgFact::Capability(CapabilityWitness::BumpAlloc))
+    );
+    assert_eq!(c3.map(|c| c.checks_eliminated), Some(1));
+    assert_eq!(c3.map(|c| c.dead_branches_deleted), Some(1));
+    assert_eq!(c3.map(|c| c.clone_code_bytes), Some(228));
 
     // Part B: Strict code-size growth budget admits only highest-priority hot clone.
     let guard_40 = [GuardSpec {
@@ -582,48 +539,36 @@ fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
             guards: &guard_40,
         },
     ];
-    let s_cold = match CallSite::new(
+    let s_cold = CallSite::new(
         10,
         ENTRY_CALLER_ID,
         100,
         CallBoundary::CrossModule,
         1_000,
         &[CallArgExpr::Literal(ArgFact::ConstInt(8))],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("s_cold failed: {e:?}"),
-    };
-    let s_hot = match CallSite::new(
+    )?;
+    let s_hot = CallSite::new(
         20,
         ENTRY_CALLER_ID,
         200,
         CallBoundary::CrossModule,
         500_000,
         &[CallArgExpr::Literal(ArgFact::ConstInt(8))],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("s_hot failed: {e:?}"),
-    };
-    let s_warm = match CallSite::new(
+    )?;
+    let s_warm = CallSite::new(
         30,
         ENTRY_CALLER_ID,
         300,
         CallBoundary::CrossModule,
         50_000,
         &[CallArgExpr::Literal(ArgFact::ConstInt(8))],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("s_warm failed: {e:?}"),
-    };
+    )?;
     let budget_sites = [s_cold, s_hot, s_warm];
 
     // 30% of 600B = 180B budget -> fits exactly 1 clone of 160B (200 - 40), rejects the other 2.
     let tight =
         SpecializeConfig { max_code_growth_bps: 3_000, max_clones_per_func: 4, min_call_weight: 1 };
-    let budget_res = match specialize_whole_program(&budget_funcs, &budget_sites, &tight) {
-        Ok(r) => r,
-        Err(e) => panic!("budget specialization failed: {e:?}"),
-    };
+    let budget_res = specialize_whole_program(&budget_funcs, &budget_sites, &tight)?;
 
     assert_eq!(budget_res.total_base_bytes, 600);
     assert_eq!(budget_res.max_allowed_added_bytes, 180);
@@ -637,25 +582,39 @@ fn cross_boundary_specializer_propagates_3_hops_and_enforces_code_budget() {
     assert!(budget_res.clone_for_site(30).is_none());
 
     // Reject invalid range in call site literal cleanly.
-    let bad_site = match CallSite::new(
+    let bad_site = CallSite::new(
         99,
         ENTRY_CALLER_ID,
         100,
         CallBoundary::SameModule,
         10,
         &[CallArgExpr::Literal(ArgFact::Range(ValidRange { min: 50, max: 10 }))],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("bad_site construction failed: {e:?}"),
-    };
+    )?;
     assert_eq!(
         specialize_whole_program(&budget_funcs, &[bad_site], &tight),
         Err(SpecializeError::InvalidRange { min: 50, max: 10 })
     );
+    Ok(())
+}
+
+enum ReportTestError {
+    Layout(LayoutError),
+    Abi(AbiError),
+    Specialize(SpecializeError),
+}
+
+impl core::fmt::Debug for ReportTestError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Layout(cause) => core::fmt::Debug::fmt(cause, f),
+            Self::Abi(cause) => core::fmt::Debug::fmt(cause, f),
+            Self::Specialize(cause) => core::fmt::Debug::fmt(cause, f),
+        }
+    }
 }
 
 #[test]
-fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
+fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() -> Result<(), ReportTestError> {
     let fields = [
         FieldDecl { name: "price", byte_size: 8, align: 8, valid_range: None },
         FieldDecl { name: "cold_a", byte_size: 88, align: 8, valid_range: None },
@@ -672,10 +631,8 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
         FieldAccessProfile { loop_id: 1, field_idx: 0, weight: 50_000 },
         FieldAccessProfile { loop_id: 1, field_idx: 2, weight: 50_000 },
     ];
-    let layout_plan = match synthesize_layout(&decl, &profiles, &LayoutConfig::standard_64b()) {
-        Ok(p) => p,
-        Err(e) => panic!("layout failed: {e:?}"),
-    };
+    let layout_plan = synthesize_layout(&decl, &profiles, &LayoutConfig::standard_64b())
+        .map_err(ReportTestError::Layout)?;
 
     let abi_funcs = [
         FuncAbiSpec {
@@ -706,10 +663,8 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
         arg_regs: RegMask::from_slice(&[9]),
         ret_regs: RegMask::from_slice(&[10]),
     }];
-    let mut abi_res = match synthesize_custom_abis(TargetAbi::Aapcs64, &abi_funcs, &abi_edges) {
-        Ok(r) => r,
-        Err(e) => panic!("abi failed: {e:?}"),
-    };
+    let mut abi_res = synthesize_custom_abis(TargetAbi::Aapcs64, &abi_funcs, &abi_edges)
+        .map_err(ReportTestError::Abi)?;
 
     let guards = [GuardSpec {
         kind: GuardKind::CapabilityBranch { param_idx: 0, witness: CapabilityWitness::BumpAlloc },
@@ -724,25 +679,19 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
         param_count: 1,
         guards: &guards,
     }];
-    let site = match CallSite::new(
+    let site = CallSite::new(
         1,
         ENTRY_CALLER_ID,
         7,
         CallBoundary::CrossRpc,
         2_000,
         &[CallArgExpr::Literal(ArgFact::Capability(CapabilityWitness::BumpAlloc))],
-    ) {
-        Ok(s) => s,
-        Err(e) => panic!("site failed: {e:?}"),
-    };
-    let mut spec_res = match specialize_whole_program(
+    ).map_err(ReportTestError::Specialize)?;
+    let mut spec_res = specialize_whole_program(
         &spec_funcs,
         &[site],
         &SpecializeConfig { max_code_growth_bps: 10_000, max_clones_per_func: 4, min_call_weight: 1 },
-    ) {
-        Ok(r) => r,
-        Err(e) => panic!("spec failed: {e:?}"),
-    };
+    ).map_err(ReportTestError::Specialize)?;
 
     let layout_entries = [LayoutReportEntry { type_name: "QuoteSlot", plan: &layout_plan }];
     let report = WholeOptReport {
@@ -782,6 +731,7 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
     assert!(spec_res.clones_slice().is_empty());
     assert!(spec_res.clone_for_site(1).is_none());
     assert_eq!(spec_res.clones_for_func(7), 0);
+    Ok(())
 }
 
 const fn table_field(index: u16, bits: u16, reads: u64, writes: u64) -> crate::TableFieldProfile {
@@ -811,7 +761,7 @@ fn table_policy_checks_size_before_packing_and_packing_before_traffic() {
 }
 
 #[test]
-fn table_policy_and_planner_agree_on_peak_and_total_traffic_boundaries() {
+fn table_policy_and_planner_agree_on_peak_and_total_traffic_boundaries() -> Result<(), LayoutError> {
     use crate::{TableLayoutChoice::*, choose_layout_from_pgo};
     let field = FieldDecl { name: "byte", byte_size: 1, align: 1, valid_range: None };
     let fields = [field; 5];
@@ -839,14 +789,15 @@ fn table_policy_and_planner_agree_on_peak_and_total_traffic_boundaries() {
         }
         assert_eq!(choose_layout_from_pgo(&inputs, 32), expected);
         for config in [LayoutConfig::standard_64b(), LayoutConfig::apple_silicon_128b()] {
-            let plan = synthesize_layout(&decl, &samples, &config).expect("valid telemetry");
+            let plan = synthesize_layout(&decl, &samples, &config)?;
             assert_eq!(plan.table_layout, expected);
         }
     }
+    Ok(())
 }
 
 #[test]
-fn planner_uses_proved_widths_saturating_loop_totals_and_actual_row_count() {
+fn planner_uses_proved_widths_saturating_loop_totals_and_actual_row_count() -> Result<(), LayoutError> {
     use crate::{TableLayoutChoice::*, choose_layout_from_pgo};
     let first = table_field(0, 8, u64::MAX, 1);
     assert_eq!(first.traffic(), u64::MAX);
@@ -869,17 +820,22 @@ fn planner_uses_proved_widths_saturating_loop_totals_and_actual_row_count() {
     ] {
         let fields = [flag, FieldDecl { name: "tag", valid_range: range, ..flag }];
         let decl = TypeDecl { name: "Row", module_path: "test", fields: &fields, array_len_hint: rows };
-        let plan = synthesize_layout(&decl, &profile, &config).expect("valid fields");
+        let plan = synthesize_layout(&decl, &profile, &config)?;
         assert_eq!(plan.table_layout, expected);
         assert_eq!(plan.soa.columns_slice()[0].weight, first.traffic());
     }
+    Ok(())
 }
 
 #[test]
-fn ceiling_ratio_keeps_maximal_sums_and_rounds_only_remainders() {
-    assert_eq!(crate::ceil_ratio(0, 2), 0);
-    assert_eq!(crate::ceil_ratio(6, 2), 3);
-    assert_eq!(crate::ceil_ratio(7, 2), 4);
-    assert_eq!(crate::ceil_ratio(u128::MAX, 1), u128::MAX);
-    assert_eq!(crate::ceil_ratio(u128::MAX, 2), 1u128 << 127);
+fn ceiling_ratio_keeps_maximal_sums_and_rounds_only_remainders() -> Result<(), &'static str> {
+    use core::num::NonZeroU128;
+    let one = NonZeroU128::new(1).ok_or("one must be nonzero")?;
+    let two = NonZeroU128::new(2).ok_or("two must be nonzero")?;
+    assert_eq!(crate::ceil_ratio(0, two), 0);
+    assert_eq!(crate::ceil_ratio(6, two), 3);
+    assert_eq!(crate::ceil_ratio(7, two), 4);
+    assert_eq!(crate::ceil_ratio(u128::MAX, one), u128::MAX);
+    assert_eq!(crate::ceil_ratio(u128::MAX, two), 1u128 << 127);
+    Ok(())
 }

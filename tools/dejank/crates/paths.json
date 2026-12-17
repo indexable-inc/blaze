@@ -24,12 +24,22 @@
         "crates/paths/src/lib.rs",
         "crates/paths/src/utf8.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H418",
+      "severity": "P2",
+      "summary": "Remove the sole test-only expect from the UTF-8 round trip.",
+      "mechanism": "Return Result<(), PathBuf> and propagate the original rejected path with ?. Keep all round-trip assertions and production behavior.",
+      "files": [
+        "crates/paths/src/utf8.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Retire crates/paths after moving 8 project_root() calls in 3 syntax test files to repo_root(). Remove the sole direct consumer in test-utils, both workspace entries, harness references and four ratchet rows. Refresh both lockfiles.",
+      "summary": "Retire paths after migrating 8 calls in 3 syntax test files and deleting the test-utils wrapper and its local assertion. Remove the only dependency at crates/test-utils/Cargo.toml:21, 2 root manifest entries, 2 harness references and 4 ratchet rows. Refresh both lockfiles.",
       "files": [
         "crates/paths/src/lib.rs",
         "crates/paths/src/utf8.rs",
@@ -49,7 +59,7 @@
         "Cargo.lock",
         "apps/Cargo.lock"
       ],
-      "blocked_by": "H225 permits edits only to paths sources and this ledger. Retirement requires the coordinated caller and workspace changes in placement.notes."
+      "blocked_by": "H418 excludes the caller and workspace edits listed in placement.notes. The replacement already exists at crates/test-utils/src/lib.rs:100."
     }
   ],
   "placement": {
@@ -58,12 +68,13 @@
       "test-utils",
       "blaze-paths"
     ],
-    "notes": "1 direct consumer. crates/test-utils/Cargo.toml:21 declares paths as a normal dependency of test-utils, which is reached only through dev-dependencies. 0 production binaries reach paths. Keep repo_root() -> PathBuf in crates/test-utils/src/lib.rs:89 and leave no_std ConstPath and host helpers in blaze-paths. In crates/test-utils/src/lib.rs update the doc link at 7, remove paths::Utf8PathBuf at 24 and project_root() at 95-96 with its doc and closing brace, rename the test at 185 and remove only its wrapper assertion at 189. Migrate 8 calls in 3 transitive consumer files to repo_root(). In crates/syntax/src/tests.rs:18 change the import, replace calls at 166,221,363 and drop into_std_path_buf() at 169,221,363. In crates/syntax/src/image.rs:363 change the import and replace project_root().into_std_path_buf() with repo_root() at 382,638. In crates/syntax/src/parsing/reparsing.rs:1341,1388,1431 replace test_utils::project_root().into_std_path_buf() with test_utils::repo_root(). Remove paths.workspace at crates/test-utils/Cargo.toml:21, the std-allow-rust entry at Cargo.toml:145 and workspace dependency at Cargo.toml:538. Remove the record at harness/nostd.json:358 and dependency at harness/smoke/ce_toml/manifest.toml:102. Drop paths rows from tools/ratchets/sans-io.txt:184, tools/ratchets/fmt.txt:230, tools/ratchets/alloc-sites.txt:93 and tools/ratchets/std-alloc.txt:94. Delete crates/paths and refresh Cargo.lock and apps/Cargo.lock to remove the package and test-utils dependency edge."
+    "notes": "H418 retirement plan. Only test-utils depends on paths. All 4 consumers of test-utils use dev-dependencies (crates/blaze-fmt/Cargo.toml:48, crates/parser/Cargo.toml:29, crates/rustc_lexer/Cargo.toml:28, crates/syntax/Cargo.toml:36). No production binary reaches paths. Keep blaze-paths unchanged.\n\n1. Migrate all 8 syntax test calls to repo_root(), which already returns PathBuf. In crates/syntax/src/tests.rs change the import at 18 and calls at 218,273,426, removing into_std_path_buf() at 221,273,426. In crates/syntax/src/image.rs change the import at 367 and replace project_root().into_std_path_buf() at 386,642. In crates/syntax/src/parsing/reparsing.rs replace test_utils::project_root().into_std_path_buf() with test_utils::repo_root() at 1383,1430,1473.\n2. In crates/test-utils/src/lib.rs point the doc link at 7 to repo_root, keep repo_root at 100, delete the import at 24 and wrapper at 108–112, rename the test at 200 and remove only its wrapper assertion at 204. Drop crates/test-utils/Cargo.toml:21.\n3. Delete crates/paths (Cargo.toml, src/lib.rs and src/utf8.rs). Keep the workspace glob at Cargo.toml:3. Remove the std-allow-rust entry at 145 and dependency at 554. Delete harness/nostd.json:357–360 and harness/smoke/ce_toml/manifest.toml:102. Delete the paths rows in tools/ratchets/sans-io.txt:184, tools/ratchets/fmt.txt:230, tools/ratchets/alloc-sites.txt:93 and tools/ratchets/std-alloc.txt:94.\n4. Regenerate both locks and verify removal of the package and test-utils edge in Cargo.lock:2903–2905,3001 and apps/Cargo.lock:3578–3580,4528. Recheck callers, run the affected syntax and test-utils tests, refresh tools/dejank/architecture.json merge 11 and retire this ledger."
   },
   "conclusions": [
     "H225 found no provenance defect in the removed shared Path cast. The transparent wrapper preserved layout, alignment, metadata and lifetime. The public Prefix variant independently admitted non-UTF-8 input that panicked on conversion.",
     "Status remains dirty solely because placement.optimal is false pending retirement into test-utils/blaze-paths (architecture.json deletions_and_merges rank 11).",
     "H271 static sweep of src/lib.rs and src/utf8.rs found no requested unsupported Stage-0 methods. No source changes, builds or tests.",
-    "H315 safe-by-default and Stage-0 static audit. Checked the library and UTF-8 path conversion. The expect call is test-only. No source edits, compilation or tests."
+    "H315 safe-by-default and Stage-0 static audit. Checked the library and UTF-8 path conversion. The expect call is test-only. No source edits, compilation or tests.",
+    "H418 reviewed both source files line by line. No production traps, unchecked indexing, casts, finite-enum wildcards, allows, discarded errors, macro definitions or stored allocators. Invalid UTF-8 returns the original PathBuf. Replaced the sole test expect with error propagation. Verified 1 direct consumer (test-utils), 8 external project_root() calls across 3 syntax test files and 1 local assertion. No production binary depends on paths. Static audit only, no builds or tests."
   ]
 }
