@@ -21,21 +21,23 @@ pub use mra::mra_fast;
 /// Scratch storage paired with the allocator that must release it on every exit.
 pub struct ScratchVecGuard<'a, T>(pub blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>);
 
-impl<T> core::ops::Deref for ScratchVecGuard<'_, T> {
-    type Target = blaze_own::cap::Vec<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T> core::ops::DerefMut for ScratchVecGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
 impl<'a, T> ScratchVecGuard<'a, T> {
+    pub fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.0.as_mut_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn allocator(&self) -> blaze_own::Alloc<'a> {
         self.1
     }

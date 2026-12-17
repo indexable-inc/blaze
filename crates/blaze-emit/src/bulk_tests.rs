@@ -26,9 +26,9 @@ unsafe extern "C" {
 
 fn routine(to: RelocTo) -> u64 {
     match to {
-        RelocTo::Routine(Routine::Memcpy) => memcpy as usize as u64,
-        RelocTo::Routine(Routine::Memmove) => memmove as usize as u64,
-        RelocTo::Routine(Routine::Memset) => memset as usize as u64,
+        RelocTo::Routine(Routine::Memcpy) => crate::tests::addr_u64(memcpy as *const ()),
+        RelocTo::Routine(Routine::Memmove) => crate::tests::addr_u64(memmove as *const ()),
+        RelocTo::Routine(Routine::Memset) => crate::tests::addr_u64(memset as *const ()),
         other => panic!("an unexpected relocation {other:?}"),
     }
 }
@@ -82,7 +82,7 @@ fn bulk_operations_write_exactly_their_bytes() {
                 assert_eq!(!calls_a_routine(&code), inline, "{op:?} {len:?} up to {most}");
                 let exec = run::place_all(&code, |_| unreachable!(), routine);
                 // Distinct bytes, a guard on each side of the written stretch.
-                let fresh = || (0..512u32).map(|i| (i * 7 + 3) as u8).collect::<Vec<u8>>();
+                let fresh = || (0..512u32).map(|i| (i * 7 + 3).to_le_bytes()[0]).collect::<Vec<u8>>();
                 // (dst, src) offsets in one buffer: apart, and overlapping either way.
                 let cases: &[(usize, usize)] = if op == Op::Memmove {
                     &[(300, 100), (100, 103), (103, 100), (64, 64 + 8), (72, 64)]
@@ -92,16 +92,16 @@ fn bulk_operations_write_exactly_their_bytes() {
                 for &(d, s) in cases {
                     let mut buf = fresh();
                     let mut want = fresh();
-                    let base = buf.as_mut_ptr() as u64;
-                    let n_ = n as usize;
+                    let base = crate::tests::addr_u64(buf.as_mut_ptr());
+                    let n_ = usize::try_from(n).unwrap();
                     let src_arg = if op == Op::Memset {
                         want[d..d + n_].fill(0xc3);
                         0xc3
                     } else {
                         want.copy_within(s..s + n_, d);
-                        base + s as u64
+                        base + u64::try_from(s).unwrap()
                     };
-                    run::call(&exec, [base + d as u64, src_arg, n, 0]);
+                    run::call(&exec, [base + u64::try_from(d).unwrap(), src_arg, n, 0]);
                     assert_eq!(buf, want, "{op:?} of {n} bytes to +{d} from +{s}, {len:?} up to {most}");
                 }
             }
@@ -170,7 +170,7 @@ fn copy_loop(n: u64) -> Func<Global> {
 #[test]
 #[ignore = "a measurement, printed"]
 fn inline_or_call() {
-    const COUNT: u64 = 10_000_000;
+    const COUNT: u32 = 10_000_000;
     let src = [0x5au8; 256];
     let mut dst = [0u8; 256];
     println!("bytes  inline_ns_per_copy  call_ns_per_copy");
@@ -181,11 +181,11 @@ fn inline_or_call() {
             let code = emitted_up_to(&func, most);
             assert_eq!(calls_a_routine(&code), most == 0);
             let exec = run::place_all(&code, |_| unreachable!(), routine);
-            let args = [dst.as_mut_ptr() as u64, src.as_ptr() as u64, COUNT, 0];
+            let args = [crate::tests::addr_u64(dst.as_mut_ptr()), crate::tests::addr_u64(src.as_ptr()), u64::from(COUNT), 0];
             run::call(&exec, [args[0], args[1], 1000, 0]);
             let start = std::time::Instant::now();
             run::call(&exec, args);
-            times[k] = start.elapsed().as_secs_f64() * 1e9 / COUNT as f64;
+            times[k] = start.elapsed().as_secs_f64() * 1e9 / f64::from(COUNT);
         }
         println!("{n:5}  {:18.2}  {:16.2}", times[0], times[1]);
     }

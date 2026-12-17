@@ -70,7 +70,7 @@ fn the_direct_tsd_read_equals_pthread_getspecific() {
         assert!(key.direct().is_null(), "a fresh thread's slot is empty");
         key.set(mark as *const u8);
         let official = key.get();
-        assert_eq!(official as usize, mark);
+        assert_eq!(official.addr(), mark);
         assert_eq!(key.direct(), official, "the direct read of key {}", key.0);
     };
     std::thread::scope(|s| {

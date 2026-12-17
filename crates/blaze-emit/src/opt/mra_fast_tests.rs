@@ -895,14 +895,16 @@ fn mra_fast_compile_time_benchmark_large_fn() {
         let out = allocate_mfunc(f, opts_opt, alloc).expect("full mra bench");
         assert_eq!(out.stats.fast_ra_hits, 0);
     }
-    let opt_us = t_opt.elapsed().as_micros();
+    let opt_time = t_opt.elapsed();
+    let opt_us = opt_time.as_micros();
 
     let t_fast = std::time::Instant::now();
     for f in fast_funcs.iter_mut() {
         let out = allocate_mfunc_fast(f, opts_fast, alloc).expect("fast mra bench");
         assert_eq!(out.stats.fast_ra_hits, 1);
     }
-    let fast_us = t_fast.elapsed().as_micros();
+    let fast_time = t_fast.elapsed();
+    let fast_us = fast_time.as_micros();
 
     // Both must pass PostRa mverify.
     assert_eq!(mverify(&fast_funcs[0]), Ok(()));
@@ -911,7 +913,7 @@ fn mra_fast_compile_time_benchmark_large_fn() {
     eprintln!(
         "[mra_fast bench] {n_blocks} blocks ({} ops, {ITERS} iters): full mra = {opt_us} us, mra_fast = {fast_us} us (speedup = {:.2}x)",
         template.ops.len(),
-        (opt_us as f64) / (fast_us.max(1) as f64),
+        opt_time.div_duration_f64(fast_time.max(std::time::Duration::from_micros(1))),
     );
     assert!(
         fast_us < opt_us,

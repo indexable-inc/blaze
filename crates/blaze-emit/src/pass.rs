@@ -3,7 +3,6 @@
 //! of patches the pass kept (no second walk of the input).
 
 use core::alloc::Allocator;
-use alloc::vec::Vec;
 use blaze_own::{Int, LinearGuard, blaze_int::{Cast, idx}, cap};
 
 use blaze_lir::{
@@ -13,7 +12,7 @@ use blaze_lir::{
 };
 
 use crate::{
-    EmitError, Fixup, Isa, PositionFix, Reloc, RelocTo, Via,
+    Code, EmitError, Fixup, Isa, PositionFix, Reloc, RelocTo, Via,
     enc::{self, Cond, FP, Field, LR, Reg, SP, Size, X8, X9, X10, X11, X16, ZR},
     scalar::{align_u32, align_u64},
 };
@@ -257,13 +256,7 @@ struct Pass<'a, 'c, A: Allocator> {
     isa: Isa,
     /// The most bytes a bulk operation of a constant length is inline.
     inline_most: u64,
-    code: &'c mut Vec<u8, A>,
-    /// One per literal word, in order; `at` is filled when the words are placed.
-    fixups: &'c mut Vec<Fixup, A>,
-    /// The absolute address words, filled as the literal words and data are placed.
-    relocs: &'c mut Vec<Reloc, A>,
-    /// The source position fields of the placed data rows, filled as the data is placed.
-    positions: &'c mut Vec<PositionFix, A>,
+    out: &'c mut Code<A>,
     /// The literal words placement fills, other than the fixups': each once, in order.
     words: cap::Vec<RelocTo>,
     /// The `add`s that make an address in the stretch of the frame where a call's `byval`
@@ -425,14 +418,14 @@ impl<'a> A64MemOperands<'a> {
             let mut counted = Some(());
             view.try_each_value(inst, |v| {
                 counted = counted.and_then(|()| {
-                    *uses.get_mut(idx(v))? += 1;
+                    *uses.as_mut_slice().get_mut(idx(v))? += 1;
                     Some(())
                 });
             })?;
             counted?;
         }
         for &v in kept_values {
-            if let Some(uses) = uses.get_mut(idx(v)) {
+            if let Some(uses) = uses.as_mut_slice().get_mut(idx(v)) {
                 *uses += 1;
             }
         }
@@ -447,12 +440,12 @@ impl<'a> A64MemOperands<'a> {
                 rewrites.extra.push(raw.0);
                 rewrites.extra.push(off.cast_unsigned());
             }
-            *uses.get_mut(raw.index())? += 1;
+            *uses.as_mut_slice().get_mut(raw.index())? += 1;
             // A long chain of dead pointer arithmetic must not recurse on the host stack.
-            with alloc = alloc { pending.push(old); }
-            while let Some(value) = pending.pop() {
+            with alloc = alloc { pending.0.push(old); }
+            while let Some(value) = (with alloc = alloc { pending.0.pop() }) {
                 let index = value.index();
-                let count = uses.get_mut(index)?;
+                let count = uses.as_mut_slice().get_mut(index)?;
                 *count = count.checked_sub(1)?;
                 if *count == 0 && matches!(
                     view.op(index),
@@ -460,7 +453,7 @@ impl<'a> A64MemOperands<'a> {
                 ) {
                     *rewrites.ops.get_mut(index)? = Op::Uninit.to_byte();
                     view.try_each_value(index, |v| {
-                        with alloc = alloc { pending.push(Value(v)); }
+                        with alloc = alloc { pending.0.push(Value(v)); }
                     })?;
                 }
             }
@@ -497,10 +490,7 @@ pub(crate) fn run<A: Allocator>(
     via: &[Via],
     isa: Isa,
     inline_most: u64,
-    bytes: &mut Vec<u8, A>,
-    fixups: &mut Vec<Fixup, A>,
-    relocs: &mut Vec<Reloc, A>,
-    positions: &mut Vec<PositionFix, A>,
+    out: &mut Code<A>,
     record: Option<&mut sites::Form<A>>,
     reach: Reach,
     scratch: blaze_own::Alloc<'_>,
@@ -569,10 +559,7 @@ pub(crate) fn run<A: Allocator>(
         via,
         isa,
         inline_most,
-        code: bytes,
-        fixups,
-        relocs,
-        positions,
+        out,
         words: cap::Vec::new(),
         byval_fixes: cap::Vec::new(),
         byval_most: 0,
@@ -582,17 +569,17 @@ pub(crate) fn run<A: Allocator>(
         pool: cap::Vec::new(),
         edge_writes: cap::Vec::new(),
         data_index: cap::Vec::new(),
-        cell_at: &cells.cell_at,
+        cell_at: cells.cell_at.as_slice(),
         cells_end: cells.end,
         placed: cap::Vec::new(),
-        slot_at: &slots.slot_at,
-        wide_pair_at: &cells.wide_pair_at,
+        slot_at: slots.slot_at.as_slice(),
+        wide_pair_at: cells.wide_pair_at.as_slice(),
         staging_at,
         staging: 0,
         record,
         most_align,
         sp_fixes: cap::Vec::new(),
-        sole_switch_default: &sole_switch_default,
+        sole_switch_default: sole_switch_default.as_slice(),
         block: Block(0),
         far: reach::Far::new(reach, view, scratch),
         va_start: None,
@@ -979,21 +966,21 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     fn here(&self) -> u32 {
-        self.offset(self.code.len(), "a code offset outside the u32 range")
+        self.offset(self.out.bytes.len(), "a code offset outside the u32 range")
     }
 
     fn put(&mut self, word: u32) {
-        self.code.extend_from_slice(&word.to_le_bytes());
+        self.out.bytes.extend_from_slice(&word.to_le_bytes());
     }
 
     fn word_at(&self, at: u32) -> Result<u32, EmitError> {
-        let bytes = self.code.get(idx(at)..).and_then(|tail| tail.first_chunk::<4>())
+        let bytes = self.out.bytes.get(idx(at)..).and_then(|tail| tail.first_chunk::<4>())
             .ok_or(EmitError::TooLarge { what: "an instruction read outside the code buffer" })?;
         Ok(u32::from_le_bytes(*bytes))
     }
 
     fn set(&mut self, at: u32, word: u32) -> Result<(), EmitError> {
-        let bytes = self.code.get_mut(idx(at)..).and_then(|tail| tail.first_chunk_mut::<4>())
+        let bytes = self.out.bytes.get_mut(idx(at)..).and_then(|tail| tail.first_chunk_mut::<4>())
             .ok_or(EmitError::TooLarge { what: "an instruction patch outside the code buffer" })?;
         *bytes = word.to_le_bytes();
         Ok(())
@@ -1264,10 +1251,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         let place = rec.place;
         let via = *self.via.get(idx(place)).ok_or(EmitError::NoVia { place })?;
-        let next = self.offset(self.fixups.len(), "an index outside the u32 range in fixups");
+        let next = self.offset(self.out.fixups.len(), "an index outside the u32 range in fixups");
         let index = self.pool_index(u64::from(place), next);
         if index == next {
-            self.fixups.push(Fixup { at: 0, place });
+            self.out.fixups.push(Fixup { at: 0, place });
         }
         Ok((index, via))
     }
@@ -2148,7 +2135,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             let (size, align) = byval_of(view, param).map_err(|why| unsupported(inst, op, why))?;
             let copy = byval_range(area, size, align)?;
-            with alloc = scratch { copies.push(copy.start); }
+            with alloc = scratch { copies.0.push(copy.start); }
             self.byval_addr(X9, copy.start);
             self.ld(X10, arg);
             self.copy(X9, X10, u64::from(size));
@@ -2158,7 +2145,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut regs = Regs::new(isa.os);
         let mut nsaa = stack::Nsaa::new(isa.os);
         let mut stacked = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
-        let mut copy = copies.iter();
+        let mut copy = copies.as_slice().iter();
         for (arg, param) in args.iter().zip(sig.params) {
             let byval = match ParamKind::from_byte(param.kind) {
                 Some(ParamKind::Sret) => {
@@ -2181,7 +2168,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     true => self.width_of(inst, op, arg)?,
                     false => 0,
                 };
-                with alloc = scratch { stacked.push(stack::StackedArg { value: arg, slot, sext, byval }); }
+                with alloc = scratch { stacked.0.push(stack::StackedArg { value: arg, slot, sext, byval }); }
                 continue;
             };
             match (byval, at) {
@@ -2209,7 +2196,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             true => args.0.get(sig.params.len()..).ok_or(unsupported(inst, op, "missing named call arguments"))?,
             false => &[],
         };
-        let area = self.place_varargs(inst, op, regs, blaze_lir::op::Values(extra), &stacked, nsaa.end())?;
+        let area = self.place_varargs(inst, op, regs, blaze_lir::op::Values(extra), stacked.as_slice(), nsaa.end())?;
         self.load_callee(op, callee, area);
         self.call_row(self.here(), blocks);
         self.put(enc::blr(X16));
@@ -2304,12 +2291,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 0
             };
             match regs.next(Ty(param.ty)) {
-                Some(at) => with alloc = scratch { reg_args.push((arg, at, sext)); },
+                Some(at) => with alloc = scratch { reg_args.0.push((arg, at, sext)); },
                 None => {
                     let Some(slot) = nsaa.place(Ty(param.ty)) else {
                         return Err(unsupported(inst, op, "a stacked tail-call argument"));
                     };
-                    with alloc = scratch { stacked_args.push(stack::StackedArg { value: arg, slot, sext, byval: None }); }
+                    with alloc = scratch { stacked_args.0.push(stack::StackedArg { value: arg, slot, sext, byval: None }); }
                 }
             }
         }
@@ -2320,7 +2307,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // (`[fp + 16 + slot.at]`) BEFORE loading register arguments (`x0..x8`/`v0..v7`) or `x16`,
         // because every caller parameter was copied to its own cell in the prologue (`sp < fp`)
         // and `x9`/`FAR` are free here.
-        for sarg in stacked_args.iter() {
+        for sarg in stacked_args.as_slice().iter() {
             let from_u32 = 16u32
                 .checked_add(sarg.slot.at)
                 .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
@@ -2353,7 +2340,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         if let Some(arg) = sret_arg {
             self.ld(X8, arg);
         }
-        for &(arg, at, sext) in reg_args.iter() {
+        for &(arg, at, sext) in reg_args.as_slice().iter() {
             match at {
                 Loc::X(gpr) => {
                     self.ld(gpr, arg);
@@ -2382,7 +2369,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Bound the whole region before forming any of its 32-bit offsets.
     fn code_end(&self, extra: usize) -> Result<usize, EmitError> {
-        self.code.len().checked_add(extra)
+        self.out.bytes.len().checked_add(extra)
             .filter(|&end| end <= idx(u32::MAX) / 2)
             .ok_or(EmitError::TooLarge { what: "the code (2 GiB)" })
     }
@@ -2408,25 +2395,25 @@ impl<A: Allocator> Pass<'_, '_, A> {
             return self.finish_record();
         }
         self.pad_to(8);
-        let pool_bytes = self.fixups.len().checked_add(self.words.len())
+        let pool_bytes = self.out.fixups.len().checked_add(self.words.len())
             .and_then(|len| len.checked_mul(8))
             .ok_or(EmitError::TooLarge { what: "the literal pool" })?;
         let pool_end = self.code_end(pool_bytes)?;
         let literals_at = self.here();
-        for (offset, fixup) in (literals_at..).step_by(8).zip(self.fixups.iter_mut()) {
+        for (offset, fixup) in (literals_at..).step_by(8).zip(self.out.fixups.iter_mut()) {
             fixup.at = offset;
-            self.code.extend_from_slice(&[0; 8]);
+            self.out.bytes.extend_from_slice(&[0; 8]);
         }
         // The literal words' copies the islands placed, after the pool's (whose index is a
         // literal's `Label::Literal`).
         for &fixup in self.far.fixups.iter() {
-            self.fixups.push(fixup);
+            self.out.fixups.push(fixup);
         }
         let words_at = self.here();
         for (at, &to) in (words_at..).step_by(8).zip(self.words.iter()) {
-            self.relocs.push(Reloc { at, to, addend: 0 });
+            self.out.relocs.push(Reloc { at, to, addend: 0 });
         }
-        self.code.resize(pool_end, 0);
+        self.out.bytes.resize(pool_end, 0);
         // Data rows, then the rows their relocations reach (the list grows as it is walked).
         let scratch = self.scratch;
         let mut data_at = with alloc = scratch { scratch_vec(cap::Vec::with_capacity(self.placed.len())) };
@@ -2441,8 +2428,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.pad_to(8usize.max(1 << rec.align));
             self.code_end(idx(rec.bytes_len))?;
             let start = self.here();
-            with alloc = scratch { data_at.push(start); }
-            self.code.extend_from_slice(self.view.data_bytes_of(DataId(row)));
+            with alloc = scratch { data_at.0.push(start); }
+            self.out.bytes.extend_from_slice(self.view.data_bytes_of(DataId(row)));
             for p in self.view.data_positions_of(DataId(row)) {
                 if u64::from(p.offset) + 4 > u64::from(rec.bytes_len) {
                     return Err(EmitError::Data { row, why: "a source position past its row's end" });
@@ -2453,7 +2440,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let at = start + p.offset;
                 // Placement writes the field: the code's bytes there are zero whatever the row held.
                 self.set(at, 0)?;
-                self.positions.push(PositionFix { at, item: p.item_key(), site: p.site, field });
+                self.out.positions.push(PositionFix { at, item: p.item_key(), site: p.site, field });
             }
             for r in self.view.data_relocs_of(DataId(row)) {
                 if u64::from(r.offset) + 8 > u64::from(rec.bytes_len) {
@@ -2466,7 +2453,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(RefKind::Vtable) => RelocTo::Vtable(target.place),
                     Some(RefKind::Data) => {
                         let index = self.place_data(target.place)?;
-                        with alloc = scratch { inner.push((word, index, r.addend)); }
+                        with alloc = scratch { inner.0.push((word, index, r.addend)); }
                         continue;
                     }
                     Some(RefKind::Func) => match self.via.get(idx(target.place)) {
@@ -2479,16 +2466,16 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         return Err(EmitError::Data { row, why: "the address of a thread-local in data (it differs per thread)" });
                     }
                 };
-                self.relocs.push(Reloc { at: word, to, addend: r.addend });
+                self.out.relocs.push(Reloc { at: word, to, addend: r.addend });
             }
             at += 1;
         }
-        for &(word, index, addend) in inner.iter() {
-            let &offset = data_at.get(idx(index))
+        for &(word, index, addend) in inner.as_slice().iter() {
+            let &offset = data_at.as_slice().get(idx(index))
                 .ok_or(EmitError::TooLarge { what: "an unknown data relocation target" })?;
-            self.relocs.push(Reloc { at: word, to: RelocTo::Code(offset), addend });
+            self.out.relocs.push(Reloc { at: word, to: RelocTo::Code(offset), addend });
         }
-        self.settle(literals_at, words_at, &data_at)
+        self.settle(literals_at, words_at, data_at.as_slice())
     }
 
     /// Patches every field once everything after the instructions is placed: the literal words
@@ -2502,7 +2489,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let patches = with alloc = scratch {
             scratch_vec(blaze_own::replace_linear(&mut self.patches, cap::Vec::new()))
         };
-        for patch in patches.iter() {
+        for patch in patches.as_slice().iter() {
             let to = match patch.to {
                 Label::Block(block) => *self.block_at.get(idx(block)).filter(|&&at| at != NONE).ok_or(too_far)?,
                 Label::Literal(index) => literals_at + 8 * index,
@@ -2527,9 +2514,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     fn pad_to(&mut self, align: usize) {
-        let len = self.code.len();
+        let len = self.out.bytes.len();
         let padding = len.wrapping_neg() & (align - 1);
-        self.code.resize(len + padding, 0);
+        self.out.bytes.resize(len + padding, 0);
     }
 }
 
@@ -2546,7 +2533,7 @@ mod tests {
         use super::{SP, Size, ZR, enc, frame};
 
         let cells = frame::layout_cells(view, blaze_own::testing::heap().alloc()).unwrap();
-        let slot = cells.cell_at[inst] / 8;
+        let slot = cells.cell_at.as_slice()[inst] / 8;
         let mut words = bytes.chunks_exact(4);
         assert!(words.any(|word| word == enc::str(Size::X, ZR, SP, slot).to_le_bytes()));
         assert!(words.any(|word| word == enc::ldr(Size::X, reg, SP, slot).to_le_bytes()));
@@ -2690,8 +2677,8 @@ mod tests {
         let view = func.view();
         let cells = frame::layout_cells(view, blaze_own::testing::heap().alloc()).unwrap();
         let first = view.params(Block(1)).start;
-        let x = cells.cell_at[first] / 8;
-        let y = cells.cell_at[first + 1] / 8;
+        let x = cells.cell_at.as_slice()[first] / 8;
+        let y = cells.cell_at.as_slice()[first + 1] / 8;
         let tmp = u32::try_from(cells.end / 8).unwrap();
         let load = |i| enc::ldr(Size::X, X9, SP, i);
         let store = |i| enc::str(Size::X, X9, SP, i);

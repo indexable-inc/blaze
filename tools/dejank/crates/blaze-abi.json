@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-abi/src/plans.rs"
       ]
+    },
+    {
+      "lane": "H427",
+      "severity": "P2",
+      "summary": "Move 4 public ABI plan vectors to cap::Vec.",
+      "mechanism": "ModuleAbiPlan owns the allocator and drops nested CustomCallPlan buffers. The 3-argument plan_module_abi(fns, opts, alloc) call remains intact.",
+      "files": [
+        "crates/blaze-abi/src/abi.rs",
+        "crates/blaze-abi/src/soft_fp_abi.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +45,7 @@
     "H318 moved abi, soft_fp_abi and plans with their unit tests. Native calls stay in blaze-emit.",
     "Production dependencies include only blaze-lir, blaze-own and blaze-tier. Static review only.",
     "H359 retained the four public Vec<T, A> fields on CustomCallPlan and ModuleAbiPlan for caller compatibility. Verification was static only.",
-    "H384 static review found no exhaustive external ArgumentReject matches. The sole lossy map_err was fixed. No macro_rules!, ignored fallibles or allow attributes were found."
+    "H384 static review found no exhaustive external ArgumentReject matches. The sole lossy map_err was fixed. No macro_rules!, ignored fallibles or allow attributes were found.",
+    "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11."
   ]
 }

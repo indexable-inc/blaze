@@ -451,15 +451,14 @@ impl Optimizer {
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, CallClobbers), TierError> {
         let view = func.view();
-        let mut misel_call_clobs: blaze_own::Vec<(u32, CallClobbers), Alloc<'a>> =
-            blaze_own::Vec::new_in(alloc);
+        let mut misel_call_clobs = crate::guard_scratch(cap::Vec::new(), alloc);
         for inst in 0..view.len() {
             if matches!(
                 view.op(inst),
                 Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
             ) {
                 if let Ok(inst_u32) = u32::try_from(inst) {
-                    misel_call_clobs.push((inst_u32, call_clobbers(inst)));
+                    with alloc = alloc { misel_call_clobs.0.push((inst_u32, call_clobbers(inst))); }
                 }
             }
         }
@@ -1162,7 +1161,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                 } else {
                     u16::MAX
                 };
-                with alloc = alloc { taken_permille.push(permille); }
+                with alloc = alloc { taken_permille.0.push(permille); }
             }
             let opts = IfConvOpts {
                 max_rounds: 32,
@@ -2333,7 +2332,7 @@ impl<'a> TrapColumns<'a> {
         &'v mut self,
         input: Verified<'v>,
         traps: &[TrapSource],
-        origins: &mut blaze_own::Vec<TrapOrigin, Alloc<'a>>,
+        origins: &mut crate::ScratchVecGuard<'a, TrapOrigin>,
         alloc: Alloc<'a>,
     ) -> Result<Verified<'v>, RecordEmitError> {
         if traps.is_empty() {
@@ -2347,7 +2346,7 @@ impl<'a> TrapColumns<'a> {
         let too_many = RecordEmitError::Emit(EmitError::TooLarge { what: "trap identities" });
         let unreachables = bind_traps(&mut self.ops, &mut self.data, |origin| {
             let id = u32::try_from(origins.len()).ok()?;
-            origins.push(origin);
+            with alloc = alloc { origins.0.push(origin); }
             Some(id)
         }).ok_or(too_many)?;
         Self::validate_sources(traps, unreachables)?;
@@ -2367,7 +2366,7 @@ impl<'a> TrapColumns<'a> {
         &'v mut self,
         input: Verified<'v>,
         origins: &[TrapOrigin],
-        ordinals: &mut blaze_own::Vec<u32, Alloc<'a>>,
+        ordinals: &mut crate::ScratchVecGuard<'a, u32>,
         arch: Arch,
         alloc: Alloc<'a>,
     ) -> Result<Verified<'v>, RecordEmitError> {
@@ -2382,20 +2381,20 @@ impl<'a> TrapColumns<'a> {
         // x64 maps instructions back through RPO. Misel numbers Unreachable
         // in input order. Newly synthesized sinks have no original source.
         if arch == Arch::X86_64 {
-            ordinals.resize(view.len(), u32::MAX);
+            with alloc = alloc { ordinals.0.resize(view.len(), u32::MAX); }
         }
         let mut mapped = Some(());
         restore_traps(&mut self.ops, &mut self.data, origins, |i, _, source| {
             // bind_traps checks the local count, so MAX is never a source ordinal.
             let ordinal = source.unwrap_or(u32::MAX);
             if arch == Arch::X86_64 {
-                let Some(slot) = ordinals.get_mut(i) else {
+                let Some(slot) = ordinals.as_mut_slice().get_mut(i) else {
                     mapped = None;
                     return;
                 };
                 *slot = ordinal;
             } else {
-                ordinals.push(ordinal);
+                with alloc = alloc { ordinals.0.push(ordinal); }
             }
         }).ok_or(RecordEmitError::Emit(EmitError::Record { why: "unknown LIR trap identity or ordinal overflow" }))?;
         mapped.ok_or(RecordEmitError::Emit(EmitError::Record { why: "trap instruction outside ordinal table" }))?;
@@ -2434,12 +2433,12 @@ pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], a
     let mut sorted_idx = crate::guard_scratch(cap::Vec::new(), alloc);
     if !traps_sorted {
         with alloc = alloc {
-            sorted_idx.reserve(traps.len());
+            sorted_idx.0.reserve(traps.len());
             for (idx, s) in traps.iter().enumerate() {
-                sorted_idx.push((s.ordinal, idx));
+                sorted_idx.0.push((s.ordinal, idx));
             }
         }
-        sorted_idx.sort_unstable();
+        sorted_idx.as_mut_slice().sort_unstable();
     }
     let sorted_slice = sorted_idx.as_slice();
     emitted.traps.retain_mut(|row| {
@@ -2623,8 +2622,8 @@ fn collect_misel_fast_calls<'a>(
     view: blaze_lir::View<'_>,
     internal_fast_callees: &[u32],
     alloc: Alloc<'a>,
-) -> blaze_own::Vec<u32, Alloc<'a>> {
-    let mut out: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(alloc);
+) -> crate::ScratchVecGuard<'a, u32> {
+    let mut out = crate::guard_scratch(cap::Vec::new(), alloc);
     if internal_fast_callees.is_empty() {
         return out;
     }
@@ -2645,7 +2644,7 @@ fn collect_misel_fast_calls<'a>(
             && internal_fast_callees.binary_search(&r.place).is_ok()
         {
             if let Ok(inst_u32) = u32::try_from(inst) {
-                out.push(inst_u32);
+                with alloc = alloc { out.0.push(inst_u32); }
             }
         }
     }
@@ -2906,7 +2905,7 @@ fn try_emit_opt_a64_core<'a>(
 
     let emit_v = st.verified().map_err(MidendError::into_record)?;
     let mut restored = TrapColumns::new(alloc);
-    let mut ordinals = blaze_own::Vec::new_in(alloc);
+    let mut ordinals = crate::guard_scratch(cap::Vec::new(), alloc);
     let emit_v = restored.restore(emit_v, origins, &mut ordinals, machine.arch, alloc)?;
     let full_view = emit_v.view();
     let effective_preserve_all_cold =
@@ -2915,12 +2914,11 @@ fn try_emit_opt_a64_core<'a>(
         lookup_direct_callee_clobbers(full_view, inst, opts.callee_clobbers)
     };
     // Bind IPRA summaries to the final LIR instruction numbering before selection.
-    let mut misel_call_clobs: blaze_own::Vec<(u32, CallClobbers), Alloc<'a>> =
-        blaze_own::Vec::new_in(alloc);
+    let mut misel_call_clobs = crate::guard_scratch(cap::Vec::new(), alloc);
     if !opts.callee_clobbers.is_empty() {
         for inst in 0..full_view.len() {
             if let (Some(clob), Ok(inst_u32)) = (lookup_clobbers(inst), u32::try_from(inst)) {
-                misel_call_clobs.push((inst_u32, clob));
+                with alloc = alloc { misel_call_clobs.0.push((inst_u32, clob)); }
             }
         }
     }
@@ -2958,7 +2956,7 @@ fn try_emit_opt_a64_core<'a>(
             return Err(selector_refused(Selector::X64, None, TierError::Machine { tier: TierName::Optimizer, machine }));
         }
     };
-    resolve_trap_layout(&mut emitted, traps, &ordinals, alloc)?;
+    resolve_trap_layout(&mut emitted, traps, ordinals.as_slice(), alloc)?;
     let insts = crate::scalar::u32_of(emitted.code.len())
         .ok_or(RecordEmitError::Emit(EmitError::TooLarge { what: "code" }))?;
     // Soundly union callee clobbers for tail-called `Op::Call`/`Op::CallIndirect` sites
@@ -3146,7 +3144,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         }));
     }
     let mut bound = TrapColumns::new(alloc);
-    let mut origins = blaze_own::Vec::new_in(alloc);
+    let mut origins = crate::guard_scratch(cap::Vec::new(), alloc);
     if machine.arch == Arch::X86_64 {
         if profile == EmitProfile::Fast && plant == Plant::None && bpg2.is_none()
             && stack_protector == stack_protect::StackProtectorMode::None
@@ -3194,13 +3192,13 @@ fn emit_opt_record_planted_with_bpg2<'a>(
             return Err(selector_refused(Selector::X64, None, PLANTED_SELECTOR));
         }
         let mut restored = TrapColumns::new(alloc);
-        let mut ordinals = blaze_own::Vec::new_in(alloc);
-        let emit_v = restored.restore(emit_v, &origins, &mut ordinals, machine.arch, alloc)?;
+        let mut ordinals = crate::guard_scratch(cap::Vec::new(), alloc);
+        let emit_v = restored.restore(emit_v, origins.as_slice(), &mut ordinals, machine.arch, alloc)?;
         let x64_fast_mode = fast_mode || is_mega_fn(emit_v.view());
         x86_64::require_x64_tls_target(emit_v.view(), machine.os)
             .map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
         let mut emitted = x86_64::emit_opt_x64_with_stack_protector(
-            &emit_v.view(), names, machine.features, x64_fast_mode, stack_protector, &ordinals, alloc,
+            &emit_v.view(), names, machine.features, x64_fast_mode, stack_protector, ordinals.as_slice(), alloc,
         ).map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
         apply_trap_sources(&mut emitted, traps, alloc);
         let insts = crate::scalar::u32_of(emitted.code.len())
@@ -3284,7 +3282,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         Some(vf) => vf.verified(),
         None => pruned.verified().map_err(MidendError::into_record)?,
     };
-    match try_emit_opt_a64_core(work_v, names, opts, profile, (traps, &origins), plant, bpg2, alloc)? {
+    match try_emit_opt_a64_core(work_v, names, opts, profile, (traps, origins.as_slice()), plant, bpg2, alloc)? {
         CoreOut::Made { record, insts, clobbers, choice } => {
             Ok(OptRecordMade { record, insts, called, clobbers, tier: RecordTier::Opt(choice) })
         }

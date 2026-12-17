@@ -19,7 +19,9 @@ use blaze_lir::{
 };
 use blaze_own::Alloc;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Int, cap::Vec as CapVec};
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use crate::tests::addr_u64;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use blaze_tier::{Emitted, record::place};
 use blaze_tier::{
@@ -231,7 +233,7 @@ mod split_cold_variant {
         builder::{Builder, Full, Param, Variadic},
         func::{BlockKind, Conv, Func},
     };
-    use blaze_own::{Alloc, Vec};
+    use blaze_own::{Alloc, cap};
     use blaze_tier::RegSet;
     use crate::opt::abi::{
         AbiFnInput, ArgSlot, CallConvKind, SplitColdVariantAbi, ZeroAbiOpts, plan_module_abi,
@@ -281,10 +283,10 @@ mod split_cold_variant {
                 caller_live_pressure_fps: RegSet::EMPTY,
             }];
             let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
-            let plan = &out.plans[0];
+            let plan = out.plans.first().expect("one input function");
             assert_eq!(plan.conv, CallConvKind::InternalFast);
-            assert_eq!(&plan.param_slots[..], &[ArgSlot::Gpr(0)]);
-            assert_eq!(&plan.return_slots[..], &slots[..lanes]);
+            assert_eq!(plan.param_slots.as_slice(), &[ArgSlot::Gpr(0)]);
+            assert_eq!(plan.return_slots.as_slice(), &slots[..lanes]);
             assert_eq!(out.stats.sret_eliminated, usize::from(lanes == 3));
             let sig = view.sig(SigId(view.head.sig));
             assert_eq!(direct_entry_admission(sig, &view.tables(), true), Ok(((1u32 << lanes) - 1, 0)));
@@ -332,9 +334,11 @@ mod split_cold_variant {
                 }
                 let emitted = result.expect("supported x86-64 return lanes");
                 for (reg, value) in [(enc_x64::RAX, tag), (enc_x64::RDX, lo)].into_iter().take(lanes) {
-                    let mut expected = Vec::new_in(test_alloc());
-                    enc_x64::mov_imm64(&mut expected, reg, value);
-                    assert!(emitted.code.windows(expected.len()).any(|w| w == &expected[..]));
+                    with alloc = test_alloc() {
+                        let mut expected = crate::scratch_vec(cap::Vec::new());
+                        enc_x64::mov_imm64(&mut expected.0, reg, value);
+                        assert!(emitted.code.windows(expected.len()).any(|w| w == expected.as_slice()));
+                    }
                 }
             }
         }
@@ -349,8 +353,8 @@ fn check_tail_sites(view: blaze_lir::View<'_>, sites: &[(blaze_lir::Value, bool)
         let i = call.index();
         assert_eq!(view.op(i), Op::Call);
         assert_eq!(view.op(i + 1), Op::Return);
-        assert_eq!(arm[i], expected, "AArch64 call {i}");
-        assert_eq!(x64[i], expected, "x86-64 call {i}");
+        assert_eq!(arm.as_slice()[i], expected, "AArch64 call {i}");
+        assert_eq!(x64.as_slice()[i], expected, "x86-64 call {i}");
     }
 }
 
@@ -633,7 +637,7 @@ fn midopt_prunes_only_dead_sources_in_repeated_inline_copies() {
     }
 
     let alloc = test_alloc();
-    let mut origins = blaze_own::Vec::new_in(alloc);
+    let mut origins = crate::guard_scratch(blaze_own::cap::Vec::new(), alloc);
     let mut make = |caller: bool, base: u32| {
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 2], &[]);
@@ -665,7 +669,7 @@ fn midopt_prunes_only_dead_sources_in_repeated_inline_copies() {
         let count = bind_traps(&mut f.ops, &mut f.data, |origin| {
             let id = u32::try_from(origins.len()).ok()?;
             let TrapOrigin::Unreachable(local) = origin else { panic!("unexpected explicit trap") };
-            origins.push(TrapOrigin::Unreachable(base + local));
+            with alloc = alloc { origins.0.push(TrapOrigin::Unreachable(base + local)); }
             Some(id)
         });
         assert_eq!(count, Some(2));
@@ -682,19 +686,21 @@ fn midopt_prunes_only_dead_sources_in_repeated_inline_copies() {
         TrapSource { ordinal: 0, kind: TrapKind::BodyEnd, site: Some((72, 5)), subject: None },
         TrapSource { ordinal: 1, kind: TrapKind::AfterPanic, site: Some((72, 9)), subject: None },
     ];
-    let mut sources = blaze_own::Vec::new_in(alloc);
-    restore_traps(&mut f.ops, &mut f.data, &origins, |_, ordinal, id| {
-        sources.push(TrapSource { ordinal, ..original[usize::try_from(id.unwrap()).unwrap()] });
+    let mut sources = crate::guard_scratch(blaze_own::cap::Vec::new(), alloc);
+    restore_traps(&mut f.ops, &mut f.data, origins.as_slice(), |_, ordinal, id| {
+        with alloc = alloc {
+            sources.0.push(TrapSource { ordinal, ..original[usize::try_from(id.unwrap()).unwrap()] });
+        }
     }).unwrap();
     assert_eq!(sources.len(), 6);
-    for (row, id) in sources.iter().zip([0, 2, 3, 2, 3, 1]) {
+    for (row, id) in sources.as_slice().iter().zip([0, 2, 3, 2, 3, 1]) {
         assert_eq!(row.site, original[id].site);
     }
     let linux_x64 = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
     for machine in [MAC_ARM64, linux_x64] {
         let (record, _, _) = super::emit_opt_record_with_profile(
             verify(f.view()).unwrap(), &NoNames, &RoutinePlaces::NONE, machine,
-            super::EmitProfile::MidOpt, &sources, alloc,
+            super::EmitProfile::MidOpt, sources.as_slice(), alloc,
         ).unwrap();
         assert_eq!(record.traps.len(), 4);
         for (source, expected) in original.iter().zip([1, 1, 0, 2]) {
@@ -732,7 +738,7 @@ fn duplicated_traps_keep_their_source_across_a_synthetic_sink() {
     // Model the output of a cloning pass without depending on a profitability heuristic.
     for arch in [Arch::Arm64, Arch::X86_64] {
         let mut columns = TrapColumns::new(alloc);
-        let mut ordinals = blaze_own::Vec::new_in(alloc);
+        let mut ordinals = crate::guard_scratch(blaze_own::cap::Vec::new(), alloc);
         let restored = columns.restore(
             func.verified(), &[TrapOrigin::Unreachable(7)], &mut ordinals, arch, alloc,
         ).unwrap().view();
@@ -741,7 +747,7 @@ fn duplicated_traps_keep_their_source_across_a_synthetic_sink() {
             assert_ne!(restored.op(i), Op::Trap);
             if restored.op(i) == Op::Unreachable {
                 let slot = if arch == Arch::Arm64 { sinks } else { i };
-                assert_eq!(ordinals[slot], if sinks == 1 { u32::MAX } else { 7 });
+                assert_eq!(ordinals.as_slice()[slot], if sinks == 1 { u32::MAX } else { 7 });
                 sinks += 1;
             }
         }
@@ -927,7 +933,7 @@ fn x64_legalization_preserves_native_add_and_block_argument_next_to_reduce_mul()
         for op in [Op::Add, Op::Param] {
             assert_eq!((0..view.len()).filter(|&i| view.op(i) == op && Ty(view.tys[i]) == ty).count(), 1);
         }
-        assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Extract).count(), lanes as usize);
+        assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Extract).count(), usize::try_from(lanes).unwrap());
         assert!(!(0..view.len()).any(|i| matches!(view.op(i), Op::Insert | Op::ReduceMul)));
     }
 }
@@ -973,7 +979,7 @@ fn x64_spilled_unsigned_compare_and_select_keep_all_inputs() {
         let base = b.param(Ty::PTR);
         // Keep the whole register pool live past the blend, including its output.
         let live: [_; 14] = core::array::from_fn(|i| {
-            b.load(ty, Flags::NONE, base, i as i32 * 32, MemAttrs::aligned(0))
+            b.load(ty, Flags::NONE, base, i32::try_from(i).unwrap() * 32, MemAttrs::aligned(0))
         });
         let [a, c, x, y] = [448, 480, 512, 544].map(|off| {
             b.load(ty, Flags::NONE, base, off, MemAttrs::aligned(0))
@@ -982,7 +988,7 @@ fn x64_spilled_unsigned_compare_and_select_keep_all_inputs() {
         let selected = b.select(Flags::NONE, mask, x, y);
         b.store(Flags::NONE, selected, base, 576, MemAttrs::aligned(0));
         for (i, value) in live.into_iter().enumerate() {
-            b.store(Flags::NONE, value, base, 608 + i as i32 * 32, MemAttrs::aligned(0));
+            b.store(Flags::NONE, value, base, 608 + i32::try_from(i).unwrap() * 32, MemAttrs::aligned(0));
         }
         b.ret(&[]);
         let func = b.finish_verified().unwrap();
@@ -1048,13 +1054,13 @@ fn x64_seeded_sum_requires_reassociation_and_preserves_spills() {
         let base = b.param(Ty::PTR);
         // Keep all fourteen allocatable XMM registers live across seed, vector and result.
         let live: [_; 14] = std::array::from_fn(|i| {
-            b.load(Ty::F64, Flags::NONE, base, i as i32 * 8, MemAttrs::aligned(0))
+            b.load(Ty::F64, Flags::NONE, base, i32::try_from(i).unwrap() * 8, MemAttrs::aligned(0))
         });
         let seed = b.load(Ty::F64, Flags::NONE, base, 112, MemAttrs::aligned(0));
         let vector = b.load(lanes, Flags::NONE, base, 128, MemAttrs::aligned(0));
         let sum = b.reduce_ordered(Op::ReduceFadd, flags, seed, vector);
         for (i, value) in live.into_iter().enumerate() {
-            b.store(Flags::NONE, value, base, 160 + i as i32 * 8, MemAttrs::aligned(0));
+            b.store(Flags::NONE, value, base, 160 + i32::try_from(i).unwrap() * 8, MemAttrs::aligned(0));
         }
         b.ret(&[sum]);
         let func = b.finish_verified().unwrap();
@@ -1065,12 +1071,12 @@ fn x64_seeded_sum_requires_reassociation_and_preserves_spills() {
             assert!(!super::x64_lanes_needed(&view, machine));
             // Walk the returned value backwards to prove both the order and the initial seed.
             let returned = view.operands(view.len() - 1).values();
-            let mut acc = returned.0[0] as usize;
+            let mut acc = usize::try_from(returned.0[0]).unwrap();
             for lane in (0..4).rev() {
                 assert_eq!(view.op(acc), Op::Fadd);
                 let mut add = view.operands(acc);
-                acc = add.value().0 as usize;
-                let rhs = add.value().0 as usize;
+                acc = add.value().index();
+                let rhs = add.value().index();
                 assert_eq!(view.op(rhs), Op::Extract);
                 let mut extract = view.operands(rhs);
                 extract.value();
@@ -1152,9 +1158,9 @@ fn x64_splits_wide_add_and_keeps_quad_routine_binding() {
     ).expect("emit the legalized SysV quad call");
     let target = Target { space: Space::Outside, symbol: Symbol::of_name("__addtf3") };
     let call = emitted.relocs.iter()
-        .find(|r| !r.in_relro && emitted.targets.get(r.target as usize) == Some(&target))
+        .find(|r| !r.in_relro && emitted.targets.get(usize::try_from(r.target).unwrap()) == Some(&target))
         .expect("code relocation for __addtf3");
-    let at = call.at as usize;
+    let at = usize::try_from(call.at).unwrap();
     assert_eq!(&emitted.code[at - 2..at], &[0xff, 0x15], "call [rip + disp32]");
 }
 
@@ -1203,14 +1209,14 @@ fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     let sym = Symbol::of_name("blaze-emit opt test");
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(code_bytes, 8192 + relro_len + align, |code, data| {
-        let poll_skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
+        let poll_skip = (4096 - data.as_ptr().addr() % 4096) % 4096;
         let (poll_and_pad, rest) = data.split_at_mut(poll_skip + 4096);
         let poll = &mut poll_and_pad[poll_skip..];
         poll.fill(0);
-        let skip = (align - rest.as_ptr() as usize % align) % align;
+        let skip = (align - rest.as_ptr().addr() % align) % align;
         let relro = &mut rest[skip..skip + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
-        let mut words = LeafWords { page: poll.as_ptr() as u64 };
+        let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
+        let mut words = LeafWords { page: addr_u64(poll.as_ptr()) };
         done = place(&view, sym, at, &mut words, code, relro);
     })
     .expect("W^X exec mapping must succeed");
@@ -1269,7 +1275,7 @@ fn opt_fused_madd_msub_shifted_alu_and_csel_match_evaluator_on_hardware() {
         .unwrap()
         {
             Outcome::Returned(vals) => match vals[0] {
-                Val::Int(n) => n as u64,
+                Val::Int(n) => n.truncate_to::<u64>(),
                 Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
@@ -1319,7 +1325,7 @@ fn opt_fibonacci_parallel_copy_cycle_matches_evaluator_on_hardware() {
         let got = fib(nv);
         let expected = match eval::run_in(func.view(), &[Val::Int(nv.into())], 100_000, Global).unwrap() {
             Outcome::Returned(vals) => match vals[0] {
-                Val::Int(x) => x as u64,
+                Val::Int(x) => x.truncate_to::<u64>(),
                 Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
@@ -1408,7 +1414,7 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     // Correctness check across tiers + LIR evaluator!
     let eval_out = match eval::run_in(func.view(), &[Val::Int(50), Val::Int(7), Val::Int(3)], 200_000, Global).unwrap() {
         Outcome::Returned(vals) => match vals[0] {
-            Val::Int(x) => x as u64,
+            Val::Int(x) => x.truncate_to::<u64>(),
             Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
         },
         other => panic!("unexpected {other:?}"),
@@ -1417,14 +1423,14 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
     assert_eq!(f_opt(50, 7, 3), eval_out);
 
     // Hardware timing on 1,000,000 iterations!
-    const N: u64 = 1_000_000;
+    const N: u32 = 1_000_000;
     let t_ref = Instant::now();
-    let r_ref = std::hint::black_box(f_ref(N, 7, 3));
-    let ref_ns = t_ref.elapsed().as_nanos();
+    let r_ref = std::hint::black_box(f_ref(u64::from(N), 7, 3));
+    let ref_ns = t_ref.elapsed().as_secs_f64() * 1e9;
 
     let t_opt = Instant::now();
-    let r_opt = std::hint::black_box(f_opt(N, 7, 3));
-    let opt_ns = t_opt.elapsed().as_nanos();
+    let r_opt = std::hint::black_box(f_opt(u64::from(N), 7, 3));
+    let opt_ns = t_opt.elapsed().as_secs_f64() * 1e9;
 
     assert_eq!(r_ref, r_opt);
 
@@ -1432,9 +1438,9 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
         "Optimizer vs Reference (1M-iter hot loop on Apple Silicon, 1 core):\n\
          - Reference: {ref_bytes:4} B | compile {ref_compile_us:4} us | exec {:.2} ns/iter\n\
          - Opt:       {opt_bytes:4} B | compile {opt_compile_us:4} us | exec {:.2} ns/iter (speedup vs Ref: {:.1}x)",
-        ref_ns as f64 / N as f64,
-        opt_ns as f64 / N as f64,
-        ref_ns as f64 / (opt_ns.max(1) as f64),
+        ref_ns / f64::from(N),
+        opt_ns / f64::from(N),
+        ref_ns / opt_ns.max(1.0),
     );
 
     // Optimizer unrolls/vectorizes the hot loop while staying smaller than Reference and beating Reference on hardware!
@@ -1458,7 +1464,7 @@ fn opt_matches_evaluator_across_150_random_lir_programs() {
         let v = verify(view).map_err(|why| Broke::Harness(format!("verify: {why:?}")))?;
         let want = match eval::run_in(view, &args, FUEL, Global) {
             Ok(Outcome::Returned(vals)) => match vals.as_slice() {
-                [Val::Int(n)] => *n as u64,
+                [Val::Int(n)] => n.truncate_to::<u64>(),
                 [] | [Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }] | [_, _, ..] => return Ok(()),
             },
             Ok(Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) | Err(_) => return Ok(()),
@@ -1468,8 +1474,8 @@ fn opt_matches_evaluator_across_150_random_lir_programs() {
         let mut regs = [0u64; 4];
         for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
             let Val::Int(bits) = *arg else { return Ok(()) };
-            let width = view.ty(Value(inst as u32)).bits(64);
-            regs[at] = bits as u64 | (garbage & !mask(width));
+            let width = view.ty(Value(u32::try_from(inst).unwrap())).bits(64);
+            regs[at] = bits.truncate_to::<u64>() | (garbage & !mask(width));
         }
 
         // 1. Test Optimizer standalone (native fused A64 emitter) whenever in subset.
@@ -1592,7 +1598,7 @@ fn opt_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_hard
         .unwrap()
         {
             Outcome::Returned(vals) => match vals[0] {
-                Val::Int(n) => n as u64,
+                Val::Int(n) => n.truncate_to::<u64>(),
                 Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
@@ -1649,25 +1655,25 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
     let x = b.param(Ty::I64);
     let y = b.param(Ty::I64);
 
-    let mut live = with alloc = test_alloc() { CapVec::with_capacity(32) };
+    let mut live = with alloc = test_alloc() { crate::scratch_vec(CapVec::with_capacity(32)) };
     for k in 0..32u64 {
         let c1 = b.iconst(Ty::I64, (k * 7 + 3).into());
         let c2 = b.iconst(Ty::I64, (k * 13 + 5).into());
         let p = b.binary(Op::Mul, Flags::NONE, x, c1);
         let q = b.binary(Op::Add, Flags::NONE, p, y);
         let v = b.binary(Op::Xor, Flags::NONE, q, c2);
-        with alloc = test_alloc() { live.push(v); }
+        with alloc = test_alloc() { live.0.push(v); }
     }
     // Keep all 32 values simultaneously live by consuming them in reverse + interleaved order,
     // including a 3-operand fused `madd` on spilled values and a `select` on spilled values!
-    let mut acc = live[31];
+    let mut acc = live.as_slice()[31];
     for k in (0..31).rev() {
-        let prod = b.binary(Op::Mul, Flags::NONE, live[k], live[(k + 17) % 32]);
+        let prod = b.binary(Op::Mul, Flags::NONE, live.as_slice()[k], live.as_slice()[(k + 17) % 32]);
         acc = b.binary(Op::Add, Flags::NONE, prod, acc);
     }
-    let cond = b.icmp(IntCond::Ult, live[0], live[31]);
-    let out = b.select(Flags::NONE, cond, acc, live[29]);
-    with alloc = test_alloc() { live.free(); }
+    let cond = b.icmp(IntCond::Ult, live.as_slice()[0], live.as_slice()[31]);
+    let out = b.select(Flags::NONE, cond, acc, live.as_slice()[29]);
+    drop(live);
     b.ret(&[out]);
 
     let func = b.finish_checked().unwrap();
@@ -1697,7 +1703,7 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
         .unwrap()
         {
             Outcome::Returned(vals) => match vals[0] {
-                Val::Int(n) => n as u64,
+                Val::Int(n) => n.truncate_to::<u64>(),
                 Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
@@ -1721,20 +1727,20 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
     let n = b2.param(Ty::I64);
     let seed = b2.param(Ty::I64);
     let zero = b2.iconst(Ty::I64, 0);
-    let mut init_args = with alloc = test_alloc() { CapVec::with_capacity(31) };
-    with alloc = test_alloc() { init_args.push(zero); }
+    let mut init_args = with alloc = test_alloc() { crate::scratch_vec(CapVec::with_capacity(31)) };
+    with alloc = test_alloc() { init_args.0.push(zero); }
     for k in 0..30u64 {
         let ck = b2.iconst(Ty::I64, (k + 1).into());
-        with alloc = test_alloc() { init_args.push(b2.binary(Op::Add, Flags::NONE, seed, ck)); }
+        with alloc = test_alloc() { init_args.0.push(b2.binary(Op::Add, Flags::NONE, seed, ck)); }
     }
-    b2.jump((header, &init_args));
-    with alloc = test_alloc() { init_args.free(); }
+    b2.jump((header, init_args.as_slice()));
+    drop(init_args);
 
     b2.begin(header);
     let iter = b2.param(Ty::I64);
-    let mut ring = with alloc = test_alloc() { CapVec::with_capacity(30) };
+    let mut ring = with alloc = test_alloc() { crate::scratch_vec(CapVec::with_capacity(30)) };
     for _ in 0..30 {
-        with alloc = test_alloc() { ring.push(b2.param(Ty::I64)); }
+        with alloc = test_alloc() { ring.0.push(b2.param(Ty::I64)); }
     }
     let cont = b2.icmp(IntCond::Ult, iter, n);
     b2.br(Flags::NONE, cont, (body, &[]), (exit, &[]));
@@ -1743,22 +1749,22 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
     let one = b2.iconst(Ty::I64, 1);
     let next_iter = b2.binary(Op::Add, Flags::NONE, iter, one);
     // Rotate all 30 values cyclically (guaranteed spill-to-spill cycle!) while mixing `ring[0] + ring[29]`.
-    let mixed = b2.binary(Op::Add, Flags::NONE, ring[0], ring[29]);
-    let mut next_args = with alloc = test_alloc() { CapVec::with_capacity(31) };
-    with alloc = test_alloc() { next_args.push(next_iter); }
+    let mixed = b2.binary(Op::Add, Flags::NONE, ring.as_slice()[0], ring.as_slice()[29]);
+    let mut next_args = with alloc = test_alloc() { crate::scratch_vec(CapVec::with_capacity(31)) };
+    with alloc = test_alloc() { next_args.0.push(next_iter); }
     for k in 1..30 {
-        with alloc = test_alloc() { next_args.push(ring[k]); }
+        with alloc = test_alloc() { next_args.0.push(ring.as_slice()[k]); }
     }
-    with alloc = test_alloc() { next_args.push(mixed); }
-    b2.jump((header, &next_args));
-    with alloc = test_alloc() { next_args.free(); }
+    with alloc = test_alloc() { next_args.0.push(mixed); }
+    b2.jump((header, next_args.as_slice()));
+    drop(next_args);
 
     b2.begin(exit);
-    let mut total = ring[0];
-    for &r in &ring[1..] {
+    let mut total = ring.as_slice()[0];
+    for &r in &ring.as_slice()[1..] {
         total = b2.binary(Op::Xor, Flags::NONE, total, r);
     }
-    with alloc = test_alloc() { ring.free(); }
+    drop(ring);
     b2.ret(&[total]);
 
     let func2 = b2.finish_checked().unwrap();
@@ -1778,7 +1784,7 @@ fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_
         .unwrap()
         {
             Outcome::Returned(vals) => match vals[0] {
-                Val::Int(x) => x as u64,
+                Val::Int(x) => x.truncate_to::<u64>(),
                 Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
@@ -1806,7 +1812,7 @@ fn opt_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_har
     let y = b.param(Ty::F64);
     let z = b.param(Ty::F64);
 
-    let half = b.fconst(Ty::F64, (0.5f64).to_bits() as u128);
+    let half = b.fconst(Ty::F64, u128::from((0.5f64).to_bits()));
     // Strict IEEE ops:
     let sum = b.binary(Op::Fadd, Flags::NONE, x, y);
     let diff = b.binary(Op::Fsub, Flags::NONE, sum, half);
@@ -1882,7 +1888,7 @@ fn opt_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_har
     let si = b2.param(Ty::I32);
     let ui = b2.param(Ty::I64);
 
-    let c32 = b2.fconst(Ty::F32, (2.5f32).to_bits() as u128);
+    let c32 = b2.fconst(Ty::F32, u128::from((2.5f32).to_bits()));
     let s_as_f32 = b2.convert(Op::SitoFp, Flags::NONE, Ty::F32, si);
     let f32_sum = b2.binary(Op::Fadd, Flags::NONE, fa, s_as_f32);
     let f32_mul = b2.binary(Op::Fmul, Flags::NONE, f32_sum, c32);
@@ -1895,7 +1901,7 @@ fn opt_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_har
     let raw64 = b2.convert(Op::Zext, Flags::NONE, Ty::I64, raw_bits);
     let sat16 = b2.convert(Op::FptoSi, Flags::NONE, Ty::I16, d_sum);
     let sat64 = b2.convert(Op::Zext, Flags::NONE, Ty::I64, sat16);
-    let zero_f = b2.fconst(Ty::F64, (0.0f64).to_bits() as u128);
+    let zero_f = b2.fconst(Ty::F64, u128::from((0.0f64).to_bits()));
     let is_pos = b2.fcmp(FloatCond::Ogt, d_sum, zero_f);
     b2.br(Flags::NONE, is_pos, (t_blk, &[]), (f_blk, &[]));
 
@@ -1924,9 +1930,9 @@ fn opt_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_har
         let expected = match eval::run_in(
             func2.view(),
             &[
-                Val::Int(fv.to_bits() as u128),
-                Val::Int((sv as u32) as u128),
-                Val::Int(uv as u128),
+                Val::Int(u128::from(fv.to_bits())),
+                Val::Int(u128::from(sv.cast_unsigned())),
+                Val::Int(u128::from(uv)),
             ],
             100_000,
             Global,
@@ -1934,7 +1940,7 @@ fn opt_scalar_fp_f32_f64_fmadd_fmsub_conversions_and_fcmp_match_evaluator_on_har
         .unwrap()
         {
             Outcome::Returned(vals) => match vals[0] {
-                Val::Int(n) => n as u64,
+                Val::Int(n) => n.truncate_to::<u64>(),
                 Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => panic!("non-int"),
             },
             other => panic!("unexpected {other:?}"),
@@ -1951,8 +1957,8 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     }
 
     static TEST_STATIC_VAL: u64 = 0x1122_3344_5566_7788;
-    let static_val_addr = u64::try_from(core::ptr::addr_of!(TEST_STATIC_VAL) as usize).unwrap_or(0);
-    let func_target_addr = u64::try_from(add_triple as *const () as usize).unwrap_or(0);
+    let static_val_addr = addr_u64(core::ptr::addr_of!(TEST_STATIC_VAL));
+    let func_target_addr = addr_u64(add_triple as *const ());
 
     struct ExtNames;
     impl Names for ExtNames {
@@ -2056,17 +2062,17 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     let sym = Symbol::of_name("blaze-emit opt ext test");
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(code_bytes, relro_len + align + 24, |code, data| {
-        let skip = (align - data.as_ptr() as usize % align) % align;
+        let skip = (align - data.as_ptr().addr() % align) % align;
         let got_off = (skip + relro_len + 7) & !7;
         data[got_off..got_off + 8].copy_from_slice(&static_val_addr.to_le_bytes());
         data[got_off + 8..got_off + 16].copy_from_slice(&func_target_addr.to_le_bytes());
-        let data_base = u64::try_from(data.as_ptr() as usize).unwrap_or(0);
+        let data_base = addr_u64(data.as_ptr());
         let static_got = data_base + u64::try_from(got_off).unwrap_or(0);
         let func_got = static_got + 8;
         let relro = &mut data[skip..skip + relro_len];
         let at = At {
-            code: u64::try_from(code.as_ptr() as usize).unwrap_or(0),
-            relro: u64::try_from(relro.as_ptr() as usize).unwrap_or(0),
+            code: addr_u64(code.as_ptr()),
+            relro: addr_u64(relro.as_ptr()),
         };
         let mut words = ExtWords { static_got, func_got };
         done = blaze_tier::record::place(&rec_view, sym, at, &mut words, code, relro);
@@ -2124,17 +2130,17 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     let mut done_c: Result<(), PlaceError> = Ok(());
     let align_c = (1usize << view_c.relro_align()).max(8);
     let exec_c = Executable::written(view_c.code().len(), view_c.relro().len() + align_c + 24, |code, data| {
-        let skip = (align_c - data.as_ptr() as usize % align_c) % align_c;
+        let skip = (align_c - data.as_ptr().addr() % align_c) % align_c;
         let got_off = (skip + view_c.relro().len() + 7) & !7;
         data[got_off..got_off + 8].copy_from_slice(&static_val_addr.to_le_bytes());
         data[got_off + 8..got_off + 16].copy_from_slice(&func_target_addr.to_le_bytes());
-        let data_base = u64::try_from(data.as_ptr() as usize).unwrap_or(0);
+        let data_base = addr_u64(data.as_ptr());
         let static_got = data_base + u64::try_from(got_off).unwrap_or(0);
         let func_got = static_got + 8;
         let relro = &mut data[skip..skip + view_c.relro().len()];
         let at = At {
-            code: u64::try_from(code.as_ptr() as usize).unwrap_or(0),
-            relro: u64::try_from(relro.as_ptr() as usize).unwrap_or(0),
+            code: addr_u64(code.as_ptr()),
+            relro: addr_u64(relro.as_ptr()),
         };
         let mut words = ExtCWords { static_got, func_got };
         done_c = place(&view_c, sym, at, &mut words, code, relro);
@@ -2255,22 +2261,22 @@ pub(super) mod std_readiness_tests {
                     return Some(self.page);
                 }
                 if s == Symbol::of_name("memcpy") {
-                    return Some(memcpy as *const () as usize as u64);
+                    return Some(addr_u64(memcpy as *const ()));
                 }
                 if s == Symbol::of_name("memmove") {
-                    return Some(memmove as *const () as usize as u64);
+                    return Some(addr_u64(memmove as *const ()));
                 }
                 if s == Symbol::of_name("memset") {
-                    return Some(memset as *const () as usize as u64);
+                    return Some(addr_u64(memset as *const ()));
                 }
                 if s == Symbol::of_name("memcmp") {
-                    return Some(memcmp as *const () as usize as u64);
+                    return Some(addr_u64(memcmp as *const ()));
                 }
                 if s == Symbol::of_name("fmod") {
-                    return Some(fmod as *const () as usize as u64);
+                    return Some(addr_u64(fmod as *const ()));
                 }
                 if s == Symbol::of_name("fmodf") {
-                    return Some(fmodf as *const () as usize as u64);
+                    return Some(addr_u64(fmodf as *const ()));
                 }
                 for name in [
                     c"__udivti3",
@@ -2290,7 +2296,7 @@ pub(super) mod std_readiness_tests {
                         use blaze_sys::posix::thread::{RTLD_DEFAULT, dlsym};
                         // SAFETY: the name is NUL-terminated and the search handle is valid.
                         let address = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
-                        return (!address.is_null()).then_some(address as usize as u64);
+                        return (!address.is_null()).then_some(addr_u64(address));
                     }
                 }
             }
@@ -2305,7 +2311,7 @@ pub(super) mod std_readiness_tests {
             self.next_slot += 1;
             let slot = &mut self.got[offset..offset + 8];
             slot.copy_from_slice(&addr.to_le_bytes());
-            Ok(slot.as_ptr() as u64)
+            Ok(addr_u64(slot.as_ptr()))
         }
 
         fn value(&mut self, target: Target) -> Result<u64, ImageError> {
@@ -2335,16 +2341,16 @@ pub(super) mod std_readiness_tests {
         let sym = Symbol::of_name("opt_std_test");
         let mut done: Result<(), PlaceError> = Ok(());
         let exec = Executable::written(code_bytes, 8192 + relro_len + align + got_bytes + 8, |code, data| {
-            let poll_skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
+            let poll_skip = (4096 - data.as_ptr().addr() % 4096) % 4096;
             let (poll_and_pad, after_poll) = data.split_at_mut(poll_skip + 4096);
             let poll = &mut poll_and_pad[poll_skip..];
             poll.fill(0);
-            let skip = (align - after_poll.as_ptr() as usize % align) % align;
+            let skip = (align - after_poll.as_ptr().addr() % align) % align;
             let (relro, rest) = after_poll[skip..].split_at_mut(relro_len);
-            let got_skip = (8 - rest.as_ptr() as usize % 8) % 8;
+            let got_skip = (8 - rest.as_ptr().addr() % 8) % 8;
             let got_slice = &mut rest[got_skip..got_skip + got_bytes];
-            let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
-            let mut words = SymWords::new(got_slice, extra, poll.as_ptr() as u64);
+            let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
+            let mut words = SymWords::new(got_slice, extra, addr_u64(poll.as_ptr()));
             done = place(&view, sym, at, &mut words, code, relro);
         })
         .expect("exec");
@@ -2382,7 +2388,7 @@ pub(super) mod std_readiness_tests {
         let em = Optimizer::standalone().emit(verify(bulk_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc).unwrap();
         let (ex, _slots) = load_exec_with_syms(em, &[]);
         let f_bulk: extern "C" fn(*mut u8, *const u8, u64) -> i32 = unsafe { ex.as_fn() };
-        let src: [u8; 400] = core::array::from_fn(|i| ((i * 37 + 11) & 0xff) as u8);
+        let src: [u8; 400] = core::array::from_fn(|i| (i * 37 + 11).truncate_to::<u8>());
         let mut dst = [0u8; 400];
         let cmp = f_bulk(dst.as_mut_ptr(), src.as_ptr(), 400);
         assert_eq!(cmp, 0, "dynamic memcpy + overlapping memmove + memcmp mismatch!");
@@ -2435,46 +2441,46 @@ pub(super) mod std_readiness_tests {
         byval_param.kind = ParamKind::Byval;
         byval_param.facts = Facts { size: 48, align: 3, ..Facts::default() };
 
-        let mut callee_params: CapVec<Param> = CapVec::new();
+        let mut callee_params = crate::guard_scratch(CapVec::new(), alloc);
         for _ in 0..10 {
-            with alloc = alloc { callee_params.push(Param::of(Ty::I64)); }
+            with alloc = alloc { callee_params.0.push(Param::of(Ty::I64)); }
         }
-        with alloc = alloc { callee_params.push(byval_param); }
+        with alloc = alloc { callee_params.0.push(byval_param); }
         for _ in 0..10 {
-            with alloc = alloc { callee_params.push(Param::of(Ty::F64)); }
+            with alloc = alloc { callee_params.0.push(Param::of(Ty::F64)); }
         }
 
         let callee_fn = {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
-            let sig = b.sig(Conv::C, Variadic::No, &callee_params, &[Param::of(Ty::I64)]);
+            let sig = b.sig(Conv::C, Variadic::No, callee_params.as_slice(), &[Param::of(Ty::I64)]);
             b.set_signature(sig);
             let e = b.create_block(BlockKind::Normal);
             b.begin(e);
-            let mut gprs = CapVec::new();
+            let mut gprs = crate::guard_scratch(CapVec::new(), alloc);
             for _ in 0..10 {
-                with alloc = alloc { gprs.push(b.param(Ty::I64)); }
+                with alloc = alloc { gprs.0.push(b.param(Ty::I64)); }
             }
             let bv_ptr = b.param(Ty::PTR);
-            let mut fps = CapVec::new();
+            let mut fps = crate::guard_scratch(CapVec::new(), alloc);
             for _ in 0..10 {
-                with alloc = alloc { fps.push(b.param(Ty::F64)); }
+                with alloc = alloc { fps.0.push(b.param(Ty::F64)); }
             }
-            let mut sum = gprs[0];
-            for &g in &gprs[1..] {
+            let mut sum = gprs.as_slice()[0];
+            for &g in &gprs.as_slice()[1..] {
                 sum = b.binary(Op::Add, Flags::NONE, sum, g);
             }
-            with alloc = alloc { gprs.free(); }
+            drop(gprs);
             for k in 0..6i32 {
                 let field = b.load(Ty::I64, Flags::NONE, bv_ptr, k * 8, MemAttrs::default());
                 sum = b.binary(Op::Add, Flags::NONE, sum, field);
             }
             let poison = b.iconst(Ty::I64, 0xdead);
             b.store(Flags::NONE, poison, bv_ptr, 0, MemAttrs::default());
-            let mut fsum = fps[0];
-            for &fv in &fps[1..] {
+            let mut fsum = fps.as_slice()[0];
+            for &fv in &fps.as_slice()[1..] {
                 fsum = b.binary(Op::Fadd, Flags::NONE, fsum, fv);
             }
-            with alloc = alloc { fps.free(); }
+            drop(fps);
             let fi = b.convert(Op::FptoSi, Flags::NONE, Ty::I64, fsum);
             let total = b.binary(Op::Add, Flags::NONE, sum, fi);
             b.ret(&[total]);
@@ -2490,25 +2496,25 @@ pub(super) mod std_readiness_tests {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let csig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
             b.set_signature(csig);
-            let target_sig = b.sig(Conv::C, Variadic::No, &callee_params, &[Param::of(Ty::I64)]);
+            let target_sig = b.sig(Conv::C, Variadic::No, callee_params.as_slice(), &[Param::of(Ty::I64)]);
             let target_ref = b.reference(RefKind::Func, 0);
             let e = b.create_block(BlockKind::Normal);
             b.begin(e);
             let src_struct = b.param(Ty::PTR);
-            let mut args = CapVec::new();
-            for k in 1u64..=10 {
-                with alloc = alloc { args.push(b.iconst(Ty::I64, u128::from(k * 10))); }
+            let mut args = crate::guard_scratch(CapVec::new(), alloc);
+            for k in 1u32..=10 {
+                with alloc = alloc { args.0.push(b.iconst(Ty::I64, u128::from(k * 10))); }
             }
-            with alloc = alloc { args.push(src_struct); }
-            for k in 1u64..=10 {
-                with alloc = alloc { args.push(b.fconst(Ty::F64, u128::from(((k as f64) * 2.0).to_bits()))); }
+            with alloc = alloc { args.0.push(src_struct); }
+            for k in 1u32..=10 {
+                with alloc = alloc { args.0.push(b.fconst(Ty::F64, u128::from((f64::from(k) * 2.0).to_bits()))); }
             }
-            let r = b.call(Flags::NONE, target_ref, target_sig, &args);
-            with alloc = alloc { args.free(); }
+            let r = b.call(Flags::NONE, target_ref, target_sig, args.as_slice());
+            drop(args);
             b.ret(&[r]);
             b.finish_checked().unwrap()
         };
-        with alloc = alloc { callee_params.free(); }
+        drop(callee_params);
         let caller_em = Optimizer::standalone()
             .emit(verify(caller_fn.view()).unwrap(), &CalleeName(callee_sym), MAC_ARM64, alloc)
             .unwrap();
@@ -2676,7 +2682,7 @@ pub(super) mod std_readiness_tests {
         assert_eq!(rows.row(0).action, Action::Continue);
         assert_eq!(rows.row(0).landing, 0);
         assert_eq!(rows.row(1).action, Action::Cleanup);
-        assert!(rows.row(1).landing > 0 && rows.row(1).landing < view.code().len() as u32);
+        assert!(rows.row(1).landing > 0 && rows.row(1).landing < u32::try_from(view.code().len()).unwrap());
         assert_eq!(rows.row(2).action, Action::Continue);
         assert_eq!(rows.row(2).landing, 0);
     }
@@ -2725,12 +2731,13 @@ pub(super) mod std_readiness_tests {
         assert!(view.is_x86_64());
         assert!(view.unwind().is_ok(), "x64 unwind table must validate");
 
-        let mut code = with alloc = alloc { CapVec::from_elem(0u8, view.code().len()) };
-        let mut relro = with alloc = alloc { CapVec::from_elem(0u8, view.relro().len()) };
+        let mut code = with alloc = alloc { crate::scratch_vec(CapVec::from_elem(0u8, view.code().len())) };
+        let mut relro = with alloc = alloc { crate::scratch_vec(CapVec::from_elem(0u8, view.relro().len())) };
         let at = At { code: 0x1_0010_0000, relro: 0x1_0020_0000 };
-        blaze_tier::record::place_resolved(&view, Symbol::of_name("x64_fn"), at, &mut X64Words, &mut code, &mut relro, &[])
-            .expect("x86-64 bzcode10 must relocate cleanly via place_resolved");
-        with alloc = alloc { code.free(); relro.free(); }
+        blaze_tier::record::place_resolved(
+            &view, Symbol::of_name("x64_fn"), at, &mut X64Words, code.as_mut_slice(), relro.as_mut_slice(), &[],
+        )
+        .expect("x86-64 bzcode10 must relocate cleanly via place_resolved");
     }
 
     /// Regression test for the `block_buffer::BlockBuffer::len128_padding_be` SIGSEGV on macOS:
@@ -2850,17 +2857,17 @@ pub(super) mod std_readiness_tests {
             b.set_signature(sig);
             let e = b.create_block(BlockKind::Normal);
             b.begin(e);
-            let mut gprs = CapVec::new();
+            let mut gprs = crate::guard_scratch(CapVec::new(), alloc);
             for _ in 0..7 {
-                with alloc = alloc { gprs.push(b.param(Ty::I64)); }
+                with alloc = alloc { gprs.0.push(b.param(Ty::I64)); }
             }
             let w = b.param(Ty::I128);
             let tail = b.param(Ty::I64);
-            let mut sum = gprs[0];
-            for &p in &gprs[1..] {
+            let mut sum = gprs.as_slice()[0];
+            for &p in &gprs.as_slice()[1..] {
                 sum = b.binary(Op::Add, Flags::NONE, sum, p);
             }
-            with alloc = alloc { gprs.free(); }
+            drop(gprs);
             let sum = b.binary(Op::Add, Flags::NONE, sum, tail);
             let z = b.convert(Op::Zext, Flags::NONE, Ty::I128, sum);
             let out = b.binary(Op::Add, Flags::NONE, w, z);
@@ -2957,15 +2964,15 @@ pub(super) mod std_readiness_tests {
         let em_unscaled = Optimizer::standalone()
             .emit(verify(unscaled_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
             .expect("Optimizer emits unscaled MemUxtwIdx load");
-        let mut words_unscaled = CapVec::new();
+        let mut words_unscaled = crate::guard_scratch(CapVec::new(), alloc);
         for c in em_unscaled.code.as_slice().chunks_exact(4) {
-            with alloc = alloc { words_unscaled.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
+            with alloc = alloc { words_unscaled.0.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
         }
         assert!(
-            words_unscaled.iter().any(|&w| (w & 0x3fe0_fc00) == 0x3860_4800),
+            words_unscaled.as_slice().iter().any(|&w| (w & 0x3fe0_fc00) == 0x3860_4800),
             "expected folded `ldr [rn, wm, uxtw]` instruction, got: {:#x?}", words_unscaled.as_slice()
         );
-        with alloc = alloc { words_unscaled.free(); }
+        drop(words_unscaled);
         let (ex_unscaled, _k1) = load_exec_with_syms(em_unscaled, &[]);
         // Both fixtures take i32. Set the unspecified upper bits of x1 through the
         // register harness without inventing a C signature with a u64 argument.
@@ -2973,7 +2980,7 @@ pub(super) mod std_readiness_tests {
         let mut buf = [0u8; 32];
         buf[5..13].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
         assert_eq!(
-            call(&ex_unscaled, [buf.as_ptr() as u64, 0xDEAD_BEEF_0000_0005, 0, 0]),
+            call(&ex_unscaled, [addr_u64(buf.as_ptr()), 0xDEAD_BEEF_0000_0005, 0, 0]),
             0x1122_3344_5566_7788u64,
             "unscaled UXTW load must zero-extend low 32 bits of index"
         );
@@ -3003,19 +3010,19 @@ pub(super) mod std_readiness_tests {
         let em_scaled = Optimizer::standalone()
             .emit(verify(scaled_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
             .expect("Optimizer emits scaled MemUxtwIdx load");
-        let mut words_scaled = CapVec::new();
+        let mut words_scaled = crate::guard_scratch(CapVec::new(), alloc);
         for c in em_scaled.code.as_slice().chunks_exact(4) {
-            with alloc = alloc { words_scaled.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
+            with alloc = alloc { words_scaled.0.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
         }
         assert!(
-            words_scaled.iter().any(|&w| (w & 0x3fe0_fc00) == 0x3860_5800),
+            words_scaled.as_slice().iter().any(|&w| (w & 0x3fe0_fc00) == 0x3860_5800),
             "expected folded `ldr wt, [rn, wm, uxtw #2]` instruction, got: {:#x?}", words_scaled.as_slice()
         );
-        with alloc = alloc { words_scaled.free(); }
+        drop(words_scaled);
         let (ex_scaled, _k2) = load_exec_with_syms(em_scaled, &[]);
         let table = [10u32, 20, 30, 40, 0xCAFE_BABE, 60, 70, 80];
         assert_eq!(
-            call(&ex_scaled, [table.as_ptr() as u64, 0xFFFF_0000_0000_0004, 0, 0]) as u32,
+            call(&ex_scaled, [addr_u64(table.as_ptr()), 0xFFFF_0000_0000_0004, 0, 0]).truncate_to::<u32>(),
             0xCAFE_BABE,
             "scaled UXTW #2 load must zero-extend low 32 bits and scale by 4"
         );
@@ -3024,10 +3031,10 @@ pub(super) mod std_readiness_tests {
     #[test]
     fn opt_ubfx_and_loop_align() {
         let alloc = blaze_own::testing::heap().alloc();
-        let decode_words = |bytes: &[u8]| -> CapVec<u32> {
-            let mut out = with alloc = alloc { CapVec::with_capacity(bytes.len() / 4) };
+        let decode_words = |bytes: &[u8]| {
+            let mut out = with alloc = alloc { crate::scratch_vec(CapVec::with_capacity(bytes.len() / 4)) };
             for c in bytes.chunks_exact(4) {
-                with alloc = alloc { out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
+                with alloc = alloc { out.0.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]])); }
             }
             out
         };
@@ -3053,10 +3060,10 @@ pub(super) mod std_readiness_tests {
         let words_ubfx = decode_words(em_ubfx.code.as_slice());
         // `ubfx xd, xn, #10, #10` = `ubfm xd, xn, #10, #19` = `0xd340_0000 | (10 << 16) | (19 << 10) = 0xd34a_4c00`.
         assert!(
-            words_ubfx.iter().any(|&w| (w & 0xffff_fc00) == 0xd34a_4c00),
+            words_ubfx.as_slice().iter().any(|&w| (w & 0xffff_fc00) == 0xd34a_4c00),
             "expected fused `ubfx xd, xn, #10, #10` instruction, got: {:#x?}", words_ubfx.as_slice()
         );
-        with alloc = alloc { words_ubfx.free(); }
+        drop(words_ubfx);
         let (ex_ubfx, _k1) = load_exec_with_syms(em_ubfx, &[]);
         let f_ubfx: extern "C" fn(u64) -> u64 = unsafe { ex_ubfx.as_fn() };
         for &x in &[0u64, u64::MAX, 0xDEAD_BEEF_CAFE_BABE, 0x3FFu64 << 10, 1u64 << 9, 1u64 << 20] {
@@ -3077,7 +3084,7 @@ pub(super) mod std_readiness_tests {
             b.begin(entry);
             let dst = b.param(Ty::I64);
             let src = b.param(Ty::I64);
-            let hi_mask = b.iconst(Ty::I64, (!0xFFu64) as u128);
+            let hi_mask = b.iconst(Ty::I64, u128::from(!0xFFu64));
             let lo_mask = b.iconst(Ty::I64, 0xFF);
             let dst_hi = b.binary(Op::And, Flags::NONE, dst, hi_mask);
             let src_lo = b.binary(Op::And, Flags::NONE, src, lo_mask);
@@ -3091,10 +3098,10 @@ pub(super) mod std_readiness_tests {
         let words_bfxil = decode_words(em_bfxil.code.as_slice());
         // `bfxil xd, xn, #0, #8` = `bfm xd, xn, #0, #7` = `0xb340_0000 | (0 << 16) | (7 << 10) = 0xb340_1c00`.
         assert!(
-            words_bfxil.iter().any(|&w| (w & 0xffff_fc00) == 0xb340_1c00),
+            words_bfxil.as_slice().iter().any(|&w| (w & 0xffff_fc00) == 0xb340_1c00),
             "expected fused `bfxil xd, xn, #0, #8` instruction, got: {:#x?}", words_bfxil.as_slice()
         );
-        with alloc = alloc { words_bfxil.free(); }
+        drop(words_bfxil);
         let (ex_bfxil, _k2) = load_exec_with_syms(em_bfxil, &[]);
         let f_bfxil: extern "C" fn(u64, u64) -> u64 = unsafe { ex_bfxil.as_fn() };
         for &(d, s) in &[
@@ -3119,7 +3126,7 @@ pub(super) mod std_readiness_tests {
             let s8 = b.iconst(Ty::I64, 8);
             let s32 = b.iconst(Ty::I64, 32);
             let lo_mask = b.iconst(Ty::I64, 0xfff);
-            let hi_mask = b.iconst(Ty::I64, (!0xfffu64) as u128);
+            let hi_mask = b.iconst(Ty::I64, u128::from(!0xfffu64));
             let sh_lo = b.binary(Op::Lshr, Flags::NONE, dev, s8);
             let lo = b.binary(Op::And, Flags::NONE, sh_lo, lo_mask);
             let sh_hi = b.binary(Op::Lshr, Flags::NONE, dev, s32);
@@ -3135,7 +3142,7 @@ pub(super) mod std_readiness_tests {
         let (ex_major, _k2b) = load_exec_with_syms(em_major, &[]);
         let f_major: extern "C" fn(u64) -> u32 = unsafe { ex_major.as_fn() };
         for &dev in &[0u64, u64::MAX, 0x0000_0008_0000_0100u64, 0x1234_5678_9ABC_DEF0u64] {
-            let want = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32;
+            let want = u32::try_from(((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)).unwrap();
             assert_eq!(f_major(dev), want, "major mismatch for dev={dev:#x}");
         }
 
@@ -3177,20 +3184,20 @@ pub(super) mod std_readiness_tests {
             .expect("Optimizer emits aligned loop");
         let words_loop = decode_words(em_loop.code.as_slice());
         let mut saw_back_branch = false;
-        for (idx, &w) in words_loop.iter().enumerate() {
+        for (idx, &w) in words_loop.as_slice().iter().enumerate() {
             let delta = if (w & 0xfc00_0000) == 0x1400_0000 {
                 // `b <imm26>`
-                Some(((w & 0x03ff_ffff) as i32) << 6 >> 6)
+                Some((w & 0x03ff_ffff).cast_signed() << 6 >> 6)
             } else if (w & 0xff00_0010) == 0x5400_0000 || (w & 0x7e00_0000) == 0x3400_0000 {
                 // `b.cond <imm19>` or `cbz`/`cbnz <imm19>`
-                Some((((w >> 5) & 0x7_ffff) as i32) << 13 >> 13)
+                Some(((w >> 5) & 0x7_ffff).cast_signed() << 13 >> 13)
             } else {
                 None
             };
             if let Some(d) = delta {
                 if d < 0 {
-                    let target_w = (idx as isize + d as isize) as usize;
-                    if words_loop[target_w] == 0xd65f_03c0 {
+                    let target_w = idx.checked_sub(usize::try_from(d.unsigned_abs()).unwrap()).unwrap();
+                    if words_loop.as_slice()[target_w] == 0xd65f_03c0 {
                         // Skip tail jump to shared `ret` epilogue (not a loop header).
                         continue;
                     }
@@ -3204,7 +3211,7 @@ pub(super) mod std_readiness_tests {
             }
         }
         assert!(saw_back_branch, "expected at least one backward loop branch in {:#x?}", words_loop.as_slice());
-        with alloc = alloc { words_loop.free(); }
+        drop(words_loop);
         let (ex_loop, _k3) = load_exec_with_syms(em_loop, &[]);
         let f_loop: extern "C" fn(u64) -> u64 = unsafe { ex_loop.as_fn() };
         for &n in &[0u64, 1, 5, 32, 200] {
@@ -3302,7 +3309,7 @@ pub(super) mod std_readiness_tests {
             // Create 32 simultaneously live values to force GPR spills alongside the 40 KiB slot.
             let mut live = [x; 32];
             for (i, slot_v) in live.iter_mut().enumerate() {
-                let c = b.iconst(Ty::I64, (i as u128) + 3);
+                let c = b.iconst(Ty::I64, i.widen_to::<u128>() + 3);
                 let v = b.binary(Op::Mul, Flags::NONE, x, c);
                 let w = b.binary(Op::Add, Flags::NONE, v, c);
                 *slot_v = w;
@@ -3465,7 +3472,7 @@ pub(super) mod std_readiness_tests {
         };
 
         let packed2 = crate::pass::frame::pack_slots(func2.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
-        assert_ne!(packed2.slot_at[0], packed2.slot_at[1], "live slots must not overlap");
+        assert_ne!(packed2.slot_at.as_slice()[0], packed2.slot_at.as_slice()[1], "live slots must not overlap");
         let code2 = crate::tests::emitted(func2.view(), &[]).expect("emits");
         let exec2 = crate::tests::run::place(&code2, |_: crate::Fixup| 0);
         // SAFETY: `func2` has signature `extern "C" fn() -> u64`.
@@ -3574,7 +3581,7 @@ pub(super) mod std_readiness_tests {
 
         let packed = crate::pass::frame::pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
         assert_ne!(
-            packed.slot_at[0], packed.slot_at[1],
+            packed.slot_at.as_slice()[0], packed.slot_at.as_slice()[1],
             "loop-carried live slots must never share an offset"
         );
         let code = crate::tests::emitted(func.view(), &[]).expect("emits");
@@ -3599,34 +3606,34 @@ pub(super) mod std_readiness_tests {
             let entry = b.create_block(BlockKind::Normal);
             b.begin(entry);
             let zero = b.iconst(Ty::I64, 0);
-            let mut ptrs = with alloc = alloc { CapVec::with_capacity(n_slots) };
+            let mut ptrs = with alloc = alloc { crate::scratch_vec(CapVec::with_capacity(n_slots)) };
             for _ in 0..n_slots {
                 let s = b.slot(8, 3, SlotKind::Named);
                 let p = b.slot_addr(s);
                 b.store(Flags::NONE, zero, p, 0, MemAttrs::aligned(3));
-                with alloc = alloc { ptrs.push(p); }
+                with alloc = alloc { ptrs.0.push(p); }
             }
             let mut acc = zero;
-            for &p in ptrs.iter() {
+            for &p in ptrs.as_slice().iter() {
                 let v = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
                 acc = b.binary(Op::Add, Flags::NONE, acc, v);
             }
-            with alloc = alloc { ptrs.free(); }
+            drop(ptrs);
             b.ret(&[acc]);
             b.finish_checked().unwrap()
         };
 
         let packed_big = crate::pass::frame::pack_slots(func_big.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs 2048 slots");
-        assert_eq!(packed_big.end, (n_slots as u64) * 8);
-        let mut seen = with alloc = alloc { CapVec::with_capacity(n_slots) };
-        for &off in packed_big.slot_at.iter() {
-            with alloc = alloc { seen.push(off); }
+        assert_eq!(packed_big.end, n_slots.widen_to::<u64>() * 8);
+        let mut seen = with alloc = alloc { crate::scratch_vec(CapVec::with_capacity(n_slots)) };
+        for &off in packed_big.slot_at.as_slice().iter() {
+            with alloc = alloc { seen.0.push(off); }
         }
-        seen.sort_unstable();
-        for (i, &off) in seen.iter().enumerate() {
-            assert_eq!(off, (i as u32) * 8, "every mutually-live slot must get a unique 8-byte offset");
+        seen.as_mut_slice().sort_unstable();
+        for (i, &off) in seen.as_slice().iter().enumerate() {
+            assert_eq!(off, u32::try_from(i).unwrap() * 8, "every mutually-live slot must get a unique 8-byte offset");
         }
-        with alloc = alloc { seen.free(); }
+        drop(seen);
 
         // 2. Non-monotone conflicting intervals & gap reuse:
         //    - s0 (64 B, align 16): live first, then dead -> placed at 0..64.
@@ -3659,10 +3666,10 @@ pub(super) mod std_readiness_tests {
         };
 
         let packed_gap = crate::pass::frame::pack_slots(func_gap.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs gap");
-        assert_eq!(packed_gap.slot_at[0], 0);
-        assert_eq!(packed_gap.slot_at[1], 64);
-        assert_eq!(packed_gap.slot_at[2], 0);
-        assert_eq!(packed_gap.slot_at[3], 32, "s3 must first-fit into the 32..64 gap between s2 and s1");
+        assert_eq!(packed_gap.slot_at.as_slice()[0], 0);
+        assert_eq!(packed_gap.slot_at.as_slice()[1], 64);
+        assert_eq!(packed_gap.slot_at.as_slice()[2], 0);
+        assert_eq!(packed_gap.slot_at.as_slice()[3], 32, "s3 must first-fit into the 32..64 gap between s2 and s1");
         assert_eq!(packed_gap.end, 128);
     }
 
@@ -3874,7 +3881,7 @@ block4 normal:
     fn opt_a64_spilled_i128_and_mul_overflow_preserve_both_halves() {
         let alloc = test_alloc();
         let sym = Symbol::of_name("spilled_pair_helper");
-        let helper_addr = u64::try_from(clobber_caller_saved as *const () as usize).unwrap_or(0);
+        let helper_addr = addr_u64(clobber_caller_saved as *const ());
 
         // 1. 8 simultaneously live `u128` values crossing a call force `GprPairSpill` in exact-CFG
         //    regalloc; every low half (including values with `hi == 0` like `8u128`) must survive.
@@ -3893,21 +3900,21 @@ block4 normal:
             b.begin(e);
             let seed = b.param(Ty::I128);
             let tag = b.param(Ty::I64);
-            let mut live: CapVec<blaze_lir::Value> = with alloc = alloc { CapVec::with_capacity(8) };
+            let mut live = with alloc = alloc { crate::scratch_vec(CapVec::with_capacity(8)) };
             let mut cur = seed;
             for k in 1u128..=8 {
                 let delta = b.iconst(Ty::I128, k);
                 cur = b.binary(Op::Add, Flags::NONE, cur, delta);
-                with alloc = alloc { live.push(cur); }
+                with alloc = alloc { live.0.push(cur); }
             }
             let h = b.call(Flags::NONE, href, hsig, &[tag]);
             let mut acc = b.convert(Op::Zext, Flags::NONE, Ty::I128, h);
-            for (idx, &v) in live.iter().enumerate() {
+            for (idx, &v) in live.as_slice().iter().enumerate() {
                 let sh = b.iconst(Ty::I128, u128::try_from(idx).unwrap_or(0));
                 let shifted = b.binary(Op::Shl, Flags::NONE, v, sh);
                 acc = b.binary(Op::Add, Flags::NONE, acc, shifted);
             }
-            with alloc = alloc { live.free(); }
+            drop(live);
             b.ret(&[acc]);
             b.finish_checked().unwrap()
         };
@@ -3948,12 +3955,12 @@ block4 normal:
             let a = b.param(Ty::I64);
             let bv = b.param(Ty::I64);
             // Force >= 14 live values across calls so both operands and overflow pairs spill.
-            let mut anchors: CapVec<blaze_lir::Value> = with alloc = alloc { CapVec::with_capacity(14) };
+            let mut anchors = with alloc = alloc { crate::scratch_vec(CapVec::with_capacity(14)) };
             let mut cur = a;
             for k in 1u128..=14 {
                 let ck = b.iconst(Ty::I64, k);
                 cur = b.binary(Op::Add, Flags::NONE, cur, ck);
-                with alloc = alloc { anchors.push(cur); }
+                with alloc = alloc { anchors.0.push(cur); }
             }
             let h0 = b.call(Flags::NONE, href, hsig, &[a]);
             let upair = b.overflow(Op::UmulOverflow, a, bv);
@@ -3971,10 +3978,10 @@ block4 normal:
             out = b.binary(Op::Add, Flags::NONE, out, uov_s);
             out = b.binary(Op::Add, Flags::NONE, out, sov);
             out = b.binary(Op::Add, Flags::NONE, out, h1);
-            for &v in anchors.iter() {
+            for &v in anchors.as_slice().iter() {
                 out = b.binary(Op::Xor, Flags::NONE, out, v);
             }
-            with alloc = alloc { anchors.free(); }
+            drop(anchors);
             b.ret(&[out]);
             b.finish_checked().unwrap()
         };
@@ -3986,14 +3993,14 @@ block4 normal:
         for (a, bv) in [
             (7u64, 9u64),
             (1u64 << 40, 1u64 << 30),
-            (i64::MIN as u64, 2u64),
+            (i64::MIN.cast_unsigned(), 2u64),
             (u64::MAX, u64::MAX),
-            (-5i64 as u64, -7i64 as u64),
+            ((-5i64).cast_unsigned(), (-7i64).cast_unsigned()),
         ] {
             let (ulo, uov) = a.overflowing_mul(bv);
-            let (slo, sov) = (a as i64).overflowing_mul(bv as i64);
+            let (slo, sov) = a.cast_signed().overflowing_mul(bv.cast_signed());
             let h1 = clobber_caller_saved(clobber_caller_saved(a));
-            let mut expected = (ulo ^ slo as u64)
+            let mut expected = (ulo ^ slo.cast_unsigned())
                 .wrapping_add(u64::from(uov) << 1)
                 .wrapping_add(u64::from(sov))
                 .wrapping_add(h1);
@@ -4014,7 +4021,7 @@ block4 normal:
         extern "C" fn add_pair(a: u64, b: u64) -> u64 {
             a.wrapping_add(b).wrapping_add(1)
         }
-        let target_addr = add_pair as *const () as u64;
+        let target_addr = addr_u64(add_pair as *const ());
 
         // Direct `Op::TailCall` with a local stack slot (proving explicit tail calls work even
         // when `view.slots` is non-empty, unlike implicit TCO).
@@ -4147,13 +4154,13 @@ block4 normal:
         let slot = b.slot(64, 3, blaze_lir::func::SlotKind::Named);
 
         let entry = b.create_block(BlockKind::Normal);
-        let mut stage_blocks = with alloc = alloc { CapVec::with_capacity(n_stages) };
+        let mut stage_blocks = with alloc = alloc { crate::scratch_vec(CapVec::with_capacity(n_stages)) };
         for _ in 0..n_stages {
             let hdr = b.create_block(BlockKind::Normal);
             let then_b = b.create_block(BlockKind::Normal);
             let else_b = b.create_block(BlockKind::Normal);
             let merge = b.create_block(BlockKind::Normal);
-            with alloc = alloc { stage_blocks.push((hdr, then_b, else_b, merge)); }
+            with alloc = alloc { stage_blocks.0.push((hdr, then_b, else_b, merge)); }
         }
         let exit = b.create_block(BlockKind::Normal);
 
@@ -4165,16 +4172,16 @@ block4 normal:
             let init_v = if k % 2 == 0 { p0 } else { p1 };
             b.store(Flags::NONE, init_v, base, k * 8, MemAttrs::aligned(3));
         }
-        b.jump((stage_blocks[0].0, &[p0, p1]));
+        b.jump((stage_blocks.as_slice()[0].0, &[p0, p1]));
 
         for s in 0..n_stages {
-            let (hdr, then_b, else_b, merge) = stage_blocks[s];
-            let next_target = if s + 1 < n_stages { stage_blocks[s + 1].0 } else { exit };
+            let (hdr, then_b, else_b, merge) = stage_blocks.as_slice()[s];
+            let next_target = if s + 1 < n_stages { stage_blocks.as_slice()[s + 1].0 } else { exit };
 
             b.begin(hdr);
             let x = b.param(Ty::I64);
             let y = b.param(Ty::I64);
-            let c1 = b.iconst(Ty::I64, u128::from((s as u64).wrapping_mul(0x9e37_79b9) | 1));
+            let c1 = b.iconst(Ty::I64, u128::from(s.widen_to::<u64>().wrapping_mul(0x9e37_79b9) | 1));
             let c3 = b.iconst(Ty::I64, 3);
             let c7 = b.iconst(Ty::I64, 7);
             let c13 = b.iconst(Ty::I64, 13);
@@ -4187,7 +4194,7 @@ block4 normal:
             let v5 = b.binary(Op::Or, Flags::NONE, v4, c13);
             let v6 = b.binary(Op::Add, Flags::NONE, v0, v5);
             let v7 = b.binary(Op::Xor, Flags::NONE, v1, v6);
-            let off = ((s % 6) * 8) as i32;
+            let off = i32::try_from((s % 6) * 8).unwrap();
             let loaded = b.load(Ty::I64, Flags::NONE, base, off, MemAttrs::aligned(3));
             let mix = b.binary(Op::Add, Flags::NONE, v7, loaded);
             b.store(Flags::NONE, mix, base, off, MemAttrs::aligned(3));
@@ -4218,7 +4225,7 @@ block4 normal:
             let msum = b.binary(Op::Xor, Flags::NONE, ma, mb);
             b.jump((next_target, &[msum, ma]));
         }
-        with alloc = alloc { stage_blocks.free(); }
+        drop(stage_blocks);
 
         b.begin(exit);
         let rx = b.param(Ty::I64);
@@ -4405,7 +4412,7 @@ block4 normal:
                     alloc,
                 )
                 .expect("Opt profile emit must succeed");
-                let opt_us = t_opt.elapsed().as_micros();
+                let opt_us = t_opt.elapsed().as_secs_f64() * 1e6;
 
                 let t_fast = std::time::Instant::now();
                 let (rec_fast, _, _) = crate::emit_opt_record_with_profile(
@@ -4418,11 +4425,11 @@ block4 normal:
                     alloc,
                 )
                 .expect("Fast profile emit must succeed");
-                let fast_us = t_fast.elapsed().as_micros();
+                let fast_us = t_fast.elapsed().as_secs_f64() * 1e6;
 
-                let speedup = (opt_us as f64) / (fast_us.max(1) as f64);
+                let speedup = opt_us / fast_us.max(1.0);
                 std::eprintln!(
-                    "[bench:record:{label}] insts={inst_count} blocks={block_count} opt={opt_us}us fast={fast_us}us speedup={speedup:.2}x code_opt={}B code_fast={}B",
+                    "[bench:record:{label}] insts={inst_count} blocks={block_count} opt={opt_us:.0}us fast={fast_us:.0}us speedup={speedup:.2}x code_opt={}B code_fast={}B",
                     rec_opt.code.len(),
                     rec_fast.code.len(),
                 );
@@ -4442,9 +4449,9 @@ block4 normal:
                     alloc,
                 )
                 .expect("Mega-fn Fast profile emit must succeed");
-                let fast_us = t_fast.elapsed().as_micros();
+                let fast_us = t_fast.elapsed().as_secs_f64() * 1e6;
                 std::eprintln!(
-                    "[bench:record:{label}] insts={inst_count} blocks={block_count} fast={fast_us}us code_fast={}B",
+                    "[bench:record:{label}] insts={inst_count} blocks={block_count} fast={fast_us:.0}us code_fast={}B",
                     rec_fast.code.len(),
                 );
                 assert!(blaze_tier::record::seal(rec_fast).is_ok());
@@ -4469,7 +4476,7 @@ block4 normal:
                 alloc,
             )
             .expect("misel opt emit on large fn");
-            let mopt_us = t_mopt.elapsed().as_micros();
+            let mopt_us = t_mopt.elapsed().as_secs_f64() * 1e6;
 
             let t_mfast = std::time::Instant::now();
             let (em_fast, _, _) = super::super::misel::emit_mfunc_ssa_a64(
@@ -4489,11 +4496,11 @@ block4 normal:
                 alloc,
             )
             .expect("misel fast emit on large fn");
-            let mfast_us = t_mfast.elapsed().as_micros();
+            let mfast_us = t_mfast.elapsed().as_secs_f64() * 1e6;
 
-            let mspeedup = (mopt_us as f64) / (mfast_us.max(1) as f64);
+            let mspeedup = mopt_us / mfast_us.max(1.0);
             std::eprintln!(
-                "[bench:misel:{label}] insts={inst_count} blocks={block_count} misel_opt={mopt_us}us misel_fast={mfast_us}us speedup={mspeedup:.2}x"
+                "[bench:misel:{label}] insts={inst_count} blocks={block_count} misel_opt={mopt_us:.0}us misel_fast={mfast_us:.0}us speedup={mspeedup:.2}x"
             );
 
             let (ex_f, _) = load_exec(em_fast);
@@ -4577,21 +4584,26 @@ block4 normal:
             .expect("the baseline emits the variadic call");
         let base_exec = crate::tests::run::place_all(
             &code,
-            |_| snprintf as *const () as usize as u64,
+            |_| addr_u64(snprintf as *const ()),
             |to| panic!("no routine is called: {to:?}"),
         );
         let mut base_buf = [0xffu8; 64];
         let base_ret = crate::tests::run::call(
             &base_exec,
-            [base_buf.as_mut_ptr() as u64, fmt.as_ptr() as u64, &double as *const f64 as u64, s.as_ptr() as u64],
-        ) as u32 as i32;
+            [
+                addr_u64(base_buf.as_mut_ptr()),
+                addr_u64(fmt.as_ptr()),
+                addr_u64(core::ptr::addr_of!(double)),
+                addr_u64(s.as_ptr()),
+            ],
+        ).truncate_to::<u32>().cast_signed();
         assert_eq!((base_ret, &base_buf[..want_text.len()]), (19, want_text), "the baseline's answer is C's");
 
         // `isel`'s code, without the mid-end and with it.
         for (label, tier) in [("fast", Optimizer::fast()), ("standalone", Optimizer::standalone())] {
             let em = tier.emit(verify(view).expect("the test's function is LIR"), &SnprintfByC, MAC_ARM64, alloc)
                 .unwrap_or_else(|why| panic!("{label}: isel must emit a C-variadic call: {why}"));
-            let (ex, ()) = load_exec_with_syms(em, &[(Symbol::of_name("snprintf"), snprintf as *const () as usize as u64)]);
+            let (ex, ()) = load_exec_with_syms(em, &[(Symbol::of_name("snprintf"), addr_u64(snprintf as *const ()))]);
             let f: extern "C" fn(*mut u8, *const u8, *const f64, *const u8) -> i32 = unsafe { ex.as_fn() };
             let mut buf = [0xffu8; 64];
             let ret = f(buf.as_mut_ptr(), fmt.as_ptr().cast(), &double, s.as_ptr().cast());
@@ -4748,8 +4760,8 @@ block4 normal:
         let a64_tails = crate::opt::release_opts::detect_tail_calls(&nv, true, crate::Os::MacOs, alloc);
         let x64_tails = crate::opt::release_opts::detect_tail_calls_x64(&nv, true, alloc);
         let call_idx = (0..nv.len()).find(|&i| nv.op(i) == Op::Call).unwrap();
-        assert!(a64_tails[call_idx], "AArch64 detect_tail_calls must allow TCO with non-escaping local slot");
-        assert!(x64_tails[call_idx], "x86-64 detect_tail_calls_x64 must allow TCO with non-escaping local slot");
+        assert!(a64_tails.as_slice()[call_idx], "AArch64 detect_tail_calls must allow TCO with non-escaping local slot");
+        assert!(x64_tails.as_slice()[call_idx], "x86-64 detect_tail_calls_x64 must allow TCO with non-escaping local slot");
 
         // Emit in DirectBl mode: must emit `Branch26` tail branch (`b` = opcode 0x1400_0000, NOT `bl` 0x9400_0000)!
         let em_bl = Optimizer::for_export()
@@ -4773,7 +4785,7 @@ block4 normal:
         let em_run = Optimizer::standalone()
             .emit(verify(nv).unwrap(), &HelperNames, MAC_ARM64, alloc)
             .expect("GotSlot emits function");
-        let (ex, ()) = load_exec_with_syms(em_run, &[(Symbol::of_name("helper_add"), helper_add as *const () as usize as u64)]);
+        let (ex, ()) = load_exec_with_syms(em_run, &[(Symbol::of_name("helper_add"), addr_u64(helper_add as *const ()))]);
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { ex.as_fn() };
         assert_eq!(f(10, 7), 37);
 
@@ -4803,11 +4815,11 @@ block4 normal:
         let ev = escaping.view();
         let esc_call_idx = (0..ev.len()).find(|&i| ev.op(i) == Op::Call).unwrap();
         assert!(
-            !crate::opt::release_opts::detect_tail_calls(&ev, true, crate::Os::MacOs, alloc)[esc_call_idx],
+            !crate::opt::release_opts::detect_tail_calls(&ev, true, crate::Os::MacOs, alloc).as_slice()[esc_call_idx],
             "AArch64 TCO must refuse call taking local SlotAddr"
         );
         assert!(
-            !crate::opt::release_opts::detect_tail_calls_x64(&ev, true, alloc)[esc_call_idx],
+            !crate::opt::release_opts::detect_tail_calls_x64(&ev, true, alloc).as_slice()[esc_call_idx],
             "x86-64 TCO must refuse call taking local SlotAddr"
         );
     }
@@ -5153,9 +5165,9 @@ block4 normal:
         // 2. Exact Reference-eval semantic equivalence across original, MidOpt, and Opt IR!
         for &(nv, av, kv) in &[(0i64, 5i64, 9i64), (1, 10, 20), (7, -3, 42), (32, 1234, -999)] {
             let args = [
-                Val::Int(nv as u64 as u128),
-                Val::Int(av as u64 as u128),
-                Val::Int(kv as u64 as u128),
+                Val::Int(u128::from(nv.cast_unsigned())),
+                Val::Int(u128::from(av.cast_unsigned())),
+                Val::Int(u128::from(kv.cast_unsigned())),
             ];
             let r_orig = eval::run_in(func.view(), &args, 100_000, alloc).unwrap();
             let r_mid = eval::run_in(mid_staged.view(), &args, 100_000, alloc).unwrap();
@@ -5212,9 +5224,9 @@ block4 normal:
             let f_opt: extern "C" fn(i64, i64, i64) -> i64 = unsafe { ex_opt.as_fn() };
             for &(nv, av, kv) in &[(0i64, 5i64, 9i64), (1, 10, 20), (7, -3, 42), (32, 1234, -999)] {
                 let args = [
-                    Val::Int(nv as u64 as u128),
-                    Val::Int(av as u64 as u128),
-                    Val::Int(kv as u64 as u128),
+                    Val::Int(u128::from(nv.cast_unsigned())),
+                    Val::Int(u128::from(av.cast_unsigned())),
+                    Val::Int(u128::from(kv.cast_unsigned())),
                 ];
                 let Outcome::Returned(vals) = eval::run_in(func.view(), &args, 100_000, alloc).unwrap() else {
                     panic!("expected Returned");
@@ -5222,7 +5234,7 @@ block4 normal:
                 let Val::Int(want) = vals[0] else {
                     panic!("expected Int");
                 };
-                let expected = want as u64 as i64;
+                let expected = want.truncate_to::<u64>().cast_signed();
                 assert_eq!(f_fast(nv, av, kv), expected, "Fast ARM64 mismatch on ({nv}, {av}, {kv})");
                 assert_eq!(f_mid(nv, av, kv), expected, "MidOpt ARM64 mismatch on ({nv}, {av}, {kv})");
                 assert_eq!(f_opt(nv, av, kv), expected, "Opt ARM64 mismatch on ({nv}, {av}, {kv})");
@@ -5268,7 +5280,7 @@ block4 normal:
                 .unwrap(),
             );
         }
-        let mid_me_us = t_mid_me.elapsed().as_micros();
+        let mid_me_us = t_mid_me.elapsed().as_secs_f64() * 1e6;
 
         let t_opt_me = std::time::Instant::now();
         for _ in 0..ITERS {
@@ -5287,7 +5299,7 @@ block4 normal:
                 .unwrap(),
             );
         }
-        let opt_me_us = t_opt_me.elapsed().as_micros();
+        let opt_me_us = t_opt_me.elapsed().as_secs_f64() * 1e6;
 
         let t_mid_e2e = std::time::Instant::now();
         for _ in 0..ITERS {
@@ -5295,7 +5307,7 @@ block4 normal:
                 Optimizer::mid_opt().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap(),
             );
         }
-        let mid_e2e_us = t_mid_e2e.elapsed().as_micros();
+        let mid_e2e_us = t_mid_e2e.elapsed().as_secs_f64() * 1e6;
 
         let t_opt_e2e = std::time::Instant::now();
         for _ in 0..ITERS {
@@ -5303,20 +5315,20 @@ block4 normal:
                 Optimizer::for_jit_hot().emit(func.verified(), &NoNames, MAC_ARM64, alloc).unwrap(),
             );
         }
-        let opt_e2e_us = t_opt_e2e.elapsed().as_micros();
+        let opt_e2e_us = t_opt_e2e.elapsed().as_secs_f64() * 1e6;
 
-        let me_speedup = (opt_me_us as f64) / (mid_me_us.max(1) as f64);
-        let e2e_speedup = (opt_e2e_us as f64) / (mid_e2e_us.max(1) as f64);
+        let me_speedup = opt_me_us / mid_me_us.max(1.0);
+        let e2e_speedup = opt_e2e_us / mid_e2e_us.max(1.0);
         std::eprintln!(
-            "[bench:midopt_vs_opt] iters={ITERS} midend(opt={opt_me_us}us,midopt={mid_me_us}us,speedup={me_speedup:.2}x) e2e(opt={opt_e2e_us}us,midopt={mid_e2e_us}us,speedup={e2e_speedup:.2}x)"
+            "[bench:midopt_vs_opt] iters={ITERS} midend(opt={opt_me_us:.0}us,midopt={mid_me_us:.0}us,speedup={me_speedup:.2}x) e2e(opt={opt_e2e_us:.0}us,midopt={mid_e2e_us:.0}us,speedup={e2e_speedup:.2}x)"
         );
         assert!(
             mid_me_us < opt_me_us,
-            "MidOpt mid-end ({mid_me_us}us) must be strictly faster than full Opt ({opt_me_us}us)"
+            "MidOpt mid-end ({mid_me_us:.0}us) must be strictly faster than full Opt ({opt_me_us:.0}us)"
         );
         assert!(
             mid_e2e_us < opt_e2e_us,
-            "MidOpt end-to-end ({mid_e2e_us}us) must be strictly faster than full Opt ({opt_e2e_us}us)"
+            "MidOpt end-to-end ({mid_e2e_us:.0}us) must be strictly faster than full Opt ({opt_e2e_us:.0}us)"
         );
     }
 
@@ -5371,8 +5383,8 @@ block4 normal:
             b.jump((done_blk, &[zst_ok]));
 
             b.begin(rw_blk);
-            let c1 = b.iconst(Ty::I64, 0x1020_3040_5060_7080u64 as u128);
-            let c2 = b.iconst(Ty::I64, 0x0101_0202_0303_0404u64 as u128);
+            let c1 = b.iconst(Ty::I64, 0x1020_3040_5060_7080u128);
+            let c2 = b.iconst(Ty::I64, 0x0101_0202_0303_0404u128);
             b.store(Flags::NONE, c1, p, 0, MemAttrs::aligned(3));
             let eight = b.iconst(Ty::I64, 8);
             let last_off = b.binary(Op::Sub, Flags::NONE, size, eight);
@@ -5419,7 +5431,7 @@ block4 normal:
             let Val::Int(v) = vals[0] else {
                 panic!("expected Int return, got {:?}", vals[0]);
             };
-            expected.push(v as u64);
+            expected.push(v.truncate_to::<u64>());
         }
 
         // 2. Compile under both the Fast and Opt profiles.
@@ -5638,7 +5650,7 @@ block4 normal:
             for &(nv, sv) in &[(0i64, 17i64), (1, -5), (12, 42), (64, 999)] {
                 let Outcome::Returned(vals) = eval::run_in(
                     func.view(),
-                    &[Val::Int(nv as u64 as u128), Val::Int(sv as u64 as u128)],
+                    &[Val::Int(u128::from(nv.cast_unsigned())), Val::Int(u128::from(sv.cast_unsigned()))],
                     100_000,
                     alloc,
                 )
@@ -5649,7 +5661,7 @@ block4 normal:
                 let Val::Int(want) = vals[0] else {
                     panic!("expected Int");
                 };
-                let expected = want as u64 as i64;
+                let expected = want.truncate_to::<u64>().cast_signed();
                 assert_eq!(f_fast(nv, sv), expected, "FastDev diverged on ({nv}, {sv})");
                 assert_eq!(f_bal(nv, sv), expected, "Balanced diverged on ({nv}, {sv})");
                 assert_eq!(f_rel(nv, sv), expected, "Release diverged on ({nv}, {sv})");
@@ -5767,117 +5779,135 @@ block4 normal:
                     }
                     ConvCase::I64ToF64 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(i64) -> f64>() };
-                        for v in [i64::MIN, -42, 0, 42, i64::MAX] {
-                            assert_eq!(f(v).to_bits(), (v as f64).to_bits());
+                        for (v, expected) in [
+                            (i64::MIN, -2.0f64.powi(63)), (-42, -42.0), (0, 0.0), (42, 42.0),
+                            (i64::MAX, 2.0f64.powi(63)),
+                        ] {
+                            assert_eq!(f(v).to_bits(), expected.to_bits());
                         }
                     }
                     ConvCase::I128ToF64 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(*const i128) -> f64>() };
-                        for v in [i128::MIN, -1_000_000_000_000_000_000_000i128, -1, 0, 1, i128::MAX] {
-                            assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+                        for (v, expected) in [
+                            (i128::MIN, -2.0f64.powi(127)), (-1_000_000_000_000_000_000_000i128, -1e21),
+                            (-1, -1.0), (0, 0.0), (1, 1.0), (i128::MAX, 2.0f64.powi(127)),
+                        ] {
+                            assert_eq!(f(&v).to_bits(), expected.to_bits());
                         }
                     }
                     ConvCase::U128ToF64 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(*const u128) -> f64>() };
-                        for v in [0u128, 1, 1u128 << 100, u128::MAX] {
-                            assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+                        for (v, expected) in [
+                            (0u128, 0.0), (1, 1.0), (1u128 << 100, 2.0f64.powi(100)),
+                            (u128::MAX, 2.0f64.powi(128)),
+                        ] {
+                            assert_eq!(f(&v).to_bits(), expected.to_bits());
                         }
                     }
                     ConvCase::I128ToF32 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(*const i128) -> f32>() };
-                        for v in [i128::MIN, -42, 0, 42, i128::MAX] {
-                            assert_eq!(f(&v).to_bits(), (v as f32).to_bits());
+                        for (v, expected) in [
+                            (i128::MIN, -2.0f32.powi(127)), (-42, -42.0), (0, 0.0), (42, 42.0),
+                            (i128::MAX, 2.0f32.powi(127)),
+                        ] {
+                            assert_eq!(f(&v).to_bits(), expected.to_bits());
                         }
                     }
                     ConvCase::U128ToF32 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(*const u128) -> f32>() };
-                        for v in [0u128, 42, 1u128 << 100, u128::MAX] {
-                            assert_eq!(f(&v).to_bits(), (v as f32).to_bits());
+                        for (v, expected) in [
+                            (0u128, 0.0), (42, 42.0), (1u128 << 100, 2.0f32.powi(100)),
+                            (u128::MAX, f32::INFINITY),
+                        ] {
+                            assert_eq!(f(&v).to_bits(), expected.to_bits());
                         }
                     }
                     ConvCase::F64ToI64 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f64) -> i64>() };
-                        for v in [f64::NAN, f64::NEG_INFINITY, f64::MIN, -42.9, -0.0, 0.0, 42.9, f64::MAX, f64::INFINITY] {
-                            assert_eq!(f(v), v as i64);
+                        for (v, expected) in [
+                            (f64::NAN, 0), (f64::NEG_INFINITY, i64::MIN), (f64::MIN, i64::MIN),
+                            (-42.9, -42), (-0.0, 0), (0.0, 0), (42.9, 42),
+                            (f64::MAX, i64::MAX), (f64::INFINITY, i64::MAX),
+                        ] {
+                            assert_eq!(f(v), expected);
                         }
                     }
                     ConvCase::F64ToU64 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f64) -> u64>() };
-                        for v in [f64::NAN, f64::NEG_INFINITY, -1.0, -0.5, -0.0, 0.0, 42.9, f64::MAX, f64::INFINITY] {
-                            assert_eq!(f(v), v as u64);
+                        for (v, expected) in [
+                            (f64::NAN, 0), (f64::NEG_INFINITY, 0), (-1.0, 0), (-0.5, 0),
+                            (-0.0, 0), (0.0, 0), (42.9, 42), (f64::MAX, u64::MAX), (f64::INFINITY, u64::MAX),
+                        ] {
+                            assert_eq!(f(v), expected);
                         }
                     }
                     ConvCase::F64ToI128 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut i128)>() };
-                        for v in [
-                            f64::NAN,
-                            f64::NEG_INFINITY,
-                            f64::MIN,
-                            -170141183460469231731687303715884105728.0, // -2^127
-                            -42.9,
-                            -0.0,
-                            0.0,
-                            42.9,
-                            170141183460469231731687303715884105728.0, // 2^127
-                            f64::MAX,
-                            f64::INFINITY,
+                        for (v, expected) in [
+                            (f64::NAN, 0), (f64::NEG_INFINITY, i128::MIN), (f64::MIN, i128::MIN),
+                            (-2.0f64.powi(127), i128::MIN), (-42.9, -42), (-0.0, 0), (0.0, 0), (42.9, 42),
+                            (2.0f64.powi(127), i128::MAX), (f64::MAX, i128::MAX), (f64::INFINITY, i128::MAX),
                         ] {
                             let mut got = 0i128;
                             f(v, &mut got);
-                            assert_eq!(got, v as i128, "f64->i128 misel mismatch on {v:?}");
+                            assert_eq!(got, expected, "f64->i128 misel mismatch on {v:?}");
                         }
                     }
                     ConvCase::F64ToU128 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut u128)>() };
-                        for v in [
-                            f64::NAN,
-                            f64::NEG_INFINITY,
-                            -1.0,
-                            -0.5,
-                            -0.0,
-                            0.0,
-                            0.9999,
-                            1.0,
-                            42.9,
-                            340282366920938463463374607431768211456.0, // 2^128
-                            f64::MAX,
-                            f64::INFINITY,
+                        for (v, expected) in [
+                            (f64::NAN, 0), (f64::NEG_INFINITY, 0), (-1.0, 0), (-0.5, 0), (-0.0, 0),
+                            (0.0, 0), (0.9999, 0), (1.0, 1), (42.9, 42), (2.0f64.powi(128), u128::MAX),
+                            (f64::MAX, u128::MAX), (f64::INFINITY, u128::MAX),
                         ] {
                             let mut got = 0u128;
                             f(v, &mut got);
-                            assert_eq!(got, v as u128, "f64->u128 misel mismatch on {v:?}");
+                            assert_eq!(got, expected, "f64->u128 misel mismatch on {v:?}");
                         }
                     }
                     ConvCase::F32ToI128 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f32, *mut i128)>() };
-                        for v in [f32::NAN, f32::NEG_INFINITY, f32::MIN, -42.9, 0.0, 42.9, f32::MAX, f32::INFINITY] {
+                        for (v, expected) in [
+                            (f32::NAN, 0), (f32::NEG_INFINITY, i128::MIN), (f32::MIN, i128::MIN),
+                            (-42.9, -42), (0.0, 0), (42.9, 42), (f32::MAX, i128::MAX), (f32::INFINITY, i128::MAX),
+                        ] {
                             let mut got = 0i128;
                             f(v, &mut got);
-                            assert_eq!(got, v as i128, "f32->i128 misel mismatch on {v:?}");
+                            assert_eq!(got, expected, "f32->i128 misel mismatch on {v:?}");
                         }
                     }
                     ConvCase::F32ToU128 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f32, *mut u128)>() };
-                        for v in [f32::NAN, f32::NEG_INFINITY, -1.0, -0.5, 0.0, 0.5, 1.0, 42.9, f32::MAX, f32::INFINITY] {
+                        for (v, expected) in [
+                            (f32::NAN, 0), (f32::NEG_INFINITY, 0), (-1.0, 0), (-0.5, 0), (0.0, 0),
+                            (0.5, 0), (1.0, 1), (42.9, 42),
+                            // The largest f32 has 24 significant bits followed by 104 zero bits.
+                            (f32::MAX, u128::MAX << 104), (f32::INFINITY, u128::MAX),
+                        ] {
                             let mut got = 0u128;
                             f(v, &mut got);
-                            assert_eq!(got, v as u128, "f32->u128 misel mismatch on {v:?}");
+                            assert_eq!(got, expected, "f32->u128 misel mismatch on {v:?}");
                         }
                     }
                     ConvCase::F64ToI128InRange => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut i128)>() };
-                        for v in [-42.9, 0.0, 42.9, 1e20, -1e20] {
+                        for (v, expected) in [
+                            (-42.9, -42i128), (0.0, 0), (42.9, 42),
+                            (1e20, 10i128.pow(20)), (-1e20, -10i128.pow(20)),
+                        ] {
                             let mut got = 0i128;
                             f(v, &mut got);
-                            assert_eq!(got, v as i128);
+                            assert_eq!(got, expected);
                         }
                     }
                     ConvCase::F64ToU128InRange => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut u128)>() };
-                        for v in [0.0, 1.0, 42.9, 1e20] {
+                        for (v, expected) in [
+                            (0.0, 0u128), (1.0, 1), (42.9, 42), (1e20, 10u128.pow(20)),
+                        ] {
                             let mut got = 0u128;
                             f(v, &mut got);
-                            assert_eq!(got, v as u128);
+                            assert_eq!(got, expected);
                         }
                     }
                     ConvCase::F32ToF64 => {
@@ -5888,8 +5918,8 @@ block4 normal:
                     }
                     ConvCase::F64ToF32 => {
                         let f = unsafe { exec.as_fn::<extern "C" fn(f64) -> f32>() };
-                        for v in [-1.5f64, -0.0, 0.0, 1.5, f64::INFINITY] {
-                            assert_eq!(f(v).to_bits(), (v as f32).to_bits());
+                        for v in [-1.5f32, -0.0, 0.0, 1.5, f32::INFINITY] {
+                            assert_eq!(f(f64::from(v)).to_bits(), v.to_bits());
                         }
                     }
                 }
@@ -5906,9 +5936,13 @@ mod argument_tests {
 
     use super::super::plans::{AbiLoc, AbiWalk, ArgumentPlan, ArgumentReject, ByvalSpec};
 
+    fn kind_byte(kind: ParamKind) -> u8 {
+        (0..=u8::MAX).find(|&byte| ParamKind::from_byte(byte) == Some(kind)).unwrap()
+    }
+
     #[test]
     fn byval_copy_offsets_use_decoded_alignment_and_pass_pointers() {
-        let p = ParamRec { ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default() };
+        let p = ParamRec { ty: Ty::PTR.0, kind: kind_byte(ParamKind::Byval), facts: 1, ..ParamRec::default() };
         for align in 0..=4 {
             let mut walk = AbiWalk::new(Os::Linux, false);
             let row = ParamFactsRec { size: 3, align, ..ParamFactsRec::default() };
@@ -5932,7 +5966,7 @@ mod argument_tests {
 
     #[test]
     fn argument_rejections_leave_the_register_cursor_unchanged() {
-        let p = ParamRec { ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default() };
+        let p = ParamRec { ty: Ty::PTR.0, kind: kind_byte(ParamKind::Byval), facts: 1, ..ParamRec::default() };
         let row = ParamFactsRec { size: 8, align: 3, ..ParamFactsRec::default() };
         let mut walk = AbiWalk::new(Os::MacOs, false);
         assert_eq!(walk.next_param(&p, &[]), Err(ArgumentReject::MissingFacts));
@@ -5943,13 +5977,13 @@ mod argument_tests {
             assert_eq!(walk.next_param(&p, &[ParamFactsRec { align, ..row }]), Err(ArgumentReject::Overaligned));
         }
         assert_eq!(AbiWalk::new(Os::MacOs, true).next_param(&p, &[row]), Err(ArgumentReject::FastByval));
-        let sret = ParamRec { kind: ParamKind::Sret as u8, ..p };
+        let sret = ParamRec { kind: kind_byte(ParamKind::Sret), ..p };
         assert_eq!(walk.next_param(&ParamRec { ty: Ty::I64.0, ..sret }, &[]), Err(ArgumentReject::InvalidSret));
         assert_eq!(walk.next_param(&sret, &[]), Ok(ArgumentPlan::Sret));
         assert_eq!(ArgumentPlan::Sret.loc(), AbiLoc::Gpr(8));
         assert_eq!(walk.next_param(&sret, &[]), Err(ArgumentReject::InvalidSret));
         assert_eq!(walk.byval_bytes, None);
-        let value = ParamRec { kind: ParamKind::Value as u8, ..p };
+        let value = ParamRec { kind: kind_byte(ParamKind::Value), ..p };
         assert_eq!(ArgumentPlan::check_returns(&[value]), Ok(()));
         for ret in [p, sret, ParamRec { kind: u8::MAX, ..value }] {
             assert_eq!(ArgumentPlan::check_returns(&[ret]), Err(ArgumentReject::InvalidReturn));
@@ -5967,7 +6001,7 @@ mod argument_tests {
 
     #[test]
     fn wide_spill_exhausts_gprs_and_respects_target_slot_widths() {
-        let param = |ty: Ty| ParamRec { ty: ty.0, kind: ParamKind::Value as u8, ..ParamRec::default() };
+        let param = |ty: Ty| ParamRec { ty: ty.0, kind: kind_byte(ParamKind::Value), ..ParamRec::default() };
         for (os, byte, half, next) in [
             (Os::MacOs, Ty::I8, Ty::I16, 18),
             (Os::Linux, Ty::I64, Ty::I64, 24),
@@ -5987,7 +6021,7 @@ mod argument_tests {
 
     #[test]
     fn wide_argument_pairs_follow_the_target_abi() {
-        let narrow = ParamRec { ty: Ty::I64.0, kind: ParamKind::Value as u8, ..ParamRec::default() };
+        let narrow = ParamRec { ty: Ty::I64.0, kind: kind_byte(ParamKind::Value), ..ParamRec::default() };
         let wide = ParamRec { ty: Ty::I128.0, ..narrow };
         for (os, low) in [(Os::MacOs, 1), (Os::Linux, 2)] {
             let mut walk = AbiWalk::new(os, false);

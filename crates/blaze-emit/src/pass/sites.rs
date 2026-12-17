@@ -206,7 +206,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 });
             }
         }
-        if !self.fixups.is_empty() || !self.relocs.is_empty() || !self.words.is_empty() {
+        if !self.out.fixups.is_empty() || !self.out.relocs.is_empty() || !self.words.is_empty() {
             return Err(EmitError::Record { why: "an address word asked of placement (the record form places none)" });
         }
         form.insts = self.here();
@@ -235,9 +235,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let (part, start, placed) = if relocs.is_empty() {
                 form.code_align = form.code_align.max(log2);
                 self.pad_to(align);
-                let start = self.code.len();
-                self.code.extend_from_slice(bytes);
-                (PositionPart::Code, start, self.code.get_mut(start..).ok_or(EmitError::Data { row, why: "missing code bytes" })?)
+                let start = self.out.bytes.len();
+                self.out.bytes.extend_from_slice(bytes);
+                (PositionPart::Code, start, self.out.bytes.get_mut(start..).ok_or(EmitError::Data { row, why: "missing code bytes" })?)
             } else {
                 form.relro_align = form.relro_align.max(log2);
                 while form.relro.len() % align != 0 {
@@ -284,7 +284,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(RefKind::Func) => RelocTo::Func(target.place),
                     Some(RefKind::Data) => {
                         let index = self.place_data(target.place)?;
-                        with alloc = scratch { inner.push((word, index, r.addend)); }
+                        with alloc = scratch { inner.0.push((word, index, r.addend)); }
                         continue;
                     }
                     Some(RefKind::Tls) | None => {
@@ -297,7 +297,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         // The last data row can end mid-word. Fixed ARM64 slots require whole words.
         self.pad_to(4);
-        for &(word, index, addend) in inner.iter() {
+        for &(word, index, addend) in inner.as_slice().iter() {
             let &row = self.placed.get(idx(index))
                 .ok_or(EmitError::Record { why: "missing relocation target row" })?;
             let to = match view.data_relocs_of(DataId(row)).is_empty() {

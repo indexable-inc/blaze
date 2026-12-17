@@ -60,7 +60,7 @@
 //!   Callee-saved GPRs (`x19..=x28`, `x29`, `x30`) and `d8..=d15` are saved BEFORE
 //!   `smstart` and restored AFTER `smstop` (since `smstart`/`smstop` zero `v0..=v31`).
 
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::enc::{self, Cond, FP, LR, SP, Size, X0, X1, X2, X8, X9, X10, X11, X12, X13};
 
@@ -1422,29 +1422,26 @@ impl SmeBuf {
     }
 
     #[blaze::consumes]
-    fn into_words<'a>(self, output_alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> using alloc: Alloc<'_> {
+    fn into_words(self) -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
         let Self { words, branches } = self;
         let words = LinearGuard::new(words, |words| words.free());
         if branches.is_err() {
-            return Vec::new_in(output_alloc);
+            return blaze_own::cap::Vec::new();
         }
-        let mut out = Vec::with_capacity_in(words.len(), output_alloc);
-        out.extend_from_slice(words.as_slice());
-        out
+        LinearGuard::dismiss(words)
     }
 
     #[blaze::consumes]
-    fn into_bytes<'a>(self, output_alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> using alloc: Alloc<'_> {
-        let Self { words, branches } = self;
-        let words = LinearGuard::new(words, |words| words.free());
-        if branches.is_err() {
-            return Vec::new_in(output_alloc);
-        }
-        let mut out = Vec::with_capacity_in(core::mem::size_of_val(words.as_slice()), output_alloc);
+    fn into_bytes(self) -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+        let words = LinearGuard::new(self.into_words(), |words| words.free());
+        let mut out = LinearGuard::new(
+            blaze_own::cap::Vec::with_capacity(core::mem::size_of_val(words.as_slice())),
+            |bytes| bytes.drop_with(alloc),
+        );
         for &word in words.as_slice() {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        out
+        LinearGuard::dismiss(out)
     }
 
     #[blaze::consumes]
@@ -1798,8 +1795,8 @@ fn emit_store_c_2x2_s(buf: &mut SmeBuf) using alloc: Alloc<'_> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const f32, b: *const f32, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_f32().into_words(alloc) }
+pub fn emit_sme2_gemm_f32_words() -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    build_sme2_gemm_f32().into_words()
 }
 
 fn build_sme2_gemm_f32() -> SmeBuf using alloc: Alloc<'_> {
@@ -2086,8 +2083,8 @@ fn build_sme2_gemm_f32() -> SmeBuf using alloc: Alloc<'_> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const f32, b: *const f32, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_f32().into_bytes(alloc) }
+pub fn emit_sme2_gemm_f32() -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+    build_sme2_gemm_f32().into_bytes()
 }
 
 /// Emits the standalone SVL-agnostic AArch64 SME2 `f64` `FMOPA` GEMM micro-kernel as instruction words
@@ -2095,8 +2092,8 @@ pub fn emit_sme2_gemm_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f64, a: *const f64, b: *const f64, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f64_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_f64().into_words(alloc) }
+pub fn emit_sme2_gemm_f64_words() -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    build_sme2_gemm_f64().into_words()
 }
 
 fn build_sme2_gemm_f64() -> SmeBuf using alloc: Alloc<'_> {
@@ -2294,8 +2291,8 @@ fn build_sme2_gemm_f64() -> SmeBuf using alloc: Alloc<'_> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f64, a: *const f64, b: *const f64, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f64<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_f64().into_bytes(alloc) }
+pub fn emit_sme2_gemm_f64() -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+    build_sme2_gemm_f64().into_bytes()
 }
 
 #[inline]
@@ -2667,8 +2664,8 @@ fn build_sme2_gemm_int8(signed: bool) -> SmeBuf using alloc: Alloc<'_> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut i32, a: *const i8, b: *const i8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_i8_i32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_int8(true).into_words(alloc) }
+pub fn emit_sme2_gemm_i8_i32_words() -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    build_sme2_gemm_int8(true).into_words()
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 signed INT8 (`SMOPA`) GEMM
@@ -2676,8 +2673,8 @@ pub fn emit_sme2_gemm_i8_i32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> 
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut i32, a: *const i8, b: *const i8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_i8_i32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_int8(true).into_bytes(alloc) }
+pub fn emit_sme2_gemm_i8_i32() -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+    build_sme2_gemm_int8(true).into_bytes()
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 unsigned INT8 (`UMOPA`) GEMM
@@ -2685,8 +2682,8 @@ pub fn emit_sme2_gemm_i8_i32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut u32, a: *const u8, b: *const u8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_u8_u32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_int8(false).into_words(alloc) }
+pub fn emit_sme2_gemm_u8_u32_words() -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    build_sme2_gemm_int8(false).into_words()
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 unsigned INT8 (`UMOPA`) GEMM
@@ -2694,8 +2691,8 @@ pub fn emit_sme2_gemm_u8_u32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> 
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut u32, a: *const u8, b: *const u8, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_u8_u32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_int8(false).into_bytes(alloc) }
+pub fn emit_sme2_gemm_u8_u32() -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+    build_sme2_gemm_int8(false).into_bytes()
 }
 
 #[inline]
@@ -3031,8 +3028,8 @@ fn build_sme2_gemm_fp16_widening(is_bf16: bool) -> SmeBuf using alloc: Alloc<'_>
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_bf16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_fp16_widening(true).into_words(alloc) }
+pub fn emit_sme2_gemm_bf16_f32_words() -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    build_sme2_gemm_fp16_widening(true).into_words()
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `BFMOPA` GEMM micro-kernel
@@ -3040,8 +3037,8 @@ pub fn emit_sme2_gemm_bf16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_bf16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_fp16_widening(true).into_bytes(alloc) }
+pub fn emit_sme2_gemm_bf16_f32() -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+    build_sme2_gemm_fp16_widening(true).into_bytes()
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `FMOPA` GEMM micro-kernel
@@ -3049,8 +3046,8 @@ pub fn emit_sme2_gemm_bf16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_fp16_widening(false).into_words(alloc) }
+pub fn emit_sme2_gemm_f16_f32_words() -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    build_sme2_gemm_fp16_widening(false).into_words()
 }
 
 /// Emits the standalone SVL-agnostic 4-tile `2×2` AArch64 SME2 widening `FMOPA` GEMM micro-kernel
@@ -3058,8 +3055,8 @@ pub fn emit_sme2_gemm_f16_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>>
 ///
 /// Signature:
 /// `extern "C" fn(c: *mut f32, a: *const u16, b: *const u16, m: i64, n: i64, k: i64, flags: i64)`
-pub fn emit_sme2_gemm_f16_f32<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    with alloc = alloc { build_sme2_gemm_fp16_widening(false).into_bytes(alloc) }
+pub fn emit_sme2_gemm_f16_f32() -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+    build_sme2_gemm_fp16_widening(false).into_bytes()
 }
 
 // ---------------------------------------------------------------------------
@@ -3206,8 +3203,8 @@ pub fn emit_sme2_epilogue_tile_relu_store_s_words(
 ///
 /// Signature:
 /// `extern "C" fn(out: *mut f32, src: *const f32, bias: *const f32, len: i64, scale_bits: u32)`
-pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    with alloc = alloc { build_sme2_epilogue_f32_kernel(apply_relu).into_words(alloc) }
+pub fn emit_sme2_epilogue_f32_kernel_words(apply_relu: bool) -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    build_sme2_epilogue_f32_kernel(apply_relu).into_words()
 }
 
 fn build_sme2_epilogue_f32_kernel(apply_relu: bool) -> SmeBuf using alloc: Alloc<'_> {
@@ -3271,8 +3268,8 @@ fn build_sme2_epilogue_f32_kernel(apply_relu: bool) -> SmeBuf using alloc: Alloc
 ///
 /// Signature:
 /// `extern "C" fn(out: *mut f32, src: *const f32, bias: *const f32, len: i64, scale_bits: u32)`
-pub fn emit_sme2_epilogue_f32_kernel<'a>(apply_relu: bool, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    with alloc = alloc { build_sme2_epilogue_f32_kernel(apply_relu).into_bytes(alloc) }
+pub fn emit_sme2_epilogue_f32_kernel(apply_relu: bool) -> blaze_own::cap::Vec<u8> using alloc: Alloc<'_> {
+    build_sme2_epilogue_f32_kernel(apply_relu).into_bytes()
 }
 
 #[cfg(test)]
@@ -3686,7 +3683,7 @@ mod tests {
 
         // Standalone 4-vector epilogue kernel must contain balanced smstart/smstop, 4V FMLA, 4V FMAX,
         // and ZERO 1-vector SSVE FP arithmetic (`0x65xx_xxxx` predicated SVE FP arithmetic space).
-        let kern = emit_sme2_epilogue_f32_kernel_words(true, alloc);
+        let kern = LinearGuard::new(with alloc = alloc { emit_sme2_epilogue_f32_kernel_words(true) }, cleanup);
         let start_pos = kern.iter().position(|&w| w == smstart()).expect("smstart");
         let stop_pos = kern.iter().position(|&w| w == smstop()).expect("smstop");
         assert!(start_pos < stop_pos);
@@ -3701,12 +3698,14 @@ mod tests {
 
     #[test]
     fn emitted_sme2_kernels_have_balanced_streaming_section() {
-        let f32_words = emit_sme2_gemm_f32_words(blaze_own::testing::heap().alloc());
-        let f64_words = emit_sme2_gemm_f64_words(blaze_own::testing::heap().alloc());
-        let bf16_words = emit_sme2_gemm_bf16_f32_words(blaze_own::testing::heap().alloc());
-        let f16_words = emit_sme2_gemm_f16_f32_words(blaze_own::testing::heap().alloc());
-        let i8_words = emit_sme2_gemm_i8_i32_words(blaze_own::testing::heap().alloc());
-        let u8_words = emit_sme2_gemm_u8_u32_words(blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let cleanup = |words: blaze_own::cap::Vec<u32>| words.drop_with(alloc);
+        let f32_words = LinearGuard::new(with alloc = alloc { emit_sme2_gemm_f32_words() }, cleanup);
+        let f64_words = LinearGuard::new(with alloc = alloc { emit_sme2_gemm_f64_words() }, cleanup);
+        let bf16_words = LinearGuard::new(with alloc = alloc { emit_sme2_gemm_bf16_f32_words() }, cleanup);
+        let f16_words = LinearGuard::new(with alloc = alloc { emit_sme2_gemm_f16_f32_words() }, cleanup);
+        let i8_words = LinearGuard::new(with alloc = alloc { emit_sme2_gemm_i8_i32_words() }, cleanup);
+        let u8_words = LinearGuard::new(with alloc = alloc { emit_sme2_gemm_u8_u32_words() }, cleanup);
 
         for (name, words) in [
             ("f32", f32_words.as_slice()),

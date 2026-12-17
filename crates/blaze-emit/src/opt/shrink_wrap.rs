@@ -2,7 +2,9 @@
 
 use core::ops::Range;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
+
+use crate::{ScratchVecGuard, scalar::vec_filled, scratch_vec};
 
 use super::edge_csel::{explicit_phys_masks, raw_cfg_or_layout_dependent, retarget};
 use super::mfunc::{
@@ -106,12 +108,11 @@ fn save_pair_mask(a: MReg, b: MReg, size: MemSize) -> Option<u64> {
 fn prologue<'a>(
     func: &MFunc<'a>,
     entry: MBlock,
-    alloc: Alloc<'a>,
-) -> Option<(Range<usize>, Vec<MOp, Alloc<'a>>, u64)> {
+) -> Option<(Range<usize>, ScratchVecGuard<'a, MOp>, u64)> using alloc: Alloc<'a> {
     let bounds = func.block_inst_range(entry);
     let mut pos = bounds.start;
     let at = |i| (i < bounds.end).then(|| pinned_op(func, i)).flatten();
-    let mut mirror = Vec::new_in(alloc);
+    let mut mirror = scratch_vec(Vec::new());
     let mut saved = 0;
     if at(pos)? == frame_record() {
         let set_fp = MOp::AddImm {
@@ -125,7 +126,7 @@ fn prologue<'a>(
         if at(pos + 1)? != set_fp {
             return None;
         }
-        mirror.push(restore_pair(FP, LR, 16, MemSize::X64, true));
+        mirror.0.push(restore_pair(FP, LR, 16, MemSize::X64, true));
         saved = save_pair_mask(FP, LR, MemSize::X64)?;
         pos += 2;
         let mut last_pair = None;
@@ -154,14 +155,14 @@ fn prologue<'a>(
             }
             last_pair = Some(pair);
             saved |= bits;
-            mirror.push(restore_pair(src0, src1, 16, size, true));
+            mirror.0.push(restore_pair(src0, src1, 16, size, true));
             pos += 1;
         }
         if let Some(add) = at(pos).and_then(stack_adjust_inverse) {
-            mirror.push(add);
+            mirror.0.push(add);
             pos += 1;
         }
-        mirror.reverse();
+        mirror.as_mut_slice().reverse();
     } else {
         let sub = at(pos)?;
         let add = stack_adjust_inverse(sub)?;
@@ -210,14 +211,14 @@ fn prologue<'a>(
             }
             last_end = off + width;
             saved |= bits;
-            mirror.push(restore);
+            mirror.0.push(restore);
             pos += 1;
         }
         if mirror.is_empty() {
             return None;
         }
         // Offset restores issued by insert_prologue_epilogue use the same order as the saves.
-        mirror.push(add);
+        mirror.0.push(add);
     }
     if pos < bounds.end
         && func.flags.get(pos)?.contains(MInstFlags::PINNED)
@@ -394,10 +395,10 @@ fn clean_inst(func: &MFunc<'_>, i: usize, saved: u64, entry: Option<&mut EntryCo
 }
 
 pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWrapStats {
-    try_shrink_wrap(func, alloc).unwrap_or_default()
+    with alloc = alloc { try_shrink_wrap(func).unwrap_or_default() }
 }
 
-fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkWrapStats> {
+fn try_shrink_wrap<'a>(func: &mut MFunc<'a>) -> Option<ShrinkWrapStats> using alloc: Alloc<'a> {
     let mut stats = ShrinkWrapStats::default();
     let &entry = func.block_order.first()?;
     let n_blocks = func.block_insts.len();
@@ -424,21 +425,22 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
     if !func.block_preds(entry).is_empty() {
         return None;
     }
-    let (save, restore, saved) = prologue(func, entry, alloc)?;
-    let mut blocks = Vec::with_capacity_in(n_blocks, alloc);
-    blocks.resize(n_blocks, BlockState::default());
-    let mut reachable = Vec::with_capacity_in(n_blocks, alloc);
-    reachable.push(entry);
+    let (save, restore, saved) = prologue(func, entry)?;
+    let restore = restore.as_slice();
+    let mut blocks = vec_filled(n_blocks, BlockState::default());
+    let blocks = blocks.as_mut_slice();
+    let mut reachable = scratch_vec(Vec::with_capacity(n_blocks));
+    reachable.0.push(entry);
     let mut copies = EntryCopies::default();
     blocks.get_mut(index(entry))?.reachable = true;
     let mut cursor = 0;
-    while let Some(&block) = reachable.get(cursor) {
+    while let Some(&block) = reachable.as_slice().get(cursor) {
         cursor += 1;
         for &succ in func.block_succs(block) {
             let state = blocks.get_mut(index(succ))?;
             if !state.reachable {
                 state.reachable = true;
-                reachable.push(succ);
+                reachable.0.push(succ);
             }
         }
         let range = func.block_inst_range(block);
@@ -478,20 +480,20 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
     }
 
     // Kahn readiness includes every predecessor so no external edge can enter a clean block.
-    let mut clean = Vec::with_capacity_in(reachable.len(), alloc);
-    let mut early = Vec::with_capacity_in(reachable.len(), alloc);
-    clean.push(entry);
+    let mut clean = scratch_vec(Vec::with_capacity(reachable.len()));
+    let mut early = scratch_vec(Vec::with_capacity(reachable.len()));
+    clean.0.push(entry);
     cursor = 0;
-    while let Some(&block) = clean.get(cursor) {
+    while let Some(&block) = clean.as_slice().get(cursor) {
         cursor += 1;
         if blocks.get(index(block))?.early_ret {
-            early.push(block);
+            early.0.push(block);
         }
         for &succ in func.block_succs(block) {
             let state = blocks.get_mut(index(succ))?;
             state.pending_preds = state.pending_preds.saturating_sub(1);
             if state.pending_preds == 0 && state.clean {
-                clean.push(succ);
+                clean.0.push(succ);
             }
         }
     }
@@ -500,22 +502,22 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
     }
     if clean.len() == reachable.len() {
         stats.frameless_leaf_fns = stats.frameless_leaf_fns.saturating_add(1);
-        for &block in clean.iter() {
+        for &block in clean.as_slice() {
             blocks.get_mut(index(block))?.prefix = true;
         }
     } else {
         stats.shrink_wrapped_fns = stats.shrink_wrapped_fns.saturating_add(1);
-        for &block in early.iter() {
+        for &block in early.as_slice() {
             blocks.get_mut(index(block))?.prefix = true;
         }
         // Every predecessor of an early return is in the Kahn prefix. Walking backwards
         // identifies the smallest prefix that still contains all paths to those returns.
-        while let Some(block) = early.pop() {
+        while let Some(block) = early.0.pop() {
             for &pred in func.block_preds(block) {
                 let state = blocks.get_mut(index(pred))?;
                 if !state.prefix {
                     state.prefix = true;
-                    early.push(pred);
+                    early.0.push(pred);
                 }
             }
         }
@@ -523,8 +525,8 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
 
     let mut direct_saves = 0usize;
     let mut preheader_targets = early;
-    preheader_targets.clear();
-    for &block in reachable.iter() {
+    preheader_targets.0.clear();
+    for &block in reachable.as_slice() {
         if blocks.get(index(block))?.prefix {
             continue;
         }
@@ -540,7 +542,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
                 blocks.get_mut(index(block))?.direct_save = true;
                 direct_saves = direct_saves.saturating_add(1);
             } else {
-                preheader_targets.push(block);
+                preheader_targets.0.push(block);
             }
         }
     }
@@ -562,7 +564,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
     for &align in func.block_align16.iter() {
         rebuilt.new_block(align);
     }
-    for &block in preheader_targets.iter() {
+    for &block in preheader_targets.as_slice() {
         blocks.get_mut(index(block))?.preheader = Some(rebuilt.new_block(false));
         stats.preheaders_inserted = stats.preheaders_inserted.saturating_add(1);
     }
@@ -647,7 +649,7 @@ fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkW
         }
         rebuilt.end_block(block);
     }
-    for target in preheader_targets {
+    for &target in preheader_targets.as_slice() {
         let preheader = blocks.get(index(target))?.preheader?;
         rebuilt.begin_block(preheader);
         for i in prologue_insts() {

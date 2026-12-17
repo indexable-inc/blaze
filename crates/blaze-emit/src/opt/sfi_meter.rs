@@ -1,7 +1,7 @@
 //! Insert instruction charges after SFI lowering and branch relaxation.
 
 use blaze_lir::tenant_cert::SpectrePolicy;
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, blaze_int::idx, cap::BrandedVec};
+use blaze_own::{BrandedAlloc, LinearGuard, blaze_int::idx, cap::{BrandedVec, Vec}};
 use blaze_sfi_verify::{SfiVerifyPolicy, constants_gen};
 use blaze_tier::{TierError, TierName};
 
@@ -73,14 +73,14 @@ fn refuse(at: usize, what: &'static str) -> MEncodeError {
     }
 }
 
-pub(super) fn insert<'a>(
-    encoded: &mut EncodedMFunc<'a>,
+pub(super) fn insert(
+    encoded: &mut EncodedMFunc<'_>,
     ops: &[MOp],
     inst_word_off: &[u32],
     metering: Metering,
-    alloc: Alloc<'a>,
 ) -> Result<(), MEncodeError> {
-    let old = &encoded.words;
+    let alloc = encoded.allocator();
+    let old = encoded.words.as_slice();
     let entry = metering.entry_words;
     if entry >= old.len() || !encoded.reloc_byte_offs.is_empty() || !encoded.table_adr_word_idxs.is_empty() {
         return Err(refuse(entry, "metered SFI requires an entry payload and local direct transfers"));
@@ -97,7 +97,7 @@ pub(super) fn insert<'a>(
         None
     };
 
-    let words = BrandedAlloc::scope(alloc, |cx| {
+    let mut metered = BrandedAlloc::scope(alloc, |cx| {
         let mut starts = LinearGuard::new(BrandedVec::from_elem_in(cx, false, old.len()), |v| v.free(cx));
         *starts.get_mut(entry).ok_or_else(|| refuse(entry, "missing SFI entry"))? = true;
         for (at, &word) in old.iter().enumerate() {
@@ -148,7 +148,8 @@ pub(super) fn insert<'a>(
             flags_defined |= writes;
         }
 
-        let mut words = Vec::with_capacity_in(old.len(), alloc);
+        let mut metered = with alloc = alloc { crate::scratch_vec(Vec::with_capacity(old.len())) };
+        let words = &mut metered.0;
         let mut targets = LinearGuard::new(BrandedVec::with_capacity_in(cx, old.len()), |v| v.free(cx));
         let mut payload = LinearGuard::new(BrandedVec::with_capacity_in(cx, old.len()), |v| v.free(cx));
         let mut guards = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
@@ -163,17 +164,19 @@ pub(super) fn insert<'a>(
                 while cost != 0 {
                     let part = cost.min(4095);
                     let imm = crate::scalar::u32_of(part).ok_or_else(|| refuse(at, "invalid SFI fuel charge"))?;
-                    words.push(enc::subs_imm(fuel, fuel, imm, false));
-                    guards.push(cx, words.len());
-                    words.push(enc::b_cond(enc::Cond::Lo, 0));
+                    with alloc = alloc {
+                        words.push(enc::subs_imm(fuel, fuel, imm, false));
+                        guards.push(cx, words.len());
+                        words.push(enc::b_cond(enc::Cond::Lo, 0));
+                    }
                     cost -= part;
                 }
             }
             payload.push(cx, words.len());
-            words.push(word);
+            with alloc = alloc { words.push(word); }
         }
         let trap = words.len();
-        words.push(enc::brk(blaze_code::trap::OUT_OF_FUEL));
+        with alloc = alloc { words.push(enc::brk(blaze_code::trap::OUT_OF_FUEL)); }
         for &at in guards.iter() {
             let guard = words.get_mut(at).ok_or_else(|| refuse(at, "missing SFI fuel guard"))?;
             *guard = patch_branch(*guard, at, trap, 19, 5)?;
@@ -188,7 +191,7 @@ pub(super) fn insert<'a>(
                 *slot = patch_branch(word, from, to, width, shift)?;
             }
         }
-        blaze_sfi_verify::verify_aarch64_metered_blob(&words, metering.policy)
+        blaze_sfi_verify::verify_aarch64_metered_blob(words.as_slice(), metering.policy)
             .map_err(|error| refuse(error.word_index(), error.reason()))?;
 
         let byte_offset = |old: u32| {
@@ -201,13 +204,13 @@ pub(super) fn insert<'a>(
             crate::scalar::u32_of(word).and_then(|w| w.checked_mul(4))
                 .ok_or_else(|| refuse(at, "metered SFI note offset exceeds 32 bits"))
         };
-        for site in &mut encoded.trap_byte_offs {
+        for site in encoded.trap_byte_offs.iter_mut() {
             site.byte_off = byte_offset(site.byte_off)?;
         }
-        for site in &mut encoded.unwind_byte_offs {
+        for site in encoded.unwind_byte_offs.iter_mut() {
             site.byte_off = byte_offset(site.byte_off)?;
         }
-        for offset in &mut encoded.block_word_off {
+        for offset in encoded.block_word_off.iter_mut() {
             let at = idx(*offset);
             // An empty final block can point just past the original payload.
             let target = if at == old.len() {
@@ -218,9 +221,10 @@ pub(super) fn insert<'a>(
             *offset = crate::scalar::u32_of(target)
                 .ok_or_else(|| refuse(at, "metered SFI block offset exceeds 32 bits"))?;
         }
-        Ok(words)
+        Ok(metered)
     })?;
-    encoded.words = words;
+    // Commit only after verification and let the guard free the original payload.
+    blaze_own::swap_linear(&mut encoded.words, &mut metered.0);
     Ok(())
 }
 

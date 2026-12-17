@@ -202,10 +202,8 @@ use blaze_enc_a64::{enc, enc_probe, enc_tls};
 
 /// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
 pub mod aarch64_spectre {
-    use core::alloc::Allocator;
-
     use blaze_lir::tenant_cert::SpectrePolicy;
-    use blaze_own::Vec;
+    use blaze_own::{Alloc, cap};
 
     pub use blaze_enc_a64::aarch64_spectre::{
         BTI_C, BTI_J, BTI_JC, COND_HS, COND_LO, CSDB, MSR_SSBS_0, MSR_SSBS_1, SB,
@@ -222,7 +220,8 @@ pub mod aarch64_spectre {
     ///
     /// - `Off`: 0 bytes.
     /// - `Slh` / `Strict`: `BTI c` (`0xD503_245F`).
-    pub fn emit_indirect_target_pad<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+    pub fn emit_indirect_target_pad(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
         match policy {
             SpectrePolicy::Off => 0,
             SpectrePolicy::Slh | SpectrePolicy::Strict => {
@@ -237,7 +236,8 @@ pub mod aarch64_spectre {
     /// - `Off`: 0 bytes (100% zero overhead).
     /// - `Slh`: `BTI c; SB` (8 bytes).
     /// - `Strict`: `BTI c; MSR SSBS, #0; SB` (12 bytes).
-    pub fn emit_tenant_entry_barrier<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+    pub fn emit_tenant_entry_barrier(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
         match policy {
             SpectrePolicy::Off => 0,
             SpectrePolicy::Slh => {
@@ -258,7 +258,8 @@ pub mod aarch64_spectre {
     ///
     /// - `Off` / `Slh`: 0 bytes.
     /// - `Strict`: `MSR SSBS, #1; SB` (8 bytes).
-    pub fn emit_tenant_exit_barrier<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+    pub fn emit_tenant_exit_barrier(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
         match policy {
             SpectrePolicy::Off | SpectrePolicy::Slh => 0,
             SpectrePolicy::Strict => {
@@ -275,14 +276,14 @@ pub mod aarch64_spectre {
     /// - `Off`: emits plain `CSEL` only (4 bytes, zero barrier cost) or 0 barrier bytes.
     /// - `Slh` / `Strict`: emits `CSEL Xd, Xn, Xm, cond` immediately followed by `CSDB` (8 bytes),
     ///   guaranteeing speculative execution cannot consume an unclamped out-of-bounds index/pointer.
-    pub fn emit_slh_csel_barrier<A: Allocator>(
-        code: &mut Vec<u8, A>,
+    pub fn emit_slh_csel_barrier(
+        code: &mut cap::Vec<u8>,
         policy: SpectrePolicy,
         rd: u8,
         rn: u8,
         rm: u8,
         cond: u8,
-    ) -> usize {
+    ) -> usize using alloc: Alloc<'_> {
         push_word(code, encode_csel_x(rd, rn, rm, cond));
         4 + emit_csdb_if_enabled(code, policy)
     }
@@ -291,7 +292,8 @@ pub mod aarch64_spectre {
     ///
     /// - `Off`: 0 bytes (100% zero overhead).
     /// - `Slh` / `Strict`: `CSDB` (`0xD503_229F`, 4 bytes).
-    pub fn emit_csdb_if_enabled<A: Allocator>(code: &mut Vec<u8, A>, policy: SpectrePolicy) -> usize {
+    pub fn emit_csdb_if_enabled(code: &mut cap::Vec<u8>, policy: SpectrePolicy) -> usize
+    using alloc: Alloc<'_> {
         match policy {
             SpectrePolicy::Off => 0,
             SpectrePolicy::Slh | SpectrePolicy::Strict => {
@@ -635,6 +637,7 @@ pub struct PositionFix {
 /// One function's machine code.
 pub struct Code<A: Allocator> {
     pub bytes: Vec<u8, A>,
+    /// One per literal word, in order. Placement sets each fixup's `at` offset.
     pub fixups: Vec<Fixup, A>,
     /// Absolute address words placement fills (after the fixups, in any order).
     pub relocs: Vec<Reloc, A>,
@@ -816,7 +819,7 @@ pub(crate) fn emit_reaching<A: Allocator>(
         Some(owned) => owned.view(),
     };
     // The pass's own rows (the pending short fields, the islands' copies) in the same scratch.
-    pass::run(func, via, isa, inline_most, &mut out.bytes, &mut out.fixups, &mut out.relocs, &mut out.positions, None, reach, scratch)?;
+    pass::run(func, via, isa, inline_most, out, None, reach, scratch)?;
     // What the code asks of its placement: the most any of its data rows asks (each is placed
     // at a multiple of its own alignment from the code's first byte), at least 16. Over every
     // row rather than the placed ones: a row the code never reaches only over-aligns it.

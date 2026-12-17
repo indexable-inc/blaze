@@ -74,11 +74,11 @@ fn execute_loop(words: &[u32], budget: u64) -> (u32, u64, u64) {
                 pc += 1;
             }
             w if w & 0xff00_001f == 0x5400_0003 => {
-                let delta = ((((w >> 5) & 0x7ffff) << 13) as i32) >> 13;
+                let delta = (((w >> 5) & 0x7ffff) << 13).cast_signed() >> 13;
                 pc = if borrow { branch_target(pc, delta) } else { pc + 1 };
             }
             w if w & 0xfc00_0000 == 0x1400_0000 => {
-                let delta = ((w << 6) as i32) >> 6;
+                let delta = (w << 6).cast_signed() >> 6;
                 pc = branch_target(pc, delta);
                 executed += 1;
             }
@@ -145,7 +145,7 @@ mod native_meter {
         let address = executable.code_address();
         TRAP_PC.store(address + 8 + u64::try_from(trap * 4).unwrap(), Relaxed);
         let handler = sigaction {
-            sa_sigaction: on_trap as *const () as usize,
+            sa_sigaction: (on_trap as *const ()).expose_provenance(),
             sa_flags: SA_SIGINFO,
             ..sigaction::DEFAULT
         };

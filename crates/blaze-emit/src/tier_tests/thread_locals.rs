@@ -17,6 +17,7 @@ use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces, TierName};
 
 use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, emit_fast, host_arm64};
 use crate::POLL_PAGE;
+use crate::tests::addr_u64;
 use crate::tls_index_tests::bump;
 use crate::tls_index_tests::run::{Desc, GETTER_CALLS, getter};
 
@@ -100,15 +101,15 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &Desc) -> Executable {
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 8 + 24, |code, data| {
         let (page, rest) = carve_poll_page(data);
-        let skip = (align - rest.as_ptr() as usize % align) % align;
+        let skip = (align - rest.as_ptr().addr() % align) % align;
         let words_at = super::import_word_offset(skip, relro_len);
-        let values = [desc as *const Desc as u64, getter as usize as u64, 0];
+        let values = [addr_u64(desc), addr_u64(getter as *const ()), 0];
         for (k, value) in values.into_iter().enumerate() {
             rest[words_at + 8 * k..words_at + 8 * k + 8].copy_from_slice(&value.to_le_bytes());
         }
-        let words = rest[words_at..].as_ptr() as u64;
+        let words = addr_u64(rest[words_at..].as_ptr());
         let relro = &mut rest[skip..skip + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+        let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut bound = Bound { page, words };
         done = place(&view, symbol, at, &mut bound, code, relro);
     })
@@ -135,7 +136,7 @@ fn fast_gives_each_thread_its_own_copy() {
         let run = || {
             gate.wait();
             let counts: [u64; 3] = core::array::from_fn(|_| f());
-            let table = desc.key.get() as usize;
+            let table = desc.key.get().addr();
             // Both threads alive here, so neither table is freed and reused for the other.
             gate.wait();
             (counts, table, GETTER_CALLS.with(core::cell::Cell::get))

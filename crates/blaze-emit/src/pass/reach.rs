@@ -276,7 +276,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
         // Where the last byte after the code may be: this island at its largest, the pool's
         // 8-alignment and its words, the data rows with their alignment.
         let pool_limit = EmitError::TooLarge { what: "the combined literal and relocation pool byte count (u64)" };
-        let entries = self.fixups.len().checked_add(self.words.len()).ok_or(pool_limit)?;
+        let entries = self.out.fixups.len().checked_add(self.words.len()).ok_or(pool_limit)?;
         let Ok(entries) = u64::try_from(entries) else { return Err(pool_limit) };
         let pool = entries.checked_mul(8).ok_or(pool_limit)?;
         let bound = here + ISLAND_HEAD + self.far.owed + 8 + pool + self.far.data_bound + 1;
@@ -342,7 +342,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
                 Label::Literal(literal) => {
                     let i = idx(literal);
                     let missing = EmitError::Record { why: "missing island literal" };
-                    let place = self.fixups.get(i).ok_or(missing)?.place;
+                    let place = self.out.fixups.get(i).ok_or(missing)?.place;
                     if i >= self.far.literal_copies.len() {
                         with alloc = scratch { self.far.literal_copies.resize(i + 1, NONE); }
                     }
@@ -364,7 +364,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
                     let mut at = *self.far.word_copies.get(i).ok_or(missing)?;
                     if at == NONE || at < over {
                         at = self.word_copy();
-                        self.relocs.push(Reloc { at, to, addend: 0 });
+                        self.out.relocs.push(Reloc { at, to, addend: 0 });
                         *self.far.word_copies.get_mut(i).ok_or(missing)? = at;
                     }
                     Patch { to: Label::At(at), ..patch }
@@ -388,7 +388,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
             self.put(NOP);
         }
         let at = self.here();
-        self.code.extend_from_slice(&[0; 8]);
+        self.out.bytes.extend_from_slice(&[0; 8]);
         at
     }
 }

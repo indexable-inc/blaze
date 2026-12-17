@@ -32,8 +32,8 @@ fn wide() -> MemAttrs {
 struct Cell16(u128);
 
 /// A `u128` as its two words, low first: what AAPCS64 passes in an `x` pair.
-const fn split(v: u128) -> (u64, u64) {
-    (v as u64, (v >> 64) as u64)
+fn split(v: u128) -> (u64, u64) {
+    (crate::tests::low_u64(v), u64::try_from(v >> 64).unwrap())
 }
 
 /// What `rmw` stores, of `old` and `v`.
@@ -46,8 +46,8 @@ fn apply(rmw: AtomicRmw, old: u128, v: u128) -> u128 {
         AtomicRmw::Nand => !(old & v),
         AtomicRmw::Or => old | v,
         AtomicRmw::Xor => old ^ v,
-        AtomicRmw::Max => (old as i128).max(v as i128) as u128,
-        AtomicRmw::Min => (old as i128).min(v as i128) as u128,
+        AtomicRmw::Max => old.cast_signed().max(v.cast_signed()).cast_unsigned(),
+        AtomicRmw::Min => old.cast_signed().min(v.cast_signed()).cast_unsigned(),
         AtomicRmw::Umax => old.max(v),
         AtomicRmw::Umin => old.min(v),
     }
@@ -57,7 +57,7 @@ fn apply(rmw: AtomicRmw, old: u128, v: u128) -> u128 {
 const VALUES: [u128; 7] = [
     0,
     1,
-    u64::MAX as u128,
+    (1u128 << 64) - 1,
     1 << 64,
     (1 << 127) | 5,
     u128::MAX,

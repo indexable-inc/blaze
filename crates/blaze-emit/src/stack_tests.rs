@@ -84,22 +84,22 @@ extern "C" fn rust_many(
     u: i16,
     k: i64,
 ) -> i64 {
-    let mut acc = a0 as u64;
+    let mut acc = a0.cast_unsigned();
     for x in [
-        a7 as u64,
+        a7.cast_unsigned(),
         f7.to_bits(),
-        s as i64 as u64,
-        w as u64,
-        (w as u128 >> 64) as u64,
-        t as i64 as u64,
+        i64::from(s).cast_unsigned(),
+        crate::tests::low_u64(w.cast_unsigned()),
+        u64::try_from(w.cast_unsigned() >> 64).unwrap(),
+        i64::from(t).cast_unsigned(),
         u64::from(g.to_bits()),
         h.to_bits(),
-        u64::from(u as u16),
-        k as u64,
+        u64::from(u.cast_unsigned()),
+        k.cast_unsigned(),
     ] {
         acc = mix(acc, x);
     }
-    acc as i64
+    acc.cast_signed()
 }
 
 /// Arguments with every bit of each stacked one set somewhere (and the sign of the small ones).
@@ -163,15 +163,15 @@ fn caller() -> Func<Global> {
         args.push(b.iconst(Ty::I64, k));
     }
     for k in 0..8 {
-        args.push(b.fconst(Ty::F64, u128::from((k as f64 + 0.5).to_bits())));
+        args.push(b.fconst(Ty::F64, u128::from((f64::from(k) + 0.5).to_bits())));
     }
-    args.push(b.iconst(Ty::I8, u128::from(S as u8)));
-    args.push(b.iconst(Ty::I128, W as u128));
-    args.push(b.iconst(Ty::I32, u128::from(T as u32)));
+    args.push(b.iconst(Ty::I8, u128::from(S.cast_unsigned())));
+    args.push(b.iconst(Ty::I128, W.cast_unsigned()));
+    args.push(b.iconst(Ty::I32, u128::from(T.cast_unsigned())));
     args.push(b.fconst(Ty::F32, u128::from(G.to_bits())));
     args.push(b.fconst(Ty::F64, u128::from(H.to_bits())));
-    args.push(b.iconst(Ty::I16, u128::from(U as u16)));
-    args.push(b.iconst(Ty::I64, K as u64 as u128));
+    args.push(b.iconst(Ty::I16, u128::from(U.cast_unsigned())));
+    args.push(b.iconst(Ty::I64, u128::from(K.cast_unsigned())));
     let got = b.call(Flags::NONE, callee, callee_sig, &args);
     b.ret(&[got]);
     b.finish_checked().expect("builds")
@@ -210,9 +210,9 @@ fn an_emitted_callee_reads_its_stacked_arguments() {
 /// Expected: `test stack_tests::an_emitted_caller_stacks_its_arguments ... ok`.
 #[test]
 fn an_emitted_caller_stacks_its_arguments() {
-    let exec = placed(&caller(), rust_many as usize as u64);
+    let exec = placed(&caller(), crate::tests::addr_u64(rust_many as *const ()));
     for a0 in A0 {
-        assert_eq!(run::call(&exec, [a0 as u64, 0, 0, 0]) as i64, want(a0), "a0 {a0}");
+        assert_eq!(run::call(&exec, [a0.cast_unsigned(), 0, 0, 0]).cast_signed(), want(a0), "a0 {a0}");
     }
 }
 
@@ -226,7 +226,7 @@ fn emitted_caller_and_callee_agree() {
     let callee = run::place(&code, |_| unreachable!("no literal words"));
     let exec = placed(&caller(), callee.code_address());
     for a0 in A0 {
-        assert_eq!(run::call(&exec, [a0 as u64, 0, 0, 0]) as i64, want(a0), "a0 {a0}");
+        assert_eq!(run::call(&exec, [a0.cast_unsigned(), 0, 0, 0]).cast_signed(), want(a0), "a0 {a0}");
     }
 }
 
@@ -261,7 +261,7 @@ fn sret_beside_a_stacked_argument_both_ways() {
     let a7 = b.binary(Op::Mul, Flags::NONE, a[7], three);
     let a1 = b.binary(Op::Xor, Flags::NONE, a[1], a[8]);
     for (k, value) in [a[8], a[0], a7, a1].into_iter().enumerate() {
-        b.store(Flags::NONE, value, out, 8 * k as i32, MemAttrs::aligned(3));
+        b.store(Flags::NONE, value, out, 8 * i32::try_from(k).unwrap(), MemAttrs::aligned(3));
     }
     b.ret(&[]);
     let func = b.finish_checked().expect("builds");
@@ -295,7 +295,7 @@ fn sret_beside_a_stacked_argument_both_ways() {
     let both = b.binary(Op::Add, Flags::NONE, first, last);
     b.ret(&[both]);
     let func = b.finish_checked().expect("builds");
-    let exec = placed(&func, rust_nine as usize as u64);
+    let exec = placed(&func, crate::tests::addr_u64(rust_nine as *const ()));
     let r = rust_nine(77, 1, 2, 3, 4, 5, 6, 7, 1000);
     assert_eq!(run::call(&exec, [77, 0, 0, 0]), r.0[0].wrapping_add(r.0[3]));
 }

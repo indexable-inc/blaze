@@ -378,7 +378,7 @@ pub(super) fn assemble<'b, 'a, S: ByteSink>(
         code,
         sym_sites,
         labels: &mut labels,
-        forward: &mut forward,
+        forward: &mut forward.0,
     };
     let mut stmt = [0u8; STATEMENT_MOST];
     let mut len = 0usize;
@@ -830,7 +830,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut code = with alloc = alloc { scratch_vec(cap::Vec::new()) };
         let mut syms = with alloc = alloc { scratch_vec(cap::Vec::new()) };
-        with alloc = alloc { assemble(text.as_bytes(), got_mode, &mut (&mut *code, alloc), &mut syms) }?;
+        with alloc = alloc { assemble(text.as_bytes(), got_mode, &mut (&mut code.0, alloc), &mut syms.0) }?;
         Ok((code, syms))
     }
 
@@ -980,16 +980,16 @@ mod tests {
             jmp qword ptr [r11]";
         let (direct_code, direct_syms) = bytes_with_syms(tpl, false).unwrap();
         assert_eq!(direct_syms.len(), 1);
-        assert_eq!(direct_syms[0].sym, 0);
-        let d_off = usize::try_from(direct_syms[0].disp_at).unwrap();
-        assert_eq!(direct_code[d_off - 1], 0xe8); // `call rel32`
-        assert_eq!(&direct_code[direct_code.len() - 3..], &[0x41, 0xff, 0x23]); // `jmp qword ptr [r11]`
+        assert_eq!(direct_syms.as_slice()[0].sym, 0);
+        let d_off = usize::try_from(direct_syms.as_slice()[0].disp_at).unwrap();
+        assert_eq!(direct_code.as_slice()[d_off - 1], 0xe8); // `call rel32`
+        assert_eq!(&direct_code.as_slice()[direct_code.len() - 3..], &[0x41, 0xff, 0x23]); // `jmp qword ptr [r11]`
 
         let (got_code, got_syms) = bytes_with_syms(tpl, true).unwrap();
         assert_eq!(got_syms.len(), 1);
-        assert_eq!(got_syms[0].sym, 0);
-        let g_off = usize::try_from(got_syms[0].disp_at).unwrap();
-        assert_eq!(&got_code[g_off - 2..g_off], &[0xff, 0x15]); // `call qword ptr [rip + disp32]`
+        assert_eq!(got_syms.as_slice()[0].sym, 0);
+        let g_off = usize::try_from(got_syms.as_slice()[0].disp_at).unwrap();
+        assert_eq!(&got_code.as_slice()[g_off - 2..g_off], &[0xff, 0x15]); // `call qword ptr [rip + disp32]`
         assert_eq!(got_code.len(), direct_code.len() + 1);
     }
 
@@ -999,7 +999,7 @@ mod tests {
             bytes("2: nop; jmp 2b").unwrap().as_slice());
         let code = bytes("jmp 2f; jmp 3f; jmp 2f; 2: jmp 2b; jmp 2f; 3: 2: jmp 2b").unwrap();
         assert_eq!(code.len(), 30);
-        for (jump, delta) in code.chunks_exact(5).zip([10i32, 15, 0, -5, 0, -5]) {
+        for (jump, delta) in code.as_slice().chunks_exact(5).zip([10i32, 15, 0, -5, 0, -5]) {
             assert_eq!(jump[0], 0xe9);
             assert_eq!(&jump[1..], &delta.to_le_bytes());
         }

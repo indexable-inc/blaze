@@ -73,22 +73,22 @@ fn overflow_flags_match_rusts_overflowing_ops() {
 
     let cases: [(Op, Ty, u64, u64, u64, bool); 8] = [
         (Op::UaddOverflow, Ty::I64, u64::MAX, 1, 0, true),
-        (Op::SaddOverflow, Ty::I64, i64::MAX as u64, 1, i64::MIN as u64, true),
+        (Op::SaddOverflow, Ty::I64, i64::MAX.cast_unsigned(), 1, i64::MIN.cast_unsigned(), true),
         (Op::UsubOverflow, Ty::I32, 0, 1, u32::MAX.into(), true),
         (Op::SsubOverflow, Ty::I8, 0x80, 1, 0x7f, true),
         (Op::UmulOverflow, Ty::I64, 1 << 32, 1 << 32, 0, true),
-        (Op::SmulOverflow, Ty::I64, i64::MIN as u64, u64::MAX, i64::MIN as u64, true),
+        (Op::SmulOverflow, Ty::I64, i64::MIN.cast_unsigned(), u64::MAX, i64::MIN.cast_unsigned(), true),
         (Op::SmulOverflow, Ty::I16, 0xffff, 0xffff, 1, false),
         (Op::UmulOverflow, Ty::I32, 0xffff, 0x10001, 0xffff_ffff, false),
     ];
     let wants = [
         (u64::MAX.overflowing_add(1).0, u64::MAX.overflowing_add(1).1),
-        ((i64::MAX.overflowing_add(1).0) as u64, i64::MAX.overflowing_add(1).1),
+        (i64::MAX.overflowing_add(1).0.cast_unsigned(), i64::MAX.overflowing_add(1).1),
         (u64::from(0u32.overflowing_sub(1).0), 0u32.overflowing_sub(1).1),
-        ((i8::MIN.overflowing_sub(1).0) as u8 as u64, i8::MIN.overflowing_sub(1).1),
+        (u64::from(i8::MIN.overflowing_sub(1).0.cast_unsigned()), i8::MIN.overflowing_sub(1).1),
         ((1u64 << 32).overflowing_mul(1 << 32).0, (1u64 << 32).overflowing_mul(1 << 32).1),
-        ((i64::MIN.overflowing_mul(-1).0) as u64, i64::MIN.overflowing_mul(-1).1),
-        (((-1i16).overflowing_mul(-1).0) as u16 as u64, (-1i16).overflowing_mul(-1).1),
+        (i64::MIN.overflowing_mul(-1).0.cast_unsigned(), i64::MIN.overflowing_mul(-1).1),
+        (u64::from((-1i16).overflowing_mul(-1).0.cast_unsigned()), (-1i16).overflowing_mul(-1).1),
         (u64::from(0xffffu32.overflowing_mul(0x10001).0), 0xffffu32.overflowing_mul(0x10001).1),
     ];
     for ((op, ty, a, b, result, flag), want) in cases.into_iter().zip(wants) {
@@ -124,30 +124,30 @@ fn far_cells_keep_overflow_flags() {
         (Op::UsubOverflow, Ty::I64, 200, 128, (72, false)),
         (Op::UsubOverflow, Ty::I8, 128, 1, (127, false)),
         (Op::UaddOverflow, Ty::I64, 16, 6, (22, false)),
-        (Op::SsubOverflow, Ty::I32, (-5i32) as u32 as u64, 3, ((-8i32) as u32 as u64, false)),
+        (Op::SsubOverflow, Ty::I32, u64::from((-5i32).cast_unsigned()), 3, (u64::from((-8i32).cast_unsigned()), false)),
         (Op::SsubOverflow, Ty::I64, 0, 1, (u64::MAX, false)),
         (Op::SaddOverflow, Ty::I8, 0x7e, 1, (0x7f, false)),
         (Op::UmulOverflow, Ty::I16, 255, 257, (65535, false)),
-        (Op::SmulOverflow, Ty::I64, u64::MAX, 3, ((-3i64) as u64, false)),
+        (Op::SmulOverflow, Ty::I64, u64::MAX, 3, ((-3i64).cast_unsigned(), false)),
         // The overflowing twins.
         (Op::UsubOverflow, Ty::I64, 127, 128, (u64::MAX, true)),
         (Op::UaddOverflow, Ty::I8, 255, 1, (0, true)),
-        (Op::SsubOverflow, Ty::I64, i64::MIN as u64, 1, (i64::MAX as u64, true)),
+        (Op::SsubOverflow, Ty::I64, i64::MIN.cast_unsigned(), 1, (i64::MAX.cast_unsigned(), true)),
         (Op::SmulOverflow, Ty::I32, 0x4000_0000, 2, (0x8000_0000, true)),
     ];
     let wants: [(u64, bool); 12] = [
         200u64.overflowing_sub(128),
         (u64::from(128u8.overflowing_sub(1).0), 128u8.overflowing_sub(1).1),
         16u64.overflowing_add(6),
-        ((-5i32).overflowing_sub(3).0 as u32 as u64, (-5i32).overflowing_sub(3).1),
-        (0i64.overflowing_sub(1).0 as u64, 0i64.overflowing_sub(1).1),
-        (0x7ei8.overflowing_add(1).0 as u8 as u64, 0x7ei8.overflowing_add(1).1),
+        (u64::from((-5i32).overflowing_sub(3).0.cast_unsigned()), (-5i32).overflowing_sub(3).1),
+        (0i64.overflowing_sub(1).0.cast_unsigned(), 0i64.overflowing_sub(1).1),
+        (u64::from(0x7ei8.overflowing_add(1).0.cast_unsigned()), 0x7ei8.overflowing_add(1).1),
         (u64::from(255u16.overflowing_mul(257).0), 255u16.overflowing_mul(257).1),
-        ((-1i64).overflowing_mul(3).0 as u64, (-1i64).overflowing_mul(3).1),
+        ((-1i64).overflowing_mul(3).0.cast_unsigned(), (-1i64).overflowing_mul(3).1),
         127u64.overflowing_sub(128),
         (u64::from(255u8.overflowing_add(1).0), 255u8.overflowing_add(1).1),
-        (i64::MIN.overflowing_sub(1).0 as u64, i64::MIN.overflowing_sub(1).1),
-        (0x4000_0000i32.overflowing_mul(2).0 as u32 as u64, 0x4000_0000i32.overflowing_mul(2).1),
+        (i64::MIN.overflowing_sub(1).0.cast_unsigned(), i64::MIN.overflowing_sub(1).1),
+        (u64::from(0x4000_0000i32.overflowing_mul(2).0.cast_unsigned()), 0x4000_0000i32.overflowing_mul(2).1),
     ];
     for (&(op, ty, a, b, expect), want) in cases.iter().zip(wants) {
         assert_eq!(expect, want, "{op:?} {ty:?} ({a:#x}, {b:#x}): the case's own expectation is Rust's");

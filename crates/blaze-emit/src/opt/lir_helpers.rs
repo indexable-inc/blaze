@@ -253,8 +253,8 @@ impl DataOutput<'_, '_> {
     ) -> Result<(), DataError> using alloc: Alloc<'_> {
         let (bytes, positions, direct) = match self {
             Self::Emitted(o) => (&mut o.relro, &mut o.position_slots, false),
-            Self::Selected(o, _) => (&mut *o.relro, &mut *o.position_slots, false),
-            Self::Direct(o, _) => (&mut *o.relro, &mut *o.position_slots, true),
+            Self::Selected(o, _) => (&mut o.relro.0, &mut o.position_slots.0, false),
+            Self::Direct(o, _) => (&mut o.relro.0, &mut o.position_slots.0, true),
         };
         for p in tables.data_positions_of(row) {
             let field = match blaze_lir::PositionField::from_word(p.field) {
@@ -287,7 +287,7 @@ impl DataOutput<'_, '_> {
     fn push_word(&mut self, word: Word) using alloc: Alloc<'_> {
         match self {
             Self::Emitted(out) => out.words.push(word),
-            Self::Selected(out, _) | Self::Direct(out, _) => out.words.push(word),
+            Self::Selected(out, _) | Self::Direct(out, _) => out.words.0.push(word),
         }
     }
 }
@@ -365,7 +365,7 @@ pub(super) fn place_data_rows<'a>(
             };
             let (bytes, align_pow) = match &mut out {
                 Emitted(o) => (&mut o.relro, &mut o.relro_align),
-                Selected(o, _) | Direct(o, _) => (&mut *o.relro, &mut o.relro_align),
+                Selected(o, _) | Direct(o, _) => (&mut o.relro.0, &mut o.relro_align),
             };
             let align = 1u32 << u32::from(pow);
             let align = if direct { align } else { align.max(8) };
@@ -409,7 +409,7 @@ pub(super) fn place_data_rows<'a>(
                     let begin = blaze_own::blaze_int::idx(at);
                     let bytes = match &mut out {
                         Emitted(o) => &mut o.relro,
-                        Selected(o, _) | Direct(o, _) => &mut *o.relro,
+                        Selected(o, _) | Direct(o, _) => &mut o.relro.0,
                     };
                     let slot = bytes.get_mut(begin..begin.saturating_add(8))
                         .ok_or(Unsupported("invalid data reloc offset"))?;

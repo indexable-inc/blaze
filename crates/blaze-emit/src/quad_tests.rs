@@ -164,7 +164,7 @@ fn an_f128_add_calls_addtf3_in_q_registers() {
 
     let exec = crate::tests::run::place(&code, |fixup| {
         assert_eq!(fixup.place, 0);
-        stand_in as usize as u64
+        crate::tests::addr_u64(stand_in as *const ())
     });
     let at = exec.code_address();
     let cases: [([u64; 2], [u64; 2]); 3] = [

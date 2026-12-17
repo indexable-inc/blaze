@@ -52,7 +52,7 @@ fn placed(func: &Func<Global>) -> (bool, blaze_launch_rt::exec::Executable) {
         &code,
         |_| unreachable!("no literal words"),
         |to| match to {
-            RelocTo::Routine(Routine::Memcmp) => memcmp as usize as u64,
+            RelocTo::Routine(Routine::Memcmp) => crate::tests::addr_u64(memcmp as *const ()),
             other => panic!("an unexpected relocation {other:?}"),
         },
     );
@@ -71,7 +71,7 @@ fn sign(a: &[u8], b: &[u8]) -> i32 {
 /// Every case for length `n` at start offsets `(oa, ob)`: `(a, b)` with `n` bytes from each
 /// offset compared.
 fn cases(n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let base: Vec<u8> = (0..n).map(|i| (i * 37 + 11) as u8).collect();
+    let base: Vec<u8> = (0..n).map(|i| (i * 37 + 11).to_le_bytes()[0]).collect();
     let mut out = vec![(base.clone(), base.clone())];
     for at in [0, n / 2, n.saturating_sub(1)] {
         if at >= n {
@@ -112,8 +112,8 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
             };
             sa[oa..oa + n].copy_from_slice(&a);
             sb[ob..ob + n].copy_from_slice(&b);
-            let (pa, pb) = (sa[oa..].as_ptr() as u64, sb[ob..].as_ptr() as u64);
-            let got = run::call(exec, [pa, pb, n as u64, 0]) as u32 as i32;
+            let (pa, pb) = (crate::tests::addr_u64(sa[oa..].as_ptr()), crate::tests::addr_u64(sb[ob..].as_ptr()));
+            let got = blaze_own::low_u32(run::call(exec, [pa, pb, u64::try_from(n).unwrap(), 0])).cast_signed();
             assert_eq!(got.signum(), sign(&a, &b), "n {n} starts ({oa}, {ob}) a {a:x?} b {b:x?}");
         }
     }
@@ -124,9 +124,9 @@ fn check(exec: &blaze_launch_rt::exec::Executable, n: usize) {
 /// Expected: `test memcmp_tests::memcmp_of_a_constant_length_follows_c ... ok`.
 #[test]
 fn memcmp_of_a_constant_length_follows_c() {
-    let most = BULK_INLINE_MOST as usize;
+    let most = usize::try_from(BULK_INLINE_MOST).unwrap();
     for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, most, most + 1, 300] {
-        let (calls, exec) = placed(&compare(Some(n as u64)));
+        let (calls, exec) = placed(&compare(Some(u64::try_from(n).unwrap())));
         assert_eq!(calls, n > most, "n {n}: inline up to the bound, a call past it");
         check(&exec, n);
     }

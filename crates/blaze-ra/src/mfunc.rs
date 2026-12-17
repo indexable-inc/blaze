@@ -13,7 +13,7 @@ use core::ops::Range;
 
 use blaze_cfg_layout::scalar::{ceil_usize, to_idx, trunc_u32, u32_of};
 use blaze_enc_a64::enc::{self, Cond, Lse, Size};
-use blaze_own::{Alloc, DropWith, Vec, blaze_int::{Cast, idx}, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, blaze_int::{Cast, idx}, cap};
 use blaze_tier::{Os, RelocKind};
 
 /// Sentinel `vflag_def` / `vflag_use` value meaning "no virtual flag".
@@ -1430,31 +1430,31 @@ pub struct MFunc<'a> {
     metadata: MFuncMetadata<'a>,
     build_error: Option<MVerifyError>,
     /// Typed machine operations (index = [`MInst`]).
-    pub ops: Vec<MOp, Alloc<'a>>,
+    pub ops: cap::Vec<MOp>,
     /// Per-instruction attribute flags (parallel to `ops`).
-    pub flags: Vec<MInstFlags, Alloc<'a>>,
+    pub flags: cap::Vec<MInstFlags>,
     /// Per-instruction defined virtual flag ID, or [`NO_VFLAG`] (parallel to `ops`).
-    pub vflag_def: Vec<u32, Alloc<'a>>,
+    pub vflag_def: cap::Vec<u32>,
     /// Per-instruction consumed virtual flag ID, or [`NO_VFLAG`] (parallel to `ops`).
-    pub vflag_use: Vec<u32, Alloc<'a>>,
+    pub vflag_use: cap::Vec<u32>,
     /// Per-instruction head index into `notes`, or [`NO_NOTE`] (parallel to `ops`).
-    pub note_idx: Vec<u32, Alloc<'a>>,
+    pub note_idx: cap::Vec<u32>,
     /// Per-block half-open instruction range `(start, end)` into `ops` (index = [`MBlock`]).
-    pub block_insts: Vec<(u32, u32), Alloc<'a>>,
+    pub block_insts: cap::Vec<(u32, u32)>,
     /// Physical layout order of blocks for code emission.
-    pub block_order: Vec<MBlock, Alloc<'a>>,
+    pub block_order: cap::Vec<MBlock>,
     /// Whether each block requires 16-byte instruction alignment (parallel to `block_insts`).
-    pub block_align16: Vec<bool, Alloc<'a>>,
+    pub block_align16: cap::Vec<bool>,
     /// CSR offsets for CFG predecessors (`block_preds_off[b]..block_preds_off[b + 1]`).
-    pub block_preds_off: Vec<u32, Alloc<'a>>,
+    pub block_preds_off: cap::Vec<u32>,
     /// CSR data for CFG predecessors.
-    pub block_preds_data: Vec<MBlock, Alloc<'a>>,
+    pub block_preds_data: cap::Vec<MBlock>,
     /// CSR offsets for CFG successors (`block_succs_off[b]..block_succs_off[b + 1]`).
-    pub block_succs_off: Vec<u32, Alloc<'a>>,
+    pub block_succs_off: cap::Vec<u32>,
     /// CSR data for CFG successors.
-    pub block_succs_data: Vec<MBlock, Alloc<'a>>,
+    pub block_succs_data: cap::Vec<MBlock>,
     /// `(dst, src)` register pairs referenced by [`MOp::ParallelCopy`].
-    pub copy_pairs: Vec<(MReg, MReg), Alloc<'a>>,
+    pub copy_pairs: cap::Vec<(MReg, MReg)>,
     /// Target operating system (controls platform-reserved registers such as `X18` on macOS).
     pub os: Os,
     /// `true` prior to register allocation (`VReg` and `ParallelCopy` allowed); `false` post-RA.
@@ -1468,7 +1468,33 @@ pub struct MFunc<'a> {
     pub entry_live_phys: u64,
 }
 
+impl Drop for MFunc<'_> {
+    fn drop(&mut self) {
+        with alloc = self.metadata.alloc {
+            self.ops.clear_and_free();
+            self.flags.clear_and_free();
+            self.vflag_def.clear_and_free();
+            self.vflag_use.clear_and_free();
+            self.note_idx.clear_and_free();
+            self.block_insts.clear_and_free();
+            self.block_order.clear_and_free();
+            self.block_align16.clear_and_free();
+            self.block_preds_off.clear_and_free();
+            self.block_preds_data.clear_and_free();
+            self.block_succs_off.clear_and_free();
+            self.block_succs_data.clear_and_free();
+            self.copy_pairs.clear_and_free();
+        }
+    }
+}
+
 impl<'a> MFunc<'a> {
+    /// Allocator shared by the instruction, block, and metadata columns.
+    #[inline]
+    pub fn allocator(&self) -> Alloc<'a> {
+        self.metadata.alloc
+    }
+
     /// Side-band metadata shared by the per-instruction note chains.
     pub fn notes(&self) -> &cap::Vec<MNote> {
         &self.metadata.notes
@@ -1492,8 +1518,8 @@ impl<'a> MFunc<'a> {
         with alloc = self.metadata.alloc {
             self.metadata.notes.extend_from_slice(src.notes());
             self.metadata.vreg_class.extend_from_slice(src.vreg_class());
+            self.copy_pairs.extend_from_slice(src.copy_pairs.as_slice());
         }
-        self.copy_pairs.extend_from_slice(&src.copy_pairs);
     }
 
     /// Append an existing note, preserving its chain link during a rebuild.
@@ -1531,33 +1557,47 @@ impl<'a> MFunc<'a> {
         vreg_cap: usize,
         copy_pair_cap: usize,
     ) -> Self {
-        let a = opts.alloc;
-        Self {
-            ops: Vec::with_capacity_in(inst_cap, a),
-            flags: Vec::with_capacity_in(inst_cap, a),
-            vflag_def: Vec::with_capacity_in(inst_cap, a),
-            vflag_use: Vec::with_capacity_in(inst_cap, a),
-            note_idx: Vec::with_capacity_in(inst_cap, a),
-            metadata: with alloc = a {
-                let notes = crate::scratch_vec(cap::Vec::with_capacity(note_cap));
-                let vreg_class = cap::Vec::with_capacity(vreg_cap);
-                MFuncMetadata { alloc: a, notes: notes.into_vec(), vreg_class }
+        // Establish ownership of every column before the first fallible allocation.
+        let mut func = Self {
+            ops: cap::Vec::new(),
+            flags: cap::Vec::new(),
+            vflag_def: cap::Vec::new(),
+            vflag_use: cap::Vec::new(),
+            note_idx: cap::Vec::new(),
+            block_insts: cap::Vec::new(),
+            block_order: cap::Vec::new(),
+            block_align16: cap::Vec::new(),
+            block_preds_off: cap::Vec::new(),
+            block_preds_data: cap::Vec::new(),
+            block_succs_off: cap::Vec::new(),
+            block_succs_data: cap::Vec::new(),
+            copy_pairs: cap::Vec::new(),
+            metadata: MFuncMetadata {
+                alloc: opts.alloc,
+                notes: cap::Vec::new(),
+                vreg_class: cap::Vec::new(),
             },
             build_error: None,
-            block_insts: Vec::with_capacity_in(block_cap, a),
-            block_order: Vec::with_capacity_in(block_cap, a),
-            block_align16: Vec::with_capacity_in(block_cap, a),
-            block_preds_off: Vec::new_in(a),
-            block_preds_data: Vec::new_in(a),
-            block_succs_off: Vec::new_in(a),
-            block_succs_data: Vec::new_in(a),
-            copy_pairs: Vec::with_capacity_in(copy_pair_cap, a),
             os: opts.os,
             is_ssa: opts.is_ssa,
             ret_live_gprs: opts.ret_live_gprs,
             ret_live_fps: 0,
             entry_live_phys: 0,
+        };
+        with alloc = func.allocator() {
+            func.ops.reserve_exact(inst_cap);
+            func.flags.reserve_exact(inst_cap);
+            func.vflag_def.reserve_exact(inst_cap);
+            func.vflag_use.reserve_exact(inst_cap);
+            func.note_idx.reserve_exact(inst_cap);
+            func.block_insts.reserve_exact(block_cap);
+            func.block_order.reserve_exact(block_cap);
+            func.block_align16.reserve_exact(block_cap);
+            func.metadata.notes.reserve_exact(note_cap);
+            func.metadata.vreg_class.reserve_exact(vreg_cap);
+            func.copy_pairs.reserve_exact(copy_pair_cap);
         }
+        func
     }
 
     /// Creates a pre-sized rebuild target matching `src` plus `extra_insts` / `extra_blocks`,
@@ -1632,8 +1672,10 @@ impl<'a> MFunc<'a> {
             self.build_error = Some(MVerifyError::BuilderLimit);
             return MBlock(u32::MAX);
         };
-        self.block_insts.push((0, 0));
-        self.block_align16.push(align16);
+        with alloc = self.allocator() {
+            self.block_insts.push((0, 0));
+            self.block_align16.push(align16);
+        }
         MBlock(id)
     }
 
@@ -1647,7 +1689,7 @@ impl<'a> MFunc<'a> {
         if let Some(slot) = self.block_insts.get_mut(to_idx(block.0)) {
             *slot = (cur, cur);
         }
-        self.block_order.push(block);
+        with alloc = self.allocator() { self.block_order.push(block); }
     }
 
     /// Closes `block` at the current instruction cursor.
@@ -1674,11 +1716,13 @@ impl<'a> MFunc<'a> {
     #[inline]
     pub fn try_push_inst(&mut self, op: MOp, flags: MInstFlags) -> Option<MInst> {
         let idx = u32_of(self.ops.len()).filter(|&idx| idx != u32::MAX)?;
-        self.ops.push(op);
-        self.flags.push(flags);
-        self.vflag_def.push(NO_VFLAG);
-        self.vflag_use.push(NO_VFLAG);
-        self.note_idx.push(NO_NOTE);
+        with alloc = self.allocator() {
+            self.ops.push(op);
+            self.flags.push(flags);
+            self.vflag_def.push(NO_VFLAG);
+            self.vflag_use.push(NO_VFLAG);
+            self.note_idx.push(NO_NOTE);
+        }
         Some(MInst(idx))
     }
 
@@ -1731,9 +1775,7 @@ impl<'a> MFunc<'a> {
         let Ok(len) = u16::try_from(pairs.len()) else { return None };
         start.checked_add(u32::from(len))?;
         let inst = self.try_push_inst(MOp::ParallelCopy { start, len }, flags)?;
-        for &pair in pairs {
-            self.copy_pairs.push(pair);
-        }
+        with alloc = self.allocator() { self.copy_pairs.extend_from_slice(pairs); }
         Some(inst)
     }
 
@@ -1770,10 +1812,12 @@ impl<'a> MFunc<'a> {
     #[blaze::max_complexity(O(N))]
     pub fn rebuild_cfg(&mut self, scratch: Alloc<'_>) {
         let num_blocks = self.block_insts.len();
-        self.block_succs_off.clear();
-        self.block_succs_data.clear();
-        self.block_preds_off.clear();
-        self.block_preds_data.clear();
+        with alloc = self.allocator() {
+            self.block_succs_off.clear();
+            self.block_succs_data.clear();
+            self.block_preds_off.clear();
+            self.block_preds_data.clear();
+        }
 
         if num_blocks == 0 {
             return;
@@ -1782,9 +1826,12 @@ impl<'a> MFunc<'a> {
         // Single-slab per-block scratch: `(fallthrough, pred_count -> pred_cursor, seen_stamp)`.
         // `seen_stamp` deduplicates each block's successors in O(1) per edge (no O(S^2) `.contains()`
         // on large jump-table/switch blocks).
-        let mut blk_scratch = with alloc = scratch {
-            cap::Soa::<(u32, u32, u32)>::from_elem((u32::MAX, 0, u32::MAX), num_blocks)
-        };
+        let mut blk_scratch = LinearGuard::new(
+            with alloc = scratch {
+                cap::Soa::<(u32, u32, u32)>::from_elem((u32::MAX, 0, u32::MAX), num_blocks)
+            },
+            |columns| columns.drop_with(scratch),
+        );
         let (fallthrough, pred_cursor, seen_stamp) = blk_scratch.columns_mut();
         for pair in self.block_order.windows(2) {
             if let [cur, next] = *pair {
@@ -1795,67 +1842,69 @@ impl<'a> MFunc<'a> {
             }
         }
 
-        // Pass 1: build `block_succs_off` / `block_succs_data` and count predecessors.
-        self.block_succs_off.reserve(num_blocks + 1);
-        self.block_succs_data.reserve(num_blocks.saturating_mul(2));
-        for b in 0..num_blocks {
-            self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
-            let b_stamp = u32_of(b).unwrap_or(u32::MAX);
-            let (start, end) = self.block_insts.get(b).copied().unwrap_or((0, 0));
-            let s = to_idx(start);
-            let e = to_idx(end).min(self.ops.len());
-            let mut has_uncond = false;
+        with alloc = self.allocator() {
+            // Pass 1: build `block_succs_off` / `block_succs_data` and count predecessors.
+            self.block_succs_off.reserve(num_blocks + 1);
+            self.block_succs_data.reserve(num_blocks.saturating_mul(2));
+            for b in 0..num_blocks {
+                self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
+                let b_stamp = u32_of(b).unwrap_or(u32::MAX);
+                let (start, end) = self.block_insts.get(b).copied().unwrap_or((0, 0));
+                let s = to_idx(start);
+                let e = to_idx(end).min(self.ops.len());
+                let mut has_uncond = false;
 
-            if let Some(ops_slice) = self.ops.get(s..e) {
-                // complexity-proof: CSR per-block instruction slice visits each instruction once total (O(N))
-                for op in ops_slice {
-                    if let Some(target) = op.branch_target() {
-                        let t_idx = to_idx(target.0);
-                        if let Some(stamp_slot) = seen_stamp.get_mut(t_idx).filter(|stamp| **stamp != b_stamp) {
+                if let Some(ops_slice) = self.ops.get(s..e) {
+                    // complexity-proof: CSR per-block instruction slice visits each instruction once total (O(N))
+                    for op in ops_slice {
+                        if let Some(target) = op.branch_target() {
+                            let t_idx = to_idx(target.0);
+                            if let Some(stamp_slot) = seen_stamp.get_mut(t_idx).filter(|stamp| **stamp != b_stamp) {
+                                *stamp_slot = b_stamp;
+                                self.block_succs_data.push(target);
+                                if let Some(c) = pred_cursor.get_mut(t_idx) {
+                                    *c = c.saturating_add(1);
+                                }
+                            }
+                        }
+                        if op.is_unconditional_terminator() {
+                            has_uncond = true;
+                        }
+                    }
+                }
+                if !has_uncond {
+                    let ft = fallthrough.get(b).copied().unwrap_or(u32::MAX);
+                    if ft != u32::MAX {
+                        let ft_blk = MBlock(ft);
+                        let ft_idx = to_idx(ft);
+                        if let Some(stamp_slot) = seen_stamp.get_mut(ft_idx).filter(|stamp| **stamp != b_stamp) {
                             *stamp_slot = b_stamp;
-                            self.block_succs_data.push(target);
-                            if let Some(c) = pred_cursor.get_mut(t_idx) {
+                            self.block_succs_data.push(ft_blk);
+                            if let Some(c) = pred_cursor.get_mut(ft_idx) {
                                 *c = c.saturating_add(1);
                             }
                         }
                     }
-                    if op.is_unconditional_terminator() {
-                        has_uncond = true;
-                    }
                 }
             }
-            if !has_uncond {
-                let ft = fallthrough.get(b).copied().unwrap_or(u32::MAX);
-                if ft != u32::MAX {
-                    let ft_blk = MBlock(ft);
-                    let ft_idx = to_idx(ft);
-                    if let Some(stamp_slot) = seen_stamp.get_mut(ft_idx).filter(|stamp| **stamp != b_stamp) {
-                        *stamp_slot = b_stamp;
-                        self.block_succs_data.push(ft_blk);
-                        if let Some(c) = pred_cursor.get_mut(ft_idx) {
-                            *c = c.saturating_add(1);
-                        }
-                    }
-                }
-            }
-        }
-        self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
+            self.block_succs_off.push(u32_of(self.block_succs_data.len()).unwrap_or(u32::MAX));
 
-        // Pass 2: prefix-sum `pred_cursor` in place into `block_preds_off` and fill `block_preds_data`.
-        self.block_preds_off.reserve(num_blocks + 1);
-        let mut total: u32 = 0;
-        for slot in pred_cursor.iter_mut() {
-            let c = *slot;
+            // Pass 2: prefix-sum `pred_cursor` in place into `block_preds_off` and fill `block_preds_data`.
+            self.block_preds_off.reserve(num_blocks + 1);
+            let mut total: u32 = 0;
+            for slot in pred_cursor.iter_mut() {
+                let c = *slot;
+                self.block_preds_off.push(total);
+                *slot = total;
+                total = total.saturating_add(c);
+            }
             self.block_preds_off.push(total);
-            *slot = total;
-            total = total.saturating_add(c);
-        }
-        self.block_preds_off.push(total);
 
-        let total_usize = to_idx(total);
-        self.block_preds_data.reserve(total_usize);
-        for _ in 0..total_usize {
-            self.block_preds_data.push(MBlock(0));
+            let total_usize = to_idx(total);
+            self.block_preds_data.reserve(total_usize);
+            for _ in 0..total_usize {
+                self.block_preds_data.push(MBlock(0));
+            }
         }
         for b in 0..num_blocks {
             let b_id = MBlock(u32_of(b).unwrap_or(u32::MAX));
@@ -1873,7 +1922,6 @@ impl<'a> MFunc<'a> {
                 }
             }
         }
-        blk_scratch.drop_with(scratch);
     }
 }
 

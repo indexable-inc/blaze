@@ -51,7 +51,8 @@ fn relocations_name_the_static_and_the_inner_data() {
     let inner: Vec<_> = code.relocs.iter().filter(|r| matches!(r.to, RelocTo::Code(_))).collect();
     assert_eq!(inner.len(), 1);
     let RelocTo::Code(text_at) = inner[0].to else { unreachable!() };
-    assert_eq!(&code.bytes[text_at as usize..text_at as usize + 3], b"hi!", "the reloc reaches the text row");
+    let text_at = usize::try_from(text_at).unwrap();
+    assert_eq!(&code.bytes[text_at..text_at + 3], b"hi!", "the reloc reaches the text row");
     assert_eq!(inner[0].addend, 1);
 }
 
@@ -64,9 +65,9 @@ fn a_placed_function_reads_and_writes_a_static_and_follows_data_addresses() {
     let mut code = Code::new_in(Global);
     emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], ISA, &mut code).expect("emits");
     let mut cell: Box<u64> = Box::new(40);
-    let static_at = &mut *cell as *mut u64 as u64;
+    let static_at = crate::tests::addr_u64(&raw mut *cell);
     let exec = Executable::written(code.bytes.len(), 0, |out, _| {
-        let base = out.as_ptr() as u64;
+        let base = crate::tests::addr_u64(out.as_ptr());
         out.copy_from_slice(&code.bytes);
         for r in code.relocs.iter() {
             let target = match r.to {
@@ -74,7 +75,7 @@ fn a_placed_function_reads_and_writes_a_static_and_follows_data_addresses() {
                 RelocTo::Code(off) => base + u64::from(off),
                 other => panic!("an unexpected relocation {other:?}"),
             };
-            let at = r.at as usize;
+            let at = usize::try_from(r.at).unwrap();
             out[at..at + 8].copy_from_slice(&target.wrapping_add_signed(r.addend).to_le_bytes());
         }
     })

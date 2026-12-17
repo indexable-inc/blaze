@@ -66,7 +66,7 @@ fn framed(slot: u32) -> Func<Global> {
 }
 
 fn word(code: &[u8], at: u64) -> u32 {
-    let at = at as usize;
+    let at = usize::try_from(at).unwrap();
     u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]])
 }
 
@@ -95,7 +95,7 @@ fn walk(code: &[u8], entry: u64) -> Walk {
         let mut next = pc + 4;
         if w & 0xfc00_0000 == 0x1400_0000 {
             // `b`: a signed 26-bit word offset.
-            let to = pc.wrapping_add_signed(i64::from(((w << 6) as i32) >> 6) * 4);
+            let to = pc.wrapping_add_signed(i64::from((w << 6).cast_signed() >> 6) * 4);
             if to == FRAME_AT + 8 {
                 return Walk { touched, sp, looped };
             }
@@ -115,7 +115,7 @@ fn walk(code: &[u8], entry: u64) -> Walk {
         } else if w & 0xff00_001f == 0x5400_0002 {
             // `b.hs`: a signed 19-bit word offset in 5..24.
             if hs {
-                next = pc.wrapping_add_signed(i64::from(((w << 8) as i32) >> 13) * 4);
+                next = pc.wrapping_add_signed(i64::from((w << 8).cast_signed() >> 13) * 4);
                 looped = true;
             }
         } else if w == 0xcb31_63ff {
@@ -162,7 +162,7 @@ fn a_1_mib_frame_touches_each_4096_bytes() {
         let last = *walk.touched.last().expect("the `stp` wrote");
         let rest = last - walk.sp;
         assert!(rest < STEP, "a {frame}-byte frame leaves {rest} bytes untouched under its last write");
-        assert!(walk.touched.len() as u64 >= frame / STEP, "a {frame}-byte frame touches each step");
+        assert!(u64::try_from(walk.touched.len()).unwrap() >= frame / STEP, "a {frame}-byte frame touches each step");
     }
     println!("a 1 MiB frame touches each 4096 bytes");
 }
@@ -206,7 +206,7 @@ fn the_guard_stops_a_320_kib_frame() {
     let path = std::env::temp_dir().join(format!("blaze-emit-probe-canary-{}", std::process::id()));
     let file = std::fs::File::create_new(&path).expect("a fresh canary file");
     let canary_file = Canary(path);
-    file.set_len(native::CANARY as u64).expect("zero-filled canary");
+    file.set_len(u64::try_from(native::CANARY).unwrap()).expect("zero-filled canary");
     drop(file);
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut child = Command::new(&exe)
@@ -380,20 +380,20 @@ mod native {
     /// The child's work (see the test's doc). Returns only if the function returned: no fault.
     pub(super) fn child(path: &std::ffi::OsStr) {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(path).expect("the canary file opens");
-        assert_eq!(file.metadata().expect("canary size").len(), CANARY as u64);
+        assert_eq!(file.metadata().expect("canary size").len(), u64::try_from(CANARY).unwrap());
         // SAFETY: getpagesize takes no arguments and has no preconditions.
         let page = unsafe { getpagesize() };
         assert!(matches!(page, 4096 | 16384 | 65536), "unsupported page size {page}");
         // A 64 KiB Linux page would round mprotect up into the bottom of the stack.
         // Keep the stack top fixed so an unprobed store still falls in the canary.
-        let guard_len = GUARD.max(page as usize);
+        let guard_len = GUARD.max(usize::try_from(page).unwrap());
         let stack_len = STACK + GUARD - guard_len;
         let total = CANARY + GUARD + STACK + ALT_STACK;
         let code = emitted(storing().view(), &[]).expect("emits");
         let exec = run::place(&code, |_| unreachable!());
         // SAFETY: anonymous private mapping of a fresh range, without a fixed address.
         let base = unsafe { mmap(ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) };
-        assert_ne!(base as usize, usize::MAX, "the region maps");
+        assert_ne!(base.addr(), usize::MAX, "the region maps");
         let _region = Region { base, len: total };
         assert!(!base.is_null(), "the mapping must be non-null for pointer arithmetic");
         // SAFETY: these offsets are inside the fresh mapping. Guard and stack start

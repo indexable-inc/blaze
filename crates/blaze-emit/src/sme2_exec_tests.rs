@@ -9,7 +9,7 @@
 //! Empty outputs return before any access, and k == 0 skips A and B loads.
 
 use blaze_launch_rt::exec::Executable;
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 
 use crate::opt::sme2::{
     SME2_GEMM_FLAG_ACCUM, emit_sme2_epilogue_f32_kernel, emit_sme2_gemm_bf16_f32,
@@ -18,9 +18,11 @@ use crate::opt::sme2::{
 };
 
 #[track_caller]
-fn map_kernel(code: &[u8], name: &str) -> Executable {
+fn map_kernel(#[blaze::consumes] code: cap::Vec<u8>, name: &str) -> Executable using alloc: Alloc<'_> {
+    let code = LinearGuard::new(code, |bytes| bytes.drop_with(alloc));
     assert!(!code.is_empty(), "SME2 {name} branch encoding failed");
-    Executable::new(code, 0).unwrap_or_else(|error| panic!("cannot map SME2 {name} for execution: {error:?}"))
+    Executable::new(code.as_slice(), 0)
+        .unwrap_or_else(|error| panic!("cannot map SME2 {name} for execution: {error:?}"))
 }
 
 fn has_macos_feature(name: &core::ffi::CStr) -> bool {
@@ -31,14 +33,14 @@ fn has_macos_feature(name: &core::ffi::CStr) -> bool {
     }
 }
 
-fn ref_gemm_f32(c: &mut [f32], a: &[f32], b: &[f32], m: usize, n: usize, k: usize, accum: bool) {
+fn ref_gemm_f32(c: &mut [f64], a: &[f32], b: &[f32], m: usize, n: usize, k: usize, accum: bool) {
     for i in 0..m {
         for j in 0..n {
-            let mut sum = if accum { f64::from(c[i * n + j]) } else { 0.0 };
+            let mut sum = if accum { c[i * n + j] } else { 0.0 };
             for p in 0..k {
                 sum += f64::from(a[i * k + p]) * f64::from(b[p * n + j]);
             }
-            c[i * n + j] = sum as f32;
+            c[i * n + j] = sum;
         }
     }
 }
@@ -88,8 +90,9 @@ fn sme2_gemm_f32_executes_correctly_on_hardware() {
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let code = emit_sme2_gemm_f32(alloc);
-    let exec = map_kernel(&code, "f32 kernel");
+    let exec = with alloc = alloc {
+        map_kernel(emit_sme2_gemm_f32(), "f32 kernel")
+    };
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmF32Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmF32Fn = unsafe { exec.as_fn() };
@@ -111,20 +114,20 @@ fn sme2_gemm_f32_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<f32, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push((((idx.wrapping_mul(37).wrapping_add(11)) % 97) as f32 - 48.0) * 0.03125);
+            a.push((f32::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 97).unwrap()) - 48.0) * 0.03125);
         }
         let mut b = Vec::<f32, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push((((idx.wrapping_mul(53).wrapping_add(7)) % 89) as f32 - 44.0) * 0.03125);
+            b.push((f32::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 89).unwrap()) - 44.0) * 0.03125);
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<f32, _>::with_capacity_in(m * n, alloc);
-            let mut expected = Vec::<f32, _>::with_capacity_in(m * n, alloc);
+            let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f32 - 30.0) * 0.125;
+                let v = (f32::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
                 got.push(v);
-                expected.push(v);
+                expected.push(f64::from(v));
             }
 
             let flags = if accum { SME2_GEMM_FLAG_ACCUM } else { 0 };
@@ -134,16 +137,16 @@ fn sme2_gemm_f32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
+                    i64::try_from(m).unwrap(),
+                    i64::try_from(n).unwrap(),
+                    i64::try_from(k).unwrap(),
                     flags,
                 );
             }
             ref_gemm_f32(&mut expected, &a, &b, m, n, k, accum);
 
             for idx in 0..m * n {
-                let diff = (got[idx] - expected[idx]).abs();
+                let diff = (f64::from(got[idx]) - expected[idx]).abs();
                 let scale = expected[idx].abs().max(1.0);
                 assert!(
                     diff / scale < 1e-5,
@@ -168,8 +171,9 @@ fn sme2_gemm_f64_executes_correctly_on_hardware() {
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let code = emit_sme2_gemm_f64(alloc);
-    let exec = map_kernel(&code, "f64 kernel");
+    let exec = with alloc = alloc {
+        map_kernel(emit_sme2_gemm_f64(), "f64 kernel")
+    };
     // SAFETY: `code` is valid AArch64 SME2+F64F64 machine code matching `GemmF64Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmF64Fn = unsafe { exec.as_fn() };
@@ -188,18 +192,18 @@ fn sme2_gemm_f64_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<f64, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push((((idx.wrapping_mul(37).wrapping_add(11)) % 97) as f64 - 48.0) * 0.03125);
+            a.push((f64::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 97).unwrap()) - 48.0) * 0.03125);
         }
         let mut b = Vec::<f64, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push((((idx.wrapping_mul(53).wrapping_add(7)) % 89) as f64 - 44.0) * 0.03125);
+            b.push((f64::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 89).unwrap()) - 44.0) * 0.03125);
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f64 - 30.0) * 0.125;
+                let v = (f64::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
                 got.push(v);
                 expected.push(v);
             }
@@ -211,9 +215,9 @@ fn sme2_gemm_f64_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
+                    i64::try_from(m).unwrap(),
+                    i64::try_from(n).unwrap(),
+                    i64::try_from(k).unwrap(),
                     flags,
                 );
             }
@@ -243,8 +247,9 @@ fn sme2_gemm_i8_i32_executes_correctly_on_hardware() {
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let code = emit_sme2_gemm_i8_i32(alloc);
-    let exec = map_kernel(&code, "i8->i32 SMOPA kernel");
+    let exec = with alloc = alloc {
+        map_kernel(emit_sme2_gemm_i8_i32(), "i8->i32 SMOPA kernel")
+    };
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmI8Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmI8Fn = unsafe { exec.as_fn() };
@@ -265,18 +270,18 @@ fn sme2_gemm_i8_i32_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<i8, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push((((idx.wrapping_mul(37).wrapping_add(11)) % 251) as i32 - 125) as i8);
+            a.push(i8::try_from(i32::try_from(idx.wrapping_mul(37).wrapping_add(11) % 251).unwrap() - 125).unwrap());
         }
         let mut b = Vec::<i8, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push((((idx.wrapping_mul(53).wrapping_add(7)) % 241) as i32 - 120) as i8);
+            b.push(i8::try_from(i32::try_from(idx.wrapping_mul(53).wrapping_add(7) % 241).unwrap() - 120).unwrap());
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<i32, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<i32, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as i32 - 500;
+                let v = i32::try_from(idx.wrapping_mul(19).wrapping_add(3) % 1009).unwrap() - 500;
                 got.push(v);
                 expected.push(v);
             }
@@ -288,9 +293,9 @@ fn sme2_gemm_i8_i32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
+                    i64::try_from(m).unwrap(),
+                    i64::try_from(n).unwrap(),
+                    i64::try_from(k).unwrap(),
                     flags,
                 );
             }
@@ -315,8 +320,9 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let code = emit_sme2_gemm_u8_u32(alloc);
-    let exec = map_kernel(&code, "u8->u32 UMOPA kernel");
+    let exec = with alloc = alloc {
+        map_kernel(emit_sme2_gemm_u8_u32(), "u8->u32 UMOPA kernel")
+    };
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmU8Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmU8Fn = unsafe { exec.as_fn() };
@@ -337,18 +343,18 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
     for &(m, n, k) in shapes {
         let mut a = Vec::<u8, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            a.push(((idx.wrapping_mul(37).wrapping_add(11)) % 251) as u8);
+            a.push(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 251).unwrap());
         }
         let mut b = Vec::<u8, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            b.push(((idx.wrapping_mul(53).wrapping_add(7)) % 241) as u8);
+            b.push(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 241).unwrap());
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<u32, _>::with_capacity_in(m * n, alloc);
             let mut expected = Vec::<u32, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = ((idx.wrapping_mul(19).wrapping_add(3)) % 1009) as u32;
+                let v = u32::try_from(idx.wrapping_mul(19).wrapping_add(3) % 1009).unwrap();
                 got.push(v);
                 expected.push(v);
             }
@@ -360,9 +366,9 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
+                    i64::try_from(m).unwrap(),
+                    i64::try_from(n).unwrap(),
+                    i64::try_from(k).unwrap(),
                     flags,
                 );
             }
@@ -381,7 +387,7 @@ fn sme2_gemm_u8_u32_executes_correctly_on_hardware() {
 fn f32_to_bf16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
-    (round >> 16) as u16
+    u16::try_from(round >> 16).unwrap()
 }
 
 fn bf16_bits_to_f32(bits: u16) -> f32 {
@@ -390,14 +396,14 @@ fn bf16_bits_to_f32(bits: u16) -> f32 {
 
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let sign = u16::try_from((bits >> 16) & 0x8000).unwrap();
+    let exp = i32::try_from((bits >> 23) & 0xff).unwrap() - 127;
     let mant = bits & 0x007f_ffff;
     if v == 0.0 || exp < -14 {
         return sign;
     }
-    let h_exp = ((exp + 15) as u16) << 10;
-    let h_mant = (mant >> 13) as u16;
+    let h_exp = u16::try_from(exp + 15).unwrap() << 10;
+    let h_mant = u16::try_from(mant >> 13).unwrap();
     sign | h_exp | h_mant
 }
 
@@ -422,8 +428,9 @@ fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let code = emit_sme2_gemm_bf16_f32(alloc);
-    let exec = map_kernel(&code, "bf16->f32 BFMOPA kernel");
+    let exec = with alloc = alloc {
+        map_kernel(emit_sme2_gemm_bf16_f32(), "bf16->f32 BFMOPA kernel")
+    };
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmBf16Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmBf16Fn = unsafe { exec.as_fn() };
@@ -444,25 +451,25 @@ fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
         let mut a = Vec::<u16, _>::with_capacity_in(m * k, alloc);
         let mut a_f32 = Vec::<f32, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            let raw = f32_to_bf16_bits((((idx.wrapping_mul(37).wrapping_add(11)) % 31) as f32 - 15.0) * 0.125);
+            let raw = f32_to_bf16_bits((f32::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 31).unwrap()) - 15.0) * 0.125);
             a.push(raw);
             a_f32.push(bf16_bits_to_f32(raw));
         }
         let mut b = Vec::<u16, _>::with_capacity_in(k * n, alloc);
         let mut b_f32 = Vec::<f32, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            let raw = f32_to_bf16_bits((((idx.wrapping_mul(53).wrapping_add(7)) % 29) as f32 - 14.0) * 0.125);
+            let raw = f32_to_bf16_bits((f32::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 29).unwrap()) - 14.0) * 0.125);
             b.push(raw);
             b_f32.push(bf16_bits_to_f32(raw));
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<f32, _>::with_capacity_in(m * n, alloc);
-            let mut expected = Vec::<f32, _>::with_capacity_in(m * n, alloc);
+            let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f32 - 30.0) * 0.125;
+                let v = (f32::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
                 got.push(v);
-                expected.push(v);
+                expected.push(f64::from(v));
             }
 
             let flags = if accum { SME2_GEMM_FLAG_ACCUM } else { 0 };
@@ -472,16 +479,16 @@ fn sme2_gemm_bf16_f32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
+                    i64::try_from(m).unwrap(),
+                    i64::try_from(n).unwrap(),
+                    i64::try_from(k).unwrap(),
                     flags,
                 );
             }
             ref_gemm_f32(&mut expected, &a_f32, &b_f32, m, n, k, accum);
 
             for idx in 0..m * n {
-                let diff = (got[idx] - expected[idx]).abs();
+                let diff = (f64::from(got[idx]) - expected[idx]).abs();
                 let scale = expected[idx].abs().max(1.0);
                 assert!(
                     diff / scale < 1e-5,
@@ -503,8 +510,9 @@ fn sme2_gemm_f16_f32_executes_correctly_on_hardware() {
     }
 
     let alloc = blaze_own::testing::heap().alloc();
-    let code = emit_sme2_gemm_f16_f32(alloc);
-    let exec = map_kernel(&code, "f16->f32 FMOPA kernel");
+    let exec = with alloc = alloc {
+        map_kernel(emit_sme2_gemm_f16_f32(), "f16->f32 FMOPA kernel")
+    };
     // SAFETY: `code` is valid AArch64 SME2 machine code matching `GemmF16Fn`'s C ABI,
     // and `exec` stays alive for all calls below.
     let kernel: GemmF16Fn = unsafe { exec.as_fn() };
@@ -525,25 +533,25 @@ fn sme2_gemm_f16_f32_executes_correctly_on_hardware() {
         let mut a = Vec::<u16, _>::with_capacity_in(m * k, alloc);
         let mut a_f32 = Vec::<f32, _>::with_capacity_in(m * k, alloc);
         for idx in 0..m * k {
-            let raw = f32_to_f16_bits((((idx.wrapping_mul(37).wrapping_add(11)) % 31) as f32 - 15.0) * 0.125);
+            let raw = f32_to_f16_bits((f32::from(u8::try_from(idx.wrapping_mul(37).wrapping_add(11) % 31).unwrap()) - 15.0) * 0.125);
             a.push(raw);
             a_f32.push(f16_bits_to_f32(raw));
         }
         let mut b = Vec::<u16, _>::with_capacity_in(k * n, alloc);
         let mut b_f32 = Vec::<f32, _>::with_capacity_in(k * n, alloc);
         for idx in 0..k * n {
-            let raw = f32_to_f16_bits((((idx.wrapping_mul(53).wrapping_add(7)) % 29) as f32 - 14.0) * 0.125);
+            let raw = f32_to_f16_bits((f32::from(u8::try_from(idx.wrapping_mul(53).wrapping_add(7) % 29).unwrap()) - 14.0) * 0.125);
             b.push(raw);
             b_f32.push(f16_bits_to_f32(raw));
         }
 
         for &accum in &[false, true] {
             let mut got = Vec::<f32, _>::with_capacity_in(m * n, alloc);
-            let mut expected = Vec::<f32, _>::with_capacity_in(m * n, alloc);
+            let mut expected = Vec::<f64, _>::with_capacity_in(m * n, alloc);
             for idx in 0..m * n {
-                let v = (((idx.wrapping_mul(19).wrapping_add(3)) % 61) as f32 - 30.0) * 0.125;
+                let v = (f32::from(u8::try_from(idx.wrapping_mul(19).wrapping_add(3) % 61).unwrap()) - 30.0) * 0.125;
                 got.push(v);
-                expected.push(v);
+                expected.push(f64::from(v));
             }
 
             let flags = if accum { SME2_GEMM_FLAG_ACCUM } else { 0 };
@@ -553,16 +561,16 @@ fn sme2_gemm_f16_f32_executes_correctly_on_hardware() {
                     got.as_mut_ptr(),
                     a.as_ptr(),
                     b.as_ptr(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
+                    i64::try_from(m).unwrap(),
+                    i64::try_from(n).unwrap(),
+                    i64::try_from(k).unwrap(),
                     flags,
                 );
             }
             ref_gemm_f32(&mut expected, &a_f32, &b_f32, m, n, k, accum);
 
             for idx in 0..m * n {
-                let diff = (got[idx] - expected[idx]).abs();
+                let diff = (f64::from(got[idx]) - expected[idx]).abs();
                 let scale = expected[idx].abs().max(1.0);
                 assert!(
                     diff / scale < 1e-5,
@@ -585,8 +593,9 @@ fn sme2_multivec_4v_epilogue_executes_correctly_on_hardware() {
 
     let alloc = blaze_own::testing::heap().alloc();
     for apply_relu in [false, true] {
-        let code = emit_sme2_epilogue_f32_kernel(apply_relu, alloc);
-        let exec = map_kernel(&code, "4V epilogue kernel");
+        let exec = with alloc = alloc {
+            map_kernel(emit_sme2_epilogue_f32_kernel(apply_relu), "4V epilogue kernel")
+        };
         // SAFETY: `code` is valid AArch64 SME2 machine code matching `EpilogueFn`'s C ABI,
         // and `exec` stays alive for all calls below.
         let kernel: EpilogueFn = unsafe { exec.as_fn() };
@@ -596,13 +605,13 @@ fn sme2_multivec_4v_epilogue_executes_correctly_on_hardware() {
             let mut bias = Vec::<f32, _>::with_capacity_in(len, alloc);
             let mut got = Vec::<f32, _>::with_capacity_in(len, alloc);
             for i in 0..len {
-                src.push(((i % 19) as f32 - 9.0) * 0.25);
-                bias.push(((i % 11) as f32 - 5.0) * 0.125);
+                src.push((f32::from(u8::try_from(i % 19).unwrap()) - 9.0) * 0.25);
+                bias.push((f32::from(u8::try_from(i % 11).unwrap()) - 5.0) * 0.125);
                 got.push(-999.0);
             }
             let scale = 1.5f32;
             // SAFETY: All three buffers have len elements and the output is disjoint.
-            unsafe { kernel(got.as_mut_ptr(), src.as_ptr(), bias.as_ptr(), len as i64, scale.to_bits()); }
+            unsafe { kernel(got.as_mut_ptr(), src.as_ptr(), bias.as_ptr(), i64::try_from(len).unwrap(), scale.to_bits()); }
             for i in 0..len {
                 let mut expected = src[i].mul_add(scale, bias[i]);
                 if apply_relu && expected < 0.0 {

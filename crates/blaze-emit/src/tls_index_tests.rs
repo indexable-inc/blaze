@@ -68,7 +68,7 @@ pub(crate) mod run {
     impl Desc {
         pub(crate) fn new() -> Self {
             let key = Key::new();
-            Self { root: key.offset() as u64, key, count: 1, cap: 1, vars: 0 }
+            Self { root: u64::try_from(key.offset()).unwrap(), key, count: 1, cap: 1, vars: 0 }
         }
     }
 
@@ -119,8 +119,8 @@ pub(crate) mod run {
         let desc = Desc::new();
         let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs }).expect("emits");
         let exec = place_all(&code, |_| unreachable!(), |to| match to {
-            RelocTo::TlsDesc => &desc as *const Desc as u64,
-            RelocTo::TlsGetter => getter as usize as u64,
+            RelocTo::TlsDesc => crate::tests::addr_u64(&desc),
+            RelocTo::TlsGetter => crate::tests::addr_u64(getter as *const ()),
             RelocTo::TlsIndex(0) => 0,
             RelocTo::Static(_) | RelocTo::Vtable(_) | RelocTo::Code(_) | RelocTo::Func(_)
             | RelocTo::SlotStub(_) | RelocTo::Routine(_) | RelocTo::TlsIndex(_) => panic!("{to:?}"),
@@ -132,7 +132,7 @@ pub(crate) mod run {
         let run = || {
             gate.wait();
             let counts: Vec<u64> = (0..3).map(|_| f()).collect();
-            let table = desc.key.get() as usize;
+            let table = desc.key.get().addr();
             // Both threads alive here, so neither table is freed and reused for the other.
             gate.wait();
             (counts, table, GETTER_CALLS.with(Cell::get))

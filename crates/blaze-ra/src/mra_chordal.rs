@@ -433,20 +433,20 @@ fn lex_bfs(
     let mut classes = scratch_vec(Vec::from_elem(EMPTY_CLASS, vertices.len()));
     let mut free = u32::MAX;
     for i in (1..classes.len()).rev() {
-        slice_set(&mut classes, i, Class { link: Link { prev: u32::MAX, next: free }, ..EMPTY_CLASS });
+        slice_set(classes.as_mut_slice(), i, Class { link: Link { prev: u32::MAX, next: free }, ..EMPTY_CLASS });
         free = list_index(i)?;
     }
     let mut next = u32::MAX;
     for &v in vertices.iter().rev() {
         let id = list_index(v)?;
-        if let Some(entry) = links.get_mut(to_idx(next)) {
+        if let Some(entry) = links.as_mut_slice().get_mut(to_idx(next)) {
             entry.link.prev = id;
         }
-        slice_set(&mut links, v, Vertex { link: Link { prev: u32::MAX, next }, class: 0 });
+        slice_set(links.as_mut_slice(), v, Vertex { link: Link { prev: u32::MAX, next }, class: 0 });
         next = id;
     }
-    slice_set(&mut classes, 0, Class { head: next, ..EMPTY_CLASS });
-    let mut partition = Partition { vertices: &mut links, classes: &mut classes, first: 0, free };
+    slice_set(classes.as_mut_slice(), 0, Class { head: next, ..EMPTY_CLASS });
+    let mut partition = Partition { vertices: links.as_mut_slice(), classes: classes.as_mut_slice(), first: 0, free };
     while let Some(class) = partition.classes.get(to_idx(partition.first)) {
         let &entry = partition.vertices.get(to_idx(class.head)).ok_or(MRaError::FunctionTooLarge)?;
         let pivot = class.head;
@@ -490,29 +490,29 @@ fn verify_peo_chordal(
             }
         }
         width = width.max(clique);
-        if let Some(bucket) = head.get_mut(parent) {
-            slice_set(&mut next, v, *bucket);
+        if let Some(bucket) = head.as_mut_slice().get_mut(parent) {
+            slice_set(next.as_mut_slice(), v, *bucket);
             *bucket = v;
         } else {
-            *next.get_mut(v)? = root;
+            *next.as_mut_slice().get_mut(v)? = root;
             root = v;
         }
     }
     for (step, &v) in order.iter().enumerate() {
         for &(u, ()) in graph.row(v) {
             if slice_at(pos, u, NONE) < step {
-                slice_set(&mut mark, u, v);
+                slice_set(mark.as_mut_slice(), u, v);
             }
         }
-        let mut child = slice_at(&head, v, NONE);
+        let mut child = slice_at(head.as_slice(), v, NONE);
         while child != NONE {
             let child_pos = slice_at(pos, child, NONE);
             for &(u, ()) in graph.row(child) {
-                if u != v && slice_at(pos, u, NONE) < child_pos && slice_at(&mark, u, NONE) != v {
+                if u != v && slice_at(pos, u, NONE) < child_pos && slice_at(mark.as_slice(), u, NONE) != v {
                     return None;
                 }
             }
-            child = slice_at(&next, child, NONE);
+            child = slice_at(next.as_slice(), child, NONE);
         }
     }
     // Reuse marks as a stack of deferred siblings. This also handles
@@ -521,10 +521,10 @@ fn verify_peo_chordal(
     let mut v = root;
     while v != NONE {
         preorder.push(v);
-        let child = *head.get(v)?;
-        let sibling = *next.get(v)?;
+        let child = *head.as_slice().get(v)?;
+        let sibling = *next.as_slice().get(v)?;
         if child != NONE {
-            *mark.get_mut(depth)? = sibling;
+            *mark.as_mut_slice().get_mut(depth)? = sibling;
             depth += 1;
             v = child;
         } else {
@@ -532,7 +532,7 @@ fn verify_peo_chordal(
         }
         while v == NONE && depth != 0 {
             depth -= 1;
-            v = *mark.get(depth)?;
+            v = *mark.as_slice().get(depth)?;
         }
     }
     Some(width)
@@ -874,32 +874,32 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 let start = to_idx(lo) * 2 + 1;
                 let end = (last + 1) * 2;
                 let at = list_index(events.len())?;
-                let next_start = core::mem::replace(heads.get_mut(start).ok_or(MRaError::FunctionTooLarge)?, at);
-                let next_end = core::mem::replace(heads.get_mut(end).ok_or(MRaError::FunctionTooLarge)?, at);
-                events.push(Event { vertex, next_start, next_end });
+                let next_start = core::mem::replace(heads.as_mut_slice().get_mut(start).ok_or(MRaError::FunctionTooLarge)?, at);
+                let next_end = core::mem::replace(heads.as_mut_slice().get_mut(end).ok_or(MRaError::FunctionTooLarge)?, at);
+                events.0.push(Event { vertex, next_start, next_end });
             }
         }
-        cap_pressure(uses, &heads, &events, &bank, meta, loc, spills, &mut stats.chordal)?;
+        cap_pressure(uses, heads.as_slice(), events.as_slice(), &bank, meta, loc, spills, &mut stats.chordal)?;
         // The first segment of a strict SSA value starts at its
         // definition. Discovery order therefore extends dominance. Each
         // earlier interfering definition dominates this definition and
         // is live here, so those neighbors form a clique. Multi-def edge
         // copies are checked explicitly below.
-        for (point, &head) in heads.iter().skip(1).step_by(2).enumerate() {
+        for (point, &head) in heads.as_slice().iter().skip(1).step_by(2).enumerate() {
             let mut next = head;
-            while let Some(event) = events.get(to_idx(next)) {
+            while let Some(event) = events.as_slice().get(to_idx(next)) {
                 let v = to_idx(event.vertex);
                 if *loc.get(v).ok_or(MRaError::FunctionTooLarge)? == AllocLoc::Unassigned {
                     let m = *meta.get(v).ok_or(MRaError::FunctionTooLarge)?;
                     let &(start, _) = meta_ranges(ranges, m).first().ok_or(MRaError::FunctionTooLarge)?;
                     if to_idx(start) == point {
-                        vertices.push(v);
+                        vertices.0.push(v);
                     }
                 }
                 next = event.next_start;
             }
         }
-        interference::<PLANT_SKIP_CONFLICT_EDGE>(&heads, &events, loc, &mut edges, planted)?;
+        interference::<PLANT_SKIP_CONFLICT_EDGE>(heads.as_slice(), events.as_slice(), loc, &mut edges.0, planted)?;
     }
     if vertices.is_empty() {
         return Ok(());
@@ -910,11 +910,11 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let mut off = scratch_vec(Vec::from_elem(0, if directed == 0 { 0 } else { n + 1 }));
     let mut adj = scratch_vec(Vec::from_elem((NONE, ()), directed));
     if directed != 0 {
-        pos.resize(n, NONE);
-        fill_csr(&edges, &mut off, &mut adj, &mut pos, |(), ()| ());
+        pos.0.resize(n, NONE);
+        fill_csr(edges.as_slice(), off.as_mut_slice(), adj.as_mut_slice(), pos.as_mut_slice(), |(), ()| ());
     }
     drop(edges);
-    let graph = Csr { off: &off, data: &adj };
+    let graph = Csr { off: off.as_slice(), data: adj.as_slice() };
 
     let mut copy_edges = scratch_vec(Vec::new());
     for &(u, v, w) in raw_copies {
@@ -924,7 +924,7 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
             && slice_at(loc, u, AllocLoc::Unassigned) == AllocLoc::Unassigned
             && slice_at(loc, v, AllocLoc::Unassigned) == AllocLoc::Unassigned
         {
-            copy_edges.push((u, v, w));
+            copy_edges.0.push((u, v, w));
         }
     }
     let directed = copy_edges.len().checked_mul(2).ok_or(MRaError::FunctionTooLarge)?;
@@ -933,36 +933,36 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let copies = if directed == 0 {
         Csr { off: &[], data: &[] }
     } else {
-        pos.clear();
-        pos.resize(n, NONE);
-        fill_csr(&copy_edges, &mut copy_off, &mut copy_adj, &mut pos, u64::saturating_add);
-        filter_and_rank_copies(&graph, &mut copy_off, &mut copy_adj, &mut pos);
-        let copies = Csr { off: &copy_off, data: &copy_adj };
-        propagate_hints(meta, &bank, &vertices, &copies);
+        pos.0.clear();
+        pos.0.resize(n, NONE);
+        fill_csr(copy_edges.as_slice(), copy_off.as_mut_slice(), copy_adj.as_mut_slice(), pos.as_mut_slice(), u64::saturating_add);
+        filter_and_rank_copies(&graph, copy_off.as_mut_slice(), copy_adj.as_mut_slice(), pos.as_mut_slice());
+        let copies = Csr { off: copy_off.as_slice(), data: copy_adj.as_slice() };
+        propagate_hints(meta, &bank, vertices.as_slice(), &copies);
         copies
     };
     drop(copy_edges);
 
     if adj.is_empty() {
         stats.chordal.max_clique_width += 1;
-        return color(&vertices, &graph, &copies, &bank, meta, loc, stats);
+        return color(vertices.as_slice(), &graph, &copies, &bank, meta, loc, stats);
     }
     let mut order = scratch_vec(Vec::with_capacity(vertices.len()));
-    for (i, &v) in vertices.iter().enumerate() {
-        *pos.get_mut(v).ok_or(MRaError::FunctionTooLarge)? = i;
+    for (i, &v) in vertices.as_slice().iter().enumerate() {
+        *pos.as_mut_slice().get_mut(v).ok_or(MRaError::FunctionTooLarge)? = i;
     }
-    let mut width = verify_peo_chordal(&graph, &vertices, &pos, &mut order);
+    let mut width = verify_peo_chordal(&graph, vertices.as_slice(), pos.as_slice(), &mut order.0);
     if width.is_none() {
         // Edge copies can give one machine register multiple definitions.
         // LexBFS recovers a simplicial order when one exists. Both paths
         // use the same sparse graph, palette bound and single color pass.
         let mut lex = scratch_vec(Vec::with_capacity(vertices.len()));
-        lex_bfs(&graph, &vertices, &mut lex, &mut pos)?;
-        width = verify_peo_chordal(&graph, &lex, &pos, &mut order);
+        lex_bfs(&graph, vertices.as_slice(), &mut lex.0, pos.as_mut_slice())?;
+        width = verify_peo_chordal(&graph, lex.as_slice(), pos.as_slice(), &mut order.0);
         if width.is_none() {
             stats.chordal.chordal_fns = 0;
-            for &v in lex.iter() {
-                order.push(v);
+            for &v in lex.as_slice().iter() {
+                order.0.push(v);
             }
         }
     }
@@ -972,8 +972,8 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     if let Some(width) = width {
         stats.chordal.max_clique_width += list_index(width)?;
     }
-    cap_palettes(&order, &graph, &bank, meta, loc, spills, &mut stats.chordal, &mut pos)?;
-    color(&order, &graph, &copies, &bank, meta, loc, stats)
+    cap_palettes(order.as_slice(), &graph, &bank, meta, loc, spills, &mut stats.chordal, pos.as_mut_slice())?;
+    color(order.as_slice(), &graph, &copies, &bank, meta, loc, stats)
 }
 
 pub(super) fn allocate<const PLANT_SKIP_CONFLICT_EDGE: bool>(
@@ -993,8 +993,8 @@ pub(super) fn allocate<const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let mut planted = false;
     with alloc = alloc {
         let mut cursors = scratch_vec(Vec::from_elem(0, use_offsets.len()));
-        cursors.copy_from_slice(use_offsets);
-        let mut uses = NextUses { offsets: use_offsets, points: use_points, cursors: &mut cursors };
+        cursors.as_mut_slice().copy_from_slice(use_offsets);
+        let mut uses = NextUses { offsets: use_offsets, points: use_points, cursors: cursors.as_mut_slice() };
         for kind in [RegBank::Gpr, RegBank::Fp] {
             allocate_bank::<PLANT_SKIP_CONFLICT_EDGE>(
                 kind, &mut uses, raw_copies, meta, ranges, points, pools, loc, spills, stats, &mut planted,
@@ -1038,27 +1038,27 @@ pub mod testing {
             let mut off = scratch_vec(Vec::from_elem(0, n + 1));
             let mut adj = scratch_vec(Vec::from_elem((NONE, ()), edges.len() * 2));
             let mut pos = scratch_vec(Vec::from_elem(NONE, n));
-            fill_csr(edges, &mut off, &mut adj, &mut pos, |(), ()| ());
-            let graph = Csr { off: &off, data: &adj };
+            fill_csr(edges, off.as_mut_slice(), adj.as_mut_slice(), pos.as_mut_slice(), |(), ()| ());
+            let graph = Csr { off: off.as_slice(), data: adj.as_slice() };
             let mut vertices = scratch_vec(Vec::with_capacity(n));
             for v in 0..n {
-                vertices.push(v);
+                vertices.0.push(v);
             }
             let mut order = scratch_vec(Vec::with_capacity(n));
-            lex_bfs(&graph, &vertices, &mut order, &mut pos).expect("small graph");
+            lex_bfs(&graph, vertices.as_slice(), &mut order.0, pos.as_mut_slice()).expect("small graph");
             assert_eq!(order.len(), n);
             let mut preorder = scratch_vec(Vec::with_capacity(n));
-            assert_eq!(verify_peo_chordal(&graph, &order, &pos, &mut preorder), want);
+            assert_eq!(verify_peo_chordal(&graph, order.as_slice(), pos.as_slice(), &mut preorder.0), want);
             if let Some(width) = want {
                 let mut colors = scratch_vec(Vec::from_elem(0u32, n));
                 let mut used = 0u32;
                 assert_eq!(preorder.len(), n);
-                for &v in preorder.iter() {
+                for &v in preorder.as_slice().iter() {
                     let conflict = graph.row(v).iter().fold(0, |mask, &(u, ())| {
-                        mask | colors.get(u).copied().unwrap_or(0)
+                        mask | colors.as_slice().get(u).copied().unwrap_or(0)
                     });
                     let bit = 1u32 << (!conflict).trailing_zeros();
-                    *colors.get_mut(v).expect("LexBFS vertex") = bit;
+                    *colors.as_mut_slice().get_mut(v).expect("LexBFS vertex") = bit;
                     used |= bit;
                 }
                 assert_eq!(to_idx(used.count_ones()), width);
@@ -1192,12 +1192,12 @@ pub mod testing {
             let mut busy = scratch_vec(Vec::from_elem(0u64, 2 * f.ops.len()));
             let mut calls = scratch_vec(Vec::from_elem(None, f.ops.len()));
             for &(inst, call) in opts.call_clobbers {
-                *calls.get_mut(to_idx(inst)).ok_or("invalid call index")? = Some(call);
+                *calls.as_mut_slice().get_mut(to_idx(inst)).ok_or("invalid call index")? = Some(call);
             }
             let mut cursor = scratch_vec(Vec::from_elem(0usize, meta.len()));
             let mut first = scratch_vec(Vec::from_elem(0usize, meta.len()));
             let mut count = 0;
-            for (start, &m) in first.iter_mut().zip(meta) {
+            for (start, &m) in first.as_mut_slice().iter_mut().zip(meta) {
                 *start = count;
                 count += meta_ranges(ranges, m).len();
             }
@@ -1211,7 +1211,7 @@ pub mod testing {
             for &block in f.block_order.iter() {
                 let &(lo, hi) = linear.get(to_idx(block.0)).ok_or("missing linear block")?;
                 if lo >= hi || to_idx(hi - lo) != f.block_inst_range(block).len()
-                    || starts.get_mut(to_idx(lo)).ok_or("bad block start")?.replace(block).is_some()
+                    || starts.as_mut_slice().get_mut(to_idx(lo)).ok_or("bad block start")?.replace(block).is_some()
                 {
                     return Err("invalid linear block range");
                 }
@@ -1219,25 +1219,25 @@ pub mod testing {
             let mut order = scratch_vec(Vec::with_capacity(f.block_order.len()));
             let mut returns = scratch_vec(Vec::new());
             let mut point = 0;
-            for (ord, &block) in starts.iter().flatten().enumerate() {
+            for (ord, &block) in starts.as_slice().iter().flatten().enumerate() {
                 if point / 2 != to_idx(linear.get(to_idx(block.0)).ok_or("missing block")?.0) {
                     return Err("gap or overlap in linear block ranges");
                 }
-                order.push(block);
+                order.0.push(block);
                 let start = point;
                 for inst in f.block_inst_range(block) {
-                    *block_at.get_mut(point / 2).ok_or("block exceeds function")? = ord;
+                    *block_at.as_mut_slice().get_mut(point / 2).ok_or("block exceeds function")? = ord;
                     let op = f.ops.get(inst).ok_or("missing operation")?;
                     let mut check = |operand: MReg, at: usize, def: bool| -> Result<(), &'static str> {
                         let v = match operand {
                             MReg::P(reg) => {
-                                *busy.get_mut(at).ok_or("invalid operand point")? |= phys_bit(reg);
+                                *busy.as_mut_slice().get_mut(at).ok_or("invalid operand point")? |= phys_bit(reg);
                                 return Ok(());
                             }
                             MReg::V(id) => to_idx(id.0),
                         };
                         let spans = meta_ranges(ranges, *meta.get(v).ok_or("missing operand metadata")?);
-                        let pos = cursor.get_mut(v).ok_or("missing operand cursor")?;
+                        let pos = cursor.as_mut_slice().get_mut(v).ok_or("missing operand cursor")?;
                         while spans.get(*pos).is_some_and(|&(_, hi)| to_idx(hi) < at) {
                             *pos += 1;
                         }
@@ -1246,8 +1246,8 @@ pub mod testing {
                             return Err("operand outside live range");
                         }
                         if def && to_idx(lo) == at {
-                            let base = *first.get(v).ok_or("missing range base")?;
-                            *defined.get_mut(base + *pos).ok_or("missing definition")? = true;
+                            let base = *first.as_slice().get(v).ok_or("missing range base")?;
+                            *defined.as_mut_slice().get_mut(base + *pos).ok_or("missing definition")? = true;
                         }
                         Ok(())
                     };
@@ -1260,7 +1260,7 @@ pub mod testing {
                         if valid.is_ok() { valid = check(r, def, true); }
                     });
                     valid?;
-                    let writes = busy.get_mut(point + 1).ok_or("invalid definition point")?;
+                    let writes = busy.as_mut_slice().get_mut(point + 1).ok_or("invalid definition point")?;
                     if let MOp::Stxr { status: MReg::P(reg), .. } = *op {
                         *writes |= phys_bit(reg);
                     }
@@ -1268,27 +1268,27 @@ pub mod testing {
                         *writes |= u64::from(defs_gpr);
                     }
                     if matches!(op, MOp::Ret) {
-                        returns.push((point, f.ret_live_phys()));
+                        returns.0.push((point, f.ret_live_phys()));
                     }
                     if f.flags.get(inst).ok_or("missing flags")?.contains(MInstFlags::CALL)
                         || matches!(op, MOp::Bl | MOp::Blr { .. } | MOp::BExt)
                     {
-                        let call = calls.get(inst).copied().flatten().ok_or("missing clobbers")?;
+                        let call = calls.as_slice().get(inst).copied().flatten().ok_or("missing clobbers")?;
                         *writes |= call.clobbered.0 | (1 << 30);
                     }
                     point += 2;
                 }
-                *bounds.get_mut(ord).ok_or("missing block bounds")? = (start, point);
+                *bounds.as_mut_slice().get_mut(ord).ok_or("missing block bounds")? = (start, point);
             }
             if point != busy.len() {
                 return Err("linear order does not cover the fixture");
             }
             // Walk from each ABI use independently of forbidden_phys. An occupied
             // def point kills the incoming value or marks a path already checked.
-            while let Some((at, mut live)) = returns.pop() {
-                let ord = *block_at.get(at / 2).ok_or("missing return block")?;
-                let start = bounds.get(ord).ok_or("missing return bounds")?.0;
-                let row = busy.get_mut(start..=at + 1).ok_or("invalid return range")?;
+            while let Some((at, mut live)) = returns.0.pop() {
+                let ord = *block_at.as_slice().get(at / 2).ok_or("missing return block")?;
+                let start = bounds.as_slice().get(ord).ok_or("missing return bounds")?.0;
+                let row = busy.as_mut_slice().get_mut(start..=at + 1).ok_or("invalid return range")?;
                 for pair in row.rchunks_exact_mut(2) {
                     let [read, write] = pair else { return Err("incomplete instruction") };
                     live &= !*write;
@@ -1299,9 +1299,9 @@ pub mod testing {
                     *read |= live;
                 }
                 if live != 0 {
-                    for pred in f.block_preds(*order.get(ord).ok_or("missing return order")?) {
+                    for pred in f.block_preds(*order.as_slice().get(ord).ok_or("missing return order")?) {
                         let end = to_idx(linear.get(to_idx(pred.0)).ok_or("missing predecessor")?.1);
-                        returns.push((2 * end.checked_sub(1).ok_or("empty predecessor")?, live));
+                        returns.0.push((2 * end.checked_sub(1).ok_or("empty predecessor")?, live));
                     }
                 }
             }
@@ -1340,7 +1340,7 @@ pub mod testing {
                             return Err("wrong spill size or alignment");
                         }
                         let end = rel.checked_add(bytes).ok_or("spill offset overflow")?;
-                        for slot in slots.get_mut(to_idx(rel / 8)..to_idx(end / 8)).ok_or("oversized frame")? {
+                        for slot in slots.as_mut_slice().get_mut(to_idx(rel / 8)..to_idx(end / 8)).ok_or("oversized frame")? {
                             if *slot {
                                 return Err("overlapping spill slots");
                             }
@@ -1366,38 +1366,38 @@ pub mod testing {
                 for &(lo, hi) in spans {
                     let (lo, hi) = (to_idx(lo), to_idx(hi));
                     if bit != 0 {
-                        for used in busy.get_mut(lo..=hi).ok_or("invalid segment")? {
+                        for used in busy.as_mut_slice().get_mut(lo..=hi).ok_or("invalid segment")? {
                             if *used & bit != 0 {
                                 return Err("overlapping live virtual registers share a physical register");
                             }
                             *used |= bit;
                         }
                     }
-                    let start = *block_at.get(lo / 2).ok_or("missing segment start")?;
-                    let end = *block_at.get(hi / 2).ok_or("missing segment end")?;
+                    let start = *block_at.as_slice().get(lo / 2).ok_or("missing segment start")?;
+                    let end = *block_at.as_slice().get(hi / 2).ok_or("missing segment end")?;
                     for ord in start..=end {
-                        if bounds.get(ord).ok_or("missing block bounds")?.1 <= hi + 1 {
-                            let block = order.get(ord).ok_or("missing block")?;
-                            *live_out.get_mut(to_idx(block.0)).ok_or("missing live out")? = v;
+                        if bounds.as_slice().get(ord).ok_or("missing block bounds")?.1 <= hi + 1 {
+                            let block = order.as_slice().get(ord).ok_or("missing block")?;
+                            *live_out.as_mut_slice().get_mut(to_idx(block.0)).ok_or("missing live out")? = v;
                         }
                     }
                 }
                 for (i, &(lo, hi)) in spans.iter().enumerate() {
                     let (lo, hi) = (to_idx(lo), to_idx(hi));
-                    let start = *block_at.get(lo / 2).ok_or("missing segment start")?;
-                    let end = *block_at.get(hi / 2).ok_or("missing segment end")?;
-                    let base = *first.get(v).ok_or("missing range base")?;
-                    if lo != bounds.get(start).ok_or("missing block bounds")?.0
-                        && !*defined.get(base + i).ok_or("missing definition")?
+                    let start = *block_at.as_slice().get(lo / 2).ok_or("missing segment start")?;
+                    let end = *block_at.as_slice().get(hi / 2).ok_or("missing segment end")?;
+                    let base = *first.as_slice().get(v).ok_or("missing range base")?;
+                    if lo != bounds.as_slice().get(start).ok_or("missing block bounds")?.0
+                        && !*defined.as_slice().get(base + i).ok_or("missing definition")?
                     {
                         return Err("live segment begins without definition");
                     }
                     for ord in start..=end {
-                        if bounds.get(ord).ok_or("missing block bounds")?.0 < lo {
+                        if bounds.as_slice().get(ord).ok_or("missing block bounds")?.0 < lo {
                             continue;
                         }
-                        let preds = f.block_preds(*order.get(ord).ok_or("missing block")?);
-                        if preds.is_empty() || preds.iter().any(|p| live_out.get(to_idx(p.0)) != Some(&v)) {
+                        let preds = f.block_preds(*order.as_slice().get(ord).ok_or("missing block")?);
+                        if preds.is_empty() || preds.iter().any(|p| live_out.as_slice().get(to_idx(p.0)) != Some(&v)) {
                             return Err("missing value on incoming edge");
                         }
                     }
@@ -1459,12 +1459,12 @@ pub mod testing {
                 // oracle must catch the overwrite without relying on the mask.
                 with alloc = test_alloc() {
                     let mut broken = scratch_vec(Vec::from_elem(*m.first().ok_or("missing passthrough")?, m.len()));
-                    broken.copy_from_slice(m);
-                    broken.first_mut().ok_or("missing passthrough")?.forbidden_phys.0 &= !1;
+                    broken.as_mut_slice().copy_from_slice(m);
+                    broken.as_mut_slice().first_mut().ok_or("missing passthrough")?.forbidden_phys.0 &= !1;
                     let mut assigned = scratch_vec(Vec::from_elem(AllocLoc::Unassigned, loc.len()));
-                    assigned.copy_from_slice(loc);
-                    *assigned.first_mut().ok_or("missing assignment")? = AllocLoc::Reg(PReg::Gpr(0));
-                    match oracle(input, opts, &broken, r, &assigned, linear) {
+                    assigned.as_mut_slice().copy_from_slice(loc);
+                    *assigned.as_mut_slice().first_mut().ok_or("missing assignment")? = AllocLoc::Reg(PReg::Gpr(0));
+                    match oracle(input, opts, broken.as_slice(), r, assigned.as_slice(), linear) {
                         Err("overlapping live virtual registers share a physical register") => Ok(()),
                         Err(why) => Err(why),
                         Ok(_) => Err("missed passthrough collision"),
@@ -1541,7 +1541,7 @@ pub mod testing {
             } else {
                 add_imm(&mut f, v, base, i);
             }
-            with alloc = test_alloc() { gprs.push(v); }
+            with alloc = test_alloc() { gprs.0.push(v); }
         }
         let mut fps = with alloc = test_alloc() { scratch_vec(Vec::with_capacity(usize::from(shape.fps))) };
         for i in 1..=shape.fps {
@@ -1551,7 +1551,7 @@ pub mod testing {
             f.push_inst(MOp::FpAlu {
                 op: FpAluOp::Ucvtf { int_wide: true }, dst: v, rn: int, rm: None, ra: None, double: true,
             }, MInstFlags::NONE);
-            with alloc = test_alloc() { fps.push(v); }
+            with alloc = test_alloc() { fps.0.push(v); }
         }
 
         let a_init = gpr(&mut f);
@@ -1618,10 +1618,10 @@ pub mod testing {
         f.begin_block(exit);
         let mut result = sum(&mut f, a, a);
         result = sum(&mut f, result, b);
-        for &v in gprs.iter() {
+        for &v in gprs.as_slice().iter() {
             result = sum(&mut f, result, v);
         }
-        for &v in fps.iter() {
+        for &v in fps.as_slice().iter() {
             let int = gpr(&mut f);
             f.push_inst(MOp::FpAlu {
                 op: FpAluOp::Fcvtzu { int_wide: true }, dst: int, rn: v, rm: None, ra: None, double: true,
@@ -1662,7 +1662,7 @@ pub mod testing {
                 if offset % size.byte_size() != 0 || offset + size.byte_size() > frame {
                     return Err(Violation("invalid spill offset"));
                 }
-                let slot = stores.get_mut(to_idx(offset / 8)).ok_or(Violation("unknown spill slot"))?;
+                let slot = stores.as_mut_slice().get_mut(to_idx(offset / 8)).ok_or(Violation("unknown spill slot"))?;
                 if matches!(op, MOp::Str { .. }) {
                     if slot.replace(size).is_some_and(|previous| previous != size) {
                         return Err(Violation("inconsistent store width"));
@@ -1732,7 +1732,7 @@ pub mod testing {
             reserved_gprs: shape.reserved,
             ..MRaOpts::default()
         };
-        let (gprs, fps) = (&input.gprs, &input.fps);
+        let (gprs, fps) = (input.gprs.as_slice(), input.fps.as_slice());
         let out = allocate_mfunc_with::<false>(&mut input.func, opts, test_alloc(), |f, m, r, loc, linear| {
             valid = oracle(f, opts, m, r, loc, linear);
             if valid.is_err() { return; }
