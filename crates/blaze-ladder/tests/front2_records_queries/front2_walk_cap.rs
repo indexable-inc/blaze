@@ -88,7 +88,7 @@ fn free_fns(names: &Names<'_>) -> Vec<(String, blaze_id::ItemKey)> {
     for (key, _, place) in names.items(0) {
         let Some((text, outline)) = names.outline_at(0, place.at) else { continue };
         let item = outline.item(place.item);
-        let free = item.parent.is_none_or(|p| !matches!(outline.item(p).detail, ItemDetail::Impl | ItemDetail::Trait | ItemDetail::ExternBlock { .. }));
+        let free = item.parent.map_or(true, |p| !matches!(outline.item(p).detail, ItemDetail::Impl | ItemDetail::Trait | ItemDetail::ExternBlock { .. }));
         if matches!(item.detail, ItemDetail::Fn { .. }) && free {
             // The name's range is relative to the item's own start (rule 71).
             let at = item.range.start as usize;

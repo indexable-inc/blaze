@@ -402,7 +402,7 @@ impl fmt::Display for ExportLtoError {
     }
 }
 
-impl core::error::Error for ExportLtoError {}
+impl std::error::Error for ExportLtoError {}
 
 /// Fine-grained sub-phase timings, cache hit counters, tier breakdown, and pre-emit LIR dedup
 /// counters for [`optimize_export_all_par_cached`].
@@ -814,37 +814,6 @@ pub fn built_lir_cache_key(
     h.finish().0
 }
 
-fn trap_kind_to_byte(kind: TrapKind) -> u8 {
-    match kind {
-        TrapKind::MatchNoArm => 0,
-        TrapKind::LetElse => 1,
-        TrapKind::NeverValue => 2,
-        TrapKind::AfterDivergingCall => 3,
-        TrapKind::Intrinsic => 4,
-        TrapKind::Discriminant => 5,
-        TrapKind::SliceLength => 6,
-        TrapKind::NoreturnAsm => 7,
-        TrapKind::BodyEnd => 8,
-        TrapKind::AfterPanic => 9,
-    }
-}
-
-fn trap_kind_from_byte(byte: u8) -> Option<TrapKind> {
-    match byte {
-        0 => Some(TrapKind::MatchNoArm),
-        1 => Some(TrapKind::LetElse),
-        2 => Some(TrapKind::NeverValue),
-        3 => Some(TrapKind::AfterDivergingCall),
-        4 => Some(TrapKind::Intrinsic),
-        5 => Some(TrapKind::Discriminant),
-        6 => Some(TrapKind::SliceLength),
-        7 => Some(TrapKind::NoreturnAsm),
-        8 => Some(TrapKind::BodyEnd),
-        9 => Some(TrapKind::AfterPanic),
-        _ => None,
-    }
-}
-
 /// `Send`-safe subset of [`ExportLtoError`] returned out of parallel worker closures (which never
 /// invoke `Maker::build_lir_in` and thus never produce `RunError`).
 enum ParLtoErr {
@@ -1077,7 +1046,7 @@ fn write_traps(traps: &[TrapSource], mut put: impl FnMut(&[u8])) -> Option<()> {
     put(&u32::try_from(traps.len()).ok()?.to_le_bytes());
     for t in traps {
         put(&t.ordinal.to_le_bytes());
-        put(&[trap_kind_to_byte(t.kind)]);
+        put(&[t.kind.wire_byte()]);
         put(&[u8::from(t.site.is_some())]);
         if let Some((item, at)) = t.site {
             put(&item.to_le_bytes());
@@ -1231,7 +1200,7 @@ fn decode_built_lir_sections_in<A: Allocator + Copy>(
 
     let traps = ByteReader::section(view.traps_bytes(), |r| r.table(alloc, |r| {
         let ordinal = r.u32()?;
-        let kind = trap_kind_from_byte(r.u8()?)?;
+        let kind = TrapKind::from_wire_byte(r.u8()?)?;
         let site = match r.u8()? {
             0 => None,
             1 => Some((r.u128()?, r.u32()?)),
@@ -1305,9 +1274,7 @@ fn hash_adj_callees_into(
         if csym == self_sym {
             continue;
         }
-        let eff = if let Some(map) = alias_map
-            && let Some(&rep) = map.get(&csym.0)
-        {
+        let eff = if let Some(&rep) = alias_map.and_then(|map| map.get(&csym.0)) {
             if rep != csym {
                 used_alias = true;
             }
@@ -1615,12 +1582,12 @@ fn for_each_normal_succ(view: blaze_lir::View<'_>, b: usize, mut visit: impl FnM
         return;
     };
     let mut on_word = |word: Word| -> Result<(), core::convert::Infallible> {
-        if let Word::Block(to) = word
-            && let Ok(to_idx) = usize::try_from(to)
-            && to_idx < view.blocks()
-            && view.block_kind(Block(to)) == BlockKind::Normal
-        {
-            visit(to_idx);
+        if let Word::Block(to) = word {
+            if let Ok(to_idx) = usize::try_from(to) {
+                if to_idx < view.blocks() && view.block_kind(Block(to)) == BlockKind::Normal {
+                    visit(to_idx);
+                }
+            }
         }
         Ok(())
     };
@@ -1694,15 +1661,15 @@ fn compute_loop_heat(view: blaze_lir::View<'_>) -> LoopHeat using alloc: Alloc<'
             if let Some(top) = stack.0.last_mut() {
                 top.1 = edge_idx.saturating_add(1);
             }
-            if let Some(&v) = succ_edges.0.get(edge_idx)
-                && dfs_in.0.get(v).copied() == Some(u32::MAX)
-            {
-                if let Some(slot) = dfs_in.0.get_mut(v) {
-                    *slot = time;
-                    time = time.saturating_add(1);
+            if let Some(&v) = succ_edges.0.get(edge_idx) {
+                if dfs_in.0.get(v).copied() == Some(u32::MAX) {
+                    if let Some(slot) = dfs_in.0.get_mut(v) {
+                        *slot = time;
+                        time = time.saturating_add(1);
+                    }
+                    let v_start = succ_head.0.get(v).copied().unwrap_or(0);
+                    stack.0.push((v, v_start));
                 }
-                let v_start = succ_head.0.get(v).copied().unwrap_or(0);
-                stack.0.push((v, v_start));
             }
         } else {
             if let Some(slot) = dfs_out.0.get_mut(u) {
@@ -1861,11 +1828,10 @@ fn any_normal_block(
             continue;
         }
         let range = view.block(block);
-        if let Some(term) = range.end.checked_sub(1)
-            && term >= range.start
-            && matches_block(range, view.op(term))
-        {
-            return true;
+        if let Some(term) = range.end.checked_sub(1) {
+            if term >= range.start && matches_block(range, view.op(term)) {
+                return true;
+            }
         }
     }
     false
@@ -2486,7 +2452,10 @@ mod tests {
             site: Some((0xDEAD_BEEF, 42)),
             subject: Some(Subject { item: 0xCAFE_BABE, count: 3, discriminants: [0, 1, 2, 0, 0, 0, 0, 0] }),
         });
-        traps.push(TrapSource { ordinal: 1, kind: TrapKind::BodyEnd, site: None, subject: None });
+        for kind in TrapKind::ALL {
+            let ordinal = u32::try_from(traps.len()).expect("trap fixture fits in u32");
+            traps.push(TrapSource { ordinal, kind, site: None, subject: None });
+        }
 
         let built = BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text };
         let mut decl_name: Vec<u8, SharedAlloc<'static>> = Vec::new_in(shared);
@@ -2525,6 +2494,12 @@ mod tests {
         // Verify zero-copy `BuiltLirView::open` directly over the 16-byte-aligned sections.
         let view = BuiltLirView::open(encoded.as_slice()).expect("BuiltLirView::open succeeds");
         assert_eq!(view.c_text_bytes(), built.c_text.as_slice());
+        // The first tag follows the u32 count and the first u32 ordinal.
+        let first_tag = view.traps_bytes().as_ptr() as usize - encoded.as_ptr() as usize + 8;
+        assert_eq!(encoded[first_tag], TrapKind::Discriminant.wire_byte());
+        let mut bad_tag = encoded.as_slice().to_vec();
+        bad_tag[first_tag] = u8::MAX;
+        assert!(matches!(decode_built_lir(&bad_tag, shared), Err(BuiltLirDecodeError::Framing { .. })));
 
         // Rule 3: truncated or corrupted payloads are refused with their cause named.
         let short = encoded.len() - 1;

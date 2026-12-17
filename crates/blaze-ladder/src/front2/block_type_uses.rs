@@ -142,11 +142,12 @@ pub fn through_use<'n, S: NamesSource<'n>>(
     // that item's block module (super::scope_table).
     let site = super::item_site::written_site(resolver, marks, body.module, v, p, abs, first, r)?;
     let mut at_module = site.module;
-    if let Some(&head) = row.path.first()
-        && !row.abs
-        && let Some(item) = body.locals.find(body.owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module())
-    {
-        at_module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), r))?;
+    if let Some(&head) = row.path.first() {
+        if !row.abs {
+            if let Some(item) = body.locals.find(body.owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module()) {
+                at_module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), r))?;
+            }
+        }
     }
     let dollar = if row.abs { None } else { dollar_of(row.path.first().copied(), row.first_mark) };
     let mut through = guard(Vec::new(), body.alloc);

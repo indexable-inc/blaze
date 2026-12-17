@@ -231,8 +231,8 @@ fn find_param_ty<'n, S: NamesSource<'n>>(
                             tc::Def::Ctor { adt, .. } => (adt, arg_idx),
                             tc::Def::Fn(callee) => {
                                 let container = r.store.fns.get(&callee)?.container?;
-                                if let Some(imp) = r.store.impls.get(&container)
-                                    && let Some(PNode::Adt(adt, _)) = r.store.tys.view().get(imp.self_ty).copied()
+                                if let Some(PNode::Adt(adt, _)) = r.store.impls.get(&container)
+                                    .and_then(|imp| r.store.tys.view().get(imp.self_ty).copied())
                                 {
                                     (adt, arg_idx)
                                 } else if r.keys.library_in(r.names, container).is_some_and(|lib| r.store.maps.traits.contains_key(&lib)) {
@@ -266,10 +266,10 @@ fn find_body_range(view: &blaze_zir::body::ZirBodyView<'_>, want: blaze_surface:
     for i in 0..view.types.len() {
         let Ok(idx) = u32::try_from(i) else { break };
         let t = blaze_zir::body::form::TypeId(idx);
-        if let Ok(at) = view.type_range(t)
-            && view.site(at).ok() == Some(want)
-        {
-            return Some(at);
+        if let Ok(at) = view.type_range(t) {
+            if view.site(at).ok() == Some(want) {
+                return Some(at);
+            }
         }
     }
     None

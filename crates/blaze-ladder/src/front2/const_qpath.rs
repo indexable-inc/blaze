@@ -643,16 +643,16 @@ pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
                 return Ok(None);
             }
             let sub_end = out.len();
-            if let Some(edits) = edits.as_deref_mut()
-                && let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
+            if let Some(edits) = edits.as_deref_mut() {
+                if let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
                     u32::try_from(sub_start),
                     u32::try_from(sub_end),
                     u32::try_from(leaf.start),
                     u32::try_from(leaf.end),
-                )
-            {
-                with alloc = edits.get().1 {
-                    edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                ) {
+                    with alloc = edits.get().1 {
+                        edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                    }
                 }
             }
             copied = leaf.end;
@@ -717,10 +717,10 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             r.store.push_active_const(need);
             let out = eval_one(r, need, trait_, self_, name.as_str());
             r.store.truncate_active_consts(active_before);
-            if r.store.clear_provisional_for(need)
-                && let Some(b) = r.buckets.as_ref()
-            {
-                b.clear_provisional();
+            if r.store.clear_provisional_for(need) {
+                if let Some(b) = r.buckets.as_ref() {
+                    b.clear_provisional();
+                }
             }
             r.store.maps.qpaths.borrow_mut().leave(need);
             out
@@ -823,10 +823,10 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
             Err(e) => Err(e),
         };
         r.store.maps.qpaths.borrow_mut().leave(c);
-        if let Err(e) = &eval_res
-            && (super::const_open::needed_first(e).is_some() || e.infra_head_error().is_some())
-        {
-            return Some(Err(eval_res.unwrap_err()));
+        if let Err(e) = &eval_res {
+            if super::const_open::needed_first(e).is_some() || e.infra_head_error().is_some() {
+                return Some(Err(eval_res.unwrap_err()));
+            }
         }
         eval_res
     };

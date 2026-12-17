@@ -331,7 +331,7 @@ impl core::fmt::Display for TrapError {
     }
 }
 
-impl core::error::Error for TrapError {}
+impl std::error::Error for TrapError {}
 
 /// One run's watch: what the handler needs to take a trap on the run's thread, and where it
 /// leaves what it caught. Lives on the stack of `Placed::call` for the run.

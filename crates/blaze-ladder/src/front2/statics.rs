@@ -124,8 +124,10 @@ impl StaticWorklist {
     pub(crate) fn follow(&mut self, record: &DataRecord<Global>) {
         for a in &record.allocs {
             for reloc in &a.relocs {
-                if let DataTarget::Static(s) = reloc.target && !self.done.contains(&s) {
-                    self.todo.push(s);
+                if let DataTarget::Static(s) = reloc.target {
+                    if !self.done.contains(&s) {
+                        self.todo.push(s);
+                    }
                 }
             }
         }

@@ -511,7 +511,7 @@ fn numeric_group(shape: Shape) -> Option<Shape> {
 
 /// A blanket answers every query. Concrete heads must match in full or by numeric family.
 fn fits(of: Option<Shape>, asked: Shape) -> bool {
-    of.is_none_or(|head| head == asked || numeric_group(head) == Some(asked))
+    of.map_or(true, |head| head == asked || numeric_group(head) == Some(asked))
 }
 
 /// The shape of a primitive type's name.
@@ -817,7 +817,7 @@ fn written_args(v: &ZirBodyView<'_>, p: lf::PathIdx) -> Result<usize, super::typ
 fn is_named_path(params: &[(Name, u32)], v: &ZirBodyView<'_>, t: lf::TypeId) -> bool {
     let Ok(lf::TypeRef::Path(p)) = v.ty(t) else { return false };
     let Ok((abs, texts, segs, _)) = path_texts(v, p) else { return false };
-    if segs.first().is_none_or(|s| s.kind == lf::SegKind::Anchor) {
+    if segs.first().map_or(true, |s| s.kind == lf::SegKind::Anchor) {
         return false;
     }
     abs || texts.len() != 1 || !params.iter().any(|(n, _)| *n == Name::of(texts[0]))
@@ -2505,7 +2505,7 @@ impl BucketIndex {
             } else {
                 home.all
             };
-            self.krate(*k).is_none_or(|c| self.admits(h, c)) && self.may_be_local(*k, home.local)
+            self.krate(*k).map_or(true, |c| self.admits(h, c)) && self.may_be_local(*k, home.local)
         });
     }
 

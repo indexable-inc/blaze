@@ -85,8 +85,7 @@ pub fn main() {}
 struct Bodies;
 
 impl Par for Bodies {
-    // The external scope driver owns this allocator-typed output buffer.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

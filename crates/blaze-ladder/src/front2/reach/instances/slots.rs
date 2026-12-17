@@ -149,10 +149,10 @@ impl Tables {
 /// read).
 pub(super) fn name_principals(t: tc::PTys<'_>, named: &mut HashMap<ItemKey, (), Global>) {
     for n in t.nodes() {
-        if let PNode::Dynamic(l) = *n
-            && let Some(p) = tc::object_principal(t, l)
-        {
-            named.insert(p, ());
+        if let PNode::Dynamic(l) = *n {
+            if let Some(p) = tc::object_principal(t, l) {
+                named.insert(p, ());
+            }
         }
     }
 }

@@ -666,11 +666,12 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         // A const expression or type macro that the builder reads as text still needs
         // the block containing that text. Only the item's own bytes index this table.
         // Each written path, including every path inside an expansion, has its own scope.
-        if let Some(r) = view.item_relative(range)
-            && let Some(body) = self.locals.body(self.owner)
-            && let Some(block) = body.blocks.iter().rev().find(|b| b.open <= r.start && r.start < b.close)
-        {
-            env.module = block.module;
+        if let Some(r) = view.item_relative(range) {
+            if let Some(body) = self.locals.body(self.owner) {
+                if let Some(block) = body.blocks.iter().rev().find(|b| b.open <= r.start && r.start < b.close) {
+                    env.module = block.module;
+                }
+            }
         }
         match self.builder.ty(tys, &env, view, t) {
             Ok(ty) => self.instantiate(ty, tys),
@@ -695,14 +696,14 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         // A bare type name has exactly one segment and no children whose
                         // lookup could have failed. Its spelling is in the expansion, while
                         // the diagnostic belongs on the invocation that produced it.
-                        if let lf::TypeRef::Path(p) = view.ty(t)?
-                            && let [segment] = view.segments(view.path(p)?)?
-                            && let lf::Segment { kind: lf::SegKind::Ident, has_args: false, name: Some(n), .. } = lf::Segment::decode(*segment)?
-                        {
+                        'bare: {
+                            let lf::TypeRef::Path(p) = view.ty(t)? else { break 'bare None };
+                            let [segment] = view.segments(view.path(p)?)? else { break 'bare None };
+                            let lf::Segment { kind: lf::SegKind::Ident, has_args: false, name: Some(n), .. } = lf::Segment::decode(*segment)? else {
+                                break 'bare None;
+                            };
                             let name = view.name_text(n)?;
                             TypeMiss::of(names, name, *e, Range::new(0, name.len() as u32), tys.alloc()).map(|miss| TypeMiss { at: *r, ..miss })
-                        } else {
-                            None
                         }
                     } else {
                         TypeMiss::of(names, self.text, *e, *r, tys.alloc())
@@ -1109,11 +1110,12 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     ) -> bool {
         let Ok(range) = view.type_range(t) else { return false };
         let mut env = self.env;
-        if let Some(r) = view.item_relative(range)
-            && let Some(body) = self.locals.body(self.owner)
-            && let Some(block) = body.blocks.iter().rev().find(|b| b.open <= r.start && r.start < b.close)
-        {
-            env.module = block.module;
+        if let Some(r) = view.item_relative(range) {
+            if let Some(body) = self.locals.body(self.owner) {
+                if let Some(block) = body.blocks.iter().rev().find(|b| b.open <= r.start && r.start < b.close) {
+                    env.module = block.module;
+                }
+            }
         }
         let mut sink = super::types::RegionSink::new_in(self.mark_alloc);
         sink.set_given(self.self_given);
@@ -1532,11 +1534,13 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             _ => "",
         };
         let Some(gap) = const_gap(why, text) else { return Err(refused) };
-        if let Some(at) = at && gat_segment(view, at)?.is_some() {
-            return Err(Refused::Form {
-                what: "an unvalued const argument on a generic associated type's segment in a value path (`<T as Tr>::Out::<{ .. }>::x`)",
-                range: view.site(written)?,
-            });
+        if let Some(at) = at {
+            if gat_segment(view, at)?.is_some() {
+                return Err(Refused::Form {
+                    what: "an unvalued const argument on a generic associated type's segment in a value path (`<T as Tr>::Out::<{ .. }>::x`)",
+                    range: view.site(written)?,
+                });
+            }
         }
         self.failed = None;
         self.expanded_type = None;
@@ -1854,13 +1858,16 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
 
 /// The trait path and associated type of an argument on `Out` in `<T as Tr>::Out::<A>::x`.
 fn gat_segment(view: &ZirBodyView<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathIdx, Name)>, lf::BadRow> {
-    if at.segment == 1
-        && let [first, assoc, _] = view.segments(view.path(at.path)?)?
-        && let lf::Segment { kind: lf::SegKind::Anchor, trait_: Some(tr), .. } = lf::Segment::decode(*first)?
-        && let Some(name) = lf::Segment::decode(*assoc)?.name
-        && let lf::TypeRef::Path(path) = view.ty(tr)?
-    {
-        return Ok(Some((path, Name(view.name(name)?))));
+    if at.segment == 1 {
+        if let [first, assoc, _] = view.segments(view.path(at.path)?)? {
+            if let lf::Segment { kind: lf::SegKind::Anchor, trait_: Some(tr), .. } = lf::Segment::decode(*first)? {
+                if let Some(name) = lf::Segment::decode(*assoc)?.name {
+                    if let lf::TypeRef::Path(path) = view.ty(tr)? {
+                        return Ok(Some((path, Name(view.name(name)?))));
+                    }
+                }
+            }
+        }
     }
     Ok(None)
 }
@@ -2074,18 +2081,18 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
 fn complete_member<'n, S: NamesSource<'n>>(names: S, keys: &mut Keys, store: &mut Store<'n>, container: Option<ItemKey>, body: &mut Body<'n>) -> Result<(), BodyError> {
     // The body's own trait is in scope in it, imported or not (own_trait.rs: `impl
     // core::hash::Hash for X { .. self.field.hash(state) .. }`); `traits` stays sorted.
-    if let Some(c) = container
-        && matches!(store.trait_defs.probe(c), super::heads::CacheHit::Unknown)
-        && store.impl_or_provisional(c).is_none()
-        && let Some(lib) = keys.library_in(names, c)
-    {
-        let parent_want = match names.detail_of(lib) {
-            Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
-            Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
-            _ => None,
-        };
-        if let Some(parent_want) = parent_want {
-            store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
+    if let Some(c) = container {
+        if matches!(store.trait_defs.probe(c), super::heads::CacheHit::Unknown) && store.impl_or_provisional(c).is_none() {
+            if let Some(lib) = keys.library_in(names, c) {
+                let parent_want = match names.detail_of(lib) {
+                    Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
+                    Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
+                    _ => None,
+                };
+                if let Some(parent_want) = parent_want {
+                    store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
+                }
+            }
         }
     }
     if let Some(own) = super::own_trait::of_member(names, keys, store, container).map_err(|e| BodyError::NoHead(e.0))? {
@@ -2498,13 +2505,14 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                 // `store.container_regions` empty even though `store.regions.made(c)` holds the
                 // impl's `impl_header` columns (`Self` and impl-trait) and clauses.
                 let h = filed.regions();
-                if let SelfTy::Ty(self_ty, _) = self_
-                    && let Some((self_col, trait_col)) = h.impl_header.as_ref()
-                    && self_col.ty() == self_ty
-                {
-                    given_self = Some(with alloc = alloc { copy_scratch(self_col.as_slice()) });
-                    if let Some(tc) = trait_col.as_ref() {
-                        given_impl_trait = Some(with alloc = alloc { copy_scratch(tc.as_slice()) });
+                if let SelfTy::Ty(self_ty, _) = self_ {
+                    if let Some((self_col, trait_col)) = h.impl_header.as_ref() {
+                        if self_col.ty() == self_ty {
+                            given_self = Some(with alloc = alloc { copy_scratch(self_col.as_slice()) });
+                            if let Some(tc) = trait_col.as_ref() {
+                                given_impl_trait = Some(with alloc = alloc { copy_scratch(tc.as_slice()) });
+                            }
+                        }
                     }
                 }
                 let arity = HeadsArity { heads: &store.maps, opaques: &[], names };
@@ -2926,7 +2934,7 @@ fn has_legacy_const_attr_in_prefix(text: &str) -> bool {
             if depth != 0 {
                 return true;
             }
-            if text.get(attr_start..i).is_none_or(|attr| attr.contains("rustc_legacy_const_generics")) {
+            if text.get(attr_start..i).map_or(true, |attr| attr.contains("rustc_legacy_const_generics")) {
                 return true;
             }
             continue;
@@ -2947,7 +2955,7 @@ fn is_raw_string_prefix(bytes: &[u8], at: usize) -> bool {
         return true;
     }
     if matches!(prev, b'b' | b'c') {
-        return prev_idx.checked_sub(1).and_then(|p| bytes.get(p)).is_none_or(|&b| !is_ident(b));
+        return prev_idx.checked_sub(1).and_then(|p| bytes.get(p)).map_or(true, |&b| !is_ident(b));
     }
     false
 }
@@ -3827,7 +3835,7 @@ pub fn use_bit_array() {
     /// typecheck cleanly with zero diagnostics.
     #[test]
     fn front2_assoc_attr_proc_macro_expands_body_and_typechecks() {
-        use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+        use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Transparency, lex};
         use blaze_own::Alloc;
 
         use crate::front2::check::{BuildOrder, CheckFail, Records, check_body};
@@ -3874,8 +3882,7 @@ pub fn from_value<'a>(x: &'a [u32]) -> &'a S<'a> {
                     _ => return Err(refused),
                 };
                 let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
-                let origins = blaze_own::Vec::from_elem_in(TokenOrigin::Made(Transparency::Transparent), tokens.tokens().len(), alloc);
-                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: blaze_own::Vec::new_in(alloc), text: blaze_own::Vec::new_in(alloc) })
+                Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
             }
         }
 

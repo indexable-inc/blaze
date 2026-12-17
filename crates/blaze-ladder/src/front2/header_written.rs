@@ -41,7 +41,7 @@ pub fn head_failed<'n, S: NamesSource<'n>>(names: S, k: LibKey, e: &HeadError) -
         format!("the head of {}, needed by the header of {}: {why:?}", ItemShown::of_lib(names, *item), ItemShown::of_lib(names, k))
     };
     let Why::Resolve(_, r) = why.as_ref() else { return out.into_boxed_str() };
-    if *item != k && names.signature_text_of(*item).is_none_or(|t| t.impl_header.is_none()) {
+    if *item != k && names.signature_text_of(*item).map_or(true, |t| t.impl_header.is_none()) {
         out.push_str(&format!("; at {}..{} of its text", r.start, r.end));
         return out.into_boxed_str();
     }

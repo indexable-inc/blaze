@@ -679,7 +679,10 @@ fn the_entry_programs_as_far_as_each_gets() {
                     Ok(_) => "BUILT (front, checker and builder: no refusal)".to_string(),
                     Err(e) => format!("REFUSED: {e}"),
                 };
-                let cut = line.floor_char_boundary(600.min(line.len()));
+                let mut cut = 600.min(line.len());
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
                 let out_line = format!("{shape}: {}\n", &line[..cut]);
                 let miss = match shape {
                     "main(cx: &Cx, out: Out)" if got.is_err() => Some(format!("the owner's hello builds: {line}")),

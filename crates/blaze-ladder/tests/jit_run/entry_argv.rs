@@ -76,7 +76,7 @@ fn program(body: &str) -> String {
 fn run_given(text: &str, rest: &[&str]) -> Result<u8, String> {
     let files = [SourceFile { path: "src/main.rs", text }];
     let heap = blaze_own::testing::heap();
-    let mut argv = Argv::new_in(NEW.package, rest, heap.alloc()).map_err(|e| format!("{e}"))?;
+    let argv = Argv::new_in(NEW.package, rest, heap.alloc()).map_err(|e| format!("{e}"))?;
     let built = build_new(&files, "src/main.rs", NEW, blaze_own::Alloc::global()).map_err(|e| format!("{e}"))?;
     // `argv` lives past the call: the C form points into it.
     let given = Given { host: None, args: Some(argv.c()) };
@@ -111,7 +111,7 @@ fn the_hosted_args_see_the_same_vector() {
 
     let heap = blaze_own::testing::heap();
     let rest = ["one", "two words"];
-    let mut argv = Argv::new_in("ladder", &rest, heap.alloc()).unwrap_or_else(|e| panic!("HOSTED ARGS: {e}"));
+    let argv = Argv::new_in("ladder", &rest, heap.alloc()).unwrap_or_else(|e| panic!("HOSTED ARGS: {e}"));
     let hosting = Hosting::new(Io::sim(1), argv.strings().map(String::from).collect(), Vec::new(), 4096, heap.shared());
     let table = hosting.table();
     let c = argv.c();

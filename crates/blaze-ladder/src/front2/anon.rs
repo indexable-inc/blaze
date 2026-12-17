@@ -847,7 +847,7 @@ pub(super) fn names_crate(text: &str) -> bool {
     let mut from = 0usize;
     while let Some(i) = text.get(from..).and_then(|t| t.find("crate")) {
         let (s, e) = (from + i, from + i + 5);
-        if (s == 0 || !word(b[s - 1])) && b.get(e).is_none_or(|&c| !word(c)) {
+        if (s == 0 || !word(b[s - 1])) && b.get(e).map_or(true, |&c| !word(c)) {
             return true;
         }
         from = e;

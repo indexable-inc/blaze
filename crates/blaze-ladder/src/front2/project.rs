@@ -883,11 +883,10 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
             .map(|rows| BodyReads { rows, reach: Reach::Asked }),
         };
-        if let Ok(list) = &verdict.facts
-            && list.reach == Reach::Whole
-            && matches!(checked, Ok(_) | Err(CheckFail::Diags { .. }))
-        {
-            verdict.reads = Some(list.digest(alloc));
+        if let Ok(list) = &verdict.facts {
+            if list.reach == Reach::Whole && matches!(checked, Ok(_) | Err(CheckFail::Diags { .. })) {
+                verdict.reads = Some(list.digest(alloc));
+            }
         }
         match checked {
             Ok((mut done, _)) => {
@@ -1033,10 +1032,10 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         }
         if has_value_callable {
             for &def in checked.expr_defs.column::<1>() {
-                if let blaze_typeck::Def::Static(key, _) | blaze_typeck::Def::Const(key) = def
-                    && !ensure_or_bail(key)
-                {
-                    return None;
+                if let blaze_typeck::Def::Static(key, _) | blaze_typeck::Def::Const(key) = def {
+                    if !ensure_or_bail(key) {
+                        return None;
+                    }
                 }
             }
         }
@@ -1593,10 +1592,10 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
     }
 
     fn item_written_name(&self, key: blaze_typeck::ItemKey, lib: LibKey) -> Option<&str> {
-        if let Some(local) = self.r.store.locals.head(key)
-            && let Some(enclosing) = self.r.store.locals.body(local.enclosing)
-            && let Some(row) = enclosing.rows.iter().find(|row| row.key == local.lib)
-        {
+        if let Some(row) = self.r.store.locals.head(key).and_then(|local| {
+            let enclosing = self.r.store.locals.body(local.enclosing)?;
+            enclosing.rows.iter().find(|row| row.key == local.lib)
+        }) {
             return Some(&row.name);
         }
         super::consts::written_name(self.r.names, lib)
@@ -1628,14 +1627,11 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
     /// `NonNull::without_provenance`, `fmt::Arguments::from_str`), and pure CPU pause/barrier
     /// hints (`core::hint::spin_loop`, `arm_shared::barrier::__isb`).
     fn is_ub_check_or_pure_core_fn(&self, key: blaze_typeck::ItemKey, lib: LibKey) -> bool {
-        if let Some(local) = self.r.store.locals.head(key)
-            && self.is_in_core_or_alloc(local.module)
-            && let Some(enclosing) = self.r.store.locals.body(local.enclosing)
-            && enclosing
-                .rows
-                .iter()
-                .any(|row| row.key == local.lib && row.name == "precondition_check")
-        {
+        if self.r.store.locals.head(key).is_some_and(|local| {
+            self.is_in_core_or_alloc(local.module) && self.r.store.locals.body(local.enclosing).is_some_and(|enclosing| {
+                enclosing.rows.iter().any(|row| row.key == local.lib && row.name == "precondition_check")
+            })
+        }) {
             return true;
         }
         if self.is_in_core_or_alloc(lib)
@@ -1751,13 +1747,14 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
         }
         // The lang item's uninit constructor initializes the unit field of a union.
         // Its construction has no effects, including when T has a destructor.
-        if matches!(self.r.keys.origin(key), Some(super::keys::Origin::Member { kind: MemberKind::Fn, name, .. }) if name.as_ref() == "uninit")
-            && let Some(adt) = self.maybe_uninit
-            && let Some(imp) = head.container.and_then(|parent| self.r.store.impls.get(&parent))
-            && imp.trait_.is_none()
-            && matches!(self.r.store.tys.view().node(imp.self_ty), Ok(PNode::Adt(item, _)) if item == adt)
-        {
-            return Ok(Answer::Have(Target::Row { row: EffectSet::PURE, from: RowFrom::Trusted }));
+        if matches!(self.r.keys.origin(key), Some(super::keys::Origin::Member { kind: MemberKind::Fn, name, .. }) if name.as_ref() == "uninit") {
+            if let Some(adt) = self.maybe_uninit {
+                if let Some(imp) = head.container.and_then(|parent| self.r.store.impls.get(&parent)) {
+                    if imp.trait_.is_none() && matches!(self.r.store.tys.view().node(imp.self_ty), Ok(PNode::Adt(item, _)) if item == adt) {
+                        return Ok(Answer::Have(Target::Row { row: EffectSet::PURE, from: RowFrom::Trusted }));
+                    }
+                }
+            }
         }
         if self.is_core_panic_fn(key, head.lib) {
             return Ok(Answer::Have(Target::Row { row: EffectSet::PANIC, from: RowFrom::Intrinsic }));
@@ -2567,9 +2564,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
                 }
             }
             blaze_typeck::Lit::Float(_) => {
-                if let Some(&ty) = done.expr_ty.get(e)
-                    && let Some(bits) = parse_effect_float(text, ty, done_tys, alloc)
-                {
+                if let Some(bits) = done.expr_ty.get(e).and_then(|&ty| parse_effect_float(text, ty, done_tys, alloc)) {
                     with alloc = alloc { floats.push((id, bits)); }
                 }
             }
@@ -2597,9 +2592,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             }
             blaze_typeck::Lit::Float(_) => {
                 let mag = text.trim().trim_start_matches('-').trim();
-                if let Some(&ty) = done.pat_ty.get(p)
-                    && let Some(bits) = parse_effect_float(mag, ty, done_tys, alloc)
-                {
+                if let Some(bits) = done.pat_ty.get(p).and_then(|&ty| parse_effect_float(mag, ty, done_tys, alloc)) {
                     with alloc = alloc { float_pats.push((id, bits)); }
                 }
             }
@@ -2978,12 +2971,12 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
                 Err(_) => {}
             }
         }
-        if !resolved_method
-            && let Some(&self_ty) = store_args.first()
-            && let Some(shape) = store_ty_shape(r.store.tys.view(), self_ty)
-            && let Some(shape_impls) = super::check::answer_impls(r, trait_key, shape)
-            && let Some(param_impls) = super::check::answer_impls(r, trait_key, blaze_typeck::Shape::Param)
-        {
+        if let Some((shape, shape_impls, param_impls)) = store_args.first().filter(|_| !resolved_method).and_then(|&self_ty| {
+            let shape = store_ty_shape(r.store.tys.view(), self_ty)?;
+            let shape_impls = super::check::answer_impls(r, trait_key, shape)?;
+            let param_impls = super::check::answer_impls(r, trait_key, blaze_typeck::Shape::Param)?;
+            Some((shape, shape_impls, param_impls))
+        }) {
             let mut unique: Option<blaze_typeck::ItemKey> = None;
             let mut ambiguous = false;
             let tys = r.store.tys.view();
@@ -3005,9 +2998,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
                 if let Ok(head_targs) = tys.list(head.trait_args.list()) {
                     let mut args_ok = true;
                     for (&ha, &ca) in head_targs.iter().zip(store_args.iter().skip(1)) {
-                        if let (Some(hs), Some(cs)) = (store_ty_shape(tys, ha), store_ty_shape(tys, ca))
-                            && hs != cs
-                        {
+                        if matches!((store_ty_shape(tys, ha), store_ty_shape(tys, ca)), (Some(hs), Some(cs)) if hs != cs) {
                             args_ok = false;
                             break;
                         }
@@ -3025,9 +3016,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
                     }
                 }
             }
-            if !ambiguous
-                && let Some(imp) = unique
-            {
+            if let Some(imp) = unique.filter(|_| !ambiguous) {
                 if let Some(impl_method) = r.keys.filed_member(imp, MemberKind::Fn, &method_name) {
                     resolved_item = impl_method;
                     resolved_args = &[];
@@ -3057,9 +3046,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
             Some(existing)
         } else {
             let count = inst_counts.get(&resolved_item).copied().unwrap_or(0);
-            if count < MAX_INSTS_PER_ITEM
-                && let Ok(list) = r.store.tys.intern_list(resolved_args)
-            {
+            if let Some(Ok(list)) = (count < MAX_INSTS_PER_ITEM).then(|| r.store.tys.intern_list(resolved_args)) {
                 let key_vec = Covariant::new(with alloc = alloc { Vec::from_slice(resolved_args) }, alloc);
                 with alloc = alloc {
                     inst_args_cache.insert(key_vec, list);
@@ -3308,10 +3295,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 };
                 let Some(entry) = with_effect_scratch(r, diagnostics, alloc, |r, scratch| {
                     let mut subst = Covariant::new(Vec::new(), scratch);
-                    if let Some(caller_args) = caller.type_args()
-                        && let Ok(slice) = r.store.tys.view().list(caller_args)
-                    {
-                        with alloc = scratch { subst.extend_from_slice(slice); }
+                    if let Some(caller_args) = caller.type_args() {
+                        if let Ok(slice) = r.store.tys.view().list(caller_args) {
+                            with alloc = scratch { subst.extend_from_slice(slice); }
+                        }
                     }
                     let caller_tys = caller_air?.ground.view();
                     let raw = caller_tys.list(args).ok()?;
@@ -3393,9 +3380,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     }
                     continue;
                 }
-                if let EffectInst::Closure { owner, ordinal, .. } = body_key
-                    && owner == body.owner
-                {
+                if let (true, EffectInst::Closure { ordinal, .. }) = (body_key.owner_key() == body.owner, body_key) {
                     let closure_expr = done.closures.column::<0>().get(ordinal as usize).copied();
                     match closure_expr.map(|expr| lower_effect_ir(r, body, done, Some(expr), alloc)) {
                         Some(Ok(ir)) => {
@@ -3477,10 +3462,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             for (ord, &expr) in callee_done.closures.column::<0>().iter().enumerate() {
                                 if let Ok(ord_u32) = u32::try_from(ord) {
                                     let closure_key = EffectInst::closure(owner_key, ord_u32);
-                                    if !cached_bodies.contains_key(&closure_key)
-                                        && let Ok(cir) = lower_effect_ir(r, &callee_body, &callee_done, Some(expr), alloc)
-                                    {
-                                        with alloc = alloc { cached_bodies.insert(closure_key, cir); }
+                                    if !cached_bodies.contains_key(&closure_key) {
+                                        if let Ok(cir) = lower_effect_ir(r, &callee_body, &callee_done, Some(expr), alloc) {
+                                            with alloc = alloc { cached_bodies.insert(closure_key, cir); }
+                                        }
                                     }
                                 }
                             }

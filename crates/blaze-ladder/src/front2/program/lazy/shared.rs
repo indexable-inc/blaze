@@ -552,9 +552,7 @@ impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
         let tid = current_thread_id();
         let now = self.clock.now();
         let mut guard = sf.state.lock();
-        if let Some(&entry) = guard.get(key)
-            && entry.owner != tid
-        {
+        if let Some(&entry) = guard.get(key).filter(|entry| entry.owner != tid) {
             let elapsed = now.saturating_sub(entry.since);
             if elapsed < SINGLEFLIGHT_LEASE {
                 let wait = max_wait.min(SINGLEFLIGHT_LEASE.saturating_sub(elapsed));
@@ -2317,10 +2315,10 @@ mod tests {
         // Final full-universe sweep verifying every cached entry matches the oracle exactly.
         for idx in 0..universe {
             let (key, bits, expected_ty) = oracle_const_entry(idx);
-            if let Some((got_bits, got_ty)) = shared.get_const_bit(key)
-                && (got_bits != bits || got_ty != expected_ty)
-            {
-                return Err(ConstBitDstErr::SweepMismatch { seed, idx, got_bits, got_ty, bits, expected_ty });
+            if let Some((got_bits, got_ty)) = shared.get_const_bit(key) {
+                if got_bits != bits || got_ty != expected_ty {
+                    return Err(ConstBitDstErr::SweepMismatch { seed, idx, got_bits, got_ty, bits, expected_ty });
+                }
             }
         }
         Ok(())

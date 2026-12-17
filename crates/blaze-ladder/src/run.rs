@@ -356,7 +356,7 @@ impl core::fmt::Display for RunError {
     }
 }
 
-impl core::error::Error for RunError {}
+impl std::error::Error for RunError {}
 
 impl RunError {
     /// This error as findings: the front end's refusals as they are; a later stage's as one
@@ -2498,10 +2498,14 @@ fn instance_key_with<P: FrontEnd>(
     facts: &dyn LayoutFacts,
     alloc: Alloc<'static>,
 ) -> Result<InstanceKey, RunError> {
-    let fail = |error| match error {
-        // A key's projection the seam did not answer: named by its cause.
-        BuildError::Projection { .. } if let Some(why) = program.last_projection() => RunError::Projection { function: program.function(c).named(), why },
-        error => RunError::Build { function: program.function(c).named(), error, range: None },
+    let fail = |error| {
+        let function = program.function(c).named();
+        if let BuildError::Projection { .. } = error {
+            if let Some(why) = program.last_projection() {
+                return RunError::Projection { function, why };
+            }
+        }
+        RunError::Build { function, error, range: None }
     };
     if instance.item == VWT_ENUM_TAG_ITEM {
         return VwtEnumTag::of(instance, ground.view())
@@ -2616,45 +2620,7 @@ struct BuildState<'a, 'c, P: FrontEnd> {
 #[inline(never)]
 fn map_step_build_error<P: FrontEnd>(program: &P, i: usize, error: BuildError) -> RunError {
     let function = program.function(i);
-    let body = function.body.map(|(body, _)| body);
-    let name = || function.named();
-    let ranges = |all: &[blaze_typeck::Range], idx: u32| all.get(idx as usize).copied();
-    let range = match error {
-        BuildError::Unsupported { expr, .. }
-        | BuildError::UnsupportedType { expr, .. }
-        | BuildError::NoConstBlockValue { expr, .. }
-        | BuildError::NoConstFnInstance { expr: Some(expr), .. }
-        | BuildError::NoConstVtable { expr: Some(expr), .. }
-        | BuildError::Become { expr, .. } => {
-            body.and_then(|body| ranges(&body.expr_ranges, expr.0))
-        }
-        BuildError::UnsupportedPat { pat, .. } => body.and_then(|body| ranges(&body.pat_ranges, pat.0)),
-        // A static the statics pass refused (front2 program.rs `made_statics` files it in
-        // `left_out` with the evaluator's words) is that cause, not "no static".
-        BuildError::NoAdt { adt }
-        | BuildError::NoAbi { item: adt }
-        | BuildError::NoStatic { item: adt, .. }
-        | BuildError::NoConstValue { item: adt, .. }
-        | BuildError::NoPatConstValue { item: adt, .. }
-        | BuildError::MissingRecord { item: adt }
-            if let Some(why) = program.left_out(adt) =>
-        {
-            return RunError::LeftOut { function: name(), item: adt, path: program.item_named(adt), why: why.into() };
-        }
-        BuildError::NoAdt { adt } => return RunError::NoAdt { function: name(), adt, path: program.item_named(adt) },
-        // An item the body reads, refused: the survey's class names it.
-        BuildError::NoStatic { item, .. }
-        | BuildError::NoConstValue { item, .. }
-        | BuildError::NoPatConstValue { item, .. }
-        | BuildError::MissingRecord { item } => {
-            return RunError::ItemRefused { function: name(), error, item, path: program.item_named(item) };
-        }
-        BuildError::Projection { .. } if let Some(why) = program.last_projection() => {
-            return RunError::Projection { function: name(), why };
-        }
-        _ => None,
-    };
-    RunError::Build { function: name(), error, range }
+    make_one::build_refusal(program, function.named(), function.body.map(|(body, _)| body), error)
 }
 
 #[inline(never)]

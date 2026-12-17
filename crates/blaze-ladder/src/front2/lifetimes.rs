@@ -693,10 +693,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                     _ => return Ok(false),
                 }
             }
-            if s.parenthesized
-                && let Some(ret) = s.ty
-            {
-                with alloc = self.alloc { todo.push(ret); }
+            if s.parenthesized {
+                if let Some(ret) = s.ty {
+                    with alloc = self.alloc { todo.push(ret); }
+                }
             }
         }
         let Some(first) = texts.first().copied() else { return Ok(false) };
@@ -762,10 +762,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push(def_ty); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push(def_ty); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -825,10 +825,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push(def_ty); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push(def_ty); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -1170,18 +1170,20 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 return Ok(AdtParamBound::Ambiguous);
             }
             for &row in av.rows(av.list(head::WHERE))? {
-                if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)?
-                    && let lf::TypeRef::Path(sp) = av.ty(ty)?
-                {
-                    let segs = av.segments(av.path(sp)?)?;
-                    if let [one] = segs {
-                        let seg = lf::Segment::decode(*one)?;
-                        if seg.kind == lf::SegKind::Ident
-                            && !seg.has_args
-                            && let Some(nm) = seg.name
-                            && av.name(nm)? == param_hash
-                        {
-                            with alloc = alloc { bound_lists.push(bounds); }
+                if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)? {
+                    if let lf::TypeRef::Path(sp) = av.ty(ty)? {
+                        let segs = av.segments(av.path(sp)?)?;
+                        if let [one] = segs {
+                            let seg = lf::Segment::decode(*one)?;
+                            if seg.kind == lf::SegKind::Ident
+                                && !seg.has_args
+                            {
+                                if let Some(nm) = seg.name {
+                                    if av.name(nm)? == param_hash {
+                                        with alloc = alloc { bound_lists.push(bounds); }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1217,9 +1219,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 Ok(AdtParamBound::Ambiguous)
             } else if found_bounds.is_empty() {
                 Ok(AdtParamBound::None)
-            } else if found_bounds.len() == 1
-                && let Some(&one) = found_bounds.first()
-            {
+            } else if let &[one] = found_bounds.as_slice() {
                 Ok(AdtParamBound::Unique(one))
             } else {
                 Ok(AdtParamBound::Ambiguous)
@@ -1255,11 +1255,11 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
             };
             let at = site(v, t)?;
             let written = v.ty(t)?;
-            if let lf::TypeRef::Path(path) = written
-                && is_self_path(v, path)?
-            {
-                self.copy_self(p.base, n, at, regions)?;
-                continue;
+            if let lf::TypeRef::Path(path) = written {
+                if is_self_path(v, path)? {
+                    self.copy_self(p.base, n, at, regions)?;
+                    continue;
+                }
             }
             let node = self.node(p.ty)?;
             if matches!(node, PNode::Opaque(_, _) | PNode::Alias { .. }) {
@@ -1437,31 +1437,33 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
         let (_, _, segs, pat) = super::types::path_texts_of(v, path, true).map_err(|_| LifeRefusal::Form)?;
         let mut root_args = Covariant::new(CapVec::<Option<Region>>::new(), alloc);
         let parenthesized = segs.last().is_some_and(|s| s.parenthesized);
-        if let Some(last) = segs.last()
-            && last.has_args
-            && !last.parenthesized
-        {
-            for &row in v.rows(last.args)? {
-                if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(row)? {
-                    if bound.contains(&v.name(nm)?) {
-                        with alloc = alloc { root_args.push(None); }
-                    } else {
-                        let r = self.site_region(v, Some(nm), mode, pat)?;
-                        with alloc = alloc { root_args.push(Some(r)); }
+        if let Some(last) = segs.last() {
+            if last.has_args
+                && !last.parenthesized
+            {
+                for &row in v.rows(last.args)? {
+                    if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(row)? {
+                        if bound.contains(&v.name(nm)?) {
+                            with alloc = alloc { root_args.push(None); }
+                        } else {
+                            let r = self.site_region(v, Some(nm), mode, pat)?;
+                            with alloc = alloc { root_args.push(Some(r)); }
+                        }
                     }
                 }
             }
         }
         if root_args.is_empty()
             && !parenthesized
-            && let Ok(declared) = self.lifetimes_of(found_key)
         {
-            for _ in 0..declared {
-                let r = self.elided(mode, at)?;
-                if mode == Elide::Input {
-                    self.record_used(r);
+            if let Ok(declared) = self.lifetimes_of(found_key) {
+                for _ in 0..declared {
+                    let r = self.elided(mode, at)?;
+                    if mode == Elide::Input {
+                        self.record_used(r);
+                    }
+                    with alloc = alloc { root_args.push(Some(r)); }
                 }
-                with alloc = alloc { root_args.push(Some(r)); }
             }
         }
         Ok(root_args)
@@ -1543,11 +1545,12 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                 let mut bound_lists = Covariant::new(CapVec::<tc::List>::new(), alloc);
                 with alloc = alloc { bound_lists.push(tv.list(head::BOUNDS)); }
                 for &row in tv.rows(tv.list(head::WHERE))? {
-                    if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)?
-                        && let lf::TypeRef::Path(sp) = tv.ty(ty)?
-                        && is_self_path(tv, sp)?
-                    {
-                        with alloc = alloc { bound_lists.push(bounds); }
+                    if let lf::WherePred::Type { ty, bounds, .. } = lf::WherePred::decode(row)? {
+                        if let lf::TypeRef::Path(sp) = tv.ty(ty)? {
+                            if is_self_path(tv, sp)? {
+                                with alloc = alloc { bound_lists.push(bounds); }
+                            }
+                        }
                     }
                 }
                 for bl in bound_lists.iter().copied() {
@@ -1581,13 +1584,14 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                                     return Ok(());
                                 };
                                 let mut sub_args = Covariant::new(CapVec::<Option<Region>>::new(), alloc);
-                                if let Some(blast) = bsegs.last()
-                                    && blast.has_args
-                                    && !blast.parenthesized
-                                {
-                                    for &arow in tv.rows(blast.args)? {
-                                        if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(arow)? {
-                                            with alloc = alloc { sub_args.push(resolve_lt(nm, &sub_bound)?); }
+                                if let Some(blast) = bsegs.last() {
+                                    if blast.has_args
+                                        && !blast.parenthesized
+                                    {
+                                        for &arow in tv.rows(blast.args)? {
+                                            if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(arow)? {
+                                                with alloc = alloc { sub_args.push(resolve_lt(nm, &sub_bound)?); }
+                                            }
                                         }
                                     }
                                 }
@@ -1652,9 +1656,7 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
             Ok(TraitObjDefault::Unknown)
         } else if found_bounds.is_empty() {
             Ok(TraitObjDefault::Resolved(Region::Static))
-        } else if found_bounds.len() == 1
-            && let Some(&one) = found_bounds.first()
-        {
+        } else if let &[one] = found_bounds.as_slice() {
             Ok(TraitObjDefault::Resolved(one))
         } else {
             Ok(TraitObjDefault::Unknown)
@@ -1836,10 +1838,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -1956,10 +1958,10 @@ impl<'c, 'n, S: NamesSource<'n>> Reader<'c, 'n, S> {
                         lt_names.push(av.name(name)?);
                     },
                     lf::GenericParam::Type { name, default, .. } => {
-                        if pos >= written_pos_args
-                            && let Some(def_ty) = default
-                        {
-                            with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                        if pos >= written_pos_args {
+                            if let Some(def_ty) = default {
+                                with alloc = alloc { todo.push((def_ty, elide_bound)); }
+                            }
                         }
                         with alloc = self.alloc { self.params.push(Name(av.name(name)?)); }
                         pos += 1;
@@ -2377,15 +2379,17 @@ fn variances<'n, S: NamesSource<'n>>(r: &mut Reader<'_, 'n, S>,v: &ZirBodyView<'
         match v.ty(t)? {
             lf::TypeRef::Never => {}
             lf::TypeRef::Ref { mutbl, lifetime, inner, .. } => {
-                if let Some(name) = lifetime
-                    && !bound.contains(&v.name(name)?)
-                    && let Some(Region::Named(i)) = r.written(v, name)?
-                    && let Some(s) = seen.as_mut_slice().get_mut(i as usize)
-                {
-                    match at {
-                        Variance::Co => s.0 = true,
-                        Variance::Contra => s.1 = true,
-                        Variance::In => s.2 = true,
+                if let Some(name) = lifetime {
+                    if !bound.contains(&v.name(name)?) {
+                        if let Some(Region::Named(i)) = r.written(v, name)? {
+                            if let Some(s) = seen.as_mut_slice().get_mut(i as usize) {
+                                match at {
+                                    Variance::Co => s.0 = true,
+                                    Variance::Contra => s.1 = true,
+                                    Variance::In => s.2 = true,
+                                }
+                            }
+                        }
                     }
                 }
                 with alloc = alloc { todo.push((inner, under(at, of_mut(mutbl)))); }

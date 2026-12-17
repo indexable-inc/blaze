@@ -525,10 +525,10 @@ impl Par for ScratchSerial {
             work(erased.handle());
         });
         frame.trim(0);
-        if let Ok(mut call_slot) = self.call_frame.try_borrow_mut()
-            && let Some(call_frame) = call_slot.as_mut()
-        {
-            call_frame.trim(0);
+        if let Ok(mut call_slot) = self.call_frame.try_borrow_mut() {
+            if let Some(call_frame) = call_slot.as_mut() {
+                call_frame.trim(0);
+            }
         }
         Scratch::Reset
     }

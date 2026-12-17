@@ -63,7 +63,7 @@ impl core::fmt::Display for PersonalityError {
     }
 }
 
-impl core::error::Error for PersonalityError {}
+impl std::error::Error for PersonalityError {}
 
 /// The fn every unwind entry of the program's code names as its personality routine, from
 /// `names` and the program's lang crates `lang_crates`: `None` for a program built

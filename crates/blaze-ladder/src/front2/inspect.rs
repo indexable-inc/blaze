@@ -195,7 +195,7 @@ impl fmt::Display for InspectError {
     }
 }
 
-impl core::error::Error for InspectError {}
+impl std::error::Error for InspectError {}
 
 /// Mapping from `blaze_typeck::Name` hashes back to identifier text collected from the source
 /// file and body lowering tables.
@@ -257,12 +257,12 @@ impl<'s, A: Allocator + Copy> NameTable<'s, A> {
                                 break;
                             }
                         }
-                        if j > r_start
-                            && let Some(raw_ident) = source.get(r_start..j)
-                        {
-                            table.insert(Name::of(raw_ident), raw_ident);
-                            i = j;
-                            continue;
+                        if j > r_start {
+                            if let Some(raw_ident) = source.get(r_start..j) {
+                                table.insert(Name::of(raw_ident), raw_ident);
+                                i = j;
+                                continue;
+                            }
                         }
                     }
                     table.insert(Name::of(ident), ident);
@@ -288,10 +288,10 @@ pub struct TypeFmtCx<'a, 'n, S: NamesSource<'n>, A: Allocator> {
 
 impl<'a, 'n, S: NamesSource<'n>, A: Allocator> TypeFmtCx<'a, 'n, S, A> {
     fn spell(&self, name: Name) -> Option<&str> {
-        if let Some(s) = self.spelling
-            && let Ok(text) = s.get(name)
-        {
-            return Some(text);
+        if let Some(s) = self.spelling {
+            if let Ok(text) = s.get(name) {
+                return Some(text);
+            }
         }
         self.name_table.get(name)
     }
@@ -307,11 +307,11 @@ impl<'a, 'n, S: NamesSource<'n>, A: Allocator> TypeFmtCx<'a, 'n, S, A> {
 
     fn write_item_short<B: Allocator>(&self, key: ItemKey, out: &mut OwnString<B>) {
         if let Some(Origin::Member { container, name, .. }) = self.keys.origin(key) {
-            if let Some(c_lib) = self.keys.library_in(self.names, *container)
-                && let Some(c_name) = self.names.name_of(c_lib)
-            {
-                out.push_str(c_name);
-                out.push_str("::");
+            if let Some(c_lib) = self.keys.library_in(self.names, *container) {
+                if let Some(c_name) = self.names.name_of(c_lib) {
+                    out.push_str(c_name);
+                    out.push_str("::");
+                }
             }
             out.push_str(name);
             return;
@@ -516,31 +516,30 @@ where
                     }
                     PNode::Adt(key, args) => {
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push('<');
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push('<');
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::FnDef(key, args) => {
                         out.push_str("fn ");
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push_str("::<");
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push_str("::<");
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::FnPtr(list, header) => {
                         write_fn_ptr_header(header, out);
                         out.push_str("fn(");
-                        if let Ok(items) = tys.list(list)
-                            && let Some((&ret, inputs)) = items.split_last()
-                        {
+                        if let Ok([inputs @ .., ret]) = tys.list(list) {
+                            let ret = *ret;
                             let is_unit = matches!(
                                 tys.node(ret),
                                 Ok(PNode::Tuple(l)) if l.len == 0
@@ -592,18 +591,17 @@ where
                     PNode::Opaque(key, args) => {
                         out.push_str("impl ");
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push('<');
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push('<');
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::Alias { trait_, name, args } => {
-                        if let Ok(arg_slice) = tys.list(args)
-                            && let Some((&self_ty, rest)) = arg_slice.split_first()
-                        {
+                        if let Ok([self_ty, rest @ ..]) = tys.list(args) {
+                            let self_ty = *self_ty;
                             out.push('<');
                             stack.push(FmtOp::Name { name, fallback_index: 0 });
                             stack.push(FmtOp::Static(">::"));
@@ -629,12 +627,12 @@ where
                     }
                     PNode::ExTrait(key, args) => {
                         cx.write_item_short(key, out);
-                        if let Ok(arg_slice) = tys.list(args)
-                            && !arg_slice.is_empty()
-                        {
-                            out.push('<');
-                            stack.push(FmtOp::Static(">"));
-                            push_joined(stack, arg_slice, ", ");
+                        if let Ok(arg_slice) = tys.list(args) {
+                            if !arg_slice.is_empty() {
+                                out.push('<');
+                                stack.push(FmtOp::Static(">"));
+                                push_joined(stack, arg_slice, ", ");
+                            }
                         }
                     }
                     PNode::ExProj { name, term, .. } => {
@@ -725,9 +723,7 @@ fn format_const_value<B: Allocator>(tys: PTys<'_>, ty: PTy, bits: u128, out: &mu
     match tys.node(ty) {
         Ok(PNode::Bool) => out.push_str(if bits != 0 { "true" } else { "false" }),
         Ok(PNode::Char) => {
-            if let Ok(code) = u32::try_from(bits)
-                && let Some(ch) = char::from_u32(code)
-            {
+            if let Some(ch) = u32::try_from(bits).map_or(None, char::from_u32) {
                 let _ = write!(out, "'{ch}'");
             } else {
                 let _ = write!(out, "{bits}");
@@ -900,7 +896,7 @@ fn find_return_hole_offset(item_text: &str, header_end: usize, error_arg_only: b
                     .is_some_and(|c| !c.is_ascii_alphanumeric() && *c != b'_');
             let after_ok = ret_bytes
                 .get(p + 5)
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+                .map_or(true, |c| !c.is_ascii_alphanumeric() && *c != b'_');
             if before_ok && after_ok {
                 scan_end = p;
                 break;
@@ -925,7 +921,7 @@ fn find_return_hole_offset(item_text: &str, header_end: usize, error_arg_only: b
                         .is_some_and(|c| !c.is_ascii_alphanumeric() && *c != b'_');
                 let next_ok = ret_bytes
                     .get(j + 1)
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+                    .map_or(true, |c| !c.is_ascii_alphanumeric() && *c != b'_');
                 if prev_ok && next_ok {
                     return Some(ret_start + j + 1);
                 }
@@ -1203,7 +1199,7 @@ where
         let (Ok(start), Ok(end)) = (usize::try_from(match_range.start), usize::try_from(match_range.end)) else {
             continue;
         };
-        if item_text.get(start..end).is_none_or(|s| !s.trim_end().ends_with('?')) {
+        if item_text.get(start..end).map_or(true, |s| !s.trim_end().ends_with('?')) {
             continue;
         }
         let Some(arg_slice) = body_view.expr_lists.get(args.range()) else { continue };
@@ -1238,23 +1234,24 @@ where
         }
         // Skip `let pat: ConcreteTy = ...` when the annotation has no `_` hole.
         for stmt in body_view.stmts {
-            if let Stmt::Let { pat, ty: Some(ann_ty), .. } = *stmt
-                && !has_infer_hole(body_view.types, ann_ty, alloc)
-            {
-                with alloc = scratch { mark_pat_tree(body_view, pat, skip_pat) };
+            if let Stmt::Let { pat, ty: Some(ann_ty), .. } = *stmt {
+                if !has_infer_hole(body_view.types, ann_ty, alloc) {
+                    with alloc = scratch { mark_pat_tree(body_view, pat, skip_pat) };
+                }
             }
         }
         // Skip explicitly typed closure parameters.
         for expr in body_view.exprs {
-            if let Expr::Closure { params, param_tys, .. } = *expr
-                && let Some(p_slice) = body_view.pat_lists.get(params.range())
-                && let Some(t_slice) = body_view.opt_types.get(param_tys.range())
-            {
-                for (&p, &opt_ty) in p_slice.iter().zip(t_slice.iter()) {
-                    if let Some(ann_ty) = opt_ty
-                        && !has_infer_hole(body_view.types, ann_ty, alloc)
-                    {
-                        with alloc = scratch { mark_pat_tree(body_view, p, skip_pat) };
+            if let Expr::Closure { params, param_tys, .. } = *expr {
+                if let Some(p_slice) = body_view.pat_lists.get(params.range()) {
+                    if let Some(t_slice) = body_view.opt_types.get(param_tys.range()) {
+                        for (&p, &opt_ty) in p_slice.iter().zip(t_slice.iter()) {
+                            if let Some(ann_ty) = opt_ty {
+                                if !has_infer_hole(body_view.types, ann_ty, alloc) {
+                                    with alloc = scratch { mark_pat_tree(body_view, p, skip_pat) };
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1266,10 +1263,10 @@ where
             }
             let Pat::Bind { name, sub, ty: written_ty, .. } = *pat else { continue };
             // Skip typed union patterns like `a: ErrA => ...`.
-            if let Some(wt) = written_ty
-                && !has_infer_hole(body_view.types, wt, alloc)
-            {
-                continue;
+            if let Some(wt) = written_ty {
+                if !has_infer_hole(body_view.types, wt, alloc) {
+                    continue;
+                }
             }
             let Some(ident) = cx.spell(name) else { continue };
             if ident == "_" {
@@ -1521,31 +1518,33 @@ fn write_default_field_entry<'a, 'n, S, A>(
     if let Some(et) = expr_ty {
         match checked_tys.node(et) {
             Ok(PNode::Record(schema, fields_list)) => {
-                if let Some(names) = checked_tys.record_names(schema)
-                    && let Some(&nm) = names.get(field_idx)
-                    && let Some(spelled) = cx.spell(nm)
-                {
-                    out.push_str(spelled);
-                    name_written = true;
+                if let Some(names) = checked_tys.record_names(schema) {
+                    if let Some(&nm) = names.get(field_idx) {
+                        if let Some(spelled) = cx.spell(nm) {
+                            out.push_str(spelled);
+                            name_written = true;
+                        }
+                    }
                 }
-                if let Ok(list) = checked_tys.list(fields_list)
-                    && let Some(&ty) = list.get(field_idx)
-                {
-                    fallback_ty = Some((checked_tys, ty));
+                if let Ok(list) = checked_tys.list(fields_list) {
+                    if let Some(&ty) = list.get(field_idx) {
+                        fallback_ty = Some((checked_tys, ty));
+                    }
                 }
             }
             Ok(PNode::Adt(adt_key, _)) => {
                 if let Some(adt) = cx.store.adts.get(&adt_key) {
                     let variant_idx = find_expr_variant(checked, eid).unwrap_or(0);
-                    if let Some(variant) = adt.variants.get(variant_idx)
-                        && let Some(fields) = adt.fields.get(variant.fields.range())
-                        && let Some(field) = fields.get(field_idx)
-                    {
-                        if let Some(spelled) = cx.spell(field.name) {
-                            out.push_str(spelled);
-                            name_written = true;
+                    if let Some(variant) = adt.variants.get(variant_idx) {
+                        if let Some(fields) = adt.fields.get(variant.fields.range()) {
+                            if let Some(field) = fields.get(field_idx) {
+                                if let Some(spelled) = cx.spell(field.name) {
+                                    out.push_str(spelled);
+                                    name_written = true;
+                                }
+                                fallback_ty = Some((cx.store.tys.view(), field.ty));
+                            }
                         }
-                        fallback_ty = Some((cx.store.tys.view(), field.ty));
                     }
                 }
             }
@@ -1564,11 +1563,11 @@ fn write_default_field_entry<'a, 'n, S, A>(
             return;
         }
     }
-    if let Some((tys_view, ty)) = fallback_ty
-        && !matches!(tys_view.node(ty), Ok(PNode::Error | PNode::Infer))
-    {
-        out.push_str(": ");
-        format_ty_in(tys_view, ty, cx, out, alloc);
+    if let Some((tys_view, ty)) = fallback_ty {
+        if !matches!(tys_view.node(ty), Ok(PNode::Error | PNode::Infer)) {
+            out.push_str(": ");
+            format_ty_in(tys_view, ty, cx, out, alloc);
+        }
     }
 }
 
@@ -1633,10 +1632,10 @@ where
     if has_leading_keyword(head_prefix, "const") {
         sig.push_str("const ");
     }
-    if let Some(head) = cx.store.fns.get(&owner)
-        && head.header.safety == Safety::Unsafe
-    {
-        sig.push_str("unsafe ");
+    if let Some(head) = cx.store.fns.get(&owner) {
+        if head.header.safety == Safety::Unsafe {
+            sig.push_str("unsafe ");
+        }
     }
     sig.push_str("fn ");
     sig.push_str(fn_name);
@@ -1861,10 +1860,10 @@ pub fn inspect_source<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<InspectOutput<A>, InspectError> {
     let detailed = inspect_source_detailed(source, edition, filter_item, opts, store_alloc, alloc)?;
-    if detailed.output.items.is_empty()
-        && let Some(message) = detailed.first_failure
-    {
-        return Err(InspectError::CheckFailed { message });
+    if detailed.output.items.is_empty() {
+        if let Some(message) = detailed.first_failure {
+            return Err(InspectError::CheckFailed { message });
+        }
     }
     Ok(detailed.output)
 }

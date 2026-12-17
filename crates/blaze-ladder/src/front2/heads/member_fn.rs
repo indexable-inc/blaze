@@ -388,11 +388,11 @@ using alloc: Alloc<'a>
                     expect_param = false;
                 }
                 CONST_KW if angle_depth == 1 && paren_depth == 0 && expect_param => {
-                    if let Some(&nt) = toks.0.get(i + 1)
-                        && nt.kind == IDENT
-                    {
-                        generic_args.0.push(word(nt));
-                        i += 1;
+                    if let Some(&nt) = toks.0.get(i + 1) {
+                        if nt.kind == IDENT {
+                            generic_args.0.push(word(nt));
+                            i += 1;
+                        }
                     }
                     expect_param = false;
                 }

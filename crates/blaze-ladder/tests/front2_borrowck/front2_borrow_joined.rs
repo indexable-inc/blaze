@@ -111,7 +111,7 @@ fn a_projection_tied_to_two_joined_positions_is_a_recorded_stricter_step() {
     for n in ["two", "statics"] {
         let (codes, refused) = of(n);
         assert!(codes.is_empty(), "ORACLE `{n}`: rustc accepts it; no finding may be reported: {codes:?} {refused:?}");
-        assert!(refused.as_ref().is_none_or(is_joined_step), "`{n}`: clean, or refused by the joined step only: {refused:?}");
+        assert!(refused.as_ref().map_or(true, is_joined_step), "`{n}`: clean, or refused by the joined step only: {refused:?}");
     }
 
     let (codes, refused) = of("one");

@@ -109,9 +109,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         -> Filled<'n, usize>
     {
         use blaze_core::wait::Clock as _;
-        if let Some(&i) = self.rows.by_key.get().0.get(&key)
-            && self.rows.is_checked(i as usize)
-        {
+        if self.rows.by_key.get().0.get(&key).is_some_and(|&i| self.rows.is_checked(i as usize)) {
             return Err(LazyRefusal::AskedTwice { key });
         }
         self.last_check_timings = crate::seam::CheckTimings::default();
@@ -252,7 +250,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             match node {
                 tc::PNode::Adt(k, _) if !self.store.adts.contains_key(&k) => adts.push(k),
                 tc::PNode::Dynamic(list) => {
-                    if let Some(k) = tc::object_principal(types, list) && !self.objects.contains_key(&k) {
+                    if let Some(k) = tc::object_principal(types, list).filter(|k| !self.objects.contains_key(k)) {
                         objects.push(k);
                     }
                 }
@@ -558,11 +556,11 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             } else {
                 self.make_want(Want::Impl(container), checker_of(container), asker)?;
             }
-            if let Some(imp) = self.store.impls.get(&checker_of(container))
-                && let Some(trait_) = imp.trait_
-                && let Some(lib) = self.front.keys.library_in(self.front.names, trait_)
+            if let Some(trait_) = self.store.impls.get(&checker_of(container)).and_then(|imp| imp.trait_)
             {
-                self.make_want(Want::Members(lib), trait_, asker)?;
+                if let Some(lib) = self.front.keys.library_in(self.front.names, trait_) {
+                    self.make_want(Want::Members(lib), trait_, asker)?;
+                }
             }
             if self.store.made(want) {
                 return Ok(());
@@ -582,22 +580,22 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             });
             // Parent wants above are already satisfied. Claim directly: a
             // separate probe would wait and read the backing store twice.
-            if !crate::front2::tables::seeds::of_the_body(&self.store, want)
-                && let Ok(cell) = crate::front2::tables::head::cell_of(self.front.names, want)
-            {
-                let key = crate::front2::tables::head::want_bytes(cell);
-                match shared.claim_head_guard_for(cell, &key) {
-                    super::shared::HeadGuardOutcome::Hit(hit) => {
-                        super::file_shared_cell(self.front.names, cell, &hit, &self.store, &self.front.keys, import_cache, alloc)
-                            .map_err(|error| shared_failed(self, "importing", cell, error))?;
-                        if self.store.made(want) {
-                            return Ok(());
+            if !crate::front2::tables::seeds::of_the_body(&self.store, want) {
+                if let Ok(cell) = crate::front2::tables::head::cell_of(self.front.names, want) {
+                    let key = crate::front2::tables::head::want_bytes(cell);
+                    match shared.claim_head_guard_for(cell, &key) {
+                        super::shared::HeadGuardOutcome::Hit(hit) => {
+                            super::file_shared_cell(self.front.names, cell, &hit, &self.store, &self.front.keys, import_cache, alloc)
+                                .map_err(|error| shared_failed(self, "importing", cell, error))?;
+                            if self.store.made(want) {
+                                return Ok(());
+                            }
                         }
+                        super::shared::HeadGuardOutcome::Claimed(guard) => {
+                            _head_guard = Some(guard);
+                        }
+                        super::shared::HeadGuardOutcome::TimedOut => {}
                     }
-                    super::shared::HeadGuardOutcome::Claimed(guard) => {
-                        _head_guard = Some(guard);
-                    }
-                    super::shared::HeadGuardOutcome::TimedOut => {}
                 }
             }
         }
@@ -648,10 +646,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     let cacheable = self.store.maps.const_proofs.is_none()
                         && !self.store.maps.qpaths.borrow().is_leaf(c)
                         && !self.store.maps.inherents.borrow().has(c);
-                    if cacheable
-                        && let Some(ref shared) = shared
-                        && let Some((bits, ty)) = shared.get_const_bit(c)
-                    {
+                    if let Some((bits, ty)) = shared.as_ref().filter(|_| cacheable).and_then(|shared| shared.get_const_bit(c)) {
                         self.store.maps.file_bits_with_ty(c, bits, ty);
                         continue;
                     }
@@ -661,12 +656,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                         let _ = core::fmt::write(&mut why, format_args!("{asker} asked {want:?}: the constant {c:x} its head names: {e:?}"));
                         return Err(LazyRefusal::Head { item: self.refused_shown(item), why: why.as_str().into() });
                     }
-                    if cacheable
-                        && let Some(ref shared) = shared
-                        && let Some(&bits) = self.store.maps.const_bits.get(&c)
+                    if let Some(shared) = shared.as_ref().filter(|_| cacheable)
                     {
-                        let ty = self.store.maps.const_tys.get(&c).copied();
-                        shared.put_const_bit(c, bits, ty);
+                        if let Some(&bits) = self.store.maps.const_bits.get(&c) {
+                            let ty = self.store.maps.const_tys.get(&c).copied();
+                            shared.put_const_bit(c, bits, ty);
+                        }
                     }
                 }
                 Ok(()) => {
@@ -738,9 +733,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }),
             _ => None,
         };
-        if let Some((trait_, trait_lib)) = trait_members
-            && !self.store.made(Want::Members(trait_lib))
-        {
+        if let Some((trait_, trait_lib)) = trait_members.filter(|&(_, lib)| !self.store.made(Want::Members(lib))) {
             self.make_want(Want::Members(trait_lib), trait_, "row (trait members for impl method)")?;
         }
         Ok(())
@@ -761,11 +754,9 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn make_located_row(&mut self, key: ItemKey, of_trait: bool) -> Result<usize, LazyRefusal> {
         let shared = self.shared();
         let cacheable_row = self.is_non_local_fn_key(key) && self.export_override_crates.is_empty();
-        if cacheable_row
-            && let Some(ref shared) = shared
-            && let Some(facts) = shared.get_fn_row_facts(key, of_trait)
-            && facts.kind != FnKind::Foreign
-        {
+        if let Some(facts) = shared.as_ref().filter(|_| cacheable_row)
+            .and_then(|shared| shared.get_fn_row_facts(key, of_trait))
+            .filter(|facts| facts.kind != FnKind::Foreign) {
             if facts.kind == FnKind::Ctor {
                 if self.store.ctors.contains_key(&key) {
                     let build = BuildAbi { abi: facts.abi, nounwind: facts.nounwind };
@@ -817,9 +808,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             // A ctor is a safe Rust fn (head_abi.rs `head_abi`, the one home): unwinding, never
             // nounwind, never tracked.
             let ctor = head_abi(self.front.names, &self.store, key, || Box::from(path.as_str())).map_err(&refuse)?;
-            if cacheable_row
-                && let Some(ref shared) = shared
-            {
+            if let Some(shared) = shared.as_ref().filter(|_| cacheable_row) {
                 let _ = shared.put_fn_row_facts(
                     key,
                     of_trait,
@@ -863,9 +852,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let local = |why: crate::front2::panic_entry::Refused| Front2Refusal::Attrs { function: Box::from(path.as_str()), why: why.form().into() };
         let foreign = foreign.or_else(|| crate::front2::panic_entry::local_abi(&self.store, key));
         if let Some(llvm) = seam_rules::llvm_row(foreign, symbols.link_name.as_deref(), &path).map_err(&refuse)? {
-            if cacheable_row
-                && let Some(ref shared) = shared
-            {
+            if let Some(shared) = shared.as_ref().filter(|_| cacheable_row) {
                 let _ = shared.put_fn_row_facts(
                     key,
                     of_trait,
@@ -898,16 +885,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // `fn_abi`), which the builder asks at the call, before that fn is called: its head is
         // made here, with the declaration's row (no check of the caller made it: the caller
         // names the declaration alone).
-        if alloc_shim.is_some()
-            && let Some(default) = crate::front2::alloc_shim::bound(self.front.names, &self.front.index, &self.store, key, alloc)
-            && !self.store.fns.contains_key(&default)
-        {
+        if let Some(default) = alloc_shim.and_then(|_| {
+            crate::front2::alloc_shim::bound(self.front.names, &self.front.index, &self.store, key, alloc)
+        }).filter(|default| !self.store.fns.contains_key(default)) {
             let (_, want) = self.target_of(default)?;
             self.make_want(want, default, "row (an allocator declaration's bound fn)")?;
         }
-        if let Some(def) = export_def
-            && !self.store.fns.contains_key(&def)
-        {
+        if let Some(def) = export_def.filter(|def| !self.store.fns.contains_key(def)) {
             let (_, want) = self.target_of(def)?;
             self.make_want(want, def, "row (an extern declaration's exported Rust fn)")?;
         }
@@ -952,13 +936,9 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let own = head_abi(self.front.names, &self.store, key, || Box::from(path.as_str())).map_err(&refuse)?;
         // `#[rustc_nounwind]` makes any fn nounwind (core/src/panicking.rs:88-92), as tabled.rs.
         let build = BuildAbi { abi: own.abi, nounwind: own.nounwind || symbols.nounwind };
-        if cacheable_row
-            && foreign.is_none()
-            && !panic_entry
-            && alloc_shim.is_none()
-            && export_def.is_none()
-            && let Some(ref shared) = shared
-        {
+        if let Some(shared) = shared.as_ref().filter(|_| {
+            cacheable_row && foreign.is_none() && !panic_entry && alloc_shim.is_none() && export_def.is_none()
+        }) {
             let _ = shared.put_fn_row_facts(
                 key,
                 of_trait,
@@ -1192,10 +1172,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 let start = self.adt_scanned_tys.min(total);
                 if start < total {
                     for n in store_view.nodes().skip(start) {
-                        if let tc::PNode::Adt(k, _) = n
-                            && !self.store.adts.contains_key(k)
-                        {
-                            missing.push(*k);
+                        if let tc::PNode::Adt(k, _) = n {
+                            if !self.store.adts.contains_key(k) {
+                                missing.push(*k);
+                            }
                         }
                     }
                 }
@@ -1275,10 +1255,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             // An impl's fn: its own signature, now that its impl's head filed it (heads/
             // member_fn.rs `member_fn_want`, the check's rule). No head filed under `k` after
             // this is refused where it is needed, by name (the build's `NoAbi`).
-            if !self.store.fns.contains_key(&k)
-                && let Some(own) = crate::front2::heads::member_fn_want(names, &self.front.keys, k)
-            {
-                self.make_want(own, k, "async_rows (a lang fn of an impl)")?;
+            if !self.store.fns.contains_key(&k) {
+                if let Some(own) = crate::front2::heads::member_fn_want(names, &self.front.keys, k) {
+                    self.make_want(own, k, "async_rows (a lang fn of an impl)")?;
+                }
             }
         }
         // Each one's row, as a callee's: the build resolves the call it makes by the fn's row
@@ -1371,8 +1351,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 self.make_want(want, checker_of(lib), "deref_and_index_rows (Deref/Index trait members)")?;
             }
             if let Some(k) = self.front.keys.filed_member(checker_of(lib), MemberKind::Fn, method_name)
-                && self.store.fns.contains_key(&k)
-            {
+                .filter(|k| self.store.fns.contains_key(k)) {
                 self.row(k, true)?;
             }
         }
@@ -1407,9 +1386,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let shared = self.shared();
         let mut to_eval: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for k in to_locate {
-            if let Some(ref shared) = shared
-                && let Some(record) = shared.get_pure_const(k)
-            {
+            if let Some(record) = shared.as_ref().and_then(|shared| shared.get_pure_const(k)) {
                 self.locate_record_statics(&record);
                 self.file_const(k, record);
                 continue;
@@ -1422,7 +1399,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         for k in to_eval {
             let result = eval_const(&mut self.records(true), k);
             let record = result.map_err(|why| LazyRefusal::Const { constant: self.refused_shown(k), why })?;
-            if let Some(ref shared) = shared && !self.record_has_foreign_static(&record) {
+            if let Some(shared) = shared.as_ref().filter(|_| !self.record_has_foreign_static(&record)) {
                 shared.put_pure_const(k, &record);
             }
             self.file_const(k, record);
@@ -1522,9 +1499,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// so a body can file its roots only after all relocations are ready.
     fn load_static(&mut self, item: ItemKey) -> Result<(blaze_build::StaticItem, Option<DataRecord<Global>>), LazyRefusal> {
         let shared = self.shared();
-        if let Some(ref shared) = shared
-            && let Some((record, kind)) = shared.get_pure_static(item)
-        {
+        if let Some((record, kind)) = shared.as_ref().and_then(|shared| shared.get_pure_static(item)) {
             self.locate_record_statics(&record);
             return Ok((kind, Some(record)));
         }
@@ -1619,11 +1594,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let start = self.object_scanned_tys.min(total);
             if start < total {
                 for n in store_view.nodes().skip(start) {
-                    if let tc::PNode::Dynamic(l) = *n
-                        && let Some(k) = tc::object_principal(store_view, l)
-                        && !self.objects.contains_key(&k)
-                    {
-                        asked.push(k);
+                    if let tc::PNode::Dynamic(l) = *n {
+                        if let Some(k) = tc::object_principal(store_view, l) {
+                            if !self.objects.contains_key(&k) {
+                                asked.push(k);
+                            }
+                        }
                     }
                 }
             }

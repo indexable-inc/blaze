@@ -173,7 +173,7 @@ impl fmt::Display for ToolchainImageError {
     }
 }
 
-impl core::error::Error for ToolchainImageError {}
+impl std::error::Error for ToolchainImageError {}
 
 /// Staged entry inside [`ToolchainImageBuilder`]. Stores zero allocator handles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

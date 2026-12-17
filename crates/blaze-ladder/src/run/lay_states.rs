@@ -80,10 +80,10 @@ pub(super) fn unchecked_owner<P: FrontEnd>(program: &P, asking: usize, owner: It
 /// the seam did not normalize names its why (the seam's `last_projection`: the trait, `Self`'s
 /// form, the solver's error; rule 19), as make_one.rs `build_refusal` names it.
 fn build_error<P: FrontEnd>(program: &P, function: Named, error: BuildError, range: Option<blaze_typeck::Range>) -> RunError {
-    if let BuildError::Projection { .. } = error
-        && let Some(why) = program.last_projection()
-    {
-        return RunError::Projection { function, why };
+    if let BuildError::Projection { .. } = error {
+        if let Some(why) = program.last_projection() {
+            return RunError::Projection { function, why };
+        }
     }
     if let BuildError::CoroutineRecipe { owner, .. } = error {
         return RunError::ItemRefused { function, error, item: owner, path: program.item_named(owner) };
@@ -140,10 +140,10 @@ pub(super) fn roots_of_instance<'a, P: FrontEnd>(
 ) -> Result<blaze_own::Vec<CoroutineOf, Alloc<'a>>, RunError> {
     let name = || program.function(i).named();
     let mut roots = with alloc = alloc { Covariant::new(CapVec::from_slice(args), alloc) };
-    if let Some(list) = extra_args
-        && let Ok(slice) = ground.view().list(list)
-    {
-        with alloc = alloc { roots.extend_from_slice(slice); }
+    if let Some(list) = extra_args {
+        if let Ok(slice) = ground.view().list(list) {
+            with alloc = alloc { roots.extend_from_slice(slice); }
+        }
     }
     if let Some(done) = bodies.checked.get(i).and_then(Option::as_ref).filter(|_| include_body) {
         let exec = published_exec(program, i, done)?;
@@ -509,9 +509,13 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             };
             layout_order(&pending, &mut held_by, alloc)
         };
+        if order.is_err() {
+            if let Some(owner) = unchecked.get() {
+                return Ok(Ordered::Unchecked(owner));
+            }
+        }
         let order = match order {
             Ok(o) => o,
-            Err(_) if let Some(owner) = unchecked.get() => return Ok(Ordered::Unchecked(owner)),
             Err(OrderError::HoldsItself(cycle)) => {
                 let mut path = std::string::String::new();
                 for (n, c) in cycle.iter().enumerate() {

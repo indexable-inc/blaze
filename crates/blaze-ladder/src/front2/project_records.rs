@@ -472,7 +472,7 @@ pub fn index_view_by_chain<'n>(
         if !body_fits_kind(body, kind) {
             return Err(ChainError::NotItsKind { file, entry, found: kind, body });
         }
-        if only_entries.is_none_or(|wanted| wanted.binary_search(&entry).is_ok()) {
+        if only_entries.map_or(true, |wanted| wanted.binary_search(&entry).is_ok()) {
             let id = chain(view, idx);
             with alloc = alloc { rows.push((file, id, entry, body)); }
         }

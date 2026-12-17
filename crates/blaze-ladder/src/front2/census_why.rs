@@ -283,10 +283,10 @@ pub fn declares_named(input: &str, name: &str) -> bool {
         let mut rest = input;
         while let Some(at) = rest.find(k) {
             let after = rest[at + k.len()..].trim_start();
-            if let Some(tail) = after.strip_prefix(name)
-                && !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            {
-                return true;
+            if let Some(tail) = after.strip_prefix(name) {
+                if !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                    return true;
+                }
             }
             rest = &rest[at + k.len()..];
         }
@@ -300,14 +300,15 @@ pub fn declares_named(input: &str, name: &str) -> bool {
 /// The evidence for `row`, a fn the survey left out (module docs: cases a to d).
 pub fn why_of<'n, 'a>(names: &'n Names<'n>, row: &LeftOut, alloc: Alloc<'a>) -> WhyBlock<'a> {
     let mut block = WhyBlock::new_in(alloc);
-    if let Front2Refusal::Check(CheckFail::Gap { gaps, .. }) = &row.refusal
-        && let Some(Gap::RefusedImpl { impl_, why, .. }) = gaps.first()
-        && why.contains("Resolve(Path(PathError")
-    {
-        with alloc = alloc {
-            header_path(names, *impl_, why, &mut block);
+    if let Front2Refusal::Check(CheckFail::Gap { gaps, .. }) = &row.refusal {
+        if let Some(Gap::RefusedImpl { impl_, why, .. }) = gaps.first() {
+            if why.contains("Resolve(Path(PathError") {
+                with alloc = alloc {
+                    header_path(names, *impl_, why, &mut block);
+                }
+                return block;
+            }
         }
-        return block;
     }
     if let Front2Refusal::Lower(BodyError::Head { item, error: HeadError::Item(_, why) }) = &row.refusal {
         match why.as_ref() {
@@ -840,10 +841,10 @@ fn keys_by_shown<'t, 'a>(names: &Names<'_>, tokens: &[&'t str]) -> Covariant<'a,
                     0 => write!(TextWriter(&mut shown, alloc), "{key:?}"),
                     _ => write!(TextWriter(&mut shown, alloc), "{:?}", checker_of(key)),
                 };
-                if ok.is_ok()
-                    && let Some(t) = tokens.iter().find(|t| **t == shown.as_str())
-                {
-                    out.push((*t, key));
+                if ok.is_ok() {
+                    if let Some(t) = tokens.iter().find(|t| **t == shown.as_str()) {
+                        out.push((*t, key));
+                    }
                 }
             }
         }

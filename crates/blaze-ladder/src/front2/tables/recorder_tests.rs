@@ -81,7 +81,7 @@ fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
     let read = |i: u32| -> (ItemKey, Namespace, &'static str) {
         let at = (i * 7 + i / 5) as usize % NAMES.len();
         // The module and namespace are functions of the name: 37 distinct reads in all.
-        let ns = if at.is_multiple_of(2) { Namespace::Types } else { Namespace::Values };
+        let ns = if at % 2 == 0 { Namespace::Types } else { Namespace::Values };
         (key((at % 3) as u32), ns, NAMES[at])
     };
     let r = Recorder::new(RecorderOpts { alloc: a() });
@@ -231,7 +231,7 @@ fn at_the_read_limit_a_duplicate_cannot_hide_the_next_new_key() {
     let limit = u32::try_from(MOST_READS).expect("read ordinal");
     for i in 0..limit {
         r.read(upstream_head(i));
-        if (i + 1).is_multiple_of(4096) {
+        if (i + 1) % 4096 == 0 {
             let (batch, _) = r.take_item().expect("still within the cap");
             r.reuse_item_buffer(batch);
         }

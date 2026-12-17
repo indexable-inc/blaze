@@ -560,15 +560,15 @@ pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
             };
             let path = copy(&uses[n].written, alloc);
             uses[n].start = Some(Start { abs: false, at: m, path, dollar: None });
-        } else if uses[n].bound != Some(first)
-            && let Some((_, through, abs, dollar)) = named.iter().find(|(b, _, _, _)| *b == first)
-        {
-            // A named import of a block: its path stands for the name (one step: an import
-            // through another block import is read as written there; `use x::x;` names the
-            // `x` outside), its first segment's `$crate` with it.
-            let mut path = copy(through, alloc);
-            with alloc = alloc { path.extend_from_slice(&uses[n].written[1..]) };
-            uses[n].start = Some(Start { abs: *abs, at: module, path, dollar: *dollar });
+        } else if uses[n].bound != Some(first) {
+            if let Some((_, through, abs, dollar)) = named.iter().find(|(b, _, _, _)| *b == first) {
+                // A named import of a block: its path stands for the name (one step: an import
+                // through another block import is read as written there; `use x::x;` names the
+                // `x` outside), its first segment's `$crate` with it.
+                let mut path = copy(through, alloc);
+                with alloc = alloc { path.extend_from_slice(&uses[n].written[1..]) };
+                uses[n].start = Some(Start { abs: *abs, at: module, path, dollar: *dollar });
+            }
         }
     }
     Ok(lookup(paths, module, &uses, name, Ns::Value, alloc)?.map(|hit| hit.target))

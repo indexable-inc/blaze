@@ -449,8 +449,8 @@ pub fn flow_of<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(
     Flow<Alloc<'a>>,
-    impl core::ops::Deref<Target = [ParamOrigin]> + use<'a>,
-    Option<impl core::ops::DerefMut<Target = [(Origin, External)]> + use<'a>>,
+    blaze_own::Vec<ParamOrigin, Alloc<'a>>,
+    Option<blaze_own::Vec<(Origin, External), Alloc<'a>>>,
     Option<Refusal>,
 ), Refusal> {
     // With each flow, its placeholders for the body's type parameters (blaze-borrow
@@ -686,11 +686,11 @@ pub fn classify_closure_env_use<'a>(
                     return ClosureEnvUse::Unknown;
                 };
                 for sc in def.supertraits.iter() {
-                    if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc
-                        && tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(tys.node(f), Ok(tc::PNode::Param(0))))
-                    {
-                        with alloc = alloc {
-                            stack.0.push(sup);
+                    if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc {
+                        if tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(tys.node(f), Ok(tc::PNode::Param(0)))) {
+                            with alloc = alloc {
+                                stack.0.push(sup);
+                            }
                         }
                     }
                 }
@@ -709,68 +709,70 @@ pub fn classify_closure_env_use<'a>(
             } else {
                 done.expr_ty.get(cur.ix()).copied()
             };
-            if let Some(ty) = adj_ty
-                && let Some(dyn_ty) = peel_to_dyn(tys, ty, facts)
-                && let Ok(tc::PNode::Dynamic(preds_list)) = tys.node(dyn_ty)
-                && let Ok(preds) = tys.list(preds_list)
-            {
-                let mut visited = guard(Vec::new(), alloc);
-                let mut stack = guard(Vec::new(), alloc);
-                let mut saw_fn_once = false;
-                let store_tys = store.tys.view();
-                for &p in preds {
-                    if let Ok(tc::PNode::ExTrait(tr, _)) = tys.node(p) {
-                        if is_fn_or_mut(tr) {
-                            return ClosureEnvUse::FnOrFnMut;
-                        }
-                        if is_fn_once(tr) {
-                            saw_fn_once = true;
-                            continue;
-                        }
-                        if !allow_supertraits {
-                            continue;
-                        }
-                        visited.0.clear();
-                        stack.0.clear();
-                        with alloc = alloc {
-                            stack.0.push(tr);
-                        }
-                        while let Some(t) = stack.0.pop() {
-                            if is_fn_or_mut(t) {
-                                return ClosureEnvUse::FnOrFnMut;
-                            }
-                            if is_fn_once(t) {
-                                saw_fn_once = true;
-                                continue;
-                            }
-                            if facts.trait_relates_nothing(t) || facts.is_auto_trait(t) || visited.0.contains(&t) {
-                                continue;
-                            }
-                            if visited.0.len() >= 64 {
-                                return ClosureEnvUse::Unknown;
-                            }
-                            with alloc = alloc {
-                                visited.0.push(t);
-                            }
-                            let Some(def) = store.trait_defs.probe(t).loaded() else {
-                                return ClosureEnvUse::Unknown;
-                            };
-                            for sc in def.supertraits.iter() {
-                                if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc
-                                    && store_tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(store_tys.node(f), Ok(tc::PNode::Param(0))))
-                                {
+            if let Some(ty) = adj_ty {
+                if let Some(dyn_ty) = peel_to_dyn(tys, ty, facts) {
+                    if let Ok(tc::PNode::Dynamic(preds_list)) = tys.node(dyn_ty) {
+                        if let Ok(preds) = tys.list(preds_list) {
+                            let mut visited = guard(Vec::new(), alloc);
+                            let mut stack = guard(Vec::new(), alloc);
+                            let mut saw_fn_once = false;
+                            let store_tys = store.tys.view();
+                            for &p in preds {
+                                if let Ok(tc::PNode::ExTrait(tr, _)) = tys.node(p) {
+                                    if is_fn_or_mut(tr) {
+                                        return ClosureEnvUse::FnOrFnMut;
+                                    }
+                                    if is_fn_once(tr) {
+                                        saw_fn_once = true;
+                                        continue;
+                                    }
+                                    if !allow_supertraits {
+                                        continue;
+                                    }
+                                    visited.0.clear();
+                                    stack.0.clear();
                                     with alloc = alloc {
-                                        stack.0.push(sup);
+                                        stack.0.push(tr);
+                                    }
+                                    while let Some(t) = stack.0.pop() {
+                                        if is_fn_or_mut(t) {
+                                            return ClosureEnvUse::FnOrFnMut;
+                                        }
+                                        if is_fn_once(t) {
+                                            saw_fn_once = true;
+                                            continue;
+                                        }
+                                        if facts.trait_relates_nothing(t) || facts.is_auto_trait(t) || visited.0.contains(&t) {
+                                            continue;
+                                        }
+                                        if visited.0.len() >= 64 {
+                                            return ClosureEnvUse::Unknown;
+                                        }
+                                        with alloc = alloc {
+                                            visited.0.push(t);
+                                        }
+                                        let Some(def) = store.trait_defs.probe(t).loaded() else {
+                                            return ClosureEnvUse::Unknown;
+                                        };
+                                        for sc in def.supertraits.iter() {
+                                            if let tc::PClause::Trait { trait_: sup, args: sargs } = *sc {
+                                                if store_tys.list(sargs).ok().and_then(|l| l.first().copied()).is_some_and(|f| matches!(store_tys.node(f), Ok(tc::PNode::Param(0)))) {
+                                                    with alloc = alloc {
+                                                        stack.0.push(sup);
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            if saw_fn_once && !behind_ref {
+                                return ClosureEnvUse::FnOnceOnly;
+                            }
+                            return ClosureEnvUse::Unknown;
                         }
                     }
                 }
-                if saw_fn_once && !behind_ref {
-                    return ClosureEnvUse::FnOnceOnly;
-                }
-                return ClosureEnvUse::Unknown;
             }
             let parent = view.exprs.iter().enumerate().find_map(|(ix, expr)| {
                 let pe = tc::ExprId(u32::try_from(ix).ok()?);
@@ -779,16 +781,12 @@ pub fn classify_closure_env_use<'a>(
                     tc::Expr::Ref { operand: inner, .. } if inner == cur => Some((pe, true)),
                     tc::Expr::Call { args, .. } => {
                         let es = view.expr_lists.get(args.range())?;
-                        if es.len() == 1
-                            && es[0] == cur
-                            && let Some(&pty) = done.expr_ty.get(pe.ix())
-                            && let Ok(tc::PNode::Adt(k, _)) = tys.node(pty)
-                            && facts.adt(k).is_some_and(|a| a.is_box)
-                        {
-                            Some((pe, false))
-                        } else {
-                            None
+                        if es != [cur] {
+                            return None;
                         }
+                        let &pty = done.expr_ty.get(pe.ix())?;
+                        let Ok(tc::PNode::Adt(k, _)) = tys.node(pty) else { return None };
+                        facts.adt(k).is_some_and(|a| a.is_box).then_some((pe, false))
                     }
                     _ => None,
                 }

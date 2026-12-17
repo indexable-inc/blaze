@@ -120,7 +120,7 @@ impl Table {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.refusals.as_ref().is_none_or(|v| v.is_empty())
+        self.entries.is_empty() && self.refusals.as_ref().map_or(true, |v| v.is_empty())
     }
 
     pub fn clear(&mut self) {
@@ -422,16 +422,16 @@ pub fn substitute_mapped<'a, H: Heads + ?Sized>(
                     return Ok(None);
                 }
                 let sub_end = out.len();
-                if let Some(edits) = edits.as_deref_mut()
-                    && let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
+                if let Some(edits) = edits.as_deref_mut() {
+                    if let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
                         u32::try_from(sub_start),
                         u32::try_from(sub_end),
                         u32::try_from(c.start),
                         u32::try_from(c.end),
-                    )
-                {
-                    with alloc = edits.get().1 {
-                        edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                    ) {
+                        with alloc = edits.get().1 {
+                            edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
+                        }
                     }
                 }
                 copied = c.end;
@@ -569,10 +569,10 @@ fn find<'n, S: NamesSource<'n>>(
         }
         // A row refused alone (its impl's head made without it: heads.rs `Store::impl_`) is that
         // refusal, by its words, never "no signature row".
-        if !r.store.fns.contains_key(&constant)
-            && let Some(why) = r.store.fn_gaps.get(&constant)
-        {
-            return Err(InherentFail::OwnRow { constant, why: std::format!("{why:?}").into_boxed_str() });
+        if !r.store.fns.contains_key(&constant) {
+            if let Some(why) = r.store.fn_gaps.get(&constant) {
+                return Err(InherentFail::OwnRow { constant, why: std::format!("{why:?}").into_boxed_str() });
+            }
         }
         let head = r.store.fns.get(&constant).ok_or(InherentFail::Type { constant })?;
         let ty = r.store.tys.view().node(head.output).map_err(|_| InherentFail::Type { constant })?;
@@ -588,11 +588,12 @@ fn find<'n, S: NamesSource<'n>>(
     // No inherent constant of that name: check if `e.adt` is an enum with a variant named `e.name`
     // (variants shadow trait associated items, and reading `names.variants` does not lower fields).
     let adt_lib = e.lib.or_else(|| r.keys.library_in(r.names, e.adt));
-    if let Some(lib) = adt_lib
-        && let Some(vs) = r.names.variants(lib)
-        && vs.iter().any(|v| Name::of(v.name) == e.name)
-    {
-        return Ok(None);
+    if let Some(lib) = adt_lib {
+        if let Some(vs) = r.names.variants(lib) {
+            if vs.iter().any(|v| Name::of(v.name) == e.name) {
+                return Ok(None);
+            }
+        }
     }
     // Fall back to associated constants of in-scope traits implemented for `e.adt` (and the
     // enclosing trait impl's trait when `Self::NAME` is written inside a trait impl).
@@ -739,13 +740,12 @@ fn remake_waiting_inner<'n, S: NamesSource<'n>>(
                     match eval_const(r, c) {
                         Ok(()) => continue,
                         Err(err) => {
-                            if let Some((target, out_err)) = propagate_target.as_mut()
-                                && *target == mk
-                                && (err.infra_head_error().is_some() || super::const_open::needed_first(&err).is_some())
-                            {
-                                r.store.record_remake_refusal(mk, w, Why::NeedConst(c, range));
-                                **out_err = Some(err);
-                                break;
+                            if let Some((target, out_err)) = propagate_target.as_mut() {
+                                if *target == mk && (err.infra_head_error().is_some() || super::const_open::needed_first(&err).is_some()) {
+                                    r.store.record_remake_refusal(mk, w, Why::NeedConst(c, range));
+                                    **out_err = Some(err);
+                                    break;
+                                }
                             }
                             let why = Why::ConstPath(std::format!("{err}").into_boxed_str(), range);
                             r.store.record_remake_refusal(mk, w, why);
@@ -837,10 +837,10 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             Err(e) => Err(e),
         };
         r.store.truncate_active_consts(active_before);
-        if r.store.clear_provisional_for(e.need)
-            && let Some(b) = r.buckets.as_ref()
-        {
-            b.clear_provisional();
+        if r.store.clear_provisional_for(e.need) {
+            if let Some(b) = r.buckets.as_ref() {
+                b.clear_provisional();
+            }
         }
         match out {
             Err(InherentFail::Eval { error, .. }) if error.infra_head_error().is_some() => {

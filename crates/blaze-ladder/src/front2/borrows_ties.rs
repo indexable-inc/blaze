@@ -180,7 +180,7 @@ impl<'a> TiesTable<'a> {
             }
         }
         self.reads.push(Read { fact: Fact { kind: FactKind::BorrowHead, key: k, detail: DETAIL }, answer: Some(hasher.finish()) });
-        if self.index.last().is_none_or(|&(last, _, _)| last < k) {
+        if self.index.last().map_or(true, |&(last, _, _)| last < k) {
             self.index.push((k, start as u32, self.ties.len() as u32));
         }
     }

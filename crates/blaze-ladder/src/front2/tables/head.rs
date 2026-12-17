@@ -3354,7 +3354,7 @@ mod freeze_scratch {
     static THREAD_TAG: u8 = 0;
 
     fn current_thread_tag() -> usize {
-        (&raw const THREAD_TAG) as usize
+        ptr::addr_of!(THREAD_TAG) as usize
     }
 
     type Block = Result<NonNull<[u8]>, AllocError>;
@@ -3428,8 +3428,9 @@ mod freeze_scratch {
         }
 
         fn empty(layout: Layout) -> Block {
-            let align = core::num::NonZeroUsize::new(layout.align()).ok_or(AllocError)?;
-            Ok(NonNull::slice_from_raw_parts(NonNull::without_provenance(align), 0))
+            // A zero-sized allocation needs only a non-null aligned address.
+            let ptr = NonNull::new(layout.align() as *mut u8).ok_or(AllocError)?;
+            Ok(NonNull::slice_from_raw_parts(ptr, 0))
         }
     }
 

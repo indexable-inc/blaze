@@ -441,11 +441,12 @@ impl ClauseBinder {
                             return Err(RegionsRefusal::Shadowed { at, outer });
                         }
                         // The bound's list inside the where predicate's.
-                        if k == 1
-                            && let Some(i) = names.get(..outer_len).and_then(|o| o.iter().position(|&x| x == h))
-                            && let Some(&o) = outer_at.get(i)
-                        {
-                            return Err(RegionsRefusal::Shadowed { at, outer: DeclaredAt::Here(o) });
+                        if k == 1 {
+                            if let Some(i) = names.get(..outer_len).and_then(|o| o.iter().position(|&x| x == h)) {
+                                if let Some(&o) = outer_at.get(i) {
+                                    return Err(RegionsRefusal::Shadowed { at, outer: DeclaredAt::Here(o) });
+                                }
+                            }
                         }
                         names.push(h);
                         outer_at.push(at);
@@ -521,10 +522,10 @@ pub fn binding_terms(v: &ZirBodyView<'_>, seg: &lf::Segment, alloc: Mem) -> Resu
         return Ok(out);
     }
     for &n in read(v.rows(seg.args), "a segment's arguments")? {
-        if let lf::GenericArg::AssocType { args, ty, .. } = read(lf::GenericArg::decode(n), "a generic argument")?
-            && lifetimes_only(v, args)?
-        {
-            out.push((Some(ty), args));
+        if let lf::GenericArg::AssocType { args, ty, .. } = read(lf::GenericArg::decode(n), "a generic argument")? {
+            if lifetimes_only(v, args)? {
+                out.push((Some(ty), args));
+            }
         }
     }
     Ok(out)
@@ -538,10 +539,10 @@ pub fn nested_gats(v: &ZirBodyView<'_>, seg: &lf::Segment, alloc: Mem) -> Result
         return Ok(out);
     }
     for &n in read(v.rows(seg.args), "a segment's arguments")? {
-        if let lf::GenericArg::AssocBound { args, .. } = read(lf::GenericArg::decode(n), "a generic argument")?
-            && lifetimes_only(v, args)?
-        {
-            out.push(args);
+        if let lf::GenericArg::AssocBound { args, .. } = read(lf::GenericArg::decode(n), "a generic argument")? {
+            if lifetimes_only(v, args)? {
+                out.push(args);
+            }
         }
     }
     Ok(out)
@@ -798,10 +799,10 @@ pub fn header_types(v: &ZirBodyView<'_>, self_written: lf::TypeId, trait_path: O
     if let Some(p) = trait_path {
         let seg = last_segment(v, p)?;
         for &n in read(v.rows(seg.args), "a trait reference's arguments")? {
-            if let lf::GenericArg::Type(t) = read(lf::GenericArg::decode(n), "a generic argument")?
-                && !out.contains(&t)
-            {
-                out.push(t);
+            if let lf::GenericArg::Type(t) = read(lf::GenericArg::decode(n), "a generic argument")? {
+                if !out.contains(&t) {
+                    out.push(t);
+                }
             }
         }
     }
@@ -928,10 +929,10 @@ fn written(cx: &Cx<'_, '_>, tys: PTys<'_>, st: &mut St, mode: Elide, t: lf::Type
     }
     // Where the walk's numbering (the sink's, within `made`) and the column's meet: a slot
     // naming a binder past `made`'s own binder nodes is the producer's bug, refused.
-    if let Some(d) = deepest
-        && d >= binders
-    {
-        return Err(RegionsRefusal::InnerBinder { binder: d, binders });
+    if let Some(d) = deepest {
+        if d >= binders {
+            return Err(RegionsRefusal::InnerBinder { binder: d, binders });
+        }
     }
     st.next_binder = st.next_binder.checked_add(binders).ok_or(RegionError::Overflow { ty: made })?;
     Ok(())
@@ -1138,18 +1139,20 @@ fn binding(
         if let Some(own_slots) = parent.slots.get(..parent.own) {
             out.extend_from_slice(own_slots);
         }
-    } else if let Some(supers) = cx.supers
-        && let blaze_typeck::regions::Count::Known(owner_own) = cx.facts.trait_lifetimes(owner)
-        && owner_own > 0
-        && let Some(parent_own_slots) = parent.slots.get(..parent.own)
-    {
-        let lo = out.len();
-        let want_own = usize::try_from(owner_own)
-            .map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: owner_own, count: owner_own }))?;
-        if !supers.resolve(parent.trait_, owner, parent_own_slots, &mut out)
-            || out.len().saturating_sub(lo) != want_own
-        {
-            out.truncate(lo);
+    } else if let Some(supers) = cx.supers {
+        if let blaze_typeck::regions::Count::Known(owner_own) = cx.facts.trait_lifetimes(owner) {
+            if owner_own > 0 {
+                if let Some(parent_own_slots) = parent.slots.get(..parent.own) {
+                    let lo = out.len();
+                    let want_own = usize::try_from(owner_own)
+                        .map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: owner_own, count: owner_own }))?;
+                    if !supers.resolve(parent.trait_, owner, parent_own_slots, &mut out)
+                        || out.len().saturating_sub(lo) != want_own
+                    {
+                        out.truncate(lo);
+                    }
+                }
+            }
         }
     }
     for &n in read(cx.v.rows(gat), "a binding's arguments")? {
@@ -1176,11 +1179,11 @@ fn binding(
                     let n = slot_count(view, a, cx.facts, cx.alloc)?;
                     let n_usize = usize::try_from(n)
                         .map_err(|_| RegionsRefusal::Region(RegionError::LifetimePast { index: n, count: n }))?;
-                    if let Some(end) = parent.own.checked_add(n_usize)
-                        && let Some(self_slots) = parent.slots.get(parent.own..end)
-                    {
-                        out.extend_from_slice(self_slots);
-                        continue;
+                    if let Some(end) = parent.own.checked_add(n_usize) {
+                        if let Some(self_slots) = parent.slots.get(parent.own..end) {
+                            out.extend_from_slice(self_slots);
+                            continue;
+                        }
                     }
                 }
                 made(cx, view, a, nth, &mut out)?;
@@ -1297,10 +1300,10 @@ pub fn param_bound_clauses(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &P
             continue;
         }
         let Ok(nth) = index(i) else { continue };
-        if let Ok((col, p)) = trait_clause(cx, tys, nth, trait_, args, on, bound, binders, &[])
-            && p.binder.vars == 0
-        {
-            out.push(ClauseRegions { nth, binders: 0, col });
+        if let Ok((col, p)) = trait_clause(cx, tys, nth, trait_, args, on, bound, binders, &[]) {
+            if p.binder.vars == 0 {
+                out.push(ClauseRegions { nth, binders: 0, col });
+            }
         }
     }
 }
@@ -1618,10 +1621,10 @@ pub fn captures(v: &ZirBodyView<'_>, scope: &Scope, alloc: Mem, bounds: Option<l
     }
     out.truncate(w);
     for &r in &out[start..] {
-        if let Region::Param(index) = r
-            && index >= count
-        {
-            return Err(RegionError::LifetimePast { index, count }.into());
+        if let Region::Param(index) = r {
+            if index >= count {
+                return Err(RegionError::LifetimePast { index, count }.into());
+            }
         }
     }
     Ok(())

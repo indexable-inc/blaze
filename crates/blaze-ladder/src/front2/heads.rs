@@ -99,7 +99,7 @@ impl blaze_zir::body::Cfg for ParserCfg<'_> {
             if atoms.binary_search(&key).is_ok_and(|i| atoms.get(i) == Some(&key)) {
                 return CfgAnswer::Yes;
             }
-            if *self.sorted.get_or_insert_with(|| atoms.is_sorted()) {
+            if *self.sorted.get_or_insert_with(|| atoms.windows(2).all(|pair| pair[0] <= pair[1])) {
                 return CfgAnswer::No;
             }
         }
@@ -301,21 +301,22 @@ fn record_super_proj_regions_from_reader(
 }
 
 fn record_super_projection(maps: &Maps, tys: tc::PTys<'_>, sub_ck: ItemKey, ty: PTy, slots: &[Region]) {
-    if let Ok(PNode::ExProj { trait_: sup_tr, name, args, .. }) = tys.node(ty)
-        && let Ok(list) = tys.list(args)
-        && matches!(list.first().and_then(|&t| tys.get(t)), Some(PNode::Param(0)))
-    {
-        maps.super_proj_regions.insert((sub_ck, sup_tr, name), exact_in(slots, maps.alloc));
+    if let Ok(PNode::ExProj { trait_: sup_tr, name, args, .. }) = tys.node(ty) {
+        if let Ok(list) = tys.list(args) {
+            if matches!(list.first().and_then(|&t| tys.get(t)), Some(PNode::Param(0))) {
+                maps.super_proj_regions.insert((sub_ck, sup_tr, name), exact_in(slots, maps.alloc));
+            }
+        }
     }
 }
 
 /// Whether `binder` (a `for<..>` list) declares a lifetime whose name hash is `target`.
 fn binder_has_name(v: &ZirBodyView<'_>, binder: lf::List, target: u64) -> Result<bool, Why> {
     for &row in v.rows(binder)? {
-        if let lf::GenericParam::Lifetime { name, .. } = lf::GenericParam::decode(row)?
-            && v.name(name)? == target
-        {
-            return Ok(true);
+        if let lf::GenericParam::Lifetime { name, .. } = lf::GenericParam::decode(row)? {
+            if v.name(name)? == target {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -423,14 +424,13 @@ fn extract_super_lifetimes<'n, S: NamesSource<'n>>(
         let (abs, texts, segs, pr) = super::types::path_texts_of(v, p, true)?;
         let target = b.bound_target(env, v, p, abs, &texts, pr)?;
         call_args.0.clear();
-        if let Some(last) = segs.last()
-            && last.has_args
-            && !last.parenthesized
-        {
-            for &row in v.rows(last.args)? {
-                if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(row)? {
-                    with alloc = alloc {
-                        call_args.0.push(read_lt(nm, Some(inner_binder), outer_binder)?);
+        if let Some(last) = segs.last() {
+            if last.has_args && !last.parenthesized {
+                for &row in v.rows(last.args)? {
+                    if let lf::GenericArg::Lifetime(nm) = lf::GenericArg::decode(row)? {
+                        with alloc = alloc {
+                            call_args.0.push(read_lt(nm, Some(inner_binder), outer_binder)?);
+                        }
                     }
                 }
             }
@@ -446,11 +446,11 @@ fn extract_super_lifetimes<'n, S: NamesSource<'n>>(
                 if let Some(ah) = b.heads.trait_alias(alias) {
                     for &(k, e_start, e_end) in ah.super_lifetimes.edges.iter() {
                         let start = u32::try_from(args.len()).map_err(|_| Why::Unsupported("more than 2^32 supertrait lifetime arguments", pr))?;
-                        if let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end))
-                            && let Some(edge_args) = ah.super_lifetimes.args.get(es..ee)
-                        {
-                            for &ea in edge_args {
-                                args.push(map_sl(ea, &call_args.0));
+                        if let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) {
+                            if let Some(edge_args) = ah.super_lifetimes.args.get(es..ee) {
+                                for &ea in edge_args {
+                                    args.push(map_sl(ea, &call_args.0));
+                                }
                             }
                         }
                         let end = u32::try_from(args.len()).map_err(|_| Why::Unsupported("more than 2^32 supertrait lifetime arguments", pr))?;
@@ -488,12 +488,14 @@ fn extract_super_projs<A: core::alloc::Allocator>(
 ) -> blaze_own::Vec<super::types::SuperProj, A> {
     let mut out = blaze_own::Vec::new_in(alloc);
     for c in supertraits {
-        if let PClause::Projection { trait_, args, name, term } = *c
-            && let Ok(list) = tys.list(args)
-            && let Some(&first) = list.first()
-            && matches!(tys.get(first), Some(PNode::Param(0)))
-        {
-            out.push(super::types::SuperProj { trait_, name, args, term });
+        if let PClause::Projection { trait_, args, name, term } = *c {
+            if let Ok(list) = tys.list(args) {
+                if let Some(&first) = list.first() {
+                    if matches!(tys.get(first), Some(PNode::Param(0))) {
+                        out.push(super::types::SuperProj { trait_, name, args, term });
+                    }
+                }
+            }
         }
     }
     out
@@ -813,10 +815,10 @@ impl Maps {
     }
 
     fn replay_const(&self, key: LibKey) {
-        if let (Some(reads), Some(proofs)) = (&self.const_text_reads, &self.const_proofs)
-            && let Some(&at) = proofs.by_key.get().0.get(&key)
-        {
-            reads.replay(proofs.rows[at].as_deref().map(CapVec::as_slice).map_err(|e| *e));
+        if let (Some(reads), Some(proofs)) = (&self.const_text_reads, &self.const_proofs) {
+            if let Some(&at) = proofs.by_key.get().0.get(&key) {
+                reads.replay(proofs.rows[at].as_deref().map(CapVec::as_slice).map_err(|e| *e));
+            }
         }
     }
 }
@@ -1364,7 +1366,7 @@ impl AdtRow {
             if marked && kind != tc::AdtKind::Enum {
                 return Err("a non-enum has a non-exhaustive variant");
             }
-            if variant.fields.start.checked_add(variant.fields.len).is_none_or(|end| end > field_count) {
+            if variant.fields.start.checked_add(variant.fields.len).map_or(true, |end| end > field_count) {
                 return Err("a variant's fields run past the ADT's");
             }
             if kind == tc::AdtKind::Union && variant.ctor == tc::CtorKind::Tuple {
@@ -1643,17 +1645,19 @@ fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut
                     return Err(Why::ConstPath(Box::from(v.text_at(at)?.trim()), cr));
                 };
                 // The bits are the value's in the type's width: sign-extend a signed one.
-                if signed && bits < 128 && raw >> (bits - 1) & 1 == 1 {
-                    (raw | !((1u128 << bits) - 1)).cast_signed()
+                let extended = if signed && bits < 128 && raw >> (bits - 1) & 1 == 1 {
+                    raw | !((1u128 << bits) - 1)
                 } else {
-                    raw.cast_signed()
-                }
+                    raw
+                };
+                i128::from_ne_bytes(extended.to_ne_bytes())
             }
             // After a need the values so far are not all known: nothing is judged this pass.
             None if need.is_some() => continue,
             None => match out.last() {
                 None => 0,
-                Some(&prev) if unsigned128 && prev.cast_unsigned() < u128::MAX => (prev.cast_unsigned() + 1).cast_signed(),
+                // Only the all-ones bit pattern has no successor in repr(u128).
+                Some(&prev) if unsigned128 && prev != -1 => prev.wrapping_add(1),
                 Some(&prev) if !unsigned128 && prev < most => prev + 1,
                 Some(_) => {
                     let limit: &dyn core::fmt::Display = if unsigned128 { &u128::MAX } else { &most };
@@ -1671,7 +1675,7 @@ fn discriminants<'a, 'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut
             with alloc = alloc { positions.0.insert(value, k) }
         };
         if let Some(j) = previous {
-            let raw = value.cast_unsigned();
+            let raw = u128::from_ne_bytes(value.to_ne_bytes());
             let value: &dyn core::fmt::Display = if unsigned128 { &raw } else { &value };
             return Err(Why::Program(format!("discriminant value `{value}` assigned more than once (E0081): variants {j} and {k}").into_boxed_str(), r));
         }
@@ -2956,10 +2960,10 @@ fn const_regions<'n, H: Heads, S: NamesSource<'n>>(
     sink.set_part(SigPart::Output);
     let output = b.ty_regions(tys, env, v, t, &mut sink)?;
     sink.set_part(SigPart::Whole);
-    if let Some(c) = container
-        && c.count != scope.params()
-    {
-        sink.refuse(RegionRefusal::not_laid(NotLaidWhy::ContainerDisagree, whole));
+    if let Some(c) = container {
+        if c.count != scope.params() {
+            sink.refuse(RegionRefusal::not_laid(NotLaidWhy::ContainerDisagree, whole));
+        }
     }
     let numbering = Numbering { container: container.map_or(0, |c| c.count), own: 0, elided: 0 };
     let elided = guard(Map::new(), alloc);
@@ -3008,10 +3012,10 @@ impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> tc::regions::Arity for MemberAri
         tc::regions::Arity::adt_lifetimes(&self.heads, adt)
     }
     fn opaque_captures(&self, opaque: ItemKey) -> tc::regions::Count {
-        if let Some(c) = self.container
-            && let tc::regions::Count::Known(n) = c.opaque_captures(opaque)
-        {
-            return tc::regions::Count::Known(n);
+        if let Some(c) = self.container {
+            if let tc::regions::Count::Known(n) = c.opaque_captures(opaque) {
+                return tc::regions::Count::Known(n);
+            }
         }
         tc::regions::Arity::opaque_captures(&self.heads, opaque)
     }
@@ -3288,12 +3292,12 @@ fn fn_regions(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, sig: &FnSig<'_>, alloc
         let output = sink.slots_of(frags[sig.inputs_laid]);
         // E0106 must precede soft input refusals. All elided output slots share one rule.
         let mut elision = None;
-        if sig.item_fn && let Some(id) = output.iter().find_map(|s| {
-            if let SlotKind::Elided(id) = s.kind { Some(id) } else { None }
-        }) {
-            let one = sig.output_rule(sink, slots);
-            let Used::One(k) = one else { return Err(missing_lifetime(&one, sink.elided_at(id).unwrap_or(sig.whole))) };
-            elision = Some(k);
+        if sig.item_fn {
+            if let Some(id) = output.iter().find_map(|s| { if let SlotKind::Elided(id) = s.kind { Some(id) } else { None } }) {
+                let one = sig.output_rule(sink, slots);
+                let Used::One(k) = one else { return Err(missing_lifetime(&one, sink.elided_at(id).unwrap_or(sig.whole))) };
+                elision = Some(k);
+            }
         }
 
         // The fn pointer is binder zero. An async written output stands alone,
@@ -4264,10 +4268,10 @@ fn with_lowered_in<'n, S: super::source::NamesSource<'n>, R>(
     context: blaze_zir::body::ItemContext,
     f: impl FnOnce(&ZirBodyView<'_>) -> R,
 ) -> Result<R, HeadError> {
-    if scratch.is_none()
-        && let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Parse)
-    {
-        *scratch = Some(frame);
+    if scratch.is_none() {
+        if let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Parse) {
+            *scratch = Some(frame);
+        }
     }
     if let Some(frame) = scratch.as_mut() {
         frame.scope(|frame| {
@@ -4383,10 +4387,10 @@ impl<'n> Store<'n> {
     /// on return, avoiding per-item `blaze_mem::frame::task` reserve/reset churn.
     fn with_parse_scratch<R>(&self, f: impl FnOnce(&blaze_mem::Frame) -> R) -> R {
         if let Ok(mut slot) = self.parse_scratch.try_borrow_mut() {
-            if slot.is_none()
-                && let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Parse)
-            {
-                *slot = Some(frame);
+            if slot.is_none() {
+                if let Ok(frame) = blaze_mem::Frame::new(blaze_mem::Tag::Parse) {
+                    *slot = Some(frame);
+                }
             }
             if let Some(frame) = slot.as_mut() {
                 return frame.scope(f);
@@ -4400,11 +4404,12 @@ impl<'n> Store<'n> {
     }
 
     fn put_parse_scratch(&self, frame: Option<blaze_mem::Frame>) {
-        if let Some(frame) = frame
-            && let Ok(mut slot) = self.parse_scratch.try_borrow_mut()
-            && slot.is_none()
-        {
-            *slot = Some(frame);
+        if let Some(frame) = frame {
+            if let Ok(mut slot) = self.parse_scratch.try_borrow_mut() {
+                if slot.is_none() {
+                    *slot = Some(frame);
+                }
+            }
         }
     }
 
@@ -4864,12 +4869,13 @@ impl<'n> Store<'n> {
             let text: &'n str = locals.keep_text(decl.0.as_str());
             super::anon::file_parts_marks(anon_marks, cond_key, text, marks, &[(prefix_usize, body_expr)], alloc)
                 .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
-            if let (Some((owner_item, offset)), Some(prefix)) = (located, prefix)
-                && blaze_zir::nested::may_write_block(body_expr)
-                && let Ok(len) = u32::try_from(body_expr.len())
-            {
-                with alloc = alloc {
-                    anons.0.push((cond_key, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, prefix));
+            if let (Some((owner_item, offset)), Some(prefix)) = (located, prefix) {
+                if blaze_zir::nested::may_write_block(body_expr) {
+                    if let Ok(len) = u32::try_from(body_expr.len()) {
+                        with alloc = alloc {
+                            anons.0.push((cond_key, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, prefix));
+                        }
+                    }
                 }
             }
             preds.push(PClause::Const { cond: cond_key, args }, super::heads_regions::Src::Derived);
@@ -5014,11 +5020,12 @@ impl<'n> Store<'n> {
             let member_name = Self::where_const_member_name(k, site, alloc);
             let cond_key = keys.member(owner_ck, MemberKind::Anon, member_name.0.as_str()).map_err(HeadError::key)?;
             k += 1;
-            if let (Some(owner_item), Some(offset), Some(prefix)) = (owner_lib, offset, prefix)
-                && blaze_zir::nested::may_write_block(body_expr)
-                && let Ok(len) = u32::try_from(body_expr.len())
-            {
-                self.locals.file_head_anon(cond_key, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
+            if let (Some(owner_item), Some(offset), Some(prefix)) = (owner_lib, offset, prefix) {
+                if blaze_zir::nested::may_write_block(body_expr) {
+                    if let Ok(len) = u32::try_from(body_expr.len()) {
+                        self.locals.file_head_anon(cond_key, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
+                    }
+                }
             }
             if self.fns.contains_key(&cond_key) {
                 continue;
@@ -5107,14 +5114,18 @@ impl<'n> Store<'n> {
                             let Ok(rows) = v.rows(var.fields) else { continue };
                             for (j, &fn_row) in rows.iter().enumerate() {
                                 if seen == field_idx {
-                                    if let Ok(f) = lf::Field::decode(fn_row)
-                                        && let Some(c) = f.default
-                                        && let Ok(ty_at) = v.type_range(f.ty)
-                                        && let Ok(ty_s) = v.text_at(ty_at)
-                                        && let Ok(at) = v.const_range(c)
-                                        && let Ok(val) = v.text_at(at)
-                                    {
-                                        located_field = Some((vi, j, ty_s.trim(), val.trim()));
+                                    if let Ok(f) = lf::Field::decode(fn_row) {
+                                        if let Some(c) = f.default {
+                                            if let Ok(ty_at) = v.type_range(f.ty) {
+                                                if let Ok(ty_s) = v.text_at(ty_at) {
+                                                    if let Ok(at) = v.const_range(c) {
+                                                        if let Ok(val) = v.text_at(at) {
+                                                            located_field = Some((vi, j, ty_s.trim(), val.trim()));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     break 'outer;
                                 }
@@ -5122,16 +5133,22 @@ impl<'n> Store<'n> {
                             }
                         }
                     }
-                } else if let Ok(rows) = v.rows(v.list(head::FIELDS))
-                    && let Some(&fn_row) = rows.get(field_idx)
-                    && let Ok(f) = lf::Field::decode(fn_row)
-                    && let Some(c) = f.default
-                    && let Ok(ty_at) = v.type_range(f.ty)
-                    && let Ok(ty_s) = v.text_at(ty_at)
-                    && let Ok(at) = v.const_range(c)
-                    && let Ok(val) = v.text_at(at)
-                {
-                    located_field = Some((0, field_idx, ty_s.trim(), val.trim()));
+                } else if let Ok(rows) = v.rows(v.list(head::FIELDS)) {
+                    if let Some(&fn_row) = rows.get(field_idx) {
+                        if let Ok(f) = lf::Field::decode(fn_row) {
+                            if let Some(c) = f.default {
+                                if let Ok(ty_at) = v.type_range(f.ty) {
+                                    if let Ok(ty_s) = v.text_at(ty_at) {
+                                        if let Ok(at) = v.const_range(c) {
+                                            if let Ok(val) = v.text_at(at) {
+                                                located_field = Some((0, field_idx, ty_s.trim(), val.trim()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some((vi, j, ty_text, value_text)) = located_field {
                     let site = blaze_scope::expansion_origins::offset_in(owner_text, value_text)
@@ -5175,11 +5192,12 @@ impl<'n> Store<'n> {
         let Some((ty_text, value_text)) = found else { return Ok(()) };
         let ty_prefix = "const _: ".len();
         let val_prefix = ty_prefix + ty_text.len() + " = ".len();
-        if blaze_zir::nested::may_write_block(value_text)
-            && let Some(offset) = blaze_scope::expansion_origins::offset_in(owner_text, value_text)
-            && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
-        {
-            self.locals.file_head_anon(owner, super::anon::HeadOwner { item, offset, len, expansion: None }, None, &[], prefix);
+        if blaze_zir::nested::may_write_block(value_text) {
+            if let Some(offset) = blaze_scope::expansion_origins::offset_in(owner_text, value_text) {
+                if let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix)) {
+                    self.locals.file_head_anon(owner, super::anon::HeadOwner { item, offset, len, expansion: None }, None, &[], prefix);
+                }
+            }
         }
         if let Some(marks) = self.owner_item_marks(names, item, owner_text) {
             let _ = super::anon::file_parts_marks(&mut self.anon_marks, owner, text, Some(marks), &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc);
@@ -5219,13 +5237,16 @@ impl<'n> Store<'n> {
                 }
                 if let Ok(attr_rows) = view.rows(view.list(head::ATTRS)) {
                     for &n in attr_rows {
-                        if let Ok(a) = view.attr(n)
-                            && let Ok(path) = view.text_at(a.path)
-                            && is_no_auto_attr(path)
-                            && let Ok(arg_text) = view.text_at(a.args)
-                            && let Ok(mask) = parse_no_auto_args(arg_text)
-                        {
-                            bits |= mask;
+                        if let Ok(a) = view.attr(n) {
+                            if let Ok(path) = view.text_at(a.path) {
+                                if is_no_auto_attr(path) {
+                                    if let Ok(arg_text) = view.text_at(a.args) {
+                                        if let Ok(mask) = parse_no_auto_args(arg_text) {
+                                            bits |= mask;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5277,27 +5298,29 @@ impl<'n> Store<'n> {
                         if let PNode::Adt(fk, _) = node {
                             work_adts.0.push(fk);
                         }
-                        if let PNode::Adt(_, l) | PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) = node
-                            && let Ok(list) = tys.list(l)
-                        {
-                            work_tys.0.extend_from_slice(list);
+                        if let PNode::Adt(_, l) | PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) = node {
+                            if let Ok(list) = tys.list(l) {
+                                work_tys.0.extend_from_slice(list);
+                            }
                         }
                         if let PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _) = node {
                             work_tys.0.push(e);
                         }
                     }
-                } else if let Some(lib) = keys.library_in(names, ak)
-                    && let Some(text) = names.signature_text_of(lib)
-                    && let Ok(low) = self.lower_alloc_here(names, lib, text.text, alloc)
-                {
-                    let v = low.view();
-                    if let Ok(rows) = v.rows(v.list(head::ATTRS)) {
-                        for &n in rows {
-                            if let Ok(a) = v.attr(n)
-                                && let Ok(p) = v.text_at(a.path)
-                                && is_blaze_attr(p.trim(), "immovable")
-                            {
-                                return true;
+                } else if let Some(lib) = keys.library_in(names, ak) {
+                    if let Some(text) = names.signature_text_of(lib) {
+                        if let Ok(low) = self.lower_alloc_here(names, lib, text.text, alloc) {
+                            let v = low.view();
+                            if let Ok(rows) = v.rows(v.list(head::ATTRS)) {
+                                for &n in rows {
+                                    if let Ok(a) = v.attr(n) {
+                                        if let Ok(p) = v.text_at(a.path) {
+                                            if is_blaze_attr(p.trim(), "immovable") {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -6205,15 +6228,15 @@ impl<'n> Store<'n> {
             if let Some(w) = side.where_ {
                 self.maps.assoc_where.insert((key, side.name), w);
             }
-            if let (Some(item), Some(generics)) = (item, side.generics)
-                && generics != 0
-            {
-                let mut checker = Vec::with_capacity_in(const_params.len() + side.consts.as_ref().map_or(0, |c| c.len()), self.tys.alloc());
-                checker.extend_from_slice(const_params);
-                if let Some(own) = &side.consts {
-                    checker.extend(own.iter().map(|&(i, t)| (trait_generics + i, t)));
+            if let (Some(item), Some(generics)) = (item, side.generics) {
+                if generics != 0 {
+                    let mut checker = Vec::with_capacity_in(const_params.len() + side.consts.as_ref().map_or(0, |c| c.len()), self.tys.alloc());
+                    checker.extend_from_slice(const_params);
+                    if let Some(own) = &side.consts {
+                        checker.extend(own.iter().map(|&(i, t)| (trait_generics + i, t)));
+                    }
+                    self.gat_const_params.insert(item, checker);
                 }
-                self.gat_const_params.insert(item, checker);
             }
             if let Some(c) = side.consts {
                 self.maps.assoc_consts.insert((key, side.name), c);
@@ -6323,13 +6346,13 @@ impl<'n> Store<'n> {
         // erased head is whole): the head is filed, its regions refused by name
         // (`RegionsUnread`), and its members' scope made from its header's text
         // when a member is first made (`impl_scope_from_text`, over no regions).
-        if let Some(Ok(l)) = &life
-            && let Err(what) = self.restore_container(key, l, regions.as_ref(), Some(head.self_ty))
-        {
-            regions = None;
-            self.container_regions.remove(&key);
-            self.container_scopes.remove(&key);
-            self.regions.file_unlaid(key, super::head_record::Unlaid::Disagree, what);
+        if let Some(Ok(l)) = &life {
+            if let Err(what) = self.restore_container(key, l, regions.as_ref(), Some(head.self_ty)) {
+                regions = None;
+                self.container_regions.remove(&key);
+                self.container_scopes.remove(&key);
+                self.regions.file_unlaid(key, super::head_record::Unlaid::Disagree, what);
+            }
         }
         if let Some(l) = life {
             self.file_container_life(key, l);
@@ -6495,10 +6518,10 @@ impl<'n> Store<'n> {
         // (D148): they are refused by name and the scope is made over none (its members'
         // regions are then refused by name, `RegionRefusal::NoContainer`). Only a names-side
         // error (more names than the group) is the head's.
-        if let Some(r) = self.regions.made(ck)
-            && let Err(what) = self.file_container(ck, &life_names, Some(r), Some(self_ty))
-        {
-            self.regions.file_unlaid(ck, super::head_record::Unlaid::Disagree, what);
+        if let Some(r) = self.regions.made(ck) {
+            if let Err(what) = self.file_container(ck, &life_names, Some(r), Some(self_ty)) {
+                self.regions.file_unlaid(ck, super::head_record::Unlaid::Disagree, what);
+            }
         }
         if self.container_scopes.contains_key(&ck) {
             return Ok(());
@@ -6747,10 +6770,10 @@ impl<'n> Store<'n> {
                 return Ok(());
             }
             let h = v.name(nm)?;
-            if let Some(b) = binder
-                && binder_has_name(v, b, h)?
-            {
-                return Ok(());
+            if let Some(b) = binder {
+                if binder_has_name(v, b, h)? {
+                    return Ok(());
+                }
             }
             with alloc = work { outlives.0.insert(Name(h)); }
             Ok(())
@@ -7123,14 +7146,14 @@ impl<'n> Store<'n> {
             let super_projs = extract_super_projs(self.tys.view(), &supertraits, self.maps.alloc);
             if !super_projs.is_empty() {
                 let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
-                if let Ok(own_bounds) = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, &preds, &scope, SelfGiven::NONE, Captures::NONE, alloc)
-                    && let Ok(laid) = lay_listed(&b, &mut self.tys, &env, v, (&preds, &[]), SelfGiven { param_bounds: &own_bounds, ..SelfGiven::NONE }, Captures::NONE, alloc)
-                {
-                    let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
-                    if let Ok(h) = hreg::clause_regions(&cx, &mut self.tys, &preds, scope.params(), None) {
-                        let view = self.tys.view();
-                        for cv in h.clauses.iter() {
-                            record_super_projection(&self.maps, view, ck, cv.col.ty(), cv.col.as_slice());
+                if let Ok(own_bounds) = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, &preds, &scope, SelfGiven::NONE, Captures::NONE, alloc) {
+                    if let Ok(laid) = lay_listed(&b, &mut self.tys, &env, v, (&preds, &[]), SelfGiven { param_bounds: &own_bounds, ..SelfGiven::NONE }, Captures::NONE, alloc) {
+                        let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
+                        if let Ok(h) = hreg::clause_regions(&cx, &mut self.tys, &preds, scope.params(), None) {
+                            let view = self.tys.view();
+                            for cv in h.clauses.iter() {
+                                record_super_projection(&self.maps, view, ck, cv.col.ty(), cv.col.as_slice());
+                            }
                         }
                     }
                 }
@@ -7179,19 +7202,19 @@ impl<'n> Store<'n> {
             let view = self.tys.view();
             if let Ok(h) = &own {
                 let param_bounds = extract_container_param_bounds(view, &h.clauses, alloc);
-                if !param_bounds.is_empty()
-                    && let Some(prev) = self.container_regions.get(&ck)
-                {
-                    let mut names = Vec::with_capacity_in(prev.names.len(), alloc);
-                    names.extend_from_slice(&prev.names);
-                    self.container_regions.insert(ck, ContainerRegions {
-                        names,
-                        count: prev.count,
-                        self_regions: None,
-                        self_binders: 0,
-                        trait_regions: None,
-                        param_bounds,
-                    });
+                if !param_bounds.is_empty() {
+                    if let Some(prev) = self.container_regions.get(&ck) {
+                        let mut names = Vec::with_capacity_in(prev.names.len(), alloc);
+                        names.extend_from_slice(&prev.names);
+                        self.container_regions.insert(ck, ContainerRegions {
+                            names,
+                            count: prev.count,
+                            self_regions: None,
+                            self_binders: 0,
+                            trait_regions: None,
+                            param_bounds,
+                        });
+                    }
                 }
             }
             let own = own.map_err(RegionGap::Clauses).and_then(|h| super::head_record::FiledRegions::new(h, &arity, view, alloc).map_err(RegionGap::Record));
@@ -7645,11 +7668,12 @@ impl<'n> Store<'n> {
                 let val_prefix = ty_prefix + ty_text.len() + " = ".len();
                 super::anon::file_parts_marks(&mut self.anon_marks, dk, text, marks, &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc)
                     .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
-                if let Some((owner_item, offset)) = located
-                    && blaze_zir::nested::may_write_block(value_text)
-                    && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
-                {
-                    self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
+                if let Some((owner_item, offset)) = located {
+                    if blaze_zir::nested::may_write_block(value_text) {
+                        if let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix)) {
+                            self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
+                        }
+                    }
                 }
                 defaults.push(Some(dk));
                 with alloc = alloc {
@@ -7705,30 +7729,30 @@ impl<'n> Store<'n> {
                         io.0.push(self_ty);
                         sig_slots.0.extend_from_slice(&self_ident);
                     }
-                    if let Ok(io_list) = self.tys.intern_list(&io.0)
-                        && let Ok(sig_ty) = self.tys.intern(PNode::FnPtr(io_list, tc::FnPtrHeader::RUST))
-                    {
-                        let arity2 = HeadsArity { heads: &self.maps, opaques: &[], names };
-                        let view2 = self.tys.view();
-                        if let Ok(sig_col) = RegionCol::lay(&view2, sig_ty, &arity2, &sig_slots.0, alloc) {
-                            if var.key == ck {
-                                h.sig = Some(sig_col);
-                            } else {
-                                let mut cparams = tc::regions::LifetimeParams::new_in(h.params.count(), alloc);
-                                for &(l, s) in h.params.outlives() {
-                                    let _ = cparams.add_outlives(l, s);
-                                }
-                                let mut chr = HeadRegions::new_in(cparams, alloc);
-                                chr.sig = Some(sig_col);
-                                for c in h.clauses.iter() {
-                                    if let Ok(ccol) = RegionCol::lay(&view2, c.col.ty(), &arity2, c.col.as_slice(), alloc) {
-                                        chr.clauses.push(tc::region_facts::ClauseRegions { nth: c.nth, binders: c.binders, col: ccol });
+                    if let Ok(io_list) = self.tys.intern_list(&io.0) {
+                        if let Ok(sig_ty) = self.tys.intern(PNode::FnPtr(io_list, tc::FnPtrHeader::RUST)) {
+                            let arity2 = HeadsArity { heads: &self.maps, opaques: &[], names };
+                            let view2 = self.tys.view();
+                            if let Ok(sig_col) = RegionCol::lay(&view2, sig_ty, &arity2, &sig_slots.0, alloc) {
+                                if var.key == ck {
+                                    h.sig = Some(sig_col);
+                                } else {
+                                    let mut cparams = tc::regions::LifetimeParams::new_in(h.params.count(), alloc);
+                                    for &(l, s) in h.params.outlives() {
+                                        let _ = cparams.add_outlives(l, s);
                                     }
-                                }
-                                chr.outlives.extend_from_slice(&h.outlives);
-                                let cf = super::head_record::FiledRegions::new(chr, &arity2, view2, alloc).map_err(RegionGap::Record);
-                                with alloc = alloc {
-                                    ctor_filed.0.push((var.key, cf));
+                                    let mut chr = HeadRegions::new_in(cparams, alloc);
+                                    chr.sig = Some(sig_col);
+                                    for c in h.clauses.iter() {
+                                        if let Ok(ccol) = RegionCol::lay(&view2, c.col.ty(), &arity2, c.col.as_slice(), alloc) {
+                                            chr.clauses.push(tc::region_facts::ClauseRegions { nth: c.nth, binders: c.binders, col: ccol });
+                                        }
+                                    }
+                                    chr.outlives.extend_from_slice(&h.outlives);
+                                    let cf = super::head_record::FiledRegions::new(chr, &arity2, view2, alloc).map_err(RegionGap::Record);
+                                    with alloc = alloc {
+                                        ctor_filed.0.push((var.key, cf));
+                                    }
                                 }
                             }
                         }
@@ -7903,10 +7927,10 @@ impl<'n> Store<'n> {
         if let Some(h) = self.impls.get(&ck) {
             return Some((h, false));
         }
-        if let Some(p) = self.provisional_impls.get(&ck)
-            && self.active_consts.borrow().iter().any(|&k| k == p.waiting_const)
-        {
-            return Some((&p.head, true));
+        if let Some(p) = self.provisional_impls.get(&ck) {
+            if self.active_consts.borrow().iter().any(|&k| k == p.waiting_const) {
+                return Some((&p.head, true));
+            }
         }
         None
     }
@@ -8019,22 +8043,24 @@ impl<'n> Store<'n> {
         // makes a second one, so nothing holds it to being ended once. The body check's
         // `LinearKind::CopyMarked` stays as the backstop for a self type whose head is not made
         // before this impl's.
-        if let Some(&(tk, _)) = written.as_ref()
-            && matches!(polarity, tc::ImplPolarity::Positive)
-            && let Ok(PNode::Adt(sk, _)) = self.tys.view().node(self_ty)
-            && is_lang_item(names, tk, "copy")
-        {
-            if self.adts.get(&sk).is_some_and(|row| row.linear.linear() || row.linear.must_handle()) {
-                return Err(Why::Program(
-                    Box::from("`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type (linear.md \"Copy\")"),
-                    whole,
-                ));
-            }
-            if self.adt_is_immovable(names, keys, sk) {
-                return Err(Why::Program(
-                    Box::from("`Copy` on an `#[blaze::immovable]` type: copying an immovable value duplicates its bits to a new address, violating address stability; remove `Copy` from the type"),
-                    whole,
-                ));
+        if let Some(&(tk, _)) = written.as_ref() {
+            if matches!(polarity, tc::ImplPolarity::Positive) {
+                if let Ok(PNode::Adt(sk, _)) = self.tys.view().node(self_ty) {
+                    if is_lang_item(names, tk, "copy") {
+                        if self.adts.get(&sk).is_some_and(|row| row.linear.linear() || row.linear.must_handle()) {
+                            return Err(Why::Program(
+                                Box::from("`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type (linear.md \"Copy\")"),
+                                whole,
+                            ));
+                        }
+                        if self.adt_is_immovable(names, keys, sk) {
+                            return Err(Why::Program(
+                                Box::from("`Copy` on an `#[blaze::immovable]` type: copying an immovable value duplicates its bits to a new address, violating address stability; remove `Copy` from the type"),
+                                whole,
+                            ));
+                        }
+                    }
+                }
             }
         }
         // The where clauses' and the members' `Self::X` read the impl's trait (types.rs
@@ -8120,11 +8146,10 @@ impl<'n> Store<'n> {
                 if mv.cfg_out() {
                     return Ok(());
                 }
-                if trait_.is_none()
-                    && matches!(m.detail, ItemDetail::Fn { .. } | ItemDetail::Const { .. })
-                    && let Some(u) = Marked::of(mv)?.unstable_under(&impl_marked)
-                {
-                    unstable.push((Name::of(m.name), u));
+                if trait_.is_none() && matches!(m.detail, ItemDetail::Fn { .. } | ItemDetail::Const { .. }) {
+                    if let Some(u) = Marked::of(mv)?.unstable_under(&impl_marked) {
+                        unstable.push((Name::of(m.name), u));
+                    }
                 }
                 match m.detail {
                     ItemDetail::Fn { .. } => {
@@ -8196,51 +8221,51 @@ impl<'n> Store<'n> {
         // Kotlin-grade trait delegation (`impl Trait for Wrapper by self.inner { ... }` / `;`):
         // register every non-overridden `self`-taking trait method in `fns` so `assoc_item` and
         // `resolve_instance` dispatch to the synthesized forwarding method (`Want::MemberFn`).
-        if v.delegate_expr().is_some()
-            && let Some((trait_lib, _)) = written
-        {
-            let trait_ms = with alloc = alloc { members(names, trait_lib) }
-                .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
-            // Only accepted methods shadow later duplicates. Keep fns in declaration order.
-            let indexed = fns.len().saturating_add(trait_ms.0.len()) > 16;
-            let mut present = guard(blaze_hash::cap::Set::<Name>::new(), alloc);
-            if indexed {
-                with alloc = alloc {
-                    for &(name, _) in fns.iter() {
-                        present.0.insert(name);
-                    }
-                }
-            }
-            let mut scratch = self.take_parse_scratch();
-            let result = trait_ms.0.iter().try_for_each(|tm| {
-                if !matches!(tm.detail, ItemDetail::Fn { .. }) {
-                    return Ok(());
-                }
-                let tname = Name::of(tm.name);
-                let overridden = if indexed { present.0.contains(&tname) } else { fns.iter().any(|(n, _)| *n == tname) };
-                if overridden {
-                    return Ok(());
-                }
-                tm.record_signature_if_fn(names);
-                with_lowered_in(&mut scratch, names, trait_lib, tm.text, blaze_zir::body::ItemContext::TopLevel, |tmv| -> Result<(), Why> {
-                    if tmv.cfg_out() || !member_fn::takes_self(tmv)? {
-                        return Ok(());
-                    }
-                    let mk = keys.member(ck, MemberKind::Fn, tm.name).map_err(|c| Why::Program(format!("{c}").into_boxed_str(), whole))?;
-                    fns.push((tname, mk));
-                    if indexed {
-                        with alloc = alloc {
-                            present.0.insert(tname);
+        if v.delegate_expr().is_some() {
+            if let Some((trait_lib, _)) = written {
+                let trait_ms = with alloc = alloc { members(names, trait_lib) }
+                    .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
+                // Only accepted methods shadow later duplicates. Keep fns in declaration order.
+                let indexed = fns.len().saturating_add(trait_ms.0.len()) > 16;
+                let mut present = guard(blaze_hash::cap::Set::<Name>::new(), alloc);
+                if indexed {
+                    with alloc = alloc {
+                        for &(name, _) in fns.iter() {
+                            present.0.insert(name);
                         }
                     }
-                    fn_self.push(true);
-                    fn_vis.push(MemberVis::Public);
-                    Ok(())
-                })
-                .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?
-            });
-            self.put_parse_scratch(scratch);
-            result?;
+                }
+                let mut scratch = self.take_parse_scratch();
+                let result = trait_ms.0.iter().try_for_each(|tm| {
+                    if !matches!(tm.detail, ItemDetail::Fn { .. }) {
+                        return Ok(());
+                    }
+                    let tname = Name::of(tm.name);
+                    let overridden = if indexed { present.0.contains(&tname) } else { fns.iter().any(|(n, _)| *n == tname) };
+                    if overridden {
+                        return Ok(());
+                    }
+                    tm.record_signature_if_fn(names);
+                    with_lowered_in(&mut scratch, names, trait_lib, tm.text, blaze_zir::body::ItemContext::TopLevel, |tmv| -> Result<(), Why> {
+                        if tmv.cfg_out() || !member_fn::takes_self(tmv)? {
+                            return Ok(());
+                        }
+                        let mk = keys.member(ck, MemberKind::Fn, tm.name).map_err(|c| Why::Program(format!("{c}").into_boxed_str(), whole))?;
+                        fns.push((tname, mk));
+                        if indexed {
+                            with alloc = alloc {
+                                present.0.insert(tname);
+                            }
+                        }
+                        fn_self.push(true);
+                        fn_vis.push(MemberVis::Public);
+                        Ok(())
+                    })
+                    .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?
+                });
+                self.put_parse_scratch(scratch);
+                result?;
+            }
         }
         let env = Env { self_assoc: &assoc, ..env };
         let mut preds = Preds::new_in(scope.clone_in(alloc));
@@ -8740,11 +8765,12 @@ impl<'n> Store<'n> {
                 let val_prefix = ty_prefix + ty_text.len() + " = ".len();
                 super::anon::file_parts_marks(&mut self.anon_marks, dk, text, marks, &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc)
                     .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
-                if let Some((owner_item, offset)) = located
-                    && blaze_zir::nested::may_write_block(value_text)
-                    && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
-                {
-                    self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
+                if let Some((owner_item, offset)) = located {
+                    if blaze_zir::nested::may_write_block(value_text) {
+                        if let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix)) {
+                            self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
+                        }
+                    }
                 }
                 let scope = Scope::item(v, None, 0, alloc).map_err(Why::Regions)?;
                 self.preds.insert(dk, Preds::new_in(scope));
@@ -8811,7 +8837,11 @@ impl<'n> Store<'n> {
         // walked the same way (`-> eyre::Result<impl Provider<N>>`: opaque 1, after the future's 0).
         let written_ret = v.head_opt(head::TY).map(lf::TypeId);
         let mut rets: Vec<lf::TypeId, Alloc<'static>> = Vec::new_in(alloc);
-        let expanded = if let Some(t) = written_ret && super::types::return_impls(v, t, &mut rets)? {
+        let expanded = 'expand: {
+            let Some(t) = written_ret else { break 'expand None };
+            if !super::types::return_impls(v, t, &mut rets)? {
+                break 'expand None;
+            }
             rets.clear();
             let range = v.type_range(t)?;
             let r = v.site(range)?;
@@ -8819,8 +8849,6 @@ impl<'n> Store<'n> {
             let x = super::type_expand::expand_type_text(names, outer.module, macro_owner, ret_text, marks, r, alloc)?;
             x.impls(ret_text, r, &mut rets)?;
             Some((ret_text, x))
-        } else {
-            None
         };
         // `rv` is the view the return type and its opaques' ids are in: the expansion's, or
         // the item's own. The return opaques are in their own list (`opaques`), never in
@@ -8917,8 +8945,10 @@ impl<'n> Store<'n> {
         // container's head ([`ContainerRegions`]): `Self`'s regions are its self type's.
         let mut sink = RegionSink::new_in(alloc);
         let container_regions = container.and_then(|c| self.container_regions.get(&c));
-        if let Some(c) = container && container_regions.is_none() {
-            sink.refuse(RegionRefusal::NoContainer { container: c });
+        if let Some(c) = container {
+            if container_regions.is_none() {
+                sink.refuse(RegionRefusal::NoContainer { container: c });
+            }
         }
         // The signature, its clauses and its opaque bounds share the same Self and trait slots.
         let self_laid = ContainerRegions::given(container_regions, &env);
@@ -8969,14 +8999,14 @@ impl<'n> Store<'n> {
                     };
                     push_self_slots(&mut sink, &env, Some(own), self_given, self_binders, alloc);
                     let mut eff_m = m;
-                    if let Some(vr) = prm.view
-                        && let Some(view) = self.resolve_param_view(names, keys, v, s, m, vr, &mut view_misses)?
-                    {
-                        if let Ok(ix16) = u16::try_from(input_ix) {
-                            param_views.push((ix16, view));
-                        }
-                        if view.has_writable() {
-                            eff_m = tc::Mutbl::Mut;
+                    if let Some(vr) = prm.view {
+                        if let Some(view) = self.resolve_param_view(names, keys, v, s, m, vr, &mut view_misses)? {
+                            if let Ok(ix16) = u16::try_from(input_ix) {
+                                param_views.push((ix16, view));
+                            }
+                            if view.has_writable() {
+                                eff_m = tc::Mutbl::Mut;
+                            }
                         }
                     }
                     intern(&mut self.tys, PNode::Ref(eff_m, s))?
@@ -8984,17 +9014,20 @@ impl<'n> Store<'n> {
                 (lf::SelfKind::Ref(_) | lf::SelfKind::Value, None) => return Err(Why::Program("a `self` parameter outside a trait or an impl".into(), r)),
             };
             // Resolve optional `.{...}` view clause on non-self reference parameters (`x: &T.{a, mut b}`).
-            if matches!(prm.self_kind, lf::SelfKind::No | lf::SelfKind::Typed)
-                && let Some(ty_id) = prm.ty
-                && let Ok(lf::TypeRef::Ref { mutbl: outer_m, view: Some(vr), .. }) = v.ty(ty_id)
-                && let Ok(PNode::Ref(_, pointee)) = self.tys.view().node(ty)
-                && let Some(view) = self.resolve_param_view(names, keys, v, pointee, outer_m, vr, &mut view_misses)?
-            {
-                if let Ok(ix16) = u16::try_from(input_ix) {
-                    param_views.push((ix16, view));
-                }
-                if view.has_writable() && outer_m != tc::Mutbl::Mut {
-                    ty = intern(&mut self.tys, PNode::Ref(tc::Mutbl::Mut, pointee))?;
+            if matches!(prm.self_kind, lf::SelfKind::No | lf::SelfKind::Typed) {
+                if let Some(ty_id) = prm.ty {
+                    if let Ok(lf::TypeRef::Ref { mutbl: outer_m, view: Some(vr), .. }) = v.ty(ty_id) {
+                        if let Ok(PNode::Ref(_, pointee)) = self.tys.view().node(ty) {
+                            if let Some(view) = self.resolve_param_view(names, keys, v, pointee, outer_m, vr, &mut view_misses)? {
+                                if let Ok(ix16) = u16::try_from(input_ix) {
+                                    param_views.push((ix16, view));
+                                }
+                                if view.has_writable() && outer_m != tc::Mutbl::Mut {
+                                    ty = intern(&mut self.tys, PNode::Ref(tc::Mutbl::Mut, pointee))?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             self_param |= k == 0 && prm.self_kind != lf::SelfKind::No;
@@ -9068,10 +9101,10 @@ impl<'n> Store<'n> {
         let fn_scope = Scope::item(v, container_scope, container_scope.map_or(0, Scope::params), alloc).map_err(Why::Regions)?;
         // Where the two numberings meet: the container group the signature is numbered with is
         // the one its clauses' names are.
-        if let (Some(cr), Some(cs)) = (container_regions, container_scope)
-            && cr.count != cs.params()
-        {
-            sink.refuse(RegionRefusal::not_laid(NotLaidWhy::ContainerDisagree, whole));
+        if let (Some(cr), Some(cs)) = (container_regions, container_scope) {
+            if cr.count != cs.params() {
+                sink.refuse(RegionRefusal::not_laid(NotLaidWhy::ContainerDisagree, whole));
+            }
         }
         // How the signature elides (D148): numbered by `numbering`, the output rule over the
         // inputs' fragments. `fn_regions` below lays the signature by it, and a return opaque's
@@ -9141,9 +9174,8 @@ impl<'n> Store<'n> {
                     // The rule's own refusal (a `'_` the output rule gives none for, `'static` in
                     // `use<..>`) leaves the opaque undecided: its slots are refused by name.
                     let lo = captured.len();
-                    if hreg::captures(&rv, scope, alloc, Some(t), rule, n, *elided, &mut captured).is_ok()
-                        && let Ok(len) = u32::try_from(captured.len() - lo)
-                    {
+                    let result = hreg::captures(&rv, scope, alloc, Some(t), rule, n, *elided, &mut captured);
+                    if let (Ok(()), Ok(len)) = (result, u32::try_from(captured.len() - lo)) {
                         with alloc = alloc {
                             captures.0.push((super::keys::opaque_key(key, first + j as u32), len));
                         }
@@ -9195,9 +9227,7 @@ impl<'n> Store<'n> {
                 let k = super::keys::opaque_key(key, first + j as u32);
                 let mut op = Preds::new_in(scope.clone_in(alloc));
                 rb.impl_bounds(&mut self.tys, &ret_env, &rv, &[(t, me)], self.sized, &mut op)?;
-                let filed = if let Some(count) = in_scope
-                    && let Some(&(item, len)) = all_captures.counts.get(next)
-                    && item == k
+                let filed = if let Some((count, &(_, len))) = in_scope.zip(all_captures.counts.get(next).filter(|&&(item, _)| item == k))
                 {
                     let end = written_start + len as usize;
                     let run = &captured[written_start..end];
@@ -9401,10 +9431,10 @@ impl<'n> Store<'n> {
                 }
             }
         }
-        if const_unstable.is_none() && qualifiers.is_const() && !qualifiers.is_const_stable()
-            && let Some(cu) = container_const_unstable
-        {
-            const_unstable = Some(cu.copy_owned());
+        if const_unstable.is_none() && qualifiers.is_const() && !qualifiers.is_const_stable() {
+            if let Some(cu) = container_const_unstable {
+                const_unstable = Some(cu.copy_owned());
+            }
         }
         // Only a bodyless free declaration can bind a std-internal name. Compare every
         // active link_name against the name the binding rule uses, including a local
@@ -9519,10 +9549,10 @@ impl<'n> Store<'n> {
                 }
             }
         };
-        if let Some((op_k, op_filed)) = async_op_filed
-            && op_filed.is_ok()
-        {
-            file_regions(self, op_k, op_filed);
+        if let Some((op_k, op_filed)) = async_op_filed {
+            if op_filed.is_ok() {
+                file_regions(self, op_k, op_filed);
+            }
         }
         for &(cond_key, head_owner, prefix) in where_anons.0.iter() {
             self.locals.file_head_anon(cond_key, head_owner, None, &[], prefix);
@@ -10154,10 +10184,10 @@ pub fn p(q: fn(&u8) -> &u8) {}
         let g = |names| {
             let mut found = None;
             for w in cells(names).iter() {
-                if let Want::MemberFn(lib, k) = *w
-                    && k == member_key_of(checker_of(lib), MemberKind::Fn, "g")
-                {
-                    found = Some((*w, k));
+                if let Want::MemberFn(lib, k) = *w {
+                    if k == member_key_of(checker_of(lib), MemberKind::Fn, "g") {
+                        found = Some((*w, k));
+                    }
                 }
             }
             found.expect("`S::g`'s cell")
@@ -10216,10 +10246,10 @@ impl Opens {
             move |names: crate::front2::tables::head_tests::Src| {
                 let mut found = None;
                 for w in cells(names).iter() {
-                    if let Want::MemberFn(lib, k) = *w
-                        && k == member_key_of(checker_of(lib), MemberKind::Fn, name)
-                    {
-                        found = Some((*w, k));
+                    if let Want::MemberFn(lib, k) = *w {
+                        if k == member_key_of(checker_of(lib), MemberKind::Fn, name) {
+                            found = Some((*w, k));
+                        }
                     }
                 }
                 found.unwrap_or_else(|| panic!("`Opens::{name}`'s cell"))
@@ -10284,10 +10314,10 @@ impl<'x> S<'x> {
             let (names, sized, frame) = world_of(app);
             let mut found = None;
             for w in cells(names).iter() {
-                if let Want::MemberFn(lib, k) = *w
-                    && k == member_key_of(checker_of(lib), MemberKind::Fn, "g")
-                {
-                    found = Some((*w, k));
+                if let Want::MemberFn(lib, k) = *w {
+                    if k == member_key_of(checker_of(lib), MemberKind::Fn, "g") {
+                        found = Some((*w, k));
+                    }
                 }
             }
             let (w, key) = found.expect("`S::g`'s cell");

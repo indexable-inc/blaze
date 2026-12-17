@@ -1111,6 +1111,11 @@ enum Text {
     InProcess,
 }
 
+/// Read a record prefix and the remaining bytes only when the prefix is complete.
+fn split_bytes(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
+    (len <= bytes.len()).then(|| bytes.split_at(len))
+}
+
 /// A prefix ends immediately before the body delimiter recorded by the parser. A static's
 /// text digest includes the equals sign to distinguish it from a function prefix.
 fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
@@ -1118,7 +1123,7 @@ fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
     match prefix {
         None => Some(bytes),
         Some(end) => {
-            let (signature, body) = bytes.split_at_checked(end as usize)?;
+            let (signature, body) = split_bytes(bytes, end as usize)?;
             match body.first() {
                 Some(b'{') => Some(signature),
                 Some(b'=') => bytes.get(..signature.len() + 1),
@@ -1204,10 +1209,10 @@ fn hash_body_with_edits(h: &mut blaze_ids::Hasher, body: &[u8], zeros: &[(usize,
         }
         pos = e;
     }
-    if let Some(tail) = body.get(pos..)
-        && !tail.is_empty()
-    {
-        h.update(tail);
+    if let Some(tail) = body.get(pos..) {
+        if !tail.is_empty() {
+            h.update(tail);
+        }
     }
 }
 
@@ -2942,7 +2947,7 @@ fn decode_retaining_with<'n>(
         .get(9..13)
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(|b| usize::try_from(u32::from_le_bytes(b)).unwrap_or(usize::MAX))
-        .is_none_or(|terms| terms <= INLINE_DECODE_TERMS);
+        .map_or(true, |terms| terms <= INLINE_DECODE_TERMS);
     if small_terms {
         decode_retaining_body(bytes, text, tys, alloc, alloc, keep_text, verify_text)
     } else {
@@ -3171,12 +3176,9 @@ impl<'r> In<'r, '_, '_, '_> {
     }
     #[inline(always)]
     fn array<const N: usize>(&mut self, what: &'static str) -> Option<[u8; N]> {
-        let at = self.at;
-        let Some(array) = self.bytes.get(at..).and_then(|rest| rest.first_chunk::<N>()) else {
-            return self.fail_short(what, at);
-        };
-        self.at += N;
-        Some(*array)
+        let mut array = [0; N];
+        array.copy_from_slice(self.take(N, what)?);
+        Some(array)
     }
     /// A text written by [`Out::text`]: its length, then its bytes, UTF-8.
     #[inline(always)]
@@ -4861,10 +4863,10 @@ fn regions_fit_head(head: HeadRef<'_, '_>, r: &HeadRegions<Mem>, tys: PTys<'_>) 
             Ok(())
         }
         HeadRef::Impl { head, .. } => {
-            if let Some((s, _)) = &r.impl_header
-                && s.ty() != head.self_ty
-            {
-                return Err(E::Shape { what: "an impl's self type column is not laid over its self type" });
+            if let Some((s, _)) = &r.impl_header {
+                if s.ty() != head.self_ty {
+                    return Err(E::Shape { what: "an impl's self type column is not laid over its self type" });
+                }
             }
             // Each associated type's column over that member's value (`ImplHead::assoc`).
             for (name, col) in r.impl_assoc.iter() {
@@ -5264,20 +5266,20 @@ impl<'m> DefOrigin<'m> {
         let (&tag, rest) = bytes.split_first().ok_or_else(|| E::Short { what: "DefOrigin tag", at: 0 })?;
         match tag {
             0 => {
-                let (lib_b, tail) = rest.split_at_checked(32).ok_or_else(|| E::Short { what: "DefOrigin::Item key", at: 1 })?;
+                let (lib_b, tail) = split_bytes(rest, 32).ok_or_else(|| E::Short { what: "DefOrigin::Item key", at: 1 })?;
                 let mut id = [0u8; 32];
                 id.copy_from_slice(lib_b);
                 Ok((DefOrigin::Item(LibKey(ContentId(id))), tail))
             }
             1 => {
-                let (cont_b, r1) = rest.split_at_checked(32).ok_or_else(|| E::Short { what: "DefOrigin::Member container", at: 1 })?;
+                let (cont_b, r1) = split_bytes(rest, 32).ok_or_else(|| E::Short { what: "DefOrigin::Member container", at: 1 })?;
                 let (&kind_b, r2) = r1.split_first().ok_or_else(|| E::Short { what: "DefOrigin::Member kind", at: 33 })?;
                 let kind = member_kind_of_byte(kind_b)?;
-                let (len_b, r3) = r2.split_at_checked(4).ok_or_else(|| E::Short { what: "DefOrigin::Member name len", at: 34 })?;
+                let (len_b, r3) = split_bytes(r2, 4).ok_or_else(|| E::Short { what: "DefOrigin::Member name len", at: 34 })?;
                 let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
                     .map_err(|_| E::TooBig { what: "DefOrigin::Member name len" })?;
-                let (name, r4) = r3.split_at_checked(len).ok_or_else(|| E::Short { what: "DefOrigin::Member name", at: 38 })?;
-                let (src_b, tail) = r4.split_at_checked(32).ok_or_else(|| E::Short { what: "DefOrigin::Member source_member", at: 38 + len })?;
+                let (name, r4) = split_bytes(r3, len).ok_or_else(|| E::Short { what: "DefOrigin::Member name", at: 38 })?;
+                let (src_b, tail) = split_bytes(r4, 32).ok_or_else(|| E::Short { what: "DefOrigin::Member source_member", at: 38 + len })?;
                 let mut cont = [0u8; 32];
                 cont.copy_from_slice(cont_b);
                 let mut src = [0u8; 32];
@@ -5293,8 +5295,8 @@ impl<'m> DefOrigin<'m> {
                 ))
             }
             2 => {
-                let (def_b, r1) = rest.split_at_checked(16).ok_or_else(|| E::Short { what: "DefOrigin::Opaque definer", at: 1 })?;
-                let (idx_b, r2) = r1.split_at_checked(4).ok_or_else(|| E::Short { what: "DefOrigin::Opaque index", at: 17 })?;
+                let (def_b, r1) = split_bytes(rest, 16).ok_or_else(|| E::Short { what: "DefOrigin::Opaque definer", at: 1 })?;
+                let (idx_b, r2) = split_bytes(r1, 4).ok_or_else(|| E::Short { what: "DefOrigin::Opaque index", at: 17 })?;
                 let (&flags, tail) = r2.split_first().ok_or_else(|| E::Short { what: "DefOrigin::Opaque flags", at: 21 })?;
                 let mut def = [0u8; 16];
                 def.copy_from_slice(def_b);
@@ -5804,7 +5806,7 @@ impl<'m> HeadView<'m> {
 
     /// Opens and strictly verifies an extended `BZHV` record in place.
     pub fn open_extended(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
-        let (hdr, mut rest) = bytes.split_at_checked(28).ok_or_else(|| E::Short { what: "BZHV header", at: 0 })?;
+        let (hdr, mut rest) = split_bytes(bytes, 28).ok_or_else(|| E::Short { what: "BZHV header", at: 0 })?;
         if &hdr[..4] != EXTENDED_HEAD_MAGIC.as_slice() {
             return Err(E::NotThisRecord);
         }
@@ -5824,7 +5826,7 @@ impl<'m> HeadView<'m> {
         rest = after_origin;
 
         let fn_facts = if flags & 0x01 != 0 {
-            let (fb, tail) = rest.split_at_checked(32).ok_or_else(|| E::Short { what: "BZHV FnRowFacts", at: bytes.len() - rest.len() })?;
+            let (fb, tail) = split_bytes(rest, 32).ok_or_else(|| E::Short { what: "BZHV FnRowFacts", at: bytes.len() - rest.len() })?;
             let mut arr = [0u8; 32];
             arr.copy_from_slice(fb);
             rest = tail;
@@ -5865,10 +5867,10 @@ impl<'m> HeadView<'m> {
             None
         };
 
-        let (bzhd_len_b, after_len) = rest.split_at_checked(4).ok_or_else(|| E::Short { what: "BZHV raw_bzhd len", at: bytes.len() - rest.len() })?;
+        let (bzhd_len_b, after_len) = split_bytes(rest, 4).ok_or_else(|| E::Short { what: "BZHV raw_bzhd len", at: bytes.len() - rest.len() })?;
         let bzhd_len = usize::try_from(u32::from_le_bytes([bzhd_len_b[0], bzhd_len_b[1], bzhd_len_b[2], bzhd_len_b[3]]))
             .map_err(|_| E::TooBig { what: "BZHV raw_bzhd len" })?;
-        let (raw_bzhd, trailing) = after_len.split_at_checked(bzhd_len).ok_or_else(|| E::Short { what: "BZHV raw_bzhd", at: bytes.len() - after_len.len() })?;
+        let (raw_bzhd, trailing) = split_bytes(after_len, bzhd_len).ok_or_else(|| E::Short { what: "BZHV raw_bzhd", at: bytes.len() - after_len.len() })?;
         if !trailing.is_empty() {
             return Err(E::Trailing { at: bytes.len() - trailing.len() });
         }
@@ -6045,24 +6047,24 @@ fn write_utf8_slice(out: &mut RecordBytes<'_>, s: &str, what: &'static str) -> R
 }
 
 fn read_utf8_slice<'m>(bytes: &'m [u8], what: &'static str) -> Result<(&'m str, &'m [u8]), HeadRecordError> {
-    let (len_b, rest) = bytes.split_at_checked(4).ok_or_else(|| E::Short { what, at: 0 })?;
+    let (len_b, rest) = split_bytes(bytes, 4).ok_or_else(|| E::Short { what, at: 0 })?;
     let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
         .map_err(|_| E::TooBig { what })?;
-    let (slice, tail) = rest.split_at_checked(len).ok_or_else(|| E::Short { what, at: 4 })?;
+    let (slice, tail) = split_bytes(rest, len).ok_or_else(|| E::Short { what, at: 4 })?;
     let s = core::str::from_utf8(slice).map_err(|_| E::Shape { what })?;
     Ok((s, tail))
 }
 
 fn decode_object_trait_view<'m>(bytes: &'m [u8]) -> Result<(ObjectTraitView<'m>, &'m [u8]), HeadRecordError> {
-    let (hdr, rest) = bytes.split_at_checked(40).ok_or_else(|| E::Short { what: "ObjectTraitView header", at: 0 })?;
+    let (hdr, rest) = split_bytes(bytes, 40).ok_or_else(|| E::Short { what: "ObjectTraitView header", at: 0 })?;
     let mut shape = [0u8; 32];
     shape.copy_from_slice(&hdr[..32]);
     let sc = usize::try_from(u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]])).map_err(|_| E::TooBig { what: "ObjectTrait supers" })?;
     let mc = usize::try_from(u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]])).map_err(|_| E::TooBig { what: "ObjectTrait methods" })?;
     let sbytes = sc.checked_mul(24).ok_or(E::TooBig { what: "ObjectTrait supers bytes" })?;
     let mbytes = mc.checked_mul(20).ok_or(E::TooBig { what: "ObjectTrait methods bytes" })?;
-    let (supers_raw, r1) = rest.split_at_checked(sbytes).ok_or_else(|| E::Short { what: "ObjectTrait supers", at: 40 })?;
-    let (methods_raw, tail) = r1.split_at_checked(mbytes).ok_or_else(|| E::Short { what: "ObjectTrait methods", at: 40 + sbytes })?;
+    let (supers_raw, r1) = split_bytes(rest, sbytes).ok_or_else(|| E::Short { what: "ObjectTrait supers", at: 40 })?;
+    let (methods_raw, tail) = split_bytes(r1, mbytes).ok_or_else(|| E::Short { what: "ObjectTrait methods", at: 40 + sbytes })?;
     for i in 0..mc {
         let row = &methods_raw[i * 20..(i + 1) * 20];
         if row[16] > 2 || row[17] != 0 || row[18] != 0 || row[19] != 0 {
@@ -6317,7 +6319,7 @@ fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
 }
 
 fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
-    let (hdr, rest) = bytes.split_at_checked(68).ok_or_else(|| E::Short { what: "AdtHeadView header", at: 0 })?;
+    let (hdr, rest) = split_bytes(bytes, 68).ok_or_else(|| E::Short { what: "AdtHeadView header", at: 0 })?;
     let kind = match hdr[0] {
         0 => tc::AdtKind::Struct,
         1 => tc::AdtKind::Enum,
@@ -6390,18 +6392,18 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadV
     let dbytes = dc.checked_mul(16).ok_or(E::TooBig { what: "AdtHeadView discrs bytes" })?;
     let nbytes = nc.checked_mul(HEAD_TY_BYTES).ok_or(E::TooBig { what: "AdtHeadView ty nodes bytes" })?;
     let lbytes = lc.checked_mul(4).ok_or(E::TooBig { what: "AdtHeadView ty lists bytes" })?;
-    let (variants_raw, r1) = rest.split_at_checked(vbytes).ok_or_else(|| E::Short { what: "AdtHeadView variants", at: 68 })?;
-    let (fields_raw, r2) = r1.split_at_checked(fbytes).ok_or_else(|| E::Short { what: "AdtHeadView fields", at: 68 + vbytes })?;
-    let (discrs_raw, r3) = r2.split_at_checked(dbytes).ok_or_else(|| E::Short { what: "AdtHeadView discrs", at: 68 + vbytes + fbytes })?;
-    let (ty_nodes_raw, r4) = r3.split_at_checked(nbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty nodes", at: 68 + vbytes + fbytes + dbytes })?;
-    let (ty_lists_raw, tail) = r4.split_at_checked(lbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
+    let (variants_raw, r1) = split_bytes(rest, vbytes).ok_or_else(|| E::Short { what: "AdtHeadView variants", at: 68 })?;
+    let (fields_raw, r2) = split_bytes(r1, fbytes).ok_or_else(|| E::Short { what: "AdtHeadView fields", at: 68 + vbytes })?;
+    let (discrs_raw, r3) = split_bytes(r2, dbytes).ok_or_else(|| E::Short { what: "AdtHeadView discrs", at: 68 + vbytes + fbytes })?;
+    let (ty_nodes_raw, r4) = split_bytes(r3, nbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty nodes", at: 68 + vbytes + fbytes + dbytes })?;
+    let (ty_lists_raw, tail) = split_bytes(r4, lbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
     for row in variants_raw.chunks_exact(36) {
         if row[..16] == [0; 16] || row[..16] == owner.0.to_le_bytes() {
             return Err(E::Shape { what: "an AdtHeadView variant key is zero or equals its owner" });
         }
         let start = u32::from_le_bytes([row[28], row[29], row[30], row[31]]);
         let len = u32::from_le_bytes([row[32], row[33], row[34], row[35]]);
-        if start.checked_add(len).is_none_or(|end| end > field_count) {
+        if start.checked_add(len).map_or(true, |end| end > field_count) {
             return Err(E::Shape { what: "a variant's fields run past the ADT's" });
         }
         if row[25] > 1 {

@@ -117,7 +117,7 @@ fn unified_relations_are_recorded_stricter_steps() {
 
     let (codes, refused) = of("widen");
     assert!(codes.is_empty(), "ORACLE `widen`: rustc accepts it (Option is covariant); no finding may be reported: {codes:?} {refused:?}");
-    assert!(refused.as_ref().is_none_or(|r| is_unified(r, variance)), "`widen`: clean, or refused by VarianceUnknown: {refused:?}");
+    assert!(refused.as_ref().map_or(true, |r| is_unified(r, variance)), "`widen`: clean, or refused by VarianceUnknown: {refused:?}");
 
     let (codes, refused) = of("same");
     assert!(codes.is_empty() && refused.is_none(), "TWIN `same`: a step with no finding depending on it checks clean: {codes:?} {refused:?}");

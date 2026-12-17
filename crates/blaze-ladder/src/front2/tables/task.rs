@@ -213,13 +213,12 @@ impl<'a> BsfReader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], StretchFrontError> {
-        match self.bytes.split_at_checked(n) {
-            Some((head, rest)) => {
-                self.bytes = rest;
-                Ok(head)
-            }
-            None => Err(StretchFrontError::Short { need: n, left: self.bytes.len() }),
+        if n > self.bytes.len() {
+            return Err(StretchFrontError::Short { need: n, left: self.bytes.len() });
         }
+        let (head, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        Ok(head)
     }
 
     fn take_array<const N: usize>(&mut self) -> Result<[u8; N], StretchFrontError> {
@@ -650,9 +649,7 @@ impl StretchFront {
         for at in 0..scope_len {
             let raw = r.take_u32()?;
             let krate = usize::try_from(raw).map_err(|_| StretchFrontError::CountOverflow { what: "scope index", count: usize::MAX })?;
-            if let Some(prev) = prev_scope
-                && krate <= prev
-            {
+            if prev_scope.is_some_and(|prev| krate <= prev) {
                 return Err(StretchFrontError::UnsortedScope { at });
             }
             prev_scope = Some(krate);
@@ -673,9 +670,7 @@ impl StretchFront {
             let name_len = usize::try_from(name_len_u32).map_err(|_| StretchFrontError::CountOverflow { what: "lang name", count: usize::MAX })?;
             let raw_name = r.take(name_len)?;
             let name = core::str::from_utf8(raw_name).map_err(|_| StretchFrontError::InvalidUtf8 { at })?;
-            if let Some(prev) = prev_lang
-                && name <= prev
-            {
+            if prev_lang.is_some_and(|prev| name <= prev) {
                 return Err(StretchFrontError::UnsortedLangs { at });
             }
             prev_lang = Some(name);
@@ -700,9 +695,7 @@ impl StretchFront {
         let mut prev_read: Option<TableRead> = None;
         for at in 0..reads_len {
             let read = decode_table_read(&mut r)?;
-            if let Some(prev) = prev_read
-                && read <= prev
-            {
+            if prev_read.is_some_and(|prev| read <= prev) {
                 return Err(StretchFrontError::UnsortedReads { at });
             }
             prev_read = Some(read);
@@ -1104,10 +1097,10 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
         } else {
             ReadSink::binding(self.recorder, module, ns, name);
         }
-        if let Some(filters) = filters
-            && !self.recorder.in_repeat_ask()
-        {
-            filters.binding_insert(module, ns, name);
+        if let Some(filters) = filters {
+            if !self.recorder.in_repeat_ask() {
+                filters.binding_insert(module, ns, name);
+            }
         }
     }
 
@@ -1865,10 +1858,10 @@ fn detach_and_reset_reuse<'v, 'n, 'w>(
 ) {
     let ReuseHold { ss, heads_alloc, snapshot, facts_crate: _, reuse_buckets } = hold;
     let (mut store, mut keys, mut bucket_index) = blaze_own::Box::into_inner(world).into_store_and_keys();
-    if reuse_buckets
-        && let Some(ix) = bucket_index.as_mut()
-    {
-        ix.end_body_reuse(heads_alloc);
+    if reuse_buckets {
+        if let Some(ix) = bucket_index.as_mut() {
+            ix.end_body_reuse(heads_alloc);
+        }
     }
     drop(bucket_index);
     let _ = store.stretch_facts.take();
@@ -1881,10 +1874,10 @@ fn detach_and_reset_reuse<'v, 'n, 'w>(
 
 impl Drop for BodyWorldGuard<'_, '_, '_, '_> {
     fn drop(&mut self) {
-        if let Some(world) = self.world.take()
-            && let Some(hold) = self.reuse.take()
-        {
-            detach_and_reset_reuse(world, hold);
+        if let Some(world) = self.world.take() {
+            if let Some(hold) = self.reuse.take() {
+                detach_and_reset_reuse(world, hold);
+            }
         }
     }
 }
@@ -2393,9 +2386,7 @@ fn append_said<'n, 'a>(
         }
         push(SaidWhat::Borrow { code: d.code }, d.start, d.end, words);
     }
-    if let Some(refused) = &borrows.refused
-        && !matches!(refused, BorrowRefused::Untyped(_))
-    {
+    if let Some(refused) = borrows.refused.as_ref().filter(|refused| !matches!(refused, BorrowRefused::Untyped(_))) {
         let (start, end) = refused.range().unwrap_or((0, 0));
         let mut words = Covariant::new(CapString::new(), alloc);
         match refused {
@@ -4292,9 +4283,7 @@ pub fn body_4(x: u8) -> u8 {
         impl ReadKeyer for CountingKeyer {
             fn key(&self, _tables: Tables<'_, '_>, read: TableRead) -> Result<Option<PlacedCell>, TaskError> {
                 self.placements.set(self.placements.get().saturating_add(1));
-                if let TableRead::Names(NameCell::Item { key }) = read
-                    && key == self.err_key
-                {
+                if matches!(read, TableRead::Names(NameCell::Item { key }) if key == self.err_key) {
                     return Err(TaskError::Write);
                 }
                 let (kind, subject, cell) = match read {

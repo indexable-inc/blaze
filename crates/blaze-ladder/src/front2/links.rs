@@ -1871,7 +1871,7 @@ mod tests {
     /// recorded in `CrateLinks::foreign`.
     #[test]
     fn attr_proc_macro_inside_extern_block_collects_foreign_link_name() {
-        use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+        use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Transparency, lex};
         use blaze_id::{ContentId, CrateItemKey};
         use blaze_scope::graph::Sysroot;
         use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
@@ -1920,10 +1920,7 @@ pub fn own() {}
                     (ProcKind::FnLike | ProcKind::Derive, _) | (ProcKind::Attr, None | Some(_)) => return Err(refused),
                 };
                 let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-                // The expansion host owns the buffers in blaze_expand::Produced.
-                let mut origins = blaze_own::Vec::with_capacity_in(tokens.tokens().len(), alloc);
-                origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: blaze_own::Vec::new_in(alloc), text: blaze_own::Vec::new_in(alloc) })
+                Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
             }
         }
         static FILES: Runner = Runner;

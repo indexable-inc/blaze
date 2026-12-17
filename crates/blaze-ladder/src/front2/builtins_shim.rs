@@ -142,7 +142,7 @@ impl fmt::Display for BuiltinsRefused {
     }
 }
 
-impl core::error::Error for BuiltinsRefused {}
+impl std::error::Error for BuiltinsRefused {}
 
 /// Each routine's exported fn in the compiler_builtins the program of `roots` links (the link
 /// closure of `roots`, linked.rs: the one reading of the link rule, which the program's lang

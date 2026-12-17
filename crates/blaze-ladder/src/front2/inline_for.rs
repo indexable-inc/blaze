@@ -291,15 +291,15 @@ pub fn copy_ty_into(
                     out.intern_list(&kids).ok()
                 }
             };
-            if let PNode::Param(pi) | PNode::ConstParam(pi) = node
-                && let Some(sub) = subst
-            {
-                let p_idx = usize::try_from(pi).ok()?;
-                let &rep = sub.get(p_idx)?;
-                if let Some(slot) = mapped.as_mut_slice().get_mut(i) {
-                    *slot = Some(rep);
+            if let PNode::Param(pi) | PNode::ConstParam(pi) = node {
+                if let Some(sub) = subst {
+                    let p_idx = usize::try_from(pi).ok()?;
+                    let &rep = sub.get(p_idx)?;
+                    if let Some(slot) = mapped.as_mut_slice().get_mut(i) {
+                        *slot = Some(rep);
+                    }
+                    continue;
                 }
-                continue;
             }
             let copied = match node {
                 PNode::Infer | PNode::Error | PNode::Future(..) => return None,
@@ -878,17 +878,20 @@ fn head_spelling<'n, S: NamesSource<'n>>(
                     if is_enum {
                         for &v_node in view.rows(view.list(blaze_zir::body::head::FIELDS)).unwrap_or(&[]) {
                             let mut tag = None;
-                            if let Ok(variant) = blaze_zir::body::Variant::decode(v_node)
-                                && let Ok(attrs) = view.rows(variant.attrs)
-                            {
-                                for &attr_node in attrs {
-                                    if let Ok(attr) = view.attr(attr_node)
-                                        && let Ok(path) = view.text_at(attr.path)
-                                        && matches!(path.trim(), "blaze::tag" | "::blaze::tag")
-                                        && let Ok(args) = view.text_at(attr.args)
-                                        && let Some(parsed) = parse_tag_attr_str(args, alloc)
-                                    {
-                                        tag = Some(parsed);
+                            if let Ok(variant) = blaze_zir::body::Variant::decode(v_node) {
+                                if let Ok(attrs) = view.rows(variant.attrs) {
+                                    for &attr_node in attrs {
+                                        if let Ok(attr) = view.attr(attr_node) {
+                                            if let Ok(path) = view.text_at(attr.path) {
+                                                if matches!(path.trim(), "blaze::tag" | "::blaze::tag") {
+                                                    if let Ok(args) = view.text_at(attr.args) {
+                                                        if let Some(parsed) = parse_tag_attr_str(args, alloc) {
+                                                            tag = Some(parsed);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -992,30 +995,31 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
                 match orig_head.self_ {
                     SelfTy::None => {}
                     SelfTy::Trait(_) => {
-                        if let Some(&first) = subst_args.first()
-                            && args_equal(r.store.tys.view(), &[first], probe_tys, &[inner_ty], alloc)
-                        {
-                            self_matches = true;
+                        if let Some(&first) = subst_args.first() {
+                            if args_equal(r.store.tys.view(), &[first], probe_tys, &[inner_ty], alloc) {
+                                self_matches = true;
+                            }
                         }
                     }
                     SelfTy::Ty(self_ty, _) => {
-                        if let Ok(sub_self) = r.store.tys.subst(self_ty, subst_args)
-                            && args_equal(r.store.tys.view(), &[sub_self], probe_tys, &[inner_ty], alloc)
-                        {
-                            self_matches = true;
+                        if let Ok(sub_self) = r.store.tys.subst(self_ty, subst_args) {
+                            if args_equal(r.store.tys.view(), &[sub_self], probe_tys, &[inner_ty], alloc) {
+                                self_matches = true;
+                            }
                         }
                     }
                 }
                 if !self_matches {
                     let store_view = r.store.tys.view();
                     for &(param_name, param_idx) in orig_head.params.iter() {
-                        if let Ok(ix) = usize::try_from(param_idx)
-                            && let Some(&sub_ty) = subst_args.get(ix)
-                            && args_equal(store_view, &[sub_ty], probe_tys, &[inner_ty], alloc)
-                        {
-                            matched_param = Some(param_name);
-                            orig_lib_text = Some((orig_head.lib, orig_head.text));
-                            break;
+                        if let Ok(ix) = usize::try_from(param_idx) {
+                            if let Some(&sub_ty) = subst_args.get(ix) {
+                                if args_equal(store_view, &[sub_ty], probe_tys, &[inner_ty], alloc) {
+                                    matched_param = Some(param_name);
+                                    orig_lib_text = Some((orig_head.lib, orig_head.text));
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -1026,18 +1030,19 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
             }
             if let Some(param_name) = matched_param {
                 let view = body.lowered.view();
-                if let Ok(spell) = Spelling::of(&view)
-                    && let Ok(text) = spell.get(param_name)
-                {
-                    let s = Covariant::new(String::from_str(text), alloc);
-                    return Some(EnumPrefix::Anchored(s));
+                if let Ok(spell) = Spelling::of(&view) {
+                    if let Ok(text) = spell.get(param_name) {
+                        let s = Covariant::new(String::from_str(text), alloc);
+                        return Some(EnumPrefix::Anchored(s));
+                    }
                 }
-                if let Some((lib, text)) = orig_lib_text
-                    && let Ok(spell) = head_spelling(r, spellings, *orig_key, lib, text, false, r.store.tys.alloc())
-                    && let Some(p_text) = spell.get(param_name)
-                {
-                    let s = Covariant::new(String::from_str(p_text), alloc);
-                    return Some(EnumPrefix::Anchored(s));
+                if let Some((lib, text)) = orig_lib_text {
+                    if let Ok(spell) = head_spelling(r, spellings, *orig_key, lib, text, false, r.store.tys.alloc()) {
+                        if let Some(p_text) = spell.get(param_name) {
+                            let s = Covariant::new(String::from_str(p_text), alloc);
+                            return Some(EnumPrefix::Anchored(s));
+                        }
+                    }
                 }
             }
         }
@@ -2661,11 +2666,11 @@ fn descriptor_uses<'a>(
                     continue;
                 }
                 Ok(blaze_zir::body::Expr::Field { base, name }) if refers_to_pat(view, base, bound_pat) => {
-                    if let Ok(text) = view.name_text(name)
-                        && let Some(kind) = TypeFieldKind::of(text)
-                    {
-                        need.add(kind);
-                        direct_uses += 1;
+                    if let Ok(text) = view.name_text(name) {
+                        if let Some(kind) = TypeFieldKind::of(text) {
+                            need.add(kind);
+                            direct_uses += 1;
+                        }
                     }
                     continue;
                 }
@@ -3606,10 +3611,10 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                         ff_clauses.push((container, trait_, args));
                     }
                     tc::PClause::Trait { trait_, args } => {
-                        if sized_trait == Some(trait_)
-                            && let Ok([only]) = store_tys.list(args)
-                        {
-                            sized_for_container.push((*only, trait_));
+                        if sized_trait == Some(trait_) {
+                            if let Ok([only]) = store_tys.list(args) {
+                                sized_for_container.push((*only, trait_));
+                            }
                         }
                     }
                     _ => {}
@@ -3813,10 +3818,10 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                     shadow_preds.push(tc::PClause::Trait { trait_, args: full_args }, Src::Derived);
                 }
             }
-            if let Some(sized_key) = sf.sized
-                && let Ok(sized_args) = r.store.tys.intern_list(&[field_param])
-            {
-                shadow_preds.push(tc::PClause::Trait { trait_: sized_key, args: sized_args }, Src::Derived);
+            if let Some(sized_key) = sf.sized {
+                if let Ok(sized_args) = r.store.tys.intern_list(&[field_param]) {
+                    shadow_preds.push(tc::PClause::Trait { trait_: sized_key, args: sized_args }, Src::Derived);
+                }
             }
         }
         // The extra field parameters belong only to the definition-time check.
@@ -3925,12 +3930,12 @@ fn enum_bound_of_param<'n, S: NamesSource<'n>>(
         if enum_trait == Some(tr) {
             best = EnumBound::Enum;
         }
-        if let Some(lib) = r.keys.library_in(r.names, tr)
-            && let Some(supers) = r.store.maps.supers.get(&lib)
-        {
-            for &(sup_lib, _) in supers.iter() {
-                if let Ok(sup_ck) = r.keys.item(sup_lib) {
-                    queue.push(sup_ck);
+        if let Some(lib) = r.keys.library_in(r.names, tr) {
+            if let Some(supers) = r.store.maps.supers.get(&lib) {
+                for &(sup_lib, _) in supers.iter() {
+                    if let Ok(sup_ck) = r.keys.item(sup_lib) {
+                        queue.push(sup_ck);
+                    }
                 }
             }
         }

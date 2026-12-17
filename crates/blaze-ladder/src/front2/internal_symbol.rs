@@ -348,7 +348,7 @@ pub fn definition<'n, S: NamesSource<'n>>(names: S, name: &str, panic: Panic, al
                     found = Some(key);
                 }
                 Some(_) => {
-                    if second.is_none_or(|s| key < s) {
+                    if second.map_or(true, |s| key < s) {
                         second = Some(key);
                     }
                 }

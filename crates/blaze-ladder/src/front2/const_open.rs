@@ -155,11 +155,12 @@ fn resolve_use_target<'n, S: NamesSource<'n>>(
         Some(p) => super::item_site::written_site(resolver, marks, module, view, p, false, name, range)?.module,
         None => module,
     };
-    if let Some(&head) = row.path.first()
-        && !row.abs
-        && let Some(item) = locals.find(owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module())
-    {
-        at_module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), range))?;
+    if let Some(&head) = row.path.first() {
+        if !row.abs {
+            if let Some(item) = locals.find(owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module()) {
+                at_module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), range))?;
+            }
+        }
     }
     let dollar = if row.abs { None } else { super::glob_uses::dollar_of(row.path.first().copied(), row.first_mark) };
     match resolver.path_with(at_module, dollar, row.abs, row.path, ns) {
@@ -360,10 +361,10 @@ pub(super) fn local_arg<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
             return Ok(Some(LocalArg::Type));
         }
         let ty_target = resolve_use_target(resolver, marks, locals, owner, module, view, scope, Some(p), name, &row, Ns::Type, range)?;
-        if let Some(target) = ty_target
-            && matches!(target.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. })
-        {
-            return Ok(Some(LocalArg::Type));
+        if let Some(target) = ty_target {
+            if matches!(target.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. }) {
+                return Ok(Some(LocalArg::Type));
+            }
         }
         return match resolve_use_target(resolver, marks, locals, owner, module, view, scope, Some(p), name, &row, Ns::Value, range)? {
             Some(target) if target.kind == Kind::Const => {

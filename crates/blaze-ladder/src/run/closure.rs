@@ -131,13 +131,13 @@ impl<'a, J> AffinityScheduler<'a, J> {
         }
         // Never queue a second job behind a busy worker (which may be compiling a giant function)
         // while any peer is completely idle.
-        if self.allow_steal
-            && let Some(idle) = self.least_loaded_below(1)
-        {
-            self.worker_in_flight[idle] = 1;
-            self.in_flight += 1;
-            self.steals = self.steals.saturating_add(1);
-            return Some((idle, job));
+        if self.allow_steal {
+            if let Some(idle) = self.least_loaded_below(1) {
+                self.worker_in_flight[idle] = 1;
+                self.in_flight += 1;
+                self.steals = self.steals.saturating_add(1);
+                return Some((idle, job));
+            }
         }
         let target_cap = if self.allow_steal && self.least_loaded_below(self.steal_low_water).is_some() {
             self.steal_low_water
@@ -154,11 +154,12 @@ impl<'a, J> AffinityScheduler<'a, J> {
             self.worker_queues[home].push_back((tabled, job));
         }
         self.queued += 1;
-        if self.allow_steal
-            && let Some(thief) = self.least_loaded_below(self.steal_low_water)
-            && let Some(stolen) = self.next_dispatch_for(thief)
-        {
-            return Some((thief, stolen));
+        if self.allow_steal {
+            if let Some(thief) = self.least_loaded_below(self.steal_low_water) {
+                if let Some(stolen) = self.next_dispatch_for(thief) {
+                    return Some((thief, stolen));
+                }
+            }
         }
         None
     }
@@ -201,18 +202,18 @@ impl<'a, J> AffinityScheduler<'a, J> {
         if self.queued == 0 {
             return None;
         }
-        if self.allow_steal
-            && let Some(starved) = self.least_loaded_below(self.steal_low_water)
-            && let Some(job) = self.next_dispatch_for(starved)
-        {
-            return Some((starved, job));
+        if self.allow_steal {
+            if let Some(starved) = self.least_loaded_below(self.steal_low_water) {
+                if let Some(job) = self.next_dispatch_for(starved) {
+                    return Some((starved, job));
+                }
+            }
         }
         for w in 0..self.active_workers {
-            if !self.worker_queues[w].is_empty()
-                && self.worker_in_flight[w] < self.per_worker_cap
-                && let Some(job) = self.next_dispatch_for(w)
-            {
-                return Some((w, job));
+            if !self.worker_queues[w].is_empty() && self.worker_in_flight[w] < self.per_worker_cap {
+                if let Some(job) = self.next_dispatch_for(w) {
+                    return Some((w, job));
+                }
             }
         }
         None
@@ -221,7 +222,7 @@ impl<'a, J> AffinityScheduler<'a, J> {
     fn least_loaded_below(&self, limit: usize) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (w, &load) in self.worker_in_flight.iter().enumerate() {
-            if load < limit && best.is_none_or(|(_, best_load)| load < best_load) {
+            if load < limit && best.map_or(true, |(_, best_load)| load < best_load) {
                 best = Some((w, load));
                 if load == 0 {
                     break;
@@ -235,7 +236,7 @@ impl<'a, J> AffinityScheduler<'a, J> {
         let mut best: Option<(usize, usize)> = None;
         for (w, q) in self.worker_queues.iter().enumerate() {
             let len = q.len();
-            if len > 0 && best.is_none_or(|(_, best_len)| len > best_len) {
+            if len > 0 && best.map_or(true, |(_, best_len)| len > best_len) {
                 best = Some((w, len));
             }
         }
@@ -402,15 +403,16 @@ impl<K> SharedTyping<K> {
         FRun: FnOnce(&mut C, ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError>,
         FTyped: FnOnce(&mut C, ItemKey, Result<Checked<'static>, TypedGap>) -> Result<Option<(usize, Checked<'static>)>, RunError>,
     {
-        if !is_local(key)
-            && let Some(bytes) = self.shared.get_typed_bytes(key)
-            && let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc)
-        {
-            let made = use_typed(ctx, key, Ok(checked))?;
-            if made.is_some() {
-                self.counts.read += 1;
+        if !is_local(key) {
+            if let Some(bytes) = self.shared.get_typed_bytes(key) {
+                if let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc) {
+                    let made = use_typed(ctx, key, Ok(checked))?;
+                    if made.is_some() {
+                        self.counts.read += 1;
+                    }
+                    return Ok(made);
+                }
             }
-            return Ok(made);
         }
         match self.kept.source(key) {
             Ok(BodySource::Run(kind)) => {
@@ -437,10 +439,10 @@ impl<K> SharedTyping<K> {
                 if let Some((_, ref checked)) = made {
                     self.counts.checked[kind.index()] += 1;
                     let mut should_persist = true;
-                    if shareable
-                        && let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc)
-                    {
-                        should_persist = self.shared.put_typed_bytes(key, encoded.as_slice());
+                    if shareable {
+                        if let Ok(encoded) = blaze_typeck::checked_record::encode(checked, self.alloc) {
+                            should_persist = self.shared.put_typed_bytes(key, encoded.as_slice());
+                        }
                     }
                     if should_persist {
                         self.kept.keep_checked(key, kind, checked);
@@ -449,10 +451,10 @@ impl<K> SharedTyping<K> {
                 Ok(made)
             }
             Ok(BodySource::Read(checked)) => {
-                if !is_local(key)
-                    && let Ok(encoded) = blaze_typeck::checked_record::encode(&checked, self.alloc)
-                {
-                    let _ = self.shared.put_typed_bytes(key, encoded.as_slice());
+                if !is_local(key) {
+                    if let Ok(encoded) = blaze_typeck::checked_record::encode(&checked, self.alloc) {
+                        let _ = self.shared.put_typed_bytes(key, encoded.as_slice());
+                    }
                 }
                 let made = use_typed(ctx, key, Ok(checked))?;
                 if made.is_some() {

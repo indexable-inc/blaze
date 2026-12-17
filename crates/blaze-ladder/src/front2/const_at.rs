@@ -181,13 +181,16 @@ impl<A: Allocator + Copy> Needs<A> {
             while cur != u32::MAX {
                 let Ok(idx) = usize::try_from(cur) else { break };
                 let Some(&(n, start, len)) = self.rows.get(idx) else { break };
-                if n == need
-                    && let Ok(s) = usize::try_from(start)
-                    && let Ok(l) = usize::try_from(len)
-                    && let Some(e) = s.checked_add(l)
-                    && self.args.get(s..e) == Some(args)
-                {
-                    return Ok(());
+                if n == need {
+                    if let Ok(s) = usize::try_from(start) {
+                        if let Ok(l) = usize::try_from(len) {
+                            if let Some(e) = s.checked_add(l) {
+                                if self.args.get(s..e) == Some(args) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
                 }
                 cur = self.next.get(idx).copied().unwrap_or(u32::MAX);
             }
@@ -304,18 +307,18 @@ pub fn needs_of<A: Allocator + Copy>(
 pub fn plain_needs_of<A: Allocator + Copy>(done: &Checked<'_>, out: &mut Needs<A>) -> Result<(), BuildError> {
     let at_args = done.const_args.column::<0>();
     for (e, d) in done.expr_defs.column::<0>().iter().zip(done.expr_defs.column::<1>().iter()) {
-        if let &Def::Const(item) = d
-            && at_args.binary_search(e).is_err()
-        {
-            out.push(ConstNeed::Item(item), &[])?;
+        if let &Def::Const(item) = d {
+            if at_args.binary_search(e).is_err() {
+                out.push(ConstNeed::Item(item), &[])?;
+            }
         }
     }
     let pat_at_args = done.pat_const_args.column::<0>();
     for (p, d) in done.pat_defs.column::<0>().iter().zip(done.pat_defs.column::<1>().iter()) {
-        if let &Def::Const(item) = d
-            && pat_at_args.binary_search(p).is_err()
-        {
-            out.push(ConstNeed::Item(item), &[])?;
+        if let &Def::Const(item) = d {
+            if pat_at_args.binary_search(p).is_err() {
+                out.push(ConstNeed::Item(item), &[])?;
+            }
         }
     }
     Ok(())
@@ -493,10 +496,10 @@ pub fn copy_ground(from: PTys<'_>, args: &[PTy], into: &mut PortableTys<'_>, scr
     let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     for &at_pty in order.iter() {
         let raw_node = from.node(at_pty).map_err(|_| CopyFail::Malformed)?;
-        if let PNode::Record(s, _) = raw_node
-            && let Some(names) = from.record_names(s)
-        {
-            into.register_record_schema(s, names).map_err(|_| CopyFail::Full)?;
+        if let PNode::Record(s, _) = raw_node {
+            if let Some(names) = from.record_names(s) {
+                into.register_record_schema(s, names).map_err(|_| CopyFail::Full)?;
+            }
         }
         let map_list = |l: List, list: &mut Vec<PTy, Alloc<'_>>, mapped: &Map<PTy, PTy, FixedState, Alloc<'_>>, into: &mut PortableTys<'_>| -> Result<List, CopyFail> {
             list.clear();

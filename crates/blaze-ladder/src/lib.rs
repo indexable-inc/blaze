@@ -53,4 +53,8 @@ pub mod toolchain_image;
 pub mod trap;
 
 #[cfg(test)]
+#[path = "../tests/proc_macro_fixture/mod.rs"]
+mod proc_macro_fixture;
+
+#[cfg(test)]
 mod tests;

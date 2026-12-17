@@ -71,7 +71,7 @@ impl fmt::Display for HalfQuadRefusal {
     }
 }
 
-impl core::error::Error for HalfQuadRefusal {}
+impl std::error::Error for HalfQuadRefusal {}
 
 /// An IEEE 754 binary interchange format: its significand's precision (the hidden bit
 /// counted) and its exponent field's width.

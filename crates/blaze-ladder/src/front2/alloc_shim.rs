@@ -383,7 +383,7 @@ fn expansion_fn<'n, S: NamesSource<'n>>(names: S, own: LibKey, shim: Shim, alloc
                     found = Some(key);
                 }
                 Some(_) => {
-                    if second.is_none_or(|s| key < s) {
+                    if second.map_or(true, |s| key < s) {
                         second = Some(key);
                     }
                 }
@@ -403,18 +403,17 @@ fn expansion_fn<'n, S: NamesSource<'n>>(names: S, own: LibKey, shim: Shim, alloc
             let shown = super::item_shown::ItemShown::of_lib(names, own);
             let static_path = if shown.path().is_some() {
                 shown.boxed()
-            } else if let Some(solved) = names.solved()
-                && let Some(c) = solved.crates().get(krate)
-                && let Some(lang) = c.tables.langs.iter().find(|l| l.key == own)
-                && let Some(offset) = usize::try_from(lang.loc.offset).ok()
-                && let Some(text) = names.file_text(krate, lang.loc.file)
-                && let Some(tail) = text.get(offset..)
-                && let Some(name) = super::static_shown::static_name(tail)
-            {
-                let full = blaze_own::format_in!(alloc, "{}::{name}", c.name);
-                full.as_str().into()
             } else {
-                shown.boxed()
+                let expanded = names.solved().and_then(|solved| {
+                    let c = solved.crates().get(krate)?;
+                    let lang = c.tables.langs.iter().find(|l| l.key == own)?;
+                    let offset = usize::try_from(lang.loc.offset).ok()?;
+                    let text = names.file_text(krate, lang.loc.file)?;
+                    let name = super::static_shown::static_name(text.get(offset..)?)?;
+                    let full = blaze_own::format_in!(alloc, "{}::{name}", c.name);
+                    Some(full.as_str().into())
+                });
+                expanded.unwrap_or_else(|| shown.boxed())
             };
             Err(Refused::NotExpanded { shim, static_path })
         }
@@ -425,10 +424,10 @@ fn expansion_fn<'n, S: NamesSource<'n>>(names: S, own: LibKey, shim: Shim, alloc
 /// graph, for the allocator's four the fn its expansion wrote; otherwise its default; or the
 /// refusal. `alloc` holds the lowerings [`expansion_fn`] reads, dropped on return.
 fn target<'n, S: NamesSource<'n>>(names: S, index: &Index<'_>, shim: Shim, alloc: Alloc<'_>) -> Result<Option<LibKey>, Refused> {
-    if let Some(own) = index.lang(OWN_ALLOCATOR_ROW)
-        && shim.of_allocator()
-    {
-        return expansion_fn(names, own, shim, alloc).map(Some);
+    if let Some(own) = index.lang(OWN_ALLOCATOR_ROW) {
+        if shim.of_allocator() {
+            return expansion_fn(names, own, shim, alloc).map(Some);
+        }
     }
     match shim.default_fn() {
         None => Ok(None),

@@ -571,8 +571,10 @@ fn body_references(
     }
     let pat_args = checked.pat_const_args.column::<0>();
     for (p, &def) in checked.pat_defs.column::<0>().iter().zip(checked.pat_defs.column::<1>()) {
-        if let tc::Def::Const(k) = def && pat_args.binary_search(p).is_err() {
-            consts.push(k);
+        if let tc::Def::Const(k) = def {
+            if pat_args.binary_search(p).is_err() {
+                consts.push(k);
+            }
         }
     }
 }
@@ -617,10 +619,10 @@ fn dyn_principals<'v>(views: impl Iterator<Item = PTys<'v>>) -> Vec<ItemKey, Glo
     let mut asked: Vec<ItemKey, Global> = Vec::new_in(Global);
     for v in views {
         for n in v.nodes() {
-            if let tc::PNode::Dynamic(l) = *n
-                && let Some(k) = tc::object_principal(v, l)
-            {
-                asked.push(k);
+            if let tc::PNode::Dynamic(l) = *n {
+                if let Some(k) = tc::object_principal(v, l) {
+                    asked.push(k);
+                }
             }
         }
     }
@@ -1008,12 +1010,14 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 }
                 self.shapes.push(shape);
             }
-            if has_report
-                && let Some(term_lib) = records.index.lang(super::test_entry::TERMINATION_LANG)
-                && records.store.ensure(records.names, records.keys, super::heads::Want::Members(term_lib)).is_ok()
-                && let Ok(term_key) = records.keys.item(term_lib)
-            {
-                self.termination_report_fn = records.keys.filed_member(term_key, MemberKind::Fn, "report");
+            if has_report {
+                if let Some(term_lib) = records.index.lang(super::test_entry::TERMINATION_LANG) {
+                    if records.store.ensure(records.names, records.keys, super::heads::Want::Members(term_lib)).is_ok() {
+                        if let Ok(term_key) = records.keys.item(term_lib) {
+                            self.termination_report_fn = records.keys.filed_member(term_key, MemberKind::Fn, "report");
+                        }
+                    }
+                }
             }
             self.also.sort_unstable();
             self.also.dedup();
@@ -1156,10 +1160,11 @@ impl<'a, 'n> MakeState<'a, 'n> {
         }
         // If any test of a suite is entered through the report shim, table `Termination::report`
         // as a declared trait fn so whole-program builds can read its signature and ABI.
-        if let Some(report_fn) = self.termination_report_fn
-            && (with alloc = self.alloc { met.insert(report_fn) })
-        {
-            self.declared.push((report_fn, super::row_path::row_path_of(records, report_fn)));
+        if let Some(report_fn) = self.termination_report_fn {
+            let inserted = with alloc = self.alloc { met.insert(report_fn) };
+            if inserted {
+                self.declared.push((report_fn, super::row_path::row_path_of(records, report_fn)));
+            }
         }
         Ok(())
     }
@@ -1184,11 +1189,10 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 .chain(self.inline_specs.iter().map(|s| s.checked.types.view()));
             for v in views {
                 for n in v.nodes() {
-                    if let tc::PNode::Adt(k, _) = n
-                        && !records.store.adts.contains_key(k)
-                        && !given_up.contains(k)
-                    {
-                        with alloc = self.alloc { missing.push(*k); }
+                    if let tc::PNode::Adt(k, _) = n {
+                        if !records.store.adts.contains_key(k) && !given_up.contains(k) {
+                            with alloc = self.alloc { missing.push(*k); }
+                        }
                     }
                 }
             }
@@ -1494,7 +1498,7 @@ impl<'n> Front2Program<'n> {
                 }
             }
             let own = lib.and_then(|lib| names.crate_of(lib)) == Some(0);
-            if own && found.is_none_or(|(least, _)| key < least) {
+            if own && found.map_or(true, |(least, _)| key < least) {
                 found = Some((key, &**why));
             }
         }
@@ -1924,8 +1928,7 @@ pub fn parse_linkage(meta: blaze_zir::body::AttrMeta, args: &str) -> Result<Link
     };
     // Fast zero-allocation path for plain unescaped string literals (`"external"`, `"weak"`, ..).
     if let Some(inner) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-        && !inner.contains('\\')
-        && !inner.contains('"')
+        .filter(|inner| !inner.contains('\\') && !inner.contains('"'))
     {
         return match_name(inner);
     }

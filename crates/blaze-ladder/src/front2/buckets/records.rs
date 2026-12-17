@@ -276,7 +276,7 @@ impl fmt::Display for TablesError {
     }
 }
 
-impl core::error::Error for TablesError {}
+impl std::error::Error for TablesError {}
 
 /// The digest of an items record's impl row: every fact the impl is filed from that is the
 /// row's own (its key, module, paths and roots as written, its head and flags). The row's
@@ -470,11 +470,12 @@ fn framed_bytes_of(blocks: &[FramedBlock]) -> &[u8] {
 }
 
 fn align_16<'b>(bytes: &'b [u8], scratch: &'b mut Covariant<'_, CapVec<FramedBlock>>) -> &'b [u8] {
-    if bytes.as_ptr().addr().is_multiple_of(FRAMED_ALIGN) {
+    if bytes.as_ptr().align_offset(FRAMED_ALIGN) == 0 {
         return bytes;
     }
     scratch.clear();
-    let (blocks, tail) = bytes.as_chunks::<FRAMED_ALIGN>();
+    let (whole, tail) = bytes.split_at(bytes.len() - bytes.len() % FRAMED_ALIGN);
+    let blocks = blaze_own::pod::cast_slice::<u8, [u8; FRAMED_ALIGN]>(whole).expect("whole framed blocks");
     with alloc = scratch.get().1 { scratch.extend_from_iter(blocks.iter().copied().map(FramedBlock)); }
     if !tail.is_empty() {
         let mut last = FramedBlock([0; FRAMED_ALIGN]);
@@ -1000,7 +1001,7 @@ impl fmt::Display for TablesReadError {
     }
 }
 
-impl core::error::Error for TablesReadError {}
+impl std::error::Error for TablesReadError {}
 
 /// Why ONE impl question could not be asked, of the impl tables or of the bucket index: a fault
 /// of that question's trait or self type, never of the tables, which answer every other
@@ -1027,7 +1028,7 @@ impl fmt::Display for ImplQuestionError {
     }
 }
 
-impl core::error::Error for ImplQuestionError {}
+impl std::error::Error for ImplQuestionError {}
 
 /// Why a question's impls could not be filed ([`BucketSource::admit`]): the tables' fault or the
 /// question's, kept apart so a run can tell the suite's stop from one test's NOT RUN.
@@ -1058,7 +1059,7 @@ impl fmt::Display for AdmitError {
     }
 }
 
-impl core::error::Error for AdmitError {}
+impl std::error::Error for AdmitError {}
 
 /// Builds a 256-way first-byte prefix offset table over a sorted slice of uniform hash keys
 /// (`ContentId` / `CrateItemKey`), narrowing lookups to ~`len / 256` entries in one L1 load with
@@ -1236,7 +1237,7 @@ impl fmt::Display for ShelvedTwice {
     }
 }
 
-impl core::error::Error for ShelvedTwice {}
+impl std::error::Error for ShelvedTwice {}
 
 /// Why a crate's framed tables ([`framed`]) were not put on a shelf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1265,7 +1266,7 @@ impl fmt::Display for ShelfError {
     }
 }
 
-impl core::error::Error for ShelfError {}
+impl std::error::Error for ShelfError {}
 
 /// Where a reader ([`TableSet::paged`]) finds a crate its shelf does not hold: the [`framed`]
 /// payload of that crate's Heads record, read on the first ask (the ready edit, D187: only the
@@ -1314,7 +1315,7 @@ impl<'a> SharedPages<'a> {
     pub fn open_buckets(krate: CrateItemKey, bytes: &'a [u8]) -> Result<FramedView<'a>, ShelfError> {
         let view = FramedView::open_header_unaligned(krate, bytes)?;
         view.check_full()?;
-        if !bytes.as_ptr().addr().is_multiple_of(FRAMED_ALIGN) {
+        if bytes.as_ptr().align_offset(FRAMED_ALIGN) != 0 {
             return Err(ShelfError::Unaligned { krate });
         }
         Ok(view)
@@ -1342,7 +1343,7 @@ impl<'a> SharedPages<'a> {
         // This address identifies an immutable range only inside its owner.
         // Neither the digest nor the iteration order depends on it. Do not
         // hold the map lock while asking the source or hashing the page.
-        let range = (bytes.as_ptr().addr(), bytes.len());
+        let range = (bytes.as_ptr() as usize, bytes.len());
         let mut layouts = self.layouts.lock();
         // The header has no crate field. Keep only offsets and the digest,
         // never a crate-specific diagnosis or a caller's crate key.
@@ -1427,7 +1428,7 @@ struct BucketToc {
 
 impl BucketToc {
     fn ids(self, bytes: &[u8]) -> &[[u8; 32]] {
-        bytes[FRAMED_TOC_OFF..self.offsets].as_chunks::<32>().0
+        blaze_own::pod::cast_slice(&bytes[FRAMED_TOC_OFF..self.offsets]).expect("validated bucket ID column")
     }
 
     fn lookup(self, bytes: &[u8], id: ContentId) -> Option<(usize, &[u8])> {
@@ -1462,7 +1463,7 @@ impl<'a> FramedView<'a> {
     /// offsets, and section bounds without scanning bucket payloads.
     pub fn open_header(krate: CrateItemKey, bytes: &'a [u8]) -> Result<FramedView<'a>, ShelfError> {
         let view = Self::open_header_unaligned(krate, bytes)?;
-        if !bytes.as_ptr().addr().is_multiple_of(FRAMED_ALIGN) {
+        if bytes.as_ptr().align_offset(FRAMED_ALIGN) != 0 {
             return Err(ShelfError::Unaligned { krate });
         }
         Ok(view)
@@ -1619,7 +1620,7 @@ impl<'a> FramedView<'a> {
         }
         ZeroCopyTable::new(self.keys, self.digests).map_err(|_| {
             // Preserve the offending byte offset in the existing shelf diagnostic.
-            let keys = self.keys.as_bytes().as_chunks::<32>().0;
+            let keys: &[[u8; 32]] = blaze_own::pod::cast_slice(self.keys.as_bytes()).expect("fixed-width row keys");
             let row = keys.windows(2).position(|p| p[0] >= p[1]).map_or(0, |i| i + 1);
             ShelfError::Malformed { krate, at: read_u32_le(bytes, 44) as usize + row * 32 }
         })?;
@@ -1662,7 +1663,7 @@ impl<'a> FramedView<'a> {
     }
 
     pub fn find_row_index(&self, impl_key: LibKey) -> Option<(ContentId, surface::BucketHash, LibKey)> {
-        let keys = self.keys.as_bytes().as_chunks::<32>().0;
+        let keys: &[[u8; 32]] = blaze_own::pod::cast_slice(self.keys.as_bytes()).expect("fixed-width row keys");
         let idx = keys.binary_search(&impl_key.0.0).ok()?;
         let (_, d, b, m) = self.row_index_entry(idx)?;
         Some((d, b, m))
@@ -1702,10 +1703,10 @@ fn framed_with_rows<A: core::alloc::Allocator>(
         // sections before reserving output or emitting a truncated offset.
         let field = |value: usize| u32::try_from(value).expect("bzimpl3 field exceeds u32");
         let section_end = |base: usize, count: usize, width: usize| {
-            count.checked_mul(width)
+            let end = count.checked_mul(width)
                 .and_then(|size| base.checked_add(size))
-                .and_then(|end| end.checked_next_multiple_of(FRAMED_ALIGN))
-                .expect("bzimpl3 aligned section exceeds address space")
+                .expect("bzimpl3 section exceeds address space");
+            align_up(end, FRAMED_ALIGN).expect("bzimpl3 aligned section exceeds address space")
         };
         let ids_end = section_end(FRAMED_TOC_OFF, bucket_count, 32);
         let u32_arr_padded = section_end(0, bucket_count, 4);
@@ -1814,10 +1815,8 @@ impl ImplShelf {
         let view = FramedView::open_header_unaligned(krate, bytes)?;
         view.check_full()?;
         // Full validation ended on a framed boundary, including the final padding.
-        let (blocks, tail) = bytes.as_chunks::<FRAMED_ALIGN>();
-        if !tail.is_empty() {
-            return Err(ShelfError::Malformed { krate, at: bytes.len() - tail.len() });
-        }
+        let blocks = blaze_own::pod::cast_slice::<u8, [u8; FRAMED_ALIGN]>(bytes)
+            .map_err(|_| ShelfError::Malformed { krate, at: bytes.len() - bytes.len() % FRAMED_ALIGN })?;
         let start = self.slab.len();
         if blocks.len() > self.slab.capacity() - start {
             // reserve may replace the allocation, including by growing it in place.
@@ -2327,9 +2326,7 @@ impl<'a> TableSet<'a> {
         out_reads: &mut Covariant<'_, CapVec<TableRead>>,
     ) -> Result<(), TablesReadError> {
         let cell = bucket_cell(hash);
-        if let Some(shared) = self.shared_any
-            && shared.linked.as_slice() == linked
-        {
+        if let Some(shared) = self.shared_any.filter(|shared| shared.linked.as_slice() == linked) {
             for &(_, krate_bytes) in shared.krate_ids.iter() {
                 with alloc = out_reads.get().1 { out_reads.push(TableRead::Impls { krate: krate_bytes, bucket: cell }); }
             }
@@ -2365,9 +2362,7 @@ impl<'a> TableSet<'a> {
         linked: &[(CrateItemKey, usize)],
         f: impl FnOnce(&[(u128, [u8; 16])], &[BucketRead]) -> R,
     ) -> Result<R, TablesReadError> {
-        if let Some(shared) = self.shared_any
-            && shared.linked.as_slice() == linked
-        {
+        if let Some(shared) = self.shared_any.filter(|shared| shared.linked.as_slice() == linked) {
             return Ok(f(shared.krate_ids.as_slice(), shared.all_unread_reads.as_slice()));
         }
         self.ensure_any_cache(linked)?;
@@ -2384,9 +2379,7 @@ impl<'a> TableSet<'a> {
         lib_trait: LibKey,
         f: impl FnOnce(&[(u128, [u8; 16])], ProbeName, &[CrateItemKey], &[usize], &[BucketRead]) -> R,
     ) -> Result<R, TablesReadError> {
-        if let Some(shared) = self.shared_any
-            && shared.linked.as_slice() == linked
-        {
+        if let Some(shared) = self.shared_any.filter(|shared| shared.linked.as_slice() == linked) {
             let need_build = !self.shared_traits.borrow().contains_key(&lib_trait);
             if need_build {
                 let name = self.probe(Probe::Trait(lib_trait));
@@ -2596,7 +2589,7 @@ impl<'a> TableSet<'a> {
             ImplPart::Directory => self.directory(krate),
             ImplPart::Bucket(id) => self.bucket(krate, id),
         }.map_err(missing)?;
-        let key = (bytes.as_ptr().addr(), bytes.len(), tag);
+        let key = (bytes.as_ptr() as usize, bytes.len(), tag);
         if self.local_checks.borrow().contains_key(&key) {
             return verified(bytes).map_err(invalid);
         }
@@ -2939,12 +2932,10 @@ fn read_no_impls_of<'a>(tables: &'a TableSet<'_>, krate: CrateItemKey) -> Result
 
 #[inline]
 fn normalize_impl_read(read: TableRead, placed: Option<PlacedCell>, impl_kind: Option<u8>) -> TableRead {
-    if let (TableRead::Impls { krate, bucket }, Some(cell), Some(kind)) = (read, placed, impl_kind)
-        && bucket != ImplShelf::WHOLE_BUCKET
-        && cell.kind == kind
-        && cell.cell == ImplShelf::WHOLE_BUCKET
-    {
-        return TableRead::Impls { krate, bucket: ImplShelf::WHOLE_BUCKET };
+    if let (TableRead::Impls { krate, bucket }, Some(cell), Some(kind)) = (read, placed, impl_kind) {
+        if bucket != ImplShelf::WHOLE_BUCKET && cell.kind == kind && cell.cell == ImplShelf::WHOLE_BUCKET {
+            return TableRead::Impls { krate, bucket: ImplShelf::WHOLE_BUCKET };
+        }
     }
     read
 }
@@ -3069,10 +3060,7 @@ impl BucketIndex {
             }
         };
         let traits_used = u32::try_from(cache.body_used_traits.len()).unwrap_or(u32::MAX);
-        if let Some(wl) = limits
-            && used_base
-            && traits_used >= wl.own_limit
-        {
+        if let Some(wl) = limits.filter(|wl| used_base && traits_used >= wl.own_limit) {
             if cache.preplaced_base_all_wide.is_none() {
                 let (out, _) = build_preplaced_base(
                     crate_count,
@@ -3093,10 +3081,7 @@ impl BucketIndex {
             cache.body_used_traits.clear();
             return Ok(());
         }
-        if let Some(wl) = limits
-            && used_base
-            && traits_used >= wl.foreign_limit
-        {
+        if let Some(wl) = limits.filter(|wl| used_base && traits_used >= wl.foreign_limit) {
             if cache.preplaced_base_foreign_wide.is_none() {
                 let (out, _) = build_preplaced_base(
                     crate_count,
@@ -3168,9 +3153,7 @@ impl BucketIndex {
                 for &kb in krate_bytes.iter() {
                     let read = TableRead::Impls { krate: kb, bucket: probe_cell };
                     let placed = keyer.key(tables, read)?;
-                    if let Some(cell) = placed
-                        && base_cells.binary_search(&cell).is_ok()
-                    {
+                    if placed.is_some_and(|cell| base_cells.binary_search(&cell).is_ok()) {
                         continue;
                     }
                     let normalized = normalize_impl_read(read, placed, impl_kind);
@@ -3179,9 +3162,7 @@ impl BucketIndex {
                 dedup_preplaced(&mut out);
                 entry.preplaced_reads = Some(out);
             }
-            if let Some(items) = entry.preplaced_reads.as_ref()
-                && !items.is_empty()
-            {
+            if let Some(items) = entry.preplaced_reads.as_ref().filter(|items| !items.is_empty()) {
                 recorder.seed_preplaced(items);
             }
         }
@@ -3191,9 +3172,7 @@ impl BucketIndex {
 
     /// Replays `names.incoherent_crates()` once per body when stretch-reused.
     fn replay_incoherent<'n, S: NamesSource<'n>>(&mut self, names: S) {
-        if let Some(replay) = self.body_replay.as_mut()
-            && !replay.incoherent_recorded
-        {
+        if let Some(replay) = self.body_replay.as_mut().filter(|replay| !replay.incoherent_recorded) {
             replay.incoherent_recorded = true;
             if names.incoherent_crates().is_none() {
                 names.gap("which crates may write an incoherent inherent impl (the records were named no lang crates: `Records::name_lang_crates`)", None);
@@ -3257,11 +3236,9 @@ impl BucketIndex {
         if !need_trait {
             return;
         }
-        if let Some(cache) = self.tables_cache.as_mut()
-            && cache.bulk_enabled
-            && cache.initialized
-            && cache.trait_any_filter.contains_key(&trait_)
-        {
+        if let Some(cache) = self.tables_cache.as_mut().filter(|cache| {
+            cache.bulk_enabled && cache.initialized && cache.trait_any_filter.contains_key(&trait_)
+        }) {
             with alloc = cache.body_used_traits.get().1 { cache.body_used_traits.push(trait_); }
             return;
         }
@@ -3364,10 +3341,10 @@ impl BucketIndex {
         tables.with_any_unread(&linked_crates, |krate_ids, cached_reads| {
             for (&(_, krate), &(_, bytes)) in linked_crates.iter().zip(krate_ids.iter()) {
                 with alloc = cache_alloc { krate_bytes.push(bytes); }
-                if let (Some(probes), Some(unread_id)) = (probes.as_deref_mut(), unread_id)
-                    && probes.mark(krate, unread_id)
-                {
-                    names.impls_read(TableRead::Impls { krate: bytes, bucket: ProbeName::UNREAD.cell });
+                if let (Some(probes), Some(unread_id)) = (probes.as_deref_mut(), unread_id) {
+                    if probes.mark(krate, unread_id) {
+                        names.impls_read(TableRead::Impls { krate: bytes, bucket: ProbeName::UNREAD.cell });
+                    }
                 }
             }
             with alloc = cache_alloc { all_unread_reads.extend_from_slice(cached_reads); }
@@ -3838,7 +3815,7 @@ mod read_id_tests {
             let image = align_16(&encoded, &mut words);
             let zir = SharedPages::open_zir(image).unwrap();
             assert_eq!(zir.item_name_text(0), "mapped");
-            assert!(zir.tags.as_ptr().addr().wrapping_sub(image.as_ptr().addr()) < image.len());
+            assert!((zir.tags.as_ptr() as usize).wrapping_sub(image.as_ptr() as usize) < image.len());
         }
         let mut pool = blaze_ty::InternPool::new_in(alloc);
         pool.intern_ty_primitive(47);
@@ -3893,9 +3870,9 @@ mod read_id_tests {
         let aligned_bytes = &mut page.0[..raw.len()];
         aligned_bytes.copy_from_slice(&raw);
         let view = SharedPages::open_buckets(krate, aligned_bytes).expect("valid bzimpl3");
-        let base = aligned_bytes.as_ptr().addr();
-        assert!(view.keys.as_bytes().as_ptr().addr().wrapping_sub(base) < aligned_bytes.len());
-        assert!(view.directory().as_ptr().addr().wrapping_sub(base) < aligned_bytes.len());
+        let base = aligned_bytes.as_ptr() as usize;
+        assert!((view.keys.as_bytes().as_ptr() as usize).wrapping_sub(base) < aligned_bytes.len());
+        assert!((view.directory().as_ptr() as usize).wrapping_sub(base) < aligned_bytes.len());
         let first_length = view.toc.lengths;
         assert_eq!(view.row_index_entry(usize::MAX), None);
         assert_eq!(view.directory(), &built.directory[..]);

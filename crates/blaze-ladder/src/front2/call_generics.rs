@@ -132,11 +132,11 @@ impl<'a> CallBoundsTable<'a> {
         with alloc = self.reads.get().1 {
             self.reads.push(call_bounds_read(k, made.as_ref().map_err(|e| *e)));
         }
-        if let Ok(buf) = made
-            && self.rows.last().is_none_or(|(last, _)| *last < k)
-        {
-            with alloc = self.rows.get().1 {
-                self.rows.push((k, buf));
+        if let Ok(buf) = made {
+            if self.rows.last().map_or(true, |(last, _)| *last < k) {
+                with alloc = self.rows.get().1 {
+                    self.rows.push((k, buf));
+                }
             }
         }
     }

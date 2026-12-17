@@ -209,13 +209,10 @@ pub fn const_unstable_denied<'n, S: NamesSource<'n>>(
             if callee_crate == Some(body_crate) {
                 return None;
             }
-            if let Some(owner_head) = store.fns.get(&owner)
-                && owner_head
-                    .const_unstable
-                    .as_ref()
-                    .is_some_and(|ou| ou.feature == u.feature)
-            {
-                return None;
+            if let Some(owner_head) = store.fns.get(&owner) {
+                if owner_head.const_unstable.as_ref().is_some_and(|ou| ou.feature == u.feature) {
+                    return None;
+                }
             }
         }
     }

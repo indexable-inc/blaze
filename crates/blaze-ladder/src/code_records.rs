@@ -626,7 +626,7 @@ impl fmt::Display for CodeRecordError {
     }
 }
 
-impl core::error::Error for CodeRecordError {}
+impl std::error::Error for CodeRecordError {}
 
 /// One instance's entry: `func` (an instance's built LIR, blaze-build `Built::func`, or the
 /// thread-local getter's) emitted for `isa` with its references named by `names` (from the
@@ -1408,7 +1408,7 @@ impl fmt::Display for EntryError {
     }
 }
 
-impl core::error::Error for EntryError {}
+impl std::error::Error for EntryError {}
 
 /// An entry read in place.
 #[derive(Clone, Copy)]
@@ -1671,7 +1671,7 @@ impl fmt::Display for StoreError {
     }
 }
 
-impl core::error::Error for StoreError {}
+impl std::error::Error for StoreError {}
 
 /// Where code records are kept by key: the run's parent implements it over the home's packs.
 ///

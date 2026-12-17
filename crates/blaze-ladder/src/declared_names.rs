@@ -47,7 +47,7 @@ impl core::fmt::Display for DeclaredNamesError {
     }
 }
 
-impl core::error::Error for DeclaredNamesError {}
+impl std::error::Error for DeclaredNamesError {}
 
 /// What one built instance names, by symbol (the module doc).
 pub struct DeclaredNames<'a> {

@@ -182,7 +182,7 @@ impl fmt::Display for RootsError {
     }
 }
 
-impl core::error::Error for RootsError {}
+impl std::error::Error for RootsError {}
 
 /// One root instance: its tabled fn (the checker key whose body or signature builds it), its
 /// instance name (symbols.rs `encode_instance_into`) and its symbol (the name's hash).

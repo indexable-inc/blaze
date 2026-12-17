@@ -987,23 +987,23 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
         // 4. `NonNull<T>` <-> `*mut T` / `&mut T` (`NonNull::as_ptr`, `NonNull::from_mut`),
         //    and `*const T` / `&T` -> `NonNull<T>` (`NonNull::from_ref`) when `T` holds no
         //    `UnsafeCell`.
-        if let (PNode::Adt(adt, _), PNode::Ptr(Mutbl::Mut, _)) = (sn, dn)
-            && self.provider.is_non_null_adt(adt)
-        {
-            return Ok(Answer::Have(true));
+        if let (PNode::Adt(adt, _), PNode::Ptr(Mutbl::Mut, _)) = (sn, dn) {
+            if self.provider.is_non_null_adt(adt) {
+                return Ok(Answer::Have(true));
+            }
         }
-        if let (PNode::Ptr(Mutbl::Mut, _) | PNode::Ref(Mutbl::Mut, _), PNode::Adt(adt, _)) = (sn, dn)
-            && self.provider.is_non_null_adt(adt)
-        {
-            return Ok(Answer::Have(true));
+        if let (PNode::Ptr(Mutbl::Mut, _) | PNode::Ref(Mutbl::Mut, _), PNode::Adt(adt, _)) = (sn, dn) {
+            if self.provider.is_non_null_adt(adt) {
+                return Ok(Answer::Have(true));
+            }
         }
-        if let (PNode::Ptr(Mutbl::Not, p) | PNode::Ref(Mutbl::Not, p), PNode::Adt(adt, _)) = (sn, dn)
-            && self.provider.is_non_null_adt(adt)
-        {
-            return match self.ty_has_unsafe_cell(ss, p, &[], 0)? {
-                Answer::Have(has_cell) => Ok(Answer::Have(!has_cell)),
-                Answer::Need(need) => Ok(Answer::Need(need)),
-            };
+        if let (PNode::Ptr(Mutbl::Not, p) | PNode::Ref(Mutbl::Not, p), PNode::Adt(adt, _)) = (sn, dn) {
+            if self.provider.is_non_null_adt(adt) {
+                return match self.ty_has_unsafe_cell(ss, p, &[], 0)? {
+                    Answer::Have(has_cell) => Ok(Answer::Have(!has_cell)),
+                    Answer::Need(need) => Ok(Answer::Need(need)),
+                };
+            }
         }
 
         // 5. Element-wise array transmute (`[T; N] -> [MaybeUninit<T>; N]` in `[T; N]::into_iter`,

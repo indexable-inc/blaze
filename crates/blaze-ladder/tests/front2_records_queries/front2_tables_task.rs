@@ -504,7 +504,7 @@ fn a_paged_shelf_answers_as_the_whole_one() {
         // refused by name, never handed on to be read in place (where every record's reader
         // refuses its address: blaze-format-core `header`, and the paged answers part).
         let mut shifted: Vec<u8> = vec![0; bytes.len() + 16];
-        let off = (1..16).find(|k| !(shifted.as_ptr().addr() + k).is_multiple_of(16)).expect("an unaligned offset");
+        let off = if shifted.as_ptr().align_offset(16) == 1 { 2 } else { 1 };
         shifted[off..off + bytes.len()].copy_from_slice(bytes);
         assert_eq!(check_framed(key, &shifted[off..off + bytes.len()]), Err(ShelfError::Unaligned { krate: key }), "crate {krate}'s tables off an aligned address are refused by their address");
         whole.put_framed(key, bytes).unwrap_or_else(|e| panic!("crate {krate}'s framed tables: {e}"));
