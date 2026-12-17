@@ -28,7 +28,9 @@ pub(crate) use crate::arith::{Plant, int_binop, int_info, mask, sext};
 use crate::arith::{int_bits, smax, smin, umax};
 use crate::error::{At, ConstError, Op as Arith, PanicPart, Refusal};
 use crate::layout::{self, IntRepr, Layout, LayoutCx};
-use crate::mem::{AllocId, INT_META, Memory, NO_ALLOC, Origin, PTR, Pointer, Scalar};
+#[cfg(test)]
+use crate::mem::PTR;
+use crate::mem::{AllocId, INT_META, Memory, NO_ALLOC, Origin, Pointer, Scalar};
 use crate::record::{ConstFn, ConstRecord, ConstTypeId, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey, TypeIdTarget, frt_hash};
 use crate::soft::Format;
 use crate::{ConstWorld, Intrinsic, Limits};
@@ -200,7 +202,7 @@ pub fn value_of<'a, W: ConstWorld, L: Layout, A: Allocator + Copy>(
 
 /// An array length or a const generic argument of type `usize`: the value of the anonymous
 /// const `item` (the length's expression) as a `u64`, and its record to keep. The checker's
-/// seam: `World::const_value` answers from the record ([`len_of`]).
+/// seam: `World::const_value` answers from the record.
 pub fn eval_len<'a, W: ConstWorld, L: Layout, A: Allocator + Copy>(
     world: &W,
     layout: &mut L,
@@ -212,7 +214,7 @@ pub fn eval_len<'a, W: ConstWorld, L: Layout, A: Allocator + Copy>(
 ) -> Result<Answer<(u64, ConstRecord<Alloc<'a>>)>, ConstError<'a>> {
     Ok(match value_of(world, layout, codes, item, List::EMPTY, ground, limits, alloc)? {
         Answer::Done(record) => {
-            let n = len_of(&record).map_err(|refusal| ConstError { constant: item, at: None, refusal })?;
+            let n = len_of(&record, layout.ptr_bytes()).map_err(|refusal| ConstError { constant: item, at: None, refusal })?;
             Answer::Done((n, record))
         }
         Answer::Need(n) => Answer::Need(n),
@@ -220,12 +222,14 @@ pub fn eval_len<'a, W: ConstWorld, L: Layout, A: Allocator + Copy>(
 }
 
 /// A `usize` constant's value from its record.
-pub fn len_of<'a, A: core::alloc::Allocator>(record: &ConstRecord<A>) -> Result<u64, Refusal<'a>> {
+fn len_of<'a, A: core::alloc::Allocator>(record: &ConstRecord<A>, width: u64) -> Result<u64, Refusal<'a>> {
     let root = record.data.allocs.first().ok_or(Refusal::Malformed { what: "a record with no root" })?;
     if !root.relocs.is_empty() {
         return Err(Refusal::PointerAsInt);
     }
-    let b: [u8; 8] = root.bytes.as_slice().try_into().map_err(|_| Refusal::Malformed { what: "a length that is not 8 bytes" })?;
+    if !matches!(width, 4 | 8) || root.bytes.len() as u64 != width {
+        return Err(Refusal::Malformed { what: "a length of the wrong target width" });
+    }
     if record.init_masks.len() != record.data.allocs.len() {
         return Err(Refusal::Malformed { what: "a length record with mismatched initialization masks" });
     }
@@ -233,18 +237,24 @@ pub fn len_of<'a, A: core::alloc::Allocator>(record: &ConstRecord<A>) -> Result<
     let &[mask] = first.as_slice() else {
         return Err(Refusal::Malformed { what: "a length without exactly one initialization word" });
     };
-    if mask & 0xff != 0xff {
+    if u64::from(mask.trailing_ones()) < width {
         return Err(Refusal::Uninit { offset: u64::from(mask.trailing_ones()) });
     }
+    let mut b = [0; 8];
+    b[..root.bytes.len()].copy_from_slice(&root.bytes);
     Ok(u64::from_le_bytes(b))
 }
 
 /// The discriminant of variant `variant` of enum `adt` (the Reference, "Enumerations":
 /// "Discriminants"): its explicit value, or the previous variant's plus one, the first's 0,
-/// in the enum's `repr` integer type (`isize` without one). The checker's seam.
-pub fn eval_discriminant<'a, W: ConstWorld>(world: &W, adt: ItemKey, variant: u32, alloc: Alloc<'a>) -> Result<Answer<i128>, ConstError<'a>> {
+/// in the declared integer type, C int for bare `repr(C)`, or target `isize` otherwise.
+pub fn eval_discriminant<'a, W: ConstWorld>(world: &W, layout: &impl Layout, adt: ItemKey, variant: u32, alloc: Alloc<'a>) -> Result<Answer<i128>, ConstError<'a>> {
+    discriminant_with_plant(world, layout, adt, variant, Plant::None, alloc)
+}
+
+pub(crate) fn discriminant_with_plant<'a, W: ConstWorld>(world: &W, layout: &impl Layout, adt: ItemKey, variant: u32, plant: Plant, alloc: Alloc<'a>) -> Result<Answer<i128>, ConstError<'a>> {
     let mut reads = Vec::new_in(alloc);
-    match discriminant(world, adt, variant, &mut reads, alloc) {
+    match discriminant_planted(world, layout, adt, variant, &mut reads, alloc, plant) {
         Ok(v) => Ok(Answer::Done(v)),
         Err(Stop::Need(n)) => Ok(Answer::Need(n)),
         Err(Stop::Refused(refusal)) => Err(ConstError { constant: adt, at: None, refusal }),
@@ -253,24 +263,24 @@ pub fn eval_discriminant<'a, W: ConstWorld>(world: &W, adt: ItemKey, variant: u3
 
 /// The discriminant of `variant` of `adt` (`eval_discriminant`'s rule), reading explicit
 /// discriminants' records.
-fn discriminant<'a, W: ConstWorld>(world: &W, adt: ItemKey, variant: u32, reads: &mut Vec<ContentId, Alloc<'a>>, alloc: Alloc<'a>) -> R<'a, i128> {
-    discriminant_planted(world, adt, variant, reads, alloc, Plant::None)
-}
-
 fn discriminant_planted<'a, W: ConstWorld>(
     world: &W,
+    layout: &impl Layout,
     adt: ItemKey,
     variant: u32,
     reads: &mut Vec<ContentId, Alloc<'a>>,
     alloc: Alloc<'a>,
     plant: Plant,
 ) -> R<'a, i128> {
-    let variant = if plant == Plant::DiscriminantOffByOne { variant.saturating_sub(1) } else { variant };
-    let repr = discriminant_repr(world, adt)?;
     let def = world.adt(adt).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt }))?;
+    if def.kind != AdtKind::Enum {
+        return Err(malformed("an enum discriminant requested for a non-enum ADT"));
+    }
     if variant as usize >= def.variants.len() {
         return Err(malformed("a discriminant past its enum"));
     }
+    let variant = if plant == Plant::DiscriminantOffByOne { variant.saturating_sub(1) } else { variant };
+    let repr = discriminant_repr(world, layout, adt)?;
     let mut base: i128 = 0;
     let mut from = 0u32;
     let mut j = variant;
@@ -290,6 +300,21 @@ fn discriminant_planted<'a, W: ConstWorld>(
     discriminant_fits(value, variant, repr)
 }
 
+#[cfg(test)]
+#[test]
+fn discriminant_requires_an_enum_variant() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let layouts = crate::Layouts::new_in(alloc);
+    let mut world = crate::fixture::World::new();
+    let s = world.strukt("S", &[("x", "u8")]);
+    let e = world.enum_("E", None, &[("A", &[], None)]);
+    world.build();
+    for (adt, variant) in [(s, 0), (e, 1)] {
+        assert!(matches!(eval_discriminant(&world, &layouts, adt, variant, alloc),
+            Err(ConstError { refusal: Refusal::Malformed { .. }, .. })));
+    }
+}
+
 // Unsigned 128-bit discriminants use the entire i128 bit pattern. Advancing
 // through the sign bit is valid for them, but advancing past u128::MAX is not.
 fn advance_discriminant(value: i128, by: u32, (bits, signed): (u32, bool)) -> Option<i128> {
@@ -304,6 +329,7 @@ fn advance_discriminant(value: i128, by: u32, (bits, signed): (u32, bool)) -> Op
 /// `out`: what `discriminant_planted` gives each variant, without walking back per variant.
 pub(crate) fn discriminants_planted<'a, W: ConstWorld, T: Allocator>(
     world: &W,
+    layout: &impl Layout,
     adt: ItemKey,
     n: u32,
     out: &mut Vec<i128, T>,
@@ -311,7 +337,7 @@ pub(crate) fn discriminants_planted<'a, W: ConstWorld, T: Allocator>(
     alloc: Alloc<'a>,
     plant: Plant,
 ) -> R<'a, ()> {
-    let repr = discriminant_repr(world, adt)?;
+    let repr = discriminant_repr(world, layout, adt)?;
     let first = out.len();
     let mut next: Option<i128> = Some(0);
     for v in 0..n {
@@ -331,16 +357,25 @@ pub(crate) fn discriminants_planted<'a, W: ConstWorld, T: Allocator>(
     Ok(())
 }
 
-/// The integer an enum's discriminants are in: its `repr`, or `isize`.
-fn discriminant_repr<'a, W: ConstWorld>(world: &W, adt: ItemKey) -> R<'a, (u32, bool)> {
+/// The integer an enum's discriminants are in: its explicit integer, C int, or target `isize`.
+fn discriminant_repr<'a, W: ConstWorld>(world: &W, layout: &impl Layout, adt: ItemKey) -> R<'a, (u32, bool)> {
     // An unmade head is the head's need, as an unanswered `adt` (consts.rs makes it, D194).
     let attrs = world.repr(adt).map_err(|m| Stop::Refused(Refusal::Missing { what: "ADT definition", item: m.item }))?;
-    let repr = match attrs.int {
-        Some(IntRepr::Signed(i)) => PNode::Int(i),
-        Some(IntRepr::Unsigned(u)) => PNode::Uint(u),
-        None => PNode::Int(IntTy::Isize),
+    let ptr_bits = match layout.ptr_bytes() {
+        4 => 32,
+        8 => 64,
+        _ => return Err(unsupported("an unsupported integer pointer width")),
     };
-    Ok(int_info(repr).ok_or(malformed("an enum repr that is not an integer"))?)
+    let (bits, signed) = match attrs.int {
+        Some(IntRepr::Signed(i)) => (i.bit_width(ptr_bits), true),
+        Some(IntRepr::Unsigned(u)) => (u.bit_width(ptr_bits), false),
+        None if attrs.c => (32, true),
+        None => (ptr_bits, true),
+    };
+    if bits > 128 {
+        return Err(malformed("an enum repr wider than 128 bits"));
+    }
+    Ok((u32::from(bits), signed))
 }
 
 /// Variant `v`'s written discriminant `= n`; `None`: none written.
@@ -504,7 +539,7 @@ enum Mode {
     Place,
 }
 
-/// Two 8-byte scalars (a wide pointer's address and metadata), packed into 24 bytes (align 8).
+/// Two target words (a wide pointer's address and metadata), held in u64 slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pair {
     alloc0: u32,
@@ -943,6 +978,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// A machine borrowing `work` in place, emptied (every evaluation starts from nothing).
     fn new(world: &'w W, layout: &'l mut L, ground: &'g mut PortableTys<'t>, limits: Limits, alloc: Alloc<'a>, work: &'wk mut Work<K>) -> Self {
         work.reset(limits.memory);
+        work.mem.ptr_bytes = layout.ptr_bytes();
         Self::with_work(world, layout, ground, limits, alloc, work)
     }
 
@@ -991,6 +1027,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn evaluate_root<A: Allocator + Copy>(&mut self, codes: &mut CodeTable<A>, item: ItemKey, args: List) -> R<'a, ConstRecord<Alloc<'a>>> {
+        let width = self.layout.ptr_bytes();
+        if !matches!(width, 4 | 8) {
+            return Err(malformed("an unsupported target pointer width"));
+        }
+        if *codes.ptr_bytes.get_or_insert(width) != width {
+            return Err(malformed("compiled code reused across target pointer widths"));
+        }
         codes.begin_evaluation();
         let ci = match self.work.frames.first() {
             Some(frame) => frame.code,
@@ -1405,7 +1448,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     Out::Place(_) | Out::Temporary(..) | Out::Indirect(..) => {
                         let pl = try_step!(self.place(b, src));
                         let info = row!(tys, ty);
-                        let value = try_step!(self.load_i(pl, info));
+                        let value = if matches!(try_step!(self.reg_out(b, src)), Out::Indirect(..)) {
+                            try_step!(self.checked_typed_load(pl, info))
+                        } else {
+                            try_step!(self.load_i(pl, info))
+                        };
                         if info.repr != Repr::Zst && self.work.frames.len() == 1
                             && matches!(f.pc.checked_add(1).and_then(|pc| code.ops.get(pc as usize)), Some(&Op::Ret { src: r }) if r == dst)
                         {
@@ -1797,23 +1844,21 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     return Flow::Goto(fail);
                 }
             }
-            Op::Copy { dst, src, size } => {
+            Op::Copy { dst, src, ty } => {
+                let info = row!(tys, ty);
+                let size = info.size;
                 let (d, s) = (try_step!(self.place(b, dst)), try_step!(self.place(b, src)));
+                if matches!(try_step!(self.reg_out(b, src)), Out::Indirect(..)) {
+                    try_step!(self.validate_read(s, info));
+                }
                 if size == 0 {
                     try_step!(self.typed_access(s, 0, 0));
                     try_step!(self.typed_access(d, 0, 0));
                 } else {
                     let sp = try_step!(self.loaded_ptr(s));
-                    let dp = try_step!(self.writable_ptr(d, u64::from(size)));
-                    try_step!(self.work.mem.copy(sp, dp, u64::from(size)));
+                    let dp = try_step!(self.writable_ptr(d, size));
+                    try_step!(self.work.mem.copy(sp, dp, size));
                 }
-            }
-            Op::CopyWide { dst, src, k } => {
-                let size = row!(u64s, k);
-                let (d, s) = (try_step!(self.place(b, dst)), try_step!(self.place(b, src)));
-                let sp = try_step!(self.loaded_ptr(s));
-                let dp = try_step!(self.writable_ptr(d, size));
-                try_step!(self.work.mem.copy(sp, dp, size));
             }
             Op::Late { k } => {
                 // A pending stop made this code incomplete when it was compiled
@@ -1888,7 +1933,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     /// The value of ground array length `n` (a `ConstValue` once grounded).
     fn len(&self, n: PTy) -> R<'a, u64> {
-        self.ground.view().value_u64(n).ok_or(malformed("an array length that is not a value"))
+        let len = self.ground.view().value_u64(n).ok_or(malformed("an array length that is not a value"))?;
+        // Unsizing a raw array pointer does not request its pointee layout.
+        // Reject oversized metadata before a target-width store can truncate it.
+        if self.layout.ptr_bytes() == 4 && len > u64::from(u32::MAX) {
+            return Err(malformed("an array length larger than target `usize::MAX`"));
+        }
+        Ok(len)
     }
 
     fn cx(&mut self) -> (LayoutCx<'_, 't>, &mut L) {
@@ -1932,10 +1983,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if let Some(tail) = layout::wide_tail(self.world, self.ground, p, self.alloc)? {
                     Repr::Pair(tail)
                 } else {
-                    Repr::Scalar(PTR)
+                    Repr::Scalar(self.layout.ptr_bytes())
                 }
             }
-            PNode::FnPtr(..) => Repr::Scalar(PTR),
+            PNode::FnPtr(..) => Repr::Scalar(self.layout.ptr_bytes()),
             PNode::FnDef(..) | PNode::Never => Repr::Zst,
             PNode::Str | PNode::Slice(_) | PNode::Dynamic(_) => return Err(unsupported("a value of an unsized type")),
             PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::OutRef(..) | PNode::Array(..)
@@ -1956,7 +2007,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let expected = match repr {
             Repr::Zst => 0,
             Repr::Mem(n) | Repr::Scalar(n) => n,
-            Repr::Pair(_) => 2 * PTR,
+            Repr::Pair(_) => 2 * self.layout.ptr_bytes(),
         };
         if expected != size {
             return Err(unsupported("a layout whose size differs from the evaluator's representation"));
@@ -2206,7 +2257,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     fn allocated_access(&mut self, ptr: Pointer, size: u64, align: u8, offset_align: u8) -> R<'a, ()> {
         let (len, base_align) = self.ensure_static_layout(ptr.alloc)?;
-        if ptr.offset.checked_add(size).is_none_or(|end| end > len) {
+        if ptr.offset.checked_add(size).map_or(true, |end| end > len) {
             return Err(Stop::Refused(Refusal::OutOfBounds { offset: ptr.offset, size, len }));
         }
         let actual = base_align.min(offset_align);
@@ -2230,6 +2281,17 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         Ok(ptr)
     }
 
+    // load_i checks scalar bytes and metadata. Indirect reads must also
+    // validate active fields, referents and nonstandard integer widths.
+    fn checked_typed_load(&mut self, pl: Place, info: TyInfo) -> R<'a, Val> {
+        if matches!(info.repr, Repr::Mem(_) | Repr::Zst) || info.valid == Valid::Ref
+            || (info.valid == Valid::Num && matches!(self.node(info.ty)?, PNode::Int(IntTy::Bits(_)) | PNode::Uint(UintTy::Bits(_))))
+        {
+            self.validate_read(pl, info)?;
+        }
+        self.load_i(pl, info)
+    }
+
     fn load_i(&mut self, pl: Place, t: TyInfo) -> R<'a, Val> {
         let value = match t.repr {
             Repr::Zst => {
@@ -2244,9 +2306,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Repr::Pair(tail) => {
                 let ptr = self.loaded_ptr(pl)?;
-                let data = self.work.mem.read(ptr, PTR)?;
+                let width = self.layout.ptr_bytes();
+                let data = self.work.mem.read(ptr, width)?;
                 self.validate_scalar(data, t.valid)?;
-                let meta = self.work.mem.read(ptr.at(PTR), PTR)?;
+                let meta = self.work.mem.read(ptr.at(width), width)?;
                 self.validate_metadata(tail, meta)?;
                 Val::pair(data, meta)
             }
@@ -2290,9 +2353,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 Ok(self.work.mem.write(ptr, n, s)?)
             }
             (Repr::Pair(_), Val::Pair(pair)) => {
-                let ptr = self.writable_ptr(pl, 2 * PTR)?;
-                self.work.mem.write(ptr, PTR, pair.first())?;
-                Ok(self.work.mem.write(ptr.at(PTR), PTR, pair.second())?)
+                let width = self.layout.ptr_bytes();
+                let ptr = self.writable_ptr(pl, 2 * width)?;
+                self.work.mem.write(ptr, width, pair.first())?;
+                Ok(self.work.mem.write(ptr.at(width), width, pair.second())?)
             }
             (Repr::Mem(n), Val::Mem(src)) => {
                 let ptr = self.writable_ptr(pl, n)?;
@@ -2503,6 +2567,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let mut relocs: Vec<(u64, AllocId), Alloc<'a>> = Vec::new_in(self.alloc);
         for ((a, &id), mask) in rec.allocs.iter().zip(ids.iter()).zip(record.init_masks.iter()) {
             self.charge_steps(a.relocs.len() as u64)?;
+            if !a.relocs.is_empty() && self.layout.ptr_bytes() != 8 {
+                return Err(unsupported("constant record relocations require 64-bit pointers"));
+            }
             relocs.clear();
             for r in a.relocs.iter() {
                 let target = match r.target {
@@ -2884,7 +2951,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     Ok(r) => r,
                     Err(_) if signed => {
                         let up = if op == BinOp::Add { sext(b, bits) > 0 } else { sext(b, bits) < 0 };
-                        mask((if up { smax(bits) } else { smin(bits) }).cast_unsigned(), bits)
+                        mask((if up { smax(bits) } else { smin(bits) }) as u128, bits)
                     }
                     Err(_) => {
                         if op == BinOp::Add {
@@ -2928,12 +2995,26 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     a.reverse_bits() >> (128 - bits)
                 })
             }
-            Intrinsic::Offset => {
+            Intrinsic::Offset | Intrinsic::ArithOffset => {
                 let &(pv, pt) = vals.first().ok_or(malformed("`offset` arguments"))?;
                 let count = int(1)?;
                 let (ctbits, csigned) = info(self, vals.get(1).ok_or(malformed("`offset` arguments"))?.1)?;
                 let (PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = self.node(pt)? else { return Err(malformed("`offset` of a value that is not a pointer")) };
                 let (size, _) = self.size_align(pointee)?;
+                if i == Intrinsic::ArithOffset {
+                    // wrapping_offset scales an isize modulo the address space. Preserve
+                    // provenance even outside the allocation so a later offset can return.
+                    if !csigned || u64::from(ctbits) != self.layout.ptr_bytes() * 8 {
+                        return Err(malformed("`arith_offset` needs an isize count"));
+                    }
+                    let delta = count.wrapping_mul(u128::from(size));
+                    let advance = |base: u64| mask(u128::from(base).wrapping_add(delta), ctbits) as u64;
+                    return match pv {
+                        Val::Ptr(p) => Ok(Val::Ptr(Pointer { offset: advance(p.offset), ..p })),
+                        Val::Int(addr) => Ok(Val::Int(advance(addr))),
+                        Val::Int128(_) | Val::Zst | Val::Pair(_) | Val::Mem(_) => Err(malformed("invalid thin pointer")),
+                    };
+                }
                 // No bytes crossed, even for a dangling address or a huge ZST count.
                 if size == 0 || count == 0 {
                     return match pv {
@@ -3021,7 +3102,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         return Err(Stop::Refused(Refusal::Overflow { op: Arith::Div }));
                     }
                     let q = diff / sz;
-                    s(mask(q.cast_unsigned(), bits))
+                    s(mask(q as u128, bits))
                 }
             }
             Intrinsic::DiscriminantValue => {
@@ -3384,7 +3465,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let ft = self.field_ty(rt, some_v, 0)?;
                 let ft_info = self.tyinfo(ft)?;
                 let inner = self.temp_i(ft_info)?;
-                self.work.mem.write(inner.at(0), PTR, Scalar::Ptr(vt))?;
+                self.work.mem.write(inner.at(0), self.layout.ptr_bytes(), Scalar::Ptr(vt))?;
                 let meta = self.load_i(Place::of(inner), ft_info)?;
                 self.build_option_val(rt, Some(meta))
             }
@@ -3543,7 +3624,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let left = self.work.mem.read_bytes(pa, n)?;
                 let right = self.work.mem.read_bytes(pb, n)?;
                 let order = blaze_build::intrinsics::byte_order(left, right);
-                if i == Intrinsic::RawEq { s(u128::from(order == 0)) } else { s(u128::from(order.cast_unsigned())) }
+                if i == Intrinsic::RawEq { s(u128::from(order == 0)) } else { s(u128::from(order as u32)) }
             }
             // The pinned core (library/core/src/intrinsics/mod.rs): `read_via_copy::<T>(ptr)` is
             // the implementation detail of `core::ptr::read`, a bitwise copy of `*ptr` of type
@@ -3557,7 +3638,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let pl = self.deref(v)?;
                 let info = self.tyinfo(t)?;
                 self.typed_access(pl, info.size, info.align)?;
-                self.load_i(pl, info)
+                self.checked_typed_load(pl, info)
             }
             // The pinned core (library/core/src/intrinsics/mod.rs): `write_via_move::<T>(ptr, val)`
             // is the implementation detail of `core::ptr::write` (and `core::mem::replace`).
@@ -3626,7 +3707,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let &(v, et) = vals.first().ok_or(malformed("`simd_splat` with no value"))?;
                 let lane = self.tyinfo(et)?;
                 let info = self.tyinfo(rt)?;
-                if lane.size == 0 || !info.size.is_multiple_of(lane.size) {
+                if lane.size == 0 || info.size % lane.size != 0 {
                     return Err(malformed("a `simd_splat` vector that is not a whole number of lanes"));
                 }
                 let lanes = info.size / lane.size;
@@ -3644,7 +3725,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             | Intrinsic::VolatileSetMemory | Intrinsic::WriteBoxViaMove
             | Intrinsic::VolatileLoad | Intrinsic::VolatileStore
             | Intrinsic::UnalignedVolatileLoad | Intrinsic::UnalignedVolatileStore
-            | Intrinsic::ArithOffset | Intrinsic::UncheckedDiv | Intrinsic::UncheckedRem
+            | Intrinsic::UncheckedDiv | Intrinsic::UncheckedRem
             | Intrinsic::AllocShimMarker | Intrinsic::AbortImmediate
             | Intrinsic::AtomicLoad | Intrinsic::AtomicStore | Intrinsic::AtomicXchg
             | Intrinsic::AtomicXadd | Intrinsic::AtomicXsub | Intrinsic::AtomicAnd
@@ -3802,8 +3883,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             let Some((&output, inputs)) = signature.as_slice().split_last() else {
                 return Err(malformed("function code hash missing output"));
             };
-            let (params, captures) = inputs.split_at_checked(params.len())
-                .ok_or(malformed("function code hash missing parameters"))?;
+            if params.len() > inputs.len() {
+                return Err(malformed("function code hash missing parameters"));
+            }
+            let (params, captures) = inputs.split_at(params.len());
             self.schema_digest(root, Some(FnCode { body_hash, size_bytes, params, output, captures }))
         }
     }
@@ -3878,7 +3961,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let mut discrs: Vec<i128, Alloc<'a>> = Vec::new_in(self.alloc);
                     if kind == AdtKind::Enum && variant_count > 0 {
                         let mut discr_reads = Vec::new_in(self.alloc);
-                        discriminants_planted(self.world, adt_key, variant_count, &mut discrs, &mut discr_reads, self.alloc, self.plant)?;
+                        discriminants_planted(self.world, self.layout, adt_key, variant_count, &mut discrs, &mut discr_reads, self.alloc, self.plant)?;
                         for id in discr_reads.iter().copied() {
                             self.read_add(id);
                         }
@@ -4455,6 +4538,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             // Back edges reuse an index, but every relocation and every
             // allocation (even a zero-sized one) still consumes work.
             let slots = self.work.mem.relocs(id)?.len();
+            // DataRead::check and image placement both require eight-byte slots,
+            // even when a narrow pointer happens to have enough padding after it.
+            if slots != 0 && self.layout.ptr_bytes() != 8 {
+                return Err(unsupported("constant record relocations require 64-bit pointers"));
+            }
             self.charge_steps(1 + slots as u64)?;
             let limit = self.limits.memory;
             let mut bytes = alloc::vec::Vec::new_in(self.alloc);
@@ -4579,7 +4667,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         PNode::Str => {}
                         PNode::Slice(e) => {
                             written[ju] |= self.interior_mut(e)?;
-                            let len = word(&a.bytes, project(PTR)?)?;
+                            let len = word(&a.bytes, project(8)?)?;
                             let es = self.size_align(e)?.0;
                             let first = target.relocs.partition_point(|r| u64::from(r.offset) < addend);
                             // Only elements containing a relocation can lead to more
@@ -4860,9 +4948,9 @@ enum Held {
 /// The little-endian word at `at` of `bytes` (a relocation's addend, a slice's length).
 fn word<'a>(bytes: &[u8], at: u64) -> R<'a, u64> {
     let at = usize::try_from(at).map_err(|_| malformed("a word past its allocation"))?;
-    let w = bytes.get(at..).and_then(|rest| rest.first_chunk::<8>())
+    let w = bytes.get(at..).and_then(|rest| rest.get(..8))
         .ok_or(malformed("a word past its allocation"))?;
-    Ok(u64::from_le_bytes(*w))
+    Ok(u64::from_le_bytes(w.try_into().map_err(|_| malformed("an incomplete record word"))?))
 }
 
 /// Keep the constructor private even to the interpreter. A proof travels with
@@ -4918,8 +5006,20 @@ mod validity {
             self.load(pl, ty)
         }
 
+        pub(super) fn validate_read(&mut self, pl: Place, info: TyInfo) -> R<'a, ()> {
+            if info.size == 0 {
+                // Even a zero-byte read produces a value. An aligned integer
+                // address is sufficient, but an empty enum has no such value.
+                if !self.permits(blaze_build::intrinsics::validity::Check::Inhabited, info.ty)? {
+                    return Err(Stop::Refused(Refusal::Unreachable));
+                }
+                return Ok(());
+            }
+            self.validate_parts(pl.ptr()?, info.ty, Walk::Transmute)
+        }
+
         fn validate_fn_ptr(&self, data: Scalar) -> R<'a, ()> {
-            check_range(data, PTR, layout::ValidRange { start: Some(1), end: None })?;
+            check_range(data, self.layout.ptr_bytes(), layout::ValidRange { start: Some(1), end: None })?;
             let Scalar::Ptr(p) = data else { return Err(Stop::Refused(Refusal::IntAsPointer)) };
             let Origin::Fn(_) = self.work.mem.get(p.alloc)?.origin else {
                 return Err(malformed("a function pointer outside a function allocation"));
@@ -4933,7 +5033,7 @@ mod validity {
 
         pub(super) fn validate_scalar(&self, s: Scalar, v: Valid) -> R<'a, ()> {
             match (s, v) {
-                (Scalar::Int(_) | Scalar::Ptr(_), Valid::Ref) => check_range(s, PTR, layout::ValidRange { start: Some(1), end: None }),
+                (Scalar::Int(_) | Scalar::Ptr(_), Valid::Ref) => check_range(s, self.layout.ptr_bytes(), layout::ValidRange { start: Some(1), end: None }),
                 (Scalar::Int(_) | Scalar::Ptr(_), Valid::FnPtr) => self.validate_fn_ptr(s),
                 (Scalar::Ptr(_), Valid::Num | Valid::Bool | Valid::Char) => Err(Stop::Refused(Refusal::PointerAsInt)),
                 (Scalar::Int(x), Valid::Bool) if x > 1 => Err(Stop::Refused(Refusal::InvalidBool { value: x })),
@@ -4954,7 +5054,7 @@ mod validity {
 
         pub(super) fn dyn_vtable(&self, tail: PTy, meta: Scalar) -> R<'a, VtableRef> {
             let (principal, args, _) = self.vtable_predicate(tail)?;
-            check_range(meta, PTR, layout::ValidRange { start: Some(1), end: None })?;
+            check_range(meta, self.layout.ptr_bytes(), layout::ValidRange { start: Some(1), end: None })?;
             let Scalar::Ptr(p) = meta else { return Err(Stop::Refused(Refusal::IntAsPointer)) };
             let named = self.vtable_at(p)?;
             let vt = named.vtable;
@@ -4999,7 +5099,7 @@ mod validity {
                     return Err(unsupported("more than 2^20 parts in a writable range check"));
                 }
                 remaining -= 1;
-                if self.size_align(ty)?.0.checked_sub(offset).is_none_or(|available| size > available) {
+                if self.size_align(ty)?.0.checked_sub(offset).map_or(true, |available| size > available) {
                     continue;
                 }
                 let node = self.node(ty)?;
@@ -5092,7 +5192,7 @@ mod validity {
                     discrs.clear();
                     if let Some(key) = key {
                         reads.clear();
-                        discriminants_planted(m.world, key, count, &mut discrs, &mut reads, m.alloc, m.plant)?;
+                        discriminants_planted(m.world, m.layout, key, count, &mut discrs, &mut reads, m.alloc, m.plant)?;
                         for &id in reads.iter() {
                             m.read_add(id);
                         }
@@ -5202,6 +5302,20 @@ mod validity {
             Err(unsupported("a static projection nested past the validity bound"))
         }
 
+        fn validate_range(&mut self, pl: Place, ty: PTy, range: layout::ValidRange) -> R<'a, ()> {
+            let size = self.range_size(ty)?;
+            let value = self.read(pl.ptr()?, size)?;
+            check_range(value, size, range)?;
+            // Wrapping offsets preserve provenance even when the resulting
+            // address could be zero. A NonZero wrapper needs a proof.
+            if range.start == Some(1) && matches!(value, Scalar::Ptr(_))
+                && self.guaranteed_cmp(value, Scalar::Int(0))? != 0
+            {
+                return Err(Stop::Refused(Refusal::PointerAsInt));
+            }
+            Ok(())
+        }
+
         /// Layout narrows the first scalar of a pair. Follow transparent
         /// wrappers to distinguish a wide pointer from a 128-bit integer.
         fn range_size(&mut self, mut ty: PTy) -> R<'a, u64> {
@@ -5209,11 +5323,11 @@ mod validity {
                 self.charge_steps(1)?;
                 let fields = match self.repr(ty)? {
                     Repr::Scalar(n) => return Ok(n),
-                    Repr::Pair(_) => return Ok(PTR),
+                    Repr::Pair(_) => return Ok(self.layout.ptr_bytes()),
                     Repr::Zst => return Err(unsupported("a scalar range on a zero-sized type")),
                     // Layout only admits a scalar or a wide pointer here. A
                     // smaller wrapper cannot contain two pointer words.
-                    Repr::Mem(n) if n < 2 * PTR => return Ok(n),
+                    Repr::Mem(n) if n < 2 * self.layout.ptr_bytes() => return Ok(n),
                     Repr::Mem(_) => {
                         if let PNode::Pat(base, _) = self.node(ty)? {
                             ty = base;
@@ -5245,6 +5359,12 @@ mod validity {
                 ty = first.ok_or(unsupported("a scalar range without a leading scalar"))?;
             }
             Err(unsupported("a scalar range nested past the validity bound"))
+        }
+
+        fn publishes_read_only(&self, walk: &Walk, pl: Place) -> R<'a, bool> {
+            Ok(matches!(walk, Walk::Publish) && self.held == Held::Copied
+                && pl.alloc != NO_ALLOC
+                && !matches!(self.work.mem.get(pl.ptr()?.alloc)?.origin, Origin::Static(_)))
         }
 
         /// Follow safe references iteratively. Only reference edges can close a
@@ -5328,7 +5448,7 @@ mod validity {
                     PNode::Never => return Err(Stop::Refused(Refusal::Unreachable)),
                     PNode::FnDef(..) => (0, 0),
                     PNode::FnPtr(..) => {
-                        let data = self.read(pl.ptr()?, PTR)?;
+                        let data = self.read(pl.ptr()?, self.layout.ptr_bytes())?;
                         self.validate_fn_ptr(data)?;
                         continue;
                     }
@@ -5336,6 +5456,13 @@ mod validity {
                         let value = self.load(pl, ty)?;
                         if let PNode::Ref(mutbl, target) = node {
                             let mut referent = self.deref(value)?;
+                            // A copied constant's local allocations become read-only.
+                            // A named static retains its own storage and mutability.
+                            if mutbl == Mutbl::Mut && self.publishes_read_only(&walk, referent)?
+                                && self.reference_access(referent, target, 0)? != 0
+                            {
+                                return Err(Stop::Refused(Refusal::WriteToImmutable));
+                            }
                             // A self-projection reads the completed initializer,
                             // even though its record cannot yet exist. Redirect
                             // only the walk, preserving the static relocation.
@@ -5394,9 +5521,8 @@ mod validity {
                         let stride = self.size_align(elem)?.0;
                         // A valid full extent bounds every k * stride below. ZST
                         // lengths impose no byte offset even at u64::MAX.
-                        if len.checked_mul(stride).is_none_or(|size| size > i64::MAX as u64) {
-                            return Err(malformed("a sequence larger than isize::MAX"));
-                        }
+                        let size = len.checked_mul(stride).ok_or(malformed("a sequence larger than isize::MAX"))?;
+                        self.check_extent(size, 0)?;
                         let count = if stride == 0 { 1 } else { len };
                         charge(self, count)?;
                         for k in (0..count).rev() {
@@ -5421,6 +5547,10 @@ mod validity {
                             AdtKind::Union => {
                                 let size = self.size_align(ty)?.0;
                                 self.layout_access(pl, size, 0)?;
+                                // Untagged unions have no active field to follow.
+                                if shared && size != 0 && self.publishes_read_only(&walk, pl)? && self.interior_mut(ty)? {
+                                    return Err(Stop::Refused(Refusal::WriteToImmutable));
+                                }
                                 continue;
                             }
                             AdtKind::Struct => {
@@ -5429,6 +5559,11 @@ mod validity {
                                 // reference already proved extent and alignment. Only a
                                 // shared borrow makes the cell's contents opaque.
                                 if shared && attrs.hide_niche {
+                                    // Check actual cells, including those behind dyn tails.
+                                    // Empty slices and inactive variants contain no cells.
+                                    if self.publishes_read_only(&walk, pl)? && self.reference_access(pl, ty, 0)? != 0 {
+                                        return Err(Stop::Refused(Refusal::WriteToImmutable));
+                                    }
                                     continue;
                                 }
                                 let fields = self.variant_fields(ty, 0)?;
@@ -5443,8 +5578,7 @@ mod validity {
                                 }
                                 let range = self.world.valid_range(key).map_err(|m| layout::Stop::Need(m.item))?;
                                 if range.start.is_some() || range.end.is_some() {
-                                    let size = self.range_size(ty)?;
-                                    check_range(self.read(pl.ptr()?, size)?, size, range)?;
+                                    self.validate_range(pl, ty, range)?;
                                 }
                                 (0, fields)
                             }
@@ -5467,9 +5601,7 @@ mod validity {
                         let (PNode::ConstValue { bits: start, .. }, PNode::ConstValue { bits: end, .. }) = (self.node(lo)?, self.node(hi)?) else {
                             return Err(unsupported("validity of a non-range pattern"));
                         };
-                        let size = self.range_size(base)?;
-                        let end = if start == 1 && end == umax(scalar_bits(size)?) { None } else { Some(end) };
-                        check_range(self.read(pl.ptr()?, size)?, size, layout::ValidRange { start: Some(start), end })?;
+                        self.validate_range(pl, base, layout::ValidRange { start: Some(start), end: Some(end) })?;
                         charge(self, 1)?;
                         todo.push((pl, base, shared));
                         continue;
@@ -5521,17 +5653,6 @@ pub(crate) fn value_of_planted<'a, W: ConstWorld, L: Layout, A: Allocator + Copy
         Ok(record) => Ok(Answer::Done(record)),
         Err(Stop::Need(n)) => Ok(Answer::Need(n)),
         Err(Stop::Refused(refusal)) => Err(ConstError { constant: item, at, refusal }),
-    }
-}
-
-/// `eval_discriminant` with a planted bug.
-#[cfg(test)]
-pub(crate) fn discriminant_with_plant<'a, W: ConstWorld>(world: &W, adt: ItemKey, variant: u32, plant: Plant, alloc: Alloc<'a>) -> Result<Answer<i128>, ConstError<'a>> {
-    let mut reads = Vec::new_in(alloc);
-    match discriminant_planted(world, adt, variant, &mut reads, alloc, plant) {
-        Ok(v) => Ok(Answer::Done(v)),
-        Err(Stop::Need(n)) => Ok(Answer::Need(n)),
-        Err(Stop::Refused(refusal)) => Err(ConstError { constant: adt, at: None, refusal }),
     }
 }
 
@@ -5648,9 +5769,16 @@ fn record_readers_reject_invalid_masks_and_mutable_static_order() {
     }
     record.mut_statics.clear();
     record.init_masks[0][0] = 0x7f;
-    assert_eq!(len_of(&record), Err(Refusal::Uninit { offset: 7 }));
+    assert_eq!(len_of(&record, 8), Err(Refusal::Uninit { offset: 7 }));
+    assert!(matches!(len_of(&record, 4), Err(Refusal::Malformed { .. })));
+    record.data.allocs[0].bytes.truncate(4);
+    record.data.allocs[0].bytes.copy_from_slice(&[1, 2, 3, 0x80]);
+    record.init_masks[0][0] = 0xf;
+    assert_eq!(len_of(&record, 4), Ok(0x8003_0201));
+    record.init_masks[0][0] = 0x7;
+    assert_eq!(len_of(&record, 4), Err(Refusal::Uninit { offset: 3 }));
     record.init_masks[0].clear();
-    assert!(matches!(len_of(&record), Err(Refusal::Malformed { .. })));
+    assert!(matches!(len_of(&record, 4), Err(Refusal::Malformed { .. })));
     record.init_masks.clear();
-    assert!(matches!(len_of(&record), Err(Refusal::Malformed { .. })));
+    assert!(matches!(len_of(&record, 4), Err(Refusal::Malformed { .. })));
 }

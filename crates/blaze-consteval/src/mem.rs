@@ -2,11 +2,11 @@
 //!
 //! An address is an allocation and an offset ([`Pointer`]), never a number. Each allocation
 //! keeps its bytes, which of them were written, and where pointers are stored in it (a pointer
-//! slot holds its offset as eight little-endian bytes and a relocation naming the allocation).
+//! slot holds its target-width little-endian offset and a relocation naming the allocation).
 //! Reading bytes never written, outside the allocation, from an allocation that has ended, or
 //! part of a pointer is a typed refusal; so is reading a pointer as an integer.
 //!
-//! The target is little-endian with 64-bit pointers (aarch64 and x86-64, the hosts in scope).
+//! The machine sets the target pointer width before allocating any memory.
 
 use core::alloc::Allocator;
 
@@ -16,7 +16,7 @@ use blaze_typeck::{ItemKey, PTy};
 
 use crate::error::Refusal;
 
-/// The bytes of a pointer.
+/// Default pointer width in bytes for standalone memory.
 pub const PTR: u64 = 8;
 
 /// An allocation of one evaluation, by its index.
@@ -105,6 +105,7 @@ impl Allocation {
 /// [`Memory::reset`] empties it and keeps its vectors' room, so an evaluation grows nothing it
 /// grew before.
 pub struct Memory<A: Allocator + Clone> {
+    pub(crate) ptr_bytes: u64,
     pub(crate) allocs: Vec<Allocation, A>,
     /// Each allocation's pointer slots, sorted by offset, by id. The vectors outlive
     /// [`Memory::reset`] with their room, so storing a pointer allocates nothing once warm.
@@ -128,6 +129,7 @@ impl<A: Allocator + Clone> Memory<A> {
     /// An empty memory holding at most `limit` live bytes, its vectors in `alloc`.
     pub fn new_in(limit: u64, alloc: A) -> Memory<A> {
         Memory {
+            ptr_bytes: PTR,
             allocs: Vec::new_in(alloc.clone()),
             relocs: Vec::new_in(alloc.clone()),
             heap: Vec::new_in(alloc.clone()),
@@ -187,7 +189,7 @@ impl<A: Allocator + Clone> Memory<A> {
             let (w, b) = ((i / 64) as usize, i % 64);
             let n = (64 - b).min(to - i);
             let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << b };
-            if self.init.get(w).is_none_or(|&x| x & m != m) {
+            if self.init.get(w).map_or(true, |&x| x & m != m) {
                 return false;
             }
             i += n;
@@ -367,7 +369,7 @@ impl<A: Allocator + Clone> Memory<A> {
         if !a.live {
             return Err(Refusal::Dangling);
         }
-        if p.offset.checked_add(size).is_none_or(|end| end > a.len()) {
+        if p.offset.checked_add(size).map_or(true, |end| end > a.len()) {
             return Err(Refusal::OutOfBounds { offset: p.offset, size, len: a.len() });
         }
         Ok(a)
@@ -378,7 +380,7 @@ impl<A: Allocator + Clone> Memory<A> {
         self.checked(p, size).map(|_| ())
     }
 
-    /// Reads a scalar of `size` bytes at `p`. A pointer slot read whole at size 8 is a pointer.
+    /// Reads a scalar of `size` bytes at `p`. A pointer slot read whole is a pointer.
     pub fn read(&self, p: Pointer, size: u64) -> Result<Scalar, Refusal<'static>> {
         let a = self.checked(p, size)?;
         if size > 16 {
@@ -395,10 +397,10 @@ impl<A: Allocator + Clone> Memory<A> {
         let r = &self.relocs[p.alloc.0 as usize];
         let mut ptr = None;
         if !r.is_empty() {
-            let lo = r.partition_point(|&(at, _)| at.saturating_add(PTR) <= p.offset);
+            let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
             if let Some(&(at, target)) = r.get(lo) {
                 if at < end {
-                    if at == p.offset && size == PTR && r.get(lo + 1).is_none_or(|&(at2, _)| at2 >= end) {
+                    if at == p.offset && size == self.ptr_bytes && r.get(lo + 1).map_or(true, |&(at2, _)| at2 >= end) {
                         ptr = Some(target);
                     } else {
                         return Err(Refusal::PartialPointer { offset: at });
@@ -426,7 +428,7 @@ impl<A: Allocator + Clone> Memory<A> {
             }
         };
         Ok(match ptr {
-            // A relocation is returned only for a whole PTR (eight-byte) load.
+            // Relocations cover one target pointer, at most eight bytes.
             Some(alloc) => Scalar::Ptr(Pointer { alloc, offset: bits as u64 }),
             None => Scalar::Int(bits),
         })
@@ -445,7 +447,7 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let r = &self.relocs[p.alloc.0 as usize];
         if !r.is_empty() {
-            let lo = r.partition_point(|&(at, _)| at.saturating_add(PTR) <= p.offset);
+            let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
             if let Some(&(at, _)) = r.get(lo) {
                 if at < end {
                     return Err(Refusal::PartialPointer { offset: at });
@@ -473,12 +475,12 @@ impl<A: Allocator + Clone> Memory<A> {
         if r.is_empty() || p.offset == end {
             return (0, 0);
         }
-        let lo = r.partition_point(|&(at, _)| at.saturating_add(PTR) <= p.offset);
+        let lo = r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= p.offset);
         let hi = lo + r[lo..].partition_point(|&(at, _)| at < end);
         if lo < hi {
             let start = self.allocs[ix].start;
             let first = r[lo].0;
-            let last_end = r[hi - 1].0.saturating_add(PTR).min(self.allocs[ix].len);
+            let last_end = r[hi - 1].0.saturating_add(self.ptr_bytes).min(self.allocs[ix].len);
             if first < p.offset {
                 self.set_init(start + first, start + p.offset, false);
             }
@@ -498,8 +500,11 @@ impl<A: Allocator + Clone> Memory<A> {
         let bits = match v {
             Scalar::Int(b) => b,
             Scalar::Ptr(q) => {
-                if size != PTR {
+                if size != self.ptr_bytes {
                     return Err(Refusal::PointerAsInt);
+                }
+                if size == 4 && q.offset > u64::from(u32::MAX) {
+                    return Err(Refusal::Malformed { what: "pointer offset outside target width" });
                 }
                 self.get(q.alloc)?;
                 u128::from(q.offset)
@@ -539,7 +544,7 @@ impl<A: Allocator + Clone> Memory<A> {
     /// `Uninit` (MIR's `Deinit`).
     pub fn deinit(&mut self, p: Pointer, size: u64) -> Result<(), Refusal<'static>> {
         if size == 0 {
-            return Ok(());
+            return self.check_access(p, 0);
         }
         let start = self.writable(p, size)?;
         let end = p.offset + size;
@@ -554,7 +559,7 @@ impl<A: Allocator + Clone> Memory<A> {
     /// in the range (`intrinsics::write_bytes`).
     pub fn memset(&mut self, p: Pointer, size: u64, byte: u8) -> Result<(), Refusal<'static>> {
         if size == 0 {
-            return Ok(());
+            return self.check_access(p, 0);
         }
         let start = self.writable(p, size)?;
         let end = p.offset + size;
@@ -573,19 +578,20 @@ impl<A: Allocator + Clone> Memory<A> {
     /// Copies `size` bytes from `src` to `dst`, with which were written and the pointers in them.
     pub fn copy(&mut self, src: Pointer, dst: Pointer, size: u64) -> Result<(), Refusal<'static>> {
         if size == 0 {
-            return Ok(());
+            self.check_access(src, 0)?;
+            return self.check_access(dst, 0);
         }
         let from = self.checked(src, size)?.start + src.offset;
         self.scratch.clear();
         let src_end = src.offset + size;
         let src_r = &self.relocs[src.alloc.0 as usize];
         if !src_r.is_empty() {
-            let lo = src_r.partition_point(|&(at, _)| at.saturating_add(PTR) <= src.offset);
+            let lo = src_r.partition_point(|&(at, _)| at.saturating_add(self.ptr_bytes) <= src.offset);
             for &(at, t) in &src_r[lo..] {
                 if at >= src_end {
                     break;
                 }
-                if at >= src.offset && at + PTR <= src_end {
+                if at >= src.offset && at + self.ptr_bytes <= src_end {
                     self.scratch.push((at - src.offset, t));
                 } else {
                     return Err(Refusal::PartialPointer { offset: at });
@@ -655,7 +661,7 @@ impl<A: Allocator + Clone> Memory<A> {
 
     /// Fills an allocation's bytes, every byte written, the pointer slots given.
     pub fn fill(&mut self, id: AllocId, bytes: &[u8], relocs: &[(u64, AllocId)]) -> Result<(), Refusal<'static>> {
-        let start = if relocs.is_sorted_by_key(|&(at, _)| at) {
+        let start = if relocs.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
             self.fill_data(id, bytes, relocs, None)?
         } else {
             let mut sorted = Vec::new_in(self.alloc.clone());
@@ -687,11 +693,11 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let mut end = 0;
         for &(at, target) in relocs {
-            if at < end || at.checked_add(PTR).is_none_or(|n| n > len) {
+            if at < end || at.checked_add(self.ptr_bytes).map_or(true, |n| n > len) {
                 return Err(Refusal::Malformed { what: "a record's overlapping or out-of-bounds relocation" });
             }
             self.get(target)?;
-            end = at + PTR;
+            end = at + self.ptr_bytes;
             if let Some(mask) = mask {
                 // fill_masked requires one bit per byte, and end <= bytes.len().
                 if (at..end).any(|i| mask[(i / 64) as usize] >> (i % 64) & 1 == 0) {

@@ -196,6 +196,11 @@ fn target_layout<A: Allocator + Clone>(
     Ok((id, max))
 }
 
+// Prim::Ptr.size() is the default ABI's width.
+fn tag_size(prim: blaze_build::layout::Prim, ptr_bytes: u8) -> u64 {
+    if prim == blaze_build::layout::Prim::Ptr { u64::from(ptr_bytes) } else { prim.size() }
+}
+
 impl<A: Allocator + Clone> Layout for Layouts<A> {
     fn ptr_bytes(&self) -> u64 {
         u64::from(Layouts::ptr_bytes(self))
@@ -261,7 +266,12 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
             // Writing the top byte of a pointer would erase its relocation.
             return Err(Refusal::Unsupported { what: "constructing a packed tagged-pointer enum payload in const evaluation" }.into());
         }
-        Ok(Layouts::tag_write(self, id, variant).map(|w| TagWrite { offset: w.offset, size: w.scalar.prim.size(), value: w.value }))
+        let Some(w) = Layouts::tag_write(self, id, variant) else { return Ok(None) };
+        let size = tag_size(w.scalar.prim, Layouts::ptr_bytes(self));
+        if w.value > blaze_build::layout::mask((size * 8) as u32) {
+            return Err(Refusal::Unsupported { what: "an enum tag outside its target word" }.into());
+        }
+        Ok(Some(TagWrite { offset: w.offset, size, value: w.value }))
     }
 
     fn interior_mut(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<bool, Stop> {
@@ -280,13 +290,22 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
         Ok(match self.get(id).variants {
             Variants::Single { index } => Tag { at: None, decode: Decode::Single(index) },
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
-                let mask = blaze_build::layout::mask(tag.prim.bits());
+                let size = tag_size(tag.prim, Layouts::ptr_bytes(self));
+                let mask = blaze_build::layout::mask((size * 8) as u32);
                 let decode = match encoding {
                     TagEncoding::Direct => Decode::Direct { mask },
-                    TagEncoding::Niche { untagged, first, last, start } => Decode::Niche { untagged, first, last, start, mask },
+                    TagEncoding::Niche { untagged, first, last, start } => {
+                        // A reservation made at the default width can overlap live
+                        // pointers if reduced modulo a smaller target word.
+                        let span = last.checked_sub(first).ok_or(NO_ROW)?;
+                        if size < tag.prim.size() && start.saturating_add(u128::from(span)) > mask {
+                            return Err(Refusal::Unsupported { what: "an enum niche outside its target word" }.into());
+                        }
+                        Decode::Niche { untagged, first, last, start, mask }
+                    }
                     TagEncoding::TbiTopByte => Decode::TbiTopByte { count },
                 };
-                Tag { at: Some((tag_offset, tag.prim.size())), decode }
+                Tag { at: Some((tag_offset, size)), decode }
             }
         })
     }
@@ -480,6 +499,24 @@ pub(crate) fn field_ty(key: ItemKey, adt: &Adt<'_>, field: u32, args: List, grou
 
 #[cfg(test)]
 mod field_ground_tests;
+
+#[cfg(test)]
+#[test]
+fn wasm32_null_niche_uses_one_target_word() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = crate::fixture::World::new();
+    let key = world.enum_("Option", None, &[("None", &[], None), ("Some", &["&u8"], None)]);
+    world.build();
+    let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
+    let mut ground = PortableTys::new_in(alloc);
+    let ty = ground.intern(PNode::Adt(key, List::EMPTY)).unwrap();
+    let mut cx = LayoutCx { ground: &mut ground, facts: &world, scratch: alloc };
+    let tag = Layout::tag(&mut layouts, ty, &mut cx).unwrap();
+    assert_eq!(tag.at, Some((0, 4)));
+    assert_eq!(tag.ptr_variant(), Some(1));
+    assert_eq!(tag.variant(0, &[]), Ok(0));
+    assert_eq!(Layout::tag_write(&mut layouts, ty, 0, &mut cx).unwrap(), Some(TagWrite { offset: 0, size: 4, value: 0 }));
+}
 
 #[cfg(test)]
 #[test]

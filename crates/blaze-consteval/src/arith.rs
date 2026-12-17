@@ -189,16 +189,20 @@ pub fn float_binop(op: BinOp, ty: FloatTy, a: u128, b: u128) -> Result<u128, Ref
     }
     let holds = |want: fn(Option<Ordering>) -> bool| Ok(u128::from(want(float_cmp(ty, a, b))));
     let apply = |single: fn(f32, f32) -> f32, double: fn(f64, f64) -> f64, soft: fn(Format, u128, u128) -> u128| {
+        // Native operations can choose different NaN signs and payloads on
+        // different hosts. Use the same preferred NaN as the software formats.
         Ok(match ty {
             FloatTy::F32 => {
                 let x = u32::try_from(a).map_err(|_| Refusal::Malformed { what: "an oversized f32 operand" })?;
                 let y = u32::try_from(b).map_err(|_| Refusal::Malformed { what: "an oversized f32 operand" })?;
-                u128::from(single(f32::from_bits(x), f32::from_bits(y)).to_bits())
+                let result = single(f32::from_bits(x), f32::from_bits(y));
+                if result.is_nan() { Format::of(ty).nan() } else { u128::from(result.to_bits()) }
             }
             FloatTy::F64 => {
                 let x = u64::try_from(a).map_err(|_| Refusal::Malformed { what: "an oversized f64 operand" })?;
                 let y = u64::try_from(b).map_err(|_| Refusal::Malformed { what: "an oversized f64 operand" })?;
-                u128::from(double(f64::from_bits(x), f64::from_bits(y)).to_bits())
+                let result = double(f64::from_bits(x), f64::from_bits(y));
+                if result.is_nan() { Format::of(ty).nan() } else { u128::from(result.to_bits()) }
             }
             FloatTy::F16 | FloatTy::F128 => soft(Format::of(ty), a, b),
         })
@@ -219,15 +223,6 @@ pub fn float_binop(op: BinOp, ty: FloatTy, a: u128, b: u128) -> Result<u128, Ref
             Err(Refusal::Malformed { what: "a bit operator on a float" })
         }
     }
-}
-
-/// A host `f64` as the bits of an `f32` or `f64`; `f16` and `f128` go through `soft` instead.
-fn float_val(f: FloatTy, v: f64) -> Result<u128, Refusal<'static>> {
-    Ok(match f {
-        FloatTy::F32 => u128::from((v as f32).to_bits()),
-        FloatTy::F64 => u128::from(v.to_bits()),
-        FloatTy::F16 | FloatTy::F128 => return Err(Refusal::Malformed { what: "an `f16` or `f128` through the host's floats" }),
-    })
 }
 
 /// The bits of an `f32` or `f64` as a host `f64`.
@@ -260,10 +255,7 @@ pub fn num_cast(from: PNode, to: PNode, bits: u128) -> Result<u128, Refusal<'sta
             return Ok(a);
         }
         if let PNode::Float(tf) = to {
-            if matches!(ff, FloatTy::F16 | FloatTy::F128) || matches!(tf, FloatTy::F16 | FloatTy::F128) {
-                return Ok(Format::of(ff).convert(Format::of(tf), a));
-            }
-            return float_val(tf, float_in(ff, a)?);
+            return Ok(Format::of(ff).convert(Format::of(tf), a));
         }
         let (width, signed) = int_info(to).ok_or(malformed("a float cast to this type"))?;
         if matches!(ff, FloatTy::F16 | FloatTy::F128) {

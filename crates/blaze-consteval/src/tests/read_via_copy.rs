@@ -14,6 +14,49 @@ use blaze_typeck::{Mutbl, PNode};
 use super::{eval_int, world};
 use crate::{Intrinsic, Refusal};
 
+#[test]
+fn relocations_follow_the_target_pointer_width() {
+    use crate::mem::{Memory, Origin, Pointer, Scalar};
+    let mut mem = Memory::new_in(8, blaze_own::testing::heap().alloc());
+    mem.ptr_bytes = 4;
+    let id = mem.allocate(8, 2, true, Origin::Local).unwrap();
+    let p = Pointer { alloc: id, offset: 0 };
+    let ptr = Scalar::Ptr(p.at(7));
+    mem.write(p, 4, ptr).unwrap();
+    mem.write(p.at(2), 0, Scalar::Int(0)).unwrap();
+    mem.copy(p, p.at(4), 4).unwrap();
+    assert_eq!(mem.read(p, 4), Ok(ptr));
+    assert_eq!(mem.read(p.at(4), 4), Ok(ptr));
+    assert_eq!(mem.read(p, 8), Err(Refusal::PartialPointer { offset: 0 }));
+    mem.memset(p.at(3), 1, 0).unwrap();
+    assert_eq!(mem.read(p, 1), Err(Refusal::Uninit { offset: 0 }));
+    assert_eq!(mem.read(p.at(4), 4), Ok(ptr));
+    mem.fill(id, &[0; 8], &[(0, id), (4, id)]).unwrap();
+    assert_eq!(mem.read(p.at(4), 4), Ok(Scalar::Ptr(p)));
+}
+
+#[test]
+fn empty_memory_ranges_require_live_in_bounds_endpoints() {
+    use crate::mem::{Memory, Origin, Pointer};
+    let mut mem = Memory::new_in(8, blaze_own::testing::heap().alloc());
+    let id = mem.allocate(8, 3, true, Origin::Local).unwrap();
+    let p = Pointer { alloc: id, offset: 0 };
+    let end = p.at(8);
+    mem.copy(end, end, 0).unwrap();
+    mem.memset(end, 0, 0).unwrap();
+    mem.deinit(end, 0).unwrap();
+    let beyond = end.at(1);
+    let oob = || Refusal::OutOfBounds { offset: 9, size: 0, len: 8 };
+    assert_eq!(mem.copy(beyond, p, 0), Err(oob()));
+    assert_eq!(mem.copy(p, beyond, 0), Err(oob()));
+    assert_eq!(mem.memset(beyond, 0, 0), Err(oob()));
+    assert_eq!(mem.deinit(beyond, 0), Err(oob()));
+    mem.kill(id);
+    assert_eq!(mem.copy(p, p, 0), Err(Refusal::Dangling));
+    assert_eq!(mem.memset(p, 0, 0), Err(Refusal::Dangling));
+    assert_eq!(mem.deinit(p, 0), Err(Refusal::Dangling));
+}
+
 /// The suite's world with `read_via_copy<T>(ptr: *const T) -> T` declared.
 fn world_read_via_copy() -> crate::fixture::World {
     let mut w = world();
@@ -60,13 +103,18 @@ fn read_via_copy_reads_values_and_preserves_provenance() {
 fn read_via_copy_refuses_ub() {
     let mut w = world_read_via_copy();
     w.strukt("Unit", &[]);
+    w.enum_("Never", None, &[]);
     w.const_fn("dangle", &[], "*const u32", "{ let x = 5u32; &raw const x }");
     w.konst("NULL_U32", "u32", "unsafe { read_via_copy::<u32>(0usize as *const u32) }");
     w.konst("NULL_ZST", "u32", "{ let _ = unsafe { read_via_copy::<Unit>(0usize as *const Unit) }; 1 }");
     w.konst("DANGLE", "u32", "unsafe { read_via_copy::<u32>(dangle()) }");
     w.konst("OOB", "u32", "{ let b = 1u8; unsafe { read_via_copy::<u32>(&raw const b as *const u32) } }");
     w.konst("UNINIT", "u32", "{ let x: u32; unsafe { read_via_copy::<u32>(&raw const x) } }");
+    w.konst("DEREF_ARRAY", "u32", "{ let x: [u8; 2]; let p = &raw const x; let _v = unsafe { *p }; 1 }");
+    w.konst("UNINIT_ARRAY", "u32", "{ let x: [u8; 2]; let _v = unsafe { read_via_copy::<[u8; 2]>(&raw const x) }; 1 }");
     w.konst("BAD_BOOL", "bool", "{ let b = 2u8; unsafe { read_via_copy::<bool>(&raw const b as *const bool) } }");
+    w.konst("BAD_REF", "u32", "{ let b = 2u8; let p = &b; let _r = unsafe { read_via_copy::<&bool>(&raw const p as *const &bool) }; 1 }");
+    w.konst("EMPTY_ENUM", "u32", "{ let _n = unsafe { read_via_copy::<Never>(1usize as *const Never) }; 1 }");
     w.build();
 
     assert_eq!(w.eval("NULL_U32").expect_err("NULL_U32").refusal, Refusal::IntAsPointer);
@@ -74,7 +122,11 @@ fn read_via_copy_refuses_ub() {
     assert_eq!(w.eval("DANGLE").expect_err("DANGLE").refusal, Refusal::Dangling);
     assert_eq!(w.eval("OOB").expect_err("OOB").refusal, Refusal::OutOfBounds { offset: 0, size: 4, len: 1 });
     assert_eq!(w.eval("UNINIT").expect_err("UNINIT").refusal, Refusal::Uninit { offset: 0 });
+    assert!(matches!(w.eval("DEREF_ARRAY").expect_err("discarded dereference").refusal, Refusal::Uninit { .. }));
+    assert!(matches!(w.eval("UNINIT_ARRAY").expect_err("discarded array").refusal, Refusal::Uninit { .. }));
     assert_eq!(w.eval("BAD_BOOL").expect_err("BAD_BOOL").refusal, Refusal::InvalidBool { value: 2 });
+    assert_eq!(w.eval("BAD_REF").expect_err("discarded reference").refusal, Refusal::InvalidBool { value: 2 });
+    assert_eq!(w.eval("EMPTY_ENUM").expect_err("discarded empty enum").refusal, Refusal::Unreachable);
 }
 
 #[test]

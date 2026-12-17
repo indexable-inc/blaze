@@ -256,6 +256,36 @@ fn wasm32_casts_use_target_pointer_width() {
             Err(error) => panic!("wasm32 cast failed for {item:?}: {error:?}"),
         }
     }
+    // Replaying the cached cast on a 64-bit target would lose its high bit.
+    let mut wide = Layouts::with_ptr_bytes_in(8, alloc);
+    let result = crate::value_of(&w, &mut wide, &mut codes, narrow, blaze_typeck::List::EMPTY, &mut ground, Limits::DEFAULT, alloc);
+    assert!(matches!(result, Err(ConstError {
+        refusal: Refusal::Malformed { what: "compiled code reused across target pointer widths" }, ..
+    })));
+}
+
+#[test]
+fn wasm32_references_work_locally_but_cannot_publish_fixed_width_relocations() {
+    let mut w = world();
+    let wide = w.konst("WIDE", "&str", "\"h\\u{e9}\"");
+    let thin = w.konst("THIN", "&u16", "&0x1234u16");
+    let local = w.konst("LOCAL", "u16", "{ let s: &[u8] = &[1u8, 2, 3]; let p = &0x1234u16; *p + s[2] as u16 }");
+    w.build();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
+    let mut codes = Codes::new_in(alloc);
+    let mut ground = PortableTys::new_in(alloc);
+    let mut eval = |item| crate::value_of(&w, &mut layouts, &mut codes, item, blaze_typeck::List::EMPTY, &mut ground, Limits::DEFAULT, alloc);
+    match eval(local) {
+        Ok(Answer::Done(record)) => assert_eq!(int_of(&record), 0x1237),
+        Ok(Answer::Need(need)) => panic!("unexpected dependency: {need:?}"),
+        Err(error) => panic!("wasm32 local references failed: {error:?}"),
+    }
+    for item in [thin, wide] {
+        assert!(matches!(eval(item), Err(ConstError {
+            refusal: Refusal::Unsupported { what: "constant record relocations require 64-bit pointers" }, ..
+        })), "{item:?}");
+    }
 }
 
 #[test]
@@ -632,11 +662,12 @@ fn discriminants() {
     w.build();
     // The explicit discriminants' records first: the seam returns `Need` until they exist.
     let alloc = blaze_own::testing::heap().alloc();
-    assert!(matches!(eval_discriminant(&w, e, 0, alloc), Ok(Answer::Need(_))), "an explicit discriminant not evaluated yet is a need");
+    let layouts = Layouts::new_in(alloc);
+    assert!(matches!(eval_discriminant(&w, &layouts, e, 0, alloc), Ok(Answer::Need(_))), "an explicit discriminant not evaluated yet is a need");
     w.eval("E_A_DISC").expect("A");
     w.eval("E_C_DISC").expect("C");
     w.eval("Over_A_DISC").expect("Over A");
-    let d = |w: &World, adt, v| match eval_discriminant(w, adt, v, alloc) {
+    let d = |w: &World, adt, v| match eval_discriminant(w, &layouts, adt, v, alloc) {
         Ok(Answer::Done(d)) => Ok(d),
         Ok(Answer::Need(n)) => panic!("need {n:?}"),
         Err(e) => Err(std::format!("{:?}", e.refusal)),
@@ -647,6 +678,55 @@ fn discriminants() {
     assert_eq!(eval_int(&mut w, "CB").map(|v| sext(v, 32)), Ok(-1));
     assert_eq!(eval_int(&mut w, "CD"), Ok(11));
     assert_eq!(eval_int(&mut w, "PZ"), Ok(2));
+}
+
+#[test]
+fn unsigned_discriminants_cross_the_sign_bit_and_reset_after_max() {
+    let mut w = world();
+    let mid = max_text(128, true);
+    let max = max_text(128, false);
+    let wide = w.enum_("Wide", Some("u128"), &[
+        ("Low", &[], Some(&mid)),
+        ("High", &[], None),
+        ("Next", &[], None),
+        ("Max", &[], Some(&max)),
+        ("Reset", &[], Some("0")),
+        ("One", &[], None),
+    ]);
+    w.konst("HIGH", "Wide", "Wide::High");
+    w.konst("CAST", "u128", "HIGH as u128");
+    w.konst("LAST", "u128", "Wide::Max as u128");
+    w.konst("RESET", "u128", "Wide::One as u128");
+    w.build();
+    for name in ["Wide_Low_DISC", "Wide_Max_DISC", "Wide_Reset_DISC"] {
+        w.eval(name).expect("written discriminant");
+    }
+    let alloc = blaze_own::testing::heap().alloc();
+    let layouts = Layouts::new_in(alloc);
+    for (variant, expected) in [(1, i128::MIN), (2, i128::MIN + 1), (3, -1), (5, 1)] {
+        assert!(matches!(eval_discriminant(&w, &layouts, wide, variant, alloc), Ok(Answer::Done(d)) if d == expected));
+    }
+    assert_eq!(eval_int(&mut w, "HIGH"), Ok(1u128 << 127));
+    assert_eq!(eval_int(&mut w, "CAST"), Ok(1u128 << 127));
+    assert_eq!(eval_int(&mut w, "LAST"), Ok(u128::MAX));
+    assert_eq!(eval_int(&mut w, "RESET"), Ok(1));
+}
+
+#[test]
+fn implicit_discriminants_stop_at_each_repr_maximum() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let layouts = Layouts::new_in(alloc);
+    for (ty, bits, signed) in INTS {
+        let mut w = world();
+        let max = max_text(bits, signed);
+        let e = w.enum_("E", Some(ty), &[("A", &[], Some(&max)), ("B", &[], None)]);
+        w.build();
+        w.eval("E_A_DISC").expect("maximum discriminant");
+        assert!(matches!(
+            eval_discriminant(&w, &layouts, e, 1, alloc),
+            Err(ConstError { refusal: Refusal::DiscriminantOverflow { variant: 1 }, .. })
+        ), "{ty}");
+    }
 }
 
 /// The Reference, "Slice types" and "Slice patterns": a reference to a constant array
@@ -1155,8 +1235,10 @@ fn control_discriminant_of_the_wrong_variant_is_caught() {
                 w.eval(&std::format!("E_V{v}_DISC")).map_err(|e| Broke::Harness(std::format!("{e}")))?;
             }
         }
+        let alloc = blaze_own::testing::heap().alloc();
+        let layouts = Layouts::new_in(alloc);
         for (v, &want) in model.iter().enumerate() {
-            match discriminant_with_plant(&w, e, v as u32, plant, blaze_own::testing::heap().alloc()) {
+            match discriminant_with_plant(&w, &layouts, e, v as u32, plant, alloc) {
                 Ok(Answer::Done(got)) if got == want => {}
                 Ok(Answer::Done(got)) => return Err(Broke::Oracle(std::format!("wrong discriminant for variant {v}: {got}, the rule gives {want}"))),
                 other @ (Ok(Answer::Need(_)) | Err(_)) => return Err(Broke::Harness(std::format!("{other:?}"))),
@@ -1286,7 +1368,7 @@ fn ptr_offset_from_and_unsigned_evaluate_and_refuse_invalid() {
     w.konst("ZST", "isize", "{ let a = (); ptr_offset_from(&raw const a, &raw const a) }");
     w.build();
     assert_eq!(eval_int(&mut w, "POS_U32"), Ok(2));
-    assert_eq!(eval_int(&mut w, "NEG_U32"), Ok(u128::from((-2i64).cast_unsigned())));
+    assert_eq!(eval_int(&mut w, "NEG_U32"), Ok(u128::from((-2i64) as u64)));
     assert_eq!(eval_int(&mut w, "FIELD_OFF"), Ok(2));
     assert_eq!(eval_int(&mut w, "UNSIGNED_OK"), Ok(2));
     assert!(refusal(&mut w, "UNSIGNED_NEG").contains("Overflow"));
@@ -2760,4 +2842,25 @@ fn missing_literal_ranges_are_absent() {
     let lits = crate::Lits { text: "1", exprs: (&[expr], &[]), pats: (&[pat], &[]) };
     assert_eq!(lits.expr(expr), None);
     assert_eq!(lits.pat(pat), None);
+}
+
+#[test]
+fn discriminant_successors_use_target_word_width() {
+    let mut w = world();
+    let signed = w.enum_("Signed", None, &[("A", &[], Some("2147483647")), ("B", &[], None)]);
+    let unsigned = w.enum_("Unsigned", Some("usize"), &[("A", &[], Some("4294967295")), ("B", &[], None)]);
+    w.build();
+    w.eval("Signed_A_DISC").expect("isize discriminant");
+    w.eval("Unsigned_A_DISC").expect("usize discriminant");
+    let alloc = blaze_own::testing::heap().alloc();
+    let wasm = Layouts::with_ptr_bytes_in(4, alloc);
+    let wide = Layouts::with_ptr_bytes_in(8, alloc);
+    for (adt, max) in [(signed, i128::from(i32::MAX)), (unsigned, i128::from(u32::MAX))] {
+        assert!(matches!(eval_discriminant(&w, &wasm, adt, 0, alloc), Ok(Answer::Done(d)) if d == max));
+        assert!(matches!(
+            eval_discriminant(&w, &wasm, adt, 1, alloc),
+            Err(ConstError { refusal: Refusal::DiscriminantOverflow { variant: 1 }, .. })
+        ));
+        assert!(matches!(eval_discriminant(&w, &wide, adt, 1, alloc), Ok(Answer::Done(d)) if d == max + 1));
+    }
 }

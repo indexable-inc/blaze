@@ -1,8 +1,8 @@
 {
   "crate": "blaze-consteval",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4031,
+  "wave": 5,
+  "last_pr": 4069,
   "fixed": [
     {
       "pr": 3879,
@@ -82,17 +82,44 @@
         "crates/blaze-consteval/src/tests/closure_fn_ptr.rs",
         "crates/blaze-consteval/src/tests/type_id.rs"
       ]
+    },
+    {
+      "pr": 4069,
+      "lane": "H199",
+      "severity": "P1",
+      "summary": "Use the target pointer width for discriminant bounds, pointer storage and metadata",
+      "mechanism": "Reject discriminant queries on non-enums. Use the layout width for word-sized representations, relocations, wide pointer metadata and length records. Reject code cache reuse across pointer widths. Preserve provenance through wrapping offsets and require proof of nonzero addresses for NonZero. Check references escaping copied constants for mutable access and UnsafeCell values in active fields. Validate discarded typed reads, including aggregate read_via_copy results and uninhabited zero-sized values. Canonicalize arithmetic NaNs and replace newer standard library calls for Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-consteval/src/arith.rs",
+        "crates/blaze-consteval/src/error.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/byte_intrinsics.rs",
+        "crates/blaze-consteval/src/tests/read_via_copy.rs",
+        "crates/blaze-consteval/src/tests/transmute_unchecked.rs",
+        "crates/blaze-consteval/src/tests/ub_checks.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Downstream consumers blaze-bootstrap/src/consteval.rs and blaze-ladder/src/front2/consts.rs should check ConstRecord::init_masks when reading or decoding evaluated constant bytes",
+      "summary": "DataRead::check assumes eight-byte relocations. CTFE rejects importing or publishing any 32-bit record containing relocations, even when padding leaves room for eight bytes.",
       "files": [
-        "crates/blaze-bootstrap/src/consteval.rs",
-        "crates/blaze-ladder/src/front2/consts.rs"
+        "crates/blaze-build/src/data.rs"
       ],
-      "blocked_by": "blaze-bootstrap / blaze-ladder"
+      "blocked_by": "blaze-build"
+    },
+    {
+      "severity": "P2",
+      "summary": "Niche::reserve uses the default 64-bit width of Prim::Ptr on 32-bit targets. Enum layouts can reserve pointer discriminants that do not fit a 32-bit slot.",
+      "files": [
+        "crates/blaze-build/src/layout.rs"
+      ],
+      "blocked_by": "blaze-build"
     }
   ],
   "placement": {
@@ -101,11 +128,13 @@
     "notes": "Constant evaluation, memory and validity remain together. H170 guards the evaluator boundary while retaining blaze-build as the owner of layout and drop facts. No known open in-crate P0/P1 findings after Wave 4."
   },
   "conclusions": [
+    "H199 was source-only. The existing repr(u128) successor already crosses i128::MAX and rejects overflow at u128::MAX as in #4014. Added regression cases for these boundaries and wasm32. No compilation or tests ran.",
+    "CTFE targets little-endian 32-bit and 64-bit layouts. Big-endian and 16-bit targets are unsupported. ConstWorld::is_static does not distinguish immutable and mutable static roots. Both blaze-bootstrap and blaze-ladder now consult ConstRecord::init_masks.",
     "The fixture module is exposed by the testing feature and cfg(test). The H170 review preserved World::build and int_of, checked callers under crates/, and added source regressions for padded divisors, NaN casts, long literals, relocation reset and wasm32 bounds.",
     "H170 Wave 4 was a source-only audit. The crate already forbids unsafe code. Interpreter fuel is separate from bounded compilation, layout and identity walks so cache state does not determine the execution budget. Compilation and regression cases were not run.",
     "int<->ptr cast provenance and partial pointer overwrite clobbering were hardened and tested in H13 (#3879).",
     "4 Wave-2 P0 soundness bugs (mut_static preservation, ConstRecord::init_masks, pointer alignment, and macro/const deps) were closed in H44 (#3939).",
     "All 3 final Wave-3 P1s (recursive safe-reference referent validation with cycle/fuel/UnsafeCell/DST/static-subobject handling, unloaded static place_offset bounds via ensure_static_layout, and Origin::Fn provenance across validate_parts and typed loads) were closed by construction in H103 (#4001); ZERO in-crate P0/P1 findings remain.",
-    "Downstream P2 follow-ups outside blaze-consteval: check ConstRecord::init_masks in blaze-bootstrap/src/consteval.rs and blaze-ladder/src/front2/consts.rs; encode trait key and projection name separately in blaze-build/src/instance.rs:266; and wire structural auto-trait selection (tc::holds) into ConstWorld::implements_trait in blaze-ladder for type_id_vtable."
+    "Downstream P2 follow-ups include encoding the trait key and projection name separately in blaze-build/src/instance.rs and wiring structural auto-trait selection (tc::holds) into ConstWorld::implements_trait in blaze-ladder for type_id_vtable."
   ]
 }

@@ -230,10 +230,8 @@ pub(super) enum Op {
     FromEnd { dst: Reg, src: Reg, k: u32 },
     /// The subslice without its first `from` and last `back` elements (`Code::slice_ops[k]`).
     Subslice { dst: Reg, src: Reg, k: u32 },
-    /// A binding by value into memory: `size` bytes from place `src` to place `dst`.
-    Copy { dst: Reg, src: Reg, size: u32 },
-    /// A binding by value into memory: `Code::u64s[k]` bytes from `src` to `dst`.
-    CopyWide { dst: Reg, src: Reg, k: u32 },
+    /// A binding by value into memory, typed by `Code::tys[ty]`.
+    Copy { dst: Reg, src: Reg, ty: u32 },
     /// Stop: `Code::lates[k]`.
     Late { k: u32 },
 }
@@ -433,6 +431,8 @@ pub(super) struct CodeTable<A: Allocator + Copy> {
     pub(super) pool: InternPool<A>,
     imports: Imports<A>,
     pub(super) alloc: A,
+    /// Compiled operations embed the target's pointer width.
+    pub(super) ptr_bytes: Option<u64>,
     /// The evaluations begun on this table.
     pub(super) evaluation: u64,
 }
@@ -456,6 +456,7 @@ impl<A: Allocator + Copy> Codes<A> {
                 pool: InternPool::new_in(alloc),
                 imports: Imports::new_in(alloc),
                 alloc: alloc.clone(),
+                ptr_bytes: None,
                 evaluation: 0,
             },
             work: Work::new_in(alloc),
@@ -1164,18 +1165,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         self.emit(code, cc, op)
     }
 
-    fn emit_copy<A: Allocator + Clone>(&self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, dst: Reg, src: Reg, size: u64) -> u32 {
-        let op = match u32::try_from(size) {
-            Ok(size) => Op::Copy { dst, src, size },
-            Err(_) => {
-                let k = u32::try_from(code.u64s.len()).unwrap_or(u32::MAX);
-                code.u64s.push(size);
-                Op::CopyWide { dst, src, k }
-            }
-        };
-        self.emit(code, cc, op)
-    }
-
     fn emit_unsize<A: Allocator + Clone>(&self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, dst: Reg, src: Reg, n: u64) -> u32 {
         let op = match u32::try_from(n) {
             Ok(n) => Op::Unsize { dst, src, n },
@@ -1628,8 +1617,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let ty = self.ty(code, lt)?;
                     self.emit(code, cc, Op::Store { place: local, src: b, ty });
                 } else {
-                    let (size, _) = self.size_align(lt)?;
-                    self.emit_copy(code, cc, local, pl, size);
+                    let ty = self.ty(code, lt)?;
+                    self.emit(code, cc, Op::Copy { dst: local, src: pl, ty });
                 }
             }
             Home::None => return Err(malformed("a binding with no home")),
@@ -3211,7 +3200,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         // ones from the lowest part up to `top` cover its tree (and maybe more: only `true`
         // costs, never correctness).
         let pats = cc.typed.body.pats;
-        pats.get(..=top.ix()).is_none_or(|ps| ps.iter().any(|p| matches!(p, Pat::Bind { ann: blaze_typeck::BindAnn { by_ref: Some(_), .. }, .. })))
+        pats.get(..=top.ix()).map_or(true, |ps| ps.iter().any(|p| matches!(p, Pat::Bind { ann: blaze_typeck::BindAnn { by_ref: Some(_), .. }, .. })))
     }
 
     /// Applies `e`'s adjustments to its raw result and gives it in `mode`.
@@ -3938,7 +3927,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if def.kind == AdtKind::Enum {
                     let n = code_index(def.variants.len())?;
                     let mut reads = Vec::new_in(self.alloc);
-                    super::discriminants_planted(self.world, adt, n, &mut code.discrs, &mut reads, self.alloc, self.plant)?;
+                    super::discriminants_planted(self.world, self.layout, adt, n, &mut code.discrs, &mut reads, self.alloc, self.plant)?;
                     code.reads.extend_from_slice(&reads);
                     n
                 } else {
@@ -4026,7 +4015,7 @@ fn set_target(op: &mut Op, to: u32) {
         | Op::Build { .. } | Op::Update { .. } | Op::Repeat { .. } | Op::Store { .. } | Op::StoreOp { .. }
         | Op::Call { .. } | Op::Intrinsic { .. } | Op::Panic { .. } | Op::Ret { .. } | Op::Mark { .. }
         | Op::Kill { .. } | Op::Nop | Op::FromEnd { .. } | Op::Subslice { .. } | Op::Copy { .. }
-        | Op::CopyWide { .. } | Op::Late { .. } => {}
+        | Op::Late { .. } => {}
     }
 }
 
