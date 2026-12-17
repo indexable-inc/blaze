@@ -3,7 +3,7 @@
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
     "The hosted binary in src/main.rs lacks #![no_std]. Both entry paths depend on Rust std, including bootstrap filesystem and CLI I/O in src/bootstrap.rs, process, socket, thread and viewer support in src/unix.rs, and std-backed bootstrap test fixtures.",
-    "Direct bstd paths remain in src/bootstrap_stream.rs (Unix SafeRelPath) and src/unix.rs (hosting, args, env, io, eintr_retry and the test ScopeGuard).",
+    "Direct bstd paths remain in src/bootstrap_stream.rs (Unix RelPath and RelPathError) and src/unix.rs (hosting, args, env, io, eintr_retry and the test ScopeGuard).",
     "src/unix.rs still has unopted unsafe Unix ABI, descriptor, environment, callback and embedded-image operations. src/comptime.rs uses unsafe code for the child exit binding.",
     "tests/run_mode.rs uses Rust std, bstd::test, unsafe blocks at lines 101 and 163 and casts at lines 260, 467, 737 and 777. This integration test is outside H445 write scope."
   ],
@@ -134,6 +134,15 @@
         "crates/blaze-launcher/src/comptime.rs",
         "crates/blaze-launcher/src/main.rs",
         "crates/blaze-launcher/src/unix.rs"
+      ]
+    },
+    {
+      "lane": "H577",
+      "severity": "P2",
+      "summary": "Distinguish borrowed path validation from owned bootstrap paths.",
+      "mechanism": "Use bstd::path::RelPath and RelPathError on Unix and name the queued path buffer RelPathBuf.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap_stream.rs"
       ]
     }
   ],

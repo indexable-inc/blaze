@@ -7,7 +7,7 @@ use core::fmt;
 
 use blaze_core::FileName;
 
-pub use crate::safety::{RelPath, RelPathError, SafeRelPath, SafeRelPathError};
+pub use crate::safety::{RelPath, RelPathError};
 
 /// A relative path: `/`-separated parts, each non-empty and none `.` or `..`, with no root, no
 /// `\` and no NUL.

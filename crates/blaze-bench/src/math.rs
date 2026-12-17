@@ -391,7 +391,6 @@ fn sift_down(slice: &mut [f64], mut root: usize, end: usize) {
 }
 
 /// Average without overflowing the sum or prematurely rounding subnormal operands.
-#[blaze::pure]
 #[inline]
 pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
     let abs_a = fabs(a);

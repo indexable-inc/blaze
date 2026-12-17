@@ -22,6 +22,15 @@
       "files": [
         "crates/blaze-cfg-layout/src/layout.rs"
       ]
+    },
+    {
+      "lane": "H577",
+      "severity": "P2",
+      "summary": "Remove the redundant purity attribute from ceil_usize.",
+      "mechanism": "Use the blaze-2026.11 default. Checked division guards the remainder and a nonzero remainder guarantees room to round up.",
+      "files": [
+        "crates/blaze-cfg-layout/src/scalar.rs"
+      ]
     }
   ],
   "open": [],

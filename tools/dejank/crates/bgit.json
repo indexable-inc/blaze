@@ -207,6 +207,16 @@
         {"item": "bgit::query_worktrees", "legacy": "fn(&Path, Alloc<'a>) -> io::Result<Option<Vec<WorktreeInfo>>>", "callers": ["crates/blaze-shell/src/prompt.rs"]}
       ],
       "output_producers": "bgit::run_bgit_in_process(&[&str], &Path, bool, Alloc<'a>) -> ExecOutput and bgit::try_run_git_via_bgit(&[&str], &Path, bool, Alloc<'a>) -> Option<ExecOutput> are both consumed in crates/blaze-shell/src/host.rs and crates/bgit/tests/real_git_interop.rs."
+    },
+    {
+      "lane": "H577",
+      "severity": "P2",
+      "summary": "Use canonical path and URL validators.",
+      "mechanism": "Use bstd::path::RelPath for tree entries and borrowed bstd::safety::Url for HTTP and GitHub remotes.",
+      "files": [
+        "crates/bgit/src/lib.rs",
+        "crates/bgit/src/remote_transport.rs"
+      ]
     }
   ],
   "open": [],

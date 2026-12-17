@@ -34,7 +34,7 @@ use blaze_tls::{
     X509Error, parse_trust_anchor,
 };
 use bstd::int::Cast;
-use bstd::safety::{SafeUrl, ScopeGuard, truncate_utf8};
+use bstd::safety::{ScopeGuard, Url, truncate_utf8};
 use bstd::secret::{Secret, zeroize_slice_volatile};
 
 use crate::error::{BgitError, FsOp, SocketOp, fs_err};
@@ -163,7 +163,7 @@ pub(crate) fn parse_remote_url(raw: &str) -> io::Result<RemoteUrl> {
         } else {
             format!("/{clean}.git")
         };
-        SafeUrl::parse(&base_path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Url::parse(&base_path).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         return Ok(RemoteUrl::Http(HttpTarget {
             tls: true,
             host: "github.com".to_owned(),
@@ -174,7 +174,7 @@ pub(crate) fn parse_remote_url(raw: &str) -> io::Result<RemoteUrl> {
     }
 
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        let url = SafeUrl::parse(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let url = Url::parse(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let (scheme, rest) = url.as_str().split_once("://")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing HTTP scheme"))?;
         return Ok(RemoteUrl::Http(parse_http_target(rest, scheme == "https")?));

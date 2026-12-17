@@ -240,7 +240,7 @@ pub fn validate_relative_path(path: &str) -> Result<(), BootstrapError> {
     #[cfg(unix)]
     {
         // The portable parser rejects ASCII controls. Retain the C1 check too.
-        bstd::safety::SafeRelPath::parse(path).map_err(BootstrapError::RelativePath)?;
+        bstd::path::RelPath::parse(path).map_err(BootstrapError::RelativePath)?;
         if path.chars().any(char::is_control) {
             return Err(BootstrapError::PathEscape { why: "relative path contains control character" });
         }
@@ -355,19 +355,19 @@ impl<'a> ValidatedHome<'a> {
 }
 
 /// An owned, validated path for a queued filesystem effect.
-pub struct SafeRelPath<A: Allocator> {
+pub struct RelPathBuf<A: Allocator> {
     text: CapString,
     alloc: A,
 }
 
-impl<A: Allocator> Drop for SafeRelPath<A> {
+impl<A: Allocator> Drop for RelPathBuf<A> {
     fn drop(&mut self) {
         let erased = Erased::new(&self.alloc);
         replace_linear(&mut self.text, CapString::new()).drop_with(erased.handle());
     }
 }
 
-impl<A: Allocator> SafeRelPath<A> {
+impl<A: Allocator> RelPathBuf<A> {
     fn from_parts(parts: &[&str], alloc: A) -> Result<Self, BootstrapError> {
         let mut path = Self { text: CapString::new(), alloc };
         let erased = Erased::new(&path.alloc);
@@ -391,10 +391,10 @@ impl<A: Allocator> SafeRelPath<A> {
 pub fn store_segment_rel_path<A: Allocator>(
     segment_id: u64,
     alloc: A,
-) -> Result<SafeRelPath<A>, BootstrapError> {
+) -> Result<RelPathBuf<A>, BootstrapError> {
     let place = PlaceName::THIS.as_str();
     let id_hex = blaze_hex::encode_u64(segment_id);
-    SafeRelPath::from_parts(&[
+    RelPathBuf::from_parts(&[
         "store/",
         place,
         "/seg-",
@@ -406,10 +406,10 @@ fn staging_dir_rel_path<A: Allocator>(
     bundle_digest: ContentId,
     staging_nonce: u64,
     alloc: A,
-) -> Result<SafeRelPath<A>, BootstrapError> {
+) -> Result<RelPathBuf<A>, BootstrapError> {
     let hex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
-    SafeRelPath::from_parts(&[
+    RelPathBuf::from_parts(&[
         "releases/.staging-",
         hex_bytes_as_str(&hex)?,
         "-",
@@ -422,11 +422,11 @@ fn staged_segment_rel_path<A: Allocator>(
     staging_nonce: u64,
     seg_digest: ContentId,
     alloc: A,
-) -> Result<SafeRelPath<A>, BootstrapError> {
+) -> Result<RelPathBuf<A>, BootstrapError> {
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
     let shex = blaze_hex::encode_array::<32, 64>(&seg_digest.0);
-    SafeRelPath::from_parts(&[
+    RelPathBuf::from_parts(&[
         "releases/.staging-",
         hex_bytes_as_str(&bhex)?,
         "-",
@@ -441,10 +441,10 @@ fn staged_manifest_rel_path<A: Allocator>(
     bundle_digest: ContentId,
     staging_nonce: u64,
     alloc: A,
-) -> Result<SafeRelPath<A>, BootstrapError> {
+) -> Result<RelPathBuf<A>, BootstrapError> {
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
-    SafeRelPath::from_parts(&[
+    RelPathBuf::from_parts(&[
         "releases/.staging-",
         hex_bytes_as_str(&bhex)?,
         "-",
@@ -456,9 +456,9 @@ fn staged_manifest_rel_path<A: Allocator>(
 fn release_dir_rel_path<A: Allocator>(
     bundle_digest: ContentId,
     alloc: A,
-) -> Result<SafeRelPath<A>, BootstrapError> {
+) -> Result<RelPathBuf<A>, BootstrapError> {
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
-    SafeRelPath::from_parts(&[
+    RelPathBuf::from_parts(&[
         "releases/",
         hex_bytes_as_str(&bhex)?,
     ], alloc)
@@ -468,10 +468,10 @@ fn temp_pointer_rel_path<A: Allocator>(
     bundle_digest: ContentId,
     staging_nonce: u64,
     alloc: A,
-) -> Result<SafeRelPath<A>, BootstrapError> {
+) -> Result<RelPathBuf<A>, BootstrapError> {
     let bhex = blaze_hex::encode_array::<32, 64>(&bundle_digest.0);
     let nonce_hex = blaze_hex::encode_u64(staging_nonce);
-    SafeRelPath::from_parts(&[
+    RelPathBuf::from_parts(&[
         "releases/.current.tmp-",
         hex_bytes_as_str(&bhex)?,
         "-",
@@ -621,7 +621,7 @@ pub enum BootstrapError {
     HexEncoding(core::str::Utf8Error),
     InvalidExpectedDigest { why: &'static str },
     #[cfg(unix)]
-    RelativePath(bstd::safety::SafeRelPathError),
+    RelativePath(bstd::path::RelPathError),
     PathEscape { why: &'static str },
     EmptyBundle,
     Bundle(StoreBundleError),
@@ -704,7 +704,7 @@ pub enum BootstrapEffect<A: Allocator> {
     /// Write a newly decoded, BLAKE3-verified, 16 KiB page-aligned `BLPS` segment into private
     /// staging under `releases/.staging-<bundle_digest>-<nonce>/` and fsync.
     WriteStagedSegment {
-        staged_path: SafeRelPath<A>,
+        staged_path: RelPathBuf<A>,
         digest: ContentId,
         segment_id: u64,
         raw_len: u64,
@@ -713,33 +713,33 @@ pub enum BootstrapEffect<A: Allocator> {
     /// Atomically rename a verified staged `BLPS` segment into
     /// `store/<PlaceName::THIS>/seg-<id:016x>`.
     PromoteSegment {
-        from_staged: SafeRelPath<A>,
-        to_store: SafeRelPath<A>,
+        from_staged: RelPathBuf<A>,
+        to_store: RelPathBuf<A>,
         digest: ContentId,
     },
     /// Write an immutable release metadata file inside the private staging directory and fsync.
     WriteStagedReleaseFile {
-        staged_path: SafeRelPath<A>,
+        staged_path: RelPathBuf<A>,
         bytes: ReleaseManifest<A>,
     },
     /// Atomically promote the private staging directory to immutable `releases/<bundle_digest>`.
     PromoteReleaseDir {
-        from_staging_dir: SafeRelPath<A>,
-        to_release_dir: SafeRelPath<A>,
+        from_staging_dir: RelPathBuf<A>,
+        to_release_dir: RelPathBuf<A>,
     },
     /// Atomically write and rename the current-release pointer onto `releases/current`.
     FlipCurrentPointer {
-        temp_pointer_path: SafeRelPath<A>,
-        current_pointer_path: SafeRelPath<A>,
-        target_release_rel: SafeRelPath<A>,
+        temp_pointer_path: RelPathBuf<A>,
+        current_pointer_path: RelPathBuf<A>,
+        target_release_rel: RelPathBuf<A>,
     },
     /// Remove the private staging directory on abort or failure.
     RemoveStagingDir {
-        staging_dir: SafeRelPath<A>,
+        staging_dir: RelPathBuf<A>,
     },
     /// Remove any leftover temporary current-pointer file on abort or failure.
     RemoveTempPointer {
-        temp_pointer_path: SafeRelPath<A>,
+        temp_pointer_path: RelPathBuf<A>,
     },
 }
 
@@ -797,8 +797,8 @@ pub struct BootstrapUnpacker<A: Allocator + Copy> {
     bytes_written: u64,
     // Arm cleanup before handing writes to the driver. On allocation refusal
     // abort can reuse these paths and the slots in the cleared effect queue.
-    staging_cleanup: Option<SafeRelPath<A>>,
-    pointer_cleanup: Option<SafeRelPath<A>>,
+    staging_cleanup: Option<RelPathBuf<A>>,
+    pointer_cleanup: Option<RelPathBuf<A>>,
 }
 
 impl<A: Allocator + Copy> Drop for BootstrapUnpacker<A> {
@@ -1098,7 +1098,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
 
         // 4. Atomically flip `releases/current` -> `releases/<digest>` (zero in-place overwrites).
         let temp_pointer_path = temp_pointer_rel_path(header.digest, staging_nonce, alloc)?;
-        let current_pointer_path = SafeRelPath::from_parts(&[RELEASE_CURRENT_REL], alloc)?;
+        let current_pointer_path = RelPathBuf::from_parts(&[RELEASE_CURRENT_REL], alloc)?;
         let target_release_rel = release_dir_rel_path(header.digest, alloc)?;
         self.pointer_cleanup = Some(temp_pointer_rel_path(header.digest, staging_nonce, alloc)?);
         enqueue(&mut self.effects, self.alloc, BootstrapEffect::FlipCurrentPointer {
@@ -1235,7 +1235,7 @@ fn decode_and_stage_segment<A: Allocator + Copy>(
     staged_segments: &mut CapVec<StagedSegmentRecord>,
     segments_written: &mut u32,
     bytes_written: &mut u64,
-    staging_cleanup: &mut Option<SafeRelPath<A>>,
+    staging_cleanup: &mut Option<RelPathBuf<A>>,
     effects: &mut VecDeque<BootstrapEffect<A>>,
     alloc: A,
 ) -> Result<(), BootstrapError> {

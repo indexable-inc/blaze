@@ -193,8 +193,7 @@ pub mod probe;
 pub use opts::{
     AlignBytes, BlockSize, ByteRange, CaseSensitivity, CopyPlan, CopyPolicy, CowCommitSyncPlan,
     DioRange, DirScanPlan, DirectIoPolicy, FileLen, FileOffset, FsCapFlags, FsCaps, FsCapsOpts,
-    FsOptError, PreallocPlan, PreallocPolicy, ReadAccess, ReadPlan, SyncMode, SyncPlan, TrimPlan,
-    TrimPolicy,
+    FsOptError, PreallocPlan, PreallocPolicy, ReadAccess, ReadPlan, SyncPlan, TrimPlan, TrimPolicy,
 };
 pub use probe::{FsProbeError, probe_dir_caps};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
