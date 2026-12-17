@@ -140,7 +140,7 @@ fn blaze_prelude_preserves_explicit_exports_fresh_and_from_records() {
             pub struct Alloc;
         }
         pub mod cx { pub struct Cx; }
-        pub mod safety { pub struct SafeRelPath; pub struct SafeUrl; }
+        pub mod safety { pub struct RelPath; pub struct Url; }
         pub mod fmt { pub fn println() {} pub fn print() {} pub fn format() {} }
         pub mod prelude {
             pub mod blaze_2026_11 {
@@ -212,7 +212,7 @@ fn blaze_prelude_preserves_explicit_exports_fresh_and_from_records() {
             check(Namespace::Types, name, &["std", "cap", name]);
         }
         check(Namespace::Types, "Cx", &["std", "cx", "Cx"]);
-        for name in ["SafeRelPath", "SafeUrl"] {
+        for name in ["RelPath", "Url"] {
             check(Namespace::Types, name, &["std", "safety", name]);
         }
         for name in ["println", "print", "format"] {

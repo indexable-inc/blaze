@@ -16,6 +16,8 @@ Design architectures, primitives, protocols, and interfaces for an unconstrained
 
 ## Non-Negotiables
 
+- Keep the Stage-1 crates in `tools/mblaze/tests/stage1_graph.txt` within the C99 `mblaze` subset. `gate stage1_subset` rejects build scripts, build dependencies, proc macros, new Blaze editions and unsupported production syntax.
+- **Types, exhaustiveness, shared cores, and formal OS specs over tests/fuzzing:** Eliminate bug classes by construction first (types, exhaustive enums, shared cores, stronger PL primitives). Even for OS/kernel/storage boundaries (`open`, `fsync`, `rename`, `mmap`, `io_uring`/`kqueue`, `wake_fd`), write a **formal behavioral OS spec** (`requires`/`ensures`/`proof fn` over an abstract kernel/crash model) and **prove** sans-IO runtime/storage code against that spec statically — reserving live runtime tests/DSTs strictly to validate that real host kernels & hardware obey the spec axioms and to measure silicon performance.
 - **Never preserve outdated or panicking public APIs for compatibility.** Across `bstd`, compiler crates, runtime, CLI, and tools, break public signatures freely to adopt containers with zero allocator bytes, return typed `Result`s, and delete legacy wrappers/aliases in one whole-port.
 - **Neon** owns profiling, bottleneck diagnosis, architecture, and planning.
 - **Codex `gpt-6.3-astra` (`medium`)** executes scoped code edits, refactors, and tests.

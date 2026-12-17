@@ -4187,7 +4187,7 @@ fn bind_blaze_prelude<'a>(
         ("cap", "Vec"), ("cap", "String"), ("cap", "Box"), ("cap", "Map"),
         ("cap", "Set"), ("cap", "Soa"), ("cap", "OrderMap"), ("cap", "OrderSet"),
         ("cap", "Alloc"), ("cx", "Cx"), ("fmt", "println"), ("fmt", "print"),
-        ("fmt", "format"), ("safety", "SafeRelPath"), ("safety", "SafeUrl"),
+        ("fmt", "format"), ("safety", "RelPath"), ("safety", "Url"),
     ];
     let alloc = part.decls.1;
     let decls = &mut part.decls.0;
