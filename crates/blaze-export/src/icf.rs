@@ -29,12 +29,12 @@ mod adapter {
 
     impl Source for Inputs<'_, '_> {
         fn members(&self) -> usize { self.members.len() }
-        fn member(&self, index: usize) -> Node<'_> {
-            let member = self.members[index];
-            Node { symbol: member.symbol, record: member.record }
+        fn member(&self, index: usize) -> Option<Node<'_>> {
+            let member = self.members.get(index)?;
+            Some(Node { symbol: member.symbol, record: member.record })
         }
         fn data_len(&self) -> usize { self.data.len() }
-        fn target(&self, index: usize) -> Target { self.data[index].target }
+        fn target(&self, index: usize) -> Option<Target> { self.data.get(index).map(|data| data.target) }
         fn tag(&self, kind: RelocKind) -> u64 { reloc_kind_tag(kind) }
     }
 
@@ -54,18 +54,25 @@ mod adapter {
         type Error = ExportError;
 
         fn hash_positions(
-            &self, entries: &mut [Entry], hash: impl Fn(u32) -> Digest + Sync,
+            &self, entries: &mut [Entry], hash: impl Fn(u32) -> Option<Digest> + Sync,
         ) -> Result<(), ExportError> {
             // Bind positions to their slots before dispatch. No runner-supplied
             // offset can be used to index the input tables.
             for (pos, entry) in entries.iter_mut().enumerate() {
                 entry.pos = index(pos);
+                entry.hashed = false;
             }
             self.0.try_for_each_chunk_mut(entries, 128, |_, chunk| {
                 for entry in chunk {
-                    entry.hash = hash(entry.pos);
+                    if let Some(digest) = hash(entry.pos) {
+                        entry.hash = digest;
+                        entry.hashed = true;
+                    }
                 }
             }).map_err(|error| ExportError::Runner { what: "ICF hashing", error })?;
+            if entries.iter().any(|entry| !entry.hashed) {
+                return Err(ExportError::IncompleteWorker { what: "ICF hash position" });
+            }
             entries.sort_unstable_by_key(|entry| (entry.hash, entry.pos));
             Ok(())
         }
@@ -152,8 +159,8 @@ mod adapter {
             if datum.place == DataPlace::ReadOnly
                 && datum.target.space == Space::Vtable
                 && !datum.bytes.is_empty()
-                && !is_init[idx(i)]
-                && !is_custom[idx(i)]
+                && !*at(is_init, idx(i))?
+                && !*at(is_custom, idx(i))?
                 && pinned_symbols.binary_search(&datum.target.symbol).is_err()
             {
                 entries.try_push((data_hash(datum), rank, i))
@@ -165,12 +172,13 @@ mod adapter {
         let mut deduped_bytes = 0u64;
         for bucket in runs(entries.as_slice(), |a, b| a.0 == b.0) {
             // A digest collision may cost a deduplication, never a quadratic search.
-            let canonical = bucket[0].2;
-            for &(_, _, current) in &bucket[1..] {
-                let datum = &data[idx(current)];
-                if same_data(&data[idx(canonical)], datum) {
-                    rep[idx(current)] = canonical;
-                    let align = &mut effective_align[idx(canonical)];
+            let (&(_, _, canonical), rest) = bucket.split_first().ok_or(FoldError::Incomplete("empty ICF bucket"))?;
+            let representative = at(data, idx(canonical))?;
+            for &(_, _, current) in rest {
+                let datum = at(data, idx(current))?;
+                if same_data(representative, datum) {
+                    *at_mut(rep.as_mut_slice(), idx(current))? = canonical;
+                    let align = at_mut(effective_align.as_mut_slice(), idx(canonical))?;
                     *align = (*align).max(datum.align);
                     deduped_items += 1;
                     deduped_bytes = deduped_bytes.checked_add(usize_to_u64(datum.bytes.len()))
@@ -294,7 +302,9 @@ impl Digest {
         }
         if !rem.is_empty() {
             let mut word = [0; 8];
-            word[..rem.len()].copy_from_slice(rem);
+            for (dst, &byte) in word.iter_mut().zip(rem) {
+                *dst = byte;
+            }
             self.word(u64::from_le_bytes(word));
         }
     }
@@ -420,9 +430,9 @@ struct Node<'r> {
 
 trait Source: Sync {
     fn members(&self) -> usize;
-    fn member(&self, index: usize) -> Node<'_>;
+    fn member(&self, index: usize) -> Option<Node<'_>>;
     fn data_len(&self) -> usize;
-    fn target(&self, index: usize) -> Target;
+    fn target(&self, index: usize) -> Option<Target>;
     fn tag(&self, kind: RelocKind) -> u64;
 }
 
@@ -430,7 +440,7 @@ trait HashJobs {
     type Error: From<FoldError>;
 
     fn hash_positions(
-        &self, entries: &mut [Entry], hash: impl Fn(u32) -> Digest + Sync,
+        &self, entries: &mut [Entry], hash: impl Fn(u32) -> Option<Digest> + Sync,
     ) -> Result<(), Self::Error>;
 }
 
@@ -438,6 +448,14 @@ enum FoldError {
     Allocation(blaze_own::AllocFailure),
     Limit(&'static str, u64),
     Incomplete(&'static str),
+}
+
+fn at<T, I: core::slice::SliceIndex<[T]>>(table: &[T], index: I) -> Result<&I::Output, FoldError> {
+    table.get(index).ok_or(FoldError::Incomplete("ICF table index"))
+}
+
+fn at_mut<T, I: core::slice::SliceIndex<[T]>>(table: &mut [T], index: I) -> Result<&mut I::Output, FoldError> {
+    table.get_mut(index).ok_or(FoldError::Incomplete("ICF table write"))
 }
 
 struct Records<'a, S> {
@@ -449,8 +467,8 @@ struct Records<'a, S> {
 }
 
 impl<S: Source> Records<'_, S> {
-    fn member(&self, pos: u32) -> Node<'_> {
-        self.source.member(idx(self.order[idx(pos)]))
+    fn member(&self, pos: u32) -> Option<Node<'_>> {
+        self.source.member(idx(*self.order.get(idx(pos))?))
     }
 
     fn validate(&self) -> Result<(), FoldError> {
@@ -475,7 +493,7 @@ impl<S: Source> Records<'_, S> {
             if idx(i) >= members {
                 return Err(FoldError::Limit("ICF member index", u64::from(i)));
             }
-            let record = self.source.member(idx(i)).record;
+            let record = self.source.member(idx(i)).ok_or(FoldError::Incomplete("ICF member"))?.record;
             let uses = record.relocs().checked_add(record.words())
                 .ok_or(FoldError::Limit("ICF target uses", u64::MAX))?;
             if u32::try_from(uses).is_err() {
@@ -507,20 +525,22 @@ impl<S: Source> Records<'_, S> {
                 if target.symbol == member.symbol {
                     return TargetNorm::SelfRef;
                 }
-                if let Ok(k) = self.by_symbol.binary_search_by_key(&target.symbol, |&i| {
-                    self.source.member(idx(i)).symbol
+                if let Ok(k) = self.by_symbol.binary_search_by_key(&Some(target.symbol), |&i| {
+                    self.source.member(idx(i)).map(|node| node.symbol)
                 }) {
-                    if let Some(class) = class_of(self.by_symbol[k]) {
+                    if let Some(class) = self.by_symbol.get(k).copied().and_then(class_of) {
                         return TargetNorm::FuncClass(class);
                     }
                 }
             }
             Space::Static | Space::Vtable => {
                 if let Some(plan) = self.data_dedup {
-                    if let Ok(k) = self.by_target.binary_search_by_key(&target, |&i| {
+                    if let Ok(k) = self.by_target.binary_search_by_key(&Some(target), |&i| {
                         self.source.target(idx(i))
                     }) {
-                        return TargetNorm::DataRep(plan.rep[idx(self.by_target[k])]);
+                        if let Some(&rep) = self.by_target.get(k).and_then(|&i| plan.rep.get(idx(i))) {
+                            return TargetNorm::DataRep(rep);
+                        }
                     }
                 }
             }
@@ -557,7 +577,7 @@ impl<S: Source> Records<'_, S> {
                 continue;
             }
             if idx(x) >= a.record.targets() || idx(y) >= b.record.targets()
-                || difference.is_some_and(|pair| pair != (x, y))
+                || matches!(difference, Some(pair) if pair != (x, y))
             {
                 return None;
             }
@@ -577,14 +597,15 @@ fn target_uses(record: RecordView<'_>) -> impl Iterator<Item = u32> {
 }
 
 fn function_class(member_to_pos: &[u32], classes: &[u32], member: u32) -> Option<u32> {
-    let pos = member_to_pos[idx(member)];
-    (pos != u32::MAX).then(|| classes[idx(pos)])
+    let pos = *member_to_pos.get(idx(member))?;
+    classes.get(idx(pos)).copied()
 }
 
 #[derive(Clone, Copy, Default)]
 struct Entry {
     hash: Digest,
     pos: u32,
+    hashed: bool,
 }
 
 fn runs<T>(mut rest: &[T], same: impl Fn(&T, &T) -> bool) -> impl Iterator<Item = &[T]> {
@@ -592,10 +613,10 @@ fn runs<T>(mut rest: &[T], same: impl Fn(&T, &T) -> bool) -> impl Iterator<Item 
         if rest.is_empty() {
             return None;
         }
-        let len = rest.windows(2).position(|pair| !same(&pair[0], &pair[1]))
+        let len = rest.iter().zip(rest.iter().skip(1)).position(|(a, b)| !same(a, b))
             .map_or(rest.len(), |i| i + 1);
-        let (run, tail) = rest.split_at(len);
-        rest = tail;
+        let run = rest.get(..len)?;
+        rest = rest.get(len..)?;
         Some(run)
     })
 }
@@ -603,21 +624,21 @@ fn runs<T>(mut rest: &[T], same: impl Fn(&T, &T) -> bool) -> impl Iterator<Item 
 fn partition(
     entries: &[Entry],
     classes: &mut [u32],
-    same: impl Fn(u32, u32) -> bool,
-) -> usize {
+    same: impl Fn(u32, u32) -> Result<bool, FoldError>,
+) -> Result<usize, FoldError> {
     let mut count = 0;
     for bucket in runs(entries, |a, b| a.hash == b.hash) {
         // Compare only with the lowest position. Nonmatching colliders
         // remain singletons, so even adversarial buckets take one pass.
-        let candidate = bucket[0].pos;
+        let candidate = at(bucket, 0)?.pos;
         for entry in bucket {
             let pos = entry.pos;
-            let rep = if pos != candidate && same(candidate, pos) { candidate } else { pos };
-            classes[idx(pos)] = rep;
+            let rep = if pos != candidate && same(candidate, pos)? { candidate } else { pos };
+            *at_mut(classes, idx(pos))? = rep;
             count += usize::from(rep == pos);
         }
     }
-    count
+    Ok(count)
 }
 
 fn discover_param_groups(
@@ -634,17 +655,17 @@ fn discover_param_groups(
         CapVec::try_from_elem(false, rep.len()).map_err(FoldError::Allocation)?,
         move |v| v.drop_with(alloc),
     );
-    let eligible = |pos| {
-        let member = records.member(pos);
-        rep[idx(pos)] == pos
+    let eligible = |pos| -> Result<bool, FoldError> {
+        let member = records.member(pos).ok_or(FoldError::Incomplete("ICF candidate"))?;
+        Ok(*at(rep, idx(pos))? == pos
             && member.record.code().len() > thunk_bytes
-            && pinned_symbols.binary_search(&member.symbol).is_err()
+            && pinned_symbols.binary_search(&member.symbol).is_err())
     };
     let mut signatures = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     for bucket in runs(structures, |a, b| a.hash == b.hash) {
         let mut add_group = |pos, diff_reloc_idx, member_count: u32| -> Result<(), FoldError> {
             let merged = member_count - 1;
-            let code_len = records.member(pos).record.code().len();
+            let code_len = records.member(pos).ok_or(FoldError::Incomplete("ICF group"))?.record.code().len();
             let saved_bytes = u64::from(merged).checked_mul(usize_to_u64(code_len - thunk_bytes))
                 .ok_or(FoldError::Limit("ICF group bytes", u64::MAX))?;
             groups.try_push(ParamMergeGroup {
@@ -658,9 +679,9 @@ fn discover_param_groups(
         match bucket {
             [] | [_] => continue,
             [a, b] => {
-                if eligible(a.pos) && eligible(b.pos) {
-                    let a_member = records.member(a.pos);
-                    let b_member = records.member(b.pos);
+                if eligible(a.pos)? && eligible(b.pos)? {
+                    let a_member = records.member(a.pos).ok_or(FoldError::Incomplete("ICF candidate"))?;
+                    let b_member = records.member(b.pos).ok_or(FoldError::Incomplete("ICF candidate"))?;
                     if same_structure(&a_member.record, &b_member.record) {
                         if let Some(slot) = records.differing_target(a_member, b_member, class_of) {
                             add_group(a.pos, slot, 2)?;
@@ -673,8 +694,11 @@ fn discover_param_groups(
         }
 
         signatures.clear();
-        for entry in bucket.iter().filter(|entry| eligible(entry.pos)) {
-            let member = records.member(entry.pos);
+        for entry in bucket {
+            if !eligible(entry.pos)? {
+                continue;
+            }
+            let member = records.member(entry.pos).ok_or(FoldError::Incomplete("ICF candidate"))?;
             let targets = member.record.targets();
             if targets > 16 {
                 continue;
@@ -697,15 +721,23 @@ fn discover_param_groups(
         }
         signatures.as_mut_slice().sort_unstable();
         for run in runs(signatures.as_slice(), |a, b| (a.0, a.1) == (b.0, b.1)) {
-            let Some(first) = run.iter().position(|entry| !claimed[idx(entry.2)]) else { continue };
-            let (slot, _, pos) = run[first];
-            let canonical = records.member(pos);
+            let mut candidates = run.iter();
+            let mut first = None;
+            for &(slot, _, pos) in candidates.by_ref() {
+                if !*at(claimed.as_slice(), idx(pos))? {
+                    first = Some((slot, pos));
+                    break;
+                }
+            }
+            let Some((slot, pos)) = first else { continue };
+            let canonical = records.member(pos).ok_or(FoldError::Incomplete("ICF representative"))?;
             let mut member_count = 1;
-            for &(_, _, other_pos) in &run[first + 1..] {
-                if claimed[idx(other_pos)] {
+            for &(_, _, other_pos) in candidates {
+                let taken = at_mut(claimed.as_mut_slice(), idx(other_pos))?;
+                if *taken {
                     continue;
                 }
-                let other = records.member(other_pos);
+                let other = records.member(other_pos).ok_or(FoldError::Incomplete("ICF candidate"))?;
                 if same_structure(&canonical.record, &other.record)
                     && (0..canonical.record.targets()).map(index).all(|target| {
                         target == slot
@@ -714,12 +746,12 @@ fn discover_param_groups(
                     })
                     && records.differing_target(canonical, other, class_of) == Some(slot)
                 {
-                    claimed[idx(other_pos)] = true;
+                    *taken = true;
                     member_count += 1;
                 }
             }
             if member_count > 1 {
-                claimed[idx(pos)] = true;
+                *at_mut(claimed.as_mut_slice(), idx(pos))? = true;
                 add_group(pos, slot, member_count)?;
             }
         }
@@ -762,14 +794,16 @@ struct Signature {
 }
 
 impl Signature {
-    fn sites(self, touches: &[Touch]) -> &[Touch] {
-        &touches[self.start..self.start + self.len]
+    fn sites(self, touches: &[Touch]) -> Option<&[Touch]> {
+        touches.get(self.start..)?.get(..self.len)
     }
 
     fn same(self, other: Self, touches: &[Touch]) -> bool {
-        self.hash == other.hash && self.len == other.len
-            && self.sites(touches).iter().zip(other.sites(touches))
-                .all(|(a, b)| (a.2, a.3) == (b.2, b.3))
+        if self.hash != other.hash || self.len != other.len {
+            return false;
+        }
+        let (Some(left), Some(right)) = (self.sites(touches), other.sites(touches)) else { return false };
+        left.iter().zip(right).all(|(a, b)| (a.2, a.3) == (b.2, b.3))
     }
 }
 
@@ -778,24 +812,33 @@ impl Signature {
 fn sort_words<T: Copy, const N: usize>(
     rows: &mut [T],
     scratch: &mut CapVec<T>,
-    key: impl Fn(T) -> [u32; N],
+    key: impl Fn(T) -> Result<[u32; N], FoldError>,
 ) -> Result<(), FoldError> using alloc: Alloc<'_> {
     if rows.len() <= 32 {
         // Stable insertion keeps the lower-order sites sorted across passes.
         for i in 1..rows.len() {
-            let value = key(rows[i]);
-            let at = rows[..i].partition_point(|&row| key(row) <= value);
-            rows[at..=i].rotate_right(1);
+            let value = key(*at(rows, i)?)?;
+            let mut start = i;
+            for &row in at(rows, ..i)?.iter().rev() {
+                if key(row)? <= value {
+                    break;
+                }
+                start -= 1;
+            }
+            at_mut(rows, start..=i)?.rotate_right(1);
         }
         return Ok(());
     }
-    scratch.try_resize(rows.len(), rows[0]).map_err(FoldError::Allocation)?;
+    scratch.try_resize(rows.len(), *at(rows, 0)?).map_err(FoldError::Allocation)?;
     for word in (0..N).rev() {
-        for byte in 0..4 {
-            let digit = |row| usize::from(key(row)[word].to_le_bytes()[byte]);
+        for byte in 0usize..4 {
+            let digit = |row| -> Result<usize, FoldError> {
+                let bytes = at(&key(row)?, word)?.to_le_bytes();
+                Ok(usize::from(*at(&bytes, byte)?))
+            };
             let mut offsets = [0usize; 256];
             for &row in rows.iter() {
-                offsets[digit(row)] += 1;
+                *at_mut(&mut offsets, digit(row)?)? += 1;
             }
             let mut sum = 0;
             for count in &mut offsets {
@@ -804,9 +847,12 @@ fn sort_words<T: Copy, const N: usize>(
                 sum += len;
             }
             for &row in rows.iter() {
-                let next = &mut offsets[digit(row)];
-                scratch[*next] = row;
+                let next = at_mut(&mut offsets, digit(row)?)?;
+                *at_mut(scratch.as_mut_slice(), *next)? = row;
                 *next += 1;
+            }
+            if scratch.len() != rows.len() {
+                return Err(FoldError::Incomplete("ICF radix scratch length"));
             }
             rows.copy_from_slice(scratch.as_slice());
         }
@@ -830,24 +876,25 @@ fn group_signatures(
         start += sites.len();
     }
     let sigs = signatures.as_mut_slice();
-    sort_words(sigs, scratch, |s| [index(s.len), s.hash])?;
+    sort_words(sigs, scratch, |s| Ok([index(s.len), s.hash]))?;
     let mut run_start = 0;
     while run_start < sigs.len() {
-        let first = sigs[run_start];
+        let first = *at(sigs, run_start)?;
         let mut run_end = run_start + 1;
-        while run_end < sigs.len()
-            && sigs[run_end].hash == first.hash
-            && sigs[run_end].len == first.len
-        {
+        while let Some(next) = sigs.get(run_end) {
+            if next.hash != first.hash || next.len != first.len {
+                break;
+            }
             run_end += 1;
         }
-        let run = &mut sigs[run_start..run_end];
+        let run = at_mut(sigs, run_start..run_end)?;
         if run.iter().any(|s| !first.same(*s, touches)) {
             // Equal lengths bound all passes together by the number of touched edges.
             for i in (0..first.len).rev() {
                 sort_words(run, scratch, |s| {
-                    let site = touches[s.start + i];
-                    [site.2, site.3]
+                    let site = s.sites(touches).and_then(|sites| sites.get(i))
+                        .ok_or(FoldError::Incomplete("ICF signature site"))?;
+                    Ok([site.2, site.3])
                 })?;
             }
         }
@@ -867,11 +914,11 @@ struct Partition<'a> {
 impl Partition<'_> {
     // Each wave drains its queue before splitting each original class at most once.
     // Membership in the largest piece follows from the parent and all its siblings.
-    fn schedule(&mut self, retained: usize, new: usize) using alloc: Alloc<'_> {
+    fn schedule(&mut self, retained: usize, new: usize) -> Result<(), FoldError> using alloc: Alloc<'_> {
         let children = new..self.classes.len();
         let mut omit = retained;
         for cid in children.clone() {
-            if self.classes[cid].len > self.classes[omit].len {
+            if at(self.classes.as_slice(), cid)?.len > at(self.classes.as_slice(), omit)?.len {
                 omit = cid;
             }
         }
@@ -880,64 +927,69 @@ impl Partition<'_> {
                 self.worklist.push(index(cid));
             }
         }
+        Ok(())
     }
 
-    fn split(&mut self, cid: usize, touches: &[Touch], signatures: &[Signature])
+    fn split(&mut self, cid: usize, touches: &[Touch], signatures: &[Signature]) -> Result<(), FoldError>
     using alloc: Alloc<'_> {
         let new = self.classes.len();
         let mut groups = runs(signatures, |a, b| a.same(*b, touches));
         // The empty signature stays put. If everyone was touched, retain the
         // first group instead, so no split ever creates an empty class.
-        if signatures.len() == idx(self.classes[cid].len) {
+        if signatures.len() == idx(at(self.classes.as_slice(), cid)?.len) {
             let _ = groups.next();
         }
         for group in groups {
             let child = index(self.classes.len());
-            let parent = &mut self.classes[cid];
+            let parent = at_mut(self.classes.as_mut_slice(), cid)?;
             let len = index(group.len());
-            parent.len -= len;
+            parent.len = parent.len.checked_sub(len).ok_or(FoldError::Incomplete("ICF split size"))?;
             let start = parent.start + parent.len;
             for (offset, sig) in group.iter().enumerate() {
-                let caller = touches[sig.start].1;
-                let from = idx(self.loc[idx(caller)]);
+                let caller = at(touches, sig.start)?.1;
+                let from = idx(*at(self.loc, idx(caller))?);
                 let to = idx(start) + offset;
-                let displaced = self.elems[to];
-                self.elems.swap(from, to);
-                self.loc[idx(displaced)] = index(from);
-                self.loc[idx(caller)] = index(to);
-                self.class_of[idx(caller)] = child;
+                let displaced = *at(self.elems, to)?;
+                let moved = *at(self.elems, from)?;
+                *at_mut(self.elems, from)? = displaced;
+                *at_mut(self.elems, to)? = moved;
+                *at_mut(self.loc, idx(displaced))? = index(from);
+                *at_mut(self.loc, idx(caller))? = index(to);
+                *at_mut(self.class_of, idx(caller))? = child;
             }
             self.classes.push(ClassSpan { start, len });
         }
         if self.classes.len() != new {
-            self.schedule(cid, new);
+            self.schedule(cid, new)?;
         }
+        Ok(())
     }
 
     fn reverse_edges(
         &self,
         records: &Records<'_, impl Source>,
         member_to_pos: &[u32],
-        mut emit: impl FnMut(usize, RevEdge),
-    ) {
+        mut emit: impl FnMut(usize, RevEdge) -> Result<(), FoldError>,
+    ) -> Result<(), FoldError> {
         // Normalize FuncClass to the actual position here. All other variants
         // (including self references and out-of-order symbols) are static.
         let position = |member| {
-            let pos = member_to_pos[idx(member)];
+            let pos = *member_to_pos.get(idx(member))?;
             (pos != u32::MAX).then_some(pos)
         };
         for (p, &cid) in self.class_of.iter().enumerate() {
-            if self.classes[idx(cid)].len == 1 {
+            if at(self.classes.as_slice(), idx(cid))?.len == 1 {
                 continue;
             }
             let caller = index(p);
-            let member = records.member(caller);
+            let member = records.member(caller).ok_or(FoldError::Incomplete("ICF caller"))?;
             for (i, target) in target_uses(member.record).enumerate() {
                 if let TargetNorm::FuncClass(q) = records.resolve_target_norm(member, target, &position) {
-                    emit(idx(q), RevEdge { caller, use_idx: index(i) });
+                    emit(idx(q), RevEdge { caller, use_idx: index(i) })?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -964,54 +1016,60 @@ fn refine_splits(
 
     // Representatives precede their peers. Use loc to translate them to dense
     // ids, and temporarily store the structural parent in each span's start.
-    for p in 0..n {
-        let canonical = idx(part.class_of[p]);
+    for (p, slot) in part.class_of.iter_mut().enumerate() {
+        let canonical = idx(*slot);
         if canonical == p {
-            part.loc[p] = index(part.classes.len());
-            part.classes.push(ClassSpan { start: rep[p], len: 0 });
+            *at_mut(part.loc, p)? = index(part.classes.len());
+            part.classes.push(ClassSpan { start: *at(rep, p)?, len: 0 });
         }
-        let cid = part.loc[canonical];
-        part.class_of[p] = cid;
-        part.classes[idx(cid)].len += 1;
+        let cid = *at(part.loc, canonical)?;
+        *slot = cid;
+        at_mut(part.classes.as_mut_slice(), idx(cid))?.len += 1;
     }
     // Before scattering, elems[parent] is the largest child. Ascending ids
     // and strict comparison omit exactly one child even for equal sizes.
     for (cid, class) in part.classes.iter().enumerate() {
-        let largest = &mut part.elems[idx(class.start)];
-        if *largest == u32::MAX || class.len > part.classes[idx(*largest)].len {
+        let largest = at_mut(part.elems, idx(class.start))?;
+        if *largest == u32::MAX || class.len > at(part.classes.as_slice(), idx(*largest))?.len {
             *largest = index(cid);
         }
     }
     let mut end = 0;
     for (cid, class) in part.classes.iter_mut().enumerate() {
-        if part.elems[idx(class.start)] != index(cid) {
+        if *at(part.elems, idx(class.start))? != index(cid) {
             part.worklist.push(index(cid));
         }
         end += class.len;
         class.start = end;
     }
-    for p in (0..n).rev() {
-        let class = &mut part.classes[idx(part.class_of[p])];
-        class.start -= 1;
-        part.loc[p] = class.start;
-        part.elems[idx(class.start)] = index(p);
+    for (p, &cid) in part.class_of.iter().enumerate().rev() {
+        let class = at_mut(part.classes.as_mut_slice(), idx(cid))?;
+        class.start = class.start.checked_sub(1).ok_or(FoldError::Incomplete("ICF class offset"))?;
+        *at_mut(part.loc, p)? = class.start;
+        *at_mut(part.elems, idx(class.start))? = index(p);
     }
 
     // Count into end offsets, then fill backwards to leave start offsets.
     let mut rev_off = LinearGuard::new(CapVec::try_from_elem(0usize, n + 1).map_err(FoldError::Allocation)?, move |v| v.drop_with(alloc));
-    part.reverse_edges(records, member_to_pos, |q, _| rev_off[q] += 1);
-    for q in 1..=n {
-        let prev = rev_off[q - 1];
-        rev_off[q] += prev;
+    part.reverse_edges(records, member_to_pos, |q, _| {
+        *at_mut(rev_off.as_mut_slice(), q)? += 1;
+        Ok(())
+    })?;
+    let mut edges = 0;
+    for offset in rev_off.iter_mut() {
+        edges += *offset;
+        *offset = edges;
     }
     let mut rev_edges = LinearGuard::new(
-        CapVec::try_from_elem(RevEdge { caller: 0, use_idx: 0 }, rev_off[n]).map_err(FoldError::Allocation)?,
+        CapVec::try_from_elem(RevEdge { caller: 0, use_idx: 0 }, edges).map_err(FoldError::Allocation)?,
         move |v| v.drop_with(alloc),
     );
     part.reverse_edges(records, member_to_pos, |q, edge| {
-        rev_off[q] -= 1;
-        rev_edges[rev_off[q]] = edge;
-    });
+        let offset = at_mut(rev_off.as_mut_slice(), q)?;
+        *offset = offset.checked_sub(1).ok_or(FoldError::Incomplete("ICF edge offset"))?;
+        *at_mut(rev_edges.as_mut_slice(), *offset)? = edge;
+        Ok(())
+    })?;
 
     let mut touches = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     let mut touch_scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
@@ -1020,38 +1078,41 @@ fn refine_splits(
     let mut wl_head = 0;
     while wl_head < part.worklist.len() {
         let wave_end = part.worklist.len();
-        let wave = &part.worklist.as_slice()[wl_head..wave_end];
+        let wave = at(part.worklist.as_slice(), wl_head..wave_end)?;
         // Freeze the whole wave before splitting any callers. Splitters are
         // disjoint, so each (caller, use index) contributes at most one touch.
         touches.clear();
         for &splitter in wave {
-            for &pos in &part.elems[part.classes[idx(splitter)].positions()] {
+            let span = at(part.classes.as_slice(), idx(splitter))?;
+            for &pos in at(part.elems, span.positions())? {
                 let q = idx(pos);
-                for edge in &rev_edges.as_slice()[rev_off[q]..rev_off[q + 1]] {
+                let start = *at(rev_off.as_slice(), q)?;
+                let end = *at(rev_off.as_slice(), q + 1)?;
+                for edge in at(rev_edges.as_slice(), start..end)? {
                     #[cfg(test)]
                     {
                         _work.touches += 1;
                     }
-                    let cid = part.class_of[idx(edge.caller)];
-                    if part.classes[idx(cid)].len > 1 {
+                    let cid = *at(part.class_of, idx(edge.caller))?;
+                    if at(part.classes.as_slice(), idx(cid))?.len > 1 {
                         touches.try_push((cid, edge.caller, edge.use_idx, splitter)).map_err(|error| FoldError::Allocation(error.why))?;
                     }
                 }
             }
         }
         wl_head = wave_end;
-        sort_words(touches.as_mut_slice(), &mut touch_scratch, |(c, p, i, s)| [c, p, i, s])?;
+        sort_words(touches.as_mut_slice(), &mut touch_scratch, |(c, p, i, s)| Ok([c, p, i, s]))?;
         for class in runs(touches.as_slice(), |a, b| a.0 == b.0) {
             group_signatures(class, &mut signatures, &mut sig_scratch)?;
-            part.split(idx(class[0].0), class, signatures.as_slice());
+            part.split(idx(at(class, 0)?.0), class, signatures.as_slice())?;
         }
         stats.icf_rounds += 1;
     }
     for class in part.classes.iter() {
-        let positions = &part.elems[class.positions()];
+        let positions = at(part.elems, class.positions())?;
         let canonical = *positions.iter().min().ok_or(FoldError::Incomplete("empty ICF class"))?;
         for &p in positions {
-            rep[idx(p)] = canonical;
+            *at_mut(rep, idx(p))? = canonical;
         }
     }
     Ok(())
@@ -1063,7 +1124,7 @@ fn member_positions(records: &Records<'_, impl Source>) -> Result<CapVec<u32>, F
         move |v| v.drop_with(alloc),
     );
     for (pos, &member) in records.order.iter().enumerate() {
-        positions[idx(member)] = index(pos);
+        *at_mut(positions.as_mut_slice(), idx(member))? = index(pos);
     }
     Ok(LinearGuard::dismiss(positions))
 }
@@ -1087,18 +1148,18 @@ fn fold_records<J: HashJobs>(
     let mut rep = LinearGuard::new(CapVec::try_from_elem(0u32, n).map_err(FoldError::Allocation)?, move |v| v.drop_with(alloc));
     let is_pinned = |symbol| pinned_symbols.binary_search(&symbol).is_ok();
     runner.hash_positions(structures.as_mut_slice(), |pos| {
-        let member = records.member(pos);
+        let member = records.member(pos)?;
         let mut hash = structure_hash(&member.record, |kind| records.source.tag(kind));
         if is_pinned(member.symbol) {
             hash.bytes(&member.symbol.0);
         }
-        hash
+        Some(hash)
     })?;
     let class_count = partition(structures.as_slice(), rep.as_mut_slice(), |a, b| {
-        let a = records.member(a);
-        let b = records.member(b);
-        !is_pinned(a.symbol) && !is_pinned(b.symbol) && same_structure(&a.record, &b.record)
-    });
+        let a = records.member(a).ok_or(FoldError::Incomplete("ICF candidate"))?;
+        let b = records.member(b).ok_or(FoldError::Incomplete("ICF candidate"))?;
+        Ok(!is_pinned(a.symbol) && !is_pinned(b.symbol) && same_structure(&a.record, &b.record))
+    })?;
 
     let mut stats = IcfStats::default();
     if let Some(plan) = records.data_dedup {
@@ -1114,20 +1175,22 @@ fn fold_records<J: HashJobs>(
         let classes = rep.as_slice();
         let class_of = |member| function_class(member_to_pos, classes, member);
         runner.hash_positions(entries.as_mut_slice(), |pos| {
-            let member = records.member(pos);
+            let member = records.member(pos)?;
             let mut hash = Digest::new();
-            hash.word(u64::from(classes[idx(pos)]));
+            hash.word(u64::from(*classes.get(idx(pos))?));
             for target in target_uses(member.record) {
                 records.resolve_target_norm(member, target, &class_of).mix(&mut hash);
             }
-            hash
+            Some(hash)
         })?;
         let refined = partition(entries.as_slice(), next.as_mut_slice(), |a, b| {
-            classes[idx(a)] == classes[idx(b)]
+            Ok(at(classes, idx(a))? == at(classes, idx(b))?
                 && records.same_targets_under_classes(
-                    records.member(a), records.member(b), &class_of,
-                )
-        });
+                    records.member(a).ok_or(FoldError::Incomplete("ICF candidate"))?,
+                    records.member(b).ok_or(FoldError::Incomplete("ICF candidate"))?,
+                    &class_of,
+                ))
+        })?;
         drop(entries);
         stats.icf_rounds += 1;
         if refined != class_count {
@@ -1178,8 +1241,8 @@ pub fn verify_icf_soundness(
             return Err((canonical, pos));
         }
         if canonical != pos {
-            let a = records.member(canonical);
-            let b = records.member(pos);
+            let a = records.member(canonical).ok_or((canonical, pos))?;
+            let b = records.member(pos).ok_or((canonical, pos))?;
             if !same_structure(&a.record, &b.record)
                 || !records.same_targets_under_classes(a, b, &class_of)
             {

@@ -16,6 +16,10 @@ pub const BUNDLE_LAUNCHER_MARKER: [u8; 32] = *b"BZBUNDL1-LAUNCHER-CAPABILITY-V03
 pub const BUNDLE_REQUIRED_BYTE: u8 = b'!';
 const SIGNATURE_ID: &str = "blaze-bundle";
 
+fn bundle_size(what: &'static str, size: usize) -> Result<u64, BundleError> {
+    u64::try_from(size).map_err(|cause| BundleError::Integer { what, cause })
+}
+
 fn launcher_marker(launcher: &[u8]) -> Result<usize, BundleError> {
     let mut markers = launcher.windows(BUNDLE_LAUNCHER_MARKER.len())
         .enumerate()
@@ -36,18 +40,21 @@ pub struct Trailer {
 impl Trailer {
     pub fn encode(self) -> [u8; TRAILER_LEN] {
         let mut bytes = [0; TRAILER_LEN];
-        bytes[..8].copy_from_slice(&MAGIC);
-        bytes[8..16].copy_from_slice(&self.payload_offset.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.payload_len.to_le_bytes());
-        bytes[24..32].copy_from_slice(&self.digest_prefix);
+        let words = [MAGIC, self.payload_offset.to_le_bytes(), self.payload_len.to_le_bytes(), self.digest_prefix];
+        for (byte, value) in bytes.iter_mut().zip(words.iter().flatten()) {
+            *byte = *value;
+        }
         bytes
     }
 
     pub fn decode(bytes: &[u8; TRAILER_LEN]) -> Option<Self> {
-        bytes.starts_with(&MAGIC).then(|| Self {
-            payload_offset: bytes::get64(bytes, 8),
-            payload_len: bytes::get64(bytes, 16),
-            digest_prefix: bytes::get64(bytes, 24).to_le_bytes(),
+        if !bytes.starts_with(&MAGIC) {
+            return None;
+        }
+        Some(Self {
+            payload_offset: bytes::rd_u64(bytes, 8)?,
+            payload_len: bytes::rd_u64(bytes, 16)?,
+            digest_prefix: bytes::rd_u64(bytes, 24)?.to_le_bytes(),
         })
     }
 
@@ -62,8 +69,7 @@ impl Trailer {
 
     /// Match the BLAKE3 prefix in one pass over the payload.
     pub fn verify(&self, payload: &[u8]) -> Result<(), BundleError> {
-        let len = u64::try_from(payload.len())
-            .map_err(|cause| BundleError::Integer { what: "payload length", cause })?;
+        let len = bundle_size("payload length", payload.len())?;
         if len != self.payload_len {
             return Err(BundleError::Bounds);
         }
@@ -75,7 +81,8 @@ impl Trailer {
 }
 
 fn digest_prefix(payload: &[u8]) -> [u8; 8] {
-    bytes::get64(&blaze_ids::b3::hash(payload), 0).to_le_bytes()
+    let [a, b, c, d, e, f, g, h, ..] = blaze_ids::b3::hash(payload);
+    [a, b, c, d, e, f, g, h]
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,7 +166,8 @@ impl MachoLayout {
         let text = self.text.ok_or(BundleError::MachoSignature)?;
         let linkedit = self.linkedit.ok_or(BundleError::MachoSignature)?;
         if text.offset != 0 || text.size < self.commands_end || text.size > linkedit.offset
-            || signature.offset < linkedit.offset.max(self.tables_end) || signature.offset % sign::ALIGNMENT as u64 != 0
+            || signature.offset < linkedit.offset.max(self.tables_end)
+            || signature.offset % bundle_size("signature alignment", sign::ALIGNMENT)? != 0
             || signature.size == 0 || signature.offset.checked_add(signature.size) != Some(file_len)
             || linkedit.offset.checked_add(linkedit.size) != Some(file_len)
         {
@@ -180,20 +188,20 @@ fn macho_layout<E>(
     if file_len < commands::HEADER {
         return Ok(layout);
     }
+    let bad_commands = || LocateError::<E>::Format(BundleError::MachoCommands);
     read_at(0, &mut header).map_err(LocateError::Read)?;
-    if bytes::get32(&header, 0) != macho::MH_MAGIC_64 {
+    if bytes::rd_u32(&header, 0).ok_or_else(bad_commands)? != macho::MH_MAGIC_64 {
         return Ok(layout);
     }
 
-    let bad_commands = LocateError::Format(BundleError::MachoCommands);
     let mut command_offset = commands::HEADER;
-    let count = u64::from(bytes::get32(&header, 16));
-    let commands_size = u64::from(bytes::get32(&header, 20));
+    let count = u64::from(bytes::rd_u32(&header, 16).ok_or_else(bad_commands)?);
+    let commands_size = u64::from(bytes::rd_u32(&header, 20).ok_or_else(bad_commands)?);
     let commands_end = command_offset + commands_size;
     if commands_end > file_len || count * 8 > commands_size {
-        return Err(bad_commands);
+        return Err(bad_commands());
     }
-    layout.arm64 = bytes::get32(&header, 4) == macho::CPU_TYPE_ARM64;
+    layout.arm64 = bytes::rd_u32(&header, 4).ok_or_else(bad_commands)? == macho::CPU_TYPE_ARM64;
     layout.commands_end = commands_end;
 
     let mut buffer = [0; 4096];
@@ -204,51 +212,52 @@ fn macho_layout<E>(
     for _ in 0..count {
         let peek_len = (commands_end - command_offset).min(commands::TABLE_PREFIX);
         if peek_len < 8 {
-            return Err(bad_commands);
+            return Err(bad_commands());
         }
         if command_offset + peek_len > buffer_at + buffer_len {
             buffer_at = command_offset;
             buffer_len = (commands_end - buffer_at).min(4096);
             let len = usize::try_from(buffer_len)
                 .map_err(|cause| LocateError::Format(BundleError::Integer { what: "load command buffer length", cause }))?;
-            let window = buffer.get_mut(..len).ok_or(LocateError::Format(BundleError::MachoCommands))?;
+            let window = buffer.get_mut(..len).ok_or_else(bad_commands)?;
             read_at(buffer_at, window).map_err(LocateError::Read)?;
         }
         let start = usize::try_from(command_offset - buffer_at)
             .map_err(|cause| LocateError::Format(BundleError::Integer { what: "load command offset", cause }))?;
         let len = usize::try_from(peek_len)
             .map_err(|cause| LocateError::Format(BundleError::Integer { what: "load command length", cause }))?;
-        let command = buffer.get(start..start + len).ok_or(LocateError::Format(BundleError::MachoCommands))?;
-        let size = u64::from(bytes::get32(command, 4));
+        let command = buffer.get(start..start + len).ok_or_else(bad_commands)?;
+        let size = u64::from(bytes::rd_u32(command, 4).ok_or_else(bad_commands)?);
         let next = command_offset + size;
         if size < 8 || size % 8 != 0 || next > commands_end {
-            return Err(bad_commands);
+            return Err(bad_commands());
         }
-        let span = commands::table_span(command).ok_or(LocateError::Format(BundleError::MachoCommands))?;
+        let span = commands::table_span(command).ok_or_else(bad_commands)?;
         layout.tables_end = layout.tables_end.max(span.end);
-        match bytes::get32(command, 0) {
+        match bytes::rd_u32(command, 0).ok_or_else(bad_commands)? {
             macho::LC_SEGMENT_64 => {
-                if size < commands::SEGMENT || size != commands::segment_size(u64::from(bytes::get32(command, 64))) {
-                    return Err(bad_commands);
+                let sections = bytes::rd_u32(command, 64).ok_or_else(bad_commands)?;
+                if size < commands::SEGMENT || size != commands::segment_size(u64::from(sections)) {
+                    return Err(bad_commands());
                 }
                 let segment = Segment {
                     command: command_offset,
-                    vmaddr: bytes::get64(command, 24),
-                    offset: bytes::get64(command, 40),
-                    size: bytes::get64(command, 48),
+                    vmaddr: bytes::rd_u64(command, 24).ok_or_else(bad_commands)?,
+                    offset: bytes::rd_u64(command, 40).ok_or_else(bad_commands)?,
+                    size: bytes::rd_u64(command, 48).ok_or_else(bad_commands)?,
                 };
-                let vm_size = bytes::get64(command, 32);
+                let vm_size = bytes::rd_u64(command, 32).ok_or_else(bad_commands)?;
                 if layout.linkedit.is_some() || segment.vmaddr < vm_end || (segment.size != 0 && segment.offset < file_end)
                     || segment.size > vm_size || segment.vmaddr.checked_add(vm_size).is_none()
                     || segment.offset.checked_add(segment.size).map_or(true, |end| end > file_len)
                 {
-                    return Err(bad_commands);
+                    return Err(bad_commands());
                 }
                 vm_end = segment.vmaddr + vm_size;
                 if segment.size != 0 {
                     file_end = segment.offset + segment.size;
                 }
-                let name = command.get(8..24).ok_or(LocateError::Format(BundleError::MachoCommands))?;
+                let name = command.get(8..24).ok_or_else(bad_commands)?;
                 let field = match name {
                     b"__TEXT\0\0\0\0\0\0\0\0\0\0" => Some(&mut layout.text),
                     b"__LINKEDIT\0\0\0\0\0\0" => Some(&mut layout.linkedit),
@@ -256,18 +265,18 @@ fn macho_layout<E>(
                 };
                 if let Some(field) = field {
                     if field.replace(segment).is_some() {
-                        return Err(bad_commands);
+                        return Err(bad_commands());
                     }
                 }
             }
             macho::LC_CODE_SIGNATURE => {
                 if size != 16 || layout.signature.is_some() {
-                    return Err(bad_commands);
+                    return Err(bad_commands());
                 }
                 layout.signature = Some(Signature {
                     command: command_offset,
-                    offset: u64::from(bytes::get32(command, 8)),
-                    size: u64::from(bytes::get32(command, 12)),
+                    offset: u64::from(bytes::rd_u32(command, 8).ok_or_else(bad_commands)?),
+                    size: u64::from(bytes::rd_u32(command, 12).ok_or_else(bad_commands)?),
                 });
             }
             _ => {}
@@ -275,7 +284,7 @@ fn macho_layout<E>(
         command_offset = next;
     }
     if command_offset != commands_end {
-        return Err(bad_commands);
+        return Err(bad_commands());
     }
     Ok(layout)
 }
@@ -291,8 +300,9 @@ pub fn locate<E>(
         return Ok(None);
     }
     let layout = macho_layout(file_len, &mut read_at)?;
+    let trailer_len = bundle_size("trailer length", TRAILER_LEN).map_err(LocateError::Format)?;
     let mut trailer_at = |end: u64| {
-        let Some(offset) = end.checked_sub(TRAILER_LEN as u64) else {
+        let Some(offset) = end.checked_sub(trailer_len) else {
             return Ok(None);
         };
         let mut bytes = [0; TRAILER_LEN];
@@ -323,13 +333,15 @@ pub fn assemble(
     launcher: &[u8],
     payload: &[u8],
 ) -> Result<Vec<u8>, BundleError> using alloc: Alloc<'_> {
-    let file_len = u64::try_from(launcher.len())
-        .map_err(|cause| BundleError::Integer { what: "launcher length", cause })?;
+    let file_len = bundle_size("launcher length", launcher.len())?;
     let layout = macho_layout(file_len, |offset, bytes| {
         let offset = usize::try_from(offset)
             .map_err(|cause| BundleError::Integer { what: "launcher offset", cause })?;
         let end = offset.checked_add(bytes.len()).ok_or(BundleError::Bounds)?;
-        bytes.copy_from_slice(launcher.get(offset..end).ok_or(BundleError::Bounds)?);
+        let source = launcher.get(offset..end).ok_or(BundleError::Bounds)?;
+        for (dst, src) in bytes.iter_mut().zip(source) {
+            *dst = *src;
+        }
         Ok::<(), BundleError>(())
     }).map_err(|error| match error {
         LocateError::Format(error) | LocateError::Read(error) => error,
@@ -337,17 +349,16 @@ pub fn assemble(
     let payload_offset = layout.signature.map_or(file_len, |signature| signature.offset);
     let trailer = Trailer {
         payload_offset,
-        payload_len: u64::try_from(payload.len())
-            .map_err(|cause| BundleError::Integer { what: "payload length", cause })?,
+        payload_len: bundle_size("payload length", payload.len())?,
         digest_prefix: digest_prefix(payload),
     };
     let payload_end = payload_offset.checked_add(trailer.payload_len).ok_or(BundleError::TooLarge)?;
     trailer.payload_range(payload_end)?;
-    let mut code_limit = payload_end.checked_add(TRAILER_LEN as u64).ok_or(BundleError::TooLarge)?;
+    let mut code_limit = payload_end.checked_add(bundle_size("trailer length", TRAILER_LEN)?).ok_or(BundleError::TooLarge)?;
 
     let signature = if let Some(signature) = layout.signature {
         let (text, linkedit) = layout.signed_segments(signature, file_len)?;
-        code_limit = crate::error::up(code_limit, sign::ALIGNMENT as u64).map_err(|_| BundleError::TooLarge)?;
+        code_limit = crate::error::up(code_limit, bundle_size("signature alignment", sign::ALIGNMENT)?).map_err(|_| BundleError::TooLarge)?;
         let dataoff = u32::try_from(code_limit)
             .map_err(|cause| BundleError::Integer { what: "signature offset", cause })?;
         let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit))
@@ -388,12 +399,12 @@ pub fn assemble(
             .map_err(|cause| BundleError::Integer { what: "signature command offset", cause })?;
         let segment = out.as_mut_slice().get_mut(linkedit_command..).and_then(|tail| tail.get_mut(..56))
             .ok_or(BundleError::MachoCommands)?;
-        bytes::set64(segment, 32, vmsize);
-        bytes::set64(segment, 48, filesize);
+        bytes::put64(segment, 32, vmsize).ok_or(BundleError::MachoCommands)?;
+        bytes::put64(segment, 48, filesize).ok_or(BundleError::MachoCommands)?;
         let signature = out.as_mut_slice().get_mut(signature_command..).and_then(|tail| tail.get_mut(..16))
             .ok_or(BundleError::MachoCommands)?;
-        bytes::set32(signature, 8, dataoff);
-        bytes::set32(signature, 12, datasize);
+        bytes::put32(signature, 8, dataoff).ok_or(BundleError::MachoCommands)?;
+        bytes::put32(signature, 12, datasize).ok_or(BundleError::MachoCommands)?;
         if !sign::sign(&mut out, SIGNATURE_ID, text.size, true) {
             return Err(BundleError::TooLarge);
         }

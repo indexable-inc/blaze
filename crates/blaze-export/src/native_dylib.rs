@@ -67,6 +67,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::bytes;
+use crate::par::usize_to_u64;
 use crate::commands::{Command, Commands, CommandsError, Header, Section, Segment};
 use crate::macho::{self, Chain, ChainImport, ChainSeg, ImportRows, PAGE};
 use crate::sign;
@@ -186,7 +187,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
 
     // The segments' bounds (image.rs: the writable segment starts on a new page).
     let page_end = |at: u64| crate::error::aligned(at, PAGE).ok_or(shape("page rounding overflows", at));
-    let init_end = image.file_start.checked_add(image.bytes.len() as u64).ok_or(shape("file bytes overflow", image.file_start))?;
+    let init_end = image.file_start.checked_add(usize_to_u64(image.bytes.len())).ok_or(shape("file bytes overflow", image.file_start))?;
     let text_size = page_end(unwind.at.checked_add(unwind.len).ok_or(shape("UnwindInfo end overflows", unwind.at))?)?;
     if got.at != text_size {
         return Err(shape("the Got does not start the page after UnwindInfo", got.at));
@@ -232,7 +233,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     add(&mut sects, "__bss", "__DATA", region(Region::Zero)?, macho::S_ZEROFILL, false);
     segs.push(Seg { name: "__DATA", vm: data_at, vm_size: data_vm, file: data_at, file_size: data_file, prot: rw, flags: 0, first, end: sects.len(), fixups: true });
     for seg in segs.iter() {
-        for s in &sects[seg.first..seg.end] {
+        for s in sects.get(seg.first..seg.end).ok_or(shape("segment section range", seg.vm))? {
             let end = s.at.checked_add(s.len).ok_or(shape("section end overflows", s.at))?;
             let (start, limit) = if s.zero { (init_end, image.end) } else { (image.file_start, init_end) };
             if s.at < seg.vm.max(start) || end > limit || end - seg.vm > seg.vm_size {
@@ -246,7 +247,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let mut extra = LinearGuard::new(Vec::<(u32, i64)>::new(), move |v| v.drop_with(alloc));
     let mut last: Option<u64> = None;
     for f in image.fixups.iter() {
-        if last.is_some_and(|l| f.at <= l) {
+        if last.map_or(false, |l| f.at <= l) {
             return Err(shape("fixups not sorted by address, or two at one address", f.at));
         }
         last = Some(f.at);
@@ -294,7 +295,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
                 Ok(k) => {
                     let row = n_imports.checked_add(k).ok_or(shape("import row overflows", f.at))?;
                     let import = u32::try_from(row).map_err(|cause| DylibError::Integer {
-                        what: "a chained import index", len: row as u64, at: Some(f.at), cause,
+                        what: "a chained import index", len: usize_to_u64(row), at: Some(f.at), cause,
                     })?;
                     Chain::Bind { import }
                 }
@@ -306,12 +307,12 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         chains.push((f.at, to));
     }
     let chain_count = segs.len().checked_add(1).ok_or(shape("chain segment count overflows", vm_end))?;
-    let mut chain_segs = LinearGuard::new(Vec::<ChainSeg>::with_capacity(chain_count), move |v| v.drop_with(alloc));
+    let mut chain_segs = LinearGuard::new(Vec::<ChainSeg>::try_with_capacity(chain_count).map_err(DylibError::Alloc)?, move |v| v.drop_with(alloc));
     for s in segs.iter() {
         chain_segs.push(ChainSeg { vm: s.vm, vm_size: s.vm_size, fixups: s.fixups });
     }
     chain_segs.push(ChainSeg { vm: vm_end, vm_size: 0, fixups: false }); // __LINKEDIT
-    let import_count = n_imports.checked_add(extra.len()).ok_or(DylibError::TooLarge { what: "chained import count", len: n_imports as u64 })?;
+    let import_count = n_imports.checked_add(extra.len()).ok_or(DylibError::TooLarge { what: "chained import count", len: usize_to_u64(n_imports) })?;
     let mut all_imports = LinearGuard::new(Vec::<ChainImport<'a>>::try_with_capacity(import_count).map_err(DylibError::Alloc)?, move |v| v.drop_with(alloc));
     for row in image.imports.iter() {
         all_imports.push(ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend: 0 });
@@ -338,11 +339,11 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let trie = LinearGuard::new(export_trie(image, thread_vars)?, move |v| v.drop_with(alloc));
     let mut nsect = LinearGuard::new(Vec::<u8>::try_with_capacity(image.exports.len()).map_err(DylibError::Alloc)?, move |v| v.drop_with(alloc));
     for &(_, at) in image.exports.iter() {
-        let inside = sects.iter().position(|s| at.checked_sub(s.at).is_some_and(|off| off < s.len));
+        let inside = sects.iter().position(|s| at.checked_sub(s.at).map_or(false, |off| off < s.len));
         let k = inside.or_else(|| sects.iter().position(|s| at.checked_sub(s.at) == Some(s.len))).ok_or(shape("an export outside every section", at))?;
         let ordinal = k.checked_add(1).ok_or(shape("section ordinal overflows", at))?;
         nsect.push(u8::try_from(ordinal).map_err(|cause| DylibError::Integer {
-            what: "an export in a section past n_sect's 255", len: ordinal as u64, at: Some(at), cause,
+            what: "an export in a section past n_sect's 255", len: usize_to_u64(ordinal), at: Some(at), cause,
         })?);
     }
 
@@ -361,7 +362,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
 
     // Record absolute file offsets as each __LINKEDIT table starts.
     let mut link = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
-    let link_at = |len: usize| file_end.checked_add(len as u64).ok_or(shape("__LINKEDIT file offset overflows", file_end));
+    let link_at = |len: usize| file_end.checked_add(usize_to_u64(len)).ok_or(shape("__LINKEDIT file offset overflows", file_end));
     link.try_extend_from_slice(&blob).map_err(DylibError::Alloc)?;
     bytes::pad(&mut link, 8).ok_or(shape("cannot pad __LINKEDIT", file_end))?;
     let trie_at = link_at(link.len())?;
@@ -386,7 +387,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         bytes::u8(&mut link, section);
         bytes::u16(&mut link, 0);
         bytes::u64(&mut link, at);
-        strx = strx.checked_add(name.len() as u64).and_then(|end| end.checked_add(1))
+        strx = strx.checked_add(usize_to_u64(name.len())).and_then(|end| end.checked_add(1))
             .ok_or(shape("export string offset overflows", at))?;
     }
     let strtab_at = link_at(link.len())?;
@@ -423,10 +424,10 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let file_index = |len: u64| usize::try_from(len).map_err(|cause| DylibError::Integer {
         what: "native file offset", len, at: None, cause,
     });
-    let mut cmds = Commands::new();
+    let mut cmds = LinearGuard::new(Commands::new(), |cmds| cmds.free());
     for seg in segs.iter() {
         let segment = Segment { name: seg.name, vmaddr: seg.vm, vm_size: seg.vm_size, file: seg.file, file_size: seg.file_size, prot: seg.prot, flags: seg.flags };
-        let sections = sects[seg.first..seg.end].iter().map(|s| Section {
+        let sections = sects.get(seg.first..seg.end).ok_or(shape("segment section range", seg.vm))?.iter().map(|s| Section {
             name: s.name,
             seg: s.seg,
             addr: s.at,
@@ -443,9 +444,9 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         let (current, compat) = if k == 0 { (macho::LIB_SYSTEM_CURRENT, macho::LIB_SYSTEM_COMPAT) } else { (DYLIB_VERSION, DYLIB_VERSION) };
         cmds.push(Command::Dylib { cmd: macho::LC_LOAD_DYLIB, name: path, timestamp: 2, current, compat });
     }
-    cmds.push(Command::LinkeditData { cmd: macho::LC_DYLD_CHAINED_FIXUPS, off: file_end, size: blob.len() as u64 });
-    cmds.push(Command::LinkeditData { cmd: LC_DYLD_EXPORTS_TRIE, off: trie_at, size: trie.len() as u64 });
-    let n = image.exports.len() as u64;
+    cmds.push(Command::LinkeditData { cmd: macho::LC_DYLD_CHAINED_FIXUPS, off: file_end, size: usize_to_u64(blob.len()) });
+    cmds.push(Command::LinkeditData { cmd: LC_DYLD_EXPORTS_TRIE, off: trie_at, size: usize_to_u64(trie.len()) });
+    let n = usize_to_u64(image.exports.len());
     cmds.push(Command::Symtab { symoff: symtab_at, nsyms: n, stroff: strtab_at, strsize: strtab_len });
     // Every symbol an external definition, sorted by name: iextdefsym 0, nextdefsym n.
     cmds.push(Command::Dysymtab { fields: [0, 0, 0, n, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] });
@@ -459,7 +460,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     }
     let mut header = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let written = cmds.write(&mut header, Header { filetype: MH_DYLIB, flags }, image.file_start);
-    cmds.free();
+    LinearGuard::dismiss(cmds).free();
     let uuid_at = written.map_err(commands_error)?.uuid_at;
     out.clear();
     out.try_reserve(file_index(file_size)?).map_err(DylibError::Alloc)?;
@@ -478,10 +479,10 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
 
     // The identity of the content, then the signature over every byte before it.
     let mut hasher = Hasher::new(UUID_DOMAIN);
-    hasher.update(&out[..]);
+    hasher.update(out.as_slice());
     let digest = hasher.finish().0;
-    let uuid = out.get_mut(uuid_at..).and_then(|tail| tail.get_mut(..16)).ok_or(shape("UUID outside file", uuid_at as u64))?;
-    uuid.copy_from_slice(&digest[..16]);
+    let uuid = out.get_mut(uuid_at..).and_then(|tail| tail.get_mut(..16)).ok_or(shape("UUID outside file", usize_to_u64(uuid_at)))?;
+    uuid.copy_from_slice(digest.get(..16).ok_or(shape("short UUID digest", usize_to_u64(uuid_at)))?);
     if !sign::sign(out, identifier, text_size, false) {
         return Err(shape("unrepresentable code signature", code_limit));
     }

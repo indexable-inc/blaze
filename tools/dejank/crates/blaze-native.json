@@ -159,6 +159,24 @@
         "crates/blaze-native/src/resolve.rs",
         "tools/dejank/crates/blaze-native.json"
       ]
+    },
+    {
+      "lane": "H324",
+      "severity": "P1",
+      "summary": "Remove unchecked production indexing and integer casts, and replace ten Stage-0-incompatible Option calls.",
+      "mechanism": "Use checked ranges and typed errors for archive members, object tables, COMDAT runs and image layout. Encode and decode fixed-width fields with arrays. Preserve sorted symbol output, the BNL2 wire format and the H294 reader boundaries.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/image.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
     }
   ],
   "open": [],
@@ -182,6 +200,7 @@
     "H208 verified forbid(unsafe_code), no unsafe code in src and no listed Stage-0 constructs. Reviewed all source files and allocation sites. Added descriptor, relocation and excessive alignment regressions. Static verification only. COFF is re-exported from blaze-coff outside this lane.",
     "H233 reviewed sorted resolver output, relocation checks and zero-filled padding. Static signature review and Stage-0 scans found no additional issues. No build, test or stage comparison ran.",
     "H250 added inline regressions for resolver precedence, ELF TLS flags and symbol bounds, and incomplete or misaligned TLV descriptors. Static review only. No builds or tests ran.",
-    "H294 reviewed all 12 source files against origin/main. No API mismatch found for blaze-own, blaze-hash, blaze-code, blaze-coff, blaze-tbd or blaze-unwind. The archive reader has no local dependencies. ELF and Mach-O use the object model without root re-exports. No unsafe code found in src. Static review only, without compilation or tests."
+    "H294 reviewed all 12 source files against origin/main. No API mismatch found for blaze-own, blaze-hash, blaze-code, blaze-coff, blaze-tbd or blaze-unwind. The archive reader has no local dependencies. ELF and Mach-O use the object model without root re-exports. No unsafe code found in src. Static review only, without compilation or tests.",
+    "H324 audited production code in all 12 source files and included inline tests in the Stage-0 scan. Allocation sizes are bounded by validated tables, input lengths or the initialized-image budget. Map iteration does not determine symbol indices. Remaining wildcard arms handle numeric fields or byte strings. Static review only, without compilation or tests."
   ]
 }

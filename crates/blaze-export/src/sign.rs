@@ -100,7 +100,7 @@ fn hash_page_with_overlay(
 }
 
 fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bool) -> Option<[u8; BLOB_HEADER + DIRECTORY_HEADER]> {
-    if text_len > limit as u64 {
+    if text_len > u64::try_from(limit).ok()? {
         return None;
     }
     let pages = page_count(limit);
@@ -112,28 +112,28 @@ fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bo
         u32::try_from(BLOB_HEADER.checked_add(directory_len)?).ok()?,
         1, // super blob's count
         0, // CSSLOT_CODEDIRECTORY
-        BLOB_HEADER as u32,
+        u32::try_from(BLOB_HEADER).ok()?,
         CODE_DIRECTORY,
         u32::try_from(directory_len).ok()?,
         VERSION,
         ADHOC | LINKER_SIGNED,
         u32::try_from(hashes_at).ok()?,
-        DIRECTORY_HEADER as u32,
+        u32::try_from(DIRECTORY_HEADER).ok()?,
         0, // nSpecialSlots
         u32::try_from(pages).ok()?,
         u32::try_from(limit).ok()?,
-        u32::from_be_bytes([HASH as u8, HASH_SHA256, 0, PAGE_SHIFT]),
+        u32::from_be_bytes([u8::try_from(HASH).ok()?, HASH_SHA256, 0, PAGE_SHIFT]),
         0, // spare2
         0, // scatterOffset
         0, // teamOffset
         0, // spare3
     ];
-    let (short_fields, long_fields) = header.split_at_mut(fields.len() * 4);
-    for (dst, field) in short_fields.chunks_exact_mut(4).zip(fields) {
+    let short_len = fields.len() * 4;
+    for (dst, field) in header.get_mut(..short_len)?.chunks_exact_mut(4).zip(fields) {
         dst.copy_from_slice(&field.to_be_bytes());
     }
     let fields = [0, 0, text_len, if main { EXECSEG_MAIN_BINARY } else { 0 }];
-    for (dst, field) in long_fields.chunks_exact_mut(8).zip(fields) {
+    for (dst, field) in header.get_mut(short_len..)?.chunks_exact_mut(8).zip(fields) {
         dst.copy_from_slice(&field.to_be_bytes());
     }
     Some(header)
@@ -247,9 +247,11 @@ mod adapter {
         writer.write_slice_at(usize_to_u64(id), identifier.as_bytes()).map_err(EmitError::Storage)?;
         let stripe_bytes = PAGES_PER_JOB * PAGE;
         for_each_job(runner, limit / stripe_bytes + usize::from(limit % stripe_bytes != 0), |job| {
-            let start = job * stripe_bytes;
+            let invalid = || signature_error(limit);
+            let start = job.checked_mul(stripe_bytes).ok_or_else(invalid)?;
+            let remaining = limit.checked_sub(start).ok_or_else(invalid)?;
             let mut scratch = [0; PAGES_PER_JOB * PAGE];
-            let payload = &mut scratch[..stripe_bytes.min(limit - start)];
+            let payload = scratch.get_mut(..stripe_bytes.min(remaining)).ok_or_else(invalid)?;
             writer.read_slice_at(usize_to_u64(start), payload).map_err(EmitError::Storage)?;
             let mut hashes = [0; PAGES_PER_JOB * HASH];
             for (page, slot) in payload.chunks(PAGE).zip(hashes.chunks_exact_mut(HASH)) {
@@ -257,8 +259,8 @@ mod adapter {
             }
             let count = payload.chunks(PAGE).len();
             writer.write_slice_at(
-                usize_to_u64(hash_table + job * PAGES_PER_JOB * HASH),
-                &hashes[..count * HASH],
+                usize_to_u64(hash_table + (start / PAGE) * HASH),
+                hashes.get(..count * HASH).ok_or_else(invalid)?,
             ).map_err(EmitError::Storage)
         })
     }
@@ -274,31 +276,23 @@ mod adapter {
             return Err(invalid());
         }
         // The exact padded size above includes both headers, the NUL, and every slot.
-        let (payload, signature) = file.split_at_mut(limit);
-        let (header, tail) = signature.split_at_mut(fields.len());
-        let (id, rest) = tail.split_at_mut(identifier.len());
-        let (nul, slots) = rest.split_first_mut().ok_or_else(invalid)?;
+        let (payload, signature) = super::super::bytes::split_mut(file, limit).ok_or_else(invalid)?;
+        let id_end = fields.len().checked_add(identifier.len()).ok_or_else(invalid)?;
         let hash_bytes = page_count(limit).checked_mul(HASH).ok_or_else(invalid)?;
-        let (hashes, padding) = slots.split_at_mut(hash_bytes);
-        padding.fill(0);
-        header.copy_from_slice(&fields);
-        id.copy_from_slice(identifier.as_bytes());
+        signature.get_mut(..fields.len()).ok_or_else(invalid)?.copy_from_slice(&fields);
+        signature.get_mut(fields.len()..id_end).ok_or_else(invalid)?.copy_from_slice(identifier.as_bytes());
+        let (nul, slots) = signature.get_mut(id_end..).and_then(|rest| rest.split_first_mut()).ok_or_else(invalid)?;
         *nul = 0;
+        slots.get_mut(hash_bytes..).ok_or_else(invalid)?.fill(0);
+        let hashes = slots.get_mut(..hash_bytes).ok_or_else(invalid)?;
         if hashes.is_empty() {
             return Ok(());
         }
-        runner.try_for_each_chunk_mut(hashes, 32 * HASH, |start, mut chunk| {
+        runner.try_for_each_chunk_mut(hashes, 32 * HASH, |start, chunk| {
             // A runner may split a digest between two disjoint byte ranges.
-            let mut skip = start % HASH;
-            for page in payload.chunks(PAGE).skip(start / HASH) {
-                let count = chunk.len().min(HASH - skip);
-                let (part, rest) = chunk.split_at_mut(count);
-                part.copy_from_slice(&page_digest(page)[skip..skip + count]);
-                if rest.is_empty() {
-                    break;
-                }
-                chunk = rest;
-                skip = 0;
+            let bytes = payload.chunks(PAGE).skip(start / HASH).flat_map(page_digest).skip(start % HASH);
+            for (dst, byte) in chunk.iter_mut().zip(bytes) {
+                *dst = byte;
             }
         }).map_err(|error| ExportError::Runner { what: "sign Mach-O code pages", error })
     }

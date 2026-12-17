@@ -8,7 +8,7 @@
 //! memory, relocates the replacement code (synthesizing 16-byte 64-bit veneers for any
 //! out-of-range calls into the baseline binary), and atomically swaps the 8-byte GOT slots.
 //!
-//! Pure `#![no_std]` sans-IO core with zero `unsafe` (Rule 14).
+//! Pure `#![no_std]` sans-IO core (Rule 14).
 
 use core::fmt;
 
@@ -162,16 +162,12 @@ impl fmt::Display for OverlayApplyError {
             OverlayApplyError::AbiHashMismatch { symbol, expected, actual } => {
                 let mut exp_hex = [0u8; 16];
                 let mut act_hex = [0u8; 16];
-                let exp_short = [
-                    expected[0], expected[1], expected[2], expected[3],
-                    expected[4], expected[5], expected[6], expected[7],
-                ];
-                let act_short = [
-                    actual[0], actual[1], actual[2], actual[3],
-                    actual[4], actual[5], actual[6], actual[7],
-                ];
-                let exp_s = blaze_hex::encode_array_str::<8, 16>(&exp_short, &mut exp_hex);
-                let act_s = blaze_hex::encode_array_str::<8, 16>(&act_short, &mut act_hex);
+                let exp_short = <&[u8; 8]>::try_from(expected.get(..8).ok_or(fmt::Error)?)
+                    .map_err(|_| fmt::Error)?;
+                let act_short = <&[u8; 8]>::try_from(actual.get(..8).ok_or(fmt::Error)?)
+                    .map_err(|_| fmt::Error)?;
+                let exp_s = blaze_hex::encode_array_str::<8, 16>(exp_short, &mut exp_hex);
+                let act_s = blaze_hex::encode_array_str::<8, 16>(act_short, &mut act_hex);
                 write!(
                     f,
                     "BZOV01 ABI hash mismatch for symbol {symbol}: overlay expects {exp_s}.., baseline binary has {act_s}.."
@@ -361,7 +357,7 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
         let min_align = if platform.is_x86_64() { 1u32 } else { 4u32 };
         for _ in 0..entry_count {
             let symbol = Symbol(r.fixed::<32>()?);
-            if prev_sym.is_some_and(|prev| symbol <= prev) {
+            if prev_sym.map_or(false, |prev| symbol <= prev) {
                 return Err(OverlayCodecError::UnsortedOrDuplicate { symbol });
             }
             prev_sym = Some(symbol);
@@ -417,14 +413,17 @@ pub fn encode_overlay(
     base_generation: u64,
     entries: &[OverlayEntryIn<'_>],
 ) -> Result<CapVec<u8>, OverlayCodecError> using alloc: Alloc<'_> {
-    let rows = CapVec::from_slice(entries);
+    let entry_count = u32::try_from(entries.len())
+        .map_err(|cause| OverlayCodecError::Integer { what: "entry count", cause })?;
+    let rows = CapVec::try_from_slice(entries)
+        .map_err(|_| OverlayCodecError::TooLarge { what: "overlay entry table" })?;
     let mut sorted = LinearGuard::new(rows, move |v| v.drop_with(alloc));
     sorted.sort_unstable_by_key(|e| e.symbol);
-    if let Some(pair) = sorted.windows(2).find(|p| p[0].symbol == p[1].symbol) {
-        return Err(OverlayCodecError::UnsortedOrDuplicate { symbol: pair[0].symbol });
+    for (left, right) in sorted.iter().zip(sorted.iter().skip(1)) {
+        if left.symbol == right.symbol {
+            return Err(OverlayCodecError::UnsortedOrDuplicate { symbol: left.symbol });
+        }
     }
-    let entry_count = u32::try_from(sorted.len())
-        .map_err(|cause| OverlayCodecError::Integer { what: "entry count", cause })?;
     let min_align = if platform.is_x86_64() { 1u32 } else { 4u32 };
 
     let mut total = OVERLAY_HEADER_LEN
@@ -629,7 +628,8 @@ pub fn measure_overlay_slab(
         let idx = slots
             .slot_index(entry.symbol)
             .ok_or(OverlayApplyError::SymbolNotInBaseline { symbol: entry.symbol })?;
-        let old = slots.slots()[idx];
+        let old = slots.slots().get(idx)
+            .ok_or(OverlayApplyError::SymbolNotInBaseline { symbol })?;
         let meta = slots.slot_meta(idx);
 
         if old.got_at == 0 {
@@ -650,7 +650,7 @@ pub fn measure_overlay_slab(
         }
         if !entry.record.relro().is_empty()
             || entry.record.words() != 0
-            || meta.is_some_and(|m| m.relro_digest != hash_record_relro(entry.record))
+            || meta.map_or(false, |m| m.relro_digest != hash_record_relro(entry.record))
         {
             return Err(OverlayApplyError::RelroNotSupported { symbol: entry.symbol });
         }
@@ -659,7 +659,7 @@ pub fn measure_overlay_slab(
         // functions until dynamic FDE registration is wired.
         if entry.record.unwind_frame().is_some()
             || entry.record.unwind_rows() != 0
-            || meta.is_some_and(|m| m.has_unwind || m.has_lsda || hash_record_unwind(entry.record) != m.unwind_digest)
+            || meta.map_or(false, |m| m.has_unwind || m.has_lsda || hash_record_unwind(entry.record) != m.unwind_digest)
         {
             return Err(OverlayApplyError::UnwindChanged { symbol: entry.symbol });
         }
@@ -985,17 +985,16 @@ fn plan_overlay<'a>(
 }
 
 fn emit_abs64_veneer(out: &mut [u8; 16], target_abs_addr: u64, is_x86_64: bool) {
-    if is_x86_64 {
+    let [a, b, c, d, e, f, g, h] = target_abs_addr.to_le_bytes();
+    *out = if is_x86_64 {
         // jmp qword ptr [rip + 0]; .quad target_abs_addr; int3; int3
-        out[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
-        out[6..14].copy_from_slice(&target_abs_addr.to_le_bytes());
-        out[14..16].copy_from_slice(&[0xCC, 0xCC]);
+        [0xFF, 0x25, 0, 0, 0, 0, a, b, c, d, e, f, g, h, 0xCC, 0xCC]
     } else {
         // ldr x16, #8; br x16; .quad target_abs_addr
-        out[0..4].copy_from_slice(&A64_LDR_X16_LITERAL_8.to_le_bytes());
-        out[4..8].copy_from_slice(&A64_BR_X16.to_le_bytes());
-        out[8..16].copy_from_slice(&target_abs_addr.to_le_bytes());
-    }
+        let [i, j, k, l] = A64_LDR_X16_LITERAL_8.to_le_bytes();
+        let [m, n, o, p] = A64_BR_X16.to_le_bytes();
+        [i, j, k, l, m, n, o, p, a, b, c, d, e, f, g, h]
+    };
 }
 
 struct Reader<'a> {
@@ -1026,9 +1025,8 @@ impl<'a> Reader<'a> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], OverlayCodecError> {
-        let mut bytes = [0; N];
-        bytes.copy_from_slice(self.take(N)?);
-        Ok(bytes)
+        let bytes = self.take(N)?;
+        bytes.try_into().map_err(|_| OverlayCodecError::Truncated { need: N, have: bytes.len() })
     }
 
     fn u16(&mut self) -> Result<u16, OverlayCodecError> {

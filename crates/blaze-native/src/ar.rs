@@ -97,18 +97,20 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
     while at < bytes.len() {
         let header_at = at;
         let at32 = u32::try_from(at).map_err(|_| ArError::Truncated { at: u32::MAX })?;
-        let data_at = at.checked_add(HEADER_LEN).ok_or(ArError::Truncated { at: at32 })?;
-        let header = bytes.get(at..data_at).ok_or(ArError::Truncated { at: at32 })?;
-        if &header[58..60] != FMAG {
+        let truncated = ArError::Truncated { at: at32 };
+        let data_at = at.checked_add(HEADER_LEN).ok_or(truncated)?;
+        let header = bytes.get(at..data_at).ok_or(truncated)?;
+        if !header.ends_with(FMAG) {
             return Err(ArError::Header { at: at32, why: "ar_fmag is not \"`\\n\"" });
         }
-        let size = decimal(&header[48..58]).ok_or(ArError::Header { at: at32, why: "ar_size is not a decimal number" })?;
-        let data_end = data_at.checked_add(size).ok_or(ArError::Truncated { at: at32 })?;
-        let data: &'a [u8] = bytes.get(data_at..data_end).ok_or(ArError::Truncated { at: at32 })?;
-        let raw = trim_end(&header[0..16], b' ');
+        let size = decimal(header.get(48..58).ok_or(truncated)?)
+            .ok_or(ArError::Header { at: at32, why: "ar_size is not a decimal number" })?;
+        let data_end = data_at.checked_add(size).ok_or(truncated)?;
+        let data: &'a [u8] = bytes.get(data_at..data_end).ok_or(truncated)?;
+        let raw = trim_end(header.get(..16).ok_or(truncated)?, b' ');
 
         // `at` moves on before the member is looked at, so every branch below may `continue`.
-        at = data_end.checked_add(size & 1).filter(|&end| end <= bytes.len()).ok_or(ArError::Truncated { at: at32 })?;
+        at = data_end.checked_add(size & 1).filter(|&end| end <= bytes.len()).ok_or(truncated)?;
 
         if SYMBOL_INDEXES.contains(&raw) {
             continue;
@@ -124,11 +126,8 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         let (name, body) = if let Some(len) = raw.strip_prefix(b"#1/") {
             // BSD long name: the data's first `len` bytes, NUL-padded.
             let len = decimal(len).ok_or(ArError::Header { at: at32, why: "a BSD `#1/` name length is not a decimal number" })?;
-            if len > data.len() {
-                return Err(ArError::Header { at: at32, why: "a BSD `#1/` name is longer than its member" });
-            }
-            let (name, body) = data.split_at(len);
-            (trim_end(name, 0), body)
+            let too_long = ArError::Header { at: at32, why: "a BSD `#1/` name is longer than its member" };
+            (trim_end(data.get(..len).ok_or(too_long)?, 0), data.get(len..).ok_or(too_long)?)
         } else if let Some(offset) = raw.strip_prefix(b"/") {
             // GNU long name: `/<offset>` into the `//` table, ended by `\n` (after a `/`).
             let offset = decimal(offset).ok_or(ArError::Header { at: at32, why: "a GNU `/<offset>` name is not a decimal number" })?;
@@ -167,12 +166,11 @@ fn decimal(field: &[u8]) -> Option<usize> {
     Some(value)
 }
 
-fn trim_end(bytes: &[u8], pad: u8) -> &[u8] {
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1] == pad {
-        end -= 1;
+fn trim_end(mut bytes: &[u8], pad: u8) -> &[u8] {
+    while let Some(rest) = bytes.strip_suffix(&[pad]) {
+        bytes = rest;
     }
-    &bytes[..end]
+    bytes
 }
 
 /// GNU's names end with one `/`; BSD's do not, and a name never ends with one otherwise.
@@ -224,7 +222,7 @@ impl<'a> Names<'a> {
     pub(crate) fn at(&self, offset: usize, at: usize) -> Result<&'a [u8], NameError> {
         let rest = self.table.get(offset..).ok_or(NameError::Malformed { what: "a name's offset is outside its string table", at })?;
         if let Some(len) = rest.iter().take(Self::SHORT).position(|&b| b == self.terminator) {
-            return Ok(&rest[..len]);
+            return rest.get(..len).ok_or(NameError::Malformed { what: "invalid name range", at });
         }
         let i = self.ends.partition_point(|&end| end < offset);
         let end = *self.ends.get(i).ok_or(NameError::Malformed { what: "a name runs past the end of its string table", at })?;

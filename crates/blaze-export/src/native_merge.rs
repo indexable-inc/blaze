@@ -370,10 +370,10 @@ pub fn libraries(image: &Image<'_>) -> Result<Vec<String>, MergeError> using all
 }
 
 fn check_exports(exports: &[CExport<'_>]) -> Result<(), MergeError> {
-    for (k, pair) in exports.windows(2).enumerate() {
-        match pair[0].name.cmp(pair[1].name) {
+    for (k, (first, second)) in exports.iter().zip(exports.iter().skip(1)).enumerate() {
+        match first.name.cmp(second.name) {
             core::cmp::Ordering::Less => {}
-            core::cmp::Ordering::Equal => return Err(MergeError::TwoExports { first: pair[0].symbol, second: pair[1].symbol }),
+            core::cmp::Ordering::Equal => return Err(MergeError::TwoExports { first: first.symbol, second: second.symbol }),
             core::cmp::Ordering::Greater => return Err(MergeError::ExportsUnsorted { at: u32_of_usize(k + 1, "an export row")? }),
         }
     }
@@ -429,7 +429,7 @@ fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blo
     for (index, p) in image.regions.iter().enumerate() {
         // Image::region returns the first match, including empty rows. At most
         // twelve distinct regions can precede the first duplicate.
-        if image.regions[..index].iter().any(|other| other.region == p.region) {
+        if image.regions.iter().take(index).any(|other| other.region == p.region) {
             return Err(MergeError::Shape { what: "duplicate native region", at: p.at });
         }
         if p.len == 0 {
@@ -460,9 +460,9 @@ fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blo
     if inits.len != u64::from(image.inits) * 8 || (inits.len != 0 && inits.at % 8 != 0) {
         return Err(MergeError::Shape { what: "native initializer table size or alignment", at: inits.at });
     }
-    for pair in image.exports.windows(2) {
-        if pair[0].0 >= pair[1].0 {
-            return Err(MergeError::Shape { what: "native exports not strictly sorted", at: pair[1].1 });
+    for (first, second) in image.exports.iter().zip(image.exports.iter().skip(1)) {
+        if first.0 >= second.0 {
+            return Err(MergeError::Shape { what: "native exports not strictly sorted", at: second.1 });
         }
     }
     Ok(Blocks { shift, text_at, data_at, file_end, end, got_at: got.at, got_end, init_end })
@@ -521,15 +521,18 @@ fn resolve_direct(
                 rest
             } else {
                 mangled.clear();
-                mangled.push(b'_');
+                mangled.try_push(b'_').map_err(|e| MergeError::Alloc(e.why))?;
                 mangled.try_extend_from_slice(import.name.as_bytes()).map_err(MergeError::Alloc)?;
-                &mangled[..]
+                mangled.as_slice()
             }
         } else {
             import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(import.name.as_bytes())
         };
         if let Ok(i) = image.exports.binary_search_by(|&(name, _)| name.cmp(needle)) {
-            let at = checked_offset(image.exports[i].1, shift, "a shifted native export")?;
+            let export = image.exports.get(i).ok_or(MergeError::Shape {
+                what: "missing native export row", at: u64_of_usize(i, "a native export row")?,
+            })?;
+            let at = checked_offset(export.1, shift, "a shifted native export")?;
             direct.try_push((u32_of_usize(k, "a program import row")?, at)).map_err(|e| MergeError::Alloc(e.why))?;
         }
     }
@@ -626,9 +629,9 @@ pub fn merge<'i>(
         fixups.push((moved, Chain::Rebase { target: target36(at)?, high8: 0 }));
     }
     fixups.sort_unstable_by_key(|&(at, _)| at);
-    for pair in fixups.windows(2) {
-        if pair[1].0 - pair[0].0 < 8 {
-            return Err(MergeError::Shape { what: "overlapping native chained fixups", at: pair[1].0 });
+    for (first, second) in fixups.iter().zip(fixups.iter().skip(1)) {
+        if second.0.saturating_sub(first.0) < 8 {
+            return Err(MergeError::Shape { what: "overlapping native chained fixups", at: second.0 });
         }
     }
 
@@ -828,14 +831,14 @@ pub fn merge_elf<'i>(
         other.try_push(ElfRela { at: checked_offset(at, shift, "a shifted native TLS relocation")?, kind }).map_err(|e| MergeError::Alloc(e.why))?;
     }
     relative.sort_unstable_by_key(|&(at, _)| at);
-    for pair in relative.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(MergeError::Shape { what: "two relative relocations at one cell", at: pair[1].0 });
+    for (first, second) in relative.iter().zip(relative.iter().skip(1)) {
+        if first.0 == second.0 {
+            return Err(MergeError::Shape { what: "two relative relocations at one cell", at: second.0 });
         }
     }
     other.sort_unstable_by_key(|r| r.at);
     // Both lists are 8-aligned. A descriptor owns its second cell too.
-    let mut next_relative = 0;
+    let mut relatives = relative.iter().peekable();
     let mut previous_end = 0;
     for r in other.iter() {
         let width = match r.kind {
@@ -843,10 +846,10 @@ pub fn merge_elf<'i>(
             ElfRelaKind::TlsTpRel { .. } | ElfRelaKind::Import { .. } => 8,
         };
         let end = checked_offset(r.at, width, "a native relocation end")?;
-        while next_relative < relative.len() && relative[next_relative].0 < r.at {
-            next_relative += 1;
+        while matches!(relatives.peek(), Some(next) if next.0 < r.at) {
+            let _ = relatives.next();
         }
-        if r.at < previous_end || (next_relative < relative.len() && relative[next_relative].0 < end) {
+        if r.at < previous_end || matches!(relatives.peek(), Some(next) if next.0 < end) {
             return Err(MergeError::Shape { what: "overlapping native ELF relocations", at: r.at });
         }
         previous_end = end;

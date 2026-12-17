@@ -47,23 +47,22 @@ const X1: Reg = Reg::new(1);
 const X2: Reg = Reg::new(2);
 const X3: Reg = Reg::new(3);
 
-// Used only by the constants below. A bad immediate fails constant evaluation.
-const fn pair_instruction(word: Option<u32>) -> u32 {
+const fn pair_instruction(word: Option<u32>, magnitude: u64) -> Result<u32, ExportError> {
     match word {
-        Some(word) => word,
-        None => panic!("invalid immediate in a built-in ARM64 load/store pair"),
+        Some(word) => Ok(word),
+        None => Err(ExportError::TooLarge { what: "ARM64 load/store pair offset", len: magnitude }),
     }
 }
 
-const STP_FP_LR_32: u32 = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -32));
-const STP_FP_LR_48: u32 = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -48));
-const LDP_FP_LR_32: u32 = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 32));
-const LDP_FP_LR_48: u32 = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 48));
-const STP_X0_X1_SP_16: u32 = pair_instruction(a64::stp(X0, X1, Reg::SP, 16));
-const STP_X2_X3_SP_32: u32 = pair_instruction(a64::stp(X2, X3, Reg::SP, 32));
-const LDP_X0_X1_SP_16: u32 = pair_instruction(a64::ldp(X0, X1, Reg::SP, 16));
-const LDP_X1_X2_SP_16: u32 = pair_instruction(a64::ldp(X1, X2, Reg::SP, 16));
-const LDP_X2_X3_SP_32: u32 = pair_instruction(a64::ldp(X2, X3, Reg::SP, 32));
+const STP_FP_LR_32: Result<u32, ExportError> = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -32), 32);
+const STP_FP_LR_48: Result<u32, ExportError> = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -48), 48);
+const LDP_FP_LR_32: Result<u32, ExportError> = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 32), 32);
+const LDP_FP_LR_48: Result<u32, ExportError> = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 48), 48);
+const STP_X0_X1_SP_16: Result<u32, ExportError> = pair_instruction(a64::stp(X0, X1, Reg::SP, 16), 16);
+const STP_X2_X3_SP_32: Result<u32, ExportError> = pair_instruction(a64::stp(X2, X3, Reg::SP, 32), 32);
+const LDP_X0_X1_SP_16: Result<u32, ExportError> = pair_instruction(a64::ldp(X0, X1, Reg::SP, 16), 16);
+const LDP_X1_X2_SP_16: Result<u32, ExportError> = pair_instruction(a64::ldp(X1, X2, Reg::SP, 16), 16);
+const LDP_X2_X3_SP_32: Result<u32, ExportError> = pair_instruction(a64::ldp(X2, X3, Reg::SP, 32), 32);
 const MOV_W0_0: u32 = a64::movz_w(X0, 0, 0); // mov w0, #0
 const MOV_X1_0: u32 = a64::movz(X1, 0, 0); // mov x1, #0
 const MOV_W3_0: u32 = a64::movz_w(X3, 0, 0); // mov w3, #0
@@ -337,19 +336,19 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
         (Entry::CMain { .. }, None) => Ok(None),
         (Entry::CMain { main }, Some(init)) => {
             let code = [
-                STP_FP_LR_48,    // 0
+                STP_FP_LR_48?,    // 0
                 MOV_FP_SP,       // 4
-                STP_X0_X1_SP_16, // 8
-                STP_X2_X3_SP_32, // 12
+                STP_X0_X1_SP_16?, // 8
+                STP_X2_X3_SP_32?, // 12
                 ADRP_X16,        // 16: init
                 LDR_X16,         // 20
                 BLR_X16,         // 24
-                LDP_X0_X1_SP_16, // 28
-                LDP_X2_X3_SP_32, // 32
+                LDP_X0_X1_SP_16?, // 28
+                LDP_X2_X3_SP_32?, // 32
                 ADRP_X16,        // 36: main
                 LDR_X16,         // 40
                 BLR_X16,         // 44
-                LDP_FP_LR_48,    // 48
+                LDP_FP_LR_48?,    // 48
                 RET,             // 52
             ];
             let sites = [(16, func(init)), (36, func(main))];
@@ -386,13 +385,13 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
         }
         (Entry::LangStart { lang_start, main }, Some(init)) => {
             let code = [
-                STP_FP_LR_32,    // 0
+                STP_FP_LR_32?,    // 0
                 MOV_FP_SP,       // 4
-                STP_X0_X1_SP_16, // 8
+                STP_X0_X1_SP_16?, // 8
                 ADRP_X16,        // 12: init
                 LDR_X16,         // 16
                 BLR_X16,         // 20
-                LDP_X1_X2_SP_16, // 24: x1 = argc (w1 valid), x2 = argv
+                LDP_X1_X2_SP_16?, // 24: x1 = argc (w1 valid), x2 = argv
                 SXTW_X1_W1,      // 28: sign-extend C `int argc` to `isize`
                 ADRP_X0,         // 32: main
                 LDR_X0,          // 36
@@ -400,7 +399,7 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
                 ADRP_X16,        // 44: lang_start
                 LDR_X16,         // 48
                 BLR_X16,         // 52
-                LDP_FP_LR_32,    // 56
+                LDP_FP_LR_32?,    // 56
                 RET,             // 60
             ];
             let sites = [(12, func(init)), (32, func(main)), (44, func(lang_start))];

@@ -186,14 +186,10 @@ fn copy_inline_utf8(raw: &[u8]) -> ([u8; 64], u8) {
         },
         None => 0,
     };
-    if let (Some(dst), Some(src)) = (buf.get_mut(..len), raw.get(..len)) {
-        dst.copy_from_slice(src);
-    }
     let mut len_u8 = 0u8;
-    let mut rem = len;
-    while rem > 0 && len_u8 < 64 {
+    for (dst, &byte) in buf.iter_mut().zip(raw).take(len) {
+        *dst = byte;
         len_u8 += 1;
-        rem -= 1;
     }
     (buf, len_u8)
 }

@@ -76,7 +76,7 @@ pub(crate) fn encode_export_trie<'n>(
         if name.is_empty() || name.contains(&0) {
             return Err(TrieError::Shape { what: "an export name that is empty or holds a NUL", at });
         }
-        if previous.is_some_and(|p| p >= name) {
+        if previous.map_or(false, |p| p >= name) {
             return Err(TrieError::Shape { what: "exports not sorted by name, or one name twice", at });
         }
         previous = Some(name);
@@ -104,13 +104,18 @@ pub(crate) fn encode_export_trie<'n>(
             if common < edge.label.len() {
                 // Split the edge at the common prefix: a new node takes the edge's tail.
                 let mid = node_count(nodes.len())?;
-                let (head, tail) = edge.label.split_at(common);
+                let bad_prefix = TrieError::Shape { what: "export trie prefix exceeds edge", at };
+                let head = edge.label.get(..common).ok_or(bad_prefix)?;
+                let tail = edge.label.get(common..).ok_or(bad_prefix)?;
                 nodes.try_reserve(1).map_err(TrieError::Alloc)?;
                 let mut edges = Vec::<Edge<'n>>::try_with_capacity(1).map_err(TrieError::Alloc)?;
                 edges.push(Edge { label: tail, child: edge.child });
                 nodes.push(Node { terminal: None, edges });
                 // The edge above was read from this node, and appending a node preserves both indices.
-                nodes.as_mut_slice()[node].edges[k] = Edge { label: head, child: mid };
+                let branch = nodes.as_mut_slice().get_mut(node)
+                    .and_then(|n| n.edges.get_mut(k))
+                    .ok_or(TrieError::Shape { what: "export trie edge index out of bounds", at })?;
+                *branch = Edge { label: head, child: mid };
             }
             rest = rest.get(common..).ok_or(TrieError::Shape { what: "export trie prefix exceeds name", at })?;
             let next_child = nodes
@@ -120,10 +125,8 @@ pub(crate) fn encode_export_trie<'n>(
                 .ok_or(TrieError::Shape { what: "export trie child missing", at })?;
             node = node_index(next_child, "export trie node index")?;
             if rest.is_empty() {
-                if node >= nodes.len() {
-                    return Err(TrieError::Shape { what: "export trie node missing", at });
-                }
-                let cur = &mut nodes.as_mut_slice()[node];
+                let cur = nodes.as_mut_slice().get_mut(node)
+                    .ok_or(TrieError::Shape { what: "export trie node missing", at })?;
                 if cur.terminal.is_some() {
                     return Err(TrieError::Shape { what: "one export name twice", at });
                 }
@@ -154,7 +157,17 @@ pub(crate) fn encode_export_trie<'n>(
             });
         }
     }
-    let info_len = |node: &Node<'_>| node.terminal.map_or(0, |(flags, at)| blaze_leb128::len_u64(flags) as u64 + blaze_leb128::len_u64(at) as u64);
+    let leb_len = |value| {
+        u64::try_from(blaze_leb128::len_u64(value)).map_err(|cause| TrieError::Integer {
+            what: "export trie ULEB width", len: u64::MAX, cause,
+        })
+    };
+    let info_len = |node: &Node<'_>| -> Result<u64, TrieError> {
+        match node.terminal {
+            Some((flags, at)) => Ok(leb_len(flags)? + leb_len(at)?),
+            None => Ok(0),
+        }
+    };
     let mut offset = LinearGuard::new(Vec::<u64>::try_with_capacity(nodes.len()).map_err(TrieError::Alloc)?, move |v| v.drop_with(alloc));
     offset.resize(nodes.len(), 0);
     let mut passes = 0u32;
@@ -175,14 +188,15 @@ pub(crate) fn encode_export_trie<'n>(
                 *slot = at;
                 changed = true;
             }
-            let info = info_len(node);
-            at += blaze_leb128::len_u64(info) as u64 + info + 1;
+            let info = info_len(node)?;
+            at += leb_len(info)? + info + 1;
             for e in node.edges.iter() {
                 let child_idx = node_index(e.child, "export trie child index")?;
                 let child_off = offset.get(child_idx).copied().ok_or(TrieError::Shape { what: "export trie child offset missing", at: u64::from(e.child) })?;
                 let label_len = u64::try_from(e.label.len()).unwrap_or(u64::MAX);
+                let child_width = leb_len(child_off)?;
                 at = at.checked_add(label_len)
-                    .and_then(|n| n.checked_add(1 + blaze_leb128::len_u64(child_off) as u64))
+                    .and_then(|n| n.checked_add(1 + child_width))
                     .filter(|&n| n <= u64::from(u32::MAX))
                     .ok_or(TrieError::TooLarge { what: "the export trie's 32-bit size", len: u64::MAX })?;
             }
@@ -203,7 +217,7 @@ pub(crate) fn encode_export_trie<'n>(
         let Some(node) = nodes.get(n_idx) else {
             return Err(TrieError::Shape { what: "export trie node out of bounds", at: 0 });
         };
-        bytes::uleb(&mut trie, info_len(node));
+        bytes::uleb(&mut trie, info_len(node)?);
         if let Some((flags, at)) = node.terminal {
             bytes::uleb(&mut trie, flags);
             bytes::uleb(&mut trie, at);
@@ -228,4 +242,3 @@ pub(crate) fn encode_export_trie<'n>(
     }
     Ok(LinearGuard::dismiss(trie))
 }
-

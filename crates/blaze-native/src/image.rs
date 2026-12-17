@@ -75,7 +75,7 @@ impl Addr56 {
 
     /// The 64-bit pointer the program's bytes hold: `high8` in the top byte over the address.
     pub const fn tagged(self, high8: u8) -> u64 {
-        ((high8 as u64) << 56) | self.0
+        u64::from_be_bytes([high8, 0, 0, 0, 0, 0, 0, 0]) | self.0
     }
 }
 
@@ -85,7 +85,8 @@ impl FixTo {
     /// image address. Total: every pointer splits so; whether the address is an image place is
     /// the layout's to check (layout.rs `Reach::Rebase`).
     pub const fn rebase(pointer: u64) -> FixTo {
-        FixTo::Rebase { address: Addr56(pointer & Addr56::MASK), high8: pointer.to_be_bytes()[0] }
+        let [high8, ..] = pointer.to_be_bytes();
+        FixTo::Rebase { address: Addr56(pointer & Addr56::MASK), high8 }
     }
 }
 
