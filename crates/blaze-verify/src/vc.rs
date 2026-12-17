@@ -196,7 +196,10 @@ impl<'id> TheoryPartition<'id> {
     /// Total number of obligations across all three theory slices.
     #[inline]
     pub fn total_len(&self) -> usize {
-        self.linear_int.len() + self.bit_vector.len() + self.nonlinear_arith.len()
+        self.linear_int
+            .len()
+            .saturating_add(self.bit_vector.len())
+            .saturating_add(self.nonlinear_arith.len())
     }
 
     /// Releases all three bucket vectors explicitly.
@@ -606,13 +609,21 @@ impl VerifyIr<'_> {
 }
 
 impl<'a, 'id> VcGen<'a, 'id> {
+    fn check_vc_add(&self, obs: &[PendingOb], add: usize) -> Result<(), VerifyError> {
+        let next = obs.len().checked_add(add).ok_or(VerifyError::TooManyVcs {
+            count: u32::MAX,
+            limit: self.ir.limits().max_vcs,
+        })?;
+        self.ir.check_vc_cap(next)
+    }
+
     fn entry_domain(
         &mut self,
         obs: &mut Vec<PendingOb>,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<(), VerifyError> {
         if let Some(mu) = self.decreases {
-            self.ir.check_vc_cap(obs.len() + 1)?;
+            self.check_vc_add(obs.as_slice(), 1)?;
             let zero = self.ir.const_int(0, alloc)?;
             let pred = self.ir.le(zero, mu, alloc)?;
             with alloc = *alloc.alloc() {
@@ -630,7 +641,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
     ) -> Result<(), VerifyError> {
         let RecursiveEdge { callee, args_start, args_len, label, path } = edge;
         let mu = self.decreases.ok_or(VerifyError::MissingDecreases { func: callee })?;
-        self.ir.check_vc_cap(obs.len() + 2)?;
+        self.check_vc_add(obs.as_slice(), 2)?;
         // A caller-supplied rank could decrease even on a call with identical arguments.
         let call_mu = substitute_expr(
             self.ir, mu, self.params, args_start, args_len, self.budget, alloc,
@@ -772,7 +783,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                         alloc,
                     )?;
                 }
-                self.ir.check_vc_cap(obs.len() + 1)?;
+                self.check_vc_add(obs.as_slice(), 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::CallRequires { callee, label }, pred: requires })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -788,7 +799,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 } else {
                     return Ok(());
                 };
-                self.ir.check_vc_cap(obs.len() + 1)?;
+                self.check_vc_add(obs.as_slice(), 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::Assertion { label }, pred })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -797,7 +808,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
             Stmt::IndexCheck { idx, len, label } => {
                 let ok = BoundsObligation { idx, len }.predicate(self.ir, alloc)?;
                 self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
-                self.ir.check_vc_cap(obs.len() + 1)?;
+                self.check_vc_add(obs.as_slice(), 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::IndexBounds { label }, pred: ok })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -806,7 +817,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
             Stmt::DisjointCheck { i: lhs, j: rhs, label } => {
                 let ok = self.ir.ne(lhs, rhs, alloc)?;
                 self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
-                self.ir.check_vc_cap(obs.len() + 1)?;
+                self.check_vc_add(obs.as_slice(), 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::DisjointIndex { label }, pred: ok })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -819,7 +830,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 let hi_ok = self.ir.le(expr, max_e, alloc)?;
                 let ok = self.ir.and(lo_ok, hi_ok, alloc)?;
                 self.guard_continuation(obs.as_mut_slice(), ok, alloc)?;
-                self.ir.check_vc_cap(obs.len() + 1)?;
+                self.check_vc_add(obs.as_slice(), 1)?;
                 with alloc = scratch_alloc {
                     obs.try_push(PendingOb { kind: VcKind::Overflow { label }, pred: ok })
                 }.map_err(|_| VerifyError::AllocFailure)?;
@@ -856,14 +867,14 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 // Branch-local obligations (checks/loops inside then or else).
                 for ob in then_obs {
                     self.budget.step()?;
-                    self.ir.check_vc_cap(combined.len() + 1)?;
+                    self.check_vc_add(combined.as_slice(), 1)?;
                     let g = self.ir.implies(cond, ob.pred, alloc)?;
                     with alloc = scratch_alloc { combined.try_push(PendingOb { kind: ob.kind, pred: g }) }
                         .map_err(|_| VerifyError::AllocFailure)?;
                 }
                 for ob in else_obs {
                     self.budget.step()?;
-                    self.ir.check_vc_cap(combined.len() + 1)?;
+                    self.check_vc_add(combined.as_slice(), 1)?;
                     let g = self.ir.implies(not_cond, ob.pred, alloc)?;
                     with alloc = scratch_alloc { combined.try_push(PendingOb { kind: ob.kind, pred: g }) }
                         .map_err(|_| VerifyError::AllocFailure)?;
@@ -935,7 +946,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 // the continuation prefix even when one arm contains a loop.
                 for ob in obs.as_slice() {
                     self.budget.step()?;
-                    self.ir.check_vc_cap(result.len() + 1)?;
+                    self.check_vc_add(result.as_slice(), 1)?;
                     let havoced =
                         substitute_pred(self.ir, ob.pred, exit_map.as_slice(), self.budget, alloc)?;
                     let guarded = self.ir.implies(exit_guard, havoced, alloc)?;
@@ -944,7 +955,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 }
 
                 // (a) Loop Base Case: `pre ==> invariant` (evaluated in pre-loop state).
-                self.ir.check_vc_cap(result.len() + 1)?;
+                self.check_vc_add(result.as_slice(), 1)?;
                 with alloc = scratch_alloc {
                     result.try_push(PendingOb {
                         kind: VcKind::LoopBaseCase { loop_stmt: stmt_id },
@@ -955,7 +966,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 // (b) Inductive Step & Body Safety Obligations (havoced over `M`, preserving unmodified vars).
                 for ob in body_obs.as_slice() {
                     self.budget.step()?;
-                    self.ir.check_vc_cap(result.len() + 1)?;
+                    self.check_vc_add(result.as_slice(), 1)?;
                     let havoced =
                         substitute_pred(self.ir, ob.pred, iter_map.as_slice(), self.budget, alloc)?;
                     let guarded = self.ir.implies(iter_guard, havoced, alloc)?;
@@ -1453,7 +1464,7 @@ pub(crate) fn prune_context_for_slice_budgeted<'id>(
 
         let start = hyp_syms.len();
         collect_pred_syms(ir, h, &mut hyp_syms, start, hyp_depth, max_depth, steps, scratch)?;
-        let len = hyp_syms.len() - start;
+        let len = hyp_syms.len().saturating_sub(start);
         with alloc = scratch { hyp_spans.try_push((start, len)) }.map_err(|_| VerifyError::AllocFailure)?;
 
         // Always keep eligible ground assumptions (e.g. `false` or `1 == 2`) and all eligible

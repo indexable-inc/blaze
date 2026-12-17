@@ -1409,7 +1409,7 @@ mod tests {
         SwitchCase, Unwind,
     };
     use blaze_own::{Alloc, DropWith, LinearGuard};
-    use blaze_typeck::{Adt, IntTy, ItemKey, PNode, PortableTys as GroundTys};
+    use blaze_typeck::{Adt, IntTy, ItemKey, PNode, PTy, PortableTys as GroundTys};
 
     use super::{LinearObligation, LinearViolation, ObligationKind, analyze_with_coroutine, live_unresolved_drop};
     use crate::instance::PtyMap;
@@ -1435,6 +1435,14 @@ mod tests {
 
         fn ub_checks(&self) -> UbChecks {
             UbChecks::Off
+        }
+
+        fn drop_impl(
+            &self,
+            _: PTy,
+            _: &mut GroundTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> {
+            Ok(None)
         }
     }
 

@@ -454,7 +454,7 @@ mod tests {
         Place, PlaceId, PolyWitnessBound, PortableTy, Range, Span, Statement, StmtKind, Subst,
         Vec, add_witness_params, append, prepare, push_place,
     };
-    use crate::layout::LayoutFacts;
+    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
     use crate::vtable::{MethodDispatch, ObjectMethod, ObjectTrait};
     use crate::{Abi, OverflowChecks, Panic, UbChecks};
     use blaze_typeck::typed_body::{Block, CalleeId, ItemId, LocalDecl, Unwind};
@@ -470,6 +470,18 @@ mod tests {
 
     impl LayoutFacts for WitnessOnlyAdts {
         fn adt(&self, _: ItemKey) -> Option<Adt<'_>> { None }
+
+        fn repr(&self, item: ItemKey) -> Result<ReprAttrs, Missing> {
+            Err(Missing { item })
+        }
+
+        fn discriminant(&self, item: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
+            Err(Missing { item })
+        }
+
+        fn valid_range(&self, item: ItemKey) -> Result<ValidRange, Missing> {
+            Err(Missing { item })
+        }
     }
 
     impl Adts for WitnessOnlyAdts {
