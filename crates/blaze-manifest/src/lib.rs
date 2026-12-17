@@ -26,8 +26,12 @@
 //! before it holds them).
 
 #![feature(allocator_api)]
+// The lock reader regression walks the host workspace in test builds.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate alloc;
 
 pub mod layout;
 pub mod lock;

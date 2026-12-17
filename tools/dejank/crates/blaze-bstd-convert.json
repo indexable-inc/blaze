@@ -1,5 +1,6 @@
 {
   "crate": "blaze-bstd-convert",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 4,
   "last_pr": 4193,
@@ -195,6 +196,7 @@
     "H329 static six-rule review after #4162. Reused the checked BLAKE3 callee slice, enumerated Option cases and bounded initial reservations. Found no direct production panic sites. Rust emitted as text can still contain panic, expect or assertions, including lifted user behavior. No builds or tests ran.",
     "H341 static review. The JSON report now collects dependency entries directly into the allocator-owning Vec required by blaze_data::Value::List and uses ToValue for usize counts. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran.",
     "H358 static review of all 22 source files after #4193. Removed discarded bindings and two CLI macros. Regression cases include vector parameters sharing element lifetimes with results and refusals for bindings that shadow generated loop, result or effect names. No production allow attributes, wildcard map_err closures, as casts, unwrap/expect calls, unchecked indexing or legacy vector spellings found. PlainAlloc and foundation core + alloc modes stay available. Syntax-only conversion cannot resolve arbitrary aliases or macros. No external tests directory. No builds or tests ran.",
-    "H398 static review. bstd::cap exports Vec. BrandedVec is available through blaze_own::cap only. Raw joins, derives, macros and writes without a proven driver remain advisory. Syntax cannot resolve arbitrary aliases. Owned analysis and conversion records and parts of the rewriter still use alloc vectors. Updated internal callers and added regressions for scope, diagnostics, idempotence, refusal and allocation. No builds or tests ran."
+    "H398 static review. bstd::cap exports Vec. BrandedVec is available through blaze_own::cap only. Raw joins, derives, macros and writes without a proven driver remain advisory. Syntax cannot resolve arbitrary aliases. Owned analysis and conversion records and parts of the rewriter still use alloc vectors. Updated internal callers and added regressions for scope, diagnostics, idempotence, refusal and allocation. No builds or tests ran.",
+    "H440 static review. The library has no identified edition blockers. Casts and macro definitions in conversion fixtures are input text. The CLI needs Rust std for arguments, paths and file I/O, and tests need temporary directories and process execution. Both targets would receive bstd under blaze-2026.11."
   ]
 }

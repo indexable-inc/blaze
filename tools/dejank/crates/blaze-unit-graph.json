@@ -1,5 +1,6 @@
 {
   "crate": "blaze-unit-graph",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 6,
   "last_pr": 4193,
@@ -158,6 +159,7 @@
     "H329 static six-rule review after #4162. Checked resolver and cfg solver rows, bitsets, ordering and record windows. Capped initial reservations and retained fallible wire-size checks. Scratch preserves its public Index and IndexMut implementations by delegating to the corresponding slice traits. PackageEdition is preserved. Resolver selection still requires lock-local IDs for Lock::package. No builds or tests ran.",
     "H341 static review. Scratch already stores cap::Vec. Its public into_vec method retains the allocator-owning return type and transfers the buffer with its original grant. Production already had zero as casts. Stage-0 Rust cannot parse the existing Blaze allocation syntax. Scratch::from_iter in src/lib.rs requires `using alloc`, and crates/blaze-cli/src/toolchain/cut.rs supplies it via `with alloc`. No compilation or tests ran.",
     "H358 static review of 13 source files. Removed 95 wildcard map_err conversions, three discarded formatting results and one test macro. Test fixtures still use expect and indexing. The public encoder retains NotItsCfg’s reserved u32::MAX for representation and allocation failures. Added allocator refusal and UTF-8 offset cases. This crate has no external test directory. No builds or tests ran.",
-    "H398 static review. The CLI's hand_graph consumes Scratch::into_vec().into_global() for a zero-copy record transfer. Public signatures remain unchanged. The bootstrap graph uses this blaze-2026.11 crate. Resolution construction, shared row initialization and ordinary clones still use infallible allocation. No builds or tests ran."
+    "H398 static review. The CLI's hand_graph consumes Scratch::into_vec().into_global() for a zero-copy record transfer. Public signatures remain unchanged. The bootstrap graph uses this blaze-2026.11 crate. Resolution construction, shared row initialization and ordinary clones still use infallible allocation. No builds or tests ran.",
+    "H440 static review. Already on blaze-2026.11. Rust std paths appear only in documentation. No requested cast, macro, legacy vector or production error-handling violations found. Scratch::into_vec retains its scoped unsafe transfer with the original grant because cap::Vec has no safe owning conversion preserving the CLI payload pointer."
   ]
 }

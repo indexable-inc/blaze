@@ -1,6 +1,11 @@
 //! The reader over a tree held in memory: what it asks for, how many passes, and that each
 //! span is the line it names.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
+
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{DropWith, LinearGuard};
 
@@ -404,7 +409,7 @@ fn an_excluded_package_is_its_own_workspace() {
 #[test]
 fn git_revisions_fold_only_full_object_names() {
     let read = |url: &str, rev: &str| {
-        let manifest = std::format!("[package]\nname = 'a'\n[dependencies]\nb = {{ git = '{url}', rev = '{rev}' }}\n");
+        let manifest = format!("[package]\nname = 'a'\n[dependencies]\nb = {{ git = '{url}', rev = '{rev}' }}\n");
         Tree { files: &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")] }.read("")
     };
     let url = "https://host/repo";
@@ -424,7 +429,7 @@ fn git_revisions_fold_only_full_object_names() {
 #[test]
 fn git_dependency_urls_check_hosts_and_normalize_local_paths() {
     let read = |url: &str| {
-        let manifest = std::format!("[package]\nname = 'a'\n[dependencies]\nb = {{ git = '{url}' }}\n");
+        let manifest = format!("[package]\nname = 'a'\n[dependencies]\nb = {{ git = '{url}' }}\n");
         Tree { files: &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")] }.read("")
     };
     for bad in [
@@ -458,7 +463,7 @@ fn a_path_dependency_out_of_the_anchor_is_outside() {
     let (units, _) = tree.read("").unwrap();
     assert_eq!(units.members.len(), 1);
     let deps = &units.members[0].dependencies;
-    let outside: std::vec::Vec<&str> = deps
+    let outside: Vec<&str> = deps
         .iter()
         .map(|dep| match &dep.source {
             Source::Outside(path) => path.as_str(),
@@ -480,20 +485,7 @@ fn a_target_path_out_of_the_anchor_is_refused() {
 /// auto-discovery": `tests/<name>.rs` and `tests/<name>/main.rs`, likewise `examples/` and
 /// `benches/`; "Setting the keys [..] `autotests`, or `autobenches` to `false` [..] will disable
 /// auto-discovery of the corresponding target type"; a `[[test]]` table adds one with its own
-/// `path` and `harness`). Prints:
-///
-/// ```text
-/// extras: test a pkg/tests/a.rs harness found | test b pkg/tests/b/main.rs harness found | test c pkg/other/c.rs no-harness written | example e pkg/examples/e.rs harness found | bench x pkg/benches/x.rs harness found
-/// autotests = false: test c pkg/other/c.rs no-harness written | example e pkg/examples/e.rs harness found | bench x pkg/benches/x.rs harness found
-/// ```
-///
-/// then, for a dependency (read without `with_test_targets`) whose `[[test]] name = "http"` has
-/// no `tests/http.rs`, and for the same manifest as a workspace member:
-///
-/// ```text
-/// as a dependency: 0 test targets, no error
-/// as a member: package `cookie-factory` test `http`: no file `pkg/tests/http.rs` for its root
-/// ```
+/// `path` and `harness`). A dependency read without `with_test_targets` skips these targets.
 ///
 /// A member's bad target (no file, a `path` out of the package, a second of one name) is a
 /// finding in `Member::refused_targets`, never a `LayoutError`: the layout is read whole and the
@@ -502,8 +494,8 @@ fn a_target_path_out_of_the_anchor_is_refused() {
 fn tests_examples_and_benches_are_targets() {
     const MANIFEST: &str = "[package]\nname = \"pkg\"\nedition = \"2021\"\n\n[[test]]\nname = \"c\"\npath = \"other/c.rs\"\nharness = false\n";
     const NO_AUTO: &str = "[package]\nname = \"pkg\"\nedition = \"2021\"\nautotests = false\n\n[[test]]\nname = \"c\"\npath = \"other/c.rs\"\nharness = false\n";
-    let files = |manifest: &'static str| -> std::vec::Vec<(&'static str, &'static str)> {
-        std::vec![
+    let files = |manifest: &'static str| -> Vec<(&'static str, &'static str)> {
+        vec![
             ("pkg/Cargo.toml", manifest),
             ("pkg/src/lib.rs", ""),
             // Listed out of order: the reader sorts by name bytes.
@@ -517,10 +509,10 @@ fn tests_examples_and_benches_are_targets() {
             ("pkg/other/c.rs", ""),
         ]
     };
-    let rows = |manifest: &'static str| -> std::string::String {
+    let rows = |manifest: &'static str| -> String {
         let files = files(manifest);
         let (units, _) = Tree { files: &files }.read_as("pkg", true).unwrap();
-        let rows: std::vec::Vec<std::string::String> = units.members[0]
+        let rows: Vec<String> = units.members[0]
             .extras
             .iter()
             .map(|t| {
@@ -531,19 +523,17 @@ fn tests_examples_and_benches_are_targets() {
                 };
                 let harness = if t.harness { "harness" } else { "no-harness" };
                 let how = if t.found { "found" } else { "written" };
-                std::format!("{kind} {} {} {harness} {how}", t.name.as_str(), t.root.as_str())
+                format!("{kind} {} {} {harness} {how}", t.name.as_str(), t.root.as_str())
             })
             .collect();
         rows.join(" | ")
     };
     let all = rows(MANIFEST);
-    std::println!("extras: {all}");
     assert_eq!(
         all,
         "test a pkg/tests/a.rs harness found | test b pkg/tests/b/main.rs harness found | test c pkg/other/c.rs no-harness written | example e pkg/examples/e.rs harness found | bench x pkg/benches/x.rs harness found"
     );
     let no_auto = rows(NO_AUTO);
-    std::println!("autotests = false: {no_auto}");
     assert_eq!(no_auto, "test c pkg/other/c.rs no-harness written | example e pkg/examples/e.rs harness found | bench x pkg/benches/x.rs harness found");
 
     // A dependency (read without `with_test_targets`): no test, example or bench target, and a
@@ -552,7 +542,6 @@ fn tests_examples_and_benches_are_targets() {
     let dependency = Tree { files: &[("pkg/Cargo.toml", HTTP), ("pkg/src/lib.rs", "")] };
     let (units, _) = dependency.read("pkg").unwrap();
     assert_eq!(units.members[0].extras.len(), 0, "a dependency's layout lists a test target");
-    std::println!("as a dependency: {} test targets, no error", units.members[0].extras.len());
     let doesnt = Tree { files: &[("pkg/Cargo.toml", MANIFEST), ("pkg/src/lib.rs", "")] };
     assert_eq!(doesnt.read("pkg").unwrap().0.members[0].extras.len(), 0, "a dependency's `[[test]]` path was looked for");
 
@@ -564,8 +553,8 @@ fn tests_examples_and_benches_are_targets() {
         let (units, _) = (Tree { files }).read_as("pkg", true).unwrap();
         let member = &units.members[0];
         assert!(member.lib.is_some(), "a refused target cost the member its library");
-        let good: std::vec::Vec<std::string::String> = member.extras.iter().map(|t| t.name.as_str().to_owned()).collect();
-        let found: std::vec::Vec<(std::string::String, super::TargetRefused<'static>)> =
+        let good: Vec<String> = member.extras.iter().map(|t| t.name.as_str().to_owned()).collect();
+        let found: Vec<(String, super::TargetRefused<'static>)> =
             member.refused_targets.iter().map(|r| (r.target.as_str().to_owned(), r.why.clone())).collect();
         (member.name.as_str().to_owned(), good, found)
     };
@@ -573,7 +562,6 @@ fn tests_examples_and_benches_are_targets() {
     assert_eq!(good, ["e"], "the good example was dropped with the bad test");
     assert_eq!(found.len(), 1);
     let (target, why) = &found[0];
-    std::println!("as a member: package `{package}` test `{target}`: {why}");
     assert_eq!((package.as_str(), target.as_str()), ("cookie-factory", "http"));
     assert!(matches!(why, super::TargetRefused::NoFile { .. }));
     let (_, _, found) = refused(&[("pkg/Cargo.toml", "[package]\nname = \"pkg\"\n[[test]]\nname = \"out\"\npath = \"../x.rs\"\n"), ("pkg/src/lib.rs", ""), ("x.rs", "")]);
@@ -944,7 +932,7 @@ cfg-if = "1"
     assert_eq!(units.members.len(), 1);
     assert_eq!(units.members[0].dir.as_str(), "workspaces/w/app");
     assert!(units.outside_patches.is_empty());
-    let mut path_pkgs = std::vec::Vec::new();
+    let mut path_pkgs = Vec::new();
     for pkg in units.path_packages.iter() {
         path_pkgs.push((pkg.dir.as_str(), pkg.name.as_str(), pkg.version.as_ref().map(|v| v.as_str())));
     }
@@ -1268,7 +1256,7 @@ fn external_normal_dependency_classification_covers_sources_and_kinds() {
     };
     let (units, _) = tree.read("").expect("layout succeeds");
     let app_member = units.members.iter().find(|m| m.name.as_str() == "app").expect("app member");
-    let external_normal: std::vec::Vec<&str> = app_member
+    let external_normal: Vec<&str> = app_member
         .dependencies
         .iter()
         .filter(|dep| dep.is_external_normal())
@@ -1324,7 +1312,7 @@ fn bl_targets_auto_discover_and_default_to_blaze_edition() {
     assert_eq!(pkg.edition, edition::PackageEdition::BLAZE_DEFAULT);
     let lib = pkg.lib.as_ref().expect("lib.bl found");
     assert_eq!((lib.name.as_str(), lib.root.as_str(), lib.found), ("pkg", "pkg/src/lib.bl", true));
-    let bins: std::vec::Vec<(&str, &str)> = pkg.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).collect();
+    let bins: Vec<(&str, &str)> = pkg.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).collect();
     assert_eq!(
         bins,
         [
@@ -1333,7 +1321,7 @@ fn bl_targets_auto_discover_and_default_to_blaze_edition() {
             ("two", "pkg/src/bin/two.bl"),
         ]
     );
-    let extras: std::vec::Vec<(&str, &str)> = pkg.extras.iter().map(|e| (e.name.as_str(), e.root.as_str())).collect();
+    let extras: Vec<(&str, &str)> = pkg.extras.iter().map(|e| (e.name.as_str(), e.root.as_str())).collect();
     assert_eq!(
         extras,
         [
@@ -1468,7 +1456,7 @@ alias = { workspace = true, optional = true, features = ["extra"] }
             assert_eq!(dep.kind, DepKind::Build);
             assert_eq!(dep.target.as_ref().unwrap().as_str(), "cfg(unix)");
             assert!(dep.optional && !dep.default_features);
-            assert_eq!(dep.features.iter().map(|f| f.as_str()).collect::<std::vec::Vec<_>>(), ["base", "extra"]);
+            assert_eq!(dep.features.iter().map(|f| f.as_str()).collect::<Vec<_>>(), ["base", "extra"]);
             assert_eq!(app.features[0].enables[0].as_str(), "dep:alias");
         }
     }

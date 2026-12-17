@@ -1,5 +1,6 @@
 {
   "crate": "blaze-manifest",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 6,
   "last_pr": 4193,
@@ -136,6 +137,23 @@
         "crates/blaze-manifest/src/rustflags.rs",
         "crates/blaze-manifest/src/rustflags_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H440",
+      "severity": "P2",
+      "summary": "Use explicit alloc imports in manifest tests and isolate host filesystem access.",
+      "mechanism": "Keep production no_std and use the test build's implicit std for lock_ban_tests to avoid test_ambient_leak. Remove diagnostic prints and preserve the workspace scan and planted split assertion.",
+      "files": [
+        "crates/blaze-manifest/src/layout/meta_tests.rs",
+        "crates/blaze-manifest/src/layout/panic_tests.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/lib.rs",
+        "crates/blaze-manifest/src/lock.rs",
+        "crates/blaze-manifest/src/lock_ban_tests.rs",
+        "crates/blaze-manifest/src/names.rs",
+        "crates/blaze-manifest/src/rustflags_tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -157,6 +175,7 @@
     "H329 static six-rule review after #4162. Replaced metadata indexing and rustflags slicing, capped external reservations and added Lock::get_package for fallible lookup. The existing Lock::package still indexes by a caller-supplied LockId and can panic on invalid input. Its reference return type is used outside this lane, so zero-panic sign-off is incomplete. The layout already preserves edition::PackageEdition from #4159. Added direct and inherited tests for all six policy queries on blaze-2026.11, blaze-2027 and Rust 2015 through 2024, plus refusals for future and blaze-2028. No builds or tests ran.",
     "H341 static review. Scoped branded vectors now hold traversal scratch, patch buckets, target and duplicate discovery state, line offsets, native define names and rustflags selections. Removed copied patch and lock dependency lists. Public vectors, layout and raw data shared across calls, lock indexes, configuration and String::from_utf8 inputs retain allocator-owning Vec. Branded vectors cannot escape their scope and growing unbranded cap::Vec requires Blaze syntax. Production already had zero as casts. No compilation or tests ran.",
     "H358 static review of 17 source files after #4193. Removed seven map_err discards, four ignored directory lookup results and five test casts. Zero allow attributes, macro_rules definitions, legacy vector names, production casts, unwrap/expect calls or unchecked indexing. Lock::package still panics on an out-of-range ID by contract. Added two regression tests for error detail. No builds or tests ran.",
-    "H398 static review. Bootstrap imports blaze-manifest. Kept public signatures, including Lock::package used by external callers. Public result vectors, nested feature and artifact arrays, patch records and UTF-8 conversion buffers still use allocator-owning vectors. Added counting allocator cases for replaced listings, lock refusal, flag order and partial parsing. No builds or tests ran."
+    "H398 static review. Bootstrap imports blaze-manifest. Kept public signatures, including Lock::package used by external callers. Public result vectors, nested feature and artifact arrays, patch records and UTF-8 conversion buffers still use allocator-owning vectors. Added counting allocator cases for replaced listings, lock refusal, flag order and partial parsing. No builds or tests ran.",
+    "H440 static review. The parser and in-memory tests use core and alloc. The lock reader regression test still needs Rust std filesystem, path and I/O APIs to scan workspace sources. Blaze supplies bstd to tests, so a package-wide edition flip remains blocked. Lock::package retains its invalid-ID panic contract. No numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found."
   ]
 }
