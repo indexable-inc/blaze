@@ -1487,6 +1487,8 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::boxed::Box;
+    use alloc::format;
     use blaze_sim::{Broken, Config, Tape};
     use core::fmt;
 
@@ -1499,7 +1501,11 @@ mod tests {
         fn input(&self, slot: u16, values: &mut [f64]) {
             let mut rng = SplitMix64(self.0 ^ (u64::from(slot) << 48));
             for value in values {
-                *value = f64::from(u16::try_from(rng.below(2049)).expect("draw below 2049")) / 1024.0 - 1.0;
+                let draw = rng.below(2049);
+                let Ok(draw) = u16::try_from(draw) else {
+                    panic!("draw below 2049 exceeded u16: {draw}");
+                };
+                *value = f64::from(draw) / 1024.0 - 1.0;
             }
         }
 
@@ -1532,188 +1538,193 @@ mod tests {
         }
     }
 
-    fn eval_f64(graph: &MuGraph, seed: u64) -> Vec<f64> using alloc: Alloc<'_> {
-        let output = graph.output().unwrap();
-        let live = LinearGuard::new(live_nodes(graph, output).unwrap(), move |v: Vec<bool>| {
+    fn eval_f64(graph: &MuGraph, seed: u64) -> Result<Vec<f64>, MuGraphError> using alloc: Alloc<'_> {
+        let output = graph.output().ok_or(MuGraphError::ShapeMismatch)?;
+        let live = LinearGuard::new(live_nodes(graph, output)?, move |v: Vec<bool>| {
             v.drop_with(alloc);
         });
-        evaluate(graph, output, &live, &Reference(seed), 0).unwrap()
+        evaluate(graph, output, &live, &Reference(seed), 0)
     }
 
-    fn push(graph: &mut MuGraph, op: MuOp, shape: TensorShape) -> NodeId using alloc: Alloc<'_> {
-        graph.push_node(op, MemLevel::Global, shape.layout()).unwrap()
+    fn push(graph: &mut MuGraph, op: MuOp, shape: TensorShape) -> Result<NodeId, MuGraphError> using alloc: Alloc<'_> {
+        graph.push_node(op, MemLevel::Global, shape.layout())
     }
 
-    fn input(graph: &mut MuGraph, slot: u16, rows: u32, cols: u32) -> NodeId using alloc: Alloc<'_> {
+    fn input(graph: &mut MuGraph, slot: u16, rows: u32, cols: u32) -> Result<NodeId, MuGraphError> using alloc: Alloc<'_> {
         let shape = TensorShape { rows, cols };
         push(graph, MuOp::Input { slot, shape }, shape)
     }
 
-    fn attention_graph(width: u32) -> MuGraph using alloc: Alloc<'_> {
+    fn attention_graph(width: u32) -> Result<MuGraph, MuGraphError> using alloc: Alloc<'_> {
         let mut graph = LinearGuard::new(MuGraph::new(), |v: MuGraph| v.drop_with(alloc));
-        let q = input(&mut graph, 0, 3, 4);
-        let k = input(&mut graph, 1, 4, width);
-        let v = input(&mut graph, 2, width, 5);
+        let q = input(&mut graph, 0, 3, 4)?;
+        let k = input(&mut graph, 1, 4, width)?;
+        let v = input(&mut graph, 2, width, 5)?;
         let scores = TensorShape { rows: 3, cols: width };
-        let qk = push(&mut graph, MuOp::MatMul { lhs: q, rhs: k }, scores);
+        let qk = push(&mut graph, MuOp::MatMul { lhs: q, rhs: k }, scores)?;
         let qk = push(
             &mut graph,
             MuOp::ElemWise { op: ElemOp::Scale { numer: 1, denom: 4 }, lhs: qk, rhs: None },
             scores,
-        );
-        let lhs = push(&mut graph, MuOp::SoftMax { src: qk }, scores);
+        )?;
+        let lhs = push(&mut graph, MuOp::SoftMax { src: qk }, scores)?;
         let output = push(
             &mut graph,
             MuOp::MatMul { lhs, rhs: v },
             TensorShape { rows: 3, cols: 5 },
-        );
-        graph.set_output(output).unwrap();
-        LinearGuard::dismiss(graph)
+        )?;
+        graph.set_output(output)?;
+        Ok(LinearGuard::dismiss(graph))
     }
 
-    fn mlp_graph(width: u32) -> MuGraph using alloc: Alloc<'_> {
+    fn mlp_graph(width: u32) -> Result<MuGraph, MuGraphError> using alloc: Alloc<'_> {
         let mut graph = LinearGuard::new(MuGraph::new(), |v: MuGraph| v.drop_with(alloc));
-        let x = input(&mut graph, 0, width, width);
-        let w = input(&mut graph, 1, width, width);
-        let b = input(&mut graph, 2, 1, width);
+        let x = input(&mut graph, 0, width, width)?;
+        let w = input(&mut graph, 1, width, width)?;
+        let b = input(&mut graph, 2, 1, width)?;
         let shape = TensorShape { rows: width, cols: width };
-        let lhs = push(&mut graph, MuOp::MatMul { lhs: x, rhs: w }, shape);
-        let lhs = push(&mut graph, MuOp::ElemWise { op: ElemOp::Bias, lhs, rhs: Some(b) }, shape);
-        let output = push(&mut graph, MuOp::ElemWise { op: ElemOp::Silu, lhs, rhs: None }, shape);
-        graph.set_output(output).unwrap();
-        LinearGuard::dismiss(graph)
+        let lhs = push(&mut graph, MuOp::MatMul { lhs: x, rhs: w }, shape)?;
+        let lhs = push(&mut graph, MuOp::ElemWise { op: ElemOp::Bias, lhs, rhs: Some(b) }, shape)?;
+        let output = push(&mut graph, MuOp::ElemWise { op: ElemOp::Silu, lhs, rhs: None }, shape)?;
+        graph.set_output(output)?;
+        Ok(LinearGuard::dismiss(graph))
     }
 
-    fn reduce_graph(width: u32) -> MuGraph using alloc: Alloc<'_> {
+    fn reduce_graph(width: u32) -> Result<MuGraph, MuGraphError> using alloc: Alloc<'_> {
         let mut graph = LinearGuard::new(MuGraph::new(), |v: MuGraph| v.drop_with(alloc));
-        let src = input(&mut graph, 0, width, width);
+        let src = input(&mut graph, 0, width, width)?;
         let output = push(
             &mut graph,
             MuOp::Reduce { kind: ReduceKind::Sum, src, axis: 0 },
             TensorShape { rows: 1, cols: width },
-        );
-        graph.set_output(output).unwrap();
-        LinearGuard::dismiss(graph)
+        )?;
+        graph.set_output(output)?;
+        Ok(LinearGuard::dismiss(graph))
     }
 
-    fn reference_agrees(lhs: &MuGraph, rhs: &MuGraph, seed: u64, tolerance: f64) -> bool
+    fn reference_agrees(lhs: &MuGraph, rhs: &MuGraph, seed: u64, tolerance: f64) -> Result<bool, MuGraphError>
     using alloc: Alloc<'_> {
-        let left = LinearGuard::new(eval_f64(lhs, seed), move |v: Vec<f64>| v.drop_with(alloc));
-        let right = LinearGuard::new(eval_f64(rhs, seed), move |v: Vec<f64>| v.drop_with(alloc));
-        left.len() == right.len()
-            && left.iter().zip(right.iter()).all(|(&a, &b)| (a - b).abs() <= tolerance)
+        let left = LinearGuard::new(eval_f64(lhs, seed)?, move |v: Vec<f64>| v.drop_with(alloc));
+        let right = LinearGuard::new(eval_f64(rhs, seed)?, move |v: Vec<f64>| v.drop_with(alloc));
+        Ok(left.len() == right.len()
+            && left.iter().zip(right.iter()).all(|(&a, &b)| (a - b).abs() <= tolerance))
     }
 
     #[test]
-    fn attention_fusion_saves_roundtrips_on_all_three_targets() {
+    fn attention_fusion_saves_roundtrips_on_all_three_targets() -> Result<(), Box<dyn core::error::Error>> {
         let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
             for width in [3, 19] {
-                let graph = LinearGuard::new(attention_graph(width), move |v: MuGraph| v.drop_with(alloc));
+                let graph = LinearGuard::new(attention_graph(width)?, move |v: MuGraph| v.drop_with(alloc));
                 for target in [TargetModel::NVIDIA_SM90, TargetModel::APPLE_M4, TargetModel::CPU_NEON_SME] {
-                    let optimized = superoptimize_mugraph(&graph, &target, SuperoptBudget::RELEASE_DEFAULT)
-                        .unwrap();
+                    let optimized = superoptimize_mugraph(&graph, &target, SuperoptBudget::RELEASE_DEFAULT)?;
                     let optimized = LinearGuard::new(optimized, move |v: VerifiedMuGraph| v.drop_with(alloc));
                     assert!(optimized.stats().verified_equivalences > 0);
                     assert_eq!(optimized.stats().rejected_inequivalences, 0);
                     assert!(optimized.stats().global_mem_roundtrips_saved > 0);
-                    let cert = optimized.cert().unwrap();
+                    let cert = optimized.cert().ok_or("missing certificate")?;
                     assert_eq!(cert.trials, 3);
                     assert_eq!(cert.sound_bits(), u16::MAX);
                     let fused = optimized.graph();
-                    let output = fused.output().unwrap();
+                    let output = fused.output().ok_or("missing output")?;
                     assert!(matches!(
                         fused.ops()[output.index()],
                         MuOp::OnlineSoftMaxMatMul { tile_k, .. } if tile_k == target.matrix_tile_k
                     ));
-                    assert!(fused.layout(output).unwrap().check_bank_conflicts(4, target.bank_config()).is_ok());
+                    let layout = fused.layout(output).ok_or("missing output layout")?;
+                    assert!(layout.check_bank_conflicts(4, target.bank_config()).is_ok());
                     for seed in 0..8 {
-                        assert!(reference_agrees(&graph, fused, seed, 1e-9));
+                        assert!(reference_agrees(&graph, fused, seed, 1e-9)?);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn mlp_fusion_saves_roundtrips_and_disabled_search_does_no_work() {
+    fn mlp_fusion_saves_roundtrips_and_disabled_search_does_no_work() -> Result<(), MuGraphError> {
         let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
-            let graph = LinearGuard::new(mlp_graph(4), move |v: MuGraph| v.drop_with(alloc));
+            let graph = LinearGuard::new(mlp_graph(4)?, move |v: MuGraph| v.drop_with(alloc));
             let target = TargetModel::APPLE_M4;
-            let optimized = superoptimize_mugraph(&graph, &target, SuperoptBudget::RELEASE_DEFAULT)
-                .unwrap();
+            let optimized = superoptimize_mugraph(&graph, &target, SuperoptBudget::RELEASE_DEFAULT)?;
             let optimized = LinearGuard::new(optimized, move |v: VerifiedMuGraph| v.drop_with(alloc));
             assert!(optimized.stats().verified_equivalences > 0);
             assert_eq!(optimized.stats().global_mem_roundtrips_saved, 2);
-            assert!(reference_agrees(&graph, optimized.graph(), 83, 0.0));
+            assert!(reference_agrees(&graph, optimized.graph(), 83, 0.0)?);
 
-            let disabled = superoptimize_mugraph(&graph, &target, SuperoptBudget::DISABLED).unwrap();
+            let disabled = superoptimize_mugraph(&graph, &target, SuperoptBudget::DISABLED)?;
             let disabled = LinearGuard::new(disabled, move |v: VerifiedMuGraph| v.drop_with(alloc));
             assert_eq!(disabled.stats(), MuGraphStats::default());
             assert_eq!(disabled.cert(), None);
             assert_eq!(disabled.graph().ops(), graph.ops());
         }
+        Ok(())
     }
 
     #[test]
-    fn scale_association_carries_a_polynomial_bound() {
+    fn scale_association_carries_a_polynomial_bound() -> Result<(), Box<dyn core::error::Error>> {
         let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
             let mut graph = LinearGuard::new(MuGraph::new(), move |v: MuGraph| v.drop_with(alloc));
-            let lhs = input(&mut graph, 0, 3, 2);
-            let rhs = input(&mut graph, 1, 2, 5);
+            let lhs = input(&mut graph, 0, 3, 2)?;
+            let rhs = input(&mut graph, 1, 2, 5)?;
             let shape = TensorShape { rows: 3, cols: 5 };
-            let src = push(&mut graph, MuOp::MatMul { lhs, rhs }, shape);
+            let src = push(&mut graph, MuOp::MatMul { lhs, rhs }, shape)?;
             let scale = ElemOp::Scale { numer: -3, denom: 4 };
-            let output = push(&mut graph, MuOp::ElemWise { op: scale, lhs: src, rhs: None }, shape);
-            graph.set_output(output).unwrap();
+            let output = push(&mut graph, MuOp::ElemWise { op: scale, lhs: src, rhs: None }, shape)?;
+            graph.set_output(output)?;
             let optimized = superoptimize_mugraph(&graph, &TargetModel::APPLE_M4, SuperoptBudget {
                 max_candidates: 1,
                 schwartz_zippel_trials: 2,
                 ..SuperoptBudget::RELEASE_DEFAULT
-            }).unwrap();
+            })?;
             let optimized = LinearGuard::new(optimized, move |v: VerifiedMuGraph| v.drop_with(alloc));
-            let cert = optimized.cert().unwrap();
+            let cert = optimized.cert().ok_or("missing certificate")?;
             assert_eq!(cert.max_degree, 2);
             assert_eq!(cert.trials, 2);
             assert_eq!(cert.sound_bits(), 118);
             assert_eq!(optimized.stats().global_mem_roundtrips_saved, 1);
-            assert!(reference_agrees(&graph, optimized.graph(), 91, 1e-12));
+            assert!(reference_agrees(&graph, optimized.graph(), 91, 1e-12)?);
         }
+        Ok(())
     }
 
     #[test]
-    fn shared_staging_and_transpose_folding_remove_global_intermediates() {
+    fn shared_staging_and_transpose_folding_remove_global_intermediates() -> Result<(), Box<dyn core::error::Error>> {
         let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
             let target = TargetModel::APPLE_M4;
             let mut graph = LinearGuard::new(MuGraph::new(), move |v: MuGraph| v.drop_with(alloc));
-            let src = input(&mut graph, 0, 4, 4);
-            let rhs = input(&mut graph, 1, 4, 5);
+            let src = input(&mut graph, 0, 4, 4)?;
+            let rhs = input(&mut graph, 1, 4, 5)?;
             let row = TensorShape { rows: 1, cols: 4 };
-            let lhs = push(&mut graph, MuOp::Reduce { kind: ReduceKind::Sum, src, axis: 0 }, row);
+            let lhs = push(&mut graph, MuOp::Reduce { kind: ReduceKind::Sum, src, axis: 0 }, row)?;
             let shape = TensorShape { rows: 1, cols: 5 };
-            let product = push(&mut graph, MuOp::MatMul { lhs, rhs }, shape);
-            let transposed = push(&mut graph, MuOp::Transpose { src: product }, shape.transposed());
-            let output = push(&mut graph, MuOp::Transpose { src: transposed }, shape);
-            graph.set_output(output).unwrap();
-            let optimized = superoptimize_mugraph(&graph, &target, SuperoptBudget::RELEASE_DEFAULT)
-                .unwrap();
+            let product = push(&mut graph, MuOp::MatMul { lhs, rhs }, shape)?;
+            let transposed = push(&mut graph, MuOp::Transpose { src: product }, shape.transposed())?;
+            let output = push(&mut graph, MuOp::Transpose { src: transposed }, shape)?;
+            graph.set_output(output)?;
+            let optimized = superoptimize_mugraph(&graph, &target, SuperoptBudget::RELEASE_DEFAULT)?;
             let optimized = LinearGuard::new(optimized, move |v: VerifiedMuGraph| v.drop_with(alloc));
             assert_eq!(optimized.stats().global_mem_roundtrips_saved, 3);
             let fused = optimized.graph();
-            let stage = fused.ops().iter().position(|op| matches!(op, MuOp::TileSplit { .. })).unwrap();
-            let stage = NodeId(u32::try_from(stage).expect("node index"));
+            let stage = fused.ops().iter()
+                .position(|op| matches!(op, MuOp::TileSplit { .. }))
+                .ok_or("missing tile split")?;
+            let stage = NodeId::from_index(stage)?;
             assert_eq!(fused.level(stage), Some(MemLevel::Shared));
-            assert!(fused.layout(stage).unwrap().check_bank_conflicts(4, target.bank_config()).is_ok());
+            let layout = fused.layout(stage).ok_or("missing stage layout")?;
+            assert!(layout.check_bank_conflicts(4, target.bank_config()).is_ok());
             assert!(fused.ops().iter().all(|op| !matches!(op, MuOp::Transpose { .. })));
-            assert!(reference_agrees(&graph, fused, 17, 0.0));
+            assert!(reference_agrees(&graph, fused, 17, 0.0)?);
         }
+        Ok(())
     }
 
     #[derive(Debug)]
@@ -1742,12 +1753,16 @@ mod tests {
         let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         let seed = tape.range(0..u64::MAX, "tensor and field seed");
-        let width = u32::try_from(tape.range(2..7, "square tensor width")).expect("bounded draw");
-        let tokens = u32::try_from(tape.range(17..24, "attention tokens")).expect("bounded draw");
+        let width = u32::try_from(tape.range(2..7, "square tensor width"))
+            .map_err(|e| Broken::Harness(format!("bounded draw: {e}")))?;
+        let tokens = u32::try_from(tape.range(17..24, "attention tokens"))
+            .map_err(|e| Broken::Harness(format!("bounded draw: {e}")))?;
+        let harness = |error: MuGraphError| Broken::Harness(format!("MuGraph: {error}"));
         with alloc = alloc {
-            let attention = LinearGuard::new(attention_graph(tokens), move |v: MuGraph| v.drop_with(alloc));
-            let mlp = LinearGuard::new(mlp_graph(width), move |v: MuGraph| v.drop_with(alloc));
-            let reduction = LinearGuard::new(reduce_graph(width), move |v: MuGraph| v.drop_with(alloc));
+            let release = move |v: MuGraph| v.drop_with(alloc);
+            let attention = LinearGuard::new(attention_graph(tokens).map_err(harness)?, release);
+            let mlp = LinearGuard::new(mlp_graph(width).map_err(harness)?, release);
+            let reduction = LinearGuard::new(reduce_graph(width).map_err(harness)?, release);
             let target = TargetModel::APPLE_M4;
             let policy = TilePolicy::for_target(&target);
             let budget = SuperoptBudget { seed, ..SuperoptBudget::RELEASE_DEFAULT };
@@ -1756,7 +1771,7 @@ mod tests {
                 (&*reduction, plant, ControlFinding::ReductionAxisRejected),
                 (&*attention, SuperoptPlant::None, ControlFinding::ReferenceMismatch),
             ] {
-                let result = search(graph, &target, policy, budget, injected).unwrap();
+                let result = search(graph, &target, policy, budget, injected).map_err(harness)?;
                 let result = LinearGuard::new(result, move |v: VerifiedMuGraph| v.drop_with(alloc));
                 if result.stats().rejected_inequivalences > 0 {
                     if result.graph().ops() != graph.ops() {
@@ -1764,7 +1779,7 @@ mod tests {
                     }
                     return Err(Broken::Oracle(finding));
                 }
-                if !reference_agrees(graph, result.graph(), seed, 1e-9) {
+                if !reference_agrees(graph, result.graph(), seed, 1e-9).map_err(harness)? {
                     return Err(Broken::Oracle(ControlFinding::ReferenceMismatch));
                 }
             }

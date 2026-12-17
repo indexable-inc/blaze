@@ -5,6 +5,8 @@ description: "How blaze tests and formally verifies its own code, the one home f
 
 # Testing blaze
 
+Under `edition = "blaze-2026.11"` and later, **both production and test code ban `.unwrap()` and `.expect()`** — use `?` in `Result`-returning tests, `let Ok(x) = ... else { ... }`, `assert_eq!`, or typed index iterators, and never replace `i as u32` with `u32::try_from(i).unwrap()`.
+
 ## Fast standalone checks while a package is being checked
 
 If `blaze test path.rs` reports a passing test but exits 125 with `is not a directory`

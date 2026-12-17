@@ -187,7 +187,9 @@ fn reflection_visits_nested_nominal_arguments_once() {
     let nodes = [PNode::Adt(ItemKey(7), List::EMPTY), PNode::Ref(Mutbl::Not, PTy(0))];
     let args = [PTy(1), PTy(1), PTy(0)];
     let ground = PTys::flat(&nodes, &args);
-    let owners = reflected_arguments(List { start: 0, len: 3 }, ground, alloc).ok().unwrap();
+    let Ok(owners) = reflected_arguments(List { start: 0, len: 3 }, ground, alloc) else {
+        panic!("expected the nominal argument walk to succeed");
+    };
     assert_eq!(owners.as_slice(), &[ItemKey(7)]);
     assert!(reflected_arguments(List { start: 0, len: 4 }, ground, alloc).is_err());
     let cycle = [PNode::Slice(PTy(0))];
@@ -5792,50 +5794,51 @@ pub(crate) fn value_of_planted<'a, W: ConstWorld, L: Layout, A: Allocator + Copy
 
 #[cfg(test)]
 #[test]
-fn vtable_projection_names_do_not_overlap_trait_keys() {
+fn vtable_projection_names_do_not_overlap_trait_keys() -> Result<(), blaze_typeck::CheckError> {
     let world = crate::fixture::World::new();
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = crate::Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
-    let concrete = ground.intern(PNode::Bool).unwrap();
-    let principal = ground.intern(PNode::ExTrait(ItemKey(7), List::EMPTY)).unwrap();
+    let concrete = ground.intern(PNode::Bool)?;
+    let principal = ground.intern(PNode::ExTrait(ItemKey(7), List::EMPTY))?;
     let mut object = |trait_, name| {
-        let proj = ground.intern(PNode::ExProj { trait_, name, args: List::EMPTY, term: concrete }).unwrap();
-        ground.dynamic(&[principal, proj]).unwrap()
+        let proj = ground.intern(PNode::ExProj { trait_, name, args: List::EMPTY, term: concrete })?;
+        ground.dynamic(&[principal, proj])
     };
     // Both packed payloads used to be (3 << 64) + 9.
-    let a = object(ItemKey((1u128 << 64) + 9), Name(2));
-    let b = object(ItemKey((2u128 << 64) + 9), Name(1));
+    let a = object(ItemKey((1u128 << 64) + 9), Name(2))?;
+    let b = object(ItemKey((2u128 << 64) + 9), Name(1))?;
     let mut machine = Machine::new(&world, &mut layout, &mut ground, Limits::DEFAULT, alloc, &mut codes.work);
     let Ok(first) = machine.const_vtable(concrete, a) else { panic!("expected a projection vtable") };
     let Ok(second) = machine.const_vtable(concrete, b) else { panic!("expected a projection vtable") };
     assert_ne!(first.key, second.key);
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn a_principal_vtable_cannot_prove_other_existential_predicates() {
+fn a_principal_vtable_cannot_prove_other_existential_predicates() -> Result<(), blaze_typeck::CheckError> {
     let world = crate::fixture::World::new();
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = crate::Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
-    let concrete = ground.intern(PNode::Bool).unwrap();
+    let concrete = ground.intern(PNode::Bool)?;
     let principal = ItemKey(7);
-    let tr = ground.intern(PNode::ExTrait(principal, List::EMPTY)).unwrap();
-    let auto = ground.intern(PNode::ExAuto(ItemKey(8))).unwrap();
+    let tr = ground.intern(PNode::ExTrait(principal, List::EMPTY))?;
+    let auto = ground.intern(PNode::ExAuto(ItemKey(8)))?;
     let proj = ground.intern(PNode::ExProj {
         trait_: principal, name: Name(1), args: List::EMPTY, term: concrete,
-    }).unwrap();
+    })?;
     let mut object = |predicates: &[PTy]| {
-        let list = ground.intern_list(predicates).unwrap();
-        ground.intern(PNode::Dynamic(list)).unwrap()
+        let list = ground.intern_list(predicates)?;
+        ground.intern(PNode::Dynamic(list))
     };
-    let plain = object(&[tr]);
-    let auto_only = object(&[auto]);
-    let with_auto = object(&[tr, auto]);
-    let with_proj = object(&[tr, proj]);
+    let plain = object(&[tr])?;
+    let auto_only = object(&[auto])?;
+    let with_auto = object(&[tr, auto])?;
+    let with_proj = object(&[tr, proj])?;
     let mut machine = Machine::new(&world, &mut layout, &mut ground, Limits::DEFAULT, alloc, &mut codes.work);
     let Ok(named) = machine.const_vtable(concrete, plain) else { panic!("expected a principal vtable") };
     let Ok(ptr) = machine.vtable_ptr(named) else { panic!("expected a registered vtable") };
@@ -5857,7 +5860,7 @@ fn a_principal_vtable_cannot_prove_other_existential_predicates() {
 
     // Reload with no live vtable registrations. A raw pointer may have a
     // null data word, so only its metadata needs a relocation here.
-    let ty = machine.ground.intern(PNode::Ptr(Mutbl::Not, with_auto)).unwrap();
+    let ty = machine.ground.intern(PNode::Ptr(Mutbl::Not, with_auto))?;
     let Ok(bounded) = machine.const_vtable(concrete, with_auto) else { panic!("expected a bounded vtable") };
     let Ok(p) = machine.vtable_ptr(bounded) else { panic!("expected a registered vtable") };
     let value = Val::Pair(Pair::of(Scalar::Int(0), Scalar::Ptr(p)));
@@ -5866,7 +5869,9 @@ fn a_principal_vtable_cannot_prove_other_existential_predicates() {
     let Ok(mut record) = machine.intern(key, checked) else { panic!("expected a pointer record") };
     machine.work.reset(Limits::DEFAULT.memory);
     let Ok(root) = machine.decode(&record, None) else { panic!("expected a decoded pointer") };
-    let meta = machine.work.mem.read(Pointer { alloc: root, offset: PTR }, PTR).unwrap();
+    let Ok(meta) = machine.work.mem.read(Pointer { alloc: root, offset: PTR }, PTR) else {
+        panic!("expected decoded vtable metadata");
+    };
     assert!(matches!(machine.dyn_vtable(with_auto, meta), Ok(vt) if vt == named.vtable));
     assert!(machine.dyn_vtable(with_proj, meta).is_err());
 
@@ -5881,11 +5886,12 @@ fn a_principal_vtable_cannot_prove_other_existential_predicates() {
     assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed {
         what: "a record's vtable key disagrees with its object",
     }))));
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn record_readers_reject_invalid_masks_layout_and_metadata_order() {
+fn record_readers_reject_invalid_masks_layout_and_metadata_order() -> Result<(), blaze_typeck::CheckError> {
     // A relocation can carry an arbitrary offset, including one whose
     // exclusive end cannot be represented by the host.
     assert!(matches!(word(&[0; 8], u64::MAX), Err(Stop::Refused(Refusal::Malformed { .. }))));
@@ -5897,8 +5903,8 @@ fn record_readers_reject_invalid_masks_layout_and_metadata_order() {
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = crate::Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
-    let result = eval_len(&world, &mut layout, &mut codes, item, &mut ground, Limits::DEFAULT, alloc).unwrap();
-    let Answer::Done((42, mut record)) = result else { panic!("expected a length of 42") };
+    let result = eval_len(&world, &mut layout, &mut codes, item, &mut ground, Limits::DEFAULT, alloc);
+    let Ok(Answer::Done((42, mut record))) = result else { panic!("expected a length of 42") };
 
     let mut machine = Machine::new(&world, &mut layout, &mut ground, Limits::DEFAULT, alloc, &mut codes.work);
     for second in [ItemKey(1), ItemKey(2)] {
@@ -5920,7 +5926,7 @@ fn record_readers_reject_invalid_masks_layout_and_metadata_order() {
         what: "a record with unsorted or duplicate function keys",
     }))));
     record.fns.clear();
-    let ty = machine.ground.intern(PNode::Bool).unwrap();
+    let ty = machine.ground.intern(PNode::Bool)?;
     let id = ConstTypeId { bits: 1, target: TypeIdTarget::Ty(ty) };
     record.type_ids.push(id);
     record.type_ids.push(id);
@@ -5943,4 +5949,5 @@ fn record_readers_reject_invalid_masks_layout_and_metadata_order() {
     assert!(matches!(len_of(&record, 4), Err(Refusal::Malformed { .. })));
     record.data.allocs.clear();
     assert!(matches!(crate::fixture::int_of(&record), Err(Refusal::Malformed { .. })));
+    Ok(())
 }

@@ -828,11 +828,11 @@ mod tests {
     use super::{Memory, Origin, PTR, Pointer, Refusal, Scalar};
 
     #[test]
-    fn invalid_ranges_do_not_wrap_or_modify_memory() {
+    fn invalid_ranges_do_not_wrap_or_modify_memory() -> Result<(), Refusal<'static>> {
         let mut mem = Memory::new_in(u64::MAX, blaze_own::testing::heap().alloc());
         assert!(matches!(mem.allocate(u64::MAX, 0, true, Origin::Data), Err(Refusal::MemoryLimit { .. })));
         assert_eq!(mem.live_bytes(), 0);
-        let id = mem.allocate(17, 0, true, Origin::Data).unwrap();
+        let id = mem.allocate(17, 0, true, Origin::Data)?;
         let p = Pointer { alloc: id, offset: 0 };
         let mut prefix = [1; 3];
         assert_eq!(mem.zero_unwritten(id, &mut prefix), Ok(()));
@@ -840,88 +840,91 @@ mod tests {
         let mut oversized = [1; 18];
         assert!(matches!(mem.zero_unwritten(id, &mut oversized), Err(Refusal::OutOfBounds { .. })));
         assert_eq!(oversized, [1; 18]);
-        mem.fill(id, &[1; 17], &[(0, id)]).unwrap();
+        mem.fill(id, &[1; 17], &[(0, id)])?;
         assert!(matches!(mem.read(p.at(u64::MAX).at(1), 1), Err(Refusal::OutOfBounds { .. })));
         assert_eq!(mem.read(p.at(1), 0), Ok(Scalar::Int(0)));
         assert!(matches!(mem.write(p, 17, Scalar::Int(0)), Err(Refusal::Malformed { .. })));
         assert!(matches!(mem.fill(id, &[0; 17], &[(0, id), (7, id)]), Err(Refusal::Malformed { .. })));
-        assert_eq!(mem.relocs(id).unwrap(), &[(0, id)]);
-        assert_eq!(mem.bytes(id).unwrap(), &[1; 17]);
-        mem.fill(id, &[1; 17], &[]).unwrap();
+        assert_eq!(mem.relocs(id)?, &[(0, id)]);
+        assert_eq!(mem.bytes(id)?, &[1; 17]);
+        mem.fill(id, &[1; 17], &[])?;
         assert!(matches!(mem.read(p, 17), Err(Refusal::Malformed { .. })));
         mem.kill(id);
         assert_eq!(mem.zero_unwritten(id, &mut prefix), Err(Refusal::Dangling));
         mem.reset(17);
         assert!(matches!(mem.zero_unwritten(id, &mut prefix), Err(Refusal::Malformed { .. })));
         assert!(matches!(mem.relocs(id), Err(Refusal::Malformed { .. })));
+        Ok(())
     }
 
     #[test]
-    fn record_mask_preserves_pointer_fragments_and_cross_word_slots() {
+    fn record_mask_preserves_pointer_fragments_and_cross_word_slots() -> Result<(), Refusal<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut mem = Memory::new_in(4096, alloc);
-        let target = mem.allocate(3, 0, false, Origin::Data).unwrap();
-        let src = mem.allocate(69, 0, true, Origin::Data).unwrap();
+        let target = mem.allocate(3, 0, false, Origin::Data)?;
+        let src = mem.allocate(69, 0, true, Origin::Data)?;
         let base = Pointer { alloc: src, offset: 0 };
         let value = Scalar::Ptr(Pointer { alloc: target, offset: 1 });
-        mem.write(base, PTR, value).unwrap();
-        mem.write(base, 1, Scalar::Int(42)).unwrap();
-        mem.write(base.at(60), PTR, value).unwrap();
-        let mask = mem.init_mask(src, alloc).unwrap();
+        mem.write(base, PTR, value)?;
+        mem.write(base, 1, Scalar::Int(42))?;
+        mem.write(base.at(60), PTR, value)?;
+        let mask = mem.init_mask(src, alloc)?;
         assert_eq!(mask.as_slice(), &[1 | (15u64 << 60), 15]);
         let mut bytes = [0; 69];
-        bytes.copy_from_slice(mem.bytes(src).unwrap());
+        bytes.copy_from_slice(mem.bytes(src)?);
         assert_eq!(mem.zero_unwritten(src, &mut bytes), Ok(()));
-        let dst = mem.allocate(69, 0, false, Origin::Data).unwrap();
+        let dst = mem.allocate(69, 0, false, Origin::Data)?;
         let out = Pointer { alloc: dst, offset: 0 };
-        mem.fill_masked(dst, &bytes, &[(60, target)], &mask).unwrap();
+        mem.fill_masked(dst, &bytes, &[(60, target)], &mask)?;
         assert_eq!(mem.read(out, 1), Ok(Scalar::Int(42)));
         assert_eq!(mem.read_bytes(out.at(1), 1), Err(Refusal::Uninit { offset: 1 }));
         assert_eq!(mem.read(out.at(60), PTR), Ok(value));
         assert_eq!(mem.read(out.at(68), 1), Err(Refusal::Uninit { offset: 68 }));
         assert_eq!(mem.read(base.at(60), PTR), Ok(value));
         assert!(matches!(mem.fill_masked(dst, &bytes, &[(60, target)], &[u64::MAX, 0]), Err(Refusal::Malformed { .. })));
+        Ok(())
     }
 
     #[test]
-    fn record_mask_distinguishes_empty_unwritten_and_zero() {
+    fn record_mask_distinguishes_empty_unwritten_and_zero() -> Result<(), Refusal<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut mem = Memory::new_in(4096, alloc);
-        let empty = mem.allocate(0, 0, false, Origin::Data).unwrap();
-        assert!(mem.init_mask(empty, alloc).unwrap().is_empty());
-        mem.fill_masked(empty, &[], &[], &[]).unwrap();
-        let id = mem.allocate(64, 0, false, Origin::Data).unwrap();
+        let empty = mem.allocate(0, 0, false, Origin::Data)?;
+        assert!(mem.init_mask(empty, alloc)?.is_empty());
+        mem.fill_masked(empty, &[], &[], &[])?;
+        let id = mem.allocate(64, 0, false, Origin::Data)?;
         let p = Pointer { alloc: id, offset: 0 };
-        let mask = mem.init_mask(id, alloc).unwrap();
-        mem.fill_masked(id, &[0; 64], &[], &[u64::MAX]).unwrap();
+        let mask = mem.init_mask(id, alloc)?;
+        mem.fill_masked(id, &[0; 64], &[], &[u64::MAX])?;
         assert_eq!(mem.read(p, 1), Ok(Scalar::Int(0)));
-        mem.fill_masked(id, &[0; 64], &[], &mask).unwrap();
+        mem.fill_masked(id, &[0; 64], &[], &mask)?;
         assert_eq!(mem.read(p, 1), Err(Refusal::Uninit { offset: 0 }));
         assert!(matches!(mem.fill_masked(id, &[0; 64], &[], &[]), Err(Refusal::Malformed { .. })));
+        Ok(())
     }
 
     #[test]
-    fn partial_writes_invalidate_every_remaining_pointer_byte() {
+    fn partial_writes_invalidate_every_remaining_pointer_byte() -> Result<(), Refusal<'static>> {
         let mut mem = Memory::new_in(4096, blaze_own::testing::heap().alloc());
-        let target = mem.allocate(8, 3, false, Origin::Data).unwrap();
+        let target = mem.allocate(8, 3, false, Origin::Data)?;
         let value = Scalar::Ptr(Pointer { alloc: target, offset: 3 });
-        let buf = mem.allocate(48, 3, true, Origin::Local).unwrap();
+        let buf = mem.allocate(48, 3, true, Origin::Local)?;
         let base = Pointer { alloc: buf, offset: 0 };
         for at in [0u64, 8, 16, 24, 32, 40] {
-            mem.write(base.at(at), PTR, value).unwrap();
+            mem.write(base.at(at), PTR, value)?;
         }
 
-        mem.write(base, 1, Scalar::Int(0x12)).unwrap();
-        mem.deinit(base.at(8), 1).unwrap();
-        mem.memset(base.at(16), 1, 0x34).unwrap();
-        mem.copy(base, base.at(24), 1).unwrap();
+        mem.write(base, 1, Scalar::Int(0x12))?;
+        mem.deinit(base.at(8), 1)?;
+        mem.memset(base.at(16), 1, 0x34)?;
+        mem.copy(base, base.at(24), 1)?;
         assert_eq!(mem.read(base, 1), Ok(Scalar::Int(0x12)));
         assert_eq!(mem.read(base.at(8), 1), Err(Refusal::Uninit { offset: 8 }));
         assert_eq!(mem.read(base.at(16), 1), Ok(Scalar::Int(0x34)));
         assert_eq!(mem.read(base.at(24), 1), Ok(Scalar::Int(0x12)));
 
         // Straddle two slots, leaving a four-byte fragment on each side.
-        mem.write(base.at(36), PTR, value).unwrap();
+        mem.write(base.at(36), PTR, value)?;
         assert_eq!(mem.read(base.at(36), PTR), Ok(value));
         for (start, end) in [(1u64, 8u64), (9, 16), (17, 24), (25, 32), (32, 36), (44, 48)] {
             for offset in start..end {
@@ -929,21 +932,23 @@ mod tests {
                 assert_eq!(mem.read_bytes(base.at(offset), 1), Err(Refusal::Uninit { offset }));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn overlapping_copy_reads_pointer_before_invalidating_its_fragment() {
+    fn overlapping_copy_reads_pointer_before_invalidating_its_fragment() -> Result<(), Refusal<'static>> {
         let mut mem = Memory::new_in(4096, blaze_own::testing::heap().alloc());
-        let buf = mem.allocate(16, 3, true, Origin::Local).unwrap();
+        let buf = mem.allocate(16, 3, true, Origin::Local)?;
         let base = Pointer { alloc: buf, offset: 0 };
         let value = Scalar::Ptr(base.at(7));
-        mem.write(base, PTR, value).unwrap();
-        mem.write(base.at(8), 4, Scalar::Int(0x1234_5678)).unwrap();
+        mem.write(base, PTR, value)?;
+        mem.write(base.at(8), 4, Scalar::Int(0x1234_5678))?;
 
-        mem.copy(base, base.at(4), 12).unwrap();
+        mem.copy(base, base.at(4), 12)?;
         assert_eq!(mem.read(base, 4), Err(Refusal::Uninit { offset: 0 }));
         assert_eq!(mem.read_bytes(base, 4), Err(Refusal::Uninit { offset: 0 }));
         assert_eq!(mem.read(base.at(4), PTR), Ok(value));
         assert_eq!(mem.read(base.at(12), 4), Ok(Scalar::Int(0x1234_5678)));
+        Ok(())
     }
 }

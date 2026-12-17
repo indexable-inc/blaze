@@ -7,6 +7,16 @@
   "last_pr": 4098,
   "fixed": [
     {
+      "lane": "H496",
+      "severity": "P2",
+      "summary": "Remove 820 panicking method calls from ECS tests, including 664 in tests.rs and 156 in query_dsl.rs.",
+      "mechanism": "Fallible tests propagate errors with ?, report missing values explicitly and check expected failures directly. The changes cover 813 expect, 4 unwrap and 3 unwrap_err calls. All were under cfg(test). Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-ecs/src/tests.rs",
+        "crates/blaze-ecs/src/query_dsl.rs"
+      ]
+    },
+    {
       "lane": "H419",
       "severity": "P1",
       "summary": "Drain linear buffers with guarded pops, stream reflected batches and allocate observer callbacks fallibly.",

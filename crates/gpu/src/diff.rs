@@ -6447,16 +6447,16 @@ fn empty_loop_nests_consume_gradient_work_budget() {
 }
 
 #[test]
-fn primal_bitcasts_preserve_nan_payloads_and_signed_zero() {
+fn primal_bitcasts_preserve_nan_payloads_and_signed_zero() -> Result<(), DiffError> {
     for bits in [0xffc0_1234u32, 0x8000_0000, 0x7f80_0000] {
         let input = [IrExpr::LitU32(bits)];
         let float = [IrExpr::Call("asfloat", &input)];
         let mut arena = DiffArena::new();
         let env = TypeEnv::new();
-        let value = arena.lower_expr(&float[0], &env).unwrap();
+        let value = arena.lower_expr(&float[0], &env)?;
         assert_eq!(arena.ty(value), Ok(IrTy::F32));
-        let unsigned = arena.lower_expr(&IrExpr::Call("asuint", &float), &env).unwrap();
-        let signed = arena.lower_expr(&IrExpr::Call("asint", &float), &env).unwrap();
+        let unsigned = arena.lower_expr(&IrExpr::Call("asuint", &float), &env)?;
+        let signed = arena.lower_expr(&IrExpr::Call("asint", &float), &env)?;
         assert_eq!(arena.ty(unsigned), Ok(IrTy::U32));
         assert_eq!(arena.ty(signed), Ok(IrTy::I32));
         assert_eq!(arena.eval(unsigned, &[]), Ok(EvalVal::U32(bits)));
@@ -6466,37 +6466,39 @@ fn primal_bitcasts_preserve_nan_payloads_and_signed_zero() {
             (DiffLang::Wgsl, "bitcast<u32>(bitcast<f32>("),
         ] {
             let mut out = StackWriter::<64>::new();
-            arena.emit_expr(lang, unsigned, &mut out).unwrap();
+            arena.emit_expr(lang, unsigned, &mut out)?;
             assert!(out.as_str().starts_with(prefix));
         }
     }
+    Ok(())
 }
 
 #[test]
-fn cpu_primal_numeric_edges() {
+fn cpu_primal_numeric_edges() -> Result<(), DiffError> {
     use EvalVal::{F32, I32, U32};
     let mut arena = DiffArena::new();
-    let zero = arena.lit_i32(0).unwrap();
-    let div = arena.binary(IrBinOp::Div, zero, zero).unwrap();
+    let zero = arena.lit_i32(0)?;
+    let div = arena.binary(IrBinOp::Div, zero, zero)?;
     assert!(arena.eval(div, &[]).is_err());
-    let rhs = arena.binary(IrBinOp::Eq, div, zero).unwrap();
+    let rhs = arena.binary(IrBinOp::Eq, div, zero)?;
     for (op, skip) in [(IrBinOp::And, false), (IrBinOp::Or, true)] {
-        let lhs = arena.lit_bool(skip).unwrap();
-        let guarded = arena.binary(op, lhs, rhs).unwrap();
+        let lhs = arena.lit_bool(skip)?;
+        let guarded = arena.binary(op, lhs, rhs)?;
         assert_eq!(arena.eval(guarded, &[]), Ok(EvalVal::Bool(skip)));
-        let equal = arena.binary(IrBinOp::Eq, guarded, lhs).unwrap();
-        let unequal = arena.binary(IrBinOp::Ne, guarded, lhs).unwrap();
+        let equal = arena.binary(IrBinOp::Eq, guarded, lhs)?;
+        let unequal = arena.binary(IrBinOp::Ne, guarded, lhs)?;
         assert_eq!(arena.eval(equal, &[]), Ok(EvalVal::Bool(true)));
         assert_eq!(arena.eval(unequal, &[]), Ok(EvalVal::Bool(false)));
-        let other = arena.lit_bool(!skip).unwrap();
-        let required = arena.binary(op, other, rhs).unwrap();
+        let other = arena.lit_bool(!skip)?;
+        let required = arena.binary(op, other, rhs)?;
         assert!(arena.eval(required, &[]).is_err());
     }
-    assert_eq!(eval_binary(IrBinOp::Div, I32(i32::MIN), I32(-1)).unwrap(), I32(i32::MIN));
-    assert_eq!(eval_binary(IrBinOp::Shr, I32(-2), U32(33)).unwrap(), I32(-1));
-    assert_eq!(eval_binary(IrBinOp::Shl, U32(1), U32(32)).unwrap(), U32(1));
-    assert_eq!(eval_call("fma", &[F32(f32::MAX), F32(2.0), F32(-f32::MAX)]).unwrap(), F32(f32::MAX));
+    assert_eq!(eval_binary(IrBinOp::Div, I32(i32::MIN), I32(-1))?, I32(i32::MIN));
+    assert_eq!(eval_binary(IrBinOp::Shr, I32(-2), U32(33))?, I32(-1));
+    assert_eq!(eval_binary(IrBinOp::Shl, U32(1), U32(32))?, U32(1));
+    assert_eq!(eval_call("fma", &[F32(f32::MAX), F32(2.0), F32(-f32::MAX)])?, F32(f32::MAX));
     assert!(eval_construct(IrTy::Vec3, &[F32(1.0), F32(2.0)]).is_err());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6592,9 +6594,9 @@ mod tests {
     }
 
     #[test]
-    fn poly_trig_msl_wgsl_emission_and_cpu_oracle() {
+    fn poly_trig_msl_wgsl_emission_and_cpu_oracle() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&poly_trig::IR, "x", &mut msl).expect("MSL poly_trig grad");
+        emit_msl_symbolic_grad(&poly_trig::IR, "x", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(msl_s.contains("float d_poly_trig_d_x(float x)"), "bad MSL signature:\n{msl_s}");
         assert!(msl_s.contains("cos("), "missing cos in derivative:\n{msl_s}");
@@ -6604,7 +6606,7 @@ mod tests {
         assert!(!msl_s.contains("+ 0.0f"), "dead + 0.0f left in MSL:\n{msl_s}");
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_wgsl_symbolic_grad(&poly_trig::IR, "x", &mut wgsl).expect("WGSL poly_trig grad");
+        emit_wgsl_symbolic_grad(&poly_trig::IR, "x", &mut wgsl)?;
         let wgsl_s = wgsl.as_str();
         assert!(
             wgsl_s.contains("fn d_poly_trig_d_x(x: f32) -> f32"),
@@ -6613,22 +6615,21 @@ mod tests {
 
         let h = 1e-3_f32;
         for &x in &[-1.25_f32, -0.3, 0.0, 0.75, 1.9] {
-            let sym = eval_symbolic_grad_fn(&poly_trig::IR, "x", &[("x", EvalVal::F32(x))])
-                .expect("eval poly_trig grad")
+            let sym = eval_symbolic_grad_fn(&poly_trig::IR, "x", &[("x", EvalVal::F32(x))])?
                 .as_f32()
-                .unwrap();
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let exact = 3.0 * x * x + 2.0 * cos(2.0 * x) + sin(x);
             let fd = (poly_trig(x + h) - poly_trig(x - h)) / (2.0 * h);
             assert!((sym - exact).abs() < 1e-5, "at x={x}: sym={sym} exact={exact}");
             assert!((sym - fd).abs() < 1e-3, "at x={x}: sym={sym} fd={fd}");
         }
+        Ok(())
     }
 
     #[test]
-    fn fresnel_schlick_symbolic_grad_and_jvp_match_fd() {
+    fn fresnel_schlick_symbolic_grad_and_jvp_match_fd() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_diff_helper(&fresnel_schlick::IR, "cos_t", Some("d_fresnel_d_cos_t"), &mut msl)
-            .expect("MSL fresnel grad");
+        emit_msl_diff_helper(&fresnel_schlick::IR, "cos_t", Some("d_fresnel_d_cos_t"), &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 d_fresnel_d_cos_t(float cos_t, float3 f0)"),
@@ -6638,7 +6639,7 @@ mod tests {
         assert!(!msl_s.contains("+ 0.0f"), "unfolded zero add:\n{msl_s}");
 
         let mut jvp = StackWriter::<4096>::new();
-        emit_msl_symbolic_jvp(&fresnel_schlick::IR, &mut jvp).expect("MSL fresnel JVP");
+        emit_msl_symbolic_jvp(&fresnel_schlick::IR, &mut jvp)?;
         assert!(
             jvp.as_str()
                 .contains("float3 jvp_fresnel_schlick(float cos_t, float3 f0, float d_cos_t, float3 d_f0)"),
@@ -6653,20 +6654,20 @@ mod tests {
                 &fresnel_schlick::IR,
                 "cos_t",
                 &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
-            )
-            .expect("eval fresnel grad")
+            )?
             .as_vec3()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
             let fd = (fresnel_schlick(cos_t + h, f0) - fresnel_schlick(cos_t - h, f0)) / (2.0 * h);
             let err = vec3_err(sym, fd);
             assert!(err < 1e-3, "Fresnel mismatch at cos_t={cos_t}: sym={sym:?} fd={fd:?}");
         }
+        Ok(())
     }
 
     #[test]
-    fn beer_lambert_scalar_and_component_grad_match_fd() {
+    fn beer_lambert_scalar_and_component_grad_match_fd() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&beer_lambert::IR, "dist", &mut msl).expect("MSL beer_lambert grad");
+        emit_msl_symbolic_grad(&beer_lambert::IR, "dist", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 d_beer_lambert_d_dist(float3 tint, float dist)"),
@@ -6678,8 +6679,7 @@ mod tests {
         );
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_wgsl_symbolic_grad(&beer_lambert::IR, "dist", &mut wgsl)
-            .expect("WGSL beer_lambert grad");
+        emit_wgsl_symbolic_grad(&beer_lambert::IR, "dist", &mut wgsl)?;
         assert!(wgsl.as_str().contains("fn d_beer_lambert_d_dist(tint: vec3<f32>, dist: f32) -> vec3<f32>"));
 
         let tint = vec3(0.25, 0.72, 0.90);
@@ -6690,10 +6690,9 @@ mod tests {
             &beer_lambert::IR,
             "dist",
             &[("tint", EvalVal::Vec3(tint)), ("dist", EvalVal::F32(dist))],
-        )
-        .expect("eval beer_lambert d/ddist")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_d = (beer_lambert(tint, dist + h) - beer_lambert(tint, dist - h)) / (2.0 * h);
         assert!(vec3_err(sym_d, fd_d) < 1e-4, "Beer-Lambert d/ddist: {sym_d:?} vs {fd_d:?}");
 
@@ -6702,25 +6701,24 @@ mod tests {
             &beer_lambert::IR,
             "tint.x",
             &[("tint", EvalVal::Vec3(tint)), ("dist", EvalVal::F32(dist))],
-        )
-        .expect("eval beer_lambert d/dtint.x")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_tx = (beer_lambert(vec3(tint.x + h, tint.y, tint.z), dist)
             - beer_lambert(vec3(tint.x - h, tint.y, tint.z), dist))
             / (2.0 * h);
         assert!(vec3_err(sym_tx, fd_tx) < 1e-4, "Beer-Lambert d/dtint.x: {sym_tx:?} vs {fd_tx:?}");
         assert_eq!(sym_tx.y, 0.0);
         assert_eq!(sym_tx.z, 0.0);
+        Ok(())
     }
 
     #[test]
-    fn ggx_spec_emits_clean_msl_and_ndf_geom_grad_matches_fd() {
+    fn ggx_spec_emits_clean_msl_and_ndf_geom_grad_matches_fd() -> Result<(), DiffError> {
         // `ggx_spec` calls `fresnel_schlick(vdh, f0)` whose arguments don't depend on `rough`,
         // so symbolic differentiation w.r.t. `rough` eliminates `d_h`, `d_ndh`, `d_f` cleanly!
         let mut msl = StackWriter::<8192>::new();
-        emit_msl_diff_helper(&ggx_spec::IR, "rough", Some("d_ggx_d_rough"), &mut msl)
-            .expect("MSL ggx_spec grad");
+        emit_msl_diff_helper(&ggx_spec::IR, "rough", Some("d_ggx_d_rough"), &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 d_ggx_d_rough(float3 n, float3 v, float3 l, float rough, float3 f0)"),
@@ -6745,19 +6743,19 @@ mod tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .expect("eval ggx_ndf_geom grad")
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd = (ggx_ndf_geom(n, v, l, rough + h) - ggx_ndf_geom(n, v, l, rough - h)) / (2.0 * h);
         assert!((sym - fd).abs() < 2e-3, "GGX d/drough mismatch: sym={sym} fd={fd}");
+        Ok(())
     }
 
     #[test]
-    fn sdf_vec3_analytic_surface_normals_match_fd_and_eikonal() {
+    fn sdf_vec3_analytic_surface_normals_match_fd_and_eikonal() -> Result<(), DiffError> {
         // 1. Torus SDF analytic gradient `grad_torus_sdf_p(float3 p, float2 t) -> float3`.
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&torus_sdf::IR, "p", &mut msl).expect("MSL torus grad");
+        emit_msl_symbolic_grad(&torus_sdf::IR, "p", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(
             msl_s.contains("float3 grad_torus_sdf_p(float3 p, float2 t)"),
@@ -6767,7 +6765,7 @@ mod tests {
         assert!(!msl_s.contains("dy_q_x"), "dead dy_q_x emitted:\n{msl_s}");
 
         let mut wgsl = StackWriter::<4096>::new();
-        emit_wgsl_symbolic_grad(&torus_sdf::IR, "p", &mut wgsl).expect("WGSL torus grad");
+        emit_wgsl_symbolic_grad(&torus_sdf::IR, "p", &mut wgsl)?;
         assert!(wgsl.as_str().contains("fn grad_torus_sdf_p(p: vec3<f32>, t: vec2<f32>) -> vec3<f32>"));
 
         let t = vec2(1.5, 0.45);
@@ -6777,10 +6775,9 @@ mod tests {
             &torus_sdf::IR,
             "p",
             &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
-        )
-        .expect("eval torus grad")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_p = vec3(
             (torus_sdf(vec3(p.x + h, p.y, p.z), t) - torus_sdf(vec3(p.x - h, p.y, p.z), t))
                 / (2.0 * h),
@@ -6800,60 +6797,60 @@ mod tests {
             &sphere_sdf::IR,
             "p",
             &[("p", EvalVal::Vec3(sp)), ("r", EvalVal::F32(1.0))],
-        )
-        .expect("eval sphere grad")
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(grad_sp, normalize(sp)) < 1e-5);
+        Ok(())
     }
 
     #[test]
-    fn mutable_and_if_else_branching_symbolic_grad_matches_fd() {
+    fn mutable_and_if_else_branching_symbolic_grad_matches_fd() -> Result<(), DiffError> {
         let mut msl = StackWriter::<4096>::new();
-        emit_msl_symbolic_grad(&piecewise_branch::IR, "x", &mut msl).expect("MSL piecewise grad");
+        emit_msl_symbolic_grad(&piecewise_branch::IR, "x", &mut msl)?;
         let msl_s = msl.as_str();
         assert!(msl_s.contains("float d_y = 0.0f;"), "missing mutable d_y:\n{msl_s}");
         assert!(msl_s.contains("if ((x > 0.0f))"), "missing if branch:\n{msl_s}");
 
         let h = 1e-3_f32;
         for &x in &[-1.3_f32, -0.4, 0.65, 1.8] {
-            let sym = eval_symbolic_grad_fn(&piecewise_branch::IR, "x", &[("x", EvalVal::F32(x))])
-                .expect("eval piecewise grad")
+            let sym = eval_symbolic_grad_fn(&piecewise_branch::IR, "x", &[("x", EvalVal::F32(x))])?
                 .as_f32()
-                .unwrap();
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fd = (piecewise_branch(x + h) - piecewise_branch(x - h)) / (2.0 * h);
             assert!((sym - fd).abs() < 2e-3, "piecewise mismatch at x={x}: sym={sym} fd={fd}");
         }
+        Ok(())
     }
 
     #[test]
-    fn diff_arena_algebraic_simplification_and_builtins() {
+    fn diff_arena_algebraic_simplification_and_builtins() -> Result<(), DiffError> {
         let mut arena = DiffArena::new();
-        let x = arena.var("x", IrTy::F32).unwrap();
-        let z = arena.lit_f32(0.0).unwrap();
-        let o = arena.lit_f32(1.0).unwrap();
+        let x = arena.var("x", IrTy::F32)?;
+        let z = arena.lit_f32(0.0)?;
+        let o = arena.lit_f32(1.0)?;
 
-        let z_mul_x = arena.mul(z, x).unwrap();
+        let z_mul_x = arena.mul(z, x)?;
         assert!(arena.is_zero(z_mul_x));
-        let o_mul_x = arena.mul(o, x).unwrap();
+        let o_mul_x = arena.mul(o, x)?;
         assert_eq!(o_mul_x, x);
-        let x_add_z = arena.add(x, z).unwrap();
+        let x_add_z = arena.add(x, z)?;
         assert_eq!(x_add_z, x);
-        let x_sub_x = arena.sub(x, x).unwrap();
+        let x_sub_x = arena.sub(x, x)?;
         assert!(arena.is_zero(x_sub_x));
         assert!(arena.simplifications() >= 4);
 
         // Verify `pow`, `sqrt`, `abs`, `mix`, `normalize`, `reflect` via `differentiate_expr`.
         let mut env = TypeEnv::new();
-        env.insert("x", IrTy::F32).unwrap();
-        env.insert("v", IrTy::Vec3).unwrap();
-        env.insert("n", IrTy::Vec3).unwrap();
+        env.insert("x", IrTy::F32)?;
+        env.insert("v", IrTy::Vec3)?;
+        env.insert("n", IrTy::Vec3)?;
 
-        let dx = arena.lit_f32(1.0).unwrap();
-        let dv = arena.unit_basis(IrTy::Vec3, 0).unwrap();
+        let dx = arena.lit_f32(1.0)?;
+        let dv = arena.unit_basis(IrTy::Vec3, 0)?;
         let mut seeds = DiffSeeds::new();
-        seeds.insert("x", dx).unwrap();
-        seeds.insert("v", dv).unwrap();
+        seeds.insert("x", dx)?;
+        seeds.insert("v", dv)?;
 
         // `d/dx sqrt(pow(x, 3.0) + 1.0)`
         let ex_x = IrExpr::Var("x");
@@ -6865,9 +6862,11 @@ mod tests {
         let sqrt_args = [ex_sum];
         let ex_sqrt = IrExpr::Call("sqrt", &sqrt_args);
 
-        let (_, d_sqrt) = arena.differentiate_expr(&ex_sqrt, &env, &seeds).unwrap();
+        let (_, d_sqrt) = arena.differentiate_expr(&ex_sqrt, &env, &seeds)?;
         let xv = 1.7_f32;
-        let sym_val = arena.eval(d_sqrt, &[("x", EvalVal::F32(xv))]).unwrap().as_f32().unwrap();
+        let sym_val = arena.eval(d_sqrt, &[("x", EvalVal::F32(xv))])?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let exact = (3.0 * xv * xv) / (2.0 * sqrt(pow(xv, 3.0) + 1.0));
         assert!((sym_val - exact).abs() < 1e-5, "sym={sym_val} exact={exact}");
 
@@ -6878,19 +6877,19 @@ mod tests {
         let ex_nn = IrExpr::Call("normalize", &norm_args);
         let refl_args = [ex_v, ex_nn];
         let ex_refl = IrExpr::Call("reflect", &refl_args);
-        let (_, d_refl) = arena.differentiate_expr(&ex_refl, &env, &seeds).unwrap();
+        let (_, d_refl) = arena.differentiate_expr(&ex_refl, &env, &seeds)?;
         let vv = vec3(0.4, -0.7, 0.5);
         let nv = vec3(0.2, 0.9, -0.3);
         let sym_r = arena
-            .eval(d_refl, &[("v", EvalVal::Vec3(vv)), ("n", EvalVal::Vec3(nv))])
-            .unwrap()
+            .eval(d_refl, &[("v", EvalVal::Vec3(vv)), ("n", EvalVal::Vec3(nv))])?
             .as_vec3()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let h = 1e-3_f32;
         let fd_r = (reflect(vec3(vv.x + h, vv.y, vv.z), normalize(nv))
             - reflect(vec3(vv.x - h, vv.y, vv.z), normalize(nv)))
             / (2.0 * h);
         assert!(vec3_err(sym_r, fd_r) < 1e-3, "reflect deriv: {sym_r:?} vs {fd_r:?}");
+        Ok(())
     }
 }
 
@@ -7065,7 +7064,7 @@ mod bwd_tests {
     }
 
     #[test]
-    fn bwd_fresnel_and_ggx_match_forward_and_fd() {
+    fn bwd_fresnel_and_ggx_match_forward_and_fd() -> Result<(), DiffError> {
         // 1. Fresnel Schlick: vector output with arbitrary upstream cotangent `d_out`.
         let cos_t = 0.42_f32;
         let f0 = vec3(0.04, 0.24, 0.86);
@@ -7074,21 +7073,27 @@ mod bwd_tests {
             &fresnel_schlick_bwd::IR,
             &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
             EvalVal::Vec3(d_out),
-        )
-        .expect("bwd fresnel_schlick");
+        )?;
         assert_eq!(grads.len(), 2);
 
-        let bwd_cos = grads.get("cos_t").unwrap().as_f32().unwrap();
-        let bwd_f0 = grads.get("f0").unwrap().as_vec3().unwrap();
+        let bwd_cos = grads
+            .get("cos_t")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+        let bwd_f0 = grads
+            .get("f0")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
 
         let fwd_cos = eval_symbolic_grad_fn(
             &fresnel_schlick_bwd::IR,
             "cos_t",
             &[("cos_t", EvalVal::F32(cos_t)), ("f0", EvalVal::Vec3(f0))],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let expected_cos = dot(d_out, fwd_cos);
         assert!(
             (bwd_cos - expected_cos).abs() < 1e-5,
@@ -7138,8 +7143,7 @@ mod bwd_tests {
                 ("rough", EvalVal::F32(rough)),
             ],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd ggx_ndf_geom");
+        )?;
         assert_eq!(ggx_grads.len(), 4);
 
         let mut acc_rough = 0.0_f32;
@@ -7153,16 +7157,19 @@ mod bwd_tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .unwrap()
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         assert!(
             (acc_rough - fwd_rough).abs() < 1e-4,
             "GGX rough bwd={acc_rough} vs fwd={fwd_rough}"
         );
 
-        let bwd_v = ggx_grads.get("v").unwrap().as_vec3().unwrap();
+        let bwd_v = ggx_grads
+            .get("v")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fwd_v = eval_symbolic_grad_fn(
             &ggx_ndf_geom_bwd::IR,
             "v",
@@ -7172,13 +7179,16 @@ mod bwd_tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(bwd_v, fwd_v) < 1e-4, "GGX v bwd={bwd_v:?} vs fwd={fwd_v:?}");
 
-        let bwd_n = ggx_grads.get("n").unwrap().as_vec3().unwrap();
+        let bwd_n = ggx_grads
+            .get("n")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fwd_n = eval_symbolic_grad_fn(
             &ggx_ndf_geom_bwd::IR,
             "n",
@@ -7188,10 +7198,9 @@ mod bwd_tests {
                 ("l", EvalVal::Vec3(l)),
                 ("rough", EvalVal::F32(rough)),
             ],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(bwd_n, fwd_n) < 1e-4, "GGX n bwd={bwd_n:?} vs fwd={fwd_n:?}");
         let fd_n = vec3(
             (ggx_ndf_geom_bwd(vec3(n.x + h, n.y, n.z), v, l, rough)
@@ -7206,10 +7215,11 @@ mod bwd_tests {
         );
         let rel_err = vec3_err(bwd_n, fd_n) / bwd_n.y.abs().max(1.0);
         assert!(rel_err < 1e-2, "GGX n bwd={bwd_n:?} vs FD={fd_n:?} (rel={rel_err})");
+        Ok(())
     }
 
     #[test]
-    fn bwd_sdf_and_all_expr_ops_match_forward_and_fd() {
+    fn bwd_sdf_and_all_expr_ops_match_forward_and_fd() -> Result<(), DiffError> {
         // Torus SDF: both `d_p` (Vec3 surface normal) and `d_t` (Vec2 radii sensitivities).
         let p = vec3(1.2, 0.35, 0.9);
         let t = vec2(1.5, 0.45);
@@ -7217,18 +7227,24 @@ mod bwd_tests {
             &torus_sdf_bwd::IR,
             &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd torus_sdf");
-        let dp = sdf_grads.get("p").unwrap().as_vec3().unwrap();
-        let dt = sdf_grads.get("t").unwrap().as_vec2().unwrap();
+        )?;
+        let dp = sdf_grads
+            .get("p")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
+        let dt = sdf_grads
+            .get("t")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec2()
+            .ok_or(DiffError::UnsupportedExpr("expected vec2 gradient"))?;
         let fwd_dp = eval_symbolic_grad_fn(
             &torus_sdf_bwd::IR,
             "p",
             &[("p", EvalVal::Vec3(p)), ("t", EvalVal::Vec2(t))],
-        )
-        .unwrap()
+        )?
         .as_vec3()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         assert!(vec3_err(dp, fwd_dp) < 1e-5, "torus dp bwd={dp:?} vs fwd={fwd_dp:?}");
         assert!((length(dp) - 1.0).abs() < 1e-4, "Eikonal violated: {}", length(dp));
 
@@ -7256,18 +7272,29 @@ mod bwd_tests {
                 ("t", EvalVal::F32(u)),
             ],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd ops_kitchen_sink");
+        )?;
 
-        let bwd_x = ks.get("x").unwrap().as_f32().unwrap();
+        let bwd_x = ks
+            .get("x")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd_x = (ops_kitchen_sink(a, b, x + h, u) - ops_kitchen_sink(a, b, x - h, u)) / (2.0 * h);
         assert!((bwd_x - fd_x).abs() < 5e-3, "kitchen_sink x: bwd={bwd_x} fd={fd_x}");
 
-        let bwd_t = ks.get("t").unwrap().as_f32().unwrap();
+        let bwd_t = ks
+            .get("t")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd_t = (ops_kitchen_sink(a, b, x, u + h) - ops_kitchen_sink(a, b, x, u - h)) / (2.0 * h);
         assert!((bwd_t - fd_t).abs() < 5e-3, "kitchen_sink t: bwd={bwd_t} fd={fd_t}");
 
-        let bwd_a = ks.get("a").unwrap().as_vec3().unwrap();
+        let bwd_a = ks
+            .get("a")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_a = vec3(
             (ops_kitchen_sink(vec3(a.x + h, a.y, a.z), b, x, u)
                 - ops_kitchen_sink(vec3(a.x - h, a.y, a.z), b, x, u))
@@ -7281,7 +7308,11 @@ mod bwd_tests {
         );
         assert!(vec3_err(bwd_a, fd_a) < 5e-3, "kitchen_sink a: bwd={bwd_a:?} fd={fd_a:?}");
 
-        let bwd_b = ks.get("b").unwrap().as_vec3().unwrap();
+        let bwd_b = ks
+            .get("b")
+            .ok_or(DiffError::UnknownParam)?
+            .as_vec3()
+            .ok_or(DiffError::UnsupportedExpr("expected vec3 gradient"))?;
         let fd_b = vec3(
             (ops_kitchen_sink(a, vec3(b.x + h, b.y, b.z), x, u)
                 - ops_kitchen_sink(a, vec3(b.x - h, b.y, b.z), x, u))
@@ -7294,10 +7325,11 @@ mod bwd_tests {
                 / (2.0 * h),
         );
         assert!(vec3_err(bwd_b, fd_b) < 5e-3, "kitchen_sink b: bwd={bwd_b:?} fd={fd_b:?}");
+        Ok(())
     }
 
     #[test]
-    fn bwd_if_branches_ssa_overwrites_bounded_loop_and_fanout_match_forward_and_fd() {
+    fn bwd_if_branches_ssa_overwrites_bounded_loop_and_fanout_match_forward_and_fd() -> Result<(), DiffError> {
         let h = 1e-3_f32;
 
         // 1. If/else branching + post-branch self-referential overwrite.
@@ -7306,20 +7338,18 @@ mod bwd_tests {
                 &piecewise_branch_bwd::IR,
                 &[("x", EvalVal::F32(x))],
                 EvalVal::F32(1.0),
-            )
-            .expect("bwd piecewise_branch")
+            )?
             .get("x")
-            .unwrap()
+            .ok_or(DiffError::UnknownParam)?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fwd = eval_symbolic_grad_fn(
                 &piecewise_branch_bwd::IR,
                 "x",
                 &[("x", EvalVal::F32(x))],
-            )
-            .unwrap()
+            )?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fd = (piecewise_branch_bwd(x + h) - piecewise_branch_bwd(x - h)) / (2.0 * h);
             assert!((bwd - fwd).abs() < 1e-5, "branch x={x}: bwd={bwd} fwd={fwd}");
             assert!((bwd - fd).abs() < 2e-3, "branch x={x}: bwd={bwd} fd={fd}");
@@ -7331,10 +7361,17 @@ mod bwd_tests {
                 &ssa_overwrite_chain::IR,
                 &[("x", EvalVal::F32(x)), ("y", EvalVal::F32(y))],
                 EvalVal::F32(1.0),
-            )
-            .expect("bwd ssa_overwrite_chain");
-            let bx = g.get("x").unwrap().as_f32().unwrap();
-            let by = g.get("y").unwrap().as_f32().unwrap();
+            )?;
+            let bx = g
+                .get("x")
+                .ok_or(DiffError::UnknownParam)?
+                .as_f32()
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+            let by = g
+                .get("y")
+                .ok_or(DiffError::UnknownParam)?
+                .as_f32()
+                .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
             let fx = (ssa_overwrite_chain(x + h, y) - ssa_overwrite_chain(x - h, y)) / (2.0 * h);
             let fy = (ssa_overwrite_chain(x, y + h) - ssa_overwrite_chain(x, y - h)) / (2.0 * h);
             assert!((bx - fx).abs() < 5e-3, "ssa_chain dx at ({x},{y}): {bx} vs {fx}");
@@ -7347,26 +7384,31 @@ mod bwd_tests {
             &bounded_horner_loop::IR,
             &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
             EvalVal::F32(1.0),
-        )
-        .expect("bwd bounded_horner_loop");
-        let bwd_lx = loop_g.get("x").unwrap().as_f32().unwrap();
-        let bwd_lc = loop_g.get("c").unwrap().as_f32().unwrap();
+        )?;
+        let bwd_lx = loop_g
+            .get("x")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+        let bwd_lc = loop_g
+            .get("c")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_lx = eval_symbolic_grad_fn(
             &bounded_horner_loop::IR,
             "x",
             &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
-        )
-        .unwrap()
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_lc = eval_symbolic_grad_fn(
             &bounded_horner_loop::IR,
             "c",
             &[("x", EvalVal::F32(x)), ("c", EvalVal::F32(c))],
-        )
-        .unwrap()
+        )?
         .as_f32()
-        .unwrap();
+        .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fd_lx = (bounded_horner_loop(x + h, c) - bounded_horner_loop(x - h, c)) / (2.0 * h);
         let fd_lc = (bounded_horner_loop(x, c + h) - bounded_horner_loop(x, c - h)) / (2.0 * h);
         assert!((bwd_lx - fwd_lx).abs() < 1e-5, "loop dx bwd={bwd_lx} vs fwd={fwd_lx}");
@@ -7381,30 +7423,36 @@ mod bwd_tests {
             &fanout_diamond::IR,
             &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
             EvalVal::F32(2.0),
-        )
-        .expect("bwd fanout_diamond");
-        let bwd_fx = fan_g.get("x").unwrap().as_f32().unwrap();
-        let bwd_fy = fan_g.get("y").unwrap().as_f32().unwrap();
+        )?;
+        let bwd_fx = fan_g
+            .get("x")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
+        let bwd_fy = fan_g
+            .get("y")
+            .ok_or(DiffError::UnknownParam)?
+            .as_f32()
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_fx = 2.0
             * eval_symbolic_grad_fn(
                 &fanout_diamond::IR,
                 "x",
                 &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
-            )
-            .unwrap()
+            )?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         let fwd_fy = 2.0
             * eval_symbolic_grad_fn(
                 &fanout_diamond::IR,
                 "y",
                 &[("x", EvalVal::F32(dx_in)), ("y", EvalVal::F32(dy_in))],
-            )
-            .unwrap()
+            )?
             .as_f32()
-            .unwrap();
+            .ok_or(DiffError::UnsupportedExpr("expected f32 gradient"))?;
         assert!((bwd_fx - fwd_fx).abs() < 1e-5, "fanout dx bwd={bwd_fx} vs fwd={fwd_fx}");
         assert!((bwd_fy - fwd_fy).abs() < 1e-5, "fanout dy bwd={bwd_fy} vs fwd={fwd_fy}");
+        Ok(())
     }
 
     #[test]
@@ -7417,8 +7465,8 @@ mod bwd_tests {
         assert!(tape_overflow_fn(1.0) > 1.0);
         assert_eq!(
             eval_bwd_diff_fn(&unbounded_while_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
-                .unwrap_err(),
-            DiffError::UnboundedReverseLoop
+                .err(),
+            Some(DiffError::UnboundedReverseLoop)
         );
         assert_eq!(
             eval_bwd_diff_fn(
@@ -7426,18 +7474,18 @@ mod bwd_tests {
                 &[("x", EvalVal::F32(1.0)), ("n", EvalVal::U32(4))],
                 EvalVal::F32(1.0),
             )
-            .unwrap_err(),
-            DiffError::UnboundedReverseLoop
+            .err(),
+            Some(DiffError::UnboundedReverseLoop)
         );
         assert_eq!(
             eval_bwd_diff_fn(&over_limit_for_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
-                .unwrap_err(),
-            DiffError::UnboundedReverseLoop
+                .err(),
+            Some(DiffError::UnboundedReverseLoop)
         );
         assert_eq!(
             eval_bwd_diff_fn(&tape_overflow_fn::IR, &[("x", EvalVal::F32(1.0))], EvalVal::F32(1.0))
-                .unwrap_err(),
-            DiffError::TapeOverflow
+                .err(),
+            Some(DiffError::TapeOverflow)
         );
 
         let mut sink = StackWriter::<1024>::new();
@@ -7452,10 +7500,10 @@ mod bwd_tests {
     }
 
     #[test]
-    fn bwd_msl_and_wgsl_codegen_local_struct_and_atomic_buffer() {
+    fn bwd_msl_and_wgsl_codegen_local_struct_and_atomic_buffer() -> Result<(), DiffError> {
         // 1. MSL LocalStruct on multi-param GGX & branching function.
         let mut msl_local = StackWriter::<16384>::new();
-        emit_msl_bwd_diff(&ggx_ndf_geom_bwd::IR, &mut msl_local).expect("MSL bwd ggx");
+        emit_msl_bwd_diff(&ggx_ndf_geom_bwd::IR, &mut msl_local)?;
         let s = msl_local.as_str();
         assert!(s.contains("struct BwdGrad_ggx_ndf_geom_bwd {"), "missing struct:\n{s}");
         assert!(
@@ -7470,8 +7518,7 @@ mod bwd_tests {
 
         // 2. MSL AtomicBuffer on Torus SDF.
         let mut msl_atomic = StackWriter::<8192>::new();
-        emit_msl_bwd_diff_with(&torus_sdf_bwd::IR, AccumMode::AtomicBuffer, &mut msl_atomic)
-            .expect("MSL atomic bwd torus");
+        emit_msl_bwd_diff_with(&torus_sdf_bwd::IR, AccumMode::AtomicBuffer, &mut msl_atomic)?;
         let sa = msl_atomic.as_str();
         assert!(
             sa.contains("void bwd_torus_sdf_bwd_atomic(float3 p, float2 t, float d_out, device atomic<float>* grad_buf, uint base_offset)"),
@@ -7488,14 +7535,14 @@ mod bwd_tests {
 
         // 3. MSL branching tape (`_c0` recorded forward & replayed reversed).
         let mut msl_branch = StackWriter::<8192>::new();
-        emit_msl_bwd_diff(&piecewise_branch_bwd::IR, &mut msl_branch).expect("MSL bwd branch");
+        emit_msl_bwd_diff(&piecewise_branch_bwd::IR, &mut msl_branch)?;
         let sb = msl_branch.as_str();
         assert!(sb.contains("const bool _c0 ="), "missing forward branch predicate:\n{sb}");
         assert!(sb.matches("if (_c0)").count() == 2, "expected forward + backward if (_c0):\n{sb}");
 
         // 4. WGSL LocalStruct on Fresnel Schlick.
         let mut wgsl_local = StackWriter::<8192>::new();
-        emit_wgsl_bwd_diff(&fresnel_schlick_bwd::IR, &mut wgsl_local).expect("WGSL bwd fresnel");
+        emit_wgsl_bwd_diff(&fresnel_schlick_bwd::IR, &mut wgsl_local)?;
         let wl = wgsl_local.as_str();
         assert!(wl.contains("struct BwdGrad_fresnel_schlick_bwd {"), "missing WGSL struct:\n{wl}");
         assert!(
@@ -7513,8 +7560,7 @@ mod bwd_tests {
             &bounded_horner_loop::IR,
             AccumMode::AtomicBuffer,
             &mut wgsl_atomic,
-        )
-        .expect("WGSL atomic bwd loop");
+        )?;
         let wa = wgsl_atomic.as_str();
         assert!(
             wa.contains("fn _bwd_bounded_horner_loop_atomic_add_f32("),
@@ -7525,5 +7571,6 @@ mod bwd_tests {
             wa.contains("fn bwd_bounded_horner_loop_atomic(x: f32, c: f32, d_out: f32, grad_buf: ptr<storage, array<atomic<u32>>, read_write>, base_offset: u32)"),
             "bad WGSL atomic signature:\n{wa}"
         );
+        Ok(())
     }
 }

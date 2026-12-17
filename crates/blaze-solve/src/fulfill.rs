@@ -369,38 +369,40 @@ mod tests {
     use crate::testing::{stagger::staggered, tys::TestTys, world::World};
 
     #[test]
-    fn wake_retries_stopped_obligation_and_keeps_tail() {
+    fn wake_retries_stopped_obligation_and_keeps_tail() -> Result<(), Stop> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut s = staggered(1, 1, |_| 0).unwrap();
-        let missing = World::build(&[]).unwrap();
+        let Ok(mut s) = staggered(1, 1, |_| 0) else { panic!("invalid staggered fixture") };
+        let Ok(missing) = World::build(&[]) else { panic!("invalid empty world") };
         let mut solver = Solver::new_in(alloc);
         let mut reads = Vec::new_in(alloc);
-        let env = solver.env(&mut s.tys, &s.world, &[], &mut reads).unwrap();
+        let env = solver.env(&mut s.tys, &s.world, &[], &mut reads)?;
         let mut f = Fulfill::<Wake>::new_in(alloc);
         for pred in s.goals {
-            f.register(Goal { env, pred, bound: 0 }).unwrap();
+            f.register(Goal { env, pred, bound: 0 })?;
         }
         assert!(matches!(
             f.select(&mut solver, &mut s.tys, &missing, TypingMode::Analysis, &mut reads),
             Err(Stop::Need(_))
         ));
-        f.select(&mut solver, &mut s.tys, &s.world, TypingMode::Analysis, &mut reads).unwrap();
+        f.select(&mut solver, &mut s.tys, &s.world, TypingMode::Analysis, &mut reads)?;
         assert_eq!(&f.state[..], &[State::Holds, State::Holds]);
         assert_eq!(f.resolved.len(), 2);
+        Ok(())
     }
 
     #[test]
-    fn wake_walk_visits_shared_subterms_once() {
+    fn wake_walk_visits_shared_subterms_once() -> Result<(), SolveError> {
         let mut tys = TestTys::new();
-        let mut t = tys.fresh(crate::term::VarKind::Ty).unwrap();
+        let mut t = tys.fresh(crate::term::VarKind::Ty)?;
         for _ in 0..32 {
-            let pair = tys.mk_list(&[t, t]).unwrap();
-            t = tys.mk(TyKind::Tuple(pair)).unwrap();
+            let pair = tys.mk_list(&[t, t])?;
+            t = tys.mk(TyKind::Tuple(pair))?;
         }
         let mut f = Fulfill::<Wake>::new_in(blaze_own::testing::heap().alloc());
         let g = Goal { env: crate::EnvId(0), pred: Pred::Eq { a: t, b: t }, bound: 0 };
-        f.stalled_on(&tys, g).unwrap();
+        f.stalled_on(&tys, g)?;
         assert_eq!(f.seen_terms.len(), 33);
         assert_eq!(f.vars.len(), 1);
+        Ok(())
     }
 }

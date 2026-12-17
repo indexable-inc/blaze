@@ -390,13 +390,13 @@ fn zset_algebra_identities_and_bilinear_join() {
 }
 
 #[test]
-fn zset_overflow_and_wide_cancellation() {
+fn zset_overflow_and_wide_cancellation() -> Result<(), TraitDbspError> {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut z = guard(ZSet::singleton(1u32, i32::MAX), alloc);
         let one = guard(ZSet::singleton(1u32, 1), alloc);
         let value = i128::from(i32::MAX) + 1;
-        let cause = i32::try_from(value).unwrap_err();
+        let Err(cause) = i32::try_from(value) else { panic!("{value} fits in i32") };
         assert_eq!(z.0.integrate(&one.0), Err(TraitDbspError::WeightOutOfRange { value, cause }));
         assert_eq!(z.0.weight(&1), i32::MAX);
 
@@ -412,27 +412,28 @@ fn zset_overflow_and_wide_cancellation() {
 
         // Many-to-one join whose intermediate products exceed i32::MAX but cancel cleanly via i128.
         let a = guard(
-            ZSet::from_entries([(0u32, 100_000), (1u32, -100_000)]).expect("a"),
+            ZSet::from_entries([(0u32, 100_000), (1u32, -100_000)])?,
             alloc,
         );
         let b = guard(ZSet::singleton(0u32, 100_000), alloc);
-        let joined = guard(zset_join(&a.0, &b.0, |_, _| true, |_, _| 0u32).expect("cancel"), alloc);
+        let joined = guard(zset_join(&a.0, &b.0, |_, _| true, |_, _| 0u32)?, alloc);
         assert!(joined.0.is_empty());
 
         // `distinct` exact threshold on negative, zero, and positive weights.
         let signed = guard(
-            ZSet::from_entries([(1u32, -5), (2u32, 0), (3u32, 4)]).expect("signed"),
+            ZSet::from_entries([(1u32, -5), (2u32, 0), (3u32, 4)])?,
             alloc,
         );
         let dist = guard(signed.0.distinct(), alloc);
         assert_eq!(dist.0.as_slice(), &[(3u32, 1)]);
     }
+    Ok(())
 }
 
 /// Rule 23 causal work assertion: with 1,000 unrelated cached trait goals across 50 traits,
 /// adding 1 new `impl Display for Foo` must touch only `<= 5` goals and leave `>= 995` untouched.
 #[test]
-fn rule23_single_impl_edit_is_o_delta_across_1000_goals() {
+fn rule23_single_impl_edit_is_o_delta_across_1000_goals() -> Result<(), TraitDbspError> {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut solver = guard(IncrementalTraitSolver::new(), alloc);
@@ -461,7 +462,7 @@ fn rule23_single_impl_edit_is_o_delta_across_1000_goals() {
         );
         let add_delta = [(display_foo, 1)];
         let report = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&add_delta)).expect("insert display"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&add_delta))?,
             alloc,
         );
         assert!(report.0.goals_recomputed <= 5, "recomputed {}", report.0.goals_recomputed);
@@ -496,7 +497,7 @@ fn rule23_single_impl_edit_is_o_delta_across_1000_goals() {
             0x5C0_9ED1,
         );
         let scoped_report = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(scoped_foo, 1)])).expect("scoped"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(scoped_foo, 1)]))?,
             alloc,
         );
         assert_eq!(scoped_report.0.goals_recomputed, 0);
@@ -506,7 +507,7 @@ fn rule23_single_impl_edit_is_o_delta_across_1000_goals() {
         // Cancelling net-zero batch does zero work.
         let noop = [(display_foo, -1), (display_foo, 1)];
         let noop_report = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&noop)).expect("noop batch"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&noop))?,
             alloc,
         );
         assert_eq!(noop_report.0.goals_recomputed, 0);
@@ -516,7 +517,7 @@ fn rule23_single_impl_edit_is_o_delta_across_1000_goals() {
         // Retracting `impl Display for Foo` again touches only 1 of 1,000 goals.
         let retract = [(display_foo, -1)];
         let retract_report = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&retract)).expect("retract display"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&retract))?,
             alloc,
         );
         assert_eq!(retract_report.0.goals_recomputed, 1);
@@ -530,10 +531,11 @@ fn rule23_single_impl_edit_is_o_delta_across_1000_goals() {
             }]
         );
     }
+    Ok(())
 }
 
 #[test]
-fn auto_metadata_reclassifies_scoped_impls_on_root_and_descendants() {
+fn auto_metadata_reclassifies_scoped_impls_on_root_and_descendants() -> Result<(), TraitDbspError> {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut solver = guard(IncrementalTraitSolver::new(), alloc);
@@ -542,27 +544,24 @@ fn auto_metadata_reclassifies_scoped_impls_on_root_and_descendants() {
         );
         let sub = ImplEntry { impl_id: imp(2), trait_id: tr(3), ..root };
         let edges = [(SuperTraitEdge::new(tr(2), tr(1)), 1), (SuperTraitEdge::new(tr(3), tr(2)), 1)];
-        solver.0.apply_supertrait_delta(SuperTraitDelta::from_slice(&edges))
-            .expect("supertraits").drop_with(alloc);
-        solver.0.apply_impl_delta(ImplDelta::from_slice(&[(sub, 1), (root, 1)]))
-            .expect("scoped impls").drop_with(alloc);
+        solver.0.apply_supertrait_delta(SuperTraitDelta::from_slice(&edges))?.drop_with(alloc);
+        solver.0.apply_impl_delta(ImplDelta::from_slice(&[(sub, 1), (root, 1)]))?.drop_with(alloc);
         assert!(!solver.0.has_coherence_conflicts());
         let report = guard(
-            solver.0.register_trait(TraitMeta::new(tr(1), TraitFlags(TraitFlags::AUTO)))
-                .expect("enable auto"), alloc,
+            solver.0.register_trait(TraitMeta::new(tr(1), TraitFlags(TraitFlags::AUTO)))?, alloc,
         );
         assert_eq!(report.0.coherence_conflicts.as_slice(), &[
             CoherenceConflict::ScopedCoherentTrait { trait_id: tr(1), impl_id: imp(1) },
             CoherenceConflict::ScopedCoherentTrait { trait_id: tr(3), impl_id: imp(2) },
         ]);
-        solver.0.register_trait(TraitMeta::new(tr(1), TraitFlags(0)))
-            .expect("remove auto").drop_with(alloc);
+        solver.0.register_trait(TraitMeta::new(tr(1), TraitFlags(0)))?.drop_with(alloc);
         assert!(!solver.0.has_coherence_conflicts());
     }
+    Ok(())
 }
 
 #[test]
-fn coherence_scoped_marker_reservation_and_polarity() {
+fn coherence_scoped_marker_reservation_and_polarity() -> Result<(), TraitDbspError> {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut solver = guard(IncrementalTraitSolver::new(), alloc);
@@ -576,8 +575,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
 
         solver
             .0
-            .register_trait(TraitMeta::new(coherent_tr, TraitFlags(TraitFlags::COHERENT)))
-            .expect("register coherent")
+            .register_trait(TraitMeta::new(coherent_tr, TraitFlags(TraitFlags::COHERENT)))?
             .drop_with(alloc);
         solver
             .0
@@ -586,13 +584,11 @@ fn coherence_scoped_marker_reservation_and_polarity() {
                 flags: TraitFlags(0),
                 intrinsic_inherited: false,
                 intrinsic_root_only: true,
-            })
-            .expect("register sized")
+            })?
             .drop_with(alloc);
         solver
             .0
-            .register_trait(TraitMeta::new(marker_tr, TraitFlags(TraitFlags::MARKER)))
-            .expect("register marker")
+            .register_trait(TraitMeta::new(marker_tr, TraitFlags(TraitFlags::MARKER)))?
             .drop_with(alloc);
 
         let supers = [
@@ -601,8 +597,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
         ];
         solver
             .0
-            .apply_supertrait_delta(SuperTraitDelta::from_slice(&supers))
-            .expect("supers")
+            .apply_supertrait_delta(SuperTraitDelta::from_slice(&supers))?
             .drop_with(alloc);
 
         // 1. Scoped impl on non-coherent behavioral trait is permitted alongside a global impl
@@ -618,7 +613,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
             1,
         );
         let r = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(scoped_beh, 1)])).expect("scoped"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(scoped_beh, 1)]))?,
             alloc,
         );
         assert!(r.0.coherence_conflicts.is_empty());
@@ -627,7 +622,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
 
         let global_beh = ImplEntry::new(imp(2), behavioral, foo, ImplPolarity::Positive, ImplFlags(0), 2);
         let r2 = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(global_beh, 1)])).expect("global"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(global_beh, 1)]))?,
             alloc,
         );
         assert!(r2.0.coherence_conflicts.is_empty());
@@ -636,7 +631,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
         // Adding a second global impl on the same bucket produces an OverlappingImpls conflict.
         let global_beh2 = ImplEntry::new(imp(3), behavioral, foo, ImplPolarity::Positive, ImplFlags(0), 3);
         let r3 = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(global_beh2, 1)])).expect("overlap"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(global_beh2, 1)]))?,
             alloc,
         );
         assert_eq!(
@@ -655,7 +650,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
 
         // Retracting the duplicate resolves the conflict and restores Proven.
         let r4 = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(global_beh2, -1)])).expect("resolve"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(global_beh2, -1)]))?,
             alloc,
         );
         assert!(r4.0.coherence_conflicts.is_empty());
@@ -672,7 +667,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
             4,
         );
         let r5 = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(bad_scoped, 1)])).expect("bad scoped"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(bad_scoped, 1)]))?,
             alloc,
         );
         assert_eq!(
@@ -691,8 +686,7 @@ fn coherence_scoped_marker_reservation_and_polarity() {
         let r6 = guard(
             solver
                 .0
-                .apply_impl_delta(ImplDelta::from_slice(&[(ok_scoped_sized_sub, 1)]))
-                .expect("sub of sized"),
+                .apply_impl_delta(ImplDelta::from_slice(&[(ok_scoped_sized_sub, 1)]))?,
             alloc,
         );
         assert!(r6.0.coherence_conflicts.is_empty());
@@ -705,15 +699,14 @@ fn coherence_scoped_marker_reservation_and_polarity() {
         let r7 = guard(
             solver
                 .0
-                .apply_impl_delta(ImplDelta::from_slice(&[(m1, 1), (m2, 1), (m_res, 1)]))
-                .expect("marker + reservation"),
+                .apply_impl_delta(ImplDelta::from_slice(&[(m1, 1), (m2, 1), (m_res, 1)]))?,
             alloc,
         );
         assert!(r7.0.coherence_conflicts.is_empty());
 
         let m_neg = ImplEntry::new(imp(9), marker_tr, foo, ImplPolarity::Negative, ImplFlags(0), 9);
         let r8 = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(m_neg, 1)])).expect("neg conflict"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(m_neg, 1)]))?,
             alloc,
         );
         assert_eq!(
@@ -724,10 +717,11 @@ fn coherence_scoped_marker_reservation_and_polarity() {
             ]
         );
     }
+    Ok(())
 }
 
 #[test]
-fn weighted_multiplicity_and_atomic_rejection() {
+fn weighted_multiplicity_and_atomic_rejection() -> Result<(), TraitDbspError> {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let mut solver = guard(IncrementalTraitSolver::new(), alloc);
@@ -739,7 +733,7 @@ fn weighted_multiplicity_and_atomic_rejection() {
 
         // Multiplicity 0 -> 2 activates the impl once.
         let r_add = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(e, 2)])).expect("add +2"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(e, 2)]))?,
             alloc,
         );
         assert_eq!(solver.0.impl_weight(&e), 2);
@@ -748,7 +742,7 @@ fn weighted_multiplicity_and_atomic_rejection() {
 
         // Multiplicity 2 -> 1 stays active with zero invalidation.
         let r_dec = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(e, -1)])).expect("dec 2->1"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(e, -1)]))?,
             alloc,
         );
         assert_eq!(solver.0.impl_weight(&e), 1);
@@ -788,13 +782,14 @@ fn weighted_multiplicity_and_atomic_rejection() {
 
         // Multiplicity 1 -> 0 retracts the impl and updates the goal.
         let r_ret = guard(
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(e, -1)])).expect("dec 1->0"),
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(e, -1)]))?,
             alloc,
         );
         assert_eq!(solver.0.impl_weight(&e), 0);
         assert_eq!(r_ret.0.goals_recomputed, 1);
         assert_eq!(solver.0.cached_answer(g), Some(SolveOutcome::Unsatisfied));
     }
+    Ok(())
 }
 
 const DST_TRAITS: usize = 6;

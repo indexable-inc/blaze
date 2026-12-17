@@ -1316,7 +1316,7 @@ mod tests {
                 &graph, None, "bad\n.entry", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
             ).is_err());
             assert!(src.as_str().is_empty());
-            emit_compute_ptx(&graph, None, "masked", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_ptx(&graph, None, "masked", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("%p_oob, %r_row, 5;"));
             assert!(src.as_str().contains("cvt.sat.u32.u64 %r_row, %rd_off;"));
             assert!(src.as_str().contains("%r_idx, %r_outer, 3, %r_col;"));
@@ -1328,7 +1328,7 @@ mod tests {
             let tensor = graph.input(1, Shape::d3(2, 3, 4), ScalarTy::F32, policy);
             let reduced = graph.reduce(tensor, MonoidOp::Min, 1, policy);
             graph.set_output(reduced);
-            emit_compute_ptx(&graph, None, "minimum", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_ptx(&graph, None, "minimum", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("%p_oob, %r_row, 8;"));
             assert!(src.as_str().contains("%r_idx, %r_idx, 4, %r_inner;"));
             assert!(src.as_str().contains("setp.lt.f32     %p_mask, %f_acc, %f_mapped;"));
@@ -1359,7 +1359,7 @@ mod tests {
                     assert!(result.is_err());
                     assert!(src.as_str().is_empty());
                 } else {
-                    result.unwrap();
+                    assert_eq!(result, Ok(()));
                     assert!(src.as_str().contains("ex2.approx.f32 %f_e"));
                     assert!(src.as_str().contains("setp.neu.f32    %p_has_sum, %f_sum,"));
                     assert!(src.as_str().contains("@%p_has_sum div.rn.f32 %f_inv_sum,"));
@@ -1394,9 +1394,9 @@ mod tests {
             ] {
                 graph.set_output(node);
                 src.clear();
-                emit_compute_ptx(
+                assert_eq!(emit_compute_ptx(
                     &graph, None, "wide", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
-                ).unwrap();
+                ), Ok(()));
                 assert!(src.as_str().contains("mad.wide.u32    %rd_off, %r_ctaid_x, %r_ntid_x"));
                 assert!(src.as_str().contains(conversion));
             }
@@ -1421,7 +1421,7 @@ mod tests {
             let product = graph.matmul(a, b, true, policy);
             graph.set_output(product);
             let mut src = String::new();
-            emit_compute_ptx(&graph, None, "mm", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)).unwrap();
+            assert_eq!(emit_compute_ptx(&graph, None, "mm", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)), Ok(()));
             assert!(src.as_str().contains("@%p_out_ok bra  MM_SHARED;"));
             assert!(src.as_str().contains("cvt.sat.u32.u64 %r_row, %rd_off;"));
             assert_eq!(src.as_str().matches("%p_tk_done, %r_tk, %r_k_len;").count(), 2);
@@ -1446,7 +1446,7 @@ mod tests {
             let widen = graph.cast(packed, ScalarTy::F32, policy);
             for output in [cast, huge, attention, exp, packed, widen] {
                 graph.set_output(output);
-                graph.verify().unwrap();
+                assert!(graph.verify().is_ok());
                 assert!(emit_compute_ptx(
                     &graph, None, "bad", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
                 ).is_err());

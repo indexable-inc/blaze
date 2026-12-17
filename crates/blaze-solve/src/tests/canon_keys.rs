@@ -280,32 +280,37 @@ fn gat_import_keeps_separate_lifetime_and_type_const_ordinals() -> Result<(), So
 }
 
 #[test]
-fn associated_const_predicates_check_the_normalized_value() {
+fn associated_const_predicates_check_the_normalized_value() -> Result<(), crate::Stop> {
     use crate::assembly::{Clause, Goal};
     use crate::eval::{Answer, Solver};
     use crate::term::{AliasKind, Pred, Rigid, TypingMode, ValTy};
     use crate::testing::parse::parse_file;
     use crate::testing::world::{World, def_of};
 
-    let file = parse_file("lang(sized) trait Sized\ntrait Count { const N: usize; }\nimpl Count for bool { const N: usize = {7}; }")
-        .expect("const declarations");
+    let file = match parse_file("lang(sized) trait Sized\ntrait Count { const N: usize; }\nimpl Count for bool { const N: usize = {7}; }") {
+        Ok(file) => file,
+        Err(e) => panic!("const declarations: {e}"),
+    };
     let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
-    let facts = World::build(&decls).expect("world");
+    let facts = match World::build(&decls) {
+        Ok(world) => world,
+        Err(e) => panic!("const world: {e}"),
+    };
     let alloc = blaze_own::testing::heap().alloc();
     let mut solver = Solver::new_in(alloc);
     let mut reads = OwnVec::new_in(alloc);
     let mut tys = TestTys::new();
-    let boolean = tys.mk(TyKind::Bool).expect("bool");
-    let size = tys.mk(TyKind::Uint(UintTy::Usize)).expect("usize");
-    let args = tys.mk_list(&[boolean]).expect("Self");
+    let boolean = tys.mk(TyKind::Bool)?;
+    let size = tys.mk(TyKind::Uint(UintTy::Usize))?;
+    let args = tys.mk_list(&[boolean])?;
     let item = def_of("assoc", "Count::N");
-    let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Const, item, args)).expect("Count::N");
-    let rigid = tys.mk(TyKind::Alias(Rigid::Yes, AliasKind::Const, item, args)).expect("rigid");
-    let seven = tys.mk(TyKind::ConstValue(ValTy::USIZE, 7)).expect("7usize");
-    let byte = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U8), 7)).expect("7u8");
-    let param = tys.mk(TyKind::ConstParam(0)).expect("N");
+    let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Const, item, args))?;
+    let rigid = tys.mk(TyKind::Alias(Rigid::Yes, AliasKind::Const, item, args))?;
+    let seven = tys.mk(TyKind::ConstValue(ValTy::USIZE, 7))?;
+    let byte = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U8), 7))?;
+    let param = tys.mk(TyKind::ConstParam(0))?;
     let invalid = Pred::ConstArgHasType { ct: param, ty: seven };
-    let env = solver.env(&mut tys, &facts, &[Clause { pred: invalid, bound: 0 }], &mut reads).expect("env");
+    let env = solver.env(&mut tys, &facts, &[Clause { pred: invalid, bound: 0 }], &mut reads)?;
     for (pred, expected) in [
         (Pred::ConstEvaluatable(alias), Answer::Yes),
         (Pred::ConstEvaluatable(rigid), Answer::Maybe(crate::Certainty::Ambiguous)),
@@ -316,9 +321,10 @@ fn associated_const_predicates_check_the_normalized_value() {
         (invalid, Answer::No),
     ] {
         let goal = Goal { env, pred, bound: 0 };
-        let answer = solver.evaluate(&mut tys, &facts, TypingMode::Analysis, goal, &mut reads).expect("evaluate");
+        let answer = solver.evaluate(&mut tys, &facts, TypingMode::Analysis, goal, &mut reads)?;
         assert_eq!(answer, expected, "{pred:?}");
     }
+    Ok(())
 }
 
 #[test]
@@ -330,11 +336,13 @@ fn canonical_keys_reject_invalid_integer_and_const_widths() -> Result<(), SolveE
     let mut tys = TestTys::new();
     let mut canon = Canon::new_in(alloc);
     let mut words = OwnVec::new_in(alloc);
-    let signed = ValTy::Int(IntTy::Bits(NonZeroU8::new(129).expect("nonzero")));
-    let unsigned = ValTy::Uint(UintTy::bits(1).expect("u1"));
+    let Some(width) = NonZeroU8::new(129) else { panic!("129 is nonzero") };
+    let Some(u1) = UintTy::bits(1) else { panic!("u1 is valid") };
+    let signed = ValTy::Int(IntTy::Bits(width));
+    let unsigned = ValTy::Uint(u1);
     assert_eq!(signed.code(), unsigned.code());
     for bits in [8, 128, 129, 255] {
-        let w = NonZeroU8::new(bits).expect("nonzero");
+        let Some(w) = NonZeroU8::new(bits) else { panic!("expected a nonzero width") };
         for kind in [
             TyKind::Int(IntTy::Bits(w)),
             TyKind::Uint(UintTy::Bits(w)),
@@ -346,9 +354,11 @@ fn canonical_keys_reject_invalid_integer_and_const_widths() -> Result<(), SolveE
             assert!(words.is_empty());
         }
     }
+    let Some(i127) = IntTy::bits(127) else { panic!("i127 is valid") };
+    let Some(u127) = UintTy::bits(127) else { panic!("u127 is valid") };
     for kind in [
-        TyKind::Int(IntTy::bits(127).expect("i127")),
-        TyKind::Uint(UintTy::bits(127).expect("u127")),
+        TyKind::Int(i127),
+        TyKind::Uint(u127),
         TyKind::ConstValue(unsigned, 1),
     ] {
         let valid = tys.mk(kind)?;

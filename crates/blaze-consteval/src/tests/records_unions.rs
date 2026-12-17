@@ -7,7 +7,7 @@ use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Fx;
 use blaze_typeck::{
-    Adt, Arm, BinOp, BindAnn, BodyPath, BodyView, Checked, Edition, Expr, ExprId, Fetch, FieldInit, FieldPat, InferCtx,
+    Adt, Arm, BinOp, BindAnn, BodyPath, BodyView, CheckError, Checked, Edition, Expr, ExprId, Fetch, FieldInit, FieldPat, InferCtx,
     IntSuffix, IntTy, ItemKey, List, Lit, Mutbl, Name, Needs, Outcome, PNode, PTy, PTys, Pat, PatId, PathIdx,
     PortableTys, Range, RecordSchema, ScopeId, Segment, Stmt, StmtId, StructBase, UintTy, UnOp, check,
 };
@@ -197,7 +197,7 @@ fn bind(name: &str, ty: Option<PTy>) -> Pat {
 /// }
 /// ```
 #[test]
-fn record_literal_field_update_and_destructure() {
+fn record_literal_field_update_and_destructure() -> Result<(), CheckError> {
     let alloc = heap();
     let mut fx = Fx::new();
     let u32_t = fx.u32();
@@ -205,10 +205,10 @@ fn record_literal_field_update_and_destructure() {
     fx.finish();
 
     let mut body_tys = PortableTys::new_in(alloc);
-    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32)).expect("u32");
+    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32))?;
     let sorted = [Name::of("a"), Name::of("b")];
     let schema = RecordSchema::of_sorted_names(&sorted);
-    body_tys.register_record_schema(schema, &sorted).expect("register schema");
+    assert_eq!(body_tys.register_record_schema(schema, &sorted), Ok(()));
 
     let pats = [
         bind("r", None),                                              // 0
@@ -274,12 +274,13 @@ fn record_literal_field_update_and_destructure() {
     let lit_ranges = [Range { start: 0, end: 4 }, Range { start: 4, end: 10 }, Range { start: 10, end: 15 }];
     let val = check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges));
     assert_eq!(val, 270);
+    Ok(())
 }
 
 /// Evaluates structural record width-subtyping (`AdjustKind::RecordProject`):
 /// `{ c: 3u16, b: 200u32, a: 7u8 }` projected to `{ a: u8, c: u16 }`, then `(n.a as u32) + (n.c as u32)` == 10.
 #[test]
-fn record_width_subtyping_projection() {
+fn record_width_subtyping_projection() -> Result<(), CheckError> {
     let alloc = heap();
     let mut fx = Fx::new();
     let u32_t = fx.u32();
@@ -287,19 +288,19 @@ fn record_width_subtyping_projection() {
     fx.finish();
 
     let mut body_tys = PortableTys::new_in(alloc);
-    let b_u8 = body_tys.intern(PNode::Uint(UintTy::U8)).expect("u8");
-    let b_u16 = body_tys.intern(PNode::Uint(UintTy::U16)).expect("u16");
-    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32)).expect("u32");
+    let b_u8 = body_tys.intern(PNode::Uint(UintTy::U8))?;
+    let b_u16 = body_tys.intern(PNode::Uint(UintTy::U16))?;
+    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32))?;
 
     let wide_names = [Name::of("a"), Name::of("b"), Name::of("c")];
     let wide_schema = RecordSchema::of_sorted_names(&wide_names);
-    body_tys.register_record_schema(wide_schema, &wide_names).expect("wide schema");
+    assert_eq!(body_tys.register_record_schema(wide_schema, &wide_names), Ok(()));
 
     let narrow_names = [Name::of("a"), Name::of("c")];
     let narrow_schema = RecordSchema::of_sorted_names(&narrow_names);
-    body_tys.register_record_schema(narrow_schema, &narrow_names).expect("narrow schema");
-    let narrow_list = body_tys.intern_list(&[b_u8, b_u16]).expect("narrow list");
-    let narrow_ty = body_tys.intern(PNode::Record(narrow_schema, narrow_list)).expect("narrow ty");
+    assert_eq!(body_tys.register_record_schema(narrow_schema, &narrow_names), Ok(()));
+    let narrow_list = body_tys.intern_list(&[b_u8, b_u16])?;
+    let narrow_ty = body_tys.intern(PNode::Record(narrow_schema, narrow_list))?;
 
     let pats = [bind("wide", None), bind("narrow", None)];
     let pat_ranges = ranges_for(pats.len());
@@ -347,14 +348,15 @@ fn record_width_subtyping_projection() {
     let lit_ranges = [Range { start: 0, end: 4 }, Range { start: 4, end: 10 }, Range { start: 10, end: 13 }];
     let val = check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges));
     assert_eq!(val, 10);
+    Ok(())
 }
 
 /// Evaluates structural union injection (`UnionInject`), widening (`UnionWiden`), typed variant
 /// matching (`UnionPat::Variant`), and residual narrowing (`UnionPat::Residual`) on direct-tagged
 /// `u32 | bool -> u32 | bool | u16`.
 #[test]
-fn union_inject_widen_and_match_direct_tagged() {
-    let run = |inject_bool: bool| -> u32 {
+fn union_inject_widen_and_match_direct_tagged() -> Result<(), CheckError> {
+    let run = |inject_bool: bool| -> Result<u32, CheckError> {
         let alloc = heap();
         let mut fx = Fx::new();
         let u32_t = fx.u32();
@@ -362,13 +364,13 @@ fn union_inject_widen_and_match_direct_tagged() {
         fx.finish();
 
         let mut body_tys = PortableTys::new_in(alloc);
-        let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32)).expect("u32");
-        let b_bool = body_tys.intern(PNode::Bool).expect("bool");
-        let b_u16 = body_tys.intern(PNode::Uint(UintTy::U16)).expect("u16");
-        let u2_l = body_tys.intern_list(&[b_u32, b_bool]).expect("u2");
-        let u2_ty = body_tys.intern(PNode::Union(u2_l)).expect("u32 | bool");
-        let u3_l = body_tys.intern_list(&[b_u32, b_bool, b_u16]).expect("u3");
-        let u3_ty = body_tys.intern(PNode::Union(u3_l)).expect("u32 | bool | u16");
+        let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32))?;
+        let b_bool = body_tys.intern(PNode::Bool)?;
+        let b_u16 = body_tys.intern(PNode::Uint(UintTy::U16))?;
+        let u2_l = body_tys.intern_list(&[b_u32, b_bool])?;
+        let u2_ty = body_tys.intern(PNode::Union(u2_l))?;
+        let u3_l = body_tys.intern_list(&[b_u32, b_bool, b_u16])?;
+        let u3_ty = body_tys.intern(PNode::Union(u3_l))?;
 
         let pats = [
             bind("u", None),          // 0
@@ -426,18 +428,19 @@ fn union_inject_widen_and_match_direct_tagged() {
 
         let lit_ids = [ExprId(0), ExprId(6), ExprId(7)];
         let lit_ranges = [Range { start: 0, end: 5 }, Range { start: 5, end: 10 }, Range { start: 10, end: 14 }];
-        check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges))
+        Ok(check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges)))
     };
 
-    assert_eq!(run(false), 42, "inject u32 -> widen -> match Variant(0)");
-    assert_eq!(run(true), 77, "inject bool -> widen -> match Residual(bool | u16) -> match Variant(0)");
+    assert_eq!(run(false)?, 42, "inject u32 -> widen -> match Variant(0)");
+    assert_eq!(run(true)?, 77, "inject bool -> widen -> match Residual(bool | u16) -> match Variant(0)");
+    Ok(())
 }
 
 /// Evaluates niche-optimized `&u32 | ()` (non-null pointer niche) and transparent single-member
 /// union `PNode::Union([u32])`.
 #[test]
-fn union_niche_ref_unit_and_single_member() {
-    let run_niche = |take_ref: bool| -> u32 {
+fn union_niche_ref_unit_and_single_member() -> Result<(), CheckError> {
+    let run_niche = |take_ref: bool| -> Result<u32, CheckError> {
         let alloc = heap();
         let mut fx = Fx::new();
         let u32_t = fx.u32();
@@ -445,11 +448,11 @@ fn union_niche_ref_unit_and_single_member() {
         fx.finish();
 
         let mut body_tys = PortableTys::new_in(alloc);
-        let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32)).expect("u32");
-        let b_ref_u32 = body_tys.intern(PNode::Ref(Mutbl::Not, b_u32)).expect("&u32");
-        let b_unit = body_tys.intern(PNode::Tuple(List::EMPTY)).expect("()");
-        let u_l = body_tys.intern_list(&[b_ref_u32, b_unit]).expect("&u32 | () list");
-        let u_ty = body_tys.intern(PNode::Union(u_l)).expect("&u32 | ()");
+        let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32))?;
+        let b_ref_u32 = body_tys.intern(PNode::Ref(Mutbl::Not, b_u32))?;
+        let b_unit = body_tys.intern(PNode::Tuple(List::EMPTY))?;
+        let u_l = body_tys.intern_list(&[b_ref_u32, b_unit])?;
+        let u_ty = body_tys.intern(PNode::Union(u_l))?;
 
         let pats = [
             bind("v", None),             // 0: 42u32
@@ -494,7 +497,7 @@ fn union_niche_ref_unit_and_single_member() {
 
             let lit_ids = [ExprId(0), ExprId(6)];
             let lit_ranges = [Range { start: 0, end: 5 }, Range { start: 5, end: 11 }];
-            return check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges));
+            return Ok(check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges)));
         }
         let exprs = [
             Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U32)))),                // 0: 42u32
@@ -528,11 +531,11 @@ fn union_niche_ref_unit_and_single_member() {
 
         let lit_ids = [ExprId(0), ExprId(5)];
         let lit_ranges = [Range { start: 0, end: 5 }, Range { start: 5, end: 11 }];
-        check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges))
+        Ok(check_and_eval_u32(&fx, &bv, owner, lit_text, (&lit_ids, &lit_ranges)))
     };
 
-    assert_eq!(run_niche(true), 42, "niche-optimized `&u32 | ()` holding `&u32`");
-    assert_eq!(run_niche(false), 999, "niche-optimized `&u32 | ()` holding `()`");
+    assert_eq!(run_niche(true)?, 42, "niche-optimized `&u32 | ()` holding `&u32`");
+    assert_eq!(run_niche(false)?, 999, "niche-optimized `&u32 | ()` holding `()`");
 
     // Transparent single-member union `PNode::Union([u32])`.
     let alloc = heap();
@@ -541,9 +544,9 @@ fn union_niche_ref_unit_and_single_member() {
     let owner = fx.func("SINGLE", 0, &[], u32_t, Default::default());
     fx.finish();
     let mut body_tys = PortableTys::new_in(alloc);
-    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32)).expect("u32");
-    let u1_l = body_tys.intern_list(&[b_u32]).expect("u1");
-    let u1_ty = body_tys.intern(PNode::Union(u1_l)).expect("single-member union");
+    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32))?;
+    let u1_l = body_tys.intern_list(&[b_u32])?;
+    let u1_ty = body_tys.intern(PNode::Union(u1_l))?;
 
     let pats = [bind("u", None), bind("x", Some(b_u32))];
     let pat_ranges = ranges_for(pats.len());
@@ -570,6 +573,7 @@ fn union_niche_ref_unit_and_single_member() {
     let lit_ids = [ExprId(0)];
     let lit_ranges = [Range { start: 0, end: 5 }];
     assert_eq!(check_and_eval_u32(&fx, &bv, owner, "55u32", (&lit_ids, &lit_ranges)), 55);
+    Ok(())
 }
 
 fn eval_reflect_call(
@@ -637,7 +641,7 @@ fn eval_reflect_call(
 /// (empty, overlapping, disjoint, reordered canonical schemas), tuples, structs, enums, and
 /// primitives.
 #[test]
-fn structural_record_reflection_intrinsics_in_consteval() {
+fn structural_record_reflection_intrinsics_in_consteval() -> Result<(), CheckError> {
     let alloc = heap();
     let mut fx = Fx::new();
     let fx_usize = fx.ty(PNode::Uint(UintTy::Usize));
@@ -668,70 +672,70 @@ fn structural_record_reflection_intrinsics_in_consteval() {
     ];
 
     let mut body_tys = PortableTys::new_in(alloc);
-    let b_u8 = body_tys.intern(PNode::Uint(UintTy::U8)).expect("u8");
-    let b_u16 = body_tys.intern(PNode::Uint(UintTy::U16)).expect("u16");
-    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32)).expect("u32");
-    let b_u64 = body_tys.intern(PNode::Uint(UintTy::U64)).expect("u64");
-    let b_i32 = body_tys.intern(PNode::Int(IntTy::I32)).expect("i32");
-    let b_bool = body_tys.intern(PNode::Bool).expect("bool");
-    let b_unit = body_tys.intern(PNode::Tuple(List::EMPTY)).expect("()");
+    let b_u8 = body_tys.intern(PNode::Uint(UintTy::U8))?;
+    let b_u16 = body_tys.intern(PNode::Uint(UintTy::U16))?;
+    let b_u32 = body_tys.intern(PNode::Uint(UintTy::U32))?;
+    let b_u64 = body_tys.intern(PNode::Uint(UintTy::U64))?;
+    let b_i32 = body_tys.intern(PNode::Int(IntTy::I32))?;
+    let b_bool = body_tys.intern(PNode::Bool)?;
+    let b_unit = body_tys.intern(PNode::Tuple(List::EMPTY))?;
     let b_pair = {
-        let l = body_tys.intern_list(&[b_u8, b_u32]).expect("pair list");
-        body_tys.intern(PNode::Tuple(l)).expect("pair")
+        let l = body_tys.intern_list(&[b_u8, b_u32])?;
+        body_tys.intern(PNode::Tuple(l))?
     };
     let b_quad = {
-        let l = body_tys.intern_list(&[b_u8, b_u16, b_u32, b_u64]).expect("quad list");
-        body_tys.intern(PNode::Tuple(l)).expect("quad")
+        let l = body_tys.intern_list(&[b_u8, b_u16, b_u32, b_u64])?;
+        body_tys.intern(PNode::Tuple(l))?
     };
-    let b_unit_struct = body_tys.intern(PNode::Adt(unit_struct, List::EMPTY)).expect("UnitS");
-    let b_braced_struct = body_tys.intern(PNode::Adt(braced_struct, List::EMPTY)).expect("Point");
-    let b_tuple_struct = body_tys.intern(PNode::Adt(tuple_struct, List::EMPTY)).expect("Triple");
-    let b_multi_enum = body_tys.intern(PNode::Adt(multi_enum, List::EMPTY)).expect("Choice");
-    let b_single_enum = body_tys.intern(PNode::Adt(single_enum, List::EMPTY)).expect("Solo");
+    let b_unit_struct = body_tys.intern(PNode::Adt(unit_struct, List::EMPTY))?;
+    let b_braced_struct = body_tys.intern(PNode::Adt(braced_struct, List::EMPTY))?;
+    let b_tuple_struct = body_tys.intern(PNode::Adt(tuple_struct, List::EMPTY))?;
+    let b_multi_enum = body_tys.intern(PNode::Adt(multi_enum, List::EMPTY))?;
+    let b_single_enum = body_tys.intern(PNode::Adt(single_enum, List::EMPTY))?;
 
     // Records:
     // empty = {}
-    body_tys.register_record_schema(RecordSchema::EMPTY, &[]).expect("empty schema");
-    let rec_empty = body_tys.intern(PNode::Record(RecordSchema::EMPTY, List::EMPTY)).expect("{}");
+    assert_eq!(body_tys.register_record_schema(RecordSchema::EMPTY, &[]), Ok(()));
+    let rec_empty = body_tys.intern(PNode::Record(RecordSchema::EMPTY, List::EMPTY))?;
 
     // pos = { x: i32, y: i32 }
     let pos_names = [Name::of("x"), Name::of("y")];
     let pos_schema = RecordSchema::of_sorted_names(&pos_names);
-    body_tys.register_record_schema(pos_schema, &pos_names).expect("pos schema");
-    let pos_fields = body_tys.intern_list(&[b_i32, b_i32]).expect("pos fields");
-    let rec_pos = body_tys.intern(PNode::Record(pos_schema, pos_fields)).expect("pos");
+    assert_eq!(body_tys.register_record_schema(pos_schema, &pos_names), Ok(()));
+    let pos_fields = body_tys.intern_list(&[b_i32, b_i32])?;
+    let rec_pos = body_tys.intern(PNode::Record(pos_schema, pos_fields))?;
 
     // Reordered-source canonical record `{ y: i32, x: i32 }` -> same canonical sorted names [x, y]
     let reordered_names = [Name::of("x"), Name::of("y")];
     let reordered_schema = RecordSchema::of_sorted_names(&reordered_names);
-    let rec_pos_reordered = body_tys.intern(PNode::Record(reordered_schema, pos_fields)).expect("pos reordered");
+    let rec_pos_reordered = body_tys.intern(PNode::Record(reordered_schema, pos_fields))?;
 
     // vel = { vx: i32, vy: i32 } (disjoint from pos)
     let vel_names = [Name::of("vx"), Name::of("vy")];
     let vel_schema = RecordSchema::of_sorted_names(&vel_names);
-    body_tys.register_record_schema(vel_schema, &vel_names).expect("vel schema");
-    let vel_fields = body_tys.intern_list(&[b_i32, b_i32]).expect("vel fields");
-    let rec_vel = body_tys.intern(PNode::Record(vel_schema, vel_fields)).expect("vel");
+    assert_eq!(body_tys.register_record_schema(vel_schema, &vel_names), Ok(()));
+    let vel_fields = body_tys.intern_list(&[b_i32, b_i32])?;
+    let rec_vel = body_tys.intern(PNode::Record(vel_schema, vel_fields))?;
 
     // hp_a = { hp: u32, x: i32 }, hp_b = { hp: u64, shield: u32 } (overlapping on `hp`)
     let hpa_names = [Name::of("hp"), Name::of("x")];
     let hpa_schema = RecordSchema::of_sorted_names(&hpa_names);
-    body_tys.register_record_schema(hpa_schema, &hpa_names).expect("hpa schema");
-    let hpa_fields = body_tys.intern_list(&[b_u32, b_i32]).expect("hpa fields");
-    let rec_hpa = body_tys.intern(PNode::Record(hpa_schema, hpa_fields)).expect("hpa");
+    assert_eq!(body_tys.register_record_schema(hpa_schema, &hpa_names), Ok(()));
+    let hpa_fields = body_tys.intern_list(&[b_u32, b_i32])?;
+    let rec_hpa = body_tys.intern(PNode::Record(hpa_schema, hpa_fields))?;
 
     let hpb_names = [Name::of("hp"), Name::of("shield")];
     let hpb_schema = RecordSchema::of_sorted_names(&hpb_names);
-    body_tys.register_record_schema(hpb_schema, &hpb_names).expect("hpb schema");
-    let hpb_fields = body_tys.intern_list(&[b_u64, b_u32]).expect("hpb fields");
-    let rec_hpb = body_tys.intern(PNode::Record(hpb_schema, hpb_fields)).expect("hpb");
+    assert_eq!(body_tys.register_record_schema(hpb_schema, &hpb_names), Ok(()));
+    let hpb_fields = body_tys.intern_list(&[b_u64, b_u32])?;
+    let rec_hpb = body_tys.intern(PNode::Record(hpb_schema, hpb_fields))?;
 
     // tri = { a: u8, b: u16, c: u32 }
     let tri_names = [Name::of("a"), Name::of("b"), Name::of("c")];
     let tri_schema = RecordSchema::of_sorted_names(&tri_names);
-    body_tys.register_record_schema(tri_schema, &tri_names).expect("tri schema");
-    let tri_fields = body_tys.intern_list(&[b_u8, b_u16, b_u32]).expect("tri fields");
-    let rec_tri = body_tys.intern(PNode::Record(tri_schema, tri_fields)).expect("tri");
+    assert_eq!(body_tys.register_record_schema(tri_schema, &tri_names), Ok(()));
+    let tri_fields = body_tys.intern_list(&[b_u8, b_u16, b_u32])?;
+    let rec_tri = body_tys.intern(PNode::Record(tri_schema, tri_fields))?;
 
     let view = body_tys.view();
 
@@ -777,4 +781,5 @@ fn structural_record_reflection_intrinsics_in_consteval() {
     assert_eq!(schema_id(b_pair), 0, "tuple returns 0");
     assert_eq!(schema_id(b_braced_struct), 0, "nominal struct returns 0");
     assert_eq!(schema_id(b_multi_enum), 0, "enum returns 0");
+    Ok(())
 }

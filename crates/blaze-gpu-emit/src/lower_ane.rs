@@ -910,17 +910,17 @@ mod tests {
     use super::*;
     use crate::{NumericPolicy, optimize_graph, tests::Sink};
     use blaze_own::{
-        Erased, cap::String,
+        DropWith, Erased, LinearGuard, cap::String,
         testing::{Counting, TestHeap},
     };
 
     #[test]
-    fn causal_mask_replaces_upper_triangle_instead_of_penalizing_scores() {
+    fn causal_mask_replaces_upper_triangle_instead_of_penalizing_scores() -> Result<(), AneEmitError> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
         with alloc = alloc {
-            let mut graph = ComputeGraph::new();
+            let mut graph = LinearGuard::new(ComputeGraph::new(), |v| v.drop_with(alloc));
             let policy = NumericPolicy::STRICT;
             let x = graph.input(0, Shape::d2(2, 3), ScalarTy::F16, policy);
             let y = graph.causal_mask(x, policy);
@@ -930,17 +930,16 @@ mod tests {
                 check_npu_eligible(&graph, 256),
                 Err(NpuIneligibleReason::ExceedsSramBudget { required: 768, available: 256 })
             ));
-            let proof = check_npu_eligible(&graph, u64::MAX).unwrap();
-            let mut source = String::new();
-            emit_ane_mil(&graph, &proof, &mut Sink(&mut source, alloc)).unwrap();
+            let proof = check_npu_eligible(&graph, u64::MAX).map_err(AneEmitError::Ineligible)?;
+            let mut source = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
+            emit_ane_mil(&graph, &proof, &mut Sink(&mut source, alloc))?;
             let mil = source.as_str();
             assert!(mil.contains("v1_keep = equal(x=v1_mtril, y=v1_mfill)"));
             assert!(mil.contains("v1_mask = log(epsilon=v1_zero, x=v1_mtril)"));
             assert!(mil.contains("v1 = select(cond=v1_keep, a=in0, b=v1_mask)"));
-            source.free();
-            graph.free();
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
@@ -1034,14 +1033,14 @@ mod tests {
     }
 
     #[test]
-    fn native_attention_requires_the_default_scale() {
+    fn native_attention_requires_the_default_scale() -> Result<(), AneEmitError> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
         with alloc = alloc {
             // Adjacent FP16 values, closer than the former absolute tolerance.
             for scale in [0.125_f32, 0.12493896484375_f32] {
-                let mut graph = ComputeGraph::new();
+                let mut graph = LinearGuard::new(ComputeGraph::new(), |v| v.drop_with(alloc));
                 let policy = NumericPolicy::FLASH_F32;
                 let shape = Shape::d2(128, 64);
                 let q = graph.input(0, shape, ScalarTy::F32, policy);
@@ -1056,17 +1055,16 @@ mod tests {
                 // Four [128, 64] tensors fit in 64 KiB. Explicit [128, 128]
                 // score tensors must be included for non-native attention.
                 assert_eq!(check_npu_eligible(&graph, 65_536).is_ok(), scale == 0.125);
-                let proof = check_npu_eligible(&graph, u64::MAX).unwrap();
-                let mut source = String::new();
-                emit_ane_mil(&graph, &proof, &mut Sink(&mut source, alloc)).unwrap();
+                let proof = check_npu_eligible(&graph, u64::MAX).map_err(AneEmitError::Ineligible)?;
+                let mut source = LinearGuard::new(String::new(), |v| v.drop_with(alloc));
+                emit_ane_mil(&graph, &proof, &mut Sink(&mut source, alloc))?;
                 assert_eq!(source.as_str().contains("scaled_dot_product_attention("), scale == 0.125);
                 if scale != 0.125 {
                     assert!(source.as_str().contains("val=fp16(0.12493896484375000)"));
                 }
-                source.free();
-                graph.free();
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 }

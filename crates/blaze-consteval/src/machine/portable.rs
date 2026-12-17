@@ -316,7 +316,7 @@ mod tests {
         let mut pool = InternPool::new_in(alloc);
         let mut imports = Imports::new_in(alloc);
         for bits in [8, 16, 32, 64, 128, 129, 255] {
-            let w = core::num::NonZeroU8::new(bits).unwrap();
+            let Some(w) = core::num::NonZeroU8::new(bits) else { panic!("zero fixture width") };
             let nodes = [PNode::Int(IntTy::Bits(w)), PNode::Uint(UintTy::Bits(w))];
             let tys = PTys::flat(&nodes, &[]);
             assert!(intern_portable_ty(&mut pool, tys, PTy(0), &mut imports).is_err());
@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn mono_keys_ignore_offsets_and_retain_order_and_high_bits() {
+    fn mono_keys_ignore_offsets_and_retain_order_and_high_bits() -> Result<()> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut pool = InternPool::new_in(alloc);
         let mut imports = Imports::new_in(alloc);
@@ -360,36 +360,39 @@ mod tests {
         let lists = [PTy(0), PTy(1), PTy(0), PTy(1), PTy(0), PTy(2)];
         let tys = PTys::flat(&nodes, &lists);
         let mut key = |item, start| {
-            intern_portable_args(&mut pool, tys, ItemKey(item), List { start, len: 2 }, &mut imports).unwrap()
+            intern_portable_args(&mut pool, tys, ItemKey(item), List { start, len: 2 }, &mut imports)
         };
-        let a = key(1, 0);
-        assert_eq!(a, key(1, 2));
-        let reversed = key(1, 1);
+        let a = key(1, 0)?;
+        assert_eq!(a, key(1, 2)?);
+        let reversed = key(1, 1)?;
         assert_ne!(a, reversed);
-        assert_ne!(a, key(1, 4));
-        assert_ne!(a, key(1 | (1 << 127), 0));
+        assert_ne!(a, key(1, 4)?);
+        assert_ne!(a, key(1 | (1 << 127), 0)?);
         assert!(pool.mono_key(a).arg_order_bits.is_empty());
         assert_eq!(pool.mono_key(reversed).arg_order_bits.get(0), Some(1));
+        Ok(())
     }
 
     #[test]
-    fn nested_types_distinguish_defaults_and_owner_kinds() {
+    fn nested_types_distinguish_defaults_and_owner_kinds() -> core::result::Result<(), alloc::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut pool = InternPool::new_in(alloc);
         let mut imports = Imports::new_in(alloc);
         let mut tys = PortableTys::new_in(alloc);
-        let a = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1).unwrap();
-        let b = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1 | (1 << 63)).unwrap();
-        let args = tys.intern_list(&[a, b, a]).unwrap();
-        let other = tys.intern_list(&[b, a, a]).unwrap();
+        let setup = |err: blaze_typeck::CheckError| alloc::format!("{err:?}");
+        let a = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1).map_err(setup)?;
+        let b = tys.intern_record_with_defaults(RecordSchema::EMPTY, List::EMPTY, 1 | (1 << 63)).map_err(setup)?;
+        let args = tys.intern_list(&[a, b, a]).map_err(setup)?;
+        let other = tys.intern_list(&[b, a, a]).map_err(setup)?;
         let owner = ItemKey(9);
-        let closure = tys.intern(PNode::Closure { owner, ordinal: 0, args }).unwrap();
-        let coroutine = tys.intern(PNode::Coroutine { owner, ordinal: 0, args }).unwrap();
-        let swapped = tys.intern(PNode::Closure { owner, ordinal: 0, args: other }).unwrap();
-        let mut import = |t| intern_portable_ty(&mut pool, tys.view(), t, &mut imports).unwrap();
-        let first = import(closure);
-        assert_ne!(first, import(coroutine));
-        assert_ne!(first, import(swapped));
-        assert_eq!(first, import(closure));
+        let closure = tys.intern(PNode::Closure { owner, ordinal: 0, args }).map_err(setup)?;
+        let coroutine = tys.intern(PNode::Coroutine { owner, ordinal: 0, args }).map_err(setup)?;
+        let swapped = tys.intern(PNode::Closure { owner, ordinal: 0, args: other }).map_err(setup)?;
+        let mut import = |t| intern_portable_ty(&mut pool, tys.view(), t, &mut imports).map_err(|err| alloc::format!("{err:?}"));
+        let first = import(closure)?;
+        assert_ne!(first, import(coroutine)?);
+        assert_ne!(first, import(swapped)?);
+        assert_eq!(first, import(closure)?);
+        Ok(())
     }
 }

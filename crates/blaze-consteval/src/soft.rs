@@ -794,7 +794,7 @@ mod tests {
                 let (a, b) = (u128::from(x.to_bits()), u128::from(y.to_bits()));
                 let same = |got: u128, want: f64, op: &str| {
                     if want.is_nan() {
-                        assert!(f64::from_bits(u64::try_from(got).unwrap()).is_nan(), "{x:e} {op} {y:e}: NaN wanted");
+                        assert!(u64::try_from(got).is_ok_and(|bits| f64::from_bits(bits).is_nan()), "{x:e} {op} {y:e}: NaN wanted");
                     } else {
                         assert_eq!(got, u128::from(want.to_bits()), "{x:e} {op} {y:e}");
                     }

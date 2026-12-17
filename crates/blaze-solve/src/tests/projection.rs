@@ -15,7 +15,10 @@ use crate::tys::{FnBinder, Tys};
 
 fn in_context(run: impl FnOnce(&mut Cx<'_, '_, TestTys, World>) -> Result<(), Stop>) -> Result<(), Stop> {
     let alloc = blaze_own::testing::heap().alloc();
-    let world = World::build(&[]).expect("empty world");
+    let world = match World::build(&[]) {
+        Ok(world) => world,
+        Err(e) => panic!("empty world: {e}"),
+    };
     let mut added = guard(CapVec::new(), alloc);
     let mut cx = Cx {
         tys: &mut TestTys::new(), ask: Ask::new(&world), reads: &mut ReadLog::new_in(alloc),
@@ -133,7 +136,10 @@ fn callable_and_wf_require_type_operands_and_an_output() -> Result<(), Stop> {
     use crate::eval::Solver;
 
     in_context(|cx| {
-        let world = World::build(&[]).expect("empty world");
+        let world = match World::build(&[]) {
+            Ok(world) => world,
+            Err(e) => panic!("empty world: {e}"),
+        };
         let ty = cx.mk(TyKind::Bool)?;
         let region = cx.mk(TyKind::ReStatic)?;
         let konst = cx.mk(TyKind::ConstParam(0))?;
@@ -182,14 +188,20 @@ fn gat_arity_is_checked_even_for_a_constant_impl_value() -> Result<(), Stop> {
     use crate::eval::{Answer, Solver};
     use crate::testing::{parse::parse_file, world::def_of};
 
-    let file = parse_file(
+    let file = match parse_file(
         "lang(sized) trait Sized
          trait Family { type Out<T>; }
          impl Family for bool { type Out<T> = bool; }
          impl Family for char { type Out = bool; }",
-    ).expect("GAT declarations");
+    ) {
+        Ok(file) => file,
+        Err(e) => panic!("GAT declarations: {e}"),
+    };
     let decls: alloc::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
-    let world = World::build(&decls).expect("GAT world");
+    let world = match World::build(&decls) {
+        Ok(world) => world,
+        Err(e) => panic!("GAT world: {e}"),
+    };
     let alloc = blaze_own::testing::heap().alloc();
     let mut tys = TestTys::new();
     let item = def_of("assoc", "Family::Out");

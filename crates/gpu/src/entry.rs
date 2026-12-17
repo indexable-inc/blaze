@@ -1277,9 +1277,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_host_stores_publish_whole_texels() {
+    fn shared_host_stores_publish_whole_texels() -> Result<(), &'static str> {
         let mut pixels = [Vec4::splat(0.0); 2];
-        let texture = Texture2dWrite::from_rgba32f_mut(2, 1, &mut pixels).expect("valid texture");
+        let texture = Texture2dWrite::from_rgba32f_mut(2, 1, &mut pixels)?;
         std::thread::scope(|scope| {
             let shared = &texture;
             for value in [1.0, 2.0] {
@@ -1292,6 +1292,7 @@ mod tests {
         });
         assert_eq!(pixels[0], Vec4::splat(0.0));
         assert!(pixels[1] == Vec4::splat(1.0) || pixels[1] == Vec4::splat(2.0));
+        Ok(())
     }
 }
 

@@ -117,18 +117,19 @@ fn phased_dispatch_rejects_wrapped_local_indices_before_writes() {
 }
 
 #[test]
-fn subgroup_ids_span_rows_and_planes_and_restart_per_group() {
+fn subgroup_ids_span_rows_and_planes_and_restart_per_group() -> Result<(), LaunchError> {
     let grid = Grid::new(uvec3(2, 1, 1), uvec3(8, 8, 2));
     let mut lane = 0u32;
     dispatch_compute(grid, |t| {
         assert_eq!(t.subgroup_id_uniform().into_inner(), (lane % 128) / 32);
         lane += 1;
-    }).expect("valid grid");
+    })?;
     assert_eq!(lane, 256);
+    Ok(())
 }
 
 #[test]
-fn partial_writes_do_not_leak_across_workgroups() {
+fn partial_writes_do_not_leak_across_workgroups() -> Result<(), LaunchError> {
     let shared = SharedMem::<u32, 2>::new(17);
     let grid = Grid::new(uvec3(2, 1, 1), uvec3(2, 1, 1));
     dispatch_workgroup_2phase(
@@ -143,7 +144,7 @@ fn partial_writes_do_not_leak_across_workgroups() {
             let expected = if t.group().x == 0 { [0, 17] } else { [17, 3] };
             assert_eq!([r.read(0), r.read(1)], expected.map(Some));
         },
-    ).expect("valid phased grid");
+    )
 }
 
 /// Types that support screen-space finite-difference derivatives (`dpdx`, `dpdy`, `fwidth`) across

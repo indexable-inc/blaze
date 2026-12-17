@@ -4588,12 +4588,12 @@ using alloc: Alloc<'_> {
 mod tests {
     use blaze_comptime::types::{ComptimeTypeArena, FieldVis, TypeExprKind};
     use blaze_own::cap::Vec as CapVec;
-    use blaze_own::{Alloc, DropWith, testing::heap};
+    use blaze_own::{Alloc, LinearGuard, testing::heap};
 
     use super::{
         CostTier, EcsQueryError, EcsSchema, PairElem, TermAccess, TermOper, TermPred, TermSubject,
         TermTraversal, compile_ecs_query, compile_ecs_query_with_row, format_ecs_row_type,
-        parse_ecs_query, plan_ecs_query, synthesize_ecs_query_row, validate_ecs_query,
+        parse_ecs_query, plan_ecs_query, query_guard, synthesize_ecs_query_row, validate_ecs_query,
     };
     use crate::{EcsError, Entity, Id, World};
 
@@ -4626,41 +4626,30 @@ mod tests {
         heap().alloc()
     }
 
-    fn demo_schema() -> EcsSchema using alloc: Alloc<'_> {
-        let mut s = EcsSchema::with_builtins().expect("builtins");
-        s.register_component_typed::<Position>("Position").expect("Position");
-        s.register_component_typed::<Velocity>("Velocity").expect("Velocity");
-        s.register_component_typed::<Health>("Health").expect("Health");
-        s.register_component_typed::<Transform>("Transform").expect("Transform");
-        s.register_component_typed::<Color>("Color").expect("Color");
-        s.register_tag("Disabled").expect("Disabled");
-        s.register_tag("Active").expect("Active");
-        s.register_relation("Likes", false, false).expect("Likes");
-        s.register_relation("Eats", false, false).expect("Eats");
-        s.register_entity("Bob").expect("Bob");
-        s
-    }
-
-    fn format_row<'a>(
-        arena: &ComptimeTypeArena,
-        ty: blaze_comptime::types::ComptimeType,
-        buf: &'a mut CapVec<u8>,
-    ) -> &'a str
-    using alloc: Alloc<'_> {
-        buf.clear();
-        format_ecs_row_type(arena, ty, buf).expect("format_ecs_row_type");
-        core::str::from_utf8(buf.as_slice()).expect("utf8")
+    fn demo_schema() -> Result<EcsSchema, EcsQueryError> using alloc: Alloc<'_> {
+        let mut s = query_guard(EcsSchema::with_builtins()?, alloc);
+        s.register_component_typed::<Position>("Position")?;
+        s.register_component_typed::<Velocity>("Velocity")?;
+        s.register_component_typed::<Health>("Health")?;
+        s.register_component_typed::<Transform>("Transform")?;
+        s.register_component_typed::<Color>("Color")?;
+        s.register_tag("Disabled")?;
+        s.register_tag("Active")?;
+        s.register_relation("Likes", false, false)?;
+        s.register_relation("Eats", false, false)?;
+        s.register_entity("Bob")?;
+        Ok(LinearGuard::dismiss(s))
     }
 
     #[test]
-    fn parse_flecs_42_full_query_grammar() {
+    fn parse_flecs_42_full_query_grammar() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
             let dsl = "[in] Position, [inout] Velocity, [out] Transform, [none] Active, \
                        !Disabled, ?Health, Position(up(ChildOf)), Transform(cascade(ChildOf)), \
                        Color(self|up(IsA)), (ChildOf, $parent), (Likes, Bob), (Eats, *), (IsA, _), \
                        $parent.Position, Active || Disabled";
-            let ast = parse_ecs_query(dsl).expect("parse full grammar");
+            let ast = query_guard(parse_ecs_query(dsl)?, alloc);
 
             assert_eq!(ast.clauses().len(), 15);
             assert_eq!(ast.terms().len(), 16);
@@ -4696,30 +4685,30 @@ mod tests {
             assert_eq!(t[13].pred, TermPred::Component("Position"));
             assert_eq!(t[14].oper, TermOper::Or);
             assert_eq!(t[15].oper, TermOper::Or);
-
-            ast.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn synthesize_row_struct_and_deterministic_cache_hit() {
+    fn synthesize_row_struct_and_deterministic_cache_hit() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let schema = demo_schema();
-            let mut arena = ComptimeTypeArena::new();
+            let schema = query_guard(demo_schema()?, alloc);
+            let mut arena = query_guard(ComptimeTypeArena::new(), alloc);
 
-            let q1 = parse_ecs_query(
+            let q1 = query_guard(parse_ecs_query(
                 "[in] Position, [inout] Velocity, !Disabled, [none] Active, ?Health, (ChildOf, $parent)",
-            )
-            .expect("parse q1");
-            let row1 = synthesize_ecs_query_row(&mut arena, &schema, &q1).expect("synth q1");
+            )?, alloc);
+            let row1 = synthesize_ecs_query_row(&mut arena, &schema, &q1)?;
 
             assert_eq!(row1.field_count, 4);
             assert_eq!(row1.var_count, 1);
             assert_eq!(arena.cache_misses(), 1);
             assert_eq!(arena.cache_hits(), 0);
 
-            let entry = arena.get_synthesized(row1.row_key).expect("row entry");
+            let Some(entry) = arena.get_synthesized(row1.row_key) else {
+                panic!("synthesized row missing from the arena under its returned key");
+            };
             let fields = arena.synthesized_fields(entry);
             assert_eq!(fields.len(), 4);
 
@@ -4752,44 +4741,42 @@ mod tests {
             assert_eq!(arena.str_at(fields[3].name), "parent");
             assert!(matches!(arena.kind_of(fields[3].ty), Some(TypeExprKind::Named { .. })));
 
-            let mut buf = CapVec::<u8>::new();
+            let mut buf = query_guard(CapVec::<u8>::new(), alloc);
+            format_ecs_row_type(&arena, row1.row_ty, &mut buf)?;
             assert_eq!(
-                format_row(&arena, row1.row_ty, &mut buf),
-                "{ position: &Position, velocity: &mut Velocity, health: Option<&Health>, parent: Entity }"
+                buf.as_slice(),
+                b"{ position: &Position, velocity: &mut Velocity, health: Option<&Health>, parent: Entity }"
             );
 
             // Reformatted equivalent query (using `&Position`, `mut Velocity`, comments & newlines)
             // MUST hit the exact SynthesizedStructKey cache (Rule 23: cache_hits increments!).
-            let q2 = parse_ecs_query(
+            let q2 = query_guard(parse_ecs_query(
                 "# physics step\n&Position,\n mut Velocity,\n !Disabled,\n ?Health,\n (ChildOf, $parent),",
-            )
-            .expect("parse q2");
-            let row2 = synthesize_ecs_query_row(&mut arena, &schema, &q2).expect("synth q2");
+            )?, alloc);
+            let row2 = synthesize_ecs_query_row(&mut arena, &schema, &q2)?;
             assert_eq!(row2.row_key, row1.row_key);
             assert_eq!(row2.row_ty, row1.row_ty);
             assert_eq!(arena.cache_misses(), 1);
             assert_eq!(arena.cache_hits(), 1);
-
-            buf.drop_with(alloc);
-            q1.drop_with(alloc);
-            q2.drop_with(alloc);
-            arena.drop_with(alloc);
-            schema.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn compile_time_aliasing_unknown_unbound_and_invalid_cascade_refused() {
+    fn compile_time_aliasing_unknown_unbound_and_invalid_cascade_refused() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let schema = demo_schema();
-            let mut arena = ComptimeTypeArena::new();
+            let schema = query_guard(demo_schema()?, alloc);
+            let mut arena = query_guard(ComptimeTypeArena::new(), alloc);
 
             // 1. Empty query refused.
-            assert_eq!(parse_ecs_query("   \n # only comment").unwrap_err(), EcsQueryError::EmptyQuery);
+            assert!(matches!(
+                parse_ecs_query("   \n # only comment").map(|ast| query_guard(ast, alloc)),
+                Err(EcsQueryError::EmptyQuery)
+            ));
 
             // 2. Compile-time aliasing refusal: `[inout] Position, [in] Position` -> MutAliasConflict!
-            let q_alias = parse_ecs_query("[inout] Position, [in] Position").expect("parse alias");
+            let q_alias = query_guard(parse_ecs_query("[inout] Position, [in] Position")?, alloc);
             assert!(matches!(
                 synthesize_ecs_query_row(&mut arena, &schema, &q_alias),
                 Err(EcsQueryError::MutAliasConflict { .. })
@@ -4799,39 +4786,39 @@ mod tests {
             assert_eq!(arena.cache_misses(), 0);
 
             // 3. Double mutable borrow & mutable borrow of shared ancestor refused.
-            let q_double_mut = parse_ecs_query("mut Velocity, [out] Velocity").expect("parse");
+            let q_double_mut = query_guard(parse_ecs_query("mut Velocity, [out] Velocity")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_double_mut),
                 Err(EcsQueryError::MutAliasConflict { .. })
             ));
-            let q_mut_up = parse_ecs_query("[inout] Position(up(ChildOf))").expect("parse");
+            let q_mut_up = query_guard(parse_ecs_query("[inout] Position(up(ChildOf))")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_mut_up),
                 Err(EcsQueryError::MutAliasConflict { .. })
             ));
 
             // 4. Unknown component refused.
-            let q_unknown = parse_ecs_query("[in] Position, ?NonExistent").expect("parse");
+            let q_unknown = query_guard(parse_ecs_query("[in] Position, ?NonExistent")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_unknown),
                 Err(EcsQueryError::UnknownComponent { .. })
             ));
 
             // 5. Unbound `$var` refused.
-            let q_unbound = parse_ecs_query("[in] Position, $parent.Position").expect("parse");
+            let q_unbound = query_guard(parse_ecs_query("[in] Position, $parent.Position")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_unbound),
                 Err(EcsQueryError::UnboundVar { .. })
             ));
 
             // 6. Invalid `cascade` on non-traversable relation (`Likes`) and conflicting cascades refused.
-            let q_bad_cascade = parse_ecs_query("Transform(cascade(Likes))").expect("parse");
+            let q_bad_cascade = query_guard(parse_ecs_query("Transform(cascade(Likes))")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_bad_cascade),
                 Err(EcsQueryError::InvalidCascade { .. })
             ));
             let q_two_cascades =
-                parse_ecs_query("Transform(cascade(ChildOf)), Position(cascade(IsA))").expect("parse");
+                query_guard(parse_ecs_query("Transform(cascade(ChildOf)), Position(cascade(IsA))")?, alloc);
             assert!(matches!(
                 validate_ecs_query(&schema, &q_two_cascades),
                 Err(EcsQueryError::InvalidCascade { .. })
@@ -4839,38 +4826,28 @@ mod tests {
 
             // 7. Invalid access modifier refused at parse time.
             assert!(matches!(
-                parse_ecs_query("[bogus] Position").unwrap_err(),
-                EcsQueryError::InvalidModifier { .. }
+                parse_ecs_query("[bogus] Position").map(|ast| query_guard(ast, alloc)),
+                Err(EcsQueryError::InvalidModifier { .. })
             ));
             assert!(matches!(
-                parse_ecs_query("[inout] !Disabled").unwrap_err(),
-                EcsQueryError::InvalidModifier { .. }
+                parse_ecs_query("[inout] !Disabled").map(|ast| query_guard(ast, alloc)),
+                Err(EcsQueryError::InvalidModifier { .. })
             ));
-
-            q_alias.drop_with(alloc);
-            q_double_mut.drop_with(alloc);
-            q_mut_up.drop_with(alloc);
-            q_unknown.drop_with(alloc);
-            q_unbound.drop_with(alloc);
-            q_bad_cascade.drop_with(alloc);
-            q_two_cascades.drop_with(alloc);
-            arena.drop_with(alloc);
-            schema.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn cost_ordered_planner_places_narrow_exclusions_and_joins_before_broad_scans() {
+    fn cost_ordered_planner_places_narrow_exclusions_and_joins_before_broad_scans() -> Result<(), EcsQueryError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let schema = demo_schema();
+            let schema = query_guard(demo_schema()?, alloc);
             // Intentionally written in worst order: optional -> wildcard -> components -> var-read -> pair -> not.
-            let ast = parse_ecs_query(
+            let ast = query_guard(parse_ecs_query(
                 "?Health, (Eats, *), $parent.Position, [in] Position, [inout] Velocity, (ChildOf, $parent), !Disabled, Active",
-            )
-            .expect("parse");
+            )?, alloc);
 
-            let plan = plan_ecs_query(&schema, &ast).expect("plan");
+            let plan = query_guard(plan_ecs_query(&schema, &ast)?, alloc);
             let tiers: [CostTier; 8] = [
                 plan.steps()[0].tier,
                 plan.steps()[1].tier,
@@ -4894,60 +4871,58 @@ mod tests {
                     CostTier::OptionalFetch,     // ?Health
                 ]
             );
-
-            plan.drop_with(alloc);
-            ast.drop_with(alloc);
-            schema.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_exec_dsl_query_end_to_end_physics_and_parent_bindings() {
+    fn live_world_exec_dsl_query_end_to_end_physics_and_parent_bindings() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let pos_cid = world.register_copy::<Position>().expect("reg Position");
-            let _ = world.register_copy::<Velocity>().expect("reg Velocity");
-            let _ = world.register_copy::<Health>().expect("reg Health");
-            let disabled_tag = world.tag_entity::<Disabled>().expect("Disabled tag");
+            let mut world = query_guard(World::new()?, a);
+            let pos_cid = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Velocity>()?;
+            let _ = world.register_copy::<Health>()?;
+            let disabled_tag = world.tag_entity::<Disabled>()?;
             let child_of = world.child_of();
 
             // Spawn two parent entities.
-            let parent_a = world.spawn_named("ParentA").expect("ParentA");
-            world.set(parent_a, Position { x: 100, y: 0 }).expect("parent_a pos");
-            let parent_b = world.spawn_named("ParentB").expect("ParentB");
-            world.set(parent_b, Position { x: 200, y: 0 }).expect("parent_b pos");
+            let parent_a = world.spawn_named("ParentA")?;
+            world.set(parent_a, Position { x: 100, y: 0 })?;
+            let parent_b = world.spawn_named("ParentB")?;
+            world.set(parent_b, Position { x: 200, y: 0 })?;
 
             // e1: child of parent_a, has Position + Velocity + Health (MATCHES, Some(Health))
-            let e1 = world.spawn().expect("e1");
-            world.set(e1, Position { x: 1, y: 2 }).expect("e1 pos");
-            world.set(e1, Velocity { dx: 10, dy: 20 }).expect("e1 vel");
-            world.set(e1, Health(80)).expect("e1 health");
-            world.add_pair(e1, child_of, parent_a).expect("e1 parent");
+            let e1 = world.spawn()?;
+            world.set(e1, Position { x: 1, y: 2 })?;
+            world.set(e1, Velocity { dx: 10, dy: 20 })?;
+            world.set(e1, Health(80))?;
+            world.add_pair(e1, child_of, parent_a)?;
 
             // e2: child of parent_b, has Position + Velocity, NO Health (MATCHES, None Health)
-            let e2 = world.spawn().expect("e2");
-            world.set(e2, Position { x: 3, y: 4 }).expect("e2 pos");
-            world.set(e2, Velocity { dx: 30, dy: 40 }).expect("e2 vel");
-            world.add_pair(e2, child_of, parent_b).expect("e2 parent");
+            let e2 = world.spawn()?;
+            world.set(e2, Position { x: 3, y: 4 })?;
+            world.set(e2, Velocity { dx: 30, dy: 40 })?;
+            world.add_pair(e2, child_of, parent_b)?;
 
             // e3: child of parent_a, has Position + Velocity + Disabled (EXCLUDED by !Disabled)
-            let e3 = world.spawn().expect("e3");
-            world.set(e3, Position { x: 5, y: 6 }).expect("e3 pos");
-            world.set(e3, Velocity { dx: 50, dy: 60 }).expect("e3 vel");
-            world.add_tag(e3, disabled_tag).expect("e3 disabled");
-            world.add_pair(e3, child_of, parent_a).expect("e3 parent");
+            let e3 = world.spawn()?;
+            world.set(e3, Position { x: 5, y: 6 })?;
+            world.set(e3, Velocity { dx: 50, dy: 60 })?;
+            world.add_tag(e3, disabled_tag)?;
+            world.add_pair(e3, child_of, parent_a)?;
 
             // e4: orphan (no ChildOf pair) with Position + Velocity (EXCLUDED by (ChildOf, $parent))
-            let e4 = world.spawn().expect("e4");
-            world.set(e4, Position { x: 7, y: 8 }).expect("e4 pos");
-            world.set(e4, Velocity { dx: 70, dy: 80 }).expect("e4 vel");
+            let e4 = world.spawn()?;
+            world.set(e4, Position { x: 7, y: 8 })?;
+            world.set(e4, Velocity { dx: 70, dy: 80 })?;
 
             let dsl = "[in] Position, [inout] Velocity, !Disabled, ?Health, (ChildOf, $parent)";
 
-            let mut arena = ComptimeTypeArena::new();
+            let mut arena = query_guard(ComptimeTypeArena::new(), a);
             let (compiled, synth_row) =
-                compile_ecs_query_with_row(&world, &mut arena, dsl).expect("compile_with_row");
+                compile_ecs_query_with_row(&world, &mut arena, dsl)?;
+            let compiled = query_guard(compiled, a);
             assert_eq!(synth_row.field_count, 4);
             assert_eq!(synth_row.var_count, 1);
 
@@ -4962,7 +4937,7 @@ mod tests {
             let matched = world
                 .exec_compiled_query(&compiled, |row| {
                     let ent = row.entity();
-                    let parent = row.var("parent").expect("$parent bound");
+                    let parent = row.var("parent");
                     let pos = *row.get::<Position>()?;
                     let health = row.get_opt::<Health>()?.copied();
 
@@ -4978,55 +4953,52 @@ mod tests {
 
                     if ent == e1 {
                         seen_e1 = true;
-                        assert_eq!(parent, parent_a);
+                        assert_eq!(parent, Some(parent_a));
                         assert_eq!(health, Some(Health(80)));
                     } else if ent == e2 {
                         seen_e2 = true;
-                        assert_eq!(parent, parent_b);
+                        assert_eq!(parent, Some(parent_b));
                         assert_eq!(health, None);
                     } else {
                         panic!("unexpected entity matched: {ent:?}");
                     }
                     Ok(())
-                })
-                .expect("exec_compiled_query");
+                })?;
 
             assert_eq!(matched, 2);
             assert!(seen_e1);
             assert!(seen_e2);
 
-            compiled.drop_with(a);
-            arena.drop_with(a);
 
-            assert_eq!(world.get::<Velocity>(e1).expect("e1 vel"), Some(&Velocity { dx: 11, dy: 22 }));
-            assert_eq!(world.get::<Velocity>(e2).expect("e2 vel"), Some(&Velocity { dx: 33, dy: 44 }));
-            assert_eq!(world.get::<Velocity>(e3).expect("e3 vel"), Some(&Velocity { dx: 50, dy: 60 }));
-            assert_eq!(world.get::<Velocity>(e4).expect("e4 vel"), Some(&Velocity { dx: 70, dy: 80 }));
-            world.free();
+            assert_eq!(world.get::<Velocity>(e1)?, Some(&Velocity { dx: 11, dy: 22 }));
+            assert_eq!(world.get::<Velocity>(e2)?, Some(&Velocity { dx: 33, dy: 44 }));
+            assert_eq!(world.get::<Velocity>(e3)?, Some(&Velocity { dx: 50, dy: 60 }));
+            assert_eq!(world.get::<Velocity>(e4)?, Some(&Velocity { dx: 70, dy: 80 }));
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_cascade_and_up_traversal_and_var_subject_execution() {
+    fn live_world_cascade_and_up_traversal_and_var_subject_execution() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Transform>().expect("Transform");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Color>().expect("Color");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Transform>()?;
+            let _ = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Color>()?;
             let child_of = world.child_of();
             let is_a = world.is_a();
 
-            let leaf = world.spawn().expect("leaf");
-            let mid = world.spawn().expect("mid");
-            let root = world.spawn().expect("root");
+            let leaf = world.spawn()?;
+            let mid = world.spawn()?;
+            let root = world.spawn()?;
 
-            world.set(root, Transform { world_x: 10 }).expect("root tf");
-            world.set(mid, Transform { world_x: 5 }).expect("mid tf");
-            world.set(leaf, Transform { world_x: 2 }).expect("leaf tf");
+            world.set(root, Transform { world_x: 10 })?;
+            world.set(mid, Transform { world_x: 5 })?;
+            world.set(leaf, Transform { world_x: 2 })?;
 
-            world.add_pair(mid, child_of, root).expect("mid -> root");
-            world.add_pair(leaf, child_of, mid).expect("leaf -> mid");
+            world.add_pair(mid, child_of, root)?;
+            world.add_pair(leaf, child_of, mid)?;
 
             let mut order = [Entity::NULL; 3];
             let mut n = 0usize;
@@ -5039,21 +5011,20 @@ mod tests {
                     let tf = row.get_mut::<Transform>()?;
                     tf.world_x *= 2;
                     Ok(())
-                })
-                .expect("cascade exec");
+                })?;
             assert_eq!(count, 3);
             assert_eq!(order, [root, mid, leaf]);
-            assert_eq!(world.get::<Transform>(root).unwrap(), Some(&Transform { world_x: 20 }));
-            assert_eq!(world.get::<Transform>(mid).unwrap(), Some(&Transform { world_x: 10 }));
-            assert_eq!(world.get::<Transform>(leaf).unwrap(), Some(&Transform { world_x: 4 }));
+            assert_eq!(world.get::<Transform>(root)?, Some(&Transform { world_x: 20 }));
+            assert_eq!(world.get::<Transform>(mid)?, Some(&Transform { world_x: 10 }));
+            assert_eq!(world.get::<Transform>(leaf)?, Some(&Transform { world_x: 4 }));
 
-            let prefab = world.spawn_prefab("EnemyPrefab").expect("prefab");
-            world.set(prefab, Color(0xFF00AA)).expect("prefab color");
+            let prefab = world.spawn_prefab("EnemyPrefab")?;
+            world.set(prefab, Color(0xFF00AA))?;
 
-            let unit = world.spawn().expect("unit");
-            world.set(unit, Position { x: 1, y: 1 }).expect("unit pos");
-            world.add_pair(unit, is_a, prefab).expect("unit IsA prefab");
-            world.add_pair(unit, child_of, root).expect("unit ChildOf root");
+            let unit = world.spawn()?;
+            world.set(unit, Position { x: 1, y: 1 })?;
+            world.add_pair(unit, is_a, prefab)?;
+            world.add_pair(unit, child_of, root)?;
 
             let mut observed_color = 0u32;
             let mut observed_parent_x = 0i32;
@@ -5067,27 +5038,26 @@ mod tests {
                         observed_parent_x = row.get_on_var::<Transform>("parent")?.world_x;
                         Ok(())
                     },
-                )
-                .expect("self|up + var join");
+                )?;
             assert_eq!(joined, 1);
             assert_eq!(observed_color, 0xFF00AA);
             assert_eq!(observed_parent_x, 20);
-            world.free();
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_or_and_read_only_access_enforcement() {
+    fn live_world_or_and_read_only_access_enforcement() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let pos_cid = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Velocity>().expect("Velocity");
+            let mut world = query_guard(World::new()?, a);
+            let pos_cid = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Velocity>()?;
 
-            let e_pos = world.spawn().expect("e_pos");
-            world.set(e_pos, Position { x: 9, y: 0 }).expect("pos");
-            let e_vel = world.spawn().expect("e_vel");
-            world.set(e_vel, Velocity { dx: 4, dy: 0 }).expect("vel");
+            let e_pos = world.spawn()?;
+            world.set(e_pos, Position { x: 9, y: 0 })?;
+            let e_vel = world.spawn()?;
+            world.set(e_vel, Velocity { dx: 4, dy: 0 })?;
 
             let mut found_pos = 0i32;
             let mut found_vel = 0i32;
@@ -5100,8 +5070,7 @@ mod tests {
                         found_vel += v.dx;
                     }
                     Ok(())
-                })
-                .expect("or exec");
+                })?;
             assert_eq!(n, 2);
             assert_eq!(found_pos, 9);
             assert_eq!(found_vel, 4);
@@ -5113,8 +5082,7 @@ mod tests {
                         Err(EcsError::ConflictingAccess { id: Id::Component(pos_cid) })
                     );
                     Ok(())
-                })
-                .expect("readonly check");
+                })?;
             assert_eq!(ro_count, 1);
 
             let wo_count = world
@@ -5126,105 +5094,101 @@ mod tests {
                     let p = row.get_mut::<Position>()?;
                     p.x = 77;
                     Ok(())
-                })
-                .expect("writeonly check");
+                })?;
             assert_eq!(wo_count, 1);
-            assert_eq!(world.get::<Position>(e_pos).unwrap(), Some(&Position { x: 77, y: 0 }));
-            world.free();
+            assert_eq!(world.get::<Position>(e_pos)?, Some(&Position { x: 77, y: 0 }));
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_mixed_tier_chained_join_and_negated_traversal() {
+    fn live_world_mixed_tier_chained_join_and_negated_traversal() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Color>().expect("Color");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Color>()?;
             let child_of = world.child_of();
 
-            let grandparent = world.spawn_named("Grandparent").expect("Grandparent");
-            world.set(grandparent, Color(0x112233)).expect("gp color");
+            let grandparent = world.spawn_named("Grandparent")?;
+            world.set(grandparent, Color(0x112233))?;
 
-            let parent = world.spawn_named("Parent").expect("Parent");
-            world.add_pair(parent, child_of, grandparent).expect("parent -> gp");
+            let parent = world.spawn_named("Parent")?;
+            world.add_pair(parent, child_of, grandparent)?;
 
-            let child = world.spawn().expect("child");
-            world.set(child, Position { x: 1, y: 2 }).expect("child pos");
-            world.add_pair(child, child_of, parent).expect("child -> parent");
+            let child = world.spawn()?;
+            world.set(child, Position { x: 1, y: 2 })?;
+            world.add_pair(child, child_of, parent)?;
 
-            let orphan = world.spawn().expect("orphan");
-            world.set(orphan, Position { x: 3, y: 4 }).expect("orphan pos");
+            let orphan = world.spawn()?;
+            world.set(orphan, Position { x: 3, y: 4 })?;
 
-            let mut seen_rel = Entity::NULL;
-            let mut seen_parent = Entity::NULL;
-            let mut seen_gp = Entity::NULL;
+            let mut seen_rel = None;
+            let mut seen_parent = None;
+            let mut seen_gp = None;
             let chained = world
                 .exec_dsl_query("[in] Position, ($rel, $parent), $parent.(ChildOf, $gp)", |row| {
                     assert_eq!(row.entity(), child);
-                    seen_rel = row.var("rel").expect("$rel");
-                    seen_parent = row.var("parent").expect("$parent");
-                    seen_gp = row.var("gp").expect("$gp");
+                    seen_rel = row.var("rel");
+                    seen_parent = row.var("parent");
+                    seen_gp = row.var("gp");
                     Ok(())
-                })
-                .expect("chained join");
+                })?;
             assert_eq!(chained, 1);
-            assert_eq!(seen_rel, child_of);
-            assert_eq!(seen_parent, parent);
-            assert_eq!(seen_gp, grandparent);
+            assert_eq!(seen_rel, Some(child_of));
+            assert_eq!(seen_parent, Some(parent));
+            assert_eq!(seen_gp, Some(grandparent));
 
             let mut matched_ent = Entity::NULL;
             let neg_count = world
                 .exec_dsl_query("[in] Position, !Color(up(ChildOf))", |row| {
                     matched_ent = row.entity();
                     Ok(())
-                })
-                .expect("negated traversal");
+                })?;
             assert_eq!(neg_count, 1);
             assert_eq!(matched_ent, orphan);
-            world.free();
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_cardinality_reordering_and_bound_var_negation() {
+    fn live_world_cardinality_reordering_and_bound_var_negation() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let _ = world.register_copy::<Velocity>().expect("Velocity");
-            let _ = world.register_copy::<Health>().expect("Health");
-            let likes = world.spawn_named("Likes").expect("Likes");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Position>()?;
+            let _ = world.register_copy::<Velocity>()?;
+            let _ = world.register_copy::<Health>()?;
+            let likes = world.spawn_named("Likes")?;
             let child_of = world.child_of();
 
-            let parent = world.spawn_named("Boss").expect("Boss");
+            let parent = world.spawn_named("Boss")?;
             for i in 0..5 {
-                let e = world.spawn().expect("e");
-                world.set(e, Position { x: i, y: 0 }).expect("pos");
+                let e = world.spawn()?;
+                world.set(e, Position { x: i, y: 0 })?;
             }
-            let with_health = world.spawn().expect("with_health");
-            world.set(with_health, Position { x: 10, y: 0 }).expect("pos");
-            world.set(with_health, Health(50)).expect("health");
+            let with_health = world.spawn()?;
+            world.set(with_health, Position { x: 10, y: 0 })?;
+            world.set(with_health, Health(50))?;
 
-            let rare = world.spawn().expect("rare");
-            world.set(rare, Position { x: 99, y: 1 }).expect("pos");
-            world.set(rare, Velocity { dx: 1, dy: 2 }).expect("vel");
-            world.add_pair(rare, child_of, parent).expect("child_of");
+            let rare = world.spawn()?;
+            world.set(rare, Position { x: 99, y: 1 })?;
+            world.set(rare, Velocity { dx: 1, dy: 2 })?;
+            world.add_pair(rare, child_of, parent)?;
 
-            let traitor = world.spawn().expect("traitor");
-            world.set(traitor, Position { x: 42, y: 2 }).expect("pos");
-            world.set(traitor, Velocity { dx: 3, dy: 4 }).expect("vel");
-            world.add_pair(traitor, child_of, parent).expect("child_of");
-            world.add_pair(traitor, likes, parent).expect("likes parent");
+            let traitor = world.spawn()?;
+            world.set(traitor, Position { x: 42, y: 2 })?;
+            world.set(traitor, Velocity { dx: 3, dy: 4 })?;
+            world.add_pair(traitor, child_of, parent)?;
+            world.add_pair(traitor, likes, parent)?;
 
             let compiled =
-                compile_ecs_query(&world, "[in] Position, [inout] Velocity").expect("compile");
+                query_guard(compile_ecs_query(&world, "[in] Position, [inout] Velocity")?, a);
             assert_eq!(compiled.steps().len(), 2);
             assert_eq!(compiled.steps()[0].tier, CostTier::RequiredComponent);
             assert_eq!(compiled.steps()[1].tier, CostTier::RequiredComponent);
             assert!(compiled.steps()[0].estimated_tables < compiled.steps()[1].estimated_tables);
             assert!(compiled.steps()[0].estimated_rows < compiled.steps()[1].estimated_rows);
-            compiled.drop_with(a);
 
             let mut matched_ent = Entity::NULL;
             let count = world
@@ -5232,72 +5196,67 @@ mod tests {
                     matched_ent = row.entity();
                     assert_eq!(row.var("parent"), Some(parent));
                     Ok(())
-                })
-                .expect("var negation");
+                })?;
             assert_eq!(count, 1);
             assert_eq!(matched_ent, rare);
-            world.free();
         }
+        Ok(())
     }
 
     #[test]
-    fn live_world_cached_dsl_query_changed_and_group_by() {
+    fn live_world_cached_dsl_query_changed_and_group_by() -> Result<(), EcsQueryError> {
         let a = test_alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            let _ = world.register_copy::<Position>().expect("Position");
-            let faction = world.spawn_named("Faction").expect("Faction");
-            let red = world.spawn_named("Red").expect("Red");
-            let blue = world.spawn_named("Blue").expect("Blue");
+            let mut world = query_guard(World::new()?, a);
+            let _ = world.register_copy::<Position>()?;
+            let faction = world.spawn_named("Faction")?;
+            let red = world.spawn_named("Red")?;
+            let blue = world.spawn_named("Blue")?;
 
-            let e1 = world.spawn().expect("e1");
-            world.set(e1, Position { x: 1, y: 0 }).expect("e1 pos");
-            world.add_pair(e1, faction, blue).expect("e1 blue");
+            let e1 = world.spawn()?;
+            world.set(e1, Position { x: 1, y: 0 })?;
+            world.add_pair(e1, faction, blue)?;
 
-            let e2 = world.spawn().expect("e2");
-            world.set(e2, Position { x: 2, y: 0 }).expect("e2 pos");
-            world.add_pair(e2, faction, red).expect("e2 red");
+            let e2 = world.spawn()?;
+            world.set(e2, Position { x: 2, y: 0 })?;
+            world.add_pair(e2, faction, red)?;
 
-            let e3 = world.spawn().expect("e3");
-            world.set(e3, Position { x: 3, y: 0 }).expect("e3 pos");
-            world.add_pair(e3, faction, blue).expect("e3 blue");
+            let e3 = world.spawn()?;
+            world.set(e3, Position { x: 3, y: 0 })?;
+            world.add_pair(e3, faction, blue)?;
 
-            let mut cached = world
-                .compile_cached_dsl_query("changed(Position), group_by(Faction)")
-                .expect("compile cached");
+            let mut cached = query_guard(
+                world.compile_cached_dsl_query("changed(Position), group_by(Faction)")?,
+                a,
+            );
 
-            let mut groups = CapVec::<Option<Entity>>::new();
+            let mut groups = query_guard(CapVec::<Option<Entity>>::new(), a);
             let first = world
                 .exec_cached_dsl_query(&mut cached, |row| {
                     groups.try_push(row.group_id()).map_err(|r| EcsError::Alloc(r.why))?;
                     Ok(())
-                })
-                .expect("first exec");
+                })?;
             assert_eq!(first, 3);
             // Grouped by Faction target: contiguous runs (red vs blue, never interleaved).
             assert!(groups.as_slice()[0] == groups.as_slice()[1] || groups.as_slice()[1] == groups.as_slice()[2]);
-            groups.free();
 
             // Second run with no changes -> 0 rows AND causal cache hit incremented!
-            let second = world.exec_cached_dsl_query(&mut cached, |_| Ok(())).expect("second exec");
+            let second = world.exec_cached_dsl_query(&mut cached, |_| Ok(()))?;
             assert_eq!(second, 0);
             assert!(cached.table_sync_hits() >= 1);
 
             // Mutate only e2 -> third run visits ONLY e2!
             world.advance_tick();
-            world.set(e2, Position { x: 99, y: 0 }).expect("e2 update");
+            world.set(e2, Position { x: 99, y: 0 })?;
             let mut seen = Entity::NULL;
             let third = world
                 .exec_cached_dsl_query(&mut cached, |row| {
                     seen = row.entity();
                     Ok(())
-                })
-                .expect("third exec");
+                })?;
             assert_eq!(third, 1);
             assert_eq!(seen, e2);
-
-            cached.free();
-            world.free();
         }
+        Ok(())
     }
 }

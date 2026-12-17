@@ -225,15 +225,15 @@ pub(crate) fn normalize<T: Tys, F: Facts>(
 
 #[cfg(test)]
 #[test]
-fn only_call_ref_future_accepts_an_extra_region() {
+fn only_call_ref_future_accepts_an_extra_region() -> Result<(), crate::error::SolveError> {
     let mut tys = crate::testing::tys::TestTys::new();
-    let t = tys.mk(TyKind::Bool).unwrap();
-    let args = tys.mk(TyKind::Tuple(List::EMPTY)).unwrap();
-    let region = tys.mk(TyKind::ReStatic).unwrap();
-    let erased = tys.mk_list(&[t, args]).unwrap();
-    let retained = tys.mk_list(&[t, args, region]).unwrap();
-    let wrong_sort = tys.mk_list(&[t, args, t]).unwrap();
-    let extra = tys.mk_list(&[t, args, region, region]).unwrap();
+    let t = tys.mk(TyKind::Bool)?;
+    let args = tys.mk(TyKind::Tuple(List::EMPTY))?;
+    let region = tys.mk(TyKind::ReStatic)?;
+    let erased = tys.mk_list(&[t, args])?;
+    let retained = tys.mk_list(&[t, args, region])?;
+    let wrong_sort = tys.mk_list(&[t, args, t])?;
+    let extra = tys.mk_list(&[t, args, region, region])?;
     for assoc in Assoc::ALL {
         assert!(assoc.accepts_args(&tys, erased));
         assert_eq!(assoc.accepts_args(&tys, retained), assoc == Assoc::CallRefFuture);
@@ -241,4 +241,5 @@ fn only_call_ref_future_accepts_an_extra_region() {
         assert!(!assoc.accepts_args(&tys, extra));
         assert!(!assoc.accepts_args(&tys, List::EMPTY));
     }
+    Ok(())
 }

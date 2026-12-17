@@ -163,6 +163,27 @@
         "crates/gpu/src/vec.rs",
         "crates/gpu/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H496",
+      "severity": "P2",
+      "summary": "Remove 492 unwrap, expect and unwrap_err calls from GPU tests.",
+      "mechanism": "Propagate failures through Result-returning tests and helpers. Check expected outcomes directly with assertions and pattern matching.",
+      "files": [
+        "crates/gpu/src/abi.rs",
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
     }
   ],
   "open": [],
@@ -172,6 +193,7 @@
     "notes": "Keep host binding descriptions, CPU execution and shader entry interfaces in the public GPU crate. H375 Host index conversions stay private to gpu. Flat Deref is used by crates/harness/harness-native-shaders/src/tests.rs:100–101 and harness_tests.rs:479. HostTexture2d Deref is used by crates/blaze-site/src/og.rs:528 and crates/blaze-ui/src/tests.rs:760,765. HostTlas Deref is used by crates/gpu/examples/poc_2040_renderer.rs:3209,3231. Exported entries! and its function pointer cast serve crates/harness/harness-native-shaders/src/lib.rs:15 and tools/bfind/crates/bfind-gpu/src/lib.rs:42. vec.rs ops!, int_bit_ops!, vector! and float_vector! generate nine vector APIs. Shader attributes and Pod/Varyings derives depend on gpu-macros. Unsafe RawOut, texture and TLAS operations, Send/Sync implementations and shader tests remain. Public Rust 2024 derives include Field and Triangle. entry.rs uses std::thread::scope only in a concurrency test. H464 edition readiness is false by static inspection."
   },
   "conclusions": [
+    "H496 static review. All 492 calls in crates/gpu/src were test-only (258 expect, 230 unwrap and 4 unwrap_err). Production code and public APIs are unchanged. No compilation or tests ran.",
     "H464 static review. Removed Linear and HostTexture2dWrite Deref, ported the write texture tests, replaced numeric casts and moved test Global to alloc. Reviewed #4296 Value/Varying mappings and worklist callers with no signature or teardown issue found. edition_2026_11_ready = false.",
     "H89 source audit — The public Pod trait comes from blaze-silicon. Typed host uploads and readback must satisfy that same contract.",
     "H120 source audit — Packed host Vec3 and Mat3 occupy 12 and 36 bytes. Portable shader buffers require 16-byte triple strides and 48-byte three-column matrices. The common checker refuses incompatible records and WGSL uniform arrays without 16-byte stride. Metal barriers include device and threadgroup memory. WGSL emits both workgroupBarrier and storageBarrier.",

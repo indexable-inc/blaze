@@ -2684,20 +2684,28 @@ impl PrefixPruner {
 }
 
 #[cfg(test)]
+#[derive(Debug)]
+enum PrefixTestError {
+    InternInput,
+    InternOperator,
+    Walk(ExprWalkError),
+}
+
+#[cfg(test)]
 #[test]
-fn prefix_budget_does_not_clip_the_required_operator_count() {
+fn prefix_budget_does_not_clip_the_required_operator_count() -> Result<(), PrefixTestError> {
     use blaze_own::{Erased, testing::TestHeap};
 
     let erased = Erased::new(&TestHeap);
     let handle = erased.handle();
     with alloc = handle {
-        let mut pool = AbstractExprPool::new();
-        let input = pool.var(0).expect("intern input");
+        let mut pool = LinearGuard::new(AbstractExprPool::new(), |p| p.drop_with(handle));
+        let input = pool.var(0).ok_or(PrefixTestError::InternInput)?;
         let mut target = input;
         for _ in 0..256 {
-            target = pool.exp(target).expect("intern operator");
+            target = pool.exp(target).ok_or(PrefixTestError::InternOperator)?;
         }
-        let pruner = PrefixPruner::new(&pool, target).expect("compile target");
+        let pruner = PrefixPruner::new(&pool, target).map_err(PrefixTestError::Walk)?;
         assert!(matches!(
             pruner.check_prefix(&pool, &[input], u8::MAX),
             Ok(PruneDecision::Prune(PruneReason::InsufficientOpBudget {
@@ -2706,31 +2714,31 @@ fn prefix_budget_does_not_clip_the_required_operator_count() {
             }))
         ));
         pruner.drop_with(handle);
-        pool.drop_with(handle);
     }
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn abstract_walk_rejects_missing_children_and_releases_scratch() {
+fn abstract_walk_rejects_missing_children_and_releases_scratch() -> Result<(), &'static str> {
     use blaze_own::{Erased, testing::{Counting, TestHeap}};
 
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     let handle = erased.handle();
     with alloc = handle {
-        let mut pool = AbstractExprPool::new();
-        let input = pool.var(3).expect("intern input");
-        let sum = pool.add(input, input).expect("intern shared expression");
+        let mut pool = LinearGuard::new(AbstractExprPool::new(), |p| p.drop_with(handle));
+        let input = pool.var(3).ok_or("intern input")?;
+        let sum = pool.add(input, input).ok_or("intern shared expression")?;
         assert_eq!(pool.collect_var_mask(sum), Ok(8));
-        let invalid = pool.add(sum, AbstractExprId(42)).expect("intern dangling child");
+        let invalid = pool.add(sum, AbstractExprId(42)).ok_or("intern dangling child")?;
         assert_eq!(pool.collect_op_mask(invalid), Err(ExprWalkError::InvalidId(42)));
         let pruner = PrefixPruner::new(&pool, invalid);
         assert!(matches!(&pruner, Err(ExprWalkError::InvalidId(42))));
         pruner.drop_with(handle);
-        pool.drop_with(handle);
     }
     counting.assert_empty();
+    Ok(())
 }
 
 #[cfg(test)]

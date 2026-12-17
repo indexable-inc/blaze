@@ -713,17 +713,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indexed_records_preserve_key_bytes_and_hit_accounting_across_growth() {
+    fn indexed_records_preserve_key_bytes_and_hit_accounting_across_growth() -> Result<(), TypeSynthesisError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
-            let a = eval.arena.prim(PrimType::U64).unwrap();
-            let b = eval.arena.prim(PrimType::F32).unwrap();
-            let keys = [eval.arena.key_of(a).unwrap(), eval.arena.key_of(b).unwrap()];
+            let a = eval.arena.prim(PrimType::U64)?;
+            let b = eval.arena.prim(PrimType::F32)?;
+            let keys = [eval.type_key(a, 0)?, eval.type_key(b, 1)?];
             let fields = [FieldDesc::pub_field("value", a)];
             let desc = StructDesc::rust(&fields);
             // An arena hit alone (e.g. after a failed record allocation) is a record miss.
-            let seeded = eval.arena.struct_from(TypeKey([0; 32]), &[a, b], desc).unwrap();
+            let seeded = eval.arena.struct_from(TypeKey([0; 32]), &[a, b], desc)?;
             for i in 0..32_u8 {
                 let f = TypeKey([i; 32]);
                 let mut expected = Hasher::new("blaze-consteval comptime-type 1");
@@ -732,7 +732,7 @@ mod tests {
                 expected.update(&keys[0].0);
                 expected.update(&keys[1].0);
                 assert_eq!(comptime_type_record_key(f, &keys), RecordKey(expected.finish()));
-                let first = eval.eval_struct_from(f, &[a, b], desc).unwrap();
+                let first = eval.eval_struct_from(f, &[a, b], desc)?;
                 expected.update(&first.struct_key.0);
                 assert_eq!(first.record_key, RecordKey(expected.finish()));
                 assert!(!first.cache_hit);
@@ -744,7 +744,7 @@ mod tests {
             assert_eq!(eval.arena.cache_hits(), 1);
             assert_eq!(eval.arena.cache_misses(), 32);
             for i in 0..32_u8 {
-                let hit = eval.eval_struct_from(TypeKey([i; 32]), &[a, b], desc).unwrap();
+                let hit = eval.eval_struct_from(TypeKey([i; 32]), &[a, b], desc)?;
                 assert!(hit.cache_hit);
                 assert_eq!(
                     eval.get_record(hit.record_key),
@@ -762,15 +762,16 @@ mod tests {
             assert_eq!(eval.arena.cache_misses(), 32);
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn consteval_caches_partial_and_soa_columns_by_record_key() {
+    fn consteval_caches_partial_and_soa_columns_by_record_key() -> Result<(), TypeSynthesisError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
-            let u64_ty = eval.arena.prim(PrimType::U64).unwrap();
-            let f32_ty = eval.arena.prim(PrimType::F32).unwrap();
+            let u64_ty = eval.arena.prim(PrimType::U64)?;
+            let f32_ty = eval.arena.prim(PrimType::F32)?;
             let user_ty = eval
                 .arena
                 .register_source_struct(
@@ -781,16 +782,15 @@ mod tests {
                         FieldDesc::pub_field("id", u64_ty),
                         FieldDesc::pub_field("score", f32_ty),
                     ],
-                )
-                .unwrap();
+                )?;
 
-            let first = eval.eval_partial(user_ty).unwrap();
+            let first = eval.eval_partial(user_ty)?;
             assert!(!first.cache_hit);
             assert_eq!(first.field_count, 2);
             assert_eq!(eval.record_cache_hits(), 0);
 
             // Second call hits RecordKey cache directly (Rule 23).
-            let second = eval.eval_partial(user_ty).unwrap();
+            let second = eval.eval_partial(user_ty)?;
             assert!(second.cache_hit);
             assert_eq!(second.record_key, first.record_key);
             assert_eq!(second.struct_key, first.struct_key);
@@ -798,7 +798,7 @@ mod tests {
             assert_eq!(eval.record_cache_hits(), 1);
 
             // SoaColumns(User) produces a distinct RecordKey & SynthesizedStructKey.
-            let soa = eval.eval_soa_columns(user_ty).unwrap();
+            let soa = eval.eval_soa_columns(user_ty)?;
             assert!(!soa.cache_hit);
             assert_ne!(soa.record_key, first.record_key);
             assert_ne!(soa.struct_key, first.struct_key);
@@ -811,15 +811,13 @@ mod tests {
                     custom_fn,
                     &[],
                     StructDesc::rust(&[FieldDesc::pub_field("a", u64_ty)]),
-                )
-                .unwrap();
+                )?;
             let s2 = eval
                 .eval_struct_from(
                     custom_fn,
                     &[],
                     StructDesc::rust(&[FieldDesc::pub_field("b", f32_ty)]),
-                )
-                .unwrap();
+                )?;
             assert_ne!(s1.record_key, s2.record_key);
             assert_ne!(s1.struct_key, s2.struct_key);
             assert_eq!(eval.get_record(s1.record_key), Some(s1));
@@ -827,92 +825,98 @@ mod tests {
 
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn builders_share_descriptor_records_and_preserve_discriminants() {
+    fn builders_share_descriptor_records_and_preserve_discriminants() -> Result<(), TypeSynthesisError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
             let f = TypeKey::of_named("app::Build");
-            let byte = eval.arena_mut().prim(PrimType::U8).unwrap();
+            let byte = eval.arena_mut().prim(PrimType::U8)?;
             let mut fields = ComptimeStructBuilder::new(StructRepr::C);
-            fields.push_field(FieldDesc::pub_field("tag", byte)).unwrap();
-            let s = eval.eval_struct_builder(f, &[byte], &fields).unwrap();
-            let hit = eval.eval_struct_desc_with_key(f, &[byte], fields.desc()).unwrap();
+            fields.push_field(FieldDesc::pub_field("tag", byte))?;
+            let s = eval.eval_struct_builder(f, &[byte], &fields)?;
+            let hit = eval.eval_struct_desc_with_key(f, &[byte], fields.desc())?;
             assert_eq!(hit, ConstTypeEvalResult { cache_hit: true, ..s });
 
             let mut variants = ComptimeEnumBuilder::new("Tag", EnumRepr::U8);
-            variants.push_variant(EnumVariantDesc::unit("Start", 3)).unwrap();
-            variants.push_variant(EnumVariantDesc::unit("Stop", 7)).unwrap();
-            let e = eval.eval_enum_builder(f, &[byte], &variants).unwrap();
+            variants.push_variant(EnumVariantDesc::unit("Start", 3))?;
+            variants.push_variant(EnumVariantDesc::unit("Stop", 7))?;
+            let e = eval.eval_enum_builder(f, &[byte], &variants)?;
             assert!(!e.cache_hit);
             assert_eq!(e.variant_count, 2);
             assert_ne!(e.record_key, s.record_key);
             assert_eq!(eval.get_enum_record(e.record_key), Some(e));
-            let again = eval.eval_enum_desc_with_key(f, &[byte], variants.desc()).unwrap();
+            let again = eval.eval_enum_desc_with_key(f, &[byte], variants.desc())?;
             assert_eq!(again, ConstEnumEvalResult { cache_hit: true, ..e });
-            let entry = eval.arena().get_synthesized_enum(e.enum_key).unwrap();
-            assert_eq!(eval.arena().synthesized_enum_variants(entry).last().unwrap().discriminant, 7);
+            let Some(entry) = eval.arena().get_synthesized_enum(e.enum_key) else {
+                panic!("missing synthesized enum");
+            };
+            assert_eq!(eval.arena().synthesized_enum_variants(entry).last().map(|v| v.discriminant), Some(7));
             assert_eq!(eval.record_cache_hits(), 2);
             assert_eq!(eval.record_count(), 2);
             fields.drop_with(alloc);
             variants.drop_with(alloc);
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn enum_records_depend_on_content_across_arenas() {
+    fn enum_records_depend_on_content_across_arenas() -> Result<(), TypeSynthesisError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut left = ComptimeTypeEvaluator::new();
             let mut right = ComptimeTypeEvaluator::new();
             let f = TypeKey::of_named("app::State");
-            let a = left.arena.prim(PrimType::U8).unwrap();
-            right.arena.prim(PrimType::Bool).unwrap();
-            let b = right.arena.prim(PrimType::U8).unwrap();
+            let a = left.arena.prim(PrimType::U8)?;
+            right.arena.prim(PrimType::Bool)?;
+            let b = right.arena.prim(PrimType::U8)?;
             assert_ne!(a, b);
             let variants = [EnumVariantDesc::unit("Ready", 3)];
             let desc = EnumDesc::repr_u8("State", &variants);
-            let first = left.eval_enum_desc_with_key(f, &[a], desc).unwrap();
-            let second = right.eval_enum_desc_with_key(f, &[b], desc).unwrap();
+            let first = left.eval_enum_desc_with_key(f, &[a], desc)?;
+            let second = right.eval_enum_desc_with_key(f, &[b], desc)?;
             assert_eq!(first.record_key, second.record_key);
             assert_eq!(first.enum_key, second.enum_key);
             let changed = [EnumVariantDesc::unit("Ready", 4)];
-            let third = right.eval_enum_desc_with_key(f, &[b], EnumDesc::repr_u8("State", &changed)).unwrap();
+            let third = right.eval_enum_desc_with_key(f, &[b], EnumDesc::repr_u8("State", &changed))?;
             assert_ne!(first.record_key, third.record_key);
             left.drop_with(alloc);
             right.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn late_reflection_cannot_reuse_stale_field_offsets() {
+    fn late_reflection_cannot_reuse_stale_field_offsets() -> Result<(), TypeSynthesisError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
             let key = TypeKey::of_named("app::Inner");
-            let inner = eval.arena.named(key, "Inner").unwrap();
-            let byte = eval.arena.prim(PrimType::U8).unwrap();
+            let inner = eval.arena.named(key, "Inner")?;
+            let byte = eval.arena.prim(PrimType::U8)?;
             let fields = [FieldDesc::pub_field("inner", inner), FieldDesc::pub_field("tail", byte)];
-            let outer = eval.eval_struct_desc(StructDesc::with_repr(&fields, StructRepr::C)).unwrap().ty;
-            let keys = eval.eval_key_of(outer).unwrap();
+            let outer = eval.eval_struct_desc(StructDesc::with_repr(&fields, StructRepr::C))?.ty;
+            let keys = eval.eval_key_of(outer)?;
             eval.arena.register_source_struct("Inner", key, StructRepr::C,
-                &[FieldDesc::pub_field("value", byte)]).unwrap();
+                &[FieldDesc::pub_field("value", byte)])?;
             assert_eq!(eval.eval_key_of(outer),
                 Err(TypeSynthesisError::ConflictingTypeKey { key: keys.enum_key.as_type_key() }));
             assert_eq!(eval.record_cache_hits(), 0);
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn invalid_descriptors_never_publish_records() {
+    fn invalid_descriptors_never_publish_records() -> Result<(), TypeSynthesisError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
-            let byte = eval.arena.prim(PrimType::U8).unwrap();
+            let byte = eval.arena.prim(PrimType::U8)?;
             let field = FieldDesc::pub_field("tag", byte);
             assert!(matches!(eval.eval_struct_desc(StructDesc::rust(&[field, field])),
                 Err(TypeSynthesisError::DuplicateField { first_index: 0, duplicate_index: 1, .. })));
@@ -939,22 +943,23 @@ mod tests {
             assert_eq!(eval.record_count(), 0);
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn type_functions_charge_nested_work_even_on_cache_hits() {
+    fn type_functions_charge_nested_work_even_on_cache_hits() -> Result<(), ComptimeTypeError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
             let f = TypeKey::of_named("app::Patch");
-            let byte = eval.arena.prim(PrimType::U8).unwrap();
+            let byte = eval.arena.prim(PrimType::U8)?;
             let fields = [FieldDesc::pub_field("id", byte)];
-            let source = eval.eval_struct_desc(StructDesc::rust(&fields)).unwrap().ty;
+            let source = eval.eval_struct_desc(StructDesc::rust(&fields))?.ty;
             let args = [ConstVal::Type(source)];
             let body = ComptimeTypeExpr::Transform(StructTransform::Partial, &ComptimeTypeExpr::Arg(0));
             let mut limits = ComptimeTypeLimits { fuel: 4, max_depth: 2 };
-            let result = eval.eval_type_fn(f, &args, body, limits).unwrap();
-            assert_eq!(result, ConstVal::Type(eval.eval_partial(source).unwrap().ty));
+            let result = eval.eval_type_fn(f, &args, body, limits)?;
+            assert_eq!(result, ConstVal::Type(eval.eval_partial(source)?.ty));
             limits.fuel = 3;
             assert_eq!(eval.eval_type_fn(f, &args, body, limits), Err(ComptimeTypeError::FuelExhausted));
             limits.fuel = 4;
@@ -963,10 +968,11 @@ mod tests {
                 Err(ComptimeTypeError::DepthExceeded { max_depth: 1 }));
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn type_function_selects_only_the_live_descriptor_and_keys_scalar_arguments() {
+    fn type_function_selects_only_the_live_descriptor_and_keys_scalar_arguments() -> Result<(), ComptimeTypeError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
@@ -977,27 +983,28 @@ mod tests {
             let body = ComptimeTypeExpr::If { condition_arg: 0, yes: &yes, no: &no };
             let mut args = [ConstVal::Bool(true), ConstVal::Int(1), ConstVal::Str("a")];
             let limits = ComptimeTypeLimits::default();
-            let first = eval.eval_type_fn(f, &args, body, limits).unwrap();
+            let first = eval.eval_type_fn(f, &args, body, limits)?;
             assert_eq!(eval.record_count(), 1);
             assert_eq!(eval.eval_type_fn(f, &args, body, limits), Ok(first));
             assert_eq!(eval.record_cache_hits(), 1);
             args[1] = ConstVal::Int(2);
-            assert_ne!(eval.eval_type_fn(f, &args, body, limits).unwrap(), first);
+            assert_ne!(eval.eval_type_fn(f, &args, body, limits)?, first);
             args[0] = ConstVal::Bool(false);
-            assert_ne!(eval.eval_type_fn(f, &args, body, limits).unwrap(), first);
+            assert_ne!(eval.eval_type_fn(f, &args, body, limits)?, first);
             assert_eq!(eval.arena.synthesized_enum_count(), 2);
             assert_eq!(eval.arena.synthesized_count(), 1);
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn nested_builder_expressions_resolve_type_name_and_tag_arguments() {
+    fn nested_builder_expressions_resolve_type_name_and_tag_arguments() -> Result<(), ComptimeTypeError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
             let f = TypeKey::of_named("app::Message");
-            let byte = eval.arena.prim(PrimType::U8).unwrap();
+            let byte = eval.arena.prim(PrimType::U8)?;
             let mut args = [ConstVal::Type(byte), ConstVal::Str("Data"), ConstVal::Int(13)];
             let tag = ComptimeTypeExpr::BuildEnum {
                 name: "Tag", repr: EnumRepr::U8, variants: &[(1, 2)],
@@ -1008,13 +1015,17 @@ mod tests {
             ];
             let body = ComptimeTypeExpr::BuildStruct { repr: StructRepr::Rust, fields: &fields };
             let limits = ComptimeTypeLimits::default();
-            let ConstVal::Type(message) = eval.eval_type_fn(f, &args, body, limits).unwrap() else {
+            let ConstVal::Type(message) = eval.eval_type_fn(f, &args, body, limits)? else {
                 panic!("expected a type");
             };
             assert_eq!(eval.arena.field_type(message, "payload"), Ok(byte));
-            let ty = eval.arena.field_type(message, "tag").unwrap();
-            let entry = eval.arena.get_synthesized_enum_by_ty(ty).unwrap();
-            let variant = eval.arena.synthesized_enum_variants(entry).first().unwrap();
+            let ty = eval.arena.field_type(message, "tag")?;
+            let Some(entry) = eval.arena.get_synthesized_enum_by_ty(ty) else {
+                panic!("missing synthesized enum");
+            };
+            let [variant] = eval.arena.synthesized_enum_variants(entry) else {
+                panic!("expected one tag variant");
+            };
             assert_eq!(eval.arena.str_at(variant.name), "Data");
             assert_eq!(variant.discriminant, 13);
             args[2] = ConstVal::Int(-1);
@@ -1023,37 +1034,39 @@ mod tests {
             assert_eq!(eval.record_count(), 2);
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn builtin_records_distinguish_order_lifetime_and_operation() {
+    fn builtin_records_distinguish_order_lifetime_and_operation() -> Result<(), TypeSynthesisError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut eval = ComptimeTypeEvaluator::new();
-            let byte = eval.arena.prim(PrimType::U8).unwrap();
+            let byte = eval.arena.prim(PrimType::U8)?;
             let fields = [FieldDesc::pub_field("id", byte), FieldDesc::pub_field("tag", byte)];
-            let ty = eval.eval_struct_desc(StructDesc::rust(&fields)).unwrap().ty;
-            let pick = eval.eval_pick(ty, &["id", "tag"]).unwrap();
-            assert_ne!(pick.record_key, eval.eval_pick(ty, &["tag", "id"]).unwrap().record_key);
-            assert!(eval.eval_pick(ty, &["id", "tag"]).unwrap().cache_hit);
-            assert_eq!(eval.eval_omit(ty, &["id"]).unwrap().field_count, 1);
-            assert!(eval.eval_omit(ty, &["id"]).unwrap().cache_hit);
-            let borrowed = eval.eval_borrowed(ty, "'a").unwrap();
-            assert_ne!(borrowed.record_key, eval.eval_borrowed(ty, "'b").unwrap().record_key);
-            assert!(eval.eval_borrowed(ty, "'a").unwrap().cache_hit);
-            assert!(!eval.eval_borrowed_except(ty, "'a", &["tag"]).unwrap().cache_hit);
-            assert!(eval.eval_borrowed_except(ty, "'a", &["tag"]).unwrap().cache_hit);
-            assert!(!eval.eval_archived(ty).unwrap().cache_hit);
-            assert!(eval.eval_archived(ty).unwrap().cache_hit);
-            let partial = eval.eval_partial(ty).unwrap();
-            let required = eval.eval_required(partial.ty).unwrap();
+            let ty = eval.eval_struct_desc(StructDesc::rust(&fields))?.ty;
+            let pick = eval.eval_pick(ty, &["id", "tag"])?;
+            assert_ne!(pick.record_key, eval.eval_pick(ty, &["tag", "id"])?.record_key);
+            assert!(eval.eval_pick(ty, &["id", "tag"])?.cache_hit);
+            assert_eq!(eval.eval_omit(ty, &["id"])?.field_count, 1);
+            assert!(eval.eval_omit(ty, &["id"])?.cache_hit);
+            let borrowed = eval.eval_borrowed(ty, "'a")?;
+            assert_ne!(borrowed.record_key, eval.eval_borrowed(ty, "'b")?.record_key);
+            assert!(eval.eval_borrowed(ty, "'a")?.cache_hit);
+            assert!(!eval.eval_borrowed_except(ty, "'a", &["tag"])?.cache_hit);
+            assert!(eval.eval_borrowed_except(ty, "'a", &["tag"])?.cache_hit);
+            assert!(!eval.eval_archived(ty)?.cache_hit);
+            assert!(eval.eval_archived(ty)?.cache_hit);
+            let partial = eval.eval_partial(ty)?;
+            let required = eval.eval_required(partial.ty)?;
             assert!(eval.arena.structurally_equal_fields(ty, required.ty));
-            assert!(eval.eval_required(partial.ty).unwrap().cache_hit);
-            let keys = eval.eval_key_of(ty).unwrap();
+            assert!(eval.eval_required(partial.ty)?.cache_hit);
+            let keys = eval.eval_key_of(ty)?;
             assert_eq!(keys.variant_count, 2);
-            assert_eq!(keys.record_key, comptime_type_record_key(key_of_fn_key(), &[eval.arena.key_of(ty).unwrap()]));
-            assert!(eval.eval_key_of(ty).unwrap().cache_hit);
+            assert_eq!(keys.record_key, comptime_type_record_key(key_of_fn_key(), &[eval.type_key(ty, 0)?]));
+            assert!(eval.eval_key_of(ty)?.cache_hit);
             eval.drop_with(alloc);
         }
+        Ok(())
     }
 }

@@ -1991,12 +1991,12 @@ mod delta_tests {
             let goal = GoalKey::new(1, Def(1), SelfHeadKey(Shape::Bool));
             assert_eq!(solver.0.register_goal(goal), SolveOutcome::Unsatisfied);
             assert_eq!(solver.0.unregister_goal(goal), Some(SolveOutcome::Unsatisfied));
-            assert!(solver.0.trait_meta.as_ref().expect("storage bound").1.same(alloc));
+            assert!(solver.0.trait_meta.as_ref().is_some_and(|meta| meta.1.same(alloc)));
         }
     }
 
     #[test]
-    fn multiple_conflicting_ids_report_the_smallest_without_integrating() {
+    fn multiple_conflicting_ids_report_the_smallest_without_integrating() -> Result<(), TraitDbspError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut solver = guard(IncrementalTraitSolver::new(), alloc);
@@ -2004,8 +2004,8 @@ mod delta_tests {
                 Def(9), Def(1), SelfHeadKey(Shape::Bool), ImplPolarity::Positive, ImplFlags(0), 1,
             );
             let low = ImplEntry { impl_id: Def(2), trait_id: Def(3), ..high };
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(high, 1), (low, 1)]))
-                .expect("seed").drop_with(alloc);
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(high, 1), (low, 1)]))?
+                .drop_with(alloc);
             let edits = [
                 (ImplEntry { header_digest: 2, ..high }, 1),
                 (ImplEntry { header_digest: 3, ..high }, 1),
@@ -2022,10 +2022,11 @@ mod delta_tests {
             assert_eq!(solver.0.impl_weight(&high), 1);
             assert_eq!(solver.0.active_impl_count(), 2);
         }
+        Ok(())
     }
 
     #[test]
-    fn mixed_conflicts_and_subscribers_follow_reclassification_and_retraction() {
+    fn mixed_conflicts_and_subscribers_follow_reclassification_and_retraction() -> Result<(), TraitDbspError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut solver = guard(IncrementalTraitSolver::new(), alloc);
@@ -2039,31 +2040,32 @@ mod delta_tests {
             let first = GoalKey::new(9, tr, head);
             let second = GoalKey::new(8, tr, head);
             solver.0.register_goal(first);
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, 1), (blanket, 1), (other, 1)]))
-                .expect("insert").drop_with(alloc);
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, 1), (blanket, 1), (other, 1)]))?
+                .drop_with(alloc);
             assert_eq!(solver.0.register_goal(second), SolveOutcome::Ambiguous);
             assert_eq!(solver.0.coherence_conflicts().len(), 2);
             assert!(!solver.0.head_conflicts.contains_key(&(tr, SelfHeadKey::BLANKET)));
             let report = guard(
-                solver.0.register_trait(TraitMeta::new(tr, TraitFlags(TraitFlags::MARKER)))
-                    .expect("mark"), alloc,
+                solver.0.register_trait(TraitMeta::new(tr, TraitFlags(TraitFlags::MARKER)))?,
+                alloc,
             );
             assert!(report.0.coherence_conflicts.is_empty());
             assert_eq!(report.0.dirty_answers.len(), 2);
             assert_eq!(report.0.dirty_answers.as_slice()[0].goal, second);
             assert_eq!(solver.0.cached_answer(first), Some(SolveOutcome::Proven { impl_id: Def(2) }));
-            solver.0.register_trait(TraitMeta::new(tr, TraitFlags(0))).expect("unmark").drop_with(alloc);
+            solver.0.register_trait(TraitMeta::new(tr, TraitFlags(0)))?.drop_with(alloc);
             let report = guard(
-                solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, -1)])).expect("retract"),
+                solver.0.apply_impl_delta(ImplDelta::from_slice(&[(exact, -1)]))?,
                 alloc,
             );
             assert!(report.0.coherence_conflicts.is_empty());
             assert_eq!(solver.0.coherence_conflicts().len(), 1);
             assert_eq!(report.0.dirty_answers.len(), 2);
-            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(blanket, -1), (other, -1)]))
-                .expect("clear").drop_with(alloc);
+            solver.0.apply_impl_delta(ImplDelta::from_slice(&[(blanket, -1), (other, -1)]))?
+                .drop_with(alloc);
             assert!(solver.0.head_conflicts.is_empty());
             assert_eq!(solver.0.cached_answer(second), Some(SolveOutcome::Unsatisfied));
         }
+        Ok(())
     }
 }

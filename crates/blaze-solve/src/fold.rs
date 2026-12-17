@@ -1030,14 +1030,15 @@ pub(crate) fn visit_with_fuel<T: Tys>(
 
 #[cfg(test)]
 #[test]
-fn adt_prefix_checks_every_argument_within_the_walk_limit() {
+fn adt_prefix_checks_every_argument_within_the_walk_limit() -> Result<(), core::num::TryFromIntError> {
     let args = [TyKind::ReStatic, TyKind::Bool, TyKind::ConstParam(0)];
     let kind = |i: u32| args.get(crate::index(i)).copied();
     assert_eq!(region_prefix(0, kind), Ok(0));
     assert_eq!(region_prefix(1, kind), Ok(1));
     assert_eq!(region_prefix(3, kind), Ok(1));
     assert!(matches!(region_prefix(4, kind), Err(SolveError::Malformed(_))));
-    assert_eq!(region_prefix(u32::try_from(MAX_WALK).unwrap() + 1, kind), Err(SolveError::Limit(Limit::Walk)));
+    assert_eq!(region_prefix(u32::try_from(MAX_WALK)? + 1, kind), Err(SolveError::Limit(Limit::Walk)));
+    Ok(())
 }
 
 #[cfg(test)]

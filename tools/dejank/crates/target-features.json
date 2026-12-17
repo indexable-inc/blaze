@@ -73,6 +73,17 @@
         "crates/target-features/src/tests.rs",
         "crates/target-features/src/cpus.rs"
       ]
+    },
+    {
+      "lane": "H496",
+      "severity": "P1",
+      "summary": "Remove 17 panicking Result extractions from tests.",
+      "mechanism": "Check success and refusal results directly or propagate unexpected errors. Removed 1 unwrap, 7 expect, 3 unwrap_err and 6 expect_err calls.",
+      "files": [
+        "crates/target-features/src/cpus.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -82,6 +93,7 @@
     "notes": "Keep feature identities, per-architecture implication tables and multiversion masks under one owner. H375 The bounded clone table lives inline in Plan. H464 edition readiness is true by static inspection."
   },
   "conclusions": [
+    "H496 static review. No unwrap, expect, unwrap_err, expect_err or unwrap_unchecked calls remain in src, including tests. Edition readiness remains true. No compilation or tests ran.",
     "H464 static review. Kept explicit Level and UnknownCpu derives for Stage-0 and used FixedVec's reported capacity for the #4296 clone insertion error. Reviewed Plan, Refusal and CPU lookup callers, including blaze-scope/tests/target_facts.rs, with no mismatch found. edition_2026_11_ready = true.",
     "H89 source audit — CPU expansion and explicit level lists share feature resolution, so both must apply the same architecture restrictions.",
     "H185 source audit — Only constant table construction uses the private infallible name lookup in production. Static table bounds protect index conversions. The only external crate caller uses cpus::features. No builds or tests were run.",

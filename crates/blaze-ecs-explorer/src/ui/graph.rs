@@ -648,21 +648,21 @@ mod tests {
     }
 
     #[test]
-    fn spatial_instances_fit_and_pick_use_the_same_world_units() {
+    fn spatial_instances_fit_and_pick_use_the_same_world_units() -> Result<(), EcsError> {
         let a = heap().alloc();
         with alloc = a {
-            let mut world = World::new().expect("world");
-            world.register_copy::<GraphNode>().expect("node");
-            world.register_copy::<SpatialBody>().expect("body");
-            let entity = world.spawn().expect("entity");
+            let mut world = World::new()?;
+            let _node = world.register_copy::<GraphNode>()?;
+            let _body = world.register_copy::<SpatialBody>()?;
+            let entity = world.spawn()?;
             world.set_copy(entity, GraphNode {
                 x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, radius: 6.0,
                 pinned: false, is_prefab: false, comp_count: 2,
-            }).expect("set node");
+            })?;
             world.set_copy(entity, SpatialBody {
                 x: 5.0, y: 10.0, z: 20.0, dx: 5.0, dy: 0.0, dz: 0.0,
                 has_transform: true, has_velocity: true, active: true,
-            }).expect("set body");
+            })?;
             let entries = [NodeEntry {
                 entity, slot: 42, name_start: 0, name_end: 1,
                 parent_slot: None, prefab_slot: None,
@@ -700,5 +700,6 @@ mod tests {
             gpu.free();
             world.free();
         }
+        Ok(())
     }
 }

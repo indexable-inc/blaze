@@ -534,7 +534,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deferred_graph_and_radix_scratch_release_every_allocation_on_refusal() {
+    fn deferred_graph_and_radix_scratch_release_every_allocation_on_refusal() -> Result<(), blaze_own::testing::EveryFailure<()>> {
         let base = blaze_own::testing::heap().alloc();
         let events = blaze_own::testing::every_failure(&base, |failing| {
             let erased = blaze_own::Erased::new(failing);
@@ -547,42 +547,45 @@ mod tests {
             app.complete().ok_or(())?;
             let a = ContentId([1; 32]);
             let b = ContentId([2; 32]);
-            let mut inputs = CrateInputs::new(a, &[]).unwrap();
+            let mut inputs = CrateInputs::new(a, &[]).ok_or(())?;
             inputs.expansions(&mut [(b, a), (a, b)], alloc).ok_or(())
-        }).unwrap();
+        })?;
         assert!(events > 0);
+        Ok(())
     }
 
     #[test]
-    fn deferred_inputs_decode_literal_calls_and_refuse_unknown_paths() {
+    fn deferred_inputs_decode_literal_calls_and_refuse_unknown_paths() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let words = [
             "#", "[", "doc", "=", "include_str", "!", "(", "$", "doc", ")", "]",
             "env", "!", "(", "\"FEATURE\"", ")", "include_bytes", "!", "(",
             "concat", "!", "(", "\"../\"", ",", "r#\"data.bin\"#", ")", ")",
         ];
-        let reads = macro_inputs(words.into_iter(), alloc).unwrap();
+        let reads = macro_inputs(words.into_iter(), alloc).ok_or("expected complete macro inputs")?;
         let [MacroInput::Env(name), MacroInput::Include(path)] = &*reads else {
             panic!("expected one environment and one data read");
         };
         assert_eq!(name.as_str(), "FEATURE");
         assert_eq!(path.as_str(), "../data.bin");
         assert!(macro_inputs(["include", "!", "(", "path", ")"].into_iter(), alloc).is_none());
+        Ok(())
     }
 
     #[test]
-    fn incomplete_reads_never_publish_a_prefix() {
+    fn incomplete_reads_never_publish_a_prefix() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let call = ["include_str", "!", "[", "concat", "!", "(", "\"a\"", ",", "\"b\"", ",", ")", "]"];
         for end in 2..call.len() {
             assert!(macro_inputs(call[..end].iter().copied(), alloc).is_none());
         }
-        let complete = macro_inputs(call.into_iter(), alloc).unwrap();
+        let complete = macro_inputs(call.into_iter(), alloc).ok_or("expected complete macro inputs")?;
         assert!(matches!(&*complete, [MacroInput::Include(path)] if path.as_str() == "ab"));
         assert!(macro_inputs(["env", "!", "{", "\"A\"", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["include", "!", "(", "\"a\"", "+", "suffix", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["include", "!", "(", "b\"a\"", ")"].into_iter(), alloc).is_none());
         assert!(macro_inputs(["option_env", "!", "(", "\"A\"", ",", "\"B\"", ")"].into_iter(), alloc).is_none());
+        Ok(())
     }
 
     #[test]
@@ -590,14 +593,14 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for original in ["r#include_str", "wrapper"] {
             let mut reads = DeferredReads::new(alloc);
-            reads.template("wrapper", ["env", "!", "(", "\"NAME\"", ")"].into_iter()).unwrap();
-            reads.body(["fetch", "!", "(", ")", ";", "use", "m", ":", ":", "{",
+            assert!(reads.template("wrapper", ["env", "!", "(", "\"NAME\"", ")"].into_iter()).is_some());
+            assert!(reads.body(["fetch", "!", "(", ")", ";", "use", "m", ":", ":", "{",
                 original, "as", "r#load", "}", ";", "use", "load", "as", "fetch", ";"]
-                .into_iter()).unwrap();
+                .into_iter()).is_some());
             assert!(reads.complete().is_none());
         }
         let mut unused = DeferredReads::new(alloc);
-        unused.body(["use", "env", "as", "load", ";"].into_iter()).unwrap();
+        assert!(unused.body(["use", "env", "as", "load", ";"].into_iter()).is_some());
         assert!(unused.complete().is_some());
     }
 
@@ -605,62 +608,64 @@ mod tests {
     fn imported_template_forwarding_a_host_read_refuses_only_on_demand() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut lib = DeferredReads::new(alloc);
-        lib.template("read", ["include_str", "!", "(", "$", "path", ")"].into_iter()).unwrap();
-        lib.template("wrapper", ["read", "!", "(", "$", "path", ")"].into_iter()).unwrap();
+        assert!(lib.template("read", ["include_str", "!", "(", "$", "path", ")"].into_iter()).is_some());
+        assert!(lib.template("wrapper", ["read", "!", "(", "$", "path", ")"].into_iter()).is_some());
         let mut app = DeferredReads::new(alloc);
-        app.alias("wrapper", "load").unwrap();
-        app.alias("load", "wrapper").unwrap();
-        app.body(["load", "!", "(", "\"file\"", ")"].into_iter()).unwrap();
-        app.merge(&lib).unwrap();
+        assert!(app.alias("wrapper", "load").is_some());
+        assert!(app.alias("load", "wrapper").is_some());
+        assert!(app.body(["load", "!", "(", "\"file\"", ")"].into_iter()).is_some());
+        assert!(app.merge(&lib).is_some());
         assert!(app.complete().is_none());
         assert!(lib.complete().is_some());
         let mut calls = DeferredReads::new(alloc);
-        calls.body(["fn", "include", "(", "env", ":", "Env", ")", "{", "env", ".", "include", "(", ")", "}"].into_iter()).unwrap();
+        assert!(calls.body(["fn", "include", "(", "env", ":", "Env", ")", "{", "env", ".", "include", "(", ")", "}"].into_iter()).is_some());
         assert!(calls.body(["forward", "!", "(", "include_bytes", ",", "\"file\"", ")"].into_iter()).is_none());
     }
 
     #[test]
-    fn forwarded_names_do_not_depend_on_matcher_separators() {
+    fn forwarded_names_do_not_depend_on_matcher_separators() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for separator in [";", "=>", "=", "@", "|", "::"] {
             let tokens = ["invoke", "!", "(", "include_str", separator, "\"data.txt\"", ")"];
             assert!(DeferredReads::new(alloc).body(tokens.into_iter()).is_none());
             let mut reads = DeferredReads::new(alloc);
-            reads.body(["invoke", "!", "{", "[", separator, "r#load", separator, "]", "}"].into_iter()).unwrap();
-            reads.alias("include_bytes", "load").unwrap();
+            assert!(reads.body(["invoke", "!", "{", "[", separator, "r#load", separator, "]", "}"].into_iter()).is_some());
+            assert!(reads.alias("include_bytes", "load").is_some());
             assert!(reads.complete().is_none());
         }
         let attr = ["invoke", "!", "(", "#", "[", "flag", "]", "r#include_bytes", ";", "\"x\"", ")"];
         assert!(DeferredReads::new(alloc).body(attr.into_iter()).is_none());
         let mut wrapper = DeferredReads::new(alloc);
-        wrapper.template("wrapper", ["invoke", "!", "(", "@", "r#env", ";", "\"KEY\"", ")"].into_iter()).unwrap();
-        wrapper.body(["wrapper", "!", "(", ")"].into_iter()).unwrap();
+        assert!(wrapper.template("wrapper", ["invoke", "!", "(", "@", "r#env", ";", "\"KEY\"", ")"].into_iter()).is_some());
+        assert!(wrapper.body(["wrapper", "!", "(", ")"].into_iter()).is_some());
         assert!(wrapper.complete().is_none());
 
         let nested = ["outer", "!", "(", "r#include_str", "!", "(", "\"data.txt\"", ")", ";", "\"env\"", ")"];
         assert!(DeferredReads::new(alloc).body(nested.into_iter()).is_none());
         let direct = ["r#include_str", "!", "(", "\"data.txt\"", ")"];
         let mut reads = DeferredReads::new(alloc);
-        reads.body(direct.into_iter()).unwrap();
+        assert!(reads.body(direct.into_iter()).is_some());
         assert!(reads.complete().is_some());
-        assert!(matches!(&*macro_inputs(direct.into_iter(), alloc).unwrap(),
+        assert!(matches!(&*macro_inputs(direct.into_iter(), alloc).ok_or("expected complete macro inputs")?,
             [MacroInput::Include(path)] if path.as_str() == "data.txt"));
+        Ok(())
     }
 
     #[test]
-    fn nested_invocations_and_doc_attributes_are_matcher_input() {
+    fn nested_invocations_and_doc_attributes_are_matcher_input() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let nested = ["m", "!", "(", "include_str", "!", "(", "\"a\"", ")", ";", "\"b\"", ")"];
         assert!(DeferredReads::new(alloc).body(nested.into_iter()).is_none());
         let alias = ["m", "!", "(", "load", "!", "(", "\"a\"", ")", ";", "\"b\"", ")"];
         let mut reads = DeferredReads::new(alloc);
-        reads.body(alias.into_iter()).unwrap();
-        reads.alias("include_str", "load").unwrap();
+        assert!(reads.body(alias.into_iter()).is_some());
+        assert!(reads.alias("include_str", "load").is_some());
         assert!(reads.complete().is_none());
         let doc = ["m", "!", "(", "#", "[", "doc", "=", "include_str", "!", "(", "\"x\"", ")", "]", ")"];
         assert!(DeferredReads::new(alloc).body(doc.into_iter()).is_none());
-        assert!(matches!(&*macro_inputs(doc.into_iter(), alloc).unwrap(),
+        assert!(matches!(&*macro_inputs(doc.into_iter(), alloc).ok_or("expected complete macro inputs")?,
             [MacroInput::Include(path)] if path.as_str() == "x"));
+        Ok(())
     }
 
     #[test]
@@ -679,81 +684,84 @@ mod tests {
             "return", "!", "(", "include_str", "&&", "true", ")", ";",
         ];
         let mut reads = DeferredReads::new(alloc);
-        reads.body(tokens.into_iter()).unwrap();
-        reads.body(["macro_rules", "!", "foo", "{", "include_str", "}"].into_iter()).unwrap();
+        assert!(reads.body(tokens.into_iter()).is_some());
+        assert!(reads.body(["macro_rules", "!", "foo", "{", "include_str", "}"].into_iter()).is_some());
         assert!(reads.complete().is_some());
     }
 
     #[test]
-    fn forwarded_environment_names_require_an_inventory_and_keep_alias_edges() {
+    fn forwarded_environment_names_require_an_inventory_and_keep_alias_edges() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).unwrap();
+        let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).ok_or("invalid crate inputs")?;
         let proof = inputs.environment_inventory([("NAME", "value")].into_iter(), ["UNKNOWN"].into_iter());
         for name in ["env", "option_env"] {
             let tokens = ["require_capability", "!", "(", name, ",", "need_env", ",", "Env", ")"];
             assert!(DeferredReads::new(alloc).body(tokens.into_iter()).is_none());
             let mut tracked = DeferredReads::new(alloc);
-            tracked.body_with_environment(tokens.into_iter(), proof).unwrap();
+            assert!(tracked.body_with_environment(tokens.into_iter(), proof).is_some());
             assert!(tracked.complete().is_some());
             let mut aliased = DeferredReads::new(alloc);
-            aliased.body_with_environment(tokens.into_iter(), proof).unwrap();
-            aliased.alias("include_str", name).unwrap();
+            assert!(aliased.body_with_environment(tokens.into_iter(), proof).is_some());
+            assert!(aliased.alias("include_str", name).is_some());
             assert!(aliased.complete().is_none());
         }
         for name in ["include", "include_str", "include_bytes"] {
             let tokens = ["forward", "!", "(", name, ",", "\"file\"", ")"];
             assert!(DeferredReads::new(alloc).body_with_environment(tokens.into_iter(), proof).is_none());
         }
+        Ok(())
     }
 
     #[test]
-    fn refused_absent_and_known_environment_values_hash_differently() {
-        let digest = |known: Option<(&str, &str)>, unknown: Option<&str>| {
-            let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).unwrap();
+    fn refused_absent_and_known_environment_values_hash_differently() -> Result<(), &'static str> {
+        let digest = |known: Option<(&str, &str)>, unknown: Option<&str>| -> Result<ContentId, &'static str> {
+            let mut inputs = CrateInputs::new(ContentId([1; 32]), &[]).ok_or("invalid crate inputs")?;
             inputs.digested_file("lib.rs", ContentId([2; 32]));
             inputs.environment_inventory(known.into_iter(), unknown.into_iter());
-            inputs.finish().unwrap()
+            inputs.finish().ok_or("incomplete digest")
         };
-        let absent = digest(None, None);
-        let refused = digest(None, Some("NAME"));
-        let empty = digest(Some(("NAME", "")), None);
+        let absent = digest(None, None)?;
+        let refused = digest(None, Some("NAME"))?;
+        let empty = digest(Some(("NAME", "")), None)?;
         assert_ne!(absent, refused);
         assert_ne!(empty, refused);
         assert_ne!(empty, absent);
-        assert_ne!(refused, digest(None, Some("OTHER")));
-        assert_ne!(empty, digest(Some(("NAME", "value")), None));
+        assert_ne!(refused, digest(None, Some("OTHER"))?);
+        assert_ne!(empty, digest(Some(("NAME", "value")), None)?);
+        Ok(())
     }
 
     #[test]
-    fn template_tokens_and_generated_items_keep_source_reads_distinct() {
+    fn template_tokens_and_generated_items_keep_source_reads_distinct() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let doc = ["#", "!", "[", "doc", "=", "include_str", "!", "(", "\"readme\"", ")", "]"];
-        assert!(macro_inputs(doc.into_iter(), alloc).unwrap().is_empty());
+        assert!(macro_inputs(doc.into_iter(), alloc).ok_or("expected complete macro inputs")?.is_empty());
         assert!(macro_inputs(doc[..doc.len() - 1].iter().copied(), alloc).is_none());
         let attributes = [
             "#", "[", "doc", "=", "concat", "!", "(", "stringify", "!", "[", "]", ",",
             "env", "!", "(", "\"DOC\"", ")", ")", "]",
             "#", "[", "env", "!", "(", "\"FEATURE\"", ")", "]",
         ];
-        let reads = macro_inputs(attributes.into_iter(), alloc).unwrap();
+        let reads = macro_inputs(attributes.into_iter(), alloc).ok_or("expected complete macro inputs")?;
         assert!(matches!(&*reads, [MacroInput::Env(name)] if name.as_str() == "FEATURE"));
-        assert!(macro_inputs(["\"include!\""].into_iter(), alloc).unwrap().is_empty());
+        assert!(macro_inputs(["\"include!\""].into_iter(), alloc).ok_or("expected complete macro inputs")?.is_empty());
         let template = ["r#include_bytes", "!", "(", "$", "path", ")"];
         assert!(macro_inputs(template.into_iter(), alloc).is_none());
         let generated = [
             "r#include", "!", "{", "\"generated.rs\"", ",", "}",
             "env", "!", "(", "\"OUT_DIR\"", ",", "\"missing output\"", ",", ")",
         ];
-        let reads = macro_inputs(generated.into_iter(), alloc).unwrap();
+        let reads = macro_inputs(generated.into_iter(), alloc).ok_or("expected complete macro inputs")?;
         let [MacroInput::Source(path), MacroInput::Env(name)] = &*reads else {
             panic!("expected a source read and an environment read");
         };
         assert_eq!(path.as_str(), "generated.rs");
         assert_eq!(name.as_str(), "OUT_DIR");
+        Ok(())
     }
 
     #[test]
-    fn source_closure_is_order_independent_and_refuses_partial_inputs() {
+    fn source_closure_is_order_independent_and_refuses_partial_inputs() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let home = ContentId([1; 32]);
         let dep = ContentId([2; 32]);
@@ -761,22 +769,23 @@ mod tests {
             closure(ItemKey(1), "fn root() { dep::f() }", home, rows, alloc)
         };
         let unit = |key, text: &str| {
-            let mut inputs = CrateInputs::new(key, &[("target_arch", Some("aarch64"))]).unwrap();
+            let mut inputs = CrateInputs::new(key, &[("target_arch", Some("aarch64"))]).ok_or("invalid crate inputs")?;
             inputs.digested_file("src/lib.rs", ContentId::of("test file", text.as_bytes()));
-            (key, inputs.finish().unwrap())
+            inputs.finish().map(|digest| (key, digest)).ok_or("incomplete unit")
         };
-        let a = unit(home, "fn root() { dep::f() }");
-        let b = unit(dep, "pub fn f() {}");
-        let before = root(&mut [a, b]).unwrap();
+        let a = unit(home, "fn root() { dep::f() }")?;
+        let b = unit(dep, "pub fn f() {}")?;
+        let before = root(&mut [a, b]).ok_or("incomplete closure")?;
         assert_eq!(root(&mut [b, a]), Some(before));
-        assert_ne!(root(&mut [a, unit(dep, "pub fn f() { g() }")]).unwrap(), before);
+        assert_ne!(root(&mut [a, unit(dep, "pub fn f() { g() }")?]).ok_or("incomplete closure")?, before);
         assert_eq!(root(&mut [b]), None);
         assert_eq!(root(&mut [a, b, b]), None);
         assert_eq!(root(&mut [a, (dep, ContentId([0; 32]))]), None);
-        assert_eq!(CrateInputs::new(home, &[]).unwrap().finish(), None);
-        let mut invalid = CrateInputs::new(home, &[]).unwrap();
+        assert_eq!(CrateInputs::new(home, &[]).ok_or("invalid crate inputs")?.finish(), None);
+        let mut invalid = CrateInputs::new(home, &[]).ok_or("invalid crate inputs")?;
         invalid.digested_file("src/lib.rs", ContentId::of("test file", b"generate!()"));
         assert!(invalid.expansions(&mut [a, a], alloc).is_none());
         assert_eq!(invalid.finish(), None);
+        Ok(())
     }
 }

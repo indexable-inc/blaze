@@ -506,41 +506,46 @@ mod field_ground_tests;
 
 #[cfg(test)]
 #[test]
-fn wasm32_null_niche_uses_one_target_word() {
+fn wasm32_null_niche_uses_one_target_word() -> Result<(), alloc::string::String> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut world = crate::fixture::World::new();
     let key = world.enum_("Option", None, &[("None", &[], None), ("Some", &["&u8"], None)]);
     world.build();
     let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
     let mut ground = PortableTys::new_in(alloc);
-    let ty = ground.intern(PNode::Adt(key, List::EMPTY)).unwrap();
+    let type_error = |e: blaze_typeck::CheckError| alloc::format!("{e:?}");
+    let ty = ground.intern(PNode::Adt(key, List::EMPTY)).map_err(type_error)?;
     let mut cx = LayoutCx { ground: &mut ground, facts: &world, scratch: alloc };
-    let tag = Layout::tag(&mut layouts, ty, &mut cx).unwrap();
+    let tag = Layout::tag(&mut layouts, ty, &mut cx).map_err(|e| alloc::format!("{e:?}"))?;
     assert_eq!(tag.at, Some((0, 4)));
     assert_eq!(tag.ptr_variant(), Some(1));
     assert_eq!(tag.variant(0, &[]), Ok(0));
-    assert_eq!(Layout::tag_write(&mut layouts, ty, 0, &mut cx).unwrap(), Some(TagWrite { offset: 0, size: 4, value: 0 }));
+    let write = Layout::tag_write(&mut layouts, ty, 0, &mut cx).map_err(|e| alloc::format!("{e:?}"))?;
+    assert_eq!(write, Some(TagWrite { offset: 0, size: 4, value: 0 }));
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn wasm32_validity_and_slice_metadata_respect_target_bounds() {
+fn wasm32_validity_and_slice_metadata_respect_target_bounds() -> Result<(), alloc::string::String> {
     use blaze_build::intrinsics::validity::Check;
     let alloc = blaze_own::testing::heap().alloc();
     let world = crate::fixture::World::new();
     let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
     let mut ground = PortableTys::new_in(alloc);
-    let byte = ground.intern(PNode::Uint(UintTy::U8)).unwrap();
-    let huge = ground.array_n(byte, 1u64 << 31).unwrap();
-    let unit = ground.intern_list(&[]).unwrap();
-    let unit = ground.intern(PNode::Tuple(unit)).unwrap();
-    let max_array = ground.array_n(unit, u64::from(u32::MAX)).unwrap();
-    let invalid_array = ground.array_n(unit, 1u64 << 32).unwrap();
-    let slice = ground.intern(PNode::Slice(unit)).unwrap();
+    let type_error = |e: blaze_typeck::CheckError| alloc::format!("{e:?}");
+    let byte = ground.intern(PNode::Uint(UintTy::U8)).map_err(type_error)?;
+    let huge = ground.array_n(byte, 1u64 << 31).map_err(type_error)?;
+    let unit = ground.intern_list(&[]).map_err(type_error)?;
+    let unit = ground.intern(PNode::Tuple(unit)).map_err(type_error)?;
+    let max_array = ground.array_n(unit, u64::from(u32::MAX)).map_err(type_error)?;
+    let invalid_array = ground.array_n(unit, 1u64 << 32).map_err(type_error)?;
+    let slice = ground.intern(PNode::Slice(unit)).map_err(type_error)?;
     let mut cx = LayoutCx { ground: &mut ground, facts: &world, scratch: alloc };
     assert!(matches!(layouts.permits(Check::Inhabited, huge, &mut cx), Err(Stop::Refused(Refusal::Unsupported { .. }))));
-    assert_eq!(layouts.size_align(max_array, &mut cx).unwrap(), (0, 0));
+    assert_eq!(layouts.size_align(max_array, &mut cx).map_err(|e| alloc::format!("{e:?}"))?, (0, 0));
     assert!(matches!(layouts.size_align(invalid_array, &mut cx), Err(Stop::Refused(Refusal::Malformed { .. }))));
-    assert_eq!(layouts.slice_size(slice, u64::from(u32::MAX), &mut cx).unwrap(), Some(0));
-    assert_eq!(layouts.slice_size(slice, 1u64 << 32, &mut cx).unwrap(), None);
+    assert_eq!(layouts.slice_size(slice, u64::from(u32::MAX), &mut cx).map_err(|e| alloc::format!("{e:?}"))?, Some(0));
+    assert_eq!(layouts.slice_size(slice, 1u64 << 32, &mut cx).map_err(|e| alloc::format!("{e:?}"))?, None);
+    Ok(())
 }

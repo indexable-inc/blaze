@@ -633,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_msl41_single_coop_matmul2d_well_formed_zero_leaks() {
+    fn emit_msl41_single_coop_matmul2d_well_formed_zero_leaks() -> Result<(), MslCoopError> {
         let stage = MslCoopMatmulStage::new(64, 32, 0, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32)
             .with_mode(MslCoopMatmulMode::MultiplyAccumulate);
         let spec = MslCoopMatmulSpec::single("gemm_f16_f32", stage)
@@ -643,7 +643,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let msl = emit_msl41_coop_matmul_chain(&spec).expect("emit single matmul2d");
+            let msl = emit_msl41_coop_matmul_chain(&spec)?;
             let src = msl.as_str();
 
             assert_balanced_braces(src);
@@ -665,10 +665,11 @@ mod tests {
             msl.free();
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn emit_msl41_chained_attention_qk_softmax_pv_zero_spills() {
+    fn emit_msl41_chained_attention_qk_softmax_pv_zero_spills() -> Result<(), MslCoopError> {
         let qk = MslCoopMatmulStage::new(32, 32, 64, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32)
             .with_transpose(false, true);
         let pv = MslCoopMatmulStage::new(32, 64, 32, MslCoopElemTy::F32, MslCoopElemTy::F16, MslCoopElemTy::F32)
@@ -678,7 +679,7 @@ mod tests {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            let msl = emit_msl41_coop_matmul_chain(&spec).expect("emit chained QK^T -> softmax -> PV");
+            let msl = emit_msl41_coop_matmul_chain(&spec)?;
             let src = msl.as_str();
 
             assert_balanced_braces(src);
@@ -712,10 +713,11 @@ mod tests {
             msl.free();
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn emit_msl41_coop_matmul_refuses_pre_v41_chaining_and_invalid_specs() {
+    fn emit_msl41_coop_matmul_refuses_pre_v41_chaining_and_invalid_specs() -> Result<(), MslCoopError> {
         let qk = MslCoopMatmulStage::new(32, 32, 64, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
         let pv = MslCoopMatmulStage::new(32, 64, 32, MslCoopElemTy::F32, MslCoopElemTy::F16, MslCoopElemTy::F32);
 
@@ -754,7 +756,7 @@ mod tests {
                 qk.with_mode(MslCoopMatmulMode::MultiplyAccumulate),
                 pv,
             ));
-            let ok = emit_msl41_coop_matmul_chain(&v40_single).expect("single matmul2d allowed on V4_0");
+            let ok = emit_msl41_coop_matmul_chain(&v40_single)?;
             assert!(ok.as_str().contains("-std=metal4.0"));
             ok.free();
 
@@ -777,5 +779,6 @@ mod tests {
             expect_invalid(&MslCoopMatmulSpec::chained_attention("attn_bad_k", qk, bad_k));
         }
         counting.assert_empty();
+        Ok(())
     }
 }

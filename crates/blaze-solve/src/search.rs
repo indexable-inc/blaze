@@ -645,10 +645,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seed_scope_tracks_outer_head_after_inner_slot_is_reused() {
+    fn seed_scope_tracks_outer_head_after_inner_slot_is_reused() -> Result<(), SolveError> {
         let mut inputs = Inputs::new_in(blaze_own::testing::heap().alloc());
-        let input = inputs.intern(&[1]).unwrap();
-        let departed = inputs.intern(&[2]).unwrap();
+        let input = inputs.intern(&[1])?;
+        let departed = inputs.intern(&[2])?;
         let mut outer = Heads::default();
         outer.insert(1);
         inputs.set_seed(input, 3, None);
@@ -659,25 +659,27 @@ mod tests {
         assert_eq!(inputs.seed_owner(input), Some(1));
         inputs.drop_seeds(1);
         assert_eq!(inputs.seed_owner(input), None);
+        Ok(())
     }
 
     #[test]
-    fn cache_budgets_include_the_current_frame() {
+    fn cache_budgets_include_the_current_frame() -> Result<(), SolveError> {
         let mut inputs = Inputs::new_in(blaze_own::testing::heap().alloc());
-        let leaf = inputs.intern(&[1]).unwrap();
-        let parent = inputs.intern(&[2]).unwrap();
-        inputs.insert(leaf, 1, false, None, 0, &[], false, &[]).unwrap();
-        inputs.insert(parent, 2, false, None, 1, &[], false, &[]).unwrap();
+        let leaf = inputs.intern(&[1])?;
+        let parent = inputs.intern(&[2])?;
+        inputs.insert(leaf, 1, false, None, 0, &[], false, &[])?;
+        inputs.insert(parent, 2, false, None, 1, &[], false, &[])?;
         assert!(inputs.lookup(leaf, 0, false).is_none());
         assert!(inputs.lookup(leaf, 1, false).is_some());
         assert!(inputs.lookup(parent, 1, true).is_none());
         assert!(inputs.lookup(parent, 2, true).is_some());
 
-        inputs.insert(parent, 1, true, None, 0, &[], false, &[1]).unwrap();
-        inputs.insert(parent, 1, true, None, 0, &[], false, &[2]).unwrap();
+        inputs.insert(parent, 1, true, None, 0, &[], false, &[1])?;
+        inputs.insert(parent, 1, true, None, 0, &[], false, &[2])?;
         assert_eq!(inputs.overflow.len(), 1);
-        assert_eq!(inputs.reads_of(&inputs.lookup(parent, 1, true).unwrap()), &[2]);
-        assert!(!inputs.lookup(parent, 2, true).unwrap().overflow);
+        let Some(hit) = inputs.lookup(parent, 1, true) else { panic!("missing overflow entry") };
+        assert_eq!(inputs.reads_of(&hit), &[2]);
+        assert_eq!(inputs.lookup(parent, 2, true).map(|hit| hit.overflow), Some(false));
         inputs.overflow[0].input = leaf;
         assert!(inputs.lookup(parent, 1, true).is_none());
         assert!(inputs.insert(parent, 1, true, None, 0, &[], false, &[3]).is_err());
@@ -690,12 +692,13 @@ mod tests {
         inputs.discard_answers();
         assert!(inputs.lookup(parent, 1, true).is_none());
         assert!(inputs.lookup(parent, 2, true).is_none());
+        Ok(())
     }
 
     #[test]
-    fn provisional_depth_survives_compaction() {
+    fn provisional_depth_survives_compaction() -> Result<(), SolveError> {
         let mut inputs = Inputs::new_in(blaze_own::testing::heap().alloc());
-        let input = inputs.intern(&[1]).unwrap();
+        let input = inputs.intern(&[1])?;
         let p = Prov {
             input, heads: Heads::default(), highest: 2, path: PathKind::Unknown, ans: None, overflow: false,
         };
@@ -710,15 +713,16 @@ mod tests {
         assert_eq!(inputs.provisional_requirement(next, 2), None);
         assert_eq!(inputs.provisional_requirement(next, 3), Some(1));
         assert_eq!(inputs.provisional_requirement(next, 4), None);
+        Ok(())
     }
 
     #[test]
-    fn provisional_chain_fifo_drop_and_clear() {
+    fn provisional_chain_fifo_drop_and_clear() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut inputs = Inputs::new_in(alloc);
-        let a = inputs.intern(&[1]).unwrap();
-        let b = inputs.intern(&[2]).unwrap();
-        let c = inputs.intern(&[3]).unwrap();
+        let a = inputs.intern(&[1])?;
+        let b = inputs.intern(&[2])?;
+        let c = inputs.intern(&[3])?;
 
         let mk = |input: u32, highest: u32, path: PathKind| Prov {
             input,
@@ -740,7 +744,7 @@ mod tests {
             while at != NONE {
                 let p = inp.prov[crate::index(at)];
                 assert_eq!(p.input, id);
-                out.push((p.highest, p.path)).expect("at most the four provisional entries pushed");
+                assert!(out.push((p.highest, p.path)).is_ok(), "more than four provisional entries");
                 at = inp.prov_next(at);
             }
             out
@@ -764,14 +768,15 @@ mod tests {
         assert!(inputs.prov.is_empty());
         assert_eq!(inputs.prov_head(a), NONE);
         assert_eq!(inputs.prov_head(b), NONE);
+        Ok(())
     }
 
     #[test]
-    fn provisional_rebase_updates_heads_and_path() {
+    fn provisional_rebase_updates_heads_and_path() -> Result<(), SolveError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut inputs = Inputs::new_in(alloc);
-        let a = inputs.intern(&[10]).unwrap();
-        let b = inputs.intern(&[20]).unwrap();
+        let a = inputs.intern(&[10])?;
+        let b = inputs.intern(&[20])?;
 
         let mut heads_ab = Heads::default();
         heads_ab.insert(1);
@@ -816,5 +821,6 @@ mod tests {
         assert!(inputs.prov.is_empty());
         assert_eq!(inputs.prov_head(a), NONE);
         assert_eq!(inputs.prov_head(b), NONE);
+        Ok(())
     }
 }

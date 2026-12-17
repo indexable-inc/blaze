@@ -346,25 +346,26 @@ fn walk_field<T: Tys, F: Facts>(
 
 #[cfg(test)]
 #[test]
-fn field_walk_shares_completed_nodes_only() {
+fn field_walk_shares_completed_nodes_only() -> Result<(), Stop> {
     let mut walk = FieldWalk::new_in(blaze_own::testing::heap().alloc());
     // 30 levels of (child, child) have a billion paths but only 61 edges
     // including the synthetic root edge.
     walk.fuel = 61;
-    walk.push(Ty(30)).unwrap();
+    walk.push(Ty(30))?;
     for n in (0..=30).rev() {
-        assert_eq!(walk.next_node().unwrap(), Some(Ty(n)));
+        assert_eq!(walk.next_node()?, Some(Ty(n)));
         if n != 0 {
-            walk.push(Ty(n - 1)).unwrap();
-            walk.push(Ty(n - 1)).unwrap();
+            walk.push(Ty(n - 1))?;
+            walk.push(Ty(n - 1))?;
         }
     }
-    assert_eq!(walk.next_node().unwrap(), None);
+    assert_eq!(walk.next_node()?, None);
     assert!(matches!(walk.push(Ty(0)), Err(Stop::Error(SolveError::Limit(Limit::Walk)))));
     walk.field = 1;
     walk.fuel = 2;
-    walk.push(Ty(0)).unwrap();
-    assert_eq!(walk.next_node().unwrap(), Some(Ty(0)));
-    walk.push(Ty(0)).unwrap();
+    walk.push(Ty(0))?;
+    assert_eq!(walk.next_node()?, Some(Ty(0)));
+    walk.push(Ty(0))?;
     assert!(matches!(walk.next_node(), Err(Stop::Error(SolveError::Malformed(_)))));
+    Ok(())
 }

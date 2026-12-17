@@ -4278,13 +4278,13 @@ mod env_tests {
     use crate::tys::{Relate, Tys};
 
     #[test]
-    fn unissued_environments_cannot_seed_future_cache_entries() {
+    fn unissued_environments_cannot_seed_future_cache_entries() -> Result<(), Stop> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);
         let mut tys = TestTys::new();
-        let world = World::build(&[]).unwrap();
+        let Ok(world) = World::build(&[]) else { panic!("invalid empty world") };
         let mut reads = Vec::new_in(alloc);
-        let r = tys.mk(TyKind::ReStatic).unwrap();
+        let r = tys.mk(TyKind::ReStatic)?;
         let pred = Pred::RegionOutlives { a: r, b: r };
         let goal = Goal { env: EnvId(0), pred, bound: 0 };
         assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads), Ok(Answer::Yes));
@@ -4296,14 +4296,15 @@ mod env_tests {
         assert_eq!(solver.env(&mut tys, &world, &[Clause { pred, bound: 0 }], &mut reads), Ok(future.env));
         assert_eq!(solver.env(&mut tys, &world, &[], &mut reads), Ok(goal.env));
         assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, future, &mut reads), Ok(Answer::Yes));
+        Ok(())
     }
 
     #[test]
-    fn initial_environment_limit_counts_distinct_clauses() {
+    fn initial_environment_limit_counts_distinct_clauses() -> Result<(), Stop> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);
         let mut tys = TestTys::new();
-        let world = World::build(&[]).unwrap();
+        let Ok(world) = World::build(&[]) else { panic!("invalid empty world") };
         let mut reads = Vec::new_in(alloc);
         let mut clauses = Vec::new_in(alloc);
         for i in 0..MAX_ENV {
@@ -4311,37 +4312,39 @@ mod env_tests {
         }
         let duplicate = clauses[0];
         clauses.push(duplicate);
-        let env = solver.env(&mut tys, &world, &clauses, &mut reads).unwrap();
+        let env = solver.env(&mut tys, &world, &clauses, &mut reads)?;
         assert_eq!(solver.env_clauses(env).len(), MAX_ENV);
         clauses.push(Clause { pred: Pred::DynCompatible(Def(u128::from(crate::len64(MAX_ENV)))), bound: 0 });
         assert_eq!(solver.env(&mut tys, &world, &clauses, &mut reads), Err(Stop::Error(SolveError::Limit(Limit::Table))));
+        Ok(())
     }
 
     #[test]
-    fn ground_goals_do_not_share_body_local_assumptions() {
+    fn ground_goals_do_not_share_body_local_assumptions() -> Result<(), Stop> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);
         let mut tys = TestTys::new();
-        let world = World::build(&[]).unwrap();
-        let placeholder = tys.mk(TyKind::Placeholder(1, 0)).unwrap();
+        let Ok(world) = World::build(&[]) else { panic!("invalid empty world") };
+        let placeholder = tys.mk(TyKind::Placeholder(1, 0))?;
         let clause = Clause { pred: Pred::WellFormed(placeholder), bound: 0 };
-        let env = solver.env(&mut tys, &world, &[clause], &mut Vec::new_in(alloc)).unwrap();
-        let ty = tys.mk(TyKind::Bool).unwrap();
+        let env = solver.env(&mut tys, &world, &[clause], &mut Vec::new_in(alloc))?;
+        let ty = tys.mk(TyKind::Bool)?;
         let goal = Goal { env, pred: Pred::WellFormed(ty), bound: 0 };
         assert!(matches!(solver.share_refusal(&tys, goal, 0), Ok(Some(super::Refuse::Local))));
+        Ok(())
     }
 
     #[test]
-    fn a_bound_inference_variable_is_not_an_immutable_environment() {
+    fn a_bound_inference_variable_is_not_an_immutable_environment() -> Result<(), Stop> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);
         let mut tys = TestTys::new();
-        let world = World::build(&[]).unwrap();
+        let Ok(world) = World::build(&[]) else { panic!("invalid empty world") };
         let mut reads = Vec::new_in(alloc);
-        let var = tys.fresh(VarKind::Ty).unwrap();
-        let ty = tys.mk(TyKind::Bool).unwrap();
+        let var = tys.fresh(VarKind::Ty)?;
+        let ty = tys.mk(TyKind::Bool)?;
         let snapshot = tys.snapshot();
-        assert!(tys.unify(var, ty, Relate::Structural, &mut Vec::new_in(alloc)).unwrap());
+        assert!(tys.unify(var, ty, Relate::Structural, &mut Vec::new_in(alloc))?);
         let clause = Clause { pred: Pred::WellFormed(var), bound: 0 };
         assert!(matches!(
             solver.env(&mut tys, &world, &[clause], &mut reads),
@@ -4349,8 +4352,9 @@ mod env_tests {
         ));
         tys.rollback_to(snapshot);
         let fixed = Clause { pred: Pred::WellFormed(ty), bound: 0 };
-        let env = solver.env(&mut tys, &world, &[fixed], &mut reads).unwrap();
+        let env = solver.env(&mut tys, &world, &[fixed], &mut reads)?;
         assert_eq!(solver.env_clauses(env), &[fixed]);
+        Ok(())
     }
 }
 
@@ -4362,26 +4366,26 @@ mod project_fresh_tests {
     use crate::tys::Tys;
 
     #[test]
-    fn projection_learning_replays_only_the_equality_it_uses() {
+    fn projection_learning_replays_only_the_equality_it_uses() -> Result<(), super::Stop> {
         use crate::facts::{Question, Read};
         use crate::term::{Certainty, List};
         use crate::testing::world::World;
-        let world = World::build(&[]).expect("empty world");
+        let Ok(world) = World::build(&[]) else { panic!("invalid empty world") };
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);
         let mut tys = TestTys::new();
-        let shared = tys.mk(TyKind::Bool).unwrap();
+        let shared = tys.mk(TyKind::Bool)?;
         let mut key = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
         let identity = [u32::MAX, 0];
         let mut last = shared;
         for i in 1u128..=64 {
-            let receiver = tys.mk(TyKind::Adt(Def(i), List::EMPTY)).unwrap();
-            let args = tys.mk_list(&[receiver]).unwrap();
-            let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(100), args)).unwrap();
+            let receiver = tys.mk(TyKind::Adt(Def(i), List::EMPTY))?;
+            let args = tys.mk_list(&[receiver])?;
+            let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(100), args))?;
             let term = if i <= 32 { receiver } else { shared };
             let goal = Goal { env: EnvId(0), pred: Pred::Projection { alias, term }, bound: 0 };
-            let input = solver.input_of(&tys, TypingMode::Analysis, goal).unwrap();
-            solver.key_words(input, &mut key.0).unwrap();
+            let input = solver.input_of(&tys, TypingMode::Analysis, goal)?;
+            solver.key_words(input, &mut key.0)?;
             let read = Read { question: Question::IsLocal(Def(i)), digest: 0 };
             solver.learn_projection(&world, &key.0, Certainty::Yes, &identity, &[read], 0);
             last = alias;
@@ -4399,14 +4403,15 @@ mod project_fresh_tests {
         assert_eq!(solver.congruence_reads.as_slice(), &[current]);
 
         // A conflicting output must never union bool and char via a stale alias.
-        let term = tys.mk(TyKind::Char).unwrap();
+        let term = tys.mk(TyKind::Char)?;
         let goal = Goal { env: EnvId(0), pred: Pred::Projection { alias: last, term }, bound: 0 };
-        let input = solver.input_of(&tys, TypingMode::Analysis, goal).unwrap();
-        solver.key_words(input, &mut key.0).unwrap();
+        let input = solver.input_of(&tys, TypingMode::Analysis, goal)?;
+        solver.key_words(input, &mut key.0)?;
         let generation = solver.congruence_generation;
         solver.learn_projection(&world, &key.0, Certainty::Yes, &identity, &[current], 0);
         assert_ne!(generation, solver.congruence_generation);
         assert_eq!(solver.congruence_proofs.len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -4422,23 +4427,24 @@ mod project_fresh_tests {
     }
 
     #[test]
-    fn a_foreign_marker_byte_cannot_replace_the_local_proof() {
+    fn a_foreign_marker_byte_cannot_replace_the_local_proof() -> Result<(), super::SolveError> {
         use crate::term::{Lang, MarkerTrait, Polarity};
         let mut solver = Solver::new_in(blaze_own::testing::heap().alloc());
         let mut tys = TestTys::new();
-        let ty = tys.mk(TyKind::Bool).unwrap();
-        let args = tys.mk_list(&[ty]).unwrap();
+        let ty = tys.mk(TyKind::Bool)?;
+        let args = tys.mk_list(&[ty])?;
         solver.langs.state[Lang::Copy.index()] = Some(Some(Def(7)));
         let goal = Goal {
             env: EnvId(0), bound: 0,
             pred: Pred::Trait { trait_: Def(7), args, polarity: Polarity::Positive },
         };
-        let key = solver.marker_of(&tys, TypingMode::Analysis, goal).expect("ground marker");
+        let Some(key) = solver.marker_of(&tys, TypingMode::Analysis, goal) else { panic!("expected ground marker") };
         solver.remember_marker(&mut tys, key, super::Answer::No, 0);
         assert_eq!(solver.fast_path(&tys, TypingMode::Analysis, goal, None), Ok(Some(super::Answer::No)));
         let changed = tys.markers(ty).with(MarkerTrait::Copy, true);
         tys.set_markers(ty, changed);
         assert_eq!(solver.fast_path(&tys, TypingMode::Analysis, goal, None), Ok(None));
+        Ok(())
     }
 
     #[test]

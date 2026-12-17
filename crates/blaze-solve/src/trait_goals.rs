@@ -550,38 +550,40 @@ pub fn merge(
 
 #[cfg(test)]
 #[test]
-fn direct_match_walks_shared_alias_pairs_once() {
+fn direct_match_walks_shared_alias_pairs_once() -> Result<(), Stop> {
     use crate::term::{AliasKind, Rigid};
     let mut tys = crate::testing::tys::TestTys::new();
     let mut scratch = crate::fold::Scratch::new_in(blaze_own::testing::heap().alloc());
-    let mut a = tys.mk(TyKind::Bool).unwrap();
+    let mut a = tys.mk(TyKind::Bool)?;
     let mut b = a;
     for _ in 0..48 {
-        let left = tys.mk_list(&[a, a]).unwrap();
-        let right = tys.mk_list(&[b, b]).unwrap();
-        a = tys.mk(TyKind::Alias(Rigid::Yes, AliasKind::Free, Def(1), left)).unwrap();
-        b = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(1), right)).unwrap();
+        let left = tys.mk_list(&[a, a])?;
+        let right = tys.mk_list(&[b, b])?;
+        a = tys.mk(TyKind::Alias(Rigid::Yes, AliasKind::Free, Def(1), left))?;
+        b = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(1), right))?;
     }
-    assert!(direct_self_match(&tys, &mut scratch, a, b).unwrap());
+    assert!(direct_self_match(&tys, &mut scratch, a, b)?);
     assert_eq!(scratch.prematch_buffers().2.len(), 47);
-    let other = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(2), List::EMPTY)).unwrap();
-    assert!(!direct_self_match(&tys, &mut scratch, a, other).unwrap());
+    let other = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(2), List::EMPTY))?;
+    assert!(!direct_self_match(&tys, &mut scratch, a, other)?);
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn object_candidate_cannot_hide_a_competing_impl() {
+fn object_candidate_cannot_hide_a_competing_impl() -> Result<(), Stop> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut resps = crate::canon::Responses::new_in(alloc);
-    let resp = resps.no_constraints(0, Certainty::Yes, Via::None).unwrap();
+    let resp = resps.no_constraints(0, Certainty::Yes, Via::None)?;
     let mut m = Merger { resps: &mut resps, vars: 0, bail: None };
     let mut rows = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
     for source in [Source::Builtin(BuiltinSource::Object), Source::Impl(Def(1))] {
         with alloc = alloc { rows.0.push(Done { cand: Cand::new(source, crate::assembly::Rule::Certain(Certainty::Yes)), resp }); }
     }
-    let (answer, via) = merge(&mut m, TypingMode::Analysis, &State::NEW, &mut rows.0, &mut |_, _| Ok(false))
-        .unwrap()
-        .unwrap();
+    let Some((answer, via)) = merge(&mut m, TypingMode::Analysis, &State::NEW, &mut rows.0, &mut |_, _| Ok(false))? else {
+        panic!("expected a merged answer");
+    };
     assert_eq!(m.certainty(answer), Certainty::Ambiguous);
     assert_eq!(via, Via::None);
+    Ok(())
 }

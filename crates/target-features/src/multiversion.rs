@@ -462,33 +462,49 @@ mod tests {
     }
 
     #[test]
-    fn the_oracle_catches_a_clone_the_cpu_lacks() {
-        let plan = plan(&baseline(), &["avx2", "avx512f"]).expect("two levels");
+    fn the_oracle_catches_a_clone_the_cpu_lacks() -> Result<(), Refusal<'static>> {
+        let plan = plan(&baseline(), &["avx2", "avx512f"])?;
         let has = subset(0b11).implied_in(TargetArch::X86);
         assert_eq!(check(&plan, &has, plan.select(&has)), Ok(()), "the selection as it is passes");
-        let why = check(&plan, &has, select_without_asking(&plan, &has))
-            .expect_err("the oracle missed a clone selected on a CPU that lacks its features");
-        assert!(why.contains("clone `avx512f` was selected on a CPU without `avx512f`"), "{why}");
+        let result = check(&plan, &has, select_without_asking(&plan, &has));
+        assert!(
+            matches!(&result, Err(why) if why.contains(
+                "clone `avx512f` was selected on a CPU without `avx512f`"
+            )),
+            "{result:?}"
+        );
+        Ok(())
     }
 
     #[test]
-    fn the_oracle_catches_the_baseline_chosen_over_a_supported_clone() {
-        let plan = plan(&baseline(), &["avx2", "avx512f"]).expect("two levels");
+    fn the_oracle_catches_the_baseline_chosen_over_a_supported_clone(
+    ) -> Result<(), Refusal<'static>> {
+        let plan = plan(&baseline(), &["avx2", "avx512f"])?;
         let has = subset(0b11).implied_in(TargetArch::X86);
         assert_eq!(check(&plan, &has, plan.select(&has)), Ok(()), "the selection as it is passes");
-        let why = check(&plan, &has, select_the_baseline(&plan, &has))
-            .expect_err("the oracle missed the baseline selected over a supported clone");
-        assert!(why.contains("the baseline was selected though clone `avx2`"), "{why}");
+        let result = check(&plan, &has, select_the_baseline(&plan, &has));
+        assert!(
+            matches!(&result, Err(why) if why.contains(
+                "the baseline was selected though clone `avx2`"
+            )),
+            "{result:?}"
+        );
         // And a clone that is supported but not the best.
         let has = subset(0b1111).implied_in(TargetArch::X86);
-        let why = check(&plan, &has, Selected::Clone(0)).expect_err("a worse clone was missed");
-        assert!(why.contains("though `avx512f`, declared after it, is supported"), "{why}");
+        let result = check(&plan, &has, Selected::Clone(0));
+        assert!(
+            matches!(&result, Err(why) if why.contains(
+                "though `avx512f`, declared after it, is supported"
+            )),
+            "{result:?}"
+        );
+        Ok(())
     }
 
     /// Every subset of the lattice as the CPU, against plans of every shape the levels take:
     /// nested, unordered, overlapping, a level the unit has.
     #[test]
-    fn every_cpu_of_the_lattice_gets_its_best_clone() {
+    fn every_cpu_of_the_lattice_gets_its_best_clone() -> Result<(), Refusal<'static>> {
         let plans: &[(&[&str], &[&str])] = &[
             (&[], &["avx2", "avx512f"]),
             (&[], &["avx512f", "avx2"]),
@@ -498,7 +514,7 @@ mod tests {
         ];
         for (unit, levels) in plans {
             let unit = baseline().union(&unit.iter().map(|it| feature(it)).collect());
-            let plan = plan(&unit, levels).expect("the levels are a plan");
+            let plan = plan(&unit, levels)?;
             for mask in 0..=127u8 {
                 for has in [subset(mask), subset(mask).implied_in(TargetArch::X86)] {
                     if let Err(why) = check(&plan, &has, plan.select(&has)) {
@@ -512,6 +528,7 @@ mod tests {
             let last = plan.clones().len().checked_sub(1);
             assert_eq!(plan.select(&all), last.map_or(Selected::Baseline, Selected::Clone));
         }
+        Ok(())
     }
 
     /// The invariant: no two clones of a plan have one feature set, and none has the unit's, so
@@ -545,25 +562,36 @@ mod tests {
     }
 
     #[test]
-    fn the_oracle_catches_two_clones_of_one_set() {
-        let plan = plan(&baseline(), &["avx2", "avx512f"]).expect("two levels");
+    fn the_oracle_catches_two_clones_of_one_set() -> Result<(), Refusal<'static>> {
+        let plan = plan(&baseline(), &["avx2", "avx512f"])?;
         assert_eq!(distinct(plan.unit(), plan.clones()), Ok(()), "the plan as it is passes");
         // The planted bug: a plan that kept a level twice, and one that kept the unit's own.
         let [first, second] = plan.clones() else { panic!("{plan:?}") };
         let twice = [*first, *second, *first];
-        let why = distinct(plan.unit(), &twice).expect_err("the oracle missed a set kept twice");
-        assert!(why.contains("clones `avx2` and `avx2` have one set"), "{why}");
+        let result = distinct(plan.unit(), &twice);
+        assert!(
+            matches!(&result, Err(why) if why.contains(
+                "clones `avx2` and `avx2` have one set"
+            )),
+            "{result:?}"
+        );
         // The `avx512f` clone alone: beside it the `avx2` clone, a subset of this unit, would
         // be caught first, as lacking a feature of its unit.
-        let why = distinct(&second.features, &[*second])
-            .expect_err("the oracle missed the unit's own set");
-        assert!(why.contains("clone `avx512f` is compiled as the baseline is"), "{why}");
+        let result = distinct(&second.features, &[*second]);
+        assert!(
+            matches!(&result, Err(why) if why.contains(
+                "clone `avx512f` is compiled as the baseline is"
+            )),
+            "{result:?}"
+        );
+        Ok(())
     }
 
     #[test]
-    fn a_level_is_the_units_features_with_its_own_and_what_they_imply() {
-        let plan = plan(&baseline(), &["avx2", "avx512f"]).expect("two levels");
-        let [v3, v4] = plan.clones() else { panic!("{plan:?}") };
+    fn a_level_is_the_units_features_with_its_own_and_what_they_imply(
+    ) -> Result<(), Refusal<'static>> {
+        let levels = plan(&baseline(), &["avx2", "avx512f"])?;
+        let [v3, v4] = levels.clones() else { panic!("{levels:?}") };
         for name in ["sse2", "avx", "avx2"] {
             assert!(v3.features.contains(feature(name)), "avx2 has {name}");
         }
@@ -573,20 +601,17 @@ mod tests {
         }
         // A unit that has a level already keeps no clone of it: a dev build for this machine.
         let unit = baseline().union(&subset(0b10));
-        let kept = plan_of(&unit, &["avx", "avx2", "avx512f"]);
+        let kept = plan(&unit, &["avx", "avx2", "avx512f"])?;
         assert!(kept.clones().iter().map(|it| it.name).eq(["avx512f"]));
         let all = baseline().union(&subset(127));
-        assert!(plan_of(&all, &["avx2", "avx512f"]).clones().is_empty());
-    }
-
-    fn plan_of<'a>(unit: &TargetFeatureSet, levels: &[&'a str]) -> Plan<'a> {
-        plan(unit, levels).unwrap_or_else(|why| panic!("{levels:?}: {why}"))
+        assert!(plan(&all, &["avx2", "avx512f"])?.clones().is_empty());
+        Ok(())
     }
 
     #[test]
-    fn the_defaults_are_the_targets_levels() {
+    fn the_defaults_are_the_targets_levels() -> Result<(), Refusal<'static>> {
         // x86: the three levels, as the CPU table has them, each past the one before.
-        let x86 = plan_of(&baseline(), &[]);
+        let x86 = plan(&baseline(), &[])?;
         let names = x86.clones().iter().map(|it| it.name);
         assert!(names.eq(["x86-64-v2", "x86-64-v3", "x86-64-v4"]));
         let [v2, v3, v4] = x86.clones() else { panic!("{x86:?}") };
@@ -599,16 +624,17 @@ mod tests {
         // AArch64 and a target with no table: no level, so no clone.
         let neon: TargetFeatureSet = [feature("neon")].into_iter().collect();
         let arm = Plan::new("aarch64-apple-darwin", TargetArch::AArch64, &neon, &[]);
-        assert!(arm.expect("no levels").clones().is_empty());
+        assert!(arm?.clones().is_empty());
         let other = Plan::new("avr-none", TargetArch::Avr, &TargetFeatureSet::EMPTY, &[]);
-        assert!(other.expect("no levels").clones().is_empty());
+        assert!(other?.clones().is_empty());
+        Ok(())
     }
 
     #[test]
-    fn cpu_levels_require_arch_features_but_ignore_crt_linkage() {
+    fn cpu_levels_require_arch_features_but_ignore_crt_linkage() -> Result<(), Refusal<'static>> {
         let musl = "x86_64-unknown-linux-musl";
-        let defaults = Plan::new(musl, TargetArch::X86, &baseline(), &[]).unwrap();
-        assert_eq!(defaults, plan_of(&baseline(), &[]));
+        let defaults = Plan::new(musl, TargetArch::X86, &baseline(), &[])?;
+        assert_eq!(defaults, plan(&baseline(), &[])?);
         for name in ["crt-static", "avx2,crt-static"] {
             let result = Plan::new(musl, TargetArch::X86, &baseline(), &[name]);
             assert!(matches!(result, Err(Refusal::Unknown { name: "crt-static", .. })));
@@ -616,6 +642,7 @@ mod tests {
         let wrong_arch =
             Plan::new(LINUX, TargetArch::AArch64, &TargetFeatureSet::EMPTY, &["x86-64-v3"]);
         assert!(matches!(wrong_arch, Err(Refusal::ArchMismatch { .. })));
+        Ok(())
     }
 
     #[test]
@@ -638,7 +665,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_checks_the_baseline_and_requires_all_added_features() {
+    fn dispatch_checks_the_baseline_and_requires_all_added_features(
+    ) -> Result<(), Refusal<'static>> {
         for (triple, arch, foreign) in [
             (LINUX, TargetArch::X86, "neon"),
             ("aarch64-apple-darwin", TargetArch::AArch64, "avx2"),
@@ -647,21 +675,25 @@ mod tests {
         ] {
             let unit = TargetFeatureSet::of(&[feature(foreign)]);
             let result = Plan::new(triple, arch, &unit, &[]);
-            assert_eq!(result.unwrap_err(), Refusal::UnitFeature { triple, name: foreign });
+            assert_eq!(result, Err(Refusal::UnitFeature { triple, name: foreign }));
         }
         for switches in ["+avx,-avx", "-avx,+avx", "avx,-avx"] {
             assert!(matches!(plan(&baseline(), &[switches]), Err(Refusal::Unknown { .. })));
         }
-        let reversed = plan_of(&baseline(), &["avx2", "avx,avx"]);
+        let reversed = plan(&baseline(), &["avx2", "avx,avx"])?;
         let [first, _] = reversed.clones() else { panic!("{reversed:?}") };
         assert_eq!(reversed.select(&first.features), Selected::Clone(1));
         assert_eq!(reversed.select(&subset(2)), Selected::Baseline);
+        Ok(())
     }
 
     #[test]
     fn levels_that_are_no_plan_are_refused_by_name() {
         fn refused<'a>(levels: &[&'a str]) -> Refusal<'a> {
-            plan(&baseline(), levels).expect_err("refused")
+            match plan(&baseline(), levels) {
+                Err(why) => why,
+                Ok(plan) => panic!("expected refusal for {levels:?}, got {plan:?}"),
+            }
         }
         assert_eq!(refused(&[""]), Refusal::Empty { at: 0 });
         assert_eq!(refused(&["avx2", "avx2,,fma"]), Refusal::Empty { at: 1 });
@@ -683,20 +715,21 @@ mod tests {
     /// The dispatch table's key covers what selection reads: the levels, their order, their
     /// sets and the unit's; and is the same for the same plan (deterministic-output).
     #[test]
-    fn the_key_covers_the_levels_their_order_and_the_unit() {
-        let key = |unit: &TargetFeatureSet, levels: &[&str]| plan_of(unit, levels).key();
+    fn the_key_covers_the_levels_their_order_and_the_unit() -> Result<(), Refusal<'static>> {
         let base = baseline();
-        assert_eq!(key(&base, &["avx2", "avx512f"]), key(&base, &["avx2", "avx512f"]));
+        let key = plan(&base, &["avx2", "avx512f"])?.key();
+        assert_eq!(key, plan(&base, &["avx2", "avx512f"])?.key());
         let keys = [
-            key(&base, &["avx2", "avx512f"]),
-            key(&base, &["avx512f", "avx2"]),
-            key(&base, &["avx2"]),
-            key(&base, &["avx2,bmi2", "avx512f"]),
-            key(&base.union(&subset(1)), &["avx2", "avx512f"]),
-            key(&base, &["x86-64-v3"]),
+            key,
+            plan(&base, &["avx512f", "avx2"])?.key(),
+            plan(&base, &["avx2"])?.key(),
+            plan(&base, &["avx2,bmi2", "avx512f"])?.key(),
+            plan(&base.union(&subset(1)), &["avx2", "avx512f"])?.key(),
+            plan(&base, &["x86-64-v3"])?.key(),
         ];
         for (at, one) in keys.iter().enumerate() {
             assert!(keys.iter().take(at).all(|it| it != one), "key {at} is another's");
         }
+        Ok(())
     }
 }

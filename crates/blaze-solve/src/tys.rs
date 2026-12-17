@@ -153,22 +153,23 @@ pub trait Tys {
 
 #[cfg(test)]
 #[test]
-fn shifting_free_regions_preserves_sort_and_checks_depth() {
+fn shifting_free_regions_preserves_sort_and_checks_depth() -> Result<(), SolveError> {
     let mut tys = crate::testing::tys::TestTys::new();
     let mut scratch = crate::fold::Scratch::new_in(blaze_own::testing::heap().alloc());
-    let region = tys.mk(TyKind::ReBound(0, 3)).unwrap();
-    let shifted = tys.shift_in(&mut scratch, region, 2).unwrap();
+    let region = tys.mk(TyKind::ReBound(0, 3))?;
+    let shifted = tys.shift_in(&mut scratch, region, 2)?;
     assert_eq!(tys.kind(shifted), TyKind::ReBound(2, 3));
     assert_eq!(tys.shift_in(&mut scratch, shifted, u32::MAX), Err(SolveError::Limit(crate::error::Limit::Walk)));
 
-    let ty = tys.mk(TyKind::Bool).unwrap();
-    let local = tys.mk(TyKind::Ref(region, ty, crate::term::Mutbl::Not)).unwrap();
-    let outer = tys.mk(TyKind::Ref(shifted, ty, crate::term::Mutbl::Not)).unwrap();
-    let sig = tys.mk_list(&[local, outer]).unwrap();
-    let ptr = tys.mk(TyKind::FnPtr(sig, crate::term::FnPtrHeader::RUST)).unwrap();
-    let moved = tys.shift_in(&mut scratch, ptr, 1).unwrap();
+    let ty = tys.mk(TyKind::Bool)?;
+    let local = tys.mk(TyKind::Ref(region, ty, crate::term::Mutbl::Not))?;
+    let outer = tys.mk(TyKind::Ref(shifted, ty, crate::term::Mutbl::Not))?;
+    let sig = tys.mk_list(&[local, outer])?;
+    let ptr = tys.mk(TyKind::FnPtr(sig, crate::term::FnPtrHeader::RUST))?;
+    let moved = tys.shift_in(&mut scratch, ptr, 1)?;
     let TyKind::FnPtr(list, _) = tys.kind(moved) else { panic!("shift changed the binder") };
     assert_eq!(tys.list_get(list, 0), local);
     let TyKind::Ref(r, _, _) = tys.kind(tys.list_get(list, 1)) else { panic!("shift changed the reference") };
     assert_eq!(tys.kind(r), TyKind::ReBound(3, 3));
+    Ok(())
 }

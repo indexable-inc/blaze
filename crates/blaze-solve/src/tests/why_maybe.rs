@@ -128,13 +128,14 @@ fn two_where_clauses_may_hold() {
 #[test]
 fn the_depth_limit() {
     let (steps, leaf) = chain("case c = why_maybe.rs\ntrait Foo\nimpl<T> Foo for T where Vec<T>: Foo\ngoal u8: Foo => overflow\n");
-    assert!(steps.len() > 2, "the growing chain: {}", steps.len());
+
     // Clause 1: `Vec<T>: Foo`, after the implied `T: Sized`, which holds. At the deepest
     // frame the limit is met by whichever of its goals is entered first there: clause 0,
     // `Vec<..Vec<u8>..>: Sized`, which holds by Rust's rules but cannot be entered at the
     // limit (eval.rs `maybe_cause` follows the first goal still pending, the one that
     // overflowed). So the last step may be clause 0; every step above it is clause 1.
-    let (last, above) = steps[1..].split_last().expect("more than two steps");
+    let [_, above @ .., last] = steps.as_slice() else { panic!("short chain: {steps:?}") };
+    assert!(!above.is_empty(), "the growing chain: {}", steps.len());
     assert!(above.iter().all(|s| matches!(s, Reached::ImplClause { clause: 1, .. })), "each step above the limit the impl's where-clause `Vec<T>: Foo`: {steps:?}");
     assert!(matches!(last, Reached::ImplClause { clause: 0 | 1, .. }), "the step at the limit is one of the impl's two clauses: {steps:?}");
     assert!(matches!(leaf, Leaf::Limit(LimitHit::Depth { .. })), "the recursion limit: {leaf:?}");

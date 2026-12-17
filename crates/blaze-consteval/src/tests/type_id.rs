@@ -21,24 +21,24 @@ use crate::fixture::World;
 
 /// The hash of `u8`, `u32` and `(u8, u32)` from a table of their own: the one function's value,
 /// independent of the table (and so of the world) the type is interned in.
-fn expected() -> [u128; 3] {
+fn expected() -> Result<[u128; 3], alloc::string::String> {
     let heap: Alloc<'static> = blaze_own::testing::heap().alloc();
     let mut t = PortableTys::new_in(heap);
-    let filler = t.intern(PNode::Bool).unwrap();
-    let u32_ = t.intern(PNode::Uint(UintTy::U32)).unwrap();
-    let u8_ = t.intern(PNode::Uint(UintTy::U8)).unwrap();
-    let l = t.intern_list(&[u8_, u32_]).unwrap();
-    let pair = t.intern(PNode::Tuple(l)).unwrap();
+    let filler = t.intern(PNode::Bool).map_err(|e| alloc::format!("{e:?}"))?;
+    let u32_ = t.intern(PNode::Uint(UintTy::U32)).map_err(|e| alloc::format!("{e:?}"))?;
+    let u8_ = t.intern(PNode::Uint(UintTy::U8)).map_err(|e| alloc::format!("{e:?}"))?;
+    let l = t.intern_list(&[u8_, u32_]).map_err(|e| alloc::format!("{e:?}"))?;
+    let pair = t.intern(PNode::Tuple(l)).map_err(|e| alloc::format!("{e:?}"))?;
     assert_ne!(filler, u8_);
-    let h = |x| blaze_build::instance::type_id_hash(x, t.view(), heap).unwrap();
-    [h(u8_), h(u32_), h(pair)]
+    let h = |x| blaze_build::instance::type_id_hash(x, t.view(), heap).map_err(|e| alloc::format!("{e:?}"));
+    Ok([h(u8_)?, h(u32_)?, h(pair)?])
 }
 
 /// Equal for one type asked twice, different for two types, and equal to the builder's value
 /// (the one function, from another table). Prints
 /// `test tests::type_id::type_id_is_the_one_hash_in_a_constant ... ok`.
 #[test]
-fn type_id_is_the_one_hash_in_a_constant() {
+fn type_id_is_the_one_hash_in_a_constant() -> Result<(), alloc::string::String> {
     let mut w = world();
     w.strukt("Tid", &[("lo", "u64"), ("hi", "u64")]);
     let out = w.ty("Tid");
@@ -49,14 +49,15 @@ fn type_id_is_the_one_hash_in_a_constant() {
     w.konst("PAIR", "u128", "transmute::<Tid, u128>(type_id::<(u8, u32)>())");
     w.konst("SWAPPED", "u128", "transmute::<Tid, u128>(type_id::<(u32, u8)>())");
     w.build();
-    let [u8_, u32_, pair] = expected();
+    let [u8_, u32_, pair] = expected()?;
     assert_eq!(eval_int(&mut w, "U8"), Ok(u8_), "the one function's value");
     assert_eq!(eval_int(&mut w, "U8_AGAIN"), Ok(u8_), "one type asked twice");
     assert_eq!(eval_int(&mut w, "U32"), Ok(u32_));
     assert_eq!(eval_int(&mut w, "PAIR"), Ok(pair));
-    let swapped = eval_int(&mut w, "SWAPPED").expect("evaluates");
+    let swapped = eval_int(&mut w, "SWAPPED")?;
     assert_ne!(swapped, pair, "`(u32, u8)` is another type than `(u8, u32)`");
     assert_ne!(u8_, u32_);
+    Ok(())
 }
 
 /// The reflection family's names and shapes (library/core/src/intrinsics/reflection.rs,
@@ -169,7 +170,7 @@ fn a_fn_pointer_type_is_described() {
 /// blaze-std's `bstd::sync::chan::bounded` met (test-17 log, "a `TypeId` whose type was not
 /// produced in this constant evaluation").
 #[test]
-fn a_type_id_made_by_one_evaluation_is_reflected_on_in_another() {
+fn a_type_id_made_by_one_evaluation_is_reflected_on_in_another() -> Result<(), alloc::string::String> {
     let mut w = world();
     w.strukt("Tid", &[("lo", "u64"), ("hi", "u64")]);
     w.strukt("Pair", &[("a", "u64"), ("b", "u32")]);
@@ -190,19 +191,20 @@ fn a_type_id_made_by_one_evaluation_is_reflected_on_in_another() {
     w.konst("F1_OFF", "usize", "field_representing_type_offset(F1)");
     w.konst("FORGED", "usize", "match type_id_size_of(transmute::<u128, Tid>(0x1234)) { OptUsize::Some(n) => n, OptUsize::None => 0 }");
     w.build();
-    let [_, u32_bits, _] = expected();
+    let [_, u32_bits, _] = expected()?;
 
-    let held = w.eval("TID_U32").expect("evaluates");
+    let held = w.eval("TID_U32").map_err(|e| alloc::format!("{e:?}"))?;
     assert_eq!(held.type_ids.len(), 1, "the one id its bytes hold");
     assert_eq!(held.type_ids[0].bits, u32_bits);
     assert!(matches!(held.type_ids[0].target, crate::TypeIdTarget::Ty(_)));
-    let none = w.eval("SIGNED").expect("evaluates");
+    let none = w.eval("SIGNED").map_err(|e| alloc::format!("{e:?}"))?;
     assert!(none.type_ids.is_empty(), "an id made but not held is not named");
 
     assert_eq!(eval_int(&mut w, "U32_SIZE"), Ok(4), "the id read from `TID_U32`'s record");
     assert_eq!(eval_int(&mut w, "F1_OFF"), Ok(8), "a field's id read from `F1`'s record");
     let forged = super::refusal(&mut w, "FORGED");
     assert!(forged.contains("neither made in this constant evaluation nor named by a record it read"), "{forged}");
+    Ok(())
 }
 
 /// Compile-time reflection intrinsics (`core::mem::type_info` + `field_representing_type_*`) and
