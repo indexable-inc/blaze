@@ -47,7 +47,7 @@ impl<'a> Outline<'a> {
 
     pub fn source(self) -> &'a str {
         core::str::from_utf8(self.view.strings.get(..wide(self.view.source_len)).unwrap_or_default())
-            .unwrap_or_default()
+            .unwrap_or("")
     }
 
     pub fn topology(self) -> BpTreeView<'a> { self.topology }
