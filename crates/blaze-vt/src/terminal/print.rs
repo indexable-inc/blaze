@@ -49,9 +49,13 @@ fn continues(cps: &[u32], c: u32) -> bool {
     }
     for &cp in cps.iter().chain(core::iter::once(&c)) {
         let Some(ch) = char::from_u32(cp) else { return false };
-        n += ch.encode_utf8(&mut buf[n..]).len();
+        let Some(out) = buf.get_mut(n..).filter(|out| out.len() >= ch.len_utf8()) else {
+            return false;
+        };
+        n += ch.encode_utf8(out).len();
     }
-    let Ok(s) = core::str::from_utf8(&buf[..n]) else { return false };
+    let Some(bytes) = buf.get(..n) else { return false };
+    let Ok(s) = core::str::from_utf8(bytes) else { return false };
     blaze_unicode::graphemes(s).next().is_some_and(|first| first.len() == s.len())
 }
 
@@ -181,13 +185,15 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         if g.len() >= 32 {
             return false;
         }
-        cps[0] = prev.codepoint();
-        cps[1..=g.len()].copy_from_slice(g);
-        let n = g.len() + 1;
-        if !continues(&cps[..n], c) {
+        let Some(cluster) = cps.get_mut(..g.len() + 1) else { return false };
+        let Some((base, tail)) = cluster.split_first_mut() else { return false };
+        *base = prev.codepoint();
+        tail.copy_from_slice(g);
+        if !continues(cluster, c) {
             return false;
         }
-        match width_effect(cps[n - 1], c) {
+        let Some(&last) = cluster.last() else { return false };
+        match width_effect(last, c) {
             WidthEffect::Ignore => return true,
             WidthEffect::Wide if prev.wide() != Wide::Wide => {
                 if cols == 1 || (px == right_limit - 1 && !wrap) {
@@ -218,10 +224,10 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                     s.print_cell(0, if row_wrap { Wide::SpacerHead } else { Wide::Narrow });
                     self.print_wrap();
                     let s = self.scr();
-                    s.print_cell(cps[0], Wide::Wide);
+                    s.print_cell(prev.codepoint(), Wide::Wide);
                     pr = s.cursor_r();
                     px = s.cursor.x;
-                    for &cp in &cps[1..n] {
+                    for &cp in cluster.iter().skip(1) {
                         s.append_grapheme(pr, px, cp);
                     }
                 } else {

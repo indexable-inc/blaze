@@ -33,15 +33,10 @@ const CANNOT_RUN: i32 = 127;
 const STDERR: Fd = Fd::new(2);
 
 #[cfg(target_os = "linux")]
-const PROC_SELF_EXE: &CStr = match CStr::from_bytes_with_nul(b"/proc/self/exe\0") {
-    Ok(path) => path,
-    Err(_) => panic!("invalid procfs executable path"),
-};
-
-const LAUNCH_FD_ENV: &CStr = match CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_FD\0") {
-    Ok(name) => name,
-    Err(_) => panic!("invalid launch fd variable"),
-};
+fn proc_self_exe() -> &'static CStr {
+    CStr::from_bytes_with_nul(b"/proc/self/exe\0")
+        .unwrap_or_else(|_| stop(CANNOT_RUN, "invalid procfs executable path"))
+}
 
 /// The guest policy is already active at startup. Read only the launch protocol directly,
 /// then remove it before user code runs, without granting the guest env or env-write.
@@ -230,7 +225,7 @@ fn launcher_path() -> std::io::Result<PathBuf> {
     {
         let mut buf = [0u8; 4096];
         let len = retry_intr(|| {
-            blaze_sys::posix::io::readlink(blaze_sys::Path::new(PROC_SELF_EXE), &mut buf)
+            blaze_sys::posix::io::readlink(blaze_sys::Path::new(proc_self_exe()), &mut buf)
                 .map(|exe| exe.len())
         })
         .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
@@ -484,7 +479,7 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
     args.push(manifest_c);
     args.push(to_cstr("argument separator", b"--".to_vec()));
     for (idx, arg) in raw_args.enumerate() {
-        args.push(to_cstr(&format!("argument {}", idx + 1), arg.into_vec()));
+        args.push(to_cstr(&format!("argument {}", idx.saturating_add(1)), arg.into_vec()));
     }
     let mut argv: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
     argv.push(core::ptr::null());
@@ -1347,15 +1342,20 @@ fn viewer_config_from_args() -> blaze_launch_rt::viewer::ViewerConfig {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let mut cfg = blaze_launch_rt::viewer::ViewerConfig::for_home(&home);
-    let mut args = std::env::args().skip(2);
+    let mut args = std::env::args_os().skip(2);
     while let Some(arg) = args.next() {
         if arg == "--runs-dir" {
             if let Some(dir) = args.next() {
                 cfg.runs_dir = PathBuf::from(dir);
             }
         } else if arg == "--port" {
-            if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
-                cfg.port = p;
+            if let Some(port) = args.next() {
+                let Some(text) = port.to_str() else {
+                    stop(CANNOT_RUN, "viewer port is not UTF-8");
+                };
+                if let Ok(p) = text.parse::<u16>() {
+                    cfg.port = p;
+                }
             }
         }
     }
@@ -1586,7 +1586,7 @@ fn read_bundle(
     // A package upgrade may already have replaced or unlinked the pathname.
     // Linux keeps the running executable available through procfs.
     #[cfg(target_os = "linux")]
-    let path = blaze_sys::Path::new(PROC_SELF_EXE);
+    let path = blaze_sys::Path::new(proc_self_exe());
     #[cfg(target_os = "macos")]
     let mut path = [0u8; 4096];
     #[cfg(target_os = "macos")]
@@ -1621,7 +1621,11 @@ fn read_bundle(
         .map_err(BundleReadError::Map)?;
     let stamp = blaze_core::boot::system().ok().map(|boot| BundleStamp {
         boot_id: boot.0,
-        dev: status.st_dev as u64,
+        #[cfg(target_os = "linux")]
+        dev: status.st_dev,
+        // Match the runtime's sign-extended Darwin dev_t bit pattern in the cache key.
+        #[cfg(target_os = "macos")]
+        dev: u64::from_ne_bytes(i64::from(status.st_dev).to_ne_bytes()),
         ino: status.st_ino,
         size: file_len,
         mtime_sec: status.st_mtime,
@@ -1739,11 +1743,13 @@ pub(crate) fn main() {
             }
         }
     }
+    let launch_fd_env = CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_FD\0")
+        .unwrap_or_else(|_| stop(CANNOT_RUN, "invalid launch fd variable"));
     // SAFETY: no threads have started and the guest has not been entered. Even a
     // sidecar-launched helper must discard ambient image coordinates.
     let (fd, image, digest) = unsafe {
         (
-            take_launch_var(LAUNCH_FD_ENV),
+            take_launch_var(launch_fd_env),
             take_launch_var(blaze_launch::WARM_BOOT_IMAGE_ENV_C),
             take_launch_var(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV_C),
         )

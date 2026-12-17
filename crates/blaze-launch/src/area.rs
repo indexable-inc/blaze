@@ -46,7 +46,7 @@ impl<A: Allocator> Area<A> {
             return Err(Error::Config { what: "the page's live count can exceed 32 bits", value: page });
         }
         let pages = limit / page;
-        if pages > (isize::MAX as usize / core::mem::size_of::<u32>()) as u64 {
+        if !usize::try_from(pages).is_ok_and(|n| core::alloc::Layout::array::<u32>(n).is_ok()) {
             return Err(Error::Config { what: "the page counts exceed address space", value: pages });
         }
         Ok(Area { limit, page, end: 0, live: Vec::new_in(alloc) })
@@ -80,7 +80,12 @@ impl<A: Allocator> Area<A> {
             return Err(Error::Config { what: "page counts requested outside the remaining area", value: end });
         }
         let pages = end / self.page + u64::from(end % self.page != 0);
-        let additional = pages as usize - self.live.len();
+        let count = usize::try_from(pages).map_err(|_| Error::Config {
+            what: "page count exceeds address space", value: pages,
+        })?;
+        let additional = count.checked_sub(self.live.len()).ok_or(Error::Config {
+            what: "page count would shrink", value: pages,
+        })?;
         self.live.try_reserve(additional).map_err(|cause| Error::Config {
             what: match cause {
                 blaze_own::AllocFailure::CapacityOverflow { .. } => "page count capacity overflow",
@@ -88,7 +93,7 @@ impl<A: Allocator> Area<A> {
             },
             value: pages,
         })?;
-        Ok(pages as usize)
+        Ok(count)
     }
 
     /// Hands out the next `len` bytes aligned to `align` (a power of two; `len` is not zero:
@@ -101,7 +106,12 @@ impl<A: Allocator> Area<A> {
         while self.live.len() < pages {
             self.live.push(0);
         }
-        for count in &mut self.live[(at / self.page) as usize..pages] {
+        let first = usize::try_from(at / self.page).map_err(|_| Error::Config {
+            what: "page index exceeds address space", value: at,
+        })?;
+        let counts = self.live.get_mut(first..pages)
+            .ok_or(Error::Config { what: "missing page counts for range", value: at })?;
+        for count in counts {
             *count += 1;
         }
         self.end = after;
@@ -123,7 +133,8 @@ impl<A: Allocator> Area<A> {
         let first = range.at / self.page;
         let last = (end - 1) / self.page;
         // The reservation fits usize by construction. Check every page before freeing any.
-        let Some(counts) = self.live.get_mut(first as usize..=last as usize) else { return };
+        let (Ok(lo), Ok(hi)) = (usize::try_from(first), usize::try_from(last)) else { return };
+        let Some(counts) = self.live.get_mut(lo..=hi) else { return };
         if counts.contains(&0) {
             return;
         }

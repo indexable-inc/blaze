@@ -9,7 +9,7 @@
 use crate::style::Color;
 
 use super::image::Image;
-use super::num::round_u32;
+use super::num::{round_u32, trunc_u32};
 use super::storage::{ImageStorage, Location, PlacementKey, ScreenPoint, cells_for_pixels};
 
 /// The placeholder code point.
@@ -195,7 +195,7 @@ impl Incomplete {
             width: 1,
         };
         // An unknown mark is read as absent (ghostty logs it).
-        let index = |m: u32| DIACRITICS.binary_search(&m).ok().map(|i| i as u32);
+        let index = |m: u32| char::from_u32(m).and_then(diacritic_index);
         if let Some(&m) = cell.marks.first() {
             r.row = index(m);
         }
@@ -245,7 +245,7 @@ fn color_to_id(c: Color) -> u32 {
 
 /// The row or column a mark stands for (`getIndex`), 0-based.
 pub fn diacritic_index(cp: char) -> Option<u32> {
-    DIACRITICS.binary_search(&(cp as u32)).ok().map(|i| i as u32)
+    u32::try_from(DIACRITICS.binary_search(&u32::from(cp)).ok()?).ok()
 }
 
 impl VirtualPlacement {
@@ -381,7 +381,7 @@ impl VirtualPlacement {
             if first < end {
                 (first, end - first)
             } else {
-                (((start + extent / 2.0) as u32).min(limit - 1), 1)
+                (trunc_u32(start + extent / 2.0).min(limit.saturating_sub(1)), 1)
             }
         };
         let (source_x, source_width) = span(src_x, src_w, img.width);

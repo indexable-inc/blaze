@@ -50,7 +50,7 @@ impl<const N: usize> TabBuf<N> {
     #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(&self.bytes[..self.len]) {
+        match core::str::from_utf8(self.bytes.get(..self.len).unwrap_or_default()) {
             Ok(s) => s,
             Err(_) => "",
         }
@@ -58,33 +58,32 @@ impl<const N: usize> TabBuf<N> {
 
     #[inline]
     pub(crate) fn push_byte(&mut self, b: u8) {
-        if !self.truncated && self.len < N {
-            self.bytes[self.len] = b;
-            self.len += 1;
-        } else {
-            self.truncated = true;
+        if self.truncated {
+            return;
         }
+        let Some(dst) = self.bytes.get_mut(self.len) else {
+            self.truncated = true;
+            return;
+        };
+        *dst = b;
+        self.len += 1;
     }
 
     pub(crate) fn push_str(&mut self, s: &str) {
         if self.truncated {
             return;
         }
-        let raw = s.as_bytes();
-        if raw.len() <= N - self.len {
-            self.bytes[self.len..self.len + raw.len()].copy_from_slice(raw);
-            self.len += raw.len();
-            return;
+        let mut len = s.len().min(N.saturating_sub(self.len));
+        self.truncated = len < s.len();
+        while !s.is_char_boundary(len) {
+            len -= 1;
         }
-        self.truncated = true;
-        let mut char_buf = [0u8; 4];
-        for ch in s.chars() {
-            let encoded = ch.encode_utf8(&mut char_buf).as_bytes();
-            if encoded.len() > N - self.len {
-                break;
-            }
-            self.bytes[self.len..self.len + encoded.len()].copy_from_slice(encoded);
-            self.len += encoded.len();
+        let end = self.len + len;
+        if let (Some(dst), Some(src)) = (self.bytes.get_mut(self.len..end), s.as_bytes().get(..len)) {
+            dst.copy_from_slice(src);
+            self.len = end;
+        } else {
+            self.truncated = true;
         }
     }
 
@@ -101,10 +100,8 @@ impl<const N: usize> TabBuf<N> {
                 '\r' => self.push_str("\\r"),
                 '\t' => self.push_str("\\t"),
                 c if c.is_control() => {
-                    let code = u32::from(c);
+                    let [_, _, hi, lo] = u32::from(c).to_be_bytes();
                     self.push_str("\\u");
-                    let hi = u8::try_from((code >> 8) & 0xFF).unwrap_or(0);
-                    let lo = u8::try_from(code & 0xFF).unwrap_or(0);
                     self.push_hex_bytes(&[hi, lo]);
                 }
                 c => {
@@ -122,16 +119,18 @@ impl<const N: usize> TabBuf<N> {
             return;
         }
         let mut tmp = [0u8; 20];
-        let mut idx = 0usize;
-        while n > 0 && idx < tmp.len() {
-            let digit = u8::try_from(n % 10).unwrap_or(0);
-            tmp[idx] = b'0' + digit;
+        let mut digits = 0usize;
+        for slot in &mut tmp {
+            let [digit, ..] = (n % 10).to_le_bytes();
+            *slot = b'0' + digit;
+            digits += 1;
             n /= 10;
-            idx += 1;
+            if n == 0 {
+                break;
+            }
         }
-        while idx > 0 {
-            idx -= 1;
-            self.push_byte(tmp[idx]);
+        for digit in tmp.iter().take(digits).rev() {
+            self.push_byte(*digit);
         }
     }
 
@@ -398,9 +397,8 @@ fn push_event_detail<const N: usize>(out: &mut TabBuf<N>, ev: &BoundaryEvent<'_>
             out.push_byte(b'"');
         }
         BoundaryEvent::RngDraw { bytes } | BoundaryEvent::UserInput { bytes } => {
-            let preview_len = bytes.len().min(8);
             out.push_str("\"head=0x");
-            out.push_hex_bytes(&bytes[..preview_len]);
+            out.push_hex_bytes(bytes.get(..8).unwrap_or(bytes));
             out.push_byte(b'"');
         }
         BoundaryEvent::NetRecv { conn_id, .. } => {

@@ -4,6 +4,7 @@
 
 use blaze_own::planted::Planted;
 
+use super::clamp_u16;
 use crate::input::mouse::Pixels;
 use crate::kitty::storage::{ActivePoint, GraphicsScreen, Grid, PinId, ScreenPoint, TrackFailed};
 use crate::kitty::unicode::{PlaceholderCell, PlaceholderCells};
@@ -19,10 +20,6 @@ pub struct KittyScreen<'s, 'a, P> {
 /// The read-only half, for the placeholder scan (the renderer's).
 pub struct KittyCells<'s, 'a, P> {
     pub screen: &'s Screen<'a, P>,
-}
-
-fn clamp_u16(n: usize) -> u16 {
-    u16::try_from(n).unwrap_or(u16::MAX)
 }
 
 fn grid<P: Planted<VtPlant>>(s: &Screen<'_, P>, cell_px: Option<Pixels>) -> Grid {

@@ -14,10 +14,10 @@ pub enum IntError {
 
 /// The value of `text` in `radix` (2..=36), within `min..=max`.
 pub(crate) fn parse_int(text: &[u8], radix: u32, min: i64, max: i64) -> Result<i64, IntError> {
-    let (negative, body) = match text.first() {
+    let (negative, body) = match text.split_first() {
         None => return Err(IntError::InvalidCharacter),
-        Some(b'+') => (false, &text[1..]),
-        Some(b'-') => (true, &text[1..]),
+        Some((&b'+', rest)) => (false, rest),
+        Some((&b'-', rest)) => (true, rest),
         Some(_) => (false, text),
     };
     let (Some(&first), Some(&last)) = (body.first(), body.last()) else {
@@ -57,17 +57,18 @@ fn digit_of(c: u8, radix: u32) -> Option<i64> {
 
 /// `u32` in decimal.
 pub(crate) fn parse_u32(text: &[u8]) -> Result<u32, IntError> {
-    parse_int(text, 10, 0, i64::from(u32::MAX)).map(|v| v as u32)
+    u32::try_from(parse_int(text, 10, 0, i64::from(u32::MAX))?).map_err(|_| IntError::Overflow)
 }
 
 /// `i32` in decimal.
 pub(crate) fn parse_i32(text: &[u8]) -> Result<i32, IntError> {
-    parse_int(text, 10, i64::from(i32::MIN), i64::from(i32::MAX)).map(|v| v as i32)
+    let value = parse_int(text, 10, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    i32::try_from(value).map_err(|_| IntError::Overflow)
 }
 
 /// Zig's `u21` in hexadecimal: a code point as the glyph protocol writes it (`cp=e0a0`).
 pub(crate) fn parse_u21_hex(text: &[u8]) -> Result<u32, IntError> {
-    parse_int(text, 16, 0, 0x1F_FFFF).map(|v| v as u32)
+    u32::try_from(parse_int(text, 16, 0, 0x1F_FFFF)?).map_err(|_| IntError::Overflow)
 }
 
 /// `@round` for the non-negative and negative values a placement computes: half away from zero.
@@ -93,7 +94,12 @@ fn trunc(x: f64) -> f64 {
 
 /// `@intFromFloat(@round(x))` into `u32`, saturating where Zig's would be undefined.
 pub(crate) fn round_u32(x: f64) -> u32 {
-    round(x) as u32
+    trunc_u32(round(x))
+}
+
+/// Clamp before truncating toward zero. NaN denotes no pixels.
+pub(super) fn trunc_u32(x: f64) -> u32 {
+    x.max(0.0).min(f64::from(u32::MAX)) as u32
 }
 
 #[cfg(test)]

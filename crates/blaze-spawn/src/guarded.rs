@@ -28,8 +28,10 @@ impl<'a, T> GuardedVec<'a, T> {
         with alloc = alloc { Self::new() }
     }
 
+    /// Reserve at most 1 MiB up front. Grow beyond that only as elements arrive.
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        let limit = (1usize << 20) / core::mem::size_of::<T>().max(1);
+        Self(guard(Vec::with_capacity(capacity.min(limit)), alloc))
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
@@ -139,17 +141,18 @@ impl<'a, T: Clone> GuardedVec<'a, T> {
     }
 }
 
+/// As with slices, callers must supply an in-bounds index. Use `get` for guest offsets.
 impl<T, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for GuardedVec<'_, T> {
     type Output = I::Output;
 
     fn index(&self, index: I) -> &Self::Output {
-        &self.as_slice()[index]
+        core::ops::Index::index(self.as_slice(), index)
     }
 }
 
 impl<T, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for GuardedVec<'_, T> {
     fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        &mut self.as_mut_slice()[index]
+        core::ops::IndexMut::index_mut(self.as_mut_slice(), index)
     }
 }
 

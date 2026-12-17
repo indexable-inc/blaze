@@ -72,7 +72,7 @@ impl Sequence {
             return w.bytes(self.bytes);
         };
         let hole = self.bytes.windows(2).position(|p| p == b"{}").unwrap_or(self.bytes.len());
-        w.bytes(&self.bytes[..hole])?;
+        w.bytes(self.bytes.get(..hole).ok_or_else(|| w.full())?)?;
         w.dec(u32::from(param))?;
         w.bytes(self.bytes.get(hole + 2..).unwrap_or(&[]))
     }

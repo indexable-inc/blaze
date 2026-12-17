@@ -59,14 +59,16 @@ pub struct Entry {
     pub lsda: Option<usize>,
 }
 
-fn uleb<O: Bytes>(out: &mut O, value: u64) {
+fn uleb<O: Bytes>(out: &mut O, value: u64) -> Result<(), FrameError> {
     let (bytes, len) = blaze_leb128::encode_u64(value);
-    out.extend_from_slice(&bytes[..len]);
+    out.extend_from_slice(bytes.get(..len).ok_or(FrameError::EntryTooLong)?);
+    Ok(())
 }
 
-fn sleb<O: Bytes>(out: &mut O, value: i64) {
+fn sleb<O: Bytes>(out: &mut O, value: i64) -> Result<(), FrameError> {
     let (bytes, len) = blaze_leb128::encode_i64(value);
-    out.extend_from_slice(&bytes[..len]);
+    out.extend_from_slice(bytes.get(..len).ok_or(FrameError::EntryTooLong)?);
+    Ok(())
 }
 
 /// The encoded length excludes its own four bytes, but includes the DW_CFA_nop padding.
@@ -122,21 +124,21 @@ pub fn write_entry<O: Bytes>(
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
-    uleb(out, u64::from(unwind.code_align));
-    sleb(out, i64::from(unwind.data_align));
+    uleb(out, u64::from(unwind.code_align))?;
+    sleb(out, i64::from(unwind.data_align))?;
     out.push(return_address);
     let mut personality_at = None;
     match personality {
         Some(routine) => {
             // `P` (its encoding, the address), `L`, `R`.
-            uleb(out, 11);
+            uleb(out, 11)?;
             out.push(ABSPTR);
             personality_at = Some(out.as_mut_slice().len());
             out.extend_from_slice(&routine.to_le_bytes());
             out.extend_from_slice(&[ABSPTR, ABSPTR]);
         }
         None => {
-            uleb(out, 1);
+            uleb(out, 1)?;
             out.push(ABSPTR);
         }
     }
@@ -163,14 +165,14 @@ pub fn write_entry<O: Bytes>(
     let mut lsda_at = None;
     match personality {
         Some(_) => {
-            uleb(out, 8);
+            uleb(out, 8)?;
             // A routine with no data area has a zero there, which is no address.
             if lsda.is_some() {
                 lsda_at = Some(out.as_mut_slice().len());
             }
             out.extend_from_slice(&lsda.unwrap_or(0).to_le_bytes());
         }
-        None => uleb(out, 0),
+        None => uleb(out, 0)?,
     }
     out.extend_from_slice(unwind.fde);
     // Pad the FDE and append the four-byte terminator.

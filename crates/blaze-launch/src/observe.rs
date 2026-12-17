@@ -199,7 +199,8 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
 
     /// Number of slots currently tracked.
     pub fn len(&self) -> u32 {
-        self.funcs.len() as u32
+        // Both growth paths take a u32 slot count.
+        u32::try_from(self.funcs.len()).unwrap_or(u32::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -248,7 +249,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// Emits the body-word and (if plain/lazy) slot-word stores to make `slot` execute `body`.
     fn switch_active<O: Items<ObserveWrite>>(&mut self, slot: Slot, body: Addr, out: &mut O) {
         let plant = self.plant;
-        let func = &mut self.funcs[slot.0 as usize];
+        let Some(func) = self.funcs.get_mut(slot.0 as usize) else { return };
         func.active = Some(body);
         if !plant.has(ObservePlant::PublishSkipsBody) {
             out.push(ObserveWrite::Body { slot, body });
@@ -273,7 +274,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         let Some(count) = slot.0.checked_add(1) else { return };
         self.ensure_slots(count);
         {
-            let func = &mut self.funcs[slot.0 as usize];
+            let Some(func) = self.funcs.get_mut(slot.0 as usize) else { return };
             func.fast = Some(body);
             func.optimized = None;
             func.inlined_start = 0;
@@ -314,17 +315,18 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             if callee == slot {
                 continue;
             }
-            if self.inlined[start..].contains(&callee) {
+            let Some(added) = self.inlined.get(start..) else { return };
+            if added.contains(&callee) {
                 continue;
             }
             self.inlined.push(callee);
             count += 1;
-            if self.funcs[callee.0 as usize].is_observed() {
+            if self.func(callee).is_observed() {
                 deopt_refs += 1;
             }
         }
         let activate = {
-            let func = &mut self.funcs[slot.0 as usize];
+            let Some(func) = self.funcs.get_mut(slot.0 as usize) else { return };
             func.optimized = Some(body);
             func.inlined_start = start;
             func.inlined_len = count;
@@ -336,21 +338,22 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             }
         };
         if let Some(target) = activate {
-            if self.funcs[slot.0 as usize].active != Some(target) {
+            if self.body(slot) != Some(target) {
                 self.switch_active(slot, target, out);
             }
         }
     }
 
-    /// Checks whether `caller`'s optimized body inlined `callee`.
-    fn caller_inlined(&self, caller_index: usize, callee: Slot) -> bool {
-        let func = &self.funcs[caller_index];
-        if func.optimized.is_none() || func.inlined_len == 0 {
-            return false;
+    /// The optimized caller if it inlined this callee.
+    fn inliner(&mut self, caller: Slot, callee: Slot) -> Option<&mut Func> {
+        if caller == callee {
+            return None;
         }
+        let func = self.funcs.get_mut(caller.0 as usize)?;
+        func.optimized?;
         let start = func.inlined_start;
-        let end = start + func.inlined_len as usize;
-        self.inlined[start..end].contains(&callee)
+        let end = start.checked_add(func.inlined_len as usize)?;
+        self.inlined.get(start..end)?.contains(&callee).then_some(func)
     }
 
     /// Puts a stub of `kind` in each of `slots`, at the address `at(slot)` the driver placed
@@ -367,12 +370,8 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     ) {
         let skip_deopt = self.plant.has(ObservePlant::SkipDeoptOnObserve);
         for &slot in slots {
-            let idx = slot.0 as usize;
-            if idx >= self.funcs.len() {
-                continue;
-            }
             let (was_observed, body) = {
-                let func = &self.funcs[idx];
+                let func = self.func(slot);
                 (func.is_observed(), func.active)
             };
             let Some(body) = body else {
@@ -386,19 +385,15 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             // Fast path: when no caller has any inlined callees (`self.inlined.is_empty()`),
             // scanning `0..self.funcs.len()` is guaranteed a no-op (prevents O(N^2) pre-arm!).
             if !was_observed && !skip_deopt && !self.inlined.is_empty() {
-                for caller_idx in 0..self.funcs.len() {
-                    if caller_idx == idx || !self.caller_inlined(caller_idx, slot) {
-                        continue;
-                    }
-                    let caller = Slot(caller_idx as u32);
+                for caller in (0..self.len()).map(Slot) {
+                    let Some(func) = self.inliner(caller, slot) else { continue };
                     let retreat = {
-                        let func = &mut self.funcs[caller_idx];
                         let prev = func.deopt_refs;
                         func.deopt_refs = prev.saturating_add(1);
                         if prev == 0 { func.fast } else { None }
                     };
                     if let Some(fast) = retreat {
-                        if self.funcs[caller_idx].active != Some(fast) {
+                        if func.active != Some(fast) {
                             self.switch_active(caller, fast, out);
                         }
                     }
@@ -406,7 +401,8 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             }
             // Publish the stub last so a new caller cannot still load an inlining body
             // after the callee starts being observed.
-            self.funcs[idx].word = stub;
+            let Some(func) = self.funcs.get_mut(slot.0 as usize) else { continue };
+            func.word = stub;
             out.push(ObserveWrite::Slot { slot, to: stub });
         }
     }
@@ -424,14 +420,9 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             return 0;
         }
         let mut retreated = 0u32;
-        let edited_idx = edited.0 as usize;
-        for caller_idx in 0..self.funcs.len() {
-            if caller_idx == edited_idx || !self.caller_inlined(caller_idx, edited) {
-                continue;
-            }
-            let caller = Slot(caller_idx as u32);
+        for caller in (0..self.len()).map(Slot) {
+            let Some(func) = self.inliner(caller, edited) else { continue };
             let fast = {
-                let func = &mut self.funcs[caller_idx];
                 func.optimized = None;
                 func.inlined_start = 0;
                 func.inlined_len = 0;
@@ -439,7 +430,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
                 func.fast
             };
             if let Some(fast_addr) = fast {
-                if self.funcs[caller_idx].active != Some(fast_addr) {
+                if func.active != Some(fast_addr) {
                     self.switch_active(caller, fast_addr, out);
                     retreated = retreated.saturating_add(1);
                 }
@@ -466,12 +457,8 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// A slot with no body, or already plain, is left alone.
     pub fn plain<O: Items<ObserveWrite>>(&mut self, slots: &[Slot], out: &mut O) {
         for &slot in slots {
-            let idx = slot.0 as usize;
-            if idx >= self.funcs.len() {
-                continue;
-            }
             let removed = {
-                let func = &mut self.funcs[idx];
+                let Some(func) = self.funcs.get_mut(slot.0 as usize) else { continue };
                 if let (Slotword::Stub { .. }, Some(body)) = (func.word, func.active) {
                     func.word = Slotword::Body(body);
                     out.push(ObserveWrite::Slot { slot, to: Slotword::Body(body) });
@@ -481,18 +468,14 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
                 }
             };
             if removed && !self.inlined.is_empty() {
-                for caller_idx in 0..self.funcs.len() {
-                    if caller_idx == idx || !self.caller_inlined(caller_idx, slot) {
-                        continue;
-                    }
-                    let caller = Slot(caller_idx as u32);
+                for caller in (0..self.len()).map(Slot) {
+                    let Some(func) = self.inliner(caller, slot) else { continue };
                     let repromote = {
-                        let func = &mut self.funcs[caller_idx];
                         func.deopt_refs = func.deopt_refs.saturating_sub(1);
                         if func.deopt_refs == 0 { func.optimized } else { None }
                     };
                     if let Some(opt) = repromote {
-                        if self.funcs[caller_idx].active != Some(opt) {
+                        if func.active != Some(opt) {
                             self.switch_active(caller, opt, out);
                         }
                     }

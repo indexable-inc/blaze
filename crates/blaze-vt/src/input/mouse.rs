@@ -135,12 +135,16 @@ impl Size {
         }
     }
 
-    /// Columns and rows, at least one each (ghostty `GridSize.update`, in f32).
+    /// Columns and rows, at least one each. Divide before narrowing so large
+    /// pixel sizes cannot round up to an extra cell.
     fn grid(self) -> Cell {
         let t = self.terminal();
-        let cols = (t.width as f32 / self.cell.width as f32) as u16;
-        let rows = (t.height as f32 / self.cell.height as f32) as u16;
-        Cell { x: cols.max(1), y: rows.max(1) }
+        let cols = t.width / self.cell.width.max(1);
+        let rows = t.height / self.cell.height.max(1);
+        Cell {
+            x: u16::try_from(cols.max(1)).unwrap_or(u16::MAX),
+            y: u16::try_from(rows.max(1)).unwrap_or(u16::MAX),
+        }
     }
 }
 
@@ -225,13 +229,16 @@ fn write(
     match opts.format {
         MouseFormat::X10 => {
             // One byte per coordinate, 1-based, offset by 32.
-            if cell.x > 222 || cell.y > 222 {
+            let (Ok(x), Ok(y)) = (
+                u8::try_from(u32::from(cell.x) + 33),
+                u8::try_from(u32::from(cell.y) + 33),
+            ) else {
                 return Ok(());
-            }
+            };
             w.bytes(b"\x1B[M")?;
             w.byte(32 + code)?;
-            w.byte(33 + cell.x as u8)?;
-            w.byte(33 + cell.y as u8)
+            w.byte(x)?;
+            w.byte(y)
         }
         MouseFormat::Utf8 => {
             // A surrogate cannot encode a coordinate. Drop the whole report before
@@ -345,9 +352,10 @@ fn button_code(event: &MouseEvent, opts: &MouseOpts) -> Option<u8> {
 
 /// Outside the surface (negative or past its size; exactly at the edge is inside).
 fn pos_out_of_viewport(pos: SurfacePos, size: Size) -> bool {
-    let max_x = size.screen.width as f32;
-    let max_y = size.screen.height as f32;
-    pos.x < 0.0 || pos.y < 0.0 || pos.x > max_x || pos.y > max_y
+    pos.x < 0.0
+        || pos.y < 0.0
+        || f64::from(pos.x) > f64::from(size.screen.width)
+        || f64::from(pos.y) > f64::from(size.screen.height)
 }
 
 /// The cell under a surface position, clamped to the grid (ghostty `Coordinate.convert(.grid)`).
@@ -355,9 +363,10 @@ fn pos_to_cell(pos: SurfacePos, size: Size) -> Cell {
     let term_x = f64::from(pos.x) - f64::from(size.padding.left);
     let term_y = f64::from(pos.y) - f64::from(size.padding.top);
     let grid = size.grid();
-    let col = (term_x.max(0.0) / f64::from(size.cell.width)) as u16;
-    let row = (term_y.max(0.0) / f64::from(size.cell.height)) as u16;
-    Cell { x: col.min(grid.x - 1), y: row.min(grid.y - 1) }
+    // Clamp finite coordinates to the last cell before discarding subpixel offsets.
+    let col = (term_x / f64::from(size.cell.width)).clamp(0.0, f64::from(grid.x - 1));
+    let row = (term_y / f64::from(size.cell.height)).clamp(0.0, f64::from(grid.y - 1));
+    Cell { x: col as u16, y: row as u16 }
 }
 
 /// Terminal-space pixels, rounded half away from zero, not clamped (ghostty
@@ -372,16 +381,15 @@ fn pos_to_pixels(pos: SurfacePos, size: Size) -> (i32, i32) {
 fn round(v: f64) -> i32 {
     // ghostty traps past i32; this saturates (NaN is 0).
     let v = v.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-    let t = v as i64;
-    let frac = v - t as f64;
-    let r = if frac >= 0.5 {
-        t + 1
+    let t = v as i32;
+    let frac = v - f64::from(t);
+    if frac >= 0.5 {
+        t.saturating_add(1)
     } else if frac <= -0.5 {
-        t - 1
+        t.saturating_sub(1)
     } else {
         t
-    };
-    r.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
 }
 
 #[cfg(test)]

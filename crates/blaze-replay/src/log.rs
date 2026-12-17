@@ -323,11 +323,9 @@ impl LogHeader {
 
     /// Parses and validates a 56-byte `BZRL01` header prefix from `bytes`.
     pub fn decode(bytes: &[u8]) -> Result<Self, ReplayError> {
-        if bytes.len() < HEADER_LEN {
-            return Err(ReplayError::TruncatedHeader { available: bytes.len() });
-        }
-        let header_slice = &bytes[..HEADER_LEN];
-        if header_slice[0..8] != LOG_MAGIC {
+        let header_slice = bytes.get(..HEADER_LEN)
+            .ok_or(ReplayError::TruncatedHeader { available: bytes.len() })?;
+        if !header_slice.starts_with(&LOG_MAGIC) {
             return Err(ReplayError::InvalidMagic);
         }
         let version = read_u16_le(header_slice, 8)?;
@@ -613,18 +611,15 @@ impl<'a> SliceSink<'a> {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.pos]
+        self.buf.get(..self.pos).unwrap_or_default()
     }
 }
 
 impl LogSink for SliceSink<'_> {
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
-        let remaining = self.remaining();
-        if bytes.len() > remaining {
-            return Err(ReplayError::SinkFull { needed: bytes.len(), remaining });
-        }
-        let end = self.pos + bytes.len();
-        self.buf[self.pos..end].copy_from_slice(bytes);
+        let full = ReplayError::SinkFull { needed: bytes.len(), remaining: self.remaining() };
+        let end = self.pos.checked_add(bytes.len()).ok_or(full)?;
+        self.buf.get_mut(self.pos..end).ok_or(full)?.copy_from_slice(bytes);
         self.pos = end;
         Ok(())
     }
@@ -670,14 +665,14 @@ impl<const N: usize> FixedLogBuf<N> {
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len]
+        self.buf.get(..self.len).unwrap_or_default()
     }
 
     /// Mutably borrows the valid written bytes (useful for corruption testing).
     #[inline]
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.len]
+        self.buf.get_mut(..self.len).unwrap_or_default()
     }
 
     /// Resets the buffer length to `0`.
@@ -695,13 +690,9 @@ impl<const N: usize> Default for FixedLogBuf<N> {
 
 impl<const N: usize> LogSink for FixedLogBuf<N> {
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
-        let remaining = self.remaining();
-        if bytes.len() > remaining {
-            return Err(ReplayError::SinkFull { needed: bytes.len(), remaining });
-        }
-        let end = self.len + bytes.len();
-        self.buf[self.len..end].copy_from_slice(bytes);
-        self.len = end;
+        let mut sink = SliceSink { buf: &mut self.buf, pos: self.len };
+        sink.write_all(bytes)?;
+        self.len = sink.written_len();
         Ok(())
     }
 }
@@ -1228,25 +1219,23 @@ impl<'a> ReplayReader<'a> {
         let record_len = RECORD_OVERHEAD
             .checked_add(body_len)
             .ok_or(ReplayError::InvalidBodyLength { offset: record_offset, body_len: first_u32 })?;
-        if remaining < record_len {
-            return Err(ReplayError::TruncatedRecord {
-                seq: EventSeq(self.expected_seq),
-                needed: record_len,
-                available: remaining,
-            });
-        }
-
-        let seq_raw = read_u64_le(self.bytes, record_offset + 4)?;
+        let truncated = ReplayError::TruncatedRecord {
+            seq: EventSeq(self.expected_seq),
+            needed: record_len,
+            available: remaining,
+        };
+        let next_offset = record_offset.checked_add(record_len).ok_or(truncated)?;
+        let record = self.bytes.get(record_offset..next_offset).ok_or(truncated)?;
+        let seq_raw = read_u64_le(record, 4)?;
         let found_seq = EventSeq(seq_raw);
         let expected_seq = EventSeq(self.expected_seq);
         if found_seq != expected_seq {
             return Err(ReplayError::SequenceMismatch { expected: expected_seq, found: found_seq });
         }
 
-        let body_start = record_offset + 12;
-        let body_end = body_start + body_len;
-        let body = &self.bytes[body_start..body_end];
-        let stored_chain_hash = read_array_32(self.bytes, body_end)?;
+        let body_end = record_len - 32;
+        let body = record.get(12..body_end).ok_or(truncated)?;
+        let stored_chain_hash = read_array_32(record, body_end)?;
 
         let mut hasher = Hasher::new_derive_key(DOMAIN_EVENT_CHAIN);
         hasher.update(&self.chain_hash);
@@ -1260,7 +1249,6 @@ impl<'a> ReplayReader<'a> {
 
         let event = decode_event_body(expected_seq, body)?;
         let next_seq = self.expected_seq.checked_add(1).ok_or(ReplayError::SequenceOverflow)?;
-        let next_offset = body_end + 32;
         self.offset = next_offset;
         self.expected_seq = next_seq;
         self.chain_hash = computed_chain_hash;
@@ -1275,26 +1263,25 @@ impl<'a> ReplayReader<'a> {
     }
 
     fn decode_and_verify_trailer(&mut self, offset: usize) -> Result<BundleTrailer, ReplayError> {
-        let remaining = self.bytes.len().saturating_sub(offset);
-        if remaining < TRAILER_UNSIGNED_LEN {
-            return Err(ReplayError::MalformedTrailer { offset });
+        let malformed = ReplayError::MalformedTrailer { offset };
+        let trailer = self.bytes.get(offset..).ok_or(malformed)?;
+        let remaining = trailer.len();
+        if remaining < TRAILER_UNSIGNED_LEN || trailer.get(4..12) != Some(TRAILER_MAGIC.as_slice()) {
+            return Err(malformed);
         }
-        if self.bytes[offset + 4..offset + 12] != TRAILER_MAGIC {
-            return Err(ReplayError::MalformedTrailer { offset });
-        }
-        let declared_events = read_u64_le(self.bytes, offset + 12)?;
-        let declared_chain_hash = read_array_32(self.bytes, offset + 20)?;
-        let has_sig = self.bytes[offset + 52];
+        let declared_events = read_u64_le(trailer, 12)?;
+        let declared_chain_hash = read_array_32(trailer, 20)?;
+        let has_sig = *trailer.get(52).ok_or(malformed)?;
 
         let (signature, trailer_len, digest_offset) = match has_sig {
-            0 => (None, TRAILER_UNSIGNED_LEN, offset + 53),
+            0 => (None, TRAILER_UNSIGNED_LEN, 53),
             1 => {
                 if remaining < TRAILER_SIGNED_LEN {
                     return Err(ReplayError::MalformedTrailer { offset });
                 }
-                let public_key = read_array_32(self.bytes, offset + 53)?;
-                let signature = read_array_64(self.bytes, offset + 85)?;
-                (Some(BundleSignature { public_key, signature }), TRAILER_SIGNED_LEN, offset + 149)
+                let public_key = read_array_32(trailer, 53)?;
+                let signature = read_array_64(trailer, 85)?;
+                (Some(BundleSignature { public_key, signature }), TRAILER_SIGNED_LEN, 149)
             }
             _ => return Err(ReplayError::MalformedTrailer { offset }),
         };
@@ -1303,7 +1290,7 @@ impl<'a> ReplayReader<'a> {
             return Err(ReplayError::TrailingBytes { extra: remaining - trailer_len });
         }
 
-        let stored_digest = read_array_32(self.bytes, digest_offset)?;
+        let stored_digest = read_array_32(trailer, digest_offset)?;
         let expected_digest = compute_trailer_digest(
             &self.header.header_digest,
             declared_events,
@@ -1331,7 +1318,7 @@ impl<'a> ReplayReader<'a> {
             None => {}
         }
 
-        self.offset = offset + trailer_len;
+        self.offset = self.bytes.len();
         Ok(BundleTrailer {
             event_count: declared_events,
             final_chain_hash: declared_chain_hash,
@@ -1560,7 +1547,7 @@ fn decode_len_prefixed(
     if payload_end != buf.len() {
         return Err(ReplayError::MalformedEventBody { seq, tag });
     }
-    Ok(&buf[len_end..payload_end])
+    buf.get(len_end..payload_end).ok_or(ReplayError::MalformedEventBody { seq, tag })
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, ReplayError> {

@@ -316,14 +316,15 @@ impl ImageLimits {
 
     /// Check both sections before growing either buffer.
     fn end<'r>(self, end: u64, other: usize, of: &'r str) -> Result<usize, ImageError<'r>> {
-        if end > isize::MAX as u64 {
+        let end = usize::try_from(end).map_err(|_| ImageError::EndsPastAddressSpace { of })?;
+        if end > isize::MAX as usize {
             return Err(ImageError::EndsPastAddressSpace { of });
         }
-        let bytes = (end as usize).checked_add(other).ok_or(ImageError::EndsPastAddressSpace { of })?;
+        let bytes = end.checked_add(other).ok_or(ImageError::EndsPastAddressSpace { of })?;
         if bytes > self.longest {
             return Err(ImageError::Long { bytes, most: self.longest });
         }
-        Ok(end as usize)
+        Ok(end)
     }
 }
 
@@ -768,8 +769,10 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             return Err(mismatch);
         }
         let mut numbers = refs.iter();
-        let mut bounds = blaze_own::Vec::with_capacity_in(record.places.len(), self.alloc);
-        let mut classes = blaze_own::Vec::with_capacity_in(record.places.len(), self.alloc);
+        let places = record.places.len();
+        let too_many = ImageError::Count { what: "places", count: places as u64 };
+        let mut bounds = blaze_own::Vec::try_with_capacity_in(places, self.alloc).map_err(|_| too_many)?;
+        let mut classes = blaze_own::Vec::try_with_capacity_in(places, self.alloc).map_err(|_| too_many)?;
         for named in record.places.iter() {
             let (bound, class) = match named {
                 Named::Function => {
@@ -846,7 +849,8 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
         bounds: &[Bound],
         classes: &[Class],
     ) -> Result<blaze_own::Vec<u64, A>, ImageError<'r>> {
-        let mut addresses = blaze_own::Vec::with_capacity_in(record.data.len(), self.alloc);
+        let mut addresses = blaze_own::Vec::try_with_capacity_in(record.data.len(), self.alloc)
+            .map_err(|_| ImageError::Count { what: "data", count: record.data.len() as u64 })?;
         for datum in record.data.iter() {
             if let Some((_, at)) = self.image.datums.iter().find(|it| it.0 == datum.id) {
                 addresses.push(self.bases.data + at);
@@ -865,7 +869,8 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
 
     fn statics<'r>(&mut self, records: &Records<'r>) -> Result<(), ImageError<'r>> {
         let defs = self.input.statics;
-        let mut statics = blaze_own::Vec::with_capacity_in(defs.len(), self.alloc);
+        let mut statics = blaze_own::Vec::try_with_capacity_in(defs.len(), self.alloc)
+            .map_err(|_| ImageError::Count { what: "statics", count: defs.len() as u64 })?;
         // Every static's memory first, so that their values may name one another.
         for def in defs {
             let record = held(records, &def.record, self.input.arch)?;
@@ -1233,14 +1238,17 @@ impl<'a> In<'a> {
         self.take(len, what)
     }
 
-    /// A count of items of at least `least` bytes each: no more than the image has left.
-    fn count(&mut self, least: usize, what: &'static str) -> Result<usize, ImageError<'a>> {
+    /// Bound the rows by remaining wire bytes before reserving their in-memory layout.
+    fn table<T>(&mut self, least: usize, what: &'static str) -> Result<(usize, Vec<T>), ImageError<'a>> {
         let count = self.u64(what)?;
         let left = (self.bytes.len() - self.at) / least.max(1);
-        match usize::try_from(count) {
-            Ok(count) if count <= left => Ok(count),
-            Ok(_) | Err(_) => Err(ImageError::Count { what, count }),
-        }
+        let rows = match usize::try_from(count) {
+            Ok(rows) if rows <= left => rows,
+            Ok(_) | Err(_) => return Err(ImageError::Count { what, count }),
+        };
+        let mut table = Vec::new();
+        table.try_reserve_exact(rows).map_err(|_| ImageError::Count { what, count })?;
+        Ok((rows, table))
     }
 
     /// Text in the image's bytes, borrowed from them.
@@ -1385,8 +1393,7 @@ impl Image {
             return Err(ImageError::Geometry);
         }
         let entry = Slot(from.u32("its entry")?);
-        let count = from.count(4, "initializers")?;
-        let mut inits = Vec::with_capacity(count);
+        let (count, mut inits) = from.table(4, "initializers")?;
         for _ in 0..count {
             inits.push(from.u32("an initializer")?);
         }
@@ -1399,8 +1406,7 @@ impl Image {
                 Some(_) | None => Err(ImageError::OutOfRange { what, at, len, space, data: data_space }),
             }
         };
-        let count = from.count(14, "fixes")?;
-        let mut fixes = Vec::with_capacity(count);
+        let (count, mut fixes) = from.table(14, "fixes")?;
         for _ in 0..count {
             let in_data = from.flag("a fix's data flag")?;
             let kind = from.u8("a fix")?;
@@ -1420,14 +1426,12 @@ impl Image {
             within(in_data, at, 8, "a fix")?;
             fixes.push(Fix { data: in_data, at, base });
         }
-        let count = from.count(9, "outside symbols")?;
-        let mut outside = Vec::with_capacity(count);
+        let (count, mut outside) = from.table(9, "outside symbols")?;
         for _ in 0..count {
             let weak = from.flag("an outside symbol's weak flag")?;
             outside.push((String::from(from.text("an outside symbol's name")?), weak));
         }
-        let count = from.count(32, "thread-locals")?;
-        let mut tls = Vec::with_capacity(count);
+        let (count, mut tls) = from.table(32, "thread-locals")?;
         for _ in 0..count {
             let var = TlsVar {
                 size: from.u64("a thread-local")?,
@@ -1444,8 +1448,7 @@ impl Image {
             }
             tls.push(var);
         }
-        let count = from.count(9, "statics")?;
-        let mut statics = Vec::with_capacity(count);
+        let (count, mut statics) = from.table(9, "statics")?;
         for _ in 0..count {
             let kind = from.u8("a static")?;
             let value = from.u64("a static")?;
@@ -1462,16 +1465,14 @@ impl Image {
                 _ => return Err(ImageError::StaticKind { kind, value }),
             });
         }
-        let count = from.count(40, "data")?;
-        let mut datums = Vec::with_capacity(count);
+        let (count, mut datums) = from.table(40, "data")?;
         for _ in 0..count {
             let id = from.id("a datum")?;
             let at = from.u64("a datum")?;
             within(true, at, 1, "a datum")?;
             datums.push((id, at));
         }
-        let count = from.count(78, "bodies")?;
-        let mut bodies = Vec::with_capacity(count);
+        let (count, mut bodies) = from.table(78, "bodies")?;
         for _ in 0..count {
             let slot = Slot(from.u32("a body")?);
             let at = from.u64("a body")?;
@@ -1552,7 +1553,7 @@ impl Image {
                     .ok_or(ImageError::FixUnlisted { base: fix.base })?,
             };
             let bytes = if fix.data { &mut self.data } else { &mut self.area };
-            let at = fix.at as usize;
+            let at = usize::try_from(fix.at).map_err(|_| ImageError::FixPastBytes { at: fix.at })?;
             let field = bytes.get_mut(at..).and_then(|tail| tail.get_mut(..8))
                 .ok_or(ImageError::FixPastBytes { at: fix.at })?;
             let mut word = [0; 8];

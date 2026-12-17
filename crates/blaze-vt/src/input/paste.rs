@@ -56,17 +56,6 @@ pub const STRIP: [u8; 16] = [
     0x0F, // VDISCARD (Ctrl+O)
 ];
 
-const fn stripped(b: u8) -> bool {
-    let mut i = 0;
-    while i < STRIP.len() {
-        if STRIP[i] == b {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 const fn frame(bracketed: bool) -> (&'static [u8], &'static [u8]) {
     if bracketed { (BRACKET_START, BRACKET_END) } else { (b"", b"") }
 }
@@ -75,7 +64,7 @@ const fn frame(bracketed: bool) -> (&'static [u8], &'static [u8]) {
 /// not checked for safety; see [`is_safe`].
 pub fn encode(data: &mut [u8], opts: PasteOpts) -> Pasted<'_> {
     for b in data.iter_mut() {
-        if stripped(*b) {
+        if STRIP.contains(b) {
             *b = b' ';
         } else if *b == b'\n' && !opts.bracketed {
             // `\r\n` becomes `\r\r`, as in xterm.
@@ -88,7 +77,7 @@ pub fn encode(data: &mut [u8], opts: PasteOpts) -> Pasted<'_> {
 
 /// Encodes borrowed `data` when it needs no editing (ghostty's `[]const u8` form).
 pub fn encode_borrowed(data: &[u8], opts: PasteOpts) -> Result<Pasted<'_>, MutableRequired> {
-    if data.iter().any(|&b| stripped(b) || (b == b'\n' && !opts.bracketed)) {
+    if data.iter().any(|&b| STRIP.contains(&b) || (b == b'\n' && !opts.bracketed)) {
         return Err(MutableRequired);
     }
     let (prefix, suffix) = frame(opts.bracketed);

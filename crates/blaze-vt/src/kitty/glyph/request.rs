@@ -72,10 +72,10 @@ pub enum Request<'a> {
 impl<'a> Request<'a> {
     /// `Request.parse`.
     fn parse(raw: Payload<'a>) -> Result<Request<'a>, RequestError> {
-        if raw.len() < 2 || raw[1] != b';' {
+        let &[verb, b';', ..] = raw.as_slice() else {
             return Err(RequestError::InvalidFormat);
-        }
-        Ok(match raw[0] {
+        };
+        Ok(match verb {
             b's' => Request::Support,
             b'q' => Request::Query(Query { raw }),
             b'r' => Request::Register(Register::new(raw).ok_or(RequestError::InvalidFormat)?),
@@ -94,7 +94,7 @@ pub struct Query<'a> {
 impl Query<'_> {
     /// `cp`, hexadecimal.
     pub fn cp(&self) -> Option<u32> {
-        option_value(&self.raw[2..], b"cp").and_then(read_cp)
+        option_value(self.raw.get(2..)?, b"cp").and_then(read_cp)
     }
 }
 
@@ -108,8 +108,9 @@ impl Clear<'_> {
     // As with other options the last occurrence wins. Preserve a bare key
     // as an empty value so it cannot delete an earlier target or clear all.
     fn cp_value(&self) -> Option<&[u8]> {
-        self.raw[2..].rsplit(|&b| b == b';').find_map(|s| {
-            if s == b"cp" { Some(&s[2..]) } else { s.strip_prefix(b"cp=") }
+        self.raw.get(2..)?.rsplit(|&b| b == b';').find_map(|s| {
+            let value = s.strip_prefix(b"cp")?;
+            if value.is_empty() { Some(value) } else { value.strip_prefix(b"=") }
         })
     }
 
@@ -223,7 +224,7 @@ pub enum PayloadError {
 impl<'a> Register<'a> {
     /// `Register.init`: `r;`, then at least one more `;`.
     fn new(raw: Payload<'a>) -> Option<Register<'a>> {
-        if raw.len() < 2 || raw[0] != b'r' || raw[1] != b';' {
+        if !raw.starts_with(b"r;") {
             return None;
         }
         let payload_idx = raw.iter().rposition(|&b| b == b';')?;
@@ -234,7 +235,7 @@ impl<'a> Register<'a> {
     }
 
     fn options(&self) -> &[u8] {
-        &self.raw[2..self.payload_idx]
+        self.raw.get(2..self.payload_idx).unwrap_or_default()
     }
 
     fn value(&self, key: &[u8]) -> Option<&[u8]> {
@@ -243,7 +244,7 @@ impl<'a> Register<'a> {
 
     /// The base64 payload after the last `;`.
     pub fn payload(&self) -> &[u8] {
-        &self.raw[self.payload_idx + 1..]
+        self.raw.get(self.payload_idx..).and_then(|s| s.strip_prefix(b";")).unwrap_or_default()
     }
 
     /// `cp`: no default.
@@ -377,7 +378,8 @@ impl<'a> Register<'a> {
         let n = blaze_base64::STANDARD
             .decode_into(payload, data.storage.bytes.as_mut_slice())
             .map_err(|_| PayloadError::MalformedPayload)?;
-        let entry = Entry::new(&data[..n]).map_err(|_| PayloadError::MalformedPayload)?;
+        let decoded = data.get(..n).ok_or(PayloadError::MalformedPayload)?;
+        let entry = Entry::new(decoded).map_err(|_| PayloadError::MalformedPayload)?;
         entry.decode(alloc).map_err(|e| match e {
             GlyfError::OutOfMemory => PayloadError::OutOfMemory,
             GlyfError::CompositeNotSupported => PayloadError::CompositeUnsupported,
@@ -407,10 +409,7 @@ fn option_value<'r>(raw: &'r [u8], key: &[u8]) -> Option<&'r [u8]> {
         return None;
     }
     raw.split(|&b| b == b';')
-        .filter_map(|seg| {
-            let eq = seg.iter().position(|&b| b == b'=')?;
-            (&seg[..eq] == key).then(|| &seg[eq + 1..])
-        })
+        .filter_map(|seg| seg.strip_prefix(key)?.strip_prefix(b"="))
         .last()
 }
 

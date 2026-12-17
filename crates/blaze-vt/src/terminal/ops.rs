@@ -581,7 +581,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
                 s.styles.release(old.style_id(), 1);
                 s.pages.set_cell(r, x, Cell::new(u32::from(b'E'), id, Wide::Narrow));
             }
-            s.styles.add(id, cols as u32);
+            s.styles.add(id, u32::from(super::clamp_u16(cols)));
             s.pages.row_mut(r).dirty = true;
         }
         s.cursor.x = 0;
@@ -913,7 +913,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return;
         }
         let cols: u16 = if on { 132 } else { 80 };
-        let rows = self.rows as u16;
+        let rows = super::clamp_u16(self.rows);
         self.resize(cols, rows);
         if self.cols != usize::from(cols) {
             self.modes.set(Mode::Col132, self.cols == 132);
@@ -1033,8 +1033,8 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             },
         };
         let size = crate::reply::Size {
-            rows: self.rows as u16,
-            columns: self.cols as u16,
+            rows: super::clamp_u16(self.rows),
+            columns: super::clamp_u16(self.cols),
             cell_width: px.width,
             cell_height: px.height,
         };

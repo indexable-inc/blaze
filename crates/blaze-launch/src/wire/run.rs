@@ -64,11 +64,12 @@ pub struct PanicPayload<'a> {
 
 impl<'a> PanicPayload<'a> {
     pub fn new(message: &'a str) -> Self {
-        let mut end = message.len().min(PANIC_PAYLOAD_MAX);
-        while !message.is_char_boundary(end) {
-            end -= 1;
-        }
-        Self { message: &message[..end], truncated: end < message.len() }
+        // The empty prefix always fits. At most three trailing UTF-8 bytes need dropping.
+        let prefix = (0..=message.len().min(PANIC_PAYLOAD_MAX))
+            .rev()
+            .find_map(|end| message.get(..end))
+            .unwrap_or("");
+        Self { message: prefix, truncated: prefix.len() < message.len() }
     }
 
     /// Extract text in the runtime that owns the panic. Never reinterpret a foreign
@@ -152,22 +153,29 @@ impl<'a> TestCompletion<'a> {
     /// The marker has its own u16 BE text length so a partial file cannot decode
     /// as a shorter panic. Tags 0, 1 and 2 mean return, full text and cut text.
     pub fn encode(self, out: &mut [u8; COMPLETION_FRAME_MAX]) -> &[u8] {
-        let (tag, bytes) = match self {
+        let (tag, bytes): (u8, &[u8]) = match self {
             Self::Panicked(None) => {
-                out[..5].copy_from_slice(&[0, 0, 0, 1, b'1']);
-                return &out[..5];
+                let Some(frame) = out.get_mut(..5) else { return &[] };
+                frame.copy_from_slice(&[0, 0, 0, 1, b'1']);
+                return frame;
             }
-            Self::NormalReturn => (0, &[][..]),
+            Self::NormalReturn => (0, &[]),
             Self::Panicked(Some(payload)) => (if payload.truncated { 2 } else { 1 }, payload.message.as_bytes()),
         };
-        // Both lengths fit by PanicPayload's private constructor and the fixed budget.
+        // Both lengths fit in two bytes by the fixed budget and the private payload fields.
         let len = MARKER_HEADER + bytes.len();
-        out[..4].copy_from_slice(&(len as u32).to_be_bytes());
-        out[4..7].copy_from_slice(COMPLETION_MAGIC);
-        out[7] = tag;
-        out[8..10].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
-        out[10..4 + len].copy_from_slice(bytes);
-        &out[..4 + len]
+        let Some(frame) = out.get_mut(..4 + len) else {
+            return &[];
+        };
+        let [body_lo, body_hi, ..] = len.to_le_bytes();
+        let [text_lo, text_hi, ..] = bytes.len().to_le_bytes();
+        let [m0, m1, m2] = *COMPLETION_MAGIC;
+        let header = [0, 0, body_hi, body_lo, m0, m1, m2, tag, text_hi, text_lo];
+        let Some(dst) = frame.get_mut(..header.len()) else { return &[] };
+        dst.copy_from_slice(&header);
+        let Some(payload) = frame.get_mut(header.len()..) else { return &[] };
+        payload.copy_from_slice(bytes);
+        frame
     }
 
     /// Require exactly one complete frame. Callers should bound the receive buffer

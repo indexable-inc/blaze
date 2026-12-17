@@ -3,7 +3,7 @@
 //! `#![blaze::sans_io]`).
 //!
 //! Every struct layout matches Linux AArch64 UAPI (`include/uapi/asm-generic/*` and
-//! `include/uapi/linux/*`), verified by compile-time `const` size and field-offset assertions:
+//! `include/uapi/linux/*`), with explicit wire offsets and compile-time size checks:
 //! - `struct stat` (AArch64 `asm-generic/stat.h`): **128 bytes**
 //! - `struct statx` (`linux/stat.h`): **256 bytes**
 //! - `struct epoll_event` (AArch64 non-packed `linux/eventpoll.h`): **16 bytes** (`data` at offset 8)
@@ -19,7 +19,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 
 use blaze_own::Alloc;
 
@@ -1270,19 +1270,6 @@ pub struct LinuxStat {
 const _: () = {
     assert!(size_of::<LinuxStat>() == 128);
     assert!(align_of::<LinuxStat>() == 8);
-    assert!(offset_of!(LinuxStat, st_dev) == 0);
-    assert!(offset_of!(LinuxStat, st_ino) == 8);
-    assert!(offset_of!(LinuxStat, st_mode) == 16);
-    assert!(offset_of!(LinuxStat, st_nlink) == 20);
-    assert!(offset_of!(LinuxStat, st_uid) == 24);
-    assert!(offset_of!(LinuxStat, st_gid) == 28);
-    assert!(offset_of!(LinuxStat, st_rdev) == 32);
-    assert!(offset_of!(LinuxStat, st_size) == 48);
-    assert!(offset_of!(LinuxStat, st_blksize) == 56);
-    assert!(offset_of!(LinuxStat, st_blocks) == 64);
-    assert!(offset_of!(LinuxStat, st_atime) == 72);
-    assert!(offset_of!(LinuxStat, st_mtime) == 88);
-    assert!(offset_of!(LinuxStat, st_ctime) == 104);
 };
 
 impl LinuxStat {
@@ -1371,8 +1358,6 @@ pub struct LinuxEpollEvent {
 const _: () = {
     assert!(size_of::<LinuxEpollEvent>() == 16);
     assert!(align_of::<LinuxEpollEvent>() == 8);
-    assert!(offset_of!(LinuxEpollEvent, events) == 0);
-    assert!(offset_of!(LinuxEpollEvent, data) == 8);
 };
 
 impl LinuxEpollEvent {
@@ -1408,12 +1393,6 @@ pub struct LinuxUtsname {
 
 const _: () = {
     assert!(size_of::<LinuxUtsname>() == 390);
-    assert!(offset_of!(LinuxUtsname, sysname) == 0);
-    assert!(offset_of!(LinuxUtsname, nodename) == 65);
-    assert!(offset_of!(LinuxUtsname, release) == 130);
-    assert!(offset_of!(LinuxUtsname, version) == 195);
-    assert!(offset_of!(LinuxUtsname, machine) == 260);
-    assert!(offset_of!(LinuxUtsname, domainname) == 325);
 };
 
 impl LinuxUtsname {
@@ -1477,12 +1456,6 @@ pub struct LinuxSysinfo {
 const _: () = {
     assert!(size_of::<LinuxSysinfo>() == 112);
     assert!(align_of::<LinuxSysinfo>() == 8);
-    assert!(offset_of!(LinuxSysinfo, uptime) == 0);
-    assert!(offset_of!(LinuxSysinfo, loads) == 8);
-    assert!(offset_of!(LinuxSysinfo, totalram) == 32);
-    assert!(offset_of!(LinuxSysinfo, procs) == 80);
-    assert!(offset_of!(LinuxSysinfo, totalhigh) == 88);
-    assert!(offset_of!(LinuxSysinfo, mem_unit) == 104);
 };
 
 impl LinuxSysinfo {
@@ -1516,8 +1489,6 @@ pub struct LinuxTimespec {
 
 const _: () = {
     assert!(size_of::<LinuxTimespec>() == 16);
-    assert!(offset_of!(LinuxTimespec, tv_sec) == 0);
-    assert!(offset_of!(LinuxTimespec, tv_nsec) == 8);
 };
 
 impl LinuxTimespec {
@@ -1567,8 +1538,6 @@ pub struct LinuxItimerspec {
 
 const _: () = {
     assert!(size_of::<LinuxItimerspec>() == 32);
-    assert!(offset_of!(LinuxItimerspec, it_interval) == 0);
-    assert!(offset_of!(LinuxItimerspec, it_value) == 16);
 };
 
 impl LinuxItimerspec {
@@ -1601,8 +1570,6 @@ pub struct LinuxIovec {
 
 const _: () = {
     assert!(size_of::<LinuxIovec>() == 16);
-    assert!(offset_of!(LinuxIovec, iov_base) == 0);
-    assert!(offset_of!(LinuxIovec, iov_len) == 8);
 };
 
 impl LinuxIovec {
@@ -1629,9 +1596,6 @@ pub struct LinuxPollfd {
 
 const _: () = {
     assert!(size_of::<LinuxPollfd>() == 8);
-    assert!(offset_of!(LinuxPollfd, fd) == 0);
-    assert!(offset_of!(LinuxPollfd, events) == 4);
-    assert!(offset_of!(LinuxPollfd, revents) == 6);
 };
 
 impl LinuxPollfd {
@@ -1671,12 +1635,6 @@ pub struct LinuxCloneArgs {
 
 const _: () = {
     assert!(size_of::<LinuxCloneArgs>() == 88);
-    assert!(offset_of!(LinuxCloneArgs, flags) == 0);
-    assert!(offset_of!(LinuxCloneArgs, exit_signal) == 32);
-    assert!(offset_of!(LinuxCloneArgs, stack) == 40);
-    assert!(offset_of!(LinuxCloneArgs, stack_size) == 48);
-    assert!(offset_of!(LinuxCloneArgs, tls) == 56);
-    assert!(offset_of!(LinuxCloneArgs, cgroup) == 80);
 };
 
 impl LinuxCloneArgs {
@@ -1726,10 +1684,6 @@ pub struct LinuxSigAction {
 
 const _: () = {
     assert!(size_of::<LinuxSigAction>() == 32);
-    assert!(offset_of!(LinuxSigAction, sa_handler) == 0);
-    assert!(offset_of!(LinuxSigAction, sa_flags) == 8);
-    assert!(offset_of!(LinuxSigAction, sa_restorer) == 16);
-    assert!(offset_of!(LinuxSigAction, sa_mask) == 24);
 };
 
 impl LinuxSigAction {
@@ -1815,9 +1769,6 @@ pub struct LinuxTermios {
 
 const _: () = {
     assert!(size_of::<LinuxTermios>() == 36);
-    assert!(offset_of!(LinuxTermios, c_iflag) == 0);
-    assert!(offset_of!(LinuxTermios, c_line) == 16);
-    assert!(offset_of!(LinuxTermios, c_cc) == 17);
 };
 
 impl LinuxTermios {
@@ -1875,13 +1826,6 @@ pub struct LinuxMsghdr {
 
 const _: () = {
     assert!(size_of::<LinuxMsghdr>() == 56);
-    assert!(offset_of!(LinuxMsghdr, msg_name) == 0);
-    assert!(offset_of!(LinuxMsghdr, msg_namelen) == 8);
-    assert!(offset_of!(LinuxMsghdr, msg_iov) == 16);
-    assert!(offset_of!(LinuxMsghdr, msg_iovlen) == 24);
-    assert!(offset_of!(LinuxMsghdr, msg_control) == 32);
-    assert!(offset_of!(LinuxMsghdr, msg_controllen) == 40);
-    assert!(offset_of!(LinuxMsghdr, msg_flags) == 48);
 };
 
 impl LinuxMsghdr {

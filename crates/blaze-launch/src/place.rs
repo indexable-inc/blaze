@@ -103,14 +103,29 @@ fn bucket(entries: &[Entry], slots: &[usize], through: Through, to: To) -> usize
     };
     let key = (target << 2) | through as u64;
     let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut slot = (hash >> (64 - slots.len().trailing_zeros())) as usize;
-    while let Some(entry) = entries.get(slots[slot]) {
-        if (entry.through, entry.to) == (through, to) {
-            break;
-        }
-        slot = (slot + 1) & (slots.len() - 1);
+    let len = slots.len();
+    if len < 2 || !len.is_power_of_two() {
+        return NO_ENTRY;
     }
-    slot
+    let Ok(mut slot) = usize::try_from(hash >> (64 - len.trailing_zeros())) else {
+        return NO_ENTRY;
+    };
+    for _ in 0..len {
+        let Some(&index) = slots.get(slot) else {
+            return NO_ENTRY;
+        };
+        if index == NO_ENTRY {
+            return slot;
+        }
+        let Some(entry) = entries.get(index) else {
+            return NO_ENTRY;
+        };
+        if (entry.through, entry.to) == (through, to) {
+            return slot;
+        }
+        slot = (slot + 1) & (len - 1);
+    }
+    NO_ENTRY
 }
 
 /// Append only on first use. The index never determines layout and dies before placement.
@@ -121,6 +136,7 @@ fn intern<A: Allocator>(
     entry: Entry,
 ) -> Result<usize, PlaceError> {
     const TINY: usize = 8;
+    let invalid_slot = PlaceError { at: None, what: "invalid pool hash table", value: entry.at };
     let next = entries.len();
     if next <= TINY {
         if let Some(i) = entries.iter().position(|e| (e.through, e.to) == (entry.through, entry.to)) {
@@ -142,15 +158,16 @@ fn intern<A: Allocator>(
         slots.resize(capacity, NO_ENTRY);
         for (i, e) in entries.iter().enumerate() {
             let slot = bucket(entries, slots, e.through, e.to);
-            slots[slot] = i;
+            *slots.get_mut(slot).ok_or(invalid_slot)? = i;
         }
     }
     let slot = bucket(entries, slots, entry.through, entry.to);
-    if slots[slot] == NO_ENTRY {
+    let index = slots.get_mut(slot).ok_or(invalid_slot)?;
+    if *index == NO_ENTRY {
         entries.try_push(entry).map_err(|failure| pool_allocation(failure.why))?;
-        slots[slot] = next;
+        *index = next;
     }
-    Ok(slots[slot])
+    Ok(*index)
 }
 
 fn pool_allocation(cause: blaze_own::AllocFailure) -> PlaceError {
@@ -374,12 +391,15 @@ pub fn place<A: Allocator, O: Bytes>(
         let what = "the record's data and the addresses they were placed at differ in number";
         return Err(PlaceError { at: None, what, value: data.len() as u64 });
     }
-    if pool.len > isize::MAX as u64 || at.checked_add(pool.len).is_none() {
-        return Err(PlaceError { at: None, what: "body past the address space", value: pool.len });
-    }
+    let size = match usize::try_from(pool.len) {
+        Ok(len) if len <= isize::MAX as usize && at.checked_add(pool.len).is_some() => len,
+        Ok(_) | Err(_) => {
+            return Err(PlaceError { at: None, what: "body past the address space", value: pool.len });
+        }
+    };
     out.clear();
     out.extend_from_slice(record.bytes);
-    out.resize(pool.len as usize, 0);
+    out.resize(size, 0);
     let bytes = out.as_mut_slice();
     // Entries occur in first-use order. Only the first fixup for each cell
     // initializes it, and every use reads its ordinal without a key search.
@@ -392,24 +412,24 @@ pub fn place<A: Allocator, O: Bytes>(
                 return Err(refuse(&fixup, "does not match the pool entry", entry.at));
             }
             if index == initialized {
-                let offset = entry.at as usize;
-                let mut put = |delta: usize, word: u64| {
-                    bytes[offset + delta..offset + delta + 8].copy_from_slice(&word.to_le_bytes());
+                let past_end = refuse(&fixup, "pool entry past the end of the body", entry.at);
+                let offset = usize::try_from(entry.at).map_err(|_| past_end)?;
+                let mut words = bytes.get_mut(offset..).ok_or(past_end)?.chunks_exact_mut(8);
+                let mut put = |word: u64| -> Result<(), PlaceError> {
+                    words.next().ok_or(past_end)?.copy_from_slice(&word.to_le_bytes());
+                    Ok(())
                 };
                 match through {
                     Through::Direct => return Err(refuse(&fixup, "unexpected pool entry", entry.at)),
-                    Through::Got => put(0, address(&fixup, fixup.to, at, bounds, data)?),
+                    Through::Got => put(address(&fixup, fixup.to, at, bounds, data)?)?,
                     Through::Tlv | Through::TlsDesc => {
                         let (thunk, arg) = thread_local(&fixup, bounds)?;
-                        let descriptor = if through == Through::Tlv {
-                            put(0, at + entry.at + 8);
+                        if through == Through::Tlv {
+                            put(at + entry.at + 8)?;
                             // The descriptor's third word is already zero from resize.
-                            8
-                        } else {
-                            0
-                        };
-                        put(descriptor, thunk);
-                        put(descriptor + 8, arg);
+                        }
+                        put(thunk)?;
+                        put(arg)?;
                     }
                 }
                 initialized += 1;
@@ -429,8 +449,9 @@ pub fn place<A: Allocator, O: Bytes>(
         if u64::from(fixup.at) + fixup.kind.width() > record.bytes.len() as u64 {
             return Err(refuse(&fixup, "past the end of the code", record.size));
         }
-        let field = &mut bytes[fixup.at as usize..];
-        let value = target.wrapping_add(fixup.addend as u64);
+        let field = bytes.get_mut(fixup.at as usize..)
+            .ok_or_else(|| refuse(&fixup, "past the end of the code", record.size))?;
+        let value = target.wrapping_add_signed(fixup.addend);
         patch(record.arch, &fixup, field, value, at + u64::from(fixup.at))?;
     }
     if initialized != pool.entries.len() {
@@ -484,12 +505,15 @@ pub fn place_static<O: Bytes>(
         let what = "the static's places or data and what was given for them differ in number";
         return Err(PlaceError { at: None, what, value: bounds.len() as u64 });
     }
-    let Ok(size) = isize::try_from(record.size) else {
-        return Err(PlaceError { at: None, what: "a static past the address space", value: record.size });
+    let size = match usize::try_from(record.size) {
+        Ok(len) if len <= isize::MAX as usize => len,
+        Ok(_) | Err(_) => {
+            return Err(PlaceError { at: None, what: "a static past the address space", value: record.size });
+        }
     };
     out.clear();
     out.extend_from_slice(record.bytes);
-    out.resize(size as usize, 0);
+    out.resize(size, 0);
     absolute(record.fixups.iter(), bounds, data, out.as_mut_slice())
 }
 
@@ -503,7 +527,7 @@ fn absolute(
         if fixup.kind != Kind::Abs64 || fixup.to == To::Own {
             return Err(refuse(&fixup, "in data, and not the absolute address of a place or a datum", 0));
         }
-        let value = address(&fixup, fixup.to, 0, bounds, data)?.wrapping_add(fixup.addend as u64);
+        let value = address(&fixup, fixup.to, 0, bounds, data)?.wrapping_add_signed(fixup.addend);
         let Some(field) = bytes.get_mut(fixup.at as usize..).and_then(|tail| tail.get_mut(..8)) else {
             return Err(refuse(&fixup, "past the end of the bytes", 0));
         };
@@ -513,40 +537,45 @@ fn absolute(
 }
 
 fn read32(field: &[u8]) -> u32 {
-    u32::from_le_bytes([field[0], field[1], field[2], field[3]])
-}
-
-fn write32(field: &mut [u8], word: u32) {
-    field[..4].copy_from_slice(&word.to_le_bytes());
+    let mut bytes = [0; 4];
+    for (byte, &source) in bytes.iter_mut().zip(field) {
+        *byte = source;
+    }
+    u32::from_le_bytes(bytes)
 }
 
 /// Writes one fixup's field: `value` is the address it names with the addend added, `p` the
 /// field's own address. `field` begins at the field and has its width at least
 /// (`Record::decode` checked it).
 fn patch(arch: Arch, fixup: &Fixup, field: &mut [u8], value: u64, p: u64) -> Result<(), PlaceError> {
-    let relative = value.wrapping_sub(p) as i64;
+    let relative = i64::from_le_bytes(value.wrapping_sub(p).to_le_bytes());
     let x86 = arch == Arch::X86_64;
+    let short = refuse(fixup, "incomplete fixup field", field.len() as u64);
+    let width = usize::try_from(fixup.kind.width()).map_err(|_| short)?;
+    let field = field.get_mut(..width).ok_or(short)?;
+    let word = read32(field);
     match fixup.kind {
-        Kind::Abs64 => field[..8].copy_from_slice(&value.to_le_bytes()),
+        Kind::Abs64 => field.copy_from_slice(&value.to_le_bytes()),
         Kind::PcRel32 | Kind::GotPcRel32 | Kind::TlvRel32 if x86 => match i32::try_from(relative) {
-            Ok(relative) => field[..4].copy_from_slice(&relative.to_le_bytes()),
+            Ok(relative) => field.copy_from_slice(&relative.to_le_bytes()),
             Err(_) => return Err(refuse(fixup, "its target is past 2 GiB of it", value)),
         },
         Kind::Call26 if !x86 => {
             if relative & 3 != 0 || !(-(1 << 27)..1 << 27).contains(&relative) {
                 return Err(refuse(fixup, "a branch whose target is past 128 MiB of it", value));
             }
-            let word = read32(field);
-            write32(field, (word & !0x03ff_ffff) | (((relative >> 2) as u32) & 0x03ff_ffff));
+            let imm = read32(&(relative >> 2).to_le_bytes()) & 0x03ff_ffff;
+            field.copy_from_slice(&((word & !0x03ff_ffff) | imm).to_le_bytes());
         }
         Kind::AdrpPage21 | Kind::GotPage21 | Kind::TlvPage21 | Kind::TlsDescPage21 if !x86 => {
-            let pages = ((value & !0xfff) as i64).wrapping_sub((p & !0xfff) as i64) >> 12;
+            let delta = (value & !0xfff).wrapping_sub(p & !0xfff);
+            let pages = i64::from_le_bytes(delta.to_le_bytes()) >> 12;
             if !(-(1 << 20)..1 << 20).contains(&pages) {
                 return Err(refuse(fixup, "an `adrp` whose target is past 4 GiB of it", value));
             }
-            let (word, pages) = (read32(field), pages as u32 & 0x1f_ffff);
+            let pages = read32(&pages.to_le_bytes()) & 0x1f_ffff;
             let cleared = word & !((3 << 29) | (0x7_ffff << 5));
-            write32(field, cleared | ((pages & 3) << 29) | ((pages >> 2) << 5));
+            field.copy_from_slice(&(cleared | ((pages & 3) << 29) | ((pages >> 2) << 5)).to_le_bytes());
         }
         Kind::PageOffset12
         | Kind::GotPageOffset12
@@ -555,7 +584,6 @@ fn patch(arch: Arch, fixup: &Fixup, field: &mut [u8], value: u64, p: u64) -> Res
         | Kind::TlsDescAddLo12
             if !x86 =>
         {
-            let word = read32(field);
             // The scale: 0 for `add`, the access size's log for `ldr`/`str` (unsigned offset).
             let shift = if word & 0x1f00_0000 == 0x1100_0000 {
                 0
@@ -566,12 +594,12 @@ fn patch(arch: Arch, fixup: &Fixup, field: &mut [u8], value: u64, p: u64) -> Res
                 let what = "a low-12-bits field in an instruction that is no `add`, `ldr` or `str`";
                 return Err(refuse(fixup, what, u64::from(word)));
             };
-            let low = value & 0xfff;
+            let low = read32(&value.to_le_bytes()) & 0xfff;
             if low & ((1 << shift) - 1) != 0 {
                 let what = "a load whose target is not aligned to the size it loads";
                 return Err(refuse(fixup, what, value));
             }
-            write32(field, (word & !(0xfff << 10)) | (((low >> shift) as u32) << 10));
+            field.copy_from_slice(&((word & !(0xfff << 10)) | ((low >> shift) << 10)).to_le_bytes());
         }
         // The call's marker: nothing is written.
         Kind::TlsDescCall if !x86 => {}

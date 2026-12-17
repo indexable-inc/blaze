@@ -173,30 +173,30 @@ impl Parser {
 
     /// Feed bytes. Events go to `sink` in order; nothing is kept but the parser's own state.
     pub fn feed(&mut self, bytes: &[u8], sink: &mut impl Sink) {
-        let mut i = 0;
-        while i < bytes.len() {
+        let mut rest = bytes;
+        while let Some((&byte, tail)) = rest.split_first() {
             match self.state {
                 State::Ground => {
                     if !self.utf8.pending() {
-                        let run = ascii_run(&bytes[i..]);
+                        let run = ascii_run(rest);
                         if run > 0 {
-                            sink.print_ascii(&bytes[i..i + run]);
-                            i += run;
+                            let (payload, remaining) = rest.split_at(run);
+                            sink.print_ascii(payload);
+                            rest = remaining;
                             continue;
                         }
                     }
-                    self.ground_byte(bytes[i], sink);
-                    i += 1;
+                    self.ground_byte(byte, sink);
                 }
                 State::SosPmApcString => {
-                    let run = apc_run(&bytes[i..]);
+                    let run = apc_run(rest);
                     if run > 0 {
-                        sink.apc_put(&bytes[i..i + run]);
-                        i += run;
+                        let (payload, remaining) = rest.split_at(run);
+                        sink.apc_put(payload);
+                        rest = remaining;
                         continue;
                     }
-                    self.sequence_byte(bytes[i], sink);
-                    i += 1;
+                    self.sequence_byte(byte, sink);
                 }
                 State::Escape
                 | State::EscapeIntermediate
@@ -210,10 +210,10 @@ impl Parser {
                 | State::DcsPassthrough
                 | State::DcsIgnore
                 | State::OscString => {
-                    self.sequence_byte(bytes[i], sink);
-                    i += 1;
+                    self.sequence_byte(byte, sink);
                 }
             }
+            rest = tail;
         }
     }
 
@@ -300,8 +300,8 @@ impl Parser {
                 self.finish_param();
                 self.dcs_hooked = true;
                 sink.dcs_hook(&Dcs {
-                    intermediates: &self.intermediates[..usize::from(self.n_intermediates)],
-                    params: &self.params[..usize::from(self.n_params)],
+                    intermediates: self.intermediate_bytes(),
+                    params: self.param_values(),
                     final_byte: b,
                 });
             }
@@ -330,14 +330,14 @@ impl Parser {
             }
             Act::Collect => {
                 let n = usize::from(self.n_intermediates);
-                if n < MAX_INTERMEDIATES {
-                    self.intermediates[n] = b;
+                if let Some(slot) = self.intermediates.get_mut(n) {
+                    *slot = b;
                     self.n_intermediates += 1;
                 }
             }
             Act::Param => self.param(b),
             Act::EscDispatch => sink.esc(&Esc {
-                intermediates: &self.intermediates[..usize::from(self.n_intermediates)],
+                intermediates: self.intermediate_bytes(),
                 final_byte: b,
             }),
             Act::CsiDispatch => {
@@ -349,8 +349,8 @@ impl Parser {
                     return;
                 }
                 sink.csi(&Csi {
-                    intermediates: &self.intermediates[..usize::from(self.n_intermediates)],
-                    params: &self.params[..usize::from(self.n_params)],
+                    intermediates: self.intermediate_bytes(),
+                    params: self.param_values(),
                     colons: self.colons,
                     final_byte: b,
                 });
@@ -368,10 +368,8 @@ impl Parser {
     fn param(&mut self, b: u8) {
         let n = usize::from(self.n_params);
         if b == b';' || b == b':' {
-            if n >= MAX_PARAMS {
-                return;
-            }
-            self.params[n] = self.acc;
+            let Some(slot) = self.params.get_mut(n) else { return };
+            *slot = self.acc;
             if b == b':' {
                 self.colons |= 1 << n;
             }
@@ -390,11 +388,20 @@ impl Parser {
     /// The parameter being built joins the list, if a digit was seen for it.
     fn finish_param(&mut self) {
         if self.acc_started {
-            self.params[usize::from(self.n_params)] = self.acc;
+            let Some(slot) = self.params.get_mut(usize::from(self.n_params)) else { return };
+            *slot = self.acc;
             self.n_params += 1;
             self.acc = 0;
             self.acc_started = false;
         }
+    }
+
+    fn intermediate_bytes(&self) -> &[u8] {
+        self.intermediates.get(..usize::from(self.n_intermediates)).unwrap_or_default()
+    }
+
+    fn param_values(&self) -> &[u16] {
+        self.params.get(..usize::from(self.n_params)).unwrap_or_default()
     }
 
     fn clear(&mut self) {

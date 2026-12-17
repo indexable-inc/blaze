@@ -120,17 +120,25 @@ pub enum Tier {
 pub struct CodeId(pub [u8; 32]);
 
 pub const WARM_BOOT_IMAGE_ENV: &str = "BLAZE_LAUNCH_IMAGE";
-pub const WARM_BOOT_IMAGE_ENV_C: &core::ffi::CStr =
-    match core::ffi::CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_IMAGE\0") {
+pub const WARM_BOOT_IMAGE_ENV_C: &core::ffi::CStr = {
+    let name = core::ffi::CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_IMAGE\0");
+    assert!(name.is_ok(), "invalid launch image variable");
+    match name {
         Ok(name) => name,
-        Err(_) => panic!("invalid launch image variable"),
-    };
+        // The const assertion rejects malformed literals before this arm.
+        Err(_) => loop {},
+    }
+};
 pub const WARM_BOOT_IMAGE_DIGEST_ENV: &str = "BLAZE_LAUNCH_IMAGE_DIGEST";
-pub const WARM_BOOT_IMAGE_DIGEST_ENV_C: &core::ffi::CStr =
-    match core::ffi::CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_IMAGE_DIGEST\0") {
+pub const WARM_BOOT_IMAGE_DIGEST_ENV_C: &core::ffi::CStr = {
+    let name = core::ffi::CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_IMAGE_DIGEST\0");
+    assert!(name.is_ok(), "invalid launch image digest variable");
+    match name {
         Ok(name) => name,
-        Err(_) => panic!("invalid launch image digest variable"),
-    };
+        // The const assertion rejects malformed literals before this arm.
+        Err(_) => loop {},
+    }
+};
 /// The maximum byte length of a BZEX01 image, embedded or on disk.
 pub const MOST_BOOT_IMAGE_BYTES: usize = 512 << 20;
 /// A bundled BZEX01 image enters through C `main(argc, argv)`.

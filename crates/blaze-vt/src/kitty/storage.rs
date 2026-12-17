@@ -88,9 +88,9 @@ pub struct Generations {
 }
 
 impl Generations {
-    /// The next stamp: strictly greater than every one before, never zero.
+    /// The next stamp: never zero, saturating at the largest stamp.
     pub fn next(&mut self) -> Generation {
-        self.last += 1;
+        self.last = self.last.saturating_add(1);
         Generation(self.last)
     }
 }
@@ -227,7 +227,8 @@ impl Placement {
             tl.row.saturating_add(u64::from(size.rows.saturating_sub(1))).min(screen.last_row());
         let br_col = (u32::from(tl.col).saturating_add(size.cols.saturating_sub(1)))
             .min(u32::from(grid.cols.saturating_sub(1)));
-        Some(Rect { top_left: tl, bottom_right: ScreenPoint { row: br_row, col: br_col as u16 } })
+        let bottom_right = ScreenPoint { row: br_row, col: u16::try_from(br_col).ok()? };
+        Some(Rect { top_left: tl, bottom_right })
     }
 }
 

@@ -163,7 +163,7 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
     #[must_use]
     pub fn get(&self, idx: usize) -> Option<&Checkpoint<Snap>> {
         if idx < self.len {
-            self.slots[idx].as_ref()
+            self.slots.get(idx)?.as_ref()
         } else {
             None
         }
@@ -179,10 +179,7 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
         let mut hi = self.len;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let count = match &self.slots[mid] {
-                Some(cp) => cp.applied_count,
-                None => return None,
-            };
+            let count = self.get(mid)?.applied_count;
             if count <= target_applied {
                 lo = mid + 1;
             } else {
@@ -208,9 +205,9 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
         let mut hi = self.len;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let existing = match &self.slots[mid] {
+            let existing = match self.get(mid) {
                 Some(entry) => entry.applied_count,
-                None => break,
+                None => return,
             };
             if existing == cp.applied_count {
                 // Already checkpointed at this exact event count.
@@ -225,9 +222,14 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
 
         if self.len == MAX_CHECKPOINTS {
             let evict_idx = self.pick_thinning_victim();
-            for j in evict_idx..(self.len - 1) {
-                self.slots[j] = self.slots[j + 1].take();
-            }
+            let Some(suffix) = self.slots.get_mut(evict_idx..) else {
+                return;
+            };
+            let Some(victim) = suffix.first_mut() else {
+                return;
+            };
+            *victim = None;
+            suffix.rotate_left(1);
             self.len -= 1;
             self.evictions = self.evictions.saturating_add(1);
             if evict_idx < lo {
@@ -235,12 +237,14 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
             }
         }
 
-        let mut j = self.len;
-        while j > lo {
-            self.slots[j] = self.slots[j - 1].take();
-            j -= 1;
-        }
-        self.slots[lo] = Some(cp);
+        let Some(suffix) = self.slots.get_mut(lo..=self.len) else {
+            return;
+        };
+        let Some(free) = suffix.last_mut() else {
+            return;
+        };
+        *free = Some(cp);
+        suffix.rotate_right(1);
         self.len += 1;
     }
 
@@ -261,11 +265,11 @@ impl<Snap, const MAX_CHECKPOINTS: usize> CheckpointRing<Snap, MAX_CHECKPOINTS> {
         let mut best_idx = 1usize;
         let mut best_merged_gap = u64::MAX;
         for i in 1..upper {
-            let prev_count = match &self.slots[i - 1] {
+            let prev_count = match self.get(i - 1) {
                 Some(cp) => cp.applied_count,
                 None => continue,
             };
-            let next_count = match &self.slots[i + 1] {
+            let next_count = match self.get(i + 1) {
                 Some(cp) => cp.applied_count,
                 None => continue,
             };
@@ -758,8 +762,8 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
             let new_value = extract(&self.state);
             if new_value != prev_value {
                 total_changes = total_changes.saturating_add(1);
-                if recorded < out_changes.len() {
-                    out_changes[recorded] = WatchChange {
+                if let Some(slot) = out_changes.get_mut(recorded) {
+                    *slot = WatchChange {
                         seq,
                         event_kind: kind,
                         prev_value,
@@ -772,7 +776,8 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
             }
         }
 
-        let tab = format_watch_tab::<N>(expr_name, &out_changes[..recorded]);
+        let changes = out_changes.get(..recorded).ok_or(ReplayError::SequenceOverflow)?;
+        let tab = format_watch_tab::<N>(expr_name, changes);
         Ok(WatchResult { recorded, total_changes, tab })
     }
 
@@ -786,21 +791,20 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
             state_digest: [0u8; 32],
             outcome: "Continue",
         }; MAX_CHECKPOINTS];
-        let mut count = 0usize;
-        while count < self.checkpoints.len() {
+        let rows = rows.get_mut(..self.checkpoints.len()).unwrap_or_default();
+        for (count, row) in rows.iter_mut().enumerate() {
             if let Some(cp) = self.checkpoints.get(count) {
-                rows[count] = CheckpointSummary {
+                *row = CheckpointSummary {
                     applied_count: cp.applied_count,
                     byte_offset: cp.byte_offset,
                     state_digest: cp.state_digest,
                     outcome: cp.last_outcome.label(),
                 };
             }
-            count += 1;
         }
         let digest = self.state.state_digest();
         let cur_chain = self.reader.chain_hash();
-        format_timeline_tab::<N>(&self.log, self.applied_count, &cur_chain, &digest, &rows[..count])
+        format_timeline_tab::<N>(&self.log, self.applied_count, &cur_chain, &digest, rows)
     }
 
     fn step_one_internal(&mut self) -> Result<EventSeq, ReplayError> {

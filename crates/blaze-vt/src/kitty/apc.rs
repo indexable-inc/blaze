@@ -117,7 +117,7 @@ impl<'a> Handler<'a> {
                     }
                 }
                 if byte == b';' {
-                    self.state = match (&buf[..*len] == b"25a1", self.opts.glyph) {
+                    self.state = match (*len == buf.len() && *buf == *b"25a1", self.opts.glyph) {
                         (true, Some(max)) => State::Glyph(glyph::Parser::new(max.0, self.alloc)),
                         (false, Some(_)) | (false, None) | (true, None) => {
                             State::Ignore(Dropped::Unrecognized)
@@ -125,11 +125,11 @@ impl<'a> Handler<'a> {
                     };
                     return;
                 }
-                if *len >= buf.len() {
+                let Some(slot) = buf.get_mut(*len) else {
                     self.state = State::Ignore(Dropped::Unrecognized);
                     return;
-                }
-                buf[*len] = byte;
+                };
+                *slot = byte;
                 *len += 1;
             }
             State::Kitty(p) => {

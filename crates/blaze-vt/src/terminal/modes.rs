@@ -140,7 +140,7 @@ impl Mode {
     }
 
     pub const fn bit(self) -> u64 {
-        1 << self as u8
+        1 << self as usize
     }
 
     pub fn value(self) -> u16 {

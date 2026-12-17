@@ -100,22 +100,32 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         // Padding occupies wire bytes but consumes no effect storage.
         let symbols = data.strip_suffix(b"==").or_else(|| data.strip_suffix(b"=")).unwrap_or(data);
         let most = engine.decoded_len_most(symbols.len());
-        if most > caps.effect_bytes.min(u32::MAX as usize).saturating_sub(mark)
-            || bytes.try_reserve(most).is_err()
-        {
+        let Some(end) = mark.checked_add(most).filter(|&end| end <= caps.effect_bytes) else {
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
+            return;
+        };
+        if bytes.try_reserve(most).is_err() {
             self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
             return;
         }
-        bytes.resize(mark + most, 0);
-        let n = match engine.decode_into(data, &mut bytes[mark..]) {
-            Ok(n) => n,
-            Err(_) => {
+        bytes.resize(end, 0);
+        let Some(out) = bytes.get_mut(mark..) else {
+            bytes.truncate(mark);
+            return self.unsupported();
+        };
+        let n = match engine.decode_into(data, out) {
+            Ok(n) if n <= most => n,
+            Ok(_) | Err(_) => {
                 bytes.truncate(mark);
                 return self.unsupported();
             }
         };
+        let Some(contents) = super::Span::checked(mark, n, caps.effect_bytes) else {
+            bytes.truncate(mark);
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
+            return;
+        };
         bytes.truncate(mark + n);
-        let contents = super::Span { start: mark as u32, len: n as u32 };
         if !self.effects.push(Effect::ClipboardWrite { clipboard, contents }, caps.effects) {
             self.effects.bytes.truncate(mark);
             self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
@@ -240,17 +250,14 @@ fn local_path<'u>(url: &'u [u8], hostname: &[u8]) -> Option<(&'u [u8], bool)> {
         (url.strip_prefix(b"kitty-shell-cwd://")?, true)
     };
     let slash = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
-    let authority = &rest[..slash];
-    let path = &rest[slash..];
-    let host = match authority.iter().rposition(|&b| b == b'@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
+    let authority = rest.get(..slash)?;
+    let path = rest.get(slash..)?;
+    let host = authority.rsplit(|&b| b == b'@').next()?;
     // A MAC address host (uri.zig `mac_address`) keeps its colons; otherwise one is a port.
     let host = if is_mac_address(host) {
         host
     } else {
-        &host[..host.iter().position(|&b| b == b':').unwrap_or(host.len())]
+        host.split(|&b| b == b':').next()?
     };
     if host.is_empty() || !(host == b"localhost" || (!hostname.is_empty() && host == hostname)) {
         return None;
@@ -258,7 +265,7 @@ fn local_path<'u>(url: &'u [u8], hostname: &[u8]) -> Option<(&'u [u8], bool)> {
     let path = if raw {
         path
     } else {
-        &path[..path.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(path.len())]
+        path.split(|&b| b == b'?' || b == b'#').next()?
     };
     Some((path, raw))
 }
