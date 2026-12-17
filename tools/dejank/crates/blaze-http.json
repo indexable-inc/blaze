@@ -2,7 +2,7 @@
   "crate": "blaze-http",
   "status": "clean",
   "wave": 4,
-  "last_pr": 4057,
+  "last_pr": 4102,
   "fixed": [
     {
       "pr": 3913,
@@ -95,7 +95,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4102,
       "lane": "H229",
       "severity": "P0",
       "summary": "Validate HTTP/3 body lengths and CONNECT framing before delivery",

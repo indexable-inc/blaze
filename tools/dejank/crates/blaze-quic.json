@@ -2,7 +2,7 @@
   "crate": "blaze-quic",
   "status": "clean",
   "wave": 4,
-  "last_pr": 4057,
+  "last_pr": 4102,
   "fixed": [
     {
       "pr": 3913,
@@ -47,7 +47,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4102,
       "lane": "H229",
       "severity": "P0",
       "summary": "Enforce QUIC amplification, reset and key update constraints",

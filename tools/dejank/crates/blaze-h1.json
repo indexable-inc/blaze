@@ -2,7 +2,7 @@
   "crate": "blaze-h1",
   "status": "clean",
   "wave": 4,
-  "last_pr": 4057,
+  "last_pr": 4102,
   "fixed": [
     {
       "pr": 3913,
@@ -30,7 +30,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4102,
       "lane": "H229",
       "severity": "P0",
       "summary": "Share authority validation and enforce HTTP/1.1 whitespace rules",

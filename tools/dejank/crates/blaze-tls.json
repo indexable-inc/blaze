@@ -2,7 +2,7 @@
   "crate": "blaze-tls",
   "status": "clean",
   "wave": 4,
-  "last_pr": 4057,
+  "last_pr": 4102,
   "fixed": [
     {
       "pr": 3912,
@@ -64,7 +64,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4102,
       "lane": "H229",
       "severity": "P0",
       "summary": "Validate TLS key shares, Finished inputs, record sequences and certificate constraints",
