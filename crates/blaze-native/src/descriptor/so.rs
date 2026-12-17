@@ -23,7 +23,7 @@
 //! [`DescriptorError::Truncated`] naming the field, a value this reader refuses is
 //! [`DescriptorError::ElfField`] naming the field and holding what it held.
 
-use super::{DESCRIPTOR_BYTES, DescriptorError, LEN, field, segment_range};
+use super::{DESCRIPTOR_BYTES, DescriptorError, LEN, field, index, segment_range};
 
 const MAGIC: u32 = u32::from_le_bytes([0x7f, b'E', b'L', b'F']);
 const ELFCLASS64: u8 = 2;
@@ -46,12 +46,8 @@ const DATA: &[u8] = b".data";
 fn bytes<'f>(file: &'f [u8], at: u64, len: u64, what: &'static str) -> Result<&'f [u8], DescriptorError> {
     let truncated = DescriptorError::Truncated { what, at };
     let start = index(at, what)?;
-    let end = usize::try_from(at.checked_add(len).ok_or(truncated)?).map_err(|_| truncated)?;
+    let end = index(at.checked_add(len).ok_or(truncated)?, what)?;
     file.get(start..end).ok_or(truncated)
-}
-
-fn index(at: u64, what: &'static str) -> Result<usize, DescriptorError> {
-    usize::try_from(at).map_err(|_| DescriptorError::Truncated { what, at })
 }
 
 fn u8_at(file: &[u8], at: u64, what: &'static str) -> Result<u8, DescriptorError> {
@@ -216,12 +212,10 @@ pub(super) fn locate(file: &[u8]) -> Result<super::Data, DescriptorError> {
     let mut data: Option<u64> = None;
     for k in 1..h.shnum {
         let s = row(h.shoff, k, SHDR, "a section header")?;
-        let name = u64::from(u32_at(file, s, "a section's sh_name")?);
-        let err = DescriptorError::Truncated { what: "a section's sh_name", at: s };
-        let tail = names.get(usize::try_from(name).map_err(|_| err)?..).ok_or(err)?;
-        if tail.is_empty() {
-            return Err(DescriptorError::Truncated { what: "a section's sh_name", at: s });
-        }
+        let what = "a section's sh_name";
+        let err = DescriptorError::Truncated { what, at: s };
+        let Ok(name) = usize::try_from(u32_at(file, s, what)?) else { return Err(err) };
+        let tail = names.get(name..).filter(|tail| !tail.is_empty()).ok_or(err)?;
         if !tail.starts_with(DATA) || tail.get(DATA.len()) != Some(&0) {
             continue;
         }

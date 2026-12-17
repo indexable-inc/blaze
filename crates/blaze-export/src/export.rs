@@ -686,10 +686,8 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         sorted_export_symbols(program.exports, &[])?, move |v| v.drop_with(alloc),
     );
     let init_plan = InitPlan::for_export(program, start.tls_init, platform, sections, pinned_exports.as_slice())?;
-    let count = combined_count::<Member<'_>>(program.functions.len(), start.records.len(), "export members")?;
     let mut members = LinearGuard::new(
-        Vec::<Member<'_>>::try_with_capacity(count)
-            .map_err(|cause| ExportError::Allocation { what: "export members", cause })?,
+        combined_vec::<Member<'_>>(program.functions.len(), start.records.len(), "export members")?,
         move |v| v.drop_with(alloc));
     for f in program.functions {
         members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
@@ -1071,10 +1069,8 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
         .or(tls_init_sym)
         .ok_or(ExportError::NoEntry { symbol: main_of(program.entry) })?;
 
-    let count = combined_count::<Member<'_>>(program.functions.len(), usize::from(tls_init_rec.is_some()), "export members")?;
     let mut members = LinearGuard::new(
-        Vec::<Member<'_>>::try_with_capacity(count)
-            .map_err(|cause| ExportError::Allocation { what: "export members", cause })?,
+        combined_vec::<Member<'_>>(program.functions.len(), usize::from(tls_init_rec.is_some()), "export members")?,
         move |v| v.drop_with(alloc));
     for f in program.functions {
         members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
@@ -1394,28 +1390,32 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     })
 }
 
-fn combined_count<T>(a: usize, b: usize, what: &'static str) -> Result<usize, ExportError> {
+fn combined_vec<T>(a: usize, b: usize, what: &'static str) -> Result<Vec<T>, ExportError> using alloc: Alloc<'_> {
     let count = a.checked_add(b).ok_or(ExportError::TooLarge { what, len: u64::MAX })?;
-    core::alloc::Layout::array::<T>(count)
-        .map(|_| count)
-        .map_err(|_| ExportError::TooLarge { what, len: usize_to_u64(count) })
+    Vec::try_with_capacity(count).map_err(|cause| ExportError::Allocation { what, cause })
 }
 
 #[cfg(test)]
 #[test]
-fn combined_count_rejects_count_and_allocation_overflow() {
-    assert!(combined_count::<u8>(usize::MAX, 1, "count").is_err());
-    assert!(combined_count::<Symbol>(usize::MAX / 2, 0, "layout").is_err());
-    assert_eq!(combined_count::<Symbol>(1, 2, "layout"), Ok(3));
+fn combined_vec_rejects_count_and_allocation_overflow() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let count = combined_vec::<u8>(usize::MAX, 1, "count").map(move |v| v.drop_with(alloc));
+        assert!(matches!(count, Err(ExportError::TooLarge { .. })));
+        let layout = combined_vec::<Symbol>(usize::MAX / 2, 0, "layout").map(move |v| v.drop_with(alloc));
+        assert!(matches!(layout, Err(ExportError::Allocation {
+            cause: blaze_own::AllocFailure::CapacityOverflow { .. }, ..
+        })));
+        let symbols = LinearGuard::new(combined_vec::<Symbol>(1, 2, "layout").unwrap(), move |v| v.drop_with(alloc));
+        assert!(symbols.capacity() >= 3);
+    }
 }
 
 fn sorted_export_symbols(
     exports: &[CExport<'_>],
     exported_symbols: &[(&str, Symbol)],
 ) -> Result<Vec<Symbol>, ExportError> using alloc: Alloc<'_> {
-    let count = combined_count::<Symbol>(exports.len(), exported_symbols.len(), "export symbols")?;
-    let mut symbols = Vec::try_with_capacity(count)
-        .map_err(|cause| ExportError::Allocation { what: "export symbols", cause })?;
+    let mut symbols = combined_vec::<Symbol>(exports.len(), exported_symbols.len(), "export symbols")?;
     for export in exports {
         symbols.push(export.symbol);
     }

@@ -982,7 +982,7 @@ fn chained_par<'n, R: ExportRunner>(
     };
     let mut all_imports = LinearGuard::new(CapVec::try_with_capacity(count).map_err(|cause| ExportError::Allocation { what: "Mach-O tables", cause })?, move |v| v.drop_with(alloc));
     for &k in kept.iter() {
-        let Some(imp) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+        let Some(imp) = laid.imports.get(usize_of(u64::from(k), "a program import index")?) else {
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
         };
         let (lead, name) = macho_sym_parts(imp.name);
@@ -1644,42 +1644,30 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let mut local_strx = LinearGuard::new(CapVec::try_with_capacity(n_local).map_err(|cause| ExportError::Allocation { what: "Mach-O tables", cause })?, move |v| v.drop_with(alloc));
     let mut extdef_strx = LinearGuard::new(CapVec::try_with_capacity(n_extdef).map_err(|cause| ExportError::Allocation { what: "Mach-O tables", cause })?, move |v| v.drop_with(alloc));
     let mut import_strx = LinearGuard::new(CapVec::try_with_capacity(n_undef).map_err(|cause| ExportError::Allocation { what: "Mach-O tables", cause })?, move |v| v.drop_with(alloc));
+    let next_strx = |at: u32, name_len: usize, extra: usize| {
+        let what = "the Mach-O string table";
+        let overflow = ExportError::TooLarge { what, len: u64::from(at) };
+        let len = name_len.checked_add(extra).ok_or(overflow)?;
+        let step = u32::try_from(len)
+            .map_err(|cause| ExportError::Integer { cause, what, len: usize_to_u64(len) })?;
+        at.checked_add(step).ok_or(overflow)
+    };
     let mut strx = 2u32;
     for &(_name, slen, _has_nul, _value) in local_syms.iter() {
         local_strx.push(strx);
-        let step = slen
-            .checked_add(2)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
-        strx = strx
-            .checked_add(step)
-            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+        strx = next_strx(strx, slen, 2)?;
     }
     for exp in dylib_exports {
         extdef_strx.push(strx);
-        let step = exp
-            .name
-            .len()
-            .checked_add(1)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
-        strx = strx
-            .checked_add(step)
-            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+        strx = next_strx(strx, exp.name.len(), 1)?;
     }
     for &k in kept_imports.iter() {
-        let Some(import) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+        let Some(import) = laid.imports.get(usize_of(u64::from(k), "a program import index")?) else {
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
         };
         let (lead, nb) = macho_sym_parts(import.name);
         import_strx.push(strx);
-        let total = lead.len().saturating_add(nb.len()).saturating_add(1);
-        let step = u32::try_from(total)
-            .ok()
-            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
-        strx = strx
-            .checked_add(step)
-            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+        strx = next_strx(strx, nb.len(), lead.len() + 1)?;
     }
     let strtab_raw_len = usize::try_from(strx)
         .map_err(|cause| ExportError::Integer { cause, what: "the Mach-O string table", len: u64::from(strx) })?;
@@ -1777,10 +1765,14 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let undef_base = n_local.saturating_add(n_extdef);
     for row in import_row_of.iter() {
         let entry = match *row {
-            Some(r) => undef_base
-                .checked_add(usize_of(u64::from(r), "the indirect symbol table index")?)
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or(ExportError::TooLarge { what: "the indirect symbol table index", len: u64::MAX })?,
+            Some(r) => {
+                let what = "the indirect symbol table index";
+                let index = undef_base
+                    .checked_add(usize_of(u64::from(r), what)?)
+                    .ok_or(ExportError::TooLarge { what, len: u64::MAX })?;
+                u32::try_from(index)
+                    .map_err(|cause| ExportError::Integer { cause, what, len: usize_to_u64(index) })?
+            }
             None => INDIRECT_SYMBOL_LOCAL,
         };
         bytes::u32(&mut link, entry);
@@ -1802,10 +1794,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         splits.push(0);
         for c in 1..num_chunks {
             let sym_i = c * STRTAB_CHUNK_SYMS;
-            let off = local_strx
-                .get(sym_i)
-                .and_then(|&v| usize::try_from(v).ok())
-                .and_then(|v| v.checked_sub(2))
+            let at = *local_strx.get(sym_i).ok_or(bad_table)?;
+            let off = usize_of(u64::from(at), "Mach-O local string table offset")?
+                .checked_sub(2)
                 .ok_or(bad_table)?;
             splits.push(off);
         }
@@ -1854,7 +1845,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         append(&[0])?;
     }
     for &k in kept_imports.iter() {
-        let Some(import) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+        let Some(import) = laid.imports.get(usize_of(u64::from(k), "a program import index")?) else {
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
         };
         let (lead, nb) = macho_sym_parts(import.name);

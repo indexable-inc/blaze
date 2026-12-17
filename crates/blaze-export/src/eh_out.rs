@@ -205,7 +205,9 @@ impl Outside<'_, '_> {
                 let offset = u64::from(encoding & DWARF_OFFSET);
                 let at = table_end(base, offset, 1)?;
                 let invalid = ExportError::Native(MergeError::Shape { what: "compact unwind offset names no native FDE", at });
-                let index = self.image.frames.binary_search_by_key(&at, |frame| frame.at).map_err(|_| invalid)?;
+                let Ok(index) = self.image.frames.binary_search_by_key(&at, |frame| frame.at) else {
+                    return Err(invalid);
+                };
                 let frame = self.image.frames.get(index).ok_or(invalid)?;
                 if frame.start != r.start {
                     return Err(invalid);
@@ -262,14 +264,12 @@ impl Outside<'_, '_> {
             let minus = map(p.minus)?;
             match p.width {
                 4 => {
-                    let word: &mut [u8; 4] = field.try_into().map_err(|_| invalid)?;
-                    *word = rel32(to, minus, "a native eh_frame pointer past 32 bits once moved")?;
+                    field.copy_from_slice(&rel32(to, minus, "a native eh_frame pointer past 32 bits once moved")?);
                 }
                 8 => {
                     let value = i64::try_from(i128::from(to) - i128::from(minus))
                         .map_err(|cause| ExportError::Integer { cause, what: "native eh_frame pointer", len: to.abs_diff(minus) })?;
-                    let word: &mut [u8; 8] = field.try_into().map_err(|_| invalid)?;
-                    *word = value.to_le_bytes();
+                    field.copy_from_slice(&value.to_le_bytes());
                 }
                 _ => return Err(invalid),
             }

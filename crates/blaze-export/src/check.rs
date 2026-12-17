@@ -289,8 +289,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                     field(debug_line.is_none(), "duplicate __DWARF,__debug_line", at)?;
                     debug_line = Some(line);
                 }
-                let name = file_bytes(command, 8, 16, "segment name")?.try_into()
-                    .map_err(|_| CheckError::Bounds { what: "segment name", at })?;
+                let mut name = [0; 16];
+                name.copy_from_slice(file_bytes(command, 8, 16, "segment name")?);
                 let seg = MSeg {
                     name,
                     vm: r64(file, at + 24, "vmaddr")?,
@@ -369,8 +369,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
             0x26 => starts = Some((u64::from(r32(file, at + 8, "dataoff")?), u64::from(r32(file, at + 12, "datasize")?))),
             0x1B => {
                 field(uuid.is_none(), "duplicate LC_UUID", at)?;
-                let id: [u8; 16] = file_bytes(file, at + 8, 16, "uuid")?.try_into()
-                    .map_err(|_| CheckError::Bounds { what: "uuid", at })?;
+                let mut id = [0; 16];
+                id.copy_from_slice(file_bytes(file, at + 8, 16, "uuid")?);
                 uuid = Some(id);
             }
             0x2 => {

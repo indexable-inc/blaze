@@ -165,12 +165,9 @@ impl fmt::Display for OverlayApplyError {
             OverlayApplyError::AbiHashMismatch { symbol, expected, actual } => {
                 let mut exp_hex = [0u8; 16];
                 let mut act_hex = [0u8; 16];
-                let exp_short = <&[u8; 8]>::try_from(expected.get(..8).ok_or(fmt::Error)?)
-                    .map_err(|_| fmt::Error)?;
-                let act_short = <&[u8; 8]>::try_from(actual.get(..8).ok_or(fmt::Error)?)
-                    .map_err(|_| fmt::Error)?;
-                let exp_s = blaze_hex::encode_array_str::<8, 16>(exp_short, &mut exp_hex);
-                let act_s = blaze_hex::encode_array_str::<8, 16>(act_short, &mut act_hex);
+                let prefix = |[a, b, c, d, e, f, g, h, ..]: [u8; 32]| [a, b, c, d, e, f, g, h];
+                let exp_s = blaze_hex::encode_array_str::<8, 16>(&prefix(expected), &mut exp_hex);
+                let act_s = blaze_hex::encode_array_str::<8, 16>(&prefix(actual), &mut act_hex);
                 write!(
                     f,
                     "BZOV01 ABI hash mismatch for symbol {symbol}: overlay expects {exp_s}.., baseline binary has {act_s}.."
@@ -980,17 +977,15 @@ fn plan_overlay<'a>(
             .get_mut(off..)
             .and_then(|tail| tail.get_mut(..16))
             .ok_or(OverlayApplyError::AddressOverflow { what: "veneer slice" })?;
-        let slice = <&mut [u8; 16]>::try_from(slice)
-            .map_err(|_| OverlayApplyError::AddressOverflow { what: "veneer length" })?;
-        emit_abs64_veneer(slice, veneer.target_addr, x86);
+        slice.copy_from_slice(&abs64_veneer(veneer.target_addr, x86));
     }
 
     Ok(OverlayPlan { slab_len: total_slab_len, veneer_count, buffers })
 }
 
-fn emit_abs64_veneer(out: &mut [u8; 16], target_abs_addr: u64, is_x86_64: bool) {
+fn abs64_veneer(target_abs_addr: u64, is_x86_64: bool) -> [u8; 16] {
     let [a, b, c, d, e, f, g, h] = target_abs_addr.to_le_bytes();
-    *out = if is_x86_64 {
+    if is_x86_64 {
         // jmp qword ptr [rip + 0]; .quad target_abs_addr; int3; int3
         [0xFF, 0x25, 0, 0, 0, 0, a, b, c, d, e, f, g, h, 0xCC, 0xCC]
     } else {
@@ -998,7 +993,7 @@ fn emit_abs64_veneer(out: &mut [u8; 16], target_abs_addr: u64, is_x86_64: bool) 
         let [i, j, k, l] = A64_LDR_X16_LITERAL_8.to_le_bytes();
         let [m, n, o, p] = A64_BR_X16.to_le_bytes();
         [i, j, k, l, m, n, o, p, a, b, c, d, e, f, g, h]
-    };
+    }
 }
 
 struct Reader<'a> {
@@ -1029,8 +1024,9 @@ impl<'a> Reader<'a> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], OverlayCodecError> {
-        let bytes = self.take(N)?;
-        bytes.try_into().map_err(|_| OverlayCodecError::Truncated { need: N, have: bytes.len() })
+        let mut field = [0; N];
+        field.copy_from_slice(self.take(N)?);
+        Ok(field)
     }
 
     fn u16(&mut self) -> Result<u16, OverlayCodecError> {

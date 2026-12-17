@@ -380,8 +380,30 @@
     "H294 reviewed all 35 source files and found no workspace API mismatch against origin/main. H250 uses is_some_and. Signing, DWARF, ICF and the ELF and Mach-O writers forbid unsafe code locally and use sibling modules directly. Exporter adapters still supply layout and runner types. No unsafe code found in src. Static review only, without compilation or tests.",
     "H324 reviewed all 35 source files, including test code for Stage-0 compatibility. Static review found no production panic calls, unchecked indexing, lossy integer casts, unordered map output or finite-enum wildcard arms. The crate and all five format and algorithm boundaries forbid unsafe code. Public APIs are unchanged. Compilation and runtime behavior were not verified.",
     "H354 moved decoded DWARF line ranges to cap::Vec and removed the remaining integer casts from export code and tests. The public decoder signature and signing, DWARF and ICF boundaries are unchanged. No compilation or tests ran.",
-    "H379 fixed 20 of 39 wildcard map_err sites. The other 19 translate payload-free conversions, layout size failures or search misses. Six of 31 let _ sites discarded formatting results. The warmup export already handled errors and set_slot_abi_hash returns bool. Source review covered default and native paths, without compilation or tests."
+    "H379 fixed 20 of 39 wildcard map_err sites. The other 19 translate payload-free conversions, layout size failures or search misses. Six of 31 let _ sites discarded formatting results. The warmup export already handled errors and set_slot_abi_hash returns bool. Source review covered default and native paths, without compilation or tests.",
+    "H403 switched all five native merge library cleanups to drop_with_alloc_elems while keeping Merged::free and MergedElf::free. Checked field widths and explicit search misses replace redundant error conversions. Mach-O string table narrowing retains the conversion cause and length."
   ],
+  "h403_audit": {
+    "wildcard_map_err": 19,
+    "wildcard_map_err_after": 0,
+    "wildcard_map_err_by_file": {
+      "check.rs": 2,
+      "dwarf.rs": 1,
+      "eh_out.rs": 3,
+      "export.rs": 1,
+      "flat_pic.rs": 4,
+      "inplace_patch.rs": 1,
+      "native_merge.rs": 1,
+      "native_so.rs": 1,
+      "overlay.rs": 4,
+      "pe.rs": 1
+    },
+    "free_with_each": 5,
+    "free_with_each_after": 0,
+    "legacy_production_vec": 0,
+    "extraction_crate_or_super_refs_added": 0,
+    "verification": "static only"
+  },
   "h379_audit": {
     "wildcard_map_err": 39,
     "wildcard_map_err_after": 19,

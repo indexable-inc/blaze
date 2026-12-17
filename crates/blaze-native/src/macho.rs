@@ -295,9 +295,10 @@ fn read_section<'a>(
         | SectionKind::EhFrame | SectionKind::CompactUnwind | SectionKind::ExceptTable | SectionKind::Skip
         | SectionKind::Other => slice(bytes, file_offset, index(size, at + 40)?)?,
     };
-    let number = u32::try_from(sections.len()).map_err(|_| ReadError::Malformed { what: "too many mach-o sections", at: at32(at) })?;
+    // `n_sect` is one byte and counts from 1: a 256th section could not be named.
+    let number = u32::try_from(sections.len())
+        .map_err(|cause| ReadError::Integer { what: "mach-o section index", at: at32(at), cause })?;
     if number >= 255 {
-        // `n_sect` is one byte and counts from 1: a 256th section could not be named.
         return Err(ReadError::Malformed { what: "more than 255 mach-o sections (n_sect is one byte)", at: at32(at) });
     }
     if !contents.is_empty() {
@@ -663,10 +664,14 @@ fn point_of(reloc: &Reloc, symbols: &[Symbol<'_>], what: &'static str) -> Result
     let malformed = ReadError::Malformed { what, at: reloc.offset };
     let (section, base) = match reloc.to {
         RelocTo::Section(s) => (s, 0u64),
-        RelocTo::Symbol(k) => match symbols.get(usize::try_from(k).map_err(|_| malformed)?).map(|s| s.def) {
-            Some(Def::In { section, offset }) => (section, offset),
-            Some(Def::Undefined | Def::Common { .. } | Def::Absolute(_)) | None => return Err(malformed),
-        },
+        RelocTo::Symbol(k) => {
+            let i = usize::try_from(k)
+                .map_err(|cause| ReadError::Integer { what: "relocation symbol index", at: reloc.offset, cause })?;
+            match symbols.get(i).map(|s| s.def) {
+                Some(Def::In { section, offset }) => (section, offset),
+                Some(Def::Undefined | Def::Common { .. } | Def::Absolute(_)) | None => return Err(malformed),
+            }
+        }
     };
     let offset = base.checked_add_signed(reloc.addend).ok_or(malformed)?;
     Ok(Point { section, offset })
@@ -692,7 +697,8 @@ fn read_compact_unwind(section: &Section<'_>, sections: &[Section<'_>], relocs: 
     };
     let section_size = |point: Point, row_at: u32| -> Result<u64, ReadError> {
         let invalid = ReadError::Malformed { what: "compact unwind pointer names no section", at: row_at };
-        let i = usize::try_from(point.section).map_err(|_| invalid)?;
+        let i = usize::try_from(point.section)
+            .map_err(|cause| ReadError::Integer { what: "compact unwind section index", at: row_at, cause })?;
         Ok(sections.get(i).ok_or(invalid)?.size)
     };
     for row in 0..section.bytes.len() / COMPACT_UNWIND_ROW {

@@ -441,7 +441,9 @@ impl<'r> Reader<'r> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], DwarfError> {
-        self.take(N)?.try_into().map_err(|_| DwarfError::Invalid("invalid DWARF field width"))
+        let mut field = [0; N];
+        field.copy_from_slice(self.take(N)?);
+        Ok(field)
     }
 
     fn byte(&mut self) -> Result<u8, DwarfError> {

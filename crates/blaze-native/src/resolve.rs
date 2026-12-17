@@ -151,10 +151,12 @@ pub enum ResolveError<'a> {
     Library { name: &'a str, resolved_for: Platform },
     /// An allocation was refused.
     Alloc(AllocFailure),
-    /// A length or table index exceeds its representation.
+    /// A length computation overflowed.
     Overflow { what: &'static str },
+    /// A table index or count cannot be represented.
+    Integer { what: &'static str, cause: core::num::TryFromIntError },
     /// Adding this input would exceed a 32-bit index in the plan.
-    InputOverflow { from: Origin<'a>, what: &'static str },
+    InputOverflow { from: Origin<'a>, what: &'static str, cause: core::num::TryFromIntError },
     /// An internal reference does not identify a record in the expected table.
     Inconsistent { table: &'static str },
 }
@@ -374,8 +376,8 @@ impl<'i, 'a> Resolver<'i, 'a> {
     fn read_inputs(&mut self, eager: &mut Vec<u32>) -> Result<(), ResolveError<'a>> using alloc: Alloc<'a> {
         let inputs = self.inputs;
         for (index, input) in inputs.iter().enumerate() {
-            let limit = |what| ResolveError::InputOverflow { from: input.from, what };
-            let input_index = u32::try_from(index).map_err(|_| limit("input index"))?;
+            let limit = |what| move |cause| ResolveError::InputOverflow { from: input.from, what, cause };
+            let input_index = u32::try_from(index).map_err(limit("input index"))?;
             match input.kind {
                 InputKind::Object => {
                     let object = object::read(self.platform, input.bytes).map_err(|why| ResolveError::Read {
@@ -390,14 +392,14 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     let archive = ar::read(input.bytes).map_err(|why| ResolveError::Ar { from: input.from, why })?;
                     let archive = LinearGuard::new(archive, |archive| archive.drop_with(alloc));
                     for (position, member) in archive.members.iter().enumerate() {
-                        let member_index = u32::try_from(position).map_err(|_| limit("archive member index"))?;
+                        let member_index = u32::try_from(position).map_err(limit("archive member index"))?;
                         let object = object::read(self.platform, member.bytes).map_err(|why| ResolveError::Read {
                             from: input.from,
                             member: member.name,
                             why,
                         })?;
                         let object = LinearGuard::new(object, |object| object.drop_with(alloc));
-                        let slot = u32::try_from(self.slots.len()).map_err(|_| limit("slot index"))?;
+                        let slot = u32::try_from(self.slots.len()).map_err(limit("slot index"))?;
                         if whole {
                             eager.try_push(slot).map_err(|e| ResolveError::Alloc(e.why))?;
                         } else {
@@ -421,7 +423,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
 
     fn add_slot(&mut self, slot: Slot<'a>, from: Origin<'a>) -> Result<u32, ResolveError<'a>> using alloc: Alloc<'_> {
         let slot = LinearGuard::new(slot, |slot| slot.drop_with(alloc));
-        let index = u32::try_from(self.slots.len()).map_err(|_| ResolveError::InputOverflow { from, what: "slot index" })?;
+        let index = u32::try_from(self.slots.len()).map_err(|cause| ResolveError::InputOverflow { from, what: "slot index", cause })?;
         self.slots.try_push(LinearGuard::dismiss(slot)).map_err(|refused| {
             refused.value.drop_with(alloc);
             ResolveError::Alloc(refused.why)
@@ -451,17 +453,20 @@ impl<'i, 'a> Resolver<'i, 'a> {
         let Resolver { platform, inputs, slots, rust, names, name_order, groups, queue, plan, .. } = self;
         let Plan { objects, dropped, .. } = plan;
         // `slot` came from `add_slot` (the lazy table or the eager list): always in range.
-        let slot = usize::try_from(slot).map_err(|_| ResolveError::Overflow { what: "slot index" })?;
+        let slot = usize::try_from(slot).map_err(|cause| ResolveError::Integer { what: "slot index", cause })?;
         let entry = slots.get_mut(slot).ok_or(ResolveError::Inconsistent { table: "slots" })?;
-        let input_index = usize::try_from(entry.input).map_err(|_| ResolveError::Overflow { what: "input index" })?;
+        let input_index = usize::try_from(entry.input).map_err(|cause| ResolveError::Integer { what: "input index", cause })?;
         let from = inputs.get(input_index).ok_or(ResolveError::Inconsistent { table: "inputs" })?.from;
         let Some(object) = entry.object.take() else {
             return Ok(());
         };
         let (input, member, name) = (entry.input, entry.member, entry.name);
-        let Ok(index) = u32::try_from(objects.len()) else {
-            object.drop_with(alloc);
-            return Err(ResolveError::InputOverflow { from, what: "object index" });
+        let index = match u32::try_from(objects.len()) {
+            Ok(index) => index,
+            Err(cause) => {
+                object.drop_with(alloc);
+                return Err(ResolveError::InputOverflow { from, what: "object index", cause });
+            }
         };
         objects.try_push(Pulled { input, member, name, object }).map_err(|refused| {
             refused.value.drop_with(alloc);
@@ -524,10 +529,10 @@ impl<'i, 'a> Resolver<'i, 'a> {
             if rust.contains_key(&name) {
                 return Err(ResolveError::RustAndNative { name, from });
             }
-            let symbol_index = u32::try_from(position).map_err(|_| ResolveError::Read {
+            let symbol_index = u32::try_from(position).map_err(|cause| ResolveError::Read {
                 from,
-                member: name,
-                why: ReadError::Malformed { what: "more than u32::MAX symbols in one object", at: 0 },
+                member: entry.name,
+                why: ReadError::Integer { what: "symbol index", at: 0, cause },
             })?;
             let new = Definition { object: index, symbol: symbol_index, strength, from };
             let state = name_state(names, name_order, name)?;
@@ -656,9 +661,9 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     // bounded when the object and its section headers were read.
                     if !indexed {
                         for (o, pulled) in objects.iter().enumerate() {
-                            let o = u32::try_from(o).map_err(|_| ResolveError::Overflow { what: "object index" })?;
+                            let o = u32::try_from(o).map_err(|cause| ResolveError::Integer { what: "object index", cause })?;
                             for (s, sec) in pulled.object.sections.iter().enumerate() {
-                                let s = u32::try_from(s).map_err(|_| ResolveError::Overflow { what: "section index" })?;
+                                let s = u32::try_from(s).map_err(|cause| ResolveError::Integer { what: "section index", cause })?;
                                 if dropped.binary_search(&(o, s)).is_err() {
                                     let key = (sec.segment, sec.name);
                                     sections.try_get_or_insert_with(&key, |k| (*k, ())).map_err(ResolveError::Alloc)?;
@@ -699,7 +704,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
             }
         }
         // Words and imports are disjoint subsequences of this 32-bit index space.
-        u32::try_from(names.len()).map_err(|_| ResolveError::Overflow { what: "name count" })?;
+        u32::try_from(names.len()).map_err(|cause| ResolveError::Integer { what: "name count", cause })?;
         names.sort_unstable_by(|a, b| a.0.cmp(b.0));
         words.sort_unstable();
         imports.sort_unstable();

@@ -80,6 +80,8 @@ impl Layout {
 pub enum LayoutError<'a> {
     /// An alignment, image extent or table field exceeds its representation.
     Overflow,
+    /// A layout field cannot be represented in its destination integer type.
+    Integer { what: &'static str, cause: core::num::TryFromIntError },
     Section { from: Origin<'a>, segment: &'a [u8], name: &'a [u8] },     // SectionKind::Other
     TermFunctions { from: Origin<'a> }, TlsLocalExec { from: Origin<'a> },
     RustDirectAddress { name: &'a [u8], from: Origin<'a> },
@@ -279,17 +281,17 @@ fn push<T>(v: &mut Vec<T>, value: T) -> Result<(), AllocFailure> using alloc: Al
 
 #[blaze::pure]
 fn index32<'a>(i: usize) -> Result<u32, LayoutError<'a>> {
-    u32::try_from(i).map_err(|_| LayoutError::Overflow)
+    u32::try_from(i).map_err(|cause| LayoutError::Integer { what: "32-bit index", cause })
 }
 
 #[blaze::pure]
 fn slot<'a>(i: u32) -> Result<usize, LayoutError<'a>> {
-    usize::try_from(i).map_err(|_| LayoutError::Overflow)
+    usize::try_from(i).map_err(|cause| LayoutError::Integer { what: "host slot index", cause })
 }
 
 #[blaze::pure]
 fn index64<'a>(i: usize) -> Result<u64, LayoutError<'a>> {
-    u64::try_from(i).map_err(|_| LayoutError::Overflow)
+    u64::try_from(i).map_err(|cause| LayoutError::Integer { what: "64-bit index", cause })
 }
 
 #[blaze::pure]
@@ -674,14 +676,14 @@ impl<'p, 'a> Lay<'p, 'a> {
 
         let plan = self.plan;
         // Bound object, section and flattened indices before subsequent passes narrow them.
-        u32::try_from(plan.objects.len()).map_err(|_| LayoutError::Overflow)?;
+        index32(plan.objects.len())?;
         let mut end = 0u32;
         for (o, pulled) in plan.objects.iter().enumerate() {
             if self.inputs.get(slot(pulled.input)?).is_none() {
                 return Err(LayoutError::Overflow);
             }
             let obj = &pulled.object;
-            let count = u32::try_from(obj.sections.len()).map_err(|_| LayoutError::Overflow)?;
+            let count = index32(obj.sections.len())?;
             let first = end;
             end = first.checked_add(count).ok_or(LayoutError::Overflow)?;
             push(&mut self.first, first)?;
@@ -881,10 +883,12 @@ impl<'p, 'a> Lay<'p, 'a> {
             return Ok(None);
         }
         let origin = self.origin(o)?;
-        let shift = i64::try_from(i128::from(r.offset) - i128::from(from)).map_err(|_| LayoutError::Unwind {
-            from: origin,
-            why: "an eh_frame delta whose place minus symbol exceeds a signed 64-bit offset",
-        })?;
+        let Ok(shift) = i64::try_from(i128::from(r.offset) - i128::from(from)) else {
+            return Err(LayoutError::Unwind {
+                from: origin,
+                why: "an eh_frame delta whose place minus symbol exceeds a signed 64-bit offset",
+            });
+        };
         let addend = r.addend.checked_add(shift).ok_or_else(|| LayoutError::Unwind {
             from: origin,
             why: "an eh_frame delta whose adjusted addend exceeds a signed 64-bit offset",
@@ -947,7 +951,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                     }
                     let piece = |out: u32, primary: bool, cie: bool| Piece { object: o, section: s, start: at, len, out, primary, cie };
                     let merged_full = fail("merged eh_frame exceeds the 32-bit section offset limit");
-                    let next = u32::try_from(self.eh.len()).map_err(|_| merged_full)?;
+                    let Ok(next) = u32::try_from(self.eh.len()) else { return Err(merged_full) };
                     if id == 0 {
                         let out = if mine.iter().any(|r| matches!(r.kind, RelocKind::Delta32 { .. } | RelocKind::Delta64 { .. })) {
                             // A position-dependent pair cannot be shared.
@@ -995,8 +999,9 @@ impl<'p, 'a> Lay<'p, 'a> {
                         } else {
                             return Err(fail("an FDE's pc_begin relocation is not a 32- or 64-bit pointer"));
                         };
-                        let range = u32::try_from(range.ok_or(fail("an FDE's pc_range is past its record"))?)
-                            .map_err(|_| fail("an FDE's pc_range exceeds the 32-bit limit"))?;
+                        let Ok(range) = u32::try_from(range.ok_or(fail("an FDE's pc_range is past its record"))?) else {
+                            return Err(fail("an FDE's pc_range exceeds the 32-bit limit"));
+                        };
                         let out = next;
                         out.checked_add(len).ok_or(merged_full)?;
                         let pointer = (out + 4).checked_sub(cie).ok_or(fail("an FDE's merged CIE is after its pointer"))?.to_le_bytes();
@@ -1313,7 +1318,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
             Target::Common { entry, offset } => {
-                let k = self.commons.binary_search_by_key(&entry, |c| c.0).map_err(|_| none())?;
+                let Ok(k) = self.commons.binary_search_by_key(&entry, |c| c.0) else { return Err(none()) };
                 add(self.commons.get(k).ok_or_else(none)?.1, offset).ok_or(LayoutError::Overflow)
             }
             Target::Linker { entry, offset } => add(self.linker_at(entry, o)?, offset).ok_or(LayoutError::Overflow),
@@ -1524,7 +1529,11 @@ impl<'p, 'a> Lay<'p, 'a> {
             let o = index32(o)?;
             let from = self.origin(o)?;
             for row in pulled.object.unwind.iter() {
-                let function = Target::Place { object: o, section: row.function.section, offset: i64::try_from(row.function.offset).map_err(|_| LayoutError::Overflow)? };
+                let function = Target::Place {
+                    object: o,
+                    section: row.function.section,
+                    offset: i64::try_from(row.function.offset).map_err(|cause| LayoutError::Integer { what: "unwind function offset", cause })?,
+                };
                 let start = self.address(function, o, b"")?;
                 push(&mut covered, function)?;
                 let mut encoding = row.encoding;
@@ -1550,14 +1559,18 @@ impl<'p, 'a> Lay<'p, 'a> {
                         } else if let Target::Rust { word } = t {
                             (1u64 << 31) + u64::from(word)
                         } else {
-                            index64(self.cells.binary_search(&Cell::Plain(t)).map_err(|_| no_cell)?)?
+                            let Ok(k) = self.cells.binary_search(&Cell::Plain(t)) else { return Err(no_cell) };
+                            index64(k)?
                         };
                         Some(cell)
                     }
                 };
                 let lsda = match row.lsda {
                     None => None,
-                    Some(l) if real => Some(self.address(Target::Place { object: o, section: l.section, offset: i64::try_from(l.offset).map_err(|_| LayoutError::Overflow)? }, o, b"")?),
+                    Some(l) if real => {
+                        let offset = i64::try_from(l.offset).map_err(|cause| LayoutError::Integer { what: "LSDA offset", cause })?;
+                        Some(self.address(Target::Place { object: o, section: l.section, offset }, o, b"")?)
+                    }
                     Some(_) => Some(0),
                 };
                 push(rows, (Row { start, length: row.length, encoding, personality, lsda }, o))?;
@@ -1615,7 +1628,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
                 // The merge already counted the retained FDEs. Their pc_begin fields
                 // still contain unrelocated addends, not image-relative addresses.
-                let count = u32::try_from(self.fdes.len()).map_err(|_| LayoutError::Overflow)?;
+                let count = index32(self.fdes.len())?;
                 Ok(unwind::header_size(count))
             }
         }
@@ -1631,7 +1644,7 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     fn get32(&self, at: u64) -> Result<u32, LayoutError<'a>> {
         let offset = at.checked_sub(self.image.file_start).ok_or(LayoutError::Overflow)?;
-        let i = usize::try_from(offset).map_err(|_| LayoutError::Overflow)?;
+        let i = usize::try_from(offset).map_err(|cause| LayoutError::Integer { what: "file offset", cause })?;
         rd32(&self.image.bytes, i).ok_or(LayoutError::Overflow)
     }
 
@@ -1809,8 +1822,9 @@ impl<'p, 'a> Lay<'p, 'a> {
                     self.put32(place, v).ok_or(LayoutError::Overflow)?;
                     4
                 } else {
-                    let delta = i64::try_from(i128::from(to) - i128::from(minus))
-                        .map_err(|_| far(self, Reach::Distance { place: minus, to }))?;
+                    let Ok(delta) = i64::try_from(i128::from(to) - i128::from(minus)) else {
+                        return Err(far(self, Reach::Distance { place: minus, to }));
+                    };
                     self.put64(place, u64::from_ne_bytes(delta.to_ne_bytes())).ok_or(LayoutError::Overflow)?;
                     8
                 };
@@ -1843,7 +1857,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 let patched = match branch(i, place, dest, bits, shift) {
                     Some(p) => p,
                     None if r.kind == RelocKind::Branch26 => {
-                        let k = self.veneers.binary_search(&dest).map_err(|_| far(self, Reach::NoCell))?;
+                        let Ok(k) = self.veneers.binary_search(&dest) else { return Err(far(self, Reach::NoCell)) };
                         let veneer = row_at(self.veneers_at, STUB_LEN, k)?;
                         branch(i, place, veneer, bits, shift).ok_or_else(|| far(self, Reach::Distance { place, to: veneer }))?
                     }
@@ -2061,7 +2075,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
 
     // The writable segment, on a new page.
     // Layout::platform admitted only the three known power-of-two page sizes.
-    let page_log2 = u8::try_from(layout.page.trailing_zeros()).map_err(|_| LayoutError::Overflow)?;
+    let page_log2 = u8::try_from(layout.page.trailing_zeros()).map_err(|cause| LayoutError::Integer { what: "page alignment", cause })?;
     let got_at = align(at, page_log2)?;
     let mut cell = got_at;
     let mut k = 0;
@@ -2088,7 +2102,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     let name_rows = NAME_ROW_LEN * u64::from(words);
     let mut names_len = name_rows;
     for w in plan.words.iter() {
-        let offset = u32::try_from(names_len).map_err(|_| LayoutError::Overflow)?;
+        let offset = u32::try_from(names_len).map_err(|cause| LayoutError::Integer { what: "name table offset", cause })?;
         let len = index32(w.len())?;
         names_len = u64::from(offset) + u64::from(len);
     }
@@ -2104,7 +2118,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     at = me.set_region(Region::Words, me.words_at, 8 * u64::from(words), 3)?;
     at = me.place(Region::Inits, at)?;
     let (inits_at, init_bytes, _) = me.region(Region::Inits)?;
-    let inits = u32::try_from(init_bytes / 8).map_err(|_| LayoutError::Overflow)?;
+    let inits = u32::try_from(init_bytes / 8).map_err(|cause| LayoutError::Integer { what: "initializer count", cause })?;
     at = me.place(Region::ThreadVars, at)?;
     // The TLV template is ThreadData then ThreadZero: aligned to the larger of the two.
     let tls_log2 = me.region_align(Region::ThreadData)?.max(me.region_align(Region::ThreadZero)?);
@@ -2131,7 +2145,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
 
     // The file bytes, from the end of the header to the end of initialized data.
     let file_len = init_end.checked_sub(layout.header_reserve).ok_or(LayoutError::Overflow)?;
-    let file_len = usize::try_from(file_len).map_err(|_| LayoutError::Overflow)?;
+    let file_len = usize::try_from(file_len).map_err(|cause| LayoutError::Integer { what: "file length", cause })?;
     // Even a tiny object can demand gigabytes of padding through sh_addralign.
     // Budget for page gaps and generated tables, then grow with actual input bytes.
     // Virtual zero-fill is deliberately outside this initialized-file budget.
@@ -2157,7 +2171,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
         }
     }
     let eh_offset = eh_at.checked_sub(layout.header_reserve).ok_or(LayoutError::Overflow)?;
-    let eh_start = usize::try_from(eh_offset).map_err(|_| LayoutError::Overflow)?;
+    let eh_start = usize::try_from(eh_offset).map_err(|cause| LayoutError::Integer { what: "eh_frame offset", cause })?;
     let eh_end = eh_start.checked_add(me.eh.len()).ok_or(LayoutError::Overflow)?;
     write_bytes(&mut me.image.bytes, eh_start, &me.eh).ok_or(LayoutError::Overflow)?;
     // Stubs: a word's stub loads its word; an import's loads its GOT cell.
@@ -2286,7 +2300,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     let mut text = name_rows;
     for (k, w) in plan.words.iter().enumerate() {
         let row = row_at(name_at, NAME_ROW_LEN, k)?;
-        let offset = u32::try_from(text).map_err(|_| LayoutError::Overflow)?;
+        let offset = u32::try_from(text).map_err(|cause| LayoutError::Integer { what: "name text offset", cause })?;
         let len = index32(w.len())?;
         me.put32(row, offset).ok_or(LayoutError::Overflow)?;
         me.put32(row + 4, len).ok_or(LayoutError::Overflow)?;
@@ -2330,7 +2344,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     let unwind_at = me.region(Region::UnwindInfo)?.0;
     if unwind_len > 0 {
         let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
-        let capacity = usize::try_from(unwind_len).map_err(|_| LayoutError::Overflow)?;
+        let capacity = usize::try_from(unwind_len).map_err(|cause| LayoutError::Integer { what: "unwind index length", cause })?;
         if capacity > file_len {
             return Err(LayoutError::Overflow);
         }
@@ -2470,50 +2484,57 @@ mod x86_64_tests {
     const R_X86_64_GOTTPOFF: u32 = 22;
     const R_X86_64_TPOFF32: u32 = 23;
 
+    type Buffer<T> = LinearGuard<Vec<T>, fn(Vec<T>)>;
+
+    fn buffer<T>() -> Buffer<T> {
+        Buffer::new(Vec::new(), |v| v.drop_with(blaze_own::testing::heap().alloc()))
+    }
+
     struct ElfObjBuilder {
         machine: u16,
-        text: std::vec::Vec<u8>,
-        rodata: std::vec::Vec<u8>,
-        data: std::vec::Vec<u8>,
-        tdata: std::vec::Vec<u8>,
-        syms: std::vec::Vec<(std::string::String, u8, u16, u64, u64)>,
-        text_relas: std::vec::Vec<(u64, u32, u32, i64)>,
-        data_relas: std::vec::Vec<(u64, u32, u32, i64)>,
+        text: Buffer<u8>,
+        rodata: Buffer<u8>,
+        data: Buffer<u8>,
+        tdata: Buffer<u8>,
+        syms: Buffer<(&'static str, u8, u16, u64, u64)>,
+        text_relas: Buffer<(u64, u32, u32, i64)>,
+        data_relas: Buffer<(u64, u32, u32, i64)>,
         // Each x86-64 initializer section holds one pointer to a symbol.
-        init_arrays: std::vec::Vec<(&'static str, u32)>,
+        init_arrays: Buffer<(&'static str, u32)>,
     }
 
     impl ElfObjBuilder {
         fn new(machine: u16) -> Self {
             Self {
                 machine,
-                text: std::vec::Vec::new(),
-                rodata: std::vec::Vec::new(),
-                data: std::vec::Vec::new(),
-                tdata: std::vec::Vec::new(),
-                syms: std::vec::Vec::new(),
-                text_relas: std::vec::Vec::new(),
-                data_relas: std::vec::Vec::new(),
-                init_arrays: std::vec::Vec::new(),
+                text: buffer(),
+                rodata: buffer(),
+                data: buffer(),
+                tdata: buffer(),
+                syms: buffer(),
+                text_relas: buffer(),
+                data_relas: buffer(),
+                init_arrays: buffer(),
             }
         }
 
-        fn sym(&mut self, name: &str, bind: u8, typ: u8, shndx: u16, value: u64, size: u64) -> u32 {
-            self.syms.push((std::string::String::from(name), (bind << 4) | typ, shndx, value, size));
+        fn sym(&mut self, name: &'static str, bind: u8, typ: u8, shndx: u16, value: u64, size: u64) -> u32 using alloc: Alloc<'_> {
+            self.syms.push((name, (bind << 4) | typ, shndx, value, size));
             u32::try_from(self.syms.len()).expect("sym idx")
         }
 
-        fn build(&self) -> std::vec::Vec<u8> {
+        fn build(&self) -> Buffer<u8> using alloc: Alloc<'_> {
             // Sections:
             // 0: NULL, 1: .text, 2: .rodata, 3: .data, 4: .tdata,
             // 5: .rela.text, 6: .rela.data, 7: .symtab, 8: .strtab, 9: .shstrtab
             // 10 onward: pairs of initializer and relocation sections.
-            let mut shstrtab = b"\0.text\0.rodata\0.data\0.tdata\0.rela.text\0.rela.data\0.symtab\0.strtab\0.shstrtab\0".to_vec();
-            let mut strtab: std::vec::Vec<u8> = std::vec::Vec::new();
+            let mut shstrtab = buffer();
+            shstrtab.extend_from_slice(b"\0.text\0.rodata\0.data\0.tdata\0.rela.text\0.rela.data\0.symtab\0.strtab\0.shstrtab\0");
+            let mut strtab = buffer();
             strtab.push(0);
-            let mut symtab: std::vec::Vec<u8> = std::vec::Vec::new();
+            let mut symtab = buffer();
             symtab.extend_from_slice(&[0u8; 24]); // null sym
-            for (name, info, shndx, value, size) in &self.syms {
+            for (name, info, shndx, value, size) in self.syms.iter() {
                 let name_off = u32::try_from(strtab.len()).expect("strtab off");
                 strtab.extend_from_slice(name.as_bytes());
                 strtab.push(0);
@@ -2524,8 +2545,8 @@ mod x86_64_tests {
                 symtab.extend_from_slice(&value.to_le_bytes());
                 symtab.extend_from_slice(&size.to_le_bytes());
             }
-            let encode_relas = |relas: &[(u64, u32, u32, i64)]| -> std::vec::Vec<u8> {
-                let mut buf = std::vec::Vec::new();
+            let encode_relas = |relas: &[(u64, u32, u32, i64)]| -> Buffer<u8> {
+                let mut buf = buffer();
                 for &(off, sym, kind, addend) in relas {
                     buf.extend_from_slice(&off.to_le_bytes());
                     let info = (u64::from(sym) << 32) | u64::from(kind);
@@ -2537,7 +2558,7 @@ mod x86_64_tests {
             let rela_text = encode_relas(&self.text_relas);
             let rela_data = encode_relas(&self.data_relas);
 
-            let mut out = std::vec::Vec::new();
+            let mut out = buffer();
             out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             out.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
             out.extend_from_slice(&self.machine.to_le_bytes());
@@ -2555,7 +2576,7 @@ mod x86_64_tests {
             out.extend_from_slice(&shnum.to_le_bytes()); // e_shnum
             out.extend_from_slice(&9u16.to_le_bytes()); // e_shstrndx
 
-            let append = |out: &mut std::vec::Vec<u8>, data: &[u8], align: usize| -> (u64, u64) {
+            let append = |out: &mut Vec<u8>, data: &[u8], align: usize| -> (u64, u64) {
                 while out.len() % align != 0 {
                     out.push(0);
                 }
@@ -2572,8 +2593,8 @@ mod x86_64_tests {
             let (rd_off, rd_len) = append(&mut out, &rela_data, 8);
             let (sym_off, sym_len) = append(&mut out, &symtab, 8);
             let (str_off, str_len) = append(&mut out, &strtab, 1);
-            let mut init_headers = std::vec::Vec::new();
-            for &(name, sym) in &self.init_arrays {
+            let mut init_headers = buffer();
+            for &(name, sym) in self.init_arrays.iter() {
                 let rela_name = u32::try_from(shstrtab.len()).expect("section name");
                 shstrtab.extend_from_slice(b".rela");
                 let init_name = u32::try_from(shstrtab.len()).expect("initializer name");
@@ -2592,7 +2613,7 @@ mod x86_64_tests {
             let shoff = u64::try_from(out.len()).expect("shoff");
             out[shoff_at..shoff_at + 8].copy_from_slice(&shoff.to_le_bytes());
 
-            let push_shdr = |out: &mut std::vec::Vec<u8>, name: u32, kind: u32, flags: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64| {
+            let push_shdr = |out: &mut Vec<u8>, name: u32, kind: u32, flags: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64| {
                 out.extend_from_slice(&name.to_le_bytes());
                 out.extend_from_slice(&kind.to_le_bytes());
                 out.extend_from_slice(&flags.to_le_bytes());
@@ -2627,18 +2648,22 @@ mod x86_64_tests {
     fn elf_tls_flags_and_symbol_extents() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut b = ElfObjBuilder::new(EM_X86_64);
-        b.data.push(1);
-        b.sym("end", 1, 6, 3, 1, 0);
-        let mut bytes = b.build();
+        let mut bytes = with alloc = alloc {
+            b.data.push(1);
+            b.sym("end", 1, 6, 3, 1, 0);
+            b.build()
+        };
         let shoff = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().expect("e_shoff"))).expect("index");
         let flags = shoff + 3 * 64 + 8;
         bytes[flags..flags + 8].copy_from_slice(&0x403u64.to_le_bytes());
         let obj = with alloc = alloc { object::read(Platform::LinuxX86_64, &bytes).expect("zero-sized TLS endpoint") };
+        let obj = LinearGuard::new(obj, |value| value.drop_with(alloc));
         assert_eq!(obj.sections[3].kind, SectionKind::ThreadData);
-        obj.drop_with(alloc);
 
-        b.sym("past_end", 1, 1, 3, 1, u64::MAX);
-        let bad = b.build();
+        let bad = with alloc = alloc {
+            b.sym("past_end", 1, 1, 3, 1, u64::MAX);
+            b.build()
+        };
         let result = with alloc = alloc { object::read(Platform::LinuxX86_64, &bad) };
         match result {
             Ok(object) => {
@@ -2653,16 +2678,18 @@ mod x86_64_tests {
     fn tlv_descriptors_require_complete_fixup_pairs() {
         let alloc = blaze_own::testing::heap().alloc();
         for (size, paired) in [(16usize, false), (24, false), (24, true)] {
-            let mut b = ElfObjBuilder::new(EM_AARCH64);
-            b.data.resize(size, 0);
-            if paired {
-                b.tdata.push(1);
-                let thunk = b.sym("__tlv_bootstrap", 1, 0, 0, 0, 0);
-                let var = b.sym("var", 0, 6, 4, 0, 1);
-                b.data_relas.push((0, thunk, 257, 0)); // R_AARCH64_ABS64
-                b.data_relas.push((16, var, 257, 0));
-            }
-            let bytes = b.build();
+            let bytes = with alloc = alloc {
+                let mut b = ElfObjBuilder::new(EM_AARCH64);
+                b.data.resize(size, 0);
+                if paired {
+                    b.tdata.push(1);
+                    let thunk = b.sym("__tlv_bootstrap", 1, 0, 0, 0, 0);
+                    let var = b.sym("var", 0, 6, 4, 0, 1);
+                    b.data_relas.push((0, thunk, 257, 0)); // R_AARCH64_ABS64
+                    b.data_relas.push((16, var, 257, 0));
+                }
+                b.build()
+            };
             let inputs = ["first.o", "second.o"].map(|file| Input { from: Origin { package: "test", file }, kind: InputKind::Object, bytes: &bytes });
             let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
             let resolved = plan(Platform::LinuxArm64, &inputs, wanted, FixedState, alloc).expect("resolve");
@@ -2685,10 +2712,12 @@ mod x86_64_tests {
     #[test]
     fn descriptor_export_has_one_definition() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut b = ElfObjBuilder::new(EM_X86_64);
-        b.text.push(0xc3);
-        b.sym("__blaze_native_v1", 1, 2, 1, 0, 1);
-        let bytes = b.build();
+        let bytes = with alloc = alloc {
+            let mut b = ElfObjBuilder::new(EM_X86_64);
+            b.text.push(0xc3);
+            b.sym("__blaze_native_v1", 1, 2, 1, 0, 1);
+            b.build()
+        };
         let from = Origin { package: "test", file: "collision.o" };
         let inputs = [Input { from, kind: InputKind::Object, bytes: &bytes }];
         let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
@@ -2708,9 +2737,11 @@ mod x86_64_tests {
     #[test]
     fn oversized_section_padding_is_refused_before_materializing() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut b = ElfObjBuilder::new(EM_X86_64);
-        b.text.push(0xc3);
-        let bytes = b.build();
+        let bytes = with alloc = alloc {
+            let mut b = ElfObjBuilder::new(EM_X86_64);
+            b.text.push(0xc3);
+            b.build()
+        };
         let inputs = [Input { from: Origin { package: "test", file: "padding.o" }, kind: InputKind::Object, bytes: &bytes }];
         let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
         let resolved = plan(Platform::LinuxX86_64, &inputs, wanted, FixedState, alloc).expect("resolve");
@@ -2741,12 +2772,14 @@ mod x86_64_tests {
     fn arm64_branch_alignment_precedes_veneer_selection() {
         let alloc = blaze_own::testing::heap().alloc();
         for (offset, target) in [(0usize, 2), (2, 6), (0, 4)] {
-            let mut b = ElfObjBuilder::new(EM_AARCH64);
-            b.text.resize(12, 0);
-            b.text[offset..offset + 4].copy_from_slice(&0x9400_0000u32.to_le_bytes());
-            let callee = b.sym("callee", 1, 2, 1, target, 4);
-            b.text_relas.push((u64::try_from(offset).expect("site"), callee, 283, 0)); // R_AARCH64_CALL26
-            let bytes = b.build();
+            let bytes = with alloc = alloc {
+                let mut b = ElfObjBuilder::new(EM_AARCH64);
+                b.text.resize(12, 0);
+                b.text[offset..offset + 4].copy_from_slice(&0x9400_0000u32.to_le_bytes());
+                let callee = b.sym("callee", 1, 2, 1, target, 4);
+                b.text_relas.push((u64::try_from(offset).expect("site"), callee, 283, 0)); // R_AARCH64_CALL26
+                b.build()
+            };
             let inputs = [Input { from: Origin { package: "test", file: "branch.o" }, kind: InputKind::Object, bytes: &bytes }];
             let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
             let resolved = plan(Platform::LinuxArm64, &inputs, wanted, FixedState, alloc).expect("resolve");
@@ -2795,7 +2828,7 @@ mod x86_64_tests {
     #[test]
     fn elf_init_array_fixups_follow_priority_then_object_then_section() {
         let alloc = blaze_own::testing::heap().alloc();
-        let object = |entries: &[(&'static str, &str)]| {
+        let object = |entries: &[(&'static str, &'static str)]| with alloc = alloc {
             let mut b = ElfObjBuilder::new(EM_X86_64);
             for &(section, name) in entries {
                 let off = u64::try_from(b.text.len()).expect("function offset");
@@ -2838,9 +2871,7 @@ mod x86_64_tests {
         assert_eq!(fixups.next(), None);
     }
 
-    #[test]
-    fn x86_64_elf_object_read_layout_stubs_got_and_tls() {
-        let alloc = blaze_own::testing::heap().alloc();
+    fn x86_64_fixture() -> Buffer<u8> using alloc: Alloc<'_> {
         let mut b = ElfObjBuilder::new(EM_X86_64);
         // .text layout:
         //  0..5:   call callee (PLT32, internal)
@@ -2887,11 +2918,17 @@ mod x86_64_tests {
         b.data_relas.push((0, s_callee, R_X86_64_64, 0));
         b.data_relas.push((8, s_ext, R_X86_64_64, 0));
 
-        let bytes = b.build();
+        b.build()
+    }
+
+    #[test]
+    fn x86_64_elf_object_read_layout_stubs_got_and_tls() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let bytes = with alloc = alloc { x86_64_fixture() };
 
         // Cross-arch guard: reading an EM_X86_64 object for LinuxArm64 MUST fail.
         assert!(matches!(
-            with alloc = alloc { object::read(Platform::LinuxArm64, &bytes) },
+            with alloc = alloc { object::read(Platform::LinuxArm64, &bytes).map(|obj| obj.drop_with(alloc)) },
             Err(ReadError::Unsupported { value: 62, at: 18, .. })
         ));
         let obj = with alloc = alloc { object::read(Platform::LinuxX86_64, &bytes).expect("x86_64 ET_REL read") };
@@ -2957,22 +2994,27 @@ mod x86_64_tests {
         assert_eq!(target_of_rel32(text_reg.at + 37), tls_got);
 
         // Local-exec TLS (`R_X86_64_TPOFF32`) must be refused cleanly.
-        let mut le = ElfObjBuilder::new(EM_X86_64);
-        le.text.extend_from_slice(&[0x48, 0x8D, 0x80, 0, 0, 0, 0, 0xC3]);
-        le.tdata.extend_from_slice(&0u64.to_le_bytes());
-        let s_le = le.sym("le_var", 1, 6, 4, 0, 8);
-        le.text_relas.push((3, s_le, R_X86_64_TPOFF32, 0));
-        let le_bytes = le.build();
+        let le_bytes = with alloc = alloc {
+            let mut le = ElfObjBuilder::new(EM_X86_64);
+            le.text.extend_from_slice(&[0x48, 0x8D, 0x80, 0, 0, 0, 0, 0xC3]);
+            le.tdata.extend_from_slice(&0u64.to_le_bytes());
+            let s_le = le.sym("le_var", 1, 6, 4, 0, 8);
+            le.text_relas.push((3, s_le, R_X86_64_TPOFF32, 0));
+            le.build()
+        };
         let le_inputs = [Input { from: Origin { package: "test", file: "le.o" }, kind: InputKind::Object, bytes: &le_bytes }];
         let le_wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
         let le_plan = plan(Platform::LinuxX86_64, &le_inputs, le_wanted, FixedState, alloc).expect("le resolve");
         let le_plan = LinearGuard::new(le_plan, |value| value.drop_with(alloc));
-        assert!(matches!(lay(&le_plan, &le_inputs, Layout::LINUX_X86_64, alloc), Err(LayoutError::TlsLocalExec { .. })));
+        assert!(matches!(
+            lay(&le_plan, &le_inputs, Layout::LINUX_X86_64, alloc).map(|image| image.drop_with(alloc)),
+            Err(LayoutError::TlsLocalExec { .. })
+        ));
 
         // Cross-arch guard in the other direction: EM_AARCH64 rejected under LinuxX86_64.
-        let a64_bytes = ElfObjBuilder::new(EM_AARCH64).build();
+        let a64_bytes = with alloc = alloc { ElfObjBuilder::new(EM_AARCH64).build() };
         assert!(matches!(
-            with alloc = alloc { object::read(Platform::LinuxX86_64, &a64_bytes) },
+            with alloc = alloc { object::read(Platform::LinuxX86_64, &a64_bytes).map(|obj| obj.drop_with(alloc)) },
             Err(ReadError::Unsupported { value: 183, at: 18, .. })
         ));
     }

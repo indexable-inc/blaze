@@ -21,7 +21,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_text::adapt::PutDisplay;
 use blaze_text::{Put, Show, Writes};
 
-use crate::error::ExportError;
+use crate::error::{ExportError, usize_of};
 use crate::input::{Data, DataPlace, Platform, Profile, RecordFunction};
 use crate::layout::{InitPlan, Member, Plan, fill_traps, lay_out_with_tls_par};
 use crate::par::{ExportLinkTimes, SequentialExportRunner, usize_to_u64};
@@ -94,7 +94,7 @@ impl Show for FlatPicArch {
 }
 
 /// Typed refusal from [`export_flat_pic`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FlatPicError {
     Export(ExportError),
     MissingEntry { symbol: Symbol },
@@ -330,15 +330,17 @@ pub fn export_flat_pic(
             return Err(FlatPicError::SizeOverflow);
         }
         let pad_u64 = laid.const_at.checked_sub(code_len).ok_or(FlatPicError::SizeOverflow)?;
-        let pad = usize::try_from(pad_u64).map_err(|_| FlatPicError::SizeOverflow)?;
+        let pad = usize_of(pad_u64, "flat PIC rodata padding").map_err(FlatPicError::Export)?;
         let total = laid.const_at.checked_add(rodata_len).ok_or(FlatPicError::SizeOverflow)?;
         (laid.const_at, pad, total)
     };
-    let total_usize = usize::try_from(total_len).map_err(|_| FlatPicError::SizeOverflow)?;
-    if isize::try_from(total_usize).is_err() {
-        return Err(FlatPicError::SizeOverflow);
-    }
-    let fn_count = u32::try_from(laid.placed.len()).map_err(|_| FlatPicError::SizeOverflow)?;
+    let total_usize = usize_of(total_len, "flat PIC output length").map_err(FlatPicError::Export)?;
+    isize::try_from(total_usize).map_err(|cause| FlatPicError::Export(
+        ExportError::Integer { what: "flat PIC allocation length", len: total_len, cause },
+    ))?;
+    let fn_count = u32::try_from(laid.placed.len()).map_err(|cause| FlatPicError::Export(
+        ExportError::Integer { what: "flat PIC function count", len: usize_to_u64(laid.placed.len()), cause },
+    ))?;
 
     let stub = encode_entry_stub(arch, laid.entry)?;
     if stub.starts_with(b"\x7fELF") {
@@ -389,9 +391,11 @@ fn encode_entry_stub(arch: FlatPicArch, entry_off: u64) -> Result<[u8; 16], Flat
         }
         FlatPicArch::LinuxX86_64 => {
             let disp_u64 = entry_off.checked_sub(5).ok_or(FlatPicError::SizeOverflow)?;
-            let disp = i32::try_from(disp_u64).map_err(|_| FlatPicError::StubOutOfReach(
-                a64::OutOfReach { what: "jmp rel32 (2 GiB)", from: 0, to: entry_off },
-            ))?;
+            let Ok(disp) = i32::try_from(disp_u64) else {
+                return Err(FlatPicError::StubOutOfReach(
+                    a64::OutOfReach { what: "jmp rel32 (2 GiB)", from: 0, to: entry_off },
+                ));
+            };
             let (opcode, rest) = stub.split_first_mut().ok_or(FlatPicError::SizeOverflow)?;
             *opcode = 0xE9;
             let displacement = disp.to_le_bytes();
@@ -546,9 +550,9 @@ mod tests {
             let mut out_a2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let mut out_b = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta_a1 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a1).ok().unwrap();
-            let meta_a2 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a2).ok().unwrap();
-            let meta_b = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_b), &mut out_b).ok().unwrap();
+            let meta_a1 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a1).unwrap();
+            let meta_a2 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a2).unwrap();
+            let meta_b = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_b), &mut out_b).unwrap();
 
             assert_eq!(out_a1.as_slice(), out_a2.as_slice(), "same order must yield identical bytes");
             assert!(meta_a1 == meta_a2);
@@ -597,7 +601,7 @@ mod tests {
             }];
 
             let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-            let meta = export_flat_pic(&fns, &rodata, s_entry, FlatPicArch::LinuxAarch64, None, &mut out).ok().unwrap();
+            let meta = export_flat_pic(&fns, &rodata, s_entry, FlatPicArch::LinuxAarch64, None, &mut out).unwrap();
 
             assert_eq!(meta.rodata_at % FLAT_PIC_PAGE, 0);
             assert!(meta.rodata_at >= meta.code_len);
@@ -649,10 +653,10 @@ mod tests {
             let mut out2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let mut out_reordered = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta1 = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out1).ok().unwrap();
-            let meta2 = export_flat_pic(&fns_rev, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out2).ok().unwrap();
+            let meta1 = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out1).unwrap();
+            let meta2 = export_flat_pic(&fns_rev, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out2).unwrap();
             let order = [s_other, s_entry, s_callee];
-            let meta_reordered = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, Some(&order), &mut out_reordered).ok().unwrap();
+            let meta_reordered = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, Some(&order), &mut out_reordered).unwrap();
 
             assert_eq!(out1.as_slice(), out2.as_slice(), "input slice order must not affect bytes");
             assert!(meta1 == meta2);
@@ -714,8 +718,8 @@ mod tests {
             let mut out_noisy = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let mut out_clean = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta_noisy = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&noisy_order), &mut out_noisy).ok().unwrap();
-            let meta_clean = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&clean_order), &mut out_clean).ok().unwrap();
+            let meta_noisy = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&noisy_order), &mut out_noisy).unwrap();
+            let meta_clean = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&clean_order), &mut out_clean).unwrap();
 
             assert!(meta_noisy == meta_clean);
             assert_eq!(out_noisy.as_slice(), out_clean.as_slice());
@@ -815,7 +819,7 @@ mod tests {
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxAarch64, 18), Err(FlatPicError::StubOutOfReach(_))));
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxAarch64, 1u64 << 27), Err(FlatPicError::StubOutOfReach(_))));
         let max_a64 = (1u64 << 27) - 4;
-        let stub_a64 = encode_entry_stub(FlatPicArch::LinuxAarch64, max_a64).ok().unwrap();
+        let stub_a64 = encode_entry_stub(FlatPicArch::LinuxAarch64, max_a64).unwrap();
         let insn = u32::from_le_bytes(stub_a64[0..4].try_into().unwrap());
         assert_eq!(a64::branch_target(insn, 0), Some(max_a64));
 
@@ -823,7 +827,7 @@ mod tests {
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxX86_64, 4), Err(FlatPicError::EntryBeforeStub { actual: 4 })));
         let max_x64 = u64::try_from(i32::MAX).unwrap() + 5;
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxX86_64, max_x64 + 1), Err(FlatPicError::StubOutOfReach(_))));
-        let stub_x64 = encode_entry_stub(FlatPicArch::LinuxX86_64, max_x64).ok().unwrap();
+        let stub_x64 = encode_entry_stub(FlatPicArch::LinuxX86_64, max_x64).unwrap();
         assert_eq!(stub_x64[0], 0xE9);
         assert_eq!(i32::from_le_bytes(stub_x64[1..5].try_into().unwrap()), i32::MAX);
         assert_eq!(&stub_x64[5..16], &[0xCCu8; 11]);

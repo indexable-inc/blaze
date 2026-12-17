@@ -61,6 +61,8 @@ pub enum ArError {
     Thin,
     /// A header or a member's data runs past the end of the bytes.
     Truncated { at: u32 },
+    /// An archive field or reader limit does not fit its destination integer.
+    Integer { what: &'static str, at: usize, cause: core::num::TryFromIntError },
     /// A header breaks the format; `why` names the field.
     Header { at: u32, why: &'static str },
     /// A GNU `/<decimal>` name with no `//` table before it.
@@ -90,13 +92,15 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
     if u32::try_from(bytes.len()).is_err() {
         return Err(ArError::Header { at: 0, why: "an archive of 4 GiB or more (member offsets are 32-bit)" });
     }
-    let most = usize::try_from(MOST_MEMBERS).map_err(|_| ArError::TooMany { most: MOST_MEMBERS })?;
+    let most = usize::try_from(MOST_MEMBERS)
+        .map_err(|cause| ArError::Integer { what: "archive member limit", at: 0, cause })?;
     let mut members = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut long_names = None;
     let mut at = GLOBAL_HEADER.len();
     while at < bytes.len() {
         let header_at = at;
-        let at32 = u32::try_from(at).map_err(|_| ArError::Truncated { at: u32::MAX })?;
+        let at32 = u32::try_from(at)
+            .map_err(|cause| ArError::Integer { what: "member header offset", at, cause })?;
         let truncated = ArError::Truncated { at: at32 };
         let data_at = at.checked_add(HEADER_LEN).ok_or(truncated)?;
         let header = bytes.get(at..data_at).ok_or(truncated)?;
