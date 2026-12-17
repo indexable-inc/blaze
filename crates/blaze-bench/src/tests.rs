@@ -273,6 +273,21 @@ fn pair_schedule_is_deterministic_and_counterbalanced() {
 }
 
 #[test]
+fn schedule_lookup_stops_at_the_logical_end_and_the_last_word() {
+    assert_eq!(PairSchedule::new(0, DEFAULT_SEED).order_at(0), None);
+    let full = PairSchedule::new(usize::MAX, DEFAULT_SEED);
+    assert_eq!(full.len(), MAX_PAIRS);
+    for len in [63, 64, 65, MAX_PAIRS - 1, MAX_PAIRS] {
+        let schedule = PairSchedule::new(len, DEFAULT_SEED);
+        let last = schedule.order_at(len - 1);
+        assert!(last.is_some());
+        assert_eq!(last, full.order_at(len - 1));
+        assert_eq!(schedule.order_at(len), None);
+        assert_eq!(schedule.order_at(usize::MAX), None);
+    }
+}
+
+#[test]
 fn silicon_cost_model_and_code_size_regression_gate() {
     // Example rewrite: `(add (sub x y) y) => x` removes 2 integer ALU ops (8 bytes on AArch64).
     let base_a64 = SiliconCost::from_linear_ops(

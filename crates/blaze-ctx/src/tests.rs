@@ -245,9 +245,9 @@ fn tokenizer_splits_identifiers_camel_snake_kebab_and_paths() {
     );
 
     let tris = with alloc = a { guard(extract_trigrams(toks.as_slice()), a) };
-    assert!(tris.contains(b"ref"));
-    assert!(tris.contains(b"ser"));
-    assert!(tris.contains(b"bla"));
+    assert!(tris.0.contains(b"ref"));
+    assert!(tris.0.contains(b"ser"));
+    assert!(tris.0.contains(b"bla"));
 }
 
 #[test]
@@ -825,7 +825,7 @@ fn unicode_queries_and_close_dense_scores_survive_cache_round_trip() {
     assert_eq!(parts[0].as_str(), "数据");
     with alloc = a {
         let tris = guard(extract_trigrams(parts.as_slice()), a);
-        assert!(tris.is_empty());
+        assert!(tris.0.is_empty());
     }
 
     let mut opts = QueryOpts::new("", 2000);
@@ -854,4 +854,132 @@ fn cache_refuses_misdirected_ids_and_invalid_heading_pointers() {
         }
         assert!(matches!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a), Err(CacheError::Malformed(_))));
     }
+}
+
+fn source_index<'a>(src: &str, alloc: Alloc<'a>) -> CtxIndex<'a> {
+    let crates = [CrateSnapshot {
+        dir: "crates/shapes",
+        cargo_toml: b"[package]\nname = \"shapes\"",
+        entry_path: Some("crates/shapes/src/lib.rs"),
+        entry_bytes: Some(src.as_bytes()),
+    }];
+    let snapshot = RepoSnapshot {
+        crates: &crates,
+        excluded_paths: &[],
+        docs: &[],
+        kb_facts: None,
+        kb_dead_ends: None,
+        kb_baselines: None,
+        anchor_sha256: &[],
+    };
+    CtxIndex::build_incremental(None, &snapshot, alloc).0
+}
+
+#[test]
+fn comptime_signatures_and_expression_terms_survive_cache_and_outline() {
+    let counting = blaze_own::testing::Counting::new(heap());
+    let erased = blaze_own::Erased::new(&counting);
+    let a = erased.handle();
+    {
+        let src = r##"/* pub fn bogus() {} /* nested */ */
+pub comptime fn Shape(
+    T: type, transform: fn(T) -> T,
+) -> type {
+    input |> resolve(_, hint).match { Some(value) => finish(value), _ => fallback() }
+}
+comptime fn Hidden(T: type) -> type { T }
+const TEXT: &str = r#"pub comptime fn Phantom() -> type {}"#;
+pub fn after() {}
+pub fn hidden() {}"##;
+        let index = source_index(src, a);
+        let bytes = index.to_cache_cbor().unwrap();
+        let loaded = CtxIndex::from_cbor(bytes.as_slice(), a).unwrap();
+        assert_eq!(loaded.to_cache_cbor().unwrap().as_slice(), bytes.as_slice());
+        let area = area_report(&loaded, "shapes", AreaOpts::default(), a).unwrap();
+        assert!(area.exports.iter().map(|e| e.name.as_str()).eq(["Shape", "after", "hidden"]));
+        let signature = "pub comptime fn Shape(\n    T: type, transform: fn(T) -> T,\n) -> type";
+        assert_eq!(area.exports[0].signature.as_str(), signature);
+        assert_eq!(area.exports[0].ptr.as_str(), "crates/shapes/src/lib.rs#L2-L4");
+        let outline = doc_outline(&loaded, "./crates/shapes/src/lib.rs", a).unwrap();
+        assert_eq!(outline.headings.len(), 4);
+        assert_eq!(outline.headings[0].heading.as_str(), signature);
+        assert_eq!(outline.headings[0].lines, 3);
+        assert_eq!(outline.headings[1].heading.as_str(), "comptime fn Hidden(T: type) -> type");
+        for query in ["comptime fn Shape -> type", "Hidden", "|>", ".match", "resolve", "fallback"] {
+            let result = search(&loaded, &QueryOpts::new(query, 2048), a).unwrap();
+            assert_eq!(result.hits[0].id.as_str(), "crate:shapes");
+            if query == "Hidden" {
+                assert_eq!(result.hits[0].ptr.as_str(), "crates/shapes/src/lib.rs#L7-L7");
+            }
+        }
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn operator_queries_distinguish_code_from_comments_and_literals() {
+    let a = heap();
+    let parts = tokenize("x|>resolve.match { _ => retry() }|>", a);
+    assert!(parts.iter().map(Text::as_str).eq(["x", "|>", "resolve", ".match", "retry", "|>"]));
+    let index = source_index(r#"//! x |> fake.match {}
+pub use {one, two};
+pub fn match_value() {
+    let s = "x |> fake.match {}";
+    let range = 0..match { true } { true => 1, false => 2 };
+}"#, a);
+    let area = area_report(&index, "shapes", AreaOpts::default(), a).unwrap();
+    assert!(area.exports.iter().map(|item| item.name.as_str()).eq(["match_value"]));
+    for query in ["|>", ".match"] {
+        assert!(search(&index, &QueryOpts::new(query, 1024), a).unwrap().hits.is_empty());
+    }
+    assert!(matches!(search(&index, &QueryOpts::new("", 1024), a), Err(SearchError::EmptyQuery)));
+    let empty = with alloc = a { guard(extract_trigrams(&[]), a) };
+    assert!(empty.0.is_empty());
+}
+
+#[test]
+fn restricted_comptime_signature_and_nested_operators_are_indexed_privately() {
+    let a = heap();
+    let src = r#"#[inline]
+pub(crate) comptime fn Hidden<T>(x: T) -> type
+where T: Copy {
+    x |> first(_) |> second(_, 1).match {
+        Some(v) => { v.match { _ => nested() } },
+        _ => fallback(),
+    }
+}"#;
+    let mut index = source_index(src, a);
+    let outline = doc_outline(&index, "crates/shapes/src/lib.rs", a).unwrap();
+    assert_eq!(outline.headings.len(), 1);
+    assert_eq!(outline.headings[0].heading.as_str(), "pub(crate) comptime fn Hidden<T>(x: T) -> type\nwhere T: Copy");
+    assert_eq!(outline.headings[0].ptr.as_str(), "crates/shapes/src/lib.rs#L2-L3");
+    assert!(area_report(&index, "shapes", AreaOpts::default(), a).unwrap().exports.is_empty());
+    for query in ["|>", ".match", "nested"] {
+        assert_eq!(search(&index, &QueryOpts::new(query, 1024), a).unwrap().hits.len(), 1);
+    }
+
+    index.schema_version = 3;
+    assert!(matches!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a),
+        Err(CacheError::SchemaVersionMismatch { found: 3, expected: 4 })));
+    index.schema_version = SCHEMA_VERSION;
+    index.crates[0].private_fns[0].end_line = 4;
+    assert!(matches!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a), Err(CacheError::Malformed(_))));
+}
+
+#[test]
+fn entry_outline_keeps_functions_after_the_old_export_limit() {
+    let a = heap();
+    let src = with alloc = a {
+        let mut src = Text::new();
+        for n in 0..64 {
+            let line = Text::formatted(format_args!("pub fn step{n}() {{}}\n"));
+            src.push_str(line.as_str());
+        }
+        src.push_str("pub\ncomptime fn Last(T: type) -> type { T }");
+        src
+    };
+    let index = source_index(src.as_str(), a);
+    let outline = doc_outline(&index, "crates/shapes/src/lib.rs", a).unwrap();
+    assert_eq!(outline.headings.len(), 65);
+    assert_eq!(outline.headings[64].ptr.as_str(), "crates/shapes/src/lib.rs#L65-L66");
 }

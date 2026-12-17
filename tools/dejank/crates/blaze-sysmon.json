@@ -2,7 +2,7 @@
   "crate": "blaze-sysmon",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3894,
+  "last_pr": 4242,
   "fixed": [
     {
       "pr": 3894,
@@ -40,6 +40,15 @@
       "files": [
         "crates/blaze-sysmon/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H414",
+      "severity": "P2",
+      "summary": "Remove the allocator-bearing process baseline map.",
+      "mechanism": "Pair the monitor state and allocator in the shell-facing guard. Guard the incoming snapshot and cap::BTreeMap while allocating the next baseline. Insert counters in reverse snapshot order, restore row order, and release the map on replacement and teardown.",
+      "files": [
+        "crates/blaze-sysmon/src/lib.rs"
+      ]
     }
   ],
   "open": [
@@ -69,6 +78,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 verified cap vectors, strings and tree teardown statically. The previous-process map retains the engine allocator across calls for updates and teardown.",
     "H361 static audit. No macro definitions, allow attributes or ignored let bindings in the monitor core. Platform wait handling belongs to the shell driver.",
-    "H392 audit only. Vectors and strings already use cap. The previous-process ABTreeMap supplies the allocator for shell-driven updates and teardown and preserves first-PID precedence via entry. No production unwraps, lossy map_err, trivial macros or blaze-std dependency."
+    "H392 audit only. Vectors and strings already use cap. The previous-process ABTreeMap supplies the allocator for shell-driven updates and teardown and preserves first-PID precedence via entry. No production unwraps, lossy map_err, trivial macros or blaze-std dependency.",
+    "H414 static review found no macro definitions, allow attributes or production casts. Shell signatures are unchanged. Added unrun counting-allocator coverage for duplicate PID precedence, an empty snapshot and engine teardown."
   ]
 }

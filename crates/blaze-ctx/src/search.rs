@@ -200,6 +200,7 @@ pub struct OutlineReport<'a> {
 pub struct AreaExport<'a> {
     pub kind: Text<'a>,
     pub name: Text<'a>,
+    pub signature: Text<'a>,
     pub ptr: Text<'a>,
 }
 
@@ -248,11 +249,18 @@ pub struct AreaReport<'a> {
 /// Rust `::` paths, POSIX `/` paths, Unicode folding and CJK bigrams.
 pub fn tokenize<'a>(text: &str, alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
     let mut out: Scratch<'a, Text<'a>> = with alloc = alloc { Scratch::new() };
+    // Preserve syntax in order alongside the shared search normalizer's word parts.
+    let mut pipes = text.match_indices("|>").peekable();
     bstd::search::engine::normalize::for_each_token_part(text, |token, start, end, _| {
-        if token.len() < 2 {
-            return;
-        }
         with alloc = alloc {
+            while pipes.peek().is_some_and(|&(at, _)| at < start) {
+                let _ = pipes.next();
+                out.push(Text::from_str("|>"));
+            }
+            if token == "match" && text.get(..start).is_some_and(|prefix| prefix.ends_with('.')) {
+                out.push(Text::from_str(".match"));
+                return;
+            }
             // Search bounds its stack tokens. Keep Ctx's unbounded ASCII identifiers.
             let full_source = text.get(start..end).filter(|s| s.len() > token.len() && s.is_ascii());
             if let Some(source) = full_source {
@@ -266,6 +274,11 @@ pub fn tokenize<'a>(text: &str, alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
             }
         }
     });
+    with alloc = alloc {
+        for _ in pipes {
+            out.push(Text::from_str("|>"));
+        }
+    }
     out
 }
 
@@ -478,6 +491,10 @@ fn prepare_corpus<'a, 'idx, 'storage>(
         for ex in c.exports.as_slice() {
             add_weighted_tokens(ex.name.as_str(), 2.2, &mut tf.0, &mut wlen, Some(&mut tris.0));
         }
+        for item in c.private_fns.as_slice() {
+            add_weighted_tokens(item.name.as_str(), 1.8, &mut tf.0, &mut wlen, Some(&mut tris.0));
+        }
+        add_weighted_tokens(c.source_terms.as_str(), 0.5, &mut tf.0, &mut wlen, None);
         for dep in c.deps.as_slice() {
             add_weighted_tokens(dep.as_str(), 0.8, &mut tf.0, &mut wlen, None);
         }
@@ -626,10 +643,25 @@ pub fn search<'a>(
         let mut kb_stale_omitted = 0u32;
 
         let threshold = if opts.dense.is_some() { 0.08 } else { 0.12 };
+        let query = opts.query.trim();
+        let operator_only = opts.dense.is_none() && matches!(query, "|>" | ".match");
 
         for doc in corpus.as_slice() {
             let node_id = doc.node.id();
             nodes_by_id.insert(node_id, doc.node);
+
+            // A crate summary can quote an operator from a //! comment, and
+            // "match" shares three trigrams with ".match". Require an actual
+            // source token for direct crate hits on an operator alone.
+            if operator_only {
+                let found = match doc.node {
+                    NodeRef::Crate(c) => c.source_terms.as_str().split_ascii_whitespace().any(|word| word == query),
+                    NodeRef::Doc(_) | NodeRef::Note(_) => doc.tf.0.contains_key(query),
+                };
+                if !found {
+                    continue;
+                }
+            }
 
             // 1. BM25 score.
             let mut bm25_raw = 0.0f64;
@@ -702,8 +734,16 @@ pub fn search<'a>(
                 (false, false, false) => "exact",
             };
 
-            // If this is a DocNode, pinpoint its best matching heading slice(s).
+            // Point exact symbol queries at the declaration and document matches at their headings.
             let mut best_ptr = doc.node.default_ptr(alloc);
+            if let NodeRef::Crate(c) = doc.node {
+                let items = c.exports.iter().chain(c.private_fns.iter());
+                if let Some(item) = items.filter(|item| item.name.as_str().eq_ignore_ascii_case(query))
+                    .min_by_key(|item| item.name.as_str() != query)
+                {
+                    best_ptr = format_slice_ptr(c.entry_file.as_str(), item.line, item.end_line, alloc);
+                }
+            }
             if let NodeRef::Doc(d) = doc.node {
                 let mut best_h_score = 0.0f64;
                 for h in d.headings.as_slice() {
@@ -1170,10 +1210,36 @@ fn clone_hit<'a>(h: &SearchHit<'_>) -> SearchHit<'a> using alloc: Alloc<'a> {
 // Outline & Area Queries
 // ---------------------------------------------------------------------------
 
-/// Looks up a Markdown document by exact repo path or unambiguous suffix and returns its heading tree.
+/// Outline a crate entry by repository path or look up a Markdown document by path or suffix.
 pub fn doc_outline<'a>(index: &CtxIndex<'_>, doc_path: &str, alloc: Alloc<'a>) -> Option<OutlineReport<'a>> {
     with alloc = alloc {
         let norm = doc_path.trim_start_matches("./");
+        if norm.ends_with(".rs") {
+            let c = index.crates.iter().find(|c| c.entry_file.as_str() == norm)?;
+            let mut items = Scratch::new();
+            for item in c.exports.iter().chain(c.private_fns.iter()) {
+                items.push(item);
+            }
+            items.sort_unstable_by_key(|item| item.line);
+            let mut headings = Scratch::with_capacity(items.len());
+            for item in items {
+                headings.push(OutlineEntry {
+                    level: 1,
+                    heading: Text::from_str(item.signature.as_str()),
+                    ptr: format_slice_ptr(norm, item.line, item.end_line, alloc),
+                    lines: item.end_line.saturating_sub(item.line).saturating_add(1),
+                });
+            }
+            return Some(OutlineReport {
+                path: Text::from_str(norm),
+                status: Text::from_str(c.status.as_str()),
+                date: None,
+                title: Text::from_str(c.name.as_str()),
+                summary: Text::from_str(c.summary.as_str()),
+                line_count: c.entry_lines,
+                headings,
+            });
+        }
         let doc = index
             .docs
             .as_slice()
@@ -1257,7 +1323,8 @@ pub fn area_report<'a>(
                 exports.push(AreaExport {
                     kind: Text::from_str(ex.kind.as_str()),
                     name: Text::from_str(ex.name.as_str()),
-                    ptr: format_slice_ptr(c.entry_file.as_str(), ex.line, ex.line, alloc),
+                    signature: Text::from_str(ex.signature.as_str()),
+                    ptr: format_slice_ptr(c.entry_file.as_str(), ex.line, ex.end_line, alloc),
                 });
             }
 

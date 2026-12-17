@@ -2,7 +2,7 @@
   "crate": "blaze-query",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3898,
+  "last_pr": 4242,
   "fixed": [],
   "open": [],
   "placement": {
@@ -21,6 +21,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 found allocation-free query combinators, no dead helpers or lint allowances and no discarded error details.",
     "H361 static audit. No macro definitions or allow attributes. The only ignored binding is a documentation example explaining how a dropped need is diagnosed.",
-    "H392 No source changes. Allocation-free Answer and Needed combinators already carry typed failures. No production panic, discarded map_err cause, trivial macro or blaze-std dependency."
+    "H392 No source changes. Allocation-free Answer and Needed combinators already carry typed failures. No production panic, discarded map_err cause, trivial macro or blaze-std dependency.",
+    "H414 confirmed this dependency-free crate carries query answers, with no source parser or allocator. Answer, Must and Needed retain must_use and Needed remains linear. Added coverage for and_then callback count and need propagation. No API changes. Tests await CI."
   ]
 }

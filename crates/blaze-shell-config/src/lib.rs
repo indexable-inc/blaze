@@ -673,8 +673,38 @@ mod tests {
     }
 
     #[test]
-    fn malformed_document_is_distinct_from_empty_config() {
-        assert!(UserConfig::parse_in("[editor", test_alloc()).is_err());
+    fn malformed_document_is_distinct_from_empty_config() -> Result<(), blaze_toml::Error> {
+        let counting = blaze_own::testing::Counting::new(test_alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let alloc = erased.handle();
+        assert_eq!(UserConfig::parse_in("", alloc)?, UserConfig::empty_in(alloc));
+        let source = "[editor";
+        assert_eq!(
+            UserConfig::parse_in(source, alloc),
+            Err(blaze_toml::Error {
+                at: source.len(),
+                what: ParseFailure::End { expected: blaze_toml::Expected::CloseHeader },
+            })
+        );
+        counting.assert_empty();
+        Ok(())
+    }
+
+    #[test]
+    fn parser_refusals_reach_the_reload_driver() {
+        // This setting stores no strings, so every allocation belongs to the TOML parser.
+        let events = blaze_own::testing::every_failure(&test_alloc(), |allocator| {
+            let erased = blaze_own::Erased::new(allocator);
+            let result = UserConfig::parse_in("[editor]\nauto_popup = true", erased.handle());
+            match result {
+                Ok(cfg) => Ok(cfg.auto_popup),
+                Err(error) => {
+                    assert!(matches!(error.what, ParseFailure::Memory(blaze_own::AllocFailure::Refused { .. })));
+                    Err(error)
+                }
+            }
+        });
+        assert!(matches!(events, Ok(1..)), "{events:?}");
     }
 
     #[test]

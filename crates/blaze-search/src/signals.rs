@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::cap::Map;
 use blaze_own::{DropWith, Erased, Vec, cap, replace_linear};
 
 use crate::model::{ActorKind, DocId, EventKind, SignalEvent};
@@ -196,7 +196,7 @@ fn navboost_event_weight(kind: EventKind) -> f32 {
 pub struct SignalLedger<A: Allocator + Clone> {
     events: cap::Vec<SignalEvent>,
     // Sparse IDs, with positions in append order to preserve floating-point summation order.
-    by_doc: Map<DocId, cap::Vec<usize>, FixedState, A>,
+    by_doc: Map<DocId, cap::Vec<usize>>,
     alloc: A,
 }
 
@@ -204,9 +204,10 @@ impl<A: Allocator + Clone> Drop for SignalLedger<A> {
     fn drop(&mut self) {
         let owner = Erased::new(&self.alloc);
         let alloc = owner.handle();
-        for (_, positions) in self.by_doc.drain() {
-            positions.drop_with(alloc);
+        for positions in self.by_doc.values_mut() {
+            replace_linear(positions, cap::Vec::new()).drop_with(alloc);
         }
+        replace_linear(&mut self.by_doc, Map::new()).drop_with(alloc);
         replace_linear(&mut self.events, cap::Vec::new()).drop_with(alloc);
     }
 }
@@ -216,7 +217,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             events: cap::Vec::new(),
-            by_doc: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
+            by_doc: Map::new(),
             alloc,
         }
     }

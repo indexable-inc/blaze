@@ -2,7 +2,7 @@
   "crate": "blaze-ctx",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3989,
+  "last_pr": 4242,
   "fixed": [
     {
       "pr": 3894,
@@ -127,6 +127,21 @@
         "crates/blaze-ctx/src/tests.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H414",
+      "severity": "P1",
+      "summary": "Index multiline comptime functions and expression terms beyond the first 64 exports.",
+      "mechanism": "Scan entry tokens outside comments and literals, keep restricted functions out of public exports and store signatures, line spans and source terms in cache v4. Reject spans inconsistent with signature length. Use the spans in outline, area and exact symbol hits, preferring exact case. Require source tokens for direct lexical operator-only crate hits. Access guarded trigram sets through their owned value.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs",
+        "crates/blaze-ctx/src/format.rs",
+        "crates/blaze-ctx/src/lib.rs",
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/source.rs",
+        "crates/blaze-ctx/src/tests.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -159,6 +174,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static audit retained the public extract_trigrams set and blaze_data map keys and byte vectors. Private trees use guarded cap containers.",
     "H361 static audit. No macro definitions or allow attributes. Incomplete manifests retain the directory identity and source indexing. Only parsed metadata can override the name.",
-    "H392 Repo-wide search found no outside callers of the migrated APIs. Updated the CLI and test callers. Guarded test trigram sets across assertion failures. Direct snapshots validate anchors before hashing or freshness checks, matching the CLI scan. Retained allocator-bearing data keys, bytes and writer output at codec boundaries and the driver's explicit non-durable cache publication."
+    "H392 Repo-wide search found no outside callers of the migrated APIs. Updated the CLI and test callers. Guarded test trigram sets across assertion failures. Direct snapshots validate anchors before hashing or freshness checks, matching the CLI scan. Retained allocator-bearing data keys, bytes and writer output at codec boundaries and the driver's explicit non-durable cache publication.",
+    "H414 static review found no macro definitions, allow attributes or production casts. Added coverage for |> and .match queries, signatures, cache round trips, teardown and the old export cutoff. The scanner covers the existing lib.rs or main.rs snapshot, without macro expansion. Cache publication already uses non-durable atomic replacement. No hand-written retry, cleanup guard or sorted run scan matched Pack 3–4. Codec keys, bytes and writer outputs follow the external allocator-bearing signatures. Tests await CI."
   ]
 }

@@ -2,7 +2,7 @@
   "crate": "blaze-search",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3989,
+  "last_pr": 4242,
   "fixed": [
     {
       "pr": 3894,
@@ -104,6 +104,26 @@
         "crates/blaze-search/src/signals.rs",
         "crates/blaze-search/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H414",
+      "severity": "P1",
+      "summary": "Preserve the previous document on allocation refusal and remove duplicate URI and term storage.",
+      "mechanism": "Use insertion-ordered capability maps for document and term IDs, reserve destinations before replacing postings, and remove newly interned terms on failure. Separate guarded ranking scratch from output storage. Inject allocation refusals in insertion and replacement tests.",
+      "files": [
+        "crates/blaze-search/src/engine.rs",
+        "crates/blaze-search/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H414",
+      "severity": "P2",
+      "summary": "Remove the stored allocator from the per-document signal map.",
+      "mechanism": "Use blaze_hash::cap::Map and release each position vector before the map with the ledger allocator. Add coverage for decoded scores, empty and limited responses, explanation write failures, rank bounds and Blaze operator token boundaries.",
+      "files": [
+        "crates/blaze-search/src/signals.rs",
+        "crates/blaze-search/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -133,6 +153,7 @@
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static review covered upsert rollback, decoder exits and scratch teardown. Public response, PageRank, BSG1 and blaze_data containers retain their allocator types.",
     "H361 static audit. No macro definitions or allow attributes. Both discarded format results write primitive values and strings to a growable in-memory explanation buffer.",
-    "H392 migrated response and personalized rank ownership and propagated explanation errors. Repository search found bfind callers of compute_pagerank, fold_text_in and encode_bsg1. Those outputs and the blaze-data, JSON and tab wire types retain allocators. No blaze-std dependency or production macros."
+    "H392 migrated response and personalized rank ownership and propagated explanation errors. Repository search found bfind callers of compute_pagerank, fold_text_in and encode_bsg1. Those outputs and the blaze-data, JSON and tab wire types retain allocators. No blaze-std dependency or production macros.",
+    "H414 static review found no macro definitions, allow attributes or production casts. Search separates words at ->, |> and .match. No workspace callers outside blaze-search use upsert_doc or match IndexError. Added IndexError::Allocation. Kept allocator-bearing bfind and wire signatures. Tests await CI."
   ]
 }

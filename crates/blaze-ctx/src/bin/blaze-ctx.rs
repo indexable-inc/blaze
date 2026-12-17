@@ -94,7 +94,7 @@ enum CtxError<'r> {
     Cache { path: &'static str, error: CacheError<'static> },
     InvalidIndex(CacheError<'static>),
     NoIndex { path: &'static str },
-    DocNotFound { doc: &'r str, indexed: usize },
+    OutlineNotFound { path: &'r str },
     Search(SearchError<'static>),
     Format(FormatError<'static>),
     Out(OutError),
@@ -132,8 +132,8 @@ impl fmt::Display for CtxError<'_> {
             }
             CtxError::InvalidIndex(error) => write!(f, "cannot publish {INDEX_REL_PATH}: {error}"),
             CtxError::NoIndex { path } => write!(f, "no index at {path}; run `blaze-ctx index` first"),
-            CtxError::DocNotFound { doc, indexed } => {
-                write!(f, "document {doc:?} not found in index ({indexed} docs indexed)")
+            CtxError::OutlineNotFound { path } => {
+                write!(f, "no document or crate entry indexed for {path:?}")
             }
             CtxError::Search(error) => write!(f, "{error}"),
             CtxError::Format(error) => write!(f, "{error}"),
@@ -207,7 +207,7 @@ impl Run<'_> {
                  USAGE:\n\
                  \x20 blaze-ctx [--grant root=<dir>] index [--format tab|json]\n\
                  \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand] [--include-stale]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] outline <doc-path> [--format tab|json]\n\
+                 \x20 blaze-ctx [--grant root=<dir>] outline <doc-or-entry-path> [--format tab|json]\n\
                  \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json] [--include-stale]\n\
                  \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]\n\n\
                  Use -- before positional arguments that start with --.",
@@ -434,7 +434,7 @@ impl Run<'_> {
         let Some(&doc_path) = flags.positional.first() else {
             return Err(CtxError::MissingArgument {
                 command: "outline",
-                example: "a document path, e.g. `blaze-ctx outline docs/plan/design/ctx.md`",
+                example: "a document or crate entry path, e.g. `blaze-ctx outline docs/plan/design/ctx.md`",
             });
         };
         if let Some(&first) = flags.positional.as_slice().get(1) {
@@ -443,7 +443,7 @@ impl Run<'_> {
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
         let report = doc_outline(&index, doc_path, alloc)
-            .ok_or(CtxError::DocNotFound { doc: doc_path, indexed: index.docs.len() })?;
+            .ok_or(CtxError::OutlineNotFound { path: doc_path })?;
         let val = outline_to_value(&report, alloc);
         let rendered = render_value(&val, flags.format, alloc).map_err(CtxError::Format)?;
         self.write_stdout(rendered.as_str())

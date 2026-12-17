@@ -109,6 +109,7 @@ pub mod format;
 pub mod graph;
 mod math;
 pub mod search;
+mod source;
 pub mod tree;
 
 #[cfg(test)]

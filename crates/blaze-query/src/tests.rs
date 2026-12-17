@@ -62,6 +62,19 @@ fn a_query_over_a_query_keeps_the_need() {
     assert!(read(outer(Answer::need(9)).map(|_| "unreached")) == Err(Stop::Unmade(9)));
 }
 
+#[test]
+fn and_then_only_asks_again_for_a_fact() {
+    let mut calls = 0;
+    let mut ask = |key: Q| {
+        calls += 1;
+        Answer::need(key + 1)
+    };
+    assert!(read(Answer::have(5).and_then(&mut ask)) == Err(Stop::Unmade(6)));
+    assert!(read(Answer::absent().and_then(&mut ask)) == Ok(None));
+    assert!(read(Answer::need(5).and_then(&mut ask)) == Err(Stop::Unmade(5)));
+    assert_eq!(calls, 1);
+}
+
 /// `require`: absence is the caller's error, the need stays a need. Control: have is the value.
 #[test]
 fn require_makes_absence_an_error_and_keeps_the_need() {
