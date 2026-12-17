@@ -1663,7 +1663,11 @@ impl Code {
         drop(section);
         let exec = exec_raw.cast::<u8>();
         let write = write_guard.into_inner().cast::<u8>();
-        Ok(Code { exec, write, separate_data, len, data, retired: BTreeMap::new() })
+        Ok(Code {
+            exec, write, separate_data, len, data, retired: BTreeMap::new(),
+            #[cfg(target_arch = "aarch64")]
+            run_committed: reserve.then_some([0; RUN_BITMAP]),
+        })
     }
 
     /// Marks retired whole pages `PAGE_NOACCESS` in both views so any stray fetch or write faults.
