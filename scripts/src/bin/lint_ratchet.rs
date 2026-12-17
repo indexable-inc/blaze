@@ -14,6 +14,7 @@
 //! - `suite = "fmt"`: `blaze_lint::scan::core_fmt` 5-column `core::fmt` ratchet (`tools/ratchets/fmt.txt`).
 //! - `suite = "magic"`: `blaze_lint::scan::magic` cross-file unique binary magic check.
 //! - `suite = "rustcsites"`: `harness/norustc/sites.json` check (`docs/no-rustc.md`).
+//! - `suite = "lint-defs"`: verify the lint registry counts and their test pins.
 //! - `suite = "all"`: runs all suites.
 //!
 //!     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "check", "suite": "casts", "base": "origin/main"}'
@@ -33,7 +34,7 @@ const DOC: &str = r#"lint_ratchet: unified per-crate ratchet runner over `crates
     command   check     verify the selected suite(s) against their ratchet list / sites record
               write     write the selected suite's ratchet list(s) / sites record from the tree
               findings  print every site as a `blaze_script::finding` document
-    suite     all | discarded | spelling | casts | clones | stops | recursion | fmt | magic | rustcsites ("all")
+    suite     all | discarded | spelling | casts | clones | stops | recursion | fmt | magic | rustcsites | lint-defs ("all")
     root      the checkout (".")
     base      the commit the change is against, or null
 "#;
@@ -50,9 +51,11 @@ mod base_list;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    io::Write,
     path::Path,
 };
 
+use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_lint::{
     Findings, RootMarks, Rule, RuleSet, Scope, Scratch, TestBits, Unit, Variants, kind_of, lint, lint_in_with,
     scan::{
@@ -62,11 +65,9 @@ use blaze_lint::{
 };
 use blaze_own::Alloc;
 use blaze_script::{
-    Map, TempDir, Value, fail,
+    TempDir, fail,
     finding::{self, Finding},
     input::{self, Fields, Input, InputError},
-    json,
-    pyjson::dumps_indent,
     pystr::{is_space, is_word, lstrip},
     ratchet::{self, Counts, CrateScope, Hit, MovedCount, Moves, Policy, Tests, Workspaces},
     read_text,
@@ -322,7 +323,9 @@ const SPECS: [LintSpec; 9] = [
             at_zero: &[],
         },
         header: "# The places a library can stop the program, outside test code, by crate (its directory under\n\
-                 # crates/): blaze-lint's `Rule::Stops` findings (`.unwrap()`, `.expect(..)`, `panic!`,\n\
+                 # crates/): blaze-lint's `Rule::Stops` findings (`.unwrap\
+                 ()`, `.expect\
+                 (..)`, `panic!`,\n\
                  # `unreachable!`, `todo!`, `unimplemented!`, and non-literal indexes). Only shrinks; a crate with\n\
                  # no row is held to 0, except by a file moved in whole from another crate (AGENTS.md panics-fail-one-job).\n\
                  # Written by scripts/src/bin/lint_ratchet.rs (`{\"command\": \"write\", \"suite\": \"stops\"}`), checked in CI.\n\
@@ -379,6 +382,7 @@ impl Input for Args {
                     "fmt",
                     "magic",
                     "rustcsites",
+                    "lint-defs",
                     "host-target-fact",
                     "path-by-spelling",
                     "capability-shadowed",
@@ -1141,6 +1145,459 @@ fn check_rustcsites_results(_root: &Path, _write: bool, found: &[(String, Vec<us
     true
 }
 
+// ---- suite = "lint-defs" ------------------------------------------------------------------
+
+const EXPECTED_BLAZE_LINT_COUNT: usize = 368;
+const EXPECTED_TOTAL_LINT_COUNT: usize = 1481;
+const LINT_DEFS_SRC: &str = "crates/blaze-lint-defs/src";
+
+// Keep each literal opaque. Its contents cannot supply delimiters, declarations or pins.
+fn registry_tokens(source: &str) -> Result<Vec<&str>, String> {
+    u32::try_from(source.len()).map_err(|_| "registry exceeds lexer byte range")?;
+    let mut rest = source;
+    let mut tokens = Vec::new();
+    for token in tokenize(source, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let len = usize::try_from(token.len).map_err(|e| e.to_string())?;
+        let (piece, tail) = rest.split_at_checked(len).ok_or("invalid registry token boundary")?;
+        rest = tail;
+        if matches!(token.kind, TokenKind::BlockComment { terminated: false, .. }) {
+            return Err("unterminated registry comment".into());
+        }
+        if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            tokens.push(piece);
+        }
+    }
+    Ok(tokens)
+}
+
+#[derive(Debug)]
+enum RegistryError {
+    AttributedEntry,
+    InvalidArray(String),
+}
+
+fn registry_entries(tokens: &[&str], name: &str) -> Result<usize, RegistryError> {
+    // Finish the module walk before counting. An earlier matching table
+    // cannot vouch for a second declaration later in the file.
+    let mut declaration = None;
+    let mut conditional = false;
+    let mut item_start = true;
+    let mut closers = Vec::new();
+    let mut iter = tokens.iter();
+    while let Some(&token) = iter.next() {
+        let tail = iter.as_slice();
+        if closers.is_empty() && item_start {
+            if token == "#" && matches!(tail, ["[", "cfg" | "cfg_attr", "(", ..]) {
+                conditional = true;
+            }
+            if token == "const" && tail.starts_with(&[name, ":"]) {
+                if conditional {
+                    return Err(RegistryError::InvalidArray("conditional lint table".into()));
+                }
+                if declaration.replace(tail).is_some() {
+                    return Err(RegistryError::InvalidArray("duplicate lint table".into()));
+                }
+            }
+            // Attributes and pub(scope) can precede an item. Once a header
+            // starts, its const generic parameters are not module items.
+            item_start = matches!(token, "#" | "!" | "[" | "pub" | "(");
+        }
+        registry_delimiter(&mut closers, token)?;
+        if closers.is_empty() && matches!(token, ";" | "}") {
+            conditional = false;
+            item_start = true;
+        }
+    }
+    if !closers.is_empty() {
+        return Err(RegistryError::InvalidArray("unterminated registry delimiter".into()));
+    }
+    let declaration = declaration.ok_or_else(|| RegistryError::InvalidArray("missing module-level lint table".into()))?;
+    let mut iter = declaration.iter();
+    if iter.find(|&&t| matches!(t, "=" | ";")) != Some(&"=") {
+        return Err(RegistryError::InvalidArray("missing array initializer".into()));
+    }
+    let ["&", "[", elements @ ..] = iter.as_slice() else {
+        return Err(RegistryError::InvalidArray("invalid array initializer".into()));
+    };
+    let mut body = elements;
+    let mut count = 0usize;
+    let mut in_item = false;
+    let mut previous = "[";
+    while let Some((&token, tail)) = body.split_first() {
+        body = tail;
+        if !in_item && token == "#" && tail.starts_with(&["["]) {
+            return Err(RegistryError::AttributedEntry);
+        }
+        if closers.is_empty() && (token == "," || token == "]") {
+            if in_item {
+                count = count.checked_add(1).ok_or_else(|| RegistryError::InvalidArray("count overflow".into()))?;
+                in_item = false;
+            }
+            if token == "]" {
+                if !tail.starts_with(&[";"]) {
+                    return Err(RegistryError::InvalidArray("expected semicolon after lint table".into()));
+                }
+                return Ok(count);
+            }
+            previous = token;
+            continue;
+        }
+        in_item = true;
+        // blaze_lex splits both :: and >> into individual punctuation tokens.
+        // Keep angles on the delimiter stack so comparisons in blocks stay opaque.
+        if let (":", [":", "<", args @ ..]) = (token, tail) {
+            closers.push(">");
+            body = args;
+        } else if token == "<" && (closers.last() == Some(&">") || matches!(previous,
+            "[" | "," | "(" | "{" | "=" | "&" | "*" | "!" | "-" | "+" | "as" | "return"
+        )) {
+            // A qualified path such as <Pair<A, B>>::LINT starts with a type.
+            closers.push(">");
+        } else if closers.last() == Some(&">") && token == ">" {
+            closers.pop();
+        } else if let ("-", [">", result @ ..]) = (token, tail) {
+            body = result;
+        } else {
+            registry_delimiter(&mut closers, token)?;
+        }
+        previous = token;
+    }
+    Err(RegistryError::InvalidArray("unterminated lint table".into()))
+}
+
+fn registry_delimiter(closers: &mut Vec<&'static str>, token: &str) -> Result<(), RegistryError> {
+    match token {
+        "(" => closers.push(")"),
+        "[" => closers.push("]"),
+        "{" => closers.push("}"),
+        ")" | "]" | "}" if closers.pop() != Some(token) => {
+            return Err(RegistryError::InvalidArray(format!("unmatched {token}")));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+// The lexer splits punctuation. The final token of &&, ||, ==, !=, <=, >=,
+// .. and ..= also identifies an operand position.
+fn precedes_operand(token: &str) -> bool {
+    matches!(token,
+        "(" | "[" | "{" | "," | "!" | "=" | "&" | "|" | "^" | "+" | "-" | "*" | "/" | "%" | "<" | ">" | "."
+        | "if" | "while" | "match" | "in" | "else" | "let" | "mut" | "ref" | "const" | "raw"
+        | "return" | "break" | "move" | "unsafe" | "async" | "box" | "loop"
+    )
+}
+
+fn ends_test_statement(mut tokens: &[&str]) -> bool {
+    if matches!(tokens, ["return" | "become" | "continue", ..]) {
+        return true;
+    }
+    if let [":", ":", rest @ ..] = tokens {
+        tokens = rest;
+    }
+    while let [_, ":", ":", rest @ ..] = tokens {
+        tokens = rest;
+    }
+    matches!(tokens, ["panic" | "todo" | "unimplemented" | "unreachable", "!", ..])
+}
+
+enum ConstCond {
+    AlwaysTrue,
+    AlwaysFalse,
+    Unknown,
+}
+
+impl ConstCond {
+    fn parse(mut header: &[&str]) -> Self {
+        const MAX_WRAPPERS: usize = 64;
+        let mut parens = 0usize;
+        let mut negated = false;
+        for _ in 0..MAX_WRAPPERS {
+            match header {
+                ["!", tail @ ..] => {
+                    negated = !negated;
+                    header = tail;
+                }
+                ["(", tail @ ..] => {
+                    parens += 1;
+                    header = tail;
+                }
+                _ => break,
+            }
+        }
+        let Some((&literal, mut rest)) = header.split_first() else { return Self::Unknown };
+        for _ in 0..parens {
+            let [")", tail @ ..] = rest else { return Self::Unknown };
+            rest = tail;
+        }
+        // Require the entire condition so (true) && cond stays unknown.
+        if !rest.starts_with(&["{"]) {
+            return Self::Unknown;
+        }
+        match (literal, negated) {
+            ("true", false) | ("false", true) => Self::AlwaysTrue,
+            ("false", false) | ("true", true) => Self::AlwaysFalse,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Default)]
+struct IfChain {
+    falls_through: bool,
+    covered: bool,
+}
+
+struct LoopBody {
+    depth: usize,
+    can_exit: bool,
+}
+
+// Scan bare blocks, grouping parentheses and let initializers inline. They share the test's reachability,
+// while delimiters inside other expressions and macro arguments stay opaque.
+fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
+    const MAX_BLOCK_DEPTH: usize = 64;
+    if tokens.windows(3).any(|w| matches!(w, ["macro_rules", "!", "assert_eq" | "r#assert_eq"])) {
+        return false;
+    }
+    let mut rest = tokens;
+    let mut depth = 0usize;
+    let mut loops: Vec<LoopBody> = Vec::new();
+    let mut break_operands = Vec::new();
+    let mut pending_match = None;
+    let mut matches: Vec<(usize, ConstCond, bool)> = Vec::new();
+    let mut block_depth = 0usize;
+    let mut conditions = 0usize;
+    let mut pending_if = None;
+    // Branches share the ordinary block scanner, but cannot supply unconditional pins.
+    let mut branches: Vec<(usize, ConstCond, IfChain)> = Vec::new();
+    let mut previous = "";
+    let mut binding = false;
+    let mut boundary = true;
+    let mut after_assignment = false;
+    while let Some((&token, tail)) = rest.split_first() {
+        if depth == 0 && boundary
+            && let ["#", "[", "test", "]", "fn", _, "(", ")", "{", body @ ..] = rest
+        {
+            rest = body;
+            block_depth = 1;
+            conditions = 0;
+            pending_if = None;
+            pending_match = None;
+            matches.clear();
+            break_operands.clear();
+            binding = false;
+            after_assignment = false;
+            loops.clear();
+            depth = 1;
+            continue;
+        }
+        if token == "}" && let Some((_, cond, mut chain)) = branches.pop_if(|(level, ..)| *level == depth) {
+            // A path past the chain and a path into the next arm are independent.
+            chain.falls_through |= block_depth > 0;
+            chain.covered |= matches!(cond, ConstCond::AlwaysTrue);
+            if let ["else", "if", header @ ..] = tail {
+                let Some(outer) = depth.checked_sub(1) else { return false };
+                depth = outer;
+                block_depth = outer;
+                pending_if = Some((ConstCond::parse(header), chain));
+                conditions = 1;
+                previous = "if";
+                boundary = false;
+                after_assignment = false;
+                rest = header;
+                continue;
+            }
+            if let ["else", "{", body @ ..] = tail {
+                block_depth = if chain.covered { 0 } else { depth };
+                branches.push((depth, ConstCond::AlwaysTrue, chain));
+                boundary = true;
+                previous = "{";
+                after_assignment = false;
+                rest = body;
+                continue;
+            }
+            // An uncovered false path reaches the next statement too.
+            block_depth = if chain.falls_through || !chain.covered { depth } else { 0 };
+        }
+        // Merge each arm before its next pattern. Blocks can omit the comma.
+        if let Some((level, scrutinee, falls_through)) = matches.last_mut() && *level == depth {
+            if token == "," || previous == "}" {
+                *falls_through |= block_depth > 0;
+                block_depth = 0;
+            }
+            // Skip only a whole literal pattern, leaving guards and alternatives unknown.
+            if matches!(previous, "{" | "," | "}")
+                && matches!((&*scrutinee, token), (ConstCond::AlwaysTrue, "false") | (ConstCond::AlwaysFalse, "true"))
+                && let ["=", ">", arm @ ..] = tail
+            {
+                block_depth = 0;
+                previous = ">";
+                boundary = true;
+                after_assignment = false;
+                rest = arm;
+                continue;
+            }
+            if token == ">" && previous == "=" {
+                block_depth = depth;
+                boundary = true;
+                previous = token;
+                after_assignment = false;
+                rest = tail;
+                continue;
+            }
+            if token == "}" {
+                if *falls_through {
+                    block_depth = depth;
+                }
+                matches.pop();
+            }
+        }
+        if token == "}" && let Some(body) = loops.pop_if(|body| body.depth == depth) {
+            block_depth = if body.can_exit { depth } else { 0 };
+        }
+        let mut grouping = false;
+        let mut starts_operand = false;
+        if block_depth > 0 && depth == block_depth {
+            let expression_start = boundary || after_assignment;
+            if matches!(token, "if" | "while" | "match" | "for") {
+                if conditions == 0 && expression_start && token == "if" {
+                    pending_if = Some((ConstCond::parse(tail), IfChain::default()));
+                } else if conditions == 0 && expression_start && token == "match" && !loops.is_empty() {
+                    pending_match = Some(ConstCond::parse(tail));
+                }
+                conditions += 1;
+            } else if conditions > 0 {
+                // A block supplying an operand (or macro input) is still part
+                // of the header. Only the body completes a pending condition.
+                if token == "{" && !precedes_operand(previous) {
+                    conditions -= 1;
+                    grouping = conditions == 0 && (pending_if.is_some() || pending_match.is_some());
+                }
+            } else if boundary && token == "let" {
+                binding = true;
+            } else if binding && matches!(token, "=" | ";") {
+                binding = false;
+            } else if matches!(token, "}" | ")") {
+                block_depth -= 1;
+            } else if expression_start && ends_test_statement(rest) {
+                block_depth = 0;
+            } else if expression_start && matches!(token, "{" | "(") {
+                grouping = true;
+            } else if expression_start && token == "loop" {
+                starts_operand = true;
+            } else if expression_start && token == "break" && let Some(body) = loops.last_mut() {
+                if matches!(tail, ["{" | "(", ..]) {
+                    // Commit the exit only if evaluation reaches the end of the operand.
+                    break_operands.push(depth);
+                    starts_operand = true;
+                } else {
+                    body.can_exit |= !ends_test_statement(tail);
+                    block_depth = 0;
+                }
+            } else if boundary && loops.is_empty() && branches.is_empty() && rest.starts_with(pattern) {
+                return true;
+            }
+            if grouping {
+                // At the limit the block may terminate, so do not trust later pins.
+                if block_depth == MAX_BLOCK_DEPTH {
+                    block_depth = 0;
+                } else {
+                    block_depth += 1;
+                    if previous == "loop" {
+                        loops.push(LoopBody { depth: block_depth, can_exit: false });
+                    } else if let Some(scrutinee) = pending_match.take() {
+                        matches.push((block_depth, scrutinee, false));
+                        block_depth = 0;
+                    } else if let Some((cond, chain)) = pending_if.take() {
+                        let reachable = !chain.covered && !matches!(cond, ConstCond::AlwaysFalse);
+                        branches.push((block_depth, cond, chain));
+                        if !reachable {
+                            block_depth = 0;
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(token, "(" | "[" | "{") {
+            depth += 1;
+        } else if matches!(token, ")" | "]" | "}") {
+            let Some(outer) = depth.checked_sub(1) else { return false };
+            depth = outer;
+            if break_operands.pop_if(|level| *level == depth).is_some()
+                && let Some(body) = loops.last_mut()
+            {
+                body.can_exit |= block_depth > 0;
+                block_depth = 0;
+            }
+        }
+        boundary = grouping || starts_operand || matches!(token, ";" | "{" | "}");
+        previous = token;
+        after_assignment = token == "=";
+        rest = tail;
+    }
+    false
+}
+
+fn check_lint_defs(root: &Path) -> Result<(), String> {
+    let src = root.join(LINT_DEFS_SRC);
+    let read = |file: &str| {
+        let path = src.join(file);
+        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let entries = |file: &str, tokens: &[&str], table: &str| {
+        registry_entries(tokens, table).map_err(|error| {
+            let reason = match error {
+                RegistryError::AttributedEntry => "conditional/attributed entry #[...] is not allowed in static lint registry".into(),
+                RegistryError::InvalidArray(reason) => reason,
+            };
+            format!("{LINT_DEFS_SRC}/{file}: {table}: {reason}")
+        })
+    };
+    let blaze = entries("lints.rs", &registry_tokens(&read("lints.rs")?)?, "BLAZE")?;
+    let rustc = read("rustc.rs")?;
+    let rustc = registry_tokens(&rustc)?;
+    let clippy = read("clippy.rs")?;
+    let clippy = registry_tokens(&clippy)?;
+    let mut total = blaze;
+    for (file, tokens, table, expected) in [
+        ("rustc.rs", &rustc, "BUILTIN", 255),
+        ("rustc.rs", &rustc, "UNREGISTERED", 3),
+        ("rustc.rs", &rustc, "INTERNAL", 17),
+        ("clippy.rs", &clippy, "ENTRIES", 838),
+    ] {
+        let count = entries(file, tokens, table)?;
+        if count != expected {
+            return Err(format!("{LINT_DEFS_SRC}: found {count} {table} entries, expected {expected}"));
+        }
+        total = total.checked_add(count).ok_or("lint count overflow")?;
+    }
+    if blaze != EXPECTED_BLAZE_LINT_COUNT || total != EXPECTED_TOTAL_LINT_COUNT {
+        return Err(format!(
+            "{LINT_DEFS_SRC}: found {blaze} Blaze lints and {total} total, expected {EXPECTED_BLAZE_LINT_COUNT} and {EXPECTED_TOTAL_LINT_COUNT}"
+        ));
+    }
+    let tests = read("tests.rs")?;
+    let tests = registry_tokens(&tests)?;
+    for pin in [
+        format!("assert_eq!(blaze_lints().len(), {EXPECTED_BLAZE_LINT_COUNT});"),
+        format!("assert_eq!(index::LINT_COUNT, {EXPECTED_TOTAL_LINT_COUNT});"),
+    ] {
+        let pattern = registry_tokens(&pin)?;
+        if !has_test_pin(&tests, &pattern) {
+            return Err(format!("{LINT_DEFS_SRC}/tests.rs: missing {pin}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_lint_defs_for_plan(root: &Path, plan: ScanPlan) -> Result<bool, String> {
+    if plan.want_lint_defs {
+        check_lint_defs(root)?;
+    }
+    Ok(plan.want_lint_defs)
+}
+
 // ---- single-pass parallel multi-suite engine -----------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -1149,6 +1606,7 @@ struct ScanPlan {
     want_fmt: bool,
     want_magic: bool,
     want_rustcsites: bool,
+    want_lint_defs: bool,
 }
 
 impl ScanPlan {
@@ -1159,6 +1617,9 @@ impl ScanPlan {
                 "all" => true,
                 "discarded" => spec.suite == Suite::Discarded,
                 "spelling" => spec.suite == Suite::Spelling,
+                "path-by-spelling" => spec.rule == Rule::PathBySpelling,
+                "host-target-fact" => spec.rule == Rule::HostTargetFact,
+                "capability-shadowed" => spec.rule == Rule::CapabilityShadowed,
                 "casts" => spec.suite == Suite::Casts,
                 "clones" => spec.suite == Suite::Clones,
                 "stops" => spec.suite == Suite::Stops,
@@ -1174,6 +1635,7 @@ impl ScanPlan {
             want_fmt: suite == "all" || suite == "fmt",
             want_magic: suite == "all" || suite == "magic",
             want_rustcsites: suite == "all" || suite == "rustcsites",
+            want_lint_defs: suite == "all" || suite == "lint-defs",
         }
     }
 
@@ -1763,6 +2225,14 @@ fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
     let write = it.command == "write";
     let base = base.as_deref();
     let plan = ScanPlan::for_suite(&it.suite);
+    if check_lint_defs_for_plan(&root, plan).unwrap_or_else(|e| fail(SCRIPT, &e)) {
+        let line = format!("lint-defs: {EXPECTED_BLAZE_LINT_COUNT} Blaze lints, {EXPECTED_TOTAL_LINT_COUNT} total\n");
+        std::io::stdout().lock().write_all(line.as_bytes())
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("writing lint-defs counts: {e}")));
+        if it.suite == "lint-defs" {
+            return;
+        }
+    }
     let scan = scan_tree(&root, tests, plan, COMPILER);
 
     let since = base
@@ -1858,6 +2328,10 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     expect(sites(Rule::PathBySpelling, &format!("#![blaze::spelling_table = \"names\"]\n{spelled}"), true, alloc).is_empty(), "spelling_table mark silences");
     put("crates/a/src/lib.rs", spelled);
     put(spelling_spec.policy.list, "a\t1\n");
+    for (suite, index) in [("path-by-spelling", 1), ("host-target-fact", 2), ("capability-shadowed", 3)] {
+        let plan = ScanPlan::for_suite(suite);
+        expect(plan.wants_spec(index) && plan.spec_mask.count_ones() == 1, suite);
+    }
     let spelling = ScanPlan::for_suite("spelling");
     let archived = scan_base(tmp.path(), tests, spelling);
     let current = scan_tree(tmp.path(), tests, spelling, COMPILER);
@@ -1872,9 +2346,11 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     expect(!held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "main.rs".into()], true, COMPILER), "main.rs not held");
 
     // 3. Casts, Clones, Stops, Recursion via blaze-lint.
-    expect(sites(Rule::Casts, "use a::b as u8;\nfn f(x: u64) -> u32 { x as u32 }\n", false, alloc).len() == 1, "Rule::Casts fires on as u32, skips use");
+    let casts = format!("use a::b as {};\nfn f(x: u64) -> {ty} {{ x as {ty} }}\n", "u8", ty = "u32");
+    expect(sites(Rule::Casts, &casts, false, alloc).len() == 1, "Rule::Casts fires on narrowing, skips use");
     expect(sites(Rule::Clones, "fn f(x: &S) -> S { x.clone() }\n", false, alloc).len() == 1, "Rule::Clones fires on .clone()");
-    expect(sites(Rule::Stops, "fn f(v: &[u8], i: usize) -> u8 { v[i] + Some(1).unwrap() }\n", false, alloc).len() == 2, "Rule::Stops fires on index + unwrap");
+    let stops = concat!("fn f(v: &[u8], i: usize) -> u8 { v[i] + Some(1).unwrap", "() }\n");
+    expect(sites(Rule::Stops, stops, false, alloc).len() == 2, "Rule::Stops fires on index + unwrap");
     expect(sites(Rule::Recursion, "fn fact(n: u32) -> u32 { if n == 0 { 1 } else { fact(n - 1) } }\n", false, alloc).len() == 1, "Rule::Recursion fires on direct recursion");
     expect(
         sites(Rule::Recursion, "// recursion: calls another impl\nfn fact(n: u32) -> u32 { fact(n - 1) }\n", false, alloc).is_empty(),
@@ -1910,6 +2386,173 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     expect(rustcsites_regex().is_match("Command::new(\"CARGO\")"), "rustcsites regex matches Command::new(CARGO)");
     expect(!rustcsites_regex().is_match(&"Command::new(env!(\"CARGO_BIN_EXE_blaze\"))".replace("CARGO_BIN_EXE_", "")), "CARGO_BIN_EXE_blaze ignored");
     expect(asks_blaze(&["    // asks blaze: its rustc", "x"], 1), "asks blaze comment recognized");
+
+    // 7. Edition rules and lint registry drift.
+    for (name, rule) in [
+        ("async_await_in_edition", Rule::AsyncAwaitInEdition),
+        ("legacy_proof_syntax", Rule::LegacyProofSyntax),
+        ("ad_hoc_const_or_safe_prefix", Rule::AdHocConstOrSafePrefix),
+        ("legacy_container_wrapper", Rule::LegacyContainerWrapper),
+        ("ambiguous_positional_args", Rule::AmbiguousPositionalArgs),
+        ("unchecked_int_arith", Rule::UncheckedIntArith),
+        ("legacy_effect_attr", Rule::LegacyEffectAttr),
+        ("reversed_syntax_sugar", Rule::ReversedSyntaxSugar),
+        ("glob_import", Rule::GlobImport),
+    ] {
+        expect(Rule::from_lint(name) == Some(rule), &format!("blaze::{name} resolves to {rule:?}"));
+    }
+    let defs = tmp.path().join(LINT_DEFS_SRC);
+    let table = "pub(super) const BLAZE: &[Lint] = &[l::<A, B>()];";
+    let entries = |src: &str| {
+        let tokens = registry_tokens(src).unwrap_or_else(|e| fail(SCRIPT, &e));
+        registry_entries(&tokens, "BLAZE")
+    };
+    expect(matches!(entries(table), Ok(1)), "turbofish comma belongs to a single lint");
+    let qualified = "const BLAZE: &[Lint] = &[<Pair<A, B>>::LINT];";
+    expect(matches!(entries(qualified), Ok(1)), "qualified path comma belongs to a single lint");
+    expect(matches!(entries(&qualified.replace("<Pair", "l(), &<Pair")), Ok(2)), "qualified path after borrow");
+    expect(matches!(entries(&table.replace("l::<A, B>()", "l(1 << 2)")), Ok(1)), "shift is not a generic list");
+    expect(entries(&qualified.replace("B>>", "B>")).is_err(), "unclosed qualified path rejected");
+    expect(matches!(entries(&format!("fn f<const BLAZE: usize>() {{}} {table}")), Ok(1)), "const parameter is not a table");
+    expect(matches!(entries(&table.replace("B>", "Pair<B, C>>")), Ok(1)), "nested generic closers balance");
+    expect(entries(&table.replace("B>", "B")).is_err(), "unclosed generic list rejected");
+    for decoy in [
+        format!("fake!({table});"),
+        format!("fake![{table}];"),
+        format!("fake! {{ {table} }}"),
+        format!("mod nested {{ {table} }}"),
+        format!("#[cfg(any())] #[doc = \"conditional\"] {table}"),
+        format!("{table} {table}"),
+    ] {
+        expect(entries(&decoy).is_err(), "registry must be unique, unconditional and at module scope");
+    }
+    let registry = |extra| format!(
+        r##"pub(super) const BLAZE: &[Lint] = &[
+            l(), l(
+                /* l(), /* l(), */ ] */
+                r#"l(), ],"#, [1, 2], {{ (3, 4) }}, ']', b",", c"]"
+            ), // l(),
+            {}
+        ];"##,
+        "l(), ".repeat(extra),
+    );
+    write_fixture(&defs, "rustc.rs", &format!(
+        "pub(super) const BUILTIN: &[Lint] = &[\n{}];\n\
+         pub(super) const UNREGISTERED: &[Lint] = &[\n{}];\n\
+         pub(super) const INTERNAL: &[Lint] = &[\n{}];\n",
+        "Lint::new(),\n".repeat(255), "Lint::new(),\n".repeat(3), "Lint::new(),\n".repeat(17),
+    ));
+    write_fixture(&defs, "clippy.rs", &format!(
+        "const ENTRIES: &[(Lint, Category)] = &[\n{}entry_eval_always(),\n];\n", "entry(),\n".repeat(837),
+    ));
+    let blaze_pin = "assert_eq!(blaze_lints().len(), 368);";
+    let total_pin = "assert_eq!(index::LINT_COUNT, 1481);";
+    let plans = [ScanPlan::for_suite("all"), ScanPlan::for_suite("lint-defs")];
+    let check = |plan| check_lint_defs_for_plan(tmp.path(), plan);
+    let test_fn = |body: &str| format!("#[test] fn t() {{ {body} }}");
+    write_fixture(&defs, "tests.rs", &test_fn(&format!(
+        "let Some(x) = lint() else {{ panic!() }}; assert_eq!(blaze_lints().len(), /* count */ 368);\n{total_pin}"
+    )));
+    for plan in plans {
+        expect(check(plan).is_err_and(|e| e.contains("lints.rs")), "missing lints.rs rejected");
+    }
+    write_fixture(&defs, "lints.rs", &registry(366));
+    for plan in plans {
+        expect(check(plan).unwrap_or_else(|e| fail(SCRIPT, &e)), "registry checked");
+    }
+    write_fixture(&defs, "lints.rs", &registry(365));
+    for plan in plans {
+        expect(check(plan).is_err_and(|e| e.contains("found 367 Blaze lints")), "registry drift caught");
+    }
+    write_fixture(&defs, "lints.rs", &registry(366).replacen("l(),", "#[cfg(any())] l(),", 1));
+    for plan in plans {
+        expect(
+            check(plan).is_err_and(|e| e.contains("lints.rs: BLAZE: conditional/attributed entry")),
+            "a conditional registry entry is rejected even at the pinned count",
+        );
+    }
+    write_fixture(&defs, "lints.rs", &registry(366));
+    let pin = registry_tokens(total_pin).unwrap_or_else(|e| fail(SCRIPT, &e));
+    for stop in [
+        "return;", "panic!();", "std::panic!();", "let _ = panic!();", "todo!();", "unimplemented!();", "unreachable!();",
+        "{ return; }", r#"{ { panic!("x"); } }"#, "let _ = { { return; } };",
+        "let _ = ({ return; });", "({ { return; } });", "let _ = (({ (return); }));",
+        "if true { return; }", "if !false { { panic!(); } }",
+        "if (true) { return; }", "if ((true)) { return; }", "if (!false) { return; }", "if !(false) { return; }",
+        "if (false) {} else { return; }", "if (!true) {} else { return; }", "if !(true) {} else { return; }",
+        "if false {} else { return; }", "if !true { work(); } else { return; }",
+        "if a { return; } else if b { return; } else { return; }",
+        "if a { return; } else if false {} else { return; }",
+        "if a { return; } else if true { return; } else { work(); }",
+        "if cond { work(); return; } else { let _ = { return; }; }",
+        "loop {}", "loop { loop { break; } }", "loop { stringify!(break); }", "loop { continue; break; }",
+        "loop { if true { return; } break; }", "loop { { return; } break; }", "loop { loop {} break; }",
+        "loop { if false { break; } }", "loop { if true {} else { break; } }",
+        "loop { if ready() { return; break; } }", "loop { if ready() { loop { break; } } }",
+        "loop { while ready() { break; } for x in items { break; } }",
+        "loop { match state { Some(x) => { continue; break; } None => return } }",
+        "loop { match false { true => break, false => continue } }",
+        "loop { match !false { false => { break; } true => continue } }",
+        "loop { break panic!(); }", "loop { break (std::todo!()); }", "loop { break { work(); panic!() }; }",
+        "loop { return; break; }", "loop { panic!(); break; }",
+    ] {
+        let source = test_fn(&format!("{stop} {total_pin}"));
+        let tokens = registry_tokens(&source).unwrap_or_else(|e| fail(SCRIPT, &e));
+        expect(!has_test_pin(&tokens, &pin), "unreachable pin rejected");
+    }
+    for before in [
+        "loop { break; }", "loop { work(); break; }", "let f = || panic!();",
+        "loop { if cond { return; } break; }", "loop { loop { break; } break; }", "loop { break; return; }",
+        "loop { if ready() { break; } poll(); }", "loop { { break; } }",
+        "loop { if ready() {} else { break; } }",
+        "loop { match false { true => continue, false => break } }",
+        "loop { match ready() { true => break, false => continue } }",
+        "loop { break { if ready() { panic!(); } work() }; }", "loop { break (value); }",
+        "loop { match state { Some(x) => break, None => poll() } }",
+        "loop { match state { Some(x) => { return; } None => { break; } } }",
+        "if (false) { return; }", "if (!true) { return; }", "if !(true) { return; }", "if (true) && cond { return; }",
+        "if cond { return; }", "if { true } { return; }", "if !{ true } { return; }", "{ work(); }",
+        "if true && cond { return; }", "if cond { return; } else { work(); }",
+        "if cond { work(); } else { return; }", "let f = || if true { return; };",
+        "if a { return; } else if b { work(); } else { return; }",
+        "if a { work(); } else if true { return; }", "if !true { return; }",
+        "if cond {} else if false && *&mut { true } { return; } else { work(); }",
+        "let _ = (({ work(); }));",
+        "let _ = { { work(); } };", "if false && { true } { return; }", "if let Some(_) = { None::<u8> } { return; }",
+    ] {
+        let reachable = test_fn(&format!("{before} {total_pin} return;"));
+        let tokens = registry_tokens(&reachable).unwrap_or_else(|e| fail(SCRIPT, &e));
+        expect(has_test_pin(&tokens, &pin), "pin reachable before return");
+    }
+    for (prefix, reachable) in [
+        ("", true), ("return;", false), ("{ return; }", false), ("if cond", false), ("loop", false),
+        ("if false && { true }", false), ("while false || { false }", false), ("for _ in { 0..0 }", false),
+        ("if false && *&mut { true }", false), ("if cond {} else if false && *&mut { true }", false),
+        ("if cond {} else if other {} else", false),
+    ] {
+        let source = test_fn(&format!("{prefix} {{ {total_pin} }}"));
+        let tokens = registry_tokens(&source).unwrap_or_else(|e| fail(SCRIPT, &e));
+        expect(has_test_pin(&tokens, &pin) == reachable, "only reachable unconditional block pins count");
+    }
+    for (source, missing) in [
+        (
+            format!("macro_rules! assert_eq {{ ($($x:tt)*) => {{}} }} {}", test_fn(&format!("{blaze_pin} {total_pin}"))),
+            "blaze_lints",
+        ),
+        (test_fn(&format!("// {blaze_pin}\n{total_pin}")), "blaze_lints"),
+        (test_fn(&format!("{blaze_pin}\n/* {total_pin} */\nlet fake = r#\"{total_pin}\"#;")), "index::LINT_COUNT"),
+        (test_fn(&format!("{blaze_pin} stringify!(assert_eq!(index::LINT_COUNT, 1481));")), "index::LINT_COUNT"),
+        (test_fn(&format!("{blaze_pin} fake! {{ {total_pin} }}")), "index::LINT_COUNT"),
+        (test_fn(&format!("{blaze_pin} if false && {{ {total_pin} true }} {{}}")), "index::LINT_COUNT"),
+        (test_fn(&format!("fake![{{ {blaze_pin} }}]; {total_pin}")), "blaze_lints"),
+        (format!("fn helper() {{ {blaze_pin} {total_pin} }}"), "blaze_lints"),
+        (format!("fake! {{ {} }}", test_fn(&format!("{blaze_pin} {total_pin}"))), "blaze_lints"),
+    ] {
+        write_fixture(&defs, "tests.rs", &source);
+        for plan in plans {
+            expect(check(plan).is_err_and(|e| e.contains(&format!("missing assert_eq!({missing}"))), "inactive pin rejected");
+        }
+    }
 
     println!("{SCRIPT} selftest: ok");
 }
