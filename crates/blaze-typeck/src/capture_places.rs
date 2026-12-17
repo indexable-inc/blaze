@@ -1533,7 +1533,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Stop at raw pointers and unions. A missing ADT cannot prove disjoint fields.
     fn raw_or_union(&mut self, t: Ty) -> Result<bool, Stop> {
         if let TyView::Adt(k, _) = self.view(t) {
-            return Ok(self.reads.adt(k)?.is_none_or(|a| a.kind == AdtKind::Union));
+            return Ok(self.reads.adt(k)?.map_or(true, |a| a.kind == AdtKind::Union));
         }
         Ok(matches!(self.view(t), TyView::Ptr(..)))
     }

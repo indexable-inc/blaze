@@ -217,7 +217,10 @@ fn append_columns(
     let len = u32::try_from(fingerprints.len()).map_err(|_| full)?;
     start.checked_add(len).ok_or(full)?;
     let at = u32::try_from(storage.len()).map_err(|_| full)?;
-    let padded = len.checked_next_multiple_of(32).ok_or(full)?;
+    let padded = prefilter::stride_for(len);
+    if len != 0 && padded == 0 {
+        return Err(full);
+    }
     let bytes = padded.checked_mul(prefilter::WIDTH as u32).ok_or(full)?;
     at.checked_add(bytes).ok_or(full)?;
     let stride = prefilter::columns_of(fingerprints, scratch);

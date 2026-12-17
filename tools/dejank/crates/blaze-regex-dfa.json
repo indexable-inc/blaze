@@ -3,7 +3,18 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H281",
+      "severity": "P1",
+      "summary": "Replace four Stage-0 integer ceiling divisions.",
+      "mechanism": "Compute bitset word counts and the NFA arm limit using quotient and remainder without adding to the input.",
+      "files": [
+        "crates/blaze-regex-dfa/src/lib.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -12,6 +23,7 @@
   },
   "conclusions": [
     "H235 moved regex_dfa and its unit tests from blaze-typeck into blaze-regex-dfa.",
-    "The regex feature of blaze-typeck enables this dependency and re-exports it as regex_dfa."
+    "The regex feature of blaze-typeck enables this dependency and re-exports it as regex_dfa.",
+    "H281 reviewed parser, allocator and matcher signatures and the typeck re-export. No cap teardown sites found. Static review only."
   ]
 }

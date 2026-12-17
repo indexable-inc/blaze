@@ -431,7 +431,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     };
                     let bt_res = self.ty.resolve(bt)?;
                     if let TyView::Adt(k, _) = self.view(bt_res) {
-                        if self.reads.adt(k)?.is_none_or(|adt| adt.kind == AdtKind::Union) {
+                        if self.reads.adt(k)?.map_or(true, |adt| adt.kind == AdtKind::Union) {
                             return Ok(false);
                         }
                     }

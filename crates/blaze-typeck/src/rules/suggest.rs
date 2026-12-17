@@ -181,7 +181,7 @@ pub fn pick(s: &Suggests<'_>, hole: &Hole, text: &dyn NameText, rules: Rules, al
         // better, so the order of the record breaks nothing but true ties.
         match best {
             Some((b, _)) if rank >= b => {
-                if second.is_none_or(|(s2, _)| rank < s2) {
+                if second.map_or(true, |(s2, _)| rank < s2) {
                     second = Some((rank, c));
                 }
             }

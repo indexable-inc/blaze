@@ -327,7 +327,7 @@ impl FieldShape {
             }
             self.count = Some(n);
         }
-        self.count.is_none_or(|n| self.min_count <= n)
+        self.count.map_or(true, |n| self.min_count <= n)
     }
 }
 

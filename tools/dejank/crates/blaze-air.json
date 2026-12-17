@@ -3,7 +3,18 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "pr": null,
+      "lane": "H281",
+      "severity": "P1",
+      "summary": "Bind the order verification bitmap to its scratch allocator.",
+      "mechanism": "BrandedAlloc::scope ties bitmap growth and guarded release to one grant. The stack window path is unchanged.",
+      "files": [
+        "crates/blaze-air/src/lib.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -12,6 +23,7 @@
   },
   "conclusions": [
     "H235 moved typed_body and its unit tests from blaze-typeck into blaze-air.",
-    "blaze-typeck re-exports the crate as typed_body to preserve existing imports."
+    "blaze-typeck re-exports the crate as typed_body to preserve existing imports.",
+    "H281 checked LIR columns, ZIR metadata, flow masks and lowering callers. Public AIR owners and with_tys retain the existing column types and DropWith<Alloc> contract. No listed Stage-0 calls found. Static review only."
   ]
 }

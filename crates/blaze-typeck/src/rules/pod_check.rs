@@ -983,7 +983,7 @@ fn apply_pat_ranges<'a>(
         .map_err(PodCheckError::Pod);
     }
 
-    if !items.len().is_multiple_of(2) {
+    if items.len() % 2 != 0 {
         return Err(invalid());
     }
     // Range pattern pairs `(lo, hi)` over unsigned/signed scalar types.

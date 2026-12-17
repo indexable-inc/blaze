@@ -19,8 +19,8 @@ use blaze_lir::func::{
     SlotRec, VarRec,
 };
 use blaze_lir::{Head, LirTablesView};
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith};
+use blaze_own::cap::{BrandedVecIdx, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith};
 use blaze_zir::{ItemMetadata, blaze_flags, repr_flags};
 
 mod record;
@@ -1510,10 +1510,12 @@ fn verify_order(order: &[u32], len: usize, scratch: Option<Alloc<'_>>) -> Result
     const WORDS: usize = 128;
     let words = len / 64 + usize::from(len % 64 != 0);
     let valid = if let Some(alloc) = scratch.filter(|_| words > WORDS) {
-        let mut seen = with alloc = alloc { Vec::from_elem(0u64, words) };
-        let prefix = valid_order_prefix(order, len, 0, &mut seen);
-        seen.drop_with(alloc);
-        prefix
+        BrandedAlloc::scope(alloc, |cx| {
+            let bitmap = BrandedVecIdx::<u64, usize>::new();
+            let mut seen = blaze_own::LinearGuard::new(bitmap, |v| v.free(cx));
+            seen.extend_from_iter(cx, core::iter::repeat(0u64).take(words));
+            valid_order_prefix(order, len, 0, &mut seen)
+        })
     } else {
         // An earlier logical duplicate can belong to a later physical window.
         // Report the same first invalid row with and without scratch.

@@ -622,7 +622,8 @@ pub struct LifetimeParams<A: Allocator> {
 impl<A: Allocator + Clone> LifetimeParams<A> {
     /// `count` parameters, all early-bound, no outlives clause.
     pub fn new_in(count: u32, alloc: A) -> LifetimeParams<A> {
-        let words = (count as usize).div_ceil(64);
+        let bits = count as usize;
+        let words = bits / 64 + usize::from(bits % 64 != 0);
         LifetimeParams { count, late: Vec::from_elem_in(0u64, words, alloc.clone()), outlives: Vec::new_in(alloc) }
     }
 }
