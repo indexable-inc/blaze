@@ -323,10 +323,8 @@ pub fn words_of(bytes: &[u8; OUT_LEN]) -> [u32; 8] {
 /// The same initial chaining value in every lane.
 #[inline(always)]
 pub fn broadcast<const N: usize>(key: &[u32; 8]) -> [[u32; N]; 8] {
-    [
-        [key[0]; N], [key[1]; N], [key[2]; N], [key[3]; N],
-        [key[4]; N], [key[5]; N], [key[6]; N], [key[7]; N],
-    ]
+    let [a, b, c, d, e, f, g, h] = *key;
+    [[a; N], [b; N], [c; N], [d; N], [e; N], [f; N], [g; N], [h; N]]
 }
 
 pub(crate) fn first_8(w: &[u32; 16]) -> [u32; 8] {
@@ -814,7 +812,8 @@ impl Hasher {
     fn push_cv(&mut self, cv: [u32; 8], counter: u64) {
         let CvStack::Active { len, cvs } = &mut self.stack else {
             let mut cvs = [[0; 8]; MAX_DEPTH + 1];
-            cvs[0] = cv;
+            let [first, ..] = &mut cvs;
+            *first = cv;
             self.stack = CvStack::Active { len: 1, cvs };
             return;
         };
@@ -1431,6 +1430,7 @@ mod x86 {
 
 #[cfg(test)]
 mod tests {
+    use blaze_int::Int;
     use blaze_sim::{Config, Tape, check};
 
     use super::{
@@ -1441,7 +1441,7 @@ mod tests {
     #[test]
     fn last_chunk_cannot_append_past_the_byte_limit() {
         let mut h = Hasher::new();
-        h.chunk.counter = u64::MAX / CHUNK_LEN as u64;
+        h.chunk.counter = u64::MAX / CHUNK_LEN.widen_to::<u64>();
         h.update(&[0; CHUNK_LEN - 1]);
         assert_eq!(h.count(), u64::MAX);
         assert!(!h.is_err());
@@ -1452,14 +1452,14 @@ mod tests {
 
     #[test]
     fn subtree_requires_a_representable_byte_offset() {
-        let mut h = SubtreeHasher::new_subtree(u64::MAX / CHUNK_LEN as u64 + 1);
+        let mut h = SubtreeHasher::new_subtree(u64::MAX / CHUNK_LEN.widen_to::<u64>() + 1);
         assert!(h.is_err());
         assert!(h.update(b"abc").is_err());
     }
 
     #[test]
     fn subtree_limit_includes_start_offset() {
-        let mut h = SubtreeHasher::new_subtree(u64::MAX / CHUNK_LEN as u64);
+        let mut h = SubtreeHasher::new_subtree(u64::MAX / CHUNK_LEN.widen_to::<u64>());
         assert!(!h.is_err());
         h.update(&[0; CHUNK_LEN]);
         assert!(h.is_err());
@@ -1517,12 +1517,12 @@ mod tests {
 
     /// Deterministic byte value at stream offset `pos`, avoiding any heap buffer for multi-MB tests.
     fn pattern_byte(pos: usize) -> u8 {
-        let mut x = (pos as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut x = pos.widen_to::<u64>().wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         x ^= x >> 30;
         x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         x ^= x >> 27;
         x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((x ^ (x >> 31)) >> 56) as u8
+        (x ^ (x >> 31)).to_be_bytes()[0]
     }
 
     /// Fills `dst` with [`pattern_byte`] starting at logical stream offset `start`.
@@ -1710,7 +1710,7 @@ mod tests {
         let ctx_key = context_key(domain);
         let mut mac_key = [0; 32];
         for (i, byte) in mac_key.iter_mut().enumerate() {
-            *byte = (i as u8).wrapping_mul(13).wrapping_add(7);
+            *byte = i.to_le_bytes()[0].wrapping_mul(13).wrapping_add(7);
         }
         let splits = [17usize, 64, 511, 1024, 2049, 8193];
 

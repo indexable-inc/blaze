@@ -1,27 +1,50 @@
-//! [`blaze_rng::choose!`] from another crate, as every caller uses it: inside blaze-rng its
-//! `$crate::choose!` recursion is refused (`macro_expanded_macro_exports_accessed_by_absolute_paths`,
-//! issue #52234), so its test lives here and blaze-rng itself never calls it.
+use blaze_rng::SplitMix64;
 
-use blaze_rng::{SplitMix64, choose};
-
-/// Each open arm about as often as the others, a closed one never.
 #[test]
-fn choose_takes_open_arms_evenly() {
+fn choose_takes_open_arms_evenly() -> Result<(), &'static str> {
     let mut rng = SplitMix64::new(11);
+    let mut values = rng.clone();
     let mut taken = [0u32; 4];
     for _ in 0..12_000 {
-        let arm: usize = choose!(rng; 0, if false => 1, 2, 3);
-        taken[arm] += 1;
+        let arm = rng.choose_open(&[true, false, true, true]).ok_or("no open arm selected")?;
+        if values.choose_from(&[(true, 0), (false, 1), (true, 2), (true, 3)]) != Some(arm) {
+            return Err("value and position draws disagree");
+        }
+        *taken.get_mut(arm).ok_or("invalid arm")? += 1;
     }
-    assert_eq!(taken[1], 0, "{taken:?}");
-    for n in [taken[0], taken[2], taken[3]] {
-        assert!((3600..4400).contains(&n), "{taken:?}");
+    let [a, closed, b, c] = taken;
+    if closed != 0 || ![a, b, c].into_iter().all(|n| (3600..4400).contains(&n)) {
+        return Err("unexpected selection frequencies");
     }
+    Ok(())
 }
 
 #[test]
-fn guarded_choices_return_an_option() {
+fn guarded_choices_return_an_option() -> Result<(), &'static str> {
     let mut rng = SplitMix64::new(0);
-    assert_eq!(choose!(rng; if false => 0u8), None);
-    assert_eq!(choose!(rng; if false => 0u8, if true => 1u8), Some(1));
+    if rng.choose_from(&[(false, 0u8)]).is_some()
+        || rng.choose_from(&[(false, 0u8), (true, 1u8)]) != Some(1)
+    {
+        return Err("expected only enabled values");
+    }
+    Ok(())
+}
+
+#[test]
+fn fallback_skips_the_callback_but_consumes_a_draw() -> Result<(), &'static str> {
+    let mut rng = SplitMix64::new(11);
+    let mut expected = rng.clone();
+    let mut calls = 0;
+    let mut run = |i| {
+        calls += 1;
+        i
+    };
+    let closed = rng.choose_or(&[false, false], 9, &mut run);
+    let open = rng.choose_or(&[false, true], 9, &mut run);
+    expected.next_u64();
+    expected.next_u64();
+    if closed != 9 || open != 1 || calls != 1 || rng != expected {
+        return Err("unexpected choice, callback count or stream position");
+    }
+    Ok(())
 }

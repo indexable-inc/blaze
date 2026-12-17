@@ -156,25 +156,28 @@ impl fmt::Display for ThresholdError {
                 f,
                 "threshold {threshold} exceeds authorized key count {key_count}"
             ),
-            ThresholdError::DuplicateAuthorizedKey { pubkey } => write!(
+            ThresholdError::DuplicateAuthorizedKey { pubkey: [p0, p1, p2, p3, ..] } => write!(
                 f,
                 "threshold policy contains duplicate authorized key {:02x}{:02x}{:02x}{:02x}..",
-                pubkey[0], pubkey[1], pubkey[2], pubkey[3]
+                p0, p1, p2, p3
             ),
-            ThresholdError::UnknownSigner { signer_pubkey } => write!(
+            ThresholdError::UnknownSigner { signer_pubkey: [p0, p1, p2, p3, ..] } => write!(
                 f,
                 "signature from unauthorized key {:02x}{:02x}{:02x}{:02x}..",
-                signer_pubkey[0], signer_pubkey[1], signer_pubkey[2], signer_pubkey[3]
+                p0, p1, p2, p3
             ),
-            ThresholdError::DuplicateSigner { signer_pubkey } => write!(
+            ThresholdError::DuplicateSigner { signer_pubkey: [p0, p1, p2, p3, ..] } => write!(
                 f,
                 "duplicate signature from signer {:02x}{:02x}{:02x}{:02x}..",
-                signer_pubkey[0], signer_pubkey[1], signer_pubkey[2], signer_pubkey[3]
+                p0, p1, p2, p3
             ),
-            ThresholdError::InvalidSignature { signer_pubkey, refused } => write!(
+            ThresholdError::InvalidSignature {
+                signer_pubkey: [p0, p1, p2, p3, ..],
+                refused,
+            } => write!(
                 f,
                 "invalid Ed25519 signature from signer {:02x}{:02x}{:02x}{:02x}..: {refused}",
-                signer_pubkey[0], signer_pubkey[1], signer_pubkey[2], signer_pubkey[3]
+                p0, p1, p2, p3
             ),
             ThresholdError::InsufficientSignatures { required, verified } => write!(
                 f,

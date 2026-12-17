@@ -337,7 +337,7 @@ impl<'a> Builder<'a> {
 
     /// The rows written so far.
     pub fn rows(&self) -> usize {
-        self.tag.0.len()
+        self.tag.len()
     }
 
     fn next_row(&self) -> Result<u32, BuildError> {
@@ -359,8 +359,8 @@ impl<'a> Builder<'a> {
     pub fn back_edge<T: Tys>(&mut self, tys: &T, goal: Pred) -> Result<StepId, BuildError> {
         let r = self.push_row(tys, goal, By::Auto, &[]).and_then(|row| {
             // The row is the last one: mark it a back-edge with no target yet.
-            let tag = self.tag.0.last_mut().ok_or(BuildError::Empty)?;
-            let payload = self.payload.0.last_mut().ok_or(BuildError::Empty)?;
+            let tag = self.tag.get_mut().last_mut().ok_or(BuildError::Empty)?;
+            let payload = self.payload.get_mut().last_mut().ok_or(BuildError::Empty)?;
             *tag = TAG_COINDUCTIVE;
             *payload = UNSET;
             Ok(row)
@@ -400,14 +400,14 @@ impl<'a> Builder<'a> {
         let (words, split) = self.encoder.encode(tys, Some(goal), args).map_err(BuildError::Canon)?;
         let goal_words = words.get(..split).ok_or(BuildError::Empty)?;
         let arg_words = words.get(split..).ok_or(BuildError::Empty)?;
-        grow(self.goal_words.0.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
-        grow(self.arg_words.0.len(), arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?;
-        grow(self.nested.0.len(), nested.len(), Table::Nested, MAX_NESTED)?;
+        grow(self.goal_words.len(), split, Table::GoalWords, MAX_GOAL_WORDS)?;
+        grow(self.arg_words.len(), arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?;
+        grow(self.nested.len(), nested.len(), Table::Nested, MAX_NESTED)?;
         if def.is_some() {
-            grow(self.defs.0.len(), 1, Table::Defs, MAX_DEFS)?;
+            grow(self.defs.len(), 1, Table::Defs, MAX_DEFS)?;
         }
         let payload = match by {
-            By::Impl { .. } | By::Normalize { .. } => len_u32(self.defs.0.len(), Table::Defs, MAX_DEFS)?,
+            By::Impl { .. } | By::Normalize { .. } => len_u32(self.defs.len(), Table::Defs, MAX_DEFS)?,
             By::Env { clause } => clause,
             By::Builtin(b) => b.code(),
             By::Auto => 0,
@@ -415,20 +415,20 @@ impl<'a> Builder<'a> {
             By::AliasBound { bound } => bound,
         };
         // Every check passed (the caps bound each length below `u32::MAX`): commit.
-        with alloc = self.goal_words.1 {
+        with alloc = self.goal_words.allocator() {
             if let Some(d) = def {
-                self.defs.0.push(d);
+                self.defs.get_mut().push(d);
             }
-            self.goal_words.0.extend_from_slice(goal_words);
-            self.arg_words.0.extend_from_slice(arg_words);
+            self.goal_words.get_mut().extend_from_slice(goal_words);
+            self.arg_words.get_mut().extend_from_slice(arg_words);
             for &c in nested {
-                self.nested.0.push(c.0);
+                self.nested.get_mut().push(c.0);
             }
-            self.goal_end.0.push(len_u32(self.goal_words.0.len(), Table::GoalWords, MAX_GOAL_WORDS)?);
-            self.arg_end.0.push(len_u32(self.arg_words.0.len(), Table::ArgWords, MAX_ARG_WORDS)?);
-            self.nested_end.0.push(len_u32(self.nested.0.len(), Table::Nested, MAX_NESTED)?);
-            self.payload.0.push(payload);
-            self.tag.0.push(tag);
+            self.goal_end.get_mut().push(len_u32(self.goal_words.len(), Table::GoalWords, MAX_GOAL_WORDS)?);
+            self.arg_end.get_mut().push(len_u32(self.arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?);
+            self.nested_end.get_mut().push(len_u32(self.nested.len(), Table::Nested, MAX_NESTED)?);
+            self.payload.get_mut().push(payload);
+            self.tag.get_mut().push(tag);
         }
         Ok(StepId(row))
     }
@@ -436,8 +436,8 @@ impl<'a> Builder<'a> {
     /// Names the ancestor `target` the back-edge `back` closes a cycle with.
     pub fn close_cycle(&mut self, back: StepId, target: StepId) -> Result<(), BuildError> {
         let b = idx(back.0);
-        let valid = self.tag.0.get(b) == Some(&TAG_COINDUCTIVE) && target.0 > back.0 && idx(target.0) < self.rows();
-        let r = match self.payload.0.get_mut(b) {
+        let valid = self.tag.as_slice().get(b) == Some(&TAG_COINDUCTIVE) && target.0 > back.0 && idx(target.0) < self.rows();
+        let r = match self.payload.get_mut().get_mut(b) {
             Some(slot) if valid && *slot == UNSET => {
                 *slot = target.0;
                 Ok(())
@@ -456,7 +456,7 @@ impl<'a> Builder<'a> {
         if self.rows() == 0 {
             return Err(BuildError::Empty);
         }
-        for (i, (&t, &p)) in self.tag.0.iter().zip(self.payload.0.iter()).enumerate() {
+        for (i, (&t, &p)) in self.tag.iter().zip(self.payload.iter()).enumerate() {
             if t == TAG_COINDUCTIVE && p == UNSET {
                 return Err(BuildError::Unclosed { row: len_u32(i, Table::Rows, MAX_ROWS)? });
             }
@@ -466,26 +466,26 @@ impl<'a> Builder<'a> {
         let counts = [
             VERSION,
             len_u32(self.rows(), Table::Rows, MAX_ROWS)?,
-            len_u32(self.goal_words.0.len(), Table::GoalWords, MAX_GOAL_WORDS)?,
-            len_u32(self.arg_words.0.len(), Table::ArgWords, MAX_ARG_WORDS)?,
-            len_u32(self.nested.0.len(), Table::Nested, MAX_NESTED)?,
-            len_u32(self.defs.0.len(), Table::Defs, MAX_DEFS)?,
+            len_u32(self.goal_words.len(), Table::GoalWords, MAX_GOAL_WORDS)?,
+            len_u32(self.arg_words.len(), Table::ArgWords, MAX_ARG_WORDS)?,
+            len_u32(self.nested.len(), Table::Nested, MAX_NESTED)?,
+            len_u32(self.defs.len(), Table::Defs, MAX_DEFS)?,
         ];
         for c in counts {
             out.extend_from_slice(&c.to_le_bytes());
         }
-        for col in [&self.goal_end.0, &self.arg_end.0, &self.nested_end.0, &self.payload.0] {
+        for col in [self.goal_end.as_slice(), self.arg_end.as_slice(), self.nested_end.as_slice(), self.payload.as_slice()] {
             for &w in col.iter() {
                 out.extend_from_slice(&w.to_le_bytes());
             }
         }
-        out.extend_from_slice(self.tag.0.as_slice());
-        for col in [&self.goal_words.0, &self.arg_words.0, &self.nested.0] {
+        out.extend_from_slice(self.tag.as_slice());
+        for col in [self.goal_words.as_slice(), self.arg_words.as_slice(), self.nested.as_slice()] {
             for &w in col.iter() {
                 out.extend_from_slice(&w.to_le_bytes());
             }
         }
-        for d in self.defs.0.iter() {
+        for d in self.defs.iter() {
             out.extend_from_slice(&d.0.to_le_bytes());
         }
         Ok(())

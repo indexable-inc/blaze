@@ -1,5 +1,6 @@
 {
   "crate": "blaze-cert",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4020,
@@ -178,6 +179,37 @@
         "crates/blaze-cert/src/emit.rs",
         "crates/blaze-cert/src/lean_kernel.rs"
       ]
+    },
+    {
+      "lane": "H430",
+      "severity": "P1",
+      "summary": "Remove proof_kind!, buffer deref implementations and test std imports",
+      "mechanism": "Implement ProofKind directly, use explicit Guarded accessors and switch fixtures to alloc and unwind guards. Horde static mode. No local compilation or tests ran.",
+      "files": [
+        "crates/blaze-cert/src/backend_and_runtime_proofs.rs",
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_prelude.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/cic_world.rs",
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/emit_tests.rs",
+        "crates/blaze-cert/src/flow_soundness_proofs.rs",
+        "crates/blaze-cert/src/guarded.rs",
+        "crates/blaze-cert/src/lang_safety.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/lib.rs",
+        "crates/blaze-cert/src/memory_and_array_proofs.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/pcc.rs",
+        "crates/blaze-cert/src/questions.rs",
+        "crates/blaze-cert/src/report.rs",
+        "crates/blaze-cert/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -205,6 +237,7 @@
     "H304 static audit of all 23 production files found no remaining violations of the six safe-by-default rules. Public APIs, wire formats and constant-time digest comparisons are unchanged. No compilation or tests ran.",
     "H350 static review found no production as casts. Certificate columns use blaze_own::cap::Vec. Builder and Checker now share RowEncoder logic. Each encoder reuses its own blaze_own::Vec because blaze_solve::canon::Canon::pred and term require that concrete output type. Structural unification only needs an empty local solver vector. Solver environment and read export APIs also require concrete vectors in fixtures. Higher-ranked teardown callbacks use typed coercions. The casts in format_rust are generated text. No compilation or tests ran.",
     "H357 static review of 25 source files found no allow attributes, ignored results, production as casts or legacy containers. Improved LRAT and PCC diagnostics and proof limit handling. Kept 8 conversions to existing domain errors. Removed 2 macros and kept proof_kind! to generate trait implementations. No compilation or tests ran.",
-    "H384 static review found zero remaining cause-discarding map_err closures across the eight sites. No builds or tests ran."
+    "H384 static review found zero remaining cause-discarding map_err closures across the eight sites. No builds or tests ran.",
+    "H430 static review: Remove proof_kind!, buffer deref implementations and test std imports. No local compilation or tests ran in Horde mode."
   ]
 }

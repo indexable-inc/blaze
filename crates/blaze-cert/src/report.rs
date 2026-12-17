@@ -30,18 +30,18 @@ pub(crate) fn format_counterexample<'a>(
     let mut out = guard(String::new(), alloc);
     for (name, width, value) in counterexample.bv_values.as_slice() {
         if !out.is_empty() {
-            out.0.push_str(", ");
+            out.get_mut().push_str(", ");
         }
-        format_into(&mut out.0, format_args!("{}:u{}={}", name.as_str(), width, value));
+        format_into(out.get_mut(), format_args!("{}:u{}={}", name.as_str(), width, value));
     }
     for (name, value) in counterexample.bool_values.as_slice() {
         if !out.is_empty() {
-            out.0.push_str(", ");
+            out.get_mut().push_str(", ");
         }
-        format_into(&mut out.0, format_args!("{}:bool={}", name.as_str(), value));
+        format_into(out.get_mut(), format_args!("{}:bool={}", name.as_str(), value));
     }
     if out.is_empty() {
-        out.0.push_str("<empty counterexample>");
+        out.get_mut().push_str("<empty counterexample>");
     }
     out
 }
@@ -60,38 +60,101 @@ pub(crate) trait ProofKind<'a> {
     ) -> Self::Report using alloc: Alloc<'a>;
 }
 
-macro_rules! proof_kind {
-    ($module:ident, $kind:ident, $report:ident) => {
-        impl<'a> ProofKind<'a> for crate::$module::$kind {
-            type Report = crate::$module::$report<'a>;
+impl<'a> ProofKind<'a> for crate::backend_and_runtime_proofs::BackendRuntimeKind {
+    type Report = crate::backend_and_runtime_proofs::BackendRuntimeReport<'a>;
 
-            fn report(
-                self,
-                name: &str,
-                passed: bool,
-                summary: Guarded<'a, String>,
-                evidence: Option<(VerifiedArtifact<'a>, Guarded<'a, String>)>,
-                counterexample: Option<Guarded<'a, String>>,
-            ) -> Self::Report using alloc: Alloc<'a> {
-                let (verified, pcc_wire) = evidence.unzip();
-                crate::$module::$report {
-                    name: Guarded::from_str(name),
-                    kind: self,
-                    passed,
-                    summary,
-                    verified,
-                    pcc_wire,
-                    counterexample,
-                }
-            }
+    fn report(
+        self,
+        name: &str,
+        passed: bool,
+        summary: Guarded<'a, String>,
+        evidence: Option<(VerifiedArtifact<'a>, Guarded<'a, String>)>,
+        counterexample: Option<Guarded<'a, String>>,
+    ) -> Self::Report using alloc: Alloc<'a> {
+        let (verified, pcc_wire) = evidence.unzip();
+        crate::backend_and_runtime_proofs::BackendRuntimeReport {
+            name: Guarded::from_str(name),
+            kind: self,
+            passed,
+            summary,
+            verified,
+            pcc_wire,
+            counterexample,
         }
-    };
+    }
 }
 
-proof_kind!(backend_and_runtime_proofs, BackendRuntimeKind, BackendRuntimeReport);
-proof_kind!(flow_soundness_proofs, FlowSoundnessKind, FlowSoundnessReport);
-proof_kind!(lang_safety, LangPropertyKind, LangPropertyReport);
-proof_kind!(memory_and_array_proofs, MemoryArrayKind, MemoryArrayReport);
+impl<'a> ProofKind<'a> for crate::flow_soundness_proofs::FlowSoundnessKind {
+    type Report = crate::flow_soundness_proofs::FlowSoundnessReport<'a>;
+
+    fn report(
+        self,
+        name: &str,
+        passed: bool,
+        summary: Guarded<'a, String>,
+        evidence: Option<(VerifiedArtifact<'a>, Guarded<'a, String>)>,
+        counterexample: Option<Guarded<'a, String>>,
+    ) -> Self::Report using alloc: Alloc<'a> {
+        let (verified, pcc_wire) = evidence.unzip();
+        crate::flow_soundness_proofs::FlowSoundnessReport {
+            name: Guarded::from_str(name),
+            kind: self,
+            passed,
+            summary,
+            verified,
+            pcc_wire,
+            counterexample,
+        }
+    }
+}
+
+impl<'a> ProofKind<'a> for crate::lang_safety::LangPropertyKind {
+    type Report = crate::lang_safety::LangPropertyReport<'a>;
+
+    fn report(
+        self,
+        name: &str,
+        passed: bool,
+        summary: Guarded<'a, String>,
+        evidence: Option<(VerifiedArtifact<'a>, Guarded<'a, String>)>,
+        counterexample: Option<Guarded<'a, String>>,
+    ) -> Self::Report using alloc: Alloc<'a> {
+        let (verified, pcc_wire) = evidence.unzip();
+        crate::lang_safety::LangPropertyReport {
+            name: Guarded::from_str(name),
+            kind: self,
+            passed,
+            summary,
+            verified,
+            pcc_wire,
+            counterexample,
+        }
+    }
+}
+
+impl<'a> ProofKind<'a> for crate::memory_and_array_proofs::MemoryArrayKind {
+    type Report = crate::memory_and_array_proofs::MemoryArrayReport<'a>;
+
+    fn report(
+        self,
+        name: &str,
+        passed: bool,
+        summary: Guarded<'a, String>,
+        evidence: Option<(VerifiedArtifact<'a>, Guarded<'a, String>)>,
+        counterexample: Option<Guarded<'a, String>>,
+    ) -> Self::Report using alloc: Alloc<'a> {
+        let (verified, pcc_wire) = evidence.unzip();
+        crate::memory_and_array_proofs::MemoryArrayReport {
+            name: Guarded::from_str(name),
+            kind: self,
+            passed,
+            summary,
+            verified,
+            pcc_wire,
+            counterexample,
+        }
+    }
+}
 
 pub(crate) fn failed_report<'a, K: ProofKind<'a>>(
     name: &str,

@@ -2,8 +2,7 @@
 //! (`tests/data/mod.rs` says where each byte comes from), the eight points of small order, the
 //! keys of mixed order, S's range at its boundaries, and the base point's order.
 
-use std::vec;
-use std::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::point::{BASEPOINT, BASEPOINT_BYTES, Point, double_scalar_mul_basepoint};
 use crate::{Encoding, Refused, VerifyingKey, scalar, sha512, verify, verify_parts};

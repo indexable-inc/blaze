@@ -12,7 +12,7 @@
 mod algebra;
 mod vectors;
 
-use std::format;
+use alloc::format;
 
 use blaze_sim::{Broke, Config, Tape};
 

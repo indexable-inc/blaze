@@ -1,4 +1,4 @@
-use std::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{string::{String, ToString}, vec, vec::Vec};
 
 use blaze_ids::rng::SplitMix64;
 use blaze_sim::Config;
@@ -65,7 +65,7 @@ impl Reference {
     }
 
     fn update(&mut self, mut bytes: &[u8]) {
-        self.len += bytes.len() as u64;
+        self.len += u64::try_from(bytes.len()).expect("len fits u64");
         if !self.pending.is_empty() {
             let take = (64 - self.pending.len()).min(bytes.len());
             self.pending.extend_from_slice(&bytes[..take]);
@@ -130,28 +130,37 @@ fn reference(bytes: &[u8]) -> [u8; 32] {
     hasher.finish()
 }
 
-/// Every compression this processor can run, by name, for the differential tests.
+/// Every compression enabled for this target, by name, for the differential tests.
 #[cfg_attr(
     all(
         not(miri),
         any(
-            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
-            all(target_arch = "x86_64", target_feature = "sse2")
+            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "sha2"),
+            all(
+                target_arch = "x86_64", target_feature = "sse2",
+                target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+            )
         )
     ),
-    expect(unsafe_code, reason = "exercises each hardware backend directly after verifying its CPU features")
+    expect(unsafe_code, reason = "the target guarantees the features of each enabled hardware backend")
 )]
 fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> {
     let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = Vec::new();
     out.push(("portable", portable));
-    #[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
-    if std::arch::is_aarch64_feature_detected!("sha2") {
-        // SAFETY: the build requires NEON and std detected SHA-256.
+    #[cfg(all(
+        not(miri), target_arch = "aarch64", target_endian = "little",
+        target_feature = "neon", target_feature = "sha2"
+    ))]
+    if AARCH64_SHA2 {
+        // SAFETY: the target guarantees NEON and SHA-256.
         out.push(("aarch64 sha2", |state, blocks| unsafe { aarch64::compress(state, blocks) }));
     }
-    #[cfg(all(not(miri), target_arch = "x86_64", target_feature = "sse2"))]
-    if x86::detected() {
-        // SAFETY: the build requires SSE2 and `detected` checked SHA-NI, SSE3, SSSE3 and SSE4.1.
+    #[cfg(all(
+        not(miri), target_arch = "x86_64", target_feature = "sse2",
+        target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"
+    ))]
+    if X86_SHA_NI {
+        // SAFETY: the target guarantees SHA-NI, SSE2, SSSE3 (which implies SSE3) and SSE4.1.
         out.push(("x86-64 sha-ni", |state, blocks| unsafe { x86::compress(state, blocks) }));
     }
     out
@@ -248,7 +257,7 @@ fn every_path_on_random_states() {
     for round in 0..64 {
         let blocks = 1 + rng.index(8);
         let bytes = noise(blocks * 64, rng.next_u64());
-        let start: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
+        let start: [u32; 8] = core::array::from_fn(|_| rng.next_u32());
         let mut want = start;
         portable(&mut want, &bytes);
         for (name, path) in paths() {

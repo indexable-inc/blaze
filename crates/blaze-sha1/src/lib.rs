@@ -24,9 +24,9 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 
-// The tests' growable buffers and `format!`.
+// The tests use growable buffers.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 /// The bytes of a SHA-1 digest.
 pub const DIGEST_LEN: usize = 20;

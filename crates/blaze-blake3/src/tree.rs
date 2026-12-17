@@ -56,11 +56,11 @@ fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]
     let mut cvs = [[0u32; 8]; MOST_CVS];
     let mut count = subtree::<N>(e, key, flags, input, counter, &mut cvs, crate::MAX_DEPTH);
     if count == 2 {
-        let pair = [cvs[0], cvs[1]];
+        let [left, right, ..] = cvs;
         if flags != 0 {
             crate::scrub(&mut cvs, [0; 8]);
         }
-        return pair;
+        return [left, right];
     }
     // More than two: whole levels of parents side by side until two are left.
     let mut scratch = [[0u32; 8]; MOST_CVS];
@@ -71,12 +71,12 @@ fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]
         count = parents::<N>(e, key, flags, children, next);
         core::mem::swap(&mut level, &mut next);
     }
-    let pair = [level[0], level[1]];
+    let [left, right, ..] = *level;
     if flags != 0 {
         crate::scrub(level, [0; 8]);
         crate::scrub(next, [0; 8]);
     }
-    pair
+    [left, right]
 }
 
 /// The chaining values of `input`'s subtree, its chunks numbered from `counter`, written to
@@ -242,10 +242,9 @@ fn parents<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, children: &[[u
 /// A parent's block: its left child's eight words, then its right child's.
 #[inline(always)]
 pub(crate) fn parent_block([left, right]: &[[u32; 8]; 2]) -> [u32; 16] {
-    [
-        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
-        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
-    ]
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = *left;
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = *right;
+    [l0, l1, l2, l3, l4, l5, l6, l7, r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
 /// [`chunks_of`] at `L` lanes on the instructions `isa` proves.
@@ -352,7 +351,7 @@ fn chunks_pair(key: &[u32; 8], flags: u32, [left, right]: [&[u8; CHUNK_LEN]; 2],
             block_flags |= CHUNK_END;
         }
         let mut message = [lanes::block_words(l), lanes::block_words(r)];
-        cv = pair::compress([&cv[0], &cv[1]], [&message[0], &message[1]], [counter, counter + 1], full, block_flags);
+        cv = pair::compress(cv.each_ref(), message.each_ref(), [counter, counter + 1], full, block_flags);
         if flags != 0 {
             crate::scrub(&mut message, [0; 16]);
         }
@@ -370,7 +369,7 @@ fn parents_pair(key: &[u32; 8], flags: u32, [left, right]: [&[[u32; 8]; 2]; 2], 
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
     let mut message = [parent_block(left), parent_block(right)];
     // Parents always count 0 (the BLAKE3 paper, section 2.5).
-    let mut cv = pair::compress([key, key], [&message[0], &message[1]], [0, 0], full, flags | PARENT);
+    let mut cv = pair::compress([key, key], message.each_ref(), [0, 0], full, flags | PARENT);
     for (slot, row) in out.iter_mut().zip(&cv) {
         *slot = *row;
     }

@@ -1,7 +1,7 @@
 //! FIPS 180's and RFC 3174's known answers, RFC 2202's HMAC-SHA-1 vectors, the lengths around
 //! the padding against a reference, and parts hashing as the whole.
 
-use std::{string::{String, ToString}, vec, vec::Vec};
+use alloc::{string::{String, ToString}, vec, vec::Vec};
 
 use super::*;
 
@@ -57,7 +57,8 @@ fn reference(bytes: &[u8]) -> [u8; DIGEST_LEN] {
     while padded.len() % 64 != 56 {
         padded.push(0);
     }
-    padded.extend_from_slice(&((bytes.len() as u64) * 8).to_be_bytes());
+    let len = u64::try_from(bytes.len()).expect("len fits u64");
+    padded.extend_from_slice(&(len * 8).to_be_bytes());
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 80];
         for (i, word) in chunk.chunks_exact(4).enumerate() {
