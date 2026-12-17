@@ -72,9 +72,9 @@ pub fn post_process_hdr<'a>(
     if n == 0 {
         return Ok(out);
     }
+    let hdr = &hdr[..n];
 
     // Optional dual-radius separable Gaussian bloom on half-res downsampled bright pass (fast + wide halo!).
-    let mut bloom_full: Vec<[f64; 3], Alloc<'_>> = Vec::new_in(scratch);
     let strength = radiance(opts.bloom_strength);
     let vignette = radiance(opts.vignette);
     if strength > 1e-4 && w >= 4 && h >= 4 {
@@ -85,8 +85,9 @@ pub fn post_process_hdr<'a>(
         let thresh = opts.bloom_threshold.max(0.05).min(f64::from(f32::MAX));
         let knee = thresh * 0.5;
 
-        for row_pair in hdr[..bh * 2 * w].chunks_exact(2 * w) {
-            let (row0, row1) = row_pair.split_at(w);
+        // Complete pairs of rows and columns produce exactly bh × bw samples.
+        let mut rows = hdr.chunks_exact(w);
+        while let (Some(row0), Some(row1)) = (rows.next(), rows.next()) {
             for (top, bot) in core::iter::zip(row0.chunks_exact(2), row1.chunks_exact(2)) {
                 if let (&[c00, c01], &[c10, c11]) = (top, bot) {
                     let avg: [f64; 3] = core::array::from_fn(|c| {
@@ -104,28 +105,27 @@ pub fn post_process_hdr<'a>(
         }
 
         let mut tmp: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(bn, scratch)?;
-        let mut wide: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(bn, scratch)?;
+        let mut tight: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(bn, scratch)?;
         for _ in 0..bn {
             tmp.try_push([0.0; 3]).map_err(|r| r.why)?;
-            wide.try_push([0.0; 3]).map_err(|r| r.why)?;
+            tight.try_push([0.0; 3]).map_err(|r| r.why)?;
         }
 
         // Pass 1: tight crisp glow (radius 3).
-        blur_separable(&bright, &mut tmp, &mut wide, bw, bh, 3);
-        // Copy tight into `bright`, then run wide atmospheric halo (radius 10) on `wide`!
-        let mut tight = bright;
-        tight.copy_from_slice(&wide);
+        blur_separable(&bright, &mut tmp, &mut tight, bw, bh, 3);
+        // Reuse the bright pass for the wide halo, then blend in place.
+        let mut wide = bright;
         blur_separable(&tight, &mut tmp, &mut wide, bw, bh, 10);
 
-        bloom_full.try_reserve(bn)?;
-        for (&t, &wi) in core::iter::zip(&tight[..bn], &wide[..bn]) {
-            let combined = core::array::from_fn(|c| t[c] * 0.65 + wi[c] * 0.55);
-            bloom_full.try_push(combined).map_err(|r| r.why)?;
+        let mut bloom_full = tight;
+        for (pixel, &wi) in core::iter::zip(bloom_full.iter_mut(), wide.iter()) {
+            let t = *pixel;
+            *pixel = core::array::from_fn(|c| t[c] * 0.65 + wi[c] * 0.55);
         }
 
         let inv_w = 1.0 / (w as f64);
         let inv_h = 1.0 / (h as f64);
-        for (y, hdr_row) in hdr[..n].chunks_exact(w).enumerate() {
+        for (y, hdr_row) in hdr.chunks_exact(w).enumerate() {
             let ny = (y as f64 + 0.5) * inv_h * 2.0 - 1.0;
             let by_f = ((y as f64 + 0.5) * 0.5 - 0.5).clamp(0.0, (bh - 1) as f64);
             let by0 = by_f as usize;
@@ -168,7 +168,7 @@ pub fn post_process_hdr<'a>(
     // No-bloom fast path.
     let inv_w = 1.0 / (w as f64);
     let inv_h = 1.0 / (h as f64);
-    for (y, hdr_row) in hdr[..n].chunks_exact(w).enumerate() {
+    for (y, hdr_row) in hdr.chunks_exact(w).enumerate() {
         let ny = (y as f64 + 0.5) * inv_h * 2.0 - 1.0;
         for (x, &src_col) in hdr_row.iter().enumerate() {
             let nx = (x as f64 + 0.5) * inv_w * 2.0 - 1.0;
@@ -190,8 +190,9 @@ pub fn post_process_hdr<'a>(
 
 /// Fast deterministic 2-pass separable Gaussian-like blur of radius `r`.
 fn blur_separable(src: &[[f64; 3]], tmp: &mut [[f64; 3]], dst: &mut [[f64; 3]], w: usize, h: usize, radius: usize) {
-    let n = w * h;
-    if n == 0 {
+    // Only equal, complete frames can be blurred. Check before touching either output.
+    let n = src.len();
+    if n == 0 || w.checked_mul(h) != Some(n) || tmp.len() != n || dst.len() != n {
         return;
     }
     let r_usize = radius.clamp(1, 16);
@@ -214,7 +215,7 @@ fn blur_separable(src: &[[f64; 3]], tmp: &mut [[f64; 3]], dst: &mut [[f64; 3]], 
     let left_end = r_usize.min(w);
     let right_start = w.saturating_sub(r_usize).max(left_end);
     let max_x = (w - 1) as isize;
-    for (src_row, tmp_row) in core::iter::zip(src[..n].chunks_exact(w), tmp[..n].chunks_exact_mut(w)) {
+    for (src_row, tmp_row) in core::iter::zip(src.chunks_exact(w), tmp.chunks_exact_mut(w)) {
         for (x, out_px) in tmp_row[..left_end].iter_mut().enumerate() {
             *out_px = core::iter::zip(kernel, -r..=r).fold([0.0; 3], |acc, (&wt, k)| {
                 let sx = (x as isize + k).clamp(0, max_x) as usize;
@@ -241,12 +242,11 @@ fn blur_separable(src: &[[f64; 3]], tmp: &mut [[f64; 3]], dst: &mut [[f64; 3]], 
 
     // Vertical pass: accumulate contiguous rows per kernel tap for cache locality & auto-vectorization.
     let max_y = (h - 1) as isize;
-    let tmp_rows = &tmp[..n];
-    for (y, dst_row) in dst[..n].chunks_exact_mut(w).enumerate() {
+    for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
         dst_row.fill([0.0; 3]);
         for (&wt, k) in core::iter::zip(kernel, -r..=r) {
             let sy = (y as isize + k).clamp(0, max_y) as usize;
-            let src_row = &tmp_rows[sy * w..(sy + 1) * w];
+            let src_row = &tmp[sy * w..(sy + 1) * w];
             for (acc, &p) in core::iter::zip(dst_row.iter_mut(), src_row.iter()) {
                 acc[0] += p[0] * wt;
                 acc[1] += p[1] * wt;

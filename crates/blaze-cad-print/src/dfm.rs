@@ -564,7 +564,19 @@ pub fn audit_assembly_dfm(
         }
         push(&mut groups, (len_u32(i), start..order.len()))?;
     }
-    pair_clearance(req, &groups, &mut order, |id, t| meshes[idx(id)].corners(TriId(t)).map(mesh_point), scratch)
+    pair_clearance(req, &groups, &mut order, |id, t| {
+        let mesh = meshes.get(idx(id)).ok_or(PrintError::Argument {
+            function: "audit_assembly_dfm", arg: "part", accepted: "an assembly mesh index",
+        })?;
+        mesh_corners(mesh, t)
+    }, scratch)
+}
+
+pub(crate) fn mesh_corners(view: &MeshView<'_>, t: u32) -> Result<[Vec3; 3], PrintError> {
+    let points = view.get_corners(TriId(t)).ok_or(PrintError::Argument {
+        function: "mesh_corners", arg: "triangle", accepted: "a triangle index in the supplied mesh",
+    })?;
+    Ok(points.map(mesh_point))
 }
 
 fn empty_clearance(part_count: u32, required_clearance: Length) -> ClearanceCheck {
@@ -585,7 +597,7 @@ fn pair_clearance(
     req: Length,
     groups: &[(u32, core::ops::Range<usize>)],
     order: &mut [u32],
-    corners: impl Fn(u32, u32) -> [Vec3; 3],
+    corners: impl Fn(u32, u32) -> Result<[Vec3; 3], PrintError>,
     scratch: Alloc<'_>,
 ) -> Result<ClearanceCheck, PrintError> {
     let n = len_u32(groups.len());
@@ -618,7 +630,7 @@ fn pair_clearance(
             }
             let mut gap = ceiling;
             for &ta in &order[faces.clone()] {
-                let va = corners(*a, ta);
+                let va = corners(*a, ta)?;
                 let lo = va[0].min(va[1]).min(va[2]);
                 let hi = va[0].max(va[1]).max(va[2]);
                 let mut at = roots[j];
@@ -628,7 +640,7 @@ fn pair_clearance(
                         at = node.end;
                     } else {
                         for &tb in &order[node.faces.clone()] {
-                            gap = gap.min(tri_tri_distance(va, corners(b, tb)));
+                            gap = gap.min(tri_tri_distance(va, corners(b, tb)?));
                         }
                         at += 1;
                     }
@@ -956,7 +968,7 @@ pub(crate) fn with_tri_geom<R>(
     let mut total_area = 0.0f64;
 
     for t in 0..view.triangle_count() {
-        let [p0, p1, p2] = view.corners(TriId(t)).map(|p| rotation.apply(mesh_point(p)) + offset);
+        let [p0, p1, p2] = mesh_corners(view, t)?.map(|p| rotation.apply(p) + offset);
         min = min.min(p0).min(p1).min(p2);
         max = max.max(p0).max(p1).max(p2);
 
@@ -987,7 +999,7 @@ pub(crate) fn with_tri_geom<R>(
         for t in 0..view.triangle_count() {
             push(&mut order, t)?;
         }
-        let corners = |t: u32| [v0[idx(t)], v1[idx(t)], v2[idx(t)]];
+        let corners = |t: u32| Ok([v0[idx(t)], v1[idx(t)], v2[idx(t)]]);
         build_nodes(&corners, &mut order, 0, &mut nodes)?;
     }
     f(TriGeomView {
@@ -1743,15 +1755,15 @@ struct TriNode {
 }
 
 fn build_nodes(
-    corners: &impl Fn(u32) -> [Vec3; 3],
+    corners: &impl Fn(u32) -> Result<[Vec3; 3], PrintError>,
     order: &mut [u32],
     first: usize,
     nodes: &mut Vec<TriNode, Alloc<'_>>,
-) -> Result<(), AllocFailure> {
+) -> Result<(), PrintError> {
     let mut min = Vec3::splat(f64::INFINITY);
     let mut max = Vec3::splat(f64::NEG_INFINITY);
     for &face in order.iter() {
-        let [a, b, c] = corners(face);
+        let [a, b, c] = corners(face)?;
         min = min.min(a).min(b).min(c);
         max = max.max(a).max(b).max(c);
     }
@@ -1765,11 +1777,23 @@ fn build_nodes(
     if !leaf {
         let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 } else if extent.y >= extent.z { 1 } else { 2 };
         let center = |t: u32| {
-            let [a, b, c] = corners(t);
-            (a + b + c).to_array()[axis]
+            corners(t).map(|[a, b, c]| (a + b + c).to_array()[axis])
         };
         let mid = order.len() / 2;
-        order.select_nth_unstable_by(mid, |&i, &j| center(i).total_cmp(&center(j)).then(i.cmp(&j)));
+        // The bounds pass resolved every face. Keep a total order and propagate
+        // any lookup failure even though the selection callback cannot return it.
+        let mut failure = None;
+        order.select_nth_unstable_by(mid, |&i, &j| {
+            match (center(i), center(j)) {
+                (Ok(a), Ok(b)) => a.total_cmp(&b).then(i.cmp(&j)),
+                (Err(e), Ok(_)) => { failure = Some(e); core::cmp::Ordering::Less }
+                (Ok(_), Err(e)) => { failure = Some(e); core::cmp::Ordering::Greater }
+                (Err(e), Err(_)) => { failure = Some(e); i.cmp(&j) }
+            }
+        });
+        if let Some(e) = failure {
+            return Err(e);
+        }
         let (left, right) = order.split_at_mut(mid);
         build_nodes(corners, left, first, nodes)?;
         build_nodes(corners, right, first + mid, nodes)?;
@@ -1930,6 +1954,15 @@ pub(crate) fn check_stability(
     let hull = convex_hull_2d(&mut pts, scratch)?;
     let com_xy = Vec2::new(com.x, com.y);
     let margin_m = signed_distance_inside_convex_hull(com_xy, &hull);
+    // A hull edge can lie near a mixed corner (min.x, max.y), farther
+    // from an off-mesh COM than either diagonal endpoint in validate_com.
+    if !margin_m.is_finite() || margin_m.abs() > 9e9 {
+        return Err(PrintError::Argument {
+            function: "check_stability",
+            arg: "mesh",
+            accepted: "a support margin within ±9e9 m",
+        });
+    }
     let com_height_m = (com.z - geom.min.z).max(0.0);
     let com_inside_base = margin_m > 1e-7;
     let tip_over_ratio = if com_inside_base { com_height_m / margin_m } else { f64::MAX };
@@ -1963,7 +1996,7 @@ pub(crate) fn check_stability(
         bed_contact_faces: bed_faces,
         com: vec3_to_lengths(com),
         com_height: Length::m(com_height_m),
-        support_margin: Length::m(if margin_m.is_finite() { margin_m } else { 0.0 }),
+        support_margin: Length::m(margin_m),
         com_inside_base,
         tip_over_ratio,
         max_tip_over_ratio: opts.max_tip_over_ratio,
@@ -2010,7 +2043,7 @@ fn check_clearance_in_mesh(
     }
     pair_clearance(req, &groups, &mut order, |_, t| {
         let i = idx(t);
-        [geom.v0[i], geom.v1[i], geom.v2[i]]
+        Ok([geom.v0[i], geom.v1[i], geom.v2[i]])
     }, scratch)
 }
 

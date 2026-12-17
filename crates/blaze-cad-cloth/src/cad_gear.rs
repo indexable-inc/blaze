@@ -604,6 +604,10 @@ pub fn append_cad_solid_to_garment(
     if !crate::detail::finite_point(origin) || !crate::detail::finite_point(anchor) {
         return Err(MeshError::OutOfRange.into());
     }
+    // Appending vertices and a panel could make dangling IDs look valid.
+    if !garment.valid_topology() || !garment.valid_panel_assignments() {
+        return Err(MeshError::OutOfRange.into());
+    }
     let tu_n = tu.normalized().ok_or(MeshError::OutOfRange)?;
     let tv_n = tv.normalized().ok_or(MeshError::OutOfRange)?;
     let nrm_n = nrm.normalized().ok_or(MeshError::OutOfRange)?;

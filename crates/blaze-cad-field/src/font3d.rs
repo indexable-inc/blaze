@@ -426,6 +426,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let x_offset = if o.center { -0.5 * total_w_m + 0.5 * s_m } else { 0.5 * s_m };
         let y_offset = if o.center { -0.5 * inner_h } else { 0.5 * s_m };
 
+        if core::alloc::Layout::array::<Solid<Exact>>(stroke_count).is_err() {
+            return Err(bad("text", Value::Count(stroke_u64), "addressable stroke array"));
+        }
         let mut pieces = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(stroke_count) };
         let mut cursor_x = x_offset;
 

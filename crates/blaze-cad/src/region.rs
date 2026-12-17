@@ -1231,6 +1231,11 @@ pub fn round_selected_edges<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
     o: SelectedRoundOpts<'_, '_, '_>,
 ) -> Result<Solid<Bound>, ModelError> {
     positive_length("round_selected_edges", "step", o.step)?;
+    if g.get_node(s.id()).is_none() {
+        return Err(ModelError::Argument {
+            function: "round_selected_edges", arg: "s", accepted: "a valid node in this graph",
+        });
+    }
     if g.aabb(s.id()).is_empty() {
         return Err(ModelError::EmptySolid { function: "round_selected_edges", arg: "s" });
     }
@@ -1552,15 +1557,19 @@ fn surface_patch_aabb(
 }
 
 fn join_name_buf(base: &str, suffix: &str, buf: &mut [u8; Name::CAP]) -> usize {
-    let s_bytes = suffix.as_bytes();
-    let max_base = Name::CAP.saturating_sub(s_bytes.len());
+    let mut s_len = suffix.len().min(Name::CAP);
+    while !suffix.is_char_boundary(s_len) {
+        s_len -= 1;
+    }
+    let max_base = Name::CAP - s_len;
     let mut base_end = base.len().min(max_base);
     while base_end > 0 && !base.is_char_boundary(base_end) {
         base_end -= 1;
     }
-    buf[..base_end].copy_from_slice(&base.as_bytes()[..base_end]);
-    let s_len = s_bytes.len().min(Name::CAP - base_end);
-    buf[base_end..base_end + s_len].copy_from_slice(&s_bytes[..s_len]);
+    let bytes = base.bytes().take(base_end).chain(suffix.bytes().take(s_len));
+    for (out, byte) in buf.iter_mut().zip(bytes) {
+        *out = byte;
+    }
     base_end + s_len
 }
 

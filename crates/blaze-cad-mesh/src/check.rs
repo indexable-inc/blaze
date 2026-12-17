@@ -141,11 +141,11 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
     let tris = view.triangles();
     for (t, tri) in tris.iter().enumerate() {
         let tri_id = TriId(len32(t));
+        let c = view.get_corners(tri_id).ok_or(Defect::Empty)?;
         let s = [spot[at(tri[0])], spot[at(tri[1])], spot[at(tri[2])]];
         if s[0] == s[1] || s[1] == s[2] || s[0] == s[2] {
-            return Err(Defect::RepeatedCorner { tri: tri_id, at: view.corners(tri_id) });
+            return Err(Defect::RepeatedCorner { tri: tri_id, at: c });
         }
-        let c = view.corners(tri_id);
         let n = tri_normal(wide(c[0]), wide(c[1]), wide(c[2]));
         if n == [0.0; 3] {
             return Err(Defect::ZeroArea { tri: tri_id, at: c });
@@ -186,8 +186,9 @@ pub fn check<'a>(view: MeshView<'a>, opts: CheckOpts<'_>) -> Result<Verified<'a>
         if *first == u32::MAX {
             *first = len32(t);
         }
-        let o = wide(view.positions()[at(tris[at(*first)][0])]);
-        let c = view.corners(TriId(len32(t)));
+        let [origin, _, _] = view.get_tri(TriId(*first)).ok_or(Defect::Empty)?;
+        let o = wide(view.get_position(origin).ok_or(Defect::Empty)?);
+        let c = view.get_corners(TriId(len32(t))).ok_or(Defect::Empty)?;
         let (a, b, cc) = (sub(wide(c[0]), o), sub(wide(c[1]), o), sub(wide(c[2]), o));
         *volume += dot(a, cross(b, cc)) / 6.0;
     }
@@ -216,7 +217,8 @@ fn duplicates(view: &MeshView<'_>, spot: &[u32], scratch: Alloc<'_>) -> Result<(
     for pair in keyed.windows(2) {
         if pair[0].0 == pair[1].0 {
             let (a, b) = (TriId(pair[0].1), TriId(pair[1].1));
-            return Err(Defect::Duplicate { tris: [a, b], at: view.corners(a) });
+            let at = view.get_corners(a).ok_or(Defect::Empty)?;
+            return Err(Defect::Duplicate { tris: [a, b], at });
         }
     }
     Ok(())
@@ -256,7 +258,8 @@ fn fans(view: &MeshView<'_>, spot: &[u32], first: &[u32], halves: &[crate::vecs:
     for run in pairs.chunk_by(|a, b| a.0 == b.0) {
         if run.len() > 1 {
             let vertex = VertexId(first[at(run[0].0)]);
-            return Err(Defect::NonManifoldVertex { vertex, fans: len32(run.len()), at: view.position(vertex) });
+            let at = view.get_position(vertex).ok_or(Defect::Empty)?;
+            return Err(Defect::NonManifoldVertex { vertex, fans: len32(run.len()), at });
         }
     }
     Ok(())

@@ -19,7 +19,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use crate::check::corner_pair;
 use crate::geom::{D3, P3, add, dot, narrow, tri_normal, unit, wide};
 use crate::ids::{VertexPair, TriId, VertexId};
-use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
+use crate::mesh::{Column, Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
 use crate::vecs::{Dsu, V, at, edge_runs, filled, halves, len32, push, spots};
 
 /// `cos(32°)`, rounded to the nearest `f32`: the crease angle marten's exporter splits at.
@@ -38,6 +38,15 @@ pub enum ShadeError {
     Built(ShapeError),
 }
 
+fn area_vector(view: &MeshView<'_>, tri: TriId) -> Result<D3, ShadeError> {
+    let [a, b, c] = view.get_corners(tri).ok_or_else(|| ShadeError::Built(ShapeError::Length {
+        column: Column::Triangles,
+        len: view.triangles().len(),
+        want: tri.index().saturating_add(1),
+    }))?;
+    Ok(tri_normal(wide(a), wide(b), wide(c)))
+}
+
 /// Smooth normals, one per vertex, in `alloc`: each the normalised sum (in `f64`, in triangle
 /// order) of its triangles' area vectors. A vertex no triangle uses gets the zero vector.
 pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P3, Alloc<'a>>, ShadeError> {
@@ -45,8 +54,7 @@ pub fn vertex_normals<'a>(view: &MeshView<'_>, alloc: Alloc<'a>) -> Result<Vec<P
     let mut sum = filled(positions, [0.0f64; 3], alloc)?;
     let mut used = filled(positions, false, alloc)?;
     for (t, tri) in view.triangles().iter().enumerate() {
-        let c = view.corners(TriId(len32(t)));
-        let n = tri_normal(wide(c[0]), wide(c[1]), wide(c[2]));
+        let n = area_vector(view, TriId(len32(t)))?;
         for &v in tri {
             sum[at(v)] = add(sum[at(v)], n);
             used[at(v)] = true;
@@ -94,8 +102,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
     let mut face: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), scratch)?;
     let mut unit_face: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), scratch)?;
     for t in 0..view.triangle_count() {
-        let c = view.corners(TriId(t));
-        let n = tri_normal(wide(c[0]), wide(c[1]), wide(c[2]));
+        let n = area_vector(view, TriId(t))?;
         let Some(u) = unit(n) else {
             return Err(ShadeError::ZeroArea { tri: TriId(t) });
         };

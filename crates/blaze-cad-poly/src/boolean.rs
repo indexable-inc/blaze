@@ -334,12 +334,23 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
                 out.free();
                 return Err(e);
             }
-            let mut meta = mesh.face_meta(f);
+            let Some(mut meta) = mesh.face_metas().get(idx(f)).copied() else {
+                f_tris.free();
+                out.free();
+                return Err(PolyError::InvalidParameter);
+            };
             if meta.tag == FaceTag::NONE {
                 meta.tag = default_tag;
             }
             for &t in f_tris.as_slice() {
-                let p = [mesh.vertex(t[0]), mesh.vertex(t[1]), mesh.vertex(t[2])];
+                let p = match mesh.triangle_points(t) {
+                    Ok(points) => points,
+                    Err(err) => {
+                        f_tris.free();
+                        out.free();
+                        return Err(err);
+                    }
+                };
                 let nvec = cross(sub(p[1], p[0]), sub(p[2], p[0]));
                 let nrm = match unit(nvec) {
                     Some(n) if len_sq(nvec) > AREA_EPS_SQ => n,

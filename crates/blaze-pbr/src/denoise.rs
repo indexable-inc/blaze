@@ -175,8 +175,7 @@ pub fn denoise_atrous(
     // Multi-scale À-Trous passes: two `step = 1` passes suppress 1-pixel Nyquist Monte Carlo
     // grain cleanly before dyadic widening (`2, 4, 8`) smooths wide soft shadow & GI penumbras.
     const STRIDES: [isize; 5] = [1, 1, 2, 4, 8];
-    let n_passes = usize::from(opts.passes).min(STRIDES.len());
-    for (pass, &step) in STRIDES[..n_passes].iter().enumerate() {
+    for (pass, &step) in STRIDES.iter().take(usize::from(opts.passes)).enumerate() {
         // Slightly tighten luminance sensitivity on wider passes so contact shadows stay crisp.
         let sig_l = sigma_l * (1.0 - 0.12 * (pass as f64)).max(0.20);
         let inv_sig_l = 1.0 / sig_l;

@@ -336,6 +336,12 @@ pub(super) fn verified_output<'m>(mesh: &'m Decimated<'_>) -> Result<Verified<'m
     })
 }
 
+pub(super) fn verified_meshed<'m>(mesh: &'m Meshed<'_>) -> Result<Verified<'m>, ModelError> {
+    mesh.try_verified().ok_or(ModelError::Argument {
+        function: "mesh_part", arg: "output", accepted: "a verified mesh",
+    })
+}
+
 pub(super) fn append_colliders<'s>(
     hulls: &mut Vec<Mesh<'s>, Alloc<'s>>,
     view: &MeshView<'_>,
@@ -435,7 +441,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
                 }
             };
             let d = decimate(
-                Source::Verified(m.verified()),
+                Source::Verified(verified_meshed(m)?),
                 DecimateOpts { target, cos_crease: o.cos_crease, limits: MeshLimits::SHIPPED, alloc: s, scratch: s, .. },
             )?;
             simple.try_push(d).map_err(|_| ModelError::Alloc { what: "the export's simplified meshes" })?;
@@ -463,7 +469,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
                 d.mesh.view().triangle_count(),
                 d.error_bound,
             ),
-            None => (m.mesh.view(), m.verified(), m.stats.triangles, Length::nm(0)),
+            None => (m.mesh.view(), verified_meshed(m)?, m.stats.triangles, Length::nm(0)),
         };
         let count = PartCount { meshed: m.stats.triangles, written, simplified_within: within, vertex_bound: m.vertex_bound };
         counts.try_push(count).map_err(|_| ModelError::Alloc { what: "the export's counts" })?;
@@ -498,7 +504,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         let (ls, le) = lod_ranges[n];
         let (hs, he) = hull_ranges[n];
         let mass = if let Some(d) = o.density {
-            let mp = crate::part::checked_mass_properties(&m.verified(), d)?;
+            let mp = crate::part::checked_mass_properties(&verified_meshed(m)?, d)?;
             Some(MassFacts {
                 mass: mp.mass.as_kg(),
                 centre: [mp.centre[0].as_m(), mp.centre[1].as_m(), mp.centre[2].as_m()],
@@ -571,7 +577,7 @@ pub fn export_stl<'a, K: Ex, P: Planted<CadPlant>>(
             return Err(ModelError::Argument { function: "export_stl", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
         }
         let d = decimate(
-            Source::Verified(m.verified()),
+            Source::Verified(verified_meshed(&m)?),
             DecimateOpts { target: Target::Error(o.tolerance), cos_crease: o.cos_crease, limits: MeshLimits::SHIPPED, alloc: s, scratch: s, .. },
         )?;
         let verified = verified_output(&d)?;
@@ -584,7 +590,7 @@ pub fn export_stl<'a, K: Ex, P: Planted<CadPlant>>(
         };
         (bytes, count)
     } else {
-        let bytes = stl(&m.verified(), StlOpts { title, unit: o.unit, limits: o.limits, alloc: o.alloc })?;
+        let bytes = stl(&verified_meshed(&m)?, StlOpts { title, unit: o.unit, limits: o.limits, alloc: o.alloc })?;
         let count = PartCount {
             meshed: m.stats.triangles,
             written: m.stats.triangles,
@@ -673,8 +679,8 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     }
     let nx = (cells_u + 1) as u32;
     let ny = (cells_v + 1) as u32;
-    let nx_us = nx as usize;
-    let ny_us = ny as usize;
+    let nx_us = usize::try_from(nx).map_err(|_| ModelError::Alloc { what: "section grid width" })?;
+    let ny_us = usize::try_from(ny).map_err(|_| ModelError::Alloc { what: "section grid height" })?;
     let total_samples = nx_us.checked_mul(ny_us).ok_or(ModelError::Alloc { what: "the section's sample grid" })?;
 
     let origin_u = 0.5 * (min_u + max_u) - 0.5 * f64::from(nx - 1) * step;
@@ -713,11 +719,9 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
         values.try_push(0.0).map_err(|_| ModelError::Alloc { what: "the section's sample grid" })?;
     }
 
-    for iy in 0..ny {
+    for (iy, row) in (0..ny).zip(values.chunks_exact_mut(nx_us)) {
         let y = origin_v + f64::from(iy) * step;
         ys.fill(y);
-        let row_start = (iy as usize) * nx_us;
-        let row = &mut values[row_start..row_start + nx_us];
         eval_points(eval_tape, Points { x: &xs, y: &ys, z: &zs }, row, Lanes::Eight, &mut sc)?;
     }
 

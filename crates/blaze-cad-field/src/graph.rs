@@ -769,16 +769,25 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     }
 
     /// The node. The index must belong to this graph.
+    ///
+    /// # Panics
+    /// Panics for an out-of-range index. Use [`Graph::get_node`] for untrusted indices.
     pub fn node(&self, id: NodeId) -> &Node {
         &self.rec(id).node
     }
 
     /// The digest of the node with every detail.
+    ///
+    /// # Panics
+    /// Panics if [`Graph::get_node`] returns `None` for this index.
     pub fn digest(&self, id: NodeId) -> Digest {
         self.rec(id).full
     }
 
     /// The digest at `detail`: at [`Detail::Shape`] detail nodes are skipped.
+    ///
+    /// # Panics
+    /// Panics if [`Graph::get_node`] returns `None` for this index.
     pub fn digest_at(&self, id: NodeId, detail: Detail) -> Digest {
         match detail {
             Detail::Full => self.rec(id).full,
@@ -787,11 +796,17 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     }
 
     /// The level the node's field is at.
+    ///
+    /// # Panics
+    /// Panics if [`Graph::get_node`] returns `None` for this index.
     pub fn level(&self, id: NodeId) -> Level {
         self.rec(id).level
     }
 
     /// The node's conservative box, in its own frame.
+    ///
+    /// # Panics
+    /// Panics if [`Graph::get_node`] returns `None` for this index.
     pub fn aabb(&self, id: NodeId) -> Aabb3 {
         self.rec(id).aabb
     }

@@ -154,7 +154,7 @@ impl Name {
     /// The text.
     pub fn as_str(&self) -> &str {
         // Built from a `str` cut at a character boundary and ASCII dots: always UTF-8.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("Name::new preserves UTF-8 boundaries")
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
     }
 }
 

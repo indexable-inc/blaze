@@ -900,11 +900,9 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         values.try_push(0.0).map_err(|_| ModelError::Alloc { what: "section sample grid" })?;
     }
 
-    for (row_idx, iy) in (0..ny).enumerate() {
+    for (iy, row) in (0..ny).zip(values.chunks_exact_mut(nx_us)) {
         let y = origin_y + f64::from(iy) * step_m;
         ys.fill(y);
-        let row_start = row_idx * nx_us;
-        let row = &mut values[row_start..row_start + nx_us];
         eval_points(eval_tape, Points { x: &xs, y: &ys, z: &zs }, row, Lanes::Eight, &mut sc)?;
         if row.iter().any(|v| !v.is_finite()) {
             return Err(ModelError::Argument {

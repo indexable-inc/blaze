@@ -58,8 +58,17 @@ pub struct Hull<'a> {
 }
 
 impl Hull<'_> {
+    fn valid_shape(&self) -> bool {
+        // A triangulated convex polyhedron has F = 2V - 4 by Euler's formula.
+        self.points.len() >= 4
+            && self.sources.len() == self.points.len()
+            && (self.points.len() - 2).checked_mul(2) == Some(self.triangles.len())
+            && self.tolerance.is_finite()
+            && self.tolerance >= 0.0
+    }
+
     /// The hull's volume (exact polyhedral sum about its first vertex).
-    /// Panics if the public point or index buffers have been corrupted.
+    /// Panics if the public buffers, tolerance or signed volume are invalid.
     pub fn volume(&self) -> f64 {
         self.checked_volume().expect("hull volume requires finite points and valid triangles")
     }
@@ -67,11 +76,7 @@ impl Hull<'_> {
     /// Check the buffers and signed volume. This does not reprove convexity.
     pub fn checked_volume(&self) -> Option<f64> {
         let &o = self.points.first()?;
-        // A triangulated convex polyhedron has F = 2V - 4 by Euler's formula.
-        if self.points.len() < 4
-            || self.triangles.len() != (self.points.len() - 2).checked_mul(2)?
-            || self.points.iter().any(|p| p.iter().any(|x| !x.is_finite()))
-        {
+        if !self.valid_shape() || self.points.iter().any(|p| p.iter().any(|x| !x.is_finite())) {
             return None;
         }
         for &[i, j, k] in self.triangles.iter() {
@@ -87,22 +92,23 @@ impl Hull<'_> {
     }
 
     /// The signed distance of `p` above the plane of triangle `t` (positive outside).
-    /// Requires a valid hull, a triangle in range and a finite query point.
+    /// Panics for an invalid hull shape, invalid face or non-finite query point.
     pub fn height(&self, t: usize, p: P3) -> f64 {
         self.checked_height(t, p).expect("hull height requires a valid face and finite query")
     }
 
     /// Reject missing, degenerate or non-finite geometry before a containment decision.
     pub fn checked_height(&self, t: usize, p: P3) -> Option<f64> {
+        if !self.valid_shape() || !p.iter().all(|x| x.is_finite()) {
+            return None;
+        }
         let &[i, j, k] = self.triangles.get(t)?;
         let a = wide(*self.points.get(at(i))?);
         let b = wide(*self.points.get(at(j))?);
         let c = wide(*self.points.get(at(k))?);
-        if !p.iter().all(|x| x.is_finite()) {
-            return None;
-        }
         let n = unit(cross(sub(b, a), sub(c, a)))?;
-        Some(dot(n, sub(wide(p), a)))
+        let height = dot(n, sub(wide(p), a));
+        height.is_finite().then_some(height)
     }
 }
 
@@ -311,12 +317,15 @@ pub fn convex_hull_planted<'a>(
         if at(cursor) == st.faces.len() {
             break;
         }
-        step += 1;
-        vertices += 1;
-        if vertices > opts.limits.most_hull_vertices {
+        if vertices >= opts.limits.most_hull_vertices {
             return Err(HullError::TooManyVertices { most: opts.limits.most_hull_vertices });
         }
+        vertices += 1;
+        step += 1;
         let eye = st.faces[at(cursor)].far;
+        if eye >= n {
+            return Err(HullError::Numerical { step, eye });
+        }
         // The faces the eye sees, by a walk from the face it was found over.
         visible.clear();
         stack.clear();
@@ -326,8 +335,9 @@ pub fn convex_hull_planted<'a>(
             push(&mut visible, f)?;
             for k in 0..3 {
                 let g = st.faces[at(f)].nbr[k];
-                if stamp[at(g)] != step && st.height(g, eye) > eps {
-                    stamp[at(g)] = step;
+                let mark = stamp.get_mut(at(g)).ok_or(HullError::Numerical { step, eye })?;
+                if *mark != step && st.height(g, eye) > eps {
+                    *mark = step;
                     push(&mut stack, g)?;
                 }
             }

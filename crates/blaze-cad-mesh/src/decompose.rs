@@ -37,7 +37,7 @@ use crate::MeshLimits;
 use crate::check::Verified;
 use crate::geom::{Aabb, D3, P3, cross, dot, narrow, sub, tri_normal, wide};
 use crate::hull::{Hull, HullError, HullOpts, convex_hull};
-use crate::ids::TriId;
+use crate::ids::{TriId, VertexId};
 use crate::measure::{bounds, mass_properties};
 use crate::mesh::MeshView;
 use crate::vecs::{V, at, counting, push};
@@ -109,14 +109,14 @@ fn footprint(tri: [D3; 3], xy: [f64; 2]) -> Option<[f64; 3]> {
     if sum > 0.0 { Some([wa / sum, wb / sum, wc / sum]) } else { None }
 }
 
-fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, AllocFailure> {
+fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, DecomposeError> {
     let box_ = bounds(view);
     let lo = [f64::from(box_.min[0]), f64::from(box_.min[1])];
     let ext = box_.extent();
     let step = [ext[0] / f64::from(side), ext[1] / f64::from(side)];
     let mut tagged: V<'_, (u32, f64, f64)> = Vec::new_in(s);
     for t in 0..view.triangle_count() {
-        let c = view.corners(TriId(t));
+        let c = view.get_corners(TriId(t)).ok_or(DecomposeError::InvalidHull { cell: box_ })?;
         let (a, b, cc) = (wide(c[0]), wide(c[1]), wide(c[2]));
         let nz = tri_normal(a, b, cc)[2];
         if nz == 0.0 {
@@ -192,11 +192,16 @@ struct BoxNode {
 }
 
 impl<'s> SpatialIndex<'s> {
-    fn new(count: u32, s: Alloc<'s>, bounds: impl Fn(u32) -> Aabb) -> Result<Self, AllocFailure> {
+    fn new(
+        count: u32,
+        s: Alloc<'s>,
+        whole: Aabb,
+        bounds: impl Fn(u32) -> Option<Aabb>,
+    ) -> Result<Self, DecomposeError> {
         let mut ids = counting(count, s)?;
         let mut nodes = Vec::new_in(s);
         if !ids.is_empty() {
-            Self::build(&mut nodes, &mut ids, 0, &bounds)?;
+            Self::build(&mut nodes, &mut ids, 0, whole, &bounds)?;
         }
         Ok(Self { ids, nodes })
     }
@@ -206,11 +211,12 @@ impl<'s> SpatialIndex<'s> {
         nodes: &mut V<'_, BoxNode>,
         ids: &mut [u32],
         first: usize,
-        bounds: &impl Fn(u32) -> Aabb,
-    ) -> Result<(), AllocFailure> {
+        whole: Aabb,
+        bounds: &impl Fn(u32) -> Option<Aabb>,
+    ) -> Result<(), DecomposeError> {
         let mut cell = Aabb::EMPTY;
         for &i in ids.iter() {
-            let b = bounds(i);
+            let b = bounds(i).ok_or(DecomposeError::InvalidHull { cell: whole })?;
             cell.include(b.min);
             cell.include(b.max);
         }
@@ -226,12 +232,18 @@ impl<'s> SpatialIndex<'s> {
                 }
             }
             let mid = ids.len() / 2;
+            // All IDs were resolved above against the same immutable view.
             ids.select_nth_unstable_by(mid, |&i, &j| {
-                bounds(i).centre()[axis].total_cmp(&bounds(j).centre()[axis]).then(i.cmp(&j))
+                match (bounds(i), bounds(j)) {
+                    (Some(a), Some(b)) => a.centre()[axis].total_cmp(&b.centre()[axis]).then(i.cmp(&j)),
+                    (None, Some(_)) => core::cmp::Ordering::Less,
+                    (Some(_), None) => core::cmp::Ordering::Greater,
+                    (None, None) => i.cmp(&j),
+                }
             });
             let (left, right) = ids.split_at_mut(mid);
-            Self::build(nodes, left, first, bounds)?;
-            Self::build(nodes, right, first + mid, bounds)?;
+            Self::build(nodes, left, first, whole, bounds)?;
+            Self::build(nodes, right, first + mid, whole, bounds)?;
         }
         let after = nodes.len();
         nodes[root].after = after;
@@ -260,12 +272,12 @@ impl<'s> SpatialIndex<'s> {
 }
 
 /// Whether `p` is inside the solid: the hits above it on a `+z` ray sum to one exit.
-fn inside(view: &MeshView<'_>, triangles: &SpatialIndex<'_>, p: D3) -> bool {
+fn inside(view: &MeshView<'_>, triangles: &SpatialIndex<'_>, p: D3) -> Option<bool> {
     let mut count = 0.0f64;
     let mut column = Aabb { min: narrow(p), max: narrow(p) };
     column.max[2] = f32::MAX;
     for t in triangles.overlapping(column) {
-        let c = view.corners(TriId(t));
+        let c = view.get_corners(TriId(t))?;
         let (a, b, cc) = (wide(c[0]), wide(c[1]), wide(c[2]));
         let nz = tri_normal(a, b, cc)[2];
         if nz == 0.0 {
@@ -277,7 +289,7 @@ fn inside(view: &MeshView<'_>, triangles: &SpatialIndex<'_>, p: D3) -> bool {
             }
         }
     }
-    count > 0.5
+    Some(count > 0.5)
 }
 
 /// The points whose hull is the solid's hull in `cell` (module documentation).
@@ -298,13 +310,13 @@ fn cell_points<'s>(ctx: &Ctx<'_, '_, '_>, cell: &Aabb, s: Alloc<'s>) -> Result<V
     let (lo, hi) = (wide(cell.min), wide(cell.max));
     let within = |p: D3, skip: usize| (0..3).all(|a| a == skip || (lo[a] <= p[a] && p[a] <= hi[a]));
     for i in ctx.vertices.overlapping(*cell) {
-        let p = view.positions()[at(i)];
+        let p = view.get_position(VertexId(i)).ok_or(DecomposeError::InvalidHull { cell: *cell })?;
         if cell.contains(p) {
             include(p)?;
         }
     }
     for t in ctx.triangles.overlapping(*cell) {
-        let c = view.corners(TriId(t));
+        let c = view.get_corners(TriId(t)).ok_or(DecomposeError::InvalidHull { cell: *cell })?;
         let w = [wide(c[0]), wide(c[1]), wide(c[2])];
         // Edges against the six face planes.
         for k in 0..3 {
@@ -352,7 +364,7 @@ fn cell_points<'s>(ctx: &Ctx<'_, '_, '_>, cell: &Aabb, s: Alloc<'s>) -> Result<V
             if corner & 2 == 0 { lo[1] } else { hi[1] },
             if corner & 4 == 0 { lo[2] } else { hi[2] },
         ];
-        if inside(view, &ctx.triangles, p) {
+        if inside(view, &ctx.triangles, p).ok_or(DecomposeError::InvalidHull { cell: *cell })? {
             include(narrow(p))?;
         }
     }
@@ -415,16 +427,16 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
     let s = opts.scratch;
     let whole = bounds(&view);
     let grid = rays(&view, opts.rays, s)?;
-    let vertices = SpatialIndex::new(view.vertex_count(), s, |i| {
-        let p = view.positions()[at(i)];
-        Aabb { min: p, max: p }
+    let vertices = SpatialIndex::new(view.vertex_count(), s, whole, |i| {
+        let p = view.get_position(VertexId(i))?;
+        Some(Aabb { min: p, max: p })
     })?;
-    let triangles = SpatialIndex::new(view.triangle_count(), s, |i| {
+    let triangles = SpatialIndex::new(view.triangle_count(), s, whole, |i| {
         let mut bounds = Aabb::EMPTY;
-        for p in view.corners(TriId(i)) {
+        for p in view.get_corners(TriId(i))? {
             bounds.include(p);
         }
-        bounds
+        Some(bounds)
     })?;
     let ctx = Ctx { view, vertices, triangles, grid: &grid, limits: opts.limits, scratch: s };
     let volume = mass_properties(mesh).volume.as_m3();

@@ -68,7 +68,8 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
             if let Some(t) = stack.last_mut() {
                 *t = f;
             }
-            for &kid in f.kids[..f.n].iter().rev() {
+            let kids = f.kids.get(..f.n).ok_or(CompileError::StorageOverflow)?;
+            for &kid in kids.iter().rev() {
                 if memo.get(&kid).is_none() {
                     with alloc = o.alloc { stack.push(Frame::new(kid.0, kid.1)) };
                 }
@@ -77,15 +78,16 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
         }
         stack.pop();
         let mut vals = [0u32; 2];
-        for (v, kid) in core::iter::zip(&mut vals[..top.n], &top.kids[..top.n]) {
+        let kids = top.kids.get(..top.n).ok_or(CompileError::StorageOverflow)?;
+        for (v, kid) in core::iter::zip(&mut vals, kids) {
             // Every kid was pushed above this frame and lowered before it is popped again.
-            let Some(kv) = memo.get(kid) else { unreachable!("a kid of a ready frame is lowered first") };
-            *v = *kv;
+            let child = kid.0;
+            *v = *memo.get(kid).ok_or(CompileError::Foreign { id: child.0 })?;
         }
         let v = post(g, &mut e, &top, vals, plant, o.detail)?;
         memo.insert((top.id, top.at), v);
     }
-    let Some(r) = memo.get(&(root, [x, y, z])).copied() else { unreachable!("the root frame is lowered last") };
+    let r = *memo.get(&(root, [x, y, z])).ok_or(CompileError::Foreign { id: root.0 })?;
     tape::rebuild(Source::of_emit(&e), r, |_, _| Rw::Keep, g.level(root), g.aabb(root), o.limits, o.alloc, plant)
 }
 
@@ -201,7 +203,7 @@ impl Emit<'_> {
                 Some(s) => self.bin(Op::Add, s, t)?,
             });
         }
-        let Some(s) = sum else { unreachable!("e_norm of no parts") };
+        let s = sum.ok_or(CompileError::NonFinite)?;
         let norm = self.pooled(Op::PowConst, [s, 0, 0, 0], &[1.0 / e])?;
         self.bin(Op::Mul, norm, scale)
     }
@@ -362,7 +364,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
         f.kids[0] = (inner, c);
         f.n = 1;
     };
-    match *g.node(f.id) {
+    match *g.get_node(f.id).ok_or(CompileError::Foreign { id: f.id.0 })? {
         Node::Empty
         | Node::Primitive { .. }
         | Node::Extrude { .. }
@@ -382,7 +384,7 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
             one(f, inner, c);
         }
         Node::Affine { inner, key, .. } => {
-            let a = affine_of(&key);
+            let a = affine_of(&key)?;
             let inv = a.inverse_linear();
             let t = (inv.apply(a.shift())).to_array();
             let k: [[f64; 4]; 3] = core::array::from_fn(|i| [inv.rows[i][0], inv.rows[i][1], inv.rows[i][2], -t[i]]);
@@ -462,23 +464,19 @@ fn pre<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &mut Frame, 
 }
 
 /// The affine map a node's key holds.
-pub(crate) fn affine_of(key: &[i64; 12]) -> Affine3 {
+fn affine_of(key: &[i64; 12]) -> Result<Affine3, CompileError> {
     let rows: [[f64; 3]; 3] = core::array::from_fn(|i| {
         core::array::from_fn(|j| key[i * 3 + j] as f64 * LINEAR_GRID)
     });
     let t = Vec3::new(m(key[9]), m(key[10]), m(key[11]));
-    // The graph refused a singular map when it made the node.
-    match Affine3::general(Mat3::new(rows), t) {
-        Ok(a) => a,
-        Err(_) => unreachable!("an affine node's map is invertible (checked by Graph::affine)"),
-    }
+    Affine3::general(Mat3::new(rows), t).map_err(|_| CompileError::NonFinite)
 }
 
 /// The node's value from its operands' values, emitted.
 fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: [u32; 2], plant: P, detail: Detail) -> R {
     let at = f.at;
     let [x, y, z] = at;
-    let node = *g.node(f.id);
+    let node = *g.get_node(f.id).ok_or(CompileError::Foreign { id: f.id.0 })?;
     match node {
         Node::Empty => e.pooled(Op::Const, [0; 4], &[f64::INFINITY]),
         Node::Primitive { shape: s, frame } => {
@@ -531,7 +529,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
                 prev_z = zb;
                 prev_field = next_field;
             }
-            let Some(v) = acc else { unreachable!("a loft has at least two stations") };
+            let v = acc.ok_or(CompileError::StorageOverflow)?;
             let v = e.divk(v, lipschitz_ppm as f64 / 1e6)?;
             let below = e.k(m(z0))?;
             let below = e.bin(Op::Sub, below, z)?;
@@ -690,6 +688,9 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
         let za = m(sp.z0_nm);
         // Match spline_range_on and map the represented upper endpoint to u = 1.
         let h = m(sp.z1_nm) - za;
+        if h <= 0.0 {
+            return Err(CompileError::NonFinite);
+        }
         let u = e.subk(zs, za)?;
         let u = e.divk(u, h)?;
         let u = e.clampk(u, 0.0, 1.0)?;
@@ -721,8 +722,7 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
             }
         });
     }
-    let Some(res) = acc else { unreachable!("non-empty spline spans") };
-    Ok(res)
+    acc.ok_or(CompileError::StorageOverflow)
 }
 
 /// Lowers [`Node::GuidedLoft`] to existing tape ops.
@@ -821,7 +821,7 @@ fn lower_guided_loft<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, i
         prev_z = zb;
         prev_field = next_field;
     }
-    let Some(d) = acc else { unreachable!("a guided loft has at least two stations") };
+    let d = acc.ok_or(CompileError::StorageOverflow)?;
 
     // Geometric distance preservation by `min(sx, sy)` and division by sound Lipschitz bound.
     let ms = e.bin(Op::Min, sx, sy)?;
@@ -888,7 +888,7 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
             let s = e.row(at, [ux, uy, uz, -(ux * ox + uy * oy + uz * oz)])?;
             let stops = g.radius_stops_slice(start, len);
             let (Some(&(first_at, _)), Some(&(last_at, _))) = (stops.first(), stops.last()) else {
-                unreachable!("curve profile has at least two stops");
+                return Err(CompileError::StorageOverflow);
             };
             let sc = e.clampk(s, m(first_at), m(last_at))?;
             let mut acc = None;
@@ -912,8 +912,7 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
                     });
                 }
             }
-            let Some(res) = acc else { unreachable!("curve profile has at least two stops") };
-            res
+            acc.ok_or(CompileError::StorageOverflow)?
         }
     };
 

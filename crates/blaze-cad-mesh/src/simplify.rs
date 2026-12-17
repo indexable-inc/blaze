@@ -196,7 +196,8 @@ pub struct DecimateStats {
     /// Maps built (vertical or barycentric; a candidate refused by the vertical map's conditions
     /// builds both).
     pub maps: u64,
-    /// Corners of pieces the maps read, summed over every map.
+    /// Corners of pieces the maps read, summed over every map, saturating at
+    /// `u64::MAX` for planted runs that scan the entire mesh for every map.
     pub corners: u64,
     /// The most corners one map read.
     pub most_corners: u64,
@@ -1465,7 +1466,7 @@ fn remap(
     let mut err = None;
     if !plant.has(DecimatePlant::MovedOnly) {
         stats.maps += 1;
-        stats.corners += corners;
+        stats.corners = stats.corners.saturating_add(corners);
         stats.most_corners = stats.most_corners.max(corners);
         err = vertical(w, lists, plan, limit)?;
     }
@@ -1473,7 +1474,7 @@ fn remap(
         lists.new_corr.clear();
         lists.new_pieces.clear();
         stats.maps += 1;
-        stats.corners += corners;
+        stats.corners = stats.corners.saturating_add(corners);
         stats.most_corners = stats.most_corners.max(corners);
         err = barycentric(w, lists, plan, limit)?;
     }
@@ -2163,6 +2164,10 @@ fn merge(
             mean = [mean[0] + x[0], mean[1] + x[1]];
             push(pts, (x, k))?;
         }
+    }
+    // Fewer than three points cannot span the affine fit or a hull.
+    if pts.len() < 3 {
+        return Ok(None);
     }
     let m = f64::from(len32(pts.len()));
     mean = [mean[0] / m, mean[1] / m];

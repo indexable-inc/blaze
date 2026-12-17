@@ -127,18 +127,26 @@ impl EdgeAdjacency {
     }
 
     /// Edge record at index `e`.
+    ///
+    /// # Panics
+    /// Panics if `e >= self.edge_count()`. Use `edges().get(...)` for untrusted IDs.
     #[inline]
     pub fn edge(&self, e: u32) -> PolyEdge {
         self.edges[idx(e)]
     }
 
-    /// All half-edges incident to undirected edge `e`.
+    /// All half-edges incident to undirected edge `e`, or an empty slice for an unknown edge.
     #[inline]
     pub fn edge_halves(&self, e: u32) -> &[HalfEdge] {
-        let edge = self.edges[idx(e)];
+        let Some(edge) = self.edges().get(idx(e)) else {
+            return &[];
+        };
         let start = idx(edge.half_start);
-        let end = start + idx(edge.half_count);
-        &self.halves.as_slice()[start..end]
+        // build_adjacency stores a nonempty subrange of the same halves buffer.
+        let Some(end) = start.checked_add(idx(edge.half_count)) else {
+            return &[];
+        };
+        self.all_halves().get(start..end).unwrap_or(&[])
     }
 
     /// All half-edges across the entire mesh (grouped by undirected edge).
@@ -159,7 +167,7 @@ impl EdgeAdjacency {
     /// Whether edge `e` has only one incident face (open boundary edge).
     #[inline]
     pub fn is_boundary(&self, e: u32) -> bool {
-        self.edges[idx(e)].half_count == 1
+        self.edge_halves(e).len() == 1
     }
 
     /// Dihedral angle (radians, in `[0, pi]`) between the outward unit normals of the two
@@ -379,19 +387,33 @@ impl PolyMesh {
         self.vertices.as_slice()
     }
 
+    /// # Panics
+    /// Panics if `v >= self.vertex_count()`. Use `vertices().get(...)` for untrusted IDs.
     #[inline]
     pub fn vertex(&self, v: u32) -> [f64; 3] {
         self.vertices[idx(v)]
     }
 
+    pub(crate) fn triangle_points(&self, ids: [u32; 3]) -> Result<[[f64; 3]; 3], PolyError> {
+        let point = |v| self.vertices().get(idx(v)).copied().ok_or(PolyError::InvalidVertexIndex);
+        let [a, b, c] = ids;
+        Ok([point(a)?, point(b)?, point(c)?])
+    }
+
+    /// Returns the face's vertex IDs, or an empty slice for an unknown face.
     #[inline]
     pub fn face_vertices(&self, f: u32) -> &[u32] {
         let fi = idx(f);
+        let Some(&end) = self.face_ends.as_slice().get(fi) else {
+            return &[];
+        };
+        // The successful lookup also bounds the preceding end when fi > 0.
         let start = if fi == 0 { 0 } else { idx(self.face_ends[fi - 1]) };
-        let end = idx(self.face_ends[fi]);
-        &self.face_verts.as_slice()[start..end]
+        self.face_verts.as_slice().get(start..idx(end)).unwrap_or(&[])
     }
 
+    /// # Panics
+    /// Panics if `f >= self.face_count()`. Use `face_metas().get(...)` for untrusted IDs.
     #[inline]
     pub fn face_meta(&self, f: u32) -> FaceMeta {
         self.face_meta[idx(f)]
@@ -492,7 +514,7 @@ impl PolyMesh {
         polygon_normal(self.vertices.as_slice(), self.face_vertices(f))
     }
 
-    /// Centroid of face `f`.
+    /// Centroid of face `f`, or the origin for an empty or unknown face.
     #[inline]
     pub fn face_centroid(&self, f: u32) -> [f64; 3] {
         polygon_centroid(self.vertices.as_slice(), self.face_vertices(f))
@@ -690,7 +712,9 @@ impl PolyMesh {
         let mut e = 0u32;
         while e < ec {
             let hs = adj.edge_halves(e);
-            if hs.len() == 1 {
+            if hs.is_empty() {
+                return Err(PolyError::InvalidParameter);
+            } else if hs.len() == 1 {
                 boundary_edges += 1;
             } else if hs.len() == 2 {
                 if hs[0].forward == hs[1].forward {
@@ -835,13 +859,25 @@ impl PolyMesh {
                 // each shell so their separation never enters the volume sum.
                 let reference = if is_watertight {
                     let root = dsu_find(parent.as_mut_slice(), f);
-                    verts[idx(self.face_vertices(root)[0])]
+                    let Some(&point) = self.face_vertices(root).first().and_then(|&v| verts.get(idx(v))) else {
+                        tris.free();
+                        parent.free();
+                        return Err(PolyError::InvalidVertexIndex);
+                    };
+                    point
                 } else {
                     [0.0; 3]
                 };
-                for &[ia, ib, ic] in tris.as_slice() {
-                    let a = verts[idx(ia)];
-                    let normal = cross(sub(verts[idx(ib)], a), sub(verts[idx(ic)], a));
+                for &t in tris.as_slice() {
+                    let [a, b, c] = match self.triangle_points(t) {
+                        Ok(points) => points,
+                        Err(err) => {
+                            tris.free();
+                            parent.free();
+                            return Err(err);
+                        }
+                    };
+                    let normal = cross(sub(b, a), sub(c, a));
                     signed_vol6 += dot(sub(a, reference), normal);
                     area2 += len(normal);
                 }
@@ -889,16 +925,20 @@ impl PolyMesh {
     /// [`blaze_cad_mesh::Soup`].
     pub fn to_soup_buffers(&self, alloc: Alloc<'_>, scratch: Alloc<'_>) -> Result<SoupBuffers, PolyError> {
         let fc = self.face_count();
+        if self.face_metas().len() != idx(fc) {
+            return Err(PolyError::InvalidParameter);
+        }
+        let capacity = idx(fc).checked_mul(2).ok_or(PolyError::InvalidParameter)?;
         with alloc = alloc {
-            let mut corners: CompactVec<[[f32; 3]; 3]> = CompactVec::try_with_capacity(idx(fc) * 2)?;
-            let mut parts: CompactVec<PartId> = match CompactVec::try_with_capacity(idx(fc) * 2) {
+            let mut corners: CompactVec<[[f32; 3]; 3]> = CompactVec::try_with_capacity(capacity)?;
+            let mut parts: CompactVec<PartId> = match CompactVec::try_with_capacity(capacity) {
                 Ok(v) => v,
                 Err(e) => {
                     corners.free();
                     return Err(PolyError::Alloc(e));
                 }
             };
-            let mut roles: CompactVec<MaterialRole> = match CompactVec::try_with_capacity(idx(fc) * 2) {
+            let mut roles: CompactVec<MaterialRole> = match CompactVec::try_with_capacity(capacity) {
                 Ok(v) => v,
                 Err(e) => {
                     corners.free();
@@ -907,9 +947,7 @@ impl PolyMesh {
                 }
             };
 
-            let mut f = 0u32;
-            while f < fc {
-                let meta = self.face_meta(f);
+            for (f, &meta) in (0..fc).zip(self.face_metas()) {
                 let mut f_tris: CompactVec<[u32; 3]> = CompactVec::new();
                 if let Err(e) =
                     triangulate_face_3d(self.vertices.as_slice(), self.face_vertices(f), &mut f_tris, scratch)
@@ -923,11 +961,19 @@ impl PolyMesh {
                     return Err(e);
                 }
                 for &t in f_tris.as_slice() {
-                    let tri_f32 = [
-                        narrow(self.vertex(t[0])),
-                        narrow(self.vertex(t[1])),
-                        narrow(self.vertex(t[2])),
-                    ];
+                    let points = match self.triangle_points(t) {
+                        Ok(points) => points,
+                        Err(err) => {
+                            with alloc = scratch {
+                                f_tris.free();
+                            }
+                            corners.free();
+                            parts.free();
+                            roles.free();
+                            return Err(err);
+                        }
+                    };
+                    let tri_f32 = points.map(narrow);
                     // Finite f64 vertices can overflow f32 or round together.
                     // Rounding can also flip a thin triangle without collapsing it.
                     let error = if !tri_f32.iter().flatten().all(|x| x.is_finite()) {
@@ -935,7 +981,7 @@ impl PolyMesh {
                     } else {
                         let [a, b, c] = tri_f32.map(wide);
                         let rounded = cross(sub(b, a), sub(c, a));
-                        let [p, q, r] = t.map(|v| self.vertex(v));
+                        let [p, q, r] = points;
                         let original = cross(sub(q, p), sub(r, p));
                         (dot(rounded, original) <= 0.0).then_some(PolyError::DegenerateFace)
                     };
@@ -979,7 +1025,6 @@ impl PolyMesh {
                 with alloc = scratch {
                     f_tris.free();
                 }
-                f += 1;
             }
             Ok(SoupBuffers { corners, parts, roles })
         }

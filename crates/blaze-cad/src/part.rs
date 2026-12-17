@@ -435,10 +435,11 @@ pub struct MassProperties {
 /// Panics if the quantities exceed their representation. For arbitrary input use
 /// [`checked_mass_properties`].
 pub fn mass_properties(mesh: &Verified<'_>, density: Density) -> MassProperties {
-    mass_properties_planted(mesh, density, NoPlant)
+    checked_mass_properties(mesh, density).expect("mass properties exceed their representation")
 }
 
 /// [`mass_properties`] with a planted bug, for the tests' controls.
+/// Panics on the same representation errors as [`mass_properties`].
 pub fn mass_properties_planted(mesh: &Verified<'_>, density: Density, plant: impl Planted<MassPlant>) -> MassProperties {
     checked_mass_properties_planted(mesh, density, plant).expect("mass properties exceed their representation")
 }
