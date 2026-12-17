@@ -20,8 +20,9 @@
 
 use core::fmt;
 
-use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_hash::UnmanagedMap;
+use blaze_own::cap::BrandedVec;
+use blaze_own::{AllocFailure, BrandedAlloc, LinearGuard, Refused, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::normalize::for_each_token;
 
 use crate::ceil_div;
@@ -280,13 +281,13 @@ fn metadata_end(bytes: &[u8], payload_end: usize) -> Result<usize, IndexError> {
     let trigram_count = read_size(bytes, 76)?;
     let always_scan_count = read_size(bytes, 80)?;
     let bucket_bytes_len =
-        usize::try_from(read_u64_le(bytes, 104)?).map_err(|_| IndexError::CorruptLayout("bucket_bytes_len"))?;
+        usize::try_from(read_u64_le(bytes, 104)?).map_err(out_of_range("bucket_bytes_len"))?;
     let dir_path_bytes_len =
-        usize::try_from(read_u64_le(bytes, 112)?).map_err(|_| IndexError::CorruptLayout("dir_path_bytes_len"))?;
+        usize::try_from(read_u64_le(bytes, 112)?).map_err(out_of_range("dir_path_bytes_len"))?;
     let file_path_bytes_len =
-        usize::try_from(read_u64_le(bytes, 120)?).map_err(|_| IndexError::CorruptLayout("file_path_bytes_len"))?;
+        usize::try_from(read_u64_le(bytes, 120)?).map_err(out_of_range("file_path_bytes_len"))?;
     let postings_bytes_len =
-        usize::try_from(read_u64_le(bytes, 128)?).map_err(|_| IndexError::CorruptLayout("postings_bytes_len"))?;
+        usize::try_from(read_u64_le(bytes, 128)?).map_err(out_of_range("postings_bytes_len"))?;
 
     let indexed = read_u64_le(bytes, 96)?;
     let always_scan = wire_size(always_scan_count)?;
@@ -358,21 +359,22 @@ pub fn hash_root_path(canonical_root_bytes: &[u8]) -> [u8; 32] {
 }
 
 /// Formats `<blake3(canonical_root)>.bidx` as a lowercase hex filename into an allocated string.
-pub fn index_filename_for_hash<'a>(
+/// Reports allocation failure before the caller can use a partial path.
+pub fn try_index_filename_for_hash<'a>(
     root_hash: &[u8; 32],
     alloc: SharedAlloc<'a>,
-) -> OwnString<SharedAlloc<'a>> {
+) -> Result<OwnString<SharedAlloc<'a>>, IndexError> {
     fn hex(digit: u8) -> char {
         char::from(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) })
     }
     let mut out = OwnString::new_in(alloc);
-    let _ = out.try_reserve(69);
+    out.try_reserve(69)?;
     for &b in root_hash.iter() {
-        let _ = out.try_push(hex(b >> 4));
-        let _ = out.try_push(hex(b & 0x0F));
+        out.try_push(hex(b >> 4))?;
+        out.try_push(hex(b & 0x0F))?;
     }
-    let _ = out.try_push_str(".bidx");
-    out
+    out.try_push_str(".bidx")?;
+    Ok(out)
 }
 
 /// Typed index validation / serialization failure (rule 3: loud, specific errors).
@@ -386,6 +388,24 @@ pub enum IndexError {
     CorruptLayout(&'static str),
     InvalidUtf8(&'static str),
     AllocFailed,
+    Allocation(AllocFailure),
+}
+
+impl From<AllocFailure> for IndexError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
+}
+
+impl<T> From<Refused<T>> for IndexError {
+    fn from(error: Refused<T>) -> Self {
+        Self::Allocation(error.why)
+    }
+}
+
+// TryFromIntError carries no value. Identify the offending wire field at the conversion site.
+fn out_of_range(field: &'static str) -> impl FnOnce(core::num::TryFromIntError) -> IndexError {
+    move |_overflow| IndexError::CorruptLayout(field)
 }
 
 impl fmt::Display for IndexError {
@@ -405,6 +425,7 @@ impl fmt::Display for IndexError {
             Self::CorruptLayout(detail) => write!(f, "corrupt index layout: {detail}"),
             Self::InvalidUtf8(section) => write!(f, "invalid UTF-8 in index section: {section}"),
             Self::AllocFailed => write!(f, "index allocation failed"),
+            Self::Allocation(error) => write!(f, "index allocation failed: {error}"),
         }
     }
 }
@@ -610,7 +631,9 @@ pub fn extract_term_trigrams<'a>(
     alloc: SharedAlloc<'a>,
 ) -> OwnVec<u32, SharedAlloc<'a>> {
     let mut out = OwnVec::new_in(alloc);
-    if push_slice_trigrams(term_lower, &mut out, &mut [0; BITSET_WORDS]).is_err() {
+    if visit_trigrams(term_lower, &mut [0; BITSET_WORDS], |id| {
+        out.try_push(dense_to_packed(id)).map_err(IndexError::from)
+    }).is_err() {
         out.clear();
     }
     out
@@ -628,38 +651,29 @@ pub fn extract_query_term_trigrams<'a>(
     case_sensitive: bool,
     alloc: SharedAlloc<'a>,
 ) -> OwnVec<u32, SharedAlloc<'a>> {
-    match try_extract_query_term_trigrams(term, case_sensitive, alloc) {
-        Ok(keys) => keys,
-        Err(_) => OwnVec::new_in(alloc),
+    let mut out = OwnVec::new_in(alloc);
+    if visit_query_trigrams(term, case_sensitive, |tri| out.try_push(tri).map_err(IndexError::from)).is_err() {
+        out.clear();
     }
+    out
 }
 
-fn try_extract_query_term_trigrams<'a>(
+fn visit_query_trigrams(
     term: &QueryTerm<'_>,
     case_sensitive: bool,
-    alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<u32, SharedAlloc<'a>>, IndexError> {
-    let mut out = OwnVec::new_in(alloc);
+    mut push: impl FnMut(u32) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
     let mut seen = [0; BITSET_WORDS];
+    let mut visit = |bytes: &[u8]| visit_trigrams(bytes, &mut seen, |id| push(dense_to_packed(id)));
     if !case_sensitive && term.is_compound_ident {
         let raw = term.bytes_raw();
         for sp in TokenIter::new(raw) {
-            push_slice_trigrams(sp.slice(raw), &mut out, &mut seen)?;
+            visit(sp.slice(raw))?;
         }
     } else {
-        push_slice_trigrams(term.bytes_lower(), &mut out, &mut seen)?;
+        visit(term.bytes_lower())?;
     }
-    Ok(out)
-}
-
-fn push_slice_trigrams(
-    bytes: &[u8],
-    out: &mut OwnVec<u32, SharedAlloc<'_>>,
-    seen: &mut [u64; BITSET_WORDS],
-) -> Result<(), IndexError> {
-    visit_trigrams(bytes, seen, |id| {
-        out.try_push(dense_to_packed(id)).map_err(|_| IndexError::AllocFailed)
-    })
+    Ok(())
 }
 
 // ============================================================================
@@ -782,13 +796,13 @@ impl<'buf> IndexView<'buf> {
         let total_doc_len_sum = read_u64_le(bytes, 88)?;
         let total_files_indexed = read_u64_le(bytes, 96)?;
         let bucket_bytes_len =
-            usize::try_from(read_u64_le(bytes, 104)?).map_err(|_| IndexError::CorruptLayout("bucket_bytes_len"))?;
+            usize::try_from(read_u64_le(bytes, 104)?).map_err(out_of_range("bucket_bytes_len"))?;
         let dir_path_bytes_len =
-            usize::try_from(read_u64_le(bytes, 112)?).map_err(|_| IndexError::CorruptLayout("dir_path_bytes_len"))?;
+            usize::try_from(read_u64_le(bytes, 112)?).map_err(out_of_range("dir_path_bytes_len"))?;
         let file_path_bytes_len =
-            usize::try_from(read_u64_le(bytes, 120)?).map_err(|_| IndexError::CorruptLayout("file_path_bytes_len"))?;
+            usize::try_from(read_u64_le(bytes, 120)?).map_err(out_of_range("file_path_bytes_len"))?;
         let postings_bytes_len =
-            usize::try_from(read_u64_le(bytes, 128)?).map_err(|_| IndexError::CorruptLayout("postings_bytes_len"))?;
+            usize::try_from(read_u64_le(bytes, 128)?).map_err(out_of_range("postings_bytes_len"))?;
 
         let mut cursor = HEADER_LEN;
         let bucket_entries = take_section(
@@ -846,9 +860,15 @@ impl<'buf> IndexView<'buf> {
             return Err(IndexError::CorruptLayout("trailing bytes before chunk table"));
         }
 
-        let bucket_str = core::str::from_utf8(bucket_bytes).map_err(|_| IndexError::InvalidUtf8("buckets"))?;
-        let dir_path_str = core::str::from_utf8(dir_path_bytes).map_err(|_| IndexError::InvalidUtf8("dir_paths"))?;
-        let file_path_str = core::str::from_utf8(file_path_bytes).map_err(|_| IndexError::InvalidUtf8("file_paths"))?;
+        let bucket_str = core::str::from_utf8(bucket_bytes).map_err(|error| {
+            IndexError::InvalidUtf8(if error.error_len().is_some() { "buckets" } else { "buckets (incomplete sequence)" })
+        })?;
+        let dir_path_str = core::str::from_utf8(dir_path_bytes).map_err(|error| {
+            IndexError::InvalidUtf8(if error.error_len().is_some() { "dir_paths" } else { "dir_paths (incomplete sequence)" })
+        })?;
+        let file_path_str = core::str::from_utf8(file_path_bytes).map_err(|error| {
+            IndexError::InvalidUtf8(if error.error_len().is_some() { "file_paths" } else { "file_paths (incomplete sequence)" })
+        })?;
 
         let view = Self {
             header: IndexHeader {
@@ -972,7 +992,7 @@ impl<'buf> IndexView<'buf> {
             let key = read_u32_le(rec, 0)?;
             let df = read_u32_le(rec, 4)?;
             let start = usize::try_from(read_u64_le(rec, 8)?)
-                .map_err(|_| IndexError::CorruptLayout("posting offset"))?;
+                .map_err(out_of_range("posting offset"))?;
             let len = read_size(rec, 16)?;
             if packed_to_dense(key).map(dense_to_packed) != Some(key) || previous.is_some_and(|p| p >= key) {
                 return Err(IndexError::CorruptLayout("trigram key or order"));
@@ -1383,9 +1403,9 @@ pub struct CandidatePlan<'a> {
     pub chunks_verified_on_demand: usize,
 }
 
-enum ClauseSet<'a> {
+enum ClauseSet<T> {
     /// Exact sorted unique `file_id` list for this clause.
-    List(OwnVec<u32, SharedAlloc<'a>>),
+    List(T),
     /// Clause contains an unprunable term (< 3 chars / non-alphabet); matches all indexed files.
     AllIndexed,
 }
@@ -1407,32 +1427,28 @@ pub fn collect_query_posting_chunks<'a>(
     }
     let term_count = query.terms.len().min(MAX_TERMS);
     for term in query.terms.iter().take(term_count) {
-        let trigrams = extract_query_term_trigrams(term, query.case_sensitive, alloc);
-        for &tri in trigrams.iter() {
-            // This is only a prefetch hint. If incomplete, leave verification to
-            // lookup_trigram_verified, which can report the underlying error.
-            let (off, len) = match view.lookup_trigram_posting_span(tri) {
-                Ok(Some((_, off, len))) => (off, len),
-                Ok(None) => continue,
-                Err(_) => return OwnVec::new_in(alloc),
+        let result = visit_query_trigrams(term, query.case_sensitive, |tri| {
+            let Some((_, off, len)) = view.lookup_trigram_posting_span(tri)? else {
+                return Ok(());
             };
-            let Some(start) = view.postings_file_offset.checked_add(off) else {
-                return OwnVec::new_in(alloc);
-            };
-            let Some(end) = start.checked_add(len) else {
-                return OwnVec::new_in(alloc);
-            };
+            let invalid = IndexError::CorruptLayout("posting span exceeds payload");
+            let start = view.postings_file_offset.checked_add(off).ok_or(invalid)?;
+            let end = start.checked_add(len).ok_or(invalid)?;
             if end > view.raw_payload.len() {
-                return OwnVec::new_in(alloc);
+                return Err(invalid);
             }
             if len > 0 {
                 let first = (start / CHECKSUM_CHUNK_SIZE).max(view.meta_verified_chunks);
                 for chunk in first..ceil_div(end, CHECKSUM_CHUNK_SIZE) {
-                    if chunks.try_push(chunk).is_err() {
-                        return OwnVec::new_in(alloc);
-                    }
+                    chunks.try_push(chunk)?;
                 }
             }
+            Ok(())
+        });
+        if result.is_err() {
+            // This is only a prefetch hint. Leave incomplete verification to
+            // lookup_trigram_verified, which reports the underlying error.
+            return OwnVec::new_in(alloc);
         }
     }
     chunks.as_mut_slice().sort_unstable();
@@ -1458,9 +1474,9 @@ impl<'buf> IndexView<'buf> {
                 core::cmp::Ordering::Equal => {
                     let df = read_u32_le(rec, 4)?;
                     let offset = usize::try_from(read_u64_le(rec, 8)?)
-                        .map_err(|_| IndexError::CorruptLayout("posting_off overflow"))?;
+                        .map_err(out_of_range("posting_off overflow"))?;
                     let len = usize::try_from(read_u32_le(rec, 16)?)
-                        .map_err(|_| IndexError::CorruptLayout("posting_len overflow"))?;
+                        .map_err(out_of_range("posting_len overflow"))?;
                     return Ok(Some((df, offset, len)));
                 }
             }
@@ -1481,16 +1497,18 @@ pub fn query_candidates<'a>(
     priority_file_ids: &[u32],
     alloc: SharedAlloc<'a>,
 ) -> Result<CandidatePlan<'a>, IndexError> {
-    let words = ceil_div(view.chunk_count(), 64).max(1);
-    let mut verified_bitset = index_buffer(0u64, words, alloc)?;
-    query_candidates_with_verified(
-        view,
-        query,
-        max_candidates,
-        priority_file_ids,
-        verified_bitset.as_mut_slice(),
-        alloc,
-    )
+    BrandedAlloc::scope(alloc, |cx| {
+        let words = ceil_div(view.chunk_count(), 64).max(1);
+        let mut verified_bitset = index_buffer(0u64, words, cx)?;
+        query_candidates_scoped(
+            view,
+            query,
+            max_candidates,
+            priority_file_ids,
+            verified_bitset.as_mut_slice(),
+            cx,
+        )
+    })
 }
 
 /// Same as [`query_candidates`], accepting a caller-supplied `verified_bitset` of already-verified
@@ -1503,6 +1521,20 @@ pub fn query_candidates_with_verified<'a>(
     verified_bitset: &mut [u64],
     alloc: SharedAlloc<'a>,
 ) -> Result<CandidatePlan<'a>, IndexError> {
+    BrandedAlloc::scope(alloc, |cx| {
+        query_candidates_scoped(view, query, max_candidates, priority_file_ids, verified_bitset, cx)
+    })
+}
+
+fn query_candidates_scoped<'a>(
+    view: &IndexView<'_>,
+    query: &Query<'_>,
+    max_candidates: usize,
+    priority_file_ids: &[u32],
+    verified_bitset: &mut [u64],
+    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
+) -> Result<CandidatePlan<'a>, IndexError> {
+    let alloc = *cx.alloc();
     let mut term_df_upper = [0u64; MAX_TERMS];
     let mut chunks_verified_on_demand = 0usize;
     if query.terms.is_empty() || view.file_count() == 0 {
@@ -1519,10 +1551,12 @@ pub fn query_candidates_with_verified<'a>(
     let has_significant = query.terms.iter().any(|t| !t.is_stopword);
 
     // Track per-clause significance and accumulated sorted candidate IDs.
-    let mut clause_sets = OwnVec::try_with_capacity_in(clause_count, alloc).map_err(|_| IndexError::AllocFailed)?;
-    clause_sets.resize_with(clause_count, || (false, ClauseSet::List(OwnVec::new_in(alloc))));
-
-    let mut scratch_union: OwnVec<u32, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut clause_sets = scratch(cx);
+    clause_sets.try_reserve(cx, clause_count)?;
+    for _ in 0..clause_count {
+        clause_sets.try_push(cx, (false, ClauseSet::List(scratch(cx))))?;
+    }
+    let mut scratch_union = scratch(cx);
 
     for (term, term_df) in query.terms.iter().zip(term_df_upper.iter_mut()) {
         let cid = usize::from(term.clause_id).min(clause_count - 1);
@@ -1530,7 +1564,8 @@ pub fn query_candidates_with_verified<'a>(
             .ok_or(IndexError::CorruptLayout("missing candidate clause"))?;
         *significant |= !term.is_stopword;
 
-        let trigrams = try_extract_query_term_trigrams(term, query.case_sensitive, alloc)?;
+        let mut trigrams = scratch(cx);
+        visit_query_trigrams(term, query.case_sensitive, |tri| trigrams.try_push(cx, tri).map_err(IndexError::from))?;
         if trigrams.is_empty() {
             *term_df = view.header.total_files_indexed;
             // Short stopwords (`"an"`, `"of"`, `"to"`) must not force a 500k full scan when
@@ -1556,14 +1591,14 @@ pub fn query_candidates_with_verified<'a>(
             }
         }
 
-        let mut postings: OwnVec<(u32, &[u8]), SharedAlloc<'a>> = OwnVec::new_in(alloc);
+        let mut postings = scratch(cx);
         for &tri in trigrams.iter() {
             let (found, newly) = view.lookup_trigram_verified(tri, verified_bitset)?;
             chunks_verified_on_demand = chunks_verified_on_demand.checked_add(newly)
                 .ok_or(IndexError::CorruptLayout("verified chunk count overflow"))?;
             match found {
                 Some((df, slice)) if df > 0 => {
-                    postings.try_push((df, slice)).map_err(|_| IndexError::AllocFailed)?;
+                    postings.try_push(cx, (df, slice))?;
                 }
                 Some(_) | None => {
                     if !fuzzy {
@@ -1581,24 +1616,25 @@ pub fn query_candidates_with_verified<'a>(
         let Some((&(first_df, first_slice), rest)) = postings.as_slice().split_first() else {
             continue;
         };
-        let count = usize::try_from(first_df).map_err(|_| IndexError::CorruptLayout("posting count"))?;
-        let mut acc = OwnVec::try_with_capacity_in(count.min(4096), alloc).map_err(|_| IndexError::AllocFailed)?;
+        let count = usize::try_from(first_df).map_err(out_of_range("posting count"))?;
+        let mut acc = scratch(cx);
+        acc.try_reserve(cx, count.min(4096))?;
         for id in IndexView::decode_postings(first_slice, first_df) {
-            acc.try_push(id).map_err(|_| IndexError::AllocFailed)?;
+            acc.try_push(cx, id)?;
         }
         for &(df, slice) in rest {
             let ids = IndexView::decode_postings(slice, df);
             if fuzzy {
-                union_sorted_into(acc.as_slice(), ids, &mut scratch_union)?;
+                union_sorted_into(acc.as_slice(), ids, &mut scratch_union, cx)?;
                 core::mem::swap(&mut acc, &mut scratch_union);
             } else if acc.is_empty() {
                 break;
             } else {
-                intersect_sorted_in_place(&mut acc, ids);
+                intersect_sorted_in_place(&mut acc, ids)?;
             }
         }
 
-        *term_df = u64::try_from(acc.len()).map_err(|_| IndexError::CorruptLayout("candidate count"))?;
+        *term_df = u64::try_from(acc.len()).map_err(out_of_range("candidate count"))?;
         if acc.is_empty() {
             continue;
         }
@@ -1606,7 +1642,7 @@ pub fn query_candidates_with_verified<'a>(
             if existing.is_empty() {
                 *existing = acc;
             } else {
-                union_sorted_into(existing.as_slice(), acc.iter().copied(), &mut scratch_union)?;
+                union_sorted_into(existing.as_slice(), acc.iter().copied(), &mut scratch_union, cx)?;
                 core::mem::swap(existing, &mut scratch_union);
             }
         }
@@ -1620,13 +1656,13 @@ pub fn query_candidates_with_verified<'a>(
     if any_all_indexed {
         let mut all_ids = OwnVec::new_in(alloc);
         let cap = usize::try_from(view.header.total_files_indexed)
-            .map_err(|_| IndexError::CorruptLayout("total_files_indexed"))?
+            .map_err(out_of_range("total_files_indexed"))?
             .saturating_add(view.always_scan_count())
             .min(view.file_count());
-        all_ids.try_reserve(cap).map_err(|_| IndexError::AllocFailed)?;
+        all_ids.try_reserve(cap)?;
         for rec in view.files() {
             if rec.content_indexed || rec.always_scan {
-                all_ids.try_push(rec.file_id).map_err(|_| IndexError::AllocFailed)?;
+                all_ids.try_push(rec.file_id)?;
             }
         }
         if all_ids.len() <= max_candidates {
@@ -1638,7 +1674,7 @@ pub fn query_candidates_with_verified<'a>(
                 chunks_verified_on_demand,
             });
         }
-        let trimmed = trim_all_indexed_by_priority(view, &all_ids, max_candidates, priority_file_ids, alloc)?;
+        let trimmed = trim_all_indexed_by_priority(view, &all_ids, max_candidates, priority_file_ids, cx)?;
         return Ok(CandidatePlan {
             file_ids: trimmed,
             full_scan_required: true,
@@ -1658,8 +1694,8 @@ pub fn query_candidates_with_verified<'a>(
     }
 
     // The streams borrow this storage and must be dropped first.
-    let mut always_vec = OwnVec::new_in(alloc);
-    let mut streams: OwnVec<MergeStream<'_>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut always_vec = scratch(cx);
+    let mut streams = scratch(cx);
     let mut upper_bound_total = 0usize;
     let mut sig_stream_count = 0u64;
 
@@ -1677,13 +1713,13 @@ pub fn query_candidates_with_verified<'a>(
                     sig_stream_count += 1;
                 }
                 upper_bound_total = upper_bound_total.saturating_add(list.len());
-                streams.try_push(MergeStream {
+                streams.try_push(cx, MergeStream {
                     ids: list.as_slice(),
                     pos: 0,
                     is_sig,
                     is_always: false,
-                    clause_df: u32::try_from(list.len()).map_err(|_| IndexError::CorruptLayout("clause file count"))?,
-                }).map_err(|_| IndexError::AllocFailed)?;
+                    clause_df: u32::try_from(list.len()).map_err(out_of_range("clause file count"))?,
+                })?;
             }
         }
     }
@@ -1691,18 +1727,18 @@ pub fn query_candidates_with_verified<'a>(
     let include_always_stream =
         view.always_scan_count() > 0 && (max_candidates == usize::MAX || upper_bound_total < max_candidates);
     if include_always_stream {
-        always_vec.try_reserve(view.always_scan_count()).map_err(|_| IndexError::AllocFailed)?;
+        always_vec.try_reserve(cx, view.always_scan_count())?;
         for id in view.always_scan_ids() {
-            always_vec.try_push(id).map_err(|_| IndexError::AllocFailed)?;
+            always_vec.try_push(cx, id)?;
         }
         upper_bound_total = upper_bound_total.saturating_add(always_vec.len());
-        streams.try_push(MergeStream {
+        streams.try_push(cx, MergeStream {
             ids: always_vec.as_slice(),
             pos: 0,
             is_sig: false,
             is_always: true,
             clause_df: u32::MAX,
-        }).map_err(|_| IndexError::AllocFailed)?;
+        })?;
     }
 
     if streams.is_empty() {
@@ -1718,7 +1754,7 @@ pub fn query_candidates_with_verified<'a>(
     // Fast path: if total postings across all streams <= max_candidates, simple sorted dedup merge!
     if upper_bound_total <= max_candidates {
         let mut merged = OwnVec::new_in(alloc);
-        merged.try_reserve(upper_bound_total.min(view.file_count())).map_err(|_| IndexError::AllocFailed)?;
+        merged.try_reserve(upper_bound_total.min(view.file_count()))?;
         loop {
             let mut min_id = u32::MAX;
             for st in streams.iter() {
@@ -1736,7 +1772,7 @@ pub fn query_candidates_with_verified<'a>(
                     st.pos += 1;
                 }
             }
-            merged.try_push(min_id).map_err(|_| IndexError::AllocFailed)?;
+            merged.try_push(min_id)?;
         }
         return Ok(CandidatePlan {
             file_ids: merged,
@@ -1748,8 +1784,8 @@ pub fn query_candidates_with_verified<'a>(
     }
 
     // Budgeted tiered k-way merge: score every unique candidate by quorum + rarity + priority!
-    let mut scored: OwnVec<(u64, u32), SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    scored.try_reserve(upper_bound_total.min(view.file_count())).map_err(|_| IndexError::AllocFailed)?;
+    let mut scored = scratch(cx);
+    scored.try_reserve(cx, upper_bound_total.min(view.file_count()))?;
     let mut prio_pos = 0usize;
     let mut full_quorum_count = 0usize;
     let mut multi_clause_count = 0usize;
@@ -1819,7 +1855,7 @@ pub fn query_candidates_with_verified<'a>(
             | (class_score << 1)
             | u64::from(is_always);
 
-        scored.try_push((key, min_id)).map_err(|_| IndexError::AllocFailed)?;
+        scored.try_push(cx, (key, min_id))?;
     }
 
     // Smart multi-term candidate capping: when a multi-term query already has strong exact
@@ -1852,9 +1888,9 @@ pub fn query_candidates_with_verified<'a>(
     }
 
     let mut file_ids = OwnVec::new_in(alloc);
-    file_ids.try_reserve(scored.len()).map_err(|_| IndexError::AllocFailed)?;
+    file_ids.try_reserve(scored.len())?;
     for &(_, id) in scored.iter() {
-        file_ids.try_push(id).map_err(|_| IndexError::AllocFailed)?;
+        file_ids.try_push(id)?;
     }
     file_ids.as_mut_slice().sort_unstable();
 
@@ -1872,10 +1908,11 @@ fn trim_all_indexed_by_priority<'a>(
     all_ids: &[u32],
     max_candidates: usize,
     priority_file_ids: &[u32],
-    alloc: SharedAlloc<'a>,
+    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
 ) -> Result<OwnVec<u32, SharedAlloc<'a>>, IndexError> {
-    let mut scored: OwnVec<(u64, u32), SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    scored.try_reserve(all_ids.len()).map_err(|_| IndexError::AllocFailed)?;
+    let alloc = *cx.alloc();
+    let mut scored = scratch(cx);
+    scored.try_reserve(cx, all_ids.len())?;
     let mut prio_pos = 0usize;
     for &id in all_ids {
         while priority_file_ids.get(prio_pos).is_some_and(|&priority| priority < id) {
@@ -1890,7 +1927,7 @@ fn trim_all_indexed_by_priority<'a>(
             }
             None => 0,
         };
-        scored.try_push((key, id)).map_err(|_| IndexError::AllocFailed)?;
+        scored.try_push(cx, (key, id))?;
     }
     if scored.len() > max_candidates {
         scored
@@ -1899,9 +1936,9 @@ fn trim_all_indexed_by_priority<'a>(
         scored.truncate(max_candidates);
     }
     let mut out = OwnVec::new_in(alloc);
-    out.try_reserve(scored.len()).map_err(|_| IndexError::AllocFailed)?;
+    out.try_reserve(scored.len())?;
     for &(_, id) in scored.iter() {
-        out.try_push(id).map_err(|_| IndexError::AllocFailed)?;
+        out.try_push(id)?;
     }
     out.as_mut_slice().sort_unstable();
     Ok(out)
@@ -1921,38 +1958,47 @@ const fn file_class_priority(fc: FileClass) -> u8 {
 
 /// Intersects sorted `acc` in-place with sorted iterator `rhs`.
 fn intersect_sorted_in_place<I: Iterator<Item = u32>>(
-    acc: &mut OwnVec<u32, SharedAlloc<'_>>,
+    acc: &mut BrandedVec<'_, u32>,
     mut rhs: I,
-) {
+) -> Result<(), IndexError> {
     let mut current = rhs.next();
-    acc.retain(|&left| {
+    let mut kept = 0;
+    for read in 0..acc.len() {
+        let invalid = IndexError::CorruptLayout("posting intersection cursor");
+        let left = *acc.as_slice().get(read).ok_or(invalid)?;
         while current.is_some_and(|right| right < left) {
             current = rhs.next();
         }
-        current == Some(left)
-    });
+        if current == Some(left) {
+            *acc.as_mut_slice().get_mut(kept).ok_or(invalid)? = left;
+            kept += 1;
+        }
+    }
+    acc.truncate(kept);
+    Ok(())
 }
 
 /// Computes the union of two strictly increasing streams into `out`.
-fn union_sorted_into(
+fn union_sorted_into<'id>(
     a: &[u32],
     b: impl Iterator<Item = u32>,
-    out: &mut OwnVec<u32, SharedAlloc<'_>>,
+    out: &mut BrandedVec<'id, u32>,
+    cx: &BrandedAlloc<'id, SharedAlloc<'_>>,
 ) -> Result<(), IndexError> {
     out.clear();
     let capacity = a.len().checked_add(b.size_hint().0).ok_or(IndexError::AllocFailed)?;
-    out.try_reserve(capacity).map_err(|_| IndexError::AllocFailed)?;
+    out.try_reserve(cx, capacity)?;
     let mut lhs = a.iter().copied().peekable();
     for right in b {
         while let Some(left) = lhs.next_if(|&left| left <= right) {
             if left < right {
-                out.try_push(left).map_err(|_| IndexError::AllocFailed)?;
+                out.try_push(cx, left)?;
             }
         }
-        out.try_push(right).map_err(|_| IndexError::AllocFailed)?;
+        out.try_push(cx, right)?;
     }
     for left in lhs {
-        out.try_push(left).map_err(|_| IndexError::AllocFailed)?;
+        out.try_push(cx, left)?;
     }
     Ok(())
 }
@@ -2011,15 +2057,21 @@ fn validate_file_postings(content_indexed: bool, always_scan: bool, trigrams: &[
     Ok(())
 }
 
-fn index_buffer<'a, T: Copy>(
+// The guard pairs every scratch buffer with its original grant, including on early returns.
+fn scratch<'id, T>(
+    cx: &BrandedAlloc<'id, SharedAlloc<'_>>,
+) -> LinearGuard<BrandedVec<'id, T>, impl FnOnce(BrandedVec<'id, T>)> {
+    LinearGuard::new(BrandedVec::new(), move |buf| buf.free(cx))
+}
+
+fn index_buffer<'id, T: Copy>(
     value: T,
     len: usize,
-    alloc: SharedAlloc<'a>,
-) -> Result<OwnVec<T, SharedAlloc<'a>>, IndexError> {
+    cx: &BrandedAlloc<'id, SharedAlloc<'_>>,
+) -> Result<LinearGuard<BrandedVec<'id, T>, impl FnOnce(BrandedVec<'id, T>)>, IndexError> {
     check_snapshot_size(len.saturating_mul(core::mem::size_of::<T>()))?;
-    let mut buf = OwnVec::try_with_capacity_in(len, alloc).map_err(|_| IndexError::AllocFailed)?;
-    buf.resize(len, value);
-    Ok(buf)
+    let buf = BrandedVec::try_from_elem_in(cx, value, len)?;
+    Ok(LinearGuard::new(buf, move |buf| buf.free(cx)))
 }
 
 /// Builds a deterministic `BFX1` binary index in two linear L2-resident passes (zero intermediate CSR!).
@@ -2055,9 +2107,12 @@ impl<'a> IndexBuilder<'a> {
     }
 
     pub fn reserve_hint(&mut self, dirs: usize, files: usize, trigrams: usize) {
-        let _ = self.dirs.try_reserve(dirs.min(4096));
-        let _ = self.files.try_reserve(files.min(4096));
-        let _ = self.trigram_pool.try_reserve(trigrams.min(TRIGRAM_SPACE));
+        if let Err(error) = self.dirs.try_reserve(dirs.min(4096))
+            .and_then(|()| self.files.try_reserve(files.min(4096)))
+            .and_then(|()| self.trigram_pool.try_reserve(trigrams.min(TRIGRAM_SPACE)))
+        {
+            self.error = Some(error.into());
+        }
     }
 
     pub fn add_dir(
@@ -2070,18 +2125,18 @@ impl<'a> IndexBuilder<'a> {
     ) {
         let mut rp = OwnString::new_in(self.alloc);
         let mut pb = OwnString::new_in(self.alloc);
-        if rp.try_push_str(rel_path).is_err() || pb.try_push_str(project_bucket).is_err() {
-            self.error = Some(IndexError::AllocFailed);
+        if let Err(error) = rp.try_push_str(rel_path).and_then(|()| pb.try_push_str(project_bucket)) {
+            self.error = Some(error.into());
             return;
         }
-        if self.dirs.try_push(DirInput {
+        if let Err(error) = self.dirs.try_push(DirInput {
             rel_path: rp,
             project_bucket: pb,
             depth,
             is_project_root,
             dir_mtime_secs,
-        }).is_err() {
-            self.error = Some(IndexError::AllocFailed);
+        }) {
+            self.error = Some(error.into());
         }
     }
 
@@ -2120,8 +2175,8 @@ impl<'a> IndexBuilder<'a> {
             return;
         }
         let tri_start = self.trigram_pool.len();
-        if self.trigram_pool.try_extend_from_slice(trigrams).is_err() {
-            self.error = Some(IndexError::AllocFailed);
+        if let Err(error) = self.trigram_pool.try_extend_from_slice(trigrams) {
+            self.error = Some(error.into());
             return;
         }
         self.push_pending_file(file, doc_len_approx, always_scan, content_indexed, tri_start);
@@ -2137,11 +2192,11 @@ impl<'a> IndexBuilder<'a> {
     ) {
         let mut rp = OwnString::new_in(self.alloc);
         let mut pb = OwnString::new_in(self.alloc);
-        if rp.try_push_str(file.rel_path).is_err() || pb.try_push_str(file.project_bucket).is_err() {
-            self.error = Some(IndexError::AllocFailed);
+        if let Err(error) = rp.try_push_str(file.rel_path).and_then(|()| pb.try_push_str(file.project_bucket)) {
+            self.error = Some(error.into());
             return;
         }
-        if self.files.try_push(PendingFile {
+        if let Err(error) = self.files.try_push(PendingFile {
             rel_path: rp,
             project_bucket: pb,
             depth: file.depth,
@@ -2153,17 +2208,23 @@ impl<'a> IndexBuilder<'a> {
             content_indexed,
             tri_start,
             tri_len: self.trigram_pool.len() - tri_start,
-        }).is_err() {
-            self.error = Some(IndexError::AllocFailed);
+        }) {
+            self.error = Some(error.into());
         }
     }
 
     /// Sorts all tables deterministically and serializes the complete checksummed `BFX1` bytes.
-    pub fn finish_to_bytes(mut self) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+    pub fn finish_to_bytes(self) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+        BrandedAlloc::scope(self.alloc, |cx| self.finish_scoped(cx))
+    }
+
+    fn finish_scoped(
+        mut self,
+        cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
+    ) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        let alloc = self.alloc;
 
         // 1. Sort dirs & files deterministically by `rel_path` bytes (deduplicating accidental duplicates).
         self.dirs
@@ -2178,22 +2239,14 @@ impl<'a> IndexBuilder<'a> {
         self.files
             .dedup_by(|a, b| a.rel_path.as_bytes() == b.rel_path.as_bytes());
 
-        // 2. Intern project buckets in deterministic sorted order.
-        u32::try_from(self.files.len()).map_err(|_| IndexError::CorruptLayout("file_count"))?;
-        let mut buckets = BucketTable::new(alloc)?;
-        for d in self.dirs.iter() {
-            buckets.intern(d.project_bucket.as_str())?;
-        }
-        for f in self.files.iter() {
-            buckets.intern(f.project_bucket.as_str())?;
-        }
+        u32::try_from(self.files.len()).map_err(out_of_range("file_count"))?;
 
-        // 3. Pass 1 (L2-resident): compute exact `df` and exact delta-varint byte length per dense trigram!
-        let mut df = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
-        let mut last_id = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
-        let mut byte_len = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
+        // 2. Pass 1 (L2-resident): compute exact `df` and exact delta-varint byte length per dense trigram!
+        let mut df = index_buffer(0u32, TRIGRAM_SPACE, cx)?;
+        let mut last_id = index_buffer(0u32, TRIGRAM_SPACE, cx)?;
+        let mut byte_len = index_buffer(0u32, TRIGRAM_SPACE, cx)?;
 
-        let mut always_scan_ids = OwnVec::new_in(alloc);
+        let mut always_scan_ids = scratch(cx);
         let mut total_doc_len_sum = 0u64;
         let mut total_files_indexed = 0u64;
 
@@ -2203,13 +2256,13 @@ impl<'a> IndexBuilder<'a> {
         let pool = self.trigram_pool.as_slice();
 
         for (fid_usize, f) in self.files.iter().enumerate() {
-            let fid = u32::try_from(fid_usize).map_err(|_| IndexError::CorruptLayout("file_count > u32::MAX"))?;
+            let fid = u32::try_from(fid_usize).map_err(out_of_range("file_count > u32::MAX"))?;
             if f.content_indexed {
                 total_files_indexed += 1;
                 total_doc_len_sum += u64::from(f.doc_len_approx);
             }
             if f.always_scan {
-                always_scan_ids.try_push(fid).map_err(|_| IndexError::AllocFailed)?;
+                always_scan_ids.try_push(cx, fid)?;
             }
             for &tid in f.trigrams(pool)? {
                 let idx = usize::from(tid);
@@ -2229,11 +2282,11 @@ impl<'a> IndexBuilder<'a> {
             }
         }
 
-        // 4. Compute exact posting offsets & trigram table (already strictly sorted by packed key!).
+        // 3. Compute exact posting offsets & trigram table (already strictly sorted by packed key!).
         let mut trigram_count = 0usize;
         let mut postings_total = 0u64;
-        let mut posting_off = index_buffer(0u64, TRIGRAM_SPACE, alloc)?;
-        let mut cursor = index_buffer(0usize, TRIGRAM_SPACE, alloc)?;
+        let mut posting_off = index_buffer(0u64, TRIGRAM_SPACE, cx)?;
+        let mut cursor = index_buffer(0usize, TRIGRAM_SPACE, cx)?;
 
         for ((&d, &bl), (poff, cur)) in df
             .iter()
@@ -2243,7 +2296,7 @@ impl<'a> IndexBuilder<'a> {
             if d > 0 {
                 *poff = postings_total;
                 *cur = usize::try_from(postings_total)
-                    .map_err(|_| IndexError::CorruptLayout("postings size overflow"))?;
+                    .map_err(out_of_range("postings size overflow"))?;
                 postings_total = postings_total
                     .checked_add(u64::from(bl))
                     .ok_or(IndexError::CorruptLayout("postings total overflow"))?;
@@ -2251,12 +2304,12 @@ impl<'a> IndexBuilder<'a> {
             }
         }
 
-        // 5. Pass 2: scatter delta-varint postings directly into one exact-sized flat buffer!
+        // 4. Pass 2: scatter delta-varint postings directly into one exact-sized flat buffer!
         let postings_total_usize =
-            usize::try_from(postings_total).map_err(|_| IndexError::CorruptLayout("postings size overflow"))?;
+            usize::try_from(postings_total).map_err(out_of_range("postings size overflow"))?;
         check_snapshot_size(postings_total_usize)?;
-        let mut postings_bytes = index_buffer(0u8, postings_total_usize, alloc)?;
-        let mut seen_count = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
+        let mut postings_bytes = index_buffer(0u8, postings_total_usize, cx)?;
+        let mut seen_count = index_buffer(0u32, TRIGRAM_SPACE, cx)?;
         last_id.as_mut_slice().fill(0);
 
         let pbytes = postings_bytes.as_mut_slice();
@@ -2265,7 +2318,7 @@ impl<'a> IndexBuilder<'a> {
         let cur_s = cursor.as_mut_slice();
 
         for (fid_usize, f) in self.files.iter().enumerate() {
-            let fid = u32::try_from(fid_usize).map_err(|_| IndexError::CorruptLayout("file_count"))?;
+            let fid = u32::try_from(fid_usize).map_err(out_of_range("file_count"))?;
             for &tid in f.trigrams(pool)? {
                 let idx = usize::from(tid);
                 let invalid = IndexError::CorruptLayout("invalid dense trigram");
@@ -2280,9 +2333,9 @@ impl<'a> IndexBuilder<'a> {
             }
         }
 
-        // 6. Serialize all sections into one contiguous buffer + trailing BLAKE3 checksum.
-        let mut trigram_entries = OwnVec::new_in(alloc);
-        trigram_entries.try_reserve(trigram_count).map_err(|_| IndexError::AllocFailed)?;
+        // 5. Serialize all sections into one contiguous buffer + trailing BLAKE3 checksum.
+        let mut trigram_entries = scratch(cx);
+        trigram_entries.try_reserve(cx, trigram_count)?;
         for (dense, ((&d, &poff), &bl)) in df
             .iter()
             .zip(posting_off.iter())
@@ -2290,13 +2343,13 @@ impl<'a> IndexBuilder<'a> {
             .enumerate()
         {
             if d > 0 {
-                let tid = u16::try_from(dense).map_err(|_| IndexError::CorruptLayout("invalid dense trigram"))?;
-                trigram_entries.try_push(TrigramWireEntry {
+                let tid = u16::try_from(dense).map_err(out_of_range("invalid dense trigram"))?;
+                trigram_entries.try_push(cx, TrigramWireEntry {
                     trigram: dense_to_packed(tid),
                     df: d,
                     posting_off: poff,
                     posting_len: bl,
-                }).map_err(|_| IndexError::AllocFailed)?;
+                })?;
             }
         }
 
@@ -2307,14 +2360,13 @@ impl<'a> IndexBuilder<'a> {
                 built_at_secs: self.built_at_secs,
                 total_doc_len_sum,
                 total_files_indexed,
-                buckets: &buckets,
                 dirs: self.dirs.as_slice(),
                 files: self.files.as_slice(),
                 always_scan_ids: always_scan_ids.as_slice(),
                 trigram_entries: trigram_entries.as_slice(),
                 postings_bytes: postings_bytes.as_slice(),
             },
-            alloc,
+            cx,
         )
     }
 }
@@ -2358,10 +2410,23 @@ pub struct ChangedFileInput<'a> {
 pub fn update_index_incremental<'a>(
     old_view: &IndexView<'_>,
     built_at_secs: u64,
-    mut new_dirs: OwnVec<DirInput<'a>, SharedAlloc<'a>>,
+    new_dirs: OwnVec<DirInput<'a>, SharedAlloc<'a>>,
     kept_files: OwnVec<KeptFileInput<'a>, SharedAlloc<'a>>,
     changed_files: OwnVec<ChangedFileInput<'a>, SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
+) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+    BrandedAlloc::scope(alloc, |cx| {
+        update_scoped(old_view, built_at_secs, new_dirs, kept_files, changed_files, cx)
+    })
+}
+
+fn update_scoped<'a>(
+    old_view: &IndexView<'_>,
+    built_at_secs: u64,
+    mut new_dirs: OwnVec<DirInput<'a>, SharedAlloc<'a>>,
+    kept_files: OwnVec<KeptFileInput<'a>, SharedAlloc<'a>>,
+    changed_files: OwnVec<ChangedFileInput<'a>, SharedAlloc<'a>>,
+    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
 ) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
     old_view.verify_all_chunks()?;
     // 1. Sort & deduplicate new directories deterministically.
@@ -2389,12 +2454,12 @@ pub fn update_index_incremental<'a>(
         kind: MergeFileKind<'a>,
     }
 
-    let mut merged: OwnVec<MergedFile<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut merged = scratch(cx);
     let count = kept_files.len().checked_add(changed_files.len())
         .ok_or(IndexError::CorruptLayout("merged file count"))?;
-    merged.try_reserve(count).map_err(|_| IndexError::AllocFailed)?;
+    merged.try_reserve(cx, count)?;
     for kf in kept_files.into_iter() {
-        merged.try_push(MergedFile {
+        merged.try_push(cx, MergedFile {
             rel_path: kf.rel_path,
             project_bucket: kf.project_bucket,
             depth: kf.depth,
@@ -2405,10 +2470,10 @@ pub fn update_index_incremental<'a>(
             always_scan: kf.always_scan,
             content_indexed: kf.content_indexed,
             kind: MergeFileKind::Kept { old_file_id: kf.old_file_id },
-        }).map_err(|_| IndexError::AllocFailed)?;
+        })?;
     }
     for cf in changed_files.into_iter() {
-        merged.try_push(MergedFile {
+        merged.try_push(cx, MergedFile {
             rel_path: cf.rel_path,
             project_bucket: cf.project_bucket,
             depth: cf.depth,
@@ -2419,38 +2484,37 @@ pub fn update_index_incremental<'a>(
             always_scan: cf.always_scan,
             content_indexed: cf.content_indexed,
             kind: MergeFileKind::Changed { trigrams: cf.trigrams },
-        }).map_err(|_| IndexError::AllocFailed)?;
+        })?;
     }
     merged
         .as_mut_slice()
         .sort_unstable_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
-    merged.dedup_by(|a, b| a.rel_path.as_bytes() == b.rel_path.as_bytes());
+    // Pop from the back in ascending order so each input moves directly into its final record.
+    merged.as_mut_slice().reverse();
 
-    u32::try_from(merged.len()).map_err(|_| IndexError::CorruptLayout("file_count"))?;
-    let mut old_to_new = index_buffer(u32::MAX, old_view.file_count(), alloc)?;
+    u32::try_from(merged.len()).map_err(out_of_range("file_count"))?;
+    let mut old_to_new = index_buffer(u32::MAX, old_view.file_count(), cx)?;
     let mut previous_kept = None;
-    let mut changed_pairs: OwnVec<(u32, u32), SharedAlloc<'a>> = OwnVec::new_in(alloc); // (packed_trigram, new_fid)
-    let mut always_scan_ids = OwnVec::new_in(alloc);
+    let mut changed_pairs = scratch(cx); // (packed_trigram, new_fid)
+    let mut always_scan_ids = scratch(cx);
     let mut total_doc_len_sum = 0u64;
     let mut total_files_indexed = 0u64;
-    let mut buckets = BucketTable::new(alloc)?;
-    for d in new_dirs.iter() {
-        buckets.intern(d.project_bucket.as_str())?;
-    }
+    let mut pending_files = scratch(cx);
+    pending_files.try_reserve(cx, merged.len())?;
 
-    let mut pending_files: OwnVec<PendingFile<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    pending_files.try_reserve(merged.len()).map_err(|_| IndexError::AllocFailed)?;
-
-    for (new_fid_usize, f) in merged.into_iter().enumerate() {
+    while let Some(f) = merged.pop() {
+        while merged.as_slice().last().is_some_and(|next| next.rel_path.as_bytes() == f.rel_path.as_bytes()) {
+            merged.pop().ok_or(IndexError::CorruptLayout("missing duplicate file"))?;
+        }
+        let new_fid_usize = pending_files.len();
         let new_fid =
-            u32::try_from(new_fid_usize).map_err(|_| IndexError::CorruptLayout("file_count > u32::MAX"))?;
-        buckets.intern(f.project_bucket.as_str())?;
+            u32::try_from(new_fid_usize).map_err(out_of_range("file_count > u32::MAX"))?;
         if f.content_indexed {
             total_files_indexed += 1;
             total_doc_len_sum += u64::from(f.doc_len_approx);
         }
         if f.always_scan {
-            always_scan_ids.try_push(new_fid).map_err(|_| IndexError::AllocFailed)?;
+            always_scan_ids.try_push(cx, new_fid)?;
         }
         match f.kind {
             MergeFileKind::Kept { old_file_id } => {
@@ -2462,7 +2526,7 @@ pub fn update_index_incremental<'a>(
                     return Err(IndexError::CorruptLayout("kept file IDs not strictly increasing"));
                 }
                 previous_kept = Some(old_file_id);
-                let old_idx = usize::try_from(old_file_id).map_err(|_| IndexError::CorruptLayout("kept file ID"))?;
+                let old_idx = usize::try_from(old_file_id).map_err(out_of_range("kept file ID"))?;
                 *old_to_new.as_mut_slice().get_mut(old_idx)
                     .ok_or(IndexError::CorruptLayout("invalid kept file ID"))? = new_fid;
             }
@@ -2472,12 +2536,11 @@ pub fn update_index_incremental<'a>(
                     if usize::from(dense) >= TRIGRAM_SPACE {
                         return Err(IndexError::CorruptLayout("invalid dense trigram"));
                     }
-                    changed_pairs.try_push((dense_to_packed(dense), new_fid))
-                        .map_err(|_| IndexError::AllocFailed)?;
+                    changed_pairs.try_push(cx, (dense_to_packed(dense), new_fid))?;
                 }
             }
         }
-        pending_files.try_push(PendingFile {
+        pending_files.try_push(cx, PendingFile {
             rel_path: f.rel_path,
             project_bucket: f.project_bucket,
             depth: f.depth,
@@ -2489,19 +2552,19 @@ pub fn update_index_incremental<'a>(
             content_indexed: f.content_indexed,
             tri_start: 0,
             tri_len: 0,
-        }).map_err(|_| IndexError::AllocFailed)?;
+        })?;
     }
 
     // Sort changed `(packed_trigram, new_fid)` pairs so 2-way merge streams in exact wire order!
     changed_pairs.as_mut_slice().sort_unstable();
-    changed_pairs.dedup_by(|a, b| a == b);
+    // Repeated pairs are coalesced by emit together with duplicates across the two streams.
 
     // 3. Single-pass 2-way merge over `old_view`'s sorted trigram table + `changed_pairs`!
-    let mut trigram_entries: OwnVec<TrigramWireEntry, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    trigram_entries.try_reserve(old_view.trigram_count()).map_err(|_| IndexError::AllocFailed)?;
-    let mut postings_bytes: OwnVec<u8, SharedAlloc<'a>> = OwnVec::new_in(alloc);
+    let mut trigram_entries = scratch(cx);
+    trigram_entries.try_reserve(cx, old_view.trigram_count())?;
+    let mut postings_bytes = scratch(cx);
     check_snapshot_size(old_view.postings_bytes.len())?;
-    postings_bytes.try_reserve(old_view.postings_bytes.len()).map_err(|_| IndexError::AllocFailed)?;
+    postings_bytes.try_reserve(cx, old_view.postings_bytes.len())?;
 
     let o2n = old_to_new.as_slice();
     let cpairs = changed_pairs.as_slice();
@@ -2526,12 +2589,12 @@ pub fn update_index_incremental<'a>(
         let mut prev_written = 0u32;
         let mut has_prev = false;
 
-        let mut emit = |fid: u32, pbuf: &mut OwnVec<u8, SharedAlloc<'a>>| {
+        let mut emit = |fid: u32| {
             if has_prev && fid == prev_written {
                 return Ok(());
             }
             let delta = if !has_prev { fid } else { fid - prev_written - 1 };
-            push_varint_u32(delta, pbuf)?;
+            push_varint_u32(delta, &mut postings_bytes, cx)?;
             prev_written = fid;
             has_prev = true;
             df += 1;
@@ -2562,22 +2625,22 @@ pub fn update_index_incremental<'a>(
             match (next_old, chg_slice.get(cpos).map(|&(_, id)| id)) {
                 (Some(oid), Some(cid)) => {
                     if oid <= cid {
-                        emit(oid, &mut postings_bytes)?;
+                        emit(oid)?;
                         next_old = old_iter_opt.as_mut().and_then(|it| next_mapped_id(it, o2n));
                         if oid == cid {
                             cpos += 1;
                         }
                     } else {
-                        emit(cid, &mut postings_bytes)?;
+                        emit(cid)?;
                         cpos += 1;
                     }
                 }
                 (Some(oid), None) => {
-                    emit(oid, &mut postings_bytes)?;
+                    emit(oid)?;
                     next_old = old_iter_opt.as_mut().and_then(|it| next_mapped_id(it, o2n));
                 }
                 (None, Some(cid)) => {
-                    emit(cid, &mut postings_bytes)?;
+                    emit(cid)?;
                     cpos += 1;
                 }
                 (None, None) => break,
@@ -2586,13 +2649,13 @@ pub fn update_index_incremental<'a>(
 
         if df > 0 {
             let len = u32::try_from(postings_bytes.len() - start_off)
-                .map_err(|_| IndexError::CorruptLayout("posting list byte len overflow"))?;
-            trigram_entries.try_push(TrigramWireEntry {
+                .map_err(out_of_range("posting list byte len overflow"))?;
+            trigram_entries.try_push(cx, TrigramWireEntry {
                 trigram: key,
                 df,
                 posting_off: wire_size(start_off)?,
                 posting_len: len,
-            }).map_err(|_| IndexError::AllocFailed)?;
+            })?;
         }
     }
 
@@ -2603,14 +2666,13 @@ pub fn update_index_incremental<'a>(
             built_at_secs,
             total_doc_len_sum,
             total_files_indexed,
-            buckets: &buckets,
             dirs: new_dirs.as_slice(),
             files: pending_files.as_slice(),
             always_scan_ids: always_scan_ids.as_slice(),
             trigram_entries: trigram_entries.as_slice(),
             postings_bytes: postings_bytes.as_slice(),
         },
-        alloc,
+        cx,
     )
 }
 
@@ -2630,49 +2692,6 @@ fn next_mapped_id(iter: &mut PostingIter<'_>, old_to_new: &[u32]) -> Option<u32>
 // Wire Serialization Helpers
 // ============================================================================
 
-struct BucketTable<'a> {
-    map: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>>,
-    offsets: OwnVec<(u32, u32), SharedAlloc<'a>>,
-    bytes: OwnVec<u8, SharedAlloc<'a>>,
-    alloc: SharedAlloc<'a>,
-}
-
-impl<'a> BucketTable<'a> {
-    fn new(alloc: SharedAlloc<'a>) -> Result<Self, IndexError> {
-        Ok(Self {
-            map: Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })
-                .map_err(|_| IndexError::AllocFailed)?,
-            offsets: OwnVec::new_in(alloc),
-            bytes: OwnVec::new_in(alloc),
-            alloc,
-        })
-    }
-
-    fn intern(&mut self, s: &str) -> Result<(), IndexError> {
-        if s.len() > usize::from(u16::MAX) {
-            return Err(IndexError::CorruptLayout("oversized project bucket"));
-        }
-        if self.map.get(s).is_some() {
-            return Ok(());
-        }
-        let probe = OwnString::try_from_str_in(s, self.alloc).map_err(|_| IndexError::AllocFailed)?;
-        let invalid = IndexError::CorruptLayout("bucket arena exceeds 4 GiB");
-        let id = u32::try_from(self.offsets.len()).map_err(|_| IndexError::CorruptLayout("bucket_count"))?;
-        let off = u32::try_from(self.bytes.len()).map_err(|_| invalid)?;
-        let len = u32::try_from(s.len()).map_err(|_| invalid)?;
-        off.checked_add(len).ok_or(invalid)?;
-        self.bytes.try_extend_from_slice(s.as_bytes()).map_err(|_| IndexError::AllocFailed)?;
-        self.offsets.try_push((off, len)).map_err(|_| IndexError::AllocFailed)?;
-        self.map.try_reserve(1).map_err(|_| IndexError::AllocFailed)?;
-        let _ = self.map.insert(probe, id);
-        Ok(())
-    }
-
-    fn lookup(&self, s: &str) -> Result<u32, IndexError> {
-        self.map.get(s).copied().ok_or(IndexError::CorruptLayout("unknown bucket"))
-    }
-}
-
 #[derive(Clone, Copy)]
 struct TrigramWireEntry {
     trigram: u32,
@@ -2687,7 +2706,6 @@ struct SerializeInputs<'s, 'a> {
     built_at_secs: u64,
     total_doc_len_sum: u64,
     total_files_indexed: u64,
-    buckets: &'s BucketTable<'a>,
     dirs: &'s [DirInput<'a>],
     files: &'s [PendingFile<'a>],
     always_scan_ids: &'s [u32],
@@ -2697,26 +2715,50 @@ struct SerializeInputs<'s, 'a> {
 
 fn serialize_bfx1<'a>(
     inp: SerializeInputs<'_, 'a>,
-    alloc: SharedAlloc<'a>,
+    cx: &BrandedAlloc<'_, SharedAlloc<'a>>,
 ) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+    let alloc = *cx.alloc();
     let overflow = IndexError::CorruptLayout("index size overflow");
+
+    // Both build paths assign IDs in sorted directory then file order. Borrow the names until
+    // serialization completes instead of allocating a string and a second byte copy per bucket.
+    let mut ids = LinearGuard::new(UnmanagedMap::<&str, u32>::new(), |map| map.free(cx));
+    let mut buckets = scratch(cx);
+    let mut bucket_bytes = 0u32;
+    for name in inp.dirs.iter().map(|dir| dir.project_bucket.as_str())
+        .chain(inp.files.iter().map(|file| file.project_bucket.as_str()))
+    {
+        if ids.get(name).is_some() {
+            continue;
+        }
+        let len = u16::try_from(name.len()).map_err(out_of_range("oversized project bucket"))?;
+        let id = u32::try_from(buckets.len()).map_err(out_of_range("bucket_count"))?;
+        if ids.try_insert(cx, name, id)?.is_some() {
+            return Err(IndexError::CorruptLayout("duplicate bucket ID"));
+        }
+        buckets.try_push(cx, (name, bucket_bytes, u32::from(len)))?;
+        bucket_bytes = bucket_bytes.checked_add(u32::from(len))
+            .ok_or(IndexError::CorruptLayout("bucket arena exceeds 4 GiB"))?;
+    }
+    let bucket_bytes = usize::try_from(bucket_bytes).map_err(out_of_range("bucket arena size"))?;
+    let lookup = |name: &str| ids.get(name).copied().ok_or(IndexError::CorruptLayout("unknown bucket"));
     let dir_path_bytes_len = inp.dirs.iter().try_fold(0usize, |n, d| n.checked_add(d.rel_path.len())).ok_or(overflow)?;
     let file_path_bytes_len = inp.files.iter().try_fold(0usize, |n, f| n.checked_add(f.rel_path.len())).ok_or(overflow)?;
     if u32::try_from(dir_path_bytes_len).is_err() || u32::try_from(file_path_bytes_len).is_err() {
         return Err(IndexError::CorruptLayout("path arena exceeds 4 GiB"));
     }
 
-    let bucket_count = u32::try_from(inp.buckets.offsets.len()).map_err(|_| IndexError::CorruptLayout("bucket_count"))?;
-    let dir_count = u32::try_from(inp.dirs.len()).map_err(|_| IndexError::CorruptLayout("dir_count"))?;
-    let file_count = u32::try_from(inp.files.len()).map_err(|_| IndexError::CorruptLayout("file_count"))?;
-    let trigram_count = u32::try_from(inp.trigram_entries.len()).map_err(|_| IndexError::CorruptLayout("trigram_count"))?;
+    let bucket_count = u32::try_from(buckets.len()).map_err(out_of_range("bucket_count"))?;
+    let dir_count = u32::try_from(inp.dirs.len()).map_err(out_of_range("dir_count"))?;
+    let file_count = u32::try_from(inp.files.len()).map_err(out_of_range("file_count"))?;
+    let trigram_count = u32::try_from(inp.trigram_entries.len()).map_err(out_of_range("trigram_count"))?;
     let always_scan_count =
-        u32::try_from(inp.always_scan_ids.len()).map_err(|_| IndexError::CorruptLayout("always_scan_count"))?;
+        u32::try_from(inp.always_scan_ids.len()).map_err(out_of_range("always_scan_count"))?;
 
     let mut payload_size = HEADER_LEN;
     for (count, width) in [
-        (inp.buckets.offsets.len(), BUCKET_ENTRY_LEN),
-        (inp.buckets.bytes.len(), 1),
+        (buckets.len(), BUCKET_ENTRY_LEN),
+        (bucket_bytes, 1),
         (inp.dirs.len(), DIR_ENTRY_LEN),
         (dir_path_bytes_len, 1),
         (inp.files.len(), FILE_ENTRY_LEN),
@@ -2734,22 +2776,22 @@ fn serialize_bfx1<'a>(
         .chain(inp.files.iter().map(|file| file.project_bucket.len()))
         .try_fold(bucket_budget, |remaining, len| remaining.checked_sub(len))
         .ok_or(IndexError::CorruptLayout("expanded project buckets exceed metadata size"))?;
-    let chunk_count_u32 = u32::try_from(chunk_count).map_err(|_| IndexError::CorruptLayout("chunk_count"))?;
+    let chunk_count_u32 = u32::try_from(chunk_count).map_err(out_of_range("chunk_count"))?;
     let table_size = chunk_count.checked_mul(CHECKSUM_LEN).ok_or(overflow)?;
     let total_size = payload_size.checked_add(table_size)
         .and_then(|size| size.checked_add(FOOTER_LEN)).ok_or(overflow)?;
 
     check_snapshot_size(total_size)?;
-    let mut out = OwnVec::try_with_capacity_in(total_size, alloc).map_err(|_| IndexError::AllocFailed)?;
+    let mut out = OwnVec::try_with_capacity_in(total_size, alloc)?;
 
     // Header (144 bytes)
-    out.try_extend_from_slice(&INDEX_MAGIC).map_err(|_| IndexError::AllocFailed)?;
+    out.try_extend_from_slice(&INDEX_MAGIC)?;
     push_u32(&mut out, INDEX_VERSION)?;
     push_u32(&mut out, inp.config.to_flags())?;
     push_u32(&mut out, inp.config.max_depth)?;
     push_u64(&mut out, inp.config.max_file_size)?;
     push_u64(&mut out, inp.built_at_secs)?;
-    out.try_extend_from_slice(&inp.root_hash).map_err(|_| IndexError::AllocFailed)?;
+    out.try_extend_from_slice(&inp.root_hash)?;
     push_u32(&mut out, bucket_count)?;
     push_u32(&mut out, dir_count)?;
     push_u32(&mut out, file_count)?;
@@ -2758,29 +2800,31 @@ fn serialize_bfx1<'a>(
     push_u32(&mut out, chunk_count_u32)?;
     push_u64(&mut out, inp.total_doc_len_sum)?;
     push_u64(&mut out, inp.total_files_indexed)?;
-    push_u64(&mut out, wire_size(inp.buckets.bytes.len())?)?;
+    push_u64(&mut out, wire_size(bucket_bytes)?)?;
     push_u64(&mut out, wire_size(dir_path_bytes_len)?)?;
     push_u64(&mut out, wire_size(file_path_bytes_len)?)?;
     push_u64(&mut out, wire_size(inp.postings_bytes.len())?)?;
-    push_u32(&mut out, u32::try_from(CHECKSUM_CHUNK_SIZE).map_err(|_| overflow)?)?;
+    push_u32(&mut out, u32::try_from(CHECKSUM_CHUNK_SIZE).map_err(out_of_range("checksum chunk size"))?)?;
     push_u32(&mut out, 0)?;
     if out.len() != HEADER_LEN {
         return Err(IndexError::CorruptLayout("header size mismatch"));
     }
 
     // 1. Buckets
-    for &(off, len) in inp.buckets.offsets.iter() {
+    for &(_, off, len) in buckets.iter() {
         push_u32(&mut out, off)?;
         push_u32(&mut out, len)?;
     }
-    out.try_extend_from_slice(inp.buckets.bytes.as_slice()).map_err(|_| IndexError::AllocFailed)?;
+    for &(name, _, _) in buckets.iter() {
+        out.try_extend_from_slice(name.as_bytes())?;
+    }
 
     // 2. Dirs
     let mut dir_off = 0u32;
     for d in inp.dirs.iter() {
         validate_relative_path(d.rel_path.as_str(), d.depth)?;
-        let plen = u16::try_from(d.rel_path.len()).map_err(|_| IndexError::CorruptLayout("dir path > 64 KiB"))?;
-        let bid = inp.buckets.lookup(d.project_bucket.as_str())?;
+        let plen = u16::try_from(d.rel_path.len()).map_err(out_of_range("dir path > 64 KiB"))?;
+        let bid = lookup(d.project_bucket.as_str())?;
         let flags = if d.is_project_root { DIR_FLAG_PROJECT_ROOT } else { 0 };
         push_u32(&mut out, dir_off)?;
         push_u16(&mut out, plen)?;
@@ -2791,15 +2835,15 @@ fn serialize_bfx1<'a>(
         dir_off = dir_off.checked_add(u32::from(plen)).ok_or(overflow)?;
     }
     for d in inp.dirs.iter() {
-        out.try_extend_from_slice(d.rel_path.as_bytes()).map_err(|_| IndexError::AllocFailed)?;
+        out.try_extend_from_slice(d.rel_path.as_bytes())?;
     }
 
     // 3. Files
     let mut file_off = 0u32;
     for f in inp.files.iter() {
         validate_relative_path(f.rel_path.as_str(), f.depth)?;
-        let plen = u16::try_from(f.rel_path.len()).map_err(|_| IndexError::CorruptLayout("file path > 64 KiB"))?;
-        let bid = inp.buckets.lookup(f.project_bucket.as_str())?;
+        let plen = u16::try_from(f.rel_path.len()).map_err(out_of_range("file path > 64 KiB"))?;
+        let bid = lookup(f.project_bucket.as_str())?;
         let mut flags = 0u8;
         if f.always_scan {
             flags |= FILE_FLAG_ALWAYS_SCAN;
@@ -2811,8 +2855,8 @@ fn serialize_bfx1<'a>(
         push_u16(&mut out, plen)?;
         push_u16(&mut out, f.depth)?;
         push_u32(&mut out, bid)?;
-        out.try_push(f.file_class.to_u8()).map_err(|_| IndexError::AllocFailed)?;
-        out.try_push(flags).map_err(|_| IndexError::AllocFailed)?;
+        out.try_push(f.file_class.to_u8())?;
+        out.try_push(flags)?;
         push_u16(&mut out, 0)?;
         push_u32(&mut out, f.doc_len_approx)?;
         push_u64(&mut out, f.size)?;
@@ -2820,7 +2864,7 @@ fn serialize_bfx1<'a>(
         file_off = file_off.checked_add(u32::from(plen)).ok_or(overflow)?;
     }
     for f in inp.files.iter() {
-        out.try_extend_from_slice(f.rel_path.as_bytes()).map_err(|_| IndexError::AllocFailed)?;
+        out.try_extend_from_slice(f.rel_path.as_bytes())?;
     }
 
     // 4. Always-scan IDs
@@ -2835,22 +2879,21 @@ fn serialize_bfx1<'a>(
         push_u64(&mut out, te.posting_off)?;
         push_u32(&mut out, te.posting_len)?;
     }
-    out.try_extend_from_slice(inp.postings_bytes).map_err(|_| IndexError::AllocFailed)?;
+    out.try_extend_from_slice(inp.postings_bytes)?;
 
     // 6. Per-1-MiB-chunk Merkle digest table + footer (`chunk_count: u32` + 32-byte Merkle root)
     if out.len() != payload_size {
         return Err(IndexError::CorruptLayout("payload size mismatch"));
     }
-    let mut chunk_table_buf = OwnVec::try_with_capacity_in(table_size, alloc)
-        .map_err(|_| IndexError::AllocFailed)?;
-    for chunk in out.as_slice().chunks(CHECKSUM_CHUNK_SIZE) {
-        let h = blaze_blake3::hash(chunk);
-        chunk_table_buf.try_extend_from_slice(&h).map_err(|_| IndexError::AllocFailed)?;
+    for start in (0..payload_size).step_by(CHECKSUM_CHUNK_SIZE) {
+        let end = start.saturating_add(CHECKSUM_CHUNK_SIZE).min(payload_size);
+        let chunk = out.as_slice().get(start..end).ok_or(overflow)?;
+        let hash = blaze_blake3::hash(chunk);
+        out.try_extend_from_slice(&hash)?;
     }
-    let root_digest = combine_chunk_table_bytes(chunk_table_buf.as_slice());
-    out.try_extend_from_slice(chunk_table_buf.as_slice()).map_err(|_| IndexError::AllocFailed)?;
+    let root_digest = combine_chunk_table_bytes(out.as_slice().get(payload_size..).ok_or(overflow)?);
     push_u32(&mut out, chunk_count_u32)?;
-    out.try_extend_from_slice(&root_digest).map_err(|_| IndexError::AllocFailed)?;
+    out.try_extend_from_slice(&root_digest)?;
     if out.len() != total_size {
         return Err(IndexError::CorruptLayout("index size mismatch"));
     }
@@ -2874,17 +2917,17 @@ fn serialize_bfx1<'a>(
 
 #[inline(always)]
 fn push_u16(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u16) -> Result<(), IndexError> {
-    out.try_extend_from_slice(&v.to_le_bytes()).map_err(|_| IndexError::AllocFailed)
+    out.try_extend_from_slice(&v.to_le_bytes()).map_err(IndexError::from)
 }
 
 #[inline(always)]
 fn push_u32(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u32) -> Result<(), IndexError> {
-    out.try_extend_from_slice(&v.to_le_bytes()).map_err(|_| IndexError::AllocFailed)
+    out.try_extend_from_slice(&v.to_le_bytes()).map_err(IndexError::from)
 }
 
 #[inline(always)]
 fn push_u64(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u64) -> Result<(), IndexError> {
-    out.try_extend_from_slice(&v.to_le_bytes()).map_err(|_| IndexError::AllocFailed)
+    out.try_extend_from_slice(&v.to_le_bytes()).map_err(IndexError::from)
 }
 
 #[inline(always)]
@@ -2919,12 +2962,16 @@ fn write_varint_u32_into(mut v: u32, dst: &mut [u8]) -> Result<usize, IndexError
 }
 
 #[inline(always)]
-fn push_varint_u32(v: u32, out: &mut OwnVec<u8, SharedAlloc<'_>>) -> Result<(), IndexError> {
+fn push_varint_u32<'id>(
+    v: u32,
+    out: &mut BrandedVec<'id, u8>,
+    cx: &BrandedAlloc<'id, SharedAlloc<'_>>,
+) -> Result<(), IndexError> {
     let mut buf = [0u8; 5];
     let n = write_varint_u32_into(v, &mut buf)?;
     let encoded = buf.get(..n).ok_or(IndexError::CorruptLayout("varint length"))?;
     check_snapshot_size(out.len().saturating_add(n))?;
-    out.try_extend_from_slice(encoded).map_err(|_| IndexError::AllocFailed)
+    out.try_extend_from_slice(cx, encoded).map_err(IndexError::from)
 }
 
 #[inline]
@@ -2937,7 +2984,7 @@ fn path_fields(rec: &[u8]) -> Option<(usize, usize, u16)> {
 
 #[inline]
 fn wire_size(size: usize) -> Result<u64, IndexError> {
-    u64::try_from(size).map_err(|_| IndexError::CorruptLayout("size exceeds wire range"))
+    u64::try_from(size).map_err(out_of_range("size exceeds wire range"))
 }
 
 #[inline]
@@ -2947,7 +2994,7 @@ fn read_size(bytes: &[u8], off: usize) -> Result<usize, IndexError> {
 
 #[inline]
 fn index_size(value: u32) -> Result<usize, IndexError> {
-    usize::try_from(value).map_err(|_| IndexError::CorruptLayout("size exceeds address space"))
+    usize::try_from(value).map_err(out_of_range("size exceeds address space"))
 }
 
 #[inline]

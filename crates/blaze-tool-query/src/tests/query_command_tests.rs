@@ -435,6 +435,9 @@ fn file_and_stdin_inputs_and_option_validation() {
         }
         match err {
             Err(CliError::Usage(_)) => {}
+            Err(CliError::UsageText(detail)) if argv.last() == Some(&"not-a-number") => {
+                assert!(detail.as_str().contains("--fuel"));
+            }
             other => panic!("expected usage error for {argv:?}, got {other:?}"),
         }
     }

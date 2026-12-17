@@ -43,6 +43,12 @@ pub enum CliError {
     Signals(bstd::procs::SignalError),
 }
 
+impl CliError {
+    pub(crate) fn context(what: &'static str, error: impl fmt::Debug) -> Self {
+        Self::UsageText(format_usage_text(&format_args!("{what}: {error:?}")))
+    }
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -199,6 +205,21 @@ pub fn capture_sibling(
         Stderr(std::string::String),
     }
 
+    fn worker_panic(payload: std::boxed::Box<dyn core::any::Any + Send>) -> Error {
+        let message = payload.downcast_ref::<&str>().copied()
+            .or_else(|| payload.downcast_ref::<std::string::String>().map(|s| s.as_str()));
+        match message {
+            Some(detail) => Error::other(format!("sibling pipe worker panicked: {detail}")),
+            None => Error::other(format!("sibling pipe worker panicked with {:?}", payload.as_ref().type_id())),
+        }
+    }
+
+    // Report panics immediately. Other senders may be blocked on the child,
+    // so waiting for channel disconnect alone can deadlock.
+    fn run_pipe(work: impl FnOnce() -> std::io::Result<Pipe>) -> std::io::Result<Pipe> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(worker_panic)?
+    }
+
     let mut child = Command::new(exe)
         .args(argv)
         .stdin(Stdio::piped())
@@ -206,24 +227,27 @@ pub fn capture_sibling(
         .stderr(Stdio::piped())
         .spawn()?;
     let result = std::thread::scope(|scope| {
-        let exchange = (|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut out, mut err, mut writer) = (None, None, None);
+        let mut exchange = (|| {
             let mut stdin = child.stdin.take().ok_or_else(|| Error::other("missing stdin"))?;
             let stdout = child.stdout.take().ok_or_else(|| Error::other("missing stdout"))?;
             let stderr = child.stderr.take().ok_or_else(|| Error::other("missing stderr"))?;
-            let (tx, rx) = std::sync::mpsc::channel();
             let out_tx = tx.clone();
             let err_tx = tx.clone();
-            let out = Builder::new().spawn_scoped(scope, move || {
-                out_tx.send(read_sibling_pipe(stdout, "stdout", max_bytes).map(Pipe::Stdout))
-            })?;
-            let err = Builder::new().spawn_scoped(scope, move || {
-                err_tx.send(read_sibling_pipe(stderr, "stderr", max_bytes).map(Pipe::Stderr))
-            })?;
-            let writer = Builder::new().spawn_scoped(scope, move || {
-                let written = stdin.write_all(input.unwrap_or_default());
-                drop(stdin);
-                tx.send(written.map(|()| Pipe::Written))
-            })?;
+            out = Some(Builder::new().spawn_scoped(scope, move || {
+                out_tx.send(run_pipe(|| read_sibling_pipe(stdout, "stdout", max_bytes).map(Pipe::Stdout)))
+            })?);
+            err = Some(Builder::new().spawn_scoped(scope, move || {
+                err_tx.send(run_pipe(|| read_sibling_pipe(stderr, "stderr", max_bytes).map(Pipe::Stderr)))
+            })?);
+            writer = Some(Builder::new().spawn_scoped(scope, move || {
+                tx.send(run_pipe(|| {
+                    let written = stdin.write_all(input.unwrap_or_default());
+                    drop(stdin);
+                    written.map(|()| Pipe::Written)
+                }))
+            })?);
             let mut output = None;
             let mut diagnostic = None;
             for _ in 0..3 {
@@ -234,26 +258,35 @@ pub fn capture_sibling(
                     Pipe::Stderr(s) => diagnostic = Some(s),
                 }
             }
-            for worker in [out, err, writer] {
-                worker.join().map_err(|_| Error::other("sibling pipe worker panicked"))?
-                    .map_err(|_| Error::other("sibling pipe receiver closed"))?;
-            }
             Ok::<_, Error>((
                 output.ok_or_else(|| Error::other("missing stdout result"))?,
                 diagnostic.ok_or_else(|| Error::other("missing stderr result"))?,
             ))
         })();
-        // Kill before scope joins blocked workers, then always reap below.
-        match exchange {
-            Err(cause) => match child.kill() {
-                Ok(()) => Err(cause),
-                Err(kill) => Err(Error::other(format!("{cause}; stopping sibling: {kill}"))),
-            },
-            Ok(pair) => Ok(pair),
+        // Even a partial spawn can leave a blocked reader. Keep rx alive
+        // until every worker has sent its result and been explicitly joined.
+        if let Err(cause) = &exchange {
+            if let Err(kill) = child.kill() {
+                exchange = Err(Error::other(format!("{cause}; stopping sibling: {kill}")));
+            }
         }
+        for worker in [out, err, writer].into_iter().flatten() {
+            let joined = worker.join().map_err(worker_panic)
+                .and_then(|sent| sent.map_err(Error::other));
+            if let Err(failure) = joined {
+                exchange = Err(match exchange {
+                    Err(cause) => Error::other(format!("{cause}; {failure}")),
+                    Ok(_) => failure,
+                });
+            }
+        }
+        exchange
     });
-    let status = child.wait()?;
-    let (stdout, stderr) = result?;
+    let (status, (stdout, stderr)) = match (child.wait(), result) {
+        (Ok(status), result) => (status, result?),
+        (Err(wait), Err(cause)) => return Err(Error::other(format!("{cause}; reaping sibling: {wait}"))),
+        (Err(wait), Ok(_)) => return Err(wait),
+    };
     let code = status.code().ok_or_else(|| Error::other(format!("sibling terminated: {status}")))?;
     Ok((code, stdout, stderr))
 }

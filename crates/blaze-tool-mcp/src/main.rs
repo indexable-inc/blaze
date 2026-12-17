@@ -134,7 +134,7 @@ fn execute_rpc_via_sibling_blaze<'a>(
     match capture_sibling(exe.as_str(), &["rpc"], Some(encoded.as_bytes()), MAX_MESSAGE_BYTES) {
         Ok((status, stdout, stderr)) => decode_sibling_reply(status, &stdout, &stderr, alloc),
         Err(err) => {
-            let msg = blaze_own::format_in!(alloc, "blaze rpc transport failed: {err}");
+            let msg = guarded::format_scratch(alloc, format_args!("blaze rpc transport failed: {err}"));
             rpc_err_response("rpc_transport", msg.as_str(), alloc)
         }
     }
@@ -147,19 +147,19 @@ fn decode_sibling_reply<'a>(
     alloc: Alloc<'a>,
 ) -> AResponse<'a> {
     if stdout.trim().is_empty() {
-        let msg = blaze_own::format_in!(alloc, "blaze rpc exited {status} without a reply: {}", stderr.trim());
+        let msg = guarded::format_scratch(alloc, format_args!("blaze rpc exited {status} without a reply: {}", stderr.trim()));
         return rpc_err_response("rpc_empty_reply", msg.as_str(), alloc);
     }
     // Decode the whole output. A valid-looking last line cannot vouch for
     // earlier diagnostics, duplicate replies, or a failed process.
     match decode_response_json(stdout, alloc) {
         Ok(Response::Ok { exit_code, .. }) if status != exit_code => {
-            let msg = blaze_own::format_in!(alloc, "blaze rpc exited {status} after reporting exit code {exit_code}");
+            let msg = guarded::format_scratch(alloc, format_args!("blaze rpc exited {status} after reporting exit code {exit_code}"));
             rpc_err_response("rpc_exit_error", msg.as_str(), alloc)
         }
         Ok(resp) => resp,
         Err(err) => {
-            let msg = blaze_own::format_in!(alloc, "invalid blaze rpc reply (exit {status}): {err}");
+            let msg = guarded::format_scratch(alloc, format_args!("invalid blaze rpc reply (exit {status}): {err}"));
             rpc_err_response("rpc_decode_error", msg.as_str(), alloc)
         }
     }
@@ -234,7 +234,7 @@ fn run_over_reader<R: std::io::BufRead>(
                 }
                 Err(io_err) => {
                     let msg =
-                        bstd::mem::format_in!(cx.frame(), "blaze mcp: stdin read error: {io_err}");
+                        guarded::format_scratch(raw_alloc, format_args!("blaze mcp: stdin read error: {io_err}"));
                     err.line(cx, msg.as_str())?;
                     break Ok(Status::FAILED);
                 }
@@ -314,7 +314,7 @@ fn run_over_reader<R: std::io::BufRead>(
             },
             Unsynced::No,
         ) {
-            let msg = bstd::mem::format_in!(cx.frame(), "blaze mcp: session cleanup failed: {e}");
+            let msg = guarded::format_scratch(raw_alloc, format_args!("blaze mcp: session cleanup failed: {e}"));
             err.line(cx, msg.as_str())?;
             if let Err(cause) = outcome {
                 return Err(cause);
@@ -345,10 +345,12 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     drop(io);
 
     let frame = cx.frame();
-    let mut raw: blaze_own::Vec<&str, &bstd::mem::Frame> =
-        blaze_own::Vec::with_capacity_in(args.len().min(64), frame);
-    raw.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
+    let raw = with alloc = erased.handle() {
+        let mut raw = guarded::Scratch::with_capacity(args.len().min(64));
+        raw.extend_from_iter(args.each());
+        raw
+    };
     let norm = normalize_tool_argv("mcp", &["mcp"], raw.as_slice(), erased.handle());
     if blaze_tool_rt::entry::print_version_if_requested(cx, norm.as_slice(), &out)? {
         return Ok(Status::OK);

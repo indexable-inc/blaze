@@ -9,7 +9,7 @@
 use core::alloc::Allocator;
 use core::fmt::{self, Write};
 
-use blaze_own::String;
+use blaze_own::{AllocFailure, String};
 use gpu::emit::{IrBinOp, IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, emit_msl, emit_wgsl};
 
 use crate::bloom::MAX_BLOOM_CLAUSES;
@@ -492,33 +492,71 @@ pub fn emit_all_msl(out: &mut dyn Write) -> fmt::Result {
     })
 }
 
-// String's ordinary fmt::Write uses infallible pushes. Preserve the emitter's
-// error channel when a fixed-size allocator cannot hold the shader.
-struct ShaderText<A: Allocator>(String<A>);
+/// Failure while rendering an owned shader.
+#[derive(Debug)]
+pub enum ShaderError {
+    Allocation(AllocFailure),
+    Format(fmt::Error),
+}
+
+impl fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allocation(err) => write!(f, "allocating shader text: {err}"),
+            Self::Format(err) => write!(f, "formatting shader text: {err}"),
+        }
+    }
+}
+
+struct ShaderText<A: Allocator> {
+    source: String<A>,
+    failure: Option<AllocFailure>,
+}
 
 impl<A: Allocator> Write for ShaderText<A> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.0.try_push_str(text).map_err(|_| fmt::Error)
+        if self.failure.is_some() {
+            return Err(fmt::Error);
+        }
+        self.source.try_push_str(text).map_err(|err| {
+            self.failure = Some(err);
+            fmt::Error
+        })
+    }
+}
+
+fn emit_owned<A: Allocator>(
+    alloc: A,
+    emit: impl FnOnce(&mut dyn Write) -> fmt::Result,
+) -> Result<String<A>, ShaderError> {
+    let mut out = ShaderText { source: String::new_in(alloc), failure: None };
+    let result = emit(&mut out);
+    match out.failure {
+        Some(err) => Err(ShaderError::Allocation(err)),
+        None => result.map(|()| out.source).map_err(ShaderError::Format),
     }
 }
 
 /// Emits **MSL 2.4** for `kernel` into an explicitly-allocated [`blaze_own::String`].
-pub fn emit_kernel_msl_in<A: Allocator>(kernel: KernelId, alloc: A) -> Result<String<A>, fmt::Error> {
-    let mut s = ShaderText(String::new_in(alloc));
-    emit_kernel_msl(kernel, &mut s)?;
-    Ok(s.0)
+pub fn emit_kernel_msl_in<A: Allocator>(kernel: KernelId, alloc: A) -> Result<String<A>, ShaderError> {
+    emit_owned(alloc, |out| emit_kernel_msl(kernel, out))
 }
 
 /// Emits **WGSL** for `kernel` into an explicitly-allocated [`blaze_own::String`].
-pub fn emit_kernel_wgsl_in<A: Allocator>(kernel: KernelId, alloc: A) -> Result<String<A>, fmt::Error> {
-    let mut s = ShaderText(String::new_in(alloc));
-    emit_kernel_wgsl(kernel, &mut s)?;
-    Ok(s.0)
+pub fn emit_kernel_wgsl_in<A: Allocator>(kernel: KernelId, alloc: A) -> Result<String<A>, ShaderError> {
+    emit_owned(alloc, |out| emit_kernel_wgsl(kernel, out))
 }
 
 /// Emits the combined 3-kernel **MSL 2.4** library into an explicitly-allocated [`blaze_own::String`].
-pub fn emit_all_msl_in<A: Allocator>(alloc: A) -> Result<String<A>, fmt::Error> {
-    let mut s = ShaderText(String::new_in(alloc));
-    emit_all_msl(&mut s)?;
-    Ok(s.0)
+pub fn emit_all_msl_in<A: Allocator>(alloc: A) -> Result<String<A>, ShaderError> {
+    emit_owned(alloc, emit_all_msl)
+}
+
+#[test]
+fn shader_emission_preserves_allocator_refusal() {
+    let alloc = blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0);
+    assert!(matches!(
+        emit_all_msl_in(alloc),
+        Err(ShaderError::Allocation(AllocFailure::Refused { .. }))
+    ));
 }

@@ -14,9 +14,11 @@ use blaze_build_script::served::{InPackage, in_package};
 use blaze_cli_spec::blaze_app::{BLAZE_APP, find_subcommand};
 use blaze_cli_spec::remote::{RemoteProvider, build_endpoint, parse_response};
 use blaze_fetch::pkg_index::{PkgMatch, search_with_overlay, write_completion_description};
+use blaze_own::cap::{BTreeSet, String as Text, Vec};
 use blaze_own::{Alloc, Erased, Heap, String as OwnString, Vec as OwnVec};
 use blaze_tool_rt::cli_util::{env_var, format_usage_text};
 use blaze_tool_rt::entry::parse_error_to_cli;
+use blaze_tool_rt::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_tool_rt::sibling::SiblingTool;
 use blaze_tool_rt::{BLAZE_VERSION, checkout, guarded, pkg_index};
 use bstd::Cx;
@@ -27,9 +29,9 @@ use bstd::cli::cache::{
 };
 use bstd::cli::complete::{
     Candidate, CompleteTarget, DynamicNeed, Shell, format_candidates_into, plan_completions_in,
-    render_completions_in, resolve_complete_target, split_command_line_in,
+    render_completions_into, resolve_complete_target, split_command_line_in,
 };
-use bstd::cli::man::{ManOptions, render_all_man_pages_in, render_man_in};
+use bstd::cli::man::{ManOptions, render_all_man_pages_in, render_man_into};
 use bstd::cli::{Matches, ParseOutcome};
 use bstd::clock::Clock;
 use bstd::entry::Status;
@@ -42,7 +44,7 @@ use bstd::path::Path;
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
-type CliError = blaze_tool_rt::entry::CliError<OwnString<Alloc<'static>>>;
+type CliError = blaze_tool_rt::entry::CliError<Guarded<'static, Text>>;
 
 /// Freshness TTL for cached `github:` repository completion queries (10 minutes).
 const GITHUB_CACHE_TTL_SECS: u64 = 600;
@@ -118,7 +120,7 @@ impl bstd::error::Why for Ignore {
 }
 
 fn shell_err(msg: core::fmt::Arguments<'_>, heap: &'static Heap) -> CliError {
-    CliError::Tool(blaze_own::text::format(heap.alloc(), msg))
+    CliError::Tool(format_scratch(heap.alloc(), msg))
 }
 
 fn non_empty_env<'e>(env: Option<&'e Env>, name: &str) -> Result<Option<&'e str>, CliError> {
@@ -156,24 +158,17 @@ fn install_base(raw: &str) -> Result<&str, CliError> {
     Ok(base)
 }
 
-fn xdg_config_home<'a>(env: Option<&'a Env>, home: &'a str, alloc: Alloc<'a>) -> Result<OwnString<Alloc<'a>>, CliError> {
-    if let Some(dir) = non_empty_env(env, "XDG_CONFIG_HOME")? {
-        return Ok(OwnString::from_str_in(install_base(dir)?, alloc));
+fn xdg_home<'a>(
+    env: Option<&Env>,
+    home: &str,
+    name: &str,
+    suffix: &str,
+    alloc: Alloc<'a>,
+) -> Result<Guarded<'a, Text>, CliError> {
+    if let Some(dir) = non_empty_env(env, name)? {
+        return Ok(format_scratch(alloc, format_args!("{}", install_base(dir)?)));
     }
-    let mut out = OwnString::new_in(alloc);
-    out.push_str(home.trim_end_matches('/'));
-    out.push_str("/.config");
-    Ok(out)
-}
-
-fn xdg_data_home<'a>(env: Option<&'a Env>, home: &'a str, alloc: Alloc<'a>) -> Result<OwnString<Alloc<'a>>, CliError> {
-    if let Some(dir) = non_empty_env(env, "XDG_DATA_HOME")? {
-        return Ok(OwnString::from_str_in(install_base(dir)?, alloc));
-    }
-    let mut out = OwnString::new_in(alloc);
-    out.push_str(home.trim_end_matches('/'));
-    out.push_str("/.local/share");
-    Ok(out)
+    Ok(format_scratch(alloc, format_args!("{}{suffix}", home.trim_end_matches('/'))))
 }
 
 /// Anchor the confined walk at / so a link in HOME itself cannot redirect installation.
@@ -267,12 +262,44 @@ fn validate_tokens(cmd: &bstd::cli::CommandSpec<'_>) -> Result<(), CliError> {
     Ok(())
 }
 
+// fmt::Write only returns fmt::Error. Preserve the allocation failure behind it.
+struct RenderText<'a> {
+    text: Guarded<'a, Text>,
+    failure: Option<blaze_own::AllocFailure>,
+}
+
+impl core::fmt::Write for RenderText<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        with alloc = self.text.1 {
+            self.text.0.try_push_str(text).map_err(|err| {
+                self.failure = Some(err);
+                core::fmt::Error
+            })
+        }
+    }
+}
+
+fn render_text<'a>(
+    alloc: Alloc<'a>,
+    what: &'static str,
+    render: impl FnOnce(&mut RenderText<'a>) -> core::fmt::Result,
+) -> Result<Guarded<'a, Text>, CliError> {
+    let mut out = RenderText { text: guard(Text::new(), alloc), failure: None };
+    let result = render(&mut out);
+    if let Some(err) = out.failure {
+        return Err(CliError::context(what, err));
+    }
+    result.map_err(|err| CliError::context(what, err))?;
+    Ok(out.text)
+}
+
 fn render_blaze_completions_in<'a>(
     shell: Shell,
     alloc: Alloc<'a>,
-) -> Result<OwnString<Alloc<'a>>, CliError> {
-    let script = render_completions_in(&BLAZE_APP, shell, alloc)
-        .map_err(|_| CliError::Text { what: "cannot allocate completion script" })?;
+) -> Result<Guarded<'a, Text>, CliError> {
+    let script = render_text(alloc, "cannot render completion script", |out| {
+        render_completions_into(&BLAZE_APP, shell, out)
+    })?;
     if shell == Shell::Zsh {
         // Pass `-U` to Zsh `_describe` so in-place alias expansion (e.g. `blaze run rg<Tab>`
         // or `blaze run ~ripg<Tab>` -> `github:BurntSushi/ripgrep`) is not filtered out by Zsh.
@@ -280,11 +307,12 @@ fn render_blaze_completions_in<'a>(
         const NEW: &str = "_describe -t dynamic 'completions' entries -U\n";
         let (before, after) = script.as_str().split_once(OLD)
             .ok_or(CliError::Text { what: "missing zsh dynamic completion hook" })?;
-        let mut patched = OwnString::new_in(alloc);
-        patched.push_str(before);
-        patched.push_str(NEW);
-        patched.push_str(after);
-        return Ok(patched);
+        return render_text(alloc, "cannot patch zsh completions", |out| {
+            use core::fmt::Write;
+            out.write_str(before)?;
+            out.write_str(NEW)?;
+            out.write_str(after)
+        });
     }
     Ok(script)
 }
@@ -333,23 +361,21 @@ fn completions(
         };
         let shell = raw_shell
             .parse::<Shell>()
-            .map_err(|_| CliError::Usage("unknown shell (expected fish, nushell, bash, or zsh)"))?;
+            .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
         let script = render_blaze_completions_in(shell, erased.handle())?;
         out.write_all(cx, script.as_bytes())?;
         return Ok(Status::OK);
     }
 
     let home = require_home(env, "`blaze completions --install`", heap)?;
-    let xdg_config = xdg_config_home(env, home, erased.handle())?;
-    let xdg_data = xdg_data_home(env, home, erased.handle())?;
+    let xdg_config = xdg_home(env, home, "XDG_CONFIG_HOME", "/.config", erased.handle())?;
+    let xdg_data = xdg_home(env, home, "XDG_DATA_HOME", "/.local/share", erased.handle())?;
 
     let all_shells = [Shell::Fish, Shell::Nushell, Shell::Bash, Shell::Zsh];
     let selected_single: [Shell; 1];
     let shells: &[Shell] = match shell_arg {
         Some(raw) => {
-            let s = raw.parse::<Shell>().map_err(|_| {
-                CliError::Usage("unknown shell (expected fish, nushell, bash, or zsh)")
-            })?;
+            let s = raw.parse::<Shell>().map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
             selected_single = [s];
             &selected_single
         }
@@ -358,28 +384,13 @@ fn completions(
 
     for &shell in shells {
         let script = render_blaze_completions_in(shell, erased.handle())?;
-        let (dir_abs, filename): (OwnString<Alloc<'_>>, &str) = match shell {
-            Shell::Fish => {
-                let mut d = OwnString::from_str_in(xdg_config.as_str(), erased.handle());
-                d.push_str("/fish/completions");
-                (d, "blaze.fish")
-            }
-            Shell::Nushell => {
-                let mut d = OwnString::from_str_in(xdg_config.as_str(), erased.handle());
-                d.push_str("/nushell/autoload");
-                (d, "blaze.nu")
-            }
-            Shell::Bash => {
-                let mut d = OwnString::from_str_in(xdg_data.as_str(), erased.handle());
-                d.push_str("/bash-completion/completions");
-                (d, "blaze")
-            }
-            Shell::Zsh => {
-                let mut d = OwnString::from_str_in(xdg_data.as_str(), erased.handle());
-                d.push_str("/zsh/site-functions");
-                (d, "_blaze")
-            }
+        let (base, suffix, filename) = match shell {
+            Shell::Fish => (&xdg_config, "/fish/completions", "blaze.fish"),
+            Shell::Nushell => (&xdg_config, "/nushell/autoload", "blaze.nu"),
+            Shell::Bash => (&xdg_data, "/bash-completion/completions", "blaze"),
+            Shell::Zsh => (&xdg_data, "/zsh/site-functions", "_blaze"),
         };
+        let dir_abs = format_scratch(erased.handle(), format_args!("{}{suffix}", base.as_str()));
         publish_in_abs_dir(
             cx,
             fs,
@@ -467,7 +478,7 @@ fn man(
         ));
     }
 
-    let source = bstd::mem::format_in!(frame, "blaze {}", BLAZE_VERSION.trim());
+    let source = format_scratch(erased.handle(), format_args!("blaze {}", BLAZE_VERSION.trim()));
     let opts = ManOptions {
         section: "1",
         date: "",
@@ -481,18 +492,18 @@ fn man(
                 "`blaze man`: `--install` and `--out-dir` write all man pages; omit `[command]`",
             ));
         }
-        let target_label: OwnString<Alloc<'_>> = if install {
+        let target_label = if install {
             let home = require_home(env, "`blaze man --install`", heap)?;
-            let mut dir = xdg_data_home(env, home, erased.handle())?;
-            dir.push_str("/man/man1");
+            let mut dir = xdg_home(env, home, "XDG_DATA_HOME", "/.local/share", erased.handle())?;
+            with alloc = erased.handle() { dir.0.push_str("/man/man1"); }
             dir
         } else {
-            OwnString::from_str_in(out_dir.unwrap_or("."), erased.handle())
+            format_scratch(erased.handle(), format_args!("{}", out_dir.unwrap_or(".")))
         };
 
         let dir = open_target_dir(cx, fs, target_label.as_str(), frame, heap)?;
         let pages = render_all_man_pages_in(&BLAZE_APP, &opts, erased.handle())
-            .map_err(|_| CliError::Text { what: "cannot allocate man pages" })?;
+            .map_err(|err| CliError::context("cannot allocate man pages", err))?;
         for page in pages.as_slice() {
             let leaf = Path::new(page.filename.as_str())?;
             dir.publish_unsynced(cx, &leaf, Content::bytes(page.content.as_bytes()), Unsynced::No)
@@ -524,11 +535,13 @@ fn man(
                 "`blaze man`: unknown command `{name}`"
             ))));
         };
-        render_man_in(sub.spec, &["blaze", sub.name], &opts, erased.handle())
-            .map_err(|_| CliError::Text { what: "cannot allocate subcommand man page" })?
+        render_text(erased.handle(), "cannot render subcommand man page", |out| {
+            render_man_into(sub.spec, &["blaze", sub.name], &opts, out)
+        })?
     } else {
-        render_man_in(&BLAZE_APP, &["blaze"], &opts, erased.handle())
-            .map_err(|_| CliError::Text { what: "cannot allocate top-level man page" })?
+        render_text(erased.handle(), "cannot render top-level man page", |out| {
+            render_man_into(&BLAZE_APP, &["blaze"], &opts, out)
+        })?
     };
 
     out.write_all(cx, page.as_bytes())?;
@@ -553,7 +566,7 @@ fn complete(
         .opt("shell")
         .unwrap_or("fish")
         .parse::<Shell>()
-        .map_err(|_| CliError::Usage("`blaze __complete`: unknown --shell value"))?;
+        .map_err(|err| CliError::UsageText(format_usage_text(&format_args!("`blaze __complete` --shell: {err}"))))?;
     let explicit_index = parsed
         .opt_parse::<usize>("index")
         .map_err(parse_error_to_cli)?;
@@ -564,21 +577,21 @@ fn complete(
     let split_owned = match parsed.opt("line") {
         Some(line) => Some(
             split_command_line_in(line, alloc)
-                .map_err(|_| CliError::Text { what: "cannot split --line tokens" })?,
+                .map_err(|err| CliError::context("cannot split --line tokens", err))?,
         ),
         None => None,
     };
 
-    let mut words: OwnVec<&str, Alloc<'_>> = OwnVec::new_in(alloc);
-    if let Some(ref owned) = split_owned {
-        for tok in owned.as_slice() {
-            words.push(tok.as_str());
+    let words = with alloc = alloc {
+        let mut words = Scratch::new();
+        if let Some(ref owned) = split_owned {
+            words.try_extend_from_iter(owned.as_slice().iter().map(|tok| tok.as_str()))
+        } else {
+            words.try_extend_from_iter(parsed.passthrough().iter().copied())
         }
-    } else {
-        for &tok in parsed.passthrough() {
-            words.push(tok);
-        }
-    }
+        .map_err(|err| CliError::context("cannot allocate completion words", err))?;
+        words
+    };
 
     // Fish may omit an empty current token, so len itself is a valid insertion point.
     let cursor_index = explicit_index.unwrap_or_else(|| words.len().saturating_sub(1));
@@ -605,10 +618,9 @@ fn complete(
         }
     }
     let plan = plan_completions_in(&BLAZE_APP, words.as_slice(), cursor_index, alloc)
-        .map_err(|_| CliError::Text { what: "cannot plan completions" })?;
+        .map_err(|err| CliError::context("cannot plan completions", err))?;
 
-    let mut merged = plan.static_candidates;
-    let static_count = merged.len();
+    let mut dynamic = with alloc = alloc { Scratch::new() };
     for need in plan.dynamic.as_slice() {
         resolve_dynamic_need(
             cx,
@@ -617,7 +629,7 @@ fn complete(
             clock,
             previous,
             *need,
-            &mut merged,
+            &mut dynamic,
             frame,
             alloc,
             heap,
@@ -626,37 +638,47 @@ fn complete(
 
     // Static candidates already include an inline option. Dynamic providers
     // only see the value query, so restore the option on their results.
-    if merged.len() > static_count && words.as_slice().get(cursor_index).is_some_and(|w| w.starts_with("--") && w.contains('=')) {
+    if !dynamic.is_empty() && words.as_slice().get(cursor_index).is_some_and(|w| w.starts_with("--") && w.contains('=')) {
         if let CompleteTarget::OptValue { inline_flag: Some(flag), .. } =
             resolve_complete_target(&BLAZE_APP, words.as_slice(), cursor_index)
         {
-            for candidate in merged.as_mut_slice().iter_mut().skip(static_count) {
-                let mut value = OwnString::from_str_in(flag, alloc);
-                value.push_str(candidate.value.as_str());
+            for candidate in dynamic.as_mut_slice() {
+                let mut value = OwnString::try_from_str_in(flag, alloc)
+                    .map_err(|err| CliError::context("cannot allocate completion flag", err))?;
+                value.try_push_str(candidate.value.as_str())
+                    .map_err(|err| CliError::context("cannot append completion value", err))?;
                 candidate.value = value;
             }
         }
     }
-    let mut rendered = OwnString::new_in(alloc);
-    // Keep provider priority and the first description without rescanning the output.
-    let mut seen = blaze_own::BTreeSet::new_in(alloc);
-    for candidate in merged.as_slice() {
-        let value = candidate.value.as_str();
-        if safe_completion_word(value) && seen.insert(value) {
-            format_candidates_into(shell, core::slice::from_ref(candidate), &mut rendered)
-                .map_err(|_| CliError::Text { what: "cannot format completion candidates" })?;
+    let mut rendered = render_text(alloc, "cannot format completion candidates", |out| {
+        // Keep provider priority and the first description without rescanning the output.
+        let mut seen = guard(BTreeSet::new(), alloc);
+        with alloc = alloc {
+            for candidate in plan.static_candidates.as_slice().iter().chain(dynamic.as_slice()) {
+                let value = candidate.value.as_str();
+                if safe_completion_word(value) && seen.0.try_insert(value).map_err(|refused| {
+                    out.failure = Some(refused.why);
+                    core::fmt::Error
+                })? {
+                    format_candidates_into(shell, core::slice::from_ref(candidate), out)?;
+                }
+            }
         }
-    }
+        Ok(())
+    })?;
     if !rendered.is_empty() {
         // The formatter escapes field separators. Strip remaining terminal controls in descriptions.
         if rendered.as_str().chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t')) {
-            let mut clean = OwnString::new_in(alloc);
-            for ch in rendered.as_str().chars() {
-                if !ch.is_control() || matches!(ch, '\n' | '\t') {
-                    clean.push(ch);
+            rendered = render_text(alloc, "cannot filter completion candidates", |out| {
+                use core::fmt::Write;
+                for ch in rendered.as_str().chars() {
+                    if !ch.is_control() || matches!(ch, '\n' | '\t') {
+                        out.write_char(ch)?;
+                    }
                 }
-            }
-            rendered = clean;
+                Ok(())
+            })?;
         }
         out.write_all(cx, rendered.as_bytes())?;
     }
@@ -679,7 +701,7 @@ fn resolve_dynamic_need<'a>(
     clock: &Clock,
     words: &[&str],
     need: DynamicNeed<'_>,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     frame: &Frame,
     alloc: Alloc<'a>,
     heap: &'static Heap,
@@ -728,7 +750,7 @@ fn resolve_local_dirs_and_rs<'a>(
     cx: &Cx,
     fs: &Fs,
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     alloc: Alloc<'a>,
 ) {
     if query.starts_with('/') || query.starts_with("~/") || query.starts_with("~\\") {
@@ -769,19 +791,12 @@ fn resolve_local_dirs_and_rs<'a>(
             EntryKind::File if edition::is_source_path(name) => "Rust source file",
             EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => continue,
         };
-        let mut val = OwnString::new_in(alloc);
         // Protect the first path component, including an already typed directory.
-        if dir_prefix.unwrap_or(name).starts_with('-') {
-            val.push_str("./");
-        }
-        if let Some(prefix) = dir_prefix {
-            val.push_str(prefix);
-            val.push('/');
-        }
-        val.push_str(name);
-        if is_dir {
-            val.push('/');
-        }
+        let guard_prefix = if dir_prefix.unwrap_or(name).starts_with('-') { "./" } else { "" };
+        let sep = if dir_prefix.is_some() { "/" } else { "" };
+        let prefix = dir_prefix.unwrap_or_default();
+        let suffix = if is_dir { "/" } else { "" };
+        let val = format_scratch(alloc, format_args!("{guard_prefix}{prefix}{sep}{name}{suffix}"));
         if safe_completion_word(val.as_str()) {
             push_grouped(out, val.as_str(), desc, "local", alloc);
             emitted += 1;
@@ -794,7 +809,7 @@ fn resolve_run_targets<'a>(
     fs: &Fs,
     env: Option<&Env>,
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     frame: &Frame,
     alloc: Alloc<'a>,
 ) {
@@ -823,16 +838,16 @@ fn resolve_run_targets<'a>(
     let mut matches = [PkgMatch::EMPTY; MAX_PKG_INDEX_CANDIDATES];
     let count = search_with_overlay(overlay, query, &mut matches);
 
-    let mut desc = OwnString::new_in(alloc);
+    let mut desc = guard(Text::new(), alloc);
     for m in matches.iter().take(count) {
         // BZIX checks string offsets, but its targets can still be paths or flags.
         if !valid_github_target(m.entry.target) {
             continue;
         }
-        desc.clear();
+        desc.0.clear();
         if let Err(err) = write_completion_description(m.entry, &mut desc) {
             bstd::error::ignored(err, Ignore::WorkspaceScanIo);
-            desc.clear();
+            desc.0.clear();
         }
         push_grouped(out, m.entry.target, desc.as_str(), "packages", alloc);
     }
@@ -849,7 +864,7 @@ fn resolve_github_repos<'a>(
     env: Option<&Env>,
     clock: &Clock,
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     frame: &Frame,
     alloc: Alloc<'a>,
     heap: &'static Heap,
@@ -879,9 +894,7 @@ fn resolve_github_repos<'a>(
             if entry.key.as_str().strip_prefix("github-repo:") == Some(query) {
                 match entry.freshness(now_secs, GITHUB_CACHE_STALE_GRACE_SECS) {
                     CacheFreshness::Fresh => {
-                        for cand in entry.candidates {
-                            out.push(cand);
-                        }
+                        with alloc = alloc { out.extend_from_iter(entry.candidates); }
                         return;
                     }
                     CacheFreshness::StaleUsable => stale_entry = Some(entry),
@@ -897,9 +910,7 @@ fn resolve_github_repos<'a>(
         alloc,
     ) else {
         if let Some(entry) = stale_entry {
-            for cand in entry.candidates {
-                out.push(cand);
-            }
+            with alloc = alloc { out.extend_from_iter(entry.candidates); }
         }
         return;
     };
@@ -908,17 +919,9 @@ fn resolve_github_repos<'a>(
     let fresh = if cx.is_simulated() {
         None
     } else {
-        fetch_github_candidates_live(env, endpoint.url.as_str(), alloc, heap)
+        fetch_github_candidates_live(env, endpoint.url.as_str(), query, now_secs, alloc, heap)
     };
-    if let Some(fresh_candidates) = fresh {
-        let mut key = OwnString::from_str_in("github-repo:", alloc);
-        key.push_str(query);
-        let entry = CompletionCacheEntry {
-            key,
-            fetched_at_secs: now_secs,
-            ttl_secs: GITHUB_CACHE_TTL_SECS,
-            candidates: fresh_candidates,
-        };
+    if let Some(entry) = fresh {
         if let (Some(dir), Some(leaf)) = (&cache_dir, &cache_leaf) {
             match encode_cache_entry_in(&entry, alloc) {
                 Ok(encoded) if encoded.len() <= MAX_CACHE_BYTES => {
@@ -930,17 +933,13 @@ fn resolve_github_repos<'a>(
                 Err(err) => bstd::error::ignored(err, Ignore::CompletionCacheIo),
             }
         }
-        for cand in entry.candidates {
-            out.push(cand);
-        }
+        with alloc = alloc { out.extend_from_iter(entry.candidates); }
         return;
     }
 
     // Timeout, offline, or simulated world: serve stale cache gracefully if available.
     if let Some(entry) = stale_entry {
-        for cand in entry.candidates {
-            out.push(cand);
-        }
+        with alloc = alloc { out.extend_from_iter(entry.candidates); }
     }
 }
 
@@ -1037,7 +1036,7 @@ fn collect_cached_github_prefix<'a>(
     cache: &(Dir<ReadWrite>, Path),
     query: &str,
     now_secs: u64,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     frame: &Frame,
     alloc: Alloc<'a>,
 ) {
@@ -1051,8 +1050,7 @@ fn collect_cached_github_prefix<'a>(
         }
     };
     let cache_dir = root.subdir(path);
-    let mut prefix = OwnString::from_str_in("github:", alloc);
-    prefix.push_str(query);
+    let prefix = format_scratch(alloc, format_args!("github:{query}"));
 
     let mut scanned = 0usize;
     let mut added = 0usize;
@@ -1080,7 +1078,7 @@ fn collect_cached_github_prefix<'a>(
             }
             if starts_with_ignore_ascii_case(cand.value.as_str(), prefix.as_str()) {
                 if !out.as_slice().iter().rev().take(added).any(|prior| prior.value.as_str() == cand.value.as_str()) {
-                    out.push(cand);
+                    with alloc = alloc { out.push(cand); }
                     added += 1;
                 }
             }
@@ -1097,9 +1095,11 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
 fn fetch_github_candidates_live<'a>(
     env: Option<&Env>,
     url: &str,
+    query: &str,
+    now_secs: u64,
     alloc: Alloc<'a>,
     heap: &'static Heap,
-) -> Option<OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>> {
+) -> Option<CompletionCacheEntry<Alloc<'a>>> {
     use blaze_http::driver::Fetched;
     use blaze_http::{Method, Request, mailbox};
 
@@ -1187,28 +1187,37 @@ fn fetch_github_candidates_live<'a>(
         }
     };
 
-    let mut out = OwnVec::new_in(alloc);
+    let mut key = OwnString::from_str_in("github-repo:", alloc);
+    key.push_str(query);
+    let mut entry = CompletionCacheEntry {
+        key,
+        fetched_at_secs: now_secs,
+        ttl_secs: GITHUB_CACHE_TTL_SECS,
+        candidates: OwnVec::new_in(alloc),
+    };
     for item in parsed.0.as_slice() {
-        let mut value = OwnString::from_str_in("github:", alloc);
-        value.push_str(item.insert.as_str());
+        let value = format_scratch(alloc, format_args!("github:{}", item.insert.as_str()));
         if valid_github_target(value.as_str()) {
-            let mut desc = OwnString::new_in(alloc);
+            let mut desc = guard(Text::new(), alloc);
             push_truncated_str(&mut desc, item.detail.as_str(), MAX_DESC_BYTES);
             let sep = if desc.is_empty() { "" } else { " · " };
-            let room = MAX_DESC_BYTES.saturating_sub(desc.len()).saturating_sub(sep.len());
+            let room = MAX_DESC_BYTES.saturating_sub(desc.0.len()).saturating_sub(sep.len());
             if !item.doc.is_empty() && room >= '…'.len_utf8() {
-                desc.push_str(sep);
+                with alloc = alloc { desc.0.push_str(sep); }
                 push_truncated_str(&mut desc, item.doc.as_str(), room);
             }
-            push_grouped(&mut out, value.as_str(), desc.as_str(), "github", alloc);
+            match Candidate::with_group_in(value.as_str(), desc.as_str(), "github", alloc) {
+                Ok(candidate) => entry.candidates.push(candidate),
+                Err(err) => bstd::error::ignored(err, Ignore::CompletionNetworkFetch),
+            }
         }
     }
-    Some(out)
+    Some(entry)
 }
 
-fn push_truncated_str(dst: &mut OwnString<Alloc<'_>>, text: &str, max_bytes: usize) {
+fn push_truncated_str(dst: &mut Guarded<'_, Text>, text: &str, max_bytes: usize) {
     if text.len() <= max_bytes {
-        dst.push_str(text);
+        with alloc = dst.1 { dst.0.push_str(text); }
         return;
     }
     let Some(mut take) = max_bytes.checked_sub('…'.len_utf8()) else { return };
@@ -1216,8 +1225,8 @@ fn push_truncated_str(dst: &mut OwnString<Alloc<'_>>, text: &str, max_bytes: usi
         take -= 1;
     }
     if let Some(prefix) = text.get(..take) {
-        dst.push_str(prefix);
-        dst.push('…');
+        with alloc = dst.1 { dst.0.push_str(prefix); }
+        with alloc = dst.1 { dst.0.push('…'); }
     }
 }
 
@@ -1235,7 +1244,7 @@ fn completion_words_and_description_bounds() {
     assert!(workspace_target("café-cli"));
     assert!(!valid_github_target("github:../../a"));
     assert!(valid_github_target("github:owner/repo.rs"));
-    let mut desc = OwnString::new_in(blaze_own::testing::heap().alloc());
+    let mut desc = guard(Text::new(), blaze_own::testing::heap().alloc());
     push_truncated_str(&mut desc, "ééé", 5);
     assert_eq!(desc.as_str(), "é…");
     push_truncated_str(&mut desc, "abc", 2);
@@ -1306,24 +1315,24 @@ fn collect_member_dirs<'a>(
     root: &Dir<ReadWrite>,
     workspace: bstd::toml::Item<'_, '_, '_>,
     alloc: Alloc<'a>,
-) -> OwnVec<OwnString<Alloc<'a>>, Alloc<'a>> {
-    let mut dirs = OwnVec::new_in(alloc);
+) -> Scratch<'a, Guarded<'a, Text>> {
+    let mut dirs = with alloc = alloc { Scratch::new() };
     let Some(members) = workspace.get("members").filter(|v| v.is_array()) else { return dirs };
     fn normalize<'d>(item: bstd::toml::Item<'d, '_, '_>) -> Option<&'d str> {
         item.as_str().map(|s| s.trim_start_matches("./").trim_end_matches('/'))
     }
-    let mut patterns = OwnVec::new_in(alloc);
+    let mut patterns = with alloc = alloc { Scratch::new() };
     for pattern in members.children().filter_map(normalize) {
         if !pattern.is_empty() {
-            patterns.push(pattern);
+            with alloc = alloc { patterns.push(pattern); }
         }
     }
     patterns.as_mut_slice().sort_unstable();
     patterns.dedup();
-    let mut excluded = OwnVec::new_in(alloc);
+    let mut excluded = with alloc = alloc { Scratch::new() };
     if let Some(exclude) = workspace.get("exclude").filter(|v| v.is_array()) {
         for path in exclude.children().filter_map(normalize) {
-            excluded.push(path);
+            with alloc = alloc { excluded.push(path); }
         }
         excluded.as_mut_slice().sort_unstable();
     }
@@ -1345,21 +1354,18 @@ fn collect_member_dirs<'a>(
                 if entries.kind(i) != EntryKind::Dir {
                     continue;
                 }
-                let mut member = OwnString::from_str_in(parent, alloc);
-                if !parent.is_empty() {
-                    member.push('/');
-                }
-                member.push_str(entries.name(i));
+                let sep = if parent.is_empty() { "" } else { "/" };
+                let member = format_scratch(alloc, format_args!("{parent}{sep}{}", entries.name(i)));
                 if excluded.as_slice().binary_search(&member.as_str()).is_err() {
-                    dirs.push(member);
+                    with alloc = alloc { dirs.push(member); }
                 }
             }
         } else if !pattern.contains(['*', '?', '[']) && excluded.as_slice().binary_search(&pattern).is_err() {
-            dirs.push(OwnString::from_str_in(pattern, alloc));
+            with alloc = alloc { dirs.push(format_scratch(alloc, format_args!("{pattern}"))); }
         }
     }
     dirs.as_mut_slice().sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    dirs.dedup_by(|a, b| a.as_str() == b.as_str());
+    dirs.dedup_with(drop);
     dirs
 }
 
@@ -1372,7 +1378,7 @@ fn visit_workspace(
 ) {
     let mut buf = Bytes::new_in(frame, "completion manifest read");
     let Some(text) = read_manifest_text(cx, root, "Cargo.toml", &mut buf) else { return };
-    let mut dirs = OwnVec::new_in(alloc);
+    let mut dirs = with alloc = alloc { Scratch::new() };
     let mut inspect = |dir: Option<&str>, manifest: bstd::toml::Item<'_, '_, '_>| {
         if let Some(name) = manifest.get("package").and_then(|p| p.get("name")).and_then(|v| v.as_str()) {
             visit(dir, manifest, name);
@@ -1388,8 +1394,7 @@ fn visit_workspace(
         return;
     }
     for dir in dirs.as_slice() {
-        let mut path = OwnString::from_str_in(dir.as_str(), alloc);
-        path.push_str("/Cargo.toml");
+        let path = format_scratch(alloc, format_args!("{}/Cargo.toml", dir.as_str()));
         let Some(text) = read_manifest_text(cx, root, path.as_str(), &mut buf) else { continue };
         if let Err(err) = bstd::toml::Document::with_parsed(text, bstd::toml::Limits::CARGO, alloc, |doc| {
             inspect(Some(dir.as_str()), doc.root());
@@ -1400,14 +1405,16 @@ fn visit_workspace(
 }
 
 fn push_grouped<'a>(
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     name: &str,
     description: &str,
     group: &str,
     alloc: Alloc<'a>,
 ) {
     match Candidate::with_group_in(name, description, group, alloc) {
-        Ok(candidate) => out.push(candidate),
+        Ok(candidate) => {
+            with alloc = alloc { out.push(candidate); }
+        }
         Err(err) => bstd::error::ignored(err, Ignore::WorkspaceScanIo),
     }
 }
@@ -1416,14 +1423,14 @@ fn resolve_workspace_packages<'a>(
     cx: &Cx,
     fs: &Fs,
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     frame: &Frame,
     alloc: Alloc<'a>,
 ) {
     visit_workspace(cx, &fs.root(), frame, alloc, |_, manifest, name| {
         if name.starts_with(query) && workspace_target(name) {
             let description = manifest.get("package").and_then(|p| p.get("description")).and_then(|v| v.as_str());
-            let mut desc = OwnString::new_in(alloc);
+            let mut desc = guard(Text::new(), alloc);
             push_truncated_str(&mut desc, description.unwrap_or(""), MAX_DESC_BYTES);
             push_grouped(out, name, desc.as_str(), "packages", alloc);
         }
@@ -1475,7 +1482,7 @@ fn resolve_workspace_bins<'a>(
     fs: &Fs,
     words: &[&str],
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     frame: &Frame,
     alloc: Alloc<'a>,
 ) {
@@ -1504,16 +1511,14 @@ fn resolve_workspace_bins<'a>(
         {
             return;
         }
-        let mut src = OwnString::new_in(alloc);
-        if let Some(dir) = dir {
-            src.push_str(dir);
-            src.push('/');
-        }
-        src.push_str("src");
+        let mut src = match dir {
+            Some(dir) => format_scratch(alloc, format_args!("{dir}/src")),
+            None => format_scratch(alloc, format_args!("src")),
+        };
         if name.starts_with(query) && workspace_target(name) && has_main(cx, &root, src.as_str()) {
             push_grouped(out, name, "default binary", "bins", alloc);
         }
-        src.push_str("/bin");
+        with alloc = alloc { src.0.push_str("/bin"); }
         let Some(entries) = workspace_entries(cx, &root, src.as_str()) else { return };
         for i in 0..entries.len() {
             if out.len() >= limit {
@@ -1536,9 +1541,7 @@ fn resolve_workspace_bins<'a>(
                         continue;
                     }
                     probes -= 1;
-                    let mut subdir = OwnString::from_str_in(src.as_str(), alloc);
-                    subdir.push('/');
-                    subdir.push_str(entry);
+                    let subdir = format_scratch(alloc, format_args!("{}/{entry}", src.as_str()));
                     if has_main(cx, &root, subdir.as_str()) {
                         push_grouped(out, entry, "src/bin target", "bins", alloc);
                     }
@@ -1566,7 +1569,7 @@ const GRANT_SHORTHANDS: &[(&str, &str)] = &[
 
 fn resolve_grant_shorthands<'a>(
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     alloc: Alloc<'a>,
 ) {
     for &(name, desc) in GRANT_SHORTHANDS {
@@ -1591,7 +1594,7 @@ const EXPLAIN_CODES: &[(&str, &str)] = &[
 
 fn resolve_explain_codes<'a>(
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     alloc: Alloc<'a>,
 ) {
     for &(code, desc) in EXPLAIN_CODES {
@@ -1603,7 +1606,7 @@ fn resolve_explain_codes<'a>(
 
 fn resolve_blaze_commands<'a>(
     query: &str,
-    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    out: &mut Vec<Candidate<Alloc<'a>>>,
     alloc: Alloc<'a>,
 ) {
     for sub in BLAZE_APP.subcommands {

@@ -45,7 +45,7 @@ use bstd::fs::{Dir, EntryKind, FileLock, Fs, FsKind, ReadWrite, Unsynced};
 use bstd::host::Host;
 use bstd::local::{Local, SOCKET_PATH_MOST};
 use bstd::mem::{Bytes, Frame};
-use bstd::net::{Conn, NetKind};
+use bstd::net::{Conn, NetError, NetKind};
 use bstd::out::Out;
 use bstd::path::Path;
 use bstd::rng::Rng;
@@ -129,7 +129,7 @@ pub fn load_workspace_catalog(
     }
 
     for dir_name in member_dirs.as_slice() {
-        let mp = bstd::mem::format_in!(cx.frame(), "{}/Cargo.toml", dir_name.as_str());
+        let mp = crate::guarded::format_scratch(alloc, format_args!("{}/Cargo.toml", dir_name.as_str()));
         if let Some(toml) = try_read_utf8_bounded(
             cx,
             root,
@@ -166,17 +166,10 @@ pub fn load_workspace_catalog(
     Ok(WorkspaceCatalog::from_crates(LinearGuard::dismiss(records)))
 }
 
-fn probe_crate_targets(cx: &Cx, root: &Dir<ReadWrite>, dir: &str) -> Result<(bool, bool), CliError> {
-    let lib_rel = if dir.is_empty() {
-        bstd::mem::format_in!(cx.frame(), "src/lib.rs")
-    } else {
-        bstd::mem::format_in!(cx.frame(), "{dir}/src/lib.rs")
-    };
-    let bin_rel = if dir.is_empty() {
-        bstd::mem::format_in!(cx.frame(), "src/main.rs")
-    } else {
-        bstd::mem::format_in!(cx.frame(), "{dir}/src/main.rs")
-    };
+fn probe_crate_targets(cx: &Cx, root: &Dir<ReadWrite>, dir: &str) -> Result<(bool, bool), CliError> using alloc: Alloc<'_> {
+    let sep = if dir.is_empty() { "" } else { "/" };
+    let lib_rel = crate::guarded::format_scratch(alloc, format_args!("{dir}{sep}src/lib.rs"));
+    let bin_rel = crate::guarded::format_scratch(alloc, format_args!("{dir}{sep}src/main.rs"));
     let mut probe = Bytes::new_in(cx.frame(), "REPL target probe");
     let mut regular_file = |rel: &str| -> Result<bool, CliError> {
         probe.clear();
@@ -595,7 +588,9 @@ fn run_git_bounded(
         Err(err) => return Err(pipeline_error(err)),
     };
     if exit != bstd::procs::Exit::Exited(0) {
-        let detail = core::str::from_utf8(stderr_buf.as_slice()).map_err(|_| CompactString::from_str("`git` failed with invalid UTF-8 on stderr"))?.trim();
+        let detail = core::str::from_utf8(stderr_buf.as_slice())
+            .map_err(|err| pipeline_error(format_args!("`git` failed with invalid UTF-8 on stderr: {err}")))?
+            .trim();
         let mut msg = CompactString::from_str("`git` failed");
         if !detail.is_empty() {
             msg.push_str(": ");
@@ -604,7 +599,7 @@ fn run_git_bounded(
         return Err(msg);
     }
     let out_str = core::str::from_utf8(stdout_buf.as_slice())
-        .map_err(|_| CompactString::from_str("`git` stdout was not valid UTF-8"))?;
+        .map_err(|err| pipeline_error(format_args!("`git` stdout was not valid UTF-8: {err}")))?;
     Ok(CompactString::from_str(out_str))
 }
 
@@ -732,15 +727,23 @@ fn lock_session(
     clock: &Clock,
     home: &Dir<ReadWrite>,
     socket: &str,
+    connect_error: Option<NetError>,
 ) -> Result<bstd::fs::FileLock, CliError> {
     let path = Path::new(&std::format!("{socket}.lock"))?;
-    Ok(home.lock_exclusive(&cx.until(clock.after(PING_TIMEOUT)), &path)?)
+    home.lock_exclusive(&cx.until(clock.after(PING_TIMEOUT)), &path).map_err(|err| {
+        match connect_error {
+            Some(cause) => CliError::UsageText(crate::format_usage_text(&format_args!(
+                "session lock: {err}, connecting to worker: {cause}",
+            ))),
+            None => CliError::from(err),
+        }
+    })
 }
 
 #[cfg(unix)]
 fn private_mode() -> Result<bstd::fs::FileMode, CliError> {
     bstd::fs::FileMode::new(0o600)
-        .map_err(|_| CliError::Text { what: "invalid private session mode" })
+        .map_err(|err| CliError::context("invalid private session mode", err))
 }
 
 fn ensure_private_repl_dir(cx: &Cx, home_dir: &Dir<ReadWrite>) -> Result<(), CliError> {
@@ -776,7 +779,7 @@ fn load_snapshot_into_driver(
         return Err(CliError::Text { what: "REPL `.blzrepl` snapshot exceeds MAX_SESSION_FRAME_BYTES" });
     }
     let text = core::str::from_utf8(bytes.as_slice())
-        .map_err(|_| CliError::Text { what: "corrupt `.blzrepl` snapshot: invalid UTF-8" })?;
+        .map_err(|err| CliError::context("corrupt `.blzrepl` snapshot: invalid UTF-8", err))?;
     let catalog = driver.workspace_catalog().ok_or(CliError::Text { what: "missing REPL snapshot catalog" })?;
     match decode_session_snapshot_json(text, catalog) {
         Ok(restored) => {
@@ -881,7 +884,7 @@ fn read_conn_line<'f>(cx: &Cx, conn: &Conn, frame: &'f Frame) -> Result<Option<B
 }
 
 enum SessionRpcError {
-    ConnectFailed,
+    ConnectFailed(Option<NetError>),
     Failed(CliError),
 }
 
@@ -897,7 +900,7 @@ fn send_session_rpc(
     let entry = home_dir.look(cx, &sock_path)
         .map_err(|err| SessionRpcError::Failed(CliError::from(err)))?;
     match entry.look.kind {
-        EntryKind::Gone => return Err(SessionRpcError::ConnectFailed),
+        EntryKind::Gone => return Err(SessionRpcError::ConnectFailed(None)),
         EntryKind::Other => {}
         EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Unknown => {
             return Err(SessionRpcError::Failed(CliError::Usage("invalid REPL socket entry")));
@@ -906,7 +909,7 @@ fn send_session_rpc(
     let local = Local::beneath(home_dir).connect_only();
     let conn = local
         .connect(&cx.until(clock.after(CONNECT_TIMEOUT)), &sock_path)
-        .map_err(|_| SessionRpcError::ConnectFailed)?;
+        .map_err(|err| SessionRpcError::ConnectFailed(Some(err)))?;
     let payload = match encode_session_request(req) {
         Ok(p) => p,
         Err(err) => {
@@ -1017,7 +1020,7 @@ pub fn run(
         Ok(bstd::cli::ParseOutcome::Matched(p)) => p,
         Ok(bstd::cli::ParseOutcome::Help { command, path }) => {
             let help = bstd::cli::format_help_with_path_in(command, path.as_slice(), out.is_terminal(), raw_alloc)
-                .map_err(|_| CliError::Text { what: "cannot allocate REPL help" })?;
+                .map_err(|err| CliError::context("cannot allocate REPL help", err))?;
             out.write_all(cx, help.as_bytes())?;
             return Ok(Status::OK);
         }
@@ -1125,7 +1128,7 @@ pub fn run(
             // Read expression from stdin for `echo '...' | blaze eval`.
             use std::io::Read as _;
             let limit = u64::try_from(MAX_SESSION_FRAME_BYTES + 1)
-                .map_err(|_| CliError::Usage("session frame limit exceeds the stdin read range"))?;
+                .map_err(|err| CliError::context("session frame limit exceeds the stdin read range", err))?;
             std::io::stdin().lock().take(limit).read_to_string(&mut buf)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
             Some(buf.as_str())
@@ -1298,6 +1301,7 @@ fn eval_in_named_session(
             },
             |r| r.drop_with(raw_alloc),
         );
+        let mut connect_error = None;
         if !cx.is_simulated() && socket_fits_home(home_text, sock_rel.as_str()) {
             match send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req, RPC_TIMEOUT) {
                 Ok(reply) => return finish_session_reply(cx, out, reply, json_mode),
@@ -1306,7 +1310,7 @@ fn eval_in_named_session(
                     // unlink a live socket!
                     return Err(err);
                 }
-                Err(SessionRpcError::ConnectFailed) => {}
+                Err(SessionRpcError::ConnectFailed(cause)) => connect_error = cause,
             }
 
             if try_spawn_session_worker(cx, host, env, ws_root_name, session_name) {
@@ -1314,16 +1318,17 @@ fn eval_in_named_session(
                     match send_session_rpc(cx, home_dir, clock, sock_rel.as_str(), &req, RPC_TIMEOUT) {
                         Ok(reply) => return finish_session_reply(cx, out, reply, json_mode),
                         Err(SessionRpcError::Failed(err)) => return Err(err),
-                        Err(SessionRpcError::ConnectFailed) => {
+                        Err(SessionRpcError::ConnectFailed(cause)) => {
+                            connect_error = cause.or(connect_error);
                             clock.sleep(cx, WORKER_START_POLL_DELAY)
-                                .map_err(|_| CliError::Text { what: "session worker startup interrupted" })?;
+                                .map_err(|err| CliError::context("session worker startup interrupted", err))?;
                         }
                     }
                 }
             }
         }
         drop(req);
-        let owner = lock_session(cx, clock, home_dir, sock_rel.as_str())?;
+        let owner = lock_session(cx, clock, home_dir, sock_rel.as_str(), connect_error)?;
 
         // 2. Direct file-backed `.blzrepl` fallback (always works — including SimWorld and
         //    non-Unix hosts — loading persisted bindings, evaluating in-process, and atomically
@@ -1431,7 +1436,7 @@ fn serve_session_worker(
             return Err(CliError::Text { what: "REPL session socket path exceeds sun_path limit" });
         }
 
-        let owner = lock_session(cx, clock, home_dir, sock_rel.as_str())?;
+        let owner = lock_session(cx, clock, home_dir, sock_rel.as_str(), None)?;
         let sock_path = Path::new(sock_rel.as_str())?;
         match home_dir.look(cx, &sock_path)?.look.kind {
             EntryKind::Gone => {}
@@ -1449,7 +1454,7 @@ fn serve_session_worker(
         let mut listener = LinearGuard::new(
             local
                 .listen(cx, &sock_path)
-                .map_err(|_| CliError::Text { what: "failed binding REPL session socket" })?,
+                .map_err(|err| CliError::context("failed binding REPL session socket", err))?,
             |l| {
                 if let Err(err) = l.close(&cx.until(clock.after(CONNECT_TIMEOUT))) {
                     bstd::error::ignored(err, Ignore::FinishConn);
@@ -1481,7 +1486,7 @@ fn serve_session_worker(
         let mut last_activity = clock.now();
         let idle_limit = Duration::from_secs(SESSION_IDLE_TIMEOUT_SECS);
         let mut conns_frame = Frame::new(bstd::mem::Tag::Other)
-            .map_err(|_| CliError::Text { what: "cannot allocate REPL worker connection frame" })?;
+            .map_err(|err| CliError::context("cannot allocate REPL worker connection frame", err))?;
 
         loop {
             let idle_dur = clock.now().since(last_activity).unwrap_or(Duration::ZERO);
@@ -1534,7 +1539,7 @@ fn serve_session_worker(
                                 ) {
                                     shutdown = Some(Status::FAILED);
                                     resp.drop_with(raw_alloc);
-                                    let msg = bstd::mem::format_in!(frame, "failed saving session snapshot: {err}");
+                                    let msg = crate::guarded::format_scratch(raw_alloc, format_args!("failed saving session snapshot: {err}"));
                                     bstd::error::ignored(err, Ignore::SaidInSessionReply);
                                     SessionReply::Error(CompactString::from_str(msg.as_str()))
                                 } else {
@@ -1548,7 +1553,7 @@ fn serve_session_worker(
                                     cx, &owner, snap_rel.as_str(), &repl,
                                 ) {
                                     shutdown = Some(Status::FAILED);
-                                    let msg = bstd::mem::format_in!(frame, "failed saving reset snapshot: {err}");
+                                    let msg = crate::guarded::format_scratch(raw_alloc, format_args!("failed saving reset snapshot: {err}"));
                                     bstd::error::ignored(err, Ignore::SaidInSessionReply);
                                     SessionReply::Error(CompactString::from_str(msg.as_str()))
                                 } else {
@@ -1573,7 +1578,7 @@ fn serve_session_worker(
                                     }
                                     Err(err) => {
                                         shutdown = Some(Status::FAILED);
-                                        let msg = bstd::mem::format_in!(frame, "failed saving session on close: {err}");
+                                        let msg = crate::guarded::format_scratch(raw_alloc, format_args!("failed saving session on close: {err}"));
                                         bstd::error::ignored(err, Ignore::SaidInSessionReply);
                                         SessionReply::Error(CompactString::from_str(msg.as_str()))
                                     }
@@ -1749,7 +1754,7 @@ fn run_interactive_repl(
     with alloc = raw_alloc {
         let owner = if let (Some(h), Some(name)) = (&home, session_name) {
             let socket = guard(session_socket_rel(ws_hex, name).map_err(CliError::Usage)?, raw_alloc);
-            Some(lock_session(cx, clock, h.dir(), socket.0.as_str())?)
+            Some(lock_session(cx, clock, h.dir(), socket.0.as_str(), None)?)
         } else {
             None
         };
@@ -1798,7 +1803,7 @@ fn run_interactive_repl(
             let start = line.len();
             let remaining = MAX_SESSION_FRAME_BYTES + 1 - start;
             let limit = u64::try_from(remaining)
-                .map_err(|_| CliError::Usage("remaining cell size exceeds the stdin read range"))?;
+                .map_err(|err| CliError::context("remaining cell size exceeds the stdin read range", err))?;
             let n = reader.by_ref().take(limit).read_line(&mut line)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
             if line.len() > MAX_SESSION_FRAME_BYTES {
@@ -1871,7 +1876,7 @@ fn list_sessions(
     ensure_private_repl_dir(cx, home_dir)?;
     let repl_folder = Path::new(REPL_SESSION_FOLDER)?;
     let ws_prefix = core::str::from_utf8(ws_hex)
-        .map_err(|_| CliError::Text { what: "invalid REPL workspace hash" })?;
+        .map_err(|err| CliError::context("invalid REPL workspace hash", err))?;
     let entries = home_dir.entries_confined(cx, &repl_folder)?;
     // Both file kinds come from the same directory snapshot. Avoid a separate
     // (potentially racing) stat for each session.
@@ -1934,7 +1939,10 @@ fn list_sessions(
                     reply.free();
                     info
                 }
-                Err(SessionRpcError::ConnectFailed) => {
+                Err(SessionRpcError::ConnectFailed(cause)) => {
+                    if let Some(err) = cause {
+                        bstd::error::ignored(err, Ignore::ProbeSession);
+                    }
                     (if has_snap { "persisted" } else { "stale" }, 0, 0, 0)
                 }
                 Err(SessionRpcError::Failed(err)) => {
@@ -2012,8 +2020,8 @@ fn close_session(
                 reply.free();
                 outcome?;
             }
-            Err(SessionRpcError::ConnectFailed) => {
-                lock_session(cx, clock, home_dir, sock_rel.as_str())?.unlock(cx)?;
+            Err(SessionRpcError::ConnectFailed(connect_error)) => {
+                lock_session(cx, clock, home_dir, sock_rel.as_str(), connect_error)?.unlock(cx)?;
             }
             Err(SessionRpcError::Failed(err)) => return Err(err),
         }
@@ -2089,8 +2097,8 @@ fn reset_named_session(
             }
             // A live worker already published its reset. Deleting that snapshot
             // here can race with the next successful evaluation.
-            Err(SessionRpcError::ConnectFailed) => {
-                let owner = lock_session(cx, clock, home_dir, sock_rel.as_str())?;
+            Err(SessionRpcError::ConnectFailed(connect_error)) => {
+                let owner = lock_session(cx, clock, home_dir, sock_rel.as_str(), connect_error)?;
                 let sp = Path::new(snap_rel.as_str())?;
                 match home_dir.remove_synced(cx, &sp) {
                     Ok(()) => {}

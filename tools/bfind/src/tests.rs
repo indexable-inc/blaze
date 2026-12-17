@@ -8,7 +8,8 @@
 //! 5. NEON/SSE2 SIMD scanner correctness, binary NUL rejection, exact line numbers, phrases
 //! 6. `.gitignore` rules, `blaze-tab` & `blaze-json` serialization, spill-file banner.
 
-use blaze_own::{Heap, SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{BrandedAlloc, Heap, LinearGuard, SharedAlloc, String as OwnString, Vec as OwnVec};
 
 use crate::cli_spec::{CliOutcome, parse_args};
 use crate::expr_bridge::{
@@ -16,11 +17,11 @@ use crate::expr_bridge::{
 };
 use crate::format::{
     ANSI_MATCH_RED, ANSI_RESET, ColorSupport, IndexFreshness, OutputFormat, RenderMeta,
-    collect_highlight_spans, match_highlight_rgb, render_output, render_spill_file, score_to_heat,
-    spill_filename,
+    collect_highlight_spans, match_highlight_rgb, try_render_output, try_render_spill_file, score_to_heat,
+    try_spill_filename,
 };
 use crate::gpu_search::{
-    extract_visual_descriptor, format_gpu_info, rank_similar_via_gpu,
+    extract_visual_descriptor, try_format_gpu_info, rank_similar_via_gpu,
     score_bm25_batch_via_gpu, screen_trigram_bloom_via_gpu,
 };
 use crate::ignore::{FileClass, IgnoreStack, classify_file, is_default_noise_dir};
@@ -29,7 +30,7 @@ use crate::index::{
     IndexConfig, IndexError, IndexView, KeptFileInput, MAX_TRIGRAMS_PER_FILE,
     REFRESH_LOCK_EMPTY_GRACE_SECS, REFRESH_LOCK_MAX_AGE_SECS, RefreshLockPayload, TrigramExtractor,
     combine_chunk_hashes, compute_index_checksum, format_refresh_lock_payload, hash_root_path,
-    index_filename_for_hash, is_refresh_lock_stale, parse_refresh_lock_payload, query_candidates,
+    try_index_filename_for_hash, is_refresh_lock_stale, parse_refresh_lock_payload, query_candidates,
     update_index_incremental,
 };
 use crate::query::Query;
@@ -61,9 +62,7 @@ fn group_counts_handle_empty_and_unrepresentable_sizes() {
 }
 
 fn s(text: &str, alloc: SharedAlloc<'static>) -> OwnString<SharedAlloc<'static>> {
-    let mut out = OwnString::new_in(alloc);
-    let _ = out.try_push_str(text);
-    out
+    OwnString::from_str_in(text, alloc)
 }
 
 fn make_file_cand(
@@ -211,13 +210,13 @@ fn insta_query_beats_25_install_files_and_folds_them() {
             &mut stats,
             alloc,
         ) {
-            let _ = cands.try_push(c);
+            cands.push(c);
         }
     }
 
     // The actual target directory and file!
     if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
-        let _ = cands.try_push(d);
+        cands.push(d);
     }
     if let Some(f) = make_file_cand(
         "andrewgazelka/insta-story/story.mjs",
@@ -228,10 +227,10 @@ fn insta_query_beats_25_install_files_and_folds_them() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(f);
+        cands.push(f);
     }
 
-    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
 
     // 1. `andrewgazelka/insta-story` is #1 in top_dirs!
     assert_eq!(outcome.top_dirs.len(), 1);
@@ -266,11 +265,11 @@ fn or_query_insta_story_stories_ranks_insta_story_first() {
         let p = std::format!("proj{i}/install.md");
         let proj = std::format!("proj{i}");
         if let Some(c) = make_file_cand(&p, &proj, 2, b"# Installation guide\n", &query, &mut stats, alloc) {
-            let _ = cands.try_push(c);
+            cands.push(c);
         }
     }
     if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
-        let _ = cands.try_push(d);
+        cands.push(d);
     }
     if let Some(f) = make_file_cand(
         "andrewgazelka/insta-story/story.mjs",
@@ -281,10 +280,10 @@ fn or_query_insta_story_stories_ranks_insta_story_first() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(f);
+        cands.push(f);
     }
 
-    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
     assert_eq!(outcome.top_dirs[0].rel_path.as_str(), "andrewgazelka/insta-story");
     assert_eq!(outcome.top_results[0].rel_path.as_str(), "andrewgazelka/insta-story/story.mjs");
 }
@@ -301,7 +300,7 @@ fn post_instagram_story_not_buried_by_25_os_files() {
         let p = std::format!("os/src/module_{i}.ts");
         let body = b"export function handlePost() { /* post social story note */ }\n";
         if let Some(c) = make_file_cand(&p, "os", 3, body, &query, &mut stats, alloc) {
-            let _ = cands.try_push(c);
+            cands.push(c);
         }
     }
 
@@ -315,10 +314,10 @@ fn post_instagram_story_not_buried_by_25_os_files() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(f);
+        cands.push(f);
     }
 
-    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
     assert_eq!(outcome.top_results[0].rel_path.as_str(), "andrewgazelka/insta-story/story.mjs");
     assert_eq!(outcome.top_results[0].snippets[0].line_no, 1);
 
@@ -341,11 +340,13 @@ fn post_instagram_story_not_buried_by_25_os_files() {
         index_freshness: IndexFreshness::Fresh,
         show_explain: false,
     };
-    let pretty = render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc);
+    stats.hit_limit = Some("max-files");
+    let pretty = try_render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc).expect("test output");
+    assert!(pretty.as_str().contains("walk stopped at bound (max-files); raise"));
     assert!(pretty.as_str().contains("TRUNCATED"));
     assert!(pretty.as_str().contains("/tmp/bfind-post-instagram-story-12345678.txt"));
 
-    let spill = render_spill_file(&outcome, &stats, meta, alloc);
+    let spill = try_render_spill_file(&outcome, &stats, meta, alloc).expect("test output");
     assert!(spill.as_str().contains("total_matches: 26"));
 }
 
@@ -383,10 +384,10 @@ fn ranking_is_100_percent_deterministic_under_reversed_input_order() {
         let iter: std::vec::Vec<_> = if rev { paths.iter().rev().collect() } else { paths.iter().collect() };
         for (p, proj, body) in iter {
             if let Some(c) = make_file_cand(p, proj, 2, body, &query, &mut stats, alloc) {
-                let _ = cands.try_push(c);
+                cands.push(c);
             }
         }
-        let out = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+        let out = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
         out.all_ranked
             .iter()
             .map(|h| std::string::String::from(h.rel_path.as_str()))
@@ -430,7 +431,7 @@ fn structured_tab_json_and_cli_parsing() {
     assert!((ln_f32(f32::from_bits(1)) + 149.0 * core::f32::consts::LN_2).abs() < 1e-4);
     assert!(bm25_idf(10_000.0, 2.0) > bm25_idf(10_000.0, 500.0));
 
-    let sf = spill_filename("post instagram story", "/Volumes/Projects", alloc);
+    let sf = try_spill_filename("post instagram story", "/Volumes/Projects", alloc).expect("test output");
     assert!(sf.as_str().starts_with("bfind-post-instagram-story-"));
     assert!(sf.as_str().ends_with(".txt"));
 
@@ -447,15 +448,20 @@ fn structured_tab_json_and_cli_parsing() {
     }
 
     assert!(parse_args(&["--nonexistent-flag", "foo"], alloc).is_err());
+    for (flag, value) in [("--limit", "x"), ("--max-depth", "4294967296"), ("--max-files", "")] {
+        let error = parse_args(&[flag, value, "foo"], alloc).unwrap_err();
+        let cause = value.parse::<u32>().unwrap_err();
+        assert_eq!(error.message.as_str(), std::format!("{flag}: expected non-negative integer: {cause}"));
+    }
 
     // Verify both TAB and JSON rendering produce non-empty valid output.
     let q = Query::parse("story", false, alloc);
     let mut stats = CorpusStats::default();
     let mut cands = OwnVec::new_in(alloc);
     if let Some(c) = make_file_cand("insta-story/story.mjs", "insta-story", 2, b"story\n", &q, &mut stats, alloc) {
-        let _ = cands.try_push(c);
+        cands.push(c);
     }
-    let out = rank_and_diversify(cands, &stats, &q, RankConfig::default(), alloc);
+    let out = rank_and_diversify(cands, &stats, &q, RankConfig::default(), alloc).expect("rank search results");
     let meta = RenderMeta {
         query: "story",
         root_display: ".",
@@ -467,8 +473,8 @@ fn structured_tab_json_and_cli_parsing() {
         index_freshness: IndexFreshness::Fresh,
         show_explain: false,
     };
-    let tab = render_output(&out, &stats, OutputFormat::Tab, meta, alloc);
-    let json = render_output(&out, &stats, OutputFormat::Json, meta, alloc);
+    let tab = try_render_output(&out, &stats, OutputFormat::Tab, meta, alloc).expect("test output");
+    let json = try_render_output(&out, &stats, OutputFormat::Json, meta, alloc).expect("test output");
     assert!(tab.as_str().contains("insta-story/story.mjs"));
     assert!(json.as_str().contains("\"insta-story/story.mjs\""));
 }
@@ -490,7 +496,7 @@ fn default_test_index_cfg() -> IndexConfig {
 fn index_roundtrip_determinism_and_always_scan_overflow() {
     let alloc = test_alloc();
     let root_hash = hash_root_path(b"/Volumes/Projects/demo");
-    let fname = index_filename_for_hash(&root_hash, alloc);
+    let fname = try_index_filename_for_hash(&root_hash, alloc).expect("test output");
     assert_eq!(fname.len(), 64 + 5);
     assert!(fname.as_str().ends_with(".bidx"));
 
@@ -798,7 +804,7 @@ fn trigram_candidate_set_is_100_percent_superset_of_brute_force() {
         ("a/story.mjs", b"// Post an Instagram story from the Mac\nexport async function postStory() {}\n"),
         ("b/install.sh", b"#!/bin/sh\necho installing packages\n"),
         ("c/stories.md", b"# User Stories\nSome stories about Rust and Go io.\n"),
-        ("d/post.rs", b"pub fn send_post(url: &str) { let _ = url; }\n"),
+        ("d/post.rs", b"pub fn send_post(_url: &str) {}\n"),
         ("e/short.rs", b"use std::io;\nfn go() -> io::Result<()> { Ok(()) }\n"),
         ("f/punct.rs", b"let x = a +++ b;\n"),
         ("g/mixed_case.ts", b"const INSTAGRAM_STORY = 'STORY.MJS';\n"),
@@ -893,7 +899,7 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
     // - MODIFY `src/modify.rs` -> `fn brand_new_beta() {}`
     // - ADD `src/added.rs` -> `fn added_gamma() {}`
     let mut new_dirs = OwnVec::new_in(alloc);
-    let _ = new_dirs.try_push(DirInput {
+    new_dirs.push(DirInput {
         rel_path: s("src", alloc),
         project_bucket: s("demo", alloc),
         depth: 1,
@@ -903,7 +909,7 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
 
     let keep_old = view1.find_file_by_path("src/keep.rs").unwrap();
     let mut kept = OwnVec::new_in(alloc);
-    let _ = kept.try_push(KeptFileInput {
+    kept.push(KeptFileInput {
         old_file_id: keep_old.file_id,
         rel_path: s(keep_old.rel_path, alloc),
         project_bucket: s(keep_old.project_bucket, alloc),
@@ -925,7 +931,7 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
     assert!(matches!(extractor.extract_into(add_body, &mut add_tris), ExtractOutcome::Indexed(_)));
 
     let mut changed = OwnVec::new_in(alloc);
-    let _ = changed.try_push(ChangedFileInput {
+    changed.push(ChangedFileInput {
         rel_path: s("src/modify.rs", alloc),
         project_bucket: s("demo", alloc),
         depth: 2,
@@ -937,7 +943,7 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
         content_indexed: true,
         trigrams: mod_tris,
     });
-    let _ = changed.try_push(ChangedFileInput {
+    changed.push(ChangedFileInput {
         rel_path: s("src/added.rs", alloc),
         project_bucket: s("demo", alloc),
         depth: 2,
@@ -1058,7 +1064,7 @@ fn expressive_queries_tab_json_explain_and_boolean_eval() {
     let cq = CompiledQuery::from_cli_str("(insta OR instagram) AND story !install", false, &[], alloc)
         .expect("parse boolean query");
     assert!(cq.strict_boolean);
-    let explain = cq.format_explain(alloc);
+    let explain = cq.try_format_explain(alloc).expect("test output");
     assert!(explain.as_str().contains("AST:"));
     assert!(explain.as_str().contains("Trigrams:"));
 
@@ -1189,10 +1195,10 @@ fn multimodal_code_symbols_pdf_and_subtitles_evaluation() {
         case_sensitive: false,
     };
     assert!(eval_query_on_doc(&cq_fn, &ctx_def));
-    let matched = find_matching_symbols(&cq_fn, syms.as_slice(), 2, alloc);
+    let matched = find_matching_symbols(&cq_fn, syms.as_slice(), 2, alloc).expect("test allocation");
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].line_no, 3);
-    let line3 = extract_source_line(src, matched[0].line_no, alloc);
+    let line3 = extract_source_line(src, matched[0].line_no, alloc).expect("test allocation");
     assert!(line3.as_str().contains("pub fn rank_and_diversify"));
 
     // Call-site-only file MUST NOT match `fn:rank_and_diversify`!
@@ -1240,14 +1246,22 @@ fn multimodal_code_symbols_pdf_and_subtitles_evaluation() {
     assert!(eval_query_on_doc(&cq_pdf, &ctx_pdf));
 }
 
-fn make_test_png_rgb<'a>(width: u32, height: u32, r: u8, g: u8, b: u8, alloc: SharedAlloc<'a>) -> OwnVec<u8, SharedAlloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
-    let _ = out.try_extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-    let push_chunk = |dst: &mut OwnVec<u8, SharedAlloc<'a>>, ctype: &[u8; 4], data: &[u8]| {
-        let _ = dst.try_extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let _ = dst.try_extend_from_slice(ctype);
-        let _ = dst.try_extend_from_slice(data);
-        let _ = dst.try_extend_from_slice(&[0u8; 4]); // CRC placeholder (not checked by decoder)
+fn make_test_png_rgb<'id>(
+    width: u32,
+    height: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    cx: &BrandedAlloc<'id, SharedAlloc<'static>>,
+) -> BrandedVec<'id, u8> {
+    let buffer = || LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+    let mut out = buffer();
+    out.extend_from_slice(cx, &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let push_chunk = |dst: &mut BrandedVec<'id, u8>, ctype: &[u8; 4], data: &[u8]| {
+        dst.extend_from_slice(cx, &(data.len() as u32).to_be_bytes());
+        dst.extend_from_slice(cx, ctype);
+        dst.extend_from_slice(cx, data);
+        dst.extend_from_slice(cx, &[0u8; 4]); // CRC placeholder (not checked by decoder)
     };
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
@@ -1256,22 +1270,22 @@ fn make_test_png_rgb<'a>(width: u32, height: u32, r: u8, g: u8, b: u8, alloc: Sh
     ihdr[9] = 2; // RGB
     push_chunk(&mut out, b"IHDR", &ihdr);
 
-    let mut raw = OwnVec::new_in(alloc);
+    let mut raw = buffer();
     for y in 0..height {
-        let _ = raw.try_push(0); // Filter: None
+        raw.push(cx, 0); // Filter: None
         for x in 0..width {
-            let _ = raw.try_push(r.wrapping_add((x * 17) as u8));
-            let _ = raw.try_push(g.wrapping_add((y * 29) as u8));
-            let _ = raw.try_push(b.wrapping_add(((x + y) * 11) as u8));
+            raw.push(cx, r.wrapping_add((x * 17) as u8));
+            raw.push(cx, g.wrapping_add((y * 29) as u8));
+            raw.push(cx, b.wrapping_add(((x + y) * 11) as u8));
         }
     }
-    let mut zlib = OwnVec::new_in(alloc);
-    let _ = zlib.try_extend_from_slice(&[0x78, 0x01, 0x01]);
+    let mut zlib = buffer();
+    zlib.extend_from_slice(cx, &[0x78, 0x01, 0x01]);
     let len = raw.len() as u16;
     let nlen = !len;
-    let _ = zlib.try_extend_from_slice(&len.to_le_bytes());
-    let _ = zlib.try_extend_from_slice(&nlen.to_le_bytes());
-    let _ = zlib.try_extend_from_slice(raw.as_slice());
+    zlib.extend_from_slice(cx, &len.to_le_bytes());
+    zlib.extend_from_slice(cx, &nlen.to_le_bytes());
+    zlib.extend_from_slice(cx, raw.as_slice());
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
     for &byte in raw.iter() {
@@ -1279,10 +1293,10 @@ fn make_test_png_rgb<'a>(width: u32, height: u32, r: u8, g: u8, b: u8, alloc: Sh
         s2 = (s2 + s1) % 65521;
     }
     let adler = (s2 << 16) | s1;
-    let _ = zlib.try_extend_from_slice(&adler.to_be_bytes());
+    zlib.extend_from_slice(cx, &adler.to_be_bytes());
     push_chunk(&mut out, b"IDAT", zlib.as_slice());
     push_chunk(&mut out, b"IEND", &[]);
-    out
+    LinearGuard::dismiss(out)
 }
 
 #[test]
@@ -1293,10 +1307,14 @@ fn bfind_gpu_kernels_cosine_bloom_bm25_and_msl_end_to_end() {
     assert!(extract_visual_descriptor(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1], alloc).is_none());
 
     // Real 8-bit RGB PNG perceptual visual descriptor + GPU `cosine_similarity_64` dispatch!
-    let img_a = make_test_png_rgb(8, 8, 220, 40, 20, alloc);
-    let img_b = make_test_png_rgb(8, 8, 10, 40, 230, alloc);
-    let desc_a = extract_visual_descriptor(img_a.as_slice(), alloc).expect("desc a");
-    let desc_b = extract_visual_descriptor(img_b.as_slice(), alloc).expect("desc b");
+    let descriptor = |r, g, b| {
+        BrandedAlloc::scope(alloc, |cx| {
+            let png = LinearGuard::new(make_test_png_rgb(8, 8, r, g, b, cx), |v| v.free(cx));
+            extract_visual_descriptor(png.as_slice(), alloc).expect("PNG descriptor")
+        })
+    };
+    let desc_a = descriptor(220, 40, 20);
+    let desc_b = descriptor(10, 40, 230);
     let scores = rank_similar_via_gpu(&desc_a, &[desc_a, desc_b], alloc).expect("gpu cosine dispatch");
     assert_eq!(scores.len(), 2);
     assert!(scores[0] > 0.999, "self-similarity must be ~1.0, got {}", scores[0]);
@@ -1320,7 +1338,7 @@ fn bfind_gpu_kernels_cosine_bloom_bm25_and_msl_end_to_end() {
     assert!(msl.as_str().contains("cosine_similarity_64"));
     assert!(msl.as_str().contains("trigram_bloom_filter"));
     assert!(msl.as_str().contains("bm25_batch_score"));
-    let info = format_gpu_info(alloc);
+    let info = try_format_gpu_info(alloc).expect("test output");
     assert!(info.as_str().contains("bfind-gpu compute kernels"));
 }
 
@@ -1336,10 +1354,10 @@ fn llm_facets_emitted_in_tab_and_json_formats() {
         ("proj_b/story.rs", "proj_b"),
     ] {
         if let Some(c) = make_file_cand(p, proj, 2, b"story\n", &query, &mut stats, alloc) {
-            let _ = cands.try_push(c);
+            cands.push(c);
         }
     }
-    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
     let meta = RenderMeta {
         query: "story",
         root_display: ".",
@@ -1351,8 +1369,8 @@ fn llm_facets_emitted_in_tab_and_json_formats() {
         index_freshness: IndexFreshness::ServingCachedBgRefreshing,
         show_explain: false,
     };
-    let tab = render_output(&outcome, &stats, OutputFormat::Tab, meta, alloc);
-    let json = render_output(&outcome, &stats, OutputFormat::Json, meta, alloc);
+    let tab = try_render_output(&outcome, &stats, OutputFormat::Tab, meta, alloc).expect("test output");
+    let json = try_render_output(&outcome, &stats, OutputFormat::Json, meta, alloc).expect("test output");
 
     assert!(tab.as_str().contains("facets"));
     assert!(tab.as_str().contains("top_projects"));
@@ -1522,7 +1540,7 @@ fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
     let fd1 = openat(CWD, sys_path, flags, 0o600).expect("first exclusive open succeeds");
     let payload1 = format_refresh_lock_payload(my_pid, 1_750_000_000);
     pwrite(fd1.fd(), &payload1, 0).expect("write lock payload");
-    let _ = close(fd1);
+    close(fd1).expect("close lock file");
 
     // 2. Second concurrent open MUST fail with EEXIST, and live PID prevents reaping!
     let err = openat(CWD, sys_path, flags, 0o600).unwrap_err();
@@ -1561,7 +1579,7 @@ fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
     let fd2 = openat(CWD, sys_path, flags, 0o600).expect("re-acquire after reaping stale lock");
     let payload2 = format_refresh_lock_payload(my_pid, 1_750_000_002);
     pwrite(fd2.fd(), &payload2, 0).expect("write refreshed lock");
-    let _ = close(fd2);
+    close(fd2).expect("close lock file");
     assert_eq!(
         parse_refresh_lock_payload(&std::fs::read(&lock_path).unwrap()).unwrap().pid,
         my_pid
@@ -1630,14 +1648,15 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
         &["insta", "instagram", "gram", "story"],
         false,
         alloc,
-    );
+    )
+    .expect("test allocation");
     assert_eq!(merged.as_slice(), [(0, 9), (10, 15)]);
 
-    let overlapping = collect_highlight_spans("🚀ééé!", &["éé"], true, alloc);
+    let overlapping = collect_highlight_spans("🚀ééé!", &["éé"], true, alloc).expect("test allocation");
     assert_eq!(overlapping.as_slice(), [(4, 10)]);
 
     // 2. Non-ASCII UTF-8 text highlights cleanly without panics!
-    let utf8_spans = collect_highlight_spans("孫志邈 Instagram ストーリー story", &["instagram", "story"], false, alloc);
+    let utf8_spans = collect_highlight_spans("孫志邈 Instagram ストーリー story", &["instagram", "story"], false, alloc).expect("test allocation");
     assert_eq!(utf8_spans.len(), 2);
     assert_eq!(&"孫志邈 Instagram ストーリー story"[utf8_spans[0].0..utf8_spans[0].1], "Instagram");
     assert_eq!(&"孫志邈 Instagram ストーリー story"[utf8_spans[1].0..utf8_spans[1].1], "story");
@@ -1648,7 +1667,7 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
     let mut stats = CorpusStats::default();
     let mut cands = OwnVec::new_in(alloc);
     if let Some(d) = make_dir_cand("andrewgazelka/insta-story", "andrewgazelka/insta-story", 2, true, &query, &mut stats, alloc) {
-        let _ = cands.try_push(d);
+        cands.push(d);
     }
     if let Some(f) = make_file_cand(
         "andrewgazelka/insta-story/story.mjs",
@@ -1659,9 +1678,9 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(f);
+        cands.push(f);
     }
-    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
     let meta = RenderMeta {
         query: "post instagram story",
         root_display: "/Volumes/Projects",
@@ -1673,7 +1692,7 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
         index_freshness: IndexFreshness::ServingCachedBgRefreshing,
         show_explain: false,
     };
-    let colored = render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc);
+    let colored = try_render_output(&outcome, &stats, OutputFormat::Pretty, meta, alloc).expect("test output");
     let s = colored.as_str();
 
     // Top hit burns at peak crimson (`ANSI_MATCH_RED`) for stem `insta`, `story`, `Post`, and `Instagram`!
@@ -1740,7 +1759,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(hot);
+        cands.push(hot);
     }
     if let Some(cold) = make_file_cand(
         "archive/deep/legacy/notes/misc_99.txt",
@@ -1751,9 +1770,9 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(cold);
+        cands.push(cold);
     }
-    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
     assert_eq!(outcome.top_results.len(), 2);
     let hot_score = outcome.top_results[0].score;
     let cold_score = outcome.top_results[1].score;
@@ -1772,7 +1791,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
         index_freshness: IndexFreshness::Fresh,
         show_explain: false,
     };
-    let tc = render_output(&outcome, &stats, OutputFormat::Pretty, meta_tc, alloc);
+    let tc = try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_tc, alloc).expect("test output");
     let tc_str = tc.as_str();
     let results_lines: std::vec::Vec<&str> = tc_str.lines().collect();
     let hot_line = results_lines.iter().find(|l| l.contains("alpha") && l.contains(".rs")).expect("hot row");
@@ -1784,7 +1803,7 @@ fn pretty_logarithmic_heat_grading_truecolor_ansi16_and_fading() {
 
     // 4. Ansi16 fallback: zero 24-bit `38;2;` sequences, bold bright red on hot row, dim `\x1b[2m` on cold row.
     let meta_16 = RenderMeta { color: ColorSupport::Ansi16, ..meta_tc };
-    let a16 = render_output(&outcome, &stats, OutputFormat::Pretty, meta_16, alloc);
+    let a16 = try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_16, alloc).expect("test output");
     let a16_str = a16.as_str();
     assert!(!a16_str.contains("38;2;"), "Ansi16 must never emit 24-bit TrueColor escapes:\n{a16_str}");
     assert!(a16_str.contains("\x1b[1;91m"), "Ansi16 hot hit must use bold bright red:\n{a16_str}");
@@ -1820,9 +1839,9 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(f);
+        cands.push(f);
     }
-    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc);
+    let outcome = rank_and_diversify(cands, &stats, &query, RankConfig::default(), alloc).expect("rank search results");
 
     // 1. Pretty with `ColorSupport::None` -> strictly ZERO `\x1b` bytes!
     let meta_plain = RenderMeta {
@@ -1836,7 +1855,7 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
         index_freshness: IndexFreshness::Fresh,
         show_explain: false,
     };
-    let plain = render_output(&outcome, &stats, OutputFormat::Pretty, meta_plain, alloc);
+    let plain = try_render_output(&outcome, &stats, OutputFormat::Pretty, meta_plain, alloc).expect("test output");
     assert!(!plain.as_str().contains('\x1b'), "plain pretty output must contain 0 ESC bytes");
 
     // 2. Even if `ColorSupport::TrueColor`, Tab / Json / Paths / Spill MUST emit ZERO `\x1b` bytes!
@@ -1845,10 +1864,10 @@ fn color_strictly_off_when_disabled_or_structured_and_freshness_emitted() {
         index_freshness: IndexFreshness::ServingCachedBgRefreshing,
         ..meta_plain
     };
-    let tab = render_output(&outcome, &stats, OutputFormat::Tab, meta_colored, alloc);
-    let json = render_output(&outcome, &stats, OutputFormat::Json, meta_colored, alloc);
-    let paths = render_output(&outcome, &stats, OutputFormat::Paths, meta_colored, alloc);
-    let spill = render_spill_file(&outcome, &stats, meta_colored, alloc);
+    let tab = try_render_output(&outcome, &stats, OutputFormat::Tab, meta_colored, alloc).expect("test output");
+    let json = try_render_output(&outcome, &stats, OutputFormat::Json, meta_colored, alloc).expect("test output");
+    let paths = try_render_output(&outcome, &stats, OutputFormat::Paths, meta_colored, alloc).expect("test output");
+    let spill = try_render_spill_file(&outcome, &stats, meta_colored, alloc).expect("test output");
 
     assert!(!tab.as_str().contains('\x1b'), "tab output must contain 0 ESC bytes");
     assert!(!json.as_str().contains('\x1b'), "json output must contain 0 ESC bytes");
@@ -1955,11 +1974,11 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
         &mut stats,
         alloc,
     ) {
-        let _ = cands.try_push(c);
+        cands.push(c);
     }
     // OOV codename doc has empty `path_match` and `content: None` (zero lexical hits!).
     stats.total_files_scanned += 1;
-    let _ = cands.try_push(Candidate {
+    cands.push(Candidate {
         kind: EntryKind::File,
         rel_path: s("projects/secret_launch.md", alloc),
         project_bucket: s("projects", alloc),
@@ -1983,7 +2002,7 @@ fn persistent_bsg1_navboost_voting_lifts_oov_codename_and_rejects_corruption() {
         cochange_groups: &[],
     };
     let outcome =
-        rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc);
+        rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc).expect("rank search results");
     assert_eq!(outcome.top_results.len(), 2);
     assert_eq!(
         outcome.top_results[0].rel_path.as_str(),
@@ -2003,7 +2022,7 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
     assert_eq!(cq.branches.len(), 2);
     assert!((cq.rrf_k - 60.0).abs() < 1e-4);
 
-    let explain = cq.format_explain(alloc);
+    let explain = cq.try_format_explain(alloc).expect("test output");
     assert!(explain.as_str().contains("multi-branch-rrf"));
     assert!(explain.as_str().contains("Branch #1"));
     assert!(explain.as_str().contains("Branch #2"));
@@ -2028,12 +2047,12 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
             if let Some(c) =
                 make_file_cand(path, proj, 2, body, &branch.compiled.legacy, &mut st, alloc)
             {
-                let _ = cands.try_push(c);
+                cands.push(c);
             }
         }
         total_stats.total_files_scanned = total_stats.total_files_scanned.max(st.total_files_scanned);
         total_stats.total_files_read += st.total_files_read;
-        let out = rank_and_diversify(cands, &st, &branch.compiled.legacy, RankConfig::default(), alloc);
+        let out = rank_and_diversify(cands, &st, &branch.compiled.legacy, RankConfig::default(), alloc).expect("rank search results");
         branch_outcomes.push((branch.weight, out));
     }
 
@@ -2043,7 +2062,7 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
         &RankSignals::default(),
         RankConfig::default(),
         alloc,
-    );
+    ).expect("rank search results");
 
     assert_eq!(fused.top_results.len(), 3, "all 3 docs (bilingual, EN, JA) must be retrieved");
     assert_eq!(
@@ -2064,9 +2083,9 @@ fn multi_branch_cross_language_rrf_tab_and_top_scripts_facet() {
         index_freshness: IndexFreshness::Unindexed,
         show_explain: true,
     };
-    let tab_out = render_output(&fused, &total_stats, OutputFormat::Tab, meta, alloc);
-    let json_out = render_output(&fused, &total_stats, OutputFormat::Json, meta, alloc);
-    let pretty_out = render_output(&fused, &total_stats, OutputFormat::Pretty, meta, alloc);
+    let tab_out = try_render_output(&fused, &total_stats, OutputFormat::Tab, meta, alloc).expect("test output");
+    let json_out = try_render_output(&fused, &total_stats, OutputFormat::Json, meta, alloc).expect("test output");
+    let pretty_out = try_render_output(&fused, &total_stats, OutputFormat::Pretty, meta, alloc).expect("test output");
 
     // Verify `top_scripts` facet + transparent 5-signal breakdown fields across Tab, JSON, and Pretty!
     assert!(tab_out.as_str().contains("top_scripts"));
@@ -2096,7 +2115,7 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
         ("misc/scheduler.rs", b"fn scheduler() {}\n".as_slice()),
     ] {
         if let Some(c) = make_file_cand(p, p.split('/').next().unwrap(), 2, body, &query, &mut stats, alloc) {
-            let _ = cands.try_push(c);
+            cands.push(c);
         }
     }
     let g1 = [
@@ -2113,7 +2132,7 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
         cochange_groups: &groups,
     };
     let outcome =
-        rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc);
+        rank_and_diversify_with_signals(cands, &stats, &query, &signals, RankConfig::default(), alloc).expect("rank search results");
     let core_hit = outcome.all_ranked.iter().find(|h| h.rel_path.as_str() == "core/scheduler.rs").unwrap();
     let misc_hit = outcome.all_ranked.iter().find(|h| h.rel_path.as_str() == "misc/scheduler.rs").unwrap();
     assert!(
@@ -2202,14 +2221,10 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
 
     // 4. Quoted `author:"Jane Doe"` evaluates against PDF author metadata, NOT document body text!
     let cq_auth = CompiledQuery::from_cli_str(r#"author:"Jane Doe""#, false, &[], alloc).expect("author phrase");
-    let mut author_jane = OwnString::new_in(alloc);
-    let _ = author_jane.try_push_str("Jane Doe");
-    let mut author_other = OwnString::new_in(alloc);
-    let _ = author_other.try_push_str("John Smith");
-    let mut empty_txt = OwnString::new_in(alloc);
-    let _ = empty_txt.try_push_str("unrelated body text");
-    let mut mention_txt = OwnString::new_in(alloc);
-    let _ = mention_txt.try_push_str("body mentions Jane Doe");
+    let author_jane = s("Jane Doe", alloc);
+    let author_other = s("John Smith", alloc);
+    let empty_txt = s("unrelated body text", alloc);
+    let mention_txt = s("body mentions Jane Doe", alloc);
     let pdf_match = bfind_extract::PdfDoc {
         title: None,
         author: Some(author_jane),
@@ -2217,7 +2232,7 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
         keywords: None,
         page_count: 1,
         text: empty_txt,
-        warnings: OwnVec::new_in(alloc),
+        warnings: blaze_own::FixedVec::new(),
     };
     let pdf_nonmatch = bfind_extract::PdfDoc {
         title: None,
@@ -2226,7 +2241,7 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
         keywords: None,
         page_count: 1,
         text: mention_txt,
-        warnings: OwnVec::new_in(alloc),
+        warnings: blaze_own::FixedVec::new(),
     };
     let ctx_yes = DocEvalContext {
         is_dir: false,
@@ -2259,7 +2274,10 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
     let mut builder = IndexBuilder::new([7u8; 32], default_test_index_cfg(), 1000, alloc);
     let mut ext = TrigramExtractor::new();
     let mut tris = OwnVec::new_in(alloc);
-    let _ = ext.extract_into(b"this file contains mesage typo", &mut tris);
+    assert!(matches!(
+        ext.extract_into(b"this file contains mesage typo", &mut tris),
+        ExtractOutcome::Indexed(_)
+    ));
     builder.add_file_with_trigrams(
         FileInput {
             rel_path: "notes.txt",
@@ -2318,7 +2336,7 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
             );
         }
         if let Some(c) = make_file_cand(path, "demo", 2, body, q_phrase, &mut stats, alloc) {
-            let _ = cands.try_push(c);
+            cands.push(c);
         }
     }
 
@@ -2331,10 +2349,10 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
     assert_eq!(scan_semi.phrase_hits, 0, "newline/semicolon separation must not match phrase");
 
     if let Some(c) = make_file_cand("src/noise_cool.rs", "demo", 2, b"let cool = 42;\n", q_phrase, &mut stats, alloc) {
-        let _ = cands.try_push(c);
+        cands.push(c);
     }
     if let Some(c) = make_file_cand("src/noise_scattered.rs", "demo", 2, scattered, q_phrase, &mut stats, alloc) {
-        let _ = cands.try_push(c);
+        cands.push(c);
     }
 
     let outcome = rank_and_diversify(
@@ -2343,7 +2361,7 @@ fn identifier_styles_match_this_is_cool_phrase_content_path_and_rank() {
         q_phrase,
         RankConfig { max_per_project: 20, ..RankConfig::default() },
         alloc,
-    );
+    ).expect("rank search results");
     // All 6 identifier-style files must have `has_phrase == true`, `has_exact_token == true`,
     // `!prefix_only`, and rank strictly above both distractors!
     assert!(outcome.top_results.len() >= 8);
@@ -2510,11 +2528,11 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
         case_sensitive: false,
     };
     assert!(eval_query_on_doc(&cq_fn, &ctx_fn));
-    assert_eq!(find_matching_symbols(&cq_fn, syms_snake.as_slice(), 4, alloc).len(), 1);
+    assert_eq!(find_matching_symbols(&cq_fn, syms_snake.as_slice(), 4, alloc).expect("test allocation").len(), 1);
 
     // 5. Highlighting spans cover the full cross-style identifier!
     for sample in ["struct ThisIsCool {}", "fn this_is_cool() {}", "const THIS_IS_COOL = 1;"] {
-        let spans_phrase = collect_highlight_spans(sample, &["this is cool"], false, alloc);
+        let spans_phrase = collect_highlight_spans(sample, &["this is cool"], false, alloc).expect("test allocation");
         assert_eq!(spans_phrase.len(), 1, "expected 1 merged highlight span for phrase on `{sample}`");
         let (s, e) = spans_phrase[0];
         let highlighted = &sample[s..e];
@@ -2523,7 +2541,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
             "unexpected highlighted slice `{highlighted}` in `{sample}`"
         );
 
-        let spans_camel = collect_highlight_spans(sample, &["ThisIsCool"], false, alloc);
+        let spans_camel = collect_highlight_spans(sample, &["ThisIsCool"], false, alloc).expect("test allocation");
         assert_eq!(spans_camel.len(), 1, "expected 1 highlight span for `ThisIsCool` on `{sample}`");
     }
 

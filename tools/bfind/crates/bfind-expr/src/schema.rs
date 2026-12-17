@@ -7,7 +7,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Kind, Shape, ShapeError, Value};
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AllocFailure, Box as OwnBox, Refused, SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::engine::DEFAULT_RRF_K;
 
 use crate::ast::{
@@ -15,7 +15,7 @@ use crate::ast::{
     string_from_str,
 };
 use crate::error::{ParseError, SchemaError, TabSyntaxError};
-use crate::parser::{normalize_ext, parse_query_str};
+use crate::parser::parse_query_str;
 use crate::range::{
     RangeFilter, parse_depth_range, parse_dimension_range, parse_duration_range, parse_mtime_range,
     parse_pages_range, parse_resolution_range, parse_size_range,
@@ -25,6 +25,18 @@ use crate::range::{
 enum LocalErr<'a, A: Allocator> {
     Shape(ShapeError<A>),
     Schema(SchemaError<'a>),
+}
+
+impl<A: Allocator> From<AllocFailure> for LocalErr<'_, A> {
+    fn from(source: AllocFailure) -> Self {
+        Self::Schema(SchemaError::Allocation(source))
+    }
+}
+
+impl<A: Allocator, T> From<Refused<T>> for LocalErr<'_, A> {
+    fn from(refused: Refused<T>) -> Self {
+        Self::from(refused.why)
+    }
 }
 
 impl<A: Allocator> From<ShapeError<A>> for LocalErr<'_, A> {
@@ -98,7 +110,11 @@ fn cursor_path<'a, A: Allocator + Clone>(
     alloc: SharedAlloc<'a>,
 ) -> OwnString<SharedAlloc<'a>> {
     let mut out = OwnString::new_in(alloc);
-    let _ = cursor.at().write_into(&mut out);
+    // Owned strings implement infallible fmt::Write. Keep the original parse
+    // error without a path if a path formatter itself rejects the value.
+    if cursor.at().write_into(&mut out).is_err() {
+        out.truncate(0);
+    }
     out
 }
 
@@ -126,7 +142,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
             if !c.is_null() {
                 let text = c.text()?;
                 let expr = parse_query_str(text, alloc).map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(expr);
+                clauses.try_push(expr)?;
             }
         }
 
@@ -148,27 +164,27 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
         // Boolean clause arrays: `must`, `should`, `must_not`.
         if let Some(c) = f.cursor_opt("must")? {
             if !c.is_null() {
-                decode_expr_list(&c, alloc, &mut clauses)?;
+                decode_expr_list(&c, alloc, |expr| Ok(clauses.try_push(expr)?))?;
             }
         }
 
         if let Some(c) = f.cursor_opt("should")? {
             if !c.is_null() {
                 let mut should_items = OwnVec::new_in(alloc);
-                decode_expr_list(&c, alloc, &mut should_items)?;
+                decode_expr_list(&c, alloc, |expr| Ok(should_items.try_push(expr)?))?;
                 if !should_items.is_empty() {
-                    let _ = clauses.try_push(QueryExpr::or(should_items, alloc));
+                    clauses.try_push(QueryExpr::try_or(should_items, alloc)?)?;
                 }
             }
         }
 
         if let Some(c) = f.cursor_opt("must_not")? {
             if !c.is_null() {
-                let mut neg_items = OwnVec::new_in(alloc);
-                decode_expr_list(&c, alloc, &mut neg_items)?;
-                for item in neg_items {
-                    let _ = clauses.try_push(QueryExpr::not(item, alloc));
-                }
+                decode_expr_list(&c, alloc, |expr| {
+                    let inner = OwnBox::try_new_in(expr, alloc)?;
+                    clauses.try_push(QueryExpr::Not(inner))?;
+                    Ok(())
+                })?;
             }
         }
 
@@ -212,7 +228,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
             if let Some(c) = f.cursor_opt(key)? {
                 if !c.is_null() {
                     if let Some(expr) = decode_field_filter(&c, field_kind, alloc)? {
-                        let _ = clauses.try_push(expr);
+                        clauses.try_push(expr)?;
                     }
                 }
             }
@@ -222,35 +238,35 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
         if let Some(c) = f.cursor_opt("size")? {
             if !c.is_null() {
                 let r = parse_size_range(c.text()?, 0).map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Size(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Size(r)))?;
             }
         }
 
         if let Some(c) = f.cursor_opt("mtime")? {
             if !c.is_null() {
                 let r = parse_mtime_range(c.text()?, 0).map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Mtime(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Mtime(r)))?;
             }
         }
 
         if let Some(c) = f.cursor_opt("depth")? {
             if !c.is_null() {
                 let r = parse_depth_range(c.text()?, 0).map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Depth(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Depth(r)))?;
             }
         }
 
         if let Some(c) = f.cursor_opt("duration")? {
             if !c.is_null() {
                 let r = parse_duration_range(c.text()?, 0).map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Duration(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Duration(r)))?;
             }
         }
 
         if let Some(c) = f.cursor_opt("res")? {
             if !c.is_null() {
                 let r = parse_resolution_range(c.text()?, 0).map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Resolution(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Resolution(r)))?;
             }
         }
 
@@ -258,7 +274,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
             if !c.is_null() {
                 let r =
                     parse_dimension_range(c.text()?, 0, "width").map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Width(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Width(r)))?;
             }
         }
 
@@ -266,14 +282,14 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
             if !c.is_null() {
                 let r = parse_dimension_range(c.text()?, 0, "height")
                     .map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Height(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Height(r)))?;
             }
         }
 
         if let Some(c) = f.cursor_opt("pages")? {
             if !c.is_null() {
                 let r = parse_pages_range(c.text()?, 0).map_err(|e| expr_err(&c, e, alloc))?;
-                let _ = clauses.try_push(QueryExpr::Range(RangeFilter::Pages(r)));
+                clauses.try_push(QueryExpr::Range(RangeFilter::Pages(r)))?;
             }
         }
 
@@ -288,7 +304,7 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
                         alloc,
                     ));
                 }
-                let _ = clauses.try_push(QueryExpr::SimilarTo { path: string_from_str(trimmed, alloc) });
+                clauses.try_push(QueryExpr::SimilarTo { path: string_from_str(trimmed, alloc) })?;
             }
         }
 
@@ -313,25 +329,25 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
     // onto each RRF branch so mandatory exclusions and filters apply identically across all branches.
     if !branches.is_empty() && !clauses.is_empty() {
         for branch in branches.as_mut_slice().iter_mut() {
-            let mut combined = OwnVec::with_capacity_in(1 + clauses.len().min(4096), alloc);
+            let mut combined = OwnVec::try_with_capacity_in(1 + clauses.len().min(4096), alloc)?;
             let orig = core::mem::replace(&mut branch.expr, QueryExpr::And(OwnVec::new_in(alloc)));
-            combined.push(orig);
+            combined.try_push(orig)?;
             for clause in clauses.iter() {
-                combined.push(clause.clone_in(alloc));
+                combined.try_push(clause.clone_in(alloc))?;
             }
-            branch.expr = QueryExpr::and(combined, alloc);
+            branch.expr = QueryExpr::try_and(combined, alloc)?;
         }
     }
 
     if !branch_or_exprs.is_empty() {
-        let _ = clauses.try_push(QueryExpr::or(branch_or_exprs, alloc));
+        clauses.try_push(QueryExpr::try_or(branch_or_exprs, alloc)?)?;
     }
 
     if clauses.is_empty() && branches.is_empty() {
         return Err(LocalErr::Schema(SchemaError::EmptyQuery));
     }
 
-    Ok(ParsedQuery { expr: QueryExpr::and(clauses, alloc), hints, branches, rrf_k })
+    Ok(ParsedQuery { expr: QueryExpr::try_and(clauses, alloc)?, hints, branches, rrf_k })
 }
 
 fn decode_branches<'a, A: Allocator + Clone>(
@@ -343,14 +359,14 @@ fn decode_branches<'a, A: Allocator + Clone>(
     match cursor.value() {
         Value::Map(_) => {
             let (branch, dup_expr) = decode_single_branch(cursor, alloc)?;
-            let _ = out.try_push(branch);
-            let _ = out_or_exprs.try_push(dup_expr);
+            out.try_push(branch)?;
+            out_or_exprs.try_push(dup_expr)?;
             Ok(())
         }
         Value::List(_) => cursor.each(|item| {
             let (branch, dup_expr) = decode_single_branch(&item, alloc)?;
-            let _ = out.try_push(branch);
-            let _ = out_or_exprs.try_push(dup_expr);
+            out.try_push(branch)?;
+            out_or_exprs.try_push(dup_expr)?;
             Ok(())
         }),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Text(_) => {
@@ -392,19 +408,17 @@ fn decode_single_branch<'a, A: Allocator + Clone>(
 fn decode_expr_list<'a, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
     alloc: SharedAlloc<'a>,
-    out: &mut OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+    mut emit: impl FnMut(QueryExpr<'a>) -> Result<(), LocalErr<'a, A>>,
 ) -> Result<(), LocalErr<'a, A>> {
     match cursor.value() {
         Value::Text(s) => {
             let expr = parse_query_str(s.as_str(), alloc).map_err(|e| expr_err(cursor, e, alloc))?;
-            let _ = out.try_push(expr);
-            Ok(())
+            emit(expr)
         }
         Value::List(_) => cursor.each(|item| {
             let text = item.text()?;
             let expr = parse_query_str(text, alloc).map_err(|e| expr_err(&item, e, alloc))?;
-            let _ = out.try_push(expr);
-            Ok(())
+            emit(expr)
         }),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => {
             Err(LocalErr::Shape(cursor.expected(Kind::List)))
@@ -420,12 +434,12 @@ fn decode_phrases<'a, A: Allocator + Clone>(
     match cursor.value() {
         Value::Text(_) | Value::Map(_) => {
             let expr = decode_single_phrase(cursor, alloc)?;
-            let _ = out.try_push(expr);
+            out.try_push(expr)?;
             Ok(())
         }
         Value::List(_) => cursor.each(|item| {
             let expr = decode_single_phrase(&item, alloc)?;
-            let _ = out.try_push(expr);
+            out.try_push(expr)?;
             Ok(())
         }),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {
@@ -479,12 +493,12 @@ fn decode_regexes<'a, A: Allocator + Clone>(
     match cursor.value() {
         Value::Text(_) | Value::Map(_) => {
             let expr = decode_single_regex(cursor, alloc)?;
-            let _ = out.try_push(expr);
+            out.try_push(expr)?;
             Ok(())
         }
         Value::List(_) => cursor.each(|item| {
             let expr = decode_single_regex(&item, alloc)?;
-            let _ = out.try_push(expr);
+            out.try_push(expr)?;
             Ok(())
         }),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {
@@ -536,12 +550,12 @@ fn decode_field_filter<'a, A: Allocator + Clone>(
     match cursor.value() {
         Value::Text(_) => {
             let item = decode_field_atom(cursor, field, alloc)?;
-            let _ = alts.try_push(item);
+            alts.try_push(item)?;
         }
         Value::List(_) => {
             cursor.each::<LocalErr<'a, A>>(|c| {
                 let item = decode_field_atom(&c, field, alloc)?;
-                let _ = alts.try_push(item);
+                alts.try_push(item)?;
                 Ok(())
             })?;
         }
@@ -554,7 +568,8 @@ fn decode_field_filter<'a, A: Allocator + Clone>(
         return Ok(None);
     }
 
-    Ok(Some(QueryExpr::field(field, QueryExpr::or(alts, alloc), alloc)))
+    let inner = OwnBox::try_new_in(QueryExpr::try_or(alts, alloc)?, alloc)?;
+    Ok(Some(QueryExpr::Field { field, inner }))
 }
 
 fn decode_field_atom<'a, A: Allocator + Clone>(
@@ -578,7 +593,7 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
             Ok(QueryExpr::term(kind.as_str(), 0, 1.0, alloc))
         }
         FieldKind::Ext => {
-            let norm = normalize_ext(trimmed, alloc);
+            let norm = trimmed.trim_start_matches('.');
             if norm.is_empty() {
                 return Err(expr_err(
                     cursor,
@@ -586,7 +601,11 @@ fn decode_field_atom<'a, A: Allocator + Clone>(
                     alloc,
                 ));
             }
-            Ok(QueryExpr::term(norm.as_str(), 0, 1.0, alloc))
+            let mut term = QueryExpr::try_term(norm, 0, 1.0, alloc)?;
+            if let QueryExpr::Term { raw, .. } = &mut term {
+                raw.as_mut_str().make_ascii_lowercase();
+            }
+            Ok(term)
         }
         FieldKind::Name | FieldKind::Dir | FieldKind::Path | FieldKind::Lang | FieldKind::Sym
         | FieldKind::Fn | FieldKind::Struct | FieldKind::Enum | FieldKind::Trait | FieldKind::Impl

@@ -104,12 +104,16 @@ fn verify_1d_launch(
     entry: &gpu::EntryDesc,
     count: usize,
     output_len: usize,
-) -> Result<LaunchProof, DispatchError> {
+) -> Result<(LaunchProof, u32), DispatchError> {
     if output_len < count {
         return Err(DispatchError::OutputTooSmall { required: count, actual: output_len });
     }
-    let n = count.narrow::<u32>().map_err(|_| DispatchError::DocumentCountOverflow { count })?;
-    Ok(check_launch_entry_covered(entry, Grid::cover(n, WORKGROUP_SIZE), count, output_len)?)
+    // Retain the original usize in the public overflow diagnostic.
+    let Ok(n) = count.narrow::<u32>() else {
+        return Err(DispatchError::DocumentCountOverflow { count });
+    };
+    let proof = check_launch_entry_covered(entry, Grid::cover(n, WORKGROUP_SIZE), count, output_len)?;
+    Ok((proof, n))
 }
 
 /// Check the grid before reserving or initializing a potentially oversized output.
@@ -135,7 +139,7 @@ pub fn dispatch_cosine_batch(
     scores: &mut [f32],
 ) -> Result<LaunchProof, DispatchError> {
     let count = batch_count("docs", docs.len(), COSINE_LANES)?;
-    let proof = verify_1d_launch(&cosine_similarity_64::ENTRY, count, scores.len())?;
+    let (proof, _) = verify_1d_launch(&cosine_similarity_64::ENTRY, count, scores.len())?;
     let raw_out = RawOut::from_slice(scores);
     dispatch_compute(proof.grid(), |t| cosine_similarity_64(t, query, docs, raw_out))?;
     Ok(proof)
@@ -166,8 +170,7 @@ pub fn dispatch_trigram_filter(
 ) -> Result<LaunchProof, DispatchError> {
     let count = batch_count("docs", docs.len(), BLOOM_WORDS_UVEC4)?;
     let clauses_len = clause_count(clauses)?;
-    let proof = verify_1d_launch(&trigram_bloom_filter::ENTRY, count, matches.len())?;
-    let n = count.narrow::<u32>().map_err(|_| DispatchError::DocumentCountOverflow { count })?;
+    let (proof, n) = verify_1d_launch(&trigram_bloom_filter::ENTRY, count, matches.len())?;
     let params = uvec4(clauses_len, n, 0, 0);
     let raw_out = RawOut::from_slice(matches);
     dispatch_compute(proof.grid(), |t| trigram_bloom_filter(t, &params, docs, clauses, raw_out))?;
@@ -194,7 +197,7 @@ pub fn dispatch_bm25_batch(
     doc_stats: &[Vec4],
     scores: &mut [f32],
 ) -> Result<LaunchProof, DispatchError> {
-    let proof = verify_1d_launch(&bm25_batch_score::ENTRY, doc_stats.len(), scores.len())?;
+    let (proof, _) = verify_1d_launch(&bm25_batch_score::ENTRY, doc_stats.len(), scores.len())?;
     let raw_out = RawOut::from_slice(scores);
     dispatch_compute(proof.grid(), |t| bm25_batch_score(t, params, doc_stats, raw_out))?;
     Ok(proof)

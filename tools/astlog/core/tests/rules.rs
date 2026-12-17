@@ -47,7 +47,14 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            // The directory may already be gone. Never panic twice during unwinding.
+            assert!(
+                error.kind() == std::io::ErrorKind::NotFound || std::thread::panicking(),
+                "failed to remove {}: {error}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -276,8 +283,10 @@ fn f() -> std::io::Result<()> {
     // 25 pure core `use` lines + 3 qualified sites in `f()` = 28 findings, all warnings.
     assert_eq!(found.len(), 28, "unexpected findings: {found:?}");
     assert!(found.iter().all(|f| f.rule == "std-to-core" && f.severity == astlog_core::Severity::Warning));
-    let [rewritten]: [astlog_core::FileRewrite; 1] =
-        analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    let [rewritten]: [astlog_core::FileRewrite; 1] = analysis
+        .rewritten()
+        .try_into()
+        .map_err(|files: Vec<_>| format!("expected one rewritten file, got {}", files.len()))?;
     assert_eq!(rewritten.content, expected);
     Ok(())
 }
@@ -309,8 +318,10 @@ fn scan<'a>(hay: &'a [u8]) -> (bstd::search::Memchr<'a>, bstd::search::memmem::F
 }
 ";
     let (_dir, analysis) = analyze_inline("bstd-dropin-batteries", dropin_input)?;
-    let [rewritten]: [astlog_core::FileRewrite; 1] =
-        analysis.rewritten().try_into().map_err(|_| "expected 1 rewritten file")?;
+    let [rewritten]: [astlog_core::FileRewrite; 1] = analysis
+        .rewritten()
+        .try_into()
+        .map_err(|files: Vec<_>| format!("expected one rewritten file, got {}", files.len()))?;
     assert_eq!(rewritten.content, dropin_expected);
 
     // 2. Lint-only batteries and non-drop-in imports emit warnings with ZERO edits.

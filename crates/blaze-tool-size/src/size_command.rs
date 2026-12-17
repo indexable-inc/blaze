@@ -7,6 +7,7 @@ use core::cmp::{Ordering, Reverse};
 use core::fmt::Write as _;
 
 use blaze_own::cap::{String, Vec};
+use blaze_own::fixed::FixedString;
 use blaze_own::{Alloc, DropWith, Heap};
 use blaze_report::frame::{self, Background, Caps, Choice, Colour, Form};
 use blaze_report::palette::{Depth, Ground, Token};
@@ -219,23 +220,33 @@ fn number<'a>(n: u64) -> Value<Alloc<'a>> {
 }
 
 fn encode_json<'a>(value: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<blaze_own::String<Alloc<'a>>, CliError> {
-    let json = bstd::json::to_string_in(value, bstd::json::WriteOptions::COMPACT, alloc)
-        .map_err(|_| CliError::Text { what: "blaze size: could not encode JSON" })?;
+    let mut json = bstd::json::to_string_in(value, bstd::json::WriteOptions::COMPACT, alloc)
+        .map_err(|err| CliError::context("blaze size: could not encode JSON", err))?;
     // Keep literal drawing characters out even when a user-controlled symbol contains them.
     // Escaping them leaves the JSON values unchanged on a baseline round trip.
-    if !json.chars().any(|ch| matches!(ch, '\u{2500}'..='\u{257f}')) {
+    let drawing = |ch: char| matches!(ch, '\u{2500}'..='\u{257f}');
+    let Some(start) = json.find(drawing) else {
         return Ok(json);
-    }
-    let mut escaped = blaze_own::String::new_in(alloc);
-    for ch in json.chars() {
-        if matches!(ch, '\u{2500}'..='\u{257f}') {
-            write!(escaped, "\\u{:04x}", u32::from(ch))
-                .map_err(|_| CliError::Text { what: "blaze size: could not escape JSON" })?;
-        } else {
-            escaped.push(ch);
+    };
+    // Keep the serializer's unchanged prefix and escape only the affected suffix.
+    let mut escaped = guard(String::new(), alloc);
+    let tail = json.get(start..).ok_or(CliError::Text { what: "blaze size: invalid JSON character boundary" })?;
+    let escape_error = |err| CliError::context("blaze size: could not escape JSON", err);
+    with alloc = alloc {
+        for ch in tail.chars() {
+            if drawing(ch) {
+                let mut code = FixedString::<6>::new();
+                write!(code, "\\u{:04x}", u32::from(ch))
+                    .map_err(|err| CliError::context("blaze size: could not format JSON escape", err))?;
+                escaped.0.try_push_str(code.as_str()).map_err(escape_error)?;
+            } else {
+                escaped.0.try_push(ch).map_err(escape_error)?;
+            }
         }
     }
-    Ok(escaped)
+    json.truncate(start);
+    json.try_push_str(escaped.as_str()).map_err(escape_error)?;
+    Ok(json)
 }
 
 fn report_rows_json<'a>(rows: &[Row], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
@@ -491,7 +502,8 @@ fn read_input<T>(
         return Err(CliError::Usage("blaze size: expected a regular input file"));
     }
     let oversized = || CliError::Text { what: "blaze size: input exceeds this machine's address space" };
-    let size = usize::try_from(before.look.len).map_err(|_| oversized())?;
+    let size = usize::try_from(before.look.len)
+        .map_err(|err| CliError::context("blaze size: input length exceeds address space", err))?;
     if size > limit {
         let what = if limit == MAX_BINARY_BYTES {
             "blaze size: binary exceeds the 1 GiB input limit"
@@ -504,7 +516,7 @@ fn read_input<T>(
     // This command reads arbitrary binaries, which can exceed the normal request frame.
     // The input bytes die as soon as the parser has copied the names it needs.
     let input = Frame::with_reserve(reserve, Tag::Other)
-        .map_err(|_| CliError::Text { what: "blaze size: could not reserve input memory" })?;
+        .map_err(|err| CliError::context("blaze size: could not reserve input memory", err))?;
     let mut bytes = Bytes::new_in(&input, "blaze size input");
     if dir.read_range_confined(cx, path, 0, size + 1, &mut bytes)? != size
         || bytes.len() != size || dir.look(cx, path)? != before
@@ -565,7 +577,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
             human_text = match &change {
                 Some(change) => render_diff_human(change, caps, alloc),
                 None => render_size_human(&report.0, caps, alloc),
-            }.map_err(|_| CliError::Text { what: "blaze size: could not format report" })?;
+            }.map_err(|err| CliError::context("blaze size: could not format report", err))?;
             human_text.as_str()
         }
     };

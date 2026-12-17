@@ -19,7 +19,9 @@ use blaze_codemod::{
     RuleKind, StringMatch, apply_rule_to_file_in, format_plan_json_into,
     format_plan_text_into, validate_rule,
 };
-use blaze_own::{Alloc, Erased, Heap, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::String as CapString;
+use blaze_own::{Alloc, Erased, Heap};
+use blaze_tool_rt::guarded::{Scratch, guard};
 use bstd::Cx;
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
@@ -62,12 +64,15 @@ pub(crate) fn command(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let frame = cx.frame();
-    let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len().min(64), frame);
-    argv.extend(args.each());
     let erased = Erased::new(frame);
     let frame_alloc = erased.handle();
+    let argv = with alloc = frame_alloc {
+        let mut argv = Scratch::with_capacity(args.len().saturating_sub(1));
+        argv.extend_from_iter(args.each().skip(1));
+        argv
+    };
 
-    let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), frame_alloc) {
+    let parsed = match parse_in(&BLAZE_APP, argv.as_slice(), frame_alloc) {
         Ok(ParseOutcome::Matched(m)) => m,
         Ok(ParseOutcome::Help { .. }) => {
             let help = blaze_tool_rt::entry::render_help(cx, Some("codemod"), out.is_terminal())
@@ -109,32 +114,36 @@ pub(crate) fn command(
             "`blaze codemod`: cannot reserve planning memory: {err}"
         )))
     })?;
-    let mut plans = OwnVec::new_in(heap_alloc);
-    let mut sources = OwnVec::new_in(heap_alloc);
+    let mut plans = with alloc = heap_alloc { Scratch::new() };
+    let mut sources = with alloc = heap_alloc { Scratch::new() };
     let mut raw_buf = Bytes::new_in(frame, "codemod source");
-    let mut candidates: OwnVec<Path, Alloc<'static>> = OwnVec::new_in(heap_alloc);
+    let mut candidates = with alloc = heap_alloc { Scratch::new() };
     let (dir, prefix) = match scope {
         TargetScope::SingleFile { dir, rel, display_prefix } => {
-            candidates.push(rel);
+            with alloc = heap_alloc { candidates.push(rel); }
             (dir, display_prefix)
         }
         TargetScope::Walk { dir, start, display_prefix } => {
             let in_tests = target_arg.is_some_and(|path| path.split('/').any(|p| p == "tests"));
-            collect_rs_files(
-                cx, &dir, start.as_ref(), skip_tests, skip_tests && in_tests, frame, &mut candidates,
-            )?;
+            with alloc = heap_alloc {
+                collect_rs_files(
+                    cx, &dir, start.as_ref(), skip_tests, skip_tests && in_tests, frame, &mut candidates,
+                )?;
+            }
             (dir, display_prefix)
         }
     };
 
     for rel in candidates.as_slice() {
         crate::check_cancelled()?;
-        let mut joined = OwnString::new_in(heap_alloc);
+        let mut joined = guard(CapString::new(), heap_alloc);
         let display = match prefix {
             Some(pre) => {
-                joined.push_str(pre);
-                joined.push('/');
-                joined.push_str(rel.as_str());
+                with alloc = heap_alloc {
+                    joined.0.push_str(pre);
+                    joined.0.push('/');
+                    joined.0.push_str(rel.as_str());
+                }
                 joined.as_str()
             }
             None => rel.as_str(),
@@ -155,16 +164,16 @@ pub(crate) fn command(
         if let Some(plan) = plan {
             if apply {
                 if src == plan.rewritten.as_str() {
-                    sources.push(None);
+                    with alloc = heap_alloc { sources.push(None); }
                 } else if original.mode & 0o111 != 0 {
                     return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
                         "`blaze codemod`: cannot preserve executable mode on `{display}`"
                     ))));
                 } else {
-                    sources.push(Some((rel.clone(), original, blake3(src.as_bytes()))));
+                    with alloc = heap_alloc { sources.push(Some((rel.clone(), original, blake3(src.as_bytes())))); }
                 }
             }
-            plans.push(plan);
+            with alloc = heap_alloc { plans.push(plan); }
         }
     }
 
@@ -382,8 +391,8 @@ fn collect_rs_files(
     skip_tests: bool,
     skip_root: bool,
     frame: &Frame,
-    out: &mut OwnVec<Path, Alloc<'static>>,
-) -> Result<(), CliError> {
+    out: &mut Scratch<'_, Path>,
+) -> Result<(), CliError> using alloc: Alloc<'_> {
     use crate::checkout::{WalkFailure, walk_confined};
 
     walk_confined(cx, dir, start, WALK_LIMITS, frame, |path, kind, size| {
@@ -449,8 +458,11 @@ fn read_source(
             "`blaze codemod`: `{}` exceeds {MAX_FILE_BYTES}-byte safety cap", rel.as_str()
         ))));
     }
-    let expected = usize::try_from(meta.len)
-        .map_err(|_| CliError::Usage("`blaze codemod`: source length exceeds address space"))?;
+    let expected = usize::try_from(meta.len).map_err(|err| {
+        CliError::UsageText(crate::format_usage_text(&format_args!(
+            "`blaze codemod`: source length {} exceeds address space: {err}", meta.len
+        )))
+    })?;
     // One extra byte detects growth without allocating for an unbounded file.
     if dir.read_range_confined(cx, rel, 0, expected.saturating_add(1), buf)? != expected
         || buf.len() != expected

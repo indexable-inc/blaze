@@ -12,6 +12,7 @@ use core::fmt;
 use blaze_own::fixed::FixedString;
 pub(crate) use blaze_tool_rt::checkout;
 pub(crate) use blaze_tool_rt::cli_util::format_usage_text;
+use blaze_tool_rt::guarded::Scratch;
 use blaze_tool_rt::sibling::normalize_tool_argv;
 use bstd::args::{ArgList, Args};
 use bstd::entry::{Error, Exit, Os, Status};
@@ -87,10 +88,12 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     drop(io);
 
     let frame = cx.frame();
-    let mut raw: blaze_own::Vec<&str, &bstd::mem::Frame> =
-        blaze_own::Vec::with_capacity_in(args.len().min(64), frame);
-    raw.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
+    let raw = with alloc = erased.handle() {
+        let mut raw = Scratch::with_capacity(args.len().min(64));
+        raw.extend_from_iter(args.each());
+        raw
+    };
     let norm = normalize_tool_argv("codemod", &["codemod"], raw.as_slice(), erased.handle());
     if blaze_tool_rt::entry::print_version_if_requested(cx, norm.as_slice(), &out)? {
         return Ok(Status::OK);

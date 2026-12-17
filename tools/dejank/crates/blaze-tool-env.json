@@ -2,7 +2,7 @@
   "crate": "blaze-tool-env",
   "status": "clean",
   "wave": 5,
-  "last_pr": 4048,
+  "last_pr": 4192,
   "fixed": [
     {
       "pr": 3924,
@@ -35,6 +35,7 @@
       ]
     },
     {
+      "pr": 4087,
       "lane": "H216",
       "severity": "P1",
       "summary": "Keep environment state readable and bind verification to active locks.",
@@ -44,6 +45,7 @@
       ]
     },
     {
+      "pr": 4192,
       "lane": "H331",
       "severity": "P2",
       "summary": "Remove full-range indexing of empty arrays.",
@@ -64,6 +66,8 @@
     "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects.",
     "Wave-4 H176 production panic-free and Stage-0 audit hardened EnvText allocation error propagation across all commands (#4048).",
     "H216 covered lock publication, package selection and plan output. No P0 or P1 findings remain.",
-    "H252 reviewed lock publication, Git detection, active package selection and escaped plan output. No signature or listed Stage-0 issues found by inspection."
+    "H252 reviewed lock publication, Git detection, active package selection and escaped plan output. No signature or listed Stage-0 issues found by inspection.",
+    "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 9 to zero. No local compilation.",
+    "H360 P2 (src/lib.rs). Preserve environment allocation failures. Forward the environment error or allocator refusal for text, artifact, package and ledger operations."
   ]
 }

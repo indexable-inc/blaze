@@ -7,6 +7,7 @@
 use core::fmt;
 
 use blaze_own::cap::String as CapString;
+use blaze_own::fixed::FixedString;
 use blaze_own::{Alloc, Erased, Heap, SharedAlloc, Vec};
 use blaze_report::Severity;
 use blaze_report::frame::{self, Caps, Choice, FixBox, FixOption};
@@ -22,8 +23,9 @@ use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 
 use crate::CliError;
-use blaze_tool_rt::auth::{RedactedToken, resolve_opt_in_code_db_auth};
+use blaze_tool_rt::auth::{AuthError, RedactedToken, resolve_opt_in_code_db_auth};
 use blaze_tool_rt::checkout::{Checkout, checkout};
+use blaze_tool_rt::cli_util::format_usage_text;
 use blaze_tool_rt::guarded::{Guarded, Scratch, format_into, format_scratch, guard};
 
 const MAX_RESPONSE_BYTES: u32 = 8 * 1024 * 1024;
@@ -130,7 +132,8 @@ impl CodeDbQueryRequest<'_> {
         use blaze_own::String;
 
         let failed = QueryTransportError::RequestFailed;
-        let authorization = self.token.authorization_header().map_err(|_| failed)?;
+        let authorization = self.token.authorization_header()
+            .map_err(|err| QueryTransportError::detail(AuthError::Endpoint(err)))?;
         let value = authorization.as_str().strip_prefix("Authorization: ").ok_or(failed)?;
         let mut headers = Vec::with_capacity_in(3, alloc);
         for (name, value) in [
@@ -169,6 +172,13 @@ impl fmt::Debug for CodeDbQueryRequest<'_> {
 enum QueryTransportError {
     RequestFailed,
     TimedOut,
+    Detail(FixedString<160>),
+}
+
+impl QueryTransportError {
+    fn detail(err: impl fmt::Display) -> Self {
+        Self::Detail(format_usage_text(&err))
+    }
 }
 
 impl fmt::Display for QueryTransportError {
@@ -176,6 +186,7 @@ impl fmt::Display for QueryTransportError {
         match self {
             Self::RequestFailed => out.write_str("could not complete the Code DB request"),
             Self::TimedOut => out.write_str("Code DB request timed out"),
+            Self::Detail(detail) => write!(out, "Code DB request failed: {detail}"),
         }
     }
 }
@@ -250,9 +261,9 @@ impl QueryStdin for HostQueryStdin {
         let mut bytes = Scratch::new();
         let mut chunk = [0u8; 4096];
         loop {
-            let n = locked.read(&mut chunk).map_err(|_| CliError::Text {
-                what: "blaze query: failed reading expression from stdin",
-            })?;
+            let n = locked.read(&mut chunk).map_err(|err| CliError::UsageText(format_usage_text(
+                &format_args!("blaze query: failed reading expression from stdin: {err}"),
+            )))?;
             if n == 0 {
                 break;
             }
@@ -268,9 +279,9 @@ impl QueryStdin for HostQueryStdin {
                 ));
             }
         }
-        let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text {
-            what: "blaze query: stdin expression is not valid UTF-8",
-        })?;
+        let text = core::str::from_utf8(bytes.as_slice()).map_err(|err| CliError::UsageText(format_usage_text(
+            &format_args!("blaze query: stdin expression is not valid UTF-8: {err}"),
+        )))?;
         out.push_str(text);
         Ok(())
     }
@@ -293,20 +304,24 @@ impl CodeDbQueryTransport for HttpCodeDbQueryTransport {
         const TIMEOUT: Duration = Duration::from_secs(30);
         let failed = QueryTransportError::RequestFailed;
         let bound = cx.bound();
-        let timeout = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
+        let timeout = bound.remaining(TIMEOUT)
+            .map_err(QueryTransportError::detail)?;
         let shared = self.heap.shared();
         let wire = request.to_http(shared)?;
         let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
-        let tls = blaze_http::roots::system(places, self.heap.alloc()).map_err(|_| failed)?;
+        let tls = blaze_http::roots::system(places, self.heap.alloc())
+            .map_err(QueryTransportError::detail)?;
         let mut config = Config::new(ConfigOpts { tls, user_agent: "blaze-query", timeout, alloc: shared });
         config.redirects = 0;
-        let handle = Handle::spawn(Client::new(config), 1).map_err(|_| failed)?;
+        let handle = Handle::spawn(Client::new(config), 1)
+            .map_err(QueryTransportError::detail)?;
         let (tx, rx) = blaze_core::chan::unbounded();
         handle.fetch(wire, timeout, 0, &tx);
         drop(tx);
-        let wait = bound.remaining(TIMEOUT).map_err(|_| QueryTransportError::TimedOut)?;
+        let wait = bound.remaining(TIMEOUT)
+            .map_err(QueryTransportError::detail)?;
         let answer = blaze_http::mailbox::answer("Code DB query", &rx, wait)
-            .map_err(|_| QueryTransportError::TimedOut)?;
+            .map_err(QueryTransportError::detail)?;
         let Some((0, fetched)) = answer else {
             return Err(failed);
         };
@@ -316,7 +331,12 @@ impl CodeDbQueryTransport for HttpCodeDbQueryTransport {
                 Ok(CodeDbHttpResponse { status, wire_format, body })
             }
             Fetched::TimedOut => Err(QueryTransportError::TimedOut),
-            Fetched::Failed(_) => Err(failed),
+            // URLs and headers can contain credentials. Report the failure class only.
+            Fetched::Failed(error) => Err(QueryTransportError::detail(if error.kind.transient() {
+                "transient HTTP failure"
+            } else {
+                "non-retryable HTTP failure"
+            })),
         }
     }
 }
@@ -357,54 +377,57 @@ fn validate_ok_response<'a>(
     wire_format: ResponseWireFormat,
     token: &RedactedToken,
     alloc: Alloc<'_>,
-) -> Result<&'a str, &'static str> {
+) -> Result<&'a str, FixedString<160>> {
     let invalid_tab = "Code DB returned an invalid or unsafe blaze-tab response";
     let invalid_json = "Code DB returned an invalid or unsafe JSON response";
-    let most_bytes = usize::try_from(MAX_RESPONSE_BYTES).map_err(|_| match format {
-        ExecOutputFormat::BlazeTab => invalid_tab,
-        ExecOutputFormat::Json => invalid_json,
-    })?;
+    // A JSON error can include an untrusted input character. Only expose its offset.
+    let malformed_json = |err: bstd::json::Error| {
+        format_usage_text(&format_args!("{invalid_json} at byte {}", err.at))
+    };
+    let most_bytes = usize::try_from(MAX_RESPONSE_BYTES)
+        .map_err(|err| format_usage_text(&format_args!("Code DB response limit does not fit usize: {err}")))?;
 
     match format {
         ExecOutputFormat::BlazeTab => {
             if wire_format != ResponseWireFormat::BlazeTab || bytes.len() > most_bytes {
-                return Err(invalid_tab);
+                return Err(format_usage_text(&invalid_tab));
             }
-            let text = core::str::from_utf8(bytes).map_err(|_| invalid_tab)?;
+            let text = core::str::from_utf8(bytes)
+                .map_err(|err| format_usage_text(&format_args!("{invalid_tab}: {err}")))?;
             if token.appears_in(text) || has_unsafe_tab_control(text) {
-                return Err(invalid_tab);
+                return Err(format_usage_text(&invalid_tab));
             }
             Ok(text)
         }
         ExecOutputFormat::Json => {
             if wire_format != ResponseWireFormat::Json {
-                return Err(invalid_json);
+                return Err(format_usage_text(&invalid_json));
             }
             let limits = Limits { most_bytes, ..Limits::DEFAULT };
-            let mut reader = Reader::new_in(bytes, limits, alloc).map_err(|_| invalid_json)?;
+            let mut reader = Reader::new_in(bytes, limits, alloc).map_err(malformed_json)?;
             let text = reader.text();
             // JSON permits bare CR as whitespace, but stdout would overwrite the current line.
             if token.appears_in(text)
                 || has_unsafe_control(text)
                 || text.split('\r').skip(1).any(|tail| !tail.starts_with('\n'))
             {
-                return Err(invalid_json);
+                return Err(format_usage_text(&invalid_json));
             }
-            let Some(first) = reader.next().map_err(|_| invalid_json)? else {
-                return Err(invalid_json);
+            let Some(first) = reader.next().map_err(malformed_json)? else {
+                return Err(format_usage_text(&invalid_json));
             };
             if !matches!(first.event, Event::StartMap) {
-                return Err(invalid_json);
+                return Err(format_usage_text(&invalid_json));
             }
             let mut pending_ok = false;
             let mut saw_ok_true = false;
             // Str::decode_into takes the JSON crate's allocator-backed output buffer.
             let mut decoded = blaze_own::String::new_in(alloc);
-            while let Some(item) = reader.next().map_err(|_| invalid_json)? {
+            while let Some(item) = reader.next().map_err(malformed_json)? {
                 // Reader validates syntax but does not detect duplicate keys.
                 if pending_ok {
                     if saw_ok_true || !matches!(item.event, Event::Bool(true)) {
-                        return Err(invalid_json);
+                        return Err(format_usage_text(&invalid_json));
                     }
                     saw_ok_true = true;
                 }
@@ -415,7 +438,7 @@ fn validate_ok_response<'a>(
                         decoded.clear();
                         value.decode_into(&mut decoded);
                         if token.appears_in(decoded.as_str()) || has_unsafe_control(decoded.as_str()) {
-                            return Err(invalid_json);
+                            return Err(format_usage_text(&invalid_json));
                         }
                         pending_ok = reader.depth() == 1 && decoded.as_str() == "ok";
                     }
@@ -424,7 +447,7 @@ fn validate_ok_response<'a>(
                             decoded.clear();
                             value.decode_into(&mut decoded);
                             if token.appears_in(decoded.as_str()) || has_unsafe_control(decoded.as_str()) {
-                                return Err(invalid_json);
+                                return Err(format_usage_text(&invalid_json));
                             }
                         }
                     }
@@ -432,7 +455,7 @@ fn validate_ok_response<'a>(
                 }
             }
             if !saw_ok_true {
-                return Err(invalid_json);
+                return Err(format_usage_text(&invalid_json));
             }
             Ok(text)
         }
@@ -667,9 +690,9 @@ fn read_script_file(
             "blaze query: script file exceeds the 32 KiB Code DB expression limit",
         ));
     }
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text {
-        what: "blaze query: script file is not valid UTF-8",
-    })?;
+    let text = core::str::from_utf8(bytes.as_slice()).map_err(|err| CliError::UsageText(format_usage_text(
+        &format_args!("blaze query: script file is not valid UTF-8: {err}"),
+    )))?;
     out.push_str(text);
     Ok(())
 }
@@ -766,9 +789,11 @@ fn command_with_transport_and_stdin(
         ExecOutputFormat::BlazeTab
     };
 
-    let fuel = parsed
-        .opt_parse::<u64>("fuel")
-        .map_err(|_| CliError::Usage("blaze query: --fuel must be an integer between 1 and 100000"))?;
+    // Parse locally so diagnostics preserve the integer error without echoing the argument.
+    let fuel = parsed.opt("fuel").map(str::parse::<u64>).transpose()
+        .map_err(|err| CliError::UsageText(format_usage_text(&format_args!(
+            "blaze query: --fuel must be an integer between 1 and 100000: {err}",
+        ))))?;
     if fuel.is_some_and(|limit| limit == 0 || limit > MAX_EXEC_FUEL) {
         return Err(CliError::Usage(
             "blaze query: --fuel must be an integer between 1 and 100000",
@@ -821,7 +846,9 @@ fn command_with_transport_and_stdin(
         &ExecRequestSpec { expr, format, fuel, branch, snap_id },
         Writer::new_in(&mut body, alloc),
     )
-    .map_err(|_| CliError::Text { what: "blaze query: could not encode the request" })?;
+    .map_err(|err| CliError::UsageText(format_usage_text(
+        &format_args!("blaze query: could not encode the request: {err:?}"),
+    )))?;
     let url = format_scratch(alloc, format_args!("{origin}/_codedb/v1/orgs/{org}/exec"));
     let request = CodeDbQueryRequest { url: url.0.as_str(), body: body.as_str(), format, token };
 

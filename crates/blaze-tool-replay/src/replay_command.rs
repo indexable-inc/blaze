@@ -20,6 +20,7 @@ use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::CliError;
+use blaze_tool_rt::cli_util::format_usage_text;
 use blaze_tool_rt::guarded::guard;
 
 const DEFAULT_INSPECT_LIMIT: usize = 64;
@@ -64,7 +65,7 @@ fn trace_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<
     };
     let dir = fs
         .home(cx, root, &Path::new(folder)?)
-        .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
+        .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
     Ok((dir, Path::new(leaf)?))
 }
 
@@ -75,18 +76,19 @@ fn read_trace<T>(
     decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
     // A contiguous byte slice and the driver's extra EOF probe must fit in isize.
-    let too_large = || CliError::Text { what: "blaze replay: trace exceeds this machine's address space" };
     let before = dir.look(cx, path)?;
     if before.look.kind != bstd::fs::EntryKind::File {
         return Err(CliError::Usage("blaze replay: expected a regular trace file"));
     }
-    let size = usize::try_from(before.look.len).map_err(|_| too_large())?;
+    let size = usize::try_from(before.look.len).map_err(|err| CliError::UsageText(format_usage_text(
+        &format_args!("blaze replay: trace length {} does not fit usize: {err}", before.look.len),
+    )))?;
     if size > MAX_TRACE_BYTES {
         return Err(CliError::Text { what: "blaze replay: trace exceeds the 256 MiB input limit" });
     }
     let reserve = size.checked_add(64 << 10)
         .filter(|&n| isize::try_from(n).is_ok())
-        .ok_or_else(too_large)?;
+        .ok_or(CliError::Text { what: "blaze replay: trace exceeds this machine's address space" })?;
     // Reject large unrelated or sparse files before allocating their entire length.
     // verify_all still validates the actual bytes read, including the header.
     if size > MAX_EVENT_BODY_LEN {
@@ -97,10 +99,12 @@ fn read_trace<T>(
             return Err(CliError::Text { what: "blaze replay: short read of trace header" });
         }
         LogHeader::decode(header.as_slice())
-            .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
+            .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
     }
     let input = Frame::with_reserve(reserve, Tag::Other)
-        .map_err(|_| CliError::Text { what: "blaze replay: could not reserve trace buffer" })?;
+        .map_err(|err| CliError::UsageText(format_usage_text(
+            &format_args!("blaze replay: could not reserve {reserve} bytes for trace buffer: {err}"),
+        )))?;
     let mut bytes = Bytes::new_in(&input, "blaze replay input");
     if dir.read_range_confined(cx, path, 0, size + 1, &mut bytes)? != size
         || bytes.len() != size || dir.look(cx, path)? != before
@@ -110,16 +114,12 @@ fn read_trace<T>(
     decode(bytes.as_slice())
 }
 
-fn parse_u64_opt(raw: &str, flag_name: &'static str) -> Result<u64, CliError> {
-    raw.trim()
-        .parse::<u64>()
-        .map_err(|_| CliError::Usage(flag_name))
-}
-
-fn parse_usize_opt(raw: &str, flag_name: &'static str) -> Result<usize, CliError> {
-    raw.trim()
-        .parse::<usize>()
-        .map_err(|_| CliError::Usage(flag_name))
+fn parse_number<T: core::str::FromStr<Err = core::num::ParseIntError>>(
+    raw: &str,
+    usage: &'static str,
+) -> Result<T, CliError> {
+    raw.trim().parse::<T>()
+        .map_err(|err| CliError::UsageText(format_usage_text(&format_args!("{usage}: {err}"))))
 }
 
 pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Result<Status, CliError> {
@@ -141,25 +141,27 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
         return Err(CliError::Usage("blaze replay: --from, --to and --limit require --inspect"));
     }
     let from_seq = match parsed.opt("from") {
-        Some(raw) => EventSeq(parse_u64_opt(raw, "blaze replay: `--from` expects an unsigned EventSeq integer")?),
+        Some(raw) => EventSeq(parse_number(raw, "blaze replay: `--from` expects an unsigned EventSeq integer")?),
         None => EventSeq::ZERO,
     };
     let to_seq = match parsed.opt("to") {
-        Some(raw) => Some(EventSeq(parse_u64_opt(raw, "blaze replay: `--to` expects an unsigned EventSeq integer")?)),
+        Some(raw) => Some(EventSeq(parse_number(raw, "blaze replay: `--to` expects an unsigned EventSeq integer")?)),
         None => None,
     };
     if to_seq.is_some_and(|end| end < from_seq) {
         return Err(CliError::Usage("blaze replay: `--to` must be at least `--from`"));
     }
     let limit = match parsed.opt("limit") {
-        Some(raw) => parse_usize_opt(raw, "blaze replay: `--limit` expects an unsigned integer")?,
+        Some(raw) => parse_number(raw, "blaze replay: `--limit` expects an unsigned integer")?,
         None => DEFAULT_INSPECT_LIMIT,
     };
     let expected_pubkey = match parsed.opt("pubkey") {
         Some(raw) => {
             let trimmed = raw.trim();
             let key = blaze_hex::decode_array::<32>(trimmed.as_bytes())
-                .map_err(|_| CliError::Usage("blaze replay: `--pubkey` expects a 64-character hex Ed25519 key"))?;
+                .map_err(|err| CliError::UsageText(format_usage_text(
+                    &format_args!("blaze replay: `--pubkey` expects a 64-character hex Ed25519 key: {err}"),
+                )))?;
             Some(key)
         }
         None => None,
@@ -168,11 +170,11 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
     let (dir, path) = trace_location(cx, fs, trace_arg, alloc)?;
     read_trace(cx, &dir, &path, |bytes| {
         let verified = ReplayReader::verify_all(bytes)
-            .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
+            .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
         if let Some(pubkey) = &expected_pubkey {
             verified
                 .verify_with_key(pubkey)
-                .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
+                .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
         }
         let write_tab = |text: &str| -> Result<Status, CliError> {
             out.write_all(cx, text.as_bytes())?;
@@ -183,7 +185,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
         };
         if inspect {
             let tab = format_events_tab::<16384>(&verified, from_seq, to_seq, limit)
-                .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
+                .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
             if tab.is_truncated() {
                 return Err(CliError::Text {
                     what: "blaze replay: inspect output exceeded 16 KiB buffer; pass a narrower `--from`/`--to`/`--limit`",

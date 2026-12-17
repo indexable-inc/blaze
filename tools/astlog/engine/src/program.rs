@@ -1130,12 +1130,7 @@ fn parse_body_atom<L: Language>(
                 message: "(count ...) may only count a relation atom".to_owned(),
             });
         };
-        let [result]: [Term; 1] = terms::<L::Error>(core::slice::from_ref(result))?
-            .try_into()
-            .map_err(|_| Error::Dsl {
-                line: form.line(),
-                message: "count result is one term".to_owned(),
-            })?;
+        let result = term::<L::Error>(result)?;
         return Ok(BodyAtom::Count(CountAtom { result, inner: app, line: form.line() }));
     }
     parse_positive::<L>(form, regexes)
@@ -1192,21 +1187,24 @@ fn parse_positive<L: Language>(
 ///
 /// [`Error::Dsl`] for a nested list or an integer outside the signed 64-bit range.
 pub fn terms<S: core::error::Error + 'static>(args: &[Sexpr]) -> Result<Vec<Term>, Error<S>> {
-    args.iter()
-        .map(|arg| match arg {
-            Sexpr::Atom { text, line } if is_integer(text) => text.parse().map(Term::Int)
-                .map_err(|error| Error::Dsl {
-                    line: *line,
-                    message: format!("invalid integer `{text}`: {error}"),
-                }),
-            Sexpr::Atom { text, .. } => Ok(Term::Var(text.clone())),
-            Sexpr::Str { text, .. } => Ok(Term::Text(text.clone())),
-            Sexpr::List { line, .. } => Err(Error::Dsl {
+    args.iter().map(term::<S>).collect()
+}
+
+fn term<S: core::error::Error + 'static>(arg: &Sexpr) -> Result<Term, Error<S>> {
+    match arg {
+        Sexpr::Atom { text, line } if is_integer(text) => {
+            text.parse().map(Term::Int).map_err(|error| Error::Dsl {
                 line: *line,
-                message: "atom arguments are variables, numbers or strings".to_owned(),
-            }),
-        })
-        .collect()
+                message: format!("invalid integer `{text}`: {error}"),
+            })
+        }
+        Sexpr::Atom { text, .. } => Ok(Term::Var(text.clone())),
+        Sexpr::Str { text, .. } => Ok(Term::Text(text.clone())),
+        Sexpr::List { line, .. } => Err(Error::Dsl {
+            line: *line,
+            message: "atom arguments are variables, numbers or strings".to_owned(),
+        }),
+    }
 }
 
 fn is_integer(text: &str) -> bool {

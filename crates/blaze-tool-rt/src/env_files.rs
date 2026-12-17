@@ -26,17 +26,21 @@ pub fn replacement_lock(
     path: &Path,
 ) -> Result<FileLock, FsError> {
     // Replacing the lock itself would split writers across two inodes.
-    let invalid_path = || FsError {
+    let invalid_path = |kind| FsError {
         op: FsOp::Publish,
         path: dir.name().clone(),
-        kind: FsKind::Confined(Confined::PrefixNotPath),
+        kind,
     };
     if path.file_name().eq_ignore_ascii_case(REPLACEMENT_LOCK_FILE) {
-        return Err(invalid_path());
+        return Err(invalid_path(FsKind::Confined(Confined::PrefixNotPath)));
     }
-    let leaf = Path::new(REPLACEMENT_LOCK_FILE).map_err(|_| invalid_path())?;
+    let lock_component = |raw: &str| Path::new(raw).map_err(|error| {
+        let reason = crate::cli_util::format_usage_text(&format_args!("invalid lock path: {error}"));
+        invalid_path(FsKind::Driver(reason.as_str().into()))
+    });
+    let leaf = lock_component(REPLACEMENT_LOCK_FILE)?;
     let lock_path = match path.parent_str() {
-        Some(raw) => Path::new(raw).map_err(|_| invalid_path())?.join(&leaf),
+        Some(raw) => lock_component(raw)?.join(&leaf),
         None => leaf,
     };
     dir.lock_exclusive(cx, &lock_path)
@@ -139,9 +143,9 @@ pub fn read_opt_file<'a, E>(
                     "{rel_name} changed while reading"
                 ))));
             }
-            let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| {
+            let text = core::str::from_utf8(bytes.as_slice()).map_err(|error| {
                 CliError::UsageText(crate::cli_util::format_usage_text(&format_args!(
-                    "invalid UTF-8 in {rel_name}"
+                    "invalid UTF-8 in {rel_name}: {error}"
                 )))
             })?;
             arena.try_put_str(text).map(Some).map_err(|error| {

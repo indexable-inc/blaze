@@ -59,7 +59,7 @@ impl<'a> EnvText<'a> {
     }
 
     fn as_str(&self) -> Result<&str, CliError> {
-        self.status.as_ref().map_err(|_| core_err(EnvError::AllocFailed))?;
+        self.status.map_err(alloc_err)?;
         Ok(self.buffer.as_str())
     }
 }
@@ -124,6 +124,10 @@ const SYSTEM_LEDGER_FILE: &str = "os-generations.ledger";
 
 fn core_err(error: EnvError) -> CliError {
     CliError::Tool(Shown(error))
+}
+
+fn alloc_err(error: blaze_own::AllocFailure) -> CliError {
+    CliError::Context(format_usage_text(&error))
 }
 
 fn host_platform() -> Result<HostPlatform, CliError> {
@@ -290,7 +294,7 @@ fn local_artifact<'a>(
     let scratch = Frame::with_reserve(513 << 20, Tag::Other)
         .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
     let bytes = artifact_bytes(cx, home, path.as_str()?, pkg.name, spec.bin, &scratch)?;
-    let raw = arena.try_put_slice(bytes.as_slice()).map_err(|_| core_err(EnvError::AllocFailed))?;
+    let raw = arena.try_put_slice(bytes.as_slice()).map_err(alloc_err)?;
     let verified = verify_bytes(pkg, raw, arena)?;
     if verified.as_locked().store_rel_path != path.as_str()? {
         return Err(CliError::Usage("verified artifact path differs from the path read"));
@@ -360,7 +364,7 @@ fn lock_repo_env<'a>(
     for spec in manifest.packages.as_slice() {
         let art = local_artifact(cx, home, &pins, *spec, arena)?;
         with alloc = alloc {
-            verified_pkgs.try_push(art).map_err(|_| core_err(EnvError::AllocFailed))?;
+            verified_pkgs.try_push(art).map_err(|refused| alloc_err(refused.why))?;
         }
     }
 
@@ -564,7 +568,7 @@ fn run_env(
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n        .var(\"BLAZE_ENV_ACTIVE\", \"1\")\n}\n");
             }
-            let text = arena.try_put_str(starter.as_str()?).map_err(|_| core_err(EnvError::AllocFailed))?;
+            let text = arena.try_put_str(starter.as_str()?).map_err(alloc_err)?;
             let locked = lock_repo_env(cx, &root, open_blaze_home_dir(cx, fs, env)?.as_ref(), Some(text), arena)?;
             let mut msg = EnvText::new(arena);
             {
@@ -738,7 +742,7 @@ fn run_env(
             }
             let delta = compute_shell_delta(
                 &EnvDeltaOpts {
-                    blaze_home: arena.try_put_str(blaze_home.as_str()).map_err(|_| core_err(EnvError::AllocFailed))?,
+                    blaze_home: arena.try_put_str(blaze_home.as_str()).map_err(alloc_err)?,
                     global_lock: global_lock.as_ref(),
                     active_repo_lock,
                     prev_state: &prev_state,
@@ -911,11 +915,11 @@ fn run_home_action(
                 vars: spec.vars,
             };
             lock.packages.try_reserve_exact(&arena, spec.packages.len())
-                .map_err(|_| core_err(EnvError::AllocFailed))?;
+                .map_err(core_err)?;
             for p in spec.packages.as_slice() {
                 let art = local_artifact(cx, &home_dir, &pins, *p, arena)?;
                 lock.packages.try_push(&arena, art.as_locked())
-                    .map_err(|_| core_err(EnvError::AllocFailed))?;
+                    .map_err(core_err)?;
             }
             let sealed = VerifiedEnvLock::seal(lock, arena).map_err(core_err)?;
             check_shell_lock(&sealed, LayerKind::Home)?;
@@ -1063,7 +1067,7 @@ fn run_os(
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n}\n");
             }
-            let starter_str = arena.try_put_str(starter.as_str()?).map_err(|_| core_err(EnvError::AllocFailed))?;
+            let starter_str = arena.try_put_str(starter.as_str()?).map_err(alloc_err)?;
             let spec = eval_system_source(starter_str, host, PureEvalBudget::SHIPPED, arena)
                 .map_err(core_err)?;
             let dir = state_dir()?;
@@ -1134,7 +1138,7 @@ fn run_os(
             let packages = with alloc = arena.alloc() {
                 let mut rows = Scratch::new();
                 for &pkg in spec.packages.as_slice().iter().chain(home_packages) {
-                    rows.try_push(pkg).map_err(|_| core_err(EnvError::AllocFailed))?;
+                    rows.try_push(pkg).map_err(|refused| alloc_err(refused.why))?;
                 }
                 rows.as_mut_slice().sort_unstable_by_key(|pkg| (pkg.name, pkg.target));
                 rows

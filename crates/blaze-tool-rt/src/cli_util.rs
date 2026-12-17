@@ -77,14 +77,14 @@ pub fn choice(word: &str) -> Result<Choice, &'static str> {
 pub fn format_usage_text(display: &dyn fmt::Display) -> FixedString<160> {
     let head = TextHead::<160>::shown(&display);
     let mut out = FixedString::new();
-    // TextHead bounds each write and FixedString retains any refusal.
-    if head.is_cut() {
-        // Earlier writes may already have filled all 160 bytes.
-        let prefix = TextHead::<157>::of(head.kept());
-        let _ = out.try_push_str(prefix.kept());
-        let _ = out.try_push_str("...");
-    } else {
-        let _ = out.try_push_str(head.kept());
+    // TextHead bounds both writes. If that invariant changes, return the
+    // sticky refusal so callers can still inspect the required capacity.
+    let prefix = TextHead::<157>::of(head.kept());
+    let parts = if head.is_cut() { [prefix.kept(), "..."] } else { [head.kept(), ""] };
+    for part in parts {
+        if out.try_push_str(part).is_err() {
+            break;
+        }
     }
     out
 }

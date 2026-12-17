@@ -49,7 +49,7 @@ pub enum MediaError {
     BoxLimitExceeded,
     DecompressFailed,
     InvalidDimensions,
-    AllocationFailed,
+    AllocationFailed(blaze_own::AllocFailure),
 }
 
 /// Extracted metadata from a video/audio container (MP4/MOV/M4V/M4A/WebM/MKV).
@@ -147,6 +147,12 @@ struct BmffFrame<'d> {
     parent_fourcc: [u8; 4],
 }
 
+// Full returns the rejected frame and the fixed stack capacity. Neither the
+// borrowed frame nor its contents are part of the public limit diagnostic.
+fn box_depth_limit<T>(blaze_own::Full { .. }: blaze_own::Full<T>) -> MediaError {
+    MediaError::BoxLimitExceeded
+}
+
 /// Extract metadata from an ISO BMFF (MP4 / MOV / M4V / M4A) byte slice.
 pub fn extract_mp4_metadata<'a>(
     data: &[u8],
@@ -159,7 +165,7 @@ pub fn extract_mp4_metadata<'a>(
     let mut meta = MediaMetadata::empty();
     let mut stack = FixedVec::<BmffFrame<'_>, MAX_BOX_DEPTH>::new();
     stack.push(BmffFrame { rest: data, parent_fourcc: [0; 4] })
-        .map_err(|_| MediaError::BoxLimitExceeded)?;
+        .map_err(box_depth_limit)?;
 
     let mut boxes_visited: usize = 0;
     let mut saw_valid_top_box = false;
@@ -173,7 +179,7 @@ pub fn extract_mp4_metadata<'a>(
         }
         // Keep even empty parent frames while descending so the stack measures depth.
         frame.rest = remaining;
-        stack.push(frame).map_err(|_| MediaError::BoxLimitExceeded)?;
+        stack.push(frame).map_err(box_depth_limit)?;
 
         boxes_visited += 1;
         if boxes_visited > MAX_BOX_COUNT {
@@ -188,7 +194,7 @@ pub fn extract_mp4_metadata<'a>(
         };
         if let Some(rest) = children.filter(|bytes| !bytes.is_empty()) {
             stack.push(BmffFrame { rest, parent_fourcc: fourcc })
-                .map_err(|_| MediaError::BoxLimitExceeded)?;
+                .map_err(box_depth_limit)?;
         }
 
         match &fourcc {
@@ -403,7 +409,7 @@ fn parse_ilst_data<'a>(
         2 => {
             let trimmed = value_bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(value_bytes);
             crate::append_bounded(crate::utf16be(trimmed), &mut out, MAX_TAG_BYTES)
-                .map_err(|_| MediaError::AllocationFailed)?;
+                .map_err(MediaError::AllocationFailed)?;
         }
         _ => return Ok(()),
     }
@@ -442,7 +448,7 @@ pub fn extract_webm_metadata<'a>(
 
     let mut meta = MediaMetadata::empty();
     let mut stack = FixedVec::<EbmlFrame<'_>, MAX_BOX_DEPTH>::new();
-    stack.push(EbmlFrame { rest: data }).map_err(|_| MediaError::BoxLimitExceeded)?;
+    stack.push(EbmlFrame { rest: data }).map_err(box_depth_limit)?;
 
     let mut timestamp_scale_ns: u64 = 1_000_000;
     let mut raw_duration: Option<f64> = None;
@@ -453,7 +459,7 @@ pub fn extract_webm_metadata<'a>(
             continue;
         };
         frame.rest = remaining;
-        stack.push(frame).map_err(|_| MediaError::BoxLimitExceeded)?;
+        stack.push(frame).map_err(box_depth_limit)?;
 
         elements_visited += 1;
         if elements_visited > MAX_BOX_COUNT {
@@ -464,7 +470,7 @@ pub fn extract_webm_metadata<'a>(
             // Segment, Info, Tracks, TrackEntry, Video
             0x1853_8067 | 0x1549_A966 | 0x1654_AE6B | 0xAE | 0xE0 => {
                 if !payload.is_empty() {
-                    stack.push(EbmlFrame { rest: payload }).map_err(|_| MediaError::BoxLimitExceeded)?;
+                    stack.push(EbmlFrame { rest: payload }).map_err(box_depth_limit)?;
                 }
             }
             // TimestampScale
@@ -606,6 +612,7 @@ pub fn extract_png_metadata<'a>(
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut text_entries = OwnVec::new_in(alloc);
+    // blaze_deflate::unzlib requires a stored-allocator output vector.
     let mut inflated = OwnVec::<u8, SharedAlloc<'a>>::new_in(alloc);
 
     for _ in 0..MAX_IMAGE_CHUNKS {
@@ -646,8 +653,8 @@ pub fn extract_png_metadata<'a>(
                         if matches!(error.why, Why::OutputOver { .. } | Why::RatioOver { .. }) {
                             continue;
                         }
-                        if matches!(error.why, Why::Alloc(_)) {
-                            return Err(MediaError::AllocationFailed);
+                        if let Why::Alloc(cause) = error.why {
+                            return Err(MediaError::AllocationFailed(cause));
                         }
                         return Err(MediaError::DecompressFailed);
                     }
@@ -849,7 +856,8 @@ fn push_xml_decoded_entry<'a>(
     let mut text = OwnString::new_in(alloc);
     decode_xml_entities_bounded(trimmed, &mut text, MAX_TAG_BYTES)?;
     if !kw.is_empty() && !text.is_empty() {
-        out.try_push(TextEntry { keyword: kw, text }).map_err(|_| MediaError::AllocationFailed)?;
+        out.try_push(TextEntry { keyword: kw, text })
+            .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
     }
     Ok(())
 }
@@ -883,7 +891,7 @@ fn decode_xml_entities_bounded(
         if out.len().saturating_add(ch.len_utf8()) > max_bytes {
             break;
         }
-        out.try_push(ch).map_err(|_| MediaError::AllocationFailed)?;
+        out.try_push(ch).map_err(MediaError::AllocationFailed)?;
     }
     Ok(())
 }
@@ -904,7 +912,8 @@ fn push_text_entry<'a>(
     let mut text = OwnString::new_in(alloc);
     append_lossy_utf8_bounded(val_trim, &mut text, MAX_TAG_BYTES)?;
     if !kw.is_empty() && !text.is_empty() {
-        out.try_push(TextEntry { keyword: kw, text }).map_err(|_| MediaError::AllocationFailed)?;
+        out.try_push(TextEntry { keyword: kw, text })
+            .map_err(|refused| MediaError::AllocationFailed(refused.why))?;
     }
     Ok(())
 }
@@ -996,7 +1005,7 @@ pub fn parse_subtitles<'a>(
 }
 
 /// Format milliseconds as `MM:SS.d` (or `H:MM:SS.d` when >= 1 hour), e.g. `83_400` -> `01:23.4`.
-pub fn format_timestamp_ms(ms: u64, out: &mut OwnString<SharedAlloc<'_>>) {
+pub fn format_timestamp_ms(ms: u64) -> Result<FixedString<28>, core::fmt::Error> {
     let tenths = (ms / 100) % 10;
     let total_secs = ms / 1_000;
     let secs = total_secs % 60;
@@ -1004,16 +1013,14 @@ pub fn format_timestamp_ms(ms: u64, out: &mut OwnString<SharedAlloc<'_>>) {
     let mins = total_mins % 60;
     let hours = total_mins / 60;
 
-    // Even 20 hour digits plus ":MM:SS.d" fit. Append atomically so allocation
-    // failure leaves the caller's previous text intact.
+    // A u64 has at most 20 digits, plus the eight bytes in ":MM:SS.d".
     use core::fmt::Write;
     let mut text = FixedString::<28>::new();
-    if hours > 0 && write!(&mut text, "{hours}:").is_err() {
-        return;
+    if hours > 0 {
+        write!(&mut text, "{hours}:")?;
     }
-    if write!(&mut text, "{mins:02}:{secs:02}.{tenths}").is_ok() {
-        let _ = out.try_push_str(text.as_str());
-    }
+    write!(&mut text, "{mins:02}:{secs:02}.{tenths}")?;
+    Ok(text)
 }
 
 fn parse_timing_line(line: &str) -> Option<(u64, u64)> {
@@ -1339,5 +1346,5 @@ fn append_lossy_utf8_bounded(
         Ok(s) => crate::append_bounded(s.chars(), out, max_bytes),
         Err(_) => crate::append_bounded(bytes.iter().copied().map(char::from), out, max_bytes),
     }
-    .map_err(|_| MediaError::AllocationFailed)
+    .map_err(MediaError::AllocationFailed)
 }

@@ -7,7 +7,7 @@ use bstd::bridge::{StdPath, StdPathBuf};
 use blaze_paths::ROOT as HOME_FOLDER;
 use bstd::cx::Cx;
 use bstd::fs::{Confined, Dir, EntryKind, Fs, FsError, FsKind, FsOp, HomeError, HomeWhy, ReadWrite};
-use bstd::path::Path;
+use bstd::path::{Path, PathError, PathWhy};
 
 use crate::cli_util::{EnvReadError, blaze_home, user_home};
 
@@ -88,12 +88,19 @@ impl<'a> HomeRoot<'a> {
         }
     }
 
+    fn invalid_path(self, error: PathError) -> HomeError {
+        let why = match error.why {
+            PathWhy::Empty | PathWhy::Parent | PathWhy::NotCanonical => HomeWhy::Dotted,
+            PathWhy::Rooted | PathWhy::Forbidden => {
+                HomeWhy::Open(crate::cli_util::format_usage_text(&error).as_str().into())
+            }
+        };
+        HomeError { home: self.anchor_for_fs().into(), why }
+    }
+
     fn parent_and_path(self) -> Result<(&'a str, Path), bstd::fs::HomeError> {
         let (parent, folder) = self.split_for_fs()?;
-        let path = Path::new(folder).map_err(|_| bstd::fs::HomeError {
-            home: self.anchor_for_fs().into(),
-            why: bstd::fs::HomeWhy::Dotted,
-        })?;
+        let path = Path::new(folder).map_err(|error| self.invalid_path(error))?;
         Ok((parent, path))
     }
 
@@ -118,7 +125,7 @@ impl<'a> HomeRoot<'a> {
         let mut parent = fs.root();
         let name = dir.name().name().ok_or_else(|| refused(HomeWhy::Dotted))?;
         for part in name.as_str().split('/') {
-            let path = Path::new(part).map_err(|_| refused(HomeWhy::Dotted))?;
+            let path = Path::new(part).map_err(|error| self.invalid_path(error))?;
             let stamp = parent.look(cx, &path).map_err(|err| refused(HomeWhy::Fs(err)))?;
             match stamp.look.kind {
                 EntryKind::Gone => break,
@@ -165,15 +172,13 @@ impl<'a> HomeRoot<'a> {
             return Err(HomeError { home: self.anchor_for_fs().into(), why: HomeWhy::Dotted });
         }
         let rel = Self::strip_root_prefix(rel);
-        let joined = if rel.is_empty() {
-            bstd::mem::format_in!(frame, "{folder}")
+        let path = if rel.is_empty() {
+            Path::new(folder)
         } else {
-            bstd::mem::format_in!(frame, "{folder}/{rel}")
-        };
-        let path = Path::new(joined.as_str()).map_err(|_| bstd::fs::HomeError {
-            home: self.anchor_for_fs().into(),
-            why: bstd::fs::HomeWhy::Dotted,
-        })?;
+            let erased = blaze_own::Erased::new(frame);
+            let joined = crate::guarded::format_scratch(erased.handle(), format_args!("{folder}/{rel}"));
+            Path::new(joined.as_str())
+        }.map_err(|error| self.invalid_path(error))?;
         self.checked_dir(cx, fs.home(cx, parent, &path)?)
     }
 
@@ -226,7 +231,8 @@ mod tests {
         let fs = io.need_fs().expect("filesystem");
         let home = HomeRoot::BlazeHome("/home");
         for path in ["/outside", "../outside", r"\outside", "C:/outside", "run/../outside"] {
-            assert!(home.open_subpath(&cx, &fs, path, cx.frame()).is_err(), "{path}");
+            let result = home.open_subpath(&cx, &fs, path, cx.frame());
+            assert!(matches!(result, Err(error) if error.why == HomeWhy::Dotted), "{path}");
         }
         let dir = home.open_dir(&cx, &fs).expect("lazy home");
         let link = dir.name().child("run").expect("child");
