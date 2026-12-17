@@ -175,7 +175,7 @@ fn route_entity(world: &World<'_>, key: &str) -> Result<Option<Entity>, core::nu
         None => (key, None),
     };
     Ok(world.entity_by_slot(slot.parse::<u32>()?)
-        .filter(|e| generation.is_none_or(|g| e.generation() == g)))
+        .filter(|e| generation.map_or(true, |g| e.generation() == g)))
 }
 
 fn handle_entity_subroute<'a>(
@@ -540,21 +540,21 @@ using alloc: Alloc<'a> {
                 Id::Component(cid)
             } else if let Some(tag_ent) = world.entity_by_name(name) {
                 Id::Tag(tag_ent)
-            } else if required {
-                impossible = true;
-                break;
             } else {
+                // An unknown required term empties the result. Still validate later
+                // terms so their errors don't depend on the order of the filters.
+                impossible |= required;
                 continue;
             };
+            if impossible {
+                continue;
+            }
             let current = dismiss(spec);
             let updated = if required { current.with(id) } else { current.without(id) };
             spec = match updated {
                 Ok(updated) => guard(updated, alloc),
                 Err(err) => return ecs_error_response(err),
             };
-        }
-        if impossible {
-            break;
         }
     }
 

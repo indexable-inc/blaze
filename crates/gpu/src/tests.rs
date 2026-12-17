@@ -986,6 +986,8 @@ fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
     assert!((hit_far.t - 4.0).abs() < 1e-5);
     assert_eq!(hit_far.instance_custom_index, 200);
     assert!(tlas.occluded(ray, 0x02));
+    assert!(tlas.trace(Ray { tmin: f32::NAN, ..ray }, 0x02).is_none());
+    assert!(tlas.trace(Ray { tmax: f32::NAN, ..ray }, 0x02).is_none());
     assert!(!tlas.occluded(Ray { origin: vec3(10.0, 10.0, 0.0), ..ray }, 0xFF));
 
     // 3. Face culling: ray from behind hits back face; CULL_BACK_FACING skips it.
@@ -1032,6 +1034,8 @@ fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
             saw_proc = true;
             assert_eq!((instance_custom_index, primitive_index), (300, 42));
             assert!((tmin - 4.5).abs() < 1e-5 && (tmax - 6.0).abs() < 1e-5);
+            q_proc.commit_at(4.0);
+            assert!(q_proc.committed().is_none());
             q_proc.commit_at(f32::NAN);
             assert!(q_proc.committed().is_none());
             q_proc.commit_at(5.25);
@@ -2000,7 +2004,7 @@ fn worklist_monoid_reduction_and_ray_bounce_simulation() {
         assert_eq!(wl.push(x), Ok(()));
     }
     assert_eq!(wl.push(5), Err(crate::WorklistFull));
-    assert_eq!(wl.compact_in_place(|x| x.is_multiple_of(2)), 2);
+    assert_eq!(wl.compact_in_place(|x| x % 2 == 0), 2);
     assert_eq!(wl.len(), 2);
     assert_eq!(wl.remaining(), 2);
     assert_eq!(wl.pop(), Some(4));

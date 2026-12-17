@@ -195,7 +195,7 @@ pub fn emit_compute_ptx<W: Write>(
     let ver = opts.target.ptx_version();
     let arch = opts.target.sm_arch();
 
-    let out_node = verify_direct_output(graph)?;
+    let out_node = verify_direct_output(graph, None)?;
     if out_node.policy.fast_exp_ulp == 0 && matches!(
         out_node.op,
         ComputeOp::Map { kind: ElemOp::Exp, .. }
@@ -1066,8 +1066,8 @@ fn emit_ptx_softmax<W: Write>(
     writeln!(out, "    bra             SM_EXP_LOOP;")?;
     writeln!(out, "SM_EXP_DONE:")?;
 
-    // Pass 3: normalize.
-    writeln!(out, "    setp.gt.f32     %p_has_sum, %f_sum, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
+    // Unordered not-equal propagates a NaN denominator to the entire slice.
+    writeln!(out, "    setp.neu.f32    %p_has_sum, %f_sum, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
     writeln!(out, "    mov.f32         %f_inv_sum, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
     writeln!(out, "    @%p_has_sum div.rn.f32 %f_inv_sum, {}, %f_sum;", PtxF32::from_bits(ONE_F32_BITS))?;
     writeln!(out, "    mov.u32         %r_col, 0;")?;
@@ -1361,6 +1361,7 @@ mod tests {
                 } else {
                     result.unwrap();
                     assert!(src.as_str().contains("ex2.approx.f32 %f_e"));
+                    assert!(src.as_str().contains("setp.neu.f32    %p_has_sum, %f_sum,"));
                     assert!(src.as_str().contains("@%p_has_sum div.rn.f32 %f_inv_sum,"));
                     assert!(!src.as_str().contains(".ftz."));
                 }
@@ -1441,7 +1442,9 @@ mod tests {
                 policy: NumericPolicy::FLASH_F32,
             });
             let exp = graph.map_unary(a, ElemOp::Exp, policy);
-            for output in [cast, huge, attention, exp] {
+            let packed = graph.input(4, Shape::d1(3), ScalarTy::F16, policy);
+            let widen = graph.cast(packed, ScalarTy::F32, policy);
+            for output in [cast, huge, attention, exp, packed, widen] {
                 graph.set_output(output);
                 graph.verify().unwrap();
                 assert!(emit_compute_ptx(

@@ -308,6 +308,33 @@ struct Body {
     lits: LitTable,
 }
 
+#[cfg(test)]
+#[test]
+fn constant_range_bound_requests_its_checked_instance() {
+    let mut world = World::new();
+    let bound = world.konst("LIMIT", "u32", "7");
+    let item = world.konst("MATCH", "u32", "match 3u32 { 0..=LIMIT => 1, _ => 0 }");
+    world.build();
+    // The fixture declares free constants. Supply the row an inherent constant
+    // on a generic impl would have, then inspect the request before settlement.
+    let checked = &mut world.bodies.iter_mut().find(|b| b.key == item).unwrap().checked;
+    let &[pat] = checked.pat_defs.column::<0>() else { panic!("expected one constant bound") };
+    let arg = checked.types.intern(PNode::Bool).unwrap();
+    let args = checked.types.intern_list(&[arg]).unwrap();
+    checked.pat_const_args.push((pat, args));
+
+    let alloc = heap();
+    let mut ground = PortableTys::new_in(alloc);
+    let mut layouts = Layouts::new_in(alloc);
+    let mut codes = Codes::new_in(alloc);
+    let result = crate::value_of(&world, &mut layouts, &mut codes, item, List::EMPTY, &mut ground, Limits::DEFAULT, alloc).unwrap();
+    let Answer::Need(Need { kind: NeedKind::Value, item, args }) = result else { panic!("expected a constant request") };
+    assert_eq!(item, bound);
+    let view = ground.view();
+    let &[ty] = view.list(args).unwrap() else { panic!("expected one grounded argument") };
+    assert_eq!(view.node(ty).unwrap(), PNode::Bool);
+}
+
 /// Converted on attachment, checked only after all declarations have been installed.
 struct PendingBody {
     text: String,

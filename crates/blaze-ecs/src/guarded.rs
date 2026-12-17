@@ -210,10 +210,10 @@ pub(crate) fn get_two_mut<T>(
     lower: usize,
     upper: usize,
 ) -> Option<(&mut T, &mut T)> {
-    if lower >= upper {
+    if lower >= upper || upper >= values.len() {
         return None;
     }
-    let (left, right) = values.as_mut_slice().split_at_mut_checked(upper)?;
+    let (left, right) = values.as_mut_slice().split_at_mut(upper);
     Some((left.get_mut(lower)?, right.get_mut(0)?))
 }
 

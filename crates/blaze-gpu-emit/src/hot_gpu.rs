@@ -318,13 +318,21 @@ impl UniformLayoutSpec<'_> {
                     what: "uniform field exceeds struct size",
                 });
             };
-            ranges.push((field.offset, end));
+            ranges.push((field.offset, end, field.name));
         }
         ranges.as_mut_slice().sort_unstable_by_key(|range| range.0);
         let overlap = ranges.as_slice().windows(2).any(|pair| pair[0].1 > pair[1].0);
-        ranges.free();
         if overlap {
+            ranges.free();
             return Err(EmitError::InvalidUniformLayout { what: "overlapping uniform fields" });
+        }
+        // Snapshot diffs identify fields by name, so two disjoint ranges must
+        // not resolve to the same field during a hot reload.
+        ranges.as_mut_slice().sort_unstable_by_key(|range| range.2);
+        let duplicate = ranges.as_slice().windows(2).any(|pair| pair[0].2 == pair[1].2);
+        ranges.free();
+        if duplicate {
+            return Err(EmitError::InvalidUniformLayout { what: "duplicate uniform field name" });
         }
         Ok(())
     }
@@ -1018,6 +1026,7 @@ mod tests {
             assert!(layout.validate(super::UniformSchemaHash(2)).is_err());
             assert!(UniformLayoutSpec { size: 20, ..layout }.validate(hash).is_err());
             for bad in [
+                UniformFieldSpec { name: "v", ..scalar },
                 UniformFieldSpec { offset: 8, ..scalar },
                 UniformFieldSpec { offset: 13, ..scalar },
                 UniformFieldSpec { offset: u32::MAX - 3, ..scalar },

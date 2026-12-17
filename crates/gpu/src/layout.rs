@@ -946,7 +946,7 @@ impl CuteLayout {
                 let sa = am.shape;
                 let da = am.stride;
                 if rem_d >= sa {
-                    if !rem_d.is_multiple_of(sa) {
+                    if rem_d % sa != 0 {
                         return Err(LayoutAlgebraError::NonDivisibleComposition);
                     }
                     rem_d /= sa;
@@ -958,11 +958,11 @@ impl CuteLayout {
                         rem_s = 1;
                         break;
                     }
-                    if !sa.is_multiple_of(rem_d) {
+                    if sa % rem_d != 0 {
                         return Err(LayoutAlgebraError::NonDivisibleComposition);
                     }
                     let avail = sa / rem_d;
-                    if !rem_s.is_multiple_of(avail) {
+                    if rem_s % avail != 0 {
                         return Err(LayoutAlgebraError::NonDivisibleComposition);
                     }
                     push_mode(&mut out, &mut out_len, Mode { shape: avail, stride: out_stride })?;
@@ -990,14 +990,14 @@ impl CuteLayout {
                         continue;
                     }
                     let db = u64::from(bm.stride);
-                    if db.is_multiple_of(boundary) {
+                    if db % boundary == 0 {
                         continue;
                     }
                     let span = u64::from(bm.shape - 1).checked_mul(db).ok_or(LayoutAlgebraError::Overflow)?;
                     let l_max = if span < boundary {
                         span
                     } else {
-                        if !boundary.is_multiple_of(db) {
+                        if boundary % db != 0 {
                             return Err(LayoutAlgebraError::NonDivisibleComposition);
                         }
                         boundary - db
@@ -1060,7 +1060,7 @@ impl CuteLayout {
             if d < curr_stride {
                 return Err(LayoutAlgebraError::NonInjective);
             }
-            if !d.is_multiple_of(curr_stride) {
+            if d % curr_stride != 0 {
                 return Err(LayoutAlgebraError::NonDivisibleComposition);
             }
             let gap = d / curr_stride;
@@ -1219,7 +1219,7 @@ impl CuteLayout {
             if d64 < curr_offset {
                 return Err(LayoutAlgebraError::NonInjective);
             }
-            if !d64.is_multiple_of(curr_offset) {
+            if d64 % curr_offset != 0 {
                 return Err(LayoutAlgebraError::NonDivisibleComposition);
             }
             let gap = d64 / curr_offset;
@@ -1319,7 +1319,7 @@ impl CuteLayout {
         if tile_m == 0 || tile_n == 0 || sub_m == 0 || sub_n == 0 {
             return Err(LayoutAlgebraError::ZeroShape);
         }
-        if !tile_m.is_multiple_of(sub_m) || !tile_n.is_multiple_of(sub_n) {
+        if tile_m % sub_m != 0 || tile_n % sub_n != 0 {
             return Err(LayoutAlgebraError::IncompatibleTarget);
         }
         let outer_m = tile_m / sub_m;
@@ -1727,9 +1727,8 @@ fn validate_node_layout(
         node: node_idx,
         err: LayoutAlgebraError::Overflow,
     })?;
-    // A strict or propagated layout must cover the logical tile. AoSoA can
-    // round the last block up, so its physical mode product may be larger.
-    if !matches!(node.rows.checked_mul(node.cols), Some(count) if count <= layout.size()) {
+    // Padding is allowed, but spare rows cannot cover missing columns or vice versa.
+    if node.rows > layout.rows() || node.cols > layout.cols() {
         return Err(LayoutInferError::InvalidNodeShape { node: node_idx });
     }
     let required = (span as u64).checked_mul(u64::from(node.elem_bytes)).ok_or(LayoutInferError::Algebra {
@@ -1844,16 +1843,20 @@ fn synthesize_free_layout(
         && node.space == SpaceKind::TensorMem
         && target.matrix_tile_m > 0
         && target.matrix_tile_n > 0
-        && node.rows.is_multiple_of(target.matrix_tile_m)
-        && node.cols.is_multiple_of(target.matrix_tile_n)
+        && node.rows % target.matrix_tile_m == 0
+        && node.cols % target.matrix_tile_n == 0
     {
         CuteLayout::sme2_za_tile(node.rows, node.cols, target.matrix_tile_m, target.matrix_tile_n)
             .map_err(|err| LayoutInferError::Algebra { node: node_idx, err })?
     } else {
         let cache_line_elems = (64u32 / node.elem_bytes.max(1)).max(1);
         let simd_width = target.warp_size.max(cache_line_elems);
-        CuteLayout::aosoa(node.rows, node.cols, simd_width)
-            .map_err(|err| LayoutInferError::Algebra { node: node_idx, err })?
+        let mut blocked = CuteLayout::aosoa(node.rows, node.cols, simd_width)
+            .map_err(|err| LayoutInferError::Algebra { node: node_idx, err })?;
+        // Group (lane, block) as the entity row and leave field as the column.
+        // Preserve the physical strides of the native (lane, field, block) layout.
+        blocked.modes.swap(1, 2);
+        blocked
     };
 
     let proof = validate_node_layout(node_idx, node, &layout, target)?;
@@ -2087,7 +2090,7 @@ mod cute_tests {
             cols: 32,
             elem_bytes: 4,
             space: SpaceKind::Shared,
-            constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(1, 1)),
+            constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(64, 16)),
         }).expect("strict tile");
         assert_eq!(
             infer_tile_layouts(&undersized, &TargetModel::NVIDIA_SM90),
@@ -2438,7 +2441,11 @@ mod cute_tests {
             })
             .expect("cpu_za");
         let cpu_sol = infer_tile_layouts(&g_cpu, &TargetModel::CPU_NEON_SME).expect("CPU inference succeeds");
-        assert_eq!(cpu_sol.layout(cpu_s), Some(CuteLayout::aosoa(32, 4, 16).expect("aosoa")));
+        let blocked = cpu_sol.layout(cpu_s).expect("AoSoA tile");
+        assert_eq!((blocked.rows(), blocked.cols()), (32, 4));
+        assert_eq!(blocked.offset(15, 3), Some(63));
+        assert_eq!(blocked.offset(16, 0), Some(64));
+        assert_eq!(blocked.offset(31, 3), Some(127));
         assert_eq!(cpu_sol.layout(cpu_za), Some(CuteLayout::sme2_za_tile(32, 32, 16, 16).expect("za")));
 
         // TensorMem on Apple M4 (`tensor_mem_bytes == 0`) fails with IncompatibleTarget.

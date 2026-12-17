@@ -296,10 +296,10 @@ fn partition_2d_threads(tile_m: u32, tile_n: u32, max_threads: u32) -> (u32, u32
 
     let tn_limit = tile_n.min(cap);
     for tn in 1..=tn_limit {
-        if tile_n.is_multiple_of(tn) {
+        if tile_n % tn == 0 {
             let tm_cap = tile_m.min(cap / tn);
             let mut tm = tm_cap;
-            while tm > 1 && !tile_m.is_multiple_of(tm) {
+            while tm > 1 && tile_m % tm != 0 {
                 tm -= 1;
             }
             let tm = tm.max(1);
@@ -366,11 +366,7 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
     let mn = (s.tile_m as u64).saturating_mul(s.tile_n as u64);
     let mk = (s.tile_m as u64).saturating_mul(s.tile_k as u64);
     let kn = (s.tile_k as u64).saturating_mul(s.tile_n as u64);
-    if !mn.is_multiple_of(warp)
-        || !mk.is_multiple_of(warp)
-        || !kn.is_multiple_of(warp)
-        || !total_threads.is_multiple_of(target.warp_size)
-    {
+    if mn % warp != 0 || mk % warp != 0 || kn % warp != 0 {
         return Err(ScheduleError::UnalignedToWarp);
     }
 
@@ -428,6 +424,10 @@ fn schedule_reserves_each_swizzled_operand_in_every_stage() {
     target.shared_mem_bytes = 1024;
     let verified = verify_schedule(schedule, &target).expect("exact fit");
     assert_eq!(verified.shared_bytes_used(), 1024);
+    let nest = LoopNest::matmul_canonical(16, 16, 2).unwrap();
+    let config = LateConfig::from_schedule(Schedule { consumer_warpgroups: 3, ..schedule });
+    let kernel = bind_config(&nest, config, &target).unwrap();
+    assert_eq!(kernel.workgroup_size(), [128, 3, 1]);
     target.shared_mem_bytes -= 1;
     assert_eq!(
         verify_schedule(schedule, &target),
@@ -696,7 +696,7 @@ impl LoopNest {
         let Some(axis) = self.get(cursor) else {
             return Err(RewriteError::InvalidCursor(cursor));
         };
-        if !axis.extent.is_multiple_of(factor) {
+        if axis.extent % factor != 0 {
             return Err(RewriteError::NonDivisibleSplit { extent: axis.extent, factor });
         }
         if len >= MAX_LOOPS {
@@ -861,10 +861,7 @@ impl LoopNest {
         let Some(mut axis) = self.get(cursor) else {
             return Err(RewriteError::InvalidCursor(cursor));
         };
-        if width == 0
-            || !width.is_power_of_two()
-            || !axis.extent.is_multiple_of(u32::from(width))
-        {
+        if width == 0 || !width.is_power_of_two() || axis.extent % u32::from(width) != 0 {
             return Err(RewriteError::InvalidVectorWidth { width, extent: axis.extent });
         }
         if width > 1 && axis.carries_dep {
@@ -1095,7 +1092,7 @@ impl ConfigSpace {
                     for stages in 1u8..=max_stages {
                         let async_copy = target.has_async_copy && stages >= 2;
                         let producer_wg = if target.has_warp_specialization && async_copy { 1 } else { 0 };
-                        let vec_w = if (u64::from(tk) * u64::from(elem_bytes)).is_multiple_of(16) {
+                        let vec_w = if (u64::from(tk) * u64::from(elem_bytes)) % 16 == 0 {
                             (16 / elem_bytes).clamp(1, 8) as u8
                         } else {
                             1
@@ -1236,11 +1233,16 @@ impl BoundKernel {
     #[inline]
     pub const fn workgroup_size(&self) -> [u32; 3] {
         let total = self.verified.total_threads();
-        if total > 256 && total.is_multiple_of(256) {
-            [256, total / 256, 1]
-        } else {
-            [total, 1, 1]
+        if total <= 256 {
+            return [total, 1, 1];
         }
+        // Use the largest power-of-two divisor that fits X, including
+        // schedules with odd numbers of 128-thread warpgroups.
+        let mut x = 256;
+        while total % x != 0 {
+            x /= 2;
+        }
+        [x, total / x, 1]
     }
 }
 

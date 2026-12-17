@@ -215,6 +215,7 @@ const FFT_SINGLE_PASS_SAMPLES: u32 = 2048;
 /// A graph with intermediate operands needs the structured lowering path.
 pub(crate) fn verify_direct_output<'g>(
     graph: &'g ComputeGraph,
+    metal_mode: Option<Msl41ElemMode>,
 ) -> Result<&'g ComputeNode, fmt::Error> {
     graph.verify().map_err(|_| fmt::Error)?;
     let output = primary_output_node(graph).ok_or(fmt::Error)?;
@@ -225,24 +226,33 @@ pub(crate) fn verify_direct_output<'g>(
             return Err(fmt::Error);
         }
     }
+    // Portable kernels dereference f32 pointers, even for identity copies.
+    // Only accelerated Metal matmul and attention have a separate buffer ABI.
+    let input_ty = match metal_mode.filter(|_| matches!(
+        output.op, ComputeOp::MatMul { .. } | ComputeOp::FusedFlashAttention { .. }
+    )) {
+        Some(Msl41ElemMode::FromGraph) if output.ty == ScalarTy::I32 => Some(ScalarTy::I8),
+        Some(Msl41ElemMode::FromGraph) => Some(output.ty),
+        // Explicit modes select the caller's storage format.
+        Some(Msl41ElemMode::Fp32Strict | Msl41ElemMode::Fp32Relaxed | Msl41ElemMode::Fp16
+            | Msl41ElemMode::Bf16ToFp32 | Msl41ElemMode::Fp8E4M3
+            | Msl41ElemMode::Int8ToInt32) => None,
+        None => {
+            if output.ty != ScalarTy::F32 {
+                return Err(fmt::Error);
+            }
+            Some(ScalarTy::F32)
+        }
+    };
     // Direct kernels index elements in u32 even where byte addresses are wider.
     let mut supported = output.shape.elem_count() <= u64::from(u32::MAX);
     output.op.for_each_input(|id| {
         supported &= graph.node(id).is_some_and(|node| {
             matches!(node.op, ComputeOp::Input { .. })
+                && input_ty.map_or(true, |ty| ty == node.ty)
                 && node.shape.elem_count() <= u64::from(u32::MAX)
         });
     });
-    // Direct kernels implement Cast as an f32 identity. Neither narrowing and
-    // rounding nor a different output representation survives that lowering.
-    if matches!(
-        output.op,
-        ComputeOp::Map { kind: ElemOp::Cast, .. }
-            | ComputeOp::FusedMapReduce { map_op: ElemOp::Cast, .. }
-            | ComputeOp::FusedMapStencil { map_op: ElemOp::Cast, .. }
-    ) && output.ty != ScalarTy::F32 {
-        return Err(fmt::Error);
-    }
     if !supported {
         return Err(fmt::Error);
     }
@@ -529,11 +539,12 @@ pub fn msl_dispatch_grid_for_target(
     mode: Msl41ElemMode,
     batch: usize,
 ) -> ([usize; 3], [usize; 3]) {
-    let Ok(out_node) = verify_direct_output(graph) else {
+    let metal_mode = (target == MslTarget::Msl41NeuralAccelerator).then_some(mode);
+    let Ok(out_node) = verify_direct_output(graph, metal_mode) else {
         return ([0, 0, 0], [1, 1, 1]);
     };
 
-    if target == MslTarget::Msl41NeuralAccelerator {
+    if let Some(mode) = metal_mode {
         let Some(resolved) = ResolvedMsl41Mode::for_output(mode, out_node) else {
             return ([0, 0, 0], [1, 1, 1]);
         };
@@ -669,14 +680,15 @@ pub fn emit_compute_msl_for_target<W: Write>(
     if !crate::valid_gpu_identifier(name) {
         return Err(fmt::Error);
     }
-    let out_node = verify_direct_output(graph)?;
+    let metal_mode = (target == MslTarget::Msl41NeuralAccelerator).then_some(mode);
+    let out_node = verify_direct_output(graph, metal_mode)?;
     // Even one K/V pair must fit in the 32 KiB threadgroup allocation.
     if let ComputeOp::FusedFlashAttention { head_dim, .. } = out_node.op {
         if head_dim == 0 || head_dim > 4096 {
             return Err(fmt::Error);
         }
     }
-    if target == MslTarget::Msl41NeuralAccelerator {
+    if let Some(mode) = metal_mode {
         let resolved =
             ResolvedMsl41Mode::for_output(mode, out_node).ok_or(fmt::Error)?;
         match out_node.op {
@@ -2720,7 +2732,8 @@ fn emit_msl_softmax<W: Write>(
     writeln!(out, "        root->out0[idx] = w;")?;
     writeln!(out, "        sum_exp += w;")?;
     writeln!(out, "    }}")?;
-    writeln!(out, "    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;")?;
+    // Only an all-masked slice has a zero sum. A NaN must reach every lane.
+    writeln!(out, "    float inv_sum = (sum_exp != 0.0f) ? (1.0f / sum_exp) : 0.0f;")?;
     writeln!(
         out,
         "    for (uint c = 0u; c < {slice_len}u; ++c) {{ root->out0[base + c * {stride}u] *= inv_sum; }}"
@@ -2787,7 +2800,7 @@ pub fn emit_compute_wgsl<W: Write>(
     if !crate::valid_gpu_identifier(name) {
         return Err(fmt::Error);
     }
-    let out_node = verify_direct_output(graph)?;
+    let out_node = verify_direct_output(graph, None)?;
     // Workgroup storage holds two arrays of f32, one for K and one for V.
     const KV_CAPACITY: u32 = 16_384 / (2 * 4);
     if let ComputeOp::FusedFlashAttention { head_dim, .. } = out_node.op {
@@ -2996,7 +3009,7 @@ pub fn emit_compute_wgsl<W: Write>(
             writeln!(out, "    }}")?;
             writeln!(
                 out,
-                "    if (sum_exp > 0.0) {{ for (var c: u32 = 0u; c < {slice_len}u; c = c + 1u) {{ let idx: u32 = base + c * {stride}u; out0[idx] = out0[idx] / sum_exp; }} }}"
+                "    if (sum_exp != 0.0) {{ for (var c: u32 = 0u; c < {slice_len}u; c = c + 1u) {{ let idx: u32 = base + c * {stride}u; out0[idx] = out0[idx] / sum_exp; }} }}"
             )?;
             writeln!(out, "}}")
         }
@@ -4627,11 +4640,22 @@ mod tests {
             emit_compute_wgsl(&graph, None, "limit", &mut Sink(&mut src, alloc)).unwrap();
             assert!(src.as_str().contains("bitcast<f32>(0x7f7fffffu)"));
             src.clear();
+            let softmax = graph.softmax(input, 0, policy);
+            graph.set_output(softmax);
+            emit_compute_msl(&graph, None, "normalize", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("sum_exp != 0.0f"));
+            src.clear();
+            emit_compute_wgsl(&graph, None, "normalize", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("sum_exp != 0.0)"));
+            src.clear();
             let cast = graph.cast(input, ScalarTy::I32, policy);
             let large = graph.input(1, Shape::d2(65536, 65536), ScalarTy::F32, policy);
             let sum = graph.reduce(large, MonoidOp::Add, 0, policy);
-            for output in [cast, large, sum] {
+            let packed = graph.input(2, Shape::d1(3), ScalarTy::F16, policy);
+            let widen = graph.cast(packed, ScalarTy::F32, policy);
+            for output in [cast, large, sum, packed, widen] {
                 graph.set_output(output);
+                assert_eq!(msl_dispatch_grid(&graph, None).0, [0, 0, 0]);
                 assert!(emit_compute_msl(&graph, None, "bad", &mut Sink(&mut src, alloc)).is_err());
                 assert!(emit_compute_wgsl(&graph, None, "bad", &mut Sink(&mut src, alloc)).is_err());
                 assert!(src.as_str().is_empty());

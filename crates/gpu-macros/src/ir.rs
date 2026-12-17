@@ -377,107 +377,59 @@ pub(crate) fn emit_ir_body_const(
 }
 
 /// Emit `#[gpu::helper]` companion module `pub mod <name> { pub const IR: ::gpu::emit::IrFn<'static> = ...; }`.
-pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
-    let span = item.clone().into_iter().next().map_or_else(Span::call_site, |tt| tt.span());
-    emit(helper(item), span)
+pub(crate) fn expand_helper(item: TokenStream, parsed: super::ParsedFn) -> TokenStream {
+    let span = parsed.name.span();
+    emit(helper(item, parsed), span)
 }
 
-fn helper(item: TokenStream) -> IrResult<TokenStream> {
-    let mut out = TokenStream::new();
-    let toks = TokBuf::<512>::from_stream(item)?;
-    // Re-emit original function verbatim AND find fn name, params, ret, body.
-    let mut fn_pos = None;
-    let mut i = 0usize;
-    while i < toks.len {
-        if let Some(tt) = toks.get(i) {
-            out.extend([tt.clone()]);
-            if is_id(Some(tt), "fn") && fn_pos.is_none() {
-                fn_pos = Some(i);
-            }
-        }
-        i += 1;
-    }
-
-    let fn_pos = fn_pos.ok_or("#[gpu::helper] expects a function")?;
-    let Some(TokenTree::Ident(name_id)) = toks.get(fn_pos + 1) else {
-        return Err("expected GPU helper function name");
-    };
+fn helper(mut out: TokenStream, parsed: super::ParsedFn) -> IrResult<TokenStream> {
+    let name_id = parsed.name;
     let span = name_id.span();
     let mut fn_name = SmallStr::<64>::new();
     write!(fn_name, "{name_id}").map_err(|_| "GPU IR text limit exceeded")?;
 
+    // A scan for the last identifier silently turned array parameters into
+    // Void and references into by-value parameters. Lower the entire type.
     let mut params_ts = TokenStream::new();
-    if let Some(TokenTree::Group(pg)) = toks.get(fn_pos + 2) {
-        let ptoks = TokBuf::<128>::from_stream(pg.stream())?;
-        let mut k = 0usize;
-        while k < ptoks.len {
-            if let Some(TokenTree::Ident(pid)) = ptoks.get(k) {
-                if is_p(ptoks.get(k + 1), ':') {
-                    let mut pname = SmallStr::<64>::new();
-                    write!(pname, "{pid}").map_err(|_| "GPU IR text limit exceeded")?;
-                    let mut ty_name = SmallStr::<64>::new();
-                    let mut j = k + 2;
-                    while j < ptoks.len && !is_p(ptoks.get(j), ',') {
-                        if let Some(TokenTree::Ident(tid)) = ptoks.get(j) {
-                            ty_name = SmallStr::new();
-                            write!(ty_name, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
-                        }
-                        j += 1;
-                    }
-                    p_path(&mut params_ts, &["gpu", "emit", "IrFnParam"], pid.span());
-                    let mut pbody = TokenStream::new();
-                    p_ident(&mut pbody, "name", pid.span());
-                    p_punct(&mut pbody, ':', Spacing::Alone, pid.span());
-                    p_str(&mut pbody, pname.as_str()?, pid.span());
-                    p_punct(&mut pbody, ',', Spacing::Alone, pid.span());
-                    p_ident(&mut pbody, "ty", pid.span());
-                    p_punct(&mut pbody, ':', Spacing::Alone, pid.span());
-                    pbody.extend(map_ir_ty(ty_name.as_str()?, pid.span()));
-                    p_group(&mut params_ts, Delimiter::Brace, pbody, pid.span());
-                    p_punct(&mut params_ts, ',', Spacing::Alone, pid.span());
-                    k = j + 1;
-                    continue;
-                }
-            }
-            k += 1;
-        }
+    let has_array = parsed.params.iter().flat_map(|p| p.ty.iter()).chain(parsed.ret_ty.iter())
+        .any(|token| matches!(token, TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket));
+    for param in parsed.params {
+        let sp = param.ident.span();
+        let ty = lower_field_ir_ty(param.ty.into_iter().collect(), sp)?;
+        p_path(&mut params_ts, &["gpu", "emit", "IrFnParam"], sp);
+        let mut pbody = TokenStream::new();
+        p_ident(&mut pbody, "name", sp);
+        p_punct(&mut pbody, ':', Spacing::Alone, sp);
+        p_str(&mut pbody, &param.name, sp);
+        p_punct(&mut pbody, ',', Spacing::Alone, sp);
+        p_ident(&mut pbody, "ty", sp);
+        p_punct(&mut pbody, ':', Spacing::Alone, sp);
+        pbody.extend(ty);
+        p_group(&mut params_ts, Delimiter::Brace, pbody, sp);
+        p_punct(&mut params_ts, ',', Spacing::Alone, sp);
     }
 
-    let mut ret_ty = SmallStr::<64>::new();
-    let mut body_stream = TokenStream::new();
-    let mut k = fn_pos + 3;
-    while k < toks.len {
-        if let Some(TokenTree::Group(g)) = toks.get(k) {
-            if g.delimiter() == Delimiter::Brace {
-                body_stream = g.stream();
-                break;
-            }
+    let ret_ty = match parsed.ret_ty.as_slice() {
+        [TokenTree::Group(g)] if g.delimiter() == Delimiter::Parenthesis && g.stream().is_empty() => {
+            map_ir_ty("()", span)
         }
-        if let Some(TokenTree::Ident(tid)) = toks.get(k) {
-            ret_ty = SmallStr::new();
-            write!(ret_ty, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
-        }
-        k += 1;
-    }
-
-    let lowered = lower_block(body_stream, None, true, span)?;
-
-    p_ident(&mut out, "pub", span);
-    p_ident(&mut out, "mod", span);
-    out.extend([TokenTree::Ident(name_id.clone())]);
+        tokens => lower_field_ir_ty(tokens.iter().cloned().collect(), span)?,
+    };
+    let lowered = lower_block(parsed.body_stream, None, true, span)?;
 
     let mut mbody = TokenStream::new();
     p_ident(&mut mbody, "pub", span);
     p_ident(&mut mbody, "const", span);
     p_ident(&mut mbody, "IR", span);
-    p_punct(&mut mbody, ':', Spacing::Alone, span);
-    p_path(&mut mbody, &["gpu", "emit", "IrFn"], span);
-    p_punct(&mut mbody, '<', Spacing::Alone, span);
-    p_punct(&mut mbody, '\'', Spacing::Joint, span);
-    p_ident(&mut mbody, "static", span);
-    p_punct(&mut mbody, '>', Spacing::Alone, span);
-    p_punct(&mut mbody, '=', Spacing::Alone, span);
-    p_path(&mut mbody, &["gpu", "emit", "IrFn"], span);
+    let mut annotation = TokenStream::new();
+    p_punct(&mut annotation, ':', Spacing::Alone, span);
+    p_path(&mut annotation, &["gpu", "emit", "IrFn"], span);
+    p_punct(&mut annotation, '<', Spacing::Alone, span);
+    p_punct(&mut annotation, '\'', Spacing::Joint, span);
+    p_ident(&mut annotation, "static", span);
+    p_punct(&mut annotation, '>', Spacing::Alone, span);
+    p_punct(&mut annotation, '=', Spacing::Alone, span);
+    mbody.extend(annotation.clone());
     let mut fbody = TokenStream::new();
     p_ident(&mut fbody, "name", span);
     p_punct(&mut fbody, ':', Spacing::Alone, span);
@@ -490,15 +442,35 @@ fn helper(item: TokenStream) -> IrResult<TokenStream> {
     p_punct(&mut fbody, ',', Spacing::Alone, span);
     p_ident(&mut fbody, "ret", span);
     p_punct(&mut fbody, ':', Spacing::Alone, span);
-    fbody.extend(map_ir_ty(ret_ty.as_str()?, span));
+    fbody.extend(ret_ty);
     p_punct(&mut fbody, ',', Spacing::Alone, span);
     p_ident(&mut fbody, "body", span);
     p_punct(&mut fbody, ':', Spacing::Alone, span);
     p_punct(&mut fbody, '&', Spacing::Alone, span);
     p_group(&mut fbody, Delimiter::Bracket, lowered, span);
-    p_group(&mut mbody, Delimiter::Brace, fbody, span);
+    // Keep length expressions in the function's scope. A glob import in
+    // the companion module cannot preserve self:: or super:: paths.
+    if has_array {
+        let name = fn_name.as_str()?;
+        let binding = format!("__gpu_helper_ir_{}", name.strip_prefix("r#").unwrap_or(name));
+        p_ident(&mut out, "const", span);
+        p_ident(&mut out, &binding, span);
+        out.extend(annotation);
+        p_path(&mut out, &["gpu", "emit", "IrFn"], span);
+        p_group(&mut out, Delimiter::Brace, fbody, span);
+        p_punct(&mut out, ';', Spacing::Alone, span);
+        p_ident(&mut mbody, "super", span);
+        p_colon2(&mut mbody, span);
+        p_ident(&mut mbody, &binding, span);
+    } else {
+        p_path(&mut mbody, &["gpu", "emit", "IrFn"], span);
+        p_group(&mut mbody, Delimiter::Brace, fbody, span);
+    }
     p_punct(&mut mbody, ';', Spacing::Alone, span);
 
+    p_ident(&mut out, "pub", span);
+    p_ident(&mut out, "mod", span);
+    out.extend([TokenTree::Ident(name_id)]);
     p_group(&mut out, Delimiter::Brace, mbody, span);
     Ok(out)
 }
@@ -981,7 +953,10 @@ fn lower_block(
                         }
                     };
                     emit_assign_stmt(&mut f.out, lhs, val, sp);
-                } else if is_id(f.toks.get(p), "discard") {
+                } else if cur == p + 2 && is_id(f.toks.get(p), "discard")
+                    && matches!(f.toks.get(p + 1), Some(TokenTree::Group(g))
+                        if g.delimiter() == Delimiter::Parenthesis && g.stream().is_empty())
+                {
                     p_path(&mut f.out, &["gpu", "emit", "IrStmt", "Discard"], sp);
                     p_punct(&mut f.out, ',', Spacing::Alone, sp);
                 } else if is_workgroup_barrier_call(&f.toks, p, cur) {
@@ -1400,7 +1375,7 @@ fn emit_return_stmt<const N: usize>(
     if start >= end {
         p_path(out, &["gpu", "emit", "IrStmt", "Return"], span);
         let mut inner = TokenStream::new();
-        p_ident(&mut inner, "None", span);
+        p_path(&mut inner, &["core", "option", "Option", "None"], span);
         p_group(out, Delimiter::Parenthesis, inner, span);
         p_punct(out, ',', Spacing::Alone, span);
         return Ok(());
@@ -1408,7 +1383,7 @@ fn emit_return_stmt<const N: usize>(
     // Vertex struct return: `SlugSiteVaryings { pos: Position(...), uv: ..., ... }`
     if let Some(vs_out) = vertex_out_struct {
         if let (Some(TokenTree::Ident(_)), Some(TokenTree::Group(fg))) = (toks.get(start), toks.get(start + 1)) {
-            if fg.delimiter() == Delimiter::Brace {
+            if start + 2 == end && fg.delimiter() == Delimiter::Brace {
                 let mut init_c = TokenStream::new();
                 p_path(&mut init_c, &["gpu", "emit", "IrExpr", "Construct"], span);
                 let mut cargs = TokenStream::new();
@@ -1444,12 +1419,12 @@ fn emit_return_stmt<const N: usize>(
                             continue;
                         }
                     }
-                    i += 1;
+                    return Err("expected named GPU vertex fields without struct update syntax");
                 }
 
                 p_path(out, &["gpu", "emit", "IrStmt", "Return"], span);
                 let mut inner = TokenStream::new();
-                p_ident(&mut inner, "Some", span);
+                p_path(&mut inner, &["core", "option", "Option", "Some"], span);
                 p_group(&mut inner, Delimiter::Parenthesis, mk_var("_out", span), span);
                 p_group(out, Delimiter::Parenthesis, inner, span);
                 p_punct(out, ',', Spacing::Alone, span);
@@ -1461,7 +1436,7 @@ fn emit_return_stmt<const N: usize>(
     let expr = lower_expr_range(toks, start, end, span)?;
     p_path(out, &["gpu", "emit", "IrStmt", "Return"], span);
     let mut inner = TokenStream::new();
-    p_ident(&mut inner, "Some", span);
+    p_path(&mut inner, &["core", "option", "Option", "Some"], span);
     p_group(&mut inner, Delimiter::Parenthesis, expr, span);
     p_group(out, Delimiter::Parenthesis, inner, span);
     p_punct(out, ',', Spacing::Alone, span);
@@ -1486,10 +1461,10 @@ fn emit_let_stmt(
     p_punct(&mut b, ':', Spacing::Alone, span);
     match ty {
         Some(t) => {
-            p_ident(&mut b, "Some", span);
+            p_path(&mut b, &["core", "option", "Option", "Some"], span);
             p_group(&mut b, Delimiter::Parenthesis, map_ir_ty(t, span), span);
         }
-        None => p_ident(&mut b, "None", span),
+        None => p_path(&mut b, &["core", "option", "Option", "None"], span),
     }
     p_punct(&mut b, ',', Spacing::Alone, span);
     p_ident(&mut b, "mutable", span);
@@ -1780,14 +1755,22 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         put(&mut args, argc, lv, "GPU IR argument or field limit exceeded")?;
                         argc += 1;
                     }
-                    finalize_call(callee.as_str()?, &mut args, argc, span)?
+                    let expr = finalize_call(callee.as_str()?, &mut args, argc, span)?;
+                    if args.iter().any(Option::is_some) {
+                        return Err("unexpected extra GPU IR argument");
+                    }
+                    expr
                 }
                 ExprKind::Method { obj, method, mut args, mut argc, span } => {
                     if let Some(lv) = last_val {
                         put(&mut args, argc, lv, "GPU IR argument or field limit exceeded")?;
                         argc += 1;
                     }
-                    finalize_method(obj, method.as_str()?, &mut args, argc, span)?
+                    let expr = finalize_method(obj, method.as_str()?, &mut args, argc, span)?;
+                    if args.iter().any(Option::is_some) {
+                        return Err("unexpected extra GPU IR argument");
+                    }
+                    expr
                 }
                 ExprKind::SelectElse { cond, then_val, span } => {
                     let else_val = last_val.ok_or("missing GPU IR expression")?;
@@ -2349,7 +2332,7 @@ fn finalize_method(
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "level", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_ident(&mut b, "None", span);
+            p_path(&mut b, &["core", "option", "Option", "None"], span);
             p_group(&mut out, Delimiter::Brace, b, span);
             out
         }
@@ -2377,7 +2360,7 @@ fn finalize_method(
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "level", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_ident(&mut b, "Some", span);
+            p_path(&mut b, &["core", "option", "Option", "Some"], span);
             let mut r = TokenStream::new();
             p_ref(&mut r, lvl_e, span);
             p_group(&mut b, Delimiter::Parenthesis, r, span);

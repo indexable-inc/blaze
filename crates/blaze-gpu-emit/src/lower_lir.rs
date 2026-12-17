@@ -1153,9 +1153,13 @@ fn lower_simple_node<A: Allocator + Copy>(
     }
     let ff = float_flags(policy);
     let out_v = match kind {
-        NodeKind::ConstI32(v) => Some(b.iconst(Ty::I32, u128::from(v.cast_unsigned()))),
+        NodeKind::ConstI32(v) => {
+            Some(b.iconst(Ty::I32, u128::from(u32::from_ne_bytes(v.to_ne_bytes()))))
+        }
         NodeKind::ConstU32(v) => Some(b.iconst(Ty::I32, u128::from(v))),
-        NodeKind::ConstI64(v) => Some(b.iconst(Ty::I64, u128::from(v.cast_unsigned()))),
+        NodeKind::ConstI64(v) => {
+            Some(b.iconst(Ty::I64, u128::from(u64::from_ne_bytes(v.to_ne_bytes()))))
+        }
         NodeKind::ConstF32(bits) => Some(b.fconst(Ty::F32, u128::from(bits))),
         NodeKind::ConstBool(v) => Some(b.iconst(Ty::I1, u128::from(u8::from(v)))),
         NodeKind::GpuThreadId { .. } | NodeKind::GpuBuiltin { .. } => Some(b.iconst(Ty::I32, 0)),

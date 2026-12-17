@@ -591,6 +591,7 @@ fn emit_flash_attention<A: Allocator + Clone>(
     let d_dot_hdr = b.create_block(BlockKind::Normal);
     let d_dot_body = b.create_block(BlockKind::Normal);
     let online_blk = b.create_block(BlockKind::Normal);
+    let update_blk = b.create_block(BlockKind::Normal);
     let v_hdr = b.create_block(BlockKind::Normal);
     let v_body = b.create_block(BlockKind::Normal);
     let j_latch = b.create_block(BlockKind::Normal);
@@ -662,7 +663,16 @@ fn emit_flash_attention<A: Allocator + Clone>(
     b.begin(online_blk);
     let dot_final = b.param(Ty::F32);
     let score = b.binary(Op::Fmul, Flags::NONE, dot_final, c_scale);
-    let m_new = b.binary(Op::FmaxNum, Flags::NONE, m_j, score);
+    // A masked key contributes neither a score nor a value. Skip it before
+    // subtracting -inf from -inf or multiplying a non-finite V by zero.
+    let j_next = b.binary(Op::Add, Flags::NONE, j, c.i_one);
+    let masked = b.fcmp(FloatCond::Oeq, score, c.f_neg_inf);
+    b.br(Flags::NONE, masked, (j_hdr, &[j_next, m_j, l_j]), (update_blk, &[]));
+
+    b.begin(update_blk);
+    let m_new = crate::lower_lir::emit_monoid_combine(
+        b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, m_j, score,
+    );
     let diff_old = b.binary(Op::Fsub, Flags::NONE, m_j, m_new);
     let diff_cur = b.binary(Op::Fsub, Flags::NONE, score, m_new);
     let alpha = emit_rational_exp_neg(b, diff_old, contract_fma, c);
@@ -690,7 +700,6 @@ fn emit_flash_attention<A: Allocator + Clone>(
     b.jump((v_hdr, &[dv_next]));
 
     b.begin(j_latch);
-    let j_next = b.binary(Op::Add, Flags::NONE, j, c.i_one);
     b.jump((j_hdr, &[j_next, m_new, l_new]));
 
     b.begin(kb_latch);
@@ -710,7 +719,10 @@ fn emit_flash_attention<A: Allocator + Clone>(
     let n_idx = b.binary(Op::Add, Flags::NONE, i_row_base, dn);
     let n_p = emit_elem_ptr(b, out_ptr, n_idx, c);
     let n_val = emit_load_f32(b, n_p);
-    let n_norm = b.binary(Op::Fdiv, Flags::NONE, n_val, l_final);
+    // An entirely masked row still contains the zeros written by zero_body.
+    let empty = b.fcmp(FloatCond::Oeq, l_final, c.f_zero);
+    let divisor = b.select(Flags::NONE, empty, c.f_one, l_final);
+    let n_norm = b.binary(Op::Fdiv, Flags::NONE, n_val, divisor);
     emit_store_f32(b, n_norm, n_p);
     let dn_next = b.binary(Op::Add, Flags::NONE, dn, c.i_one);
     b.jump((norm_hdr, &[dn_next, l_final]));
@@ -959,7 +971,10 @@ fn emit_softmax<A: Allocator + Clone>(
     b.begin(max_body);
     let m_idx = elem_index(b, cm);
     let mv = emit_load_at(b, src_ptr, m_idx, c);
-    let rmax_next = b.binary(Op::FmaxNum, Flags::NONE, rmax, mv);
+    // A NaN among masked entries must not be mistaken for an all-masked row.
+    let rmax_next = crate::lower_lir::emit_monoid_combine(
+        b, MonoidOp::Max, ScalarTy::F32, NumericPolicy::STRICT, rmax, mv,
+    );
     let cm_next = b.binary(Op::Add, Flags::NONE, cm, c.i_one);
     b.jump((max_hdr, &[cm_next, rmax_next]));
 

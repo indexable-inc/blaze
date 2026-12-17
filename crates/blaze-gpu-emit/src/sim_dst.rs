@@ -7,6 +7,7 @@ use crate::gpu::{
 };
 use crate::tests::Sink;
 use blaze_lir::eval::{Outcome, Val, run_in};
+use blaze_lir::{FloatCond, Op};
 use blaze_own::{
     Alloc, Erased, cap::String,
     testing::{Counting, TestHeap},
@@ -539,7 +540,7 @@ fn check_mil_abi(graph: &ComputeGraph, workload: Workload, m: u32, k: u32) using
     let mut unrepresentable = ComputeGraph::new();
     let input = unrepresentable.input(
         0,
-        Shape::d2(i32::MAX.cast_unsigned() + 1, 1),
+        Shape::d2(1_u32 << 31, 1),
         ScalarTy::F32,
         NumericPolicy::STRICT,
     );
@@ -671,7 +672,15 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
             }
             shader.free();
             let lowered = lower_graph_to_lir(&graph, None, alloc).unwrap();
-            blaze_lir::verify_in(lowered.func.view(), alloc).unwrap();
+            let view = lowered.func.view();
+            blaze_lir::verify_in(view, alloc).unwrap();
+            if matches!(workload, Workload::Softmax { .. } | Workload::Attention { .. }) {
+                // The maximum of [NaN, -inf] must not look like an entirely masked row.
+                assert!(!(0..view.len()).any(|i| view.op(i) == Op::FmaxNum));
+                assert!((0..view.len()).any(|i| {
+                    view.op(i) == Op::Fcmp && view.operands(i).float_cond() == FloatCond::Uno
+                }));
+            }
             graph.free();
         }
         allocator.inner().assert_empty();

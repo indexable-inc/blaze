@@ -826,6 +826,14 @@ impl Parser<'_> {
         loop {
             let span = self.span();
             let op = match self.kind(0) {
+                // Check the direct declarator before function declarations
+                // split off their result or parameter adjustment erases an array.
+                T::LBracket | T::LParen if matches!(ops.last(), Some(Derived::Function { .. })) => {
+                    return Err(self.expected("function returning an object type or void"));
+                }
+                T::LParen if matches!(ops.last(), Some(Derived::Array { .. })) => {
+                    return Err(self.expected("array of objects"));
+                }
                 T::LBracket => {
                     check_chain(ops.len() + 1)?;
                     self.pos += 1;
@@ -942,6 +950,11 @@ impl Parser<'_> {
         );
         let variadic = loop {
             if self.kind(0) == T::Ellipsis {
+                if params.is_empty() && self.pp.lang == Lang::C
+                    && matches!(self.pp.dialect, CDialect::C11 | CDialect::C17)
+                {
+                    return Err(self.expected("parameter before ellipsis"));
+                }
                 let param = self.ast.push_variadic_param(self.span())?;
                 self.pos += 1;
                 params.try_push(param)?;
@@ -952,6 +965,9 @@ impl Parser<'_> {
                 return Err(self.expected("parameter type"));
             }
             let (name, ty) = self.object_declarator(spec.ty, DeclaratorMode::Parameter, depth + 1)?;
+            if ty == spec.ty && spec.builtin == Some(BuiltinTyKind::Void) {
+                return Err(self.expected("void only as the sole unnamed parameter"));
+            }
             self.bind(name, false)?;
             let span = self.through_previous(spec.span);
             let param = self.ast.push_param_decl(name, ty, span)?;

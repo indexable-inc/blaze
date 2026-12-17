@@ -128,6 +128,8 @@ pub struct Typed<'b> {
     /// list of `types`; blaze-typeck `Checked::const_args`): `[Self, trait args..]` for
     /// `Self::NAME`, `T::NAME` or `<T as Tr>::NAME`, the impl's for an inherent impl's.
     pub const_args: (&'b [ExprId], &'b [List]),
+    /// Constant pattern arguments in `types`, sorted by pattern, including range bounds.
+    pub pat_const_args: (&'b [PatId], &'b [List]),
     /// Each field a base-less struct expression `S { a: 1, .. }` takes from its default
     /// (RFC 3681; blaze-typeck `Checked::default_fields`), sorted by expression then field:
     /// the expression, the field's index in its variant, the default's key (a constant over
@@ -163,6 +165,7 @@ impl<'b> Typed<'b> {
             expr_defs: (checked.expr_defs.column::<0>(), checked.expr_defs.column::<1>()),
             pat_defs: (checked.pat_defs.column::<0>(), checked.pat_defs.column::<1>()),
             const_args: (checked.const_args.column::<0>(), checked.const_args.column::<1>()),
+            pat_const_args: (checked.pat_const_args.column::<0>(), checked.pat_const_args.column::<1>()),
             default_fields: (checked.default_fields.column::<0>(), checked.default_fields.column::<1>(), checked.default_fields.column::<2>()),
             fru_fields: (checked.fru_fields.column::<0>(), checked.fru_fields.column::<1>(), checked.fru_fields.column::<2>()),
             union_pats: (checked.union_pats.column::<0>(), checked.union_pats.column::<1>()),
@@ -178,6 +181,7 @@ impl<'b> Typed<'b> {
             && self.expr_defs.0.len() == self.expr_defs.1.len()
             && self.pat_defs.0.len() == self.pat_defs.1.len()
             && self.const_args.0.len() == self.const_args.1.len()
+            && self.pat_const_args.0.len() == self.pat_const_args.1.len()
             && self.default_fields.0.len() == self.default_fields.1.len() && self.default_fields.0.len() == self.default_fields.2.len()
             && self.fru_fields.0.len() == self.fru_fields.1.len() && self.fru_fields.0.len() == self.fru_fields.2.len()
             && self.union_pats.0.len() == self.union_pats.1.len()

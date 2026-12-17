@@ -905,6 +905,45 @@ fn a_forward_declaration_and_its_body_are_one_row() {
     }
 }
 
+#[test]
+fn tied_declarations_choose_names_by_spelling_and_require_matching_attributes() {
+    let build = |params: [&str; 2], attrs: FnAttrs| {
+        let mut b = builder();
+        let int = Types::new(false).int(&mut b).unwrap();
+        let ty = func(&mut b, int, &[int]).unwrap();
+        for param in params {
+            function_of(&mut b, "f", ty, &[param], 10, Linkage::External, false).unwrap();
+        }
+        b.fns[1].attrs = attrs.0;
+        b
+    };
+    let bytes = encoded(&build(["z", "a"], FnAttrs::NONE));
+    assert_eq!(bytes.as_slice(), encoded(&build(["a", "z"], FnAttrs::NONE)).as_slice());
+    let view = DeclsView::open(bytes.as_slice()).unwrap();
+    assert_eq!(view.fns.len(), 1);
+    assert_eq!(view.name(view.param_names(&view.fns[0])[0]), "a");
+    for params in [["z", "a"], ["a", "z"]] {
+        let b = build(params, FnAttrs::MAY_THROW);
+        let e = with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()).unwrap_err();
+        assert!(matches!(e, ModelError::Redeclared { .. }), "{e:?}");
+    }
+}
+
+#[test]
+fn named_enums_conflict_even_when_their_first_constants_differ() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let name = b.name("level").unwrap();
+    let place = origin(&mut b, 0).unwrap();
+    for spelling in ["LOW", "HIGH"] {
+        let e = b.declare_enum(Some(name), NsId::GLOBAL, place).unwrap();
+        let c = EnumConst { name: b.name(spelling).unwrap(), value: 0, at: 0, len: 0 };
+        b.define_enum(e, int, &[c], true, false).unwrap();
+    }
+    let e = with alloc = heap() { encode(&b, NoPlant) }.map(|_| ()).unwrap_err();
+    assert!(matches!(e, ModelError::Duplicate { kind: DeclKind::Enum, .. }), "{e:?}");
+}
+
 /// numpy's API table and two of its slots (__multiarray_api.h): `static void **PyArray_API =
 /// NULL;` (:644), `#define PyArray_GetNDArrayCVersion (*(unsigned int (*)(void)) PyArray_API[0])`
 /// (:650) and `#define PyArray_Type (*(PyTypeObject *)PyArray_API[2])` (:652).
@@ -1787,6 +1826,40 @@ fn array_limits_use_the_targets_pointer_width_and_call_rules() {
         ("huge", Unexpressed::LayoutNotReproduced),
         ("invalid", Unexpressed::NotAValue),
     ]);
+}
+
+#[test]
+fn array_constness_follows_elements_but_stops_at_pointers() {
+    let mut b = builder();
+    let ch = Types::new(false).const_char(&mut b).unwrap();
+    let row = b.ty(CType::Array { elem: ch, len: Some(4), quals: Quals::NONE }).unwrap();
+    let matrix = b.ty(CType::Array { elem: row, len: Some(2), quals: Quals::NONE }).unwrap();
+    variable(&mut b, "matrix", matrix, Linkage::External, VarInit::Absent).unwrap();
+    let row_ptr = ptr(&mut b, row).unwrap();
+    let rows = b.ty(CType::Array { elem: row_ptr, len: Some(2), quals: Quals::NONE }).unwrap();
+    variable(&mut b, "rows", rows, Linkage::External, VarInit::Absent).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub unsafe static matrix: [[::core::ffi::c_char; 4]; 2];");
+    assert_has(&rust, "pub static mut rows: [*const [::core::ffi::c_char; 4]; 2];");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn slot_can_read_a_nullable_callback_as_a_data_pointer() {
+    let mut b = builder();
+    let void = Types::new(false).void(&mut b).unwrap();
+    let signature = func(&mut b, void, &[]).unwrap();
+    let callback = ptr(&mut b, signature).unwrap();
+    let entries = ptr(&mut b, callback).unwrap();
+    let table = variable(&mut b, "callbacks", entries, Linkage::External, VarInit::Absent).unwrap();
+    let ty = ptr(&mut b, void).unwrap();
+    let slot = b.name("address").unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    b.constant(slot, MacroValue::Slot { table, index: 0, ty, deref: false }, o).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub unsafe fn address() -> *mut ::core::ffi::c_void");
+    assert_has(&rust, "unsafe { ::core::mem::transmute(table.add(0).read()) }\n}");
+    assert!(findings.is_empty(), "{findings:?}");
 }
 
 #[test]

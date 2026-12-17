@@ -58,6 +58,7 @@
   "conclusions": [
     "H89 source audit — CPU expansion and explicit level lists share feature resolution, so both must apply the same architecture restrictions.",
     "H185 source audit — Only constant table construction uses the private infallible name lookup in production. Static table bounds protect index conversions. The only external crate caller uses cpus::features. No builds or tests were run.",
-    "H213 source audit — Finite monotone implication unions terminate on cycles. Levels are additive, repeated names are idempotent and signed switches are rejected. Last supported level wins. Added regression tests without compiling or running them."
+    "H213 source audit — Finite monotone implication unions terminate on cycles. Levels are additive, repeated names are idempotent and signed switches are rejected. Last supported level wins. Added regression tests without compiling or running them.",
+    "H237 source audit — Replaced three is_sorted_by calls in CPU table tests with strict adjacent comparisons for Stage-0. Source inspection confirmed strict ordering and valid set indices across 13 targets, 1096 CPU rows and 438 feature sets. Workspace signatures matched. Feature output follows bit order independently of hash iteration. Static review only. No compilation or tests ran."
   ]
 }

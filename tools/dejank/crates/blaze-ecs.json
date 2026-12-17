@@ -69,6 +69,21 @@
         "crates/blaze-ecs-wasm/src/lib.rs",
         "crates/blaze-ecs-wasm/src/shaders.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H237",
+      "severity": "P1",
+      "summary": "Remove stale With rules and reset cached change detection on snapshot restore",
+      "mechanism": "Validate both ends of With rules and prune dead triggers and requirements, including pair relations and targets. Reset the implicit changed(Comp) baseline only after successful restore, preserving explicit overrides and the table ID prefix. Guard both mutable slice splits with explicit bounds for Stage-0.",
+      "files": [
+        "crates/blaze-ecs/src/guarded.rs",
+        "crates/blaze-ecs/src/query.rs",
+        "crates/blaze-ecs/src/query_dsl.rs",
+        "crates/blaze-ecs/src/table.rs",
+        "crates/blaze-ecs/src/tests.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ]
     }
   ],
   "open": [
@@ -109,6 +124,7 @@
     "Exhausted u32::MAX entity generations are permanently retired against ABA (#3916).",
     "Snapshot replay is atomic via staged World construction and swap-on-success; v1 remains readable and v2 preserves custom OneOf scopes (#3916).",
     "ECS <-> WASM cross-crate seam audit verified 32-bit slot/32-bit generation packing vs 16-bit WASM handle packing and 32-byte GPU node/edge layouts, fixed 10 P1 seam bugs, and completely decoupled explorer.rs and ui/** onto public crate-root core APIs for zero-friction extraction into blaze-ecs-explorer (#3954); zero open P0/P1 issues remain after adversarial diff review.",
-    "H193 moved ten reflection, HTTP and UI tests plus two graph tests to blaze-ecs-explorer."
+    "H193 moved ten reflection, HTTP and UI tests plus two graph tests to blaze-ecs-explorer.",
+    "H237 reviewed blaze-comptime, blaze-data, blaze-int, blaze-json, blaze-own and test-only blaze-sim calls. No unordered hash iteration was found in archetype, query or snapshot output. Source review only. No compilation or tests ran."
   ]
 }
