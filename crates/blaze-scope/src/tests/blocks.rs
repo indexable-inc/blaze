@@ -472,7 +472,7 @@ fn a_dependency_s_call_whose_expansion_writes_a_block_is_expanded() {
         .krate(0)
         .made
         .values()
-        .filter(|m| m.origin.is_block() && m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|m| m.origin.is_block() && m.info.name.map_or(false, |n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .count();
     assert_eq!(expansion_blocks, BODIES, "one module per `shown!` expansion's block holding a call: {notes:?}");
     std::println!("BLOCK a dependency's format!-shaped call: expanded in {BODIES} bodies, {expansion_blocks} expansion block modules; flat! not expanded");
@@ -509,7 +509,7 @@ fn a_call_in_a_statement_under_a_false_cfg_names_nothing() {
             .done
             .values()
             .flat_map(|r| r.scope.0.errors.iter())
-            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().is_some_and(|s| *s == first)))
+            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().map_or(false, |s| *s == first)))
             .count()
     };
     assert_eq!(refused("serde_json"), 0, "a call under a false `cfg` is resolved");
@@ -673,7 +673,7 @@ fn builtin_assert_with_message_files_its_expansion_block_modules() {
         .krate(0)
         .made
         .values()
-        .filter(|m| m.origin.is_block() && m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|m| m.origin.is_block() && m.info.name.map_or(false, |n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .count();
     // `with_msg`'s `assert!(x > K, ..)` writes two nested expansion block modules:
     // 1. `assert!`'s `if !(..) { $crate::panic::panic_2021!(..) }`
@@ -1385,7 +1385,7 @@ fn cfg_off_match_arm_with_struct_pattern_strips_body_macro_calls() {
             .done
             .values()
             .flat_map(|r| r.scope.0.errors.iter())
-            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().is_some_and(|s| *s == first)))
+            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().map_or(false, |s| *s == first)))
             .count()
     };
     assert_eq!(refused("ready"), 0, "calls inside cfg-off struct-pattern match arms must not be resolved");

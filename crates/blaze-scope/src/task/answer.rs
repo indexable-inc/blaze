@@ -124,7 +124,7 @@ fn entry<N: Name, R: Records<N>>(module: ItemKey, records: &R, alloc: Alloc<'_>)
         Held::Scope { scope, .. } => {
             let len = scope.mark(module).unwrap_or(0) as usize;
             let textual = scope.textual();
-            Ok(textual_digest(&textual[..len.min(textual.len())], alloc))
+            Ok(textual_digest(textual.get(..len).unwrap_or(textual), alloc))
         }
         Held::Failed { .. } => Ok(textual_digest::<N>(&[], alloc)),
         Held::Variants { .. } | Held::Unknown => Err(Lack::Wait(parent)),

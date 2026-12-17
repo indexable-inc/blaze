@@ -80,15 +80,11 @@ pub(crate) const NAMESPACES: [Namespace; 3] = [Namespace::Types, Namespace::Valu
 
 /// A cell's namespace and layer as one byte of its key.
 fn cell_slot(ns: Namespace, layer: Layer) -> u8 {
-    (ns_at(ns) as u8) * 2 + layer as u8
+    ns.byte() * 2 + layer as u8
 }
 
 fn ns_at(ns: Namespace) -> usize {
-    match ns {
-        Namespace::Types => 0,
-        Namespace::Values => 1,
-        Namespace::Macros => 2,
-    }
+    ns.index()
 }
 
 /// Which bindings of a name a cell holds.
@@ -556,7 +552,7 @@ pub(crate) struct RecTextual<'a, N> {
 impl<N> RecTextual<'_, N> {
     fn before(&self, child: ItemKey) -> Option<usize> {
         let Ok(i) = self.marks.binary_search_by_key(&child, |m| m.child) else { return None };
-        Some(self.marks[i].len as usize)
+        Some(self.marks.get(i)?.len as usize)
     }
 }
 
@@ -1355,8 +1351,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     ) -> Result<Cells<'a, N>, CellError> {
         let mut cells = with alloc = alloc { Cells::empty(facts, root, deps, plant) }?;
         let made = cells.make_modules(facts, &[root])?;
-        cells.walked = cells.modules.len() as ModId;
-        cells.root = cells.by_key[&root];
+        cells.walked = ModId::try_from(cells.modules.len()).map_err(|_| CellError::Facts {
+            module: root,
+            error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "module count limit", item: root }),
+        })?;
+        cells.root = *cells.by_key.get(&root).ok_or(CellError::Facts {
+            module: root, error: SurfaceError::NoRecord { fact: "ModuleDecls", item: root },
+        })?;
         for &m in made.iter() {
             if read(cells.modules[m as usize].key) {
                 cells.read_text(facts, m)?;
@@ -1390,7 +1391,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     ) -> Result<Cells<'a, N>, CellError> {
         let mut cells = with alloc = alloc { Cells::empty(facts, root, deps, CellPlant::None) }?;
         cells.make_modules_in(facts, &[root], Extent::Listed)?;
-        let r = cells.by_key[&root];
+        let r = *cells.by_key.get(&root).ok_or(CellError::Facts {
+            module: root, error: SurfaceError::NoRecord { fact: "ModuleDecls", item: root },
+        })?;
         cells.root = r;
         cells.make_modules_in(facts, prelude, Extent::Listed)?;
         cells.read_outer(facts, r)?;
@@ -1407,7 +1410,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             made = cells.make_modules_in(facts, &kids, Extent::Listed)?;
         }
-        cells.walked = cells.modules.len() as ModId;
+        cells.walked = ModId::try_from(cells.modules.len()).map_err(|_| CellError::Facts {
+            module: root,
+            error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "module count limit", item: root }),
+        })?;
         Ok(cells)
     }
 
@@ -1924,7 +1930,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 .with_crate_root(self.krate, |r| -> Result<(), CellError> {
                     for &(name, def, shapes) in r.macro_exports.iter() {
                         // The root's text fragment is the next one made (`read_fragment` below).
-                        let text = self.frags.len() as FragId;
+                        let text = FragId::try_from(self.frags.len()).map_err(|_| CellError::Facts {
+                            module: key,
+                            error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "fragment id limit", item: key }),
+                        })?;
                         let entry = (Def { key: def, kind: DefKind::Macro(shapes) }, Visibility::Public, Origin::MacroExport, text);
                         self.add_explicit(m, Namespace::Macros, name, entry)?;
                         self.stats.names_declared += 1;
@@ -2028,20 +2037,22 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         };
         // Check each table once before using its ordinals, including the
         // aggregate item ids and the one-based live-slot links.
-        let added = d.calls.len().saturating_add(d.uses.len());
-        let slots_len = d.mods.len().saturating_add(d.macro_rules.len()).saturating_add(d.calls.len());
-        for count in [d.items.len(), d.extern_crates.len(), self.items.len().saturating_add(added), slots_len] {
+        let items_len = self.items.len().checked_add(d.calls.len()).and_then(|n| n.checked_add(d.uses.len()))
+            .ok_or_else(|| limit("fragment item count"))?;
+        let slots_len = d.mods.len().checked_add(d.macro_rules.len()).and_then(|n| n.checked_add(d.calls.len()))
+            .ok_or_else(|| limit("fragment slot count"))?;
+        for count in [d.items.len(), d.extern_crates.len(), items_len, slots_len] {
             u32::try_from(count).map_err(|_| limit("fragment table limit"))?;
         }
         let mut slots: GuardedVec<'a, (u32, Slot<N>)> = GuardedVec::new_in(alloc);
-        for (k, it) in d.items.iter().enumerate() {
-            self.add_declared(m, it.ns, it.name, it.def, &it.vis, fid, (vis::ORD_ITEM, k as u32))?;
+        for (k, it) in (0..u32::MAX).zip(d.items.iter()) {
+            self.add_declared(m, it.ns, it.name, it.def, &it.vis, fid, (vis::ORD_ITEM, k))?;
             self.stats.names_declared += 1;
             if up.is_some() {
                 self.wrote(m, it.ns, it.name, it.def, fid);
             }
         }
-        for (k, c) in d.mods.iter().enumerate() {
+        for (k, c) in (0..u32::MAX).zip(d.mods.iter()) {
             let Some(&child) = self.by_key.get(&c.module) else {
                 return Err(CellError::Facts { module: c.module, error: SurfaceError::NoRecord { fact: "ModuleDecls", item: c.module } });
             };
@@ -2053,7 +2064,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             // A generated block has a textual position but binds no name in its parent.
             if !self.anonymous(child) {
-                self.add_declared(m, Namespace::Types, c.name, Def::module(c.module), &c.vis, fid, (vis::ORD_MOD, k as u32))?;
+                self.add_declared(m, Namespace::Types, c.name, Def::module(c.module), &c.vis, fid, (vis::ORD_MOD, k))?;
                 self.stats.names_declared += 1;
                 if up.is_some() {
                     self.wrote(m, Namespace::Types, c.name, Def::module(c.module), fid);
@@ -2062,8 +2073,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             self.modules[child as usize].mod_line = Some((fid, c.pos));
             slots.push((c.pos, Slot::Mod(child, c.macro_use)));
         }
-        for (k, ec) in d.extern_crates.iter().enumerate() {
-            let at = vis::VisAt { module: m, frag: fid, ord: (vis::ORD_EXTERN_CRATE, k as u32) };
+        for (k, ec) in (0..u32::MAX).zip(d.extern_crates.iter()) {
+            let at = vis::VisAt { module: m, frag: fid, ord: (vis::ORD_EXTERN_CRATE, k) };
             let macro_use = ec.macro_use.as_ref().map(|names| names.as_slice());
             self.extern_crate(ec.target, ec.rename, &ec.vis, macro_use, ec.pos, at, up)?;
         }
@@ -2087,7 +2098,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 };
                 let mut matched = None;
                 for pos in (0..search_end).rev() {
-                    if self.macro_use.get(pos).is_some_and(|slot| slot.order.is_none() && slot.root == root && slot.only.as_deref() == only) {
+                    if self.macro_use.get(pos).map_or(false, |slot| slot.order.is_none() && slot.root == root && slot.only.as_deref() == only) {
                         matched = Some(pos);
                         break;
                     }
@@ -2133,14 +2144,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if c.kind == CallShape::Attr
                 && c.path.kind == PathKind::Plain
                 && c.path.segments.len() >= 2
-                && self.tools.contains(&c.path.segments[0])
+                && c.path.segments.first().map_or(false, |name| self.tools.contains(name))
                 && self.plant != CellPlant::ToolAttrIsACall
             {
                 self.stats.tool_attrs += 1;
                 continue;
             }
             u32::try_from(c.path.segments.len()).map_err(|_| limit("macro path length"))?;
-            let id = self.items.len() as ItemId;
+            let id = ItemId::try_from(self.items.len()).map_err(|_| limit("fragment item id"))?;
             self.items.push(Item {
                 module: m,
                 index: u32::MAX,
@@ -2224,10 +2235,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             guess_skip_epoch: 0,
             guess_prev_live: GuardedVec::new_in(self.alloc),
         });
-        for (k, u) in d.uses.iter().enumerate() {
-            let at = vis::VisAt { module: m, frag: fid, ord: (vis::ORD_USE, k as u32) };
+        for (k, u) in (0..u32::MAX).zip(d.uses.iter()) {
+            let at = vis::VisAt { module: m, frag: fid, ord: (vis::ORD_USE, k) };
             u32::try_from(u.path.segments.len()).map_err(|_| limit("import path length"))?;
-            let id = self.items.len() as ItemId;
+            let id = ItemId::try_from(self.items.len()).map_err(|_| limit("fragment item id"))?;
             let vis = self.written_vis(at, &u.vis);
             let (glob, binds) = match u.leaf {
                 UseForm::Glob => (true, None),
@@ -2339,7 +2350,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let (m, fid) = (at.module, at.frag);
         let expanded = up.is_some();
         let (root, written) = match target {
-            ExternTarget::Dep(name) => (self.dep_roots.binary_search_by(|d| d.0.cmp(&name)).ok().map(|k| self.dep_roots[k].1), Some(name)),
+            ExternTarget::Dep(name) => (self.dep_roots.binary_search_by(|d| d.0.cmp(&name)).ok().and_then(|k| self.dep_roots.get(k)).map(|d| d.1), Some(name)),
             ExternTarget::SelfCrate => (Some(self.modules[self.root as usize].key), None),
         };
         let bound = match rename {
@@ -2453,7 +2464,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if usize::try_from(i)
                 .ok()
                 .and_then(|ix| self.items.get(ix))
-                .is_some_and(|it| it.require_textual_transparent && !it.textual_transparent)
+                .map_or(false, |it| it.require_textual_transparent && !it.textual_transparent)
             {
                 return Err(CellError::TextualEffectViolated { call: at.key, why: "nested_call_not_transparent" });
             }
@@ -2462,8 +2473,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for &(i, _, at, def) in ready.iter() {
             if at.shape == CallShape::Derive
                 && !self.helpers.contains_key(&def.key)
-                && self.items[i as usize].call_on.is_some_and(|on| {
-                    self.attr_after.get(&(at.frag, on)).is_some_and(|&last| last > at.pos)
+                && self.items[i as usize].call_on.map_or(false, |on| {
+                    self.attr_after.get(&(at.frag, on)).map_or(false, |&last| last > at.pos)
                 })
             {
                 let mut names: GuardedVec<'a, N> = GuardedVec::new_in(self.alloc);
@@ -2502,7 +2513,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if usize::try_from(i)
                 .ok()
                 .and_then(|ix| self.items.get(ix))
-                .is_some_and(|it| it.textual_transparent)
+                .map_or(false, |it| it.textual_transparent)
             {
                 self.verify_textual_transparent(at.key, f)?;
             }
@@ -2546,11 +2557,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     let is_builtin_check = usize::try_from(child)
                         .ok()
                         .and_then(|ix| self.items.get(ix))
-                        .is_some_and(|it| {
-                            it.call.is_some_and(|cat| {
+                        .map_or(false, |it| {
+                            it.call.map_or(false, |cat| {
                                 it.kind == PathKind::Plain
                                     && it.segments.len() == 1
-                                    && self.builtin_attr(cat, it.segments[0])
+                                    && it.segments.first().map_or(false, |&name| self.builtin_attr(cat, name))
                             })
                         });
                     if !is_builtin_check {
@@ -2671,7 +2682,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         match v {
             Visibility::Public => true,
             Visibility::Crate(k) => k == self.krate,
-            Visibility::Restricted(a) => self.by_key.get(&a).is_some_and(|&at| self.is_ancestor(at, from)),
+            Visibility::Restricted(a) => self.by_key.get(&a).map_or(false, |&at| self.is_ancestor(at, from)),
         }
     }
 
@@ -2740,8 +2751,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // The deepest ancestor made here (the root is always made: `load_reading`'s first).
         let made = chain.iter().position(|k| self.by_key.contains_key(k))?;
         for i in (1..=made).rev() {
-            let parent = self.by_key[&chain[i]];
-            let child = chain[i - 1];
+            let parent = *self.by_key.get(chain.get(i)?)?;
+            let child = *chain.get(i - 1)?;
             self.fill_record(parent, work);
             if self.by_key.contains_key(&child) {
                 continue;
@@ -2779,9 +2790,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             return Some(m);
         }
         let held = if key.crate_prefix() == self.krate.prefix() {
-            self.enums.is_some_and(|e| e.holds(key))
+            self.enums.map_or(false, |e| e.holds(key))
         } else {
-            self.plant != CellPlant::DepIsOutside && self.deps.is_some_and(|d| d.has_enum(key))
+            self.plant != CellPlant::DepIsOutside && self.deps.map_or(false, |d| d.has_enum(key))
         };
         if !held {
             return None;
@@ -2906,10 +2917,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     #[inline]
     #[blaze::max_complexity(O(1))]
     fn pop_cell(&mut self) -> Option<CellId> {
-        if self.cell_queue_head >= self.cell_queue.len() {
-            return None;
-        }
-        let c = self.cell_queue[self.cell_queue_head];
+        let c = *self.cell_queue.get(self.cell_queue_head)?;
         self.cell_queue_head += 1;
         if self.cell_queue_head == self.cell_queue.len() {
             self.cell_queue.clear();
@@ -2933,7 +2941,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     #[blaze::max_complexity(O(N))]
     pub(super) fn clear_cell_queue(&mut self) {
-        for &c in &self.cell_queue[self.cell_queue_head..] {
+        for &c in self.cell_queue.iter().skip(self.cell_queue_head) {
             self.cells[c as usize].queued = false;
         }
         self.cell_queue.clear();
@@ -2942,6 +2950,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     fn decide(&mut self, c: CellId, v: Value) {
         let cell = &mut self.cells[c as usize];
+        #[cfg(test)]
         debug_assert!(cell.value.is_none(), "a cell is decided once");
         cell.value = Some(v);
         cell.waiting_on = None;
@@ -3211,7 +3220,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 let brought = matches!(acc, Some(Value::Found(..) | Value::Ambiguous(..)));
                 if self.plant != CellPlant::CallsNoGrowth && !(ns == Namespace::Macros && brought) {
                     for &j in self.modules[m as usize].growth_candidates() {
-                        if skip == Skip::Call(j) || matches!(skip, Skip::Growth | Skip::Weak) || self.items[j as usize].grown || guess.is_some_and(|g| g.items.contains_key(&j)) {
+                        if skip == Skip::Call(j) || matches!(skip, Skip::Growth | Skip::Weak) || self.items[j as usize].grown || guess.map_or(false, |g| g.items.contains_key(&j)) {
                             continue;
                         }
                         return Step::Wait(Node::Item(j));
@@ -3335,10 +3344,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // attributes"): a one-segment attribute after a derive on its item, named in that
         // derive's helpers, is inert. The innermost scope of an attribute (rustc's
         // `Scope::DeriveHelpers`), so read before the textual scope.
-        if let Some(at) = self.items[i as usize].call.filter(|at| {
-            at.shape == CallShape::Attr && kind == PathKind::Plain && self.items[i as usize].segments.len() == 1
-        }) {
-            let name = self.items[i as usize].segments[0];
+        let item = &self.items[i as usize];
+        let plain_call = if let (PathKind::Plain, Some(at), [name]) = (kind, item.call, item.segments.as_slice()) {
+            Some((at, *name))
+        } else {
+            None
+        };
+        if let Some((at, name)) = plain_call.filter(|(at, _)| at.shape == CallShape::Attr) {
             match self.derive_helper(i, at, name, guess) {
                 Step::Done(true) => return Step::Done(Outcome::Inert),
                 Step::Done(false) => {}
@@ -3348,11 +3360,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
         }
-        if let Some(at) = self.items[i as usize].call.filter(|_| {
-            kind == PathKind::Plain && self.items[i as usize].segments.len() == 1 && self.plant != CellPlant::NoTextualScope
-        }) {
+        if let Some((at, name)) = plain_call.filter(|_| self.plant != CellPlant::NoTextualScope) {
             // A one-segment call looks in the textual scope first (Reference `macros.by-example.scope`).
-            let name = self.items[i as usize].segments[0];
             match self.textual(at.frag, at.pos, name, Some(at.shape), guess) {
                 // An attribute `macro_rules!` named like a built-in attribute: the textual scope
                 // is nearer than the built-in attribute scope, and the two are ambiguous.
@@ -3406,7 +3415,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     return Step::Done(Outcome::Failed(Unresolved::NotFound));
                 };
                 let named = match self.outer.externs.binary_search_by(|e| e.0.cmp(&s)) {
-                    Ok(k) => Some(self.outer.externs[k].1),
+                    Ok(k) => self.outer.externs.get(k).map(|e| e.1),
                     Err(_) => self.outer.added.get(&s).copied(),
                 };
                 let Some(named) = named else {
@@ -3445,9 +3454,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             return Step::Done(Outcome::Named([Some((Def::module(self.modules[cur as usize].key), ivis)), None, None]));
         }
         let steps = if glob { len } else { len.saturating_sub(1) };
+        // read_fragment checked that every path length fits the segment field.
+        let Ok(steps) = u32::try_from(steps) else { return self.unfollowed(i, Unfollowed::Through) };
         for k in first..steps {
-            let s = self.items[i as usize].segments[k];
-            self.items[i as usize].seg = k as u32;
+            let Some(&s) = self.items[i as usize].segments.get(k as usize) else {
+                return self.unfollowed(i, Unfollowed::Through);
+            };
+            self.items[i as usize].seg = k;
             // The kind of an ambiguity `first_segment` answers (`GlobVsOuter` where a glob's
             // candidate meets a different outer one); every other ambiguity here is two globs'.
             let mut amb_kind = AmbiguityKind::GlobVsGlob;
@@ -3502,7 +3515,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if glob {
             return Step::Done(Outcome::Glob(self.modules[cur as usize].key));
         }
-        self.items[i as usize].seg = len.saturating_sub(1) as u32;
+        self.items[i as usize].seg = steps;
         let Some(&leaf) = self.items[i as usize].segments.last() else {
             return Step::Done(Outcome::Failed(Unresolved::NotFound));
         };
@@ -3592,7 +3605,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 match tex {
                     Some(def) => {
                         self.fill_pending(self.root);
-                        let exported = self.modules[self.root as usize].explicit.get(&(Namespace::Macros, leaf)).is_some_and(|e| e.0 == def && e.2 == Origin::MacroExport);
+                        let exported = self.modules[self.root as usize].explicit.get(&(Namespace::Macros, leaf)).map_or(false, |e| e.0 == def && e.2 == Origin::MacroExport);
                         Read::Ready(Value::Found(def, if exported { Visibility::Public } else { Visibility::Crate(self.krate) }))
                     }
                     // Else the leaf is a first segment (R6-R8), in each namespace.
@@ -3628,7 +3641,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     let of_extern = ns == Namespace::Types
                         && ivis == Visibility::Public
                         && self.plant != CellPlant::ExternReexportNarrowed
-                        && self.modules[through as usize].explicit.get(&(ns, leaf)).is_some_and(|e| e.0 == def && e.2 == Origin::ExternCrate);
+                        && self.modules[through as usize].explicit.get(&(ns, leaf)).map_or(false, |e| e.0 == def && e.2 == Origin::ExternCrate);
                     out[ns_at(ns)] = Some((def, if of_extern { ivis } else { self.narrower(ivis, vis, m) }));
                 }
             }
@@ -3678,9 +3691,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             return Step::Done((Value::Found(def, vis), from));
         }
         let (mut found, mut outside) = (None, false);
-        let named_count = self.modules[m as usize].named.get(&name).map_or(0, |v| v.len());
-        for k in 0..named_count {
-            let j = self.modules[m as usize].named[&name][k];
+        let named = self.modules[m as usize].named.get(&name);
+        for &j in named.into_iter().flat_map(|ids| ids.iter()) {
             if j == me {
                 continue; // an import never justifies itself
             }
@@ -3824,7 +3836,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// under a guess, where a call adds nothing).
     fn growing(&self, m: ModId, me: ItemId, guess: Option<&Guess<'a>>) -> Option<ItemId> {
         self.modules[m as usize].growth_candidates().iter().copied().find(|&j| {
-            j != me && !self.items[j as usize].grown && !guess.is_some_and(|g| g.items.contains_key(&j))
+            j != me && !self.items[j as usize].grown && !guess.map_or(false, |g| g.items.contains_key(&j))
         })
     }
 
@@ -3874,7 +3886,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let me_pos = usize::try_from(me).ok().and_then(|i| self.items.get(i)).map(|it| (it.at, it.pos))?;
         let root_mod = usize::try_from(self.root).ok().and_then(|i| self.modules.get(i))?;
         root_mod.growth_candidates().iter().copied().find(|&j| {
-            if j == me || guess.is_some_and(|g| g.items.contains_key(&j)) {
+            if j == me || guess.map_or(false, |g| g.items.contains_key(&j)) {
                 return false;
             }
             let Some(it) = usize::try_from(j).ok().and_then(|ix| self.items.get(ix)) else {
@@ -3892,7 +3904,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// `sub`: a call's shape; a scope's candidate of the wrong sub-namespace is passed over
     /// ([`same_sub`]) and the walk goes on to the next scope.
     fn outer_of(&mut self, module: ModId, ns: Namespace, name: N, sub: Option<CallShape>, guess: Option<&Guess<'a>>) -> Step<Option<Value>> {
-        let wrong = |v: Value| matches!(v, Value::Found(d, _) if sub.is_some_and(|s| !same_sub(d, s)));
+        let wrong = |v: Value| matches!(v, Value::Found(d, _) if sub.map_or(false, |s| !same_sub(d, s)));
         let implicit = !self.modules[module as usize].no_implicit_prelude;
         if implicit && ns == Namespace::Types {
             if self.plant == CellPlant::R8MacroReplaces {
@@ -4020,7 +4032,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     }
                 };
                 if let Some(Outcome::Called(def)) = outcome {
-                    if self.helpers.get(&def.key).is_some_and(|h| h.binary_search(&name).is_ok()) {
+                    if self.helpers.get(&def.key).map_or(false, |h| h.binary_search(&name).is_ok()) {
                         return Step::Done(true);
                     }
                 }
@@ -4028,7 +4040,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let Some((up, pos)) = self.frags[frag as usize].up else { return Step::Done(false) };
             let slots = &self.frags[up as usize].slots;
             let Ok(k) = slots.binary_search_by_key(&pos, |s| s.0) else { return Step::Done(false) };
-            let Slot::Call(call) = slots[k].1 else { return Step::Done(false) };
+            let Some(Slot::Call(call)) = slots.get(k).map(|s| s.1) else { return Step::Done(false) };
             if self.items[call as usize].call.map_or(true, |c| c.shape != CallShape::Attr) {
                 return Step::Done(false);
             }
@@ -4092,7 +4104,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             Some(_) | None => None,
         };
         let inner = match inner {
-            Value::Found(d, _) if sub.is_some_and(|s| !same_sub(d, s)) => Value::NotFound,
+            Value::Found(d, _) if sub.map_or(false, |s| !same_sub(d, s)) => Value::NotFound,
             v => v,
         };
         let caller = self.items[me as usize].module;
@@ -4106,7 +4118,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         };
         match inner {
             Value::Found(d, v) | Value::Ambiguous(d, v) => {
-                if from == From::Glob && outer_def.is_some_and(|od| od != d) && self.plant != CellPlant::GlobBeatsOuter {
+                if from == From::Glob && outer_def.map_or(false, |od| od != d) && self.plant != CellPlant::GlobBeatsOuter {
                     // `...ambiguity.glob-vs-outer`: the import fails at its first segment, and
                     // its error names this kind (not two globs').
                     *amb_kind = AmbiguityKind::GlobVsOuter;
@@ -4365,7 +4377,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let it = &self.items[t as usize];
             let outcome = if it.outcome.is_some() || it.grown {
                 it.outcome
-            } else if guess.is_some_and(|g| g.items.contains_key(&t)) {
+            } else if guess.map_or(false, |g| g.items.contains_key(&t)) {
                 return Step::Done(Fate::Undecided);
             } else {
                 return Step::Wait(Node::Item(t));
@@ -4380,14 +4392,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Whether call `i` (written at `at`) is a [`CallRole::AfterDerive`] call of its item.
     fn is_taker(&self, i: ItemId, at: CallAt) -> bool {
         let Some(on) = self.items[i as usize].call_on else { return false };
-        self.after_derive_on.get(&(at.frag, on)).is_some_and(|calls| calls.takers.contains(&i))
+        self.after_derive_on.get(&(at.frag, on)).map_or(false, |calls| calls.takers.contains(&i))
     }
 
     /// Whether call `i` (written at `at`) is a [`CallRole::AfterDeriveBeforeDerive`] call: a
     /// `#[derive]` is written after it on its item.
     fn derive_follows(&self, i: ItemId, at: CallAt) -> bool {
         let Some(on) = self.items[i as usize].call_on else { return false };
-        self.after_derive_on.get(&(at.frag, on)).is_some_and(|calls| calls.before_derive.contains(&i))
+        self.after_derive_on.get(&(at.frag, on)).map_or(false, |calls| calls.before_derive.contains(&i))
     }
 
     /// A call written at `at` that selected `def`: called when `def` takes the call's shape;
@@ -4428,12 +4440,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             return false;
         }
         let Some(on) = self.items[i as usize].call_on else { return false };
-        self.derives_on.get(&(at.frag, on)).is_some_and(|derives| derives.iter().any(|&d| self.items[d as usize].pos < at.pos))
+        self.derives_on.get(&(at.frag, on)).map_or(false, |derives| derives.iter().any(|&d| self.items[d as usize].pos < at.pos))
     }
 
     /// The text of `m` defines a `macro_rules!` named `name`.
     fn has_rules(&self, m: ModId, name: N) -> bool {
-        self.frags[self.modules[m as usize].text as usize].slots.iter().any(|s| matches!(s.1, Slot::Rules(n, ..) if n == name))
+        let Some(frag) = self.frags.get(self.modules[m as usize].text as usize) else { return false };
+        frag.slots.iter().any(|s| matches!(s.1, Slot::Rules(n, ..) if n == name))
     }
 
     /// Ensures `self.frags[f].prev_live` is initialized for `textual` skip compression.
@@ -4447,9 +4460,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         frag.prev_live.reserve(frag.slots.len());
         let mut last = 0u32;
-        for (i, (_, slot)) in frag.slots.iter().enumerate() {
+        for (pos, (_, slot)) in (1u32..=u32::MAX).zip(frag.slots.iter()) {
             if !matches!(slot, Slot::Mod(_, false)) {
-                last = u32::try_from(i.saturating_add(1)).unwrap_or(u32::MAX);
+                last = pos;
             }
             frag.prev_live.push(last);
         }
@@ -4649,7 +4662,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             }
                         } else if it.textual_transparent && self.textual_log.is_none() {
                             self.mark_slot_dead(top_f, top_i);
-                        } else if !guess.is_some_and(|g| g.items.contains_key(&j)) {
+                        } else if !guess.map_or(false, |g| g.items.contains_key(&j)) {
                             if guess.is_none() {
                                 self.textual_wait = Some(j);
                             }
@@ -4902,7 +4915,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             Some(&o) => Some(self.modules[o as usize].text).filter(|&t| t != FragId::MAX),
             None => match self.call_ids.get(&owner) {
                 Some(&j) if self.items[j as usize].grown => self.items[j as usize].expansion,
-                Some(&j) if !guess.is_some_and(|g| g.items.contains_key(&j)) => return Step::Wait(Node::Item(j)),
+                Some(&j) if !guess.map_or(false, |g| g.items.contains_key(&j)) => return Step::Wait(Node::Item(j)),
                 Some(_) | None => None,
             },
         };
@@ -5047,7 +5060,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     }
 
     fn enqueue_item(&mut self, i: ItemId) {
-        if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| it.call.is_some()) {
+        if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).map_or(false, |it| it.call.is_some()) {
             self.call_queue.insert(i);
         } else {
             self.item_queue.insert(i);
@@ -5107,7 +5120,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             self.drain_cells();
             if self.plant == CellPlant::InnerAfterWrite && !self.expand_queue.is_empty() {
                 while let Some(i) = if self.backward { self.call_queue.pop_last() } else { self.call_queue.pop_first() } {
-                    if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
+                    if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).map_or(false, |it| !it.deep) {
                         self.eval(i, transparent);
                     }
                     self.drain_cells();
@@ -5121,7 +5134,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             if let Some(i) = self.pop_next_item() {
                 // A call past the recursion limit is never evaluated (its error is written).
-                if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).is_some_and(|it| !it.deep) {
+                if usize::try_from(i).ok().and_then(|ix| self.items.get(ix)).map_or(false, |it| !it.deep) {
                     self.eval(i, transparent);
                 }
                 continue;
@@ -5167,27 +5180,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Import `index` of fragment `frag`: a module's own text (by the module's key) or a call's
     /// expansion (by the call's key), numbered in that fragment's text, as the seam keys them.
     pub(crate) fn outcome(&self, frag: ItemKey, index: u32) -> Option<Outcome> {
-        self.import_at(frag, index).and_then(|i| self.items[i as usize].outcome)
+        self.items.get(self.import_at(frag, index)? as usize)?.outcome
     }
 
     /// The item of import `index` of fragment `frag` (keyed as in `outcome`).
     fn import_at(&self, frag: ItemKey, index: u32) -> Option<ItemId> {
         let f = match self.by_key.get(&frag) {
-            Some(&m) => self.modules[m as usize].text,
-            None => self.items.iter().find(|it| it.call.is_some_and(|at| at.key == frag))?.expansion?,
+            Some(&m) => self.modules.get(m as usize)?.text,
+            None => self.items.iter().find(|it| it.call.map_or(false, |at| at.key == frag))?.expansion?,
         };
         let found = self.items.iter().enumerate().filter(|(_, it)| it.at == f && it.call.is_none()).nth(index as usize);
-        found.map(|(i, _)| i as ItemId)
+        found.and_then(|(i, _)| ItemId::try_from(i).ok())
     }
 
     /// An R6 error is reported for import `index` of fragment `frag` (keyed as in `outcome`).
     pub(crate) fn import_has_r6(&self, frag: ItemKey, index: u32) -> bool {
-        self.import_at(frag, index).is_some_and(|i| self.r6.contains_key(&i))
+        self.import_at(frag, index).map_or(false, |i| self.r6.contains_key(&i))
     }
 
     /// A call's outcome, by its key.
     pub(crate) fn call_outcome(&self, call: ItemKey) -> Option<Outcome> {
-        self.items.iter().find(|it| it.call.is_some_and(|at| at.key == call)).and_then(|it| it.outcome)
+        self.items.iter().find(|it| it.call.map_or(false, |at| at.key == call)).and_then(|it| it.outcome)
     }
 
     /// Every import's and macro call's answer, in item order: what a caller comparing two
@@ -5282,7 +5295,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     fn is_undecided_node(&self, n: Node, cells_len: usize, items_len: usize) -> bool {
         match n {
             Node::Cell(c) => c < cells_len && self.cells[c].value.is_none(),
-            Node::Item(i) => usize::try_from(i).ok().is_some_and(|x| x < items_len && self.items[x].outcome.is_none() && !self.items[x].deep),
+            Node::Item(i) => usize::try_from(i).ok().map_or(false, |x| x < items_len && self.items[x].outcome.is_none() && !self.items[x].deep),
         }
     }
 
@@ -5354,7 +5367,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 if let Some(m) = growth {
                     if let Some(module) = usize::try_from(m).ok().and_then(|mi| self.modules.get(mi)) {
                         let has_call = module.growth_candidates().iter().any(|&j| {
-                            usize::try_from(j).ok().is_some_and(|ix| {
+                            usize::try_from(j).ok().map_or(false, |ix| {
                                 ix < items_len && !self.items[ix].grown && self.items[ix].outcome.is_none() && !self.items[ix].deep
                             })
                         });
@@ -5367,7 +5380,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             QuietVertex::Hub(m) => {
                 if let Some(module) = usize::try_from(m).ok().and_then(|mi| self.modules.get(mi)) {
                     for &j in module.growth_candidates() {
-                        if usize::try_from(j).ok().is_some_and(|ix| {
+                        if usize::try_from(j).ok().map_or(false, |ix| {
                             ix < items_len && !self.items[ix].grown && self.items[ix].outcome.is_none() && !self.items[ix].deep
                         }) {
                             q.adj.push(QuietVertex::Node(Node::Item(j)));
@@ -5496,7 +5509,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         self.stats.quiet_points += 1;
         let cells_len = self.cells.len();
         let items_len = self.items.len();
-        let total_verts = cells_len + items_len + self.modules.len();
+        // Cell and item vertices use the snapshot lengths checked by vertex_id.
+        // Hubs are existing modules with live calls. All five scratch columns
+        // are grown together by next_epoch before any DFS visit.
+        let total_verts = cells_len.checked_add(items_len).and_then(|n| n.checked_add(self.modules.len())).ok_or_else(|| {
+            let module = self.modules[self.root as usize].key;
+            CellError::Facts { module, error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "quiet vertex count", item: module }) }
+        })?;
         let epoch = q.next_epoch(total_verts);
         q.stack.clear();
         q.frames.clear();
@@ -5703,7 +5722,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             rounds += 1;
             if rounds > bound {
-                let module = match members[0] {
+                let Some(&first) = members.first() else { return Ok(FixpointStep::Converged) };
+                let module = match first {
                     Node::Cell(c) => self.modules[self.cells[c as usize].module as usize].key,
                     Node::Item(i) => self.modules[self.items[i as usize].module as usize].key,
                 };
@@ -5897,8 +5917,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             // else is guessed: every later segment is read from a decided cell.
             if let Step::Done(o @ (Outcome::Called(_) | Outcome::Inert | Outcome::Outside)) = self.stalled_call(i, &s.calls) {
                 s.picked.push((i, o));
-                for k in 0..self.taken.len() {
-                    s.kept.push((i, self.taken[k]));
+                for &taken in self.taken.iter() {
+                    s.kept.push((i, taken));
                 }
             }
         }
@@ -5934,10 +5954,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             for &n in members {
                 let Node::Item(i) = n else { continue };
                 let Some(at) = self.items[i as usize].call else { continue };
-                if self.items[i as usize].kind != PathKind::Plain || self.items[i as usize].segments.len() != 1 {
-                    continue;
-                }
-                let name = self.items[i as usize].segments[0];
+                let it = &self.items[i as usize];
+                let (PathKind::Plain, [name]) = (it.kind, it.segments.as_slice()) else { continue };
+                let name = *name;
                 if let Step::Wait(w) = self.textual(at.frag, at.pos, name, Some(at.shape), None) {
                     let in_members = match w {
                         Node::Item(j) => guess.items.contains_key(&j),
@@ -5971,7 +5990,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         let failing = members.iter().filter(|n| matches!(n, Node::Item(i) if !s.spared_set.contains_key(i))).count();
         if failing == 0 {
-            let module = match members[0] {
+            let Some(&first) = members.first() else { return Ok(()) };
+            let module = match first {
                 Node::Cell(c) => self.modules[self.cells[c as usize].module as usize].key,
                 Node::Item(i) => self.modules[self.items[i as usize].module as usize].key,
             };

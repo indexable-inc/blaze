@@ -186,7 +186,7 @@ fn written_self_and_super_in_a_block_name_the_module_around_the_body() {
         let got = a.ok().and_then(|r| r.whole(probe.segments.len())).map(|d| d.key);
         let fits = match probe.want {
             Want::Is(k) => got == Some(k),
-            Want::IsNot(k) => got.is_some_and(|other| other != k),
+            Want::IsNot(k) => got.map_or(false, |other| other != k),
         };
         if !fits {
             wrong.push(format!("{}: names {got:?}", probe.what));

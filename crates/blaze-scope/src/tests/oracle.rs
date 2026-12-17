@@ -745,7 +745,7 @@ impl<'w> Ref<'w> {
                 // outward first (wide seed 196: resolved through the expansion's `m1` here,
                 // failing as private; outward in the solver's order, resolving).
                 let Some(outer) = self.outer(s0) else { continue };
-                let other = |b: Option<B>| b.is_some_and(|b| b.def != outer.def);
+                let other = |b: Option<B>| b.map_or(false, |b| b.def != outer.def);
                 // R6's precondition (bottom.md section 6): "A path's first segment `n` that
                 // misses in the inner scope goes outward". A `mod`, a type item or an `extern
                 // crate` of the module's own text, or of an expansion enclosing the use, stood
@@ -1679,7 +1679,7 @@ impl crate::names::World<N> for Records<'_> {
         None
     }
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
-        self.s.chain.get(&module).is_some_and(|c| c.iter().any(|m| self.w.modules[m].no_implicit_prelude))
+        self.s.chain.get(&module).map_or(false, |c| c.iter().any(|m| self.w.modules[m].no_implicit_prelude))
     }
     fn anonymous(&self, module: ItemKey) -> bool {
         self.w.blocks.contains(&module)
@@ -1907,7 +1907,7 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
             let want = r.calls.get(&c.call).copied().unwrap_or(Call::Pending);
             let ok = match want {
                 Call::Done => expanded && got.is_none(),
-                Call::Failed(a) => !expanded && got.is_some_and(|b| same_why(a, b)),
+                Call::Failed(a) => !expanded && got.map_or(false, |b| same_why(a, b)),
                 Call::Pending => false,
             };
             if !ok {

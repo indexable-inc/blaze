@@ -587,13 +587,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut local: GuardedVec<'a, ModId> = GuardedVec::new_in(alloc);
         for (m, module) in self.modules.iter().enumerate() {
             if written(module.key) {
-                local.push(m as ModId);
+                local.push(ModId::try_from(m).map_err(|_| GroupsError::Layout { what: "module id" })?);
             }
         }
         local.sort_unstable_by_key(|&m| self.modules[m as usize].key);
         let mut at: HashMap<ModId, u32, Alloc<'a>> = HashMap::new_in(alloc);
         for (i, &m) in local.iter().enumerate() {
-            at.insert(m, i as u32);
+            at.insert(m, u32::try_from(i).map_err(|_| GroupsError::Layout { what: "module index" })?);
         }
         // Each module's items, taken before any re-run makes a cell. A module's reads are its
         // items' and its own bindings' alone: a cell some other module asked of it is that
@@ -604,7 +604,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         for (j, item) in self.items.iter().enumerate() {
             if let (Some(&i), Some(_)) = (at.get(&item.module), item.outcome) {
-                items_of[i as usize].push(j as ItemId);
+                items_of[i as usize].push(ItemId::try_from(j).map_err(|_| GroupsError::Layout { what: "item id" })?);
             }
         }
         // Each module's direct reads.
@@ -695,7 +695,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             out.dedup();
             edges.push(out);
         }
-        let components = with alloc = alloc { strong_components(&edges) };
+        let components = with alloc = alloc { strong_components(&edges) }?;
         // Each expansion's fragment by its call's key: what a textual digest names it by.
         let mut expansion_of: HashMap<FragId, ItemKey, Alloc<'a>> = HashMap::new_in(alloc);
         for it in self.items.iter() {
@@ -709,7 +709,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             frags_of.push(GuardedVec::new_in(alloc));
         }
         for (f, frag) in self.frags.iter().enumerate() {
-            frags_of[frag.module as usize].push(f as FragId);
+            frags_of[frag.module as usize].push(FragId::try_from(f).map_err(|_| GroupsError::Layout { what: "fragment id" })?);
         }
         let mut textual: HashMap<ModId, ContentId, Alloc<'a>> = HashMap::new_in(alloc);
         // A module outside a one-group solve's members has no fragment here: its textual
@@ -717,11 +717,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for (&t, r) in self.recorded_textual.iter() {
             textual.insert(t, r.digest);
         }
-        let mut comp_of: GuardedVec<'a, u32> = GuardedVec::with_capacity_in(local.len(), alloc);
+        let mut comp_of: GuardedVec<'a, usize> = GuardedVec::with_capacity_in(local.len(), alloc);
         comp_of.resize(local.len(), 0);
         for (ci, members) in components.iter().enumerate() {
             for &i in members.iter() {
-                comp_of[i as usize] = ci as u32;
+                comp_of[i as usize] = ci;
             }
         }
         // Each component's record.
@@ -730,7 +730,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let mut keys: GuardedVec<'o, ItemKey> = GuardedVec::with_capacity_in(members.len(), out);
             keys.extend(members.iter().map(|&i| self.modules[local[i as usize] as usize].key));
             keys.sort_unstable();
-            let inside = |m: ModId| at.get(&m).is_some_and(|&i| comp_of[i as usize] == ci as u32);
+            let inside = |m: ModId| at.get(&m).map_or(false, |&i| comp_of[i as usize] == ci);
             let mut rows: GuardedVec<'o, GroupRead> = GuardedVec::new_in(out);
             for &i in members.iter() {
                 let r = &reads[i as usize];
@@ -1010,7 +1010,7 @@ fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[Gr
 
 /// The strongly connected components of `edges` (node `i` reads each of `edges[i]`), each
 /// sorted, by an iterative Tarjan walk from each node in order: a function of the graph alone.
-fn strong_components<'a>(edges: &[GuardedVec<'a, u32>]) -> GuardedVec<'a, GuardedVec<'a, u32>> using alloc: Alloc<'a> {
+fn strong_components<'a>(edges: &[GuardedVec<'a, u32>]) -> Result<GuardedVec<'a, GuardedVec<'a, u32>>, GroupsError> using alloc: Alloc<'a> {
     const UNSEEN: u32 = u32::MAX;
     let n = edges.len();
     let mut index = guard(Vec::<u32>::new(), alloc);
@@ -1027,7 +1027,7 @@ fn strong_components<'a>(edges: &[GuardedVec<'a, u32>]) -> GuardedVec<'a, Guarde
     let mut walk = guard(Vec::<(u32, usize)>::new(), alloc);
     let mut out: GuardedVec<'a, GuardedVec<'a, u32>> = GuardedVec::new_in(alloc);
     let mut next = 0u32;
-    for root in 0..n as u32 {
+    for root in 0..u32::try_from(n).map_err(|_| GroupsError::Layout { what: "component nodes" })? {
         if index[root as usize] != UNSEEN {
             continue;
         }
@@ -1070,5 +1070,5 @@ fn strong_components<'a>(edges: &[GuardedVec<'a, u32>]) -> GuardedVec<'a, Guarde
             }
         }
     }
-    out
+    Ok(out)
 }

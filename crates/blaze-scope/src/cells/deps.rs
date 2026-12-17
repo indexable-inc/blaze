@@ -64,7 +64,7 @@ pub(crate) struct BuiltDeps<'q, 'r, 'a> {
 
 impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
     fn has_module(&self, module: ItemKey) -> bool {
-        self.built.of(module).is_some_and(|d| d.scope(module).is_some())
+        self.built.of(module).map_or(false, |d| d.scope(module).is_some())
     }
 
     fn crate_root(&self, krate: CrateItemKey) -> Option<ItemKey> {
@@ -78,7 +78,7 @@ impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
     }
 
     fn has_enum(&self, key: ItemKey) -> bool {
-        self.built.of(key).is_some_and(|d| d.enum_of(key).is_some())
+        self.built.of(key).map_or(false, |d| d.enum_of(key).is_some())
     }
     fn name_in(&self, module: ItemKey, ns: Namespace, name: &'a str) -> DepAnswer {
         let mut scratch = self.through.take().unwrap_or_else(|| blaze_surface::ThroughScratch::new_in(self.alloc));
@@ -116,7 +116,7 @@ fn forgets(found: Option<crate::Binding>) -> bool {
         (Plant::ForgetFound, Some(_)) => true,
         (Plant::ForgetFailed, None) => true,
         (Plant::ForgetGlobs, Some(b)) => b.origin == crate::Origin::Glob,
-        _ => false,
+        (Plant::None, _) | (Plant::ForgetFound | Plant::ForgetGlobs, None) | (Plant::ForgetFailed, Some(_)) => false,
     }
 }
 

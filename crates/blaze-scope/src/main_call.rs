@@ -99,10 +99,10 @@ fn takes_root_main(c: &crate::resolve::CrateNames<'_>, src: &CallSrc<'_>) -> boo
     let item = file.outline.items().iter().filter(|item| item.range.start <= at && at < item.range.end).min_by_key(|item| item.range.end - item.range.start);
     // `Item::name` is entry-relative (blaze-surface file_items.rs `Item::text`), read as
     // lowering reads it (lower.rs `item`: `unraw(item.text(text, r))`).
-    item.is_some_and(|item| {
+    item.map_or(false, |item| {
         item.parent.is_none()
             && matches!(item.detail, ItemDetail::Fn { .. })
-            && item.name.is_some_and(|name| crate::task::unraw(item.text(file.text, name)) == "main")
+            && item.name.map_or(false, |name| crate::task::unraw(item.text(file.text, name)) == "main")
     })
 }
 

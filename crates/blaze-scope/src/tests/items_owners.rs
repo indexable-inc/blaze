@@ -129,7 +129,7 @@ fn a_member_finds_its_owner_in_one_search() {
     let other_owner = if owner_row == 0 { 1 } else { 0 };
     let planted = ItemsRecord::open(with_u32(bytes, at, other_owner), g).unwrap_or_else(|e| panic!("open the planted record: {e:?}"));
     let got = planted.member_owner(first).unwrap_or_else(|e| panic!("the planted owner of `{first_name}`: {e:?}"));
-    assert!(got.is_some_and(|(owner, name)| owner != true_owner && name == first_name), "planted bug 1 (another owner's row) was not caught: `{first_name}` answers {got:?}, its owner is {true_owner:?}");
+    assert!(got.map_or(false, |(owner, name)| owner != true_owner && name == first_name), "planted bug 1 (another owner's row) was not caught: `{first_name}` answers {got:?}, its owner is {true_owner:?}");
 
     // PLANTED BUG 2: the section's first row names another member's row (the 8-byte row looks up
     // the member key directly from `T_MEMBERS`, so `first` is no longer present at row 0), and an

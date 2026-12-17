@@ -63,10 +63,11 @@ pub(crate) const F_UNFILED_COUNT: usize = 33;
 pub(crate) const F_UNFILED_AT: usize = 34;
 /// An unfiled row: impl row u32, why u8, 3 zero bytes.
 pub(crate) const UNFILED_ROW: usize = 8;
+const KEY_LEN: u8 = 68;
 /// A whole bucket key: kind 1, trait key 32, head code 1, arity 2, head key 32.
-pub const KEY: usize = 68;
+pub const KEY: usize = KEY_LEN as usize;
 /// A key's prefix naming every head of one trait: kind and trait key.
-const TRAIT_PREFIX: usize = 33;
+const TRAIT_PREFIX: u8 = 33;
 
 const KIND_INHERENT: u8 = 0;
 const KIND_TRAIT: u8 = 1;
@@ -135,7 +136,7 @@ impl BucketKey {
         bytes[33] = code;
         bytes[34..36].copy_from_slice(&arity.to_be_bytes());
         bytes[36..68].copy_from_slice(&key);
-        BucketKey { bytes, len: KEY as u8 }
+        BucketKey { bytes, len: KEY_LEN }
     }
 
     /// The inherent impls whose self type has `head`.
@@ -151,8 +152,8 @@ impl BucketKey {
     /// Every negative impl of `trait_` (`impl !Tr for X`), whatever its self type.
     pub fn negatives(trait_: ItemKey) -> BucketKey {
         let mut key = BucketKey::whole(KIND_NEGATIVE, Some(trait_), Head::Any);
-        key.bytes[TRAIT_PREFIX..].fill(0);
-        key.len = TRAIT_PREFIX as u8;
+        key.bytes[usize::from(TRAIT_PREFIX)..].fill(0);
+        key.len = TRAIT_PREFIX;
         key
     }
 
@@ -313,7 +314,7 @@ impl<'n, 'a> World<&'a str> for OwnNames<'n, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.0.chains.get(&module) else { return false };
-        chain.iter().any(|m| self.0.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.0.info(*m).map_or(false, |info| info.no_implicit_prelude))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
@@ -496,7 +497,7 @@ impl<'a> BucketsCols<'a> {
                 return ord;
             }
         }
-        if want.len() <= TRAIT_PREFIX {
+        if want.len() <= usize::from(TRAIT_PREFIX) {
             return Ordering::Equal;
         }
         let head_code = u8::try_from((m >> 8) & 0xff).unwrap_or(0);
@@ -554,10 +555,6 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
     let not = not.0.as_slice();
     // By key, then by impl row: the impl table is sorted, so the order is the record's own.
     filed.sort_unstable_by(|a, b| (a.0.bytes, a.1).cmp(&(b.0.bytes, b.1)));
-    fn set(out: &mut RecordBytes<'_>, field: usize, value: u32) {
-        let at = 8 + 4 * field;
-        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
     pad(out)?;
     let at = u32_of(out.len(), "the bucket table")?;
     if !filed.is_empty() {
@@ -582,18 +579,16 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
         let l1 = encode_opt_id(trait_keys, "the bucket table's trait keys", &mut scratch.0, out)?;
         let l2 = encode_opt_id(head_keys, "the bucket table's head keys", &mut scratch.0, out)?;
         let l3 = encode_opt_u64(impl_rows, 0, "the bucket table's impl rows", &mut scratch.0, out)?;
-        patch_dir(out, dir_at, [l0, l1, l2, l3]);
+        patch_dir(out, dir_at, [l0, l1, l2, l3])?;
     }
-    set(out, F_BUCKETS_COUNT, u32_of(filed.len(), "the bucket table's rows")?);
-    set(out, F_BUCKETS_AT, at);
+    patch_dir(out, 8 + 4 * F_BUCKETS_COUNT, [u32_of(filed.len(), "the bucket table's rows")?, at])?;
     pad(out)?;
     let at = u32_of(out.len(), "the unfiled list")?;
     for (row, why) in not.iter() {
         put32(out, *row);
         out.extend_from_slice(&[*why as u8, 0, 0, 0]);
     }
-    set(out, F_UNFILED_COUNT, u32_of(not.len(), "the unfiled list's rows")?);
-    set(out, F_UNFILED_AT, at);
+    patch_dir(out, 8 + 4 * F_UNFILED_COUNT, [u32_of(not.len(), "the unfiled list's rows")?, at])?;
     Ok(())
 }
 

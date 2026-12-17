@@ -216,7 +216,8 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
         // A path written straight into a failed crate (`failed::x`), as the reporter has always
         // counted it.
         if segment > 0 && matches!(path.kind, PathKind::Plain | PathKind::Abs) {
-            if let Some(dep) = self.failed.iter().find(|dep| dep.called == Some(segments[0])) {
+            let first = *segments.first()?;
+            if let Some(dep) = self.failed.iter().find(|dep| dep.called == Some(first)) {
                 return Some(dep.name);
             }
         }
@@ -227,7 +228,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
                 PathKind::Abs | PathKind::Super(_) | PathKind::DollarCrate(_) => return None,
             }
         } else {
-            let prefix = Written { kind: path.kind, segments: &segments[..segment] };
+            let prefix = Written { kind: path.kind, segments: segments.get(..segment)? };
             match names::path(&OneCrate(self.names), module, Namespace::Types, prefix, self.alloc) {
                 Ok(found) if found.consumed == segment => {
                     if let Some(dep) = self.failed_of(found.def.key) {
@@ -345,7 +346,7 @@ impl<'c, 'a: 'c> World<&'a str> for OneCrate<'c, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.0.chains.get(&module) else { return false };
-        chain.iter().any(|m| self.0.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.0.info(*m).map_or(false, |info| info.no_implicit_prelude))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {

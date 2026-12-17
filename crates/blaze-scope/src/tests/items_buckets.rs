@@ -19,8 +19,8 @@
 //! records and the digest of (`T`, the new type) differs from the empty bucket's.
 //!
 //! PLANTED BUGS, on copies of the record's bytes: (1) the bucket table's count one less (its
-//! last row withheld: the negative impl's, kind 2 sorts last): the negative impls of `T` must
-//! now be none; (2) an unfiled row's why set to a byte that is no reason: the reader must
+//! last row withheld: the negative impl's, kind 2 sorts last) must fail at open before the
+//! index can report no negative impls of `T`; (2) an invalid unfiled reason must cause the reader to
 //! refuse it by name.
 //!
 //! Expected, from `LANECHECK_WAIT=540 bash /Volumes/Projects/blaze-int-1112-notes/lanecheck.sh
@@ -200,8 +200,9 @@ fn an_impl_question_is_one_search() {
 
     // PLANTED BUG 1: the bucket table's last row withheld.
     let count = u32::try_from(record.bucket_rows()).expect("a count");
-    let planted = ItemsRecord::open(with_u32(bytes, 8 + 4 * F_BUCKETS_COUNT, count - 1), g).unwrap_or_else(|e| panic!("open the planted record: {e:?}"));
-    assert!(asked(&planted, &BucketKey::negatives(t)).is_empty(), "planted bug 1 (the last bucket row withheld) was not caught: the negative impls of `T` are still {:?}", asked(&planted, &BucketKey::negatives(t)));
+    let planted = ItemsRecord::open(with_u32(bytes, 8 + 4 * F_BUCKETS_COUNT, count - 1), g);
+    assert!(matches!(planted, Err(ItemsRecordError::Short { what: "impl filings", .. })),
+        "a missing negative impl must invalidate the record");
 
     // PLANTED BUG 2: an unfiled row's why is no reason.
     let at = u32::from_le_bytes(bytes[8 + 4 * F_UNFILED_AT..][..4].try_into().expect("four bytes")) as usize;

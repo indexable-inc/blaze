@@ -255,14 +255,111 @@
         "crates/blaze-scope/src/tests/items_record.rs",
         "crates/blaze-scope/src/tests/kept_item_shared_places.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H322",
+      "severity": "P0",
+      "summary": "Remove FrozenCrateNames::get after the CLI migration in #4144 and audit concurrent encoding.",
+      "mechanism": "Limit worker access to the names and items encoders. Compare copies sent to scoped threads against serial bytes. Check record bounds, compact indices, UTF-8 and narrowing conversions, order export ties and replace Stage-0 predicates in source and tests.",
+      "files": [
+        "crates/blaze-scope/src/apart.rs",
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/blocks.rs",
+        "crates/blaze-scope/src/body_scope.rs",
+        "crates/blaze-scope/src/body_scope/impl_table.rs",
+        "crates/blaze-scope/src/body_scope/merged.rs",
+        "crates/blaze-scope/src/body_scope/view.rs",
+        "crates/blaze-scope/src/body_scope/world.rs",
+        "crates/blaze-scope/src/cells/agree.rs",
+        "crates/blaze-scope/src/cells/body.rs",
+        "crates/blaze-scope/src/cells/decide.rs",
+        "crates/blaze-scope/src/cells/deps.rs",
+        "crates/blaze-scope/src/cells/edit.rs",
+        "crates/blaze-scope/src/cells/groups.rs",
+        "crates/blaze-scope/src/cells/lazy_deps.rs",
+        "crates/blaze-scope/src/cells/made.rs",
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/cells/switch.rs",
+        "crates/blaze-scope/src/cells/tests.rs",
+        "crates/blaze-scope/src/cells/world.rs",
+        "crates/blaze-scope/src/cells/write.rs",
+        "crates/blaze-scope/src/compact_index.rs",
+        "crates/blaze-scope/src/crate_env.rs",
+        "crates/blaze-scope/src/crate_scope.rs",
+        "crates/blaze-scope/src/expanded_blocks.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/expansions.rs",
+        "crates/blaze-scope/src/graph.rs",
+        "crates/blaze-scope/src/guarded.rs",
+        "crates/blaze-scope/src/held_bodies_record.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/items_record/buckets.rs",
+        "crates/blaze-scope/src/items_record/cols.rs",
+        "crates/blaze-scope/src/items_record/grain.rs",
+        "crates/blaze-scope/src/items_record/owners.rs",
+        "crates/blaze-scope/src/items_record/sans_io.rs",
+        "crates/blaze-scope/src/items_record/values.rs",
+        "crates/blaze-scope/src/items_record/variants.rs",
+        "crates/blaze-scope/src/left_reads.rs",
+        "crates/blaze-scope/src/links.rs",
+        "crates/blaze-scope/src/macro_effect.rs",
+        "crates/blaze-scope/src/main_call.rs",
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names_cells.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/nested_input.rs",
+        "crates/blaze-scope/src/package_path.rs",
+        "crates/blaze-scope/src/prepares.rs",
+        "crates/blaze-scope/src/public_api.rs",
+        "crates/blaze-scope/src/public_api/items.rs",
+        "crates/blaze-scope/src/public_api/paths.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/scope_record.rs",
+        "crates/blaze-scope/src/sync_shim.rs",
+        "crates/blaze-scope/src/task/answer.rs",
+        "crates/blaze-scope/src/task/exports.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/task/lower/helper_checks.rs",
+        "crates/blaze-scope/src/tests/blocks.rs",
+        "crates/blaze-scope/src/tests/derive_where_shape.rs",
+        "crates/blaze-scope/src/tests/items_buckets.rs",
+        "crates/blaze-scope/src/tests/items_owners.rs",
+        "crates/blaze-scope/src/tests/items_record.rs",
+        "crates/blaze-scope/src/tests/kept_item_marks.rs",
+        "crates/blaze-scope/src/tests/macro_blocks.rs",
+        "crates/blaze-scope/src/tests/macro_gen_dollar_crate.rs",
+        "crates/blaze-scope/src/tests/macro_side_prelude.rs",
+        "crates/blaze-scope/src/tests/more.rs",
+        "crates/blaze-scope/src/tests/names_groups_lazy_deps.rs",
+        "crates/blaze-scope/src/tests/oracle.rs",
+        "crates/blaze-scope/src/tests/scope_record.rs",
+        "crates/blaze-scope/src/tests/super_in_block.rs",
+        "crates/blaze-scope/src/tests_record.rs",
+        "crates/blaze-scope/src/tree_record.rs",
+        "crates/blaze-scope/src/units.rs",
+        "crates/blaze-scope/src/units/macro_side.rs",
+        "crates/blaze-scope/src/waits_on.rs"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P0",
-      "summary": "In scope_record_with_scratch use names_ref.encode_names(erased.arena()) for section 2 and names_ref.encode_items(has_surface, &par, erased.bump().alloc()) for section 3. Run encode_tests_section (including test_marks::findings) and native_links::scope_table on the owner with done.names for sections 4 and 6. After these four calls migrate, remove get and review the remaining Send boundary in scope.",
+      "severity": "P1",
+      "summary": "Infallible Names and CrateGraph lookups require valid crate indices. RecordNames::record and World lookups abort on corrupt records. Prepares::keep cannot report a failed proc-macro copy. Removing these panic paths requires coordinated changes to their contracts or upstream construction proofs.",
       "files": [
-        "crates/blaze-cli/src/names.rs"
+        "crates/blaze-scope/src/graph.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/prepares.rs",
+        "crates/blaze-scope/src/resolve.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "Replace the integer ceiling division and Option predicate methods in the example outside the H322 source and test paths.",
+      "files": [
+        "crates/blaze-scope/examples/crates.rs"
       ],
       "blocked_by": null
     }
@@ -286,6 +383,7 @@
     "H259 closed the H82 placement note. Ladder H197 (#4063) delegates owner_cut to body_cut and passes the same PlacedBodyAt slice to file_surface_placed and surface_key_placed. The body host tracks physical include origins. Bootstrap H179 (#4039) retains included file identities and checked held-body ranges separately.",
     "H259 reviewed dependency signatures, feature-gated code, the scanner adapter and tests against origin/main. No cross-crate mismatch was identified. The requested Stage-0 patterns are absent after the sweep. The only external frozen caller is blaze-cli/src/names.rs and its API is unchanged. Source inspection only, without compilation or test execution.",
     "H293 found hash-order exposure in item and generated-module enumeration, ancestry errors, record and public API validation, and test diagnostics. Visit affected entries by ItemKey, retain walk order for source modules, break cell digest ties by NameCell, and keep the least representative for multi-way key-prefix collisions. Added regression coverage for enumeration and collisions. Explicit bindings, named imports and glob edges already use ordered maps. Expanded exports and refused calls are sorted before publication.",
-    "H293 replaced remaining array, grouping, repetition, sortedness, Result predicate, pointer address and ASCII trimming calls for Stage-0. Escaped C-string lexer fixtures preserve their source bytes. Static review only, without compilation or tests. The H259 frozen caller migration remains open."
+    "H293 replaced remaining array, grouping, repetition, sortedness, Result predicate, pointer address and ASCII trimming calls for Stage-0. Escaped C-string lexer fixtures preserve their source bytes. Static review only, without compilation or tests. The H259 frozen caller migration remains open.",
+    "H322 found zero get callers. Copies may encode concurrently. Neither encoder mutates source tables, invokes their allocator or exposes a source handle. ItemsPar receives Send tasks and a Sync callback. The source and test sweep was static only, without compilation or tests."
   ]
 }

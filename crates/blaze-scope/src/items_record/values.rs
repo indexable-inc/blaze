@@ -31,7 +31,7 @@ use blaze_own::cap::Vec;
 use crate::guarded::{GuardedString, guard};
 use blaze_surface::RecordBytes;
 
-use super::{ItemsRecord, ItemsRecordError, key_at, le32, pad, put32, u32_of};
+use super::{ItemsRecord, ItemsRecordError, le32, pad, put32, u32_of};
 use crate::attr_values::{ATTRS, RowRefusal, RowValue, ValueRow};
 
 /// The header field holding how many rows the section has (0: no section).
@@ -136,11 +136,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>]) -> Result
     put32(out, u32_of(text.len(), "the value table's text")?);
     out.extend_from_slice(&[0u8; TEXT_HEAD - 4]);
     out.extend_from_slice(text.as_bytes());
-    let field = 8 + 4 * F_VALUES_COUNT;
-    out[field..field + 4].copy_from_slice(&count.to_le_bytes());
-    let field = 8 + 4 * F_VALUES_AT;
-    out[field..field + 4].copy_from_slice(&at.to_le_bytes());
-    Ok(())
+    super::cols::patch_dir(out, 8 + 4 * F_VALUES_COUNT, [count, at])
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,7 +201,6 @@ impl<'a> ItemsRecord<'a> {
             return Ok(None);
         }
         let r = base + lo * VALUE_ROW;
-        debug_assert_eq!(key_at(self.bytes, r), item);
         let (state, start, len) = (self.bytes[r + 33], le32(self.bytes, r + 36) as usize, le32(self.bytes, r + 40) as usize);
         if start.checked_add(len).map_or(true, |end| end > text_len) {
             return Err(ItemsRecordError::Short { what: "a value row's text", at: lo });

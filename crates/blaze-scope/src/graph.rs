@@ -289,11 +289,14 @@ impl<'a, N: Name> CrateGraph<'a, N> {
             }
             stack.0.push(s.0);
             while let Some(c) = stack.0.pop() {
-                if built_from[c as usize] & (1 << bit) != 0 {
+                let Some((bits, source)) = built_from.get_mut(c as usize).zip(crates.get(c as usize)) else {
+                    return Err(GraphError::NoSuchSysrootCrate { index: c });
+                };
+                if *bits & (1 << bit) != 0 {
                     continue;
                 }
-                built_from[c as usize] |= 1 << bit;
-                for d in crates[c as usize].deps.iter() {
+                *bits |= 1 << bit;
+                for d in source.deps.iter() {
                     stack.0.push(d.krate.0);
                 }
             }
@@ -301,14 +304,14 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         // Dependents, as a flat list of (dependency, dependent) sorted by dependency: the
         // dependency lines, and every sysroot crate before each crate it is not built from.
         let mut edges = guard(Vec::new(), alloc);
-        for (i, c) in crates.iter().enumerate() {
+        for (i, (c, &bits)) in (0u32..).zip(crates.iter().zip(built_from.iter())) {
             for d in c.deps.iter() {
-                edges.0.push((d.krate.0, i as u32));
+                edges.0.push((d.krate.0, i));
             }
             for (bit, s) in sysroot.all().iter().enumerate() {
                 if let Some(s) = s {
-                    if sysroot_before(built_from[i], bit) && !c.deps.iter().any(|d| d.krate == *s) {
-                        edges.0.push((s.0, i as u32));
+                    if sysroot_before(bits, bit) && !c.deps.iter().any(|d| d.krate == *s) {
+                        edges.0.push((s.0, i));
                     }
                 }
             }
@@ -324,9 +327,9 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         }
         let mut order: GuardedVec<'a, CrateId> = GuardedVec::with_capacity_in(n, alloc);
         let mut current = guard(Vec::new(), alloc);
-        for (i, l) in left.0.iter().enumerate() {
+        for (i, l) in (0u32..).zip(left.0.iter()) {
             if *l == 0 {
-                current.0.push(i as u32);
+                current.0.push(i);
             }
         }
         let mut depth = 0u32;
@@ -336,7 +339,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
                 wave[c as usize] = depth;
                 order.push(CrateId(c));
                 let start = edges.0.partition_point(|e| e.0 < c);
-                for &(_, dependent) in edges.0[start..].iter().take_while(|e| e.0 == c) {
+                for &(_, dependent) in edges.0.iter().skip(start).take_while(|e| e.0 == c) {
                     left.0[dependent as usize] -= 1;
                     if left.0[dependent as usize] == 0 {
                         next.0.push(dependent);
@@ -357,6 +360,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         &self.crates
     }
 
+    /// The ID must come from this graph, for example from [`Self::order`].
     pub fn get(&self, id: CrateId) -> &GraphCrate<'a, N> {
         &self.crates[id.index()]
     }
@@ -371,6 +375,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
     }
 
     /// The crate's wave: crates of one wave depend on none of each other.
+    /// The ID must belong to this graph.
     pub fn wave(&self, id: CrateId) -> u32 {
         self.wave[id.index()]
     }
@@ -379,10 +384,10 @@ impl<'a, N: Name> CrateGraph<'a, N> {
     pub fn waves(&self) -> impl Iterator<Item = &[CrateId]> + '_ {
         let mut at = 0;
         core::iter::from_fn(move || {
-            let first = *self.order.get(at)?;
-            let w = self.wave(first);
-            let len = self.order[at..].iter().take_while(|c| self.wave(**c) == w).count();
-            let out = &self.order[at..at + len];
+            let tail = self.order.get(at..)?;
+            let w = self.wave(*tail.first()?);
+            let len = tail.iter().take_while(|c| self.wave(**c) == w).count();
+            let out = tail.get(..len)?;
             at += len;
             Some(out)
         })
@@ -499,22 +504,26 @@ fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[usize], built_fro
     let mut path = guard(Vec::new(), alloc);
     let mut visited = guard(Vec::from_elem(usize::MAX, crates.len()), alloc);
     let mut out: GuardedVec<'a, N> = GuardedVec::new_in(alloc);
-    let start = (0..crates.len()).filter(|&i| left[i] > 0).min_by_key(|&i| built_from[i].trailing_zeros())
-        .expect("Kahn's walk left an unfinished crate");
-    let mut at = start as u32;
-    loop {
-        let first = visited.0[at as usize];
-        if first != usize::MAX {
-            for &p in path.0[first..].iter() {
-                out.push(crates[p as usize].name);
+    let mut next = left.iter().zip(built_from).enumerate()
+        .filter_map(|(i, (&count, &bits))| (count > 0).then_some((i, bits.trailing_zeros())))
+        .min_by_key(|&(_, group)| group)
+        .map(|(i, _)| i);
+    // An unfinished walk is always rejected, even if a broken edge leaves
+    // no diagnostic witness. Every visited crate shortens the remaining walk.
+    while let Some(at) = next {
+        let Some((first, current)) = visited.0.get_mut(at).zip(crates.get(at)) else { break };
+        if *first != usize::MAX {
+            for &p in path.0.iter().skip(*first) {
+                out.push(p);
             }
-            return out;
+            break;
         }
-        visited.0[at as usize] = path.0.len();
-        path.0.push(at);
-        at = crates[at as usize].deps.iter().find(|d| left[d.krate.index()] > 0)
-            .expect("unfinished dependency in the earliest unfinished group").krate.0;
+        *first = path.0.len();
+        path.0.push(current.name);
+        next = current.deps.iter().map(|d| d.krate.index())
+            .find(|&dep| left.get(dep).map_or(false, |&count| count > 0));
     }
+    out
 }
 
 #[cfg(test)]

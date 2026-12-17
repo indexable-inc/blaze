@@ -304,8 +304,11 @@ fn emit_effects<'a>(
     let view = CrateEffectNames { names, built, alloc };
     let mut effects = Effects::new_in(alloc);
     for &def in keys.iter() {
-        let &src = names.tables.macros.get(&def).expect("effect key from the local macro table");
-        let eff = effects.of(&view, def, src, alloc);
+        // A missing source has the same conservative effect as in walk.
+        let eff = match names.tables.macros.get(&def) {
+            Some(&src) => effects.of(&view, def, src, alloc),
+            None => MacroEffect::ANY,
+        };
         emit((def, eff));
     }
 }

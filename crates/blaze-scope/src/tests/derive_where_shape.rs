@@ -134,7 +134,7 @@ fn derive_where_s_struct_is_declared_through_its_two_expansions() {
     let first: Vec<(CallShape, String, CallRole)> = user
         .expansions
         .iter()
-        .filter(|&(k, _)| user.tables.calls.get(k).is_some_and(|c| c.depth == 0))
+        .filter(|&(k, _)| user.tables.calls.get(k).map_or(false, |c| c.depth == 0))
         .flat_map(|(_, e)| e.decls().into_iter().flat_map(|d| d.calls.iter()).map(|c| (c.kind, c.path.segments.join("::"), c.role)))
         .collect();
     // The `derive_where` attribute calls that made text: run as the macro, not inert as the helper.
@@ -142,7 +142,7 @@ fn derive_where_s_struct_is_declared_through_its_two_expansions() {
         .tables
         .calls
         .iter()
-        .filter(|&(k, c)| c.kind == CallShape::Attr && c.name.trim() == "derive_where" && user.expansions.get(k).is_some_and(|e| e.made.is_some()))
+        .filter(|&(k, c)| c.kind == CallShape::Attr && c.name.trim() == "derive_where" && user.expansions.get(k).map_or(false, |e| e.made.is_some()))
         .count();
     assert_eq!(
         first,

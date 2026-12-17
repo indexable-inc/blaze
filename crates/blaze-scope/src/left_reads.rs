@@ -65,8 +65,7 @@ pub fn file_left_reads<'a, S: SourceTexts<'a> + ?Sized>(sources: &S, krate: usiz
             continue;
         }
         // One finding per read (rule 77): a file this run read before is filed once.
-        let before = &span[..index];
-        if before.iter().any(|it| it.kind == ReadKind::ProcMacro && reads.subject(it).strip_prefix("file:") == Some(in_tree)) {
+        if span.iter().take(index).any(|it| it.kind == ReadKind::ProcMacro && reads.subject(it).strip_prefix("file:") == Some(in_tree)) {
             continue;
         }
         let mut path = guard(String::new(), alloc);

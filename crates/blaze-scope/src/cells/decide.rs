@@ -401,7 +401,8 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
         let index = self.next;
         self.next = index.checked_add(1).ok_or(DecideError::Bound { module: self.root_module, steps: u64::from(index) })?;
         // Every open node entered once since begin, so its position is <= index.
-        self.set_place(x, self.open.len() as u32);
+        let place = u32::try_from(self.open.len()).map_err(|_| DecideError::Bound { module: self.root_module, steps: u64::from(index) })?;
+        self.set_place(x, place);
         self.open.push(Open { node: x, index, low: index, reads: NONE });
         self.walk.push(x);
         Ok(())
@@ -618,7 +619,7 @@ impl<'c, 'a, 's, N: crate::Name> Decider<'c, 'a, 's, N> {
 /// (texts, explicit entries, the named and glob indexes, calls and their expansions) are kept,
 /// what was decided from them is not. Cells of dependencies' modules, enums' and unread modules
 /// are decided when made and stay.
-fn freeze<N: crate::Name>(core: &mut Cells<'_, N>) {
+fn freeze<N: crate::Name>(core: &mut Cells<'_, N>) -> Result<(), DecideError> {
     for k in 0..core.cells.len() {
         let m = core.cells[k].module as usize;
         if core.modules[m].foreign || core.modules[m].unread {
@@ -643,7 +644,7 @@ fn freeze<N: crate::Name>(core: &mut Cells<'_, N>) {
     }
     for m in core.modules.iter_mut() {
         m.edges.clear();
-        m.globs_pending = m.glob_items.len() as u32;
+        m.globs_pending = u32::try_from(m.glob_items.len()).map_err(|_| DecideError::Bound { module: m.key, steps: u64::from(u32::MAX) })?;
     }
     core.clear_cell_queue();
     core.item_queue.clear();
@@ -651,6 +652,7 @@ fn freeze<N: crate::Name>(core: &mut Cells<'_, N>) {
     core.scratch.quiet.reset_cursors();
     core.taken.clear();
     core.weak_error = None;
+    Ok(())
 }
 
 /// One cell the walk decided otherwise than the whole solve (`decided: None`: it waited).
@@ -802,7 +804,7 @@ pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn F
     };
     let mut rows = 0u64;
     for backward in [false, true] {
-        freeze(core);
+        freeze(core)?;
         let mut d = Decider::new(core, alloc);
         let start = now();
         for k in 0..want.len() {
@@ -836,7 +838,7 @@ pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn F
     let mut got: GuardedVec<'a, Decided> = GuardedVec::with_capacity_in(text.len(), alloc);
     let mut d = Decider::new(core, alloc);
     for warm in [false, true] {
-        freeze(d.core);
+        freeze(d.core)?;
         got.clear();
         let start = now();
         for &(c, _) in text.iter() {
@@ -854,7 +856,7 @@ pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn F
         out.text_lookups = text.len() as u64;
         // The text split, by removal (rule 23): the bare rule alone (no walk, no log). The hop
         // derives no key now (`cell key` reads 0; the walk is the text pass less the rule).
-        freeze(d.core);
+        freeze(d.core)?;
         let start = now();
         for &(c, _) in text.iter() {
             let g = Guess::new_in(alloc);
@@ -972,7 +974,7 @@ mod tests {
         }
         let mut c = whole(&w, root).expect("the whole solve runs");
         let m = *c.by_key.get(&a).expect("a is a module");
-        freeze(&mut c);
+        freeze(&mut c).expect("bounded glob count");
         let frame = blaze_own::Erased::new(blaze_own::testing::Counting::new(std::alloc::System));
         let mut d = Decider::new(&mut c, frame.handle());
         let made = frame.inner().allocations();

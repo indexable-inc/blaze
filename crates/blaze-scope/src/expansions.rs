@@ -362,9 +362,12 @@ pub mod verification {
     impl Drop for Request {
         fn drop(&mut self) {
             let mut active = ACTIVE.write();
-            let entry = active.as_mut().expect("live expansion proof request");
-            entry.0 -= 1;
-            if entry.0 == 0 {
+            // Only the final request detaches the table. Retire it outside the lock.
+            if let Some((count, _)) = active.as_mut() {
+                if *count > 1 {
+                    *count -= 1;
+                    return;
+                }
                 let retired = active.take();
                 drop(active);
                 drop(retired);
@@ -390,7 +393,7 @@ pub mod verification {
         };
         let mut held = slot.lock();
         // Neither the directory id nor a recycled loader address proves these bytes.
-        if held.as_ref().is_some_and(|old| old.as_str() == text) {
+        if held.as_ref().map_or(false, |old| old.as_str() == text) {
             return saw;
         }
         let found = hash();

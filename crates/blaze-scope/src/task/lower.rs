@@ -432,7 +432,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
         let mut lex = CLex { text, at: 0, peeked: None, bad: false };
         'pred: loop {
             let Some(CTok::Ident(name)) = lex.next() else { return CfgEval::Unread };
-            let target = depth > 0 && frames[depth - 1].target;
+            let target = depth.checked_sub(1).and_then(|i| frames.get(i)).map_or(false, |f| f.target);
             let prefix = if target { "target_" } else { "" };
             let mut value = match lex.peek() {
                 Some(CTok::Open) => {
@@ -459,17 +459,15 @@ impl<'s, 'a> Cfg<'s, 'a> {
                             "not" => Op::Not,
                             _ => return CfgEval::Unread,
                         };
-                        if depth == MOST_CFG_DEPTH {
-                            return CfgEval::Unread;
-                        }
-                        frames[depth] = Frame { op, target: target || name == "target", value: matches!(op, Op::All), count: 0 };
+                        let Some(frame) = frames.get_mut(depth) else { return CfgEval::Unread };
+                        *frame = Frame { op, target: target || name == "target", value: matches!(op, Op::All), count: 0 };
                         depth += 1;
                         if lex.peek() != Some(CTok::Close) {
                             continue 'pred;
                         }
                         lex.next();
                         depth -= 1;
-                        let Some(v) = finish(frames[depth]) else { return CfgEval::Unread };
+                        let Some(v) = finish(*frame) else { return CfgEval::Unread };
                         v
                     }
                 }
@@ -496,7 +494,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 if depth == 0 {
                     return if lex.next().is_none() && !lex.bad { CfgEval::Val(value) } else { CfgEval::Unread };
                 }
-                let frame = &mut frames[depth - 1];
+                let Some(frame) = frames.get_mut(depth - 1) else { return CfgEval::Unread };
                 match frame.op {
                     Op::All => frame.value &= value,
                     Op::Any => frame.value |= value,
@@ -514,7 +512,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     Some(CTok::Open | CTok::Eq | CTok::Ident(_) | CTok::Str { .. }) | None => return CfgEval::Unread,
                 }
                 depth -= 1;
-                let Some(v) = finish(frames[depth]) else { return CfgEval::Unread };
+                let Some(v) = finish(*frame) else { return CfgEval::Unread };
                 value = v;
             }
         }
@@ -588,7 +586,9 @@ impl<'s, 'a> Cfg<'s, 'a> {
                                 stack.push(part);
                             }
                         }
-                        stack[start..].reverse();
+                        if let Some(added) = stack.get_mut(start..) {
+                            added.reverse();
+                        }
                     }
                 }
                 "unsafe" => next = Some(args(content).trim()),
@@ -863,14 +863,13 @@ impl<'a> CLex<'a> {
         if self.bad {
             return None;
         }
-        while self.at < bytes.len() {
-            let c = bytes[self.at];
+        while let Some(&c) = bytes.get(self.at) {
             match c {
                 b' ' | b'\t' | b'\n' | b'\r' => self.at += 1,
                 // A comment is whitespace (the Reference, "Comments": "Non-doc comments are
                 // interpreted as a form of whitespace"); block comments nest.
                 b'/' if bytes.get(self.at + 1) == Some(&b'/') => {
-                    while self.at < bytes.len() && bytes[self.at] != b'\n' {
+                    while bytes.get(self.at).map_or(false, |&ch| ch != b'\n') {
                         self.at += 1;
                     }
                 }
@@ -894,8 +893,11 @@ impl<'a> CLex<'a> {
                     let tok_start = self.at;
                     let start = self.at + 1;
                     let mut end = start;
-                    while end < bytes.len() && bytes[end] != b'"' {
-                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    while let Some(&byte) = bytes.get(end) {
+                        if byte == b'"' {
+                            break;
+                        }
+                        end += if byte == b'\\' { 2 } else { 1 };
                     }
                     if end >= bytes.len() {
                         self.bad = true;
@@ -906,7 +908,11 @@ impl<'a> CLex<'a> {
                         self.bad = true;
                         return None;
                     };
-                    return Some(CTok::Str { body: &text[start..end], token });
+                    let Some(body) = text.get(start..end) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    return Some(CTok::Str { body, token });
                 }
                 b'r' if raw_str_open(bytes, self.at).is_some() => {
                     let tok_start = self.at;
@@ -927,10 +933,14 @@ impl<'a> CLex<'a> {
                 }
                 _ if c == b'_' || c.is_ascii_alphanumeric() => {
                     let start = self.at;
-                    while self.at < bytes.len() && (bytes[self.at] == b'_' || bytes[self.at].is_ascii_alphanumeric()) {
+                    while bytes.get(self.at).map_or(false, |&ch| ch == b'_' || ch.is_ascii_alphanumeric()) {
                         self.at += 1;
                     }
-                    return Some(CTok::Ident(&text[start..self.at]));
+                    let Some(ident) = text.get(start..self.at) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    return Some(CTok::Ident(ident));
                 }
                 _ => {
                     self.bad = true;
@@ -951,7 +961,7 @@ fn is_ident_byte(b: u8) -> bool {
 /// returns `(body_start, hashes)` where `bytes[body_start - 1] == b'"'`. Requires the preceding
 /// byte not to be an identifier byte so identifiers ending in `r`/`br`/`cr` never trigger.
 fn raw_str_open(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
-    if at > 0 && is_ident_byte(bytes[at - 1]) {
+    if at > 0 && is_ident_byte(*bytes.get(at - 1)?) {
         return None;
     }
     let prefix_len = match bytes.get(at)? {
@@ -975,7 +985,7 @@ fn raw_str_close(bytes: &[u8], body_start: usize, hashes: usize) -> Option<(usiz
         if b == b'"' {
             let after = end + 1;
             let tok_end = after.checked_add(hashes)?;
-            if bytes.get(after..tok_end).is_some_and(|s| s.iter().all(|&x| x == b'#')) {
+            if bytes.get(after..tok_end).map_or(false, |s| s.iter().all(|&x| x == b'#')) {
                 return Some((end, tok_end));
             }
         }
@@ -1014,7 +1024,7 @@ pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
         match bytes.get(at + 1) {
             Some(&b'/') => {
                 let mut i = at + 2;
-                while bytes.get(i).is_some_and(|&ch| ch != b'\n') {
+                while bytes.get(i).map_or(false, |&ch| ch != b'\n') {
                     i += 1;
                 }
                 return Some(i);
@@ -1050,7 +1060,7 @@ pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
             }
             let limit = (at + 16).min(bytes.len());
             while i < limit {
-                match bytes[i] {
+                match *bytes.get(i)? {
                     b'\'' => return Some(i + 1),
                     b'\n' => return None,
                     _ => i += 1,
@@ -1333,7 +1343,8 @@ pub(crate) fn skip_attr_trivia(mut text: &str) -> &str {
             return text;
         }
         let Some(end) = skip_attr_token_or_comment(text.as_bytes(), 0) else { return text };
-        text = &text[end..];
+        let Some(rest) = text.get(end..) else { return text };
+        text = rest;
     }
 }
 
@@ -1345,27 +1356,27 @@ pub fn head(content: &str) -> &str {
     let b = content.as_bytes();
     let path_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b':';
     let (mut i, mut end) = (0, 0);
-    while i < b.len() {
-        if path_byte(b[i]) {
+    while let Some(&byte) = b.get(i) {
+        if path_byte(byte) {
             i += 1;
             end = i;
             continue;
         }
-        if !b[i].is_ascii_whitespace() {
+        if !byte.is_ascii_whitespace() {
             break;
         }
         let mut j = i;
-        while j < b.len() && b[j].is_ascii_whitespace() {
+        while b.get(j).map_or(false, |ch| ch.is_ascii_whitespace()) {
             j += 1;
         }
-        let after_colons = end > 0 && b[end - 1] == b':';
-        let before_colons = j < b.len() && b[j] == b':';
-        if !(j < b.len() && path_byte(b[j]) && (after_colons || before_colons)) {
+        let Some(&next) = b.get(j) else { break };
+        let after_colons = end > 0 && b.get(end - 1) == Some(&b':');
+        if !(path_byte(next) && (after_colons || next == b':')) {
             break;
         }
         i = j;
     }
-    &content[..end]
+    content.get(..end).unwrap_or("")
 }
 
 /// A built-in attribute named by its path in a standard library's prelude
@@ -1388,26 +1399,26 @@ pub fn args(content: &str) -> &str {
     let content = skip_attr_trivia(content);
     let bytes = content.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
             i = next_i;
             continue;
         }
-        if bytes[i] == b'(' {
+        if byte == b'(' {
             let open = i;
             let mut depth = 1usize;
             i += 1;
-            while i < bytes.len() {
+            while let Some(&inner) = bytes.get(i) {
                 if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
                     i = next_i;
                     continue;
                 }
-                match bytes[i] {
+                match inner {
                     b'(' => depth += 1,
                     b')' => {
                         depth -= 1;
                         if depth == 0 {
-                            return &content[open + 1..i];
+                            return content.get(open + 1..i).unwrap_or("");
                         }
                     }
                     _ => {}
@@ -1425,8 +1436,8 @@ pub fn args(content: &str) -> &str {
 pub fn string_value(content: &str) -> Option<&str> {
     let bytes = content.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
             if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
                 i = next_i;
                 continue;
@@ -1436,7 +1447,7 @@ pub fn string_value(content: &str) -> Option<&str> {
             let (body_end, _) = raw_str_close(bytes, body_start, hashes)?;
             return content.get(body_start..body_end);
         }
-        if bytes[i] == b'"' {
+        if byte == b'"' {
             let start = i + 1;
             let mut end = start;
             while let Some(&b) = bytes.get(end) {
@@ -1484,17 +1495,17 @@ impl<'t> Iterator for SplitTop<'t> {
                 self.at = next_at;
                 continue;
             }
-            let c = bytes[at];
+            let c = *bytes.get(at)?;
             self.at += 1;
             match c {
                 b'(' | b'[' | b'{' => self.paren_depth += 1,
                 b')' | b']' | b'}' => self.paren_depth = self.paren_depth.saturating_sub(1),
                 b'<' if self.paren_depth == 0 => self.angle_depth += 1,
-                b'>' if self.paren_depth == 0 && (at == 0 || !matches!(bytes[at - 1], b'-' | b'=')) => {
+                b'>' if self.paren_depth == 0 && (at == 0 || !matches!(bytes.get(at - 1), Some(b'-' | b'='))) => {
                     self.angle_depth = self.angle_depth.saturating_sub(1);
                 }
                 b',' if self.paren_depth == 0 && self.angle_depth == 0 => {
-                    let part = &text[self.start..at];
+                    let part = text.get(self.start..at)?;
                     self.start = at + 1;
                     return Some(part);
                 }
@@ -1502,7 +1513,7 @@ impl<'t> Iterator for SplitTop<'t> {
             }
         }
         if self.start < text.len() {
-            let part = &text[self.start..];
+            let part = text.get(self.start..)?;
             self.start = text.len();
             if !part.trim().is_empty() {
                 return Some(part);
@@ -1634,13 +1645,12 @@ impl<'t> Iterator for PLex<'t> {
     fn next(&mut self) -> Option<Result<PTok<'t>, ()>> {
         let text = self.text;
         let bytes = text.as_bytes();
-        while self.at < bytes.len() {
+        while let Some(&c) = bytes.get(self.at) {
             let at = self.at;
-            let c = bytes[at];
             match c {
                 b' ' | b'\t' | b'\n' | b'\r' => self.at += 1,
                 b'/' if bytes.get(at + 1) == Some(&b'/') => {
-                    while self.at < bytes.len() && bytes[self.at] != b'\n' {
+                    while bytes.get(self.at).map_or(false, |&ch| ch != b'\n') {
                         self.at += 1;
                     }
                 }
@@ -1676,12 +1686,10 @@ impl<'t> Iterator for PLex<'t> {
                     if c == b'r' && bytes.get(self.at) == Some(&b'#') {
                         self.at += 1;
                     }
-                    while self.at < bytes.len()
-                        && (bytes[self.at] == b'_' || bytes[self.at].is_ascii_alphanumeric() || bytes[self.at] >= 0x80)
-                    {
+                    while bytes.get(self.at).map_or(false, |&ch| ch == b'_' || ch.is_ascii_alphanumeric() || ch >= 0x80) {
                         self.at += 1;
                     }
-                    return Some(Ok(PTok::Ident(unraw(&text[at..self.at]))));
+                    return Some(text.get(at..self.at).map(|ident| PTok::Ident(unraw(ident))).ok_or(()));
                 }
                 _ => {
                     self.at = bytes.len();
@@ -1712,7 +1720,10 @@ pub fn to_path<'t>(abs: bool, segments: &[&'t str], krate: CrateItemKey, alloc: 
 /// through the one resolver, [`crate::crate_roots::root_by_mark`].
 pub fn to_path_marked<'t>(abs: bool, segments: &[&'t str], first_mark: Option<blaze_expand::origin_column::TextMark>, krate: CrateItemKey, alloc: Alloc<'_>) -> Path<&'t str> {
     let (kind, taken) = to_path_head(abs, segments, first_mark, krate);
-    Path { kind, segments: with alloc = alloc { Vec::from_slice(&segments[taken..]) } }
+    let rest = segments.iter().skip(taken);
+    let mut path = with alloc = alloc { Vec::with_capacity(rest.len()) };
+    with alloc = alloc { path.extend_from_iter(rest.copied()); }
+    Path { kind, segments: path }
 }
 
 /// The kind of the path of `segments` as written in the crate `krate`, and how many of its
@@ -2065,7 +2076,7 @@ impl Walked for Tree<'_, '_> {
     }
 
     fn macro_use(&self, module: ItemKey) -> bool {
-        self.by_key.get(&module).and_then(|&i| self.modules.get(i)).is_some_and(|m| m.macro_use)
+        self.by_key.get(&module).and_then(|&i| self.modules.get(i)).map_or(false, |m| m.macro_use)
     }
 }
 
@@ -2097,7 +2108,7 @@ pub fn walk_rows<'t, 'a: 't>(
     out: &mut GuardedVec<'a, WalkRow<'t>>,
     bump: Bump<'a>,
 ) -> Option<(bool, bool, bool)> {
-    if item.is_some_and(|idx| idx.at() >= o.items().len()) {
+    if item.map_or(false, |idx| idx.at() >= o.items().len()) {
         return None;
     }
     let alloc = bump.alloc();
@@ -2106,7 +2117,7 @@ pub fn walk_rows<'t, 'a: 't>(
         let f = file_attrs(cfg, o, text, alloc);
         (f.cfg_ok, f.no_implicit_prelude, f.macro_use)
     });
-    if own.is_some_and(|(cfg_ok, _, _)| !cfg_ok) {
+    if own.map_or(false, |(cfg_ok, _, _)| !cfg_ok) {
         return own;
     }
     for (_, child) in o.children(item) {
@@ -2144,7 +2155,7 @@ impl Cfg<'_, '_> {
         &self, o: &Outline<'_>, text: &'t str, parent: Option<ItemIndex>, alloc: Alloc<'_>,
         mut visit: impl FnMut(&'t str, ItemIndex) -> Option<ItemIndex>,
     ) -> Option<ItemIndex> {
-        if parent.is_some_and(|idx| idx.at() >= o.items().len()) {
+        if parent.map_or(false, |idx| idx.at() >= o.items().len()) {
             return None;
         }
         for (at, child) in o.children(parent) {
@@ -2247,12 +2258,11 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
     // bounds that level, even if #[path] repeatedly selects an ancestor.
     let mut level_end = tree.modules.len();
     let mut depth = 0usize;
-    while at < tree.modules.len() {
+    while let Some(m) = tree.modules.get(at) {
         if at == level_end {
             depth += 1;
             level_end = tree.modules.len();
         }
-        let m = &tree.modules[at];
         let (file, item, key) = (m.file, m.item, m.key);
         let o = files.outline(file);
         let text = files.text(file);
@@ -2282,7 +2292,10 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
             }
             let ckey = key_of(krate, key, "mod", name, 0);
             // Reborrow for this child only. Inserting a module can move its parent.
-            let parent = &tree.modules[at];
+            let Some(parent) = tree.modules.get(at) else {
+                tree.notes.push(WalkNote::TooManyModules { at: loc });
+                break;
+            };
             let (dir, path_dir) = (&parent.dir, &parent.path_dir);
             let mut cpath = GuardedString::with_capacity_in(parent.path.len() + 2 + name.len(), alloc);
             cpath.push_str(parent.path.as_str());
@@ -2405,7 +2418,10 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
             // would enqueue the same children forever. Siblings may share files.
             let mut ancestor = Some(at);
             while let Some(index) = ancestor {
-                let prior = &tree.modules[index];
+                let Some(prior) = tree.modules.get(index) else {
+                    tree.notes.push(WalkNote::TooManyModules { at: loc });
+                    continue 'children;
+                };
                 if prior.item.is_none() && prior.file == cfile
                     && prior.dir.as_str() == cdir.as_str() && prior.path_dir.as_str() == cpdir.as_str()
                 {
@@ -3199,7 +3215,7 @@ pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
     // The entries left to lower, each a run of siblings (`at..end`): an extern block's items
     // are lowered in its place, before its next sibling.
     let outline = fragment.outline;
-    if fragment.items.is_some_and(|idx| idx.at() >= outline.items().len()) {
+    if fragment.items.map_or(false, |idx| idx.at() >= outline.items().len()) {
         low.note(LowerNoteKind::ItemNotRead, 0, "module outside fragment outline");
         return low.out;
     }
@@ -3342,7 +3358,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     fn copied_offset(&self, offset: u32, len: u32) -> Option<u32> {
         let (base, copies) = self.copies?;
         let end = copies.partition_point(|copy| copy.to <= offset);
-        let copy = copies[..end].last()?;
+        let copy = copies.get(end.checked_sub(1)?)?;
         let within = offset - copy.to;
         if len > copy.len.checked_sub(within)? {
             return None;
@@ -3448,7 +3464,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // Keep names and their derive counts in lockstep and in source order.
         let mut kept = 0;
         for read in 0..attrs.others.len() {
-            if tool_segment(attrs.others[read]).is_some_and(|t| self.tools.0.contains(&t)) {
+            if attrs.others.get(read).and_then(|&path| tool_segment(path)).map_or(false, |t| self.tools.0.contains(&t)) {
                 continue;
             }
             if kept != read {
@@ -3579,8 +3595,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // back when the `derive` stood after it, attr-order-1): the cells answer it first.
         let derive_target = matches!(item.detail, ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union);
         let after_derive = derive_target
-            && attrs.attr_macro.is_some_and(|taker| {
-                let derived_first = attrs.others.iter().position(|&o| o == taker).is_some_and(|k| attrs.derives_before[k] > 0);
+            && attrs.attr_macro.map_or(false, |taker| {
+                let derived_first = attrs.others.iter().position(|&o| o == taker)
+                    .and_then(|k| attrs.derives_before.get(k))
+                    .map_or(false, |&count| count > 0);
                 let underived = attrs.derives.is_empty() || self.order == AttrOrder::Written;
                 derived_first || (self.depth > 0 && underived && !taker.contains("::"))
             });
@@ -3624,9 +3642,22 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             self.note(LowerNoteKind::ItemNotRead, at, "kept attribute count exceeds item attributes");
             return false;
         }
+        // Earlier fragments ran the derives preceding the last answered attribute.
+        let Some(previous) = attrs.derives_before.get(..answered) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "missing kept attribute counts");
+            return false;
+        };
+        let run = match (self.kept, self.order) {
+            (Some(_), AttrOrder::DerivesAtOnce) => attrs.derives.len(),
+            (None, AttrOrder::DerivesAtOnce) | (_, AttrOrder::Written) => previous.last().copied().unwrap_or(0),
+        };
+        let Some(remaining) = attrs.derives.get(run..) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "invalid kept derive count");
+            return false;
+        };
         let staged = derive_target && (after_derive || (!attrs.derives.is_empty() && !attrs.others.is_empty()));
         if staged && answered < attrs.others.len() && (self.kept.is_none() || self.order == AttrOrder::Written) {
-            self.after_derive_takers(idx, item, &attrs, whole, answered);
+            self.after_derive_takers(idx, item, &attrs, whole, answered, run);
             return false;
         }
         // The item's own text, only now: an item an attribute macro takes is replaced by the
@@ -3645,11 +3676,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         self.attr_checks(idx, at, &attrs.checks);
         // The derives the stages before this fragment did not send: all of them on an item no
         // name stands after; none in a keep call's fragment under the planted order.
-        let run = match (self.kept, self.order) {
-            (Some(_), AttrOrder::DerivesAtOnce) => attrs.derives.len(),
-            (None, AttrOrder::DerivesAtOnce) | (_, AttrOrder::Written) => helper_checks::ran_before(&attrs, answered),
-        };
-        self.derive_calls(idx, item, at, &attrs.derives[run..], whole);
+        self.derive_calls(idx, item, at, remaining, whole);
         self.helper_checks(idx, item, &attrs, run);
         // A `#[lang]` on an item of an `extern` block naming a WEAK lang item is a use of the
         // item another crate defines, not a declaration of it: rustc's lang item collector takes
@@ -3660,7 +3687,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // `panic_fmt`'s and `panic_nounwind_fmt`'s bodies: filed as rows, two keys for one name
         // stopped every check that links core (front2 index.rs `LangTwice`) once those bodies'
         // blocks were written as modules.
-        let foreign = item.parent.is_some_and(|p| matches!(self.outline.item(p).detail, ItemDetail::ExternBlock { .. }));
+        let foreign = item.parent.and_then(|p| self.outline.items().get(p.at()))
+            .map_or(false, |parent| matches!(parent.detail, ItemDetail::ExternBlock { .. }));
         let declared_lang = attrs.lang.filter(|lang| !(foreign && WEAK_LANG_ITEMS.contains(lang)));
         if let Some(lang) = declared_lang {
             let loc = self.loc(at);
@@ -3729,7 +3757,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                         continue;
                     }
                     let Some(vname) = v.name.map(|r| unraw(v.text(text, r))) else { continue };
-                    let record = v.body.is_some_and(|r| v.text(text, r).trim_start().starts_with('{'));
+                    let record = v.body.map_or(false, |r| v.text(text, r).trim_start().starts_with('{'));
                     let vkey = self.key(key, "variant", vname);
                     // `#[lang]` on a variant (core's `ControlFlow::{Continue, Break}`, `Option::{Some,
                     // None}`, `Result::{Ok, Err}`, `Poll::{Ready, Pending}`): `?` desugars to them.
@@ -3806,7 +3834,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                             let loc = self.loc(at);
                             self.out.prelude = Some(PreludeImport { abs: *abs, segments: GuardedVec::from_slice_in(segments, self.alloc), loc });
                         }
-                        _ => self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text),
+                        [] | [UseLeaf { form: UseForm::Named { .. }, .. }] | [_, _, ..] => {
+                            self.note(LowerNoteKind::PreludeImportNotOneGlob, at, tree_text);
+                        }
                     }
                     return false;
                 }
@@ -4086,10 +4116,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
 /// The inside of a delimited token tree's text: `{ a }` gives ` a `.
 pub fn inside(text: &str) -> &str {
     let t = text.trim();
-    match (t.as_bytes().first(), t.as_bytes().last()) {
-        (Some(b'('), Some(b')')) | (Some(b'['), Some(b']')) | (Some(b'{'), Some(b'}')) => &t[1..t.len() - 1],
-        (Some(_) | None, Some(_) | None) => t,
-    }
+    t.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        .or_else(|| t.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .or_else(|| t.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .unwrap_or(t)
 }
 
 /// The call shapes a macro's rules (`body`, inside its braces) are written for, as the pinned
@@ -4121,8 +4151,8 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
             Some(_) | None => CallShape::FnLike,
         };
         shapes = Some(shapes.map_or(MacroShapes::of(shape), |s| s.with(shape)));
-        while at < tokens.len() {
-            match tokens[at].kind {
+        while let Some(token) = tokens.get(at) {
+            match token.kind {
                 TokenKind::Open(_) => at = stream.close_of(at).map_or(tokens.len(), |close| close + 1),
                 TokenKind::Punct { char: ';', .. } => {
                     at += 1;
@@ -4138,7 +4168,7 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
 /// The first line of `text` that is not blank, trimmed, at most 80 characters.
 pub fn first_line(text: &str) -> &str {
     let line = text.lines().find(|it| !it.trim().is_empty()).unwrap_or("").trim();
-    line.char_indices().nth(80).map_or(line, |(at, _)| &line[..at])
+    line.char_indices().nth(80).and_then(|(at, _)| line.get(..at)).unwrap_or(line)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4243,8 +4273,8 @@ pub fn crate_root<'t, 'a>(
                     }
                 }
             }
-            if found {
-                Some(tree.modules[at].key)
+            if let Some(module) = tree.modules.get(at).filter(|_| found) {
+                Some(module.key)
             } else {
                 notes.push(RootNote::PreludeNotModules { at: *loc, segments: GuardedVec::from_slice_in(segments, alloc) });
                 None

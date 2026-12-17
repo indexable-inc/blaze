@@ -1,13 +1,14 @@
 pub use blaze_lib_features::GuardedString;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, take_option};
+use blaze_own::{Alloc, DropWith, replace_linear};
 use core::fmt;
+use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 
 /// Keeps a value and its teardown capability together. Calling DropWith directly
 /// keeps borrows inside T covariant, which a stored fn(T) would prevent.
 pub struct Guarded<'a, T: DropWith<Alloc<'a>>> {
-    pair: Option<GuardedPair<'a, T>>,
+    pair: ManuallyDrop<GuardedPair<'a, T>>,
 }
 
 /// Keep the fields private outside scope. A public mutable tuple would let callers
@@ -24,14 +25,17 @@ pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    Guarded { pair: Some(GuardedPair(value, alloc)) }
+    Guarded { pair: ManuallyDrop::new(GuardedPair(value, alloc)) }
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
     fn drop(&mut self) {
-        if let Some(GuardedPair(value, alloc)) = take_option(&mut self.pair) {
-            value.drop_with(alloc);
-        }
+        // SAFETY: guard initializes the private pair. All live accesses borrow
+        // it or replace the vector with an initialized empty one. Only Drop
+        // moves the pair out, exactly once, and ManuallyDrop prevents a second
+        // drop of its fields even if the contextual teardown unwinds.
+        let GuardedPair(value, alloc) = unsafe { ManuallyDrop::take(&mut self.pair) };
+        value.drop_with(alloc);
     }
 }
 
@@ -39,13 +43,13 @@ impl<'a, T: DropWith<Alloc<'a>>> Deref for Guarded<'a, T> {
     type Target = GuardedPair<'a, T>;
 
     fn deref(&self) -> &Self::Target {
-        self.pair.as_ref().expect("live scope guard")
+        &self.pair
     }
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guarded<'a, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.pair.as_mut().expect("live scope guard")
+        &mut self.pair
     }
 }
 
@@ -61,15 +65,16 @@ pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
 }
 
 pub(crate) fn dedup_sorted_by_key<T: Copy, K: PartialEq>(values: &mut Vec<T>, mut key: impl FnMut(&T) -> K) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || key(&values[kept - 1]) != key(&value) {
-            values[kept] = value;
-            kept += 1;
+    let mut previous = None;
+    values.retain_mut(|value| {
+        if let Some(ref last) = previous {
+            if key(last) == key(value) {
+                return false;
+            }
         }
-    }
-    values.truncate(kept);
+        previous = Some(*value);
+        true
+    });
 }
 
 /// A capability vector that retains its teardown context across ordinary return boundaries.
@@ -95,8 +100,8 @@ impl<T> Drop for GuardedVec<'_, T> {
 impl<'a, T> GuardedVec<'a, T> {
     #[inline]
     pub(crate) fn from_guard(mut value: Guarded<'a, Vec<T>>) -> Self {
-        let GuardedPair(vec, alloc) = take_option(&mut value.pair).expect("live scope guard");
-        Self(vec, alloc)
+        let vec = replace_linear(&mut value.0, Vec::new());
+        Self(vec, value.1)
     }
 
     #[inline]
@@ -139,7 +144,7 @@ impl<'a, T> GuardedVec<'a, T> {
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let mut kept = 0;
         for read in 0..self.len() {
-            if keep(&self[read]) {
+            if self.get(read).map_or(false, &mut keep) {
                 if read != kept {
                     self.swap(kept, read);
                 }
@@ -228,7 +233,9 @@ impl<'a, T> GuardedVec<'a, T> {
         let mut write = 1;
         for read in 1..len {
             let (head, tail) = self.as_mut_slice().split_at_mut(read);
-            if !same(&mut tail[0], &mut head[write - 1]) {
+            // 1 <= write <= read < len, so both elements exist.
+            let (Some(next), Some(last)) = (tail.first_mut(), head.get_mut(write - 1)) else { break };
+            if !same(next, last) {
                 if write != read {
                     self.as_mut_slice().swap(write, read);
                 }
@@ -306,12 +313,9 @@ impl<T> Iterator for GuardedIntoIter<'_, T> {
     #[inline]
     fn next(&mut self) -> Option<T> {
         let last = self.values.pop()?;
-        if self.front >= self.values.len() {
-            return Some(last);
-        }
-        let at = self.front;
+        let Some(slot) = self.values.get_mut(self.front) else { return Some(last) };
         self.front += 1;
-        Some(core::mem::replace(&mut self.values[at], last))
+        Some(core::mem::replace(slot, last))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -351,6 +355,28 @@ mod tests {
         fn drop(&mut self) {
             self.1.set(self.1.get() + 1);
         }
+    }
+
+    #[test]
+    fn guard_teardown_and_transfer_drop_each_element_once() {
+        let drops = Cell::new(0);
+        let alloc = Alloc::global();
+        let mut original = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            original.0.push(Counted(0, &drops));
+        }
+        let values = GuardedVec::from_guard(original);
+        assert_eq!(drops.get(), 0);
+        assert_eq!(values.first().map(|item| item.0), Some(0));
+        drop(values);
+        assert_eq!(drops.get(), 1);
+
+        let mut direct = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            direct.0.push(Counted(1, &drops));
+        }
+        drop(direct);
+        assert_eq!(drops.get(), 2);
     }
 
     #[test]

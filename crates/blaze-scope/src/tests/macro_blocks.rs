@@ -114,7 +114,7 @@ fn expansion_block(names: &Names<'static>, calling: ItemKey) -> ItemKey {
         .krate(0)
         .made
         .iter()
-        .filter(|(_, m)| m.origin.is_block() && m.info.parent == Some(calling) && m.info.name.is_some_and(|n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
+        .filter(|(_, m)| m.origin.is_block() && m.info.parent == Some(calling) && m.info.name.map_or(false, |n| n.starts_with(crate::expanded_blocks::EXPANSION_BLOCK)))
         .map(|(k, _)| *k)
         .collect();
     assert_eq!(made.len(), 1, "the expansion's one block is one module under the calling block");

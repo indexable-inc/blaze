@@ -95,7 +95,7 @@ pub fn is_call(expr: &str) -> bool {
         if let Some(next) = tail.strip_prefix("::") {
             rest = next;
         } else {
-            return tail.strip_prefix('!').is_some_and(|after| skip_attr_trivia(after).starts_with(['(', '[', '{']));
+            return tail.strip_prefix('!').map_or(false, |after| skip_attr_trivia(after).starts_with(['(', '[', '{']));
         }
     }
 }
@@ -281,7 +281,7 @@ pub(crate) fn value_rows<'a, C: ExpandCx>(
 /// One site's row.
 fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: &[((ItemKey, u32), u32)], cx: &C, site: ValueSite<'a>, alloc: Bump<'a>) -> ValueRow<'a> {
     let cut = cuts.binary_search_by_key(&site.place, |c| c.0).ok().map(|i| cuts[i].1);
-    let Some(cut) = cut.filter(|&len| own.done.get(&site.module).is_some_and(|m| len as usize <= m.scope.0.textual.len())) else {
+    let Some(cut) = cut.filter(|&len| own.done.get(&site.module).map_or(false, |m| len as usize <= m.scope.0.textual.len())) else {
         let why = ValueRefused { item: site.item, attr: site.attr, why: ValueWhy::NoCut, form: site.value };
         return ValueRow { item: site.item, attr: site.attr, value: Err(why), reads: &[] };
     };
@@ -437,7 +437,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
     fn textual_prefix(self, len: u32, name: &'a str) -> Option<Option<(ItemKey, MacroShapes)>> {
         match self {
             ValueScope::Own { scope, cut } => {
-                if cut.is_some_and(|limit| len > limit) {
+                if cut.map_or(false, |limit| len > limit) {
                     return None;
                 }
                 scope.textual_prefix(len, name)
@@ -560,7 +560,7 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
 
     fn no_implicit_prelude(&self, module: ItemKey) -> bool {
         let Some(chain) = self.own.chains.get(&module) else { return false };
-        chain.iter().any(|m| self.own.info(*m).is_some_and(|info| info.no_implicit_prelude))
+        chain.iter().any(|m| self.own.info(*m).map_or(false, |info| info.no_implicit_prelude))
     }
 
     fn anonymous(&self, module: ItemKey) -> bool {
@@ -802,7 +802,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 Ok(definition) => definition,
                 Err(note) => {
                     let mut text = GuardedString::new_in(alloc);
-                    write!(text, "{note:?}").expect("writing to a string");
+                    write!(text, "{note:?}").map_err(|_| self.refused(ValueWhy::Definition { mac, note: "definition diagnostic formatting failed" }))?;
                     let note: &'a str = self.bump.alloc_str(&text);
                     return Err(self.refused(ValueWhy::Definition { mac, note }));
                 }

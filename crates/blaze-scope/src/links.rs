@@ -426,13 +426,14 @@ fn declared_vis<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, cell: CellKey,
 pub fn lookup_textual<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, name: &str, log: &mut GuardedVec<'_, CellRead>) -> Result<TextualHop, LookupError> {
     let cell = cell_key(Namespace::Macros, name);
     let chain = tables.chain(module).ok_or(LookupError::NoTable { module })?;
-    for (i, &m) in chain.iter().enumerate() {
+    let mut previous = None;
+    for &m in chain.iter() {
+        let child = previous.replace(m);
         let Some(view) = tables.table(m, Table::Textual) else { continue };
         let refused = |why| LookupError::Refused { module: m, why };
-        let cut = match i {
-            0 => None,
-            _ => {
-                let child = chain[i - 1];
+        let cut = match child {
+            None => None,
+            Some(child) => {
                 let mark = CellKey(mark_cell(child));
                 let row = view.get(mark.0).map_err(refused)?;
                 log.push(CellRead { module: m, record: Record::Links(Table::Textual), cell: mark, seen: view.part(mark.0) });

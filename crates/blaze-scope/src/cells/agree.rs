@@ -499,7 +499,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     fn block_below(&self, chain: &[ItemKey], at: ItemKey) -> bool {
         let Some(i) = chain.iter().position(|&k| k == at) else { return false };
         let Some(&child) = i.checked_sub(1).and_then(|c| chain.get(c)) else { return false };
-        self.by_key.get(&child).is_some_and(|&m| self.anonymous(m))
+        self.by_key.get(&child).map_or(false, |&m| self.anonymous(m))
     }
 
     /// Counts one lookup, or stops with the disagreement.

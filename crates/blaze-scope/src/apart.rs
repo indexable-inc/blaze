@@ -106,7 +106,7 @@ impl<'a> Apart<'a> {
         let Some(stand_in) = crates.get(apart).copied() else {
             return Err(ApartError::NoSuchCrate { apart, crates: crates.len() });
         };
-        let is = |role: Option<CrateId>| role.is_some_and(|id| id.index() == apart);
+        let is = |role: Option<CrateId>| role.map_or(false, |id| id.index() == apart);
         if sysroot.all().into_iter().any(is) {
             return Err(ApartError::IsSysroot { apart: stand_in.name });
         }
@@ -184,7 +184,7 @@ impl<'a> Apart<'a> {
             return Err(ApartError::Differs { krate: input.name, what });
         }
         for (at, c) in self.whole.iter().enumerate() {
-            if c.is_some_and(|c| c.key != crates[at].key) {
+            if c.map_or(false, |c| c.key != crates[at].key) {
                 return Err(ApartError::Differs { krate: crates[at].name, what: "key" });
             }
         }

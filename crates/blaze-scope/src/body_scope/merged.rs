@@ -93,7 +93,8 @@ pub fn impl_rows_digest(body: &BodyScope<'_>, rows: &[ImplRow]) -> ContentId {
             .impls
             .binary_search_by_key(&r.key, |i| i.key)
             .ok()
-            .map_or("", |idx| body.impls[idx].header);
+            .and_then(|idx| body.impls.get(idx))
+            .map_or("", |item| item.header);
         h.update(&count(header.len())).update(header.as_bytes());
         text_into(&mut h, body, r.key);
         // Its members as the solve joined them (an expansion's members included), in order.
@@ -155,7 +156,7 @@ pub fn merged_rows<'o>(module_rows: &[ImplRow], bodies: &[&[ImplRow]], alloc: Al
     // Borrowed slices may alias. If their combined size cannot even be
     // reserved, find the repeated key without allocating the claimed size.
     let count = bodies.iter().try_fold(module_rows.len(), |n, b| n.checked_add(b.len()));
-    let limit = (isize::MAX as usize) / core::mem::size_of::<ImplRow>();
+    let limit = (usize::MAX >> 1) / core::mem::size_of::<ImplRow>();
     let capacity = match count {
         Some(n) if n <= limit => n,
         Some(_) | None => {
@@ -174,8 +175,12 @@ pub fn merged_rows<'o>(module_rows: &[ImplRow], bodies: &[&[ImplRow]], alloc: Al
         rows.extend_from_slice(b);
     }
     rows.sort_unstable_by_key(|r| r.key);
-    if let Some(w) = rows.windows(2).find(|w| w[0].key == w[1].key) {
-        return Err(MergeError::TwoRows { key: w[0].key });
+    for pair in rows.windows(2) {
+        if let [left, right] = pair {
+            if left.key == right.key {
+                return Err(MergeError::TwoRows { key: left.key });
+            }
+        }
     }
     Ok(rows)
 }

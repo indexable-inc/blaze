@@ -158,7 +158,8 @@ fn item_rows_digest<'a>(items: &ItemsRecord<'a>, item: Option<ItemRow<'a>>, modu
                             return Err(ItemsRecordError::Byte { what: "a value row's state", byte: 2 });
                         }
                     };
-                    h.update(&[6, byte as u8, state]).update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
+                    let tag = u8::try_from(byte).map_err(|_| ItemsRecordError::TooBig { what: "attribute tags" })?;
+                    h.update(&[6, tag, state]).update(&(text.len() as u64).to_le_bytes()).update(text.as_bytes());
                 }
             }
             if row.kind == ItemKind::Module {
@@ -330,7 +331,7 @@ fn incoherent_digest(items: &ItemsRecord<'_>) -> Option<ContentId> {
 /// of that flag and every such function's key, name, and text in key order.
 fn internal_symbols_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
     let has_panic_runtime = match items.file_surface(0)? {
-        Some(file) => read(TextOf::File { index: 0, path: file.path }).is_some_and(|text| text.contains("panic_runtime")),
+        Some(file) => read(TextOf::File { index: 0, path: file.path }).map_or(false, |text| text.contains("panic_runtime")),
         None => false,
     };
     let mut h = Hasher::of(&DIGESTS);
@@ -1776,8 +1777,8 @@ fn diff_bindings<'a>(a: &ScopeView<'a>, b: &ScopeView<'a>, exported_from: Option
     merge_rows(bindings(a, exported_from), bindings(b, exported_from), |(ns, name), old, new| {
         if old != new {
             bits |= name_bloom_bits(ns, name);
-            traits |= ns == Namespace::Types && (old.is_some_and(|v| v.def.kind == DefKind::Trait)
-                || new.is_some_and(|v| v.def.kind == DefKind::Trait)
+            traits |= ns == Namespace::Types && (old.map_or(false, |v| v.def.kind == DefKind::Trait)
+                || new.map_or(false, |v| v.def.kind == DefKind::Trait)
                 || (imports && old.is_some() != new.is_some()));
         }
     });

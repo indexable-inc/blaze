@@ -74,7 +74,9 @@ fn hash(parent: u32, name: u32, ns: u8, seed: u64) -> u64 {
 
 #[inline]
 fn range(h: u64, n: u32) -> u32 {
-    ((u128::from(h) * u128::from(n)) >> 64) as u32
+    // h < 2^64, so the high half is strictly below n for nonzero n.
+    let bytes = (u128::from(h) * u128::from(n)).to_le_bytes();
+    u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
 }
 
 #[inline]
@@ -135,23 +137,28 @@ fn place(
     buckets: &mut GuardedVec<'_, Bucket>,
     pilots: &mut [u32],
     owners: &mut [u32],
-) -> bool {
-    let n = owners.len() as u32;
+) -> Option<()> {
+    let n = u32::try_from(owners.len()).ok()?;
     owners.fill(FREE);
     pilots.fill(0);
     buckets.clear();
     members.sort_unstable_by_key(|m| (m.bucket, m.hash));
     let mut start = 0;
-    while start < members.len() {
+    while let Some(first) = members.get(start) {
         let mut end = start + 1;
-        while end < members.len() && members[end].bucket == members[start].bucket {
-            // Distinct keys with identical hashes collide for every displacement.
-            if members[end].hash == members[end - 1].hash {
-                return false;
+        let mut previous = first.hash;
+        while let Some(next) = members.get(end) {
+            if next.bucket != first.bucket {
+                break;
             }
+            // Distinct keys with identical hashes collide for every displacement.
+            if next.hash == previous {
+                return None;
+            }
+            previous = next.hash;
             end += 1;
         }
-        buckets.push(Bucket { start: start as u32, len: (end - start) as u32 });
+        buckets.push(Bucket { start: u32::try_from(start).ok()?, len: u32::try_from(end - start).ok()? });
         start = end;
     }
     buckets.sort_unstable_by_key(|b| (core::cmp::Reverse(b.len), b.start));
@@ -159,8 +166,9 @@ fn place(
     let mut free = 0;
     for bucket in buckets.iter() {
         let start = bucket.start as usize;
-        let group = &members[start..start + bucket.len as usize];
-        let pilot = &mut pilots[group[0].bucket as usize];
+        let group = members.get(start..start.checked_add(bucket.len as usize)?)?;
+        let first = group.first()?;
+        let pilot = pilots.get_mut(first.bucket as usize)?;
         // A singleton can use the first remaining slot directly after the byte trials.
         // Larger buckets try further deterministic seeds, then rebuild with a new hash.
         let limit = if group.len() == 1 { 256 } else { 1 << 16 };
@@ -169,10 +177,11 @@ fn place(
             let mut taken = 0;
             for m in group {
                 let at = slot(m.hash, trial, n);
-                if owners[at] != FREE {
+                let owner = owners.get_mut(at)?;
+                if *owner != FREE {
                     break;
                 }
-                owners[at] = m.entry;
+                *owner = m.entry;
                 taken += 1;
             }
             if taken == group.len() {
@@ -180,22 +189,22 @@ fn place(
                 placed = true;
                 break;
             }
-            for m in &group[..taken] {
-                owners[slot(m.hash, trial, n)] = FREE;
+            for m in group.iter().take(taken) {
+                *owners.get_mut(slot(m.hash, trial, n))? = FREE;
             }
         }
         if !placed {
             if group.len() != 1 {
-                return false;
+                return None;
             }
-            while owners[free] != FREE {
+            while *owners.get(free)? != FREE {
                 free += 1;
             }
-            owners[free] = group[0].entry;
-            *pilot = DIRECT | free as u32;
+            *owners.get_mut(free)? = first.entry;
+            *pilot = DIRECT | u32::try_from(free).ok()?;
         }
     }
-    true
+    Some(())
 }
 
 // The high bit distinguishes a singleton's literal slot from a displacement.
@@ -234,23 +243,26 @@ impl<'a> CompactSymbolIndex<'a> {
             return Err(IndexError::TooManyEntries);
         }
         let mut order = GuardedVec::with_capacity_in(entries.len(), scratch);
-        order.extend(0..entries.len() as u32);
-        order.sort_unstable_by_key(|&i| (entries[i as usize].key(), i));
-        order.dedup_by_key(|i| entries[*i as usize].key());
-        order.sort_unstable_by_key(|&i| (entries[i as usize].item_id, i));
+        let len = u32::try_from(entries.len()).map_err(|_| IndexError::TooManyEntries)?;
+        let entry_at = |i: u32| entries.get(i as usize);
+        order.extend(0..len);
+        order.sort_unstable_by_key(|&i| (entry_at(i).map(CompactSymbolEntry::key), i));
+        order.dedup_by_key(|i| entry_at(*i).map(CompactSymbolEntry::key));
+        order.sort_unstable_by_key(|&i| (entry_at(i).map(|e| e.item_id), i));
         let n = order.len();
-        let dense_base = order.first().map(|&i| entries[i as usize].item_id).filter(|&base| {
-            order.iter().enumerate().all(|(j, &i)| entries[i as usize].item_id - base == j as u32)
+        let dense_base = order.first().and_then(|&i| entry_at(i)).map(|e| e.item_id).filter(|&base| {
+            (0u32..).zip(order.iter()).all(|(j, &i)| entry_at(i).and_then(|e| e.item_id.checked_sub(base)) == Some(j))
         });
-        for pair in order.windows(2) {
-            let a = &entries[pair[0] as usize];
-            let b = &entries[pair[1] as usize];
+        for (&left, &right) in order.iter().zip(order.iter().skip(1)) {
+            let a = entry_at(left).ok_or(IndexError::PlacementExhausted)?;
+            let b = entry_at(right).ok_or(IndexError::PlacementExhausted)?;
             if a.item_id == b.item_id && a.row != b.row {
                 return Err(IndexError::ConflictingRows { item_id: a.item_id });
             }
         }
 
-        let count = ((n as u64 * 5 + 15) / 16) as usize;
+        let bucket_count = u32::try_from((n as u64 * 5 + 15) / 16).map_err(|_| IndexError::TooManyEntries)?;
+        let count = bucket_count as usize;
         let mut members = GuardedVec::with_capacity_in(n, scratch);
         let mut buckets = GuardedVec::with_capacity_in(count, scratch);
         let mut pilots = GuardedVec::with_capacity_in(count, scratch);
@@ -261,11 +273,11 @@ impl<'a> CompactSymbolIndex<'a> {
         let (escapes, groups) = loop {
             members.clear();
             for &entry in order.iter() {
-                let e = &entries[entry as usize];
+                let e = entry_at(entry).ok_or(IndexError::PlacementExhausted)?;
                 let h = hash(e.parent_mod, e.name_sym, e.ns, seed);
-                members.push(Member { hash: h, entry, bucket: range(h, count as u32) });
+                members.push(Member { hash: h, entry, bucket: range(h, bucket_count) });
             }
-            if place(&mut members, &mut buckets, &mut pilots, &mut owners) {
+            if place(&mut members, &mut buckets, &mut pilots, &mut owners).is_some() {
                 let escapes = pilots.iter().filter(|&&p| p >= u32::from(ESCAPE)).count();
                 let groups = if escapes == 0 { 0 } else { pilots.chunks(GROUP).len() };
                 // The mandatory columns consume 19 bytes per key. Only commit
@@ -293,38 +305,40 @@ impl<'a> CompactSymbolIndex<'a> {
         };
         for (i, &p) in pilots.iter().enumerate() {
             if escapes != 0 && i % GROUP == 0 {
-                index.prefixes.push(index.seeds.len() as u32);
+                index.prefixes.push(u32::try_from(index.seeds.len()).map_err(|_| IndexError::TooManyEntries)?);
             }
             if p >= u32::from(ESCAPE) {
                 index.pilots.push(ESCAPE);
                 index.seeds.push(p);
             } else {
-                index.pilots.push(p as u8);
+                index.pilots.push(u8::try_from(p).map_err(|_| IndexError::PlacementExhausted)?);
             }
         }
         for &i in owners.iter() {
-            let e = &entries[i as usize];
+            let e = entry_at(i).ok_or(IndexError::PlacementExhausted)?;
             let h = hash(e.parent_mod, e.name_sym, e.ns, seed);
-            index.fp8.push(h as u8);
-            index.verify16.push((h >> 8) as u16);
+            let bytes = h.to_le_bytes();
+            index.fp8.push(bytes[0]);
+            index.verify16.push(u16::from_le_bytes([bytes[1], bytes[2]]));
             index.item_ids.push(e.item_id);
         }
         let row_order = if dense_base.is_some() { &order } else { &owners };
         for &i in row_order.iter() {
-            index.rows.push(entries[i as usize].row);
+            index.rows.push(entry_at(i).ok_or(IndexError::PlacementExhausted)?.row);
         }
         Ok(index)
     }
 
-    fn pilot(&self, b: usize) -> u32 {
-        let byte = self.pilots[b];
+    fn pilot(&self, b: usize) -> Option<u32> {
+        let byte = *self.pilots.get(b)?;
         if byte == ESCAPE {
             let group = b >> GROUP_BITS;
             // The prefix counts earlier groups. Exclude b itself from the local rank.
-            let before = self.pilots[group * GROUP..b].iter().filter(|&&p| p == ESCAPE).count();
-            self.seeds[self.prefixes[group] as usize + before]
+            let before = self.pilots.get(group * GROUP..b)?.iter().filter(|&&p| p == ESCAPE).count();
+            let prefix = *self.prefixes.get(group)? as usize;
+            self.seeds.get(prefix.checked_add(before)?).copied()
         } else {
-            u32::from(byte)
+            Some(u32::from(byte))
         }
     }
 
@@ -333,14 +347,15 @@ impl<'a> CompactSymbolIndex<'a> {
             return None;
         }
         let h = hash(parent_mod, name_sym, ns, self.seed);
-        let b = range(h, self.pilots.len() as u32) as usize;
-        let pilot = self.pilot(b);
+        let b = range(h, u32::try_from(self.pilots.len()).ok()?) as usize;
+        let pilot = self.pilot(b)?;
         let at = if pilot & DIRECT != 0 {
             (pilot & !DIRECT) as usize
         } else {
-            slot(h, pilot, self.len() as u32)
+            slot(h, pilot, u32::try_from(self.len()).ok()?)
         };
-        if self.fp8[at] != h as u8 || self.verify16[at] != (h >> 8) as u16 {
+        let bytes = h.to_le_bytes();
+        if *self.fp8.get(at)? != bytes[0] || *self.verify16.get(at)? != u16::from_le_bytes([bytes[1], bytes[2]]) {
             return None;
         }
         Some(at)
@@ -348,7 +363,7 @@ impl<'a> CompactSymbolIndex<'a> {
 
     /// A nonmember passes both independent bit fields with probability about 2^-24.
     pub fn lookup(&self, parent_mod: u32, name_sym: u32, ns: u8) -> Option<u32> {
-        self.candidate(parent_mod, name_sym, ns).map(|at| self.item_ids[at])
+        self.candidate(parent_mod, name_sym, ns).and_then(|at| self.item_ids.get(at).copied())
     }
 
     /// Check the candidate against the caller's full key, including any aliases.
@@ -373,12 +388,12 @@ impl<'a> CompactSymbolIndex<'a> {
     /// Same membership filter as `lookup`.
     pub fn lookup_row(&self, parent_mod: u32, name_sym: u32, ns: u8) -> Option<(u32, ItemIndexRow)> {
         let at = self.candidate(parent_mod, name_sym, ns)?;
-        let id = self.item_ids[at];
+        let id = *self.item_ids.get(at)?;
         let row = match self.dense_base {
-            Some(base) => (id - base) as usize,
+            Some(base) => id.checked_sub(base)? as usize,
             None => at,
         };
-        Some((id, self.rows[row]))
+        Some((id, *self.rows.get(row)?))
     }
 
     /// Exact retained column bytes, excluding the fixed handle and builder scratch.
@@ -458,9 +473,9 @@ mod tests {
             index.pilots[b] = ESCAPE;
         }
         index.seeds.extend([255, 256, DIRECT, DIRECT | 1]);
-        assert_eq!(index.pilot(1), 254);
+        assert_eq!(index.pilot(1), Some(254));
         for (rank, b) in buckets.into_iter().enumerate() {
-            assert_eq!(index.pilot(b), index.seeds[rank]);
+            assert_eq!(index.pilot(b), Some(index.seeds[rank]));
         }
     }
 

@@ -9,7 +9,8 @@ use blaze_own::cap::Vec;
 use super::{CrateNames, Guarded, guard, has_leading_inner_sans_io, module_parent, module_sans_io_here};
 use crate::task::skip_attr_token_or_comment;
 
-pub(super) const DEPTH_LIMIT: usize = 64;
+const OUTSIDE: u8 = 64;
+pub(super) const DEPTH_LIMIT: usize = OUTSIDE as usize;
 
 pub(super) fn first_marker_end(text: &str) -> Option<usize> {
     let end = text.find("sans_io").map(|start| start + "sans_io".len());
@@ -221,7 +222,7 @@ impl SansIoFileIndex {
     pub(super) fn new(text: &str, intervals: &mut Vec<(usize, usize)>) -> Self using alloc: Alloc<'_> {
         let start = intervals.len();
         let marker = first_marker_end(text);
-        let leading = marker.is_some_and(|end| scan_file(text, end, intervals));
+        let leading = marker.map_or(false, |end| scan_file(text, end, intervals));
         Self {
             marker_end: marker.unwrap_or(0),
             text_len: text.len(),
@@ -243,10 +244,9 @@ impl<'a> ModuleSansIoCache<'a> {
         files: &[SansIoFileIndex],
         intervals: &[(usize, usize)],
     ) -> Self using alloc: Alloc<'a> {
-        const OUTSIDE: u8 = DEPTH_LIMIT as u8;
         const UNKNOWN: u8 = u8::MAX;
         const VISITING: u8 = UNKNOWN - 1;
-        let root = files.first().is_some_and(|file| file.leading);
+        let root = files.first().map_or(false, |file| file.leading);
         let mut distances = guard(Vec::new(), alloc);
         if root || !files.iter().any(SansIoFileIndex::mentions_sans_io) {
             return Self { root, distances };
@@ -291,6 +291,6 @@ impl<'a> ModuleSansIoCache<'a> {
     }
 
     pub(super) fn contains(&self, module: usize) -> bool {
-        self.root || self.distances.0.get(module).is_some_and(|&n| usize::from(n) < DEPTH_LIMIT)
+        self.root || self.distances.0.get(module).map_or(false, |&n| usize::from(n) < DEPTH_LIMIT)
     }
 }

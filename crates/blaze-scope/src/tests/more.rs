@@ -253,7 +253,7 @@ fn builtin_types_are_the_last_layer() {
     let s = solved(&w);
     assert!(s.errors(p).is_empty(), "{:?}", s.errors(p));
     let bool_def = crate::builtin_type("bool").map(|d| d.key);
-    assert!(bool_def.is_some_and(crate::is_builtin_type));
+    assert!(bool_def.map_or(false, crate::is_builtin_type));
     assert_eq!(s.def(p, Namespace::Types, "bool"), bool_def);
     assert_eq!(s.def(root, Namespace::Types, "byte"), Some(u8_mod));
 }

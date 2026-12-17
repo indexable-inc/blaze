@@ -92,26 +92,34 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// The item's own text is not lowered here, as for any item an attribute macro may take.
     /// Under [`AttrOrder::DerivesAtOnce`] (the planted bug) the first stage sends every derive
     /// and every name.
-    pub(super) fn after_derive_takers(&mut self, idx: ItemIndex, item: &Item, attrs: &Attrs<'t, '_>, whole: &'t str, answered: usize) {
+    pub(super) fn after_derive_takers(&mut self, idx: ItemIndex, item: &Item, attrs: &Attrs<'t, '_>, whole: &'t str, answered: usize, run: usize) {
         let at = item.range.start;
         let at_once = self.order == AttrOrder::DerivesAtOnce;
-        let run = ran_before(attrs, answered);
         // The derives this stage sends: up to the stage's first name.
-        let upto = if at_once { attrs.derives.len() } else { attrs.derives_before[answered] };
+        let Some(before) = attrs.derives_before.get(answered..) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "missing after-derive counts");
+            return;
+        };
+        let Some(&first) = before.first() else {
+            self.note(LowerNoteKind::ItemNotRead, at, "missing after-derive attribute");
+            return;
+        };
+        let upto = if at_once { attrs.derives.len() } else { first };
         // The stage's names: from the first unanswered one to the next `#[derive]`.
-        let mut end = answered;
-        while end < attrs.others.len() && (at_once || attrs.derives_before[end] == upto) {
-            end += 1;
-        }
+        let end = answered + before.iter().take_while(|&&n| at_once || n == upto).count();
+        let (Some(derives), Some(names)) = (attrs.derives.get(run..upto), attrs.others.get(answered..end)) else {
+            self.note(LowerNoteKind::ItemNotRead, at, "invalid after-derive range");
+            return;
+        };
         let Ok(answered_here) = u32::try_from(end) else {
             self.note(LowerNoteKind::ItemNotRead, at, "too many after-derive attributes");
             return;
         };
-        self.derive_calls(idx, item, at, &attrs.derives[run..upto], whole);
+        self.derive_calls(idx, item, at, derives, whole);
         let place = self.call_in_text(idx, item, whole);
         let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
         let mut takers = guard(Set::<&'t str>::new(), self.scratch);
-        for (&name, &derives_before) in attrs.others[answered..end].iter().zip(attrs.derives_before[answered..end].iter()) {
+        for (&name, &derives_before) in names.iter().zip(before.iter()) {
             let first = with alloc = self.scratch { takers.0.insert(name) };
             if !first {
                 continue;
@@ -208,15 +216,5 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             // A check, not a call that can grow the textual scope (`Lower::attr_checks`' span).
             self.checks_sent += 1;
         }
-    }
-}
-
-/// How many of the item's derives ran before its after-derive name `answered` (the first not
-/// answered): those written before the last answered name (`Attrs::derives_before`), 0 when none
-/// is answered (attr-order-1).
-pub(super) fn ran_before(attrs: &Attrs<'_, '_>, answered: usize) -> usize {
-    match answered.checked_sub(1) {
-        Some(last) => attrs.derives_before[last],
-        None => 0,
     }
 }

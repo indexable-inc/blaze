@@ -163,6 +163,11 @@ impl<'d> Prepares<'d> {
 
     /// `def` prepared and kept under `item` (a compile error kept as [`Kept::Failed`]); the one
     /// kept first when another thread kept it meanwhile.
+    ///
+    /// # Panics
+    /// Proc definitions always carry an export name and a checked helper
+    /// table. Copying the same bytes can still fail if the destination
+    /// allocator refuses storage. Even Kept::Failed needs a cache-owned def.
     pub fn keep(&self, item: ItemKey, def: MacroDefinition<'_>) -> Kept<'_> {
         use blaze_surface::MacroKind;
 
@@ -252,9 +257,10 @@ mod tests {
         );
         let stage = owner.share();
         drop(owner);
-        let keys: [ItemKey; 128] = core::array::from_fn(|i| {
-            ItemKey(ContentId::of("sharded-prepares-test", &(i as u64).to_le_bytes()))
-        });
+        let mut keys = [ItemKey(ContentId([0; 32])); 128];
+        for (i, key) in (0u64..).zip(keys.iter_mut()) {
+            *key = ItemKey(ContentId::of("sharded-prepares-test", &i.to_le_bytes()));
+        }
         let check = |owner: &SharedPrepares<SharedBump>| {
             let shared = owner.prepares();
             for (idx, &key) in keys.iter().enumerate() {

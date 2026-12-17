@@ -31,7 +31,7 @@ impl SolvedCrates {
     fn holding(&self, module: ItemKey) -> Option<&'static RefCell<Cells<'static, N>>> {
         self.crates.borrow().iter().map(|c| c.2).find(|c| {
             let c = c.borrow();
-            c.by_key.get(&module).is_some_and(|&m| !c.modules[m as usize].foreign)
+            c.by_key.get(&module).map_or(false, |&m| !c.modules[m as usize].foreign)
         })
     }
 }
