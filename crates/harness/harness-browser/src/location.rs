@@ -20,6 +20,7 @@ use core::time::Duration;
 
 use blaze_own::Vec;
 use blaze_text::{Put, PutDisplay, Show, Writes};
+use harness_mach::c_str;
 use harness_proto::browser::KernelDown;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
@@ -140,8 +141,8 @@ fn delegate_class() -> Result<&'static AnyClass, Refusal> {
     if let Some(cls) = CLASS.get() {
         return Ok(*cls);
     }
-    let ns_object = AnyClass::get(c"NSObject").ok_or(Refusal::NoClass { name: "NSObject" })?;
-    let mut b = ClassBuilder::new(c"HarnessBrowserLocationDelegate", ns_object).ok_or(Refusal::DelegateTaken)?;
+    let ns_object = AnyClass::get(c_str!("NSObject")).ok_or(Refusal::NoClass { name: "NSObject" })?;
+    let mut b = ClassBuilder::new(c_str!("HarnessBrowserLocationDelegate"), ns_object).ok_or(Refusal::DelegateTaken)?;
     // SAFETY: each function's signature is its selector's in CLLocationManagerDelegate (void; the manager, then an
     // NSArray of CLLocation, an NSError, or nothing).
     unsafe {
@@ -156,7 +157,7 @@ fn manager() -> Result<Retained<AnyObject>, Refusal> {
     if let Some(m) = existing() {
         return Ok(m);
     }
-    let cls = AnyClass::get(c"CLLocationManager").ok_or(Refusal::NoClass { name: "CLLocationManager" })?;
+    let cls = AnyClass::get(c_str!("CLLocationManager")).ok_or(Refusal::NoClass { name: "CLLocationManager" })?;
     let delegate_cls = delegate_class()?;
     // SAFETY: +new on NSObject's subclass and on CLLocationManager, on the main thread (where a manager must be made:
     // its delegate is called on the run loop of the thread that made it).

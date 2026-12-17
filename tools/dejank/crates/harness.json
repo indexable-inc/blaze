@@ -2,7 +2,7 @@
   "crate": "harness",
   "status": "clean",
   "wave": 2,
-  "last_pr": 4097,
+  "last_pr": 4131,
   "fixed": [
     {
       "pr": 3908,
@@ -332,6 +332,34 @@
         "crates/harness/harness/src/profiles.rs",
         "crates/harness/harness/src/runs.rs"
       ]
+    },
+    {
+      "lane": "H297",
+      "severity": "P0",
+      "summary": "Correct the JSON writer error type and reflected field lookup, and clear remaining Stage-0 traps after H266 (#4131).",
+      "mechanism": "Reviewed workspace and harness calls across 47 manifests and scanned 320 Rust files including vendor sources. Return blaze_json::WriteError<H> from try_line and compare blaze_data::Map keys directly as &str. Replace 48 C literals, six LazyLock statics, five take_if calls, two extract_if calls, two repeat_n calls, one chunk_by and one split_at_checked. Preserve registration and retirement order, defer capture drops until the world borrow ends, and split type paths only after ASCII double colons. Checked C string contents and all ten forbid(unsafe_code) guards against HEAD. Source review only, without compilation or runtime checks.",
+      "files": [
+        "crates/harness/harness-browser/src/app_class.rs",
+        "crates/harness/harness-browser/src/location.rs",
+        "crates/harness/harness-browser/src/main.rs",
+        "crates/harness/harness-browser/src/places.rs",
+        "crates/harness/harness-chat/src/group.rs",
+        "crates/harness/harness-ghostty-config/src/driver.rs",
+        "crates/harness/harness-mach/src/lib.rs",
+        "crates/harness/harness-native-flecs/src/engine.rs",
+        "crates/harness/harness-native-flecs/src/reflect.rs",
+        "crates/harness/harness-native-kip/src/lib.rs",
+        "crates/harness/harness-native-render/src/highlight.rs",
+        "crates/harness/harness-native-ui-layout/src/solve.rs",
+        "crates/harness/harness-native/src/app/chat/genui/control.rs",
+        "crates/harness/harness-native/src/shot.rs",
+        "crates/harness/harness-native/src/window.rs",
+        "crates/harness/harness-native/src/window/maps.rs",
+        "crates/harness/harness/src/browser.rs",
+        "crates/harness/harness/src/daemon.rs",
+        "crates/harness/harness/src/json.rs",
+        "crates/harness/vendor/hyperion-api-layouts/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -346,6 +374,9 @@
     "Follow-up: harness-native-ecs is now an empty workspace package whose full removal requires coordinated apps/Cargo.toml and apps/Cargo.lock cleanup.",
     "Cross-crate follow-up (blaze-cbor): dense valid CBOR arrays can still amplify memory consumption despite input size limits.",
     "Cross-crate follow-up (hyperion-layout): external layout trait relies on implementors supplying accurate layout metadata.",
-    "Miri-grade unsafe audit (H121): audited all 55 hand-written unsafe-containing files across crates/harness (excluding rust-bindgen cef-dll-sys), eliminated 152 net unsafe blocks, and hardened/documented every remaining FFI/unsafe site (source-only review pending runtime/Miri execution)."
+    "Miri-grade unsafe audit (H121): audited all 55 hand-written unsafe-containing files across crates/harness (excluding rust-bindgen cef-dll-sys), eliminated 152 net unsafe blocks, and hardened/documented every remaining FFI/unsafe site (source-only review pending runtime/Miri execution).",
+    "H297 workspace dependencies outside harness (blaze-std exports bstd): blaze-base64, blaze-cbor, blaze-data, blaze-ecs, blaze-ecs-explorer, blaze-hash, blaze-json, blaze-math, blaze-own, blaze-sha256, blaze-sim, blaze-std, blaze-sys, blaze-text, blaze-vt, gpu.",
+    "H297 harness dependencies: harness-chat, harness-chat-library, harness-ghostty-config, harness-learn, harness-mach, harness-native, harness-native-api, harness-native-blaze, harness-native-flecs, harness-native-flecs-derive, harness-native-kip, harness-native-model, harness-native-render, harness-native-scroll-physics, harness-native-shaders, harness-native-ui-browser-api, harness-native-ui-draw, harness-native-ui-draw-api, harness-native-ui-inline, harness-native-ui-input, harness-native-ui-input-api, harness-native-ui-layout, harness-native-ui-layout-api, harness-native-ui-look-api, harness-native-ui-motion, harness-native-ui-motion-api, harness-native-ui-node-api, harness-native-ui-prims, harness-native-ui-spring-api, harness-native-ui-state-api, harness-native-ui-text-api, harness-native-ui-timeline, harness-native-ui-timeline-api, harness-native-ui-view, harness-proto, harness-vt.",
+    "H297 local vendor dependencies: hyperion-abi, hyperion-api-layouts, hyperion-layout, hyperion-manifest-types, hyperion-panic, hyperion-wyhash. hyperion-layout names package hyperion-abi-layout. The apps workspace also patches cef-dll-sys for cef. Its generated bindings are unchanged."
   ]
 }

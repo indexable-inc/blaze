@@ -40,6 +40,21 @@ use blaze_text::{Put, Show, Writes};
 pub mod codec;
 pub mod iosurface;
 
+/// A static C string for Apple framework names and loader symbols.
+/// Reject interior NULs at compile time.
+#[macro_export]
+macro_rules! c_str {
+    ($text:literal) => {{
+        const NAME: &::core::ffi::CStr = match ::core::ffi::CStr::from_bytes_with_nul(
+            concat!($text, "\0").as_bytes(),
+        ) {
+            Ok(name) => name,
+            Err(_) => panic!("interior NUL in C string"),
+        };
+        NAME
+    }};
+}
+
 type MachPort = u32;
 type KernReturn = c_int;
 
@@ -606,7 +621,13 @@ mod tests {
         }
         // Darwin compares this sentinel by address. It names no allocation.
         const RTLD_DEFAULT: *mut c_void = core::ptr::without_provenance_mut((-2isize) as usize);
-        for sym in [c"bootstrap_check_in", c"bootstrap_look_up", c"_dispatch_source_type_mach_recv", c"IOSurfaceCreateMachPort", c"IOSurfaceLookupFromMachPort"] {
+        for sym in [
+            crate::c_str!("bootstrap_check_in"),
+            crate::c_str!("bootstrap_look_up"),
+            crate::c_str!("_dispatch_source_type_mach_recv"),
+            crate::c_str!("IOSurfaceCreateMachPort"),
+            crate::c_str!("IOSurfaceLookupFromMachPort"),
+        ] {
             // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name.
             let p = unsafe { dlsym(RTLD_DEFAULT, sym.as_ptr()) };
             assert!(!p.is_null(), "harness-mach: the symbol {sym:?} no longer resolves on this macOS");

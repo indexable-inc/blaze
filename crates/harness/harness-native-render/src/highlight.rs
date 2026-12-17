@@ -19,9 +19,9 @@ fn language(file: &str) -> Option<(&'static str, tree_sitter::Language, &'static
             Some(("rust", tree_sitter_rust::LANGUAGE.into(), tree_sitter_rust::HIGHLIGHTS_QUERY))
         }
         "ts" | "typescript" | "mts" | "cts" => {
-            Some(("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), TS_QUERY.as_str()))
+            Some(("typescript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts_query()))
         }
-        "tsx" => Some(("tsx", tree_sitter_typescript::LANGUAGE_TSX.into(), TS_QUERY.as_str())),
+        "tsx" => Some(("tsx", tree_sitter_typescript::LANGUAGE_TSX.into(), ts_query())),
         "js" | "javascript" | "mjs" | "cjs" | "jsx" => Some((
             "javascript",
             tree_sitter_javascript::LANGUAGE.into(),
@@ -38,9 +38,12 @@ fn language(file: &str) -> Option<(&'static str, tree_sitter::Language, &'static
 }
 
 /// TypeScript's highlight query extends JavaScript's: both, JavaScript's first.
-static TS_QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY)
-});
+fn ts_query() -> &'static str {
+    static TS_QUERY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TS_QUERY.get_or_init(|| {
+        format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY)
+    })
+}
 
 /// Whether blaze has a grammar for `file`'s kind (a code card colours only those).
 #[must_use]

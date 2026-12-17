@@ -413,11 +413,11 @@ pub fn call<A: Allocator + Copy, B: Allocator + Copy>(t: &Transcript<A>, i: usiz
             let a = Act::of_tool(name);
             match result {
                 Some(r) if r.error => {
-                    fails.extend(core::iter::repeat_n(a, n));
+                    fails.extend(core::iter::repeat(a).take(n));
                     why.push(plain(&r.text, alloc));
                 }
                 Some(_) | None => {
-                    acts.extend(core::iter::repeat_n(a, n));
+                    acts.extend(core::iter::repeat(a).take(n));
                     names.extend(tool_targets(name, input).filter_map(|t| name_of(a, t, alloc)).map(|n| (a, n)));
                 }
             }

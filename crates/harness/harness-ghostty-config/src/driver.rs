@@ -460,7 +460,7 @@ mod mac {
             if CFPreferencesSynchronize(any, user, host) == 0 {
                 return Err(AppearanceError::Synchronize);
             }
-            let key = CFStringCreateWithCString(core::ptr::null(), c"AppleInterfaceStyle".as_ptr(), UTF8);
+            let key = CFStringCreateWithCString(core::ptr::null(), b"AppleInterfaceStyle\0".as_ptr().cast(), UTF8);
             if key.is_null() {
                 return Err(AppearanceError::KeyString);
             }

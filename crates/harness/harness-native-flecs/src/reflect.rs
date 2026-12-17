@@ -452,7 +452,7 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
             Recipe::Struct { fields, .. } => {
                 let Some(map) = val.as_map() else { return false };
                 for (k, v) in map.iter() {
-                    let Some(f) = fields.iter().find(|f| f.name == k.as_str()) else {
+                    let Some(f) = fields.iter().find(|f| f.name == k) else {
                         return false;
                     };
                     if !patch_recipe_value(f.ty, dst.map(|p| p.add(f.offset)), v) {

@@ -16,7 +16,6 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::LazyLock;
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -40,7 +39,6 @@ struct Host {
     pid: u32,
 }
 
-#[derive(Default)]
 struct State {
     host: Option<Host>,
     /// Starts begun so far, and the last one's error while no host runs: a request that waited behind a start that
@@ -49,9 +47,9 @@ struct State {
     failed: Option<(u64, String)>,
 }
 
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+static STATE: Mutex<State> = Mutex::new(State { host: None, starts: 0, failed: None });
 /// Held for one start (up to [`READY_WAIT`]); [`STATE`] is held only for its field updates.
-static STARTING: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static STARTING: Mutex<()> = Mutex::new(());
 
 /// `browser`: this daemon's host, started if it is not running, and where it listens.
 ///

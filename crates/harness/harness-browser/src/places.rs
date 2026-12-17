@@ -14,6 +14,7 @@
 use blaze_own::Vec;
 use blaze_text::{Put, Show, Writes};
 use block2::RcBlock;
+use harness_mach::c_str;
 use harness_proto::browser::{KernelDown, Place};
 use objc2::encode::{Encode, Encoding};
 use objc2::msg_send;
@@ -176,7 +177,7 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
     if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) || !radius_m.is_finite() || radius_m <= 0.0 {
         return refuse_now(conn, req, &Refusal::NoPlace { latitude, longitude, radius_m });
     }
-    let (Some(request_cls), Some(search_cls)) = (AnyClass::get(c"MKLocalSearchRequest"), AnyClass::get(c"MKLocalSearch")) else {
+    let (Some(request_cls), Some(search_cls)) = (AnyClass::get(c_str!("MKLocalSearchRequest")), AnyClass::get(c_str!("MKLocalSearch"))) else {
         return refuse_now(conn, req, &Refusal::NoMapKit);
     };
     let Some(alloc) = host::with("taking the host's allocator", |h| h.alloc()) else { return };

@@ -12,6 +12,10 @@ use crate::gpu::{Dest, MAX_FRAME_PIXELS, Pass, Renderer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+fn due<T>(event: &mut Option<T>, now: f32, at: impl FnOnce(&T) -> f32) -> Option<T> {
+    if event.as_ref().is_some_and(|e| now >= at(e)) { event.take() } else { None }
+}
+
 /// A shot to `path`, of the app on `grants`.
 pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let _main = objc2::MainThreadMarker::new().ok_or("offscreen rendering requires the main thread")?;
@@ -304,14 +308,14 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
                 carried = None;
             }
         }
-        if copy_at.take_if(|c| t >= *c).is_some() {
+        if due(&mut copy_at, t, |c| *c).is_some() {
             let got = app.copy();
             eprintln!("harness-native: shot copy at {t:.3}: {:?}", got.as_deref().map(|s| s.chars().take(80).collect::<String>()));
         }
-        if let Some((text, _)) = typed.take_if(|k| t >= k.1) {
+        if let Some((text, _)) = due(&mut typed, t, |k| k.1) {
             app.commit_text(&text);
         }
-        if let Some(v) = row_menu.take_if(|v| t >= v[2]) {
+        if let Some(v) = due(&mut row_menu, t, |v| v[2]) {
             let (b, m) = if v.get(3).is_some_and(|c| *c != 0.0) {
                 (left, crate::app::KeyMods { ctrl: true, ..none })
             } else {
@@ -330,7 +334,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
             eprintln!("harness-native: drag let go at {:.0} window shift {:.1}", at.0, app.window_shift());
             app.pointer_up(at.0, at.1, left, none);
             up_next = false;
-        } else if let Some(d) = drag.take_if(|d| t >= d.get(4).copied().unwrap_or(0.8)) {
+        } else if let Some(d) = due(&mut drag, t, |d| d.get(4).copied().unwrap_or(0.8)) {
             app.pointer_down(d[0], d[1], left, 1, none);
             for k in 1..=8 {
                 let f = k as f32 / 8.0;

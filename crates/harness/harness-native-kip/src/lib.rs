@@ -23,7 +23,7 @@ use rig::{Affine, Pose, Rig};
 // The one std seam left: Kip's character is parsed once into a process static (`Character::kip`), which W3's
 // harness-native-render reads from its systems. It becomes a field of render's mascot state, built once from the heap
 // grant, when `Model` moves onto blaze-own (the harness-bstd report lists the steps).
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 /// Kip, as checked in.
 pub const KIP: &str = include_str!("../art/kip.voxels");
@@ -50,12 +50,12 @@ impl Character {
     /// Kip.
     #[must_use]
     pub fn kip() -> Arc<Self> {
-        static KIP_CHARACTER: LazyLock<Arc<Character>> = LazyLock::new(|| match Character::parse(KIP) {
-            Ok(ch) => Arc::new(ch),
+        static KIP_CHARACTER: OnceLock<Result<Arc<Character>, VoxelsError<'static>>> = OnceLock::new();
+        match KIP_CHARACTER.get_or_init(|| Character::parse(KIP).map(Arc::new)) {
+            Ok(ch) => Arc::clone(ch),
             // The checked-in art is a build input: a refusal is a bug of this crate, named by the line.
-            Err(e) => panic!("kip.voxels: {}", blaze_text::Shown(&e)),
-        });
-        KIP_CHARACTER.clone()
+            Err(e) => panic!("kip.voxels: {}", blaze_text::Shown(e)),
+        }
     }
 
     /// The side of its square picture, cells.
