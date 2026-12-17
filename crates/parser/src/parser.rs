@@ -51,9 +51,11 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     bare_pattern_types: bool,
     /// Whether a type here may be an error union `A | B` (`#![blaze::error_unions]`): whether
     /// some token of the input has the extension, off while a type is read where Rust lets a
-    /// `|` follow one (a closure's parameters, after `as`) and inside one union's members
+    /// `|` follow one (a closure's parameters, after `as`)
     /// ([`Parser::with_unions`]). The `|` itself must have it ([`Parser::union_bar_gate`]).
     unions: bool,
+    // Suppress recursion within a member without losing the enclosing delimiter policy.
+    union_member: bool,
     /// Whether the type being read is the base of a `builtin#pattern_type(T is PAT)`
     /// (`core::pattern_type!`), outside any delimiter within it: there the `is` after a path is
     /// the builtin's own, never a bare pattern type's, so `u8 is 1..` and `*const T is !null`
@@ -184,6 +186,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             paren_closes: Vec::new(),
             bare_pattern_types: true,
             unions: inp.any_extensions().error_unions(),
+            union_member: false,
             pattern_base: false,
             typed_pats: false,
             ret_type: false,
@@ -227,9 +230,8 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.bare_pattern_types && !self.pattern_base
     }
 
-    /// Runs `parse` on the base type of a `builtin#pattern_type(T is PAT)`: until a delimiter
-    /// opens ([`Parser::with_unions`] with `true`), the `is` after a path type is left for the
-    /// builtin.
+    /// Leave `is PAT` for the enclosing raw pointer or `builtin#pattern_type`.
+    /// Opening a delimiter ([`Parser::with_unions`] with `true`) restores nested refinements.
     pub(crate) fn with_pattern_base(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
         let before = core::mem::replace(&mut self.pattern_base, true);
         parse(self);
@@ -238,14 +240,26 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether a type parsed here may be an error union `A | B`.
     pub(crate) fn unions(&self) -> bool {
-        self.unions
+        self.unions && !self.union_member
     }
 
-    /// Whether the current token, the `|` after a type, is of a crate that says
+    pub(crate) fn with_union_member(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
+        let before = core::mem::replace(&mut self.union_member, true);
+        parse(self);
+        self.union_member = before;
+    }
+
+    pub(crate) fn blaze_enabled_at(&self, offset: usize) -> bool {
+        let pos = self.pos.saturating_add(offset);
+        pos < self.inp.len() && !self.inp.extensions_at(pos).is_none()
+    }
+
+    /// Whether the token at this offset, the `|` after a type, is of a crate that says
     /// `#![blaze::error_unions]`: only then does it go on with an error union. A `|` another
     /// crate wrote (a macro's own, expanded here) ends the type, as in Rust.
-    pub(crate) fn union_bar_gate(&self) -> bool {
-        self.inp.extensions_at(self.pos).error_unions()
+    pub(crate) fn union_bar_gate(&self, offset: usize) -> bool {
+        let pos = self.pos.saturating_add(offset);
+        pos < self.inp.len() && self.inp.extensions_at(pos).error_unions()
     }
 
     /// Whether the current token, a `{`, is of a crate that says `#![blaze::records]`: only then
@@ -272,7 +286,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Whether the current token belongs to a Blaze edition / extension-enabled file (never
     /// enabled on plain Rust `edition = "2015"`..`"2024"` with [`Extensions::NONE`]).
     pub(crate) fn blaze_comptime_enabled(&self) -> bool {
-        !self.inp.extensions_at(self.pos).is_none()
+        self.blaze_enabled_at(0)
     }
 
     pub(crate) fn verification_enabled(&self) -> bool {
@@ -341,7 +355,9 @@ impl<'t, S: Sink> Parser<'t, S> {
         let closer_before = core::mem::replace(&mut self.generic_closer, generic_closer);
         let allowed = allowed && self.inp.any_extensions().error_unions();
         let before = core::mem::replace(&mut self.unions, allowed);
+        let member = core::mem::replace(&mut self.union_member, false);
         parse(self);
+        self.union_member = member;
         self.unions = before;
         self.ret_type = ret_type_before;
         self.in_cast = cast_before;
@@ -376,11 +392,17 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.generic_closer = before;
     }
 
+    pub(crate) fn in_ret_type(&self) -> bool {
+        self.ret_type
+    }
+
     /// Runs `parse` on the outer return type of a `fn` or `fn(...)` pointer right after `->`:
     /// until a delimiter opens, a spaced `! {Effects}` can be a Blaze effect row.
     pub(crate) fn with_ret_type(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
         let before = core::mem::replace(&mut self.ret_type, true);
+        let member = core::mem::replace(&mut self.union_member, false);
         parse(self);
+        self.union_member = member;
         self.ret_type = before;
     }
 
@@ -513,6 +535,23 @@ impl<'t, S: Sink> Parser<'t, S> {
         {
             scan.scans += 1;
         }
+        scan.boundary = self.colon_or_boundary();
+        self.inp.kind(scan.boundary) == SyntaxKind::COLON
+    }
+
+    /// A trailing alias predicate may start like a type (`where x < N`). Only a
+    /// top-level bound colon identifies a generic predicate (`where Foo<A, B>: Copy`).
+    pub(crate) fn at_alias_refinement(&self) -> bool {
+        self.at(SyntaxKind::WHERE_KW)
+            && self.blaze_enabled_at(0)
+            && (self.nth(1) == SyntaxKind::PIPE
+                || (!matches!(self.nth(1),
+                        SyntaxKind::LIFETIME_IDENT | SyntaxKind::FOR_KW | SyntaxKind::CONST_KW
+                        | SyntaxKind::SEMICOLON | EOF)
+                    && self.inp.kind(self.colon_or_boundary()) != SyntaxKind::COLON))
+    }
+
+    fn colon_or_boundary(&self) -> usize {
         let limit = self.inp.len();
         let mut pos = self.pos;
         let (mut paren, mut brack, mut brace, mut angle) = (0usize, 0usize, 0usize, 0usize);
@@ -567,8 +606,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             }
             pos += 1;
         }
-        scan.boundary = pos;
-        self.inp.kind(pos) == SyntaxKind::COLON
+        pos
     }
 
     pub(crate) fn contextual_fn_modifier(&self, n: usize) -> Option<(SyntaxKind, crate::FnQualifier)> {
@@ -594,6 +632,18 @@ impl<'t, S: Sink> Parser<'t, S> {
                 if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
                     pos += 1;
                 }
+            } else if kind == SyntaxKind::UNSAFE_KW && !self.inp.extensions_at(pos).is_none()
+                && self.inp.kind(pos + 1) == SyntaxKind::L_PAREN {
+                pos += 2;
+                while pos < limit && matches!(self.inp.kind(pos),
+                    SyntaxKind::IDENT | SyntaxKind::PIPE | SyntaxKind::COMMA)
+                {
+                    pos += 1;
+                }
+                if self.inp.kind(pos) != SyntaxKind::R_PAREN {
+                    return false;
+                }
+                pos += 1;
             } else if crate::FnQualifier::from_kind(kind).is_some()
                 || (kind == SyntaxKind::IDENT
                     && crate::FnQualifier::from_kind(self.inp.contextual_kind(pos)).is_some())
@@ -632,17 +682,31 @@ impl<'t, S: Sink> Parser<'t, S> {
                     | SyntaxKind::MUT_KW
                     | SyntaxKind::COMMA
                     | SyntaxKind::MINUS
-            ) {
+            ) || (kind == SyntaxKind::FLOAT_NUMBER && !self.inp.extensions_at(pos).is_none()) {
                 pos += 1;
-            } else if kind == SyntaxKind::DOT && pos + 1 < limit
-                && self.inp.is_joint(pos) && self.inp.kind(pos + 1) == SyntaxKind::DOT
+            } else if kind == SyntaxKind::DOT && pos + 1 < limit && self.inp.is_joint(pos)
+                && self.inp.kind(pos + 1) == SyntaxKind::DOT
             {
                 pos += 2;
+            } else if kind == SyntaxKind::DOT && !self.inp.extensions_at(pos).is_none() {
+                pos += 1;
             } else {
                 return None;
             }
         }
         None
+    }
+
+    /// Reuse a read-only grammar predicate at a later token with its own extension marks.
+    pub(crate) fn test_at(&mut self, offset: usize, predicate: impl FnOnce(&Self) -> bool) -> bool {
+        let pos = self.pos.saturating_add(offset);
+        if pos >= self.inp.len() {
+            return false;
+        }
+        let saved = core::mem::replace(&mut self.pos, pos);
+        let result = predicate(self);
+        self.pos = saved;
+        result
     }
 
     /// Bounded token kind lookup at `self.pos + offset` (returns `EOF` past input end).
@@ -931,13 +995,18 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.do_bump(kind, 1);
     }
 
+    /// A tuple projection lexed as `0.` supplies the dot before the next field.
+    pub(crate) fn float_ends_in_dot(&self) -> bool {
+        self.at(SyntaxKind::FLOAT_NUMBER) && !self.inp.is_joint(self.pos)
+    }
+
     /// Advances the parser by one token
     pub(crate) fn split_float(&mut self, mut marker: Marker) -> (bool, Marker) {
         assert!(self.at(SyntaxKind::FLOAT_NUMBER));
         // `<something>.0.1`: a node is opened around `marker`'s, which ends inside the token;
         // `<something>. 0. 1`: the return value makes the caller emulate a dot.
         // The sink splits the token ([`Sink::split_float`]).
-        let ends_in_dot = !self.inp.is_joint(self.pos);
+        let ends_in_dot = self.float_ends_in_dot();
         if !ends_in_dot {
             // The node opened around `marker`'s is a step, as every started node is.
             self.step();

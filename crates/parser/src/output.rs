@@ -320,11 +320,13 @@ impl FnQualifier {
         mut fold: impl FnMut(T, Self) -> T,
     ) -> Option<T> {
         let mut verified = false;
-        for kind in children {
+        let mut saw_unsafe = false;
+        let mut children = children.filter(|kind| !kind.is_trivia()).peekable();
+        while let Some(kind) = children.next() {
             if kind == SyntaxKind::FN_KW {
                 return Some(value);
             }
-            if kind.is_trivia() || Self::is_header_decoration(kind) {
+            if Self::is_header_decoration(kind) {
                 continue;
             }
             // Parsed headers own an ABI subtree even when the ABI string is omitted.
@@ -332,6 +334,27 @@ impl FnQualifier {
                 return None;
             }
             let qualifier = Self::from_kind(kind)?;
+            if qualifier == Self::Unsafe {
+                if saw_unsafe {
+                    return None;
+                }
+                saw_unsafe = true;
+            }
+            if qualifier == Self::Unsafe && children.peek() == Some(&SyntaxKind::L_PAREN) {
+                children.next()?;
+                loop {
+                    if children.next()? != SyntaxKind::IDENT {
+                        return None;
+                    }
+                    let delimiter = children.next()?;
+                    if delimiter == SyntaxKind::R_PAREN {
+                        break;
+                    }
+                    if !matches!(delimiter, SyntaxKind::PIPE | SyntaxKind::COMMA) {
+                        return None;
+                    }
+                }
+            }
             if qualifier.is_verification() {
                 if verified {
                     return None;
@@ -352,6 +375,13 @@ impl FnQualifier {
     pub fn is_header_keyword(kind: SyntaxKind) -> bool {
         kind == SyntaxKind::FN_KW
             || (!matches!(kind, SyntaxKind::ABI | SyntaxKind::EXTERN_KW) && Self::from_kind(kind).is_some())
+    }
+
+    /// Possible direct header tokens inside the list after `unsafe`. Only
+    /// `fold_header` establishes that they actually form a list in that position.
+    pub fn is_hazard_token(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::IDENT
+            | SyntaxKind::PIPE | SyntaxKind::COMMA)
     }
 
     /// Read one function starting at its FN enter event. Attributes and visibility
@@ -409,7 +439,8 @@ impl FnQualifier {
                     }
                 }
                 Step::Token { kind, n_input_tokens } if depth == 0 => {
-                    return (n_input_tokens == 1 && Self::is_header_keyword(kind)).then_some(kind);
+                    return (n_input_tokens == 1
+                        && (Self::is_header_keyword(kind) || Self::is_hazard_token(kind))).then_some(kind);
                 }
                 Step::Error { .. } if depth == 0 => return None,
                 Step::Token { .. } | Step::Error { .. } => {}

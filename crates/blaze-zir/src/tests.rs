@@ -8,6 +8,440 @@ use super::{
 };
 use crate::scratch::guard;
 
+fn check_replayed_signature(
+    src: &str,
+    check: impl Fn(body::ZirBodyView<'_>) -> Result<(), std::string::String>,
+) -> Result<(), std::string::String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let ext = Extensions::BLAZE_2027;
+    let direct = body::lower_signature_with_extensions(
+        src, body::Edition::E2024, ext, &mut TestCfg, alloc,
+    ).map_err(test_error)?;
+    let file = guard(with alloc = alloc {
+        lower_file(src.as_bytes(), Edition::CURRENT, ext)
+    }.map_err(test_error)?, alloc);
+    assert_eq!(file.view().outline().errors().count(), 0, "{src}");
+    let replay = file.lower_item_signature(0, &mut TestCfg, alloc).map_err(test_error)?;
+    for view in [direct.view(), replay.view()] {
+        assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
+        check(view)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn receiver_views_replay_independent_field_permissions() -> Result<(), std::string::String> {
+    use body::{Mutbl, SelfKind, ViewFieldKind};
+
+    let bare = ViewFieldKind::Default;
+    let excluded = ViewFieldKind::Exclude;
+    let exclusive = ViewFieldKind::Mut;
+    for (src, outer, lifetime, complement, fields) in [
+        ("fn f(&mut self.{cache, names}) {}", Mutbl::Mut, None, false,
+            [("cache", bare), ("names", bare)]),
+        ("fn f(&self.{a, b}) {}", Mutbl::Not, None, false, [("a", bare), ("b", bare)]),
+        ("fn f<'a>(&'a mut self.{cache, names}) {}", Mutbl::Mut, Some("'a"), false,
+            [("cache", bare), ("names", bare)]),
+        ("fn f(&self.{.. - a, - b}) {}", Mutbl::Not, None, true,
+            [("a", excluded), ("b", excluded)]),
+        ("fn f(&self.{cache.entries, mut names.first}) {}", Mutbl::Not, None, false,
+            [("cache.entries", bare), ("names.first", exclusive)]),
+    ] {
+        check_replayed_signature(src, |view| {
+            let &[row] = view.rows(view.list(body::head::PARAMS)).map_err(test_error)?
+                else { return Err("expected one receiver".into()) };
+            let receiver = body::Param::decode(row).map_err(test_error)?;
+            assert_eq!(receiver.self_kind, SelfKind::Ref(outer), "{src}");
+            let written = receiver.lifetime.map(|id| view.name_text(id)).transpose().map_err(test_error)?;
+            assert_eq!(written, lifetime, "{src}");
+            let clause = view.view_clause(receiver.view.ok_or("missing receiver view")?).map_err(test_error)?;
+            assert_eq!(clause.exclude, complement, "{src}");
+            let entries = view.rows(clause.fields).map_err(test_error)?;
+            assert_eq!(entries.len(), fields.len(), "{src}");
+            for (&entry, (name, kind)) in entries.iter().zip(fields) {
+                let field = view.view_field(entry).map_err(test_error)?;
+                assert_eq!(view.name_text(field.name).map_err(test_error)?, name, "{src}");
+                assert_eq!(field.kind, kind, "{src}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn receiver_tuple_paths_replay_as_one_field_and_reject_duplicate_views() -> Result<(), std::string::String> {
+    for src in ["fn f(&self.{pair.0.1}) {}", "fn f(&{pair.0. 1} self) {}"] {
+        check_replayed_signature(src, |view| {
+            let &[row] = view.rows(view.list(body::head::PARAMS)).map_err(test_error)?
+                else { return Err("expected one receiver".into()) };
+            let receiver = body::Param::decode(row).map_err(test_error)?;
+            let clause = view.view_clause(receiver.view.ok_or("missing receiver view")?).map_err(test_error)?;
+            let &[entry] = view.rows(clause.fields).map_err(test_error)?
+                else { return Err("expected one tuple projection".into()) };
+            let field = view.view_field(entry).map_err(test_error)?;
+            assert_eq!(view.name_text(field.name).map_err(test_error)?, "pair.0.1");
+            assert!(view.exprs.is_empty());
+            Ok(())
+        })?;
+    }
+    let alloc = blaze_own::testing::heap().alloc();
+    for src in [
+        "fn f(&{cache.entries} self.{names}) {}",
+        "fn f(&self.{pair.0.1e2}) {}",
+        "fn f(&{pair.0. 4294967296} self) {}",
+        "fn f(&self.{pair.0.4294967296}) {}",
+        "fn f(&self.{4294967296}) {}",
+    ] {
+        let sig = body::lower_signature_with_extensions(
+            src, body::Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, alloc,
+        ).map_err(test_error)?;
+        let diag = sig.view().diags().next().ok_or("missing view diagnostic")?.map_err(test_error)?;
+        assert_eq!(diag.kind, body::DiagKind::Syntax, "{src}");
+    }
+    Ok(())
+}
+
+#[test]
+fn generic_modifiers_preserve_names_and_defaults_on_replay() -> Result<(), std::string::String> {
+    use body::{GenericParam, TypeParamVariance};
+
+    for keyword in ["const", "comptime"] {
+        let src = std::format!("struct Buf<#[attr] {keyword} A: Align, {keyword} N: usize = 8>;");
+        check_replayed_signature(&src, |view| {
+            let list = view.list(body::head::GENERICS);
+            let params = view.rows(list).map_err(test_error)?;
+            assert_eq!(params.len(), 2);
+            assert_eq!(view.generic_param_variance(body::RowIdx(list.start)), None);
+            for (&row, (expected, ty_name, value)) in params.iter().zip([
+                ("A", "Align", None), ("N", "usize", Some("8")),
+            ]) {
+                let GenericParam::Const { name, ty, default } = GenericParam::decode(row).map_err(test_error)?
+                    else { return Err("expected a const parameter".into()) };
+                assert_eq!(view.name_text(name).map_err(test_error)?, expected);
+                let range = view.type_range(ty).map_err(test_error)?;
+                assert_eq!(view.text_at(range).map_err(test_error)?, ty_name);
+                let range = default.map(|id| view.const_range(id)).transpose().map_err(test_error)?;
+                assert_eq!(range.map(|r| view.text_at(r)).transpose().map_err(test_error)?, value);
+            }
+            Ok(())
+        })?;
+    }
+    for (param, expected, variance) in [
+        ("out K: Eq", "K", TypeParamVariance::Covariant),
+        ("in T", "T", TypeParamVariance::Contravariant),
+        ("inv V = ()", "V", TypeParamVariance::Invariant),
+        ("out", "out", TypeParamVariance::Inferred),
+        ("inv: Eq", "inv", TypeParamVariance::Inferred),
+        ("comptime: Eq", "comptime", TypeParamVariance::Inferred),
+    ] {
+        let src = std::format!("struct Holder<{param}>;");
+        check_replayed_signature(&src, |view| {
+            let list = view.list(body::head::GENERICS);
+            let &[row] = view.rows(list).map_err(test_error)?
+                else { return Err("expected one generic parameter".into()) };
+            let GenericParam::Type { name, bounds, default, .. } = GenericParam::decode(row).map_err(test_error)?
+                else { return Err("expected a type parameter".into()) };
+            assert_eq!(view.name_text(name).map_err(test_error)?, expected);
+            assert_eq!(bounds.len, u32::from(param.contains(':')));
+            assert_eq!(default.is_some(), param.contains('='));
+            assert_eq!(view.generic_param_variance(body::RowIdx(list.start)), Some(variance));
+            Ok(())
+        })?;
+    }
+    let src = "unsafe impl<comptime N: usize, #[may_dangle] out T, in U, inv V> Drop for S<N, T, U, V>";
+    let alloc = blaze_own::testing::heap().alloc();
+    let header = with alloc = alloc { impl_header(src, body::Edition::E2024) }.map_err(test_error)?;
+    assert_eq!(header.params.as_slice(), &["N", "T", "U", "V"]);
+    assert_eq!(crate::impl_may_dangle_params(src, body::Edition::E2024), Ok(0b10));
+    for modifier in ["foo", "r#inv", "r#out"] {
+        let src = std::format!("struct Holder<{modifier} T>;");
+        let invalid = body::lower_signature_with_extensions(
+            &src, body::Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, alloc,
+        ).map_err(test_error)?;
+        let diag = invalid.view().diags().next().ok_or("missing variance diagnostic")?.map_err(test_error)?;
+        assert_eq!(diag.kind, body::DiagKind::Syntax, "{src}");
+        let header = std::format!("impl<{modifier} T> Holder<T>");
+        let parsed = with alloc = alloc { impl_header(&header, body::Edition::E2024) };
+        assert!(parsed.is_err(), "{header}");
+    }
+    Ok(())
+}
+
+#[test]
+fn package_visibility_replays_on_items_and_fields() -> Result<(), std::string::String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (scope, pkg) in [
+        ("pub(pkg)", true), ("pub(crate)", false), ("pub(in pkg)", false), ("pub(r#pkg)", false), ("pub", false),
+    ] {
+        let src = std::format!("{scope} struct S({scope} u32);");
+        let file = guard(with alloc = alloc {
+            lower_file(src.as_bytes(), Edition::CURRENT, Extensions::BLAZE_2027)
+        }.map_err(test_error)?, alloc);
+        let item = file.view().outline().item(ItemIdx(0)).ok_or("missing struct")?;
+        assert_eq!(item.vis_is_pkg(), pkg, "{src}");
+        check_replayed_signature(&src, |view| {
+            assert_eq!(view.vis_is_pkg(), Some(pkg), "{src}");
+            let &[row] = view.rows(view.list(body::head::FIELDS)).map_err(test_error)?
+                else { return Err("expected one tuple field".into()) };
+            assert_eq!(view.field_vis_is_pkg(row), Some(pkg), "{src}");
+            let field = body::Field::decode(row).map_err(test_error)?;
+            for vis in [view.vis(), field.vis] {
+                if matches!(scope, "pub(in pkg)" | "pub(r#pkg)") {
+                    assert!(matches!(vis, body::Vis::In(_)));
+                } else {
+                    assert_eq!(vis, if scope == "pub" { body::Vis::Pub } else { body::Vis::Crate });
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn check_union_members(
+    view: body::ZirBodyView<'_>,
+    ty: body::TypeId,
+    expected: &[&str],
+) -> Result<(), std::string::String> {
+    let body::TypeRef::Union(list) = view.ty(ty).map_err(test_error)?
+        else { return Err("expected a union type".into()) };
+    let ids = view.ids(list).map_err(test_error)?;
+    let mut literals = view.union_literal_members(ty).map_err(test_error)?;
+    assert_eq!(ids.len() + literals.len(), expected.len());
+    let mut types = ids.iter();
+    for (position, &written) in expected.iter().enumerate() {
+        if matches!(written, "A" | "B" | "C" | "D" | "i32" | "String") {
+            let member = body::TypeId(*types.next().ok_or("missing type member")?);
+            let range = view.type_range(member).map_err(test_error)?;
+            assert_eq!(view.text_at(range).map_err(test_error)?, written);
+            assert!(matches!(view.ty(member).map_err(test_error)?, body::TypeRef::Path(_)));
+        } else {
+            let member = literals.next().ok_or("missing literal member")?.map_err(test_error)?;
+            assert_eq!(crate::wide(member.position), position);
+            assert_eq!(view.text_at(member.range).map_err(test_error)?, written);
+            assert_eq!(member.negative, written.starts_with('-'));
+            if matches!(written, "true" | "false") {
+                assert_eq!(member.lit, body::Lit::Bool(written == "true"));
+            } else if written.starts_with('"') {
+                assert_eq!(member.lit, body::Lit::Str);
+            } else if written.starts_with("b'") {
+                assert_eq!(member.lit, body::Lit::Byte);
+            } else if written.starts_with("'") {
+                assert_eq!(member.lit, body::Lit::Char);
+            } else if written.ends_with("u8") {
+                assert_eq!(member.lit, body::Lit::Int(Some(body::IntSuffix::Uint(body::UintTy::U8))));
+            } else {
+                assert_eq!(member.lit, body::Lit::Int(None));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn union_members_survive_signature_and_body_replay() -> Result<(), std::string::String> {
+    use body::{GenericArg, TypeId, TypeRef, head};
+
+    for (src, members) in [
+        ("type U = A | B | C;", &["A", "B", "C"][..]),
+        ("type U = A | 1;", &["A", "1"][..]),
+        ("type U = 1 | A | 2 | B;", &["1", "A", "2", "B"][..]),
+        (r#"type Method = "GET" | "POST";"#, &[r#""GET""#, r#""POST""#][..]),
+        ("type U = -1 | true;", &["-1", "true"][..]),
+        ("type Flag = true | false;", &["true", "false"][..]),
+        ("type Port = 1u8 | 2u8;", &["1u8", "2u8"][..]),
+        ("type Alpha = 'a' | 'b';", &["'a'", "'b'"][..]),
+        ("type Byte = b'a' | b'b';", &["b'a'", "b'b'"][..]),
+        (r#"type U = "a" | "b";"#, &[r#""a""#, r#""b""#][..]),
+    ] {
+        check_replayed_signature(src, |view| {
+            let ty = TypeId(view.head_opt(head::TY).ok_or("missing alias")?);
+            assert!(view.pats.is_empty(), "{src}");
+            check_union_members(view, ty, members)
+        })?;
+    }
+    check_replayed_signature("type U = Vec<A | B>;", |view| {
+        let ty = TypeId(view.head_opt(head::TY).ok_or("missing Vec")?);
+        let TypeRef::Path(path) = view.ty(ty).map_err(test_error)?
+            else { return Err("expected Vec path".into()) };
+        let path = view.path(path).map_err(test_error)?;
+        let &[segment] = view.segments(path).map_err(test_error)?
+            else { return Err("expected one segment".into()) };
+        let args = body::Segment::decode(segment).map_err(test_error)?.args;
+        let &[row] = view.rows(args).map_err(test_error)?
+            else { return Err("expected one argument".into()) };
+        let GenericArg::Type(inner) = GenericArg::decode(row).map_err(test_error)?
+            else { return Err("expected a type argument".into()) };
+        check_union_members(view, inner, &["A", "B"])
+    })?;
+    for src in ["type Record = { value: A | B };", "type Record = { ..A | B };"] {
+        check_replayed_signature(src, |view| {
+            let ty = TypeId(view.head_opt(head::TY).ok_or("missing record")?);
+            let TypeRef::Record(fields) = view.ty(ty).map_err(test_error)?
+                else { return Err(src.into()) };
+            let &[row] = view.rows(fields).map_err(test_error)? else { return Err(src.into()) };
+            let field = body::Field::decode(row).map_err(test_error)?;
+            assert_eq!(field.name.is_some(), src.contains("value"));
+            check_union_members(view, field.ty, &["A", "B"])
+        })?;
+    }
+    for src in ["struct S { v: A | B }", "enum E { V(A | B) }"] {
+        check_replayed_signature(src, |view| {
+            let &[row] = view.rows(view.list(head::FIELDS)).map_err(test_error)?
+                else { return Err("expected one field or variant".into()) };
+            let field = if src.starts_with("enum") {
+                let variant = body::Variant::decode(row).map_err(test_error)?;
+                let &[field] = view.rows(variant.fields).map_err(test_error)?
+                    else { return Err("expected one variant field".into()) };
+                field
+            } else {
+                row
+            };
+            let ty = body::Field::decode(field).map_err(test_error)?.ty;
+            check_union_members(view, ty, &["A", "B"])
+        })?;
+    }
+    check_replayed_body("fn f() { let x: 1u8 | 2u8; }", |view| {
+        let &[row] = view.stmts else { return Err("expected one statement".into()) };
+        let body::Stmt::Let { pat, ty: Some(ty), .. } = body::Stmt::decode(row).map_err(test_error)?
+            else { return Err("expected a typed let".into()) };
+        assert_eq!(view.pats.len(), 1);
+        assert_eq!(pat, body::PatId(0));
+        assert!(matches!(view.pat(pat).map_err(test_error)?, body::Pat::Bind { .. }));
+        assert_eq!(view.types.len(), 1);
+        check_union_members(view, ty, &["1u8", "2u8"])
+    })?;
+    let src = "fn f(x: A | B) -> C | D { let y: i32 | String = x; y }";
+    check_replayed_signature(src, |view| {
+        let &[row] = view.rows(view.list(head::PARAMS)).map_err(test_error)?
+            else { return Err("expected one parameter".into()) };
+        let param = body::Param::decode(row).map_err(test_error)?;
+        check_union_members(view, param.ty.ok_or("missing parameter type")?, &["A", "B"])?;
+        let ret = TypeId(view.head_opt(head::TY).ok_or("missing return type")?);
+        check_union_members(view, ret, &["C", "D"])
+    })?;
+    check_replayed_body(src, |view| {
+        let &row = view.stmts.first().ok_or("missing let statement")?;
+        let body::Stmt::Let { ty: Some(ty), .. } = body::Stmt::decode(row).map_err(test_error)?
+            else { return Err("expected a typed let".into()) };
+        check_union_members(view, ty, &["i32", "String"])
+    })
+}
+
+#[test]
+fn callable_returns_own_the_union_and_keep_the_effect_row() -> Result<(), std::string::String> {
+    use body::{Segment, TypeId, TypeRef, head};
+
+    for (src, members, effect) in [
+        ("type F = fn[&]() -> A | B / e;", ["A", "B"], Some("e")),
+        ("type G = fn() -> A | B / {io};", ["A", "B"], Some("io")),
+        ("type H = fn() -> 1 | 2;", ["1", "2"], None),
+        ("type I = Fn() -> A | B / e;", ["A", "B"], Some("e")),
+    ] {
+        check_replayed_signature(src, |view| {
+            let ty = TypeId(view.head_opt(head::TY).ok_or("missing callable")?);
+            let callable = view.ty(ty).map_err(test_error)?;
+            let (ret, effects) = if src.contains("Fn(") {
+                let TypeRef::Path(path) = callable else { return Err(src.into()) };
+                let path = view.path(path).map_err(test_error)?;
+                let &[row] = view.segments(path).map_err(test_error)? else { return Err(src.into()) };
+                (Segment::decode(row).map_err(test_error)?.ty, view.callable_path_effect_row(row).map_err(test_error)?)
+            } else {
+                let TypeRef::FnPtr { ret, effects, .. } = callable else { return Err(src.into()) };
+                (ret, effects.map(|row| view.effect_row(row)).transpose().map_err(test_error)?)
+            };
+            check_union_members(view, ret.ok_or("missing output")?, &members)?;
+            assert_eq!(effects.is_some(), effect.is_some(), "{src}");
+            if let Some(row) = effects {
+                assert!(row.is_slash);
+                let &[entry] = view.rows(row.entries).map_err(test_error)? else { return Err(src.into()) };
+                let entry = view.effect_entry(entry).map_err(test_error)?;
+                assert_eq!(Some(view.name_text(entry.name).map_err(test_error)?), effect);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn alias_refinements_keep_predicates_separate_from_generic_bounds() -> Result<(), std::string::String> {
+    use body::{TypeId, TypeRef, head};
+
+    for (src, base_name, expected) in [
+        ("type Positive = i32 where self > 0;", "i32", "self > 0"),
+        ("type Enabled = bool where !p;", "bool", "!p"),
+        ("type Port = u16 where 1 <= p;", "u16", "1 <= p"),
+        ("type Port = u16 where p >= 1;", "u16", "p >= 1"),
+        ("type Port = u16 where |p| p >= 1;", "u16", "|p| p >= 1"),
+        ("type Port = u16 is where p >= 1;", "u16", "p >= 1"),
+    ] {
+        check_replayed_signature(src, |view| {
+            assert_eq!(view.list(head::WHERE).len, 0);
+            let ty = TypeId(view.head_opt(head::TY).ok_or("missing refined alias")?);
+            let TypeRef::Refined { base, pred } = view.ty(ty).map_err(test_error)?
+                else { return Err("expected refinement".into()) };
+            let range = view.type_range(base).map_err(test_error)?;
+            assert_eq!(view.text_at(range).map_err(test_error)?, base_name);
+            let predicate = view.refinement_pred(pred).map_err(test_error)?;
+            assert_eq!(view.text_at(predicate.pred).map_err(test_error)?, expected);
+            Ok(())
+        })?;
+    }
+    check_replayed_signature("type Port = u16 is 1..=65535;", |view| {
+        let ty = TypeId(view.head_opt(head::TY).ok_or("missing pattern alias")?);
+        let TypeRef::Pat { pat: body::TyPat::Of(pat), .. } = view.ty(ty).map_err(test_error)?
+            else { return Err("expected pattern type".into()) };
+        assert!(matches!(view.pat(pat).map_err(test_error)?, body::Pat::Range { inclusive: true, .. }));
+        Ok(())
+    })?;
+    for src in [
+        "type Alias<T> = T where T: Copy;",
+        "type Alias<'a, T> = &'a T where T: 'a;",
+        "type Alias<T> = T where for<'a> T: Trait<'a>;",
+        "type Alias<T> = T where [u8; N]: Sized;",
+        "type Alias<T> = T where <T as Tr>::Item: Copy;",
+        "type Alias<T> where T: Copy = T;",
+    ] {
+        check_replayed_signature(src, |view| {
+            let ty = TypeId(view.head_opt(head::TY).ok_or("missing alias type")?);
+            assert!(matches!(view.ty(ty).map_err(test_error)?, TypeRef::Path(_) | TypeRef::Ref { .. }));
+            assert_eq!(view.list(head::WHERE).len, 1, "{src}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn alias_predicates_and_bounds_affect_signature_fingerprints() -> Result<(), ParseError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for (alias, before, after) in [
+            ("Positive = i32", "self > 0", "self > 1"),
+            ("Enabled = bool", "!p", "!q"),
+            ("Port = u16", "1 <= p", "2 <= p"),
+            ("Port = u16", "p >= 1", "p >= 2"),
+            ("Port = u16", "|p| p >= 1", "|p| p > 1"),
+            ("Alias<T> = T", "T: Copy", "T: Clone"),
+            ("Alias<'a, T> = &'a T", "T: 'a", "T: 'static"),
+            ("Alias<T> = T", "for<'a> T: Trait<'a>", "for<'a> T: Other<'a>"),
+            ("Alias<T> = T", "[u8; N]: Sized", "[u8; M]: Sized"),
+            ("Alias<T> = T", "<T as Tr>::Item: Copy", "<T as Tr>::Item: Clone"),
+        ] {
+            let signature = |predicate: &str| {
+                let src = std::format!("type {alias} where {predicate};");
+                let file = guard(lower_file(src.as_bytes(), Edition::CURRENT, Extensions::BLAZE_2027)?, alloc);
+                assert_eq!(file.view().outline().errors().count(), 0, "{src}");
+                Ok::<_, ParseError>(file.view().item_sig_hash_typed(0))
+            };
+            assert_ne!(signature(before)?, signature(after)?, "{alias}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(panic = "unwind")]
 #[test]
 fn unwinding_fill_releases_partial_file() {
@@ -2747,4 +3181,487 @@ fn cfg_unescapes_string_values_and_refuses_malformed_raw_literals_without_panick
 
 fn test_error(e: impl core::fmt::Debug) -> std::string::String {
     std::format!("{e:?}")
+}
+
+fn check_replayed_body(
+    src: &str,
+    check: impl Fn(body::ZirBodyView<'_>) -> Result<(), std::string::String>,
+) -> Result<(), std::string::String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let ext = Extensions::BLAZE_2027;
+    let direct = body::lower_body_with_extensions(
+        src, body::Edition::E2024, ext, &mut TestCfg, &mut body::NoModule, alloc,
+    ).map_err(test_error)?;
+    let file = guard(with alloc = alloc {
+        lower_file(src.as_bytes(), Edition::CURRENT, ext)
+    }.map_err(test_error)?, alloc);
+    assert_eq!(file.view().outline().errors().count(), 0, "{src}");
+    let replay = file.lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc)
+        .map_err(test_error)?;
+    for view in [direct.view(), replay.view()] {
+        assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
+        assert!(view.body().is_some(), "{src}");
+        check(view)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bare_pattern_paths_decode_every_segment() -> Result<(), std::string::String> {
+    use body::{Pat, Segment, ValueName, ValueNames};
+
+    struct Answer(ValueName);
+    impl ValueNames for Answer {
+        fn value_name(&mut self, name: &str) -> ValueName {
+            assert_eq!(name, "K");
+            self.0
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    for kind in [ValueName::Const, ValueName::UnitStruct, ValueName::UnitVariant] {
+        let lowered = body::lower_body(
+            "fn f() { match x { K => 1 } }", body::Edition::E2024, &mut TestCfg, &mut Answer(kind), alloc,
+        ).map_err(test_error)?;
+        let view = lowered.view();
+        assert!(view.diags.is_empty(), "{:?}", view.diags);
+        let &[pat] = view.pats else { return Err("expected one bare pattern".into()) };
+        let Pat::Path(id) = Pat::decode(pat).map_err(test_error)? else { return Err("expected path".into()) };
+        let path = view.path(id).map_err(test_error)?;
+        let &[row] = view.segments(path).map_err(test_error)? else { return Err("expected one segment".into()) };
+        let name = Segment::decode(row).map_err(test_error)?.name.ok_or("missing segment name")?;
+        assert_eq!(view.name_text(name).map_err(test_error)?, "K");
+        assert_eq!(view.callable_path_effect_row(row).map_err(test_error)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn is_ranges_distinguish_operators_from_qualified_bounds() -> Result<(), std::string::String> {
+    use body::{BinOp, Expr, ExprId, Lit, Pat};
+
+    let int = Pat::Lit(Lit::Int(None));
+    let negative = Pat::NegLit(Lit::Int(None));
+    for (src, binary, lower, upper) in [
+        ("fn f() { let ok = x is 1..; }", None, int, None),
+        ("fn f() { let ok = x is 1.. && ready; }", Some((BinOp::And, "ready")), int, None),
+        ("fn f() { let ok = x is 1.. < flag; }", Some((BinOp::Lt, "flag")), int, None),
+        ("fn f() { let ok = x is 1.. - flag; }", Some((BinOp::Sub, "flag")), int, None),
+        ("fn f() { let ok = x is 1.. <= flag; }", Some((BinOp::Le, "flag")), int, None),
+        ("fn f() { let ok = x is 1.. << 2; }", Some((BinOp::Shl, "2")), int, None),
+        ("fn f() { let ok = x is -5..-1; }", None, negative, Some("-1")),
+        ("fn f() { let ok = x is 1..<T as Tr>::MAX; }", None, int, Some("<T as Tr>::MAX")),
+    ] {
+        check_replayed_body(src, |view| {
+            let count = u32::try_from(view.exprs.len()).map_err(test_error)?;
+            let mut found = (0..count).map(ExprId).filter_map(|id| view.is_pattern_expr(id).map(|info| (id, info)));
+            let (test, info) = found.next().ok_or("missing is expression")?;
+            assert!(found.next().is_none());
+            if let Some((expected, right)) = binary {
+                let rhs = (0..count).map(ExprId).find_map(|id| {
+                    if let Ok(Expr::Binary { op, lhs, rhs }) = view.expr(id) {
+                        return (op == expected && lhs == test).then_some(rhs);
+                    }
+                    None
+                }).ok_or("missing binary operator after range")?;
+                let range = view.expr_range(rhs).map_err(test_error)?;
+                assert_eq!(view.text_at(range).map_err(test_error)?, right);
+            }
+            let Pat::Range { lo: Some(lo), hi, inclusive: false } = view.pat(info.pat).map_err(test_error)?
+                else { return Err(src.into()) };
+            assert_eq!(view.pat(lo).map_err(test_error)?, lower);
+            assert_eq!(hi.is_some(), upper.is_some());
+            if let (Some(hi), Some(bound)) = (hi, upper) {
+                let pat = view.pat(hi).map_err(test_error)?;
+                if bound.starts_with('-') {
+                    assert_eq!(pat, negative);
+                } else {
+                    assert!(matches!(pat, Pat::Path(_)));
+                }
+                let range = view.pat_range(hi).map_err(test_error)?;
+                assert_eq!(view.text_at(range).map_err(test_error)?, bound);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn boolean_is_matches_are_reachable_and_postordered() -> Result<(), std::string::String> {
+    use body::{Arm, BinOp, Expr, Stmt, StmtId, UnOp};
+
+    for src in [
+        "fn f() { if x is Some(v) || ready {} }",
+        "fn f() { if !(x is Some(v)) {} }",
+        "fn f() { let ok = x is Some(v); }",
+        "fn f() { let ok = x is E::A != flag; }",
+        "fn f() { let ok = x is Foo != bar; }",
+    ] {
+        check_replayed_body(src, |view| {
+            let (root, _) = view.body().ok_or("missing body")?;
+            let Expr::Block { stmts, tail, .. } = view.expr(root).map_err(test_error)? else { return Err(src.into()) };
+            let mut seen = std::vec::Vec::new();
+            seen.push(root);
+            let operand = if let Some(id) = tail {
+                let Expr::If { cond, then, else_: None } = view.expr(id).map_err(test_error)? else { return Err(src.into()) };
+                seen.extend([id, then]);
+                cond
+            } else {
+                let &[stmt] = view.ids(stmts).map_err(test_error)? else { return Err(src.into()) };
+                let Stmt::Let { init: Some(init), .. } = view.stmt(StmtId(stmt)).map_err(test_error)?
+                    else { return Err(src.into()) };
+                init
+            };
+            let id = if src.contains("!=") || src.contains("||") {
+                let Expr::Binary { op, lhs, rhs } = view.expr(operand).map_err(test_error)? else { return Err(src.into()) };
+                assert_eq!(op, if src.contains("!=") { BinOp::Ne } else { BinOp::Or });
+                seen.extend([operand, rhs]);
+                lhs
+            } else if src.contains("!(") {
+                let Expr::Unary { op: UnOp::Not, operand: paren } = view.expr(operand).map_err(test_error)?
+                    else { return Err(src.into()) };
+                let Expr::Paren(inner) = view.expr(paren).map_err(test_error)? else { return Err(src.into()) };
+                seen.extend([operand, paren]);
+                inner
+            } else {
+                operand
+            };
+            let Expr::Match { scrutinee, arms, .. } = view.expr(id).map_err(test_error)? else { return Err(src.into()) };
+            assert!(view.is_pattern_expr(id).is_some(), "{src}");
+            assert!(scrutinee.0 < id.0);
+            seen.extend([id, scrutinee]);
+            let &[yes, no] = view.rows(arms).map_err(test_error)? else { return Err(src.into()) };
+            for row in [yes, no] {
+                let arm = Arm::decode(row).map_err(test_error)?;
+                assert!(arm.body.0 < id.0);
+                seen.push(arm.body);
+            }
+            seen.sort_unstable_by_key(|id| id.0);
+            assert_eq!(seen.len(), view.exprs.len(), "{src}");
+            for (index, id) in seen.into_iter().enumerate() {
+                assert_eq!(id.ix(), index, "{src}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_pattern_guards_emit_no_expressions_or_bindings() -> Result<(), std::string::String> {
+    use body::{DiagKind, Expr, ExprId, Lit, Stmt, StmtId};
+
+    let src = "fn f() { let (a if x is Some(v), b) = (v, 2); }";
+    check_replayed_body(src, |view| {
+        let (root, _) = view.body().ok_or("missing body")?;
+        let Expr::Block { stmts, .. } = view.expr(root).map_err(test_error)? else { return Err(src.into()) };
+        let &[stmt] = view.ids(stmts).map_err(test_error)? else { return Err(src.into()) };
+        let Stmt::Let { init: Some(init), .. } = view.stmt(StmtId(stmt)).map_err(test_error)?
+            else { return Err(src.into()) };
+        let Expr::Tuple { elems } = view.expr(init).map_err(test_error)? else { return Err(src.into()) };
+        let &[read, two] = view.ids(elems).map_err(test_error)? else { return Err(src.into()) };
+        assert!(matches!(view.expr(ExprId(read)).map_err(test_error)?, Expr::Path(_)));
+        assert_eq!(view.expr(ExprId(two)).map_err(test_error)?, Expr::Lit(Lit::Int(None)));
+        assert_eq!(view.exprs.len(), 4, "only the block, tuple and its two elements");
+        Ok(())
+    })?;
+
+    let malformed = body::lower_body_with_extensions(
+        "fn f() { let (a if x + , b) = (v, 2); }",
+        body::Edition::E2024, Extensions::BLAZE_2027,
+        &mut TestCfg, &mut body::NoModule, blaze_own::testing::heap().alloc(),
+    ).map_err(test_error)?;
+    assert!(malformed.view().diags().any(|d| matches!(d, Ok(d) if d.kind == DiagKind::Syntax)));
+    Ok(())
+}
+
+#[test]
+fn guard_is_binds_only_through_its_own_arm() -> Result<(), std::string::String> {
+    use body::{Arm, BinOp, Expr, Pat, PatId};
+
+    let src = "fn f() { match t { _ if x is Some(v) && v > 0 => v, _other => v } }";
+    check_replayed_body(src, |view| {
+        let (root, _) = view.body().ok_or("missing body")?;
+        let Expr::Block { tail: Some(tail), .. } = view.expr(root).map_err(test_error)? else { return Err(src.into()) };
+        let Expr::Match { arms, .. } = view.expr(tail).map_err(test_error)? else { return Err(src.into()) };
+        let &[first, next] = view.rows(arms).map_err(test_error)? else { return Err(src.into()) };
+        let first = Arm::decode(first).map_err(test_error)?;
+        let next = Arm::decode(next).map_err(test_error)?;
+        let guard = first.guard.ok_or("missing guard")?;
+        let Expr::Binary { op: BinOp::And, lhs, rhs } = view.expr(guard).map_err(test_error)? else { return Err(src.into()) };
+        let test = view.is_pattern_expr(lhs).ok_or("missing is")?;
+        assert!(test.in_condition_chain);
+        let Pat::TupleStruct { elems, .. } = view.pat(test.pat).map_err(test_error)? else { return Err(src.into()) };
+        let &[binding] = view.ids(elems).map_err(test_error)? else { return Err(src.into()) };
+        let Expr::Binary { op: BinOp::Gt, lhs: read, .. } = view.expr(rhs).map_err(test_error)? else { return Err(src.into()) };
+        for id in [read, first.body] {
+            let Expr::Local { pat, .. } = view.expr(id).map_err(test_error)? else { return Err(src.into()) };
+            assert_eq!(pat, PatId(binding));
+        }
+        assert!(matches!(view.expr(next.body).map_err(test_error)?, Expr::Path(_)));
+        Ok(())
+    })
+}
+
+#[test]
+fn is_pattern_bindings_follow_positive_condition_chains() -> Result<(), std::string::String> {
+    use body::{Arm, Expr, ExprId, Lit, Pat};
+
+    for (src, lets, matches, local_reads) in [
+        ("fn f() { if x is Some(v) && v > 0 { v } else { v }; v }", 1, 0, 2),
+        ("fn f() { while iter.next() is Some(v) && !v.done() { v; } v }", 1, 0, 2),
+        ("fn f() { let ok = tok is (A | B); ok }", 0, 1, 0),
+        ("fn f() { let ok = tok is A | B; ok }", 0, 1, 0),
+        ("fn f() { if !(x is Some(v)) { v } else { v } }", 0, 1, 0),
+        ("fn f() { if a is Some(v) || b is Some(y) { v } }", 0, 2, 0),
+        ("fn f() { if a is Some(v) && check(v) || fallback { v } }", 0, 1, 0),
+        ("fn f() { if (a is Some(v) && b is Some(y)) || fallback { v } }", 0, 2, 0),
+        ("fn f() { match t { _ if x is Some(v) && v > 0 => v, _other => 0 } }", 1, 0, 2),
+        ("fn f() { if (a is Some(v)) && check(v) { v } else { v } }", 1, 0, 2),
+        ("fn f() { if let Some(v) = x { v }; match y { None => false } }", 0, 0, 1),
+    ] {
+        check_replayed_body(src, |view| {
+            let mut observed = (0, 0, 0);
+            let count = u32::try_from(view.exprs.len()).map_err(test_error)?;
+            for id in (0..count).map(ExprId) {
+                let expr = view.expr(id).map_err(test_error)?;
+                if let Expr::Local { .. } = expr {
+                    let range = view.expr_range(id).map_err(test_error)?;
+                    if view.text_at(range).map_err(test_error)? == "v" {
+                        let after_then = src.find("else").or_else(|| src.rfind("} v"));
+                        if let Some(limit) = after_then {
+                            assert!(crate::wide(range.raw().start) < limit, "binding escaped in {src}");
+                        }
+                        observed.2 += 1;
+                    }
+                }
+                let Some(info) = view.is_pattern_expr(id) else {
+                    assert!(!matches!(expr, Expr::Let { .. }) || src.contains("if let"), "{src}");
+                    continue;
+                };
+                if info.in_condition_chain {
+                    assert_eq!(expr, Expr::Let { pat: info.pat, init: info.scrutinee });
+                    observed.0 += 1;
+                } else {
+                    let Expr::Match { scrutinee, arms, source: body::MatchSource::Elvis } = expr else { return Err(src.into()) };
+                    assert_eq!(scrutinee, info.scrutinee);
+                    assert!(scrutinee.0 < id.0);
+                    let &[yes, no] = view.rows(arms).map_err(test_error)? else { return Err(src.into()) };
+                    let yes = Arm::decode(yes).map_err(test_error)?;
+                    let no = Arm::decode(no).map_err(test_error)?;
+                    assert_eq!(yes.pat, info.pat);
+                    assert_eq!(view.pat(no.pat).map_err(test_error)?, Pat::Wild);
+                    for (arm, result) in [(yes, true), (no, false)] {
+                        assert!(arm.body.0 < id.0);
+                        assert_eq!(arm.guard, None);
+                        assert_eq!(view.expr(arm.body).map_err(test_error)?, Expr::Lit(Lit::Bool(result)));
+                    }
+                    observed.1 += 1;
+                }
+            }
+            assert_eq!(observed, (lets, matches, local_reads), "{src}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_parameter_defaults_survive_signature_and_body_replay() -> Result<(), std::string::String> {
+    use body::{Param, ParamFlags, RowIdx};
+
+    let src = "fn connect(host: Url, timeout: u64 = 5000) { timeout }";
+    let check = |view: body::ZirBodyView<'_>| -> Result<(), std::string::String> {
+        let list = view.fn_param_rows().ok_or("missing parameter rows")?;
+        let &[host, timeout] = view.rows(list).map_err(test_error)? else { return Err(src.into()) };
+        let host = Param::decode(host).map_err(test_error)?;
+        let timeout = Param::decode(timeout).map_err(test_error)?;
+        assert!(!host.flags.contains(ParamFlags::HAS_DEFAULT));
+        assert!(timeout.flags.contains(ParamFlags::HAS_DEFAULT));
+        assert_eq!(timeout.lifetime, None);
+        assert_eq!(view.param_default(RowIdx(list.start)), None);
+        let index = RowIdx(list.start.checked_add(1).ok_or("parameter index")?);
+        let value = view.param_default(index).ok_or("missing timeout")?;
+        assert_eq!(view.text_at(value).map_err(test_error)?, "5000");
+        Ok(())
+    };
+    check_replayed_signature(src, check)?;
+    check_replayed_body(src, check)
+}
+
+#[test]
+fn malformed_parameter_defaults_report_syntax_without_capturing_a_value() -> Result<(), std::string::String> {
+    use body::{DiagKind, Expr, ExprId, Param, ParamFlags, RowIdx};
+
+    let src = "fn f(x: u8 = 1 + ) {}";
+    let alloc = blaze_own::testing::heap().alloc();
+    let ext = Extensions::BLAZE_2027;
+    let signature = body::lower_signature_with_extensions(
+        src, body::Edition::E2024, ext, &mut TestCfg, alloc,
+    ).map_err(test_error)?;
+    let lowered = body::lower_body_with_extensions(
+        src, body::Edition::E2024, ext, &mut TestCfg, &mut body::NoModule, alloc,
+    ).map_err(test_error)?;
+    for view in [signature.view(), lowered.view()] {
+        assert!(view.diags().any(|d| matches!(d, Ok(d) if d.kind == DiagKind::Syntax)));
+        let params = view.fn_param_rows().ok_or("missing parameters")?;
+        let &[row] = view.rows(params).map_err(test_error)? else { return Err(src.into()) };
+        let param = Param::decode(row).map_err(test_error)?;
+        assert!(!param.flags.contains(ParamFlags::HAS_DEFAULT));
+        assert_eq!(view.param_default(RowIdx(params.start)), None);
+    }
+    assert!(signature.view().exprs.is_empty());
+    let view = lowered.view();
+    let (root, _) = view.body().ok_or("missing body")?;
+    assert_eq!(view.exprs.len(), 1);
+    assert_eq!(root, ExprId(0));
+    assert!(matches!(view.expr(root).map_err(test_error)?, Expr::Block { tail: None, .. }));
+    Ok(())
+}
+
+#[test]
+fn parameter_defaults_stay_out_of_the_executable_body() -> Result<(), std::string::String> {
+    use body::{Expr, ExprId, RowIdx};
+
+    for default in ["5000", "{ let n = 50; n * 100 }"] {
+        let src = std::format!("fn f(x: u64 = {default}) {{}}");
+        let check = |view: body::ZirBodyView<'_>| -> Result<(), std::string::String> {
+            let params = view.fn_param_rows().ok_or("missing parameters")?;
+            let range = view.param_default(RowIdx(params.start)).ok_or("missing default")?;
+            assert_eq!(view.text_at(range).map_err(test_error)?, default);
+            Ok(())
+        };
+        check_replayed_signature(&src, |view| {
+            assert!(view.exprs.is_empty());
+            check(view)
+        })?;
+        check_replayed_body(&src, |view| {
+            let (root, _) = view.body().ok_or("missing body")?;
+            assert_eq!(view.exprs.len(), 1);
+            assert_eq!(root, ExprId(0));
+            assert!(matches!(view.expr(root), Ok(Expr::Block { tail: None, .. })));
+            check(view)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_unsafe_preserves_hazards_on_functions_and_blocks() -> Result<(), std::string::String> {
+    use body::{BlockKind, Expr, FnMode, UnsafeHazard, UnsafeHazardSet, UnsafeHazards};
+
+    let set = UnsafeHazardSet::singleton(UnsafeHazard::Bounds).insert(UnsafeHazard::Ptr);
+    for (prefix, hazards) in [
+        ("unsafe", UnsafeHazards::Unscoped),
+        ("unsafe(bounds | ptr)", UnsafeHazards::Scoped(set)),
+        ("unsafe(ptr, bounds)", UnsafeHazards::Scoped(set)),
+    ] {
+        let src = std::format!("{prefix} fn f() {{ {prefix} {{ work() }} }}");
+        check_replayed_signature(&src, |view| {
+            assert_eq!(view.fn_hazards(), Some(hazards));
+            Ok(())
+        })?;
+        check_replayed_body(&src, |view| {
+            assert_eq!(view.fn_hazards(), Some(hazards));
+            let (root, _) = view.body().ok_or("missing body")?;
+            assert_eq!(view.block_hazards(root), None);
+            let Expr::Block { tail: Some(tail), .. } = view.expr(root).map_err(test_error)? else {
+                return Err(src.clone());
+            };
+            assert!(matches!(view.expr(tail), Ok(Expr::Block { kind: BlockKind::Unsafe, .. })));
+            assert_eq!(view.block_hazards(tail), Some(hazards));
+            Ok(())
+        })?;
+    }
+
+    for (src, hazards) in [
+        ("unsafe(bounds) proof fn f() {}", UnsafeHazards::Scoped(UnsafeHazardSet::singleton(UnsafeHazard::Bounds))),
+        ("unsafe(bad) proof fn f() {}", UnsafeHazards::Invalid),
+    ] {
+        let signature = body::lower_signature_with_extensions(
+            src, body::Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, blaze_own::testing::heap().alloc(),
+        ).map_err(test_error)?;
+        assert_eq!(signature.view().fn_hazards(), Some(hazards), "{src}");
+        assert_eq!(signature.view().fn_mode(), FnMode::Proof, "{src}");
+    }
+
+    let invalid = body::lower_body_with_extensions(
+        "unsafe(unknown) fn f() { unsafe(ptr | bogus) {} }",
+        body::Edition::E2024, Extensions::BLAZE_2027,
+        &mut TestCfg, &mut body::NoModule, blaze_own::testing::heap().alloc(),
+    ).map_err(test_error)?;
+    let view = invalid.view();
+    assert_eq!(view.fn_hazards(), Some(UnsafeHazards::Invalid));
+    let count = u32::try_from(view.exprs.len()).map_err(test_error)?;
+    assert!((0..count).any(|i| view.block_hazards(body::ExprId(i)) == Some(UnsafeHazards::Invalid)));
+    Ok(())
+}
+
+#[test]
+fn callable_capture_is_distinct_from_a_reference_to_a_pointer() -> Result<(), std::string::String> {
+    use body::{CallableCapture, Param, TypeRef, head};
+
+    for (prefix, capture, reference) in [
+        ("fn", CallableCapture::None, false),
+        ("&fn", CallableCapture::None, true),
+        ("&mut fn", CallableCapture::None, true),
+        ("move fn", CallableCapture::Move, false),
+        ("fn[move]", CallableCapture::Move, false),
+        ("fn[&]", CallableCapture::Ref, false),
+        ("fn[&mut]", CallableCapture::RefMut, false),
+    ] {
+        let src = std::format!("fn f(cb: {prefix}(A) -> B / e) {{}}");
+        check_replayed_signature(&src, |view| {
+            let &[param] = view.rows(view.list(head::PARAMS)).map_err(test_error)? else {
+                return Err(src.clone());
+            };
+            let ty = Param::decode(param).map_err(test_error)?.ty.ok_or("missing type")?;
+            let pointer = if reference {
+                assert_eq!(view.fn_ptr_capture(ty), None);
+                let TypeRef::Ref { inner, .. } = view.ty(ty).map_err(test_error)? else {
+                    return Err(src.clone());
+                };
+                inner
+            } else {
+                ty
+            };
+            assert_eq!(view.fn_ptr_capture(pointer), Some(capture));
+            let TypeRef::FnPtr { effects: Some(row), .. } = view.ty(pointer).map_err(test_error)? else {
+                return Err(src.clone());
+            };
+            let effects = view.effect_row(row).map_err(test_error)?;
+            assert!(effects.is_var && effects.is_slash);
+            assert_eq!(effects.entries.len, 1);
+            Ok(())
+        })?;
+    }
+
+    for (callable, name) in [
+        ("Fn(A) -> B / {io}", "io"),
+        ("FnMut(A) -> B / e", "e"),
+        ("FnOnce(A) -> B / pure", "pure"),
+    ] {
+        let src = std::format!("fn f(cb: {callable}) {{}}");
+        check_replayed_signature(&src, |view| {
+            let &[param] = view.rows(view.list(head::PARAMS)).map_err(test_error)? else {
+                return Err(src.clone());
+            };
+            let ty = Param::decode(param).map_err(test_error)?.ty.ok_or("missing type")?;
+            let TypeRef::Path(id) = view.ty(ty).map_err(test_error)? else { return Err(src.clone()) };
+            let path = view.path(id).map_err(test_error)?;
+            let &[segment] = view.segments(path).map_err(test_error)? else { return Err(src.clone()) };
+            let effects = view.callable_path_effect_row(segment).map_err(test_error)?
+                .ok_or("missing path effects")?;
+            let wrong_shape = body::Node { flags: segment.flags & !(1 << 5), ..segment };
+            assert!(view.callable_path_effect_row(wrong_shape).is_err());
+            let dangling = body::Node { f: body::NONE - 1, ..segment };
+            assert!(view.callable_path_effect_row(dangling).is_err());
+            let &[entry] = view.rows(effects.entries).map_err(test_error)? else { return Err(src.clone()) };
+            let effect = view.effect_entry(entry).map_err(test_error)?;
+            assert_eq!(view.name_text(effect.name).map_err(test_error)?, name);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

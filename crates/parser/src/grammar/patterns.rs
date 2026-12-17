@@ -6,11 +6,11 @@ use crate::SyntaxKind::{
     AMP, AT, BANG, BOX_KW, BOX_PAT, BUILTIN_KW, CFG_KW, CFG_PRED_PAT, COLON, COLON2, COMMA,
     CONST_BLOCK_PAT, CONST_KW, DEREF_KW, DEREF_PAT, DOT, DOT2, DOT2EQ, DOT3, EOF, EQ, ERROR,
     FLOAT_NUMBER, GUARD_PAT, IDENT, IDENT_PAT, IF_KW, INT_NUMBER, LET_KW, LITERAL_PAT, LOOP_KW,
-    L_BRACK, L_CURLY, L_PAREN, MACRO_CALL, MACRO_PAT, MATCH_GUARD, MATCH_KW, MINUS, MUT_KW,
-    NOT_NULL, OR_PAT, PAREN_PAT, PATH_PAT, PIN_KW, PIPE, POUND, RANGE_PAT, RECORD_PAT,
-    RECORD_PAT_FIELD, RECORD_PAT_FIELD_LIST, REF_KW, REF_PAT, REGEX_PAT, REGEX_STRING, REST_PAT,
-    R_BRACK, R_CURLY, R_PAREN, SLICE_PAT, STRING, TUPLE_PAT, TUPLE_STRUCT_PAT, UNDERSCORE, WHILE_KW,
-    WILDCARD_PAT,
+    LTEQ, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MACRO_CALL, MACRO_PAT, MATCH_GUARD, MATCH_KW, MINUS,
+    MUT_KW, NEQ, NOT_NULL, NULL_KW, OR_PAT, PAREN_PAT, PATH_PAT, PIN_KW, PIPE, PIPE2, PIPEEQ, PIPE_GT,
+    POUND, RANGE_PAT, RECORD_PAT, RECORD_PAT_FIELD, RECORD_PAT_FIELD_LIST, REF_KW, REF_PAT,
+    REGEX_PAT, REGEX_STRING, REST_PAT, R_BRACK, R_CURLY, R_PAREN, SHLEQ, SLICE_PAT, STRING, TUPLE_PAT,
+    TUPLE_STRUCT_PAT, UNDERSCORE, WHERE_KW, WHILE_KW, WILDCARD_PAT,
 };
 
 pub(super) const PATTERN_FIRST: TokenSet =
@@ -40,13 +40,13 @@ pub(super) fn at_record_pat<S: Sink>(p: &Parser<'_, S>) -> bool {
 const RANGE_PAT_END_FIRST: TokenSet =
     expressions::LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[MINUS, CONST_KW]));
 
-/// Parses a pattern list separated by pipes `|`.
-pub(crate) fn pattern<S: Sink>(p: &mut Parser<'_, S>) {
-    pattern_r(p, PAT_RECOVERY_SET);
+/// Parse a pattern list and report its outer kind for callers requiring a binding.
+pub(crate) fn pattern<S: Sink>(p: &mut Parser<'_, S>) -> SyntaxKind {
+    pattern_r(p, PAT_RECOVERY_SET).map_or(ERROR, |pat| pat.kind())
 }
 
 pub(crate) fn pattern_single<S: Sink>(p: &mut Parser<'_, S>) {
-    pattern_single_r(p, PAT_RECOVERY_SET);
+    pattern_single_r(p, PAT_RECOVERY_SET, PatternContext::Pattern);
 }
 
 /// Parses a pattern list separated by pipes `|`
@@ -91,17 +91,49 @@ pub(crate) fn pattern_top_guard<S: Sink>(p: &mut Parser<'_, S>) {
 /// Parses a pattern list separated by pipes `|`, with no leading `|`,using the
 /// given `recovery_set`.
 fn pattern_r<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<CompletedMarker> {
+    pattern_list(p, recovery_set, PatternContext::Pattern)
+}
+
+#[derive(Clone, Copy)]
+enum PatternContext {
+    Pattern,
+    Type,
+    IsExpr,
+    IsCondition,
+}
+
+/// Only a pattern type can consume the `!null` pointer refinement.
+pub(super) fn type_pattern<S: Sink>(p: &mut Parser<'_, S>) {
+    pattern_list(p, PAT_RECOVERY_SET, PatternContext::Type);
+}
+
+/// An unparenthesized condition leaves the following braces for its body.
+pub(super) fn is_pattern<S: Sink>(p: &mut Parser<'_, S>, forbid_structs: bool) {
+    let context = if forbid_structs { PatternContext::IsCondition } else { PatternContext::IsExpr };
+    pattern_list(p, PAT_RECOVERY_SET, context);
+}
+
+fn pattern_list<S: Sink>(
+    p: &mut Parser<'_, S>,
+    recovery_set: TokenSet,
+    context: PatternContext,
+) -> Option<CompletedMarker> {
+    let in_expr = matches!(context, PatternContext::IsExpr | PatternContext::IsCondition);
+    let at_bar = |p: &Parser<'_, S>| {
+        p.at(PIPE) && !(in_expr && (p.at(PIPE2) || p.at(PIPEEQ) || p.at(PIPE_GT)))
+    };
     let m = p.start();
-    let has_leading_pipe = p.eat(PIPE);
+    let has_leading_pipe = at_bar(p) && p.eat(PIPE);
 
-    let (first, _) = pattern_single_r(p, recovery_set);
+    let (first, _) = pattern_single_r(p, recovery_set, context);
 
-    if !p.at(PIPE) && !has_leading_pipe {
+    if !at_bar(p) && !has_leading_pipe {
         m.abandon(p);
         return first;
     }
-    while p.eat(PIPE) {
-        pattern_single_r(p, recovery_set);
+    while at_bar(p) {
+        p.bump(PIPE);
+        pattern_single_r(p, recovery_set, context);
     }
     Some(m.complete(p, OR_PAT))
 }
@@ -111,8 +143,9 @@ fn pattern_r<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<C
 fn pattern_single_r<S: Sink>(
     p: &mut Parser<'_, S>,
     recovery_set: TokenSet,
+    context: PatternContext,
 ) -> (Option<CompletedMarker>, Option<SyntaxKind>) {
-    match p.with_depth(|p| pattern_single_r_here(p, recovery_set)) {
+    match p.with_depth(|p| pattern_single_r_here(p, recovery_set, context)) {
         Some(res) => res,
         None => {
             depth_limit_error(p);
@@ -124,6 +157,7 @@ fn pattern_single_r<S: Sink>(
 fn pattern_single_r_here<S: Sink>(
     p: &mut Parser<'_, S>,
     recovery_set: TokenSet,
+    context: PatternContext,
 ) -> (Option<CompletedMarker>, Option<SyntaxKind>) {
     // test range_pat
     // fn main() {
@@ -170,7 +204,7 @@ fn pattern_single_r_here<S: Sink>(
     if p.at(DOT2EQ) {
         let m = p.start();
         p.bump(DOT2EQ);
-        atom_pat(p, recovery_set);
+        inclusive_range_end(p, recovery_set, context);
         return (Some(m.complete(p, RANGE_PAT)), Some(DOT2EQ));
     }
 
@@ -208,21 +242,46 @@ fn pattern_single_r_here<S: Sink>(
     //     let [head, .., mid, tail @ ..] = ();
     //     let [head, .., mid, .., cons] = ();
     // }
+    let in_expr = matches!(context, PatternContext::IsExpr | PatternContext::IsCondition);
+    let at_optional_bound = |p: &Parser<'_, S>| {
+        // Without a following predicate, `requires` can itself be the upper bound.
+        if matches!(context, PatternContext::Type)
+            && p.in_ret_type()
+            && (matches!(p.current(), WHERE_KW | L_CURLY)
+                || super::verify::at_using_clause_at(p, 0)
+                || super::verify::starts_clause_after_range(p))
+        {
+            return false;
+        }
+        // Leave ambiguous infix operators to the expression parser unless
+        // they start a negative literal or a qualified path.
+        if in_expr && p.at(MINUS) {
+            return is_literal_pat_start(p);
+        }
+        if in_expr && p.at(L_ANGLE) {
+            return !p.at(LTEQ) && !p.at(SHLEQ) && super::verify::at_qualified_path(p, 0);
+        }
+        p.at_ts(RANGE_PAT_END_FIRST)
+    };
     if p.at(DOT2) {
         let m = p.start();
         p.bump(DOT2);
-        if p.at_ts(RANGE_PAT_END_FIRST) {
-            atom_pat(p, recovery_set);
+        if at_optional_bound(p) {
+            atom_pat(p, recovery_set, context);
             return (Some(m.complete(p, RANGE_PAT)), Some(DOT2));
         }
         return (Some(m.complete(p, REST_PAT)), None);
     }
 
-    let Some(lhs) = atom_pat(p, recovery_set) else { return (None, None) };
+    let Some(lhs) = atom_pat(p, recovery_set, context) else { return (None, None) };
     for range_op in [DOT3, DOT2EQ, DOT2] {
         if p.at(range_op) {
             let m = lhs.precede(p);
             p.bump(range_op);
+            if range_op != DOT2 {
+                inclusive_range_end(p, recovery_set, context);
+                return (Some(m.complete(p, RANGE_PAT)), Some(range_op));
+            }
 
             // testing if we're at one of the following positions:
             // `0 .. =>`
@@ -244,12 +303,15 @@ fn pattern_single_r_here<S: Sink>(
             // `0 .. | _`
             //       ^
             // A `::` starts the path the range ends at, where a `:` ends the pattern.
-            if !p.at(COLON2)
+            // In an expression or type only a possible bound can continue `1..`. Leave
+            // operators, statement terminators and condition bodies to the caller.
+            let open_range = (in_expr || matches!(context, PatternContext::Type)) && !at_optional_bound(p);
+            let at_boundary = !p.at(COLON2)
                 && matches!(
                     p.current(),
                     EQ | COMMA | COLON | R_PAREN | R_CURLY | R_BRACK | IF_KW | PIPE | EOF
-                )
-            {
+                );
+            if open_range || at_boundary {
                 // test half_open_range_pat
                 // fn f() {
                 //     let 0 .. = 1u32;
@@ -268,12 +330,24 @@ fn pattern_single_r_here<S: Sink>(
                 //     if let 0..=::m::MAX = 1 {}
                 // }
             } else {
-                atom_pat(p, recovery_set);
+                atom_pat(p, recovery_set, context);
             }
             return (Some(m.complete(p, RANGE_PAT)), Some(range_op));
         }
     }
     (Some(lhs), None)
+}
+
+fn inclusive_range_end<S: Sink>(
+    p: &mut Parser<'_, S>,
+    recovery_set: TokenSet,
+    context: PatternContext,
+) {
+    if p.at_ts(RANGE_PAT_END_FIRST) && (!p.at(COLON) || p.at(COLON2)) {
+        atom_pat(p, recovery_set, context);
+    } else {
+        p.error("expected an upper bound for an inclusive range pattern");
+    }
 }
 
 /// rustc's `ban_pat_range_if_ambiguous`, after `&` or `box`: a range pattern but one written
@@ -325,27 +399,35 @@ const PAT_RECOVERY_SET: TokenSet = TokenSet::new(&[
     AMP,
 ]);
 
-fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<CompletedMarker> {
+fn atom_pat<S: Sink>(
+    p: &mut Parser<'_, S>,
+    recovery_set: TokenSet,
+    context: PatternContext,
+) -> Option<CompletedMarker> {
     if p.at_contextual_kw(BUILTIN_KW) && p.nth_at(1, POUND) {
         return builtin_pat(p);
     }
 
+    let forbid_structs = matches!(context, PatternContext::IsCondition)
+        || (matches!(context, PatternContext::Type) && p.in_ret_type());
     let kind = p.current();
     let m = if kind == BOX_KW {
-        box_pat(p)
+        box_pat(p, context)
     } else if matches!(kind, REF_KW | MUT_KW) {
-        ident_pat(p, true)
+        ident_pat(p, true, context)
     } else if kind == CONST_KW {
         const_block_pat(p)
     } else if kind == IDENT
-        && !matches!(p.nth(1), L_PAREN | L_CURLY | BANG)
+        && p.nth(1) != L_PAREN
+        && (p.nth(1) != BANG || p.nth_at(1, NEQ) || p.test_at(1, Parser::at_ret_effect_bang))
+        && (forbid_structs || p.nth(1) != L_CURLY)
         && !p.nth_at(1, COLON2)
     {
-        ident_pat(p, true)
+        ident_pat(p, true, context)
     } else if paths::is_path_start(p) {
         // test type_path_in_pattern
         // fn main() { let <_>::Foo = (); }
-        path_or_macro_pat(p)
+        path_or_macro_pat(p, forbid_structs)
     } else if kind == STRING && p.at_regex_string() {
         regex_pat(p)
     } else if is_literal_pat_start(p) {
@@ -353,8 +435,8 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
     } else if kind == UNDERSCORE {
         wildcard_pat(p)
     } else if kind == AMP {
-        ref_pat(p)
-    } else if kind == L_CURLY && p.records_gate() {
+        ref_pat(p, context)
+    } else if !forbid_structs && kind == L_CURLY && p.records_gate() {
         // blaze, under `#![blaze::records]`: `fn f() { let { a, b: x, .. } = r; }`
         let m = p.start();
         record_pat_field_list(p);
@@ -364,7 +446,7 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
     } else if kind == L_BRACK {
         slice_pat(p)
     } else if kind == BANG {
-        not_null_pat(p)
+        not_null_pat(p, context)
     } else {
         p.err_recover("expected pattern", recovery_set);
         return None;
@@ -387,7 +469,7 @@ fn is_literal_pat_start<S: Sink>(p: &Parser<'_, S>) -> bool {
 //         "hello" => (),
 //     }
 // }
-fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+pub(super) fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(is_literal_pat_start(p));
     let m = p.start();
     p.eat(MINUS);
@@ -413,11 +495,11 @@ fn regex_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let Bar { .. } = ();
 //     let Bar(..) = ();
 // }
-fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>, forbid_structs: bool) -> CompletedMarker {
     assert!(paths::is_path_start(p));
     let m = p.start();
     paths::expr_path(p);
-    if p.at(BANG) {
+    if p.at(BANG) && !p.at(NEQ) && !p.at_ret_effect_bang() {
         // test marco_pat
         // fn main() {
         //     let m!(x) = 0;
@@ -428,7 +510,7 @@ fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     let kind = if p.at(L_PAREN) {
         tuple_pat_fields(p);
         TUPLE_STRUCT_PAT
-    } else if p.at(L_CURLY) {
+    } else if !forbid_structs && p.at(L_CURLY) {
         record_pat_field_list(p);
         RECORD_PAT
     } else {
@@ -476,9 +558,9 @@ fn record_pat_field<S: Sink>(p: &mut Parser<'_, S>) {
         pattern(p);
     } else if p.at(BOX_KW) {
         // FIXME: not all box patterns should be allowed
-        box_pat(p);
+        box_pat(p, PatternContext::Pattern);
     } else if matches!(p.current(), REF_KW | MUT_KW | IDENT) {
-        ident_pat(p, false);
+        ident_pat(p, false, PatternContext::Pattern);
     } else if p.at(R_CURLY) {
         p.error("expected identifier");
     } else {
@@ -556,7 +638,7 @@ fn wildcard_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 // }
 /// `&pat`, `&mut pat`, `&pin const pat` and `&pin mut pat` (rustc's `parse_pat_deref`, with
 /// `parse_pin_and_mut`), and under `#![blaze::uniq]` `&uniq pat`.
-fn ref_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+fn ref_pat<S: Sink>(p: &mut Parser<'_, S>, context: PatternContext) -> CompletedMarker {
     assert!(p.at(AMP));
     let m = p.start();
     p.bump(AMP);
@@ -569,7 +651,7 @@ fn ref_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         // `&uniq pat` (`#![blaze::uniq]`): the `mut` of `&mut pat`, spelled `uniq`.
         p.bump_remap(MUT_KW);
     }
-    let (_, range_op) = pattern_single_r(p, PAT_RECOVERY_SET);
+    let (_, range_op) = pattern_single_r(p, PAT_RECOVERY_SET, context);
     ban_pat_range_if_ambiguous(p, range_op);
     m.complete(p, REF_PAT)
 }
@@ -578,12 +660,22 @@ fn ref_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 // fn main() {
 //     let (!a | !&0) = ();
 // }
-fn not_null_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+fn not_null_pat<S: Sink>(p: &mut Parser<'_, S>, context: PatternContext) -> CompletedMarker {
     assert!(p.at(BANG));
     let m = p.start();
     p.bump(BANG);
-    pattern_single(p);
-    m.complete(p, NOT_NULL)
+    let invalid = match context {
+        PatternContext::Type => false,
+        // Preserve ordinary negated patterns like `!a`. Nested tuple and
+        // record patterns also come through this branch.
+        PatternContext::Pattern => p.at_contextual_kw(NULL_KW),
+        PatternContext::IsExpr | PatternContext::IsCondition => true,
+    };
+    if invalid {
+        p.error("`!null` is only allowed in a pattern type");
+    }
+    pattern_single_r(p, PAT_RECOVERY_SET, context);
+    m.complete(p, if invalid { ERROR } else { NOT_NULL })
 }
 
 // test tuple_pat
@@ -666,7 +758,7 @@ fn pat_list<S: Sink>(p: &mut Parser<'_, S>, ket: SyntaxKind) {
 //     let e @ _ = ();
 //     let ref mut f @ g @ _ = ();
 // }
-fn ident_pat<S: Sink>(p: &mut Parser<'_, S>, with_at: bool) -> CompletedMarker {
+fn ident_pat<S: Sink>(p: &mut Parser<'_, S>, with_at: bool, context: PatternContext) -> CompletedMarker {
     assert!(matches!(p.current(), REF_KW | MUT_KW | IDENT));
     let m = p.start();
     if p.eat(REF_KW) && uniq::at_ref_binding(p) {
@@ -677,7 +769,7 @@ fn ident_pat<S: Sink>(p: &mut Parser<'_, S>, with_at: bool) -> CompletedMarker {
     }
     name_r(p, PAT_RECOVERY_SET);
     if with_at && p.eat(AT) {
-        pattern_single(p);
+        pattern_single_r(p, PAT_RECOVERY_SET, context);
     } else if p.typed_pat_gate() && p.at(COLON) && !p.at(COLON2) {
         p.with_unions(false, |p| types::ascription(p));
     }
@@ -690,11 +782,11 @@ fn ident_pat<S: Sink>(p: &mut Parser<'_, S>, with_at: bool) -> CompletedMarker {
 //     let box Outer { box i, j: box Inner(box &x) } = ();
 //     let box ref mut i = ();
 // }
-fn box_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+fn box_pat<S: Sink>(p: &mut Parser<'_, S>, context: PatternContext) -> CompletedMarker {
     assert!(p.at(BOX_KW));
     let m = p.start();
     p.bump(BOX_KW);
-    let (_, range_op) = pattern_single_r(p, PAT_RECOVERY_SET);
+    let (_, range_op) = pattern_single_r(p, PAT_RECOVERY_SET, context);
     ban_pat_range_if_ambiguous(p, range_op);
     m.complete(p, BOX_PAT)
 }

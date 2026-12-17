@@ -216,10 +216,9 @@ pub(crate) fn opt_path_type_args<S: Sink>(p: &mut Parser<'_, S>) {
                 || "expected type".into(),
                 types::TYPE_FIRST,
                 |p| {
-                    let progress =
-                        types::TYPE_FIRST.contains(p.current()) || types::at_record_type(p);
+                    let start = p.token_index();
                     generic_args::type_arg(p);
-                    progress
+                    p.token_index() != start
                 },
             )
         });

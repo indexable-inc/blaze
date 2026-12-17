@@ -145,3 +145,112 @@ fn using_and_by_start_where_predicates_before_and_after_a_comma() {
         assert_eq!(tree.iter().filter(|node| *node == "USING_CLAUSE").count(), 1, "{text}");
     }
 }
+
+#[test]
+fn is_patterns_stop_at_condition_operators_and_bodies() {
+    use crate::SyntaxKind::{BIN_EXPR, BLOCK_EXPR, CALL_EXPR, IDENT_PAT, LET_EXPR, OR_PAT, PATTERN_TYPE};
+
+    let source = "fn f(x: u32 is 1..=10) {
+        let ok = tok is (A | B);
+        let ok = tok is A | B;
+        if x is Some(v) && v > 0 { use_it(v); }
+        while iter.next() is Some(item) && !item.done() {}
+        if !(req is Some(t)) {}
+        if a is Some(x) || b is Some(y) {}
+        if x is Foo {}
+        if x is v { use_it(v); }
+        if x is module::Foo {}
+        let ok = !a + f() << 1 is 2 && ready;
+    }";
+    let mut tests = 0;
+    let mut ors = 0;
+    let mut blocks = 0;
+    let mut bare = 0;
+    let mut types = 0;
+    let mut shifted = false;
+    super::lang_2040::blaze_nodes(source, |parents, kind| {
+        tests += usize::from(kind == LET_EXPR);
+        ors += usize::from(kind == OR_PAT);
+        blocks += usize::from(kind == BLOCK_EXPR);
+        types += usize::from(kind == PATTERN_TYPE);
+        if parents.last() == Some(&LET_EXPR) {
+            bare += usize::from(kind == IDENT_PAT);
+            shifted |= kind == BIN_EXPR;
+            assert_ne!(kind, CALL_EXPR);
+        }
+    });
+    assert_eq!((tests, ors, blocks, bare, types), (11, 2, 8, 2, 1));
+    assert!(shifted);
+    let tree = super::lang_2040::blaze_lines("fn test() { if x is A | B || y is C {} }");
+    assert_eq!(tree.iter().filter(|line| *line == "IS_KW \"is\"").count(), 2);
+    assert_eq!(tree.iter().filter(|line| *line == "PIPE2 \"||\"").count(), 1);
+}
+
+#[test]
+fn open_is_ranges_leave_expression_delimiters_to_the_caller() {
+    use crate::SyntaxKind::{
+        BIN_EXPR, BLOCK_EXPR, IF_EXPR, LET_EXPR, LITERAL_PAT, PATH_PAT, RANGE_PAT,
+    };
+
+    for (statement, binary, bounds) in [
+        ("let ok = x is 1..;", false, 1),
+        ("let ok = x is 1.. && ready;", true, 1),
+        ("let ok = x is 1.. || ready;", true, 1),
+        ("let ok = x is 1.. < flag;", true, 1),
+        ("let ok = x is 1.. < flag && y > ::limits::MIN;", true, 1),
+        ("let ok = x is 1.. <= flag;", true, 1),
+        ("let ok = x is 1.. << 2;", true, 1),
+        ("let ok = x is 1.. <<= 2;", true, 1),
+        ("let ok = x is 1.. != flag;", true, 1),
+        ("let ok = x is 1.. == flag;", true, 1),
+        ("let ok = x is 1.. >= flag;", true, 1),
+        ("let ok = x is 1.. >> 2;", true, 1),
+        ("let ok = x is 1.. >>= 2;", true, 1),
+        ("let ok = x is 1.. - flag;", true, 1),
+        ("let ok = x is 1.. -= 2;", true, 1),
+        ("let ok = x is -5..-1;", false, 2),
+        ("let ok = x is 1..<T as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<type as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<type is 1 as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<ty!{} as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<<T as A>::B as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<(A, B) as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<{ a: u8 } as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<&{ a: u8 } as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<for<'a> fn(&'a T) as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<fn[&]() as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<fn() / {suspend} as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<fn() -> { a: u8 } as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<&&T as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<Foo<{ 1 }> as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<[u8; 4] as Tr>::MAX;", false, 2),
+        ("let ok = x is 1..<[u8; { 1; 4 }] as Tr>::MAX;", false, 2),
+        ("let ok = (x is 1..);", false, 1),
+        ("let ok = [x is 1..];", false, 1),
+        ("check(x is 1.., ready);", false, 1),
+        ("if x is 1.. {}", false, 1),
+        ("if x is 1.. < flag { let a = 1; }", true, 1),
+        ("if x is 1.. && ready {}", true, 1),
+        ("let ok = x is 1..5 && ready;", true, 2),
+    ] {
+        let source = format!("fn f() {{ {statement} }}");
+        let mut ranges = 0;
+        let mut bound_count = 0;
+        let mut if_bodies = 0;
+        super::lang_2040::blaze_nodes(&source, |parents, kind| {
+            if kind == BLOCK_EXPR && parents.last() == Some(&IF_EXPR) {
+                if_bodies += 1;
+            }
+            if kind == RANGE_PAT {
+                assert_eq!(parents.last(), Some(&LET_EXPR), "{source}");
+                assert_eq!(parents.contains(&BIN_EXPR), binary, "{source}");
+                ranges += 1;
+            }
+            if matches!(kind, LITERAL_PAT | PATH_PAT) && parents.last() == Some(&RANGE_PAT) {
+                bound_count += 1;
+            }
+        });
+        assert_eq!((ranges, bound_count), (1, bounds), "{source}");
+        assert_eq!(if_bodies, usize::from(statement.starts_with("if ")), "{source}");
+    }
+}

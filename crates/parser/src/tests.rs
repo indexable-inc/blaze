@@ -267,6 +267,247 @@ fn has_run(lines: &[String], run: &[&str]) -> bool {
     lines.windows(run.len()).any(|window| window.iter().zip(run).all(|(a, b)| a == b))
 }
 
+#[test]
+fn ordinary_identifiers_and_blaze_only_syntax() {
+    use crate::{Extensions, Step, SyntaxKind};
+
+    let text = "fn f() { let pkg = 1; let inv = 2; }";
+    for name in ["pkg", "inv"] {
+        assert_eq!(SyntaxKind::from_contextual_keyword(name, Edition::CURRENT), None);
+        let token = format!("IDENT {name:?}");
+        assert!(clean(text).contains(&token));
+        assert!(lang_2040::blaze_lines(text).contains(&token));
+    }
+    for src in [
+        "struct S(pub (T));",
+        "struct S(pub (T), u32);",
+        "struct S(pub(crate) u32);",
+        "struct S(pub(pkg) u32);",
+        "pub(pkg) fn f() {}",
+        "pub(in pkg) fn f() {}",
+    ] {
+        lang_2040::blaze_nodes(src, |_, _| {});
+    }
+    for src in [
+        "struct S(pub(pkg) u32);",
+        "fn f(x: T = value) {}",
+        "fn f(&self.{cache.entry}) {}",
+        "fn f() { let ok = x is Some(v); }",
+        "unsafe(ffi) fn inner() {}",
+        "fn f() { unsafe(ptr) {} }",
+        "type Positive = i32 where self > 0;",
+    ] {
+        let input = LexedStr::new(Edition::Edition2024, src).to_input(Edition::Edition2024);
+        let output = TopEntryPoint::SourceFile.parse(input.tokens().with_extensions(Extensions::NONE));
+        assert!(output.iter().any(|step| matches!(step, Step::Error { .. })), "{src}");
+    }
+}
+
+#[test]
+fn tuple_field_is_can_name_a_type_or_start_a_refinement() {
+    use crate::SyntaxKind::{MACRO_TYPE, PAREN_TYPE, PATH_TYPE, PATTERN_TYPE, VISIBILITY_INNER};
+
+    for &(source, expected) in crate::grammar::TUPLE_FIELD_IS_CASES {
+        let mut nodes = Vec::new();
+        lang_2040::blaze_nodes(source, |parents, kind| {
+            if kind == PAREN_TYPE {
+                assert_eq!(parents.last(), Some(&PATTERN_TYPE), "{source}");
+            }
+            if matches!(kind, VISIBILITY_INNER | PATTERN_TYPE | PAREN_TYPE | PATH_TYPE | MACRO_TYPE) {
+                nodes.push(kind);
+            }
+        });
+        assert_eq!(nodes, expected, "{source}");
+    }
+}
+
+fn check_blaze_error(text: &str) {
+    let mut rejected = false;
+    lang_2040::blaze_steps(text, |step| rejected |= matches!(step, crate::StrStep::Error { .. }));
+    assert!(rejected, "{text}");
+}
+
+#[test]
+fn is_patterns_leave_joint_inequality_to_the_binary_expression() {
+    for (source, pattern) in [
+        ("fn f() { let ok = x is E::A != flag; }", "PATH_PAT"),
+        ("fn f() { let ok = x is Foo != bar; }", "IDENT_PAT"),
+    ] {
+        let tree = lang_2040::blaze_lines(source);
+        for node in ["BIN_EXPR", "LET_EXPR", "NEQ \"!=\""] {
+            assert_eq!(tree.iter().filter(|line| *line == node).count(), 1, "{tree:#?}");
+        }
+        assert!(has_run(&tree, &["IS_KW \"is\"", "WHITESPACE \" \"", pattern]), "{tree:#?}");
+        assert!(!tree.iter().any(|line| line == "MACRO_PAT"));
+    }
+}
+
+#[test]
+fn inclusive_is_ranges_require_an_upper_bound() {
+    for range in ["1..=", "1...", "..="] {
+        for expression in [format!("(x is {range})"), format!("x is {range} || ready")] {
+            let source = format!("fn f() {{ let ok = {expression}; }}");
+            let mut errors = Vec::new();
+            lang_2040::blaze_steps(&source, |step| {
+                if let crate::StrStep::Error { msg, .. } = step {
+                    errors.push(msg.to_owned());
+                }
+            });
+            assert_eq!(errors, ["expected an upper bound for an inclusive range pattern"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn return_type_ranges_leave_clauses_and_bodies_to_the_function() {
+    use crate::SyntaxKind::{
+        self, BLOCK_EXPR, EFFECT_ROW, FN, IDENT_PAT, LITERAL_PAT, PATH_PAT, RANGE_PAT, SPEC_CLAUSE,
+        USING_CLAUSE,
+    };
+
+    let cases: &[(&str, &[SyntaxKind], &[SyntaxKind])] = &[
+        ("fn f() -> (u32) is 1.. using () { 1 }", &[LITERAL_PAT], &[USING_CLAUSE, BLOCK_EXPR]),
+        (
+            "fn f<E>() -> (u32) is 1..=LIMIT ! E { 1 }",
+            &[LITERAL_PAT, IDENT_PAT],
+            &[EFFECT_ROW, BLOCK_EXPR],
+        ),
+        (
+            "fn f<E>() -> (u32) is 1..=m::LIMIT ! E { 1 }",
+            &[LITERAL_PAT, PATH_PAT],
+            &[EFFECT_ROW, BLOCK_EXPR],
+        ),
+        ("fn f() -> u32 is 1.. using {} { 1 }", &[LITERAL_PAT], &[USING_CLAUSE, BLOCK_EXPR]),
+        (
+            "fn f() -> u32 is 1.. using {} ! {} { 1 }",
+            &[LITERAL_PAT],
+            &[USING_CLAUSE, EFFECT_ROW, BLOCK_EXPR],
+        ),
+        ("fn f() -> u32 is 1..using {}", &[LITERAL_PAT, IDENT_PAT], &[BLOCK_EXPR]),
+        ("fn f() -> u32 is 1..using { 1 }", &[LITERAL_PAT, IDENT_PAT], &[BLOCK_EXPR]),
+        ("fn f() -> u32 is 1..using::MAX { 1 }", &[LITERAL_PAT, PATH_PAT], &[BLOCK_EXPR]),
+        ("fn f() -> u32 is 1..requires::MAX { 1 }", &[LITERAL_PAT, PATH_PAT], &[BLOCK_EXPR]),
+        (
+            "fn f() -> u32 is 1..requires using cap: Cap { 1 }",
+            &[LITERAL_PAT, IDENT_PAT],
+            &[USING_CLAUSE, BLOCK_EXPR],
+        ),
+        (
+            "fn f() -> u32 is 1..requires using (cap: Cap) { 1 }",
+            &[LITERAL_PAT, IDENT_PAT],
+            &[USING_CLAUSE, BLOCK_EXPR],
+        ),
+        (
+            "fn f() -> u32 is 1..requires using { cap: Cap } { 1 }",
+            &[LITERAL_PAT, IDENT_PAT],
+            &[USING_CLAUSE, BLOCK_EXPR],
+        ),
+        (
+            "fn f() -> u32 is 1..requires using {} { 1 }",
+            &[LITERAL_PAT, IDENT_PAT],
+            &[USING_CLAUSE, BLOCK_EXPR],
+        ),
+        (
+            "fn f() -> u32 is 1..requires using {} / {} { 1 }",
+            &[LITERAL_PAT, IDENT_PAT],
+            &[USING_CLAUSE, EFFECT_ROW, BLOCK_EXPR],
+        ),
+        (
+            "fn f() -> u32 is 1.. requires using() { 1 }",
+            &[LITERAL_PAT],
+            &[SPEC_CLAUSE, BLOCK_EXPR],
+        ),
+        (
+            "fn f() -> u32 is 1..requires / {} { 1 }",
+            &[LITERAL_PAT, IDENT_PAT],
+            &[EFFECT_ROW, BLOCK_EXPR],
+        ),
+        ("trait Api { fn f() -> u32 is 1..requires; }", &[LITERAL_PAT, IDENT_PAT], &[]),
+        ("fn f() -> u32 is 1.. ensures(true) { 1 }", &[LITERAL_PAT], &[SPEC_CLAUSE, BLOCK_EXPR]),
+        ("fn f() -> (u32) is 1..=LIMIT { 1 }", &[LITERAL_PAT, IDENT_PAT], &[BLOCK_EXPR]),
+    ];
+    for &(source, bounds, siblings) in cases {
+        let mut endpoints = Vec::new();
+        let mut children = Vec::new();
+        lang_2040::blaze_nodes(source, |parents, kind| {
+            if parents.last() == Some(&RANGE_PAT) {
+                endpoints.push(kind);
+            }
+            if matches!(kind, USING_CLAUSE | EFFECT_ROW | SPEC_CLAUSE | BLOCK_EXPR) {
+                assert_eq!(parents.last(), Some(&FN), "{source}");
+                children.push(kind);
+            }
+        });
+        assert_eq!(endpoints, bounds, "{source}");
+        assert_eq!(children, siblings, "{source}");
+    }
+}
+
+#[test]
+fn impl_qualified_path_accepts_a_refined_type_anchor() {
+    for source in ["impl <u8 is 1 as Tr>::Assoc {}", "impl <u8 is ::m::LIMIT as Tr>::Assoc {}"] {
+        let tree = lang_2040::blaze_lines(source);
+        assert!(
+            has_run(&tree, &["TYPE_ANCHOR", "L_ANGLE \"<\"", "PATTERN_TYPE", "PATH_TYPE"]),
+            "{source}: {tree:#?}"
+        );
+        assert!(!tree.iter().any(|line| line == "GENERIC_PARAM_LIST"), "{source}: {tree:#?}");
+    }
+}
+
+#[test]
+fn not_null_requires_a_pattern_type() {
+    for expression in ["p is !null", "p is (!null)", "p is Some(!null)"] {
+        check_blaze_error(&format!("fn f() {{ let ok = {expression}; }}"));
+    }
+    let tree = lang_2040::blaze_lines("fn f(p: *const u8 is !null) {}");
+    assert!(has_run(&tree, &["PATTERN_TYPE", "PTR_TYPE"]), "{tree:#?}");
+    assert!(tree.iter().any(|line| line == "NOT_NULL"), "{tree:#?}");
+}
+
+#[test]
+fn direct_parameter_defaults_belong_to_function_definitions() {
+    for text in [
+        "fn connect(host: Url, timeout: u64 = 5000) {}",
+        "trait Api { fn connect(&self, timeout: u64 = choose(1, 2)); }",
+        "fn f(x: u32 where x >= 1 = 4, y: u32 = { 2 + 3 }) {}",
+        "fn f(#[attr] comptime x: usize = 3) {}",
+    ] {
+        let tree = lang_2040::blaze_lines(text);
+        assert!(tree.iter().any(|line| line == "PARAM"), "{text}: {tree:#?}");
+        assert!(tree.iter().any(|line| line == "EQ \"=\""), "{text}: {tree:#?}");
+    }
+    for text in [
+        "fn f(x: i32 = ) {}",
+        "fn f(x: i32 = , y: i32) {}",
+        "fn f(self: T = value) {}",
+        "fn f(_: T = value) {}",
+        "fn f((x, y): Pair = value) {}",
+        "fn f(args: ... = value) {}",
+        "type F = fn(x: u32 = 1);",
+        "fn f() { let c = |x: u32 = 1| x; }",
+    ] {
+        check_blaze_error(text);
+    }
+}
+
+#[test]
+fn receiver_view_projections_are_single_field_names() {
+    for receiver in [
+        "&self.{a, b}",
+        "&mut self.{cache, names}",
+        "&'a mut self.{.. - cache.entries - names.first}",
+        "&self.{cache.entries, mut names.first}",
+    ] {
+        let tree = lang_2040::blaze_lines(&format!("fn f<'a>({receiver}) {{}}"));
+        assert_eq!(tree.iter().filter(|line| *line == "NAME_REF").count(), 2, "{tree:#?}");
+        if receiver.contains("cache.entries") {
+            assert!(has_run(&tree, &["NAME_REF", "IDENT \"cache\"", "DOT \".\"", "IDENT \"entries\""]));
+        }
+    }
+    check_blaze_error("fn f(&self.{cache.}) {}");
+}
+
 const LABELED_LOOP_IN_BREAK: &str = "parentheses are required around this expression to avoid confusion with a labeled break expression";
 
 /// rustc's `parse_expr_break`: the labeled loop is the value of an unlabeled `break`, with

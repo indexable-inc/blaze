@@ -318,11 +318,13 @@ fn not_a_qualified_path<S: Sink>(p: &Parser<'_, S>) -> bool {
     // we disambiguate it in favor of generics (`impl<T> ::absolute::Path<T> { ... }`)
     // because this is what almost always expected in practice, qualified paths in impls
     // (`impl <Type>::AssocTy { ... }`) aren't even allowed by type checker at the moment.
-    if [POUND, R_ANGLE, CONST_KW].contains(&p.nth(1)) {
-        return true;
-    }
-    ([LIFETIME_IDENT, IDENT].contains(&p.nth(1)))
-        && ([R_ANGLE, COMMA, COLON, EQ].contains(&p.nth(2)))
+    // Both `<out T>` and `<u8 is 1 as Tr>` start with two identifiers.
+    let after_name = |n| {
+        matches!(p.nth(n), R_ANGLE | COMMA | EQ) || (p.nth(n) == COLON && !p.nth_at(n, COLON2))
+    };
+    [POUND, R_ANGLE, CONST_KW].contains(&p.nth(1))
+        || (generic_params::variance(p, 1) && after_name(3))
+        || ([LIFETIME_IDENT, IDENT].contains(&p.nth(1)) && after_name(2))
 }
 
 // test_err impl_type
@@ -360,6 +362,30 @@ mod tests {
             StrStep::Exit => {}
         });
         (tree, errors)
+    }
+
+    #[test]
+    fn modified_generic_parameters_keep_their_names_and_node_kinds() {
+        for (src, types, constants) in [
+            ("struct Map<out K: Eq, in I, inv V = ()>;", 3, 0),
+            ("struct Buf<#[a] comptime A: Align, comptime N: usize = 4>;", 0, 2),
+            ("fn f<comptime, out, inv>() {}", 3, 0),
+            ("fn f<comptime: T, out: T, inv: T>() {}", 3, 0),
+            ("impl<comptime N: Align> Buf<N> {}", 0, 1),
+            ("impl<out T> Box<T> {}", 1, 0),
+            ("impl<in T> Sink<T> {}", 1, 0),
+            ("impl<inv T> Cell<T> {}", 1, 0),
+        ] {
+            let (tree, errors) = parse_with_extensions(src, Edition::Edition2024, Extensions::ALL_BLAZE);
+            assert!(errors.is_empty(), "{src}: {errors:?}");
+            assert_eq!(tree.iter().filter(|s| s.as_str() == "TYPE_PARAM").count(), types, "{src}");
+            assert_eq!(tree.iter().filter(|s| s.as_str() == "CONST_PARAM").count(), constants, "{src}");
+        }
+        // Source-aware lowering validates the spelling of a modifier.
+        for src in ["struct S<inv T>;", "struct S<out T>;", "struct S<in T>;", "struct S<comptime N: T>;"] {
+            let (_, errors) = parse_with_extensions(src, Edition::Edition2024, Extensions::NONE);
+            assert!(!errors.is_empty(), "{src}");
+        }
     }
 
     #[test]

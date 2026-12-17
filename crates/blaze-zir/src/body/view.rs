@@ -6,11 +6,12 @@ pub use blaze_surface::Range;
 
 use crate::{Guarded, scratch::guard};
 use crate::body::form::{
-    Attr, AttrMeta, BadRow, CallArgLabel, CfgRead, ConstIdx, Diag, EffectEntry, EffectRowRef, Expr,
-    ExprId, FmtPiece, FnMode, FormatArgs, GenericArg, LangItem, List, LocalItem, MachineItem, MachineState,
+    Attr, AttrMeta, BadRow, CallArgLabel, CallableCapture, CfgRead, ConstIdx, Diag, EffectEntry,
+    EffectRowRef, Expr, ExprId, FmtPiece, FnMode, FormatArgs, GenericArg, GenericParam, LangItem,
+    List, LocalItem, MachineItem, MachineState,
     MachineTransition, MacroCall, NONE, Name, NameIdx, Node, Pat, PatId, PathIdx, PathRef,
     RefinementPred, RowIdx, Scope, ScopeId, SegKind, Segment, Stmt, StmtId, TypeId, TypeRef,
-    Unhandled, Variant, ViewClause, ViewField, Vis, unopt,
+    TypeParamVariance, Unhandled, UnionLiteral, UnsafeHazards, Variant, ViewClause, ViewField, Vis, unopt,
 };
 
 /// The number of words in the in-memory item head.
@@ -41,6 +42,9 @@ pub mod head {
     pub const TY: usize = 12;
     /// Rows of `Field` (struct, union) or `Variant` (enum).
     pub const FIELDS: usize = 13;
+    /// In function bodies only, retain the positional parameter rows alongside the
+    /// pattern ids in PARAMS. Function bodies never carry struct or enum fields.
+    pub(crate) const BODY_PARAM_ROWS: usize = FIELDS;
     /// `Shape` of a struct.
     pub const SHAPE: usize = 15;
     /// Rows of `Bound`: supertraits, an associated type's or a trait alias's bounds.
@@ -832,6 +836,46 @@ impl<'b> ZirBodyView<'b> {
         LocalItem::decode(n, self.lens)
     }
 
+    /// Positional parameter rows, including a receiver and excluding `using` capabilities.
+    /// The body's PARAMS list still indexes pattern ids for body consumers.
+    pub fn fn_param_rows(&self) -> Option<List> {
+        if self.head_opt(head::SYNTAX)? != u32::from(u16::from(parser::SyntaxKind::FN)) {
+            return None;
+        }
+        let mut list = match self.head_opt(head::MODE)? {
+            0 => self.list(head::PARAMS),
+            1 => self.list(head::BODY_PARAM_ROWS),
+            2.. => return None,
+        };
+        let Ok(rows) = self.rows(list) else { return None };
+        let mut positional = 0u32;
+        for &row in rows {
+            let Ok(param) = crate::body::Param::decode(row) else { return None };
+            if param.is_using {
+                break;
+            }
+            positional = positional.checked_add(1)?;
+        }
+        list.len = positional;
+        Some(list)
+    }
+
+    /// Source of a parameter default in either a signature or a body.
+    /// Defaults are independent of the callee's executable expression tree.
+    pub fn param_default(&self, param: crate::body::ParamIdx) -> Option<BodyRange> {
+        let Ok(row) = self.row(param) else { return None };
+        let Ok(decoded) = crate::body::Param::decode(row) else { return None };
+        if !decoded.flags.contains(crate::body::ParamFlags::HAS_DEFAULT) {
+            return None;
+        }
+        let Ok(Pat::Bind { name, .. }) = self.pat(decoded.pat?) else { return None };
+        if self.name(name).is_err() || decoded.ty.is_some_and(|ty| self.ty(ty).is_err()) {
+            return None;
+        }
+        let Ok(range) = self.const_range(ConstIdx(row.c)) else { return None };
+        (!range.is_empty() && self.text_at(range).is_ok()).then_some(range)
+    }
+
     pub fn view_clause(&self, r: RowIdx) -> Result<ViewClause, BadRow> {
         ViewClause::decode(self.row(r)?)
     }
@@ -841,11 +885,61 @@ impl<'b> ZirBodyView<'b> {
     }
 
     pub fn effect_row(&self, r: RowIdx) -> Result<EffectRowRef, BadRow> {
-        EffectRowRef::decode(self.row(r)?)
+        let node = self.row(r)?;
+        let row = EffectRowRef::decode(node)?;
+        let mut tail = false;
+        for &entry in self.rows(row.entries)? {
+            let effect = self.effect_entry(entry)?;
+            if tail {
+                return Err(BadRow { column: "effect row tail", tag: node.tag });
+            }
+            self.name(effect.name)?;
+            tail = effect.kind == crate::body::EffectEntryKind::RowVar;
+        }
+        if row.is_var && !tail {
+            return Err(BadRow { column: "effect row variable", tag: node.tag });
+        }
+        Ok(row)
     }
 
     pub fn effect_entry(&self, n: Node) -> Result<EffectEntry, BadRow> {
         EffectEntry::decode(n)
+    }
+
+    /// Capture on a callable type. A bare fn pointer yields `Some(CallableCapture::None)`.
+    /// Non-callable and malformed rows yield `None`.
+    pub fn fn_ptr_capture(&self, ty: TypeId) -> Option<CallableCapture> {
+        let Ok(node) = at("types", self.types, ty.0) else { return None };
+        let Ok(TypeRef::FnPtr { params, ret, effects, .. }) = TypeRef::decode(node, self.lens)
+        else { return None };
+        let Ok(parameters) = self.rows(params) else { return None };
+        for &row in parameters {
+            let Ok(param) = crate::body::Param::decode(row) else { return None };
+            if !param.variadic || param.ty.is_some() {
+                let Some(param_ty) = param.ty else { return None };
+                if self.ty(param_ty).is_err() {
+                    return None;
+                }
+            }
+        }
+        if ret.is_some_and(|t| self.ty(t).is_err())
+            || effects.is_some_and(|id| self.effect_row(id).is_err())
+        {
+            return None;
+        }
+        CallableCapture::decode(node.flags)
+    }
+
+    /// Effect row attached to a parenthesized path segment like `FnMut(A) -> B / e`.
+    /// Pass a segment from [`Self::segments`]. Ordinary segments have no row.
+    pub fn callable_path_effect_row(&self, segment: Node) -> Result<Option<EffectRowRef>, BadRow> {
+        Segment::decode(segment)?;
+        let Some(index) = unopt(segment.f) else { return Ok(None) };
+        let row = self.effect_row(RowIdx(index))?;
+        if !row.is_slash {
+            return Err(BadRow { column: "callable path effects", tag: segment.tag });
+        }
+        Ok(Some(row))
     }
 
     /// Explicit `/` or `!` effect row on a `fn` signature, if present.
@@ -1002,7 +1096,51 @@ fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], 
     all.get(start..end).ok_or(bad)
 }
 
+/// The written parts of `scrutinee is pat`, independent of its lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsPatternExpr {
+    pub scrutinee: ExprId,
+    pub pat: PatId,
+    pub in_condition_chain: bool,
+}
+
 impl<'b> ZirBodyView<'b> {
+    /// Check provenance, both child references and the synthetic arm shape.
+    /// Ordinary lets and matches never report `is` even with identical children.
+    pub fn is_pattern_expr(&self, expr: ExprId) -> Option<IsPatternExpr> {
+        use super::form::{Arm, IS_PATTERN, Lit};
+
+        let row = self.exprs.get(crate::wide(expr.0))?;
+        if row.flags & IS_PATTERN == 0 {
+            return None;
+        }
+        let Ok(value) = Expr::decode(*row) else { return None };
+        let parts = if let Expr::Let { pat, init } = value {
+            IsPatternExpr { scrutinee: init, pat, in_condition_chain: true }
+        } else if let Expr::Match { scrutinee, arms, .. } = value {
+            let Ok([a, b]) = self.rows(arms) else { return None };
+            let (Ok(yes), Ok(no)) = (Arm::decode(*a), Arm::decode(*b)) else { return None };
+            if yes.body.0 >= expr.0 || no.body.0 >= expr.0
+                || yes.guard.is_some() || no.guard.is_some()
+                || yes.encode() != *a || no.encode() != *b
+                || *self.pats.get(crate::wide(no.pat.0))? != Pat::Wild.encode()
+                || *self.exprs.get(crate::wide(yes.body.0))? != Expr::Lit(Lit::Bool(true)).encode()
+                || *self.exprs.get(crate::wide(no.body.0))? != Expr::Lit(Lit::Bool(false)).encode()
+            {
+                return None;
+            }
+            IsPatternExpr { scrutinee, pat: yes.pat, in_condition_chain: false }
+        } else {
+            return None;
+        };
+        if parts.scrutinee.0 >= expr.0 || matches!(self.expr(parts.scrutinee), Err(_) | Ok(Expr::Missing))
+            || matches!(self.pat(parts.pat), Err(_) | Ok(Pat::Missing))
+        {
+            return None;
+        }
+        Some(parts)
+    }
+
     pub fn expr(&self, e: ExprId) -> Result<Expr, BadRow> {
         Expr::decode(at("exprs", self.exprs, e.0)?)
     }
@@ -1019,8 +1157,52 @@ impl<'b> ZirBodyView<'b> {
         TypeRef::decode(at("types", self.types, t.0)?, self.lens)
     }
 
+    /// Literal members in source order. Their positions count ordinary types
+    /// too, so callers can interleave them with the ids of [`TypeRef::Union`].
+    pub fn union_literal_members(
+        &self,
+        ty: TypeId,
+    ) -> Result<impl ExactSizeIterator<Item = Result<UnionLiteral, BadRow>> + 'b, BadRow> {
+        let node = at("types", self.types, ty.0)?;
+        let bad = BadRow { column: "union literals", tag: node.tag };
+        let TypeRef::Union(types) = TypeRef::decode(node, self.lens)? else { return Err(bad) };
+        let ids = self.ids(types)?;
+        let members = List { start: node.c, len: node.d };
+        let rows = self.rows(members)?;
+        let ranges = slice("row_ranges", self.row_ranges, members)?;
+        let union = self.type_range(ty)?.raw();
+        let lens = self.lens;
+        let mut next = 0;
+        let mut start = union.start;
+        Ok(rows.iter().zip(ranges).enumerate().map(move |(i, (&row, &range))| {
+            let member = UnionLiteral::decode(row, BodyRange::new(range, lens))?;
+            let preceding = crate::wide(member.position).checked_sub(i).ok_or(bad)?;
+            if preceding > ids.len() || member.position < next
+                || range.start < start || range.start >= range.end || range.end > union.end
+            {
+                return Err(bad);
+            }
+            next = member.position.checked_add(1).ok_or(bad)?;
+            start = range.end;
+            Ok(member)
+        }))
+    }
+
     pub fn path(&self, p: PathIdx) -> Result<PathRef, BadRow> {
         PathRef::decode(at("paths", self.paths, p.0)?)
+    }
+
+    /// Written or inferred variance for a type parameter. Other rows have no variance.
+    pub fn generic_param_variance(&self, param: RowIdx) -> Option<TypeParamVariance> {
+        let Ok(row) = self.row(param) else { return None };
+        let Ok(GenericParam::Type { name, bounds, default, attrs }) = GenericParam::decode(row)
+            else { return None };
+        if self.name(name).is_err() || self.rows(bounds).is_err() || self.rows(attrs).is_err()
+            || default.is_some_and(|ty| self.ty(ty).is_err())
+        {
+            return None;
+        }
+        TypeParamVariance::from_type_tag(row.flags)
     }
 
     pub fn row(&self, r: RowIdx) -> Result<Node, BadRow> {
@@ -1086,6 +1268,31 @@ impl<'b> ZirBodyView<'b> {
 
     pub fn fn_mode(&self) -> FnMode {
         super::machine::sig::fn_mode(self.head.get(head::FLAGS).copied().unwrap_or(NONE))
+    }
+
+    /// Hazard provenance of an unsafe function, in either lowering mode.
+    pub fn fn_hazards(&self) -> Option<UnsafeHazards> {
+        use super::machine::sig;
+        let flags = self.head_opt(head::FLAGS)?;
+        if self.head_opt(head::SYNTAX)? != u32::from(u16::from(parser::SyntaxKind::FN))
+            || flags & (sig::SAFE | sig::UNSAFE) != sig::UNSAFE
+        {
+            return None;
+        }
+        UnsafeHazards::decode((flags & sig::HAZARD_MASK) >> sig::HAZARD_SHIFT)
+    }
+
+    /// Ordinary blocks and malformed rows have no unsafe provenance.
+    pub fn block_hazards(&self, expr: ExprId) -> Option<UnsafeHazards> {
+        let row = *self.exprs.get(crate::wide(expr.0))?;
+        let Ok(Expr::Block { kind: crate::body::BlockKind::Unsafe, stmts, tail, scope }) =
+            Expr::decode(row) else { return None };
+        if self.scope(scope).is_err() || self.ids(stmts).is_err()
+            || tail.is_some_and(|id| id == expr || self.expr(id).is_err())
+        {
+            return None;
+        }
+        UnsafeHazards::block_payload(row.e)
     }
 
     /// ZirBody `requires(...)` precondition expression ids for a function body.
@@ -1239,9 +1446,36 @@ impl<'b> ZirBodyView<'b> {
     /// The item's visibility as written (`head::VIS`: a signature's; `Private` when none is
     /// written, and for a record with no item).
     pub fn vis(&self) -> Vis {
-        let Some([code, path, ..]) = self.head.get(head::VIS..) else { return Vis::Private };
-        let Ok(code) = u16::try_from(*code) else { return Vis::Private };
+        self.item_visibility().map_or(Vis::Private, |(vis, _)| vis)
+    }
+
+    fn item_visibility(&self) -> Option<(Vis, bool)> {
+        let [code, path, ..] = self.head.get(head::VIS..)? else { return None };
+        let Ok(code) = u16::try_from(*code) else { return None };
         Vis::decode(code, *path)
+    }
+
+    /// Whether the item spells `pub(pkg)`. Lowering records this before stripping
+    /// raw identifier prefixes. Both `pub(r#pkg)` and `pub(in pkg)` are path
+    /// restrictions here. Use the outline for the missing `in` distinction.
+    pub fn vis_is_pkg(&self) -> Option<bool> {
+        let (vis, package) = self.item_visibility()?;
+        self.checked_package(vis, package)
+    }
+
+    /// The same distinction for a field row, including tuple fields.
+    pub fn field_vis_is_pkg(&self, n: Node) -> Option<bool> {
+        let Ok((vis, package)) = crate::body::form::Field::visibility(n) else { return None };
+        self.checked_package(vis, package)
+    }
+
+    fn checked_package(&self, vis: Vis, package: bool) -> Option<bool> {
+        if let Vis::In(path) = vis {
+            if self.path(path).is_err() {
+                return None;
+            }
+        }
+        Some(package)
     }
 
     /// Whether the item's own `cfg` turned it off.
@@ -1253,7 +1487,111 @@ impl<'b> ZirBodyView<'b> {
 #[cfg(test)]
 mod tests {
     use super::{BadRow, Columns, FnResultError, GenericArg, TextAt, TypeId, head, idx};
-    use crate::body::{Edition, NoModule, TestCfg, lower_body, lower_signature};
+    use crate::body::{
+        Edition, NoModule, TestCfg, lower_body, lower_body_with_extensions, lower_signature,
+        lower_signature_with_extensions,
+    };
+    use parser::Extensions;
+
+    #[test]
+    fn signature_metadata_rejects_mismatched_rows() -> Result<(), &'static str> {
+        use crate::body::{CallableCapture, GenericParam, Param, RowIdx, TypeRef, NONE};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn f<'a, out T, comptime N: usize>(x: fn[move](T) = fallback) {}";
+        let mut sig = lower_signature_with_extensions(src, Edition::E2024, Extensions::ALL_BLAZE, &mut TestCfg, alloc)
+            .map_err(|_| "lower signature metadata")?;
+        let param = RowIdx(sig.view().list(head::PARAMS).start);
+        let row = sig.view().row(param).map_err(|_| "parameter row")?;
+        let decoded = Param::decode(row).map_err(|_| "parameter")?;
+        assert!(sig.view().param_default(param).is_some());
+        assert_eq!(decoded.lifetime, None);
+        for flags in [row.flags | 1, row.flags | 2, row.flags | (1 << 4)] {
+            assert!(Param::decode(super::Node { flags, ..row }).is_err());
+        }
+        assert!(Param::decode(super::Node { c: NONE, ..row }).is_err());
+        let slot = sig.columns.buffers.0.rows.get_mut(crate::wide(param.0)).ok_or("param")?;
+        slot.c = NONE - 1;
+        assert_eq!(sig.view().param_default(param), None);
+
+        let ty = decoded.ty.ok_or("fn pointer")?;
+        let Ok(TypeRef::FnPtr { params, .. }) = sig.view().ty(ty) else { return Err("fn pointer type") };
+        assert_eq!(sig.view().fn_ptr_capture(ty), Some(CallableCapture::Move));
+        let index = crate::wide(params.start);
+        let slot = sig.columns.buffers.0.rows.get_mut(index).ok_or("pointer parameter")?;
+        let original = slot.b;
+        slot.b = NONE;
+        assert_eq!(sig.view().fn_ptr_capture(ty), None);
+        let slot = sig.columns.buffers.0.rows.get_mut(index).ok_or("pointer parameter")?;
+        slot.b = NONE - 1;
+        assert_eq!(sig.view().fn_ptr_capture(ty), None);
+        sig.columns.buffers.0.rows.get_mut(index).ok_or("restore pointer parameter")?.b = original;
+        assert_eq!(sig.view().fn_ptr_capture(ty), Some(CallableCapture::Move));
+        let slot = sig.columns.buffers.0.types.get_mut(crate::wide(ty.0)).ok_or("type")?;
+        slot.flags |= 1 << 14;
+        assert!(sig.view().ty(ty).is_err());
+        assert_eq!(sig.view().fn_ptr_capture(ty), None);
+
+        let generics = sig.view().list(head::GENERICS);
+        let lifetime = sig.view().row(RowIdx(generics.start)).map_err(|_| "lifetime row")?;
+        assert!(matches!(GenericParam::decode(lifetime), Ok(GenericParam::Lifetime { .. })));
+        assert!(GenericParam::decode(super::Node { flags: 1 << 8, ..lifetime }).is_err());
+        let constant = RowIdx(generics.start.checked_add(2).ok_or("generic offset")?);
+        let slot = sig.columns.buffers.0.rows.get_mut(crate::wide(constant.0)).ok_or("const")?;
+        assert!(matches!(GenericParam::decode(*slot), Ok(GenericParam::Const { .. })));
+        slot.flags |= 1 << 8;
+        assert!(GenericParam::decode(*slot).is_err());
+        assert_eq!(sig.view().generic_param_variance(constant), None);
+        Ok(())
+    }
+
+    #[test]
+    fn package_marker_requires_crate_visibility() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut sig = lower_signature_with_extensions(
+            "pub(pkg) struct S(pub(pkg) u8);", Edition::E2024, Extensions::ALL_BLAZE, &mut TestCfg, alloc,
+        ).map_err(|_| "lower package visibility")?;
+        let view = sig.view();
+        assert_eq!(view.vis_is_pkg(), Some(true));
+        let &[mut field] = view.rows(view.list(head::FIELDS)).map_err(|_| "field rows")?
+            else { return Err("expected one field") };
+        assert_eq!(view.field_vis_is_pkg(field), Some(true));
+        field.flags = (1 << 4) | 1;
+        assert!(crate::body::Field::decode(field).is_err());
+        assert_eq!(view.field_vis_is_pkg(field), None);
+        sig.columns.head[head::VIS] = u32::from(field.flags);
+        assert_eq!(sig.view().vis_is_pkg(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn body_metadata_rejects_bad_hazards_and_is_arms() -> Result<(), &'static str> {
+        use crate::body::{ExprId, machine::sig};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "unsafe(ffi) fn f() { unsafe(ptr) { x is Some(v) } }";
+        let mut body = lower_body_with_extensions(
+            src, Edition::E2024, Extensions::ALL_BLAZE, &mut TestCfg, &mut NoModule, alloc,
+        )
+            .map_err(|_| "lower body metadata")?;
+        let view = body.view();
+        assert!(view.fn_hazards().is_some());
+        let block = (0..idx(view.exprs.len())).map(ExprId)
+            .find(|id| view.block_hazards(*id).is_some()).ok_or("unsafe block")?;
+        let boolean = (0..idx(view.exprs.len())).map(ExprId)
+            .find(|id| view.is_pattern_expr(*id).is_some()).ok_or("is match")?;
+        let flags = view.head[head::FLAGS] & !sig::HAZARD_MASK;
+        for invalid in [1, 0x100, 0x201, 0x300] {
+            body.columns.head[head::FLAGS] = flags | (invalid << sig::HAZARD_SHIFT);
+            assert_eq!(body.view().fn_hazards(), None);
+            body.columns.buffers.0.exprs.get_mut(block.ix()).ok_or("block")?.e = invalid;
+            assert!(body.view().expr(block).is_err());
+            assert_eq!(body.view().block_hazards(block), None);
+        }
+        body.columns.buffers.0.exprs.get_mut(boolean.ix()).ok_or("match")?.c = 1;
+        assert_eq!(body.view().is_pattern_expr(boolean), None);
+        Ok(())
+    }
 
     #[test]
     fn result_error_rejects_invalid_ok_type_id() -> Result<(), &'static str> {

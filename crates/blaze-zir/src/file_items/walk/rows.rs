@@ -1032,13 +1032,19 @@ impl Rows<'_, '_, '_> {
                 continue;
             }
             if matches!(c.kind, VISIBILITY | RENAME) {
-                self.record((c.start, c.end));
                 if c.kind == VISIBILITY {
-                    let tokens = &self.s.tokens;
-                    o.visibility = Some(crate::written_visibility(tokens.len(), |at| {
-                        tokens.get(at).map_or((EOF, Range::new(0, 0)), |token| (token.kind, token.range))
-                    }));
+                    let span = wide(c.start)..wide(c.end);
+                    let Some((visibility, _)) = self.words.get(span.clone()).zip(self.ranges.get(span))
+                        .and_then(|(words, ranges)| crate::outline::visibility_from_words(
+                            self.text.as_bytes(), self.out.extensions, words, ranges,
+                        ))
+                    else {
+                        self.failed = true;
+                        break;
+                    };
+                    o.visibility = Some(visibility);
                 } else {
+                    self.record((c.start, c.end));
                     o.rename = rename_of(&self.s.tokens);
                 }
                 o.head_start = o.head_start.or(head);

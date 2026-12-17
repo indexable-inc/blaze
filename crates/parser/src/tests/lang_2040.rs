@@ -9,7 +9,7 @@
 use super::{clean, has_run, parse_lines};
 use crate::{Edition, Extensions, LexedStr, OutlineStrStep, StrStep, SyntaxKind, TopEntryPoint};
 
-fn blaze_steps(text: &str, mut visit: impl FnMut(StrStep<'_>)) {
+pub(super) fn blaze_steps(text: &str, mut visit: impl FnMut(StrStep<'_>)) {
     let lexed = LexedStr::new(Edition::CURRENT, text);
     assert!(lexed.errors().next().is_none(), "{text}");
     let input = lexed.to_input(Edition::CURRENT);
@@ -64,7 +64,7 @@ fn result_error_arguments_and_sibling_clauses() {
     }
 }
 
-fn blaze_lines(text: &str) -> Vec<String> {
+pub(super) fn blaze_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     blaze_steps(text, |step| match step {
         StrStep::Enter { kind } => lines.push(format!("{kind:?}")),
@@ -73,6 +73,53 @@ fn blaze_lines(text: &str) -> Vec<String> {
         StrStep::Exit => {}
     });
     lines
+}
+
+#[test]
+fn unsafe_scopes_are_direct_function_and_block_children() {
+    use crate::SyntaxKind::{BLOCK_EXPR, FN, IDENT};
+    let mut names = Vec::new();
+    let mut parents = Vec::new();
+    blaze_steps(
+        "unsafe(ffi) fn call() { unsafe(bounds | ptr) {} unsafe(ptr, ffi) {} }",
+        |step| match step {
+            StrStep::Enter { kind } => parents.push(kind),
+            StrStep::Exit => assert!(parents.pop().is_some()),
+            StrStep::Token { kind: IDENT, text } if matches!(parents.last(), Some(&FN) | Some(&BLOCK_EXPR)) => {
+                names.push((parents.last().copied(), text.to_owned()));
+            }
+            StrStep::Token { .. } => {}
+            StrStep::Error { msg, pos } => panic!("{pos}: {msg}"),
+        },
+    );
+    assert_eq!(names, [
+        (Some(FN), "ffi".to_owned()),
+        (Some(BLOCK_EXPR), "bounds".to_owned()),
+        (Some(BLOCK_EXPR), "ptr".to_owned()),
+        (Some(BLOCK_EXPR), "ptr".to_owned()),
+        (Some(BLOCK_EXPR), "ffi".to_owned()),
+    ]);
+    for src in [
+        "unsafe trait T {} unsafe impl T for S {}",
+        "unsafe extern \"C\" { fn foreign(); }",
+        "unsafe fn f(p: unsafe fn()) { unsafe { p(); } }",
+        "pure unsafe(ffi) fn f() {}",
+        "fn f() { unsafe(ffi) fn nested() {} let x = unsafe(ptr) { 1 }; }",
+    ] {
+        blaze_nodes(src, |_, _| {});
+    }
+    for src in [
+        "unsafe() fn f() {}",
+        "fn f() { unsafe() {} }",
+        "fn f() { unsafe(ptr || ffi) {} }",
+        "unsafe(ptr,,ffi) fn f() {}",
+        "unsafe(ptr fn f() {}",
+        "fn f() { unsafe(ptr {} }",
+    ] {
+        let mut rejected = false;
+        blaze_steps(src, |step| rejected |= matches!(step, StrStep::Error { .. }));
+        assert!(rejected, "{src}");
+    }
 }
 
 #[test]
@@ -295,6 +342,53 @@ fn generic_refinement_predicates_leave_angle_closers() {
         assert_eq!(tree.iter().filter(|it| *it == "PATTERN_TYPE").count(), 1, "{src}");
         assert_eq!(tree.iter().filter(|it| *it == "BIN_EXPR").count(), 1, "{src}");
     }
+}
+
+#[test]
+fn alias_predicates_and_generic_bounds_have_distinct_parents() {
+    use SyntaxKind::{PATTERN_TYPE, REFINED_TYPE, TYPE_ALIAS, WHERE_CLAUSE};
+    for (src, expected) in [
+        ("type Positive = i32 where self > 0;", REFINED_TYPE),
+        ("type Enabled = bool where !p;", REFINED_TYPE),
+        ("type Port = u16 where 1 <= p;", REFINED_TYPE),
+        ("type Alias<T> = T where <T as Tr>::Item: Copy;", WHERE_CLAUSE),
+        ("type Port = u16 where p >= 1;", REFINED_TYPE),
+        ("type Port = u16 where |p| p >= 1;", REFINED_TYPE),
+        ("type Port = u16 where p < 1024;", REFINED_TYPE),
+        ("type Port = u16 is where p >= 1;", PATTERN_TYPE),
+        ("type Port = u16 is 1..=65535;", PATTERN_TYPE),
+        ("type Positive = (u32) is 1..;", PATTERN_TYPE),
+        ("type Positive = u32 is 1..;", PATTERN_TYPE),
+        ("type Alias<T> = T where T: Copy;", WHERE_CLAUSE),
+        ("type Alias<'a, T> = &'a T where T: 'a;", WHERE_CLAUSE),
+        ("type Alias<T> = T where for<'a> T: Trait<'a>;", WHERE_CLAUSE),
+        ("type Alias<T> = T where [u8; N]: Sized;", WHERE_CLAUSE),
+        ("type Alias<T> = T where ns::Pair<T, T>: Copy;", WHERE_CLAUSE),
+        ("type Alias<T> where T: Copy = T;", WHERE_CLAUSE),
+    ] {
+        let mut nodes = Vec::new();
+        blaze_nodes(src, |parents, kind| {
+            if matches!(kind, PATTERN_TYPE | REFINED_TYPE | WHERE_CLAUSE) {
+                assert_eq!(parents.last(), Some(&TYPE_ALIAS), "{src}");
+                nodes.push(kind);
+            }
+        });
+        assert_eq!(nodes, [expected], "{src}");
+    }
+}
+
+#[test]
+fn value_unions_preserve_singletons_and_const_arguments() {
+    let tree = blaze_lines(
+        "fn f(x: A | B) -> C | D { let y: i32 | String = x; y } \
+         struct S { v: A | B } enum E { V(1 | -2), W { f: A | B } } \
+         type U = A | B | C; type V = Vec<A | B>; type N = (A | B) | C; \
+         type M = A | 1; type L = Vec<\"a\" | \"b\">; type K = Pair<1, -2>;",
+    );
+    assert_eq!(tree.iter().filter(|it| *it == "UNION_TYPE").count(), 12);
+    assert_eq!(tree.iter().filter(|it| *it == "PATTERN_TYPE").count(), 5);
+    assert_eq!(tree.iter().filter(|it| *it == "CONST_ARG").count(), 2);
+    assert!(has_run(&tree, &["TYPE_ARG", "UNION_TYPE", "PATTERN_TYPE", "LITERAL_PAT"]));
 }
 
 #[test]

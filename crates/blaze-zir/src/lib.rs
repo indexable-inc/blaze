@@ -18,7 +18,10 @@
 extern crate std;
 
 pub mod body;
-pub use body::{FnMode, FnResultError, ZirBody, ZirBodyView};
+pub use body::{
+    CallableCapture, FnMode, FnResultError, GenericParamIdx, IsPatternExpr, ParamIdx,
+    TypeParamVariance, UnsafeHazard, UnsafeHazardSet, UnsafeHazards, ZirBody, ZirBodyView,
+};
 
 pub mod body_paths;
 mod bp_tree;
@@ -85,7 +88,7 @@ pub use header::{
 pub use outline::{
     Bodies, ITEM_DOMAIN, NAMES_DOMAIN, Outline, OutlineErrors, OutlineItem, OutlineScratch, SIGNATURE_DOMAIN,
     SURFACE_DOMAIN, TokensRefused, outline, outline_auto_extensions, outline_fed_by, outline_hashed_by,
-    outline_item, outline_tokens, outline_with, outline_with_extensions, written_visibility,
+    outline_item, outline_tokens, outline_with, outline_with_extensions, visibility_with_source, written_visibility,
 };
 pub use parser::{Edition, Extensions, SyntaxKind, VerificationEnabled, word_kind};
 pub use parallel::OutlinePar;

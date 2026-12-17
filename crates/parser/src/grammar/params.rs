@@ -2,10 +2,10 @@ use crate::grammar::attributes::OUTER_ATTR_FIRST;
 use crate::parser::TraitParamScan;
 
 use super::{
-    Marker, Parser, Sink, TokenSet, attributes, lifetime, patterns, types, uniq, verify,
+    Marker, Parser, Sink, TokenSet, attributes, expressions, lifetime, patterns, types, uniq, verify,
 };
 use crate::SyntaxKind::{
-    AMP, AMP2, BANG, COLON, COLON2, COMMA, COMPTIME_KW, DOT, DOT2, DOT3, EOF, IDENT, INT_NUMBER,
+    AMP, AMP2, BANG, COLON, COLON2, COMMA, COMPTIME_KW, DOT, DOT2, DOT3, EOF, EQ, FLOAT_NUMBER, IDENT, INT_NUMBER,
     LIFETIME_IDENT, L_ANGLE, L_CURLY, L_PAREN, MINUS, MUT_KW, NAME, NAME_REF, PARAM, PARAM_LIST,
     PIPE, R_CURLY, R_PAREN, SELF_KW, SELF_PARAM, UNDERSCORE, UNIQ_KW,
 };
@@ -148,11 +148,24 @@ fn param<S: Sink>(p: &mut Parser<'_, S>, m: Marker, flavor: Flavor, scan: &mut T
                 p.bump_remap(COMPTIME_KW);
             }
             opt_prefix_view_param(p);
-            patterns::pattern(p);
+            let named = patterns::pattern(p) == crate::SyntaxKind::IDENT_PAT;
             if !variadic_param(p) {
                 if p.at(COLON) {
                     types::ascription(p);
                     verify::opt_refinement_clause(p);
+                    if p.blaze_enabled_at(0) && p.eat(EQ) {
+                        if !named {
+                            p.error("a default requires a named parameter");
+                        }
+                        if p.at_ts(expressions::EXPR_FIRST) {
+                            // Defaults belong to the signature, including nested block contents.
+                            p.in_full(|p| {
+                                expressions::expr(p);
+                            });
+                        } else {
+                            p.error("expected expression after `=` in parameter default");
+                        }
+                    }
                 } else {
                     // test_err missing_fn_param_type
                     // fn f(x y: i32, z, t: i32) {}
@@ -323,6 +336,9 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
         }
         self_as_name(p);
         if p.at(DOT) && p.nth_at(1, L_CURLY) {
+            if has_prefix_view {
+                p.error("a receiver may have only one field view");
+            }
             field_view(p);
         }
     }
@@ -406,7 +422,7 @@ pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
             if !p.eat(MUT_KW)
                 && p.at_contextual_kw(UNIQ_KW)
                 && p.uniq_gate(0)
-                && matches!(p.nth(1), IDENT | INT_NUMBER)
+                && at_view_component(p, 1)
             {
                 p.bump_remap(MUT_KW);
             }
@@ -419,10 +435,27 @@ pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
     p.expect_token(R_CURLY);
 }
 
+fn at_view_component<S: Sink>(p: &Parser<'_, S>, offset: usize) -> bool {
+    matches!(p.nth(offset), IDENT | INT_NUMBER)
+        || (p.nth_at(offset, FLOAT_NUMBER) && p.blaze_enabled_at(offset))
+}
+
 fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
-    if p.at(IDENT) || p.at(INT_NUMBER) {
+    if at_view_component(p, 0) {
         let m = p.start();
-        p.bump_any();
+        // Like offset_of, keep `0.1` in the name for the reader to split.
+        // split_float emits FIELD_EXPR nodes, but this whole path is one NAME_REF.
+        loop {
+            let trailing_dot = p.float_ends_in_dot();
+            p.bump_any();
+            if !(trailing_dot || (p.blaze_enabled_at(0) && p.eat(DOT))) {
+                break;
+            }
+            if !at_view_component(p, 0) {
+                p.error("expected a field name after `.` in view type");
+                break;
+            }
+        }
         m.complete(p, NAME_REF);
     } else if matches!(p.current(), R_CURLY | COMMA | EOF) {
         // Leave separators and the closer to the field list, even after a modifier.

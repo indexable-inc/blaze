@@ -400,7 +400,7 @@ fn strip_trailing_expr_semis(parser: &mut blaze_expand::ParserWords<'_>, ranges:
 fn apply(m: &mut Machine<'_, '_, '_, '_>, step: OutlineStep<'_>, at: &mut Toks<'_, '_, '_>) -> Option<()> {
     match step {
         OutlineStep::Step(Step::Token { kind, n_input_tokens }) => {
-            let word = if kind == SyntaxKind::SLASH {
+            let word = if matches!(kind, SyntaxKind::SLASH | SyntaxKind::IDENT) {
                 match &*at {
                     Toks::Supplied { item, pos, .. } => Some(*item.words.get(*pos)?),
                     Toks::Input { marked: Some(words), pos, .. } => Some(*words.get(*pos)?),

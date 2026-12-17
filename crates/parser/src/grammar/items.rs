@@ -275,8 +275,16 @@ pub(super) fn opt_item<S: Sink>(
 
     // test_err unsafe_block_in_mod
     // fn foo(){} unsafe { } fn bar(){}
-    if p.at(UNSAFE_KW) && p.nth(1) != L_CURLY {
+    if p.at(UNSAFE_KW) && p.nth(1) != L_CURLY
+        && (p.nth(1) != L_PAREN || (p.blaze_enabled_at(0) && p.after_paren(1) != L_CURLY))
+    {
         p.eat(UNSAFE_KW);
+        if p.at(L_PAREN) {
+            hazard_list(p);
+            if !p.is_fn_after_modifiers(0) {
+                p.error("expected a function after scoped unsafe");
+            }
+        }
         has_mods = true;
     }
 
@@ -359,6 +367,21 @@ pub(super) fn opt_item<S: Sink>(
         return Err(m);
     }
     Ok(())
+}
+
+/// Direct tokens of an unsafe function or block. The token-only parser cannot
+/// validate names, so lowering checks their spelling against UnsafeHazard.
+pub(super) fn hazard_list<S: Sink>(p: &mut Parser<'_, S>) {
+    p.bump(L_PAREN);
+    loop {
+        if !p.eat(IDENT) {
+            p.error("expected an unsafe hazard name");
+        }
+        if !p.eat(PIPE) && !p.eat(COMMA) {
+            break;
+        }
+    }
+    p.expect_token(R_PAREN);
 }
 
 /// Whether `p` is at `const static {`, blaze's `const static { .. }` block
@@ -478,7 +501,15 @@ fn type_alias<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     // type Foo where Foo: Copy = ();
     generic_params::opt_where_clause(p);
     if p.eat(EQ) {
+        let rhs = p.start();
         types::type_(p);
+        if p.at_alias_refinement() {
+            p.bump(WHERE_KW);
+            p.in_full(expressions::refinement_expr);
+            rhs.complete(p, SyntaxKind::REFINED_TYPE);
+        } else {
+            rhs.abandon(p);
+        }
     }
 
     // test type_item_where_clause

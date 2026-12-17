@@ -5,8 +5,8 @@ use super::{
     expressions, generic_args, items, lifetime, name, name_ref_or_upper_self, paths, types, verify,
 };
 use crate::SyntaxKind::{
-    ASYNC_KW, BANG, BY_KW, COLON, COMMA, CONST_KW, CONST_PARAM, EQ, ERROR, FOR_KW,
-    GENERIC_PARAM_LIST, IDENT, IMPL_KW, LIFETIME_IDENT, LIFETIME_PARAM, L_ANGLE, L_BRACK, L_CURLY,
+    ASYNC_KW, BANG, BY_KW, COLON, COMMA, COMPTIME_KW, CONST_KW, CONST_PARAM, EQ, ERROR, FOR_KW,
+    GENERIC_PARAM_LIST, IDENT, IMPL_KW, IN_KW, LIFETIME_IDENT, LIFETIME_PARAM, L_ANGLE, L_BRACK, L_CURLY,
     L_PAREN, PLUS, QUESTION, R_ANGLE, R_BRACK, R_PAREN, SELF_TYPE_KW, SEMICOLON, SLASH, TILDE,
     TYPE_BOUND, TYPE_BOUND_LIST, TYPE_KW, TYPE_PARAM, USE_BOUND_GENERIC_ARGS, USE_KW, WHERE_CLAUSE,
     WHERE_KW, WHERE_PRED,
@@ -51,15 +51,24 @@ fn generic_param_list_here<S: Sink>(p: &mut Parser<'_, S>) {
     m.complete(p, GENERIC_PARAM_LIST);
 }
 
-const GENERIC_PARAM_FIRST: TokenSet = TokenSet::new(&[IDENT, LIFETIME_IDENT, CONST_KW]);
+const GENERIC_PARAM_FIRST: TokenSet = TokenSet::new(&[IDENT, IN_KW, LIFETIME_IDENT, CONST_KW]);
+
+pub(super) fn comptime_param<S: Sink>(p: &Parser<'_, S>, at: usize) -> bool {
+    p.blaze_enabled_at(at) && p.nth(at) == IDENT && p.nth_at_contextual_kw(at, COMPTIME_KW)
+        && p.nth(at + 1) == IDENT && p.nth(at + 2) == COLON
+}
+
+pub(super) fn variance<S: Sink>(p: &Parser<'_, S>, at: usize) -> bool {
+    p.blaze_enabled_at(at) && matches!(p.nth(at), IN_KW | IDENT) && p.nth(at + 1) == IDENT
+}
 
 fn generic_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> bool {
     if p.at(LIFETIME_IDENT) {
         lifetime_param(p, m);
-    } else if p.at(IDENT) {
-        type_param(p, m);
-    } else if p.at(CONST_KW) {
+    } else if p.at(CONST_KW) || comptime_param(p, 0) {
         const_param(p, m);
+    } else if p.at(IDENT) || variance(p, 0) {
+        type_param(p, m);
     } else {
         m.abandon(p);
         p.err_and_bump("expected generic parameter");
@@ -82,7 +91,9 @@ fn lifetime_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 // test type_param
 // fn f<T: Clone>() {}
 fn type_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    assert!(p.at(IDENT));
+    if variance(p, 0) {
+        p.bump_any();
+    }
     name(p);
     if p.at(COLON) {
         bounds(p);
@@ -99,7 +110,9 @@ fn type_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 // test const_param
 // struct S<const N: u32>;
 fn const_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.bump(CONST_KW);
+    if !p.eat(CONST_KW) {
+        p.bump_remap(COMPTIME_KW);
+    }
     name(p);
     if p.at(COLON) {
         types::ascription(p);

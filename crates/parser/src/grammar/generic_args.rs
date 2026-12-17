@@ -73,6 +73,8 @@ fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         lifetime_arg(p);
     } else if kind == L_CURLY && types::at_record_type_arg(p) {
         type_arg(p);
+    } else if types::at_literal_union_arg(p) {
+        p.with_generic_closer(true, type_arg);
     } else if matches!(kind, L_CURLY | TRUE_KW | FALSE_KW | MINUS) || kind.is_literal() {
         const_arg(p);
     } else if kind == IDENT
@@ -95,7 +97,9 @@ fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         name_ref_mod_path(p);
         paths::opt_path_type_args(p);
         if p.eat(EQ) {
-            if types::TYPE_FIRST.contains(p.current()) || types::at_record_type_arg(p) {
+            if types::TYPE_FIRST.contains(p.current()) || types::at_record_type_arg(p)
+                || types::at_literal_union_arg(p)
+            {
                 // test assoc_type_eq
                 // type T = StreamingIterator<Item<'a> = &'a T>;
                 p.with_generic_closer(true, types::type_);

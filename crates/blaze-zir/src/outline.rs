@@ -432,31 +432,75 @@ impl<'a> OutlineItem<'a> {
 
     /// The visibility written on the declaration, including the path of a restriction.
     pub fn visibility(self) -> WrittenVis<Range> {
+        self.visibility_parts().0
+    }
+
+    /// True only for `pub(pkg)`, which projects to the existing crate visibility.
+    pub fn vis_is_pkg(self) -> bool {
+        self.visibility_parts().1
+    }
+
+    fn visibility_parts(self) -> (WrittenVis<Range>, bool) {
         let view = self.outline.view;
+        let private = (WrittenVis::Private, false);
         let Some(inst) = self.direct_nodes().find(|&inst| view.data.get(inst)
             .is_some_and(|&data| data & u64::from(u16::MAX) == u64::from(u16::from(K::VISIBILITY)))) else {
-            return WrittenVis::Private;
+            return private;
         };
-        let Some(tokens) = view.inst_tokens.get(inst) else { return WrittenVis::Private };
-        let Some(words) = view.raw_tokens.get(tokens.as_range()) else { return WrittenVis::Private };
-        let Some(ranges) = view.token_ranges.get(tokens.as_range()) else { return WrittenVis::Private };
-        if words.is_empty() || words.iter().any(|&word| !crate::body::valid_word(word)) {
-            return WrittenVis::Private;
-        }
-        written_visibility(words.len(), |i| {
-            let Some((&word, range)) = words.get(i).zip(ranges.get(i)) else {
-                return (K::ERROR, Range::new(0, 0));
-            };
-            (parser::word_kind(word), Range::new(range.start, range.end))
-        })
+        let Some(tokens) = view.inst_tokens.get(inst) else { return private };
+        let Some(words) = view.raw_tokens.get(tokens.as_range()) else { return private };
+        let Some(ranges) = view.token_ranges.get(tokens.as_range()) else { return private };
+        let Some(source) = view.strings.get(..wide(view.source_len)) else { return private };
+        visibility_from_words(source, view.extensions, words, ranges).unwrap_or(private)
     }
 
     /// The source slice occupied by the item, including its outer attributes.
     pub fn text(self) -> &'a str { self.outline.source().get(self.range().as_range()).unwrap_or_default() }
 }
 
+/// The same token columns drive both the surface row and borrowed item view.
+pub(crate) fn visibility_from_words(
+    source: &[u8], extensions: Extensions, words: &[u32], ranges: &[RangeU32],
+) -> Option<(WrittenVis<Range>, bool)> {
+    if words.len() != ranges.len() || words.iter().any(|&word| !crate::body::valid_word(word)) {
+        return None;
+    }
+    let effective = if let Some(&word) = words.get(2) {
+        extensions.with(crate::body::word_extensions(word)?)
+    } else {
+        extensions
+    };
+    Some(visibility_with_source(source, effective, words.len(), |i| {
+        let Some((&word, range)) = words.get(i).zip(ranges.get(i)) else {
+            return (K::ERROR, Range::new(0, 0));
+        };
+        (parser::word_kind(word), Range::new(range.start, range.end))
+    }))
+}
+
+/// Read a visibility node using token ranges relative to `source` and the
+/// effective extensions of the path's first token after `pub(`. The second
+/// result distinguishes `pub(pkg)` from `pub(crate)` even though both project
+/// to [`WrittenVis::Crate`]. Only the exact, unescaped identifier qualifies.
+pub fn visibility_with_source(
+    source: &[u8], extensions: Extensions, len: usize, token: impl Fn(usize) -> (K, Range),
+) -> (WrittenVis<Range>, bool) {
+    if !extensions.is_none() && len == 4 && token(0).0 == K::PUB_KW
+        && token(1).0 == K::L_PAREN && token(3).0 == K::R_PAREN
+    {
+        let (kind, name) = token(2);
+        if kind == K::IDENT && source.get(name.to_usize()) == Some(b"pkg") {
+            return (WrittenVis::Crate, true);
+        }
+    }
+    (written_visibility(len, token), false)
+}
+
 /// Interpret an already parsed visibility node's tokens. The input ranges can be
 /// either item-relative or file-relative; the returned path uses the same base.
+/// Token kinds alone cannot distinguish `pkg` from `r#pkg` or any other identifier,
+/// so `pub(IDENT)` returns [`WrittenVis::WithoutIn`]. Use [`visibility_with_source`]
+/// when the source bytes are available.
 pub fn written_visibility(
     len: usize, token: impl Fn(usize) -> (K, Range),
 ) -> WrittenVis<Range> {
@@ -665,6 +709,101 @@ mod tests {
     use crate::scratch::guard;
 
     use super::{Edition, ItemIdx, ItemKind, RangeU32, WrittenVis, outline, outline_tokens};
+
+    #[test]
+    fn package_visibility_needs_source_text() {
+        use super::{Extensions, K, Range, visibility_with_source, written_visibility};
+
+        let name = Range::new(4, 7);
+        let tokens = [
+            (K::PUB_KW, Range::new(0, 3)),
+            (K::L_PAREN, Range::new(3, 4)),
+            (K::IDENT, name),
+            (K::R_PAREN, Range::new(7, 8)),
+        ];
+        let token = |i: usize| tokens.get(i).copied().unwrap_or((K::EOF, Range::new(0, 0)));
+        assert_eq!(written_visibility(tokens.len(), token), WrittenVis::WithoutIn(name));
+        let read = |source: &[u8], ext| visibility_with_source(source, ext, tokens.len(), token);
+        assert_eq!(read(b"pub(pkg)", Extensions::ALL_BLAZE), (WrittenVis::Crate, true));
+        assert_eq!(read(b"pub(pkg)", Extensions::NONE), (WrittenVis::WithoutIn(name), false));
+        assert_eq!(read(b"pub(foo)", Extensions::ALL_BLAZE), (WrittenVis::WithoutIn(name), false));
+    }
+
+    #[test]
+    fn visibility_spelling_agrees_across_outline_rows_and_signatures() -> Result<(), &'static str> {
+        use crate::body::{self, Field, TestCfg, Vis, head, lower_signature_with_extensions};
+        use super::{Bodies, Extensions, outline_with_extensions};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = Extensions::ALL_BLAZE;
+        for (ext, text, expected, package) in [
+            (ext, "pub(pkg) struct S(pub(pkg) u8);", WrittenVis::Crate, true),
+            (Extensions::NONE, "pub(pkg) struct S { pub(pkg) a: u8 }", WrittenVis::WithoutIn("pkg"), false),
+            (ext, "pub(crate) struct S(pub(crate) u8);", WrittenVis::Crate, false),
+            (ext, "pub(in pkg) struct S(pub(in pkg) u8);", WrittenVis::In("pkg"), false),
+            (ext, "pub(r#pkg) struct S(pub(r#pkg) u8);", WrittenVis::WithoutIn("r#pkg"), false),
+        ] {
+            let file = guard(outline_with_extensions(text, Edition::CURRENT, Bodies::Skipped, ext, alloc)
+                .map_err(|_| "outline visibility")?, alloc);
+            let outline = file.view().outline();
+            let item = outline.item(ItemIdx(0)).ok_or("missing struct")?;
+            let row = outline.surface_items().next().ok_or("missing surface row")?;
+            assert_eq!(row.visibility.map(|path| path.of(text)), expected);
+            assert_eq!(item.visibility().map(|path| path.of(text)), expected);
+            assert_eq!(item.vis_is_pkg(), package);
+
+            let sig = lower_signature_with_extensions(text, body::Edition::E2024, ext, &mut TestCfg, alloc)
+                .map_err(|_| "lower visibility")?;
+            let view = sig.view();
+            let &[field] = view.rows(view.list(head::FIELDS)).map_err(|_| "field rows")?
+                else { return Err("expected one field") };
+            assert_eq!(view.vis_is_pkg(), Some(package));
+            assert_eq!(view.field_vis_is_pkg(field), Some(package));
+            // The compact body stores both path spellings in Vis::In. Only
+            // the source-aware outline retains the missing `in` diagnostic.
+            for vis in [view.vis(), Field::decode(field).map_err(|_| "decode field")?.vis] {
+                if expected == WrittenVis::Crate {
+                    assert_eq!(vis, Vis::Crate);
+                } else {
+                    assert!(matches!(vis, Vis::In(_)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn package_visibility_uses_the_identifiers_own_mark() -> Result<(), &'static str> {
+        use crate::body::{self, ItemWords, TestCfg, Vis};
+        use super::Extensions;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = "pub(pkg) struct S;";
+        let lexed = parser::LexedStr::new(Edition::CURRENT, text);
+        let (_, ranges) = with alloc = alloc { body::input_columns(&lexed, Edition::CURRENT) };
+        let base = guard(with alloc = alloc { outline(text, Edition::CURRENT) }
+            .map_err(|_| "plain outline")?, alloc);
+        for (start, package) in [(2, true), (3, false)] {
+            let mut input = lexed.to_input(Edition::CURRENT);
+            input.mark_extensions(start, Extensions::ALL_BLAZE);
+            let words = input.words();
+            let unpadded = words.get(..ranges.len()).ok_or("short input")?;
+            let file = guard(with alloc = alloc {
+                outline_tokens(text, unpadded, base.view().token_ranges, Edition::CURRENT, Extensions::NONE)
+            }.map_err(|_| "marked outline")?, alloc);
+            let outline = file.view().outline();
+            let item = outline.item(ItemIdx(0)).ok_or("missing item")?;
+            let row = outline.surface_items().next().ok_or("missing row")?;
+            assert_eq!(item.vis_is_pkg(), package);
+            assert_eq!(row.visibility, item.visibility());
+            let sig = body::lower_signature_words(
+                text, ItemWords { words, ranges: &ranges }, body::Edition::E2024, &mut TestCfg, alloc,
+            ).map_err(|_| "marked signature")?;
+            assert_eq!(sig.view().vis_is_pkg(), Some(package));
+            assert_eq!(sig.view().vis() == Vis::Crate, package);
+        }
+        Ok(())
+    }
 
     #[test]
     fn outline_extents_survive_pretokenized_input() -> Result<(), std::string::String> {

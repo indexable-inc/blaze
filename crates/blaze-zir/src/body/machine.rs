@@ -66,15 +66,16 @@ use crate::body::view::{Columns, Head, Lens, head};
 use crate::{ItemKind, SYNTAX_KINDS, syntax_table};
 use crate::body::form::{
     Arm, Attr, AttrMeta, BinOp, BindAnn, BlockKind, BodyRange, Bound, BoundMods, CallArgLabel,
-    CfgRead, Closure, ConstIdx, CoroutineKind, CoroutineSource, Diag, DiagKind, EffectEntry,
+    CallableCapture, CfgRead, Closure, ConstIdx, CoroutineKind, CoroutineSource, Diag, DiagKind, EffectEntry,
     EffectEntryKind, EffectRowRef, Expr, ExprId, Field, FieldInit, FieldPat, FmtArg, FnMode,
     GenericArg, GenericParam, InferredVariantPat, LangItem, List, Lit, LocalItem, LoopCost,
     LoopSource, MachineItem, MachineState, MachineTransition, MacroCall, MacroPlace, MatchSource,
     MethodCall, Mutbl, NONE, Name, NameIdx, Node, Param, ParamFlags, Pat, PatId, PathIdx, PathRef,
     ROW_ARG, ROW_ARM, ROW_ASSOC, ROW_ATTR, ROW_BOUND, ROW_FIELD, ROW_FIELD_INIT, ROW_FIELD_PAT,
     ROW_FMT_ARG, ROW_GENERIC_PARAM, ROW_LOCAL_ITEM, ROW_MACHINE_STATE, ROW_MACHINE_TRANSITION,
-    ROW_PARAM, ROW_VARIANT, ROW_WHERE, RefinementPred, RowIdx, Scope, ScopeId, SegKind, Segment,
-    SelfKind, Shape, Stmt, StmtId, StructBase, TyPat, TypeId, TypeRef, UnOp, Unhandled, Variant,
+    ROW_PARAM, ROW_UNION_LITERAL, ROW_VARIANT, ROW_WHERE, RefinementPred, RowIdx, Scope, ScopeId, SegKind, Segment,
+    SelfKind, Shape, Stmt, StmtId, StructBase, TyPat, TypeId, TypeParamVariance, TypeRef,
+    UnOp, Unhandled, UnionLiteral, UnsafeHazards, Variant,
     ViewClause, ViewField, ViewFieldKind, Vis, WherePred, Why, opt, shape_bits, u32_to_usize, unopt,
 };
 use crate::body::{Cfg, CfgAnswer, ZirBody, Need, ValueName, ValueNames, lit};
@@ -216,6 +217,8 @@ pub mod sig {
     pub const COMPTIME: u32 = 1 << 16;
     pub const FN_MODE_SHIFT: u32 = 17;
     pub const FN_MODE_MASK: u32 = 3 << FN_MODE_SHIFT;
+    pub(crate) const HAZARD_SHIFT: u32 = 19;
+    pub(crate) const HAZARD_MASK: u32 = 0x3ff << HAZARD_SHIFT;
 
     pub const fn with_fn_mode(flags: u32, mode: FnMode) -> u32 {
         let code: u32 = match mode {
@@ -267,9 +270,17 @@ const F_ATTRS: u32 = 1 << 19;
 const F_INLINE: u32 = 1 << 20;
 /// The root FN has consumed its direct `fn` keyword.
 const F_SEEN_FN_KW: u32 = 1 << 21;
+/// The restriction's identifier carries its own Blaze syntax mark.
+const F_MARKED_VIS: u32 = 1 << 22;
 /// Past `where` in `REFINED_TYPE`/`PATTERN_TYPE`/`SPEC_CLAUSE`, or past `if` before `=>`/`->` in `MACHINE_TRANSITION`.
 const F_WHERE: u32 = 1 << 23;
 const F_BLAZE_ROW: u32 = 1 << 24;
+/// Still on the positive spine of an if/while condition or a match guard.
+const F_CONDITION: u32 = 1 << 25;
+/// A binary ancestor on the condition spine has not seen its operator yet.
+const F_DEFERRED: u32 = 1 << 26;
+/// Parser recovery after a parameter's '=' invalidates its captured source.
+const F_INVALID_DEFAULT: u32 = 1 << 27;
 
 const NO_RANGE: Range = Range::new(NONE, NONE);
 
@@ -289,6 +300,7 @@ pub(crate) struct Frame {
     pub(crate) pending: u32,
     pub(crate) saved_barrier: u32,
     /// Kind-specific state. On PATH, the end of its compacted segment prefix, or NONE.
+    /// On condition roots and binary operators, the start of the deferred condition.
     pub(crate) aux: u32,
     pub(crate) flags: u32,
 }
@@ -308,6 +320,8 @@ impl Frame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum V {
     Tok(SyntaxKind),
+    /// An executable expression, or (only on a condition spine) id NONE
+    /// with a deferred condition index in node.a.
     Expr,
     Pat,
     Type,
@@ -387,6 +401,14 @@ pub(crate) struct Val {
 }
 
 impl Val {
+    fn operand(self) -> ConditionOperand {
+        if self.id == NONE {
+            ConditionOperand::Deferred(self.node.a)
+        } else {
+            ConditionOperand::Ready(ExprId(self.id))
+        }
+    }
+
     fn token(self) -> Option<SyntaxKind> {
         if let V::Tok(kind) = self.v { Some(kind) } else { None }
     }
@@ -400,7 +422,7 @@ impl Val {
 /// type slots are positional (trait and self type for a trait impl).
 #[derive(Default)]
 struct SignatureFacts {
-    vis: Option<Vis>,
+    vis: Option<(u16, u32)>,
     name: Option<u32>,
     generics: Option<List>,
     where_: Option<List>,
@@ -500,6 +522,35 @@ pub struct Machine<'t, 'c, 'a, 's> {
     pub(crate) expanding: bool,
 }
 
+/// A binary operator follows its entire left subtree. Delay only the `is`
+/// tests and the parentheses and conjunctions that depend on them, so an
+/// enclosing `||` can still select a boolean match in strict postorder.
+#[derive(Clone, Copy, Debug)]
+enum Condition {
+    Is { pat: PatId, init: ExprId },
+    Paren(u32),
+    And(ConditionOperand, ConditionOperand),
+    Emitted(ExprId),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ConditionOperand {
+    Ready(ExprId),
+    Deferred(u32),
+}
+
+impl ConditionOperand {
+    fn resolve(self, nodes: &[(Condition, Range)]) -> Option<ExprId> {
+        match self {
+            Self::Ready(id) => Some(id),
+            Self::Deferred(index) => {
+                let (Condition::Emitted(id), _) = nodes.get(u32_to_usize(index))? else { return None };
+                Some(*id)
+            }
+        }
+    }
+}
+
 #[blaze::linear]
 struct MachineBuffers {
     format_depth: u32,
@@ -509,6 +560,7 @@ struct MachineBuffers {
     locals: cap::Vec<Local>,
     top: Map<u64, u32>,
     pending: cap::Vec<(u64, u32)>,
+    condition_tests: cap::Vec<(Condition, Range)>,
     entries: cap::Vec<Entry>,
     /// (entry, break or continue expression) waiting for the entry's node to close.
     jumps: cap::Vec<(u32, u32)>,
@@ -535,7 +587,8 @@ struct MachineBuffers {
 impl DropWith<Alloc<'_>> for MachineBuffers {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
-        let Self { format_depth: _, frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = self;
+        let Self { format_depth: _, frames, idents, locals, top, pending, condition_tests, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = self;
+        condition_tests.drop_with(alloc);
         frames.drop_with(alloc);
         idents.drop_with(alloc);
         locals.drop_with(alloc);
@@ -1130,6 +1183,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             locals: cap::Vec::new(),
             top: Map::new(),
             pending: cap::Vec::new(),
+            condition_tests: cap::Vec::new(),
             entries: cap::Vec::new(),
             jumps: cap::Vec::new(),
             coros: cap::Vec::new(),
@@ -1592,9 +1646,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 ty: None,
                 trait_: None,
             };
-            let mut node = seg.encode();
-            node.f = 0;
-            let segments = self.put_rows_of(&[(node, at)]);
+            let segments = self.put_rows_of(&[(seg.encode(), at)]);
             let path = self.put_path(PathRef { segments, absolute: false, scope: Some(ScopeId(scope)), lang: None }, at);
             let Some(row) = self.out.buffers.0.pats.get_mut(u32_to_usize(pat)) else { self.parse_error(); return };
             let Ok(Pat::Bind { shadows, .. }) = Pat::decode(*row) else {
@@ -1655,6 +1707,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         if !skip {
             self.before_child(kind);
         }
+        let mut condition = 0;
+        if matches!(kind, BIN_EXPR | PAREN_EXPR | LET_EXPR) {
+            if let Some(parent) = self.buffers.0.frames.last() {
+                if matches!(parent.kind, IF_EXPR | WHILE_EXPR | MATCH_GUARD) && self.first(parent, V::Expr).is_none() {
+                    condition = F_CONDITION;
+                } else if matches!(parent.kind, BIN_EXPR | PAREN_EXPR) && parent.flags & F_CONDITION != 0 {
+                    condition = F_CONDITION | (parent.flags & F_DEFERRED);
+                    if parent.kind == BIN_EXPR && parent.flags & F_ACTIVE == 0 {
+                        condition |= F_DEFERRED;
+                    }
+                }
+            }
+        }
         let frame = Frame {
             kind,
             start: NONE,
@@ -1662,11 +1727,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             locals: idx(self.buffers.0.locals.len()),
             pending: idx(self.buffers.0.pending.len()),
             saved_barrier: self.barrier,
-            aux: NONE,
+            aux: if matches!(kind, IF_EXPR | WHILE_EXPR | MATCH_GUARD | BIN_EXPR) {
+                idx(self.buffers.0.condition_tests.len())
+            } else {
+                NONE
+            },
             flags: match (attrs_first, skip) {
                 (true, _) => F_ATTRS,
                 (false, true) => F_SKIP,
-                (false, false) => 0,
+                (false, false) => condition,
             },
         };
         with alloc = self.scratch { self.buffers.0.frames.push(frame) };
@@ -1709,6 +1778,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.skip_arm = false;
             }
             return;
+        }
+        // A macro can supply a Blaze visibility path in plain Rust. Keep
+        // the identifier's marks on its visibility until the path closes.
+        if kind == IDENT && self.extensions.is_none()
+            && word.and_then(super::word_extensions).is_some_and(|marks| !marks.is_none())
+        {
+            if let [.., vis, inner, path, segment, name] = self.buffers.0.frames.as_mut_slice() {
+                if (vis.kind, inner.kind, path.kind, segment.kind, name.kind)
+                    == (VISIBILITY, VISIBILITY_INNER, PATH, PATH_SEGMENT, NAME_REF)
+                {
+                    vis.flags |= F_MARKED_VIS;
+                }
+            }
         }
         // Each macro token keeps its writer's syntax. Only this row's slash
         // can add extensions to the enclosing item's defaults.
@@ -1808,9 +1890,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     pub(crate) fn parse_error(&mut self) {
-        if self.skip > 0 {
-            // Inside a node skipped wholesale: its own lowering reports it (and a signature's
-            // record stays a function of its key's text, which a body is not part of).
+        let frames = self.buffers.0.frames.as_mut_slice();
+        let (owner, skipped_guard) = if self.skip > 0 {
+            // Only the skipped root has a frame. Defaults and pattern guards
+            // have no separate lowering to report errors in their descendants.
+            let Some((root, parents)) = frames.split_last_mut() else { return };
+            if root.flags & F_DEAD != 0 {
+                return;
+            }
+            (parents.last_mut(), root.kind == MATCH_GUARD)
+        } else {
+            (frames.last_mut(), false)
+        };
+        if let Some(param) = owner.filter(|f| f.kind == PARAM && f.flags & F_EQ != 0) {
+            param.flags |= F_INVALID_DEFAULT;
+        } else if self.skip > 0 && !skipped_guard {
+            // Other skipped nodes report errors in their own lowering.
             return;
         }
         let at = self.last_end;
@@ -1823,6 +1918,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn cleanup(&mut self, f: &Frame) {
+        if matches!(f.kind, IF_EXPR | WHILE_EXPR | MATCH_GUARD) {
+            self.buffers.0.condition_tests.truncate(u32_to_usize(f.aux));
+        }
         if f.flags & F_LOCALS != 0 {
             self.pop_locals(f.locals);
         }
@@ -1848,7 +1946,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.buffers.0.local_macros.pop();
             }
         }
-        if is_binder(f.kind) {
+        let deferred = f.kind == LET_EXPR && f.flags & F_CONDITION != 0
+            && self.vals.0.last().is_some_and(|v| v.v == V::Expr && v.id == NONE);
+        if is_binder(f.kind) && !deferred {
             self.buffers.0.pending.truncate(u32_to_usize(f.pending));
         }
     }
@@ -1987,7 +2087,23 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let root = self.root_depth.saturating_add(1);
         let Some(top) = self.buffers.0.frames.last_mut() else { return };
         let parent = top.kind;
-        if kind == EQ && matches!(parent, VARIANT | RECORD_FIELD | KEY_VALUE_META) {
+        if parent == BIN_EXPR && top.flags & F_CONDITION != 0 {
+            let (start, locals, pending) = (top.aux, top.locals, top.pending);
+            if kind == AMP2 {
+                top.flags |= F_ACTIVE;
+                let resolved = top.flags & F_DEFERRED == 0;
+                self.activate(pending);
+                if resolved && self.buffers.0.condition_tests.len() > u32_to_usize(start)
+                    && self.emit_condition(start, true).is_none()
+                {
+                    self.parse_error();
+                }
+            } else {
+                top.flags &= !(F_CONDITION | F_DEFERRED);
+                self.buffers.0.pending.truncate(u32_to_usize(pending));
+                self.boolean_left_operand(start, locals);
+            }
+        } else if kind == EQ && matches!(parent, PARAM | VARIANT | RECORD_FIELD | KEY_VALUE_META) {
             top.flags |= F_EQ;
         } else if kind == EQ && matches!(parent, CONST | STATIC) && depth == root && mode == Mode::Signature {
             top.flags |= F_EQ;
@@ -2036,11 +2152,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     fn should_skip(&self, kind: SyntaxKind) -> bool {
+        // Only an arm consumes a guard and scopes its positive bindings.
+        // Skip a GUARD_PAT's guard before entering any condition expressions.
+        if kind == MATCH_GUARD && !self.buffers.0.frames.last().is_some_and(|p| p.kind == MATCH_ARM) {
+            return true;
+        }
         if matches!(kind, TOKEN_TREE | CONST_ARG | USE_TREE | ITEM_LIST | EXTERN_ITEM_LIST | DOC_COMMENT | IMPL_DELEGATE) {
             return true;
         }
         let Some(p) = self.buffers.0.frames.last() else { return false };
-        if p.flags & F_EQ != 0 && matches!(p.kind, VARIANT | RECORD_FIELD | KEY_VALUE_META) {
+        if p.flags & F_EQ != 0 && matches!(p.kind, PARAM | VARIANT | RECORD_FIELD | KEY_VALUE_META) {
             return true;
         }
         if p.flags & F_WHERE != 0 && matches!(p.kind, REFINED_TYPE | PATTERN_TYPE | SPEC_CLAUSE) {
@@ -2279,6 +2400,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     }
 
     pub(crate) fn put_type(&mut self, t: TypeRef, r: Range) -> TypeId {
+        self.put_type_node(t.encode(), r)
+    }
+
+    fn put_type_node(&mut self, node: Node, r: Range) -> TypeId {
         let id = idx(self.out.buffers.0.types.len());
         // Only bodies start with the synthetic parameter scope. Any further
         // scope is a lexical block, including the caller's during expansion.
@@ -2288,7 +2413,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NONE
         };
         with alloc = self.alloc {
-            self.out.buffers.0.types.push(t.encode());
+            self.out.buffers.0.types.push(node);
             self.out.buffers.0.type_ranges.push(r);
             self.out.buffers.0.type_scopes.push(scope);
         }
@@ -2423,6 +2548,31 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         Some(self.put_type(TypeRef::Path(path), r))
     }
 
+    /// The ordinary type ids and the singleton rows are independent contiguous
+    /// lists. Only a singleton needs its original position to merge the lists.
+    fn union_type(&mut self, f: &Frame, r: Range) {
+        let start = idx(self.out.buffers.0.ids.len());
+        let literals = idx(self.out.buffers.0.rows.len());
+        let mut position = 0u32;
+        for i in u32_to_usize(f.base)..self.vals.0.len() {
+            let Some(&v) = self.vals.0.get(i) else { break };
+            if v.v == V::Type {
+                with alloc = self.alloc { self.out.buffers.0.ids.push(v.id) };
+                position = position.saturating_add(1);
+            } else if v.v == V::Row(ROW_UNION_LITERAL) {
+                self.put_row(Node { c: position, ..v.node }, v.range);
+                position = position.saturating_add(1);
+            }
+        }
+        self.done(f);
+        let ids = List { start, len: idx(self.out.buffers.0.ids.len()).saturating_sub(start) };
+        let mut node = TypeRef::Union(ids).encode();
+        node.c = literals;
+        node.d = idx(self.out.buffers.0.rows.len()).saturating_sub(literals);
+        let t = self.put_type_node(node, r);
+        self.push(V::Type, t.0, r);
+    }
+
     pub(crate) fn unhandled(&mut self, kind: SyntaxKind, r: Range, why: Why) {
         with alloc = self.alloc { self.out.buffers.0.unhandled.push(Unhandled { syntax: u16::from(kind), range: BodyRange::building(r), why }.encode()) };
     }
@@ -2499,11 +2649,42 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             NodeDispatch::NameRef => {
                 let t = self.kid(f, 0, |v| matches!(v, V::Tok(_)));
-                self.done(f);
                 let (kind, range) = t.map_or((ERROR, Range::new(r.start, r.start)), |v| {
                     (v.token().unwrap_or(ERROR), v.range)
                 });
-                let n = self.name(range);
+                let n = if matches!(self.parent_kind(), Some(SELF_PARAM | PARAM | REF_TYPE))
+                    && (matches!(kind, INT_NUMBER | FLOAT_NUMBER) || self.has_tok(f, DOT))
+                {
+                    // Canonicalize a dotted view projection without trivia between its tokens.
+                    let mut path = crate::scratch::string(alloc);
+                    let Some(parts) = self.vals.0.get(u32_to_usize(f.base)..) else {
+                        self.parse_error();
+                        return;
+                    };
+                    for part in parts {
+                        let Some(text) = part.range.get(self.text()) else {
+                            self.parse_error();
+                            return;
+                        };
+                        // Split both tuple indices for validation, retaining the dot in
+                        // the canonical path. A trailing dot can precede a trivia gap.
+                        if (part.v == V::Tok(INT_NUMBER) && text.parse::<u32>().is_err())
+                            || (part.v == V::Tok(FLOAT_NUMBER)
+                                && !text.split_once('.').is_some_and(|(left, right)| {
+                                    left.parse::<u32>().is_ok() && (right.is_empty() || right.parse::<u32>().is_ok())
+                                }))
+                        {
+                            self.diag(DiagKind::Syntax, part.range);
+                            self.done(f);
+                            return;
+                        }
+                        path.push_str(text.strip_prefix("r#").unwrap_or(text));
+                    }
+                    self.synth_name(path.as_str(), r)
+                } else {
+                    self.name(range)
+                };
+                self.done(f);
                 self.push(V::NameRef(kind), n.0, r);
             }
             NodeDispatch::Lifetime => {
@@ -2528,9 +2709,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     ty,
                     trait_: tr,
                 };
-                let mut node = seg.encode();
-                node.f = 0;
-                self.push_node(V::Seg, node, r);
+                self.push_node(V::Seg, seg.encode(), r);
             }
             NodeDispatch::Path => self.path(f, r),
             NodeDispatch::GenericArgList => self.generic_args(f, r),
@@ -2693,6 +2872,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.type_of(inner, r, TypeRef::Slice);
             }
             NodeDispatch::FnPtrType => {
+                let capture = if self.has_tok(f, MOVE_KW) {
+                    CallableCapture::Move
+                } else if !self.has_tok(f, AMP) {
+                    CallableCapture::None
+                } else if self.has_tok(f, MUT_KW) {
+                    CallableCapture::RefMut
+                } else {
+                    CallableCapture::Ref
+                };
                 let abi = self.first(f, V::Abi);
                 let unsafety = self.has_tok(f, UNSAFE_KW);
                 let pure = self.has_tok(f, PURE_KW);
@@ -2712,7 +2900,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     pure,
                     effects,
                 };
-                let t = self.put_type(t, r);
+                let mut node = t.encode();
+                node.flags |= capture.bits();
+                let t = self.put_type_node(node, r);
                 self.push(V::Type, t.0, r);
             }
             NodeDispatch::ForType => {
@@ -2740,12 +2930,21 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             // `builtin # pattern_type(base is pat)`, `base is pat`, `base is in CONST_EXPR`, or `base is where EXPR`.
             NodeDispatch::PatternType => {
+                if self.first(f, V::Row(ROW_UNION_LITERAL)).is_some() {
+                    // Leave the singleton row for the enclosing union. A bare
+                    // singleton has no UNION_TYPE wrapper in the parser.
+                    if self.parent_kind() != Some(UNION_TYPE) {
+                        self.union_type(f, r);
+                    }
+                    return;
+                }
+                let pat = self.first(f, V::Pat);
                 let base = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let not_null = self.has_tok(f, NOT_NULL);
                 let is_where = self.has_tok(f, WHERE_KW);
                 let const_set = self.first(f, V::Skipped(CONST_ARG)).map(|v| v.range);
                 let where_pred = self.kid(f, 0, |v| matches!(v, V::Skipped(k) if k != CONST_ARG)).map(|v| v.range);
-                let pat_id = self.first(f, V::Pat).map(|v| PatId(v.id));
+                let pat_id = pat.map(|v| PatId(v.id));
                 self.done(f);
                 let t = if is_where {
                     match (base, where_pred) {
@@ -2834,12 +3033,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let t = self.put_type(TypeRef::Record(fields), r);
                 self.push(V::Type, t.0, r);
             }
-            NodeDispatch::UnionType => {
-                let members = self.put_ids(f, V::Type);
-                self.done(f);
-                let t = self.put_type(TypeRef::Union(members), r);
-                self.push(V::Type, t.0, r);
-            }
+            NodeDispatch::UnionType => self.union_type(f, r),
             NodeDispatch::InRegionType => {
                 let ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let region = self.first(f, V::Name).map(|v| NameIdx(v.id));
@@ -2929,10 +3123,22 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 };
                 if let Some(name) = name {
                     let p = GenericParam::Lifetime { name: NameIdx(name.id), bounds };
-                    self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(), r);
+                    self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(TypeParamVariance::Inferred), r);
                 }
             }
             NodeDispatch::TypeParam => {
+                let modifier = self.kid(f, 0, |v| matches!(v, V::Tok(IDENT | IN_KW)));
+                let variance = match modifier.map(|m| m.range.get(self.text())) {
+                    None => TypeParamVariance::Inferred,
+                    Some(Some("out")) => TypeParamVariance::Covariant,
+                    Some(Some("in")) => TypeParamVariance::Contravariant,
+                    Some(Some("inv")) => TypeParamVariance::Invariant,
+                    Some(Some(_) | None) => {
+                        self.diag(DiagKind::Syntax, r);
+                        self.done(f);
+                        return;
+                    }
+                };
                 let attrs = self.put_rows(f, ROW_ATTR);
                 let name = self.first(f, V::Name);
                 let bounds = self.list_of(f, L::Bounds).map_or(List { start: 0, len: 0 }, |l| l.0);
@@ -2940,7 +3146,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 if let Some(name) = name {
                     let p = GenericParam::Type { name: NameIdx(name.id), bounds, default, attrs };
-                    self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(), r);
+                    self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(variance), r);
                 }
             }
             NodeDispatch::ConstParam => {
@@ -2952,7 +3158,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let default = default.map(|d| self.put_const(d.range));
                 if let Some(name) = name {
                     let p = GenericParam::Const { name: NameIdx(name.id), ty, default };
-                    self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(), r);
+                    self.push_node(V::Row(ROW_GENERIC_PARAM), p.encode(TypeParamVariance::Inferred), r);
                 }
             }
             NodeDispatch::WhereClause => {
@@ -3001,6 +3207,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let mut ty = self.first(f, V::Type).map(|v| TypeId(v.id));
                 let variadic = self.has_tok(f, DOT3);
                 let is_comptime = self.has_tok(f, COMPTIME_KW);
+                // Body replay also skips the parameter type. Only the subtree
+                // following the direct '=' belongs to the default.
+                let default = self.vals.0.get(u32_to_usize(f.base)..).unwrap_or_default().iter()
+                    .skip_while(|v| v.v != V::Tok(EQ))
+                    .find(|v| matches!(v.v, V::Skipped(k) if k != DOC_COMMENT))
+                    .filter(|_| f.flags & F_INVALID_DEFAULT == 0)
+                    .map(|v| v.range);
                 let refinement = self.first(f, V::RefinementPred);
                 let view = self.extract_view(f);
                 let view_mut = self.has_tok_before_view(f, MUT_KW) || self.has_tok_before_view(f, UNIQ_KW);
@@ -3029,7 +3242,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     view,
                     flags: if is_comptime { ParamFlags::COMPTIME } else { ParamFlags::NONE },
                 };
-                self.push_node(V::Row(ROW_PARAM), p.encode(), r);
+                let default = default.map(|range| self.put_const(range));
+                self.push_node(V::Row(ROW_PARAM), p.encode(default), r);
             }
             NodeDispatch::UsingClause => {
                 let has_empty_delim = self.has_tok(f, L_CURLY) || self.has_tok(f, L_PAREN);
@@ -3091,7 +3305,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     view: None,
                     flags: ParamFlags::NONE,
                 };
-                self.push_node(V::Row(ROW_PARAM), p.encode(), r);
+                self.push_node(V::Row(ROW_PARAM), p.encode(None), r);
             }
             NodeDispatch::SelfParam => self.self_param(f, r),
             // Attributes.
@@ -3136,24 +3350,29 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::CfgAtom => self.cfg_atom(f, r),
             NodeDispatch::CfgComposite => self.cfg_composite(f, r),
             NodeDispatch::Visibility => {
-                // `pub(crate)`, `pub(self)`, `pub(super)` are one-segment paths; `pub(in p)`
-                // any path.
-                let path = self.first(f, V::Path).map_or(NONE, |p| p.id);
-                let code = match (self.has_tok(f, IN_KW), unopt(path)) {
-                    (_, None) if self.has_tok(f, L_PAREN) => 0,
-                    (_, None) => 1,
-                    (true, Some(_)) => 5,
-                    (false, Some(p)) => match self.single_segment(PathIdx(p)).map(|s| s.kind) {
-                        Some(SegKind::Crate) => 2,
-                        Some(SegKind::SelfMod) => 3,
-                        Some(SegKind::Super) => 4,
-                        Some(SegKind::Ident | SegKind::SelfTy | SegKind::DollarCrate | SegKind::Anchor) | None => 5,
+                // Check the exact spelling before any raw-identifier normalization.
+                // In particular `pub(in pkg)` is an ordinary restricted path.
+                let path = self.first(f, V::Path);
+                let package = (!self.extensions.is_none() || f.flags & F_MARKED_VIS != 0)
+                    && !self.has_tok(f, IN_KW)
+                    && self.has_tok(f, L_PAREN) && self.has_tok(f, SyntaxKind::R_PAREN)
+                    && path.is_some_and(|p| p.range.get(self.text()) == Some("pkg"));
+                let vis = match path {
+                    None if self.has_tok(f, L_PAREN) => Vis::Private,
+                    None => Vis::Pub,
+                    Some(_) if package => Vis::Crate,
+                    Some(p) if self.has_tok(f, IN_KW) => Vis::In(PathIdx(p.id)),
+                    Some(p) => match self.single_segment(PathIdx(p.id)).map(|s| s.kind) {
+                        Some(SegKind::Crate) => Vis::Crate,
+                        Some(SegKind::SelfMod) => Vis::SelfMod,
+                        Some(SegKind::Super) => Vis::Super,
+                        Some(SegKind::Ident | SegKind::SelfTy | SegKind::DollarCrate | SegKind::Anchor)
+                        | None => Vis::In(PathIdx(p.id)),
                     },
                 };
                 self.done(f);
                 let mut node = Node::of(0);
-                node.flags = code;
-                node.a = path;
+                (node.flags, node.a) = vis.encode(package);
                 self.push_node(V::Vis, node, r);
             }
             // Fields, variants, associated items.
@@ -3165,7 +3384,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             NodeDispatch::Field => {
                 let attrs = self.put_rows(f, ROW_ATTR);
-                let vis = self.vis_of(f);
+                let (vis, package) = self.vis_of(f);
                 let name = self.first(f, V::Name).map(|v| NameIdx(v.id));
                 let ty = self.first(f, V::Type);
                 let omitted = f.kind == RECORD_FIELD && self.has_tok(f, MINUS) && ty.is_none();
@@ -3176,7 +3395,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let ty = ty.map_or_else(|| self.put_type(TypeRef::Error, r), |v| TypeId(v.id));
                 let default = default.map(|d| self.put_const(d.range));
                 let field = Field { name, vis, ty, attrs, default, omitted };
-                self.push_node(V::Row(ROW_FIELD), field.encode(), r);
+                self.push_node(V::Row(ROW_FIELD), field.encode(package), r);
             }
             NodeDispatch::VariantList => {
                 let l = self.put_rows(f, ROW_VARIANT);
@@ -3455,6 +3674,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             ExprNode::ParenExpr => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
+                if let Some(ConditionOperand::Deferred(index)) = e.map(Val::operand) {
+                    self.defer_condition(Condition::Paren(index), r);
+                    return;
+                }
                 e.map_or(Expr::Missing, |e| Expr::Paren(ExprId(e.id)))
             }
             ExprNode::TupleExpr => {
@@ -3594,7 +3817,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 })
             }
-            ExprNode::BinExpr => self.binary(f, r),
+            ExprNode::BinExpr => {
+                if f.flags & F_CONDITION != 0 && self.has_tok(f, AMP2) {
+                    let lhs = self.first(f, V::Expr);
+                    let rhs = self.kid(f, 1, |v| v == V::Expr);
+                    if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                        if lhs.id == NONE || rhs.id == NONE {
+                            self.done(f);
+                            self.defer_condition(Condition::And(lhs.operand(), rhs.operand()), r);
+                            return;
+                        }
+                    }
+                }
+                self.binary(f, r)
+            }
             ExprNode::CastExpr => {
                 let e = self.first(f, V::Expr);
                 let t = self.first(f, V::Type);
@@ -3748,11 +3984,27 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             ExprNode::LetExpr => {
                 let p = self.first(f, V::Pat);
                 let e = self.first(f, V::Expr);
+                let is_pattern = self.has_tok(f, SyntaxKind::IS_KW);
                 self.done(f);
-                self.activate(f.pending);
-                match (p, e) {
-                    (Some(p), Some(e)) => Expr::Let { pat: PatId(p.id), init: ExprId(e.id) },
-                    (None, _) | (Some(_), None) => Expr::Missing,
+                if let (Some(p), Some(e)) = (p, e) {
+                    if is_pattern {
+                        let (pat, init) = (PatId(p.id), ExprId(e.id));
+                        if f.flags & F_DEFERRED != 0 {
+                            self.defer_condition(Condition::Is { pat, init }, r);
+                        } else {
+                            let positive = f.flags & F_CONDITION != 0;
+                            if positive {
+                                self.activate(f.pending);
+                            }
+                            let id = self.put_is(pat, init, r, positive);
+                            self.push(V::Expr, id.0, r);
+                        }
+                        return;
+                    }
+                    self.activate(f.pending);
+                    Expr::Let { pat: PatId(p.id), init: ExprId(e.id) }
+                } else {
+                    Expr::Missing
                 }
             }
             ExprNode::MatchExpr => {
@@ -4126,7 +4378,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let neg = self.has_tok(f, MINUS);
                 let l = self.first(f, V::Lit);
                 self.done(f);
-                match l.and_then(|l| Lit::decode(l.node.flags, l.node.a, l.node.b)) {
+                let lit = l.and_then(|l| Lit::decode(l.node.flags, l.node.a, l.node.b));
+                // A literal alone in PATTERN_TYPE is type metadata. An explicit
+                // `T is 1` has a preceding base and still needs its pattern.
+                if self.buffers.0.frames.last().is_some_and(|p| p.kind == PATTERN_TYPE && p.base == f.base) {
+                    if let Some(lit) = lit {
+                        let member = UnionLiteral {
+                            position: 0, lit, negative: neg, range: BodyRange::building(r),
+                        };
+                        self.push_node(V::Row(ROW_UNION_LITERAL), member.encode(), r);
+                    }
+                    return;
+                }
+                match lit {
                     Some(l) if neg => Pat::NegLit(l),
                     Some(l) => Pat::Lit(l),
                     None => Pat::Missing,
@@ -4330,8 +4594,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         ConstIdx(id)
     }
 
-    fn vis_of(&self, f: &Frame) -> Vis {
-        self.first(f, V::Vis).map_or(Vis::Private, |v| Vis::decode(v.node.flags, v.node.a))
+    fn vis_of(&mut self, f: &Frame) -> (Vis, bool) {
+        let Some(v) = self.first(f, V::Vis) else { return (Vis::Private, false) };
+        let Some(parts) = Vis::decode(v.node.flags, v.node.a) else {
+            self.parse_error();
+            return (Vis::Private, false);
+        };
+        parts
     }
 
     fn variadic(&self, params: List) -> bool {
@@ -4422,6 +4691,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let name = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
         let args = self.list_of(f, L::GArgs);
         let ret = self.first(f, V::Ret).map(|v| TypeId(v.id));
+        let effects = self.first(f, V::EffectRow).map(|v| v.id);
         self.done(f);
         let kind = match name.and_then(|n| if let V::NameRef(k) = n.v { Some(k) } else { None }) {
             Some(SELF_KW) => SegKind::SelfMod,
@@ -4441,8 +4711,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             trait_: None,
         };
         let mut node = seg.encode();
-        node.f = u32::from(absolute);
-        self.push_node(V::Seg, node, r);
+        node.f = opt(effects);
+        // Keep the temporary path qualifier off the persistent segment row.
+        let segment = Val { v: V::Seg, id: u32::from(absolute), node, range: r };
+        with alloc = self.scratch { self.vals.0.push(segment) };
     }
 
     fn path(&mut self, f: &Frame, r: Range) {
@@ -4458,7 +4730,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             return;
         }
-        let absolute = self.first(f, V::Seg).is_some_and(|s| s.node.f == 1);
+        let absolute = self.first(f, V::Seg).is_some_and(|s| s.id == 1);
         let segments = self.vals.0.get(u32_to_usize(f.base)..).unwrap_or_default().iter().filter(|v| v.v == V::Seg).count();
         with alloc = self.alloc {
             self.out.buffers.0.rows.reserve(segments);
@@ -4468,10 +4740,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         for i in u32_to_usize(f.base)..self.vals.0.len() {
             let Some(&v) = self.vals.0.get(i) else { break };
             if v.v == V::Seg {
-                let mut node = v.node;
-                node.f = NONE;
                 with alloc = self.alloc {
-                    self.out.buffers.0.rows.push(node);
+                    self.out.buffers.0.rows.push(v.node);
                     self.out.buffers.0.row_ranges.push(v.range);
                 }
             }
@@ -4750,7 +5020,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             view,
             flags: ParamFlags::NONE,
         };
-        self.push_node(V::Row(ROW_PARAM), p.encode(), r);
+        self.push_node(V::Row(ROW_PARAM), p.encode(None), r);
     }
 
     /// The open item of a block ([`F_ATTRS`]) has no false `cfg` among its outer attributes:
@@ -4994,6 +5264,113 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push(V::Pred(answer), NONE, r);
     }
 
+    fn defer_condition(&mut self, op: Condition, r: Range) {
+        let mut node = Node::of(0);
+        node.a = idx(self.buffers.0.condition_tests.len());
+        with alloc = self.scratch { self.buffers.0.condition_tests.push((op, r)) };
+        self.push_node(V::Expr, node, r);
+    }
+
+    fn emit_condition(&mut self, start: u32, positive: bool) -> Option<()> {
+        let start = u32_to_usize(start);
+        for i in start..self.buffers.0.condition_tests.len() {
+            let nodes = &self.buffers.0.condition_tests;
+            let &(op, r) = nodes.get(i)?;
+            let id = match op {
+                Condition::Is { pat, init } => self.put_is(pat, init, r, positive),
+                Condition::Paren(index) => {
+                    let child = ConditionOperand::Deferred(index).resolve(nodes)?;
+                    self.put_expr(Expr::Paren(child), r)
+                }
+                Condition::And(lhs, rhs) => {
+                    let (lhs, rhs) = (lhs.resolve(nodes)?, rhs.resolve(nodes)?);
+                    self.put_expr(Expr::Binary { op: BinOp::And, lhs, rhs }, r)
+                }
+                Condition::Emitted(_) => return None,
+            };
+            self.buffers.0.condition_tests.get_mut(i)?.0 = Condition::Emitted(id);
+        }
+        let value = self.vals.0.last_mut()?;
+        value.id = value.operand().resolve(&self.buffers.0.condition_tests)?.0;
+        self.buffers.0.condition_tests.truncate(start);
+        Some(())
+    }
+
+    fn put_is(&mut self, pat: PatId, init: ExprId, r: Range, positive: bool) -> ExprId {
+        let value = if positive {
+            Expr::Let { pat, init }
+        } else {
+            self.boolean_match(pat, init, r)
+        };
+        let id = self.put_expr(value, r);
+        if let Some(row) = self.out.buffers.0.exprs.get_mut(u32_to_usize(id.0)) {
+            row.flags |= super::form::IS_PATTERN;
+        } else {
+            self.parse_error();
+        }
+        id
+    }
+
+    fn boolean_match(&mut self, pat: PatId, scrutinee: ExprId, r: Range) -> Expr {
+        let yes = self.put_expr(Expr::Lit(Lit::Bool(true)), r);
+        let no = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+        let wild = self.put_pat(Pat::Wild, r);
+        let arms = self.put_rows_of(&[
+            (Arm { pat, guard: None, body: yes }.encode(), r),
+            (Arm { pat: wild, guard: None, body: no }.encode(), r),
+        ]);
+        // Like Elvis, this selects a value with a generated fallback arm. Type checking
+        // excludes synthetic matches from the wildcard-enum-match diagnostic.
+        Expr::Match { scrutinee, arms, source: MatchSource::Elvis }
+    }
+
+    /// A non-`&&` operator closes a boolean operand. Its left spine may
+    /// already have provisionally activated bindings, as in `x is A(v) &&
+    /// check(v) || b`. Restore any outer bindings before reading the RHS.
+    fn boolean_left_operand(&mut self, start: u32, locals: u32) {
+        let Some(&(Condition::Is { init, .. }, _)) = self.buffers.0.condition_tests.get(u32_to_usize(start))
+            else { return };
+        if self.buffers.0.locals.len() > u32_to_usize(locals) {
+            self.restore_condition_reads(u32_to_usize(init.0).saturating_add(1), locals);
+            self.pop_locals(locals);
+        }
+        if self.emit_condition(start, false).is_none() {
+            self.parse_error();
+        }
+    }
+
+    fn restore_condition_reads(&mut self, first: usize, locals: u32) {
+        let mut hidden = guard(Map::<u32, u32>::new(), self.scratch);
+        let active = &self.buffers.0.locals;
+        let mut first_pat = NONE;
+        for local in active.get(u32_to_usize(locals)..).unwrap_or_default() {
+            let prev = active.get(u32_to_usize(local.prev)).map_or(NONE, |p| p.pat);
+            let original = hidden.get(&prev).copied().unwrap_or(prev);
+            with alloc = self.scratch { hidden.insert(local.pat, original) };
+            first_pat = first_pat.min(local.pat);
+        }
+        if first_pat != NONE {
+            for row in self.out.buffers.0.exprs.iter_mut().skip(first) {
+                if let Ok(Expr::Local { pat, path }) = Expr::decode(*row) {
+                    if let Some(&outer) = hidden.get(&pat.0) {
+                        *row = if outer == NONE {
+                            Expr::Path(path)
+                        } else {
+                            Expr::Local { pat: PatId(outer), path }
+                        }.encode();
+                    }
+                }
+            }
+            for row in self.out.buffers.0.pats.iter_mut().skip(u32_to_usize(first_pat)) {
+                if let Ok(Pat::Bind { shadows: Some(pat), .. }) = Pat::decode(*row) {
+                    if let Some(&outer) = hidden.get(&pat.0) {
+                        row.c = outer;
+                    }
+                }
+            }
+        }
+    }
+
     fn binary(&mut self, f: &Frame, r: Range) -> Expr {
         let lhs = self.kid(f, 0, |v| v == V::Expr);
         let rhs = self.kid(f, 1, |v| v == V::Expr);
@@ -5170,10 +5547,51 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         self.push_node(V::StmtList, node, r);
     }
 
+    /// Inspect only immediate children after the unsafe keyword. An attribute,
+    /// nested body or function parameter cannot contribute hazard names.
+    fn unsafe_hazards(&self, f: &Frame) -> UnsafeHazards {
+        let Some(values) = self.vals.0.get(u32_to_usize(f.base)..) else {
+            return UnsafeHazards::Invalid;
+        };
+        let mut children = values.iter().take_while(|v| v.v != V::Tok(FN_KW));
+        if !children.any(|v| v.v == V::Tok(UNSAFE_KW)) {
+            return UnsafeHazards::Unscoped;
+        }
+        let Some(open) = children.next().filter(|v| v.v == V::Tok(L_PAREN)) else {
+            return UnsafeHazards::Unscoped;
+        };
+        if open.range.get(self.text()) != Some("(") {
+            return UnsafeHazards::Invalid;
+        }
+        let mut hazards = parser::UnsafeHazardSet::EMPTY;
+        loop {
+            let Some(hazard) = children.next().filter(|v| v.v == V::Tok(IDENT))
+                .and_then(|v| v.range.get(self.text())).and_then(parser::UnsafeHazard::from_name)
+            else { return UnsafeHazards::Invalid };
+            hazards = hazards.insert(hazard);
+            let Some(delimiter) = children.next() else { return UnsafeHazards::Invalid };
+            let Some(kind) = delimiter.token() else { return UnsafeHazards::Invalid };
+            if delimiter.range.get(self.text()) != kind.fixed_text() {
+                return UnsafeHazards::Invalid;
+            }
+            if kind == SyntaxKind::R_PAREN {
+                return UnsafeHazards::Scoped(hazards);
+            }
+            if !matches!(kind, PIPE | COMMA) {
+                return UnsafeHazards::Invalid;
+            }
+        }
+    }
+
     fn block(&mut self, f: &Frame, r: Range) {
         let list = self.first(f, V::StmtList);
         let is_ghost = self.has_tok(f, GHOST_KW);
         let is_proof = self.has_tok(f, PROOF_KW);
+        let hazards = if f.flags & F_UNSAFE != 0 {
+            self.unsafe_hazards(f)
+        } else {
+            UnsafeHazards::Unscoped
+        };
         self.done(f);
         let Some(list) = list else {
             let e = self.put_expr(Expr::Missing, r);
@@ -5216,6 +5634,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         };
         let tail = if kind == BlockKind::Try { Some(self.try_block_tail(tail, r)) } else { tail };
         let e = self.put_expr(Expr::Block { stmts, tail, scope, kind }, r);
+        if hazards != UnsafeHazards::Unscoped {
+            if hazards == UnsafeHazards::Invalid {
+                self.diag(DiagKind::Syntax, r);
+            }
+            let Some(row) = self.out.buffers.0.exprs.get_mut(e.ix()) else { self.parse_error(); return };
+            row.e = hazards.code();
+        }
         if f.flags & F_LOOP != 0 {
             self.loop_target = e.0;
         }
@@ -5384,9 +5809,44 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
     }
 
-    fn fn_header_flags(&self, f: &Frame) -> Option<u32> {
+    fn fn_header_flags(&mut self, f: &Frame) -> Option<u32> {
         use parser::FnQualifier;
-        let children = self.vals.0.get(u32_to_usize(f.base)..)?.iter().map(|v| {
+        let hazards = self.unsafe_hazards(f);
+        let values = self.vals.0.get(u32_to_usize(f.base)..)?;
+        // Preserve Invalid even for a recovered empty list. Only skip the
+        // malformed list; the surrounding header must still pass fold_header.
+        let mut rejected = 0..0;
+        if hazards == UnsafeHazards::Invalid {
+            let start = values.iter().position(|v| v.v == V::Tok(UNSAFE_KW))?.checked_add(1)?;
+            let (open, tail) = values.get(start..)?.split_first()?;
+            if open.v != V::Tok(L_PAREN) || open.range.get(self.text()) != Some("(") {
+                return None;
+            }
+            let edition = crate::parser_edition(self.edition);
+            let mut end = start.checked_add(1)?;
+            for v in tail {
+                let Some(kind) = v.token() else { break };
+                let word = v.range.get(self.text())?;
+                if kind == IDENT {
+                    // A replayed qualifier must never disappear into an unclosed list.
+                    if FnQualifier::from_word(word, edition).is_some()
+                        || !matches!(parser::LexedStr::single_token(edition, word), Some((IDENT, None)))
+                    {
+                        return None;
+                    }
+                } else if !matches!(kind, PIPE | COMMA | SyntaxKind::R_PAREN)
+                    || kind.fixed_text() != Some(word)
+                {
+                    break;
+                }
+                end = end.checked_add(1)?;
+                if kind == SyntaxKind::R_PAREN {
+                    break;
+                }
+            }
+            rejected = start..end;
+        }
+        let children = values.iter().enumerate().filter(|(i, _)| !rejected.contains(i)).map(|(_, v)| {
             if let V::Skipped(kind @ (ATTR | VISIBILITY | DOC_COMMENT | SyntaxKind::IMPL_RESTRICTION)) = v.v {
                 self.fn_decoration(kind, v.range)
             } else if v.v == V::Abi {
@@ -5396,8 +5856,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             } else if v.v == V::Row(ROW_ATTR) {
                 ATTR
             } else if let V::Tok(kind) = v.v {
-                if FnQualifier::is_header_keyword(kind)
-                    && kind.fixed_text().is_some_and(|word| v.range.get(self.text()) == Some(word))
+                if kind == IDENT || ((FnQualifier::is_header_keyword(kind) || FnQualifier::is_hazard_token(kind))
+                    && kind.fixed_text().is_some_and(|word| v.range.get(self.text()) == Some(word)))
                 {
                     kind
                 } else {
@@ -5407,7 +5867,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 ERROR
             }
         });
-        FnQualifier::fold_header(children, sig::with_fn_mode(0, FnMode::Exec), |flags, q| {
+        let flags = FnQualifier::fold_header(children, sig::with_fn_mode(0, FnMode::Exec), |flags, q| {
             match q {
                 FnQualifier::Ghost | FnQualifier::Spec => sig::with_fn_mode(flags, FnMode::Spec),
                 FnQualifier::Proof => sig::with_fn_mode(flags, FnMode::Proof),
@@ -5422,7 +5882,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 FnQualifier::Safe => flags | sig::SAFE,
                 FnQualifier::Extern => flags | sig::EXTERN,
             }
-        })
+        })?;
+        if flags & sig::UNSAFE == 0 {
+            return Some(flags);
+        }
+        if hazards == UnsafeHazards::Invalid {
+            let first = values.get(rejected.start)?;
+            let last = values.get(rejected.end.checked_sub(1)?)?;
+            self.diag(DiagKind::Syntax, Range::new(first.range.start, last.range.end));
+        }
+        Some(flags | (hazards.code() << sig::HAZARD_SHIFT))
     }
 
     fn signature_root(&mut self, f: &Frame, item: ItemKind) {
@@ -5446,7 +5915,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 V::Skipped(kind) if item == ItemKind::Machine && is_item(kind) => helpers.push((i, kind)),
                 V::Skipped(BLOCK_EXPR) if root.block.is_none() => root.block = Some(v.range),
                 V::Skipped(IMPL_DELEGATE) if root.delegate.is_none() => root.delegate = Some(v.range),
-                V::Vis if root.vis.is_none() => root.vis = Some(Vis::decode(v.node.flags, v.node.a)),
+                V::Vis if root.vis.is_none() => root.vis = Some((v.node.flags, v.node.a)),
                 V::Name if root.name.is_none() => root.name = Some(v.id),
                 V::Ret if root.ret.is_none() => root.ret = Some(v.id),
                 V::EffectRow if root.effect_row.is_none() => root.effect_row = Some(v.id),
@@ -5597,7 +6066,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             set_word(h, head::SHAPE, u32::from(shape_bits(Shape::Unit)));
         }
         set_word(h, head::NAME, name);
-        let (vis_code, vis_path) = root.vis.unwrap_or(Vis::Private).encode();
+        let (vis_code, vis_path) = root.vis.unwrap_or_else(|| Vis::Private.encode(false));
         set_pair(h, head::VIS, u32::from(vis_code), vis_path);
         if let Some(abi) = root.abi {
             let (start, end) =
@@ -5688,6 +6157,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             ItemKind::Fn => {
                 let params = self.list_of(f, L::Params).map(|l| l.0);
                 let using_params = self.list_of(f, L::UsingParams).map(|l| l.0);
+                if let Some(list) = params {
+                    set_pair(&mut self.out.head, head::BODY_PARAM_ROWS, list.start, list.len);
+                }
                 let body = self.first(f, V::Expr);
                 let ret = self.first(f, V::Ret).map_or(NONE, |v| v.id);
                 let ret_pat = self.first(f, V::RetPat).map_or(NONE, |v| v.id);
@@ -5703,7 +6175,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     }
                 }
                 let Some(header) = self.fn_header_flags(f) else { self.parse_error(); return };
-                let body_flags = header & (sig::FN_MODE_MASK | sig::ASYNC | sig::GEN | sig::PURE | sig::COMPTIME);
+                let body_flags = header & (sig::FN_MODE_MASK | sig::ASYNC | sig::GEN | sig::PURE
+                    | sig::COMPTIME | sig::UNSAFE | sig::HAZARD_MASK);
                 self.done(f);
                 if f.flags & (F_ASYNC | F_GEN) != 0 {
                     set_word(&mut self.out.head, head::TY, ret);
@@ -6038,16 +6511,20 @@ mod verification_tests {
     #[test]
     fn replay_rejects_misspelled_header_tokens() -> Result<(), &'static str> {
         use super::DiagKind;
-        use crate::{ZirFile, scratch::guard};
-        use parser::SyntaxKind::{ASYNC_KW, EXTERN_KW, FN_KW, PROOF_KW, STRING};
+        use crate::{lower_file, scratch::guard};
+        use parser::SyntaxKind::{ASYNC_KW, EXTERN_KW, FN_KW, IDENT, PROOF_KW, STRING};
         let alloc = blaze_own::testing::heap().alloc();
         for (source, original, forged) in [
             ("async fn f() {}", ASYNC_KW, PROOF_KW),
             ("fn f() {}", FN_KW, ASYNC_KW),
             ("extern \"C\" fn f() {}", EXTERN_KW, ASYNC_KW),
             ("extern \"C\" fn f() {}", STRING, EXTERN_KW),
+            ("unsafe(bounds) proof fn f() {}", PROOF_KW, IDENT),
+            ("unsafe(bad) proof fn f() {}", PROOF_KW, IDENT),
         ] {
-            let mut file = guard(with alloc = alloc { ZirFile::parse(source) }.map_err(|_| "parse")?, alloc);
+            let mut file = guard(with alloc = alloc {
+                lower_file(source.as_bytes(), parser::Edition::CURRENT, parser::Extensions::BLAZE_2027)
+            }.map_err(|_| "parse")?, alloc);
             let row = file.data.iter().position(|&data| data == u64::from(u16::from(original)))
                 .ok_or("missing header token")?;
             *file.data.get_mut(row).ok_or("missing token payload")? = u64::from(u16::from(forged));
@@ -6057,6 +6534,7 @@ mod verification_tests {
                 assert!(view.diags().any(|d| matches!(d, Ok(diag) if diag.kind == DiagKind::Syntax)), "{source}");
                 assert_eq!(view.fn_mode(), FnMode::Exec);
             }
+            assert!(body.view().body().is_none(), "{source}");
         }
         Ok(())
     }
@@ -6075,8 +6553,8 @@ mod verification_tests {
         machine.token(FN_KW, Range::new(0, 2), None);
         machine.token(ASYNC_KW, Range::new(3, 8), None);
         machine.token(GEN_KW, Range::new(9, 12), None);
-        let frame = machine.buffers.0.frames.last().ok_or("missing FN frame")?;
-        assert_eq!(machine.fn_header_flags(frame), Some(0));
+        let frame = *machine.buffers.0.frames.last().ok_or("missing FN frame")?;
+        assert_eq!(machine.fn_header_flags(&frame), Some(0));
         machine.enter(BLOCK_EXPR);
         assert!(machine.buffers.0.coros.is_empty());
         Ok(())

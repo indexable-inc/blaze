@@ -227,13 +227,24 @@ fn generator_header(view: ZirView<'_>, item: usize) -> Option<bool> {
                 return None;
             }
             let raw_kind = parser::word_kind(raw);
-            let expected = if raw_kind == K::IDENT {
-                K::from_contextual_keyword(view.raw_token_text(wide(tokens.start)), view.edition)?
+            // Hazard identifiers stay identifiers, even when their spelling is
+            // contextual. The shared header fold checks their position and separators.
+            if parser::FnQualifier::is_hazard_token(kind) {
+                let text = view.raw_token_text(wide(tokens.start));
+                if raw_kind != kind || text.is_empty()
+                    || kind.fixed_text().is_some_and(|fixed| fixed != text)
+                {
+                    return None;
+                }
             } else {
-                raw_kind
-            };
-            if kind != expected || !parser::FnQualifier::is_header_keyword(kind) {
-                return None;
+                let expected = if raw_kind == K::IDENT {
+                    K::from_contextual_keyword(view.raw_token_text(wide(tokens.start)), view.edition)?
+                } else {
+                    raw_kind
+                };
+                if kind != expected || !parser::FnQualifier::is_header_keyword(kind) {
+                    return None;
+                }
             }
             at = at.checked_add(1)?;
             return Some(kind);
@@ -277,7 +288,7 @@ fn generator_header(view: ZirView<'_>, item: usize) -> Option<bool> {
         },
     )?;
     // An omitted root bit must never conceal a body dependency.
-    let mask = inst_flags::COMPTIME | inst_flags::CONST | inst_flags::ASYNC;
+    let mask = inst_flags::COMPTIME | inst_flags::CONST | inst_flags::ASYNC | inst_flags::UNSAFE;
     ((modifiers & mask) == (*view.flags.get(range.start)? & mask)).then_some(generator)
 }
 
@@ -1546,6 +1557,24 @@ mod tests {
     }
 
     #[test]
+    fn damaged_hazard_separator_keeps_body_dependencies() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut file = guard(crate::lower_file(
+                b"unsafe(bounds | ptr) fn f() {}", Edition::CURRENT, crate::Extensions::BLAZE_2027,
+            ).map_err(|_| "lower scoped function")?, alloc);
+            assert_eq!(super::generator_header(file.view(), 0), Some(false));
+            assert!(!file.view().item_exports_body(0));
+            let pipe = file.data.iter().position(|&data| data == u64::from(u16::from(super::K::PIPE)))
+                .ok_or("missing hazard separator")?;
+            *file.data.get_mut(pipe).ok_or("missing separator data")? = u64::from(u16::from(super::K::COMMA));
+            assert_eq!(super::generator_header(file.view(), 0), None);
+            assert!(file.view().item_exports_body(0));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_a_unit_fn_token_can_end_a_source_header() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
@@ -1677,6 +1706,11 @@ mod tests {
                 ("fn f() -> [u8; _] { [0; 1] }", true),
                 ("fn f() -> some_macro!() { a() }", true),
                 ("fn f() -> Result<Config, ErrA | ErrB> { x }", false),
+                ("pub(pkg) unsafe(bounds | ptr, ffi) fn f() {}", false),
+                ("gen unsafe(ffi) fn f() { yield 0; }", true),
+                ("fn f(comptime_value: u64 = 5) {}", false),
+                ("fn f<comptime A: Align>() {}", true),
+                ("fn f<out T>() {}", true),
                 ("fn f(_: Config) -> Result<Config, ErrA | ErrB> { x }", false),
                 ("fn f(x: &u8) -> &'_ u8 { x }", false),
                 ("fn f() -> fn(_: u8) -> u8 { todo!() }", false),
@@ -1692,6 +1726,53 @@ mod tests {
                 )?, alloc);
                 assert_eq!(file.item_count(), 1, "{source}");
                 assert_eq!(file.view().item_exports_body(0), exports, "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signature_edits_change_the_item_digest() -> Result<(), crate::ParseError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let lower = |source: &str| crate::lower_file(
+                source.as_bytes(), Edition::CURRENT, crate::Extensions::BLAZE_2027,
+            );
+            for (before, after) in [
+                ("fn f(x: u64 = 5000) {}", "fn f(x: u64 = 6000) {}"),
+                ("unsafe(ffi) fn f() {}", "unsafe(ptr) fn f() {}"),
+                ("unsafe(ptr) fn f() {}", "unsafe fn f() {}"),
+                ("fn f(g: fn(A) -> B / e) {}", "fn f(g: move fn(A) -> B / e) {}"),
+                ("fn f(g: fn[&](A) -> B / e) {}", "fn f(g: fn[&mut](A) -> B / e) {}"),
+                ("fn f(g: fn[move](A) -> B / e) {}", "fn f(g: fn[move](A) -> B / pure) {}"),
+                ("fn f(g: Fn(A) -> B / {io}) {}", "fn f(g: Fn(A) -> B / e) {}"),
+                ("fn f(&self.{a, b}) {}", "fn f(&mut self.{a, b}) {}"),
+                ("fn f(&mut self.{a, b}) {}", "fn f(&mut self.{a, mut b}) {}"),
+                ("fn f(&'a mut self.{.. - a}) {}", "fn f(&'a mut self.{.. - b}) {}"),
+                ("fn f<comptime A: Align>() {}", "fn f<comptime A: usize>() {}"),
+                ("fn f<comptime N: usize = 1>() {}", "fn f<comptime N: usize = 2>() {}"),
+                ("struct S<out T>;", "struct S<in T>;"),
+                ("struct S<in T>;", "struct S<inv T>;"),
+                ("struct S<inv T>;", "struct S<T>;"),
+                ("pub(pkg) fn f() {}", "pub(crate) fn f() {}"),
+                ("pub(pkg) fn f() {}", "pub(in pkg) fn f() {}"),
+                ("pub(pkg) fn f() {}", "pub fn f() {}"),
+                ("fn f(x: A | B) -> C | D {}", "fn f(x: A | B) -> C | E {}"),
+                ("fn f(x: Vec<A | B>) {}", "fn f(x: Vec<A | C>) {}"),
+                ("type U = A | 1;", "type U = A | 2;"),
+                ("type U = 1u8 | 2u8;", "type U = 1u16 | 2u8;"),
+                ("type U = -1 | 2;", "type U = 1 | 2;"),
+                ("type U = true | false;", "type U = false | true;"),
+                (r#"type U = "GET" | "POST";"#, r#"type U = "GET" | "PUT";"#),
+                ("type Port = u16 where p >= 1;", "type Port = u16 where p >= 2;"),
+                ("type Port = u16 where |p| p >= 1;", "type Port = u16 where |p| p > 1;"),
+                ("type Port = u16 is 1..=65535;", "type Port = u16 is 1..=1024;"),
+            ] {
+                let old = guard(lower(before)?, alloc);
+                let new = guard(lower(after)?, alloc);
+                assert_eq!(old.item_count(), 1, "{before}");
+                assert_eq!(new.item_count(), 1, "{after}");
+                assert_ne!(old.view().item_sig_hash_typed(0), new.view().item_sig_hash_typed(0), "{before}");
             }
         }
         Ok(())
@@ -1723,9 +1804,18 @@ mod tests {
                  "fn f() -> bstd::Result<Config, _> { b() }", true),
                 ("fn f() -> some_macro!() { a() }", "fn f() -> some_macro!() { b() }", true),
                 (explicit, "fn f() -> Result<Config, ErrA | ErrB> { b() }", false),
+                ("fn f() { x is A }", "fn f() { x is B }", false),
+                ("fn f() { x is A }", "fn f() { y is A }", false),
+                ("fn f<T>() { x is A }", "fn f<T>() { x is B }", true),
+                ("fn f<comptime N: usize>() { x is A }", "fn f<comptime N: usize>() { y is A }", true),
+                ("fn f() { unsafe(bounds) {} }", "fn f() { unsafe(ptr) {} }", false),
+                ("fn f() { unsafe(ptr) {} }", "fn f() { unsafe {} }", false),
+                ("fn f() { let x: A | B; }", "fn f() { let x: A | C; }", false),
+                ("fn f() { let x: 1u8 | 2u8; }", "fn f() { let x: 1u8 | 3u8; }", false),
             ] {
                 let old = guard(lower(before)?, alloc);
                 let new = guard(lower(after)?, alloc);
+                assert_ne!(old.view().item_body_hash_typed(0), new.view().item_body_hash_typed(0), "{before}");
                 let old_sig = old.view().item_sig_hash_typed(0);
                 let new_sig = new.view().item_sig_hash_typed(0);
                 assert_eq!(old_sig != new_sig, exports, "{before}");

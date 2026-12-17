@@ -170,6 +170,79 @@ fn leading_dot_variants_are_rejected_in_expressions_and_patterns() {
 }
 
 #[test]
+fn callable_capture_and_reference_syntax_are_distinct() {
+    let blaze = BlazeEdition::Blaze2026_11.default_extensions();
+    for (ty, kind, spelling) in [
+        ("move fn(A) -> B / e", SyntaxKind::MOVE_KW, "move"),
+        ("fn[move](A) -> B / pure", SyntaxKind::MOVE_KW, "move"),
+        ("fn[&](A) -> B / {io}", SyntaxKind::AMP, "&"),
+        ("fn[&mut](A) -> B / e", SyntaxKind::MUT_KW, "mut"),
+    ] {
+        check_parse_subseq(&format!("type F = Box<{ty}>;"), blaze, &[
+            StepExpect::Enter(SyntaxKind::FN_PTR_TYPE),
+            StepExpect::Token(kind, spelling),
+            StepExpect::Enter(SyntaxKind::PARAM_LIST),
+            StepExpect::Enter(SyntaxKind::EFFECT_ROW),
+        ]);
+    }
+    for ty in ["&fn(A) -> B", "&mut fn(A) -> B / e", "&unsafe extern \"C\" fn(A) -> B"] {
+        check_parse_subseq(&format!("type F = {ty};"), blaze, &[
+            StepExpect::Enter(SyntaxKind::REF_TYPE),
+            StepExpect::Enter(SyntaxKind::FN_PTR_TYPE),
+        ]);
+    }
+    for (ty, extensions) in [
+        ("fn[]()", blaze),
+        ("fn[mut]()", blaze),
+        ("move fn[&]()", blaze),
+        ("fn[&mut()", blaze),
+        ("move fn()", Extensions::NONE),
+        ("fn[&]()", Extensions::NONE),
+        ("fn() -> 1 | 2", Extensions::NONE),
+    ] {
+        let text = format!("type F = {ty};");
+        let input = LexedStr::new(Edition::CURRENT, &text).to_input(Edition::CURRENT);
+        let output = TopEntryPoint::SourceFile.parse(input.tokens().with_extensions(extensions));
+        assert!(output.iter().any(|step| matches!(step, crate::Step::Error { .. })), "{ty}");
+    }
+}
+
+#[test]
+fn unions_in_records_and_callable_signatures() {
+    use crate::SyntaxKind::{
+        BIN_EXPR, CAST_EXPR, COMMA, EFFECT_ROW, FN_PTR_TYPE, IDENT, PARENTHESIZED_ARG_LIST,
+        PATTERN_TYPE, PIPE, RECORD_FIELD, RET_TYPE, TYPE_ARG, UNION_TYPE,
+    };
+    use StepExpect::{Enter, Token};
+
+    let blaze = BlazeEdition::Blaze2026_11.default_extensions();
+    for text in ["type Record = { value: A | B };", "type Spread = { ..A | B };"] {
+        check_parse_subseq(text, blaze, &[Enter(RECORD_FIELD), Enter(UNION_TYPE)]);
+    }
+    for (text, callable) in [
+        ("type F = fn[&]() -> A | B / e;", FN_PTR_TYPE),
+        ("type G = fn() -> A | B / {io};", FN_PTR_TYPE),
+        ("type I = Fn() -> A | B / e;", PARENTHESIZED_ARG_LIST),
+    ] {
+        check_parse_subseq(text, blaze, &[
+            Enter(callable), Enter(RET_TYPE), Enter(UNION_TYPE), Enter(EFFECT_ROW),
+        ]);
+    }
+    for text in ["type H = fn() -> 1 | 2;", "type C = fn() -> 'x' | b'y';"] {
+        check_parse_subseq(text, blaze, &[
+            Enter(RET_TYPE), Enter(UNION_TYPE), Enter(PATTERN_TYPE), Enter(PATTERN_TYPE),
+        ]);
+    }
+    check_parse_subseq("type Args = Fn(1 | 2, B);", blaze, &[
+        Enter(TYPE_ARG), Enter(UNION_TYPE), Token(COMMA, ","), Enter(TYPE_ARG), Token(IDENT, "B"),
+    ]);
+    check_parse("fn f() { |x: fn() -> A| -> T { x() } }", blaze, &[]);
+    check_parse_subseq("fn f() { x as fn() -> A | y }", blaze, &[
+        Enter(BIN_EXPR), Enter(CAST_EXPR), Enter(RET_TYPE), Token(PIPE, "|"), Token(IDENT, "y"),
+    ]);
+}
+
+#[test]
 fn slash_effect_rows_in_signatures_and_bounds() {
     let blaze = BlazeEdition::Blaze2026_11.default_extensions();
     let row = [StepExpect::Enter(SyntaxKind::EFFECT_ROW), StepExpect::Token(SyntaxKind::SLASH, "/")];
@@ -199,6 +272,7 @@ fn slash_effect_rows_in_signatures_and_bounds() {
         "fn f<T>() where T: Copy / e {}",
         "fn f<F: FnMut() -> T / e>() {}",
         "fn f<F: FnOnce() / {}>() {}",
+        "fn f<F: FnOnce(A) -> B / pure>() {}",
         "fn f(g: impl Fn() -> u32 / {diverge, ..e}) {}",
         "fn f(g: impl Fn() -> u32 / {}) {}",
         "type F = dyn Fn() -> u32 / e + Send;",

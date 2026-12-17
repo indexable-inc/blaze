@@ -10,7 +10,7 @@ use blaze_own::{Alloc, cap::Vec};
 use crate::{Guarded, scratch::vector};
 use blaze_surface::{Edition, ImplFlags};
 use parser::SyntaxKind::{
-    self, COMMA, CONST_KW, ENUM_KW, FOR_KW, IDENT, IMPL_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
+    self, COMMA, CONST_KW, ENUM_KW, FOR_KW, IDENT, IMPL_KW, IN_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
     LIFETIME_IDENT, MINUS, POUND, R_ANGLE, R_BRACK, R_CURLY, R_PAREN, SEMICOLON, STRUCT_KW,
     TRAIT_KW, TYPE_KW, UNION_KW, UNSAFE_KW, WHERE_KW,
 };
@@ -35,7 +35,7 @@ pub struct ImplHeader<'t, 'a> {
 /// Why a header did not read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HeaderError {
-    /// The lexer refused the text or the header tokens did not fit in scratch.
+    /// The lexer refused the text, a modifier was invalid, or the tokens did not fit in scratch.
     Lex,
     /// No `impl` keyword after the modifiers.
     NoImpl,
@@ -48,7 +48,7 @@ pub enum HeaderError {
 impl core::fmt::Display for HeaderError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            HeaderError::Lex => "the impl header could not be tokenized",
+            HeaderError::Lex => "the impl header contains invalid tokens or modifiers",
             HeaderError::NoImpl => "no `impl` after the header's modifiers",
             HeaderError::Unclosed => "the impl header leaves a bracket open",
             HeaderError::NoSelfType => "the impl header names no self type",
@@ -213,6 +213,93 @@ fn delegation_target<'t>(
     target.map(Some).ok_or(HeaderError::Unclosed)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenericStart {
+    Other,
+    Type,
+    Variance,
+    Const,
+}
+
+fn is_colon_pair(tok: Tok, mut tail: impl Iterator<Item = Tok>) -> bool {
+    tok.kind == SyntaxKind::COLON
+        && tail.next().is_some_and(|next| next.kind == SyntaxKind::COLON && tok.end == next.start)
+}
+
+/// Both impl readers count the same parameters. Contextual modifiers are ordinary
+/// names unless followed by a name, and raw identifiers never modify a parameter.
+fn generic_start(
+    kind: SyntaxKind,
+    word: &str,
+    mut tail: impl Iterator<Item = Tok>,
+) -> Result<GenericStart, GenericsError> {
+    let next = tail.next();
+    let (start, after_name) = if kind == LIFETIME_IDENT {
+        (GenericStart::Other, next)
+    } else if !matches!(kind, IDENT | IN_KW | CONST_KW) {
+        return Err(GenericsError::Lex);
+    } else if next.is_some_and(|tok| tok.kind == IDENT) {
+        if matches!(word, "in" | "out" | "inv") {
+            (GenericStart::Variance, tail.next())
+        } else if kind == CONST_KW || word == "comptime" {
+            (GenericStart::Const, tail.next())
+        } else {
+            return Err(GenericsError::Lex);
+        }
+    } else if kind == IDENT {
+        (GenericStart::Type, next)
+    } else {
+        return Err(GenericsError::Lex);
+    };
+    let following = after_name.map(|tok| tok.kind);
+    if after_name.is_some_and(|tok| tok.kind == SyntaxKind::COLON && !is_colon_pair(tok, tail))
+        || (start != GenericStart::Const && matches!(following, None | Some(COMMA | R_ANGLE)))
+        || (matches!(start, GenericStart::Type | GenericStart::Variance)
+            && following == Some(SyntaxKind::EQ))
+    {
+        Ok(start)
+    } else {
+        Err(GenericsError::Lex)
+    }
+}
+
+/// Like the parser's `not_a_qualified_path`, prefer generics in `impl<T> ::m::S<T>`.
+/// For other prefixes, only a joint `::` after the matching `>` rules out a list.
+fn starts_generic_list(mut prefix: impl Iterator<Item = Tok> + Clone) -> bool {
+    if prefix.next().map(|tok| tok.kind) != Some(L_ANGLE) {
+        return false;
+    }
+    let mut tail = prefix.clone();
+    let first = tail.next().map(|tok| tok.kind);
+    if matches!(first, None | Some(R_ANGLE | POUND | CONST_KW | IN_KW)) {
+        return true;
+    }
+    if matches!(first, Some(IDENT | LIFETIME_IDENT)) {
+        let mut after_name = tail.next();
+        if first == Some(IDENT) && after_name.is_some_and(|tok| tok.kind == IDENT) {
+            after_name = tail.next();
+        }
+        if matches!(after_name.map(|tok| tok.kind), None | Some(R_ANGLE | COMMA | SyntaxKind::EQ))
+            || after_name.is_some_and(|tok| tok.kind == SyntaxKind::COLON && !is_colon_pair(tok, tail))
+        {
+            return true;
+        }
+    }
+    let mut depth = Brackets { group: 0, angle: 1 };
+    let mut prev = None;
+    while let Some(tok) = prefix.next() {
+        let d = delim(tok.kind, prev == Some((MINUS, tok.start)));
+        if depth.step(d).is_err() {
+            return true;
+        }
+        if depth.is_top() {
+            return !prefix.next().is_some_and(|first| is_colon_pair(first, prefix));
+        }
+        prev = Some((tok.kind, tok.end));
+    }
+    true
+}
+
 /// The header `text` of an impl item read in `edition`, its parameter names in `alloc`.
 pub fn impl_header<'t, 'a>(
     text: &'t str,
@@ -255,15 +342,7 @@ pub fn impl_header<'t, 'a>(
     }
     at += 1;
     let mut params = vector::<&'t str>(alloc);
-    // Match the parser's not_a_qualified_path lookahead. In particular,
-    // `<T as Tr>::Assoc` is a type, while `<T = U>` declares a parameter.
-    let mut prefix = toks.iter().skip(at).map(|tok| tok.kind);
-    if matches!(
-        (prefix.next(), prefix.next(), prefix.next()),
-        (Some(L_ANGLE), Some(R_ANGLE | POUND | CONST_KW), _)
-            | (Some(L_ANGLE), Some(IDENT | LIFETIME_IDENT),
-                Some(R_ANGLE | COMMA | SyntaxKind::COLON | SyntaxKind::EQ))
-    ) {
+    if starts_generic_list(toks.iter().skip(at).copied()) {
         // Params tracks the inner delimiters, so its End is the list's own '>'.
         let mut walk = Params::new();
         at += 1;
@@ -273,7 +352,10 @@ pub fn impl_header<'t, 'a>(
             at += 1;
             match walk.next(tok.kind, tok_delim(&toks, i, &tok)) {
                 ParamTok::Start => {
-                    let name = if tok.kind == CONST_KW {
+                    let tail = toks.iter().skip(at).copied();
+                    let start = generic_start(tok.kind, word(&tok), tail)
+                        .map_err(|_| HeaderError::Lex)?;
+                    let name = if matches!(start, GenericStart::Variance | GenericStart::Const) {
                         toks.get(i + 1).filter(|it| it.kind == IDENT).map(word)
                     } else {
                         (tok.kind == IDENT).then(|| word(&tok))
@@ -432,10 +514,10 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
     None
 }
 
-/// Why an item's declared lifetimes were not counted ([`declared_lifetimes`]).
+/// Why an item's generic parameters could not be read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GenericsError {
-    /// The lexer refused the text.
+    /// The lexer refused the text or a parameter modifier was invalid.
     Lex,
     /// A `<`, `(`, `[` or `{` the text does not close.
     Unclosed,
@@ -449,7 +531,7 @@ pub enum GenericsError {
 impl core::fmt::Display for GenericsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            GenericsError::Lex => "the item's text does not lex",
+            GenericsError::Lex => "the item contains invalid tokens or parameter modifiers",
             GenericsError::Unclosed => "the item's text leaves a bracket open",
             GenericsError::NoKeyword => {
                 "no `struct`, `enum`, `union`, `trait` or `type` and a name in the item's text"
@@ -581,6 +663,12 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
     }
     let mut state = At::Seek { group: 0 };
     let mut params = Params::new();
+    let tokens_from = |start| {
+        (start..lexed.len()).filter(|&j| !lexed.kind(j).is_trivia()).map(|j| {
+            let range = lexed.text_range(j);
+            Tok { kind: lexed.kind(j), start: range.start, end: range.end }
+        })
+    };
     let mut mask = 0u64;
     let mut param_idx = 0u32;
     let mut unsafe_impl = false;
@@ -611,11 +699,10 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
                 }
             }
             At::Open => {
-                if kind == L_ANGLE {
-                    At::In
-                } else {
+                if !starts_generic_list(tokens_from(i)) {
                     return Ok(0);
                 }
+                At::In
             }
             At::In => {
                 // Inspect the entire attribute at its own opening bracket. The next
@@ -634,10 +721,13 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
                     ParamTok::End => return Ok(mask),
                     ParamTok::Unclosed => return Err(GenericsError::Unclosed),
                     ParamTok::Start => {
-                        if kind == IDENT && has_may_dangle && param_idx < 64 {
+                        let start = generic_start(kind, word, tokens_from(i + 1))?;
+                        if matches!(start, GenericStart::Type | GenericStart::Variance)
+                            && has_may_dangle && param_idx < 64
+                        {
                             mask |= 1u64 << param_idx;
                         }
-                        if matches!(kind, IDENT | CONST_KW) {
+                        if start != GenericStart::Other {
                             param_idx = param_idx.saturating_add(1);
                         }
                         has_may_dangle = false;
@@ -814,7 +904,111 @@ impl Params {
 
 #[cfg(test)]
 mod tests {
-    use super::{Edition, HeaderError, impl_delegate_expr, impl_header, impl_may_dangle_params};
+    use super::{
+        Edition, GenericsError, HeaderError, impl_delegate_expr, impl_header, impl_may_dangle_params,
+    };
+
+    #[test]
+    fn may_dangle_skips_qualified_self_types() {
+        for src in ["impl <T as Tr>::Assoc {}", "unsafe impl Drop for <T as Tr>::Assoc {}"] {
+            assert_eq!(impl_may_dangle_params(src, Edition::E2024), Ok(0), "{src}");
+        }
+    }
+
+    #[test]
+    fn refined_qualified_self_type_is_not_a_generic_list() -> Result<(), HeaderError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, ty) in [
+            ("impl <T as Tr>::Assoc {}", "<T as Tr>::Assoc"),
+            ("impl <fn() -> Vec<T> as Tr>::Assoc {}", "<fn() -> Vec<T> as Tr>::Assoc"),
+            ("impl <u8 is 1 as Tr>::Assoc {}", "<u8 is 1 as Tr>::Assoc"),
+            ("impl <u8 is ::m::LIMIT as Tr>::Assoc {}", "<u8 is ::m::LIMIT as Tr>::Assoc"),
+        ] {
+            let header = with alloc = alloc { impl_header(src, Edition::E2024)? };
+            assert!(header.params.is_empty(), "{src}");
+            assert_eq!(header.self_ty, ty, "{src}");
+            assert_eq!(impl_may_dangle_params(src, Edition::E2024), Ok(0), "{src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impl_generics_precede_absolute_paths() -> Result<(), HeaderError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, trait_path, self_ty, mask) in [
+            ("impl<T> ::m::Holder<T> {}", None, "::m::Holder<T>", 0),
+            ("unsafe impl<#[may_dangle] T> ::m::Drop for S<T>", Some("::m::Drop"), "S<T>", 1),
+        ] {
+            let header = with alloc = alloc { impl_header(src, Edition::E2024)? };
+            assert_eq!(header.params.as_slice(), &["T"], "{src}");
+            assert_eq!(header.trait_, trait_path, "{src}");
+            assert_eq!(header.self_ty, self_ty, "{src}");
+            assert_eq!(impl_may_dangle_params(src, Edition::E2024), Ok(mask), "{src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generic_bound_can_start_with_an_absolute_path() -> Result<(), HeaderError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in ["impl<T: ::m::Tr> Holder<T>", "impl<out T: ::m::Tr> Holder<T>"] {
+            let header = with alloc = alloc { impl_header(src, Edition::E2024)? };
+            assert_eq!(header.params.as_slice(), &["T"], "{src}");
+            assert_eq!(header.self_ty, "Holder<T>", "{src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impl_readers_reject_truncated_generic_lists() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in ["impl<", "impl<T", "impl<'a", "impl<out T"] {
+            let header = with alloc = alloc { impl_header(src, Edition::E2024) };
+            assert_eq!(header.err(), Some(HeaderError::Unclosed), "{src}");
+            assert_eq!(
+                impl_may_dangle_params(src, Edition::E2024),
+                Err(GenericsError::Unclosed),
+                "{src}",
+            );
+        }
+    }
+
+    #[test]
+    fn may_dangle_validates_modifiers_before_granting_exemptions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "impl<foo T> Holder<T>",
+            "impl<out inv T> Holder<T>",
+            "impl<fn() -> T>",
+            "impl<T as Tr>: :Assoc {}",
+            "unsafe impl<'a = 'b> Drop for S<'a>",
+            "unsafe impl<#[may_dangle] foo T> Drop for S<T>",
+            "unsafe impl<#[may_dangle] r#inv T> Drop for S<T>",
+            "unsafe impl<#[may_dangle] out inv T> Drop for S<T>",
+            "unsafe impl<#[may_dangle] out in T> Drop for S<T>",
+            "unsafe impl<#[may_dangle] out T::Assoc> Drop for S<T>",
+            "unsafe impl<#[may_dangle] T::Assoc> Drop for S<T>",
+            "unsafe impl<#[may_dangle] T, 'a::b> Drop for S<T>",
+            "unsafe impl<#[may_dangle] comptime T> Drop for S<T>",
+            "unsafe impl<#[may_dangle] T, foo U> Drop for S<T, U>",
+            "unsafe impl<#[may_dangle] T, mut U> Drop for S<T, U>",
+            "unsafe impl<#[may_dangle] T, 'a foo U> Drop for S<T, U>",
+        ] {
+            let header = with alloc = alloc { impl_header(src, Edition::E2024) };
+            assert_eq!(header.err(), Some(HeaderError::Lex), "{src}");
+            assert_eq!(impl_may_dangle_params(src, Edition::E2024), Err(GenericsError::Lex), "{src}");
+        }
+        for src in [
+            "unsafe impl<#[may_dangle] out T> Drop for S<T>",
+            "unsafe impl<#[may_dangle] inv T> Drop for S<T>",
+            "unsafe impl<#[may_dangle] T: ::m::Bound> Drop for S<T>",
+            "unsafe impl<#[may_dangle] out T: ::m::Bound> Drop for S<T>",
+        ] {
+            let header = with alloc = alloc { impl_header(src, Edition::E2024) };
+            assert!(header.is_ok(), "{src}");
+            assert_eq!(impl_may_dangle_params(src, Edition::E2024), Ok(1), "{src}");
+        }
+    }
 
     #[test]
     fn may_dangle_requires_unsafe_and_a_bare_attribute() {
@@ -832,6 +1026,11 @@ mod tests {
         ] {
             assert_eq!(mask(src), Ok(0), "{src}");
         }
+        assert_eq!(
+            mask("unsafe impl<#[may_dangle] comptime N: Align, #[may_dangle] in T, \
+                  #[may_dangle] comptime: Trait> Drop for S<N, T, comptime>"),
+            Ok(0b110),
+        );
         assert_eq!(
             mask("#[outer] const unsafe impl<#[may_dangle] 'a, T, const N: usize, \
                   #[a] #[ /* x */ may_dangle /* y */ ] #[b] U, V> Drop for S<'a, T, N, U, V>"),

@@ -868,11 +868,11 @@ impl Segment {
     }
 
     pub fn decode(n: Node) -> Result<Segment, BadRow> {
-        if n.tag != ROW_SEGMENT {
+        if n.tag != ROW_SEGMENT || n.flags & !0x7f != 0 {
             return Err(bad("segments", n.tag));
         }
         let kind = *SEG_KINDS.get(usize::from(n.flags & 0xf)).ok_or(bad("segments", n.tag))?;
-        Ok(Segment {
+        let segment = Segment {
             kind,
             name: unopt(n.a).map(NameIdx),
             args: list(n.b, n.c),
@@ -881,7 +881,14 @@ impl Segment {
             return_notation: n.flags & (1 << 6) != 0,
             ty: unopt(n.d).map(TypeId),
             trait_: unopt(n.e).map(TypeId),
-        })
+        };
+        // Only a parenthesized argument list can carry a callable effect row in f.
+        if n.f != NONE && (!segment.has_args || !segment.parenthesized
+            || segment.return_notation || kind == SegKind::Anchor || segment.name.is_none())
+        {
+            return Err(bad("segments", n.tag));
+        }
+        Ok(segment)
     }
 }
 
@@ -1094,6 +1101,31 @@ impl Bound {
     }
 }
 
+/// Written variance on a type parameter. Bits 8 and 9 extend only the type tag (1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeParamVariance {
+    Inferred,
+    Covariant,
+    Contravariant,
+    Invariant,
+}
+
+impl TypeParamVariance {
+    fn type_tag(self) -> u16 {
+        match self {
+            Self::Inferred => 1,
+            Self::Covariant => 0x101,
+            Self::Contravariant => 0x201,
+            Self::Invariant => 0x301,
+        }
+    }
+
+    pub(super) fn from_type_tag(flags: u16) -> Option<Self> {
+        [Self::Inferred, Self::Covariant, Self::Contravariant, Self::Invariant]
+            .into_iter().find(|variance| variance.type_tag() == flags)
+    }
+}
+
 /// One generic parameter, a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenericParam {
@@ -1106,7 +1138,7 @@ pub enum GenericParam {
 }
 
 impl GenericParam {
-    pub(crate) fn encode(self) -> Node {
+    pub(crate) fn encode(self, variance: TypeParamVariance) -> Node {
         let n = Node::of(ROW_GENERIC_PARAM);
         match self {
             GenericParam::Lifetime { name, bounds } => {
@@ -1119,7 +1151,7 @@ impl GenericParam {
                 d: opt(default.map(|t| t.0)),
                 e: attrs.start,
                 f: attrs.len,
-                ..n.with(1)
+                ..n.with(variance.type_tag())
             },
             GenericParam::Const { name, ty, default } => {
                 Node { a: name.0, b: ty.0, d: opt(default.map(|c| c.0)), ..n.with(2) }
@@ -1128,18 +1160,24 @@ impl GenericParam {
     }
 
     pub fn decode(n: Node) -> Result<GenericParam, BadRow> {
-        if n.tag != ROW_GENERIC_PARAM || n.a == NONE {
+        if n.tag != ROW_GENERIC_PARAM || n.a == NONE || n.b == NONE {
             return Err(bad("generic params", n.tag));
         }
         Ok(match n.flags {
-            0 => GenericParam::Lifetime { name: NameIdx(n.a), bounds: list(n.b, n.c) },
-            1 => GenericParam::Type {
+            0 if n.c != NONE && n.b.checked_add(n.c).is_some()
+                && n.d == NONE && n.e == NONE && n.f == NONE =>
+            {
+                GenericParam::Lifetime { name: NameIdx(n.a), bounds: list(n.b, n.c) }
+            }
+            flags if TypeParamVariance::from_type_tag(flags).is_some()
+                && n.c != NONE && n.b.checked_add(n.c).is_some()
+                && n.e != NONE && n.f != NONE && n.e.checked_add(n.f).is_some() => GenericParam::Type {
                 name: NameIdx(n.a),
                 bounds: list(n.b, n.c),
                 default: unopt(n.d).map(TypeId),
                 attrs: list(n.e, n.f),
             },
-            2 if n.b != NONE => GenericParam::Const {
+            2 if n.c == NONE && n.e == NONE && n.f == NONE => GenericParam::Const {
                 name: NameIdx(n.a),
                 ty: TypeId(n.b),
                 default: unopt(n.d).map(ConstIdx),
@@ -1216,6 +1254,38 @@ impl WherePred {
 // ---------------------------------------------------------------------------------------------
 // Types
 
+/// Capture mode written on a callable type. An outer reference (`&fn`) is
+/// represented by its own [`TypeRef::Ref`] and leaves the capture mode unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallableCapture {
+    None,
+    Ref,
+    RefMut,
+    Move,
+}
+
+impl CallableCapture {
+    pub(super) fn bits(self) -> u16 {
+        let code: u16 = match self {
+            Self::None => 0,
+            Self::Ref => 1,
+            Self::RefMut => 2,
+            Self::Move => 3,
+        };
+        code << 12
+    }
+
+    pub(super) fn decode(flags: u16) -> Option<Self> {
+        match flags >> 12 {
+            0 => Some(Self::None),
+            1 => Some(Self::Ref),
+            2 => Some(Self::RefMut),
+            3 => Some(Self::Move),
+            4.. => None,
+        }
+    }
+}
+
 /// A type as written: syntactic, its paths unresolved (the resolution step answers them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypeRef {
@@ -1280,7 +1350,8 @@ pub enum TypeRef {
     /// Each element of `fields` is a [`ROW_FIELD`] row carrying name, type, and optional default.
     Record(List),
     /// A structural type set / error union (`#![blaze::error_unions]`): `A | B | C`.
-    /// Each element of the list is a member [`TypeId`].
+    /// Each element of the list is a member [`TypeId`]. Literal singletons are
+    /// separate, with their written positions in [`crate::body::ZirBodyView::union_literal_members`].
     Union(List),
     /// A region-qualified type (`T in r`, e.g. `Vec<u32> in tmp`, `Ast in out`).
     /// Carries zero runtime overhead: layout/ABI equals `ty`, while `region` tags the
@@ -1356,7 +1427,7 @@ impl TypeRef {
             }
             TypeRef::Pat { base, pat: TyPat::Of(p) } => Node { a: base.0, b: p.0, ..n.with(14) },
             TypeRef::Record(l) => Node { a: l.start, b: l.len, ..n.with(15) },
-            TypeRef::Union(l) => Node { a: l.start, b: l.len, ..n.with(16) },
+            TypeRef::Union(l) => Node { a: l.start, b: l.len, c: 0, d: 0, ..n.with(16) },
             TypeRef::OutRef { lifetime, inner } => {
                 Node { a: inner.0, b: opt(lifetime.map(|l| l.0)), ..n.with(17) }
             }
@@ -1366,6 +1437,9 @@ impl TypeRef {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<TypeRef, BadRow> {
+        if n.tag != 0 || (n.flags & 0xff != 6 && n.flags >> 12 != 0) {
+            return Err(bad("types", n.tag));
+        }
         let m = mutbl(n.flags & (1 << 8) != 0);
         Ok(match n.flags & 0xff {
             0 => TypeRef::Path(PathIdx(n.a)),
@@ -1379,6 +1453,12 @@ impl TypeRef {
             3 => TypeRef::Tuple(list(n.a, n.b)),
             4 => TypeRef::Array { elem: TypeId(n.a), len: ConstIdx(n.b) },
             5 => TypeRef::Slice(TypeId(n.a)),
+            6 if CallableCapture::decode(n.flags).is_none()
+                || (n.d == NONE) != (n.e == NONE)
+                || (n.d != NONE && (n.d > n.e || n.flags & (1 << 9) == 0)) =>
+            {
+                return Err(bad("function pointer types", n.tag));
+            }
             6 => TypeRef::FnPtr {
                 params: list(n.a, n.b),
                 ret: unopt(n.c).map(TypeId),
@@ -1429,6 +1509,45 @@ pub enum FnMode {
     Spec = 2,
 }
 
+/// Unsafe provenance. An invalid declaration cannot grant any hazards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsafeHazards {
+    Unscoped,
+    Scoped(parser::UnsafeHazardSet),
+    Invalid,
+}
+
+impl UnsafeHazards {
+    // Legacy blocks leave e absent; function flags reserve zero for that same case.
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::Unscoped => 0,
+            Self::Scoped(set) => 0x100 | u32::from(set.bits()),
+            Self::Invalid => 0x200,
+        }
+    }
+
+    pub(crate) fn decode(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Unscoped),
+            0x101..=0x1ff => {
+                let Ok(bits) = u8::try_from(code & 0xff) else { return None };
+                Some(Self::Scoped(parser::UnsafeHazardSet::from_bits_exact(bits)))
+            }
+            0x200 => Some(Self::Invalid),
+            1..=0x100 | 0x201.. => None,
+        }
+    }
+
+    pub(crate) fn block_payload(e: u32) -> Option<Self> {
+        match e {
+            NONE => Some(Self::Unscoped),
+            0 => None,
+            code => Self::decode(code),
+        }
+    }
+}
+
 /// The kind of a block that is not a coroutine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -1451,6 +1570,7 @@ pub enum MatchSource {
     Normal,
     ForLoop,
     Try,
+    /// Synthetic two-arm value selection. The IS_PATTERN bit distinguishes boolean tests.
     Elvis,
 }
 
@@ -1729,6 +1849,11 @@ const fn loop_code(s: LoopSource) -> u16 {
     }
 }
 
+/// The bottom two bits of a match encode its source. Bit two marks
+/// `is` on a condition let or a synthetic two-arm match.
+pub(super) const IS_PATTERN: u16 = 1 << 2;
+const IS_PATTERN_MATCH: u16 = IS_PATTERN | match_code(MatchSource::Elvis);
+
 impl Expr {
     pub(crate) fn encode(self) -> Node {
         use Expr as E;
@@ -1852,7 +1977,9 @@ impl Expr {
             3 => E::Path(PathIdx(n.a)),
             4 => E::Paren(ExprId(n.a)),
             5 => {
-                if n.flags & !0x1ff != 0 {
+                if n.flags & !0x1ff != 0 || (n.e != NONE
+                    && (n.flags != block_code(BlockKind::Unsafe) || UnsafeHazards::block_payload(n.e).is_none()))
+                {
                     return Err(err);
                 }
                 E::Block {
@@ -1871,7 +1998,9 @@ impl Expr {
                 }
             }
             6 => E::If { cond: ExprId(n.a), then: ExprId(n.b), else_: opt_expr(n.c) },
-            7 => E::Let { pat: PatId(n.a), init: ExprId(n.b) },
+            7 if n.a != NONE && n.b != NONE && matches!(n.flags, 0 | IS_PATTERN) => {
+                E::Let { pat: PatId(n.a), init: ExprId(n.b) }
+            }
             // An empty match has a real scrutinee and a zero-length arm list.
             // Absent fields must not decode as IDs or a huge range of rows.
             8 if n.a != NONE && n.b != NONE && n.c != NONE && n.b.checked_add(n.c).is_some() => E::Match {
@@ -1879,6 +2008,7 @@ impl Expr {
                 arms: list(n.b, n.c),
                 source: match n.flags {
                     0 => MatchSource::Normal,
+                    IS_PATTERN_MATCH if n.c == 2 => MatchSource::Elvis,
                     1 => MatchSource::ForLoop,
                     2 => MatchSource::Try,
                     3 => MatchSource::Elvis,
@@ -2296,6 +2426,38 @@ pub(crate) const ROW_MACHINE_ITEM: u16 = 31;
 pub(crate) const ROW_MACHINE_STATE: u16 = 32;
 pub(crate) const ROW_MACHINE_TRANSITION: u16 = 33;
 pub(crate) const ROW_CALL_ARG_LABEL: u16 = 34;
+pub(crate) const ROW_UNION_LITERAL: u16 = 35;
+
+/// A singleton in a union, including the sign in the source range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnionLiteral {
+    /// Zero-based position among all members, including ordinary types.
+    pub position: u32,
+    pub lit: Lit,
+    pub negative: bool,
+    pub range: BodyRange,
+}
+
+impl UnionLiteral {
+    pub(crate) fn encode(self) -> Node {
+        let (kind, a, b) = self.lit.encode();
+        Node {
+            a, b, c: self.position,
+            ..Node::of(ROW_UNION_LITERAL).with(kind | u16::from(self.negative) << 8)
+        }
+    }
+
+    pub(crate) fn decode(node: Node, range: BodyRange) -> Result<Self, BadRow> {
+        let invalid = bad("union literals", node.tag);
+        let lit = Lit::decode(node.flags, node.a, node.b).ok_or(invalid)?;
+        let negative = node.flags & (1 << 8) != 0;
+        let member = Self { position: node.c, lit, negative, range };
+        if node != member.encode() || (negative && !matches!(lit, Lit::Int(_) | Lit::Float(_))) {
+            return Err(invalid);
+        }
+        Ok(member)
+    }
+}
 
 #[inline]
 fn check_tag(n: Node, tag: u16, column: &'static str) -> Result<(), BadRow> {
@@ -2329,7 +2491,28 @@ impl Arm {
 
 #[cfg(test)]
 mod match_rows {
-    use super::{Arm, Expr, ExprId, List, MatchSource, NONE, Node, PatId};
+    use super::{Arm, Expr, ExprId, IS_PATTERN, List, MatchSource, NONE, Node, PatId};
+
+    #[test]
+    fn is_flag_requires_a_complete_let_or_two_arm_synthetic_match() {
+        let let_expr = Expr::Let { pat: PatId(0), init: ExprId(1) };
+        let binding = Node { flags: IS_PATTERN, ..let_expr.encode() };
+        assert_eq!(Expr::decode(binding), Ok(let_expr));
+        assert!(Expr::decode(Node { flags: 1, ..binding }).is_err());
+        assert!(Expr::decode(Node { a: NONE, ..binding }).is_err());
+        assert!(Expr::decode(Node { b: NONE, ..binding }).is_err());
+        let boolean = Expr::Match {
+            scrutinee: ExprId(0),
+            arms: List { start: 0, len: 2 },
+            source: MatchSource::Elvis,
+        };
+        let row = Node { flags: super::IS_PATTERN_MATCH, ..boolean.encode() };
+        assert!(Expr::decode(Node { flags: IS_PATTERN, ..row }).is_err());
+        assert_eq!(Expr::decode(row), Ok(boolean));
+        assert!(Expr::decode(Node { flags: IS_PATTERN | 1, ..row }).is_err());
+        assert!(Expr::decode(Node { c: 1, ..row }).is_err());
+        assert!(Expr::decode(Node { c: 3, ..row }).is_err());
+    }
 
     #[test]
     fn empty_match_requires_scrutinee_and_valid_arm_range() {
@@ -2562,6 +2745,8 @@ impl ParamFlags {
     pub const NONE: ParamFlags = ParamFlags(0);
     /// `comptime` parameter qualifier (`fn serialize(comptime T: Type, val: &T)`).
     pub const COMPTIME: ParamFlags = ParamFlags(1 << 0);
+    /// Slot `c` indexes the default's source span in the [`ConstIdx`] column.
+    pub const HAS_DEFAULT: ParamFlags = ParamFlags(1 << 1);
 
     #[inline]
     pub const fn contains(self, other: ParamFlags) -> bool {
@@ -2596,12 +2781,12 @@ pub struct Param {
     /// Optional `#![blaze::views]` clause on `&self.{...}` / `&mut {pos} self` / `&{vel} x: &T`,
     /// a row of [`ViewClause`].
     pub view: Option<RowIdx>,
-    /// Additional parameter qualifier flags ([`ParamFlags::COMPTIME`]).
+    /// Qualifiers and default-expression presence.
     pub flags: ParamFlags,
 }
 
 impl Param {
-    pub(crate) fn encode(self) -> Node {
+    pub(crate) fn encode(self, default: Option<ConstIdx>) -> Node {
         let kind = match self.self_kind {
             SelfKind::No => 0,
             SelfKind::Value => 1,
@@ -2616,10 +2801,14 @@ impl Param {
         } else {
             opt(self.view.map(|v| v.0))
         };
+        let (flags, payload) = match default {
+            Some(span) => (self.flags.0 | ParamFlags::HAS_DEFAULT.0, span.0),
+            None => (self.flags.0 & !ParamFlags::HAS_DEFAULT.0, opt(self.lifetime.map(|l| l.0))),
+        };
         Node {
             a: opt(self.pat.map(|p| p.0)),
             b: opt(self.ty.map(|t| t.0)),
-            c: opt(self.lifetime.map(|l| l.0)),
+            c: payload,
             d: self.attrs.start,
             e: self.attrs.len,
             f: extra,
@@ -2627,7 +2816,7 @@ impl Param {
                 kind | (u16::from(self.variadic) << 4)
                     | (u16::from(self.is_using) << 5)
                     | (u16::from(self.using_mut) << 6)
-                    | (u16::from(self.flags.0) << 7),
+                    | (u16::from(flags) << 7),
             )
         }
     }
@@ -2636,6 +2825,18 @@ impl Param {
         check_tag(n, ROW_PARAM, "params")?;
         let is_using = n.flags & (1 << 5) != 0;
         let Ok(flags) = u8::try_from(n.flags >> 7) else { return Err(bad("params", n.tag)) };
+        let flags = ParamFlags(flags);
+        let has_default = flags.contains(ParamFlags::HAS_DEFAULT);
+        let variadic = n.flags & (1 << 4) != 0;
+        let using_mut = n.flags & (1 << 6) != 0;
+        // Body lowering skips parameter types, so b can be NONE even for a default.
+        if flags.0 & !(ParamFlags::COMPTIME.0 | ParamFlags::HAS_DEFAULT.0) != 0
+            || using_mut && !is_using
+            || has_default && (n.flags & 0xf != 0 || variadic || is_using || n.c == NONE || n.a == NONE)
+            || !has_default && n.c != NONE && !matches!(n.flags & 0xf, 2 | 3)
+        {
+            return Err(bad("params", n.tag));
+        }
         Ok(Param {
             pat: unopt(n.a).map(PatId),
             ty: unopt(n.b).map(TypeId),
@@ -2647,14 +2848,14 @@ impl Param {
                 4 => SelfKind::Typed,
                 _ => return Err(bad("params", n.tag)),
             },
-            lifetime: unopt(n.c).map(NameIdx),
-            variadic: n.flags & (1 << 4) != 0,
+            lifetime: if has_default { None } else { unopt(n.c).map(NameIdx) },
+            variadic,
             attrs: list(n.d, n.e),
             is_using,
             using_name: if is_using { unopt(n.f).map(NameIdx) } else { None },
-            using_mut: n.flags & (1 << 6) != 0,
+            using_mut,
             view: if is_using { None } else { unopt(n.f).map(RowIdx) },
-            flags: ParamFlags(flags),
+            flags,
         })
     }
 }
@@ -2689,7 +2890,7 @@ impl ViewField {
 
     pub fn decode(n: Node) -> Result<ViewField, BadRow> {
         check_tag(n, ROW_VIEW_FIELD, "view fields")?;
-        let kind = match n.flags & 0x3 {
+        let kind = match n.flags {
             0 => ViewFieldKind::Default,
             1 => ViewFieldKind::Mut,
             2 => ViewFieldKind::Exclude,
@@ -2719,6 +2920,9 @@ impl ViewClause {
 
     pub fn decode(n: Node) -> Result<ViewClause, BadRow> {
         check_tag(n, ROW_VIEW, "view clauses")?;
+        if n.flags > 1 {
+            return Err(bad("view clauses", n.tag));
+        }
         Ok(ViewClause { fields: list(n.a, n.b), exclude: n.flags & 1 != 0 })
     }
 }
@@ -2750,7 +2954,7 @@ impl EffectEntry {
 
     pub fn decode(n: Node) -> Result<EffectEntry, BadRow> {
         check_tag(n, ROW_EFFECT_ENTRY, "effect entries")?;
-        let kind = match n.flags & 0x3 {
+        let kind = match n.flags {
             0 => EffectEntryKind::Concrete,
             1 => EffectEntryKind::RowVar,
             _ => return Err(bad("effect entries", n.tag)),
@@ -2781,6 +2985,9 @@ impl EffectRowRef {
 
     pub fn decode(n: Node) -> Result<EffectRowRef, BadRow> {
         check_tag(n, ROW_EFFECT_ROW, "effect rows")?;
+        if n.flags & !3 != 0 || (n.flags & 1 != 0 && n.b != 1) {
+            return Err(bad("effect rows", n.tag));
+        }
         Ok(EffectRowRef {
             entries: list(n.a, n.b),
             is_var: n.flags & 1 != 0,
@@ -3175,7 +3382,7 @@ impl Attr {
 pub enum Vis {
     Private,
     Pub,
-    /// `pub(crate)`
+    /// `pub(crate)` or `pub(pkg)`. The package bit is available on the body view.
     Crate,
     /// `pub(self)`
     SelfMod,
@@ -3186,10 +3393,14 @@ pub enum Vis {
 }
 
 impl Vis {
-    pub(crate) fn encode(self) -> (u16, u32) {
+    // Bits 0..=2 retain the visibility tag. Field rows use bit 3 for omission.
+    const PACKAGE: u16 = 2 | (1 << 4);
+
+    pub(crate) fn encode(self, package: bool) -> (u16, u32) {
         match self {
             Vis::Private => (0, NONE),
             Vis::Pub => (1, NONE),
+            Vis::Crate if package => (Self::PACKAGE, NONE),
             Vis::Crate => (2, NONE),
             Vis::SelfMod => (3, NONE),
             Vis::Super => (4, NONE),
@@ -3197,15 +3408,20 @@ impl Vis {
         }
     }
 
-    pub(crate) fn decode(code: u16, path: u32) -> Vis {
-        match code {
+    pub(crate) fn decode(code: u16, path: u32) -> Option<(Vis, bool)> {
+        if (code == 5) != (path != NONE) {
+            return None;
+        }
+        let vis = match code {
+            0 => Vis::Private,
             1 => Vis::Pub,
-            2 => Vis::Crate,
+            2 | Self::PACKAGE => Vis::Crate,
             3 => Vis::SelfMod,
             4 => Vis::Super,
-            5 if path != NONE => Vis::In(PathIdx(path)),
-            _ => Vis::Private,
-        }
+            5 => Vis::In(PathIdx(path)),
+            6.. => return None,
+        };
+        Some((vis, code == Self::PACKAGE))
     }
 }
 
@@ -3226,8 +3442,8 @@ pub struct Field {
 }
 
 impl Field {
-    pub(crate) fn encode(self) -> Node {
-        let (vis, path) = self.vis.encode();
+    pub(crate) fn encode(self, package: bool) -> Node {
+        let (vis, path) = self.vis.encode(package);
         let flags = vis | (u16::from(self.omitted) << 3);
         Node {
             a: opt(self.name.map(|n| n.0)),
@@ -3240,16 +3456,16 @@ impl Field {
         }
     }
 
-    pub fn decode(n: Node) -> Result<Field, BadRow> {
+    pub(crate) fn visibility(n: Node) -> Result<(Vis, bool), BadRow> {
         check_tag(n, ROW_FIELD, "fields")?;
-        let code = n.flags & 7;
-        // Only pub(in path) carries a path in the persisted field row.
-        if n.flags & !15 != 0 || code > 5 || (code == 5) != (n.e != NONE) {
-            return Err(bad("fields", n.tag));
-        }
+        Vis::decode(n.flags & !(1 << 3), n.e).ok_or_else(|| bad("fields", n.tag))
+    }
+
+    pub fn decode(n: Node) -> Result<Field, BadRow> {
+        let (vis, _) = Self::visibility(n)?;
         Ok(Field {
             name: unopt(n.a).map(NameIdx),
-            vis: Vis::decode(code, n.e),
+            vis,
             ty: TypeId(n.b),
             attrs: list(n.c, n.d),
             default: unopt(n.f).map(ConstIdx),
