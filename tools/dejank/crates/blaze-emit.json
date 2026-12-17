@@ -1,5 +1,6 @@
 {
   "crate": "blaze-emit",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 4130,
@@ -437,6 +438,7 @@
     "H318 moved instruction encoding and ABI planning into blaze-enc-a64, blaze-enc-x64 and blaze-abi. blaze-emit re-exports the existing module paths and retains LIR Spectre policy, SFI verification, selector integration and native execution tests. Static review only.",
     "H340 moved block layout and CFG traversal into blaze-cfg-layout and machine SSA and register allocation into blaze-ra. The existing opt paths remain available. Static review only.",
     "H387 replaced five macros and removed 276 production numeric or pointer casts and 61 discarded map_err causes. Checked table access now covers the selectors, instruction encoders and record reader. Migrated record columns, direct selection and allocator scratch to capability vectors. Production legacy Vec constructor sites fell from 224 to 59. Generic outputs, shared encoder buffers and spill storage retain allocator ownership. Tests still use std, unsafe and casts, so the workspace edition remains. Source inspection only, without builds or tests.",
-    "H427 Pass 2B, static rg and jq only. Production stored-allocator Vec constructors fell from 52 to 4 (new_in and with_capacity_in 48 to 4, from_elem_in 4 to 0). Only the four alloc::vec::Vec fields in Code<A> remain. Preserved Code::new_in, public emission APIs and three-argument plan_module_abi. Executable numeric-target casts fell from 676 to 0, including pointer-to-integer conversions. Production had 0 before and after. The 17 remaining text matches are diagnostic strings. No Deref, DerefMut or allow attributes found. Keep workspace edition 2024 pending review of test-only raw pointer and function casts, unsafe JIT code and std use under blaze-2026.11. No builds or tests ran."
+    "H427 Pass 2B, static rg and jq only. Production stored-allocator Vec constructors fell from 52 to 4 (new_in and with_capacity_in 48 to 4, from_elem_in 4 to 0). Only the four alloc::vec::Vec fields in Code<A> remain. Preserved Code::new_in, public emission APIs and three-argument plan_module_abi. Executable numeric-target casts fell from 676 to 0, including pointer-to-integer conversions. Production had 0 before and after. The 17 remaining text matches are diagnostic strings. No Deref, DerefMut or allow attributes found. Keep workspace edition 2024 pending review of test-only raw pointer and function casts, unsafe JIT code and std use under blaze-2026.11. No builds or tests ran.",
+    "H486 static review of PR #4318. Reviewed guard access, allocator handoffs, platform paths and tests. Fixed Win64 assembly home space, mixed AArch64 vararg sizing, SFI register assignment, backedge fuel clobber reporting and TPDE frame and operand validation. Code<A> still owns four legacy vectors."
   ]
 }

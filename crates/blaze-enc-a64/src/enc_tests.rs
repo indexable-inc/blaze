@@ -1,5 +1,38 @@
 use crate::enc::{self, Barrier, Cond, Lse, Size};
 
+#[test]
+fn logical_immediate_requires_the_entire_value_to_fit() {
+    assert_eq!(enc::logical_imm(0, 32), None);
+    assert_eq!(enc::logical_imm(0, 64), None);
+    assert_eq!(enc::logical_imm(0xffff_ffff, 32), None);
+    assert_eq!(enc::logical_imm(u64::MAX, 64), None);
+    assert_eq!(enc::logical_imm(1, 32), Some(0));
+    assert_eq!(enc::logical_imm(0x8000_0000, 32), Some(1 << 6));
+    assert_eq!(enc::logical_imm(0x8000_0001, 32), Some((1 << 6) | 1));
+    assert_eq!(enc::logical_imm(0xffff_ffff_8000_0000, 32), None);
+    assert_eq!(enc::logical_imm(0xffff_ffff_8000_0000, 64), Some((1 << 12) | (33 << 6) | 32));
+    assert_eq!(enc::logical_imm(0x1_0000_0001, 32), None);
+    assert_eq!(enc::logical_imm(0x1_0000_0001, 64), Some(0));
+}
+
+#[test]
+#[should_panic]
+fn probe_sub_rejects_register_overflow() {
+    crate::enc_probe::sub_ext_uxtx(31, 31, 32);
+}
+
+#[test]
+#[should_panic]
+fn probe_cmp_rejects_register_overflow() {
+    crate::enc_probe::cmp_imm_lsl12(32, 0);
+}
+
+#[test]
+#[should_panic]
+fn probe_cmp_rejects_immediate_overflow() {
+    crate::enc_probe::cmp_imm_lsl12(17, 4096);
+}
+
 /// The forms, each against the word `clang -c -arch arm64` assembles for it (the text in the
 /// comment), and the patched fields against the assembler's PC-relative words.
 #[test]

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-cfg-layout",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": null,
@@ -14,6 +15,7 @@
     "H340 moved block layout and its tests, the shared CFG walk and scalar helpers. Tier selection and optimizer construction stay in blaze-emit.",
     "Production dependencies include only blaze-bpg2, blaze-lir and blaze-own. Static review only.",
     "H387 moved BlockLayout columns to cap::Vec under one private allocator and guarded the CFG, frequency and ordering worklists. Updated AArch64 and x86-64 layout readers. Production casts fell from 2 to 0 and legacy Vec constructor sites from 51 to 0. Upgraded manifest to edition = \"blaze-2026.11\". No builds or tests ran.",
-    "H427 static audit only. Already on blaze-2026.11 with 0 production stored-allocator Vec sites. This audit changed no source or public API and introduced no external breakage."
+    "H427 static audit only. Already on blaze-2026.11 with 0 production stored-allocator Vec sites. This audit changed no source or public API and introduced no external breakage.",
+    "H486 static review of PR #4318. Ledger-only in that PR. Spot-checked successor counts, edge arithmetic, entry placement, chain merges and scratch teardown. No concrete defect found."
   ]
 }

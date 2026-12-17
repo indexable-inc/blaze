@@ -481,7 +481,7 @@ fn mra_rematerializes_movimm_under_pressure_with_zero_spills() {
         );
     }
 
-    // Sum all 32 live `MovImm` vregs so all 32 are live simultaneously (> 26 allocatable GPRs).
+    // Sum all 32 live `MovImm` vregs so all 32 are live simultaneously (> 21 allocatable GPRs).
     let mut acc = imm_vregs[0];
     for &v in &imm_vregs[1..] {
         let next = func.alloc_vreg(VRegClass::Gpr64);
@@ -587,8 +587,8 @@ fn mra_spills_35_live_gprs_and_computes_exact_sum_on_hardware() {
         .expect("mra must spill 35 live GPRs cleanly");
 
     assert!(!func.is_ssa);
-    assert!(out.stats.spill_slots_used >= 9, "35 live GPRs must spill >= 9 slots");
-    assert!(out.spill_bytes >= 80 && (out.spill_bytes & 15) == 0);
+    assert!(out.stats.spill_slots_used >= 14, "35 live GPRs must spill >= 14 slots");
+    assert!(out.spill_bytes >= 112 && (out.spill_bytes & 15) == 0);
     assert_ne!(out.used_callee_saved_gprs, 0);
     assert_eq!(mverify(&func), Ok(()));
 
@@ -746,17 +746,14 @@ fn mra_cold_exit_splitting_keeps_hot_loop_spill_free() {
         cold_vals.push(func.alloc_vreg(VRegClass::Gpr64));
     }
 
-    // 18 hot loop values (all live & used inside `b_loop`). Total live across `b_loop` = 14 + 18 + 4 = 36 > 26!
-    let mut hot_vals: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(18, alloc);
-    for _ in 0..18 {
-        hot_vals.push(func.alloc_vreg(VRegClass::Gpr64));
-    }
+    // 13 hot loop values (all live & used inside `b_loop`). Total live across `b_loop` = 14 + 13 + 4 = 31 > 21!
+    let hot_vals: [VReg; 13] = core::array::from_fn(|_| func.alloc_vreg(VRegClass::Gpr64));
 
     let v_zero = func.alloc_vreg(VRegClass::Gpr64);
     let v_acc = func.alloc_vreg(VRegClass::Gpr64);
     let v_i = func.alloc_vreg(VRegClass::Gpr64);
 
-    // Entry (weight 2): build 14 cold-exit values & 18 hot loop values.
+    // Entry (weight 2): build 14 cold-exit values & 13 hot loop values.
     func.begin_block(b_entry);
     func.push_inst(
         MOp::Mov { dst: MReg::V(v_n), src: MReg::p(PReg::X0), wide: true },
@@ -780,7 +777,7 @@ fn mra_cold_exit_splitting_keeps_hot_loop_spill_free() {
             MInstFlags::NONE,
         );
     }
-    for k in 0..18 {
+    for k in 0..hot_vals.len() {
         let prev = if k == 0 { v_n } else { hot_vals[k - 1] };
         func.push_inst(
             MOp::AddImm {
@@ -808,7 +805,7 @@ fn mra_cold_exit_splitting_keeps_hot_loop_spill_free() {
     );
     func.end_block(b_entry);
 
-    // Hot loop (weight 64): sums all 18 `hot_vals` into `v_acc` every iteration.
+    // Hot loop (weight 64): sums all 13 `hot_vals` into `v_acc` every iteration.
     func.begin_block(b_loop);
     let mut cur_acc = v_acc;
     for &hv in hot_vals.iter() {
@@ -939,8 +936,8 @@ fn mra_cold_exit_splitting_keeps_hot_loop_spill_free() {
         // SAFETY: Valid AAPCS64 function `(n, take_cold) -> u64`.
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
         let hot_sum_per_iter = |n: u64| -> u64 {
-            // hot_vals[k] = n + (k + 1) for k in 0..18 => sum = 18*n + 18*19/2 = 18*n + 171
-            18u64.wrapping_mul(n).wrapping_add(171)
+            // hot_vals[k] = n + (k + 1) for k in 0..13.
+            13u64.wrapping_mul(n).wrapping_add(91)
         };
         let cold_bonus = |flag: u64| -> u64 {
             // cold_vals[k] = flag + 10*(k + 1) for k in 0..14 => sum = 14*flag + 10*(14*15/2) = 14*flag + 1050
@@ -1047,23 +1044,23 @@ fn mra_parallel_copy_breaks_4_reg_cycle_and_executes_on_hardware() {
 }
 
 #[test]
-fn mra_leaf_28_live_gprs_allocates_x30_with_zero_spills() {
+fn mra_leaf_23_live_gprs_allocates_x30_and_reserves_sfi_registers_without_spills() {
     let alloc = test_alloc();
 
-    let build_28_live = || -> MFunc<'static> {
+    let build_23_live = || -> MFunc<'static> {
         let mut func = new_ssa(Os::MacOs);
         let b0 = func.new_block(false);
         let v_in = func.alloc_vreg(VRegClass::Gpr64);
-        let mut gprs: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(28, alloc);
-        for _ in 0..28 {
-            gprs.push(func.alloc_vreg(VRegClass::Gpr64));
+        let mut gprs = [v_in; 23];
+        for reg in &mut gprs {
+            *reg = func.alloc_vreg(VRegClass::Gpr64);
         }
         func.begin_block(b0);
         func.push_inst(
             MOp::Mov { dst: MReg::V(v_in), src: MReg::p(PReg::X0), wide: true },
             MInstFlags::NONE,
         );
-        for k in 0..28 {
+        for k in 0..gprs.len() {
             let prev = if k == 0 { v_in } else { gprs[k - 1] };
             func.push_inst(
                 MOp::AddImm {
@@ -1103,18 +1100,19 @@ fn mra_leaf_28_live_gprs_allocates_x30_with_zero_spills() {
         func
     };
 
-    // 1. Leaf mode (`allow_x29_leaf: true`): 28 simultaneously live GPRs allocate `X30` (`LR`)
+    // 1. Leaf mode (`allow_x29_leaf: true`): 23 simultaneously live GPRs allocate `X30` (`LR`)
     //    with ZERO spills and pass `mverify` + Apple Silicon hardware execution.
-    let mut func = build_28_live();
+    let mut func = build_23_live();
     let out = allocate_mfunc(
         &mut func,
         MRaOpts { allow_x29_leaf: true, ..MRaOpts::default() },
         alloc,
     )
-    .expect("28-GPR leaf with allow_x29_leaf must allocate cleanly");
+    .expect("23-GPR leaf with allow_x29_leaf must allocate cleanly");
 
     assert!(!func.is_ssa);
-    assert_eq!(out.stats.spill_slots_used, 0, "28 live GPRs must fit in X0..X15 + X19..X30 with zero spills");
+    assert_eq!(out.stats.spill_slots_used, 0, "23 live GPRs must fit in X0..=X15, X19..=X22 and X28..=X30");
+    assert!((23..=27).all(|r| !out.clobbers.clobbers_gpr(r)), "leaf allocation must preserve SFI registers");
     assert_eq!(out.spill_bytes, 0);
     assert_ne!(out.used_callee_saved_gprs & (1u32 << 29), 0, "X29 must be reported in used_callee_saved_gprs");
     assert_ne!(out.used_callee_saved_gprs & (1u32 << 30), 0, "X30 must be reported in used_callee_saved_gprs");
@@ -1125,18 +1123,19 @@ fn mra_leaf_28_live_gprs_allocates_x30_with_zero_spills() {
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     {
         let exec = compile_executable(&func, &out, alloc);
-        // SAFETY: Valid AAPCS64 function saving/restoring X19..=X30 and returning `28*base + 406`.
+        // SAFETY: Valid AAPCS64 function saving/restoring used nonvolatiles and returning `23*base + 276`.
         let f: extern "C" fn(u64) -> u64 = unsafe { exec.as_fn() };
         for &base in &[0u64, 1, 7, 42, 1000] {
-            let expected = 28u64.wrapping_mul(base).wrapping_add(28 * 29 / 2);
+            let expected = 23u64.wrapping_mul(base).wrapping_add(23 * 24 / 2);
             assert_eq!(f(base), expected);
         }
     }
 
     // 2. Non-leaf mode (`allow_x29_leaf: false`): `X29` and `X30` stay strictly excluded.
-    let mut func_no_leaf = build_28_live();
+    let mut func_no_leaf = build_23_live();
     let out_no_leaf = allocate_mfunc(&mut func_no_leaf, MRaOpts::default(), alloc)
-        .expect("28-GPR non-leaf allocation must succeed with spills");
+        .expect("23-GPR non-leaf allocation must succeed with spills");
+    assert!((23..=27).all(|r| !out_no_leaf.clobbers.clobbers_gpr(r)), "spilling must preserve SFI registers");
     assert_eq!(
         out_no_leaf.used_callee_saved_gprs & ((1u32 << 29) | (1u32 << 30)),
         0,
@@ -1164,17 +1163,14 @@ fn mra_hot_loop_evicts_non_hot_before_long_lived_loop_counter() {
     let v_rem = func.alloc_vreg(VRegClass::Gpr64);
 
     // 8 entry/exit-only non-hot values (`!used_in_hot`, defined FIRST so they occupy registers
-    // before the hot loop values) + 22 hot values + `v_acc` + `v_rem` = 32 live across `b_loop`
-    // (> 28 GPRs). Exit has weight 2 so cold-exit pre-splitting does not trigger;
+    // before the hot loop values) + 17 hot values + `v_acc` + `v_rem` = 27 live across `b_loop`
+    // (> 23 GPRs). Exit has weight 2 so cold-exit pre-splitting does not trigger;
     // the pressure sweep chooses victims by hot activity and damped spill density.
     let mut non_hot_vals: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(8, alloc);
     for _ in 0..8 {
         non_hot_vals.push(func.alloc_vreg(VRegClass::Gpr64));
     }
-    let mut hot_vals: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(22, alloc);
-    for _ in 0..22 {
-        hot_vals.push(func.alloc_vreg(VRegClass::Gpr64));
-    }
+    let hot_vals: [VReg; 17] = core::array::from_fn(|_| func.alloc_vreg(VRegClass::Gpr64));
 
     func.begin_block(b_entry);
     func.push_parallel_copy(
@@ -1227,7 +1223,7 @@ fn mra_hot_loop_evicts_non_hot_before_long_lived_loop_counter() {
     );
     func.end_block(b_entry);
 
-    // Long hot loop (weight 64, ~70 instructions) so `v_rem` spans a long live range while
+    // Long hot loop (weight 64, ~55 instructions) so `v_rem` spans a long live range while
     // only being decremented/tested at the bottom of `b_loop`.
     func.begin_block(b_loop);
     let mut cur = v_acc;
@@ -1356,7 +1352,7 @@ fn mra_hot_loop_evicts_non_hot_before_long_lived_loop_counter() {
         for &n in &[0u64, 1, 3, 10] {
             let base = 5u64;
             let cold_base = 11u64;
-            let per_iter = 44u64.wrapping_mul(base).wrapping_add(528);
+            let per_iter = 34u64.wrapping_mul(base).wrapping_add(323);
             let cold_sum = 8u64.wrapping_mul(cold_base).wrapping_add(360);
             let expected = n.wrapping_mul(per_iter).wrapping_add(cold_sum);
             assert_eq!(f(n, base, cold_base), expected);
@@ -1650,7 +1646,7 @@ fn large_offset_ldp_dual_spilled_defs_preserves_both_values() {
             MInstFlags::NONE,
         );
     }
-    // `Ldp` defines `v_a` and `v_b` simultaneously while all 26 GPRs are occupied.
+    // `Ldp` defines `v_a` and `v_b` simultaneously while all 21 GPRs are occupied.
     func.push_inst(
         MOp::Ldp {
             dst0: MReg::V(v_a),
@@ -1985,8 +1981,8 @@ fn run_chain(chain: &Chain, out: &MRaOut, n_blocks: usize, keep: usize, callee: 
     }
 }
 
-/// K values live across a call, for K from 1 to well past the callee-saved registers (10,
-/// `x19..=x28`) and every allocatable GPR: each allocates, in both modes, spilling what does
+/// K values live across a call, for K from 1 to well past the allocatable callee-saved registers (5,
+/// `x19..=x22` and `x28`) and every allocatable GPR: each allocates, in both modes, spilling what does
 /// not fit, and computes its sum on hardware with a callee that destroys every caller-saved
 /// register. More values across the call than callee-saved registers must spill (the control
 /// that the call really constrains them).
@@ -2004,8 +2000,8 @@ fn mra_allocates_k_values_live_across_a_call_for_k_past_the_register_count() {
             let out = allocate_mfunc(&mut chain.func, MRaOpts { call_clobbers: &calls, fast_mode, ..MRaOpts::default() }, alloc)
                 .unwrap_or_else(|e| panic!("{keep} values across a call (fast_mode {fast_mode}): {e}"));
             assert_eq!(mverify(&chain.func), Ok(()));
-            // `keep` values and the counter cross the call; 10 callee-saved GPRs hold them.
-            if keep + 1 > 10 {
+            // `keep` values and the counter cross the call; 5 available callee-saved GPRs hold them.
+            if keep + 1 > 5 {
                 assert!(out.stats.spill_slots_used > 0, "{keep} values across a call spill (fast_mode {fast_mode})");
             }
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

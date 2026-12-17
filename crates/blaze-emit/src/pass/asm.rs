@@ -59,6 +59,18 @@ const X_POOL: [u32; 18] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8,
 /// (AAPCS64 6.1.2: only the low 64 bits of v8..v15 are callee-saved).
 const V_POOL: [u32; 24] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
 
+#[cfg(test)]
+#[test]
+fn asm_pools_and_aliases_exclude_unsaved_registers() {
+    assert!(X_POOL.iter().all(|&r| r < 18));
+    assert!(V_POOL.iter().all(|&r| r < 8 || (16..32).contains(&r)));
+    for name in [b"x23", b"x24", b"x25", b"x26", b"w26", b"x27", b"x28", b"d15", b"q15"] {
+        assert!(explicit(name).is_err());
+    }
+    assert_eq!(explicit(b"x17"), Ok((Bank::X, 17)));
+    assert_eq!(explicit(b"v16"), Ok((Bank::V, 16)));
+}
+
 /// A register bank.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Bank {

@@ -31,6 +31,10 @@ pub mod a64_abi {
     /// Callee-saved GPRs (`X19..=X28`; `X29`/`X30` appended only when leaf frame allows).
     pub const CALLEE_SAVED_GPRS: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 
+    /// X23 hostcalls, X24..X26 slice state and X27 metering stay pinned across tiers.
+    /// Keep these bits in the ABI save masks so explicit physical writes remain visible.
+    pub const SFI_PINNED_GPR_MASK: u32 = 0b1_1111 << 23;
+
     /// Callee-saved low halves (`D8..=D15`). AAPCS64 preserves no full Q register.
     pub const CALLEE_SAVED_FPS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 

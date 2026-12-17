@@ -18,11 +18,11 @@
 //!    - Computes Kohn-style linear-time coarse liveness (`[first_rpo, last_rpo]` + back-edge
 //!      loop interval extension + exact reachable use counts).
 //!    - Identifies innermost-loop block parameters (φs) and cross-block loop-invariant values and
-//!      pins up to 8 of them to callee-saved GPRs (`X19..=X26`) for the entire function, saving
+//!      pins up to 4 of them to callee-saved GPRs (`X19..=X22`) for the entire function, saving
 //!      and restoring only the used pairs in the standard ARM64 frame record (`Frame`).
 //! 2. **Pass 2 ([`DirectEncodeSink`])**:
 //!    - Consumes streamed [`MOp`] instructions block by block in RPO order through [`MInstSink`].
-//!    - Keeps pinned loop φs in `X19..=X26` across branches, back-edges, and calls with zero
+//!    - Keeps pinned loop φs in `X19..=X22` across branches, back-edges, and calls with zero
 //!      spills; allocates non-pinned `VReg`s greedily over 15 caller-saved GPRs (`X9..=X14`,
 //!      `X8`, `X0..=X7`) while reserving `X15` (cycle-break), `X16` (far SP / scratch), and
 //!      `X17` (mem-to-mem temp) and never touching `X18`.
@@ -379,16 +379,17 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
 }
 
 /// Local greedy allocator's 15 caller-saved GPRs (scratch first, then arg registers).
-/// `X15`, `X16`, `X17` are reserved scratch; `X18` is platform-reserved; `X19..=X26` are pinned.
+/// `X15`, `X16`, `X17` are reserved scratch; `X18` is platform-reserved; `X19..=X22` are pinned.
 const ALLOC_POOL: [u8; 15] = [9, 10, 11, 12, 13, 14, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
-/// Up to 8 callee-saved GPRs reserved for pinning innermost-loop φs and loop invariants.
-const PIN_POOL: [u8; 8] = [19, 20, 21, 22, 23, 24, 25, 26];
+/// Up to 4 callee-saved GPRs reserved for pinning innermost-loop φs and loop invariants.
+/// Keep X23..=X27 available to the SFI hostcall, bounds, base and fuel ABI.
+const PIN_POOL: [u8; 4] = [19, 20, 21, 22];
 
 #[inline]
 fn shift_bits(shift: Option<MShift>) -> u32 {
     match shift {
-        Some(sh) => (sh.kind_bits() << 22) | ((u32::from(sh.amount()) & 63) << 10),
+        Some(sh) => (sh.kind_bits() << 22) | (u32::from(sh.amount()) << 10),
         None => 0,
     }
 }
@@ -734,7 +735,7 @@ pub struct VRegLivenessSpec {
 /// Summary statistics from Pass 1 + Pass 2 stream-fused compilation.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct TpdeStats {
-    /// Number of loop-header block parameters (φs) pinned to callee-saved `X19..=X26`.
+    /// Number of loop-header block parameters (φs) pinned to callee-saved `X19..=X22`.
     pub pinned_loop_phis: u32,
     /// Total stack slots in the frame (spilled value slots + pre-allocated local stack bytes / 8).
     pub stack_slots: u32,
@@ -742,7 +743,7 @@ pub struct TpdeStats {
     pub code_words: u32,
 }
 
-/// Candidate entry for deterministic `X19..=X26` loop pinning.
+/// Candidate entry for deterministic `X19..=X22` loop pinning.
 #[derive(Clone, Copy)]
 struct PinCandidate {
     val: u32,
@@ -766,11 +767,11 @@ pub struct TpdeLivenessPlan<'a> {
     pub last_rpo: cap::Vec<u32>,
     /// Per-value / per-`VReg` reachable use count.
     pub use_count: cap::Vec<u32>,
-    /// Per-value / per-`VReg` pinned callee-saved GPR (`19..=26`), or `u8::MAX` if unpinned.
-    pub pinned_reg: cap::Vec<u8>,
-    /// Number of saved callee-saved pairs (`0..=4`) covering the pinned subset of `X19..=X26`.
-    pub saved_pairs: u8,
-    /// Number of loop-header block parameters (φs) pinned to `X19..=X26`.
+    /// Per-value / per-`VReg` pinned callee-saved GPR (`19..=22`), or `u8::MAX` if unpinned.
+    pinned_reg: cap::Vec<u8>,
+    /// Number of saved callee-saved pairs (`0..=2`) covering the pinned subset of `X19..=X22`.
+    saved_pairs: u8,
+    /// Number of loop-header block parameters (φs) pinned to `X19..=X22`.
     pub pinned_loop_phis: u32,
 }
 
@@ -792,8 +793,8 @@ impl<'a> TpdeLivenessPlan<'a> {
     }
 
     /// Pass 1 over verified LIR: builds [`CfgAnalysis`] + loop-contiguous RPO + Kohn-style
-    /// coarse `[first_rpo, last_rpo]` liveness + deterministic pinning of up to 8 hot loop φs and
-    /// cross-block loop invariants into `X19..=X26`.
+    /// coarse `[first_rpo, last_rpo]` liveness + deterministic pinning of up to 4 hot loop φs and
+    /// cross-block loop invariants into `X19..=X22`.
     pub fn analyze_lir(view: View<'_>, alloc: Alloc<'a>) -> Self {
         let blocks = view.blocks();
         let num_vals = view.len();
@@ -974,7 +975,7 @@ impl<'a> TpdeLivenessPlan<'a> {
     }
 
     /// Builds a [`TpdeLivenessPlan`] directly from per-`VReg` coarse liveness specs using the
-    /// exact same deterministic `X19..=X26` loop-φ pinner as [`Self::analyze_lir`].
+    /// exact same deterministic `X19..=X22` loop-φ pinner as [`Self::analyze_lir`].
     pub fn from_vreg_specs(specs: &[VRegLivenessSpec], alloc: Alloc<'a>) -> Self {
         let n = specs.len();
         let mut first_rpo = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(n)) };
@@ -1017,7 +1018,7 @@ impl<'a> TpdeLivenessPlan<'a> {
         }
     }
 
-    /// Returns the callee-saved GPR (`X19..=X26`) pinned to `v`, if any.
+    /// Returns the callee-saved GPR (`X19..=X22`) pinned to `v`, if any.
     #[inline]
     pub fn pinned_gpr(&self, v: VReg) -> Option<PReg> {
         let r = self.pinned_reg.get(to_idx(v.0)).copied().unwrap_or(NONE_REG);
@@ -1056,7 +1057,7 @@ impl Drop for TpdeLivenessPlan<'_> {
     }
 }
 
-/// Shared deterministic `X19..=X26` loop-φ & loop-invariant pinning core (Rule 30).
+/// Shared deterministic `X19..=X22` loop-φ & loop-invariant pinning core (Rule 30).
 fn select_pinned_regs<'a>(
     num_vals: usize,
     first_rpo: &[u32],
@@ -1086,7 +1087,7 @@ fn select_pinned_regs<'a>(
         let uses = u64::from(count.min(1 << 20));
         let priority = tier_bonus | depth_score | (uses.saturating_mul(16).saturating_add(span));
         if let Ok(val) = u32::try_from(v) {
-            // A fixed eight-element leaderboard keeps ties in value order.
+            // A fixed four-element leaderboard keeps ties in value order.
             let pos = candidates.as_slice().partition_point(|c| c.priority >= priority);
             if pos < PIN_POOL.len() {
                 if candidates.len() == PIN_POOL.len() {
@@ -1112,7 +1113,7 @@ fn select_pinned_regs<'a>(
             pinned_loop_phis = pinned_loop_phis.saturating_add(1);
         }
     }
-    let saved_pairs = u8::try_from(ceil_usize(pinned_count, 2)).unwrap_or(4);
+    let saved_pairs = u8::try_from(ceil_usize(pinned_count, 2)).unwrap_or(2);
     (pinned_reg, saved_pairs, pinned_loop_phis)
 }
 
@@ -1123,12 +1124,13 @@ fn select_pinned_regs<'a>(
 /// Options configuring [`DirectEncodeSink`] (Rule 83).
 pub struct DirectEncodeOpts<'a> {
     pub machine: Machine,
-    /// Pass-1 coarse liveness & `X19..=X26` loop-φ pinning plan.
+    /// Pass-1 coarse liveness & `X19..=X22` loop-φ pinning plan.
     pub plan: TpdeLivenessPlan<'a>,
     /// Pre-allocated local stack-slot bytes at `SP + 0..stack_bytes` (below spill slots).
     pub stack_bytes: u32,
     /// When `true`, automatically emits the standard ARM64 prologue (`Frame::FORM_FRAME` +
-    /// saved `X19..=X26` pairs + patchable `sub sp`) and epilogue on [`MOp::Ret`].
+    /// saved `X19..=X22` pairs + patchable `sub sp`) and epilogue on [`MOp::Ret`].
+    /// Frameless streams cannot use pins, local storage, spills or link-register calls.
     pub emit_frame: bool,
     pub alloc: Alloc<'a>,
 }
@@ -1209,7 +1211,7 @@ impl RegSlot {
 }
 
 /// Zero-MIR stream-fused [`MInstSink`] compiling streamed [`MOp`]s straight into AArch64 `u32`
-/// words inside [`Emitted`] with O(1) local greedy register allocation, pinned `X19..=X26` loop
+/// words inside [`Emitted`] with O(1) local greedy register allocation, pinned `X19..=X22` loop
 /// φs, cycle-safe parallel copies, single-pass branch fixups, and `bzcode10` sealing.
 pub struct DirectEncodeSink<'a> {
     machine: Machine,
@@ -1217,7 +1219,7 @@ pub struct DirectEncodeSink<'a> {
     out: Emitted<'a>,
     /// Byte offset of the 2-word prologue `sub sp` placeholder (when `emit_frame == true`).
     frame_patch_at: u32,
-    /// Number of callee-saved register pairs saved in the prologue (`0..=4`).
+    /// Number of callee-saved register pairs saved in the prologue (`0..=2`).
     saved_pairs: u8,
     /// Count of pinned loop-header φs reported in [`TpdeStats`].
     pinned_loop_phis: u32,
@@ -1227,7 +1229,7 @@ pub struct DirectEncodeSink<'a> {
     plan_alloc: Alloc<'a>,
     /// Per-`VReg` remaining use count (`u32::MAX` = untracked / conservative live-to-block-end).
     rem_uses: ScratchVecGuard<'a, u32>,
-    /// Per-`VReg` pinned callee-saved GPR (`19..=26`), or [`NONE_REG`].
+    /// Per-`VReg` pinned callee-saved GPR (`19..=22`), or [`NONE_REG`].
     pinned_reg: ScratchVecGuard<'a, u8>,
     /// Per-`VReg` current caller-saved GPR (`0..=14`), or [`NONE_REG`].
     val_reg: ScratchVecGuard<'a, u8>,
@@ -1269,6 +1271,11 @@ impl<'a> DirectEncodeSink<'a> {
         let mut plan = opts.plan;
         let plan_alloc = plan.alloc;
         let saved_pairs = plan.saved_pairs;
+        if !opts.emit_frame && (saved_pairs != 0 || opts.stack_bytes != 0) {
+            return Err(TierError::Refused {
+                tier: TierName::Fast, inst: None, what: "TPDE pins and local stack storage require a frame",
+            });
+        }
         let pinned_loop_phis = plan.pinned_loop_phis;
         let rem_uses = guard_scratch(blaze_own::replace_linear(&mut plan.use_count, cap::Vec::new()), plan_alloc);
         let pinned_reg = guard_scratch(blaze_own::replace_linear(&mut plan.pinned_reg, cap::Vec::new()), plan_alloc);
@@ -1328,7 +1335,7 @@ impl<'a> DirectEncodeSink<'a> {
     }
 
     /// Binds a value in `X0..=X7` or the indirect result pointer in `X8` to virtual
-    /// register `v` right after the prologue: moves directly into `v`'s pinned `X19..=X26` if
+    /// register `v` right after the prologue: moves directly into `v`'s pinned `X19..=X22` if
     /// pinned, spills if `force_spill` (e.g. looping entry block), else binds `v` in `in_reg`.
     pub fn bind_entry_vreg(
         &mut self,
@@ -1612,6 +1619,11 @@ impl<'a> DirectEncodeSink<'a> {
     }
 
     fn ensure_spill_slot(&mut self, vi: usize) -> Result<u32, TierError> {
+        if !self.emit_frame {
+            return Err(TierError::Refused {
+                tier: TierName::Fast, inst: None, what: "TPDE spill requires a frame",
+            });
+        }
         let slot = self.spill_off.as_mut_slice().get_mut(vi).ok_or(INVALID_SLOT)?;
         let existing = *slot;
         if existing != NONE {
@@ -1778,11 +1790,13 @@ impl<'a> DirectEncodeSink<'a> {
     }
 
     fn check_phys_gpr(&self, p: PReg, mode: Reg31) -> Result<Reg, TierError> {
-        if p.is_os_reserved(self.machine.os) {
+        // Explicit operands bypass the greedy allocator. Only the pinning
+        // plan and the frame builder own the nonvolatile registers.
+        if p.is_os_reserved(self.machine.os) || matches!(p, PReg::Gpr(18..=30)) {
             return Err(TierError::Refused {
                 tier: TierName::Fast,
                 inst: None,
-                what: "OS-reserved physical register (X18 on macOS)",
+                what: "reserved or frame-owned TPDE physical register",
             });
         }
         let (reg, what) = match mode {
@@ -2076,7 +2090,7 @@ impl<'a> DirectEncodeSink<'a> {
                 Ok(apply_signed(word))
             }
             ResolvedAddr::ScaledIdx { rn, rm, shift } => {
-                let scaled = shift != 0 && shift == size.scale_shift();
+                let scaled = shift != 0;
                 let word = match (is_load, scaled) {
                     (true, true) => enc::ldr_reg_scaled(enc_sz, rt, rn, rm),
                     (true, false) => enc::ldr_reg(enc_sz, rt, rn, rm),
@@ -2086,7 +2100,7 @@ impl<'a> DirectEncodeSink<'a> {
                 Ok(apply_signed(word))
             }
             ResolvedAddr::UxtwIdx { rn, rm, shift } => {
-                let scaled = shift != 0 && shift == size.scale_shift();
+                let scaled = shift != 0;
                 let word = match (is_load, scaled) {
                     (true, true) => enc::ldr_reg_uxtw_scaled(enc_sz, rt, rn, rm),
                     (true, false) => enc::ldr_reg_uxtw(enc_sz, rt, rn, rm),
@@ -2303,7 +2317,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
     fn emit_inst(
         &mut self,
         op: MOp,
-        _flags: MInstFlags,
+        flags: MInstFlags,
         notes: &[MNoteKind],
     ) -> Result<(), Self::Error> {
         for note in notes {
@@ -2317,7 +2331,41 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 }
             }
         }
+        // Streamed instructions bypass mverify. Reject invalid fields before
+        // changing liveness or emitting a spill for any operand.
+        let bits = |wide: bool| if wide { 64u8 } else { 32u8 };
+        let invalid = TierError::Refused {
+            tier: TierName::Fast, inst: None, what: "out-of-range TPDE instruction field",
+        };
         match op {
+            MOp::AddImm { imm12, .. } | MOp::SubImm { imm12, .. } | MOp::CmpImm { imm12, .. }
+                if imm12 > 4095 => return Err(invalid),
+            MOp::AddReg { shift, wide, .. } | MOp::SubReg { shift, wide, .. }
+            | MOp::LogicalReg { shift, wide, .. } | MOp::Mvn { shift, wide, .. }
+            | MOp::CmpReg { shift, wide, .. }
+                if shift.is_some_and(|sh| sh.amount() >= bits(wide)) => return Err(invalid),
+            MOp::Ubfm { immr, imms, wide, .. } | MOp::Sbfm { immr, imms, wide, .. }
+                if immr >= bits(wide) || imms >= bits(wide) => return Err(invalid),
+            MOp::Bfxil { lsb, width, wide, .. }
+                if width == 0 || lsb.saturating_add(width) > bits(wide) => return Err(invalid),
+            MOp::Extr { lsb, wide, .. } if lsb >= bits(wide) => return Err(invalid),
+            MOp::CcmpImm { imm5, nzcv, .. } if imm5 > 31 || nzcv > 15 => return Err(invalid),
+            MOp::CcmpReg { nzcv, .. } if nzcv > 15 => return Err(invalid),
+            MOp::Tbz { bit, .. } | MOp::Tbnz { bit, .. } if bit >= 64 => return Err(invalid),
+            MOp::Ldr { addr: AddrMode::ScaledIdx { shift, .. } | AddrMode::UxtwIdx { shift, .. }, size, .. }
+            | MOp::Str { addr: AddrMode::ScaledIdx { shift, .. } | AddrMode::UxtwIdx { shift, .. }, size, .. }
+                if shift != 0 && shift != size.scale_shift() => return Err(invalid),
+            MOp::Bl | MOp::Blr { .. } if !self.emit_frame => {
+                return Err(TierError::Refused {
+                    tier: TierName::Fast, inst: None, what: "TPDE call requires a saved link register",
+                });
+            }
+            MOp::BExt | MOp::Br { .. }
+                if self.emit_frame && (matches!(op, MOp::BExt) || flags.contains(MInstFlags::CALL)) => {
+                return Err(TierError::Refused {
+                    tier: TierName::Fast, inst: None, what: "TPDE tail branch bypasses frame teardown",
+                });
+            }
             MOp::Mov { dst, src, wide } => {
                 let mut lock = self.operand_locks(&[src, dst])?;
                 let rm = self.gpr(src, GprRole::Use, Reg31::Zr, &mut lock)?;
@@ -3286,6 +3334,109 @@ mod tests {
     }
 
     #[test]
+    fn pins_and_explicit_operands_respect_frame_and_sfi_registers() {
+        let alloc = Alloc::global();
+        let specs = [VRegLivenessSpec {
+            first_rpo: 0, last_rpo: 1, use_count: 1, loop_depth: 1, is_loop_phi: true,
+        }; 9];
+        let options = |emit_frame| DirectEncodeOpts {
+            machine: arm64_machine(), plan: TpdeLivenessPlan::from_vreg_specs(&specs, alloc),
+            stack_bytes: 0, emit_frame, alloc,
+        };
+        assert!(DirectEncodeSink::new(options(false)).is_err());
+        let opts = options(true);
+        assert_eq!(opts.plan.pinned_loop_phis, 4);
+        assert_eq!(opts.plan.saved_pairs, 2);
+        assert_eq!(opts.plan.pinned_gpr(VReg(3)), Some(PReg::X22));
+        assert_eq!(opts.plan.pinned_gpr(VReg(4)), None);
+        let mut sink = DirectEncodeSink::new(opts).unwrap();
+        let block = sink.new_block(false);
+        sink.begin_block(block, false).unwrap();
+        // An invalid load must not spill the live value in its destination.
+        sink.bind_entry_vreg(VReg(4), PReg::X0, false).unwrap();
+        let bad_load = MOp::Ldr {
+            dst: MReg::gpr(0),
+            addr: AddrMode::ScaledIdx { base: MReg::gpr(1), idx: MReg::gpr(2), shift: 2 },
+            size: MemSize::X64, signed: false,
+        };
+        assert!(sink.emit_inst(bad_load, MInstFlags::MEM_READ, &[]).is_err());
+        assert_eq!(sink.spill_count, 0);
+        for r in 18..=30 {
+            let op = MOp::MovImm { dst: MReg::gpr(r), imm: 1, wide: true };
+            assert!(sink.emit_inst(op, MInstFlags::NONE, &[]).is_err());
+        }
+        for op in [MOp::BExt, MOp::Br { target: MReg::gpr(9) }] {
+            assert!(sink.emit_inst(op, MInstFlags::CALL, &[]).is_err());
+        }
+        sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
+        let (out, _) = sink.finish_emitted().unwrap();
+        assert_eq!(out.frame, 32);
+        assert_eq!(out.unwind_frame.unwrap().x_pairs, 3);
+        assert_eq!(&out.code[12..16], &crate::enc::stp_pre(22, 21, 31, -16).to_le_bytes());
+        assert_eq!(&out.code[28..32], &crate::enc::ldp_post(22, 21, 31, 16).to_le_bytes());
+    }
+
+    #[test]
+    fn frameless_stream_cannot_overwrite_caller_stack_or_link_register() {
+        let alloc = Alloc::global();
+        let options = |stack_bytes| DirectEncodeOpts {
+            machine: arm64_machine(), plan: TpdeLivenessPlan::empty(alloc),
+            stack_bytes, emit_frame: false, alloc,
+        };
+        assert!(DirectEncodeSink::new(options(8)).is_err());
+        let mut sink = DirectEncodeSink::new(options(0)).unwrap();
+        let block = sink.new_block(false);
+        sink.begin_block(block, false).unwrap();
+        for op in [MOp::Bl, MOp::Blr { target: MReg::gpr(9) }] {
+            assert!(sink.emit_inst(op, MInstFlags::CALL, &[]).is_err());
+        }
+        let v = sink.alloc_temp_vreg(VRegClass::Gpr64, 1);
+        assert!(sink.bind_entry_vreg(v, PReg::X0, true).is_err());
+        assert!(sink.out.code.is_empty());
+    }
+
+    #[test]
+    fn streamed_fields_reject_overflow_instead_of_changing_the_instruction() {
+        let alloc = Alloc::global();
+        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+            machine: arm64_machine(), plan: TpdeLivenessPlan::empty(alloc),
+            stack_bytes: 0, emit_frame: false, alloc,
+        }).unwrap();
+        let target = sink.new_block(false);
+        sink.begin_block(target, false).unwrap();
+        let rn = MReg::gpr(0);
+        let dst = MReg::gpr(1);
+        for op in [
+            MOp::CmpImm { rn, imm12: 4096, shift12: false, wide: true },
+            MOp::CmpReg { rn, rm: dst, shift: Some(super::MShift::Lsl(32)), wide: false },
+            MOp::Mvn { dst, rm: rn, shift: Some(super::MShift::Lsr(64)), wide: true },
+            MOp::Ubfm { dst, rn, immr: 32, imms: 31, wide: false },
+            MOp::Sbfm { dst, rn, immr: 0, imms: 64, wide: true },
+            MOp::Bfxil { dst, rn, lsb: 31, width: 2, wide: false },
+            MOp::Bfxil { dst, rn, lsb: 0, width: 0, wide: true },
+            MOp::Extr { dst, rn, rm: dst, lsb: 64, wide: true },
+            MOp::CcmpImm { rn, imm5: 32, nzcv: 0, cond: MCond::Eq, wide: true },
+            MOp::CcmpReg { rn, rm: dst, nzcv: 16, cond: MCond::Eq, wide: true },
+            MOp::Tbz { rt: rn, bit: 64, target },
+            MOp::Tbnz { rt: rn, bit: 64, target },
+            MOp::Ldr {
+                dst, addr: AddrMode::ScaledIdx { base: rn, idx: dst, shift: 1 },
+                size: MemSize::X64, signed: false,
+            },
+            MOp::Str {
+                src: dst, addr: AddrMode::UxtwIdx { base: rn, idx: dst, shift: 3 },
+                size: MemSize::W32,
+            },
+        ] {
+            assert!(sink.emit_inst(op, MInstFlags::NONE, &[]).is_err());
+        }
+        assert!(sink.out.code.is_empty());
+        let op = MOp::CmpImm { rn, imm12: 4095, shift12: true, wide: true };
+        sink.emit_inst(op, MInstFlags::NONE, &[]).unwrap();
+        assert_eq!(sink.out.code.as_slice(), &crate::enc::subs_imm(31, 0, 4095, true).to_le_bytes());
+    }
+
+    #[test]
     fn pass1_analyze_lir_pins_loop_header_phis_on_sum_func() {
         let sum = crate::tests::sum_func();
         let plan = TpdeLivenessPlan::analyze_lir(sum.view(), Alloc::global());
@@ -3293,10 +3444,10 @@ mod tests {
         assert_eq!(plan.rpo_order.as_slice(), &[0, 1, 2, 3], "loop body must stay contiguous in RPO");
         assert!(
             plan.pinned_loop_phis >= 2,
-            "expected both sum_func loop-header phis (i, acc) pinned to X19..X26, got {}",
+            "expected both sum_func loop-header phis (i, acc) pinned to X19..X22, got {}",
             plan.pinned_loop_phis
         );
-        assert!(plan.saved_pairs >= 1 && plan.saved_pairs <= 4);
+        assert!(plan.saved_pairs >= 1 && plan.saved_pairs <= 2);
         plan.free();
     }
 

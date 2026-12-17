@@ -363,7 +363,7 @@ impl RenderKey {
     /// `unit`: the import's unit the rendering binds bodies and header-local variables to
     /// ([`UnitKey`]); `None` when there is none (each such declaration is then a finding).
     pub fn of(import: ImportKey, request: &Request<'_>, unit: Option<UnitKey>) -> RenderKey {
-        let mut h = Hasher::new("blaze-c render key v2");
+        let mut h = Hasher::new("blaze-c render key v3");
         h.id(&import.0);
         h.part(request.module.as_bytes());
         h.opt_part(request.link.map(str::as_bytes));

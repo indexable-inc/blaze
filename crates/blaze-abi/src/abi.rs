@@ -25,7 +25,7 @@
 //!    registers last.
 //! 5. **Global SCC Register Pinning** ([`CallConvKind::PinnedScc`]): detects invariant `ptr`
 //!    parameters passed unchanged across internal SCCs and call chains and pins them to dedicated
-//!    callee-preserved registers (`x28`, `x27`, `x26`, `x25`) with zero argument moves or reloads.
+//!    callee-preserved registers (`x19..=x22`, descending) with zero argument moves or reloads.
 
 use core::alloc::Allocator;
 
@@ -119,7 +119,8 @@ const DEFAULT_SCRATCH_FP_ORDER: [u8; 24] = [
 ];
 
 /// Callee-preserved GPRs allocated top-down for global SCC / call-chain pointer pinning.
-const PINNED_SCC_GPRS: [u8; 4] = [28, 27, 26, 25];
+/// Keep x23..=x27 for the SFI hostcall table, slice and fuel, and x28 for dynamic frames.
+const PINNED_SCC_GPRS: [u8; 4] = [22, 21, 20, 19];
 
 /// Calling convention selected for one module function.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -135,7 +136,7 @@ pub enum CallConvKind {
     /// registers (`v0..v31`) outside return slots so hot callers suffer zero spills.
     ColdPreserveAll,
     /// Module-internal fast ABI with one or more invariant pointer parameters permanently pinned
-    /// to dedicated callee-preserved registers (`x28`, `x27`, `x26`, `x25`) across an SCC or chain.
+    /// to dedicated callee-preserved registers (`x19..=x22`) across an SCC or chain.
     PinnedScc,
 }
 
@@ -203,7 +204,7 @@ pub struct ModuleAbiPlan<'a> {
 impl Drop for ModuleAbiPlan<'_> {
     fn drop(&mut self) {
         let plans = blaze_own::replace_linear(&mut self.plans, cap::Vec::new());
-        with alloc = self.alloc { plans.free_with_each(self.alloc); }
+        plans.drop_with_alloc_elems(self.alloc);
     }
 }
 
@@ -1395,7 +1396,7 @@ blaze_own::soa! {
 }
 
 /// Rule 5: Detects invariant `Ty::PTR` parameters passed unchanged across internal SCCs and call
-/// chains and assigns dedicated callee-preserved registers (`x28`, `x27`, `x26`, `x25`).
+/// chains and assigns dedicated callee-preserved registers from [`PINNED_SCC_GPRS`].
 ///
 /// Returns the total number of `(function, param)` pairs pinned.
 fn compute_scc_pinned_params(
@@ -1625,7 +1626,7 @@ fn compute_scc_pinned_params(
         }
     }
 
-    // Assign pinned registers (`x28`, `x27`, `x26`, `x25`) deterministically, prioritizing cyclic
+    // Assign pinned registers deterministically, prioritizing cyclic
     // SCC components first and then acyclic pass-through call chains.
     let mut fn_used_mask = LinearGuard::new(BrandedVec::from_elem_in(balloc, 0u8, n), |v| v.free(balloc));
 
@@ -2141,7 +2142,31 @@ mod tests {
     }
 
     #[test]
-    fn cyclic_component_gets_x28_before_lower_numbered_chain() {
+    fn module_plan_drops_all_slot_and_pin_buffers_with_its_own_allocator() {
+        let counting = blaze_own::testing::Counting::new(test_alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let caller = build_chain_caller_fn(1);
+        let leaf = build_chain_leaf_fn();
+        let inputs = [pin_input(&caller, &[1]), pin_input(&leaf, &[])];
+        let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), erased.handle());
+        assert_eq!(out.stats.pinned_scc_params, 2);
+        assert!(counting.live() > 0);
+        drop(out);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn scc_pins_exclude_sfi_and_dynamic_frame_registers() {
+        let mut seen = RegSet::EMPTY;
+        for reg in super::PINNED_SCC_GPRS {
+            assert!((19..=22).contains(&reg));
+            assert!(!seen.contains(Reg(reg)));
+            seen = seen.with(Reg(reg));
+        }
+    }
+
+    #[test]
+    fn cyclic_component_gets_x22_before_lower_numbered_chain() {
         // The two targets have identical signatures but forward different arguments.
         let caller = pointer_calls(&[(1, [2, 1]), (2, [0, 2])]);
         let cycle_entry = pointer_calls(&[(3, [2, 1])]);
@@ -2154,8 +2179,8 @@ mod tests {
             pin_input(&cycle_back, &[1]),
         ];
         let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
-        let chain_pin = PinnedReg { param_index: 0, reg: 27 };
-        let cycle_pin = PinnedReg { param_index: 1, reg: 28 };
+        let chain_pin = PinnedReg { param_index: 0, reg: 21 };
+        let cycle_pin = PinnedReg { param_index: 1, reg: 22 };
         assert_eq!(out.stats.pinned_scc_params, 5);
         assert_eq!(&out.plans[0].pinned_globals[..], &[chain_pin, cycle_pin]);
         assert_eq!(&out.plans[1].pinned_globals[..], &[cycle_pin]);
@@ -2183,7 +2208,7 @@ mod tests {
             let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
             assert_eq!(out.stats.pinned_scc_params, 2);
             for plan in out.plans.iter() {
-                assert_eq!(&plan.pinned_globals[..], &[PinnedReg { param_index: 1, reg: 28 }]);
+                assert_eq!(&plan.pinned_globals[..], &[PinnedReg { param_index: 1, reg: 22 }]);
             }
         }
     }
@@ -2204,7 +2229,7 @@ mod tests {
         for plan in &out.plans[..3] {
             assert_eq!(
                 &plan.pinned_globals[..],
-                &[PinnedReg { param_index: 0, reg: 28 }, PinnedReg { param_index: 1, reg: 27 }]
+                &[PinnedReg { param_index: 0, reg: 22 }, PinnedReg { param_index: 1, reg: 21 }]
             );
         }
         assert!(out.plans[3].pinned_globals.is_empty());
@@ -2237,7 +2262,7 @@ mod tests {
         let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), alloc);
         assert_eq!(out.stats.pinned_scc_params, 2 * N);
         for (idx, plan) in out.plans.iter().enumerate() {
-            let (first, second): (u8, u8) = if idx % 2 == 0 { (28, 27) } else { (27, 28) };
+            let (first, second): (u8, u8) = if idx % 2 == 0 { (22, 21) } else { (21, 22) };
             assert_eq!(
                 &plan.pinned_globals[..],
                 &[
@@ -2249,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn scc_passthrough_pointer_pinning_assigns_x28_across_three_fn_chain() {
+    fn scc_passthrough_pointer_pinning_assigns_x22_across_three_fn_chain() {
         let f0 = build_chain_caller_fn(1);
         let f1 = build_chain_caller_fn(2);
         let f2 = build_chain_leaf_fn();
@@ -2260,8 +2285,8 @@ mod tests {
         assert_eq!(out.stats.pinned_scc_params, 3);
         for plan in out.plans.iter() {
             assert_eq!(plan.conv, CallConvKind::PinnedScc);
-            assert_eq!(&plan.pinned_globals[..], &[PinnedReg { param_index: 0, reg: 28 }]);
-            assert_eq!(&plan.param_slots[..], &[ArgSlot::Gpr(28), ArgSlot::Gpr(0)]);
+            assert_eq!(&plan.pinned_globals[..], &[PinnedReg { param_index: 0, reg: 22 }]);
+            assert_eq!(&plan.param_slots[..], &[ArgSlot::Gpr(22), ArgSlot::Gpr(0)]);
         }
     }
 

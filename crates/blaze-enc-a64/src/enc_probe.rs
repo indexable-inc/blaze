@@ -5,7 +5,7 @@
 //! and `b.cond` (C6.2.26, 25). Each word below is pinned field by field by
 //! blaze-emit/src/probe_tests.rs, `the_probe_words`.
 
-use crate::enc::Reg;
+use crate::enc::{self, Reg};
 
 /// `x17` (`ip1`): an intra-procedure-call scratch register (AAPCS64 6.1.1), free at the
 /// prologue, where the tail counts the bytes still to go down.
@@ -21,6 +21,7 @@ pub const NOP: u32 = 0xd503_201f;
 /// register `sub`, which cannot write `sp`): the only form that takes a register amount off
 /// `sp`. Word: `0xcb20_6000 | Rm << 16 | Rn << 5 | Rd`.
 pub const fn sub_ext_uxtx(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    assert!((rd | rn | rm) < 32);
     0xcb20_6000 | (rm << 16) | (rn << 5) | rd
 }
 
@@ -28,5 +29,5 @@ pub const fn sub_ext_uxtx(rd: Reg, rn: Reg, rm: Reg) -> u32 {
 /// `sf=1 op=1 S=1 100010 sh=1 imm12 Rn 11111`. Word: `0xf140_001f | imm12 << 10 | Rn << 5`.
 /// src/enc.rs's `cmp_imm` is the `sh = 0` form only.
 pub const fn cmp_imm_lsl12(rn: Reg, imm12: u32) -> u32 {
-    0xf140_001f | (imm12 << 10) | (rn << 5)
+    enc::subs_imm(enc::ZR, rn, imm12, true)
 }

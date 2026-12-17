@@ -1351,7 +1351,7 @@ pub mod testing {
                     }
                     AllocLoc::Reg(reg) => {
                         let legal = match reg {
-                            PReg::Gpr(hw) => m.bank == RegBank::Gpr && matches!(hw, 0..=15 | 19..=28)
+                            PReg::Gpr(hw) => m.bank == RegBank::Gpr && matches!(hw, 0..=15 | 19..=22 | 28)
                                 && opts.reserved_gprs & (1 << hw) == 0,
                             PReg::V(hw) => m.bank == RegBank::Fp && hw <= 28,
                             PReg::Sp | PReg::Xzr | PReg::Nzcv => false,
@@ -1882,13 +1882,13 @@ pub mod testing {
     fn high_pressure_in_both_banks_across_nested_loop_call() {
         let shape = Shape {
             gprs: 42, fps: 36, rounds: 5, arms: 3, nested: true, fixed: true,
-            call: Some(CallClobbers::C_ABI_ARM64), reserved: 1 << 23,
+            call: Some(CallClobbers::C_ABI_ARM64), reserved: 1 << 22,
         };
         let mut input = fixture(shape);
         let out = check_fixture(&mut input, shape).expect("verified high-pressure allocation");
         // Thirty-two nonconstant GPR inputs and 36 doubles survive the call.
-        // Nine nonvolatile GPRs remain after reserving x23, plus eight D regs.
-        assert!(out.stats.spill_slots_used >= (32 - 9) + (36 - 8));
+        // Four nonvolatile GPRs remain after reserving X22, plus eight D regs.
+        assert!(out.stats.spill_slots_used >= (32 - 4) + (36 - 8));
         for size in [MemSize::X64, MemSize::D64] {
             assert!(input.func.ops.iter().any(|op| matches!(op, MOp::Str { size: s, .. } if *s == size)));
             assert!(input.func.ops.iter().any(|op| matches!(op, MOp::Ldr { size: s, .. } if *s == size)));
@@ -1998,7 +1998,7 @@ pub mod testing {
         let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("long live-through chain");
         assert_eq!(mverify(&f), Ok(()));
         assert_eq!(out.stats.fast_ra_hits, 0);
-        assert!(out.stats.spill_slots_used >= 512 - 26);
+        assert!(out.stats.spill_slots_used >= 512 - 21);
         assert_eq!(out.stats.chordal.spills_inserted, out.stats.spill_slots_used);
 
         // Replay the emitted straight-line machine code independently of
@@ -2084,7 +2084,7 @@ pub mod testing {
                 nested: tape.coin("nested loop"),
                 call,
                 fixed: tape.coin("fixed return hint"),
-                reserved: if tape.coin("reserved x23") { 1 << 23 } else { 0 },
+                reserved: if tape.coin("reserved x22") { 1 << 22 } else { 0 },
             };
             check_fixture(&mut fixture(shape), shape)?;
             Ok(())

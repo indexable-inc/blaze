@@ -241,7 +241,7 @@ fn build_complex_loop_calls_spills_fp_simd(
     let v_vec0 = func.alloc_vreg(VRegClass::Vec128);
     let v_vec1 = func.alloc_vreg(VRegClass::Vec128);
 
-    // 32 live GPRs across the loop to force register pressure & eviction beyond 26 GPRs!
+    // 32 live GPRs across the loop to force register pressure & eviction beyond 21 GPRs!
     let mut pressure: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(32, alloc);
     for _ in 0..32 {
         pressure.push(func.alloc_vreg(VRegClass::Gpr64));
@@ -488,6 +488,7 @@ fn mra_fast_causal_mverify_and_bit_identical_arm64_execution() {
     assert!(out_fast.stats.fast_ra_hits > 0, "fast RA must record fast_ra_hits > 0");
     assert_eq!(out_opt.stats.fast_ra_hits, 0, "full coalescing RA must record fast_ra_hits == 0");
     assert!(out_fast.stats.spill_slots_used > 0, "34 live GPRs across call must spill");
+    assert!((23..=27).all(|r| !out_fast.clobbers.clobbers_gpr(r)));
     assert_eq!(mverify(&f_fast), Ok(()), "mra_fast output must pass PostRa mverify");
     assert_eq!(mverify(&f_opt), Ok(()), "mra full output must pass PostRa mverify");
 

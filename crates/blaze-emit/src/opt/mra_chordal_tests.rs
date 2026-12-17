@@ -65,6 +65,7 @@ fn native_parity(shape: Shape) -> super::mra::MRaOut {
     use super::mra_tests::{compile_executable, junk_callee};
 
     let (func, out) = allocated_loop(shape).expect("chordal native loop");
+    assert!((23..=27).all(|r| !out.clobbers.clobbers_gpr(r)));
     let alloc = blaze_own::testing::heap().alloc();
     let callee = junk_callee(alloc);
     let exec = compile_executable(&func, &out, alloc);
@@ -85,7 +86,7 @@ fn native_parity(shape: Shape) -> super::mra::MRaOut {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn apple_silicon_unspilled_loop_with_phi_swaps() {
-    let out = native_parity(Shape { gprs: 18, fps: 12, rounds: 7, arms: 3, ..Shape::default() });
+    let out = native_parity(Shape { gprs: 13, fps: 12, rounds: 7, arms: 3, ..Shape::default() });
     assert_eq!(out.stats.chordal.spills_inserted, 0);
     assert_eq!(out.stats.chordal.colors_used, out.stats.chordal.max_clique_width);
     assert!(out.stats.chordal.coalesced_copies > 0);
@@ -105,8 +106,9 @@ fn apple_silicon_spills_both_banks_across_calls() {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn apple_silicon_nested_loop_preserves_live_values_across_calls() {
+    // The target, two swap values and counter leave one of five nonvolatile GPRs free.
     let out = native_parity(Shape {
-        gprs: 4, fps: 3, rounds: 5, arms: 4, nested: true, call: Some(CallClobbers::C_ABI_ARM64),
+        gprs: 1, fps: 3, rounds: 5, arms: 4, nested: true, call: Some(CallClobbers::C_ABI_ARM64),
         ..Shape::default()
     });
     assert_ne!(out.used_callee_saved_gprs, 0);
