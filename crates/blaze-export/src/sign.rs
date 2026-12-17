@@ -33,6 +33,10 @@ pub const BLOB_HEADER: usize = 12 + 8;
 /// `CS_CodeDirectory`'s fields through `execSegFlags`.
 pub const DIRECTORY_HEADER: usize = 88;
 
+fn page_count(limit: usize) -> usize {
+    limit / PAGE + usize::from(limit % PAGE != 0)
+}
+
 /// SHA-256 digest of a single code page for a `CS_CodeDirectory` slot.
 pub fn page_digest(page: &[u8]) -> [u8; HASH] {
     blaze_sha256::digest(page)
@@ -59,7 +63,7 @@ pub(crate) fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usiz
 pub fn len(identifier: &str, code_limit: u64) -> u64 {
     // At most 2^52 pages and isize::MAX identifier bytes, so even including
     // the fixed header and alignment padding the result fits in u64.
-    let pages = code_limit.div_ceil(PAGE as u64);
+    let pages = code_limit / PAGE as u64 + u64::from(code_limit % PAGE as u64 != 0);
     let header = (BLOB_HEADER + DIRECTORY_HEADER + 1) as u64;
     (header + identifier.len() as u64 + pages * HASH as u64).next_multiple_of(ALIGNMENT as u64)
 }
@@ -96,7 +100,7 @@ fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bo
     if text_len > limit as u64 {
         return None;
     }
-    let pages = limit.div_ceil(PAGE);
+    let pages = page_count(limit);
     let hashes_at = DIRECTORY_HEADER.checked_add(identifier_len)?.checked_add(1)?;
     let directory_len = hashes_at.checked_add(pages.checked_mul(HASH)?)?;
     let mut header = [0; BLOB_HEADER + DIRECTORY_HEADER];
@@ -140,7 +144,7 @@ pub(crate) fn hash_offset(blob: &[u8], limit: usize, text_len: u64, main: bool) 
     let offset = usize::try_from(u32::from_be_bytes(header.get(BLOB_HEADER + 16..BLOB_HEADER + 20)?.try_into().ok()?)).ok()?;
     let hashes = BLOB_HEADER.checked_add(offset)?;
     let identifier = blob.get(header.len()..hashes)?.strip_suffix(&[0])?;
-    let end = hashes.checked_add(limit.div_ceil(PAGE).checked_mul(HASH)?)?;
+    let end = hashes.checked_add(page_count(limit).checked_mul(HASH)?)?;
     if u32::try_from(limit).is_err() || u32::try_from(end).is_err()
         || identifier.contains(&0) || core::str::from_utf8(identifier).is_err()
         || (end.checked_add(ALIGNMENT - 1)? & !(ALIGNMENT - 1)) != blob.len()
@@ -154,7 +158,7 @@ pub(crate) fn hash_offset(blob: &[u8], limit: usize, text_len: u64, main: bool) 
 
 // Only the exporter adapter needs a runner, patch spans, storage and allocation.
 mod adapter {
-    use super::{HASH, PAGE, hash_page_with_overlay, len, page_digest, signature_header};
+    use super::{HASH, PAGE, hash_page_with_overlay, len, page_count, page_digest, signature_header};
     use blaze_own::{Alloc, cap::Vec};
 
     use crate::ExportError;
@@ -227,16 +231,19 @@ mod adapter {
         writer: &W, limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
     ) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
         const PAGES_PER_JOB: usize = 16;
+        if identifier.as_bytes().contains(&0) {
+            return Err(ExportError::InvalidExportName { what: "code signature identifier" }.into());
+        }
         let header = signature_header(limit, identifier.len(), text_len, main).ok_or_else(|| signature_error(limit))?;
         let id = limit.checked_add(header.len()).ok_or_else(|| signature_error(limit))?;
         let hash_table = id.checked_add(identifier.len()).and_then(|at| at.checked_add(1))
             .ok_or_else(|| signature_error(limit))?;
-        let hash_bytes = limit.div_ceil(PAGE).checked_mul(HASH).ok_or_else(|| signature_error(limit))?;
+        let hash_bytes = page_count(limit).checked_mul(HASH).ok_or_else(|| signature_error(limit))?;
         hash_table.checked_add(hash_bytes).ok_or_else(|| signature_error(limit))?;
         writer.write_slice_at(usize_to_u64(limit), &header).map_err(EmitError::Storage)?;
         writer.write_slice_at(usize_to_u64(id), identifier.as_bytes()).map_err(EmitError::Storage)?;
         let stripe_bytes = PAGES_PER_JOB * PAGE;
-        for_each_job(runner, limit.div_ceil(stripe_bytes), |job| {
+        for_each_job(runner, limit / stripe_bytes + usize::from(limit % stripe_bytes != 0), |job| {
             let start = job * stripe_bytes;
             let mut scratch = [0; PAGES_PER_JOB * PAGE];
             let payload = &mut scratch[..stripe_bytes.min(limit - start)];
@@ -245,7 +252,7 @@ mod adapter {
             for (page, slot) in payload.chunks(PAGE).zip(hashes.chunks_exact_mut(HASH)) {
                 slot.copy_from_slice(&page_digest(page));
             }
-            let count = payload.len().div_ceil(PAGE);
+            let count = payload.chunks(PAGE).len();
             writer.write_slice_at(
                 usize_to_u64(hash_table + job * PAGES_PER_JOB * HASH),
                 &hashes[..count * HASH],
@@ -268,7 +275,7 @@ mod adapter {
         let (header, tail) = signature.split_at_mut(fields.len());
         let (id, rest) = tail.split_at_mut(identifier.len());
         let (nul, slots) = rest.split_first_mut().ok_or_else(invalid)?;
-        let hash_bytes = limit.div_ceil(PAGE).checked_mul(HASH).ok_or_else(invalid)?;
+        let hash_bytes = page_count(limit).checked_mul(HASH).ok_or_else(invalid)?;
         let (hashes, padding) = slots.split_at_mut(hash_bytes);
         padding.fill(0);
         header.copy_from_slice(&fields);
@@ -300,6 +307,22 @@ mod tests {
     use crate::par::SequentialExportRunner;
 
     #[test]
+    fn writer_rejects_embedded_nul_before_storage_access() {
+        use crate::par::{EmitError, MemSliceSink, SliceOutputSink};
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut bytes = blaze_own::cap::Vec::new();
+            let mut sink = MemSliceSink::new(&mut bytes, alloc);
+            sink.write_slices(0, |writer| {
+                let result = super::write_signature_via_writer(writer, 0, "x\0y", 0, true, &SequentialExportRunner);
+                assert!(matches!(result, Err(EmitError::Export(crate::ExportError::InvalidExportName { .. }))));
+                Ok(())
+            }).unwrap().unwrap();
+            bytes.free();
+        }
+    }
+
+    #[test]
     fn signature_covers_short_last_page_and_rejects_header_and_padding_changes() {
         const LIMIT: usize = PAGE + 16;
         let mut image = [0xa5; LIMIT + 176];
@@ -320,6 +343,8 @@ mod tests {
 
     #[test]
     fn malformed_signature_ranges_fail_before_writing() {
+        assert_eq!(super::page_count(usize::MAX), usize::MAX / PAGE + 1);
+        assert_eq!(super::len("", u64::MAX), (1u64 << 57) + 112);
         let mut image = [0xa5; 1 + BLOB_HEADER + DIRECTORY_HEADER + 1 + HASH - 1];
         let original = image;
         for limit in [1, usize::MAX] {

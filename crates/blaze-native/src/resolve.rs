@@ -13,7 +13,7 @@
 //! - A FIFO worklist from the roots: an undefined name that is lazy pulls its member, whose own
 //!   undefined names join the list. ELF: a weak undefined reference does not pull (lld ELF);
 //!   Mach-O: it does (ld64).
-//! - Strong over weak over common; two strong: [`ResolveError::Duplicate`]; weak against weak:
+//! - Strong wins; ELF common beats weak, Mach-O weak beats common. Two strong: [`ResolveError::Duplicate`]; weak against weak:
 //!   the first pulled; common against common: the largest size and the largest alignment. A Rust
 //!   export also defined by a pulled member: [`ResolveError::RustAndNative`].
 //! - A common definition does not enter the lazy table (ranlib(1) leaves commons out of the
@@ -224,7 +224,7 @@ pub fn plan<'a>(
     Ok(LinearGuard::dismiss(plan))
 }
 
-/// A definition's strength: strong over weak over common.
+/// A definition's strength, compared by `merge`.
 #[derive(Clone, Copy)]
 enum Strength {
     Strong,
@@ -309,12 +309,14 @@ fn weak_bind(bind: Bind) -> bool {
     matches!(bind, Bind::Weak | Bind::WeakUndefined)
 }
 
-/// The lld/ld64 order of two definitions of one name: strong over weak over common.
-fn merge<'a>(name: &'a [u8], old: Definition<'a>, new: Definition<'a>) -> Result<Definition<'a>, ResolveError<'a>> {
+/// The ELF gABI gives a global tentative definition priority over a weak definition.
+fn merge<'a>(platform: Platform, name: &'a [u8], old: Definition<'a>, new: Definition<'a>) -> Result<Definition<'a>, ResolveError<'a>> {
     match (old.strength, new.strength) {
         (Strength::Strong, Strength::Strong) => Err(ResolveError::Duplicate { name, first: old.from, second: new.from }),
-        (Strength::Strong | Strength::Weak, Strength::Weak | Strength::Common { .. }) => Ok(old),
-        (Strength::Weak, Strength::Strong) | (Strength::Common { .. }, Strength::Strong | Strength::Weak) => Ok(new),
+        (Strength::Strong, Strength::Weak | Strength::Common { .. }) | (Strength::Weak, Strength::Weak) => Ok(old),
+        (Strength::Weak | Strength::Common { .. }, Strength::Strong) => Ok(new),
+        (Strength::Weak, Strength::Common { .. }) => Ok(if platform.is_linux() { new } else { old }),
+        (Strength::Common { .. }, Strength::Weak) => Ok(if platform.is_linux() { old } else { new }),
         (Strength::Common { size: a, align_log2: x }, Strength::Common { size: b, align_log2: y }) => {
             let keep = if b > a { new } else { old };
             Ok(Definition { strength: Strength::Common { size: a.max(b), align_log2: x.max(y) }, ..keep })
@@ -507,7 +509,7 @@ impl<'i, 'a> Resolver<'i, 'a> {
             let state = name_state(names, name)?;
             state.def = Some(match state.def {
                 None => new,
-                Some(old) => merge(name, old, new)?,
+                Some(old) => merge(*platform, name, old, new)?,
             });
         }
         Ok(())
@@ -694,7 +696,19 @@ impl<'i, 'a> Resolver<'i, 'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::index_dropped;
+    use super::{Definition, Origin, Platform, Strength, index_dropped, merge};
+
+    #[test]
+    fn elf_common_beats_weak_in_either_order() {
+        let from = Origin { package: "test", file: "defs.o" };
+        let weak = Definition { object: 0, symbol: 0, strength: Strength::Weak, from };
+        let common = Definition { object: 1, strength: Strength::Common { size: 8, align_log2: 3 }, ..weak };
+        let strong = Definition { object: 2, strength: Strength::Strong, ..weak };
+        let other = Definition { object: 3, ..weak };
+        for (first, second, winner) in [(weak, common, 1), (common, weak, 1), (weak, strong, 2), (weak, other, 0)] {
+            assert_eq!(merge(Platform::LinuxX86_64, b"x", first, second).expect("winner").object, winner);
+        }
+    }
 
     #[test]
     fn comdat_index_is_local_to_each_pull() {

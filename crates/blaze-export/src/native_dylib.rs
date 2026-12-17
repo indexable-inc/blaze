@@ -250,7 +250,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
             return Err(shape("fixups not sorted by address, or two at one address", f.at));
         }
         last = Some(f.at);
-        if f.at % 8 != 0 || f.at < got.at || f.at.checked_add(8).is_none_or(|end| end > init_end) {
+        if f.at % 8 != 0 || f.at < got.at || f.at.checked_add(8).map_or(true, |end| end > init_end) {
             return Err(shape("a fixup outside the writable file bytes, or not 8-aligned", f.at));
         }
         match f.to {
@@ -393,7 +393,7 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
     let string_bytes = usize::try_from(strx).map_err(|cause| DylibError::Integer {
         what: "string table length", len: strx, at: Some(strtab_at), cause,
     })?;
-    if strtab_at.checked_add(strx).is_none_or(|end| end > u64::from(u32::MAX)) {
+    if strtab_at.checked_add(strx).map_or(true, |end| end > u64::from(u32::MAX)) {
         return Err(DylibError::TooLarge { what: "string table end", len: strx });
     }
     link.try_reserve(string_bytes).map_err(DylibError::Alloc)?;

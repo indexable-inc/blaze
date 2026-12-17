@@ -333,7 +333,8 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         if image.fixups.get(first).is_some_and(|f| f.at - at < len) {
             return Err(shape("a TLS relocation overlaps a pointer cell", at));
         }
-        if offset >= tls_len {
+        // Match native layout's zero-sized symbol at the template endpoint.
+        if offset > tls_len {
             return Err(shape("a TLS relocation's offset past the TLS template", at));
         }
         let addend = i64::try_from(offset).map_err(|cause| SoError::Integer {
@@ -423,7 +424,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         what: "the last exported symbol index in 32 bits", len: last_symbol, at: None, cause,
     })?;
     let nbuckets = (n_exports32 / 4).max(1);
-    let mask_words = n_exports32.div_ceil(8).next_power_of_two();
+    let mask_words = (n_exports32 / 8 + u32::from(n_exports32 % 8 != 0)).next_power_of_two();
     // (bucket, index in `image.exports`, hash): the hashed symbols' order.
     let mut order = LinearGuard::new(Vec::<(u32, usize, u32)>::with_capacity(n_exports), move |v| v.drop_with(alloc));
     for (k, &(name, _)) in image.exports.iter().enumerate() {
@@ -466,7 +467,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         if *bucket == 0 {
             *bucket = index;
         }
-        let last_in_bucket = symbols.peek().is_none_or(|(n, _)| n.0 != b);
+        let last_in_bucket = symbols.peek().map_or(true, |(n, _)| n.0 != b);
         chains.push((h & !1) | u32::from(last_in_bucket));
     }
     let mut hash = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
@@ -584,7 +585,15 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     elf::phdr(&mut ph, PT_DYNAMIC, rw, dyn_off, dyn_vaddr, dyn_len, dyn_len, 8);
     if tls_len > 0 {
         let tls_align = alignment(tdata.align_log2.max(tbss.align_log2), tls_at)?;
-        elf::phdr(&mut ph, PT_TLS, PF_R, tls_at.min(init_end), tls_at, tdata.len, tls_len, tls_align);
+        // A zero-file template may start beyond the last initialized byte.
+        // Choose an in-file congruent offset across padding before .tbss.
+        let offset = if tls_at > init_end {
+            elf::tls_file_offset(0, tls_at, tls_align).filter(|&off| off <= init_end)
+                .ok_or(shape("no congruent file offset for .tbss", tls_at))?
+        } else {
+            tls_at
+        };
+        elf::phdr(&mut ph, PT_TLS, PF_R, offset, tls_at, tdata.len, tls_len, tls_align);
     }
     if unwind.len > 0 {
         elf::phdr(&mut ph, PT_GNU_EH_FRAME, PF_R, unwind.at, unwind.at, unwind.len, unwind.len, 4);

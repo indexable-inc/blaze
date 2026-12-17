@@ -47,7 +47,8 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// 7: invalidate images with overlapping relocations, invalid TLS offsets or split EH fields.
 /// 8: invalidate images with wrapped addends or invalid instruction relocations.
 /// 9: invalidate images with a second definition of the descriptor export.
-pub const LAYOUT_VERSION: u32 = 9;
+/// 10: ELF common precedence, flag-based TLS placement and packed Mach-O TLV descriptors.
+pub const LAYOUT_VERSION: u32 = 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS arm64: 0x4000; Linux arm64: 0x10000; Linux x86-64: 0x1000
@@ -675,6 +676,16 @@ impl<'p, 'a> Lay<'p, 'a> {
             push(&mut self.first, first)?;
             for (s, sec) in obj.sections.iter().enumerate() {
                 let relocs = obj.relocs.get(slot(sec.relocs.start)?..slot(sec.relocs.end)?).ok_or(LayoutError::Overflow)?;
+                if sec.kind == SectionKind::ThreadVars {
+                    // dyld owns the middle word. Every descriptor needs exactly one
+                    // bootstrap bind and one template offset, in relocation order.
+                    let stride = u64::from(TLV_DESCRIPTOR_LEN);
+                    if sec.size % stride != 0 || relocs.len() as u64 != 2 * (sec.size / stride)
+                        || relocs.iter().any(|r| r.kind != RelocKind::Abs64 || !matches!(r.offset % TLV_DESCRIPTOR_LEN, 0 | 16))
+                    {
+                        return Err(LayoutError::Section { from: self.origin(index32(o)?)?, segment: sec.segment, name: sec.name });
+                    }
+                }
                 let mut next = 0;
                 let mut absolute = false;
                 for r in relocs {
@@ -1230,7 +1241,10 @@ impl<'p, 'a> Lay<'p, 'a> {
                 }
             }
             for group in groups.iter() {
-                at = align(at, group.align_log2)?;
+                // ThreadVars is one packed array across all groups.
+                if region != Region::ThreadVars {
+                    at = align(at, group.align_log2)?;
+                }
                 let mut next = Some(group.first);
                 while let Some(i) = next {
                     let (o, s, following) = *members.get(i).ok_or(LayoutError::Overflow)?;
@@ -1247,6 +1261,9 @@ impl<'p, 'a> Lay<'p, 'a> {
         let object = &self.plan.objects.get(slot(o)?).ok_or(LayoutError::Overflow)?.object;
         let sec = object.sections.get(slot(s)?).ok_or(LayoutError::Overflow)?;
         let start = align(at, sec.align_log2)?;
+        if sec.kind == SectionKind::ThreadVars && start != at {
+            return Err(LayoutError::Section { from: self.origin(o)?, segment: sec.segment, name: sec.name });
+        }
         let end = start.checked_add(sec.size).ok_or(LayoutError::Overflow)?;
         self.sec_mut(o, s)?.at = start;
         Ok(end)
@@ -2577,6 +2594,65 @@ mod x86_64_tests {
                 push_shdr(&mut out, rela_name, 4, 0, rela_off, 24, 7, target, 8, 24);
             }
             out
+        }
+    }
+
+    #[test]
+    fn elf_tls_flags_and_symbol_extents() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = ElfObjBuilder::new(EM_X86_64);
+        b.data.push(1);
+        b.sym("end", 1, 6, 3, 1, 0);
+        let mut bytes = b.build();
+        let shoff = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().expect("e_shoff"))).expect("index");
+        let flags = shoff + 3 * 64 + 8;
+        bytes[flags..flags + 8].copy_from_slice(&0x403u64.to_le_bytes());
+        let obj = with alloc = alloc { object::read(Platform::LinuxX86_64, &bytes).expect("zero-sized TLS endpoint") };
+        assert_eq!(obj.sections[3].kind, SectionKind::ThreadData);
+        obj.drop_with(alloc);
+
+        b.sym("past_end", 1, 1, 3, 1, u64::MAX);
+        let bad = b.build();
+        let result = with alloc = alloc { object::read(Platform::LinuxX86_64, &bad) };
+        match result {
+            Ok(object) => {
+                object.drop_with(alloc);
+                panic!("accepted a symbol extending past its section");
+            }
+            Err(error) => assert!(matches!(error, ReadError::Malformed { what: "an elf symbol extends past its section", .. })),
+        }
+    }
+
+    #[test]
+    fn tlv_descriptors_require_complete_fixup_pairs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (size, paired) in [(16usize, false), (24, false), (24, true)] {
+            let mut b = ElfObjBuilder::new(EM_AARCH64);
+            b.data.resize(size, 0);
+            if paired {
+                b.tdata.push(1);
+                let thunk = b.sym("__tlv_bootstrap", 1, 0, 0, 0, 0);
+                let var = b.sym("var", 0, 6, 4, 0, 1);
+                b.data_relas.push((0, thunk, 257, 0)); // R_AARCH64_ABS64
+                b.data_relas.push((16, var, 257, 0));
+            }
+            let bytes = b.build();
+            let inputs = ["first.o", "second.o"].map(|file| Input { from: Origin { package: "test", file }, kind: InputKind::Object, bytes: &bytes });
+            let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
+            let resolved = plan(Platform::LinuxArm64, &inputs, wanted, FixedState, alloc).expect("resolve");
+            let mut resolved = LinearGuard::new(resolved, |value| value.drop_with(alloc));
+            for pulled in resolved.objects.iter_mut() {
+                let data = pulled.object.sections.get_mut(3).expect("data");
+                data.kind = SectionKind::ThreadVars;
+                data.align_log2 = 4; // A second complete descriptor would need eight padding bytes.
+            }
+            match lay(&resolved, &inputs, Layout::MACOS_ARM64, alloc) {
+                Ok(image) => {
+                    image.drop_with(alloc);
+                    panic!("accepted incomplete or misaligned TLV descriptors");
+                }
+                Err(error) => assert!(matches!(error, LayoutError::Section { name: b".data", .. })),
+            }
         }
     }
 

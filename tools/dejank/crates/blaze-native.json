@@ -133,6 +133,19 @@
         "crates/blaze-native/src/resolve.rs",
         "tools/dejank/crates/blaze-native.json"
       ]
+    },
+    {
+      "lane": "H250",
+      "severity": "P1",
+      "summary": "Fix ELF common versus weak resolution, TLS classification, symbol extents and Mach-O TLV packing.",
+      "mechanism": "ELF global commons win over weak definitions in either order. Honor SHF_TLS on named PROGBITS sections and reject symbol extents past their section while allowing zero-sized endpoints. Require packed 24-byte Mach-O TLV descriptors with bootstrap and offset relocations. Bump LAYOUT_VERSION to 10 and replace unsupported option predicates in the Mach-O reader.",
+      "files": [
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
     }
   ],
   "open": [],
@@ -154,6 +167,7 @@
     "H174 checked offset and size conversions, relocation and symbol lookups, descriptor mappings and image writes. Archive and descriptor boundary tests were added but not run in this lane.",
     "H174 static scans found no allow attributes, let-chains or precise captures in src. Existing public entry points remain available.",
     "H208 verified forbid(unsafe_code), no unsafe code in src and no listed Stage-0 constructs. Reviewed all source files and allocation sites. Added descriptor, relocation and excessive alignment regressions. Static verification only. COFF is re-exported from blaze-coff outside this lane.",
-    "H233 reviewed sorted resolver output, relocation checks and zero-filled padding. Static signature review and Stage-0 scans found no additional issues. No build, test or stage comparison ran."
+    "H233 reviewed sorted resolver output, relocation checks and zero-filled padding. Static signature review and Stage-0 scans found no additional issues. No build, test or stage comparison ran.",
+    "H250 added inline regressions for resolver precedence, ELF TLS flags and symbol bounds, and incomplete or misaligned TLV descriptors. Static review only. No builds or tests ran."
   ]
 }

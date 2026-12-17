@@ -2318,7 +2318,7 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
     for win in patches.as_slice().windows(2) {
         if let [a, b] = *win {
             if a.file_offset == b.file_offset
-                || a.file_offset.checked_add(a.slot_cap).is_none_or(|end| end > b.file_offset)
+                || a.file_offset.checked_add(a.slot_cap).map_or(true, |end| end > b.file_offset)
             {
                 return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: a.symbol }));
             }

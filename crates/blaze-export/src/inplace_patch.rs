@@ -76,7 +76,7 @@ impl<'a> SlotDirectory<'a> {
         }
         if !table.has_full_meta() || table.image_len() == 0
             || table.reloc_first(table.slots().len()).is_none()
-            || table.text_at.checked_add(table.text_len).is_none_or(|end| {
+            || table.text_at.checked_add(table.text_len).map_or(true, |end| {
                 end > table.image_len() || table.image_base_vaddr().checked_add(end).is_none()
             })
         {
@@ -455,7 +455,7 @@ fn append_span<'b>(
     // Disjoint writes can never consume more bytes than the image. Bound
     // aggregate growth even before the final overlap check.
     if len == 0 || u64::from(end) > limit as u64
-        || at.checked_add(len).is_none_or(|end| end > limit as u64)
+        || at.checked_add(len).map_or(true, |end| end > limit as u64)
     {
         return Err(Refusal::ImageMismatch.into());
     }
@@ -793,7 +793,7 @@ fn plan<'a, R: ExportRunner>(
                 return Err(Refusal::SlotOverflow { symbol, need: len, have: old.slot_cap }.into());
             }
             if old.at < previous.text_at || old.at.checked_add(old.slot_cap)
-                .is_none_or(|end| end > previous.text_at + previous.text_len)
+                .map_or(true, |end| end > previous.text_at + previous.text_len)
             {
                 return Err(Refusal::ImageMismatch.into());
             }
@@ -832,7 +832,7 @@ fn plan<'a, R: ExportRunner>(
             return Err(Refusal::RelocLayoutChanged { symbol }.into());
         }
         if meta.is_some_and(|m| hash_record_unwind(record) != m.unwind_digest)
-            || (record.unwind_frame().is_some() && meta.is_none_or(|m| len > m.baseline_code_len))
+            || (record.unwind_frame().is_some() && meta.map_or(true, |m| len > m.baseline_code_len))
         {
             return Err(Refusal::UnwindChanged { symbol }.into());
         }
@@ -851,7 +851,7 @@ fn plan<'a, R: ExportRunner>(
             if !previous.is_incremental_padded() || old.got_at == 0
                 || record.unwind_frame().is_some() || record.unwind_rows() != 0
                 || table.slot_meta(idx)
-                    .is_none_or(|m| m.has_unwind || m.has_lsda)
+                    .map_or(true, |m| m.has_unwind || m.has_lsda)
             {
                 return Err(overflow.into());
             }
@@ -1060,7 +1060,7 @@ fn validate_relocations(
     // Fixed replacements must preserve the entire import contract, even for
     // declared targets with no live relocation. Check each distinct target once.
     let import_changed = |target: blaze_code::record::Target| {
-        view.got_of(target.symbol).is_none_or(|(_, weak)| weak && target.space == Space::Outside)
+        view.got_of(target.symbol).map_or(true, |(_, weak)| weak && target.space == Space::Outside)
     };
     if updated.is_none() {
         for index in 0..record.targets() {

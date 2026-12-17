@@ -549,31 +549,40 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         if !seg.fixups {
             continue;
         }
-        let aligned = cursor.checked_add(7).ok_or(alignment)? & !7;
-        let pad_lead = aligned - cursor;
-        let rel = u32::try_from(aligned - starts_at)
-            .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a chained segment info offset", len: usize_to_u64(aligned - starts_at), at: None })?;
-        bytes::set32(&mut blob, infos_at + 4 * s, rel);
         let end = seg.vm.checked_add(seg.vm_size)
             .ok_or(ChainTooLarge { cause: None, what: "a chained segment end", len: seg.vm_size, at: Some(seg.vm) })?;
         if seg.vm % PAGE != 0 {
             return Err(ChainTooLarge { cause: None, what: "a misaligned chained segment", len: seg.vm_size, at: Some(seg.vm) }.into());
         }
-        let pages = usize::try_from(seg.vm_size.div_ceil(PAGE))
-            .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a segment's 16-bit page count", len: seg.vm_size, at: None })?;
-        if pages > usize::from(u16::MAX) {
-            return Err(ChainTooLarge { cause: None, what: "a segment's 16-bit page count", len: seg.vm_size, at: None }.into());
-        }
-        let seg_bytes = 22usize
-            .checked_add(2usize.checked_mul(pages).ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?)
-            .ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
-        let seg_end = aligned.checked_add(seg_bytes).ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
         let fixup_lo = slots.partition_point(|&(at, _)| at < seg.vm);
         let fixup_hi = slots.partition_point(|&(at, _)| at < end);
         if fixup_lo != covered || (fixup_hi > fixup_lo && end - slots[fixup_hi - 1].0 < 8) {
             return Err(ChainTooLarge { cause: None, what: "a chained slot outside its segment", len: seg.vm_size, at: Some(seg.vm) }.into());
         }
         covered = fixup_hi;
+        // page_count describes the starts array. Preserve ordinary tables, but
+        // a large zero-fill tail needs no entries after the last chained page.
+        let mut page_count = seg.vm_size / PAGE + u64::from(seg.vm_size % PAGE != 0);
+        if page_count > u64::from(u16::MAX) {
+            if fixup_hi == fixup_lo {
+                continue; // Leave seg_info_offset zero for an entirely empty chain.
+            }
+            page_count = (slots[fixup_hi - 1].0 - seg.vm) / PAGE + 1;
+        }
+        let pages = usize::try_from(page_count)
+            .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a segment's 16-bit page count", len: seg.vm_size, at: None })?;
+        if pages > usize::from(u16::MAX) {
+            return Err(ChainTooLarge { cause: None, what: "a segment's 16-bit page count", len: seg.vm_size, at: None }.into());
+        }
+        let aligned = cursor.checked_add(7).ok_or(alignment)? & !7;
+        let pad_lead = aligned - cursor;
+        let rel = u32::try_from(aligned - starts_at)
+            .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a chained segment info offset", len: usize_to_u64(aligned - starts_at), at: None })?;
+        bytes::set32(&mut blob, infos_at + 4 * s, rel);
+        let seg_bytes = 22usize
+            .checked_add(2usize.checked_mul(pages).ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?)
+            .ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
+        let seg_end = aligned.checked_add(seg_bytes).ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
         seg_plans.push(SegPlan { seg_vm: seg.vm, pages, pad_lead, fixup_lo, fixup_hi });
         seg_splits.push(seg_end - segs_region_start);
         cursor = seg_end;
@@ -1272,7 +1281,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     }
     let is_dylib = matches!(kind, OutputKind::Dylib { .. });
     if !is_dylib && (laid.entry % 4 != 0 || laid.entry < laid.text_at
-        || laid.text_end().checked_sub(laid.entry).is_none_or(|n| n < 4))
+        || laid.text_end().checked_sub(laid.entry).map_or(true, |n| n < 4))
     {
         return Err(ExportError::TooLarge { what: "misaligned LC_MAIN or entry outside __text", len: laid.entry });
     }
@@ -1697,48 +1706,59 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             LIBSYSTEM_ORDINAL
         };
         if let Some(nlist_region) = link.get_mut(nlist_start..nlist_start + nlist_bytes) {
-            let (entries, _) = nlist_region.as_chunks_mut::<16>();
-            runner.try_for_each_chunk_mut(entries, 512, |start, chunk| {
-                for (i, slot) in chunk.iter_mut().enumerate() {
-                    let idx = start + i;
+            // Workers must split on whole nlist_64 rows, even for uneven partitions.
+            let mut splits = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+            for row in (0..total_syms).step_by(512) {
+                splits.push(row * 16);
+            }
+            let mut done = LinearGuard::new(CapVec::from_elem(None, splits.len()), move |v| v.drop_with(alloc));
+            splits.push(nlist_bytes);
+            runner.try_map_splits_mut(nlist_region, splits.as_slice(), done.as_mut_slice(), |part, chunk| {
+                for (i, slot) in chunk.chunks_exact_mut(16).enumerate() {
+                    let idx = part * 512 + i;
                     if idx < n_local {
-                        let Some(&s) = local_strx_slice.get(idx) else { continue };
-                        let Some(&(_, _, _, val)) = local_syms_slice.get(idx) else { continue };
+                        let Some(&s) = local_strx_slice.get(idx) else { return false };
+                        let Some(&(_, _, _, val)) = local_syms_slice.get(idx) else { return false };
                         let s_le = s.to_le_bytes();
                         let v_le = val.to_le_bytes();
-                        *slot = [
+                        slot.copy_from_slice(&[
                             s_le[0], s_le[1], s_le[2], s_le[3],
                             N_SECT, 1, 0, 0,
                             v_le[0], v_le[1], v_le[2], v_le[3], v_le[4], v_le[5], v_le[6], v_le[7],
-                        ];
+                        ]);
                     } else if idx < extdef_end {
                         let ext_idx = idx - n_local;
-                        let Some(&s) = extdef_strx_slice.get(ext_idx) else { continue };
-                        let Some(&sect) = extdef_nsect_slice.get(ext_idx) else { continue };
-                        let Some(exp) = dylib_exports.get(ext_idx) else { continue };
+                        let Some(&s) = extdef_strx_slice.get(ext_idx) else { return false };
+                        let Some(&sect) = extdef_nsect_slice.get(ext_idx) else { return false };
+                        let Some(exp) = dylib_exports.get(ext_idx) else { return false };
                         let s_le = s.to_le_bytes();
                         let v_le = (base + exp.at).to_le_bytes();
-                        *slot = [
+                        slot.copy_from_slice(&[
                             s_le[0], s_le[1], s_le[2], s_le[3],
                             N_SECT_EXT, sect, 0, 0,
                             v_le[0], v_le[1], v_le[2], v_le[3], v_le[4], v_le[5], v_le[6], v_le[7],
-                        ];
+                        ]);
                     } else {
                         let undef_idx = idx - extdef_end;
-                        let Some(&s) = import_strx_slice.get(undef_idx) else { continue };
-                        let Some(&orig_idx) = kept_slice.get(undef_idx) else { continue };
-                        let Some(imp) = usize::try_from(orig_idx).ok().and_then(|j| imports_slice.get(j)) else { continue };
+                        let Some(&s) = import_strx_slice.get(undef_idx) else { return false };
+                        let Some(&orig_idx) = kept_slice.get(undef_idx) else { return false };
+                        let Ok(j) = usize::try_from(orig_idx) else { return false };
+                        let Some(imp) = imports_slice.get(j) else { return false };
                         let desc = import_ordinal_desc | if imp.weak { N_WEAK_REF } else { 0 };
                         let s_le = s.to_le_bytes();
                         let d_le = desc.to_le_bytes();
-                        *slot = [
+                        slot.copy_from_slice(&[
                             s_le[0], s_le[1], s_le[2], s_le[3],
                             N_UNDEF_EXT, 0, d_le[0], d_le[1],
                             0, 0, 0, 0, 0, 0, 0, 0,
-                        ];
+                        ]);
                     }
                 }
+                true
             }).map_err(|error| ExportError::Runner { what: "Mach-O symbol table", error })?;
+            if done.iter().any(|&result| result != Some(true)) {
+                return Err(ExportError::IncompleteWorker { what: "Mach-O symbol table" });
+            }
         }
     }
     let indirect_at = u64_of(link.len(), "the indirect symbol table offset")?;
@@ -1767,7 +1787,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         .and_then(|&v| usize::try_from(v).ok())
         .unwrap_or(strtab_raw_len);
     if n_local > 0 {
-        let num_chunks = n_local.div_ceil(STRTAB_CHUNK_SYMS);
+        let num_chunks = 1 + (n_local - 1) / STRTAB_CHUNK_SYMS;
         let mut splits = LinearGuard::new(CapVec::with_capacity(num_chunks + 1), move |v| v.drop_with(alloc));
         splits.push(0);
         for c in 1..num_chunks {
@@ -2184,6 +2204,26 @@ pub(crate) fn inspect_macho_for_patch(
                     }
                 }
             }
+            // Only accept the inline path layout produced by Commands::write.
+            // LC_RPATH and LC_LOAD_WEAK_DYLIB have the same respective layouts.
+            LC_LOAD_DYLINKER | 0x8000_001c | LC_LOAD_DYLIB | LC_ID_DYLIB | 0x8000_0018 => {
+                let expected = if matches!(cmd, LC_LOAD_DYLINKER | 0x8000_001c) {
+                    commands::DYLINKER_NAME_AT
+                } else {
+                    commands::DYLIB_NAME_AT
+                };
+                let offset = rd_u32(command, 8).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                if u64::from(offset) != expected {
+                    return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+                }
+                let start = usize::try_from(offset)
+                    .map_err(|cause| PatchSkipReason::Integer { what: "load command path offset", cause })?;
+                let path = command.get(start..).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                let nul = path.iter().position(|&b| b == 0).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                if nul == 0 || path[nul..].iter().any(|&b| b != 0) {
+                    return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+                }
+            }
             LC_DYSYMTAB => {
                 // This writer emits only the indirect symbol table.
                 if cmdsize != 80 || command[32..56].iter().chain(command[64..].iter()).any(|&b| b != 0) {
@@ -2230,7 +2270,7 @@ pub(crate) fn inspect_macho_for_patch(
     let sig_end = sig_off.checked_add(sig_size).ok_or(PatchSkipReason::SignatureMissing)?;
     if sig_off % sign::ALIGNMENT != 0 || sig_end != image.len()
         || tables_end > usize_to_u64(sig_off)
-        || linkedit_start.is_none_or(|start| start < text_seg_len || start > usize_to_u64(sig_off) || start > tables_start)
+        || linkedit_start.map_or(true, |start| start < text_seg_len || start > usize_to_u64(sig_off) || start > tables_start)
     {
         return Err(PatchSkipReason::SignatureMissing);
     }
@@ -2244,7 +2284,7 @@ pub(crate) fn inspect_macho_for_patch(
         uuid_off,
         code_limit: sig_off,
         page_bytes: sign::PAGE,
-        n_code_slots: sig_off.div_ceil(sign::PAGE),
+        n_code_slots: sig_off / sign::PAGE + usize::from(sig_off % sign::PAGE != 0),
         hash_table_off: sig_off.checked_add(hashes).ok_or(PatchSkipReason::SignatureMissing)?,
     })
 }
@@ -2460,6 +2500,40 @@ mod par_tests {
         let mut name = FixedString::new();
         name.write_fmt(args).unwrap();
         name
+    }
+
+    #[test]
+    fn chained_starts_can_omit_a_large_bss_tail_but_not_a_used_page() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let large = (u64::from(u16::MAX) + 1) * PAGE;
+            let segs = [
+                ChainSeg { vm: PAGE, vm_size: large, fixups: true },
+                ChainSeg { vm: PAGE + large, vm_size: large, fixups: true },
+            ];
+            let slot = |at: &u64| (*at, Chain::Rebase { target: Target36::ZERO, high8: 0 });
+            let offsets = [PAGE + 8, PAGE + 20, 3 * PAGE];
+            let (blob, words) = chained_fixups(&offsets, slot, &segs, ImportRows::Plain, &[]).unwrap();
+            let starts = usize::try_from(bytes::get32(&blob, 4)).unwrap();
+            let info = starts + usize::try_from(bytes::get32(&blob, starts + 4)).unwrap();
+            assert_eq!(bytes::get32(&blob, starts + 8), 0);
+            assert_eq!(bytes::get16(&blob, info + 20), 3);
+            assert_eq!(bytes::get16(&blob, info + 22), 8);
+            assert_eq!(bytes::get16(&blob, info + 24), DYLD_CHAINED_PTR_START_NONE);
+            assert_eq!(bytes::get16(&blob, info + 26), 0);
+            assert_eq!(words[0].1 >> 51, 3);
+            assert_eq!(words[1].1 >> 51, 0);
+            words.free();
+            blob.free();
+            match chained_fixups(&[large], slot, &segs, ImportRows::Plain, &[]) {
+                Err(error) => assert_eq!(error.what, "a segment's 16-bit page count"),
+                Ok((blob, words)) => {
+                    words.free();
+                    blob.free();
+                    panic!("page index 65535 needs 65536 starts");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2737,6 +2811,21 @@ mod par_tests {
         // refuse this image even though the CodeDirectory itself is unchanged.
         let mut overlap = CapVec::from_slice(base_img.as_slice());
         let parsed = inspect_macho_for_patch(&overlap, base_laid.text_at, base_laid.text_len_bytes()).unwrap();
+        let mut dylib = 32usize;
+        for _ in 0..bytes::get32(&overlap, 16) {
+            if bytes::get32(&overlap, dylib) == LC_LOAD_DYLIB {
+                break;
+            }
+            dylib += usize::try_from(bytes::get32(&overlap, dylib + 4)).unwrap();
+        }
+        assert_eq!(bytes::get32(&overlap, dylib), LC_LOAD_DYLIB);
+        let end = dylib + usize::try_from(bytes::get32(&overlap, dylib + 4)).unwrap();
+        overlap[end - 1] = 1;
+        assert!(matches!(
+            inspect_macho_for_patch(&overlap, base_laid.text_at, base_laid.text_len_bytes()),
+            Err(PatchSkipReason::HeaderOrLoadCommandMismatch)
+        ));
+        overlap[end - 1] = 0;
         let mut command = 32usize;
         for _ in 0..bytes::get32(&overlap, 16) {
             if bytes::get32(&overlap, command) == LC_FUNCTION_STARTS {

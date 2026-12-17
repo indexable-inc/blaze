@@ -649,6 +649,22 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         assert_eq!(elf_facts.binds, 2, "ELF TLS export binds __libc_start_main and pthread_key_create");
         // Rebases: DESC.vars (1) + 3 VarRow.init (3) + TLS_PTR DataWord (1) = 5.
         assert_eq!(elf_facts.relative, 5);
+        let phoff = usize::try_from(r64(&elf_b, 32)).unwrap();
+        let headers = (0..usize::from(r16(&elf_b, 56))).map(|i| phoff + i * 56);
+        let relro = headers.clone().find(|&at| r32(&elf_b, at) == crate::elf::PT_GNU_RELRO).unwrap();
+        let filesz = r64(&elf_b, relro + 32);
+        crate::bytes::set64(&mut elf_b, relro + 32, filesz - 1);
+        assert!(check::elf(&elf_b).is_err());
+        crate::bytes::set64(&mut elf_b, relro + 32, filesz);
+        let memsz = r64(&elf_b, relro + 40);
+        for invalid in [memsz - 1, memsz + crate::elf::PAGE] {
+            crate::bytes::set64(&mut elf_b, relro + 40, invalid);
+            assert!(check::elf(&elf_b).is_err());
+        }
+        crate::bytes::set64(&mut elf_b, relro + 40, memsz);
+        let note = headers.into_iter().find(|&at| r32(&elf_b, at) == 4).unwrap(); // PT_NOTE
+        crate::bytes::set32(&mut elf_b, note, crate::elf::PT_GNU_RELRO);
+        assert!(check::elf(&elf_b).is_err());
         laid.free();
     }
 }
@@ -849,7 +865,7 @@ fn linux_native_image(
         (Region::Inits, 0x3_0070, 8, 3),
         (Region::ThreadVars, 0x3_0078, 0, 3),
         (Region::ThreadData, if with_tls { tdata_at } else { 0x3_0078 }, tdata_len, tls_align_log2),
-        (Region::ThreadZero, tbss_at, tbss_len, tls_align_log2),
+        (Region::ThreadZero, tbss_at, tbss_len, 3),
         (Region::Zero, zero_at, 16, 3),
     ];
     for (region, at, len, align_log2) in rows {
@@ -1249,6 +1265,19 @@ fn elf_native_merge_coexists_with_rust_tls() {
     let (_, _, _, _, root1) = inspect_root(&elf1);
     assert_eq!(root1, (16 + 16) | blaze_code::tls::ROOT_OWN, "DESC.root = (p_align 16 + c_memsz 16) | ROOT_OWN");
     assert_eq!(blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(32, 16), Some(16 + 16 + 8));
+
+    // A read-only copy cannot receive the original template's loader fixups.
+    for to in [NativeFixTo::rebase(0x1_0000), NativeFixTo::Import { index: 0, addend: 0 }] {
+        with alloc = alloc {
+            let mut img = LinearGuard::new(linux_native_image(true, 0x3_0088, 3), move |v| v.drop_with(alloc));
+            img.fixups.push(blaze_native::image::Fixup { at: 0x3_0088, to });
+            let prog = RecordsProgramIn { natives: Some(&img), ..prog1 };
+            assert!(matches!(export_records(&prog, Platform::LinuxArm64, &mut elf1),
+                Err(ExportError::Native(crate::native_merge::MergeError::Shape {
+                    what: "relocation in copied native .tdata", ..
+                }))));
+        }
+    }
 
     // Case 2: 8B .tdata + 8B .tbss with 32-byte alignment (log2 = 5 -> p_align = 32, DESC.root = 32 + 16 = 48).
     let img_align32 = LinearGuard::new(with alloc = alloc { linux_native_image(true, 0x3_0080, 5) }, move |v| v.drop_with(alloc));
@@ -1867,7 +1896,7 @@ impl crate::ExportRunner for ThreadExportRunner {
         }
         let max_chunks = (out.len() / min_chunk).max(1);
         let num_chunks = self.workers.min(max_chunks);
-        let chunk_len = out.len().div_ceil(num_chunks);
+        let chunk_len = out.len() / num_chunks + usize::from(out.len() % num_chunks != 0);
         let f_ref = &f;
         std::thread::scope(|s| {
             let mut rest = out;
@@ -1898,7 +1927,7 @@ impl crate::ExportRunner for ThreadExportRunner {
             return;
         }
         let num_workers = self.workers.min(num_parts);
-        let parts_per_worker = num_parts.div_ceil(num_workers);
+        let parts_per_worker = num_parts / num_workers + usize::from(num_parts % num_workers != 0);
         let f_ref = &f;
         std::thread::scope(|s| {
             let mut rest_buf = buf;
@@ -3286,7 +3315,7 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
         assert_eq!(code_limit, sig_off);
         assert_eq!(bytes::get_be64(cd, 72), text_filesize, "execSegLimit equals __TEXT filesize");
         assert_eq!(bytes::get_be64(cd, 80), 0, "MH_DYLIB execSegFlags must be 0 (not CS_EXECSEG_MAIN_BINARY)");
-        assert_eq!(n_slots, sig_off.div_ceil(sign::PAGE));
+        assert_eq!(n_slots, sig_off / sign::PAGE + usize::from(sig_off % sign::PAGE != 0));
         for page in 0..n_slots {
             let from = page * sign::PAGE;
             let to = (from + sign::PAGE).min(sig_off);

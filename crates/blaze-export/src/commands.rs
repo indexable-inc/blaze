@@ -24,7 +24,7 @@ pub(crate) const SECTION: u64 = 80;
 /// `dylib_command::name.offset`: the name follows the 24-byte command.
 pub(crate) const DYLIB_NAME_AT: u64 = 24;
 /// `dylinker_command::name.offset`: the name follows the 12-byte command.
-const DYLINKER_NAME_AT: u64 = 12;
+pub(crate) const DYLINKER_NAME_AT: u64 = 12;
 /// `dysymtab_command`'s fields after `cmd` and `cmdsize`.
 pub(crate) const DYSYMTAB_FIELDS: usize = 18;
 
@@ -381,6 +381,9 @@ impl<'n> Commands<'n> {
                             }
                         }
                         Command::Dylinker { name } => {
+                            if name.is_empty() {
+                                return Err(CommandsError::Field { what: "empty dylinker name", value: 0 });
+                            }
                             if name.as_bytes().contains(&0) {
                                 return Err(CommandsError::Field { what: "NUL in dylinker name", value: name.len() as u64 });
                             }
@@ -410,6 +413,9 @@ impl<'n> Commands<'n> {
                             bytes::u64(out, stack);
                         }
                         Command::Dylib { cmd, name, timestamp, current, compat } => {
+                            if name.is_empty() {
+                                return Err(CommandsError::Field { what: "empty dylib name", value: 0 });
+                            }
                             if name.as_bytes().contains(&0) {
                                 return Err(CommandsError::Field { what: "NUL in dylib name", value: name.len() as u64 });
                             }
@@ -464,6 +470,21 @@ mod tests {
         cmds.push(Command::Dylinker { name: "/usr/lib/dyld" });
         cmds.push(Command::LinkeditData { cmd: macho::LC_CODE_SIGNATURE, off: 0x8000, size: 0x100 });
         cmds
+    }
+
+    #[test]
+    fn writer_rejects_empty_and_truncated_install_names() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for name in ["", "lib\0other"] {
+                let cmds = list(name);
+                let mut out = Vec::new();
+                assert!(matches!(cmds.write(&mut out, Header { filetype: 6, flags: 0 }, 0x4000),
+                    Err(CommandsError::Field { .. })));
+                out.free();
+                cmds.free();
+            }
+        }
     }
 
     #[test]
