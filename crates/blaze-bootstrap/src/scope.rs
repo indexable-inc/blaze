@@ -383,6 +383,10 @@ fn refused(ask: HostAsk) -> HostError {
 }
 
 impl ExpandCx for BodyHost<'_, '_> {
+    fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
+        self.names.implicit.std.blaze_edition()
+    }
+
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         let env = self.sources.crate_env(self.krate).ok_or(refused(HostAsk::Env))?;
         if let Some(value) = self.extra_envs.lookup(self.krate, name) {

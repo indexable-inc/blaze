@@ -856,35 +856,46 @@ typedef struct MbEscapeDebug {
     size_t len;
 } MbEscapeDebug;
 
-static inline MbEscapeDebug mb_char_escape_debug(uint32_t c) {
-    MbEscapeDebug e;
-    e.pos = 0u;
-    e.len = 0u;
+static inline MbEscapeDebug mb_char_escape_unicode(uint32_t c) {
+    static const char HEX[17] = "0123456789abcdef";
+    MbEscapeDebug e = {{'\\', 'u', '{'}, 0u, 3u};
+    unsigned shift = 0u;
+    /* At most eight hex digits plus the four delimiters fit buf[12]. */
+    while (shift < 28u && (c >> (shift + 4u)) != 0u) { shift += 4u; }
+    for (;;) {
+        e.buf[e.len++] = (uint32_t)(unsigned char)HEX[(c >> shift) & 0xFu];
+        if (shift == 0u) { break; }
+        shift -= 4u;
+    }
+    e.buf[e.len++] = (uint32_t)'}';
+    return e;
+}
+
+static inline MbEscapeDebug mb_char_escape_default(uint32_t c) {
+    MbEscapeDebug e = {0};
     if (c == (uint32_t)'\t') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'t'; e.len = 2u; }
     else if (c == (uint32_t)'\r') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'r'; e.len = 2u; }
     else if (c == (uint32_t)'\n') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'n'; e.len = 2u; }
     else if (c == (uint32_t)'\\') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'\\'; e.len = 2u; }
     else if (c == (uint32_t)'\'') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'\''; e.len = 2u; }
     else if (c == (uint32_t)'"') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'"'; e.len = 2u; }
-    else if (c == 0u) { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'0'; e.len = 2u; }
     else if (c >= 0x20u && c <= 0x7Eu) { e.buf[0] = c; e.len = 1u; }
-    else if (c > 0x7Fu && (c < 0x80u || c > 0x9Fu)) { e.buf[0] = c; e.len = 1u; }
-    else {
-        static const char HEX[17] = "0123456789abcdef";
-        uint32_t digits[8];
-        size_t nd = 0u;
-        uint32_t v = c;
-        size_t di;
-        e.buf[e.len++] = (uint32_t)'\\';
-        e.buf[e.len++] = (uint32_t)'u';
-        e.buf[e.len++] = (uint32_t)'{';
-        do { digits[nd++] = v & 0xFu; v >>= 4u; } while (v != 0u);
-        for (di = nd; di > 0u; di -= 1u) {
-            e.buf[e.len++] = (uint32_t)(unsigned char)HEX[digits[di - 1u]];
-        }
-        e.buf[e.len++] = (uint32_t)'}';
-    }
+    else { return mb_char_escape_unicode(c); }
     return e;
+}
+
+static inline MbEscapeDebug mb_char_escape_debug_at(uint32_t c, bool first) {
+    if (c == 0u) { return (MbEscapeDebug){{'\\', '0'}, 0u, 2u}; }
+    if (c > 0x9Fu) {
+        unsigned kind = mb_char_debug_kind(c);
+        if (kind == 1u || (first && kind == 2u)) { return mb_char_escape_unicode(c); }
+        return (MbEscapeDebug){{c}, 0u, 1u};
+    }
+    return mb_char_escape_default(c);
+}
+
+static inline MbEscapeDebug mb_char_escape_debug(uint32_t c) {
+    return mb_char_escape_debug_at(c, true);
 }
 
 static inline bool mb_escape_debug_next(MbEscapeDebug *e, uint32_t *out) {
@@ -1540,7 +1551,7 @@ static inline bool mb_str_escape_debug_next(MbStrEscapeDebug *iter, uint32_t *ou
     uint32_t scalar;
     if (mb_escape_debug_next(&iter->escape, out)) { return true; }
     if (!mb_chars_next(&iter->chars, &scalar)) { return false; }
-    iter->escape = mb_char_escape_debug(scalar);
+    iter->escape = mb_char_escape_debug_at(scalar, iter->escape.len == 0u);
     return mb_escape_debug_next(&iter->escape, out);
 }
 
@@ -1717,7 +1728,7 @@ static inline bool mb_lines_next(MbLines *l, const char **out_ptr, size_t *out_l
         i += 1u;
     }
     line_len = i;
-    if (line_len > 0u && l->ptr[line_len - 1u] == '\r') {
+    if (i < l->len && line_len > 0u && l->ptr[line_len - 1u] == '\r') {
         line_len -= 1u;
     }
     *out_ptr = l->ptr;
@@ -1856,31 +1867,36 @@ MB_DEF_FLOAT_VALUE(f64, double, uint64_t, UINT64_C(0x8000000000000000), UINT64_C
 #undef MB_DEF_FLOAT_VALUE
 #endif /* MB_DEF_FLOAT_CORE */
 
-static inline bool mb_str_parse_f64(const char *ptr, size_t len, double *out) {
-    char buf[128];
-    char *end = NULL;
-    double v;
-    if (len == 0u || len >= sizeof(buf)) { return false; }
-    memcpy(buf, ptr, len);
-    buf[len] = '\0';
-    v = strtod(buf, &end);
-    if (end != buf + len) { return false; }
-    *out = v;
-    return true;
-}
-
-static inline bool mb_str_parse_f32(const char *ptr, size_t len, float *out) {
-    char buf[128];
-    char *end = NULL;
-    float v;
-    if (len == 0u || len >= sizeof(buf)) { return false; }
-    memcpy(buf, ptr, len);
-    buf[len] = '\0';
-    v = strtof(buf, &end);
-    if (end != buf + len) { return false; }
-    *out = v;
-    return true;
-}
+/* Keep all 128 literal bytes accepted by blaze-consteval on the stack.
+ * Parse directly at the destination precision to avoid double rounding. */
+#define MB_DEF_PARSE_FLOAT(N, T, PARSE)                                      \
+    static inline bool mb_str_parse_##N(const char *ptr, size_t len, T *out) { \
+        char local[128u + 1u];                                              \
+        char *buf = local;                                                  \
+        char *end = NULL;                                                   \
+        if (len == 0u || len >= (size_t)PTRDIFF_MAX) { return false; }        \
+        /* C also accepts whitespace, hex floats and NaN payloads. */        \
+        size_t i = (ptr[0] == '+' || ptr[0] == '-') ? 1u : 0u;              \
+        if (i == len || !((ptr[i] >= '0' && ptr[i] <= '9') ||                \
+                          ptr[i] == '.' || ptr[i] == 'n' || ptr[i] == 'N' || \
+                          ptr[i] == 'i' || ptr[i] == 'I')) { return false; }  \
+        if (ptr[len - 1u] == ')' || (len - i >= 2u && ptr[i] == '0' &&      \
+            (ptr[i + 1u] == 'x' || ptr[i + 1u] == 'X'))) { return false; }   \
+        if (len >= sizeof(local)) {                                         \
+            buf = (char *)malloc(len + 1u);                                 \
+            if (buf == NULL) { mblaze_panic("float parse allocation failed"); } \
+        }                                                                   \
+        memcpy(buf, ptr, len);                                              \
+        buf[len] = '\0';                                                    \
+        T value = PARSE(buf, &end);                                         \
+        bool valid = end == buf + len;                                      \
+        if (buf != local) { free(buf); }                                    \
+        if (valid) { *out = value; }                                        \
+        return valid;                                                       \
+    }
+MB_DEF_PARSE_FLOAT(f64, double, strtod)
+MB_DEF_PARSE_FLOAT(f32, float, strtof)
+#undef MB_DEF_PARSE_FLOAT
 
 static inline double mb_f64_floor(double a) {
     if (a == 0.0 || a != a || a >= 4503599627370496.0 || a <= -4503599627370496.0) { return a; }

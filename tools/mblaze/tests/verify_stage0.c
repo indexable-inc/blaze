@@ -392,6 +392,48 @@ static const Stage0Case CASES[] = {
         "tests/85_core_views.rs",
         "",
         0
+    },
+    {
+        "86_rposition",
+        "tests/86_rposition.rs",
+        "",
+        0
+    },
+    {
+        "87_pipe",
+        "tests/87_pipe.rs",
+        "",
+        0
+    },
+    {
+        "88_char_escape",
+        "tests/88_char_escape.rs",
+        "",
+        0
+    },
+    {
+        "89_reverse_chunks",
+        "tests/89_reverse_chunks.rs",
+        "",
+        0
+    },
+    {
+        "90_const_affix",
+        "tests/90_const_affix.rs",
+        "",
+        0
+    },
+    {
+        "91_const_integer",
+        "tests/91_const_integer.rs",
+        "",
+        0
+    },
+    {
+        "92_match_guards",
+        "tests/92_match_guards.rs",
+        "",
+        0
     }
 };
 

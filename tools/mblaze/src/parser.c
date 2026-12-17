@@ -15,6 +15,7 @@ typedef struct MbParser {
     uint32_t mod_depth;
     MbStr mod_dir;    /* File's default child directory, including the final slash. */
     MbStr inline_dir; /* Scoped override while parsing inline modules. */
+    MbStr pipe_local; /* Fresh within this expanded token stream. */
     MbMacroEnv *macro_env;
     FILE *err_out;
     MbDiagSink *diag;
@@ -1969,7 +1970,7 @@ static bool expr_ends_with_block(const MbExpr *e) {
     if (e == NULL) {
         return false;
     }
-    return e->kind == MB_EXPR_BLOCK ||
+    return (e->kind == MB_EXPR_BLOCK && !e->is_pipe_block) ||
            e->kind == MB_EXPR_IF ||
            e->kind == MB_EXPR_WHILE ||
            e->kind == MB_EXPR_FOR ||
@@ -2268,10 +2269,16 @@ static MbExpr *parse_match_expr(MbParser *p, MbExpr *scrut) {
                 size_t gi;
                 MbExpr *gcond = NULL;
                 for (gi = 0u; gi < gchain_len; gi += 1u) {
-                    if (gchain[gi].is_let && arm.guard_pat == NULL) {
+                    if (gchain[gi].is_let) {
+                        /* MbMatchArm evaluates one pattern before its boolean guard. */
+                        if (gi != 0u) {
+                            p_error(p, gchain[gi].span, "Stage 0 requires let to be the first and only binding in a match guard");
+                            vec_free(&arms);
+                            return NULL;
+                        }
                         arm.guard_pat = gchain[gi].pat;
                         arm.guard_scrut = gchain[gi].expr;
-                    } else if (!gchain[gi].is_let) {
+                    } else {
                         if (gcond == NULL) {
                             gcond = gchain[gi].expr;
                         } else {
@@ -3808,10 +3815,44 @@ static int binop_info(MbTokKind kind, MbBinOp *out_op, bool *out_right_assoc) {
     }
 }
 
+/* Reserve a prefix once, including against identifiers introduced by macros.
+ * Nested pipe blocks can then use ordinary local shadowing. */
+static MbStr pipe_local_name(MbParser *p) {
+    if (p->pipe_local.len == 0u) {
+        MbStrBuf name;
+        size_t i;
+        mb_strbuf_init(&name);
+        mb_strbuf_push_cstr(&name, "mb_pipe");
+        for (i = 0u; i < p->token_count; ++i) {
+            MbStr tok = p->tokens[i].text;
+            if (p->tokens[i].kind != MB_TOK_IDENT || tok.len < name.len ||
+                memcmp(tok.ptr, name.data, name.len) != 0) { continue; }
+            while (name.len < tok.len && tok.ptr[name.len] == '_') {
+                mb_strbuf_push_char(&name, '_');
+            }
+            mb_strbuf_push_char(&name, '_');
+        }
+        p->pipe_local = mb_arena_copy_str(p->arena, mb_strbuf_as_str(&name));
+        mb_strbuf_free(&name);
+    }
+    return p->pipe_local;
+}
+
+static bool pipe_pure(const MbExpr *e) {
+    return e->kind == MB_EXPR_IDENT || e->kind == MB_EXPR_PATH ||
+           (e->kind == MB_EXPR_UNARY && e->un_op == MB_UN_NEG &&
+            (e->lhs->kind == MB_EXPR_INT || e->lhs->kind == MB_EXPR_FLOAT)) ||
+           e->kind == MB_EXPR_INT || e->kind == MB_EXPR_FLOAT || e->kind == MB_EXPR_BOOL ||
+           e->kind == MB_EXPR_CHAR || e->kind == MB_EXPR_STR || e->kind == MB_EXPR_BYTE_STR;
+}
+
 /* Reuse ordinary calls so inference, capability forwarding and drops see
  * exactly one use of the input. Only a direct argument can be a hole. */
 static MbExpr *lower_pipe(MbParser *p, MbExpr *input, MbExpr *target, MbSpan span) {
     MbExpr *call = target;
+    MbExpr *result;
+    MbExpr *receiver;
+    bool hoist;
     MbExpr **args;
     size_t i, hole = SIZE_MAX;
     if (target->kind != MB_EXPR_CALL && target->kind != MB_EXPR_METHOD_CALL) {
@@ -3820,8 +3861,7 @@ static MbExpr *lower_pipe(MbParser *p, MbExpr *input, MbExpr *target, MbSpan spa
     }
     for (i = 0u; i < call->arg_count; ++i) {
         MbExpr *arg = call->args[i];
-        if (arg->kind == MB_EXPR_PATH && arg->path_seg_count == 1u &&
-            mb_str_eq_cstr(arg->path_segs[0], "_")) {
+        if (arg->kind == MB_EXPR_IDENT && mb_str_eq_cstr(arg->name, "_")) {
             if (hole != SIZE_MAX) {
                 p_error(p, arg->span, "pipe target accepts only one placeholder");
                 return NULL;
@@ -3829,9 +3869,38 @@ static MbExpr *lower_pipe(MbParser *p, MbExpr *input, MbExpr *target, MbSpan spa
             hole = i;
         }
     }
+    /* A pipe evaluates its input before the receiver and arguments to the
+     * left of the hole, including locals that the input might mutate. */
+    receiver = call->kind == MB_EXPR_METHOD_CALL ? call->lhs : call->callee;
+    hoist = !pipe_pure(receiver) || (call->kind == MB_EXPR_METHOD_CALL &&
+            receiver->kind == MB_EXPR_IDENT && !pipe_pure(input));
+    /* Later arguments can also mutate the input before C reads it. */
+    for (i = 0u; i < call->arg_count && !hoist; ++i) {
+        if (i == hole) { continue; }
+        MbExpr *arg = call->args[i];
+        hoist = !pipe_pure(arg) || (arg->kind == MB_EXPR_IDENT && !pipe_pure(input));
+    }
+    result = call;
+    /* A literal cannot observe side effects. Leave it at the argument site
+     * so an unsuffixed number still receives the parameter's type. */
+    if (hoist && (!pipe_pure(input) || input->kind == MB_EXPR_IDENT || input->kind == MB_EXPR_PATH)) {
+        MbStmt *binding = mb_arena_alloc(p->arena, sizeof(*binding), 8u);
+        binding->kind = MB_STMT_LET;
+        binding->span = input->span;
+        binding->name = pipe_local_name(p);
+        binding->init = input;
+        input = alloc_expr(p, MB_EXPR_IDENT, binding->span);
+        input->name = binding->name;
+        result = alloc_expr(p, MB_EXPR_BLOCK, span);
+        result->is_pipe_block = true;
+        result->stmts = mb_arena_alloc(p->arena, sizeof(*result->stmts), 8u);
+        result->stmts[0] = binding;
+        result->stmt_count = 1u;
+        result->tail = call;
+    }
     if (hole != SIZE_MAX) {
         call->args[hole] = input;
-        return call;
+        return result;
     }
     if (call->arg_count >= SIZE_MAX / sizeof(*args)) {
         p_error(p, span, "too many pipe arguments");
@@ -3844,7 +3913,7 @@ static MbExpr *lower_pipe(MbParser *p, MbExpr *input, MbExpr *target, MbSpan spa
     }
     call->args = args;
     call->arg_count += 1u;
-    return call;
+    return result;
 }
 
 /* A block scrutinee in a prefix match has no top-level arm arrow. */

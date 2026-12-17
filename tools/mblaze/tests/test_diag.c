@@ -281,6 +281,22 @@ static void test_partial_c(char *mblaze) {
     assert(out[0] == '\0');
 }
 
+static void test_pipe_and_guard_diagnostics(char *mblaze) {
+    const char *parse_bad =
+        "fn duplicate() { 1 |> pair(_, _); }\n"
+        "fn missing_semi() { step() |> pair(step(), _) next(); }\n"
+        "fn missing_comma() { match 1 { 1 => step() |> pair(step(), _) _ => () } }\n"
+        "fn second() { match 1 { _ if let 1 = 1 && let 2 = 3 => (), _ => () } }\n"
+        "fn reordered() { match 1 { _ if false && let 1 = side() => (), _ => () } }\n";
+    char out[16384];
+    run_mblaze(mblaze, parse_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"parse\"", 5u);
+    expect_occurrences(out, "after expression", 1u);
+    expect_occurrences(out, "after match arm", 1u);
+    expect_occurrences(out, "\"msg\":\"pipe target accepts only one placeholder\"", 1u);
+    expect_occurrences(out, "\"msg\":\"Stage 0 requires let to be the first and only binding in a match guard\"", 2u);
+}
+
 static void test_argument_types(char *mblaze) {
     const char *resolve_bad =
         "fn immutable() { let option = None; option.get_or_insert(42u32); }\n"
@@ -382,6 +398,7 @@ int main(int argc, char **argv) {
     test_sink();
     test_long_identity();
     test_compiler(mblaze);
+    test_pipe_and_guard_diagnostics(mblaze);
     test_partial_c(mblaze);
     test_integer_match_coverage(mblaze);
     test_argument_types(mblaze);

@@ -1988,54 +1988,59 @@ cleanup:
 
 typedef struct DdcTarget {
     const char *label;
-    const char *path;
-    bool relative_to_mblaze;
-    bool is_lib;
-    int extern_mode; /* 0=none, 1=wavee 5 real crates, 2=blaze_unicode */
+    const char *path; /* Fixture relative to mblaze, or workspace package directory. */
+    enum { DDC_HELLO, DDC_WAVEE, DDC_LIBRARY } kind;
 } DdcTarget;
 
 static const DdcTarget DDC_TARGETS[] = {
-    { "01_hello",            "tests/01_hello.rs",                  true,  false, 0 },
-    { "18_live_real_crates", "tests/18_wavee_live_real_crates.rs", true,  false, 1 },
-    { "blaze-fixed",         false, true,  0 },
-    { "edition",             false, true,  0 },
-    { "blaze-unicode",       false, true,  0 },
-    { "blaze-phf",           false, true,  0 },
-    { "blaze-int",           false, true,  0 },
-    { "rustc_lexer",         false, true,  2 }
+    { "01_hello",            "tests/01_hello.rs",                  DDC_HELLO },
+    { "18_live_real_crates", "tests/18_wavee_live_real_crates.rs", DDC_WAVEE },
+    { "blaze-fixed",         "crates/blaze-fixed",                 DDC_LIBRARY },
+    { "edition",             "crates/edition",                     DDC_LIBRARY },
+    { "blaze-unicode",       "crates/blaze-unicode",               DDC_LIBRARY },
+    { "blaze-phf",           "crates/blaze-phf",                   DDC_LIBRARY },
+    { "blaze-int",           "crates/blaze-int",                   DDC_LIBRARY },
+    { "rustc_lexer",         "crates/rustc_lexer",                 DDC_LIBRARY }
 };
 
 static bool transpile_ddc_target(
     const char *mblaze_bin,
     const DdcTarget *t,
-    const char *in_path,
+    const char *mblaze_dir,
     const char *out_c
 ) {
     const char *argv[BOOTSTRAP_MAX_ARGV];
+    char fixture[BOOTSTRAP_PATH_CAP];
     size_t argc = 0u;
     int rc = -1;
 
     argv[argc++] = mblaze_bin;
-    if (t->is_lib) {
+    if (t->kind == DDC_LIBRARY) {
+        /* Resolve the library entry and all transitive externs from its manifest. */
         argv[argc++] = "--lib";
+        argv[argc++] = "--workspace";
+        argv[argc++] = t->path;
+    } else {
+        if (!path_join2(fixture, sizeof(fixture), mblaze_dir, t->path) || !os_is_file(fixture)) {
+            (void)fprintf(stderr, "error[ddc]: cannot locate '%s' under '%s'\n", t->path, mblaze_dir);
+            return false;
+        }
+        if (t->kind == DDC_WAVEE) {
+            argv[argc++] = "--extern"; argv[argc++] = "edition=crates/edition/src/lib.rs";
+            argv[argc++] = "--extern"; argv[argc++] = "blaze_phf=crates/blaze-phf/src/lib.rs";
+            argv[argc++] = "--extern"; argv[argc++] = "blaze_int=crates/blaze-int/src/lib.rs";
+            argv[argc++] = "--extern"; argv[argc++] = "blaze_unicode=crates/blaze-unicode/src/lib.rs";
+            argv[argc++] = "--extern"; argv[argc++] = "rustc_lexer=crates/rustc_lexer/src/lib.rs";
+        }
+        argv[argc++] = fixture;
     }
-    if (t->extern_mode == 1) {
-        argv[argc++] = "--extern"; argv[argc++] = "edition=crates/edition/src/lib.rs";
-        argv[argc++] = "--extern"; argv[argc++] = "blaze_phf=crates/blaze-phf/src/lib.rs";
-        argv[argc++] = "--extern"; argv[argc++] = "blaze_int=crates/blaze-int/src/lib.rs";
-        argv[argc++] = "--extern"; argv[argc++] = "blaze_unicode=crates/blaze-unicode/src/lib.rs";
-        argv[argc++] = "--extern"; argv[argc++] = "rustc_lexer=crates/rustc_lexer/src/lib.rs";
-    } else if (t->extern_mode == 2) {
-        argv[argc++] = "--extern"; argv[argc++] = "blaze_unicode=crates/blaze-unicode/src/lib.rs";
-    }
-    argv[argc++] = in_path;
     argv[argc++] = "-o";
     argv[argc++] = out_c;
     argv[argc] = NULL;
 
     if (!os_spawn(argv, false, NULL, 0u, NULL, &rc)) {
         (void)fprintf(stderr, "error[ddc]: '%s' failed on '%s' (exit %d)\n",
-                      mblaze_bin, in_path, rc);
+                      mblaze_bin, t->path, rc);
         return false;
     }
     return true;
@@ -2104,7 +2109,7 @@ static bool run_ddc_verification(
     sha256_init(&manifest2);
 
     for (i = 0u; i < target_count; i += 1u) {
-        char in_path[BOOTSTRAP_PATH_CAP];
+        const char *in_path = DDC_TARGETS[i].path;
         char c1_path[BOOTSTRAP_PATH_CAP];
         char c2_path[BOOTSTRAP_PATH_CAP];
         char compile_path[BOOTSTRAP_PATH_CAP];
@@ -2116,19 +2121,6 @@ static bool run_ddc_verification(
         char h1[65];
         char h2[65];
         int n;
-
-        if (DDC_TARGETS[i].relative_to_mblaze) {
-            if (!path_join2(in_path, sizeof(in_path), cfg->mblaze_dir, DDC_TARGETS[i].path)) {
-                return false;
-            }
-        } else {
-            n = snprintf(in_path, sizeof(in_path), "%s", DDC_TARGETS[i].path);
-            if (n < 0 || (size_t)n >= sizeof(in_path)) { return false; }
-        }
-        if (!os_is_file(in_path)) {
-            (void)fprintf(stderr, "error[ddc]: missing target '%s'\n", in_path);
-            return false;
-        }
 
         n = snprintf(fname, sizeof(fname), "target_%lu.c", (unsigned long)i);
         if (n < 0 || (size_t)n >= sizeof(fname) ||
@@ -2146,8 +2138,8 @@ static bool run_ddc_verification(
 
         if (!clear_stage_output(compile_path) ||
             !clear_stage_output(c1_path) || !clear_stage_output(c2_path)) { return false; }
-        if (!transpile_ddc_target(out_mblaze_cc1, &DDC_TARGETS[i], in_path, c1_path) ||
-            !transpile_ddc_target(out_mblaze_cc2, &DDC_TARGETS[i], in_path, c2_path)) {
+        if (!transpile_ddc_target(out_mblaze_cc1, &DDC_TARGETS[i], cfg->mblaze_dir, c1_path) ||
+            !transpile_ddc_target(out_mblaze_cc2, &DDC_TARGETS[i], cfg->mblaze_dir, c2_path)) {
             if (!cfg->keep_temp) {
                 (void)clear_stage_output(c1_path);
                 (void)clear_stage_output(c2_path);
