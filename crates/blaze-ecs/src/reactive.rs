@@ -14,7 +14,8 @@ use super::guarded::{guard, push_linear_in};
 use super::id::{u32_to_usize, usize_to_u32};
 
 /// Compact 32-bit arena handle for any reactive graph node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
 /// Typed handle to a reactive state cell.
@@ -55,7 +56,7 @@ impl<T: 'static, const MEMO: bool> NodeHandle<T, MEMO> {
 }
 
 /// Handle to a reactive side-effect / UI reactive hole (`$effect` equivalent).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
 pub struct EffectId(pub NodeId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -900,7 +901,7 @@ impl<K: Ord + Copy> IncrementalFilter<K> {
             let Some(pos) = self.pos_by_key.remove(&key) else {
                 return Ok(false);
             };
-            let _ = self.matched.remove_swap(pos);
+            let _: K = self.matched.remove_swap(pos);
             if let Some(&moved_key) = self.matched.as_slice().get(pos) {
                 if let Some(index) = self.pos_by_key.get_mut(&moved_key) {
                     *index = pos;

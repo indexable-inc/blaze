@@ -58,7 +58,7 @@ pub enum MemLevel {
 
 /// Hardware memory-hierarchy capacity and bandwidth profile for Welder tile-traffic scoring
 /// and MPK SM-level task-graph fusion decisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct TargetMemHierarchy {
     /// Human-readable hardware profile name.
     pub name: &'static str,
@@ -186,7 +186,7 @@ impl TargetMemHierarchy {
 }
 
 /// One producer-consumer edge in a Welder tile-graph.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct TileEdge {
     /// Producer RVSDG node ID.
     pub producer: NodeId,
@@ -262,7 +262,8 @@ impl TileEdge {
 }
 
 /// Deterministic fixed-point Welder traffic & capacity evaluation result.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
+#[derive(Default)]
 #[must_use]
 pub struct TrafficScore {
     /// Baseline HBM/DRAM bytes moved if every edge were materialized unfused.
@@ -539,7 +540,8 @@ const fn bytes_to_fs(bytes: u64, bw_gbps: u64) -> u64 {
 }
 
 /// Telemetry returned by [`fuse_module`] proving causal fusion occurred (Rule 23).
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
+#[derive(Default)]
 #[must_use]
 pub struct FusionStats {
     /// Total combinator stages collapsed into fused pipelines (e.g. `Map + Filter + Reduce = 3`).

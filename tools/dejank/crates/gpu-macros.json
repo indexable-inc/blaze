@@ -1,5 +1,9 @@
 {
   "crate": "gpu-macros",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Rust 2024 proc-macro crate. lib.rs exports vertex, fragment, kernel and helper attributes and Varyings, Pod and ShaderStruct derives. Its host parser uses std and proc_macro."
+  ],
   "status": "clean",
   "wave": 3,
   "last_pr": 4098,
@@ -74,9 +78,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "The procedural macro boundary owns token parsing and code generation. Runtime layout traits belong in gpu. H375 Array length validation stays in generated const code."
+    "notes": "The procedural macro boundary owns token parsing and code generation. Runtime layout traits belong in gpu. H375 Array length validation stays in generated const code. Rust 2024 proc-macro crate. lib.rs exports vertex, fragment, kernel and helper attributes and Varyings, Pod and ShaderStruct derives. Its host parser uses std and proc_macro. H464 edition readiness is false by static inspection."
   },
   "conclusions": [
+    "H464 static review. Retained the seven required proc macros. Reviewed #4296 TokenStream entry points, parser error propagation and host Vec ownership with no caller or teardown issue found. edition_2026_11_ready = false.",
     "H89 source audit — ShaderStruct and Varyings metadata alone cannot establish byte validity for a Pod implementation.",
     "H185 source audit — Expression lowering accepts up to 1024 parser steps per expression. Resource operands must lower to named variables. The generated Pod and array length assertions are compile-time checks. No builds or tests were run.",
     "H213 source audit — Each parsed input allows 65536 tokens and 64 nested groups. Generated gpu::check validates workgroup dimensions. Literal checks do not evaluate dynamic operands. No builds or tests were run.",

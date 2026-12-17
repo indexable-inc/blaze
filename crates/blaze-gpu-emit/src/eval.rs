@@ -63,7 +63,7 @@ impl fmt::Display for EvalError {
 
 /// Output tensor buffers returned by [`eval_f32`], ordered identically to
 /// [`ComputeGraph::outputs`].
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct EvalOutputs {
     pub buffers: Vec<Vec<f32>>,

@@ -50,7 +50,7 @@ fn no_call_once_is_refused_by_name() {
     w.build();
     assert_eq!(
         refusal(&mut w, "A"),
-        std::format!(
+        alloc::format!(
             "{:?}",
             Refusal::Unsupported { what: "a closure as a fn pointer in a world that names no `FnOnce::call_once` (ConstWorld::fn_trait_method)" }
         )
@@ -60,7 +60,7 @@ fn no_call_once_is_refused_by_name() {
 #[test]
 fn pending_call_once_names_the_trait_and_resolves_when_loaded() {
     let mut w = world();
-    let trait_ = w.fx.tr("FnOnce", 2, std::vec![], &[]);
+    let trait_ = w.fx.tr("FnOnce", 2, alloc::vec![], &[]);
     let self_ty = w.fx.param(0);
     let args = w.fx.param(1);
     let output = w.ty("u32");

@@ -1030,7 +1030,7 @@ impl<T: 'static> SparseColumn<T> {
             return Err(EcsError::Alloc(r.why));
         }
         if let Err(r) = self.data.try_push(value) {
-            let _ = self.index.remove(&entity);
+            let _: Option<usize> = self.index.remove(&entity);
             let _ = self.entities.pop();
             let _ = self.changed_ticks.pop();
             if let Some(bits) = self.enabled.as_mut() {
@@ -1068,9 +1068,9 @@ impl<T: 'static> SparseColumn<T> {
     pub fn remove(&mut self, entity: Entity) -> Option<T> {
         let idx = self.index.remove(&entity)?;
         let val = self.data.remove_swap(idx);
-        let _ = self.entities.remove_swap(idx);
+        let _: Entity = self.entities.remove_swap(idx);
         if idx < self.changed_ticks.len() {
-            let _ = self.changed_ticks.remove_swap(idx);
+            let _: u64 = self.changed_ticks.remove_swap(idx);
         }
         if let Some(bits) = self.enabled.as_mut() {
             let _ = bitcol_swap_remove(bits, idx);

@@ -53,6 +53,9 @@
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, core_float_math)]
 
+#[cfg(test)]
+extern crate alloc;
+
 // The macros write `::gpu::...`, which this lets the crate's own shaders and tests use too.
 extern crate self as gpu;
 

@@ -2034,7 +2034,7 @@ mod cute_tests {
         assert!(TileView::<u8, Shared>::new(&dst, broadcast).is_none());
 
         let last = CuteLayout::strided_2d(2, 1, u32::MAX - 1, 1);
-        assert_eq!(last.checked_span_elems(), Some(u32::MAX as usize));
+        assert_eq!(last.checked_span_elems(), Some(crate::usize_from_u32(u32::MAX)));
         let past = CuteLayout::strided_2d(2, 1, u32::MAX, 1);
         assert_eq!(past.checked_span_elems(), None);
         let mut undersized = LayoutGraph::new();
@@ -2083,17 +2083,18 @@ mod cute_tests {
 
     #[test]
     fn swizzle_covering_the_address_width_reserves_the_partial_block() {
+        let bits = u8::try_from(usize::BITS).expect("GPU hosts use 32- or 64-bit pointers");
         let layout = CuteLayout::row_major(1, 9)
-            .with_swizzle(Swizzle::xor((usize::BITS - 1) as u8, 1, 1));
+            .with_swizzle(Swizzle::xor(bits - 1, 1, 1));
         assert_eq!(layout.offset(0, 8), Some(12));
         assert!(TileView::<u8, Shared>::new(&[0; 9], layout).is_none());
         let mut dst = [0; 16];
         let tile = start_async_copy(&[1; 16], &mut dst, layout, 0).expect("copy").wait();
         assert_eq!(tile.get(0, 8), Some(&1));
         for identity in [
-            Swizzle::xor(1, 0, usize::BITS as u8),
-            Swizzle::xor(usize::BITS as u8, 0, 1),
-            Swizzle::xor(1, (usize::BITS - 1) as u8, 1),
+            Swizzle::xor(1, 0, bits),
+            Swizzle::xor(bits, 0, 1),
+            Swizzle::xor(1, bits - 1, 1),
         ] {
             let unchanged = layout.with_swizzle(identity);
             assert_eq!(unchanged.span_elems(), 9);
@@ -2144,7 +2145,7 @@ mod cute_tests {
         let ab = rm.compose(&b).expect("compose");
         assert_eq!(ab.active_modes(), &[Mode::new(2, 16), Mode::new(4, 1)]);
         for idx in 0..b.size() {
-            let b_off = b.eval_1d(idx).expect("b_off") as u32;
+            let b_off = u32::try_from(b.eval_1d(idx).expect("b_off")).expect("small layout");
             assert_eq!(ab.eval_1d(idx), rm.eval_1d(b_off));
         }
 
@@ -2179,20 +2180,20 @@ mod cute_tests {
         let linv = a.left_inverse().expect("left_inverse");
         assert_eq!(rinv, linv);
         for k in 0..rinv.size() {
-            let idx = rinv.eval_1d(k).expect("rinv") as u32;
-            assert_eq!(a.eval_1d(idx), Some(k as usize));
+            let idx = u32::try_from(rinv.eval_1d(k).expect("rinv")).expect("small layout");
+            assert_eq!(a.eval_1d(idx), Some(crate::usize_from_u32(k)));
         }
         for i in 0..a.size() {
-            let off = a.eval_1d(i).expect("a") as u32;
-            assert_eq!(linv.eval_1d(off), Some(i as usize));
+            let off = u32::try_from(a.eval_1d(i).expect("a")).expect("small layout");
+            assert_eq!(linv.eval_1d(off), Some(crate::usize_from_u32(i)));
         }
 
         // Strided injective layout `(2, 3):(2, 12)` has an exact left inverse.
         let strided = CuteLayout::new(&[Mode::new(2, 2), Mode::new(3, 12)]).expect("strided");
         let s_linv = strided.left_inverse().expect("strided left_inverse");
         for i in 0..strided.size() {
-            let off = strided.eval_1d(i).expect("off") as u32;
-            assert_eq!(s_linv.eval_1d(off), Some(i as usize));
+            let off = u32::try_from(strided.eval_1d(i).expect("off")).expect("small layout");
+            assert_eq!(s_linv.eval_1d(off), Some(crate::usize_from_u32(i)));
         }
 
         // Broadcast layout `(2, 4):(0, 1)` has a valid right inverse `4:2` but no left inverse.
@@ -2200,8 +2201,8 @@ mod cute_tests {
         let b_rinv = bcast.right_inverse().expect("bcast right_inverse");
         assert_eq!(b_rinv.size(), 4);
         for k in 0..b_rinv.size() {
-            let idx = b_rinv.eval_1d(k).expect("idx") as u32;
-            assert_eq!(bcast.eval_1d(idx), Some(k as usize));
+            let idx = u32::try_from(b_rinv.eval_1d(k).expect("idx")).expect("small layout");
+            assert_eq!(bcast.eval_1d(idx), Some(crate::usize_from_u32(k)));
         }
         assert_eq!(bcast.left_inverse(), Err(LayoutAlgebraError::NonInjective));
     }
@@ -2229,7 +2230,7 @@ mod cute_tests {
         assert_eq!(aosoa.coalesce().active_modes(), &[Mode::new(36, 1)]);
         // Lanes 0..4 of field 2 in block 1 are strictly contiguous.
         for lane in 0..4u32 {
-            assert_eq!(aosoa.eval_nd(&[lane, 2, 1]), Some(12 + 8 + lane as usize));
+            assert_eq!(aosoa.eval_nd(&[lane, 2, 1]), Some(12 + 8 + crate::usize_from_u32(lane)));
         }
 
         // 3. Arm SME2 ZA tile: 32x32 tiled into 2x2 contiguous 16x16 ZA sub-tiles.
@@ -2243,7 +2244,7 @@ mod cute_tests {
                 for sm in 0..16 {
                     for sn in 0..16 {
                         let off = za.eval_nd(&[sm, om, sn, on]).expect("za off");
-                        assert_eq!(off, (tile_base + sm * 16 + sn) as usize);
+                        assert_eq!(off, crate::usize_from_u32(tile_base + sm * 16 + sn));
                         assert!(!za_hit[off]);
                         za_hit[off] = true;
                     }
@@ -2412,11 +2413,11 @@ mod cute_tests {
     fn blaze_sim_cute_algebra_laws() {
         blaze_sim::check(Config::cases(200), |tape| {
             // Draw random 1..=3 mode layout `A`.
-            let rank_a = tape.range(1..4, "rank_a") as usize;
+            let rank_a = usize::try_from(tape.range(1..4, "rank_a")).expect("bounded draw");
             let mut modes_a = [Mode::UNIT; MAX_MODES];
             for m in &mut modes_a[..rank_a] {
-                let s = tape.range(1..7, "sa") as u32;
-                let d = tape.range(0..9, "da") as u32;
+                let s = u32::try_from(tape.range(1..7, "sa")).expect("bounded draw");
+                let d = u32::try_from(tape.range(0..9, "da")).expect("bounded draw");
                 *m = Mode::new(s, d);
             }
             let a = CuteLayout::new(&modes_a[..rank_a]).expect("valid A");
@@ -2432,31 +2433,31 @@ mod cute_tests {
             // Law 2: `right_inverse` satisfies `A(A_rinv(k)) == k` for every `k in 0..A_rinv.size()`.
             let rinv = a.right_inverse().expect("right_inverse");
             for k in 0..rinv.size() {
-                let idx = rinv.eval_1d(k).expect("rinv idx") as u32;
-                assert_eq!(a.eval_1d(idx), Some(k as usize));
+                let idx = u32::try_from(rinv.eval_1d(k).expect("rinv idx")).expect("small layout");
+                assert_eq!(a.eval_1d(idx), Some(crate::usize_from_u32(k)));
             }
 
             // Law 3: `left_inverse`, when `Ok`, satisfies `L(A(i)) == i` for every `i in 0..A.size()`.
             if let Ok(linv) = a.left_inverse() {
                 for i in 0..a.size() {
-                    let off = a.eval_1d(i).expect("a off") as u32;
-                    assert_eq!(linv.eval_1d(off), Some(i as usize));
+                    let off = u32::try_from(a.eval_1d(i).expect("a off")).expect("small layout");
+                    assert_eq!(linv.eval_1d(off), Some(crate::usize_from_u32(i)));
                 }
             }
 
             // Law 4: `compose` satisfies `(A ∘ B)(c) == A(B(c))` whenever `Ok` and `B(c) < A.size()`.
-            let rank_b = tape.range(1..3, "rank_b") as usize;
+            let rank_b = usize::try_from(tape.range(1..3, "rank_b")).expect("bounded draw");
             let mut modes_b = [Mode::UNIT; MAX_MODES];
             for m in &mut modes_b[..rank_b] {
-                let s = tape.range(1..6, "sb") as u32;
-                let d = tape.range(0..7, "db") as u32;
+                let s = u32::try_from(tape.range(1..6, "sb")).expect("bounded draw");
+                let d = u32::try_from(tape.range(0..7, "db")).expect("bounded draw");
                 *m = Mode::new(s, d);
             }
             let b = CuteLayout::new(&modes_b[..rank_b]).expect("valid B");
             if let Ok(ab) = a.compose(&b) {
                 assert_eq!(ab.size(), b.size());
                 for c in 0..b.size() {
-                    let b_off = b.eval_1d(c).expect("b_off") as u32;
+                    let b_off = u32::try_from(b.eval_1d(c).expect("b_off")).expect("small layout");
                     if b_off < a.size() {
                         assert_eq!(
                             ab.eval_1d(c),
@@ -2469,9 +2470,9 @@ mod cute_tests {
 
             // Law 5: `logical_divide` on a bijective permuted 2D/3D layout with a dividing tiler
             // is a strict bijection on `0..A.size()`.
-            let s0 = tape.range(1..5, "d0") as u32;
-            let s1 = tape.range(1..5, "d1") as u32;
-            let s2 = tape.range(1..4, "d2") as u32;
+            let s0 = u32::try_from(tape.range(1..5, "d0")).expect("bounded draw");
+            let s1 = u32::try_from(tape.range(1..5, "d1")).expect("bounded draw");
+            let s2 = u32::try_from(tape.range(1..4, "d2")).expect("bounded draw");
             let perm_choice = tape.range(0..3, "perm");
             let bij = match perm_choice {
                 0 => CuteLayout::new(&[
@@ -2502,7 +2503,7 @@ mod cute_tests {
                     seen[off] = true;
                 }
             }
-            for &hit in &seen[..bij.size() as usize] {
+            for &hit in &seen[..crate::usize_from_u32(bij.size())] {
                 assert!(hit, "logical_divide missed offset");
             }
         });

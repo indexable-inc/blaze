@@ -1,5 +1,10 @@
 {
   "crate": "blaze-solve",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "The testing feature uses std::panic::catch_unwind in testing/run.rs and Arena.vars takes std::collections::HashMap in testing/world.rs. crates/blaze-cert/src/tests.rs:44,76,97 passes its own HashMap. Unit tests also use thread_local!, Mutex, env and println!.",
+    "Rust 2024 requires explicit derives on all-public records such as term::Ty and DbspSolveStats until the edition changes."
+  ],
   "status": "dirty",
   "wave": 3,
   "last_pr": 4129,
@@ -347,9 +352,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H220 keeps binder traversal in fold.rs and uses the existing Tys shift_in and reindex_bound hooks. Public interfaces are unchanged."
+    "notes": "H220 keeps binder traversal in fold.rs and uses the existing Tys shift_in and reindex_bound hooks. Public interfaces are unchanged. The testing feature uses std::panic::catch_unwind in testing/run.rs and Arena.vars takes std::collections::HashMap in testing/world.rs. crates/blaze-cert/src/tests.rs:44,76,97 passes its own HashMap. Unit tests also use thread_local!, Mutex, env and println!. Rust 2024 requires explicit derives on all-public records such as term::Ty and DbspSolveStats until the edition changes. H464 edition readiness is false by static inspection."
   },
   "conclusions": [
+    "H464 static review. Replaced SmallTys dereferencing with slice access and Guarded with the existing LinearGuard. Moved portable test imports to alloc and core. Reviewed #4296 solver callers, allocation failures and teardown with no mismatch found. edition_2026_11_ready = false.",
     "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875).",
     "Wave-2 de-jank (#3887, H25A, 38 files) cleared all remaining in-scope P0/P1 soundness bugs and O(N^3) cliffs; downstream blaze-cert auto-trait alignment landed in #3936.",
     "Wave-3 cross-crate tuple pass (#3974, H97, 13 blaze-solve files paired with 12 blaze-typeck files) closed all 4 #3930 follow-ups (const-bound slot opening, portable ReParam instantiation, explicit unused FnPtr binder counts in canonical forms, and existential lifetime argument preservation); blaze-solve is clean.",

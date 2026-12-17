@@ -66,7 +66,7 @@ pub struct Triangle {
     pub instance_custom_index: u32,
     pub geometry_index: u32,
     pub primitive_index: u32,
-    /// 8-bit visibility mask tested against the query's mask (`(tri.mask as u32 & mask) != 0`).
+    /// 8-bit visibility mask tested against the query's mask (`(u32::from(tri.mask) & mask) != 0`).
     pub mask: u8,
     /// Whether this triangle is opaque by default (overridden by `FORCE_OPAQUE` / `FORCE_NO_OPAQUE`).
     pub opaque: bool,

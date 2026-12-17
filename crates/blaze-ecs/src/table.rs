@@ -618,7 +618,7 @@ impl<'a> Table<'a> {
         for entry in self.columns.as_mut_slice() {
             entry.col.swap_remove_drop(tid, row)?;
         }
-        let _ = self.entities.remove_swap(row);
+        let _: Entity = self.entities.remove_swap(row);
         Ok(self.entities.as_slice().get(row).copied())
     }
 }
@@ -675,7 +675,7 @@ using alloc: Alloc<'_> {
         sc.col.swap_remove_drop(src_tid, src_row)?;
         si += 1;
     }
-    let _ = src.entities.remove_swap(src_row);
+    let _: Entity = src.entities.remove_swap(src_row);
     let moved_in_src = src.entities.as_slice().get(src_row).copied();
     let dst_row = dst.entities.len();
     dst.entities.try_push(entity).map_err(|r| EcsError::Alloc(r.why))?;

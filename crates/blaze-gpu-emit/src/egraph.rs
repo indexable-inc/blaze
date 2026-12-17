@@ -20,12 +20,14 @@ use blaze_own::cap::{BTreeMap, CompactVec, Vec};
 pub const MAX_SATURATION_ROUNDS: usize = 16;
 
 /// Equivalence-class identifier inside [`EGraph`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct EClassId(pub u32);
 
 /// Summary statistics returned by [`optimize_graph`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
+#[derive(Default)]
 pub struct RewriteStats {
     /// Number of `Map -> Reduce` pairs fused into [`ComputeOp::FusedMapReduce`].
     pub map_reduce_fused: u32,
@@ -607,7 +609,7 @@ pub const fn lax_mod_pow(base: u16, mut exp: u32, modulus: u16) -> u16 {
 
 /// Element of the Mirage LAX dual finite field `Z_227 x Z_113` with an explicit `-inf` mask bit
 /// so causal attention (`exp(-inf) == 0`) verifies identically.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct LaxVal {
     /// Residue in `Z_227` (carries algebraic + exponential results).
     pub p: u16,
@@ -1945,7 +1947,8 @@ fn eval_lax_stencil2d(
 // ============================================================================
 
 /// Dense typed handle into an [`AbstractExprPool`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct AbstractExprId(pub u32);
 

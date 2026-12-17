@@ -1,5 +1,7 @@
 {
   "crate": "blaze-gpu-emit",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 3,
   "last_pr": 4098,
@@ -169,9 +171,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Shared IR verification and backend lowering belong together so emitters can enforce the same input contract. H375 Dispatch and placement share the numeric module for ceiling division."
+    "notes": "Shared IR verification and backend lowering belong together so emitters can enforce the same input contract. H375 Dispatch and placement share the numeric module for ceiling division. H464 edition readiness is true by static inspection."
   },
   "conclusions": [
+    "H464 static review. Kept explicit derives for Stage-0. The verify.rs cast match is a comment. Reviewed #4296 lowering, rewrite and hot-reload callers, guard ownership and fallible vector operations with no mismatch found. edition_2026_11_ready = true.",
     "H185 extended the H155 audit from #4018 across production sources. Review covered source and callers only. Compilation, tests and device execution remain unverified.",
     "H89 source audit — Barrier lowering must cover both shared and storage accesses. Sparse binding numbers cannot be treated as dense declaration indices.",
     "The hot shader blob key and the Metal pipeline archive path have separate consumers. Only the latter selects a compiled Metal archive and includes the Metal language version.",

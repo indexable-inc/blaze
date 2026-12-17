@@ -161,7 +161,7 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
         if weight == 0 {
             let _ = self.weights.swap_remove(&key);
         } else {
-            let _ = self.weights.insert(key, weight);
+            let _previous: Option<_> = self.weights.insert(key, weight);
         }
     }
 
@@ -230,7 +230,7 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
         if let Some(slot) = wide.get_mut(&key) {
             *slot = slot.checked_add(weight).ok_or(ZSetError::WeightOverflow)?;
         } else {
-            let _ = wide.insert(key, weight);
+            let _previous: Option<_> = wide.insert(key, weight);
         }
         Ok(())
     }
@@ -390,7 +390,7 @@ impl<'storage> TraitImpls<'storage> {
             if empty {
                 let _ = self.int_heads.swap_remove(&head);
             } else {
-                let _ = self.int_heads.insert(head);
+                let _inserted: bool = self.int_heads.insert(head);
             }
         }
     }
@@ -473,7 +473,7 @@ pub(crate) fn update_bucket<'storage, K: Eq + Hash, #[blaze::linear] V: for<'a> 
     }
     let mut bucket = guard(make(), alloc);
     let result = update(&mut bucket.0);
-    let _ = map.insert(key, bucket);
+    drop(map.insert(key, bucket));
     result
 }
 
@@ -580,7 +580,7 @@ impl<'storage> DbspImplIndex<'storage> {
         if change.weight > 0 {
             update_bucket(&mut self.trait_readers, key.trait_id, OrderMap::new, |readers| {
                 let count = readers.get(&key.goal_digest).copied().unwrap_or(0);
-                let _ = readers.insert(key.goal_digest, count + 1);
+                let _previous: Option<_> = readers.insert(key.goal_digest, count + 1);
             });
         } else if let Some(readers) = self.trait_readers.get_mut(&key.trait_id) {
             if let Some(count) = readers.0.get_mut(&key.goal_digest) {
@@ -646,7 +646,7 @@ impl<'storage> DbspImplIndex<'storage> {
             }
         }
         for &impl_def in retired.iter() {
-            let _ = self.active_impls.remove(&impl_def);
+            let _removed: bool = self.active_impls.remove(&impl_def);
         }
         for &impl_def in added.iter() {
             self.active_impls.insert(impl_def);

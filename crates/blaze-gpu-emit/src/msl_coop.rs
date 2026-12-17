@@ -126,7 +126,7 @@ pub enum MslCoopBridgeOp {
 }
 
 /// Descriptor for one `mpp::tensor_ops::matmul2d` stage (`M × N × K`; `k == 0` emits `dynamic_length_v`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct MslCoopMatmulStage {
     pub m: u32,
     pub n: u32,
@@ -192,7 +192,7 @@ impl MslCoopMatmulStage {
 /// `matmul2d` kernel, optionally direct-chaining a second `matmul2d` (`QK^T -> softmax -> PV`)
 /// via WWDC26 `is_compatible_as_left_input` + `get_left_input_cooperative_tensor` with zero
 /// threadgroup-memory spills.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct MslCoopMatmulSpec<'a> {
     pub version: MslVersion,
     pub kernel_name: &'a str,

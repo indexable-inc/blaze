@@ -188,7 +188,7 @@ fn gat_arity_is_checked_even_for_a_constant_impl_value() -> Result<(), Stop> {
          impl Family for bool { type Out<T> = bool; }
          impl Family for char { type Out = bool; }",
     ).expect("GAT declarations");
-    let decls: std::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+    let decls: alloc::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
     let world = World::build(&decls).expect("GAT world");
     let alloc = blaze_own::testing::heap().alloc();
     let mut tys = TestTys::new();

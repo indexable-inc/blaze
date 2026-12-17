@@ -13,9 +13,9 @@
 //! The goal: `Wrap<Nest<Nest<Nest<Nest<u8>>>>>: Deep` holds (four `Nest` impls and `Wrap`'s over
 //! `u8`'s), but needs more depth than a limit of 3 gives.
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

@@ -18,9 +18,9 @@
 //! Each case has its twin: the same goal with the member filed answers (yes by its bound; No
 //! where its bounds are known and none matches, rustc's E0277).
 
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

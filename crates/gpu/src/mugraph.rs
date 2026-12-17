@@ -1499,7 +1499,7 @@ mod tests {
         fn input(&self, slot: u16, values: &mut [f64]) {
             let mut rng = SplitMix64(self.0 ^ (u64::from(slot) << 48));
             for value in values {
-                *value = rng.below(2049) as f64 / 1024.0 - 1.0;
+                *value = f64::from(u16::try_from(rng.below(2049)).expect("draw below 2049")) / 1024.0 - 1.0;
             }
         }
 
@@ -1606,7 +1606,7 @@ mod tests {
 
     #[test]
     fn attention_fusion_saves_roundtrips_on_all_three_targets() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
             for width in [3, 19] {
@@ -1638,7 +1638,7 @@ mod tests {
 
     #[test]
     fn mlp_fusion_saves_roundtrips_and_disabled_search_does_no_work() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
             let graph = LinearGuard::new(mlp_graph(4), move |v: MuGraph| v.drop_with(alloc));
@@ -1660,7 +1660,7 @@ mod tests {
 
     #[test]
     fn scale_association_carries_a_polynomial_bound() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
             let mut graph = LinearGuard::new(MuGraph::new(), move |v: MuGraph| v.drop_with(alloc));
@@ -1688,7 +1688,7 @@ mod tests {
 
     #[test]
     fn shared_staging_and_transpose_folding_remove_global_intermediates() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         with alloc = alloc {
             let target = TargetModel::APPLE_M4;
@@ -1708,7 +1708,7 @@ mod tests {
             assert_eq!(optimized.stats().global_mem_roundtrips_saved, 3);
             let fused = optimized.graph();
             let stage = fused.ops().iter().position(|op| matches!(op, MuOp::TileSplit { .. })).unwrap();
-            let stage = NodeId(stage as u32);
+            let stage = NodeId(u32::try_from(stage).expect("node index"));
             assert_eq!(fused.level(stage), Some(MemLevel::Shared));
             assert!(fused.layout(stage).unwrap().check_bank_conflicts(4, target.bank_config()).is_ok());
             assert!(fused.ops().iter().all(|op| !matches!(op, MuOp::Transpose { .. })));
@@ -1739,11 +1739,11 @@ mod tests {
     }
 
     fn simulation(tape: &Tape, plant: SuperoptPlant) -> Result<(), Broken<ControlFinding>> {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         let seed = tape.range(0..u64::MAX, "tensor and field seed");
-        let width = tape.range(2..7, "square tensor width") as u32;
-        let tokens = tape.range(17..24, "attention tokens") as u32;
+        let width = u32::try_from(tape.range(2..7, "square tensor width")).expect("bounded draw");
+        let tokens = u32::try_from(tape.range(17..24, "attention tokens")).expect("bounded draw");
         with alloc = alloc {
             let attention = LinearGuard::new(attention_graph(tokens), move |v: MuGraph| v.drop_with(alloc));
             let mlp = LinearGuard::new(mlp_graph(width), move |v: MuGraph| v.drop_with(alloc));

@@ -2,11 +2,11 @@
 //! own BODY (a fresh solver, a fresh arena, its case's environment), all bodies over one table,
 //! and the answers and read sets are compared with the same bodies over no table.
 
-use std::collections::BTreeMap;
-use std::format;
-use std::string::String;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use std::sync::Mutex;
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

@@ -6,8 +6,8 @@
 //! `W<?v(wave(i))>: Foo` with two impls (`W<u32>`, `W<u64>`), so it stays ambiguous until its
 //! variable is bound. Every pass binds the next variable of the chain.
 
-use std::string::ToString;
-use std::vec::Vec;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 use super::parse::{DeclA, Parsed, parse_file};
 use super::run::PRELUDE;

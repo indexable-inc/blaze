@@ -320,7 +320,7 @@ impl<'a> ExplorerApp<'a> {
             "toggle_tree" => {
                 if let Some(slot) = map_u32(map, "slot") {
                     if let Some(pos) = self.collapsed_tree.as_slice().iter().position(|&s| s == slot) {
-                        let _ = self.collapsed_tree.remove_swap(pos);
+                        let _: u32 = self.collapsed_tree.remove_swap(pos);
                     } else if self.collapsed_tree.try_push(slot).is_err() {
                         return false;
                     }
@@ -1936,7 +1936,7 @@ impl<'a> ExplorerApp<'a> {
                 .and_then(val_u32);
             if let Some(p) = parent {
                 if let Some(pos) = self.collapsed_tree.as_slice().iter().position(|&c| c == p) {
-                    let _ = self.collapsed_tree.remove_swap(pos);
+                    let _: u32 = self.collapsed_tree.remove_swap(pos);
                 }
             }
             cur = parent;

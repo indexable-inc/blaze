@@ -513,7 +513,7 @@ impl<'storage> DbspGoalTable<'storage> {
         let entry = LinearGuard::new((owned, self.storage), release);
         self.entries.reserve(1);
         index.record_goal(key.digest, goal.reads);
-        let _ = self.entries.insert(key.digest, entry);
+        drop(self.entries.insert(key.digest, entry));
         Ok(true)
     }
 }

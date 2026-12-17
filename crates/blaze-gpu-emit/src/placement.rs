@@ -15,7 +15,7 @@ pub const DEFAULT_CPU_POWER_MW: u32 = 12_000;
 pub const DEFAULT_GPU_POWER_MW: u32 = 28_000;
 
 /// Hardware cost parameters for one execution target (CPU or GPU).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct DeviceCostModel {
     /// Human-readable device name for diagnostics and telemetry.
     pub name: &'static str,
@@ -94,7 +94,7 @@ pub enum PlacementGoal {
 }
 
 /// Hardware cost parameters for a neural processing unit (e.g. Apple Neural Engine / ANE).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct NpuCostModel {
     /// Human-readable NPU name for diagnostics and telemetry.
     pub name: &'static str,
@@ -131,7 +131,7 @@ pub const APPLE_M4_ANE: NpuCostModel = NpuCostModel::APPLE_M4_ANE;
 
 /// Detailed 3-way placement decision across CPU, GPU, and NPU (ANE), including latency (ns),
 /// energy (nJ), and any typed NPU ineligibility reason.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct Placement3WayDecision {
     pub chosen: Placement,
     pub cpu_est_ns: u64,
@@ -144,7 +144,7 @@ pub struct Placement3WayDecision {
 }
 
 /// Detailed placement result with estimated wall-clock latencies and arithmetic intensity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct PlacementDecision {
     pub chosen: Placement,
     pub cpu_est_ns: u64,
@@ -492,7 +492,7 @@ pub const PPM_ONE: u32 = 1_000_000;
 
 /// Galley two-level sparsity summary capturing scalar non-zero density, block occupancy density,
 /// and whether sparsity obeys hardware-exploitable structure (block-sparse / banded / 2:4).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
 pub struct SparsityEstimate {
     /// Fraction of non-zero scalar elements in parts per million (`0..=1_000_000`).
     pub nnz_ratio_ppm: u32,
@@ -609,7 +609,7 @@ pub enum CoiterCombineMode {
 }
 
 /// Output of [`estimate_coiter_nnz`]: expected non-zero count and propagated [`SparsityEstimate`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct CoiterCardinality {
     pub est_nnz: u64,
     pub output_sparsity: SparsityEstimate,
@@ -695,7 +695,7 @@ pub enum HwKernelCap {
 }
 
 /// Declarative capability contract describing one [`HwKernelCap`]'s silicon roofline and shape rules.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct HwCapDescriptor {
     pub cap: HwKernelCap,
     pub name: &'static str,
@@ -787,7 +787,7 @@ impl HwKernelCap {
 }
 
 /// Matched Mosaic hardware capability with explicit estimated latency, energy, and speedup.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct HwCapMatch {
     pub cap: HwKernelCap,
     pub placement: Placement,

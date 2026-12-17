@@ -25,7 +25,7 @@ const MAX_CONSTANTS: usize = 64;
 
 /// Output of end-to-end compilation from surface compute syntax through e-graph fusion,
 /// schedule synthesis, and device placement.
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct CompiledCompute {
     pub graph: ComputeGraph,

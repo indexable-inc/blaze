@@ -9,6 +9,12 @@ use blaze_typeck::{BinOp, FloatTy, IntTy, PNode, UintTy};
 use crate::error::{Op as Arith, Refusal};
 use crate::soft::Format;
 
+/// Integer narrowing has just one failure, with no payload. Name the range
+/// that failed in the evaluator's vocabulary at each conversion.
+pub(crate) fn integer_overflow(reason: Refusal<'static>) -> impl FnOnce(core::num::TryFromIntError) -> Refusal<'static> {
+    move |_| reason
+}
+
 /// Bits, signedness of an integer type (`bool` and `char` as unsigned 8 and 32).
 pub fn int_info(n: PNode) -> Option<(u32, bool)> {
     let info = match n {
@@ -133,17 +139,21 @@ pub fn int_binop<'a>(op: BinOp, a: u128, b: u128, bits: u32, signed: bool, rhs: 
         }
         BinOp::Shl | BinOp::Shr => {
             let (rbits, rsigned) = rhs;
-            let amount = if rsigned { sext(b, rbits) } else { i128::try_from(b).unwrap_or(i128::MAX) };
-            let s = u32::try_from(amount).map_err(|_| Refusal::ShiftTooFar { amount, bits })?;
-            if s >= bits {
+            let amount = if rsigned {
+                sext(b, rbits)
+            } else {
+                // Saturate only the diagnostic for a count beyond signed i128.
+                i128::from_ne_bytes(b.min(i128::MAX.unsigned_abs()).to_ne_bytes())
+            };
+            if !(0..i128::from(bits)).contains(&amount) {
                 return Err(Refusal::ShiftTooFar { amount, bits });
             }
             if op == BinOp::Shl {
-                mask(a << s, bits)
+                mask(a << amount, bits)
             } else if signed {
-                mask(u128::from_ne_bytes((x >> s).to_ne_bytes()), bits)
+                mask(u128::from_ne_bytes((x >> amount).to_ne_bytes()), bits)
             } else {
-                a >> s
+                a >> amount
             }
         }
         BinOp::BitAnd => a & b,
@@ -194,15 +204,20 @@ pub fn float_binop(op: BinOp, ty: FloatTy, a: u128, b: u128) -> Result<u128, Ref
         // different hosts. Use the same preferred NaN as the software formats.
         Ok(match ty {
             FloatTy::F32 => {
-                let x = u32::try_from(a).map_err(|_| Refusal::Malformed { what: "an oversized f32 operand" })?;
-                let y = u32::try_from(b).map_err(|_| Refusal::Malformed { what: "an oversized f32 operand" })?;
-                let result = single(f32::from_bits(x), f32::from_bits(y));
+                // The width check above proved all higher bytes zero.
+                let operand = |bits: u128| {
+                    let [a, b, c, d, ..] = bits.to_le_bytes();
+                    f32::from_le_bytes([a, b, c, d])
+                };
+                let result = single(operand(a), operand(b));
                 if result.is_nan() { Format::of(ty).nan() } else { u128::from(result.to_bits()) }
             }
             FloatTy::F64 => {
-                let x = u64::try_from(a).map_err(|_| Refusal::Malformed { what: "an oversized f64 operand" })?;
-                let y = u64::try_from(b).map_err(|_| Refusal::Malformed { what: "an oversized f64 operand" })?;
-                let result = double(f64::from_bits(x), f64::from_bits(y));
+                let operand = |bits: u128| {
+                    let [a, b, c, d, e, f, g, h, ..] = bits.to_le_bytes();
+                    f64::from_le_bytes([a, b, c, d, e, f, g, h])
+                };
+                let result = double(operand(a), operand(b));
                 if result.is_nan() { Format::of(ty).nan() } else { u128::from(result.to_bits()) }
             }
             FloatTy::F16 | FloatTy::F128 => soft(Format::of(ty), a, b),

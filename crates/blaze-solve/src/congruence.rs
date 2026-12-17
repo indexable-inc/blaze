@@ -764,7 +764,7 @@ impl CongruenceTable {
         let Some(head) = self.hashcons.get_mut(&hash) else { return };
         if *head == id {
             if next == NO_LINK {
-                let _ = self.hashcons.remove(&hash);
+                let _previous: Option<_> = self.hashcons.remove(&hash);
             } else {
                 *head = CanonTyId(next);
             }

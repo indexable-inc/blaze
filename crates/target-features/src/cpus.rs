@@ -50,7 +50,7 @@ pub fn of(triple: &str) -> Option<&'static Cpus> {
 }
 
 /// A `-C target-cpu` that names no CPU blaze knows of the target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct UnknownCpu<'a> {
     pub triple: &'a str,
     pub cpu: &'a str,

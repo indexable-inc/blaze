@@ -207,7 +207,7 @@ using alloc: Alloc<'a> {
             return match world.despawn(entity) {
                 Ok(()) => {
                     let mut map = Map::new_in(alloc);
-                    let _ = map.insert(
+                    let _: Option<_> = map.insert(
                         OwnString::try_from_str_in("deleted", alloc)?,
                         Value::Int(Int::from_u64(u64::from(slot))),
                     );
@@ -591,11 +591,11 @@ using alloc: Alloc<'a> {
     }
     let count = entities.len();
     let mut out_map = Map::new_in(alloc);
-    let _ = out_map.insert(
+    let _: Option<_> = out_map.insert(
         OwnString::try_from_str_in("count", alloc)?,
         Value::Int(Int::from_u64(u64::try_from(count).unwrap_or(u64::MAX))),
     );
-    let _ = out_map.insert(
+    let _: Option<_> = out_map.insert(
         OwnString::try_from_str_in("entities", alloc)?,
         Value::List(entities),
     );
@@ -741,7 +741,7 @@ using alloc: Alloc<'a> {
 fn json_error(status: u16, msg: &str) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'_> {
     let mut map = Map::new_in(alloc);
-    let _ = map.insert(
+    let _: Option<_> = map.insert(
         OwnString::try_from_str_in("error", alloc)?,
         Value::Text(OwnString::try_from_str_in(msg, alloc)?),
     );

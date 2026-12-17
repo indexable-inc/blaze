@@ -92,7 +92,8 @@ pub fn ecs_entity_type_key() -> TypeKey {
 // ---------------------------------------------------------------------------
 
 /// Byte-offset span `(start, len)` into an ECS query DSL string.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
+#[derive(Default)]
 pub struct DslSpan {
     pub start: u32,
     pub len: u32,
@@ -377,7 +378,7 @@ pub enum TermPred<'a> {
 }
 
 /// One parsed term in an [`EcsQueryAst`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
 pub struct EcsQueryTerm<'a> {
     pub access: TermAccess,
     pub explicit_access: bool,
@@ -1529,7 +1530,7 @@ impl DropWith<Alloc<'_>> for EcsSchema {
 
 /// Result of synthesizing a typed query iteration row struct into [`ComptimeTypeArena`] via
 /// [`ComptimeTypeArena::struct_from`] (`Type::struct_from`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
 pub struct SynthesizedEcsQueryRow {
     /// First-class [`ComptimeType`] handle of the synthesized iteration row struct.
     pub row_ty: ComptimeType,
@@ -2237,7 +2238,7 @@ pub enum CostTier {
 }
 
 /// One cost-ordered execution step in an [`EcsQueryPlan`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash, Debug))]
 pub struct PlanStep {
     /// Original index into `ast.clauses()`.
     pub clause_index: u32,

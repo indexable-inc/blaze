@@ -251,7 +251,7 @@ fn structural_defaults_require_their_lang_items() -> Result<(), crate::Stop> {
         ("lang(sized) trait Sized\nlang(blaze_eq) trait Eq\nauto_structural_pub struct Unit", "Eq"),
     ] {
         let file = parse_file(declarations).expect("structural declarations");
-        let decls: std::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+        let decls: alloc::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
         let world = World::build(&decls).expect("structural world");
         let alloc = blaze_own::testing::heap().alloc();
         let mut solver = Solver::new_in(alloc);

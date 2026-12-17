@@ -226,8 +226,8 @@ fn args_with_self<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, self_
         return Ok(args);
     }
     let mut v = cx.list_small(args)?;
-    *v.first_mut().ok_or_else(malformed)? = self_ty;
-    cx.mk_list(&v)
+    *v.as_mut_slice().first_mut().ok_or_else(malformed)? = self_ty;
+    cx.mk_list(v.as_slice())
 }
 
 /// The first `n` terms of `l`.
@@ -239,7 +239,7 @@ fn prefix<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, l: List, n: u32) -> Resul
         return Ok(l);
     }
     let v = cx.list_range_small(l, 0, n)?;
-    cx.mk_list(&v)
+    cx.mk_list(v.as_slice())
 }
 
 /// The frame's `NormalizesTo` goal.
@@ -1217,10 +1217,10 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage
                 let len = iargs.len.checked_add(args.len - tgen).ok_or(SolveError::Limit(Limit::Walk))?;
                 let mut all = crate::assembly::SmallTys::new_with_len(crate::index(len), cx.alloc)?;
                 let values = (0..iargs.len).map(|i| cx.arg(iargs, i)).chain((tgen..args.len).map(|i| cx.arg(args, i)));
-                for (slot, value) in all.iter_mut().zip(values) {
+                for (slot, value) in all.as_mut_slice().iter_mut().zip(values) {
                     *slot = value;
                 }
-                cx.mk_list(&all)?
+                cx.mk_list(all.as_slice())?
             };
             cx.import_head(ParamHead::ImplValue { impl_: cand.d, item }, h.portable, ia.value, all)?
         }

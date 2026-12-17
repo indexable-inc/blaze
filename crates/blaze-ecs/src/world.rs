@@ -1477,7 +1477,7 @@ impl<'a> World<'a> {
     fn unlink_parent_child(&mut self, parent: Entity, child: Entity) {
         if let Some(list) = flatmap_get_mut(&mut self.parent_children_index, &parent) {
             if let Some(pos) = list.as_slice().iter().position(|&e| e == child) {
-                let _ = list.remove_shift(pos);
+                let _: Entity = list.remove_shift(pos);
             }
         }
     }
@@ -2082,7 +2082,7 @@ impl<'a> World<'a> {
             }
             for &(cid, _) in sparse_sources.0.as_slice() {
                 let col = self.sparse_components.get_mut(&cid).ok_or(EcsError::MissingComponent(cid))?;
-                let _ = col.remove_entity(inst);
+                let _: bool = col.remove_entity(inst);
             }
             let _ = self.table_mut(inst_src_tid)?.swap_remove_drop_row(inst_src_row)?;
             let slot = self.slots.get_mut_at(u32_to_usize(inst.slot())).ok_or(EcsError::DeadEntity(inst))?;
@@ -2368,12 +2368,12 @@ impl<'a> World<'a> {
                     let holder = *col.entities().get(i)
                         .ok_or(EcsError::TraversalBoundExceeded { limit: col.entities().len() })?;
                     if scheduled.0.contains(&holder) {
-                        let _ = col.remove_entity(holder);
+                        let _: bool = col.remove_entity(holder);
                     }
                 }
             } else {
                 for &dead in to_despawn.0.as_slice() {
-                    let _ = col.remove_entity(dead);
+                    let _: bool = col.remove_entity(dead);
                 }
             }
         }
@@ -2865,7 +2865,7 @@ impl<'a> World<'a> {
             .is_some_and(|col| col.remove_entity(entity));
         if removed {
             if let Some(&rel_ent) = self.pair_rel_by_comp.get(&cid) {
-                let _ = self.remove_sparse_pair(entity, rel_ent, target);
+                let _: bool = self.remove_sparse_pair(entity, rel_ent, target);
                 self.emit_event(EventKind::OnRemove, entity, Id::Pair(rel_ent, target))?;
             }
             self.evaluate_monitors_for(entity)?;
@@ -3528,7 +3528,7 @@ impl<'a> World<'a> {
     fn remove_sparse_pair(&mut self, entity: Entity, rel: Entity, target: Entity) -> bool {
         if let Some(list) = flatmap_get_mut(&mut self.sparse_pairs, &(entity, rel)) {
             if let Some(pos) = list.as_slice().iter().position(|&t| t == target) {
-                let _ = list.remove_swap(pos);
+                let _: Entity = list.remove_swap(pos);
                 return true;
             }
         }
@@ -4842,13 +4842,13 @@ impl<'a> World<'a> {
         if rel == self.builtins.child_of {
             if let Some(list) = flatmap_get_mut(&mut self.children_index, &target) {
                 if let Some(pos) = list.as_slice().iter().position(|&e| e == entity) {
-                    let _ = list.remove_shift(pos);
+                    let _: Entity = list.remove_shift(pos);
                 }
             }
         } else if rel == self.builtins.is_a {
             if let Some(list) = flatmap_get_mut(&mut self.isa_dependents, &target) {
                 if let Some(pos) = list.as_slice().iter().position(|&e| e == entity) {
-                    let _ = list.remove_swap(pos);
+                    let _: Entity = list.remove_swap(pos);
                 }
             }
         }
@@ -5444,19 +5444,19 @@ impl<'a> World<'a> {
         let table = self.table(slot.table_id)?;
 
         let mut root = Map::new_in(alloc);
-        let _ = root.insert(
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("id", alloc)?,
             Value::Int(Int::from_u64(entity.raw())),
         );
-        let _ = root.insert(
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("slot", alloc)?,
             Value::Int(Int::from_u64(u64::from(entity.slot()))),
         );
-        let _ = root.insert(
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("gen", alloc)?,
             Value::Int(Int::from_u64(u64::from(entity.generation()))),
         );
-        let _ = root.insert(
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("table_id", alloc)?,
             Value::Int(Int::from_u64(u64::from(slot.table_id.0))),
         );
@@ -5464,18 +5464,18 @@ impl<'a> World<'a> {
             Some(n) => Value::Text(OwnString::try_from_str_in(n.as_str(), alloc)?),
             None => Value::Null,
         };
-        let _ = root.insert(OwnString::try_from_str_in("name", alloc)?, name_val);
-        let _ = root.insert(
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("name", alloc)?, name_val);
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("is_builtin", alloc)?,
             Value::Bool(u32_to_usize(entity.slot()) < Builtins::NAMES.len()),
         );
-        let _ = root.insert(
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("is_reserved", alloc)?,
             Value::Bool(self.is_reserved(entity)),
         );
 
         let is_prefab = self.has_tag(entity, self.builtins.prefab)?;
-        let _ = root.insert(
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("is_prefab", alloc)?,
             Value::Bool(is_prefab),
         );
@@ -5504,16 +5504,16 @@ impl<'a> World<'a> {
                         None => Value::Text(OwnString::try_from_str_in("<opaque>", alloc)?),
                     };
                     if self.component_ids_by_name(meta.name()).len() == 1 {
-                        let _ = comps.insert(comp_name, val);
+                        let _: Option<_> = comps.insert(comp_name, val);
                     } else {
                         let mut record = Map::new_in(alloc);
-                        let _ = record.insert(
+                        let _: Option<_> = record.insert(
                             OwnString::try_from_str_in("id", alloc)?,
                             Value::Int(Int::from_u64(u64::from(cid.0))),
                         );
-                        let _ = record.insert(OwnString::try_from_str_in("value", alloc)?, val);
+                        let _: Option<_> = record.insert(OwnString::try_from_str_in("value", alloc)?, val);
                         if comps.get(meta.name()).is_none() {
-                            let _ = comps.insert(comp_name, Value::List(OwnVec::new_in(alloc)));
+                            let _: Option<_> = comps.insert(comp_name, Value::List(OwnVec::new_in(alloc)));
                         }
                         let Some(Value::List(records)) = comps.get_mut(meta.name()) else {
                             return Err(ReflectError::MissingComponent(cid));
@@ -5536,19 +5536,19 @@ impl<'a> World<'a> {
                             .map_err(|r| ReflectError::Alloc(r.why))?;
                     }
                     let mut rel_obj = Map::new_in(alloc);
-                    let _ = rel_obj.insert(
+                    let _: Option<_> = rel_obj.insert(
                         OwnString::try_from_str_in("relation", alloc)?,
                         Value::Text(self.format_entity_label(rel, alloc)?),
                     );
-                    let _ = rel_obj.insert(
+                    let _: Option<_> = rel_obj.insert(
                         OwnString::try_from_str_in("relation_slot", alloc)?,
                         Value::Int(Int::from_u64(u64::from(rel.slot()))),
                     );
-                    let _ = rel_obj.insert(
+                    let _: Option<_> = rel_obj.insert(
                         OwnString::try_from_str_in("target", alloc)?,
                         Value::Text(self.format_entity_label(target, alloc)?),
                     );
-                    let _ = rel_obj.insert(
+                    let _: Option<_> = rel_obj.insert(
                         OwnString::try_from_str_in("target_slot", alloc)?,
                         Value::Int(Int::from_u64(u64::from(target.slot()))),
                     );
@@ -5572,15 +5572,15 @@ impl<'a> World<'a> {
                 .map_err(|r| ReflectError::Alloc(r.why))?;
         }
 
-        let _ = root.insert(OwnString::try_from_str_in("parents", alloc)?, Value::List(parents));
-        let _ = root.insert(OwnString::try_from_str_in("children", alloc)?, Value::List(children));
-        let _ = root.insert(OwnString::try_from_str_in("prefabs", alloc)?, Value::List(prefabs));
-        let _ = root.insert(OwnString::try_from_str_in("tags", alloc)?, Value::List(tags));
-        let _ = root.insert(
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("parents", alloc)?, Value::List(parents));
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("children", alloc)?, Value::List(children));
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("prefabs", alloc)?, Value::List(prefabs));
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("tags", alloc)?, Value::List(tags));
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("relations", alloc)?,
             Value::List(relations),
         );
-        let _ = root.insert(OwnString::try_from_str_in("components", alloc)?, Value::Map(comps));
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("components", alloc)?, Value::Map(comps));
         Ok(Value::Map(root))
     }
 
@@ -5608,23 +5608,23 @@ impl<'a> World<'a> {
         })?;
 
         let mut stats = Map::new_in(alloc);
-        let _ = stats.insert(
+        let _: Option<_> = stats.insert(
             OwnString::try_from_str_in("entities", alloc)?,
             Value::Int(Int::from_u64(u64::try_from(self.live_count).unwrap_or(u64::MAX))),
         );
-        let _ = stats.insert(
+        let _: Option<_> = stats.insert(
             OwnString::try_from_str_in("archetypes", alloc)?,
             Value::Int(Int::from_u64(u64::try_from(self.tables.len()).unwrap_or(u64::MAX))),
         );
-        let _ = stats.insert(
+        let _: Option<_> = stats.insert(
             OwnString::try_from_str_in("components", alloc)?,
             Value::Int(Int::from_u64(u64::try_from(self.components.len()).unwrap_or(u64::MAX))),
         );
-        let _ = stats.insert(
+        let _: Option<_> = stats.insert(
             OwnString::try_from_str_in("prefabs", alloc)?,
             Value::Int(Int::from_u64(u64::try_from(prefabs.len()).unwrap_or(u64::MAX))),
         );
-        let _ = stats.insert(
+        let _: Option<_> = stats.insert(
             OwnString::try_from_str_in("observers", alloc)?,
             Value::Int(Int::from_u64(u64::try_from(self.observers.len()).unwrap_or(u64::MAX))),
         );
@@ -5632,31 +5632,31 @@ impl<'a> World<'a> {
         let mut comps = OwnVec::try_with_capacity_in(self.components.len(), alloc)?;
         for meta in self.components.as_slice() {
             let mut cobj = Map::new_in(alloc);
-            let _ = cobj.insert(
+            let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("id", alloc)?,
                 Value::Int(Int::from_u64(u64::from(meta.id.0))),
             );
-            let _ = cobj.insert(
+            let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("name", alloc)?,
                 Value::Text(OwnString::try_from_str_in(meta.name(), alloc)?),
             );
-            let _ = cobj.insert(
+            let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("size", alloc)?,
                 Value::Int(Int::from_u64(u64::try_from(meta.size).unwrap_or(u64::MAX))),
             );
-            let _ = cobj.insert(
+            let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("can_copy", alloc)?,
                 Value::Bool(meta.can_copy),
             );
-            let _ = cobj.insert(
+            let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("reflected", alloc)?,
                 Value::Bool(meta.reflected),
             );
-            let _ = cobj.insert(
+            let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("is_sparse", alloc)?,
                 Value::Bool(meta.is_sparse),
             );
-            let _ = cobj.insert(
+            let _: Option<_> = cobj.insert(
                 OwnString::try_from_str_in("ambiguous", alloc)?,
                 Value::Bool(self.component_ids_by_name(meta.name()).len() > 1),
             );
@@ -5664,7 +5664,7 @@ impl<'a> World<'a> {
                 Some(s) => s,
                 None => Value::Null,
             };
-            let _ = cobj.insert(OwnString::try_from_str_in("schema", alloc)?, schema_val);
+            let _: Option<_> = cobj.insert(OwnString::try_from_str_in("schema", alloc)?, schema_val);
             comps.try_push(Value::Map(cobj)).map_err(|r| ReflectError::Alloc(r.why))?;
         }
 
@@ -5672,7 +5672,7 @@ impl<'a> World<'a> {
         let mut label = guard(CapString::new(), alloc);
         for table in self.tables.as_slice() {
             let mut aobj = Map::new_in(alloc);
-            let _ = aobj.insert(
+            let _: Option<_> = aobj.insert(
                 OwnString::try_from_str_in("id", alloc)?,
                 Value::Int(Int::from_u64(u64::from(table.id().0))),
             );
@@ -5682,28 +5682,30 @@ impl<'a> World<'a> {
                 let mut writer = CapStringWriter::new(&mut label.0, alloc);
                 let formatted = self.write_id_label_fmt(&mut writer, id);
                 writer.finish()?;
-                formatted.map_err(|_| EcsError::InvalidSnapshot { reason: "component label formatting failed" })?;
+                if let Err(core::fmt::Error) = formatted {
+                    return Err(EcsError::InvalidSnapshot { reason: "component label formatting failed" }.into());
+                }
                 id_labels
                     .try_push(Value::Text(OwnString::try_from_str_in(label.0.as_str(), alloc)?))
                     .map_err(|r| ReflectError::Alloc(r.why))?;
             }
-            let _ = aobj.insert(
+            let _: Option<_> = aobj.insert(
                 OwnString::try_from_str_in("components", alloc)?,
                 Value::List(id_labels),
             );
-            let _ = aobj.insert(
+            let _: Option<_> = aobj.insert(
                 OwnString::try_from_str_in("entity_count", alloc)?,
                 Value::Int(Int::from_u64(u64::try_from(table.len()).unwrap_or(u64::MAX))),
             );
-            let _ = aobj.insert(
+            let _: Option<_> = aobj.insert(
                 OwnString::try_from_str_in("column_count", alloc)?,
                 Value::Int(Int::from_u64(u64::try_from(table.column_count()).unwrap_or(u64::MAX))),
             );
-            let _ = aobj.insert(
+            let _: Option<_> = aobj.insert(
                 OwnString::try_from_str_in("add_edges", alloc)?,
                 Value::Int(Int::from_u64(u64::try_from(table.add_edge_count()).unwrap_or(u64::MAX))),
             );
-            let _ = aobj.insert(
+            let _: Option<_> = aobj.insert(
                 OwnString::try_from_str_in("remove_edges", alloc)?,
                 Value::Int(Int::from_u64(
                     u64::try_from(table.remove_edge_count()).unwrap_or(u64::MAX),
@@ -5713,14 +5715,14 @@ impl<'a> World<'a> {
         }
 
         let mut root = Map::new_in(alloc);
-        let _ = root.insert(OwnString::try_from_str_in("stats", alloc)?, Value::Map(stats));
-        let _ = root.insert(OwnString::try_from_str_in("components", alloc)?, Value::List(comps));
-        let _ = root.insert(
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("stats", alloc)?, Value::Map(stats));
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("components", alloc)?, Value::List(comps));
+        let _: Option<_> = root.insert(
             OwnString::try_from_str_in("archetypes", alloc)?,
             Value::List(archetypes),
         );
-        let _ = root.insert(OwnString::try_from_str_in("entities", alloc)?, Value::List(entities));
-        let _ = root.insert(OwnString::try_from_str_in("prefabs", alloc)?, Value::List(prefabs));
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("entities", alloc)?, Value::List(entities));
+        let _: Option<_> = root.insert(OwnString::try_from_str_in("prefabs", alloc)?, Value::List(prefabs));
         Ok(Value::Map(root))
     }
 
@@ -5736,7 +5738,9 @@ impl<'a> World<'a> {
             let mut writer = CapStringWriter::new(&mut out.0, alloc);
             let formatted = write!(writer, "{entity}");
             writer.finish()?;
-            formatted.map_err(|_| EcsError::InvalidSnapshot { reason: "entity label formatting failed" })?;
+            if let Err(core::fmt::Error) = formatted {
+                return Err(EcsError::InvalidSnapshot { reason: "entity label formatting failed" });
+            }
             OwnString::try_from_str_in(out.0.as_str(), alloc).map_err(EcsError::Alloc)
         }
     }
@@ -5819,7 +5823,9 @@ impl<'a> World<'a> {
                 Ok(())
             })();
             w.finish()?;
-            formatted.map_err(|_| EcsError::InvalidSnapshot { reason: "tabular snapshot formatting failed" })?;
+            if let Err(core::fmt::Error) = formatted {
+                return Err(EcsError::InvalidSnapshot { reason: "tabular snapshot formatting failed" });
+            }
         }
         Ok(dismiss(out))
     }

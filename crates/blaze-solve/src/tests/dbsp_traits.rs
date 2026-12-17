@@ -3,11 +3,11 @@
 
 use blaze_own::Int as _;
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
-use std::string::String;
-use std::vec;
-use std::vec::Vec;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use blaze_own::DropWith;
 use blaze_sim::{Broken, Config, Tape, check, controls};

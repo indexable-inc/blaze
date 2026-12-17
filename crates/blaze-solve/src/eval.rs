@@ -990,7 +990,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             let def = ask.trait_def(reads, trait_)?;
             let v = crate::assembly::SmallTys::from_list(tys, args, self.alloc)?;
             for &sp in def.supertraits {
-                let p = crate::assembly::import_pred(tys, &mut self.scratch, def.portable, sp, &v)?;
+                let p = crate::assembly::import_pred(tys, &mut self.scratch, def.portable, sp, v.as_slice())?;
                 enqueue(tys, all, Clause { pred: p, bound: c.bound })?;
             }
         }
@@ -1586,7 +1586,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         if let Some((k, single_orig)) = key {
             if self.canon.orig.len() == usize::from(single_orig.is_some()) && self.plain.len() < MAX_PLAIN {
                 self.plain.try_reserve(1).map_err(SolveError::Allocation)?;
-                let _ = self.plain.insert(k, input);
+                let _previous: Option<_> = self.plain.insert(k, input);
             }
         }
         Ok(input)
@@ -1847,7 +1847,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         });
         swap_linear(&mut self.share_key, &mut words.0);
         if let Some(id) = id {
-            let _ = self.congruence_inputs.insert(input, id);
+            let _previous: Option<_> = self.congruence_inputs.insert(input, id);
         }
         id
     }
@@ -2005,7 +2005,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                         }
                         if let Some(input) = self.congruence_keys.remove(&loser) {
                             if !self.congruence_keys.contains_key(&winner) {
-                                let _ = self.congruence_keys.insert(winner, input);
+                                let _previous: Option<_> = self.congruence_keys.insert(winner, input);
                             }
                         }
                     }
@@ -2162,7 +2162,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         }
         if exact && Self::rewrite_answer(got) {
             if let Some(id) = canonical {
-                let _ = self.congruence_keys.insert(id, input);
+                let _previous: Option<_> = self.congruence_keys.insert(id, input);
             }
         }
         if rewritten {
@@ -2286,7 +2286,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                             && !matches!(r.question, Question::Opaque(_) | Question::OpaqueHidden(_) | Question::ConstHolds(..))
                             && self.share_verified.len() < MAX_PLAIN
                         {
-                            let _ = self.share_verified.insert(r.question, (d, cached_id));
+                            let _previous: Option<_> = self.share_verified.insert(r.question, (d, cached_id));
                         }
                         break;
                     }
@@ -2427,7 +2427,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 && ans.is_some_and(|ans| ans.certainty == Certainty::Yes && Responses::identity_words(ans.words))
             {
                 if let Some(id) = self.intern_goal_input(n.input) {
-                    let _ = self.congruence_keys.insert(id, n.input);
+                    let _previous: Option<_> = self.congruence_keys.insert(id, n.input);
                 }
             }
             match put {
@@ -3948,7 +3948,7 @@ fn host_effect_args<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, rec
     let first = normalized.as_mut_slice().first_mut()
         .ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
     *first = receiver;
-    cx.mk_list(&normalized)
+    cx.mk_list(normalized.as_slice())
 }
 
 fn assemble_host_effect<T: Tys, F: Facts>(
@@ -4096,12 +4096,12 @@ fn step_for_fields_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, conta
         }
         TyKind::Record(_, _, fields_list) => {
             let fields = cx.list_small(fields_list)?;
-            add_for_fields_goals(cx, trait_, args_after_self, &fields, false)?;
+            add_for_fields_goals(cx, trait_, args_after_self, fields.as_slice(), false)?;
             Ok(Step::Done(Certainty::Yes))
         }
         TyKind::Tuple(elems_list) => {
             let elems = cx.list_small(elems_list)?;
-            add_for_fields_goals(cx, trait_, args_after_self, &elems, false)?;
+            add_for_fields_goals(cx, trait_, args_after_self, elems.as_slice(), false)?;
             Ok(Step::Done(Certainty::Yes))
         }
         TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
@@ -4125,14 +4125,16 @@ fn add_for_fields_goals<T: Tys, F: Facts>(
     is_adt: bool,
 ) -> Result<(), Stop> {
     let rest = cx.list_small(args_after_self)?;
+    let rest = rest.as_slice();
     let len = rest.len().checked_add(1).ok_or(SolveError::Limit(Limit::Table))?;
     let mut args = crate::assembly::SmallTys::new_with_len(len, cx.alloc)?;
+    let args = args.as_mut_slice();
     let bad = || SolveError::Malformed(crate::error::bad_pred());
     let (_, tail) = args.split_first_mut().ok_or_else(bad)?;
-    tail.copy_from_slice(&rest);
+    tail.copy_from_slice(rest);
     for (i, &field_ty) in (0u32..).zip(fields.iter()) {
         *args.first_mut().ok_or_else(bad)? = field_ty;
-        let list = cx.mk_list(&args)?;
+        let list = cx.mk_list(args)?;
         let pred = Pred::Trait { trait_, args: list, polarity: Polarity::Positive };
         let reach = if is_adt { Reach::Field(i) } else { Reach::Element(i) };
         cx.add_from(GoalSource::ImplWhereBound, pred, reach)?;
@@ -4152,6 +4154,7 @@ fn const_holds<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cond: Def, args: cra
         return Ok(Step::Done(Certainty::Ambiguous));
     }
     let mut v = cx.list_small(args)?;
+    let v = v.as_mut_slice();
     let mut flags = 0u16;
     for t in v.iter_mut() {
         *t = cx.resolve_deep(*t)?;
@@ -4174,8 +4177,8 @@ fn const_holds<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cond: Def, args: cra
         });
         return Ok(if assumed { Step::Done(Certainty::Yes) } else { Step::No });
     }
-    let list = cx.mk_list(&v)?;
-    Ok(match cx.const_holds(cond, list, &v)? {
+    let list = cx.mk_list(v)?;
+    Ok(match cx.const_holds(cond, list, v)? {
         crate::facts::ConstHolds::True => Step::Done(Certainty::Yes),
         crate::facts::ConstHolds::False | crate::facts::ConstHolds::Error => Step::No,
     })

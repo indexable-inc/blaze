@@ -348,7 +348,7 @@ impl Format {
         let digits_text = ["f128", "f16", "f32", "f64"].iter().find_map(|s| text.strip_suffix(*s)).unwrap_or(text);
         let bytes = digits_text.as_bytes();
         // Source ranges are u32. All digit counts and signed exponents then fit i64.
-        u32::try_from(bytes.len()).map_err(|_| LitError::TooLarge)?;
+        u32::try_from(bytes.len()).map_err(LitError::from)?;
         if !bytes.first().is_some_and(u8::is_ascii_digit) {
             return Err(Refusal::Literal(LitError::NotThatKind));
         }
@@ -423,7 +423,7 @@ impl Format {
         }
         let (q, k, sticky) = with alloc = alloc { quotient(&mut d, e10) }?;
         // `|k|` is under 16,600 + 117 after the clamps above.
-        let e = i32::try_from(-k).map_err(|_| LitError::TooLarge)?;
+        let e = i32::try_from(-k).map_err(LitError::from)?;
         Ok(round_pack(self, false, q, e, sticky || tail))
     }
 }
@@ -524,7 +524,7 @@ const EXP_CAP: i64 = 5_000_000_000;
 fn quotient(n: &mut Big, e10: i64) -> Result<(u128, i64, bool), Refusal<'static>> using alloc: Alloc<'_> {
     let mut m = LinearGuard::new(Big::new(), move |b| b.limbs.drop_with(alloc));
     m.mul_add_small(1, 1)?;
-    let power = u32::try_from(e10.unsigned_abs()).map_err(|_| LitError::TooLarge)?;
+    let power = u32::try_from(e10.unsigned_abs()).map_err(LitError::from)?;
     if e10 >= 0 {
         n.mul_pow10(power)?;
     } else {
@@ -605,7 +605,7 @@ impl Big {
         match self.limbs.last() {
             None => Ok(0),
             Some(&top) => {
-                let count = u32::try_from(self.limbs.len()).map_err(|_| LitError::TooLarge)?;
+                let count = u32::try_from(self.limbs.len()).map_err(LitError::from)?;
                 Ok(i64::from(count) * 32 - i64::from(top.leading_zeros()))
             }
         }
@@ -626,7 +626,7 @@ impl Big {
             }
             self.push_carry(carry)?;
         }
-        let words = usize::try_from(n / 32).map_err(|_| LitError::TooLarge)?;
+        let words = usize::try_from(n / 32).map_err(LitError::from)?;
         if words != 0 {
             let old = self.limbs.len();
             let len = old.checked_add(words).ok_or(LitError::TooLarge)?;

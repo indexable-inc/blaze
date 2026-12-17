@@ -1,5 +1,7 @@
 {
   "crate": "blaze-ecs",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 3,
   "last_pr": 4098,
@@ -155,9 +157,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H193 moved explorer.rs and all of ui/** to blaze-ecs-explorer. Core exposes the public ECS APIs they use and has no dependency on Explorer. The WASM host imports the UI directly from blaze-ecs-explorer."
+    "notes": "H193 moved explorer.rs and all of ui/** to blaze-ecs-explorer. Core exposes the public ECS APIs they use and has no dependency on Explorer. The WASM host imports the UI directly from blaze-ecs-explorer. H464 edition readiness is true by static inspection."
   },
   "conclusions": [
+    "H464 static review. Kept explicit derives for Stage-0, typed insertion and removal results and handled fmt::Error after writer finalization at three #4296 sites. Reviewed world, observer and guard callers and teardown with no API mismatch found. edition_2026_11_ready = true.",
     "Core retains #![no_std] and #![forbid(unsafe_code)]; typed columns use safe typed storage and checked downcasts preserving alignment, ZST, and drop semantics (#3916).",
     "Exhausted u32::MAX entity generations are permanently retired against ABA (#3916).",
     "Snapshot replay is atomic via staged World construction and swap-on-success; v1 remains readable and v2 preserves custom OneOf scopes (#3916).",

@@ -62,7 +62,7 @@ impl MslTargetVersion {
 }
 
 /// Options controlling direct structured MSL/WGSL/SPIR-V emission.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct GpuEmitOpts<'a> {
     /// Entry-point function name override (if `None`, uses the AIR function's own name).
     pub entry_name: Option<&'a str>,
@@ -183,7 +183,7 @@ pub enum CoopBridgeOp {
 }
 
 /// One detected [`NodeKind::Tile`] matmul stage inside a chained AIR pipeline.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct CoopMatmulStage {
     pub tile_node: NodeId,
     pub m: u32,
@@ -208,7 +208,7 @@ impl CoopMatmulStage {
 
 /// Detected chained AIR matmul-bridge-matmul pipeline eligible for Metal 4.1 register-resident
 /// `cooperative_tensor` chaining (`is_compatible_as_left_input` + `get_left_input_cooperative_tensor`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq))]
 pub struct CoopMatmulChain {
     pub stage_count: usize,
     pub stages: [CoopMatmulStage; MAX_COOP_CHAIN_STAGES],

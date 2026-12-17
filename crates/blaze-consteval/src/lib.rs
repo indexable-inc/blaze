@@ -23,11 +23,7 @@
 #![feature(allocator_api)]
 #![forbid(unsafe_code)]
 
-// Only `machine`'s record builder names it (blaze-build's data form holds alloc's `Vec`); that
-// compiler is on the switch ledger's old side (tools/switches.txt, row 15) and goes with it.
 extern crate alloc;
-#[cfg(test)]
-extern crate std;
 
 /// The integer and float rules for constant evaluation on bits.
 pub mod arith;

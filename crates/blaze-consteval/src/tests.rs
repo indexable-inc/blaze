@@ -3,8 +3,8 @@
 //! evaluator to. Refused cases name their refusal. Then the property (the evaluator equals
 //! direct computation) and three planted-bug controls (rule 23).
 
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::string::String;
+use alloc::vec::Vec as AllocVec;
 
 use blaze_sim::{Broke, Config, Tape, control};
 use blaze_typeck::{ItemKey, PNode, PortableTys};
@@ -62,7 +62,7 @@ fn int(ty: &str, body: &str) -> Result<u128, String> {
 }
 
 fn eval_int(w: &mut World, name: &str) -> Result<u128, String> {
-    w.eval(name).map_err(|e| e.refusal).and_then(int_of).map_err(|e| std::format!("{e:?}"))
+    w.eval(name).map_err(|e| e.refusal).and_then(int_of).map_err(|e| alloc::format!("{e:?}"))
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn fixture_integer_width_is_checked() {
 fn refusal(w: &mut World, name: &str) -> String {
     match w.eval(name) {
         Ok(r) => panic!("`{name}` evaluated to {:?}, a refusal was expected", r),
-        Err(e) => std::format!("{:?}", e.refusal),
+        Err(e) => alloc::format!("{:?}", e.refusal),
     }
 }
 
@@ -105,7 +105,7 @@ const INTS: [(&str, u32, bool); 12] = [
 ];
 
 fn max_text(bits: u32, signed: bool) -> String {
-    if signed { std::format!("{}", (1u128 << (bits - 1)) - 1) } else { std::format!("{}", mask(u128::MAX, bits)) }
+    if signed { alloc::format!("{}", (1u128 << (bits - 1)) - 1) } else { alloc::format!("{}", mask(u128::MAX, bits)) }
 }
 
 /// The Reference, "Arithmetic and Logical Binary Operators" and "Overflow": integer
@@ -116,21 +116,21 @@ fn max_text(bits: u32, signed: bool) -> String {
 fn arithmetic_at_every_width() {
     for (ty, bits, signed) in INTS {
         let max = max_text(bits, signed);
-        assert_eq!(int(ty, &std::format!("{max} - 1 + 1")), Ok(mask(u128::MAX, if signed { bits - 1 } else { bits })), "{ty}: MAX - 1 + 1");
+        assert_eq!(int(ty, &alloc::format!("{max} - 1 + 1")), Ok(mask(u128::MAX, if signed { bits - 1 } else { bits })), "{ty}: MAX - 1 + 1");
         assert_eq!(int(ty, "7 * 6 - 2 / 2 % 5"), Ok(41), "{ty}: precedence");
-        assert_eq!(refused(ty, &std::format!("{max} + 1")), std::format!("{:?}", Refusal::Overflow { op: Op::Add }), "{ty}: MAX + 1");
-        assert_eq!(refused(ty, &std::format!("{max} * 2")), std::format!("{:?}", Refusal::Overflow { op: Op::Mul }), "{ty}: MAX * 2");
+        assert_eq!(refused(ty, &alloc::format!("{max} + 1")), alloc::format!("{:?}", Refusal::Overflow { op: Op::Add }), "{ty}: MAX + 1");
+        assert_eq!(refused(ty, &alloc::format!("{max} * 2")), alloc::format!("{:?}", Refusal::Overflow { op: Op::Mul }), "{ty}: MAX * 2");
         if signed {
-            let min = std::format!("(-{max} - 1)");
+            let min = alloc::format!("(-{max} - 1)");
             let want = if bits == 128 { i128::MIN } else { -(1i128 << (bits - 1)) };
             assert_eq!(int(ty, &min).map(|v| sext(v, bits)), Ok(want), "{ty}: MIN");
-            assert_eq!(refused(ty, &std::format!("{min} - 1")), std::format!("{:?}", Refusal::Overflow { op: Op::Sub }), "{ty}: MIN - 1");
-            assert_eq!(refused(ty, &std::format!("{min} / -1")), std::format!("{:?}", Refusal::Overflow { op: Op::Div }), "{ty}: MIN / -1");
-            assert_eq!(refused(ty, &std::format!("{min} % -1")), std::format!("{:?}", Refusal::Overflow { op: Op::Rem }), "{ty}: MIN % -1");
+            assert_eq!(refused(ty, &alloc::format!("{min} - 1")), alloc::format!("{:?}", Refusal::Overflow { op: Op::Sub }), "{ty}: MIN - 1");
+            assert_eq!(refused(ty, &alloc::format!("{min} / -1")), alloc::format!("{:?}", Refusal::Overflow { op: Op::Div }), "{ty}: MIN / -1");
+            assert_eq!(refused(ty, &alloc::format!("{min} % -1")), alloc::format!("{:?}", Refusal::Overflow { op: Op::Rem }), "{ty}: MIN % -1");
             assert_eq!(int(ty, "-7 / 2").map(|v| sext(v, bits)), Ok(-3), "{ty}: division truncates toward zero");
             assert_eq!(int(ty, "-7 % 2").map(|v| sext(v, bits)), Ok(-1), "{ty}: the remainder has the dividend's sign");
         } else {
-            assert_eq!(refused(ty, "0 - 1"), std::format!("{:?}", Refusal::Overflow { op: Op::Sub }), "{ty}: 0 - 1");
+            assert_eq!(refused(ty, "0 - 1"), alloc::format!("{:?}", Refusal::Overflow { op: Op::Sub }), "{ty}: 0 - 1");
         }
     }
 }
@@ -145,7 +145,7 @@ fn negation() {
     w.konst("M", "i8", "-128");
     w.konst("C", "i8", "-M");
     w.build();
-    assert_eq!(refusal(&mut w, "C"), std::format!("{:?}", Refusal::Overflow { op: Op::Neg }));
+    assert_eq!(refusal(&mut w, "C"), alloc::format!("{:?}", Refusal::Overflow { op: Op::Neg }));
 }
 
 /// core's `wrapping_*`, `*_with_overflow`, `rotate_left`, `ctpop`, `bswap` and
@@ -154,7 +154,7 @@ fn negation() {
 fn wrapping_and_bit_operations() {
     assert_eq!(int("u8", "wrapping_add(250u8, 10u8)"), Ok(4));
     assert_eq!(int("i8", "wrapping_sub(-128i8, 1i8)").map(|v| sext(v, 8)), Ok(127));
-    assert_eq!(int("u16", "wrapping_mul(300u16, 300u16)"), Ok((300u32 * 300 % 65536) as u128));
+    assert_eq!(int("u16", "wrapping_mul(300u16, 300u16)"), Ok(u128::from(300u32 * 300 % 65536)));
     assert_eq!(int("u32", "rotate_left(0x8000_0001u32, 4u32)"), Ok(0x18));
     assert_eq!(int("u64", "ctpop(0xF0F0u64)"), Ok(8));
     assert_eq!(int("u32", "bswap(0x1122_3344u32)"), Ok(0x4433_2211));
@@ -175,8 +175,8 @@ fn nonzero_bit_counts() {
     assert_eq!(int("u8", "cttz_nonzero(0b0011_1000u8)"), Ok(3));
     assert_eq!(int("u64", "ctlz_nonzero(1u64)"), Ok(63));
     assert_eq!(int("u128", "cttz_nonzero(1u128 << 100)"), Ok(100));
-    assert_eq!(refused("u32", "ctlz_nonzero(0u32)"), std::format!("{:?}", Refusal::NonzeroOnZero { name: "ctlz_nonzero" }));
-    assert_eq!(refused("u16", "cttz_nonzero(0u16)"), std::format!("{:?}", Refusal::NonzeroOnZero { name: "cttz_nonzero" }));
+    assert_eq!(refused("u32", "ctlz_nonzero(0u32)"), alloc::format!("{:?}", Refusal::NonzeroOnZero { name: "ctlz_nonzero" }));
+    assert_eq!(refused("u16", "cttz_nonzero(0u16)"), alloc::format!("{:?}", Refusal::NonzeroOnZero { name: "cttz_nonzero" }));
     assert_eq!(int("u32", "ctlz(0u32)"), Ok(32));
 }
 
@@ -185,11 +185,11 @@ fn nonzero_bit_counts() {
 #[test]
 fn shifts_and_division_by_zero() {
     assert_eq!(int("u32", "1u32 << 31"), Ok(1 << 31));
-    assert_eq!(refused("u32", "1u32 << 32"), std::format!("{:?}", Refusal::ShiftTooFar { amount: 32, bits: 32 }));
-    assert_eq!(refused("i64", "1i64 >> -1i32"), std::format!("{:?}", Refusal::ShiftTooFar { amount: -1, bits: 64 }));
+    assert_eq!(refused("u32", "1u32 << 32"), alloc::format!("{:?}", Refusal::ShiftTooFar { amount: 32, bits: 32 }));
+    assert_eq!(refused("i64", "1i64 >> -1i32"), alloc::format!("{:?}", Refusal::ShiftTooFar { amount: -1, bits: 64 }));
     assert_eq!(int("i16", "-16i16 >> 2").map(|v| sext(v, 16)), Ok(-4), "`>>` of a signed integer is arithmetic");
-    assert_eq!(refused("u8", "1u8 / 0"), std::format!("{:?}", Refusal::DivByZero));
-    assert_eq!(refused("i32", "5i32 % 0"), std::format!("{:?}", Refusal::RemByZero));
+    assert_eq!(refused("u8", "1u8 / 0"), alloc::format!("{:?}", Refusal::DivByZero));
+    assert_eq!(refused("i32", "5i32 % 0"), alloc::format!("{:?}", Refusal::RemByZero));
 }
 
 /// The pinned core's `HALF_USIZE` (library/core/src/num/niche_types.rs:113 "const HALF_USIZE:
@@ -220,7 +220,7 @@ fn half_usize_is_usize_max_shifted_right_once() {
     assert_eq!(eval_int(&mut w, "MAX"), Ok(18_446_744_073_709_551_615));
     assert_eq!(eval_int(&mut w, "HALF_USIZE"), Ok(9_223_372_036_854_775_807));
     assert_eq!(eval_int(&mut w, "HALF_USIZE_MINUS_ONE"), Ok(9_223_372_036_854_775_806));
-    assert_eq!(refusal(&mut w, "PAST"), std::format!("{:?}", Refusal::Overflow { op: Op::Add }));
+    assert_eq!(refusal(&mut w, "PAST"), alloc::format!("{:?}", Refusal::Overflow { op: Op::Add }));
     // At a signed width: `!0` at `i8` is -1 (eight one bits); `<< 7` keeps the low eight bits
     // of the shifted value: 0x80, which is `i8::MIN` (-128).
     assert_eq!(eval_int(&mut w, "I8_MIN").map(|v| sext(v, 8)), Ok(-128));
@@ -348,7 +348,7 @@ fn aggregates_built_and_read() {
     assert_eq!(eval_int(&mut w, "E"), Ok(9));
     assert_eq!(eval_int(&mut w, "G"), Ok(4));
     assert_eq!(eval_int(&mut w, "F"), Ok(42));
-    assert_eq!(refusal(&mut w, "O"), std::format!("{:?}", Refusal::IndexOutOfBounds { index: 2, len: 2 }));
+    assert_eq!(refusal(&mut w, "O"), alloc::format!("{:?}", Refusal::IndexOutOfBounds { index: 2, len: 2 }));
     let ps = w.eval("PS").expect("PS");
     assert_eq!(ps.data.allocs[0].bytes.as_slice(), &[0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0], "a struct's record is its bytes in layout order");
 }
@@ -365,7 +365,7 @@ fn cold_table_reads_each_taken_constant_once_after_its_miss() {
     w.build();
     let cold = w.eval("TABLE").expect("cold table");
     assert_eq!(cold.data.allocs[0].bytes.as_slice(), &[1, 2, 3, 4, 3]);
-    let reads: StdVec<_> = cold.reads.iter().copied().collect();
+    let reads: AllocVec<_> = cold.reads.iter().copied().collect();
     assert_eq!(w.records(), 5, "the untaken branch must stay cold");
     assert_eq!(w.record_lookups.get(), 8, "one miss and one hit per distinct dependency");
     // Keep only the dependencies warm. The fixture returns the first stored
@@ -443,12 +443,12 @@ fn c_string_literals_end_in_one_nul() {
         assert_eq!(r.data.allocs.len(), 2, "{name}: the pointer and its bytes");
         assert_eq!(r.data.allocs[1].bytes.as_slice(), want, "{name}");
         let len = u64::from_le_bytes(r.data.allocs[0].bytes[8..16].try_into().expect("a wide pointer"));
-        assert_eq!(len, want.len() as u64, "{name}: the metadata counts the NUL");
+        assert_eq!(len, crate::host_count(want.len()), "{name}: the metadata counts the NUL");
     }
     let e = w.eval("N").expect_err("an interior NUL");
     assert_eq!(e.refusal, Refusal::Literal(crate::LitError::InteriorNul { at: 3 }));
     let at = e.at.expect("the literal's range");
-    assert_eq!(at.range.end - at.range.start, "c\"a\\0b\"".len() as u32, "{at:?}");
+    assert_eq!(crate::host_index(at.range.end - at.range.start), "c\"a\\0b\"".len(), "{at:?}");
 }
 
 /// The Reference, "Constant evaluation": calls to `const fn`s are evaluated, recursion
@@ -470,10 +470,10 @@ fn const_fn_recursion_up_to_the_bound() {
     w.limits.steps = 200_000;
     w.build();
     assert_eq!(eval_int(&mut w, "F20"), Ok(2_432_902_008_176_640_000));
-    assert_eq!(eval_int(&mut w, "F21"), Err(std::format!("{:?}", Refusal::Overflow { op: Op::Mul })), "21! overflows u64");
+    assert_eq!(eval_int(&mut w, "F21"), Err(alloc::format!("{:?}", Refusal::Overflow { op: Op::Mul })), "21! overflows u64");
     assert_eq!(eval_int(&mut w, "D500"), Ok(0));
-    assert_eq!(eval_int(&mut w, "D600"), Err(std::format!("{:?}", Refusal::CallDepth { limit: 512 })));
-    assert_eq!(eval_int(&mut w, "SPIN"), Err(std::format!("{:?}", Refusal::StepLimit { limit: 200_000 })));
+    assert_eq!(eval_int(&mut w, "D600"), Err(alloc::format!("{:?}", Refusal::CallDepth { limit: 512 })));
+    assert_eq!(eval_int(&mut w, "SPIN"), Err(alloc::format!("{:?}", Refusal::StepLimit { limit: 200_000 })));
     assert_eq!(eval_int(&mut w, "FIB"), Ok(2_880_067_194_370_816_120));
     let e = w.eval("SPIN").expect_err("spin");
     assert_eq!(e.constant, w.key("SPIN"), "the refusal names the constant");
@@ -493,7 +493,7 @@ fn const_param_is_the_instance_argument() {
     w.generic_konst("WIDE", "usize", ("CAP", "usize"), "if CAP > 8 { CAP * 2 } else { 0 }");
     w.build();
     let at = |w: &mut World, name: &str, cap: u64| {
-        w.eval_at(name, &[cap]).map_err(|e| e.refusal).and_then(int_of).map_err(|e| std::format!("{e:?}"))
+        w.eval_at(name, &[cap]).map_err(|e| e.refusal).and_then(int_of).map_err(|e| alloc::format!("{e:?}"))
     };
     assert_eq!(at(&mut w, "LAP", 31), Ok(32));
     assert_eq!(at(&mut w, "LAP", 7), Ok(8), "another instance, another value");
@@ -543,7 +543,7 @@ fn pointers_compare_only_when_certain() {
     for (name, _, want) in cases {
         assert_eq!(eval_int(&mut w, name), Ok(want), "{name}");
     }
-    assert_eq!(refusal(&mut w, "EQ"), std::format!("{:?}", Refusal::PointerCompare));
+    assert_eq!(refusal(&mut w, "EQ"), alloc::format!("{:?}", Refusal::PointerCompare));
 }
 
 /// Rule 18: each hostile constant stops by its own bound, under the default limits but the
@@ -561,18 +561,18 @@ fn hostile_constants_stop_by_their_bound() {
     w.limits.steps = 1_000_000;
     w.build();
     let cases = [
-        ("INF_REC", std::format!("{:?}", Refusal::CallDepth { limit: Limits::DEFAULT.depth })),
-        ("INF_LOOP", std::format!("{:?}", Refusal::StepLimit { limit: 1_000_000 })),
-        ("HUGE", std::format!("{:?}", Refusal::MemoryLimit { limit: Limits::DEFAULT.memory })),
+        ("INF_REC", alloc::format!("{:?}", Refusal::CallDepth { limit: Limits::DEFAULT.depth })),
+        ("INF_LOOP", alloc::format!("{:?}", Refusal::StepLimit { limit: 1_000_000 })),
+        ("HUGE", alloc::format!("{:?}", Refusal::MemoryLimit { limit: Limits::DEFAULT.memory })),
     ];
     for (name, want) in cases {
         let e = w.eval(name).expect_err(name);
-        assert_eq!(std::format!("{:?}", e.refusal), want, "{name}");
+        assert_eq!(alloc::format!("{:?}", e.refusal), want, "{name}");
         assert_eq!(e.constant, w.key(name), "{name}: the refusal names the constant");
     }
     let me = w.key("SELF_REF");
     let e = w.eval("SELF_REF").expect_err("SELF_REF");
-    assert_eq!(std::format!("{:?}", e.refusal), std::format!("{:?}", Refusal::Cycle { chain: { let mut v = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc()); v.extend_from_slice(&[me, me]); v } }));
+    assert_eq!(alloc::format!("{:?}", e.refusal), alloc::format!("{:?}", Refusal::Cycle { chain: { let mut v = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc()); v.extend_from_slice(&[me, me]); v } }));
     assert_eq!(e.constant, me);
 }
 
@@ -592,7 +592,7 @@ fn static_table_built_by_a_loop() {
     let bytes = rec.data.allocs[0].bytes.as_slice();
     let mut want = [0u32; 256];
     for (i, slot) in want.iter_mut().enumerate() {
-        let mut c = i as u32;
+        let mut c = u32::try_from(i).expect("CRC table index");
         for _ in 0..8 {
             c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
         }
@@ -637,7 +637,7 @@ fn a_static_is_written_in_place_exactly_where_its_type_is_not_freeze() {
         w.build();
         w
     };
-    let marks = |w: &mut World, name: &str| -> StdVec<bool> { w.eval(name).expect(name).data.allocs.iter().map(|a| a.mutable).collect() };
+    let marks = |w: &mut World, name: &str| -> AllocVec<bool> { w.eval(name).expect(name).data.allocs.iter().map(|a| a.mutable).collect() };
     let mut w = build(true);
     let want: [(&str, &[bool]); 9] = [
         ("A", &[true]),
@@ -682,11 +682,11 @@ fn discriminants() {
     let d = |w: &World, adt, v| match eval_discriminant(w, &layouts, adt, v, alloc) {
         Ok(Answer::Done(d)) => Ok(d),
         Ok(Answer::Need(n)) => panic!("need {n:?}"),
-        Err(e) => Err(std::format!("{:?}", e.refusal)),
+        Err(e) => Err(alloc::format!("{:?}", e.refusal)),
     };
     assert_eq!([d(&w, e, 0), d(&w, e, 1), d(&w, e, 2), d(&w, e, 3)], [Ok(-2), Ok(-1), Ok(10), Ok(11)]);
     assert_eq!([d(&w, plain, 0), d(&w, plain, 1), d(&w, plain, 2)], [Ok(0), Ok(1), Ok(2)]);
-    assert_eq!(d(&w, over, 1), Err(std::format!("{:?}", Refusal::DiscriminantOverflow { variant: 1 })));
+    assert_eq!(d(&w, over, 1), Err(alloc::format!("{:?}", Refusal::DiscriminantOverflow { variant: 1 })));
     assert_eq!(eval_int(&mut w, "CB").map(|v| sext(v, 32)), Ok(-1));
     assert_eq!(eval_int(&mut w, "CD"), Ok(11));
     assert_eq!(eval_int(&mut w, "PZ"), Ok(2));
@@ -807,8 +807,8 @@ fn panic_in_a_constant() {
     assert!(matches!(parts.as_slice(), [PanicPart::Str(s)] if s.as_slice() == b"bad value"), "{parts:?}");
     assert_eq!(e.constant, w.key("C"));
     let at = e.at.expect("the panic's place");
-    let text = std::format!("const C: u8 = {body};");
-    assert_eq!(&text[at.range.start as usize..at.range.end as usize], "panic_display(\"bad value\")", "item-relative");
+    let text = alloc::format!("const C: u8 = {body};");
+    assert_eq!(&text[crate::host_index(at.range.start)..crate::host_index(at.range.end)], "panic_display(\"bad value\")", "item-relative");
     // A panic in a const fn: the finding names the constant asked for, and the place is in
     // the fn's own item.
     let e = w.eval("D").expect_err("panics");
@@ -844,22 +844,22 @@ fn refused_by_name() {
     w.konst("MEM", "[u64; 1000000]", "[0u64; 1000000]");
     w.build();
     let nc = w.key("not_const");
-    assert_eq!(refusal(&mut w, "NC"), std::format!("{:?}", Refusal::NotConstFn { item: nc }));
+    assert_eq!(refusal(&mut w, "NC"), alloc::format!("{:?}", Refusal::NotConstFn { item: nc }));
     let sm = w.key("SM");
-    assert_eq!(refusal(&mut w, "RSM"), std::format!("{:?}", Refusal::MutableStatic { item: sm }));
-    assert_eq!(refusal(&mut w, "PC"), std::format!("{:?}", Refusal::PointerCompare));
-    assert_eq!(refusal(&mut w, "PI"), std::format!("{:?}", Refusal::PointerAsInt));
+    assert_eq!(refusal(&mut w, "RSM"), alloc::format!("{:?}", Refusal::MutableStatic { item: sm }));
+    assert_eq!(refusal(&mut w, "PC"), alloc::format!("{:?}", Refusal::PointerCompare));
+    assert_eq!(refusal(&mut w, "PI"), alloc::format!("{:?}", Refusal::PointerAsInt));
     // repr(Rust) as blaze-build lays it out: `b: u16` at 0, `a: u8` at 2, padding at 3.
-    assert_eq!(refusal(&mut w, "UN"), std::format!("{:?}", Refusal::Uninit { offset: 3 }));
-    assert_eq!(refusal(&mut w, "DG"), std::format!("{:?}", Refusal::Dangling));
-    assert_eq!(refusal(&mut w, "IP"), std::format!("{:?}", Refusal::IntAsPointer));
-    assert_eq!(refusal(&mut w, "TS"), std::format!("{:?}", Refusal::TransmuteSize { from: 1, to: 2 }));
-    assert_eq!(refusal(&mut w, "IB"), std::format!("{:?}", Refusal::InvalidBool { value: 2 }));
-    assert_eq!(refusal(&mut w, "IC"), std::format!("{:?}", Refusal::InvalidChar { value: 0xD800 }));
+    assert_eq!(refusal(&mut w, "UN"), alloc::format!("{:?}", Refusal::Uninit { offset: 3 }));
+    assert_eq!(refusal(&mut w, "DG"), alloc::format!("{:?}", Refusal::Dangling));
+    assert_eq!(refusal(&mut w, "IP"), alloc::format!("{:?}", Refusal::IntAsPointer));
+    assert_eq!(refusal(&mut w, "TS"), alloc::format!("{:?}", Refusal::TransmuteSize { from: 1, to: 2 }));
+    assert_eq!(refusal(&mut w, "IB"), alloc::format!("{:?}", Refusal::InvalidBool { value: 2 }));
+    assert_eq!(refusal(&mut w, "IC"), alloc::format!("{:?}", Refusal::InvalidChar { value: 0xD800 }));
     let (c1, c2) = (w.key("CY1"), w.key("CY2"));
-    assert_eq!(refusal(&mut w, "CY1"), std::format!("{:?}", Refusal::Cycle { chain: { let mut v = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc()); v.extend_from_slice(&[c1, c2, c1]); v } }));
+    assert_eq!(refusal(&mut w, "CY1"), alloc::format!("{:?}", Refusal::Cycle { chain: { let mut v = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc()); v.extend_from_slice(&[c1, c2, c1]); v } }));
     w.limits.memory = 1 << 20;
-    assert_eq!(refusal(&mut w, "MEM"), std::format!("{:?}", Refusal::MemoryLimit { limit: 1 << 20 }));
+    assert_eq!(refusal(&mut w, "MEM"), alloc::format!("{:?}", Refusal::MemoryLimit { limit: 1 << 20 }));
 }
 
 /// `size_of` and `align_of` answer from the layout; `transmute` of plain data reinterprets
@@ -1007,7 +1007,7 @@ fn hosted_hello_constants() {
     assert_eq!(name.data.allocs[1].bytes.as_slice(), b"everything", "`<Io as Grant>::KIND.name()`");
     let manifest = w.eval("MANIFEST").expect("MANIFEST");
     assert_eq!(&manifest.data.allocs[0].bytes[8..], &[1, 0, 0, 0, 0, 0, 0, 0], "one parameter");
-    let message = |w: &mut World, name: &str| -> StdVec<u8> {
+    let message = |w: &mut World, name: &str| -> AllocVec<u8> {
         let e = w.eval(name).expect_err("panics");
         let Refusal::Panic { parts } = &e.refusal else { panic!("{:?}", e.refusal) };
         let [PanicPart::Str(s)] = parts.as_slice() else { panic!("{parts:?}") };
@@ -1040,10 +1040,10 @@ fn emitted_code_reads_constants_back() {
     w.konst("ES", "[E; 4]", "[E::A, E::C, E::B, E::A]");
     w.konst("R", "&(u16, &[u8])", "&(5, &[1, 2, 3])");
     w.build();
-    let cases: [(&str, &str, StdVec<u64>); 3] = [
-        ("M", "Mixed", std::vec![7, 0x1122_3344_5566_7788, 0xBEEF, 2, u64::from(b'h'), u64::from(b'i')]),
-        ("ES", "[E; 4]", std::vec![3, 10, 4, 3]),
-        ("R", "&(u16, &[u8])", std::vec![5, 3, 1, 2, 3]),
+    let cases: [(&str, &str, AllocVec<u64>); 3] = [
+        ("M", "Mixed", alloc::vec![7, 0x1122_3344_5566_7788, 0xBEEF, 2, u64::from(b'h'), u64::from(b'i')]),
+        ("ES", "[E; 4]", alloc::vec![3, 10, 4, 3]),
+        ("R", "&(u16, &[u8])", alloc::vec![5, 3, 1, 2, 3]),
     ];
     for (name, ty, want) in cases {
         let t = w.ty(ty);
@@ -1063,7 +1063,7 @@ fn records_are_deterministic() {
         w.konst("R", "&[u8]", "&A");
         w.build();
         let r = w.eval("R").expect("R");
-        (r.key, std::format!("{r:?}"), r.reads.len())
+        (r.key, alloc::format!("{r:?}"), r.reads.len())
     };
     let (a, b) = (build(), build());
     assert_eq!(a, b);
@@ -1089,9 +1089,9 @@ fn draw(tape: &Tape) -> Case {
     let op = *tape.pick(&OPS, "op").expect("ops");
     let operand = |label| {
         let v = match tape.below(4, label) {
-            0 => tape.below(8, label) as u128,
-            1 => mask(u128::MAX, bits) - tape.below(4, label) as u128,
-            2 => mask((1u128 << (bits - 1)).wrapping_add(tape.below(3, label) as u128).wrapping_sub(1), bits),
+            0 => u128::from(tape.below(8, label)),
+            1 => mask(u128::MAX, bits) - u128::from(tape.below(4, label)),
+            2 => mask((1u128 << (bits - 1)).wrapping_add(u128::from(tape.below(3, label))).wrapping_sub(1), bits),
             _ => mask(u128::from(tape.next_u64(label)) | u128::from(tape.next_u64(label)) << 64, bits),
         };
         if op == "<<" || op == ">>" { v % u128::from(bits + 2) } else { v }
@@ -1103,50 +1103,65 @@ fn written(v: u128, bits: u32, signed: bool) -> String {
     if signed && sext(v, bits) < 0 {
         // The minimum has no positive literal of its type: written as `-MAX - 1`.
         let m = sext(v, bits);
-        if m == if bits >= 128 { i128::MIN } else { -(1i128 << (bits - 1)) } { std::format!("({} - 1)", m + 1) } else { std::format!("({m})") }
+        if m == if bits >= 128 { i128::MIN } else { -(1i128 << (bits - 1)) } { alloc::format!("({} - 1)", m + 1) } else { alloc::format!("({m})") }
     } else {
-        std::format!("{v}")
+        alloc::format!("{v}")
     }
 }
 
-/// The direct computation: the host's checked arithmetic on the type.
+/// Compute in the host's widest type, then reject arithmetic overflow at
+/// the target width. Shifts truncate the result and check only the count.
 fn direct(c: &Case) -> Option<u128> {
-    macro_rules! host {
-        ($t:ty) => {{
-            let (a, b) = (c.a as $t, c.b as $t);
-            let r: Option<$t> = match c.op {
-                "+" => a.checked_add(b),
-                "-" => a.checked_sub(b),
-                "*" => a.checked_mul(b),
-                "/" => a.checked_div(b),
-                "%" => a.checked_rem(b),
-                "<<" => a.checked_shl(c.b as u32).filter(|_| c.b < u128::from(c.bits)),
-                ">>" => a.checked_shr(c.b as u32).filter(|_| c.b < u128::from(c.bits)),
-                "&" => Some(a & b),
-                "|" => Some(a | b),
-                _ => Some(a ^ b),
-            };
-            r.map(|r| mask(r as u128, c.bits))
-        }};
+    let max = u128::MAX >> (128 - c.bits);
+    let (a, b) = (c.a & max, c.b & max);
+    let bits = |v: i128| u128::from_ne_bytes(v.to_ne_bytes()) & max;
+    // Sign-extend independently of the evaluator's shift-based sext.
+    let signed = |v: u128| {
+        let extended = if v > max / 2 { v | !max } else { v };
+        i128::from_ne_bytes(extended.to_ne_bytes())
+    };
+    match c.op {
+        "&" => return Some(a & b),
+        "|" => return Some(a | b),
+        "^" => return Some(a ^ b),
+        "<<" | ">>" if c.b >= u128::from(c.bits) => return None,
+        "<<" => return Some((a << c.b) & max),
+        ">>" if c.signed => return Some(bits(signed(a) >> c.b)),
+        ">>" => return Some(a >> c.b),
+        _ => {}
     }
-    match c.ty {
-        "i8" => host!(i8),
-        "i16" => host!(i16),
-        "i32" => host!(i32),
-        "i64" | "isize" => host!(i64),
-        "i128" => host!(i128),
-        "u8" => host!(u8),
-        "u16" => host!(u16),
-        "u32" => host!(u32),
-        "u64" | "usize" => host!(u64),
-        _ => host!(u128),
+    if c.signed {
+        let (a, b) = (signed(a), signed(b));
+        let min = i128::MIN >> (128 - c.bits);
+        let value = match c.op {
+            "+" => a.checked_add(b),
+            "-" => a.checked_sub(b),
+            "*" => a.checked_mul(b),
+            "/" => a.checked_div(b),
+            // MIN % -1 overflows even though its mathematical result is zero.
+            "%" if a == min && b == -1 => None,
+            "%" => a.checked_rem(b),
+            _ => panic!("unknown operator"),
+        }?;
+        let max = i128::MAX >> (128 - c.bits);
+        (min..=max).contains(&value).then(|| bits(value))
+    } else {
+        let value = match c.op {
+            "+" => a.checked_add(b),
+            "-" => a.checked_sub(b),
+            "*" => a.checked_mul(b),
+            "/" => a.checked_div(b),
+            "%" => a.checked_rem(b),
+            _ => panic!("unknown operator"),
+        }?;
+        (value <= max).then_some(value)
     }
 }
 
 fn case_text(c: &Case) -> String {
     let rhs_ty = if c.op == "<<" || c.op == ">>" { "u32" } else { c.ty };
-    let b = if rhs_ty == "u32" { std::format!("{}", c.b) } else { written(c.b, c.bits, c.signed) };
-    std::format!("{{ let a: {} = {}; let b: {rhs_ty} = {b}; a {} b }}", c.ty, written(c.a, c.bits, c.signed), c.op)
+    let b = if rhs_ty == "u32" { alloc::format!("{}", c.b) } else { written(c.b, c.bits, c.signed) };
+    alloc::format!("{{ let a: {} = {}; let b: {rhs_ty} = {b}; a {} b }}", c.ty, written(c.a, c.bits, c.signed), c.op)
 }
 
 fn eval_case(c: &Case, plant: Plant) -> Result<u128, String> {
@@ -1158,9 +1173,9 @@ fn eval_case(c: &Case, plant: Plant) -> Result<u128, String> {
     let mut layout = Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
     match value_of_planted(&w, &mut layout, &mut codes, k, &mut ground, plant, alloc) {
-        Ok(Answer::Done(r)) => int_of(&r).map_err(|e| std::format!("{e:?}")),
-        Ok(Answer::Need(n)) => Err(std::format!("need {n:?}")),
-        Err(ConstError { refusal, .. }) => Err(std::format!("{refusal:?}")),
+        Ok(Answer::Done(r)) => int_of(&r).map_err(|e| alloc::format!("{e:?}")),
+        Ok(Answer::Need(n)) => Err(alloc::format!("need {n:?}")),
+        Err(ConstError { refusal, .. }) => Err(alloc::format!("{refusal:?}")),
     }
 }
 
@@ -1172,9 +1187,9 @@ fn arithmetic_oracle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     match (got, want) {
         (Ok(g), Some(w)) if g == w => Ok(()),
         (Err(_), None) => Ok(()),
-        (Ok(g), None) => Err(Broke::Oracle(std::format!("an overflow answered {g:#x} where the language makes it an error: {}", case_text(&c)))),
+        (Ok(g), None) => Err(Broke::Oracle(alloc::format!("an overflow answered {g:#x} where the language makes it an error: {}", case_text(&c)))),
         (got @ (Ok(_) | Err(_)), want @ Some(_)) => {
-            Err(Broke::Oracle(std::format!("the evaluator differs from direct computation: {got:?} against {want:?}: {}", case_text(&c))))
+            Err(Broke::Oracle(alloc::format!("the evaluator differs from direct computation: {got:?} against {want:?}: {}", case_text(&c))))
         }
     }
 }
@@ -1199,13 +1214,13 @@ fn control_overflow_that_wraps_is_caught() {
 fn control_pointer_comparison_answered_is_caught() {
     control(Config::cases(40), Plant::None, Plant::ComparePointers, "pointer comparison answered", |tape, plant| {
         let mut w = world();
-        let n = tape.below(3, "statics") as usize + 2;
+        let n = tape.below(3, "statics") + 2;
         for i in 0..n {
-            w.konst(&std::format!("K{i}"), "u8", &std::format!("{i}"));
+            w.konst(&alloc::format!("K{i}"), "u8", &alloc::format!("{i}"));
         }
-        let (i, j) = (tape.below(n as u64, "i"), tape.below(n as u64, "j"));
+        let (i, j) = (tape.below(n, "i"), tape.below(n, "j"));
         let op = *tape.pick(&["==", "!=", "<"], "op").expect("op");
-        let k = w.konst("C", "bool", &std::format!("(&K{i} as *const u8) {op} (&K{j} as *const u8)"));
+        let k = w.konst("C", "bool", &alloc::format!("(&K{i} as *const u8) {op} (&K{j} as *const u8)"));
         w.build();
         let alloc = blaze_own::testing::heap().alloc();
         let mut ground = PortableTys::new_in(alloc);
@@ -1213,12 +1228,12 @@ fn control_pointer_comparison_answered_is_caught() {
         let mut codes = Codes::new_in(alloc);
         // The two constants' records first.
         for i in 0..n {
-            w.eval(&std::format!("K{i}")).map_err(|e| Broke::Harness(std::format!("{e}")))?;
+            w.eval(&alloc::format!("K{i}")).map_err(|e| Broke::Harness(alloc::format!("{e}")))?;
         }
         match value_of_planted(&w, &mut layout, &mut codes, k, &mut ground, plant, alloc) {
             Err(ConstError { refusal: Refusal::PointerCompare, .. }) => Ok(()),
-            Ok(Answer::Done(r)) => Err(Broke::Oracle(std::format!("pointer comparison answered {:?}", int_of(&r)))),
-            other @ (Ok(Answer::Need(_)) | Err(_)) => Err(Broke::Harness(std::format!("{other:?}"))),
+            Ok(Answer::Done(r)) => Err(Broke::Oracle(alloc::format!("pointer comparison answered {:?}", int_of(&r)))),
+            other @ (Ok(Answer::Need(_)) | Err(_)) => Err(Broke::Harness(alloc::format!("{other:?}"))),
         }
     });
 }
@@ -1229,32 +1244,32 @@ fn control_pointer_comparison_answered_is_caught() {
 fn control_discriminant_of_the_wrong_variant_is_caught() {
     control(Config::cases(60), Plant::None, Plant::DiscriminantOffByOne, "wrong discriminant", |tape, plant| {
         let mut w = world();
-        let n = tape.below(5, "variants") as usize + 1;
-        let mut model = StdVec::new();
-        let mut texts: StdVec<(String, Option<String>)> = StdVec::new();
+        let n = tape.below(5, "variants") + 1;
+        let mut model = AllocVec::new();
+        let mut texts: AllocVec<(String, Option<String>)> = AllocVec::new();
         let mut next: i128 = 0;
         for v in 0..n {
-            let explicit = tape.coin("explicit").then(|| tape.below(41, "value") as i128 - 20);
+            let explicit = tape.coin("explicit").then(|| i128::from(tape.below(41, "value")) - 20);
             let d = explicit.unwrap_or(next);
             model.push(d);
             next = d + 1;
-            texts.push((std::format!("V{v}"), explicit.map(|e| std::format!("{e}"))));
+            texts.push((alloc::format!("V{v}"), explicit.map(|e| alloc::format!("{e}"))));
         }
-        let shaped: StdVec<(&str, &[&str], Option<&str>)> = texts.iter().map(|(n, d)| (n.as_str(), &[] as &[&str], d.as_deref())).collect();
+        let shaped: AllocVec<(&str, &[&str], Option<&str>)> = texts.iter().map(|(n, d)| (n.as_str(), &[] as &[&str], d.as_deref())).collect();
         let e = w.enum_("E", Some("i32"), &shaped);
         w.build();
         for (v, (_, d)) in texts.iter().enumerate() {
             if d.is_some() {
-                w.eval(&std::format!("E_V{v}_DISC")).map_err(|e| Broke::Harness(std::format!("{e}")))?;
+                w.eval(&alloc::format!("E_V{v}_DISC")).map_err(|e| Broke::Harness(alloc::format!("{e}")))?;
             }
         }
         let alloc = blaze_own::testing::heap().alloc();
         let layouts = Layouts::new_in(alloc);
         for (v, &want) in model.iter().enumerate() {
-            match discriminant_with_plant(&w, &layouts, e, v as u32, plant, alloc) {
+            match discriminant_with_plant(&w, &layouts, e, u32::try_from(v).expect("variant index"), plant, alloc) {
                 Ok(Answer::Done(got)) if got == want => {}
-                Ok(Answer::Done(got)) => return Err(Broke::Oracle(std::format!("wrong discriminant for variant {v}: {got}, the rule gives {want}"))),
-                other @ (Ok(Answer::Need(_)) | Err(_)) => return Err(Broke::Harness(std::format!("{other:?}"))),
+                Ok(Answer::Done(got)) => return Err(Broke::Oracle(alloc::format!("wrong discriminant for variant {v}: {got}, the rule gives {want}"))),
+                other @ (Ok(Answer::Need(_)) | Err(_)) => return Err(Broke::Harness(alloc::format!("{other:?}"))),
             }
         }
         Ok(())
@@ -1333,8 +1348,8 @@ fn overlapping_memory_copy_preserves_init_and_relocs() {
 #[test]
 fn str_literal_in_loop_does_not_leak_memory() {
     let mut w = world();
-    let s_lit = std::format!("\"{}\"", "a".repeat(256));
-    let body = std::format!(
+    let s_lit = alloc::format!("\"{}\"", "a".repeat(256));
+    let body = alloc::format!(
         "{{ let mut i = 0u32; let mut acc = 0usize; while i < 500 {{ let s: &str = {s_lit}; acc += 1; i += 1; }} acc }}"
     );
     w.konst("LOOP_STR", "usize", &body);
@@ -1381,7 +1396,7 @@ fn ptr_offset_from_and_unsigned_evaluate_and_refuse_invalid() {
     w.konst("ZST", "isize", "{ let a = (); ptr_offset_from(&raw const a, &raw const a) }");
     w.build();
     assert_eq!(eval_int(&mut w, "POS_U32"), Ok(2));
-    assert_eq!(eval_int(&mut w, "NEG_U32"), Ok(u128::from((-2i64) as u64)));
+    assert_eq!(eval_int(&mut w, "NEG_U32"), Ok(u128::from(u64::from_ne_bytes((-2i64).to_ne_bytes()))));
     assert_eq!(eval_int(&mut w, "FIELD_OFF"), Ok(2));
     assert_eq!(eval_int(&mut w, "UNSIGNED_OK"), Ok(2));
     assert!(refusal(&mut w, "UNSIGNED_NEG").contains("Overflow"));
@@ -1761,13 +1776,13 @@ fn static_writability_is_confined_to_the_cell_before_and_after_loading() {
         ("READ_DATA", "READ_CELL", "BUFFER.data"),
     ] {
         for (name, field) in [(frozen, "data"), (writable, "cell.value")] {
-            w.konst(name, "u8", &std::format!(
+            w.konst(name, "u8", &alloc::format!(
                 "{{ let byte = {first}; let _r = transmute::<&u8, &mut u8>(&BUFFER.{field}); byte }}"
             ));
         }
     }
     for (name, field) in [("TEMP_DATA", "data"), ("TEMP_CELL", "cell.value")] {
-        w.konst(name, "u8", &std::format!(
+        w.konst(name, "u8", &alloc::format!(
             "{{ let _r = transmute::<&u8, &mut u8>(&(Buffer {{ data: 7, cell: UnsafeCell {{ value: 1 }} }}).{field}); 7 }}"
         ));
     }
@@ -1816,7 +1831,7 @@ fn discarded_typed_loads_check_reference_addresses_and_metadata() {
         ("NONE", "0usize", "Option"),
         ("SOME", "&42u64", "Option"),
     ] {
-        w.konst(name, "u8", &std::format!(
+        w.konst(name, "u8", &alloc::format!(
             "{{ let bits = {storage}; let _r = unsafe {{ *(&raw const bits as *const {target}) }}; 7 }}"
         ));
     }
@@ -2013,11 +2028,11 @@ fn dyn_trait_unsizing_coercions_produce_vtable_relocs() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 0, StdVec::new(), &[]);
+    let sized = fx.tr("Sized", 0, AllocVec::new(), &[]);
     fx.lang(LangItem::Sized, sized);
-    let unsize = fx.tr("Unsize", 1, StdVec::new(), &[]);
+    let unsize = fx.tr("Unsize", 1, AllocVec::new(), &[]);
     fx.lang(LangItem::Unsize, unsize);
-    let coerce = fx.tr("CoerceUnsized", 1, StdVec::new(), &[]);
+    let coerce = fx.tr("CoerceUnsized", 1, AllocVec::new(), &[]);
     fx.lang(LangItem::CoerceUnsized, coerce);
     let p0 = fx.param(0);
     let p1 = fx.param(1);
@@ -2028,51 +2043,51 @@ fn dyn_trait_unsizing_coercions_produce_vtable_relocs() {
     let ptr_m_t = fx.ty(PNode::Ptr(Mutbl::Mut, p0));
     let ptr_m_u = fx.ty(PNode::Ptr(Mutbl::Mut, p1));
     let unsize_bound = fx.bound(unsize, &[p0, p1]);
-    let imp_ref = fx.imp("coerce_ref", 2, ref_t, Some((coerce, &[ref_u])), &[], StdVec::from([unsize_bound]));
+    let imp_ref = fx.imp("coerce_ref", 2, ref_t, Some((coerce, &[ref_u])), &[], AllocVec::from([unsize_bound]));
     fx.unsized_param(imp_ref, 0);
     fx.unsized_param(imp_ref, 1);
-    let imp_cptr = fx.imp("coerce_cptr", 2, ptr_c_t, Some((coerce, &[ptr_c_u])), &[], StdVec::from([unsize_bound]));
+    let imp_cptr = fx.imp("coerce_cptr", 2, ptr_c_t, Some((coerce, &[ptr_c_u])), &[], AllocVec::from([unsize_bound]));
     fx.unsized_param(imp_cptr, 0);
     fx.unsized_param(imp_cptr, 1);
-    let imp_mptr = fx.imp("coerce_mptr", 2, ptr_m_t, Some((coerce, &[ptr_m_u])), &[], StdVec::from([unsize_bound]));
+    let imp_mptr = fx.imp("coerce_mptr", 2, ptr_m_t, Some((coerce, &[ptr_m_u])), &[], AllocVec::from([unsize_bound]));
     fx.unsized_param(imp_mptr, 0);
     fx.unsized_param(imp_mptr, 1);
 
-    let super_tr = fx.tr("Super", 0, StdVec::new(), &[]);
+    let super_tr = fx.tr("Super", 0, AllocVec::new(), &[]);
     let super_bound = fx.bound(super_tr, &[p0]);
-    let sub_tr = fx.tr("Sub", 0, StdVec::from([super_bound]), &[]);
-    let send = fx.tr("Send", 1, StdVec::new(), &[]);
+    let sub_tr = fx.tr("Sub", 0, AllocVec::from([super_bound]), &[]);
+    let send = fx.tr("Send", 1, AllocVec::new(), &[]);
     fx.auto(send);
-    let source = fx.tr("Source", 1, StdVec::new(), &["Item"]);
+    let source = fx.tr("Source", 1, AllocVec::new(), &["Item"]);
     let u32_ = fx.u32();
     let s_adt = fx.tuple_strukt("S", 0, &[u32_]);
     let s_ty = fx.adt(s_adt, &[]);
     let unit_adt = fx.tuple_strukt("Unit", 0, &[]);
     let unit_ty = fx.adt(unit_adt, &[]);
     let wrap_adt = fx.tuple_strukt("Wrap", 1, &[u32_, p0]);
-    fx.imp("s_sized", 0, s_ty, Some((sized, &[])), &[], StdVec::new());
-    fx.imp("unit_sized", 0, unit_ty, Some((sized, &[])), &[], StdVec::new());
-    fx.imp("s_super", 0, s_ty, Some((super_tr, &[])), &[], StdVec::new());
-    fx.imp("s_sub", 0, s_ty, Some((sub_tr, &[])), &[], StdVec::new());
-    fx.imp("s_send", 0, s_ty, Some((send, &[])), &[], StdVec::new());
-    fx.imp("s_source", 0, s_ty, Some((source, &[])), &[("Item", u32_)], StdVec::new());
-    fx.imp("unit_super", 0, unit_ty, Some((super_tr, &[])), &[], StdVec::new());
+    fx.imp("s_sized", 0, s_ty, Some((sized, &[])), &[], AllocVec::new());
+    fx.imp("unit_sized", 0, unit_ty, Some((sized, &[])), &[], AllocVec::new());
+    fx.imp("s_super", 0, s_ty, Some((super_tr, &[])), &[], AllocVec::new());
+    fx.imp("s_sub", 0, s_ty, Some((sub_tr, &[])), &[], AllocVec::new());
+    fx.imp("s_send", 0, s_ty, Some((send, &[])), &[], AllocVec::new());
+    fx.imp("s_source", 0, s_ty, Some((source, &[])), &[("Item", u32_)], AllocVec::new());
+    fx.imp("unit_super", 0, unit_ty, Some((super_tr, &[])), &[], AllocVec::new());
     let wrap_s = fx.adt(wrap_adt, &[s_ty]);
-    fx.imp("wrap_s_sized", 0, wrap_s, Some((sized, &[])), &[], StdVec::new());
+    fx.imp("wrap_s_sized", 0, wrap_s, Some((sized, &[])), &[], AllocVec::new());
     let u64_ = fx.ty(PNode::Uint(UintTy::U64));
     let inner = fx.adt(wrap_adt, &[u64_]);
     let outer = fx.adt(wrap_adt, &[inner]);
-    fx.imp("u64_super", 0, u64_, Some((super_tr, &[])), &[], StdVec::new());
-    fx.imp("inner_sized", 0, inner, Some((sized, &[])), &[], StdVec::new());
-    fx.imp("outer_sized", 0, outer, Some((sized, &[])), &[], StdVec::new());
+    fx.imp("u64_super", 0, u64_, Some((super_tr, &[])), &[], AllocVec::new());
+    fx.imp("inner_sized", 0, inner, Some((sized, &[])), &[], AllocVec::new());
+    fx.imp("outer_sized", 0, outer, Some((sized, &[])), &[], AllocVec::new());
     let bool_ty = fx.ty(PNode::Bool);
     let flag_adt = fx.tuple_strukt("AlignedFlag", 0, &[bool_ty]);
     let flag = fx.adt(flag_adt, &[]);
     let inner_flag = fx.adt(wrap_adt, &[flag]);
     let outer_flag = fx.adt(wrap_adt, &[inner_flag]);
-    fx.imp("flag_super", 0, flag, Some((super_tr, &[])), &[], StdVec::new());
+    fx.imp("flag_super", 0, flag, Some((super_tr, &[])), &[], AllocVec::new());
     for (name, ty) in [("flag_sized", flag), ("inner_flag_sized", inner_flag), ("outer_flag_sized", outer_flag)] {
-        fx.imp(name, 0, ty, Some((sized, &[])), &[], StdVec::new());
+        fx.imp(name, 0, ty, Some((sized, &[])), &[], AllocVec::new());
     }
 
     let ex_super = fx.ty(PNode::ExTrait(super_tr, List::EMPTY));
@@ -2103,7 +2118,7 @@ fn dyn_trait_unsizing_coercions_produce_vtable_relocs() {
     let ref_nested_dyn = fx.r(Mutbl::Not, nested_dyn);
     let meta_adt = fx.tuple_strukt("Meta", 0, &[u32_, ref_dyn_super]);
     let meta_ty = fx.adt(meta_adt, &[]);
-    fx.imp("meta_sized", 0, meta_ty, Some((sized, &[])), &[], StdVec::new());
+    fx.imp("meta_sized", 0, meta_ty, Some((sized, &[])), &[], AllocVec::new());
 
     fx.finish();
     let s_ctor = fx.adt_of(s_adt).expect("S adt").variants[0].key;
@@ -2201,7 +2216,7 @@ fn dyn_trait_unsizing_coercions_produce_vtable_relocs() {
     // Bb's general expression builder is private to typeck.
     let expr = |bb: &mut Bb, node| {
         let id = bb.bool();
-        bb.exprs[id.0 as usize] = node;
+        bb.exprs[crate::host_index(id.0)] = node;
         id
     };
 
@@ -2471,11 +2486,11 @@ fn overloaded_deref_and_deref_mut_in_constants() {
     use blaze_typeck::{LangItem, Mutbl};
 
     let mut w = world();
-    let deref_tr = w.fx.tr("Deref", 1, StdVec::new(), &["Target"]);
+    let deref_tr = w.fx.tr("Deref", 1, AllocVec::new(), &["Target"]);
     w.fx.lang(LangItem::Deref, deref_tr);
     let p0 = w.fx.param(0);
     let sup = w.fx.bound(deref_tr, &[p0]);
-    let deref_mut_tr = w.fx.tr("DerefMut", 1, StdVec::from([sup]), &[]);
+    let deref_mut_tr = w.fx.tr("DerefMut", 1, AllocVec::from([sup]), &[]);
     w.fx.lang(LangItem::DerefMut, deref_mut_tr);
     let r_p0 = w.fx.r(Mutbl::Not, p0);
     let m_p0 = w.fx.r(Mutbl::Mut, p0);
@@ -2487,8 +2502,8 @@ fn overloaded_deref_and_deref_mut_in_constants() {
     let point_ty = w.fx.adt(point_k, &[]);
     let wrap_k = w.strukt("Wrap", &[("inner", "Point")]);
     let wrap_ty = w.fx.adt(wrap_k, &[]);
-    w.fx.imp("impl Deref for Wrap", 0, wrap_ty, Some((deref_tr, &[])), &[("Target", point_ty)], StdVec::new());
-    w.fx.imp("impl DerefMut for Wrap", 0, wrap_ty, Some((deref_mut_tr, &[])), &[], StdVec::new());
+    w.fx.imp("impl Deref for Wrap", 0, wrap_ty, Some((deref_tr, &[])), &[("Target", point_ty)], AllocVec::new());
+    w.fx.imp("impl DerefMut for Wrap", 0, wrap_ty, Some((deref_mut_tr, &[])), &[], AllocVec::new());
     let wrap_deref = w.const_fn("wrap_deref", &[("s", "&Wrap")], "&Point", "{ &s.inner }");
     let wrap_deref_mut = w.const_fn("wrap_deref_mut", &[("s", "&mut Wrap")], "&mut Point", "{ &mut s.inner }");
     w.resolve_to(deref_tr_fn, wrap_k, wrap_deref);
@@ -2498,7 +2513,7 @@ fn overloaded_deref_and_deref_mut_in_constants() {
     let slice_box_k = w.strukt("SliceBox", &[("data", "[u8; 3]")]);
     let slice_box_ty = w.fx.adt(slice_box_k, &[]);
     let slice_u8_ty = w.ty("[u8]");
-    w.fx.imp("impl Deref for SliceBox", 0, slice_box_ty, Some((deref_tr, &[])), &[("Target", slice_u8_ty)], StdVec::new());
+    w.fx.imp("impl Deref for SliceBox", 0, slice_box_ty, Some((deref_tr, &[])), &[("Target", slice_u8_ty)], AllocVec::new());
     let slice_box_deref = w.const_fn("slice_box_deref", &[("s", "&SliceBox")], "&[u8]", "{ &s.data }");
     w.resolve_to(deref_tr_fn, slice_box_k, slice_box_deref);
 
@@ -2506,7 +2521,7 @@ fn overloaded_deref_and_deref_mut_in_constants() {
     let nc_k = w.strukt("NonConstWrap", &[("v", "u32")]);
     let nc_ty = w.fx.adt(nc_k, &[]);
     let u32_ty = w.ty("u32");
-    w.fx.imp("impl Deref for NonConstWrap", 0, nc_ty, Some((deref_tr, &[])), &[("Target", u32_ty)], StdVec::new());
+    w.fx.imp("impl Deref for NonConstWrap", 0, nc_ty, Some((deref_tr, &[])), &[("Target", u32_ty)], AllocVec::new());
     let nc_deref = w.plain_fn("nc_deref", &[("s", "&NonConstWrap")], "&u32", "{ &s.v }");
     w.resolve_to(deref_tr_fn, nc_k, nc_deref);
 
@@ -2837,7 +2852,7 @@ fn invalid_widths_and_signed_division_boundaries_are_refused() {
 
 #[test]
 fn long_float_literal_rounds_without_truncating() {
-    let literal = std::format!("0.{}5e129", "0".repeat(128));
+    let literal = alloc::format!("0.{}5e129", "0".repeat(128));
     assert_eq!(int("f64", &literal), Ok(u128::from(5.0f64.to_bits())));
 }
 

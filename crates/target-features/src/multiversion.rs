@@ -61,7 +61,7 @@ pub fn default_levels(arch: TargetArch) -> &'static [&'static str] {
 
 /// One clone of a multiversioned function: the level it was named by and what it is compiled
 /// with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug, PartialEq, Eq))]
 pub struct Level<'a> {
     /// The level as the attribute (or [`default_levels`]) wrote it.
     pub name: &'a str,
@@ -234,7 +234,7 @@ impl<'a> Plan<'a> {
             }
             clones
                 .push(Level { name, features, added })
-                .map_err(|_| Refusal::TooMany { levels: levels.len() })?;
+                .map_err(|full| Refusal::TooMany { levels: full.cap + 1 })?;
         }
         Ok(Plan { arch, unit, clones })
     }

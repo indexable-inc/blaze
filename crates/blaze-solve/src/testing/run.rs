@@ -2,10 +2,11 @@
 //! compares every answer (and every expected variable value) with the case's expectation.
 
 use blaze_own::Int as _;
-use std::collections::{BTreeMap, HashMap};
-use std::format;
-use std::string::{String, ToString};
-use std::vec::Vec;
+use alloc::collections::BTreeMap;
+use std::collections::HashMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

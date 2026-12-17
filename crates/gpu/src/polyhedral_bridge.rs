@@ -387,7 +387,7 @@ mod tests {
         use crate::mugraph::{MemLevel, MuGraph, MuOp, SuperoptBudget, TensorShape};
         use blaze_own::{DropWith, LinearGuard};
 
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         let domain = rectangular_domain(2, 32);
         let accesses = [AffineAccess::write_2d(0, AffineExpr::var(0), AffineExpr::var(1))];
@@ -420,7 +420,7 @@ mod tests {
         let fused = optimized.graph();
         let output = fused.output().unwrap();
         assert!(matches!(
-            fused.ops()[output.0 as usize],
+            fused.ops()[crate::usize_from_u32(output.0)],
             MuOp::OnlineSoftMaxMatMul { tile_k, .. } if tile_k == config.tile_k
         ));
         let layout = fused.layout(output).unwrap();
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn gemm_tiles_bind_on_all_three_targets() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         let domain = rectangular_domain(3, 32);
         let [m, n, k] = [0, 1, 2].map(AffineExpr::var);
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn tile_plan_checks_b_layout_and_swizzled_backing_spans() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         let domain = rectangular_domain(2, 32);
         let proof = with alloc = alloc { prove_loop_independence(&domain, &[]) }.unwrap();
@@ -548,7 +548,7 @@ mod tests {
 
     #[test]
     fn wavefront_tiles_require_permutability_instead_of_independence() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         let domain = rectangular_domain(2, 32);
         let i = AffineExpr::var(0);
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn independent_endpoints_cannot_cross_a_dependent_loop() {
-        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let erased = blaze_own::Erased::new(alloc::alloc::Global);
         let alloc = erased.handle();
         let domain = rectangular_domain(3, 32);
         let [i, j, k] = [0, 1, 2].map(AffineExpr::var);

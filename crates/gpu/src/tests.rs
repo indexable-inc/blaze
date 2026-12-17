@@ -27,8 +27,8 @@ struct V {
 
 #[crate::vertex]
 fn quad_vs(vid: VertexIndex, iid: InstanceIndex, g: &Globals, insts: &[Inst]) -> V {
-    let r = insts[iid.get() as usize].rect;
-    let c = vec2((vid.get() & 1) as f32, (vid.get() >> 1) as f32);
+    let r = insts[crate::usize_from_u32(iid.get())].rect;
+    let c = vec2(to_f32(vid.get() & 1), to_f32(vid.get() >> 1));
     let p = r.xy() + c * r.zw();
     V {
         uv: c,
@@ -504,7 +504,7 @@ fn tuple_1d_cs(mut t: Thread, out: &RawOut<u32>) {
 #[crate::kernel(threads = (4, 4, 2))]
 fn tuple_3d_cs(t: Thread, out: &RawOut<UVec3>) {
     let g = t.global();
-    let idx = ((g.z * 4 + g.y) * 4 + g.x) as usize;
+    let idx = crate::usize_from_u32((g.z * 4 + g.y) * 4 + g.x);
     if idx < out.len() {
         // SAFETY: This test launches a single 4×4×2 group, so the checked
         // row-major index is unique across all 32 lanes.
@@ -661,7 +661,7 @@ fn no_std_math_matches_std_within_tight_tolerance() {
         assert_eq!(fract(f), frac(f));
         assert_eq!(fma(f, 1.5, -2.25), f.mul_add(1.5, -2.25));
         assert_eq!(asfloat(asuint(f)), f);
-        assert_eq!(asint(f), f.to_bits() as i32);
+        assert_eq!(asint(f), i32::from_ne_bytes(f.to_ne_bytes()));
     });
 
     // Edge cases
@@ -785,11 +785,11 @@ fn matrices_and_pod_byte_views() {
 fn cpu_compute_dispatch_runs_gpu_kernel_and_checks_launches() {
     // 1. Run an actual `#[gpu::kernel]` function on CPU with Grid::cover!
     let mut buf = [0u32; 25];
-    let grid = Grid::cover(buf.len() as u32, 16);
+    let grid = Grid::cover(to_u32(buf.len()), 16);
     let raw = RawOut::from_slice(&mut buf);
     crate::cpu::dispatch_compute(grid, |t| tuple_1d_cs(t, raw)).expect("valid grid");
     for (i, &val) in buf.iter().enumerate() {
-        assert_eq!(val, (i as u32) * 3 + 1);
+        assert_eq!(val, to_u32(i) * 3 + 1);
     }
 
     // 2. Run 3D kernel on CPU.
@@ -830,7 +830,7 @@ fn cpu_compute_dispatch_runs_gpu_kernel_and_checks_launches() {
         let out = crate::compute::Out::from_slice(&mut chunk_buf);
         crate::cpu::dispatch_compute(cgrid, |t| {
             for k in 0..4 {
-                out.write_chunk(&t, chunks, k, t.global().x * 10 + k as u32);
+                out.write_chunk(&t, chunks, k, t.global().x * 10 + to_u32(k));
             }
         }).expect("valid grid");
     }
@@ -866,11 +866,11 @@ fn phased_shared_memory_runs_workgroup_barrier_deterministically() {
             &shared,
             |t, w| {
                 // Phase 1 (SharedWrite): each thread writes only its own slot.
-                w.write_own(t, input[t.global().x as usize]);
+                w.write_own(t, input[crate::usize_from_u32(t.global().x)]);
             },
             |t, r| {
                 // Phase 2 (SharedRead): after barrier, every thread safely reads its neighbor!
-                let lx = t.local().x as usize;
+                let lx = crate::usize_from_u32(t.local().x);
                 let left = if lx > 0 { r.read(lx - 1).expect("left lane") } else { 0 };
                 let right = r.try_read(lx + 1).unwrap_or(0);
                 out.write(t, left + r.read(lx).expect("own lane") + right);
@@ -1091,7 +1091,7 @@ fn cpu_quad_derivatives_discard_and_software_rasterizer() {
         &mut fb,
         Some(&mut zb),
         |vid, _iid| {
-            let (p, c) = verts[vid.get() as usize];
+            let (p, c) = verts[crate::usize_from_u32(vid.get())];
             (Position(p), c)
         },
         |a, b, c, bary| *a * bary.x + *b * bary.y + *c * bary.z,
@@ -1395,7 +1395,7 @@ fn emit_f32_lit_handles_small_subnormal_and_extreme_floats() {
 fn check_launch_covered_supports_tail_guarded_non_multiple_lengths() {
     // Non-workgroup-multiple length (25 with wg=64 -> grid has 64 threads, output has 25 elements).
     let mut buf = [0u32; 25];
-    let grid = Grid::cover(buf.len() as u32, 64);
+    let grid = Grid::cover(to_u32(buf.len()), 64);
     assert_eq!(grid.thread_count(), 64);
 
     // Unpadded output fails strict `check_launch_grid`, succeeds with `check_launch_covered`.
@@ -1432,7 +1432,7 @@ fn check_launch_covered_supports_tail_guarded_non_multiple_lengths() {
     assert_eq!(written, 25);
     assert_eq!(skipped, 39);
     for (i, &v) in buf.iter().enumerate() {
-        assert_eq!(v, (i as u32) * 2 + 7);
+        assert_eq!(v, to_u32(i) * 2 + 7);
     }
 
     // Exact multiple & empty launches.
@@ -1469,14 +1469,24 @@ fn check_launch_covered_supports_tail_guarded_non_multiple_lengths() {
     );
 }
 
+// gpu-macros lowers these two operations to the corresponding shader casts.
+fn to_u32(value: usize) -> u32 {
+    let [a, b, c, d, ..] = crate::u64_from_usize(value).to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+fn to_i32(value: u32) -> i32 {
+    i32::from_ne_bytes(value.to_ne_bytes())
+}
+
 #[crate::kernel(threads = 64, ir)]
 fn scale_ir_cs(t: Thread, src: &[f32], out: &RawOut<f32>) {
     let idx: u32 = t.global().x;
-    if idx < out.len() as u32 {
+    if idx < to_u32(out.len()) {
         let v: f32 = at(src, idx) * 2.0 + 1.0;
         // SAFETY: The test launches a 1D grid, so each in-bounds global x is unique.
         unsafe {
-            out.write(idx as usize, v);
+            out.write(crate::usize_from_u32(idx), v);
         }
     }
 }
@@ -1485,11 +1495,11 @@ fn scale_ir_cs(t: Thread, src: &[f32], out: &RawOut<f32>) {
 fn barrier_ir_cs(t: Thread, group_out: &RawOut<u32>) {
     let idx: u32 = t.global().x * 8u32 + t.local().y;
     crate::workgroup_barrier();
-    if idx < group_out.len() as u32 {
+    if idx < to_u32(group_out.len()) {
         // SAFETY: The test launches one 8×8 group. Each x owns eight consecutive
         // elements, one per local y, with the bounds check above.
         unsafe {
-            group_out.write(idx as usize, t.group().x);
+            group_out.write(crate::usize_from_u32(idx), t.group().x);
         }
     }
 }
@@ -1501,7 +1511,7 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
     // 1. Verify the Rust compute kernel executes identically on CPU.
     let src = [1.0f32, 2.5, -3.0, 4.0, 5.0];
     let mut dst = [0.0f32; 5];
-    let grid = Grid::cover(dst.len() as u32, 64);
+    let grid = Grid::cover(to_u32(dst.len()), 64);
     let raw = RawOut::from_slice(&mut dst);
     crate::cpu::dispatch_compute(grid, |t| scale_ir_cs(t, &src, raw)).expect("valid grid");
     assert_eq!(dst, [3.0, 6.0, -5.0, 9.0, 11.0]);
@@ -1747,7 +1757,7 @@ fn layout_swizzle_bank_conflicts_and_async_dma_round_trip() {
     let mut src = [0u32; 1024];
     for r in 0..32u32 {
         for c in 0..32u32 {
-            src[(r * 32 + c) as usize] = r * 100 + c;
+            src[crate::usize_from_u32(r * 32 + c)] = r * 100 + c;
         }
     }
     let g_view = TileView::<u32, Global>::new(&src, naive32).expect("global tile view");
@@ -1956,8 +1966,8 @@ fn worklist_monoid_reduction_and_ray_bounce_simulation() {
     let mut min_vals = [MinF32(0.0); 65];
     let mut max_vals = [MaxF32(0.0); 65];
     for i in 0..65usize {
-        let v = ((i as u32).wrapping_mul(37).wrapping_add(11)) % 100;
-        let fv = (v as f32) * 0.25 - 10.0;
+        let v = (to_u32(i).wrapping_mul(37).wrapping_add(11)) % 100;
+        let fv = to_f32(v) * 0.25 - 10.0;
         u_vals[i] = AddU32(v);
         f_vals[i] = AddF32(fv);
         min_vals[i] = MinF32(fv);
@@ -2064,7 +2074,7 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
     fn fill_deterministic(buf: &mut [f32], mut seed: u32) {
         for slot in buf.iter_mut() {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let unit = ((seed >> 8) as f32) / ((1u32 << 24) as f32);
+            let unit = to_f32(seed >> 8) / to_f32(1u32 << 24);
             *slot = unit * 4.0 - 2.0;
         }
     }
@@ -2078,7 +2088,7 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
     fill_deterministic(&mut q, 0x1234_5678);
     fill_deterministic(&mut k, 0x9abc_def0);
     fill_deterministic(&mut v, 0x0fed_cba9);
-    let scale = 1.0 / sqrt(head_dim as f32);
+    let scale = 1.0 / sqrt(to_f32(to_u32(head_dim)));
 
     for causal in [false, true] {
         let mut naive_out = [0.0f32; 16 * 8];
@@ -2128,7 +2138,7 @@ fn flash_attention_matches_naive_attention_across_tile_sizes_and_causal_modes() 
     fill_deterministic(&mut qr, 0x55aa_1122);
     fill_deterministic(&mut kr, 0x3344_7788);
     fill_deterministic(&mut vr, 0xdead_beef);
-    let rscale = 1.0 / sqrt(rd as f32);
+    let rscale = 1.0 / sqrt(to_f32(to_u32(rd)));
 
     for causal in [false, true] {
         let mut naive_r = [0.0f32; 11 * 6];
@@ -2231,7 +2241,7 @@ fn pure_rust_hardware_rt_and_texture_write_kernel_cpu_and_msl() {
     let mut pixels = [Vec4::splat(0.0); 4];
     let tex = Texture2dWrite::from_rgba32f_mut(2, 2, &mut pixels).expect("output texture");
     let t = Thread::new_for_tests(uvec3(1, 0, 0), uvec3(1, 0, 0), uvec3(0, 0, 0));
-    rt_tex_ir_cs(t, &tlas, &tex);
+    rt_tex_ir_cs(t, &tlas, tex.as_ref());
     drop(tex);
     assert_eq!(pixels[1], vec4(1.0, 0.8, 0.4, 1.0));
 
@@ -2362,8 +2372,8 @@ fn fft128_sram_ir_cs(
     let mut s_im: [f32; 128] = workgroup_shared();
     let tid: u32 = t.local().x;
     let rev: u32 = crate::fft::bit_reverse_7(tid);
-    s_re[tid as usize] = at(src_re, rev);
-    s_im[tid as usize] = at(src_im, rev);
+    s_re[crate::usize_from_u32(tid)] = at(src_re, rev);
+    s_im[crate::usize_from_u32(tid)] = at(src_im, rev);
     workgroup_barrier();
 
     for stage in 0u32..7u32 {
@@ -2376,25 +2386,25 @@ fn fft128_sram_ir_cs(
         let ang: f32 = 3.14159265 * (to_f32(j) / to_f32(half));
         let c: f32 = cos(ang);
         let s: f32 = sin(ang);
-        let u_re: f32 = s_re[even_idx as usize];
-        let u_im: f32 = s_im[even_idx as usize];
-        let v_re: f32 = s_re[odd_idx as usize];
-        let v_im: f32 = s_im[odd_idx as usize];
+        let u_re: f32 = s_re[crate::usize_from_u32(even_idx)];
+        let u_im: f32 = s_im[crate::usize_from_u32(even_idx)];
+        let v_re: f32 = s_re[crate::usize_from_u32(odd_idx)];
+        let v_im: f32 = s_im[crate::usize_from_u32(odd_idx)];
         let t_re: f32 = v_re * c - v_im * s;
         let t_im: f32 = v_re * s + v_im * c;
         let out_re: f32 = select(is_upper, u_re + t_re, u_re - t_re);
         let out_im: f32 = select(is_upper, u_im + t_im, u_im - t_im);
         workgroup_barrier();
-        s_re[tid as usize] = out_re;
-        s_im[tid as usize] = out_im;
+        s_re[crate::usize_from_u32(tid)] = out_re;
+        s_im[crate::usize_from_u32(tid)] = out_im;
         workgroup_barrier();
     }
 
     // SAFETY: This single-group FFT fixture assigns each of the 128 lanes
     // its own local x in both destinations. RawOut checks both bounds.
     unsafe {
-        dst_re.write(tid as usize, s_re[tid as usize]);
-        dst_im.write(tid as usize, s_im[tid as usize]);
+        dst_re.write(crate::usize_from_u32(tid), s_re[crate::usize_from_u32(tid)]);
+        dst_im.write(crate::usize_from_u32(tid), s_im[crate::usize_from_u32(tid)]);
     }
 }
 
@@ -2402,13 +2412,13 @@ fn fft128_sram_ir_cs(
 fn turbofish_shared_ir_cs(t: Thread, out: &RawOut<Vec4>) {
     let mut tile = workgroup_shared::<Vec4, 32>();
     let tid: u32 = t.local().x;
-    tile[tid as usize] = vec4(to_f32(tid), 1.0, 2.0, 3.0);
+    tile[crate::usize_from_u32(tid)] = vec4(to_f32(tid), 1.0, 2.0, 3.0);
     workgroup_barrier();
-    let v: Vec4 = tile[(tid ^ 1u32) as usize];
+    let v: Vec4 = tile[crate::usize_from_u32(tid ^ 1u32)];
     // SAFETY: This fixture uses one 32-lane group. Each lane owns its
     // local x in the output, with bounds checked by RawOut.
     unsafe {
-        out.write(tid as usize, v);
+        out.write(crate::usize_from_u32(tid), v);
     }
 }
 
@@ -2428,8 +2438,8 @@ fn threadgroup_shared_memory_and_radix2_fft128_cpu_and_gpu_ir() {
         let r = bit_reverse_7(i);
         assert!(r < 128);
         assert_eq!(bit_reverse_7(r), i, "bit_reverse_7 must be an involution at {i}");
-        assert!(!seen[r as usize], "bit_reverse_7 collision at {i} -> {r}");
-        seen[r as usize] = true;
+        assert!(!seen[crate::usize_from_u32(r)], "bit_reverse_7 collision at {i} -> {r}");
+        seen[crate::usize_from_u32(r)] = true;
     }
 
     // 2. Verify `fft128_radix2_cpu` matches `dft128_reference_cpu` to `< 1e-4` for BOTH
@@ -2437,11 +2447,11 @@ fn threadgroup_shared_memory_and_radix2_fft128_cpu_and_gpu_ir() {
     let mut in_re = [0.0f32; 128];
     let mut in_im = [0.0f32; 128];
     for i in 0..128usize {
-        let x = i as f32;
+        let x = to_f32(to_u32(i));
         in_re[i] =
-            sin(x * 0.37) * 1.2 + cos(x * 1.13) * 0.65 + ((i * 19 + 7) % 11) as f32 * 0.08 - 0.4;
+            sin(x * 0.37) * 1.2 + cos(x * 1.13) * 0.65 + to_f32(to_u32((i * 19 + 7) % 11)) * 0.08 - 0.4;
         in_im[i] =
-            cos(x * 0.53) * 0.9 - sin(x * 1.71) * 0.45 + ((i * 23 + 3) % 9) as f32 * 0.06 - 0.25;
+            cos(x * 0.53) * 0.9 - sin(x * 1.71) * 0.45 + to_f32(to_u32((i * 23 + 3) % 9)) * 0.06 - 0.25;
     }
 
     for inverse in [false, true] {
@@ -2601,8 +2611,8 @@ fn vessel_blueprint_invariants_cpu_and_shader_ir() {
     assert!(!is_inside_watertight_hull(6.0, 0.0, 0.0));
 
     // 4. Weather deck sits strictly above cabin ceiling (0.58 m) and strictly below bulwark rail!
-    for step in 0..=40 {
-        let z = -10.2 + (step as f32) * (18.8 / 40.0);
+    for step in 0u8..=40 {
+        let z = -10.2 + f32::from(step) * (18.8 / 40.0);
         let deck_center = weather_deck_y(0.0, z);
         let deck_edge = weather_deck_y(hull_half_beam(z) - 0.2, z);
         let rail = bulwark_top_y(z);
@@ -2697,9 +2707,9 @@ fn dex_index_set_dps_out_and_dispatch_indexed_e2e() {
     let mut backing = [0u32; 24];
     let dps = DpsOut::<Space, u32>::new(&mut backing).expect("DpsOut fits");
     let sealed = dispatch_indexed(dps, |ix| {
-        (ix.outer.get() as u32) * 100
-            + (ix.inner.first().get() as u32) * 10
-            + (ix.inner.second().get() as u32)
+        to_u32(ix.outer.get()) * 100
+            + to_u32(ix.inner.first().get()) * 10
+            + to_u32(ix.inner.second().get())
     });
     assert_eq!(sealed.len(), 24);
     let view = IxSlice::<Space, u32>::new(sealed).expect("IxSlice wraps sealed DPS");
@@ -2874,10 +2884,10 @@ fn exo_rewrites_helion_bind_config_and_scheduled_gemm_bit_exact_e2e() {
         let mut a = Vec::with_capacity(m * k);
         let mut b = Vec::with_capacity(k * n);
         for idx in 0..(m * k) {
-            a.push(((idx * 17 + 3) % 29) as f32 * 0.125 - 1.5);
+            a.push(to_f32(to_u32((idx * 17 + 3) % 29)) * 0.125 - 1.5);
         }
         for idx in 0..(k * n) {
-            b.push(((idx * 13 + 7) % 23) as f32 * 0.25 - 2.0);
+            b.push(to_f32(to_u32((idx * 13 + 7) % 23)) * 0.25 - 2.0);
         }
         let mut c_ref = vec![0.0_f32; m * n];
         for i in 0..m {
@@ -2937,9 +2947,9 @@ fn futhark_incremental_flattening_selection_and_oracle_parity_e2e() {
     let mut in_f32 = Vec::with_capacity(outer * inner);
     for o in 0..outer {
         for i in 0..inner {
-            let v = ((o * 31 + i * 17 + 5) % 97) as u32;
+            let v = to_u32((o * 31 + i * 17 + 5) % 97);
             in_u32.push(AddU32(v));
-            let fv = (v as f32) - 48.0;
+            let fv = to_f32(v) - 48.0;
             in_max.push(MaxF32(fv));
             in_min.push(MinF32(fv));
             in_f32.push(AddF32(fv));
@@ -3153,7 +3163,7 @@ fn compound_signed_splat(seed: u32) -> IVec3 {
     x %= 7u32;
     x <<= 2u32;
     x >>= 1u32;
-    crate::vec::IVec3::splat(x as i32)
+    crate::vec::IVec3::splat(to_i32(x))
 }
 
 #[test]

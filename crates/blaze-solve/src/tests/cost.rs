@@ -14,9 +14,9 @@
 //! cost back fails here with the counters in its message.
 
 use blaze_own::Int as _;
-use std::format;
-use std::string::String;
-use std::vec::Vec;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use blaze_own::Alloc;
 

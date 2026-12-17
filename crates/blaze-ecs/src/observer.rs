@@ -29,7 +29,7 @@ pub enum EventKind {
 }
 
 /// One reactive lifecycle notification emitted by a `World`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct Event {
     pub kind: EventKind,
     pub entity: Entity,
@@ -37,7 +37,8 @@ pub struct Event {
 }
 
 /// Typed observer handle returned by `World::observe*`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct ObserverId(pub u32);
 
@@ -48,7 +49,8 @@ impl fmt::Debug for ObserverId {
 }
 
 /// Typed multi-term Flecs 4.2 monitor handle returned by `World::monitor*`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord)]
 #[repr(transparent)]
 pub struct MonitorId(pub u32);
 
@@ -190,7 +192,7 @@ impl<'a> Monitor<'a> {
             let _ = self.matched.try_insert(entity).map_err(|r| EcsError::Alloc(r.why))?;
             EventKind::OnEnter
         } else {
-            let _ = self.matched.remove(&entity);
+            let _: bool = self.matched.remove(&entity);
             EventKind::OnLeave
         };
         deliver(

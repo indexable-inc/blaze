@@ -15,7 +15,9 @@ pub use blaze_build::layout::{IntRepr, LayoutCx, LayoutFacts, Layouts, Missing, 
 use blaze_own::{Alloc, DropWith, cap::Vec};
 use blaze_typeck::{Adt, IntTy, ItemKey, List, PNode, PTy, PortableTys, UintTy};
 
+use crate::arith::integer_overflow;
 use crate::error::Refusal;
+use crate::machine::type_list;
 
 /// How a variant's tag is written: `value` in `size` bytes at `offset`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +270,7 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
         }
         let Some(w) = Layouts::tag_write(self, id, variant) else { return Ok(None) };
         let size = tag_size(w.scalar.prim, Layouts::ptr_bytes(self));
-        if w.value > blaze_build::layout::mask(u32::try_from(size * 8).map_err(|_| NO_ROW)?) {
+        if w.value > blaze_build::layout::mask(u32::try_from(size * 8).map_err(integer_overflow(NO_ROW))?) {
             return Err(Refusal::Unsupported { what: "an enum tag outside its target word" }.into());
         }
         Ok(Some(TagWrite { offset: w.offset, size, value: w.value }))
@@ -291,7 +293,7 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
             Variants::Single { index } => Tag { at: None, decode: Decode::Single(index) },
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
                 let size = tag_size(tag.prim, Layouts::ptr_bytes(self));
-                let mask = blaze_build::layout::mask(u32::try_from(size * 8).map_err(|_| NO_ROW)?);
+                let mask = blaze_build::layout::mask(u32::try_from(size * 8).map_err(integer_overflow(NO_ROW))?);
                 let decode = match encoding {
                     TagEncoding::Direct => Decode::Direct { mask },
                     TagEncoding::Niche { untagged, first, last, start } => {
@@ -334,7 +336,7 @@ impl Tag {
             Decode::Direct { mask } => {
                 // Interpret the signed discriminant's two's-complement bits at the tag width.
                 let v = discrs.iter().position(|&d| u128::from_ne_bytes(d.to_ne_bytes()) & mask == bits & mask).ok_or(Refusal::InvalidTag { bits })?;
-                u32::try_from(v).map_err(|_| NO_ROW)
+                u32::try_from(v).map_err(integer_overflow(NO_ROW))
             }
             Decode::Niche { untagged, first, last, start, mask } => {
                 let rel = bits.wrapping_sub(start) & mask;
@@ -343,11 +345,11 @@ impl Tag {
                     return Ok(untagged);
                 }
                 // rel <= last - first, hence the sum fits u32.
-                Ok(first + u32::try_from(rel).map_err(|_| NO_ROW)?)
+                Ok(first + u32::try_from(rel).map_err(integer_overflow(NO_ROW))?)
             }
             Decode::TbiTopByte { count } => {
-                let word = u64::try_from(bits).map_err(|_| Refusal::InvalidTag { bits })?;
-                let v = u32::try_from(word >> blaze_build::layout::TBI_TAG_SHIFT).map_err(|_| NO_ROW)?;
+                let word = u64::try_from(bits).map_err(integer_overflow(Refusal::InvalidTag { bits }))?;
+                let v = u32::try_from(word >> blaze_build::layout::TBI_TAG_SHIFT).map_err(integer_overflow(NO_ROW))?;
                 (v < count).then_some(v).ok_or(Refusal::InvalidTag { bits })
             }
         }
@@ -420,11 +422,10 @@ pub fn is_unsized<W: LayoutFacts>(world: &W, g: &mut PortableTys<'_>, pointee: P
 pub(crate) fn wide_tail<W: LayoutFacts>(world: &W, g: &mut PortableTys<'_>, pointee: PTy, scratch: Alloc<'_>) -> Result<Option<PTy>, Refusal<'static>> {
     let mut t = pointee;
     for _ in 0..TAIL_DEPTH {
-        match g.view().node(t).map_err(|_| bad())? {
+        match g.view().get(t).copied().ok_or_else(bad)? {
             PNode::Slice(_) | PNode::Str | PNode::Dynamic(_) => return Ok(Some(t)),
             PNode::Tuple(l) | PNode::Record(_, l) => {
-                let view = g.view();
-                let Some(&last) = view.list(l).map_err(|_| bad())?.last() else { return Ok(None) };
+                let Some(&last) = type_list(g.view(), l).ok_or_else(bad)?.last() else { return Ok(None) };
                 t = last;
             }
             PNode::Adt(key, args) => {
@@ -492,7 +493,7 @@ pub(crate) fn ground_refusal(
 pub(crate) fn field_ty(key: ItemKey, adt: &Adt<'_>, field: u32, args: List, ground: &mut PortableTys<'_>, scratch: Alloc<'_>, facts: &dyn LayoutFacts) -> Result<PTy, Refusal<'static>> {
     let f = adt.fields.get(crate::host_index(field)).ok_or(Refusal::Malformed { what: "a field past its ADT" })?;
     // Grounding can move the type table that owns the argument list.
-    let source = ground.view().list(args).map_err(|_| bad())?;
+    let source = type_list(ground.view(), args).ok_or_else(bad)?;
     let args = with alloc = scratch { Vec::try_from_slice(source) }
         .map_err(crate::machine::scratch_failure)?;
     let result = blaze_build::ground(adt.types, f.ty, args.as_slice(), ground, scratch, facts);

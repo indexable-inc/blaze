@@ -140,7 +140,8 @@ fn hash_part(h: &mut Hasher, bytes: &[u8]) {
 }
 
 /// Stable 128-bit identity of a compiled GPU shader entry point (invariant across shader body edits).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct ShaderId(pub u128);
 
@@ -173,7 +174,8 @@ impl fmt::Debug for ShaderId {
 }
 
 /// Deterministic 128-bit BLAKE3 content hash of a compiled shader's emitted bytes.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct ShaderContentHash(pub u128);
 
@@ -206,7 +208,8 @@ impl fmt::Debug for ShaderContentHash {
 
 /// Deterministic 128-bit structural schema hash of a shader's uniform buffer layout (agrees
 /// bit-for-bit with `HotTypeSchema::schema_hash` / `bstd::reflect::type_schema_hash_u128::<U>()`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Hash))]
+#[derive(PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct UniformSchemaHash(pub u128);
 
@@ -274,7 +277,7 @@ impl ShaderTarget {
 }
 
 /// Borrowed descriptor of one field in a uniform buffer struct (aligned with `HotFieldSchema`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct UniformFieldSpec<'a> {
     pub name: &'a str,
     pub field_type_hash: u128,
@@ -284,7 +287,7 @@ pub struct UniformFieldSpec<'a> {
 }
 
 /// Borrowed descriptor of a shader's uniform buffer layout snapshot.
-#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, Debug))]
 pub struct UniformLayoutSpec<'a> {
     pub schema_hash: UniformSchemaHash,
     pub size: u32,
@@ -376,7 +379,7 @@ impl<'a> DropWith<Alloc<'a>> for UniformFieldOwned {
 /// Owned zero-stored-allocator snapshot of a shader's uniform buffer layout, attached to a
 /// [`CompiledShaderBlob`] so [`diff_shader_blobs`] reports exact field diffs when a uniform struct
 /// changes.
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct UniformLayoutSnapshot {
     pub schema_hash: UniformSchemaHash,
@@ -477,7 +480,7 @@ pub fn binary_archive_key(blob: &CompiledShaderBlob, device_name: &str) -> Shade
 }
 
 /// Options controlling [`compile_shader_blob`].
-#[derive(Clone, Copy)]
+#[cfg_attr(not(blaze), derive(Clone, Copy))]
 pub struct ShaderBlobOpts<'a> {
     /// Canonical module-qualified Rust path of the shader function (never a host file path).
     pub canonical_path: &'a str,
@@ -695,7 +698,7 @@ impl<'a> DropWith<Alloc<'a>> for UniformFieldDiff {
 
 /// Detailed uniform-buffer schema diff reported alongside a shader change when
 /// `old.uniform_schema_hash != new.uniform_schema_hash`.
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct UniformLayoutChange {
     pub old_schema_hash: UniformSchemaHash,
@@ -739,7 +742,7 @@ impl<'a> DropWith<Alloc<'a>> for ShaderChangeKind {
 }
 
 /// One shader entry in a [`ShaderDelta`], ordered deterministically by `shader_id`.
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct ShaderDeltaEntry {
     pub shader_id: ShaderId,
@@ -760,7 +763,7 @@ impl<'a> DropWith<Alloc<'a>> for ShaderDeltaEntry {
 }
 
 /// One changed `#[comptime]` lookup table in a [`ShaderDelta`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(blaze), derive(Clone, Copy, PartialEq, Eq, Debug))]
 pub struct ConstTableDeltaEntry {
     pub const_id: u128,
     pub old_content_hash: Option<u128>,
@@ -773,7 +776,7 @@ pub struct ConstTableDeltaEntry {
 
 /// Minimal deterministic GPU hot-reload delta between two snapshots of compiled shaders (and
 /// optional `#[comptime]` lookup tables).
-#[derive(Debug)]
+#[cfg_attr(not(blaze), derive(Debug))]
 #[blaze::linear]
 pub struct ShaderDelta {
     pub unchanged_shaders: u32,
