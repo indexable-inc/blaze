@@ -817,21 +817,26 @@ fn runs<T>(mut rest: &[T], same: impl Fn(&T, &T) -> bool) -> impl Iterator<Item 
 
 // Refinement only splits classes. Skip hashing and sorting singletons, but keep
 // their positions in the full class map for callers that reference them.
-fn refinement_entries<'a>(classes: &[u32], next: &mut [u32], entries: &'a mut [Entry]) -> &'a mut [Entry] {
+fn refinement_entries<'a>(
+    classes: &[u32], next: &mut [u32], entries: &'a mut [Entry],
+) -> Result<&'a mut [Entry], FoldError> {
     // Reuse the destination as scratch before seeding the unchanged classes.
+    if next.len() != classes.len() {
+        return Err(FoldError::Incomplete("ICF refinement classes"));
+    }
     next.fill(0);
     for &class in classes {
-        next[idx(class)] += 1;
+        *at_mut(next, idx(class))? += 1;
     }
     let mut len = 0;
     for (pos, &class) in classes.iter().enumerate() {
-        if next[idx(class)] > 1 {
-            entries[len].pos = index(pos);
+        if *at(next, idx(class))? > 1 {
+            at_mut(entries, len)?.pos = index(pos);
             len += 1;
         }
     }
     next.copy_from_slice(classes);
-    &mut entries[..len]
+    at_mut(entries, ..len)
 }
 
 fn partition(
@@ -1452,7 +1457,8 @@ pub fn fold_records<J: HashJobs>(
             }
             Some(hash)
         })?;
-        let refined = partition(entries.as_slice(), next.as_mut_slice(), |a, b| {
+        let singletons = n - active.len();
+        let refined = singletons + partition(active, next.as_mut_slice(), |a, b| {
             Ok(at(classes, idx(a))? == at(classes, idx(b))?
                 && records.same_targets_under_classes(
                     records.member(a).ok_or(FoldError::Incomplete("ICF candidate"))?,
