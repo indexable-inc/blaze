@@ -908,30 +908,28 @@ fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) -> Result<(), ParseError
 }
 
 pub(crate) fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
-    static ITEM_KIND: [Option<ItemKind>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
-        (K::FN, Some(ItemKind::Fn)),
-        (K::STRUCT, Some(ItemKind::Struct)),
-        (K::ENUM, Some(ItemKind::Enum)),
-        (K::UNION, Some(ItemKind::Union)),
-        (K::TRAIT, Some(ItemKind::Trait)),
-        (K::IMPL, Some(ItemKind::Impl)),
-        (K::MODULE, Some(ItemKind::Mod)),
-        (K::USE, Some(ItemKind::Use)),
-        (K::CONST, Some(ItemKind::Const)),
-        (K::STATIC, Some(ItemKind::Static)),
-        (K::TYPE_ALIAS, Some(ItemKind::Type)),
-        (K::MACRO_DEF, Some(ItemKind::MacroDef)),
-        (K::MACRO_RULES, Some(ItemKind::MacroRules)),
-        (K::EXTERN_BLOCK, Some(ItemKind::ExternBlock)),
-        (K::EXTERN_CRATE, Some(ItemKind::ExternCrate)),
-        (K::MACHINE_DEF, Some(ItemKind::Machine)),
-        (K::VARIANT, Some(ItemKind::Variant)),
-        (K::RECORD_FIELD, Some(ItemKind::Field)),
-        (K::TUPLE_FIELD, Some(ItemKind::Field)),
-    ]);
-    if kind == K::MACRO_CALL {
-        return matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST
-            | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)).then_some(ItemKind::MacroCall);
+    match kind {
+        K::MACRO_CALL if matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST
+            | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)) => Some(ItemKind::MacroCall),
+        K::FN => Some(ItemKind::Fn),
+        K::STRUCT => Some(ItemKind::Struct),
+        K::ENUM => Some(ItemKind::Enum),
+        K::UNION => Some(ItemKind::Union),
+        K::TRAIT => Some(ItemKind::Trait),
+        K::IMPL => Some(ItemKind::Impl),
+        K::MODULE => Some(ItemKind::Mod),
+        K::USE => Some(ItemKind::Use),
+        K::CONST => Some(ItemKind::Const),
+        K::STATIC => Some(ItemKind::Static),
+        K::TYPE_ALIAS => Some(ItemKind::Type),
+        K::MACRO_DEF => Some(ItemKind::MacroDef),
+        K::MACRO_RULES => Some(ItemKind::MacroRules),
+        K::EXTERN_BLOCK => Some(ItemKind::ExternBlock),
+        K::EXTERN_CRATE => Some(ItemKind::ExternCrate),
+        K::MACHINE_DEF => Some(ItemKind::Machine),
+        K::VARIANT => Some(ItemKind::Variant),
+        K::RECORD_FIELD | K::TUPLE_FIELD => Some(ItemKind::Field),
+        _ => None,
     }
     ITEM_KIND.get(crate::syntax_index(kind)).copied().flatten()
 }
