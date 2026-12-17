@@ -704,7 +704,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             written,
             written_range: at.written,
             local: local.is_some(),
-            answers: vector(self.alloc),
+            answers: vector::<TokenStream<'a>>(self.alloc),
             pending: None,
         })
     }

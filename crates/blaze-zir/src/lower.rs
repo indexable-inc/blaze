@@ -229,9 +229,9 @@ pub struct OutlineScratch<'a> {
 impl<'a> OutlineScratch<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
-            stack: vector(alloc),
-            spans: vector(alloc),
-            opaque_events: vector(alloc),
+            stack: vector::<Frame>(alloc),
+            spans: vector::<ItemSpan>(alloc),
+            opaque_events: vector::<u32>(alloc),
             surface: crate::file_items::OutlineScratch::new_in(alloc),
         }
     }

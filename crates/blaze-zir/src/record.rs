@@ -8,12 +8,12 @@ pub(crate) mod opaque;
 use crate::syntax::wide;
 use crate::BpTreeView;
 use blaze_surface::{FileItemsView, OwnedFileItems};
-use crate::{checked_offset, wire_size};
+use crate::wire_size;
 use blaze_format::{
     FormatError, Part as WirePart, Persist, Record, SchemaHash, Slice, Verified, Writer, WriterIn,
-    declared::Reflected, schema_of,
+    schema_of,
 };
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 use crate::{Ctx, Edition, Extensions, Hole, ItemFingerprint, ItemIdentityKey, ItemKind,
     ItemMetadata, ItemSigHash, ItemBodyHash, ItemSpan, MacroCallExtra, MacroPlace, NONE,
     NodeRow, Origin, RangeU32, SpanMapView, ZirFile, ZirInst, ZirTag, blaze_flags, inst_flags,
@@ -69,44 +69,44 @@ pub struct ZirRecord {
 }
 
 impl ZirRecord {
-    const MAGIC: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("magic");
-    const SETTINGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("settings");
-    const SOURCE_LEN: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("source_len");
-    const TAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("tags");
-    const FLAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("flags");
-    const DATA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("data");
-    const EXTRA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("extra");
-    const ITEM_KIND: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_kind");
-    const ITEM_FLAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_flags");
-    const ITEM_METADATA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_metadata");
-    const ITEM_PARENT: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_parent");
-    const ITEM_BP_BYTES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_bp_bytes");
-    const ITEM_NAME: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_name");
-    const ITEM_DISAMBIG: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_disambig");
-    const ITEM_SIG_RANGE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_sig_range");
-    const ITEM_BODY_RANGE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_body_range");
-    const ITEM_SIG_HASH: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_sig_hash");
-    const ITEM_BODY_HASH: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_body_hash");
-    const INST_SPAN_DELTA: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("inst_span_delta");
-    const SPAN_OVERFLOW: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("span_overflow");
-    const SPAN_OVERFLOW_INST: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("span_overflow_inst");
-    const INST_ITEM: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("inst_item");
-    const ITEM_FILE_STARTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_file_starts");
-    const LINE_STARTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("line_starts");
-    const STRINGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("strings");
-    const RAW_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("raw_tokens");
-    const TOKEN_RANGES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token_ranges");
-    const INST_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("inst_tokens");
-    const ITEM_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_tokens");
-    const ITEM_SIG_TOKENS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("item_sig_tokens");
-    const HYGIENE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("hygiene");
-    const TOKEN_INPUTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token_inputs");
-    const TOKEN_CONTEXTS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token_contexts");
-    const ORIGIN_MAP: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("origin_map");
-    const HOLES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("holes");
-    const SURFACE_RECORD: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("surface_record");
-    const SURFACE_DIGEST: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("surface_digest");
-    const SURFACE_NAMES: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("surface_names");
+    const MAGIC: usize = offset_of!(ZirRecord, magic);
+    const SETTINGS: usize = offset_of!(ZirRecord, settings);
+    const SOURCE_LEN: usize = offset_of!(ZirRecord, source_len);
+    const TAGS: usize = offset_of!(ZirRecord, tags);
+    const FLAGS: usize = offset_of!(ZirRecord, flags);
+    const DATA: usize = offset_of!(ZirRecord, data);
+    const EXTRA: usize = offset_of!(ZirRecord, extra);
+    const ITEM_KIND: usize = offset_of!(ZirRecord, item_kind);
+    const ITEM_FLAGS: usize = offset_of!(ZirRecord, item_flags);
+    const ITEM_METADATA: usize = offset_of!(ZirRecord, item_metadata);
+    const ITEM_PARENT: usize = offset_of!(ZirRecord, item_parent);
+    const ITEM_BP_BYTES: usize = offset_of!(ZirRecord, item_bp_bytes);
+    const ITEM_NAME: usize = offset_of!(ZirRecord, item_name);
+    const ITEM_DISAMBIG: usize = offset_of!(ZirRecord, item_disambig);
+    const ITEM_SIG_RANGE: usize = offset_of!(ZirRecord, item_sig_range);
+    const ITEM_BODY_RANGE: usize = offset_of!(ZirRecord, item_body_range);
+    const ITEM_SIG_HASH: usize = offset_of!(ZirRecord, item_sig_hash);
+    const ITEM_BODY_HASH: usize = offset_of!(ZirRecord, item_body_hash);
+    const INST_SPAN_DELTA: usize = offset_of!(ZirRecord, inst_span_delta);
+    const SPAN_OVERFLOW: usize = offset_of!(ZirRecord, span_overflow);
+    const SPAN_OVERFLOW_INST: usize = offset_of!(ZirRecord, span_overflow_inst);
+    const INST_ITEM: usize = offset_of!(ZirRecord, inst_item);
+    const ITEM_FILE_STARTS: usize = offset_of!(ZirRecord, item_file_starts);
+    const LINE_STARTS: usize = offset_of!(ZirRecord, line_starts);
+    const STRINGS: usize = offset_of!(ZirRecord, strings);
+    const RAW_TOKENS: usize = offset_of!(ZirRecord, raw_tokens);
+    const TOKEN_RANGES: usize = offset_of!(ZirRecord, token_ranges);
+    const INST_TOKENS: usize = offset_of!(ZirRecord, inst_tokens);
+    const ITEM_TOKENS: usize = offset_of!(ZirRecord, item_tokens);
+    const ITEM_SIG_TOKENS: usize = offset_of!(ZirRecord, item_sig_tokens);
+    const HYGIENE: usize = offset_of!(ZirRecord, hygiene);
+    const TOKEN_INPUTS: usize = offset_of!(ZirRecord, token_inputs);
+    const TOKEN_CONTEXTS: usize = offset_of!(ZirRecord, token_contexts);
+    const ORIGIN_MAP: usize = offset_of!(ZirRecord, origin_map);
+    const HOLES: usize = offset_of!(ZirRecord, holes);
+    const SURFACE_RECORD: usize = offset_of!(ZirRecord, surface_record);
+    const SURFACE_DIGEST: usize = offset_of!(ZirRecord, surface_digest);
+    const SURFACE_NAMES: usize = offset_of!(ZirRecord, surface_names);
 }
 
 const _: () = assert!(

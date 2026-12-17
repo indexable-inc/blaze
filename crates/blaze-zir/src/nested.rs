@@ -1875,9 +1875,9 @@ fn scan_at<'a>(text: &str, depth: u16) -> Nested<'a> using alloc: Alloc<'a> {
         own_surface: bool,
     }
     let mut scratch = ScanScratch {
-        stack: vector(alloc),
-        heads: vector(alloc),
-        blocks_state: vector(alloc),
+        stack: vector::<Open>(alloc),
+        heads: vector::<GroupHead>(alloc),
+        blocks_state: vector::<BlockState>(alloc),
     };
     let mut root = scan_one(text, &mut scratch);
     if root.end == NestedEnd::Unbalanced {
