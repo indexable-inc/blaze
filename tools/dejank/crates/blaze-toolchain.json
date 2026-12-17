@@ -1,8 +1,8 @@
 {
   "crate": "blaze-toolchain",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4014,
+  "wave": 4,
+  "last_pr": 4043,
   "fixed": [
     {
       "pr": 3950,
@@ -28,17 +28,31 @@
         "crates/blaze-toolchain/src/record.rs",
         "crates/blaze-toolchain/src/shelf.rs"
       ]
+    },
+    {
+      "pr": 4043,
+      "lane": "H181",
+      "severity": "P1",
+      "summary": "Enforce #![forbid(unsafe_code)] and harden implied-cfg, manifest header, pack footer, and sysroot lookup paths across 5 files",
+      "mechanism": "Added crate-level #![forbid(unsafe_code)] and bounded unit numbering in lib.rs; hardened lexer reads, nesting counters, line numbering, module-path allocation, and dependency conversion in implied.rs; strengthened header validation and wire-index handling in record.rs; checked read lengths and pack footer extraction in shelf.rs; unified sysroot lookup and removed a redundant panic in side.rs; confirmed zero Stage-0 traps, finite-enum wildcards, or unchecked align roundings.",
+      "files": [
+        "crates/blaze-toolchain/src/implied.rs",
+        "crates/blaze-toolchain/src/lib.rs",
+        "crates/blaze-toolchain/src/record.rs",
+        "crates/blaze-toolchain/src/shelf.rs",
+        "crates/blaze-toolchain/src/side.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical toolchain manifest, shelf, and implied-cfg crate; zero open P0/P1 findings after H36 (#3950) and H114 (#4014)."
+    "notes": "Canonical toolchain manifest, shelf, and implied-cfg crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), and H181 (#4043)."
   },
   "conclusions": [
     "Checked manifest structural validation, canonical sorted target lookup, unique sysroot roles, and bounded implied-cfg resolution landed in H36 (#3950).",
     "Canonical source pack-kind decoding is centralized in record::source_pack_kind and shared with blaze-world (#4014).",
-    "Cross-crate seam audit across (blaze-build, blaze-world, blaze-units, blaze-roots, blaze-lock, blaze-pins, blaze-toolchain) confirmed zero remaining split-brain invariants (#4014)."
+    "H181 (#4043) enforced #![forbid(unsafe_code)], hardened implied.rs/record.rs/shelf.rs/side.rs against panics and narrowing casts, and verified zero Stage-0 traps or finite-enum wildcards."
   ]
 }
