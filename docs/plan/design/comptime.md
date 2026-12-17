@@ -5,6 +5,12 @@ date: 2026-11-09
 ---
 # Compile-time reflection (`comptime`)
 
+Starting with `blaze-2026.11`, [edition policy](edition.md#safe-by-default) bans
+`macro_rules!` and procedural macros. Use `#[blaze::reflect]` and `inline for` to
+traverse fields or variants. The policy calls type synthesis `comptime fn(...) -> type`.
+The [parser example](../../../crates/parser/src/tests/comptime.rs) spells a struct
+constructor `comptime fn Partial(comptime T: Type) -> Type`.
+
 Three phases, each usable on its own:
 
 1. **`core::mem::type_info` complete.** The nightly's reflection API (`feature(type_info)`,

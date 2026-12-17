@@ -16,7 +16,7 @@ edition = "blaze-2026.11"
 ```
 
 See [edition selection](std.md#the-blaze-edition-opting-in) for the manifest and standard
-library. Ordinary Rust editions keep their existing behavior.
+library. Edition selection is per package, including dependencies.
 
 ## Safe by default
 
@@ -26,6 +26,15 @@ Crates default to `#![forbid(unsafe_code)]`. Production code denies `unwrap`, `e
 Name every finite enum variant, order observable and hashed collections deterministically,
 and [bound wire counts and recursion](using-alloc-unification.md#safety-packs-14).
 Closed effects by default begin in `blaze-2027`.
+
+From `blaze-2026.11` onward, edition policy bans `macro_rules!` and procedural macros.
+Use `#[blaze::reflect]` and `inline for` to specialize code over fields or variants,
+and [`comptime fn(...) -> type`](comptime.md) to synthesize structs and enums.
+`Edition`, `BlazeEdition` and `PackageEdition` report these defaults through
+`denies_macros()` and `enables_comptime_type_fns()`.
+
+Rust 2015–2024 keep their macro semantics for crates.io compatibility. The
+[proc-macro plan](proc-macros.md) describes confinement and the proposed SFI executor.
 
 ## Dual canonical projection
 
@@ -41,12 +50,22 @@ This is a format contract. The checkout has [content keys](../../../crates/blaze
 and [local demand indices](../../../crates/blaze-lazy-demand/src/lib.rs). A local `ItemId(u32)`
 cannot serve as the persistent identity. The snapshot codec and round-trip proof remain open.
 
-Normalize syntax before comparing semantic identities. [ZIR pipe lowering](../../../crates/blaze-zir/src/body/desugar.rs)
-inserts the left operand as the first explicit argument. `x |> f` becomes `f(x)`,
-`x |> f(a)` becomes `f(x, a)` and `x |> obj.m(a)` becomes `obj.m(x, a)`.
-Postfix `x.match { arms }` means `match x { arms }` with the same exhaustiveness rules.
-The [formatter](../../../crates/blaze-fmt/src/matches.rs) handles this spelling.
-Full parser support remains a target.
+## Pipes and postfix match
+
+In `blaze-2026.11`, pipes group left. Normalize these forms before comparing identities.
+
+- `x |> f` calls `f(x)`. `x |> f(a)` calls `f(x, a)` and `x |> obj.m(a)` calls `obj.m(x, a)`.
+- `x |> f(a, _)` is the placeholder spelling for `f(a, x)`. A nested `g(_)`
+  does not mark a slot in `f`. [Syntax](../../../crates/syntax/src/tests.rs) recognizes
+  the slot, but [ZIR](../../../crates/blaze-zir/src/body/desugar.rs) still prepends the
+  input unconditionally. Write `f(a, x)` when the argument position matters.
+- `x |> match { ... }` and `x.match { ... }` both mean `match x { ... }`.
+  The [parser](../../../crates/parser/src/grammar/expressions.rs) keeps `x` as the
+  scrutinee and [ZIR](../../../crates/blaze-zir/src/body/machine.rs) lowers a normal match.
+
+The [formatter](../../../crates/blaze-fmt/src/parse/lower/mod.rs) rejects `PIPE_GT`.
+Its [printer](../../../crates/blaze-fmt/src/matches.rs) supports postfix match, but
+[AST lowering](../../../crates/blaze-fmt/src/parse/lower/expr.rs) selects prefix form.
 
 ## Design criteria
 
@@ -74,7 +93,7 @@ it.
 | 6 | **Effects are what a function is expected to do.** `#[blaze::expect(panic, alloc, block, diverge)]` lists a function's effects exactly: an unlisted one is checked absent, and a word of its own list is checked present; a module's `#![blaze::expect(..)]` is the default of the functions in it; pure is derived; ambient, unsafe and may-suspend follow the same form; a function that takes a closure does what the closure does. | `async`/`await`, and the async, const and `try_` twins of every API | [effects](effects.md), [extensions](extensions.md) 6.3 | medium |
 | 7 | **Values that must be used up.** A `#[blaze::linear]` value cannot be dropped; every path hands it to a function that takes it by value. | forgotten commits, drop bombs | [linear](linear.md) | medium |
 | 8 | **Contracts and pattern types.** `requires` and `ensures` on a function; `usize is 1..` puts a range in the type, and `Conn is Conn::Open { .. }` a variant. | preconditions in doc comments, restated checks, `unreachable!()` after a match already made | [contracts](contracts.md), here | medium |
-| 9 | **Compile-time reflection.** `inline for f in fields_of::<T>()` in ordinary typed code. | most derive proc macros | [comptime](comptime.md) | large |
+| 9 | **Compile-time reflection.** `inline for f in fields_of::<T>()` in ordinary typed code. | derive boilerplate | [comptime](comptime.md) | large |
 | 10 | **`&uniq T`.** The unique reference is spelled for what it guarantees. `&mut T` means the same and is the old spelling. | the belief that `&` means immutable and `&mut` means mutable | here | small |
 | 11 | **Portable SIMD.** The pinned nightly's `core::simd` with no `#![feature]`, `simd::native_lanes!`, and `#[blaze::multiversion]` (`#![blaze::simd]`). Availability and code generation, no new syntax, so it is not counted among the ten. | `#![feature(portable_simd)]`, per-architecture `core::arch` code, hand-written feature dispatch | [simd](simd.md) | medium |
 | 11 | **Early drop.** A value whose destructor only frees memory (`Vec`, `String`, `Box`, a struct of them, a type marked `#[blaze::drop(early)]`) is dropped after its last use; a guard keeps its scope. `#![blaze::early_drop]`. | `drop(x);` written to end a borrow, blocks opened to end one, memory held to the end of a long function | [early-drop](early-drop.md) | medium |
@@ -88,7 +107,7 @@ features some of them are written with):
 | `#![feature(blaze_const_exprs)]` | const generic arguments and array lengths that are expressions over generic parameters, unified by value or by a normal form | [ownership](ownership.md) |
 | `#[blaze::holds]` | a type that holds its type arguments where no field shows it, so a handle over a linear value is linear (part of change 7) | [linear](linear.md), rule 7 |
 | `#![feature(blaze_implied_bounds)]` | the bounds a struct, enum, union or trait declares hold in every function, impl and trait whose header names it, unwritten | [implied bounds](implied-bounds.md) |
-| `#![feature(blaze_anon_params)]` | a `_` type argument in a function's parameter types or an impl's header is a parameter of its own, bounded by its position (`fn len<T>(v: &Vec<T, _>)`); turns on implied bounds | [implied bounds](implied-bounds.md) |
+| `#![feature(blaze_anon_params)]` | a `_` type argument in a parameter or impl header introduces a parameter bounded by its position (`fn len<T>(p: &Pool<T, _>)`) and enables implied bounds | [implied bounds](implied-bounds.md) |
 
 ### Rules for the four that have no spec yet
 
@@ -189,7 +208,7 @@ by its type and name; a whole `Io` cannot be asked for.
 
 ## What the edition removes
 
-These proposed removals extend the defaults above. The migration lints follow.
+The table includes both edition defaults and proposed removals.
 
 | removed | instead |
 |---|---|
@@ -201,15 +220,14 @@ These proposed removals extend the defaults above. The migration lints follow.
 | global mutable state: `static mut`, a `static` with interior mutability, thread-locals | a value someone owns and passes, or a context |
 | `unsafe` outside the trusted list | safe code, or a reviewed entry in the list |
 | the spelling `&mut` | `&uniq` |
-| derive proc macros that reflection covers | `fields_of` and friends; proc macros stay for foreign syntax |
+| `macro_rules!` and procedural macros | typed reflection and compile-time type functions |
 
 Not touched: ownership and borrowing, traits and coherence, monomorphization, enums and `match`,
 `Result` and `?`, `unsafe` as a marked boundary, and the syntax everything else already reads.
 
 ## The lints
 
-The group `blaze::edition` is how a crate gets ready before the edition exists, and how blaze's
-own crates are held to it. It is `allow` by default; a crate or workspace turns it on
+The `blaze::edition` group helps crates prepare for migration. A crate or workspace enables it
 (`edition = "warn"` in `clippy.toml`, or `#![warn(blaze::edition)]`). Under the edition every one
 is an error. Where a mechanical fix exists, `blaze check --fix` applies it.
 
@@ -236,7 +254,7 @@ is an error. Where a mechanical fix exists, `blaze check --fix` applies it.
 | `blaze::could_be_program_lifetime` | a private struct with no `Drop` whose every instance is leaked or built into a `static` | none: names where instances are kept and the gain |
 | `blaze::could_be_ref32` | a field of a holder stored many times that holds a program-lifetime type by `&'static`, `Arc`, `Rc` or `Box` | the field becomes `Ref32<T>` when it is a private `&'static T` every literal writes from a `Ref32` |
 | `blaze::derivable_by_reflection` | a derive that reflection covers (once change 9 exists) | none at first |
-| `blaze::proc_macro_derive`, `proc_macro_attribute`, `proc_macro_fn_like` (the group `blaze::proc_macro`) | a procedural macro a workspace crate defines, one finding per macro, naming it and its kind: code blaze cannot see through | none: names the replacement of its kind (a generic impl over fields, reflection over the item, a `const fn`; a macro that parses a foreign syntax may stay) |
+| `blaze::proc_macro_derive`, `proc_macro_attribute`, `proc_macro_fn_like` (the group `blaze::proc_macro`) | a procedural macro defined in the workspace, by name and kind | suggests a generic impl, reflection or a typed function |
 | `blaze::build_script_ambient` | a workspace build script's use of the standard library's ambient file system, environment, processes, network or clock, one finding per item with its count: code blaze must run and trace to key | none: names the capability to take |
 | `blaze::std_use` | a use of an item of Rust's `std` that [bstd](std.md) replaces or forbids (ambient authority, a hidden cost, a global-heap allocation, a renamed type), by what it resolves to, one finding per item per function with its count; `build_script_ambient` is the same table and walk over a build script | the renames (`Arc` to `bstd::sync::Shared`, ...); none for the rest, which change what a function is handed |
 

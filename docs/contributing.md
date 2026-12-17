@@ -75,6 +75,9 @@ The fork repositories (indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are
 
 ### Where new code goes
 
+Break public Blaze APIs freely when a simpler design replaces them. Migrate all callers
+in the same change and delete the old API and any compatibility shims.
+
 New code that is the language's semantics goes in the front end's crates: name resolution
 (`blaze-scope`), traits (`blaze-solve`), types (`blaze-ty`, `blaze-typeck`), the body and its
 lowering (`blaze-zir`, `blaze-typeck`), the flow and the borrow check (`blaze-flow`,
@@ -84,17 +87,15 @@ function's code is made from. They ask for items only through `blaze-surface`'s 
 the code generator relies on it: codegen does not compensate. A crate of its own is better than
 growing one of these.
 
-A new crate allocates as little as it can and names every allocator from its first line
-(rule `bump-allocate`): it borrows or writes into the caller's buffer where that does, and a
-function that must allocate is handed the allocator (a `&Frame` or an `A: Allocator`) and names
-it where it makes a value: a collection by `new_in` (`AVec::new_in(frame)`: its one choice is
-the allocator, D172), any other type in its one `T::new(TOpts { alloc, .. })` (rule
-`options-struct`). No comment keeps an implied
-allocator from `blaze::implicit_allocator`. The gate holds a new crate there: a crate with no row
-in `tools/ratchets/alloc-sites.txt` is held to no `// alloc:` line and no `expect`
-of the lint outside tests (and, once no `// alloc:` line is left anywhere, no line naming
-`Global`), and every other crate's row only shrinks
-(`scripts/src/bin/allocs.rs`).
+Borrow a slice or write into the caller's buffer when possible. For owned storage use
+[`bstd::cap::Vec<T>`](plan/design/using-alloc-unification.md) and supply `using alloc: Alloc<'_>`
+on growth. The vector stores zero allocator bytes. Use `blaze_own::cap::BrandedVec<'id, T>`
+when the type must tie growth and teardown to one allocator.
+
+The [allocation gate](../scripts/src/bin/allocs.rs) allows a new crate no
+`// alloc:` comments or `allow`/`expect` exemptions for `blaze::implicit_allocator` outside tests.
+Existing limits in `tools/ratchets/alloc-sites.txt` can only shrink. The gate starts
+enforcing the `Global` limits once the last `// alloc:` comment is gone.
 
 A function that can fail returns an error type of its module: an enum or struct naming what
 failed and the thing it failed on, with `Display` (rule `errors-name-the-thing`), never

@@ -13,6 +13,14 @@ cd my-project
 blaze check
 ```
 
+Keep your package on a Rust edition (2015–2024) if it relies on Rust macros. To opt into the
+[Blaze edition](plan/design/edition.md), set `edition = "blaze-2026.11"` under `[package]`.
+This and later Blaze editions ban `macro_rules!` and procedural macros. Use
+`#[blaze::reflect]` and `inline for` to traverse fields, and a function such as
+`comptime fn Partial(comptime T: Type) -> Type`
+to generate structs or enums. See [pipes and postfix match](plan/design/edition.md#pipes-and-postfix-match)
+for `|>` and `.match` examples and current formatter limits.
+
 There is no daemon: each command is a process that answers and exits, from records kept under
 blaze's home (docs/plan/design/bottom.md, "The commands"). No `cargo build` and no rustc run.
 

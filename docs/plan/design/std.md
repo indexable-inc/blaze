@@ -1547,10 +1547,11 @@ path, the host) and the kind. No catch-all `io::Error`, no error without its sub
 
 ## Memory is explicit
 
-Use the [unified container model](using-alloc-unification.md). An empty
-`bstd::cap::Vec<T>` needs no allocation. Provide the task frame for scratch growth,
-the caller's allocator for returned storage and a record for persistent results.
-Use fallible growth to report allocation failure.
+Use [`bstd::cap::Vec<T>`](using-alloc-unification.md) for scratch and returned buffers.
+It stores zero allocator bytes. Grow it fallibly in the task frame for scratch or
+the caller's allocator for returned storage. When the allocator pairing needs a
+type proof, use `blaze_own::cap::BrandedVec<'id, T>` inside `BrandedAlloc::scope`.
+For untrusted input, [bound reservations by unread bytes and limit recursion](using-alloc-unification.md#safety-packs-14).
 
 ### One handle, not a type parameter
 
@@ -1736,15 +1737,17 @@ Decided 2026-11-12 (S5, slice 1 built). A package opts in; nothing else changes 
 edition = "blaze-2026.11"
 ```
 
-One spelling. A key cargo could read (`[package.metadata.blaze]`) lost: a package of the
-edition is not a cargo package (its `std` is bstd and its `main` takes parameters), so cargo
-stopping at the edition key, naming it, is the true error, and one that parsed would only fail
-later and worse. blaze's own crates are on `edition = "2024"` (decision D25) and use bstd as a dependency by name. `edition.workspace = true` inherits it.
+From `blaze-2026.11` onward, the [edition policy](../../../crates/edition/src/lib.rs)
+bans `macro_rules!` and procedural macros. Use `#[blaze::reflect]` and `inline for`
+to inspect fields and variants, and Zig-style `comptime fn(...) -> type` to synthesize
+structs and enums. Rust 2015–2024 keep their macro semantics. The [confinement plan](proc-macros.md)
+targets Tier 1 SFI for safe Rust proc macros and Tier 2 isolation for native tools,
+unsafe code and FFI (`hvbox` on macOS).
 
 To the front end the manifest value is two things (`edition::BlazeEdition`, the one home of
 every spelling): the Rust edition it fixes (2024, for the parser, name resolution and every
 manifest rule) and the crate attribute `#![blaze::edition = "2026.11"]` on each crate of the
-package. With `edition = "blaze-2026.11"`, the manifest loader rejects explicit build scripts
+package. With `edition = "blaze-2026.11"`, the manifest loader rejects declared or discovered build scripts
 and proc-macro targets. The attribute is the tracked input: a
 crate's key hashes its crate attributes, so no query result, record or object is shared
 between a crate with it and one without. A root file may write the attribute itself (a
@@ -1822,9 +1825,8 @@ warns by default from the same day `blaze new` defaults to the edition
 (`ready::EDITION_SHIPS`): until a package of the edition builds wherever blaze runs, telling
 people to move would be a nag. blaze's own workspace allows it (D25).
 
-Deferred, a row each below: tests (S5b), the sandbox derived from `main` (S5c), bstd shipped
-with blaze (S5d), `Out` on the driver (S5e), build scripts and proc macros (S5f), the global
-heap refused by the build (S5g).
+Deferred work includes tests (S5b), the sandbox derived from `main` (S5c), shipping bstd
+with blaze (S5d), `Out` on the driver (S5e) and rejecting the global heap (S5g).
 
 ## Moving blaze onto it
 
@@ -1849,7 +1851,7 @@ Interface first, bottom last, so nothing waits on the runtime and every step lan
 | S5d | bstd ships with blaze and is given to every crate of the edition as `std` is given (`attach_std`), so the manifest's `bstd` line goes; `blaze_new::BSTD_SHIPS` and `ready::EDITION_SHIPS` turn on | `blaze new` then `blaze run` prints its line on a machine with no checkout of blaze; the release's install check uses it |
 | S5e | `Out` (and standard input) as effects of the drivers, with the context's deadline | `rt::write_out` is gone from S4's ban list |
 | S5g | No global heap in the edition, at build time: the `global_alloc` effect (S2) is an error in a crate of the edition over what it reaches, old-edition dependencies proved or trusted with their heap as one named arena | diagnose the call path reaching the global allocator and accept capability-backed growth |
-| S5f | A build script and a proc-macro target of an edition package take capabilities (`ready::CAPABILITIES_FOR_BUILD_SCRIPTS`) | they are of the edition, not Rust 2024 |
+| S5f | Reject declared or discovered build scripts and proc-macro targets in Blaze edition manifests | The [manifest loader](../../../crates/blaze-manifest/src/layout/mod.rs) reports the package and declaration. |
 | S6 | C dependencies as wasm, the registry, the migration (`blaze fix --edition`, which rewrites `main`, `std::` paths the table of `blaze::std_use` covers, and the manifest) | each has its own row when S5c is met |
 
 S1 and S2 do not depend on each other. S3 is the long one: about 270 files name `std::fs`, 280
@@ -2094,8 +2096,8 @@ contracts (blaze-std; see its row), fn_delegation (blaze-fmt).
 
 | feature | at the pin | what it buys | where | verdict | the probe's result |
 |---|---|---|---|---|---|
-| `macro_derive`, `macro_attr`, `macro_metavar_expr`, `macro_metavar_expr_concat` | plain unstable | derives and attributes in `macro_rules!`: no proc-macro crate, nothing to sandbox or compile to wasm | small derives (field counts and names, getters, variant names), span attributes | use now for items without generics; a generic item must be parsed by hand (not probed) | a struct's 3 fields and names, `get_<field>` getters by `${concat}`, `${index()}`, an enum's 3 variant names, a `#[traced("kit")]` attribute: all right (macros.rs) |
-| `decl_macro` (`pub macro`) | plain unstable | a macro that is an item: named by path, private by default | every crate with a tool attribute at its root | use now in place of `#[macro_export]` in such crates | under `#![blaze::sans_io]`: `crate::macros::value!` from another module and from another crate both compile; the `#[macro_export]` twin is refused with the recorded error (decl_macro_root.rs, decl_macro_lib.rs, macro_export_root.rs) |
+| `macro_derive`, `macro_attr`, `macro_metavar_expr`, `macro_metavar_expr_concat` | plain unstable | derives and attributes in `macro_rules!` | Rust-edition compatibility | use reflection in Blaze crates | a struct's 3 fields and names, `get_<field>` getters by `${concat}`, `${index()}`, an enum's 3 variant names, a `#[traced("kit")]` attribute: all right (macros.rs) |
+| `decl_macro` (`pub macro`) | plain unstable | a macro named by path, private by default | Rust-edition compatibility | use reflection in Blaze crates | under `#![blaze::sans_io]`: `crate::macros::value!` from another module and from another crate both compile; the `#[macro_export]` twin is refused with the recorded error (decl_macro_root.rs, decl_macro_lib.rs, macro_export_root.rs) |
 | `fn_delegation` | plain unstable | `reuse Trait::{a, b} { self.0 }` forwards a trait through a newtype | newtype ids and wrappers in blaze-kit and blaze-own | use now | three methods forwarded, right answers (ergonomics.rs) |
 | `default_field_values` | plain unstable | `Opts { x: 1, .. }` with defaults at the field | options whose defaults are decisions; not bounds the caller must choose (`Limits` stays without) | use now | right (ergonomics.rs) |
 | `deref_patterns` | plain unstable | match through an interned handle | the front end's interned types | use now; the type needs `unsafe impl DerefPure` (`deref_pure_trait`), an obligation to state | right through a user `Deref` (ergonomics.rs) |

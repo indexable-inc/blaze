@@ -54,10 +54,14 @@ over time, including retries, timeouts, cache changes and restarts.
 Drive the real sans-IO core with `blaze_sim::check` or `blaze_sim::simulate`. Draw operations,
 limits, faults, crash points and schedules from one tape. Use `blaze_core::sim::Sim` for effects
 and `blaze-check` for atomic interleavings. Check a property against an independent reference
-model after each step and restart. Require typed reach points (`points!`, `Config::must_reach_points`)
-and planted-bug controls (`plants!`, `controls`) for each safeguard. Run many seeds and print the
+model after each step and restart. Require typed reach points (`Point`, `Config::must_reach_points`)
+and planted-bug controls (`Plant`, `controls`) for each safeguard. Run many seeds and print the
 failing seed, step and replay tape.
 
+- **Safety Packs 1–4.** Draw truncated and overflowing `CheckedLeb128` inputs. Exercise
+  `WireSlice::checked_reserve_count` with zero widths, overflow and one byte short.
+  Cross `Depth<MAX>` at the boundary. Inject interruptions for `eintr_retry`, count
+  `ScopeGuard` cleanups and model `bstd::fs::write_atomic` failing after rename.
 - **Bounded walks and proofs.** Force depth and step exhaustion separately, one step short of a
   decisive result. Assert a typed `Limit` and no cached conclusion for the unfinished goal. Retry
   with sufficient fuel against the same cache and compare with a fresh run. Plant a spurious
@@ -192,30 +196,19 @@ grinding.
 
 ## failing-e2e-first (rule 102)
 
-**No Unit-Tested Islands & Red-to-Green Vertical E2E Gate (all domains — compiler passes, runtime
-subsystems, transports, CLI, UI):** Building isolated passes, drivers, handlers, or endpoints whose
-crate-local unit tests pass while the live production seam stays unwired (or routing a demo through
-a legacy macro/path to get green output) is a **false completion**. Enforce four structural
-invariants across every domain — (1) language/compiler passes (`parser -> body-build/typeck -> lower
--> IR -> backend`), (2) runtime subsystems, transports, caching/incremental/remote-CAS/protocol
-handlers, and (3) `bstd`/CLI/UI/GPU drivers and apps: (a) **Live non-test caller required
-(`blaze::test_only`):** every new production pass, driver, or handler MUST have a live non-test
-caller wired into its real production entry point — never leave production code reachable only from
-`#[cfg(test)]` (enforce via `blaze::test_only`); (b) **Never silently discard decision/session
-values (`#[blaze::linear]` / `#[must_use]`):** decision structs, session guards, handles, and plan
-outputs returned by cores or builders must be linear/must-use and actually consumed by the caller —
-never dropped unread or replaced with no-op placeholders; (c) **Zero hardcoded stub callbacks
-(`no-fallback`):** never ship production wiring backed by stub closures or placeholder probes (such
-as always-`NotFound` lookups, empty fetchers, or constant-`false` gates) that make tests compile
-while bypassing real behavior; (d) **Trace live callers & write a failing E2E acceptance test
-FIRST:** before writing implementation code or fanning out parallel lanes on any user-facing or
-cross-layer feature/fix, grep/inspect from the real production entry point down to the backend to
-verify every middle seam, write one minimal failing E2E acceptance test exercising the exact
-capability through the real production entry point with zero legacy/macro shortcuts, and observe it
-failing on the missing seam before implementing. Crate-local unit tests are inner-loop diagnostics,
-not completion — a task is NEVER done (and you NEVER stop after a partial "Wave 1" PR) until the E2E
-test passes end-to-end through the real new path and any replaced legacy path is deleted
-(`whole-ports`).
+Before implementation or fan-out, trace the production caller through every layer. Write
+a minimal acceptance test through that entry point and observe failure at the missing seam.
+Require a live non-test caller (`blaze::test_only`), consumed decisions and guards
+(`#[blaze::linear]` / `#[must_use]`) and real callbacks. Finish when the test passes
+through the new path and the replaced path is gone. Unit tests alone cannot prove wiring.
+
+For `edition = "blaze-2026.11"` and later, test rejection of `macro_rules!` and procedural
+macros. Exercise struct and enum synthesis with `#[blaze::reflect]`, `inline for` and
+`comptime fn Partial(comptime T: Type) -> Type`. Keep Rust 2015–2024 compatibility
+fixtures for sandboxed crates.io proc macros. For [pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match),
+separate parser and formatting tests from execution. Check argument order for
+`x |> f(a)` and `x |> f(a, _)` and single scrutinee evaluation for `x |> match { ... }`
+and `x.match { ... }`.
 
 ## codex-for-big-refactors (rule 104)
 
@@ -321,7 +314,7 @@ mid-GC crashes:
   `1..=4` slots) via `SimLimits::draw_hostile(tape)` / `tape.tiny_cap(min, max, label)` /
   `tape.tiny_cap_or_shipped(shipped, min, hostile_max, label)` so every seed triggers rollovers,
   multi-segment splits, evictions, and compactions while still exercising `SHIPPED` on a slice of
-  seeds. Pair every cap with a typed reach point (`points!`, `Config::must_reach_points`) so a
+  seeds. Pair every cap with a typed reach point (`Point`, `Config::must_reach_points`) so a
   run that never crossed the boundary fails by name (`Verdict::Unreached`).
 - **Missing-artifact & torn-state fault injection (`blaze_sim::storage`):**
   Every durable-store DST draws a swarm via `StorageFaultSwarm::draw(tape)` and injects faults
@@ -331,7 +324,7 @@ mid-GC crashes:
   512 B sector-truncated unsynced tail), `StaleManifestRoot` (lagging/reverted manifest root),
   `ReorderedSync` (later sync durable ahead of an earlier unsynced write), and `CrashMidGc`
   (power loss mid-GC/compaction + crash-recovery reopen). Require `<StorageFaultPoint as Point>::IDS`
-  in `Config::must_reach_points` and add planted-bug controls (`plants!`, `controls`) proving the
+  in `Config::must_reach_points` and add planted-bug controls (`Plant`, `controls`) proving the
   oracle catches each missing safeguard. Worked example: `crates/blaze-sim/src/tests/storage.rs`.
 
 ### What exists today: `blaze_core::sim::Sim`

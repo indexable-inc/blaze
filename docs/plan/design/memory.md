@@ -28,24 +28,17 @@ All of it lives in `crates/blaze-mem`.
 | image values of any size that outlive requests and die one by one (syntax-tree blocks, token trees, crate sources' bytes) | **kept blocks**, `blaze_mem::Kept(tag)`: an `Allocator` over `blaze_mem::blocks`' size classes (four per doubling, 64 B to the largest class), one reserved region per class, no header (the class comes from the layout), bytes counted to the tag | one by one, onto its class's free list for the next value of that size; never to the general-purpose allocator. A class of blocks of 256 KiB or more gives a block's pages back to the OS as it is freed; a smaller class, once its free bytes pass 2 MiB, gives back the whole pages its free blocks cover until 1 MiB is left. The address range stays reserved, so a block keeps its address and the free list stays lock-free |
 | a whole program or test | **root**, `blaze_mem::Root`: one reservation in size classes, made at the entry (or a test's top) and handed down as `Alloc` (D102, D173) | when the program ends |
 
-Owned text names its allocator too (`blaze_mem::text`). std's `String`, `OsString` and
-`PathBuf` take none, so blaze_mem has its own, each a `Vec<u8, A>` with no default `A`:
+Choose the allocator by lifetime and keep the [container type](using-alloc-unification.md)
+fixed. `bstd::cap::Vec<T>` stores a pointer, length and capacity, with zero allocator
+bytes. Supply `using alloc: Alloc<'_>` on growth. Use `blaze_own::cap::BrandedVec<'id, T>`
+inside `BrandedAlloc::scope` when helpers must prove they use the same allocator.
+A frame-backed buffer cannot outlive its frame. Allocate longer-lived results in the
+caller's region and keep scratch separate.
 
-| type | is | made in a frame with |
-|---|---|---|
-| `blaze_mem::String<A>` | UTF-8, as std's `String`; compares, orders and hashes as `str` and borrows as it, so it is a map key found by `&str`; `fmt::Write`, `into_boxed_str` | `frame::string(frame, text)`, `String::new_in(frame)`, `format_in!(frame, ..)` |
-| `blaze_mem::OsString<A>` | any bytes, as std's `OsString` on unix; as `OsStr` | `frame::os_string(frame, text)` |
-| `blaze_mem::PathBuf<A>` | as std's `PathBuf` on unix (`push`, `pop`, `join`); as `Path` | `frame::path(frame, path)` |
-
-`OsString` and `PathBuf` are unix only: on Windows an `OsStr` is WTF-8, and std has no public
-way to join two of them as bytes soundly, so there the types are absent (naming one is a compile
-error), never a quiet global-heap stand-in. `blaze::implicit_allocator` points at these.
-
-Single-owner maps and sets name theirs the same way: `blaze_hash::HashMap<K, V, A>`,
-`HashSet<K, A>`, `ByHash<K, V, A>` and `ByHashSet<K, A>` (over blaze-swiss) have no default
-`A`, built with `new_in(alloc)`, `with_capacity_in(n, alloc)` and `from_iter_in(iter, alloc)`. A
-map that lives within a task takes the frame (`&Frame`); one that outlives it takes the request,
-revision or root allocator. Never a frame's allocator in something that outlives the frame.
+Use `cap::String` for UTF-8, `cap::Map` and `cap::Set` for lookup, and `cap::OrderMap`
+or `cap::OrderSet` for deterministic iteration. Keep OS paths at the driver boundary.
+The existing Unix `blaze_mem::OsString` and `blaze_mem::PathBuf` rely on byte-preserving
+joins that Windows WTF-8 paths cannot guarantee.
 
 ## Techniques
 

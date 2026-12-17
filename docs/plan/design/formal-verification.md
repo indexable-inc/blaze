@@ -1129,7 +1129,7 @@ anything that depends on layout beyond what the layout query proves (until v4).
 **Trust base:** v0's, plus the MIR semantics in Lean and its memory model, held to the MIR
 evaluator and to built code by the differential harness's runs.
 
-**First target:** the bump arena behind `Vec::new_in(frame)` (`bump-allocate`). Every block it
+**First target:** the bump arena supplied to `cap::Vec` growth via `using alloc`. Every block it
 hands out is in bounds, aligned, and disjoint from every other live block, and a reset frees
 exactly the frame's blocks.
 

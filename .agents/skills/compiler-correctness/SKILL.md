@@ -31,12 +31,12 @@ rustc's design is not such a bug. Superset means blaze may also accept more than
 (new syntax, attributes, semantics) only has to work under blaze, never under rustc, as long as it
 is opt-in and changes nothing for a program that doesn't use it.
 
-**Preserve six safety guarantees by construction.** `crates/edition` defines the canonical
-policy queries on `PackageEdition`, `BlazeEdition` and `Edition`. Use `PackageEdition` for
-manifests because `Edition` records only Rust syntax. All six queries (including
-`is_blaze_safe_by_default`) return `false` for Rust 2015–2024 to preserve crates.io parity
-and `true` for `blaze-2026.11` and later Blaze editions. The compiler, lints and `bstd`
-enforce the returned policy.
+Read manifest policy from `PackageEdition` in `crates/edition`. Syntax-only `Edition`
+loses the Blaze choice. For `edition = "blaze-2026.11"` and later, enforce the ban on
+`macro_rules!` and procedural macros (`denies_macros()`). Use `#[blaze::reflect]` and
+`inline for` to synthesize structs and enums in `comptime fn(...) -> type`
+(`enables_comptime_type_fns()`). Both queries are false for Rust 2015–2024.
+Verify enforcement independently of the policy flags.
 
 - Deny production `unwrap`, `expect`, `todo!`, `unimplemented!`, `unreachable!`, `panic!`,
   unchecked indexing and narrowing `as` casts (`denies_prod_panics`).
@@ -74,6 +74,10 @@ Rust's semantics, except one that only builds through a rustc soundness bug.
 
 ## blaze-uses-its-extensions (rule 6)
 
+Break public APIs across `bstd`, compiler crates, runtime and tools whenever a cleaner,
+safer or canonical abstraction exists. Port all callers together. Delete compatibility
+shims, deprecated aliases and duplicate shapes.
+
 Default to Blaze proof primitives in compiler crates, libraries, tools and tests. Start with the
 signature that rules out an invalid call. Check that Blaze rejects a raw input at a verified sink,
 a lost linear obligation on early return and an ambient effect in a pure function.
@@ -85,23 +89,26 @@ with the pinned nightly (`pins/toolchain`, `blaze-builds-blaze`). Register tool 
 invariant through private constructors and typed interfaces. Use full syntax directly in
 `edition = "blaze-2026.11"` crates, apps, demos and extension tests. Build and test with `blaze`.
 
+Trace [pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match)
+through each stage. `x |> f(a)` lowers to `f(x, a)`. Syntax recognizes a direct slot in
+`x |> f(a, _)`, a piped scrutinee in `x |> match { ... }` and postfix `x.match { ... }`.
+Parser acceptance alone establishes neither lowering nor formatter support.
+
 ## sandbox-everything (rule 9)
 
-3-Tier Native Execution & Confinement Model across ALL Blaze execution (`build.rs`, proc macros,
-`blaze run`, `blaze test`, `blaze repl`, and user programs): (1) **Tier 0 (`#[blaze::reflect]` +
-`inline for` + `#[blaze::soa]`):** compile-time reflection eliminates proc macros altogether for
-Blaze/`bstd` code. (2) **Tier 1 (Lean-4-verified base-relative AArch64 SFI — `blaze-sfi-verify`):**
-pure-Rust proc macros, `build.rs`, and generic Rust `std` programs compile to offset-addressed
-AArch64 SFI (`x26` base register + in-slice shadow stack + zero `SVC` instructions + `x23`
-`std::sys::pal::ix` / deterministic `host_comptime_frame` hostcalls), proving memory isolation,
-determinism, exact file/env read-tracing, and 100% relocatability/live-migratability across nodes at
-native speed without WASM. (3) **Tier 2 (`Command::new` `build.rs` & explicit opt-in
-`unsafe`/C/FFI):** refused loudly by default everywhere unless explicitly opted in
-(`--allow-unsafe=<crate>` or `[workspace.metadata.blaze.unsafe]`), and confined in Blaze's cross-OS
-deterministic hypervisor (`hvbox`/KVM/WHPX driving one sans-IO `DeterministicSentry`) + OS kernel
-confinement (macOS Seatbelt / Linux Landlock + seccomp / Windows Job Objects + AppContainer) with
-deterministic prefix maps and read tracing. Fail loudly if no sandbox can be made; **never**
-silently fall back to unconfined execution (`no-fallback`). External tools or libraries enter only
+Confine build scripts, proc macros, user programs and REPL input. Refuse execution
+when the required sandbox is unavailable. Record file and environment reads.
+
+The target tiers are compile-time reflection in Blaze code (Tier 0), AArch64
+software fault isolation for pure Rust (Tier 1), and owner-authorized hypervisor
+isolation for native tools, unsafe code and FFI (Tier 2, `hvbox` on macOS).
+
+Today the [proc-macro host](../../../crates/blaze-proc-macro/src/host.rs) runs
+`verified-safe` modules in process with explicit grants. Expansion of `sfi-verified`
+modules fails because the executor is unavailable. Other modules run in an
+OS-confined worker (Seatbelt on macOS, Landlock and seccomp on Linux).
+
+External tools or libraries enter only
 as pinned native inputs (`[workspace.metadata.blaze.native.<name>]`,
 docs/plan/design/native-inputs.md) mounted read-only at `/native/<name>`.
 
@@ -109,18 +116,9 @@ See [docs/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../d
 
 ## proc-macros-on-wasm (rule 10)
 
-Three-tier native execution for proc macros and build scripts (rule id kept stable; no
-WASM/Wasmtime): (1) **Tier 0:** `#[blaze::reflect]` + `inline for` + `#[blaze::soa]` for
-blaze/`bstd` code, which needs zero proc macros; (2) **Tier 1:** pure-Rust proc macros and
-`build.rs` compile directly to Lean-4-verified AArch64 SFI (`blaze-sfi-verify`, zero `SVC`,
-base-relative offset-addressed `TenantMemorySlice` via `x26` + in-slice shadow stack + deterministic
-`host_comptime_frame` / `x23` `std::sys::pal::ix` hostcalls), giving hermetic capability sandboxing,
-determinism, and exact file/env read-tracing at native speed with zero WASM overhead; (3) **Tier
-2:** shelling-out `build.rs` (`Command::new`, native C tools like `clang`/`cc`/`cmake`) and explicit
-opt-in `unsafe`/FFI run inside Blaze's cross-OS deterministic hypervisor (`hvbox`/KVM/WHPX driving
-one sans-IO `DeterministicSentry`) with deterministic prefix maps and read tracing (failing with a
-typed error naming the crate if unavailable). Native code comes solely from blaze's own back end.
-The constant evaluator stays for const eval and as the reference a macro's output is tested against.
+Apply rule 9 to crates.io proc macros. Test expansion against the constant evaluator.
+Keep manifest rejection (`forbids_scripts_and_proc_macros()`)
+separate from the language policy (`denies_macros()`).
 
 See [docs/plan/design/proc-macros.md](../../../docs/plan/design/proc-macros.md).
 
@@ -332,7 +330,7 @@ layer, a short list first (docs/plan/design/bottom.md, "Diagnostics and lints"; 
 ## alarm-on-any-compile-failure (rule 90)
 
 Whenever any target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
-a single item unchecked (including partial checks, missing Tier-1 SFI / Tier-2 Sentry macro/script
+a single item unchecked (including partial checks, missing sandboxed macro or build-script
 or `CrateScope` records, failing build scripts or proc macros, or incomplete typeck/borrowck), flag
 it prominently at the top of your reply in clear plain English (no siren emojis or ALL CAPS). Never
 bury partial compilation failures in footnotes, never treat a subset passing as the whole repo

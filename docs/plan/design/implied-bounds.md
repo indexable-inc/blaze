@@ -9,12 +9,12 @@ date: 2026-11-13
 #![feature(blaze_anon_params)]
 struct Pool<T, A: Allocator> { .. }
 impl<T> Pool<T, _> { fn alloc_id(&self) -> u32 { .. } } // `_: Allocator`, from `Pool`
-fn len<T>(v: &Vec<T, _>) -> usize { v.len() }            // any allocator
+fn len<T>(pool: &Pool<T, _>) -> usize { pool.len() }
 ```
 
 Rust makes every user of `struct C<A: X>` write `A: X` again (RFC 2089, implied bounds, was
 accepted and never shipped). The bound is said once where it belongs and copied everywhere,
-and a `Vec<T, A>` argument needs a named `A: Allocator` parameter for an allocator no one
+and a `Pool<T, A>` argument needs a named `A: Allocator` parameter for an allocator no one
 cares about. Both gates are opt-in (rule `superset-of-rust`); with neither, no program
 changes and every diagnostic is as before.
 
