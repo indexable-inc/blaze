@@ -1196,8 +1196,11 @@ fn fold_object<T: Tys>(
         if !tys.flags(t).has(Flags::HAS_ALIAS) {
             return Ok(Some(t));
         }
-        let depth = len32(exits.0.len()).map_err(|_| SolveError::Limit(Limit::Walk))?;
-        if let Some(value) = replace(tys, t, depth)? {
+        let depth = exits.0.len();
+        if depth > idx(u32::MAX) {
+            return Err(SolveError::Limit(Limit::Walk));
+        }
+        if let Some(value) = replace(tys, t, depth.truncate_to::<u32>())? {
             return Ok(Some(value));
         }
         let k = tys.kind(t);

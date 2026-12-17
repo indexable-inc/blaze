@@ -105,7 +105,7 @@ impl BootstrapHop {
         if padding.iter().any(|&b| b != 0) {
             return Err(HopChainCodecError::InvalidVersionTag);
         }
-        core::str::from_utf8(label).map_err(|_| HopChainCodecError::InvalidVersionTag)
+        core::str::from_utf8(label).map_err(HopChainCodecError::VersionTagUtf8)
     }
 
     /// Returns the validated UTF-8 version label with trailing NUL padding stripped.
@@ -264,7 +264,7 @@ pub enum HopChainError {
     /// Chain exceeded [`MAX_HOP_CHAIN_LEN`].
     ChainTooLong { len: usize, max: usize },
     /// Hop `version_tag` contained invalid UTF-8 or non-canonical zero padding.
-    InvalidVersionTag { hop_index: u32 },
+    InvalidVersionTag { hop_index: u32, cause: HopChainCodecError },
     /// Genesis hop (`hops[0]`) did not have `hop_index == 0`.
     InvalidGenesisIndex { actual: u32 },
     /// Genesis hop (`hop_index == 0`) did not have all-zero `prev_hop_hash`.
@@ -296,8 +296,8 @@ impl fmt::Display for HopChainError {
             HopChainError::ChainTooLong { len, max } => {
                 write!(f, "bootstrap hop chain length {len} exceeds maximum {max}")
             }
-            HopChainError::InvalidVersionTag { hop_index } => {
-                write!(f, "hop {hop_index} has invalid UTF-8 or non-canonical version_tag")
+            HopChainError::InvalidVersionTag { hop_index, cause } => {
+                write!(f, "hop {hop_index}: {cause}")
             }
             HopChainError::InvalidGenesisIndex { actual } => {
                 write!(f, "genesis bootstrap hop must have hop_index 0, got {actual}")
@@ -337,6 +337,20 @@ impl fmt::Display for HopChainError {
     }
 }
 
+impl core::error::Error for HopChainError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidVersionTag { cause, .. } => Some(cause),
+            Self::EmptyChain | Self::ChainTooLong { .. } | Self::InvalidGenesisIndex { .. }
+            | Self::NonZeroGenesisPrevHash { .. } | Self::ZeroNonGenesisPrevHash { .. }
+            | Self::GenesisCompilerMismatch { .. } | Self::NonConsecutiveHopIndex { .. }
+            | Self::BrokenPrevHopHash { .. } | Self::BrokenCompilerLink { .. }
+            | Self::TooManySignatures { .. } | Self::NotLatestHop { .. }
+            | Self::ThresholdFailed { .. } | Self::TlogFailed(..) => None,
+        }
+    }
+}
+
 /// Exact typed failure from canonical `BZHC01` hop-chain encoding or decoding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HopChainCodecError {
@@ -358,8 +372,14 @@ pub enum HopChainCodecError {
     Truncated,
     /// Extra unconsumed bytes remained after the final hop record.
     TrailingBytes { remaining: usize },
-    /// `version_tag` was not valid UTF-8 or had non-zero bytes after the first NUL byte.
+    /// The label was too long, contained NUL, or had noncanonical padding.
     InvalidVersionTag,
+    /// The unpadded version label was not UTF-8.
+    VersionTagUtf8(core::str::Utf8Error),
+    /// The hop count did not fit the wire header.
+    HopCountOverflow { count: usize, cause: core::num::TryFromIntError },
+    /// A signature count did not fit the per-hop header.
+    SignatureCountOverflow { hop_index: u32, count: usize, cause: core::num::TryFromIntError },
 }
 
 impl fmt::Display for HopChainCodecError {
@@ -390,8 +410,29 @@ impl fmt::Display for HopChainCodecError {
                 write!(f, "{remaining} trailing bytes after BZHC01 hop chain")
             }
             HopChainCodecError::InvalidVersionTag => {
-                f.write_str("invalid UTF-8 or non-canonical zero padding in version_tag")
+                f.write_str("invalid version_tag length or zero padding")
             }
+            Self::VersionTagUtf8(cause) => write!(f, "invalid version_tag UTF-8: {cause}"),
+            Self::HopCountOverflow { count, cause } => {
+                write!(f, "BZHC01 hop count {count} does not fit u32: {cause}")
+            }
+            Self::SignatureCountOverflow { hop_index, count, cause } => write!(
+                f, "BZHC01 hop {hop_index} signature count {count} does not fit u8: {cause}"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for HopChainCodecError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::VersionTagUtf8(cause) => Some(cause),
+            Self::HopCountOverflow { cause, .. }
+            | Self::SignatureCountOverflow { cause, .. } => Some(cause),
+            Self::EmptyChain | Self::TooManyHops { .. } | Self::TooManySignatures { .. }
+            | Self::PayloadTooLarge { .. } | Self::InvalidMagic | Self::UnsupportedVersion { .. }
+            | Self::NonZeroReserved | Self::Truncated | Self::TrailingBytes { .. }
+            | Self::InvalidVersionTag => None,
         }
     }
 }
@@ -422,8 +463,8 @@ pub fn verify_signed_hop(
     signed: &SignedBootstrapHop,
     policy: &ThresholdPolicy,
 ) -> Result<ThresholdProof, HopChainError> {
-    if BootstrapHop::validate_version_tag(&signed.hop.version_tag).is_err() {
-        return Err(HopChainError::InvalidVersionTag { hop_index: signed.hop.hop_index });
+    if let Err(cause) = signed.hop.version_str() {
+        return Err(HopChainError::InvalidVersionTag { hop_index: signed.hop.hop_index, cause });
     }
     if signed.signatures.len() > MAX_HOP_SIGNATURES {
         return Err(HopChainError::TooManySignatures {
@@ -468,8 +509,8 @@ pub fn verify_hop_chain(
     for (expected_index, signed) in (0u32..).zip(hops) {
         let hop = &signed.hop;
 
-        if BootstrapHop::validate_version_tag(&hop.version_tag).is_err() {
-            return Err(HopChainError::InvalidVersionTag { hop_index: hop.hop_index });
+        if let Err(cause) = hop.version_str() {
+            return Err(HopChainError::InvalidVersionTag { hop_index: hop.hop_index, cause });
         }
 
         if expected_index == 0 {
@@ -540,8 +581,8 @@ pub fn verify_latest_hop_with_tlog(
     sth: &SignedTreeHead,
     inclusion: &InclusionProof,
 ) -> Result<[u8; 32], HopChainError> {
-    if BootstrapHop::validate_version_tag(&latest.hop.version_tag).is_err() {
-        return Err(HopChainError::InvalidVersionTag { hop_index: latest.hop.hop_index });
+    if let Err(cause) = latest.hop.version_str() {
+        return Err(HopChainError::InvalidVersionTag { hop_index: latest.hop.hop_index, cause });
     }
     if latest.hop.hop_index == 0 {
         if !ct_is_zero_32(&latest.hop.prev_hop_hash) {
@@ -627,20 +668,20 @@ using alloc: Alloc<'_>
     out.extend_from_slice(&HOP_CHAIN_MAGIC);
     out.push(HOP_CHAIN_WIRE_VERSION);
     out.push(0u8); // reserved flags
-    let count_u32 = u32::try_from(hops.len()).map_err(|_| HopChainCodecError::TooManyHops {
+    let count_u32 = u32::try_from(hops.len()).map_err(|cause| HopChainCodecError::HopCountOverflow {
         count: hops.len(),
-        max: MAX_HOP_CHAIN_LEN,
+        cause,
     })?;
     out.extend_from_slice(&count_u32.to_le_bytes());
 
     for signed in hops {
         let body = signed.hop.canonical_body();
         out.extend_from_slice(&body);
-        let sig_count_u8 = u8::try_from(signed.signatures.len()).map_err(|_| {
-            HopChainCodecError::TooManySignatures {
+        let sig_count_u8 = u8::try_from(signed.signatures.len()).map_err(|cause| {
+            HopChainCodecError::SignatureCountOverflow {
                 hop_index: signed.hop.hop_index,
                 count: signed.signatures.len(),
-                max: MAX_HOP_SIGNATURES,
+                cause,
             }
         })?;
         out.push(sig_count_u8);

@@ -79,6 +79,7 @@
     "H277 static Stage-0 sweep of all src files including test code found no unsupported methods. The single unsigned_abs call in point.rs is supported for signed integers by tools/mblaze/src/resolve.c. Unconditional forbid(unsafe_code), full-width field byte comparison, signature checks and Sha512 Drop scrubbing are unchanged.",
     "H304 static review found no remaining violations of the six production safety rules. Updated the SHA-512 length test to check modulo behavior and added a base point coordinate regression assertion. No compilation or tests run.",
     "H350 static review found no production as casts. No stored-allocator vectors. Numeric casts occur only in the test suite. Field arithmetic, constant-time comparisons, SHA-512 cleanup and forbid(unsafe_code) are unchanged. No compilation or tests ran.",
-    "H357 static review of 8 source files found no allow attributes, ignored results, production as casts or legacy containers. Reading fixed-size signature halves removed 2 conversions to Refused::Mismatch. No compilation or tests ran."
+    "H357 static review of 8 source files found no allow attributes, ignored results, production as casts or legacy containers. Reading fixed-size signature halves removed 2 conversions to Refused::Mismatch. No compilation or tests ran.",
+    "H384 static review found that both production map_err calls retain typed decoding failures and both test mappings include diagnostics. No blaze-std dependency for Secret<N>. No builds or tests ran."
   ]
 }

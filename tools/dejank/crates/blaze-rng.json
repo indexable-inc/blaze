@@ -59,6 +59,7 @@
     "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Unconditional forbid(unsafe_code) and deterministic SplitMix64 rejection sampling are unchanged. This generator is for non-cryptographic use.",
     "H304 static review of all six production safety rules found no remaining violations. Guarded-only choose! now returns Option and yields None when all guards are false. No compilation or tests run.",
     "H350 static review found no production as casts. No stored-allocator vectors. SplitMix64::unit_f64 combines 32 and 21 bits from one draw with exact power-of-two scaling. A test compares the resulting bits with the prior formula. The #4183 choose.rs follow-up is closed. Mixed calls return T and guarded-only calls cover both Some and None. No compilation or tests ran.",
-    "H357 static review of 1 source file found no allow attributes, ignored results, production as casts or legacy containers. Kept the exported choose! macro for guarded syntax used by external callers. No compilation or tests ran."
+    "H357 static review of 1 source file found no allow attributes, ignored results, production as casts or legacy containers. Kept the exported choose! macro for guarded syntax used by external callers. No compilation or tests ran.",
+    "H384 static review found no map_err calls. The exported choose! macro parses guarded arms. No blaze-std dependency for Secret<N>. No builds or tests ran."
   ]
 }

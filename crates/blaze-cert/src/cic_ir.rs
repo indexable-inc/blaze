@@ -1976,10 +1976,7 @@ fn lower_expr_with_expected_ty<'a>(
         CicExpr::Result => ret_expr.ok_or(KernelError::LooseBVar(u32::MAX)),
         CicExpr::BoolLit(b) => Ok(prelude.mk_bool(env, b)),
         CicExpr::IntLit(n) if expected == CicTy::Nat => {
-            let u = u64::try_from(n).map_err(|_| KernelError::TypeMismatch {
-                expected: lower_ty_to_cic(env, prelude, expected),
-                got: lower_ty_to_cic(env, prelude, actual),
-            })?;
+            let u = u64::try_from(n).map_err(|cause| KernelError::NatLiteralOutOfRange { value: n, cause })?;
             Ok(cic_nat(env, prelude, u))
         }
         CicExpr::UintLit(n) if expected == CicTy::Nat => Ok(cic_nat(env, prelude, n)),

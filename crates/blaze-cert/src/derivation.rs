@@ -228,6 +228,7 @@ impl core::error::Error for FormatError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildError {
     TooMany { table: Table, cap: u32 },
+    LengthOverflow { table: Table, cap: u32, cause: blaze_int::Narrowed },
     NestedForward { row: u32, child: u32 },
     BackEdge { row: u32, target: u32 },
     /// A back-edge never closed (`Builder::close_cycle`).
@@ -243,7 +244,16 @@ impl core::fmt::Display for BuildError {
     }
 }
 
-impl core::error::Error for BuildError {}
+impl core::error::Error for BuildError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::LengthOverflow { cause, .. } => Some(cause),
+            Self::Canon(cause) => Some(cause),
+            Self::TooMany { .. } | Self::NestedForward { .. } | Self::BackEdge { .. }
+            | Self::Unclosed { .. } | Self::Empty => None,
+        }
+    }
+}
 
 fn le32(b: &[u8], o: usize) -> Option<u32> {
     let Ok(word) = b.get(o..)?.get(..4)?.try_into() else { return None };
@@ -305,7 +315,7 @@ fn grow(n: usize, add: usize, table: Table, cap: u32) -> Result<(), BuildError> 
 }
 
 fn len_u32(n: usize, table: Table, cap: u32) -> Result<u32, BuildError> {
-    len32(n).map_err(|_| BuildError::TooMany { table, cap })
+    len32(n).map_err(|cause| BuildError::LengthOverflow { table, cap, cause })
 }
 
 impl<'a> Builder<'a> {

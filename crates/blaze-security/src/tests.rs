@@ -47,12 +47,12 @@ fn h(tag: &[u8]) -> [u8; 32] {
 
 #[test]
 fn signing_scrubs_full_buffers_and_preserves_repeated_signatures() {
-    let mut bytes = [0xff; 64];
-    let mut limbs = [u64::MAX; 8];
-    crate::signing::scrub_bytes(&mut bytes);
-    crate::signing::scrub_u64s(&mut limbs);
-    assert_eq!(bytes, [0; 64]);
-    assert_eq!(limbs, [0; 8]);
+    let mut bytes = bstd::Secret::new([0xff; 64]);
+    let mut limbs = bstd::secret::Secret::new([u64::MAX; 8]);
+    bytes.zeroize_now();
+    limbs.zeroize_now();
+    assert_eq!(bytes.expose(), &[0; 64]);
+    limbs.expose_with(|words| assert_eq!(words, &[0; 8]));
     let key = Ed25519SigningKey::from_seed([7; 32]);
     let signature = key.sign_parts(&[b"abc", b"def"]);
     assert_eq!(key.sign(b"abcdef"), signature);

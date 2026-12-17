@@ -15,8 +15,9 @@
 use core::fmt;
 
 use blaze_ed25519::sha512::Sha512;
-pub(crate) use blaze_ed25519::{scrub_bytes, scrub_u64s};
 pub use blaze_ed25519::{Encoding, Refused, VerifyingKey, verify, verify_parts};
+use bstd::Secret;
+use bstd::secret::{Secret as SecretValue, Zeroize};
 
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
@@ -302,26 +303,17 @@ impl ExtPoint {
         let x = acc.x.mul(&z_inv).to_bytes();
         let mut y = acc.y.mul(&z_inv).to_bytes();
         y[31] |= (x[0] & 1) << 7;
-        scrub_u64s(&mut z_inv.0);
-        scrub_u64s(&mut acc.x.0);
-        scrub_u64s(&mut acc.y.0);
-        scrub_u64s(&mut acc.z.0);
-        scrub_u64s(&mut acc.t.0);
+        z_inv.0.zeroize();
+        acc.x.0.zeroize();
+        acc.y.0.zeroize();
+        acc.z.0.zeroize();
+        acc.t.0.zeroize();
         y
     }
 }
 
 const SCALAR_L: [u64; 4] =
     [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0, 0x1000_0000_0000_0000];
-
-// The nonce lives across the second message pass. Clear it even on unwind.
-struct SecretScalar([u64; 4]);
-
-impl Drop for SecretScalar {
-    fn drop(&mut self) {
-        scrub_u64s(&mut self.0);
-    }
-}
 
 #[inline]
 fn sub_4(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
@@ -380,31 +372,31 @@ fn scalar_to_32(limbs: &[u64; 4]) -> [u8; 32] {
 }
 
 fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
-    let mut wide_sum = [0u64; 8];
-    for (i, &ki) in k.iter().enumerate() {
+    let mut bytes64 = Secret::<64>::zeroed();
+    SecretValue::new([0u64; 8]).expose_mut_with(|wide_sum| {
+        for (i, &ki) in k.iter().enumerate() {
+            let mut carry = 0u128;
+            // Four product limbs and one carry fit in every row of the 8-limb sum.
+            let row = wide_sum.iter_mut().skip(i);
+            for (slot, aj) in row.zip(a.iter().copied().chain([0u64])) {
+                let acc = wide(*slot) + wide(ki) * wide(aj) + carry;
+                *slot = lo64(acc);
+                carry = acc >> 64;
+            }
+        }
         let mut carry = 0u128;
-        // Four product limbs and one carry fit in every row of the 8-limb sum.
-        let row = wide_sum.iter_mut().skip(i);
-        for (slot, aj) in row.zip(a.iter().copied().chain([0u64])) {
-            let acc = wide(*slot) + wide(ki) * wide(aj) + carry;
+        for (slot, addend) in wide_sum.iter_mut().zip(r.iter().copied().chain([0u64; 4])) {
+            let acc = wide(*slot) + wide(addend) + carry;
             *slot = lo64(acc);
             carry = acc >> 64;
         }
-    }
-    let mut carry = 0u128;
-    for (slot, addend) in wide_sum.iter_mut().zip(r.iter().copied().chain([0u64; 4])) {
-        let acc = wide(*slot) + wide(addend) + carry;
-        *slot = lo64(acc);
-        carry = acc >> 64;
-    }
-    let mut bytes64 = [0u8; 64];
-    for (slot, &word) in bytes64.chunks_exact_mut(8).zip(wide_sum.iter()) {
-        slot.copy_from_slice(&word.to_le_bytes());
-    }
-    scrub_u64s(&mut wide_sum);
-    let result = scalar_to_32(&reduce_512_mod_l(&bytes64));
-    scrub_bytes(&mut bytes64);
-    result
+        bytes64.expose_mut_with(|bytes| {
+            for (slot, &word) in bytes.chunks_exact_mut(8).zip(wide_sum.iter()) {
+                slot.copy_from_slice(&word.to_le_bytes());
+            }
+        });
+    });
+    scalar_to_32(&reduce_512_mod_l(bytes64.expose()))
 }
 
 /// Deterministic RFC 8032 Ed25519 signing keypair derived from a 32-byte secret seed.
@@ -413,15 +405,8 @@ fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
 /// created by moves or compiler temporaries. [`fmt::Debug`] prints only public data.
 pub struct Ed25519SigningKey {
     public_key: [u8; 32],
-    clamped_scalar: [u8; 32],
-    nonce_prefix: [u8; 32],
-}
-
-impl Drop for Ed25519SigningKey {
-    fn drop(&mut self) {
-        scrub_bytes(&mut self.clamped_scalar);
-        scrub_bytes(&mut self.nonce_prefix);
-    }
+    clamped_scalar: Secret<32>,
+    nonce_prefix: Secret<32>,
 }
 
 impl fmt::Debug for Ed25519SigningKey {
@@ -440,23 +425,28 @@ impl Ed25519SigningKey {
     #[must_use]
     pub fn from_seed(mut seed: [u8; 32]) -> Self {
         let mut h = Sha512::new();
-        h.update(&seed);
-        scrub_bytes(&mut seed);
-        let mut digest = h.finalize_and_clear();
+        {
+            let protected_seed = Secret::new(seed);
+            seed.zeroize();
+            h.update(protected_seed.expose());
+        }
         let mut key = Self {
             public_key: [0; 32],
-            clamped_scalar: [0; 32],
-            nonce_prefix: [0; 32],
+            clamped_scalar: Secret::zeroed(),
+            nonce_prefix: Secret::zeroed(),
         };
-        let expanded = key.clamped_scalar.iter_mut().chain(key.nonce_prefix.iter_mut());
-        for (slot, byte) in expanded.zip(&digest) {
-            *slot = *byte;
-        }
-        key.clamped_scalar[0] &= 248;
-        key.clamped_scalar[31] &= 127;
-        key.clamped_scalar[31] |= 64;
-        scrub_bytes(&mut digest);
-        key.public_key = ExtPoint::encoded_base_multiple(&key.clamped_scalar);
+        Secret::new(h.finalize_and_clear()).expose_with(|digest| {
+            let (scalar, prefix) = digest.split_at(32);
+            key.clamped_scalar.expose_mut_with(|bytes| {
+                bytes.copy_from_slice(scalar);
+                let [first, .., last] = bytes;
+                *first &= 248;
+                *last &= 127;
+                *last |= 64;
+            });
+            key.nonce_prefix.expose_mut_with(|bytes| bytes.copy_from_slice(prefix));
+        });
+        key.public_key = key.clamped_scalar.expose_with(ExtPoint::encoded_base_multiple);
         key
     }
 
@@ -478,16 +468,19 @@ impl Ed25519SigningKey {
     #[must_use]
     pub fn sign_parts(&self, parts: &[&[u8]]) -> [u8; 64] {
         let mut h1 = Sha512::new();
-        h1.update(&self.nonce_prefix);
+        h1.update(self.nonce_prefix.expose());
         for part in parts {
             h1.update(part);
         }
-        let mut r_digest = h1.finalize_and_clear();
-        let r_limbs = SecretScalar(reduce_512_mod_l(&r_digest));
-        scrub_bytes(&mut r_digest);
-        let mut r_bytes_scalar = scalar_to_32(&r_limbs.0);
-        let r_point = ExtPoint::encoded_base_multiple(&r_bytes_scalar);
-        scrub_bytes(&mut r_bytes_scalar);
+        // The nonce must survive the second message pass, even for multipart input.
+        let r_limbs = {
+            let r_digest = Secret::new(h1.finalize_and_clear());
+            SecretValue::new(r_digest.expose_with(reduce_512_mod_l))
+        };
+        let r_point = {
+            let r_bytes_scalar = Secret::new(r_limbs.expose_with(scalar_to_32));
+            r_bytes_scalar.expose_with(ExtPoint::encoded_base_multiple)
+        };
 
         let mut h2 = Sha512::new();
         h2.update(&r_point);
@@ -496,8 +489,10 @@ impl Ed25519SigningKey {
             h2.update(part);
         }
         let k_limbs = reduce_512_mod_l(&h2.finalize());
-        let a_limbs = SecretScalar(scalar_from_32(&self.clamped_scalar));
-        let s_bytes = mul_add_mod_l(&r_limbs.0, &k_limbs, &a_limbs.0);
+        let a_limbs = SecretValue::new(self.clamped_scalar.expose_with(scalar_from_32));
+        let s_bytes = r_limbs.expose_with(|r| {
+            a_limbs.expose_with(|a| mul_add_mod_l(r, &k_limbs, a))
+        });
 
         let mut sig = [0u8; 64];
         for (slot, &byte) in sig.iter_mut().zip(r_point.iter().chain(&s_bytes)) {

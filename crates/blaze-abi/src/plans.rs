@@ -152,6 +152,7 @@ pub enum ArgumentReject {
     FastByval,
     NonPointerByval,
     MissingFacts,
+    FactsIndexOverflow { index: u32, cause: core::num::TryFromIntError },
     Overaligned,
     CopyOverflow,
     AreaTooLarge,
@@ -169,6 +170,7 @@ impl ArgumentReject {
             Self::FastByval => "InternalFast with byval parameter",
             Self::NonPointerByval => "non-ptr byval parameter",
             Self::MissingFacts => "byval without size/align",
+            Self::FactsIndexOverflow { .. } => "byval facts index exceeds host address width",
             Self::Overaligned => "byval align > 16",
             Self::AreaTooLarge => "stacked call argument area",
             Self::CopyOverflow => "outgoing byval area overflow",
@@ -236,7 +238,8 @@ impl AbiWalk {
                     return Err(ArgumentReject::NonPointerByval);
                 }
                 let index = p.facts.checked_sub(1).ok_or(ArgumentReject::MissingFacts)?;
-                let index = usize::try_from(index).map_err(|_| ArgumentReject::MissingFacts)?;
+                let index = usize::try_from(index)
+                    .map_err(|cause| ArgumentReject::FactsIndexOverflow { index, cause })?;
                 let row = facts.get(index).ok_or(ArgumentReject::MissingFacts)?;
                 if row.align > 4 {
                     return Err(ArgumentReject::Overaligned);

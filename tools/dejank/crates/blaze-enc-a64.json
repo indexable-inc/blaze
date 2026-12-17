@@ -34,6 +34,7 @@
   "conclusions": [
     "H318 moved instruction encoders and encoding tests. Spectre policy, SFI verification and native SME2 execution stay in blaze-emit.",
     "Production dependencies include only blaze-own. Static review only.",
-    "H359 eliminated intermediate stored-allocator word vectors on byte output paths. Public return types and caller-owned output buffers remain unchanged. Static review only."
+    "H359 eliminated intermediate stored-allocator word vectors on byte output paths. Public return types and caller-owned output buffers remain unchanged. Static review only.",
+    "H384 static review of AArch64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed."
   ]
 }

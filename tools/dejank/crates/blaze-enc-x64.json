@@ -23,6 +23,7 @@
   "conclusions": [
     "H318 moved enc_x64 and its byte-level unit tests. Instruction selection and native execution stay in blaze-emit.",
     "Production dependencies include only blaze-code and blaze-own. Static review only.",
-    "H359 found no internally owned Vec to migrate. Public functions still borrow caller-provided vectors. Existing operand assertions remain in place."
+    "H359 found no internally owned Vec to migrate. Public functions still borrow caller-provided vectors. Existing operand assertions remain in place.",
+    "H384 static review of x86-64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed."
   ]
 }
