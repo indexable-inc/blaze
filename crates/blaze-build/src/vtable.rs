@@ -38,7 +38,7 @@ pub use crate::synthetic_item::{
 };
 
 use crate::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
-use crate::layout::{Layout, LayoutFacts};
+use crate::layout::{DEFAULT_PTR_BYTES, Layout, LayoutFacts, Prim};
 use crate::{BuildError, Built, Instance, InstanceKey, instance_key};
 
 /// Words before the methods: the drop glue, the size, the alignment.
@@ -454,7 +454,8 @@ impl<A: Allocator + Copy> Vtable<A> {
     /// `concrete`'s table for `shape`'s principal at `args` (the principal's arguments, types of
     /// the ground table, which `concrete` is in too). `size` and `align` are bytes; `drop` the
     /// glue instance when `concrete` needs drop. A witness supplies the selected method slots
-    /// and concrete layout for the extra-inhabitant words.
+    /// and concrete layout for the extra-inhabitant words. Table words stay eight
+    /// bytes wide. Witnesses access the payload at its target pointer width.
     pub fn build(
         shape: &Shape<'_>,
         concrete: PTy,
@@ -498,11 +499,12 @@ impl<A: Allocator + Copy> Vtable<A> {
             relocs.push((0, VtableTarget::Fn(glue)));
         }
         if let Some((_, layout)) = witness {
-            let extra = layout.niche.map_or(0, |niche| u64::try_from(niche.available()).unwrap_or(u64::MAX));
+            let ptr_bytes = layout.ptr_bytes;
+            let extra = layout.niche.map_or(0, |niche| u64::try_from(niche.available(ptr_bytes)).unwrap_or(u64::MAX));
             bytes.extend_from_slice(&extra.to_le_bytes());
             let spec = SinglePayloadTagSpec::of(&layout)?;
-            let get = VwtEnumTag { is_store: false, spec }.instance(ground)?;
-            let store = VwtEnumTag { is_store: true, spec }.instance(ground)?;
+            let get = VwtEnumTag { is_store: false, ptr_bytes, spec }.instance(ground)?;
+            let store = VwtEnumTag { is_store: true, ptr_bytes, spec }.instance(ground)?;
             let invalid = |_| BuildError::Malformed { what: "a negative witness tag offset" };
             relocs.push((u32::try_from(WITNESS_GET_TAG_OFFSET).map_err(invalid)?, VtableTarget::Fn(get)));
             relocs.push((u32::try_from(WITNESS_STORE_TAG_OFFSET).map_err(invalid)?, VtableTarget::Fn(store)));
@@ -614,20 +616,32 @@ pub const WITNESS_STORE_TAG_OFFSET: i32 = 40;
 /// The part of a payload's layout read or written by its single-payload enum witnesses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SinglePayloadTagSpec {
+    Pointer { offset: u32, start: u64 },
     Niche { offset: u32, prim_bytes: u8, start: u128 },
     Direct { tag_bytes: u8 },
 }
 
 impl SinglePayloadTagSpec {
     pub fn of(layout: &Layout) -> Result<Self, BuildError> {
+        let ptr_bytes = layout.ptr_bytes;
+        if !matches!(ptr_bytes, 4 | 8) {
+            return Err(BuildError::Malformed { what: "an unsupported witness pointer width" });
+        }
         if let Some(niche) = layout.niche {
-            if niche.offset.checked_add(niche.scalar.prim.size()).map_or(true, |end| end > layout.size) {
+            let size = niche.scalar.prim.size_for(ptr_bytes)
+                .ok_or(BuildError::Malformed { what: "an invalid witness scalar width" })?;
+            if niche.offset.checked_add(size).map_or(true, |end| end > layout.size) {
                 return Err(BuildError::Malformed { what: "a witness enum niche outside the payload" });
             }
-            if let Some((start, reserved)) = niche.reserve(1) {
+            if let Some((start, reserved)) = niche.reserve(1, ptr_bytes) {
                 let offset = u32::try_from(niche.offset)
                     .map_err(|_| BuildError::Malformed { what: "a witness enum niche offset exceeds u32" })?;
-                let prim_bytes = u8::try_from(reserved.prim.size())
+                if reserved.prim == Prim::Ptr {
+                    let start = u64::try_from(start)
+                        .map_err(|_| BuildError::Malformed { what: "a witness pointer niche exceeds the address width" })?;
+                    return Ok(Self::Pointer { offset, start });
+                }
+                let prim_bytes = u8::try_from(size)
                     .map_err(|_| BuildError::Malformed { what: "a witness enum niche primitive exceeds 255 bytes" })?;
                 return Ok(Self::Niche { offset, prim_bytes, start });
             }
@@ -640,16 +654,33 @@ impl SinglePayloadTagSpec {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VwtEnumTag {
     pub is_store: bool,
+    ptr_bytes: u8,
     pub spec: SinglePayloadTagSpec,
 }
 
 impl VwtEnumTag {
+    fn spec_fits(self) -> bool {
+        let (bytes, start) = match self.spec {
+            SinglePayloadTagSpec::Direct { tag_bytes } => (tag_bytes, 0),
+            SinglePayloadTagSpec::Pointer { start, .. } => (self.ptr_bytes, u128::from(start)),
+            SinglePayloadTagSpec::Niche { prim_bytes, start, .. } => (prim_bytes, start),
+        };
+        matches!(self.ptr_bytes, 4 | 8)
+            && matches!(bytes, 1 | 2 | 4 | 8 | 16)
+            && start <= crate::layout::mask(u32::from(bytes) * 8)
+    }
+
     fn identity(self) -> (u64, u128) {
-        let store = u64::from(self.is_store);
+        // Bit 3 distinguishes 32-bit address parameters even for integer tags.
+        // Preserve existing 64-bit keys.
+        let flags = u64::from(self.is_store) | (u64::from(self.ptr_bytes == 4) << 3);
         match self.spec {
-            SinglePayloadTagSpec::Direct { tag_bytes } => (store | u64::from(tag_bytes) << 8, 0),
+            SinglePayloadTagSpec::Direct { tag_bytes } => (flags | u64::from(tag_bytes) << 8, 0),
+            SinglePayloadTagSpec::Pointer { offset, start } => {
+                (flags | 4 | u64::from(self.ptr_bytes) << 8 | u64::from(offset) << 16, u128::from(start))
+            }
             SinglePayloadTagSpec::Niche { offset, prim_bytes, start } => {
-                (store | 2 | u64::from(prim_bytes) << 8 | u64::from(offset) << 16, start)
+                (flags | 2 | u64::from(prim_bytes) << 8 | u64::from(offset) << 16, start)
             }
         }
     }
@@ -672,13 +703,16 @@ impl VwtEnumTag {
         let PNode::ConstValue { bits: kind, .. } = ground.node(*kind).ok()? else { return None };
         let PNode::ConstValue { bits: start, .. } = ground.node(*start).ok()? else { return None };
         let bytes = u8::try_from((kind >> 8) & 0xff).ok()?;
-        let spec = if (kind & 2) != 0 {
+        let ptr_bytes = if kind & 8 != 0 { 4 } else { DEFAULT_PTR_BYTES };
+        let spec = if (kind & 4) != 0 {
+            SinglePayloadTagSpec::Pointer { offset: u32::try_from(kind >> 16).ok()?, start: u64::try_from(start).ok()? }
+        } else if (kind & 2) != 0 {
             SinglePayloadTagSpec::Niche { offset: u32::try_from(kind >> 16).ok()?, prim_bytes: bytes, start }
         } else {
             SinglePayloadTagSpec::Direct { tag_bytes: bytes }
         };
-        let tag = Self { is_store: kind & 1 != 0, spec };
-        (matches!(bytes, 1 | 2 | 4 | 8 | 16) && tag.identity() == (u64::try_from(kind).ok()?, start)).then_some(tag)
+        let tag = Self { is_store: kind & 1 != 0, ptr_bytes, spec };
+        (tag.spec_fits() && tag.identity() == (u64::try_from(kind).ok()?, start)).then_some(tag)
     }
 
     /// Stable independently of the caller that first reached the witness table.
@@ -691,7 +725,11 @@ impl VwtEnumTag {
 
     /// Build a tag leaf as a verified LIR function.
     pub fn build<A: Allocator + Copy>(self, alloc: A) -> Result<Built<A>, BuildError> {
-        let mut b = Builder::<A, Full>::new_in(64, alloc);
+        // The caller can replace the public spec after decoding.
+        if !self.spec_fits() {
+            return Err(BuildError::Malformed { what: "a witness enum tag does not fit its target width" });
+        }
+        let mut b = Builder::<A, Full>::new_in(u32::from(self.ptr_bytes) * 8, alloc);
         let addr = Param::of(Ty::PTR);
         let variant = Param::of(Ty::I32);
         let rets = [Param::of(Ty::I32)];
@@ -706,30 +744,36 @@ impl VwtEnumTag {
         let addr = b.param(Ty::PTR);
         let variant = b.param(Ty::I32);
         let payload = if self.is_store { b.param(Ty::I32) } else { variant };
-        let (bytes, niche) = match self.spec {
-            SinglePayloadTagSpec::Direct { tag_bytes } => (tag_bytes, None),
-            SinglePayloadTagSpec::Niche { offset, prim_bytes, start } => (prim_bytes, Some((offset, start))),
+        // A 128-bit integer tag is accessed as two 64-bit words.
+        let integer = |bytes: u8| {
+            Ty::int(if bytes == 16 { 64 } else { u32::from(bytes) * 8 }).ok_or(BuildError::Malformed {
+                what: "a witness enum tag has an unsupported width",
+            })
         };
-        let word = match bytes {
-            1 => Ty::I8,
-            2 => Ty::I16,
-            4 => Ty::I32,
-            8 | 16 => Ty::I64,
-            _ => return Err(BuildError::Malformed { what: "a witness enum tag has an unsupported width" }),
+        let (bytes, word, niche) = match self.spec {
+            SinglePayloadTagSpec::Direct { tag_bytes } => (tag_bytes, integer(tag_bytes)?, None),
+            SinglePayloadTagSpec::Pointer { offset, start } => {
+                let pointer = crate::lower_lir::pointer_tag(&mut b, u128::from(start));
+                (self.ptr_bytes, Ty::PTR, Some((offset, pointer, 0)))
+            }
+            SinglePayloadTagSpec::Niche { offset, prim_bytes, start } => {
+                let word = integer(prim_bytes)?;
+                let lo = b.iconst(word, start & u128::from(u64::MAX));
+                (prim_bytes, word, Some((offset, lo, start >> 64)))
+            }
         };
         let mem = MemAttrs::aligned(0);
         if self.is_store {
-            if let Some((offset, start)) = niche {
+            if let Some((offset, lo, high)) = niche {
                 let same = b.icmp(IntCond::Eq, variant, payload);
                 let done = b.create_block(BlockKind::Normal);
                 let empty = b.create_block(BlockKind::Normal);
                 b.br(Flags::NONE, same, (done, &[]), (empty, &[]));
                 b.begin(empty);
                 let (addr, offset) = tag_addr(&mut b, addr, offset);
-                let lo = b.iconst(word, start & u128::from(u64::MAX));
                 b.store(Flags::NONE, lo, addr, offset, mem);
                 if bytes == 16 {
-                    let hi = b.iconst(Ty::I64, start >> 64);
+                    let hi = b.iconst(Ty::I64, high);
                     b.store(Flags::NONE, hi, addr, offset + 8, mem);
                 }
                 b.jump((done, &[]));
@@ -748,14 +792,13 @@ impl VwtEnumTag {
             }
             b.ret(&[]);
         } else {
-            let tag = if let Some((offset, start)) = niche {
+            let tag = if let Some((offset, start_lo, high)) = niche {
                 let (addr, offset) = tag_addr(&mut b, addr, offset);
                 let lo = b.load(word, Flags::NONE, addr, offset, mem);
-                let start_lo = b.iconst(word, start & u128::from(u64::MAX));
                 let mut absent = b.icmp(IntCond::Eq, lo, start_lo);
                 if bytes == 16 {
                     let hi = b.load(Ty::I64, Flags::NONE, addr, offset + 8, mem);
-                    let start_hi = b.iconst(Ty::I64, start >> 64);
+                    let start_hi = b.iconst(Ty::I64, high);
                     let hi_equal = b.icmp(IntCond::Eq, hi, start_hi);
                     absent = b.binary(Op::And, Flags::NONE, absent, hi_equal);
                 }
@@ -788,7 +831,7 @@ fn tag_addr<A: Allocator + Copy>(b: &mut Builder<A, Full>, addr: Value, offset: 
     match i32::try_from(offset) {
         Ok(off) if off <= i32::MAX - 8 => (addr, off),
         Ok(_) | Err(_) => {
-            let offset = b.iconst(Ty::I64, u128::from(offset));
+            let offset = b.iconst(b.usize_ty(), u128::from(offset));
             (b.ptr_add(Flags::NONE, addr, offset), 0)
         }
     }

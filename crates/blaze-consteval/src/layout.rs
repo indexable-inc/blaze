@@ -140,6 +140,10 @@ impl LayoutFacts for BoundedFacts<'_> {
         self.inner.discriminant(key, variant)
     }
 
+    fn discriminant_for_target(&self, key: ItemKey, variant: u32, ptr_bytes: u64) -> Result<Option<i128>, Missing> {
+        self.inner.discriminant_for_target(key, variant, ptr_bytes)
+    }
+
     fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
         self.inner.valid_range(key)
     }
@@ -196,11 +200,6 @@ fn target_layout<A: Allocator + Clone>(
         return Err(Refusal::Malformed { what: "an array length larger than target `usize::MAX`" }.into());
     }
     Ok((id, max))
-}
-
-// Prim::Ptr.size() is the default ABI's width.
-fn tag_size(prim: blaze_build::layout::Prim, ptr_bytes: u8) -> u64 {
-    if prim == blaze_build::layout::Prim::Ptr { u64::from(ptr_bytes) } else { prim.size() }
 }
 
 impl<A: Allocator + Clone> Layout for Layouts<A> {
@@ -269,7 +268,7 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
             return Err(Refusal::Unsupported { what: "constructing a packed tagged-pointer enum payload in const evaluation" }.into());
         }
         let Some(w) = Layouts::tag_write(self, id, variant) else { return Ok(None) };
-        let size = tag_size(w.scalar.prim, Layouts::ptr_bytes(self));
+        let size = w.scalar.prim.size_for(Layouts::ptr_bytes(self)).ok_or(NO_ROW)?;
         if w.value > blaze_build::layout::mask(u32::try_from(size * 8).map_err(integer_overflow(NO_ROW))?) {
             return Err(Refusal::Unsupported { what: "an enum tag outside its target word" }.into());
         }
@@ -292,18 +291,18 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
         Ok(match self.get(id).variants {
             Variants::Single { index } => Tag { at: None, decode: Decode::Single(index) },
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
-                let size = tag_size(tag.prim, Layouts::ptr_bytes(self));
+                let size = tag.prim.size_for(Layouts::ptr_bytes(self)).ok_or(NO_ROW)?;
                 let mask = blaze_build::layout::mask(u32::try_from(size * 8).map_err(integer_overflow(NO_ROW))?);
                 let decode = match encoding {
                     TagEncoding::Direct => Decode::Direct { mask },
                     TagEncoding::Niche { untagged, first, last, start } => {
-                        // A reservation made at the default width can overlap live
-                        // pointers if reduced modulo a smaller target word.
+                        // The reserved interval may cross zero in the target word.
+                        // Its starting value and every relative index must fit.
                         let span = last.checked_sub(first).ok_or(NO_ROW)?;
-                        if size < tag.prim.size() && start.saturating_add(u128::from(span)) > mask {
+                        if start > mask || u128::from(span) > mask {
                             return Err(Refusal::Unsupported { what: "an enum niche outside its target word" }.into());
                         }
-                        Decode::Niche { untagged, first, last, start, mask }
+                        Decode::Niche { untagged, first, span, start, mask }
                     }
                     TagEncoding::TbiTopByte => Decode::TbiTopByte { count },
                 };
@@ -338,13 +337,12 @@ impl Tag {
                 let v = discrs.iter().position(|&d| u128::from_ne_bytes(d.to_ne_bytes()) & mask == bits & mask).ok_or(Refusal::InvalidTag { bits })?;
                 u32::try_from(v).map_err(integer_overflow(NO_ROW))
             }
-            Decode::Niche { untagged, first, last, start, mask } => {
+            Decode::Niche { untagged, first, span, start, mask } => {
                 let rel = bits.wrapping_sub(start) & mask;
-                let span = last.checked_sub(first).ok_or(NO_ROW)?;
                 if rel > u128::from(span) {
                     return Ok(untagged);
                 }
-                // rel <= last - first, hence the sum fits u32.
+                // The checked span is last - first, so first + rel fits u32.
                 Ok(first + u32::try_from(rel).map_err(integer_overflow(NO_ROW))?)
             }
             Decode::TbiTopByte { count } => {
@@ -361,12 +359,12 @@ impl Tag {
     }
 
     /// The variant when the tag slot holds a non-null pointer with provenance (only a single
-    /// variant or a null-pointer niche `start == 0 && first == last` is certain without knowing
+    /// variant or a null-pointer niche `start == 0 && span == 0` is certain without knowing
     /// the address).
     pub fn ptr_variant(&self) -> Option<u32> {
         match self.decode {
             Decode::Single(v) => Some(v),
-            Decode::Niche { untagged, first, last, start: 0, .. } if first == last => Some(untagged),
+            Decode::Niche { untagged, span: 0, start: 0, .. } => Some(untagged),
             Decode::Niche { .. } | Decode::Direct { .. } | Decode::TbiTopByte { .. } => None,
         }
     }
@@ -379,9 +377,9 @@ enum Decode {
     Single(u32),
     /// The tag is the discriminant at the tag's width.
     Direct { mask: u128 },
-    /// Variants `first..=last` other than `untagged` are `start + (v - first)`; any other
+    /// Variants `first..=first + span` other than `untagged` are `start + (v - first)`; any other
     /// value is `untagged`.
-    Niche { untagged: u32, first: u32, last: u32, start: u128, mask: u128 },
+    Niche { untagged: u32, first: u32, span: u32, start: u128, mask: u128 },
     /// The top byte encodes the variant index independently of the payload address.
     TbiTopByte { count: u32 },
 }
@@ -506,22 +504,40 @@ mod field_ground_tests;
 
 #[cfg(test)]
 #[test]
-fn wasm32_null_niche_uses_one_target_word() -> Result<(), alloc::string::String> {
+fn niche_interval_wraps_at_the_target_word() {
+    let mask = u128::from(u32::MAX);
+    let tag = Tag {
+        at: Some((0, 4)),
+        decode: Decode::Niche { untagged: 0, first: 1, span: 1, start: mask, mask },
+    };
+    assert_eq!(tag.variant(mask, &[]), Ok(1));
+    assert_eq!(tag.variant(0, &[]), Ok(2));
+    assert_eq!(tag.variant(1, &[]), Ok(0));
+    assert_eq!(tag.ptr_variant(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn null_niche_uses_one_target_word() -> Result<(), alloc::string::String> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut world = crate::fixture::World::new();
     let key = world.enum_("Option", None, &[("None", &[], None), ("Some", &["&u8"], None)]);
     world.build();
-    let mut layouts = Layouts::with_ptr_bytes_in(4, alloc);
     let mut ground = PortableTys::new_in(alloc);
     let type_error = |e: blaze_typeck::CheckError| alloc::format!("{e:?}");
     let ty = ground.intern(PNode::Adt(key, List::EMPTY)).map_err(type_error)?;
     let mut cx = LayoutCx { ground: &mut ground, facts: &world, scratch: alloc };
-    let tag = Layout::tag(&mut layouts, ty, &mut cx).map_err(|e| alloc::format!("{e:?}"))?;
-    assert_eq!(tag.at, Some((0, 4)));
-    assert_eq!(tag.ptr_variant(), Some(1));
-    assert_eq!(tag.variant(0, &[]), Ok(0));
-    let write = Layout::tag_write(&mut layouts, ty, 0, &mut cx).map_err(|e| alloc::format!("{e:?}"))?;
-    assert_eq!(write, Some(TagWrite { offset: 0, size: 4, value: 0 }));
+    for (bytes, high_word_variant) in [(4, 0), (8, 1)] {
+        let mut layouts = Layouts::with_ptr_bytes_in(bytes, alloc);
+        let size = u64::from(bytes);
+        let tag = Layout::tag(&mut layouts, ty, &mut cx).map_err(|e| alloc::format!("{e:?}"))?;
+        assert_eq!(tag.at, Some((0, size)));
+        assert_eq!(tag.ptr_variant(), Some(1));
+        assert_eq!(tag.variant(0, &[]), Ok(0));
+        assert_eq!(tag.variant(1u128 << 32, &[]), Ok(high_word_variant));
+        let write = Layout::tag_write(&mut layouts, ty, 0, &mut cx).map_err(|e| alloc::format!("{e:?}"))?;
+        assert_eq!(write, Some(TagWrite { offset: 0, size, value: 0 }));
+    }
     Ok(())
 }
 

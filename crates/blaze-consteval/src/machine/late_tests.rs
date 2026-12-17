@@ -47,6 +47,10 @@ impl LayoutFacts for Withheld<'_> {
         self.w.discriminant(key, variant)
     }
 
+    fn discriminant_for_target(&self, key: ItemKey, variant: u32, ptr_bytes: u64) -> Result<Option<i128>, blaze_build::layout::Missing> {
+        self.w.discriminant_for_target(key, variant, ptr_bytes)
+    }
+
     fn valid_range(&self, key: ItemKey) -> Result<ValidRange, blaze_build::layout::Missing> {
         self.w.valid_range(key)
     }

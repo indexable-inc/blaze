@@ -2284,6 +2284,10 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     ) -> Result<Ssa, StageBError> {
         let body = self.body.view();
         let missing = || StageBError::MissingConstantData { constant };
+        const_data::check_address_width(self.layouts.ptr_bytes(), builder.ptr_bits()).map_err(|error| {
+            self.failure = Some(error);
+            missing()
+        })?;
         let row = *body.consts.get(constant.index()).ok_or_else(missing)?;
         if let ConstKind::StaticAddr(id) = row.kind {
             let flags = body.refs.get(id.index()).ok_or_else(missing)?.flags;

@@ -2,9 +2,9 @@
 //! type (AGENTS.md rule 30). Every other part of blaze that needs a type's bytes (the walk,
 //! constant evaluation, statics, intrinsics such as `size_of`) asks [`Layouts::of`].
 //!
-//! The target is AArch64 (and every 64-bit little-endian target blaze builds for): pointers are
-//! 8 bytes, `i128`/`u128` are aligned to 16 (the AAPCS64 rule rustc adopted in 1.77), `char` is
-//! a `u32`, `bool` a byte.
+//! [`Layouts::ptr_bytes`] gives the target word size for pointers, `usize` and `isize`.
+//! It defaults to 8 bytes and is 4 bytes on wasm32. The alignment of `i128` and `u128`
+//! is 16 bytes (the AAPCS64 rule rustc adopted in 1.77).
 //!
 //! # The rules, each named
 //!
@@ -13,12 +13,10 @@
 //!   `char` is four bytes whose valid values are `0..=0x10FFFF` (the surrogates are inside the
 //!   range: its niche is the values above it, `Option<char>`'s `None` the last, `0xFFFF_FFFF`);
 //!   `!` is zero-sized and uninhabited.
-//! - **Pointers**: a pointer to a sized type is one word; to a slice or `str` two words, the
-//!   address at offset 0 and the length at offset 8 (Reference, "Pointers and references
-//!   layout": "pointers to unsized types are ... twice the size of `usize`"). A reference is
-//!   never null (its niche is 0); a raw pointer may hold any value. A fn pointer is one word and
-//!   never null. A trait object pointer would be (address, vtable): the portable type form has
-//!   no `dyn` node yet, so none is laid out.
+//! - **Pointers** to sized types occupy one target word. Wide pointers store the data
+//!   address at offset 0 and metadata one target word later. For slices and `str` the
+//!   metadata is a length. For `dyn` trait objects it is a vtable address. References
+//!   and function pointers are non-null (their niche is 0). Raw pointers may be null.
 //! - **Size is a multiple of alignment** (Reference: "The size of a value is always a multiple of
 //!   its alignment"), and no layout is past `isize::MAX` bytes ([`Refusal::TooLarge`]).
 //! - **Arrays**: `[T; N]` is `N` elements `size_of::<T>()` apart (the stride is the size).
@@ -120,9 +118,9 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod niche_table;
 
-/// The target's pointer size in bytes.
+/// The default ABI's pointer size in bytes.
 pub const PTR_BYTES: u64 = Prim::Ptr.size();
-const DEFAULT_PTR_BYTES: u8 = 8;
+pub(crate) const DEFAULT_PTR_BYTES: u8 = 8;
 /// Address bits left after removing an AArch64 enum tag.
 pub const TBI_ADDR_MASK: u64 = 0x00ff_ffff_ffff_ffff;
 pub const TBI_TAG_SHIFT: u32 = 56;
@@ -297,6 +295,11 @@ pub trait LayoutFacts {
     /// `Err(Missing)` when that value's record (or the enum's head) is not made yet: the layout
     /// then refuses with [`Refusal::Missing`] and caches nothing.
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing>;
+    /// Evaluated heads already carry their target's value. Worlds that look up
+    /// records by target must select the record for the requesting layout.
+    fn discriminant_for_target(&self, key: ItemKey, variant: u32, _ptr_bytes: u64) -> Result<Option<i128>, Missing> {
+        self.discriminant(key, variant)
+    }
     /// ADT `key`'s `rustc_layout_scalar_valid_range_*` bounds; `Err(Missing)` as [`Self::repr`].
     fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing>;
 
@@ -525,7 +528,24 @@ pub enum Prim {
     Ptr,
 }
 
+fn valid_ptr_bytes(bytes: u8) -> bool {
+    bytes.is_power_of_two() && bytes <= 16
+}
+
 impl Prim {
+    /// Target width for arithmetic on scalar values. Keep pointer tags typed as pointers.
+    pub fn bits_for(self, ptr_bytes: u8) -> Option<u32> {
+        if self == Prim::Ptr {
+            valid_ptr_bytes(ptr_bytes).then_some(u32::from(ptr_bytes) * 8)
+        } else {
+            Some(self.bits())
+        }
+    }
+
+    pub fn size_for(self, ptr_bytes: u8) -> Option<u64> {
+        Some(u64::from(self.bits_for(ptr_bytes)? / 8))
+    }
+
     const fn bytes(self) -> u8 {
         match self {
             Prim::Int { bytes, .. } => bytes,
@@ -617,17 +637,21 @@ pub struct Niche {
 }
 
 impl Niche {
-    fn of(offset: u64, mut scalar: Scalar, ptr_bytes: u8) -> Option<Niche> {
-        // Prim::Ptr describes the native ABI. A cross-target niche reads address
-        // bits at the target width, or even a raw wasm32 pointer appears to have niches.
-        if scalar.prim == Prim::Ptr && u64::from(ptr_bytes) != PTR_BYTES {
-            scalar.prim = Prim::Int { bytes: ptr_bytes, signed: false };
-        }
-        (scalar.valid.invalid(scalar.prim.bits()) > 0).then_some(Niche { offset, scalar })
+    fn of(offset: u64, scalar: Scalar, ptr_bytes: u8) -> Option<Niche> {
+        let niche = Niche { offset, scalar };
+        (niche.available(ptr_bytes) > 0).then_some(niche)
     }
 
-    pub const fn available(&self) -> u128 {
-        self.scalar.valid.invalid(self.scalar.prim.bits())
+    fn checked_bits(&self, ptr_bytes: u8) -> Option<u32> {
+        let bits = self.scalar.prim.bits_for(ptr_bytes)?;
+        let max = mask(bits);
+        let valid = self.scalar.valid;
+        (valid.start <= max && valid.end <= max).then_some(bits)
+    }
+
+    /// A malformed scalar cannot supply any niche values on this target.
+    pub fn available(&self, ptr_bytes: u8) -> u128 {
+        self.checked_bits(ptr_bytes).map_or(0, |bits| self.scalar.valid.invalid(bits))
     }
 
     /// Takes `count` consecutive invalid values next to the valid range: the first value taken,
@@ -644,14 +668,13 @@ impl Niche {
     ///
     /// `bool`'s `0..=1` is held to past the end (rustc: "this ought to work for `bool` too, but
     /// that seems to be hitting a miscompilation"): `Option<bool>`'s `None` is 2.
-    pub(crate) fn reserve(&self, count: u128) -> Option<(u128, Scalar)> {
-        if count == 0 || count > self.available() {
+    pub(crate) fn reserve(&self, count: u128, ptr_bytes: u8) -> Option<(u128, Scalar)> {
+        let bits = self.checked_bits(ptr_bytes)?;
+        let Scalar { prim, valid: v } = self.scalar;
+        if count == 0 || count > v.invalid(bits) {
             return None;
         }
-        let prim = self.scalar.prim;
-        let bits = prim.bits();
         let m = mask(bits);
-        let v = self.scalar.valid;
         let move_start = || {
             let start = v.start.wrapping_sub(count) & m;
             Some((start, Scalar { prim, valid: WrappingRange { start, end: v.end } }))
@@ -690,8 +713,8 @@ pub enum Fields {
     Primitive,
     /// `count` elements of `elem`, `stride` apart (a slice: `count` is 0 and the tail says it).
     Array { elem: LayoutId, stride: u64, count: u64 },
-    /// Fields at the offsets `Layouts::field_offset` gives, by declaration index (a wide
-    /// pointer: the address at 0, the metadata at 8).
+    /// Fields at the offsets [`Layouts::field_offset`] gives, by declaration index.
+    /// Wide pointers store metadata one target word after the data address.
     Struct { first: u32, len: u32 },
     /// `count` fields, all at offset 0.
     Union { count: u32 },
@@ -768,6 +791,8 @@ pub struct Layout {
     pub ty: PTy,
     /// Ground type whose function-call convention this value inherits.
     pub(crate) call_ty: PTy,
+    /// Target pointer width in bytes, retained when a witness takes a copy of this row.
+    pub(crate) ptr_bytes: u8,
     /// The size; of an unsized layout, the offset where its tail starts, not rounded up to the
     /// alignment (`Layouts::size_of_val` rounds once, after adding the tail).
     pub size: u64,
@@ -800,6 +825,7 @@ impl Layout {
     const INVALID: Self = Self {
         ty: PTy(u32::MAX),
         call_ty: PTy(u32::MAX),
+        ptr_bytes: DEFAULT_PTR_BYTES,
         size: 0,
         align: 0,
         tail: Tail::Dyn,
@@ -1626,10 +1652,12 @@ fn fits(repr: IntRepr, ptr_bits: u8, v: i128) -> bool {
 }
 
 /// The better of two niches: more invalid values, then the lower offset.
-fn better(a: Option<Niche>, b: Option<Niche>) -> Option<Niche> {
+fn better(a: Option<Niche>, b: Option<Niche>, ptr_bytes: u8) -> Option<Niche> {
     match (a, b) {
         (Some(x), Some(y)) => {
-            if y.available() > x.available() || (y.available() == x.available() && y.offset < x.offset) {
+            let left = x.available(ptr_bytes);
+            let right = y.available(ptr_bytes);
+            if right > left || (right == left && y.offset < x.offset) {
                 Some(y)
             } else {
                 Some(x)
@@ -1768,7 +1796,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     pub fn tag_write(&self, id: LayoutId, v: u32) -> Option<TagWrite> {
         let l = self.try_get(id)?;
         let Variants::Multiple { tag, tag_offset, encoding, count, .. } = l.variants else { return None };
-        let m = mask(tag.prim.bits());
+        let m = mask(tag.prim.bits_for(self.ptr_bytes)?);
         let value = match encoding {
             TagEncoding::Direct => u128::from_le_bytes(self.discriminant(id, v)?.to_le_bytes()) & m,
             TagEncoding::Niche { untagged, first, last, start } => {
@@ -1806,13 +1834,14 @@ impl<A: Allocator + Clone> Layouts<A> {
         match l.variants {
             Variants::Single { index } => Some(index),
             Variants::Multiple { tag, encoding, count, .. } => {
-                let m = mask(tag.prim.bits());
+                let width = tag.prim.bits_for(self.ptr_bytes)?;
+                let m = mask(width);
                 match encoding {
                     TagEncoding::Direct => {
                         // Only inhabited variants constrain the Rust tag width. Truncating
                         // an absent variant's discriminant can alias a live variant.
                         let value = if matches!(tag.prim, Prim::Int { signed: true, .. }) {
-                            sign_extend(bits, tag.prim.bits())
+                            sign_extend(bits, width)
                         } else {
                             i128::from_le_bytes((bits & m).to_le_bytes())
                         };
@@ -1956,7 +1985,7 @@ impl<A: Allocator + Clone> Layouts<A> {
 
     /// The layout of ground type `ty`, the types it holds by value first, by a work stack.
     pub fn of(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<LayoutId, LayoutError> {
-        if !self.ptr_bytes.is_power_of_two() || self.ptr_bytes > 16 {
+        if !valid_ptr_bytes(self.ptr_bytes) {
             return Err(LayoutError { ty, why: Refusal::Malformed("invalid target pointer width") });
         }
         if let Some(id) = self.done(ty) {
@@ -2224,6 +2253,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             Layout {
                 ty: t,
                 call_ty: t,
+                ptr_bytes: ptr_bytes_u8,
                 size: p.size(),
                 align: p.align(),
                 tail: Tail::Sized,
@@ -2242,6 +2272,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let zst = |uninhabited| Layout {
             ty: t,
             call_ty: t,
+            ptr_bytes: ptr_bytes_u8,
             size: 0,
             align: 0,
             tail: Tail::Sized,
@@ -2265,6 +2296,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             Layout {
                 ty: t,
                 call_ty: t,
+                ptr_bytes: ptr_bytes_u8,
                 size: ptr_bytes,
                 align: ptr_align,
                 tail: Tail::Sized,
@@ -2317,7 +2349,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 // reaching outside the base's own valid values would call an invalid value
                 // valid: refused by name (typeck admits none).
                 let narrowed = |s: Scalar| -> Result<Scalar, Refusal> {
-                    let bits = if s.prim == Prim::Ptr { ptr_bits } else { s.prim.bits() };
+                    let bits = s.prim.bits_for(ptr_bytes_u8).ok_or(Refusal::Malformed("invalid target pointer width"))?;
                     let m = mask(bits);
                     let r = WrappingRange { start: valid.start & m, end: valid.end & m };
                     let rel = |v: u128| v.wrapping_sub(s.valid.start) & m;
@@ -2357,6 +2389,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     Layout {
                         ty: t,
                         call_ty: t,
+                        ptr_bytes: ptr_bytes_u8,
                         size: 2 * ptr_bytes,
                         align: ptr_align,
                         tail: Tail::Sized,
@@ -2389,6 +2422,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 Layout {
                     ty: t,
                     call_ty: t,
+                    ptr_bytes: ptr_bytes_u8,
                     size: 0,
                     align,
                     tail: Tail::Slice { stride },
@@ -2415,6 +2449,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 Layout {
                     ty: t,
                     call_ty: t,
+                    ptr_bytes: ptr_bytes_u8,
                     size,
                     align: el.align,
                     tail: Tail::Sized,
@@ -2513,6 +2548,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             PNode::Dynamic(_) => Layout {
                 ty: t,
                 call_ty: t,
+                ptr_bytes: ptr_bytes_u8,
                 size: 0,
                 align: 0,
                 tail: Tail::Dyn,
@@ -2545,6 +2581,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         Layout {
             ty: t,
             call_ty: u.call_ty.unwrap_or(t),
+            ptr_bytes: self.ptr_bytes,
             size: u.size,
             align: u.align,
             tail: u.tail,
@@ -2693,7 +2730,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             if l.tail != Tail::Sized {
                 tail = l.tail;
             }
-            niche = better(niche, l.niche.map(|n| Niche { offset: n.offset + off, scalar: n.scalar }));
+            niche = better(niche, l.niche.map(|n| Niche { offset: n.offset + off, scalar: n.scalar }), self.ptr_bytes);
         }
         if let Some(pack) = attrs.packed {
             align = align.min(pack);
@@ -2763,16 +2800,16 @@ impl<A: Allocator + Clone> Layouts<A> {
                 };
                 let range = facts.valid_range(key).map_err(Missing::head)?;
                 if range.start.is_some() || range.end.is_some() {
-                    let narrow = |s: Scalar| {
-                        let m = mask(if s.prim == Prim::Ptr { u32::from(self.ptr_bytes) * 8 } else { s.prim.bits() });
-                        Scalar { prim: s.prim, valid: WrappingRange { start: range.start.unwrap_or(s.valid.start) & m, end: range.end.unwrap_or(s.valid.end) & m } }
+                    let narrow = |s: Scalar| -> Result<Scalar, Refusal> {
+                        let m = mask(s.prim.bits_for(self.ptr_bytes).ok_or(Refusal::Malformed("invalid target pointer width"))?);
+                        Ok(Scalar { prim: s.prim, valid: WrappingRange { start: range.start.unwrap_or(s.valid.start) & m, end: range.end.unwrap_or(s.valid.end) & m } })
                     };
                     if let Some(s) = u.scalar {
-                        let s = narrow(s);
+                        let s = narrow(s)?;
                         u.scalar = Some(s);
                         u.niche = Niche::of(0, s, self.ptr_bytes);
                     } else if let Some((a, b)) = u.pair {
-                        let a = narrow(a);
+                        let a = narrow(a)?;
                         u.pair = Some((a, b));
                         u.niche = Niche::of(0, a, self.ptr_bytes);
                     } else {
@@ -2782,8 +2819,14 @@ impl<A: Allocator + Clone> Layouts<A> {
                 if attrs.hide_niche {
                     u.niche = None;
                     u.thin_data_ptr = false;
-                    u.scalar = u.scalar.map(|s| Scalar::full(s.prim));
-                    u.pair = u.pair.map(|(a, b)| (Scalar::full(a.prim), Scalar::full(b.prim)));
+                    let full = |s: Scalar| -> Result<Scalar, Refusal> {
+                        let bits = s.prim.bits_for(self.ptr_bytes).ok_or(Refusal::Malformed("invalid target pointer width"))?;
+                        Ok(Scalar { prim: s.prim, valid: WrappingRange::full(bits) })
+                    };
+                    u.scalar = u.scalar.map(full).transpose()?;
+                    if let Some((a, b)) = u.pair {
+                        u.pair = Some((full(a)?, full(b)?));
+                    }
                 }
                 let row = self.struct_row(t, u);
                 self.push(row)
@@ -2813,6 +2856,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 self.push(Layout {
                     ty: t,
                     call_ty: t,
+                    ptr_bytes: self.ptr_bytes,
                     size,
                     align,
                     tail: Tail::Sized,
@@ -2997,10 +3041,11 @@ impl<A: Allocator + Clone> Layouts<A> {
 
     fn enum_(&mut self, t: PTy, key: ItemKey, adt: &Adt<'_>, attrs: ReprAttrs, facts: &dyn LayoutFacts, parts: &[PTy], scratch: Alloc<'_>) -> Result<LayoutId, Refusal> {
         let mut prev = None;
+        let ptr_bytes = u64::from(self.ptr_bytes());
         self.with_discriminants(
             adt.variants.len(),
             |v| {
-                let written = facts.discriminant(key, v).map_err(Refusal::Missing)?;
+                let written = facts.discriminant_for_target(key, v, ptr_bytes).map_err(Refusal::Missing)?;
                 let d = attrs.next_discriminant(prev, written).map_err(Refusal::Malformed)?;
                 prev = Some(d);
                 Ok(d)
@@ -3225,6 +3270,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             layouts.push(Layout {
                 ty: t,
                 call_ty: t,
+                ptr_bytes: layouts.ptr_bytes,
                 size: PTR_BYTES,
                 align: PTR_ALIGN,
                 tail: Tail::Sized,
@@ -3260,12 +3306,16 @@ impl<A: Allocator + Clone> Layouts<A> {
         let last_v = tagged_variants.next_back().map_or(first_v, |(v, _)| v);
         let Some(niche) = largest_probe.niche else { return tbi_or_tagged(self) };
         let needed = u128::try_from(last_v - first_v + 1).map_err(|_| Refusal::TooLarge)?;
-        let Some((start, reserved)) = niche.reserve(needed) else { return tbi_or_tagged(self) };
+        let Some((start, reserved)) = niche.reserve(needed, self.ptr_bytes) else { return tbi_or_tagged(self) };
         let size = align_up(largest_probe.size, align)?;
         // Every other variant fits before the niche (it ends at or before the niche's offset) or
         // after it (from the niche's end rounded up to its own alignment), or there is no niche
         // layout; one placed after has all its fields moved by that offset.
-        let niche_end = niche.offset + reserved.prim.size();
+        let niche_size = reserved.prim.size_for(self.ptr_bytes).ok_or(Refusal::Malformed("invalid target pointer width"))?;
+        let niche_end = niche.offset.checked_add(niche_size).ok_or(Refusal::TooLarge)?;
+        if niche_end > largest_probe.size {
+            return Err(Refusal::Malformed("an enum niche outside its payload"));
+        }
         let mut shift = with alloc = scratch { scratch_vec(CapVec::with_capacity(n), scratch) };
         for (v, p) in probes.iter().enumerate() {
             if v == largest || p.size <= niche.offset {
@@ -3273,7 +3323,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 continue;
             }
             let at = align_up(niche_end, p.align)?;
-            if at + p.size > size {
+            if at.checked_add(p.size).map_or(true, |end| end > size) {
                 return tbi_or_tagged(self);
             }
             with alloc = scratch { shift.push(at); }
@@ -3281,8 +3331,9 @@ impl<A: Allocator + Clone> Layouts<A> {
         let enum_niche = Niche::of(niche.offset, reserved, self.ptr_bytes);
         // The smaller layout; at equal sizes the one with the larger niche; else the tagged one.
         let tagged_size = self.get(tagged).size;
-        let tagged_niche = self.get(tagged).niche.map_or(0, |x| x.available());
-        let niche_wins = size < tagged_size || (size == tagged_size && tagged_niche < enum_niche.map_or(0, |x| x.available()));
+        let available = |x: Niche| x.available(self.ptr_bytes);
+        let tagged_niche = self.get(tagged).niche.map_or(0, available);
+        let niche_wins = size < tagged_size || (size == tagged_size && tagged_niche < enum_niche.map_or(0, available));
         if !niche_wins {
             return tbi_or_tagged(self);
         }
@@ -3299,6 +3350,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             self.push_variant(Layout {
                 ty: t,
                 call_ty: t,
+                ptr_bytes: self.ptr_bytes,
                 size,
                 align,
                 tail: Tail::Sized,
@@ -3324,10 +3376,10 @@ impl<A: Allocator + Clone> Layouts<A> {
         // Both words of a wide pointer use the target width, including a dyn vtable pointer.
         let full_word = WrappingRange::full(u32::from(self.ptr_bytes) * 8);
         let pair = match largest_probe.pair {
-            Some((a, b)) if whole && niche.offset == 0 && (a.prim == reserved.prim || a.prim == Prim::Ptr) => {
+            Some((a, b)) if whole && niche.offset == 0 && a.prim == reserved.prim => {
                 Some((with_reserved(a), Scalar { valid: full_word, ..b }))
             }
-            Some((a, b)) if whole && niche.offset == u64::from(self.ptr_bytes) && (b.prim == reserved.prim || b.prim == Prim::Ptr) => {
+            Some((a, b)) if whole && niche.offset == u64::from(self.ptr_bytes) && b.prim == reserved.prim => {
                 Some((Scalar { valid: full_word, ..a }, with_reserved(b)))
             }
             Some(_) | None => None,
@@ -3344,6 +3396,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         self.push(Layout {
             ty: t,
             call_ty,
+            ptr_bytes: self.ptr_bytes,
             size,
             align,
             tail: Tail::Sized,
@@ -3375,6 +3428,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         Layout {
             ty: t,
             call_ty: t,
+            ptr_bytes: self.ptr_bytes,
             size: 0,
             align: 0,
             tail: Tail::Sized,
@@ -3428,6 +3482,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             self.push_variant(Layout {
                 ty: t,
                 call_ty: t,
+                ptr_bytes: self.ptr_bytes,
                 size,
                 align,
                 tail: Tail::Sized,
@@ -3447,6 +3502,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         self.push(Layout {
             ty: t,
             call_ty: t,
+            ptr_bytes: self.ptr_bytes,
             size,
             align,
             tail: Tail::Sized,

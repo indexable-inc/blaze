@@ -139,13 +139,19 @@ fn charge_parts(remaining: &mut u64, count: u64, ty: PTy) -> Result<(), ReadBack
 
 /// The value of type `ty` that `record` holds, read back through emitted code (module doc).
 /// The placed allocations, LIR function and returned leaves use `layouts`' allocator.
-/// Emission uses `cx.scratch`. The harness refuses walks exceeding 65,536 parts.
+/// Emission uses `cx.scratch`. The arm64 harness requires 64-bit target pointers
+/// and refuses walks exceeding 65,536 parts.
 pub fn read_back<A: Allocator + Clone>(
     ty: PTy,
     record: &DataRecord<A>,
     layouts: &mut Layouts<A>,
     cx: &mut LayoutCx<'_, '_>,
 ) -> Result<Vec<u64, A>, ReadBackError> {
+    // Placement and emitted loads use native arm64 addresses and metadata.
+    // Even an empty slice with no relocations contains both words.
+    if layouts.ptr_bytes() != crate::layout::DEFAULT_PTR_BYTES {
+        return Err(ReadBackError::Refused { ty, why: "layouts with non-64-bit pointers" });
+    }
     record.check().map_err(ReadBackError::Data)?;
     let alloc = layouts.alloc();
     let erased = blaze_own::Erased::new(alloc.clone());
@@ -343,11 +349,18 @@ pub fn read_back<A: Allocator + Clone>(
                         let (tag_off, tag) = layouts.read_tag(id).ok_or(refused("an enum with no tag to read"))?;
                         let wide = tag.prim.size() == 16;
                         let width = if wide { 8 } else { tag.prim.size() };
-                        let t = int_ty(width).ok_or(refused("a tag of no integer width"))?;
+                        let t = if tag.prim == Prim::Ptr {
+                            Ty::PTR
+                        } else {
+                            int_ty(width).ok_or(refused("a tag of no integer width"))?
+                        };
                         let delta = i32::try_from(tag_off).map_err(|_| refused("a tag past 2 GiB"))?;
                         let tag_at = off.checked_add(delta).ok_or_else(|| refused("a tag past 2 GiB"))?;
                         let v = b.load(t, Flags::NONE, p.ptr, tag_at, MemAttrs::aligned(0));
-                        let v = if layouts.is_tbi_top_byte(id) {
+                        let v = if t == Ty::PTR {
+                            // Only the native harness's raw tag leaf needs the address.
+                            b.convert(Op::Expose, Flags::NONE, Ty::I64, v)
+                        } else if layouts.is_tbi_top_byte(id) {
                             let shift = b.iconst(Ty::I64, u128::from(TBI_TAG_SHIFT));
                             b.binary(Op::Lshr, Flags::NONE, v, shift)
                         } else {

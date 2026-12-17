@@ -822,6 +822,41 @@
         "crates/blaze-build/src/tls/index.rs",
         "crates/blaze-build/src/using_cap.rs"
       ]
+    },
+    {
+      "lane": "H565b",
+      "severity": "P2",
+      "summary": "Validate constant relocations at the target pointer width",
+      "mechanism": "DataRead::check_for_ptr_size validates disjoint four- or eight-byte slots, including packed fields. DataRead::check retains the 64-bit image contract. LowerCx constructs default 64-bit layouts and requires a 64-bit LIR builder before emitting constant addresses, including TLS. It validates records against the layout width and extracts signed little-endian eight-byte addends. DataRecord carries no width, so providers must supply records for the same ABI. Native read-back rejects non-64-bit layouts even without relocations.",
+      "files": [
+        "crates/blaze-build/src/body_layout.rs",
+        "crates/blaze-build/src/body_layout/const_data.rs",
+        "crates/blaze-build/src/data.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/read_back/tests.rs"
+      ]
+    },
+    {
+      "lane": "H565b",
+      "severity": "P1",
+      "summary": "Preserve pointer tags while bounding niche reservations to the target width",
+      "mechanism": "Niche::of and Niche::reserve retain Prim::Ptr. Prim::bits_for and Prim::size_for resolve pointer widths of 1, 2, 4, 8 or 16 bytes independently of fixed-width scalars. Layout checks niche capacity, slot extent and tag masks at the target width. LIR compares pointer tags directly with pointer sentinels. Shim stores and witness functions use pointer operands. Layout retains the target pointer width for detached witness rows. Fixed eight-byte table words carry counts and function references. Niche bounds, reservations, function keys and LIR use the payload ABI, including the four-byte address of a wasm32 slice. Native read-back exposes the address only after a pointer load.",
+      "files": [
+        "crates/blaze-build/src/coroutine_niche.rs",
+        "crates/blaze-build/src/intrinsics.rs",
+        "crates/blaze-build/src/intrinsics/tests.rs",
+        "crates/blaze-build/src/intrinsics/validity.rs",
+        "crates/blaze-build/src/intrinsics/validity/exact.rs",
+        "crates/blaze-build/src/layout.rs",
+        "crates/blaze-build/src/layout/niche_table.rs",
+        "crates/blaze-build/src/layout/tests.rs",
+        "crates/blaze-build/src/lower_lir.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/shape_mono.rs",
+        "crates/blaze-build/src/shims.rs",
+        "crates/blaze-build/src/vtable.rs",
+        "crates/blaze-build/src/vtable/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -999,6 +1034,7 @@
     "H353 replaced 288 production as casts and reduced stored-allocator Vec constructor calls by a net 184. Lower transfers its allocator-owning array type bitset directly into DirectAirLowering. Public API types and the DirectAirLowering and LowerFacts fields constructed by fixtures retain their existing vector types. lower_lir.rs retains zero upward crate:: dependencies. Source review only. No compilation or tests ran.",
     "H393 retained row and columns to keep public wire types, strides, codecs and column order coupled. External boundaries include ladder Built, LoweredAir, AirStageB, Laid, may_partial_move_bindings/temps, each_child, rpitit_opaques, DataRecord, StaticImage, Vtable, Shape and SplitColdVariantPlan, bootstrap BuiltCoroutine splits, consteval read_back, type_name_text and DisjointError, and CLI ShardDelta via manifest.diff, finish_and_sync, split_top_level_chunks and ToolchainShard::encode. The variadic_call integration test outside src calls cabi::assign. No blaze-std dependency, allow attributes or upward crate:: references in lower_lir.rs. Static review only.",
     "H505 zero-macros & zero-unwrap sweep. Removed both remaining macro_rules! definitions (row! and columns! in compiled_world/soa.rs -> 0 macro_rules! across blaze-build) with bit-for-bit wire-schema parity, and eliminated all 2,771 unwrap, expect, unwrap_err and expect_err calls across src/** and tests/**. lower_lir.rs retains zero upward crate:: dependencies. Static and adversarial diff review only; no local builds or tests ran.",
-    "H564c The source sweep is clean and no findings remain open. Static review only. No builds or tests ran."
+    "H564c The source sweep is clean and no findings remain open. Static review only. No builds or tests ran.",
+    "H565b Added regression cases for relocation bounds and overlap, signed packed addend extraction and clearing, the 64-bit constant address guard, native read-back refusal of 32-bit references and an empty wasm32 slice, pointer niche identity and capacity, wrapping and hidden niches, and LIR discriminants for null and live slot pointers at both 32 and 64 bits. Static review only. No builds or tests ran."
   ]
 }

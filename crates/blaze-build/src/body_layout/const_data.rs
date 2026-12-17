@@ -1,4 +1,8 @@
 //! Resolve evaluated constant allocations into the function's LIR data rows.
+//!
+//! LowerCx constructs the default 64-bit layouts. DataRecord has no width field,
+//! so the provider must supply records for that ABI. Checking relocation spans
+//! alone cannot distinguish a padded 32-bit record from a 64-bit one.
 
 use core::alloc::Allocator;
 
@@ -24,6 +28,21 @@ pub(super) fn scalar_layout(size: u64, kind: LayoutKind<'_>) -> bool {
 
 fn malformed(what: &'static str) -> BuildError {
     BuildError::Malformed { what }
+}
+
+pub(super) fn check_address_width(ptr_bytes: u8, ptr_bits: u32) -> Result<(), BuildError> {
+    if ptr_bytes != 8 || ptr_bits != 64 {
+        return Err(BuildError::UnsupportedSig {
+            what: "a constant address without both a 64-bit layout and a 64-bit LIR builder",
+        });
+    }
+    Ok(())
+}
+
+fn take_addend(bytes: &mut [u8], offset: u32) -> Result<i64, BuildError> {
+    let word = bytes.get_mut(u32_to_usize(offset)..).and_then(|tail| tail.first_chunk_mut::<8>())
+        .ok_or(malformed("a relocation past the constant allocation"))?;
+    Ok(i64::from_le_bytes(core::mem::take(word)))
 }
 
 struct Evaluated<'a> {
@@ -100,7 +119,8 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             | ConstKind::Param(_)
             | ConstKind::CStr(_) => return Err(malformed("an AIR constant without an evaluator record")),
         };
-        record.check().map_err(|error| malformed(error.reason()))?;
+        record.check_for_ptr_size(u64::from(self.layouts.ptr_bytes()))
+            .map_err(|error| malformed(error.reason()))?;
         Ok(Evaluated { record, expr })
     }
 
@@ -213,11 +233,6 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             if allocation.mutable {
                 return Err(BuildError::UnsupportedSig { what: "a constant with a mutable allocation" });
             }
-            if !allocation.relocs.is_empty() && builder.ptr_bits() != 64 {
-                return Err(BuildError::UnsupportedSig {
-                    what: "64-bit constant relocations on a target with a different pointer width",
-                });
-            }
             bytes.clear();
             with alloc = scratch { bytes.extend_from_slice(allocation.bytes); }
             relocs.clear();
@@ -242,12 +257,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                         builder.reference(RefKind::Vtable, self.record_vtable(table)?)
                     }
                 };
-                let offset = u32_to_usize(reloc.offset);
-                let word = bytes.get_mut(offset..).and_then(|tail| tail.get_mut(..8))
-                    .ok_or(malformed("a relocation past the constant allocation"))?;
-                let addend = i64::from_le_bytes(word.try_into()
-                    .map_err(|_| malformed("a relocation word that is not eight bytes"))?);
-                word.fill(0);
+                let addend = take_addend(&mut bytes, reloc.offset)?;
                 with alloc = scratch { relocs.push(DataReloc { offset: reloc.offset, target, addend }); }
             }
             let slot = rows.get_mut(*index).ok_or(malformed("a constant row beyond the allocation table"))?;
@@ -261,4 +271,22 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             }
         }
     }
+}
+
+#[test]
+fn constant_addresses_require_native_width_on_both_sides() {
+    assert!(check_address_width(8, 64).is_ok());
+    for (bytes, bits) in [(4, 32), (4, 64), (8, 32)] {
+        assert!(matches!(check_address_width(bytes, bits), Err(BuildError::UnsupportedSig { .. })));
+    }
+}
+
+#[test]
+fn packed_addend_is_signed_and_clears_only_its_word() {
+    let mut bytes = [1, 0xfe, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 2];
+    assert!(matches!(take_addend(&mut bytes, 1), Ok(-4_294_967_298)));
+    assert_eq!(bytes, [1, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    let mut short = [1; 4];
+    assert!(matches!(take_addend(&mut short, 0), Err(BuildError::Malformed { .. })));
+    assert_eq!(short, [1; 4]);
 }

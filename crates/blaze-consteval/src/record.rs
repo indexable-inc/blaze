@@ -13,21 +13,43 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::Vec;
 use blaze_typeck::{ItemKey, PTy};
 
-/// The key of a value's record: the item's code identity and its ground generic arguments,
+/// The key of a value's record: code identity, ground generic arguments and target pointer width,
 /// known from text before the evaluation runs (rule 65). Equal keys evaluate to equal bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordKey(pub ContentId);
 
-const DOMAIN: &str = "blaze-consteval value 2";
+// Version 2 omitted the width, so even a 64-bit reader must miss old records.
+const DOMAIN: &str = "blaze-consteval value 3";
 
 impl RecordKey {
-    /// The key of the value of the instance `instance` (blaze-build's key of the item's code
-    /// and its arguments, written as trees).
+    /// The key for the default 64-bit layout used by bootstrap.
     pub fn of(instance: InstanceKey) -> RecordKey {
+        Self::for_ptr_bytes(instance, blaze_build::layout::PTR_BYTES)
+    }
+
+    /// Bind the layout before lookup. Relocation bounds alone cannot distinguish
+    /// two word sizes, even when the record contains a wide pointer.
+    pub fn for_ptr_bytes(instance: InstanceKey, ptr_bytes: u64) -> RecordKey {
         let mut h = Hasher::new(DOMAIN);
         h.id(&instance.0);
+        h.update(&ptr_bytes.to_le_bytes());
         RecordKey(h.finish())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn record_keys_isolate_pointer_widths_and_legacy_values() {
+    let instance = InstanceKey(ContentId([7; 32]));
+    let mut legacy = Hasher::new("blaze-consteval value 2");
+    legacy.id(&instance.0);
+    let old = RecordKey(legacy.finish());
+    let narrow = RecordKey::for_ptr_bytes(instance, 4);
+    let wide = RecordKey::for_ptr_bytes(instance, 8);
+    assert_eq!(RecordKey::of(instance), wide);
+    assert_ne!(narrow, wide);
+    assert_ne!(old, narrow);
+    assert_ne!(old, wide);
 }
 
 /// A fn instance a value's words name: the key a `DataTarget::Fn` word holds (a hash with no

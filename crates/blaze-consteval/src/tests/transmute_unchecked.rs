@@ -416,6 +416,10 @@ fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() -> Result<
             self.world.discriminant(key, variant)
         }
 
+        fn discriminant_for_target(&self, key: ItemKey, variant: u32, ptr_bytes: u64) -> Result<Option<i128>, Missing> {
+            self.world.discriminant_for_target(key, variant, ptr_bytes)
+        }
+
         fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
             if key == self.nonzero || key == self.nonnull {
                 return Ok(ValidRange { start: Some(1), end: None });

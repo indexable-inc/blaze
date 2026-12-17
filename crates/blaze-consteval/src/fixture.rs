@@ -519,6 +519,8 @@ pub struct World {
     /// The fixture's answer for `Deref::deref` and `DerefMut::deref_mut`.
     pub(crate) deref: FnTraitMethod,
     pub(crate) deref_mut: FnTraitMethod,
+    /// Layout facts need the target even while evaluation has taken the unit.
+    ptr_bytes: u8,
     /// The unit's ground table and layouts, kept between evaluations.
     unit: Option<(PortableTys<'static>, Layouts<Alloc<'static>>, Codes<Alloc<'static>>)>,
     /// Whether [`TypeNames::field_name`](blaze_build::type_name::TypeNames::field_name) answers
@@ -606,6 +608,7 @@ impl World {
             fn_once: FnTraitMethod::Absent,
             deref: FnTraitMethod::Absent,
             deref_mut: FnTraitMethod::Absent,
+            ptr_bytes: 8,
             unit: None,
             field_names_known: true,
             staged_api: false,
@@ -1255,7 +1258,7 @@ impl World {
         let alloc = heap();
         // Restore the same ground table on every exit, including interning failures.
         let (mut ground, mut layout, mut codes) =
-            self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::new_in(alloc), Codes::new_in(alloc)));
+            self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::with_ptr_bytes_in(self.ptr_bytes, alloc), Codes::new_in(alloc)));
         let ground_error = |error| ConstError {
             constant: item, at: None, refusal: crate::machine::ground_failure(error),
         };
@@ -1327,6 +1330,13 @@ impl World {
         self.unit = None;
     }
 
+    /// Evaluate the whole dependency graph with the same target word size.
+    #[cfg(test)]
+    pub(crate) fn reset_with_ptr_bytes(&mut self, width: u8) {
+        self.clear_records();
+        self.ptr_bytes = width;
+    }
+
     /// The records made so far.
     pub fn records(&self) -> usize {
         self.tables.store.len()
@@ -1364,11 +1374,16 @@ impl LayoutFacts for World {
 
     /// From the explicit discriminant's record (the machine makes it a need before it asks).
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, blaze_build::layout::Missing> {
+        self.discriminant_for_target(key, variant, u64::from(self.ptr_bytes))
+    }
+
+    fn discriminant_for_target(&self, key: ItemKey, variant: u32, ptr_bytes: u64) -> Result<Option<i128>, blaze_build::layout::Missing> {
         let Some(d) = self.explicit_discriminant(key, variant) else { return Ok(None) };
         // The value read is the discriminant's: its item is the need.
         let missing = blaze_build::layout::Missing { item: d };
         let ik = instance_key(self.code_id(d), List::EMPTY, PTys::EMPTY, blaze_own::testing::heap().alloc()).map_err(|_| missing)?;
-        let r = self.tables.store.iter().find(|r| r.key == RecordKey::of(ik)).ok_or(missing)?;
+        let record_key = RecordKey::for_ptr_bytes(ik, ptr_bytes);
+        let r = self.tables.store.iter().find(|r| r.key == record_key).ok_or(missing)?;
         let bytes = &r.data.allocs.first().ok_or(missing)?.bytes;
         if !matches!(bytes.len(), 1 | 2 | 4 | 8 | 16) {
             return Err(missing);
@@ -1493,7 +1508,7 @@ impl ConstWorld for World {
         (owner == callee && expr == pred_expr).then_some(crate::const_requires::RequiresPredicate {
             item: predicate,
             alloc: heap(),
-            ptr_bytes: 8,
+            ptr_bytes: self.ptr_bytes,
             arch: blaze_build::layout::LayoutArch::Other,
         })
     }

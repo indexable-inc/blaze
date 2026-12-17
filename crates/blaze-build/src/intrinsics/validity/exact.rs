@@ -74,19 +74,20 @@ fn node_of(t: PTy, cx: &LayoutCx<'_, '_>) -> Result<PNode, LayoutError> {
 }
 
 /// Every scalar the record holds (one, or both halves of a pair) holds the fill.
-fn scalars_hold(check: Check, l: &Layout) -> bool {
-    l.scalar.map_or(true, |s| check.holds(s)) && l.pair.map_or(true, |(a, b)| check.holds(a) && check.holds(b))
+fn scalars_hold(check: Check, l: &Layout, ptr_bytes: u8) -> bool {
+    narrowed_holds(check, l, ptr_bytes) && l.pair.map_or(true, |(_, b)| check.holds(b, ptr_bytes))
 }
 
 /// The narrowed scalar (a valid-range struct's or a pattern type's: the one scalar, or a
 /// pair's first half) holds the fill; the rest is its fields'.
-fn narrowed_holds(check: Check, l: &Layout) -> bool {
-    l.scalar.map_or(true, |s| check.holds(s)) && l.pair.map_or(true, |(a, _)| check.holds(a))
+fn narrowed_holds(check: Check, l: &Layout, ptr_bytes: u8) -> bool {
+    l.scalar.map_or(true, |s| check.holds(s, ptr_bytes)) && l.pair.map_or(true, |(a, _)| check.holds(a, ptr_bytes))
 }
 
 /// The fill checks, over a work list of the types held by value (no recursion).
 fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>, cx: &mut LayoutCx<'_, '_>) -> Result<bool, LayoutError> {
     let facts = cx.facts;
+    let ptr_bytes = layouts.ptr_bytes();
     let alloc = cx.scratch;
     let mut todo = scratch(Vec::new(), alloc);
     let mut parts = scratch(Vec::new(), alloc);
@@ -95,16 +96,20 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
         let id = layouts.of(t, cx)?;
         let l = *layouts.get(id);
         let refuse = |why| LayoutError { ty: t, why };
+        let filled_variant = || match l.variants {
+            Variants::Single { index } => Some(index),
+            Variants::Multiple { tag, .. } => layouts.variant_of_tag(id, check.fill(tag.prim.bits_for(ptr_bytes)?)),
+        };
         // `None`: every type it holds by value; `Some(r)`: those of `field_types`'s `r` only.
         let held: Option<List> = match node_of(t, cx)? {
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Never | PNode::FnDef(..) | PNode::FnPtr(..) => {
-                if l.uninhabited || !scalars_hold(check, &l) {
+                if l.uninhabited || !scalars_hold(check, &l, ptr_bytes) {
                     return Ok(false);
                 }
                 continue;
             }
             node @ (PNode::Ref(_, pointee) | PNode::OutRef(pointee) | PNode::Ptr(_, pointee)) => {
-                if !scalars_hold(check, &l) {
+                if !scalars_hold(check, &l, ptr_bytes) {
                     return Ok(false);
                 }
                 let pid = layouts.of(pointee, cx)?;
@@ -125,7 +130,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                 continue;
             }
             PNode::Pat(..) => {
-                if !narrowed_holds(check, &l) {
+                if !narrowed_holds(check, &l, ptr_bytes) {
                     return Ok(false);
                 }
                 continue;
@@ -136,7 +141,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                     AdtKind::Union => continue,
                     AdtKind::Struct => {
                         let range = facts.valid_range(key).map_err(|m| refuse(m.head()))?;
-                        if (range.start.is_some() || range.end.is_some()) && !narrowed_holds(check, &l) {
+                        if (range.start.is_some() || range.end.is_some()) && !narrowed_holds(check, &l, ptr_bytes) {
                             return Ok(false);
                         }
                         None
@@ -144,12 +149,8 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                     AdtKind::Enum => {
                         // TBI removes the top byte from pointer fields. For both fills, the
                         // remaining address bytes give the same null and alignment checks.
-                        let v = match l.variants {
-                            Variants::Single { index } => Some(index),
-                            Variants::Multiple { tag, .. } => layouts.variant_of_tag(id, check.fill(tag.prim.bits())),
-                        };
                         // No variant: an empty enum, or a direct tag no discriminant equals.
-                        let Some(index) = v else { return Ok(false) };
+                        let Some(index) = filled_variant() else { return Ok(false) };
                         let index = usize::try_from(index).map_err(|_| refuse(Refusal::Malformed("variant index exceeds usize")))?;
                         let Some(variant) = adt.variants.get(index) else { return Ok(false) };
                         Some(variant.fields)
@@ -168,11 +169,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                 if ul.len == 1 {
                     None
                 } else {
-                    let v = match l.variants {
-                        Variants::Single { index } => Some(index),
-                        Variants::Multiple { tag, .. } => layouts.variant_of_tag(id, check.fill(tag.prim.bits())),
-                    };
-                    let Some(start) = v else { return Ok(false) };
+                    let Some(start) = filled_variant() else { return Ok(false) };
                     Some(List { start, len: 1 })
                 }
             }

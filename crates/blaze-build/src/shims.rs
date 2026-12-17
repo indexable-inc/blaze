@@ -2615,11 +2615,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     fn write_tag(&mut self, lay: LayoutId, variant: u32, dst: Value) -> Result<(), BuildError> {
         if let Some(tag) = self.layouts.tag_write(lay, variant) {
             let at = i32::try_from(tag.offset).map_err(|_| self.malformed("a tag past 2 GiB"))?;
-            let ty = match lir(tag.scalar.prim).0 {
-                Ty::PTR => Ty::I64,
-                ty => ty,
+            let ty = lir(tag.scalar.prim).0;
+            let bits = if ty == Ty::PTR {
+                crate::lower_lir::pointer_tag(&mut self.b, tag.value)
+            } else {
+                self.b.iconst(ty, tag.value)
             };
-            let bits = self.b.iconst(ty, tag.value);
             // A niche can occupy a packed field at an unaligned offset.
             let align = tag.scalar.prim.align().min(self.field_alignment(lay, at)?);
             self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(align));

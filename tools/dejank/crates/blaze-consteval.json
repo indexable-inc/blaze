@@ -122,6 +122,39 @@
         "crates/blaze-consteval/src/machine/code.rs",
         "crates/blaze-consteval/src/tests/records_unions.rs"
       ]
+    },
+    {
+      "lane": "H565b",
+      "severity": "P2",
+      "summary": "Import and publish constant records with 32-bit relocations",
+      "mechanism": "Machine::decode and Machine::intern use DataRead::check_for_ptr_size. Static traversal reads little-endian addends and slice lengths at the target width. The wasm32 fixture publishes thin and wide references and a static slice, then imports a reference in another constant.",
+      "files": [
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H565b",
+      "severity": "P1",
+      "summary": "Decode pointer niches at the target width",
+      "mechanism": "Tag reads and writes use Prim::size_for with the layout pointer width. The decoder checks the niche start and span separately so the interval can wrap through zero. A non-null pointer with provenance identifies the payload of a single null niche without exposing its address.",
+      "files": [
+        "crates/blaze-consteval/src/layout.rs"
+      ]
+    },
+    {
+      "lane": "H565b",
+      "severity": "P1",
+      "summary": "Isolate constant records by target pointer width",
+      "mechanism": "RecordKey::for_ptr_bytes hashes the instance and target pointer width in the blaze-consteval value 3 domain. Both targets miss older records that omitted the width. RecordKey::of retains the eight-byte default for bootstrap. Constant and static loads check the requested key before decoding.",
+      "files": [
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -169,22 +202,6 @@
         "crates/blaze-consteval/examples/cost.rs": ["world() -> World calls build"],
         "crates/blaze-consteval/examples/census.rs": ["census(cx: &Cx, out: Out, args: Args, clock: Clock, src: Dir<ReadOnly>, env: Env) -> Result<(), Error> using alloc: Alloc<'static> consumes declare_adt and try_build"]
       }
-    },
-    {
-      "severity": "P2",
-      "summary": "DataRead::check assumes eight-byte relocations. CTFE rejects importing or publishing any 32-bit record containing relocations, even when padding leaves room for eight bytes.",
-      "files": [
-        "crates/blaze-build/src/data.rs"
-      ],
-      "blocked_by": "blaze-build"
-    },
-    {
-      "severity": "P2",
-      "summary": "Niche::reserve uses the default 64-bit width of Prim::Ptr on 32-bit targets. Enum layouts can reserve pointer discriminants that do not fit a 32-bit slot.",
-      "files": [
-        "crates/blaze-build/src/layout.rs"
-      ],
-      "blocked_by": "blaze-build"
     }
   ],
   "placement": {
@@ -213,6 +230,7 @@
     "H298 static review. Record reads are sorted and allocation traversal uses insertion order. DeferredReads merges compute reachability independent of hash order. No mismatch found with typeck, build or ZIR after #4114. C-string patterns are evaluator fixtures. No listed host Stage-0 trap found. No compilation or tests ran.",
     "H321 production source audit after H298 (#4152). Replaced unchecked indexing in memory, initialization masks, relocations, bytecode, metadata and literal parsing with checked access. Bounded narrowing conversions, made intentional bit extraction explicit and removed untrusted vector capacity hints. Record read keys remain sorted and DeferredReads merges remain independent of hash iteration order. Found no finite-enum wildcard arms, unwrapped partial comparisons or listed host Stage-0 traps. No compilation or tests ran.",
     "H375 added bounded comptime type functions, struct and enum builders, cached transforms and eight focused tests. Migrated internal vectors to cap::Vec and removed production numeric casts while preserving public record types. Static review only. No compilation or tests.",
-    "H564b Removed the last real numeric cast in tests.rs and replaced all five test glob imports. Replaced 29 lossy map_err(|_| ...) conversions with ground_failure, key_failure and data_failure mappings that preserve Refusal::Unsupported for non-ground type_id and allocation causes in static_type. The 32-bit P2s for DataRead::check and Niche::reserve remain blocked by out-of-scope blaze-build changes. Static review only. No builds or tests ran."
+    "H564b Removed the last real numeric cast in tests.rs and replaced all five test glob imports. Replaced 29 lossy map_err(|_| ...) conversions with ground_failure, key_failure and data_failure mappings that preserve Refusal::Unsupported for non-ground type_id and allocation causes in static_type. The 32-bit P2s for DataRead::check and Niche::reserve remain blocked by out-of-scope blaze-build changes. Static review only. No builds or tests ran.",
+    "H565b CTFE validates relocation slots and sizes pointer tags at the target width. Added regression cases for 32-bit and 64-bit null niches, a wrapping niche interval and cache isolation in both directions between targets. Static review only. No builds or tests ran."
   ]
 }

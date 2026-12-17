@@ -58,6 +58,9 @@ impl LayoutFacts for Ranged<'_> {
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
         self.world.discriminant(key, variant)
     }
+    fn discriminant_for_target(&self, key: ItemKey, variant: u32, ptr_bytes: u64) -> Result<Option<i128>, Missing> {
+        self.world.discriminant_for_target(key, variant, ptr_bytes)
+    }
     fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
         match self.ranges.iter().find(|(k, _)| *k == key) {
             Some((_, r)) => Ok(*r),
@@ -95,7 +98,7 @@ fn wrong<A: Allocator + Clone>(name: &str, ls: &Layouts<A>, id: LayoutId, w: &Wa
         out.push(format!("{name}: size and alignment {:?}, want {:?}", (l.size, l.align_bytes()), (w.size, w.align)));
     }
     let tag = ls.read_tag(id);
-    let place = tag.map(|(at, s)| (at, s.prim.size()));
+    let place = tag.and_then(|(at, s)| s.prim.size_for(ls.ptr_bytes()).map(|width| (at, width)));
     if place != w.tag {
         out.push(format!("{name}: the tag at {place:?} (offset, bytes), want {:?}", w.tag));
     }
