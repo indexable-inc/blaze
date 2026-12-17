@@ -2,7 +2,7 @@
 
 use edition::{Edition, Extensions, VerificationEnabled};
 
-use crate::SyntaxKind;
+use crate::{SyntaxKind, event::InputWords};
 
 /// Input for the parser -- a sequence of tokens.
 ///
@@ -32,12 +32,6 @@ pub struct Input {
     words: crate::scratch::Lent<InputWords>,
     /// Every extension some word is marked with ([`Tokens::marked`]).
     marked: Extensions,
-}
-
-crate::event::per_thread_buffer! {
-    /// An input's words: kept per thread at the most they ever held, back on the shelf of the
-    /// thread that drops the input.
-    InputWords, INPUT_WORDS: u32
 }
 
 /// Edition discriminants used by both packed words and token keys.

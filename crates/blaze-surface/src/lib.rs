@@ -39,10 +39,9 @@
 //!
 //! # `no_std`
 //!
-//! The code names only `core` and blaze-own. `std` is linked for one reason: a builder's output
-//! is `std`'s vector ([`RecordBytes`], what `Writer<Alloc>` hands back). It goes when
-//! `RecordBytes` is `blaze_own::Vec<u8, Alloc>` (each builder on `Writer<Own<Alloc>>`), one port
-//! with the crates that hold it (blaze-ladder, blaze-scope, blaze-expand, blaze-zir).
+//! Builders use capability containers for scratch storage. Their output, [`RecordBytes`],
+//! still links `std` because `Writer<Alloc>` returns a standard vector. Changing that type
+//! also requires porting callers such as blaze-ladder and blaze-expand that construct it.
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, register_tool)]

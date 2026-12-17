@@ -66,32 +66,35 @@ pub enum ArithOp {
     BitAnd,
 }
 
-// Keep both directions of the persisted arithmetic codes const without indexing
-// with a narrowed input. Binary and compound assignment codes share this table.
-macro_rules! arithmetic_codes {
-    ($($op:ident = $code:literal),+ $(,)?) => {
-        impl ArithOp {
-            /// Every operator, in declaration order.
-            pub const ALL: [ArithOp; 10] = [$(Self::$op),+];
+impl ArithOp {
+    /// Every operator in persisted code order, shared by arithmetic and compound assignments.
+    pub const ALL: [ArithOp; 10] = [
+        Self::Add, Self::Mul, Self::Sub, Self::Div, Self::Rem,
+        Self::Shl, Self::Shr, Self::BitXor, Self::BitOr, Self::BitAnd,
+    ];
 
-            /// Its place in [`ArithOp::ALL`]: a persisted code, which never changes.
-            pub const fn code(self) -> u32 {
-                match self { $(Self::$op => $code),+ }
-            }
-
-            const fn decode(code: u32) -> Option<Self> {
-                match code {
-                    $($code => Some(Self::$op),)+
-                    _ => None,
-                }
-            }
+    /// Its place in [`ArithOp::ALL`], independent of the enum layout.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Add => 0,
+            Self::Mul => 1,
+            Self::Sub => 2,
+            Self::Div => 3,
+            Self::Rem => 4,
+            Self::Shl => 5,
+            Self::Shr => 6,
+            Self::BitXor => 7,
+            Self::BitOr => 8,
+            Self::BitAnd => 9,
         }
-    };
-}
+    }
 
-arithmetic_codes! {
-    Add = 0, Mul = 1, Sub = 2, Div = 3, Rem = 4,
-    Shl = 5, Shr = 6, BitXor = 7, BitOr = 8, BitAnd = 9,
+    const fn decode(code: u32) -> Option<Self> {
+        let Some((_, tail)) = Self::ALL.split_at_checked(blaze_own::blaze_int::idx(code)) else {
+            return None;
+        };
+        tail.first().copied()
+    }
 }
 
 impl BinaryOp {

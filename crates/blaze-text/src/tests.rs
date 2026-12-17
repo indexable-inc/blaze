@@ -71,9 +71,17 @@ impl fmt::Display for TextBroken {
     }
 }
 
-fn text(write: impl FnOnce(&mut String<Heap>)) -> StdString {
-    let mut out = String::new_in(heap());
-    write(&mut out);
+fn text(write: impl FnOnce(&mut crate::put::TextSink<'_, '_>)) -> StdString {
+    use blaze_own::{DropWith, LinearGuard, cap};
+
+    let cx = heap();
+    let out = with alloc = cx {
+        crate::frame_text_in(|sink| {
+            write(&mut *sink);
+            sink
+        })
+    };
+    let out = LinearGuard::new(out, |s: cap::String| s.drop_with(cx));
     StdString::from(out.as_str())
 }
 

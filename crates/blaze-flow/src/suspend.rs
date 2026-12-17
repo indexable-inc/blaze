@@ -79,8 +79,8 @@ const MAX_CONFLICT_LOCALS: usize = 4096;
 /// [`MAX_CONFLICT_LOCALS`] and callers must not overlap its saved locals.
 pub struct SavedPlan<A: Allocator> {
     pub saved: Saved<A>,
-    pub locals: Vec<Local, A>,
-    pub conflicts: Vec<u64, A>,
+    pub locals: ScratchVec<Local, A>,
+    pub conflicts: ScratchVec<u64, A>,
 }
 
 /// The saved locals of `flow`, the union over its `Suspend` statements.
@@ -113,8 +113,8 @@ fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts
     if suspends == 0 {
         return Ok(SavedPlan {
             saved: Saved { bits: out, suspends },
-            locals: Vec::new_in(alloc),
-            conflicts: Vec::new_in(alloc),
+            locals: ScratchVec::new_in(alloc),
+            conflicts: ScratchVec::new_in(alloc),
         });
     }
     let blocks_u64 = u64::try_from(flow.blocks.len()).unwrap_or(u64::MAX);
@@ -171,9 +171,9 @@ fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts
     }
     let saved = Saved { bits: out, suspends };
     if !want_conflicts {
-        return Ok(SavedPlan { saved, locals: Vec::new_in(alloc), conflicts: Vec::new_in(alloc) });
+        return Ok(SavedPlan { saved, locals: ScratchVec::new_in(alloc), conflicts: ScratchVec::new_in(alloc) });
     }
-    let mut saved_locals = Vec::new_in(alloc);
+    let mut saved_locals = ScratchVec::new_in(alloc);
     for l in flow.args.saturating_add(1)..flow.locals {
         let local = Local(l);
         if saved.is_saved(local) {
@@ -202,10 +202,10 @@ fn compute_conflicts<A: Allocator + Copy>(
     storage: &BlockBits<A>,
     saved_locals: &[Local],
     alloc: A,
-) -> Vec<u64, A> {
+) -> ScratchVec<u64, A> {
     let n = saved_locals.len();
     if n == 0 || n > MAX_CONFLICT_LOCALS {
-        return Vec::new_in(alloc);
+        return ScratchVec::new_in(alloc);
     }
     let locals = usize::try_from(flow.locals).unwrap_or(usize::MAX);
     let mut ordinal = ScratchVec::from_elem_in(u32::MAX, locals, alloc);
@@ -215,7 +215,7 @@ fn compute_conflicts<A: Allocator + Copy>(
         }
     }
     let rw = crate::bits::words_for(n);
-    let mut matrix = Vec::from_elem_in(0u64, n * rw, alloc);
+    let mut matrix = ScratchVec::from_elem_in(0u64, n * rw, alloc);
     let mut cur = ScratchVec::from_elem_in(0u64, rw, alloc);
     let mark_live = |local: Local, ordinal: &[u32], cur: &mut [u64], matrix: &mut [u64]| {
         let ord = ordinal.get(local.index()).copied().unwrap_or(u32::MAX);

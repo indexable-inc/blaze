@@ -20,19 +20,6 @@ pub trait Show {
     fn show<P: Put + ?Sized>(&self, out: &mut P);
 }
 
-macro_rules! show_ints {
-    ($($t:ident)*) => {$(
-        impl Show for $t {
-            #[inline]
-            fn show<P: Put + ?Sized>(&self, out: &mut P) {
-                out.int(*self);
-            }
-        }
-    )*};
-}
-
-show_ints!(u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize);
-
 impl Show for f64 {
     #[inline]
     fn show<P: Put + ?Sized>(&self, out: &mut P) {

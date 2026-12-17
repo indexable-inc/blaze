@@ -4,7 +4,7 @@ use crate::flow::{
     BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, Point, Proj, Span,
     Stmt, StmtKind, Value,
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_sim::{Broke, Config, Tape, Verdict, broke, check, search};
 
 use crate::cert::{certify_flow, try_certify_linear_flow};
@@ -168,8 +168,7 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
         }
     }
 
-    let mut states = Vec::new_in(alloc);
-    states.push((flow.entry(), initial));
+    let mut states = with alloc = alloc { crate::guarded(Vec::from_slice(&[(flow.entry(), initial)])) };
     let mut cursor = 0;
     while let Some(&(s, mask)) = states.get(cursor) {
         cursor += 1;
@@ -194,12 +193,12 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
         };
         flow.for_each_succ(s, |succ| {
             if !states.contains(&(succ, next)) {
-                states.push((succ, next));
+                with alloc = alloc { states.push((succ, next)); }
             }
         });
     }
 
-    let mut expected = Vec::new_in(alloc);
+    let mut expected = with alloc = alloc { crate::guarded(Vec::new()) };
     for (index, row) in flow.stmts.iter().enumerate() {
         let s = Stmt(u32::try_from(index).expect("tiny statement table"));
         let masks = states.iter().filter_map(|&(at, mask)| (at == s).then_some(mask));
@@ -227,12 +226,13 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
         }
         let mut check_read = |place: Place, required: u16| {
             if masks.clone().any(|mask| mask & required != required) {
-                expected.push(MoveFinding {
+                let finding = MoveFinding {
                     at: Point::start(s),
                     place,
                     kind: MoveFindingKind::UseOfMoved,
                     span: row.span,
-                });
+                };
+                with alloc = alloc { expected.push(finding); }
             }
         };
         if let Some((place, _)) = flow.raw_address(s) {
@@ -434,9 +434,7 @@ fn check_control(omit: Omit, message: &str) {
     assert_eq!(failure.case, 1);
     assert_eq!(failure.failure.origin, blaze_sim::Origin::Oracle);
     assert!(failure.failure.text.contains(message), "{failure:?}");
-    let mut values = Vec::new_in(crate::test_alloc());
-    failure.least.values_in(&mut values);
-    assert!(values.is_empty(), "the least tape should omit all padding");
+    assert!(failure.least.choices.iter().all(|c| c.value == 0), "the least tape should omit all padding");
     assert!(failure.shrink_runs > 0);
 }
 

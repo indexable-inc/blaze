@@ -138,6 +138,7 @@
     "H351 P2 files under crates/syntax-tree/src include flat.rs, flat/block.rs, flat/image.rs, view.rs.",
     "H391 Return ImageError and restore the original output length on refused tree writes. Handle oversized columns before writing. Remove panicking splice, typed pointer and text slice wrappers, use optional replacements and typed subtree casts, and report oversized sources with TryFromIntError from FlatTreeBuilder::sourced. Shift moved part ranges directly after TextRange::at removal. Construct moved OnceLock values directly, restore the borrowed charging cell and handle buffer shelf teardown explicitly.",
     "H391 Keep impl_typed_cursor, impl_preorder, impl_cursor and impl_view for paired node and token type and trait implementations. SyntaxNodePtr::to_node is used by syntax/examples/trees.rs. Packed builder and cursor preconditions remain. No bstd or blaze-own dependency for migrating std Vec storage. Static review only, no compilation or tests.",
-    "H391 P2 files under crates/syntax-tree/src include ast.rs, cursor.rs, flat.rs, flat/budget.rs, flat/image.rs, syntax_text.rs, view/tests.rs."
+    "H391 P2 files under crates/syntax-tree/src include ast.rs, cursor.rs, flat.rs, flat/budget.rs, flat/image.rs, syntax_text.rs, view/tests.rs.",
+    "H423 Wrote typed preorder iterators directly. The three remaining macros generate paired node and token implementations. No blaze-own dependency. Static review only, no compilation or tests."
   ]
 }

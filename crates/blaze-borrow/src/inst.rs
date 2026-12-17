@@ -27,7 +27,7 @@
 use core::alloc::Allocator;
 
 use blaze_flow::{ScratchVec, flow::Origin};
-use blaze_own::{FixedVec, Vec};
+use blaze_own::FixedVec;
 use blaze_query::Answer;
 use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, RegionsUnread};
 use blaze_typeck::regions::Region;
@@ -961,9 +961,9 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
 /// clauses, over its environments.
 pub struct Inst<'c, A: Allocator> {
     pub item: ItemKey,
-    pub inputs: Vec<Side<'c>, A>,
+    pub inputs: ScratchVec<Side<'c>, A>,
     pub output: Side<'c>,
-    pub clauses: Vec<Clause<'c>, A>,
+    pub clauses: ScratchVec<Clause<'c>, A>,
     pub envs: Envs<'c, A>,
 }
 
@@ -976,26 +976,11 @@ enum Lifetimes<'c> {
     Early(u32),
 }
 
-/// Shared sink for public output vectors, lowering scratch and inline call buffers.
+/// Shared sink for lowering scratch and inline call buffers.
 pub(crate) trait PushBuf<T> {
     fn clear_buf(&mut self);
     fn reserve_buf(&mut self, additional: usize);
     fn push_buf(&mut self, value: T);
-}
-
-impl<T, A: Allocator> PushBuf<T> for Vec<T, A> {
-    #[inline]
-    fn clear_buf(&mut self) {
-        self.clear();
-    }
-    #[inline]
-    fn reserve_buf(&mut self, additional: usize) {
-        self.reserve(additional);
-    }
-    #[inline]
-    fn push_buf(&mut self, value: T) {
-        self.push(value);
-    }
 }
 
 impl<T, A: Allocator> PushBuf<T> for ScratchVec<T, A> {
@@ -1035,8 +1020,8 @@ pub fn instantiate_into<'c, A: Allocator + Copy>(
     generics: GenericArgs<'_>,
     fresh: &mut impl FnMut(Late) -> Origin,
     envs: &mut Envs<'c, A>,
-    inputs_out: &mut Vec<Side<'c>, A>,
-    clauses_out: &mut Vec<Clause<'c>, A>,
+    inputs_out: &mut ScratchVec<Side<'c>, A>,
+    clauses_out: &mut ScratchVec<Clause<'c>, A>,
 ) -> Result<Side<'c>, Refused> {
     instantiate_into_buf(callee, generics, fresh, envs, inputs_out, clauses_out)
 }
@@ -1219,8 +1204,8 @@ pub fn instantiate<'c, A: Allocator + Copy>(
 ) -> Result<Inst<'c, A>, Refused> {
     let item = callee.item();
     let mut envs: Envs<'c, A> = Envs::new_in(alloc);
-    let mut inputs: Vec<Side<'c>, A> = Vec::new_in(alloc);
-    let mut clauses: Vec<Clause<'c>, A> = Vec::new_in(alloc);
+    let mut inputs = ScratchVec::new_in(alloc);
+    let mut clauses = ScratchVec::new_in(alloc);
     let output = instantiate_into(callee, generics, fresh, &mut envs, &mut inputs, &mut clauses)?;
     Ok(Inst { item, inputs, output, clauses, envs })
 }
@@ -1230,18 +1215,9 @@ pub fn split_fn_col_into<'c, A: Allocator>(
     types: &dyn RegionTypes,
     item: ItemKey,
     col: ColView<'c>,
-    inputs_out: &mut Vec<Typed<'c>, A>,
+    inputs_out: &mut ScratchVec<Typed<'c>, A>,
 ) -> Result<Typed<'c>, Refused> {
-    split_fn_col_buf(types, item, col, inputs_out)
-}
-
-pub(crate) fn split_fn_col_buf<'c>(
-    types: &dyn RegionTypes,
-    item: ItemKey,
-    col: ColView<'c>,
-    inputs_out: &mut impl PushBuf<Typed<'c>>,
-) -> Result<Typed<'c>, Refused> {
-    inputs_out.clear_buf();
+    inputs_out.clear();
     let root = col.ty();
     let kids = types.kids(root).map_err(|unknown| Refused::Count { item, unknown })?;
     let n = kids.len();
@@ -1257,9 +1233,9 @@ pub(crate) fn split_fn_col_buf<'c>(
     };
     let output = n - 1;
     let capacity = pool_end(0, output).ok_or(Refused::Malformed { item, node: root, what: Bad::StepBound })?;
-    inputs_out.reserve_buf(capacity);
+    inputs_out.reserve(capacity);
     for k in 0..output {
-        inputs_out.push_buf(typed(k)?);
+        inputs_out.push(typed(k)?);
     }
     typed(output)
 }
@@ -1271,8 +1247,8 @@ pub fn split_fn_col<'c, A: Allocator>(
     item: ItemKey,
     col: ColView<'c>,
     alloc: A,
-) -> Result<(Vec<Typed<'c>, A>, Typed<'c>), Refused> {
-    let mut inputs: Vec<Typed<'c>, A> = Vec::new_in(alloc);
+) -> Result<(ScratchVec<Typed<'c>, A>, Typed<'c>), Refused> {
+    let mut inputs = ScratchVec::new_in(alloc);
     let output = split_fn_col_into(types, item, col, &mut inputs)?;
     Ok((inputs, output))
 }

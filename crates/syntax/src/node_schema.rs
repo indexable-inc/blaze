@@ -1,6 +1,35 @@
 //! Grammar shared by owned AST nodes and borrowed views.
 //! Each node lists its kind, marker traits, then its single children, lists and tokens.
 //! Enum order determines discriminants. Stmt also contains Item, so its cast is hand-written.
+//! A choice marked `=> Item` converts each variant to its namesake in Item.
+
+// Nodes and tokens hold one syntax handle. Only the borrowed handles are Copy.
+macro_rules! syntax_wrapper {
+    ($name:ident $(<$lt:lifetime>)?, $handle:ty $(, $copy:ident)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash $(, $copy)?)]
+        pub struct $name $(<$lt>)? {
+            pub(crate) syntax: $handle,
+        }
+    };
+}
+
+// A borrowed node also supplies its owned counterpart's typed projection.
+macro_rules! node_display {
+    ($name:ident $(<$lt:lifetime>)?) => {
+        impl $(<$lt>)? core::fmt::Display for $name $(<$lt>)? {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Display::fmt(&self.syntax(), f)
+            }
+        }
+        $(
+            impl $crate::view::Typed for $crate::ast::$name {
+                type Of<$lt> = $name<$lt>;
+            }
+        )?
+    };
+}
+
+pub(crate) use {node_display, syntax_wrapper};
 
 macro_rules! syntax_nodes {
     ($node:ident, $choice:ident, $any:ident) => {
@@ -966,7 +995,7 @@ macro_rules! syntax_nodes {
             child expr: Expr;
             token yield_token: [yield];
         }
-        $choice! { Adt [HasAttrs, HasGenericParams, HasName, HasVisibility]
+        $choice! { Adt [HasAttrs, HasGenericParams, HasName, HasVisibility] => Item
             Enum: ENUM,
             Struct: STRUCT,
             Union: UNION,
@@ -986,7 +1015,7 @@ macro_rules! syntax_nodes {
             AsmOperandNamed: ASM_OPERAND_NAMED,
             AsmOptions: ASM_OPTIONS,
         }
-        $choice! { AssocItem [HasAttrs]
+        $choice! { AssocItem [HasAttrs] => Item
             Const: CONST,
             Fn: FN,
             MacroCall: MACRO_CALL,
@@ -1037,7 +1066,7 @@ macro_rules! syntax_nodes {
             YeetExpr: YEET_EXPR,
             YieldExpr: YIELD_EXPR,
         }
-        $choice! { ExternItem [HasAttrs]
+        $choice! { ExternItem [HasAttrs] => Item
             Fn: FN,
             MacroCall: MACRO_CALL,
             Static: STATIC,
@@ -1298,17 +1327,35 @@ macro_rules! syntax_nodes {
 pub(crate) use syntax_nodes;
 
 macro_rules! syntax_tokens {
-    ($token:ident) => {
-        $token!(Byte, BYTE);
-        $token!(ByteString, BYTE_STRING);
-        $token!(CString, C_STRING);
-        $token!(Char, CHAR);
-        $token!(Comment, COMMENT);
-        $token!(FloatNumber, FLOAT_NUMBER);
-        $token!(Ident, IDENT);
-        $token!(IntNumber, INT_NUMBER);
-        $token!(String, STRING);
-        $token!(Whitespace, WHITESPACE);
+    // Owned tokens lend their handle. Views copy it out with its tree lifetime.
+    (owned) => { syntax_tokens!(@all SyntaxToken, [&]); };
+    (view) => { syntax_tokens!(@all Token<'t>, [], Copy); };
+    (@all $($mode:tt)+) => {
+        syntax_tokens!(@one Byte BYTE $($mode)+);
+        syntax_tokens!(@one ByteString BYTE_STRING $($mode)+);
+        syntax_tokens!(@one CString C_STRING $($mode)+);
+        syntax_tokens!(@one Char CHAR $($mode)+);
+        syntax_tokens!(@one Comment COMMENT $($mode)+);
+        syntax_tokens!(@one FloatNumber FLOAT_NUMBER $($mode)+);
+        syntax_tokens!(@one Ident IDENT $($mode)+);
+        syntax_tokens!(@one IntNumber INT_NUMBER $($mode)+);
+        syntax_tokens!(@one String STRING $($mode)+);
+        syntax_tokens!(@one Whitespace WHITESPACE $($mode)+);
+    };
+    (@one $name:ident $kind:ident $token:ident $(<$lt:lifetime>)?, [$($borrow:tt)?] $(, $copy:ident)?) => {
+        syntax_wrapper!($name $(<$lt>)?, $token $(<$lt>)? $(, $copy)?);
+        impl $(<$lt>)? core::fmt::Display for $name $(<$lt>)? {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Display::fmt(&self.syntax, f)
+            }
+        }
+        impl $(<$lt>)? AstToken $(<$lt>)? for $name $(<$lt>)? {
+            fn can_cast(kind: SyntaxKind) -> bool { kind == $kind }
+            fn cast(syntax: $token $(<$lt>)?) -> Option<Self> {
+                if Self::can_cast(syntax.kind()) { Some(Self { syntax }) } else { None }
+            }
+            fn syntax(&self) -> $($borrow)? $token $(<$lt>)? { $($borrow)? self.syntax }
+        }
     };
 }
 

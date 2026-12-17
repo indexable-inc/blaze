@@ -1,7 +1,7 @@
 // Test code (loans.rs declares it under `cfg(test)`), said here so the file alone reads as such.
 #![cfg(test)]
 
-use blaze_own::Inline;
+use blaze_own::{Inline, cap};
 
 use crate::flow::{BorrowKind, Bound, Flow, FlowBuilder, Loan, Local, Operand, Place, Point, Proj, Span, Stmt, StmtKind};
 use crate::record::Plant;
@@ -516,16 +516,19 @@ fn nested_chain_origins_scale_without_n5_blowup_and_stay_sound() {
     let mut graph = super::components::Components::new(crate::test_alloc());
     let l_count = 64u32;
     let d_count = 128u32;
-    let mut edges = blaze_own::Vec::new_in(crate::test_alloc());
-    for i in 0..l_count {
-        edges.push((crate::flow::Origin(i), crate::flow::Origin(l_count)));
-    }
-    for j in 0..d_count - 1 {
-        edges.push((crate::flow::Origin(l_count + j), crate::flow::Origin(l_count + j + 1)));
+    let alloc = crate::test_alloc();
+    let mut edges = with alloc = alloc { crate::guarded(cap::Vec::new()) };
+    with alloc = alloc {
+        for i in 0..l_count {
+            edges.push((crate::flow::Origin(i), crate::flow::Origin(l_count)));
+        }
+        for j in 0..d_count - 1 {
+            edges.push((crate::flow::Origin(l_count + j), crate::flow::Origin(l_count + j + 1)));
+        }
     }
     let mut build_meter = Meter::new(LIMIT);
     graph.build(&edges, &mut build_meter).expect("dead-bridge graph builds");
-    let mut out = blaze_own::Vec::new_in(crate::test_alloc());
+    let mut out = crate::ScratchVec::new_in(alloc);
     let mut proj_meter = Meter::new(2_000);
     graph
         .project(|o| o.0 < l_count, &mut out, &mut proj_meter)
@@ -690,19 +693,18 @@ fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
     let o_active = b.origin(false);
     b.mentions(2, o_active);
 
-    let mut dead_origins = blaze_own::Vec::with_capacity_in(DEAD_ORIGINS as usize, crate::test_alloc());
+    let alloc = crate::test_alloc();
+    let mut dead_origins = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(DEAD_ORIGINS as usize)) };
     for i in 0..DEAD_ORIGINS {
         let od = b.origin(false);
         b.mentions(4 + i, od);
-        dead_origins.push(od);
+        with alloc = alloc { dead_origins.push(od); }
     }
 
     let entry = b.block();
     let active_blk = b.block();
-    let mut dead_blks = blaze_own::Vec::with_capacity_in(DEAD_BLOCKS, crate::test_alloc());
-    for _ in 0..DEAD_BLOCKS {
-        dead_blks.push(b.block());
-    }
+    let mut dead_blks = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(DEAD_BLOCKS)) };
+    with alloc = alloc { dead_blks.extend_from_iter((0..DEAD_BLOCKS).map(|_| b.block())); }
     let exit_blk = b.block();
 
     b.start(entry);

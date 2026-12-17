@@ -7,8 +7,8 @@ use crate::ast::token_ext::marked_comment_contents;
 use crate::{
     NodeOrToken, SyntaxKind, T, TextSize, WalkEvent,
     ast::node_ext::{
-        block_head, item_variants, meta_path, node_variants, range_pat_op, range_pattern,
-        second_or_first, segment_kind, split_slice_pats, token_tree_next, visibility_kind,
+        block_head, meta_path, node_variants, range_pat_op, range_pattern,
+        second_or_first, segment_kind, split_slice_pats, token_tree_next,
     },
     view::{
         self as ast, AstChildren, AstNode, AstToken, ChildrenWithTokens, Element, HasAttrs,
@@ -131,14 +131,6 @@ impl<'t> HasName<'t> for Macro<'t> {
 }
 
 impl<'t> HasAttrs<'t> for Macro<'t> {}
-
-impl<'t> From<ast::AssocItem<'t>> for ast::Item<'t> {
-    item_variants!(AssocItem, ast::AssocItem<'t>; Const, Fn, MacroCall, TypeAlias);
-}
-
-impl<'t> From<ast::ExternItem<'t>> for ast::Item<'t> {
-    item_variants!(ExternItem, ast::ExternItem<'t>; Static, Fn, MacroCall, TypeAlias);
-}
 
 impl<'t> ast::Meta<'t> {
     pub fn as_simple_atom(self) -> Option<&'t str> {
@@ -854,7 +846,13 @@ impl<'t> ast::Visibility<'t> {
 
 impl<'t> ast::VisibilityInner<'t> {
     pub fn kind(self) -> VisibilityKind<'t> {
-        visibility_kind!(self.path())
+        let Some(path) = self.path() else { return VisibilityKind::Pub };
+        match path.as_single_segment().filter(|it| it.coloncolon_token().is_none()) {
+            Some(it) if it.crate_token().is_some() => VisibilityKind::PubCrate,
+            Some(it) if it.super_token().is_some() => VisibilityKind::PubSuper,
+            Some(it) if it.self_token().is_some() => VisibilityKind::PubSelf,
+            Some(_) | None => VisibilityKind::In(path),
+        }
     }
 }
 
@@ -976,10 +974,6 @@ impl<'t> HasLoopBody<'t> for ast::WhileExpr<'t> {
     fn loop_body(&self) -> Option<ast::BlockExpr<'t>> {
         second_or_first::<ast::BlockExpr<'t>>(support::children::<ast::BlockExpr<'t>>(self.syntax))
     }
-}
-
-impl<'t> From<ast::Adt<'t>> for ast::Item<'t> {
-    item_variants!(Adt, ast::Adt<'t>; Enum, Struct, Union);
 }
 
 impl<'t> ast::MatchGuard<'t> {

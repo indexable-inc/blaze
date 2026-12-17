@@ -534,7 +534,7 @@ mod tests {
         for i in [0, 64, 66, 68, 131, 135, 195] {
             crate::bits::put(&mut live, i, true);
         }
-        let mut generators = blaze_own::Vec::new_in(g);
+        let mut generators = crate::ScratchVec::new_in(g);
         assert!(graph.project(|o| crate::bits::test(&live, o.index()), &mut generators, &mut meter).is_ok());
         assert_eq!(generators.len(), 6);
         assert!(graph.build(&generators, &mut meter).is_ok());

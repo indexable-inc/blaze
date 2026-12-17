@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use crate::{
     SyntaxKind::{self, TOMBSTONE},
     T,
-    event::{self, Event, Events},
+    event::{self, Event, Events, MirroredStarts},
     input::Tokens,
 };
 
@@ -313,11 +313,6 @@ impl Sink for EventSink {
         debug_assert_eq!(self.events[end - 1], Event::Finish);
         self.last_token_before(end)
     }
-}
-
-event::per_thread_buffer! {
-    /// Alternate handles for the start events named by the grammar's markers.
-    MirroredStarts, MIRRORED_STARTS: u32
 }
 
 /// Keep one event stream while a second projection receives the grammar's node callbacks.

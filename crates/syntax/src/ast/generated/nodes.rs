@@ -1,55 +1,21 @@
 //! Owned nodes for the shared syntax grammar.
 
 use crate::{
-    node_schema::syntax_nodes,
+    node_schema::{node_display, syntax_nodes, syntax_wrapper},
     SyntaxKind::{self, *},
     SyntaxNode, SyntaxToken, T,
     ast::{self, AstChildren, AstNode, support},
 };
-use core::{fmt, hash};
-
-macro_rules! ast_display {
-    ($name:ident) => {
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Display::fmt(self.syntax(), f)
-            }
-        }
-    };
-}
-
-macro_rules! ast_wrapper {
-    ($name:ident, [$($marker:ident),*]) => {
-        pub struct $name {
-            pub(crate) syntax: SyntaxNode,
-        }
-        $(impl ast::$marker for $name {})*
-        impl hash::Hash for $name {
-            fn hash<H: hash::Hasher>(&self, state: &mut H) { self.syntax.hash(state); }
-        }
-        impl Eq for $name {}
-        impl PartialEq for $name {
-            fn eq(&self, other: &Self) -> bool { self.syntax == other.syntax }
-        }
-        impl Clone for $name {
-            fn clone(&self) -> Self { Self { syntax: self.syntax.clone() } }
-        }
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(stringify!($name)).field("syntax", &self.syntax).finish()
-            }
-        }
-    };
-}
 
 macro_rules! ast_node {
-    ($name:ident $kind:ident $markers:tt
+    ($name:ident $kind:ident [$($marker:ident),*]
         $(child $one:ident: $child:ident;)*
         $(children $many:ident: $item:ident;)*
         $(token $token:ident: $pattern:tt;)*
     ) => {
-        ast_wrapper!($name, $markers);
-        ast_display!($name);
+        syntax_wrapper!($name, SyntaxNode);
+        $(impl ast::$marker for $name {})*
+        node_display!($name);
         impl AstNode for $name {
             #[inline]
             fn kind() -> SyntaxKind where Self: Sized { $kind }
@@ -86,7 +52,7 @@ macro_rules! ast_enum {
             $($variant($variant),)+
         }
         $(impl ast::$marker for $name {})*
-        ast_display!($name);
+        node_display!($name);
         $(
             impl From<$variant> for $name {
                 #[inline]
@@ -97,6 +63,16 @@ macro_rules! ast_enum {
 }
 
 macro_rules! ast_choice {
+    ($name:ident $markers:tt => $target:ident $($variant:ident: $kind:ident,)+) => {
+        ast_choice!($name $markers $($variant: $kind,)+);
+        impl From<$name> for $target {
+            fn from(item: $name) -> Self {
+                match item {
+                    $($name::$variant(it) => Self::$variant(it),)+
+                }
+            }
+        }
+    };
     ($name:ident $markers:tt $($variant:ident: $kind:ident,)+) => {
         ast_enum!($name $markers $($variant),+);
         impl AstNode for $name {
@@ -120,7 +96,8 @@ macro_rules! ast_choice {
 
 macro_rules! ast_any {
     ($name:ident $marker:ident $($variant:ident: $kind:ident,)+) => {
-        ast_wrapper!($name, [$marker]);
+        syntax_wrapper!($name, SyntaxNode);
+        impl ast::$marker for $name {}
         impl $name {
             #[inline]
             pub fn new<T: ast::$marker>(node: T) -> $name {

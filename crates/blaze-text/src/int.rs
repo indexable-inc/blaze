@@ -144,9 +144,26 @@ pub(crate) fn table(upper: bool) -> &'static [u8; 16] {
     }
 }
 
-// Each signed integer uses its unsigned partner's widening for the decimal path.
-macro_rules! small_integers {
+// All output forms share one list of integer widths. Each signed integer uses
+// its unsigned partner's widening for the decimal path up to 64 bits.
+macro_rules! integer_writers {
+    (@forms $($int:ident),+) => {$(
+        impl crate::Show for $int {
+            #[inline]
+            fn show<P: crate::Put + ?Sized>(&self, out: &mut P) {
+                crate::Writes::int(out, *self);
+            }
+        }
+
+        impl crate::DebugForm for core::num::NonZero<$int> {
+            fn debug_form(&self, out: &mut dyn crate::Put) {
+                crate::Writes::int(out, self.get());
+            }
+        }
+    )+};
     ($($u:ident, $t:ident, $widen:path;)*) => {$(
+        integer_writers!(@forms $u, $t);
+
         impl sealed::Sealed for $u {}
         impl Integer for $u {
             const BITS: u32 = $u::BITS;
@@ -191,13 +208,15 @@ macro_rules! small_integers {
     )*};
 }
 
-small_integers! {
+integer_writers! {
     u8, i8, u64::from;
     u16, i16, u64::from;
     u32, i32, u64::from;
     u64, i64, u64::from;
     usize, isize, blaze_int::Cast::<usize, u64>::widen;
 }
+
+integer_writers!(@forms u128, i128);
 
 impl sealed::Sealed for u128 {}
 impl Integer for u128 {

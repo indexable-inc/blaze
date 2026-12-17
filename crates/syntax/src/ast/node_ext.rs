@@ -155,25 +155,6 @@ impl HasName for Macro {
 
 impl HasAttrs for Macro {}
 
-macro_rules! item_variants {
-    ($source:ident, $ty:ty; $($variant:ident),+) => {
-        fn from(item: $ty) -> Self {
-            match item {
-                $(ast::$source::$variant(it) => Self::$variant(it),)+
-            }
-        }
-    };
-}
-pub(crate) use item_variants;
-
-impl From<ast::AssocItem> for ast::Item {
-    item_variants!(AssocItem, ast::AssocItem; Const, Fn, MacroCall, TypeAlias);
-}
-
-impl From<ast::ExternItem> for ast::Item {
-    item_variants!(ExternItem, ast::ExternItem; Static, Fn, MacroCall, TypeAlias);
-}
-
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum AttrKind {
     Inner,
@@ -963,24 +944,15 @@ impl ast::Visibility {
     }
 }
 
-macro_rules! visibility_kind {
-    ($path:expr) => {
-        match $path {
-            None => VisibilityKind::Pub,
-            Some(path) => match path.as_single_segment().filter(|it| it.coloncolon_token().is_none()) {
-                Some(it) if it.crate_token().is_some() => VisibilityKind::PubCrate,
-                Some(it) if it.super_token().is_some() => VisibilityKind::PubSuper,
-                Some(it) if it.self_token().is_some() => VisibilityKind::PubSelf,
-                Some(_) | None => VisibilityKind::In(path),
-            },
-        }
-    };
-}
-pub(crate) use visibility_kind;
-
 impl ast::VisibilityInner {
     pub fn kind(&self) -> VisibilityKind {
-        visibility_kind!(self.path())
+        let Some(path) = self.path() else { return VisibilityKind::Pub };
+        match path.as_single_segment().filter(|it| it.coloncolon_token().is_none()) {
+            Some(it) if it.crate_token().is_some() => VisibilityKind::PubCrate,
+            Some(it) if it.super_token().is_some() => VisibilityKind::PubSuper,
+            Some(it) if it.self_token().is_some() => VisibilityKind::PubSelf,
+            Some(_) | None => VisibilityKind::In(path),
+        }
     }
 }
 
@@ -1161,10 +1133,6 @@ impl ast::HasLoopBody for ast::WhileExpr {
     fn loop_body(&self) -> Option<ast::BlockExpr> {
         second_or_first::<ast::BlockExpr>(support::children::<ast::BlockExpr>(self.syntax()))
     }
-}
-
-impl From<ast::Adt> for ast::Item {
-    item_variants!(Adt, ast::Adt; Enum, Struct, Union);
 }
 
 impl ast::MatchGuard {

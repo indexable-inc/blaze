@@ -5,10 +5,7 @@
 use core::{num::ParseIntError, ops::Range};
 use std::borrow::Cow;
 
-use parser::unescape::{
-    EscapeError, unescape_byte, unescape_byte_str, unescape_char,
-    unescape_str,
-};
+use parser::unescape::{EscapeError, unescape_byte, unescape_char};
 
 use crate::{
     SyntaxKind, TextRange, TextSize,
@@ -20,9 +17,9 @@ pub use crate::ast::{CommentKind, CommentShape, QuoteOffsets, Radix};
 use crate::ast::{
     AttrKind,
     token_ext::{
-        any_string_methods, byte_string_value, c_string_value, character_contents, comment_contents,
-        from_utf8, marked_comment_contents, split_integer, split_number, string_contents,
-        string_ranges, string_value,
+        byte_string_value, c_string_value, character_contents, check_raw_literal, comment_contents,
+        escape_emitter, from_utf8, marked_comment_contents, split_integer, split_number,
+        string_contents, string_value, unescape_literal,
     },
 };
 
@@ -116,7 +113,9 @@ impl<'t> ast::Whitespace<'t> {
 
 pub trait IsString<'t>: AstToken<'t> {
     fn raw_prefix(&self) -> &'static str;
-    fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>));
+    fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
+        unescape_literal(self.raw_prefix(), s, callback)
+    }
     fn is_raw(&self) -> bool {
         self.text().starts_with(self.raw_prefix())
     }
@@ -124,15 +123,46 @@ pub trait IsString<'t>: AstToken<'t> {
         let offsets = QuoteOffsets::new(self.text())?;
         offsets.shifted(self.syntax().text_range().start())
     }
-    string_ranges!(&'t str);
+    fn text_range_between_quotes(&self) -> Option<TextRange> {
+        Some(self.quote_offsets()?.contents)
+    }
+    fn text_without_quotes(&self) -> &'t str {
+        let text = self.text();
+        self.text_range_between_quotes()
+            .and_then(|range| range.checked_sub(self.syntax().text_range().start()))
+            .and_then(|range| range.checked_slice(text))
+            .unwrap_or(text)
+    }
+    fn open_quote_text_range(&self) -> Option<TextRange> {
+        Some(self.quote_offsets()?.quotes.0)
+    }
+    fn close_quote_text_range(&self) -> Option<TextRange> {
+        Some(self.quote_offsets()?.quotes.1)
+    }
+    fn escaped_char_ranges(&self, cb: impl FnMut(TextRange, Result<char, EscapeError>)) {
+        let Some(range) = self.text_range_between_quotes() else { return };
+        let Some(relative) = range.checked_sub(self.syntax().text_range().start()) else { return };
+        let Some(text) = relative.checked_slice(self.text()) else { return };
+        let emit = escape_emitter(relative.start(), cb);
+        if self.is_raw() {
+            check_raw_literal(self.raw_prefix(), text, emit);
+        } else {
+            self.unescape(text, emit);
+        }
+    }
+    fn map_range_up(&self, range: TextRange) -> Option<TextRange> {
+        let contents = self.text_range_between_quotes()?;
+        range.checked_add(contents.start()).filter(|&r| contents.contains_range(r))
+    }
+    fn map_offset_down(&self, offset: TextSize) -> Option<TextSize> {
+        let contents = self.text_range_between_quotes().filter(|r| r.contains_inclusive(offset))?;
+        offset.checked_sub(contents.start())
+    }
 }
 
 impl<'t> IsString<'t> for ast::String<'t> {
     fn raw_prefix(&self) -> &'static str {
         "r"
-    }
-    fn unescape(&self, s: &str, cb: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        unescape_str(s, cb)
     }
 }
 
@@ -146,9 +176,6 @@ impl<'t> IsString<'t> for ast::ByteString<'t> {
     fn raw_prefix(&self) -> &'static str {
         "br"
     }
-    fn unescape(&self, s: &str, mut callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        unescape_byte_str(s, |range, res| callback(range, res.map(char::from)))
-    }
 }
 
 impl<'t> ast::ByteString<'t> {
@@ -160,9 +187,6 @@ impl<'t> ast::ByteString<'t> {
 impl<'t> IsString<'t> for ast::CString<'t> {
     fn raw_prefix(&self) -> &'static str {
         "cr"
-    }
-    fn unescape(&self, s: &str, callback: impl FnMut(Range<usize>, Result<char, EscapeError>)) {
-        crate::c_string::unescape_c_chars(s, callback)
     }
 }
 
@@ -305,5 +329,11 @@ impl<'t> AstToken<'t> for AnyString<'t> {
 }
 
 impl<'t> IsString<'t> for AnyString<'t> {
-    any_string_methods!();
+    fn raw_prefix(&self) -> &'static str {
+        match self {
+            Self::ByteString(s) => s.raw_prefix(),
+            Self::CString(s) => s.raw_prefix(),
+            Self::String(s) => s.raw_prefix(),
+        }
+    }
 }
