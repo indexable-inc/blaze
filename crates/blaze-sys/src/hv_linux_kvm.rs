@@ -397,12 +397,15 @@ impl KvmVcpu<'_> {
                 // A read exit requests a response; only writes supply data, and
                 // bytes past len may still belong to a previous union variant.
                 if is_write != 0 {
-                    for (index, byte) in data.iter_mut().take(count).enumerate() {
+                    let mut index = 0usize;
+                    while index < count {
+                        let byte = data.get_mut(index).ok_or(KvmError::Os(Errno::Inval))?;
                         // SAFETY: KVM initialized this write's first len bytes,
                         // index < len <= 8, and the vCPU is still stopped.
                         *byte = unsafe {
                             core::ptr::read_volatile(addr_of!((*hdr_ptr).mmio.data).cast::<u8>().add(index))
                         };
+                        index = index.wrapping_add(1);
                     }
                 }
                 HvExit::Mmio { phys_addr, data, len, is_write: is_write != 0 }
@@ -473,8 +476,10 @@ impl KvmVcpu<'_> {
     #[blaze::nopanic]
     pub fn read_regs(&self) -> Result<HvAarch64Regs, KvmError> {
         let mut regs = HvAarch64Regs::default();
-        for (idx, slot) in (0u64..).zip(&mut regs.x) {
+        let mut idx = 0u64;
+        for slot in &mut regs.x {
             *slot = self.get_one_reg(kvm_arm64_core_reg_x(idx))?;
+            idx = idx.wrapping_add(1);
         }
         regs.pc = self.get_one_reg(KVM_REG_ARM64_PC)?;
         regs.pstate = self.get_one_reg(KVM_REG_ARM64_PSTATE)?;
@@ -493,8 +498,10 @@ impl KvmVcpu<'_> {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn write_regs(&mut self, regs: &HvAarch64Regs) -> Result<(), KvmError> {
-        for (idx, &val) in (0u64..).zip(&regs.x) {
+        let mut idx = 0u64;
+        for &val in &regs.x {
             self.set_one_reg(kvm_arm64_core_reg_x(idx), val)?;
+            idx = idx.wrapping_add(1);
         }
         self.set_one_reg(KVM_REG_ARM64_PC, regs.pc)?;
         self.set_one_reg(KVM_REG_ARM64_PSTATE, regs.pstate)?;

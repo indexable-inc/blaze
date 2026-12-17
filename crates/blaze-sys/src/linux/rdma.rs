@@ -213,8 +213,8 @@ pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
 // Order normal and write-combining stores across the device boundary. Rust atomic
 // fences alone do not specify PCIe ordering (in particular, the Arm shareability domain).
 #[inline]
-#[blaze::noalloc]
-#[blaze::nopanic]
+#[blaze::noalloc(trusted = "sfence and dsb st only order stores and never call an allocator")]
+#[blaze::nopanic(trusted = "both store barriers are unprivileged instructions with no call or unwind path")]
 fn order_device_stores() {
     // SAFETY: these unprivileged store barriers touch no stack, registers or flags.
     // Leave the compiler memory clobber in place on both architectures.

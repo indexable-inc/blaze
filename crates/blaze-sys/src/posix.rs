@@ -42,6 +42,18 @@ pub(crate) fn retry_intr<T, #[blaze::noalloc] #[blaze::nopanic] F: FnMut() -> Re
     }
 }
 
+/// A signed C error number fits in a raw errno exactly when its high half is zero.
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn decode_errno(code: core::ffi::c_int) -> crate::Errno {
+    if let [lo, hi, 0, 0] = code.to_le_bytes() {
+        crate::Errno::from_raw(u16::from_le_bytes([lo, hi]))
+    } else {
+        crate::Errno::Overflow
+    }
+}
+
 /// pthread and posix_spawn calls return the error number directly, without setting errno.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
@@ -50,8 +62,18 @@ fn returned(code: core::ffi::c_int) -> Result<(), crate::Errno> {
     if code == 0 {
         return Ok(());
     }
-    let code = u16::try_from(code).map_err(crate::overflow)?;
-    Err(crate::Errno::from_raw(code))
+    Err(decode_errno(code))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn c_error_numbers_preserve_both_bytes_and_reject_overflow() {
+    assert_eq!(returned(0), Ok(()));
+    assert_eq!(decode_errno(0).raw(), 0);
+    assert_eq!(decode_errno(0x1234).raw(), 0x1234);
+    assert_eq!(decode_errno(65_535).raw(), u16::MAX);
+    assert_eq!(returned(65_536), Err(crate::Errno::Overflow));
+    assert_eq!(returned(-1), Err(crate::Errno::Overflow));
 }
 
 #[cfg(test)]

@@ -134,11 +134,11 @@ mod guard {
     }
 
     impl<T, F: FnOnce(T)> DropGuard<T, F> {
-        pub(super) fn new(value: T, cleanup: F) -> Self {
+        pub(super) fn new(#[blaze::consumes] value: T, cleanup: F) -> Self {
             Self { inner: ManuallyDrop::new((value, cleanup)) }
         }
 
-        pub(super) fn dismiss(this: Self) -> T {
+        pub(super) fn dismiss(#[blaze::consumes] this: Self) -> T {
             let mut guard = ManuallyDrop::new(this);
             // SAFETY: the guard was consumed and its destructor disabled before
             // taking the pair. The unused closure drops normally, even on unwind.

@@ -156,10 +156,14 @@ unsafe extern "system" {
 
     /// `QueryPerformanceCounter` (profileapi.h): high-resolution monotonic timestamp counter.
     /// replaces windows_sys::Win32::System::Performance::QueryPerformanceCounter
+    #[blaze::noalloc(trusted = "the counter read writes one timestamp into caller-provided storage")]
+    #[blaze::nopanic(trusted = "the counter read reports failure through BOOL without callbacks")]
     pub fn QueryPerformanceCounter(lpperformancecount: *mut i64) -> Bool;
 
     /// `QueryPerformanceFrequency` (profileapi.h): ticks per second of `QueryPerformanceCounter`.
     /// replaces windows_sys::Win32::System::Performance::QueryPerformanceFrequency
+    #[blaze::noalloc(trusted = "the fixed counter frequency is copied into caller-provided storage")]
+    #[blaze::nopanic(trusted = "the frequency query reports failure through BOOL without callbacks")]
     pub fn QueryPerformanceFrequency(lpfrequency: *mut i64) -> Bool;
 
     /// `GetSystemTimePreciseAsFileTime` (sysinfoapi.h): high-resolution UTC wall time in 100 ns ticks.
@@ -292,8 +296,10 @@ pub fn monotonic_nanos() -> Result<u64, WinError> {
     if ticks < 0 || freq <= 0 {
         return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
     }
-    let nanos = u128::from(u64::from_ne_bytes(ticks.to_ne_bytes())).saturating_mul(1_000_000_000u128)
-        / u128::from(u64::from_ne_bytes(freq.to_ne_bytes()));
+    let nanos = u128::from(u64::from_ne_bytes(ticks.to_ne_bytes()))
+        .saturating_mul(1_000_000_000u128)
+        .checked_div(u128::from(u64::from_ne_bytes(freq.to_ne_bytes())))
+        .ok_or(WinError(super::foundation::ERROR_INVALID_FUNCTION))?;
     let Ok(nanos) = u64::try_from(nanos) else {
         return Err(WinError(super::foundation::ERROR_INVALID_FUNCTION));
     };

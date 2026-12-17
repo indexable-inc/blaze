@@ -451,6 +451,8 @@ unsafe extern "system" {
     /// `WSAGetLastError` (winsock2.h).
     ///
     /// replaces windows_sys::Win32::Networking::WinSock::WSAGetLastError
+    #[blaze::noalloc(trusted = "WSAGetLastError reads the calling thread's existing Winsock error code")]
+    #[blaze::nopanic(trusted = "WSAGetLastError returns an integer without invoking callbacks")]
     pub fn WSAGetLastError() -> WSA_ERROR;
     /// `WSAStartup` (winsock2.h): returns the error itself, not through `WSAGetLastError`.
     ///

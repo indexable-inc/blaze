@@ -632,7 +632,14 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-    bytes.iter().position(|&byte| byte == needle)
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == needle {
+            return Some(index);
+        }
+        index = index.wrapping_add(1);
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -773,8 +780,12 @@ pub fn stack_high_water() -> Result<usize, Errno> {
     }
     let word = size_of::<usize>();
     let mut at = range.low;
-    while below.saturating_sub(at) >= word {
-        let count = (below.saturating_sub(at) / word).min(words.len());
+    loop {
+        let remaining = below.saturating_sub(at).checked_div(word).ok_or(Errno::Range)?;
+        if remaining == 0 {
+            break;
+        }
+        let count = remaining.min(words.len());
         let bytes = crate::usize_to_u64(count.saturating_mul(word));
         copied = 0;
         // SAFETY: Mach samples numeric VM addresses, including dead or uninitialized

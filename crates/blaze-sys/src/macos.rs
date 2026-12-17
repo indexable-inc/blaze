@@ -410,7 +410,8 @@ pub mod cold {
     /// binding through directly imported write and abort without unwinding across C.
     #[cold]
     fn binding_failed(name: &'static CStr) -> ! {
-        let mut parts: &[&[u8]] = &[b"blaze_sys: libSystem binding failed for ", name.to_bytes(), b"\n"];
+        let name_bytes = crate::Path::new(name).bytes();
+        let mut parts: &[&[u8]] = &[b"blaze_sys: libSystem binding failed for ", name_bytes, b"\n"];
         while let Some((&bytes, rest)) = parts.split_first() {
             if crate::posix::io::write(crate::Fd::STDERR, bytes) != Ok(bytes.len()) {
                 break;

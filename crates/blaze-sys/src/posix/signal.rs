@@ -1166,10 +1166,7 @@ pub fn errno() -> Errno {
     // SAFETY: `cell` is the calling thread's `errno`, live and aligned for the thread's life;
     // only this thread writes it.
     let code = unsafe { cell.read() };
-    match u16::try_from(code) {
-        Ok(raw) => Errno::from_raw(raw),
-        Err(_) => Errno::Overflow,
-    }
+    super::decode_errno(code)
 }
 
 /// Read immediately after a failure that may leave `errno` unset. Clear it before the

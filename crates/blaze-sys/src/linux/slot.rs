@@ -1000,7 +1000,8 @@ impl ResidentPages {
                     let mut offset = 0usize;
                     let mut result = Ok(());
                     let per_chunk = if p == 16384 { 64 } else { 16 };
-                    for out in held.chunks_mut(per_chunk) {
+                    let mut written = 0usize;
+                    'chunks: while offset < len.get() {
                         let mut scratch = [0u8; (1 << 20) / MIN_PAGE];
                         let bytes = len.get().wrapping_sub(offset).min(1 << 20);
                         // SAFETY: offset is a page-aligned chunk start inside this mapping,
@@ -1010,8 +1011,15 @@ impl ResidentPages {
                         if result.is_err() {
                             break;
                         }
-                        for (dst, src) in out.iter_mut().zip(scratch.iter()) {
-                            *dst = *src;
+                        let mut index = 0usize;
+                        while index < per_chunk && written < held.len() {
+                            let (Some(dst), Some(&src)) = (held.get_mut(written), scratch.get(index)) else {
+                                result = Err(Errno::Inval);
+                                break 'chunks;
+                            };
+                            *dst = src;
+                            written = written.wrapping_add(1);
+                            index = index.wrapping_add(1);
                         }
                         offset = offset.wrapping_add(bytes);
                     }

@@ -782,14 +782,12 @@ pub fn mount(
     let data = match data {
         None => 0,
         Some(value) => {
-            let bytes = value.to_bytes_with_nul();
-            if bytes.len() > 4096 {
+            let bytes = Path::new(value).bytes();
+            if bytes.len() >= 4096 {
                 return Err(Errno::TooBig);
             }
             options = [0; MAX_PAGE];
-            for (dst, src) in options.iter_mut().zip(bytes.iter()) {
-                *dst = *src;
-            }
+            Path::in_buffer(bytes, &mut options)?;
             options.as_ptr().expose_provenance()
         }
     };
@@ -1089,15 +1087,24 @@ impl Sysinfo {
         /// `1 << SI_LOAD_SHIFT`.
         const SCALE: f64 = 65536.0;
         let [one, five, fifteen] = self.loads;
-        // Each half is exact in f64. Only their sum rounds.
+        // Binary64 has unit spacing at 2^52. Inserting a 32-bit half into its
+        // fraction and subtracting the bias is exact. Only the final sum rounds.
+        const BIAS: f64 = 4_503_599_627_370_496.0;
         let average = |load: u64| {
-            let [a, b, c, d, e, f, g, h] = load.to_le_bytes();
-            let low = f64::from(u32::from_le_bytes([a, b, c, d]));
-            let high = f64::from(u32::from_le_bytes([e, f, g, h]));
+            let low = f64::from_bits(BIAS.to_bits() | (load & 0xffff_ffff)) - BIAS;
+            let high = f64::from_bits(BIAS.to_bits() | (load >> 32)) - BIAS;
             high * SCALE + low / SCALE
         };
         [average(one), average(five), average(fifteen)]
     }
+}
+
+#[test]
+fn load_averages_across_word_boundary() {
+    let mut info = Sysinfo::ZERO;
+    info.loads = [0xffff_ffff, 0x1_0000_0001, u64::MAX];
+    let unit = 1.0 / 65536.0;
+    assert_eq!(info.load_averages(), [65536.0 - unit, 65536.0 + unit, 281_474_976_710_656.0]);
 }
 
 /// `sysinfo()`: the machine's uptime, loads and memory. The load averages are the kernel's

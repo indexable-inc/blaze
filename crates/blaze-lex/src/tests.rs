@@ -5,8 +5,12 @@
 //! 16-, 32- and 64-byte boundaries, and random text and token soups from `blaze_sim`; with a
 //! planted-bug control per oracle that must catch the plant (rule 53).
 
+use std::borrow::ToOwned;
 use std::path::{Path, PathBuf};
+use std::string::String;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::vec::Vec;
+use std::{format, vec};
 
 use blaze_int::Int;
 use blaze_sim::{Broke, Config, Tape};

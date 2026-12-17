@@ -619,13 +619,6 @@ const MASKED_DIRS: [(&CStr, &[u8]); 4] = [
 
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn cstr_bytes(path: &CStr) -> &[u8] {
-    let with_nul = path.to_bytes_with_nul();
-    with_nul.get(..with_nul.len().saturating_sub(1)).unwrap_or(&[])
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
 fn bytes_starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
     if haystack.len() < prefix.len() {
         return false;
@@ -668,7 +661,7 @@ pub fn masked_prefix_len(bytes: &[u8]) -> Option<usize> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn mkdir_under_masked(which: &'static str, path: &CStr, start: usize) -> Result<(), TestConfineError> {
-    let bytes = cstr_bytes(path);
+    let bytes = Path::new(path).bytes();
     if bytes.len().saturating_add(1) > 4096 {
         return Err(TestConfineError::Mount { which, errno: Errno::NameTooLong });
     }
@@ -748,10 +741,10 @@ fn paths_overlap(a: &[u8], b: &[u8]) -> bool {
 #[blaze::nopanic]
 fn pick_temp_mount(keep_ro: &[&CStr]) -> Result<&'static CStr, TestConfineError> {
     for &candidate in &TEMP_MOUNTS {
-        let cand = cstr_bytes(candidate);
+        let cand = Path::new(candidate).bytes();
         let mut collides = false;
         for &path in keep_ro {
-            if paths_overlap(cstr_bytes(path), cand) {
+            if paths_overlap(Path::new(path).bytes(), cand) {
                 collides = true;
                 break;
             }
@@ -998,7 +991,7 @@ pub fn enter_test_sandbox(
     let mut saved_ro: [Option<(OwnedFd, usize)>; 6] = [None, None, None, None, None, None];
     let mut i = 0usize;
     while let (Some(&path), Some(slot)) = (keep_ro.get(i), saved_ro.get_mut(i)) {
-        if let Some(prefix_len) = masked_prefix_len(cstr_bytes(path)) {
+        if let Some(prefix_len) = masked_prefix_len(Path::new(path).bytes()) {
             let tree = open_tree_clone("open_tree keep_ro", path)?;
             *slot = Some((tree, prefix_len));
         }
