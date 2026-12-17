@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-poly",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 4062,
   "fixed": [
     {
       "pr": 3916,
@@ -22,6 +22,19 @@
       "severity": "P1",
       "summary": "Validate adjacency provenance, manifold connectivity, bevel/inset/cut/subdiv bounds, lattice Jacobian positivity, and vector rescaling",
       "mechanism": "Verified halfedge slots, endpoints, and complete coverage against the owning mesh, used corner-level union-find for manifold fan checks, preflighted subdivision/bevel/primitive counts, rejected incomplete T-junction resolution, nonmanifold boolean outputs, singular miters, reversed insets, and invalid plane cuts, certified all 27 determinant Bernstein coefficients for lattice positivity, and rescaled extreme vectors before normalization.",
+      "files": [
+        "crates/blaze-cad-poly/src/boolean.rs",
+        "crates/blaze-cad-poly/src/mesh.rs",
+        "crates/blaze-cad-poly/src/ops.rs",
+        "crates/blaze-cad-poly/src/vec3.rs"
+      ]
+    },
+    {
+      "pr": 4062,
+      "lane": "H196",
+      "severity": "P1",
+      "summary": "Limit Boolean clipping and mesh expansion.",
+      "mechanism": "Cap CSG triangles, cut planes and clip points, and enforce vertex and corner limits at insertion.",
       "files": [
         "crates/blaze-cad-poly/src/boolean.rs",
         "crates/blaze-cad-poly/src/mesh.rs",
@@ -53,6 +66,7 @@
   "conclusions": [
     "Adjacency is validated against its owning mesh before dependent operations; failed triangulation and incomplete T-junction resolution propagate PolyError (#3916).",
     "Boolean classification and welding use spatial acceleration; lattice validation checks all 27 Bernstein Jacobian coefficients (#3916).",
-    "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+    "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
   ]
 }

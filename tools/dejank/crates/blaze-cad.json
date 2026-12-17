@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3954,
+  "wave": 3,
+  "last_pr": 4062,
   "fixed": [
     {
       "pr": 3916,
@@ -84,6 +84,24 @@
         "crates/blaze-cad-print/src/dfm.rs",
         "crates/blaze-cad-print/src/heatmap.rs"
       ]
+    },
+    {
+      "pr": 4062,
+      "lane": "H196",
+      "severity": "P1",
+      "summary": "Bound camera reports and reject stalled geometry checks.",
+      "mechanism": "Cap each camera report table at 64 MiB, reject nonprogressing subdivisions and degenerate projection steps, and bump CHECK_SCHEMA to 6.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs"
+      ]
     }
   ],
   "open": [
@@ -129,6 +147,7 @@
   "conclusions": [
     "Checked measurement, grid, and transform validation precedes geometry outputs; exhausted checks no longer silently pass (#3916).",
     "Shared BVH and union-find indexing replaces quadratic spatial and connectivity scans across check, lint, fidelity, place, camera, and surface (#3916).",
-    "Cross-crate CAD/PBR tuple seam audit verified right-handed metre/Z-up and glTF Y-up (x, z, -y) conventions, fixed 26 P1 seam mismatches across 9 crates, bumped CHECK_SCHEMA to 5, and preserved #![no_std] and all existing public signatures with zero remaining P0/P1 findings after adversarial diff review (#3954)."
+    "Cross-crate CAD/PBR tuple seam audit verified right-handed metre/Z-up and glTF Y-up (x, z, -y) conventions, fixed 26 P1 seam mismatches across 9 crates, bumped CHECK_SCHEMA to 5, and preserved #![no_std] and all existing public signatures with zero remaining P0/P1 findings after adversarial diff review (#3954).",
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
   ]
 }

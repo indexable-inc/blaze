@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-mesh",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 4062,
   "fixed": [
     {
       "pr": 3916,
@@ -60,6 +60,28 @@
         "crates/blaze-cad-mesh/src/hull.rs",
         "crates/blaze-cad-mesh/src/simplify.rs"
       ]
+    },
+    {
+      "pr": 4062,
+      "lane": "H196",
+      "severity": "P1",
+      "summary": "Bound contour refinement and mesh growth.",
+      "mechanism": "Switch from interpolation to bounded bisection, guard Newton updates and check triangle counts before expanding the soup.",
+      "files": [
+        "crates/blaze-cad-mesh/src/bake.rs",
+        "crates/blaze-cad-mesh/src/cache.rs",
+        "crates/blaze-cad-mesh/src/cluster.rs",
+        "crates/blaze-cad-mesh/src/contour.rs",
+        "crates/blaze-cad-mesh/src/decompose.rs",
+        "crates/blaze-cad-mesh/src/feature.rs",
+        "crates/blaze-cad-mesh/src/geom.rs",
+        "crates/blaze-cad-mesh/src/hull.rs",
+        "crates/blaze-cad-mesh/src/lod.rs",
+        "crates/blaze-cad-mesh/src/simplify.rs",
+        "crates/blaze-cad-mesh/src/uv.rs",
+        "crates/blaze-cad-mesh/src/uv_project.rs",
+        "crates/blaze-cad-mesh/src/vecs.rs"
+      ]
     }
   ],
   "open": [
@@ -85,6 +107,7 @@
   "conclusions": [
     "Mesh construction enforces finite attributes and index bounds; verification proofs are bound to owned immutable meshes (#3916).",
     "Checked grid/octree/buffer arithmetic precedes allocation and narrowing; spatial indexes and wavefronts eliminate repeated quadratic scans (#3916).",
-    "Preserves #![no_std]; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+    "Preserves #![no_std]; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
   ]
 }
