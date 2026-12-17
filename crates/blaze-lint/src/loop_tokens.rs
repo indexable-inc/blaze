@@ -153,27 +153,32 @@ pub(crate) fn parse_uint_lit(raw: &str) -> Option<u64> {
 pub(crate) fn small_array(
     text: &str, toks: &[impl Token], match_pos: &[u32], open: usize, close: usize, bound: u64,
 ) -> bool {
+    array_len(text, toks, match_pos, open, close).is_some_and(|n| n <= bound)
+}
+
+pub(crate) fn array_len(
+    text: &str, toks: &[impl Token], match_pos: &[u32], open: usize, close: usize,
+) -> Option<u64> {
     let mut count = 0u64;
     let mut i = open + 1;
     while i < close {
-        match toks[i].kind() {
+        match toks.get(i)?.kind() {
             K::P(b'(' | b'[' | b'{') => {
-                let Some(end) = match_delim(match_pos, i) else { return false };
-                i = end;
+                i = match_delim(match_pos, i)?;
             }
             K::P(b';') => {
-                return i + 2 == close && toks[i + 1].kind() == K::Int
-                    && parse_uint_lit(tok_str(text, toks[i + 1])).is_some_and(|n| n <= bound);
+                if i + 2 != close || toks.get(i + 1)?.kind() != K::Int { return None; }
+                return parse_uint_lit(tok_str(text, *toks.get(i + 1)?));
             }
             K::P(b',') => count += 1,
             K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
         i += 1;
     }
-    if close > open + 1 && !is_punct(toks[close - 1], b',') {
+    if close > open + 1 && !is_punct(*toks.get(close - 1)?, b',') {
         count += 1;
     }
-    count <= bound
+    Some(count)
 }
 
 /// Distinguish a small array literal from indexing into an arbitrary collection.

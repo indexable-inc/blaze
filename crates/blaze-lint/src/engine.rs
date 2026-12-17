@@ -1098,7 +1098,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 st.attr_bracket_depth += 1;
             } else if k == K::P(b']') {
                 st.attr_bracket_depth -= 1;
-            } else if word == W_ALLOW || word == W_EXPECT {
+            } else if word == W_ALLOW || word == W_EXPECT
+                || (k == K::Ident && self.text.get(start as usize..end as usize) == Some("allow_unsafe"))
+            {
                 self.saw_allow_attr = true;
             }
             true
@@ -1504,7 +1506,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let read_impl_bounds = !top_level_imports && (self.has_holes || self.rules.runs(Rule::UncheckedSliceCopyCast));
         let run_edition = !top_level_imports && self.scope.blaze_edition
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
-        let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream && n != 0);
+        let mut module_stream = crate::rules::Stream::new(self.saw, (run_module_stream && n != 0).then_some(self.rules));
         let read_symbols = self.rules.runs(Rule::UncheckedSymbolUnderscoreStrip);
         // A const argument before an impl body can itself contain another impl.
         let mut pending_impls = Vec::new();
@@ -1652,7 +1654,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 if run_module_stream {
-                    module_stream.token(self.rules, &view, self.cands, i);
+                    module_stream.token(self.rules, &view, self.cands, i, self.in_use);
                 }
                 if run_edition {
                     crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use);
@@ -1697,7 +1699,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             match t.k {
                 K::Hole => {
-                    let mut inherited = if read_symbols { module_stream.symbols.bits(i) } else { 0 };
+                    let mut inherited = if read_symbols { module_stream.symbol_bits(i) } else { 0 };
                     if let Some(mask) = self.local_allows.get(i) {
                         for (rule, flag) in [
                             (Rule::UncheckedSymbolUnderscoreStrip, crate::allowed::ALLOW_SYMBOL_STRIP),
@@ -1712,7 +1714,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             }
                         }
                     }
-                    self.hole(t, inherited);
+                    self.hole(i, t, inherited);
                     self.defining = false;
                 }
                 K::P(b'{') => {
@@ -1761,7 +1763,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b'(') => self.deeper(),
                 K::P(b'[') => {
                     self.deeper();
-                    if self.rules.runs(Rule::Stops) {
+                    if self.rules.runs(Rule::Stops)
+                        && !(self.scope.blaze_edition && self.rules.runs(Rule::UncheckedIndexInProd))
+                    {
                         self.cost.add(Rule::Stops);
                         self.index(i);
                     }
@@ -2153,7 +2157,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// A child inherits marks above its first line and after its last line.
-    fn hole(&mut self, t: Tok, inherited: u16) using alloc: Alloc<'_> {
+    fn hole(&mut self, i: usize, t: Tok, inherited: u16) using alloc: Alloc<'_> {
         let first = self.line_context(t.start);
         let last = self.line_context(t.end);
         let context = crate::Context {
@@ -2162,6 +2166,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             seqcst_after: last.seqcst_after,
             ..first
         };
+        let mut marks = self.scope.marks;
+        if self.in_trust_region(t.start) {
+            marks = marks.union(crate::rules::INHERITED_LOCAL_TRUST);
+        }
+        if let Some(&mask) = self.local_allows.get(i) {
+            marks = marks.union(crate::rules::inherited_safety(mask));
+        }
         let scope = Scope {
             test: self.test_at(t.start),
             block: self.innermost(),
@@ -2179,11 +2190,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             trust_unsafe: self.scope.trust_unsafe,
             in_hermetic: self.scope.in_hermetic,
             in_fmt_impl: self.scope.in_fmt_impl,
-            marks: if self.in_trust_region(t.start) {
-                self.scope.marks.union(crate::rules::INHERITED_LOCAL_TRUST)
-            } else {
-                self.scope.marks
-            },
+            marks,
             constant_time: self.scope.constant_time || self.in_ct_region(t.start),
             unsafe_proven: self.scope.unsafe_proven || self.in_proof_region(t.start),
             battery_bound: self.battery_bound,
@@ -2281,7 +2288,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_AS => {
-                    if rules.runs(Rule::Casts) {
+                    if rules.runs(Rule::Casts)
+                        && !(self.scope.blaze_edition && rules.runs(Rule::BlazeEditionAsCast))
+                    {
                         self.cost.add(Rule::Casts);
                         self.cast(i, t);
                     }
@@ -2580,7 +2589,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
-                W_UNWRAP | W_EXPECT if rules.runs(Rule::Stops) => {
+                W_UNWRAP | W_EXPECT if rules.runs(Rule::Stops)
+                    && !(self.scope.blaze_edition && rules.runs(Rule::UnwrapExpectInProd)) =>
+                {
                     self.cost.add(Rule::Stops);
                     self.stop(i, t, word_id);
                 }

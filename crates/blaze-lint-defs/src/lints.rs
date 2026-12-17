@@ -702,7 +702,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::blaze_edition_manual_future", Allow, "forbids manual future and pinning machinery in Blaze editions")
         .externally_loaded(),
-    l("blaze::blaze_edition_as_cast", Allow, "forbids silent numeric and raw-pointer `as` casts in Blaze editions")
+    l("blaze::blaze_edition_as_cast", Deny, "forbids silent numeric and raw-pointer `as` casts in Blaze editions")
         .externally_loaded(),
     l("blaze::duplicate_container", Allow, "detects legacy container types and transitional `Cap*` aliases superseded by canonical containers with `using alloc: Alloc<'_>` (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`)")
         .externally_loaded(),
@@ -775,5 +775,11 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::stage0_unsupported_std", Deny, "detects calls to standard library APIs unavailable during Stage-0 bootstrap")
         .externally_loaded(),
     l("blaze::unordered_map_iter_in_codegen", Deny, "detects code generation that depends on unordered map iteration order")
+        .externally_loaded(),
+    l("blaze::unwrap_expect_in_prod", Deny, "denies unwrap, expect, unwrap_err and expect_err calls in Blaze production code")
+        .externally_loaded(),
+    l("blaze::unchecked_index_in_prod", Deny, "denies unchecked indexing and slicing in Blaze production code")
+        .externally_loaded(),
+    l("blaze::forbid_unsafe_by_default", Deny, "denies unsafe code without an explicit opt-in in Blaze editions")
         .externally_loaded(),
 ];

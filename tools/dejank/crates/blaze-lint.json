@@ -135,19 +135,42 @@
         "crates/blaze-lint/src/tests.rs",
         "crates/blaze-lint/tests/prevention.rs"
       ]
+    },
+    {
+      "lane": "H328",
+      "severity": "P0",
+      "summary": "Enable Blaze Pack 2 safety defaults for casts, production unwraps and indexing, unsafe code, finite enum wildcards and allow attributes.",
+      "mechanism": "Promote blaze::blaze_edition_as_cast (106) to Deny and add blaze::unwrap_expect_in_prod (131), blaze::unchecked_index_in_prod (132) and blaze::forbid_unsafe_by_default (133). Reuse blaze::prefer_expect_over_allow (98) and the typed blaze::wildcard_enum_match (99). Edition policy selects the defaults while preserving Rust behavior.",
+      "files": [
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/large_result.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/loop_tokens.rs",
+        "crates/blaze-lint/src/marks.rs",
+        "crates/blaze-lint/src/message.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/blaze_edition_as_cast.rs",
+        "crates/blaze-lint/src/rules/forbid_unsafe_by_default.rs",
+        "crates/blaze-lint/src/rules/indexed_slice_loop.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/unchecked_index_in_prod.rs",
+        "crates/blaze-lint/src/rules/unwrap_expect_in_prod.rs",
+        "crates/blaze-lint/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean lint engine and rule crate; Wave-2 H22 audit complete (#3885)."
+    "notes": "H328 keeps safety checks in the shared token stream and existing typed enum pass. Verification was static only."
   },
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
     "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985).",
     "H153 preserves forbid(unsafe_code), removes Stage-0 let-chains and finite-enum wildcards, and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates, and 56 edition rules (#4054).",
     "H222 completes the production panic-free & Stage-0 sweep (removing 4 first_chunk calls, recursive attribute traversal, and inactive cfg_attr suppression), hardens Rules 122-126 (v2), and adds Rule 127 unchecked_nan_partial_cmp_sort (127 dense Rule IDs consuming final u128 bit, 33 streaming templates, 57 edition rules, RuleSet cache v7) (#4110).",
-    "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits)."
+    "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
+    "H328 Pack 2 raises the RuleSet cache version to v9 with 133 dense rule IDs, 70 module rules, 173 templates, 39 streaming templates and 63 Step::EDITION rules. The 256-bit RuleMask retains bit zero as reserved."
   ]
 }

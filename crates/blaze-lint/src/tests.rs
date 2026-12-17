@@ -819,10 +819,10 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
-    assert_eq!(Rule::COUNT, 130);
-    assert_eq!(crate::rules::MODULES.len(), 67);
-    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 7, 0]));
-    assert_eq!(Step::EDITION.len(), 60);
+    assert_eq!(Rule::COUNT, 133);
+    assert_eq!(crate::rules::MODULES.len(), 70);
+    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 63, 0]));
+    assert_eq!(Step::EDITION.len(), 63);
     assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), RuleMask::bit(125));
     assert_eq!(Rule::TransmuteLifetimeExtend.bit(), RuleMask::bit(126));
     assert_eq!(Rule::UncheckedNanPartialCmpSort.bit(), RuleMask::bit(127));
@@ -832,7 +832,7 @@ fn new_rules_are_off_until_named() {
 
 #[test]
 fn rule_masks_cross_every_word_boundary() {
-    let ids = [0, 63, 64, 127, 128, 129, 130, 255];
+    let ids = [0, 63, 64, 127, 128, 129, 130, 131, 132, 133, 255];
     let mut mask = RuleMask::EMPTY;
     for id in ids {
         let bit = RuleMask::bit(id);
@@ -842,7 +842,7 @@ fn rule_masks_cross_every_word_boundary() {
         assert!(mask.without(bit).intersect(bit).is_empty());
     }
     let ends = (1u64 << 63) | 1;
-    assert_eq!(mask, RuleMask([ends, ends, 7, 1u64 << 63]));
+    assert_eq!(mask, RuleMask([ends, ends, 63, 1u64 << 63]));
     for id in ids {
         assert_eq!(mask.pop_first(), Some(id));
     }
@@ -855,7 +855,10 @@ fn high_rule_bits_survive_level_keys_and_forbid() {
     use crate::{LintLevels, MarksKey};
     assert_eq!(LintLevels::KEY_BYTES, 160);
     assert_eq!(MarksKey::BYTES, 163);
-    let rules = [Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen];
+    let rules = [
+        Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen,
+        Rule::UnwrapExpectInProd, Rule::UncheckedIndexInProd, Rule::ForbidUnsafeByDefault,
+    ];
     for (offset, rule) in rules.into_iter().enumerate() {
         let set = RuleSet::only(&[rule]);
         assert_eq!(set.enabled_bits(), RuleMask([0, 0, 1 << offset, 0]));
@@ -1087,7 +1090,7 @@ fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
         let rendered = message(&rules, text, &out, finding);
         assert!(rendered.contains(hint), "{rendered}");
         with alloc = alloc {
-            assert_partitioned_findings(text, template, &[(template, finding.range.start, finding.range.end)]);
+            assert_partitioned_findings(text, FILE, template, &[(template, finding.range.start, finding.range.end)]);
         }
         assert!(found(&rules, control, FILE).is_empty(), "{control}");
         for test in [TestBits::CFG, TestBits::ATTR] {
@@ -2781,16 +2784,16 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Brok
 }
 
 /// Check just this rule because whole-file import diagnostics need not be item-local.
-fn assert_partitioned_findings(text: &str, template: Template, expected: &[Abs]) using alloc: Alloc<'_> {
+fn assert_partitioned_findings(text: &str, scope: Scope, template: Template, expected: &[Abs]) using alloc: Alloc<'_> {
     let check = |mode: &str, rows: Vec<Abs>| {
         let matches = rows.iter().filter(|row| row.0 == template).eq(expected.iter());
         rows.free();
         assert!(matches, "{mode} expected {expected:?} in {text}");
     };
-    check("whole", whole(text, FILE));
-    check("text items", split(text, FILE, false));
-    check("ZIR items", split(text, FILE, true));
-    check("own", split_own(text, FILE, OwnPlant::None).expect("lint own fixture"));
+    check("whole", whole(text, scope));
+    check("text items", split(text, scope, false));
+    check("ZIR items", split(text, scope, true));
+    check("own", split_own(text, scope, OwnPlant::None).expect("lint own fixture"));
 }
 
 #[test]
@@ -2803,7 +2806,7 @@ fn local_scan_helper_and_ufcs_survive_item_holes() {
     });
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
-        assert_partitioned_findings(text, template, &expected);
+        assert_partitioned_findings(text, FILE, template, &expected);
     }
 }
 
@@ -2856,7 +2859,7 @@ fn symbol_context_survives_item_holes_and_stops_at_branch_boundaries() {
         let method = "strip_prefix";
         let start = text.rfind(method).unwrap() as u32;
         with alloc = alloc {
-            assert_partitioned_findings(text, template, &[(template, start, start + method.len() as u32)]);
+            assert_partitioned_findings(text, FILE, template, &[(template, start, start + method.len() as u32)]);
         }
     }
 }
@@ -2904,7 +2907,7 @@ fn inherited_rule_exemptions_stop_at_item_boundaries() {
     ] {
         let start = text.rfind(method).unwrap() as u32;
         with alloc = alloc {
-            assert_partitioned_findings(text, template, &[(template, start, start + method.len() as u32)]);
+            assert_partitioned_findings(text, FILE, template, &[(template, start, start + method.len() as u32)]);
         }
     }
 }
@@ -2967,7 +2970,7 @@ fn impl_copy_bounds_survive_method_holes_and_stop_at_nested_functions() {
         let start = text.find("transmute").unwrap() as u32;
         let hit = (template, start, start + "transmute".len() as u32);
         with alloc = alloc {
-            assert_partitioned_findings(text, template, expected.then_some(hit).as_slice());
+            assert_partitioned_findings(text, FILE, template, expected.then_some(hit).as_slice());
         }
     }
 }
@@ -2998,7 +3001,7 @@ fn digest_context_is_local_and_survives_item_holes() {
         with alloc = alloc {
             let start = text.find("flatten").unwrap() as u32;
             let hit = (Template::LossyIoInDigest, start, start + 7);
-            assert_partitioned_findings(text, hit.0, expected.then_some(hit).as_slice());
+            assert_partitioned_findings(text, FILE, hit.0, expected.then_some(hit).as_slice());
         }
     }
 }
@@ -4980,7 +4983,9 @@ fn blaze_edition_scope_reaches_item_holes() {
 #[test]
 fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
     let marks = RootMarks::NONE.with_blaze_edition(true);
-    let rules = marks.rules(Step::Rust.rules());
+    // This corpus pins the original unsuppressible language gates, independent of lint policy.
+    let rules = RuleSet::only(&Rule::BLAZE_EDITION);
+    assert!(Rule::BLAZE_EDITION.iter().all(|&rule| marks.rules(Step::Rust.rules()).runs(rule)));
     let scope = marks.scope(FILE);
     for (path, source) in [
         ("blaze-api/src/lib.rs", include_str!("../../blaze-api/src/lib.rs")),
@@ -5085,5 +5090,153 @@ fn blaze_edition_as_cast_errors_on_blaze_edition_and_is_noop_on_rust() {
         "fn f() -> &'static str { \"x as u32 and p as *const u8\" }",
     ] {
         assert!(found(&only, clean, blaze_scope).is_empty(), "false positive on {clean}");
+    }
+}
+
+#[test]
+fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
+    let safety = [
+        (Rule::BlazeEditionAsCast, Template::BlazeEditionAsCast, 106, "blaze_edition_as_cast"),
+        (Rule::UnwrapExpectInProd, Template::UnwrapExpectInProd, 131, "unwrap_expect_in_prod"),
+        (Rule::UncheckedIndexInProd, Template::UncheckedIndexInProd, 132, "unchecked_index_in_prod"),
+        (Rule::ForbidUnsafeByDefault, Template::ForbidUnsafeByDefault, 133, "forbid_unsafe_by_default"),
+    ];
+    for (rule, template, id, short) in safety {
+        assert_eq!(rule.id(), id);
+        assert_eq!(template as u16, crate::TEMPLATE_BASE + id);
+        assert_eq!(template.rule(), rule);
+        assert_eq!(rule.lint(), Some(short));
+        assert!(!rule.typed());
+        for step in [Step::Edition, Step::Strict] {
+            assert!(step.rules().runs(rule));
+            assert_eq!(step.levels().of(rule), Level::Error);
+        }
+        for written in ["2015", "2018", "2021", "2024"] {
+            let package = edition::PackageEdition::of_manifest(written).unwrap();
+            let marks = RootMarks::NONE.with_blaze_edition(package.is_blaze());
+            assert!(!marks.rules(Step::Strict.rules()).runs(rule));
+            assert_eq!(marks.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+    }
+    for edition in edition::BlazeEdition::ALL {
+        let marks = RootMarks::read(edition.crate_attr());
+        let base = Step::Rust;
+        for rule in [
+            Rule::BlazeEditionAsCast, Rule::UnwrapExpectInProd, Rule::UncheckedIndexInProd,
+            Rule::ForbidUnsafeByDefault, Rule::PreferExpectOverAllow, Rule::WildcardEnumMatch,
+        ] {
+            assert_eq!(marks.rules(base.rules()).runs(rule), !rule.typed());
+            assert_eq!(marks.levels(base.levels()).of(rule), Level::Error);
+            let name = rule.lint().unwrap();
+            let attr = fixture_text(format_args!(r#"#![expect(blaze::{name}, reason = "generated")]"#));
+            let local = marks.inherited().under(RootMarks::read(&attr));
+            assert_eq!(local.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+    }
+}
+
+#[test]
+fn production_panics_exempt_test_attributes_modules_and_files() {
+    let scope = FILE.in_blaze_edition();
+    let unwrap = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    let index = RuleSet::only(&[Rule::UncheckedIndexInProd]);
+    for call in ["x.unwrap()", "x.expect(msg)", "x.unwrap_err()", "x.expect_err(msg)"] {
+        let text = fixture_text(format_args!("fn f() {{ {call}; }}"));
+        assert_eq!(found(&unwrap, &text, scope).len(), 1, "{call}");
+        assert!(found(&unwrap, &text, FILE).is_empty());
+    }
+    assert!(found(&unwrap, "fn f() { unwrap(); x.unwrap_or(0); x.expect_ok(); let f = x.expect; }", scope).is_empty());
+    for access in ["s[i]", "s[a..b]", "s[0]"] {
+        let text = fixture_text(format_args!("fn f(s: &[u8]) {{ let x = {access}; }}"));
+        assert_eq!(found(&index, &text, scope).len(), 1, "{access}");
+        assert!(found(&index, &text, FILE).is_empty());
+    }
+    let both = unwrap.with(Rule::UncheckedIndexInProd);
+    let body = "fn f() { let x = s[i].unwrap(); }";
+    assert_eq!(found(&both, body, scope).len(), 2);
+    assert!(found(&both, body, Scope::file(TestBits::CFG, false, false).in_blaze_edition()).is_empty());
+    for attr in ["#[test]", "#[blaze::test]", "#[cfg(test)]"] {
+        let text = fixture_text(format_args!("{attr} {body}"));
+        assert!(found(&both, &text, scope).is_empty(), "{attr}");
+    }
+    let module = fixture_text(format_args!("#[cfg(test)] mod tests {{ {body} }} {body}"));
+    assert_eq!(found(&both, &module, scope).len(), 2);
+}
+
+#[test]
+fn safety_defaults_replace_overlapping_legacy_diagnostics_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "fn f() { x.unwrap(); y.expect(msg); let z = s[i] as u8; }";
+    for scope in [FILE, FILE.in_blaze_edition()] {
+        let mut out = Findings::new_in(alloc);
+        lint(&RuleSet::ALL, &Unit { text, holes: &[], scope }, alloc, &mut out).unwrap();
+        for (template, rust, blaze) in [
+            (Template::StopUnwrap, 1, 0),
+            (Template::StopExpect, 1, 0),
+            (Template::StopIndex, 1, 0),
+            (Template::CastToInt, 1, 0),
+            (Template::UnwrapExpectInProd, 0, 2),
+            (Template::UncheckedIndexInProd, 0, 1),
+            (Template::BlazeEditionAsCast, 0, 1),
+        ] {
+            let count = out.list.iter().filter(|f| f.template == template).count();
+            assert_eq!(count, if scope.blaze_edition { blaze } else { rust }, "{template:?}");
+        }
+    }
+}
+
+#[test]
+fn unsafe_opt_ins_are_scoped_and_allow_unsafe_is_a_distinct_attribute() {
+    let rule = Rule::ForbidUnsafeByDefault;
+    let only = RuleSet::only(&[rule]);
+    let scope = FILE.in_blaze_edition();
+    for text in ["fn f() { unsafe {} }", "unsafe fn f() {}", "unsafe trait T {}", "unsafe impl T for S {}"] {
+        assert_eq!(found(&only, text, scope).len(), 1, "{text}");
+        assert!(found(&only, text, FILE).is_empty());
+    }
+    assert!(found(&only, "fn f() { let s = \"unsafe {}\"; /* unsafe fn */ }", scope).is_empty());
+    assert!(found(&only, "type Callback = unsafe fn(u32);", scope).is_empty());
+    for opt_in in [
+        "allow_unsafe", "allow(unsafe_code)", "allow(blaze::forbid_unsafe_by_default)",
+        r#"expect(blaze::forbid_unsafe_by_default, reason = "audited")"#,
+    ] {
+        let root = fixture_text(format_args!("#![{opt_in}]"));
+        let marks = RootMarks::read(&root).with_blaze_edition(true);
+        assert_eq!(marks.levels(Step::Strict.levels()).of(rule), Level::Off, "{opt_in}");
+        let local = fixture_text(format_args!("#[{opt_in}] unsafe fn a() {{}} unsafe fn b() {{}}"));
+        assert_eq!(found(&only, &local, scope).len(), 1, "{opt_in}");
+    }
+    let attr = RuleSet::only(&[Rule::PreferExpectOverAllow]);
+    for text in ["#![allow(unsafe_code)]", "#[allow(dead_code)] fn f() {}"] {
+        assert_eq!(found(&attr, text, scope).len(), 1);
+    }
+    for text in ["#![allow_unsafe]", r#"#[expect(dead_code, reason = "generated")] fn f() {}"#] {
+        assert!(found(&attr, text, scope).is_empty());
+    }
+}
+
+#[test]
+fn safety_findings_and_suppressions_survive_item_partitioning() {
+    let scope = FILE.in_blaze_edition();
+    let alloc = blaze_own::testing::heap().alloc();
+    for (template, child) in [
+        (Template::BlazeEditionAsCast, "fn f() { let x = n as u8; }"),
+        (Template::UnwrapExpectInProd, "fn f() { x.unwrap_err(); }"),
+        (Template::UncheckedIndexInProd, "fn f() { let x = s[i]; }"),
+        (Template::ForbidUnsafeByDefault, "unsafe fn f() {}"),
+        (Template::PreferExpectOverAllow, "#[allow(dead_code)] fn f() {}"),
+    ] {
+        let text = fixture_text(format_args!("mod m {{ {child} }}"));
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text: &text, holes: &[], scope };
+        lint(&RuleSet::only(&[template.rule()]), &unit, alloc, &mut out).unwrap();
+        assert_eq!(out.list.len(), 1, "{child}");
+        let range = out.list[0].range;
+        with alloc = alloc {
+            assert_partitioned_findings(&text, scope, template, &[(template, range.start, range.end)]);
+            let name = template.rule().lint().unwrap();
+            let suppressed = fixture_text(format_args!(r#"#[expect(blaze::{name}, reason = "generated")] {text}"#));
+            assert_partitioned_findings(&suppressed, scope, template, &[]);
+        }
     }
 }

@@ -51,10 +51,14 @@ impl<'u> Stream<'u> {
         }
     }
 
-    pub(crate) fn token(&mut self, set: &RuleSet, v: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize)
+    pub(crate) fn symbol_bits(&self, i: usize) -> u16 {
+        self.modules.as_ref().map_or(0, |modules| modules.symbols.bits(i))
+    }
+
+    pub(crate) fn token(&mut self, set: &RuleSet, v: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize, in_use: bool)
     using alloc: Alloc<'_> {
         if let Some(modules) = &mut self.modules {
-            modules.token(set, v, cands, i);
+            modules.token(set, v, cands, i, in_use);
         }
         if !set.runs(Rule::LargeResultErr) && !set.runs(Rule::EagerOkOrConstruct) {
             return;

@@ -78,6 +78,17 @@
         "crates/blaze-lint-defs/src/set.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H328",
+      "severity": "P0",
+      "summary": "Promote blaze_edition_as_cast and register unwrap_expect_in_prod, unchecked_index_in_prod and forbid_unsafe_by_default at Deny in blaze::edition.",
+      "mechanism": "The three new lints occupy LintIds 608 through 610. Reuse wildcard_enum_match and prefer_expect_over_allow. The registry has 356 Blaze lints and 1,469 total entries in 23 words. All names round-trip at seed 0 in 4,096 slots with 368 buckets and maximum pilot 12.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -93,6 +104,7 @@
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932, #3985).",
     "H153 registers unchecked_symbol_underscore_strip and transmute_lifetime_extend at Deny in blaze::general (125 members, 349 Blaze definitions, 1462 total lints in 23 bitset words and 4096 PHF slots) (#4054).",
     "H222 makes LintId::from_bit panic-free (Option) and registers unchecked_nan_partial_cmp_sort at Deny in blaze::general (126 members, 350 Blaze definitions, 1,463 total lints in 23 bitset words and 4,096 PHF slots) (#4110).",
-    "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits)."
+    "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
+    "H328 Pack 2 keeps the Rust and Clippy definitions unchanged and pins the Blaze edition defaults and lookup identities in registry tests. Verification was static only."
   ]
 }
