@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-enc-x64",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The streaming and optimizing selectors share x86-64 instruction encoding through caller-provided buffers and ByteSink."
+  },
+  "conclusions": [
+    "H318 moved enc_x64 and its byte-level unit tests. Instruction selection and native execution stay in blaze-emit.",
+    "Production dependencies include only blaze-code and blaze-own. Static review only."
+  ]
+}

@@ -760,6 +760,7 @@ dependencies = [
  "blaze-hex",
  "blaze-ids",
  "blaze-own",
+ "blaze-portable-pgo",
  "blaze-sim",
 ]
 
@@ -856,6 +857,14 @@ version = "0.0.0"
 [[package]]
 name = "blaze-pins"
 version = "0.0.0"
+
+[[package]]
+name = "blaze-portable-pgo"
+version = "0.0.0"
+dependencies = [
+ "blaze-ids",
+ "blaze-own",
+]
 
 [[package]]
 name = "blaze-pqc"

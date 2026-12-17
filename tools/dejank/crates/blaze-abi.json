@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-abi",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Calling convention analysis, soft-float lowering plans and argument placement share LIR types and target register descriptions."
+  },
+  "conclusions": [
+    "H318 moved abi, soft_fp_abi and plans with their unit tests. Native calls stay in blaze-emit.",
+    "Production dependencies include only blaze-lir, blaze-own and blaze-tier. Static review only."
+  ]
+}

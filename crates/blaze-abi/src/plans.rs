@@ -7,10 +7,10 @@ use super::abi::{INTERNAL_FAST_FP_ARGS, INTERNAL_FAST_GPR_ARGS, take_arg_gpr};
 use super::soft_fp_abi::{FpAbiTarget, natural};
 
 /// Twice the exclusive limit for each argument or byval copy area.
-pub(super) const FRAME_LIMIT: u32 = 1 << 24;
+pub const FRAME_LIMIT: u32 = 1 << 24;
 
 #[inline]
-pub(super) const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
+pub const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
     let mask = align - 1;
     match val.checked_add(mask) {
         Some(v) => Some(v & !mask),
@@ -19,22 +19,22 @@ pub(super) const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
 }
 
 #[inline]
-pub(super) const fn is_scalar_int_or_ptr(ty: Ty) -> bool {
+pub const fn is_scalar_int_or_ptr(ty: Ty) -> bool {
     int_bits(ty) != 0
 }
 
 #[inline]
-pub(super) const fn is_scalar_fp(ty: Ty) -> bool {
+pub const fn is_scalar_fp(ty: Ty) -> bool {
     matches!(ty, Ty::F32 | Ty::F64)
 }
 
 #[inline]
-pub(super) const fn is_vec128(ty: Ty) -> bool {
+pub const fn is_vec128(ty: Ty) -> bool {
     matches!(ty.form(), Form::Vector) && ty.bits(64) == 128
 }
 
 #[inline]
-pub(super) const fn int_bits(ty: Ty) -> u32 {
+pub const fn int_bits(ty: Ty) -> u32 {
     if matches!(ty, Ty::I1) {
         1
     } else if matches!(ty, Ty::I8) {
@@ -52,14 +52,14 @@ pub(super) const fn int_bits(ty: Ty) -> u32 {
 
 /// AAPCS64 stacked-argument cursor (`Os::MacOs` uses natural size/align; `Os::Linux` uses 8B slots).
 #[derive(Clone, Copy)]
-pub(super) struct StackArgCursor {
+pub struct StackArgCursor {
     os: Os,
     next: u32,
 }
 
 impl StackArgCursor {
     #[inline]
-    pub(super) const fn new(os: Os) -> Self {
+    const fn new(os: Os) -> Self {
         Self { os, next: 0 }
     }
 
@@ -79,18 +79,18 @@ impl StackArgCursor {
     }
 
     #[inline]
-    pub(super) const fn aligned16(&self) -> Option<u32> {
+    pub const fn aligned16(&self) -> Option<u32> {
         align_up_u32(self.next, 16)
     }
 
     #[inline]
-    pub(super) const fn raw_end(&self) -> u32 {
+    pub const fn raw_end(&self) -> u32 {
         self.next
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AbiLoc {
+pub enum AbiLoc {
     Gpr(u8),
     GprPair(u8, u8),
     Fp(u8),
@@ -99,16 +99,16 @@ pub(super) enum AbiLoc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ByvalSpec {
-    pub(super) size: u32,
+pub struct ByvalSpec {
+    pub size: u32,
     /// Alignment in bytes, decoded once from the LIR exponent.
-    pub(super) align: u32,
+    pub align: u32,
 }
 
 /// Copy offsets are relative to the 16-byte aligned area after stacked arguments.
 /// Only the caller makes the copy. Both sides pass its address like any pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ArgumentPlan {
+pub enum ArgumentPlan {
     Value(AbiLoc),
     Sret,
     Byval { loc: AbiLoc, spec: ByvalSpec, offset: u32 },
@@ -116,7 +116,7 @@ pub(super) enum ArgumentPlan {
 
 impl ArgumentPlan {
     /// Hidden result pointers belong in the parameter list, never in return slots.
-    pub(super) fn check_returns(rets: &[ParamRec]) -> Result<(), ArgumentReject> {
+    pub fn check_returns(rets: &[ParamRec]) -> Result<(), ArgumentReject> {
         for ret in rets {
             match ParamKind::from_byte(ret.kind) {
                 Some(ParamKind::Value) => {}
@@ -126,14 +126,14 @@ impl ArgumentPlan {
         Ok(())
     }
 
-    pub(super) fn loc(self) -> AbiLoc {
+    pub fn loc(self) -> AbiLoc {
         match self {
             Self::Value(loc) | Self::Byval { loc, .. } => loc,
             Self::Sret => AbiLoc::Gpr(8),
         }
     }
 
-    pub(super) fn tail_loc(self) -> Result<AbiLoc, ArgumentReject> {
+    pub fn tail_loc(self) -> Result<AbiLoc, ArgumentReject> {
         if matches!(self, Self::Byval { .. }) {
             return Err(ArgumentReject::TailByval);
         }
@@ -145,7 +145,7 @@ impl ArgumentPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ArgumentReject {
+pub enum ArgumentReject {
     InvalidKind,
     InvalidReturn,
     InvalidSret,
@@ -161,7 +161,7 @@ pub(super) enum ArgumentReject {
 }
 
 impl ArgumentReject {
-    pub(super) fn why(self) -> &'static str {
+    pub fn why(self) -> &'static str {
         match self {
             Self::InvalidReturn => "non-value return kind",
             Self::InvalidKind => "unsupported parameter kind",
@@ -181,19 +181,19 @@ impl ArgumentReject {
 
 /// Signature order determines register assignment, stack slots and caller copies.
 #[derive(Clone, Copy)]
-pub(super) struct AbiWalk {
+pub struct AbiWalk {
     os: Os,
     internal_fast: bool,
     next_gpr: u8,
     next_fp: u8,
     has_sret: bool,
-    pub(super) stack: StackArgCursor,
+    pub stack: StackArgCursor,
     // Some(0) still needs a pointer for a zero-length byval copy.
-    pub(super) byval_bytes: Option<u32>,
+    pub byval_bytes: Option<u32>,
 }
 
 impl AbiWalk {
-    pub(super) const fn new(os: Os, internal_fast: bool) -> Self {
+    pub const fn new(os: Os, internal_fast: bool) -> Self {
         Self {
             os,
             internal_fast,
@@ -206,7 +206,7 @@ impl AbiWalk {
     }
 
     /// Both selectors reserve independent, 16-byte aligned argument and copy areas.
-    pub(super) fn check_areas(&self) -> Result<(), ArgumentReject> {
+    pub fn check_areas(&self) -> Result<(), ArgumentReject> {
         let limit = FRAME_LIMIT / 2;
         if self.stack.aligned16().map_or(true, |size| size >= limit)
             || align_up_u32(self.byval_bytes.unwrap_or(0), 16).map_or(true, |size| size >= limit)
@@ -216,7 +216,7 @@ impl AbiWalk {
         Ok(())
     }
 
-    pub(super) fn next_param(
+    pub fn next_param(
         &mut self, p: &ParamRec, facts: &[ParamFactsRec],
     ) -> Result<ArgumentPlan, ArgumentReject> {
         let ty = Ty(p.ty);

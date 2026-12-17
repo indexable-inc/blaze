@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-enc-a64",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "AArch64, stack probe, TLS, Spectre and SME2 encoders produce instruction words without depending on LIR policy."
+  },
+  "conclusions": [
+    "H318 moved instruction encoders and encoding tests. Spectre policy, SFI verification and native SME2 execution stay in blaze-emit.",
+    "Production dependencies include only blaze-own. Static review only."
+  ]
+}

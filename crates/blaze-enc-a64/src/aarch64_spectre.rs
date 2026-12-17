@@ -1,4 +1,4 @@
-//! Opt-in AArch64 Spectre mitigation encoders (`blaze_emit::aarch64_spectre`).
+//! AArch64 Spectre mitigation encoders. The emitter selects the policy.
 //!
 //! Provides SOTA low-overhead tenant memory isolation & Spectre-PHT mitigation encoders
 //! ([`SpectreMitigationMode`]):

@@ -570,7 +570,7 @@ fn dedup_sorted_tail(adj: &mut cap::Vec<u32>, edge_start: usize) {
 /// - no `Op::TailCall` / `Op::TailCallIndirect` (refused by `isel` under `preserve_all_cold`),
 /// - no inline `Op::Asm` / `Op::AsmBr`, and
 /// - either explicitly `FnAttrs::NOUNWIND` or a strict zero-call leaf that cannot unwind.
-pub(super) fn is_safe_for_cold_preserve_all(view: View<'_>) -> bool {
+pub fn is_safe_for_cold_preserve_all(view: View<'_>) -> bool {
     if (view.head.attrs & FnAttrs::NAKED) != 0 {
         return false;
     }
