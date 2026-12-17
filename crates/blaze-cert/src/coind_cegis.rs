@@ -266,17 +266,17 @@ pub enum CoindVerdict<'a> {
     },
 }
 
-macro_rules! coind_cert {
-    ($verdict:expr, $violation:ident, $phase:literal) => {
-        match $verdict {
-            BvVerdict::Proved(cert) => cert,
-            BvVerdict::Refuted(ce) => return CoindVerdict::$violation(ce),
-            BvVerdict::BudgetExceeded { conflicts } => {
-                return CoindVerdict::BudgetExceeded { phase: $phase, conflicts };
-            }
-            BvVerdict::Refused { reason } => return CoindVerdict::Refused { reason },
-        }
-    };
+fn coind_cert<'a>(
+    verdict: BvVerdict<'a>,
+    violation: impl FnOnce(BvCounterexample<'a>) -> CoindVerdict<'a>,
+    phase: &'static str,
+) -> Result<LratCert<'a>, CoindVerdict<'a>> {
+    match verdict {
+        BvVerdict::Proved(cert) => Ok(cert),
+        BvVerdict::Refuted(ce) => Err(violation(ce)),
+        BvVerdict::BudgetExceeded { conflicts } => Err(CoindVerdict::BudgetExceeded { phase, conflicts }),
+        BvVerdict::Refused { reason } => Err(CoindVerdict::Refused { reason }),
+    }
 }
 
 /// Prove that `sys`'s invariant holds across all unbounded runs via coinduction:
@@ -313,7 +313,12 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     init_b.add_assume(init_pred);
     init_b.set_goal(init_inv);
 
-    let init_cert = coind_cert!(prove_bv(&init_b, opts, alloc), InitViolated, "init");
+    let init_cert = match coind_cert(
+        prove_bv(&init_b, opts, alloc), CoindVerdict::InitViolated, "init",
+    ) {
+        Ok(cert) => cert,
+        Err(verdict) => return verdict,
+    };
 
     // Phase 2: Consecution (`Inv(s) && Step(s, e, s') => Inv(s')`).
     let mut step_b = BvBuilder::new_in(alloc);
@@ -328,7 +333,12 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     step_b.add_assume(step_rel);
     step_b.set_goal(inv_next);
 
-    let step_cert = coind_cert!(prove_bv(&step_b, opts, alloc), StepViolated, "step");
+    let step_cert = match coind_cert(
+        prove_bv(&step_b, opts, alloc), CoindVerdict::StepViolated, "step",
+    ) {
+        Ok(cert) => cert,
+        Err(verdict) => return verdict,
+    };
 
     // Phase 3: Seal both LRAT certificates into a canonical PCC envelope and verify it.
     let spec_desc = format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
@@ -428,7 +438,12 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     init_b.add_assume(init_s);
     init_b.set_goal(rel0);
 
-    let init_cert = coind_cert!(prove_bv(&init_b, opts, alloc), InitViolated, "refinement::init");
+    let init_cert = match coind_cert(
+        prove_bv(&init_b, opts, alloc), CoindVerdict::InitViolated, "refinement::init",
+    ) {
+        Ok(cert) => cert,
+        Err(verdict) => return verdict,
+    };
 
     // Phase 2: Lockstep preservation.
     let mut step_b = BvBuilder::new_in(alloc);
@@ -450,7 +465,12 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     step_b.add_assume(step_s);
     step_b.set_goal(rel_next);
 
-    let step_cert = coind_cert!(prove_bv(&step_b, opts, alloc), StepViolated, "refinement::step");
+    let step_cert = match coind_cert(
+        prove_bv(&step_b, opts, alloc), CoindVerdict::StepViolated, "refinement::step",
+    ) {
+        Ok(cert) => cert,
+        Err(verdict) => return verdict,
+    };
 
     let spec_desc = format_machine_spec_bytes(ref_name, spec_widths, event_widths, alloc);
     let impl_desc = format_machine_spec_bytes(ref_name, impl_widths, event_widths, alloc);
@@ -1800,55 +1820,6 @@ struct RoundSearchResult<'a> {
     pruned: u32,
 }
 
-fn test_and_maybe_store<'a>(
-    expr: SynthExpr,
-    store_in_pool: bool,
-    width: u8,
-    eval_b: &BvBuilder<'_>,
-    ens_pred: PredId,
-    corpus: &[u64],
-    num_params: usize,
-    corpus_len: usize,
-    pool: &mut ObsEquivPool<'a>,
-    scratch_outs: &mut Vec<u64>,
-    eval_env: &mut [u64],
-    checked: &mut u32,
-    pruned: &mut u32,
-    alloc: Alloc<'a>,
-) -> Option<SynthProgram<'a>> {
-    *checked = checked.checked_add(1)?;
-    with alloc = alloc {
-        eval_expr_across_corpus(expr, width, corpus, num_params, corpus_len, pool, scratch_outs)?;
-    }
-    if scratch_outs.len() != corpus_len {
-        return None;
-    }
-    if passes_corpus(
-        eval_b,
-        ens_pred,
-        corpus,
-        num_params,
-        corpus_len,
-        scratch_outs.as_slice(),
-        eval_env,
-    ) {
-        return with alloc = alloc {
-            extract_minimal_program(pool.nodes.0.as_slice(), expr, width)
-        };
-    }
-    *pruned = pruned.saturating_add(1);
-    // Each insertion costs one candidate. At MAX no later candidate can
-    // consume this entry. This keeps both one-based bucket IDs and the
-    // remapped program root (at most the pool length) strictly below MAX.
-    if store_in_pool && *checked < u32::MAX {
-        let inserted = pool.try_insert(expr, scratch_outs.as_slice(), alloc)?;
-        if !inserted {
-            *pruned = pruned.saturating_add(1);
-        }
-    }
-    None
-}
-
 fn enumerate_candidate_for_corpus<'a>(
     params: &[(&str, u8)],
     out_width: u8,
@@ -1873,16 +1844,34 @@ fn enumerate_candidate_for_corpus<'a>(
     let mask = width_mask(out_width);
 
     // Every depth shares one corpus, pool, and budget. Stop at the first passing candidate.
-    macro_rules! consider {
-        ($expr:expr, $store:expr) => {
-            if let Some(prog) = test_and_maybe_store(
-                $expr, $store, out_width, eval_b, ens_pred, corpus, num_params, corpus_len,
-                &mut pool, scratch_outs, eval_env, &mut checked, &mut pruned, alloc,
-            ) {
-                return RoundSearchResult { candidate: Some(prog), checked, pruned };
+    let mut consider = |expr, store: bool, pool: &mut ObsEquivPool<'a>, checked: &mut u32| {
+        *checked = checked.checked_add(1)?;
+        with alloc = alloc {
+            eval_expr_across_corpus(expr, out_width, corpus, num_params, corpus_len, pool, scratch_outs)?;
+        }
+        if scratch_outs.len() != corpus_len {
+            return None;
+        }
+        if passes_corpus(
+            eval_b, ens_pred, corpus, num_params, corpus_len, scratch_outs.as_slice(), eval_env,
+        ) {
+            let prog = with alloc = alloc {
+                extract_minimal_program(pool.nodes.0.as_slice(), expr, out_width)?
+            };
+            return Some(RoundSearchResult { candidate: Some(prog), checked: *checked, pruned });
+        }
+        pruned = pruned.saturating_add(1);
+        // Each insertion costs one candidate. At MAX no later candidate can
+        // consume this entry. This keeps both one-based bucket IDs and the
+        // remapped program root (at most the pool length) strictly below MAX.
+        if store && *checked < u32::MAX {
+            let inserted = pool.try_insert(expr, scratch_outs.as_slice(), alloc)?;
+            if !inserted {
+                pruned = pruned.saturating_add(1);
             }
-        };
-    }
+        }
+        None
+    };
 
     // ------------------------------------------------------------------------
     // Depth 0: parameters matching `out_width` + canonical constants `{0, 1, 2, mask}`.
@@ -1893,7 +1882,9 @@ fn enumerate_candidate_for_corpus<'a>(
         }
         if width == out_width {
             let pid = len32(p).unwrap_or(0);
-            consider!(SynthExpr::Var(pid), store_d0);
+            if let Some(found) = consider(SynthExpr::Var(pid), store_d0, &mut pool, &mut checked) {
+                return found;
+            }
         }
     }
 
@@ -1902,7 +1893,9 @@ fn enumerate_candidate_for_corpus<'a>(
         if checked >= opts.max_candidates {
             break;
         }
-        consider!(SynthExpr::Const(c & mask), store_d0);
+        if let Some(found) = consider(SynthExpr::Const(c & mask), store_d0, &mut pool, &mut checked) {
+            return found;
+        }
     }
 
     if opts.max_depth == 0 {
@@ -1918,7 +1911,9 @@ fn enumerate_candidate_for_corpus<'a>(
         let mut i = 0usize;
         while i < d0_end && checked < opts.max_candidates {
             let id_i = len32(i).unwrap_or(0);
-            consider!(SynthExpr::Un(op, id_i), store_d1);
+            if let Some(found) = consider(SynthExpr::Un(op, id_i), store_d1, &mut pool, &mut checked) {
+                return found;
+            }
             i += 1;
         }
     }
@@ -1936,7 +1931,9 @@ fn enumerate_candidate_for_corpus<'a>(
                 }
                 let id_i = len32(i).unwrap_or(0);
                 let id_j = len32(j).unwrap_or(0);
-                consider!(SynthExpr::Bin(op, id_i, id_j), store_d1);
+                if let Some(found) = consider(SynthExpr::Bin(op, id_i, id_j), store_d1, &mut pool, &mut checked) {
+                    return found;
+                }
                 j += 1;
             }
             i += 1;
@@ -1976,7 +1973,9 @@ fn enumerate_candidate_for_corpus<'a>(
                             then_e: len32(then_e).unwrap_or(0),
                             else_e: len32(else_e).unwrap_or(0),
                         };
-                        consider!(expr, false);
+                        if let Some(found) = consider(expr, false, &mut pool, &mut checked) {
+                            return found;
+                        }
                         else_e += 1;
                     }
                     then_e += 1;
@@ -1998,9 +1997,13 @@ fn enumerate_candidate_for_corpus<'a>(
             while j < d1_end && checked < opts.max_candidates {
                 let id_i = len32(i).unwrap_or(0);
                 let id_j = len32(j).unwrap_or(0);
-                consider!(SynthExpr::Bin(op, id_i, id_j), false);
+                if let Some(found) = consider(SynthExpr::Bin(op, id_i, id_j), false, &mut pool, &mut checked) {
+                    return found;
+                }
                 if !comm && checked < opts.max_candidates {
-                    consider!(SynthExpr::Bin(op, id_j, id_i), false);
+                    if let Some(found) = consider(SynthExpr::Bin(op, id_j, id_i), false, &mut pool, &mut checked) {
+                        return found;
+                    }
                 }
                 j += 1;
             }
@@ -2015,7 +2018,9 @@ fn enumerate_candidate_for_corpus<'a>(
         let mut j = d0_end;
         while j < d1_end && checked < opts.max_candidates {
             let id_j = len32(j).unwrap_or(0);
-            consider!(SynthExpr::Un(op, id_j), false);
+            if let Some(found) = consider(SynthExpr::Un(op, id_j), false, &mut pool, &mut checked) {
+                return found;
+            }
             j += 1;
         }
     }

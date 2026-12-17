@@ -22,7 +22,7 @@ use core::simd::Simd;
 
 use blaze_int::Int;
 
-use crate::lanes::rotate;
+use crate::lanes::lane_mix;
 use crate::IV;
 
 type Row = Simd<u32, 4>;
@@ -39,29 +39,17 @@ pub(crate) fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len
     let mut d = Row::from_array([
         counter.truncate_to::<u32>(), counter.wrapping_shr(32).truncate_to::<u32>(), block_len, flags,
     ]);
-    let [
-        mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
-        mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
-    ] = *block;
-    macro_rules! row_mix {
-        ($even:expr, $odd:expr) => {{
-            a = a + b + Row::from_array($even);
-            d = rotate(d ^ a, 16);
-            c = c + d;
-            b = rotate(b ^ c, 12);
-            a = a + b + Row::from_array($odd);
-            d = rotate(d ^ a, 8);
-            c = c + d;
-            b = rotate(b ^ c, 7);
-        }};
-    }
+    let mut message = *block;
     let mut remaining = 7u32;
     loop {
-        row_mix!([m0, m2, m4, m6], [m1, m3, m5, m7]);
+        let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = message;
+        [a, b, c, d] = lane_mix([a, b, c, d], Row::from_array([m0, m2, m4, m6]), Row::from_array([m1, m3, m5, m7]));
         b = b.rotate_elements_left::<1>();
         c = c.rotate_elements_left::<2>();
         d = d.rotate_elements_left::<3>();
-        row_mix!([m8, m10, m12, m14], [m9, m11, m13, m15]);
+        [a, b, c, d] = lane_mix(
+            [a, b, c, d], Row::from_array([m8, m10, m12, m14]), Row::from_array([m9, m11, m13, m15]),
+        );
         b = b.rotate_elements_right::<1>();
         c = c.rotate_elements_right::<2>();
         d = d.rotate_elements_right::<3>();
@@ -70,7 +58,7 @@ pub(crate) fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len
         if remaining == 0 {
             break;
         }
-        permute!(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+        message = crate::permute(message);
     }
     let [r0, r1, r2, r3] = (a ^ c).to_array();
     let [r4, r5, r6, r7] = (b ^ d).to_array();

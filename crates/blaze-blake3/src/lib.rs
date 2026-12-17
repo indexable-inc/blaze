@@ -61,74 +61,56 @@
     forbid(unsafe_code)
 )]
 
-// SCHEDULE consists of two disjoint cycles. Save one word per cycle so
-// the loop backedge carries scalar values without a permutation table.
-macro_rules! permute {
-    ($m0:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m5:ident, $m6:ident, $m7:ident,
-     $m8:ident, $m9:ident, $m10:ident, $m11:ident, $m12:ident, $m13:ident, $m14:ident, $m15:ident) => {{
-        let first = $m0;
-        $m0 = $m2;
-        $m2 = $m3;
-        $m3 = $m10;
-        $m10 = $m12;
-        $m12 = $m9;
-        $m9 = $m11;
-        $m11 = $m5;
-        $m5 = first;
-
-        let second = $m1;
-        $m1 = $m6;
-        $m6 = $m4;
-        $m4 = $m7;
-        $m7 = $m13;
-        $m13 = $m14;
-        $m14 = $m15;
-        $m15 = $m8;
-        $m8 = second;
-    }};
+// Select the next message once per round, without table lookups.
+#[inline(always)]
+fn permute<W>(words: [W; 16]) -> [W; 16] {
+    let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = words;
+    [m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8]
 }
 
-// Expand one round. Repetition is over independent states (two for
-// Pair::Interleaved), so each G can issue beside its twin.
-macro_rules! word_rounds {
-    ($mix:ident, $(
-        [$s0:ident, $s1:ident, $s2:ident, $s3:ident, $s4:ident, $s5:ident, $s6:ident, $s7:ident,
-         $s8:ident, $s9:ident, $s10:ident, $s11:ident, $s12:ident, $s13:ident, $s14:ident, $s15:ident],
-        [$m0:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m5:ident, $m6:ident, $m7:ident,
-         $m8:ident, $m9:ident, $m10:ident, $m11:ident, $m12:ident, $m13:ident, $m14:ident, $m15:ident]
-    );+) => {{
-        let mut remaining = 7u32;
-        loop {
-            $($mix!($s0, $s4, $s8, $s12, $m0, $m1);)+
-            $($mix!($s1, $s5, $s9, $s13, $m2, $m3);)+
-            $($mix!($s2, $s6, $s10, $s14, $m4, $m5);)+
-            $($mix!($s3, $s7, $s11, $s15, $m6, $m7);)+
-            $($mix!($s0, $s5, $s10, $s15, $m8, $m9);)+
-            $($mix!($s1, $s6, $s11, $s12, $m10, $m11);)+
-            $($mix!($s2, $s7, $s8, $s13, $m12, $m13);)+
-            $($mix!($s3, $s4, $s9, $s14, $m14, $m15);)+
+// A word is a scalar, an interleaved pair, or a SIMD vector. Each half-round
+// mixes four independent groups, first columns and then diagonals.
+#[inline(always)]
+fn word_rounds<W: Copy>(
+    state: [W; 16],
+    mut message: [W; 16],
+    mix: impl Fn([W; 4], W, W) -> [W; 4],
+) -> [W; 16] {
+    let [
+        mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7,
+        mut s8, mut s9, mut s10, mut s11, mut s12, mut s13, mut s14, mut s15,
+    ] = state;
+    let mut remaining = 7u32;
+    loop {
+        let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = message;
+        [s0, s4, s8, s12] = mix([s0, s4, s8, s12], m0, m1);
+        [s1, s5, s9, s13] = mix([s1, s5, s9, s13], m2, m3);
+        [s2, s6, s10, s14] = mix([s2, s6, s10, s14], m4, m5);
+        [s3, s7, s11, s15] = mix([s3, s7, s11, s15], m6, m7);
+        [s0, s5, s10, s15] = mix([s0, s5, s10, s15], m8, m9);
+        [s1, s6, s11, s12] = mix([s1, s6, s11, s12], m10, m11);
+        [s2, s7, s8, s13] = mix([s2, s7, s8, s13], m12, m13);
+        [s3, s4, s9, s14] = mix([s3, s4, s9, s14], m14, m15);
 
-            remaining = remaining.wrapping_sub(1);
-            if remaining == 0 {
-                break;
-            }
-            $(permute!($m0, $m1, $m2, $m3, $m4, $m5, $m6, $m7,
-                       $m8, $m9, $m10, $m11, $m12, $m13, $m14, $m15);)+
+        remaining = remaining.wrapping_sub(1);
+        if remaining == 0 {
+            return [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15];
         }
-    }};
+        message = permute(message);
+    }
 }
 
-macro_rules! scalar_g {
-    ($a:ident, $b:ident, $c:ident, $d:ident, $x:ident, $y:ident) => {{
-        $a = $a.wrapping_add($b).wrapping_add($x);
-        $d = ($d ^ $a).rotate_right(16);
-        $c = $c.wrapping_add($d);
-        $b = ($b ^ $c).rotate_right(12);
-        $a = $a.wrapping_add($b).wrapping_add($y);
-        $d = ($d ^ $a).rotate_right(8);
-        $c = $c.wrapping_add($d);
-        $b = ($b ^ $c).rotate_right(7);
-    }};
+#[inline(always)]
+fn scalar_g([a, b, c, d]: [u32; 4], x: u32, y: u32) -> [u32; 4] {
+    let a = a.wrapping_add(b).wrapping_add(x);
+    let d = (d ^ a).rotate_right(16);
+    let c = c.wrapping_add(d);
+    let b = (b ^ c).rotate_right(12);
+    let a = a.wrapping_add(b).wrapping_add(y);
+    let d = (d ^ a).rotate_right(8);
+    let c = c.wrapping_add(d);
+    let b = (b ^ c).rotate_right(7);
+    [a, b, c, d]
 }
 
 pub mod cpu;
@@ -352,6 +334,16 @@ pub(crate) fn first_8(w: &[u32; 16]) -> [u32; 8] {
     [w0, w1, w2, w3, w4, w5, w6, w7]
 }
 
+#[inline(always)]
+fn initial_state(cv: &[u32; 8], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = *cv;
+    let [i0, i1, i2, i3, ..] = IV;
+    [
+        c0, c1, c2, c3, c4, c5, c6, c7, i0, i1, i2, i3,
+        counter.truncate_to::<u32>(), counter.wrapping_shr(32).truncate_to::<u32>(), block_len, flags,
+    ]
+}
+
 /// BLAKE3's compression function, all sixteen words of its output: the first eight are the
 /// next chaining value, all sixteen a root's 64 bytes of output. The scalar form,
 /// [`Single::Scalar`].
@@ -363,31 +355,9 @@ pub fn compress(
     flags: u32,
 ) -> [u32; 16] {
     let [c0, c1, c2, c3, c4, c5, c6, c7] = *cv;
-    let [i0, i1, i2, i3, ..] = IV;
-    let mut s0 = c0;
-    let mut s1 = c1;
-    let mut s2 = c2;
-    let mut s3 = c3;
-    let mut s4 = c4;
-    let mut s5 = c5;
-    let mut s6 = c6;
-    let mut s7 = c7;
-    let mut s8 = i0;
-    let mut s9 = i1;
-    let mut s10 = i2;
-    let mut s11 = i3;
-    let mut s12 = counter.truncate_to::<u32>();
-    let mut s13 = counter.wrapping_shr(32).truncate_to::<u32>();
-    let mut s14 = block_len;
-    let mut s15 = flags;
-    let [
-        mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
-        mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
-    ] = *block;
-    word_rounds!(scalar_g,
-        [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15],
-        [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15]
-    );
+    let state = initial_state(cv, counter, block_len, flags);
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] =
+        word_rounds(state, *block, scalar_g);
     [
         s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15,
         s8 ^ c0, s9 ^ c1, s10 ^ c2, s11 ^ c3, s12 ^ c4, s13 ^ c5, s14 ^ c6, s15 ^ c7,
@@ -1539,15 +1509,10 @@ mod tests {
         assert_eq!(h.finalize(), super::keyed_hash(&key, &chunk));
     }
 
-    /// The in-place moves must implement the public schedule in the same direction.
     #[test]
     fn permutation_matches_schedule() {
-        let [
-            mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
-            mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
-        ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        permute!(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
-        assert_eq!([m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15], crate::SCHEDULE);
+        let words = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        assert_eq!(crate::permute(words), crate::SCHEDULE);
     }
 
     /// Deterministic byte value at stream offset `pos`, avoiding any heap buffer for multi-MB tests.

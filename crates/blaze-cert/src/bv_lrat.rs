@@ -579,9 +579,7 @@ using alloc: Alloc<'a>
                 ));
             }
             // Even empty clauses require a zero and a separator (except the last).
-            let capacity = usize::try_from(nc).map_err(|_| {
-                format_scratch(alloc, format_args!("CNF clause count {nc} does not fit usize"))
-            })?;
+            let capacity = idx(nc);
             if capacity > cnf_text.len() / 2 + 1 {
                 return Err(format_scratch(
                     alloc,
@@ -608,8 +606,8 @@ using alloc: Alloc<'a>
                         format_args!("CNF has more than {declared_clauses} clauses"),
                     ));
                 }
-                let end = u32::try_from(lit_pool.0.len()).map_err(|_| {
-                    format_scratch(alloc, format_args!("CNF literal pool exceeds u32"))
+                let end = len32(lit_pool.0.len()).map_err(|err| {
+                    format_scratch(alloc, format_args!("CNF literal pool exceeds u32: {err}"))
                 })?;
                 clauses.0.push(Some((cur_start, end - cur_start)));
                 cur_start = end;
@@ -825,11 +823,11 @@ using alloc: Alloc<'a>
             ));
         }
 
-        let start = u32::try_from(lit_pool.0.len()).map_err(|_| {
-            format_scratch(alloc, format_args!("LRAT step {id}: literal pool exceeds u32"))
+        let start = len32(lit_pool.0.len()).map_err(|err| {
+            format_scratch(alloc, format_args!("LRAT step {id}: literal pool exceeds u32: {err}"))
         })?;
-        let len = u32::try_from(step_lits.0.len()).map_err(|_| {
-            format_scratch(alloc, format_args!("LRAT step {id}: clause length exceeds u32"))
+        let len = len32(step_lits.0.len()).map_err(|err| {
+            format_scratch(alloc, format_args!("LRAT step {id}: clause length exceeds u32: {err}"))
         })?;
         if start.checked_add(len).is_none() {
             return Err(format_scratch(
@@ -902,7 +900,7 @@ fn parse_u32_tok<'a>(tok: Option<&str>) -> Result<u32, Guarded<'a, String>>
 using alloc: Alloc<'a>
 {
     match tok {
-        Some(s) => s.parse::<u32>().map_err(|_| format_scratch(alloc, format_args!("invalid u32 `{s}`"))),
+        Some(s) => s.parse::<u32>().map_err(|err| format_scratch(alloc, format_args!("invalid u32 `{s}`: {err}"))),
         None => Err(format_scratch(alloc, format_args!("unexpected end of line expecting u32"))),
     }
 }
@@ -911,7 +909,7 @@ fn parse_i32_tok<'a>(tok: Option<&str>) -> Result<i32, Guarded<'a, String>>
 using alloc: Alloc<'a>
 {
     match tok {
-        Some(s) => s.parse::<i32>().map_err(|_| format_scratch(alloc, format_args!("invalid i32 `{s}`"))),
+        Some(s) => s.parse::<i32>().map_err(|err| format_scratch(alloc, format_args!("invalid i32 `{s}`: {err}"))),
         None => Err(format_scratch(alloc, format_args!("unexpected end of line expecting i32"))),
     }
 }
@@ -1034,8 +1032,9 @@ using alloc: Alloc<'a>
                 format_args!("trim_lrat_proof: LRAT step {id} missing clause terminator 0"),
             ));
         }
-        let lit_end = u32::try_from(lit_pool.0.len())
-            .map_err(|_| Guarded::from_str("trim_lrat_proof: literal pool exceeds u32"))?;
+        let lit_end = len32(lit_pool.0.len()).map_err(|err| {
+            format_scratch(alloc, format_args!("trim_lrat_proof: LRAT step {id}: literal pool exceeds u32: {err}"))
+        })?;
         let lit_len = lit_end - lit_start;
 
         let hint_start = count32(hint_pool.0.len());
@@ -1060,8 +1059,9 @@ using alloc: Alloc<'a>
                 format_args!("trim_lrat_proof: LRAT step {id}: malformed hint list"),
             ));
         }
-        let hint_end = u32::try_from(hint_pool.0.len())
-            .map_err(|_| Guarded::from_str("trim_lrat_proof: hint pool exceeds u32"))?;
+        let hint_end = len32(hint_pool.0.len()).map_err(|err| {
+            format_scratch(alloc, format_args!("trim_lrat_proof: LRAT step {id}: hint pool exceeds u32: {err}"))
+        })?;
         let hint_len = hint_end - hint_start;
 
         let step_idx = steps.0.len();

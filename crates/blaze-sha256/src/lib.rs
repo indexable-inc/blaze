@@ -313,6 +313,32 @@ mod aarch64 {
         unsafe { vst1q_u32(out.as_mut_ptr(), value) }
     }
 
+    #[inline]
+    #[target_feature(enable = "sha2")]
+    fn round4<const OFFSET: usize>(abcd: &mut uint32x4_t, efgh: &mut uint32x4_t, w: uint32x4_t) {
+        // Check each unrolled group against the constant table at compile time.
+        let constants = const { [K[OFFSET], K[OFFSET + 1], K[OFFSET + 2], K[OFFSET + 3]] };
+        let mixed = vaddq_u32(w, words(&constants));
+        let was = *abcd;
+        *abcd = vsha256hq_u32(*abcd, *efgh, mixed);
+        *efgh = vsha256h2q_u32(*efgh, was, mixed);
+    }
+
+    #[inline]
+    #[target_feature(enable = "sha2")]
+    fn step4<const OFFSET: usize>(
+        abcd: &mut uint32x4_t,
+        efgh: &mut uint32x4_t,
+        dst: &mut uint32x4_t,
+        a: uint32x4_t,
+        b: uint32x4_t,
+        c: uint32x4_t,
+    ) {
+        let early = vsha256su0q_u32(*dst, a);
+        *dst = vsha256su1q_u32(early, b, c);
+        round4::<OFFSET>(abcd, efgh, *dst);
+    }
+
     /// # Safety
     ///
     /// The processor has the SHA-256 instructions.
@@ -336,48 +362,26 @@ mod aarch64 {
             let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(bytes(c)));
             let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(bytes(d)));
 
-            macro_rules! round4 {
-                ($w:expr, $k_off:expr) => {{
-                    let Some(constants) = K.get($k_off..$k_off + 4) else {
-                        return super::portable(state, blocks);
-                    };
-                    let Ok(constants) = <&[u32; 4]>::try_from(constants) else {
-                        return super::portable(state, blocks);
-                    };
-                    let mixed = vaddq_u32($w, self::words(constants));
-                    let was = abcd;
-                    abcd = vsha256hq_u32(abcd, efgh, mixed);
-                    efgh = vsha256h2q_u32(efgh, was, mixed);
-                }};
-            }
-            macro_rules! step4 {
-                ($dst:ident, $a:expr, $b:expr, $c:expr, $k_off:expr) => {{
-                    let early = vsha256su0q_u32($dst, $a);
-                    $dst = vsha256su1q_u32(early, $b, $c);
-                    round4!($dst, $k_off);
-                }};
-            }
-
             // Rounds 0..16
-            round4!(w0, 0);
-            round4!(w1, 4);
-            round4!(w2, 8);
-            round4!(w3, 12);
+            round4::<0>(&mut abcd, &mut efgh, w0);
+            round4::<4>(&mut abcd, &mut efgh, w1);
+            round4::<8>(&mut abcd, &mut efgh, w2);
+            round4::<12>(&mut abcd, &mut efgh, w3);
             // Rounds 16..32
-            step4!(w0, w1, w2, w3, 16);
-            step4!(w1, w2, w3, w0, 20);
-            step4!(w2, w3, w0, w1, 24);
-            step4!(w3, w0, w1, w2, 28);
+            step4::<16>(&mut abcd, &mut efgh, &mut w0, w1, w2, w3);
+            step4::<20>(&mut abcd, &mut efgh, &mut w1, w2, w3, w0);
+            step4::<24>(&mut abcd, &mut efgh, &mut w2, w3, w0, w1);
+            step4::<28>(&mut abcd, &mut efgh, &mut w3, w0, w1, w2);
             // Rounds 32..48
-            step4!(w0, w1, w2, w3, 32);
-            step4!(w1, w2, w3, w0, 36);
-            step4!(w2, w3, w0, w1, 40);
-            step4!(w3, w0, w1, w2, 44);
+            step4::<32>(&mut abcd, &mut efgh, &mut w0, w1, w2, w3);
+            step4::<36>(&mut abcd, &mut efgh, &mut w1, w2, w3, w0);
+            step4::<40>(&mut abcd, &mut efgh, &mut w2, w3, w0, w1);
+            step4::<44>(&mut abcd, &mut efgh, &mut w3, w0, w1, w2);
             // Rounds 48..64
-            step4!(w0, w1, w2, w3, 48);
-            step4!(w1, w2, w3, w0, 52);
-            step4!(w2, w3, w0, w1, 56);
-            step4!(w3, w0, w1, w2, 60);
+            step4::<48>(&mut abcd, &mut efgh, &mut w0, w1, w2, w3);
+            step4::<52>(&mut abcd, &mut efgh, &mut w1, w2, w3, w0);
+            step4::<56>(&mut abcd, &mut efgh, &mut w2, w3, w0, w1);
+            step4::<60>(&mut abcd, &mut efgh, &mut w3, w0, w1, w2);
 
             abcd = vaddq_u32(abcd, abcd_was);
             efgh = vaddq_u32(efgh, efgh_was);

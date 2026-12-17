@@ -342,7 +342,7 @@ fn hmac_rfc4231_vectors() {
         let mut mac = HmacSha256::new(key);
         let half = message.len() / 2;
         mac.update(&message[..half]);
-        let _ = mac.finish();
+        assert_eq!(mac.finish(), hmac(key, &message[..half]));
         mac.update(&message[half..]);
         assert_eq!(blaze_hex::Hex(&mac.finish()).to_string(), want);
     }

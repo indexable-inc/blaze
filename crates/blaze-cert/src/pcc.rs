@@ -807,7 +807,7 @@ pub fn serialize_k_induction_envelope<'a>(
     out
 }
 
-fn take_number<'s, 'a, T: core::str::FromStr>(
+fn take_number<'s, 'a, T: core::str::FromStr<Err = core::num::ParseIntError>>(
     input: &'s str,
     prefix: &str,
 ) -> Result<(T, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
@@ -817,8 +817,8 @@ fn take_number<'s, 'a, T: core::str::FromStr>(
     {
         return Err(format_scratch(alloc, format_args!("pcc: noncanonical integer after `{prefix}`")));
     }
-    let value = text.parse::<T>().map_err(|_| {
-        format_scratch(alloc, format_args!("pcc: invalid integer after `{prefix}`"))
+    let value = text.parse::<T>().map_err(|err| {
+        format_scratch(alloc, format_args!("pcc: invalid integer after `{prefix}`: {err}"))
     })?;
     Ok((value, rest))
 }

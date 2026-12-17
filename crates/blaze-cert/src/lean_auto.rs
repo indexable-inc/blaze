@@ -40,7 +40,7 @@ use crate::opt_gate::splitmix64;
 use crate::guarded::{Guarded, guard};
 
 use crate::lean_kernel::{
-    Decl, DeclKind, Expr, ExprId, KernelEnv, KernelError, LevelId, NameId, VerifiedTheorem,
+    Decl, DeclKind, Expr, ExprId, KernelEnv, KernelError, LevelId, NameId, VerifiedTheorem, kernel_index,
 };
 
 /// Default deterministic fuel budget for [`AutoConfig::default`].
@@ -1112,7 +1112,7 @@ impl<'a> CcGraph<'a> {
         };
         // Node IDs are private to this append-only graph. Never let a new
         // expression alias an existing proof node on index overflow.
-        let id = u32::try_from(self.nodes.0.len()).map_err(|_| StepAbort::NoProof)?;
+        let id = kernel_index(self.nodes.0.len()).map_err(StepAbort::Kernel)?;
         with alloc = self.nodes.1 {
             self.nodes.0.push(CcNode {
                 expr: e,
@@ -1186,7 +1186,7 @@ impl<'a> CcGraph<'a> {
             let Ok(ty) = env.infer_type(e) else { continue };
             let Ok(u) = env.infer_sort(ty) else { continue };
             let wn = self.intern(env, w, 0)?;
-            let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
+            let node = kernel_index(i).map_err(StepAbort::Kernel)?;
             self.enqueue(node, wn, CcJustify::DefEq { u, ty });
         }
 
@@ -1229,7 +1229,7 @@ impl<'a> CcGraph<'a> {
             for i in 0..n {
                 state.tick()?;
                 if let Some((f, a)) = self.nodes.0.get(i).ok_or(StepAbort::NoProof)?.app {
-                    let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
+                    let node = kernel_index(i).map_err(StepAbort::Kernel)?;
                     let rf = self.find(f)?;
                     let ra = self.find(a)?;
                     let key = (rf, ra);
@@ -2041,7 +2041,7 @@ fn try_congruence_closure<'a>(
             let Expr::Const { name: c_name, .. } = env.expr(head) else { continue };
             let Some(DeclKind::Ctor { ind_name, ctor_idx, num_params: 0, .. }) =
                 env.decl_kind(c_name) else { continue };
-            let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
+            let node = kernel_index(i).map_err(StepAbort::Kernel)?;
             let r = cc.find(node)?;
             let Some(&(other_node, other_ind, other_idx)) = rep_to_ctor.get(&r) else {
                 rep_to_ctor.insert(r, (node, ind_name, ctor_idx));

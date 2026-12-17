@@ -7,9 +7,25 @@
 //!
 //! The scalar twin is [`crate::compress`] run twice; `tests` holds each lane to it.
 
-use blaze_int::Int;
+use crate::{initial_state, scalar_g, word_rounds};
 
-use crate::IV;
+type Word = (u32, u32);
+
+#[inline(always)]
+fn interleave(left: &[u32; 16], right: &[u32; 16]) -> [Word; 16] {
+    let mut words = [(0, 0); 16];
+    for (word, (&l, &r)) in words.iter_mut().zip(left.iter().zip(right)) {
+        *word = (l, r);
+    }
+    words
+}
+
+#[inline(always)]
+fn pair_g([a, b, c, d]: [Word; 4], x: Word, y: Word) -> [Word; 4] {
+    let [la, lb, lc, ld] = scalar_g([a.0, b.0, c.0, d.0], x.0, y.0);
+    let [ra, rb, rc, rd] = scalar_g([a.1, b.1, c.1, d.1], x.1, y.1);
+    [(la, ra), (lb, rb), (lc, rc), (ld, rd)]
+}
 
 #[inline(always)]
 pub(crate) fn compress(
@@ -22,39 +38,14 @@ pub(crate) fn compress(
     let [left, right] = cv;
     let [left_block, right_block] = message;
     let [left_counter, right_counter] = counter;
-    let [i0, i1, i2, i3, ..] = IV;
-    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7] = *left;
-    let mut s8 = i0;
-    let mut s9 = i1;
-    let mut s10 = i2;
-    let mut s11 = i3;
-    let mut s12 = left_counter.truncate_to::<u32>();
-    let mut s13 = left_counter.wrapping_shr(32).truncate_to::<u32>();
-    let mut s14 = block_len;
-    let mut s15 = flags;
-    let [
-        mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
-        mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
-    ] = *left_block;
-    let [mut t0, mut t1, mut t2, mut t3, mut t4, mut t5, mut t6, mut t7] = *right;
-    let mut t8 = i0;
-    let mut t9 = i1;
-    let mut t10 = i2;
-    let mut t11 = i3;
-    let mut t12 = right_counter.truncate_to::<u32>();
-    let mut t13 = right_counter.wrapping_shr(32).truncate_to::<u32>();
-    let mut t14 = block_len;
-    let mut t15 = flags;
-    let [
-        mut n0, mut n1, mut n2, mut n3, mut n4, mut n5, mut n6, mut n7,
-        mut n8, mut n9, mut n10, mut n11, mut n12, mut n13, mut n14, mut n15,
-    ] = *right_block;
-    word_rounds!(scalar_g,
-        [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15],
-        [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15];
-        [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15],
-        [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15]
+    let state = interleave(
+        &initial_state(left, left_counter, block_len, flags),
+        &initial_state(right, right_counter, block_len, flags),
     );
+    let [
+        (s0, t0), (s1, t1), (s2, t2), (s3, t3), (s4, t4), (s5, t5), (s6, t6), (s7, t7),
+        (s8, t8), (s9, t9), (s10, t10), (s11, t11), (s12, t12), (s13, t13), (s14, t14), (s15, t15),
+    ] = word_rounds(state, interleave(left_block, right_block), pair_g);
     [
         [s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15],
         [t0 ^ t8, t1 ^ t9, t2 ^ t10, t3 ^ t11, t4 ^ t12, t5 ^ t13, t6 ^ t14, t7 ^ t15],

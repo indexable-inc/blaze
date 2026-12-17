@@ -137,7 +137,7 @@ impl BootstrapHop {
     /// Decodes a canonical 200-byte hop body, rejecting non-zero reserved bytes or non-canonical
     /// `version_tag` encoding.
     pub fn decode_body(bytes: &[u8; HOP_BODY_LEN]) -> Result<Self, HopChainCodecError> {
-        let mut cursor = HopCursor::new(bytes);
+        let mut cursor = crate::Cursor::new(bytes, HopChainCodecError::Truncated);
         let hop_index = cursor.take_u32()?;
         if cursor.take_u32()? != 0 {
             return Err(HopChainCodecError::NonZeroReserved);
@@ -464,18 +464,15 @@ pub fn verify_hop_chain(
     let mut prev_digest = [0u8; 32];
     let mut prev_output_seed = [0u8; 32];
 
-    for (idx, signed) in hops.iter().enumerate() {
-        let expected_index = u32::try_from(idx).map_err(|_| HopChainError::ChainTooLong {
-            len: hops.len(),
-            max: MAX_HOP_CHAIN_LEN,
-        })?;
+    // The chain length check above bounds every index to less than 4096.
+    for (expected_index, signed) in (0u32..).zip(hops) {
         let hop = &signed.hop;
 
         if BootstrapHop::validate_version_tag(&hop.version_tag).is_err() {
             return Err(HopChainError::InvalidVersionTag { hop_index: hop.hop_index });
         }
 
-        if idx == 0 {
+        if expected_index == 0 {
             if hop.hop_index != 0 {
                 return Err(HopChainError::InvalidGenesisIndex { actual: hop.hop_index });
             }
@@ -657,37 +654,6 @@ using alloc: Alloc<'_>
     Ok(LinearGuard::dismiss(out))
 }
 
-struct HopCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> HopCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn take_exact<const N: usize>(&mut self) -> Result<[u8; N], HopChainCodecError> {
-        let end = self.pos.checked_add(N).ok_or(HopChainCodecError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(HopChainCodecError::Truncated)?;
-        self.pos = end;
-        slice.try_into().map_err(|_| HopChainCodecError::Truncated)
-    }
-
-    fn take_u8(&mut self) -> Result<u8, HopChainCodecError> {
-        let [b] = self.take_exact::<1>()?;
-        Ok(b)
-    }
-
-    fn take_u32(&mut self) -> Result<u32, HopChainCodecError> {
-        Ok(u32::from_le_bytes(self.take_exact::<4>()?))
-    }
-}
-
 /// Decodes and strictly validates a canonical `BZHC01` wire buffer into a [`BootstrapChain`].
 ///
 /// Rejects oversized inputs, invalid magic/version, non-zero reserved bytes, empty or oversized
@@ -704,7 +670,7 @@ using alloc: Alloc<'_>
         });
     }
 
-    let mut cur = HopCursor::new(bytes);
+    let mut cur = crate::Cursor::new(bytes, HopChainCodecError::Truncated);
     let magic = cur.take_exact::<6>()?;
     if magic != HOP_CHAIN_MAGIC {
         return Err(HopChainCodecError::InvalidMagic);
@@ -717,11 +683,7 @@ using alloc: Alloc<'_>
     if flags != 0 {
         return Err(HopChainCodecError::NonZeroReserved);
     }
-    let hop_count_u32 = cur.take_u32()?;
-    let hop_count = usize::try_from(hop_count_u32).map_err(|_| HopChainCodecError::TooManyHops {
-        count: usize::MAX,
-        max: MAX_HOP_CHAIN_LEN,
-    })?;
+    let hop_count = bstd::int::idx(cur.take_u32()?);
     if hop_count == 0 {
         return Err(HopChainCodecError::EmptyChain);
     }
@@ -729,12 +691,8 @@ using alloc: Alloc<'_>
         return Err(HopChainCodecError::TooManyHops { count: hop_count, max: MAX_HOP_CHAIN_LEN });
     }
 
-    let min_remaining = hop_count
-        .checked_mul(HOP_BODY_LEN + HOP_SIG_HEADER_LEN)
+    let hop_count = cur.wire.checked_reserve_count(hop_count, HOP_BODY_LEN + HOP_SIG_HEADER_LEN)
         .ok_or(HopChainCodecError::Truncated)?;
-    if cur.remaining() < min_remaining {
-        return Err(HopChainCodecError::Truncated);
-    }
 
     let mut hops = LinearGuard::new(Vec::<SignedBootstrapHop>::new(), |v| {
         v.drop_with_alloc_elems(cap);
@@ -756,12 +714,8 @@ using alloc: Alloc<'_>
                 max: MAX_HOP_SIGNATURES,
             });
         }
-        let sig_bytes = sig_count
-            .checked_mul(HOP_SIG_ENTRY_LEN)
+        let sig_count = cur.wire.checked_reserve_count(sig_count, HOP_SIG_ENTRY_LEN)
             .ok_or(HopChainCodecError::Truncated)?;
-        if cur.remaining() < sig_bytes {
-            return Err(HopChainCodecError::Truncated);
-        }
 
         let mut signatures = LinearGuard::new(Vec::<SignerSignature>::new(), |v| v.drop_with(cap));
         for _ in 0..sig_count {
@@ -773,8 +727,8 @@ using alloc: Alloc<'_>
         hops.push(SignedBootstrapHop { hop, signatures: LinearGuard::dismiss(signatures) });
     }
 
-    if cur.remaining() != 0 {
-        return Err(HopChainCodecError::TrailingBytes { remaining: cur.remaining() });
+    if !cur.wire.is_empty() {
+        return Err(HopChainCodecError::TrailingBytes { remaining: cur.wire.remaining() });
     }
 
     Ok(BootstrapChain { hops: LinearGuard::dismiss(hops) })
