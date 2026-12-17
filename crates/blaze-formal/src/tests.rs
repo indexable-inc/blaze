@@ -53,7 +53,7 @@ enum FormalBroken {
     /// Rely-Guarantee accepted a program whose thread `guarantee_i` violated peer `rely_j`.
     RgAcceptedBrokenInterference,
     /// Unexpected internal error during simulation.
-    InternalError,
+    InternalError(crate::FormalError),
 }
 
 impl Show for FormalBroken {
@@ -77,8 +77,9 @@ impl Show for FormalBroken {
             FormalBroken::RgAcceptedBrokenInterference => {
                 out.str("Rely-Guarantee accepted broken guarantee <= rely interference");
             }
-            FormalBroken::InternalError => {
-                out.str("unexpected internal error");
+            FormalBroken::InternalError(cause) => {
+                out.str("unexpected octagon error: ");
+                cause.show(out);
             }
         }
     }
@@ -1437,6 +1438,7 @@ fn run_octagon_soundness_oracle(
 ) -> Result<(), Broken<Shown<FormalBroken>>> {
     let counting = Counting::new(TestHeap);
     let verdict = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broken<Shown<FormalBroken>>> {
+        let octagon_error = |cause| Broken::Oracle(Shown(FormalBroken::InternalError(cause)));
         let v0 = VarId(0);
         let v1 = VarId(1);
         let v2 = VarId(2);
@@ -1456,23 +1458,23 @@ fn run_octagon_soundness_oracle(
 
         let mut oct = LinearGuard::new(
             Octagon::abstract_points(3, &[&p0[..], &p1[..]], alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
+                .map_err(octagon_error)?,
             |o| o.drop_with(alloc),
         );
         // Also test unary-bound strengthening directly (so `SkipOctagonStrengthening` always trips!).
         let mut unary = LinearGuard::new(
             Octagon::top(2, alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
+                .map_err(octagon_error)?,
             |o| o.drop_with(alloc),
         );
         let a_hi = tape.int_in(0i64..=10, "a_hi");
         let b_lo = a_hi + tape.int_in(1i64..=10, "b_gap");
         unary
             .add_constraint(OctConstraint::Upper { var: v0, bound: a_hi })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         unary
             .add_constraint(OctConstraint::Lower { var: v1, bound: b_lo })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         unary.close_planted(plant);
         if !unary.is_tightly_strengthened() {
             return Err(Broken::Oracle(Shown(FormalBroken::OctagonNotTightlyClosed)));
@@ -1499,7 +1501,7 @@ fn run_octagon_soundness_oracle(
             };
 
             if op.eval_concrete(&mut concrete) {
-                oct.assign(op).map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                oct.assign(op).map_err(octagon_error)?;
                 oct.close_planted(plant);
                 if !oct.is_tightly_strengthened() {
                     return Err(Broken::Oracle(Shown(FormalBroken::OctagonNotTightlyClosed)));
@@ -1525,15 +1527,15 @@ fn run_octagon_soundness_oracle(
         let lim = tape.int_in(1i64..=12, "loop_lim");
         let mut loop_oct = LinearGuard::new(
             Octagon::top(2, alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
+                .map_err(octagon_error)?,
             |o| o.drop_with(alloc),
         );
         loop_oct
             .add_constraint(OctConstraint::EqConst { var: v0, value: 0 })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         loop_oct
             .add_constraint(OctConstraint::EqConst { var: v1, value: lim })
-            .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+            .map_err(octagon_error)?;
         loop_oct.close_planted(plant);
 
         let mut w_iter = 0u8;
@@ -1541,26 +1543,26 @@ fn run_octagon_soundness_oracle(
             let mut body = LinearGuard::new(
                 loop_oct
                     .clone_in(alloc)
-                    .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
+                    .map_err(octagon_error)?,
                 |o| o.drop_with(alloc),
             );
             body.add_constraint(OctConstraint::Diff { lhs: v0, rhs: v1, bound: -1 })
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                .map_err(octagon_error)?;
             body.close_planted(plant);
             body.assign(OctAssign::AddConst { dst: v0, src: v0, delta: 1 })
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                .map_err(octagon_error)?;
             let joined = LinearGuard::new(
                 loop_oct
                     .join(&body, alloc)
-                    .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
+                    .map_err(octagon_error)?,
                 |o| o.drop_with(alloc),
             );
-            if joined.leq(&loop_oct).map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))? {
+            if joined.leq(&loop_oct).map_err(octagon_error)? {
                 break;
             }
             let widened = loop_oct
                 .widen_thresholds(&joined, &[0, 1], alloc)
-                .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
+                .map_err(octagon_error)?;
             let old = replace_linear(&mut *loop_oct, widened);
             old.drop_with(alloc);
             w_iter += 1;

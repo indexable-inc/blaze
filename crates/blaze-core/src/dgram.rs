@@ -15,6 +15,8 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+use blaze_own::LenIdx as _;
+
 use crate::{DATAGRAM_MOST, Dgram};
 
 /// The most runs one batch carries, sent or received. Linux's `sendmmsg` and `recvmmsg` take
@@ -133,7 +135,7 @@ impl Head {
     pub fn datagrams(&self) -> usize {
         match self.segment {
             0 => 0,
-            segment => crate::chunks_for(self.len as usize, segment as usize),
+            segment => crate::chunks_for(self.len.to_usize(), segment.to_usize()),
         }
     }
 }
@@ -195,7 +197,7 @@ impl Batch {
     pub fn runs(&self) -> impl Iterator<Item = (&Head, &[u8])> + '_ {
         let mut remaining = self.bytes.as_slice();
         self.heads.iter().map_while(move |head| {
-            let len = head.len as usize;
+            let len = head.len.to_usize();
             if len > remaining.len() {
                 return None;
             }
@@ -208,7 +210,7 @@ impl Batch {
     /// Each datagram's head and bytes, in order, a run's cut at its segment length.
     pub fn each(&self) -> impl Iterator<Item = (&Head, &[u8])> + '_ {
         self.runs().flat_map(|(head, bytes)| {
-            bytes.chunks(head.segment.max(1) as usize).map(move |datagram| (head, datagram))
+            bytes.chunks(head.segment.max(1).to_usize()).map(move |datagram| (head, datagram))
         })
     }
 
@@ -223,20 +225,20 @@ impl Batch {
         if self.heads.len() > BATCH_MOST {
             return Some(Refused::Runs { runs: self.heads.len() });
         }
-        let total = self.heads.iter().fold(0usize, |sum, it| sum.saturating_add(it.len as usize));
+        let total = self.heads.iter().fold(0usize, |sum, it| sum.saturating_add(it.len.to_usize()));
         if total != self.bytes.len() {
             return Some(Refused::Lengths { heads: total, bytes: self.bytes.len() });
         }
         for head in &self.heads {
-            let len = head.segment.min(head.len) as usize;
+            let len = head.segment.min(head.len).to_usize();
             if len == 0 || len > DATAGRAM_MOST {
                 return Some(Refused::Datagram { peer: head.peer, len });
             }
-            if head.len as usize > RUN_MOST || head.datagrams() > SEGMENTS_MOST {
+            if head.len.to_usize() > RUN_MOST || head.datagrams() > SEGMENTS_MOST {
                 return Some(Refused::Run {
                     peer: head.peer,
-                    len: head.len as usize,
-                    segment: head.segment as usize,
+                    len: head.len.to_usize(),
+                    segment: head.segment.to_usize(),
                 });
             }
         }
@@ -290,13 +292,13 @@ pub struct Slots {
 impl Slots {
     /// One datagram of any length: what a receive that wants one at a time asks.
     pub const ONE: Slots = {
-        assert!(DATAGRAM_MOST <= u32::MAX as usize);
-        Slots { most: 1, size: DATAGRAM_MOST as u32 }
+        // The protocol maximum fits in one u32 slot.
+        Slots { most: 1, size: blaze_own::blaze_int::Cast::<usize, u32>::narrow_or_stop(DATAGRAM_MOST) }
     };
 
     /// Why a receive into these is refused, if it is.
     pub fn refused(&self, coalesce: bool) -> Option<String> {
-        let (most, size) = (self.most as usize, self.size as usize);
+        let (most, size) = (usize::from(self.most), self.size.to_usize());
         if most == 0 || most > BATCH_MOST {
             return Some(format!(
                 "a receive of {most} slots: one has 1 to BATCH_MOST ({BATCH_MOST})"

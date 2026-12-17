@@ -311,7 +311,7 @@ impl<T: 'static> LocalKey<T> {
 
     /// The running model thread's value, made on its first use.
     fn local<V>(&'static self, input: V, init: impl FnOnce(V) -> T) -> Local<T, V> {
-        let key = self as *const Self as usize;
+        let key = core::ptr::from_ref(self).addr();
         let found = rt::with(|rt| {
             let th = rt.thread(rt.current())?;
             if th.dropping_locals {
@@ -331,7 +331,7 @@ impl<T: 'static> LocalKey<T> {
                 // alloc: a thread's `thread_local!` value, once per thread and key, as std's
                 let value = Rc::new(init(input));
                 // dyn: see `rt::Thread::locals`.
-                let shared: Rc<dyn Any> = Rc::clone(&value) as Rc<dyn Any>;
+                let shared: Rc<dyn Any> = value.clone();
                 match rt::with(|rt| {
                     let thread = rt.current();
                     rt.thread_mut(thread)?.locals.push((key, shared));

@@ -10,7 +10,7 @@
 //! Windows can't nest a job with UI limits (the run's, which the launcher sets) under a job the
 //! launcher is in, so the launcher is in none of the driver's.
 
-use std::{ffi::c_void, io, os::windows::io::OwnedHandle, path::Path, sync::Arc};
+use std::{io, os::windows::io::OwnedHandle, path::Path, sync::Arc};
 
 use blaze_sys::windows::{
     Bool, Handle,
@@ -127,7 +127,7 @@ impl Remote {
                 DUPLICATE_SAME_ACCESS,
             )
         })?;
-        Ok(remote.raw() as usize as u64)
+        Ok(crate::wide_len(remote.raw().addr()))
     }
 
     /// The handles are the launcher's from here: the frame naming them is queued.
@@ -143,6 +143,8 @@ impl Drop for Remote {
             if value == 0 {
                 continue;
             }
+            // IOCP requires 64-bit handles (asserted in sys). This is an opaque remote value.
+            let raw = core::ptr::without_provenance_mut(usize::from_ne_bytes(value.to_ne_bytes()));
             // SAFETY: a handle this driver made in the launcher for this run and named in no
             // frame the launcher may have read (`keep` was not called), so the launcher has not
             // adopted it and nothing else there names it; the launcher's process is open (see
@@ -150,7 +152,7 @@ impl Drop for Remote {
             unsafe {
                 DuplicateHandle(
                     self.launcher,
-                    Handle::from_raw(value as *mut c_void),
+                    Handle::from_raw(raw),
                     Handle::NULL,
                     core::ptr::null_mut(),
                     0,

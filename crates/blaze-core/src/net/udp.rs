@@ -21,6 +21,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_void;
 use core::ffi::{c_int, c_uint};
+use blaze_own::LenIdx as _;
 use blaze_sys::{
     Fd,
     posix::{
@@ -173,7 +174,7 @@ fn write_addr(peer: SocketAddr, v6: bool, storage: &mut net::sockaddr_storage) -
 /// The address the system wrote, a v4-mapped one said as v4; `None` for a family that is
 /// neither.
 fn read_addr(storage: &net::sockaddr_storage) -> Option<SocketAddr> {
-    match storage.ss_family as c_int {
+    match c_int::from(storage.ss_family) {
         net::AF_INET => {
             // SAFETY: the family says it is a `sockaddr_in`.
             let in4 = unsafe { &*(&raw const *storage).cast::<net::sockaddr_in>() };
@@ -295,13 +296,13 @@ fn encode(msg: &mut net::msghdr, control: &mut Control, items: &[Option<Cmsg>; 3
         for item in items.iter().flatten() {
             let (level, kind, data, len) = item.raw();
             let count = c_uint::try_from(len).map_err(io::Error::other)?;
-            let space = net::CMSG_SPACE(count) as usize;
+            let space = net::CMSG_SPACE(count).to_usize();
             if cmsg.is_null() || space > CONTROL - used {
                 return Err(io::Error::other("UDP control messages exceed their buffer"));
             }
             (*cmsg).cmsg_level = level;
             (*cmsg).cmsg_type = kind;
-            (*cmsg).cmsg_len = net::CMSG_LEN(count) as _;
+            (*cmsg).cmsg_len = net::CMSG_LEN(count).try_into().map_err(io::Error::other)?;
             ptr::copy_nonoverlapping(data, net::CMSG_DATA(cmsg), len);
             used += space;
             cmsg = net::CMSG_NXTHDR(msg, cmsg);
@@ -330,16 +331,16 @@ struct Said {
 /// `msg.msg_control` is valid for `msg.msg_controllen` readable bytes, and `cmsg` points to a
 /// `cmsghdr` inside that buffer.
 unsafe fn cmsg_payload<'a>(msg: &'a net::msghdr, cmsg: *const net::cmsghdr) -> Option<&'a [u8]> {
-    let ctrl_start = msg.msg_control as usize;
-    let ctrl_end = ctrl_start.saturating_add(msg.msg_controllen as usize);
+    let ctrl_start = msg.msg_control.addr();
+    let ctrl_end = ctrl_start.checked_add(msg.msg_controllen.to_usize())?;
     let data = net::CMSG_DATA(cmsg);
-    let data_addr = data as usize;
+    let data_addr = data.addr();
     if data_addr < ctrl_start || data_addr > ctrl_end {
         return None;
     }
-    let header_len = net::CMSG_LEN(0) as usize;
+    let header_len = net::CMSG_LEN(0).to_usize();
     // SAFETY: caller guarantees `cmsg` is a valid `cmsghdr` inside `msg`'s control buffer.
-    let cmsg_len = unsafe { (*cmsg).cmsg_len } as usize;
+    let cmsg_len = unsafe { (*cmsg).cmsg_len }.to_usize();
     let declared_len = cmsg_len.checked_sub(header_len)?;
     let avail = ctrl_end - data_addr;
     if declared_len > avail {
@@ -373,7 +374,7 @@ fn decode_int_as_u8(payload: &[u8]) -> Option<u8> {
 
 fn decode(msg: &net::msghdr) -> Said {
     let mut said = Said::default();
-    if msg.msg_control.is_null() || (msg.msg_controllen as usize) < size_of::<net::cmsghdr>() {
+    if msg.msg_control.is_null() || msg.msg_controllen.to_usize() < size_of::<net::cmsghdr>() {
         return said;
     }
     // SAFETY: the kernel wrote `msg_controllen` bytes of control messages into the buffer
@@ -486,7 +487,7 @@ impl Messages {
                 break;
             }
             let head = batch.heads.get(at.run).ok_or_else(invalid)?;
-            let run_len = head.len as usize;
+            let run_len = head.len.to_usize();
             let end = at.byte.checked_add(run_len).ok_or_else(invalid)?;
             let run = batch.bytes.get(at.byte..end).ok_or_else(invalid)?;
             let bytes = if whole {
@@ -496,7 +497,7 @@ impl Messages {
                 run
             } else {
                 let rest = run.get(at.offset..).ok_or_else(invalid)?;
-                rest.get(..rest.len().min(head.segment as usize)).ok_or_else(invalid)?
+                rest.get(..rest.len().min(head.segment.to_usize())).ok_or_else(invalid)?
             };
             if bytes.is_empty() {
                 return Err(invalid());
@@ -648,10 +649,14 @@ fn send_into(
         // batch, alive and unmoved across the call.
         let sent = unsafe { sendmsg_x(socket.as_raw_fd(), xs.as_ptr(), count, 0) };
         match sent {
-            n if n > 0 && n as usize <= messages.len => return messages.after
-                .get(n as usize - 1).copied()
-                .ok_or_else(|| io::Error::other("missing UDP send cursor")),
-            n if n > 0 => return Err(io::Error::new(io::ErrorKind::InvalidData, "sendmsg_x exceeded message count")),
+            n if n > 0 => {
+                let n = usize::try_from(n).map_err(io::Error::other)?;
+                if n > messages.len {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "sendmsg_x exceeded message count"));
+                }
+                return messages.after.get(n - 1).copied()
+                    .ok_or_else(|| io::Error::other("missing UDP send cursor"));
+            }
             0 => return Err(io::Error::new(io::ErrorKind::WriteZero, "sendmsg_x sent 0 datagrams")),
             _ => {
                 let error = io::Error::last_os_error();
@@ -671,7 +676,7 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
     if let Some(why) = slots.refused(false) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
-    let (most, size) = (usize::from(slots.most).min(MESSAGES), slots.size as usize);
+    let (most, size) = (usize::from(slots.most).min(MESSAGES), slots.size.to_usize());
     batch.clear();
     batch.bytes.reserve(most * size);
     batch.heads.reserve(most);
@@ -687,7 +692,7 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
             *msg = net::msghdr::ZERO;
             msg.msg_name = (&raw mut *name).cast();
             msg.msg_namelen = socklen_t::try_from(size_of::<net::sockaddr_storage>()).map_err(io::Error::other)?;
-            msg.msg_iov = (iov as *mut IoSliceMut<'_>).cast();
+            msg.msg_iov = (&raw mut *iov).cast();
             msg.msg_iovlen = 1;
             msg.msg_control = control.0.as_mut_ptr().cast();
             msg.msg_controllen = CONTROL.try_into().map_err(io::Error::other)?;
@@ -696,7 +701,7 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
         // outside the mutable borrows passed to the syscall adapter.
         recv_into(socket, &mut messages.msgs, &mut messages.got, most)?
     };
-    if messages.msgs.iter().take(got).any(|msg| msg.msg_controllen as usize > CONTROL) {
+    if messages.msgs.iter().take(got).any(|msg| msg.msg_controllen.to_usize() > CONTROL) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP control data exceeds its buffer"));
     }
     let base = batch.bytes.spare_capacity_mut().as_mut_ptr();
@@ -759,7 +764,7 @@ fn recv_into(
                 for ((msg, result), mmsg) in msgs.iter_mut().zip(received.iter_mut()).zip(mmsgs.iter().take(n)) {
                     // The kernel's view of the header: its address and control lengths.
                     *msg = mmsg.msg_hdr;
-                    *result = (mmsg.msg_len as usize, mmsg.msg_hdr.msg_flags);
+                    *result = (mmsg.msg_len.to_usize(), mmsg.msg_hdr.msg_flags);
                 }
                 return Ok(n);
             }
@@ -795,11 +800,11 @@ fn recv_into(
         // back into the exclusively borrowed headers.
         let got = unsafe { recvmsg_x(socket.as_raw_fd(), xs.as_mut_ptr(), count, 0) };
         match got {
-            n if n >= 0 && n as usize > most => {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "recvmsg_x exceeded message count"));
-            }
             n if n >= 0 => {
-                let n = n as usize;
+                let n = usize::try_from(n).map_err(io::Error::other)?;
+                if n > most {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "recvmsg_x exceeded message count"));
+                }
                 for ((msg, result), x) in msgs.iter_mut().zip(received.iter_mut()).zip(xs.iter().take(n)) {
                     msg.msg_namelen = x.msg_namelen;
                     msg.msg_controllen = x.msg_controllen;

@@ -50,7 +50,8 @@ use std::{
 };
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_mem::{RegionVec, Tag as MemTag};
+use blaze_mem::Tag as MemTag;
+use blaze_own::{blaze_int::idx, cap};
 use blaze_sys::{
     Errno, Fd, Path as SysPath, Timespec,
     linux::{self, AtFlags, EntryKind, InotifyFlags, InotifyMask, PollEvents, PollFd},
@@ -58,7 +59,7 @@ use blaze_sys::{
 };
 use std::alloc::Global;
 
-use crate::{Done, FileName, utf8::push_lossy};
+use crate::{Done, FileName, region_alloc::RegionAlloc, utf8::push_lossy};
 
 const MASK: InotifyMask = InotifyMask::CREATE
     .with(InotifyMask::DELETE)
@@ -123,7 +124,9 @@ pub(crate) type Gate = ();
 pub(crate) fn pass(gate: &Gate) {
     #[cfg(test)]
     if let Some(gate) = gate {
-        _ = gate.recv();
+        match gate.recv() {
+            Ok(()) | Err(crate::chan::RecvError) => {}
+        }
     }
     #[cfg(not(test))]
     let () = *gate;
@@ -623,55 +626,49 @@ pub(crate) struct Span {
     len: u32,
 }
 
-impl Span {
-    /// `first` and `then`, pushed one right after the other, as one span.
-    pub(crate) fn joined(first: Span, then: Span) -> Span {
-        if first.start.checked_add(first.len) != Some(then.start)
-            || then.start.checked_add(then.len).is_none()
-        {
-            return Span::default();
-        }
-        Span { start: first.start, len: first.len + then.len }
-    }
-}
-
 /// Names kept for a watch's life, one after another in a column of reserved memory, tagged
 /// [`MemTag::Io`]. A name let go leaves a hole; once holes are most of the column its owner
 /// squeezes them out: [`Strings::keep`] each span still kept, [`Strings::squeeze`], then
 /// [`Strings::moved`] each span to where its name is now.
 pub(crate) struct Strings {
-    bytes: RegionVec<u8>,
+    bytes: cap::Vec<u8>,
+    storage: RegionAlloc,
     holes: usize,
     /// Each name kept through a squeeze: where it started, its length, where it starts now.
     moves: Vec<(u32, u32, u32)>,
 }
 
+impl Drop for Strings {
+    fn drop(&mut self) {
+        self.storage.release(&mut self.bytes);
+    }
+}
+
 impl Strings {
     pub(crate) fn new() -> io::Result<Strings> {
-        let bytes = RegionVec::new(NAMES, MemTag::Io).map_err(io::Error::other)?;
+        let storage = RegionAlloc::for_array::<u8>(NAMES, MemTag::Io).map_err(io::Error::other)?;
         // alloc: none, an empty vector, grown by the first squeeze and reused.
-        Ok(Strings { bytes, holes: 0, moves: Vec::new() })
+        Ok(Strings { bytes: cap::Vec::new(), storage, holes: 0, moves: Vec::new() })
     }
 
-    /// Reserve before pushing a name or a key/name pair, so exhaustion is a watch error.
-    pub(crate) fn reserve(&mut self, additional: usize) -> io::Result<()> {
-        self.bytes.reserve(additional).map_err(io::Error::other)
-    }
-
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Span {
-        // Both offsets fit because the region is bounded by NAMES (256 MiB).
-        let (Ok(start), Ok(len)) = (u32::try_from(self.bytes.len()), u32::try_from(bytes.len())) else {
-            return Span::default();
-        };
-        if self.bytes.try_extend_from_slice(bytes).is_err() {
-            return Span::default();
+    /// Reserve a whole record before appending either part. Inotify has no key.
+    pub(crate) fn push(&mut self, key: &[u8], name: &[u8]) -> io::Result<Span> {
+        let bytes = key.len().checked_add(name.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "watch key and path too long")
+        })?;
+        let start = u32::try_from(self.bytes.len()).map_err(io::Error::other)?;
+        let len = u32::try_from(bytes).map_err(io::Error::other)?;
+        if !key.is_empty() {
+            self.storage.reserve(&mut self.bytes, bytes).map_err(io::Error::other)?;
+            self.storage.extend(&mut self.bytes, key).map_err(io::Error::other)?;
         }
-        Span { start, len }
+        self.storage.extend(&mut self.bytes, name).map_err(io::Error::other)?;
+        Ok(Span { start, len })
     }
 
     pub(crate) fn bytes(&self, span: Span) -> &[u8] {
-        let start = span.start as usize;
-        self.bytes.as_slice().get(start..start.saturating_add(span.len as usize)).unwrap_or_default()
+        let start = idx(span.start);
+        self.bytes.as_slice().get(start..start.saturating_add(idx(span.len))).unwrap_or_default()
     }
 
     /// The name at `span`, pushed as a `str`.
@@ -681,7 +678,7 @@ impl Strings {
 
     /// `span`'s name is no longer kept.
     pub(crate) fn free(&mut self, span: Span) {
-        self.holes = self.holes.saturating_add(span.len as usize);
+        self.holes = self.holes.saturating_add(idx(span.len));
     }
 
     /// Whether holes are most of it, so that its owner should squeeze it.
@@ -704,24 +701,28 @@ impl Strings {
 
     /// Moves every name kept down over the holes, in order.
     pub(crate) fn squeeze(&mut self) {
-        let Strings { bytes, holes, moves } = self;
+        let Strings { bytes, holes, moves, .. } = self;
         moves.sort_unstable_by_key(|it| it.0);
         // Validate before moving any bytes. Disjoint spans also bound the sum by NAMES.
         let mut previous = 0;
         for &(start, len, _) in moves.iter() {
-            if start < previous || u64::from(start) + u64::from(len) > bytes.len() as u64 {
+            let Some(end) = start.checked_add(len) else {
+                moves.clear();
+                return;
+            };
+            if start < previous || idx(end) > bytes.len() {
                 moves.clear();
                 return;
             }
-            previous = start + len;
+            previous = end;
         }
-        let mut to = 0;
+        let mut to = 0u32;
         for (start, len, now) in moves.iter_mut() {
-            bytes.copy_within(*start as usize..(*start + *len) as usize, to as usize);
+            bytes.copy_within(idx(*start)..idx(*start + *len), idx(to));
             *now = to;
             to += *len;
         }
-        bytes.truncate(to as usize);
+        bytes.truncate(idx(to));
         *holes = 0;
     }
 
@@ -876,7 +877,7 @@ impl Walker {
             join(path, root, dir.as_bytes());
             path.push(0);
             let c = CStr::from_bytes_with_nul(path.as_slice())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             let fd = match visit(c, dir.as_str(), core::mem::take(&mut first))? {
                 Visit::Skip => continue,
                 Visit::List(Some(fd)) => fd,
@@ -1125,12 +1126,13 @@ impl Inotify {
                     grown.error = Some(io::Error::other("missing directory or descriptor after watch walk"));
                     break;
                 };
-                let name = dir.as_bytes();
-                if let Err(error) = names.reserve(name.len()) {
-                    grown.error = Some(error);
-                    break;
-                }
-                let span = names.push(name);
+                let span = match names.push(&[], dir.as_bytes()) {
+                    Ok(span) => span,
+                    Err(error) => {
+                        grown.error = Some(error);
+                        break;
+                    }
+                };
                 if let Some(was) = dirs.insert(wd, span) {
                     names.free(was);
                 }
@@ -1200,8 +1202,7 @@ impl Inotify {
                         return Err(error);
                     }
                 };
-                names.reserve(rel.len())?;
-                let span = names.push(rel.as_bytes());
+                let span = names.push(&[], rel.as_bytes())?;
                 if let Some(was) = dirs.insert(wd, span) {
                     names.free(was);
                 }
@@ -1235,7 +1236,7 @@ impl Inotify {
             let wd = i32::from_ne_bytes([a, b, c, d]);
             let mask = u32::from_ne_bytes([e, f, g, h]);
             let len = u32::from_ne_bytes([i, j, k, l]);
-            let Some(end) = HEAD.checked_add(len as usize) else {
+            let Some(end) = HEAD.checked_add(idx(len)) else {
                 *lost = true;
                 return;
             };
@@ -1341,7 +1342,7 @@ mod tests {
                     theirs.remove(&key);
                 } else {
                     let name = format!("dir/{step}/{}", "x".repeat(rng.below(40) as usize));
-                    if let Some(span) = ours.insert(key, strings.push(name.as_bytes())) {
+                    if let Some(span) = ours.insert(key, strings.push(&[], name.as_bytes()).unwrap()) {
                         strings.free(span);
                     }
                     theirs.insert(key, name);

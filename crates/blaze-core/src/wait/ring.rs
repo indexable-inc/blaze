@@ -28,6 +28,7 @@
 //! launches is told so (`wait/choice.rs`), and a blaze there waits with direct system calls
 //! (`wait/direct.rs`); a process not told so that meets the filter fails here, naming it.
 
+use blaze_own::blaze_int::idx;
 use blaze_sys::{Errno, Fd, Timespec, linux, posix::{proc, signal::siginfo_t, types::pid_t}};
 use core::ffi::{c_int, c_short};
 use std::{
@@ -41,6 +42,7 @@ use std::{
     time::Duration,
 };
 
+use crate::uring::kernel_addr;
 use super::{
     CallError, Clock, Deadline, Monotonic, Once, WaitError, Waited,
     direct::monotonic,
@@ -82,7 +84,6 @@ const LETTING_GO: Duration = Duration::from_secs(5);
 const REGION: usize = 4096;
 const MASK_AT: usize = 64;
 
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, read by the kernel")]
 #[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel reads, not Rust")]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -103,7 +104,6 @@ struct Sqe {
     pad: u64,
 }
 
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, read by the kernel")]
 #[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel reads, not Rust")]
 #[repr(C)]
 struct Cqe {
@@ -149,16 +149,6 @@ impl Drop for Map {
         // SAFETY: the mapping is owned by this Map and no user accesses it after drop.
         _ = unsafe { linux::munmap(self.at, self.len) };
     }
-}
-
-/// Converts a kernel ring offset/index (`u32`) to `usize` without `as` casts.
-fn u32_usize(value: u32) -> usize {
-    usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-/// Converts a pointer address to the 64-bit field used by the kernel ABI.
-fn ptr_u64<T>(pointer: *const T) -> u64 {
-    pointer as u64
 }
 
 /// How a waiting `io_uring_enter` passes its deadline and signal mask to the kernel, chosen once
@@ -276,9 +266,9 @@ impl WaitRing {
         })?;
         let (sq, cq) = (&params.sq_off, &params.cq_off);
         let extent = |offset: u32, count: u32, stride: usize| {
-            u32_usize(count)
+            idx(count)
                 .checked_mul(stride)
-                .and_then(|bytes| u32_usize(offset).checked_add(bytes))
+                .and_then(|bytes| idx(offset).checked_add(bytes))
                 .filter(|&len| isize::try_from(len).is_ok())
                 .ok_or_else(|| io::Error::other("wait ring: mapping size overflow"))
         };
@@ -290,10 +280,10 @@ impl WaitRing {
         let sqe_map =
             Map::new(fd.fd().raw(), sqe_len, OFF_SQES)
                 .map_err(|error| refused("mapping its requests", error))?;
-        let array: *mut u32 = rings.at(u32_usize(sq.array))?;
+        let array: *mut u32 = rings.at(idx(sq.array))?;
         for index in 0..params.sq_entries {
             // SAFETY: the kernel's array has `sq_entries` slots in `rings`, not yet read by it.
-            unsafe { array.add(u32_usize(index)).write(index) };
+            unsafe { array.add(idx(index)).write(index) };
         }
         let arg = if force_arg == Some(WaitArgKind::Inline) {
             WaitArg::Inline
@@ -307,19 +297,19 @@ impl WaitRing {
             // SAFETY: as above; the kernel reads it at each waiting enter.
             unsafe {
                 wait.write(linux::RegWait {
-                    sigmask: ptr_u64(mask),
+                    sigmask: kernel_addr(mask),
                     sigmask_sz: KERNEL_SIGSET,
                     ..linux::RegWait::ZERO
                 });
             };
             let mut desc = linux::RegionDesc {
-                user_addr: ptr_u64(region.at.as_ptr()),
-                size: u64::try_from(REGION).unwrap_or(0),
+                user_addr: kernel_addr(region.at.as_ptr()),
+                size: crate::wide_len(REGION),
                 flags: linux::MEM_REGION_TYPE_USER,
                 ..linux::RegionDesc::default()
             };
             let reg = linux::MemRegionReg {
-                region_uptr: ptr_u64(&mut desc as *mut linux::RegionDesc),
+                region_uptr: kernel_addr(core::ptr::addr_of_mut!(desc)),
                 flags: linux::MEM_REGION_REG_WAIT_ARG,
                 resv: [0; 2],
             };
@@ -348,22 +338,22 @@ impl WaitRing {
             |error| refused("enabling it", io::Error::from_raw_os_error(i32::from(error.raw()))),
         )?;
         // SAFETY: the kernel put each ring's mask, a `u32` it never changes, at its offset.
-        let sq_mask = unsafe { *rings.at::<u32>(u32_usize(sq.ring_mask))? };
+        let sq_mask = unsafe { *rings.at::<u32>(idx(sq.ring_mask))? };
         // SAFETY: as above.
-        let cq_mask = unsafe { *rings.at::<u32>(u32_usize(cq.ring_mask))? };
+        let cq_mask = unsafe { *rings.at::<u32>(idx(cq.ring_mask))? };
         if sq_mask.checked_add(1) != Some(params.sq_entries) || cq_mask.checked_add(1) != Some(params.cq_entries) {
             return Err(io::Error::other("wait ring: masks disagree with entry counts"));
         }
         Ok(WaitRing {
-            sq_head: rings.at::<AtomicU32>(u32_usize(sq.head))?.cast_const(),
-            sq_tail: rings.at::<AtomicU32>(u32_usize(sq.tail))?.cast_const(),
+            sq_head: rings.at::<AtomicU32>(idx(sq.head))?.cast_const(),
+            sq_tail: rings.at::<AtomicU32>(idx(sq.tail))?.cast_const(),
             sq_mask,
             sq_entries: params.sq_entries,
             sqes: sqe_map.at::<Sqe>(0)?,
-            cq_head: rings.at::<AtomicU32>(u32_usize(cq.head))?.cast_const(),
-            cq_tail: rings.at::<AtomicU32>(u32_usize(cq.tail))?.cast_const(),
+            cq_head: rings.at::<AtomicU32>(idx(cq.head))?.cast_const(),
+            cq_tail: rings.at::<AtomicU32>(idx(cq.tail))?.cast_const(),
             cq_mask,
-            cqes: rings.at::<Cqe>(u32_usize(cq.cqes))?.cast_const(),
+            cqes: rings.at::<Cqe>(idx(cq.cqes))?.cast_const(),
             tail: 0,
             arg,
             info: Box::new_in(siginfo_t::ZERO, Global), // alloc: once per thread's ring.
@@ -383,7 +373,7 @@ impl WaitRing {
             return false;
         }
         // SAFETY: masked below `sq_entries`; a slot past the kernel's tail is not the kernel's.
-        unsafe { self.sqes.add(u32_usize(self.tail & self.sq_mask)).write(sqe) };
+        unsafe { self.sqes.add(idx(self.tail & self.sq_mask)).write(sqe) };
         self.tail = self.tail.wrapping_add(1);
         // SAFETY: only this thread writes the tail; the release publishes the request.
         unsafe { (*self.sq_tail).store(self.tail, Ordering::Release) };
@@ -457,7 +447,7 @@ impl WaitRing {
             // SAFETY: masked below the completion ring's entries; posted (the acquire above)
             // and not reused until the head moves past it.
             let Cqe { user_data, res, .. } =
-                unsafe { self.cqes.add(u32_usize(head & self.cq_mask)).read() };
+                unsafe { self.cqes.add(idx(head & self.cq_mask)).read() };
             if user_data == target {
                 waited = Some(res);
             }
@@ -577,7 +567,7 @@ impl WaitRing {
         let sqe = Sqe {
             opcode: OP_FUTEX_WAIT,
             fd: flags,
-            addr: ptr_u64(word),
+            addr: kernel_addr(word),
             off: u64::from(expected),
             addr3: FUTEX_ANY,
             ..Sqe::default()
@@ -596,7 +586,7 @@ impl WaitRing {
         let sqe = Sqe {
             opcode: OP_FUTEX_WAKE,
             fd: FUTEX2_U32_PRIVATE,
-            addr: ptr_u64(word.as_ptr()),
+            addr: kernel_addr(word.as_ptr()),
             off: 1,
             addr3: FUTEX_ANY,
             user_data: WAKE,
@@ -629,7 +619,7 @@ impl WaitRing {
             len: proc::P_PID,
             fd: pid,
             file_index: u32::from_ne_bytes(options.to_ne_bytes()),
-            off: ptr_u64(&mut *self.info as *mut siginfo_t),
+            off: kernel_addr(core::ptr::addr_of_mut!(*self.info)),
             ..Sqe::default()
         };
         match self.wait_for(what, sqe, deadline, clock)? {
@@ -676,7 +666,7 @@ impl WaitRing {
         *self.sleep = Timespec::from_duration(at);
         let sqe = Sqe {
             opcode: OP_TIMEOUT,
-            addr: ptr_u64(&*self.sleep as *const Timespec),
+            addr: kernel_addr(&*self.sleep),
             len: 1,
             op_flags: TIMEOUT_ABS,
             ..Sqe::default()

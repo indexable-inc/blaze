@@ -326,7 +326,7 @@ fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
     let kq = unsafe { OwnedFd::from_raw_fd(made.into_raw()) };
     crate::net::set_cloexec(kq.as_raw_fd())?;
     let change = Kevent {
-        ident: usize::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+        ident: usize::try_from(pid).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?,
         filter: Filter::PROC,
         flags: KeventFlags::ADD | KeventFlags::ONESHOT,
         fflags: NoteFlags::EXIT,

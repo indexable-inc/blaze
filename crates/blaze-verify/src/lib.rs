@@ -26,6 +26,13 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+
+/// Keep scratch storage paired with its release capability across early returns.
+fn scratch_vec<'a, T>(alloc: Alloc<'a>) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a> {
+    LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc))
+}
+
 pub mod codedb;
 pub mod hint;
 pub mod ir;

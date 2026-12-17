@@ -301,7 +301,7 @@ impl<H: Send + Sync + 'static> Table<H> {
         owned.files.retain(|(kept, _, _), _| !kept.is_under(name));
         let gone = before - owned.files.len();
         drop(owned);
-        self.closed.fetch_add(gone as u64, Ordering::Relaxed);
+        self.closed.fetch_add(crate::wide_len(gone), Ordering::Relaxed);
     }
 
     /// Descriptors let go since the table was made.

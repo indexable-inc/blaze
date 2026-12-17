@@ -630,7 +630,9 @@ fn c_string(path: &Path, into: &mut Vec<u8>) -> io::Result<()> {
 fn realpath(path: &[u8], out: &mut PathBuf) -> io::Result<()> {
     let path = CStr::from_bytes_with_nul(path)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let mut resolved = [0u8; proc::PATH_MAX as usize];
+    // Darwin's realpath has no length argument. Keep the stack buffer tied to its ABI.
+    const { assert!(proc::PATH_MAX == 1024); }
+    let mut resolved = [0u8; 1024];
     // SAFETY: a NUL-terminated path, and a buffer of `PATH_MAX` bytes, the most realpath
     // writes.
     let got = unsafe { proc::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };

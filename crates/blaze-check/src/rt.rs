@@ -157,7 +157,7 @@ impl Thread {
     }
 }
 
-const _: () = assert!(MAX_THREADS <= u32::BITS as usize, "`Thread::behind` holds a bit a thread");
+const _: () = assert!(MAX_THREADS <= core::mem::size_of::<u32>() * 8, "`Thread::behind` holds a bit a thread");
 
 /// The threads in `threads` that can run, now or after their yield, a bit each.
 fn can_run(threads: &[Thread]) -> u32 {
@@ -302,7 +302,7 @@ impl Runtime {
     }
 
     fn object_mut(&mut self, obj: u32) -> Result<&mut Object, String> {
-        self.objects.get_mut(obj as usize).map(|entry| &mut entry.obj)
+        self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj)
             .ok_or_else(|| format!("blaze-check: unknown object {obj}"))
     }
 
@@ -318,21 +318,20 @@ impl Runtime {
     ) -> u32 {
         let raw = id.load(Relaxed);
         if raw >> INDEX_BITS == self.epoch {
-            let encoded = (raw & ((1 << INDEX_BITS) - 1)) as u32;
-            if let Some(index) = encoded.checked_sub(1) {
-                return index;
-            }
-            crate::fail("blaze-check: malformed object id");
+            let encoded = raw & ((1 << INDEX_BITS) - 1);
+            return match u32::try_from(encoded) {
+                Ok(0) | Err(_) => crate::fail("blaze-check: malformed object id"),
+                Ok(index) => index - 1,
+            };
         }
         let obj = make(self);
-        let index = self.objects.len();
-        if index >= (1 << INDEX_BITS) - 1 {
-            crate::fail("blaze-check: more than 2^24 objects in one execution");
-        }
+        let index = match u32::try_from(self.objects.len()) {
+            Ok(index) if index < (1 << INDEX_BITS) - 1 => index,
+            Ok(_) | Err(_) => crate::fail("blaze-check: more than 2^24 objects in one execution"),
+        };
         self.objects.push(Entry { obj, last: None });
-        id.store(self.epoch << INDEX_BITS | (index as u64 + 1), Relaxed);
-        // The 24-bit object limit above bounds this conversion.
-        index as u32
+        id.store(self.epoch << INDEX_BITS | (u64::from(index) + 1), Relaxed);
+        index
     }
 
     pub(crate) fn note(&mut self, at: At, what: &'static str) {
@@ -384,7 +383,7 @@ impl Runtime {
         for (thread, th) in self.threads.iter().enumerate() {
             let Some(op) = th.op else { continue };
             for obj in op.objects() {
-                let entry = self.objects.get(obj as usize)
+                let entry = self.objects.get(crate::index(obj))
                     .ok_or_else(|| format!("blaze-check: unknown scheduled object {obj}"))?;
                 let Some(access) = entry.last else { continue };
                 let last = self.backtracked.get_mut(thread).ok_or("too many threads")?;
@@ -392,7 +391,7 @@ impl Runtime {
                     && !access.dpor.le(&th.dpor)
                 {
                     *last = access.point;
-                    self.path.backtrack((access.point - 1) as usize, thread);
+                    self.path.backtrack(crate::index(access.point - 1), thread);
                 }
             }
         }
@@ -438,7 +437,7 @@ impl Runtime {
         };
         self.active = Some(next);
         self.safe_point = u32::try_from(self.path.pos())
-            .map_err(|_| String::from("blaze-check: DPOR schedule position exhausted"))?;
+            .map_err(|error| format!("blaze-check: DPOR schedule position exhausted: {error}"))?;
         self.record_access(next)?;
         if let Some(previous) = current {
             let th = self.thread_mut(previous)?;
@@ -462,14 +461,14 @@ impl Runtime {
             // Serialize reads conservatively too. Otherwise the last load can
             // hide another thread's concurrent load from a subsequent writer.
             for obj in op.objects() {
-                if let Some(access) = self.objects.get(obj as usize).ok_or("unknown DPOR object")?.last {
+                if let Some(access) = self.objects.get(crate::index(obj)).ok_or("unknown DPOR object")?.last {
                     th.dpor.join(&access.dpor);
                 }
             }
             th.dpor.tick(next);
             let access = Access { point: self.safe_point, dpor: th.dpor };
             for obj in op.objects() {
-                self.objects.get_mut(obj as usize).ok_or("unknown DPOR object")?.last = Some(access);
+                self.objects.get_mut(crate::index(obj)).ok_or("unknown DPOR object")?.last = Some(access);
             }
         }
         Ok(())

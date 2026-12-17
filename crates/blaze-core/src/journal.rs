@@ -6,6 +6,8 @@
 
 use core::fmt;
 
+use blaze_own::LenIdx as _;
+
 #[cfg(any(windows, test))]
 pub(crate) mod barrier;
 
@@ -77,8 +79,8 @@ impl Names {
             starts.is_empty() == bytes.is_empty()
                 && starts.first().map_or(true, |it| *it == 0)
                 && starts.iter().enumerate().all(|(at, &start)| {
-                    let end = starts.get(at + 1).map_or(bytes.len(), |&it| it as usize);
-                    let name = bytes.get(start as usize..end).unwrap_or_default();
+                    let end = starts.get(at + 1).map_or(bytes.len(), |&it| it.to_usize());
+                    let name = bytes.get(start.to_usize()..end).unwrap_or_default();
                     name.split_last().is_some_and(|(nul, name)| {
                         *nul == 0
                             && core::str::from_utf8(name)
@@ -145,7 +147,7 @@ impl Names {
             return b"\0";
         }
         let offset = |i: usize| match self.starts.get(i) {
-            Some(&start) => start as usize,
+            Some(&start) => start.to_usize(),
             None => self.wide.get(i - self.starts.len()).copied().unwrap_or(self.bytes.len()),
         };
         let start = offset(at);
@@ -358,7 +360,7 @@ impl Cursor {
 /// Why changes under a directory are not all named: whoever watches looks at that subtree
 /// again (its stamps, and the entries of each directory whose stamp moved), and nothing else;
 /// for [`Lost::Unnamed`], only the directory's own entries.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Lost {
     /// The system keeps no journal across a restart (Linux): what changed since the cursor
     /// is not known.

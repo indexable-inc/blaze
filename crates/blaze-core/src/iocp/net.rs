@@ -81,7 +81,7 @@ fn stream(family: u16) -> io::Result<OwnedSocket> {
         return Err(last());
     }
     // SAFETY: the socket just made, owned from here.
-    Ok(unsafe { OwnedSocket::from_raw_socket(socket.raw() as u64) })
+    Ok(unsafe { OwnedSocket::from_raw_socket(crate::wide_len(socket.raw())) })
 }
 
 /// An address as Winsock takes one.
@@ -327,7 +327,7 @@ fn set<T>(socket: &OwnedSocket, level: i32, name: i32, value: &T) -> io::Result<
     let len = i32::try_from(size_of::<T>()).map_err(io::Error::other)?;
     // SAFETY: an open socket and a value of the size given.
     let set = unsafe {
-        setsockopt(raw(socket), level, name, (value as *const T).cast(), len)
+        setsockopt(raw(socket), level, name, (&raw const *value).cast(), len)
     };
     match set {
         0 => Ok(()),

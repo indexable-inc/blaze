@@ -582,7 +582,7 @@ pub fn every_cut<E>(
     for moment in &moments {
         cuts = cuts.saturating_add(count(moment)?);
     }
-    if cuts > sweep.cap as u128 {
+    if cuts > u128::from(crate::wide_len(sweep.cap)) {
         return Err(Refused::TooMany { points: cuts, cap: sweep.cap });
     }
     let mut seen: Vec<AfterCrash> = Vec::new_in(Global);
@@ -687,7 +687,7 @@ fn closed_tuples(moment: &Moment, names: Option<u64>) -> Result<Vec<Vec<(usize, 
     let mut tuples: u128 = 1;
     for (_, file) in &disk.files {
         // Count before allocating the quadratic list, including for a single long log.
-        let all = file.ops.len() as u128;
+        let all = u128::from(crate::wide_len(file.ops.len()));
         tuples = tuples.saturating_mul((all + 1) * (all + 2) / 2);
     }
     if tuples > TUPLES_MOST {
@@ -756,7 +756,7 @@ fn tear_count(file: &SimFile, kept: usize, upto: usize) -> u128 {
         let count = sectors(len);
         // The lengths with as many sectors as `len`: up to the end of its last sector.
         let last = count.saturating_mul(SECTOR).min(high).max(len);
-        let lengths = (last - len + 1) as u128;
+        let lengths = u128::from(crate::wide_len(last - len)) + 1;
         let each = if count >= 127 { u128::MAX } else { 1u128 << count };
         total = total.saturating_add(lengths.saturating_mul(each));
         if total == u128::MAX || last == high {
@@ -772,7 +772,7 @@ fn count(moment: &Moment) -> Result<u128, Refused> {
     let mut total: u128 = 0;
     for (tuples, sets) in groups(moment)? {
         for cut in tuples {
-            let mut points = sets.len() as u128;
+            let mut points = u128::from(crate::wide_len(sets.len()));
             for ((_, file), (kept, upto)) in moment.disk.files.iter().zip(&cut) {
                 points = points.saturating_mul(tear_count(file, *kept, *upto));
             }

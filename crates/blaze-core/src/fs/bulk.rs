@@ -250,7 +250,8 @@ pub(crate) fn each_fd(
         }
         let mut rest: &[u8] = buffer;
         for _ in 0..count {
-            let len = Fields { entry: rest, at: 0 }.u32().map(|len| len as usize);
+            let len = Fields { entry: rest, at: 0 }.u32()
+                .map(usize::try_from).transpose().map_err(io::Error::other)?;
             let packed = len
                 .filter(|&len| len >= 4 && len <= rest.len() && len % 4 == 0)
                 .map(|len| rest.split_at(len));

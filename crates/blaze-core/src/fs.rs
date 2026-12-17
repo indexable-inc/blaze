@@ -90,7 +90,7 @@ fn with_c_path<R>(path: &Path, f: impl FnOnce(&core::ffi::CStr) -> io::Result<R>
         bytes.extend_from_slice(path.as_os_str().as_bytes());
         bytes.push(0);
         let path = core::ffi::CStr::from_bytes_with_nul(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         f(path)
     })
 }
@@ -417,17 +417,12 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// Up to `len` bytes of the already-opened `file` from `at`, fewer only at its end.
-/// Reads directly into uninitialized spare capacity via `pread` (zero `memset(0)` on Unix).
-pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Result<Vec<u8>> {
-    // alloc: the read's payload (uninitialized until kernel `pread` fills it).
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
-    let spare = bytes.spare_capacity_mut().get_mut(..len).ok_or_else(|| io::Error::other("short read buffer"))?;
+/// Initialize a prefix of the caller's spare capacity, stopping only at EOF or a full buffer.
+fn read_spare_at(file: &std::fs::File, spare: &mut [core::mem::MaybeUninit<u8>], at: u64) -> io::Result<usize> {
     let mut filled = 0;
-    while filled < len {
+    while filled < spare.len() {
         let pos = at
-            .checked_add(filled as u64)
+            .checked_add(crate::wide_len(filled))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"))?;
         let dst = spare.get_mut(filled..).ok_or_else(|| io::Error::other("invalid read cursor"))?;
         let n = beneath::read_at_uninit(file, dst, pos)?;
@@ -436,6 +431,17 @@ pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Res
         }
         filled += n;
     }
+    Ok(filled)
+}
+
+/// Up to `len` bytes of the already-opened `file` from `at`, fewer only at its end.
+/// Reads directly into uninitialized spare capacity via `pread` (zero `memset(0)` on Unix).
+pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Result<Vec<u8>> {
+    // alloc: the read's payload (uninitialized until kernel `pread` fills it).
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    let spare = bytes.spare_capacity_mut().get_mut(..len).ok_or_else(|| io::Error::other("short read buffer"))?;
+    let filled = read_spare_at(file, spare, at)?;
     // SAFETY: each read initialized its returned prefix of the remaining spare capacity.
     #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes within reserved capacity `len`")]
     unsafe {
@@ -462,7 +468,7 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
 /// The payload and its growth probe must both fit in the destination.
 fn whole_read_len(stated: u64) -> Option<usize> {
     match usize::try_from(stated.checked_add(1)?) {
-        Ok(asked) if asked <= isize::MAX as usize => Some(asked),
+        Ok(asked) if isize::try_from(asked).is_ok() => Some(asked),
         Ok(_) | Err(_) => None,
     }
 }
@@ -479,9 +485,9 @@ fn read_stated<T>(
     };
     let mut filled = 0;
     while filled < into.len() {
-        let count = (into.len() - filled).min(i32::MAX as usize);
+        let count = (into.len() - filled).min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
         let dst = into.get_mut(filled..filled + count).ok_or_else(|| io::Error::other("short read buffer"))?;
-        let n = read_at(dst, filled as u64)?;
+        let n = read_at(dst, crate::wide_len(filled))?;
         if n == 0 {
             break;
         }
@@ -490,7 +496,7 @@ fn read_stated<T>(
         }
         filled += n;
     }
-    let read = filled as u64;
+    let read = crate::wide_len(filled);
     if read != stated {
         return Ok(LentRead::Moved { stated, read });
     }
@@ -751,8 +757,8 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     };
     // What both hold: a range past either's end is no page of `like` to ask about or no byte
     // of `file` to read.
-    let len = like.metadata()?.len().min(file.metadata()?.len());
-    let Ok(len) = usize::try_from(len) else {
+    let common = like.metadata()?.len().min(file.metadata()?.len());
+    let Ok(len) = usize::try_from(common) else {
         return Err(io::Error::other("a file longer than this machine's address space"));
     };
     if len == 0 {
@@ -770,8 +776,9 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     let asked = unsafe { sys_io::mincore(at, len, &mut held) }
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
     // SAFETY: the mapping made above, whole, used by nothing after this.
-    let _ = unsafe { sys_io::munmap(at, len) };
-    asked?;
+    let unmapped = unsafe { sys_io::munmap(at, len) }
+        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())));
+    asked.and(unmapped)?;
     // Each run of pages the cache holds, asked for in `file`, inside `like`'s data extents
     // only: a hole of `like` is a hole of its clone, which reads as zeros with no read of the
     // device, so a read-ahead of it only fills the cache with zero pages. Measured
@@ -779,7 +786,7 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
     // read ahead 158 MB, the whole file, of which 134 MB are its two 64 MiB reserves of
     // zeros, holes on the disk. Bounded: one turn a page of the data, and one an extent.
     let mut bytes = 0u64;
-    data_extents(&like, len as u64, |data, hole| {
+    data_extents(&like, common, |data, hole| {
         let data = usize::try_from(data).map_err(io::Error::other)?;
         let hole = usize::try_from(hole).map_err(io::Error::other)?;
         let (mut next, end) = (data / page, crate::chunks_for(hole, page).min(held.len()));
@@ -797,8 +804,8 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
             }
             let from = (first * page).max(data);
             let to = next.saturating_mul(page).min(hole);
-            let run = ((to - from) as u64).min(most - bytes);
-            read_advise_fd(&file, from as u64, run)?;
+            let run = crate::wide_len(to - from).min(most - bytes);
+            read_advise_fd(&file, crate::wide_len(from), run)?;
             bytes += run;
         }
         Ok(())
@@ -1033,9 +1040,9 @@ pub(crate) fn swap(a: &Path, b: &Path) -> io::Result<()> {
         bytes.push(0);
         let (a_bytes, b_bytes) = bytes.split_at(split);
         let ca = core::ffi::CStr::from_bytes_with_nul(a_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let cb = core::ffi::CStr::from_bytes_with_nul(b_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         sys_proc::rename_at_ex(
             sys_io::CWD,
             blaze_sys::Path::new(ca),
@@ -1104,7 +1111,7 @@ pub(crate) fn write_many_fd(file: &File, at: u64, chunks: &[Vec<u8>]) -> io::Res
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(mut wrote) => {
                 interrupted = 0;
-                total += wrote as u64;
+                total += crate::wide_len(wrote);
                 while wrote > 0 {
                     let rem = chunks.get(chunk_idx).and_then(|chunk| chunk.len().checked_sub(chunk_off))
                         .ok_or_else(|| io::Error::other("pwritev exceeded source"))?;
@@ -1200,11 +1207,11 @@ pub(crate) fn read_into(
     let (mut read, mut interrupted) = (0, 0);
     while read < into.len() {
         let dst = into.get_mut(read..).ok_or_else(|| io::Error::other("invalid read cursor"))?;
-        match read_at(file, dst, at + read as u64) {
+        match read_at(file, dst, at + crate::wide_len(read)) {
             Ok(0) => break,
             Ok(n) => {
                 read += n;
-                if cache == crate::Cache::Bypassed && read as u64 % crate::DIRECT_ALIGN != 0 {
+                if cache == crate::Cache::Bypassed && crate::wide_len(read) % crate::DIRECT_ALIGN != 0 {
                     break;
                 }
             }
@@ -1225,7 +1232,7 @@ pub(crate) fn write_from(file: &std::fs::File, from: &[u8], at: u64) -> io::Resu
     let (mut done, mut interrupted) = (0, 0);
     while done < from.len() {
         let src = from.get(done..).ok_or_else(|| io::Error::other("invalid write cursor"))?;
-        match write_at_once(file, src, at + done as u64) {
+        match write_at_once(file, src, at + crate::wide_len(done)) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(n) => done += n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted && interrupted < INTERRUPTS => {
@@ -1705,7 +1712,7 @@ fn copy_extent(from: &File, to: &File, data: u64, hole: u64) -> io::Result<u64> 
                     "it ended at {at}, inside data that ran to {hole}: it was cut while it was copied"
                 )));
             }
-            Ok(copied) => (at, interrupted) = (at + copied as u64, 0),
+            Ok(copied) => (at, interrupted) = (at + crate::wide_len(copied), 0),
             Err(blaze_sys::Errno::Intr) if interrupted < linux::INTERRUPTS_MOST => interrupted += 1,
             Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
         }
@@ -1751,7 +1758,7 @@ fn copy_extent(
             scratch.set_len(read);
         }
         to.write_all_at(scratch, at)?;
-        at += read as u64;
+        at += crate::wide_len(read);
     }
     Ok(hole - data)
 }
@@ -1786,9 +1793,9 @@ pub(crate) fn volume_of(path: &Path) -> String {
             #[cfg(target_os = "linux")]
             let dev = meta.dev();
             #[cfg(not(target_os = "linux"))]
-            let dev = (meta.dev() & u64::from(u32::MAX)) as u32;
+            let [a, b, c, d, ..] = meta.dev().to_le_bytes();
             #[cfg(not(target_os = "linux"))]
-            let dev = i32::from_ne_bytes(dev.to_ne_bytes());
+            let dev = i32::from_le_bytes([a, b, c, d]);
             format!("device {}:{}", major(dev), minor(dev))
         }
         Err(error) => format!("device unknown: {error}"),
@@ -1812,7 +1819,7 @@ fn file_system(stat: &sys_proc::statfs) -> String {
 #[cfg(target_os = "linux")]
 fn file_system(stat: &sys_proc::statfs) -> String {
     // `f_type`'s magic numbers, of `linux/magic.h`.
-    let magic = (stat.kind & i64::from(u32::MAX)) as u32;
+    let magic = stat.kind & i64::from(u32::MAX);
     let name = match magic {
         0x9123_683e => "btrfs",
         0x5846_5342 => "xfs",

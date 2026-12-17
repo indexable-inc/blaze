@@ -78,7 +78,7 @@ impl Cgroup {
         write!(path, "/blaze-{}-{n}", blaze_sys::posix::thread::getpid())?;
         path.extend_from_slice(PROCS);
         let path = CString::from_vec_with_nul(path)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a cgroup path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let at = Path::new(OsStr::from_bytes(path.as_bytes_with_nul().strip_suffix(PROCS)
             .ok_or(io::ErrorKind::InvalidInput)?));
         if let Err(error) = std::fs::create_dir(at) {

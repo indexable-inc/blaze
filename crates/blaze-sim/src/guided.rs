@@ -41,6 +41,7 @@
 
 use blaze_rng::SplitMix64;
 
+use crate::board::{at as words, u64_of as count_of};
 #[cfg(test)]
 use crate::search::Phase;
 use crate::search::{Config, Ended, Next, Passed, Proposal, Search, Verdict};
@@ -694,17 +695,18 @@ impl<'m> Guided<'m> {
         // Every loaded tape must get a replay before this phase can pass.
         let cap = self.config.corpus_tapes.min(self.config.cases);
         let count = reader.take()?;
-        let Some(count) = u32::try_from(count).ok().filter(|&tapes| tapes <= cap) else {
+        if count > u64::from(cap) {
             return Err(CorpusError::TooManyTapes { count, cap });
-        };
+        }
+        let count = blaze_own::low_u32(count);
         let most = self.config.tape_choices.min(self.config.most_choices);
         for tape in 0..count {
             let len = reader.take()?;
-            let Some(len) = u32::try_from(len).ok().filter(|&choices| choices <= most) else {
+            if len > u64::from(most) {
                 return Err(CorpusError::TapeTooLong { tape, len, cap: most });
-            };
+            }
             let base = self.layout.slot_words * words(tape);
-            let len = words(len);
+            let len = words(blaze_own::low_u32(len));
             let slot = self.corpus.get_mut(base..base + 1 + 2 * len)
                 .and_then(|slot| slot.split_first_mut())
                 .ok_or(CorpusError::TapeTooLong { tape, len: count_of(len), cap: most })?;
@@ -894,13 +896,11 @@ struct Words<'b> {
 
 impl Words<'_> {
     fn take(&mut self) -> Result<u64, CorpusError> {
-        let word = self
-            .bytes
-            .get(self.at..self.at + 8)
-            .and_then(|word| <[u8; 8]>::try_from(word).ok())
-            .ok_or(CorpusError::Cut { at: self.at, len: self.bytes.len() })?;
+        let Some(&[a, b, c, d, e, f, g, h]) = self.bytes.get(self.at..self.at + 8) else {
+            return Err(CorpusError::Cut { at: self.at, len: self.bytes.len() });
+        };
         self.at += 8;
-        Ok(u64::from_le_bytes(word))
+        Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
     }
 }
 
@@ -917,22 +917,4 @@ fn put(out: &mut [u8], at: &mut usize, word: u64) -> Result<(), CorpusError> {
 /// Below `n`, drawn from `rng`.
 fn below(rng: &mut SplitMix64, n: u32) -> u32 {
     u32::try_from(rng.below(u64::from(n))).unwrap_or(n.saturating_sub(1))
-}
-
-/// A `u32` bound as a count of words.
-#[expect(
-    blaze::as_cast,
-    reason = "a `usize` holds every `u32` on every target blaze builds for"
-)]
-fn words(n: u32) -> usize {
-    n as usize
-}
-
-/// A count of words or choices as a `u64`.
-#[expect(
-    blaze::as_cast,
-    reason = "a `usize` widens exactly to `u64` on every target blaze builds for"
-)]
-fn count_of(len: usize) -> u64 {
-    len as u64
 }

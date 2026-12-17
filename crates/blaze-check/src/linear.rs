@@ -76,7 +76,7 @@ impl<S: Spec> Log<S> {
     fn complete(&self) -> Result<(), &'static str> {
         // Each published operation contributes two ticks. A pending call contributes
         // one, or two if its result is still being cloned for publication.
-        if self.events.len().checked_mul(2) != Some(self.clock as usize) {
+        if self.events.len().checked_mul(2) != Some(crate::index(self.clock)) {
             return Err("blaze-check: history has unfinished operations");
         }
         Ok(())
@@ -232,7 +232,7 @@ impl Hasher for Mix {
     }
 
     fn write_usize(&mut self, word: usize) {
-        self.write_u64(word as u64);
+        self.write_u64(u64::try_from(word).unwrap_or_else(|_| crate::fail("history hash word exceeds u64")));
     }
 }
 

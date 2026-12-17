@@ -58,6 +58,7 @@ pub const SPAWN_SOURCE: &[&[u8]] = &[
     include_bytes!("process/linked/run.rs"),
     include_bytes!("process/spawn.rs"),
     include_bytes!("process/spawn/streams.rs"),
+    include_bytes!("region_alloc.rs"),
     include_bytes!("uring.rs"),
     include_bytes!("uring/files.rs"),
     include_bytes!("uring/flight.rs"),
@@ -177,6 +178,9 @@ pub mod children {
 )]
 mod raw;
 pub mod reaped;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "the I/O drivers grow a single allocator block in place over reserved pages")]
+mod region_alloc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(
     unsafe_code,
@@ -1169,14 +1173,18 @@ pub const fn chunks_for(len: usize, chunk: usize) -> usize {
     }
 }
 
+/// Widen a native byte count or address into a driver word.
+#[blaze::pure]
+#[inline]
+const fn wide_len(n: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(n)
+}
+
 /// Both ends of a positional transfer must fit a signed file offset. In particular,
 /// an empty transfer must never pass the kernel's append or current-position sentinel.
 #[inline]
 pub fn valid_positional_span(at: u64, len: usize) -> bool {
-    u64::try_from(len)
-        .ok()
-        .and_then(|n| at.checked_add(n))
-        .is_some_and(|end| end <= i64::MAX as u64)
+    at.checked_add(wide_len(len)).is_some_and(|end| i64::try_from(end).is_ok())
 }
 
 /// Validate the entire gather write before any prefix reaches the file.

@@ -98,6 +98,34 @@
         "crates/blaze-sim/src/tape.rs",
         "crates/blaze-sim/src/text.rs"
       ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Migrated 26 internal vectors and removed 59 casts, including 22 in tests.",
+      "mechanism": "Moved six tape vectors, eight shrink, search and report vectors, four shape and flight vectors and eight test vectors to capability storage. Centralized the root allocator, removed the duplicate keep_lines buffer, parsed directly into outputs and made validation allocation-free. Preserved RecordIn, values_in, parse_in and AnyIn. Removed as_cast exemptions and cleaned up three board error mappings, three guided .ok() conversions and two ignored formatting results. Kept integer, tuple and AnyIn implementation generators and the exported plants!, points!, sim_kept!, broke! and kind_test! macros. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-sim/src/any_in/tests.rs",
+        "crates/blaze-sim/src/board.rs",
+        "crates/blaze-sim/src/check.rs",
+        "crates/blaze-sim/src/draw.rs",
+        "crates/blaze-sim/src/draw/tests.rs",
+        "crates/blaze-sim/src/edge_text/tests.rs",
+        "crates/blaze-sim/src/flight.rs",
+        "crates/blaze-sim/src/guided.rs",
+        "crates/blaze-sim/src/kept.rs",
+        "crates/blaze-sim/src/lib.rs",
+        "crates/blaze-sim/src/scaling.rs",
+        "crates/blaze-sim/src/scaling/tests.rs",
+        "crates/blaze-sim/src/search.rs",
+        "crates/blaze-sim/src/shape.rs",
+        "crates/blaze-sim/src/shape/tests.rs",
+        "crates/blaze-sim/src/shrink.rs",
+        "crates/blaze-sim/src/tape.rs",
+        "crates/blaze-sim/src/tests.rs",
+        "crates/blaze-sim/src/tests/search.rs",
+        "crates/blaze-sim/src/tests/tape.rs",
+        "crates/blaze-sim/src/text.rs"
+      ]
     }
   ],
   "open": [],
@@ -109,6 +137,7 @@
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 DPOR, quorum, replay, storage fault, scaling, and ordering defects (#3885).",
     "v4 PRIMITIVES replay bump requires refreshing 2 v1 sim-kept.tapes fixtures in blaze-engine and blaze-glob during the unified test sweep.",
-    "H312 safe-by-default audit hardened 21 simulation modules with zero Stage-0 traps (static review only)."
+    "H312 safe-by-default audit hardened 21 simulation modules with zero Stage-0 traps (static review only).",
+    "H373 migrated internal simulation storage and retained the public recording, parsing and generation interfaces."
   ]
 }

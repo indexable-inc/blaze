@@ -160,7 +160,7 @@ fn parse(content: &'static str) -> Result<(&'static str, u32, &'static str), Lin
     let (version, tape) = rest.split_once(' ').unwrap_or((rest, ""));
     let version = version_of(version)?;
     // Only whether it parses: the replay parses it again into the tape it hands the search.
-    text::parse_in(tape, crate::Root::default()).map_err(LineProblem::Tape)?;
+    text::validate(tape).map_err(LineProblem::Tape)?;
     Ok((test, version, tape))
 }
 
@@ -414,15 +414,12 @@ pub(crate) fn write_line_with(
 pub(crate) fn keep_lines(
     out: &mut impl fmt::Write,
     failed: &Failed,
+    values: &[u64],
     place: &str,
     at: &Location<'_>,
 ) -> fmt::Result {
-    // `RecordIn::values_in` and `text::print` take the tape as a list; the report's own list is
-    // inside `report_failed`, so the keep line reads the record once more.
-    let mut values = blaze_own::Vec::new_in(crate::Root::default());
-    failed.least.values_in(&mut values);
     write!(out, "\n{KEEP}")?;
-    match write_line(out, place, PRIMITIVES, &values, DATE_TO_FILL, &failed.failure.text) {
+    match write_line(out, place, PRIMITIVES, values, DATE_TO_FILL, &failed.failure.text) {
         Ok(()) => write!(
             out,
             "\n  add it to {FILE_NAME} beside the Cargo.toml of the crate holding {}, with today's date for {DATE_TO_FILL}, and replay it first with `blaze_sim::check_kept(config, blaze_sim::sim_kept!(), body)`",

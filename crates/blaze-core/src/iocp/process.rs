@@ -28,6 +28,7 @@ use std::{
     },
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Bool, Handle,
     foundation::{GENERIC_READ, GENERIC_WRITE, STATUS_COMMITMENT_LIMIT},
@@ -305,10 +306,11 @@ pub(super) fn resume(thread: OwnedHandle, job: &OwnedHandle) -> io::Result<()> {
 }
 
 /// The job's messages posted to `port` with `key` (at least [`KEY_JOB`]).
-pub(super) fn follow(job: &OwnedHandle, port: &Port, key: usize) -> io::Result<()> {
+pub(super) fn follow(job: &OwnedHandle, port: &Port, key: u64) -> io::Result<()> {
+    let key = usize::try_from(key).map_err(io::Error::other)?;
     debug_assert!(key >= KEY_JOB);
     let associate = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-        CompletionKey: key as *mut c_void,
+        CompletionKey: core::ptr::without_provenance_mut(key),
         CompletionPort: port.raw(),
     };
     // SAFETY: an open job, and information of the class named, of its size; the key is a
@@ -432,7 +434,7 @@ pub(super) fn pipe(inbound: bool, n: u64, which: &str) -> io::Result<(OwnedHandl
 
 /// The child's input where it is given none: the null device, as on Unix.
 fn nothing() -> io::Result<OwnedHandle> {
-    const NUL: [u16; 4] = [b'N' as u16, b'U' as u16, b'L' as u16, 0];
+    let nul = (*b"NUL\0").map(u16::from);
     let inherit = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
         lpSecurityDescriptor: core::ptr::null_mut(),
@@ -441,7 +443,7 @@ fn nothing() -> io::Result<OwnedHandle> {
     // SAFETY: a NUL-terminated name and attributes that outlive the call.
     let handle = unsafe {
         CreateFileW(
-            NUL.as_ptr(),
+            nul.as_ptr(),
             GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             &inherit,
@@ -481,7 +483,7 @@ impl Attributes {
             UpdateProcThreadAttribute(
                 attributes.list(),
                 0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST.to_usize(),
                 handles.as_ptr().cast(),
                 size_of_val(handles),
                 core::ptr::null_mut(),
@@ -609,7 +611,7 @@ impl Finish {
 
 /// The most memory (commit) everything in the job held at once.
 fn peak(job: &OwnedHandle) -> io::Result<u64> {
-    Ok(job_limits(job)?.PeakJobMemoryUsed as u64)
+    Ok(crate::wide_len(job_limits(job)?.PeakJobMemoryUsed))
 }
 
 fn job_limits(job: &OwnedHandle) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {

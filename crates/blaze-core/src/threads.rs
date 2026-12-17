@@ -141,8 +141,8 @@ pub(crate) mod tagged {
                     // Keep the OS cause even when the requested layout itself overflowed.
                     use std::{alloc::{Layout, handle_alloc_error}, io::Write as _};
                     let _ = writeln!(std::io::stderr(), "reserving driver tags: {error}");
-                    let layout = Layout::array::<Entry<T>>(MOST as usize)
-                        .unwrap_or_else(|_| Layout::new::<Entry<T>>());
+                    let count = usize::try_from(MOST).unwrap_or(usize::MAX);
+                    let layout = Layout::array::<Entry<T>>(count).unwrap_or_else(|_| Layout::new::<Entry<T>>());
                     handle_alloc_error(layout)
                 }
             };
@@ -1342,13 +1342,17 @@ fn require_valid_span(valid: bool) -> io::Result<()> {
     }
 }
 
+fn valid_part(part: &crate::ReadPart) -> bool {
+    usize::try_from(part.into.len).is_ok_and(|len| crate::valid_positional_span(part.at, len))
+}
+
 /// The parts of an [`Effect::ReadMany`] read through `kept`'s descriptors, each part's `got`
 /// set: a run of parts of one file, each at where the last ended, is one `preadv` on Unix. A
 /// part fails alone: its span refused, its file missing, or the call of its run failed.
 fn read_many(root: &Path, kept: &Descriptors, parts: &mut [crate::ReadPart], cache: crate::Cache) {
     let mut rest = parts;
     while let Some((part, tail)) = rest.split_first() {
-        if let Err(error) = require_valid_span(crate::valid_positional_span(part.at, part.into.len as usize)) {
+        if let Err(error) = require_valid_span(valid_part(part)) {
             let Some((part, tail)) = rest.split_first_mut() else { break };
             part.got = crate::Got::Failed(part_error(part, &error));
             rest = tail;
@@ -1357,9 +1361,7 @@ fn read_many(root: &Path, kept: &Descriptors, parts: &mut [crate::ReadPart], cac
         let mut count = 1;
         let mut next = part.at + u64::from(part.into.len);
         for other in tail.iter().take(RUN_MOST - 1) {
-            if other.file != part.file || other.at != next
-                || !crate::valid_positional_span(next, other.into.len as usize)
-            {
+            if other.file != part.file || other.at != next || !valid_part(other) {
                 break;
             }
             next += u64::from(other.into.len);
@@ -1417,10 +1419,10 @@ fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache:
         let read = read_stretch(&opened, stretch, spans, cache);
         match read {
             Ok(mut left) => {
-                for part in stretch.iter_mut() {
+                for (part, span) in stretch.iter_mut().zip(spans) {
                     let got = u32::try_from(left).unwrap_or(u32::MAX).min(part.into.len);
                     part.got = Got::Read(got);
-                    left -= got as usize;
+                    left = left.saturating_sub(span.len());
                 }
             }
             Err(error) => {
@@ -1516,7 +1518,7 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
                 span.with_mut(|bytes| fs::read_into(&opened, bytes, from, cache))
             })
             .map_err(|error| named(&file, &error))?;
-            let len = u32::try_from(read).map_err(|_| io::Error::other("read length exceeds u32"))?;
+            let len = u32::try_from(read).map_err(io::Error::other)?;
             Ok(Done::ReadInto { len })
         }
         Effect::ReadMany { mut parts, cache, priority, .. } => {

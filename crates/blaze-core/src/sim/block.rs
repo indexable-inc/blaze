@@ -37,9 +37,11 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_own::LenIdx as _;
 use blaze_rng::SplitMix64;
 
 use crate::planted::{Planted, Plants};
+use crate::wide_len;
 
 /// The most logical blocks a simulated device has: a table has a cap (rule bounded-progress).
 /// 4,096 blocks of at most 4 KiB is 16 MiB per image, two images: what a test may hold.
@@ -144,12 +146,12 @@ impl Shape {
 
     /// The device's bytes.
     pub const fn bytes(&self) -> u64 {
-        self.blocks.saturating_mul(self.logical as u64)
+        self.blocks.saturating_mul(blaze_radix::pack_32(0, self.logical))
     }
 
     /// The atomic unit's bytes.
     pub const fn unit(&self) -> u64 {
-        self.atomic as u64 * self.logical as u64
+        blaze_radix::pack_32(0, self.atomic) * blaze_radix::pack_32(0, self.logical)
     }
 
     /// A shape drawn by `below(n)` (a number under `n`): every field over its whole range, the
@@ -286,7 +288,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
             done: 0,
             seen,
             cached: Vec::new_in(alloc.clone()),
-            flight: Vec::with_capacity_in(shape.queue_depth as usize, alloc.clone()),
+            flight: Vec::with_capacity_in(shape.queue_depth.to_usize(), alloc.clone()),
             bad: shape.bad,
             next: 0,
             rng: SplitMix64::new(seed),
@@ -319,8 +321,8 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
     /// `bytes` handed to the device at byte `at`, in flight: [`SimBlock::complete_any`] or
     /// [`SimBlock::complete`] completes it. `fua`: durable once it completes.
     pub fn submit(&mut self, at: u64, bytes: &[u8], fua: bool) -> Result<Ticket, SimBlockError> {
-        let at = self.range(at, bytes.len() as u64)?.start;
-        if self.flight.len() >= self.shape.queue_depth as usize {
+        let at = self.range(at, wide_len(bytes.len()))?.start;
+        if self.flight.len() >= self.shape.queue_depth.to_usize() {
             return Err(SimBlockError::QueueFull { queue_depth: self.shape.queue_depth });
         }
         let ticket = Ticket(self.next);
@@ -364,7 +366,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
         }
         if let Some(bad) = self.bad {
             let logical = u64::from(self.shape.logical);
-            if (at as u64 / logical..end as u64 / logical).contains(&bad) {
+            if (wide_len(at) / logical..wide_len(end) / logical).contains(&bad) {
                 self.bad = None;
             }
         }
@@ -377,7 +379,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
     /// `held`'s bytes `at..end` of the device on the media, wherever they are newer than what
     /// is there.
     fn made_durable(&mut self, held: &Held<A>, at: usize, end: usize) {
-        let logical = self.shape.logical as usize;
+        let logical = self.shape.logical.to_usize();
         let blocks = self.durable.chunks_exact_mut(logical).skip(at / logical);
         let seqs = self.durable_seq.iter_mut().skip(at / logical);
         let source = held.bytes.chunks_exact(logical).skip((at - held.at) / logical);
@@ -420,7 +422,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
 
     /// `into.len()` bytes at `at` into `into`, as the device holds them now.
     pub fn read(&self, at: u64, into: &mut [u8]) -> Result<(), SimBlockError> {
-        let len = into.len() as u64;
+        let len = wide_len(into.len());
         let range = self.range(at, len)?;
         let logical = u64::from(self.shape.logical);
         if let Some(bad) = self.bad {
@@ -438,7 +440,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
     /// in flight or cached after, and a read sees what is durable.
     pub fn crash(&mut self) {
         // An atomic unit divides the checked image exactly.
-        let whole = self.shape.atomic as usize * self.shape.logical as usize;
+        let whole = self.shape.atomic.to_usize() * self.shape.logical.to_usize();
         let unit = match self.plant.has(BlockModelPlant::TearsBelowAtomic) {
             // The planted bug: a tear by half the unit (at least a byte).
             true => (whole / 2).max(1),
@@ -461,7 +463,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlock<A, P> {
             while at < end {
                 let stop = ((at / unit + 1) * unit).min(end);
                 if self.rng.below(2) == 0 {
-                    if unit >= self.shape.logical as usize {
+                    if unit >= self.shape.logical.to_usize() {
                         self.made_durable(held, at, stop);
                     } else {
                         // Only the planted tear is finer than a block.
@@ -541,11 +543,11 @@ impl<A: Allocator + Copy> History<A> {
             return History { unit: 0, units: Vec::new_in(alloc), alloc };
         };
         // A device has at most MOST_BLOCKS units and at most 65,536 bytes per logical block.
-        if unit == 0 || bytes % unit != 0 || bytes as u64 > MOST_BLOCKS * 65_536 {
+        if unit == 0 || bytes % unit != 0 || wide_len(bytes) > MOST_BLOCKS * 65_536 {
             return History { unit: 0, units: Vec::new_in(alloc), alloc };
         }
         let count = bytes / unit;
-        if count as u64 > MOST_BLOCKS || core::alloc::Layout::array::<Vec<Vec<u8, A>, A>>(count).is_err() {
+        if wide_len(count) > MOST_BLOCKS || core::alloc::Layout::array::<Vec<Vec<u8, A>, A>>(count).is_err() {
             return History { unit: 0, units: Vec::new_in(alloc), alloc };
         }
         let mut units = Vec::with_capacity_in(count, alloc);
@@ -562,8 +564,8 @@ impl<A: Allocator + Copy> History<A> {
     /// `bytes` written at `at`; `durable`: acknowledged durable, so its units have no other
     /// version a crash may leave.
     pub fn write(&mut self, at: u64, bytes: &[u8], durable: bool) -> Result<(), NotWholeUnits> {
-        let unit = self.unit as u64;
-        let len = bytes.len() as u64;
+        let unit = wide_len(self.unit);
+        let len = wide_len(bytes.len());
         let invalid = NotWholeUnits { at, len, unit };
         if unit == 0 || at % unit != 0 || len % unit != 0 {
             return Err(invalid);
@@ -609,10 +611,10 @@ impl<A: Allocator + Copy> History<A> {
         }
         let expected = self.units.len() * self.unit;
         if image.len() != expected {
-            return Err(Seen::ReadDiffers { unit: (image.len().min(expected) / self.unit) as u64 });
+            return Err(Seen::ReadDiffers { unit: wide_len(image.len().min(expected) / self.unit) });
         }
         for (n, (versions, got)) in self.units.iter_mut().zip(image.chunks(self.unit)).enumerate() {
-            let unit = n as u64;
+            let unit = wide_len(n);
             if unreadable == Some(unit) {
                 continue;
             }

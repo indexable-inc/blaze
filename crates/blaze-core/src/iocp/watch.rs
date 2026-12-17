@@ -12,6 +12,7 @@ use std::{
     path::Path,
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Bool, Handle,
     fs::{
@@ -206,7 +207,7 @@ fn parse(bytes: &[u8], name: &mut String, mut each: impl FnMut(u32, &str)) -> bo
         let (Some(next), Some(action), Some(len)) = (field(0), field(4), field(8)) else {
             return true;
         };
-        let (next, len) = (next as usize, len as usize);
+        let (next, len) = (next.to_usize(), len.to_usize());
         let Some(wide) = rest.get(12..).and_then(|tail| tail.get(..len)) else {
             return true;
         };
@@ -241,7 +242,7 @@ fn long_name(path: &Path) -> Option<std::path::PathBuf> {
     let room = u32::try_from(long.len()).ok()?;
     // SAFETY: a NUL-terminated path and a buffer of the length given.
     let len = unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), room) };
-    let len = len as usize;
+    let len = len.to_usize();
     if len == 0 || len >= long.len() {
         return None;
     }

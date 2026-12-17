@@ -67,6 +67,14 @@
         "crates/blaze-formal/src/sct.rs",
         "crates/blaze-formal/src/stutter.rs"
       ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Preserved the underlying FormalError in the octagon oracle.",
+      "mechanism": "Replaced 14 lossy mappings with one conversion that carries and displays the original error. Internal vectors already use cap::CompactVec. No numeric or pointer casts found. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-formal/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -80,6 +88,7 @@
     "All 11 BrandedAlloc::new call sites in blaze-formal are migrated to sound generative BrandedAlloc::scope, and all 8 formal hash domains are verified distinct from blaze-verify's 15 domains (#3932).",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932).",
     "H240 reviewed the manifest and all ten source files against origin/main. The blaze-own allocation, collection and plant APIs, blaze-text formatting traits, blaze-sim controls and blaze-blake3 Hasher signatures match, including the 32-byte digest after H223. No listed Stage-0 methods, let-chains, precise captures or allow attributes were found. No source changes, builds or tests.",
-    "H312 safe-by-default audit hardened error.rs, sct.rs, and stutter.rs with zero Stage-0 traps (static review only)."
+    "H312 safe-by-default audit hardened error.rs, sct.rs, and stutter.rs with zero Stage-0 traps (static review only).",
+    "H373 retained octagon failure details in simulation diagnostics."
   ]
 }

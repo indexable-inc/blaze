@@ -195,7 +195,7 @@ impl MapOptions {
         if len == 0 {
             return Ok(Mapped::EMPTY);
         }
-        let granule = granularity() as u64;
+        let granule = crate::wide_len(granularity());
         let from = at - at % granule;
         let slack = usize::try_from(at - from).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "mapping alignment exceeds address space")
@@ -552,7 +552,7 @@ mod sys {
         // The section ends where the range does, the end every read is bounded by: Windows
         // refuses a read-only section longer than the file, so one cut short since `fstat`
         // fails here rather than leaving the slice longer than the view.
-        let size = from + len as u64;
+        let size = from + crate::wide_len(len);
         // SAFETY: an open handle; the section is `size` bytes of the file, read-only, unnamed,
         // with no security attributes. The result is checked below.
         let section = unsafe {
@@ -560,8 +560,8 @@ mod sys {
                 Handle::from_raw(file.as_raw_handle()),
                 core::ptr::null(),
                 PAGE_READONLY,
-                (size >> 32) as u32,
-                (size & u64::from(u32::MAX)) as u32,
+                u32::try_from(size >> 32).map_err(io::Error::other)?,
+                u32::try_from(size & u64::from(u32::MAX)).map_err(io::Error::other)?,
                 core::ptr::null(),
             )
         };
@@ -576,8 +576,8 @@ mod sys {
             MapViewOfFile(
                 Handle::from_raw(section.as_raw_handle()),
                 FILE_MAP_READ,
-                (from >> 32) as u32,
-                (from & u64::from(u32::MAX)) as u32,
+                u32::try_from(from >> 32).map_err(io::Error::other)?,
+                u32::try_from(from & u64::from(u32::MAX)).map_err(io::Error::other)?,
                 len,
             )
         };

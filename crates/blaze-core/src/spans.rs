@@ -36,6 +36,8 @@ use std::{
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
+use blaze_own::LenIdx as _;
+
 use crate::{Cache, FileName, IoError};
 
 /// Slots of one chunk of the registry's table.
@@ -102,18 +104,18 @@ const PHASE: u64 = 3;
 /// [`FILLING`] and read only once its state is seen [`LIVE`] with an acquire load.
 struct Slot {
     state: AtomicU64,
-    base: AtomicUsize,
+    base: AtomicPtr<u8>,
     len: AtomicUsize,
-    name: AtomicUsize,
+    name: AtomicPtr<u8>,
     name_len: AtomicUsize,
 }
 
 impl Slot {
     const EMPTY: Slot = Slot {
         state: AtomicU64::new(FREE),
-        base: AtomicUsize::new(0),
+        base: AtomicPtr::new(core::ptr::null_mut()),
         len: AtomicUsize::new(0),
-        name: AtomicUsize::new(0),
+        name: AtomicPtr::new(core::ptr::null_mut()),
         name_len: AtomicUsize::new(0),
     };
 
@@ -183,7 +185,8 @@ fn grow(n: usize) -> Option<&'static [Slot; CHUNK]> {
 
 /// The slot numbered `at`, if its chunk is made.
 fn slot_at(at: u32) -> Option<&'static Slot> {
-    chunk(at as usize / CHUNK)?.get(at as usize % CHUNK)
+    let at = at.to_usize();
+    chunk(at / CHUNK)?.get(at % CHUNK)
 }
 
 fn live(generation: u32) -> u64 {
@@ -255,9 +258,9 @@ impl Spans {
                 }
                 // Pair with Slot::snapshot if it sees even one of these stores.
                 core::sync::atomic::fence(Ordering::Release);
-                slot.base.store(base.as_ptr() as usize, Ordering::Relaxed);
+                slot.base.store(base.as_ptr(), Ordering::Relaxed);
                 slot.len.store(len, Ordering::Relaxed);
-                slot.name.store(name.as_ptr() as usize, Ordering::Relaxed);
+                slot.name.store(name.as_ptr().cast_mut(), Ordering::Relaxed);
                 slot.name_len.store(name.len(), Ordering::Relaxed);
                 slot.state.store(live(generation), Ordering::Release);
                 let region = SpanRegion { slot: index, generation };
@@ -337,7 +340,7 @@ fn name_of(region: SpanRegion) -> String {
     // SAFETY: `register` stored a `&'static str`'s address and length before it published the
     // slot live with a release store, which the acquire load above saw; a `'static` string lives
     // as long as the program and is UTF-8.
-    let name = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(at as *const u8, len)) };
+    let name = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(at.cast_const(), len)) };
     // alloc: an error path.
     format!("{name} (region {})", region.slot)
 }
@@ -356,7 +359,8 @@ unsafe impl Send for Resolved {}
 
 impl Resolved {
     pub(crate) fn addr(&self) -> u64 {
-        self.at.as_ptr() as u64
+        // io_uring also uses this integer as a buffer pointer in an SQE.
+        crate::wide_len(self.at.as_ptr().expose_provenance())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -405,7 +409,7 @@ pub(crate) fn read_run(
     let sorted = sorted.get_mut(..count).ok_or_else(too_many)?;
     sorted.sort_unstable_by_key(|span| span.addr());
     for (first, second) in sorted.iter().zip(sorted.iter().skip(1)) {
-        if second.addr() - first.addr() >= first.len as u64 {
+        if second.addr() - first.addr() >= crate::wide_len(first.len) {
             continue;
         }
         return Err(io::Error::new(
@@ -438,14 +442,14 @@ pub(crate) fn read_run(
     let mut left: &mut [io::IoSliceMut<'_>] = slices.get_mut(..count).ok_or_else(too_many)?;
     let (mut read, mut interrupted) = (0, 0);
     while read < want {
-        match crate::raw::preadv(file.as_fd(), left, at + read as u64) {
+        match crate::raw::preadv(file.as_fd(), left, at + crate::wide_len(read)) {
             Ok(0) => break,
             Ok(n) if n > want - read => {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "preadv exceeded the read run"));
             }
             Ok(n) => {
                 read += n;
-                if cache == Cache::Bypassed && read as u64 % DIRECT_ALIGN != 0 {
+                if cache == Cache::Bypassed && crate::wide_len(read) % DIRECT_ALIGN != 0 {
                     break;
                 }
                 io::IoSliceMut::advance_slices(&mut left, n);
@@ -473,7 +477,7 @@ pub(crate) fn resolve(
     cache: Cache,
     what: &str,
 ) -> Result<Resolved, IoError> {
-    if !crate::valid_positional_span(at, span.len as usize) {
+    if !crate::valid_positional_span(at, span.len.to_usize()) {
         return Err(refusal(span, file, at, what, format_args!("file range exceeds i64::MAX")));
     }
     let Some(slot) = slot_at(span.region.slot) else {
@@ -486,7 +490,8 @@ pub(crate) fn resolve(
     }) else {
         return Err(refusal(span, file, at, what, format_args!("its region is not registered")));
     };
-    if span.offset > len as u64 || u64::from(span.len) > len as u64 - span.offset {
+    let len = crate::wide_len(len);
+    if span.offset > len || u64::from(span.len) > len - span.offset {
         return Err(refusal(span, file, at, what, format_args!("past the region's end at {len}")));
     }
     if span.len == 0 {
@@ -494,11 +499,11 @@ pub(crate) fn resolve(
     }
     let offset = usize::try_from(span.offset)
         .map_err(|_| refusal(span, file, at, what, format_args!("offset exceeds usize")))?;
-    let start = base.checked_add(offset)
+    let start = base.addr().checked_add(offset)
         .ok_or_else(|| refusal(span, file, at, what, format_args!("address overflow")))?;
     if cache == Cache::Bypassed {
         let align = DIRECT_ALIGN;
-        if at % align != 0 || start as u64 % align != 0 || u64::from(span.len) % align != 0 {
+        if at % align != 0 || crate::wide_len(start) % align != 0 || u64::from(span.len) % align != 0 {
             return Err(refusal(span, file, at, what, format_args!(
                 "bypassing the page cache takes an offset, address and length that are each a \
                  whole number of {align} bytes (blaze_core::spans::DIRECT_ALIGN); nothing goes \
@@ -506,8 +511,8 @@ pub(crate) fn resolve(
             )));
         }
     }
-    match NonNull::new(start as *mut u8) {
-        Some(at) => Ok(Resolved { at, len: span.len as usize }),
+    match NonNull::new(base.with_addr(start)) {
+        Some(at) => Ok(Resolved { at, len: span.len.to_usize() }),
         None => Err(refusal(span, file, at, what, format_args!("a region at address 0"))),
     }
 }

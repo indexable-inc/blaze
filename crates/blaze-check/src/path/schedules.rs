@@ -167,10 +167,10 @@ impl Bounded {
         for frame in &self.frames {
             match *frame {
                 Frame::Schedule { chosen: Some(thread), .. } => {
-                    self.trail.push((b'0' + thread) as char);
+                    self.trail.push(char::from(b'0' + thread));
                 }
                 Frame::Schedule { chosen: None, .. } => self.trail.push('.'),
-                Frame::Load { pos, .. } if pos < 26 => self.trail.push(char::from(b'a' + (pos & 0xff) as u8)),
+                Frame::Load { pos, .. } if pos < 26 => self.trail.push(super::load_letter(pos)),
                 Frame::Load { pos, .. } => {
                     self.trail.push('{');
                     push_decimal(&mut self.trail, u64::from(pos));
@@ -196,7 +196,7 @@ fn push_decimal(out: &mut String, n: u64) {
         }
     }
     for &digit in digits.iter().take(len).rev() {
-        out.push(digit as char);
+        out.push(char::from(digit));
     }
 }
 

@@ -22,6 +22,8 @@ use std::os::unix::fs::FileExt as _;
 use std::os::windows::fs::FileExt as _;
 use std::{env, fs::File, io};
 
+use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
+
 use crate::board::{
     self, BoardError, CaseOrigin, Declared, Ending, Page, PageError, Plan, Seeds, Shape, Tally,
     TailWord, Writer,
@@ -566,12 +568,8 @@ fn board_refuses_unrepresentable_case_numbers_before_running() {
 }
 
 /// The choices a record holds.
-#[expect(
-    blaze::as_cast,
-    reason = "a count of choices, `usize` to `u64`, widens on every target blaze builds"
-)]
 fn drawn(record: &Record) -> u64 {
-    record.choices.len() as u64
+    board::u64_of(record.choices.len())
 }
 
 /// How a case on a board ended: there is no panic to catch, and a discard or an overrun panics
@@ -716,7 +714,7 @@ fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()
             io::Error::new(io::ErrorKind::InvalidData, "case board write exceeded buffer")
         })?;
         offset = offset
-            .checked_add(written as u64)
+            .checked_add(board::u64_of(written))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
     }
     Ok(())
@@ -749,7 +747,7 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
             io::Error::new(io::ErrorKind::InvalidData, "case board read exceeded buffer")
         })?;
         offset = offset
-            .checked_add(read as u64)
+            .checked_add(board::u64_of(read))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
     }
     Ok(())
@@ -1068,13 +1066,7 @@ pub(crate) fn place(at: &Location<'_>, test: Option<&str>) -> String {
 pub fn report(verdict: &Verdict, at: &Location<'_>, test: Option<&str>) -> String {
     let place = place(at, test);
     match verdict {
-        Verdict::Failed(failed) => {
-            let mut out = report_failed(failed, &place);
-            // The ONE line to keep (piece S3): a failure found once is replayed forever.
-            #[expect(clippy::let_underscore_must_use, reason = "writing to a `String` cannot fail")]
-            let _ = crate::kept::keep_lines(&mut out, failed, &place, at);
-            out
-        }
+        Verdict::Failed(failed) => report_failed(failed, &place, at),
         Verdict::Passed(passed) => {
             format!(
                 "blaze-sim: `{place}` passed: {} cases ({} discarded), {} choices",
@@ -1147,9 +1139,12 @@ fn report_unreached(place: &str, cases: u32, missing: &[&'static str]) -> String
 
 /// The report of a failure: what failed, the least tape, its choices that are not calm, the
 /// notes, and the line that replays it.
-fn report_failed(failed: &Failed, place: &str) -> String {
-    let mut values = blaze_own::Vec::new_in(Root::default());
-    failed.least.values_in(&mut values);
+fn report_failed(failed: &Failed, place: &str, at: &Location<'_>) -> String {
+    let alloc = crate::root_alloc();
+    let mut values = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    with alloc = alloc {
+        failed.least.values_cap(&mut values);
+    }
     let mut tape_text = blaze_own::String::new_in(Root::default());
     text::write_tape_in(&mut tape_text, &values);
     let tape = tape_text.as_str();
@@ -1158,6 +1153,9 @@ fn report_failed(failed: &Failed, place: &str) -> String {
     failed_not_calm(&mut out, &failed.least);
     failed_notes(&mut out, &failed.least);
     failed_replay(&mut out, tape, failed.seed);
+    if let Err(error) = crate::kept::keep_lines(&mut out, failed, &values, place, at) {
+        out.push_str(&format!("\nblaze-sim: could not format the kept tape: {error}"));
+    }
     out
 }
 

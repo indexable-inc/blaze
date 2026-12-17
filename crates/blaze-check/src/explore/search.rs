@@ -367,7 +367,7 @@ fn drive<F: Fn() + 'static>(
             run_seed = seeds.next_u64();
             // The first run has no drops: it measures the threads and steps.
             let depth = if executions == 0 { 1 } else { *depth };
-            rt::explorer(|rt| installed(rt).path.random(run_seed, depth as usize, steps));
+            rt::explorer(|rt| installed(rt).path.random(run_seed, crate::index(depth), steps));
         }
         executions = executions.checked_add(1).ok_or_else(|| Refused::BadSchedule {
             why: String::from("execution counter exhausted"),

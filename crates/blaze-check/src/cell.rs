@@ -15,7 +15,7 @@ fn bytes(ptr: *const u8, len: usize, kind: Bytes) {
     let at = Location::caller();
     let checked = rt::with(|rt| {
         rt.note(at, "tracked bytes");
-        rt.bytes_access(ptr as usize, len, at, kind)
+        rt.bytes_access(ptr.addr(), len, at, kind)
     });
     if let Some(Err(found)) = checked {
         rt::stop(found);

@@ -124,21 +124,26 @@ fn zigzag_128(u: u128) -> i128 {
 
 /// A zigzag whole number of magnitude at most 2^53, as the `f64` of that value: the first float
 /// kind, and the numerator of the second.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: an integer of magnitude at most 2^53 made into the `f64` of the same value, which is exact"
-)]
 fn whole_f64(tape: &Tape, label: &'static str) -> f64 {
-    zigzag_64(tape.int_in::<u64>(0..=WHOLE_F64, label)) as f64
+    // The signed upper word counts multiples of 2^32. Both terms and the sum are exact.
+    let [a, b, c, d, e, f, g, h] = zigzag_64(tape.int_in::<u64>(0..=WHOLE_F64, label)).to_le_bytes();
+    let high = i32::from_le_bytes([e, f, g, h]);
+    let low = u32::from_le_bytes([a, b, c, d]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
 }
 
 /// [`whole_f64`] for `f32`: magnitude at most 2^24.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: an integer of magnitude at most 2^24 made into the `f32` of the same value, which is exact"
-)]
 fn whole_f32(tape: &Tape, label: &'static str) -> f32 {
-    zigzag_64(tape.int_in::<u64>(0..=WHOLE_F32, label)) as f32
+    exact_f32(zigzag_64(tape.int_in::<u64>(0..=WHOLE_F32, label)))
+}
+
+/// Both float draws supply a signed integer in -2^24..=2^24, so the top 32 bits
+/// repeat the sign and the sum of the two 16-bit parts fits the significand.
+fn exact_f32(n: i64) -> f32 {
+    let [a, b, c, d, ..] = n.to_le_bytes();
+    let high = i16::from_le_bytes([c, d]);
+    let low = u16::from_le_bytes([a, b]);
+    f32::from(high) * 65_536.0 + f32::from(low)
 }
 
 /// How many times the second float kind halves its whole number: from 1 to `fraction_bits`
@@ -581,13 +586,9 @@ impl Tape {
 }
 
 /// Uniform in `[0, 1)` on `f32`'s 24-bit grid; calm is 0.0.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: a draw below 2^24 and 2^24 itself made into the `f32`s of the same values, which are exact"
-)]
 fn unit_f32(tape: &Tape, label: &'static str) -> f32 {
-    tape.below(1 << f32::MANTISSA_DIGITS, label) as f32
-        * (1.0 / (1u32 << f32::MANTISSA_DIGITS) as f32)
+    let numerator = tape.below(1 << f32::MANTISSA_DIGITS, label);
+    exact_f32(i64::from_ne_bytes(numerator.to_ne_bytes())) * (1.0 / 16_777_216.0)
 }
 
 /// A type with a draw of its own: what `#[blaze::contract_test]` draws a function's arguments

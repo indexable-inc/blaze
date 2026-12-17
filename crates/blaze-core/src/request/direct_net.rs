@@ -14,7 +14,7 @@ use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 
 use blaze_machine::{Handler, Perform};
-use blaze_own::{Alloc, Brand, Vec};
+use blaze_own::{Alloc, Brand, DropWith, cap::Vec, replace_linear};
 
 use super::{
     DriverVec, OsError, OsErrorKind, OsRead as _, OsWrite as _, TcpListener, TcpStream, fmt_into,
@@ -66,16 +66,16 @@ pub trait DirectNetBackend {
 // 1. Deterministic in-memory loopback backend (`InMemoryDirectNet<'a>`)
 // ---------------------------------------------------------------------------
 
-struct MemListener<'a> {
+struct MemListener {
     token: u64,
     addr: Address,
-    pending: Vec<(u64, Address), Alloc<'a>>,
+    pending: Vec<(u64, Address)>,
 }
 
-struct MemConn<'a> {
+struct MemConn {
     token: u64,
     peer: Option<u64>,
-    inbox: Vec<u8, Alloc<'a>>,
+    inbox: Vec<u8>,
     read_pos: usize,
 }
 
@@ -87,12 +87,31 @@ struct MemConn<'a> {
 /// peer-close EOF semantics.
 pub struct InMemoryDirectNet<'a> {
     alloc: Alloc<'a>,
-    listeners: Vec<MemListener<'a>, Alloc<'a>>,
-    conns: Vec<MemConn<'a>, Alloc<'a>>,
+    listeners: Vec<MemListener>,
+    conns: Vec<MemConn>,
     next_token: u64,
     next_ephemeral_port: u16,
     max_write_chunk: Option<usize>,
     max_read_chunk: Option<usize>,
+}
+
+impl DropWith<Alloc<'_>> for MemListener {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.pending.drop_with(alloc);
+    }
+}
+
+impl DropWith<Alloc<'_>> for MemConn {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.inbox.drop_with(alloc);
+    }
+}
+
+impl Drop for InMemoryDirectNet<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.listeners, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.conns, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
 }
 
 impl<'a> InMemoryDirectNet<'a> {
@@ -100,8 +119,8 @@ impl<'a> InMemoryDirectNet<'a> {
     pub fn new(alloc: Alloc<'a>) -> Self {
         Self {
             alloc,
-            listeners: Vec::new_in(alloc),
-            conns: Vec::new_in(alloc),
+            listeners: Vec::new(),
+            conns: Vec::new(),
             next_token: 1,
             next_ephemeral_port: 49_152,
             max_write_chunk: None,
@@ -183,6 +202,7 @@ impl<'a> InMemoryDirectNet<'a> {
                 peer.peer = None;
             }
         }
+        removed.drop_with(self.alloc);
         true
     }
 }
@@ -215,11 +235,13 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
             }
         };
         let token = self.alloc_token();
-        self.listeners.push(MemListener {
-            token,
-            addr: share_address(&bound),
-            pending: Vec::new_in(self.alloc),
-        });
+        with alloc = self.alloc {
+            self.listeners.push(MemListener {
+                token,
+                addr: share_address(&bound),
+                pending: Vec::new(),
+            });
+        }
         Ok((token, bound))
     }
 
@@ -255,20 +277,22 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         };
         let client_tok = self.alloc_token();
         let server_tok = self.alloc_token();
-        self.conns.push(MemConn {
-            token: client_tok,
-            peer: Some(server_tok),
-            inbox: Vec::new_in(self.alloc),
-            read_pos: 0,
-        });
-        self.conns.push(MemConn {
-            token: server_tok,
-            peer: Some(client_tok),
-            inbox: Vec::new_in(self.alloc),
-            read_pos: 0,
-        });
+        with alloc = self.alloc {
+            self.conns.push(MemConn {
+                token: client_tok,
+                peer: Some(server_tok),
+                inbox: Vec::new(),
+                read_pos: 0,
+            });
+            self.conns.push(MemConn {
+                token: server_tok,
+                peer: Some(client_tok),
+                inbox: Vec::new(),
+                read_pos: 0,
+            });
+        }
         if let Some(listener) = self.listeners.get_mut(listener_idx) {
-            listener.pending.push((server_tok, peer_addr));
+            with alloc = self.alloc { listener.pending.push((server_tok, peer_addr)); }
         }
         Ok(client_tok)
     }
@@ -295,10 +319,12 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
             n = n.min(cap);
         }
         if let (Some(peer), Some(chunk)) = (self.conns.get_mut(peer_idx), src.get(..n)) {
-            peer.inbox.try_extend_from_slice(chunk).map_err(|error| NetError::Io {
-                addr: None,
-                message: fmt_into(format_args!("growing in-memory inbox: {error}")),
-            })?;
+            with alloc = self.alloc {
+                peer.inbox.try_extend_from_slice(chunk).map_err(|error| NetError::Io {
+                    addr: None,
+                    message: fmt_into(format_args!("growing in-memory inbox: {error}")),
+                })?;
+            }
         }
         Ok(n)
     }
@@ -360,6 +386,7 @@ impl<'a> DirectNetBackend for InMemoryDirectNet<'a> {
         for &(server_tok, _) in removed.pending.as_slice() {
             _ = self.close_conn_internal(server_tok);
         }
+        removed.drop_with(self.alloc);
         Ok(())
     }
 }
@@ -668,11 +695,13 @@ pub struct DirectNetHandler<'io, 'b, B: DirectNetBackend> {
     task: TaskId,
     conns: HandleTable<'io, ConnKind, u64>,
     listeners: HandleTable<'io, ListenerKind, u64>,
-    listener_addrs: Vec<(u64, Address), Alloc<'io>>,
+    alloc: Alloc<'io>,
+    listener_addrs: Vec<(u64, Address)>,
 }
 
 impl<B: DirectNetBackend> Drop for DirectNetHandler<'_, '_, B> {
     fn drop(&mut self) {
+        replace_linear(&mut self.listener_addrs, Vec::new()).drop_with(self.alloc);
         // An early return can bypass finish_checked. The backend outlives the handler.
         let backend = &mut *self.backend;
         self.conns.for_each_live(|&tok| {
@@ -700,7 +729,8 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
             task,
             conns,
             listeners,
-            listener_addrs: Vec::new_in(alloc),
+            alloc,
+            listener_addrs: Vec::new(),
         }
     }
 
@@ -786,7 +816,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
                 return Err(DirectNetHandlerError::TableFull(e));
             }
         };
-        self.listener_addrs.push((token, bound_addr));
+        with alloc = self.alloc { self.listener_addrs.push((token, bound_addr)); }
         Ok(Ok(Listener::from_id(id)))
     }
 
@@ -901,7 +931,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
             return Ok(Ok(FilledBuf { buf, filled: ByteLen(0) }));
         }
         if !pre_sized {
-            buf.bytes.resize(want, 0);
+            buf.resize_zero(want);
         }
         let result = match buf.as_mut_slice().get_mut(..want) {
             Some(dst) => self.backend.recv(token, dst),
@@ -962,7 +992,7 @@ impl_net_handlers!(DirectNetHandler, 'b, B: DirectNetBackend, DirectNetHandlerEr
 mod tests {
     use blaze_machine::{Handler, Perform};
     use blaze_own::testing::heap;
-    use blaze_own::{Alloc, Vec, with_brand};
+    use blaze_own::{Alloc, with_brand};
 
     use super::{
         DirectNetBackend, DirectNetHandler, DirectNetHandlerError, InMemoryDirectNet,
@@ -981,8 +1011,8 @@ mod tests {
         conn: &ConnHandle<'io>,
         expected_len: usize,
         alloc: Alloc<'static>,
-    ) -> Vec<u8, Alloc<'static>> {
-        let mut out = Vec::with_capacity_in(expected_len, alloc);
+    ) -> DmaBuf<'static> {
+        let mut out = DmaBuf::with_capacity_in(ByteLen(u32::try_from(expected_len).unwrap()), alloc);
         let mut buf = DmaBuf::with_capacity_in(ByteLen(64), alloc);
         while out.len() < expected_len {
             let remaining = (expected_len - out.len()).min(64);
@@ -996,7 +1026,7 @@ mod tests {
                 .unwrap();
             let n = filled.filled.0 as usize;
             assert!(n > 0, "unexpected EOF after {} of {expected_len} bytes", out.len());
-            out.extend_from_slice(&filled.buf.as_slice()[..n]);
+            out.append(&filled.buf.as_slice()[..n]);
             buf = filled.buf;
         }
         buf.release();
@@ -1008,10 +1038,7 @@ mod tests {
         request_payload: &[u8],
         reply_payload: &[u8],
         alloc: Alloc<'static>,
-    ) -> (Vec<u8, Alloc<'static>>, Vec<u8, Alloc<'static>>) {
-        let mut server_got = Vec::new_in(alloc);
-        let mut client_got = Vec::new_in(alloc);
-
+    ) -> (DmaBuf<'static>, DmaBuf<'static>) {
         with_brand(|brand| {
             let mut handler = DirectNetHandler::new(backend, TaskId(801), brand, alloc);
 
@@ -1065,7 +1092,7 @@ mod tests {
                 .unwrap();
             sent_req.release();
 
-            server_got = recv_exact(&mut handler, &server, request_payload.len(), alloc);
+            let server_got = recv_exact(&mut handler, &server, request_payload.len(), alloc);
 
             // Server -> Client reply
             let sent_reply = handler
@@ -1082,7 +1109,7 @@ mod tests {
                 .unwrap();
             sent_reply.release();
 
-            client_got = recv_exact(&mut handler, &client, reply_payload.len(), alloc);
+            let client_got = recv_exact(&mut handler, &client, reply_payload.len(), alloc);
 
             // Close client first and verify server observes clean EOF (0 bytes).
             assert_eq!(
@@ -1130,9 +1157,8 @@ mod tests {
                 Ok(())
             );
             assert_eq!(handler.finish_checked(), Ok(()));
-        });
-
-        (server_got, client_got)
+            (server_got, client_got)
+        })
     }
 
     #[test]
@@ -1267,7 +1293,11 @@ mod tests {
             assert_eq!(mem_client_got.as_slice(), nat_client_got.as_slice());
             assert_eq!(native.open_conn_count(), 0);
             assert_eq!(native.open_listener_count(), 0);
+            nat_server_got.release();
+            nat_client_got.release();
         }
+        mem_server_got.release();
+        mem_client_got.release();
     }
 
     #[test]

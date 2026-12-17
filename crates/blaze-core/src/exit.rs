@@ -25,6 +25,14 @@ macro_rules! exits {
             /// Every code, in the list's order.
             pub const ALL: &'static [Exit] = &[$(Exit::$variant),*];
 
+            /// Its number, the status the process ends with.
+            #[must_use]
+            pub const fn code(self) -> i32 {
+                match self {
+                    $(Exit::$variant => $code,)*
+                }
+            }
+
             /// The code that names `code`; `None` for a code that is none of blaze's.
             #[must_use]
             pub const fn from_code(code: i32) -> Option<Exit> {
@@ -95,14 +103,6 @@ exits! {
     /// A child blaze forked could not exec its program (it is missing, not executable, or
     /// still open for writing): a shell's code for a command it could not run.
     ExecFailed = 127, "EXEC_FAILED", "it could not exec its program";
-}
-
-impl Exit {
-    /// Its number, the status the process ends with.
-    #[must_use]
-    pub const fn code(self) -> i32 {
-        self as i32
-    }
 }
 
 /// `76 (LOOP_STALLED: its loop made no progress for the stall bound)`.

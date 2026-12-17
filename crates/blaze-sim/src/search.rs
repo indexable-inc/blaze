@@ -9,9 +9,10 @@
 
 #![blaze::sans_io]
 
+use blaze_own::{DropWith, cap::Vec as CapVec, replace_linear};
 use blaze_rng::SplitMix64;
 
-use crate::Root;
+use crate::board::u64_of;
 #[cfg(test)]
 use crate::shrink;
 use crate::limits::{Point, PointId};
@@ -579,13 +580,21 @@ pub struct Search {
     /// Whether some case drew a choice.
     drew: bool,
     /// The points passing cases reached, each once.
-    reached: blaze_own::Vec<&'static str, Root>,
+    reached: CapVec<&'static str>,
     /// What the passing cases of the run drew (observe.rs).
     tally: Tally,
     /// The best's full trace, including calm choices omitted from the replay prefix.
-    expected: blaze_own::Vec<Choice, Root>,
+    expected: CapVec<Choice>,
     #[cfg(test)]
     plant: Plant,
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        let alloc = crate::root_alloc();
+        replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.expected, CapVec::new()).drop_with(alloc);
+    }
 }
 
 impl Search {
@@ -615,9 +624,9 @@ impl Search {
             discarded: 0,
             choices: 0,
             drew: false,
-            reached: blaze_own::Vec::new_in(Root::default()),
+            reached: CapVec::new(),
             tally: Tally::new(),
-            expected: blaze_own::Vec::new_in(Root::default()),
+            expected: CapVec::new(),
             #[cfg(test)]
             plant: Plant::None,
         };
@@ -666,8 +675,15 @@ impl Search {
             return search;
         }
         search.stage = Stage::Shrink(found, Shrinker::new(record, search.config.shrink_runs));
-        search.expected.extend_from_slice(&record.choices);
+        search.expect_trace(record);
         search
+    }
+
+    fn expect_trace(&mut self, record: &Record) {
+        self.expected.clear();
+        with alloc = crate::root_alloc() {
+            self.expected.extend_from_slice(&record.choices);
+        }
     }
 
     /// The most choices a case of this search may draw.
@@ -713,7 +729,7 @@ impl Search {
         &self,
         point: P,
     ) -> bool {
-        self.reached.scan_for(&point.id().path()).is_some()
+        has_str(self.reached.as_slice(), point.id().path())
     }
 
     /// The most cases this search proposes: its cases, its shrink runs and the final run.
@@ -845,8 +861,7 @@ impl Search {
                     }
                 };
                 if fate == Fate::Kept {
-                    self.expected.clear();
-                    self.expected.extend_from_slice(&record.choices);
+                    self.expect_trace(record);
                     if let Ended::Failed(failure) = ended {
                         found.failure = failure;
                     }
@@ -926,7 +941,9 @@ impl Search {
                 self.passed += 1;
                 for &point in &record.reached {
                     if !has_str(self.reached.as_slice(), point) {
-                        self.reached.push(point);
+                        with alloc = crate::root_alloc() {
+                            self.reached.push(point);
+                        }
                     }
                 }
                 self.tally.case(record);
@@ -956,7 +973,7 @@ impl Search {
                     Shrinker::planted(record, self.config.shrink_runs, shrinker_plant(self.plant));
                 #[cfg(not(test))]
                 let shrinker = Shrinker::new(record, self.config.shrink_runs);
-                self.expected.extend_from_slice(&record.choices);
+                self.expect_trace(record);
                 self.stage = Stage::Shrink(found, shrinker);
                 return;
             }
@@ -968,7 +985,9 @@ impl Search {
 
     fn ran_final(&mut self, found: Found, shrinker: &Shrinker, record: &Record, ended: Ended) {
         let shrink_runs = shrinker.runs();
-        let exact = record.unused == 0 && record.clamped == 0 && record.choices == self.expected;
+        let exact = record.unused == 0
+            && record.clamped == 0
+            && record.choices.as_slice() == self.expected.as_slice();
         let verdict = match ended {
             Ended::Failed(failure) if exact && failure == found.failure => {
                 #[cfg(test)]
@@ -1007,12 +1026,7 @@ impl Search {
     /// Counts a case of the run, whatever its end.
     fn count_case(&mut self, record: &Record) {
         self.ran += 1;
-        #[expect(
-            blaze::as_cast,
-            reason = "a record's length, a `usize`, widens exactly to `u64` on every target"
-        )]
-        let drawn = record.choices.len() as u64;
-        self.choices += drawn;
+        self.choices += u64_of(record.choices.len());
         self.drew |= !record.choices.is_empty();
     }
 
@@ -1071,6 +1085,10 @@ impl Search {
     }
 }
 
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
 fn has_str(list: &[&'static str], target: &str) -> bool {
     for &item in list {
         if item == target {

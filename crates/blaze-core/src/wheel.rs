@@ -23,6 +23,7 @@
 use core::time::Duration;
 
 use blaze_mem::{MemError, Slab, Tag as MemTag};
+use blaze_own::LenIdx as _;
 
 #[cfg(test)]
 mod differential_tests;
@@ -170,7 +171,7 @@ impl<T> Wheel<T> {
     /// As [`Wheel::insert`], or the error naming the subsystem when the wheel is full.
     pub fn try_insert(&mut self, deadline: u64, value: T) -> Result<Handle, MemError> {
         let deadline = deadline.max(self.now);
-        if self.len() >= self.max as usize {
+        if self.len() >= self.max.to_usize() {
             return Err(MemError::TooLarge {
                 tag: MemTag::Io,
                 what: "a timer wheel's timer count",
@@ -305,7 +306,7 @@ impl<T> Wheel<T> {
         let shift = BITS * level;
         let above = u64::MAX.checked_shl(shift + BITS).unwrap_or(0);
         let start = (self.now & above) | (u64::from(slot) << shift);
-        Some((level as usize, slot as usize, start))
+        Some((level.to_usize(), slot.to_usize(), start))
     }
 
     /// Links `id` at the tail of the slot its deadline names from the wheel's time.
@@ -314,22 +315,24 @@ impl<T> Wheel<T> {
         let bad_link = |link| MemError::TooLarge {
             tag: MemTag::Io,
             what: "timer wheel link outside the live slab",
-            wanted: Id::<T>::from_bits(link).index() as usize,
+            wanted: Id::<T>::from_bits(link).index().to_usize(),
         };
         let timers = self.timers.as_mut().ok_or_else(|| bad_link(bits))?;
         let deadline = timers.get(id).ok_or_else(|| bad_link(bits))?.deadline;
-        let mask = (1u64 << BITS) - 1;
-        let differ = (self.now ^ deadline) | mask;
+        let mask = (1u8 << BITS) - 1;
+        let differ = (self.now ^ deadline) | u64::from(mask);
         let level = (63 - differ.leading_zeros()) / BITS;
-        let slot = ((deadline >> (BITS * level)) & mask) as u32;
+        // A level is one six-bit group, entirely in the low byte after shifting.
+        let [low, ..] = (deadline >> (BITS * level)).to_le_bytes();
+        let slot = u32::from(low & mask);
         let at = (level << BITS) | slot;
         let bad_slot = || MemError::TooLarge {
             tag: MemTag::Io,
             what: "timer wheel slot",
-            wanted: at as usize,
+            wanted: at.to_usize(),
         };
-        let list = self.slots.get_mut(at as usize).ok_or_else(bad_slot)?;
-        let occupied = self.occupied.get_mut(level as usize).ok_or_else(bad_slot)?;
+        let list = self.slots.get_mut(at.to_usize()).ok_or_else(bad_slot)?;
+        let occupied = self.occupied.get_mut(level.to_usize()).ok_or_else(bad_slot)?;
         let tail = list.tail;
         let timer = timers.get_mut(id).ok_or_else(|| bad_link(bits))?;
         timer.prev = tail;
@@ -348,7 +351,7 @@ impl<T> Wheel<T> {
     fn unlink(&mut self, id: Id<T>) -> Option<()> {
         let timers = self.timers.as_mut()?;
         let timer = timers.get(id)?;
-        let (prev, next, slot) = (timer.prev, timer.next, timer.slot as usize);
+        let (prev, next, slot) = (timer.prev, timer.next, timer.slot.to_usize());
         let list = self.slots.get_mut(slot)?;
         let occupied = self.occupied.get_mut(slot / SLOTS)?;
         if prev == NONE {

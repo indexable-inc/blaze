@@ -59,6 +59,12 @@
 /// [`tape::RecordIn`], run in blaze-run's parent) takes its allocator from its caller instead.
 pub type Root = blaze_own::testing::TestHeap;
 
+/// The same test root as [`Root`] for growing and releasing capability vectors.
+#[inline]
+fn root_alloc() -> blaze_own::Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
 pub mod any_in;
 pub mod board;
 pub mod check;

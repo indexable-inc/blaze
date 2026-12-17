@@ -48,6 +48,12 @@ pub mod thread;
 #[cfg(test)]
 mod tests;
 
+/// Stored object and schedule indices fit on every model checker host.
+#[inline]
+fn index(value: u32) -> usize {
+    usize::try_from(value).unwrap_or_else(|_| fail("blaze-check: index exceeds address space"))
+}
+
 /// Deliver a finding at a boundary whose contract requires unwinding, such as
 /// `model` or an infallible std shim. Keep the string payload for catch_unwind.
 #[cold]

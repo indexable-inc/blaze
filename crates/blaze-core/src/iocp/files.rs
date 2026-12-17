@@ -8,6 +8,7 @@ use std::{
     path::Path,
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Handle,
     foundation::{FILE_SUPPORTS_BLOCK_REFCOUNTING, FILETIME, GENERIC_READ, GENERIC_WRITE},
@@ -79,7 +80,7 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
             // alloc: the file exceeded the initial buffer.
             bytes.try_reserve(bytes.capacity().max(4096)).map_err(io::Error::other)?;
         }
-        let room = (bytes.capacity() - bytes.len()).min(u32::MAX as usize);
+        let room = super::len(bytes.capacity() - bytes.len());
         let mut got = 0u32;
         // SAFETY: an open handle not opened for overlapped I/O, so the call returns once it has
         // written at most `room` bytes into the `Vec`'s spare room, which is that long, and
@@ -88,14 +89,14 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
             ReadFile(
                 raw,
                 bytes.spare_capacity_mut().as_mut_ptr().cast(),
-                u32::try_from(room).map_err(io::Error::other)?,
+                room,
                 &mut got,
                 core::ptr::null_mut(),
             )
         })?;
         // SAFETY: the call wrote `got` bytes, at most `room`, from the start of the spare room.
-        unsafe { bytes.set_len(bytes.len() + (got as usize).min(room)) };
-        if (got as usize) < room {
+        unsafe { bytes.set_len(bytes.len() + got.min(room).to_usize()) };
+        if got < room {
             return Ok(bytes);
         }
     }
@@ -128,17 +129,19 @@ fn with_temporary(
     place: impl FnOnce(std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
-    if let Err(error) = place(file) {
-        if let Err(cleanup) = std::fs::remove_file(temporary) {
-            return Err(io::Error::new(
-                error.kind(),
-                // alloc: both the write and its cleanup failed.
-                format!("{error}; removing {}: {cleanup}", temporary.display()),
-            ));
-        }
-        return Err(error);
+    place(file).map_err(|error| remove_incomplete(temporary, error))
+}
+
+/// The caller created this file exclusively and closed it after a failed write or clone.
+fn remove_incomplete(path: &Path, error: io::Error) -> io::Error {
+    match std::fs::remove_file(path) {
+        Ok(()) => error,
+        Err(cleanup) => io::Error::new(
+            error.kind(),
+            // alloc: both the operation and its cleanup failed.
+            format!("{error}; removing {}: {cleanup}", path.display()),
+        ),
     }
-    Ok(())
 }
 
 #[test]
@@ -449,9 +452,9 @@ fn control<T, U>(
     output: Option<&mut U>,
 ) -> io::Result<()> {
     let (in_ptr, in_len) =
-        input.map_or((core::ptr::null(), 0), |it| ((it as *const T).cast(), size_of::<T>()));
+        input.map_or((core::ptr::null(), 0), |it| ((&raw const *it).cast(), size_of::<T>()));
     let (out_ptr, out_len) =
-        output.map_or((core::ptr::null_mut(), 0), |it| ((it as *mut U).cast(), size_of::<U>()));
+        output.map_or((core::ptr::null_mut(), 0), |it| ((&raw mut *it).cast(), size_of::<U>()));
     let mut returned = 0;
     // SAFETY: an open handle that is not overlapped, so the call is synchronous and the buffers
     // (of `size_of::<T>()` and `size_of::<U>()` bytes, from live references) outlive it; every
@@ -533,11 +536,9 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
         }
         Ok(())
     })();
-    if cloned.is_err() {
-        drop(target);
-        _ = std::fs::remove_file(to);
-    }
+    drop(target);
     cloned.map_err(|error: io::Error| {
+        let error = remove_incomplete(to, error);
         // alloc: an error path.
         io::Error::new(
             error.kind(),

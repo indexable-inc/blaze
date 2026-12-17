@@ -5,7 +5,8 @@
 
 #![blaze::sans_io]
 
-use crate::Root;
+use blaze_own::{DropWith, cap::Vec, replace_linear};
+
 use crate::tape::Tape;
 
 #[cfg(test)]
@@ -29,12 +30,18 @@ pub(crate) enum Plant {
 }
 
 /// Answers asked for and not yet delivered: what a simulated host keeps between an effect and
-/// its completion. Its answers live in the test root ([`Root`]).
+/// its completion. Its answers live in the test root ([`crate::Root`]).
 pub struct Flight<T> {
     /// Each answer with the time it is due, in the order asked.
-    waiting: blaze_own::Vec<(Nanos, T), Root>,
+    waiting: Vec<(Nanos, T)>,
     #[cfg(test)]
     plant: Plant,
+}
+
+impl<T> Drop for Flight<T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.waiting, Vec::new()).drop_with(crate::root_alloc());
+    }
 }
 
 impl<T> Flight<T> {
@@ -44,7 +51,7 @@ impl<T> Flight<T> {
     #[blaze::nonblocking]
     pub fn new() -> Flight<T> {
         Flight {
-            waiting: blaze_own::Vec::new_in(Root::default()),
+            waiting: Vec::new(),
             #[cfg(test)]
             plant: Plant::None,
         }
@@ -53,7 +60,7 @@ impl<T> Flight<T> {
     /// `new` with a bug planted, for a control.
     #[cfg(test)]
     pub(crate) fn planted(plant: Plant) -> Flight<T> {
-        Flight { waiting: blaze_own::Vec::new_in(Root::default()), plant }
+        Flight { waiting: Vec::new(), plant }
     }
 
     /// Due at once.
@@ -67,7 +74,9 @@ impl<T> Flight<T> {
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ask_at(&mut self, due: Nanos, answer: T) {
-        self.waiting.push((due, answer));
+        with alloc = crate::root_alloc() {
+            self.waiting.push((due, answer));
+        }
     }
 
     #[blaze::nopanic]

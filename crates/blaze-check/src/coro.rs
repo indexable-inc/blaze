@@ -349,7 +349,7 @@ mod arch {
                 .checked_add(page - 1)
                 .map(|rounded| rounded & !(page - 1))
                 .and_then(|usable| usable.checked_add(page))
-                .filter(|len| *len <= isize::MAX as usize)
+                .filter(|len| isize::try_from(*len).is_ok())
                 .ok_or("blaze-check: coroutine stack size overflow")?;
             // SAFETY: this asks for a fresh private anonymous mapping at a kernel-chosen
             // address, and no references into the range exist before this call.
@@ -412,9 +412,9 @@ mod arch {
         // SAFETY: aligned first slot of the fresh frame, MXCSR then x87 control word.
         unsafe { sp.cast::<u64>().write(0x037F_0000_1F80) };
         // SAFETY: after the control slot, r15 and r14, switch pops r13 at byte 24.
-        unsafe { sp.wrapping_add(24).cast::<*const ()>().write(super::entry as *const ()) };
+        unsafe { sp.wrapping_add(24).cast::<extern "C" fn() -> !>().write(super::entry) };
         // SAFETY: after r12, rbx and rbp, ret consumes bytes 56..64, leaving rsp aligned.
-        unsafe { sp.wrapping_add(56).cast::<*const ()>().write(trampoline as *const ()) };
+        unsafe { sp.wrapping_add(56).cast::<unsafe extern "C" fn()>().write(trampoline) };
         sp
     }
 
@@ -465,9 +465,9 @@ mod arch {
     unsafe fn first_frame(top: *mut u8) -> *mut u8 {
         let sp = top.wrapping_sub(176);
         // SAFETY: x20 is the second aligned slot in the fresh frame.
-        unsafe { sp.wrapping_add(8).cast::<*const ()>().write(super::entry as *const ()) };
+        unsafe { sp.wrapping_add(8).cast::<extern "C" fn() -> !>().write(super::entry) };
         // SAFETY: x30 follows x19..x29. d8..d15 and FPCR/FPSR start zeroed.
-        unsafe { sp.wrapping_add(88).cast::<*const ()>().write(trampoline as *const ()) };
+        unsafe { sp.wrapping_add(88).cast::<unsafe extern "C" fn()>().write(trampoline) };
         sp
     }
 

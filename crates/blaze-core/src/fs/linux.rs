@@ -99,7 +99,8 @@ pub(crate) fn read_full(
     let mut read = 0;
     // Bounded: every pass reads at least one byte or ends the loop.
     while let Some(left) = into.get_mut(read..).filter(|left| !left.is_empty()) {
-        match retry_intr(|| calls.pread(fd, left, at + read as u64))? {
+        let offset = at + crate::wide_len(read);
+        match retry_intr(|| calls.pread(fd, left, offset))? {
             0 => break,
             n if n > left.len() => return Err(Errno::Io),
             n => read += n,
@@ -123,8 +124,9 @@ pub(crate) fn write_all(
     let mut written = 0;
     // Bounded: every pass writes at least one byte or ends the loop.
     while let Some(left) = bytes.get(written..).filter(|left| !left.is_empty()) {
+        let progress = crate::wide_len(written);
         let wrote = retry_intr(|| match at {
-            Some(at) => calls.pwrite(fd, left, at + written as u64),
+            Some(at) => calls.pwrite(fd, left, at + progress),
             None => calls.write(fd, left),
         })
         .map_err(|errno| os_error(errno, plant))?;

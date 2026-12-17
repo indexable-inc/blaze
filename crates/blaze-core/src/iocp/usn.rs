@@ -29,6 +29,7 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use std::alloc::Global;
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Handle,
     foundation::{
@@ -58,7 +59,7 @@ use blaze_sys::windows::{
     },
 };
 
-use super::{sys, word};
+use super::{sys::{self, BACKSLASH}, word};
 use crate::{Cursor, FileName, Journaled, Lost, journal::barrier::At};
 
 /// What one read of the journal fills at most.
@@ -69,8 +70,6 @@ const GATHER: usize = 4096;
 /// the watched directory is told anyway, for its cursor: what a restart reads again, and what
 /// the journal must still keep for it.
 const ADVANCE: i64 = 1 << 20;
-
-const BACKSLASH: u16 = b'\\' as u16;
 
 /// Every reason that changes a file's data, names, attributes, security or links. Not the
 /// object ID, the storage class or a close alone; a close record carries the reasons it closes,
@@ -157,7 +156,7 @@ pub(super) fn parse(bytes: &[u8], records: &mut Vec<Record>) -> Result<i64, Stri
         let bad = |what: &str| format!("the record at byte {at} of the read {what}");
         let rest = bytes.get(at..).ok_or_else(|| bad("starts past its end"))?;
         let len =
-            word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(|| bad("is cut short"))? as usize;
+            word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(|| bad("is cut short"))?.to_usize();
         let major =
             word::<2>(rest, 4).map(u16::from_le_bytes).ok_or_else(|| bad("is cut short"))?;
         let record = rest.get(..len).ok_or_else(|| bad("runs past its end"))?;
@@ -319,7 +318,7 @@ impl Names {
             (core::mem::take(&mut self.files), core::mem::take(&mut self.lost));
         files.sort_unstable();
         files.dedup();
-        lost.sort_unstable_by(|a, b| a.0.cmp(&b.0).then((a.1 as usize).cmp(&(b.1 as usize))));
+        lost.sort_unstable();
         lost.dedup();
         (files, lost)
     }
@@ -672,7 +671,7 @@ impl System for Volume {
 fn final_path(handle: &OwnedHandle, flags: u32, into: &mut Vec<u16>) -> io::Result<()> {
     loop {
         let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
-        into.resize(room as usize, 0);
+        into.resize(room.to_usize(), 0);
         // SAFETY: an open handle and a buffer of the length given.
         let len = unsafe {
             GetFinalPathNameByHandleW(
@@ -682,11 +681,11 @@ fn final_path(handle: &OwnedHandle, flags: u32, into: &mut Vec<u16>) -> io::Resu
                 flags,
             )
         };
-        let len = len as usize;
+        let len = len.to_usize();
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
-        if len < room as usize {
+        if len < room.to_usize() {
             into.truncate(len);
             return Ok(());
         }
@@ -988,7 +987,7 @@ impl Journal {
     pub(super) fn take(&mut self, result: io::Result<u32>) -> Taken {
         let start = self.next;
         let got = match result {
-            Ok(got) => got as usize,
+            Ok(got) => got.to_usize(),
             Err(error) => return self.failed(error),
         };
         let Some(bytes) = crate::pod::bytes_of_slice(&self.buffer).get(..got) else {
@@ -1002,7 +1001,7 @@ impl Journal {
             Err(why) => return self.end(format_args!("reading it: {why}")),
         };
         for record in &records {
-            let (at, len) = (record.name.0 as usize, record.name.1 as usize);
+            let (at, len) = (record.name.0.to_usize(), record.name.1.to_usize());
             let name = if len == 0 {
                 None
             } else if let Some(name) = bytes.get(at..).and_then(|rest| rest.get(..len)) {

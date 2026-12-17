@@ -42,7 +42,7 @@ struct Eligibility {
     yielded: u8,
 }
 
-const _: () = assert!(MAX_THREADS <= u8::BITS as usize, "one eligibility bit per thread");
+const _: () = assert!(MAX_THREADS <= core::mem::size_of::<u8>() * 8, "one eligibility bit per thread");
 
 impl Eligibility {
     fn from_marks(marks: &[Mark; MAX_THREADS]) -> Self {
@@ -82,10 +82,15 @@ fn branch_index(at: usize) -> u32 {
     u32::try_from(at).unwrap_or_else(|_| crate::fail("blaze-check: branch position exceeds u32"))
 }
 
+fn load_letter(pos: u16) -> char {
+    char::from_u32(u32::from(b'a') + u32::from(pos))
+        .unwrap_or_else(|| crate::fail("blaze-check: invalid load letter"))
+}
+
 /// [`Schedule::start`] of a branch at `at` running `active`, after the schedule `prev`.
 fn run_start(branches: &[Branch], at: u32, active: Option<usize>, prev: Option<u32>) -> u32 {
     let Some(prev) = prev else { return at };
-    match branches.get(prev as usize) {
+    match branches.get(crate::index(prev)) {
         Some(Branch::Schedule(before)) if before.active() == active => before.start,
         Some(Branch::Schedule(_) | Branch::Load { .. } | Branch::Spurious(_)) => at,
         None => crate::fail("blaze-check: missing preceding branch"),
@@ -100,7 +105,7 @@ impl Schedule {
     /// Preemptions up to and including this branch.
     fn preemptions(&self) -> u8 {
         match self.initial {
-            Some(initial) if Some(initial as usize) != self.active() => self.preemptions.saturating_add(1),
+            Some(initial) if Some(usize::from(initial)) != self.active() => self.preemptions.saturating_add(1),
             Some(_) | None => self.preemptions,
         }
     }
@@ -234,19 +239,19 @@ impl Path {
             if branches.len() == max {
                 return Err(format!("schedule exceeds the configured limit of {max} branches"));
             }
-            if branches.len() == u32::MAX as usize {
+            if branches.len() == crate::index(u32::MAX) {
                 return Err(String::from("schedule length exceeds the u32 position range"));
             }
             let branch = match char {
                 '0'..='7' | '.' => {
                     let mut threads = [Mark::Skip; MAX_THREADS];
                     if char != '.' {
-                        let index = char as usize - '0' as usize;
+                        let index = crate::index(u32::from(char) - u32::from('0'));
                         *threads.get_mut(index).ok_or_else(|| format!("invalid thread {char}"))? =
                             Mark::Active;
                     }
                     let at = u32::try_from(branches.len())
-                        .map_err(|_| String::from("schedule branch index exceeds u32"))?;
+                        .map_err(|error| format!("schedule branch index exceeds u32: {error}"))?;
                     let active = threads.iter().position(|&it| it == Mark::Active);
                     let start = run_start(&branches, at, active, prev);
                     let schedule = Schedule {
@@ -262,7 +267,7 @@ impl Path {
                 }
                 'a'..='z' => Branch::Load {
                     pos: u16::try_from(u32::from(char) - u32::from('a'))
-                        .map_err(|_| String::from("invalid load letter"))?,
+                        .map_err(|error| format!("invalid load letter: {error}"))?,
                     len: 0,
                 },
                 '{' => {
@@ -279,8 +284,8 @@ impl Path {
                     let pos = digits
                         .parse()
                         // alloc: a finding's or an error's text, made once, when the model stops
-                        .map_err(|_| {
-                            format!("`{{{digits}}}` in a schedule is not a load choice")
+                        .map_err(|error| {
+                            format!("`{{{digits}}}` in a schedule is not a load choice: {error}")
                         })?;
                     Branch::Load { pos, len: 0 }
                 }
@@ -345,7 +350,7 @@ impl Path {
             self.mode = Mode::Invalid;
             return Err(Stuck::BadReplay(self.pos, String::from("schedule ended early")));
         }
-        if self.branches.len() >= self.max || self.branches.len() >= u32::MAX as usize {
+        if self.branches.len() >= self.max || self.branches.len() >= crate::index(u32::MAX) {
             self.limit = Limit::Reached;
             return Err(Stuck::TooLong(self.branches.len()));
         }
@@ -358,7 +363,7 @@ impl Path {
     }
 
     fn schedule(&self, at: u32) -> &Schedule {
-        match self.branches.get(at as usize) {
+        match self.branches.get(crate::index(at)) {
             Some(Branch::Schedule(it)) => it,
             Some(Branch::Load { .. } | Branch::Spurious(_)) | None => {
                 crate::fail("blaze-check: invalid schedule link")
@@ -367,7 +372,7 @@ impl Path {
     }
 
     fn schedule_mut(&mut self, at: u32) -> &mut Schedule {
-        match self.branches.get_mut(at as usize) {
+        match self.branches.get_mut(crate::index(at)) {
             Some(Branch::Schedule(it)) => it,
             Some(Branch::Load { .. } | Branch::Spurious(_)) | None => {
                 crate::fail("blaze-check: invalid schedule link")
@@ -605,7 +610,7 @@ impl Path {
                     Some(at) => out.push(char::from(b'0' + crate::rt::thread_id(at))),
                     None => out.push('.'),
                 },
-                Branch::Load { pos, .. } if *pos < 26 => out.push(char::from(b'a' + (*pos & 0xff) as u8)),
+                Branch::Load { pos, .. } if *pos < 26 => out.push(load_letter(*pos)),
                 // alloc: a finding's replayable trail, made once, when the model stops
                 Branch::Load { pos, .. } => out.push_str(&format!("{{{pos}}}")),
                 Branch::Spurious(spur) => out.push(if *spur { '+' } else { '-' }),
@@ -664,7 +669,7 @@ mod tests {
                 if let Branch::Schedule(schedule) = branch {
                     assert_eq!(
                         schedule.start,
-                        self.walk_start(at as u32),
+                        self.walk_start(super::branch_index(at)),
                         "the start of schedule {at}"
                     );
                 }
@@ -675,7 +680,7 @@ mod tests {
     /// The threads at branch `pos` of every execution: a function of the position, as a
     /// deterministic model's are of the path before it.
     fn marks(seed: u64, pos: usize) -> [Mark; MAX_THREADS] {
-        let mut rng = Rng::new(blaze_rng::mix(seed ^ (pos as u64) << 20));
+        let mut rng = Rng::new(blaze_rng::mix(seed ^ (u64::from(super::branch_index(pos)) << 20)));
         let mut marks = [Mark::Disabled; MAX_THREADS];
         for mark in &mut marks[..3] {
             *mark = match rng.below(5) {
@@ -684,7 +689,7 @@ mod tests {
                 _ => Mark::Skip,
             };
         }
-        let first = rng.below(3) as usize;
+        let first = rng.index(3);
         if let Some(at) = (0..3).map(|it| (first + it) % 3).find(|&it| marks[it] == Mark::Skip) {
             marks[at] = Mark::Active;
         }
@@ -703,7 +708,7 @@ mod tests {
                     if path.branch_thread(marks(seed, pos)).is_err() {
                         panic!("the path does not fit its marks at {pos}");
                     }
-                    if blaze_rng::mix(seed ^ pos as u64) % 3 == 0 {
+                    if blaze_rng::mix(seed ^ u64::from(super::branch_index(pos))) % 3 == 0 {
                         assert!(path.branch_load(2).is_ok());
                     }
                     let point = rng.index(path.pos());

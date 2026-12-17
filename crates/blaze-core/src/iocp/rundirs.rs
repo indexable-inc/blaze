@@ -21,12 +21,10 @@ use blaze_sys::windows::{
     },
 };
 
-use super::sys;
+use super::sys::{self, BACKSLASH};
 
 /// Paths given back that are kept for the next runs.
 const KEPT: usize = 256;
-
-const BACKSLASH: u16 = b'\\' as u16;
 
 /// A directory search needs FindClose, not the CloseHandle used by OwnedHandle.
 struct Search(Handle);
@@ -142,7 +140,7 @@ impl RunDirs {
         let mut found: WIN32_FIND_DATAW = unsafe { core::mem::zeroed() };
         'descend: loop {
             let mut at = self.wide.len();
-            self.wide.extend_from_slice(&[BACKSLASH, b'*' as u16, 0]);
+            self.wide.extend_from_slice(&[BACKSLASH, u16::from(b'*'), 0]);
             // SAFETY: a NUL-terminated pattern and a buffer to fill.
             let find = unsafe { FindFirstFileW(self.wide.as_ptr(), &mut found) };
             self.wide.truncate(at);
@@ -163,7 +161,7 @@ impl RunDirs {
                     continue;
                 };
                 let name = found.cFileName.split(|&unit| unit == 0).next().unwrap_or_default();
-                if !name.is_empty() && name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                if !name.is_empty() && name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
                     self.wide.push(BACKSLASH);
                     self.wide.extend_from_slice(name);
                     let attributes = found.dwFileAttributes;

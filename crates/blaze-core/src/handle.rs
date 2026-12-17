@@ -20,7 +20,7 @@ use core::{
 };
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Brand, Vec};
+use blaze_own::{Alloc, Brand, DropWith, cap::Vec, replace_linear};
 
 // ---------------------------------------------------------------------------
 // Handle kinds & 8-byte generational branded `Handle<'io, K>`
@@ -395,13 +395,14 @@ struct Slot<V> {
 pub struct HandleTable<'io, K, V, P: Planted<HandleTablePlant> = NoPlant> {
     brand: Brand<'io>,
     max_slots: u32,
-    slots: Vec<Slot<V>, Alloc<'io>>,
-    free_list: Vec<u32, Alloc<'io>>,
+    alloc: Alloc<'io>,
+    slots: Vec<Slot<V>>,
+    free_list: Vec<u32>,
     live_count: u32,
     retired_count: u32,
     /// Records every `(task, slot)` ever inserted for the `ReclaimStaleSlotWithoutOwnerCheck`
     /// planted-bug control; untouched in production (`NoPlant`).
-    planted_task_slots: Vec<(TaskId, u32), Alloc<'io>>,
+    planted_task_slots: Vec<(TaskId, u32)>,
     plant: P,
     _kind: PhantomData<K>,
 }
@@ -411,20 +412,19 @@ fn slot_index(slot: u32) -> Option<usize> {
     usize::try_from(slot).ok()
 }
 
+impl<K, V, P: Planted<HandleTablePlant>> Drop for HandleTable<'_, K, V, P> {
+    fn drop(&mut self) {
+        // Release both index buffers before running arbitrary V destructors.
+        replace_linear(&mut self.free_list, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.planted_task_slots, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.slots, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'io, K, V> HandleTable<'io, K, V, NoPlant> {
     /// Creates a bounded, empty handle table.
     pub fn new(opts: HandleTableOpts<'io, 'io>) -> Self {
-        Self {
-            brand: opts.brand,
-            max_slots: opts.max_slots,
-            slots: Vec::new_in(opts.alloc),
-            free_list: Vec::new_in(opts.alloc),
-            live_count: 0,
-            retired_count: 0,
-            planted_task_slots: Vec::new_in(opts.alloc),
-            plant: NoPlant,
-            _kind: PhantomData,
-        }
+        Self::with_plant(opts, NoPlant)
     }
 
     /// Creates a bounded handle table pre-seeded with one initial entry at slot 0 (e.g. root dir).
@@ -435,10 +435,12 @@ impl<'io, K, V> HandleTable<'io, K, V, NoPlant> {
     ) -> (Self, Handle<'io, K>) {
         let brand = opts.brand;
         let mut table = Self::new(opts);
-        table.slots.push(Slot {
-            generation: NonZeroU32::MIN,
-            state: SlotState::Live { owner, value },
-        });
+        with alloc = table.alloc {
+            table.slots.push(Slot {
+                generation: NonZeroU32::MIN,
+                state: SlotState::Live { owner, value },
+            });
+        }
         table.live_count = 1;
         (table, Handle::new(0, NonZeroU32::MIN, brand))
     }
@@ -449,12 +451,13 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
     pub fn with_plant(opts: HandleTableOpts<'io, 'io>, plant: P) -> Self {
         Self {
             brand: opts.brand,
+            alloc: opts.alloc,
             max_slots: opts.max_slots,
-            slots: Vec::new_in(opts.alloc),
-            free_list: Vec::new_in(opts.alloc),
+            slots: Vec::new(),
+            free_list: Vec::new(),
             live_count: 0,
             retired_count: 0,
-            planted_task_slots: Vec::new_in(opts.alloc),
+            planted_task_slots: Vec::new(),
             plant,
             _kind: PhantomData,
         }
@@ -516,20 +519,22 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
             entry.state = SlotState::Live { owner, value };
             self.live_count += 1;
             if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {
-                self.planted_task_slots.push((owner, slot_idx));
+                with alloc = self.alloc { self.planted_task_slots.push((owner, slot_idx)); }
             }
             return Ok(Handle::new(slot_idx, entry.generation, self.brand));
         }
 
         let slot_idx = u32::try_from(self.slots.len())
             .map_err(|_| HandleError::TableFull { max_slots: self.max_slots })?;
-        self.slots.push(Slot {
-            generation: initial_gen,
-            state: SlotState::Live { owner, value },
-        });
+        with alloc = self.alloc {
+            self.slots.push(Slot {
+                generation: initial_gen,
+                state: SlotState::Live { owner, value },
+            });
+        }
         self.live_count += 1;
         if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {
-            self.planted_task_slots.push((owner, slot_idx));
+            with alloc = self.alloc { self.planted_task_slots.push((owner, slot_idx)); }
         }
         Ok(Handle::new(slot_idx, initial_gen, self.brand))
     }
@@ -623,7 +628,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         let prev = core::mem::replace(&mut entry.state, next_state);
         self.live_count -= 1;
         if push_free {
-            self.free_list.push(slot_idx);
+            with alloc = self.alloc { self.free_list.push(slot_idx); }
         }
         match prev {
             SlotState::Live { value, .. } => Some(value),
@@ -698,7 +703,7 @@ mod tests {
     use core::num::NonZeroU32;
 
     use blaze_own::testing::heap;
-    use blaze_own::{Alloc, Vec, with_brand};
+    use blaze_own::{DropWith, LinearGuard, cap::Vec, with_brand};
     use blaze_sim::{Broke, Config};
 
     use super::{
@@ -721,9 +726,8 @@ mod tests {
                         HandleTableOpts { brand, max_slots: 16, alloc },
                         plant,
                     );
-                let mut live: Vec<(TaskId, Handle<'_, FileKind>, u64), Alloc<'_>> =
-                    Vec::new_in(alloc);
-                let mut dead: Vec<Handle<'_, FileKind>, Alloc<'_>> = Vec::new_in(alloc);
+                let mut live = LinearGuard::new(Vec::<(TaskId, Handle<'_, FileKind>, u64)>::new(), |v| v.drop_with(alloc));
+                let mut dead = LinearGuard::new(Vec::<Handle<'_, FileKind>>::new(), |v| v.drop_with(alloc));
                 let mut next_val: u64 = 1;
 
                 let ops = tape.below(48, "ops");
@@ -743,7 +747,7 @@ mod tests {
                                         ));
                                         return;
                                     }
-                                    live.push((task, hdl, val));
+                                    with alloc = alloc { live.push((task, hdl, val)); }
                                 }
                                 Err(HandleError::TableFull { .. }) => {}
                                 Err(e) => {
@@ -759,7 +763,7 @@ mod tests {
                                     .min(live.len() - 1);
                                 let (owner, hdl, val) = live.remove_swap(idx);
                                 match table.remove(hdl, owner) {
-                                    Ok(got) if got == val => dead.push(hdl),
+                                    Ok(got) if got == val => with alloc = alloc { dead.push(hdl) },
                                     Ok(got) => {
                                         result = Err(Broke::Oracle(format!(
                                             "close returned {got}, expected {val}"
@@ -778,17 +782,14 @@ mod tests {
                         2 => {
                             // Cancel `task`: reclaim all of `task`'s handles, verify siblings untouched.
                             let mut expected_reclaimed = 0u32;
-                            let mut kept: Vec<(TaskId, Handle<'_, FileKind>, u64), Alloc<'_>> =
-                                Vec::new_in(alloc);
-                            for &(owner, hdl, val) in live.as_slice() {
-                                if owner == task {
-                                    expected_reclaimed += 1;
-                                    dead.push(hdl);
-                                } else {
-                                    kept.push((owner, hdl, val));
+                            live.retain_mut(|(owner, hdl, _)| {
+                                if *owner != task {
+                                    return true;
                                 }
-                            }
-                            live = kept;
+                                expected_reclaimed += 1;
+                                with alloc = alloc { dead.push(*hdl); }
+                                false
+                            });
                             let mut actual = 0u32;
                             match table.reclaim_task(task, ExitKind::Cancelled, |_| actual += 1) {
                                 Ok(n) if n == expected_reclaimed && actual == expected_reclaimed => {}
@@ -803,17 +804,14 @@ mod tests {
                         3 => {
                             // Normal exit check: must fail with `LeakedHandles` iff task still holds handles.
                             let mut task_owned = 0u32;
-                            let mut kept: Vec<(TaskId, Handle<'_, FileKind>, u64), Alloc<'_>> =
-                                Vec::new_in(alloc);
-                            for &(owner, hdl, val) in live.as_slice() {
-                                if owner == task {
-                                    task_owned += 1;
-                                    dead.push(hdl);
-                                } else {
-                                    kept.push((owner, hdl, val));
+                            live.retain_mut(|(owner, hdl, _)| {
+                                if *owner != task {
+                                    return true;
                                 }
-                            }
-                            live = kept;
+                                task_owned += 1;
+                                with alloc = alloc { dead.push(*hdl); }
+                                false
+                            });
                             let res = table.reclaim_task(task, ExitKind::Normal, |_| {});
                             if task_owned == 0 && res != Ok(0) {
                                 result = Err(Broke::Oracle(format!(
@@ -895,7 +893,6 @@ mod tests {
     fn deterministic_slot_allocation_replays_identically() {
         let h = heap();
         let run_once = || {
-            let mut slots = Vec::new_in(h.alloc());
             with_brand(|brand| {
                 let mut table: HandleTable<'_, FileKind, u32> =
                     HandleTable::new(HandleTableOpts { brand, max_slots: 8, alloc: h.alloc() });
@@ -903,15 +900,12 @@ mod tests {
                 let b = table.insert(TaskId(1), 20).unwrap();
                 table.remove(a, TaskId(1)).unwrap();
                 let c = table.insert(TaskId(2), 30).unwrap();
-                slots.push((a.slot(), a.generation().get()));
-                slots.push((b.slot(), b.generation().get()));
-                slots.push((c.slot(), c.generation().get()));
                 // `c` deterministically reuses slot 0 with generation 2.
                 assert_eq!((c.slot(), c.generation().get()), (0, 2));
                 assert!(matches!(table.get(a), Err(HandleError::Stale { slot: 0, .. })));
-            });
-            slots
+                [(a.slot(), a.generation().get()), (b.slot(), b.generation().get()), (c.slot(), c.generation().get())]
+            })
         };
-        assert_eq!(run_once().as_slice(), run_once().as_slice());
+        assert_eq!(run_once(), run_once());
     }
 }

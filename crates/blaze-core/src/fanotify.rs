@@ -65,7 +65,8 @@ use std::{
 };
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_mem::{RegionVec, Tag as MemTag};
+use blaze_mem::Tag as MemTag;
+use blaze_own::{blaze_int::{Cast, idx}, cap};
 use blaze_sys::{
     Errno, Fd, Path as SysPath,
     linux::{self, FileHandle},
@@ -75,6 +76,7 @@ use std::alloc::{Allocator, Global};
 
 use crate::{
     Done, FileName,
+    region_alloc::RegionAlloc,
     utf8::push_lossy,
     watch::{Batch, Span, Strings, is_under, join, valid},
 };
@@ -198,7 +200,8 @@ const SEEN: usize = 1 << 16;
 struct Dirs<V> {
     /// The first entry of each hash.
     heads: Map<u64, u32, FixedState, Global>,
-    entries: RegionVec<Entry<V>>,
+    entries: cap::Vec<Entry<V>>,
+    storage: RegionAlloc,
     /// The first entry let go, the rest through their `next`.
     free: u32,
     len: usize,
@@ -221,17 +224,26 @@ fn hash(key: &[u8]) -> u64 {
     hasher.finish()
 }
 
+impl<V> Drop for Dirs<V> {
+    fn drop(&mut self) {
+        self.storage.release(&mut self.entries);
+    }
+}
+
 impl<V: Copy> Dirs<V> {
     /// A table with room for `heads` hashes reserved, so it allocates nothing until it holds
     /// more.
     fn new(heads: usize) -> io::Result<Dirs<V>> {
+        let storage = RegionAlloc::for_array::<Entry<V>>(DIRS, MemTag::Io).map_err(io::Error::other)?;
+        let strings = Strings::new()?;
         Ok(Dirs {
             // alloc: setup, once per room, reused by every watch after.
             heads: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: Some(heads) }),
-            entries: RegionVec::new(DIRS, MemTag::Io).map_err(io::Error::other)?,
+            entries: cap::Vec::new(),
+            storage,
             free: NONE,
             len: 0,
-            strings: Strings::new()?,
+            strings,
         })
     }
 
@@ -240,18 +252,18 @@ impl<V: Copy> Dirs<V> {
     }
 
     fn key_of(&self, entry: &Entry<V>) -> Option<&[u8]> {
-        self.strings.bytes(entry.span).get(..entry.key as usize)
+        self.strings.bytes(entry.span).get(..idx(entry.key))
     }
 
     fn name_of(&self, entry: &Entry<V>) -> Option<&str> {
-        let name = self.strings.bytes(entry.span).get(entry.key as usize..)?;
+        let name = self.strings.bytes(entry.span).get(idx(entry.key)..)?;
         core::str::from_utf8(name).ok()
     }
 
     fn find(&self, key: &[u8]) -> Option<u32> {
         let mut at = *self.heads.get(&hash(key))?;
         while at != NONE {
-            let entry = self.entries.get(at as usize)?;
+            let entry = self.entries.get(idx(at))?;
             if self.key_of(entry)? == key {
                 return Some(at);
             }
@@ -261,7 +273,7 @@ impl<V: Copy> Dirs<V> {
     }
 
     fn get(&self, key: &[u8]) -> Option<(V, &str)> {
-        let entry = self.entries.get(self.find(key)? as usize)?;
+        let entry = self.entries.get(idx(self.find(key)?))?;
         Some((entry.value, self.name_of(entry)?))
     }
 
@@ -271,9 +283,6 @@ impl<V: Copy> Dirs<V> {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid fanotify key"));
         }
         let key_len = u32::try_from(key.len()).map_err(io::Error::other)?;
-        let bytes = key.len().checked_add(name.len()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "fanotify key and path too long")
-        })?;
         if !self.remove(key) {
             return Err(io::Error::other("invalid fanotify directory chain"));
         }
@@ -281,18 +290,20 @@ impl<V: Copy> Dirs<V> {
             self.squeeze();
         }
         if self.free == NONE {
-            self.entries.reserve(1).map_err(io::Error::other)?;
+            self.storage.reserve(&mut self.entries, 1).map_err(io::Error::other)?;
         }
-        self.strings.reserve(bytes)?;
-        let span = self.strings.push(key);
-        let span = Span::joined(span, self.strings.push(name.as_bytes()));
+        let span = self.strings.push(key, name.as_bytes())?;
         let hash = hash(key);
         let head = self.heads.entry(hash).or_insert(NONE);
         let entry = Entry { span, key: key_len, next: *head, value };
         let at = match self.free {
-            NONE => self.entries.push_id(entry),
+            NONE => {
+                let at = u32::try_from(self.entries.len()).map_err(io::Error::other)?;
+                self.storage.push(&mut self.entries, entry).map_err(io::Error::other)?;
+                at
+            }
             at => {
-                let slot = self.entries.get_mut(at as usize)
+                let slot = self.entries.get_mut(idx(at))
                     .ok_or_else(|| io::Error::other("invalid free directory slot"))?;
                 self.free = slot.next;
                 *slot = entry;
@@ -310,7 +321,7 @@ impl<V: Copy> Dirs<V> {
         let Some(&first) = self.heads.get(&hash) else { return true };
         let (mut before, mut at) = (NONE, first);
         while at != NONE {
-            let Some(entry) = self.entries.get(at as usize) else { return false };
+            let Some(entry) = self.entries.get(idx(at)) else { return false };
             let Some(stored) = self.key_of(entry) else { return false };
             let next = entry.next;
             if stored != key {
@@ -321,11 +332,11 @@ impl<V: Copy> Dirs<V> {
                 (NONE, NONE) => _ = self.heads.remove(&hash),
                 (NONE, next) => _ = self.heads.insert(hash, next),
                 (before, next) => {
-                    let Some(prior) = self.entries.get_mut(before as usize) else { return false };
+                    let Some(prior) = self.entries.get_mut(idx(before)) else { return false };
                     prior.next = next;
                 }
             }
-            let Some(entry) = self.entries.get_mut(at as usize) else { return false };
+            let Some(entry) = self.entries.get_mut(idx(at)) else { return false };
             self.strings.free(core::mem::take(&mut entry.span));
             entry.next = self.free;
             self.free = at;
@@ -772,10 +783,10 @@ fn c_path<'a, A: Allocator>(into: &'a mut Vec<u8, A>, bytes: &[u8]) -> io::Resul
     into.clear();
     into.extend_from_slice(bytes);
     into.push(0);
-    CStr::from_bytes_with_nul(into.as_slice()).map_err(|_| {
+    CStr::from_bytes_with_nul(into.as_slice()).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{}: a path with a NUL in it", String::from_utf8_lossy(bytes)),
+            format!("{}: {error}", String::from_utf8_lossy(bytes)),
         )
     })
 }
@@ -1028,7 +1039,7 @@ fn name_to_handle(fd: Fd, path: SysPath<'_>, flags: linux::AtFlags) -> io::Resul
 /// The file of a handle, opened as a path only, against the file system of `mount`.
 fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> {
     let handle = FileHandle::new(kind, bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a file handle longer than any"))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let opened = crate::raw::retry_intr(|| {
         linux::open_by_handle_at(
             Fd::new(mount),
@@ -1041,14 +1052,16 @@ fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> 
     Ok(unsafe { OwnedFd::from_raw_fd(opened.into_raw()) })
 }
 
+const PATH_BYTES: usize = Cast::<core::ffi::c_int, usize>::narrow_or_stop(PATH_MAX);
+
 /// Where the file open as `fd` is now, read into `link` (grown once to `PATH_MAX`): how many of
 /// its bytes; `ESTALE` for one removed since.
 fn path_of(fd: &OwnedFd, link: &mut Vec<u8>) -> io::Result<usize> {
     let mut proc = [0u8; 32];
     write!(proc.as_mut_slice(), "/proc/self/fd/{}\0", fd.as_raw_fd())?;
     let proc = CStr::from_bytes_until_nul(&proc).map_err(io::Error::other)?;
-    if link.len() < PATH_MAX as usize {
-        link.resize(PATH_MAX as usize, 0);
+    if link.len() < PATH_BYTES {
+        link.resize(PATH_BYTES, 0);
     }
     crate::raw::retry_intr(|| {
         let target = linux::readlinkat(linux::CWD, SysPath::new(proc), link)?;
@@ -1062,12 +1075,12 @@ fn path_of(fd: &OwnedFd, link: &mut Vec<u8>) -> io::Result<usize> {
 
 /// `root` with its links resolved (as [`std::fs::canonicalize`] does), into `into`.
 fn canonical(root: &Path, into: &mut PathBuf) -> io::Result<()> {
-    let mut resolved = [0u8; PATH_MAX as usize];
+    let mut resolved = [0u8; PATH_BYTES];
     blaze_mem::scratch::with_bytes(|c| {
         c.extend_from_slice(root.as_os_str().as_bytes());
         c.push(0);
         let c = CStr::from_bytes_with_nul(c.as_slice())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let bytes = realpath_into(SysPath::new(c), &mut resolved)
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         into.as_mut_os_string().clear();

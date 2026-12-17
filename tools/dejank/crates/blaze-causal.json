@@ -46,6 +46,15 @@
         "crates/blaze-causal/src/parquet.rs",
         "crates/blaze-causal/src/tab.rs"
       ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Migrated eight graph and Parquet scratch vectors and eliminated the reader schema vector.",
+      "mechanism": "LinearGuard releases cap::Vec storage on early returns. Five error mappings distinguish allocation failure categories. Retained stored vectors where the graph API, Value and Batch require them. No numeric or pointer casts found. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-causal/src/graph.rs",
+        "crates/blaze-causal/src/parquet.rs"
+      ]
     }
   ],
   "open": [],
@@ -59,6 +68,7 @@
     "Cross-crate audit in H76 (#3932) verified blaze-sim test integration (2 256-case entry points, 3 planted faults) and blaze-lint fixture alignment with zero P0/P1 mismatches.",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",
     "H274. Reviewed all source and inline test code for the listed Stage-0 operations. No replacements or source changes. Static review only. No builds, checks or tests ran.",
-    "H312 safe-by-default audit hardened graph.rs, parquet.rs, and tab.rs with zero Stage-0 traps (static review only)."
+    "H312 safe-by-default audit hardened graph.rs, parquet.rs, and tab.rs with zero Stage-0 traps (static review only).",
+    "H373 migrated scratch storage while preserving graph and serialization interfaces."
   ]
 }

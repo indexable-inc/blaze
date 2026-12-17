@@ -39,7 +39,9 @@ use core::cmp::Ordering;
 #[cfg(feature = "edge-first")]
 use core::ops::{Range, RangeInclusive};
 #[cfg(feature = "edge-first")]
-use crate::Root;
+use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec, replace_linear};
+#[cfg(feature = "edge-first")]
+use crate::board::u64_of;
 #[cfg(feature = "edge-first")]
 use crate::tape::{Choice, Tape, list_stop_one_in};
 
@@ -102,16 +104,6 @@ fn decoded(value: u64) -> Option<(usize, Last)> {
     }
 }
 
-/// A count of elements as a `u64`.
-#[cfg(feature = "edge-first")]
-#[expect(
-    blaze::as_cast,
-    reason = "a count of elements, `usize` to `u64`, widens on every target blaze builds"
-)]
-fn wide(count: usize) -> u64 {
-    count as u64
-}
-
 /// The decision of an element the list's size forces, after `earlier` elements: no choice for
 /// the first; else one, labelled [`REPLAY`], calm fresh.
 #[cfg(feature = "edge-first")]
@@ -119,7 +111,7 @@ fn forced(tape: &Tape, earlier: usize) -> Option<(usize, Last)> {
     if earlier == 0 {
         return None;
     }
-    let n = wide(earlier);
+    let n = u64_of(earlier);
     decoded(tape.draw_shaped(REPLAY, FORMS * n, |raw| replay_part(raw, n)))
 }
 
@@ -133,7 +125,7 @@ fn going_on(
     label: &'static str,
     earlier: usize,
 ) -> Option<Option<(usize, Last)>> {
-    let n = wide(earlier);
+    let n = u64_of(earlier);
     let value = tape.draw_shaped(label, 1 + FORMS * n, |raw| {
         if stop > 1 && raw % stop != 0 { 1 + replay_part(raw, n) } else { 0 }
     });
@@ -176,13 +168,22 @@ pub(crate) struct Shaping {
     /// tape keeps no choices of its own, and still replays). An element's own choices are a
     /// range of it; cleared when the outermost open list closes, so an inner list's elements
     /// stay inside its outer element's range.
-    taken: blaze_own::Vec<Choice, Root>,
+    taken: CapVec<Choice>,
     /// Lists open, nested.
     lists: u32,
     /// The copied values a replayed element draws, in reverse: the next is the last.
-    replay: blaze_own::Vec<u64, Root>,
+    replay: CapVec<u64>,
     /// An element is being replayed: every draw takes one copied value, in step.
     replaying: bool,
+}
+
+#[cfg(feature = "edge-first")]
+impl Drop for Shaping {
+    fn drop(&mut self) {
+        let alloc = crate::root_alloc();
+        replace_linear(&mut self.taken, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.replay, CapVec::new()).drop_with(alloc);
+    }
 }
 
 #[cfg(feature = "edge-first")]
@@ -193,9 +194,9 @@ impl Shaping {
     #[blaze::nonblocking]
     pub(crate) fn new() -> Shaping {
         Shaping {
-            taken: blaze_own::Vec::new_in(Root::default()),
+            taken: CapVec::new(),
             lists: 0,
-            replay: blaze_own::Vec::new_in(Root::default()),
+            replay: CapVec::new(),
             replaying: false,
         }
     }
@@ -218,7 +219,9 @@ impl Shaping {
     /// A choice the tape drew, kept while a list is open.
     pub(crate) fn drew(&mut self, choice: Choice) {
         if self.lists > 0 {
-            self.taken.push(choice);
+            with alloc = crate::root_alloc() {
+                self.taken.push(choice);
+            }
         }
     }
 
@@ -247,8 +250,10 @@ impl Shaping {
         self.replay.clear();
         let Some(span) = self.taken.as_slice().get(from) else { return false };
         if let Some((&final_choice, rest)) = span.split_last() {
-            self.replay.push(nudged(final_choice, last));
-            self.replay.extend(rest.iter().rev().map(|choice| choice.value));
+            with alloc = crate::root_alloc() {
+                self.replay.push(nudged(final_choice, last));
+                self.replay.extend_from_iter(rest.iter().rev().map(|choice| choice.value));
+            }
         }
         self.replaying = true;
         true
@@ -333,8 +338,11 @@ pub(crate) fn vec_shaped<T>(
     let initial = edge.unwrap_or(min).min(1024);
     let mut out = Vec::with_capacity(initial);
     // Where each element's own choices lie in the shaping's `taken`.
-    let mut owns: blaze_own::Vec<Range<usize>, Root> =
-        blaze_own::Vec::with_capacity_in(initial, Root::default());
+    let alloc = crate::root_alloc();
+    let mut owns = LinearGuard::new(
+        with alloc = alloc { CapVec::<Range<usize>>::with_capacity(initial) },
+        move |v| v.drop_with(alloc),
+    );
     tape.with_shaping(label, Shaping::open_list);
     // Bounded by the edge size or by `max`, and past `min` each turn draws, so a recorded
     // tape's bound holds it.
@@ -361,7 +369,9 @@ pub(crate) fn vec_shaped<T>(
         };
         let (item, own) = one_element(tape, label, source, &mut element, repetition);
         out.push(item);
-        owns.push(own);
+        with alloc = alloc {
+            owns.push(own);
+        }
     }
     // A panic in an element leaves the list open: the next case's `reset` clears it.
     tape.with_shaping(label, Shaping::close_list);

@@ -26,7 +26,7 @@ use std::{
 };
 
 use blaze_machine::Request;
-use blaze_own::{Alloc, Share, Vec};
+use blaze_own::{Alloc, DropWith, Share, cap::Vec, replace_linear};
 
 pub(crate) fn fmt_into<W: fmt::Write + Default>(args: fmt::Arguments<'_>) -> W {
     let mut out = W::default();
@@ -90,13 +90,20 @@ pub struct FixedBufIndex(pub u16);
 /// Hard upper bound for a lent-slice [`Read`] served from the driver's per-worker scratch buffer.
 pub const LENT_READ_MAX: ByteLen = ByteLen(64 * 1024);
 
-/// Caller-owned DMA buffer backed by an explicit caller allocator (`blaze_own::Vec`), moved into
+/// Caller-owned DMA buffer backed by an explicit caller allocator (`blaze_own::cap::Vec`), moved into
 /// a request and returned in its answer (zero global heap allocation).
 #[blaze::linear]
 #[derive(Debug)]
 pub struct DmaBuf<'a> {
-    pub(crate) bytes: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    bytes: Vec<u8>,
     buf_index: Option<FixedBufIndex>,
+}
+
+impl Drop for DmaBuf<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> DmaBuf<'a> {
@@ -104,7 +111,8 @@ impl<'a> DmaBuf<'a> {
     #[inline]
     pub fn with_capacity_in(cap: ByteLen, alloc: Alloc<'a>) -> Self {
         Self {
-            bytes: Vec::with_capacity_in(usize::try_from(cap.0).unwrap_or(usize::MAX), alloc),
+            alloc,
+            bytes: with alloc = alloc { Vec::with_capacity(usize::try_from(cap.0).unwrap_or(usize::MAX)) },
             buf_index: None,
         }
     }
@@ -112,13 +120,17 @@ impl<'a> DmaBuf<'a> {
     /// Creates a DMA buffer initialized with `data` copied into `alloc`.
     #[inline]
     pub fn from_slice_in(data: &[u8], alloc: Alloc<'a>) -> Self {
-        Self { bytes: Vec::from_slice_in(data, alloc), buf_index: None }
+        Self { alloc, bytes: with alloc = alloc { Vec::from_slice(data) }, buf_index: None }
+    }
+
+    fn append(&mut self, src: &[u8]) {
+        with alloc = self.alloc { self.bytes.extend_from_slice(src); }
     }
 
     fn fill_from(&mut self, src: &[u8], requested: usize) -> Option<ByteLen> {
         let filled = ByteLen::completed(src.len(), requested)?;
         if self.is_empty() {
-            self.bytes.extend_from_slice(src);
+            self.append(src);
         } else {
             self.as_mut_slice().get_mut(..src.len())?.copy_from_slice(src);
         }
@@ -178,15 +190,14 @@ impl<'a> DmaBuf<'a> {
     #[inline]
     pub fn resize_zero(&mut self, len: usize) {
         self.bytes.clear();
-        self.bytes.resize(len, 0);
+        with alloc = self.alloc { self.bytes.resize(len, 0); }
     }
 
     /// Consumes this linear buffer explicitly (freeing through its named allocator).
     #[blaze::consumes]
     #[inline]
     pub fn release(self) {
-        let Self { bytes, buf_index: _ } = self;
-        drop(bytes);
+        drop(self);
     }
 }
 

@@ -10,12 +10,14 @@ pub mod verification_body;
 
 use core::fmt;
 
+use blaze_own::Alloc;
 use blaze_own::fixed::FixedString;
 use blaze_report::frame::Choice;
 use blaze_report::frame::plain::View;
 pub(crate) use blaze_tool_rt::checkout;
 use blaze_tool_rt::cli_util::format_usage_text;
 pub(crate) use blaze_tool_rt::guarded;
+use blaze_tool_rt::guarded::Scratch;
 use blaze_tool_rt::sibling::normalize_tool_argv;
 use bstd::args::{ArgList, Args};
 use bstd::entry::{Error, Exit, Os, Status};
@@ -56,6 +58,10 @@ pub(crate) enum CliError {
     Out(OutError),
     Program(ManifestRefused),
     Text { what: &'static str },
+    Number { what: &'static str, source: core::num::ParseIntError },
+    Utf8 { what: &'static str, source: core::str::Utf8Error },
+    Home { what: &'static str, source: bstd::fs::HomeError },
+    Index { what: &'static str, source: core::num::TryFromIntError },
     Signals(bstd::procs::SignalError),
 }
 
@@ -69,13 +75,31 @@ impl fmt::Display for CliError {
             CliError::Fs(err) => write!(f, "{err}"),
             CliError::Out(err) => write!(f, "{err}"),
             CliError::Program(err) => write!(f, "the program: {err}"),
-            CliError::Text { what } => f.write_str(what),
+            CliError::Text { what }
+            | CliError::Number { what, .. }
+            | CliError::Utf8 { what, .. }
+            | CliError::Home { what, .. }
+            | CliError::Index { what, .. } => f.write_str(what),
             CliError::Signals(err) => write!(f, "command signal handler: {err}"),
         }
     }
 }
 
-impl core::error::Error for CliError {}
+impl core::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Number { source, .. } => Some(source),
+            Self::Utf8 { source, .. } => Some(source),
+            Self::Home { source, .. } => Some(source),
+            Self::Index { source, .. } => Some(source),
+            Self::Missing(err) => Some(err),
+            Self::Path(err) => Some(err),
+            Self::Fs(err) => Some(err),
+            Self::Out(err) => Some(err),
+            Self::Usage(_) | Self::UsageText(_) | Self::Text { .. } | Self::Program(_) | Self::Signals(_) => None,
+        }
+    }
+}
 
 blaze_own::enum_from!(CliError {
     Missing(Missing),
@@ -133,10 +157,11 @@ pub(crate) mod single_file {
 }
 
 pub(crate) mod units {
-    use blaze_own::Vec;
+    use blaze_own::{Alloc, cap::String};
     use bstd::mem::Frame;
 
     use crate::CliError;
+    use crate::guarded::guard;
 
     pub(crate) fn manifest_start_dir<'f>(manifest_path: &str, frame: &'f Frame) -> Result<&'f str, CliError> {
         if manifest_path.is_empty() {
@@ -147,62 +172,45 @@ pub(crate) mod units {
                 "--manifest-path must be relative to the checkout root (no leading `/`)",
             ));
         }
-        let mut parts: Vec<&str, &Frame> = Vec::new_in(frame);
-        for part in manifest_path.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if part == ".." {
-                return Err(CliError::Usage(
-                    "--manifest-path cannot contain `..` (must stay beneath the checkout root)",
-                ));
-            }
-            parts.push(part);
+        let mut parts = manifest_path.split('/').filter(|part| !part.is_empty() && *part != ".");
+        if parts.clone().any(|part| part == "..") {
+            return Err(CliError::Usage(
+                "--manifest-path cannot contain `..` (must stay beneath the checkout root)",
+            ));
         }
-        if parts.last().copied() != Some("Cargo.toml") {
+        if parts.next_back() != Some("Cargo.toml") {
             return Err(CliError::Usage("--manifest-path must name a `Cargo.toml` file"));
         }
-        parts.pop();
-        if parts.is_empty() {
-            return Ok("");
-        }
-        let mut joined = blaze_own::String::with_capacity_in(manifest_path.len().min(4096), frame);
-        for (idx, part) in parts.iter().enumerate() {
-            if idx > 0 {
-                joined.push('/');
+        let Some(first) = parts.next() else { return Ok("") };
+        with alloc = Alloc::of(frame) {
+            let mut joined = guard(String::with_capacity(manifest_path.len().min(4096)), alloc);
+            joined.0.push_str(first);
+            for part in parts {
+                joined.0.push('/');
+                joined.0.push_str(part);
             }
-            joined.push_str(part);
+            Ok(&*frame.alloc_str(joined.as_str()))
         }
-        Ok(&*frame.alloc_str(joined.as_str()))
     }
 }
 
 pub(crate) mod sweep {
-    use blaze_own::Vec;
+    use blaze_manifest::layout::Entry;
+    use blaze_own::Alloc;
     use bstd::Cx;
     use bstd::fs::{Dir, EntryKind, ReadWrite};
     use bstd::mem::Frame;
     use bstd::path::Path;
 
     use crate::CliError;
-
-    pub(crate) struct Listing<'f> {
-        names: Vec<&'f str, &'f Frame>,
-        pub(crate) dirs: Vec<bool, &'f Frame>,
-    }
-
-    impl<'f> Listing<'f> {
-        pub(crate) fn entries(&self) -> impl Iterator<Item = (&'f str, bool)> + '_ {
-            self.names.iter().copied().zip(self.dirs.iter().copied())
-        }
-    }
+    use crate::guarded::Scratch;
 
     pub(crate) fn list_dir<'f>(
         cx: &Cx,
         root: &Dir<ReadWrite>,
         dir: &str,
         frame: &'f Frame,
-    ) -> Result<Option<Listing<'f>>, CliError> {
+    ) -> Result<Option<Scratch<'f, Entry<'f>>>, CliError> {
         let listed = if dir.is_empty() {
             root.own_entries(cx)?
         } else {
@@ -211,19 +219,16 @@ pub(crate) mod sweep {
                 None => return Ok(None),
             }
         };
-        let capacity = listed.len().min(4096);
-        let mut names = Vec::with_capacity_in(capacity, frame);
-        let mut dirs = Vec::with_capacity_in(capacity, frame);
+        let mut entries = with alloc = Alloc::of(frame) { Scratch::with_capacity(listed.len()) };
         for idx in 0..listed.len() {
             let name = listed.name(idx);
             if matches!(name, ".git" | "target" | ".blaze") {
                 continue;
             }
             let is_dir = matches!(listed.kind(idx), EntryKind::Dir);
-            names.push(&*frame.alloc_str(name));
-            dirs.push(is_dir);
+            with alloc = Alloc::of(frame) { entries.push(Entry { name: &*frame.alloc_str(name), is_dir }) };
         }
-        Ok(Some(Listing { names, dirs }))
+        Ok(Some(entries))
     }
 }
 
@@ -253,7 +258,8 @@ pub(crate) mod run_package {
             }
             return Err(CliError::Fs(error));
         }
-        let text = core::str::from_utf8(buf.as_slice()).map_err(|_| CliError::Text {
+        let text = core::str::from_utf8(buf.as_slice()).map_err(|source| CliError::Utf8 {
+            source,
             what: "workspace manifest is not valid UTF-8",
         })?;
         blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
@@ -358,7 +364,7 @@ fn run_check_hook(
     let frame = cx.frame();
     let mut dir: Option<&str> = None;
     let mut manifest_path: Option<&str> = None;
-    let mut packages: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(frame);
+    let mut packages = with alloc = Alloc::of(frame) { Scratch::new() };
     let mut explicit = false;
     let mut view: Option<View> = None;
     let mut color = Choice::Auto;
@@ -386,7 +392,7 @@ fn run_check_hook(
                 let pkg = iter
                     .next()
                     .ok_or(CliError::Usage("--check-hook: -p requires a package name"))?;
-                packages.push(pkg);
+                with alloc = Alloc::of(frame) { packages.push(pkg) };
             }
             "--explicit" => explicit = true,
             "--view" => {
@@ -431,11 +437,10 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         return run_check_hook(cx, &args, &fs, &out, &err, heap).map_err(Error::from);
     }
 
-    let frame = cx.frame();
-    let mut raw: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(args.len().min(4096), frame);
-    raw.extend(args.each());
-    let erased = blaze_own::Erased::new(frame);
-    let norm = normalize_tool_argv("prove", &["prove"], raw.as_slice(), erased.handle());
+    let frame_alloc = Alloc::of(cx.frame());
+    let mut raw = with alloc = frame_alloc { Scratch::with_capacity(args.len()) };
+    with alloc = frame_alloc { raw.extend_from_iter(args.each()) };
+    let norm = normalize_tool_argv("prove", &["prove"], raw.as_slice(), frame_alloc);
     let arg_list = ArgList::from_slices_in(norm.as_slice(), heap.shared());
     let norm_args = Args::from_list(arg_list);
 

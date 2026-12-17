@@ -367,7 +367,7 @@ mod native {
 
     use blaze_sys::{
         Fd,
-        posix::{signal as sig, types::sighandler_t},
+        posix::signal as sig,
     };
 
     #[cfg(target_arch = "aarch64")]
@@ -375,9 +375,7 @@ mod native {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     use super::decode_x86_signal_trap;
     use super::{DecodedTrap, FAULT, FaultContext, FaultLine, format_fault_line, walk_fault_frames};
-    use crate::interrupt::native::write_all_async_safe;
-    #[cfg(target_os = "macos")]
-    use crate::interrupt::native::SavedErrno;
+    use crate::interrupt::native::{reraise_default, write_all_async_safe};
 
     const FAULT_SIGNALS: [c_int; 4] = [sig::SIGTRAP, sig::SIGSEGV, sig::SIGBUS, sig::SIGILL];
 
@@ -495,8 +493,8 @@ mod native {
         // lock-free reads of `pthread_t` warmed up at `FaultReport::install`.
         let (top, size) = unsafe {
             (
-                blaze_sys::posix::thread::pthread_get_stackaddr_np(me) as u64,
-                u64::try_from(blaze_sys::posix::thread::pthread_get_stacksize_np(me)).ok()?,
+                crate::wide_len(blaze_sys::posix::thread::pthread_get_stackaddr_np(me).expose_provenance()),
+                crate::wide_len(blaze_sys::posix::thread::pthread_get_stacksize_np(me)),
             )
         };
         let bottom = top.checked_sub(size)?;
@@ -506,7 +504,7 @@ mod native {
     #[cfg(target_os = "macos")]
     fn read_stack_word(at: u64) -> Option<u64> {
         let addr = usize::try_from(at).ok()?;
-        let ptr = addr as *const u64;
+        let ptr = core::ptr::with_exposed_provenance::<u64>(addr);
         // SAFETY: `walk_fault_frames` only calls `read_stack_word` inside `stack_bounds`
         // (`sp..top` of the calling thread's mapped stack) at 8-byte aligned addresses.
         Some(unsafe { core::ptr::read_volatile(ptr) })
@@ -523,7 +521,7 @@ mod native {
             #[cfg(target_os = "macos")]
             let word = {
                 let addr = usize::try_from(pc).ok()?;
-                let ptr = addr as *const u32;
+                let ptr = core::ptr::with_exposed_provenance::<u32>(addr);
                 // SAFETY: `SIGTRAP` on AArch64 was just delivered by executing the instruction
                 // at `pc`, `pc >= 0x1000`, and `pc` is 4-byte aligned, so the instruction word
                 // is mapped and readable.
@@ -564,27 +562,15 @@ mod native {
         }
     }
 
-    fn reraise_default(signal: c_int) {
-        // SAFETY: restoring `SIG_DFL` is always valid and async-signal-safe.
-        if unsafe { sig::set_action(signal, &sig::sigaction::DEFAULT) }.is_err() {}
-        let mut set = sig::SIGSET_EMPTY;
-        if sig::add_to_set(&mut set, signal).is_ok() && sig::set_mask(sig::SIG_UNBLOCK, &set).is_err() {}
-        if sig::raise_signal(signal).is_err() {}
-    }
-
     extern "C" fn on_fault(signal: c_int, info: *mut sig::siginfo_t, ctx: *mut c_void) {
-        // Even a fatal handler can return if restoring or re-raising fails.
-        #[cfg(target_os = "macos")]
-        let _errno = SavedErrno::capture();
         if FAULT.in_handler.swap(true, Ordering::AcqRel) {
             reraise_default(signal);
-            return;
         }
         let si_addr = if info.is_null() {
             0
         } else {
             // SAFETY: kernel passes a live `siginfo_t` to an `SA_SIGINFO` handler.
-            unsafe { (*info).si_addr() as u64 }
+            crate::wide_len(unsafe { (*info).si_addr() }.addr())
         };
         // SAFETY: kernel passes a live `ucontext_t` to an `SA_SIGINFO` handler.
         let regs = unsafe { extract_regs(ctx) };
@@ -644,7 +630,16 @@ mod native {
             }
             let mut prev = [None; 4];
             let mut ours = sig::sigaction::DEFAULT;
-            ours.sa_sigaction = on_fault as extern "C" fn(c_int, *mut sig::siginfo_t, *mut c_void) as sighandler_t;
+            let handler: extern "C" fn(c_int, *mut sig::siginfo_t, *mut c_void) = on_fault;
+            // SAFETY: an `extern "C"` function pointer has the same representation as `*const ()`,
+            // and POSIX `sa_sigaction` expects its exposed address as `sighandler_t`.
+            ours.sa_sigaction = unsafe {
+                core::mem::transmute::<
+                    extern "C" fn(c_int, *mut sig::siginfo_t, *mut c_void),
+                    *const (),
+                >(handler)
+            }
+            .expose_provenance();
             ours.sa_flags = sig::SA_SIGINFO | sig::SA_RESETHAND | sig::SA_ONSTACK;
             for (slot, &signal) in prev.iter_mut().zip(FAULT_SIGNALS.iter()) {
                 if let Ok(before) = sig::get_action(signal) {
@@ -665,8 +660,7 @@ mod native {
             }
             for (slot, &signal) in self.prev.iter_mut().zip(FAULT_SIGNALS.iter()) {
                 if let Some(before) = slot.take() {
-                    // SAFETY: restoring the exact `sigaction` read before install.
-                    if unsafe { sig::set_action(signal, &before) }.is_err() {}
+                    crate::run_signals::put_back(signal, &before);
                 }
             }
             FAULT.in_handler.store(false, Ordering::Release);

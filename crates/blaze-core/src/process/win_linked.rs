@@ -8,7 +8,7 @@
 use core::time::Duration;
 
 use blaze_mem::{Frame, Tag as MemTag};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap};
 use blaze_sys::windows::{
     Handle, OwnedHandle, WinError,
     confine::{JobLimits, JobObject},
@@ -49,7 +49,9 @@ const KILL_WAIT_MS: u32 = 5_000;
 /// Bump arena capacity reserved for one spawn's UTF-16 path and `PATH` lookup buffers.
 const SPAWN_FRAME_BYTES: usize = 256 << 10;
 
-type WideBuf<'a> = OwnVec<u16, &'a Frame>;
+fn wide_buf<'a>(alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u16>, impl FnOnce(cap::Vec<u16>) + 'a> {
+    LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc))
+}
 
 /// How a Windows linked child is started.
 pub struct RunLink<'a> {
@@ -308,50 +310,40 @@ fn refuse_command(command: &Command, op: LinkOp, os: i32) -> LinkError {
 }
 
 /// Encodes `os` as a NUL-terminated UTF-16 sequence into `out`, refusing embedded NULs.
-fn encode_wide_nul_into(os: &OsStr, out: &mut WideBuf<'_>) -> Result<(), WinError> {
+fn encode_wide_nul_into(os: &OsStr, out: &mut cap::Vec<u16>) -> Result<(), WinError>
+using alloc: Alloc<'_>
+{
     out.clear();
-    out.reserve(os.len() + 1);
+    out.try_reserve(os.len() + 1).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))?;
     for unit in os.encode_wide() {
         if unit == 0 {
             return Err(WinError(ERROR_INVALID_PARAMETER));
         }
-        out.push(unit);
+        out.try_push(unit).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))?;
     }
-    out.push(0);
-    Ok(())
+    out.try_push(0).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))
 }
 
 /// Returns `true` iff `path` names an existing non-directory file on Windows.
-fn is_existing_file(path: &Path, scratch: &mut WideBuf<'_>) -> bool {
-    match encode_wide_nul_into(path.as_os_str(), scratch) {
-        Ok(()) => {}
-        Err(err) => {
-            let _ = err;
-            return false;
-        }
-    }
-    let Some(cstr) = WideCStr::new(scratch.as_slice()) else {
-        return false;
-    };
-    match get_file_attributes(cstr) {
-        Ok(attrs) => (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0,
-        Err(err) => {
-            let _ = err;
-            false
-        }
-    }
+fn is_existing_file(path: &Path, scratch: &mut cap::Vec<u16>) -> Result<bool, WinError>
+using alloc: Alloc<'_>
+{
+    encode_wide_nul_into(path.as_os_str(), scratch)?;
+    let cstr = WideCStr::new(scratch.as_slice()).ok_or(WinError(ERROR_INVALID_PARAMETER))?;
+    Ok(get_file_attributes(cstr).is_ok_and(|attrs| (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0))
 }
 
 /// Resolves `program` against `dir` and `env`'s `PATH` (case-insensitive) into `out`.
 /// Returns `Ok(true)` when `out` holds a NUL-terminated resolved path, or `Ok(false)` for a bare
 /// name not found in `env`'s `PATH` so `CreateProcessW` uses Windows' standard System32 search.
-fn resolve_program_into<'a>(
+fn resolve_program_into(
     program: &Path,
     env: &[(OsString, OsString)],
     dir: &Path,
-    frame: &'a Frame,
-    out: &mut WideBuf<'a>,
-) -> Result<bool, WinError> {
+    out: &mut cap::Vec<u16>,
+) -> Result<bool, WinError>
+using alloc: Alloc<'_>
+{
     let mut has_sep = false;
     for unit in program.as_os_str().encode_wide() {
         if unit == 0 {
@@ -380,11 +372,9 @@ fn resolve_program_into<'a>(
         return Ok(false);
     };
 
-    let mut path_units: WideBuf<'a> = OwnVec::new_in(frame);
-    for unit in path_val.encode_wide() {
-        path_units.push(unit);
-    }
-    let mut probe_scratch: WideBuf<'a> = OwnVec::new_in(frame);
+    let mut path_units = wide_buf(alloc);
+    path_units.try_extend_from_iter(path_val.encode_wide()).map_err(|_| WinError(ERROR_NOT_ENOUGH_MEMORY))?;
+    let mut probe_scratch = wide_buf(alloc);
     let has_ext = program.extension().is_some();
     for part in path_units.as_slice().split(|&u| u == u16::from(b';')) {
         if part.is_empty() {
@@ -397,7 +387,7 @@ fn resolve_program_into<'a>(
         } else {
             dir.join(entry_path).join(program)
         };
-        if is_existing_file(&base, &mut probe_scratch) {
+        if is_existing_file(&base, &mut probe_scratch)? {
             encode_wide_nul_into(base.as_os_str(), out)?;
             return Ok(true);
         }
@@ -405,7 +395,7 @@ fn resolve_program_into<'a>(
             let mut with_exe = base.into_os_string();
             with_exe.push(".exe");
             let candidate = PathBuf::from(with_exe);
-            if is_existing_file(&candidate, &mut probe_scratch) {
+            if is_existing_file(&candidate, &mut probe_scratch)? {
                 encode_wide_nul_into(candidate.as_os_str(), out)?;
                 return Ok(true);
             }
@@ -513,20 +503,22 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
 
     let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
         .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
-    let mut app_wide: WideBuf<'_> = OwnVec::new_in(&frame);
-    let has_app =
-        resolve_program_into(&command.program, &command.env, &command.dir, &frame, &mut app_wide)
-            .map_err(map_win)?;
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut app_wide = wide_buf(alloc);
+    let has_app = with alloc = alloc {
+        resolve_program_into(&command.program, &command.env, &command.dir, &mut app_wide)
+    }.map_err(map_win)?;
     let argv0 = match link.arg0 {
         Some(arg0) => Path::new(arg0),
         None => command.program.as_path(),
     };
     let mut cmd_line = crate::create_process::command_line(argv0, &command.args).map_err(map_io)?;
     let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
-    let mut dir_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    let mut dir_wide = wide_buf(alloc);
     let has_dir = !command.dir.as_os_str().is_empty();
     if has_dir {
-        encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide).map_err(map_win)?;
+        with alloc = alloc { encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide) }.map_err(map_win)?;
     }
 
     let streams = prepare_streams(command, link.streams)?;
@@ -633,17 +625,19 @@ pub fn start_detached(command: &Command) -> Result<u32, LinkError> {
 
     let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
         .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
-    let mut app_wide: WideBuf<'_> = OwnVec::new_in(&frame);
-    let has_app =
-        resolve_program_into(&command.program, &command.env, &command.dir, &frame, &mut app_wide)
-            .map_err(map_win)?;
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut app_wide = wide_buf(alloc);
+    let has_app = with alloc = alloc {
+        resolve_program_into(&command.program, &command.env, &command.dir, &mut app_wide)
+    }.map_err(map_win)?;
     let mut cmd_line =
         crate::create_process::command_line(&command.program, &command.args).map_err(map_io)?;
     let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
-    let mut dir_wide: WideBuf<'_> = OwnVec::new_in(&frame);
+    let mut dir_wide = wide_buf(alloc);
     let has_dir = !command.dir.as_os_str().is_empty();
     if has_dir {
-        encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide).map_err(map_win)?;
+        with alloc = alloc { encode_wide_nul_into(command.dir.as_os_str(), &mut dir_wide) }.map_err(map_win)?;
     }
 
     let null_in = open_null_device(false, true).map_err(map_win)?;
@@ -709,12 +703,13 @@ mod tests {
         pipe: &DeadlinePipe,
         bound: Deadline,
         clock: &Monotonic,
-    ) -> OwnVec<u8, blaze_own::Alloc<'static>> {
-        let mut out = OwnVec::new_in(blaze_own::testing::heap().alloc());
+    ) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>)> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
         let mut buf = [0u8; 256];
         loop {
             match pipe.read_some(&mut buf, bound, clock).expect("pipe read") {
-                Read::Bytes(n) => out.extend_from_slice(&buf[..n]),
+                Read::Bytes(n) => with alloc = alloc { out.extend_from_slice(&buf[..n]) },
                 Read::Closed => break,
                 Read::Deadline => panic!("pipe read hit deadline before closing"),
             }

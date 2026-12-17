@@ -295,7 +295,7 @@ fn sun_path_offset() -> usize {
     let un = core::mem::MaybeUninit::<sys::sockaddr_un>::uninit();
     let base = un.as_ptr();
     // SAFETY: both addresses lie in the same object. No field is read.
-    unsafe { core::ptr::addr_of!((*base).sun_path) as usize - base as usize }
+    unsafe { core::ptr::addr_of!((*base).sun_path).addr() - base.addr() }
 }
 
 /// The listening socket a service manager passed as `fd`, for [`Address::Inherited`]: a
@@ -347,7 +347,7 @@ fn inherited(root: &Path, fd: RawFd, at: &crate::FileName) -> io::Result<Listene
     }
     // SAFETY: the system wrote a `sockaddr_un` (its family is AF_UNIX), which `storage` holds.
     let un = unsafe { &*(&raw const storage).cast::<sys::sockaddr_un>() };
-    let named = (len as usize)
+    let named = usize::try_from(len).map_err(|error| refused(error.to_string()))?
         .saturating_sub(sun_path_offset())
         .min(un.sun_path.len());
     let bound = un.sun_path.iter().take(named).take_while(|&&it| it != 0)

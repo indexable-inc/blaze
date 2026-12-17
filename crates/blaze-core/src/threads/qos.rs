@@ -63,14 +63,21 @@ impl From<QosError> for std::io::Error {
     fn from(error: QosError) -> std::io::Error {
         let why = std::io::Error::from_raw_os_error(error.errno);
         // alloc: an error path.
-        std::io::Error::new(why.kind(), error.to_string())
+        std::io::Error::new(why.kind(), error)
     }
 }
 
 impl Qos {
     /// Its `qos_class_t` value.
     pub const fn raw(self) -> u32 {
-        self as u32
+        match self {
+            Qos::UserInteractive => sys_proc::QOS_CLASS_USER_INTERACTIVE,
+            Qos::UserInitiated => sys_proc::QOS_CLASS_USER_INITIATED,
+            Qos::Default => sys_proc::QOS_CLASS_DEFAULT,
+            Qos::Utility => sys_proc::QOS_CLASS_UTILITY,
+            Qos::Background => sys_proc::QOS_CLASS_BACKGROUND,
+            Qos::Unspecified => sys_proc::QOS_CLASS_UNSPECIFIED,
+        }
     }
 
     /// The class of a `qos_class_t` the system reported; `None` for a value `sys/qos.h` does

@@ -225,14 +225,8 @@ pub enum By {
 
 impl By {
     /// The request's word back as its signal; 0 is none.
-    const fn of_code(code: u8) -> Option<By> {
-        match code {
-            1 => Some(By::Interrupt),
-            2 => Some(By::Terminate),
-            3 => Some(By::Info),
-            4 => Some(By::User1),
-            _ => None,
-        }
+    fn of_number(number: u8) -> Option<By> {
+        [By::Interrupt, By::Terminate, By::Info, By::User1].into_iter().find(|by| by.number() == number)
     }
 
     /// The signal's name as `kill -l` prints it, with its `SIG`.
@@ -278,22 +272,22 @@ impl Requests {
     /// Asked to stop by `by`. The first ask is kept: a Ctrl-C after a SIGTERM still names the
     /// SIGTERM, which is what began the stop.
     pub fn ask_stop(&self, by: By) {
-        let _first = self.stop.compare_exchange(0, by as u8, Ordering::AcqRel, Ordering::Acquire);
+        let _first = self.stop.compare_exchange(0, by.number(), Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Asked for the status by `by`; asked twice before a look, it is written once.
     pub fn ask_status(&self, by: By) {
-        self.status.store(by as u8, Ordering::Release);
+        self.status.store(by.number(), Ordering::Release);
     }
 
     /// The stop asked, if one was: it stays asked.
     pub fn stop(&self) -> Option<By> {
-        By::of_code(self.stop.load(Ordering::Acquire))
+        By::of_number(self.stop.load(Ordering::Acquire))
     }
 
     /// The status asked since the last take, taken.
     pub fn take_status(&self) -> Option<By> {
-        By::of_code(self.status.swap(0, Ordering::AcqRel))
+        By::of_number(self.status.swap(0, Ordering::AcqRel))
     }
 
     /// Nothing asked: a new hold's start.
@@ -304,7 +298,7 @@ impl Requests {
 }
 
 #[cfg(unix)]
-pub(crate) use self::native::{put_back, release_holder, try_acquire_holder};
+pub(crate) use self::native::{catch, put_back, release_holder, try_acquire_holder};
 
 #[cfg(unix)]
 pub use self::native::{Asked, Held};
@@ -394,6 +388,14 @@ mod native {
         action
     }
 
+    fn caught_action(handler: extern "C" fn(c_int)) -> Action {
+        // SAFETY: an `extern "C"` function pointer has the same representation as `*const ()`,
+        // and POSIX `sa_sigaction` expects its exposed address as `sighandler_t`.
+        let addr = unsafe { core::mem::transmute::<extern "C" fn(c_int), *const ()>(handler) }
+            .expose_provenance();
+        disposition(addr)
+    }
+
     impl Held {
         /// SIGINT and SIGQUIT ignored and SIGTERM caught, until the drop. Refused while another
         /// lives in this process; a `sigaction` that fails puts back what this one changed.
@@ -433,11 +435,11 @@ mod native {
             let terminate = match before.sa_sigaction == sig::SIG_IGN {
                 true => None,
                 false => {
-                    let catch = disposition(on_terminate as extern "C" fn(c_int) as sighandler_t);
+                    let catch = caught_action(on_terminate);
                     Some(sigaction(sig::SIGTERM, Some(&catch)).map_err(undo)?)
                 }
             };
-            let catch_winch = disposition(on_winch as extern "C" fn(c_int) as sighandler_t);
+            let catch_winch = caught_action(on_winch);
             let winch = match sigaction(sig::SIGWINCH, Some(&catch_winch)) {
                 Ok(old) => old,
                 Err(error) => {
@@ -531,12 +533,16 @@ mod native {
 
     /// `signal` caught by `handler`, its disposition before returned; `None` (nothing changed)
     /// for a stop signal found ignored.
-    fn catch(signal: c_int, handler: extern "C" fn(c_int), keep_ignored: bool) -> Result<Option<Action>, SignalError> {
+    pub(crate) fn catch(
+        signal: c_int,
+        handler: extern "C" fn(c_int),
+        keep_ignored: bool,
+    ) -> Result<Option<Action>, SignalError> {
         let before = sigaction(signal, None)?;
         if keep_ignored && before.sa_sigaction == sig::SIG_IGN {
             return Ok(None);
         }
-        let caught = disposition(handler as sighandler_t);
+        let caught = caught_action(handler);
         sigaction(signal, Some(&caught)).map(Some)
     }
 
@@ -621,8 +627,8 @@ mod native {
         /// the planted drop that skips SIGQUIT must leave it differing.
         #[test]
         fn held_ignores_catches_and_restores_on_every_path() {
-            let mine = noted as extern "C" fn(c_int) as sighandler_t;
-            let set = disposition(mine);
+            let set = caught_action(noted);
+            let mine = set.sa_sigaction;
             let first_int = sigaction(sig::SIGINT, Some(&set)).expect("SIGINT set");
             let first_quit = sigaction(sig::SIGQUIT, Some(&set)).expect("SIGQUIT set");
             let first_term = sigaction(sig::SIGTERM, None).expect("SIGTERM read");

@@ -1,3 +1,5 @@
+use crate::board::u64_of;
+
 use super::{
     Axis, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, assert_scaling, check_axis,
     check_scaling, log2_q16_clamped, verify_scaling,
@@ -18,7 +20,7 @@ fn linear_work(n: usize, planted_quadratic: bool) -> WorkSample {
             steps += 3;
         }
     }
-    WorkSample::new(steps, (n as u64) * 16)
+    WorkSample::new(steps, u64_of(n) * 16)
 }
 
 /// The invariant: linear work satisfies `O(N)` scaling on both time and space axes.
@@ -61,10 +63,10 @@ fn n_log_n_work(n: usize) -> WorkSample {
     let mut width = 1usize;
     let mut steps = 0u64;
     while width < n {
-        steps += n as u64;
+        steps += u64_of(n);
         width <<= 1;
     }
-    WorkSample::new(steps, (n as u64) * 8)
+    WorkSample::new(steps, u64_of(n) * 8)
 }
 
 /// An `O(N log N)` pass satisfies `ONLogN`.
@@ -94,7 +96,8 @@ fn the_oracle_catches_n_log_n_under_on() {
 fn the_oracle_catches_quadratic_under_onlogn() {
     let cfg = ScalingCheck::new(64, 256);
     let err = verify_scaling(ScalingBound::ONLogN, ScalingBound::ON, cfg, |n| {
-        WorkSample::new((n as u64) * (n as u64), n as u64)
+        let n = u64_of(n);
+        WorkSample::new(n * n, n)
     })
     .expect_err("O(N^2) must violate O(N log N)");
     assert_eq!(err.axis, Axis::Time);
@@ -106,7 +109,7 @@ fn the_oracle_catches_quadratic_under_onlogn() {
 /// fallback bug.
 fn search_work(n: usize, planted_linear_scan: bool) -> WorkSample {
     if planted_linear_scan {
-        return WorkSample::steps_only(n as u64);
+        return WorkSample::steps_only(u64_of(n));
     }
     let mut lo = 0usize;
     let mut hi = n;
@@ -149,8 +152,9 @@ fn the_oracle_catches_linear_under_ologn() {
 /// Streaming pass: `O(N)` steps and `O(1)` space (fixed scratch buffer), with a planted `O(N)`
 /// space allocation bug.
 fn streaming_work(n: usize, planted_linear_alloc: bool) -> WorkSample {
-    let steps = (n as u64) * 2 + 5;
-    let bytes = if planted_linear_alloc { (n as u64) * 8 } else { 64 };
+    let n = u64_of(n);
+    let steps = n * 2 + 5;
+    let bytes = if planted_linear_alloc { n * 8 } else { 64 };
     WorkSample::new(steps, bytes)
 }
 
@@ -160,7 +164,7 @@ fn streaming_passes_on_time_o1_space() {
     let cfg = ScalingCheck::new(64, 256);
     assert_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| streaming_work(n, false));
     assert_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
-        WorkSample::new(n as u64, 0)
+        WorkSample::new(u64_of(n), 0)
     });
 }
 
@@ -193,8 +197,9 @@ fn the_oracle_catches_linear_space_under_o1() {
 fn the_oracle_catches_zero_to_nonzero_spill() {
     let cfg = ScalingCheck::new(64, 256);
     let err = verify_scaling(ScalingBound::ON, ScalingBound::O1, cfg, |n| {
-        let bytes = if n <= 64 { 0 } else { (n as u64) * 8 };
-        WorkSample::new(n as u64, bytes)
+        let n = u64_of(n);
+        let bytes = if n <= 64 { 0 } else { n * 8 };
+        WorkSample::new(n, bytes)
     })
     .expect_err("0 -> >0 byte spill must violate O(1) space");
     assert_eq!(err.axis, Axis::Space);
@@ -213,10 +218,11 @@ fn the_oracle_catches_zero_to_nonzero_spill() {
 fn quadratic_passes_on2_and_cubic_fails_on2() {
     let cfg = ScalingCheck::new(16, 64);
     assert_scaling(ScalingBound::ON2, ScalingBound::O1, cfg, |n| {
-        WorkSample::steps_only((n as u64) * (n as u64))
+        let n = u64_of(n);
+        WorkSample::steps_only(n * n)
     });
     let err = verify_scaling(ScalingBound::ON2, ScalingBound::O1, cfg, |n| {
-        let n = n as u64;
+        let n = u64_of(n);
         WorkSample::steps_only(n * n * n)
     })
     .expect_err("O(N^3) must violate O(N^2)");
