@@ -87,18 +87,36 @@
         "crates/blaze-solve/src/tests/mod.rs",
         "crates/blaze-solve/src/tys.rs"
       ]
+    },
+    {
+      "lane": "H220",
+      "severity": "P0",
+      "summary": "Prevent capture during object projection and opaque substitution, preserve higher-ranked obligations and bound orphan walks.",
+      "mechanism": "Use depth-aware folds and checked shift_in for free region, type and const slots. Match projection arguments in the same scope as replay, reject non-type results and cap probes. Open callable and object assumptions with shared fresh slots, retain binders on well-formedness and unsizing goals, exclude local and const slots from orphan type-variable checks and charge pending work. Replace split_at_checked and checked_next_multiple_of for Stage-0.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/prefilter.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tests/projection.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-3 cross-crate tuple de-jank complete in H97 (#3974); zero remaining in-scope P0/P1 issues."
+    "notes": "H220 keeps binder traversal in fold.rs and uses the existing Tys shift_in and reindex_bound hooks. Public interfaces are unchanged."
   },
   "conclusions": [
     "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875).",
     "Wave-2 de-jank (#3887, H25A, 38 files) cleared all remaining in-scope P0/P1 soundness bugs and O(N^3) cliffs; downstream blaze-cert auto-trait alignment landed in #3936.",
     "Wave-3 cross-crate tuple pass (#3974, H97, 13 blaze-solve files paired with 12 blaze-typeck files) closed all 4 #3930 follow-ups (const-bound slot opening, portable ReParam instantiation, explicit unused FnPtr binder counts in canonical forms, and existential lifetime argument preservation); blaze-solve is clean.",
-    "Cross-crate follow-up (blaze-cert): align crates/blaze-cert/src/check.rs:1107 (FnPtr equality must check binder counts and declared effects) and crates/blaze-cert/src/check.rs:662 (object replay arity/projection handling) with #3974."
+    "blaze-cert #4020 closed the #3974 replay follow-ups. H220 aligns solver projection shifting with certificate replay and adds nested binder, overflow, callable, well-formedness and orphan regressions. Static review only. Compilation and execution are pending Horde verification."
   ]
 }

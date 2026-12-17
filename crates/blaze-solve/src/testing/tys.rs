@@ -78,7 +78,7 @@ impl TestTys {
         if let TyKind::Bound(d, _) | TyKind::ReBound(d, _) = k {
             outer = u64::from(d) + 1;
         } else {
-            outer = outer.saturating_sub(u64::from(crate::fold::child_depth(k, 0)));
+            outer = outer.saturating_sub(u64::from(crate::fold::binder_count(k)));
         }
         if outer == 0 {
             f.0 &= !Flags::HAS_BOUND;
