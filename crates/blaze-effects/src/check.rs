@@ -10,11 +10,12 @@
 #![blaze::sans_io]
 
 use blaze_own::cap::{BTreeMap, BTreeSet, Vec};
-use blaze_own::{Alloc, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet, check_exact_effects};
 
 use crate::guard;
 use crate::facts::{Mode, Target};
+use crate::marks::{EffectEdition, ItemRow, MarkError};
 use crate::scan::{BoundArg, Cause, Via, Witness};
 use crate::solve::Summary;
 
@@ -72,6 +73,12 @@ pub enum Declared {
 }
 
 impl Declared {
+    const fn row(self) -> EffectSet {
+        match self {
+            Self::Exact(row) | Self::Bound(row) => row,
+        }
+    }
+
     /// The legacy absences as one bound, `None` when none is written. `pure` is
     /// [`EffectSet::PURE_BOUND`] (no `state`, no `block`; D227); `noalloc`, `nopanic` and
     /// `nonblocking` each take one word away.
@@ -98,27 +105,44 @@ impl Declared {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Violation<I> {
     pub error: EffectError,
-    /// The first word in error, and its witness (`None` for a stale `expect` word: no site has it).
+    /// The reported word and its witness (`None` for a stale row word).
     pub word: EffectSet,
     pub witness: Option<Witness<I>>,
 }
 
+// A declared host word need not occur in the body.
+const fn declared_device_violations(declared_row: EffectSet, observed: EffectSet) -> EffectSet {
+    let declared_bad = declared_row.device_violations();
+    let observed_bad = observed.device_violations();
+    let host_in_device = if declared_row.contains(EffectSet::DEVICE) {
+        observed.intersection(EffectSet::DEVICE_FORBIDDEN)
+    } else {
+        EffectSet::PURE
+    };
+    declared_bad.union(observed_bad).union(host_in_device)
+}
+
 /// Checks `judged` against `declared`.
 pub fn check_declared<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result<(), Violation<I>> {
-    // `DEVICE` execution forbids host-only effects (`alloc`, `block`, `suspend`).
-    let device_viol = match declared {
-        Declared::Exact(row) => row.union(judged.row).device_violations(),
-        Declared::Bound(_) => judged.row.device_violations(),
-    };
-    if !device_viol.is_pure() {
-        let error = EffectError::UndeclaredEffects { missing: device_viol };
-        let (word, witness) = match device_viol.first().and_then(|i| EffectSet::bit(i).map(|b| (i, b))) {
-            Some((i, b)) if judged.row.contains(b) => (b, judged.witness.get(i).copied().flatten()),
-            Some((_, b)) => (b, None),
-            None => (EffectSet::PURE, None),
-        };
+    let missing = declared_device_violations(declared.row(), judged.row);
+    if !missing.is_pure() {
+        let error = EffectError::UndeclaredEffects { missing };
+        let (word, witness) = first_site(judged, missing);
         return Err(Violation { error, word, witness });
     }
+    check_row(judged, declared)
+}
+
+fn first_site<I: Copy>(judged: &Judged<I>, set: EffectSet) -> (EffectSet, Option<Witness<I>>) {
+    match set.first().and_then(|i| EffectSet::bit(i).map(|b| (i, b))) {
+        Some((i, b)) if judged.row.contains(b) => (b, judged.witness.get(i).copied().flatten()),
+        Some((_, b)) => (b, None),
+        None => (EffectSet::PURE, None),
+    }
+}
+
+// Both callers check device compatibility before projecting observations.
+fn check_row<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result<(), Violation<I>> {
     let error = match declared {
         Declared::Exact(row) => match check_exact_effects(row, judged.row) {
             Ok(()) => return Ok(()),
@@ -138,13 +162,198 @@ pub fn check_declared<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result
         EffectError::FnPtrEffectMismatch { found, .. } => found,
         EffectError::FnHeaderIncompatible => EffectSet::PURE,
     };
-    // The first word in error; a word the body has carries its site, a stale one none.
-    let (word, witness) = match set.first().and_then(|i| EffectSet::bit(i).map(|b| (i, b))) {
-        Some((i, b)) if judged.row.contains(b) => (b, judged.witness.get(i).copied().flatten()),
-        Some((_, b)) => (b, None),
-        None => (EffectSet::PURE, None),
-    };
+    let (word, witness) = first_site(judged, set);
     Err(Violation { error, word, witness })
+}
+
+/// The first failed obligation for an item's edition.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditionCheckError<I> {
+    MalformedMark(MarkError),
+    Intrinsic(Violation<I>),
+    /// The body performs `/ {device}`. Adding it to the bound would form an illegal
+    /// row until the conflicting host-only effects are removed from the bound.
+    DeviceBoundConflict {
+        forbidden_in_bound: EffectSet,
+        violation: Violation<I>,
+    },
+    /// A device body performed host-only effects (`alloc`, `block`, `suspend`, `fs`, `net`).
+    HostInDevice {
+        forbidden: EffectSet,
+        word: EffectSet,
+        witness: Option<Witness<I>>,
+    },
+    MissingUsingCaps {
+        /// Legacy observations that require separate `using` clauses.
+        caps: EffectSet,
+        word: EffectSet,
+        witness: Option<Witness<I>>,
+    },
+}
+
+/// Resolve the declaration first, then check intrinsic effects before reporting
+/// any remaining legacy capability observations to the `using` checker.
+pub fn check_item_for_edition<I: Copy>(
+    judged: &Judged<I>,
+    item: ItemRow,
+    edition: EffectEdition,
+) -> Result<(), EditionCheckError<I>> {
+    let effective = item.effective_for_edition(edition).map_err(EditionCheckError::MalformedMark)?;
+    let Some(declared) = effective else {
+        return Ok(());
+    };
+    // Neither a trusted mark nor a using clause permits host operations on a device.
+    let declared_row = declared.row();
+    let forbidden = declared_device_violations(declared_row, judged.row);
+    if !forbidden.is_pure() {
+        let (word, witness) = first_site(judged, forbidden);
+        return Err(EditionCheckError::HostInDevice { forbidden, word, witness });
+    }
+    let mut observed = judged.row;
+    if let ItemRow::Trusted { trusted, .. } = item {
+        observed = observed.difference(trusted);
+    }
+    let (row, caps) = match edition {
+        EffectEdition::LegacyRust => (observed, EffectSet::PURE),
+        EffectEdition::Blaze2026_11 => (observed.intrinsic_only(), observed.capability_bits()),
+    };
+    if let Err(violation) = check_row(&Judged { row, ..*judged }, declared) {
+        let forbidden_in_bound = declared_row.intersection(EffectSet::DEVICE_FORBIDDEN);
+        if let EffectError::UndeclaredEffects { .. } = violation.error
+            && judged.row.contains(EffectSet::DEVICE)
+            && !forbidden_in_bound.is_pure()
+        {
+            let (word, witness) = first_site(judged, EffectSet::DEVICE);
+            let violation = Violation { word, witness, ..violation };
+            return Err(EditionCheckError::DeviceBoundConflict { forbidden_in_bound, violation });
+        }
+        return Err(EditionCheckError::Intrinsic(violation));
+    }
+    if !caps.is_pure() {
+        let (word, witness) = first_site(judged, caps);
+        return Err(EditionCheckError::MissingUsingCaps { caps, word, witness });
+    }
+    Ok(())
+}
+
+/// A proposed edit, independent of source locations and the rendering of item names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum RowFixAction {
+    AddIntrinsicRow(EffectSet),
+    RemoveStaleRow(EffectSet),
+    AddUsingCapabilities(EffectSet),
+    ForbidHostInDevice(EffectSet),
+    CoerceFnPtr { expected: EffectSet, found: EffectSet },
+    IncompatibleFnHeader,
+}
+
+impl core::fmt::Display for RowFixAction {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::AddIntrinsicRow(row) => write!(f, "add {row}"),
+            Self::RemoveStaleRow(row) => write!(f, "remove {row}"),
+            Self::AddUsingCapabilities(caps) => {
+                let caps = caps.capability_bits();
+                let mut separator = "add using ";
+                for (name, bit) in EffectSet::WORDS {
+                    if caps.contains(bit) {
+                        f.write_str(separator)?;
+                        f.write_str(name)?;
+                        separator = ", ";
+                    }
+                }
+                Ok(())
+            }
+            Self::ForbidHostInDevice(row) => write!(f, "remove host effect {row} from / {{device}}"),
+            Self::CoerceFnPtr { expected, found } => {
+                write!(f, "change function pointer effects from {found} to {expected}")
+            }
+            Self::IncompatibleFnHeader => f.write_str("match function pointer ABI, safety and variadic flags"),
+        }
+    }
+}
+
+impl<I> Violation<I> {
+    /// Suggest an edit for the legacy checker, which accepts packed capability bits.
+    pub const fn suggested_fix(&self) -> RowFixAction {
+        self.suggested_fix_for_edition(EffectEdition::LegacyRust)
+    }
+
+    /// Recover the device context omitted from the legacy checker's missing words.
+    pub const fn suggested_fix_for_declared(
+        &self,
+        declared: Declared,
+        observed: EffectSet,
+        edition: EffectEdition,
+    ) -> RowFixAction {
+        let declared_row = declared.row();
+        if let EffectError::UndeclaredEffects { missing } = self.error
+            && declared_row.union(observed).contains(EffectSet::DEVICE)
+        {
+            let missing_host = missing.intersection(EffectSet::DEVICE_FORBIDDEN);
+            if !missing_host.is_pure() {
+                return RowFixAction::ForbidHostInDevice(missing_host);
+            }
+            let declared_host = declared_row.intersection(EffectSet::DEVICE_FORBIDDEN);
+            if !declared_host.is_pure() {
+                return RowFixAction::ForbidHostInDevice(declared_host);
+            }
+        }
+        self.suggested_fix_for_edition(edition)
+    }
+
+    pub const fn suggested_fix_for_edition(&self, edition: EffectEdition) -> RowFixAction {
+        match self.error {
+            EffectError::UndeclaredEffects { missing } => {
+                let forbidden = missing.device_violations();
+                if !forbidden.is_pure() {
+                    RowFixAction::ForbidHostInDevice(forbidden)
+                } else if !edition.forbids_capability_effects() {
+                    RowFixAction::AddIntrinsicRow(missing)
+                } else if missing.is_pure_intrinsic() && missing.has_legacy_capability_bits() {
+                    RowFixAction::AddUsingCapabilities(missing.capability_bits())
+                } else {
+                    RowFixAction::AddIntrinsicRow(missing.intrinsic_only())
+                }
+            }
+            EffectError::UnfulfilledEffects { extra } => RowFixAction::RemoveStaleRow(extra),
+            EffectError::FnPtrEffectMismatch { expected, found } => {
+                RowFixAction::CoerceFnPtr { expected, found }
+            }
+            EffectError::FnHeaderIncompatible => RowFixAction::IncompatibleFnHeader,
+        }
+    }
+}
+
+impl<I> EditionCheckError<I> {
+    pub const fn suggested_fix(&self) -> Option<RowFixAction> {
+        match self {
+            Self::MalformedMark(_) => None,
+            // Intrinsic observations were already projected for the item's edition.
+            Self::Intrinsic(v) => Some(v.suggested_fix()),
+            Self::DeviceBoundConflict { forbidden_in_bound, .. } => {
+                Some(RowFixAction::ForbidHostInDevice(*forbidden_in_bound))
+            }
+            Self::HostInDevice { forbidden, .. } => Some(RowFixAction::ForbidHostInDevice(*forbidden)),
+            Self::MissingUsingCaps { caps, .. } => Some(RowFixAction::AddUsingCapabilities(*caps)),
+        }
+    }
+}
+
+impl<I: Copy> EditionCheckError<I> {
+    /// The index used by `chain` and the first site, if the refusal has a site.
+    pub const fn primary_witness(&self) -> Option<(usize, Witness<I>)> {
+        let (word, witness) = match self {
+            Self::MalformedMark(_) => return None,
+            Self::Intrinsic(v) | Self::DeviceBoundConflict { violation: v, .. } => (v.word, v.witness),
+            Self::HostInDevice { word, witness, .. }
+            | Self::MissingUsingCaps { word, witness, .. } => (*word, *witness),
+        };
+        if let (Some(index), Some(site)) = (word.first(), witness) {
+            return Some((index, site));
+        }
+        None
+    }
 }
 
 /// One step of a refusal's chain: the body it is in, and the site.
@@ -152,6 +361,22 @@ pub fn check_declared<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result
 pub struct Step<I> {
     pub body: I,
     pub witness: Witness<I>,
+}
+
+impl<I: Copy + Ord> Step<I> {
+    fn next<'s>(self, word: usize, summary: &impl Fn(I) -> Option<&'s Summary<I>>) -> Option<Self>
+    where
+        I: 's,
+    {
+        let Cause::Call { callee, via } = self.witness.cause else { return None };
+        let s = summary(callee)?;
+        let witness = match via {
+            None => s.witness.get(word).copied().flatten(),
+            Some(p) => s.via.iter().filter(|v| v.param == p)
+                .min_by_key(|v| via_key(**v)).map(|v| v.witness),
+        }?;
+        Some(Self { body: callee, witness })
+    }
 }
 
 /// The chain of `word` from `root`'s witness down to the primitive, through each callee's
@@ -165,22 +390,208 @@ pub fn chain<'s, I: Copy + Ord + 's>(
 ) -> Vec<Step<I>> using alloc: Alloc<'_> {
     let mut steps = guard(Vec::<Step<I>>::new(), alloc);
     let mut seen = guard(BTreeSet::new(), alloc);
-    let mut body = root;
-    let mut at = first;
-    while seen.insert(body) {
-        steps.push(Step { body, witness: at });
-        let Cause::Call { callee, via } = at.cause else { break };
-        let Some(s) = summary(callee) else { break };
-        let next = match via {
-            None => s.witness.get(word).copied().flatten(),
-            Some(p) => s.via.iter().filter(|v| v.param == p)
-                .min_by_key(|v| via_key(**v)).map(|v| v.witness),
-        };
-        let Some(next) = next else { break };
-        body = callee;
-        at = next;
+    let mut step = Step { body: root, witness: first };
+    while seen.insert(step.body) {
+        steps.push(step);
+        let Some(next) = step.next(word, &summary) else { break };
+        step = next;
     }
     LinearGuard::dismiss(steps)
+}
+
+/// The evidence at one body-relative site, independent of how names are printed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WitnessStepKind<I> {
+    Primitive(crate::scan::Op),
+    Call { callee: I, via_param: Option<u32> },
+    DeclaredRow(crate::facts::RowFrom),
+    Unseen(crate::facts::Unseen),
+    Cycle { callee: I },
+}
+
+impl<I: Copy> WitnessStepKind<I> {
+    pub const fn from_cause(cause: Cause<I>) -> Self {
+        match cause {
+            Cause::Op(op) => Self::Primitive(op),
+            Cause::Call { callee, via } => Self::Call { callee, via_param: via },
+            Cause::Row(from) => Self::DeclaredRow(from),
+            Cause::Unseen(unseen) => Self::Unseen(unseen),
+            Cause::Recursion { callee } => Self::Cycle { callee },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StructuredStep<I> {
+    pub body: I,
+    pub span: blaze_air::Span,
+    pub kind: WitnessStepKind<I>,
+}
+
+impl<I: Copy> StructuredStep<I> {
+    pub const fn from_step(step: Step<I>) -> Self {
+        Self {
+            body: step.body,
+            span: step.witness.at,
+            kind: WitnessStepKind::from_cause(step.witness.cause),
+        }
+    }
+}
+
+/// Allocation failed while recording a witness or tracking visited bodies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WitnessAllocError {
+    pub why: AllocFailure,
+}
+
+impl<T> From<Refused<T>> for WitnessAllocError {
+    fn from(refused: Refused<T>) -> Self {
+        Self { why: refused.why }
+    }
+}
+
+#[blaze::linear]
+pub struct WitnessDiagnostic<I> {
+    pub fix: RowFixAction,
+    pub word: EffectSet,
+    pub steps: Vec<StructuredStep<I>>,
+}
+
+impl<I> DropWith<Alloc<'_>> for WitnessDiagnostic<I> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.steps.drop_with(alloc);
+    }
+}
+
+impl<I> WitnessDiagnostic<I> {
+    pub fn steps(&self) -> &[StructuredStep<I>] {
+        self.steps.as_slice()
+    }
+
+    pub fn format_one_shot_fix<F>(&self, name_of: F, out: &mut dyn core::fmt::Write) -> core::fmt::Result
+    where
+        I: Copy,
+        F: Fn(I, &mut dyn core::fmt::Write) -> core::fmt::Result,
+    {
+        write!(out, "{}", self.fix)?;
+        let mut separator = " — reached via ";
+        for step in self.steps() {
+            out.write_str(separator)?;
+            name_of(step.body, out)?;
+            separator = " -> ";
+        }
+        Ok(())
+    }
+}
+
+/// Walk the same edges as [`chain`], keeping the first visit to each body.
+pub fn build_witness_diagnostic<'s, I: Copy + Ord + 's>(
+    root: I,
+    fix: RowFixAction,
+    word: EffectSet,
+    first: Option<Witness<I>>,
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<WitnessDiagnostic<I>, WitnessAllocError> using alloc: Alloc<'_> {
+    let mut steps = guard(Vec::new(), alloc);
+    if let (Some(witness), Some(index)) = (first, word.first()) {
+        let mut seen = guard(BTreeSet::new(), alloc);
+        let mut step = Step { body: root, witness };
+        while seen.try_insert(step.body)? {
+            steps.try_push(StructuredStep::from_step(step))?;
+            let Some(next) = step.next(index, &summary) else { break };
+            step = next;
+        }
+    }
+    Ok(WitnessDiagnostic { fix, word, steps: LinearGuard::dismiss(steps) })
+}
+
+/// With a declaration, use [`diagnose_violation_for_declared`] so legacy
+/// [`check_declared`] device violations get the correct repair. For edition
+/// checks, use [`diagnose_edition_error`].
+pub fn diagnose_violation<'s, I: Copy + Ord + 's>(
+    root: I,
+    violation: Violation<I>,
+    edition: EffectEdition,
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<WitnessDiagnostic<I>, WitnessAllocError> using alloc: Alloc<'_> {
+    let fix = violation.suggested_fix_for_edition(edition);
+    diagnose_with_fix(root, violation, fix, summary)
+}
+
+/// Select a repair using the declaration and judged body row, then trace its witness.
+pub fn diagnose_violation_for_declared<'s, I: Copy + Ord + 's>(
+    root: I,
+    violation: Violation<I>,
+    declared: Declared,
+    observed: EffectSet,
+    edition: EffectEdition,
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<WitnessDiagnostic<I>, WitnessAllocError> using alloc: Alloc<'_> {
+    let fix = violation.suggested_fix_for_declared(declared, observed, edition);
+    diagnose_with_fix(root, violation, fix, summary)
+}
+
+fn diagnose_with_fix<'s, I: Copy + Ord + 's>(
+    root: I,
+    violation: Violation<I>,
+    fix: RowFixAction,
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<WitnessDiagnostic<I>, WitnessAllocError> using alloc: Alloc<'_> {
+    // A legacy violation may lead with a capability that the intrinsic repair omits.
+    // Its site cannot witness a different word.
+    let words = match fix {
+        RowFixAction::AddIntrinsicRow(row)
+        | RowFixAction::AddUsingCapabilities(row)
+        | RowFixAction::RemoveStaleRow(row) => row,
+        // A forbidden host word may occur only in the bound, with DEVICE at the body site.
+        RowFixAction::ForbidHostInDevice(forbidden)
+            if !forbidden.contains(violation.word) && violation.word != EffectSet::DEVICE =>
+        {
+            let word = EffectSet::DEVICE;
+            let witness = word.first().and_then(|i| {
+                summary(root).and_then(|s| s.witness.get(i).copied().flatten())
+            });
+            return build_witness_diagnostic(root, fix, word, witness, summary);
+        }
+        RowFixAction::ForbidHostInDevice(_)
+        | RowFixAction::CoerceFnPtr { .. }
+        | RowFixAction::IncompatibleFnHeader => violation.word,
+    };
+    if !words.contains(violation.word) && let Some(word) = words.first().and_then(EffectSet::bit) {
+        let witness = summary(root).and_then(|s| first_site(&judge(s), word).1);
+        return build_witness_diagnostic(root, fix, word, witness, summary);
+    }
+    build_witness_diagnostic(root, fix, violation.word, violation.witness, summary)
+}
+
+/// A malformed mark has no body-level repair. Stale rows have a fix but no sites.
+pub fn diagnose_edition_error<'s, I: Copy + Ord + 's>(
+    root: I,
+    err: EditionCheckError<I>,
+    edition: EffectEdition,
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<Option<WitnessDiagnostic<I>>, WitnessAllocError> using alloc: Alloc<'_> {
+    match err {
+        EditionCheckError::MalformedMark(_) => Ok(None),
+        EditionCheckError::Intrinsic(v) => diagnose_violation(root, v, edition, summary).map(Some),
+        EditionCheckError::DeviceBoundConflict { forbidden_in_bound, violation } => build_witness_diagnostic(
+            root,
+            RowFixAction::ForbidHostInDevice(forbidden_in_bound),
+            violation.word,
+            violation.witness,
+            summary,
+        )
+        .map(Some),
+        EditionCheckError::HostInDevice { forbidden, word, witness } => {
+            build_witness_diagnostic(root, RowFixAction::ForbidHostInDevice(forbidden), word, witness, summary)
+                .map(Some)
+        }
+        EditionCheckError::MissingUsingCaps { caps, word, witness } => {
+            build_witness_diagnostic(root, RowFixAction::AddUsingCapabilities(caps), word, witness, summary)
+                .map(Some)
+        }
+    }
 }
 
 /// A value passed to a bounded parameter that does more than the bound allows.

@@ -1,13 +1,12 @@
 //! First-Class Function-Type Effects & Effect Polymorphism (`blaze-ty::effect_ty`).
 //!
-//! Promotes Blaze's positive effect lists (`expect(panic, alloc, block, diverge)`,
+//! Promotes Blaze's positive effect lists (`/ {panic, block, diverge}`,
 //! `docs/plan/design/effects.md`) from item-only attributes into the function type system so
 //! `fn()` pointers, closures, and `dyn Fn` trait objects carry exact effect sets and support
 //! higher-order effect polymorphism without degrading to "may do anything".
 //!
-//! - [`EffectSet`]: 8-bit exact bitset
-//!   (`PANIC | ALLOC | BLOCK | DIVERGE | STATE | SUSPEND | DEVICE | CONVERGENT`),
-//!   packed into bits `10..19` of [`crate::FnHeader`] with zero size or ABI overhead
+//! - [`EffectSet`]: seven intrinsic effects and three legacy capability bits
+//!   packed into bits `11..21` of [`crate::FnHeader`] with zero size or ABI overhead
 //!   (`FnHeader::RUST` stays `0`). `state` is the fifth word (docs/plan/design/effect-check.md):
 //!   the function reads or writes mutable state it was not handed exclusively, decided on the body
 //!   by one primitive (a shared pointer made mutable: what `UnsafeCell::get` is), a mutable or
@@ -17,12 +16,11 @@
 //!   forbids host `alloc`/`block`/`suspend`. `convergent` (bit 7) marks operations requiring
 //!   uniform control flow at call sites (barriers, subgroup ops, fragment derivatives, implicit-LOD
 //!   texture sampling) and propagates up the call graph.
-//! - **Effect subtyping**: `e1 ⊆ e2` lets a purer `fn() expect()` coerce to `fn() expect(alloc)` or
-//!   `fn() expect(suspend)`, and rejects passing a suspending or allocating callback where `expect()`
-//!   is required.
+//! - **Effect subtyping**: `e1 ⊆ e2` lets a pure `fn() / {}` coerce to `fn() / {suspend}`
+//!   and rejects a suspending callback where `/ {}` is required.
 //! - **Effect polymorphism**: [`EffectRow`] and multi-variable [`EffectRowSet`] model
-//!   `expect(base | e1 | e2)` on higher-order functions and trait methods
-//!   (`fn map<F: Fn(A) -> B expect(e)>(f: F) expect(e)`), removing `sync`/`async` function coloring
+//!   `/ {state | e1 | e2}` on higher-order functions and trait methods
+//!   (`fn map<F: Fn(A) -> B / e>(f: F) / e`), removing `sync`/`async` function coloring
 //!   across `bstd`.
 //! - **Tail-resumptive specialization**: [`LoweringMode`] elides coroutine state-machine overhead
 //!   (`PlainFn`) whenever an instantiated effect set omits `SUSPEND`, lowering to
@@ -37,23 +35,23 @@ use crate::tys::FnHeader;
 
 /// 10-bit exact effect set for Blaze functions, fn pointers, and `dyn Fn` trait objects.
 ///
-/// Bits `0..=5` are host computational effects (`PANIC`, `ALLOC`, `BLOCK`, `DIVERGE`, `STATE`,
-/// `SUSPEND`), bits `6..=7` are GPU device markers (`DEVICE`, `CONVERGENT`), and bits `8..=9`
-/// are capability-effect domains (`FS`, `NET`) bridged directly to `blaze-cap::CapabilityPolicy`.
+/// The packed representation retains legacy capability bits 1, 8 and 9. New signatures
+/// declare capabilities via `using` and only carry intrinsic effects in the `/` row.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 pub struct EffectSet(u16);
 
 /// How many effect words there are: the bits of an [`EffectSet`], in [`EffectSet::WORDS`] order.
 pub const EFFECT_BITS: usize = 10;
 
+/// Number of intrinsic effects in a Blaze 2026.11 row.
+pub const INTRINSIC_EFFECT_BITS: usize = 7;
+
 impl EffectSet {
-    /// No effects (`expect()` / `pure fn` / `! {}`): non-panicking, non-allocating, non-blocking,
-    /// terminating, touching no state it was not handed exclusively, non-suspending, non-device,
-    /// non-convergent, zero filesystem capability, and zero network capability.
+    /// Empty row (`/ {}`). Capability requirements are tracked separately.
     pub const PURE: EffectSet = EffectSet(0);
     /// May panic or abort (`panic`).
     pub const PANIC: EffectSet = EffectSet(1 << 0);
-    /// May call the global allocator (`alloc`).
+    /// Legacy compatibility bit for allocator access, superseded by `using alloc`.
     pub const ALLOC: EffectSet = EffectSet(1 << 1);
     /// May block the current thread (`block`).
     pub const BLOCK: EffectSet = EffectSet(1 << 2);
@@ -74,12 +72,22 @@ impl EffectSet {
     /// subgroup ops, fragment derivatives, implicit-LOD texture sampling. Propagates up the call
     /// graph (`callee ⊆ caller`).
     pub const CONVERGENT: EffectSet = EffectSet(1 << 7);
-    /// Exercises filesystem capability (`fs`): opening, reading, writing, or mutating host files
-    /// and directories; bridged directly to `blaze-cap` filesystem rules.
+    /// Legacy compatibility bit for filesystem access, superseded by `using fs`.
     pub const FS: EffectSet = EffectSet(1 << 8);
-    /// Exercises network capability (`net`): sockets, DNS, HTTP, and remote endpoints; bridged
-    /// directly to `blaze-cap` network rules.
+    /// Legacy compatibility bit for network access, superseded by `using net`.
     pub const NET: EffectSet = EffectSet(1 << 9);
+    /// Number of entries in [`Self::INTRINSIC_WORDS`].
+    pub const INTRINSIC_EFFECT_BITS: usize = INTRINSIC_EFFECT_BITS;
+    /// Host effects expressible in an intrinsic row.
+    pub const INTRINSIC_HOST_ALL: EffectSet =
+        EffectSet(Self::PANIC.0 | Self::BLOCK.0 | Self::DIVERGE.0 | Self::STATE.0 | Self::SUSPEND.0);
+    /// All intrinsic host and GPU effects.
+    pub const INTRINSIC_MASK: EffectSet =
+        EffectSet(Self::INTRINSIC_HOST_ALL.0 | Self::DEVICE.0 | Self::CONVERGENT.0);
+    /// All capability bits in the legacy packed representation.
+    pub const CAPABILITY_MASK: EffectSet = EffectSet(Self::ALLOC.0 | Self::FS.0 | Self::NET.0);
+    /// Implicit row for an unmarked Blaze 2026.11 function.
+    pub const EDITION_2026_11_DEFAULT: EffectSet = Self::PURE;
     /// Unmarked host Rust `fn()` default: every host effect (`panic | alloc | block | diverge |
     /// state | suspend | fs | net`), excluding `device` and `convergent` so unmarked host code
     /// cannot accidentally claim GPU device execution or require convergent call sites.
@@ -87,10 +95,10 @@ impl EffectSet {
     /// Host-only effects forbidden inside `device` execution (`alloc | block | suspend | fs | net`).
     pub const DEVICE_FORBIDDEN: EffectSet =
         EffectSet(Self::ALLOC.0 | Self::BLOCK.0 | Self::SUSPEND.0 | Self::FS.0 | Self::NET.0);
-    /// Host-domain effects permitted on a GPU/compute device in strict no-panic mode (`expect()`).
+    /// Host-domain effects permitted on a GPU/compute device in strict no-panic mode (`/ {}`).
     pub const DEVICE_STRICT: EffectSet = EffectSet::PURE;
     /// Host-domain effects permitted on a GPU/compute device in trap-on-panic mode
-    /// (`expect(panic)`).
+    /// (`/ {panic}`).
     pub const DEVICE_TRAPPING: EffectSet = EffectSet::PANIC;
     /// All 10 effect bits (`0x03ff`), spanning both host effects ([`Self::HOST_ALL`]) and GPU
     /// device effects (`DEVICE | CONVERGENT`).
@@ -101,10 +109,10 @@ impl EffectSet {
     pub const ALL_HOST_AND_DEVICE: EffectSet = EffectSet(0x03ff);
     /// What legacy `#[blaze::pure]` allows (on a fn item, in a `Fn*` bound, a fn pointer or a
     /// `dyn Fn` type): `panic`, `alloc` and `diverge`, never `state`, `block`, `suspend`, `fs`,
-    /// or `net` (D227). Strict `pure fn` (`sig::PURE` / `! {}`) requires [`EffectSet::PURE`] (`∅`).
+    /// or `net` (D227). Strict `pure fn` (`sig::PURE` / `/ {}`) requires [`EffectSet::PURE`] (`∅`).
     pub const PURE_BOUND: EffectSet = EffectSet(0b00_0000_1011);
 
-    /// Each word with its bit, in bit order: the one table words are read and written by.
+    /// Each packed word with its bit in legacy bit order.
     pub const WORDS: [(&'static str, EffectSet); EFFECT_BITS] = [
         ("panic", Self::PANIC),
         ("alloc", Self::ALLOC),
@@ -117,6 +125,37 @@ impl EffectSet {
         ("fs", Self::FS),
         ("net", Self::NET),
     ];
+
+    /// Intrinsic words in canonical bit order, skipping legacy capabilities.
+    pub const INTRINSIC_WORDS: [(&'static str, EffectSet); INTRINSIC_EFFECT_BITS] = [
+        Self::WORDS[0], Self::WORDS[2], Self::WORDS[3], Self::WORDS[4],
+        Self::WORDS[5], Self::WORDS[6], Self::WORDS[7],
+    ];
+
+    /// Project a packed row onto the intrinsic effect domain.
+    pub const fn intrinsic_only(self) -> EffectSet {
+        self.intersection(Self::INTRINSIC_MASK)
+    }
+
+    /// Extract the legacy capability obligations from a packed row.
+    pub const fn capability_bits(self) -> EffectSet {
+        self.intersection(Self::CAPABILITY_MASK)
+    }
+
+    /// Whether the intrinsic row is empty, independent of capabilities.
+    pub const fn is_pure_intrinsic(self) -> bool {
+        self.intrinsic_only().is_pure()
+    }
+
+    /// Whether a packed row includes any legacy capability obligations.
+    pub const fn has_legacy_capability_bits(self) -> bool {
+        !self.capability_bits().is_pure()
+    }
+
+    /// Parse only intrinsic names, in lowercase or PascalCase.
+    pub fn from_intrinsic_word(word: &str) -> Option<EffectSet> {
+        Self::from_row_word(word).filter(|bit| !bit.has_legacy_capability_bits())
+    }
 
     /// Constructs an [`EffectSet`] from its 10 bits.
     #[inline]
@@ -148,7 +187,7 @@ impl EffectSet {
         Self::WORDS.iter().find(|(w, _)| *w == word).map(|(_, set)| *set)
     }
 
-    /// Parses one effect-row entry in either PascalCase (`! {Alloc, Fs, Net, Panic}`) or
+    /// Parses one legacy row entry in either PascalCase (`Alloc`, `Fs`, `Net`, `Panic`) or
     /// lowercase (`alloc`, `fs`, `net`, `panic`) spelling.
     pub fn from_row_word(word: &str) -> Option<EffectSet> {
         match word {
@@ -166,7 +205,7 @@ impl EffectSet {
         }
     }
 
-    /// Returns `true` iff this set has no effects (`expect()`).
+    /// Returns `true` iff this set has no effects (`/ {}`).
     #[inline]
     pub const fn is_pure(self) -> bool {
         self.0 == 0
@@ -217,10 +256,7 @@ impl EffectSet {
         (self.0 & !allowed.0) == 0
     }
 
-    /// Emits the canonical text spelling (`expect()`, `expect(panic, alloc)`, ...) in
-    /// [`Self::WORDS`] order into a string-piece sink without allocating.
-    pub fn emit_canonical(self, mut emit: impl FnMut(&str)) {
-        emit("expect(");
+    fn emit_words(self, mut emit: impl FnMut(&str)) {
         let mut first = true;
         for (word, one) in Self::WORDS {
             if self.contains(one) {
@@ -231,24 +267,35 @@ impl EffectSet {
                 first = false;
             }
         }
-        emit(")");
     }
 
-    /// Writes the canonical text spelling (`expect()`, `expect(panic, alloc)`, ...) in
-    /// [`Self::WORDS`] order to `f`.
+    /// Emit a canonical slash row in [`Self::WORDS`] order without allocating.
+    pub fn emit_canonical(self, mut emit: impl FnMut(&str)) {
+        emit("/ {");
+        self.emit_words(&mut emit);
+        emit("}");
+    }
+
+    /// Write a canonical slash row, including `/ {}` for the empty set.
     pub fn write_canonical(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("expect(")?;
-        let mut first = true;
-        for (word, one) in Self::WORDS {
-            if self.contains(one) {
-                if !first {
-                    f.write_str(", ")?;
-                }
-                f.write_str(word)?;
-                first = false;
-            }
+        self.write_row(&[], f)
+    }
+
+    fn write_row(self, vars: &[EffectVar], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let [EffectVar(id)] = vars && self.is_pure() {
+            return write!(f, "/ e{id}");
         }
-        f.write_str(")")
+        f.write_str("/ {")?;
+        let mut result = Ok(());
+        self.emit_words(|s| result = result.and_then(|()| f.write_str(s)));
+        result?;
+        for (index, EffectVar(id)) in vars.iter().enumerate() {
+            if index != 0 || !self.is_pure() {
+                f.write_str(" | ")?;
+            }
+            write!(f, "e{id}")?;
+        }
+        f.write_str("}")
     }
 }
 
@@ -263,17 +310,26 @@ impl fmt::Display for EffectSet {
 pub struct EffectVar(pub u32);
 
 /// An effect row on a function signature or callback bound: either a concrete [`EffectSet`] or a
-/// polymorphic row `base | var` (`fn map<F: Fn(A) -> B expect(e)>(f: F) expect(alloc | e)`).
+/// polymorphic row `base | var` (`fn map<F: Fn(A) -> B / e0>(f: F) / {state | e0}`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum EffectRow {
-    /// Fixed concrete effect set (`expect(alloc)`).
+    /// Fixed concrete effect set (`/ {state}`).
     Concrete(EffectSet),
     /// Polymorphic row: fixed `base` effects plus caller-supplied effect variable `var`.
     Poly { base: EffectSet, var: EffectVar },
 }
 
+impl fmt::Display for EffectRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Concrete(set) => set.write_canonical(f),
+            Self::Poly { base, var } => base.write_row(&[var], f),
+        }
+    }
+}
+
 impl EffectRow {
-    /// Pure concrete row (`expect()`).
+    /// Pure concrete row (`/ {}`).
     pub const PURE: EffectRow = EffectRow::Concrete(EffectSet::PURE);
 
     /// Fixed concrete row.
@@ -397,6 +453,7 @@ impl LoweringMode {
 
 /// Maximum distinct effect variables tracked inline in an [`EffectRowSet`] (zero heap allocation).
 pub const MAX_ROW_VARS: usize = 4;
+const _: () = assert!(MAX_ROW_VARS <= Cast::<u8, usize>::widen(u8::MAX));
 
 /// Multi-variable polymorphic effect row (`base | e1 | e2 | ...`) stored inline with zero heap
 /// allocation (`#![no_std]`).
@@ -411,8 +468,14 @@ pub struct EffectRowSet {
     base: EffectSet,
 }
 
+impl fmt::Display for EffectRowSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.base.write_row(self.vars(), f)
+    }
+}
+
 impl EffectRowSet {
-    /// Pure concrete row set (`expect()`).
+    /// Pure concrete row set (`/ {}`).
     pub const PURE: EffectRowSet = Self::concrete(EffectSet::PURE);
 
     /// Fixed concrete row set with no polymorphic effect variables.
@@ -464,7 +527,7 @@ impl EffectRowSet {
         let a = self.vars();
         let b = other.vars();
         let mut out = [EffectVar(0); MAX_ROW_VARS];
-        let mut out_len = 0usize;
+        let mut var_count = 0u8;
         let mut i = 0usize;
         let mut j = 0usize;
 
@@ -495,14 +558,13 @@ impl EffectRowSet {
                 }
                 (None, None) => break,
             };
-            let Some(slot) = out.get_mut(out_len) else {
+            let Some(slot) = out.get_mut(usize::from(var_count)) else {
                 return Err(EffectPolyError::TooManyEffectVars { max: MAX_ROW_VARS });
             };
             *slot = next;
-            out_len += 1;
+            var_count += 1;
         }
 
-        let var_count = u8::try_from(out_len).expect("inline effect variables fit u8");
         Ok(Self { vars: out, var_count, base: self.base.union(other.base) })
     }
 
@@ -517,16 +579,15 @@ impl EffectRowSet {
     pub fn instantiate_all(self, lookup: impl Fn(EffectVar) -> Option<EffectSet>) -> EffectRowSet {
         let mut base = self.base;
         let mut out = [EffectVar(0); MAX_ROW_VARS];
-        let mut out_len = 0usize;
+        let mut var_count = 0u8;
         for &v in self.vars() {
             if let Some(arg) = lookup(v) {
                 base = base.union(arg);
-            } else {
-                out[out_len] = v;
-                out_len += 1;
+            } else if let Some(slot) = out.get_mut(usize::from(var_count)) {
+                *slot = v;
+                var_count += 1;
             }
         }
-        let var_count = u8::try_from(out_len).expect("inline effect variables fit u8");
         Self { vars: out, var_count, base }
     }
 
@@ -581,9 +642,9 @@ impl From<EffectSet> for EffectRowSet {
 /// `dyn Fn` object-safety checking.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EffectPolyError {
-    /// Instantiated call or callback requires effects outside the caller's allowed `expect(..)` set.
+    /// Instantiated call or callback requires effects outside the caller's allowed `/` set.
     EffectExceedsAllowed { required: EffectSet, allowed: EffectSet },
-    /// Suspending callbacks (`expect(suspend)`) cannot be erased behind unboxed `dyn Fn`; they
+    /// Suspending callbacks (`/ {suspend}`) cannot be erased behind unboxed `dyn Fn`; they
     /// must be statically monomorphized so `blaze-machine` can build their state machine.
     SuspendBehindDyn { callback_effects: EffectSet },
     /// A polymorphic effect variable remained unbound when specializing a call site.
@@ -596,7 +657,7 @@ impl fmt::Display for EffectPolyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             EffectPolyError::EffectExceedsAllowed { required, allowed } => {
-                write!(f, "effect set '{required}' exceeds caller allowance '{allowed}'")
+                write!(f, "effect row {required} exceeds caller allowance {allowed}")
             }
             EffectPolyError::SuspendBehindDyn { callback_effects } => {
                 write!(
@@ -605,7 +666,7 @@ impl fmt::Display for EffectPolyError {
                 )
             }
             EffectPolyError::UnboundEffectVar(EffectVar(id)) => {
-                write!(f, "unbound polymorphic effect variable `e{id}` at call site")
+                write!(f, "unbound polymorphic row `/ e{id}` at call site")
             }
             EffectPolyError::TooManyEffectVars { max } => {
                 write!(f, "polymorphic effect row exceeds inline capacity of {max} distinct effect variables")
@@ -615,7 +676,7 @@ impl fmt::Display for EffectPolyError {
 }
 
 /// Object-safety and effect-subtyping check for coercing a closure or function with `callback`
-/// effects into a `dyn Fn(...) expect(allowed)` trait object.
+/// effects into a `dyn Fn(...) / {allowed}` trait object.
 ///
 /// Suspending callbacks (`EffectSet::SUSPEND`) cannot be erased behind unboxed `dyn Fn` because
 /// coroutine lowering requires static monomorphization; they are refused with
@@ -688,9 +749,9 @@ pub fn check_higher_order_call(
 /// Errors produced by exact effect checking and function-pointer / `dyn Fn` effect subtyping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EffectError {
-    /// Body or callee performs effects missing from the declared `expect(..)` list.
+    /// Body or callee performs effects missing from the declared `/` list.
     UndeclaredEffects { missing: EffectSet },
-    /// Declared `expect(..)` list names effects the body is proved not to perform (stale mark).
+    /// Declared `/` list names effects the body is proved not to perform (stale mark).
     UnfulfilledEffects { extra: EffectSet },
     /// Coercing a `fn(...)` pointer or `dyn Fn` would drop required effect guarantees.
     FnPtrEffectMismatch { expected: EffectSet, found: EffectSet },
@@ -702,10 +763,10 @@ impl fmt::Display for EffectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             EffectError::UndeclaredEffects { missing } => {
-                write!(f, "undeclared effects: add '{missing}' to `expect(..)` or handle them")
+                write!(f, "add {missing} or handle the undeclared effects")
             }
             EffectError::UnfulfilledEffects { extra } => {
-                write!(f, "unfulfilled effects '{extra}': remove them from `expect(..)`")
+                write!(f, "remove {extra} from the declared effects")
             }
             EffectError::FnPtrEffectMismatch { expected, found } => {
                 write!(f, "function type effect mismatch: expected subset of '{expected}', found '{found}'")
@@ -717,7 +778,7 @@ impl fmt::Display for EffectError {
     }
 }
 
-/// Enforces Blaze's exact positive-list rule on a function's own `expect(..)` declaration:
+/// Enforces Blaze's exact positive-list rule on a function's own `/` declaration:
 /// every actual effect must be declared, and every declared effect must actually occur.
 pub const fn check_exact_effects(declared: EffectSet, actual: EffectSet) -> Result<(), EffectError> {
     let missing = actual.difference(declared);
@@ -733,7 +794,7 @@ pub const fn check_exact_effects(declared: EffectSet, actual: EffectSet) -> Resu
 
 /// Checks whether a function pointer with header `src` can coerce to a function pointer with header
 /// `dst`: ABI/variadics/bound_vars must match, safe may coerce to unsafe, and `src`'s effects must
-/// be a subset of `dst`'s allowed effects (`fn() expect() <: fn() expect(alloc)`).
+/// be a subset of `dst`'s allowed effects (`fn() / {} <: fn() / {block}`).
 pub const fn fn_ptr_coerces(src: FnHeader, dst: FnHeader) -> Result<(), EffectError> {
     if src.abi() != dst.abi()
         || src.c_variadic() != dst.c_variadic()
@@ -1176,6 +1237,7 @@ impl fmt::Display for CapClassifier {
 
 /// Maximum distinct reach-capability witnesses stored inline in an [`RcapSet`] (Rule 18).
 pub const MAX_RCAPS: usize = 16;
+const _: () = assert!(MAX_RCAPS <= Cast::<u8, usize>::widen(u8::MAX));
 
 /// Capless Reach Capability (`x*`; Scala 3 OOPSLA '25/'26) witnessing a directly or existentially
 /// captured capability reachable inside a generic container (`Vec<Box<dyn Fn>>`, iterators, or
@@ -1316,16 +1378,14 @@ impl RcapSet {
         match active.binary_search(&cap) {
             Ok(_) => Ok(()),
             Err(pos) => {
-                if cur_len >= MAX_RCAPS {
+                let Some(slots) = self.caps.get_mut(pos..=cur_len) else {
                     return Err(CapClassifierError::TooManyReachCaps { max: MAX_RCAPS });
+                };
+                let mut carried = cap;
+                for slot in slots {
+                    core::mem::swap(slot, &mut carried);
                 }
-                let mut idx = cur_len;
-                while idx > pos {
-                    self.caps[idx] = self.caps[idx - 1];
-                    idx -= 1;
-                }
-                self.caps[pos] = cap;
-                self.len = u8::try_from(cur_len + 1).expect("inline reach capabilities fit u8");
+                self.len += 1;
                 self.class_mask |= cap.class.bit();
                 Ok(())
             }
@@ -1478,7 +1538,7 @@ mod tests {
         assert_eq!(FnHeader::RUST.declared_effects(), None);
         assert_eq!(FnHeader::RUST.effective_effects(), EffectSet::HOST_ALL);
 
-        // Explicit pure `expect()` packs into bits 10..19 cleanly without disturbing ABI/bound_vars.
+        // Explicit pure `/ {}` sets the declaration bit without disturbing ABI/bound_vars.
         let h = FnHeader::new(3, true, false, 2).with_effects(EffectSet::PURE);
         assert_eq!(h.abi(), 3);
         assert!(h.is_unsafe());
@@ -1508,36 +1568,95 @@ mod tests {
         // Device coerces to device+convergent, never to unmarked host `fn()`.
         assert!(fn_ptr_coerces(dev_fn, conv_fn).is_ok());
         assert_eq!(
-            fn_ptr_coerces(dev_fn, all_fn).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::HOST_ALL, found: EffectSet::DEVICE }
+            fn_ptr_coerces(dev_fn, all_fn),
+            Err(EffectError::FnPtrEffectMismatch { expected: EffectSet::HOST_ALL, found: EffectSet::DEVICE })
         );
         assert_eq!(
-            fn_ptr_coerces(conv_fn, dev_fn).unwrap_err(),
-            EffectError::FnPtrEffectMismatch {
+            fn_ptr_coerces(conv_fn, dev_fn),
+            Err(EffectError::FnPtrEffectMismatch {
                 expected: EffectSet::DEVICE,
                 found: EffectSet::DEVICE.union(EffectSet::CONVERGENT),
-            }
+            })
         );
 
-        // Allocating or unmarked `fn()` cannot coerce to pure `fn() expect()`.
+        // Allocating or unmarked `fn()` cannot coerce to pure `fn() / {}`.
         assert_eq!(
-            fn_ptr_coerces(alloc_fn, pure_fn).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::ALLOC }
+            fn_ptr_coerces(alloc_fn, pure_fn),
+            Err(EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::ALLOC })
         );
         assert_eq!(
-            fn_ptr_coerces(all_fn, alloc_fn).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::ALLOC, found: EffectSet::HOST_ALL }
+            fn_ptr_coerces(all_fn, alloc_fn),
+            Err(EffectError::FnPtrEffectMismatch { expected: EffectSet::ALLOC, found: EffectSet::HOST_ALL })
         );
 
         // Exact positive-list checking: under-declaring and stale over-declaring both fail.
         assert!(check_exact_effects(EffectSet::ALLOC, EffectSet::ALLOC).is_ok());
         assert_eq!(
-            check_exact_effects(EffectSet::PURE, EffectSet::PANIC).unwrap_err(),
-            EffectError::UndeclaredEffects { missing: EffectSet::PANIC }
+            check_exact_effects(EffectSet::PURE, EffectSet::PANIC),
+            Err(EffectError::UndeclaredEffects { missing: EffectSet::PANIC })
         );
         assert_eq!(
-            check_exact_effects(EffectSet::PANIC.union(EffectSet::ALLOC), EffectSet::ALLOC).unwrap_err(),
-            EffectError::UnfulfilledEffects { extra: EffectSet::PANIC }
+            check_exact_effects(EffectSet::PANIC.union(EffectSet::ALLOC), EffectSet::ALLOC),
+            Err(EffectError::UnfulfilledEffects { extra: EffectSet::PANIC })
+        );
+    }
+
+    #[test]
+    fn intrinsic_and_legacy_bits_partition_every_packed_row() {
+        assert_eq!(EffectSet::EDITION_2026_11_DEFAULT, EffectSet::PURE);
+        assert_eq!(EffectSet::INTRINSIC_HOST_ALL, EffectSet::HOST_ALL.intrinsic_only());
+        assert_eq!(EffectSet::CAPABILITY_MASK, EffectSet::ALLOC.union(EffectSet::FS).union(EffectSet::NET));
+        assert_eq!(EffectSet::INTRINSIC_EFFECT_BITS, 7);
+        let mut mask = EffectSet::PURE;
+        for ((name, bit), pascal) in EffectSet::INTRINSIC_WORDS.into_iter().zip([
+            "Panic", "Block", "Diverge", "State", "Suspend", "Device", "Convergent",
+        ]) {
+            assert_eq!(EffectSet::from_intrinsic_word(name), Some(bit));
+            assert_eq!(EffectSet::from_intrinsic_word(pascal), Some(bit));
+            mask = mask.union(bit);
+        }
+        assert_eq!(mask, EffectSet::INTRINSIC_MASK);
+        for name in ["alloc", "Alloc", "fs", "Fs", "net", "Net", "STATE", "pure", ""] {
+            assert_eq!(EffectSet::from_intrinsic_word(name), None);
+        }
+        for bits in 0..=EffectSet::ALL_HOST_AND_DEVICE.bits() {
+            let row = EffectSet::from_bits(bits);
+            let intrinsic = row.intrinsic_only();
+            let caps = row.capability_bits();
+            assert_eq!(intrinsic.union(caps), row);
+            assert!(intrinsic.intersection(caps).is_pure());
+            assert_eq!(row.is_pure_intrinsic(), row == caps);
+            assert_eq!(row.has_legacy_capability_bits(), row != intrinsic);
+        }
+    }
+
+    #[test]
+    fn slash_rows_render_sorted_variables_and_concrete_words() {
+        fn renders(row: impl fmt::Display, expected: &str) {
+            let mut text = blaze_own::FixedString::<128>::new();
+            assert_eq!(fmt::Write::write_fmt(&mut text, format_args!("{row}")), Ok(()));
+            assert_eq!(text.as_str(), expected);
+        }
+        let base = EffectSet::SUSPEND.union(EffectSet::DIVERGE);
+        for (row, expected) in [
+            (EffectRow::PURE, "/ {}"),
+            (EffectRow::concrete(base), "/ {diverge, suspend}"),
+            (EffectRow::poly(EffectSet::PURE, EffectVar(0)), "/ e0"),
+            (EffectRow::poly(base, EffectVar(13)), "/ {diverge, suspend | e13}"),
+        ] {
+            renders(row, expected);
+            renders(EffectRowSet::from_row(row), expected);
+        }
+        let a = EffectRowSet::poly(EffectSet::PURE, EffectVar(13));
+        let b = EffectRowSet::poly(EffectSet::PURE, EffectVar(2));
+        let Ok(both) = a.union(b) else { panic!("two variables fit inline") };
+        renders(both, "/ {e2 | e13}");
+        let Ok(full) = both.union(EffectRowSet::concrete(base)) else { panic!("base adds no variables") };
+        renders(full, "/ {diverge, suspend | e2 | e13}");
+        renders(EffectError::UnfulfilledEffects { extra: base }, "remove / {diverge, suspend} from the declared effects");
+        renders(
+            EffectPolyError::EffectExceedsAllowed { required: base, allowed: EffectSet::PURE },
+            "effect row / {diverge, suspend} exceeds caller allowance / {}",
         );
     }
 
@@ -1548,23 +1667,23 @@ mod tests {
         for bits in 0u16..=EffectSet::ALL_HOST_AND_DEVICE.bits() {
             let set = EffectSet::from_bits(bits);
             let mut want: blaze_own::FixedString<128> = blaze_own::FixedString::new();
-            want.try_push_str("expect(").expect("fits");
+            assert!(want.try_push_str("/ {").is_ok());
             let mut first = true;
             for (word, one) in EffectSet::WORDS {
                 if set.contains(one) {
                     if !first {
-                        want.try_push_str(", ").expect("fits");
+                        assert!(want.try_push_str(", ").is_ok());
                     }
-                    want.try_push_str(word).expect("fits");
+                    assert!(want.try_push_str(word).is_ok());
                     first = false;
                 }
             }
-            want.try_push(')').expect("fits");
+            assert!(want.try_push('}').is_ok());
             let mut via_emit: blaze_own::FixedString<128> = blaze_own::FixedString::new();
-            set.emit_canonical(|s| via_emit.try_push_str(s).expect("fits"));
+            set.emit_canonical(|s| assert!(via_emit.try_push_str(s).is_ok()));
             assert_eq!(via_emit.as_str(), want.as_str(), "emit_canonical bits {bits:#012b}");
             let mut via_fmt: blaze_own::FixedString<128> = blaze_own::FixedString::new();
-            core::fmt::Write::write_fmt(&mut via_fmt, format_args!("{set}")).expect("fits");
+            assert!(core::fmt::Write::write_fmt(&mut via_fmt, format_args!("{set}")).is_ok());
             assert_eq!(via_fmt.as_str(), want.as_str(), "Display bits {bits:#012b}");
         }
         for (word, one) in EffectSet::WORDS {
@@ -1631,14 +1750,14 @@ mod tests {
 
     #[test]
     fn state_survives_the_fn_header() {
-        // The fifth bit is packed like the other four: a `fn() expect(state)` pointer type keeps
-        // it, and a `fn() expect()` pointer does not coerce from one.
+        // The fifth bit is packed like the other four: a `fn() / {state}` pointer type keeps
+        // it, and a `fn() / {}` pointer does not coerce from one.
         let state_fn = FnHeader::RUST.with_effects(EffectSet::STATE);
         assert_eq!(state_fn.declared_effects(), Some(EffectSet::STATE));
         let pure_fn = FnHeader::RUST.with_effects(EffectSet::PURE);
         assert_eq!(
-            fn_ptr_coerces(state_fn, pure_fn).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::STATE }
+            fn_ptr_coerces(state_fn, pure_fn),
+            Err(EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::STATE })
         );
         // The bound variables above the effect bits are untouched.
         let h = FnHeader::new(0, false, false, 7).with_effects(EffectSet::ALL_HOST_AND_DEVICE);
@@ -1648,19 +1767,19 @@ mod tests {
 
     #[test]
     fn polymorphic_effect_row_for_higher_order_callbacks() {
-        // fn map<F: Fn(u32) -> u32 expect(e)>(f: F) expect(alloc | e)
+        // fn map<F: Fn(u32) -> u32 / e0>(f: F) / {state | e0}
         let e = EffectVar(0);
-        let map_row = EffectRow::poly(EffectSet::ALLOC, e);
+        let map_row = EffectRow::poly(EffectSet::STATE, e);
 
-        // Passing a pure callback -> `map` has only `alloc`.
-        assert_eq!(map_row.instantiate(e, EffectSet::PURE), EffectRow::Concrete(EffectSet::ALLOC));
-        // Passing a panicking callback -> `map` has `panic | alloc`.
+        // Passing a pure callback leaves just the base effect.
+        assert_eq!(map_row.instantiate(e, EffectSet::PURE), EffectRow::Concrete(EffectSet::STATE));
+        // Passing a panicking callback adds panic.
         assert_eq!(
             map_row.instantiate(e, EffectSet::PANIC),
-            EffectRow::Concrete(EffectSet::ALLOC.union(EffectSet::PANIC))
+            EffectRow::Concrete(EffectSet::STATE.union(EffectSet::PANIC))
         );
 
-        // Subrow check: `expect(e)` <: `expect(alloc | e)`, not vice versa.
+        // Subrow check: `/ e0` <: `/ {state | e0}`, not vice versa.
         let cb_row = EffectRow::poly(EffectSet::PURE, e);
         assert!(cb_row.is_subrow_of(map_row));
         assert!(!map_row.is_subrow_of(cb_row));
@@ -1684,21 +1803,21 @@ mod tests {
 
         out.0.clear();
         print(&cx.tys, pure_fn.node(), &mut DefaultNames, &mut out);
-        assert_eq!(out.0.as_str(), "fn(u32) -> u32 expect()");
+        assert_eq!(out.0.as_str(), "fn(u32) -> u32 / {}");
 
         out.0.clear();
         print(&cx.tys, alloc_fn.node(), &mut DefaultNames, &mut out);
-        assert_eq!(out.0.as_str(), "fn(u32) -> u32 expect(alloc)");
+        assert_eq!(out.0.as_str(), "fn(u32) -> u32 / {alloc}");
 
         let suspend_fn = cx.tys.fn_ptr(sig, FnHeader::RUST.with_effects(EffectSet::SUSPEND));
         out.0.clear();
         print(&cx.tys, suspend_fn.node(), &mut DefaultNames, &mut out);
-        assert_eq!(out.0.as_str(), "fn(u32) -> u32 expect(suspend)");
+        assert_eq!(out.0.as_str(), "fn(u32) -> u32 / {suspend}");
 
         let dev_conv_fn = cx.tys.fn_ptr(sig, FnHeader::RUST.with_effects(EffectSet::DEVICE.union(EffectSet::CONVERGENT)));
         out.0.clear();
         print(&cx.tys, dev_conv_fn.node(), &mut DefaultNames, &mut out);
-        assert_eq!(out.0.as_str(), "fn(u32) -> u32 expect(device, convergent)");
+        assert_eq!(out.0.as_str(), "fn(u32) -> u32 / {device, convergent}");
     }
 
     #[test]
@@ -1724,12 +1843,12 @@ mod tests {
         assert!(fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::FS), FnHeader::RUST.with_effects(fs_net)).is_ok());
         assert!(fn_ptr_coerces(FnHeader::RUST.with_effects(fs_net), FnHeader::RUST).is_ok());
         assert_eq!(
-            fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::FS), FnHeader::RUST.with_effects(EffectSet::PURE)).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::FS }
+            fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::FS), FnHeader::RUST.with_effects(EffectSet::PURE)),
+            Err(EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::FS })
         );
         assert_eq!(
-            fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::NET), FnHeader::RUST.with_effects(EffectSet::FS)).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::FS, found: EffectSet::NET }
+            fn_ptr_coerces(FnHeader::RUST.with_effects(EffectSet::NET), FnHeader::RUST.with_effects(EffectSet::FS)),
+            Err(EffectError::FnPtrEffectMismatch { expected: EffectSet::FS, found: EffectSet::NET })
         );
 
         let pure_fn = FnHeader::RUST.with_effects(EffectSet::PURE);
@@ -1739,8 +1858,8 @@ mod tests {
         assert!(fn_ptr_coerces(suspend_fn, alloc_suspend).is_ok());
         assert!(fn_ptr_coerces(suspend_fn, FnHeader::RUST).is_ok());
         assert_eq!(
-            fn_ptr_coerces(suspend_fn, pure_fn).unwrap_err(),
-            EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::SUSPEND }
+            fn_ptr_coerces(suspend_fn, pure_fn),
+            Err(EffectError::FnPtrEffectMismatch { expected: EffectSet::PURE, found: EffectSet::SUSPEND })
         );
 
         let e = EffectVar(1);
@@ -1764,32 +1883,36 @@ mod tests {
         ] {
             assert!(ok_set.is_device_eligible(DeviceMode::StrictNoPanic));
             assert!(ok_set.is_device_eligible(DeviceMode::TrapOnPanic));
-            let strict_proof = check_device_eligible(ok_set, DeviceMode::StrictNoPanic)
-                .expect("eligible in strict mode");
+            let Ok(strict_proof) = check_device_eligible(ok_set, DeviceMode::StrictNoPanic) else {
+                panic!("eligible in strict mode");
+            };
             assert_eq!(strict_proof.mode(), DeviceMode::StrictNoPanic);
-            let trap_proof = check_device_eligible(ok_set, DeviceMode::TrapOnPanic)
-                .expect("eligible in trap-on-panic mode");
+            let Ok(trap_proof) = check_device_eligible(ok_set, DeviceMode::TrapOnPanic) else {
+                panic!("eligible in trap-on-panic mode");
+            };
             assert_eq!(trap_proof.mode(), DeviceMode::TrapOnPanic);
         }
 
         // Panic-only: rejected in StrictNoPanic, accepted in TrapOnPanic.
         assert!(!EffectSet::PANIC.is_device_eligible(DeviceMode::StrictNoPanic));
-        let panic_err = check_device_eligible(EffectSet::PANIC, DeviceMode::StrictNoPanic)
-            .expect_err("panic rejected in strict mode");
+        let Err(panic_err) = check_device_eligible(EffectSet::PANIC, DeviceMode::StrictNoPanic) else {
+            panic!("panic rejected in strict mode");
+        };
         assert_eq!(panic_err.mode(), DeviceMode::StrictNoPanic);
         assert_eq!(panic_err.forbidden(), EffectSet::PANIC);
         assert!(panic_err.is_panic_only_in_strict());
         let mut msg: blaze_own::FixedString<128> = blaze_own::FixedString::new();
-        core::fmt::Write::write_fmt(&mut msg, format_args!("{panic_err}")).expect("fits");
-        assert!(msg.as_str().contains("expect(panic)"));
+        assert!(core::fmt::Write::write_fmt(&mut msg, format_args!("{panic_err}")).is_ok());
+        assert!(msg.as_str().contains("/ {panic}"));
         assert!(msg.as_str().contains("strict-no-panic"));
 
         assert!(EffectSet::PANIC.is_device_eligible(DeviceMode::TrapOnPanic));
-        let trap_proof = check_device_eligible(
+        let Ok(trap_proof) = check_device_eligible(
             EffectSet::DEVICE.union(EffectSet::PANIC),
             DeviceMode::TrapOnPanic,
-        )
-        .expect("device + panic allowed in trap mode");
+        ) else {
+            panic!("device + panic allowed in trap mode");
+        };
         assert_eq!(trap_proof.mode(), DeviceMode::TrapOnPanic);
 
         // Alloc, Block, Diverge, State, Suspend are rejected in both modes.
@@ -1802,7 +1925,9 @@ mod tests {
         ] {
             for mode in [DeviceMode::StrictNoPanic, DeviceMode::TrapOnPanic] {
                 assert!(!forbidden.is_device_eligible(mode));
-                let err = check_device_eligible(forbidden, mode).expect_err("forbidden on device");
+                let Err(err) = check_device_eligible(forbidden, mode) else {
+                    panic!("forbidden on device");
+                };
                 assert_eq!(err.mode(), mode);
                 assert_eq!(err.forbidden(), forbidden);
                 assert!(!err.is_panic_only_in_strict());
@@ -1811,11 +1936,13 @@ mod tests {
 
         // Combined forbidden effects report the exact forbidden subset.
         let combo = EffectSet::DEVICE.union(EffectSet::ALLOC).union(EffectSet::DIVERGE);
-        let err = check_device_eligible(combo, DeviceMode::TrapOnPanic).expect_err("forbidden");
+        let Err(err) = check_device_eligible(combo, DeviceMode::TrapOnPanic) else {
+            panic!("forbidden");
+        };
         assert_eq!(err.forbidden(), EffectSet::ALLOC.union(EffectSet::DIVERGE));
         let mut combo_msg: blaze_own::FixedString<128> = blaze_own::FixedString::new();
-        core::fmt::Write::write_fmt(&mut combo_msg, format_args!("{err}")).expect("fits");
-        assert!(combo_msg.as_str().contains("expect(alloc, diverge)"));
+        assert!(core::fmt::Write::write_fmt(&mut combo_msg, format_args!("{err}")).is_ok());
+        assert!(combo_msg.as_str().contains("/ {alloc, diverge}"));
     }
 
     #[test]
@@ -1942,7 +2069,9 @@ mod tests {
         let mut ok_closure = RcapSet::EMPTY;
         assert_eq!(ok_closure.insert(ReachCap::direct(CapClassId::Alloc)), Ok(()));
         assert_eq!(ok_closure.insert(ReachCap::direct(CapClassId::IoNet)), Ok(()));
-        let vec_ok = ok_closure.lift_through_container(7).expect("fits");
+        let Ok(vec_ok) = ok_closure.lift_through_container(7) else {
+            panic!("lifting two capabilities exceeded the inline capacity");
+        };
         assert_eq!(vec_ok.len(), 2);
         assert!(vec_ok.as_slice().iter().all(|c| c.existential && c.container_id == 7));
         assert_eq!(rcap_filter_check(&vec_ok, &CapClassifier::ACTOR_SPAWN_SAFE), Ok(()));
@@ -1952,7 +2081,9 @@ mod tests {
         let mut local_closure = RcapSet::EMPTY;
         assert_eq!(local_closure.insert(ReachCap::direct(CapClassId::Alloc)), Ok(()));
         assert_eq!(local_closure.insert(ReachCap::direct(CapClassId::LocalRegion)), Ok(()));
-        let vec_local = local_closure.lift_through_container(8).expect("fits");
+        let Ok(vec_local) = local_closure.lift_through_container(8) else {
+            panic!("lifting two capabilities exceeded the inline capacity");
+        };
         assert_eq!(
             rcap_filter_check(&vec_local, &CapClassifier::ACTOR_SPAWN_SAFE),
             Err(CapClassifierError::DisallowedCapability {
@@ -1963,9 +2094,10 @@ mod tests {
 
         // Closure capturing `NonPortable` stored into generic container `iter` (#9) is REJECTED by
         // `ACTOR_SPAWN_SAFE`!
-        let iter_np = RcapSet::single(ReachCap::direct(CapClassId::NonPortable))
-            .lift_through_container(9)
-            .expect("fits");
+        let Ok(iter_np) = RcapSet::single(ReachCap::direct(CapClassId::NonPortable))
+            .lift_through_container(9) else {
+            panic!("lifting a single capability exceeded the inline capacity");
+        };
         assert_eq!(
             rcap_filter_check(&iter_np, &CapClassifier::ACTOR_SPAWN_SAFE),
             Err(CapClassifierError::DisallowedCapability {

@@ -155,12 +155,12 @@ impl fmt::Display for Unseen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Unseen::Foreign => "a foreign function the foreign table does not know",
-            Unseen::FnPtr => "a call through a fn pointer whose type declares no `expect(..)` row",
-            Unseen::Dyn => "a call through a `dyn` whose method declares no `expect(..)` row",
+            Unseen::FnPtr => "a call through a fn pointer whose type declares no `/` effect row",
+            Unseen::Dyn => "a call through a `dyn` whose method declares no `/` effect row",
             Unseen::NoBody => "a callee whose body did not lower",
             Unseen::Asm => "inline assembly",
             Unseen::Generic => {
-                "a method of a type parameter whose bound declares no `expect(..)` row"
+                "a method of a type parameter whose bound declares no `/` effect row"
             }
         })
     }

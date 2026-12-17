@@ -26,6 +26,106 @@ pub const MAX_NAME_LEN: usize = 128;
 /// Maximum number of rules per section in a single policy (Rule 18: bounded tables).
 pub const MAX_POLICY_RULES_PER_SECTION: usize = 512;
 
+/// Number of explicit `using` domains, independent of intrinsic effect rows.
+pub const CAP_DOMAIN_BITS: usize = 8;
+
+/// The domains a body requires. Individual operations still need broker grants.
+#[blaze::no_auto]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CapSet(u16);
+
+impl CapSet {
+    pub const NONE: Self = Self(0);
+    pub const ALLOC: Self = Self(1 << 0);
+    pub const FS: Self = Self(1 << 1);
+    pub const NET: Self = Self(1 << 2);
+    pub const ENV: Self = Self(1 << 3);
+    pub const PROC: Self = Self(1 << 4);
+    pub const STDIO: Self = Self(1 << 5);
+    pub const CLOCK: Self = Self(1 << 6);
+    pub const RNG: Self = Self(1 << 7);
+    pub const ALL: Self = Self((1 << CAP_DOMAIN_BITS) - 1);
+
+    /// Canonical names in bit order.
+    pub const DOMAINS: [(&'static str, Self); CAP_DOMAIN_BITS] = [
+        ("alloc", Self::ALLOC),
+        ("fs", Self::FS),
+        ("net", Self::NET),
+        ("env", Self::ENV),
+        ("proc", Self::PROC),
+        ("stdio", Self::STDIO),
+        ("clock", Self::CLOCK),
+        ("rng", Self::RNG),
+    ];
+
+    /// Keep only defined domains.
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "alloc" | "Alloc" => Some(Self::ALLOC),
+            "fs" | "Fs" => Some(Self::FS),
+            "net" | "Net" => Some(Self::NET),
+            "env" | "Env" => Some(Self::ENV),
+            "proc" | "Proc" => Some(Self::PROC),
+            "stdio" | "Stdio" => Some(Self::STDIO),
+            "clock" | "Clock" => Some(Self::CLOCK),
+            "rng" | "Rng" => Some(Self::RNG),
+            _ => None,
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, required: Self) -> bool {
+        self.0 & required.0 == required.0
+    }
+
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        other.contains(self)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl Default for CapSet {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Show for CapSet {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let _ = out.str("using {");
+        let mut separator = "";
+        for (name, domain) in Self::DOMAINS {
+            if self.contains(domain) {
+                let _ = out.str(separator).str(name);
+                separator = ", ";
+            }
+        }
+        let _ = out.str("}");
+    }
+}
+
 /// Validation error for paths, hosts, names, CIDRs, or port ranges.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PathError {
@@ -1331,6 +1431,58 @@ pub struct CapabilityPolicy<'id> {
 }
 
 impl<'id> CapabilityPolicy<'id> {
+    /// Domain preflight only. Even the pure dependency budget permits bounded allocation
+    /// when its memory limit is positive. Rule denials still apply at each hostcall.
+    pub fn granted_caps(&self) -> CapSet {
+        let mut caps = CapSet::NONE;
+        for (domain, granted) in [
+            (CapSet::ALLOC, self.limits.max_memory_bytes > 0),
+            (CapSet::FS, self.allow_all || !self.fs_allow.is_empty()),
+            (CapSet::NET, self.allow_all || !self.net_allow.is_empty()),
+            (CapSet::ENV, self.allow_all || !self.env_allow.is_empty()),
+            (CapSet::PROC, self.allow_all || !self.proc_allow.is_empty()),
+            (CapSet::STDIO, self.allow_stdio),
+            (CapSet::CLOCK, self.allow_monotonic_clock),
+            (CapSet::RNG, self.allow_deterministic_rng),
+        ] {
+            if granted {
+                caps = caps.union(domain);
+            }
+        }
+        caps
+    }
+
+    /// Reports all missing `using` domains together.
+    pub fn permits_caps(&self, required: CapSet) -> Result<(), CapSet> {
+        let missing = required.difference(self.granted_caps());
+        if missing.is_empty() { Ok(()) } else { Err(missing) }
+    }
+
+    /// Only explicit allocation and descriptor-using domains raise the baseline budgets.
+    pub const fn limits_for_caps(caps: CapSet) -> ResourceLimits {
+        let mut limits = ResourceLimits::pure_dependency();
+        let dev = ResourceLimits::workspace_dev_default();
+        if caps.contains(CapSet::ALLOC) {
+            limits.max_memory_bytes = dev.max_memory_bytes;
+        }
+        let descriptors = CapSet::FS.union(CapSet::NET).union(CapSet::STDIO).union(CapSet::PROC);
+        if !caps.intersection(descriptors).is_empty() {
+            limits.max_open_fds = dev.max_open_fds;
+        }
+        limits
+    }
+
+    /// Builds a standalone policy. Rule-based domains require explicit allowlists.
+    pub const fn for_caps(caps: CapSet) -> Self {
+        Self {
+            allow_stdio: caps.contains(CapSet::STDIO),
+            allow_monotonic_clock: caps.contains(CapSet::CLOCK),
+            allow_deterministic_rng: caps.contains(CapSet::RNG),
+            limits: Self::limits_for_caps(caps),
+            ..Self::pure_dependency()
+        }
+    }
+
     /// **DENY-ALL** default for remote/untrusted runs: stdio + monotonic clock + deterministic
     /// RNG only; zero FS, zero Net, zero Env, zero Proc; built-in denials active.
     pub const fn remote_run_default() -> Self {
@@ -1343,7 +1495,7 @@ impl<'id> CapabilityPolicy<'id> {
         }
     }
 
-    /// **ZERO capabilities (`NONE`)** for third-party transitive dependencies!
+    /// No host access for third-party transitive dependencies.
     /// Denies stdio, clock, RNG, FS, Net, Env, and Proc by default.
     pub const fn pure_dependency() -> Self {
         Self {
@@ -1405,15 +1557,61 @@ impl<'id> CapabilityPolicy<'id> {
             limits: self.limits,
             ..Self::pure_dependency()
         };
+        self.copy_rules_to(out, CapSet::ALL, alloc)
+    }
+
+    /// Retains only explicit rules in selected domains, never the blanket `allow_all`.
+    /// Empty requests need no rule copies because all host access is already denied.
+    pub fn attenuate_to_caps<A: Allocator>(
+        &self,
+        caps: CapSet,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CapError> {
+        let mut out = Self::for_caps(caps);
+        out.limits = out.limits.attenuate(self.limits);
+        if caps.is_empty() {
+            return Ok(out);
+        }
+        out.allow_stdio &= self.allow_stdio;
+        out.allow_monotonic_clock &= self.allow_monotonic_clock;
+        out.allow_deterministic_rng &= self.allow_deterministic_rng;
+        self.copy_rules_to(out, caps, alloc)
+    }
+
+    /// Appends explicit denials to a policy under construction. On error earlier
+    /// sections may have been copied, so keep the destination guarded until success.
+    pub fn copy_denies_from<A: Allocator>(
+        &mut self,
+        parent: &Self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CapError> {
+        self.fs_deny.try_extend_from_slice(alloc, parent.fs_deny.as_slice())?;
+        self.net_deny.try_extend_from_slice(alloc, parent.net_deny.as_slice())?;
+        self.env_deny.try_extend_from_slice(alloc, parent.env_deny.as_slice())?;
+        self.proc_deny.try_extend_from_slice(alloc, parent.proc_deny.as_slice())?;
+        Ok(())
+    }
+
+    fn copy_rules_to<A: Allocator>(
+        &self,
+        out: Self,
+        caps: CapSet,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CapError> {
         let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
-        out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
-        out.fs_deny.try_extend_from_slice(alloc, self.fs_deny.as_slice())?;
-        out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
-        out.net_deny.try_extend_from_slice(alloc, self.net_deny.as_slice())?;
-        out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
-        out.env_deny.try_extend_from_slice(alloc, self.env_deny.as_slice())?;
-        out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
-        out.proc_deny.try_extend_from_slice(alloc, self.proc_deny.as_slice())?;
+        if caps.contains(CapSet::FS) {
+            out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
+        }
+        if caps.contains(CapSet::NET) {
+            out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
+        }
+        if caps.contains(CapSet::ENV) {
+            out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
+        }
+        if caps.contains(CapSet::PROC) {
+            out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
+        }
+        out.copy_denies_from(self, alloc)?;
         Ok(LinearGuard::dismiss(out))
     }
 
@@ -1497,7 +1695,7 @@ impl<'id> CapabilityPolicy<'id> {
         push_unique(&mut self.proc_deny, rule, alloc)
     }
 
-    /// Returns whether this policy has zero capabilities (pure dependency isolation).
+    /// Returns whether this policy has no host access, independent of memory and fuel.
     pub fn is_pure_dependency(&self) -> bool {
         !self.allow_all
             && !self.allow_stdio

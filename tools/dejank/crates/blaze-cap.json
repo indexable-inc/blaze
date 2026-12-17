@@ -114,6 +114,7 @@
     "H407 source review. Policy, attenuation, manifest and Landlock storage already use cap collections with branded teardown. No stored-allocator containers or public panic sites found.",
     "H428 source-only review. Replaced PolicyRules Deref with inherent slice queries, preserving len and is_empty calls in blaze-effects/src/marks.rs. Preserved host validation, storage capacity, UTF-8 and wire length details in errors. Explicit trait sets on public records keep Rust 2024 and Blaze behavior aligned. No builds or tests run.",
     "H456 reviewed every #4286 hunk in five files by source inspection. PolicyRules covers blaze-effects callers and tests without Deref. The broker preserves InvalidHost(PathError), FixedString failures expose Full.cap as usize, and both new manifest payloads support the Copy and Eq derives required by blaze-cli. No stale matches or source fixes found. No builds or tests run.",
-    "H479 reviewed all seven source files for policy bounds, attenuation, manifest arithmetic and OS profile synthesis. Added a regression for full Landlock input sections and the extra built-in mask. Source review only."
+    "H479 reviewed all seven source files for policy bounds, attenuation, manifest arithmetic and OS profile synthesis. Added a regression for full Landlock input sections and the extra built-in mask. Source review only.",
+    "H515 Added eight `using` domains in CapSet, policy synthesis and attenuation, and broker permission checks. Static review only."
   ]
 }
