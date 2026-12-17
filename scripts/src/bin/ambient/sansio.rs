@@ -3,11 +3,8 @@
 //! from the tree's TOKENS (blaze-lex's `tokenize`, the lexer blaze compiles with), never from
 //! lines of text: comments, strings, characters and raw strings are tokens the count never reads,
 //! and test code is cut by the token structure of its attribute and item. Each crate is held to
-//! its row of tools/ratchets/sans-io.txt, which only falls, and each crate named in
-//! Each crate is held to its row of tools/ratchets/sans-io.txt, which only falls (a crate with no
-//! row is held to 0 in every column).
-//! its third-party row (tools/ratchets/third-party.txt, thirdparty.rs's, the one home of that
-//! count) at zero, and its root denying the gate's lints.
+//! its row of tools/ratchets/sans-io.txt. Missing rows start at zero. A file moved whole
+//! between crates can transfer its counts at the base to the receiving crate.
 //!
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "sansio-check", "base": "HEAD"}'
 //!     blaze run -q -p scripts --bin ambient -- '{"command": "sansio-write"}'
@@ -20,8 +17,18 @@
 //! `#[..::test]` attribute is cut here by its tokens.
 
 use super::reach::{CALLS, Column as ReachColumn};
-use super::*;
+use super::{INSTEAD_ALLOC, SCRIPT, TreeError, Walked, base_list, crate_root, expect, heap, read_text, walk};
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind};
+use blaze_script::{
+    fail,
+    ratchet::{self, BaseError, Moves, Since, crate_of, test_path},
+    universal_newlines,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+};
 
 /// What ambient.rs's `DOC` says of the sans-IO gate, appended to it in the usage error.
 pub(super) const SANS_DOC: &str = r#"
@@ -1837,7 +1844,7 @@ fn bare_summary(counts: &SansCounts, verdicts: &BTreeMap<String, Result<(), NotB
     format!("{reached} crates reached (and {} exempt), {no_std} no_std, {bare} no_std without alloc", EXEMPT.len())
 }
 
-/// The list, the done list or the third-party list read wrong, or the base not read.
+/// A malformed ratchet or allowed-static row, or a failure to read the base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SansError {
     /// A line (from 1) of `list` that is not a row, a comment or blank.
@@ -2210,7 +2217,7 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     if command == "sansio-write" {
         // A row never rises, but for a crate files moved into whole, given `base`: it is first
         // held at what they held there (`Moves::raise_rows`), then at the lower of that and its
-        // count. A done crate is held at 0 by the check whatever its row.
+        // count.
         if let Some(Some(base_rows)) = &base_rows {
             moves.raise_rows(&mut rows, base_rows);
         }
@@ -2546,7 +2553,7 @@ pub(super) fn selftest() {
     );
     let unreasoned: Vec<usize> = shipped(&fields).into_iter().filter(|it| it.1 == What::LockNoReason).map(|it| it.0).collect();
     expect(unreasoned == vec![5, 11], &format!("the locks a field's and a branch's reason leave: {unreasoned:?}"));
-    // A done crate may hold a lock with its reason, not one without.
+    // The row permits one lock and requires a reason for it.
     let lock_site = |line, col| SansSite { path: "crates/l/src/lib.rs".to_owned(), line, col };
     let marks = Marks { no_std: true, sans_io: true, denied: ["std_use", "implicit_allocator", "process_static", "sans_io_core"].map(str::to_owned).into(), ..Marks::default() };
     let reasoned = CrateFacts {
@@ -2630,8 +2637,7 @@ pub(super) fn selftest() {
         let found = refused("x", &files);
         expect(found.is_empty(), &format!("refused what is no root tool attribute's macro path: {files:?} -> {found:?}"));
     }
-    // The lists: a crate over its row is refused naming the column and its sites; under is a
-    // note; a done crate with a site, a third-party row or a lint not denied is refused.
+    // A crate over its row is refused naming the column and its sites. A lower count gets a note.
     let site = |line, col| SansSite { path: "crates/a/src/lib.rs".to_owned(), line, col };
     let facts = CrateFacts {
         root: Some(("crates/a/src/lib.rs".to_owned(), Marks { no_std: true, sans_io: true, ..Marks::default() })),
@@ -2659,8 +2665,7 @@ pub(super) fn selftest() {
     let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), Some(&rows), None, &Moves::none());
     expect(matches!(over.as_slice(), [message] if message.contains("was 1 at the base")), &format!("a row raised since the base: {over:?}"));
     // A split: crates/x/src/m.rs, with 2 of `x`'s `implicit` sites at the base, moved whole into
-    // `y`. Unchanged it passes and the write moves the row; grown it is refused by name; moved
-    // into a done crate it is refused whatever the credit (a done crate is 0 in every column).
+    // `y`. Unchanged it passes and the write moves the row. Growth is refused by name.
     let (from, to) = ("crates/x/src/m.rs", "crates/y/src/m.rs");
     let implicit = |n: usize| -> SansRow {
         let mut row = [0; WIDTH];

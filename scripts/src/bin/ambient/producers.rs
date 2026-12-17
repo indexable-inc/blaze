@@ -39,7 +39,10 @@
 //! class is closed by the type (a result key takes a `ProducerId<P>`, decision D105), not here.
 
 use super::heap::{RatchetCounts, RatchetSite, report_problems, report_problems_ok};
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Path, SCRIPT, TempDir, TreeError, Walked, comment_end, crate_of, expect, fail, failed, ident_len, quote_end,
+    source_span, string_end, walk, word_end,
+};
 
 /// What ambient.rs's `DOC` says of the producer-string gate, appended to it in the usage error.
 pub(super) const PRODUCERS_DOC: &str = r#"

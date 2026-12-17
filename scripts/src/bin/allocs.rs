@@ -1358,7 +1358,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BTreeMap, BTreeSet, Hit, Kind, Moves, Patterns, SIGNATURES, parse_rows, problems, scan_file, selftest, signatures_of};
 
     /// Every pattern compiles with the regex features the lock builds, so a missing feature fails
     /// `blaze test`, not the script's first run.

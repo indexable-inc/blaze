@@ -17,6 +17,22 @@ use crate::program::{
 };
 use crate::{Error, Sexpr};
 
+#[track_caller]
+fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: expected an error, got {value:?}"),
+    }
+}
+
+#[track_caller]
+fn must_some<T>(option: Option<T>, msg: &str) -> T {
+    let Some(value) = option else {
+        panic!("{msg}: expected a value, got None");
+    };
+    value
+}
+
 #[derive(Debug)]
 struct Graph;
 
@@ -260,19 +276,20 @@ fn a_negated_source_atom_filters_bound_rows() -> Result<(), Error<GraphError>> {
 
 #[test]
 fn a_negated_source_atom_with_an_unbound_variable_is_refused() {
-    let error = Program::<Graph>::parse("(rule (r a) (edge a a) (not (edge a b)))").unwrap_err();
+    let parsed = Program::<Graph>::parse("(rule (r a) (edge a a) (not (edge a b)))");
+    let error = must_err(parsed, "b is unbound in the negated edge");
     assert!(matches!(error, Error::UnsafeNegation { ref var, .. } if var == "b"), "{error}");
 }
 
 #[test]
 fn unstratifiable_program_names_its_cycle() {
-    let error = Program::<Graph>::parse(
+    let parsed = Program::<Graph>::parse(
         "(rule (p a) (edge a b) (not (q a)))
          (rule (q a) (edge a b) (r a))
          (rule (r a) (p a))
          (rule (s a) (edge a b))",
-    )
-    .expect_err("p negates q, which reaches p");
+    );
+    let error = must_err(parsed, "p negates q, which reaches p");
     let message = error.to_string();
     assert!(message.contains("`p`, `q`, `r`"), "got: {message}");
     assert!(!message.contains("`s`"), "s is on no cycle: {message}");
@@ -289,11 +306,11 @@ fn a_rules_file_nested_past_the_depth_cap_is_refused_naming_its_line() {
     let at_cap = crate::sexpr::parse::<GraphError>(&nested(max));
     assert!(at_cap.is_ok(), "{max} levels read: {at_cap:?}");
     let text = format!("(rule (r a) (edge a b))\n{}", nested(max + 1));
-    let past = Program::<Graph>::parse(&text).expect_err("one level past the cap");
+    let past = must_err(Program::<Graph>::parse(&text), "one level past the cap");
     assert!(matches!(past, Error::TooDeep { line: 2, .. }), "{past}");
     assert!(past.to_string().starts_with("rules:2: ") && past.to_string().contains("nested"));
     // Far past the cap is refused the same way, not by the reader overflowing its stack.
-    let far = crate::sexpr::parse::<GraphError>(&nested(1_000_000)).expect_err("far past the cap");
+    let far = must_err(crate::sexpr::parse::<GraphError>(&nested(1_000_000)), "far past the cap");
     assert!(matches!(far, Error::TooDeep { line: 1, .. }), "{far}");
 }
 
@@ -312,21 +329,21 @@ fn count_counts_rows_per_bound_key() -> Result<(), Error<GraphError>> {
 
 #[test]
 fn count_local_variable_cannot_escape() {
-    let error = Program::<Graph>::parse(
+    let parsed = Program::<Graph>::parse(
         "(rule (out a b) (edge a b))
          (rule (bad a b) (edge a x) (count n (out a b)) (edge b a))",
-    )
-    .expect_err("b is local to the count");
+    );
+    let error = must_err(parsed, "b is local to the count");
     assert!(error.to_string().contains("local to the (count ...)"), "got: {error}");
 }
 
 #[test]
 fn a_count_whose_result_it_also_counts_over_is_refused_naming_the_variable() {
-    let error = Program::<Graph>::parse(
+    let parsed = Program::<Graph>::parse(
         "(rule (out a b) (edge a b))
          (rule (bad a x) (edge a y) (count x (out a x)))",
-    )
-    .expect_err("x is the count and a column it counts over: it derives nothing");
+    );
+    let error = must_err(parsed, "x is the count and a column it counts over: it derives nothing");
     let message = error.to_string();
     assert!(message.starts_with("rules:2: ") && message.contains("`x`"), "{message}");
     // A result bound before the count compares the count with it, which is meaningful.
@@ -339,8 +356,8 @@ fn a_count_whose_result_it_also_counts_over_is_refused_naming_the_variable() {
 
 #[test]
 fn demanded_argument_must_be_bound_on_the_left() {
-    let error = Program::<Graph>::parse("(rule (next a b) (succ a b) (edge a b))")
-        .expect_err("succ is demand-driven on a");
+    let parsed = Program::<Graph>::parse("(rule (next a b) (succ a b) (edge a b))");
+    let error = must_err(parsed, "succ is demand-driven on a");
     let message = error.to_string();
     assert!(message.contains("`succ` needs `a` bound"), "got: {message}");
     let program = Program::<Graph>::parse("(rule (next a b) (edge a x) (succ a b))");
@@ -429,10 +446,10 @@ fn dollar_templates_splice_and_escape()-> Result<(), Error<GraphError>> {
 
 #[test]
 fn a_regex_that_does_not_compile_or_is_past_the_size_cap_is_refused_at_load() {
-    let unclosed = Program::<Graph>::parse(
+    let parsed = Program::<Graph>::parse(
         "(rule (r a) (edge a b))\n(rule (m a) (edge a b) (text-match a \"(unclosed\"))",
-    )
-    .expect_err("an unclosed group is refused when the file is read, before any fact");
+    );
+    let unclosed = must_err(parsed, "an unclosed group is refused when the file is read, before any fact");
     assert!(
         matches!(unclosed, Error::Regex { line: 2, ref name, .. } if name == "text-match"),
         "{unclosed}"
@@ -442,7 +459,7 @@ fn a_regex_that_does_not_compile_or_is_past_the_size_cap_is_refused_at_load() {
     let rules = |pattern: &str| format!("(rule (m a) (edge a b) (text-match a \"{}\"))", pattern.replace('\\', "\\\\"));
     let big = r"(?:\w{100}){200}";
     assert!(blaze_script::regex::Regex::new(big).is_ok(), "within the matcher's default limit");
-    let past = Program::<Graph>::parse(&rules(big)).expect_err("past MAX_REGEX_INSTRUCTIONS");
+    let past = must_err(Program::<Graph>::parse(&rules(big)), "past MAX_REGEX_INSTRUCTIONS");
     assert!(matches!(past, Error::Regex { line: 1, .. }), "{past}");
     assert!(Program::<Graph>::parse(&rules(r"(?:\w{100}){2}")).is_ok(), "under the cap");
 }
@@ -460,10 +477,10 @@ fn text_capture_binds_each_group_and_holds_only_on_a_match() -> Result<(), Error
 
 #[test]
 fn text_capture_with_a_variable_count_other_than_its_groups_is_refused_at_load() {
-    let error = Program::<Graph>::parse(
+    let parsed = Program::<Graph>::parse(
         "(rule (r a) (edge a b))\n(rule (two a x y) (edge a b) (text-capture a \"(\\\\d)\" x y))",
-    )
-    .expect_err("one group, two variables");
+    );
+    let error = must_err(parsed, "one group, two variables");
     let message = error.to_string();
     assert!(
         message.starts_with("rules:2: ") && message.contains("1 capture groups, but 2 variables"),
@@ -492,16 +509,16 @@ fn a_text_replace_dollar_that_names_no_group_is_refused_at_load() {
         Program::<Graph>::parse(&rules).err().map(|it| it.to_string())
     };
     // The `regex` crate reads `$1_new` as a group named `1_new` and writes empty text for it.
-    let glued = refused("$1_new").expect("`$1_new` is no group");
+    let glued = must_some(refused("$1_new"), "`$1_new` is no group");
     assert!(
         glued.starts_with("rules:2: ") && glued.contains("`$1_new`") && glued.contains("write `${1}`"),
         "{glued}"
     );
-    let missing = refused("$2").expect("one group only");
+    let missing = must_some(refused("$2"), "one group only");
     assert!(missing.contains("`$2` names no group") && missing.contains("1 groups"), "{missing}");
-    let stray = refused("cost $ 5").expect("a lone `$`");
+    let stray = must_some(refused("cost $ 5"), "a lone `$`");
     assert!(stray.contains("write `$$`"), "{stray}");
-    let open = refused("${1").expect("unclosed brace");
+    let open = must_some(refused("${1"), "unclosed brace");
     assert!(open.contains("no closing"), "{open}");
     for fine in ["${1}_new", "$1", "$$1", "${0}", "new"] {
         assert_eq!(refused(fine), None, "{fine}");
@@ -536,11 +553,11 @@ fn case_is_a_builtin_with_a_literal_style_and_refuses_text_that_is_no_identifier
     )?;
     let sets = semi_naive(&program, &Edges(vec![(1, 2)]))?;
     assert_eq!(rows(&sets, "r"), [["http_server"]]);
-    let style = Program::<Graph>::parse("(rule (r y) (edge a b) (case \"x\" \"Title\" y))")
-        .expect_err("no such style");
+    let parsed = Program::<Graph>::parse("(rule (r y) (edge a b) (case \"x\" \"Title\" y))");
+    let style = must_err(parsed, "no such style");
     assert!(style.to_string().contains("`\"Title\"`") || style.to_string().contains("`Title`"), "{style}");
     let spaced = Program::<Graph>::parse("(rule (r y) (edge a b) (case \"a b\" \"snake\" y))")?;
-    let error = semi_naive(&spaced, &Edges(vec![(1, 2)])).expect_err("`a b` has a space");
+    let error = must_err(semi_naive(&spaced, &Edges(vec![(1, 2)])), "`a b` has a space");
     assert!(matches!(error, Error::CaseNotIdentifier { line: 1, ref text } if text == "a b"), "{error}");
     Ok(())
 }
@@ -562,12 +579,11 @@ fn a_negated_builtin_holds_when_the_builtin_gives_no_row() -> Result<(), Error<G
 
 #[test]
 fn a_negated_builtin_with_an_unbound_variable_or_a_counted_builtin_is_refused() {
-    let unbound =
-        Program::<Graph>::parse("(rule (r a) (edge a b) (not (text-capture a \"(\\\\d)\" g)))")
-            .expect_err("`g` is bound by nothing to the left");
+    let parsed = Program::<Graph>::parse("(rule (r a) (edge a b) (not (text-capture a \"(\\\\d)\" g)))");
+    let unbound = must_err(parsed, "`g` is bound by nothing to the left");
     assert!(matches!(unbound, Error::UnsafeNegation { ref var, .. } if var == "g"), "{unbound}");
-    let counted = Program::<Graph>::parse("(rule (r a n) (edge a b) (count n (text a t)))")
-        .expect_err("a builtin is no finite relation to count");
+    let parsed = Program::<Graph>::parse("(rule (r a n) (edge a b) (count n (text a t)))");
+    let counted = must_err(parsed, "a builtin is no finite relation to count");
     assert!(counted.to_string().contains("(count ...) cannot read the builtin `text`"), "{counted}");
 }
 
@@ -599,12 +615,12 @@ fn a_run_past_its_row_cap_stops_naming_the_relation_and_the_rule() -> Result<(),
     // 4 `edge` answers kept and 10 `path` rows.
     let (db, _) = run(20)?;
     assert_eq!(db.relations["path"].rows().len(), 10);
-    let error = run(10).err().expect("10 rows hold the edges and the first 6 paths only");
+    let error = must_some(run(10).err(), "10 rows hold the edges and the first 6 paths only");
     assert!(
         matches!(error, Error::TooManyRows { ref relation, line: 2, cap: 10 } if relation == "path"),
         "{error}"
     );
-    let error = run(3).err().expect("the 4 `edge` answers alone are past 3");
+    let error = must_some(run(3).err(), "the 4 `edge` answers alone are past 3");
     assert!(matches!(error, Error::TooManySourceRows { line: 1, cap: 3 }), "{error}");
     Ok(())
 }
@@ -721,7 +737,7 @@ fn malformed_forms_report_the_offending_line_and_context() {
         ("; π\n (rule (r)", "unclosed"),
         ("; π\n )", "unexpected"),
     ] {
-        let error = Program::<Graph>::parse(src).expect_err("malformed rules");
+        let error = must_err(Program::<Graph>::parse(src), "malformed rules");
         assert!(
             matches!(&error, Error::Dsl { line: 2, message } if message.contains(context)),
             "{src:?}: {error}"
@@ -737,11 +753,11 @@ fn malformed_forms_report_the_offending_line_and_context() {
 #[test]
 fn rule_compiler_rejects_nested_filters_and_excess_actions() {
     let src = format!("(rule (r) (not\n {}(r){}))", "(count n ".repeat(60), ")".repeat(60));
-    let error = Program::<Graph>::parse(&src).expect_err("count inside not");
+    let error = must_err(Program::<Graph>::parse(&src), "count inside not");
     assert!(matches!(error, Error::Dsl { line: 2, message } if message.contains("cannot nest")));
 
     let rewrite = |n| format!("(rewrite edit (edge a b) {})", "(delete a)".repeat(n));
     assert!(Program::<Graph>::parse(&rewrite(128)).is_ok());
-    let error = Program::<Graph>::parse(&rewrite(129)).expect_err("too many rewrite actions");
+    let error = must_err(Program::<Graph>::parse(&rewrite(129)), "too many rewrite actions");
     assert!(matches!(error, Error::Dsl { message, .. } if message.contains("128 actions")));
 }

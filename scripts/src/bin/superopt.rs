@@ -771,7 +771,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Args, DEFAULT_LEAN_PATH, DEFAULT_RULES_PATH, admit, cost, ir, load_existing_rules,
+        parse_cli_args, run_closed_loop, run_selftest, synth, verify,
+    };
+
+    #[track_caller]
+    fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
 
     #[test]
     fn synthesis_never_rounds_up_the_requested_budget() {
@@ -783,23 +794,23 @@ mod tests {
 
     #[test]
     fn json_and_cli_use_the_same_unsigned_seed() {
-        let args = parse_cli_args(&["{}".to_owned()]).expect("defaults");
+        let args = must_ok(parse_cli_args(&["{}".to_owned()]), "defaults");
         assert_eq!(args.seed, Args::default().seed);
-        let explicit = parse_cli_args(&[format!("{{\"seed\":{}}}", u64::MAX)]).expect("full seed");
+        let explicit = must_ok(parse_cli_args(&[format!("{{\"seed\":{}}}", u64::MAX)]), "full seed");
         assert_eq!(explicit.seed, u64::MAX);
     }
 
     #[test]
     fn selftest_end_to_end() {
-        run_selftest().expect("superopt selftest");
+        must_ok(run_selftest(), "superopt selftest");
     }
 
     #[test]
     fn planted_unsound_sdiv2_ashr1_rejected_on_negative_inputs() {
         let rule = ir::RuleEntry {
             name: "bad_sdiv2".to_owned(),
-            lhs: ir::parse_pat_expr("(sdiv ?0 2)").unwrap(),
-            rhs: ir::parse_pat_expr("(ashr ?0 1)").unwrap(),
+            lhs: must_ok(ir::parse_pat_expr("(sdiv ?0 2)"), "parse sdiv"),
+            rhs: must_ok(ir::parse_pat_expr("(ashr ?0 1)"), "parse ashr"),
             conds: Vec::new(),
             cost_delta_milli: 9000,
             corpus_hits: 500,
@@ -810,7 +821,11 @@ mod tests {
                 // On -1: sdiv(-1, 2) = 0, ashr(-1, 1) = -1.
                 assert_ne!(ce.lhs, ce.rhs);
             }
-            other => panic!("expected Rejected with counterexample, got {other:?}"),
+            other @ (verify::VerifyOutcome::Rejected { counterexample: None, .. }
+            | verify::VerifyOutcome::UnprovenCandidate { .. }
+            | verify::VerifyOutcome::Verified { .. }) => {
+                panic!("expected Rejected with counterexample, got {other:?}")
+            }
         }
     }
 
@@ -826,13 +841,14 @@ mod tests {
             64,
             "test::select_same",
         );
-        let cand = synth::synthesize_for_slice(
+        let Some(cand) = synth::synthesize_for_slice(
             &sel,
             ir::TargetIsa::Aarch64,
             &cost::StaticSiliconCost,
             synth::SynthBudget::from_total_fuel(1_000, 7),
-        )
-        .expect("discover select(c, x, x) => x");
+        ) else {
+            panic!("discover select(c, x, x) => x");
+        };
         assert_eq!(cand.rhs_pat.format_sexpr(), "?1");
 
         let umin_abs = ir::AirSlice::from_nodes(
@@ -846,13 +862,14 @@ mod tests {
             64,
             "test::umin_absorb",
         );
-        let cand2 = synth::synthesize_for_slice(
+        let Some(cand2) = synth::synthesize_for_slice(
             &umin_abs,
             ir::TargetIsa::Aarch64,
             &cost::StaticSiliconCost,
             synth::SynthBudget::from_total_fuel(1_500, 7),
-        )
-        .expect("discover umin(x, umin(x, y)) => umin(x, y)");
+        ) else {
+            panic!("discover umin(x, umin(x, y)) => umin(x, y)");
+        };
         assert_eq!(cand2.rhs_pat.format_sexpr(), "(umin ?0 ?1)");
     }
 
@@ -862,8 +879,8 @@ mod tests {
         args.seed_bank = true;
         args.fuel = 1_500;
         args.seed = 1337;
-        let a = run_closed_loop(&args, &[], &cost::StaticSiliconCost).expect("run A");
-        let b = run_closed_loop(&args, &[], &cost::StaticSiliconCost).expect("run B");
+        let a = must_ok(run_closed_loop(&args, &[], &cost::StaticSiliconCost), "run A");
+        let b = must_ok(run_closed_loop(&args, &[], &cost::StaticSiliconCost), "run B");
         assert!(a.harvested_unique_slices >= 15);
         assert!(a.synthesized_count >= 10);
         assert_eq!(a.blzrules_text, b.blzrules_text);
@@ -877,7 +894,9 @@ mod tests {
     fn rule_table_rejects_non_operation_roots() {
         for lhs in ["?0", "#0", "0", "-1", "(@ctz #0)"] {
             let src = format!("version 1\nrule bad | {lhs} => 0 | cond=none | delta=1 | hits=1 | proof=exhaustive:8\n");
-            let err = ir::parse_blzrules(&src).expect_err("non-operation root");
+            let Err(err) = ir::parse_blzrules(&src) else {
+                panic!("accepted non-operation root `{lhs}`");
+            };
             assert_eq!(err, "line 2: LHS must be rooted at an operation");
         }
     }
@@ -895,13 +914,15 @@ mod tests {
         let root = blaze_script::repo_root();
         let rules_path = root.join(DEFAULT_RULES_PATH);
         let lean_path = root.join(DEFAULT_LEAN_PATH);
-        let rules = load_existing_rules(&rules_path).expect("load shipped rules.blzrules");
+        let rules = must_ok(load_existing_rules(&rules_path), "load shipped rules.blzrules");
         assert_eq!(rules.len(), 24);
-        let shipped = std::fs::read_to_string(&rules_path).expect("read shipped rules.blzrules");
+        let shipped = must_ok(std::fs::read_to_string(&rules_path), "read shipped rules.blzrules");
         assert_eq!(ir::format_blzrules(&rules), shipped.replace("\r\n", "\n"));
-        let lean_src = std::fs::read_to_string(&lean_path).expect("read BlazeAirRules.lean");
-        let checked = admit::verify_lean_theorems_present(&rules, &lean_src)
-            .expect("all shipped rules must have matching Lean theorems");
+        let lean_src = must_ok(std::fs::read_to_string(&lean_path), "read BlazeAirRules.lean");
+        let checked = must_ok(
+            admit::verify_lean_theorems_present(&rules, &lean_src),
+            "all shipped rules must have matching Lean theorems",
+        );
         assert_eq!(checked, 24);
 
         let budget = verify::VerifyBudget::default();
@@ -909,7 +930,10 @@ mod tests {
             assert!(rule.proof.is_zero_tcb_certified());
             match verify::verify_rule(rule, budget, None, None) {
                 verify::VerifyOutcome::Verified { .. } => {}
-                other => panic!("shipped rule `{}` failed verify_rule: {other:?}", rule.name),
+                other @ (verify::VerifyOutcome::Rejected { .. }
+                | verify::VerifyOutcome::UnprovenCandidate { .. }) => {
+                    panic!("shipped rule `{}` failed verify_rule: {other:?}", rule.name)
+                }
             }
         }
     }

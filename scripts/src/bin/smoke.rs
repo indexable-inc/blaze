@@ -1010,7 +1010,7 @@ fn main() {
                 }
             },
         },
-        _ => {
+        (None, None) | (None, Some(_)) | (Some(_), Some(_)) => {
             eprintln!("usage: {SCRIPT} '<json>'\n\n{DOC}");
             exit(1)
         }
@@ -1019,8 +1019,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Asked, COMMENT_LINE, HEADER, Line, Quote, STEPS, Step, StepLines, Verdict, Word,
+        archive_step_traces, expected, one_test_passed, parse_quote, seed_pinned_toolchain_shelf,
+        source, tenths, tenths_text, verify,
+    };
     use blaze_own::{DropWith, LinearGuard};
+    use blaze_script::input::{self, InputError};
+    use blaze_toolchain::ToolchainView;
+    use std::time::Duration;
+
+    #[track_caller]
+    fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
 
     const TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     const BINARY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -1156,27 +1171,27 @@ mod tests {
 
     #[test]
     fn step_traces_are_archived_before_later_steps_overwrite_them() {
-        let tmp = blaze_script::TempDir::new("smoke-traces-").expect("temp dir");
+        let tmp = must_ok(blaze_script::TempDir::new("smoke-traces-"), "temp dir");
         let project = tmp.path().join("hello");
         let logs = tmp.path().join("logs");
         let blaze_dir = project.join(blaze_paths::checkout::STATE);
-        std::fs::create_dir_all(&blaze_dir).expect("create .blaze dir");
-        std::fs::create_dir_all(&logs).expect("create logs dir");
+        must_ok(std::fs::create_dir_all(&blaze_dir), "create .blaze dir");
+        must_ok(std::fs::create_dir_all(&logs), "create logs dir");
 
         let profile = project.join(blaze_paths::checkout::PROFILE);
         let start = project.join(blaze_paths::checkout::START);
-        std::fs::write(&profile, "cold profile\n").expect("write cold profile");
-        std::fs::write(&start, "cold start\n").expect("write cold start");
+        must_ok(std::fs::write(&profile, "cold profile\n"), "write cold profile");
+        must_ok(std::fs::write(&start, "cold start\n"), "write cold start");
         assert_eq!(archive_step_traces(&project, &logs.join("hello-cold")), Ok(()));
 
         // A later step overwrites `.blaze/profile.txt` and has no `.blaze/start.txt`.
-        std::fs::write(&profile, "no-op profile\n").expect("write no-op profile");
-        std::fs::remove_file(&start).expect("remove start");
+        must_ok(std::fs::write(&profile, "no-op profile\n"), "write no-op profile");
+        must_ok(std::fs::remove_file(&start), "remove start");
         assert_eq!(archive_step_traces(&project, &logs.join("hello-no-op")), Ok(()));
 
-        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.profile.txt")).expect("read cold profile"), "cold profile\n");
-        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.start.txt")).expect("read cold start"), "cold start\n");
-        assert_eq!(std::fs::read_to_string(logs.join("hello-no-op.profile.txt")).expect("read no-op profile"), "no-op profile\n");
+        assert_eq!(must_ok(std::fs::read_to_string(logs.join("hello-cold.profile.txt")), "read cold profile"), "cold profile\n");
+        assert_eq!(must_ok(std::fs::read_to_string(logs.join("hello-cold.start.txt")), "read cold start"), "cold start\n");
+        assert_eq!(must_ok(std::fs::read_to_string(logs.join("hello-no-op.profile.txt")), "read no-op profile"), "no-op profile\n");
         assert!(!logs.join("hello-no-op.start.txt").exists());
 
         // A step that produced neither file is not an error.
@@ -1188,12 +1203,12 @@ mod tests {
 
     #[test]
     fn seed_pinned_toolchain_shelf_copies_only_manifest_and_referenced_packs() {
-        let tmp = blaze_script::TempDir::new("smoke-seed-tc-").expect("temp dir");
+        let tmp = must_ok(blaze_script::TempDir::new("smoke-seed-tc-"), "temp dir");
         let root = tmp.path().join("repo");
         let src_tc = tmp.path().join("ambient-tc");
         let dst_tc = tmp.path().join("fresh-home/toolchain");
-        std::fs::create_dir_all(root.join("crates/blaze-toolchain")).expect("pinned dir");
-        std::fs::create_dir_all(&src_tc).expect("src tc dir");
+        must_ok(std::fs::create_dir_all(root.join("crates/blaze-toolchain")), "pinned dir");
+        must_ok(std::fs::create_dir_all(&src_tc), "src tc dir");
 
         let pack_digest = [0x42u8; 32];
         let pack_hex = blaze_hex::Hex(&pack_digest).to_string();
@@ -1210,27 +1225,27 @@ mod tests {
             pack: pack_digest,
         };
         let alloc = blaze_own::testing::heap().alloc();
-        let manifest = blaze_toolchain::record::write(&[entry], &[], alloc).expect("write manifest");
+        let manifest = must_ok(blaze_toolchain::record::write(&[entry], &[], alloc), "write manifest");
         let manifest = LinearGuard::new(manifest, move |bytes| bytes.drop_with(alloc));
         let id = ToolchainView::id_of_bytes(&manifest);
         let id_hex = id.hex().as_str().to_owned();
 
-        std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{id_hex}\n")).expect("write PINNED");
-        std::fs::write(src_tc.join(&id_hex), &manifest[..]).expect("write manifest");
-        std::fs::write(src_tc.join("unrelated-stale-pack"), b"stale").expect("write stale");
+        must_ok(std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{id_hex}\n")), "write PINNED");
+        must_ok(std::fs::write(src_tc.join(&id_hex), &manifest[..]), "write manifest");
+        must_ok(std::fs::write(src_tc.join("unrelated-stale-pack"), b"stale"), "write stale");
 
         // Missing referenced pack -> returns Ok(false) and leaves dst untouched.
         assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(false));
         assert!(!dst_tc.exists());
 
         // Present referenced pack -> seeds ONLY manifest + referenced pack, never unrelated files.
-        std::fs::write(src_tc.join(&pack_hex), b"pack").expect("write pack");
+        must_ok(std::fs::write(src_tc.join(&pack_hex), b"pack"), "write pack");
         assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(true));
-        assert_eq!(std::fs::read(dst_tc.join(&id_hex)).expect("read dst manifest"), &manifest[..]);
-        assert_eq!(std::fs::read(dst_tc.join(&pack_hex)).expect("read dst pack"), b"pack");
+        assert_eq!(must_ok(std::fs::read(dst_tc.join(&id_hex)), "read dst manifest"), &manifest[..]);
+        assert_eq!(must_ok(std::fs::read(dst_tc.join(&pack_hex)), "read dst pack"), b"pack");
         assert!(!dst_tc.join("unrelated-stale-pack").exists());
 
-        std::fs::write(src_tc.join(&id_hex), b"bad").expect("damage fixture manifest");
+        must_ok(std::fs::write(src_tc.join(&id_hex), b"bad"), "damage fixture manifest");
         assert!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc).is_err());
     }
 }

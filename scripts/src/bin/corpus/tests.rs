@@ -11,7 +11,7 @@ use std::{
 use blaze_sim::{Broken, Config, Point, Tape, check, controls, plants, points};
 
 use super::{
-    Args, Source, TempDir, input, json, parse_cli_flags,
+    Args, Source, TempDir, input, json, must_ok, parse_cli_flags,
     ledger::{
         AnomalyBudgets, CorpusLedger, FailKind, IterationMode, LedgerEntry, PassLayer, crate_id,
         evaluate_envelope, parse_fuel_metrics, parse_profile_metrics,
@@ -625,7 +625,7 @@ fn generate_50_item_noisy_rust(tape: &Tape) -> String {
                 "/// Doc comment on trigger fn\npub fn trigger_bug(s: TriggerSeed) -> u32 {\n    let a = s.v + 1;\n    let b = a * 2;\n    let c = b + 3;\n    c\n}\n\n",
             );
         } else {
-            match i % 5 {
+            let written = match i % 5 {
                 0 => writeln!(
                     out,
                     "/// Noise helper {i}\npub fn noise_fn_{i}(x: u32) -> u32 {{\n    let y = x.wrapping_add({i});\n    y.wrapping_mul(3)\n}}\n",
@@ -637,8 +637,8 @@ fn generate_50_item_noisy_rust(tape: &Tape) -> String {
                 2 => writeln!(out, "pub enum NoiseEnum{i} {{ A, B(u8) }}\n"),
                 3 => writeln!(out, "pub const NOISE_CONST_{i}: u64 = {};\n", i * 7),
                 _ => writeln!(out, "pub type NoiseAlias{i} = (u32, u64);\n"),
-            }
-            .expect("format synthetic item");
+            };
+            must_ok(written, "format synthetic item");
         }
     }
     out
@@ -834,8 +834,10 @@ meter        accounted of the process's totals: instr 10 of 10 (100%) · most re
     let alloc = blaze_own::testing::heap().alloc();
     let mut slow_src = String::new();
     for i in 0..49usize {
-        writeln!(slow_src, "pub fn benign_{i}(x: u64) -> u64 {{ x + {i} }}\n")
-            .expect("format benign item");
+        must_ok(
+            writeln!(slow_src, "pub fn benign_{i}(x: u64) -> u64 {{ x + {i} }}\n"),
+            "format benign item",
+        );
     }
     slow_src.push_str(
         "pub fn slow_entry() -> usize {\n    let harmless = 1;\n    let trigger = exponential_trait_blowup();\n    harmless + trigger\n}\n\n",
@@ -879,7 +881,7 @@ meter        accounted of the process's totals: instr 10 of 10 (100%) · most re
 
 #[test]
 fn cli_and_json_parse_all_ledger_mirror_envelope_and_perses_options() {
-    let cli = parse_cli_flags(&[
+    let flags = [
         "--frontier".to_owned(),
         "--top".to_owned(),
         "5000".to_owned(),
@@ -900,8 +902,8 @@ fn cli_and_json_parse_all_ledger_mirror_envelope_and_perses_options() {
         "3".to_owned(),
         "--repro-dir".to_owned(),
         "tests/corpus_regressions".to_owned(),
-    ])
-    .expect("CLI flags should parse");
+    ];
+    let cli = must_ok(parse_cli_flags(&flags), "CLI flags should parse");
     assert_eq!(cli.source, Source::Top);
     assert_eq!(cli.limit, Some(5000));
     assert!(cli.shared_store, "5k ledger mode defaults to shared home store");
@@ -915,22 +917,23 @@ fn cli_and_json_parse_all_ledger_mirror_envelope_and_perses_options() {
     assert_eq!(cli.harness.shrink_top, 3);
     assert_eq!(cli.harness.repro_dir, Path::new("tests/corpus_regressions"));
 
-    let cluster_cli =
-        parse_cli_flags(&["--cluster".to_owned(), "l2-e0277-deadbeef".to_owned()])
-            .expect("cluster CLI");
+    let cluster_cli = must_ok(
+        parse_cli_flags(&["--cluster".to_owned(), "l2-e0277-deadbeef".to_owned()]),
+        "cluster CLI",
+    );
     assert_eq!(
         cluster_cli.harness.iteration,
         Some(IterationMode::Cluster("l2-e0277-deadbeef".to_owned()))
     );
 
-    let repros_cli = parse_cli_flags(&["--repros-only".to_owned()]).expect("repros-only CLI");
+    let repros_cli = must_ok(parse_cli_flags(&["--repros-only".to_owned()]), "repros-only CLI");
     assert_eq!(repros_cli.harness.iteration, Some(IterationMode::ReprosOnly));
 
-    let sweep_cli = parse_cli_flags(&["--full-sweep".to_owned()]).expect("full-sweep CLI");
+    let sweep_cli = must_ok(parse_cli_flags(&["--full-sweep".to_owned()]), "full-sweep CLI");
     assert_eq!(sweep_cli.harness.iteration, Some(IterationMode::FullSweep));
 
-    let json_val = json::parse(
-        r#"{
+    let json_val = must_ok(
+        json::parse(r#"{
             "iteration": "cluster",
             "cluster": "perf-typeck-12345678",
             "top": 2500,
@@ -940,10 +943,10 @@ fn cli_and_json_parse_all_ledger_mirror_envelope_and_perses_options() {
             "timeout_ms": 30000,
             "shrink": true,
             "shrink_top": 10
-        }"#,
-    )
-    .expect("json parse");
-    let parsed = input::of::<Args>(&json_val, "").expect("strict Args parse");
+        }"#),
+        "json parse",
+    );
+    let parsed = must_ok(input::of::<Args>(&json_val, ""), "strict Args parse");
     assert_eq!(parsed.limit, Some(2500));
     assert_eq!(
         parsed.harness.iteration,
@@ -956,11 +959,11 @@ fn cli_and_json_parse_all_ledger_mirror_envelope_and_perses_options() {
 
 #[test]
 fn offline_exact_selector_reads_nested_registry_cache() {
-    let tmp = TempDir::new("corpus-selector-").expect("tempdir");
+    let tmp = must_ok(TempDir::new("corpus-selector-"), "tempdir");
     let registry = tmp.path().join("index.crates.io-1949cf8c6b5b557f");
-    std::fs::create_dir(&registry).expect("create cache");
+    must_ok(std::fs::create_dir(&registry), "create cache");
     let archive = registry.join("serde-1.0.219.crate");
-    std::fs::write(&archive, b"archive").expect("write archive");
+    must_ok(std::fs::write(&archive, b"archive"), "write archive");
     let args = Args {
         source: Source::Top,
         offline: true,
@@ -968,20 +971,20 @@ fn offline_exact_selector_reads_nested_registry_cache() {
         local_cache: tmp.path().to_owned(),
         ..Args::default()
     };
-    let specs = super::load_suite_specs(&args, tmp.path(), &[]).expect("exact selector");
+    let specs = must_ok(super::load_suite_specs(&args, tmp.path(), &[]), "exact selector");
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].tarball.as_ref(), Some(&archive));
 }
 
 #[test]
 fn local_mirror_serves_cached_tarballs_without_network() {
-    let tmp = TempDir::new("blaze-corpus-mirror-unit-").expect("tempdir");
+    let tmp = must_ok(TempDir::new("blaze-corpus-mirror-unit-"), "tempdir");
     let mirror_dir = tmp.path();
     let tarball = mirror_dir.join("serde-1.0.219.crate");
-    std::fs::write(&tarball, b"dummy-tarball-bytes").expect("write tarball");
+    must_ok(std::fs::write(&tarball, b"dummy-tarball-bytes"), "write tarball");
     assert_eq!(mirror::find_tarball(mirror_dir, "serde", "1.0.219"), Ok(Some(tarball)));
     assert_eq!(mirror::find_tarball(mirror_dir, "missing", "0.1.0"), Ok(None));
     assert!(mirror::find_tarball(mirror_dir, "../escape", "1.0.0").is_err());
-    std::fs::create_dir(mirror_dir.join("bad-1.0.0.crate")).expect("fake archive directory");
+    must_ok(std::fs::create_dir(mirror_dir.join("bad-1.0.0.crate")), "fake archive directory");
     assert!(mirror::find_tarball(mirror_dir, "bad", "1.0.0").is_err());
 }

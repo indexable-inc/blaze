@@ -497,35 +497,44 @@ fn check_canary_export_valid(alloc: Alloc<'_>) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
 #[test]
 fn smith_full_selftest_suite() {
     let alloc = blaze_own::testing::heap().alloc();
-    run_all_selftests(alloc).expect("smith selftest suite passed");
+    must_ok(run_all_selftests(alloc), "smith selftest suite");
 }
 
 #[test]
 fn source_budget_skips_generated_files_and_rejects_archive_only_mirrors() {
-    let tmp = blaze_script::TempDir::new("smith-inputs-").expect("temporary source tree");
+    let tmp = must_ok(blaze_script::TempDir::new("smith-inputs-"), "temporary source tree");
     let root = tmp.path();
-    std::fs::create_dir(root.join("target")).expect("target");
-    std::fs::write(root.join("target/generated.rs"), "generated").expect("generated");
-    std::fs::write(root.join("mirror.crate"), "archive").expect("mirror");
+    must_ok(std::fs::create_dir(root.join("target")), "target");
+    must_ok(std::fs::write(root.join("target/generated.rs"), "generated"), "generated");
+    must_ok(std::fs::write(root.join("mirror.crate"), "archive"), "mirror");
     assert!(super::sources::read(root, 1).is_err());
-    std::fs::write(root.join("z.rs"), "last").expect("z.rs");
-    std::fs::write(root.join("a.rs"), "first").expect("a.rs");
+    must_ok(std::fs::write(root.join("z.rs"), "last"), "z.rs");
+    must_ok(std::fs::write(root.join("a.rs"), "first"), "a.rs");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(root, root.join("0-loop")).expect("loop");
-    let files = super::sources::read(root, 1).expect("bounded read");
+    must_ok(std::os::unix::fs::symlink(root, root.join("0-loop")), "loop");
+    let files = must_ok(super::sources::read(root, 1), "bounded read");
     assert_eq!(files.len(), 1);
     assert_eq!(files.get("a.rs").map(String::as_str), Some("first"));
 }
 
 #[test]
 fn canary_export_is_idempotent() {
-    let tmp = blaze_script::TempDir::new("smith-canary-").expect("temporary canary");
+    let tmp = must_ok(blaze_script::TempDir::new("smith-canary-"), "temporary canary");
     let path = tmp.path().join("canary.rs");
     let snippet = "#[test]\nfn unique_canary() {\n}\n";
-    assert!(super::append_canary_to_file(&path, snippet).expect("publish"));
-    assert!(!super::append_canary_to_file(&path, snippet).expect("repeat"));
-    assert_eq!(std::fs::read_to_string(path).expect("read"), format!("\n{snippet}\n"));
+    assert!(must_ok(super::append_canary_to_file(&path, snippet), "publish"));
+    assert!(!must_ok(super::append_canary_to_file(&path, snippet), "repeat"));
+    assert_eq!(must_ok(std::fs::read_to_string(path), "read"), format!("\n{snippet}\n"));
 }

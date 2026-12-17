@@ -477,9 +477,13 @@ fn main() {
 }
 
 mod selftest {
-    use super::*;
+    use super::{check_release_gates, compare_binaries, path_result, read_artifact};
+    #[cfg(unix)]
+    use super::{FACT_SHIM, SHIM_REFUSAL, check_fact_shim};
     use blaze_export::{SequentialExportRunner, sign};
-    use blaze_own::cap;
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+    use blaze_script::TempDir;
+    use std::{fs, io::{self, Write as _}};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -702,22 +706,29 @@ mod selftest {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Asked, input, selftest};
+
+    #[track_caller]
+    fn must_ok(result: Result<(), String>) {
+        if let Err(error) = result {
+            panic!("bootstrap selftest failed: {error}");
+        }
+    }
 
     #[test]
     fn streamed_hash_and_byte_diff() {
-        selftest::fixpoint(blaze_own::testing::heap().alloc()).unwrap();
+        must_ok(selftest::fixpoint(blaze_own::testing::heap().alloc()));
     }
 
     #[test]
     fn binary_release_gates() {
-        selftest::release_gates(blaze_own::testing::heap().alloc()).unwrap();
+        must_ok(selftest::release_gates(blaze_own::testing::heap().alloc()));
     }
 
     #[cfg(unix)]
     #[test]
     fn fact_shim_must_refuse() {
-        selftest::fact_shim().unwrap();
+        must_ok(selftest::fact_shim());
     }
 
     #[test]

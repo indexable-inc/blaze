@@ -6691,8 +6691,44 @@ fn main() {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Args, CrateResult, CrateSpec, DISABLED_TEST_CFG_ATOM, Duration, GIB_BYTES, HttpOutcome,
+        Kind, MIB_BYTES, Mode, Path, ReportMeta, RunningCounts, SemVer, Source, SparseIndexCache,
+        Status, TempDir, append_checkpoint, classify_http_status, default_top_cache_path,
+        extract_first_error, format_progress_summary, input, json, load_checkpoint, load_top_crates,
+        must_ok, neutralize_cfg_test_in_rust_source, normalize_signature, parse_cli_flags,
+        parse_curl_http_response, remove_extra_target_files_for_check, render_pareto_report,
+        resolve_cargo_lock, retry_backoff_for_attempt, run_selftest_cases, semver_matches,
+        shard_home_path, sparse_index_relpath, strip_dev_and_extra_targets_from_toml,
+        validate_tmpfs_root, write_top_cache,
+    };
+    #[cfg(unix)]
+    use super::{copy_tree_safe_symlinks, create_symlink, seed_tmpfs_blaze_home};
+
+    #[track_caller]
+    fn must_some<T>(value: Option<T>, context: &str) -> T {
+        let Some(value) = value else { panic!("{context}") };
+        value
+    }
+
+    #[cfg(unix)]
+    #[track_caller]
+    fn must_err<T: std::fmt::Debug, E>(result: Result<T, E>, context: &str) -> E {
+        match result {
+            Err(error) => error,
+            Ok(value) => panic!("{context}: got {value:?}"),
+        }
+    }
 
     #[test]
     fn selftest_passes() {
@@ -6713,7 +6749,7 @@ mod tests {
 
     #[test]
     fn checkpoint_resume_skips_completed_and_preserves_order() {
-        let tmp = TempDir::new("blaze-corpus-unit-ckpt-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-ckpt-"), "tempdir");
         let ckpt = tmp.path().join("state.jsonl");
         let first = CrateResult {
             name: "alpha".to_owned(),
@@ -6737,9 +6773,9 @@ mod tests {
             first_error: "timed out after 60s".to_owned(),
             signature: "timeout: exceeded 60s".to_owned(),
         };
-        append_checkpoint(&ckpt, &first).expect("append first");
-        append_checkpoint(&ckpt, &second).expect("append second");
-        let loaded = load_checkpoint(&ckpt).expect("reload");
+        must_ok(append_checkpoint(&ckpt, &first), "append first");
+        must_ok(append_checkpoint(&ckpt, &second), "append second");
+        let loaded = must_ok(load_checkpoint(&ckpt), "reload");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded.get(&("alpha".to_owned(), "1.0.0".to_owned())), Some(&first));
         assert_eq!(loaded.get(&("beta".to_owned(), "2.1.0".to_owned())), Some(&second));
@@ -6815,11 +6851,11 @@ mod tests {
         assert_eq!(sparse_index_relpath("syn"), "3/s/syn");
         assert_eq!(sparse_index_relpath("Serde"), "se/rd/serde");
 
-        let v105 = SemVer::parse("1.0.5").expect("semver");
-        let v120 = SemVer::parse("1.2.0").expect("semver");
-        let v200 = SemVer::parse("2.0.0").expect("semver");
-        let v023 = SemVer::parse("0.2.3").expect("semver");
-        let v030 = SemVer::parse("0.3.0").expect("semver");
+        let v105 = must_some(SemVer::parse("1.0.5"), "semver");
+        let v120 = must_some(SemVer::parse("1.2.0"), "semver");
+        let v200 = must_some(SemVer::parse("2.0.0"), "semver");
+        let v023 = must_some(SemVer::parse("0.2.3"), "semver");
+        let v030 = must_some(SemVer::parse("0.3.0"), "semver");
         assert!(semver_matches("^1.0", &v120));
         assert!(semver_matches("^1.0.*", &v120));
         assert!(!semver_matches("1.0.*", &v120));
@@ -6833,28 +6869,32 @@ mod tests {
         assert!(!semver_matches("^0.2.1", &v030));
         assert!(semver_matches(">=1.0.0, <2.0.0", &v120));
 
-        let tmp = TempDir::new("blaze-corpus-unit-idx-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-idx-"), "tempdir");
         let idx_dir = tmp.path().join("sparse");
-        std::fs::create_dir_all(&idx_dir).expect("mkdir");
-        std::fs::write(
-            idx_dir.join("alpha.ndjson"),
-            r#"{"name":"alpha","vers":"1.0.0","deps":[{"name":"beta_alias","package":"beta","req":"^0.2","features":[],"optional":false,"default_features":true,"kind":"normal"},{"name":"crit","req":"^0.8","features":[],"optional":false,"default_features":true,"kind":"dev"}],"cksum":"aaaa","features":{},"yanked":false}"#,
-        )
-        .expect("write alpha");
-        std::fs::write(
-            idx_dir.join("beta.ndjson"),
-            concat!(
-                r#"{"name":"beta","vers":"0.2.1","deps":[],"cksum":"bbbb1","features":{},"yanked":false}"#,
-                "\n",
-                r#"{"name":"beta","vers":"0.2.9","deps":[],"cksum":"bbbb9","features":{},"yanked":false}"#,
-                "\n",
-                r#"{"name":"beta","vers":"0.3.0","deps":[],"cksum":"bbbb3","features":{},"yanked":false}"#
+        must_ok(std::fs::create_dir_all(&idx_dir), "mkdir");
+        must_ok(
+            std::fs::write(
+                idx_dir.join("alpha.ndjson"),
+                r#"{"name":"alpha","vers":"1.0.0","deps":[{"name":"beta_alias","package":"beta","req":"^0.2","features":[],"optional":false,"default_features":true,"kind":"normal"},{"name":"crit","req":"^0.8","features":[],"optional":false,"default_features":true,"kind":"dev"}],"cksum":"aaaa","features":{},"yanked":false}"#,
             ),
-        )
-        .expect("write beta");
+            "write alpha",
+        );
+        must_ok(
+            std::fs::write(
+                idx_dir.join("beta.ndjson"),
+                concat!(
+                    r#"{"name":"beta","vers":"0.2.1","deps":[],"cksum":"bbbb1","features":{},"yanked":false}"#,
+                    "\n",
+                    r#"{"name":"beta","vers":"0.2.9","deps":[],"cksum":"bbbb9","features":{},"yanked":false}"#,
+                    "\n",
+                    r#"{"name":"beta","vers":"0.3.0","deps":[],"cksum":"bbbb3","features":{},"yanked":false}"#
+                ),
+            ),
+            "write beta",
+        );
         let cache = SparseIndexCache::new(idx_dir, true);
         let spec = CrateSpec::registry("alpha".to_owned(), "1.0.0".to_owned(), None);
-        let lock = resolve_cargo_lock(&spec, false, None, &cache).expect("resolve");
+        let lock = must_ok(resolve_cargo_lock(&spec, false, None, &cache), "resolve");
         assert!(lock.contains("name = \"alpha\""));
         assert!(lock.contains("name = \"beta\""));
         assert!(lock.contains("version = \"0.2.9\""));
@@ -6902,27 +6942,30 @@ cc = \"1\"
 
     #[test]
     fn remove_extra_target_files_cleans_dirs_and_custom_paths_without_touching_src() {
-        let tmp = TempDir::new("blaze-corpus-unit-extra-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-extra-"), "tempdir");
         let root = tmp.path();
-        std::fs::create_dir_all(root.join("src")).expect("src dir");
-        std::fs::create_dir_all(root.join("tests")).expect("tests dir");
-        std::fs::create_dir_all(root.join("benches")).expect("benches dir");
-        std::fs::create_dir_all(root.join("examples")).expect("examples dir");
-        std::fs::create_dir_all(root.join("extra")).expect("extra dir");
-        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
-        std::fs::write(root.join("tests/it.rs"), "#[test] fn a() {}\n").expect("write test");
-        std::fs::write(root.join("benches/b.rs"), "fn main() {}\n").expect("write bench");
-        std::fs::write(root.join("examples/e.rs"), "fn main() {}\n").expect("write example");
-        std::fs::write(root.join("extra/bench.rs"), "fn main() {}\n").expect("write extra");
+        must_ok(std::fs::create_dir_all(root.join("src")), "src dir");
+        must_ok(std::fs::create_dir_all(root.join("tests")), "tests dir");
+        must_ok(std::fs::create_dir_all(root.join("benches")), "benches dir");
+        must_ok(std::fs::create_dir_all(root.join("examples")), "examples dir");
+        must_ok(std::fs::create_dir_all(root.join("extra")), "extra dir");
+        must_ok(std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n"), "write lib");
+        must_ok(std::fs::write(root.join("tests/it.rs"), "#[test] fn a() {}\n"), "write test");
+        must_ok(std::fs::write(root.join("benches/b.rs"), "fn main() {}\n"), "write bench");
+        must_ok(std::fs::write(root.join("examples/e.rs"), "fn main() {}\n"), "write example");
+        must_ok(std::fs::write(root.join("extra/bench.rs"), "fn main() {}\n"), "write extra");
 
-        remove_extra_target_files_for_check(
-            root,
-            &[
-                "extra/bench.rs".to_owned(),
-                "src/lib.rs".to_owned(),
-                "../escape.rs".to_owned(),
-            ],
-        ).expect("remove extra targets");
+        must_ok(
+            remove_extra_target_files_for_check(
+                root,
+                &[
+                    "extra/bench.rs".to_owned(),
+                    "src/lib.rs".to_owned(),
+                    "../escape.rs".to_owned(),
+                ],
+            ),
+            "remove extra targets",
+        );
         assert!(root.join("src/lib.rs").is_file());
         assert!(!root.join("tests").exists());
         assert!(!root.join("benches").exists());
@@ -6960,7 +7003,7 @@ pub fn fuzz_helper() {}
 #[cfg(all(test, not(loom)))]
 mod inline_tests {
     use itertools::Itertools;
-    use proptest::prelude::*;
+    use proptest::prelude::Strategy;
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -6992,7 +7035,7 @@ fn bare_unit_test() {}
 
     #[test]
     fn top_cache_txt_round_trips_and_skips_network_on_resume() {
-        let tmp = TempDir::new("blaze-corpus-unit-topcache-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-topcache-"), "tempdir");
         let cache = default_top_cache_path(tmp.path(), 1000);
         assert_eq!(cache, tmp.path().join("top-1000.txt"));
 
@@ -7001,12 +7044,12 @@ fn bare_unit_test() {}
             CrateSpec::registry("indexmap".to_owned(), "2.14.2".to_owned(), None),
             CrateSpec::registry("base64".to_owned(), "0.23.1".to_owned(), None),
         ];
-        write_top_cache(&cache, &specs).expect("write top-1000.txt");
-        let raw = std::fs::read_to_string(&cache).expect("read top-1000.txt");
+        must_ok(write_top_cache(&cache, &specs), "write top-1000.txt");
+        let raw = must_ok(std::fs::read_to_string(&cache), "read top-1000.txt");
         assert_eq!(raw, "serde 1.0.228\nindexmap 2.14.2\nbase64 0.23.1\n");
 
         // Resume via load_top_crates reads the cached file directly and honours `limit`.
-        let reloaded = load_top_crates(2, Some(&cache)).expect("load cached top");
+        let reloaded = must_ok(load_top_crates(2, Some(&cache)), "load cached top");
         assert_eq!(reloaded.len(), 2);
         assert_eq!(reloaded[0], specs[0]);
         assert_eq!(reloaded[1], specs[1]);
@@ -7014,7 +7057,7 @@ fn bare_unit_test() {}
 
     #[test]
     fn crates_io_http_retry_and_backoff_handle_429_and_5xx() {
-        let (body, code) = parse_curl_http_response("{\"crates\":[]}\n200\n").expect("parse 200");
+        let (body, code) = must_ok(parse_curl_http_response("{\"crates\":[]}\n200\n"), "parse 200");
         assert_eq!(body, "{\"crates\":[]}");
         assert_eq!(code, 200);
         assert_eq!(classify_http_status(200), HttpOutcome::Ok);
@@ -7059,109 +7102,124 @@ fn bare_unit_test() {}
     #[cfg(unix)]
     #[test]
     fn copy_tree_safe_symlinks_preserves_clang_relative_symlinks_and_refuses_escapes() {
-        let tmp = TempDir::new("blaze-corpus-unit-clang-sym-").expect("tempdir");
+        let tmp = must_ok(TempDir::new("blaze-corpus-unit-clang-sym-"), "tempdir");
         let src_tc = tmp.path().join("src-toolchain");
         let clang_bin = src_tc.join("clang/abc123/bin");
         let clang_lib = src_tc.join("clang/abc123/lib");
-        std::fs::create_dir_all(&clang_bin).expect("mkdir clang bin");
-        std::fs::create_dir_all(&clang_lib).expect("mkdir clang lib");
-        std::fs::write(clang_bin.join("clang-23"), b"fake-clang-23").expect("write clang-23");
-        std::fs::write(clang_bin.join("lld"), b"fake-lld").expect("write lld");
-        std::fs::write(clang_lib.join("libclang.so.23.1.4"), b"fake-libclang")
-            .expect("write libclang");
+        must_ok(std::fs::create_dir_all(&clang_bin), "mkdir clang bin");
+        must_ok(std::fs::create_dir_all(&clang_lib), "mkdir clang lib");
+        must_ok(std::fs::write(clang_bin.join("clang-23"), b"fake-clang-23"), "write clang-23");
+        must_ok(std::fs::write(clang_bin.join("lld"), b"fake-lld"), "write lld");
+        must_ok(std::fs::write(clang_lib.join("libclang.so.23.1.4"), b"fake-libclang"), "write libclang");
 
-        create_symlink(Path::new("clang-23"), &clang_bin.join("clang")).expect("link clang");
-        create_symlink(Path::new("clang"), &clang_bin.join("clang++")).expect("link clang++");
-        create_symlink(Path::new("lld"), &clang_bin.join("ld.lld")).expect("link ld.lld");
-        create_symlink(
-            Path::new("libclang.so.23.1.4"),
-            &clang_lib.join("libclang.so.23.1"),
-        )
-        .expect("link libclang.so.23.1");
-        create_symlink(
-            Path::new("libclang.so.23.1"),
-            &clang_lib.join("libclang.so"),
-        )
-        .expect("link libclang.so");
-        create_symlink(Path::new("../bin/clang-23"), &clang_lib.join("parent-ok"))
-            .expect("link parent-ok");
+        must_ok(create_symlink(Path::new("clang-23"), &clang_bin.join("clang")), "link clang");
+        must_ok(create_symlink(Path::new("clang"), &clang_bin.join("clang++")), "link clang++");
+        must_ok(create_symlink(Path::new("lld"), &clang_bin.join("ld.lld")), "link ld.lld");
+        must_ok(
+            create_symlink(
+                Path::new("libclang.so.23.1.4"),
+                &clang_lib.join("libclang.so.23.1"),
+            ),
+            "link libclang.so.23.1",
+        );
+        must_ok(
+            create_symlink(
+                Path::new("libclang.so.23.1"),
+                &clang_lib.join("libclang.so"),
+            ),
+            "link libclang.so",
+        );
+        must_ok(
+            create_symlink(Path::new("../bin/clang-23"), &clang_lib.join("parent-ok")),
+            "link parent-ok",
+        );
 
         let dst_tc = tmp.path().join("dst-toolchain");
-        copy_tree_safe_symlinks(&src_tc, &dst_tc).expect("copy safe symlinks");
+        must_ok(copy_tree_safe_symlinks(&src_tc, &dst_tc), "copy safe symlinks");
 
         let dst_clang = dst_tc.join("clang/abc123/bin/clang");
         let dst_clangxx = dst_tc.join("clang/abc123/bin/clang++");
         let dst_lld = dst_tc.join("clang/abc123/bin/ld.lld");
         let dst_lib = dst_tc.join("clang/abc123/lib/libclang.so");
         let dst_parent_ok = dst_tc.join("clang/abc123/lib/parent-ok");
-        assert!(std::fs::symlink_metadata(&dst_clang).expect("stat clang").file_type().is_symlink());
-        assert_eq!(std::fs::read_link(&dst_clang).expect("read_link clang"), Path::new("clang-23"));
-        assert_eq!(std::fs::read_link(&dst_clangxx).expect("read_link clang++"), Path::new("clang"));
-        assert_eq!(std::fs::read_link(&dst_lld).expect("read_link ld.lld"), Path::new("lld"));
+        assert!(must_ok(std::fs::symlink_metadata(&dst_clang), "stat clang").file_type().is_symlink());
+        assert_eq!(must_ok(std::fs::read_link(&dst_clang), "read_link clang"), Path::new("clang-23"));
+        assert_eq!(must_ok(std::fs::read_link(&dst_clangxx), "read_link clang++"), Path::new("clang"));
+        assert_eq!(must_ok(std::fs::read_link(&dst_lld), "read_link ld.lld"), Path::new("lld"));
         assert_eq!(
-            std::fs::read_link(&dst_lib).expect("read_link libclang.so"),
+            must_ok(std::fs::read_link(&dst_lib), "read_link libclang.so"),
             Path::new("libclang.so.23.1")
         );
-        assert_eq!(std::fs::read(&dst_clangxx).expect("follow clang++"), b"fake-clang-23");
-        assert_eq!(std::fs::read(&dst_lld).expect("follow ld.lld"), b"fake-lld");
-        assert_eq!(std::fs::read(&dst_lib).expect("follow libclang.so"), b"fake-libclang");
-        assert_eq!(std::fs::read(&dst_parent_ok).expect("follow parent-ok"), b"fake-clang-23");
+        assert_eq!(must_ok(std::fs::read(&dst_clangxx), "follow clang++"), b"fake-clang-23");
+        assert_eq!(must_ok(std::fs::read(&dst_lld), "follow ld.lld"), b"fake-lld");
+        assert_eq!(must_ok(std::fs::read(&dst_lib), "follow libclang.so"), b"fake-libclang");
+        assert_eq!(must_ok(std::fs::read(&dst_parent_ok), "follow parent-ok"), b"fake-clang-23");
 
         // Seeding a shard home symlinks `toolchain/` directly with zero copy overhead.
         let shard0 = shard_home_path(tmp.path(), 0, 2);
         let shard1 = shard_home_path(tmp.path(), 1, 2);
-        seed_tmpfs_blaze_home(&dst_tc, &shard0).expect("seed shard 0");
-        seed_tmpfs_blaze_home(&dst_tc, &shard1).expect("seed shard 1");
+        must_ok(seed_tmpfs_blaze_home(&dst_tc, &shard0), "seed shard 0");
+        must_ok(seed_tmpfs_blaze_home(&dst_tc, &shard1), "seed shard 1");
         let s0_tc = shard0.join(blaze_paths::home::TOOLCHAIN);
         let s1_tc = shard1.join(blaze_paths::home::TOOLCHAIN);
-        assert!(std::fs::symlink_metadata(&s0_tc).expect("stat s0 tc").file_type().is_symlink());
-        assert!(std::fs::symlink_metadata(&s1_tc).expect("stat s1 tc").file_type().is_symlink());
+        assert!(must_ok(std::fs::symlink_metadata(&s0_tc), "stat s0 tc").file_type().is_symlink());
+        assert!(must_ok(std::fs::symlink_metadata(&s1_tc), "stat s1 tc").file_type().is_symlink());
         assert_eq!(
-            std::fs::read(s0_tc.join("clang/abc123/bin/clang")).expect("read via shard0"),
+            must_ok(std::fs::read(s0_tc.join("clang/abc123/bin/clang")), "read via shard0"),
             b"fake-clang-23"
         );
         assert_eq!(
-            std::fs::read(s1_tc.join("clang/abc123/bin/ld.lld")).expect("read via shard1"),
+            must_ok(std::fs::read(s1_tc.join("clang/abc123/bin/ld.lld")), "read via shard1"),
             b"fake-lld"
         );
 
         // Escaping relative symlink MUST be refused.
         let esc_src = tmp.path().join("esc-src");
-        std::fs::create_dir_all(esc_src.join("clang/bin")).expect("mkdir esc");
-        create_symlink(
-            Path::new("../../../etc/passwd"),
-            &esc_src.join("clang/bin/escape"),
-        )
-        .expect("create escaping link");
-        let esc_err = copy_tree_safe_symlinks(&esc_src, &tmp.path().join("esc-dst"))
-            .expect_err("escaping symlink must be refused");
+        must_ok(std::fs::create_dir_all(esc_src.join("clang/bin")), "mkdir esc");
+        must_ok(
+            create_symlink(
+                Path::new("../../../etc/passwd"),
+                &esc_src.join("clang/bin/escape"),
+            ),
+            "create escaping link",
+        );
+        let esc_err = must_err(
+            copy_tree_safe_symlinks(&esc_src, &tmp.path().join("esc-dst")),
+            "escaping symlink must be refused",
+        );
         assert!(esc_err.contains("escaping symlink"), "unexpected err: {esc_err}");
 
         // Absolute symlink MUST be refused.
         let abs_src = tmp.path().join("abs-src");
-        std::fs::create_dir_all(abs_src.join("clang/bin")).expect("mkdir abs");
-        create_symlink(Path::new("/etc/passwd"), &abs_src.join("clang/bin/abs"))
-            .expect("create absolute link");
-        let abs_err = copy_tree_safe_symlinks(&abs_src, &tmp.path().join("abs-dst"))
-            .expect_err("absolute symlink must be refused");
+        must_ok(std::fs::create_dir_all(abs_src.join("clang/bin")), "mkdir abs");
+        must_ok(
+            create_symlink(Path::new("/etc/passwd"), &abs_src.join("clang/bin/abs")),
+            "create absolute link",
+        );
+        let abs_err = must_err(
+            copy_tree_safe_symlinks(&abs_src, &tmp.path().join("abs-dst")),
+            "absolute symlink must be refused",
+        );
         assert!(abs_err.contains("absolute symlink"), "unexpected err: {abs_err}");
     }
 
     #[test]
     fn store_shards_cli_json_and_home_paths() {
-        let cli = parse_cli_flags(&[
-            "--jobs".to_owned(),
-            "8".to_owned(),
-            "--store-shards".to_owned(),
-            "4".to_owned(),
-        ])
-        .expect("parse --store-shards 4");
+        let cli = must_ok(
+            parse_cli_flags(&[
+                "--jobs".to_owned(),
+                "8".to_owned(),
+                "--store-shards".to_owned(),
+                "4".to_owned(),
+            ]),
+            "parse --store-shards 4",
+        );
         assert_eq!(cli.store_shards, 4);
         assert!(parse_cli_flags(&["--store-shards".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_cli_flags(&["--store-shards".to_owned(), "65".to_owned()]).is_err());
 
-        let jval = json::parse(r#"{"store_shards": 4, "jobs": 8}"#).expect("json");
-        let parsed = input::of::<Args>(&jval, "").expect("parse json store_shards");
+        let jval = must_ok(json::parse(r#"{"store_shards": 4, "jobs": 8}"#), "json");
+        let parsed = must_ok(input::of::<Args>(&jval, ""), "parse json store_shards");
         assert_eq!(parsed.store_shards, 4);
 
         #[expect(

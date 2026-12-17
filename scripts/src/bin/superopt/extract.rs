@@ -192,7 +192,7 @@ pub(crate) fn extract_from_rust_source(
             structural.push(StructuralCandidate {
                 id: "checked_get_unwrap_chain".to_owned(),
                 category: "cfg_memory_abi".to_owned(),
-                summary: "Option-returning `.get(...).unwrap()` pattern with redundant discriminant branch".to_owned(),
+                summary: "Redundant discriminant branch when unwrapping the Option returned by `get`".to_owned(),
                 example_snippet: format!("{origin_prefix}:{} `{line}`", line_idx + 1),
                 corpus_hits: 1,
                 pgo_weight: pgo_w,

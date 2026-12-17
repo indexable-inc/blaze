@@ -384,7 +384,7 @@ impl core::fmt::Display for HunkRange {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MAX_LINES, Search, V, diff, unified};
 
     #[test]
     fn comparison_budget_is_shared_across_directions() {

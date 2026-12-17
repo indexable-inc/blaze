@@ -1082,7 +1082,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::selftest;
 
     #[test]
     fn selftest_passes() {

@@ -13,6 +13,30 @@ use crate::media::{
 };
 use crate::pdf::{PdfLimits, PdfWarning, extract_pdf};
 
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(r: Result<T, E>, msg: &str) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("{msg}: {e:?}"),
+    }
+}
+
+#[track_caller]
+fn must_some<T>(o: Option<T>, msg: &str) -> T {
+    match o {
+        Some(v) => v,
+        None => panic!("{msg}"),
+    }
+}
+
+#[track_caller]
+fn must_err<T: core::fmt::Debug, E>(r: Result<T, E>, msg: &str) -> E {
+    match r {
+        Err(e) => e,
+        Ok(v) => panic!("{msg}: got Ok({v:?})"),
+    }
+}
+
 fn test_alloc() -> SharedAlloc<'static> {
     Heap::process().shared()
 }
@@ -355,7 +379,7 @@ fn pdf_stream_byte_limit_applies_to_plain_and_flate_content() {
         pdf.extend_from_slice(cx, content);
         pdf.extend_from_slice(cx, b"\nendstream\n<< /Filter /FlateDecode >>\nstream\n");
         let mut compressed = OwnVec::<u8, _>::new_in(alloc);
-        zlib(content, Level::Store, alloc, &mut compressed).expect("zlib compress");
+        must_ok(zlib(content, Level::Store, alloc, &mut compressed), "zlib compress");
         pdf.extend_from_slice(cx, compressed.as_slice());
         pdf.extend_from_slice(cx, b"\nendstream\n");
         let doc = extract_pdf(pdf.as_slice(), limits, alloc);
@@ -463,7 +487,7 @@ fn pdf_extract_flate_decode_compressed_stream_via_blaze_deflate() {
     BrandedAlloc::scope(alloc, |cx| {
         let content_stream = b"BT /F1 14 Tf (Compressed FlateDecode Works!) Tj T* [(Zero) -200 (Third-Party) -200 (Deps)] TJ ET";
         let mut compressed = OwnVec::<u8, _>::new_in(alloc);
-        zlib(content_stream, Level::Default, alloc, &mut compressed).expect("zlib compress");
+        must_ok(zlib(content_stream, Level::Default, alloc, &mut compressed), "zlib compress");
 
         let mut pdf = fixture(cx);
         pdf.extend_from_slice(cx, b"%PDF-1.5\n1 0 obj << /Title (Flate Test) /Author (Blaze) >> endobj\n2 0 obj << /Type /Pages /Count 1 >> endobj\n3 0 obj << /Type /Page >> endobj\n4 0 obj << /Filter /FlateDecode >>\nstream\n");
@@ -695,8 +719,8 @@ fn mp4_extract_mvhd_tkhd_stsd_and_ilst_metadata() {
         push_bmff_box(cx, &mut mp4, b"ftyp", b"isom\0\0\x02\0isommp41");
         push_bmff_box(cx, &mut mp4, b"moov", moov_inner.as_slice());
 
-        let meta = extract_video_metadata(mp4.as_slice(), alloc).expect("valid mp4");
-        let dur = meta.duration_secs.expect("duration");
+        let meta = must_ok(extract_video_metadata(mp4.as_slice(), alloc), "valid mp4");
+        let dur = must_some(meta.duration_secs, "mp4 duration");
         assert!((dur - 95.5).abs() < 1e-6, "dur={dur}");
         assert_eq!(meta.width, Some(1920));
         assert_eq!(meta.height, Some(1080));
@@ -741,8 +765,8 @@ fn mp4_extract_mvhd_v1_64bit_and_hvc1_opus() {
         push_bmff_box(cx, &mut mp4, b"ftyp", b"qt  \0\0\0\0");
         push_bmff_box(cx, &mut mp4, b"moov", moov.as_slice());
 
-        let meta = extract_mp4_metadata(mp4.as_slice(), alloc).expect("valid v1 mp4");
-        assert!((meta.duration_secs.unwrap() - 5.0).abs() < 1e-6);
+        let meta = must_ok(extract_mp4_metadata(mp4.as_slice(), alloc), "valid v1 mp4");
+        assert!((must_some(meta.duration_secs, "v1 mp4 duration") - 5.0).abs() < 1e-6);
         assert_eq!(meta.width, Some(3840));
         assert_eq!(meta.height, Some(2160));
         assert_eq!(meta.video_codec, Some("hvc1"));
@@ -805,8 +829,8 @@ fn webm_extract_duration_codecs_title_and_dimensions() {
         webm.extend_from_slice(cx, &[0x18, 0x53, 0x80, 0x67, 0xFF]);
         webm.extend_from_slice(cx, seg_inner.as_slice());
 
-        let meta = extract_video_metadata(webm.as_slice(), alloc).expect("valid webm");
-        assert!((meta.duration_secs.unwrap() - 12.5).abs() < 1e-4);
+        let meta = must_ok(extract_video_metadata(webm.as_slice(), alloc), "valid webm");
+        assert!((must_some(meta.duration_secs, "webm duration") - 12.5).abs() < 1e-4);
         assert_eq!(meta.width, Some(1280));
         assert_eq!(meta.height, Some(720));
         assert_eq!(meta.video_codec, Some("vp09"));
@@ -884,25 +908,29 @@ fn png_extract_ihdr_text_itxt_and_ztxt() {
         // Stored blocks exceed the output budget without hitting the ratio limit.
         let mut oversized = OwnVec::new_in(alloc);
         assert!(oversized.try_extend_from_slice(b"Comment\0\x01\0en\0\0").is_ok());
-        zlib(&[b'x'; 64 * 1024 + 1], Level::Store, alloc, &mut oversized)
-            .expect("encode oversized iTXt");
+        must_ok(
+            zlib(&[b'x'; 64 * 1024 + 1], Level::Store, alloc, &mut oversized),
+            "encode oversized iTXt",
+        );
         push_png_chunk(cx, &mut png, b"iTXt", oversized.as_slice());
 
         // Compressed zTXt chunk using blaze-deflate
         let mut ztxt_payload = OwnVec::new_in(alloc);
-        ztxt_payload.try_extend_from_slice(b"Description\0\0").expect("build zTXt fixture");
-        zlib(
-            b"Compressed PNG metadata via blaze-deflate!",
-            Level::Default,
-            alloc,
-            &mut ztxt_payload,
-        )
-        .expect("zlib compress");
+        must_ok(ztxt_payload.try_extend_from_slice(b"Description\0\0"), "build zTXt fixture");
+        must_ok(
+            zlib(
+                b"Compressed PNG metadata via blaze-deflate!",
+                Level::Default,
+                alloc,
+                &mut ztxt_payload,
+            ),
+            "zlib compress",
+        );
         push_png_chunk(cx, &mut png, b"zTXt", ztxt_payload.as_slice());
 
         push_png_chunk(cx, &mut png, b"IEND", b"");
 
-        let img = extract_image_metadata(png.as_slice(), alloc).expect("valid png");
+        let img = must_ok(extract_image_metadata(png.as_slice(), alloc), "valid png");
         assert_eq!(img.width, 640);
         assert_eq!(img.height, 480);
         assert_eq!(img.text_entries.len(), 3);
@@ -948,7 +976,7 @@ fn jpeg_extract_sof0_sof2_com_and_xmp() {
 
         jpg.extend_from_slice(cx, &[0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9]); // SOS + EOI
 
-        let img = extract_image_metadata(jpg.as_slice(), alloc).expect("valid jpeg");
+        let img = must_ok(extract_image_metadata(jpg.as_slice(), alloc), "valid jpeg");
         assert_eq!(img.width, 1920);
         assert_eq!(img.height, 1080);
         assert!(img.text_entries.iter().any(|e| e.keyword.as_str() == "comment" && e.text.as_str() == "Shot on Fuji X-T5"));
@@ -964,7 +992,7 @@ fn jpeg_extract_sof0_sof2_com_and_xmp() {
         sof2.extend_from_slice(cx, &1280u16.to_be_bytes());
         push_jpeg_seg(cx, &mut prog, 0xC2, sof2.as_slice());
         prog.extend_from_slice(cx, &[0xFF, 0xD9]);
-        let p_img = extract_image_metadata(prog.as_slice(), alloc).expect("valid progressive jpeg");
+        let p_img = must_ok(extract_image_metadata(prog.as_slice(), alloc), "valid progressive jpeg");
         assert_eq!((p_img.width, p_img.height), (1280, 720));
     });
 }
@@ -996,22 +1024,24 @@ fn subtitles_parse_srt_and_webvtt() {
     let srt = b"\xEF\xBB\xBF1\r\n00:01:23,400 --> 00:01:26,789\r\n<i>Hello world</i>\r\nfrom SRT!\r\n\r\n2\r\n00:02:00,000 --> 00:02:03,500\r\nSecond cue\r\n";
     let cues = parse_subtitles(srt, 64, alloc);
     assert_eq!(cues.len(), 2);
-    let c0 = cues.get(0).unwrap();
+    let c0 = must_some(cues.get(0), "first SRT cue");
     assert_eq!(c0.start_ms, 83_400);
     assert_eq!(c0.end_ms, 86_789);
     assert_eq!(c0.text.as_str(), "Hello world from SRT!");
 
-    let ts = format_timestamp_ms(c0.start_ms).expect("bounded timestamp");
+    let ts = must_ok(format_timestamp_ms(c0.start_ms), "bounded timestamp");
     assert_eq!(ts.as_str(), "01:23.4");
 
     let vtt = b"WEBVTT\n\nNOTE ignore this comment\nstill ignored\n\nintro\n01:23.450 --> 01:27.000 align:start\n<c.cyan>Welcome</c> to blaze!\n\n01:02:03.500 --> 01:02:06.000\nOne hour mark\n";
     let vcues = parse_subtitles(vtt, 64, alloc);
     assert_eq!(vcues.len(), 2);
-    assert_eq!(vcues.get(0).unwrap().start_ms, 83_450);
-    assert_eq!(vcues.get(0).unwrap().text.as_str(), "Welcome to blaze!");
-    assert_eq!(vcues.get(1).unwrap().start_ms, 3_723_500);
+    let first = must_some(vcues.get(0), "first WebVTT cue");
+    let second = must_some(vcues.get(1), "second WebVTT cue");
+    assert_eq!(first.start_ms, 83_450);
+    assert_eq!(first.text.as_str(), "Welcome to blaze!");
+    assert_eq!(second.start_ms, 3_723_500);
 
-    let ts_hr = format_timestamp_ms(vcues.get(1).unwrap().start_ms).expect("bounded timestamp");
+    let ts_hr = must_ok(format_timestamp_ms(second.start_ms), "bounded timestamp");
     assert_eq!(ts_hr.as_str(), "1:02:03.5");
 }
 
@@ -1045,10 +1075,13 @@ fn visual_descriptor_similarity_invariants() {
             }
         }
 
-        let desc_a = visual_descriptor_rgba(w, h, frame_a.as_slice()).expect("desc_a");
-        let desc_a_dup = visual_descriptor_rgba(w, h, frame_a.as_slice()).expect("desc_a_dup");
-        let desc_noisy = visual_descriptor_rgba(w, h, frame_a_noisy.as_slice()).expect("desc_noisy");
-        let desc_inv = visual_descriptor_rgba(w, h, frame_b_inv.as_slice()).expect("desc_inv");
+        let desc_a = must_some(visual_descriptor_rgba(w, h, frame_a.as_slice()), "desc_a");
+        let desc_a_dup = must_some(visual_descriptor_rgba(w, h, frame_a.as_slice()), "desc_a_dup");
+        let desc_noisy = must_some(
+            visual_descriptor_rgba(w, h, frame_a_noisy.as_slice()),
+            "desc_noisy",
+        );
+        let desc_inv = must_some(visual_descriptor_rgba(w, h, frame_b_inv.as_slice()), "desc_inv");
 
         // Unit L2 norm check.
         let norm_sq: f32 = desc_a.iter().fold(0.0, |acc, &v| acc + v * v);
@@ -1155,8 +1188,11 @@ fn malformed_and_truncated_bytes_never_panic() {
         }
 
         // Empty slices return clean typed errors / empty vectors.
-        assert_eq!(extract_mp4_metadata(b"", alloc).unwrap_err(), MediaError::TooShort);
-        assert_eq!(extract_webm_metadata(b"", alloc).unwrap_err(), MediaError::InvalidSignature);
+        assert_eq!(must_err(extract_mp4_metadata(b"", alloc), "empty mp4"), MediaError::TooShort);
+        assert_eq!(
+            must_err(extract_webm_metadata(b"", alloc), "empty webm"),
+            MediaError::InvalidSignature,
+        );
         assert!(matches!(extract_image_metadata(b"", alloc), Err(MediaError::InvalidSignature)));
         assert!(parse_subtitles(b"", 16, alloc).is_empty());
     });

@@ -536,7 +536,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BTreeSet, BatchArgs, LEDGERS, RATCHETS, SCRIPTS, STRUCTURE, argv0_name, input, json_cmd, ledger_shard, lookup, parse_shard, snake_shard,
+    };
 
     #[test]
     fn argv0_name_strips_paths_and_exe() {

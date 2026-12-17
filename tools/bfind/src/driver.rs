@@ -4851,8 +4851,41 @@ pub fn extract_git_cochange_groups(canonical_root: &Path, root_prefix: &str) -> 
 
 #[cfg(test)]
 mod driver_tests {
-    use super::*;
-    use bfind::signals::ActorKind;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use bfind::expr_bridge::CompiledQuery;
+    use bfind::index::{CHECKSUM_CHUNK_SIZE, IndexBuilder, IndexConfig, IndexError};
+    use bfind::signals::{ActorKind, DocId};
+    use bfind_expr::GuardedVec;
+    use bfind_extract::MediaError;
+    use blaze_own::cap::BrandedVec;
+    use blaze_own::{BrandedAlloc, LinearGuard};
+    use blaze_sys::Path as SysPath;
+    use blaze_sys::posix::io::{CWD, OpenFlags, close, openat};
+
+    use super::{
+        WalkConfig, claim_visit, incremental_refresh_index, load_signal_ledger,
+        locate_aligned_mp4_moov, map_index_storage, merge_records, now_unix_ms, open_index_parallel,
+        optional_metadata, parallel_walk, parallel_walk_and_build_index, path_to_cstring,
+        process_alloc, update_signal_ledger, write_index_atomic,
+    };
+    #[cfg(target_os = "macos")]
+    use super::{BulkDecode, decode_bulk_entry};
+    #[cfg(unix)]
+    use super::{
+        ReadSize, open_dir_fd, open_dir_fd_bytes, open_file_beneath_no_symlinks,
+        read_file_at_fd_into,
+    };
+
+    #[track_caller]
+    fn must_ok<T, E: std::fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
 
     #[test]
     fn metadata_allocation_failure_is_distinct_from_unsupported_media() {
@@ -4873,8 +4906,8 @@ mod driver_tests {
             let mut records = GuardedVec::new_in(alloc);
             let mut batch = LinearGuard::new(BrandedVec::new(), move |v| v.free(cx));
             for group in [[3, 1, 2].as_slice(), &[], &[5, 4]] {
-                batch.try_extend_from_slice(cx, group).expect("stage worker records");
-                merge_records(&mut records, &mut batch).expect("merge worker records");
+                must_ok(batch.try_extend_from_slice(cx, group), "stage worker records");
+                must_ok(merge_records(&mut records, &mut batch), "merge worker records");
                 assert!(batch.is_empty());
             }
             assert_eq!(records.as_slice(), &[3, 1, 2, 5, 4]);
@@ -4897,7 +4930,7 @@ mod driver_tests {
             std::process::id(),
             now_unix_ms()
         ));
-        fs::create_dir(&dir).expect("create exclusive temp dir");
+        must_ok(fs::create_dir(&dir), "create exclusive temp dir");
         dir
     }
 
@@ -4912,22 +4945,23 @@ mod driver_tests {
                 let lp = ledger_path.clone();
                 scope.spawn(move || {
                     for i in 0..4u64 {
-                        let doc_id = DocId((100 + t * 10 + i) as u32);
+                        let id = must_ok(u32::try_from(100 + t * 10 + i), "doc ID fits u32");
+                        let doc_id = DocId(id);
                         let q = format!("codename_{t}_{i}");
-                        update_signal_ledger(&lp, alloc, |ledger| {
+                        let update = update_signal_ledger(&lp, alloc, |ledger| {
                             ledger.record_vote(1_700_000_000_000 + t * 10 + i, ActorKind::Human, &q, doc_id, true);
-                        })
-                        .expect("locked signal ledger update");
+                        });
+                        must_ok(update, "locked signal ledger update");
                     }
                 });
             }
         });
 
-        let final_ledger = load_signal_ledger(&ledger_path, alloc)
-            .expect("load ledger")
-            .expect("ledger exists");
+        let Some(final_ledger) = must_ok(load_signal_ledger(&ledger_path, alloc), "load ledger") else {
+            panic!("expected signal ledger to exist");
+        };
         assert_eq!(final_ledger.len(), 24, "every concurrent vote must survive without lost updates");
-        fs::remove_dir_all(&dir).expect("remove test directory");
+        must_ok(fs::remove_dir_all(&dir), "remove test directory");
     }
 
     #[cfg(unix)]
@@ -4936,21 +4970,21 @@ mod driver_tests {
         use std::os::unix::fs::symlink;
         let root = unique_tmp("symlink-root");
         let outside = unique_tmp("symlink-outside");
-        fs::write(outside.join("secret.txt"), b"outside secret").unwrap();
-        fs::create_dir_all(root.join("real")).unwrap();
-        fs::write(root.join("real/ok.txt"), b"inside ok").unwrap();
-        symlink(&outside, root.join("escaped")).unwrap();
-        symlink(".", root.join("loop")).unwrap();
+        must_ok(fs::write(outside.join("secret.txt"), b"outside secret"), "write test file");
+        must_ok(fs::create_dir_all(root.join("real")), "create test directories");
+        must_ok(fs::write(root.join("real/ok.txt"), b"inside ok"), "write test file");
+        must_ok(symlink(&outside, root.join("escaped")), "create test symlink");
+        must_ok(symlink(".", root.join("loop")), "create test symlink");
 
-        let root_cstr = path_to_cstring(&root).unwrap();
-        let root_owned = open_dir_fd(CWD, &root_cstr).unwrap();
+        let root_cstr = must_ok(path_to_cstring(&root), "encode test path");
+        let root_owned = must_ok(open_dir_fd(CWD, &root_cstr), "open test root");
         let mut pbuf = [0u8; 4096];
 
         // Regular nested file opens cleanly.
         let ok_fd = open_file_beneath_no_symlinks(root_owned.fd(), "real/ok.txt", &mut pbuf);
         assert!(ok_fd.is_some());
         if let Some(fd) = ok_fd {
-            close(fd).expect("close test descriptor");
+            must_ok(close(fd), "close test descriptor");
         }
         let mut bytes = Vec::new();
         assert_eq!(
@@ -4976,29 +5010,31 @@ mod driver_tests {
         let dotdot = open_file_beneath_no_symlinks(root_owned.fd(), "../secret.txt", &mut pbuf);
         assert!(dotdot.is_none());
 
-        close(root_owned).expect("close test descriptor");
-        fs::remove_dir_all(&root).expect("remove test directory");
-        fs::remove_dir_all(&outside).expect("remove test directory");
+        must_ok(close(root_owned), "close test descriptor");
+        must_ok(fs::remove_dir_all(&root), "remove test directory");
+        must_ok(fs::remove_dir_all(&outside), "remove test directory");
     }
 
     #[test]
     fn failed_publication_preserves_destination_and_removes_temp() {
         let dir = unique_tmp("publication");
         let dest = dir.join("existing");
-        fs::create_dir(&dest).unwrap();
-        fs::write(dest.join("marker"), b"original").unwrap();
-        let error = write_index_atomic(&dest, b"new bytes").unwrap_err();
+        must_ok(fs::create_dir(&dest), "create destination");
+        must_ok(fs::write(dest.join("marker"), b"original"), "write test file");
+        let Err(error) = write_index_atomic(&dest, b"new bytes") else {
+            panic!("publication over a directory succeeded");
+        };
         assert!(error.contains("non-regular destination"));
-        assert_eq!(fs::read(dest.join("marker")).unwrap().as_slice(), b"original");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(must_ok(fs::read(dest.join("marker")), "read test file").as_slice(), b"original");
+        assert_eq!(must_ok(fs::read_dir(&dir), "list test directory").count(), 1);
+        must_ok(fs::remove_dir_all(&dir), "remove test directory");
     }
 
     #[test]
     fn map_index_storage_rejects_directory() {
         let dir = unique_tmp("non-regular-index");
         let result = map_index_storage(&dir);
-        fs::remove_dir(&dir).unwrap();
+        must_ok(fs::remove_dir(&dir), "remove test directory");
         assert!(matches!(result, Err(message) if message.contains("not a regular file")));
     }
 
@@ -5049,7 +5085,7 @@ mod driver_tests {
         full[24..28].copy_from_slice(&36i32.to_ne_bytes());
         full[28..32].copy_from_slice(&4u32.to_ne_bytes());
         full[32..36].copy_from_slice(&1u32.to_ne_bytes());
-        full[36..44].copy_from_slice(&(-5i64 as u64).to_ne_bytes());
+        full[36..44].copy_from_slice(&(-5i64).cast_unsigned().to_ne_bytes());
         full[44..52].copy_from_slice(&0u64.to_ne_bytes());
         full[52..60].copy_from_slice(&42u64.to_ne_bytes());
         full[60..64].copy_from_slice(b"a.r\0");
@@ -5072,18 +5108,18 @@ mod driver_tests {
             for i in 0..dirs {
                 builder.add_dir(&format!("{prefix}{i}"), "", 1, false, 100);
             }
-            builder.finish_to_bytes().unwrap().0.as_slice().to_vec()
+            must_ok(builder.finish_to_bytes(), "serialize test index").0.as_slice().to_vec()
         };
         let big = build(10_000);
         let small = build(1);
         assert!(big.len() > CHECKSUM_CHUNK_SIZE * 2);
-        fs::write(&idx_path, &big).unwrap();
-        let snapshot = map_index_storage(&idx_path).unwrap();
-        fs::write(&idx_path, b"").unwrap();
-        assert_eq!(snapshot.as_slice().unwrap(), big.as_slice());
-        let empty = map_index_storage(&idx_path).unwrap();
+        must_ok(fs::write(&idx_path, &big), "write test file");
+        let snapshot = must_ok(map_index_storage(&idx_path), "map test index");
+        must_ok(fs::write(&idx_path, b""), "write test file");
+        assert_eq!(must_ok(snapshot.as_slice(), "read snapshot"), big.as_slice());
+        let empty = must_ok(map_index_storage(&idx_path), "map test index");
         assert!(matches!(empty.as_slice(), Err(IndexError::Truncated)));
-        fs::write(&idx_path, &big).unwrap();
+        must_ok(fs::write(&idx_path, &big), "write test file");
 
         // Each read must match one complete publication, even across changes in size.
         let stop = AtomicBool::new(false);
@@ -5099,33 +5135,33 @@ mod driver_tests {
                         break;
                     }
                     let payload = if flip { big_ref.as_slice() } else { small_ref.as_slice() };
-                    write_index_atomic(idx_ref, payload).unwrap();
+                    must_ok(write_index_atomic(idx_ref, payload), "publish test index");
                     flip = !flip;
                 }
             });
 
             for _ in 0..60 {
-                let st = map_index_storage(idx_ref).expect("map_index_storage must succeed");
-                let slice = st.as_slice().unwrap();
+                let st = must_ok(map_index_storage(idx_ref), "map_index_storage must succeed");
+                let slice = must_ok(st.as_slice(), "read snapshot");
                 assert!(slice == big_ref.as_slice() || slice == small_ref.as_slice());
             }
             stop_ref.store(true, Ordering::Relaxed);
-            writer.join().unwrap();
+            must_ok(writer.join(), "join writer");
         });
 
-        fs::remove_dir_all(&dir).expect("remove test directory");
+        must_ok(fs::remove_dir_all(&dir), "remove test directory");
     }
 
     #[test]
     fn depth_limit_includes_boundary_directory_but_excludes_its_files() {
         let dir = unique_tmp("depth");
         let root = dir.join("corpus");
-        fs::create_dir_all(root.join("nested")).unwrap();
-        fs::write(root.join("needle.txt"), b"needle").unwrap();
-        fs::write(root.join("nested/needle.txt"), b"needle").unwrap();
+        must_ok(fs::create_dir_all(root.join("nested")), "create test directories");
+        must_ok(fs::write(root.join("needle.txt"), b"needle"), "write test file");
+        must_ok(fs::write(root.join("nested/needle.txt"), b"needle"), "write test file");
         let path = dir.join("corpus.bidx");
         let alloc = process_alloc();
-        let query = CompiledQuery::from_cli_str("needle", false, &[], alloc).unwrap();
+        let query = must_ok(CompiledQuery::from_cli_str("needle", false, &[], alloc), "compile query");
         let cfg = WalkConfig {
             include_hidden: false,
             no_ignore: false,
@@ -5139,27 +5175,33 @@ mod driver_tests {
             threads: 1,
             gpu_filter: false,
         };
-        let (_, direct) = parallel_walk(&root, &query, cfg, alloc).unwrap();
+        let (_, direct) = must_ok(parallel_walk(&root, &query, cfg, alloc), "walk test tree");
         assert_eq!(direct.total_files_scanned, 1);
         let hash = blaze_blake3::hash(root.to_string_lossy().as_bytes());
-        let (_, _, build) = parallel_walk_and_build_index(&root, hash, None, 1, cfg, &path, alloc).unwrap();
+        let (_, _, build) = must_ok(
+            parallel_walk_and_build_index(&root, hash, None, 1, cfg, &path, alloc),
+            "build index",
+        );
         assert_eq!((build.dirs_indexed, build.files_indexed), (1, 1));
-        let storage = map_index_storage(&path).unwrap();
-        let view = open_index_parallel(&storage, Some(hash), 1, true).unwrap();
+        let storage = must_ok(map_index_storage(&path), "map test index");
+        let view = must_ok(open_index_parallel(&storage, Some(hash), 1, true), "open index");
         assert!(view.find_file_by_path("needle.txt").is_some());
-        let (_, refresh) = incremental_refresh_index(&root, &view, cfg, &path, alloc).unwrap();
+        let (_, refresh) = must_ok(
+            incremental_refresh_index(&root, &view, cfg, &path, alloc),
+            "refresh index",
+        );
         assert_eq!((refresh.dirs_indexed, refresh.files_indexed), (1, 1));
-        fs::remove_dir_all(&dir).unwrap();
+        must_ok(fs::remove_dir_all(&dir), "remove test directory");
     }
 
     #[test]
     fn incomplete_refresh_preserves_existing_index() {
         let dir = unique_tmp("incomplete-refresh");
         let corpus = dir.join("corpus");
-        fs::create_dir_all(&corpus).unwrap();
-        fs::write(corpus.join("a.txt"), b"alpha_unique_token").unwrap();
-        fs::write(corpus.join("b.txt"), b"beta_unique_token").unwrap();
-        fs::write(corpus.join("c.txt"), b"gamma_unique_token").unwrap();
+        must_ok(fs::create_dir_all(&corpus), "create test directories");
+        must_ok(fs::write(corpus.join("a.txt"), b"alpha_unique_token"), "write test file");
+        must_ok(fs::write(corpus.join("b.txt"), b"beta_unique_token"), "write test file");
+        must_ok(fs::write(corpus.join("c.txt"), b"gamma_unique_token"), "write test file");
 
         let idx_path = dir.join("corpus.bidx");
         let alloc = process_alloc();
@@ -5177,21 +5219,23 @@ mod driver_tests {
             threads: 1,
             gpu_filter: false,
         };
-        parallel_walk_and_build_index(&corpus, root_hash, None, 64, full_cfg, &idx_path, alloc)
-            .expect("initial complete build");
-        let before_bytes = fs::read(&idx_path).unwrap();
+        must_ok(
+            parallel_walk_and_build_index(&corpus, root_hash, None, 64, full_cfg, &idx_path, alloc),
+            "initial complete build",
+        );
+        let before_bytes = must_ok(fs::read(&idx_path), "read test file");
 
         // Now run incremental refresh with `max_files = 1` (incomplete walk!).
-        let storage = map_index_storage(&idx_path).unwrap();
-        let view = open_index_parallel(&storage, Some(root_hash), 1, true).unwrap();
+        let storage = must_ok(map_index_storage(&idx_path), "map test index");
+        let view = must_ok(open_index_parallel(&storage, Some(root_hash), 1, true), "open index");
         let trunc_cfg = WalkConfig { max_files: 1, ..full_cfg };
         let res = incremental_refresh_index(&corpus, &view, trunc_cfg, &idx_path, alloc);
         assert!(res.is_err(), "incomplete refresh must refuse to replace existing index");
 
         // Existing complete index on disk must remain byte-for-byte untouched!
-        let after_bytes = fs::read(&idx_path).unwrap();
+        let after_bytes = must_ok(fs::read(&idx_path), "read test file");
         assert_eq!(before_bytes, after_bytes);
-        fs::remove_dir_all(&dir).expect("remove test directory");
+        must_ok(fs::remove_dir_all(&dir), "remove test directory");
     }
 
     #[test]
@@ -5206,20 +5250,24 @@ mod driver_tests {
         let mdat_len: u32 = 300 * 1024;
         data.extend_from_slice(&mdat_len.to_be_bytes());
         data.extend_from_slice(b"mdat");
-        data.resize(data.len() + (mdat_len as usize - 8), 0xAB);
+        let mdat_size = must_ok(usize::try_from(mdat_len), "mdat length fits usize");
+        data.resize(data.len() + (mdat_size - 8), 0xAB);
         // 3. Aligned trailing `moov` box (24 bytes)
-        let expected_moov_off = data.len() as u64;
+        let expected_moov_off = must_ok(u64::try_from(data.len()), "moov offset fits u64");
         data.extend_from_slice(&24u32.to_be_bytes());
         data.extend_from_slice(b"moov");
         data.extend_from_slice(&[0u8; 16]);
-        fs::write(&mp4_path, &data).unwrap();
+        must_ok(fs::write(&mp4_path, &data), "write test file");
 
-        let cpath = path_to_cstring(&mp4_path).unwrap();
-        let fd = openat(CWD, SysPath::new(cpath.as_c_str()), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
-            .unwrap();
-        let found = locate_aligned_mp4_moov(fd.fd(), data.len() as u64);
-        close(fd).expect("close test descriptor");
+        let cpath = must_ok(path_to_cstring(&mp4_path), "encode test path");
+        let fd = must_ok(
+            openat(CWD, SysPath::new(cpath.as_c_str()), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0),
+            "open test MP4",
+        );
+        let file_size = must_ok(u64::try_from(data.len()), "MP4 size fits u64");
+        let found = locate_aligned_mp4_moov(fd.fd(), file_size);
+        must_ok(close(fd), "close test descriptor");
         assert_eq!(found, Some((expected_moov_off, 24)));
-        fs::remove_dir_all(&dir).expect("remove test directory");
+        must_ok(fs::remove_dir_all(&dir), "remove test directory");
     }
 }

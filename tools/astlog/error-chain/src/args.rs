@@ -199,8 +199,10 @@ impl std::error::Error for ArgError {}
 mod tests {
     use super::{ArgError, Args};
 
+    #[track_caller]
     fn args(line: &[&str]) -> Args {
-        Args::new(line.iter().map(Into::into)).expect("UTF-8 arguments")
+        Args::new(line.iter().map(Into::into))
+            .unwrap_or_else(|error| panic!("failed to parse UTF-8 arguments: {error}"))
     }
 
     #[test]

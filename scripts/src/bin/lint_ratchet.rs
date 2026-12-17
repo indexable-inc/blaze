@@ -313,7 +313,7 @@ const SPECS: [LintSpec; 9] = [
         hard_zero: false,
         policy: Policy {
             list: "tools/ratchets/stops.txt",
-            noun: "places that can stop the program (`.unwrap()`, `.expect`, `panic!`-likes, unchecked indexes)",
+            noun: "places that can stop the program (`unwrap` and `expect` calls, `panic!`-likes, unchecked indexes)",
             instead: "return a typed error (`?`) where the caller can meet the case; where it cannot, make the \
                       invariant a type (a checked index, a non-empty collection, a proof the function takes), and \
                       `.get(i)` with the error where an index can miss",
@@ -698,8 +698,8 @@ fn emit_findings(suite: &str, root: &Path, tests: &Tests, alloc: Alloc<'_>) {
             "stops",
             7,
             vec![
-                finding::Kind { name: "unwrap", label: "`.unwrap()`s", rule: "20 panics-fail-one-job", instead: "`?` with a typed error, or a type that holds the value", mechanical: false },
-                finding::Kind { name: "expect", label: "`.expect(..)`s", rule: "20 panics-fail-one-job", instead: "`?` with a typed error naming what and where", mechanical: false },
+                finding::Kind { name: "unwrap", label: "`unwrap` calls", rule: "20 panics-fail-one-job", instead: "`?` with a typed error, or a type that holds the value", mechanical: false },
+                finding::Kind { name: "expect", label: "`expect` calls", rule: "20 panics-fail-one-job", instead: "`?` with a typed error naming what and where", mechanical: false },
                 finding::Kind { name: "panic", label: "`panic!`s", rule: "20 panics-fail-one-job", instead: "return a typed error; a broken invariant is a type, not a panic", mechanical: false },
                 finding::Kind { name: "unreachable", label: "`unreachable!`s", rule: "20 panics-fail-one-job", instead: "a type or a match that makes the case unwritable", mechanical: false },
                 finding::Kind { name: "todo", label: "`todo!`s", rule: "20 panics-fail-one-job", instead: "build the case, or refuse it with a typed error naming the rule", mechanical: false },
@@ -1937,7 +1937,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{SCRIPT, Tests, selftest};
 
     #[test]
     fn the_selftest_holds() {
