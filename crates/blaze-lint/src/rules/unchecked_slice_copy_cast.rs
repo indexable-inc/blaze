@@ -632,6 +632,45 @@ mod tests {
     }
 
     #[test]
+    fn nested_malformed_impl_headers_leave_the_next_impl_visible() {
+        use core::fmt::Write;
+
+        const DEPTH: usize = 4096;
+        for closes in [DEPTH, 0] {
+            let mut src = blaze_own::FixedString::<32768>::new();
+            for _ in 0..DEPTH {
+                assert!(src.write_str("impl<").is_ok());
+            }
+            for _ in 0..closes {
+                assert!(src.write_str(">").is_ok());
+            }
+            assert!(src.write_str(
+                "; impl<T: Copy> Buffer<T> { fn read(&self) -> &[T] { from_raw_parts(self.p.cast(), n) } }"
+            ).is_ok());
+            assert_eq!(found(R, src.as_str(), FILE), [(KIND, "from_raw_parts")], "{closes}");
+        }
+    }
+
+    #[test]
+    fn comma_separated_impl_headers_stop_at_the_next_generic_impl() {
+        use core::fmt::Write;
+
+        let mut src = blaze_own::FixedString::<32768>::new();
+        for _ in 0..3500 {
+            assert!(src.write_str("impl<T>, ").is_ok());
+        }
+        assert!(src.write_str(
+            "impl<T>; impl<T: Copy> Buffer<T> { fn read(&self) -> &[T] { from_raw_parts(self.p.cast(), n) } }"
+        ).is_ok());
+        assert_eq!(found(R, src.as_str(), FILE), [(KIND, "from_raw_parts")]);
+
+        // Without a semicolon, the first probe must not lend its Copy bound to the last body.
+        none(R, &[
+            "impl<T: Copy>, impl<T> Buffer<T> { fn read(&self) -> &[T] { from_raw_parts(self.p.cast(), n) } }",
+        ]);
+    }
+
+    #[test]
     fn method_bounds_merge_with_the_enclosing_impl_only() {
         for src in [
             "impl<T: Copy> Buffer<T> { fn read(&self) -> &[T] { from_raw_parts(self.bytes.as_ptr().cast(), self.len) } }",

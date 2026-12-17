@@ -15,11 +15,11 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedIntArith,
     name: "unchecked-int-arith",
     lint: "unchecked_int_arith",
-    version: 6,
+    version: 7,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-int-arith",
-        message: "unchecked size or offset arithmetic can overflow (MAX + 1, 0usize - 1, MAX * 2). Handle overflow with checked_add, checked_sub or checked_mul, choose wrapping_* or saturating_* deliberately, or prove bounds with a refinement in blaze-typeck.",
+        message: "Unproved integer arithmetic traps on overflow even in release and adds `/ {panic}`. Prove bounds with `IntPatTy` (`T is lo..=hi`), use `.checked_*`, `.wrapping_*` or `.saturating_*`, or declare `/ {panic}`.",
     }],
 };
 
@@ -456,6 +456,19 @@ mod tests {
     use super::RULE;
     use crate::rules::tests::{FILE, assert_fix, found};
     use crate::{Scope, TestBits};
+
+    #[test]
+    fn overflow_guidance_matches_the_registry() {
+        let [kind] = RULE.kinds else { panic!("expected one arithmetic diagnostic") };
+        let Some(lint) = blaze_lint_defs::lint("blaze::unchecked_int_arith") else { panic!("missing arithmetic lint") };
+        assert_eq!(kind.message, lint.desc);
+        for advice in [
+            "traps on overflow even in release", "adds `/ {panic}`", "IntPatTy", "T is lo..=hi",
+            ".checked_*", ".wrapping_*", ".saturating_*", "declare `/ {panic}`",
+        ] {
+            assert!(kind.message.contains(advice), "{advice}");
+        }
+    }
 
     #[test]
     fn overflow_policy_is_always_explicit() {

@@ -225,6 +225,9 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::ambiguous_positional_args",
             "blaze::unchecked_int_arith",
             "blaze::legacy_container_wrapper",
+            "blaze::async_await_in_edition",
+            "blaze::legacy_proof_syntax",
+            "blaze::ad_hoc_const_or_safe_prefix",
         ],
     ),
     (

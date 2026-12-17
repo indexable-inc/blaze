@@ -368,6 +368,9 @@ impl RootMarks {
             Rule::AmbiguousPositionalArgs,
             Rule::UncheckedIntArith,
             Rule::LegacyContainerWrapper,
+            Rule::AsyncAwaitInEdition,
+            Rule::LegacyProofSyntax,
+            Rule::AdHocConstOrSafePrefix,
         ]).enabled;
         rules.enabled = rules.enabled.without(self.levels.allow.intersect(SUPPRESSIBLE));
         rules

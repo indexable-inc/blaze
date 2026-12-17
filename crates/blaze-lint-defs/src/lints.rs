@@ -632,7 +632,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::string_dispatch", Warn, "detects a `match` with 5 or more string-literal arms outside parser functions and `#![blaze::spelling_table]` files, where an enum using `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!` belongs")
         .externally_loaded(),
-    l("blaze::parallel_same_key_maps", Warn, "detects 3 or more map or set fields or parameters in non-test code with the same normalized key type that could share one `blaze_hash::cap::Map<K, u32>` index into `blaze_own::cap::Soa<Cols>` (with `bstd::packed_flags!` for boolean sets)")
+    l("blaze::parallel_same_key_maps", Warn, "detects 3 or more map or set fields or parameters in non-test code with the same normalized key type that could share one `blaze_hash::cap::Map<K, u32>` index into `blaze_own::cap::Soa<Cols>` (with `bstd::bitflags` for boolean sets)")
         .externally_loaded(),
     l("blaze::parallel_buckets", Warn, "detects a non-test struct holding 3 or more vector fields with the same normalized element type that could use `blaze_own::cap::Buckets<T, K>` or, for equal lengths, `blaze_own::cap::Soa<Cols>`")
         .externally_loaded(),
@@ -794,10 +794,16 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::reversed_syntax_sugar", Deny, "denies inferred `.Variant`, Elvis `?:` and `f\"...\"` strings in Blaze editions. Pipes (`|>`) and postfix `.match` remain available")
         .externally_loaded(),
-    l("blaze::ambiguous_positional_args", Deny, "requires named arguments (`name: arg`) for adjacent parameters of identical type in Blaze editions")
+    l("blaze::ambiguous_positional_args", Deny, "requires named arguments (`name: arg`) for adjacent parameters of identical type in Blaze editions. Natural pairs such as `(x, y)` are exempt only in runs of two. A leading underscore opts a parameter out")
         .externally_loaded(),
-    l("blaze::unchecked_int_arith", Deny, "flags obvious overflow-prone integer arithmetic on sizes, offsets, indices and capacities in the token pass. Full refinement-type proofs are discharged in blaze-typeck")
+    l("blaze::unchecked_int_arith", Deny, "Unproved integer arithmetic traps on overflow even in release and adds `/ {panic}`. Prove bounds with `IntPatTy` (`T is lo..=hi`), use `.checked_*`, `.wrapping_*` or `.saturating_*`, or declare `/ {panic}`.")
         .externally_loaded(),
     l("blaze::legacy_container_wrapper", Deny, "denies `LinearGuard`, `GuardedVec`, `ABox`, `CapVec` and `blaze_own::Vec<T, A>` in Blaze editions. Use `Vec<T>` or `Box<T>` with zero allocator bytes and automatic `DropWith`")
+        .externally_loaded(),
+    l("blaze::async_await_in_edition", Deny, "denies async functions, blocks, closures and `.await` in Blaze editions. Use `/ {suspend}` and `.do` with `machine`, `Cx::scope` or `wait_any`")
+        .externally_loaded(),
+    l("blaze::legacy_proof_syntax", Deny, "denies legacy `law` and `spec fn` items in Blaze editions. Use `proof fn` with `ensures(...)`, a pure `fn` or `ghost fn`")
+        .externally_loaded(),
+    l("blaze::ad_hoc_const_or_safe_prefix", Deny, "denies `const_parse`, `const_new` and redundant `Safe` type prefixes in Blaze editions. Pure functions support compile-time evaluation and `?` in const contexts. Use the default safe name")
         .externally_loaded(),
 ];

@@ -29,6 +29,7 @@
 //! [`Scope::marks`] and so in every unit's key.
 
 use blaze_own::{Alloc, cap::Vec};
+use blaze_zir::{Edition, SyntaxKind};
 use edition::BlazeEdition;
 
 use crate::engine::{Cand, K, Plan, Tok};
@@ -97,6 +98,9 @@ mod reversed_syntax_sugar;
 mod ambiguous_positional_args;
 mod unchecked_int_arith;
 mod legacy_container_wrapper;
+mod async_await_in_edition;
+mod legacy_proof_syntax;
+pub(crate) mod ad_hoc_const_or_safe_prefix;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -206,6 +210,9 @@ pub(crate) const MODULES: &[&Module] = &[
     &ambiguous_positional_args::RULE,
     &unchecked_int_arith::RULE,
     &legacy_container_wrapper::RULE,
+    &async_await_in_edition::RULE,
+    &legacy_proof_syntax::RULE,
+    &ad_hoc_const_or_safe_prefix::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -322,7 +329,10 @@ pub(crate) const INHERITED_LOCAL_TRUST: FileMarks = FileMarks(1 << 31);
 // Suppressions on a parent item must survive when a nested item becomes its own
 // unit. FileMarks already participates in the child's ScopeKey.
 // Prepend new rows to preserve existing bit positions below the trust bit.
-const SAFETY_SUPPRESSIONS: [Rule; 17] = [
+const SAFETY_SUPPRESSIONS: [Rule; 20] = [
+    Rule::AsyncAwaitInEdition,
+    Rule::LegacyProofSyntax,
+    Rule::AdHocConstOrSafePrefix,
     Rule::GlobImport,
     Rule::LegacyEffectAttr,
     Rule::ReversedSyntaxSugar,
@@ -664,12 +674,123 @@ pub(crate) fn record_cost(rules: &RuleSet, scope: Scope, cost: &mut crate::Cost)
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct MacroMask {
+    textual: u32,
+    scoped: u32,
+}
+
 struct LocalMacros {
-    masks: Vec<u32>,
+    masks: Vec<MacroMask>,
     exported: u32,
+    extern_root_shadows: u32,
+}
+
+/// Only a single segment can be an identity import. Keep the last segment
+/// even for longer paths because a grouped `self` binds that name.
+#[derive(Clone, Copy, Default)]
+struct ImportPath<'u> {
+    root: Option<&'u str>,
+    absolute: bool,
+    leaf: Option<&'u str>,
+    qualified: bool,
 }
 
 impl LocalMacros {
+    /// Leading `::` bypasses local items but still resolves extern crate aliases.
+    fn library_root(&self, root_bit: u32, absolute: bool, local: u32) -> bool {
+        root_bit != 0 && root_bit & self.extern_root_shadows == 0 && (absolute || root_bit & local == 0)
+    }
+
+    /// Walk a use tree or the single path of an extern crate declaration.
+    /// Group braces save prefixes without introducing a binding scope.
+    fn record_import(
+        &mut self,
+        view: &View<'_, '_>,
+        scope: (usize, u32),
+        mut i: usize,
+    ) -> (usize, u32) using alloc: Alloc<'_> {
+        let (start, inherited) = scope;
+        let mut dependencies = 0;
+        let is_extern = i > 0 && view.is_ident(i - 1, "crate");
+        let mut groups = [ImportPath::default(); 128];
+        let mut depth: usize = 0;
+        let mut path = ImportPath::default();
+        while let Some(token) = view.tok(i) {
+            if token.in_attr() || view.punct(i, b'*') {
+                // Attributes and wildcards introduce no explicit binding.
+            } else if view.punct(i, b'{') {
+                // Cap use trees at 128 nested braces. Skip a deeper subtree
+                // as a unit so its closing brace cannot pop an outer prefix.
+                if let Some(slot) = groups.get_mut(depth) {
+                    *slot = path;
+                    depth += 1;
+                } else {
+                    let Some(close) = view.closing(i) else { break };
+                    i = close;
+                }
+            } else if view.punct(i, b'}') || view.punct(i, b',') {
+                let Some(parent) = depth.checked_sub(1) else { break };
+                let Some(&prefix) = groups.get(parent) else { break };
+                path = prefix;
+                if view.punct(i, b'}') {
+                    depth = parent;
+                }
+            } else if view.colons(i) {
+                if path.root.is_none() {
+                    path.absolute = true;
+                }
+                i += 1;
+            } else if let Some(name) = view.path_ident(i) {
+                if !view.is_ident(i, "self") || view.colons(i + 1) {
+                    if path.root.is_none() {
+                        path.root = Some(name);
+                    }
+                    path.qualified = path.leaf.is_some();
+                    path.leaf = Some(name);
+                }
+                if !view.colons(i + 1) {
+                    let binding = if view.is_ident(i + 1, "as") {
+                        i += 2;
+                        view.path_ident(i)
+                    } else {
+                        path.leaf
+                    };
+                    if !matches!(view.kind(i + 1), Some(K::P(b',' | b'}' | b';'))) {
+                        break;
+                    }
+                    let mut scoped = 0;
+                    if path.qualified || path.leaf != binding {
+                        scoped = library_bit(binding);
+                        if is_extern && start == 0 {
+                            self.extern_root_shadows |= scoped;
+                        }
+                    }
+                    let macro_bit = evaluated_macro(binding);
+                    if !is_extern && macro_bit != 0 {
+                        let root_bit = library_bit(path.root);
+                        let local = inherited | self.at(start);
+                        if self.library_root(root_bit, path.absolute, local)
+                            && evaluated_macro(path.leaf) != 0
+                        {
+                            dependencies |= root_bit;
+                        } else {
+                            // Tokens cannot distinguish value and macro imports from
+                            // another crate. Treat explicit bindings as opaque, including
+                            // core::stringify renamed to assert and a shadowed core::assert.
+                            scoped |= macro_bit;
+                        }
+                    }
+                    self.bind(view, start, MacroMask { textual: 0, scoped });
+                }
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        (i, dependencies)
+    }
+
     fn record(&mut self, view: &View<'_, '_>, i: usize, block: Option<usize>) using alloc: Alloc<'_> {
         let bit = evaluated_macro(view.path_ident(i + 1));
         if bit == 0 {
@@ -686,16 +807,24 @@ impl LocalMacros {
         let module_item = block.map_or(true, |open| module_open(view, open))
             && (view.is_ident(i, "macro") || exported);
         let start = if module_item { block.map_or(0, |open| open + 1) } else { i };
+        self.bind(view, start, MacroMask { textual: bit, scoped: 0 });
+    }
+
+    fn bind(&mut self, view: &View<'_, '_>, start: usize, bits: MacroMask) using alloc: Alloc<'_> {
+        if bits.textual == 0 && bits.scoped == 0 {
+            return;
+        }
         while self.masks.len() < view.len() {
-            self.masks.push(0);
+            self.masks.push(MacroMask::default());
         }
         if let Some(mask) = self.masks.get_mut(start) {
-            *mask |= bit;
+            mask.textual |= bits.textual;
+            mask.scoped |= bits.scoped;
         }
     }
 
     fn at(&self, i: usize) -> u32 {
-        self.exported | self.masks.get(i).copied().unwrap_or(0)
+        self.exported | self.masks.get(i).map_or(0, |mask| mask.textual | mask.scoped)
     }
 
     fn free(self) using alloc: Alloc<'_> {
@@ -728,48 +857,87 @@ fn macro_attr(view: &View<'_, '_>, mut item: usize, name: &str) -> bool {
     false
 }
 
-fn local_macro_masks(view: &View<'_, '_>) -> LocalMacros using alloc: Alloc<'_> {
-    // A local matcher can give even a familiar name arbitrary syntax. Collect
-    // definitions before visiting calls, including declarations after a use.
-    let mut local = LocalMacros { masks: Vec::new(), exported: 0 };
-    let mut blocks = Vec::new();
+/// Return the roots on which evaluated macro imports depend.
+fn collect_macro_bindings(
+    view: &View<'_, '_>,
+    local: &mut LocalMacros,
+    blocks: &mut Vec<(usize, u32)>,
+) -> u32 using alloc: Alloc<'_> {
+    let mut dependencies = 0;
     let mut i = 0;
     while i < view.len() {
+        let block = blocks.last().map(|&(open, _)| open);
+        let start = block.map_or(0, |open| open + 1);
+        let inherited = blocks.last().map_or(0, |&(_, mask)| mask);
         if view.tok(i).is_some_and(|tok| tok.in_attr()) {
             i += 1;
         } else if let Some(end) = macro_definition_end(view, i) {
-            local.record(view, i, blocks.last().copied());
+            local.record(view, i, block);
             i = end + 1;
         } else if let Some(end) = macro_input_end(view, i) {
             // Even evaluated arguments are token trees, not declarations in the caller.
             if view.is_ident(i - 1, "macro_rules") {
-                local.record(view, i, blocks.last().copied());
+                local.record(view, i, block);
             }
             i = end + 1;
+        } else if (view.is_ident(i, "use") && !view.punct(i + 1, b'<'))
+            || (view.is_ident(i, "extern") && view.is_ident(i + 1, "crate"))
+        {
+            let source = if view.is_ident(i, "use") { i + 1 } else { i + 2 };
+            let (end, roots) = local.record_import(view, (start, inherited), source);
+            dependencies |= roots;
+            i = end;
         } else {
+            // Items bind throughout the enclosing block.
+            if matches!(view.ident(i), Some("mod" | "struct" | "enum" | "trait" | "type" | "union")) {
+                let scoped = library_bit(view.path_ident(i + 1));
+                local.bind(view, start, MacroMask { textual: 0, scoped });
+            }
             if view.punct(i, b'{') {
-                blocks.push(i);
+                let visible = if module_open(view, i) { 0 } else { inherited | local.at(start) };
+                blocks.push((i, visible));
             } else if view.punct(i, b'}') {
                 let _ = blocks.pop();
             }
             i += 1;
         }
     }
+    dependencies
+}
+
+fn local_macro_masks(view: &View<'_, '_>) -> LocalMacros using alloc: Alloc<'_> {
+    let mut local = LocalMacros { masks: Vec::new(), exported: 0, extern_root_shadows: 0 };
+    let mut blocks = Vec::new();
+    let roots = collect_macro_bindings(view, &mut local, &mut blocks);
+    // Items bind even before their declaration. Revisit dependent imports
+    // only if a root they trusted was shadowed somewhere in this unit.
+    if roots != 0 && local.masks.iter().any(|mask| mask.scoped & roots != 0) {
+        blocks.clear();
+        let _ = collect_macro_bindings(view, &mut local, &mut blocks);
+    }
     blocks.free();
     // A brace saves the inherited mask. Restore it when leaving the block,
     // except for modules explicitly extending textual scope into their parent.
-    let mut active = 0;
+    let mut active = MacroMask::default();
     for at in 0..local.masks.len() {
         if view.punct(at, b'}') {
             if let Some(open) = view.opening(at) {
-                if !(module_open(view, open) && macro_attr(view, open - 2, "macro_use")) {
-                    active = local.at(open);
+                if let Some(parent) = local.masks.get(open) {
+                    active.scoped = parent.scoped;
+                    if !module_open(view, open) || !macro_attr(view, open - 2, "macro_use") {
+                        active.textual = parent.textual;
+                    }
                 }
             }
         }
         if let Some(mask) = local.masks.get_mut(at) {
-            active |= *mask;
+            active.textual |= mask.textual;
+            active.scoped |= mask.scoped;
             *mask = active;
+        }
+        // A child module inherits textual matchers but has its own imports.
+        if module_open(view, at) {
+            active.scoped = 0;
         }
     }
     local
@@ -785,7 +953,7 @@ fn code_tokens<'a>(view: &'a View<'_, '_>, local: &'a LocalMacros) -> impl Itera
             if view.tok(i)?.in_attr() {
                 continue;
             }
-            if let Some(end) = quoted_input_end(view, i, local.at(i)).or_else(|| macro_definition_end(view, i)) {
+            if let Some(end) = quoted_input_end(view, i, local).or_else(|| macro_definition_end(view, i)) {
                 next = end + 1;
             } else {
                 return Some(i);
@@ -1078,6 +1246,7 @@ pub(crate) struct Stream<'u> {
 // Keep quoting consistent when any of these checks runs alone.
 const QUOTE_READERS: RuleMask = RuleSet::BLAZE_EDITION_ONLY_MASK
     .union(func_scan::RULES)
+    .union(Rule::Stops.bit())
     .union(Rule::ChainedStrMatch.bit())
     .union(Rule::ProcMacroDef.bit())
     .union(Rule::ProcMacroFnLike.bit())
@@ -1141,6 +1310,18 @@ impl<'u> Stream<'u> {
                 self.macro_skip_until = end + 1;
             }
         }
+        // These migrations only inspect source outside all macro inputs.
+        if i >= self.macro_skip_until && !tok.in_attr() && tok.k == K::Ident {
+            if rules.runs(Rule::AsyncAwaitInEdition) {
+                async_await_in_edition::check_at(view, cands, i);
+            }
+            if rules.runs(Rule::LegacyProofSyntax) {
+                legacy_proof_syntax::check_at(view, cands, i);
+            }
+            if rules.runs(Rule::AdHocConstOrSafePrefix) {
+                ad_hoc_const_or_safe_prefix::check_at(view, cands, i);
+            }
+        }
         if i >= self.macro_skip_until && tok.k == K::Ident && word == W_FN
             && !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
         {
@@ -1198,7 +1379,7 @@ impl<'u> Stream<'u> {
                 if self.local_macros.is_none() {
                     self.local_macros = Some(local_macro_masks(view));
                 }
-                self.local_macros.as_ref().and_then(|local| quoted_input_end(view, i, local.at(i)))
+                self.local_macros.as_ref().and_then(|local| quoted_input_end(view, i, local))
             } else {
                 None
             };
@@ -1448,6 +1629,54 @@ pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize
     Some((params_open, params_close, body, view.closing(body)?))
 }
 
+/// Declaration names exclude path keywords even when escaped. Only `r#`
+/// escapes a keyword. The token stream also gives `k#` the raw token kind.
+pub(crate) fn decl_ident<'u>(view: &View<'u, '_>, at: usize) -> Option<&'u str> {
+    let name = view.path_ident(at)?;
+    if matches!(name, "" | "_" | "crate" | "self" | "Self" | "super") {
+        return None;
+    }
+    if view.kind(at) == Some(K::Raw) {
+        return view.str_at(at).strip_prefix("r#");
+    }
+    SyntaxKind::from_keyword(name, Edition::Edition2024).is_none().then_some(name)
+}
+
+/// Mirror Parser::is_fn_after_modifiers, then require a named declaration
+/// with balanced parameters to exclude function pointer types.
+fn modified_fn(view: &View<'_, '_>, modifier: usize) -> Option<usize> {
+    let mut at = modifier + 1;
+    // A second copy of the initiating modifier starts a new probe. Each
+    // token can therefore be visited once per initiating keyword.
+    while at < view.len() {
+        let word = view.ident(at)?;
+        if view.is_ident(modifier, word) {
+            return None;
+        }
+        if word == "fn" {
+            decl_ident(view, at + 1)?;
+            parameter_list(view, at + 2)?;
+            return Some(at);
+        }
+        if word == "extern" {
+            at += 1;
+            if view.kind(at) == Some(K::Lit) {
+                let abi = view.str_at(at);
+                if abi.starts_with('b') {
+                    return None;
+                }
+                fmt_idiom::string_or_bytes_content(abi)?;
+                at += 1;
+            }
+        } else if crate::engine::is_fn_modifier(word) {
+            at += 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 fn parameter_list(view: &View<'_, '_>, mut cur: usize) -> Option<(usize, usize)> {
     if view.punct(cur, b'<') {
         cur = scope_track::matching_angle_close(view, cur)? + 1;
@@ -1466,41 +1695,60 @@ const MAX_HEADER_STEPS: usize = 4096;
 /// First body brace or declaration semicolon. Discovery and nested-item
 /// skipping must agree even when a type or a capability list contains braces.
 pub(crate) fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool) -> Option<usize> {
-    let mut angles = 0usize;
-    for _ in 0..MAX_HEADER_STEPS {
-        view.tok(j)?;
+    let mut predicate = false;
+    while j < view.len() {
+        // A bare comparison in an unparenthesized contract is not a generic.
+        if function && matches!(view.ident(j), Some("requires" | "ensures")) {
+            predicate = true;
+        }
+        // Function pointers and impl Trait can occur in a header, but
+        // `impl<` starts a fresh item even after a predicate comma.
+        let type_position = j > 0 && (matches!(view.kind(j - 1), Some(K::P(b'<' | b',' | b'=' | b':' | b'&')))
+            || view.kind(j - 1) == Some(K::Life) || matches!(view.ident(j - 1), Some("mut" | "const" | "uniq"))
+            || (j >= 2 && view.pair(j - 2, b'-', b'>')));
+        if matches!(view.ident(j), Some("trait" | "struct" | "enum" | "mod" | "static" | "pub" | "macro"))
+            || (view.is_ident(j, "impl") && (!type_position || view.punct(j + 1, b'<')))
+            || (view.is_ident(j, "use") && !view.punct(j + 1, b'<'))
+            || (view.is_ident(j, "type") && !type_position && decl_ident(view, j + 1).is_some())
+            || (matches!(view.ident(j), Some("fn" | "law" | "quotient" | "machine" | "union"))
+                && decl_ident(view, j + 1).is_some())
+            || (view.is_ident(j, "const") && decl_ident(view, j + 1).is_some()
+                && view.punct(j + 2, b':') && !view.colons(j + 2))
+        {
+            return None;
+        }
         if view.punct(j, b'(') || view.punct(j, b'[') {
             j = view.closing(j)?;
-        } else if view.punct(j, b'<') {
-            angles += 1;
-        } else if view.punct(j, b'>') && !view.after_pipe(j + 1) && !(j > 0 && view.pair(j - 1, b'-', b'>')) {
-            angles = angles.saturating_sub(1);
-        } else if view.is_ident(j, "fn") && view.path_ident(j + 1).is_some() {
-            // A missing terminator must not borrow the next function's body.
+        } else if view.punct(j, b'<') && (!predicate || (j >= 2 && view.colons(j - 2))) {
+            // The index already groups effect rows and braced const defaults.
+            j = scope_track::matching_angle_close(view, j)?;
+        } else if !predicate && view.punct(j, b'>') && !view.after_pipe(j + 1)
+            && !(j > 0 && (view.pair(j - 1, b'-', b'>') || view.pair(j - 1, b'=', b'>')))
+        {
+            // A nested impl probe must stop at its parent's closing angle.
             return None;
         } else if matches!(view.kind(j), Some(K::P(b')' | b']' | b'}') | K::Hole)) {
             return None;
         } else if view.punct(j, b';') {
             return Some(j);
         } else if view.punct(j, b'{') {
+            let close = view.closing(j)?;
+            let next = view.str_at(close + 1);
+            let record_return = function && j >= 2 && view.pair(j - 2, b'-', b'>')
+                && matches!(next, "{" | "where" | "/" | "using" | "requires" | "ensures" | ";");
             let capabilities = function && j >= 3 && view.is_ident(j - 1, "using")
                 && !view.colons(j - 3) && !view.pair(j - 3, b'-', b'>');
             let type_macro = j >= 2 && view.punct(j - 1, b'!') && view.path_ident(j - 2).is_some();
             // An effect list precedes the body, predicates or a trait terminator.
             // In a diverging signature the brace after the never type is the body.
             let never_type = j >= 3 && view.pair(j - 3, b'-', b'>') && view.punct(j - 1, b'!');
-            let effect_row = function && j >= 2 && !never_type
+            let effect_row = j >= 2 && !never_type
                 && matches!(view.kind(j - 1), Some(K::P(b'/' | b'!')))
-                && view.closing(j).is_some_and(|close| {
-                    matches!(view.str_at(close + 1), "{" | ";" | "where" | "using" | "requires" | "ensures")
-                });
-            // Inspect the immediate argument boundary. A bare `<` elsewhere
-            // may be a comparison in an unparenthesized `requires` clause.
-            let const_argument = angles > 0 && j > 0 && matches!(view.kind(j - 1), Some(K::P(b'<' | b',' | b'=')));
-            if !capabilities && !type_macro && !effect_row && !const_argument && !(j > 0 && view.is_ident(j - 1, "const")) {
+                && matches!(next, "," | "+" | "{" | ";" | "where" | "using" | "requires" | "ensures");
+            if !record_return && !capabilities && !type_macro && !effect_row && !(j > 0 && view.is_ident(j - 1, "const")) {
                 return Some(j);
             }
-            j = view.closing(j)?;
+            j = close;
         }
         j += 1;
     }
@@ -1568,13 +1816,24 @@ fn macro_definition_end(v: &View<'_, '_>, i: usize) -> Option<usize> {
 /// Macro input may quote arbitrary tokens. Return its inclusive end at the bang,
 /// distinguishing a macro path from a keyword followed by unary negation.
 pub(crate) fn macro_input_end(v: &View<'_, '_>, bang: usize) -> Option<usize> {
-    if !v.punct(bang, b'!') || bang == 0 || v.path_ident(bang - 1).is_none()
-        || matches!(v.ident(bang - 1), Some("if" | "while" | "return" | "break" | "match" | "in" | "yield"))
-    {
+    if !v.punct(bang, b'!') || bang == 0 {
+        return None;
+    }
+    // decl_ident uses Rust 2024 keywords, but Rust 2018 and 2021 allow gen! paths.
+    let rust_gen = !v.scope.blaze_edition && v.is_ident(bang - 1, "gen");
+    if !rust_gen && decl_ident(v, bang - 1).is_none() {
         return None;
     }
     let named = v.is_ident(bang - 1, "macro_rules") && v.path_ident(bang + 1).is_some();
     v.closing(bang + 1 + usize::from(named))
+}
+
+// The upper bits of each scope mask track the type namespace independently
+// from the expression macros in the low bits.
+const LIBRARY_ROOTS: &[&str] = &["std", "core", "alloc", "bstd", "blaze_std"];
+
+fn library_bit(name: Option<&str>) -> u32 {
+    name.and_then(|name| LIBRARY_ROOTS.iter().position(|&root| root == name)).map_or(0, |at| 1u32 << (31 - at))
 }
 
 /// One bit per known expression macro. Unknown matchers stay opaque.
@@ -1584,30 +1843,52 @@ fn evaluated_macro(name: Option<&str>) -> u32 {
         "format", "format_args", "write", "writeln", "print", "println", "eprint", "eprintln",
         "panic", "dbg", "vec",
     ];
-    const _: () = assert!(NAMES.len() <= 32);
+    const _: () = assert!(NAMES.len() + LIBRARY_ROOTS.len() <= 32);
     name.and_then(|name| NAMES.iter().position(|&candidate| candidate == name)).map_or(0, |at| 1u32 << at)
 }
 
 /// Descend into evaluated arguments, checking nested invocations independently
 /// so that a quoted input inside an assertion stays opaque.
-fn quoted_input_end(view: &View<'_, '_>, bang: usize, local: u32) -> Option<usize> {
+fn quoted_input_end(view: &View<'_, '_>, bang: usize, macros: &LocalMacros) -> Option<usize> {
     let end = macro_input_end(view, bang)?;
-    let bit = evaluated_macro(view.ident(bang - 1));
+    let leaf = view.path_ident(bang - 1);
+    let bit = evaluated_macro(leaf);
     if bit == 0 {
         return Some(end);
     }
-    if bit & local == 0 {
-        return None;
+    // Only known library paths bypass local shadowing. A crate-root
+    // re-export of vec may instead name a local or exported matcher.
+    let local = macros.at(bang);
+    let name = bang - 1;
+    if view.has_path_prefix(name) {
+        let library_root = |root: usize| {
+            let absolute = root >= 2 && view.colons(root - 2);
+            macros.library_root(library_bit(view.path_ident(root)), absolute, local)
+        };
+        let parent = name - 3;
+        let evaluated = if view.has_path_prefix(parent) {
+            let root = parent - 3;
+            !view.has_path_prefix(root)
+                && library_root(root)
+                && matches!(view.path_ident(root), Some("bstd" | "blaze_std"))
+                && view.path_ident(parent) == Some("test")
+                && matches!(leaf, Some("assert_eq" | "assert_ne"))
+        } else {
+            library_root(parent)
+                || (view.is_ident(parent, "crate") && leaf == Some("vec") && bit & local == 0)
+        };
+        return (!evaluated).then_some(end);
     }
-    // A locally qualified matcher can still quote its input. Only a library
-    // root bypasses the mask, even when another segment is named `std`.
-    let mut root = bang - 1;
-    while view.has_path_prefix(root) {
-        root -= 3;
+    (bit & local != 0 || view.tok(name)?.after_colons()).then_some(end)
+}
+
+/// Generator expressions put the optional `gen` before the capture mode.
+fn after_capture_modifiers(v: &View<'_, '_>, start: usize) -> usize {
+    let mut capture = start;
+    if v.is_ident(start, "async") {
+        capture += 1 + usize::from(v.is_ident(start + 1, "gen"));
     }
-    let library = root < bang - 1
-        && matches!(view.path_ident(root), Some("std" | "core" | "alloc" | "bstd" | "blaze_std"));
-    (!library).then_some(end)
+    capture + usize::from(v.is_ident(capture, "move"))
 }
 
 /// First token after a closure's parameter pipes. Require expression position
@@ -1620,6 +1901,7 @@ fn closure_body_start(v: &View<'_, '_>, i: usize, limit: usize) -> Option<usize>
         && !matches!(v.kind(i - 1), Some(K::P(b'(' | b'[' | b'{' | b',' | b';' | b'=' | b':' | b'&')))
         && !(i >= 2 && v.punct(i - 2, b'&') && v.is_ident(i - 1, "mut"))
         && !matches!(v.ident(i - 1), Some("move" | "async" | "return" | "break"))
+        && !(i >= 2 && v.is_ident(i - 2, "async") && v.is_ident(i - 1, "gen"))
         && !(i >= 2 && v.kind(i - 1) == Some(K::Life) && v.is_ident(i - 2, "break"))
         && !(i >= 2 && v.pair(i - 2, b'=', b'>'))
     {
@@ -1637,8 +1919,7 @@ fn closure_expression_start(v: &View<'_, '_>, i: usize, limit: usize) -> Option<
 
 fn nested_closure_start(v: &View<'_, '_>, mut body: usize, limit: usize) -> Option<usize> {
     while body < limit {
-        let mut pipe = body + usize::from(v.is_ident(body, "async"));
-        pipe += usize::from(v.is_ident(pipe, "move"));
+        let pipe = after_capture_modifiers(v, body);
         if !v.punct(pipe, b'|') {
             break;
         }
@@ -1656,7 +1937,8 @@ fn nested_closure_start(v: &View<'_, '_>, mut body: usize, limit: usize) -> Opti
 /// Inclusive end of a closure starting at its first pipe, before the exclusive
 /// `limit`. Its control flow belongs to a different invocation.
 pub(crate) fn closure_end(v: &View<'_, '_>, i: usize, limit: usize) -> Option<usize> {
-    closure_body_end(v, closure_body_start(v, i, limit)?, limit, None)
+    let body = closure_body_start(v, i, limit)?;
+    closure_body_end(v, body, limit, None, scope_track::BlockContext::ClosureBody)
 }
 
 /// Walkers that visit every pipe (including nested closures) share a separator
@@ -1714,13 +1996,16 @@ impl ClosureBounds {
         // An incomplete header or generic list cannot prove the binding has
         // expired. Suppress edits to that name through the enclosing group and
         // cache this outcome too, so malformed chains never retry the suffix.
-        let last = closure_body_end(v, body, bound, *cached).unwrap_or(bound - 1);
+        let last = closure_body_end(v, body, bound, *cached, scope_track::BlockContext::ClosureBody)
+            .unwrap_or(bound - 1);
         *cached = Some(last);
         Some((body, last))
     }
 }
 
-fn closure_body_end(v: &View<'_, '_>, body: usize, limit: usize, cached: Option<usize>) -> Option<usize> {
+fn closure_body_end(
+    v: &View<'_, '_>, body: usize, limit: usize, cached: Option<usize>, context: scope_track::BlockContext,
+) -> Option<usize> {
     if let Some(last) = cached.filter(|&last| body <= last && last < limit) {
         return Some(last);
     }
@@ -1729,16 +2014,17 @@ fn closure_body_end(v: &View<'_, '_>, body: usize, limit: usize, cached: Option<
     if v.punct(start, b'{') {
         let close = v.closing(start).filter(|&end| end < limit)?;
         j = close + 1;
-        // A postfix, cast or binary operator keeps the block in a larger expression.
-        let continues = j < limit && (matches!(v.kind(j), Some(K::P(
-            b'.' | b'?' | b'(' | b'[' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>'
-        ))) || v.colons(j) || v.is_ident(j, "as") || v.pair(j, b'=', b'=') || v.pair(j, b'!', b'='));
-        if !continues {
+        if j >= limit || !scope_track::continues_after_block(v, j, context) {
             return Some(close);
         }
     }
     // An expression closure ends at the first outer separator or closing delimiter.
     while j < limit && !matches!(v.kind(j), Some(K::P(b',' | b';' | b')' | b']' | b'}'))) {
+        if v.punct(start, b'{') {
+            if let Some(end) = scope_track::standalone_match_end(v, j) {
+                return (end < limit).then_some(end);
+            }
+        }
         if v.colons(j) && v.punct(j + 2, b'<') {
             j = scope_track::matching_angle_close(v, j + 2)? + 1;
         } else if let Some(nested) = closure_body_start(v, j, limit) {
@@ -1808,7 +2094,7 @@ pub(crate) mod tests {
 
     #[test]
     fn nested_closure_bindings_expire_at_their_own_argument_boundaries() {
-        let text = "fn f(x: u32, y: u32) {}
+        let text = "fn f(offset: u32, len: u32) {}
             fn g() {
                 pass(|f| |a,b| f(a,b), f(1,2));
                 let xs = [|f| move |a,b| pair::<A,B>(f(a,b)), f(3,4)];
@@ -1824,7 +2110,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unit_rules_visit_only_evaluated_macro_arguments() {
-        let text = "fn f(x: u32, y: u32) {}
+        let text = "fn f(offset: u32, len: u32) {}
             macro_rules ! named { () => { f(1, 2) } }
             macro_rules ! { f(3, 4) }
             fn g() { vec![quote! { f(5, 6) }, f(7, 8)] }";
@@ -1833,13 +2119,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rust_2021_gen_quotes_input_but_mut_does_not_hide_negation() {
+        let rust = "gen! { fn f() { x.unwrap (); } } fn g() { y.expect (msg); }";
+        let stops = found(Rule::Stops, rust, FILE);
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops.first().map(|row| row.1), Some("expect"));
+        let blaze = "fn f() { let _ = &mut !(future.await); }";
+        assert_eq!(found(Rule::AsyncAwaitInEdition, blaze, FILE.in_blaze_edition()), [("postfix-await", ".await")]);
+    }
+
+    #[test]
+    fn edition_migrations_ignore_macro_inputs_and_resume_at_siblings() {
+        let scope = FILE.in_blaze_edition();
+        let text = "external::assert! { async fn f() { x.await } spec fn g() {} law a(): true; struct SafeA; }
+            assert!(async { y.await }, law b(): true; struct SafeB;);
+            vec![custom! { async fn h() {} law c(): true; fn const_new() {} }];
+            async fn real() {} trait T { law real(): true; } struct SafeReal;";
+        assert_eq!(found(Rule::AsyncAwaitInEdition, text, scope), [("async-fn", "async fn")]);
+        assert_eq!(found(Rule::LegacyProofSyntax, text, scope), [("legacy-law", "law real")]);
+        assert_eq!(found(Rule::AdHocConstOrSafePrefix, text, scope), [("safe-type", "SafeReal")]);
+    }
+
+    #[test]
+    fn only_library_paths_evaluate_qualified_expression_macros() {
+        let rule = Rule::AmbiguousPositionalArgs;
+        let text = "fn f(offset: u32, len: u32) {}
+            fn g() { external::assert!(f(1, 2)); crate::std::vec![f(3, 4)];
+                     core::assert!(f(5, 6)); assert!(f(7, 8)); }";
+        assert_eq!(found(rule, text, FILE.in_blaze_edition()), [
+            (rule.name(), "5"), (rule.name(), "6"), (rule.name(), "7"), (rule.name(), "8"),
+        ]);
+    }
+
+    #[test]
     fn local_macro_matchers_hide_calls_only_for_their_own_name() {
         let rule = Rule::AmbiguousPositionalArgs;
         let text = "macro_rules ! vec { ($($t:tt)*) => {}; }
-            fn f(a: u8, b: u8) {}
+            fn f(offset: u8, len: u8) {}
             fn g() { vec![f(1, 2)]; }";
         assert!(found(rule, text, FILE.in_blaze_edition()).is_empty());
-        let text = "fn f(a: u8, b: u8) {}
+        let text = "fn f(offset: u8, len: u8) {}
             fn g() { vec![dbg!(f(1, 2)), f(3, 4)]; }
             macro dbg { ($($t:tt)*) => {} }";
         assert_eq!(found(rule, text, FILE.in_blaze_edition()), [(rule.name(), "3"), (rule.name(), "4")]);

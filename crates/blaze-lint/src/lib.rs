@@ -69,7 +69,23 @@ mod dispatch {
     pub(crate) mod rules;
 }
 mod rules {
-    pub use crate::dispatch::rules::*;
+    pub use crate::dispatch::rules::{FileMarks, TEMPLATE_BASE, kind_of};
+    pub(crate) use crate::dispatch::rules::{
+        BOUND_ROOT, HOST_GLUE, INHERITED_LOCAL_TRUST, Kind, MODULES, Module, SPELLING_TABLE, Sink,
+        View, WIRE_CODEC_IMPL, WrapperLocals, ad_hoc_const_or_safe_prefix, alloc_in_loop, by_template,
+        capability_shadowed, clone_in_loop, collect_then_iter, compile_in_loop, core_assert_eq,
+        decl_ident, discarded_error, edition_token, edition_unit, find_fn_parts, find_loop_body_open,
+        fmt_idiom, fn_has_gpu_attr,
+        freestanding_bound, func_scan, host_target_fact, incomplete_key_hash_destructure,
+        indexed_slice_loop, inherited_safety, item_terminator, lossy_io_in_digest, lossy_map_err,
+        macro_input_end, module, nested_item_end, no_expect_many_args, parallel_buckets, parallel_maps,
+        path_by_spelling, path_end, pointer_chasing_collection, prefer_bstd_battery,
+        prefer_expect_over_allow, query_option, scope_track, shared_lock, show, silent_store_error_drop,
+        string_dispatch, swallowed_error_cause, thread_bound_cache, unchecked_slice_copy_cast,
+        zip_truncating,
+    };
+    #[cfg(test)]
+    pub(crate) use crate::dispatch::rules::tests;
     pub(crate) use crate::large_result::{Stream, record_cost};
 }
 pub mod scan;
@@ -491,7 +507,7 @@ pub enum Rule {
     /// Temporary `.collect()` immediately followed by `.into_iter()` / `.iter()` / `.iter_mut()`:
     /// `blaze::collect_then_iter`, rules/collect_then_iter.rs.
     CollectThenIter = 78,
-    /// Third-party crates.io imports and qualified paths covered by audited first-party `bstd::*`
+    /// Third-party crates.io imports and qualified paths covered by audited first-party `bstd`
     /// batteries (`blaze_lint_defs::batteries`): `blaze::prefer_bstd_battery`,
     /// rules/prefer_bstd_battery.rs.
     PreferBstdBattery = 79,
@@ -670,6 +686,12 @@ pub enum Rule {
     UncheckedIntArith = 143,
     /// A manual guard or allocator-carrying container wrapper.
     LegacyContainerWrapper = 144,
+    /// Rust async syntax in a Blaze edition.
+    AsyncAwaitInEdition = 145,
+    /// A law declaration or a specification function using legacy proof syntax.
+    LegacyProofSyntax = 146,
+    /// A constructor or type name encoding compile-time evaluation or safety.
+    AdHocConstOrSafePrefix = 147,
 }
 
 impl Rule {
@@ -928,7 +950,8 @@ impl Rule {
             | Rule::ProcMacroFnLike | Rule::NoMacrosInBlazeEdition | Rule::IgnoredFallibleResult
             | Rule::UnusedNonUnitReturn | Rule::LegacyVecInBlazeEdition
             | Rule::GlobImport | Rule::LegacyEffectAttr | Rule::ReversedSyntaxSugar
-            | Rule::AmbiguousPositionalArgs | Rule::UncheckedIntArith | Rule::LegacyContainerWrapper => {
+            | Rule::AmbiguousPositionalArgs | Rule::UncheckedIntArith | Rule::LegacyContainerWrapper
+            | Rule::AsyncAwaitInEdition | Rule::LegacyProofSyntax | Rule::AdHocConstOrSafePrefix => {
                 let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
                 (module.name, Some(module.lint), module.version, module.exempt)
             }
@@ -1324,6 +1347,9 @@ pub enum Template {
     AmbiguousPositionalArgs = 1142,
     UncheckedIntArith = 1143,
     LegacyContainerWrapper = 1144,
+    AsyncAwaitInEdition = 1145,
+    LegacyProofSyntax = 1146,
+    AdHocConstOrSafePrefix = 1147,
 }
 
 impl Template {
@@ -1472,7 +1498,8 @@ impl Template {
             | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult
             | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition
             | Template::GlobImport | Template::LegacyEffectAttr | Template::ReversedSyntaxSugar
-            | Template::AmbiguousPositionalArgs | Template::UncheckedIntArith | Template::LegacyContainerWrapper => {
+            | Template::AmbiguousPositionalArgs | Template::UncheckedIntArith | Template::LegacyContainerWrapper
+            | Template::AsyncAwaitInEdition | Template::LegacyProofSyntax | Template::AdHocConstOrSafePrefix => {
                 let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
                 (module.rule, module.name)
             }
@@ -2205,6 +2232,9 @@ impl RuleSet {
         Rule::AmbiguousPositionalArgs,
         Rule::UncheckedIntArith,
         Rule::LegacyContainerWrapper,
+        Rule::AsyncAwaitInEdition,
+        Rule::LegacyProofSyntax,
+        Rule::AdHocConstOrSafePrefix,
     ]).enabled;
     /// Defaults enabled even at the Rust step for safe Blaze packages.
     /// Error handling rules can also run in Rust packages at Edition and Strict.
@@ -2319,7 +2349,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 26");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 28");
         hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2415,7 +2445,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 73] = [
+    pub const EDITION: [Rule; 76] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2489,6 +2519,9 @@ impl Step {
         Rule::AmbiguousPositionalArgs,
         Rule::UncheckedIntArith,
         Rule::LegacyContainerWrapper,
+        Rule::AsyncAwaitInEdition,
+        Rule::LegacyProofSyntax,
+        Rule::AdHocConstOrSafePrefix,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2578,7 +2611,10 @@ impl Step {
                 .with(Rule::ReversedSyntaxSugar)
                 .with(Rule::AmbiguousPositionalArgs)
                 .with(Rule::UncheckedIntArith)
-                .with(Rule::LegacyContainerWrapper),
+                .with(Rule::LegacyContainerWrapper)
+                .with(Rule::AsyncAwaitInEdition)
+                .with(Rule::LegacyProofSyntax)
+                .with(Rule::AdHocConstOrSafePrefix),
         }
     }
 
@@ -2628,6 +2664,9 @@ impl Step {
             .with(Rule::AmbiguousPositionalArgs, edition_error)
             .with(Rule::UncheckedIntArith, edition_error)
             .with(Rule::LegacyContainerWrapper, edition_error)
+            .with(Rule::AsyncAwaitInEdition, edition_error)
+            .with(Rule::LegacyProofSyntax, edition_error)
+            .with(Rule::AdHocConstOrSafePrefix, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
