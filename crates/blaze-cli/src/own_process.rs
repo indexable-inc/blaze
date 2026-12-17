@@ -7693,7 +7693,7 @@ where
 mod test_support;
 
 #[cfg(test)]
-trait TestValue<#[blaze::linear] T> {
+pub(crate) trait TestValue<#[blaze::linear] T> {
     #[track_caller]
     fn must(#[blaze::consumes] self, message: &str) -> T;
 }

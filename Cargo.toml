@@ -427,6 +427,7 @@ blaze-data = { path = "crates/blaze-data" }
 blaze-db = { path = "crates/blaze-db" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
+blaze-driver = { path = "crates/blaze-driver" }
 blaze-dwarf = { path = "crates/blaze-dwarf" }
 blaze-ecs = { path = "crates/blaze-ecs" }
 blaze-ecs-explorer = { path = "crates/blaze-ecs-explorer" }

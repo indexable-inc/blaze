@@ -7,6 +7,8 @@ pub mod assertions;
 mod nominal;
 #[path = "edition_2026_11/check.rs"]
 mod check;
+#[path = "edition_2026_11/const_purity_async_proof.rs"]
+mod const_purity_async_proof;
 #[path = "edition_2026_11/drop_with.rs"]
 mod drop_with;
 #[path = "edition_2026_11/effects.rs"]

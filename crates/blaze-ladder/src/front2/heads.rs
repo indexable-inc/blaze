@@ -14,6 +14,9 @@ extern crate alloc;
 
 use self::alloc::{alloc::Global, boxed::Box, format, vec::Vec};
 
+pub(super) use blaze_driver::edition::effect_edition;
+use blaze_driver::edition::UnitDriverConfig;
+use blaze_driver::world_hooks::FrontFunction;
 use blaze_hash::HashMap;
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
@@ -1132,6 +1135,20 @@ fn head_word(v: &ZirBodyView<'_>, word: usize) -> Result<u32, Why> {
     v.head.get(word).copied().ok_or(Why::Unsupported("missing ZIR head word", Range::new(0, 0)))
 }
 
+/// Required methods and foreign declarations never enter start_body. Check them
+/// before member lowering can defer a signature refusal until a body uses it.
+fn declaration_edition<'n, S: NamesSource<'n>>(names: S, lib: LibKey, module: LibKey, v: &ZirBodyView<'_>) -> Result<(Option<usize>, UnitDriverConfig), Why> {
+    let krate = names.crate_of(lib).or_else(|| names.crate_of(module));
+    let config = UnitDriverConfig::new(krate.and_then(|id| names.blaze_edition(id)));
+    let flags = head_word(v, head::FLAGS)?;
+    if flags & (sig::ASYNC | sig::HAS_BODY) == sig::ASYNC && config.denies_async() {
+        let code = tc::DiagCode::BlazeEditionAsyncDenied.code();
+        let whole = Range::new(0, head_offset(0, v.item().len())?);
+        return Err(Why::Program(format!("{code}: use the suspend effect in place of `async fn`").into_boxed_str(), whole));
+    }
+    Ok((krate, config))
+}
+
 /// An ADT head's own syntax errors (its lowering's `Syntax` findings) refuse it at their place
 /// (rule 3: a head is never made from text that does not parse). The parser takes `= value`
 /// only after a NAMED field (RFC 3681), so a tuple field's `u8 = 1` is a syntax error whose
@@ -1753,9 +1770,8 @@ impl FnQualifiers {
     /// `#[rustc_do_not_const_check]`: hooked by const-eval (`core::panicking::panic_fmt`,
     /// intrinsic fallback bodies); skips const-checking of this body.
     const DO_NOT_CONST_CHECK: u16 = 1 << 12;
-    /// `static` / `static mut` item head: its body is checked in a constant context
-    /// (`TypeAttrs::CONST_BODY`), while it is not a callable `const fn`.
-    const STATIC_ITEM: u16 = 1 << 13;
+    /// Initializers discharge `?` at compile time. A const fn can still return a residual.
+    const INITIALIZER: u16 = 1 << 13;
     const MODE_SHIFT: u32 = 14;
     const MODE_MASK: u16 = 3 << Self::MODE_SHIFT;
 
@@ -1884,9 +1900,8 @@ impl FnQualifiers {
         self.0 & Self::DO_NOT_CONST_CHECK != 0
     }
 
-    /// Whether this head belongs to a `static` / `static mut` item.
-    pub fn is_static_item(self) -> bool {
-        self.0 & Self::STATIC_ITEM != 0
+    pub fn is_initializer(self) -> bool {
+        self.0 & Self::INITIALIZER != 0
     }
 }
 
@@ -1963,6 +1978,8 @@ pub struct FnHead<'n> {
     /// to (docs/plan/design/effect-check.md). A head the front end makes with no text of
         /// its own (a ctor, a synthesized default) is [`blaze_effects::ItemRow::Unmarked`].
     pub effects: blaze_effects::ItemRow,
+    /// Concrete part of a row with a variable, before marks widen it for body checking.
+    pub open_effect_base: Option<blaze_effects::EffectSet>,
     /// Bitmask of generic type parameter indices (`0..64`, container params `0..parent` then own
     /// `parent..parent + declared`) marked `#[blaze::linear]` (docs/plan/design/linear.md).
         pub linear_type_params: u64,
@@ -2020,6 +2037,19 @@ pub(super) struct FreeBodyHead<'s, 'n> {
 }
 
 impl<'n> FnHead<'n> {
+    /// Both live and decoded heads retain the complete trailing capability column.
+    pub(super) fn front_function(&self) -> FrontFunction<'_> {
+        FrontFunction {
+            param_names: self.input_names.as_slice(),
+            effects: self.effects,
+            open_effect_base: self.open_effect_base,
+            using_params: self.using_params.as_slice(),
+            is_const_fn: self.qualifiers.is_const() && !self.qualifiers.is_initializer(),
+            is_unsafe: self.header.safety == tc::Safety::Unsafe,
+            is_initializer: self.qualifiers.is_initializer(),
+        }
+    }
+
     /// Anonymous constants have synthetic text and no written qualifiers.
     pub(super) fn inline_const(lib: LibKey, text: &'n str, module: LibKey, output: PTy, alloc: Alloc<'static>) -> Self {
         Self::constant(lib, text, module, output, FnQualifiers::CONST.note_lifetimes(text), alloc)
@@ -2030,11 +2060,12 @@ impl<'n> FnHead<'n> {
             lib, text, module, output, text_prefix: None, text_inline: true, has_body: true,
             container: None, parent: 0, own: 0, declared: 0, self_param: false,
             header: tc::FnPtrHeader::RUST, c_variadic: false,
-            qualifiers,
+            qualifiers: FnQualifiers(qualifiers.bits() | FnQualifiers::INITIALIZER),
             const_unstable: None,
             allow_const_fn_unstable: OwnedVec::new_in(alloc),
             cost: tc::CostContract::NONE,
             effects: blaze_effects::ItemRow::Unmarked,
+            open_effect_base: None,
             linear_type_params: 0,
             consumes_params: 0,
             param_views: OwnedVec::new_in(alloc),
@@ -4284,14 +4315,6 @@ pub(super) fn with_lowered<'n, S: super::source::NamesSource<'n>, R>(
     with_lowered_in_context(names, key, text, blaze_zir::body::ItemContext::TopLevel, f)
 }
 
-pub(super) fn effect_edition(edition: Option<edition::BlazeEdition>) -> blaze_effects::EffectEdition {
-    if edition.is_some_and(edition::BlazeEdition::forces_explicit_effects) {
-        blaze_effects::EffectEdition::Blaze2026_11
-    } else {
-        blaze_effects::EffectEdition::LegacyRust
-    }
-}
-
 fn pointer_marks(
     view: &ZirBodyView<'_>,
     edition: blaze_effects::EffectEdition,
@@ -4303,7 +4326,7 @@ fn pointer_marks(
         pointer.read_sig_pure();
     }
     if let Some(row) = effects {
-        read_effect_row(view, view.effect_row(row)?, &mut pointer)?;
+        let _base = read_effect_row(view, view.effect_row(row)?, &mut pointer)?;
     }
     Ok(pointer.finish())
 }
@@ -4388,7 +4411,7 @@ pub(super) fn read_effect_row(
     v: &ZirBodyView<'_>,
     row_ref: lf::EffectRowRef,
     effect_marks: &mut blaze_effects::MarksReader,
-) -> Result<(), Why> {
+) -> Result<Option<blaze_effects::EffectSet>, Why> {
     let mut concrete = blaze_effects::EffectSet::PURE;
     let mut has_row_var = row_ref.is_var;
     let mut error = None;
@@ -4424,7 +4447,7 @@ pub(super) fn read_effect_row(
         None if row_ref.is_slash => effect_marks.read_slash_effect_row(concrete, has_row_var),
         None => effect_marks.read_sig_effect_row(concrete, has_row_var),
     }
-    Ok(())
+    Ok((error.is_none() && has_row_var).then_some(concrete))
 }
 
 fn signature_capability(view: &ZirBodyView<'_>) -> Result<Option<Range>, Why> {
@@ -6066,7 +6089,8 @@ impl<'n> Store<'n> {
             (Want::Fn(_), ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::item(key, why))?;
-                let made = self.fn_head(names, keys, key, key, ck, None, member_fn::FnParent::new(&env, 0, 0, &[], self.tys.alloc()), &[], &v, text, detail, marks, false, None, false);
+                let edition = declaration_edition(names, key, env.module, &v).map_err(|why| HeadError::item(key, why))?;
+                let made = self.fn_head(names, keys, key, key, ck, None, member_fn::FnParent::new(&env, 0, 0, &[], self.tys.alloc()), &[], &v, text, detail, marks, false, None, false, edition);
                 if made.is_ok() && matches!(detail, ItemDetail::Static { .. }) {
                     let m = if v.head.get(head::FLAGS).is_some_and(|&f| f & sig::MUT != 0) { tc::Mutbl::Mut } else { tc::Mutbl::Not };
                     self.statics.insert(ck, m).map_err(|e| HeadError::rows(want, e))?;
@@ -8879,7 +8903,8 @@ impl<'n> Store<'n> {
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
     fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: member_fn::FnParent, inherited: &[PClause], v: &ZirBodyView<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
         names.read_member_signature(member.lib, member.written_by);
-        match self.fn_head(names, keys, lib, member.lib, key, container, outer, inherited, v, member.text, member.detail, marks, container_const, container_const_unstable, member.text_inline) {
+        let edition = declaration_edition(names, lib, outer.module, v)?;
+        match self.fn_head(names, keys, lib, member.lib, key, container, outer, inherited, v, member.text, member.detail, marks, container_const, container_const_unstable, member.text_inline, edition) {
             Err(why @ (Why::Need(_) | Why::NeedConst(..))) => Err(why),
             Err(why) => {
                 self.fn_gaps.insert(key, why)?;
@@ -9086,7 +9111,7 @@ impl<'n> Store<'n> {
     /// `inherited` its container's clauses, `v` its own text's, `marks` its text's tokens'
     /// (front2 item_site.rs).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: member_fn::FnParent, inherited: &[PClause], v: &ZirBodyView<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>, text_inline: bool) -> Result<(), Why> {
+    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: member_fn::FnParent, inherited: &[PClause], v: &ZirBodyView<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>, text_inline: bool, (krate, config): (Option<usize>, UnitDriverConfig)) -> Result<(), Why> {
         if self.has_variant_key(key) {
             return Err(Why::Program("a function key is already a variant key".into(), Range::new(0, 0)));
         }
@@ -9128,6 +9153,9 @@ impl<'n> Store<'n> {
         // erased here, so both editions give the same list): its args are their identity.
         let flags = head_word(v, head::FLAGS)?;
         let is_async = flags & sig::ASYNC != 0;
+        let has_body = flags & sig::HAS_BODY != 0;
+        let text_prefix = v.fn_text_prefix(detail)?;
+        let whole = Range::new(0, text_prefix.unwrap_or(head_offset(0, text.len())?));
         let ident = params(&mut self.tys, 0, parent + own, &cs)?;
         // The return type as the Reference reads it, after macro expansion: one that writes a
         // type macro anywhere (`-> fut!(u8)`, `-> Option<it!(u8)>`, alloy's `-> impl_future!(<Output
@@ -9207,7 +9235,6 @@ impl<'n> Store<'n> {
         // refusal: the head is made without it, and its callers are not blamed. Only a fn with
         // a body: its body's check is what says the finding (check.rs `signature_misses`); a
         // bodiless fn's such bound stays its head's error.
-        let has_body = flags & sig::HAS_BODY != 0;
         let mut bound_misses = OwnedVec::new_in(alloc);
         let has_own_bounds = !v.rows(v.list(head::GENERICS))?.is_empty() || !v.rows(v.list(head::WHERE))?.is_empty();
         if has_own_bounds {
@@ -9237,9 +9264,7 @@ impl<'n> Store<'n> {
         let mut self_param = false;
         let mut consumes_params = 0u64;
         let mut param_views: OwnedVec<'static, (u16, tc::FieldView)> = OwnedVec::new_in(alloc);
-        let edition = names.crate_of(lib).or_else(|| names.crate_of(module))
-            .and_then(|krate| names.blaze_edition(krate));
-        let effect_edition = effect_edition(edition);
+        let effect_edition = config.effect_edition();
         let mut fn_ptr_effects = OwnedVec::new_in(alloc);
         // The signature's written types that name nothing (E0412): each the error type here.
         let mut misses: OwnedVec<'static, TypeMiss> = OwnedVec::new_in(alloc);
@@ -9403,8 +9428,6 @@ impl<'n> Store<'n> {
         let numbering = Numbering { container: container_regions.map_or(0, |c| c.count), own: head_offset(0, own_names.0.len())?, elided: head_offset(0, elided_ids.0.len())? };
         // Every fragment so far is an input's; the next one is the return type's.
         let inputs_laid = sink.frags().len();
-        let text_prefix = v.fn_text_prefix(detail)?;
-        let whole = Range::new(0, text_prefix.unwrap_or(head_offset(0, text.len())?));
         // The fn's lifetimes by name (D148): its container's, then its own, numbered after the
         // container's group (`Numbering`'s first two groups; its elided ones have no name).
         let container_scope = match container {
@@ -9562,18 +9585,28 @@ impl<'n> Store<'n> {
         // is an async block (a coroutine): the checker's and the code builder's, not the head's.
         let mut async_info: Option<(ItemKey, ItemKey, List)> = None;
         let output = if is_async {
-            let fut = super::langs::future_trait(Paths { names }, self.sized.ok_or(Why::Unsupported("an `async fn` in a program with no `Sized` (no core)", whole))?)
-                .map_err(|e| Why::Program(format!("the `Future` trait of an `async fn`: {e}").into_boxed_str(), whole))?
-                .ok_or(Why::Unsupported("an `async fn` in a program whose core has no `future::Future`", whole))?;
-            let fut_ck = checker_of(fut);
             let k = super::keys::opaque_key(key, 0);
             let me = intern(&mut self.tys, PNode::Opaque(k, ident))?;
             let args = intern_list(&mut self.tys, &[me])?;
             // Its clauses are derived (`Future`, `Output = T`, `Sized`); `Future` and `Output = T`
             // are laid below once `written_output` is numbered by `fn_regions`.
             let mut op = Preds::new_in(fn_scope.clone_in(alloc));
-            op.push(PClause::Trait { trait_: fut_ck, args }, hreg::Src::Derived);
-            op.push(PClause::Projection { trait_: fut_ck, args, name: Name::of("Output"), term: written }, hreg::Src::Derived);
+            // Keep the coroutine root and its opaque so typeck can report
+            // BlazeEditionAsyncDenied even when the unit has no Future lang item.
+            let future = match self.sized {
+                Some(sized) => super::langs::future_trait(Paths { names }, sized)
+                    .map_err(|e| Why::Program(format!("the `Future` trait of an `async fn`: {e}").into_boxed_str(), whole))?,
+                None if config.denies_async() => None,
+                None => return Err(Why::Unsupported("an `async fn` in a program with no `Sized` (no core)", whole)),
+            };
+            if let Some(fut) = future {
+                let fut_ck = checker_of(fut);
+                op.push(PClause::Trait { trait_: fut_ck, args }, hreg::Src::Derived);
+                op.push(PClause::Projection { trait_: fut_ck, args, name: Name::of("Output"), term: written }, hreg::Src::Derived);
+                async_info = Some((k, fut_ck, args));
+            } else if !config.denies_async() {
+                return Err(Why::Unsupported("an `async fn` in a program whose core has no `future::Future`", whole));
+            }
             if let Some(s) = self.sized {
                 op.push(PClause::Trait { trait_: checker_of(s), args }, hreg::Src::Derived);
             }
@@ -9587,7 +9620,6 @@ impl<'n> Store<'n> {
             file_regions(self, k, filed)?;
             self.preds.insert(k, op)?;
             self.opaques.insert(k, (key, 0))?;
-            async_info = Some((k, fut_ck, args));
             me
         } else {
             written
@@ -9664,6 +9696,39 @@ impl<'n> Store<'n> {
         // `#[rustc_legacy_const_generics(1)]` (stdarch's `vget_lane_u64(v, 0)`): the positions
         // of the call arguments that are the fn's own const generic arguments.
         let mut legacy_const_generics = OwnedVec::new_in(alloc);
+        // The ZIR signature flags carry proof and spec. Recover ghost only from
+        // a parser-remapped qualifier, never an identifier, comment or attribute.
+        let mut flags = flags;
+        if matches!(detail, ItemDetail::Fn { .. }) && sig::fn_mode(flags) == tc::FnMode::Exec
+            && let Some(id) = krate
+            && let Some(prefix) = whole.get(text)
+            && prefix.contains("ghost")
+        {
+            let ed = super::const_words::module_edition(names, module);
+            let input = parser::LexedStr::new(ed, prefix).to_input(ed);
+            let tokens = input.tokens().with_extensions(names.blaze_extensions(id))
+                .with_verification(names.verification_enabled(id));
+            let parsed = parser::Reparser::top_level_item().parse(tokens);
+            use parser::{Step, SyntaxKind as K};
+            let mut steps = parsed.iter();
+            if matches!(steps.next(), Some(Step::Enter { kind: K::FN })) {
+                // Only direct FN tokens are modifiers. ATTR owns its entire token tree.
+                let mut nested = 0usize;
+                for step in steps {
+                    match step {
+                        Step::Enter { .. } => nested += 1,
+                        Step::Exit if nested == 0 => break,
+                        Step::Exit => nested -= 1,
+                        Step::Token { kind: K::FN_KW, .. } if nested == 0 => break,
+                        Step::Token { kind: K::GHOST_KW, .. } if nested == 0 => {
+                            flags = sig::with_fn_mode(flags, tc::FnMode::Spec);
+                            break;
+                        }
+                        Step::Token { .. } | Step::Error { .. } | Step::FloatSplit { .. } => {}
+                    }
+                }
+            }
+        }
         let mut qualifiers = FnQualifiers::of_flags(flags).note_lifetimes(text);
         let mut const_unstable: Option<Unstable> = None;
         let mut allow_const_fn_unstable = OwnedVec::new_in(alloc);
@@ -9685,14 +9750,15 @@ impl<'n> Store<'n> {
         if flags & sig::PURE != 0 {
             effect_marks.read_sig_pure();
         }
-        if let Some(row_ref) = v.fn_effect_row()? {
-            read_effect_row(v, row_ref, &mut effect_marks)?;
-        }
+        let open_effect_base = match v.fn_effect_row()? {
+            Some(row_ref) => read_effect_row(v, row_ref, &mut effect_marks)?,
+            None => None,
+        };
         if container_const {
             qualifiers.0 |= FnQualifiers::CONST.0;
         }
-        if matches!(detail, ItemDetail::Static { .. }) {
-            qualifiers.0 |= FnQualifiers::STATIC_ITEM;
+        if matches!(detail, ItemDetail::Static { .. } | ItemDetail::Const { .. }) {
+            qualifiers.0 |= FnQualifiers::INITIALIZER;
         }
         let attrs = v.list(head::ATTRS);
         for (i, &n) in v.rows(attrs)?.iter().enumerate() {
@@ -9862,6 +9928,9 @@ impl<'n> Store<'n> {
             let rec_env = Env { module, params: &ps, bounds: Bounds::Done(&bounds), self_, self_assoc: &outer.assoc, anon: &anon.0, consts: &cs, body: None };
             self.register_record_defaults(names, keys, fn_owner_lib, key, owner, &rec_env, marks, v)?;
         }
+        // Signature and attribute checks can both invalidate a parsed open row.
+        let effects = effect_marks.finish();
+        let open_effect_base = open_effect_base.filter(|_| !matches!(effects, blaze_effects::ItemRow::Malformed(_)));
         parametric.file(
             self, names, key,
             FnHead {
@@ -9880,7 +9949,8 @@ impl<'n> Store<'n> {
                 const_unstable,
                 allow_const_fn_unstable,
                 cost,
-                effects: effect_marks.finish(),
+                effects,
+                open_effect_base,
                 linear_type_params,
                 consumes_params,
                 param_views,
@@ -10339,17 +10409,38 @@ pub fn p(q: fn(&u8) -> &u8) {}
     }
 
     #[test]
+    fn invalid_open_effect_row_preserves_only_the_error_in_the_head_record() {
+        use crate::front2::head_record::{self, Head, HeadAt};
+        use blaze_effects::{ItemRow, MarkError};
+
+        let (names, sized, frame) = world_of("fn f() / {device, block, ..e} {}");
+        let mut store = Store::new(sized, frame, a());
+        let (want, key) = free("f")(names);
+        crate::must_ok(store.ensure(names, &mut Keys::new_in(a()), want), "lower malformed row");
+        let head = crate::must_some(store.fns.get(&key), "function head");
+        assert_eq!(head.effects, ItemRow::Malformed(MarkError::DeviceHostEffect));
+        assert_eq!(head.open_effect_base, None);
+        let record = crate::must_ok(head_record::from_store(&store, HeadAt::Fn(key)), "function record");
+        let bytes = crate::must_ok(head_record::encode(record, store.tys.view(), a()), "encode head");
+        let opened = crate::must_ok(head_record::decode(&bytes, Some(head.text), &store.tys, a()), "decode head");
+        assert!(matches!(&opened, Head::Fn { head: back, .. }
+            if back.effects == head.effects && back.open_effect_base.is_none()));
+    }
+
+    #[test]
     fn verification_modes_reach_signatures_and_round_trip_through_head_records() {
         use crate::front2::head_record::{self, Head, HeadAt};
         use blaze_typeck::FnMode;
 
         let (names, sized, frame) = world_of("#![feature(blaze_verify)]
-            spec fn model() -> bool { true }
+            #[cfg_attr(any(), marker(fn))]
+            ghost fn model() -> bool { true }
+            spec fn legacy_model() -> bool { true }
             proof fn lemma() {}
             fn run() {}");
         let mut store = Store::new(sized, frame, a());
         let mut keys = Keys::new_in(a());
-        for (name, mode) in [("model", FnMode::Spec), ("lemma", FnMode::Proof), ("run", FnMode::Exec)] {
+        for (name, mode) in [("model", FnMode::Spec), ("legacy_model", FnMode::Spec), ("lemma", FnMode::Proof), ("run", FnMode::Exec)] {
             let (want, key) = free(name)(names);
             store.ensure(names, &mut keys, want).unwrap_or_else(|e| panic!("ensure {name}: {e:?}"));
             let head = crate::must_some(store.fns.get(&key), "function head");
@@ -11289,7 +11380,7 @@ type Actor = { ..Transform, hp: u32 = 100 };
 type Boss = { ..Actor, ..Combat, hp: u32 = 200, shield: u32 = 15 };
 
 fn take_flat(r: { hp: u32, scale: i32, x: i32, y: i32 }) -> i32 {
-    r.x + r.y + r.scale + r.hp as i32
+    if r.hp == 100 { r.x + r.y + r.scale + 100 } else { 0 }
 }
 
 fn take_transform(t: Transform) -> i32 {
@@ -11302,9 +11393,8 @@ pub extern \"C\" fn main() -> i32 {
     let b: Boss = { y: 5 };
     // take_flat(a) = 10 + 0 + 1 + 100 = 111
     // take_transform(b) = 0 + 5 + 1 = 6
-    // b.atk (10) + b.shield (15) = 25
-    // b.hp (200) -> use delta (b.hp - 180 = 20) so total fits in exit status u8: 111 + 6 + 25 + 20 = 162
-    take_flat(a) + take_transform(b) + (b.atk + b.shield + (b.hp - 180)) as i32
+    // Check the unsigned defaults independently of the signed score.
+    if b.atk == 10 && b.shield == 15 && b.hp == 200 { take_flat(a) + take_transform(b) + 45 } else { 0 }
 }
 ");
         assert_eq!(spread_ok.as_ref().copied().map_err(|msg| msg.0.as_str()), Ok(162));
@@ -11331,7 +11421,7 @@ type RequiredHp = { ..Actor, hp: u32, tag: u8 = 7 };
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let r: RequiredHp = { hp: 34 };
-    r.x + r.y + r.scale + r.hp as i32 + r.tag as i32
+    if r.hp == 34 && r.tag == 7 { r.x + r.y + r.scale + 41 } else { 0 }
 }
 ");
         assert_eq!(cleared_ok.as_ref().copied().map_err(|msg| msg.0.as_str()), Ok(42));
@@ -11341,10 +11431,10 @@ pub extern \"C\" fn main() -> i32 {
         //    `{ transform: { x: 10, ..base.transform }, ..base }`, `{ transform: { x: 7 }, ..base }`.
         let nested_ok = run_src("
 type Transform = { x: i32 = 0, y: i32 = 0, scale: i32 = 1 };
-type Entity = { transform: Transform = { x: 0, y: 0, scale: 1 }, hp: u32 = 100 };
+type Entity = { transform: Transform = { x: 0, y: 0, scale: 1 }, hp: i32 = 100 };
 
 fn score(e: Entity) -> i32 {
-    e.transform.x + e.transform.y + e.transform.scale + e.hp as i32
+    e.transform.x + e.transform.y + e.transform.scale + e.hp
 }
 
 #[unsafe(no_mangle)]
@@ -11806,29 +11896,30 @@ impl<T> Copy for *mut T {}
         let ok = run_src("
 #[blaze::immovable]
 struct Doc {
-    buf: u32,
-    ptr: *const u32,
+    buf: i32,
+    ptr: *const i32,
 }
 
-fn init_doc(dst: &out Doc, v: u32) {
-    *dst = Doc { buf: v, ptr: 0 as *const u32 };
-    let p: *const u32 = &(*dst).buf as *const u32;
+fn init_doc(dst: &out Doc, v: i32) {
+    *dst = Doc { buf: v, ptr: &raw const v };
+    let p: *const i32 = &raw const (*dst).buf;
     (*dst).ptr = p;
 }
 
-fn read_doc(d: &Doc) -> u32 {
-    let same = (d.ptr as usize) == (&d.buf as *const u32 as usize);
+fn read_doc(d: &Doc) -> i32 {
+    let same = d.ptr == &raw const d.buf;
     if same { d.buf } else { 0 }
 }
 
-fn bump_doc(d: &mut Doc, delta: u32) {
+fn bump_doc(d: &mut Doc, delta: i32) {
     d.buf = d.buf + delta;
 }
 
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
-    let mut a = Doc { buf: 10, ptr: 0 as *const u32 };
-    a.ptr = &a.buf as *const u32;
+    let initial = 10;
+    let mut a = Doc { buf: initial, ptr: &raw const initial };
+    a.ptr = &raw const a.buf;
     bump_doc(&mut a, 5);
     let r1 = read_doc(&a);
 
@@ -11838,7 +11929,7 @@ pub extern \"C\" fn main() -> i32 {
     let r2 = read_doc(&b);
 
     let Doc { buf, ptr: _ } = a;
-    (r1 + r2 + buf) as i32
+    r1 + r2 + buf
 }
 ");
         // r1 = 15, r2 = 27, buf = 15 => 57
@@ -11847,13 +11938,13 @@ pub extern \"C\" fn main() -> i32 {
         // 2a. Moving an initialized `#[blaze::immovable]` local via `let y = x;` MUST FAIL.
         let err_let = run_src("
 #[blaze::immovable]
-struct Doc { val: u32 }
+struct Doc { val: i32 }
 
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let x = Doc { val: 1 };
     let y = x;
-    y.val as i32
+    y.val
 }
 ");
         let err_let_msg = crate::must_err(err_let, "`let y = x` on immovable must fail");
@@ -11866,14 +11957,14 @@ pub extern \"C\" fn main() -> i32 {
         // 2b. Passing `#[blaze::immovable]` by value `consume(x)` MUST FAIL.
         let err_call = run_src("
 #[blaze::immovable]
-struct Doc { val: u32 }
+struct Doc { val: i32 }
 
-fn consume(d: Doc) -> u32 { d.val }
+fn consume(d: Doc) -> i32 { d.val }
 
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let x = Doc { val: 2 };
-    consume(x) as i32
+    consume(x)
 }
 ");
         let err_call_msg = crate::must_err(err_call, "`consume(x)` on immovable must fail");
@@ -11886,7 +11977,7 @@ pub extern \"C\" fn main() -> i32 {
         // 2c. Returning an initialized `#[blaze::immovable]` local `return x;` MUST FAIL.
         let err_ret = run_src("
 #[blaze::immovable]
-struct Doc { val: u32 }
+struct Doc { val: i32 }
 
 fn bad_make() -> Doc {
     let x = Doc { val: 3 };
@@ -11896,7 +11987,7 @@ fn bad_make() -> Doc {
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let d = bad_make();
-    d.val as i32
+    d.val
 }
 ");
         let err_ret_msg = crate::must_err(err_ret, "`return x` on immovable must fail");
@@ -11909,15 +12000,15 @@ pub extern \"C\" fn main() -> i32 {
         // 3. Auto-propagation: wrapping `Doc` inside `Outer` makes `Outer` immovable too!
         let err_outer = run_src("
 #[blaze::immovable]
-struct Doc { val: u32 }
+struct Doc { val: i32 }
 
-struct Outer { inner: Doc, tag: u32 }
+struct Outer { inner: Doc, tag: i32 }
 
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let o = Outer { inner: Doc { val: 4 }, tag: 9 };
     let o2 = o;
-    (o2.inner.val + o2.tag) as i32
+    o2.inner.val + o2.tag
 }
 ");
         let err_outer_msg = crate::must_err(err_outer, "moving wrapper struct containing immovable field must fail");
@@ -11930,14 +12021,14 @@ pub extern \"C\" fn main() -> i32 {
         // 4. `#[blaze::immovable]` + `impl Copy` MUST be rejected!
         let err_copy = run_src("
 #[blaze::immovable]
-struct BadCopy { val: u32 }
+struct BadCopy { val: i32 }
 
 impl Copy for BadCopy {}
 
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let x = BadCopy { val: 1 };
-    x.val as i32
+    x.val
 }
 ");
         let err_copy_msg = crate::must_err(err_copy, "`Copy` on `#[blaze::immovable]` must be rejected");
@@ -11954,14 +12045,14 @@ mod mem {
 }
 
 #[blaze::immovable]
-struct Doc { val: u32 }
+struct Doc { val: i32 }
 
 #[unsafe(no_mangle)]
 pub extern \"C\" fn main() -> i32 {
     let mut a = Doc { val: 1 };
     let mut b = Doc { val: 2 };
     mem::swap(&mut a, &mut b);
-    a.val as i32
+    a.val
 }
 ");
         let err_swap_msg = crate::must_err(err_swap, "`mem::swap` on immovable `&mut` must fail");

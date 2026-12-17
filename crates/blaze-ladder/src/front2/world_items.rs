@@ -28,7 +28,7 @@ use super::index::Index;
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::langs::{lang_name, trait_lang};
 use super::spell::{Spelling, Unspelled};
-use super::types::SelfTy;
+use super::types::{Heads, SelfTy};
 use super::source::NamesSource;
 use crate::resolve::{Paths, ResolveError};
 
@@ -51,6 +51,8 @@ pub enum Fill {
     /// A callee whose return signature contains `_` (`-> _`, `-> Option<_>`, `-> Result<T, _>`)
     /// and whose body must be checked first to infer its concrete return type.
     InferredOutput(ItemKey),
+    /// Evaluate a free or ground associated scalar between checks.
+    ConstValue(LibKey),
     /// A `where const { COND }` condition (`cond`, ground-args digest) whose truth value must
     /// be evaluated at the ground arguments queued in `Store::where_const_pending`.
     ConstHolds(ItemKey, u64),
@@ -645,7 +647,7 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
         let made = match fill {
             Fill::Impls(trait_, shape, seen) => trait_question(self.names, &mut heads, b, trait_, shape, seen, BuildOrder::AsAsked),
             Fill::Inherent(shape, name) => inherent_question(self.names, &mut heads, b, shape, name, BuildOrder::AsAsked),
-            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstHolds(..) | Fill::DefineOpaque(_) | Fill::OwnerBody(_) => return self.fill(fill),
+            Fill::Store(_) | Fill::InferredOutput(_) | Fill::ConstValue(_) | Fill::ConstHolds(..) | Fill::DefineOpaque(_) | Fill::OwnerBody(_) => return self.fill(fill),
         };
         // Under the one ask, an import its question met refused is the question's gap.
         if let Some(refused) = self.store.asks.take_refused() {
@@ -807,7 +809,23 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     // Reads::fn_facts resolves fn_sig first, including lazy imports. Constructors
     // have a signature but no source parameter column.
     fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
-        Ok(self.store.fns.get(&item).map(|head| head.input_names.as_slice()))
+        Ok(self.store.fns.get(&item).map(|head| head.front_function().fn_param_names()))
+    }
+    fn fn_effect_row(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_ty::effect_ty::EffectRow>> {
+        let Some(head) = self.store.fns.get(&item) else { return Ok(None) };
+        // Typeck selects the call policy from the body edition. The bound
+        // belongs to the defining module, including for methods and locals.
+        let Some(callee) = super::const_fn_fact::unit_config(self.names, head.module) else {
+            return self.gap(Gap::Fill(FillError::NoDetail(head.module)));
+        };
+        // Legacy bodies skip check_effect_rows in typeck. Keep the same
+        // guarantee for recursive calls as for calls from another item.
+        Ok(Some(callee.callee_effect_row(head.front_function())))
+    }
+    fn fn_using_caps(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_air::const_eval_seam::ConstUsingCaps>> {
+        // Both World tracking flags stay false. An absent row or withheld
+        // unsafe-call proof must never be read as a known empty summary.
+        Ok(self.store.fns.get(&item).and_then(|head| head.front_function().const_using_caps()))
     }
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
         self.again(|| self.predicates_once(item))
@@ -857,8 +875,35 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn lang_path(&self, _: Seal, item: LangItem) -> Fetch<Option<Def>> {
         self.again(|| self.lang_path_once(item))
     }
+    fn const_(&self, _: Seal, item: ItemKey) -> Fetch<Option<()>> {
+        // Reads::attrs has already demanded the head. Never evaluate an
+        // initializer to discover its identity while checking its own body.
+        Ok(self.store.fns.get(&item).and_then(|head| head.front_function().const_()))
+    }
     fn const_value(&self, _: Seal, item: ItemKey) -> Fetch<Option<u64>> {
-        self.gap(Gap::BodyRecord(tc::Question::Const(item)))
+        let key = if let Some(key) = self.keys.library_in(self.names, item) {
+            key
+        } else if let Some(Origin::Member { kind: MemberKind::Const, .. }) = self.keys.origin(item) {
+            let head = self.fn_row(item)?;
+            // Trait selection and generic substitution require arguments that
+            // this item-only question cannot supply. A ground impl constant
+            // already has its own checker key. Preserve it through eval_len.
+            if head.parent != 0 || !head.has_body {
+                return Ok(None);
+            }
+            super::anon::body_need_key(item)
+        } else {
+            return self.gap(Gap::BodyRecord(tc::Question::Const(item)));
+        };
+        // Match domains use the scalar's own-width bit pattern, including
+        // signed values. Wider values remain intact in Maps for consteval.
+        match self.store.maps.const_bits(key) {
+            Some(bits) => match u64::try_from(bits) {
+                Ok(value) => Ok(Some(value)),
+                Err(_) => Ok(None),
+            },
+            None => self.fill(Fill::ConstValue(key)),
+        }
     }
     fn opaque_hidden(&self, _: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
         self.opaque_hidden_once(item)
@@ -1554,7 +1599,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         if let Some(f) = self.store.fns.get(&item) {
             let mut attrs = super::fn_attrs::fn_type_attrs(f);
-            if f.qualifiers.is_const() || f.qualifiers.is_static_item() || self.store.statics.contains_key(&item) {
+            if f.qualifiers.is_const() || f.qualifiers.is_initializer() {
                 attrs = TypeAttrs(attrs.0 | TypeAttrs::CONST_BODY);
             }
             if f.qualifiers.do_not_const_check() {

@@ -3442,7 +3442,7 @@ fn collect_closure_rows<'n, S: NamesSource<'n>>(
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| Why::Unsupported("closure ordinal out of range", blaze_surface::Range::new(0, 0)))?;
             let mut marks = blaze_effects::MarksReader::for_edition(edition);
-            super::heads::read_effect_row(&view, view.effect_row(index)?, &mut marks)?;
+            let _ = super::heads::read_effect_row(&view, view.effect_row(index)?, &mut marks)?;
             rows.insert(EffectInst::closure(body.owner, ordinal), marks.finish());
         }
     }

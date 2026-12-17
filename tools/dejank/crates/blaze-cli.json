@@ -178,8 +178,8 @@
       "pr": 4034,
       "lane": "H152",
       "severity": "P1",
-      "summary": "Wire #3963 include_reads sidecars across native module compilation/lookup, wire #3966 TestCompletion/PanicPayload decoding in jit_test_runner/test_drive, and sweep non-HC12 #[allow(]",
-      "mechanism": "Captured compile-time file reads (including negative lookups) via thread-safe NativeReads/ReadSet across Checkout Package/Workspace/External scopes and script_files_digest_with_reads pre-scans in native_module_compile.rs with symlink-hardened checkout reads, pre-publish TOCTOU validation, atomic include-reads sidecar publication, and atomic stale-directory exchange on macOS/Linux; wired verify_sidecar stale-vs-corrupt invalidation into probe_script, ensure_proc_macro_dep, macros.rs, engine_scripts.rs, proc_runner.rs, and script_modules.rs while keeping corrupt/symlink/unreadable sidecars fatal; migrated jit_test_runner.rs to structured TestCompletion/PanicPayload (Option<String> + truncated + PrematureExit) and wired test_drive.rs with typed CompletionProtocol (LegacyUnwind/CompletionV1), bounded COMPLETION_FRAME_MAX decoding, Seatbelt bare-path separation, and missing-payload handling (keeping WRAPPED_ENTRIES = false until guest test entries emit __blaze_test_return_v1/__blaze_test_panic_v1 and Linux UnwoundChannel reads full frames); removed the 5 remaining non-HC12 #[allow(] attributes in ci_command.rs, engine_pool.rs, native_image.rs, store/plain_place.rs, and units.rs.",
+      "summary": "Wire #3963 include_reads sidecars across native module compilation/lookup, wire #3966 TestCompletion/PanicPayload decoding in jit_test_runner/test_drive, and sweep non-HC12 lint allowance",
+      "mechanism": "Captured compile-time file reads (including negative lookups) via thread-safe NativeReads/ReadSet across Checkout Package/Workspace/External scopes and script_files_digest_with_reads pre-scans in native_module_compile.rs with symlink-hardened checkout reads, pre-publish TOCTOU validation, atomic include-reads sidecar publication, and atomic stale-directory exchange on macOS/Linux; wired verify_sidecar stale-vs-corrupt invalidation into probe_script, ensure_proc_macro_dep, macros.rs, engine_scripts.rs, proc_runner.rs, and script_modules.rs while keeping corrupt/symlink/unreadable sidecars fatal; migrated jit_test_runner.rs to structured TestCompletion/PanicPayload (Option<String> + truncated + PrematureExit) and wired test_drive.rs with typed CompletionProtocol (LegacyUnwind/CompletionV1), bounded COMPLETION_FRAME_MAX decoding, Seatbelt bare-path separation, and missing-payload handling (keeping WRAPPED_ENTRIES = false until guest test entries emit __blaze_test_return_v1/__blaze_test_panic_v1 and Linux UnwoundChannel reads full frames); removed the 5 remaining non-HC12 lint allowance attributes in ci_command.rs, engine_pool.rs, native_image.rs, store/plain_place.rs, and units.rs.",
       "files": [
         "crates/blaze-cli/src/ci_command.rs",
         "crates/blaze-cli/src/engine_pool.rs",
@@ -780,6 +780,24 @@
         "crates/blaze-cli/src/test_bins.rs",
         "crates/blaze-cli/src/tests/engine_expansion_heads_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H554",
+      "severity": "P1",
+      "summary": "Extract file editions, cfg planning and script synthesis into blaze-driver.",
+      "mechanism": "Keep denied async declarations as hard edition errors, preserve const witnesses, and key unit outputs by the default effect bound.",
+      "files": [
+        "crates/blaze-cli/Cargo.toml",
+        "crates/blaze-cli/src/engine_bodies.rs",
+        "crates/blaze-cli/src/engine_head_notes.rs",
+        "crates/blaze-cli/src/engine_plan_cfg.rs",
+        "crates/blaze-cli/src/native_module_compile.rs",
+        "crates/blaze-cli/src/own_process.rs",
+        "crates/blaze-cli/src/single_file.rs",
+        "crates/blaze-cli/src/units.rs",
+        "crates/blaze-cli/src/work.rs"
+      ]
     }
   ],
   "open": [
@@ -817,7 +835,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942/#3963/#4014 upstream wirings, #3966 TestCompletion/PanicPayload client decoding, non-HC12 #[allow(] / Stage-0 / finite-enum wildcard / arithmetic / panic-free sweep, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986, #4034, H203), leaving live CompletionV1 activation (blocked on blaze-ladder/blaze-build guest entry callbacks + blaze-std Linux UnwoundChannel frame reading) and the HC12-owned engine_answer.rs try_encode_par migration. H268 verified the blaze-scope integration and repeated the Stage-0 sweep outside HC12. H309 kept the Rust 1.75 run iterator in blaze-cli and bounds checks with the relevant readers."
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942/#3963/#4014 upstream wirings, #3966 TestCompletion/PanicPayload client decoding, non-HC12 lint allowance / Stage-0 / finite-enum wildcard / arithmetic / panic-free sweep, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986, #4034, H203), leaving live CompletionV1 activation (blocked on blaze-ladder/blaze-build guest entry callbacks + blaze-std Linux UnwoundChannel frame reading) and the HC12-owned engine_answer.rs try_encode_par migration. H268 verified the blaze-scope integration and repeated the Stage-0 sweep outside HC12. H309 kept the Rust 1.75 run iterator in blaze-cli and bounds checks with the relevant readers."
   },
   "conclusions": [
     "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
@@ -827,7 +845,7 @@
     "H72 (#3931) closed the ExportRunner cross-crate Result propagation P1, migrated all 60 permitted BrandedAlloc::new sites to BrandedAlloc::scope, and hardened remaining CLI subcommands and build/store helpers.",
     "H98 (#3962) wired #3927 bounded print.rs token lookups, #3926 command-cached Darwin SDK tree digests into outer native/C-task/script/probe keys, #3929 try_encode_par in all non-excluded fixtures (confirming engine_answer.rs is the sole remaining encode_par caller), #3921 Plan::done() completion/error contracts across test_loop/test_drive/test_cache (closing the blaze-run open item), and ELF PT_DYNAMIC/DT_NEEDED bounds in engine_native.rs.",
     "H129 (#3986) closed the blaze-emit/rdtsc purity open item across all 7 #3942 x86-64 Space::WeakOutside effect markers and cross-host AArch64 instruction inspection, confirmed zero direct ReaderIndex/ReaderEdits callers in blaze-cli (#3958) with clean EngineError::ReaderIndex propagation, and completed a Miri-grade unsafe audit across non-HC12 blaze-cli modules (daemon/protocol.rs, names.rs, engine_names.rs, native_module_compile.rs, main.rs, plus verified proofs in engine_check/global.rs, front_load.rs, store.rs, work.rs).",
-    "H152 (#4034) closed the #3963 include_reads P1 end-to-end (thread-safe ReadSet capture, atomic include-reads sidecar publication, verify_sidecar stale-vs-corrupt invalidation, and atomic stale-directory exchange across native_module_compile.rs, macros.rs, engine_scripts.rs, proc_runner.rs, and script_modules.rs), wired #3966 TestCompletion/PanicPayload decoding and PrematureExit judging into jit_test_runner.rs and test_drive.rs (ready to flip WRAPPED_ENTRIES once blaze-ladder/blaze-build emit __blaze_test_return_v1/__blaze_test_panic_v1 and blaze-std reads full fd-4 frames on Linux), and swept the remaining 5 non-HC12 #[allow(] attributes.",
+    "H152 (#4034) closed the #3963 include_reads P1 end-to-end (thread-safe ReadSet capture, atomic include-reads sidecar publication, verify_sidecar stale-vs-corrupt invalidation, and atomic stale-directory exchange across native_module_compile.rs, macros.rs, engine_scripts.rs, proc_runner.rs, and script_modules.rs), wired #3966 TestCompletion/PanicPayload decoding and PrematureExit judging into jit_test_runner.rs and test_drive.rs (ready to flip WRAPPED_ENTRIES once blaze-ladder/blaze-build emit __blaze_test_return_v1/__blaze_test_panic_v1 and blaze-std reads full fd-4 frames on Linux), and swept the remaining 5 non-HC12 lint allowance attributes.",
     "H203 hardened inline run/test argv parsing (main.rs, test_args.rs, single_file.rs, run_line.rs), adopted #4014 SealedShardView::classify_dependency_heads and SealedShardView<DependencyHeads>::from_bytes_with in engine_check/global.rs, and completed the non-HC12 Stage-0, finite-enum wildcard, checked alignment/narrowing, and reachable panic-free sweep across 166 files while preserving CompletionProtocol::WRAPPED_ENTRIES = false.",
     "H268 audited 356 non-HC12 files through #4132 and aligned section encoding and resolver callbacks with blaze-scope #4122. CompletionProtocol::WRAPPED_ENTRIES = false remains in effect. CompletionV1 activation and the HC12-owned engine_answer.rs migration remain open.",
     "H309 hardened non-HC12 production paths by static review only. CompletionProtocol::WRAPPED_ENTRIES = false remains unchanged. No build or tests ran.",

@@ -1,5 +1,5 @@
 //! A call in a constant is answered from front2's facts (front2/const_fn_fact.rs `fn_fact`):
-//! "not a `const fn`" only for a callee whose head was read and has no `const`; a missing fact
+//! Rust rejects an unmarked callee after its head is read, while Blaze can certify purity. A missing fact
 //! is `FnKind::Missing(fact)`, which blaze-consteval refuses as the typed, pending
 //! `Refusal::FnFact` (its own test: blaze-consteval tests/fn_fact.rs, through the evaluator).
 //!
@@ -110,15 +110,20 @@ fn static_calls_a_const_fn_a_macro_declared_in_a_body() {
     assert_eq!(got, Ok(()), "a `const fn` a macro call declared in a body is const");
 }
 
-/// Control, the old form: `three()`'s head was read and has no `const`: refused as not const,
-/// naming it by path (item_shown.rs), never by a bare key.
+/// Rust requires explicit `const`, while Blaze checks the same pure function
+/// under its defining edition and admits the call in a static initializer.
 #[test]
-fn body_static_calls_a_fn_that_is_not_const() {
-    let got = build("blaze-2026.11", "fn three() -> u8 {\n    3\n}\n\nfn main() {\n    static L: u8 = three();\n    let _kept = &L;\n}\n");
+fn body_static_calls_an_unmarked_function_by_edition() {
+    let source = "fn three() -> u8 {\n    3\n}\n\nfn main() {\n    static L: u8 = three();\n    let _kept = &L;\n}\n";
+    let got = build("2024", source);
     let Err(e) = got else { panic!("a call of a fn that is not `const` in a static's initializer is an error") };
-    assert!(e.contains("which is not a `const fn`"), "refused as not const: {e}");
+    assert!(
+        e.contains(blaze_typeck::DiagCode::NonConstCall.code()) || e.contains("which is not a `const fn`"),
+        "expected non-const call refusal from the checker or evaluator: {e}"
+    );
     assert!(e.contains("three"), "the refusal names the callee by its path: {e}");
     note("not const: refused, naming three");
+    assert_eq!(build("blaze-2026.11", source), Ok(()));
 }
 
 /// Over a fresh store (no ctor rows, no signature rows): a tuple struct's ctor and an enum's

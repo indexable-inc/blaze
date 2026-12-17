@@ -338,7 +338,7 @@ impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
 
 impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_, S> {
     /// The name through the `use` items of the blocks around the pattern: a named import's
-    /// path, or a glob import's (`use E::*;` makes `A` the variant `E::A`), read by
+    /// path, or a glob import's (a glob from `E` makes `A` the variant `E::A`), read by
     /// [`super::glob_uses::by_uses`], where the rules are quoted; its shape as
     /// [`Self::value_name`] gives a module's. A refusal there is the body's, by its name.
     fn value_name_by_uses(&mut self, view: &ZirBodyView<'_>, name: &str, uses: &[blaze_zir::body::block_uses::BlockUse<'_>], locals: &[&str]) -> Option<blaze_zir::body::ValueName> {
@@ -655,7 +655,8 @@ struct BodyTypes<'b, S> {
     /// An `async fn`'s written return type (its id in the body's view) and the type its head
     /// made of it in return position ([`super::async_output`]): the coroutine's output
     /// `to_typeck` reads, never lowered again in the body's env (which has no return opaques).
-    async_ret: Option<(lf::TypeId, PTy)>,
+    /// A denied signature without a Future projection has no output type.
+    async_ret: Option<(lf::TypeId, Option<PTy>)>,
     /// The fn heads made so far (`Store::fns`): a callee's `#[rustc_legacy_const_generics]`
     /// positions ([`Types::legacy_term`]).
     legacy: &'b dyn LegacyPositions,
@@ -699,7 +700,10 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     fn ty(&mut self, view: &ZirBodyView<'_>, t: lf::TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
         if let Some((at, out)) = self.async_ret {
             if at == t {
-                return self.instantiate(out, tys);
+                return match out {
+                    Some(output) => self.instantiate(output, tys),
+                    None => tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from),
+                };
             }
         }
         let range = view.type_range(t)?;
@@ -2467,7 +2471,14 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         None => {}
     }
     let lowered = lowered.map_err(|_| BodyError::Cfg(item))?;
-    let view = lowered.view();
+    // The body converter reads the mode from the view's copy of the header.
+    // Restore the signature's erased mode here so borrow checking and code
+    // selection see the same mode as type checking, including for ghost fn.
+    let mut view = lowered.view();
+    if let Some(head) = store.fns.get(&owner) {
+        let flags = view.head.get_mut(blaze_zir::body::head::FLAGS).ok_or(BodyError::NoHead(owner))?;
+        *flags = blaze_zir::body::machine::sig::with_fn_mode(*flags, head.qualifiers.fn_mode());
+    }
     let mut findings = Vec::new_in(Global);
     // The calls whose finding is a program error ([`call_error`]): each also stays a
     // finding below, so a lowering with any other finding is refused exactly as before.
@@ -2525,7 +2536,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         return Err(BodyError::Lowered { item, findings });
     }
     // Check written bounds before local types become effect-erased FnPtr nodes.
-    let effect_edition = super::heads::effect_edition(blaze_edition);
+    let config = blaze_driver::edition::UnitDriverConfig::new(blaze_edition);
+    let effect_edition = config.effect_edition();
     if let Some((error, range)) = super::heads::pointer_row_error(&view, effect_edition).map_err(record)? {
         findings.push(BodyFinding::PointerRow { error, range });
         return Err(BodyError::Lowered { item, findings });
@@ -2539,7 +2551,13 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // ([`super::async_output`]). Both free and member bodies enter with their head made.
     let async_ret = match super::async_output::written(&view) {
         None => None,
-        Some(t) => Some((t, super::async_output::of(store, owner).ok_or(BodyError::NoHead(owner))?)),
+        Some(t) => match super::async_output::of(store, owner) {
+            Some(output) => Some((t, Some(output))),
+            // No Future projection in this denied signature. Avoid re-lowering
+            // return opaques in a body context before the coroutine diagnostic.
+            None if config.denies_async() && store.fns.contains_key(&owner) => Some((t, None)),
+            None => return Err(BodyError::NoHead(owner)),
+        },
     };
 
     // Where the body's written types are read when no block of its own is a module: a local
@@ -3170,7 +3188,7 @@ mod legacy_const_read_tests {
     fn prefix_scan_skips_body_and_finds_outer_attributes() {
         assert!(!has_legacy_const_attr_in_prefix("pub fn plain(x: u32) -> u32 { /* rustc_legacy_const_generics */ x }"));
         assert!(!has_legacy_const_attr_in_prefix("/// mentions rustc_legacy_const_generics\n#[inline]\npub fn plain(x: u32) -> u32 { let _ = \"rustc_legacy_const_generics\"; x }"));
-        assert!(!has_legacy_const_attr_in_prefix("/* /* nested rustc_legacy_const_generics */ */\n#[allow(clippy::all)]\nfn f() {}"));
+        assert!(!has_legacy_const_attr_in_prefix("/* /* nested rustc_legacy_const_generics */ */\n#[warn(clippy::all)]\nfn f() {}"));
         assert!(!has_legacy_const_attr_in_prefix("#[foo(r#type)]\nfn f() { \"rustc_legacy_const_generics\"; }"));
 
         assert!(has_legacy_const_attr_in_prefix("#[rustc_legacy_const_generics(1)]\npub fn f<const N: u32>(v: u32) -> u32 { v }"));

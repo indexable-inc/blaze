@@ -893,20 +893,37 @@ impl<P: FrontEnd> ConstWorld for FrontConsts<'_, P> {
         Ok(Some(Typed::new(view, checked, function.text, lits, self.program.code_of(i).ok_or(blaze_typeck::Missing)?)))
     }
 
-    /// A tuple constructor builds its value and a `const fn` is interpreted; every other fn is
-    /// refused by the evaluator as not `const`.
+    /// Constructors and explicit qualifiers precede caller-specific purity checks.
     fn fn_kind(&self, item: ItemKey) -> ConstFnKind {
-        let Some(i) = self.program.fn_index(item) else { return ConstFnKind::NotConst };
+        let missing = ConstFnKind::Missing(blaze_consteval::Fact::Signature);
+        let Some(i) = self.program.fn_index(item) else { return missing };
         let Some(function) = self.program.function(i) else {
             self.missing.set(Some(i));
-            return ConstFnKind::NotConst;
+            return missing;
         };
         match function.kind {
             FnKind::Ctor => {
-                self.program.ctor_of(item).map_or(ConstFnKind::NotConst, |(adt, variant)| ConstFnKind::Ctor { adt, variant })
+                self.program.ctor_of(item).map_or(missing, |(adt, variant)| ConstFnKind::Ctor { adt, variant })
             }
             FnKind::Free | FnKind::Trait(_) | FnKind::Impl(_) | FnKind::Foreign | FnKind::Const | FnKind::Static => {
                 if function.const_fn { ConstFnKind::Const } else { ConstFnKind::NotConst }
+            }
+        }
+    }
+
+    fn is_pure_consteval(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        self.program.const_eval_call_decision(caller, callee).is_some_and(|d| d.is_pure_consteval())
+    }
+
+    fn const_purity_denied(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        // The front end resolves the defining unit of each key separately.
+        // Missing edition or signature rows must surface before the machine's
+        // NotConstFn refusal can be reported as a user error.
+        match self.program.const_eval_call_decision(caller, callee) {
+            Some(decision) => decision.const_purity_denied(),
+            None => {
+                self.missing.set(self.program.fn_index(callee).or_else(|| self.program.fn_index(caller)));
+                true
             }
         }
     }
@@ -4437,6 +4454,9 @@ mod missing_record_retry_tests {
     impl FrontEnd for LazyMissingFront<'_> {
         fn fn_count(&self) -> usize { FrontEnd::fn_count(&self.inner) }
         fn function(&self, i: usize) -> Option<FnFacts<'_>> { FrontEnd::function(&self.inner, i) }
+        fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+            FrontEnd::const_eval_call_decision(&self.inner, caller, callee)
+        }
         fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> { FrontEnd::fn_sig_meta(&self.inner, key) }
         fn fn_abi(&self, key: ItemKey) -> Option<Abi> { FrontEnd::fn_abi(&self.inner, key) }
         fn entry(&self) -> Option<usize> { FrontEnd::entry(&self.inner) }
@@ -4587,7 +4607,7 @@ trait Sized {}
 #[lang = \"copy\"]
 trait Copy {}
 
-struct Wrap(u8);
+struct Wrap(i32);
 
 enum Tag { A, B }
 
@@ -4597,9 +4617,9 @@ pub extern \"C\" fn main() -> i32 {
     let t = Tag::B;
     let x = match t {
         Tag::A => w.0,
-        Tag::B => 2u8,
+        Tag::B => 2i32,
     };
-    x as i32
+    x
 }
 ";
 

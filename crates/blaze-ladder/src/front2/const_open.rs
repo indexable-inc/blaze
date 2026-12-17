@@ -83,7 +83,7 @@ pub(super) fn needed_first(e: &ConstFail) -> Option<LibKey> {
         ConstFail::Body { error: BodyError::Const { item, error }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*item),
         ConstFail::RequiredBody { .. } | ConstFail::Body { .. } | ConstFail::Spelling { .. } | ConstFail::Check { .. }
         | ConstFail::Diag { .. } | ConstFail::Literal { .. } | ConstFail::MissingRecord { .. } | ConstFail::UnknownIntrinsic { .. }
-        | ConstFail::Eval(..) | ConstFail::Steps { .. } | ConstFail::Nested { .. } | ConstFail::NotUsize { .. }
+        | ConstFail::Eval(..) | ConstFail::Try(..) | ConstFail::Purity { .. } | ConstFail::Steps { .. } | ConstFail::Nested { .. } | ConstFail::NotUsize { .. }
         | ConstFail::TooManyLengths { .. } | ConstFail::AdtRow { .. } | ConstFail::TraitConstNoSelf { .. }
         | ConstFail::NoImplConst { .. } | ConstFail::NoTraitConst { .. } | ConstFail::QPathType { .. }
         | ConstFail::QPathCycle { .. } | ConstFail::QPathDepth { .. } | ConstFail::QPathKey { .. }
