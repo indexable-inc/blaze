@@ -470,7 +470,7 @@ impl<'o, 'a> Stream<'o, 'a> {
         let in_macro = i < self.macro_end;
         if WAVE2 && !in_use && !in_macro {
             if let (Some(state), Some(out)) = (&mut self.wave2_state, &mut self.out) {
-                state.token(v, i, parent, out);
+                state.token(v, i, parent, out)?;
             }
         }
         if t.in_attr() {
@@ -478,7 +478,7 @@ impl<'o, 'a> Stream<'o, 'a> {
         }
         if WAVE2 && !in_macro {
             if let Some(out) = &mut self.out {
-                crate::wave2::token(self.active.1, class(t), v, i, in_use, function_end, out);
+                crate::wave2::token(self.active.1, class(t), v, i, in_use, function_end, out)?;
             }
         }
         if !in_macro && t.k == K::P(b'!') {

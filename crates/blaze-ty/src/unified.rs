@@ -5,7 +5,7 @@
 use crate::{Ty, TyListId, Tys, guarded::guard, hash, ids::ix};
 use blaze_id::{ContentId, ItemKey};
 use blaze_int::{Int, len32};
-use blaze_own::{Alloc, Erased, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, Erased, cap::Vec};
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
@@ -35,7 +35,7 @@ impl PoolTyId {
 pub struct PoolTyListId(InternId);
 
 impl PoolTyListId {
-    pub const fn from_raw(raw: u32) -> Self { Self(InternId(raw)) }
+    const fn from_raw(raw: u32) -> Self { Self(InternId(raw)) }
     pub const fn raw(self) -> u32 { self.0.raw() }
     pub const fn intern_id(self) -> InternId { self.0 }
     pub fn index(self) -> usize { self.0.index() }
@@ -224,6 +224,36 @@ impl PartialEq for WordsRef<'_> {
     }
 }
 impl Eq for WordsRef<'_> {}
+
+/// A local list needs its originating Tys to resolve its members. A pooled
+/// list contains the ordered PoolTyId words directly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PoolTyList<'a> {
+    Local(TyListId),
+    Pooled(WordsRef<'a>),
+}
+
+impl PoolTyList<'_> {
+    /// Number of materialized pool words. Match Local to query the arity in Tys.
+    pub fn len(self) -> usize {
+        match self {
+            Self::Local(_) => 0,
+            Self::Pooled(words) => words.len(),
+        }
+    }
+
+    /// Whether there are no materialized pool words. Local lists always
+    /// have their storage in Tys, even when their arity is positive.
+    pub fn is_empty(self) -> bool { self.len() == 0 }
+
+    /// Get a materialized PoolTyId word. Resolve Local members via Tys.
+    pub fn get(self, i: usize) -> Option<u32> {
+        match self {
+            Self::Local(_) => None,
+            Self::Pooled(words) => words.get(i),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BytesRef<'a> {
@@ -423,14 +453,18 @@ impl<'a> InternPoolView<'a> {
         if self.tag(id.0) == Tag::TyLocal { Some(Ty(self.payload(id.0))) } else { None }
     }
 
-    pub fn ty_list_id_of(&self, id: PoolTyListId) -> Option<TyListId> {
-        if self.tag(id.0) == Tag::TyListLocal { Some(TyListId(self.payload(id.0))) } else { None }
-    }
-
-    pub fn ty_list(&self, id: PoolTyListId) -> WordsRef<'a> {
-        assert_eq!(self.tag(id.0), Tag::TyList);
-        let w = self.row(id.0);
-        w.range(1, w.len())
+    pub fn ty_list(&self, id: PoolTyListId) -> PoolTyList<'a> {
+        match self.tag(id.0) {
+            Tag::TyListLocal => PoolTyList::Local(TyListId(self.payload(id.0))),
+            Tag::TyList => {
+                let w = self.row(id.0);
+                PoolTyList::Pooled(w.range(1, w.len()))
+            }
+            Tag::TyLocal | Tag::TyPrimitive | Tag::TyNode | Tag::TyItem |
+            Tag::ConstList | Tag::MonoKey | Tag::Int | Tag::Float | Tag::Bool |
+            Tag::Bytes | Tag::Struct | Tag::Tuple | Tag::Array | Tag::FnItem |
+            Tag::Zst => panic!("expected pool type list"),
+        }
     }
 
     pub fn const_list(&self, id: ConstListId) -> WordsRef<'a> {
@@ -517,6 +551,14 @@ impl<A: Allocator + Copy> Drop for InternPool<A> {
     }
 }
 
+// Keep the existing infallible interning API at the allocation boundary.
+fn allocated<T>(result: Result<T, AllocFailure>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("intern pool: {error}"),
+    }
+}
+
 fn home(h: u64, capacity: usize) -> usize {
     h.truncate_to::<usize>() & (capacity - 1)
 }
@@ -546,25 +588,25 @@ impl<A: Allocator + Copy> InternPool<A> {
     pub fn extra(&self, i: usize) -> u32 { self.extra[i] }
     pub fn ty(&self, id: PoolTyId) -> PoolTyRef<'_> { self.view().ty(id) }
     pub fn ty_id_of(&self, id: PoolTyId) -> Option<Ty> { self.view().ty_id_of(id) }
-    pub fn ty_list_id_of(&self, id: PoolTyListId) -> Option<TyListId> { self.view().ty_list_id_of(id) }
-    pub fn ty_list(&self, id: PoolTyListId) -> WordsRef<'_> { self.view().ty_list(id) }
+    pub fn ty_list(&self, id: PoolTyListId) -> PoolTyList<'_> { self.view().ty_list(id) }
     pub fn const_list(&self, id: ConstListId) -> WordsRef<'_> { self.view().const_list(id) }
     pub fn const_val(&self, id: ConstValId) -> ConstValRef<'_> { self.view().const_val(id) }
     pub fn mono_key(&self, id: MonoKeyId) -> MonoKeyRef<'_> { self.view().mono_key(id) }
 
     // A power of two makes a unit-stride masked probe visit every slot.
     // Leave at least a quarter empty, including after snapshot hydration.
-    fn reindex(&mut self, items: bool) {
+    fn try_reindex(&mut self, items: bool) -> Result<(), AllocFailure> {
         let count = if items { self.items.len() } else { self.len() };
         let mut capacity = 16_usize;
         while count >= capacity - capacity / 4 {
-            let Some(next) = capacity.checked_mul(2) else { panic!("intern index capacity overflow") };
-            capacity = next;
+            capacity = capacity.checked_mul(2).ok_or(AllocFailure::CapacityOverflow {
+                what: "intern index", len: capacity, additional: capacity,
+            })?;
         }
         let alloc = self.alloc.handle();
         let mut storage = guard(Vec::<u32>::new(), alloc);
         let table = &mut storage.0;
-        with alloc = alloc { table.resize(capacity, 0); }
+        with alloc = alloc { table.try_resize(capacity, 0) }?;
         let mut i = 0;
         while i < count {
             let id = InternId(narrow(i));
@@ -577,23 +619,52 @@ impl<A: Allocator + Copy> InternPool<A> {
         }
         let previous = if items { &mut self.item_index } else { &mut self.slots };
         core::mem::swap(previous, table);
+        Ok(())
     }
 
-    fn item_idx(&mut self, item: ItemKey) -> u32 {
+    fn try_item_idx(&mut self, item: ItemKey) -> Result<u32, AllocFailure> {
         let cap = self.item_index.len();
-        if self.items.len() >= cap - cap / 4 { self.reindex(true); }
+        if self.items.len() >= cap - cap / 4 { self.try_reindex(true)?; }
         let cap = self.item_index.len();
         let mut p = home(item_hash(item), cap);
         while self.item_index[p] != 0 {
             let id = self.item_index[p] - 1;
-            if self.items[ix(id)] == item { return id; }
+            if self.items[ix(id)] == item { return Ok(id); }
             p = (p + 1) & (cap - 1);
         }
         let id = narrow(self.items.len());
         assert!(id < u32::MAX);
-        with alloc = self.alloc.handle() { self.items.push(item); }
+        let pushed = with alloc = self.alloc.handle() { self.items.try_push(item) };
+        pushed.map_err(|e| e.why)?;
         self.item_index[p] = id + 1;
-        id
+        Ok(id)
+    }
+
+    fn try_reserve_columns(&mut self, rows: usize, words: usize, items: usize) -> Result<(), AllocFailure> {
+        with alloc = self.alloc.handle() {
+            self.tags.try_reserve(rows)?;
+            self.payloads.try_reserve(rows)?;
+            self.extra.try_reserve(words)?;
+            self.items.try_reserve(items)
+        }
+    }
+
+    // Grow all columns and the probe table before staging any words.
+    // A refusal can change spare capacity but never a logical row length.
+    fn try_reserve_row(&mut self, words: usize) -> Result<(), AllocFailure> {
+        self.try_reserve_columns(1, words, 0)?;
+        let cap = self.slots.len();
+        if self.len() >= cap - cap / 4 { self.try_reindex(false)?; }
+        Ok(())
+    }
+
+    fn begin_row(&mut self, words: usize) -> u32 {
+        allocated(self.try_reserve_row(words));
+        narrow(self.extra.len())
+    }
+
+    fn inline(&mut self, tag: Tag, payload: u32) -> InternId {
+        self.finish(tag, payload)
     }
 
     // Variable rows are staged at the tail. A hit releases the staging space
@@ -605,13 +676,12 @@ impl<A: Allocator + Copy> InternPool<A> {
             panic!("intern row exceeds u32");
         }
         let cap = self.slots.len();
-        if self.len() >= cap - cap / 4 { self.reindex(false); }
-        let cap = self.slots.len();
         let inline = [payload];
         let w = if tag.inline() { WordsRef::Native(&inline) }
             else { WordsRef::Native(&self.extra[ix(payload)..]) };
-        let mut p = home(row_hash(tag, w), cap);
-        while self.slots[p] != 0 {
+        let hash = row_hash(tag, w);
+        let mut p = if cap == 0 { 0 } else { home(hash, cap) };
+        while cap != 0 && self.slots[p] != 0 {
             let id = InternId(self.slots[p] - 1);
             if self.tag(id) == tag && self.view().row(id) == w {
                 if !tag.inline() { self.extra.truncate(ix(payload)); }
@@ -629,6 +699,15 @@ impl<A: Allocator + Copy> InternPool<A> {
             if !tag.inline() { self.extra.truncate(ix(payload)); }
             panic!("invalid intern pool input for {tag:?}: {error:?}");
         }
+        // Inline rows need no staging. Reserve only on a miss and re-probe after growth.
+        if tag.inline() {
+            self.begin_row(0);
+            let new_cap = self.slots.len();
+            if new_cap != cap {
+                p = home(hash, new_cap);
+                while self.slots[p] != 0 { p = (p + 1) & (new_cap - 1); }
+            }
+        }
         with alloc = self.alloc.handle() {
             self.tags.push(tag.code());
             self.payloads.push(payload);
@@ -638,13 +717,13 @@ impl<A: Allocator + Copy> InternPool<A> {
     }
 
     fn append(&mut self, tag: Tag, words: &[u32]) -> InternId {
-        let p = narrow(self.extra.len());
+        let p = self.begin_row(words.len());
         with alloc = self.alloc.handle() { self.extra.extend_from_slice(words); }
         self.finish(tag, p)
     }
 
     pub fn intern_ty_id(&mut self, ty: crate::TyId) -> PoolTyId {
-        PoolTyId(self.finish(Tag::TyLocal, ty.index()))
+        PoolTyId(self.inline(Tag::TyLocal, ty.index()))
     }
 
     pub fn intern_ty_from_tys(&mut self, tys: &Tys<'_>, ty: crate::TyId) -> PoolTyId {
@@ -653,7 +732,7 @@ impl<A: Allocator + Copy> InternPool<A> {
     }
 
     pub fn intern_ty_list_id(&mut self, list: TyListId) -> PoolTyListId {
-        PoolTyListId(self.finish(Tag::TyListLocal, list.index()))
+        PoolTyListId(self.inline(Tag::TyListLocal, list.index()))
     }
 
     pub fn intern_ty_list_from_tys(&mut self, tys: &Tys<'_>, list: TyListId) -> PoolTyListId {
@@ -670,14 +749,14 @@ impl<A: Allocator + Copy> InternPool<A> {
     }
 
     pub fn intern_ty_primitive(&mut self, code: u32) -> PoolTyId {
-        PoolTyId(self.finish(Tag::TyPrimitive, code))
+        PoolTyId(self.inline(Tag::TyPrimitive, code))
     }
 
     /// Caller-defined portable kind and scalar metadata (ABI, mutability,
     /// schema, exact bits, etc.). Put every child in children so it is remapped.
     pub fn intern_ty_node(&mut self, kind: u32, children: &[PoolTyId], data: &[u32]) -> PoolTyId {
         let list = self.intern_ty_list(children);
-        let p = narrow(self.extra.len());
+        let p = self.begin_row(3 + data.len());
         with alloc = self.alloc.handle() {
             self.extra.extend_from_slice(&[kind, list.raw(), narrow(data.len())]);
             self.extra.extend_from_slice(data);
@@ -687,12 +766,14 @@ impl<A: Allocator + Copy> InternPool<A> {
 
     pub fn intern_ty_item(&mut self, item: ItemKey, args: &[PoolTyId]) -> PoolTyId {
         let list = self.intern_ty_list(args);
-        let idx = self.item_idx(item);
-        PoolTyId(self.append(Tag::TyItem, &[idx, list.raw()]))
+        let p = self.begin_row(2);
+        let idx = allocated(self.try_item_idx(item));
+        with alloc = self.alloc.handle() { self.extra.extend_from_slice(&[idx, list.raw()]); }
+        PoolTyId(self.finish(Tag::TyItem, p))
     }
 
     pub fn intern_ty_list(&mut self, types: &[PoolTyId]) -> PoolTyListId {
-        let p = narrow(self.extra.len());
+        let p = self.begin_row(1 + types.len());
         with alloc = self.alloc.handle() {
             self.extra.push(narrow(types.len()));
             let mut i = 0;
@@ -705,7 +786,7 @@ impl<A: Allocator + Copy> InternPool<A> {
     }
 
     pub fn intern_const_list(&mut self, values: &[ConstValId]) -> ConstListId {
-        let p = narrow(self.extra.len());
+        let p = self.begin_row(1 + values.len());
         with alloc = self.alloc.handle() {
             self.extra.push(narrow(values.len()));
             let mut i = 0;
@@ -735,7 +816,7 @@ impl<A: Allocator + Copy> InternPool<A> {
     }
 
     pub fn intern_bytes(&mut self, ty: PoolTyId, bytes: &[u8]) -> ConstValId {
-        let p = narrow(self.extra.len());
+        let p = self.begin_row(2 + bytes.len().div_ceil(4));
         with alloc = self.alloc.handle() {
             self.extra.extend_from_slice(&[ty.raw(), narrow(bytes.len())]);
             let mut i = 0;
@@ -767,7 +848,7 @@ impl<A: Allocator + Copy> InternPool<A> {
     }
 
     pub fn intern_zst(&mut self, ty: PoolTyId) -> ConstValId {
-        ConstValId(self.finish(Tag::Zst, ty.raw()))
+        ConstValId(self.inline(Tag::Zst, ty.raw()))
     }
 
     pub fn intern_mono_key(&mut self, item: ItemKey, tys: TyListId, consts: ConstListId) -> MonoKeyId {
@@ -788,8 +869,8 @@ impl<A: Allocator + Copy> InternPool<A> {
     }
 
     fn mono(&mut self, item: ItemKey, tys: PoolTyListId, consts: ConstListId, bits: &[u32]) -> MonoKeyId {
-        let idx = self.item_idx(item);
-        let p = narrow(self.extra.len());
+        let p = self.begin_row(4 + bits.len());
+        let idx = allocated(self.try_item_idx(item));
         with alloc = self.alloc.handle() {
             self.extra.extend_from_slice(&[idx, tys.raw(), consts.raw(), narrow(bits.len())]);
             self.extra.extend_from_slice(bits);
@@ -960,6 +1041,7 @@ impl<'a> InternPoolView<'a> {
 impl<A: Allocator + Copy> InternPool<A> {
     fn copy_columns(view: InternPoolView<'_>, alloc: A) -> Self {
         let mut pool = Self::new_in(alloc);
+        allocated(pool.try_reserve_columns(view.len(), view.extra.len(), view.item_count()));
         with alloc = pool.alloc.handle() {
             pool.tags.extend_from_slice(view.tags);
             let mut i = 0;
@@ -983,8 +1065,8 @@ impl<A: Allocator + Copy> InternPool<A> {
 
     pub fn from_snapshot(view: InternPoolView<'_>, alloc: A) -> Self {
         let mut pool = Self::copy_columns(view, alloc);
-        if !pool.is_empty() { pool.reindex(false); }
-        if !pool.items.is_empty() { pool.reindex(true); }
+        if !pool.is_empty() { allocated(pool.try_reindex(false)); }
+        if !pool.items.is_empty() { allocated(pool.try_reindex(true)); }
         pool
     }
 }
@@ -1198,11 +1280,62 @@ impl<A: Allocator + Copy> InternPool<A> {
 mod tests {
     use super::{
         Allocator, ConstListId, ConstValId, ConstValRef, ContentId, DOMAIN, InternPool, InternPoolView,
-        ItemKey, MonoKeyId, MonoKeyRef, PoolSnapshotError, PoolTyId, PoolTyListId, PoolTyRef,
+        ItemKey, MonoKeyId, MonoKeyRef, PoolSnapshotError, PoolTyId, PoolTyList, PoolTyListId, PoolTyRef,
         SnapshotError, Tag, Ty, TyListId, Tys, WordsRef, home, item_hash, ix, put_word, read_word, row_hash,
     };
     use crate::{FloatTy, IntTy, UintTy};
-    use blaze_own::testing::heap;
+    use blaze_own::testing::{FailAt, heap};
+
+    #[test]
+    fn refusal_does_not_publish_a_partial_row_or_item() {
+        let alloc = heap().alloc();
+        // Tag, payload, extra and probe table each grow on the first list.
+        for event in 0..4 {
+            let fail = FailAt::at(alloc, event);
+            let mut pool = InternPool::new_in(&fail);
+            assert!(pool.try_reserve_row(1).is_err());
+            assert!(pool.tags.is_empty() && pool.payloads.is_empty() && pool.extra.is_empty());
+            let list = pool.intern_ty_list(&[]);
+            assert_eq!(list.raw(), 0);
+            assert_eq!(pool.intern_ty_list(&[]), list);
+            assert_eq!(pool.extra.len(), 1);
+        }
+        let item = ItemKey(ContentId([9; 32]));
+        for event in 0..2 {
+            let fail = FailAt::at(alloc, event);
+            let mut pool = InternPool::new_in(&fail);
+            assert!(pool.try_item_idx(item).is_err());
+            assert_eq!(pool.item_count(), 0);
+            assert_eq!(pool.try_item_idx(item), Ok(0));
+            assert_eq!(pool.try_item_idx(item), Ok(0));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected pool type list")]
+    fn ty_list_rejects_a_const_list_with_the_same_layout() {
+        let mut pool = InternPool::new_in(heap().alloc());
+        let constants = pool.intern_const_list(&[]);
+        let _ = pool.ty_list(PoolTyListId::from_raw(constants.raw()));
+    }
+
+    #[test]
+    fn local_list_survives_mono_key_remapping() -> Result<(), PoolSnapshotError> {
+        let alloc = heap().alloc();
+        let mut tys = Tys::new_in(alloc);
+        let list = tys.intern_ty_slice(&[Ty::BOOL]);
+        let mut pool = InternPool::new_in(alloc);
+        let local = pool.intern_ty_list_id(list);
+        assert_eq!(pool.ty_list(local), PoolTyList::Local(list));
+        let args = pool.intern_const_list(&[]);
+        let key = pool.intern_mono_key(ItemKey(ContentId([7; 32])), list, args);
+        let (image, map) = pool.encode_snapshot_with_remap(alloc);
+        let view = InternPoolView::from_bytes(&image)?;
+        let mapped = map.get(key.index()).ok_or(SnapshotError::Reference)?;
+        let mono = view.mono_key(MonoKeyId(*mapped));
+        assert_eq!(view.ty_list(mono.ty_list), PoolTyList::Local(list));
+        Ok(())
+    }
 
     #[test]
     fn mono_key_equality_never_drops_a_partial_word() {
@@ -1382,7 +1515,7 @@ mod tests {
                 key[..4].copy_from_slice(&code.to_le_bytes());
                 let item = ItemKey(ContentId(key));
                 if items < 16 && home(item_hash(item), 32) == 31 {
-                    assert_eq!(pool.item_idx(item), items);
+                    assert_eq!(pool.try_item_idx(item), Ok(items));
                     items += 1;
                 }
                 if rows == 16 && items == 16 { break; }
@@ -1403,7 +1536,7 @@ mod tests {
         let canonical = MonoKeyId(map[mono.index()]);
         let key = view.mono_key(canonical);
         assert_ne!(key.ty_list.raw(), key.const_list.raw());
-        assert!(view.ty_list(key.ty_list).is_empty());
+        assert_eq!(view.ty_list(key.ty_list), PoolTyList::Pooled(WordsRef::Native(&[])));
         assert!(view.const_list(key.const_list).is_empty());
         let mut restored = InternPool::from_snapshot(view, alloc);
         assert_eq!(restored.intern_mono_key_pooled(item, &[], &[], &[]), canonical);

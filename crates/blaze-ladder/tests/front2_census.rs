@@ -390,13 +390,21 @@ fn container_head(r: &mut Records<'_, '_>, lib: blaze_id::ItemKey, is_trait: boo
     Ok(())
 }
 
+fn census_env(key: &str) -> Option<String> {
+    match std::env::var(key) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error @ std::env::VarError::NotUnicode(_)) => panic!("{key}: {error}"),
+    }
+}
+
 #[test]
 fn census_with_the_world() {
     let start = Instant::now();
-    let want = std::env::var("FRONT2_CENSUS_CRATE").ok();
-    let cap: usize = std::env::var("FRONT2_CENSUS_CAP").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
-    let secs: u64 = std::env::var("FRONT2_CENSUS_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600);
-    let out_path = std::env::var("FRONT2_CENSUS_OUT").ok();
+    let want = census_env("FRONT2_CENSUS_CRATE");
+    let cap: usize = census_env("FRONT2_CENSUS_CAP").map_or(100_000, |s| must_ok(s.parse(), "FRONT2_CENSUS_CAP"));
+    let secs: u64 = census_env("FRONT2_CENSUS_SECS").map_or(600, |s| must_ok(s.parse(), "FRONT2_CENSUS_SECS"));
+    let out_path = census_env("FRONT2_CENSUS_OUT");
     let home = must_ok(std::env::var("HOME"), "HOME is set");
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
@@ -545,8 +553,11 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
     // table: body.rs, test `shared_records_hold_no_body_type`); a body that still meets one
     // (`Malformed/BodyTypeInRecord`) is counted in RESETS, which must read 0, and named with
     // the body checked just before it.
-    let mode = std::env::var("FRONT2_CENSUS_RECORDS").unwrap_or_else(|_| "shared".to_string());
-    let fresh = mode == "fresh";
+    let fresh = match census_env("FRONT2_CENSUS_RECORDS").as_deref() {
+        None | Some("shared") => false,
+        Some("fresh") => true,
+        Some(value) => panic!("FRONT2_CENSUS_RECORDS must be shared or fresh, got {value:?}"),
+    };
     out.push_str(&format!("records: {}\n", if fresh { "fresh per body" } else { "shared by every body" }));
     let mut resets = 0usize;
     let mut suspects: BTreeMap<String, usize> = BTreeMap::new();

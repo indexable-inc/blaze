@@ -138,6 +138,9 @@ pub(crate) fn is_map_or_set_type_name(name: &str) -> bool {
 /// Parses an unsigned integer literal (decimal/hex/octal/binary, with optional `_` and Rust
 /// integer type suffix) into `u64`.
 pub(crate) fn parse_uint_lit(raw: &str) -> Option<u64> {
+    if !raw.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
     let stripped = raw
         .strip_suffix("usize")
         .or_else(|| raw.strip_suffix("isize"))

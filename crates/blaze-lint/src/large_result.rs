@@ -16,6 +16,9 @@ use crate::{Cost, LintError, Rule, RuleSet, Scope, Template};
 
 const MAX_TYPE_DEPTH: usize = 64;
 const PAYLOAD_LIMIT: u64 = 64;
+// Text keys carry no target layout. Charge only the common lower bound
+// across 32- and 64-bit targets, independently of the host running lint.
+const WORD_BYTES: u64 = 4;
 
 pub(crate) fn record_cost(set: &RuleSet, scope: Scope, cost: &mut Cost) {
     rules::record_cost(set, scope, cost);
@@ -113,8 +116,9 @@ impl<'u> Stream<'u> {
         if i + 1 == v.len() {
             for &(scope, at) in self.errors.iter() {
                 let layout = Layout { v, scope, definitions: &self.definitions };
-                let payload = layout.definition(at, MAX_TYPE_DEPTH);
-                if payload.bytes > PAYLOAD_LIMIT || payload.errors >= 2 || payload.opaque_cause {
+                if layout.definition(at, MAX_TYPE_DEPTH).is_ok_and(|payload| {
+                    payload.bytes > PAYLOAD_LIMIT || payload.errors >= 2 || payload.opaque_cause
+                }) {
                     report(v, cands, at + 1, Template::LargeResultErr)?;
                 }
             }
@@ -235,20 +239,27 @@ struct Payload {
     bytes: u64,
     errors: u64,
     opaque_cause: bool,
+    // Longest path of type visits, including visits served by the cache.
+    used_depth: usize,
 }
 
 impl Payload {
     fn plain(bytes: u64) -> Self {
-        Self { bytes, errors: 0, opaque_cause: false }
+        Self { bytes, ..Self::default() }
     }
 }
 
 #[derive(Clone, Copy)]
 enum Definition {
     At(usize),
-    Measured(u64),
+    Measured { bytes: u64, depth: usize },
+    Measuring,
     Unknown,
 }
+
+// Neither a depth limit nor a recursive cycle proves a zero-byte layout.
+struct Incomplete;
+type Measurement = Result<Payload, Incomplete>;
 
 // Only the cached measurement changes during recursion. Keep the index
 // immutable so a recursive lookup cannot invalidate the current entry.
@@ -274,7 +285,7 @@ fn separator(v: &View<'_, '_>, at: usize, end: usize, ch: u8) -> usize {
 }
 
 impl<'u> Layout<'_, 'u, '_> {
-    fn definition(&self, at: usize, depth: usize) -> Payload {
+    fn definition(&self, at: usize, depth: usize) -> Measurement {
         let v = self.v;
         let mut open = at + 2;
         if let Some(close) = matching_angle_close(v, open) {
@@ -285,7 +296,7 @@ impl<'u> Layout<'_, 'u, '_> {
                 open = next(v, open);
             }
         }
-        let Some(end) = v.closing(open) else { return Payload::default() };
+        let Some(end) = v.closing(open) else { return Ok(Payload::default()) };
         if v.is_ident(at, "struct") {
             return self.fields(open, end, depth);
         }
@@ -297,17 +308,18 @@ impl<'u> Layout<'_, 'u, '_> {
                 continue;
             }
             if let Some(close) = v.closing(i + 1) {
-                let variant = self.fields(i + 1, close, depth);
+                let variant = self.fields(i + 1, close, depth)?;
                 result.bytes = result.bytes.max(variant.bytes);
+                result.used_depth = result.used_depth.max(variant.used_depth);
                 result.errors = result.errors.saturating_add(variant.errors);
                 result.opaque_cause |= variant.opaque_cause;
             }
             i = separator(v, i, end, b',') + 1;
         }
-        result
+        Ok(result)
     }
 
-    fn fields(&self, open: usize, end: usize, depth: usize) -> Payload {
+    fn fields(&self, open: usize, end: usize, depth: usize) -> Measurement {
         let v = self.v;
         let mut total = Payload::default();
         let mut i = open + 1;
@@ -326,26 +338,40 @@ impl<'u> Layout<'_, 'u, '_> {
             if v.punct(open, b'{') {
                 i = separator(v, i, stop, b':') + 1;
             }
-            let field = self.ty(i, stop, depth, cause);
-            total.bytes = total.bytes.saturating_add(field.bytes);
-            total.errors = total.errors.saturating_add(field.errors);
-            total.opaque_cause |= field.opaque_cause;
+            match self.ty(i, stop, depth, cause) {
+                Ok(field) => {
+                    total.bytes = total.bytes.saturating_add(field.bytes);
+                    total.used_depth = total.used_depth.max(field.used_depth);
+                    total.errors = total.errors.saturating_add(field.errors);
+                    total.opaque_cause |= field.opaque_cause;
+                }
+                // Only the uncached diagnostic root can use a partial lower
+                // bound. Its other fields may independently prove a warning.
+                Err(Incomplete) if depth == MAX_TYPE_DEPTH => {}
+                Err(limit) => return Err(limit),
+            }
             i = stop + 1;
         }
-        total
+        Ok(total)
     }
 
-    fn ty(&self, mut i: usize, end: usize, depth: usize, cause: bool) -> Payload {
-        let v = self.v;
-        if i >= end || depth == 0 {
-            return Payload::default();
+    fn ty(&self, i: usize, end: usize, depth: usize, cause: bool) -> Measurement {
+        if i >= end {
+            return Ok(Payload::default());
         }
-        let depth = depth - 1;
+        let remaining = depth.checked_sub(1).ok_or(Incomplete)?;
+        let mut payload = self.ty_inner(i, end, remaining, cause)?;
+        payload.used_depth += 1;
+        Ok(payload)
+    }
+
+    fn ty_inner(&self, mut i: usize, end: usize, depth: usize, cause: bool) -> Measurement {
+        let v = self.v;
         if v.punct(i, b'&') || v.punct(i, b'*') {
             i += 1;
             i += usize::from(v.kind(i) == Some(K::Life));
             i += usize::from(matches!(v.ident(i), Some("mut" | "const" | "uniq")));
-            return pointer(v, i, end);
+            return Ok(pointer(v, i, end));
         }
         if v.punct(i, b'(') && v.closing(i) == Some(end - 1) {
             return self.fields(i, end - 1, depth);
@@ -353,15 +379,16 @@ impl<'u> Layout<'_, 'u, '_> {
         if v.punct(i, b'[') && v.closing(i) == Some(end - 1) {
             let semi = separator(v, i + 1, end - 1, b';');
             if end - semi != 3 {
-                return Payload::default();
+                return Ok(Payload::default());
             }
             let count = parse_uint_lit(v.str_at(semi + 1)).unwrap_or(0);
-            let element = self.ty(i + 1, semi, depth, cause);
-            return Payload {
+            let element = self.ty(i + 1, semi, depth, cause)?;
+            return Ok(Payload {
                 bytes: element.bytes.saturating_mul(count),
                 errors: element.errors.saturating_mul(count),
                 opaque_cause: count != 0 && element.opaque_cause,
-            };
+                used_depth: element.used_depth,
+            });
         }
         let start = i;
         if v.colons(i) {
@@ -371,12 +398,12 @@ impl<'u> Layout<'_, 'u, '_> {
             i += 3;
         }
         if i >= end {
-            return Payload::default();
+            return Ok(Payload::default());
         }
-        let Some(name) = v.path_ident(i) else { return Payload::default() };
+        let Some(name) = v.path_ident(i) else { return Ok(Payload::default()) };
         let generic = v.punct(i + 1, b'<') && v.punct(end - 1, b'>');
         if generic && matches!(name, "Box" | "Arc" | "Rc" | "NonNull") {
-            return pointer(v, i + 2, end - 1);
+            return Ok(pointer(v, i + 2, end - 1));
         }
         if generic && name == "Option" {
             // Assume a niche rather than charging a speculative extra tag.
@@ -386,40 +413,54 @@ impl<'u> Layout<'_, 'u, '_> {
         if start == i {
             let key = (self.scope, name);
             if let Some(def) = self.definitions.get(&key) {
-                let bytes = match def.get() {
-                    Definition::Unknown => 0,
-                    Definition::Measured(size) => size,
+                let (bytes, used_depth) = match def.get() {
+                    Definition::Unknown => (0, 0),
+                    Definition::Measuring => return Err(Incomplete),
+                    Definition::Measured { bytes, depth: required } => {
+                        if depth < required {
+                            return Err(Incomplete);
+                        }
+                        (bytes, required)
+                    }
                     Definition::At(at) => {
-                        // Mark in progress before descent to break by-value cycles.
-                        def.set(Definition::Unknown);
-                        let size = self.definition(at, depth).bytes;
-                        def.set(Definition::Measured(size));
-                        size
+                        // Restore the declaration on failure at every level,
+                        // so a shallower use gets its full budget.
+                        def.set(Definition::Measuring);
+                        match self.definition(at, depth) {
+                            Ok(payload) => {
+                                def.set(Definition::Measured { bytes: payload.bytes, depth: payload.used_depth });
+                                (payload.bytes, payload.used_depth)
+                            }
+                            Err(limit) => {
+                                def.set(Definition::At(at));
+                                return Err(limit);
+                            }
+                        }
                     }
                 };
-                return Payload { bytes, errors, opaque_cause: false };
+                return Ok(Payload { bytes, errors, opaque_cause: false, used_depth });
             }
         }
         let bytes = match name {
             "bool" | "u8" | "i8" | "NonZeroU8" | "NonZeroI8" => 1,
             "u16" | "i16" | "NonZeroU16" | "NonZeroI16" => 2,
             "u32" | "i32" | "f32" | "char" | "NonZeroU32" | "NonZeroI32" => 4,
-            "u64" | "i64" | "f64" | "usize" | "isize" | "NonZeroU64" | "NonZeroI64"
-            | "NonZeroUsize" | "NonZeroIsize" => 8,
+            "u64" | "i64" | "f64" | "NonZeroU64" | "NonZeroI64" => 8,
+            "usize" | "isize" | "NonZeroUsize" | "NonZeroIsize" => WORD_BYTES,
             "u128" | "i128" | "NonZeroU128" | "NonZeroI128" => 16,
-            "String" | "Vec" | "PathBuf" => 24,
+            "String" | "Vec" | "PathBuf" => 3 * WORD_BYTES,
             // Reserve six words for an unresolved error, none for unrelated unknowns.
-            other => if error_name(other) { 48 } else { 0 },
+            other => if error_name(other) { 6 * WORD_BYTES } else { 0 },
         };
         // A named inline cause may dominate the enum even when the item's
         // tokens do not include the definition needed to measure it.
-        Payload { bytes, errors, opaque_cause: cause && errors != 0 }
+        Ok(Payload { bytes, errors, opaque_cause: cause && errors != 0, used_depth: 0 })
     }
 }
 
 fn pointer(v: &View<'_, '_>, i: usize, end: usize) -> Payload {
     let slice = v.punct(i, b'[') && separator(v, i + 1, end - 1, b';') == end - 1;
-    Payload::plain(if slice || matches!(v.ident(i), Some("str" | "dyn")) { 16 } else { 8 })
+    Payload::plain(if slice || matches!(v.ident(i), Some("str" | "dyn")) { 2 * WORD_BYTES } else { WORD_BYTES })
 }
 
 #[cfg(test)]
@@ -457,4 +498,43 @@ fn malformed_angles_stop_at_the_field_boundary() {
     assert!(found(rule, "enum SmallError { A(Foo<<<<<<) }", FILE).is_empty());
     let src = "#[blaze::reflect] enum BigError { A(Pair<fn() -> T, U>, [u8; 65]) }";
     assert_eq!(found(rule, src, FILE).len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn cached_layouts_respect_depth_in_either_declaration_order() {
+    use core::fmt::Write;
+    use crate::rules::tests::{FILE, found};
+    let shallow = "enum ShallowErr { A(Outer) } ";
+    for (before, after) in [(shallow, ""), ("", shallow)] {
+        // Outer -> Big -> array -> u8 takes four visits. Try one short and an exact fit.
+        for remaining in [3, 4] {
+            let mut text = blaze_own::FixedString::<1024>::new();
+            assert!(text.write_str("struct Big([u8; 65]); struct Outer(Big); ").is_ok());
+            assert!(text.write_str(before).is_ok());
+            assert!(text.write_str("enum DeepErr { A(").is_ok());
+            for _ in remaining..MAX_TYPE_DEPTH {
+                assert!(text.write_str("Option<").is_ok());
+            }
+            assert!(text.write_str("Outer").is_ok());
+            for _ in remaining..MAX_TYPE_DEPTH {
+                assert!(text.write_str(">").is_ok());
+            }
+            assert!(text.write_str(") } ").is_ok());
+            assert!(text.write_str(after).is_ok());
+            let hits = found(Rule::LargeResultErr, &text, FILE);
+            assert_eq!(hits.len(), 1 + usize::from(remaining == 4));
+            assert!(hits.iter().any(|hit| hit.1 == "ShallowErr"));
+            assert_eq!(hits.iter().any(|hit| hit.1 == "DeepErr"), remaining == 4);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn word_costs_use_the_smallest_supported_layout() {
+    use crate::rules::tests::{FILE, found};
+    let rule = Rule::LargeResultErr;
+    assert!(found(rule, "enum ReadErr { A([usize; 9]), B([&str; 8]), C([Box<u8>; 16]) }", FILE).is_empty());
+    assert_eq!(found(rule, "enum ReadErr { A([usize; 17]) }", FILE).len(), 1);
 }

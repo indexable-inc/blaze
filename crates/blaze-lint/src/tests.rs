@@ -3,7 +3,7 @@
 
 use core::fmt::{Arguments, Write};
 
-use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard};
 use blaze_own::cap::{BTreeSet, String, Vec};
 use blaze_sim::{Broke, Config, Tape};
@@ -58,7 +58,7 @@ fn walk_visits_every_token_once() {
     let mut scratch = crate::Scratch::new_in(alloc);
     let mut out = Findings::new_in(alloc);
     let text = concat!(
-        "use api::{Used, Unused};\n",
+        "use api::{Used};\n",
         "mod m {\n",
         "    use api::{Thing, Missing};\n",
         "    fn cached_child() {}\n",
@@ -863,8 +863,8 @@ fn rule_masks_cross_every_word_boundary() {
 #[test]
 fn high_rule_bits_survive_level_keys_and_forbid() {
     use crate::{LintLevels, MarksKey};
-    assert_eq!(LintLevels::KEY_BYTES, 160);
-    assert_eq!(MarksKey::BYTES, 165);
+    assert_eq!(LintLevels::KEY_BYTES, 192);
+    assert_eq!(MarksKey::BYTES, 197);
     let rules = [
         Rule::UnboundedWithCapacity, Rule::Stage0UnsupportedStd, Rule::UnorderedMapIterInCodegen,
         Rule::UnwrapExpectInProd, Rule::UncheckedIndexInProd, Rule::ForbidUnsafeByDefault,
@@ -887,6 +887,7 @@ fn high_rule_bits_survive_level_keys_and_forbid() {
         let mut expected = [0; LintLevels::KEY_BYTES];
         expected[3 * 32 + 16 + offset / 8] = 1 << (offset % 8);
         expected[4 * 32 + 16 + offset / 8] = 1 << (offset % 8);
+        expected[5 * 32 + 16 + offset / 8] = 1 << (offset % 8);
         assert_eq!(levels.key(), expected);
     }
 }
@@ -1320,8 +1321,8 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
 #[test]
 fn lossy_map_err_denies_discarded_bindings() {
     let rule = Rule::LossyMapErr;
-    assert_eq!(rule.version(), 48);
-    assert_eq!(Rule::SwallowedErrorCause.version(), 48);
+    assert_eq!(rule.version(), 49);
+    assert_eq!(Rule::SwallowedErrorCause.version(), 49);
     assert_eq!(Rule::DiscardedError.version(), 16);
     assert_eq!(rule.id(), 135);
     assert_eq!(Template::LossyMapErr.id(), crate::TEMPLATE_BASE + rule.id());
@@ -1480,9 +1481,9 @@ fn large_result_err_finds_wide_variants_and_multiple_inline_errors() {
         ("enum ReadErr { Both(Option<crate::FillError>, DecodeErr) }", "ReadErr"),
         ("enum ReadErr { Bad(Option<[u16; 0x21]>) }", "ReadErr"),
         ("enum ReadErr { Bad([u128; 18446744073709551615], u8) }", "ReadErr"),
-        ("enum ReadErr<'a> { Bad(&'a [u8], &'a dyn Display, &'a str, String) }", "ReadErr"),
+        ("enum ReadErr<'a> { Bad(&'a [u8], &'a dyn Display, &'a str, String, [u8; 32]) }", "ReadErr"),
         ("enum ParseError { Large([u8; 128]) }", "ParseError"),
-        ("enum IoErr { Large(String, Vec<u8>, PathBuf) }", "IoErr"),
+        ("enum IoErr { Large(String, Vec<u8>, PathBuf, [u8; 32]) }", "IoErr"),
         ("enum ErrorKind { Bad { data: (u128, [u64; 7]) } }", "ErrorKind"),
         ("struct Payload([u8; 65]); enum ReadErr { Bad(Payload) }", "ReadErr"),
         ("enum ReadErr { Bad(Body) } enum Body { Data { bytes: [u32; 17] } }", "ReadErr"),
@@ -1498,6 +1499,9 @@ fn large_result_err_skips_small_payloads_indirection_and_non_errors() {
         "enum ErrorCode { Missing, Invalid, Other }",
         "enum ReadError { A(String), B(String), C(String), D(usize) }",
         "enum ReadError { Limit([u64; 8]) }",
+        "enum ReadError { Words([usize; 9]) }",
+        "enum ReadErr<'a> { Bad(&'a [u8], &'a dyn Display, &'a str, String) }",
+        "enum IoErr { Large(String, Vec<u8>, PathBuf) }",
         "enum ReadErr<'a> { Message(&'a str, usize), Other(Option<String>) }",
         "enum HeadRecordError { OpaqueOwner { error: Box<FillError> }, Decode(Box<DecodeError>) }",
         "enum ReadErr { A(Arc<FillError>), B(Rc<DecodeError>), C(NonNull<IoErr>) }",
@@ -3186,6 +3190,8 @@ enum Plant {
     RangeOffByOne,
     /// Every edit's range one byte longer: it eats the next token's first byte.
     FixEatsNeighbour,
+    /// Keep the last unused mut in place while earlier edits shift its range.
+    FixRecurs,
 }
 
 /// The token boundaries of `text`: every token's start and end.
@@ -3210,13 +3216,26 @@ fn significant(text: &str) -> (Vec<(u32, u32)>, bool) using alloc: Alloc<'_> {
         let (start, end) = (at, at + token.len);
         at = end;
         match token.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Eof => {}
+            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::Eof => {}
+            TokenKind::BlockComment { terminated, .. } => bad |= !terminated,
+            TokenKind::Literal { kind, .. } => {
+                bad |= match kind {
+                    LiteralKind::Int { empty_int, .. } => empty_int,
+                    LiteralKind::Float { empty_exponent, .. } => empty_exponent,
+                    LiteralKind::Byte { terminated } | LiteralKind::Char { terminated }
+                    | LiteralKind::Str { terminated } | LiteralKind::ByteStr { terminated }
+                    | LiteralKind::CStr { terminated } => !terminated,
+                    LiteralKind::RawStr { n_hashes } | LiteralKind::RawByteStr { n_hashes }
+                    | LiteralKind::RawCStr { n_hashes } => n_hashes.is_none(),
+                };
+                out.push((start, end));
+            }
             TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::UnknownPrefix | TokenKind::UnknownPrefixLifetime => {
                 bad = true;
                 out.push((start, end));
             }
             TokenKind::Frontmatter { .. } | TokenKind::Ident | TokenKind::RawIdent | TokenKind::ForcedKeywordIdent
-            | TokenKind::RawLifetime | TokenKind::GuardedStrPrefix | TokenKind::Literal { .. } | TokenKind::Lifetime { .. }
+            | TokenKind::RawLifetime | TokenKind::GuardedStrPrefix | TokenKind::Lifetime { .. }
             | TokenKind::Semi | TokenKind::Comma | TokenKind::Dot | TokenKind::OpenParen | TokenKind::CloseParen
             | TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::OpenBracket | TokenKind::CloseBracket
             | TokenKind::At | TokenKind::Pound | TokenKind::Tilde | TokenKind::Question | TokenKind::Colon
@@ -3226,6 +3245,20 @@ fn significant(text: &str) -> (Vec<(u32, u32)>, bool) using alloc: Alloc<'_> {
         }
     }
     (out, bad)
+}
+
+#[test]
+fn fix_oracle_rejects_malformed_literals_and_trivia() {
+    with alloc = blaze_own::testing::heap().alloc() {
+        for text in ["/*", "\"", "b\"", "c\"", "b'", "r#\"x\"", "br\"", "cr\"", "0x", "1e+"] {
+            let (tokens, bad) = significant(text);
+            tokens.free();
+            assert!(bad, "{text}");
+        }
+        let (tokens, bad) = significant("/* ok */ 'x' b'x' r#\"x\"# 0xff 1e+3");
+        tokens.free();
+        assert!(!bad);
+    }
 }
 
 /// The oracle over one generated file.
@@ -3256,8 +3289,8 @@ fn check_file(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> using
     check_fixes(text, scope, plant)
 }
 
-/// Every first fix applied: each edit is one whole token (or a point after one), the result's
-/// tokens are the old ones with those replaced, it lexes, and the fixed rule reports nothing.
+/// Every first fix applied: each edit respects token boundaries, the result's tokens are the
+/// old ones with those replaced, it lexes, and the corrected sites stay fixed.
 fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> using alloc: Alloc<'_> {
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope };
@@ -3272,7 +3305,14 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> usin
                 if plant == Plant::FixEatsNeighbour && crate::index(range.end) < text.len() {
                     range.end += 1;
                 }
-                edits.push((range, out.text_of(edit)));
+                let put = if plant == Plant::FixRecurs && finding.rule() == Rule::UnusedMut
+                    && text.rfind("mut") == Some(crate::index(range.start))
+                {
+                    range.of(text)
+                } else {
+                    out.text_of(edit)
+                };
+                edits.push((range, put));
             }
         }
     }
@@ -3363,13 +3403,48 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> usin
     if !matches {
         return Err(blaze_sim::broke!(oracle: format_args!("a fix changes a neighbouring token:\n{text}\nbecame\n{new}")));
     }
-    let again = whole(new, scope);
-    let remains = again.iter().any(|f| f.0 == Template::RenamedFixed);
-    again.free();
-    if remains {
-        return Err(blaze_sim::broke!(oracle: format_args!("the fixed rule still reports after its fixes:\n{new}")));
+    // Project the original span through all disjoint edits, including insertions at either
+    // boundary. A deletion leaves a point. An unrelated site of this template may lack a fix.
+    let project = |at: u32, right: bool| {
+        let mut retained = crate::index(at);
+        let mut added = 0usize;
+        for &(range, put) in edits.iter() {
+            retained -= crate::index(at.min(range.end).saturating_sub(range.start));
+            if (right && (range.start < at || (range.is_empty() && range.start == at)))
+                || (!right && range.end <= at && range.start < at)
+            {
+                added += put.len();
+            }
+        }
+        retained + added
+    };
+    let again = LinearGuard::new(whole(new, scope), move |rows| rows.drop_with(alloc));
+    for finding in out.list.iter() {
+        let Some(fix) = out.fixes_of(finding).first() else { continue };
+        let recurs = |site: Span| {
+            let lo = project(site.start, false);
+            let hi = project(site.end, true);
+            again.iter().any(|&(template, start, end)| {
+                template == finding.template && (crate::index(start) == lo
+                    || (crate::index(start) < hi && crate::index(end) > lo))
+            })
+        };
+        if recurs(finding.range) || out.edits_of(fix).iter().any(|edit| recurs(edit.range)) {
+            return Err(blaze_sim::broke!(oracle: format_args!(
+                "{:?} still reports after its fix at {:?}:\n{new}", finding.template, finding.range
+            )));
+        }
     }
     Ok(())
+}
+
+#[test]
+fn fix_oracle_catches_a_recurring_non_rename_after_an_earlier_deletion() {
+    let text = "fn f(mut x: u32, mut y: u32) -> u32 { x + y }";
+    with alloc = blaze_own::testing::heap().alloc() {
+        assert!(check_fixes(text, FILE, Plant::None).is_ok());
+        assert!(check_fixes(text, FILE, Plant::FixRecurs).is_err());
+    }
 }
 
 fn run_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
@@ -5218,7 +5293,7 @@ fn word_phf_matches_every_word_and_rejects_near_misses() {
     }
 
     // Empty, > MAX_WORD_LEN, and common non-keyword identifiers must return NO_WORD.
-    for miss in ["", "x", "foo", "bar_baz", "is_ascii_graphic", "try_insert_slice_shift_extra", "aaaaaaaaaa"] {
+    for miss in ["", "x", "use\0", "use\0\0\0\0\0", "foo", "bar_baz", "is_ascii_graphic", "try_insert_slice_shift_extra", "aaaaaaaaaa"] {
         let b = miss.as_bytes();
         assert_eq!(lookup_word_in(b, 0, b.len()), NO_WORD, "unexpected hit for {miss}");
         let mut padded = FixedVec::<u8, 128>::new();
@@ -5831,10 +5906,12 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
             } else if rule == Rule::UncheckedIntArith {
                 21
             } else if rule == Rule::UncheckedIndexInProd {
-                16
+                17
             } else if rule == Rule::LegacyEffectAttr {
-                14
+                15
             } else if rule == Rule::UnwrapExpectInProd {
+                14
+            } else if rule == Rule::ForbidUnsafeByDefault {
                 13
             } else if rule == Rule::UnusedNonUnitReturn {
                 2
@@ -6025,9 +6102,9 @@ fn unsafe_opt_ins_are_scoped_and_allow_unsafe_is_a_distinct_attribute() {
 
 #[test]
 fn edition_fixes_compose_across_signatures_and_calls() {
-    let text = "use bstd::prelude::*;\n#[blaze::expect(io)] fn f(src: ABox<T>, dst: ABox<T>) { f(a, b); f\"ok\"; }\n\
+    let text = "use bstd::prelude::*;\n#[blaze::expect(block)] fn f(src: ABox<T>, dst: ABox<T>) { f(a, b); f\"ok\"; }\n\
         fn next(len: usize) -> Option<usize> { Some(len + 1) }";
-    let expected = "use bstd::prelude::*;\nfn f(src: bstd::cap::Box<T>, dst: bstd::cap::Box<T>) / { io } { f(src: a, dst: b); f\"ok\"; }\n\
+    let expected = "use bstd::prelude::*;\nfn f(src: bstd::cap::Box<T>, dst: bstd::cap::Box<T>) / { block } { f(src: a, dst: b); f\"ok\"; }\n\
         fn next(len: usize) -> Option<usize> { Some(len + 1) }";
     let rules = RuleSet::only(&[
         Rule::GlobImport, Rule::LegacyEffectAttr, Rule::ReversedSyntaxSugar,
@@ -6466,7 +6543,7 @@ fn local_matchers_respect_scope_and_library_roots() {
 fn effect_rows_before_contracts_and_capabilities_preserve_parameter_scope() {
     let scope = FILE.in_blaze_edition();
     let rules = RuleSet::only(&[Rule::AmbiguousPositionalArgs]);
-    for header in ["/ { io } requires(true)", "! { io } ensures(true)", "/ { io } using { alloc }"] {
+    for header in ["/ { block } requires(true)", "! { block } ensures(true)", "/ { block } using { alloc }"] {
         // Only the call outside f resolves to the named declaration of g.
         let text = fixture_text(format_args!(
             "fn g(offset: u8, len: u8) {{}} fn f(g: fn(u8, u8)) {header} {{ g(1, 2); }} fn h() {{ g(3, 4); }}"
@@ -6478,9 +6555,9 @@ fn effect_rows_before_contracts_and_capabilities_preserve_parameter_scope() {
 
 #[test]
 fn generic_effect_row_fix_preserves_arithmetic_diagnostics() {
-    let text = "fn f(len: usize) -> Option<usize> ! { io } { Some(len + 1) }\n\
+    let text = "fn f(len: usize) -> Option<usize> ! { block } { Some(len + 1) }\n\
         fn stop(len: usize) -> ! { consume(len + 1); loop {} }";
-    let expected = "fn f(len: usize) -> Option<usize> / { io } { Some(len + 1) }\n\
+    let expected = "fn f(len: usize) -> Option<usize> / { block } { Some(len + 1) }\n\
         fn stop(len: usize) -> ! { consume(len + 1); loop {} }";
     let rules = RuleSet::only(&[Rule::LegacyEffectAttr, Rule::UncheckedIntArith]);
     let alloc = blaze_own::testing::heap().alloc();

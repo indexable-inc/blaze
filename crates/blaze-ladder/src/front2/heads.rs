@@ -1133,7 +1133,7 @@ impl Heads for Maps {
         self.qpaths.borrow_mut().ask(ask);
         true
     }
-    fn qpath_ty(&self, need: LibKey) -> Option<PNode> {
+    fn qpath_ty(&self, need: LibKey) -> Option<super::const_qpath::LeafTy> {
         self.qpaths.borrow().ty(need)
     }
     fn inherent_leaves(&self) -> Option<&core::cell::RefCell<super::const_inherent::Table>> {
@@ -2192,6 +2192,8 @@ pub struct FnHead<'n> {
     pub self_param: bool,
     /// Its ABI and safety: the header of the fn pointer it reifies to.
     pub header: tc::FnPtrHeader,
+    /// Written unsafe grant, including malformed and unscoped grants.
+    pub unsafe_hazards: Option<blaze_zir::UnsafeHazards>,
     /// A C-variadic foreign fn (`...` last): `inputs` are the declared parameters only.
     pub c_variadic: bool,
     pub qualifiers: FnQualifiers,
@@ -2227,6 +2229,10 @@ pub struct FnHead<'n> {
     pub inputs: OwnedVec<'static, PTy>,
     /// Full signature column. Typeck slices off implicit receivers and capabilities.
     pub input_names: OwnedVec<'static, Option<Name>>,
+    /// Declaration slots in the same order as inputs, including the receiver and capabilities.
+    pub param_defaults: OwnedVec<'static, bool>,
+    /// Capture and effect contracts before portable type interning erases their spelling.
+    pub param_callables: OwnedVec<'static, Option<tc::effect_row::Callable>>,
     /// Hashed names alone cannot recover an underscore prefix.
     pub positional_opt_out: OwnedVec<'static, bool>,
     pub output: PTy,
@@ -2279,7 +2285,7 @@ impl<'n> FnHead<'n> {
         Self {
             lib, text, module, output, text_prefix: None, text_inline: true, has_body: true,
             container: None, parent: 0, own: 0, declared: 0, self_param: false,
-            header: tc::FnPtrHeader::RUST, c_variadic: false,
+            header: tc::FnPtrHeader::RUST, unsafe_hazards: None, c_variadic: false,
             qualifiers: FnQualifiers(qualifiers.bits() | FnQualifiers::INITIALIZER),
             const_unstable: None,
             allow_const_fn_unstable: OwnedVec::new_in(alloc),
@@ -2293,6 +2299,8 @@ impl<'n> FnHead<'n> {
             legacy_const_generics: OwnedVec::new_in(alloc),
             inputs: OwnedVec::new_in(alloc),
             input_names: OwnedVec::new_in(alloc),
+            param_defaults: OwnedVec::new_in(alloc),
+            param_callables: OwnedVec::new_in(alloc),
             positional_opt_out: OwnedVec::new_in(alloc),
             return_regions: OwnedVec::new_in(alloc),
             param_regions: OwnedVec::new_in(alloc),
@@ -6520,7 +6528,8 @@ impl<'n> Store<'n> {
                 if self.has_variant_key(key) {
                     return Err(FilingFailure::Shape("a function key is already a variant key"));
                 }
-                self.file_fn_head(key, head, preds, static_, regions, misses).map_err(|e| HeadError::rows(want, e))?;
+                self.file_fn_head(key, blaze_own::Box::into_inner(head), preds, static_, regions, misses)
+                    .map_err(|e| HeadError::rows(want, e))?;
             }
             Head::Adt { key, row, defaults, const_params, field_defaults, preds, life, fieldless, regions } => {
                 self.validate_adt_publication(checker_of(key), &row, &const_params)?;
@@ -9649,6 +9658,13 @@ impl<'n> Store<'n> {
         let positional_opt_out = with alloc = alloc { tc::extract_param_positional_opt_out_from_zir(v) }
             .map_err(|why| Why::Program(format!("cannot read positional opt-outs: {why:?}").into_boxed_str(), Range::new(0, 0)))?;
         let positional_opt_out = Covariant::new(positional_opt_out, alloc);
+        let mut param_defaults = OwnedVec::with_capacity_in(input_names.len(), alloc);
+        let mut param_callables = OwnedVec::with_capacity_in(input_names.len(), alloc);
+        let mut pointer_error = if matches!(detail, ItemDetail::Fn { .. }) {
+            pointer_row_error(v, effect_edition)?
+        } else {
+            None
+        };
         for (k, &n) in param_rows.iter().enumerate() {
             let prm = lf::Param::decode(n)?;
             // `...` (last, blaze-zir's grammar): no input; `c_variadic` below records it.
@@ -9656,6 +9672,7 @@ impl<'n> Store<'n> {
                 continue;
             }
             let r = v.site(v.row_range(head_offset(list.start, k)?)?)?;
+            param_defaults.push_in(prm.flags.contains(lf::ParamFlags::HAS_DEFAULT));
             sink.set_part(SigPart::Input(head_offset(0, inputs.len())?));
             if has_body {
                 if prm.self_kind == lf::SelfKind::No && !prm.is_using && prm.pat.is_none() {
@@ -9741,13 +9758,45 @@ impl<'n> Store<'n> {
                     param_index: head_offset(0, input_ix)?,
                 });
             }
+            let resolved_pointer = matches!(self.tys.view().get(ty), Some(PNode::FnPtr(..)));
+            let bound = match prm.ty {
+                Some(tid) if resolved_pointer || matches!(v.ty(tid)?, lf::TypeRef::FnPtr { .. }) =>
+                    pointer_bound(&b, self.tys.view(), &env, v, tid, effect_edition)?,
+                Some(_) | None => None,
+            };
+            // An unresolved nested type makes the whole input PNode::Error.
+            if resolved_pointer && let Some(bound) = bound {
+                fn_ptr_effects.push_in((head_offset(0, input_ix)?, bound));
+            }
+            use tc::effect_row::EffectRowDecodeError;
+            let callable = match prm.ty {
+                None => None,
+                // Legacy capability rows live only in fn_ptr_effects. The callable
+                // decoder accepts intrinsic effects only.
+                Some(_) if !config.unifies_callable_effects()
+                    && bound.is_some_and(blaze_effects::EffectSet::has_legacy_capability_bits) => None,
+                // The decoder supplies an implicit pure row for Blaze pointers.
+                // Legacy declarations only constrain explicitly marked slots.
+                Some(id) if !config.unifies_callable_effects()
+                    && matches!(v.ty(id)?, lf::TypeRef::FnPtr { pure: false, effects: None, .. }) => None,
+                Some(id) => match tc::effect_row::decode_zir_callable(v, id) {
+                    // The ZIR decoder resolves names and variables but does not check
+                    // device eligibility. Keep the first diagnostic even for Fn paths,
+                    // which the pointer-type walk does not visit.
+                    Ok(Some((_, row))) if !row.base().device_violations().is_pure() => {
+                        pointer_error.get_or_insert((blaze_effects::MarkError::DeviceHostEffect, r));
+                        None
+                    }
+                    Ok(contract) => contract,
+                    Err(EffectRowDecodeError::InvalidZir(error)) => return Err(error.into()),
+                    // Preserve the diagnostic from the marks reader in the invalid head below.
+                    Err(EffectRowDecodeError::UnknownEffect(_) | EffectRowDecodeError::RepeatedEffect(_))
+                        if pointer_error.is_some() => None,
+                    Err(error) => return Err(Why::Program(format!("invalid callable parameter: {error:?}").into_boxed_str(), r)),
+                },
+            };
+            param_callables.push_in(callable);
             if let Some(tid) = prm.ty {
-                // An unresolved nested type makes the whole input PNode::Error.
-                if matches!(self.tys.view().get(ty), Some(PNode::FnPtr(..)))
-                    && let Some(bound) = pointer_bound(&b, self.tys.view(), &env, v, tid, effect_edition)?
-                {
-                    fn_ptr_effects.push_in((head_offset(0, input_ix)?, bound));
-                }
                 let mut regs = [Name(0); 8];
                 let n = blaze_typeck::zir::collect_type_regions(v, tid, &mut regs)?;
                 for &reg in regs.get(..n).ok_or(Why::Unsupported("too many type regions", Range::new(0, 0)))? {
@@ -10100,9 +10149,7 @@ impl<'n> Store<'n> {
         if effect_edition.forbids_capability_effects() && signature_capability(v)?.is_some() {
             effect_marks.read_sig_error(blaze_effects::MarkError::CapabilityEffectInRow);
         }
-        if matches!(detail, ItemDetail::Fn { .. })
-            && let Some((error, _)) = pointer_row_error(v, effect_edition)?
-        {
+        if let Some((error, _)) = pointer_error {
             effect_marks.read_sig_error(error);
         }
         if flags & sig::PURE != 0 {
@@ -10305,6 +10352,7 @@ impl<'n> Store<'n> {
                 declared,
                 self_param,
                 header,
+                unsafe_hazards: v.fn_hazards(),
                 c_variadic,
                 qualifiers,
                 const_unstable,
@@ -10319,6 +10367,8 @@ impl<'n> Store<'n> {
                 legacy_const_generics,
                 inputs,
                 input_names,
+                param_defaults,
+                param_callables,
                 positional_opt_out,
                 output,
                 return_regions,
@@ -10765,6 +10815,59 @@ pub fn p(q: fn(&u8) -> &u8) {}
         let enabled = item_code_id(feature, key, text);
         assert_ne!(disabled, enabled);
         assert_eq!(enabled, item_code_id(edition, key, text));
+    }
+
+    #[test]
+    fn implicit_callable_purity_belongs_to_the_defining_edition() {
+        use crate::front2::tables::head_tests::world_with_std;
+        use blaze_unit_graph::StdIs;
+
+        for (std, implicit) in [(StdIs::Rust, false), (StdIs::Bstd(edition::BlazeEdition::Blaze2026_11), true)] {
+            let (names, sized, frame) = world_with_std(
+                "#![no_std]\nfn f(unmarked: fn(), marked: fn() / {}, stateful: fn() / {state}) {}",
+                std,
+            );
+            let mut store = Store::new(sized, frame, a());
+            let (want, key) = free("f")(names);
+            crate::must_ok(store.ensure(names, &mut Keys::new_in(a()), want), "lower callable parameters");
+            let head = crate::must_some(store.fns.get(&key), "function head");
+            let [unmarked, Some((_, pure)), Some((_, state))] = head.param_callables.as_slice() else {
+                panic!("missing explicit callable contracts");
+            };
+            assert!(pure.base().is_pure());
+            assert_eq!(state.base(), blaze_effects::EffectSet::STATE);
+            assert_eq!(unmarked.map(|(_, row)| row), implicit.then_some(*pure));
+        }
+    }
+
+    #[test]
+    fn function_grant_and_input_slots_survive_head_replay() {
+        use crate::front2::head_record::{self, Head, HeadAt};
+        use crate::front2::tables::head_tests::world_with_std;
+        use blaze_unit_graph::StdIs;
+        use blaze_zir::{UnsafeHazard, UnsafeHazardSet, UnsafeHazards};
+
+        let edition = edition::BlazeEdition::Blaze2026_11;
+        let (names, sized, frame) = world_with_std(
+            "#![no_std]\nunsafe(ptr) fn f(tag: u8, run: fn() / {state}, n: u32 = 5) {}",
+            StdIs::Bstd(edition),
+        );
+        assert_eq!(names.blaze_edition(0), Some(edition));
+        let mut store = Store::new(sized, frame, a());
+        let (want, key) = free("f")(names);
+        crate::must_ok(store.ensure(names, &mut Keys::new_in(a()), want), "lower signature");
+        let head = crate::must_some(store.fns.get(&key), "function head");
+        assert_eq!(head.unsafe_hazards, Some(UnsafeHazards::Scoped(UnsafeHazardSet::singleton(UnsafeHazard::Ptr))));
+        assert_eq!(head.param_defaults.as_slice(), &[false, false, true]);
+        assert!(matches!(head.param_callables.as_slice(), [None, Some((_, row)), None]
+            if row.base() == blaze_effects::EffectSet::STATE));
+        let record = crate::must_ok(head_record::from_store(&store, HeadAt::Fn(key)), "function record");
+        let bytes = crate::must_ok(head_record::encode(record, store.tys.view(), a()), "encode head");
+        let opened = crate::must_ok(head_record::decode(&bytes, Some(head.text), &store.tys, a()), "decode head");
+        let Head::Fn { head: back, .. } = opened else { panic!("expected a function head") };
+        assert_eq!(back.unsafe_hazards, head.unsafe_hazards);
+        assert_eq!(back.param_defaults.as_slice(), head.param_defaults.as_slice());
+        assert_eq!(back.param_callables.as_slice(), head.param_callables.as_slice());
     }
 
     #[test]
@@ -12022,7 +12125,7 @@ pub type AliasUserRefusal = [u8; { non_const_fn() + 1 }];
             shown_from: "/",
             features: &[],
             deps: &[],
-            cfg: &[],
+            cfg: &[("target_pointer_width", Some("64")), ("target_arch", Some("aarch64"))],
             script: None,
         };
         let solved = resolve_crates(&[input], Sysroot::default(), &Mem(SRC), &blaze_scope::task::Serial, bump)

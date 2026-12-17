@@ -124,6 +124,28 @@ fn probe() {{ call({args}); }}
 }
 
 #[test]
+fn omitted_defaults_preserve_callback_parameter_indices() {
+    let items = r#"
+fn good() {}
+fn bad() / {diverge} { loop {} }
+fn run(pad: i32 = 0, cb: fn() / {}, tail: i32 = 1) {}
+struct Runner;
+impl Runner { fn run(self, pad: i32 = 0, cb: fn() / {}) {} }
+"#;
+    for (callee, slot) in [("run", 1), ("Runner.run", 2)] {
+        clean(BLAZE, &format!("{items} fn probe() {{ {callee}(cb: good); }}"), "probe");
+        let source = format!("{PREAMBLE}{items} fn probe() {{ {callee}(cb: bad); }}");
+        check(BLAZE, &source, "probe", |verdict| {
+            let [diag] = verdict.diagnostics.as_slice() else { panic!("{verdict:?}") };
+            assert_eq!(diag.code, EFFECT_CODE);
+            let message = format!("argument #{slot} violates parameter bound");
+            assert!(diag.text.contains(message.as_str()) && diag.text.contains("diverge")
+                && diag.text.contains("bad"), "{diag:?}");
+        });
+    }
+}
+
+#[test]
 fn pointer_rows_are_checked_before_aliases_and_fields_are_published() {
     use blaze_ladder::front2::heads::{HeadError, Store, Want};
     use blaze_ladder::front2::keys::Keys;

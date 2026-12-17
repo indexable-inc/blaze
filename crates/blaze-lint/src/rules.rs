@@ -658,6 +658,17 @@ pub(crate) struct Sink<'s, 'a> {
 }
 
 impl Sink<'_, '_> {
+    /// Keep the first scratch or output refusal until the enclosing pass returns it.
+    pub(crate) fn record<T, U>(&mut self, result: Result<T, blaze_own::Refused<U>>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.refused.get_or_insert(error.why);
+                None
+            }
+        }
+    }
+
     /// A finding of kind `kind` (an index of the rule's [`Module::kinds`]) at `range`.
     pub(crate) fn report(&mut self, range: Span, kind: u8) {
         self.report_arg(range, u32::from(kind));
@@ -668,9 +679,8 @@ impl Sink<'_, '_> {
         if self.refused.is_none() {
             let cand = Cand { template: self.template, range, arg: Some(Arg::Int(arg)), plan: Plan::None };
             with alloc = self.alloc {
-                if let Err(failure) = self.cands.try_push(cand) {
-                    *self.refused = Some(failure.why);
-                }
+                let result = self.cands.try_push(cand);
+                let _ = self.record(result);
             }
         }
     }
@@ -1174,7 +1184,9 @@ fn replacement(buf: &mut Vec<u8>, range: Span, pieces: &[&str]) -> Result<Plan, 
     Ok(buffered_text(buf, pieces)?.map_or(Plan::None, |text| Plan::ReplaceBuf { range, text }))
 }
 
-fn buffered_text(buf: &mut Vec<u8>, pieces: &[&str]) -> Result<Option<crate::Run>, LintError> using alloc: Alloc<'_> {
+pub(crate) fn buffered_text(
+    buf: &mut Vec<u8>, pieces: &[&str],
+) -> Result<Option<crate::Run>, blaze_own::AllocFailure> using alloc: Alloc<'_> {
     let Ok(from) = u32::try_from(buf.len()) else { return Ok(None) };
     let mut to = from;
     for piece in pieces {
@@ -1189,7 +1201,7 @@ fn buffered_text(buf: &mut Vec<u8>, pieces: &[&str]) -> Result<Option<crate::Run
     Ok(Some(crate::Run { from, to }))
 }
 
-fn primitive_integer(name: &str) -> bool {
+pub(crate) fn primitive_integer(name: &str) -> bool {
     matches!(name, "usize" | "isize" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" |
         "u64" | "i64" | "u128" | "i128")
 }
@@ -1226,11 +1238,11 @@ pub(crate) fn edition_token(
         legacy_effect_attr::check_at(view, cands, fix_buf, i)?;
     }
     if rules.runs(Rule::ReversedSyntaxSugar) {
-        reversed_syntax_sugar::check_at(view, cands, i);
+        reversed_syntax_sugar::check_at(view, cands, i)?;
     }
     if matches!(tok.k, K::Ident | K::Raw) {
         if rules.runs(Rule::GlobImport) && view.is_ident(i, "use") {
-            glob_import::check_at(view, cands, i);
+            glob_import::check_at(view, cands, i)?;
         }
         if rules.runs(Rule::LegacyContainerWrapper) {
             legacy_container_wrapper::check_at(view, cands, i, in_use, wrappers)?;
@@ -1270,7 +1282,7 @@ pub(crate) fn edition_token(
             blaze_edition_manual_future::check_at(view, &mut sink, i);
         }
         Some("struct") if tok.k == K::Ident && rules.runs(Rule::RedundantAutoDerive) => {
-            crate::redundant_auto_derive::check_at(view, cands, fix_buf, i);
+            crate::redundant_auto_derive::check_at(view, cands, fix_buf, i)?;
         }
         Some(_) | None => {}
     }
@@ -1510,13 +1522,13 @@ impl<'u> Stream<'u> {
         // These migrations only inspect source outside all macro inputs.
         if i >= self.macro_skip_until && !tok.in_attr() && tok.k == K::Ident {
             if rules.runs(Rule::AsyncAwaitInEdition) {
-                async_await_in_edition::check_at(view, cands, i);
+                async_await_in_edition::check_at(view, cands, i)?;
             }
             if rules.runs(Rule::LegacyProofSyntax) {
-                legacy_proof_syntax::check_at(view, cands, i);
+                legacy_proof_syntax::check_at(view, cands, i)?;
             }
             if rules.runs(Rule::AdHocConstOrSafePrefix) {
-                ad_hoc_const_or_safe_prefix::check_at(view, cands, i);
+                ad_hoc_const_or_safe_prefix::check_at(view, cands, i)?;
             }
         }
         if i >= self.macro_skip_until && tok.k == K::Ident && word == W_FN
@@ -1845,6 +1857,13 @@ fn parameter_list(view: &View<'_, '_>, mut cur: usize) -> Option<(usize, usize)>
 /// group. Never use a partial header as evidence of a body.
 const MAX_HEADER_STEPS: usize = 4096;
 
+/// Shared by the engine, complexity analysis and duplicate detection. A
+/// contextual keyword after `->` or `::` can name the return type instead.
+pub(crate) fn signature_group(function: bool, prev: &str, type_name: bool) -> bool {
+    prev == "/"
+        || !type_name && (matches!(prev, "const" | "comptime") || function && prev == "using")
+}
+
 /// First body brace or declaration semicolon. Discovery and nested-item
 /// skipping must agree even when a type or a capability list contains braces.
 pub(crate) fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool) -> Option<usize> {
@@ -1889,16 +1908,14 @@ pub(crate) fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool)
             let next = view.str_at(close + 1);
             let record_return = function && j >= 2 && view.pair(j - 2, b'-', b'>')
                 && matches!(next, "{" | "where" | "/" | "using" | "requires" | "ensures" | ";");
-            let capabilities = function && j >= 3 && view.is_ident(j - 1, "using")
-                && !view.colons(j - 3) && !view.pair(j - 3, b'-', b'>');
+            let type_name = j >= 3 && (view.colons(j - 3) || view.pair(j - 3, b'-', b'>'));
+            let group = j > 0 && signature_group(function, view.str_at(j - 1), type_name);
             let type_macro = j >= 2 && view.punct(j - 1, b'!') && view.path_ident(j - 2).is_some();
             // An effect list precedes the body, predicates or a trait terminator.
             // In a diverging signature the brace after the never type is the body.
-            let never_type = j >= 3 && view.pair(j - 3, b'-', b'>') && view.punct(j - 1, b'!');
-            let effect_row = j >= 2 && !never_type
-                && matches!(view.kind(j - 1), Some(K::P(b'/' | b'!')))
+            let legacy_row = j >= 2 && !type_name && view.punct(j - 1, b'!')
                 && matches!(next, "," | "+" | "{" | ";" | "where" | "using" | "requires" | "ensures");
-            if !record_return && !capabilities && !type_macro && !effect_row && !(j > 0 && view.is_ident(j - 1, "const")) {
+            if !record_return && !group && !type_macro && !legacy_row {
                 return Some(j);
             }
             j = close;
@@ -2543,6 +2560,7 @@ pub(crate) mod tests {
     fn signature_groups_do_not_steal_function_bodies() {
         let rule = Rule::BoolStateAcrossTry;
         for text in [
+            "fn f(&mut self) / {block} { self.x = true; a()?; self.x = false; }",
             "fn f(&mut self) -> Result<T<{1 + 2}>, E> { self.x = true; a()?; self.x = false; }",
             "fn f(&mut self) -> Foo<T, {1}> where T: Copy, { self.x = true; a()?; self.x = false; }",
             "fn f(&mut self) -> ty!{} requires i < n { self.x = true; a()?; self.x = false; }",

@@ -607,30 +607,91 @@ fn is_trusted_arg(text: &str) -> bool {
     let Some((key, val)) = inner.split_once('=') else {
         return false;
     };
-    key.trim() == "trusted" && is_nonempty_quoted_str(val.trim())
+    key.trim() == "trusted" && is_valid_trusted_reason_literal(val.trim())
 }
 
-/// Whether `s` is a single well-formed double-quoted string literal with at least one
-/// non-whitespace character (matching `front2/fn_attrs.rs`).
-fn is_nonempty_quoted_str(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    if bytes.next() != Some(b'"') {
-        return false;
-    }
+/// Validate one complete Rust string token. Check every escape even after finding
+/// non-whitespace, without allocating a decoded copy of the reason.
+pub fn is_valid_trusted_reason_literal(raw: &str) -> bool {
+    let Some((prefix, rest)) = raw.split_once('"') else { return false };
+    let hashes = if prefix.is_empty() {
+        None
+    } else {
+        let Some(hashes) = prefix.strip_prefix('r') else { return false };
+        if hashes.len() > 255 || !hashes.bytes().all(|b| b == b'#') {
+            return false;
+        }
+        Some(hashes)
+    };
+    let mut chars = rest.chars();
     let mut has_non_ws = false;
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'\\' => {
-                if bytes.next().is_none() {
+    while let Some(c) = chars.next() {
+        let decoded = match c {
+            '"' => {
+                let delimiter = hashes.unwrap_or("");
+                if chars.as_str().starts_with(delimiter) {
+                    return has_non_ws && chars.as_str() == delimiter;
+                }
+                '"'
+            }
+            '\r' => {
+                if chars.next() != Some('\n') {
                     return false;
                 }
-                has_non_ws = true;
+                '\n'
             }
-            b'"' => return has_non_ws && bytes.next().is_none(),
-            b => has_non_ws |= !b.is_ascii_whitespace(),
-        }
+            '\\' if hashes.is_none() => {
+                let Some(escape) = chars.next() else { return false };
+                if matches!(escape, '\n' | '\r') {
+                    if escape == '\r' && chars.next() != Some('\n') {
+                        return false;
+                    }
+                    chars = chars.as_str().trim_start_matches([' ', '\t']).chars();
+                    continue;
+                }
+                let Some(value) = reason_escape(escape, &mut chars) else { return false };
+                value
+            }
+            other => other,
+        };
+        has_non_ws |= !decoded.is_whitespace();
     }
     false
+}
+
+fn reason_escape(escape: char, chars: &mut core::str::Chars<'_>) -> Option<char> {
+    match escape {
+        '"' | '\'' | '\\' => Some(escape),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '0' => Some('\0'),
+        'x' => {
+            let high = chars.next()?.to_digit(16)?;
+            let low = chars.next()?.to_digit(16)?;
+            char::from_u32((high << 4) | low).filter(char::is_ascii)
+        }
+        'u' => {
+            if chars.next()? != '{' {
+                return None;
+            }
+            let mut value = chars.next()?.to_digit(16)?;
+            let mut digits = 1;
+            for c in chars {
+                match c {
+                    '}' => return char::from_u32(value),
+                    '_' => {}
+                    digit if digits < 6 => {
+                        value = (value << 4) | digit.to_digit(16)?;
+                        digits += 1;
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// The segment after `blaze::` of an attribute path as written, `None` for any other path.
@@ -668,7 +729,10 @@ fn expect_list(text: &str) -> Result<EffectSet, MarkError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Declared, EffectEdition, EffectSet, ItemRow, MarkError, MarksReader, expect_list};
+    use super::{
+        Args, Declared, EffectEdition, EffectSet, ItemRow, MarkError, MarksReader, expect_list,
+        is_valid_trusted_reason_literal,
+    };
     #[cfg(feature = "cap")]
     use super::{BrandedAlloc, CapSet, CapabilityPolicy, EffectCapBridge, ResourceLimits};
 
@@ -971,6 +1035,56 @@ mod tests {
         let [p0, p1] = EffectSet::PANIC.bits().to_le_bytes();
         assert_eq!(ItemRow::from_bytes([4, h0, h1, p0, p1]), None);
         assert_eq!(ItemRow::from_bytes([5, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn trusted_reasons_require_one_complete_nonblank_literal() {
+        for good in [
+            "\"checked\"",
+            r#""\"\'\\\n\r\t\0""#,
+            r#""\x00\x7f""#,
+            r#""\u{10ffff}""#,
+            "\"\\\n  \tchecked\"",
+            "r\"\\n\"",
+            "r#\"quoted \"reason\"\"#",
+            "r##\"one \"# inside\"##",
+        ] {
+            assert!(is_valid_trusted_reason_literal(good), "{good:?}");
+        }
+        for bad in [
+            "\"\"",
+            "\"\u{00a0}\u{3000}\"",
+            "r#\"\u{2003}\"#",
+            r#""\n""#,
+            r#""\t""#,
+            r#""\r\x20\u{00A0}""#,
+            r#""\u{2003}""#,
+            "\"\\\n  \t\"",
+            r#""\q""#,
+            r#""ok\q""#,
+            r#""\x80""#,
+            r#""\x0""#,
+            r#""\u{}""#,
+            r#""\u{0000041}""#,
+            r#""\u{d800}""#,
+            r#""\u{110000}""#,
+            "\"unfinished",
+            "\"unfinished\\\"",
+            "\"first\" \"second\"",
+            "r##\"reason\"#",
+            "r#\"reason\"##",
+            "r#\"first\"# \"second\"#",
+            "b\"reason\"",
+        ] {
+            assert!(!is_valid_trusted_reason_literal(bad), "{bad:?}");
+        }
+        let checked = Args::Tokens("(trusted = \"checked\")");
+        let raw = Args::Tokens("(trusted = r#\"checked\"#,)");
+        assert_eq!(row_of(&[("blaze::pure", raw)]), row_of(&[("blaze::pure", checked)]));
+        assert_eq!(
+            row_of(&[("blaze::pure", Args::Tokens(r#"(trusted = "\n")"#))]),
+            ItemRow::Malformed(MarkError::MarkWithArgs)
+        );
     }
 
     #[test]

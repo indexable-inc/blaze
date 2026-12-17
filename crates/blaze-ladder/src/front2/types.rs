@@ -13,12 +13,14 @@ use std::boxed::Box;
 use std::format;
 use std::vec::Vec;
 
+use blaze_build::layout::LayoutArch;
 use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::form as lf;
 use blaze_zir::body::{BodyRange, TextAt, ZirBodyView};
 use blaze_surface::Range;
 use blaze_hash::cap::Set;
 use blaze_own::{Alloc, cap::Vec as CapVec};
+use blaze_ty::{PtrBytes, TargetLayout};
 use blaze_typeck as tc;
 use blaze_typeck::regions::{Region, RegionError, each_slot_node};
 use blaze_typeck::{ItemKey, List, Name, PClause, PNode, PTy, PathIdx, PortableTys};
@@ -190,53 +192,6 @@ fn place(v: &ZirBodyView<'_>, r: Result<BodyRange, lf::BadRow>) -> Result<Range,
     Ok(v.site(r?)?)
 }
 
-/// An array length written as an integer literal (the Reference, "Integer literals": decimal,
-/// `0x`, `0o`, `0b`, `_` separators, an optional suffix): its value; `None` when the text is
-/// not a literal (a path or an expression). A suffix other than `usize` is the language's
-/// mismatched-types error; a value past `usize` (64 bits here) its overflow error.
-/// Owed: blaze-consteval's `lit::int` is the one home of this syntax; it is crate-private
-/// (that crate is the coordinator's): this goes when it is exported.
-fn usize_literal(text: &str, r: Range) -> Result<Option<u128>, Why> {
-    let bytes = text.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_digit) {
-        return Ok(None);
-    }
-    let (radix, digits): (u32, &[u8]) = match bytes {
-        [b'0', b'x', rest @ ..] => (16, rest),
-        [b'0', b'o', rest @ ..] => (8, rest),
-        [b'0', b'b', rest @ ..] => (2, rest),
-        _ => (10, bytes),
-    };
-    let mut value: u128 = 0;
-    let mut end = digits.len();
-    for (i, &b) in digits.iter().enumerate() {
-        let d = match b {
-            b'_' => continue,
-            b'0'..=b'9' => u32::from(b - b'0'),
-            b'a'..=b'f' if radix == 16 => u32::from(b - b'a') + 10,
-            b'A'..=b'F' if radix == 16 => u32::from(b - b'A') + 10,
-            // The suffix starts with a letter no digit of the radix is.
-            b'i' | b'u' => {
-                end = i;
-                break;
-            }
-            _ => return Ok(None),
-        };
-        if d >= radix {
-            return Ok(None);
-        }
-        value = value.checked_mul(u128::from(radix)).and_then(|v| v.checked_add(u128::from(d))).ok_or_else(|| program(format!("the array length `{text}` overflows `usize`"), r))?;
-    }
-    let suffix = core::str::from_utf8(digits.get(end..).ok_or(Why::Unsupported("an invalid integer suffix", r))?).unwrap_or("?");
-    if !suffix.is_empty() && suffix != "usize" {
-        return Err(program(format!("mismatched types: the array length `{text}` is a `{suffix}`, expected `usize`"), r));
-    }
-    if value > u128::from(u64::MAX) {
-        return Err(program(format!("the array length `{text}` overflows `usize`"), r));
-    }
-    Ok(Some(value))
-}
-
 fn table_full() -> Why {
     program(format!("the type table is full"), Range::new(0, 0))
 }
@@ -316,9 +271,9 @@ pub trait Heads {
     fn ask_qpath(&self, _ask: super::const_qpath::QAsk) -> bool {
         false
     }
-    /// The type of the answered qualified constant leaf under need key `need` (its bits are
+    /// The type and defining layout of the answered qualified constant leaf under need key `need` (its bits are
     /// [`Heads::const_bits`]); `None` until it is answered.
-    fn qpath_ty(&self, _need: LibKey) -> Option<PNode> {
+    fn qpath_ty(&self, _need: LibKey) -> Option<super::const_qpath::LeafTy> {
         None
     }
     /// The inherent constant leaves asked of these heads (`Self::MAX_SIZE`:
@@ -864,22 +819,59 @@ fn bare_name<'v>(v: &ZirBodyView<'v>, t: lf::TypeId) -> Result<Option<&'v str>, 
     }
 }
 
-/// Reads the target pointer width (`32` or `64`) from `module`'s crate cfg atoms, refusing with
-/// a named error when the crate or its `target_pointer_width` atom is missing rather than
-/// assuming 64-bit.
-fn target_pointer_width<'n, S: NamesSource<'n>>(names: S, module: LibKey, r: Range) -> Result<u32, Why> {
-    let krate = names
-        .crate_of(module)
-        .ok_or(Why::Unsupported("a pointer-sized constant literal whose module's crate is not read", r))?;
-    let atoms = names
-        .cfg_atoms(krate)
-        .ok_or(Why::Unsupported("a pointer-sized constant literal whose crate cfg is not read", r))?;
-    atoms
-        .iter()
-        .find(|(n, _)| *n == "target_pointer_width")
-        .and_then(|(_, w)| w.and_then(|w| w.parse::<u32>().ok()))
-        .filter(|&b| b == 32 || b == 64)
-        .ok_or(Why::Unsupported("a pointer-sized constant literal whose crate cfg has no valid `target_pointer_width`", r))
+/// Decode exactly one supported target width. Never narrow a malformed cfg value.
+pub(crate) fn layout_from_cfg(atoms: &[(&str, Option<&str>)]) -> Result<TargetLayout, &'static str> {
+    let mut widths = atoms.iter().filter(|(name, _)| *name == "target_pointer_width");
+    let width = match widths.next() {
+        Some((_, Some("32"))) => PtrBytes::B4,
+        Some((_, Some("64"))) => PtrBytes::B8,
+        Some(_) => return Err("invalid or unsupported `target_pointer_width` in crate cfg"),
+        None => return Err("missing `target_pointer_width` in crate cfg"),
+    };
+    if widths.next().is_some() {
+        return Err("duplicate `target_pointer_width` in crate cfg");
+    }
+    Ok(TargetLayout::new(width))
+}
+
+/// Constant evaluation and field reflection must agree on architecture-specific enum tags.
+pub(super) fn layout_target_from_cfg(atoms: &[(&str, Option<&str>)]) -> Result<(TargetLayout, LayoutArch), &'static str> {
+    let target = layout_from_cfg(atoms)?;
+    let mut arches = atoms.iter().filter(|(key, _)| *key == "target_arch").map(|(_, value)| *value);
+    let arch = match arches.next() {
+        Some(Some("aarch64")) => LayoutArch::Aarch64,
+        Some(Some("x86_64")) => LayoutArch::X86_64,
+        Some(Some("")) | Some(None) => return Err("invalid `target_arch` in crate cfg"),
+        Some(Some(_)) => LayoutArch::Other,
+        None => return Err("missing `target_arch` in crate cfg"),
+    };
+    if arches.next().is_some() {
+        return Err("duplicate `target_arch` in crate cfg");
+    }
+    Ok((target, arch))
+}
+
+pub(super) fn module_cfg<'n, S: NamesSource<'n>>(names: S, module: LibKey) -> Result<&'n [(&'n str, Option<&'n str>)], &'static str> {
+    let krate = names.crate_of(module).ok_or("the module's crate is not read")?;
+    names.cfg_atoms(krate).ok_or("the module's crate cfg is not read")
+}
+
+pub(crate) fn target_layout<'n, S: NamesSource<'n>>(names: S, module: LibKey) -> Result<TargetLayout, &'static str> {
+    layout_from_cfg(module_cfg(names, module)?)
+}
+
+/// Even an empty synthetic cfg proves lengths valid on every supported target.
+/// For larger values a resolved width is mandatory. Never ignore malformed cfg.
+fn check_usize<'n, S: NamesSource<'n>>(names: S, module: LibKey, text: &str, value: u128, r: Range) -> Result<(), Why> {
+    let atoms = module_cfg(names, module).map_err(|why| Why::Unsupported(why, r))?;
+    if atoms.is_empty() && u32::try_from(value).is_ok() {
+        return Ok(());
+    }
+    let layout = layout_from_cfg(atoms).map_err(|why| Why::Unsupported(why, r))?;
+    if value > layout.uint_ty_max(blaze_ty::UintTy::Usize) {
+        return Err(program(format!("the constant `{text}` overflows `usize` ({} bits)", layout.ptr_bits()), r));
+    }
+    Ok(())
 }
 
 /// Evaluated bits carry their own primitive type. Only an inference hole may
@@ -892,13 +884,6 @@ fn evaluated_type(text: &str, actual: Option<PNode>, expected: PNode, r: Range) 
         return Err(program(format!("mismatched types: the constant `{text}` has type {prim:?}, expected {expected:?}"), r));
     }
     Ok(prim)
-}
-
-fn evaluated_term(tys: &mut PortableTys<'_>, text: &str, bits: u128, actual: Option<PNode>, want: PTy, r: Range) -> Result<PTy, Why> {
-    let expected = tys.view().get(want).copied().ok_or(Why::Unsupported("a missing const argument type", r))?;
-    let prim = evaluated_type(text, actual, expected, r)?;
-    let ty = if expected == PNode::Infer { intern(tys, prim)? } else { want };
-    intern(tys, PNode::ConstValue { ty, bits })
 }
 
 /// A const argument's value as the checker holds it (`PNode::ConstValue`), from the literal
@@ -929,7 +914,7 @@ fn literal_value<'n, S: NamesSource<'n>>(
         Some(rest) => (true, rest.trim_start()),
         None => (false, text),
     };
-    let Some((value, suffix)) = int_literal(digits) else { return Ok(None) };
+    let Some((value, suffix)) = int_literal(digits, r)? else { return Ok(None) };
     if !suffix.is_empty() && suffix != name {
         return Err(program(format!("mismatched types: the const argument `{text}` is a `{suffix}`, expected `{name}`"), r));
     }
@@ -937,25 +922,23 @@ fn literal_value<'n, S: NamesSource<'n>>(
         return Err(program(format!("the const argument `{text}` is negative; its type `{name}` is unsigned"), r));
     }
     let bits = match name {
-        "isize" | "usize" => match target_pointer_width(names, module, r) {
-            Ok(b) => b,
-            Err(err) => {
-                // Never silently assume 64-bit: if the crate's cfg was not read at all, or if
-                // the literal is negative (width-dependent two's complement) or exceeds 32-bit
-                // range, refuse with the named missing-pointer-width error. Only a non-negative
-                // literal that fits in 32 bits under an already-read empty synthetic cfg has
-                // identical validity and bit pattern across 32-bit and 64-bit targets.
-                let cfg_read = names.crate_of(module).and_then(|k| names.cfg_atoms(k)).is_some();
-                let fits_32 = !neg
-                    && if signed {
-                        i32::try_from(value).is_ok()
-                    } else {
-                        value <= u128::from(u32::MAX)
-                    };
-                if cfg_read && fits_32 { 32 } else { return Err(err) }
+        "isize" => {
+            let atoms = module_cfg(names, module).map_err(|why| Why::Unsupported(why, r))?;
+            if atoms.is_empty() && !neg && i32::try_from(value).is_ok() {
+                return Ok(Some(intern(tys, PNode::ConstValue { ty: want, bits: value })?));
             }
-        },
-        _ => int_bits(name),
+            layout_from_cfg(atoms).map_err(|why| Why::Unsupported(why, r))?.ptr_bits()
+        }
+        "usize" => {
+            check_usize(names, module, text, value, r)?;
+            return Ok(Some(intern(tys, PNode::ConstValue { ty: want, bits: value })?));
+        }
+        "i8" | "u8" => 8,
+        "i16" | "u16" => 16,
+        "i32" | "u32" => 32,
+        "i64" | "u64" => 64,
+        "i128" | "u128" => 128,
+        _ => return Ok(None),
     };
     let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
     let most = if signed { mask >> 1 } else { mask };
@@ -967,24 +950,12 @@ fn literal_value<'n, S: NamesSource<'n>>(
     Ok(Some(intern(tys, PNode::ConstValue { ty: want, bits })?))
 }
 
-/// A fixed-width integer type's width by its name (`isize`/`usize` are read via
-/// [`target_pointer_width`]).
-fn int_bits(name: &str) -> u32 {
-    match name {
-        "i8" | "u8" => 8,
-        "i16" | "u16" => 16,
-        "i32" | "u32" => 32,
-        "i128" | "u128" => 128,
-        _ => 64,
-    }
-}
-
-/// An unsigned integer literal's value and its suffix (the Reference, "Integer literals"):
-/// `None` when `text` is no integer literal or its value passes `u128`.
-fn int_literal(text: &str) -> Option<(u128, &str)> {
+/// Read only a single token, so an expression such as `1usize << 2` reaches
+/// constant evaluation intact instead of being mistaken for a suffixed literal.
+fn int_literal(text: &str, r: Range) -> Result<Option<(u128, &str)>, Why> {
     let bytes = text.as_bytes();
-    if !bytes.first().is_some_and(u8::is_ascii_digit) {
-        return None;
+    if !bytes.first().is_some_and(u8::is_ascii_digit) || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+        return Ok(None);
     }
     let (radix, start): (u32, usize) = match bytes {
         [b'0', b'x', ..] => (16, 2),
@@ -992,26 +963,23 @@ fn int_literal(text: &str) -> Option<(u128, &str)> {
         [b'0', b'b', ..] => (2, 2),
         _ => (10, 0),
     };
-    let mut value: u128 = 0;
-    let mut end = bytes.len();
+    let mut value = 0u128;
+    let mut has_digit = false;
     for (i, &b) in bytes.iter().enumerate().skip(start) {
-        let d = match b {
-            b'_' => continue,
-            b'0'..=b'9' => u32::from(b - b'0'),
-            b'a'..=b'f' if radix == 16 => u32::from(b - b'a') + 10,
-            b'A'..=b'F' if radix == 16 => u32::from(b - b'A') + 10,
-            b'i' | b'u' => {
-                end = i;
-                break;
-            }
-            _ => return None,
-        };
-        if d >= radix {
-            return None;
+        if b == b'_' {
+            continue;
         }
-        value = value.checked_mul(u128::from(radix))?.checked_add(u128::from(d))?;
+        let Some(digit) = char::from(b).to_digit(radix) else {
+            if !has_digit || !matches!(b, b'i' | b'u') {
+                return Ok(None);
+            }
+            return Ok(text.get(i..).map(|suffix| (value, suffix)));
+        };
+        has_digit = true;
+        value = value.checked_mul(u128::from(radix)).and_then(|v| v.checked_add(u128::from(digit)))
+            .ok_or_else(|| program(format!("integer literal `{text}` exceeds 128 bits"), r))?;
     }
-    Some((value, text.get(end..)?))
+    Ok(has_digit.then_some((value, "")))
 }
 
 /// Enclosing head-item text coordinates for an [`ExpandedOwner`] when `Builder::owner` holds the
@@ -1257,20 +1225,28 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         done.pop().ok_or(program(format!("an empty type"), Range::new(0, 0)))
     }
 
-    /// An array length written as a plain path (`HELD`, `crate::out::HELD`): the value of the
-    /// constant item the names library resolves it to in the value namespace, once evaluated
-    /// ([`Why::NeedConst`] until then). Anything else (a type-relative `u32::MAX`, a const
-    /// parameter, an expression) is [`Why::ConstPath`] naming the text.
     /// An array length's value from its written text (not `_`): an integer literal, or a
     /// constant's value at `usize` ([`Builder::end_value`]).
-    pub(super) fn array_len(&self, env: &Env<'_>, text: &str, r: Range) -> Result<u128, Why> {
-        self.end_value(env, text, r, Some(PNode::Uint(tc::UintTy::Usize)))
+    pub(super) fn array_len(&self, env: &Env<'_>, text: &str, r: Range) -> Result<u64, Why> {
+        let bits = self.end_value(env, text, r, Some(PNode::Uint(tc::UintTy::Usize)))?;
+        Ok(blaze_own::blaze_int::Cast::<u128, u64>::narrow(bits)?)
     }
 
-    /// Whether `text` is one token (a literal with its suffix, a name): an expression
-    /// (`1usize << 0`) is never read as a literal with a wrong suffix.
-    fn one_token(text: &str) -> bool {
-        !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    /// All evaluated constants pass through the same target check before interning,
+    /// including local names, generic arguments and anonymous body constants.
+    pub(super) fn intern_value(&self, tys: &mut PortableTys<'_>, module: LibKey, text: &str, ty: PTy, bits: u128, r: Range) -> Result<PTy, Why> {
+        if tys.view().get(ty) == Some(&PNode::Uint(tc::UintTy::Usize)) {
+            check_usize(self.resolver.names, module, text, bits, r)?;
+        }
+        intern(tys, PNode::ConstValue { ty, bits })
+    }
+
+    pub(super) fn evaluated_term(&self, tys: &mut PortableTys<'_>, module: LibKey, text: &str, value: (u128, Option<PNode>), want: PTy, r: Range) -> Result<PTy, Why> {
+        let (bits, actual) = value;
+        let expected = tys.view().get(want).copied().ok_or(Why::Unsupported("a missing const argument type", r))?;
+        let prim = evaluated_type(text, actual, expected, r)?;
+        let ty = if expected == PNode::Infer { intern(tys, prim)? } else { want };
+        self.intern_value(tys, module, text, ty, bits, r)
     }
 
     /// The value of a constant written where a head needs an unsigned value of type `ty` (an
@@ -1279,17 +1255,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// then only a literal or a constant item's path has a value.
     pub(super) fn end_value(&self, env: &Env<'_>, text: &str, r: Range, ty: Option<PNode>) -> Result<u128, Why> {
         let text = text.trim();
-        let literal = if Self::one_token(text) { usize_literal(text, r)? } else { None };
-        match literal {
-            Some(bits) => Ok(bits),
-            None => {
-                let bits = self.const_value_bits(env, text, r, ty)?;
-                if ty == Some(PNode::Uint(tc::UintTy::Usize)) && bits > u128::from(u64::MAX) {
-                    return Err(program(format!("the constant `{text}` is past `usize` (64 bits here)"), r));
-                }
-                Ok(bits)
-            }
+        let bits = match int_literal(text, r)? {
+            Some((value, "" | "usize")) => value,
+            Some((_, suffix)) => return Err(program(format!("mismatched types: the constant `{text}` is a `{suffix}`, expected `usize`"), r)),
+            None => self.const_value_bits(env, text, r, ty)?,
+        };
+        if ty == Some(PNode::Uint(tc::UintTy::Usize)) {
+            check_usize(self.resolver.names, env.module, text, bits, r)?;
         }
+        Ok(bits)
     }
 
     /// The value of the constant expression `text` of type `ty`, as bits in `ty`'s width (the
@@ -1567,13 +1541,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 };
             }
         }
-        // A literal is one token, `-` before it for a signed one: `1usize << 0` is an
-        // expression, never a literal with the suffix `usize << 0`.
-        let digits = text.strip_prefix('-').map_or(text, str::trim_start);
-        if Self::one_token(digits) {
-            if let Some(value) = literal_value(tys, text, ty, self.resolver.names, env.module, r)? {
-                return Ok(value);
-            }
+        if let Some(value) = literal_value(tys, text, ty, self.resolver.names, env.module, r)? {
+            return Ok(value);
         }
         // Any other constant: a constant item's value or an anonymous constant's, in `ty`'s
         // width (`ty`'s node says how the anonymous one is typed; an unknown type, a body's
@@ -1589,7 +1558,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             Some((self_ty, self_node)) => super::anon::self_value_typed(self.heads, env.module, edition, node, orig_text, text, self_ty, self_node, active_marks, orig_owner, inherent_edits, r)?,
             None => self.const_value_bits_owned_typed(env, orig_text, text, r, node, orig_owner, inherent_edits)?,
         };
-        evaluated_term(tys, orig_text, bits, eval_ty, ty, r)
+        self.evaluated_term(tys, env.module, orig_text, (bits, eval_ty), ty, r)
     }
 
     /// The declared type of the const parameter that argument `index` of `target` fills:
@@ -1799,7 +1768,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                 self.path_ty(tys, env, v, tp, &[])?
                             } else if let Ok(Some(super::const_open::LocalArg::Const(bits, eval_ty))) = local {
                                 let ty = self.const_want(tys, env, v, target, index, ar)?;
-                                evaluated_term(tys, name, bits, eval_ty, ty, ar)?
+                                self.evaluated_term(tys, env.module, name, (bits, eval_ty), ty, ar)?
                             } else if let Err(why) = local {
                                 // A body's constant not evaluated yet (`Why::NeedConst`: the
                                 // driver evaluates it and lowers again), or a body's value
@@ -2099,10 +2068,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 // The length is a `usize` (the Reference, "Array types"); a const parameter
                 // (`[T; N]`) is its `ConstParam`; a literal is read with `usize`'s rules.
                 let usize_ty = intern(tys, PNode::Uint(tc::UintTy::Usize))?;
-                let n = match usize_literal(text, lr)? {
-                    Some(bits) => intern(tys, PNode::ConstValue { ty: usize_ty, bits })?,
+                let n = match literal_value(tys, text, usize_ty, self.resolver.names, env.module, lr)? {
+                    Some(term) => term,
                     None => match body_const_len(&self.resolver, self.marks, self.heads, env, v, t, text, lr)? {
-                        Some((bits, actual)) => evaluated_term(tys, text, bits, actual, usize_ty, lr)?,
+                        Some(value) => self.evaluated_term(tys, env.module, text, value, usize_ty, lr)?,
                         None => self.const_term(tys, env, text, lr, &|_| Ok(usize_ty))?,
                     },
                 };
@@ -2980,7 +2949,6 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     text: &str,
     r: Range,
 ) -> Result<Option<(u128, Option<PNode>)>, Why> {
-    use super::locals::{LocalKind, LocalNs};
     let Some(body) = env.body else { return Ok(None) };
     let mut name = text.trim();
     if let Some(inner) = name.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
@@ -2993,7 +2961,7 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     let Some((owner, scope)) = body.locals.scope_or_declared(body.owner, v.type_scope(t)?.map(|s| s.0)) else {
         return Ok(None);
     };
-    let Some(bits) = super::const_open::local_const_in_scope(
+    super::const_open::local_const_in_scope(
         resolver,
         marks,
         body.locals,
@@ -3006,33 +2974,7 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
         name,
         r,
         super::const_open::ArrayLenSite::Type,
-    )? else { return Ok(None) };
-    // The shared repeat-length reader returns only bits. Recover the value
-    // binding's key, following an import at the same site as resolve_use_target
-    // with no path token. The import's own key has no evaluated type.
-    let missing = || Why::Unsupported("an array length whose constant binding is unavailable", r);
-    let row = body.locals.find(owner, Some(scope), name, LocalNs::Value).ok_or_else(missing)?;
-    let key = if row.kind == LocalKind::Const {
-        row.key
-    } else if row.kind == LocalKind::Use {
-        let mut module = body.module;
-        if !row.abs {
-            if let Some(&head) = row.path.first() {
-                if let Some(item) = body.locals.find(owner, Some(row.scope), head, LocalNs::Type).filter(|i| i.kind.in_block_module()) {
-                    module = item.module.ok_or(Why::Unsupported(item.kind.unplaced(), r))?;
-                }
-            }
-        }
-        let dollar = if row.abs { None } else { super::glob_uses::dollar_of(row.path.first().copied(), row.first_mark) };
-        let target = resolver.path_with(module, dollar, row.abs, row.path, Ns::Value).map_err(|e| Why::Resolve(e, r))?;
-        if target.kind != Kind::Const || usize::try_from(target.consumed).ok() != Some(row.path.len()) {
-            return Err(missing());
-        }
-        target.key
-    } else {
-        return Err(missing());
-    };
-    Ok(Some((bits, heads.const_ty(key))))
+    )
 }
 
 /// The types `t` is made of, in order; `None` past the table.
@@ -8298,6 +8240,45 @@ mod const_tests {
         fn key_beginning(self, _first: [u8; 16]) -> Option<LibKey> { None }
         fn declared_lifetimes(self, _key: LibKey) -> Option<u32> { None }
         fn assoc_lifetimes(self, _trait_: LibKey, _name: blaze_typeck::Name) -> Option<u32> { None }
+    }
+
+    #[test]
+    fn pointer_width_requires_exactly_one_supported_atom() {
+        let key = "target_pointer_width";
+        assert!(super::layout_from_cfg(&[]).is_err());
+        for width in [None, Some("032"), Some("128"), Some("32 "), Some("64bits")] {
+            assert!(super::layout_from_cfg(&[(key, width)]).is_err());
+        }
+        assert!(super::layout_from_cfg(&[(key, Some("32")), (key, Some("64"))]).is_err());
+    }
+
+    #[test]
+    fn array_expressions_and_evaluated_lengths_share_target_bounds() {
+        let alloc = crate::front2::tables::head_tests::a();
+        let mut tys = PortableTys::new_in(alloc);
+        let usize_node = PNode::Uint(tc::UintTy::Usize);
+        let usize_ty = crate::must_ok(tys.intern(usize_node), "usize");
+        let module = LibKey(ContentId([9; 32]));
+        let env = Env {
+            module, params: &[], bounds: Bounds::Done(&[]),
+            self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None,
+        };
+        let r = Range::new(0, 1);
+        let heads = super::super::heads::Maps::new_in(alloc);
+        for (width, max) in [("32", u128::from(u32::MAX)), ("64", u128::from(u64::MAX))] {
+            let atoms = [("target_pointer_width", Some(width))];
+            let names = CfgOnlySource { krate: Some(0), atoms: Some(&atoms) };
+            let builder = Builder {
+                resolver: Paths { names }, heads: &heads, marks: None, owner: None,
+                macro_owner: module, owner_key: None, expanded: None, expanded_marks: None,
+            };
+            let expr = literal_value(&mut tys, "1usize << 2", usize_ty, names, module, r);
+            assert_eq!(crate::must_ok(expr, "an expression is not a literal"), None);
+            assert_eq!(u128::from(crate::must_ok(builder.array_len(&env, &std::format!("{max}usize"), r), "maximum")), max);
+            assert!(matches!(builder.array_len(&env, &std::format!("{}", max + 1), r), Err(Why::Program(..))));
+            let evaluated = builder.evaluated_term(&mut tys, module, "N", (max + 1, Some(usize_node)), usize_ty, r);
+            assert!(matches!(evaluated, Err(Why::Program(..))));
+        }
     }
 
     #[test]

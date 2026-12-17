@@ -772,7 +772,7 @@ pub extern "C" fn main() -> i32 {
             n = Node::Pair { first: Buf { id: 3 }, second: Buf { id: 9 }, tag: 0 };
             match &n {
                 Node::Pair { tag, .. } => { let _ = *tag; }
-                _ => {}
+                Node::Empty | Node::One(_) | Node::Nested(_) => {}
             }
         }
         (cx_ow.drops.get(), cx_ow.order.get())

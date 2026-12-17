@@ -908,11 +908,25 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
     scope: &BodyScope<'_>,
+    count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
+    asked: Option<&mut super::reads::Asked<'_>>,
+    stalls: super::stalled_goals::Stalls,
+    root_keys: Option<&mut Vec<u64, Global>>,
+) -> Result<(tc::Checked<'static>, CallReport), CheckFail> {
+    check_rounds_with_defaults(r, body, scope, count, asked, stalls, root_keys)
+        .map(|(done, report, _)| (done, report))
+}
+
+/// Filing needs the declaration facts too. Probes above do not file reads.
+pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    body: &Body<'_>,
+    scope: &BodyScope<'_>,
     mut count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
     mut asked: Option<&mut super::reads::Asked<'_>>,
     stalls: super::stalled_goals::Stalls,
     mut root_keys: Option<&mut Vec<u64, Global>>,
-) -> Result<(tc::Checked<'static>, CallReport), CheckFail> {
+) -> Result<(tc::Checked<'static>, CallReport, OwnedVec<'static, super::reads::Read>), CheckFail> {
     let allow_diags = r.store.inline_for_probe;
     let owner = body.typeck.owner;
     // The store's per-body work allocator: the checked body lives for this body check.
@@ -1017,6 +1031,18 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
             watch.rounds += 1;
             watch.elapsed += watch.clock.now().saturating_sub(from);
         }
+        // Declaration facts belong to this round, including checks with no
+        // optional question recorder. Discard partial facts on retry.
+        let mut read_sites = OwnedVec::new_in(alloc);
+        let step = match step {
+            RoundStep::Done(mut done, report) => {
+                match check_default_declarations(r, body, &mut done, &mut read_sites, alloc)? {
+                    Some((needs, fills)) => RoundStep::Need { needs, fills },
+                    None => RoundStep::Done(done, report),
+                }
+            }
+            other => other,
+        };
         let (needs, mut fills) = match step {
             RoundStep::CheckErr(error) => {
                 handle_check_error(r, body, owner, error, &mut leaks, asked.as_deref_mut(), alloc)?;
@@ -1036,7 +1062,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 }
                 return Err(collect_done_diags(r, body, scope, &view, owner, done, asked.as_deref_mut(), alloc));
             }
-            RoundStep::Done(done, report) => return Ok((done, report)),
+            RoundStep::Done(done, report) => return Ok((done, report, read_sites)),
             RoundStep::DoneGaps(done) => {
                 // A finished check with unresolved BodyConst argument gaps whose callee and
                 // declared const parameter type are now known: evaluate and re-check.
@@ -1149,6 +1175,94 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
         }
     }
     Err(rounds_exhausted(r, owner, made, rounds_run, &hints, &holes))
+}
+
+/// A declaration with no executable body (for example a required trait
+/// method) still owns its defaults. Check those reached by this body and by
+/// its defaults, once per declaration, without recursing into callee bodies.
+fn check_default_declarations<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>, body: &Body<'_>, done: &mut tc::Checked<'static>,
+    read_sites: &mut OwnedVec<'static, super::reads::Read>, alloc: blaze_own::Alloc<'static>,
+) -> Result<Option<(Needs<'static>, Vec<Fill, Global>)>, CheckFail> {
+    let owner = body.owner;
+    let mut pending = OwnedVec::new_in(alloc);
+    let mut seen = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+    let mut enqueue = |store: &Store<'_>, pending: &mut OwnedVec<'static, ItemKey>, item: ItemKey| {
+        if let Some(head) = store.fns.get(&item) {
+            if (item == owner || !head.has_body) && head.param_defaults.iter().any(|flag| *flag) {
+                with alloc = alloc {
+                    if seen.insert(item) {
+                        pending.push_in(item);
+                    }
+                }
+            }
+        }
+    };
+    enqueue(r.store, &mut pending, owner);
+    for &q in done.reads.questions() {
+        if let Question::FnSig(item) = q {
+            enqueue(r.store, &mut pending, item);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let mut reads = OwnedVec::new_in(alloc);
+    let mut checked = 0u32;
+    while let Some(item) = pending.pop() {
+        if checked >= MOST_PROGRESS_ROUNDS {
+            return Err(CheckFail::Check { owner, error: tc::CheckError::Limit(tc::Limit::Table) });
+        }
+        checked += 1;
+        let first = reads.len();
+        let result = if item == owner {
+            let subst = body.param_subst.as_ref().map(|(_, args)| args.as_slice());
+            super::body::check_defaults(r, item, &body.lowered.view(), subst, read_sites, &mut reads)
+        } else {
+            let Some(head) = r.store.fns.get(&item) else {
+                return Err(CheckFail::Check { owner, error: tc::CheckError::Unported("missing parameter default signature") });
+            };
+            let context = if matches!(head.self_, SelfTy::Trait(_)) {
+                blaze_zir::body::ItemContext::Trait
+            } else {
+                blaze_zir::body::ItemContext::TopLevel
+            };
+            let (lib, text) = (head.lib, head.text);
+            super::heads::with_lowered_in_context(r.names, lib, text, context, |signature| {
+                super::body::check_defaults(r, item, signature, None, read_sites, &mut reads)
+            }).map_err(|error| CheckFail::Head { owner: item, error })?
+        };
+        let missing = match result {
+            Err(CheckFail::Head { owner: by, error: HeadError::Item(lib, why) }) => {
+                let fill = match *why {
+                    super::types::Why::Need(key) => Fill::Store(r.store.need(key)),
+                    super::types::Why::NeedConst(key, _) => Fill::ConstValue(key),
+                    cause => return Err(CheckFail::Head { owner: by, error: HeadError::item(lib, cause) }),
+                };
+                let mut fills = Vec::new_in(Global);
+                fills.push(fill);
+                Some((Needs::new_in(alloc), fills))
+            }
+            other => other?,
+        };
+        if let Some((needs, mut fills)) = missing {
+            if r.order == BuildOrder::Reversed {
+                fills.reverse();
+            }
+            return Ok(Some((needs, fills)));
+        }
+        for &(q, _) in reads.iter().skip(first) {
+            if let Question::FnSig(callee) = q {
+                enqueue(r.store, &mut pending, callee);
+            }
+        }
+    }
+    super::reads::canonicalize(read_sites).map_err(|error| CheckFail::Head {
+        owner,
+        error: HeadError::item(body.item, super::types::Why::Program(format!("{error}").into(), blaze_surface::Range::new(0, 0))),
+    })?;
+    merge_read_rows(&mut done.reads, reads, alloc, |_, _| Ok(()))?;
+    Ok(None)
 }
 
 #[cold]

@@ -403,7 +403,7 @@ fn scan<'u>(
                 let payload = match callee(v, close) {
                     Some("Ok" | "Some") => Some(select(value)),
                     Some("Err") => Some(error.map_or(Destination::Other, select)),
-                    _ => None,
+                    Some(_) | None => None,
                 };
                 if let Some(inner) = payload {
                     blocks.push((scope_end, tail, statement, condition_end));

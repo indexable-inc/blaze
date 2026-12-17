@@ -1033,7 +1033,6 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
             14 => (16, false),
             18 => (24, true),
             20 | 23 => (20, true),
-            22 => (4, false),
             25 => (8, false),
             _ => return Err(NameError::Tag { tag, at }),
         };

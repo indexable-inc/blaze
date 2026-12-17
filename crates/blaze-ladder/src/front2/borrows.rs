@@ -2390,6 +2390,10 @@ impl super::body_host::BodySources for ViewSources<'_> {
         self.observed.set(true);
         self.inner.read_data(krate, from, path)
     }
+    fn source_data(&self, krate: usize, from: &str, path: &str) -> blaze_own::found::Found<&[u8], blaze_own::found::Unread<'_>> {
+        self.observed.set(true);
+        self.inner.source_data(krate, from, path)
+    }
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, blaze_expand::HostError> {
         self.observed.set(true);
         self.inner.env(krate, name)
@@ -4772,9 +4776,9 @@ pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
         let ids = view.expr_lists.get(args.range()).ok_or_else(bad)?;
         let index = done.callees.column::<0>().binary_search(&call).map_err(|_| bad())?;
         let &key = done.callees.column::<1>().get(index).ok_or_else(bad)?;
-        let end = receiver.checked_add(ids.len()).ok_or_else(bad)?;
-        let names = store.fns.get(&key).and_then(|head| head.input_names.as_slice().get(receiver..end))
-            .ok_or_else(bad)?;
+        let head = store.fns.get(&key).ok_or_else(bad)?;
+        let end = head.fn_sig(head.output, store.tys.view()).explicit_input_count();
+        let names = head.input_names.as_slice().get(receiver..end).ok_or_else(bad)?;
         specs.clear();
         specs.extend_in(ids.iter().map(|&expr| tc::CallArgSpec { expr, label: None, span_start: None }));
         for &(_, input, spec) in group {
@@ -4785,14 +4789,36 @@ pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
             }
             arg.label = spec.label;
         }
-        let plan = with alloc = alloc { tc::bind_named_call_args(names, specs.as_slice()) }
+        // Replay accepts interior holes but requires its last formal to be bound.
+        // Search the full explicit column, then restore any trailing defaults in
+        // the inverse map so every consumer sees the declaration's full arity.
+        let allocation = |cause| fail(tc::CheckError::Limit(tc::Limit::Allocation(cause)));
+        let through = if ids.len() < names.len() {
+            let mut written = Covariant::new(Set::new(), alloc);
+            for label in specs.iter().filter_map(|spec| spec.label) {
+                with alloc = alloc { written.try_insert(label) }.map_err(|r| allocation(r.why))?;
+            }
+            let last = names.iter().rposition(|name| name.is_some_and(|n| written.contains(&n))).ok_or_else(bad)?;
+            last.checked_add(1).ok_or_else(bad)?
+        } else {
+            names.len()
+        };
+        let params = names.get(..through).ok_or_else(bad)?;
+        let plan = with alloc = alloc { tc::bind_named_call_args(params, specs.as_slice()) }
             .map_err(|error| match error {
-                tc::ArgBindingError::Alloc(cause) => fail(tc::CheckError::Limit(tc::Limit::Allocation(cause))),
+                tc::ArgBindingError::Alloc(cause) => allocation(cause),
                 tc::ArgBindingError::DuplicateLabel(_) | tc::ArgBindingError::UnknownLabel(_)
                 | tc::ArgBindingError::MissingRequiredParam(_) | tc::ArgBindingError::PositionalAfterNamed(_)
                 | tc::ArgBindingError::ArityMismatch => bad(),
             })?;
-        let plan = Covariant::new(plan, alloc);
+        let mut plan = Covariant::new(plan, alloc);
+        if ids.len() < names.len() {
+            with alloc = alloc { plan.param_to_source.try_resize(names.len(), usize::MAX) }.map_err(allocation)?;
+            let defaults = head.param_defaults.as_slice().get(receiver..end).ok_or_else(bad)?;
+            if plan.param_to_source.iter().zip(defaults).any(|(&source, &default)| source == usize::MAX && !default) {
+                return Err(bad());
+            }
+        }
         if plan.source_order.iter().any(|slot| slot.param_index != slot.source_index) {
             visit(call, index, key, &plan)?;
         }
@@ -4820,7 +4846,7 @@ fn borrow_arguments<'a, 'n, S: NamesSource<'n>>(
         let bad = || fail(tc::CheckError::Malformed(tc::Malformed::Expr(call)));
         let expr = view.exprs.get(call.ix()).ok_or_else(bad)?;
         let receiver = usize::from(matches!(expr, tc::Expr::MethodCall { .. }));
-        let end = receiver.checked_add(plan.source_order.len()).ok_or_else(bad)?;
+        let end = receiver.checked_add(plan.param_to_source.len()).ok_or_else(bad)?;
         // call_done prefers a function value's own FnDef over the call row.
         // Never let that path silently use the unpermuted signature.
         if let tc::Expr::Call { callee, .. } = expr {
@@ -4855,11 +4881,18 @@ fn borrow_arguments<'a, 'n, S: NamesSource<'n>>(
         if end >= formal.len() || usize::try_from(sig.col.children()).map_err(|_| bad())? != formal.len() {
             return Err(bad());
         }
-        // Keep self, trailing using inputs and the output in place.
+        // Keep self, trailing using inputs and the output in place. Borrow
+        // lowering selects the supplied prefix and the trailing capabilities.
+        // Keep omitted inputs between them, each with its original subtree.
         let mut params = OwnedVec::new_in(alloc);
         params.extend_in(0..receiver);
         for slot in plan.source_order.iter() {
             params.push_in(receiver.checked_add(slot.param_index).ok_or_else(bad)?);
+        }
+        for (slot, &source) in plan.param_to_source.iter().enumerate() {
+            if source == usize::MAX {
+                params.push_in(receiver.checked_add(slot).ok_or_else(bad)?);
+            }
         }
         params.extend_in(end..formal.len());
         let mut types = OwnedVec::new_in(alloc);

@@ -25,6 +25,7 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
+use blaze_build::layout::LayoutArch;
 use blaze_consteval::{
     ConstError, ConstRecord, ConstWorld, FnKind, LayoutFacts, Layouts, Lits, Missing as LayoutMissing, NeedKind, Refusal, ReprAttrs, Settle, Typed,
     ValidRange,
@@ -35,6 +36,7 @@ use blaze_driver::world_hooks::ConstCallDecision;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
+use blaze_ty::{PtrBytes, TargetLayout};
 use blaze_scope::body_macros::Prepares;
 use blaze_typeck::zir::{Refused, TypeckBody};
 use blaze_zir::body::{TextAt, ZirBodyView};
@@ -171,7 +173,7 @@ pub(super) fn literal_cast<'n, S: NamesSource<'n>>(names: S, ask: &super::anon::
     }
 }
 
-fn is_pointer_int(ty: tc::PNode) -> bool {
+pub(super) fn is_pointer_int(ty: tc::PNode) -> bool {
     matches!(ty, tc::PNode::Int(tc::IntTy::Isize) | tc::PNode::Uint(tc::UintTy::Usize))
 }
 
@@ -859,7 +861,7 @@ fn const_vtable_rebases_leaf_and_trait_arguments() {
     let table = VtableRef { concrete, principal: ItemKey(17), args, slot_mask: Some(5) };
     let mut consts = Consts::new_in(alloc);
     assert!(consts.ensure_index(alloc).vtable_by_key.insert(key, table).is_none());
-    consts.unit = Some((unit, Layouts::new_in(alloc), Codes::new_in(alloc)));
+    consts.unit = Some((unit, ConstLayouts::default(), Codes::new_in(alloc)));
 
     let mut ground = PortableTys::new_in(alloc);
     // Shift both columns so reusing either source index fails this check.
@@ -944,16 +946,63 @@ impl<'n> ConstsIndex<'n> {
     }
 }
 
+/// Ground types are shared, but layout rows are target-specific (e.g. wasm32
+/// proc macros and the 64-bit program they expand can both use `usize`).
+#[derive(Default)]
+struct ConstLayouts {
+    narrow: ArchLayouts,
+    wide: ArchLayouts,
+}
+
+type LayoutTable = blaze_own::Box<Layouts<Alloc<'static>>, Alloc<'static>>;
+
+#[derive(Default)]
+struct ArchLayouts {
+    aarch64: Option<LayoutTable>,
+    x86_64: Option<LayoutTable>,
+    other: Option<LayoutTable>,
+}
+
+impl ConstLayouts {
+    fn for_target(&mut self, (target, arch): (TargetLayout, LayoutArch), alloc: Alloc<'static>) -> &mut Layouts<Alloc<'static>> {
+        let (ptr_bytes, tables) = match target.ptr_bytes {
+            PtrBytes::B4 => (4, &mut self.narrow),
+            PtrBytes::B8 => (8, &mut self.wide),
+        };
+        let slot = match arch {
+            LayoutArch::Aarch64 => &mut tables.aarch64,
+            LayoutArch::X86_64 => &mut tables.x86_64,
+            LayoutArch::Other => &mut tables.other,
+        };
+        slot.get_or_insert_with(|| blaze_own::Box::new_in(Layouts::with_target_in(ptr_bytes, arch, alloc), alloc))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn const_layouts_partition_equal_width_targets_by_architecture() {
+    let mut cache = ConstLayouts::default();
+    for (name, width, bytes, arch) in [
+        ("aarch64", "64", 8, LayoutArch::Aarch64),
+        ("x86_64", "64", 8, LayoutArch::X86_64),
+        ("wasm32", "32", 4, LayoutArch::Other),
+        ("wasm64", "64", 8, LayoutArch::Other),
+        ("aarch64", "64", 8, LayoutArch::Aarch64),
+    ] {
+        let cfg = [("target_arch", Some(name)), ("target_pointer_width", Some(width))];
+        let target = crate::must_ok(super::types::layout_target_from_cfg(&cfg), "layout target");
+        let layouts = cache.for_target(target, Alloc::global());
+        assert_eq!((layouts.ptr_bytes(), layouts.arch()), (bytes, arch));
+        assert_eq!(layouts.tbi_top_byte(), arch == LayoutArch::Aarch64);
+    }
+}
+
 /// The constants' state of one build: the bodies checked and the records made.
 pub struct Consts<'n> {
     bodies: Vec<ConstBody<'n>, Alloc<'static>>,
     records: Vec<Evaluated, Alloc<'static>>,
     index: Option<ConstsIndex<'n>>,
-    unit: Option<(PortableTys<'static>, Layouts<Alloc<'static>>, Codes<Alloc<'static>>)>,
-    /// Separate 32-bit layout table for crates whose `target_pointer_width` is `"32"` (e.g.
-    /// `Side::Macro` on `wasm32-wasip1`) so `size_of::<usize>()` evaluates to `4` without
-    /// colliding with 64-bit `Layouts` entries over the shared `PortableTys`.
-    layout_32: Option<Layouts<Alloc<'static>>>,
+    unit: Option<(PortableTys<'static>, ConstLayouts, Codes<Alloc<'static>>)>,
     /// The facts of every closure written in a body checked here ([`Consts::check_one`]: a
     /// constant's, a const block's owner's), made by the build's one rule
     /// (`run::ClosureTable::add`); `None` until the first body with a closure is checked.
@@ -977,7 +1026,7 @@ impl Consts<'_> {
     /// outlives the evaluator (a store's `tys.alloc()`, or the program's allocator; never a
     /// body's resettable scratch, as an evaluator is kept across bodies).
     pub fn new_in(alloc: Alloc<'static>) -> Self {
-        Consts { bodies: Vec::new_in(alloc), records: Vec::new_in(alloc), index: None, unit: None, layout_32: None, closures: None, definers: None }
+        Consts { bodies: Vec::new_in(alloc), records: Vec::new_in(alloc), index: None, unit: None, closures: None, definers: None }
     }
 }
 
@@ -1809,7 +1858,7 @@ impl<'n> Consts<'n> {
     /// one list of it.
     /// `alloc` is the store's: the unit's tables are kept with the evaluator.
     fn args_in_unit(&mut self, item: ItemKey, from: tc::PTys<'_>, args: &[tc::PTy], alloc: Alloc<'static>, scratch: Alloc<'_>) -> Result<List, ConstFail> {
-        let (mut ground, layout, codes) = self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::new_in(alloc), Codes::new_in(alloc)));
+        let (mut ground, layout, codes) = self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), ConstLayouts::default(), Codes::new_in(alloc)));
         let list = super::const_at::copy_ground(from, args, &mut ground, scratch).map_err(|why| ConstFail::Eval(format!("constant {item:?}: its arguments: {why}").into_boxed_str()));
         self.unit = Some((ground, layout, codes));
         list
@@ -2086,16 +2135,11 @@ impl<'n> Consts<'n> {
         if let Root::Body { owner, at, .. } = root {
             self.ensure_body_root(r, prepared, owner, at, item, active_pre, build)?;
         }
-        let ptr_bytes = crate_ptr_bytes(r, match root {
+        let target = defining_layout_from_cfg(r, match root {
             Root::Body { owner, .. } => owner,
             Root::Plain | Root::SelfTy(_) | Root::Args(_) => item,
-        });
-        let (mut ground, mut layout_64, mut codes) = self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), Layouts::new_in(alloc), Codes::new_in(alloc)));
-        let mut layout_32 = if ptr_bytes == 4 {
-            Some(self.layout_32.take().unwrap_or_else(|| Layouts::with_ptr_bytes_in(4, alloc)))
-        } else {
-            None
-        };
+        }, super::types::layout_target_from_cfg)?;
+        let (mut ground, mut layouts, mut codes) = self.unit.take().unwrap_or_else(|| (PortableTys::new_in(alloc), ConstLayouts::default(), Codes::new_in(alloc)));
         let root = match root {
             Root::Plain => Ok((item, List::EMPTY)),
             Root::SelfTy(node) => self.select_root(r, item, node, &mut ground, alloc),
@@ -2104,10 +2148,7 @@ impl<'n> Consts<'n> {
         let (item, root_args) = match root {
             Ok(root) => root,
             Err(e) => {
-                self.unit = Some((ground, layout_64, codes));
-                if let Some(l32) = layout_32 {
-                    self.layout_32 = Some(l32);
-                }
+                self.unit = Some((ground, layouts, codes));
                 return Err(e);
             }
         };
@@ -2118,10 +2159,7 @@ impl<'n> Consts<'n> {
             if let Some(done) = self.record_by_instance(instance) {
                 r.store.maps.read_inputs(done.inputs.as_ref());
                 let key = done.record.key;
-                self.unit = Some((ground, layout_64, codes));
-                if let Some(l32) = layout_32 {
-                    self.layout_32 = Some(l32);
-                }
+                self.unit = Some((ground, layouts, codes));
                 return Ok(key);
             }
         }
@@ -2182,7 +2220,7 @@ impl<'n> Consts<'n> {
                 coroutines: build.and_then(|b| b.coroutines),
                 definers,
             };
-            let layout = layout_32.as_mut().unwrap_or(&mut layout_64);
+            let layout = layouts.for_target(target, alloc);
             let answer = if capture.is_some() {
                 // A fresh recorder per attempt requires replaying all reads.
                 value_of(&world, layout, &mut codes, n.item, n.args, &mut ground, Limits::DEFAULT, alloc)
@@ -2353,10 +2391,7 @@ impl<'n> Consts<'n> {
                 break;
             }
         }
-        self.unit = Some((ground, layout_64, codes));
-        if let Some(l32) = layout_32 {
-            self.layout_32 = Some(l32);
-        }
+        self.unit = Some((ground, layouts, codes));
         out?;
         last.ok_or_else(|| ConstFail::Eval(format!("constant {item:?}: the evaluation settled with no record").into_boxed_str()))
     }
@@ -2608,40 +2643,39 @@ fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody, checked:
     }
 }
 
-/// Target pointer width in bytes (`4` for `target_pointer_width = "32"`, else `8`) for the crate
-/// owning `item` (resolved through library keys, member/anon containers, or local heads).
-fn crate_ptr_bytes<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, mut item: ItemKey) -> u8 {
-    for _ in 0..8 {
-        if let Some(lib) = r.keys.library_in(r.names, item) {
-            if let Some(krate) = r.names.crate_of(lib) {
-                if let Some(atoms) = r.names.cfg_atoms(krate) {
-                    if let Some(bits) = atoms.iter()
-                        .find(|(n, _)| *n == "target_pointer_width")
-                        .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
-                    {
-                        return bits / 8;
-                    }
-                }
-            }
+/// Return a key in the defining crate for cfg lookup. A member inherits
+/// its container's cfg, and anonymous constants can be owned by a module.
+pub(super) fn defining_module<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, mut item: ItemKey) -> Option<LibKey> {
+    // Each member edge consumes a distinct origin unless the map contains a cycle.
+    for _ in 0..=keys.len() {
+        if let Some(local) = store.locals.head(item) {
+            return Some(local.module);
         }
-        if let Some(h) = r.store.locals.head(item) {
-            if let Some(krate) = r.names.crate_of(h.module) {
-                if let Some(atoms) = r.names.cfg_atoms(krate) {
-                    if let Some(bits) = atoms.iter()
-                        .find(|(n, _)| *n == "target_pointer_width")
-                        .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
-                    {
-                        return bits / 8;
-                    }
-                }
-            }
-        }
-        match r.keys.origin(item) {
-            Some(super::keys::Origin::Member { container, .. }) if *container != item => item = *container,
-            Some(super::keys::Origin::Item(_) | super::keys::Origin::Member { .. }) | None => break,
+        match keys.origin(item) {
+            Some(super::keys::Origin::Member { container, .. }) => item = *container,
+            Some(super::keys::Origin::Item(lib)) => return Some(*lib),
+            None => return keys.library_in(names, item),
         }
     }
-    8
+    None
+}
+
+pub(super) fn defining_layout<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, item: ItemKey) -> Result<TargetLayout, ConstFail> {
+    defining_layout_from_cfg(r, item, super::types::layout_from_cfg)
+}
+
+fn defining_layout_from_cfg<'n, S: NamesSource<'n>, T>(
+    r: &Records<'_, 'n, S>,
+    item: ItemKey,
+    decode: impl FnOnce(&[(&str, Option<&str>)]) -> Result<T, &'static str>,
+) -> Result<T, ConstFail> {
+    let unavailable = |reason| ConstFail::Body {
+        item,
+        error: BodyError::Head { item: super::anon::body_need_key(item), error: body_metadata_error(item, reason) },
+    };
+    let module = defining_module(r.names, r.keys, r.store, item)
+        .ok_or_else(|| unavailable("no defining crate for constant target layout"))?;
+    super::types::module_cfg(r.names, module).and_then(decode).map_err(unavailable)
 }
 
 /// A fully initialized root of at most 16 bytes, read as an unsigned integer.

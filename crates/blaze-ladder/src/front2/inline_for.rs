@@ -432,7 +432,7 @@ impl NeedMeta {
                 }
             }
             let (size, align) = if self.layout {
-                let layouts = args.layouts.get_or_insert_with(|| FieldLayouts::new(alloc));
+                let layouts = args.layouts.as_mut().ok_or("missing target layout for field reflection")?;
                 layouts.size_align(&ReflectionFacts(r.store), tys, ty.ok_or("missing field type")?)?
             } else {
                 (0, 1)
@@ -1430,17 +1430,24 @@ struct FieldLayouts<'a> {
     ground: PortableTys<'a>,
     args: OwnedVec<'a, PTy>,
     layouts: Layouts<Alloc<'a>>,
+    target: blaze_ty::TargetLayout,
     checked_nodes: usize,
 }
 
 impl<'a> FieldLayouts<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
-        Self {
+    fn new(atoms: &[(&str, Option<&str>)], alloc: Alloc<'a>) -> Result<Self, &'static str> {
+        let (target, arch) = super::types::layout_target_from_cfg(atoms)?;
+        let ptr_bytes = match target.ptr_bytes {
+            blaze_ty::PtrBytes::B4 => 4,
+            blaze_ty::PtrBytes::B8 => 8,
+        };
+        Ok(Self {
             ground: PortableTys::new_in(alloc),
             args: OwnedVec::new_in(alloc),
-            layouts: Layouts::new_in(alloc),
+            layouts: Layouts::with_target_in(ptr_bytes, arch, alloc),
+            target,
             checked_nodes: 0,
-        }
+        })
     }
 
     /// Discover nested ADT heads before borrowing the store's field slices.
@@ -1493,11 +1500,11 @@ impl<'a> FieldLayouts<'a> {
         let ground = self.ground.view();
         for node in ground.nodes().skip(self.checked_nodes) {
             if let PNode::Array(_, len) = node {
-                let Some(PNode::ConstValue { ty, .. }) = ground.get(*len) else {
+                let Some(PNode::ConstValue { ty, bits }) = ground.get(*len) else {
                     return Err("array length is not a concrete constant");
                 };
                 if !matches!(ground.get(*ty), Some(PNode::Uint(tc::UintTy::Usize)))
-                    || ground.value_u64(*len).is_none()
+                    || *bits > self.target.uint_ty_max(blaze_ty::UintTy::Usize)
                 {
                     return Err("array length must be a valid usize");
                 }
@@ -1507,6 +1514,9 @@ impl<'a> FieldLayouts<'a> {
         let layout = self.layouts.get(id);
         if layout.tail != Tail::Sized {
             return Err("an unsized field has no static layout");
+        }
+        if u128::from(layout.size) > self.target.uint_ty_max(blaze_ty::UintTy::Usize) {
+            return Err("field size exceeds target usize");
         }
         Ok((layout.size, layout.align_bytes()))
     }
@@ -1619,7 +1629,7 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
             }
             PNode::Adt(adt_key, adt_args) => {
                 let mut adt_arg_names = Covariant::new(Vec::new(), alloc);
-                let mut adt_arg_layouts = need.layout.then(|| FieldLayouts::new(alloc));
+                let mut adt_arg_layouts = prepared;
                 let mut adt_arg_tags = Covariant::new(Vec::new(), alloc);
                 if need.ty_name || need.layout || need.type_tag {
                     let Ok(adt_args) = tys.list(adt_args) else {
@@ -3330,18 +3340,21 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                             let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
                                 CheckFail::Check { owner: body.owner, error }
                             })?;
-                            // Tuple and record elements can refer to unloaded ADTs too.
-                            // Drop the shared type view before filling any missing heads.
-                            let field_layouts = if meta.need.layout
-                                && matches!(body_tys.get(ty), Some(PNode::Tuple(_) | PNode::Record(..)))
-                            {
+                            let field_layouts = if meta.need.layout {
                                 let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
-                                let mut layouts = FieldLayouts::new(alloc);
-                                let root = layouts.ground.copy_from(body_tys, ty, None)
-                                    .map_err(|error| CheckFail::Check { owner: body.owner, error })?;
-                                layouts.prepare(r, root).map_err(|why| CheckFail::InlineFor {
-                                    owner: body.owner, at, why,
-                                })?;
+                                let mut layouts = r.names.crate_of(body.module)
+                                    .and_then(|krate| r.names.cfg_atoms(krate))
+                                    .ok_or("missing target configuration for field reflection")
+                                    .and_then(|atoms| FieldLayouts::new(atoms, alloc))
+                                    .map_err(|why| CheckFail::InlineFor { owner: body.owner, at, why })?;
+                                // Nominal types prepare after substitution in extract_adt_fields.
+                                if matches!(body_tys.get(ty), Some(PNode::Tuple(_) | PNode::Record(..))) {
+                                    let root = layouts.ground.copy_from(body_tys, ty, None)
+                                        .map_err(|error| CheckFail::Check { owner: body.owner, error })?;
+                                    layouts.prepare(r, root).map_err(|why| CheckFail::InlineFor {
+                                        owner: body.owner, at, why,
+                                    })?;
+                                }
                                 Some(layouts)
                             } else {
                                 None
@@ -3790,6 +3803,9 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 inputs: OwnedVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
                 input_names: OwnedVec::from_slice_in(&orig_head.input_names, head_alloc),
                 positional_opt_out: OwnedVec::from_slice_in(&orig_head.positional_opt_out, head_alloc),
+                unsafe_hazards: orig_head.unsafe_hazards,
+                param_defaults: orig_head.param_defaults.clone_into_in(head_alloc),
+                param_callables: orig_head.param_callables.clone_into_in(head_alloc),
                 output: orig_head.output,
                 return_regions: OwnedVec::with_capacity_in(orig_head.return_regions.len(), head_alloc),
                 param_regions: OwnedVec::with_capacity_in(orig_head.param_regions.len(), head_alloc),
@@ -4371,6 +4387,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
     }
     let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, cost,
         authority, module, raw_inputs, input_names, positional_opt_out,
+        unsafe_hazards, param_defaults, param_callables,
         fn_ptr_effects, raw_output, raw_self) = {
         let Some(orig) = r.store.fns.get(&orig_key) else {
             return Err(CheckFail::InlineFor {
@@ -4397,6 +4414,9 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             raw_inputs,
             OwnedVec::from_slice_in(&orig.input_names, alloc),
             OwnedVec::from_slice_in(&orig.positional_opt_out, alloc),
+            orig.unsafe_hazards,
+            orig.param_defaults.clone_into_in(alloc),
+            orig.param_callables.clone_into_in(alloc),
             OwnedVec::from_slice_in(&orig.fn_ptr_effects, alloc),
             orig.output,
             orig.self_,
@@ -4428,6 +4448,9 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         inputs: OwnedVec::with_capacity_in(raw_inputs.len(), alloc),
         input_names,
         positional_opt_out,
+        unsafe_hazards,
+        param_defaults,
+        param_callables,
         output: raw_output,
         return_regions: OwnedVec::new_in(alloc),
         param_regions: OwnedVec::new_in(alloc),
@@ -6330,7 +6353,10 @@ pub extern \"C\" fn main() -> i32 {
         let byte = crate::must_ok(tys.intern(PNode::Uint(tc::UintTy::U8)), "u8");
         let n = crate::must_ok(tys.intern(PNode::ConstParam(0)), "N");
         let array = crate::must_ok(tys.intern(PNode::Array(byte, n)), "[u8; N]");
-        let mut fields = FieldLayouts::new(alloc);
+        let cfg = [("target_arch", Some("wasm32")), ("target_pointer_width", Some("32"))];
+        let mut fields = crate::must_ok(FieldLayouts::new(&cfg, alloc), "32-bit reflection");
+        let word = crate::must_ok(tys.intern(PNode::Uint(tc::UintTy::Usize)), "usize");
+        assert_eq!(fields.size_align(&facts, tys.view(), word), Ok((4, 4)));
         assert!(fields.size_align(&facts, tys.view(), array).is_err());
 
         let usize_ty = crate::must_ok(fields.ground.intern(PNode::Uint(tc::UintTy::Usize)), "usize");
@@ -6340,6 +6366,18 @@ pub extern \"C\" fn main() -> i32 {
         let bad = crate::must_ok(tys.intern(PNode::ConstValue { ty: byte, bits: 3 }), "3u8");
         let wrong = crate::must_ok(tys.intern(PNode::Array(byte, bad)), "[u8; 3u8]");
         assert!(fields.size_align(&facts, tys.view(), wrong).is_err());
+        let large = crate::must_ok(tys.intern(PNode::ConstValue { ty: word, bits: 1u128 << 32 }), "2^32");
+        let too_long = crate::must_ok(tys.intern(PNode::Array(byte, large)), "[u8; 2^32]");
+        let mut narrow = crate::must_ok(FieldLayouts::new(&cfg, alloc), "32-bit reflection");
+        assert_eq!(
+            narrow.size_align(&facts, tys.view(), too_long),
+            Err("array length must be a valid usize"),
+        );
+        let arm = [("target_arch", Some("aarch64")), ("target_pointer_width", Some("64"))];
+        let mut wide = crate::must_ok(FieldLayouts::new(&arm, alloc), "AArch64 reflection");
+        assert!(wide.layouts.tbi_top_byte());
+        assert_eq!(wide.size_align(&facts, tys.view(), word), Ok((8, 8)));
+        assert_eq!(wide.size_align(&facts, tys.view(), too_long), Ok((1u64 << 32, 1)));
     }
 
     #[test]

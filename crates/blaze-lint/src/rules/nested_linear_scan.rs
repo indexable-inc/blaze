@@ -417,7 +417,7 @@ impl<'u> Stream<'u> {
     }
 }
 
-fn impl_owner<'u>(v: &View<'u, '_>, i: usize) -> Option<(&'u str, usize)> {
+pub(super) fn impl_owner<'u>(v: &View<'u, '_>, i: usize) -> Option<(&'u str, usize)> {
     let mut at = i + 1;
     if v.punct(at, b'<') {
         at = scope_track::matching_angle_close(v, at)? + 1;
@@ -426,7 +426,7 @@ fn impl_owner<'u>(v: &View<'u, '_>, i: usize) -> Option<(&'u str, usize)> {
     if v.is_ident(end, "for") {
         (name, end) = path_end(v, end + 1)?;
     }
-    Some((v.str_at(name), v.closing(find_loop_body_open(v, end)?)?))
+    Some((v.path_ident(name)?, v.closing(find_loop_body_open(v, end)?)?))
 }
 
 fn indexed(ty: &str) -> bool {

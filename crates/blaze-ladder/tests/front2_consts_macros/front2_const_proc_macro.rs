@@ -108,7 +108,7 @@ fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, 
         shown_from: "/",
         features: &[],
         deps,
-        cfg: &[],
+        cfg: &[("target_pointer_width", Some("64")), ("target_arch", Some("aarch64"))],
         script: None,
     }
 }

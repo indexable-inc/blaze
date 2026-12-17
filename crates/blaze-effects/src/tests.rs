@@ -2216,6 +2216,34 @@ fn dense_call_substitutions_exhaust_the_scan_budget() {
 }
 
 #[test]
+fn bound_argument_refusals_release_ordering_cache_and_violations() {
+    use blaze_own::testing::{TestHeap, every_failure};
+    use crate::{BoundArg, BoundArgError, try_check_bound_args};
+
+    let heap = blaze_own::testing::heap().alloc();
+    with alloc = heap {
+        let solver = guard(solved(&WORLD, &[0x11]), heap);
+        let arg = BoundArg {
+            at: Span { lo: 0, hi: 1 },
+            arg: 0,
+            bound: EffectSet::PURE_BOUND,
+            value: Target::Body(0x11),
+        };
+        let events = every_failure(&TestHeap, |failing| {
+            let erased = blaze_own::Erased::new(failing);
+            let alloc = erased.handle();
+            with alloc = alloc {
+                let bad = try_check_bound_args(&[arg], |i| solver.summary(i))?;
+                let bad = guard(bad, alloc);
+                assert_eq!(bad.len(), 1);
+                Ok::<(), BoundArgError<u128>>(())
+            }
+        });
+        assert!(matches!(events, Ok(n) if n >= 3), "{events:?}");
+    }
+}
+
+#[test]
 fn repeated_bound_arguments_share_one_judgment_and_keep_each_violation() {
     use core::cell::Cell;
     use crate::BoundArg;
@@ -2532,6 +2560,24 @@ fn ctfe_accepts_pure_functions_with_or_without_an_arena() {
 
     assert_eq!(check_ctfe_eligibility(EffectSet::PURE, CapSet::NONE), Ok(()));
     assert_eq!(check_ctfe_eligibility(EffectSet::PURE, CapSet::ALLOC), Ok(()));
+    assert_eq!(check_ctfe_eligibility(EffectSet::ALLOC, CapSet::NONE), Ok(()));
+}
+
+#[cfg(feature = "cap")]
+#[test]
+fn ctfe_combines_packed_and_explicit_capabilities() {
+    use crate::{CapSet, CtfeEligibilityError, check_ctfe_eligibility};
+
+    for (effects, caps, blocking_caps) in [
+        (EffectSet::FS, CapSet::NONE, CapSet::FS),
+        (EffectSet::NET, CapSet::NONE, CapSet::NET),
+        (EffectSet::NET.union(EffectSet::ALLOC), CapSet::FS, CapSet::FS.union(CapSet::NET)),
+    ] {
+        assert_eq!(
+            check_ctfe_eligibility(effects, caps),
+            Err(CtfeEligibilityError { blocking_effects: EffectSet::PURE, blocking_caps }),
+        );
+    }
 }
 
 #[cfg(feature = "cap")]

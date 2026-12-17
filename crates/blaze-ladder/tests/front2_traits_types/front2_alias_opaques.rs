@@ -409,7 +409,7 @@ fn old_frozen_and_inner_versions_request_a_rebuild() {
     assert!(matches!(FrozenHead::read(&bytes), Err(head::FrozenError::Version { found }) if found == head::VERSION - 1));
     record[4..8].copy_from_slice(&(head_record::VERSION - 1).to_le_bytes());
     let store = Store::new(None, fixture.frame, alloc());
-    assert!(matches!(head_record::decode(&record, None, &store.tys, alloc()), Err(HeadRecordError::Version { found }) if found == head_record::VERSION - 1));
+    assert!(matches!(head_record::decode(&record, None, &store.tys, alloc()), Err(HeadRecordError::Version { found, .. }) if found == head_record::VERSION - 1));
     println!("frozen and inner records of an older version require a rebuild");
 }
 

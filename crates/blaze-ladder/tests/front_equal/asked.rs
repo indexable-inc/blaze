@@ -25,6 +25,7 @@ use blaze_ladder::front_words::FnLang;
 use blaze_ladder::front2::body_reads::ReadsDigest;
 use blaze_ladder::front2::builtins_shim::Builtins;
 use blaze_ladder::front2::const_at::{ConstAtWhy, ConstNeed};
+use blaze_ladder::front2::program::lazy::{SharedLazyFrontHandle, shared::SharedKeyOrigin};
 use blaze_ladder::front2::start::RustStart;
 use blaze_ladder::run::RunError;
 use blaze_ladder::seam::{CheckedBodies, FnFacts, FrontEnd, LangRefusal, PositionGap, SeamData, SeamRecipe};
@@ -220,6 +221,48 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         self.inner.specialized_row(i, args, ground)
     }
 
+    fn has_inline_for(&self, i: usize) -> bool {
+        let r = self.inner.has_inline_for(i);
+        self.note(format_args!("has_inline_for {:?}", self.key_of(i)), |o| write!(o, "{r:?}"));
+        r
+    }
+
+    fn item_text(&self, i: usize) -> Option<&str> {
+        let r = self.inner.item_text(i);
+        self.note(format_args!("item_text {:?}", self.key_of(i)), |o| write!(o, "{r:?}"));
+        r
+    }
+
+    fn impl_header_text(&self, i: usize) -> Option<&str> {
+        let r = self.inner.impl_header_text(i);
+        self.note(format_args!("impl_header_text {:?}", self.key_of(i)), |o| write!(o, "{r:?}"));
+        r
+    }
+
+    fn shared_front(&self) -> Option<SharedLazyFrontHandle> {
+        self.inner.shared_front()
+    }
+
+    fn can_share_resolve(&self, item: ItemKey, resolved: Option<ItemKey>) -> bool {
+        self.inner.can_share_resolve(item, resolved)
+    }
+
+    fn key_origin(&self, key: ItemKey, alloc: blaze_own::SharedAlloc<'static>) -> Option<SharedKeyOrigin> {
+        self.inner.key_origin(key, alloc)
+    }
+
+    fn ensure_key_origin(&mut self, key: ItemKey, origin: &SharedKeyOrigin) -> bool {
+        self.inner.ensure_key_origin(key, origin)
+    }
+
+    fn set_clock(&mut self, clock: blaze_core::wait::Monotonic) {
+        self.inner.set_clock(clock)
+    }
+
+    fn take_check_timings(&mut self) -> blaze_ladder::seam::CheckTimings {
+        self.inner.take_check_timings()
+    }
+
     fn specialize_inline_for(&mut self, i: usize, args: &[PTy], ground: PTys<'_>) -> Result<Option<(usize, Option<Checked<'static>>)>, RunError> {
         self.inner.specialize_inline_for(i, args, ground)
     }
@@ -247,6 +290,30 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
 
     fn check_all(&mut self) -> Result<CheckedBodies, RunError> {
         self.inner.check_all()
+    }
+
+    fn restore_checked(&mut self, checked: &mut [Option<Checked<'static>>]) {
+        self.inner.restore_checked(checked)
+    }
+
+    fn prepare_local_read(&mut self, key: ItemKey, enclosers: &[ItemKey]) {
+        self.inner.prepare_local_read(key, enclosers)
+    }
+
+    fn prepare_static_read(&mut self, key: ItemKey) -> Result<bool, RunError> {
+        self.inner.prepare_static_read(key)
+    }
+
+    fn adt_is_gone(&self, adt: ItemKey) -> bool {
+        let r = self.inner.adt_is_gone(adt);
+        self.note(format_args!("adt_is_gone {adt:?}"), |o| write!(o, "{r:?}"));
+        r
+    }
+
+    fn adt_is_holds(&self, adt: ItemKey) -> bool {
+        let r = self.inner.adt_is_holds(adt);
+        self.note(format_args!("adt_is_holds {adt:?}"), |o| write!(o, "{r:?}"));
+        r
     }
 
     fn body_reads(&self, i: usize, checked: &Checked<'static>) -> Option<ReadsDigest> {
@@ -476,6 +543,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
 
     fn opaque_filed(&self, opaque: ItemKey) -> ItemKey {
         self.inner.opaque_filed(opaque)
+    }
+
+    fn opaque_definer(&self, opaque: ItemKey) -> Option<Result<ItemKey, blaze_ladder::front2::tait::DefinerMiss>> {
+        let r = self.inner.opaque_definer(opaque);
+        self.note(format_args!("opaque_definer {opaque:?}"), |o| write!(o, "{r:?}"));
+        r
     }
 
     fn opaque_head(&mut self, opaque: ItemKey) -> Result<bool, blaze_ladder::run::RunError> {

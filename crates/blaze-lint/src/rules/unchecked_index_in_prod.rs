@@ -10,7 +10,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UncheckedIndexInProd,
     name: "unchecked-index-in-prod",
     lint: "unchecked_index_in_prod",
-    version: 16,
+    version: 17,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unchecked-index-in-prod",
@@ -90,6 +90,28 @@ fn fits_array(v: &View<'_, '_>, open: usize, close: usize, bound: Option<u64>) -
     array_len(v.text, v.toks, v.match_pos, open, close).is_some_and(|n| need <= n)
 }
 
+// A colon alone can introduce a field value. Only accept a completed let or
+// a direct parameter of a named function, within the same bounded lookback.
+fn typed_binding(v: &View<'_, '_>, floor: usize, at: usize, recv: usize) -> bool {
+    if !v.punct(at + 1, b':') || v.colons(at + 1) {
+        return false;
+    }
+    let start = if at > 0 && v.is_ident(at - 1, "mut") { at - 1 } else { at };
+    if start > 0 && v.is_ident(start - 1, "let") {
+        // In the initializer the name still refers to the outer binding.
+        return super::func_scan::find_stmt_semi(v, at + 2, recv).is_some();
+    }
+    let Some(function) = (floor..start).rev().find(|&i| v.is_ident(i, "fn") && v.path_ident(i + 1).is_some())
+        else { return false };
+    let Some((open, close)) = super::parameter_list(v, function + 2) else { return false };
+    if !(open < start && at < close && close < recv) {
+        return false;
+    }
+    let mut direct = false;
+    super::capability_shadowed::each_part(v, open + 1, close, |from, _| direct |= from == start);
+    direct
+}
+
 // Bound the lookback even for huge generated bodies. An intervening use of either
 // name may mutate or shadow it, so do not carry a guard past such a use.
 fn locally_bounded(v: &View<'_, '_>, recv: usize, end: usize, bound: Option<u64>) -> bool {
@@ -125,23 +147,29 @@ fn locally_bounded(v: &View<'_, '_>, recv: usize, end: usize, bound: Option<u64>
                 return less || range;
             }
         } else if idx.is_some() && v.ident(at) == idx {
-            if !v.punct(at + 1, b':') || v.colons(at + 1) { return false; }
+            if !typed_binding(v, floor, at, recv) { return false; }
             let mut ty = at + 2;
             if v.colons(ty) { ty += 2; }
             while ty < recv && v.path_ident(ty).is_some() && v.colons(ty + 1) {
                 ty += 3;
             }
             return ty < recv && v.is_ident(ty, "BrandedIdx");
-        } else if v.is_ident(at, name) && !(idx.is_some() && v.punct(at + 1, b':')) {
-            let mut open = at + 2;
+        } else if v.is_ident(at, name) {
             let typed = v.punct(at + 1, b':');
+            if typed && !typed_binding(v, floor, at, recv) { return false; }
+            let binding = if at > 0 && v.is_ident(at - 1, "mut") { at - 1 } else { at };
+            let local = binding > 0 && v.is_ident(binding - 1, "let");
+            // The receiver parameter can follow the branded index parameter.
+            // A local rebinding must still invalidate earlier guards.
+            if idx.is_some() && typed && !local { continue; }
+            if bound.is_none() { return false; }
+            let mut open = at + 2;
             if typed && v.punct(open, b'&') {
                 open += 1;
                 if v.kind(open) == Some(K::Life) { open += 1; }
                 if v.is_ident(open, "mut") { open += 1; }
             }
-            let binding = if at > 0 && v.is_ident(at - 1, "mut") { at - 1 } else { at };
-            if !typed && !(binding > 0 && v.is_ident(binding - 1, "let") && v.punct(at + 1, b'=')) {
+            if !typed && !(local && v.punct(at + 1, b'=')) {
                 return false;
             }
             if !v.punct(open, b'[') { return false; }
@@ -164,6 +192,7 @@ mod tests {
         let rule = Rule::UncheckedIndexInProd;
         let scope = FILE.in_blaze_edition();
         for src in [
+            "fn f(i: usize, col: Col) { col[i] }",
             "comptime fn f() -> type { x.match { Some(a) => a[i], None => T } }",
             "fn f() { x.match { Some(a) => a, None => b }[i] }",
             "fn f() { comptime { make() }[i] }",
@@ -171,6 +200,11 @@ mod tests {
             "fn f(xs: &[u8]) { xs[0] }",
             "fn f() { if i < xs.len() { ys[i] } }",
             "fn f() { if i < xs.len() { xs.clear(); xs[i] } }",
+            "fn f() { if i < xs.len() { let xs: &[u8] = &[]; xs[i] } }",
+            "fn f() { if i < xs.len() { let i: usize = 7; xs[i] } }",
+            "fn f(xs: &[u8]) { let s = S { xs: [0; 4], y: xs[2] }; }",
+            "fn f(xs: &[u8]) { let s = S { x: 0, xs: [0; 4], y: xs[2] }; }",
+            "fn f(xs: &[u8]) { let xs: [u8; 4] = [xs[2]; 4]; }",
             "fn f() { if i < xs.len() { r#xs.clear(); xs[i] } }",
             "fn f(s: &str) { if !s.is_empty() { s[..1] } }",
             "fn f() { if i < xs.len() { xs[i + 1] } }",
@@ -188,6 +222,8 @@ mod tests {
             "fn f() { x.match { Some(a) => a |> get(i), None => None } }",
             "fn f() { [x |> f(), y][1] }",
             "fn f(a: &[u8; 4]) { a[1..=3] }",
+            "fn f<T>(x: (T, T), mut a: [u8; 4]) { a[3] }",
+            "fn f() { let a: [u8; 4] = make(); a[3] }",
             "fn f(a: &[u8]) { if !a.is_empty() { a[0] } }",
             "fn f() { let a = [3, 4]; a[1] }",
             "fn f() { let mut a = [3, 4]; a[1] = 0; }",
@@ -198,6 +234,8 @@ mod tests {
             "fn f() { if i < xs.len() { xs[i] + xs[i] } }",
             "fn f() { for i in 0..xs.len() { xs[i] } }",
             "fn f(i: BrandedIdx<'_>) { col[i] }",
+            "fn f(col: Col, i: BrandedIdx<'_>) { col[i] }",
+            "fn f(i: BrandedIdx<'_>, col: Col) { col[i] }",
             "fn f(i: blaze_own::indexed_soa::BrandedIdx<'_>) { col[i] }",
             "fn f(xs: &[u8]) { let [a, b] = xs else { return }; xs[..] }",
             "#[test] fn f() { xs[i] }",

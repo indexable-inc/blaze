@@ -17,6 +17,8 @@ use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet, check_exact_effec
 
 use crate::guard;
 use crate::facts::{Mode, Target};
+#[cfg(feature = "cap")]
+use crate::marks::EffectCapBridge;
 use crate::marks::{EffectEdition, ItemRow, MarkError};
 use crate::scan::{BoundArg, Cause, Via, Witness};
 use crate::solve::Summary;
@@ -91,7 +93,8 @@ pub const fn check_ctfe_eligibility(
     caps: CapSet,
 ) -> Result<(), CtfeEligibilityError> {
     let blocking_effects = effects.ctfe_blocking_effects();
-    let blocking_caps = caps.ctfe_blocking_caps();
+    let packed = EffectCapBridge::legacy_caps_from_effects(effects.capability_bits());
+    let blocking_caps = caps.union(packed).ctfe_blocking_caps();
     if blocking_effects.is_pure() && blocking_caps.is_empty() {
         Ok(())
     } else {
@@ -461,22 +464,54 @@ impl<I: Copy + Ord> Step<I> {
 
 /// The chain of `word` from `root`'s witness down to the primitive, through each callee's
 /// summary (`summary` looks one up); ends at a site the body has itself, at a row, at an unseen
-/// call, at recursion, or at a body met twice.
+/// call, at recursion, or at a body met twice. Use [`try_chain`] to handle allocation refusal.
 pub fn chain<'s, I: Copy + Ord + 's>(
     root: I,
     first: Witness<I>,
     word: usize,
     summary: impl Fn(I) -> Option<&'s Summary<I>>,
 ) -> Vec<Step<I>> using alloc: Alloc<'_> {
-    let mut steps = guard(Vec::<Step<I>>::new(), alloc);
+    match try_chain(root, first, word, summary) {
+        Ok(steps) => steps,
+        Err(error) => allocation_failed(error.why, alloc),
+    }
+}
+
+/// Like [`chain`], returning a refusal instead of a partial chain on allocation failure.
+pub fn try_chain<'s, I: Copy + Ord + 's>(
+    root: I,
+    first: Witness<I>,
+    word: usize,
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<Vec<Step<I>>, WitnessAllocError> using alloc: Alloc<'_> {
+    collect_chain(Step { body: root, witness: first }, word, summary, core::convert::identity)
+}
+
+fn collect_chain<'s, I: Copy + Ord + 's, T: Copy>(
+    mut step: Step<I>,
+    word: usize,
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+    project: impl Fn(Step<I>) -> T,
+) -> Result<Vec<T>, WitnessAllocError> using alloc: Alloc<'_> {
+    let mut steps = guard(Vec::<T>::new(), alloc);
     let mut seen = guard(BTreeSet::new(), alloc);
-    let mut step = Step { body: root, witness: first };
-    while seen.insert(step.body) {
-        steps.push(step);
+    while seen.try_insert(step.body)? {
+        steps.try_push(project(step))?;
         let Some(next) = step.next(word, &summary) else { break };
         step = next;
     }
-    LinearGuard::dismiss(steps)
+    Ok(LinearGuard::dismiss(steps))
+}
+
+// The ladder's original signatures have no allocation error channel. Keep their
+// fail-fast policy at that boundary, including the allocator's refusal details.
+#[cold]
+#[track_caller]
+fn allocation_failed(why: AllocFailure, alloc: Alloc<'_>) -> ! {
+    match blaze_own::alloc_ref::Describe::refusal(&alloc) {
+        Some(full) => panic!("blaze-effects: {why}: {full}"),
+        None => panic!("blaze-effects: {why}"),
+    }
 }
 
 /// The evidence at one body-relative site, independent of how names are printed.
@@ -573,17 +608,12 @@ pub fn build_witness_diagnostic<'s, I: Copy + Ord + 's>(
     first: Option<Witness<I>>,
     summary: impl Fn(I) -> Option<&'s Summary<I>>,
 ) -> Result<WitnessDiagnostic<I>, WitnessAllocError> using alloc: Alloc<'_> {
-    let mut steps = guard(Vec::new(), alloc);
-    if let (Some(witness), Some(index)) = (first, word.first()) {
-        let mut seen = guard(BTreeSet::new(), alloc);
-        let mut step = Step { body: root, witness };
-        while seen.try_insert(step.body)? {
-            steps.try_push(StructuredStep::from_step(step))?;
-            let Some(next) = step.next(index, &summary) else { break };
-            step = next;
-        }
-    }
-    Ok(WitnessDiagnostic { fix, word, steps: LinearGuard::dismiss(steps) })
+    let steps = if let (Some(witness), Some(index)) = (first, word.first()) {
+        collect_chain(Step { body: root, witness }, index, summary, StructuredStep::from_step)?
+    } else {
+        Vec::new()
+    };
+    Ok(WitnessDiagnostic { fix, word, steps })
 }
 
 /// With a declaration, use [`diagnose_violation_for_declared`] so legacy
@@ -687,16 +717,34 @@ pub struct ArgViolation<I> {
 /// Checks each value passed to a bounded parameter (`#[blaze::pure] F`): its body's judged
 /// summary, its row, or every word when it is unseen, against the bound. `summary` looks up a
 /// settled summary; a body with none yet is an error of the driver's order (it solves the
-/// values first), returned as `Err(inst)`.
+/// values first), returned as `Err(inst)`. Use [`try_check_bound_args`] to handle allocation refusal.
 pub fn check_bound_args<'s, I: Copy + Ord + 's>(
     args: &[BoundArg<I>],
     summary: impl Fn(I) -> Option<&'s Summary<I>>,
 ) -> Result<Vec<ArgViolation<I>>, I> using alloc: Alloc<'_> {
+    match try_check_bound_args(args, summary) {
+        Ok(out) => Ok(out),
+        Err(BoundArgError::Unsolved(i)) => Err(i),
+        Err(BoundArgError::Allocation(why)) => allocation_failed(why, alloc),
+    }
+}
+
+/// An unsettled summary and a refused allocation require different recovery.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoundArgError<I> {
+    Unsolved(I),
+    Allocation(AllocFailure),
+}
+
+/// Like [`check_bound_args`], reporting a refusal without returning partial results.
+pub fn try_check_bound_args<'s, I: Copy + Ord + 's>(
+    args: &[BoundArg<I>],
+    summary: impl Fn(I) -> Option<&'s Summary<I>>,
+) -> Result<Vec<ArgViolation<I>>, BoundArgError<I>> using alloc: Alloc<'_> {
     let mut out = guard(Vec::new(), alloc);
     let mut judged = guard(BTreeMap::<I, Judged<I>>::new(), alloc);
     // Canonicalize before lookup so even the first missing summary is deterministic.
-    let mut ordered = guard(Vec::<BoundArg<I>>::new(), alloc);
-    ordered.extend_from_slice(args);
+    let mut ordered = guard(Vec::try_from_slice(args).map_err(BoundArgError::Allocation)?, alloc);
     ordered.sort_unstable_by_key(|a| (a.at.lo, a.at.hi, a.arg, a.bound, a.value));
     for a in ordered.iter() {
         let (row, witness) = match a.value {
@@ -704,9 +752,10 @@ pub fn check_bound_args<'s, I: Copy + Ord + 's>(
                 let j = match judged.get(&i) {
                     Some(j) => *j,
                     None => {
-                        let Some(s) = summary(i) else { return Err(i) };
+                        let s = summary(i).ok_or(BoundArgError::Unsolved(i))?;
                         let j = judge(s);
-                        let _previous = judged.insert(i, j);
+                        let _previous = judged.try_insert(i, j)
+                            .map_err(|refused| BoundArgError::Allocation(refused.why))?;
                         j
                     }
                 };
@@ -724,7 +773,8 @@ pub fn check_bound_args<'s, I: Copy + Ord + 's>(
             (Some(ws), Some(i)) => ws.get(i).copied().flatten(),
             (None, _) | (Some(_), None) => None,
         };
-        out.push(ArgViolation { arg: *a, extra, witness: w });
+        out.try_push(ArgViolation { arg: *a, extra, witness: w })
+            .map_err(|refused| BoundArgError::Allocation(refused.why))?;
     }
     Ok(LinearGuard::dismiss(out))
 }

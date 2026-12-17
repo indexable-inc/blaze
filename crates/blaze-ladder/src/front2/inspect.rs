@@ -2517,6 +2517,25 @@ impl<T, E, F: From<E>> FromResidual<Result<Infallible, E>> for Result<T, F> {
     }
 
     #[test]
+    fn parameter_defaults_are_checked_against_the_declared_input() -> Result<(), &'static str> {
+        let alloc = test_alloc();
+        let inspect = |declaration: &str| {
+            let mut src = OwnString::from_str_in(BLAZE_PRELUDE, alloc);
+            src.push_str(declaration);
+            inspect_source(src.as_str(), BLAZE_EDITION, Some("probe"), InspectOpts::default(), alloc, alloc)
+        };
+        let good = inspect("fn initial() -> u32 { 1 } fn probe(x: u32 = initial()) -> bool { true }")
+            .map_err(|_| "default could not resolve a declaration-site path")?;
+        assert_eq!(good.items.len(), 1);
+        let Err(super::InspectError::CheckFailed { message }) =
+            inspect("fn probe(x: u32 = false) -> bool { true }")
+        else { return Err("expected invalid default to reject the declaration") };
+        assert!(message.as_str().contains("E0308"));
+        assert!(message.as_str().contains("parameter default 0"));
+        Ok(())
+    }
+
+    #[test]
     fn inspect_inferred_error_union_try_and_residual_narrowing() {
         let alloc = test_alloc();
         let mut src = OwnString::from_str_in(BLAZE_PRELUDE, alloc);

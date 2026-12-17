@@ -110,8 +110,33 @@ pub fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) 
     }
 }
 
-fn unraw(word: &str) -> &str {
+pub(crate) fn unraw(word: &str) -> &str {
     word.strip_prefix("r#").unwrap_or(word)
+}
+
+/// Recognize the opening delimiter of a crate-level entry point in significant tokens.
+#[derive(Default)]
+pub(crate) struct MainScan<'s> {
+    depth: usize,
+    prev: (&'s str, &'s str),
+}
+
+impl<'s> MainScan<'s> {
+    pub(crate) fn at_root(&self) -> bool {
+        self.depth == 0
+    }
+
+    pub(crate) fn push(&mut self, token: &'s str) -> bool {
+        let main = self.at_root() && self.prev.0 == "fn" && unraw(self.prev.1) == "main"
+            && matches!(token, "(" | "<");
+        if matches!(token, "{" | "(" | "[") {
+            self.depth += 1;
+        } else if matches!(token, "}" | ")" | "]") {
+            self.depth = self.depth.saturating_sub(1);
+        }
+        self.prev = (self.prev.1, token);
+        main
+    }
 }
 
 /// Extracts `orig as alias` rename edges from a `use` item's text as `(alias, orig)`.
@@ -346,7 +371,7 @@ pub fn private_function(view: blaze_surface::FileItemsView<'_>, entry: blaze_sur
     matches!(item.detail, blaze_surface::ItemDetail::Fn { body_holds_items: false })
         && !matches!(item.visibility, blaze_surface::WrittenVis::Pub)
         // A root main can expand implicitly (work::may_expand_view).
-        && !(item.parent.is_none() && entry.name == "main")
+        && !(item.parent.is_none() && unraw(entry.name) == "main")
         && view.attrs(item).len() == 0
         && item.parent.map_or(true, |parent| {
             view.item(parent).map_or(false, |entry| entry.item.kind() == blaze_surface::ItemKind::Module)
@@ -575,7 +600,7 @@ mod tests {
     fn only_unattributed_private_free_functions_yield_to_api_heads() -> Result<(), &'static str> {
         let text = "fn hidden() {} pub(crate) fn local() {} pub fn api() {} type Alias = u8;
                     pub use api as exported; impl S { fn method() {} } #[expand] fn entry() {}
-                    fn nested() { struct Local; } fn main() {}
+                    fn nested() { struct Local; } fn main() {} fn r#main() {}
                     mod inner { pub fn visible() {} pub(super) fn restricted() {} }
                     pub use inner::visible;";
         let alloc = blaze_own::testing::heap().alloc();

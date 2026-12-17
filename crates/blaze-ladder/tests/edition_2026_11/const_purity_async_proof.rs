@@ -139,7 +139,7 @@ fn mutable_b(mut s: dep::State) {{
                 shown_from: "/app/",
                 features: &[],
                 deps: &[("dep", 1)],
-                cfg: &[],
+                cfg: &[("target_pointer_width", Some("64")), ("target_arch", Some("aarch64"))],
                 script: None,
             },
             CrateInput {
@@ -151,7 +151,7 @@ fn mutable_b(mut s: dep::State) {{
                 shown_from: "/dep/",
                 features: &[],
                 deps: &[],
-                cfg: &[],
+                cfg: &[("target_pointer_width", Some("64")), ("target_arch", Some("aarch64"))],
                 script: None,
             },
         ];

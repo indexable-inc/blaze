@@ -54,10 +54,10 @@ mod tests;
 pub use blaze_cap::CapSet;
 pub use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet};
 pub use check::{
-    ArgViolation, Declared, EditionCheckError, Judged, RowFixAction, Step, StructuredStep, Violation,
+    ArgViolation, BoundArgError, Declared, EditionCheckError, Judged, RowFixAction, Step, StructuredStep, Violation,
     WitnessAllocError, WitnessDiagnostic, WitnessStepKind, build_witness_diagnostic, chain,
     check_bound_args, check_declared, check_item_for_edition, diagnose_edition_error,
-    diagnose_violation, diagnose_violation_for_declared, judge,
+    diagnose_violation, diagnose_violation_for_declared, judge, try_chain, try_check_bound_args,
 };
 #[cfg(feature = "cap")]
 pub use check::{CtfeEligibilityError, check_ctfe_eligibility};

@@ -24,7 +24,7 @@ use crate::rules::{
     scope_track::is_locally_allowed,
     thread_bound_cache::{field_separator, struct_body_or_semi},
 };
-use crate::{Arg, Rule, Run, Span, Template, TestBits};
+use crate::{Arg, LintError, LintOutput, Rule, Run, Span, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::RedundantAutoDerive,
@@ -53,24 +53,24 @@ pub(crate) fn check_at(
     cands: &mut Vec<Cand>,
     fix_buf: &mut Vec<u8>,
     i: usize,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     if !view.scope.blaze_edition {
-        return;
+        return Ok(());
     }
-    let Some(tok) = view.tok(i) else { return };
+    let Some(tok) = view.tok(i) else { return Ok(()) };
     if tok.in_attr() || tok.after_dot() || tok.after_colons() {
-        return;
+        return Ok(());
     }
     if view.path_ident(i + 1).is_none() {
-        return;
+        return Ok(());
     }
     if is_locally_allowed(view, i, "redundant_auto_derive") {
-        return;
+        return Ok(());
     }
 
     // 1. Walk backward past item visibility (`pub` / `pub(...)`) and contiguous outer `#[...]`.
     let (item_start, struct_is_pub) = item_visibility_before(view, i);
-    let mut attrs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut attrs = LintOutput::keep(Vec::new(), alloc);
     let mut p = item_start;
     while p > 0 {
         let close = p - 1;
@@ -81,19 +81,17 @@ pub(crate) fn check_at(
         if open == 0 || !view.punct(open - 1, b'#') {
             break;
         }
-        attrs.push((open - 1, open, close));
+        attrs.columns_mut().try_push((open - 1, open, close))?;
         p = open - 1;
     }
     if attrs.is_empty() {
-        attrs.free();
-        return;
+        return Ok(());
     }
-    attrs.reverse();
+    attrs.columns_mut().reverse();
 
     // 2. Verify every field is bare `pub` (or unit/empty struct is bare `pub`).
     if !struct_is_all_pub(view, i, struct_is_pub) {
-        attrs.free();
-        return;
+        return Ok(());
     }
 
     // 3. Collect `#[blaze::linear]` / `#[blaze::must_handle]` / `#[blaze::immovable]` and
@@ -118,17 +116,16 @@ pub(crate) fn check_at(
     }
     auto_mask &= !no_auto_mask;
     if auto_mask == 0 {
-        attrs.free();
-        return;
+        return Ok(());
     }
 
     // 4. Inspect each `#[derive(...)]` outer attribute and emit a mechanical fix.
-    let mut kept: Vec<Span> = Vec::new();
+    let mut kept = LintOutput::keep(Vec::new(), alloc);
     for &(hash_idx, open, close) in attrs.iter() {
         let Some((paren_open, paren_close)) = derive_attr_parens(view, open, close) else {
             continue;
         };
-        kept.clear();
+        kept.columns_mut().clear();
         let mut any_redundant = false;
         let mut malformed = false;
         let mut cur = paren_open + 1;
@@ -155,7 +152,7 @@ pub(crate) fn check_at(
             if (trait_bit & auto_mask) != 0 {
                 any_redundant = true;
             } else {
-                kept.push(view.span(item_start_tok, item_end_tok));
+                kept.columns_mut().try_push(view.span(item_start_tok, item_end_tok))?;
             }
             if cur < paren_close && view.punct(cur, b',') {
                 cur += 1;
@@ -167,41 +164,40 @@ pub(crate) fn check_at(
         let attr_span = view.span(hash_idx, close);
         if kept.is_empty() {
             let Some(del_span) = full_attr_delete_span(view.text, attr_span) else { continue };
-            cands.push(Cand {
+            cands.try_push(Cand {
                 template: Template::RedundantAutoDerive,
                 range: attr_span,
                 arg: Some(Arg::Int(0)),
                 plan: Plan::ReplaceBuf { range: del_span, text: Run::default() },
-            });
+            })?;
         } else {
             let Some(paren_open_tok) = view.tok(paren_open) else { continue };
             let prefix_end = crate::index(paren_open_tok.end);
             let prefix_start = crate::index(attr_span.start);
             let Some(prefix) = view.text.get(prefix_start..prefix_end) else { continue };
-            let Ok(from) = u32::try_from(fix_buf.len()) else { continue };
-            fix_buf.extend_from_slice(prefix.as_bytes());
+            let from = crate::count(fix_buf.len())?;
+            fix_buf.try_extend_from_slice(prefix.as_bytes())?;
             for (idx, &sp) in kept.iter().enumerate() {
                 if idx > 0 {
-                    fix_buf.extend_from_slice(b", ");
+                    fix_buf.try_extend_from_slice(b", ")?;
                 }
                 let s = crate::index(sp.start);
                 let e = crate::index(sp.end);
                 if let Some(piece) = view.text.get(s..e) {
-                    fix_buf.extend_from_slice(piece.as_bytes());
+                    fix_buf.try_extend_from_slice(piece.as_bytes())?;
                 }
             }
-            fix_buf.extend_from_slice(b")]");
-            let Ok(to) = u32::try_from(fix_buf.len()) else { continue };
-            cands.push(Cand {
+            fix_buf.try_extend_from_slice(b")]")?;
+            let to = crate::count(fix_buf.len())?;
+            cands.try_push(Cand {
                 template: Template::RedundantAutoDerive,
                 range: attr_span,
                 arg: Some(Arg::Int(0)),
                 plan: Plan::ReplaceBuf { range: attr_span, text: Run { from, to } },
-            });
+            })?;
         }
     }
-    kept.free();
-    attrs.free();
+    Ok(())
 }
 
 /// Returns `(first_token_of_visibility_or_struct, is_bare_pub)` immediately preceding `struct_idx`.

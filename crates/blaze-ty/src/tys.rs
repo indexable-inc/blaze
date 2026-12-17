@@ -217,6 +217,12 @@ impl AliasKind {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FnHeader(pub u32);
 
+/// A binder whose late-bound variable count exceeds the header's 11-bit field.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BoundVarsOverflow {
+    pub bound_vars: u16,
+}
+
 const _: () = assert!(core::mem::size_of::<Ty>() <= 4);
 const _: () = assert!(core::mem::size_of::<FnHeader>() <= 4);
 const _: () = assert!(core::mem::size_of::<Row>() <= 12);
@@ -250,10 +256,21 @@ impl FnHeader {
     /// The safe, non-variadic Rust ABI with no bound variables.
     pub const RUST: FnHeader = FnHeader(0);
 
+    /// For already bounded binders. Panics above 0x07ff. Use [`Self::try_new`] for unchecked counts.
     pub const fn new(abi: u8, is_unsafe: bool, c_variadic: bool, bound_vars: u16) -> FnHeader {
-        // Invariant `fn_header_bound_vars_fit`: a binder of more than 0x07ff late-bound
-        // variables does not fit the header's 11 bits (bits 11..21 hold the 10 effect words).
-        assert!(bound_vars <= BOUND_VARS_MAX, "fn_header_bound_vars_fit: more than 0x07ff late-bound variables");
+        match Self::try_new(abi, is_unsafe, c_variadic, bound_vars) {
+            Ok(header) => header,
+            Err(_) => panic!("fn_header_bound_vars_fit: more than 0x07ff late-bound variables"),
+        }
+    }
+
+    /// Pack a header only if the complete binder count fits.
+    pub const fn try_new(
+        abi: u8, is_unsafe: bool, c_variadic: bool, bound_vars: u16,
+    ) -> Result<Self, BoundVarsOverflow> {
+        if bound_vars > BOUND_VARS_MAX {
+            return Err(BoundVarsOverflow { bound_vars });
+        }
         let mut bits = Cast::<u8, u32>::widen(abi);
         if is_unsafe {
             bits |= UNSAFE_FIELD;
@@ -261,7 +278,7 @@ impl FnHeader {
         if c_variadic {
             bits |= VARIADIC_FIELD;
         }
-        FnHeader(bits | Cast::<u16, u32>::widen(bound_vars) << BOUND_VARS_SHIFT)
+        Ok(FnHeader(bits | Cast::<u16, u32>::widen(bound_vars) << BOUND_VARS_SHIFT))
     }
 
     pub const fn abi(self) -> u8 {
@@ -1419,8 +1436,17 @@ fn stale_mark_cannot_truncate_an_interned_list() {
 
 #[cfg(test)]
 mod fn_header_tests {
-    use super::FnHeader;
+    use super::{BoundVarsOverflow, FnHeader};
     use crate::effect_ty::EffectSet;
+
+    #[test]
+    fn checked_header_preserves_the_largest_binder_and_reports_overflow() {
+        const MAX: Result<FnHeader, BoundVarsOverflow> = FnHeader::try_new(0, false, false, 0x07ff);
+        assert_eq!(MAX.map(FnHeader::bound_vars), Ok(0x07ff));
+        for bound_vars in [0x0800, u16::MAX] {
+            assert_eq!(FnHeader::try_new(0, false, false, bound_vars), Err(BoundVarsOverflow { bound_vars }));
+        }
+    }
 
     /// Every one of the 1024 rows round-trips, a row replaces the one before it whole (bits
     /// 11..21 including `device`, `convergent`, `fs`, and `net`), and no other field moves.

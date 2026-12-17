@@ -1262,6 +1262,15 @@ impl<'n> Locals<'n> {
         if names.seeded_text_of(item).is_some_and(|it| same(it.text)) {
             return Some(item);
         }
+        // A parameter default has independent scope IDs, but its source ranges
+        // still index the declaration scanned by the names library.
+        if let Some(super::keys::Origin::Member { container, kind: super::keys::MemberKind::Anon, .. }) = keys.origin(owner) {
+            if let Some((_, member)) = keys.source_member(names, *container, text) {
+                if member.text == text {
+                    return Some(member.key);
+                }
+            }
+        }
         if let Some(h) = self.heads.get().0.get(&owner).or_else(|| self.heads.get().0.get(&checker_of(item))) {
             return self.library_twin(names, h, text);
         }

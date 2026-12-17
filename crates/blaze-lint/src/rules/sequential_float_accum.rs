@@ -25,7 +25,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SequentialFloatAccum,
     name: "sequential-float-accum",
     lint: "sequential_float_accum",
-    version: 14,
+    version: 15,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "sequential-float-accum",
@@ -44,8 +44,6 @@ const MAX_FN_DEPTH: usize = 32;
 /// Each identifier updates all live reductions. Bound the number of
 /// simultaneous analyses, retaining the outer loops on deeper input.
 const MAX_LOOP_DEPTH: usize = 64;
-/// Maximum deduplicated `+=` hit token indices tracked per unit.
-const MAX_REPORTED: usize = 64;
 
 #[derive(Clone, Copy)]
 struct FloatAcc<'u> {
@@ -81,36 +79,6 @@ struct Loop<'u> {
     len: usize,
 }
 
-struct Reported {
-    idxs: [usize; MAX_REPORTED],
-    len: usize,
-}
-
-impl Reported {
-    const fn new() -> Reported {
-        Reported { idxs: [0; MAX_REPORTED], len: 0 }
-    }
-
-    fn contains(&self, idx: usize) -> bool {
-        let mut k = 0;
-        // Bounded: at most `MAX_REPORTED` entries.
-        while k < self.len {
-            if self.idxs[k] == idx {
-                return true;
-            }
-            k += 1;
-        }
-        false
-    }
-
-    fn push(&mut self, idx: usize) {
-        if self.len < MAX_REPORTED {
-            self.idxs[self.len] = idx;
-            self.len += 1;
-        }
-    }
-}
-
 pub(crate) struct Stream<'u> {
     accs: [FloatAcc<'u>; MAX_ACCS],
     accs_len: usize,
@@ -119,7 +87,6 @@ pub(crate) struct Stream<'u> {
     block_depth: usize,
     pending_item: bool,
     item_group: u32,
-    reported: Reported,
     loops: Vec<Loop<'u>>,
 }
 
@@ -133,7 +100,6 @@ impl<'u> Stream<'u> {
             block_depth: 0,
             pending_item: false,
             item_group: 0,
-            reported: Reported::new(),
             loops: Vec::new(),
         }
     }
@@ -163,7 +129,7 @@ impl<'u> Stream<'u> {
         }
         if entry.len > 0 {
             with alloc = sink.alloc {
-                self.loops.push(entry);
+                let _recorded = sink.record(self.loops.try_push(entry));
             }
         }
     }
@@ -173,10 +139,14 @@ impl<'u> Stream<'u> {
             let Some(entry) = self.loops.pop() else { break };
             for reduction in &entry.reductions[..entry.len] {
                 let Some(hit) = reduction.hit.filter(|_| !reduction.invalid) else { continue };
-                if !self.reported.contains(hit)
-                    && !is_locally_allowed(view, hit, "sequential_float_accum")
-                {
-                    self.reported.push(hit);
+                if !is_locally_allowed(view, hit, "sequential_float_accum") {
+                    // Only a still-active enclosing loop can report this token again.
+                    // Retire its matching reduction, keeping the other accumulators live.
+                    for parent in self.loops.iter_mut() {
+                        for outer in &mut parent.reductions[..parent.len] {
+                            outer.invalid |= outer.hit == Some(hit);
+                        }
+                    }
                     sink.report(view.span(hit, hit + 2), SEQUENTIAL_FLOAT_ACCUM);
                 }
             }
@@ -249,7 +219,8 @@ impl<'u> Stream<'u> {
             K::P(b'{') => {
                 if self.pending_item && self.item_group == 0 {
                     // Signature clauses are not the function body.
-                    if i > 0 && matches!(view.ident(i - 1), Some("const" | "using")) {
+                    let type_name = i >= 3 && (view.colons(i - 3) || view.pair(i - 3, b'-', b'>'));
+                    if i > 0 && super::signature_group(true, view.str_at(i - 1), type_name) {
                         self.block_depth += 1;
                     } else {
                         self.pending_item = false;
@@ -372,6 +343,23 @@ mod tests {
         let text = "fn f() { let mut x = 0.0; comptime { for n in ns { x += n; } }
             for n in ns { x += n; } }";
         assert_eq!(found(R, text, FILE), [("sequential-float-accum", "x +=")]);
+    }
+
+    #[test]
+    fn nested_hits_remain_unique_after_many_sibling_loops() {
+        use core::fmt::Write;
+        let mut text = blaze_own::FixedString::<4096>::new();
+        assert!(text.write_str("fn run() { let mut x = 0.0; ").is_ok());
+        for _ in 0..65 {
+            assert!(text.write_str("for y in ys { for z in zs { x += z; } } ").is_ok());
+        }
+        assert!(text.write_str("}").is_ok());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text: text.as_str(), holes: &[], scope: FILE };
+        assert!(lint(&RuleSet::only(&[R]), &unit, alloc, &mut out).is_ok());
+        assert_eq!(out.list.len(), 65);
+        assert!(out.list.iter().zip(out.list.iter().skip(1)).all(|(a, b)| a.range.start < b.range.start));
     }
 
     #[test]

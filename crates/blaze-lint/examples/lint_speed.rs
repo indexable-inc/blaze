@@ -15,7 +15,7 @@
 
 use core::hint::black_box;
 
-use blaze_lint::{Findings, Rule, RuleSet, Scope, TestBits, Units, lex_floor};
+use blaze_lint::{Findings, Rule, RuleSet, Scope, TestBits, Units, lex_floor, lint_file_imports};
 use blaze_own::{DropWith, LinearGuard, cap::Vec, format_in};
 use blaze_zir::{Edition, detect_blaze_extensions, lower_file};
 use bstd::{
@@ -83,6 +83,9 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnl
         if let Err(error) = units.lint_all_zir(&RuleSet::ALL, black_box(view), file, alloc, &mut found, &mut scopes, |_| {}) {
             return Err(Error::new(format_in!(cx.frame(), "lint_speed: {path}: {error:?}").as_str()));
         }
+        if let Err(error) = lint_file_imports(text, file, alloc, &mut found) {
+            return Err(Error::new(format_in!(cx.frame(), "lint_speed: {path}: imports: {error:?}").as_str()));
+        }
         findings = found.list.len();
     }
     let lint = seconds_since(&clock, start)?;
@@ -90,7 +93,7 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnl
     if lex == 0.0 || lint == 0.0 {
         return Err(Error::new("lint_speed: elapsed time below clock resolution, increase the count"));
     }
-    let bytes = text.len() as f64 * f64::from(times);
+    let bytes = f64::from(view.source_len) * f64::from(times);
     let name = path.rsplit('/').next().unwrap_or(path);
     out.line(cx, format_args!("{name}: {} bytes, {} units, {} rules, {times} times", text.len(), units.list.len(), Rule::ALL.len()))?;
     out.line(cx, format_args!("lex (floor)  {:.1} MB/s  tokens {}", bytes / lex / 1e6, tokens))?;

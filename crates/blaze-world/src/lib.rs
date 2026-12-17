@@ -176,6 +176,12 @@ fn manifest_view<'b, 'w>(
 /// A tree of files a crate is read from: a path is `/`-separated, relative to the tree's root,
 /// without `.` or `..`.
 pub trait Tree {
+    /// Optional checkout inventory for a tree-relative root. Return paths in
+    /// [`SourceTexts::dir_modules`] form, held by the tree or the world arena.
+    fn dir_modules<'w>(&'w self, _root: &str, _bump: Bump<'w>) -> Result<Option<&'w [&'w str]>, Unread<'w>> {
+        Ok(None)
+    }
+
     /// A TABLE's bytes of the file at `path`, or `None` when the table has none: the form for a
     /// tree that cannot fail to read (a test's table, an empty tree), reached through
     /// [`Tree::source`]'s default as [`Found::of_table`]. A tree that reads a disk or a store
@@ -570,10 +576,9 @@ impl<'w> Texts<'w> {
     /// submodule's path, a compressed file that does not inflate). Each cause is held in the
     /// world's arena (`self.bump`, `'w`), as the seam's lifetime asks.
     fn bytes(&self, path: &str) -> Found<&'w [u8], Unread<'w>> {
-        let Some((tree, inner)) = path.strip_prefix('/').and_then(|rest| rest.split_once('/')) else {
+        let Some((tree, inner)) = tree_path(path) else {
             return Found::Absent;
         };
-        let Ok(tree) = tree.parse::<usize>() else { return Found::Absent };
         if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| index(*t) == tree && *p == inner) {
             return Found::Known(text.as_bytes());
         }
@@ -591,6 +596,41 @@ impl<'w> Texts<'w> {
                 }
             }
         }
+    }
+}
+
+fn tree_path(path: &str) -> Option<(usize, &str)> {
+    let (tree, inner) = path.strip_prefix('/')?.split_once('/')?;
+    let Ok(index) = tree.parse::<usize>() else { return None };
+    Some((index, inner))
+}
+
+/// Both checkout and pack discovery receive paths relative to the root's parent.
+/// Discovery removes one layout prefix, so even a literal nested src/ survives.
+struct ModuleFiles<'w> {
+    bump: Bump<'w>,
+    files: Scoped<'w, &'w str>,
+}
+
+impl<'w> ModuleFiles<'w> {
+    fn new(bump: Bump<'w>) -> Self {
+        Self { bump, files: Scoped::new(Vec::new(), bump.alloc()) }
+    }
+
+    fn add(&mut self, entry: &str, path: &str) -> Result<(), Unread<'w>> {
+        if path != entry && path.ends_with(".rs") {
+            with alloc = self.bump.alloc() {
+                let name: &'w str = self.bump.alloc_str(&join("src", path));
+                self.files.try_push(name).map_err(|_| Unread {
+                    path: name, why: &"module inventory allocation refused",
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> &'w [&'w str] {
+        self.bump.alloc_slice_copy(self.files.as_slice())
     }
 }
 
@@ -614,10 +654,49 @@ impl fmt::Display for NotUtf8 {
 }
 
 impl<'w> SourceTexts<'w> for Texts<'w> {
+    fn dir_modules(&self, _krate: usize, root: &str) -> Result<Option<&'w [&'w str]>, Unread<'w>> {
+        let invalid = || Unread { path: self.bump.alloc_str(root), why: &"invalid world crate root" };
+        let (tree, inner) = tree_path(root).ok_or_else(invalid)?;
+        if inner.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(invalid());
+        }
+        let Some(at) = tree.checked_sub(1) else {
+            return self.checkout.dir_modules(inner, self.bump);
+        };
+        let pack = self.packs.get(at).ok_or_else(invalid)?;
+        let (prefix, entry) = inner.split_at(inner.rfind('/').map_or(0, |i| i + 1));
+        let row = |index| pack.try_entry(index).map_err(|cause| Unread {
+            path: self.bump.alloc_str(root),
+            why: self.bump.alloc_val(PackReadRefused(cause)),
+        });
+        // A git pack may contain many packages. Seek to this directory's first
+        // row, then walk only its contiguous range of verified metadata.
+        let (mut low, mut high) = (0, pack.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if row(mid)?.path < prefix {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let mut files = ModuleFiles::new(self.bump);
+        for at in low..pack.len() {
+            let file = row(at)?;
+            let Some(path) = file.path.strip_prefix(prefix) else { break };
+            match file.mode {
+                blaze_fetch::Mode::File | blaze_fetch::Mode::Exec => files.add(entry, path)?,
+                blaze_fetch::Mode::Link | blaze_fetch::Mode::Submodule => {}
+            }
+        }
+        Ok(Some(files.finish()))
+    }
+
     /// The table form, for the readers blaze-scope has not yet moved to
     /// [`SourceTexts::source`] (its `PORT IN PROGRESS` note: the include read, `file_at`,
-    /// lib_features.rs, the front2 wrappers): what they cannot express, an unknown read, they
-    /// see as `None`. Every read this crate can answer truly goes through
+    /// the front2 wrappers): what they cannot express, an unknown read, they
+    /// see as `None`. Feature scanning uses ShelfTexts to preserve the cause.
+    /// Every read this crate can answer truly goes through
     /// [`SourceTexts::source`] / [`SourceTexts::source_data`] below; this goes with the trait
     /// method once those callers are ported.
     fn read(&self, krate: usize, path: &str) -> Option<&'w str> {

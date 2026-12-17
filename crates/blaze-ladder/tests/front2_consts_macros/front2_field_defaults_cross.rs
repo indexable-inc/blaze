@@ -161,7 +161,7 @@ fn an_options_struct_from_another_crate() {
     let mut old = bytes.to_vec();
     old[4..8].copy_from_slice(&(head_record::VERSION - 1).to_le_bytes());
     match decode(&old, None, &store.tys, alloc) {
-        Err(HeadRecordError::Version { found }) if found == head_record::VERSION - 1 => {}
+        Err(HeadRecordError::Version { found, .. }) if found == head_record::VERSION - 1 => {}
         Err(e) => panic!("a previous-version record: refused, but not as another version: {e}"),
         Ok(_) => panic!("a previous-version record was read"),
     }

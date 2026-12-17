@@ -29,7 +29,7 @@ impl<'t> Library<'t> {
     /// The names are held in `bump`, the caller's arena, alive as long as the library.
     pub fn solve(inputs: &'t Inputs<'t>, crates: &[CrateInput<'t>], bump: Bump<'t>) -> Result<Library<'t>, ApartError<'t>> {
         let scratch = ScratchSerial::new();
-        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &scratch, bump)?;
+        let apart = inputs.texts.resolving(crates, |texts| Apart::solve(crates, 0, inputs.sysroot, texts, &scratch, bump))??;
         Ok(Library { inputs, apart })
     }
 
@@ -43,7 +43,7 @@ impl<'t> Library<'t> {
     pub fn inputs_for(&self, user: &'t UserCrate<'t>) -> Inputs<'t> {
         let of = self.inputs;
         Inputs {
-            texts: Texts { user: user.files, packs: Shared::Borrowed(&of.texts.packs), arena: of.texts.arena },
+            texts: Texts { user: user.files, packs: Shared::Borrowed(&of.texts.packs), arena: of.texts.arena, failed: std::sync::OnceLock::new() },
             program_cfg: if user.panic == of.user.panic {
                 Shared::Borrowed(&of.program_cfg)
             } else {
@@ -61,8 +61,8 @@ impl<'t> Library<'t> {
     /// Every crate's names for the program of `inputs` ([`Library::inputs_for`]; `crates` its
     /// `crates()`): the program's crate resolved now, over the library. What
     /// [`Inputs::resolve`] answers for the same program.
-    pub fn names(&self, inputs: &Inputs<'t>, crates: &[CrateInput<'t>]) -> Result<Names<'t>, ApartError<'t>> {
+    pub fn names(&self, inputs: &'t Inputs<'t>, crates: &[CrateInput<'t>]) -> Result<Names<'t>, ApartError<'t>> {
         let scratch = ScratchSerial::new();
-        self.apart.finish(crates, &inputs.texts, &scratch)
+        inputs.texts.resolving(crates, |texts| self.apart.finish(crates, texts, &scratch))?
     }
 }

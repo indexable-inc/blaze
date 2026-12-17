@@ -12,7 +12,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LegacyEffectAttr,
     name: "legacy-effect-attr",
     lint: "legacy_effect_attr",
-    version: 14,
+    version: 15,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -21,11 +21,11 @@ pub(crate) const RULE: Module = Module {
         },
         Kind {
             name: "legacy-effect-list",
-            message: "Blaze 2026.11 declares positive effects in the signature. Move this list to `/ { io, alloc }` before the body or semicolon, omitting the row for pure functions",
+            message: "Declare intrinsic effects in the signature with `/ { block }` and capabilities with `using`. Omit the row for pure functions",
         },
         Kind {
             name: "legacy-effect-clause",
-            message: "Blaze 2026.11 uses `/` to introduce effects. Replace the legacy `!` with `/` as in `fn read() / { io }`",
+            message: "Replace the legacy clause with an intrinsic row such as `/ { block }`. Declare capabilities separately with `using`",
         },
     ],
 };
@@ -58,25 +58,49 @@ fn after_params(view: &View<'_, '_>, function: usize) -> Option<usize> {
     Some(parameter_list(view, function + 2)?.1 + 1)
 }
 
-/// Both old syntaxes require a nonempty list of positive effects. In particular,
-/// a type macro's braced input can occupy the same position as an effect row.
-fn effect_list(view: &View<'_, '_>, mut at: usize, end: usize) -> bool {
+enum EffectList {
+    Intrinsic,
+    NeedsMigration,
+}
+
+/// Unknown bang inputs may be type macros. Recognize legacy words for
+/// diagnostics, but only copy a complete, compatible intrinsic row verbatim.
+fn effect_list(view: &View<'_, '_>, mut at: usize, end: usize) -> Option<EffectList> {
+    const DEVICE: u8 = 1;
+    const BLOCK: u8 = 2;
+    const SUSPEND: u8 = 4;
+    let mut seen = 0u8;
+    let mut migration = false;
     while at < end {
-        if !matches!(view.ident(at), Some(
-            "io" | "alloc" | "panic" | "state" | "block" | "diverge" | "async" | "suspend" | "unsafe"
-                | "fs" | "net" | "clock" | "env" | "rand" | "ffi" | "sync" | "gpu" | "time" | "proc"
-        )) {
-            return false;
-        }
+        let bit = match view.ident(at)? {
+            "device" | "Device" => DEVICE,
+            "block" | "Block" => BLOCK,
+            "suspend" | "Suspend" => SUSPEND,
+            "panic" | "Panic" => 8,
+            "state" | "State" => 16,
+            "diverge" | "Diverge" => 32,
+            "convergent" | "Convergent" => 64,
+            "io" | "alloc" | "Alloc" | "async" | "unsafe" | "fs" | "Fs" | "net" | "Net"
+            | "clock" | "env" | "rand" | "ffi" | "sync" | "gpu" | "time" | "proc" => 0,
+            _ => return None,
+        };
+        // A repeated effect is rejected even when its two spellings differ.
+        migration |= bit == 0 || seen & bit != 0;
+        seen |= bit;
         if at + 1 == end {
-            return true;
+            let incompatible = seen & DEVICE != 0 && seen & (BLOCK | SUSPEND) != 0;
+            return Some(if migration || incompatible {
+                EffectList::NeedsMigration
+            } else {
+                EffectList::Intrinsic
+            });
         }
         if !view.punct(at + 1, b',') {
-            return false;
+            return None;
         }
         at += 2;
     }
-    false
+    None
 }
 
 fn clause(view: &View<'_, '_>, function: usize) -> Option<(Span, u32, Plan)> {
@@ -120,10 +144,13 @@ fn clause(view: &View<'_, '_>, function: usize) -> Option<(Span, u32, Plan)> {
         return None;
     }
     let close = view.closing(at + 1)?;
-    if !matches!(view.str_at(close + 1), "{" | ";" | "where" | "using" | "requires" | "ensures")
-        || !effect_list(view, at + 2, close)
-    {
+    if !matches!(view.str_at(close + 1), "{" | ";" | "/" | "where" | "using" | "requires" | "ensures") {
         return None;
+    }
+    if matches!(effect_list(view, at + 2, close)?, EffectList::NeedsMigration)
+        || row_position(view, close + 1).is_none()
+    {
+        return Some((view.span(at, close), 2, Plan::None));
     }
     let range = view.span(at, at);
     // Comments are absent from the token stream. Keep the new slash separate.
@@ -159,7 +186,7 @@ fn attribute(
     if !view.is_ident(name, "expect") || !view.punct(name + 1, b'(') || view.closing(name + 1) != close.checked_sub(1) {
         return Ok(None);
     }
-    let plan = if inner || !effect_list(view, name + 2, close - 1) {
+    let plan = if inner || !matches!(effect_list(view, name + 2, close - 1), Some(EffectList::Intrinsic)) {
         Plan::None
     } else if let Some((at, gap)) = effect_insertion(view, close + 1) {
         let effects = view.span(name + 2, close - 2).of(view.text);
@@ -195,12 +222,19 @@ fn effect_insertion(view: &View<'_, '_>, mut at: usize) -> Option<(u32, &'static
     if !view.is_ident(at, "fn") {
         return None;
     }
-    at = after_params(view, at)?;
+    let insert = row_position(view, after_params(view, at)?)?;
+    let last = view.tok(insert - 1)?.end;
+    let gap = if !view.punct(insert, b';') && view.touching(insert - 1) { " " } else { "" };
+    Some((last, gap))
+}
+
+/// A slash may introduce either a braced list or a polymorphic row.
+fn row_position(view: &View<'_, '_>, mut at: usize) -> Option<usize> {
     let end = item_terminator(view, at, true)?;
     let mut insert = end;
     // Keep scanning past the first clause. An existing row can follow a predicate.
     while at < end {
-        if matches!(view.str_at(at), "/" | "!") && view.punct(at + 1, b'{') {
+        if view.punct(at, b'/') || (view.punct(at, b'!') && view.punct(at + 1, b'{')) {
             return None;
         }
         if matches!(view.kind(at), Some(K::P(b'(' | b'[' | b'{'))) {
@@ -214,9 +248,7 @@ fn effect_insertion(view: &View<'_, '_>, mut at: usize) -> Option<(u32, &'static
         }
         at += 1;
     }
-    let last = view.tok(insert - 1)?.end;
-    let gap = if !view.punct(insert, b';') && view.touching(insert - 1) { " " } else { "" };
-    Some((last, gap))
+    Some(insert)
 }
 
 #[cfg(test)]
@@ -244,40 +276,40 @@ mod tests {
     #[test]
     fn moves_expect_and_replaces_signature_bangs() {
         for (src, fixed) in [
-            ("#[blaze::expect(io, alloc)] pub fn f() {}", "pub fn f() / { io, alloc } {}"),
-            ("#[blaze::expect(io)] #[inline] fn read() {}", "#[inline] fn read() / { io } {}"),
+            ("#[blaze::expect(block, state)] pub fn f() {}", "pub fn f() / { block, state } {}"),
+            ("#[blaze::expect(block)] #[inline] fn read() {}", "#[inline] fn read() / { block } {}"),
             (
-                "#[blaze::expect(io)] fn f(x: u32) requires(x > 0) {}",
-                "fn f(x: u32) / { io } requires(x > 0) {}",
+                "#[blaze::expect(block)] fn f(x: u32) requires(x > 0) {}",
+                "fn f(x: u32) / { block } requires(x > 0) {}",
             ),
-            ("#[blaze::expect(io)] fn f() -> u32 ensures(true) { 1 }", "fn f() -> u32 / { io } ensures(true) { 1 }"),
-            ("#[blaze::expect(io)] fn f() using fs {}", "fn f() / { io } using fs {}"),
-            ("#[blaze::expect(io)] fn f<T>() where T: Copy {}", "fn f<T>() / { io } where T: Copy {}"),
+            ("#[blaze::expect(block)] fn f() -> u32 ensures(true) { 1 }", "fn f() -> u32 / { block } ensures(true) { 1 }"),
+            ("#[blaze::expect(block)] fn f() using fs {}", "fn f() / { block } using fs {}"),
+            ("#[blaze::expect(block)] fn f<T>() where T: Copy {}", "fn f<T>() / { block } where T: Copy {}"),
             (
-                "#[blaze::expect(fs, net)] #[cfg(unix)] #[doc = \"reads\"] pub(crate) fn read() {}",
-                "#[cfg(unix)] #[doc = \"reads\"] pub(crate) fn read() / { fs, net } {}",
+                "#[blaze::expect(device, convergent)] #[cfg(unix)] #[doc = \"reads\"] pub(crate) fn read() {}",
+                "#[cfg(unix)] #[doc = \"reads\"] pub(crate) fn read() / { device, convergent } {}",
             ),
-            ("trait T { #[blaze::expect(io)] fn f(); }", "trait T { fn f() / { io }; }"),
-            ("fn f() ! { io } {}", "fn f() / { io } {}"),
-            ("fn f() !/*keep*/{ io } {}", "fn f() / /*keep*/{ io } {}"),
-            ("fn f()!// keep\n{ io } {}", "fn f() / // keep\n{ io } {}"),
-            ("fn f() -> u32 ! { io } {}", "fn f() -> u32 / { io } {}"),
+            ("trait T { #[blaze::expect(block)] fn f(); }", "trait T { fn f() / { block }; }"),
+            ("fn f() ! { block } {}", "fn f() / { block } {}"),
+            ("fn f() !/*keep*/{ block } {}", "fn f() / /*keep*/{ block } {}"),
+            ("fn f()!// keep\n{ block } {}", "fn f() / // keep\n{ block } {}"),
+            ("fn f() -> u32 ! { block } {}", "fn f() -> u32 / { block } {}"),
             ("fn f() -> &str ! { state } {}", "fn f() -> &str / { state } {}"),
-            ("fn f() -> () ! { io } {}", "fn f() -> () / { io } {}"),
-            ("fn f() -> [T; 2] ! { io } {}", "fn f() -> [T; 2] / { io } {}"),
-            ("fn f() -> Option<u32> ! { io } {}", "fn f() -> Option<u32> / { io } {}"),
-            ("fn f() -> Option<u32>! { io } {}", "fn f() -> Option<u32> / { io } {}"),
-            ("fn f()!{ io } {}", "fn f() / { io } {}"),
+            ("fn f() -> () ! { block } {}", "fn f() -> () / { block } {}"),
+            ("fn f() -> [T; 2] ! { block } {}", "fn f() -> [T; 2] / { block } {}"),
+            ("fn f() -> Option<u32> ! { block } {}", "fn f() -> Option<u32> / { block } {}"),
+            ("fn f() -> Option<u32>! { block } {}", "fn f() -> Option<u32> / { block } {}"),
+            ("fn f()!{ block } {}", "fn f() / { block } {}"),
             (
-                "fn f<'a>() -> &'a mut path::Ty<([u8; 2], T)>! { alloc } {}",
-                "fn f<'a>() -> &'a mut path::Ty<([u8; 2], T)> / { alloc } {}",
+                "fn f<'a>() -> &'a mut path::Ty<([u8; 2], T)>! { suspend } {}",
+                "fn f<'a>() -> &'a mut path::Ty<([u8; 2], T)> / { suspend } {}",
             ),
-            ("fn f(x: u32) -> u32 ! { io, alloc } { x }", "fn f(x: u32) -> u32 / { io, alloc } { x }"),
-            ("trait T { fn f() ! { io }; }", "trait T { fn f() / { io }; }"),
-            ("fn f<T>() ! { io } where T: Copy {}", "fn f<T>() / { io } where T: Copy {}"),
-            ("fn f() ! { io } using fs {}", "fn f() / { io } using fs {}"),
-            ("fn f(x: u32) ! { io } requires(x > 0) {}", "fn f(x: u32) / { io } requires(x > 0) {}"),
-            ("fn f() ! { io } ensures(true) {}", "fn f() / { io } ensures(true) {}"),
+            ("fn f(x: u32) -> u32 ! { block, state } { x }", "fn f(x: u32) -> u32 / { block, state } { x }"),
+            ("trait T { fn f() ! { block }; }", "trait T { fn f() / { block }; }"),
+            ("fn f<T>() ! { block } where T: Copy {}", "fn f<T>() / { block } where T: Copy {}"),
+            ("fn f() ! { block } using fs {}", "fn f() / { block } using fs {}"),
+            ("fn f(x: u32) ! { block } requires(x > 0) {}", "fn f(x: u32) / { block } requires(x > 0) {}"),
+            ("fn f() ! { block } ensures(true) {}", "fn f() / { block } ensures(true) {}"),
         ] {
             assert!(found(RULE, src, FILE).is_empty());
             assert_fix(RULE, src, fixed);
@@ -289,15 +321,28 @@ mod tests {
     fn unsupported_expectations_are_diagnostic_only() {
         for src in [
             "#[blaze::expect()] fn f() {}",
+            "#[blaze::expect(io, alloc)] fn f() {}",
+            "#[blaze::expect(alloc)] fn f() {}",
+            "#[blaze::expect(fs, net)] fn f() {}",
+            "#[blaze::expect(block, device)] fn f() {}",
+            "#[blaze::expect(state, State)] fn f() {}",
+            "#[blaze::expect(state)] fn run(cb: fn() / e) / e { cb() }",
+            "#[blaze::expect(state)] fn f<T>() where T: Copy / e {}",
+            "fn f() ! { io } {}",
+            "fn f() ! { alloc, state } {}",
+            "fn f() ! { fs, net, clock, env, rand, unsafe, async } {}",
+            "fn f() ! { device, suspend } {}",
+            "fn f() ! { panic } / { state } {}",
+            "fn f() ! { panic } requires(true) / e {}",
             "#[blaze::expect(IO)] fn f() {}",
             "#[blaze::expect(unknown)] fn f() {}",
             "#[blaze::expect(io alloc)] fn f() {}",
             "#[blaze::expect(io,,alloc)] fn f() {}",
             "#[blaze::expect(io, alloc(x))] fn f() {}",
             "#[blaze::expect(io + net)] fn f() {}",
-            "#[blaze::expect(io)] #[inline] fn f() / { alloc } {}",
-            "#[blaze::expect(io)] fn f<T>() where T: Copy / { alloc } {}",
-            "#[blaze::expect(io)] fn f<T>() / { alloc } where T: Copy {}",
+            "#[blaze::expect(block)] #[inline] fn f() / { state } {}",
+            "#[blaze::expect(block)] fn f<T>() where T: Copy / { state } {}",
+            "#[blaze::expect(block)] fn f<T>() / { state } where T: Copy {}",
         ] {
             assert_fix(RULE, src, src);
         }

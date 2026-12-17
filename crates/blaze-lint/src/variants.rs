@@ -167,6 +167,8 @@ struct Open {
     count: u32,
     /// The current variant has its name.
     named: bool,
+    /// Only angles directly inside the enum can hide a variant separator.
+    angles: u32,
     /// A variant has `#[cfg(..)]` (its count is not one number), or the enum is in an attribute,
     /// a macro body or another enum's braces: no fact.
     skip: bool,
@@ -260,14 +262,16 @@ impl<'a> Variants<'a> {
         if !text.contains("enum") {
             return Ok(made);
         }
-        let toks = LinearGuard::new(lex(text), move |toks| toks.drop_with(alloc));
+        let mut toks = LinearGuard::new(Vec::<T>::new(), move |toks| toks.drop_with(alloc));
+        lex(text, &mut toks)?;
         let mut frames = LinearGuard::new(Vec::<Frame>::new(), move |frames| frames.drop_with(alloc));
         let mut open = LinearGuard::new(Vec::<Open>::new(), move |open| open.drop_with(alloc));
         let mut pending = Pending::None;
         let root = Frame { f: F::Block, module: ROOT, in_block: false, quiet: false };
         let word = |t: T| &text[crate::index(t.start)..crate::index(t.end)];
         let is = |i: usize, g: G| toks.get(i).is_some_and(|t| t.g == g);
-        for i in 0..toks.len() {
+        let mut indices = 0..toks.len();
+        while let Some(i) = indices.next() {
             let t = toks[i];
             let top = frames.last().copied().unwrap_or(root);
             match t.g {
@@ -293,13 +297,39 @@ impl<'a> Variants<'a> {
                         if count(made.tables.0.sites.len())? >= MAX_SITES {
                             return Err(LintError::Capped { what: "variant-count sites in one file", cap: MAX_SITES });
                         }
-                        made.tables.0.sites.push(site);
+                        made.tables.0.sites.try_push(site)?;
                     }
                 }
                 G::P(b';') => pending = Pending::None,
+                G::P(b'<') => {
+                    if let F::Enum(at) = top.f {
+                        let e = &mut open[crate::index(at)];
+                        // A turbofish or qualified path can itself start with
+                        // nested angles. Only consume `<<` as a shift outside them.
+                        let turbofish = i >= 2 && is(i - 2, G::P(b':')) && is(i - 1, G::P(b':'));
+                        if e.angles != 0 || turbofish || (i >= 1 && is(i - 1, G::P(b'='))) {
+                            e.angles += 1;
+                        } else if toks.get(i + 1).is_some_and(|n| n.g == G::P(b'<') && n.start == t.end) {
+                            let _ = indices.next();
+                        } else {
+                            e.skip = true;
+                        }
+                    }
+                }
+                G::P(b'>') => {
+                    if let F::Enum(at) = top.f {
+                        let e = &mut open[crate::index(at)];
+                        if e.angles != 0 && !(i >= 1 && is(i - 1, G::P(b'-'))) {
+                            e.angles -= 1;
+                        }
+                    }
+                }
                 G::P(b',') => {
                     if let F::Enum(at) = top.f {
                         let e = &mut open[crate::index(at)];
+                        if e.angles != 0 {
+                            continue;
+                        }
                         if e.named {
                             e.count += 1;
                         }
@@ -322,15 +352,16 @@ impl<'a> Variants<'a> {
                                 },
                                 Pending::Enum(name, generic) => {
                                     let at = count(open.len())?;
-                                    open.push(Open {
+                                    open.try_push(Open {
                                         name,
                                         generic,
                                         count: 0,
                                         named: false,
+                                        angles: 0,
                                         skip: top.quiet,
                                         module: top.module,
                                         in_block: top.in_block,
-                                    });
+                                    })?;
                                     Frame { f: F::Enum(at), module: top.module, in_block: top.in_block, quiet: true }
                                 }
                                 Pending::Macro => Frame { f: F::Macro, module: top.module, in_block: true, quiet: true },
@@ -347,7 +378,9 @@ impl<'a> Variants<'a> {
                                 // `#[cfg(..)]` or `#[cfg_attr(..)]` on a variant: its count is not
                                 // one number, so the enum is no fact.
                                 if let F::Enum(at) = top.f {
-                                    let cfg = toks.get(i + 1).is_some_and(|n| matches!(word(*n), "cfg" | "cfg_attr"));
+                                    let cfg = toks.get(i + 1).is_some_and(|n| {
+                                        matches!(word(*n).trim_start_matches("r#"), "cfg" | "cfg_attr")
+                                    });
                                     if cfg {
                                         open[crate::index(at)].skip = true;
                                     }
@@ -358,7 +391,7 @@ impl<'a> Variants<'a> {
                             }
                         }
                     };
-                    frames.push(frame);
+                    frames.try_push(frame)?;
                 }
                 G::P(b'}' | b')' | b']') => {
                     // A closer with nothing open is a syntax error the outline reports; this
@@ -367,21 +400,21 @@ impl<'a> Variants<'a> {
                     if let F::Enum(at) = frame.f {
                         let e = open[crate::index(at)];
                         let total = e.count + u32::from(e.named);
-                        if !e.skip && total >= MIN_COUNT {
+                        if !e.skip && e.angles == 0 && total >= MIN_COUNT {
                             if count(made.tables.0.enums.len())? >= MAX_ENUMS {
                                 return Err(LintError::Capped { what: "variant-count enums in one file", cap: MAX_ENUMS });
                             }
                             let from = count(made.tables.0.names.len())?;
-                            made.tables.0.names.extend_from_slice(e.name.of(text).as_bytes());
+                            made.tables.0.names.try_extend_from_slice(e.name.of(text).as_bytes())?;
                             let name = Run { from, to: count(made.tables.0.names.len())? };
-                            made.tables.0.enums.push(EnumFact {
+                            made.tables.0.enums.try_push(EnumFact {
                                 name,
                                 count: total,
                                 match_bytes: 0,
                                 module: e.module,
                                 in_block: e.in_block,
                                 generic: e.generic,
-                            });
+                            })?;
                             if total < 64 {
                                 made.count_mask |= 1u64 << total;
                             } else {
@@ -593,27 +626,27 @@ impl<'a> VariantsView<'a> {
                     FIXED
                 };
                 let args_from = count(out.args.len())?;
-                out.args.push(Arg::Int(reason));
+                out.args.try_push(Arg::Int(reason))?;
                 for e in matching {
                     let from = count(out.text.len())?;
-                    out.text.extend_from_slice(self.name(e));
-                    out.args.push(Arg::Text(Run { from, to: count(out.text.len())? }));
+                    out.text.try_extend_from_slice(self.name(e))?;
+                    out.args.try_push(Arg::Text(Run { from, to: count(out.text.len())? }))?;
                 }
                 let args = Run { from: args_from, to: count(out.args.len())? };
                 let fixes_from = count(out.fixes.len())?;
                 if !many && reason == FIXED {
                     let from = count(out.text.len())?;
-                    out.text.extend_from_slice(b"core::mem::variant_count::<");
-                    out.text.extend_from_slice(self.name(first));
-                    out.text.extend_from_slice(b">()");
+                    out.text.try_extend_from_slice(b"core::mem::variant_count::<")?;
+                    out.text.try_extend_from_slice(self.name(first))?;
+                    out.text.try_extend_from_slice(b">()")?;
                     let text = Run { from, to: count(out.text.len())? };
                     let edits_from = count(out.edits.len())?;
-                    out.edits.push(Edit { range, text });
-                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                    out.edits.try_push(Edit { range, text })?;
+                    out.fixes.try_push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } })?;
                 }
                 let fixes = Run { from: fixes_from, to: count(out.fixes.len())? };
                 let template = if many { Template::VariantCountMany } else { Template::VariantCount };
-                out.list.push(Finding { template, range, args, fixes });
+                out.list.try_push(Finding { template, range, args, fixes })?;
             }
         }
         Ok(())
@@ -621,8 +654,8 @@ impl<'a> VariantsView<'a> {
 }
 
 /// The significant tokens of `text`: no whitespace, no comment.
-fn lex(text: &str) -> Vec<T> using alloc: Alloc<'_> {
-    let mut toks = Vec::with_capacity((text.len() / 5 + 8).min(64 * 1024));
+fn lex(text: &str, toks: &mut Vec<T>) -> Result<(), LintError> using alloc: Alloc<'_> {
+    toks.try_reserve((text.len() / 5 + 8).min(64 * 1024))?;
     let mut pos = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let (start, end) = (pos, pos + token.len);
@@ -634,14 +667,15 @@ fn lex(text: &str) -> Vec<T> using alloc: Alloc<'_> {
             break;
         }
         let g = match token_kind(token.kind) {
-            K::Ident => G::Ident,
+            // Keep r# for keywords. Attribute names compare as identifiers.
+            K::Ident | K::Raw => G::Ident,
             K::Int => G::Int,
-            K::P(b'@' | b'~' | b'?' | b'$') | K::Raw | K::Life | K::Float | K::Lit | K::Hole | K::Other => G::Other,
+            K::P(b'@' | b'~' | b'?' | b'$') | K::Life | K::Float | K::Lit | K::Hole | K::Other => G::Other,
             K::P(byte) => G::P(byte),
         };
-        toks.push(T { start, end, g });
+        toks.try_push(T { start, end, g })?;
     }
-    toks
+    Ok(())
 }
 
 /// The site the integer literal at token `i` is, if it is one: its value at least
@@ -711,15 +745,40 @@ fn site_at(text: &str, toks: &[T], i: usize, top: Frame) -> Option<Site> {
 }
 
 #[test]
+fn only_variant_separators_count() -> Result<(), LintError> {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (text, expected) in [
+        ("enum E { A, B, C, r#type }", 4),
+        ("enum Flags { A = 1 << 0, B = 1 << 1, C = 1 << 2 }", 3),
+        ("enum E { A = f::<<T as Trait>::Item, u8>(), B, C }", 3),
+        ("enum E { A = f::<u8, u16>(), B, C }", 3),
+        ("enum E { A = f::<Pair<u8, u16>, fn() -> u8, u32>(), B, C, }", 3),
+        ("enum E { A = <Pair<u8, u16> as Trait>::X, B, r#enum }", 3),
+    ] {
+        let variants = Variants::gather(text, alloc)?;
+        let view = variants.view();
+        assert_eq!(view.enums.len(), 1);
+        assert_eq!(view.matching(expected).len(), 1);
+    }
+    for text in [
+        "enum E { A, B, C, #[r#cfg(any())] D }",
+        "enum E { A, B, C, #[r#cfg_attr(all(), cfg(any()))] D }",
+    ] {
+        let variants = Variants::gather(text, alloc)?;
+        assert!(variants.view().enums.is_empty(), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn reject_excessive_variant_name_expansion_before_emitting() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
-        let mut src = blaze_own::cap::String::new();
+        let mut src = LinearGuard::new(blaze_own::cap::String::new(), move |src| src.drop_with(alloc));
         for _ in 0..2048 {
-            src.push_str("enum E { A, B, C } const N: usize = 3;\n");
+            assert!(src.try_push_str("enum E { A, B, C } const N: usize = 3;\n").is_ok());
         }
         assert!(matches!(Variants::gather(src.as_str(), alloc), Err(LintError::Capped { cap: MAX_MATCH_BYTES, .. })));
-        src.free();
     }
 }
 

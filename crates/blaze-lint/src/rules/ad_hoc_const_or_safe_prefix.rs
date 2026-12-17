@@ -2,7 +2,7 @@ use blaze_own::{Alloc, cap::Vec};
 
 use super::{Kind, Module, View, decl_ident};
 use crate::engine::{Cand, Plan};
-use crate::{Arg, Rule, Template, TestBits};
+use crate::{Arg, LintError, Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
     rule: Rule::AdHocConstOrSafePrefix,
@@ -29,13 +29,13 @@ pub(crate) fn strip_safe_prefix(name: &str) -> Option<&str> {
 
 pub(super) fn check_at(
     view: &View<'_, '_>, cands: &mut Vec<Cand>, i: usize,
-) using alloc: Alloc<'_> {
+) -> Result<(), LintError> using alloc: Alloc<'_> {
     if !view.scope.blaze_edition {
-        return;
+        return Ok(());
     }
     let kind = if view.is_ident(i, "fn") {
         if !matches!(decl_ident(view, i + 1), Some("const_parse" | "const_new")) {
-            return;
+            return Ok(());
         }
         0
     } else if matches!(view.ident(i), Some("struct" | "enum" | "type" | "trait" | "union"))
@@ -43,18 +43,19 @@ pub(super) fn check_at(
     {
         1
     } else {
-        return;
+        return Ok(());
     };
     if view.safety_allowed(i, RULE.rule) {
-        return;
+        return Ok(());
     }
     // A declaration-only rename can collide with an existing item or break callers.
-    cands.push(Cand {
+    cands.try_push(Cand {
         template: RULE.template,
         range: view.span(i + 1, i + 1),
         arg: Some(Arg::Int(kind)),
         plan: Plan::None,
-    });
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

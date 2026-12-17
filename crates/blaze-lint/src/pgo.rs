@@ -643,6 +643,9 @@ pub fn suggest_from_pgo(
     let mut brace_depth = 0u32;
     let mut loop_depths = Vec::<u32>::new();
     let mut pending_loop = false;
+    // Only `in` at the pattern's brace depth confirms a for-loop. This also
+    // lets a struct pattern close before the iterator expression begins.
+    let mut for_pattern_depth = None;
     let mut in_struct = false;
     let mut struct_brace_depth = 0u32;
     let mut saw_struct_kw = false;
@@ -693,6 +696,9 @@ pub fn suggest_from_pgo(
                     in_struct = false;
                 }
                 brace_depth = brace_depth.saturating_sub(1);
+                if for_pattern_depth.is_some_and(|depth| depth > brace_depth) {
+                    for_pattern_depth = None;
+                }
                 prev2_word = None;
                 prev1_word = None;
                 prev2_punct = 0;
@@ -702,6 +708,7 @@ pub fn suggest_from_pgo(
             TokenKind::Semi => {
                 saw_struct_kw = false;
                 pending_loop = false;
+                for_pattern_depth = None;
                 prev2_word = None;
                 prev1_word = None;
                 prev2_punct = prev1_punct;
@@ -767,7 +774,12 @@ pub fn suggest_from_pgo(
                 let spelling = &text[crate::index(start)..crate::index(end)];
                 let word = spelling.strip_prefix("r#").unwrap_or(spelling);
                 word_start = start;
-                if matches!(spelling, "for" | "while" | "loop") {
+                if spelling == "for" {
+                    for_pattern_depth = Some(brace_depth);
+                } else if matches!(spelling, "while" | "loop")
+                    || spelling == "in" && for_pattern_depth == Some(brace_depth)
+                {
+                    for_pattern_depth = None;
                     pending_loop = true;
                 } else if spelling == "struct" {
                     saw_struct_kw = true;
@@ -848,6 +860,23 @@ mod tests {
             }
             runs.free();
         }
+    }
+
+    #[test]
+    fn trait_implementation_is_not_a_loop() -> Result<(), crate::LintError> {
+        let src = "impl Trait for T { fn f() { xs.clear(); for Pair { x } in pairs { ys.clear(); } } }";
+        let spans = [FnSpan::for_symbol(Span::new(0, crate::count(src.len())?), "f")];
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let hints = PgoHints::from_sites(&[HotSite::for_symbol("f", 1, 100_000)]);
+            let advice = suggest_from_pgo(src, &spans, &hints, Heat::Hot);
+            assert_eq!(advice.len(), 1);
+            assert_eq!(advice.first().map(|a| a.kind), Some(super::AdviceKind::UseGenMapForHotClear));
+            assert_eq!(advice.first().map(|a| crate::index(a.range.start)), src.rfind("clear"));
+            advice.free();
+            hints.free();
+        }
+        Ok(())
     }
 
     #[test]

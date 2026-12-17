@@ -2,7 +2,7 @@
 //! crate compiles:
 //! - The word table is a split short (`len <= 8`) / long (`len > 8`) multiplicative perfect hash:
 //!   for the 75%+ common short-identifier path (`len <= 8`), one 8-byte load, one multiply, one
-//!   2 KB L1 slot lookup, early empty-slot rejection, and one `u64` compare (zero `memcmp`, zero
+//!   4 KiB L1 slot lookup, early empty-slot rejection, and a packed word check (zero `memcmp`, zero
 //!   second load, zero length table load).
 //! - Sequence-participating words occupy `WORDS[0..SEQ_WORD_COUNT]` so `SEQ_DFA`'s `u8` alphabet
 //!   stays compact (`<= 130` symbols) while `WORDS` uses nine-bit IDs packed
@@ -250,20 +250,7 @@ const fn short_slot(w0: u64, multiplier: u64) -> usize {
     slot_index(w0.wrapping_mul(multiplier) >> SHORT_SLOT_SHIFT)
 }
 
-static SHORT_W0: [u64; SHORT_COUNT] = {
-    let mut out = [0u64; SHORT_COUNT];
-    let mut i = 0;
-    let mut s = 0usize;
-    while i < WORDS.len() {
-        let bytes = WORDS[i].as_bytes();
-        if bytes.len() <= 8 {
-            out[s] = window_short(bytes);
-            s += 1;
-        }
-        i += 1;
-    }
-    out
-};
+static SHORT_W0: [u64; SHORT_COUNT] = SHORT_W0_CONST;
 
 static SHORT_ID: [u16; SHORT_COUNT] = {
     let mut out = [NO_WORD; SHORT_COUNT];
@@ -286,6 +273,7 @@ const SHORT_W0_CONST: [u64; SHORT_COUNT] = {
     while i < WORDS.len() {
         let bytes = WORDS[i].as_bytes();
         if bytes.len() <= 8 {
+            assert!(!matches!(bytes.last(), None | Some(0)), "short words must end in a nonzero byte");
             out[s] = window_short(bytes);
             s += 1;
         }
@@ -423,9 +411,9 @@ static LONG_SLOTS: [u8; LONG_SLOTS_LEN] = {
 /// Fast split short/long multiplicative perfect-hash lookup of `bytes[start..start + len]` in
 /// [`WORDS`].
 ///
-/// - `len <= 8` (75%+ of identifiers): ONE 8-byte load, ONE multiply, 2 KB L1 slot table lookup,
-///   early empty-slot rejection, and ONE `u64` compare (zero `w1`, zero `len` table, zero `memcmp`).
-/// - `len > 8`: TWO 8-byte loads, 1 KB L1 slot table lookup, early empty-slot rejection, and
+/// - `len <= 8` (75%+ of identifiers): ONE 8-byte load, ONE multiply, 4 KiB L1 slot table lookup,
+///   early empty-slot rejection, and packed word verification (zero `w1`, zero `len` table, zero `memcmp`).
+/// - `len > 8`: TWO 8-byte loads, 2 KiB L1 slot table lookup, early empty-slot rejection, and
 ///   register verification (plus third 8-byte load only for `len > 16`).
 #[inline]
 pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
@@ -446,7 +434,9 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
             return NO_WORD;
         }
         let s = usize::from(slot);
-        if SHORT_W0[s] == w0 {
+        // Zero padding preserves length exactly when the last requested byte is nonzero.
+        // Both load paths clear every higher byte, and len is in 1..=8.
+        if SHORT_W0[s] == w0 && w0 >> ((len - 1) << 3) != 0 {
             return SHORT_ID[s];
         }
         return NO_WORD;

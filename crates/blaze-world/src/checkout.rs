@@ -1,22 +1,32 @@
 //! A workspace's own files. Every path has a single answer for the checkout's lifetime,
-//! including absence and failed reads. Different files may be read concurrently.
+//! including absence and failed reads. Directory listings also pin their first answer.
 
 use std::{
     alloc::Global,
     boxed::Box as StdBox,
     collections::BTreeMap,
     io::{Error, ErrorKind},
+    ops::Bound::{Included, Unbounded},
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
+    string::String as StdString,
+    sync::{Arc, OnceLock},
 };
 
 use blaze_core::lock::Lock;
-use blaze_own::SharedSegs;
+use blaze_own::{Bump, SharedSegs};
 use blaze_own::found::{Found, Unread};
 
-use crate::Tree;
+use crate::{ModuleFiles, Tree};
 
 type Slot = OnceLock<Found<StdBox<[u8]>, Failed>>;
+type Listing = BTreeMap<StdString, EntryKind>;
+type Directory = Arc<OnceLock<std::io::Result<Listing>>>;
+
+enum EntryKind {
+    Directory,
+    File,
+    Other,
+}
 
 /// The checkout at `root`: a path asked for is joined to it.
 pub struct Checkout {
@@ -24,6 +34,7 @@ pub struct Checkout {
     /// Append-only. The lock protects the index, never a disk read.
     held: Lock<BTreeMap<StdBox<str>, usize>>,
     slots: SharedSegs<Slot, Global>,
+    directories: Lock<BTreeMap<StdString, Directory>>,
 }
 
 struct Failed {
@@ -37,6 +48,7 @@ impl Checkout {
             root,
             held: Lock::new("world.checkout.files", BTreeMap::new()),
             slots: SharedSegs::new_in(Global),
+            directories: Lock::new("world.checkout.directories", BTreeMap::new()),
         }
     }
 
@@ -78,18 +90,93 @@ impl Checkout {
         };
         self.slots.get(at).ok_or(Unread { path: "checkout index", why: &"unpublished file slot" })
     }
+
+    // Every nonempty directory prefix includes its trailing slash.
+    fn list(&self, prefix: &str) -> std::io::Result<Listing> {
+        let mut entries = Listing::new();
+        for item in std::fs::read_dir(self.root.join(prefix))? {
+            let item = item?;
+            let kind = item.file_type()?;
+            let name = item.file_name().into_string().map_err(|_| {
+                Error::new(ErrorKind::InvalidData, "non-UTF-8 checkout entry")
+            })?;
+            entries.insert(name, if kind.is_dir() {
+                EntryKind::Directory
+            } else if kind.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Other
+            });
+        }
+
+        // A source query may precede the first listing. Keep its answer even
+        // if the file has since disappeared or appeared. Never follow links.
+        let held = self.held.lock();
+        for (path, &at) in held.range::<str, _>((Included(prefix), Unbounded)) {
+            let Some(name) = path.strip_prefix(prefix) else { break };
+            let slot = self.slots.get(at).ok_or_else(|| Error::other("unpublished file slot"))?;
+            match slot.get() {
+                Some(Found::Known(_)) => {
+                    // Only the child's frozen listing decides which descendants exist.
+                    if let Some((child, _)) = name.split_once('/') {
+                        entries.entry(StdString::from(child)).or_insert(EntryKind::Directory);
+                    } else {
+                        entries.insert(StdString::from(name), EntryKind::File);
+                    }
+                }
+                Some(Found::Absent) => {
+                    if matches!(entries.get(name), Some(EntryKind::File)) {
+                        entries.remove(name);
+                    }
+                }
+                Some(Found::Unknown(_)) | None => {}
+            }
+        }
+        Ok(entries)
+    }
+}
+
+// PathBuf::join replaces the root on absolute paths and Windows prefixes.
+fn checkout_path(path: &str) -> bool {
+    #[cfg(windows)]
+    if path.contains('\\') {
+        return false;
+    }
+    path.split('/').all(|part| !matches!(part, "" | ".." | "."))
+        && Path::new(path).components().all(|part| matches!(part, Component::Normal(_)))
 }
 
 impl Tree for Checkout {
-    fn source(&self, path: &str) -> Found<&[u8], Unread<'_>> {
-        // PathBuf::join replaces the root on absolute paths and Windows prefixes.
-        if path.split('/').any(|part| part.is_empty() || part == ".." || part == ".")
-            || Path::new(path).components().any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Found::Absent;
+    fn dir_modules<'w>(&'w self, root: &str, bump: Bump<'w>) -> Result<Option<&'w [&'w str]>, Unread<'w>> {
+        if !checkout_path(root) {
+            return Err(Unread { path: bump.alloc_str(root), why: &"invalid checkout root" });
         }
-        #[cfg(windows)]
-        if path.contains('\\') {
+        let (parent, entry) = root.split_at(root.rfind('/').map_or(0, |i| i + 1));
+        let mut files = ModuleFiles::new(bump);
+        let mut pending = std::vec![StdString::new()];
+        while let Some(relative) = pending.pop() {
+            let dir = std::format!("{parent}{relative}");
+            // Release the index before waiting for another reader or doing IO.
+            let slot = self.directories.lock().entry(dir.clone()).or_default().clone();
+            let entries = slot.get_or_init(|| self.list(&dir)).as_ref().map_err(|error| {
+                let message: &'w str = bump.alloc_str(&std::format!("{}: {error}", self.root.join(&dir).display()));
+                Unread { path: bump.alloc_str(root), why: bump.alloc_val(message) }
+            })?;
+            for (name, kind) in entries {
+                match kind {
+                    EntryKind::Directory => pending.push(std::format!("{relative}{name}/")),
+                    EntryKind::File => files.add(entry, &std::format!("{relative}{name}"))?,
+                    EntryKind::Other => {}
+                }
+            }
+        }
+        files.files.as_mut_slice().sort_unstable();
+        files.files.dedup();
+        Ok(Some(files.finish()))
+    }
+
+    fn source(&self, path: &str) -> Found<&[u8], Unread<'_>> {
+        if !checkout_path(path) {
             return Found::Absent;
         }
         let slot = match self.slot(path) {
@@ -119,6 +206,35 @@ mod tests {
     use super::Checkout;
     use crate::Tree;
     use blaze_own::found::{Found, Unread};
+
+    #[test]
+    fn checkout_inventory_is_relative_to_the_entry_directory() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(std::format!("blaze-world-modules-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir_all(root.join("pkg/src/src"))?;
+        for file in ["other.rs", "pkg/src/root.rs", "pkg/src/src/leaf.rs", "pkg/src/readme", "pkg/src/child.rs"] {
+            std::fs::write(root.join(file), b"")?;
+        }
+        let checkout = Checkout::new(root.clone());
+        let bump = blaze_own::testing::bump();
+        assert!(matches!(checkout.source("pkg/src/child.rs"), Found::Known(_)));
+        assert!(matches!(checkout.source("pkg/src/new.rs"), Found::Absent));
+        std::fs::remove_file(root.join("pkg/src/child.rs"))?;
+        std::fs::write(root.join("pkg/src/new.rs"), b"")?;
+        let paths = crate::must_some(crate::must_ok(checkout.dir_modules("pkg/src/root.rs", bump)));
+        assert_eq!(paths, &["src/child.rs", "src/src/leaf.rs"]);
+        std::fs::remove_file(root.join("pkg/src/src/leaf.rs"))?;
+        std::fs::write(root.join("pkg/src/late.rs"), b"")?;
+        assert!(matches!(checkout.source("pkg/src/late.rs"), Found::Known(_)));
+        assert_eq!(crate::must_ok(checkout.dir_modules("pkg/src/root.rs", bump)), Some(paths));
+        let alternate = crate::must_some(crate::must_ok(checkout.dir_modules("pkg/src/child.rs", bump)));
+        assert_eq!(alternate, &["src/root.rs", "src/src/leaf.rs"]);
+        assert!(checkout.dir_modules("../escape.rs", bump).is_err());
+        assert!(checkout.dir_modules("missing/lib.rs", bump).is_err());
+        std::fs::create_dir(root.join("missing"))?;
+        assert!(checkout.dir_modules("missing/main.rs", bump).is_err());
+        std::fs::remove_dir_all(root)
+    }
 
     #[test]
     fn checkout_pins_first_answer_and_rejects_absolute_paths() {

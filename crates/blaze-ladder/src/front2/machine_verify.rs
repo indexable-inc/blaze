@@ -30,7 +30,7 @@ pub enum MachineFrontError {
     BadRow(BadRow),
     /// Invalid source range while inspecting an attribute or state token.
     TextAt(TextAt),
-    /// Invalid handle slot index in `#[open(N)]` / `#[close(N)]` / `#[transfer_out(N)]`.
+    /// Invalid handle slot or multiple handle operations on one transition.
     InvalidHandleAttr,
     /// Machine exceeded `MAX_GRAPH_STATES` or `MAX_MINIMIZE_EDGES`.
     BoundExceeded,
@@ -146,14 +146,9 @@ pub fn verify_lowered_machine(view: &ZirBodyView<'_>) -> Result<VerifiedMachine,
 
         // Distinguish `state Closed;` (declared absorbing terminal) from `state Stuck {}`
         // (non-terminal dead state with empty braces, which must be refused at compile time).
-        let row_idx = item
-            .states
-            .start
-            .saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
-        let decl_semicolon_terminal = match view.row_range(row_idx).ok().and_then(|r| view.text_at(r).ok()) {
-            Some(src) => src.trim_end().ends_with(';'),
-            None => st.is_terminal,
-        };
+        let offset = u32::try_from(idx).map_err(|_| MachineFrontError::BoundExceeded)?;
+        let row_idx = item.states.start.checked_add(offset).ok_or(MachineFrontError::BoundExceeded)?;
+        let decl_semicolon_terminal = view.text_at(view.row_range(row_idx)?)?.trim_end().ends_with(';');
         let is_terminal = explicit_terminal || decl_semicolon_terminal;
 
         let tr_start = all_transitions.len();
@@ -177,24 +172,20 @@ pub fn verify_lowered_machine(view: &ZirBodyView<'_>) -> Result<VerifiedMachine,
             for &attr_row in view.rows(tr.attrs)? {
                 let attr = view.attr(attr_row)?;
                 let path = view.text_at(attr.path)?;
-                match attr_leaf(path) {
-                    "cancel" => is_cancel = true,
-                    "open" => {
-                        let args = view.text_at(attr.args)?;
-                        let slot = parse_slot_arg(args).ok_or(MachineFrontError::InvalidHandleAttr)?;
-                        handle_op = HandleOp::Open(slot);
+                let leaf = attr_leaf(path);
+                is_cancel |= leaf == "cancel";
+                let op: Option<fn(HandleSlot) -> HandleOp> = match leaf {
+                    "open" => Some(HandleOp::Open),
+                    "close" => Some(HandleOp::Close),
+                    "transfer_out" => Some(HandleOp::TransferOut),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    if handle_op != HandleOp::None {
+                        return Err(MachineFrontError::InvalidHandleAttr);
                     }
-                    "close" => {
-                        let args = view.text_at(attr.args)?;
-                        let slot = parse_slot_arg(args).ok_or(MachineFrontError::InvalidHandleAttr)?;
-                        handle_op = HandleOp::Close(slot);
-                    }
-                    "transfer_out" => {
-                        let args = view.text_at(attr.args)?;
-                        let slot = parse_slot_arg(args).ok_or(MachineFrontError::InvalidHandleAttr)?;
-                        handle_op = HandleOp::TransferOut(slot);
-                    }
-                    _ => {}
+                    let args = view.text_at(attr.args)?;
+                    handle_op = op(parse_slot_arg(args).ok_or(MachineFrontError::InvalidHandleAttr)?);
                 }
             }
 
@@ -307,6 +298,23 @@ mod tests {
         assert_eq!(verified.state_count(), 4);
         assert_eq!(verified.terminal_count(), 2);
         assert_eq!(verified.minimality().minimized_states(), 3);
+    }
+
+    #[test]
+    fn front2_refuses_two_handle_operations_on_one_transition() {
+        let h = blaze_own::testing::heap();
+        let src = r#"
+            machine Duplicate {
+                #[entry]
+                state Idle {
+                    #[open(0)]
+                    #[close(0)]
+                    on Start => Closed,
+                }
+                state Closed;
+            }
+        "#;
+        assert_eq!(verify_machine_source(src, h.alloc()), Err(MachineFrontError::InvalidHandleAttr));
     }
 
     #[test]

@@ -544,7 +544,8 @@ pub enum Rule {
     /// `blaze::manual_map_filter_push`, rules/manual_map_filter_push.rs.
     ManualMapFilterPush = 93,
     /// Imperative scalar/monoid accumulator loops (excluding floats handled by `sequential_float_accum`)
-    /// where `.iter().fold(...)` / `.sum()` / associative `reduce` belongs:
+    /// where `.sum()`, associative `reduce` or an ordered `fold` belongs. Saturating arithmetic
+    /// uses `fold` because saturation on signed values can depend on grouping.
     /// `blaze::manual_fold_reduce`, rules/manual_fold_reduce.rs.
     ManualFoldReduce = 94,
     /// Temporary `Vec` populated in one `for` loop and immediately consumed linearly
@@ -845,7 +846,7 @@ impl Rule {
             Rule::Allocs => ("allocs", None, 3, TestBits::CFG),
             Rule::Untyped => ("untyped", Some("untyped_error"), 3, TestBits::ANY),
             Rule::Recursion => ("recursion", None, 3, TestBits::ANY),
-            Rule::Stops => ("stops", None, 11, TestBits::ANY),
+            Rule::Stops => ("stops", None, 12, TestBits::ANY),
             Rule::Ambient => ("ambient", Some("std_use"), 1, TestBits::ANY),
             Rule::UnsafeComment => ("unsafe-comment", None, 1, TestBits::NONE),
             Rule::FormatMacro => ("format-macro", None, 1, TestBits::ANY),
@@ -856,11 +857,11 @@ impl Rule {
             Rule::LeftUndone => ("left-undone", None, 1, TestBits::ANY),
             Rule::UnboundedWait => ("unbounded-wait", Some("unbounded_wait"), 1, TestBits::ANY),
             Rule::AmbientHasher => ("ambient-hasher", Some("default_hasher"), 3, TestBits::ANY),
-            Rule::VariantCount => ("variant-count", None, 3, TestBits::NONE),
+            Rule::VariantCount => ("variant-count", None, 4, TestBits::NONE),
             Rule::ArgsInline => ("args-inline", None, 1, TestBits::ANY),
             Rule::UnsafeOpInUnsafeFn => ("unsafe-op-in-unsafe-fn", None, 1, TestBits::ANY),
             Rule::ProcessStatic => ("process-static", Some("process_static"), 1, TestBits::ANY),
-            Rule::SansIoCore => ("sans-io-core", Some("sans_io_core"), 1, TestBits::ANY),
+            Rule::SansIoCore => ("sans-io-core", Some("sans_io_core"), 2, TestBits::ANY),
             Rule::LockWithoutReason => ("lock-without-reason", Some("lock_without_reason"), 2, TestBits::ANY),
             Rule::WorkspaceUnsafe => ("workspace-unsafe", Some("workspace_unsafe"), 1, TestBits::ANY),
             Rule::SeqCstUnexplained => ("seqcst-unexplained", Some("seqcst_unexplained"), 1, TestBits::ANY),
@@ -882,15 +883,15 @@ impl Rule {
             Rule::TestAmbientLeak => ("test-ambient-leak", Some("test_ambient_leak"), 1, TestBits::NONE),
             Rule::MutForUniqBorrow => ("mut-for-uniq-borrow", Some("mut_for_uniq_borrow"), 1, TestBits::NONE),
             Rule::IoRef => ("io-ref", Some("io_ref"), 1, TestBits::ANY),
-            Rule::UnusedImport => ("unused-import", Some("unused_import"), 3, TestBits::NONE),
-            Rule::UnusedMut => ("unused-mut", Some("unused_mut"), 4, TestBits::NONE),
+            Rule::UnusedImport => ("unused-import", Some("unused_import"), 4, TestBits::NONE),
+            Rule::UnusedMut => ("unused-mut", Some("unused_mut"), 5, TestBits::NONE),
             Rule::HeapLeak => ("heap-leak", Some("heap_leak"), 3, TestBits::ANY),
             Rule::ParallelVecs => ("parallel-vecs", Some("parallel_vecs"), 3, TestBits::ANY),
             Rule::CostContract => ("cost-contract", Some("cost_contract"), 1, TestBits::ANY),
             Rule::CapabilityInSansIo => ("capability-in-sans-io", Some("capability_in_sans_io"), 1, TestBits::ANY),
             Rule::LocalBorrowAcrossDo => ("local-borrow-across-do", Some("local_borrow_across_do"), 1, TestBits::ANY),
             Rule::SuspendInSansIo => ("suspend-in-sans-io", Some("suspend_in_sans_io"), 1, TestBits::ANY),
-            Rule::LinearInLoop => ("linear-in-loop", Some("linear_in_loop"), 5, TestBits::ANY),
+            Rule::LinearInLoop => ("linear-in-loop", Some("linear_in_loop"), 6, TestBits::ANY),
             Rule::CoarseKeyInItemQuery => ("coarse-key-in-item-query", Some("coarse_key_in_item_query"), 1, TestBits::ANY),
             Rule::UnsafeDisallowed => ("unsafe-disallowed", Some("unsafe_disallowed"), 1, TestBits::NONE),
             Rule::PodInvariant => ("pod-invariant", Some("pod_invariant"), 1, TestBits::ANY),
@@ -898,11 +899,11 @@ impl Rule {
             Rule::ConstantTime => ("constant-time", Some("constant_time"), 2, TestBits::ANY),
             Rule::UnprovenUnsafe => ("unproven-unsafe", Some("unproven_unsafe"), 4, TestBits::ANY),
             Rule::WildcardEnumMatch => ("wildcard-enum-match", Some("wildcard_enum_match"), 3, TestBits::NONE),
-            Rule::InterleavedBumpVecPush => ("interleaved-bump-vec-push", Some("interleaved_bump_vec_push"), 6, TestBits::ANY),
-            Rule::QuadraticLoopOp => ("quadratic-loop-op", Some("quadratic_loop_op"), 6, TestBits::ANY),
-            Rule::MaxComplexityAttr => ("max-complexity-attr", Some("max_complexity_attr"), 7, TestBits::ANY),
+            Rule::InterleavedBumpVecPush => ("interleaved-bump-vec-push", Some("interleaved_bump_vec_push"), 7, TestBits::ANY),
+            Rule::QuadraticLoopOp => ("quadratic-loop-op", Some("quadratic_loop_op"), 7, TestBits::ANY),
+            Rule::MaxComplexityAttr => ("max-complexity-attr", Some("max_complexity_attr"), 8, TestBits::ANY),
             Rule::EagerOkOrConstruct => ("eager-ok-or-construct", Some("eager_ok_or_construct"), 2, TestBits::ANY),
-            Rule::LargeResultErr => ("large-result-err", Some("large_result_err"), 2, TestBits::ANY),
+            Rule::LargeResultErr => ("large-result-err", Some("large_result_err"), 3, TestBits::ANY),
             Rule::DiscardedError | Rule::PathBySpelling | Rule::HostTargetFact | Rule::CapabilityShadowed
             | Rule::CoreAssertEq | Rule::QueryOption | Rule::ThreadBoundCache | Rule::FreestandingBound
             | Rule::RawKeyBytes | Rule::FmtIdiom | Rule::StringDispatch | Rule::ParallelSameKeyMaps
@@ -1646,26 +1647,49 @@ fn unreachable_text() -> &'static str {
     ""
 }
 
-/// Which test code a site is in: `#[cfg(test)]` code (and test files), test functions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
-pub struct TestBits(pub u8);
+pub use test_bits::TestBits;
 
-impl TestBits {
-    pub const NONE: TestBits = TestBits(0);
-    /// `#[cfg(test)]`, `#[cfg(all(test, ..))]`, `#![cfg(test)]`, a test file.
-    pub const CFG: TestBits = TestBits(1);
-    /// `#[test]`, `#[x::test]`.
-    pub const ATTR: TestBits = TestBits(2);
-    pub const ANY: TestBits = TestBits(3);
+// Keep raw construction private even to the scanners. ScopeKey packs Block at bit 2.
+mod test_bits {
+    /// Which test code a site is in: `#[cfg(test)]` code (and test files), test functions.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+    pub struct TestBits(u8);
 
-    #[inline]
-    pub const fn union(self, other: TestBits) -> TestBits {
-        TestBits(self.0 | other.0)
+    impl TestBits {
+        pub const NONE: Self = Self::masked(0);
+        /// `#[cfg(test)]`, `#[cfg(all(test, ..))]`, `#![cfg(test)]`, a test file.
+        pub const CFG: Self = Self::masked(1);
+        /// `#[test]`, `#[x::test]`.
+        pub const ATTR: Self = Self::masked(2);
+        pub const ANY: Self = Self::CFG.union(Self::ATTR);
+
+        const fn masked(bits: u8) -> Self {
+            Self(bits & 0b11)
+        }
+
+        pub(super) const fn bits(self) -> u8 {
+            self.0
+        }
+
+        #[inline]
+        pub const fn union(self, other: TestBits) -> TestBits {
+            Self::masked(self.0 | other.0)
+        }
+
+        #[inline]
+        pub const fn meets(self, other: TestBits) -> bool {
+            self.0 & other.0 != 0
+        }
     }
 
-    #[inline]
-    pub const fn meets(self, other: TestBits) -> bool {
-        self.0 & other.0 != 0
+    #[cfg(test)]
+    #[test]
+    fn test_bits_cannot_spill_into_block() {
+        for raw in u8::MIN..=u8::MAX {
+            let test = TestBits::masked(raw);
+            let scope = super::Scope::file(test, false, false);
+            assert_eq!(scope.key().base_bits() & 0b1_1111, u128::from(raw & 0b11));
+        }
     }
 }
 
@@ -2013,7 +2037,7 @@ impl Scope {
         };
         // 17 * 2 = 34 < 64 (6 bits: low 4 in bits 23..27, high 2 in bits 62..64).
         let seqcst_bits = seqcst_above * 2 + flag(c.seqcst_after);
-        let low = byte(self.test.0)
+        let low = byte(self.test.bits())
             | byte(core::intrinsics::discriminant_value(&self.block)) << 2
             | flag(self.assoc) << 5
             | flag(self.in_module) << 6
@@ -2325,7 +2349,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 55");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 56");
         hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
