@@ -46,6 +46,9 @@ pub const STUB: usize = 16;
 /// The bytes of one entry thunk.
 #[cfg(target_arch = "aarch64")]
 pub const THUNK: usize = 16;
+/// Acquire a mutable slot or observe body word at the address in x16.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const LDAR_X16_X16: u32 = 0xc8df_fe10;
 /// The bytes of one entry thunk.
 #[cfg(target_arch = "x86_64")]
 pub const THUNK: usize = 8;
@@ -147,7 +150,6 @@ pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
     /// `adrp x16, 0`.
     const ADRP_X16: u32 = 0x9000_0010;
     const ADD_X16_X16: u32 = 0x9100_0210;
-    const LDAR_X16_X16: u32 = 0xc8df_fe10;
     let far = OutOfReach { what: "an entry thunk's load of its word", from: at, to: word };
     if word % 8 != 0 || at % 4 != 0 {
         return Err(far);

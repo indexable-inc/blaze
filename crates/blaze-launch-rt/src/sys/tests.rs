@@ -237,7 +237,15 @@ fn a_forked_child_runs_its_code_and_holds_no_write_view() {
     // Probe before fork too, so Darwin resolves the mincore symbol in the parent.
     // SAFETY: write points at one page-aligned page. mincore writes one byte per page.
     unsafe { io::mincore(write, page, &mut [0]) }.expect("write view in parent");
+    let replacement = returns(7);
+    #[cfg(target_os = "linux")]
+    let (reader, writer) = io::pipe2(io::PipeFlags::CLOSE_ON_EXEC).expect("pipe2");
+    #[cfg(target_os = "macos")]
     let (reader, writer) = io::pipe().expect("pipe");
+    #[cfg(target_os = "macos")]
+    for fd in [reader.fd(), writer.fd()] {
+        io::set_close_on_exec(fd, true).expect("fcntl(FD_CLOEXEC)");
+    }
     #[cfg(target_os = "macos")]
     let pid = {
         // SAFETY: child uses direct descriptor IO, pre-resolved mincore and pure
@@ -269,15 +277,20 @@ fn a_forked_child_runs_its_code_and_holds_no_write_view() {
         let got = call(run);
         signal::exit_now(got as i32);
     }
-    code.write(0, &returns(7)).expect("the parent's new body");
-    assert_eq!(retry_interrupted(|| io::write(writer.fd(), &[0])), Ok(1), "write to the pipe");
+    // Close the writer even on failure so the child sees EOF instead of
+    // waiting forever. Reap before reporting any parent-side failure.
+    let rewritten = code.write(0, &replacement);
+    let sent = rewritten.is_ok().then(|| retry_interrupted(|| io::write(writer.fd(), &[0])));
+    let closed = io::close(writer);
+    let reader_closed = io::close(reader);
     let (waited, proc::WaitStatus(status)) = retry_interrupted(|| proc::wait_pid(pid, proc::WaitFlags::NONE))
         .unwrap_or_else(|err| panic!("waitpid: {}", std::io::Error::from_raw_os_error(err.raw().into())))
         .expect("waitpid with no WNOHANG returns a child");
     assert_eq!(waited, pid, "waitpid");
-    for end in [reader, writer] {
-        io::close(end).expect("close synchronization pipe");
-    }
+    rewritten.expect("the parent's new body");
+    assert_eq!(sent, Some(Ok(1)), "write to the pipe");
+    closed.expect("close synchronization writer");
+    reader_closed.expect("close synchronization reader");
     let expected = if cfg!(target_os = "macos") { 42 } else { 7 };
     assert!(
         proc::WIFEXITED(status) && proc::WEXITSTATUS(status) == expected,

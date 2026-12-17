@@ -271,7 +271,9 @@ fn check_boot_marker(
     let Ok(name_path) = SysPath::in_buffer(filename, &mut name_buf) else {
         return false;
     };
+    // A FIFO at the marker path must not wait for a writer before fstat can reject it.
     let flags = io::OpenFlags::READ
+        .with(io::OpenFlags::NONBLOCK)
         .with(io::OpenFlags::NO_FOLLOW)
         .with(io::OpenFlags::CLOSE_ON_EXEC);
     let Ok(file) = io::openat(dir_fd.fd(), name_path, flags, 0) else {

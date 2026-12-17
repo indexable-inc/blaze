@@ -237,11 +237,26 @@ impl core::error::Error for EditError {}
 /// Keep both views mapped until the last owner of the table goes away.
 pub(crate) struct DeferredCode(Option<Code>);
 
+impl DeferredCode {
+    /// Keep both views under rollback until construction succeeds.
+    pub(crate) fn unpublished(len: usize, data: usize) -> Result<Self, crate::sys::SysError> {
+        Code::map_with_data(len, data).map(|code| Self(Some(code)))
+    }
+
+    pub(crate) fn code(&mut self) -> &mut Code {
+        self.0.as_mut().expect("publish consumes the mapping guard")
+    }
+
+    pub(crate) fn publish(mut self) -> Code {
+        self.0.take().expect("publish consumes the mapping guard")
+    }
+}
+
 impl Drop for DeferredCode {
     fn drop(&mut self) {
         if let Some(code) = self.0.take() {
-            // SAFETY: Driver::release requires quiescent execution and transfers
-            // ownership here. The enclosing Shared now has no remaining readers.
+            // SAFETY: either construction failed before publication or
+            // Driver::release required quiescence and Shared has no readers.
             unsafe { code.release() };
         }
     }
@@ -308,7 +323,7 @@ impl Driver {
         let stubs = (slots * 8).next_multiple_of(16);
         let thunks = stubs + STUB_HEAD + slots * STUB;
         let end = thunks + slots * THUNK;
-        let area = end.checked_next_multiple_of(page).ok_or(Error::Reach(OutOfReach {
+        let area = end.div_ceil(page).checked_mul(page).ok_or(Error::Reach(OutOfReach {
             what: "the launcher's slot table cannot be page aligned",
             from: end as u64,
             to: REACH,
@@ -371,7 +386,8 @@ impl Driver {
         }
         // Waiters unmap on drop. Code requires explicit release on every later error.
         let waiters = Waiters::reserve(stub_wait::MOST_WAITERS)?;
-        let mut code = Code::map(whole as usize)?;
+        let mut mapping = DeferredCode::unpublished(whole as usize, 0)?;
+        let code = mapping.code();
         let base = code.base();
         let shared = Arc::new(Shared::new(
             layout.slots,
@@ -386,15 +402,11 @@ impl Driver {
         // one count of the `Arc` is held until explicit shutdown after guest execution ends.
         let context = Arc::as_ptr(&shared).expose_provenance() as u64;
         let entry = arch::resolver as usize as u64;
-        if let Err(why) = code.write(layout.stubs, &arch::stub_head(context, entry)) {
-            // SAFETY: neither the mapping nor the shared table has escaped construction.
-            unsafe { code.release() };
-            return Err(Error::Sys(why));
-        }
+        code.write(layout.stubs, &arch::stub_head(context, entry))?;
         let stub_context = ManuallyDrop::new(Arc::clone(&shared));
         Ok(Driver {
             core,
-            code,
+            code: mapping.publish(),
             stubs: layout.stubs,
             thunks: layout.thunks,
             area: layout.area,

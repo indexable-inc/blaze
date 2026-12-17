@@ -67,6 +67,15 @@
         "crates/blaze-run/src/sim/toggle.rs",
         "crates/blaze-run/src/warm_reuse.rs"
       ]
+    },
+    {
+      "lane": "H195",
+      "severity": "P1",
+      "summary": "Prevent a resumed JIT demand from stranding its waiters until timeout.",
+      "mechanism": "After a dependency completes, a re-probe can name the waiting symbol itself without supplying another waiter. The self-dependency branch now transfers the existing waiters to the compile queue when no dependency remains.",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs"
+      ]
     }
   ],
   "open": [
@@ -92,6 +101,7 @@
     "All 27 BrandedAlloc::new call sites across 8 files migrated to generative BrandedAlloc::scope (0 remaining) and cross-crate wire/protocol/FirstCall/oscall seams with blaze-launch-rt and blaze-tier verified (#3956).",
     "Miri-grade unsafe audit verified #![forbid(unsafe_code)] across crates/blaze-run/src/**: 0 unsafe blocks/fns/impls (all 3 unsafe keyword matches in jit_sched.rs, pgo_warmup.rs, and zygote.rs are doc comments) (#4015).",
     "H182 source review covered 31 production files, including property.rs under property-sim. sim and both standalone test modules are cfg(test). The unsafe prohibition and generative allocator scopes remain intact. No production let-chains, precise captures, allow attributes or finite-enum catch-all arms found after edits.",
-    "H182 hardened record sizes, event status decoding and batch offsets, slot words and tables, worker and deadline handling, and frame and ask ranges. No remaining P0/P1 issues identified by manual review. Compilation and tests were excluded."
+    "H182 hardened record sizes, event status decoding and batch offsets, slot words and tables, worker and deadline handling, and frame and ask ranges. No remaining P0/P1 issues identified by manual review. Compilation and tests were excluded.",
+    "H195 source audit traced JIT waiter transfer, publication before wake, epoch retirement, the one-thread fork gate, child setup and reaping. The sans-IO machines delegate ARM64 atomic operations, locks, signal handling and descriptor ownership to the runtime."
   ]
 }

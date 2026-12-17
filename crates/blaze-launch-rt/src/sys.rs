@@ -312,9 +312,6 @@ pub struct Code {
     /// The memfd, open for the life of the process, as its mappings are.
     #[cfg(target_os = "linux")]
     fd: blaze_sys::linux::OwnedFd,
-    /// The anonymous pagefile section, kept open for the life of the process.
-    #[cfg(target_os = "windows")]
-    section: blaze_sys::windows::Handle,
     /// Only placeholder mappings reserve data separately from the run view.
     #[cfg(target_os = "windows")]
     separate_data: Option<NonNull<core::ffi::c_void>>,
@@ -1372,16 +1369,9 @@ impl Code {
         use blaze_sys::windows::system::get_system_info;
 
         struct SectionGuard(Handle);
-        impl SectionGuard {
-            fn into_inner(self) -> Handle {
-                let handle = self.0;
-                core::mem::forget(self);
-                handle
-            }
-        }
         impl Drop for SectionGuard {
             fn drop(&mut self) {
-                // SAFETY: `self.0` was created in `map_with_data` and not yet disarmed.
+                // SAFETY: this guard is the sole owner of the section handle.
                 let _closed = unsafe { close_handle(self.0) };
             }
         }
@@ -1581,10 +1571,12 @@ impl Code {
             })?;
             guard.into_inner()
         };
-        let section = section.into_inner();
+        // Both views pin the section. Close its handle now because callers
+        // may drop Code without explicitly releasing the mappings.
+        drop(section);
         let exec = exec_raw.cast::<u8>();
         let write = write_guard.into_inner().cast::<u8>();
-        Ok(Code { exec, write, section, separate_data, len, data, retired: BTreeMap::new() })
+        Ok(Code { exec, write, separate_data, len, data, retired: BTreeMap::new() })
     }
 
     /// Marks retired whole pages `PAGE_NOACCESS` in both views so any stray fetch or write faults.
@@ -1627,17 +1619,16 @@ impl Code {
         Ok(())
     }
 
-    /// Unmaps both code views and closes the backing anonymous section handle.
+    /// Unmaps both code views and releases any separate data reservation.
     ///
     /// # Safety
     /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
     /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
     // SAFETY: only the owner may release the mapping after all users have stopped.
     pub(crate) unsafe fn release(self) {
-        use blaze_sys::windows::foundation::close_handle;
         use blaze_sys::windows::memory::{MemFree, unmap_view, virtual_free};
 
-        // SAFETY: `self.write`, `self.exec`, and `self.section` were created in `map_with_data`
+        // SAFETY: the mappings were created in `map_with_data`
         // and belong exclusively to `self`; caller guarantees no thread references them.
         unsafe {
             let _ = unmap_view(self.write.cast());
@@ -1645,7 +1636,6 @@ impl Code {
             if let Some(data_ptr) = self.separate_data {
                 let _ = virtual_free(data_ptr, MemFree::Release);
             }
-            let _ = close_handle(self.section);
         }
     }
 }
@@ -1788,14 +1778,14 @@ impl Data {
         if !align.is_power_of_two() {
             return Err(SysError { errno: Errno::Inval.raw().into(), ..full });
         }
-        let address = base.checked_add(self.end).and_then(|v| v.checked_next_multiple_of(align)).ok_or(full)?;
+        let address = base.checked_add(self.end).and_then(|v| v.div_ceil(align).checked_mul(align)).ok_or(full)?;
         let at = address - base;
         let end = at.checked_add(size.max(1)).filter(|end| *end <= self.len).ok_or(full)?;
         #[cfg(windows)]
         if end > self.committed {
             use blaze_sys::windows::memory::{Allocation, Protect, virtual_alloc};
             let pg = page()?;
-            let want = end.checked_next_multiple_of(pg).ok_or(full)?.min(self.len);
+            let want = end.div_ceil(pg).checked_mul(pg).ok_or(full)?.min(self.len);
             let commit_bytes = want - self.committed;
             let ptr = self.base.as_ptr().wrapping_add(self.committed).cast();
             // SAFETY: the page-aligned suffix is still reserved by this Data and unexposed.

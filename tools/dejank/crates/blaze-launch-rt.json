@@ -205,6 +205,29 @@
         "crates/blaze-launch-rt/src/waits.rs",
         "crates/blaze-launch-rt/src/zygote.rs"
       ]
+    },
+    {
+      "lane": "H195",
+      "severity": "P1",
+      "summary": "Fix JIT publication, signal reentry, child reaping and runtime resource lifetimes",
+      "mechanism": "Acquired mutable AArch64 targets through GOT thunks and observe stubs, checked count and mark stub alignment and extents, and used division with checked multiplication for Stage-0 alignment. Masked signals through stub publication, versioned fault bounds and mutex owner samples, and derived JIT tiers from each row's owning mapping. Made control thread helpers available on Windows and shared one shutdown deadline across Linux controls. Set CLOEXEC on zygote pipes and telemetry files, dispatched process group kills before reaping owned PIDs, preserved signal masks and errno, and used nonblocking socket I/O for deadlines and nonblocking opens to reject FIFOs. Pinned TLS and Linux exit state, released the symbol lock before stderr, and cleaned up mappings, handles, Mach rights and test sockets on failure.",
+      "files": [
+        "crates/blaze-launch-rt/src/arch.rs",
+        "crates/blaze-launch-rt/src/bundle_mmap.rs",
+        "crates/blaze-launch-rt/src/drive.rs",
+        "crates/blaze-launch-rt/src/observe.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/bind.rs",
+        "crates/blaze-launch-rt/src/run_mode/fault_report.rs",
+        "crates/blaze-launch-rt/src/sample/macos.rs",
+        "crates/blaze-launch-rt/src/symbols.rs",
+        "crates/blaze-launch-rt/src/sys.rs",
+        "crates/blaze-launch-rt/src/sys/tests.rs",
+        "crates/blaze-launch-rt/src/table.rs",
+        "crates/blaze-launch-rt/src/telemetry.rs",
+        "crates/blaze-launch-rt/src/threads.rs",
+        "crates/blaze-launch-rt/src/zygote.rs"
+      ]
     }
   ],
   "open": [
@@ -223,6 +246,7 @@
     "notes": "All 86 files audited across three waves (#3867, #3880, #3921); runtime execution, JIT publication, signals, sampling, telemetry, and viewer drivers belong together."
   },
   "conclusions": [
+    "H195 source audit traced ARM64 publication and instruction-cache ordering, ring handoffs, signal and fork paths, lock ownership and descriptor lifetimes. No builds or tests ran.",
     "H182 production-only static review found no remaining known P0/P1 issues. No let-chains or precise captures were found. Both allow attributes preserve C ABI names. Public signatures and #4015 safeguards were retained. No compilation, Miri or runtime tests were run.",
     "Exec layout overflow, gate retirement race, Linux AArch64 FP OSR, and SHM ring extent checks are fixed (#3867).",
     "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880).",

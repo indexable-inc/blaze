@@ -519,13 +519,13 @@ mod a64 {
         0x3400_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | rt
     }
     /// `ldr x<rt>, .+delta` (a literal load).
+    #[cfg(unix)]
     pub(super) const fn ldr_lit(rt: u32, delta: i64) -> u32 {
         0x5800_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | rt
     }
     pub(super) const fn br(rn: u32) -> u32 {
         0xD61F_0000 | (rn << 5)
     }
-    #[cfg(unix)]
     pub(super) const fn b(delta: i64) -> u32 {
         0x1400_0000 | (((delta >> 2) as u32) & 0x03ff_ffff)
     }
@@ -533,9 +533,9 @@ mod a64 {
     pub(super) const fn adr_here(rd: u32) -> u32 {
         0x1000_0000 | rd
     }
-    /// `udf #0`: the padding after a stub's last branch, which nothing reaches.
-    #[cfg(unix)]
-    pub(super) const UDF: u32 = 0;
+    /// Both direct stubs end with ADR, LDAR, BR immediately before the mutable
+    /// body word. It can be republished without changing the slot that names the stub.
+    pub(super) const ADR_X16_BODY: u32 = 0x1000_0070; // adr x16, .+12
     /// `mrs x<rt>, <sysreg>`: the platform thread register encoding has Rt = 0.
     #[cfg(unix)]
     pub(super) const fn mrs(rt: u32, sysreg: u32) -> u32 {
@@ -564,20 +564,24 @@ fn emit(code: &[u32], into: &mut [u8]) {
 #[cfg(target_arch = "aarch64")]
 pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOfReach> {
     use a64::*;
+    // LDAR requires the body word at +56 to be naturally aligned.
+    if at % 8 != 0 || at.checked_add(COUNT_STUB as u64).is_none() {
+        return Err(OutOfReach { what: "an aligned count stub extent", from: at, to: body });
+    }
     if counter % 16 != 0 {
         return Err(OutOfReach { what: "a count stub's counter is not 16-aligned", from: at, to: counter });
     }
     // Offsets (body `.quad` at 56):
     //  0 movz/movk x16, counter    (4 words)
     // 16 ldr  w17, [x16]           ; left
-    // 20 cbz  w17, .+20            ; at zero: to 40
+    // 20 cbz  w17, .+16            ; at zero: to 36
     // 24 sub  w17, w17, #1
     // 28 str  w17, [x16]
-    // 32 ldr  x16, .+24            ; the body word at 56
-    // 36 br   x16
-    // 40 movz w17, #1              ; at_zero
-    // 44 str  w17, [x16, #8]       ; queued
-    // 48 ldr  x16, .+8             ; the body word at 56
+    // 32 b    .+12                 ; to 44
+    // 36 movz w17, #1              ; at_zero
+    // 40 str  w17, [x16, #8]       ; queued
+    // 44 adr  x16, .+12            ; the body word at 56
+    // 48 ldar x16, [x16]
     // 52 br   x16
     // 56 .quad body
     let ci = mov_abs(16, counter);
@@ -587,14 +591,14 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
         ci[2],
         ci[3],
         ldr_w(17, 16, 0),
-        cbz_w(17, 20),
+        cbz_w(17, 16),
         sub_imm_w(17, 17, 1),
         str_w(17, 16, 0),
-        ldr_lit(16, 24),
-        br(16),
+        b(12),
         movz_w(17, 1),
         str_w(17, 16, u32::from(QUEUED)),
-        ldr_lit(16, 8),
+        ADR_X16_BODY,
+        crate::arch::LDAR_X16_X16,
         br(16),
     ];
     let mut bytes = [0u8; COUNT_STUB];
@@ -613,6 +617,10 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
 pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB], OutOfReach> {
     use a64::*;
 
+    // LDAR requires the body word at +40 to be naturally aligned.
+    if at % 8 != 0 || at.checked_add(MARK_STUB as u64).is_none() {
+        return Err(OutOfReach { what: "an aligned mark stub extent", from: at, to: body });
+    }
     #[cfg(target_os = "macos")]
     let tp = mrs(16, TPIDRRO_EL0);
     #[cfg(target_os = "linux")]
@@ -632,9 +640,9 @@ pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB
     // 16 add  x16, x16, #slot_hi, lsl 12
     // 20 movz w17, #1
     // 24 strb w17, [x16]
-    // 28 ldr  x16, .+12            ; the body word at 40
-    // 32 br   x16
-    // 36 udf  #0
+    // 28 adr  x16, .+12            ; the body word at 40
+    // 32 ldar x16, [x16]
+    // 36 br   x16
     // 40 .quad body
     let code: [u32; 10] = [
         tp,
@@ -644,9 +652,9 @@ pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB
         add_imm(16, 16, (slot >> 12) & 0xfff, true),
         movz_w(17, 1),
         strb(17, 16),
-        ldr_lit(16, 12),
+        ADR_X16_BODY,
+        crate::arch::LDAR_X16_X16,
         br(16),
-        UDF,
     ];
     let mut bytes = [0u8; MARK_STUB];
     emit(&code, &mut bytes);
@@ -737,12 +745,10 @@ unsafe extern "C" fn alloc_dispatch(
     stub: usize,
 ) -> usize {
     use blaze_launch::telemetry::{AllocHookKind, AllocOp, Event};
-    use core::sync::atomic::{AtomicU64, Ordering};
-
     // SAFETY: the live allocator stub contains an immutable, aligned kind word.
     let kind_raw = unsafe { *((stub + TAGGED_TAG) as *const u64) };
     // SAFETY: the stub's aligned body word is updated atomically by the control thread.
-    let body = unsafe { &*((stub + TAGGED_BODY) as *const AtomicU64) }.load(Ordering::Acquire) as usize;
+    let body = unsafe { crate::table::load_run_word(stub + TAGGED_BODY) };
     let Some(kind) = u8::try_from(kind_raw).ok().and_then(AllocHookKind::from_raw) else {
         abort_process();
     };
@@ -881,7 +887,8 @@ pub unsafe extern "C" fn hook_entry() {
         "ldp x0, x1, [sp, #16]",
         "ldp x29, x30, [sp], #288",
         // Jump to the body read from the stub's body word (offset 16).
-        "ldr x16, [x16, #16]",
+        "add x16, x16, #16",
+        "ldar x16, [x16]",
         "br x16",
         resolve = sym hook_resolve,
     )
@@ -963,7 +970,8 @@ pub unsafe extern "C" fn span_entry() {
         "ldp x2, x3, [sp, #32]",
         "ldp x0, x1, [sp, #16]",
         "ldp x29, x30, [sp], #288",
-        "ldr x16, [x16, #16]",
+        "add x16, x16, #16",
+        "ldar x16, [x16]",
         "br x16",
         enter = sym span_enter,
     )
@@ -1944,18 +1952,20 @@ mod tests {
     /// The count stub's instructions and its body `.quad`, against known encodings.
     #[test]
     fn a_count_stub_encodes_to_known_bytes() {
+        assert!(count(0x1004, 0x2000, 0).is_err());
+        assert!(count(u64::MAX - 7, 0x2000, 0).is_err());
         let bytes = count(0x1000, 0x2000, 0xdead_beef_0000_0008).expect("in reach");
         let expect: [(usize, u32, &str); 11] = [
             (0, 0xd284_0010, "movz x16, #0x2000"),
             (16, 0xb940_0211, "ldr w17, [x16]"),
-            (20, 0x3400_00b1, "cbz w17, .+20"),
+            (20, 0x3400_0091, "cbz w17, .+16"),
             (24, 0x5100_0631, "sub w17, w17, #1"),
             (28, 0xb900_0211, "str w17, [x16]"),
-            (32, 0x5800_00d0, "ldr x16, .+24"),
-            (36, 0xd61f_0200, "br x16"),
-            (40, 0x5280_0031, "movz w17, #1"),
-            (44, 0xb900_0a11, "str w17, [x16, #8]"),
-            (48, 0x5800_0050, "ldr x16, .+8"),
+            (32, 0x1400_0003, "b .+12"),
+            (36, 0x5280_0031, "movz w17, #1"),
+            (40, 0xb900_0a11, "str w17, [x16, #8]"),
+            (44, 0x1000_0070, "adr x16, .+12"),
+            (48, 0xc8df_fe10, "ldar x16, [x16]"),
             (52, 0xd61f_0200, "br x16"),
         ];
         for (at, encoding, what) in expect {
@@ -1968,6 +1978,8 @@ mod tests {
     /// The mark stub's instructions and its body `.quad`.
     #[test]
     fn a_mark_stub_encodes_to_known_bytes() {
+        assert!(mark(0x1004, 8, 0, 0).is_err());
+        assert!(mark(u64::MAX - 7, 8, 0, 0).is_err());
         let bytes = mark(0x1000, 8, 0x12_3456, 0x1234_5678_0000_0010).expect("in reach");
         #[cfg(target_os = "macos")]
         assert_eq!(word(&bytes, 0), 0xd53b_d070, "mrs x16, TPIDRRO_EL0");
@@ -1980,9 +1992,9 @@ mod tests {
             (16, 0x9144_8e10, "add x16, x16, #0x123, lsl 12"),
             (20, 0x5280_0031, "movz w17, #1"),
             (24, 0x3900_0211, "strb w17, [x16]"),
-            (28, 0x5800_0070, "ldr x16, .+12"),
-            (32, 0xd61f_0200, "br x16"),
-            (36, 0, "udf #0"),
+            (28, 0x1000_0070, "adr x16, .+12"),
+            (32, 0xc8df_fe10, "ldar x16, [x16]"),
+            (36, 0xd61f_0200, "br x16"),
         ];
         for (at, encoding, what) in expect {
             assert_eq!(word(&bytes, at), encoding, "{what} at {at}");
@@ -2155,8 +2167,8 @@ mod tests {
                 Kind::Count => {
                     let words = read(self.count + 16, 10);
                     let hand = [
-                        0xb940_0211, 0x3400_00b1, 0x5100_0631, 0xb900_0211, 0x5800_00d0, 0xd61f_0200, 0x5280_0031,
-                        0xb900_0a11, 0x5800_0050, 0xd61f_0200,
+                        0xb940_0211, 0x3400_0091, 0x5100_0631, 0xb900_0211, 0x1400_0003, 0x5280_0031,
+                        0xb900_0a11, 0x1000_0070, 0xc8df_fe10, 0xd61f_0200,
                     ];
                     assert_eq!(words, hand, "the count stub as it will run");
                     self.count
@@ -2168,7 +2180,7 @@ mod tests {
                     let ldr = 0xf940_0210 | (u32::try_from(self.key).expect("a key") << 10);
                     let hand = [
                         0xd53b_d070, 0x927d_f210, ldr, 0x9100_1610, 0x9140_0210, 0x5280_0031, 0x3900_0211,
-                        0x5800_0070, 0xd61f_0200, 0,
+                        0x1000_0070, 0xc8df_fe10, 0xd61f_0200,
                     ];
                     assert_eq!(words, hand, "the mark stub as it will run");
                     self.mark
