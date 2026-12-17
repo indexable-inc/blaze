@@ -67,6 +67,7 @@
     "Epoch ABA is prevented by checked saturation at u64::MAX (strict comparison holds exhausted graces safely rather than wrapping through OUT); overflow blocks preserve stable slot addresses (H74).",
     "Nested pins preserve original epoch, Guard is !Send, TLS teardown transfers active depth to slot.parked safely, hold uses ManuallyDrop to avoid reader-visible destruction on retirement OOM, and MinSync restores cached min-grace on unwind (H74).",
     "Miri-grade unsafe audit (H135): 27 unsafe sites audited across 4 files, 8 net eliminated (27 -> 19), retirement/unwind ownership hardened in model.rs and tests.rs.",
-    "Stage-0 and panic-free sweep (H186): lib.rs hardened (0 Stage-0 traps, 0 finite-enum wildcards, 3 panic sites removed, diagnostic counter overflow hardened); zero open P0/P1 defects."
+    "Stage-0 and panic-free sweep (H186): lib.rs hardened (0 Stage-0 traps, 0 finite-enum wildcards, 3 panic sites removed, diagnostic counter overflow hardened); zero open P0/P1 defects.",
+    "H224 static ARM64 review found no ordering or Stage-0 defect. Slot reuse and overflow links synchronize via release/acquire. Pin and scan fences cover store-load reordering. Relaxed parked depth relies on the synchronized handoff contract or same-thread TLS teardown. Horizon bounds, strict grace comparisons and MinSync preserve retirement safety."
   ]
 }

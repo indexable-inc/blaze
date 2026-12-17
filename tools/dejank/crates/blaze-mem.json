@@ -105,6 +105,17 @@
         "crates/blaze-mem/src/root.rs",
         "crates/blaze-mem/src/tag.rs"
       ]
+    },
+    {
+      "lane": "H224",
+      "severity": "P1",
+      "summary": "Prevent stale frame markers after ID wrap and remove Stage-0 alignment test dependencies.",
+      "mechanism": "Checked 64-bit ID ranges preserve marker identity when frame addresses repeat. Added a low-word wrap regression and replaced seven alignment method calls with remainder arithmetic. Static ARM64 review found no missing publication barriers in the allocator paths.",
+      "files": [
+        "crates/blaze-mem/src/frame.rs",
+        "crates/blaze-mem/src/frame/table.rs",
+        "crates/blaze-mem/src/align/tests.rs"
+      ]
     }
   ],
   "open": [],

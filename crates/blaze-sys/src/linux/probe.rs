@@ -159,7 +159,7 @@ use core::time::Duration;
 
 use super::{
     EnterFlags, EnterWait, MapFlags, OwnedFd, Prot, SetupFlags, UringParams, close, fs::arg, futex_wake,
-    io_uring_enter, io_uring_setup, landlock_abi, mmap, munmap, nr, raw,
+    io_uring_enter, io_uring_setup, landlock_abi, mmap, munmap, nr, raw, take,
 };
 use crate::{Errno, Fd, Timespec};
 
@@ -1445,13 +1445,6 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
         *slot = byte;
         each = each.wrapping_add(1);
     }
-}
-
-/// `N` bytes of `bytes` from `at`.
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn take<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at.checked_add(N)?)?.first_chunk::<N>().copied()
 }
 
 /// The ring's flags byte: a presence as its two bits (`present` at `at`, `denied` at `at + 1`).

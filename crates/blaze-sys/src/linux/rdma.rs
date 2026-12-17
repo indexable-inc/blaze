@@ -17,17 +17,17 @@ pub use crate::linux_net_abi::{
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn read_sysfs_file(dir_fd: crate::Fd, rel_path: Path<'_>, buf: &mut [u8]) -> usize {
-    let Ok(fd) = openat(dir_fd, rel_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0) else {
+    let Ok(fd) = super::retry_intr(|| openat(dir_fd, rel_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)) else {
         return 0;
     };
-    read(fd.fd(), buf).unwrap_or(0)
+    super::retry_intr(|| read(fd.fd(), buf)).unwrap_or(0)
 }
 
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn probe_uverbs_present() -> bool {
     let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let Ok(dir) = openat(CWD, Path::new(c"/dev/infiniband"), flags, 0) else {
+    let Ok(dir) = super::retry_intr(|| openat(CWD, Path::new(c"/dev/infiniband"), flags, 0)) else {
         return false;
     };
     let mut dirent_buf = [0u8; 4096];
@@ -62,9 +62,9 @@ fn walk_uverbs<#[blaze::noalloc] #[blaze::nopanic] F: FnMut() -> Result<UverbsBa
     mut next: F,
 ) -> bool {
     loop {
-        match next() {
+        match super::retry_intr(&mut next) {
             Ok(UverbsBatch::Found) => return true,
-            Ok(UverbsBatch::More) | Err(Errno::Intr) => {}
+            Ok(UverbsBatch::More) => {}
             Ok(UverbsBatch::End) | Err(_) => return false,
         }
     }
@@ -123,7 +123,7 @@ mod tests {
 #[blaze::nopanic]
 fn probe_hyperv_vmbus() -> bool {
     let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    openat(CWD, Path::new(c"/sys/bus/vmbus"), flags, 0).is_ok()
+    super::retry_intr(|| openat(CWD, Path::new(c"/sys/bus/vmbus"), flags, 0)).is_ok()
 }
 
 /// Probes `/sys/class/infiniband/` and `/dev/infiniband/uverbs*` using raw Linux syscalls and
@@ -133,7 +133,9 @@ fn probe_hyperv_vmbus() -> bool {
 #[blaze::nopanic]
 pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
     let dir_flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let ib_dir = openat(CWD, Path::new(c"/sys/class/infiniband"), dir_flags, 0).ok()?;
+    let Ok(ib_dir) = super::retry_intr(|| openat(CWD, Path::new(c"/sys/class/infiniband"), dir_flags, 0)) else {
+        return None;
+    };
 
     let uverbs_present = probe_uverbs_present();
     let is_hyperv = probe_hyperv_vmbus();
@@ -145,8 +147,10 @@ pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
     let mut rounds = 0u32;
     while rounds < 16 {
         rounds = rounds.wrapping_add(1);
-        let Ok(entries) = getdents64(ib_dir.fd(), &mut dirent_buf) else {
-            break;
+        let entries = match getdents64(ib_dir.fd(), &mut dirent_buf) {
+            Ok(entries) => entries,
+            Err(Errno::Intr) => continue, // Counts toward the probe bound.
+            Err(_) => break,
         };
         let mut saw_any = false;
         for entry in entries {
@@ -158,7 +162,7 @@ pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
             let Ok(dev_rel) = Path::in_buffer(entry.name, &mut path_buf) else {
                 continue;
             };
-            let Ok(dev_dir) = openat(ib_dir.fd(), dev_rel, dir_flags, 0) else {
+            let Ok(dev_dir) = super::retry_intr(|| openat(ib_dir.fd(), dev_rel, dir_flags, 0)) else {
                 continue;
             };
 

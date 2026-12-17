@@ -200,20 +200,8 @@ pub fn sysfs_queue(numbers: (u32, u32), fact: QueueFact, into: &mut [u8]) -> Res
         return Err(Errno::NameTooLong);
     };
     let flags = super::OpenFlags::READ.with(super::OpenFlags::CLOSE_ON_EXEC);
-    let fd = loop {
-        match super::openat(super::CWD, text, flags, 0) {
-            Err(Errno::Intr) => {}
-            Ok(value) => break value,
-            Err(error) => return Err(error),
-        }
-    };
-    let n = loop {
-        match super::read(fd.fd(), into) {
-            Err(Errno::Intr) => {}
-            Ok(value) => break value,
-            Err(error) => return Err(error),
-        }
-    };
+    let fd = super::retry_intr(|| super::openat(super::CWD, text, flags, 0))?;
+    let n = super::retry_intr(|| super::read(fd.fd(), into))?;
     let mut line = n;
     let mut i = 0usize;
     while i < n {

@@ -39,6 +39,23 @@ pub mod signal;
 pub mod thread;
 pub mod types;
 
+/// Retry restartable operations up to 16 attempts, returning EINTR under sustained
+/// interruption. Never use this for close, which may already have released its fd.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn retry_intr<T, #[blaze::noalloc] #[blaze::nopanic] F: FnMut() -> Result<T, crate::Errno>>(
+    mut operation: F,
+) -> Result<T, crate::Errno> {
+    let mut retries = 15u8;
+    loop {
+        match operation() {
+            Err(crate::Errno::Intr) if retries != 0 => retries = retries.wrapping_sub(1),
+            Ok(value) => return Ok(value),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// pthread and posix_spawn calls return the error number directly, without setting errno.
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]

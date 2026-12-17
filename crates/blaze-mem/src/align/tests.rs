@@ -40,12 +40,12 @@ fn power_of_two(tape: &Tape, bits: u32) -> u64 {
 }
 
 #[test]
-fn up_matches_the_copies_and_std() {
+fn up_matches_the_copies_and_division() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let value: u64 = tape.int("value");
         let align = power_of_two(tape, 64);
         let checked = checked_align_up_u64(value, align);
-        assert_eq!(checked, value.checked_next_multiple_of(align));
+        assert_eq!(checked, value.checked_add(reference::padding(value, align)));
         if let Some(up) = checked {
             assert_eq!(align_up_u64(value, align), up);
             assert_eq!(reference::up(value, align), up);
@@ -62,13 +62,14 @@ fn up_matches_the_copies_and_std() {
 }
 
 #[test]
-fn up_u32_matches_std() {
+fn up_u32_matches_division() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let value: u32 = tape.int("value");
         let align = power_of_two(tape, 32);
         let align = align as u32;
-        assert_eq!(checked_align_up_u32(value, align), value.checked_next_multiple_of(align));
-        if let Some(up) = value.checked_next_multiple_of(align) {
+        let expected = value.checked_add((align - value % align) % align);
+        assert_eq!(checked_align_up_u32(value, align), expected);
+        if let Some(up) = expected {
             assert_eq!(align_up_u32(value, align), up);
         }
     })
@@ -85,11 +86,11 @@ fn down_and_is_aligned(tape: &Tape) {
     let down = align_down_u64(value, align);
     assert_eq!(down, reference::down(value, align));
     assert!(down <= value && value - down < align);
-    assert_eq!(is_aligned_u64(value, align), value.is_multiple_of(align));
+    assert_eq!(is_aligned_u64(value, align), value % align == 0);
     assert!(is_aligned_u64(down, align));
     if let Ok(align) = usize::try_from(align) {
         assert_eq!(align_down(value as usize, align), down as usize);
-        assert_eq!(is_aligned(value as usize, align), (value as usize).is_multiple_of(align));
+        assert_eq!(is_aligned(value as usize, align), (value as usize) % align == 0);
     }
     if align <= 1 << 31 {
         let (small, small_align) = (value as u32, align as u32);
@@ -136,14 +137,16 @@ fn range_covers(tape: &Tape) {
     let align = power_of_two(tape, 32);
     let range = start..start + len;
     let covered = align_range_u64(range.clone(), align);
-    assert_eq!(covered, range.start & !(align - 1)..range.end.next_multiple_of(align));
+    let end = range.end + reference::padding(range.end, align);
+    assert_eq!(covered, reference::down(range.start, align)..end);
     assert!(covered.start <= range.start && covered.end >= range.end);
     assert!(is_aligned_u64(covered.start, align) && is_aligned_u64(covered.end, align));
     // Leave room for rounding even on 32-bit targets.
     let start = start as usize & (usize::MAX >> 2);
     let end = start + len as usize;
     let align = align as usize;
-    assert_eq!(align_range(start..end, align), start & !(align - 1)..end.next_multiple_of(align));
+    let rounded = end + (align - end % align) % align;
+    assert_eq!(align_range(start..end, align), start - start % align..rounded);
 }
 
 #[test]

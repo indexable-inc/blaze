@@ -12,7 +12,7 @@ pub use crate::linux::{RandomFlags, getrandom};
 pub const GETENTROPY_MAX: usize = 256;
 
 /// Fill an arbitrary-length slice from the kernel's CSPRNG in [`GETENTROPY_MAX`]-byte chunks.
-/// Linux: `getrandom`; macOS: libSystem's `getentropy`.
+/// Retry an interrupted chunk without repeating any completed chunks.
 #[cfg(any(
     target_os = "macos",
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
@@ -23,22 +23,8 @@ pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
     let mut offset = 0;
     while offset < into.len() {
         let end = offset.saturating_add(GETENTROPY_MAX).min(into.len());
-        let Some(chunk) = into.get_mut(offset..end) else {
-            break;
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let wanted = chunk.len();
-            let got = crate::linux::getrandom(chunk, RandomFlags::NONE)?;
-            if got != wanted {
-                return Err(Errno::Io);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // SAFETY: `chunk` is live memory of `chunk.len()` bytes (256 at most) the call fills.
-            super::said(unsafe { crate::macos::ffi::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) })?;
-        }
+        let chunk = into.get_mut(offset..end).ok_or(Errno::Io)?;
+        crate::posix::retry_intr(|| getentropy(chunk))?;
         offset = end;
     }
     Ok(())
@@ -65,5 +51,26 @@ pub fn getentropy(into: &mut [u8]) -> Result<(), Errno> {
     if into.len() > GETENTROPY_MAX {
         return Err(Errno::Inval);
     }
-    fill_os_random(into)
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        if !into.is_empty() && getrandom(into, RandomFlags::NONE)? != into.len() {
+            return Err(Errno::Io);
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !into.is_empty() {
+            // SAFETY: `into` is writable for the checked length of at most 256 bytes.
+            super::said(unsafe { crate::macos::ffi::getentropy(into.as_mut_ptr().cast(), into.len()) })?;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
+    {
+        Err(Errno::NoSys)
+    }
 }

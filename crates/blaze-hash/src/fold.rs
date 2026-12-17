@@ -128,10 +128,14 @@ pub(crate) const fn folded_multiply(x: u64, y: u64) -> u64 {
 fn hash_bytes_short(bytes: &[u8], accumulator: u64) -> u64 {
     let mut s0 = accumulator;
     let mut s1 = SEEDS[1];
-    if let (Some(lo), Some(hi)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+    if let (Some((lo, _)), Some((_, hi))) =
+        (bytes.split_first_chunk::<8>(), bytes.split_last_chunk::<8>())
+    {
         s0 ^= u64::from_ne_bytes(*lo);
         s1 ^= u64::from_ne_bytes(*hi);
-    } else if let (Some(lo), Some(hi)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+    } else if let (Some((lo, _)), Some((_, hi))) =
+        (bytes.split_first_chunk::<4>(), bytes.split_last_chunk::<4>())
+    {
         s0 ^= u64::from(u32::from_ne_bytes(*lo));
         s1 ^= u64::from(u32::from_ne_bytes(*hi));
     } else if let (Some(&lo), Some(&mid), Some(&hi)) =

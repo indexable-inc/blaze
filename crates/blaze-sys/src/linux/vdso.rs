@@ -230,9 +230,7 @@ struct Load {
 fn bytes_at<const N: usize>(bytes: &[u8], at: u64, field: u64, what: &'static str) -> Result<[u8; N], VdsoError> {
     at.checked_add(field)
         .and_then(|at| usize::try_from(at).ok())
-        .and_then(|at| bytes.get(at..))
-        .and_then(<[u8]>::first_chunk::<N>)
-        .copied()
+        .and_then(|at| super::take::<N>(bytes, at))
         .ok_or(VdsoError::Malformed { what })
 }
 
@@ -272,7 +270,7 @@ fn layout(head: &[u8]) -> Result<Load, VdsoError> {
     const HEADER: &str = "the ELF header";
     let ident = bytes_at::<16>(head, 0, 0, HEADER)?;
     // `\x7fELF`, `ELFCLASS64`, this machine's byte order.
-    if ident.first_chunk::<4>() != Some(b"\x7fELF") || ident.get(4) != Some(&2) || ident.get(5) != Some(&DATA) {
+    if !ident.starts_with(b"\x7fELF") || ident.get(4) != Some(&2) || ident.get(5) != Some(&DATA) {
         return Err(VdsoError::Malformed { what: HEADER });
     }
     // `e_machine` at 18, `e_phentsize` at 54.

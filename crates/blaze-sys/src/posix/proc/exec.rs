@@ -393,11 +393,24 @@ pub fn fork_atomic_swap(
     const WORD: usize = core::mem::size_of::<usize>();
     const LEN: usize = WORD * 2;
 
-    let (rd, wr) = sys_io::pipe()?;
+    // Only the fork child needs this pipe.
+    #[cfg(target_os = "linux")]
+    let (rd, wr) = sys_io::pipe2(sys_io::PipeFlags::CLOSE_ON_EXEC.with(sys_io::PipeFlags::NONBLOCK))?;
+    #[cfg(target_os = "macos")]
+    let (rd, wr) = {
+        // Darwin has no pipe2. Mark the writer first to minimize the inheritance window.
+        let (rd, wr) = sys_io::pipe()?;
+        sys_io::set_close_on_exec(wr.fd(), true)?;
+        sys_io::set_close_on_exec(rd.fd(), true)?;
+        sys_io::set_nonblocking(rd.fd(), true)?;
+        sys_io::set_nonblocking(wr.fd(), true)?;
+        (rd, wr)
+    };
     let wr_fd = wr.fd();
     // Pre-warm the normal child path before `fork()` (lazy slot JIT) using a
     // local atomic so `target` is never written in the parent.
-    let _ = sys_io::write(wr_fd, &[]);
+    let send = |bytes: &[u8]| crate::posix::retry_intr(|| sys_io::write(wr_fd, bytes));
+    let _ = send(&[]);
     let _ = sys_sig::raise_signal(0);
     let warm = AtomicUsize::new(0);
     let _ = warm.load(Ordering::SeqCst);
@@ -442,10 +455,9 @@ pub fn fork_atomic_swap(
         let mut sent = 0;
         while sent < LEN {
             let Some(rest) = msg.get(sent..) else { break };
-            match sys_io::write(wr_fd, rest) {
+            match send(rest) {
                 Ok(0) => break,
                 Ok(n) => sent = sent.saturating_add(n),
-                Err(crate::Errno::Intr) => continue,
                 Err(_) => break,
             }
         }
@@ -455,33 +467,31 @@ pub fn fork_atomic_swap(
     }
 
     drop(wr);
+    // LEN fits in an empty pipe. Reap before the nonblocking read so a concurrent
+    // fork retaining another writer cannot hang us if our child exits early.
+    match crate::posix::retry_intr(|| sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE)) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(crate::Errno::Io),
+        // A signal storm can interrupt a sleeping wait repeatedly. Keep the reaping
+        // obligation, but poll without sleeping until this short-lived child exits.
+        Err(crate::Errno::Intr) => loop {
+            match crate::posix::retry_intr(|| sys_proc::wait_pid(pid, sys_proc::WaitFlags::NO_HANG))? {
+                Some(_) => break,
+                None => core::hint::spin_loop(),
+            }
+        },
+        Err(err) => return Err(err),
+    }
     let mut buf = [0u8; LEN];
     let mut got = 0usize;
-    let mut read_err = None;
     while got < LEN {
         let Some(dst) = buf.get_mut(got..) else { break };
-        match sys_io::read(rd.fd(), dst) {
-            Ok(0) => break,
-            Ok(n) => got = got.saturating_add(n),
-            Err(crate::Errno::Intr) => continue,
-            Err(err) => {
-                read_err = Some(err);
-                break;
-            }
+        match crate::posix::retry_intr(|| sys_io::read(rd.fd(), dst))? {
+            0 => break,
+            n => got = got.saturating_add(n),
         }
     }
     drop(rd);
-    loop {
-        match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
-            Ok(Some(_)) => break,
-            Ok(None) => continue,
-            Err(crate::Errno::Intr) => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    if let Some(err) = read_err {
-        return Err(err);
-    }
     if got != LEN {
         return Err(crate::Errno::Io);
     }

@@ -922,8 +922,8 @@ impl<'a> Iterator for Entries<'a> {
     /// The next entry. A record that does not fit what is left ends the walk: the kernel
     /// writes whole records, so that is the end of the buffer.
     fn next(&mut self) -> Option<Entry<'a>> {
-        let ino = u64::from_ne_bytes(*self.left.first_chunk::<8>()?);
-        let reclen = u16::from_ne_bytes(*self.left.get(16..18)?.first_chunk::<2>()?) as usize;
+        let ino = u64::from_ne_bytes(super::take::<8>(self.left, 0)?);
+        let reclen = u16::from_ne_bytes(super::take::<2>(self.left, 16)?) as usize;
         let kind = match *self.left.get(18)? {
             0 => EntryKind::Unknown,
             4 => EntryKind::Dir,
