@@ -106,6 +106,13 @@ pub struct ShardItem<'a> {
     pub payload: &'a [u8],
 }
 
+struct ItemDirectoryRow {
+    key: ItemKey,
+    content_hash: u128,
+    offset: u32,
+    len: u32,
+}
+
 pub(super) fn checksum(body: &[u8]) -> [u8; 32] {
     Hasher::new("blaze item shard 1").update(&body[..32]).update(&body[HEADER..]).finish().0
 }
@@ -194,8 +201,8 @@ impl<'a> ItemShardView<'a> {
         let mut cursor = header.payload_off;
         let mut previous = None;
         for i in 0..header.item_count {
-            let row = view.row(i);
-            let key = row_key(row);
+            let row = view.row(i).ok_or(ShardError::HeaderBounds)?;
+            let key = row.key;
             if let Some(prev) = previous {
                 if prev >= key {
                     return Err(ShardError::UnsortedKeys);
@@ -207,10 +214,10 @@ impl<'a> ItemShardView<'a> {
             {
                 return Err(ShardError::WrongShard(key));
             }
-            if word(row, 32) != cursor {
+            if row.offset != cursor {
                 return Err(ShardError::PayloadBounds);
             }
-            cursor = cursor.checked_add(word(row, 36)).ok_or(ShardError::PayloadBounds)?;
+            cursor = cursor.checked_add(row.len).ok_or(ShardError::PayloadBounds)?;
         }
         if cursor != header.total_bytes {
             return Err(ShardError::PayloadBounds);
@@ -231,22 +238,41 @@ impl<'a> ItemShardView<'a> {
         ShardImportTable { bytes: &self.bytes[FRAME_LEN + HEADER..end] }
     }
 
-    fn row(&self, i: u32) -> &'a [u8] {
-        let start = FRAME_LEN + self.header.delta_table_off as usize + i as usize * STRIDE;
-        &self.bytes[start..start + STRIDE]
-    }
-
-    pub fn item(&self, i: u32) -> Option<ShardItem<'a>> {
+    fn row(&self, i: u32) -> Option<ItemDirectoryRow> {
         if i >= self.header.item_count {
             return None;
         }
-        let row = self.row(i);
-        let start = FRAME_LEN + word(row, 32) as usize;
-        Some(ShardItem {
-            key: row_key(row),
-            content_hash: u128::from_le_bytes(row[16..32].try_into().expect("16 digest bytes")),
-            payload: &self.bytes[start..start + word(row, 36) as usize],
+        let (Ok(table), Ok(index)) =
+            (usize::try_from(self.header.delta_table_off), usize::try_from(i))
+        else {
+            return None;
+        };
+        let start = FRAME_LEN.checked_add(table)?.checked_add(index.checked_mul(STRIDE)?)?;
+        let row = self.bytes.get(start..start.checked_add(STRIDE)?)?;
+        let (key, rest) = row.split_first_chunk::<16>()?;
+        let (hash, rest) = rest.split_first_chunk::<16>()?;
+        let (offset, rest) = rest.split_first_chunk::<4>()?;
+        Some(ItemDirectoryRow {
+            key: ItemKey(u128::from_le_bytes(*key)),
+            content_hash: u128::from_le_bytes(*hash),
+            offset: u32::from_le_bytes(*offset),
+            len: u32::from_le_bytes(*rest.first_chunk::<4>()?),
         })
+    }
+
+    pub fn item(&self, i: u32) -> Option<ShardItem<'a>> {
+        self.item_at_offset(i).map(|(_, item)| item)
+    }
+
+    fn item_at_offset(&self, i: u32) -> Option<(usize, ShardItem<'a>)> {
+        let row = self.row(i)?;
+        let (Ok(offset), Ok(len)) = (usize::try_from(row.offset), usize::try_from(row.len)) else {
+            return None;
+        };
+        let start = FRAME_LEN.checked_add(offset)?;
+        let payload = self.bytes.get(start..start.checked_add(len)?)?;
+        let item = ShardItem { key: row.key, content_hash: row.content_hash, payload };
+        Some((start, item))
     }
 
     pub fn lookup_item(&self, key: ItemKey) -> Option<ShardItem<'a>> {
@@ -258,7 +284,7 @@ impl<'a> ItemShardView<'a> {
         let mut hi = self.header.item_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match row_key(self.row(mid)).cmp(&key) {
+            match self.row(mid)?.key.cmp(&key) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Some(LocalShardId(mid)),
@@ -289,10 +315,6 @@ impl<'a> ItemShardView<'a> {
         }
         encode_shard(self.header.shard_index, self.header.shard_count, &items, TAG, &[], alloc)
     }
-}
-
-fn row_key(row: &[u8]) -> ItemKey {
-    ItemKey(u128::from_le_bytes(row[..16].try_into().expect("16 key bytes")))
 }
 
 #[derive(Debug)]
@@ -922,18 +944,82 @@ impl<A: Allocator + Copy> SealedShardBuf<A> {
     }
 
     pub fn view(&self) -> SealedShardView<'_> {
-        SealedShardView(self.0.view())
+        SealedShardView(self.0.view(), RawShard)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SealedShardView<'a>(ItemShardView<'a>);
+/// The sealed frame and item directory have been checked, without a payload contract.
+#[derive(Clone, Copy)]
+pub struct RawShard;
 
-impl<'a> SealedShardView<'a> {
+/// A closed dependency directory with one Names key and digest-checked
+/// BZFZ-prefixed payloads. The head records still need decoding.
+#[derive(Clone, Copy)]
+pub struct DependencyHeadsCandidate<'a> {
+    items: ItemShardView<'a>,
+    names: [u8; 32],
+}
+
+/// Every head in this directory passed the caller's decoder.
+#[derive(Clone, Copy)]
+pub struct DependencyHeads {
+    names: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+pub struct SealedShardView<'a, K = RawShard>(ItemShardView<'a>, K);
+
+impl<'a> SealedShardView<'a, RawShard> {
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, ShardError> {
-        Ok(Self(ItemShardView::open(bytes, SEALED_TAG)?))
+        Ok(Self(ItemShardView::open(bytes, SEALED_TAG)?, RawShard))
     }
 
+    /// Non-sealed images and uniformly unrelated sealed rows (e.g. global
+    /// Names) have no head view. Either head signal commits us to checking
+    /// both signals on every row, including rows preceding the first head.
+    pub fn classify_dependency_heads(
+        bytes: &'a [u8],
+    ) -> Result<Option<DependencyHeadsCandidate<'a>>, DependencyHeadsError> {
+        if !bytes.starts_with(&blaze_ids::extent::MANIFEST_MAGIC)
+            || bytes.get(super::MANIFEST_HEADER_LEN..super::ENTRY_OFF) != Some(&SEALED_TAG[..])
+        {
+            return Ok(None);
+        }
+        let raw = Self::from_bytes(bytes).map_err(DependencyHeadsError::Shard)?;
+        match raw.kind()? {
+            ShardKind::Other(_) => Ok(None),
+            ShardKind::Heads(names) => Ok(Some(DependencyHeadsCandidate { items: raw.0, names })),
+        }
+    }
+
+    fn kind(&self) -> Result<ShardKind, DependencyHeadsError> {
+        use DependencyHeadsError as Error;
+
+        let mut kind = None;
+        for index in 0..self.0.header.item_count {
+            let item = self.0.item(index).ok_or(Error::Shard(ShardError::PayloadBounds))?;
+            let row = ShardKind::from_item(index, item)?;
+            match (kind, row) {
+                (None, first) => kind = Some(first),
+                (Some(first @ ShardKind::Other(_)), ShardKind::Other(_)) => kind = Some(first),
+                (Some(ShardKind::Other(error)), ShardKind::Heads(_))
+                | (Some(ShardKind::Heads(_)), ShardKind::Other(error)) => return Err(error),
+                (Some(ShardKind::Heads(first)), ShardKind::Heads(next)) => {
+                    if first != next {
+                        return Err(Error::Names(index));
+                    }
+                    kind = Some(ShardKind::Heads(first));
+                }
+            }
+        }
+        if matches!(kind, Some(ShardKind::Heads(_))) && !self.imports().is_empty() {
+            return Err(Error::Imports);
+        }
+        kind.ok_or(Error::Empty)
+    }
+}
+
+impl<'a, K> SealedShardView<'a, K> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.0.as_bytes()
     }
@@ -944,6 +1030,179 @@ impl<'a> SealedShardView<'a> {
 
     pub fn item(&self, local: LocalShardId) -> Option<ShardItem<'a>> {
         self.0.item(local.0)
+    }
+}
+
+const FROZEN_HEAD_TAG: [u8; 4] = *b"BZFZ";
+
+// Retain the first non-head reason to diagnose mixed directories.
+enum ShardKind {
+    Other(DependencyHeadsError),
+    Heads([u8; 32]),
+}
+
+impl ShardKind {
+    fn from_item(index: u32, item: ShardItem<'_>) -> Result<Self, DependencyHeadsError> {
+        use DependencyHeadsError as Error;
+
+        let digest = ContentId::of("blaze frozen dependency payload", item.payload).fingerprint().0;
+        let error = match item.payload.split_first_chunk::<32>() {
+            Some((names, head)) if head.starts_with(&FROZEN_HEAD_TAG) => {
+                if item.content_hash != digest {
+                    return Err(Error::Digest(index));
+                }
+                return Ok(Self::Heads(*names));
+            }
+            Some((_, head)) if head.len() >= FROZEN_HEAD_TAG.len() => Error::Magic(index),
+            Some(_) | None => Error::Truncated(index),
+        };
+        if item.content_hash == digest {
+            return Err(error);
+        }
+        Ok(Self::Other(error))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DependencyHeadsError<E = core::convert::Infallible> {
+    Shard(ShardError),
+    Empty,
+    Imports,
+    Truncated(u32),
+    Magic(u32),
+    Digest(u32),
+    Names(u32),
+    Decode { index: u32, source: E },
+}
+
+impl DependencyHeadsError {
+    fn with_decoder<E>(self) -> DependencyHeadsError<E> {
+        use DependencyHeadsError as Error;
+        match self {
+            Self::Shard(error) => Error::Shard(error),
+            Self::Empty => Error::Empty,
+            Self::Imports => Error::Imports,
+            Self::Truncated(index) => Error::Truncated(index),
+            Self::Magic(index) => Error::Magic(index),
+            Self::Digest(index) => Error::Digest(index),
+            Self::Names(index) => Error::Names(index),
+            Self::Decode { source, .. } => match source {},
+        }
+    }
+}
+
+/// A borrowed row. The payload includes the Names prefix, the head starts at BZFZ.
+#[derive(Clone, Copy)]
+pub struct DependencyHeadRow<'a> {
+    index: u32,
+    key: ItemKey,
+    payload: &'a [u8],
+    names: &'a [u8; 32],
+    head: &'a [u8],
+    start: usize,
+}
+
+impl<'a> DependencyHeadRow<'a> {
+    fn at(items: &ItemShardView<'a>, index: u32) -> Option<Self> {
+        let (start, item) = items.item_at_offset(index)?;
+        let (names, head) = item.payload.split_first_chunk::<32>()?;
+        Some(Self { index, key: item.key, payload: item.payload, names, head, start })
+    }
+
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    pub fn key(&self) -> ItemKey {
+        self.key
+    }
+
+    pub fn names_key(&self) -> [u8; 32] {
+        *self.names
+    }
+
+    pub fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    pub fn head(&self) -> &'a [u8] {
+        self.head
+    }
+
+    pub fn payload_range(&self) -> core::ops::Range<usize> {
+        self.start..self.start + self.payload.len()
+    }
+}
+
+impl<'a> DependencyHeadsCandidate<'a> {
+    /// Require the producer's frozen-head version, canonical want and
+    /// record-key checks on every row before publishing a decoded view.
+    pub fn verify_with<E>(
+        self,
+        mut decode_head: impl FnMut(DependencyHeadRow<'a>) -> Result<(), E>,
+    ) -> Result<SealedShardView<'a, DependencyHeads>, DependencyHeadsError<E>> {
+        for index in 0..self.items.header.item_count {
+            let row = DependencyHeadRow::at(&self.items, index)
+                .ok_or(DependencyHeadsError::Shard(ShardError::PayloadBounds))?;
+            decode_head(row).map_err(|source| DependencyHeadsError::Decode { index, source })?;
+        }
+        Ok(SealedShardView(self.items, DependencyHeads { names: self.names }))
+    }
+}
+
+struct DependencyHeadRows<'a> {
+    items: ItemShardView<'a>,
+    indices: core::ops::Range<u32>,
+}
+
+impl<'a> Iterator for DependencyHeadRows<'a> {
+    type Item = DependencyHeadRow<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        DependencyHeadRow::at(&self.items, self.indices.next()?)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+}
+
+// Each index was decoded from the same immutable directory by verify_with.
+impl ExactSizeIterator for DependencyHeadRows<'_> {}
+
+impl<'a> SealedShardView<'a, DependencyHeads> {
+    pub fn from_bytes_with<E>(
+        bytes: &'a [u8],
+        decode_head: impl FnMut(DependencyHeadRow<'a>) -> Result<(), E>,
+    ) -> Result<Self, DependencyHeadsError<E>> {
+        SealedShardView::classify_dependency_heads(bytes)
+            .map_err(DependencyHeadsError::with_decoder::<E>)?
+            .ok_or(DependencyHeadsError::Shard(ShardError::Frame(WorldFormatError::Invalid(
+                "expected sealed dependency heads",
+            ))))?
+            .verify_with(decode_head)
+    }
+
+    pub fn names_key(&self) -> [u8; 32] {
+        self.1.names
+    }
+
+    pub fn head_count(&self) -> u32 {
+        self.0.header.item_count
+    }
+
+    pub fn head_row(&self, index: u32) -> Option<DependencyHeadRow<'a>> {
+        DependencyHeadRow::at(&self.0, index)
+    }
+
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = DependencyHeadRow<'a>> + '_ {
+        DependencyHeadRows { items: self.0, indices: 0..self.head_count() }
+    }
+
+    /// Only return offsets for a row borrowed from this frame.
+    pub fn payload_range(&self, row: DependencyHeadRow<'a>) -> Option<core::ops::Range<usize>> {
+        let local = self.head_row(row.index)?;
+        core::ptr::eq(local.payload, row.payload).then(|| local.payload_range())
     }
 }
 

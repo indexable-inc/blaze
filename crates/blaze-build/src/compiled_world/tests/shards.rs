@@ -117,6 +117,144 @@ fn dependency(source: ContentId, key: u128) -> ShardImportEntry {
     ShardImportEntry { source_shard: source.0, item_key: key, local_slot: 7, kind: 1, flags: 0 }
 }
 
+// The decoder owns the bytes following BZFZ. Use a one-byte mock record there.
+const FIRST_HEAD: &[u8] = b"0123456789abcdef0123456789abcdefBZFZa";
+const SECOND_HEAD: &[u8] = b"0123456789abcdef0123456789abcdefBZFZb";
+
+fn head_item(key: u128, payload: &[u8]) -> ShardItem<'_> {
+    let content_hash = ContentId::of("blaze frozen dependency payload", payload).fingerprint().0;
+    ShardItem { key: ItemKey(key), content_hash, payload }
+}
+
+#[test]
+fn dependency_heads_borrow_rows_and_preserve_the_full_payload_range() {
+    let items = [head_item(7, FIRST_HEAD), head_item(9, SECOND_HEAD)];
+    let sealed = SealedShardBuf::new_in(&items, &[], Global).unwrap();
+    let bytes = sealed.as_bytes();
+    let raw: SealedShardView<'_> = SealedShardView::from_bytes(bytes).unwrap();
+    let candidate: DependencyHeadsCandidate<'_> =
+        SealedShardView::classify_dependency_heads(bytes).unwrap_or_else(|_| panic!("valid dependency shard rejected")).unwrap();
+    let mut calls = 0;
+    let heads: SealedShardView<'_, DependencyHeads> = candidate
+        .verify_with(|row| {
+            assert_eq!(row.index(), calls);
+            assert_eq!(row.head(), &items[calls as usize].payload[32..]);
+            calls += 1;
+            Ok::<(), ()>(())
+        })
+        .unwrap_or_else(|_| panic!("valid dependency heads rejected"));
+    assert_eq!(calls, 2);
+    assert_eq!(heads.names_key(), *b"0123456789abcdef0123456789abcdef");
+    assert_eq!(heads.head_count(), 2);
+    assert!(heads.head_row(2).is_none());
+    assert!(heads.head_row(u32::MAX).is_none());
+    let mut rows = heads.rows();
+    assert_eq!(rows.len(), 2);
+    for index in 0..2 {
+        let item = raw.item(LocalShardId(index)).unwrap();
+        let row = rows.next().unwrap();
+        assert_eq!(row.index(), index);
+        assert_eq!(row.names_key(), heads.names_key());
+        assert_eq!(row.key(), item.key);
+        assert!(core::ptr::eq(row.head(), &item.payload[32..]));
+        assert!(core::ptr::eq(row.payload(), item.payload));
+        assert!(core::ptr::eq(heads.head_row(index).unwrap().payload(), item.payload));
+        assert_eq!(heads.payload_range(row), Some(row.payload_range()));
+        assert!(core::ptr::eq(&bytes[row.payload_range()], item.payload));
+    }
+    assert_eq!(rows.len(), 0);
+    assert!(rows.next().is_none());
+
+    // Identical bytes and offsets in a different allocation cannot grant access.
+    let copy = SealedShardBuf::new_in(&items, &[], Global).unwrap();
+    let foreign = SealedShardView::<DependencyHeads>::from_bytes_with(copy.as_bytes(), |_| {
+        Ok::<(), ()>(())
+    })
+    .unwrap_or_else(|_| panic!("valid dependency heads rejected"));
+    let row = foreign.head_row(0).unwrap();
+    assert_eq!(heads.payload_range(row), None);
+    assert_eq!(&copy.as_bytes()[row.payload_range()], FIRST_HEAD);
+
+    let mut count = 0;
+    let decoded = SealedShardView::<DependencyHeads>::from_bytes_with(bytes, |row| {
+        assert_eq!(row.index(), count);
+        count += 1;
+        Ok::<(), ()>(())
+    })
+    .unwrap_or_else(|_| panic!("valid dependency heads rejected"));
+    assert_eq!(count, 2);
+    assert_eq!(decoded.names_key(), heads.names_key());
+    let result = SealedShardView::<DependencyHeads>::from_bytes_with(bytes, |row| {
+        if row.head() == b"BZFZb" { Err("wrong want") } else { Ok(()) }
+    });
+    assert!(matches!(result, Err(DependencyHeadsError::Decode { index: 1, source: "wrong want" })));
+}
+
+#[test]
+fn dependency_probe_distinguishes_other_contracts_and_mixed_shards() {
+    let names = ShardItem { key: ItemKey(2), content_hash: 42, payload: b"global Names" };
+    let other = SealedShardBuf::new_in(&[names], &[], Global).unwrap();
+    let api = CrateShardSplit::build_in(&[], &[], Global).unwrap();
+    for bytes in [&b"unframed"[..], api.api.as_bytes(), other.as_bytes()] {
+        assert!(matches!(SealedShardView::classify_dependency_heads(bytes), Ok(None)));
+        assert!(SealedShardView::<DependencyHeads>::from_bytes_with(bytes, |_| Ok::<(), ()>(()))
+            .is_err());
+    }
+    for items in [[head_item(1, FIRST_HEAD), names], [names, head_item(3, SECOND_HEAD)]] {
+        let mixed = SealedShardBuf::new_in(&items, &[], Global).unwrap();
+        assert!(SealedShardView::classify_dependency_heads(mixed.as_bytes()).is_err());
+    }
+    let empty = SealedShardBuf::new_in(&[], &[], Global).unwrap();
+    assert!(matches!(
+        SealedShardView::classify_dependency_heads(empty.as_bytes()),
+        Err(DependencyHeadsError::Empty)
+    ));
+    let imports = [dependency(ContentId([1; 32]), 2)];
+    let open = SealedShardBuf::new_in(&[head_item(1, FIRST_HEAD)], &imports, Global).unwrap();
+    assert!(matches!(
+        SealedShardView::classify_dependency_heads(open.as_bytes()),
+        Err(DependencyHeadsError::Imports)
+    ));
+    let bytes = open.as_bytes();
+    assert!(matches!(
+        SealedShardView::classify_dependency_heads(&bytes[..bytes.len() - 1]),
+        Err(DependencyHeadsError::Shard(_))
+    ));
+}
+
+#[test]
+fn dependency_heads_reject_resealed_bad_rows_even_after_a_valid_first_row() {
+    use DependencyHeadsError::{Digest, Magic, Names, Truncated};
+
+    let second = head_item(2, SECOND_HEAD);
+    let bad_digest = ShardItem { content_hash: second.content_hash ^ 1, ..second };
+    let wrong_names = head_item(2, b"1123456789abcdef0123456789abcdefBZFZb");
+    let wrong_magic = head_item(2, b"0123456789abcdef0123456789abcdefBZFQb");
+    // Either signal alone must fail classification even without a valid sibling.
+    for (row, expected) in [(wrong_magic, Magic(0)), (bad_digest, Digest(0))] {
+        let sealed = SealedShardBuf::new_in(&[row], &[], Global).unwrap();
+        assert!(SealedShardView::classify_dependency_heads(sealed.as_bytes()).err() == Some(expected));
+    }
+    for (row, expected) in [
+        (head_item(2, &SECOND_HEAD[..31]), Truncated(1)),
+        (head_item(2, &SECOND_HEAD[..35]), Truncated(1)),
+        (wrong_magic, Magic(1)),
+        (wrong_names, Names(1)),
+        (bad_digest, Digest(1)),
+    ] {
+        let sealed = SealedShardBuf::new_in(&[head_item(1, FIRST_HEAD), row], &[], Global).unwrap();
+        let bytes = sealed.as_bytes();
+        assert!(SealedShardView::classify_dependency_heads(bytes).err() == Some(expected));
+        let mut calls = 0;
+        let result = SealedShardView::<DependencyHeads>::from_bytes_with(bytes, |_| {
+            calls += 1;
+            Ok::<(), core::convert::Infallible>(())
+        });
+        assert!(result.err() == Some(expected));
+        assert_eq!(calls, 0, "invalid shard must not publish even the first row");
+    }
+}
+
 #[test]
 fn sealed_import_resolves_a_relocatable_world_without_copying_its_head() {
     let bytes = reloc_fixture();
@@ -506,7 +644,7 @@ fn sealed_shard_rejects_a_resealed_partial_import_row() {
     let hash = checksum(body);
     body[32..HEADER].copy_from_slice(&hash);
     seal_frame(&mut bytes, SEALED_TAG).unwrap();
-    assert_eq!(SealedShardView::from_bytes(&bytes).unwrap_err(), ShardError::HeaderBounds);
+    assert_eq!(SealedShardView::from_bytes(&bytes).err(), Some(ShardError::HeaderBounds));
 }
 
 fn fixture(groups: u128, edited: bool) -> ShardSet<Global> {

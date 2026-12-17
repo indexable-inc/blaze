@@ -31,6 +31,7 @@
 use core::alloc::Allocator;
 
 use crate::lower_lir::{CoroutinePlan, CoroutineRegionPlan, StageBError};
+use blaze_typeck::coroutine_id::CLOSURE_BASE;
 use blaze_typeck::typed_body::Local;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::coroutine::{CoroutineError, StateLayout};
@@ -53,31 +54,90 @@ use crate::{
     build_do_machine_body, niche_of,
 };
 
-/// The executable async blocks with their ordinals, counting only the owner body's remaining
-/// `async` blocks in expression order (closure.rs `closures_in` is its sibling); the
-/// expression id is local to the body. The checker names a hidden coroutine by the
-/// SAME rule (`blaze_typeck::coroutine_id::async_ordinal`, `PNode::Coroutine`); this loop is
-/// kept, and tests/coroutine_id_agree.rs asserts the two agree.
+/// blaze-typeck writes a witness for every checked Expr::AsyncBlock and a
+/// closure row for every closure. Erasure remaps both columns. Trust that
+/// coverage and validate only the recorded ids, so empty columns cost O(1).
+fn valid_coroutine_columns(exprs: &[Expr], checked: &Checked<'_>) -> bool {
+    let witnesses = &checked.coroutine_witnesses;
+    let closures = checked.closures.column::<0>();
+    witnesses.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && witnesses.iter().all(|row| {
+            matches!(
+                exprs.get(row.0.ix()),
+                Some(Expr::AsyncBlock { .. } | Expr::Closure { is_async: true, .. })
+            )
+        })
+        && closures.windows(2).all(|pair| pair[0] < pair[1])
+        && closures.iter().all(|e| matches!(exprs.get(e.ix()), Some(Expr::Closure { .. })))
+}
+
+/// Async closures take their ordinal from the closure column even when
+/// writeback also emitted a witness for them.
+fn witnessed_blocks<'b>(
+    exprs: &'b [Expr],
+    checked: &'b Checked<'_>,
+) -> impl Iterator<Item = ExprId> + 'b {
+    checked.coroutine_witnesses.iter()
+        .map(|row| row.0)
+        .filter(move |e| matches!(exprs.get(e.ix()), Some(Expr::AsyncBlock { .. })))
+}
+
+/// Merge block witnesses and all closure rows in expression order. Recover
+/// from invalid kinds, indices or ordering by scanning the runtime body.
 pub fn coroutines_in<'b>(
     exec: &'b blaze_typeck::CheckedExecBody<'_>,
 ) -> impl Iterator<Item = (u32, ExprId)> + 'b {
-    let body = exec.body();
-    // An `ExprId` is a `u32`, so every index of `exprs` fits one.
-    let mut async_n = 0u32;
-    let mut closure_n = 0u32;
-    body.exprs.iter().enumerate().filter_map(move |(i, x)| {
-        if matches!(x, Expr::AsyncBlock { .. }) {
-            let ordinal = async_n;
-            async_n += 1;
-            Some((ordinal, ExprId(i as u32)))
-        } else if let Expr::Closure { is_async, .. } = x {
-            let ordinal = closure_n;
-            closure_n += 1;
-            is_async.then_some((blaze_typeck::coroutine_id::CLOSURE_BASE + ordinal, ExprId(i as u32)))
-        } else {
-            None
+    let exprs = exec.body().exprs;
+    let checked = exec.checked();
+    let indexed = valid_coroutine_columns(exprs, checked);
+    let mut blocks = witnessed_blocks(exprs, checked).peekable();
+    let mut closures = checked.closures.column::<0>().iter().copied().peekable();
+    let mut scan = (0u32..).zip(exprs).filter_map(|(i, node)| {
+        matches!(node, Expr::AsyncBlock { .. } | Expr::Closure { .. }).then_some(ExprId(i))
+    });
+    let ids = core::iter::from_fn(move || {
+        if !indexed {
+            return scan.next();
         }
+        match (blocks.peek(), closures.peek()) {
+            (Some(b), Some(c)) if b < c => blocks.next(),
+            (Some(_), None) => blocks.next(),
+            (Some(_), Some(_)) | (None, Some(_)) => closures.next(),
+            (None, None) => None,
+        }
+    });
+    let mut block = 0u32;
+    let mut closure = 0u32;
+    ids.filter_map(move |e| {
+        if let Expr::Closure { is_async, .. } = exprs.get(e.ix())? {
+            let row = closure;
+            closure = closure.checked_add(1)?;
+            return is_async.then_some((CLOSURE_BASE.checked_add(row)?, e));
+        }
+        let ordinal = block;
+        block = block.checked_add(1)?;
+        (ordinal < CLOSURE_BASE).then_some((ordinal, e))
     })
+}
+
+/// Resolve exactly the identities enumerated for this runtime body.
+pub(crate) fn coroutine_expr(
+    exec: &blaze_typeck::CheckedExecBody<'_>,
+    ordinal: u32,
+) -> Option<ExprId> {
+    let exprs = exec.body().exprs;
+    let checked = exec.checked();
+    if !valid_coroutine_columns(exprs, checked) {
+        return coroutines_in(exec).find_map(|(o, e)| (o == ordinal).then_some(e));
+    }
+    if let Some(row) = ordinal.checked_sub(CLOSURE_BASE) {
+        let Ok(row) = usize::try_from(row) else { return None };
+        let &e = checked.closures.column::<0>().get(row)?;
+        return matches!(exprs.get(e.ix()), Some(Expr::Closure { is_async: true, .. }))
+            .then_some(e);
+    }
+    let Ok(index) = usize::try_from(ordinal) else { return None };
+    witnessed_blocks(exprs, checked).nth(index)
 }
 
 /// A coroutine's identity, read from its ground type: what names its state, its `Future::poll`
@@ -88,7 +148,7 @@ pub struct CoroutineOf {
     pub owner: ItemKey,
     /// The owner's instance: its ground generic arguments.
     pub owner_args: List,
-    /// Its position among the owner body's async blocks ([`coroutines_in`]).
+    /// Its block ordinal or `CLOSURE_BASE` plus its closure ordinal ([`coroutines_in`]).
     pub ordinal: u32,
 }
 
@@ -508,22 +568,26 @@ pub fn coroutine_facts(
     let body = &exec.body();
     let checked = exec.checked();
     let full = |_| BuildError::Malformed { what: "a coroutine's facts table is full" };
-    let e =
-        coroutines_in(exec).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(BuildError::Malformed {
-            what: "a coroutine ordinal past its owner body's async blocks",
-        })?;
-    let mut params: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(generics as usize, scratch);
+    let e = coroutine_expr(exec, ordinal).ok_or(BuildError::Malformed {
+        what: "a coroutine ordinal missing from its owner body",
+    })?;
+    let count = usize::try_from(generics).map_err(|_| BuildError::Malformed {
+        what: "a coroutine generic count outside the address space",
+    })?;
+    let mut params: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(count, scratch);
     for i in 0..generics {
         params.push(out.intern(PNode::Param(i)).map_err(full)?);
     }
     let from = checked.types.view();
-    if matches!(body.exprs.get(e.ix()), Some(Expr::Closure { is_async: true, .. })) {
-        let row = checked
-            .closures
-            .column::<0>()
-            .iter()
-            .position(|&c| c == e)
-            .ok_or(BuildError::Malformed { what: "an async closure without a closure row" })?;
+    if let Some(row) = ordinal.checked_sub(CLOSURE_BASE) {
+        // Expression-order recovery can restore an identity, but a misplaced
+        // signature must never be attributed to another closure.
+        let row = usize::try_from(row).map_err(|_| BuildError::Malformed {
+            what: "an async closure row outside the address space",
+        })?;
+        if checked.closures.column::<0>().get(row) != Some(&e) {
+            return Err(BuildError::Malformed { what: "an async closure without its closure row" });
+        }
         let sig = *checked
             .closures
             .column::<2>()

@@ -101,6 +101,7 @@ pub struct ToolchainCrate<'w> {
     role: Role,
     pack: usize,
     pub(crate) pack_digest: [u8; 32],
+    pub(crate) pack_kind: blaze_fetch::pack::Kind,
 }
 
 impl ToolchainCrate<'_> {
@@ -327,6 +328,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 role: krate.role,
                 pack: pack_idx,
                 pack_digest: krate.pack,
+                pack_kind: blaze_toolchain::record::source_pack_kind(krate.pack_kind)
+                    .ok_or(WorldError::ToolchainCrateNotOpened { krate: name })?,
             });
         }
         for (c, deps) in crates.iter().zip(raw_deps.iter_mut()) {
@@ -413,7 +416,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 
     pub(crate) fn opened_pack(&self, c: &ToolchainCrate<'_>) -> Option<&[u8]> {
         let row = self.crates.get(c.pack)?;
-        if row.pack_digest != c.pack_digest {
+        if row.pack_digest != c.pack_digest || row.pack_kind != c.pack_kind {
             return None;
         }
         Some(self.packs.get(c.pack)?.as_ref())

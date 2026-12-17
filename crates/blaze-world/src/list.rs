@@ -35,7 +35,7 @@ use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::Lock;
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
 use blaze_own::{Alloc, BTreeMap, BTreeSet, Bump};
-use blaze_scope::crate_env::{BinNames, CrateEnv, CrateEnvError, EnvFacts, SeenRoot};
+use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::CrateInput;
 use blaze_scope::units::{Member, Origin as ListOrigin, RefusedCrate, UnitCrate, UnitCrates, unit_crates};
@@ -66,7 +66,7 @@ pub enum Side {
 pub struct Listed<'w, B> {
     /// The one crate list (blaze-scope's units list).
     pub list: UnitCrates<'w>,
-    /// The target side's toolchain crates, their packs read and verified once.
+    /// The target side's toolchain crates, with packs retained on eager opens.
     pub toolchain: Toolchain<'w, B>,
     triple: &'w str,
     side_packs: GuardedVec<'w, SidePack<'w, B>>,
@@ -82,16 +82,25 @@ struct SidePack<'w, B> {
 }
 
 impl<'w, B: AsRef<[u8]>> Listed<'w, B> {
-    /// The pack and version of the macro-side toolchain crate at `at` in the list.
-    fn side_pack(&self, at: usize) -> Option<(&[u8], &'w str)> {
+    /// The macro-side pack and its manifest version and expected shelf digest.
+    fn side_pack(&self, at: usize) -> Option<(&[u8], &'w str, [u8; 32])> {
         let row = self.side_manifest(at)?;
-        Some((row.bytes.as_ref()?.as_ref(), row.version))
+        Some((row.bytes.as_ref()?.as_ref(), row.version, row.digest))
     }
 
     fn side_manifest(&self, at: usize) -> Option<&SidePack<'w, B>> {
         let Ok(i) = self.side_packs.binary_search_by_key(&at, |row| row.at) else { return None };
         self.side_packs.get(i)
     }
+}
+
+/// A shelf's `AsRef` can return different bytes on each borrow. Bind the manifest
+/// footer and the content hash to the exact slice retained by the view.
+fn shelf_pack<'w>(bytes: &'w [u8], digest: [u8; 32], krate: &'w str) -> Result<PackView<'w>, WorldError<'w>> {
+    if !bytes.ends_with(&digest) {
+        return Err(WorldError::Pack { krate });
+    }
+    PackView::open(bytes).map_err(|_| WorldError::Pack { krate })
 }
 
 /// Opens toolchain `id` on `shelf` for `triple`, makes `graph`'s crate list over it
@@ -165,11 +174,8 @@ where
             } else {
                 None
             };
-            let kind = match row.pack_kind {
-                1 => blaze_fetch::pack::Kind::Crate,
-                3 => blaze_fetch::pack::Kind::Tree,
-                _ => return Err(WorldError::ToolchainCrateNotOpened { krate: c.name }),
-            };
+            let kind = blaze_toolchain::record::source_pack_kind(row.pack_kind)
+                .ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
             side_packs.push(SidePack { at, version: row.version, digest: row.pack, kind, bytes: pack });
         }
     }
@@ -392,17 +398,6 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     let mut pending: GuardedVec<'w, Pending<'w>> = GuardedVec::new();
     let mut by_key: BTreeMap<[u8; 32], u32, Alloc<'w>> = BTreeMap::new_in(alloc);
     let mut early: BTreeMap<u32, Place<'w>, Alloc<'w>> = BTreeMap::new_in(alloc);
-    // Build CARGO_BIN_EXE once per package, without a graph scan per test.
-    let mut binaries = GuardedVec::new();
-    for unit in units.iter().filter(|unit| !unit.for_host) {
-        if let UnitKind::Bin(name) = &unit.kind {
-            binaries.push((unit.package.0, name.as_str()));
-        }
-    }
-    binaries.sort_unstable();
-    binaries.dedup();
-    let mut package_bins = BTreeMap::new_in(alloc);
-    let mut joined = GuardedString::new();
     let served = served_units(graph, alloc);
     let mut subjects = BTreeMap::new_in(alloc);
     let mut keyed = 0usize;
@@ -474,27 +469,7 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                     }
                 }
                 if matches!(unit.kind, UnitKind::IntegrationTest(_) | UnitKind::Bench(_)) {
-                    let package = unit.package.0;
-                    bin_exes = match package_bins.get(&package) {
-                        Some(&names) => names,
-                        None => {
-                            joined.truncate(0);
-                            let start = binaries.partition_point(|row| row.0 < package);
-                            for &(_, name) in binaries.iter().skip(start).take_while(|row| row.0 == package) {
-                                if name.is_empty() || name.contains('\n') {
-                                    return Err(WorldError::Env(CrateEnvError::BinName { krate: c.name, name }));
-                                }
-                                if !joined.is_empty() {
-                                    joined.push('\n');
-                                }
-                                joined.push_str(name);
-                            }
-                            let name = bump.alloc_str(joined.as_str());
-                            let names = BinNames::new(name).ok_or(WorldError::Env(CrateEnvError::BinName { krate: c.name, name }))?;
-                            package_bins.insert(package, names);
-                            names
-                        }
-                    };
+                    bin_exes = list.package_bins(unit.package, c.name).map_err(WorldError::Env)?;
                 }
                 put(&mut key_bytes, bin_exes.joined().as_bytes());
                 let parts = UnitKeyParts { cfg, deps: &deps, implicit_extern, member };
@@ -611,7 +586,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
             if stored.find(c.key) != Some(at)
                 || stored.root(at) != c.root
                 || stored.shown_from(at) != c.shown_from
-                || stored.tree(at + 1).map(|tree| tree.origin) != Some(PackOrigin::Shelf { digest: c.pack_digest })
+                || stored.tree(at + 1).map(|tree| (tree.origin, tree.kind))
+                    != Some((PackOrigin::Shelf { digest: c.pack_digest }, c.pack_kind))
             {
                 return Err(WorldError::ToolchainCrateNotOpened { krate: c.name });
             }
@@ -620,8 +596,8 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     } else {
         for c in tc {
             let bytes = toolchain.opened_pack(c).ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
-            packs.push(PackView::open_verified(bytes).map_err(|_| WorldError::Pack { krate: c.name })?);
-            origins.push(PackOrigin::Shelf { digest: footer(bytes).ok_or(WorldError::Pack { krate: c.name })? });
+            packs.push(shelf_pack(bytes, c.pack_digest, c.name)?);
+            origins.push(PackOrigin::Shelf { digest: c.pack_digest });
         }
     }
     // The lock's fetch plan, made at the first fetched package placed: which record holds it.
@@ -783,9 +759,9 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                     (stored.root(row), stored.shown_from(row), pack.version)
                 } else {
                     // A macro-side toolchain crate: a tree of its own, its pack read by `open_list`.
-                    let (bytes, version) = listed.side_pack(pend.at).ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
-                    packs.push(PackView::open_verified(bytes).map_err(|_| WorldError::Pack { krate: c.name })?);
-                    origins.push(PackOrigin::Shelf { digest: footer(bytes).ok_or(WorldError::Pack { krate: c.name })? });
+                    let (bytes, version, digest) = listed.side_pack(pend.at).ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
+                    packs.push(shelf_pack(bytes, digest, c.name)?);
+                    origins.push(PackOrigin::Shelf { digest });
                     let tree = packs.len() as u32;
                     let mut base = GuardedString::with_capacity(12);
                     base.push_str("/");
@@ -902,8 +878,8 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     let mut origins: GuardedVec<'w, PackOrigin> = GuardedVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
     for c in tc {
         let bytes = toolchain.opened_pack(c).ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
-        packs.push(PackView::open_verified(bytes).map_err(|_| WorldError::Pack { krate: c.name })?);
-        origins.push(PackOrigin::Shelf { digest: footer(bytes).ok_or(WorldError::Pack { krate: c.name })? });
+        packs.push(shelf_pack(bytes, c.pack_digest, c.name)?);
+        origins.push(PackOrigin::Shelf { digest: c.pack_digest });
     }
 
     let mut crates: GuardedVec<'w, Crate<'w>> = GuardedVec::with_capacity_in(tc.len() + listed.side_packs.len(), alloc);
@@ -959,9 +935,9 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
     let mut deps = GuardedVec::new_in(alloc);
     for (at, c) in list.crates.iter().enumerate().skip(list.macro_from) {
         let ListOrigin::Toolchain { unit, .. } = c.origin else { continue };
-        let (bytes, version) = listed.side_pack(at).ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
-        packs.push(PackView::open_verified(bytes).map_err(|_| WorldError::Pack { krate: c.name })?);
-        origins.push(PackOrigin::Shelf { digest: footer(bytes).ok_or(WorldError::Pack { krate: c.name })? });
+        let (bytes, version, digest) = listed.side_pack(at).ok_or(WorldError::ToolchainCrateNotOpened { krate: c.name })?;
+        packs.push(shelf_pack(bytes, digest, c.name)?);
+        origins.push(PackOrigin::Shelf { digest });
         let tree = u32::try_from(packs.len()).unwrap_or(u32::MAX);
         let inner = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or(WorldError::ToolchainRoot { krate: c.name, root: c.root.as_str() })?;
         let mut base = GuardedString::with_capacity_in(12, alloc);
@@ -1055,13 +1031,6 @@ pub fn script_world<'w, B: AsRef<[u8]>>(
         refused: GuardedVec::new_in(alloc),
     };
     Ok(ScriptWorld { world, script_cfgs })
-}
-
-/// The BLAKE3 a toolchain pack is named by on the shelf: its 32-byte footer, which
-/// `blaze_toolchain::shelf::open_pack` checked is its bytes' digest and its manifest row's name.
-fn footer(pack: &[u8]) -> Option<[u8; 32]> {
-    let at = pack.len().checked_sub(32)?;
-    pack[at..].try_into().ok()
 }
 
 /// The exact prefix and suffix bind both paths to one tree, so parse its number once.

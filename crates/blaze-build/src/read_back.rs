@@ -8,7 +8,8 @@
 //! leaves. The order is depth first:
 //!
 //! - a struct's or tuple's fields by declaration index, an array's elements in order;
-//! - an enum: its tag's raw bits (the top byte for a TBI enum), then the fields of the variant
+//! - an enum: its tag's raw bits (low then high word for 128 bits, the top byte for a TBI
+//!   enum), then the fields of the variant
 //!   [`Layouts::variant_of_tag`] decodes from the record's tag; an enum without a tag
 //!   (`Variants::Single`) has no tag leaf;
 //! - `&T` of a sized `T`: no leaf for the address (it differs per run), then `T`'s leaves
@@ -321,7 +322,9 @@ pub fn read_back<A: Allocator + Clone>(
                     }
                     Variants::Multiple { .. } => {
                         let (tag_off, tag) = layouts.read_tag(id).ok_or(refused("an enum with no tag to read"))?;
-                        let t = int_ty(tag.prim.size()).ok_or(refused("a tag of no integer width"))?;
+                        let wide = tag.prim.size() == 16;
+                        let width = if wide { 8 } else { tag.prim.size() };
+                        let t = int_ty(width).ok_or(refused("a tag of no integer width"))?;
                         let delta = i32::try_from(tag_off).map_err(|_| refused("a tag past 2 GiB"))?;
                         let tag_at = off.checked_add(delta).ok_or_else(|| refused("a tag past 2 GiB"))?;
                         let v = b.load(t, Flags::NONE, p.ptr, tag_at, MemAttrs::aligned(0));
@@ -332,8 +335,16 @@ pub fn read_back<A: Allocator + Clone>(
                             v
                         };
                         leaf(&mut b, v, &mut leaves)?;
-                        let bits = host_read(value, host_size(tag_off)?, host_size(tag.prim.size())?)?;
-                        let index = layouts.variant_of_tag(id, u128::from(bits)).ok_or(refused("a tag no variant has"))?;
+                        let start = host_size(tag_off)?;
+                        let mut bits = u128::from(host_read(value, start, host_size(width)?)?);
+                        if wide {
+                            let high_at = tag_at.checked_add(8).ok_or_else(|| refused("a tag past 2 GiB"))?;
+                            let high = b.load(Ty::I64, Flags::NONE, p.ptr, high_at, MemAttrs::aligned(0));
+                            leaf(&mut b, high, &mut leaves)?;
+                            // Reading the low word above proved start + 8 is in bounds.
+                            bits |= u128::from(host_read(value, start + 8, 8)?) << 64;
+                        }
+                        let index = layouts.variant_of_tag(id, bits).ok_or(refused("a tag no variant has"))?;
                         (variant_first(layouts, id, index), layouts.variant(id, index), layouts.is_tbi_ptr_variant(id, index))
                     }
                 };

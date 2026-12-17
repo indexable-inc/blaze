@@ -326,6 +326,15 @@ pub struct CrateRow<'b> {
     pub pack: [u8; 32],
 }
 
+/// Only registry crates and trees are valid sources on the toolchain shelf.
+pub fn source_pack_kind(byte: u8) -> Option<blaze_pack::pack::Kind> {
+    match byte {
+        1 => Some(blaze_pack::pack::Kind::Crate),
+        3 => Some(blaze_pack::pack::Kind::Tree),
+        _ => None,
+    }
+}
+
 /// One unit of a target's sysroot graph.
 #[derive(Clone, Copy)]
 pub struct UnitRow<'b> {
@@ -451,7 +460,7 @@ impl<'b> ToolchainView<'b> {
             if Role::of(bytes[row + 48]).is_none() || bytes[row + 50..row + 56] != [0; 6] {
                 return Err(form("an unknown role"));
             }
-            if !matches!(bytes[row + 49], 1 | 3) {
+            if source_pack_kind(bytes[row + 49]).is_none() {
                 return Err(form("an unknown source pack kind"));
             }
             let root = view.text_checked(row + 32);

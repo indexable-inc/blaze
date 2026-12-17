@@ -1,6 +1,6 @@
 //! The toolchain as records (docs/plan/design/toolchain.md).
 //!
-//! - [`record`]: the manifest record (`BLZTCH02`): every toolchain crate with its source pack's
+//! - [`record`]: the manifest record ([`record::MAGIC`]): every toolchain crate with its source pack's
 //!   digest and length, and per target the sysroot's units as blaze-unit-graph made them. Its
 //!   footer, the BLAKE3 of its bytes, is the [`ToolchainId`].
 //! - [`PINNED`]: the id this build of blaze opens, `PINNED`'s 64 hex digits read at compile
