@@ -22,7 +22,10 @@ use blaze_lir::{Op, Value};
 use blaze_tier::RelocKind;
 use blaze_typeck::{AsmArch, AsmKind, AsmOperand as TcOperand, AsmPiece as TcPiece, AsmReg, DiagCode};
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, Built, Expr, Global, InferCtx, IntSuffix, List, MAIN, Needs, Outcome, PNode, PortableTys, Stmt,
+    TestWorld, Ty, UintTy, build_instance, build_instance_refusing, fixture_ok, format,
+};
 
 const U64: PNode = PNode::Uint(UintTy::U64);
 

@@ -9,7 +9,10 @@
 //! panicking will always terminate the process without destructors being run". "Destructors":
 //! a scope's variables drop "in reverse order of declaration".
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, Global, InferCtx, MAIN, Needs, Outcome, PortableTys, SU32, Stmt, String, Subst, TestAdts,
+    TestWorld, U32, UNIT, USIZE, format, g_lit, g_world,
+};
 
 /// `fn main() { let a = G { x: 1 }; let b = G { x: 2 }; f(); }` built under `panic`; checked
 /// and verified, not emitted (`emits` is the literal-word form, which refuses landing blocks).

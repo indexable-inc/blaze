@@ -3,7 +3,10 @@
 //! only variant of an enum, a reference pattern and an array pattern with `..`; built from a
 //! body the checker types, run natively, the result compared.
 
-use super::*;
+use super::{
+    BinOp, BindAnn, BodyBuf, CtorKind, Expr, ExprId, FieldInit, FieldPat, Global, IntSuffix, ItemKey, List, MAIN,
+    Mutbl, Name, PNode, Pat, PatId, Stmt, TestWorld, U32, UintTy, build, run_native,
+};
 
 /// A binding with no annotation.
 fn plain(b: &mut BodyBuf, name: &str) -> PatId {

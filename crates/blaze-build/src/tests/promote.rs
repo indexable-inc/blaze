@@ -7,7 +7,10 @@
 //! changing the runtime behavior. That is, the promoted expression can be evaluated at
 //! compile-time and the resulting value does not contain interior mutability or destructors".
 
-use super::*;
+use super::{
+    BodyBuf, DataAlloc, DataRecord, Expr, Global, Instance, ItemKey, List, Mutbl, PNode, TestWorld, U32, build,
+    one, record,
+};
 use crate::data::{DataReloc, DataTarget};
 
 /// `fn main() -> u32 { *&7 }`: the checker lists `&7` (a literal of `u32`, `Freeze` with no

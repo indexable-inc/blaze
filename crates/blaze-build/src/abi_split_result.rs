@@ -892,7 +892,13 @@ pub(crate) fn lower<R, P: Allocator>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Abi, AdtKind, Alloc, Block, BlockDecl, BlockKind, BuildError, Builder, Callee, CalleeId,
+        ColdVariantReason, Flags, Instance, IntCond, LayoutArch, LayoutCx, Layouts, Local, LocalKind,
+        MONO_OUTLINE_ITEM, MemAttrs, Name, Op, Operand, PNode, PTy, Param, PlaceId, PortableTy,
+        PortableTys, Range, SlotKind, SplitColdVariantAbi, SplitColdVariantPlan, Statement, StmtKind,
+        Ty, Unwind, Variant, VariantColdness, local, root,
+    };
     use crate::layout::tests::{F, G, World};
     use crate::layout::{LayoutFacts, ReprAttrs};
     use crate::{Adts, CalleeTarget, LoweredAir, MonoOutlineTarget, Subst, UsingCapList};

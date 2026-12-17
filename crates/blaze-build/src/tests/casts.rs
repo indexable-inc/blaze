@@ -1,7 +1,12 @@
 //! Casts whose source is not a plain scalar (walk/casts.rs): wide pointers, enums, fn items;
 //! built from a body the checker types, run natively, the result compared.
 
-use super::*;
+use super::{
+    BinOp, BodyBuf, CtorKind, Expr, ItemKey, Mutbl, PNode, PortableTys, Stmt, TestWorld, U32, U8, build,
+    build_instance, fixture_ok,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{MAIN, run_native};
 
 /// The Reference, "Type cast expressions": "`*T` where `T: ?Sized` -> `*V` where `V: ?Sized`"
 /// keeps the metadata; to a `Sized` pointee it is the address; "Function item -> Function

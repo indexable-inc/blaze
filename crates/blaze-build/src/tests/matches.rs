@@ -2,7 +2,16 @@
 //! patterns, nested or-patterns, guards, `x @ ..`; built from a body the checker types, run
 //! natively, the result compared.
 
-use super::*;
+use super::{
+    Alloc, Arm, BinOp, BindAnn, BodyBuf, CtorKind, Expr, ExprId, FieldPat, Global, IntSuffix, Intrinsic, ItemKey,
+    List, Lit, MAIN, Mutbl, Name, PNode, Pat, PatId, PortableTys, ReprAttrs, SU32, Stmt, TestWorld, Ty, U32, U8,
+    UNIT, USIZE, UintTy, build, build_instance, g_lit, g_world, record, variant_pat,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{
+    DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, Subst, TestAdts, host_address, host_bounds,
+    host_g_drop, run_native, run_native_with,
+};
 
 const PACKET: ItemKey = ItemKey(43);
 const WRAPPER: ItemKey = ItemKey(41);

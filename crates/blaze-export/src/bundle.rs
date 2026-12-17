@@ -430,7 +430,11 @@ mod tests {
     use core::fmt;
     use crate::par::usize_to_u64;
 
-    use super::*;
+    use super::{
+        BUNDLE_LAUNCHER_MARKER, BUNDLE_REQUIRED_BYTE, BundleError, DropWith, LinearGuard,
+        LocateError, MAGIC, TRAILER_LEN, Trailer, Vec, assemble, bytes, commands, locate,
+        macho, sign, signature_end,
+    };
 
     // The existing core assertions and Result checks are foreign Debug consumers.
     // Keep their bridges in test code; production diagnostics use Show directly.
@@ -446,6 +450,14 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn must_ok<T, E: fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error:?}"),
+        }
+    }
+
     fn locate_bytes(file: &[u8], required: bool) -> Result<Option<Trailer>, LocateError<BundleError>> {
         locate(usize_to_u64(file.len()), required, |offset, bytes| {
             let offset = usize::try_from(offset)
@@ -454,6 +466,14 @@ mod tests {
             bytes.copy_from_slice(file.get(offset..end).ok_or(BundleError::Bounds)?);
             Ok(())
         })
+    }
+
+    #[track_caller]
+    fn required_trailer(file: &[u8]) -> Trailer {
+        let Some(trailer) = must_ok(locate_bytes(file, true), "locate bundle trailer") else {
+            panic!("missing required bundle trailer");
+        };
+        trailer
     }
 
     #[test]
@@ -485,18 +505,18 @@ mod tests {
             launcher.extend_from_slice(&BUNDLE_LAUNCHER_MARKER);
         }
         let payload = b"BZEX01 payload";
-        let bytes = with alloc = alloc { assemble(&launcher, payload).expect("assemble EOF trailer") };
+        let bytes = with alloc = alloc { must_ok(assemble(&launcher, payload), "assemble EOF trailer") };
         let mut file = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
-        assert_eq!(locate_bytes(&launcher, false).unwrap(), None);
+        assert_eq!(must_ok(locate_bytes(&launcher, false), "inspect launcher"), None);
         assert_eq!(file[launcher.len() - 1], BUNDLE_REQUIRED_BYTE);
-        let trailer = locate_bytes(&file, true).unwrap().unwrap();
+        let trailer = required_trailer(&file);
         assert_eq!(trailer.payload_offset, usize_to_u64(launcher.len()));
         assert_eq!(trailer.payload_len, usize_to_u64(payload.len()));
         let payload_end = launcher.len() + payload.len();
         assert_eq!(file.len(), payload_end + TRAILER_LEN);
         assert_eq!(trailer.verify(&file[launcher.len()..payload_end]), Ok(()));
         file[launcher.len()] ^= 1;
-        let trailer = locate_bytes(&file, true).unwrap().unwrap();
+        let trailer = required_trailer(&file);
         assert_eq!(trailer.verify(&file[launcher.len()..payload_end]), Err(BundleError::Digest));
 
         for (payload_offset, payload_len) in [(0, 1), (1, 0), (u64::MAX, 1), (usize_to_u64(payload_end), 1)] {
@@ -534,7 +554,8 @@ mod tests {
             bytes::set32(&mut launcher, command + 4, u32::try_from(commands::SEGMENT)?);
             launcher[command + 8..command + 8 + name.len()].copy_from_slice(name);
             bytes::set64(&mut launcher, command + 24, usize_to_u64(offset));
-            bytes::set64(&mut launcher, command + 32, crate::error::up(usize_to_u64(size), macho::PAGE).unwrap());
+            let vm_size = must_ok(crate::error::up(usize_to_u64(size), macho::PAGE), "align segment");
+            bytes::set64(&mut launcher, command + 32, vm_size);
             bytes::set64(&mut launcher, command + 40, usize_to_u64(offset));
             bytes::set64(&mut launcher, command + 48, usize_to_u64(size));
         }
@@ -543,17 +564,18 @@ mod tests {
         bytes::set32(&mut launcher, sig_cmd + 8, u32::try_from(old_limit)?);
         bytes::set32(&mut launcher, sig_cmd + 12, u32::try_from(old_signature_len)?);
         launcher[linkoff - BUNDLE_LAUNCHER_MARKER.len()..linkoff].copy_from_slice(&BUNDLE_LAUNCHER_MARKER);
-        sign::write_signature_into(
+        let signed = sign::write_signature_into(
             launcher.as_mut_slice(), old_limit, "launcher", macho::PAGE, true, &crate::SequentialExportRunner,
-        ).unwrap();
-        assert_eq!(locate_bytes(&launcher, false).unwrap(), None);
+        );
+        must_ok(signed, "sign launcher");
+        assert_eq!(must_ok(locate_bytes(&launcher, false), "inspect launcher"), None);
 
         let payload = with alloc = alloc { Vec::from_elem(0x51u8, linkoff + 1) };
         let payload = LinearGuard::new(payload, move |v| v.drop_with(alloc));
         bytes::set64(&mut launcher, link_cmd + 24, 0);
         assert!(matches!(locate_bytes(&launcher, true), Err(LocateError::Format(BundleError::MachoCommands))));
         bytes::set64(&mut launcher, link_cmd + 24, macho::PAGE);
-        let bytes = with alloc = alloc { assemble(&launcher, &payload).expect("replace signature") };
+        let bytes = with alloc = alloc { must_ok(assemble(&launcher, &payload), "replace signature") };
         let mut file = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
         let code_limit = usize::try_from(bytes::get32(&file, sig_cmd + 8))?;
         let sig_len = usize::try_from(bytes::get32(&file, sig_cmd + 12))?;
@@ -562,12 +584,12 @@ mod tests {
         assert_eq!(bytes::get64(&file, link_cmd + 40), macho::PAGE);
         let linksize = usize_to_u64(file.len() - linkoff);
         assert_eq!(bytes::get64(&file, link_cmd + 48), linksize);
-        assert_eq!(bytes::get64(&file, link_cmd + 32), crate::error::up(linksize, macho::PAGE).unwrap());
+        assert_eq!(bytes::get64(&file, link_cmd + 32), must_ok(crate::error::up(linksize, macho::PAGE), "align linkedit"));
 
         let trailer_at = code_limit - TRAILER_LEN;
-        let trailer = locate_bytes(&file, true).unwrap().unwrap();
+        let trailer = required_trailer(&file);
         assert_eq!(trailer.payload_offset, usize_to_u64(old_limit));
-        let range = trailer.payload_range(usize_to_u64(trailer_at)).unwrap();
+        let range = must_ok(trailer.payload_range(usize_to_u64(trailer_at)), "validate payload range");
         assert_eq!(range.end, usize_to_u64(old_limit + payload.len()));
         let end = usize::try_from(range.end)?;
         assert_eq!(trailer.verify(&file[usize::try_from(range.start)?..end]), Ok(()));

@@ -3,7 +3,12 @@
 //! and on the diverging path; built from a body the checker types, run natively, the result
 //! compared.
 
-use super::*;
+use super::{
+    BinOp, BindAnn, BodyBuf, CtorKind, Expr, ExprId, Global, IntSuffix, Mutbl, Name, PNode, Pat, PatId, Stmt,
+    TestWorld, U32, UintTy, build, variant_pat,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{MAIN, run_native};
 
 /// A binding with no annotation.
 fn plain(b: &mut BodyBuf, name: &str) -> PatId {

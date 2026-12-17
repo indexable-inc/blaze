@@ -25,7 +25,10 @@
 //! `bstd::out::Held::flush` has, pinned so a fix that took a place for a temporary (and dropped
 //! it) fails.
 
-use super::*;
+use super::{
+    Arm, BinOp, BindAnn, BodyBuf, Edition, Expr, ExprId, FieldInit, Global, ItemKey, List, Mutbl, Name, PNode, Pat,
+    PatId, Scrut, Stmt, TestWorld, U32, g_drops, g_lit, match_world, scrut_value, variant_pat,
+};
 
 /// `G { x: <value> }`.
 fn g_of(b: &mut BodyBuf, value: ExprId) -> ExprId {

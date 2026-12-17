@@ -259,7 +259,10 @@ fn write_class(h: &mut Hasher, class: AbiClass<'_>) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AbiClass, AbiLayoutDesc, CollapseDecision, CollapseRefusalReason, ContentId, DropGlueId,
+        HeadParametricOracle, ItemKey, Metadata, ParametricHeadFlags, Scalar, TargetAbi,
+    };
     use CollapseDecision::{Collapsed, Refused};
     use CollapseRefusalReason::{
         AbiClassMismatch, CalleeMismatch, DropGlueMismatch, LayoutAlignMismatch,

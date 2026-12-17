@@ -3,7 +3,11 @@
 //! `Expr::Match` pushes): built from a body the checker types, run natively with `G`'s glue,
 //! the result and the drops compared.
 
-use super::*;
+use super::{
+    Arm, BinOp, BindAnn, BodyBuf, Built, CtorKind, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32,
+    InferCtx, IntTy, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PatId, PortableTys, Stmt, Subst,
+    TestAdts, TestWorld, build_instance, g_lit, g_world, host_address, host_g_drop, run_native_with,
+};
 
 /// `ref name`.
 fn ref_bind(b: &mut BodyBuf, name: &str) -> PatId {

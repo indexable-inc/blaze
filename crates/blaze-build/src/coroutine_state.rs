@@ -530,7 +530,7 @@ pub fn may_partial_move_temps<'a>(body: &blaze_typeck::BodyView<'_>, alloc: Allo
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::*;
+    use super::{BuildError, lay_state, lay_state_with_conflicts, lay_state_with_upvar_flags};
 
     #[test]
     fn state_must_have_room_for_the_tag_before_rounding() {

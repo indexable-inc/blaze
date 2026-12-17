@@ -535,11 +535,15 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let repeated = [b'x'; 300];
-            let install = core::str::from_utf8(&repeated).unwrap();
+            let Ok(install) = core::str::from_utf8(&repeated) else {
+                panic!("expected a UTF-8 install name");
+            };
             let cmds = list(install);
             let need = HEADER + cmds.size();
             let mut out = Vec::new();
-            let written = cmds.write(&mut out, Header { filetype: 6, flags: 0 }, need).unwrap();
+            let Ok(written) = cmds.write(&mut out, Header { filetype: 6, flags: 0 }, need) else {
+                panic!("expected commands to fit in {need} bytes");
+            };
             assert_eq!(usize_to_u64(out.len()), need, "the bytes are the list's size");
             let (ncmds, sizeofcmds) = (bytes::get32(&out, 16), u64::from(bytes::get32(&out, 20)));
             assert_eq!((ncmds, sizeofcmds), (5, cmds.size()));
@@ -587,7 +591,10 @@ mod tests {
         let repeated = [b'/'; 300];
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let install = blaze_own::cap::String::from_str(core::str::from_utf8(&repeated).unwrap());
+            let Ok(name) = core::str::from_utf8(&repeated) else {
+                panic!("expected a UTF-8 install name");
+            };
+            let install = blaze_own::cap::String::from_str(name);
             let with = macho::command_room(Some(core::slice::from_ref(&install)));
             let extra = if cfg!(feature = "native") { segment_size(2) + segment_size(8) } else { 0 };
             assert_eq!(with - none, extra + 24 + 304);

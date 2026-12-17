@@ -1123,7 +1123,14 @@ fn put(bytes: &mut [u8], at: usize, n: u32) {
 pub(super) mod tests {
     use alloc::alloc::Global;
 
-    use super::*;
+    use super::{
+        Alloc, AllocFailure, Bodies, Bounds, CapVec, CodeIndexEntry, CompactImplRow, ContentId,
+        CrateIdx, DIRECTORY, HEADER_SIZE, Heads, Impls, InvalidTable, ItemIndexRow, ItemKey,
+        LocalItemIdx, ROOT, RelocCode, RelocCrate, RelocError, RelocItem, RelocSymbol,
+        RelocWorldWriter, SECTIONS, SEED_COUNT, SIGNED, ShardItem, Symbols, TooLarge,
+        VerifiedRelocWorld, WorldFnId, WorldItemId, b3, field, mix, put, range, scratch, table,
+        u32_to_usize, word,
+    };
 
     pub(in crate::compiled_world) fn writer() -> RelocWorldWriter<'static> {
         RelocWorldWriter {

@@ -393,7 +393,7 @@ impl NeonCall {
     /// The shapes of its vector operands, in order; the result is of [`NeonCall::result_shape`].
     /// Empty for scalar `.i32` calls.
     pub fn operands(self) -> &'static [IntShape] {
-        use IntShape::*;
+        use IntShape::{V1I64, V2I32, V2I64, V4I16, V4I32, V8I8, V8I16, V16I8};
         let NeonShape::Vec(shape) = self.0.shape else {
             return &[];
         };

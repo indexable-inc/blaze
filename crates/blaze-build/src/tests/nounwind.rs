@@ -10,7 +10,10 @@
 //! `#[lang = "panic_cannot_unwind"] #[rustc_nounwind] fn panic_cannot_unwind() -> !`
 //! ("Panics because we cannot unwind out of a function").
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, Built, Global, InferCtx, ItemKey, MAIN, Needs, Outcome, PNode, PortableTys, Stmt, String,
+    Subst, TestAdts, TestWorld, UNIT, format, g_lit, g_world,
+};
 
 /// The `panic_cannot_unwind` lang fn of this world.
 const CANNOT_UNWIND: ItemKey = ItemKey(140);

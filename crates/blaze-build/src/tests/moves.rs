@@ -2,7 +2,13 @@
 //! (walk/moves.rs `move_field`, `assign_over`): built from a body the checker types, run
 //! natively, the drops compared.
 
-use super::*;
+use super::{
+    Alloc, Arm, BinOp, BindAnn, BodyBuf, CtorKind, Expr, Global, InferCtx, ItemKey, List, MAIN, Name, Needs,
+    Outcome, PNode, Pat, PortableTys, Stmt, Subst, TestAdts, TestWorld, UNIT, build_instance, g_lit, g_world,
+    variant_pat,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{DROPPED, DROP_IN_PLACE, G_DROP, host_address, host_g_drop, run_native_with};
 
 /// `let a = t.0;` moves a field out of a local; assigning to a moved field does not drop it;
 /// a field moved under one branch of an `if` is dropped at its next assignment only when it

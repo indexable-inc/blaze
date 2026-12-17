@@ -159,11 +159,14 @@ mod tests {
         with alloc = alloc {
             let mut bytes = blaze_own::cap::Vec::new();
             let mut sink = MemSliceSink::new(&mut bytes, alloc);
-            sink.write_slices(0, |writer| {
+            let result = sink.write_slices(0, |writer| {
                 let result = super::write_signature_via_writer(writer, 0, "x\0y", 0, true, &SequentialExportRunner);
                 assert!(matches!(result, Err(EmitError::Export(crate::error::ExportError::InvalidExportName { .. }))));
                 Ok(())
-            }).unwrap().unwrap();
+            });
+            let Ok(Ok(())) = result else {
+                panic!("signature validation failed in memory sink: {result:?}");
+            };
             bytes.free();
         }
     }
@@ -175,9 +178,14 @@ mod tests {
         let mut image = [0xa5; LIMIT + 176];
         // Three chunks split both 32-byte hashes across workers.
         let runner = crate::tests::ThreadExportRunner::new_forced(3);
-        write_signature_into(&mut image, LIMIT, "id", text_len, true, &runner).unwrap();
+        let result = write_signature_into(&mut image, LIMIT, "id", text_len, true, &runner);
+        let Ok(()) = result else {
+            panic!("failed to sign test image: {result:?}");
+        };
         let (code, blob) = image.split_at_mut(LIMIT);
-        let hashes = super::hash_offset(blob, LIMIT, text_len, true).unwrap();
+        let Some(hashes) = super::hash_offset(blob, LIMIT, text_len, true) else {
+            panic!("missing hashes in signed test image");
+        };
         assert_eq!(&blob[hashes..hashes + HASH], &super::page_digest(&code[..PAGE]));
         assert_eq!(&blob[hashes + HASH..hashes + 2 * HASH], &super::page_digest(&code[PAGE..]));
         assert_eq!(super::hash_offset(blob, LIMIT, text_len, false), None);

@@ -408,7 +408,10 @@ fn encode_entry_stub(arch: FlatPicArch, entry_off: u64) -> Result<[u8; 16], Flat
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Data, DataPlace, DropWith, ENTRY_STUB_LEN, FLAT_PIC_PAGE, FlatPicArch, FlatPicError,
+        LinearGuard, RecordFunction, Space, Symbol, Vec, a64, encode_entry_stub, export_flat_pic,
+    };
     use blaze_code::record::Target;
     use blaze_own::testing::heap;
     use blaze_tier::record::{

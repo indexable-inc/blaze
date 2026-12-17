@@ -18,7 +18,15 @@
 //! `Adts::format_template` must come from blaze-zir's `FormatArgs` row (its `FmtPiece::Text`
 //! texts and `FmtPiece::Arg` specs), which the checker's body form does not keep.
 
-use super::*;
+use super::{
+    Abi, Adt, Adts, Alloc, AssocItem, BinOp, BodyBuf, BuildError, Built, Def, Expr, ExprId, Fetch, FieldInit,
+    FnSig, Global, Hidden, ImplHeader, InferCtx, IntSuffix, Intrinsic, ItemKey, LangItem, LayoutFacts, List, MAIN,
+    Mutbl, Name, Needs, Outcome, PNode, PTy, PTys, PatId, PathIdx, PortableTys, Predicates, ScopeId, Seal, Shape,
+    Stmt, String, Subst, TestAdts, TestWorld, TypeAttrs, U32, U8, USIZE, UintTy, World, build_instance, emits,
+    format,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{host_bounds, run_native_with};
 
 /// The stand-in `core::fmt::Arguments` (lang `format_arguments`).
 const ARGUMENTS: ItemKey = ItemKey(60);

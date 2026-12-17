@@ -2,7 +2,12 @@
 //! place with the pointer's metadata, and a wide pointer read out of memory is the whole pair.
 //! Each built from a body the checker types, then run natively and its result compared.
 
-use super::*;
+use super::{
+    BinOp, BodyBuf, CtorKind, Expr, IntSuffix, Intrinsic, ItemKey, List, Mutbl, Name, PNode, PortableTys,
+    ReprAttrs, ScopeId, StaticItem, Stmt, TestWorld, U32, U8, USIZE, UintTy, build, build_instance,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{MAIN, host_address, host_bounds, run_native_with};
 
 const HEADER: ItemKey = ItemKey(41);
 const SLICE_HDR: ItemKey = ItemKey(42);

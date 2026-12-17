@@ -1489,7 +1489,11 @@ mod digest_tests {
     //! [`write_trees`] is linear in DISTINCT types: one hash a distinct node, measured by the
     //! count of nodes hashed (never wall time), with the tree walk it replaced as the control.
 
-    use super::*;
+    use super::{
+        Alloc, BuildError, CapVec, ContentId, Digests, ItemKey, LayoutFacts, List, Name, PNode, PTy,
+        PTys, PortableTys, RPITIT_BAD_EDGE, Vec, each_child_cap, ground, instance_key, rpitit_opaques,
+        rpitit_place, scratch_vec, type_id_hash,
+    };
     use blaze_typeck::UintTy;
 
     #[test]

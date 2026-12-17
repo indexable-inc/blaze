@@ -8,7 +8,10 @@
 //! the fn's address, so the fn is code the function using `F` refers to (std's
 //! `io::Error::from_raw_os_error` reaches one).
 
-use super::*;
+use super::{
+    Alloc, BinOp, BodyBuf, DataAlloc, DataRecord, Expr, Global, Instance, ItemKey, List, MAIN, Name, PNode,
+    PortableTys, TestWorld, U32, build, build_instance, fixture_ok, one,
+};
 use crate::data::{DataReloc, DataTarget};
 
 /// `fn main<const N: u32>() -> u32 { N + 1 }` at `N = 41` returns 42 and at `N = 6` returns 7:

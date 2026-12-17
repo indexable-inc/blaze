@@ -4,7 +4,11 @@
 //! Found on the hello-world path: std's `read`, `disconnect` and `unlock_with` hold `_ = e`
 //! statements, which the build refused with "`_` (`_ = e` is not built yet)".
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, InferCtx, MAIN, Needs, Outcome, PNode,
+    PortableTys, Stmt, String, Subst, TestAdts, TestWorld, UNIT, build_instance, g_lit, g_world, host_g_drop,
+    run_native_with,
+};
 
 /// Builds `main` (checked against `w`), runs it natively with the glue of `G` and of `(G, G)`,
 /// and returns what was dropped, in order (empty off aarch64, where nothing runs).

@@ -7,7 +7,15 @@ use blaze_typeck::ItemKey;
 use crate::compiled_world::ShardVisibility::{PrivateImpl, PublicApi};
 use crate::compiled_world::reloc_image::tests::{fixture as reloc_fixture, writer};
 use crate::compiled_world::shards::{HEADER, SEALED_TAG, STRIDE, TAG, checksum};
-use crate::compiled_world::*;
+use crate::compiled_world::{
+    ApiShardView, CONTRACT_API_SHARD, CONTRACT_PRIV_SHARD, CrateApiSummary, CrateShardSplit,
+    DependencyHeads, DependencyHeadsError, EnqueueError, FRAME_LEN, GlobalShardKey, ItemShardView,
+    LocalShardId, MountId, MountedItemRef, PrivShardView, RelocCrate, RelocError, RelocItem,
+    RelocMountError, RelocWorldWriter, SealedShardBuf, SealedShardView, ShardError, ShardId,
+    ShardImportEntry, ShardItem, ShardMountSet, ShardSet, ShardSetBuilder, ShardVisibility,
+    ToolchainShard, VerifiedRelocWorld, VisibleShardItem, WorldFormatError, WorldItemId, seal_frame,
+    shard_count_for_items, shard_index_for_key, target_triple_hash,
+};
 
 const EDIT: ItemKey = ItemKey(7_391);
 const NEW_HASH: u128 = u128::MAX;

@@ -61,6 +61,15 @@
         "crates/blaze-code/src/trap.rs",
         "crates/blaze-code/src/unwind.rs"
       ]
+    },
+    {
+      "lane": "H564c",
+      "severity": "P2",
+      "summary": "Removed all 41 .unwrap(), .expect() and .unwrap_err() calls across 39 lines in eh_tests.rs.",
+      "mechanism": "Use must_ok and must_some for contextual fixture failures and check expected errors explicitly. No .unwrap(), .expect() or .unwrap_err() calls remain across crates/blaze-code.",
+      "files": [
+        "crates/blaze-code/src/eh_tests.rs"
+      ]
     }
   ],
   "open": [
@@ -85,12 +94,11 @@
     },
     {
       "severity": "P3",
-      "summary": "Switch downstream duplicate Space/TrapKind wire tag tables (blaze-export, blaze-tier, blaze-ladder) and trap code table (blaze-core) onto blaze-code canonical APIs (architecture.json dedup #4/#5, tuple #10)",
+      "summary": "Replace the 11 local TRAP_* constants and TrapCode mapping in crates/blaze-core/src/interrupt/fault.rs with the canonical blaze-code trap APIs. This is outside H564c.",
       "files": [
-        "crates/blaze-code/src/record.rs",
         "crates/blaze-code/src/trap.rs"
       ],
-      "blocked_by": "Downstream crate lanes (blaze-export, blaze-tier, blaze-ladder, blaze-core)"
+      "blocked_by": "Downstream crate lane (blaze-core)"
     }
   ],
   "placement": {
@@ -101,6 +109,7 @@
   "conclusions": [
     "Full crate hardening cleared all AArch64 encoding, datum validation, EH/unwind, and TLS P0/P1 defects (#3922).",
     "Canonical Space::wire_byte/from_wire_byte, TrapKind::wire_byte/from_wire_byte, const trap decoding with Reason::symbol_name, and unified MOST_ALIGN are in place with exhaustive unit tests (#3944).",
-    "Cross-crate alignment, ABI, and layout seam audit against blaze-ty and blaze-whole-opt confirmed zero mismatches (#3944)."
+    "Cross-crate alignment, ABI, and layout seam audit against blaze-ty and blaze-whole-opt confirmed zero mismatches (#3944).",
+    "H564c found no duplicate Space/TrapKind wire tag tables in blaze-tier (#4015), blaze-export or blaze-ladder (H228). In blaze-export, export.rs uses Space::wire_byte(). In blaze-ladder, export_lto.rs uses TrapKind::wire_byte and TrapKind::from_wire_byte and has no local Space byte table. Only blaze-core still duplicates the trap code table in interrupt/fault.rs. Static review only. No builds or tests ran."
   ]
 }

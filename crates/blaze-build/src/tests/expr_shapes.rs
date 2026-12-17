@@ -8,7 +8,12 @@
 //! - a volatile store and load of an aggregate (core's `ptr::write_volatile` at a struct),
 //! - a match guard with `let` links (core's `dec2flt`: `None if let Some(v) = .. =>`).
 
-use super::*;
+use super::{
+    Alloc, Arm, BinOp, BindAnn, BodyBuf, Expr, ExprId, IntSuffix, Intrinsic, ItemKey, List, Lit, Mutbl, Name,
+    PNode, Pat, PatId, PortableTys, SU32, Stmt, TestWorld, U32, U8, USIZE, UintTy, build, build_instance, one,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{MAIN, host_bounds, run_native, run_native_with};
 
 const BYTES: ItemKey = ItemKey(40);
 const BYTES_DEREF: ItemKey = ItemKey(12);

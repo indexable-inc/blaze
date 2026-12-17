@@ -2,7 +2,10 @@
 //! call of emits `tail_call`; any other is refused by name as `BuildError::Become`, never built
 //! as a call and a return (which keeps the caller's frame across the call).
 
-use super::*;
+use super::{
+    BodyBuf, BuildError, Built, Expr, ExprId, Global, I32, InferCtx, ItemKey, MAIN, Needs, Outcome, PNode,
+    PortableTys, Subst, TestAdts, TestWorld, U32, UintTy, fixture_ok,
+};
 use crate::BecomeRefusal;
 
 /// Checks and builds `body` of `MAIN`, returning the build's own error (not its text).

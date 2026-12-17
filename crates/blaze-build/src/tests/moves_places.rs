@@ -6,7 +6,15 @@
 //! `self: &Io`, `Reach` needing drop) and core's `Result::is_ok` (`matches!(*self, Ok(_))`)
 //! were refused as moves; both scrutinees are places, matched where they are.
 
-use super::*;
+use super::{
+    Alloc, Arm, BinOp, BindAnn, BodyBuf, Expr, ExprId, FieldInit, Global, ItemKey, List, MAIN, Mutbl, Name,
+    PNode, Pat, PatId, PortableTys, Stmt, String, TestWorld, UNIT, build_instance, g_lit, g_world,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{
+    DROPPED, DROP_IN_PLACE, G_DROP, I32, InferCtx, Needs, Outcome, Subst, TestAdts, host_address, host_g_drop,
+    run_native_with,
+};
 
 const MD: ItemKey = ItemKey(70);
 const INTO_INNER: ItemKey = ItemKey(72);

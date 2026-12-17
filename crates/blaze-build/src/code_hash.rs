@@ -243,7 +243,10 @@ pub fn hash_fn_code(
 mod tests {
     use blaze_typeck::{FnPtrHeader, UintTy};
 
-    use super::*;
+    use super::{
+        FnCode, FnCodeFacts, FnCodeHashError, ItemKey, List, Mutbl, PNode, PTy, PTys,
+        SchemaFacts, SchemaHashError, hash_fn_code,
+    };
     use crate::schema_hash::{AdtSchemaInfo, FieldSchemaInfo, VariantSchemaInfo};
 
     const OWNER: ItemKey = ItemKey(7);

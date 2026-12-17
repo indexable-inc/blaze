@@ -14,7 +14,11 @@
 //!   the last."
 //! Nothing there reads the type's size: `struct Z1;` has no bytes and has a destructor.
 
-use super::*;
+use super::{
+    Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, FieldInit, Global, I32, InferCtx, ItemKey,
+    List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PortableTys, Stmt, Subst, T, TestAdts, TestWorld, UNIT,
+    build_instance, host_address, run_native_with,
+};
 
 const Z1: ItemKey = ItemKey(91);
 const Z2: ItemKey = ItemKey(92);

@@ -1,6 +1,10 @@
 //! Compare the move analysis and unwind edges on logical and physical statement orders.
 
-use super::*;
+use super::super::{
+    BodyBuf, DROP_IN_PLACE, Expr, Global, MAIN, PNode, Run, Stmt, TestWorld, UNIT, Val, conditional_drop_case,
+    g_lit, g_world,
+};
+use super::{assert_cold_cleanup, compare};
 use blaze_lir::{Block, BlockKind, Op};
 
 #[test]

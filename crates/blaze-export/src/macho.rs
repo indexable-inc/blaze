@@ -2456,7 +2456,13 @@ fn patch_macho_in_place(
 mod par_tests {
     use core::fmt::Write as _;
 
-    use super::*;
+    use super::{
+        Alloc, CapVec, Chain, ChainError, ChainSeg, DYLD_CHAINED_PTR_START_NONE, DeltaPlan,
+        DropWith, ImportRows, LC_FUNCTION_STARTS, LC_LOAD_DYLIB, Laid, LinearGuard, PAGE,
+        PatchOutcome, PatchSkipReason, SequentialExportRunner, SlotTable, Symbol, Target36,
+        bytes, chained_fixups, inspect_macho_for_patch, macho_aux_digest, plan, sign,
+        try_patch_macho_in_place, write_native,
+    };
     use blaze_code::record::{Space, Target};
     use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
     use blaze_tier::record::{

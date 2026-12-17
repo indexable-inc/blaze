@@ -5532,7 +5532,18 @@ enum Target {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AggregateKind, AirBlock, AirBlockKind, AirTy, Alloc, Allocator, BinOp, BitFieldLayout,
+        BitWindow, Block, BlockKind, Builder, CAbiGprAction, CAbiRegisters, CallAbi, CallPass,
+        Callee, CalleeId, Cast, CastKind, ConstKind, Conv, CoroutinePlan, DropField, DropFlags,
+        DropPlan, DropState, DropStep, DropTarget, DropWith, EnumLayout, EnumTag, Ext, FieldAt,
+        FieldLayout, Flags, LayoutKind, LinearGuard, Local, LocalKind, LoweringHints, NeedsDrop,
+        Op, Operand, Param, PlaceId, PortableTy, PortableTys, Proj, Range, RefId, RefKind, Sink,
+        Span, Ssa, StageBError, StageBLowerCx, StageBOpts, StageBStats, StmtKind, SuspendKind,
+        Ty, TypeLayout, UnOp, UnionStageBLayout, Unwind, Value, Variadic, Vec, View, WitnessPlan,
+        compute_block_liveness, coroutine, idx, lower_lowering_to_b_with_allocator,
+        lower_stage_a_to_b, scratch,
+    };
     use blaze_typeck::typed_body::{AirBodyBuilder, BlockDecl, ClosureKind, ConstDecl, ConstId, ItemId, LocalDecl, Place, RefEntry, Statement};
     use blaze_lir::body::{Bodies, BodyId, Datum, DatumId, DatumReloc, Target as BodyTarget};
     use blaze_lir::eval::{Outcome, Val, run_calls_in, run_in};

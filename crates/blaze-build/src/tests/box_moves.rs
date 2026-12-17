@@ -24,7 +24,11 @@
 //! builtin dereference: the build never calls it (it is not even built here: a call of it
 //! would leave a callee unplaced and the run would stop).
 
-use super::*;
+use super::{
+    Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, InferCtx, ItemKey,
+    List, MAIN, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys, Stmt, Subst, T, TestAdts, TestWorld,
+    UNIT, build_instance, calls_of, fixture_ok, g_lit, g_world, host_g_drop, run_native_with,
+};
 
 const BOX: ItemKey = ItemKey(30);
 const BOX_DROP: ItemKey = ItemKey(31);

@@ -95,7 +95,7 @@ fn index_callees(rows: &mut [usize], expressions: &[ExprId]) -> Result<(), Build
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BuildError, ExprId, index_callees};
 
     #[test]
     fn only_in_body_callees_can_enter_the_index() {

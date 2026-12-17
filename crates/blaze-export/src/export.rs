@@ -212,14 +212,18 @@ fn sealed_positions_reuse_storage_and_resolve_each_adjacent_site_once() {
             part: PositionPart::Relro, at: 0, item: 17, site: 3, field: PositionField::Col,
         });
     }
-    let sealed = seal_x86_64(record).unwrap();
+    let Ok(sealed) = seal_x86_64(record) else {
+        panic!("failed to seal x86-64 test record");
+    };
     let code = sealed.record().code.as_ptr();
     let mut calls = 0;
-    let placed = materialize_sealed_record(sealed, |item, site| {
+    let Ok(placed) = materialize_sealed_record(sealed, |item, site| {
         assert_eq!((item, site), (17, 3));
         calls += 1;
         Ok::<_, ()>((42, 9))
-    }).unwrap();
+    }) else {
+        panic!("failed to materialize test position slots");
+    };
     assert_eq!(calls, 1);
     assert!(placed.is_x86_64());
     assert!(placed.record().position_slots.is_empty());
@@ -1438,7 +1442,10 @@ fn combined_vec_rejects_count_and_allocation_overflow() {
         assert!(matches!(layout, Err(ExportError::Allocation {
             cause: blaze_own::AllocFailure::CapacityOverflow { .. }, ..
         })));
-        let symbols = LinearGuard::new(combined_vec::<Symbol>(1, 2, "layout").unwrap(), move |v| v.drop_with(alloc));
+        let Ok(storage) = combined_vec::<Symbol>(1, 2, "layout") else {
+            panic!("failed to allocate space for three symbols");
+        };
+        let symbols = LinearGuard::new(storage, move |v| v.drop_with(alloc));
         assert!(symbols.capacity() >= 3);
     }
 }

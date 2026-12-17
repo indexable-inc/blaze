@@ -3,7 +3,11 @@
 
 use blaze_emit::opt::direct_isel::DirectIselOpts;
 
-use super::*;
+use super::{
+    Adts, Alloc, Arm, BinOp, BodyBuf, BodyView, Built, Expr, ExprId, FnSig, Global, I32, InferCtx, Instance,
+    List, Lit, MAIN, Needs, Outcome, PANIC_CONST, PNode, Pat, PatId, PortableTys, Stmt, StmtId, Subst, TestAdts,
+    TestWorld, UNIT, UintTy, build, guard, one,
+};
 use crate::lowering_counts::{reset, snapshot};
 
 mod data;

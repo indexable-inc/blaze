@@ -3,7 +3,9 @@
 //! routines (blaze-emit pass/runtime.rs), run natively with each routine bound to this test
 //! binary's own (`routine_at`, which tests.rs `run_native_vt` asks for a `RelocTo::Routine`).
 
-use super::*;
+use super::{BinOp, BodyBuf, Expr, ExprId, IntSuffix, IntTy, Lit, PNode, PTy, TestWorld, UintTy, build};
+#[cfg(target_arch = "aarch64")]
+use super::{MAIN, PANIC_CONST, host_address, host_panic_const, run_native_with};
 
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(target_os = "linux", link(name = "m"))]

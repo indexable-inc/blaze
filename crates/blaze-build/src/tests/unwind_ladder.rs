@@ -10,7 +10,10 @@
 //! called". A panicking destructor partway through a sequence leaves the rest of it live, so
 //! the unwind drops them.
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, DROP_IN_PLACE, Global, H_DROP, InferCtx, ItemKey, List, MAIN, Needs, Outcome, PNode,
+    PortableTys, Stmt, String, Subst, TestAdts, TestWorld, UNIT, format, g_lit, g_world,
+};
 
 /// The landing blocks of `text` (a printed LIR function) of kind `cleanup`: each block's lines,
 /// following unconditional `jump blockN(...)` chains through shared `cold:` suffix pads.

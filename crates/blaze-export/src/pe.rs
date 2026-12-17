@@ -3394,7 +3394,15 @@ mod tests {
     use blaze_own::Erased;
     use blaze_own::testing::{Counting, TestHeap};
 
-    use super::*;
+    use super::{
+        CHECKSUM_OPT_OFFSET, COFF_HEADER_LEN, DEFAULT_DLL_CHARACTERISTICS, DEFAULT_DLL_IMAGE_BASE,
+        DEFAULT_EXE_IMAGE_BASE, DOS_HEADER_AND_STUB_LEN, DropWith, ExportError, FILE_ALIGNMENT,
+        IMAGE_SCN_MEM_READ, LinearGuard, OPTIONAL_HEADER_LEN, PE_SIG_LEN, PeArch, PeBaseReloc,
+        PeExportSymbol, PeExports, PeImportDll, PeImportSymbol, PeKind, PeSectionKind, PeSpec,
+        PeSubsystem, PeUnwindEntry, PeVerifyError, SECTION_ALIGNMENT, SECTION_HEADER_LEN, Vec,
+        VerifiedSection, align_up_u32_opt, align_up_usize, bytes, classify_windows_import,
+        compute_pe_checksum, emit_pe32plus, iat_slot_rva, rva_range_to_file_offset, verify_pe32plus,
+    };
 
     fn ok<T, E>(r: Result<T, E>, _msg: &'static str) -> T {
         match r {
@@ -3436,7 +3444,10 @@ mod tests {
         let import = crate::layout::Import {
             symbol: blaze_code::record::Symbol([0; 32]), name: "a.dll!f", weak: false,
         };
-        assert_eq!(classify_windows_import(import).unwrap(), ("a.dll", "f"));
+        let Ok(parts) = classify_windows_import(import) else {
+            panic!("failed to classify a.dll!f");
+        };
+        assert_eq!(parts, ("a.dll", "f"));
         assert!(matches!(classify_windows_import(crate::layout::Import { weak: true, ..import }),
             Err(ExportError::UnsupportedPlatform)));
         for name in ["!f", "a.dll!"] {
@@ -3694,12 +3705,16 @@ mod tests {
                 + COFF_HEADER_LEN
                 + OPTIONAL_HEADER_LEN
                 + usize::from(summary.section_count - 1) * SECTION_HEADER_LEN;
-            let reloc_raw = usize::try_from(bytes::get32(&bad_reloc, last_sec_off + 20)).unwrap();
+            let Ok(reloc_raw) = usize::try_from(bytes::get32(&bad_reloc, last_sec_off + 20)) else {
+                panic!(".reloc file offset does not fit usize");
+            };
             // Corrupt first relocation entry (offset +8 inside block) to type 0xF
             bad_reloc[reloc_raw + 8] = 0x00;
             bad_reloc[reloc_raw + 9] = 0xF0;
             let csum_off = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN + CHECKSUM_OPT_OFFSET;
-            let new_csum = compute_pe_checksum(&bad_reloc, csum_off).unwrap();
+            let Some(new_csum) = compute_pe_checksum(&bad_reloc, csum_off) else {
+                panic!("failed to recompute checksum after corrupting .reloc");
+            };
             bytes::set32(&mut bad_reloc, csum_off, new_csum);
             assert!(matches!(
                 verify_pe32plus(&bad_reloc),
@@ -3724,9 +3739,13 @@ mod tests {
                 + COFF_HEADER_LEN
                 + OPTIONAL_HEADER_LEN
                 + 2 * SECTION_HEADER_LEN;
-            let idata_raw = usize::try_from(bytes::get32(&bad_iat, idata_sec_off + 20)).unwrap();
+            let Ok(idata_raw) = usize::try_from(bytes::get32(&bad_iat, idata_sec_off + 20)) else {
+                panic!(".idata file offset does not fit usize");
+            };
             bad_iat[idata_raw] ^= 0xFF;
-            let new_csum2 = compute_pe_checksum(&bad_iat, csum_off).unwrap();
+            let Some(new_csum2) = compute_pe_checksum(&bad_iat, csum_off) else {
+                panic!("failed to recompute checksum after corrupting the IAT");
+            };
             bytes::set32(&mut bad_iat, csum_off, new_csum2);
             assert!(matches!(
                 verify_pe32plus(&bad_iat),

@@ -4,7 +4,15 @@
 //! Found on the hello-world path: `<impl Cx>::span` stopped with "a struct update (`..base`) is
 //! not built to LIR yet".
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, Expr, ExprId, FieldInit, Global, I32, ItemKey, List, MAIN, Name, PNode, PortableTys, Stmt,
+    String, TestWorld, UNIT, build_instance, g_lit, g_world,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{
+    DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, Subst, TestAdts, host_address, host_g_drop,
+    run_native_with,
+};
 
 /// `struct P { a: G, n: i32, c: G }`.
 const P: ItemKey = ItemKey(60);
