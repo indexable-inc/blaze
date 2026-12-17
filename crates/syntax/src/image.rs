@@ -38,7 +38,8 @@ use crate::{
 /// 7: CRLF blank lines detach comments and unfinished literals use checked delimiters.
 /// 8: effect rows form `EFFECT_ROW` nodes and named arguments form `RECORD_EXPR_FIELD`
 /// nodes inside `ARG_LIST`.
-pub const TREE_VERSION: u32 = 8;
+/// 9: `ghost fn` produces a function node with a `GHOST_KW` qualifier.
+pub const TREE_VERSION: u32 = 9;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"bzp1");
 const HEAD: usize = 12;
@@ -553,7 +554,7 @@ mod tests {
     #[test]
     fn verification_mode_round_trips_with_lazy_bodies() -> Result<(), ImageError> {
         let edition = Edition::CURRENT;
-        let text = Text::from("proof fn f() { ghost { let x = 1; } }");
+        let text = Text::from("ghost fn g() {} proof fn f() { ghost { let x = 1; } }");
         let enabled = crate::VerificationEnabled::Enabled;
         let parse = SourceFile::parse_outline_with_verification(
             text.clone(), edition, Extensions::NONE, enabled,

@@ -580,6 +580,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             kind,
             SyntaxKind::PURE_KW
                 | SyntaxKind::COMPTIME_KW
+                | SyntaxKind::GHOST_KW
                 | SyntaxKind::SPEC_KW
                 | SyntaxKind::PROOF_KW
         )

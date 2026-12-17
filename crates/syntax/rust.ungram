@@ -239,7 +239,7 @@ UseTreeList =
 Fn =
  AnyAttr* Visibility?
  'default'? 'const'? 'async'? 'gen'? 'unsafe'? 'safe'? Abi?
- ('spec' | 'proof')? 'fn' Name GenericParamList? ParamList RetType? WhereClause?
+ ('ghost' | 'spec' | 'proof')? 'fn' Name GenericParamList? ParamList RetType? WhereClause?
  SpecClause*
  (body:BlockExpr | ';')
 

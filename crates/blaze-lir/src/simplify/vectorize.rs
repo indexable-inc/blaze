@@ -34,7 +34,7 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
 use super::{
     scratch_filled, scratch_vec,
     decode::{BoolMode, IntMode::ZeroIndex, disjoint_or_const},
-    SimplifyError,
+    AlgebraicLawTable, SimplifyError,
     alias::{LoopExtent, LoopMemAccess, provably_noalias_bases, provably_noalias_loop_accesses},
     bce_hoist::{AssumeRel, extract_scratch_rels},
     dce::{
@@ -46,9 +46,9 @@ use super::{
     at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
-    GuardedVec, Block, Flags, Func, IntCond, Op, Ty, View,
+    AlgebraicLaws, GuardedVec, Block, Flags, Func, IntCond, Op, Ty, Value, View,
     cfg::CfgAnalysis,
-    func::BlockKind,
+    func::{BlockKind, RefId},
     op::{ConstKind, IntExtendKind, MemoryRole},
     verify,
 };
@@ -1129,6 +1129,123 @@ fn recognize_header<'a, A: Allocator + Copy>(
         preheader, pre_term_kind, shape, body_block, back_args_start,
         cond_val, stay_is_then, pre_args, single_exit_args,
     })
+}
+
+/// Required leaf order in a parallel tree, including the seed exactly once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReductionOrder {
+    /// `op(acc, x)`: seed, x0, x1, ...
+    Forward,
+    /// `op(x, acc)`: ..., x1, x0, seed. Only grouping may change.
+    Reverse,
+    /// The operator also has a commutativity witness.
+    Unordered,
+}
+
+/// A loop recurrence that admits parallel combination of nonempty chunks.
+/// The seed need not be an identity. A prefix uses the same order on its own inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParallelCallReduction {
+    pub header: Block,
+    pub accumulator: Value,
+    pub seed: Value,
+    pub element: Value,
+    pub update: Value,
+    pub callee: RefId,
+    pub order: ReductionOrder,
+}
+
+/// Recognize scalar call reductions using the same loop shapes as the vectorizer.
+/// This authorizes regrouping the calls only. Generating the input sequence
+/// in parallel requires separate independence proofs, and no vector ABI is assumed.
+pub fn recognize_parallel_call_reductions<A: Allocator + Copy>(
+    view: View<'_>,
+    laws: AlgebraicLawTable<'_>,
+    alloc: A,
+) -> Result<blaze_own::Vec<ParallelCallReduction, A>, SimplifyError> {
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    let mut plans = blaze_own::Vec::new_in(alloc);
+    if laws.is_empty() || super::aegraph::unstable_values(&view) {
+        return Ok(plans);
+    }
+    let heap = Erased::new(alloc);
+    let scratch = heap.handle();
+    let owners = super::dce::scratch_owners(&view, scratch);
+    let preds = crate::cfg::AllPreds::build(&view, alloc);
+    let users = foreign_users(&view, &owners, scratch);
+    let mut uses = scratch_filled(view.len(), 0u8, scratch);
+    for h in 1..view.blocks() {
+        let Some(candidate) = recognize_header(&view, h, &owners, &users, &preds) else { continue };
+        let header = Block(to_u32(h));
+        let body = Block(candidate.body_block);
+        let params = view.params(header);
+        let back = view.extra.get(candidate.back_args_start..)
+            .and_then(|words| words.get(..params.len()))
+            .ok_or(SimplifyError::Refused { inst: view.terminator(body), what: "missing backedge arguments" })?;
+
+        // Count uses inside the recurrence, including feedback to *other*
+        // parameters. Exit arguments observe the result and are not feedback.
+        let mut blocks = core::iter::once(header).chain((header != body).then_some(body));
+        for inst in blocks.clone().flat_map(|block| view.block(block)) {
+            set_at(&mut uses, inst, 0);
+        }
+        let mut count = |v| {
+            if let Some(n) = uses.get_mut(to_idx(v)) {
+                *n = n.saturating_add(1);
+            }
+        };
+        let pure = blocks.all(|block| {
+            let term = view.terminator(block);
+            view.block(block).all(|i| {
+                for_each_operand_use(&view, i, &mut count);
+                let op = view.op(i);
+                i == term || op == Op::Param || super::dce::removable(op)
+                    || (op == Op::Load && !view.flags(i).contains(Flags::VOLATILE))
+                    || (op == Op::Call && laws.binary(&view, i).is_some())
+            })
+        });
+        if !pure {
+            continue;
+        }
+        for &v in back {
+            count(v);
+        }
+        // A do-while exit exposing the old accumulator would also require
+        // the penultimate prefix. Only advertise a single-result reduction.
+        for &v in candidate.single_exit_args {
+            if params.contains(&to_idx(v)) {
+                count(v);
+            }
+        }
+        for ((param, &update), &seed) in params.zip(back).zip(candidate.pre_args) {
+            let i = to_idx(update);
+            if !view.block(body).contains(&i) || uses.get(param) != Some(&1) || uses.get(i) != Some(&1) {
+                continue;
+            }
+            let Some((spec, callee, [lhs, rhs])) = laws.binary(&view, i) else { continue };
+            if !spec.laws.contains(AlgebraicLaws::ASSOCIATIVE) {
+                continue;
+            }
+            let acc = to_u32(param);
+            let (element, order) = if lhs == acc {
+                (rhs, ReductionOrder::Forward)
+            } else if rhs == acc {
+                (lhs, ReductionOrder::Reverse)
+            } else {
+                continue;
+            };
+            plans.push(ParallelCallReduction {
+                header,
+                accumulator: Value(acc),
+                seed: Value(seed),
+                element: Value(element),
+                update: Value(update),
+                callee,
+                order: if spec.laws.is_assoc_comm() { ReductionOrder::Unordered } else { order },
+            });
+        }
+    }
+    Ok(plans)
 }
 
 #[derive(Clone, Copy)]
@@ -5826,6 +5943,59 @@ mod tests {
         assert_eq!(address(bad.0), None);
         assert_eq!(address(good.0), Some((ptr.0, 0, None)));
         assert_eq!(match_ptr_iv_addr(&view, prev.0, 1, ptr.0, ptr.0, 2, 2, &[]), Some((ptr.0, -3, None)));
+    }
+
+    #[test]
+    fn call_reduction_requires_an_independent_element_and_verified_associativity() {
+        use super::{ParallelCallReduction, ReductionOrder, recognize_parallel_call_reductions};
+        use crate::{AlgebraicLaws, func::RefKind, simplify::reassoc_tests::{bound as bind_laws, call_spec}};
+
+        let assoc = AlgebraicLaws::ASSOCIATIVE;
+        let comm = AlgebraicLaws::COMMUTATIVE;
+        for (laws, flags, right, dependent, expected) in [
+            (assoc | comm, Flags::PURE, false, false, Some(ReductionOrder::Unordered)),
+            (assoc, Flags::PURE, false, false, Some(ReductionOrder::Forward)),
+            (assoc, Flags::PURE, true, false, Some(ReductionOrder::Reverse)),
+            (AlgebraicLaws::NONE, Flags::PURE, false, false, None),
+            (comm, Flags::PURE, false, false, None),
+            (assoc | comm, Flags::NONE, false, false, None),
+            (assoc | comm, Flags::PURE, false, true, None),
+        ] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let word = Param::of(Ty::I64);
+            let sig = b.sig(Conv::C, Variadic::No, &[word, word], &[word]);
+            b.set_signature(sig);
+            let callee = b.reference(RefKind::Func, 0);
+            let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let seed = b.param(Ty::I64);
+            let bound = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            let one = b.iconst(Ty::I64, 1);
+            b.jump((header, &[zero, seed]));
+            b.begin(header);
+            let i = b.param(Ty::I64);
+            let accumulator = b.param(Ty::I64);
+            let more = b.icmp(IntCond::Ult, i, bound);
+            b.br(Flags::NONE, more, (body, &[]), (exit, &[]));
+            b.begin(body);
+            let element = if dependent { b.binary(Op::Add, Flags::NONE, i, accumulator) } else { i };
+            let args = if right { [element, accumulator] } else { [accumulator, element] };
+            let update = b.call(flags, callee, sig, &args);
+            let next = b.binary(Op::Add, Flags::NONE, i, one);
+            b.jump((header, &[next, update]));
+            b.begin(exit);
+            b.ret(&[accumulator]);
+            let func = must_ok(b.finish_checked());
+            let specs = [call_spec(laws)];
+            let plans = must_ok(recognize_parallel_call_reductions(
+                func.view(), bind_laws(func.view(), &specs), TestHeap,
+            ));
+            let plan = expected.map(|order| ParallelCallReduction {
+                header, accumulator, seed, element, update, callee, order,
+            });
+            assert_eq!(plans.as_slice(), plan.as_slice());
+        }
     }
 
     fn vectorize_sum(ty: Ty, flags: Flags, effect: Option<Op>) -> VectorizeOutput<TestHeap> {

@@ -5,7 +5,10 @@
 
 use core::alloc::Allocator;
 
-use super::{SimplifyError, coalesce_cfg, dead, propagate, scalar_replace};
+use super::{
+    AegraphOpts, AlgebraicLawTable, SimplifyError, aegraph_optimize_with_laws,
+    coalesce_cfg, dead, propagate, scalar_replace,
+};
 use crate::{
     Func, Op, View,
     body::{Bodies, BodyId},
@@ -106,7 +109,29 @@ pub fn simplify<A: Allocator + Copy>(
     bound: Bound,
     alloc: A,
 ) -> Result<Inlined<A>, SimplifyError> {
-    let mut inlined = inline_trivial(view, root, bodies, bound, alloc).map_err(from_inline)?;
+    simplify_with_laws(view, root, bodies, bound, AlgebraicLawTable::EMPTY, alloc)
+}
+
+/// Consume proofs while references still belong to the root body. Inlining
+/// can remove a call or import references from a different namespace.
+pub fn simplify_with_laws<A: Allocator + Copy>(
+    view: View<'_>,
+    root: BodyId,
+    bodies: &dyn Bodies,
+    bound: Bound,
+    laws: AlgebraicLawTable<'_>,
+    alloc: A,
+) -> Result<Inlined<A>, SimplifyError> {
+    let scratch = blaze_own::Erased::new(alloc);
+    let laws = laws.for_body(view, root, bodies);
+    let optimized;
+    let input = if !laws.is_empty() && (0..view.len()).any(|i| laws.binary(&view, i).is_some()) {
+        optimized = aegraph_optimize_with_laws(view, AegraphOpts::new(false), laws, scratch.handle())?;
+        optimized.func.view()
+    } else {
+        view
+    };
+    let mut inlined = inline_trivial(input, root, bodies, bound, alloc).map_err(from_inline)?;
     let replaced = scalar_replace(inlined.func().view(), alloc)?;
     let propagated = propagate(replaced.view(), alloc)?;
     inlined.replace_func(dead(propagated.view(), alloc)?);
