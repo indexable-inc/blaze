@@ -316,6 +316,16 @@ struct Link {
     next: u32,
 }
 
+/// Pending binding work. A repetition schedules its iterations newest first,
+/// then the stack runs each child level before appending it to its parent.
+#[derive(Clone, Copy)]
+enum Build {
+    Level(u32),
+    Entry(u32),
+    Iteration(u32),
+    Append(usize),
+}
+
 /// The matcher's lists, kept across the arms of a call.
 #[blaze::linear]
 pub(crate) struct Buffers {
@@ -330,7 +340,7 @@ pub(crate) struct Buffers {
     fragments: Vec<Fragment>,
     metas: Vec<Meta>,
     stack: Vec<Level>,
-    order: Vec<u32>,
+    order: Vec<Build>,
     slots: Vec<u32>,
     touched: Vec<Vec<u32>>,
     lists: Vec<List>,
@@ -417,10 +427,12 @@ impl Buffers {
     }
 
     /// The bindings of the position whose entries end at `head`.
-    fn build(&mut self, binders: u32, head: u32, out: &mut Bindings) using alloc: Alloc<'_> {
+    fn build(
+        &mut self, binders: u32, head: u32, out: &mut Bindings, budget: &mut super::Budget,
+    ) -> Result<(), Bound> using alloc: Alloc<'_> {
         let binders = binders as usize;
         out.clear();
-        self.build_level(head, 0, binders, out);
+        self.build_levels(head, binders, out, budget)?;
         out.roots.resize(binders, NONE);
         for &binder in self.touched[0].iter() {
             out.roots[binder as usize] = core::mem::replace(&mut self.slots[binder as usize], NONE);
@@ -441,28 +453,54 @@ impl Buffers {
         }
         self.lists.clear();
         self.links.clear();
+        Ok(())
     }
 
-    /// The entries from `head` back, oldest first, into the slots of `level`: a later binding
-    /// of a binder replaces an earlier one.
-    fn build_level(&mut self, head: u32, level: usize, binders: usize, out: &mut Bindings) using alloc: Alloc<'_> {
-        while self.touched.len() <= level {
-            self.touched.reserve(1);
-            self.touched.push(Vec::new());
-        }
-        if self.slots.len() < (level + 1) * binders {
-            self.slots.resize((level + 1) * binders, NONE);
-        }
-        let base = self.order.len();
-        let mut at = head;
-        while at != NONE {
-            self.order.push(at);
-            at = self.entries[at as usize].prev;
-        }
-        let mut i = self.order.len();
-        while i > base {
-            i -= 1;
-            let entry = self.entries[self.order[i] as usize];
+    /// Process entries oldest first, replacing any earlier binding of the same name.
+    fn build_levels(
+        &mut self, head: u32, binders: usize, out: &mut Bindings, budget: &mut super::Budget,
+    ) -> Result<(), Bound> using alloc: Alloc<'_> {
+        let mut level = 0usize;
+        let mut idx = 0usize;
+        self.order.push(Build::Level(head));
+        while let Some(work) = self.order.pop() {
+            let entry = match work {
+                Build::Level(mut at) => {
+                    while self.touched.len() <= level {
+                        self.touched.reserve(1);
+                        self.touched.push(Vec::new());
+                    }
+                    let slots = (level + 1).checked_mul(binders)
+                        .ok_or(Bound(crate::error::RulesLimit::Steps))?;
+                    if self.slots.len() < slots {
+                        crate::limit::check_table::<u32>(0, slots, crate::error::Table::Tokens)
+                            .map_err(|_| Bound(crate::error::RulesLimit::Steps))?;
+                        budget.charge((slots - self.slots.len()) as u64)?;
+                        self.slots.resize(slots, NONE);
+                    }
+                    while at != NONE {
+                        self.order.push(Build::Entry(at));
+                        at = self.entries[at as usize].prev;
+                    }
+                    continue;
+                }
+                Build::Iteration(head) => {
+                    if level >= DEPTH_BOUND {
+                        return Err(Bound(crate::error::RulesLimit::Depth));
+                    }
+                    level += 1;
+                    self.order.push(Build::Append(idx));
+                    self.order.push(Build::Level(head));
+                    continue;
+                }
+                Build::Append(iteration) => {
+                    level -= 1;
+                    self.append_iteration(level, iteration, binders, out, budget)?;
+                    idx = iteration + 1;
+                    continue;
+                }
+                Build::Entry(at) => self.entries[at as usize],
+            };
             let node = match entry.kind {
                 EntryKind::Empty => out.push_node(Binding::Empty),
                 EntryKind::Optional => {
@@ -475,7 +513,14 @@ impl Buffers {
                 }
                 EntryKind::Missing(kind) => out.push_node(Binding::Missing(kind)),
                 EntryKind::Nested { iterations, last } => {
-                    self.build_nested(iterations, last, level, binders, out);
+                    idx = 0;
+                    self.order.push(Build::Iteration(last));
+                    let mut at = iterations;
+                    while at != NONE {
+                        let iteration = self.iterations[at as usize];
+                        self.order.push(Build::Iteration(iteration.head));
+                        at = iteration.prev;
+                    }
                     continue;
                 }
             };
@@ -485,55 +530,38 @@ impl Buffers {
             }
             *slot = node;
         }
-        self.order.truncate(base);
+        Ok(())
     }
 
-    /// A repetition's iterations, each built a level down and appended to its binders' lists
-    /// at `level`; a binder bound in a later iteration only gets empty lists for the ones it
-    /// missed.
-    fn build_nested(
-        &mut self,
-        iterations: u32,
-        last: u32,
-        level: usize,
-        binders: usize,
-        out: &mut Bindings,
-    ) using alloc: Alloc<'_> {
-        let base = self.order.len();
-        let mut at = iterations;
-        while at != NONE {
-            let iteration = self.iterations[at as usize];
-            self.order.push(iteration.head);
-            at = iteration.prev;
-        }
-        let count = self.order.len() - base + 1;
-        for idx in 0..count {
-            let head = if idx + 1 == count { last } else { self.order[base + count - 2 - idx] };
-            self.build_level(head, level + 1, binders, out);
-            let inner = (level + 1) * binders;
-            for at in 0..self.touched[level + 1].len() {
-                let binder = self.touched[level + 1][at];
-                let value = core::mem::replace(&mut self.slots[inner + binder as usize], NONE);
-                let slot = level * binders + binder as usize;
-                let mut target = self.slots[slot];
-                if target == NONE {
-                    let list = self.new_list();
-                    target = out.push_node(Binding::Nested { start: list, len: 0 });
-                    self.slots[slot] = target;
-                    self.touched[level].push(binder);
-                }
-                if let Binding::Nested { start: list, .. } = out.nodes[target as usize] {
-                    while (self.lists[list as usize].len as usize) < idx {
-                        let empty = self.new_list();
-                        let empty = out.push_node(Binding::Nested { start: empty, len: 0 });
-                        self.append(list, empty);
-                    }
-                    self.append(list, value);
-                }
+    /// Pad a binder first seen in a later iteration with empty lists for the missed ones.
+    fn append_iteration(
+        &mut self, level: usize, idx: usize, binders: usize, out: &mut Bindings, budget: &mut super::Budget,
+    ) -> Result<(), Bound> using alloc: Alloc<'_> {
+        let inner = (level + 1) * binders;
+        for at in 0..self.touched[level + 1].len() {
+            let binder = self.touched[level + 1][at];
+            budget.step()?;
+            let value = core::mem::replace(&mut self.slots[inner + binder as usize], NONE);
+            let slot = level * binders + binder as usize;
+            let mut target = self.slots[slot];
+            if target == NONE {
+                let list = self.new_list();
+                target = out.push_node(Binding::Nested { start: list, len: 0 });
+                self.slots[slot] = target;
+                self.touched[level].push(binder);
             }
-            self.touched[level + 1].clear();
+            if let Binding::Nested { start: list, .. } = out.nodes[target as usize] {
+                while (self.lists[list as usize].len as usize) < idx {
+                    budget.step()?;
+                    let empty = self.new_list();
+                    let empty = out.push_node(Binding::Nested { start: empty, len: 0 });
+                    self.append(list, empty);
+                }
+                self.append(list, value);
+            }
         }
-        self.order.truncate(base);
+        self.touched[level + 1].clear();
+        Ok(())
     }
 
     fn new_list(&mut self) -> u32 using alloc: Alloc<'_> {
@@ -674,6 +702,7 @@ fn match_loop_inner<'f>(
                     let mut new_item = item;
                     new_item.dot = rep.after;
                     let vars = &program.rep_vars[rep.vars as usize..(rep.vars + rep.vars_len) as usize];
+                    engine.budget.charge(u64::from(rep.vars_len))?;
                     for &binder in vars {
                         a.push(&mut new_item.cur, binder, EntryKind::Empty);
                     }
@@ -692,7 +721,7 @@ fn match_loop_inner<'f>(
             Loc::Var { binder, kind, .. } => {
                 if let Some(kind) = kind {
                     let mut fork = src;
-                    let (value, err) = match_meta_var(engine, view, kind, &mut fork);
+                    let (value, err) = match_meta_var(engine, view, kind, &mut fork)?;
                     match err {
                         None => {
                             if !value.is_empty() {
@@ -745,7 +774,8 @@ fn match_loop_inner<'f>(
                     true => ("$crate", Raw::No),
                     false => match def.kind(lhs) {
                         TokenKind::Ident { raw, .. } => (def.text(lhs), raw),
-                        _ => unreachable!("an identifier location is an identifier"),
+                        TokenKind::Punct { .. } | TokenKind::Literal { .. }
+                        | TokenKind::Open(_) | TokenKind::Close(_) => unreachable!("an identifier location is an identifier"),
                     },
                 };
                 match token.map(|at| view.kind(at)) {
@@ -758,7 +788,7 @@ fn match_loop_inner<'f>(
                         res.add_err(MatchError::Built(CallError::UnexpectedToken(view.origin(src.at))));
                         item.is_error = true;
                     }
-                    _ => {
+                    Some(TokenKind::Open(_) | TokenKind::Close(_)) | None => {
                         let at = token_at(view, src);
                         let msg = match is_crate {
                             true => Msg::ExpectedCrate,
@@ -851,14 +881,14 @@ fn match_loop<'f>(
         if src.is_empty() && a.stack.is_empty() {
             if let &[state] = &a.eof_items[..] {
                 res.clear();
-                a.build(arm.binders, state.cur, &mut res.bindings.0);
+                a.build(arm.binders, state.cur, &mut res.bindings.0, &mut engine.budget)?;
                 return Ok(Outcome::Matched);
             }
             if !a.eof_items.is_empty() {
                 return Ok(Outcome::Ambiguous(SITE));
             }
             if let Some(item) = error_recover_item {
-                a.build(arm.binders, item, &mut res.bindings.0);
+                a.build(arm.binders, item, &mut res.bindings.0, &mut engine.budget)?;
             }
             res.add_err(MatchError::Built(CallError::UnexpectedToken(SITE)));
             if let Some(track) = track {
@@ -876,7 +906,7 @@ fn match_loop<'f>(
                 track.fail(view, Some(src));
             }
             if let Some(item) = error_recover_item {
-                a.build(arm.binders, item, &mut res.bindings.0);
+                a.build(arm.binders, item, &mut res.bindings.0, &mut engine.budget)?;
             }
             return Ok(Outcome::Failed);
         } else if !a.next_items.is_empty() {
@@ -898,7 +928,8 @@ fn match_loop<'f>(
                             }
                             src = view.inside(at);
                         }
-                        _ => src.at += 1,
+                        TokenKind::Literal { .. } | TokenKind::Punct { .. }
+                        | TokenKind::Ident { .. } | TokenKind::Close(_) => src.at += 1,
                     },
                     None => {
                         if let Some(level) = a.stack.pop() {
@@ -940,47 +971,47 @@ pub(super) fn match_meta_var<'f>(
     view: &mut View<'_, 'f>,
     kind: Frag,
     src: &mut Level,
-) -> (Fragment, Option<MatchError>) {
+) -> Result<(Fragment, Option<MatchError>), Bound> {
     let parsed = |engine: &mut Engine<'_, '_, 'f>, view: &mut View<'_, 'f>, src: &mut Level, entry| {
         let start = src.at;
-        let (end, error, joins) = view.parse_fragment(engine, entry, *src);
+        let (end, error, joins) = view.try_parse_fragment(engine, entry, *src)?;
         src.at = end;
         let toks = Toks { at: start, end };
         let error = error.map(|error| match toks.is_empty() {
             false => MatchError::Fragment(error),
             true => MatchError::Built(error),
         });
-        (toks, error, joins)
+        Ok::<_, Bound>((toks, error, joins))
     };
     let (entry, origin) = match kind {
         Frag::Path => {
-            let (toks, error, _) = parsed(engine, view, src, PrefixEntryPoint::Path);
-            return (Fragment::Path(toks), error);
+            let (toks, error, _) = parsed(engine, view, src, PrefixEntryPoint::Path)?;
+            return Ok((Fragment::Path(toks), error));
         }
         Frag::Ty => {
-            let (toks, error, joins) = parsed(engine, view, src, PrefixEntryPoint::Ty);
-            return match joins {
+            let (toks, error, joins) = parsed(engine, view, src, PrefixEntryPoint::Ty)?;
+            return Ok(match joins {
                 Joins::Yes => (Fragment::Tokens { toks, origin: Origin::Parenthesized }, error),
                 Joins::No => (Fragment::Ty(toks), error),
-            };
+            });
         }
         Frag::Expr | Frag::Expr2021 => {
             if !src.is_empty() && matches!(view.kind(src.at), TokenKind::Ident { raw: Raw::No, .. }) {
                 let text = view.bytes(src.at);
                 if text == b"let" || (kind == Frag::Expr2021 && matches!(text, b"_" | b"const")) {
                     let error = CallError::NoMatchingRule(view.origin(src.at));
-                    return (Fragment::Empty, Some(MatchError::Built(error)));
+                    return Ok((Fragment::Empty, Some(MatchError::Built(error))));
                 }
             }
-            let (toks, error, _) = parsed(engine, view, src, PrefixEntryPoint::Expr);
-            return (Fragment::Expr(toks), error);
+            let (toks, error, _) = parsed(engine, view, src, PrefixEntryPoint::Expr)?;
+            return Ok((Fragment::Expr(toks), error));
         }
         Frag::Literal => {
             let at = token_at(view, *src);
             let Some(fragment) = expect_literal_fragment(view, src) else {
-                return (Fragment::Empty, Some(MatchError::Expected { at, what: "expected literal" }));
+                return Ok((Fragment::Empty, Some(MatchError::Expected { at, what: "expected literal" })));
             };
-            return (fragment, None);
+            return Ok((fragment, None));
         }
         Frag::Ident | Frag::Tt | Frag::Lifetime => {
             let at = token_at(view, *src);
@@ -993,7 +1024,7 @@ pub(super) fn match_meta_var<'f>(
                 (expect_tt(view, src), "expected token tree")
             };
             let toks = Toks { at: start, end: src.at };
-            return match found {
+            return Ok(match found {
                 false => (Fragment::Empty, Some(MatchError::Expected { at, what })),
                 true => {
                     let fragment = kind == Frag::Tt
@@ -1002,7 +1033,7 @@ pub(super) fn match_meta_var<'f>(
                     let origin = if fragment { Origin::Ast } else { Origin::Raw };
                     (Fragment::Tokens { toks, origin }, None)
                 }
-            };
+            });
         }
         Frag::Pat => (PrefixEntryPoint::PatTop, Origin::Grouped),
         Frag::PatParam => (PrefixEntryPoint::Pat, Origin::Grouped),
@@ -1012,12 +1043,12 @@ pub(super) fn match_meta_var<'f>(
         Frag::Item => (PrefixEntryPoint::Item, Origin::Ast),
         Frag::Vis => (PrefixEntryPoint::Vis, Origin::Ast),
     };
-    let (toks, error, joins) = parsed(engine, view, src, entry);
+    let (toks, error, joins) = parsed(engine, view, src, entry)?;
     let origin = match joins {
         Joins::Yes => Origin::Parenthesized,
         Joins::No => origin,
     };
-    (Fragment::Tokens { toks, origin }, error)
+    Ok((Fragment::Tokens { toks, origin }, error))
 }
 
 /// Takes the next tree of `src`, which must be a leaf.
@@ -1029,7 +1060,7 @@ fn expect_leaf(view: &View<'_, '_>, src: &mut Level) -> Option<u32> {
     src.at = view.after_tree(at);
     match view.kind(at) {
         TokenKind::Open(_) | TokenKind::Close(_) => None,
-        _ => Some(at),
+        TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } => Some(at),
     }
 }
 
@@ -1038,7 +1069,8 @@ pub(crate) fn expect_ident(view: &View<'_, '_>, src: &mut Level, underscore: boo
     let at = expect_leaf(view, src)?;
     match view.kind(at) {
         TokenKind::Ident { .. } if underscore || view.bytes(at) != b"_" => Some(at),
-        _ => None,
+        TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
+        | TokenKind::Open(_) | TokenKind::Close(_) => None,
     }
 }
 
@@ -1048,7 +1080,7 @@ fn expect_literal(view: &View<'_, '_>, src: &mut Level) -> Option<u32> {
     match view.kind(at) {
         TokenKind::Literal { .. } => Some(at),
         TokenKind::Ident { raw: Raw::No, .. } if matches!(view.bytes(at), b"true" | b"false") => Some(at),
-        _ => None,
+        TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => None,
     }
 }
 
@@ -1164,7 +1196,8 @@ pub(super) fn same_name(view: &View<'_, '_>, at: u32, def: super::Def<'_>, name:
         (TokenKind::Ident { raw, .. }, TokenKind::Ident { raw: want, .. }) => {
             raw == want && Ident(view.text(at)) == Ident(def.text(name))
         }
-        _ => false,
+        (TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_), _)
+        | (_, TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_)) => false,
     }
 }
 

@@ -43,11 +43,13 @@ use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::{
     atoms::{ATOM, Atoms, AtomsBuilder, AtomsError},
+    error::Table,
     expansion::Expansion,
     kept::{AskedIter, KeptEntry, KeptError},
     key::CallKey,
+    limit::check_table,
     record::{COLUMNS, RecordColumn, RecordError, ctx_of, edition_of, token_of},
-    tokens::{CtxNode, DefSite, Mark, MarkOf, TokenKind, TokenStream, Transparency, index},
+    tokens::{CtxNode, DefSite, Mark, MarkOf, Token, TokenKind, TokenStream, Transparency, index},
 };
 
 /// This form's magic: the set's version. A step of the layout steps it.
@@ -218,7 +220,7 @@ impl<'k> KeptSet<'k> {
         self.count == 0
     }
 
-    /// The key at `index`, in ascending order.
+    /// The key at `index`, in ascending order. Requires `index < self.len()`.
     pub fn key(&self, index: usize) -> CallKey {
         let mut key = [0u8; KEY];
         key.copy_from_slice(&self.keys[index * KEY..(index + 1) * KEY]);
@@ -259,6 +261,9 @@ impl<'k> KeptSet<'k> {
     /// Entry `index` (below [`KeptSet::len`]), its asked atoms checked; its expansion is read
     /// only when asked ([`SetEntry::expansion`]).
     pub fn entry(&self, index: usize) -> Result<SetEntry<'k>, KeptError> {
+        if index >= self.count {
+            return Err(KeptError::EntryEnd { index });
+        }
         let asked = self.range(SetColumn::Asked, index);
         if asked.len() < 4 {
             return Err(KeptError::Short { what: "an entry's asked count" });
@@ -315,7 +320,17 @@ impl<'k> SetEntry<'k> {
 
     fn expansion_in<'a>(&self) -> Result<Expansion<'a>, RecordError> using alloc: Alloc<'a> {
         let set = &self.set;
+        let rows = set.range(SetColumn::Tokens, self.index);
+        if rows.len() % 4 != 0 {
+            return Err(bad(RecordColumn::Tokens, rows.len(), "a token row cut off by the column's end"));
+        }
+        let count = rows.len() / 4;
+        let ctxs = set.range(SetColumn::Ctxs, self.index);
+        if ctxs.len() < count || set.range(SetColumn::Origins, self.index).len() < count {
+            return Err(bad(RecordColumn::Tokens, rows.len(), "more tokens than contexts or origins"));
+        }
         let mut stream = TokenStream::new_in(alloc);
+        stream.check_growth(count, 0).map_err(|error| RecordError::Stream { column: RecordColumn::Tokens, error })?;
         let mut nodes = guard(CapVec::new(), alloc);
         let contexts = set.range(SetColumn::Contexts, self.index);
         let column = RecordColumn::Contexts;
@@ -352,27 +367,29 @@ impl<'k> SetEntry<'k> {
             if ctx.node() != Some(index(nodes.0.len())) {
                 return Err(bad(column, start, "a context the table already holds"));
             }
-            nodes.0.push(ctx);
+            nodes.0.try_push(ctx).map_err(|_| bad(column, start, "context table allocation failed"))?;
         }
         // Each token's context first (a LEB128 column), then the rows in one pass through the
         // atom table: room made once ([`Atoms::extend_rows`]), nothing pushed one by one.
-        let rows = set.range(SetColumn::Tokens, self.index);
-        let ctxs = set.range(SetColumn::Ctxs, self.index);
         let mut token_ctxs = guard(CapVec::new(), alloc);
         let mut ctx_at = 0usize;
-        while ctx_at < ctxs.len() {
+        for _ in 0..count {
             let ctx_start = ctx_at;
             let raw_ctx = leb_in(ctxs, &mut ctx_at, RecordColumn::Ctxs)?;
             let ctx = ctx_of(raw_ctx, &nodes.0).ok_or_else(|| bad(RecordColumn::Ctxs, ctx_start, "a token's context its table does not have"))?;
-            token_ctxs.0.push(ctx);
+            token_ctxs.0.try_push(ctx).map_err(|_| bad(RecordColumn::Ctxs, ctx_start, "token context allocation failed"))?;
         }
-        if token_ctxs.0.len() * 4 != rows.len() {
+        if ctx_at != ctxs.len() {
             return Err(bad(RecordColumn::Ctxs, ctx_at, "a context count that is not the token count"));
         }
         set.atoms.extend_rows(&mut stream, rows, |token| token_ctxs.0[token]).map_err(|error| match error {
             AtomsError::Stream(error) => RecordError::Stream { column: RecordColumn::Tokens, error },
             AtomsError::NoSuchAtom { row, .. } => bad(RecordColumn::Tokens, row * 4, "an atom id past the set's atoms"),
-            _ => bad(RecordColumn::Tokens, rows.len(), "token rows cut off by the column's end"),
+            AtomsError::CutRow { len } => bad(RecordColumn::Tokens, len, "token rows cut off by the column's end"),
+            AtomsError::TooLarge => bad(RecordColumn::Tokens, rows.len(), "token rows exceed stream limits"),
+            AtomsError::CutAtom { .. } | AtomsError::TextNotUtf8 | AtomsError::TextEnd { .. }
+            | AtomsError::TextLeft { .. } | AtomsError::Word { .. } | AtomsError::Suffix { .. } =>
+                bad(RecordColumn::Tokens, 0, "invalid token atom table"),
         })?;
         let mut rest: [&[u8]; COLUMNS] = [&[]; COLUMNS];
         for (set_column, record_column) in VERBATIM {
@@ -430,6 +447,8 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
     let atoms_error = |error| KeptError::Atoms { error };
     let (tokens_before, nodes_before) = (uses.tokens.0.len(), uses.nodes.0.len());
     let mut verbatim: [&'s [u8]; VERBATIM.len()] = [&[]; VERBATIM.len()];
+    // The set's token column counts bytes, including rows from earlier entries.
+    let token_room = (wide(u32::MAX) / 4).checked_sub(tokens_before).ok_or(KeptError::TooLarge)?;
     let (asked, asked_count) = match source {
         SetSource::Entry(bytes) => {
             let entry = KeptEntry::open(bytes)?;
@@ -440,6 +459,11 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
             if words.len() % 4 != 0 {
                 return Err(bad("an entry's token entries cut off"));
             }
+            if words.len() / 4 > token_room {
+                return Err(KeptError::TooLarge);
+            }
+            check_table::<Token>(0, words.len() / 4, Table::Tokens).map_err(|_| KeptError::TooLarge)?;
+            check_table::<u8>(0, text.len(), Table::Text).map_err(|_| KeptError::TooLarge)?;
             let (mut len_at, mut text_at, mut suffix_at) = (0usize, 0usize, 0usize);
             for word in words.chunks_exact(4) {
                 let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
@@ -463,6 +487,8 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
             let contexts = columns[RecordColumn::Contexts as usize];
             let mut at = 0usize;
             while at < contexts.len() {
+                check_table::<CtxNode>(uses.nodes.0.len() - nodes_before, 1, Table::Contexts)
+                    .map_err(|_| KeptError::TooLarge)?;
                 let parent = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("an entry's contexts"))?;
                 let flags = *contexts.get(at).ok_or_else(|| bad("an entry's contexts cut off"))?;
                 at += 1;
@@ -487,15 +513,24 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
             if atoms.len() % 4 != 0 {
                 return Err(bad("a kept entry's atom ids cut off"));
             }
+            if atoms.len() / 4 > token_room {
+                return Err(KeptError::TooLarge);
+            }
+            check_table::<Token>(0, atoms.len() / 4, Table::Tokens).map_err(|_| KeptError::TooLarge)?;
+            let mut text_len = 0;
             for id in atoms.chunks_exact(4) {
                 let atom = set.atoms.atom(u32::from_le_bytes([id[0], id[1], id[2], id[3]]));
                 let (kind, text) = atom.ok_or_else(|| bad("a kept entry's atom id"))?;
+                check_table::<u8>(text_len, text.len(), Table::Text).map_err(|_| KeptError::TooLarge)?;
+                text_len += text.len();
                 let id = uses.atoms.intern(kind, text).map_err(atoms_error)?;
                 uses.tokens.0.try_push(id).map_err(oom)?;
             }
             let contexts = set.range(SetColumn::Contexts, entry.index);
             let mut at = 0usize;
             while at < contexts.len() {
+                check_table::<CtxNode>(uses.nodes.0.len() - nodes_before, 1, Table::Contexts)
+                    .map_err(|_| KeptError::TooLarge)?;
                 let parent = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("a kept entry's contexts"))?;
                 let flags = *contexts.get(at).ok_or_else(|| bad("a kept entry's contexts cut off"))?;
                 at += 1;
@@ -527,8 +562,12 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
 fn same(key: CallKey, a: SetSource<'_>, b: SetSource<'_>, alloc: Alloc<'_>) -> Result<bool, KeptError> {
     match (a, b) {
         (SetSource::Entry(x), SetSource::Entry(y)) => return Ok(x == y),
-        (SetSource::Kept(x), SetSource::Kept(y)) if x.index == y.index => return Ok(true),
-        _ => {}
+        (SetSource::Kept(x), SetSource::Kept(y)) => {
+            if x.index == y.index && core::ptr::eq(x.set.keys, y.set.keys) {
+                return Ok(true);
+            }
+        }
+        (SetSource::Kept(_), SetSource::Entry(_)) | (SetSource::Entry(_), SetSource::Kept(_)) => {}
     }
     let unreadable = |_| KeptError::Unreadable { key };
     let (asked_a, expansion_a) = match a {
@@ -622,6 +661,7 @@ pub fn write_set_planted<'b>(
     entries: &mut [(CallKey, SetSource<'_>)],
     plant: SetPlant,
 ) -> Result<GuardedVec<'b, u8>, KeptError> using alloc: Alloc<'b> {
+    narrow(entries.len())?;
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut key_storage = guard(CapVec::<CallKey>::try_with_capacity(entries.len()).map_err(oom)?, alloc);
     let keys = &mut key_storage.0;
@@ -654,30 +694,48 @@ pub fn write_set_planted<'b>(
     let (key_ids, key_first) = intern(&id_uses.0)?;
     let (key_ids, key_first) = (&key_ids.0, &key_first.0);
     // Pre-size every output column in one exact pass to prevent 12-way interleaved bump-arena doubling.
-    let mut col_caps = [0usize; COLS];
+    let mut col_caps = [0u32; COLS];
+    let mut add = |column: SetColumn, bytes: usize| -> Result<(), KeptError> {
+        let cap = &mut col_caps[column as usize];
+        *cap = cap.checked_add(narrow(bytes)?).ok_or(KeptError::TooLarge)?;
+        Ok(())
+    };
+    add(SetColumn::Tokens, interned.0.len() * 4)?;
     for shape in shapes.iter() {
-        col_caps[SetColumn::Asked as usize] += 4 + shape.asked.len();
-        col_caps[SetColumn::Tokens as usize] += shape.tokens * 4;
+        add(SetColumn::Asked, 4 + shape.asked.len())?;
         for (bytes, (set_column, _)) in shape.verbatim.iter().zip(VERBATIM) {
-            col_caps[set_column as usize] += bytes.len();
+            add(set_column, bytes.len())?;
         }
     }
     let mut key_use_scan = 0usize;
     for &(parent, flags) in node_uses.0.iter() {
-        col_caps[SetColumn::Contexts as usize] += blaze_leb128::encode_u64(parent).1 + 1;
+        add(SetColumn::Contexts, blaze_leb128::encode_u64(parent).1 + 1)?;
         for _ in 0..keys_of(flags) {
-            col_caps[SetColumn::Contexts as usize] +=
-                blaze_leb128::encode_u64(u64::from(key_ids[key_use_scan])).1;
+            add(SetColumn::Contexts, blaze_leb128::encode_u64(u64::from(key_ids[key_use_scan])).1)?;
             key_use_scan += 1;
         }
+    }
+    let (atom_table, text) = (&built.atoms, &built.text);
+    let row_bytes = shapes.len().checked_mul(COLS * 4).ok_or(KeptError::TooLarge)?;
+    let key_bytes = keys.len().checked_mul(KEY).ok_or(KeptError::TooLarge)?;
+    let id_bytes = key_first.len().checked_mul(ID).ok_or(KeptError::TooLarge)?;
+    let mut total = HEAD;
+    for size in [key_bytes, row_bytes, atom_table.len(), text.len(), id_bytes] {
+        total = total.checked_add(size).ok_or(KeptError::TooLarge)?;
+    }
+    for cap in col_caps {
+        total = total.checked_add(wide(cap)).ok_or(KeptError::TooLarge)?;
+    }
+    if total > isize::MAX as usize {
+        return Err(KeptError::TooLarge);
     }
     let mut columns: [Guarded<'b, CapVec<u8>>; COLS] = core::array::from_fn(|_| guard(CapVec::new(), alloc));
     for (col, cap) in columns.iter_mut().zip(col_caps) {
         if cap > 0 {
-            col.0.try_reserve_exact(cap).map_err(oom)?;
+            col.0.try_reserve_exact(wide(cap)).map_err(oom)?;
         }
     }
-    let mut rows = guard(CapVec::<u8>::try_with_capacity(shapes.len() * COLS * 4).map_err(oom)?, alloc);
+    let mut rows = guard(CapVec::<u8>::try_with_capacity(row_bytes).map_err(oom)?, alloc);
     let (mut token, mut node, mut key_use) = (0usize, 0usize, 0usize);
     for (index, shape) in shapes.iter().enumerate() {
         let asked = &mut columns[SetColumn::Asked as usize].0;
@@ -708,11 +766,6 @@ pub fn write_set_planted<'b>(
             }
             rows.0.try_extend_from_slice(&narrow(end)?.to_le_bytes()).map_err(oom)?;
         }
-    }
-    let (atom_table, text) = (&built.atoms, &built.text);
-    let mut total = HEAD + keys.len() * KEY + rows.0.len() + atom_table.len() + text.len() + key_first.len() * ID;
-    for column in &columns {
-        total += column.0.len();
     }
     let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(oom)?, alloc);
     let out = &mut storage.0;

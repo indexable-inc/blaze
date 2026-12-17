@@ -62,7 +62,11 @@ pub use blaze_build_script::toolchain::MACOS_MIN;
 /// [`NativeSetting`] (made once by [`crate::native_setting::command_native_setting`]) or is
 /// refused by name ([`NativeUnitError::NoNativeSetting`]); it is never tried as wasm (rule 3).
 pub fn placed(graph: &UnitGraph<'_>, script: UnitId, mode: Mode, alloc: Alloc<'_>) -> Runner {
-    toolchain::placement(native::closure(graph, script, alloc), mode, graph.units[script.index()].name.as_str())
+    let closure = native::closure(graph, script, alloc);
+    match graph.units.get(script.index()) {
+        Some(unit) => toolchain::placement(closure, mode, unit.name.as_str()),
+        None => closure.runner,
+    }
 }
 
 /// Returns the name of a host tool that `script` requires to run natively on `host` but that
@@ -282,16 +286,6 @@ impl core::fmt::Display for NativeUnitError {
 }
 
 impl core::error::Error for NativeUnitError {}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
-}
 
 fn hex32(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1018,7 +1012,7 @@ fn cached_mem_pkg_folder(
         h.update(bytes);
     }
     let digest = h.finish();
-    let cache_hex = hex(&digest.0);
+    let cache_hex = blaze_hex::Hex(&digest.0);
     let final_rel = format_scratch(alloc, format_args!("pkg-cache/{cache_hex}"));
     let final_dir = format!("{work}/{}", final_rel.0.as_str());
     let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: final_dir.clone(), why };
@@ -1035,7 +1029,8 @@ fn cached_mem_pkg_folder(
             let mut expected = std::collections::BTreeMap::new();
             for (name, bytes) in files {
                 for (end, _) in name.match_indices('/') {
-                    expected.entry(&name[..end]).or_insert(None);
+                    let parent = name.get(..end).ok_or_else(|| failed(format!("invalid cached path: {name}")))?;
+                    expected.entry(parent).or_insert(None);
                 }
                 expected.insert(name.as_str(), Some(bytes.as_slice()));
             }
@@ -1046,18 +1041,22 @@ fn cached_mem_pkg_folder(
                 let path = bstd::path::Path::new(name).map_err(|_| failed(format!("invalid cached path: {name}")))?;
                 let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
                 let mut chunk = Bytes::new_in(cx.frame(), "cached package bytes");
-                let mut at = 0;
+                let mut at = 0usize;
                 loop {
                     chunk.clear();
                     let n = dir.read_range_confined(&cx, &path, at as u64, 64 << 10, &mut chunk)
                         .map_err(|e| failed(format!("{name}: {e}")))?;
+                    if n != chunk.as_slice().len() {
+                        return Err(failed(format!("{name}: inconsistent cached read length at {at}")));
+                    }
                     if n == 0 {
                         return Ok(at == bytes.len());
                     }
-                    if !bytes[at..].starts_with(chunk.as_slice()) {
+                    let end = at.checked_add(n).ok_or_else(|| failed(format!("{name}: cached read offset overflow")))?;
+                    if bytes.get(at..end) != Some(chunk.as_slice()) {
                         return Ok(false);
                     }
-                    at += n;
+                    at = end;
                 }
             };
             for entry in entries {
@@ -1096,6 +1095,13 @@ fn cached_mem_pkg_folder(
     Ok(final_dir)
 }
 
+fn graph_unit<'g, 'u>(graph: &'g UnitGraph<'u>, id: UnitId) -> Result<&'g blaze_unit_graph::Unit<'u>, NativeUnitError> {
+    graph.units.get(id.index()).ok_or_else(|| NativeUnitError::Read {
+        path: "native build-script unit graph".to_owned(),
+        why: format!("missing unit {}", id.index()),
+    })
+}
+
 /// `script`'s outputs, run native and confined. `serves` is the unit it serves (its cfg is the
 /// script's `CARGO_CFG_*`), `because` the toolchain-class unit that made it native (for the
 /// error when no setting is given).
@@ -1113,7 +1119,7 @@ pub fn native_outputs<'a>(
     producers: &[(&str, &DepProducer)],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, NativeUnitError> {
-    let placement = NativePlacement { script, serves, because, target_cfg: graph.units[serves.index()].cfg.as_slice() };
+    let placement = NativePlacement { script, serves, because, target_cfg: graph_unit(graph, serves)?.cfg.as_slice() };
     with alloc = alloc { native_outputs_in(setting, graph, placement, tree, root, deps, producers) }
 }
 
@@ -1185,11 +1191,11 @@ pub(crate) fn native_outputs_in<'a>(
     producers: &[(&str, &DepProducer)],
 ) -> Result<ScriptRun<'a>, NativeUnitError> using alloc: Alloc<'a> {
     let NativePlacement { script, serves, because, target_cfg } = placement;
-    let unit = &graph.units[script.index()];
+    let unit = graph_unit(graph, script)?;
     let (name, version) = (unit.name.as_str(), unit.version.as_str());
     let pkg = || format!("{name} {version}");
     let Some(native) = setting.native else {
-        let because = &graph.units[because.index()];
+        let because = graph_unit(graph, because)?;
         return Err(NativeUnitError::NoNativeSetting { package: pkg(), because: format!("{} {}", because.name.as_str(), because.version.as_str()) });
     };
     if let Some(missing) = missing_native_host_tool(graph, script, setting.host, alloc) {
@@ -1405,7 +1411,7 @@ pub(crate) fn native_outputs_in<'a>(
     // unique `run_key` (`<key_hex>-<cmd_id>-<seq>`) from the command's jobserver so concurrent
     // runs of the same build-script key (same command or separate processes) never collide on
     // `pkg/`, `out/`, `facts/`, or `deps/`.
-    let key_hex = hex(&base.0);
+    let key_hex = blaze_hex::Hex(&base.0);
     let (cmd_id, run_seq) = native.jobs.next_run_id();
     let run_key = format_scratch(alloc, format_args!("{key_hex}-{cmd_id}-{run_seq}"));
     let work_root = subdir_for_abs(native.fs_root, native.work).map_err(|e| NativeUnitError::Files {
@@ -1932,7 +1938,7 @@ fn certify_member_reads_in<'a>(input: CertifyInput<'a, '_>) -> Option<GuardedVec
         let mut specs: GuardedVec<'a, ReadSpec<'a>> = GuardedVec::new();
 
         for same_path in candidates.chunk_by(|a, b| a.0.as_str() == b.0.as_str()) {
-            let rel_str = same_path[0].0.as_str();
+            let rel_str = same_path.first()?.0.as_str();
             match TreeRead::File.answer(input.tree, rel_str) {
                 Err(_) => {
                     cleanup_cert_dir(fs_root, &cert_out_dir);

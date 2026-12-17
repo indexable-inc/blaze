@@ -71,6 +71,8 @@ use blaze_sys::{
 
 #[cfg(unix)]
 const MAX_RPC_DOORBELL_BUF: usize = 64 * 1024;
+// Even a two-byte log entry grows into an owned read and possibly a refusal.
+const MAX_FACT_LOG_ENTRIES: usize = 65_536;
 #[cfg(unix)]
 const RPC_POLL_SLICE: Duration = Duration::from_millis(250);
 
@@ -350,11 +352,7 @@ fn read_child_file(path: &str, cap: usize) -> std::io::Result<std::vec::Vec<u8>>
     if meta.len() > cap as u64 {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
     }
-    let mut bytes = std::vec::Vec::new();
-    let mut input = file.take(meta.len().saturating_add(1));
-    input.read_to_end(&mut bytes)?;
-    crate::include_reads::verify_unchanged(&input, &meta)?;
-    Ok(bytes)
+    crate::include_reads::read_bytes(file, &meta)
 }
 
 #[cfg(unix)]
@@ -484,7 +482,10 @@ impl ProbeRpcServer {
         let req_wake = open_fifo_rw_nonblock(&req_fifo_path).map_err(files(&req_fifo_path))?;
 
         let token = rpc_token_for(&run.folder, &probes.id().0);
-        let timeout_ms = u64::try_from(deadline.as_millis().max(1)).unwrap_or(u64::MAX);
+        let timeout_ms = u64::try_from(deadline.as_millis().max(1)).map_err(|_| NativeFactsError::Files {
+            path: req_fifo_path.clone(),
+            why: "probe RPC timeout exceeds the wire format".to_owned(),
+        })?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_thread = Arc::clone(&shutdown);
         let host_owned = host.to_owned();
@@ -496,6 +497,14 @@ impl ProbeRpcServer {
             .spawn(move || -> Result<ProbeRpcReport, NativeFactsError> {
                 let clock = Monotonic::new();
                 let abs_deadline = Deadline::after(clock.now(), server_budget);
+                let check_deadline = || {
+                    if abs_deadline.passed(clock.now()) {
+                        return Err(NativeFactsError::Files {
+                            path: rpc_dir_thread.clone(), why: "probe RPC deadline exceeded".to_owned(),
+                        });
+                    }
+                    Ok(())
+                };
                 let mut report = ProbeRpcReport::default();
                 let mut pending: std::vec::Vec<u8> = std::vec::Vec::new();
                 let mut read_buf = [0u8; 4096];
@@ -503,9 +512,7 @@ impl ProbeRpcServer {
                 let mut handled = 0usize;
 
                 'outer: loop {
-                    if abs_deadline.passed(clock.now()) {
-                        break 'outer;
-                    }
+                    check_deadline()?;
                     let slice = Deadline::at(abs_deadline.get().min(clock.now().saturating_add(RPC_POLL_SLICE)));
                     let mut fds = [PollFd::new(Fd::new(req_file.as_raw_fd()), PollEvents::IN)];
                     match readable("native build-script probe RPC doorbell", &mut fds, Some(slice), &clock) {
@@ -529,10 +536,13 @@ impl ProbeRpcServer {
                                     });
                                     break 'outer;
                                 }
-                                pending.extend_from_slice(&read_buf[..n]);
+                                let chunk = read_buf.get(..n).ok_or_else(|| NativeFactsError::Files {
+                                    path: rpc_dir_thread.clone(), why: "invalid probe FIFO read length".to_owned(),
+                                })?;
+                                pending.extend_from_slice(chunk);
                             }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => check_deadline()?,
                             Err(error) => return Err(files(&rpc_dir_thread)(error)),
                         }
                     }
@@ -547,6 +557,7 @@ impl ProbeRpcServer {
                                 break 'outer;
                             }
                             Ok(Some((RpcDoorbell::Probe { token: msg_token, id }, consumed))) => {
+                                check_deadline()?;
                                 let id_owned = id.to_owned();
                                 pending.drain(..consumed);
                                 if msg_token != token {
@@ -700,6 +711,9 @@ pub fn reads_with_rpc(
     // prepare() creates an empty log even when no probe runs. A missing log is a failed
     // observation; interpreting it as an empty list would certify a run on missing evidence.
     let log = read_child_file(&path, fact_shim::MAX_RPC_REQ_BYTES).map_err(files(&path))?;
+    if log.iter().filter(|&&byte| byte == 0).nth(MAX_FACT_LOG_ENTRIES).is_some() {
+        return Err(NativeFactsError::Files { path, why: format!("fact log exceeds {MAX_FACT_LOG_ENTRIES} entries") });
+    }
     let entries = fact_shim::log_entries(&log, alloc).map_err(|error| NativeFactsError::Log { path: path.clone(), error })?;
     let mut asked = Asked::default();
     let mut saw_image = false;

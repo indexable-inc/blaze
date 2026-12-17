@@ -42,6 +42,9 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Default per-chunk read buffer when streaming archive or shelf member bytes for hashing.
 const HASH_BUF_BYTES: usize = 64 * 1024;
 
+// SHA-256 encodes the message length in bits in one u64.
+const MAX_SHA256_BYTES: u64 = u64::MAX / 8;
+
 /// Buffered write chunk size when writing a downloaded archive `.part` file.
 const WRITE_BUF_BYTES: usize = 256 * 1024;
 
@@ -60,6 +63,10 @@ const MAX_TAR_STDERR_BYTES: usize = 8 * 1024;
 /// Maximum symlink resolution hops allowed when extracting dangling symlink targets from a
 /// verified LLVM archive (rule 18).
 const MAX_SYMLINK_HOPS: usize = 8;
+
+// Bound the breadth of each staging walk as well as the number of extraction passes.
+const MAX_SHELF_ENTRIES: usize = 65_536;
+const MAX_SHELF_PATH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default `bin/clang.cfg` and `bin/clang++.cfg` content written onto a macOS shelf (D69/D112):
 /// selects the shelf's own `lld` linker (`ld64.lld`) instead of an ambient host linker.
@@ -506,6 +513,9 @@ impl ArchiveUnpacker for TarXzUnpacker {
         #[cfg(not(target_os = "macos"))]
         let tar_bin = "tar";
 
+        if members.len() > MAX_SHELF_ENTRIES {
+            return Err(std::format!("tar member count exceeds {MAX_SHELF_ENTRIES}"));
+        }
         let flavor = detect_tar_flavor(tar_bin);
         let mut effective_members = std::vec::Vec::with_capacity(members.len());
         let mut used_wildcard = false;
@@ -649,7 +659,9 @@ impl ArchiveFetcher for HttpArchiveFetcher<'_, '_> {
                     }
                 }
                 Some(blaze_http::Event::Body { bytes, .. }) => {
-                    got = got.saturating_add(bytes.len() as u64);
+                    let count = u64::try_from(bytes.len()).map_err(|err| err.to_string())?;
+                    got = got.checked_add(count)
+                        .ok_or_else(|| "archive progress byte count overflow".to_owned())?;
                     sink(&bytes)?;
                     if got >= last_reported.saturating_add(REPORT_STEP) {
                         if let Some(progress) = self.on_progress.as_deref_mut() {
@@ -874,8 +886,14 @@ fn download_verified_archive(
     let mut exceeded_size = false;
 
     let fetch_res = fetcher.fetch(url, max_size, &mut |chunk| {
+        let count = u64::try_from(chunk.len()).map_err(|err| err.to_string())?;
+        let Some(total) = got_size.checked_add(count).filter(|&n| n <= MAX_SHA256_BYTES) else {
+            let msg = "archive exceeds SHA-256 length limit".to_owned();
+            write_err = Some(msg.clone());
+            return Err(msg);
+        };
+        got_size = total;
         sha.update(chunk);
-        got_size = got_size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if got_size > max_size {
             exceeded_size = true;
             return Err(std::format!(
@@ -1203,6 +1221,9 @@ fn collect_dangling_symlinks(
         .map_err(|err| std::format!("resolving {}: {err}", stage_dir.display()))?;
     let mut dangling = std::vec::Vec::new();
     let mut dirs = std::vec![PathBuf::new()];
+    let mut entries_left = MAX_SHELF_ENTRIES;
+    let mut bytes_left = MAX_SHELF_PATH_BYTES;
+    let path_limit = || std::format!("staged clang paths exceed {MAX_SHELF_PATH_BYTES} bytes");
     while let Some(rel_dir) = dirs.pop() {
         let abs_dir = if rel_dir.as_os_str().is_empty() {
             stage_dir.to_path_buf()
@@ -1217,7 +1238,13 @@ fn collect_dangling_symlinks(
             let entry = entry.map_err(|err| {
                 std::format!("reading staged directory `{}`: {err}", abs_dir.display())
             })?;
-            names.push(entry.file_name());
+            entries_left = entries_left.checked_sub(1)
+                .ok_or_else(|| std::format!("staged clang shelf exceeds {MAX_SHELF_ENTRIES} entries"))?;
+            let name = entry.file_name();
+            bytes_left = bytes_left.checked_sub(rel_dir.as_os_str().len())
+                .and_then(|left| left.checked_sub(name.len() + 1))
+                .ok_or_else(path_limit)?;
+            names.push(name);
         }
         names.sort_unstable();
         for name in names {
@@ -1235,6 +1262,7 @@ fn collect_dangling_symlinks(
                     std::format!("reading symlink target `{}`: {err}", rel_path.display())
                 })?;
                 let target_rel = resolve_stage_symlink_target(&rel_path, &target)?;
+                bytes_left = bytes_left.checked_sub(target_rel.len()).ok_or_else(path_limit)?;
                 match fs::canonicalize(&abs_path) {
                     Ok(path) if path.starts_with(&root) => {}
                     Ok(path) => return Err(std::format!(
@@ -1280,8 +1308,12 @@ fn resolve_dangling_symlinks(
                 pairs.join(", ")
             ));
         }
+        let mut bytes_left = MAX_SHELF_PATH_BYTES;
         let mut archive_targets = std::vec::Vec::with_capacity(missing.len());
         for target_rel in missing {
+            bytes_left = bytes_left.checked_sub(archive_top.len())
+                .and_then(|left| left.checked_sub(target_rel.len() + 1))
+                .ok_or_else(|| std::format!("archive targets exceed {MAX_SHELF_PATH_BYTES} bytes"))?;
             if !requested.insert(target_rel.clone()) {
                 return Err(std::format!(
                     "symlink target `{target_rel}` remained missing after extraction from archive"
@@ -1677,18 +1709,22 @@ pub fn ensure_cross_sysroot_with(
 /// Streams a regular file and computes `(byte_len, sha256)`.
 fn hash_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
     let (file, meta) = crate::include_reads::open_artifact(path)?;
-    let mut file = file.take(meta.len().saturating_add(1));
+    if meta.len() > MAX_SHA256_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file exceeds SHA-256 length limit"));
+    }
+    let mut file = file.take(meta.len() + 1);
     let mut sha = blaze_sha256::Sha256::new();
     let mut buf = std::vec![0u8; HASH_BUF_BYTES];
-    let mut total: u64 = 0;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        sha.update(&buf[..n]);
-        total = total.saturating_add(n as u64);
+        if file.limit() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "file grew while hashing"));
+        }
+        sha.update(buf.get(..n).ok_or(io::ErrorKind::InvalidData)?);
     }
     crate::include_reads::verify_unchanged(&file, &meta)?;
-    Ok((total, sha.finish()))
+    Ok((meta.len(), sha.finish()))
 }

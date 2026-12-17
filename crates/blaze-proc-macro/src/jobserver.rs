@@ -240,7 +240,9 @@ impl Jobserver {
         if state.file.is_none() {
             return Err(JobserverError::Ended { path: self.fifo.clone(), why: "the command is over".to_owned() });
         }
-        state.running += 1;
+        state.running = state.running.checked_add(1).ok_or_else(|| {
+            io(&self.fifo, "lending the fifo")(IoError::new(ErrorKind::WouldBlock, "too many outstanding native runs"))
+        })?;
         Ok(Lent { server: self, ended: false })
     }
 
@@ -266,9 +268,15 @@ impl Jobserver {
         };
         // Every token blaze holds goes back: what was found, and what a child kept. More than
         // were made (a child that wrote what it never took) is cut back to the count.
-        // Below `tokens` (a `u32`) when anything is missing, so the narrowing is exact.
-        let kept = if found >= u64::from(self.tokens) { 0 } else { self.tokens - found as u32 };
-        state.restored += u64::from(kept);
+        let kept = u32::try_from(u64::from(self.tokens).saturating_sub(found)).map_err(|error| {
+            io(&self.fifo, "counting missing tokens")(IoError::new(ErrorKind::InvalidData, error))
+        })?;
+        let Some(restored) = state.restored.checked_add(u64::from(kept)) else {
+            let why = "restored token count overflow".to_owned();
+            state.broken = Some(why.clone());
+            return Err(JobserverError::Ended { path: self.fifo.clone(), why });
+        };
+        state.restored = restored;
         Ok(Returned { kept })
     }
 

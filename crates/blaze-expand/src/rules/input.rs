@@ -59,6 +59,7 @@ pub(crate) struct View<'c, 'f> {
     args: Option<&'c TokenStream<'c>>,
     input_start: u32,
     len: u32,
+    pub(super) depth: usize,
     positions: Guarded<'f, CapVec<Position>>,
     site: Edition,
     /// The parser's words of the window a fragment is parsed in, then [`Tokens::PAD`] words
@@ -95,7 +96,8 @@ impl<'c, 'f> View<'c, 'f> {
                 error: StreamError::TooLarge { table: Table::Tokens },
             });
         };
-        let input_start = (extra as u32).saturating_sub(1);
+        crate::limit::check_table::<Position>(0, len as usize, Table::Tokens)?;
+        let input_start = (len - crate::tokens::index(input.len())).saturating_sub(1);
         let row = Position { close: super::NONE, suffix: 1 };
         let mut positions = guard(CapVec::from_elem(row, len as usize), alloc);
         // Check the input first, even though the arguments precede it in the logical view.
@@ -115,7 +117,15 @@ impl<'c, 'f> View<'c, 'f> {
         }
         // Non-close tokens count once. Subtracting two suffixes counts any nested level.
         let mut suffix = 0;
+        let (mut depth, mut nesting) = (0usize, 0usize);
         for pos in positions.0.iter_mut().rev() {
+            // Reverse order opens a level at a close and leaves it at the paired open.
+            if pos.suffix == 0 {
+                nesting += 1;
+                depth = depth.max(nesting);
+            } else if pos.close != super::NONE {
+                nesting -= 1;
+            }
             suffix += pos.suffix;
             pos.suffix = suffix;
         }
@@ -126,6 +136,7 @@ impl<'c, 'f> View<'c, 'f> {
             input_start,
             len,
             positions,
+            depth,
             site: call.site.edition,
             window: guard(CapVec::new(), alloc),
         })
@@ -182,7 +193,8 @@ impl<'c, 'f> View<'c, 'f> {
     pub(crate) fn after_tree(&self, at: u32) -> u32 {
         match self.kind(at) {
             TokenKind::Open(_) => self.close_of(at) + 1,
-            _ => at + 1,
+            TokenKind::Ident { .. } | TokenKind::Literal { .. }
+            | TokenKind::Punct { .. } | TokenKind::Close(_) => at + 1,
         }
     }
 
@@ -238,7 +250,8 @@ impl<'c, 'f> View<'c, 'f> {
     pub(crate) fn char(&self, at: u32) -> Option<char> {
         match self.kind(at) {
             TokenKind::Punct { char, .. } => Some(char),
-            _ => None,
+            TokenKind::Ident { .. } | TokenKind::Literal { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_) => None,
         }
     }
 
@@ -248,7 +261,7 @@ impl<'c, 'f> View<'c, 'f> {
         match first {
             First::Any => true,
             First::Empty => top.is_empty(),
-            _ if top.is_empty() => false,
+            First::Crate | First::Group(_) | First::Token(_) if top.is_empty() => false,
             First::Crate => {
                 matches!(self.kind(0), TokenKind::Ident { .. }) && self.bytes(0) == b"$crate"
             }
@@ -263,7 +276,11 @@ impl<'c, 'f> View<'c, 'f> {
                 (TokenKind::Punct { char: a, .. }, TokenKind::Punct { char: b, .. }) => a == b,
                 // An invisible group may hold what an earlier expansion matched.
                 (_, TokenKind::Open(Delim::Invisible)) => true,
-                _ => false,
+                (TokenKind::Open(_) | TokenKind::Close(_), _)
+                | (_, TokenKind::Close(_) | TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace))
+                | (TokenKind::Ident { .. }, TokenKind::Literal { .. } | TokenKind::Punct { .. })
+                | (TokenKind::Literal { .. }, TokenKind::Ident { .. } | TokenKind::Punct { .. })
+                | (TokenKind::Punct { .. }, TokenKind::Ident { .. } | TokenKind::Literal { .. }) => false,
             },
         }
     }
@@ -335,20 +352,30 @@ impl<'c, 'f> View<'c, 'f> {
                         PrefixEntryPoint::Expr | PrefixEntryPoint::Pat | PrefixEntryPoint::PatTop
                     )
             }
-            _ => false,
+            TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Punct { .. } => false,
         }
     }
 
     /// Parses a fragment of `entry` at the start of `level`: where the input goes on after it,
     /// and the first error, as mbe's `expect_fragment` gives them; and whether it [`Joins`].
+    #[cfg(test)]
     pub(crate) fn parse_fragment(
         &mut self,
         engine: &mut Engine<'_, '_, 'f>,
         entry: PrefixEntryPoint,
         level: Level,
     ) -> (u32, Option<CallError>, Joins) {
+        self.try_parse_fragment(engine, entry, level).expect("test fragment fits the matcher budget")
+    }
+
+    pub(super) fn try_parse_fragment(
+        &mut self,
+        engine: &mut Engine<'_, '_, 'f>,
+        entry: PrefixEntryPoint,
+        level: Level,
+    ) -> Result<(u32, Option<CallError>, Joins), super::Bound> {
         if self.one_token_fragment(entry, level) {
-            return (level.at + 1, None, Joins::No);
+            return Ok((level.at + 1, None, Joins::No));
         }
         // The parser reads the level's first tokens, a window doubled until it provably read
         // nothing past it: its position only moves forward, and it reads at most
@@ -384,6 +411,7 @@ impl<'c, 'f> View<'c, 'f> {
                 taken += 1;
             }
             let whole = end >= level.end;
+            engine.budget.charge(u64::from(end - start))?;
             self.make_window(start, end);
             let tokens = Tokens::new(&self.window.0, true);
             let tokens = if first_counts { tokens } else { tokens.without_first_fragment() };
@@ -443,7 +471,7 @@ impl<'c, 'f> View<'c, 'f> {
                 Step::Error { msg } => {
                     if error.is_none() {
                         let at = cursor.tree_origin(self);
-                        error = Some(CallError::Binding(at, engine.keep_text(msg)));
+                        error = Some(CallError::Binding(at, engine.keep_text(msg)?));
                     }
                 }
             }
@@ -459,7 +487,7 @@ impl<'c, 'f> View<'c, 'f> {
         while cursor.depth != 0 {
             cursor.bump_or_end(self);
         }
-        (cursor.at, error, joins)
+        Ok((cursor.at, error, joins))
     }
 }
 

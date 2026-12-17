@@ -31,12 +31,13 @@ pub(crate) fn plan_clap(
     }
     let legacy_errors = version.is_some_and(|version| version < (4, 5, 47));
     match (macro_name, adt.kind) {
-        ("Parser", _) | ("Args", AdtKind::Struct) | ("Subcommand", AdtKind::Enum) => {
+        ("Parser", AdtKind::Struct | AdtKind::Enum)
+        | ("Args", AdtKind::Struct) | ("Subcommand", AdtKind::Enum) => {
             command_impl(stream, &adt, macro_name == "Parser", legacy_errors)
         }
         ("ValueEnum", AdtKind::Enum) => value_enum(&adt),
-        ("Args" | "Subcommand" | "ValueEnum", _) => Err(Declined::Shape),
-        _ => Err(Declined::NotPatched),
+        ("Args", AdtKind::Enum) | ("Subcommand" | "ValueEnum", AdtKind::Struct) => Err(Declined::Shape),
+        (_, AdtKind::Struct | AdtKind::Enum) => Err(Declined::NotPatched),
     }
 }
 

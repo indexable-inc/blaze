@@ -11,6 +11,7 @@ use crate::{
     cx::{ExpandCx, HostError, Place, PlaceOf},
     error::{StreamError, Table},
     guarded::{Guarded, GuardedVec, guard},
+    limit::check_table,
     tokens::{Edition, Mark, Sink, Text, TokenHygiene, TokenStream, Transparency, lex, text_range},
 };
 
@@ -258,11 +259,13 @@ impl<'a> Reads<'a> {
         subject: &str,
         answer: ReadAnswer,
     ) -> Result<(), StreamError> {
-        text_range(self.list.0.len(), 1, Table::Reads)?;
+        check_table::<Read>(self.list.0.len(), 1, Table::Reads)?;
+        check_table::<u8>(self.text.0.len(), subject.len(), Table::Reads)?;
         let range = text_range(self.text.0.len(), subject.len(), Table::Reads)?;
         with alloc = self.list.1 {
-            self.list.0.reserve(1);
-            self.text.0.extend_from_slice(subject.as_bytes());
+            let too_large = |_| StreamError::TooLarge { table: Table::Reads };
+            self.list.0.try_reserve(1).map_err(too_large)?;
+            self.text.0.try_extend_from_slice(subject.as_bytes()).map_err(too_large)?;
             self.list.0.push(Read { kind, subject: range, answer });
         }
         Ok(())
@@ -271,11 +274,12 @@ impl<'a> Reads<'a> {
     /// Appends `other`'s reads.
     pub fn extend(&mut self, other: &Reads<'_>) -> Result<(), StreamError> {
         // Validate and reserve both columns before publishing any rows.
-        text_range(self.list.0.len(), other.list.0.len(), Table::Reads)?;
-        text_range(self.text.0.len(), other.text.0.len(), Table::Reads)?;
+        check_table::<Read>(self.list.0.len(), other.list.0.len(), Table::Reads)?;
+        check_table::<u8>(self.text.0.len(), other.text.0.len(), Table::Reads)?;
         with alloc = self.list.1 {
-            self.list.0.reserve(other.list.0.len());
-            self.text.0.reserve(other.text.0.len());
+            let too_large = |_| StreamError::TooLarge { table: Table::Reads };
+            self.list.0.try_reserve(other.list.0.len()).map_err(too_large)?;
+            self.text.0.try_reserve(other.text.0.len()).map_err(too_large)?;
         }
         for read in other.list() {
             self.push(read.kind, other.subject(read), read.answer)?;
@@ -547,6 +551,7 @@ impl<'a> Expansion<'a> {
     }
 
     pub(crate) fn note(&mut self, text: &str) -> Result<Text, StreamError> {
+        self.notes.try_reserve(text.len(), Table::Notes)?;
         let range = text_range(self.notes.len(), text.len(), Table::Notes)?;
         self.notes.extend_from_slice(text.as_bytes());
         Ok(range)
@@ -557,19 +562,18 @@ impl<'a> Expansion<'a> {
         struct To<'v, 'a>(&'v mut GuardedVec<'a, u8>);
         impl fmt::Write for To<'_, '_> {
             fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.0.try_reserve(text.len(), Table::Notes).map_err(|_| fmt::Error)?;
                 self.0.extend_from_slice(text.as_bytes());
                 Ok(())
             }
         }
         let start = self.notes.len();
         let mut to = To(&mut self.notes);
-        fmt::Write::write_fmt(&mut to, format_args!("{value}"))
-            .expect("writing to a buffer does not fail");
-        let too_large = StreamError::TooLarge { table: Table::Notes };
-        let at = u32::try_from(start).map_err(|_| too_large)?;
-        let len = u32::try_from(self.notes.len() - start).map_err(|_| too_large)?;
-        at.checked_add(len).ok_or(too_large)?;
-        Ok(Text { at, len })
+        if fmt::Write::write_fmt(&mut to, format_args!("{value}")).is_err() {
+            self.notes.truncate(start);
+            return Err(StreamError::TooLarge { table: Table::Notes });
+        }
+        text_range(start, self.notes.len() - start, Table::Notes)
     }
 
     /// A note's text.

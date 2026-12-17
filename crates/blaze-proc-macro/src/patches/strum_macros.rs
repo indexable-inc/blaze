@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use blaze_expand::TokenStream;
 
 use crate::comptime_patch::{
-    AdtKind, Declined, FieldsShape, ParsedAdt, ParsedVariant, RawAttr, RenameRule, parse_adt,
+    AdtKind, Declined, FieldsShape, MAX_PATCH_BYTES, ParsedAdt, ParsedVariant, RawAttr, RenameRule, parse_adt,
     quote_str, unquote_str,
 };
 
@@ -200,10 +200,17 @@ pub(crate) fn plan_strum(stream: &TokenStream<'_>, macro_name: &str) -> Result<S
         names.push(names_for_variant);
     }
     if which == StrumMacro::EnumString {
+        // Each alias emits a separate arm, even on a single long-named variant.
+        // Allow two bytes per quoted byte and 128 for the guard and arm syntax.
+        let mut remaining = MAX_PATCH_BYTES;
         let mut exact = std::collections::BTreeSet::new();
-        for variant in names.iter().filter(|variant| !variant.ascii_case_insensitive) {
-            for serialization in &variant.serializations {
-                if !exact.insert(serialization) {
+        for (variant, aliases) in adt.variants.iter().zip(&names) {
+            for serialization in &aliases.serializations {
+                remaining = remaining.checked_sub(variant.name.len())
+                    .and_then(|n| n.checked_sub(128))
+                    .and_then(|n| n.checked_sub(serialization.len().checked_mul(2)?))
+                    .ok_or(Declined::Shape)?;
+                if !aliases.ascii_case_insensitive && !exact.insert(serialization) {
                     return Err(Declined::Attribute);
                 }
             }

@@ -161,7 +161,7 @@ impl<'x, 'a, C: ExpandCx> Recorder<'x, 'a, C> {
                 if let Some(value) = value {
                     atom.punct('=', Spacing::Alone, root)?;
                     let mut text = Buf::new_in(scratch);
-                    escape_str(value, &mut text);
+                    escape_str(value, &mut text)?;
                     atom.literal(LitKind::Str, text.as_str(), 0, root)?;
                 }
                 let outcome = cx.cfg(&atom)?;
@@ -477,7 +477,7 @@ pub fn include_target<'s, 'a>(
         match (bound.next(), ours.next()) {
             (None, _) => return Ok(GuardedVec::new(at)),
             (Some(want), Some(have)) if want == *have => {}
-            _ => return Err(outside),
+            (Some(_), Some(_) | None) => return Err(outside),
         }
     }
 }

@@ -26,7 +26,7 @@ use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_tokens::{OpenError, Tokens};
 
 use crate::{
-    error::StreamError,
+    error::{StreamError, Table},
     token_record::{OriginMaps, TokenRecordError},
     expansion::{
         Diagnostic, Expansion, Hole, HoleOf, IncludeFailure, NestedCall, NestedKind, TokenOrigin,
@@ -666,7 +666,7 @@ impl<'b> Col<'b> {
 
     fn usize(&mut self) -> Result<usize, RecordError> {
         let value = self.u32()?;
-        Ok(usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on"))
+        usize::try_from(value).map_err(|_| self.bad("a length past usize::MAX"))
     }
 
     /// The column read to its end, as every column is.
@@ -802,6 +802,11 @@ impl<'a> Expansion<'a> {
         let mut exp = Expansion::new_in(alloc);
         let len = tokens.len();
         exp.tokens = tokens;
+        if r.col(RecordColumn::Origins).bytes.len() < len {
+            return Err(r.col(RecordColumn::Origins).bad("fewer origins than tokens"));
+        }
+        exp.origins.try_reserve(len, Table::Tokens)
+            .map_err(|error| RecordError::Stream { column: RecordColumn::Origins, error })?;
         for _ in 0..len {
             let origins = r.col(RecordColumn::Origins);
             let word = origins.u64()?;
@@ -821,6 +826,7 @@ impl<'a> Expansion<'a> {
             }
         };
         let nested = r.col(RecordColumn::Nested);
+        let mut previous_end = 0;
         while nested.more() {
             let kind = match nested.byte()? {
                 0 => NestedKind::FnLike,
@@ -834,12 +840,15 @@ impl<'a> Expansion<'a> {
                 _ => return Err(nested.bad("a nested call's path of no scope")),
             };
             let path = range(nested)?;
+            if path.start < previous_end || path.start == path.end {
+                return Err(nested.bad("empty or overlapping nested call path"));
+            }
             let name = match nested.u32()? {
                 0 => None,
                 name => Some(token_at(&*nested, name - 1)?),
             };
             let args = range(nested)?;
-            if args.end - args.start < 2 {
+            if args.start < path.end || args.end - args.start < 2 {
                 return Err(nested.bad("a nested call's arguments without their delimiters"));
             }
             let params = match nested.byte()? {
@@ -847,20 +856,44 @@ impl<'a> Expansion<'a> {
                 1 => Some(range(nested)?),
                 _ => return Err(nested.bad("a nested call's parameters neither absent nor given")),
             };
+            // Only examine disjoint ranges, even when a record repeats a group.
+            let group = |r: Range| exp.tokens.close_of(r.start as usize) == Some(r.end as usize - 1);
+            if let Some(params) = params {
+                if kind != NestedKind::Macro2 || params.start < path.end || params.end != args.start
+                    || params.end - params.start < 2
+                    || exp.tokens.tokens()[params.start as usize].kind != TokenKind::Open(Delim::Paren)
+                    || !group(params)
+                {
+                    return Err(nested.bad("invalid nested macro parameter group"));
+                }
+            }
+            if kind == NestedKind::Macro2 && exp.tokens.tokens()[args.start as usize].kind != TokenKind::Open(Delim::Brace) {
+                return Err(nested.bad("a nested macro body without braces"));
+            }
+            if !group(args) || (kind == NestedKind::FnLike) != name.is_none() {
+                return Err(nested.bad("invalid nested call group or name"));
+            }
+            previous_end = args.end;
             exp.nested.push(NestedCall { kind, path, name, args, params, scope });
         }
         let holes = r.col(RecordColumn::Holes);
         while holes.more() {
             let token = holes.u32()?;
             let token = token_at(&*holes, token)?;
+            if exp.holes.last().is_some_and(|previous| previous.token >= token) {
+                return Err(holes.bad("duplicate or out-of-order hole"));
+            }
             let of = HoleOf::from_byte(holes.byte()?).ok_or_else(|| holes.bad("a hole of no kind"))?;
             exp.holes.push(Hole { token, of });
         }
         read_reads(&mut r, &mut exp)?;
         let notes = r.col(RecordColumn::Notes);
-        exp.notes.extend_from_slice(notes.bytes);
-        notes.at = notes.bytes.len();
-        read_diagnostics(&mut r, &mut exp)?;
+        exp.notes.try_reserve(notes.bytes.len(), Table::Notes)
+            .map_err(|error| RecordError::Stream { column: RecordColumn::Notes, error })?;
+        let notes_len = notes.bytes.len();
+        let text = notes.str(notes_len)?;
+        exp.notes.extend_from_slice(text.as_bytes());
+        read_diagnostics(&mut r, &mut exp, text)?;
         exp.arm = r.col(RecordColumn::Arm).u32()?.checked_sub(1);
         for col in &r.columns {
             col.done()?;
@@ -893,6 +926,19 @@ fn read_tokens_in<'a>(
     r: &mut Reader<'_>,
 ) -> Result<TokenStream<'a>, RecordError> using alloc: Alloc<'a> {
     let mut stream = TokenStream::new_in(alloc);
+    let words = r.col(RecordColumn::Tokens).bytes;
+    if words.len() % 4 != 0 {
+        return Err(r.col(RecordColumn::Tokens).bad("a token entry cut off by the column's end"));
+    }
+    let count = words.len() / 4;
+    for column in [RecordColumn::TextLens, RecordColumn::Ctxs] {
+        let col = r.col(column);
+        if col.bytes.len() < count {
+            return Err(col.bad("fewer entries than tokens"));
+        }
+    }
+    stream.check_growth(count, r.col(RecordColumn::Text).bytes.len())
+        .map_err(|error| RecordError::Stream { column: RecordColumn::Tokens, error })?;
     let mut node_storage = guard(Vec::<Ctx>::new(), alloc);
     let nodes = &mut node_storage.0;
     let contexts = r.col(RecordColumn::Contexts);
@@ -930,11 +976,7 @@ fn read_tokens_in<'a>(
                 what: "a context the table already holds",
             });
         }
-        nodes.push(ctx);
-    }
-    let words = r.col(RecordColumn::Tokens).bytes;
-    if words.len() % 4 != 0 {
-        return Err(r.col(RecordColumn::Tokens).bad("a token entry cut off by the column's end"));
+        nodes.try_push(ctx).map_err(|_| contexts.bad("context table allocation failed"))?;
     }
     for word in words.chunks_exact(4) {
         let entries = r.col(RecordColumn::Tokens);
@@ -1007,8 +1049,8 @@ fn read_reads(
 fn read_diagnostics(
     r: &mut Reader<'_>,
     exp: &mut Expansion<'_>,
+    notes: &str,
 ) -> Result<(), RecordError> {
-    let notes = &exp.notes;
     let col = r.col(RecordColumn::Diagnostics);
     // A text of the notes: a whole `str` of them, as `Text::of` reads it.
     let note = |col: &mut Col<'_>| -> Result<Text, RecordError> {
@@ -1017,9 +1059,9 @@ fn read_diagnostics(
         let len = col.u32()?;
         let end = (at as usize).checked_add(len as usize);
         let text = end.and_then(|end| notes.get(at as usize..end));
-        match text.map(core::str::from_utf8) {
-            Some(Ok(_)) => Ok(Text { at, len }),
-            _ => Err(RecordError::Invalid {
+        match text {
+            Some(_) => Ok(Text { at, len }),
+            None => Err(RecordError::Invalid {
                 column: RecordColumn::Diagnostics,
                 at: start,
                 what: "a text that is not a str of the notes",
@@ -1040,6 +1082,8 @@ fn read_diagnostics(
         }
     };
     while col.more() {
+        exp.diagnostics.try_reserve(1, Table::Notes)
+            .map_err(|error| RecordError::Stream { column: RecordColumn::Diagnostics, error })?;
         let diagnostic = match col.byte()? {
             0 => {
                 let rules = col.u32()?;

@@ -57,7 +57,7 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// How many positions the matcher may process, and template operations the transcriber may run,
 /// in one call, every arm and the error pass together: rule 18's bound. rustc has none; a call
 /// that passes it is refused, never cut short.
-const STEP_BOUND: u64 = 1 << 26;
+pub(crate) const STEP_BOUND: u64 = 1 << 26;
 
 /// How deep the input's groups may nest under the matcher, and the template's groups and
 /// repetitions under the transcriber.
@@ -131,7 +131,8 @@ impl<'d> Def<'d> {
     pub(crate) fn char(self, tok: DefTok) -> char {
         match self.kind(tok) {
             TokenKind::Punct { char, .. } => char,
-            _ => '\0',
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Open(_)
+            | TokenKind::Close(_) => '\0',
         }
     }
 
@@ -160,7 +161,7 @@ impl<'d> Def<'d> {
             match (na, nb) {
                 (None, None) => return true,
                 (Some(x), Some(y)) if x == y => {}
-                _ => return false,
+                (Some(_), Some(_) | None) | (None, Some(_)) => return false,
             }
         }
     }
@@ -460,6 +461,10 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
         def: def.content(),
         call: None,
     };
+    // Bound the close tables and the derived program columns before either is allocated.
+    crate::limit::check_table::<Op>(
+        body.len(), def.params().map_or(0, |params| params.len()), Table::Tokens,
+    )?;
     task(Tag::Expand, |frame| {
         let body_close = closes(body, Stream::Def, frame)?;
         let params_close = match def.params() {
@@ -481,7 +486,8 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
             (MacroKind::Macro2, Some(params)) => c.macro2_simple(params),
             // astlog-ignore: expand-hand-extent (the macro language: a `macro` item's rule separators)
             (MacroKind::Macro2, None) => c.rules(&[';', ',']),
-            _ => c.rules(&[';']),
+            (MacroKind::Rules | MacroKind::BuiltinFn(_) | MacroKind::BuiltinAttr(_)
+            | MacroKind::BuiltinDerive(_) | MacroKind::ProcMacro { .. }, _) => c.rules(&[';']),
         };
         match result {
             Ok(()) => Ok(()),
@@ -614,7 +620,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let tok = c.tok();
         c.at = match kind {
             TokenKind::Open(_) => c.src.close[c.at as usize] + 1,
-            _ => c.at + 1,
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
+            | TokenKind::Close(_) => c.at + 1,
         };
         Some(tok)
     }
@@ -628,7 +635,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 let close = c.src.close[open as usize];
                 Some((tok, Cur { src: c.src, at: open + 1, end: close }))
             }
-            _ => None,
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
+            | TokenKind::Close(_) => None,
         }
     }
 
@@ -643,7 +651,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
     fn peek_ident(&self, c: Cur<'_>) -> Option<&'d str> {
         match self.kind(c)? {
             TokenKind::Ident { .. } => Some(self.text(c)),
-            _ => None,
+            TokenKind::Open(_) | TokenKind::Literal { .. } | TokenKind::Punct { .. }
+            | TokenKind::Close(_) => None,
         }
     }
 
@@ -652,7 +661,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let tok = self.next(c)?;
         match self.def.kind(tok) {
             TokenKind::Ident { .. } if underscore || self.def.text(tok) != "_" => Some(tok),
-            _ => None,
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_) => None,
         }
     }
 
@@ -724,7 +734,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 self.expect_group(c).ok_or(DefError::Message("expected `()`"))?;
                 (Style::Derive, None)
             }
-            _ => (Style::FnLike, None),
+            Some(_) | None => (Style::FnLike, None),
         };
         let subtree = DefError::Message("expected subtree");
         let (item_open, lhs) = self.expect_group(c).ok_or(subtree)?;
@@ -750,8 +760,11 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 // Move the args group before the item group, fixing the groups' ends.
                 let moved = self.scratch.0.len() - at;
                 self.scratch.0[item..].rotate_left(item_ops);
+                let item_ops = crate::tokens::index(item_ops);
+                let moved = crate::tokens::index(moved);
+                let start = crate::tokens::index(item);
                 for op in &mut self.scratch.0[item..] {
-                    shift_end(op, item_ops as u32, moved as u32, item as u32);
+                    shift_end(op, item_ops, moved, start);
                 }
             }
         }
@@ -878,7 +891,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 Op::Tok(tok) => {
                     self.program.columns.0.locs.push(match self.def.kind(tok) {
                         TokenKind::Literal { .. } => Loc::Literal(tok),
-                        _ => Loc::Ident(tok),
+                        TokenKind::Ident { .. } | TokenKind::Open(_) | TokenKind::Close(_)
+                        | TokenKind::Punct { .. } => Loc::Ident(tok),
                     });
                     top.at = at + 1;
                 }
@@ -1144,7 +1158,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                                 )
                                 .into()),
                             },
-                            _ => Err(DefError::Message("expected `$()` repetition or `${}` expression")
+                            Delim::Bracket | Delim::Invisible => Err(DefError::Message("expected `$()` repetition or `${}` expression")
                                 .into()),
                         }
                     }
@@ -1172,7 +1186,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                             Mode::Template => Ok(Next::Op(Op::Puncts { at: second_tok, len: 1 })),
                         }
                     }
-                    _ => {
+                    TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {
                         self.next(c);
                         Err(DefError::Message("expected ident").into())
                     }
@@ -1286,9 +1300,10 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 while !args.is_empty() {
                     let elem = match self.kind(args) {
                         Some(TokenKind::Literal { .. }) => {
-                            ConcatElem::Literal(self.next(&mut args).expect("peeked"))
+                            ConcatElem::Literal(self.next(&mut args)?)
                         }
-                        _ => {
+                        Some(TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_)
+                        | TokenKind::Close(_)) | None => {
                             let var =
                                 matches!(self.kind(args), Some(TokenKind::Punct { char: '$', .. }));
                             if var {
@@ -1341,7 +1356,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 // A depth past `u32::MAX` is one no repetition has, as one past `usize` would be.
                 Some(digits.parse::<u32>().unwrap_or(u32::MAX))
             }
-            _ => None,
+            TokenKind::Literal { .. } | TokenKind::Ident { .. } | TokenKind::Punct { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_) => None,
         }
     }
 }
@@ -1570,6 +1586,9 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         out: &mut Out<'_, '_>,
         mut view: input::View<'_, 'f>,
     ) -> Result<Result<(), ExpandError>, Bound> {
+        if view.depth > DEPTH_BOUND {
+            return Err(Bound(RulesLimit::Depth));
+        }
         if !self.program.dispatch.has(style) {
             let rules = crate::tokens::index(self.program.arms.len());
             return Ok(diagnose(out, CallError::NoMatchingRule(SITE), rules, self));
@@ -1737,12 +1756,14 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
     }
 
     /// Keeps a parser message for the error that names it.
-    pub(crate) fn keep_text(&mut self, text: &str) -> Msg {
+    pub(crate) fn keep_text(&mut self, text: &str) -> Result<Msg, Bound> {
+        // Every retained byte consumes fuel, so both offsets fit the u32 table.
+        self.budget.charge(text.len() as u64)?;
         let start = crate::tokens::index(self.parser_texts.0.len());
         with alloc = self.parser_texts.1 {
             self.parser_texts.0.extend_from_slice(text.as_bytes());
         }
-        Msg::Parser { start, len: crate::tokens::index(text.len()) }
+        Ok(Msg::Parser { start, len: crate::tokens::index(text.len()) })
     }
 }
 

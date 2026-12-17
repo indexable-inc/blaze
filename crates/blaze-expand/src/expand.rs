@@ -8,7 +8,7 @@ use crate::{
     cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, ProcCall, ProcDiagnostic},
     def::{BuiltinAttr, LocalInner, MacroDefinition, MacroKind, ProcKind},
     derive,
-    error::{ExpandError, Stream, Unbuilt},
+    error::{ExpandError, Stream, StreamError, Table, Unbuilt},
     expansion::{Diagnostic, Expanded, Expansion, TokenOrigin, PathScope},
     global_allocator, nested, rules,
     tokens::{Ctx, CtxNode, Delim, Spacing, Text, TokenKind, Transparency},
@@ -116,10 +116,12 @@ fn proc_macro(
     let call = ProcCall { kind, input: out.call.input(), attr_args: out.call.attr_args(), file, call_path };
     let produced = cx.run_proc_macro(out.def, call, out.alloc)?;
     let (tokens, origins) = (produced.tokens.len(), produced.origins.len());
+    let len = u32::try_from(produced.text.len())
+        .map_err(|_| StreamError::TooLarge { table: Table::Notes })?;
     if tokens != origins {
         return Err(ExpandError::ProcMacroOutput {
             tokens: crate::tokens::index(tokens),
-            origins: crate::tokens::index(origins),
+            origins: u32::try_from(origins).map_err(|_| StreamError::TooLarge { table: Table::Tokens })?,
         });
     }
     if let Some(token) = produced.tokens.unbalanced() {
@@ -130,11 +132,12 @@ fn proc_macro(
     for origin in produced.origins.iter() {
         proc_origin(out.call, *origin)?;
     }
-    out.exp.origins.reserve(tokens);
+    out.exp.diagnostics.try_reserve(produced.diagnostics.len(), Table::Notes)?;
+    out.exp.tokens.try_reserve(tokens, produced.tokens.text_table().len())?;
+    out.exp.origins.try_reserve(tokens, Table::Tokens)?;
     for (token, origin) in produced.tokens.tokens().iter().zip(produced.origins.iter()) {
         out.push(token.kind, produced.tokens.text_of(token), *origin)?;
     }
-    let len = crate::tokens::index(produced.text.len());
     let rebase = |out: &mut Out<'_, '_>, text: Text| -> Result<Text, ExpandError> {
         let s = text.get(&produced.text).ok_or(ExpandError::ProcMacroText { text, len })?;
         out.note(s)
@@ -191,6 +194,7 @@ impl<'a> Out<'_, 'a> {
         origin: TokenOrigin,
     ) -> Result<(), ExpandError> {
         let ctx = self.ctx_for(origin)?;
+        self.exp.origins.try_reserve(1, Table::Tokens)?;
         self.exp.tokens.push(kind, text, ctx)?;
         self.exp.origins.push(origin);
         Ok(())
@@ -206,6 +210,7 @@ impl<'a> Out<'_, 'a> {
         origin: TokenOrigin,
         ctx: Ctx,
     ) -> Result<(), ExpandError> {
+        self.exp.origins.try_reserve(1, Table::Tokens)?;
         self.exp.tokens.push_whole(kind, text, ctx)?;
         self.exp.origins.push(origin);
         Ok(())
@@ -269,7 +274,7 @@ impl<'a> Out<'_, 'a> {
                 Some(params) => (params, at),
                 None => return Err(ExpandError::ForeignOrigin { origin }),
             },
-            _ => return Ok(None),
+            TokenOrigin::Input(_) | TokenOrigin::AttrArgs(_) | TokenOrigin::Made(_) => return Ok(None),
         };
         let idx = usize::try_from(at).map_err(|_| ExpandError::ForeignOrigin { origin })?;
         let token = src.tokens().get(idx).ok_or(ExpandError::ForeignOrigin { origin })?;

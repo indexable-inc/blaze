@@ -129,7 +129,7 @@ pub(crate) fn tokens(view: &View<'_, '_>, from: u32, to: u32) -> u32 {
                 joined = false;
             }
             TokenKind::Close(_) => {}
-            kind => {
+            kind @ (TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }) => {
                 if !joined {
                     count += 1;
                 }
@@ -251,7 +251,8 @@ fn delimiter_descr(delim: Delim, closing: bool) -> &'static str {
 fn raw_of(kind: TokenKind) -> Raw {
     match kind {
         TokenKind::Ident { raw, .. } => raw,
-        _ => Raw::No,
+        TokenKind::Literal { .. } | TokenKind::Punct { .. }
+        | TokenKind::Open(_) | TokenKind::Close(_) => Raw::No,
     }
 }
 

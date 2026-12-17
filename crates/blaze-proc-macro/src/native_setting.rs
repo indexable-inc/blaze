@@ -41,6 +41,9 @@ use crate::native_unit::{NativeSetting, Rpaths, sdk_version};
 const SHELF_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::TOOLCHAIN.join("clang");
 const MAX_LINK_DEPTH: usize = 16;
 const MAX_DIR_DEPTH: usize = 64;
+// Charge every visited entry, including repeated walks through directory
+// aliases. A depth bound alone permits exponential expansion of a symlink DAG.
+const MAX_SYSROOT_ENTRIES: usize = 1 << 20;
 
 /// Where the pinned C toolchains are unpacked, under the home: one folder per archive digest.
 pub const SHELF_DIR: &str = SHELF_PATH.as_str();
@@ -425,14 +428,18 @@ fn read_bounded<'a>(path: &str) -> io::Result<Scratch<'a, u8>> using alloc: Allo
 }
 
 fn stream_file(file: fs::File, meta: &fs::Metadata, mut consume: impl FnMut(&[u8])) -> io::Result<()> {
-    let mut file = file.take(meta.len().saturating_add(1));
+    let limit = meta.len().checked_add(1).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    let mut file = file.take(limit);
     let mut buf = [0u8; 16 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             return crate::include_reads::verify_unchanged(&file, meta);
         }
-        consume(&buf[..n]);
+        if file.limit() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "SDK file grew while reading"));
+        }
+        consume(buf.get(..n).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?);
     }
 }
 
@@ -534,11 +541,13 @@ enum SysrootEntryKind {
 /// Unfiltered, deterministic listing of every direct entry in a granted sysroot directory (no
 /// `target`/`.git`/`.blaze` exclusions and including subdirectories/empty directories), sorted by
 /// entry name.
-fn list_sysroot_dir_unfiltered<'a>(dir: &str) -> io::Result<Scratch<'a, (Guarded<'a, CapString>, SysrootEntryKind)>>
+fn list_sysroot_dir_unfiltered<'a>(dir: &str, remaining: &mut usize) -> io::Result<Scratch<'a, (Guarded<'a, CapString>, SysrootEntryKind)>>
 using alloc: Alloc<'a> {
     let mut out = Scratch::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        *remaining = remaining.checked_sub(1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sysroot exceeds entry limit"))?;
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
@@ -616,22 +625,10 @@ fn compare_gcc_version(a: &str, b: &str) -> core::cmp::Ordering {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DirectSubdirIgnore {
-    Unreadable,
-}
-
-impl bstd::error::Why for DirectSubdirIgnore {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Unreadable => "direct-subdirs-unreadable: absent or unreadable sysroot probe directory yields no candidates",
-        }
-    }
-}
-
 /// Locates the highest host-architecture GCC runtime directory (`<base>/lib{,64}/gcc/<triple>/<ver>`)
 /// holding C/C++ runtime objects (`crtbegin*.o`, `libgcc.a`, `libstdc++.so*`).
-fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Option<Guarded<'a, CapString>> using alloc: Alloc<'a> {
+fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Result<Option<Guarded<'a, CapString>>, NativeSettingError<'a>> using alloc: Alloc<'a> {
+    let mut remaining = MAX_SYSROOT_ENTRIES;
     let mut best_ver: Option<Guarded<'a, CapString>> = None;
     let mut best_dir = None;
     for base in bases {
@@ -645,13 +642,8 @@ fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Option<Guarded<'a, 
                 if !stat_meta(parent.0.as_str()).is_ok_and(|m| m.is_dir()) {
                     continue;
                 }
-                let entries = match list_sysroot_dir_unfiltered(parent.0.as_str()) {
-                    Ok(entries) => entries,
-                    Err(err) => {
-                        bstd::error::ignored(err, DirectSubdirIgnore::Unreadable);
-                        continue;
-                    }
-                };
+                let entries = list_sysroot_dir_unfiltered(parent.0.as_str(), &mut remaining)
+                    .map_err(|error| NativeSettingError::NoSdk { path: GuardedString::from_str_in(parent.0.as_str(), alloc), error })?;
                 for (ver_s, kind) in entries.iter() {
                     if !matches!(kind, SysrootEntryKind::Dir | SysrootEntryKind::Link) {
                         continue;
@@ -681,7 +673,7 @@ fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Option<Guarded<'a, 
             }
         }
     }
-    best_dir
+    Ok(best_dir)
 }
 
 fn is_under_dir(path: &str, dir: &str) -> bool {
@@ -809,7 +801,8 @@ fn resolve_linux_sysroot_inner<'a>(
         sha.update(&[0]);
         let sdk_s = sdk.as_str();
         let extra_s = sdk_extra.as_deref();
-        let hash_dir = |sha: &mut blaze_sha256::Sha256,
+        let mut remaining = MAX_SYSROOT_ENTRIES;
+        let mut hash_dir = |sha: &mut blaze_sha256::Sha256,
                         root_dir: &str,
                         tag: &[u8],
                         known_lib: Option<&str>,
@@ -832,7 +825,7 @@ fn resolve_linux_sysroot_inner<'a>(
             stack.push((guard(CapString::new(), alloc), guard(CapString::from_str(root_real.0.as_str()), alloc), init_anc, 0, 0));
             sha.update(tag);
             while let Some((prefix, cur_dir, ancestors, link_depth, dir_depth)) = stack.pop() {
-                let listed = list_sysroot_dir_unfiltered(cur_dir.0.as_str()).map_err(|error| NativeSettingError::NoSdk {
+                let listed = list_sysroot_dir_unfiltered(cur_dir.0.as_str(), &mut remaining).map_err(|error| NativeSettingError::NoSdk {
                     path: GuardedString::from_str_in(cur_dir.0.as_str(), alloc),
                     error,
                 })?;
@@ -1038,7 +1031,7 @@ fn resolve_linux_sysroot_inner<'a>(
             }
             let gcc_bases: [&str; 2] = [sdk.as_str(), sysroot_prefix];
             let gcc_slice = if sysroot_prefix != sdk.as_str() { &gcc_bases[..] } else { &gcc_bases[..1] };
-            sdk_gcc_lib = find_fhs_gcc_dir(gcc_slice, arch.gcc_triples);
+            sdk_gcc_lib = find_fhs_gcc_dir(gcc_slice, arch.gcc_triples)?;
             if let Some(gcc_dir) = sdk_gcc_lib.as_ref() {
                 // Hash the entire granted GCC runtime directory (every regular file, symlink, and
                 // subdir) so Landlock (`sdk_extra_reads`) and `ShelfTree` (`/sdk-gcc` mount) match
@@ -1212,11 +1205,12 @@ fn hash_pinned_tree(
     dir: &str,
     depth: usize,
     exclude: Option<&str>,
+    remaining: &mut usize,
 ) -> io::Result<()> using alloc: Alloc<'_> {
     if depth > MAX_DIR_DEPTH {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "pinned sysroot exceeds directory depth limit"));
     }
-    let entries = list_sysroot_dir_unfiltered(dir)?;
+    let entries = list_sysroot_dir_unfiltered(dir, remaining)?;
     for (name, kind) in entries.iter() {
         if exclude == Some(name.0.as_str()) {
             continue;
@@ -1232,7 +1226,7 @@ fn hash_pinned_tree(
             }
             SysrootEntryKind::Dir => {
                 sha.update(b"D");
-                hash_pinned_tree(sha, root, path, depth + 1, None)?;
+                hash_pinned_tree(sha, root, path, depth + 1, None, remaining)?;
             }
             SysrootEntryKind::Link => {
                 if !fs::canonicalize(path)?.starts_with(root) {
@@ -1333,7 +1327,8 @@ fn pinned_tree_digest(path: &str, marker: &str, exclude: Option<&str>, alloc: Al
     sha.update(b"blaze pinned sysroot tree 2\0");
     sha.update(marker.as_bytes());
     sha.update(&[0]);
-    with alloc = alloc { hash_pinned_tree(&mut sha, &root, dir, 0, exclude) }?;
+    let mut remaining = MAX_SYSROOT_ENTRIES;
+    with alloc = alloc { hash_pinned_tree(&mut sha, &root, dir, 0, exclude, &mut remaining) }?;
     Ok(sha.finish())
 }
 
@@ -1517,6 +1512,12 @@ fn finish_native_setting<'a>(
         ),
         NativeSdk::Reused(linux) => {
             let own = |text: &str| GuardedString::from_str_in(text, alloc);
+            if linux.sdk_rpaths.len() > blaze_roots::MOST_ROOTS || linux.sdk_extra_reads.len() > blaze_roots::MOST_ROOTS {
+                return Err(NativeSettingError::NoSdk {
+                    path: own(linux.sdk),
+                    error: io::Error::new(io::ErrorKind::InvalidInput, "Linux sysroot paths exceed the mount limit"),
+                });
+            }
             let own_paths = |paths: &[&str]| {
                 let mut owned = GuardedVec::with_capacity_in(paths.len(), alloc);
                 owned.extend_from_iter(paths.iter().copied().map(own));

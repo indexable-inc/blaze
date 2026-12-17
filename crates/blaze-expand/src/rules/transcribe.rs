@@ -406,6 +406,12 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     scratch.stack.0[top].at = end;
                     let ops = &program.ops[(at + 1) as usize..end as usize];
                     engine.budget.charge(u64::from(end - at))?;
+                    // Sizing visits every concat element even for a zero-length repeat.
+                    for op in ops {
+                        if let Op::Concat { len, .. } = op {
+                            engine.budget.charge(u64::from(*len))?;
+                        }
+                    }
                     let len = match repeat_len(bindings, &scratch.nesting.0, ops, &program.concat) {
                         Ok(n) => n,
                         Err(e) => return Ok(Ok(Some(e))),
@@ -479,13 +485,17 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         )))));
                     }
                     let alloc = scratch.stack.1;
-                    if let Err(error) = integer(scratch, out, count(bindings, binding, 0, depth, alloc)) {
+                    let value = with alloc = alloc {
+                        count(bindings, binding, depth, &mut engine.budget)?
+                    };
+                    if let Err(error) = integer(scratch, out, value) {
                         return Ok(Err(error));
                     }
                     None
                 }
                 Op::Concat { start, len, func } => {
-                    match concat(engine, view, bindings, scratch, out, start, len, func) {
+                    engine.budget.charge(u64::from(len))?;
+                    match concat(engine, view, bindings, scratch, out, start, len, func)? {
                         Ok(e) => e,
                         Err(error) => return Ok(Err(error)),
                     }
@@ -524,11 +534,11 @@ pub(crate) fn transcribe<'f, B: Copying>(
 }
 
 fn push_entry(scratch: &mut Scratch<'_>, entry: Entry) -> Result<(), Bound> {
-    scratch.push_stack(entry);
-    match scratch.stack.0.len() > DEPTH_BOUND {
-        true => Err(Bound(crate::error::RulesLimit::Depth)),
-        false => Ok(()),
+    if scratch.stack.0.len() >= DEPTH_BOUND {
+        return Err(Bound(crate::error::RulesLimit::Depth));
     }
+    scratch.push_stack(entry);
+    Ok(())
 }
 
 enum Run<N> {
@@ -592,7 +602,10 @@ fn repeat_run<B: Values>(
     };
     let frag = |idx: u32| match bindings.kind(bindings.child(node, idx)) {
         NodeKind::Fragment(Fragment::Tokens { toks, .. }) => toks,
-        other => unreachable!("`tt_run` checked every iteration's value, found {other:?}"),
+        NodeKind::Empty | NodeKind::Nested(_) | NodeKind::Missing(_)
+        | NodeKind::Fragment(Fragment::Empty | Fragment::Expr(_) | Fragment::Path(_) | Fragment::Ty(_)) => {
+            unreachable!("`tt_run` checked every iteration's value")
+        }
     };
     join_prev(out, view.origin(frag(0).at));
     Ok(copy::copy_frags(out, view, len, frag, true, |out, origin, key| {
@@ -640,43 +653,45 @@ fn integer(scratch: &mut Scratch<'_>, out: &mut Out<'_, '_>, value: u32) -> Resu
 }
 
 /// `${count(..)}` of a binding at `depth`.
-fn count<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32, alloc: Alloc<'_>) -> u32 {
-    with alloc = alloc {
-        count_in(bindings, binding, depth, max)
-    }
-}
-
-fn count_in<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32) -> u32 using alloc: Alloc<'_> {
+fn count<B: Values>(
+    bindings: &B,
+    binding: B::Node,
+    max: u32,
+    budget: &mut super::Budget,
+) -> Result<u32, Bound> using alloc: Alloc<'_> {
     let mut storage = guard(CapVec::<(B::Node, u32, u32, u32)>::new(), alloc);
     let stack = &mut storage.0;
     let mut total = 0u32;
     match bindings.kind(binding) {
-        NodeKind::Nested(len) => match depth == max {
-            true => return len,
-            false => stack.push((binding, depth, 0, len)),
+        NodeKind::Nested(len) => match max == 0 {
+            true => return Ok(len),
+            false => stack.push((binding, 0, 0, len)),
         },
-        NodeKind::Empty => return 0,
-        NodeKind::Fragment(_) | NodeKind::Missing(_) => return 1,
+        NodeKind::Empty => return Ok(0),
+        NodeKind::Fragment(_) | NodeKind::Missing(_) => return Ok(1),
     }
     while let Some((node, d, idx, len)) = stack.last_mut() {
         if *idx >= *len {
             stack.pop();
             continue;
         }
+        budget.step()?;
         let cur = *idx;
         *idx = cur + 1;
         let child = bindings.child(*node, cur);
         let next_d = *d + 1;
         match bindings.kind(child) {
             NodeKind::Nested(n) => match next_d == max {
-                true => total += n,
+                true => total = total.checked_add(n).ok_or(Bound(crate::error::RulesLimit::Steps))?,
                 false => stack.push((child, next_d, 0, n)),
             },
             NodeKind::Empty => {}
-            NodeKind::Fragment(_) | NodeKind::Missing(_) => total += 1,
+            NodeKind::Fragment(_) | NodeKind::Missing(_) => {
+                total = total.checked_add(1).ok_or(Bound(crate::error::RulesLimit::Steps))?;
+            }
         }
     }
-    total
+    Ok(total)
 }
 
 fn too_many_optional() -> CallError {
@@ -904,7 +919,7 @@ fn var<B: Copying>(
 /// `${concat(..)}`: one identifier made at the expression.
 #[expect(clippy::too_many_arguments, reason = "the transcriber's state, passed as its parts")]
 fn concat<'f, B: Values>(
-    engine: &Engine<'_, '_, 'f>,
+    engine: &mut Engine<'_, '_, 'f>,
     view: &View<'_, '_>,
     bindings: &B,
     scratch: &mut Scratch<'f>,
@@ -912,15 +927,15 @@ fn concat<'f, B: Values>(
     start: u32,
     len: u32,
     func: DefTok,
-) -> Result<Option<CallError>, ExpandError> {
+) -> Result<Result<Option<CallError>, ExpandError>, Bound> {
     let def = engine.def;
     let mut err = None;
     let mut text = blaze_own::replace_linear(&mut scratch.text, Buf::new_in(Alloc::of(engine.frame)));
     text.clear();
     for &elem in &engine.program.concat[start as usize..(start + len) as usize] {
-        match elem {
-            ConcatElem::Ident(tok) => text.push_str(def.text(tok)),
-            ConcatElem::Literal(tok) => text.push_str(unsuffixed(def.kind(tok), def.text(tok))),
+        let piece = match elem {
+            ConcatElem::Ident(tok) => def.text(tok),
+            ConcatElem::Literal(tok) => unsuffixed(def.kind(tok), def.text(tok)),
             ConcatElem::Var { binder, name } => {
                 let value = match get_fragment(bindings, &scratch.nesting.0, binder, name) {
                     Ok(value) => value,
@@ -953,18 +968,22 @@ fn concat<'f, B: Values>(
                     Value::Fragment(_) => None,
                 };
                 match single {
-                    Some((TokenKind::Ident { .. }, s)) => text.push_str(s),
-                    Some((kind @ TokenKind::Literal { .. }, s)) => text.push_str(unsuffixed(kind, s)),
+                    Some((TokenKind::Ident { .. }, s)) => s,
+                    Some((kind @ TokenKind::Literal { .. }, s)) => unsuffixed(kind, s),
                     Some((TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Punct { .. }, _))
                     | None => {
                         let msg = Msg::Static(
                             "metavariables of `${concat(..)}` must be of type `ident`, `literal` or `tt`",
                         );
                         err = err.or(Some(CallError::Binding(name.origin(), msg)));
+                        continue;
                     }
                 }
             }
-        }
+        };
+        // One reference can append a large captured token on every iteration.
+        engine.budget.charge(piece.len() as u64)?;
+        text.push_str(piece);
     }
     // Composition can cross element boundaries (e.g. two Hangul jamo).
     let mut normalized = Buf::new_in(Alloc::of(engine.frame));
@@ -981,8 +1000,7 @@ fn concat<'f, B: Values>(
     let kind = TokenKind::Ident { raw, spacing: Spacing::Alone };
     let result = push(scratch, out, kind, WholeText::of(s), func.origin());
     scratch.text = text;
-    result?;
-    Ok(err)
+    Ok(result.map(|()| err))
 }
 
 /// A literal's text without its suffix.

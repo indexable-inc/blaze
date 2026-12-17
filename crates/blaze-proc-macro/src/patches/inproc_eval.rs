@@ -258,7 +258,7 @@ impl<'a, H: Host> Machine<'a, H> {
         match expr {
             Expr::Checked(index, inner) => {
                 let value = self.eval(inner, scope)?;
-                self.checked[*index] = true;
+                *self.checked.get_mut(*index).ok_or(BailReason::Syntax)? = true;
                 Ok(value)
             }
             Expr::Unit => Ok(V::Unit),
@@ -351,6 +351,7 @@ impl<'a, H: Host> Machine<'a, H> {
                 let line = self.format(fmt.string()?, rest, scope)?;
                 if name == "format!" { return Ok(V::text(line)); }
                 if !line.starts_with("cargo:") { return Err(BailReason::Output.into()); }
+                self.charge(1)?; // trailing newline
                 self.stdout.push_str(&line);
                 self.stdout.push('\n');
                 return Ok(V::Unit);
@@ -506,9 +507,8 @@ impl<'a, H: Host> Machine<'a, H> {
         let mut args = args.iter();
         let mut chars = fmt.chars().peekable();
         while let Some(ch) = chars.next() {
-            if !matches!(ch, '{' | '}') {
-                out.push(ch);
-            } else if chars.next_if_eq(&ch).is_some() {
+            if !matches!(ch, '{' | '}') || chars.next_if_eq(&ch).is_some() {
+                self.charge(ch.len_utf8())?;
                 out.push(ch);
             } else if ch == '{' {
                 let mut key = String::new();
@@ -518,19 +518,28 @@ impl<'a, H: Host> Machine<'a, H> {
                     if !c.is_ascii_alphanumeric() && c != '_' { return Err(Unsupported); }
                     key.push(c);
                 }
-                let part = if key.is_empty() {
-                    args.next().ok_or(Unsupported)?.display()?
+                let named;
+                let value = if key.is_empty() {
+                    args.next().ok_or(Unsupported)?
                 } else {
-                    self.lookup(&key, scope)?.display()?
+                    named = self.lookup(&key, scope)?;
+                    &named
                 };
-                self.charge(part.len())?;
-                out.push_str(&part);
+                // Borrow text until both the substitution and output fit.
+                let scalar;
+                let part = if let V::Text(text) = value {
+                    text.as_ref()
+                } else {
+                    scalar = value.display()?;
+                    scalar.as_str()
+                };
+                self.charge(part.len().checked_mul(2).ok_or(Limit)?)?;
+                out.push_str(part);
             } else {
                 return Err(Unsupported);
             }
         }
         if args.next().is_some() { return Err(Unsupported); }
-        self.charge(out.len())?;
         Ok(out)
     }
 }

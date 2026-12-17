@@ -210,7 +210,7 @@ impl Tri {
         match (self, other) {
             (Tri::No, _) | (_, Tri::No) => Tri::No,
             (Tri::Yes, Tri::Yes) => Tri::Yes,
-            _ => Tri::Unknown,
+            (Tri::Unknown, Tri::Yes | Tri::Unknown) | (Tri::Yes, Tri::Unknown) => Tri::Unknown,
         }
     }
 }
@@ -223,7 +223,7 @@ impl Truth for Tri {
         match (self, other) {
             (Tri::Yes, _) | (_, Tri::Yes) => Tri::Yes,
             (Tri::No, Tri::No) => Tri::No,
-            _ => Tri::Unknown,
+            (Tri::Unknown, Tri::No | Tri::Unknown) | (Tri::No, Tri::Unknown) => Tri::Unknown,
         }
     }
     fn and(self, other: Tri) -> Tri {
@@ -398,7 +398,8 @@ fn predicate_in<V: Truth, E>(
                 pos += 3;
                 Some(atom(name, Some(value_buf.as_str())).map_err(CfgPredicateError::Atom)?)
             }
-            _ => {
+            (_, None | Some(TokenKind::Open(Delim::Brace | Delim::Bracket | Delim::Invisible)
+                | TokenKind::Close(_) | TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. })) => {
                 pos += 1;
                 Some(atom(name, None).map_err(CfgPredicateError::Atom)?)
             }
@@ -409,7 +410,7 @@ fn predicate_in<V: Truth, E>(
                 // The whole predicate: nothing may follow it.
                 return match (value, tok(pos)) {
                     (Some(v), None) => Ok(v),
-                    _ => Err(malformed(pos)),
+                    (None, _) | (Some(_), Some(_)) => Err(malformed(pos)),
                 };
             };
             if let Some(v) = value.take() {
@@ -433,7 +434,10 @@ fn predicate_in<V: Truth, E>(
                         }
                     }
                     Some(TokenKind::Close(Delim::Paren)) => {}
-                    _ => return Err(malformed(pos)),
+                    None | Some(TokenKind::Open(_) | TokenKind::Close(Delim::Brace | Delim::Bracket | Delim::Invisible)
+                        | TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }) => {
+                        return Err(malformed(pos));
+                    }
                 }
             }
             // At the group's `)`.
@@ -502,16 +506,33 @@ fn cfg_attr_metas_in<E>(
     let list = attr.tokens();
     let is_hash = matches!(list.first().map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. }));
     let is_bracket = matches!(list.get(1).map(|t| t.kind), Some(TokenKind::Open(Delim::Bracket)));
-    if !(is_hash && is_bracket && attr.close_of(1) == Some(list.len().wrapping_sub(1))) || attr.unbalanced().is_some() {
+    if !is_hash || !is_bracket {
         return Err(CfgAttrError::NotCfgAttr);
     }
     let index = |at: usize| u32::try_from(at).unwrap_or(u32::MAX);
+    // Validate once. Re-scanning every nested cfg_attr group would allocate
+    // a fresh delimiter stack for every suffix on the caller's arena.
+    let mut close = guard(CapVec::from_elem(u32::MAX, list.len()), alloc);
+    if attr.check_groups(|open, end| close.0[open as usize] = end).is_some()
+        || close.0[1] != index(list.len() - 1)
+    {
+        return Err(CfgAttrError::NotCfgAttr);
+    }
     // `name(..)` at `m`: the range inside its parentheses when `name` is `cfg_attr`.
     let cfg_attr_inside = |m: &Range<usize>| -> Option<Range<usize>> {
-        let r = attr.peel_invisible(m.clone());
+        let mut r = m.clone();
+        while r.len() >= 2 && list[r.start].kind == TokenKind::Open(Delim::Invisible)
+            && close.0[r.start] == index(r.end - 1)
+        {
+            r.start += 1;
+            r.end -= 1;
+        }
+        if r.len() < 3 {
+            return None;
+        }
         let is_name = matches!(list.get(r.start).map(|t| t.kind), Some(TokenKind::Ident { .. })) && attr.text_at(r.start) == "cfg_attr";
         let is_paren = matches!(list.get(r.start + 1).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren)));
-        (is_name && is_paren && attr.close_of(r.start + 1) == Some(r.end - 1)).then(|| r.start + 2..r.end - 1)
+        (is_name && is_paren && close.0[r.start + 1] == index(r.end - 1)).then(|| r.start + 2..r.end - 1)
     };
     let whole = 2..list.len() - 1;
     if cfg_attr_inside(&whole).is_none() {
@@ -530,18 +551,20 @@ fn cfg_attr_metas_in<E>(
         };
         // Its arguments, split at the commas outside any group.
         pieces.clear();
-        let (mut start, mut depth) = (inside.start, 0u32);
-        for at in inside.clone() {
+        let mut start = inside.start;
+        let mut at = start;
+        while at < inside.end {
             match list[at].kind {
-                TokenKind::Open(_) => depth += 1,
-                TokenKind::Close(_) => depth -= 1,
+                TokenKind::Open(_) => at = close.0[at] as usize,
+                TokenKind::Close(_) => return Err(CfgAttrError::NotCfgAttr),
                 // astlog-ignore: expand-hand-extent (LEFT: cfg_attr's metas by depth-0 commas; to move onto the MetaItem tree's CFG_ATTR_META with a CfgAttrError variant and blaze-ladder foreign_locals.rs in one batch)
-                TokenKind::Punct { char: ',', .. } if depth == 0 => {
+                TokenKind::Punct { char: ',', .. } => {
                     pieces.push(start..at);
                     start = at + 1;
                 }
                 TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } => {}
             }
+            at += 1;
         }
         pieces.push(start..inside.end);
         let predicate = pieces[0].clone();

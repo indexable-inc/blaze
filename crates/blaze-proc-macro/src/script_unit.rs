@@ -439,7 +439,9 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
                 let mut superset_uid: Option<UnitId> = None;
                 let mut superset_count: usize = 0;
                 for (i, u) in wg.units.iter().enumerate() {
-                    let Ok(uid_raw) = u32::try_from(i) else { continue };
+                    let uid_raw = u32::try_from(i).map_err(|_| DepsDigestError::Frame(bstd::mem::MemError::TooLarge {
+                        tag: bstd::mem::Tag::Other, what: "wasm build-script unit index", wanted: i,
+                    }))?;
                     let uid = UnitId(uid_raw);
                     if u.package != root.package
                         || u.kind != UnitKind::BuildScript
@@ -690,10 +692,18 @@ fn script_modules(
     text: &str,
     mut visit: impl FnMut(&Path, ScriptInput) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let parent = file.parent().expect("a package-relative script file");
-    let stem = file.file_stem().expect("a script file has a stem");
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid script path: {}", file.display()));
+    let parent = file.parent().ok_or_else(invalid)?;
+    let stem = file.file_stem().ok_or_else(invalid)?;
     let module_dir = if explicit_path_anchor || stem == "mod" { parent.to_owned() } else { parent.join(stem) };
-    let tokens: Vec<&str> = crate::server::source_tokens(text).collect();
+    // Dense punctuation expands to one fat pointer per byte. Limit the token
+    // table itself, independently of the bytes read from the file.
+    const MAX_TOKENS: usize = (64 << 20) / core::mem::size_of::<&str>();
+    let mut scanner = crate::server::source_tokens(text);
+    let tokens: Vec<&str> = scanner.by_ref().take(MAX_TOKENS).collect();
+    if scanner.next().is_some() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("too many script tokens in {}", file.display())));
+    }
     let mut rest = tokens.as_slice();
     // Includes can occur inside other macro arguments (e.g. println!).
     // Scan them once, independently of the declaration walk below.
@@ -750,6 +760,16 @@ fn script_modules(
     let mut dirs = vec![module_dir];
     let mut in_inline = false;
     let mut scopes = Vec::new();
+    // Outer inline scopes retain all their directories. A per-level cap alone
+    // permits quadratic growth with deeply nested declarations.
+    let mut path_bytes = 64usize << 20;
+    let mut child_dir = |base: &Path, name: &str| -> std::io::Result<PathBuf> {
+        let bytes = base.as_os_str().len().saturating_add(name.len()).saturating_add(1);
+        path_bytes = path_bytes.checked_sub(bytes).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("too many inline module path bytes in {}", file.display()))
+        })?;
+        Ok(base.join(name))
+    };
     while !rest.is_empty() {
         match rest {
             [ident, "!", "(" | "[" | "{", more @ ..]
@@ -804,7 +824,7 @@ fn script_modules(
                     for dir in &dirs {
                         let base = if in_inline { dir.as_path() } else { parent };
                         if rest[2] == "{" {
-                            children.push(base.join(&decoded));
+                            children.push(child_dir(base, &decoded)?);
                         } else {
                             visit(&base.join(&decoded), ScriptInput::Module { explicit: true })?;
                         }
@@ -813,7 +833,7 @@ fn script_modules(
                 if use_default {
                     for dir in &dirs {
                         if rest[2] == "{" {
-                            children.push(dir.join(name));
+                            children.push(child_dir(dir, name)?);
                         } else {
                             let sibling = (!in_inline && dir != parent).then_some(parent);
                             for base in std::iter::once(dir.as_path()).chain(sibling) {
@@ -916,7 +936,10 @@ fn digest_script(
     let package_dir = open_root(&package)?;
     // Keep local module aliases, but walk the resolved target from a pinned
     // directory. Reopening the absolute path could follow a substituted link.
-    let read_input = |full: &Path| -> std::io::Result<Vec<u8>> {
+    // Bound all materialized files, including aliases, before read_bytes grows
+    // its buffer. Scanned sources stay resident until the sorted hash pass.
+    let mut bytes_left = RunLimits::STANDARD.memory;
+    let mut read_input = |full: &Path| -> std::io::Result<Vec<u8>> {
         let relative = full.strip_prefix(&package).map_err(|_| {
             Error::new(ErrorKind::PermissionDenied, format!("script input outside package: {}", full.display()))
         })?;
@@ -925,11 +948,23 @@ fn digest_script(
             Error::new(ErrorKind::NotFound, format!("missing script input: {name}"))
         })?;
         let before = file.metadata()?;
+        bytes_left = bytes_left.checked_sub(before.len()).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidData, format!("script input byte limit exceeded at {name}"))
+        })?;
         read_bytes(file, &before)
     };
     let (root, canonical) = script_module_file(&package, Path::new(script_root))?.ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing script root: {}", package.join(script_root).display()))
     })?;
+    // Charge directory entries and probes before queueing them. Repeated
+    // declarations can enqueue the same file many times before it is popped.
+    let mut steps_left = 1_048_576usize;
+    let mut step = || -> std::io::Result<()> {
+        steps_left = steps_left.checked_sub(1).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidData, format!("script file walk limit exceeded for {script_root}"))
+        })?;
+        Ok(())
+    };
     let mut seen = std::collections::BTreeMap::<String, Option<String>>::new();
     let mut add_path = |rel: &str| {
         let norm = rel.trim_start_matches("./");
@@ -941,6 +976,7 @@ fn digest_script(
     add_path(&root);
     for entry in std::fs::read_dir(pkg_dir)? {
         let entry = entry?;
+        step()?;
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
         if (s.ends_with(".rs") || s.ends_with(".bl")) && entry.file_type()?.is_file() {
@@ -955,6 +991,7 @@ fn digest_script(
             let full_dir = pkg_dir.join(&dir_rel);
             for entry in std::fs::read_dir(&full_dir)? {
                 let entry = entry?;
+                step()?;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
                 let ft = entry.file_type()?;
                 if !in_package(name.as_bytes(), ft.is_dir(), InPackage::Beneath) {
@@ -979,8 +1016,8 @@ fn digest_script(
     let mut scanned = std::collections::BTreeSet::new();
     let mut checked = std::collections::BTreeSet::new();
     let mut pending = vec![Pending::Enter { rel: root, canonical, explicit_path_anchor: Some(true) }];
-    while let Some(step) = pending.pop() {
-        match step {
+    while let Some(next) = pending.pop() {
+        match next {
             Pending::Leave(canonical) => {
                 visited_canonical.remove(&canonical);
             }
@@ -1005,14 +1042,15 @@ fn digest_script(
                 let Some(explicit_path_anchor) = explicit_path_anchor else { continue };
                 if !visited_canonical.contains(&canonical) && scanned.insert((rel.clone(), explicit_path_anchor)) {
                     visited_canonical.insert(canonical.clone());
-                    if source.is_none() {
-                        *source = Some(String::from_utf8(read_input(&canonical)?).map_err(|error| {
+                    let text = match source {
+                        Some(text) => text,
+                        None => source.insert(String::from_utf8(read_input(&canonical)?).map_err(|error| {
                             Error::new(ErrorKind::InvalidData, format!("invalid UTF-8 in {rel}: {error}"))
-                        })?);
-                    }
+                        })?),
+                    };
                     pending.push(Pending::Leave(canonical));
-                    let text = source.as_deref().expect("script source loaded");
                     script_modules(Path::new(&rel), explicit_path_anchor, text, |candidate, input| {
+                        step()?;
                         let resolved = script_module_file(&package, candidate)?;
                         let explicit_path_anchor = match input {
                             ScriptInput::Module { explicit } => Some(explicit),
@@ -1120,6 +1158,7 @@ fn records(store: &Path) -> Result<Vec<(PathBuf, String)>, ModuleLookupError> {
         Err(error) => return Err(ModuleLookupError::List { folder, error }),
     };
     let mut found = Vec::new();
+    let mut bytes_left = RunLimits::STANDARD.memory;
     for entry in entries {
         let entry = entry.map_err(|error| ModuleLookupError::List { folder: folder.clone(), error })?;
         // Skip dot-prefixed entries (staging directories like `.tmp.*` or OS metadata like `.DS_Store`)
@@ -1131,7 +1170,19 @@ fn records(store: &Path) -> Result<Vec<(PathBuf, String)>, ModuleLookupError> {
             continue;
         }
         let path = entry.path().join("identity");
-        let identity = std::fs::read_to_string(&path).map_err(|error| ModuleLookupError::Identity { path, error })?;
+        let identity = (|| {
+            use crate::include_reads::{open_artifact, read_bytes};
+            use std::io::{Error, ErrorKind};
+            let (file, meta) = open_artifact(&path)?;
+            // Bound the identity like its include manifest, before reading any payload.
+            if meta.len() > 16 << 20 {
+                return Err(Error::new(ErrorKind::InvalidData, "build-script identity exceeds 16 MiB"));
+            }
+            bytes_left = bytes_left.checked_sub(meta.len()).ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, "build-script identity listing exceeds memory limit")
+            })?;
+            String::from_utf8(read_bytes(file, &meta)?).map_err(|error| Error::new(ErrorKind::InvalidData, error))
+        })().map_err(|error| ModuleLookupError::Identity { path, error })?;
         found.push((entry.path(), identity));
     }
     found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1286,7 +1337,8 @@ pub fn served(graph: &UnitGraph<'_>, script: UnitId) -> Option<UnitId> {
         if unit.build_script != Some(script) {
             continue;
         }
-        let id = UnitId(at as u32);
+        let Ok(raw) = u32::try_from(at) else { return None };
+        let id = UnitId(raw);
         if matches!(unit.kind, UnitKind::Lib | UnitKind::ProcMacro) {
             return Some(id);
         }
@@ -1596,29 +1648,28 @@ pub fn outputs_given<'a>(
 /// `links` (cargo: a package's `cargo::metadata` reaches the scripts of the packages that
 /// depend on it directly, as `DEP_<LINKS>_<KEY>`). Sorted by unit, each once.
 pub fn links_inputs<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitId, &'g str)> {
-    inputs_of(graph, served(graph, script))
+    inputs_of(graph, served(graph, script).and_then(|id| graph.units.get(id.index())))
 }
 
 // Same priority as served(), built once for a traversal of many scripts.
-fn served_index(graph: &UnitGraph<'_>) -> BTreeMap<UnitId, UnitId> {
+fn served_index<'g, 'u>(graph: &'g UnitGraph<'u>) -> BTreeMap<UnitId, &'g Unit<'u>> {
     let mut index = BTreeMap::new();
-    for (at, unit) in graph.units.iter().enumerate() {
+    for unit in graph.units.iter() {
         if let Some(script) = unit.build_script {
-            let id = UnitId(u32::try_from(at).expect("unit graph ids fit in u32"));
-            let current = index.entry(script).or_insert(id);
+            let current = index.entry(script).or_insert(unit);
             if matches!(unit.kind, UnitKind::Lib | UnitKind::ProcMacro)
-                && !matches!(graph.units[current.index()].kind, UnitKind::Lib | UnitKind::ProcMacro)
+                && !matches!(current.kind, UnitKind::Lib | UnitKind::ProcMacro)
             {
-                *current = id;
+                *current = unit;
             }
         }
     }
     index
 }
 
-fn inputs_of<'g>(graph: &'g UnitGraph<'_>, serves: Option<UnitId>) -> Vec<(UnitId, &'g str)> {
+fn inputs_of<'g>(graph: &'g UnitGraph<'_>, serves: Option<&Unit<'_>>) -> Vec<(UnitId, &'g str)> {
     let Some(serves) = serves else { return Vec::new() };
-    let mut inputs: Vec<(UnitId, &'g str)> = graph.units[serves.index()]
+    let mut inputs: Vec<(UnitId, &'g str)> = serves
         .deps
         .iter()
         .filter_map(|dep| {
@@ -1635,7 +1686,13 @@ fn inputs_of<'g>(graph: &'g UnitGraph<'_>, serves: Option<UnitId>) -> Vec<(UnitI
 /// [`links_inputs`]: a work list over those edges (Kahn's), ties by unit id, no recursion.
 /// A script left over is in a cycle, refused by name.
 pub fn links_order(graph: &UnitGraph<'_>) -> Result<Vec<UnitId>, UnitScriptError> {
-    let scripts: Vec<UnitId> = (0..graph.units.len() as u32).map(UnitId).filter(|id| graph.units[id.index()].kind == UnitKind::BuildScript).collect();
+    let mut scripts = Vec::new();
+    for (at, unit) in graph.units.iter().enumerate() {
+        if unit.kind == UnitKind::BuildScript {
+            let id = u32::try_from(at).map_err(|_| UnitScriptError::NotAScript { unit: UnitId(u32::MAX) })?;
+            scripts.push(UnitId(id));
+        }
+    }
     let index = served_index(graph);
     let inputs: Vec<Vec<UnitId>> = scripts.iter().map(|s| inputs_of(graph, index.get(s).copied()).into_iter().map(|(u, _)| u).collect()).collect();
     order_after(&scripts, &inputs).map_err(|at| UnitScriptError::LinksCycle { package: package(&graph.units[scripts[at].index()]) })

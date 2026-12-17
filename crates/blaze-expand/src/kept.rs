@@ -26,6 +26,7 @@ use blaze_own::{Alloc, Arena};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
+use blaze_format::zero_copy::align_up;
 use blaze_tokens::{OpenError, Tokens};
 
 use crate::{
@@ -141,7 +142,9 @@ impl<'a> Asked<'a> {
         let count = self.count.checked_add(1).ok_or(KeptError::TooLarge)?;
         with alloc = self.bytes.1 {
             let bytes = &mut self.bytes.0;
-            bytes.try_reserve(ATOM_HEAD + usize::from(name_len) + usize::from(value_len))
+            let additional = ATOM_HEAD + usize::from(name_len) + usize::from(value_len);
+            u32::try_from(bytes.len() + additional).map_err(|_| KeptError::TooLarge)?;
+            bytes.try_reserve(additional)
                 .map_err(|_| KeptError::OutOfMemory)?;
             bytes.extend_from_slice(&[u8::from(answer), u8::from(value.is_some())]);
             bytes.extend_from_slice(&name_len.to_le_bytes());
@@ -285,7 +288,7 @@ impl<'e> KeptEntry<'e> {
             *place = &bytes[at..end];
             at = end;
         }
-        let tokens_at = at.checked_next_multiple_of(TOKENS_ALIGN).ok_or(KeptError::TooLarge)?;
+        let tokens_at = align_up(at, TOKENS_ALIGN).map_err(|_| KeptError::TooLarge)?;
         let tokens_end = tokens_at.checked_add(u32_at(bytes, tokens_len_at)).ok_or(KeptError::TooLarge)?;
         if tokens_end > bytes.len() {
             return Err(KeptError::Short { what: "an entry's token record" });
@@ -346,10 +349,12 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
     let asked_len = u32::try_from(asked.bytes.0.len()).map_err(|_| KeptError::TooLarge)?;
     let tokens_len = u32::try_from(tokens.len()).map_err(|_| KeptError::TooLarge)?;
     let mut end = ENTRY_HEAD + asked.bytes.0.len() + COLUMNS * 4 + 4;
-    for column in &columns {
+    let mut lengths = [0u32; COLUMNS];
+    for (column, len) in columns.iter().zip(&mut lengths) {
+        *len = u32::try_from(column.0.len()).map_err(|_| KeptError::TooLarge)?;
         end = end.checked_add(column.0.len()).ok_or(KeptError::TooLarge)?;
     }
-    let tokens_at = end.checked_next_multiple_of(TOKENS_ALIGN).ok_or(KeptError::TooLarge)?;
+    let tokens_at = align_up(end, TOKENS_ALIGN).map_err(|_| KeptError::TooLarge)?;
     let total = tokens_at.checked_add(tokens.len()).ok_or(KeptError::TooLarge)?;
     with alloc = alloc {
         let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(|_| KeptError::OutOfMemory)?, alloc);
@@ -357,8 +362,7 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
         out.extend_from_slice(&asked.count.to_le_bytes());
         out.extend_from_slice(&asked_len.to_le_bytes());
         out.extend_from_slice(&asked.bytes.0);
-        for column in &columns {
-            let len = u32::try_from(column.0.len()).map_err(|_| KeptError::TooLarge)?;
+        for len in lengths {
             out.extend_from_slice(&len.to_le_bytes());
         }
         out.extend_from_slice(&tokens_len.to_le_bytes());

@@ -300,10 +300,14 @@ impl Area for FileArea<'_> {
     }
 
     fn read(&self, file: FileRef, into: &mut CapVec<u8>) -> Result<(), StoreFailed> using alloc: Alloc<'_> {
+        // Stored files can be larger, but an archive member is materialized in memory.
+        if file.len > FileLimits::DEFAULT.bytes {
+            return Err(StoreFailed);
+        }
         let mut opened = self.open(file)?;
         let len = usize::try_from(file.len).map_err(|_| StoreFailed)?;
         into.clear();
-        into.resize(len, 0);
+        into.try_resize(len, 0).map_err(|_| StoreFailed)?;
         opened.read_exact(into).map_err(|_| StoreFailed)?;
         // One byte more would be a file other than the one named.
         if opened.read(&mut [0u8; 1]).map_err(|_| StoreFailed)? != 0 || blaze_sha256::digest(into.as_slice()) != file.sha256 {
@@ -348,19 +352,20 @@ impl ReportParser for Depfile {
         let Some(colon) = text.windows(2).position(|w| w == b": ") else {
             return Err(Fault::Report(ReportError::Malformed { at: 0 }));
         };
-        let mut at = colon + 1;
-        while at < text.len() {
-            match text[at] {
-                b' ' | b'\t' | b'\n' | b'\r' => at += 1,
-                b'\\' if matches!(text.get(at + 1), Some(b'\n' | b'\r')) => at += 2,
+        let malformed = |at| Fault::Report(ReportError::Malformed { at });
+        let mut rest = text.get(colon + 1..).ok_or_else(|| malformed(0))?;
+        while !rest.is_empty() {
+            match rest {
+                [b' ' | b'\t' | b'\n' | b'\r', tail @ ..] | [b'\\', b'\n' | b'\r', tail @ ..] => rest = tail,
                 _ => {
-                    let end = text[at..].iter().position(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).map_or(text.len(), |n| at + n);
-                    let word = &text[at..end];
+                    let len = rest.iter().position(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).unwrap_or(rest.len());
+                    let (word, tail) = rest.split_at(len);
                     if let Some(bad) = word.iter().position(|b| matches!(b, b'\\' | b'$')) {
-                        return Err(Fault::Report(ReportError::Malformed { at: (at + bad) as u32 }));
+                        let at = u32::try_from(text.len() - rest.len() + bad).map_err(|_| malformed(u32::MAX))?;
+                        return Err(malformed(at));
                     }
                     each(word)?;
-                    at = end;
+                    rest = tail;
                 }
             }
         }
@@ -413,7 +418,8 @@ impl RootFiles for CFiles<'_> {
             return Err(refused(0));
         }
         into.clear();
-        into.resize(len as usize, 0);
+        let size = usize::try_from(len).map_err(|_| refused(TOO_LONG))?;
+        into.try_resize(size, 0).map_err(|_| Fault::OutOfMemory)?;
         let mut input = opened.take(len + 1);
         input.read_exact(into).map_err(|e| refused(os_code(&e)))?;
         if input.read(&mut [0; 1]).map_err(|e| refused(os_code(&e)))? != 0 {
@@ -502,8 +508,8 @@ impl<'s> ShelfClang<'s> {
         if arg.starts_with('/') {
             return self.host(arg);
         }
-        if let Some(flag) = PREFIX_MAPS.iter().find(|flag| arg.starts_with(**flag)) {
-            let (from, to) = arg[flag.len()..].split_once('=').unwrap_or((&arg[flag.len()..], ""));
+        if let Some((flag, value)) = PREFIX_MAPS.iter().find_map(|&flag| arg.strip_prefix(flag).map(|value| (flag, value))) {
+            let (from, to) = value.split_once('=').unwrap_or((value, ""));
             let mut out = guard(CapString::from_str(flag), alloc);
             if from.starts_with('/') {
                 let host = self.host(from)?;
@@ -528,9 +534,9 @@ impl<'s> ShelfClang<'s> {
             }
             return Ok(out);
         }
-        if let Some(flag) = JOINED.iter().find(|flag| arg.len() > flag.len() && arg.starts_with(**flag) && arg[flag.len()..].starts_with('/')) {
+        if let Some((flag, path)) = JOINED.iter().find_map(|&flag| arg.strip_prefix(flag).filter(|path| path.starts_with('/')).map(|path| (flag, path))) {
             let mut out = guard(CapString::from_str(flag), alloc);
-            out.0.push_str(self.host(&arg[flag.len()..])?.0.as_str());
+            out.0.push_str(self.host(path)?.0.as_str());
             return Ok(out);
         }
         Ok(guard(CapString::from_str(arg), alloc))
@@ -905,7 +911,8 @@ enum Jobs {
 fn jobs_of(lang: Lang, sysroot: Sysroot) -> Jobs {
     match (lang, sysroot) {
         (Lang::AsmCpp, Sysroot::LinuxHost | Sysroot::Pinned { .. }) => Jobs::PreprocessThenAssemble,
-        (Lang::AsmCpp, Sysroot::MacosSdk) | (Lang::C | Lang::Cxx | Lang::Asm, _) => Jobs::One,
+        (Lang::AsmCpp, Sysroot::MacosSdk)
+        | (Lang::C | Lang::Cxx | Lang::Asm, Sysroot::MacosSdk | Sysroot::LinuxHost | Sysroot::Pinned { .. }) => Jobs::One,
     }
 }
 
@@ -923,10 +930,10 @@ pub(super) fn replace_all<'a>(text: &str, from: &str, to: &str) -> Guarded<'a, C
     }
     let mut out = guard(CapString::new(), alloc);
     let mut rest = text;
-    while let Some(at) = rest.find(from) {
-        out.0.push_str(&rest[..at]);
+    while let Some((before, after)) = rest.split_once(from) {
+        out.0.push_str(before);
         out.0.push_str(to);
-        rest = &rest[at + from.len()..];
+        rest = after;
     }
     out.0.push_str(rest);
     out

@@ -214,6 +214,21 @@ pub(crate) fn filestat(filetype: Filetype, size: u64) -> Filestat {
     Filestat { dev: 0, ino: 0, filetype, nlink: 1, size, atim: 0, mtim: 0, ctim: 0 }
 }
 
+pub(crate) fn insert<T>(files: &mut Vec<Option<T>>, opened: T) -> Answer<u32> {
+    let slot = files.iter().position(Option::is_none).unwrap_or(files.len());
+    let Ok(index) = u32::try_from(slot) else { return Ok(Err(Errno::OVERFLOW)) };
+    let Some(fd) = index.checked_add(ROOT_FD + 1) else { return Ok(Err(Errno::OVERFLOW)) };
+    if let Some(empty) = files.get_mut(slot) {
+        *empty = Some(opened);
+    } else {
+        if files.try_reserve(1).is_err() {
+            return Ok(Err(Errno::NOMEM));
+        }
+        files.push(Some(opened));
+    }
+    Ok(Ok(fd))
+}
+
 pub(crate) fn slot_mut<T>(slots: &mut [Option<T>], fd: u32) -> Option<&mut Option<T>> {
     slots.get_mut(fd.checked_sub(ROOT_FD + 1)? as usize)
 }
@@ -233,10 +248,11 @@ pub(crate) fn read_bytes(bytes: &[u8], pos: &mut u64, into: &mut [u8]) -> Answer
 pub(crate) fn seek(pos: &mut u64, size: u64, offset: i64, whence: u32) -> Answer<u64> {
     let base = match whence {
         0 => 0,
-        1 => *pos as i64,
-        2 => size as i64,
+        1 => *pos,
+        2 => size,
         _ => return Ok(Err(Errno::INVAL)),
     };
+    let Ok(base) = i64::try_from(base) else { return Ok(Err(Errno::OVERFLOW)) };
     let Some(new) = base.checked_add(offset).filter(|it| *it >= 0) else { return Ok(Err(Errno::INVAL)) };
     *pos = new as u64;
     Ok(Ok(*pos))

@@ -102,6 +102,46 @@
         "crates/blaze-expand/src/record.rs",
         "crates/blaze-expand/src/kept.rs"
       ]
+    },
+    {
+      "lane": "H207",
+      "severity": "P1",
+      "summary": "Final Stage-0, wildcard, macro-bomb DoS, and panic-free sweep across blaze-expand",
+      "mechanism": "Enforced bounded per-table growth (64 MiB ceiling), fallible reservations/formatting, checked alignment roundings, narrowing conversions, UTF-8/slice bounds, recursive macro_rules!/attribute/repetition/output-size limits, and exhaustive finite-enum matching across 32 production files. Verified zero Stage-0 mblaze traps. Audited unsafe usage and kept #![forbid(unsafe_code)] off because 32 unsafe impl Portable declarations (external unsafe trait) and Checked::atoms constant-time UTF-8 reuse cannot be removed locally.",
+      "files": [
+        "crates/blaze-expand/src/adt.rs",
+        "crates/blaze-expand/src/atoms.rs",
+        "crates/blaze-expand/src/attr_path.rs",
+        "crates/blaze-expand/src/attr_value.rs",
+        "crates/blaze-expand/src/body.rs",
+        "crates/blaze-expand/src/builtin.rs",
+        "crates/blaze-expand/src/call.rs",
+        "crates/blaze-expand/src/cfg.rs",
+        "crates/blaze-expand/src/cx.rs",
+        "crates/blaze-expand/src/def.rs",
+        "crates/blaze-expand/src/derive.rs",
+        "crates/blaze-expand/src/error.rs",
+        "crates/blaze-expand/src/expand.rs",
+        "crates/blaze-expand/src/expansion.rs",
+        "crates/blaze-expand/src/extent.rs",
+        "crates/blaze-expand/src/failed.rs",
+        "crates/blaze-expand/src/guarded.rs",
+        "crates/blaze-expand/src/kept.rs",
+        "crates/blaze-expand/src/kept_set.rs",
+        "crates/blaze-expand/src/limit.rs",
+        "crates/blaze-expand/src/literal.rs",
+        "crates/blaze-expand/src/origin_column.rs",
+        "crates/blaze-expand/src/record.rs",
+        "crates/blaze-expand/src/rules/copy.rs",
+        "crates/blaze-expand/src/rules/failure.rs",
+        "crates/blaze-expand/src/rules/input.rs",
+        "crates/blaze-expand/src/rules/linear.rs",
+        "crates/blaze-expand/src/rules/matcher.rs",
+        "crates/blaze-expand/src/rules/mod.rs",
+        "crates/blaze-expand/src/rules/transcribe.rs",
+        "crates/blaze-expand/src/tokens.rs",
+        "crates/blaze-expand/src/writes.rs"
+      ]
     }
   ],
   "open": [],
@@ -113,6 +153,7 @@
   "conclusions": [
     "Macro literal suffix_len matching and committed-arm transcription fallthrough are fixed and oracle-tested (#3876).",
     "All 8 Wave-2 P0/P1 macro_rules, derive(Eq), lex_inside, Unicode canonical identifier, unbounded cfg(version), linear concat_bytes!, and cfg-attr removal bugs are fixed (#3882).",
-    "Cargo.lock already lists blaze-unicode for blaze-expand. H131 covers semantic names, lifetime spacing, stream origins, parser projection integrity and partial attribute rewrites. Regression cases await integration testing."
+    "Cargo.lock already lists blaze-unicode for blaze-expand. H131 covers semantic names, lifetime spacing, stream origins, parser projection integrity and partial attribute rewrites. Regression cases await integration testing.",
+    "H207 closed remaining Stage-0, finite-enum wildcard, unchecked alignment/cast, allocation/expansion-size DoS, and reachable panic paths across 32 production files; #![forbid(unsafe_code)] remains blocked by external unsafe trait Portable (32 impls) and Checked::atoms."
   ]
 }

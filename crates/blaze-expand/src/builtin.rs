@@ -15,10 +15,11 @@ use crate::{
     cfg::CfgPredicateError,
     cx::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, Place, PlaceOf, Recorder, RecorderOpts},
     def::BuiltinFn,
-    error::{ExpandError, Stream, Unbuilt},
+    error::{ExpandError, Stream, StreamError, Table, Unbuilt},
     expand::Out,
     expansion::{Diagnostic, Hole, HoleOf, IncludeFailure, NestedKind, Reads, TokenOrigin},
     extent::{After, ExtentError, ExtentWhy, Prefix, Tree, Words},
+    limit::check_table,
     literal::{self, Buf, LitError},
     nested,
     tokens::{Delim, Ident, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
@@ -124,7 +125,7 @@ impl Args<'_> {
     fn bracketed(&self, range: &core::ops::Range<usize>) -> Option<core::ops::Range<usize>> {
         let tokens = self.stream.tokens();
         let whole = range.len() >= 2
-            && tokens[range.start].kind == TokenKind::Open(Delim::Bracket)
+            && tokens.get(range.start)?.kind == TokenKind::Open(Delim::Bracket)
             && self.stream.close_of(range.start) == Some(range.end - 1);
         whole.then(|| range.start + 1..range.end - 1)
     }
@@ -144,31 +145,27 @@ impl Args<'_> {
 
     /// What one argument is, for the builtins that take literals.
     fn atom(&self, range: core::ops::Range<usize>) -> Atom<'_> {
-        let tokens = &self.stream.tokens()[range.clone()];
-        let literal = |at: usize, negative: bool| match self.stream.tokens()[at].kind {
-            TokenKind::Literal { kind, suffix_len, .. } => {
-                Atom::Lit { kind, text: self.stream.text_at(at), suffix_len, negative, at }
-            }
-            _ => Atom::Other { at },
+        let Some(tokens) = self.stream.tokens().get(range.clone()) else {
+            return Atom::Other { at: range.start };
         };
         match tokens {
             [token] => match token.kind {
-                TokenKind::Literal { .. } => literal(range.start, false),
+                TokenKind::Literal { kind, suffix_len, .. } => Atom::Lit {
+                    kind, text: self.stream.text_of(token), suffix_len, negative: false, at: range.start,
+                },
                 TokenKind::Ident { raw: Raw::No, .. } => match self.stream.text_of(token) {
                     "true" => Atom::Bool(true),
                     "false" => Atom::Bool(false),
                     _ => Atom::Other { at: range.start },
                 },
-                _ => Atom::Other { at: range.start },
+                TokenKind::Ident { raw: Raw::Yes, .. } | TokenKind::Punct { .. }
+                | TokenKind::Open(_) | TokenKind::Close(_) => Atom::Other { at: range.start },
             },
-            [minus, number]
-                if matches!(minus.kind, TokenKind::Punct { char: '-', .. })
-                    && matches!(
-                        number.kind,
-                        TokenKind::Literal { kind: LitKind::Integer | LitKind::Float, .. }
-                    ) =>
-            {
-                literal(range.start + 1, true)
+            [minus, number] if matches!(minus.kind, TokenKind::Punct { char: '-', .. }) => {
+                let TokenKind::Literal { kind: kind @ (LitKind::Integer | LitKind::Float), suffix_len, .. } = number.kind else {
+                    return Atom::Other { at: range.start };
+                };
+                Atom::Lit { kind, text: self.stream.text_of(number), suffix_len, negative: true, at: range.start + 1 }
             }
             _ => Atom::Other { at: range.start },
         }
@@ -215,8 +212,14 @@ fn eager<'a>(
     };
     let answers = call.eager.answers;
     let mut calls = guard(Vec::<crate::expansion::NestedCall>::new(), alloc);
+    let mut capacity = Ok(());
     nested::visit_calls(input, |nested| {
         if nested.kind == NestedKind::FnLike && nested.args.end as usize <= end {
+            let len = if answers.is_empty() { out.exp.nested.len() } else { calls.0.len() };
+            capacity = check_table::<crate::expansion::NestedCall>(len, 1, Table::Tokens);
+            if capacity.is_err() {
+                return;
+            }
             if answers.is_empty() {
                 out.exp.nested.push(nested);
             } else {
@@ -224,6 +227,7 @@ fn eager<'a>(
             }
         }
     });
+    capacity?;
     if answers.is_empty() {
         if !out.exp.nested.is_empty() {
             return Ok(Step::Needs);
@@ -248,6 +252,7 @@ fn eager<'a>(
         }
         let in_answer =
             |error| ExpandError::Stream { stream: Some(Stream::Answer(index(n))), error };
+        stream.check_growth(answer.len(), answer.text_table().len()).map_err(in_answer)?;
         for token in 0..answer.len() {
             stream.push_from(*answer, token).map_err(in_answer)?;
             from.0.push(TokenOrigin::Input(nested.path.start));
@@ -280,7 +285,12 @@ fn run_eager(
         BuiltinFn::CompileError => compile_error(args, out),
         BuiltinFn::FormatArgs | BuiltinFn::ConstFormatArgs => format_args(args, out, Newline::No),
         BuiltinFn::FormatArgsNl => format_args(args, out, Newline::Yes),
-        _ => unreachable!("`expand` sends only the eager builtins to `eager`"),
+        BuiltinFn::Stringify | BuiltinFn::Cfg | BuiltinFn::CfgSelect | BuiltinFn::Assert
+        | BuiltinFn::Line | BuiltinFn::Column | BuiltinFn::File | BuiltinFn::ModulePath
+        | BuiltinFn::Panic | BuiltinFn::Unreachable | BuiltinFn::PatternType | BuiltinFn::Asm
+        | BuiltinFn::GlobalAsm | BuiltinFn::NakedAsm | BuiltinFn::TraceMacros | BuiltinFn::LogSyntax => {
+            Err(ExpandError::NotBuilt { what: Unbuilt::BuiltinFn(which) })
+        }
     }
 }
 
@@ -350,7 +360,7 @@ fn push_str_literal(
     value: &str,
 ) -> Result<(), ExpandError> {
     let mut text = Buf::new_in(out.alloc);
-    literal::escape_str(value, &mut text);
+    literal::escape_str(value, &mut text)?;
     let kind = TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
     out.made(kind, text.as_str(), MADE)
 }
@@ -396,7 +406,10 @@ fn concat(
                     return refuse(out, error.message(), Some(args.origin(at)));
                 }
             }
-            Atom::Bool(value_of) => value.push_str(if value_of { "true" } else { "false" }),
+            Atom::Bool(value_of) => {
+                let text = if value_of { "true" } else { "false" };
+                value.push_output(text)?;
+            }
             Atom::Other { at } => {
                 return refuse(out, "expected a literal", at_token(args, at));
             }
@@ -416,11 +429,8 @@ fn concat_bytes(
     }
 }
 
-// Escaping a byte takes up to four bytes in the stream's u32-sized text table.
-const MAX_CONCAT_BYTES: usize = (u32::MAX / 4) as usize;
-
 fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandError> using alloc: Alloc<'_> {
-    let mut value = guard(Vec::<u8>::new(), alloc);
+    let mut value = Buf::new_in(alloc);
     let words = Words::new(args.stream, alloc);
     // Syntax errors anywhere in the argument list take priority over the first
     // invalid byte. Consume each expression's tree while the parser has it.
@@ -431,12 +441,12 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
         }
         let range = args.stream.peel_invisible(piece);
         bytes = if args.bracketed(&range).is_some() {
-            with alloc = alloc { bytes_array(args, tree, range, &mut value.0) }
+            bytes_array(args, tree, range, &mut value)
         } else {
             match args.atom(range) {
                 Atom::Lit { kind, text, suffix_len, negative: false, at } => {
-                    let result = with alloc = alloc { literal::bytes_piece(kind, text, suffix_len, &mut value.0) };
-                    result.map_err(|error| (error.message(), Some(args.origin(at))))
+                    literal::bytes_piece(kind, text, suffix_len, &mut value)
+                        .map_err(|error| (error.message(), Some(args.origin(at))))
                 }
                 Atom::Lit { at, .. } | Atom::Other { at } => Err(("expected a byte literal", at_token(args, at))),
                 Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),
@@ -446,14 +456,9 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
     if let Err((message, at)) = parsed.map_err(|e| args_refused(args, e)).and(bytes) {
         return refuse(out, message, at);
     }
-    if value.0.len() > MAX_CONCAT_BYTES {
-        return Err(crate::error::StreamError::TooLarge { table: crate::error::Table::Text }.into());
-    }
-    let mut text = Buf::new_in(out.alloc);
-    literal::escape_bytes(&value.0, &mut text);
     let kind =
         TokenKind::Literal { kind: LitKind::ByteStr, suffix_len: 0, spacing: Spacing::Alone };
-    out.made(kind, text.as_str(), MADE)
+    out.made(kind, value.as_str(), MADE)
 }
 
 /// The bytes of the `concat_bytes!` array `[..]` that is all of `array`, appended to `value`;
@@ -463,8 +468,8 @@ fn bytes_array(
     args: &Args<'_>,
     tree: &Tree<'_>,
     array: core::ops::Range<usize>,
-    value: &mut Vec<u8>,
-) -> Result<(), (&'static str, Option<TokenOrigin>)> using alloc: Alloc<'_> {
+    value: &mut Buf<'_>,
+) -> Result<(), (&'static str, Option<TokenOrigin>)> {
     let element = |range: core::ops::Range<usize>| -> Result<u8, (&'static str, Option<TokenOrigin>)> {
         if args.bracketed(&range).is_some() {
             return Err(("cannot concatenate a doubly nested array", at_token(args, range.start)));
@@ -499,13 +504,20 @@ fn bytes_array(
             Atom::Lit { .. } | Atom::Bool(_) | Atom::Other { .. } => return Err(invalid),
         };
         let count = usize::try_from(count).map_err(|_| too_large)?;
-        // Reject impossible output sizes before materializing the repeat.
-        value.len().checked_add(count).filter(|&len| len <= MAX_CONCAT_BYTES).ok_or(too_large)?;
-        value.extend_from_iter(core::iter::repeat_n(byte, count));
+        // Charge the entire escaped repeat before materializing any copies.
+        let mut escaped = Buf::new_in(value.allocator());
+        literal::escape_bytes(&[byte], &mut escaped).map_err(|_| too_large)?;
+        let additional = count.checked_mul(escaped.len()).ok_or(too_large)?;
+        value.check_output(additional).map_err(|_| too_large)?;
+        for _ in 0..count {
+            value.push_str(escaped.as_str());
+        }
         return Ok(());
     }
     for range in elements {
-        value.push(element(range)?);
+        let at = range.start;
+        literal::escape_bytes(&[element(range)?], value)
+            .map_err(|_| ("the array is too large", at_token(args, at)))?;
     }
     Ok(())
 }
@@ -636,7 +648,7 @@ fn include(
         },
         Inclusion::Bytes => {
             let mut text = Buf::new_in(out.alloc);
-            literal::escape_bytes(bytes, &mut text);
+            literal::escape_bytes(bytes, &mut text)?;
             let kind = TokenKind::Literal {
                 kind: LitKind::ByteStr,
                 suffix_len: 0,
@@ -753,7 +765,8 @@ fn block_like(stream: &TokenStream<'_>, range: &core::ops::Range<usize>) -> bool
         Some(TokenKind::Ident { raw: Raw::No, .. }) => matches!(stream.text_at(range.start), "if" | "match" | "loop" | "while" | "for" | "unsafe"),
         // A label: its `'` (a lifetime is a joint `'` and an identifier).
         Some(TokenKind::Punct { char: '\'', .. }) => true,
-        _ => false,
+        Some(TokenKind::Ident { raw: Raw::Yes, .. } | TokenKind::Punct { .. } | TokenKind::Open(_)
+            | TokenKind::Close(_) | TokenKind::Literal { .. }) | None => false,
     };
     closes && opens
 }
@@ -778,7 +791,11 @@ fn cfg_select(
             let Some(token) = tokens.get(at) else { break None };
             match token.kind {
                 TokenKind::Open(_) => depth += 1,
-                TokenKind::Close(_) => depth -= 1,
+                TokenKind::Close(_) => {
+                    depth = depth.checked_sub(1).ok_or(ExpandError::Unbalanced {
+                        stream: Stream::Input, token: index(at),
+                    })?;
+                }
                 // A cfg predicate (`unix`, `any(..)`, `feature = ".."`) holds no `<` or `>`:
                 // the first `=>` outside its groups ends it, exactly.
                 TokenKind::Punct { char: '=', spacing: Spacing::Joint }
@@ -790,7 +807,7 @@ fn cfg_select(
                 {
                     break Some(at);
                 }
-                _ => {}
+                TokenKind::Punct { .. } | TokenKind::Ident { .. } | TokenKind::Literal { .. } => {}
             }
             at += 1;
         };
@@ -842,7 +859,8 @@ fn cfg_select(
             && match tokens[start].kind {
                 TokenKind::Ident { raw: Raw::No, .. } => input.text_at(start) == "_",
                 TokenKind::Punct { char: '_', .. } => true,
-                _ => false,
+                TokenKind::Ident { raw: Raw::Yes, .. } | TokenKind::Punct { .. }
+                | TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Literal { .. } => false,
             };
         let holds = if wildcard {
             true
@@ -911,11 +929,12 @@ fn format_args(
                 at,
             } => {
                 let mut with_newline = Buf::new_in(out.alloc);
-                match kind {
-                    LitKind::Str => with_newline.push_str(text),
-                    _ => literal::escape_str(text, &mut with_newline),
+                if kind == LitKind::Str {
+                    with_newline.push_output(text)?;
+                } else {
+                    literal::escape_str(text, &mut with_newline)?;
                 }
-                with_newline.push_str("\\n");
+                with_newline.push_output("\\n")?;
                 Some((first, at, with_newline))
             }
             Atom::Lit { at, .. } | Atom::Other { at } => {
@@ -1026,14 +1045,16 @@ pub(crate) fn stringified(
     for (at, token) in tokens.iter().enumerate() {
         let next = match token.kind {
             TokenKind::Close(delim) => {
-                let spaced = levels.0.pop().expect("the stream was checked balanced");
-                into.push_str(match (delim, spaced) {
+                let spaced = levels.0.pop().ok_or(ExpandError::Unbalanced {
+                    stream: Stream::Input, token: index(at),
+                })?;
+                into.push_output(match (delim, spaced) {
                     (Delim::Brace, true) => " }",
                     (Delim::Brace, false) => "}",
                     (Delim::Bracket, _) => "]",
                     (Delim::Paren, _) => ")",
                     (Delim::Invisible, _) => "",
-                });
+                })?;
                 prev = Some(Printed::Group { delim, joint: token.kind.spacing() != Spacing::Alone });
                 prev_joint_dot = false;
                 continue;
@@ -1067,19 +1088,19 @@ pub(crate) fn stringified(
             TokenKind::Literal { spacing, .. } => Printed::Literal { joint: spacing != Spacing::Alone },
         };
         if prev.is_some_and(|prev| prev.space_before(next)) {
-            into.push_char(' ');
+            into.push_output(" ")?;
         }
         match token.kind {
             TokenKind::Open(delim) => {
                 let empty = matches!(tokens.get(at + 1), Some(t) if matches!(t.kind, TokenKind::Close(_)));
                 let spaced = delim == Delim::Brace && !empty && token.kind.spacing() == Spacing::Alone;
-                into.push_str(match (delim, spaced) {
+                into.push_output(match (delim, spaced) {
                     (Delim::Brace, true) => "{ ",
                     (Delim::Brace, false) => "{",
                     (Delim::Bracket, _) => "[",
                     (Delim::Paren, _) => "(",
                     (Delim::Invisible, _) => "",
-                });
+                })?;
                 with alloc = alloc {
                     levels.0.push(spaced);
                 }
@@ -1087,20 +1108,23 @@ pub(crate) fn stringified(
                 prev_joint_dot = false;
                 continue;
             }
-            TokenKind::Punct { char, .. } => into.push_char(char),
+            TokenKind::Punct { char, .. } => {
+                into.check_output(char.len_utf8())?;
+                into.push_char(char);
+            }
             TokenKind::Ident { raw, .. } => {
                 if raw == Raw::Yes {
-                    into.push_str("r#");
+                    into.push_output("r#")?;
                 }
-                into.push_str(Ident(stream.text_of(token)).nfc(&mut scratch));
+                into.push_output(Ident(stream.text_of(token)).nfc(&mut scratch))?;
             }
             TokenKind::Literal { kind, suffix_len, .. } => {
                 let (body, suffix) = Ident::literal(stream.text_of(token), suffix_len);
                 crate::rules::write_literal(into, kind, body, 0)
-                    .expect("writing to a `Buf` does not fail");
-                into.push_str(suffix.nfc(&mut scratch));
+                    .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
+                into.push_output(suffix.nfc(&mut scratch))?;
             }
-            TokenKind::Close(_) => unreachable!("a close is written above"),
+            TokenKind::Close(_) => return Err(ExpandError::Unbalanced { stream: Stream::Input, token: index(at) }),
         }
         prev = Some(next);
         prev_joint_dot = matches!(token.kind, TokenKind::Punct { char: '.', spacing: Spacing::Joint });
@@ -1137,7 +1161,7 @@ impl Printed {
     fn punct(self) -> Option<char> {
         match self {
             Printed::Punct { char, .. } => Some(char),
-            _ => None,
+            Printed::Ident { .. } | Printed::Literal { .. } | Printed::Group { .. } => None,
         }
     }
 
@@ -1169,7 +1193,7 @@ impl Printed {
             ) => false,
             (Printed::Ident { keyword, .. }, Printed::Group { delim: Delim::Paren, .. }) => keyword,
             (_, Printed::Group { delim, .. }) if self.punct() == Some('#') => delim != Delim::Bracket,
-            _ => true,
+            (Printed::Ident { .. } | Printed::Literal { .. } | Printed::Group { .. } | Printed::Punct { .. }, _) => true,
         }
     }
 }
@@ -1246,7 +1270,7 @@ fn place(
         (Place::Number(value), true) => {
             let mut text = Buf::new_in(out.alloc);
             core::fmt::Write::write_fmt(&mut text, format_args!("{value}u32"))
-                .expect("a `Buf` takes any text");
+                .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
             let kind = TokenKind::Literal {
                 kind: LitKind::Integer,
                 suffix_len: 3,

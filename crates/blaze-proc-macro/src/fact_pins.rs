@@ -124,7 +124,7 @@ fn kernel_release<'a>() -> Result<Guarded<'a, CapString>, CommandPinsError<'a>> 
         .map_err(|errno| CommandPinsError::KernelRelease { error: std::io::Error::from_raw_os_error(i32::from(errno.raw())) })?;
     let mut bytes = Scratch::with_capacity(name.release.len());
     for &c in name.release.iter() {
-        let byte = c as u8;
+        let [byte] = c.to_ne_bytes();
         if byte == 0 {
             break;
         }
@@ -249,6 +249,10 @@ fn fact_now_pinned(subject: &str, pins: Option<&FactPins>) -> FactNow using allo
     let Some(pins) = pins else { return FactNow::NoPins };
     let mut args = Scratch::new();
     for line in lines {
+        // Replay cannot legitimately need more arguments than a spawn can carry.
+        if args.len() >= crate::spawn_route::MAX_ARGUMENTS as usize {
+            return FactNow::Answer(None);
+        }
         args.push(line);
     }
     let compiler_arg: [&str; 1];

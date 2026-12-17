@@ -59,7 +59,7 @@ pub enum StreamError {
     MalformedAttribute { token: u32 },
     /// A forced keyword cannot be represented by the plain/raw identifier bit.
     ForcedKeyword,
-    /// A table cannot represent an index or byte offset. For [`Table::Text`]
+    /// A table exceeds its size or index limit. For [`Table::Text`]
     /// this includes suffixes starting outside a literal or inside a UTF-8 character.
     TooLarge { table: Table },
     /// A context names no context of its stream: a parent not yet pushed, or a token's context
@@ -73,10 +73,10 @@ impl fmt::Display for StreamError {
             StreamError::MalformedAttribute { token } => write!(f, "malformed outer attribute at token {token}"),
             StreamError::ForcedKeyword => f.write_str("a forced keyword cannot be a single macro identifier"),
             StreamError::TooLarge { table: Table::Text } => {
-                f.write_str("token text exceeds the 32-bit offset limit or has an invalid literal suffix boundary")
+                f.write_str("token text exceeds its size limit or has an invalid literal suffix boundary")
             }
             StreamError::TooLarge { table } => {
-                write!(f, "the {table:?} table of a token stream passed 2^32 entries")
+                write!(f, "the {table:?} table exceeds its size limit")
             }
             StreamError::NoSuchContext { ctx } => {
                 write!(f, "the syntax context {ctx} is none of its token stream's contexts")

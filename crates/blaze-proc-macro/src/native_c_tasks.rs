@@ -226,7 +226,7 @@ fn compile_inputs(
 ) -> Result<ContentId, std::string::String> {
     let mut hash = blaze_ids::Hasher::new("native_c compile inputs");
     hash.part(reads);
-    let paths = reads.split(|byte| *byte == 0).filter(|read| !read.is_empty()).map(answer_text);
+    let paths = core::str::from_utf8(reads).map_err(|e| format!("invalid C input path: {e}"))?.split_terminator('\0');
     for (path, file) in paths.map(|path| (path, true)).chain(searched.iter().map(|&path| (path, false))) {
         let folder = match roots.root_of(path) {
             Some(GuestRoot::Package) => roots.package,
@@ -305,6 +305,13 @@ pub fn run_tasks<'a, 'b>(
 
     let plan = c_tasks::plan(outputs, &roots, demand, alloc).map_err(|why| TasksError::Task(TaskError::Plan { package, why }))?;
     let c_tasks::Plan { units, planned, archives, counts, trees: tree_requests } = plan;
+    let states = outputs.c_state_count() as usize;
+    if states > c_tasks::MOST_REQUESTS + 1 {
+        return Err(no_worker("too many recorded C request states"));
+    }
+    if sources.len() > blaze_roots::MOST_ROOTS {
+        return Err(no_worker("too many C source roots"));
+    }
 
     // Worker numbers, state numbers and tree keys can coincide across live runs.
     // Give each invocation exclusive ownership before any directory is cleared.
@@ -312,7 +319,9 @@ pub fn run_tasks<'a, 'b>(
         .map_err(|e| no_worker(crate::record::home_why_str(&e.why)))?;
     let mut cleanup = crate::native_unit::RunWorkGuard::with_world(setting.fs_root, work_root, alloc);
     static NEXT_RUN: AtomicUsize = AtomicUsize::new(0);
+    let mut attempts = 0..64;
     let work = loop {
+        attempts.next().ok_or_else(|| no_worker("all 64 C task work directories already exist"))?;
         let sequence = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         let name = format!("run-{}-{sequence}", std::process::id());
         let path = format!("{}/{name}", setting.work);
@@ -345,6 +354,7 @@ pub fn run_tasks<'a, 'b>(
             done.files
         }
     };
+    let planned_count = planned;
     let planned = planned as usize;
     let texts = with alloc = alloc {
         let mut texts = Scratch::new();
@@ -375,7 +385,6 @@ pub fn run_tasks<'a, 'b>(
 
     // Lay each state a miss saw; each state's roots are `sources` with the script's `OUT_DIR`
     // at its state's folder.
-    let states = outputs.c_state_count() as usize;
     let (wanted, folders) = with alloc = alloc {
         let mut wanted = Scratch::with_capacity(states);
         wanted.resize(states, false);
@@ -384,18 +393,18 @@ pub fn run_tasks<'a, 'b>(
         }
         let record = blaze_hex::encode_in(&outputs.crate_digest().0, alloc);
         let mut folders = Scratch::with_capacity(states);
-        for (state, &wanted) in wanted.iter().enumerate() {
+        for (state, &wanted) in (0..outputs.c_state_count()).zip(wanted.iter()) {
             let mut folder = guard(CapString::new(), alloc);
             if wanted {
                 folder.0.push_str(setting.work);
                 folder.0.push_str("/states/");
                 folder.0.push_str(record.as_str());
                 folder.0.push('/');
-                folder.0.push_str(blaze_core::decimal::decimal(u64::from(state as u32), &mut [0; 20]));
-                lay_state(outputs, state as u32, folder.0.as_str())
+                folder.0.push_str(blaze_core::decimal::decimal(u64::from(state), &mut [0; 20]));
+                lay_state(outputs, state, folder.0.as_str())
                     .map_err(|words| TasksError::Lay {
                         package,
-                        state: state as u32,
+                        state,
                         words: GuardedString::from_str_in(words.0.as_str(), alloc),
                     })?;
             }
@@ -405,11 +414,12 @@ pub fn run_tasks<'a, 'b>(
     };
     let state_roots = with alloc = alloc {
         let mut state_roots = Scratch::with_capacity(states);
-        for (state, folder) in folders.iter().enumerate() {
-            let mut laid = Scratch::with_capacity(sources.len() + 1);
-            if wanted[state] {
+        for (state, (folder, &wanted)) in (0..outputs.c_state_count()).zip(folders.iter().zip(wanted.iter())) {
+            let mut laid = Scratch::new();
+            if wanted {
+                laid.try_reserve_exact(sources.len() + 1).map_err(|_| no_worker("cannot allocate C request state roots"))?;
                 let mut digest = blaze_ids::Hasher::new("c_tasks laid state");
-                digest.update(&outputs.crate_digest().0).update(&(state as u32).to_le_bytes());
+                digest.update(&outputs.crate_digest().0).update(&state.to_le_bytes());
                 let seen = Laid { guest: roots.out, host: folder.0.as_str(), digest: digest.finish().0, name: "OUT_DIR as the request saw it" };
                 // In place, so each root keeps its index.
                 laid.extend_from_iter(sources.iter().map(|root| if root.guest == roots.out { seen } else { *root }));
@@ -436,10 +446,10 @@ pub fn run_tasks<'a, 'b>(
         let discovery = DiskFacts::new(setting.fs_root, alloc);
         let before = GuestToday { laid: sources, facts: &discovery };
         for (index, job) in jobs.iter().enumerate() {
-            let Some(answer) = answers.0[index].as_ref() else { continue };
+            let Some(answer) = answers.0.get(index).ok_or_else(|| no_worker("missing discovery slot"))?.as_ref() else { continue };
             let Answer::Made { reads, .. } = decode(&answer.0) else { continue };
-            let unit = &units[job.unit];
-            let snapshot = compile_inputs(&roots, &unit.searched, reads, &before).map_err(|words| no_worker(&words))?;
+            let unit = units.get(job.unit).ok_or_else(|| no_worker("missing discovery unit"))?;
+            let snapshot = compile_inputs(&roots, &unit.searched, reads.as_bytes(), &before).map_err(|words| no_worker(&words))?;
             with alloc = alloc {
                 replay.push(*job);
                 snapshots.push((index, snapshot));
@@ -454,23 +464,25 @@ pub fn run_tasks<'a, 'b>(
     let now = GuestToday { laid: sources, facts: &admission };
     for (at, &(index, snapshot)) in snapshots.iter().enumerate() {
         // Even failure or cancellation must replace the discovery answer.
-        answers.0[index] = rebuilt.0[at].take();
-        let Some(answer) = answers.0[index].as_ref() else { continue };
+        let slot = answers.0.get_mut(index).ok_or_else(|| no_worker("missing discovery slot"))?;
+        *slot = rebuilt.0.get_mut(at).ok_or_else(|| no_worker("missing replay slot"))?.take();
+        let Some(answer) = slot.as_ref() else { continue };
         if let Answer::Made { reads, .. } = decode(&answer.0) {
-            let unit = &units[jobs[index].unit];
-            let after = compile_inputs(&roots, &unit.searched, reads, &now).map_err(|words| no_worker(&words))?;
+            let unit = jobs.get(index).and_then(|job| units.get(job.unit)).ok_or_else(|| no_worker("missing replay unit"))?;
+            let after = compile_inputs(&roots, &unit.searched, reads.as_bytes(), &now).map_err(|words| no_worker(&words))?;
             if after != snapshot {
                 return Err(no_worker(&format!("compiler dependencies changed while compiling {}", unit.source)));
             }
         }
     }
     // Record them in plan order; the first failure, in plan order, is the error.
-    let mut report = Report { requests: counts.requests, planned: planned as u32, assumed: counts.assumed, archives: archives.len() as u32, ..Report::default() };
+    let archive_count = u32::try_from(archives.len()).map_err(|_| no_worker("too many C archives"))?;
+    let mut report = Report { requests: counts.requests, planned: planned_count, assumed: counts.assumed, archives: archive_count, ..Report::default() };
     let mut objects = with alloc = alloc { Scratch::with_capacity(units.len()) };
     let mut first: Option<TasksError<'a, 'b>> = None;
     let mut answer_at = 0usize;
     for (at, unit) in units.iter().enumerate() {
-        let (pre, free_slot) = match looked[at] {
+        let (pre, free_slot) = match *looked.get(at).ok_or_else(|| no_worker("missing C lookup result"))? {
             Looked::Hit(file) => {
                 report.found += 1;
                 with alloc = alloc { objects.push(file.file()); }
@@ -480,7 +492,8 @@ pub fn run_tasks<'a, 'b>(
         };
         let answer = answers.0.get(answer_at).and_then(|it| it.as_ref());
         answer_at += 1;
-        let command = || with alloc = alloc { c_tasks_tree::command(texts[unit.request as usize]) };
+        let text = *texts.get(unit.request as usize).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
+        let command = || with alloc = alloc { c_tasks_tree::command(text) };
         let Some(answer) = answer else {
             // Not run: a failure stopped new compiles first.
             with alloc = alloc { objects.push(FileRef { sha256: [0; 32], len: 0 }); }
@@ -488,7 +501,7 @@ pub fn run_tasks<'a, 'b>(
         };
         match decode(&answer.0) {
             Answer::Made { object, reads } => {
-                let paths = reads.split(|byte| *byte == 0).filter(|read| !read.is_empty()).map(answer_text);
+                let paths = reads.split_terminator('\0');
                 let current = c_tasks::StateToday { outputs, state: unit.state, rest: &now };
                 c_tasks::admit(package, unit, pre, free_slot, object, paths, &roots, &current, store, alloc).map_err(TasksError::Task)?;
                 report.compiled += 1;
@@ -527,18 +540,20 @@ pub fn run_tasks<'a, 'b>(
     }
 
     // The archives, from the demanded objects alone.
-    if planned > units.len() || report.compiled as usize != jobs.len() {
+    if report.compiled as usize != jobs.len() {
         return Err(no_worker("the compile plan has missing object answers"));
     }
+    let units = units.get(..planned).ok_or_else(|| no_worker("missing archive units"))?;
+    let objects = objects.get(..planned).ok_or_else(|| no_worker("missing archive objects"))?;
     let mut area = FileArea { folder: setting.area };
     let mut made = GuardedVec::with_capacity_in(archives.len(), alloc);
     for plan in archives.iter() {
-        let (one, ran) = c_tasks::archive(package, plan, &units[..planned], &objects[..planned], &mut area, store, alloc).map_err(TasksError::Task)?;
+        let (one, ran) = c_tasks::archive(package, plan, units, objects, &mut area, store, alloc).map_err(TasksError::Task)?;
         report.archives_made += u32::from(ran);
         report.archive_bytes = report.archive_bytes.checked_add(one.file.len).ok_or_else(|| no_worker("archive byte count overflow"))?;
         made.push(one);
     }
-    report.ms = clock.now().since_start().saturating_sub(started).as_millis() as u64;
+    report.ms = u64::try_from(clock.now().since_start().saturating_sub(started).as_millis()).map_err(|_| no_worker("C task duration overflow"))?;
     Ok(TasksRun { made, tree, report })
 }
 
@@ -582,7 +597,7 @@ fn lay_state<'a>(
 
 /// A worker's answer, read back.
 enum Answer<'a> {
-    Made { object: FileRef, reads: &'a [u8] },
+    Made { object: FileRef, reads: &'a str },
     Failed { status: i32, first_lines: &'a str },
     Refused { words: &'a str },
 }
@@ -605,28 +620,31 @@ fn encode_text(tag: u8, status: i32, text: &str, out: &mut CapVec<u8>) using all
 
 /// `bytes` as [`encode_made`] or [`encode_text`] wrote them; a malformed answer (no worker
 /// writes one) is a refusal, which the caller names by the unit's source.
-fn answer_text(bytes: &[u8]) -> &str {
-    core::str::from_utf8(bytes).unwrap_or("(not UTF-8)")
-}
-
 fn decode(bytes: &[u8]) -> Answer<'_> {
+    let malformed = Answer::Refused { words: "a compile worker's answer is malformed" };
     match bytes.split_first() {
-        Some((&MADE, rest)) if rest.len() >= 40 => {
-            let mut sha256 = [0u8; 32];
-            sha256.copy_from_slice(&rest[..32]);
-            let mut len = [0u8; 8];
-            len.copy_from_slice(&rest[32..40]);
-            Answer::Made { object: FileRef { sha256, len: u64::from_le_bytes(len) }, reads: &rest[40..] }
+        Some((&MADE, rest)) => {
+            let (Some(sha256), Some(len), Some(reads)) = (rest.get(..32), rest.get(32..40), rest.get(40..)) else {
+                return malformed;
+            };
+            let Ok(sha256) = sha256.try_into() else { return malformed };
+            let (Ok(len), Ok(reads)) = (len.try_into(), core::str::from_utf8(reads)) else { return malformed };
+            if !reads.ends_with('\0') || reads.split_terminator('\0').any(str::is_empty) {
+                return malformed;
+            }
+            Answer::Made { object: FileRef { sha256, len: u64::from_le_bytes(len) }, reads }
         }
-        Some((&tag, rest)) if (tag == FAILED || tag == REFUSED) && rest.len() >= 4 => {
-            let mut status = [0u8; 4];
-            status.copy_from_slice(&rest[..4]);
-            match tag {
-                FAILED => Answer::Failed { status: i32::from_le_bytes(status), first_lines: answer_text(&rest[4..]) },
-                _ => Answer::Refused { words: answer_text(&rest[4..]) },
+        Some((&tag, rest)) if tag == FAILED || tag == REFUSED => {
+            let (Some(status), Some(text)) = (rest.get(..4), rest.get(4..)) else { return malformed };
+            let Ok(text) = core::str::from_utf8(text) else { return malformed };
+            if tag == FAILED {
+                let Ok(status) = status.try_into() else { return malformed };
+                Answer::Failed { status: i32::from_le_bytes(status), first_lines: text }
+            } else {
+                Answer::Refused { words: text }
             }
         }
-        Some(_) | None => Answer::Refused { words: "a compile worker's answer is malformed (native_c_tasks.rs `decode`)" },
+        Some(_) | None => malformed,
     }
 }
 
@@ -662,18 +680,25 @@ fn compile_all<'b>(
         let mut handles = std::vec::Vec::with_capacity(workers);
         for n in 0..workers {
             let (next, stop) = (&next, &stop);
-            handles.push(scope.spawn(move || worker(setting, sources, roots, jobs, n, next, stop)));
+            let handle = std::thread::Builder::new().spawn_scoped(scope, move || worker(setting, sources, roots, jobs, n, next, stop));
+            let failed = handle.is_err();
+            handles.push(handle);
+            if failed {
+                stop.store(true, Ordering::Release);
+                break;
+            }
         }
         let mut all = std::vec::Vec::with_capacity(workers);
         for handle in handles {
-            all.push(handle.join().map_err(|_| "a compile worker panicked".to_owned()).and_then(|it| it));
+            all.push(handle.map_err(|e| format!("starting a compile worker: {e}"))
+                .and_then(|handle| handle.join().map_err(|_| "a compile worker panicked".to_owned())).and_then(|it| it));
         }
         all
     });
     for one in done {
         let mut one = one?;
         while let Some((job, answer)) = one.0.pop() {
-            answers.0[job as usize] = Some(answer);
+            *answers.0.get_mut(job).ok_or_else(|| format!("invalid compile worker job {job}"))? = Some(answer);
         }
     }
     Ok(answers)
@@ -689,7 +714,7 @@ fn worker<'b>(
     n: usize,
     next: &AtomicUsize,
     stop: &AtomicBool,
-) -> Result<SharedGuarded<'static, CapVec<(u32, Bytes)>>, std::string::String> {
+) -> Result<SharedGuarded<'static, CapVec<(usize, Bytes)>>, std::string::String> {
     let heap: &'static Heap = setting.heap;
     let shared = heap.shared();
     let shared_alloc = shared.local();
@@ -756,7 +781,7 @@ fn worker<'b>(
                     encode_text(REFUSED, 0, &format!("rereading C request: {error:?}"), &mut bytes.0);
                 }
             }
-            answers.0.push((at as u32, bytes));
+            answers.0.push((at, bytes));
         }
     }
     Ok(answers)
@@ -1068,8 +1093,12 @@ fn build_tree_mounts<'a, 'b>(
     key: ContentId,
 ) -> Result<(Scratch<'a, Root<'static>>, Scratch<'a, Mount<'b>>, RootId), Refused<'a>> using alloc: Alloc<'a> {
     let fail = |parts: &[&str]| refused(alloc, parts);
-    let mut root_list = Scratch::with_capacity(read_roots.len() + 2);
-    let mut mounts = Scratch::with_capacity(read_roots.len() + 2);
+    let count = read_roots.len() + usize::from(external_cfg_dir.is_some()) + 1;
+    if count > blaze_roots::MOST_ROOTS {
+        return Err(fail(&["too many folders read by a process tree"]));
+    }
+    let mut root_list = Scratch::with_capacity(count);
+    let mut mounts = Scratch::with_capacity(count);
     for (at, (folder, digest)) in read_roots.iter().enumerate() {
         let id = RootId::from_index(at).map_err(|_| fail(&["too many folders read by a process tree"]))?;
         root_list.push(Root { name: "a folder a process tree reads", kind: RootKind::Tree { tree: Digest(*digest) } });
@@ -1437,7 +1466,7 @@ impl TreeRunner for ShelfTree<'_> {
                 Err(error) => {
                     return match error.fault {
                         Fault::Stopped(Stop::Deadline) => Ok(TreeRan::Failed { request, exit: TreeExit::Deadline, last_lines: GuardedString::new_in(alloc) }),
-                        Fault::Stopped(_) => Ok(TreeRan::Failed { request, exit: TreeExit::Over, last_lines: GuardedString::new_in(alloc) }),
+                        Fault::Stopped(Stop::Budget(_) | Stop::Stream { .. }) => Ok(TreeRan::Failed { request, exit: TreeExit::Over, last_lines: GuardedString::new_in(alloc) }),
                         fault => Err(refused(alloc, &["the process tree was refused: ", &format!("{fault:?} ({:?})", error.rule)])),
                     };
                 }
@@ -1462,7 +1491,7 @@ impl TreeRunner for ShelfTree<'_> {
             .map_err(|e| fail(&["the tree's OUT_DIR could not be listed: ", &e.to_string()]))?;
         let demand = self.demand;
         let demanded = |name: &str| demand.iter().any(|asked| *asked == name);
-        let mut kept: std::vec::Vec<crate::native_script::Listed> = std::vec::Vec::with_capacity(listed.len());
+        let mut kept: std::vec::Vec<crate::native_script::Listed> = std::vec::Vec::with_capacity(listed.len().min(c_tasks_tree::MOST_TREE_FILES));
         let mut left_out = 0u32;
         for entry in listed {
             let name = entry.name.as_str();
@@ -1473,7 +1502,12 @@ impl TreeRunner for ShelfTree<'_> {
                 left_out += 1;
                 continue;
             }
-            let bytes = crate::include_reads::read_artifact(&Path::new(out).join(name))
+            let (file, meta) = crate::include_reads::open_artifact(&Path::new(out).join(name))
+                .map_err(|e| fail(&[name, ": ", &e.to_string()]))?;
+            if meta.len() > FileLimits::DEFAULT.bytes {
+                return Err(fail(&["process-tree file exceeds in-memory inspection limit: ", name]));
+            }
+            let bytes = crate::include_reads::read_bytes(file, &meta)
                 .map_err(|e| fail(&[name, ": ", &e.to_string()]))?;
             let same = laid.binary_search_by(|(laid_name, _)| (*laid_name).cmp(name)).ok().and_then(|at| laid[at].1).is_some_and(|was| was == bytes.as_slice());
             if same {
@@ -1490,6 +1524,9 @@ impl TreeRunner for ShelfTree<'_> {
                 }
                 left_out += 1;
                 continue;
+            }
+            if kept.len() == c_tasks_tree::MOST_TREE_FILES {
+                return Err(fail(&["too many process-tree output files at ", name]));
             }
             kept.push(entry);
         }
@@ -1524,9 +1561,8 @@ fn inject_prefix_map_flags<'a>(
     maps.0.push_str(" -Wno-unused-command-line-argument");
     let trimmed = maps.0.as_str().trim_start();
     for flags in PREFIX_MAP_FLAG_VARS {
-        match vars.iter().rposition(|(name, _)| name.0.as_str() == flags) {
-            Some(at) => {
-                let (_, value) = &mut vars[at];
+        match vars.iter_mut().rev().find(|(name, _)| name.0.as_str() == flags) {
+            Some((_, value)) => {
                 if value.0.is_empty() {
                     value.0.push_str(trimmed);
                 } else {

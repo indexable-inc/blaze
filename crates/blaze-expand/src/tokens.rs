@@ -8,9 +8,10 @@
 //! construction.
 
 use blaze_own::{Alloc, DropWith, LinearGuard};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{String as CapString, Vec as CapVec};
 use crate::guarded::{Guarded, guard};
 use crate::literal::Buf;
+use crate::limit::check_table;
 use crate::origin_column::InputShape;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
@@ -104,7 +105,9 @@ impl LitKind {
     pub const fn without_doc_provenance(self) -> LitKind {
         match self {
             LitKind::DocStrRaw(hashes) => LitKind::StrRaw(hashes),
-            other => other,
+            LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float
+            | LitKind::Str | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_)
+            | LitKind::CStr | LitKind::CStrRaw(_) | LitKind::Err => self,
         }
     }
 
@@ -146,8 +149,7 @@ impl Text {
     /// The text in `table`, a table this range is of: one that holds only UTF-8 pushed as
     /// `&str` and cut at the ends of what was pushed.
     pub fn of(self, table: &[u8]) -> &str {
-        let (at, len) = (self.at as usize, self.len as usize);
-        core::str::from_utf8(&table[at..at + len])
+        self.get(table)
             .expect("a text table holds whole `&str`s, and a `Text` is the range of one")
     }
 
@@ -166,8 +168,9 @@ pub(crate) fn push_text(
     text: &str,
     which: Table,
 ) -> Result<Text, StreamError> using alloc: Alloc<'_> {
+    check_table::<u8>(table.len(), text.len(), which)?;
     let range = text_range(table.len(), text.len(), which)?;
-    table.extend_from_slice(text.as_bytes());
+    table.try_extend_from_slice(text.as_bytes()).map_err(|_| StreamError::TooLarge { table: which })?;
     Ok(range)
 }
 
@@ -582,7 +585,7 @@ pub struct TokenStream<'a> {
 #[blaze::linear]
 struct TokenTables {
     tokens: CapVec<Token>,
-    text: CapVec<u8>,
+    text: CapString,
     contexts: CapVec<CtxNode>,
     context_slots: CapVec<u32>,
 }
@@ -640,7 +643,7 @@ impl<'a> TokenStream<'a> {
 
     /// The text table every token's [`Text`] is a range of.
     pub fn text_table(&self) -> &[u8] {
-        &self.tables.0.text
+        self.tables.0.text.as_bytes()
     }
 
     /// A token's text: the table read as the one `str` it is, with no UTF-8 check, and cut at
@@ -648,17 +651,9 @@ impl<'a> TokenStream<'a> {
     /// [`Token`] is plain data: one made by hand, or another stream's, is refused with a panic,
     /// never read off a character).
     pub fn text_of(&self, token: &Token) -> &str {
-        // SAFETY: the text table is always one whole UTF-8 `str`. It is private to this module
-        // and changes only so: `push_joined` appends two whole `&str`s,
-        // `truncate` cuts only at a character's start (it
-        // asserts so) or past the end; `clear` empties it; `new_in` starts it empty and
-        // `clone_in` copies another stream's table, itself one `str`. Nothing else in this
-        // crate or outside it reaches the field. A whole `str` cut at character boundaries is
-        // a whole `str`, and `str` indexing below checks both bounds and boundaries.
-        let table = unsafe { core::str::from_utf8_unchecked(self.text_table()) };
+        let table = self.tables.0.text.as_str();
         let (at, len) = (token.text.at as usize, token.text.len as usize);
-        table
-            .get(at..at + len)
+        at.checked_add(len).and_then(|end| table.get(at..end))
             .expect("a token's text is a range of its own stream's table, on character boundaries")
     }
 
@@ -678,7 +673,8 @@ impl<'a> TokenStream<'a> {
                 (matches!(next.kind, TokenKind::Ident { raw: Raw::No, .. })
                     && self.text_of(next) == "crate").then_some(2)
             }
-            _ => None,
+            TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_) => None,
         }
     }
 
@@ -882,7 +878,7 @@ impl<'a> TokenStream<'a> {
         TokenStream {
             tables: guard(TokenTables {
                 tokens: CapVec::new(),
-                text: CapVec::new(),
+                text: CapString::new(),
                 contexts: CapVec::new(),
                 context_slots: CapVec::new(),
             }, alloc),
@@ -899,7 +895,7 @@ impl<'a> TokenStream<'a> {
     fn prepared<'b>(&self) -> TokenStream<'b> using alloc: Alloc<'b> {
         let mut out = TokenStream::new_in(alloc);
         out.tables.0.tokens.reserve_exact(self.len());
-        out.tables.0.text.reserve_exact(self.text_table().len());
+        out.tables.0.text.reserve(self.text_table().len());
         out.tables.0.contexts.reserve_exact(self.contexts().len());
         out.tables.0.contexts.extend_from_slice(self.contexts());
         out
@@ -912,7 +908,7 @@ impl<'a> TokenStream<'a> {
         with alloc = alloc {
             let mut out = self.prepared();
             out.tables.0.tokens.extend_from_slice(self.tokens());
-            out.tables.0.text.extend_from_slice(self.text_table());
+            out.tables.0.text.push_str(self.tables.0.text.as_str());
             out
         }
     }
@@ -939,12 +935,19 @@ impl<'a> TokenStream<'a> {
         WholeText::of(self.text_at(at))
     }
 
-    /// Room for `tokens` more tokens and `text` more bytes of text.
-    pub(crate) fn reserve(&mut self, tokens: usize, text: usize) {
+    pub(crate) fn check_growth(&self, tokens: usize, text: usize) -> Result<(), StreamError> {
+        check_table::<Token>(self.len(), tokens, Table::Tokens)?;
+        check_table::<u8>(self.text_table().len(), text, Table::Text)
+    }
+
+    /// Bound both tables before allocating either, even for compressed atom rows.
+    pub(crate) fn try_reserve(&mut self, tokens: usize, text: usize) -> Result<(), StreamError> {
+        self.check_growth(tokens, text)?;
         with alloc = self.allocator() {
-            self.tables.0.tokens.reserve(tokens);
-            self.tables.0.text.reserve(text);
+            self.tables.0.tokens.try_reserve(tokens).map_err(|_| StreamError::TooLarge { table: Table::Tokens })?;
+            self.tables.0.text.try_reserve(text).map_err(|_| StreamError::TooLarge { table: Table::Text })?;
         }
+        Ok(())
     }
 
     /// [`TokenStream::push`] of a token whose text is `head` then `tail`: a literal's inside
@@ -962,8 +965,6 @@ impl<'a> TokenStream<'a> {
         if ctx.node().is_some_and(|at| at as usize >= self.contexts().len()) {
             return Err(StreamError::NoSuchContext { ctx: ctx.0 });
         }
-        u32::try_from(self.len() + 1)
-            .map_err(|_| StreamError::TooLarge { table: Table::Tokens })?;
         let len = head.len().checked_add(tail.len()).ok_or(StreamError::TooLarge { table: Table::Text })?;
         let text = text_range(self.text_table().len(), len, Table::Text)?;
         // Renderers and matchers split at this byte offset. Validate the whole
@@ -980,15 +981,14 @@ impl<'a> TokenStream<'a> {
                 return Err(invalid);
             }
         }
+        self.try_reserve(1, len)?;
         with alloc = self.allocator() {
             let tables = &mut self.tables.0;
-            tables.tokens.reserve(1);
-            tables.text.reserve(len);
             if !head.is_empty() {
-                tables.text.extend_from_slice(head.as_bytes());
+                tables.text.push_str(head);
             }
             if !tail.is_empty() {
-                tables.text.extend_from_slice(tail.as_bytes());
+                tables.text.push_str(tail);
             }
             tables.tokens.push(Token { kind, text, ctx });
         }
@@ -1038,6 +1038,7 @@ impl<'a> TokenStream<'a> {
         let rows = &tables.contexts;
         // Streams with a single context need no index allocation.
         if rows.is_empty() {
+            check_table::<CtxNode>(0, 1, Table::Contexts)?;
             tables.context_slots.clear();
             with alloc = alloc {
                 tables.contexts.push(node);
@@ -1054,6 +1055,7 @@ impl<'a> TokenStream<'a> {
         if let Some(at) = tables.context_slots[slot].checked_sub(1) {
             return Ctx::of_node(at);
         }
+        check_table::<CtxNode>(rows.len(), 1, Table::Contexts)?;
         let ctx = Ctx::of_node(
             u32::try_from(rows.len())
                 .map_err(|_| StreamError::TooLarge { table: Table::Contexts })?,
@@ -1104,7 +1106,7 @@ impl<'a> TokenStream<'a> {
         from: &TokenStream<'_>,
         at: usize,
     ) -> Result<(), StreamError> {
-        let token = from.tokens()[at];
+        let token = *from.tokens().get(at).ok_or(StreamError::TooLarge { table: Table::Tokens })?;
         let checkpoint = self.mark();
         let mut pending = LinearGuard::new(self, move |stream: &mut Self| stream.truncate(checkpoint));
         let ctx = pending.import_ctx(from, token.ctx)?;
@@ -1119,6 +1121,9 @@ impl<'a> TokenStream<'a> {
         range: core::ops::Range<usize>,
         alloc: Alloc<'b>,
     ) -> Result<TokenStream<'b>, StreamError> {
+        if self.tokens().get(range.clone()).is_none() {
+            return Err(StreamError::TooLarge { table: Table::Tokens });
+        }
         let mut out = TokenStream::new_in(alloc);
         for at in range {
             out.push_from(self, at)?;
@@ -1217,11 +1222,9 @@ impl<'a> TokenStream<'a> {
         if mark.tokens > self.len() || (mark.tokens == self.len() && mark.contexts >= self.contexts().len()) {
             return;
         }
-        // The table stays one whole `str` ([`TokenStream::text_of`] reads it unchecked): it is
-        // cut only at a character's start or past its end. A mark of this stream, taken between
-        // pushes, always is; a byte of 0b10xx_xxxx is inside a character.
+        // A mark of this stream, taken between pushes, is always on a character boundary.
         assert!(
-            self.text_table().get(mark.text).is_none_or(|&byte| byte & 0xC0 != 0x80),
+            self.tables.0.text.as_str().is_char_boundary(mark.text),
             "a token stream is cut back only to a mark of its own (`TokenStream::mark`), taken between pushes"
         );
         let tables = &mut self.tables.0;
@@ -1295,8 +1298,8 @@ fn lex_placed_in<'a>(
         R_BRACK, R_CURLY, R_PAREN, REGEX_STRING, UNDERSCORE,
     };
 
-    // LexedStr asserts its input fits a u32 offset.
-    text_range(0, text.len(), Table::Text)?;
+    // Bound the input before LexedStr allocates its offset and kind columns.
+    check_table::<u8>(0, text.len(), Table::Text)?;
     let mut prefixed = Buf::new_in(alloc);
     let mut lexed = parser::LexedStr::new(parser_edition(edition), text);
     // A macro argument has no file header. Only if the file lexer consumed one,
@@ -1306,7 +1309,7 @@ fn lex_placed_in<'a>(
         && matches!(lexed.kind(0), parser::SyntaxKind::SHEBANG | parser::SyntaxKind::FRONTMATTER);
     if header {
         let trivia = "/* */";
-        text_range(trivia.len(), text.len(), Table::Text)?;
+        check_table::<u8>(trivia.len(), text.len(), Table::Text)?;
         prefixed.push_str(trivia);
         prefixed.push_str(text);
         lexed = parser::LexedStr::new(parser_edition(edition), prefixed.as_str());
@@ -1330,26 +1333,23 @@ fn lex_placed_in<'a>(
         let start = offset;
         offset += lexed.text_len(i);
         let token = text.get(start..offset).ok_or(refused)?;
-        let opens = match kind {
-            L_PAREN => Some(Delim::Paren),
-            L_CURLY => Some(Delim::Brace),
-            L_BRACK => Some(Delim::Bracket),
-            _ => None,
-        };
-        let closes = match kind {
-            R_PAREN => Some(Delim::Paren),
-            R_CURLY => Some(Delim::Brace),
-            R_BRACK => Some(Delim::Bracket),
-            _ => None,
+        let delimiter = if matches!(kind, L_PAREN | R_PAREN) {
+            Some(Delim::Paren)
+        } else if matches!(kind, L_CURLY | R_CURLY) {
+            Some(Delim::Brace)
+        } else if matches!(kind, L_BRACK | R_BRACK) {
+            Some(Delim::Bracket)
+        } else {
+            None
         };
         // A closer closes the innermost group it matches and every group inside that one; one
         // that matches none is a punctuation token.
-        if let Some(delim) = opens {
+        if let Some(delim) = delimiter.filter(|_| kind.is_l_delimiter()) {
             joined_to(&mut out, &mut last, start);
             open.0.push(delim);
             counts[delim.byte() as usize] += 1;
             out.open(delim, ctx)?;
-        } else if let Some(target) = closes.filter(|target| counts[target.byte() as usize] != 0) {
+        } else if let Some(target) = delimiter.filter(|target| counts[target.byte() as usize] != 0) {
             loop {
                 let delim = open.0.pop().ok_or(refused)?;
                 counts[delim.byte() as usize] -= 1;
@@ -1393,7 +1393,7 @@ fn lex_placed_in<'a>(
             } else {
                 token
             };
-            let (lit, text, suffix) = literal_parts(source);
+            let (lit, text, suffix) = literal_parts(source).ok_or(refused)?;
             let suffix_len = u32::try_from(suffix.len())
                 .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
             let kind = TokenKind::Literal { kind: lit, suffix_len, spacing: Spacing::Alone };
@@ -1473,13 +1473,13 @@ fn glues_after(kind: parser::SyntaxKind) -> bool {
 /// A literal token's kind, the text inside its quotes (a number's digits) and its suffix (none
 /// for `_`). A quoted literal keeps its suffix as rustc's lexer does: a suffix where none is
 /// allowed is an error of the literal's use. Text that is no literal is an `Err` literal.
-fn literal_parts(text: &str) -> (LitKind, &str, &str) {
+fn literal_parts(text: &str) -> Option<(LitKind, &str, &str)> {
     use rustc_lexer::LiteralKind as L;
     let token = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No).next();
     let Some(rustc_lexer::Token { kind: rustc_lexer::TokenKind::Literal { kind, suffix_start }, .. }) =
         token
     else {
-        return (LitKind::Err, text, "");
+        return Some((LitKind::Err, text, ""));
     };
     let raw = |hashes: Option<u8>| hashes.unwrap_or_default();
     let (lit, start, end) = match kind {
@@ -1504,9 +1504,10 @@ fn literal_parts(text: &str) -> (LitKind, &str, &str) {
             1 + usize::from(raw(n_hashes)),
         ),
     };
-    let (quoted, suffix) = text.split_at(suffix_start as usize);
-    let inside = &quoted[start..quoted.len() - end];
-    (lit, inside, if suffix == "_" { "" } else { suffix })
+    let suffix_start = suffix_start as usize;
+    let suffix = text.get(suffix_start..)?;
+    let inside = text.get(start..suffix_start.checked_sub(end)?)?;
+    Some((lit, inside, if suffix == "_" { "" } else { suffix }))
 }
 
 /// The minimal raw-string `#` count `n` (saturated at `u8::MAX`, matching `rustc_ast`'s
@@ -1620,7 +1621,7 @@ pub fn lex_marked<'a>(
         return Err(LexError::Refused { edition });
     }
     let mut out = TokenStream::new_in(alloc);
-    out.reserve(tokens.len(), lexed.text_table().len());
+    out.try_reserve(tokens.len(), lexed.text_table().len())?;
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i];
@@ -1635,26 +1636,18 @@ pub fn lex_marked<'a>(
         // the item renderer wrote for `$crate` in an item-level expansion): restore both to one
         // `$crate` identifier with `ctx` so an inner macro's `$p:path`/`$t:tt`/`$e:expr` keeps
         // the defining crate's root.
-        let crate_after = match (token.kind, mark, tokens.get(i + 1), places.get(i + 1)) {
-            (TokenKind::Punct { char: '$', .. }, Some(m), Some(next), Some(&(next_start, _)))
-                if m.transparency != crate::Transparency::Transparent
-                    && next_start == end
-                    && lexed.text_of(next) == "crate" =>
-            {
-                match next.kind {
-                    TokenKind::Ident { raw: Raw::No, spacing } => Some((spacing, 2usize)),
-                    _ => None,
-                }
+        let crate_after = mark.and_then(|m| match token.kind {
+            TokenKind::Punct { char: '$', .. } if m.transparency != crate::Transparency::Transparent => {
+                let next = tokens.get(i + 1)?;
+                let TokenKind::Ident { raw: Raw::No, spacing } = next.kind else { return None };
+                (places.get(i + 1)?.0 == end && lexed.text_of(next) == "crate").then_some((spacing, 2usize))
             }
-            (TokenKind::Ident { raw: Raw::No, spacing }, Some(m), _, _)
-                if m.transparency == crate::Transparency::Opaque
-                    && m.site.module.is_none()
-                    && lexed.text_of(&token) == "crate" =>
-            {
-                Some((spacing, 1usize))
-            }
-            _ => None,
-        };
+            TokenKind::Ident { raw: Raw::No, spacing }
+                if m.transparency == crate::Transparency::Opaque && m.site.module.is_none()
+                    && lexed.text_of(&token) == "crate" => Some((spacing, 1usize)),
+            TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_) => None,
+        });
         match crate_after {
             Some((spacing, step)) => {
                 out.push(TokenKind::Ident { raw: Raw::No, spacing }, "$crate", ctx)?;

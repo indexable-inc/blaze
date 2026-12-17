@@ -183,11 +183,15 @@ fn read_in<'a>(stream: &TokenStream<'_>) -> Result<Adt<'a>, NotAnAdt> using allo
     let tree = crate::extent::item(stream, alloc).map_err(NotAnAdt::Syntax)?;
     let r = Reader { stream, tree: &tree };
     let root = 0;
-    let kind = match tree.kind(root) {
-        SyntaxKind::STRUCT => AdtKind::Struct,
-        SyntaxKind::ENUM => AdtKind::Enum { default_variant: None },
-        SyntaxKind::UNION => AdtKind::Union,
-        _ => return Err(NotAnAdt::WrongKind),
+    let root_kind = tree.kind(root);
+    let kind = if root_kind == SyntaxKind::STRUCT {
+        AdtKind::Struct
+    } else if root_kind == SyntaxKind::ENUM {
+        AdtKind::Enum { default_variant: None }
+    } else if root_kind == SyntaxKind::UNION {
+        AdtKind::Union
+    } else {
+        return Err(NotAnAdt::WrongKind);
     };
     let name = tree.token(tree.child(root, SyntaxKind::NAME).ok_or(NotAnAdt::NoName)?);
     let mut packed = false;
@@ -195,22 +199,12 @@ fn read_in<'a>(stream: &TokenStream<'_>) -> Result<Adt<'a>, NotAnAdt> using allo
     let mut linear_or_must_handle = false;
     let mut predicate_cap = 0usize;
     for child in tree.children(root) {
-        match tree.kind(child) {
-            SyntaxKind::ATTR => {
-                if r.is_packed(child) {
-                    packed = true;
-                }
-                if r.is_blaze_attr(child, "immovable") {
-                    immovable = true;
-                }
-                if r.is_blaze_attr(child, "linear") || r.is_blaze_attr(child, "must_handle") {
-                    linear_or_must_handle = true;
-                }
-            }
-            SyntaxKind::WHERE_CLAUSE => {
-                predicate_cap += tree.children(child).filter(|&c| tree.kind(c) == SyntaxKind::WHERE_PRED).count();
-            }
-            _ => {}
+        if tree.kind(child) == SyntaxKind::ATTR {
+            packed |= r.is_packed(child);
+            immovable |= r.is_blaze_attr(child, "immovable");
+            linear_or_must_handle |= r.is_blaze_attr(child, "linear") || r.is_blaze_attr(child, "must_handle");
+        } else if tree.kind(child) == SyntaxKind::WHERE_CLAUSE {
+            predicate_cap += tree.children(child).filter(|&c| tree.kind(c) == SyntaxKind::WHERE_PRED).count();
         }
     }
     let param_cap = tree
@@ -344,16 +338,14 @@ impl Reader<'_, '_> {
         let decl_start = t.children(node).find(|&c| t.kind(c) != SyntaxKind::ATTR).ok_or(NotAnAdt::Malformed)?;
         let decl = t.range(decl_start).start..t.range(node).end;
         let named = |child: SyntaxKind| t.child(node, child).map(|c| t.range(c)).ok_or(NotAnAdt::Malformed);
-        let param = match kind {
-            SyntaxKind::LIFETIME_PARAM => Param { decl, name: named(SyntaxKind::LIFETIME)?, kind: ParamKind::Lifetime },
-            SyntaxKind::TYPE_PARAM => {
-                let bounds = t.child(node, SyntaxKind::TYPE_BOUND_LIST).map(|c| t.range(c)).filter(|r| !r.is_empty());
-                Param { decl, name: named(SyntaxKind::NAME)?, kind: ParamKind::Type { bounds } }
-            }
-            _ => {
-                let ty = self.other_child(node, &[SyntaxKind::ATTR, SyntaxKind::NAME, SyntaxKind::CONST_ARG]).ok_or(NotAnAdt::Malformed)?;
-                Param { decl, name: named(SyntaxKind::NAME)?, kind: ParamKind::Const { ty: t.range(ty) } }
-            }
+        let param = if kind == SyntaxKind::LIFETIME_PARAM {
+            Param { decl, name: named(SyntaxKind::LIFETIME)?, kind: ParamKind::Lifetime }
+        } else if kind == SyntaxKind::TYPE_PARAM {
+            let bounds = t.child(node, SyntaxKind::TYPE_BOUND_LIST).map(|c| t.range(c)).filter(|r| !r.is_empty());
+            Param { decl, name: named(SyntaxKind::NAME)?, kind: ParamKind::Type { bounds } }
+        } else {
+            let ty = self.other_child(node, &[SyntaxKind::ATTR, SyntaxKind::NAME, SyntaxKind::CONST_ARG]).ok_or(NotAnAdt::Malformed)?;
+            Param { decl, name: named(SyntaxKind::NAME)?, kind: ParamKind::Const { ty: t.range(ty) } }
         };
         Ok(Some(param))
     }
@@ -433,13 +425,14 @@ impl Reader<'_, '_> {
                 continue;
             }
             let Some(mut path) = t.child(node, SyntaxKind::PATH) else { continue };
-            let mut segments = 1;
+            let mut qualified = false;
             while let Some(qualifier) = t.child(path, SyntaxKind::PATH) {
-                (path, segments) = (qualifier, segments + 1);
+                path = qualifier;
+                qualified = true;
             }
             let first = t.child(path, SyntaxKind::PATH_SEGMENT).and_then(|segment| t.children(segment).next());
             let named = first.is_some_and(|f| t.kind(f) == SyntaxKind::NAME_REF && is_type_param(t.token(f)));
-            if segments >= 2 && named {
+            if qualified && named {
                 assoc.push(t.range(node));
             }
         }
@@ -449,12 +442,9 @@ impl Reader<'_, '_> {
     /// qualified path's `<T as Tr>`.
     fn trait_position(&self, node: usize) -> bool {
         let t = self.tree;
-        match t.parent(node).map(|p| (p, t.kind(p))) {
-            Some((_, SyntaxKind::TYPE_BOUND)) => true,
-            Some((segment, SyntaxKind::PATH_SEGMENT)) => {
-                t.children(segment).take_while(|&c| c != node).any(|c| t.kind(c) == SyntaxKind::AS_KW)
-            }
-            _ => false,
-        }
+        let Some(parent) = t.parent(node) else { return false };
+        t.kind(parent) == SyntaxKind::TYPE_BOUND
+            || (t.kind(parent) == SyntaxKind::PATH_SEGMENT
+                && t.children(parent).take_while(|&c| c != node).any(|c| t.kind(c) == SyntaxKind::AS_KW))
     }
 }

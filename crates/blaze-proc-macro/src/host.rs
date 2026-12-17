@@ -950,9 +950,9 @@ pub(crate) unsafe fn write_sized_reply(ctx: Option<&mut CallContext>, into: *mut
         return -2;
     };
     if !value.is_empty() && value.len() <= capacity {
-        if into.is_null() {
+        if into.is_null() || (into as usize).checked_add(value.len()).is_none() {
             if let Some(ctx) = ctx {
-                ctx.stop.get_or_insert_with(|| Stop("null destination buffer passed to host callback".to_owned()));
+                ctx.stop.get_or_insert_with(|| Stop("null or wrapping destination buffer passed to host callback".to_owned()));
             }
             return -2;
         }
@@ -969,12 +969,17 @@ pub(crate) fn dispatch_from_host(ctx: &mut CallContext, req: &[u8]) -> usize {
         ctx.reply.clear();
         return 0;
     }
-    ctx.requests += 1;
+    let Some(requests) = ctx.requests.checked_add(1) else {
+        ctx.stop = Some(Stop("bridge request count overflow".to_owned()));
+        ctx.reply.clear();
+        return 0;
+    };
+    ctx.requests = requests;
     let clock = ctx.clock;
     let at = clock.map_or(0, |c| c());
     let served = ctx.server.dispatch(req, &mut ctx.reply);
     if let Some(c) = clock {
-        ctx.bridge_nanos += c().saturating_sub(at);
+        ctx.bridge_nanos = ctx.bridge_nanos.saturating_add(c().saturating_sub(at));
     }
     match served {
         Ok(()) => ctx.reply.len(),
@@ -1044,8 +1049,8 @@ unsafe extern "C" fn host_reply(ctx_ptr: *mut u8, into: *mut u8) {
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
         if !ctx.reply.is_empty() {
-            if into.is_null() {
-                ctx.stop.get_or_insert_with(|| Stop("null reply buffer passed to host reply".to_owned()));
+            if into.is_null() || (into as usize).checked_add(ctx.reply.len()).is_none() {
+                ctx.stop.get_or_insert_with(|| Stop("null or wrapping reply buffer passed to host reply".to_owned()));
                 ctx.reply.clear();
                 return;
             }
@@ -1095,6 +1100,10 @@ unsafe extern "C" fn host_env_var(ctx_ptr: *mut u8, name: *const u8, len: usize,
         if ctx.stop.is_some() {
             return -1;
         }
+        if len > blaze_comptime::WireLimits::SHIPPED.most_name as usize {
+            ctx.stop = Some(Stop(format!("environment variable name of {len} bytes exceeds wire limit")));
+            return -1;
+        }
         // SAFETY: The guest keeps the name buffer immutable and live for this callback.
         let Some(name_bytes) = (unsafe { callback_bytes(name, len) }) else {
             ctx.stop = Some(Stop("null or oversized variable name passed to host env_var".to_owned()));
@@ -1104,8 +1113,7 @@ unsafe extern "C" fn host_env_var(ctx_ptr: *mut u8, name: *const u8, len: usize,
             ctx.stop = Some(Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name_bytes))));
             return -1;
         };
-        let owned = name_str.to_owned();
-        match ctx.sandbox.var(&owned) {
+        match ctx.sandbox.var(name_str) {
             Ok(Some(value)) => {
                 // SAFETY: Guest guarantees `into` is valid for writes up to `capacity` bytes.
                 unsafe { write_sized_reply(Some(ctx), into, capacity, value.as_bytes()) }
@@ -1239,6 +1247,14 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             for name in &names {
                 match ctx.sandbox.var(name) {
                     Ok(Some(val)) => {
+                        // Include '=' and the terminating NUL before growing the list.
+                        let size = words.len().checked_add(name.len())
+                            .and_then(|n| n.checked_add(val.len()))
+                            .and_then(|n| n.checked_add(2));
+                        if !matches!(size, Some(n) if n <= WireLimits::SHIPPED.most_words as usize) {
+                            ctx.stop = Some(Stop("environment list exceeds comptime wire limit".to_owned()));
+                            return -1;
+                        }
                         words.extend_from_slice(name.as_bytes());
                         words.push(b'=');
                         words.extend_from_slice(val.as_bytes());

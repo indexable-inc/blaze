@@ -1,5 +1,6 @@
 use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec;
+use crate::error::{StreamError, Table};
 
 // Storing a fn(T) would make the borrows inside T invariant, even if the
 // callback accepted every allocator lifetime. Keep only the owned pair.
@@ -60,9 +61,10 @@ impl<'a, T> GuardedVec<'a, T> {
         self.0.0.truncate(len);
     }
 
-    pub(crate) fn reserve(&mut self, additional: usize) {
+    pub(crate) fn try_reserve(&mut self, additional: usize, table: Table) -> Result<(), StreamError> {
+        crate::limit::check_table::<T>(self.len(), additional, table)?;
         with alloc = self.0.1 {
-            self.0.0.reserve(additional);
+            self.0.0.try_reserve(additional).map_err(|_| StreamError::TooLarge { table })
         }
     }
 
