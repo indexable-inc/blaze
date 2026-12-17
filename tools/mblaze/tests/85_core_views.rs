@@ -102,7 +102,20 @@ fn check_runs(data: &mut [u32]) {
     assert_eq!(count, 3usize);
 }
 
+fn increment(x: u32) -> u32 { x + 1u32 }
+
 fn main() {
+    let callbacks: [fn(u32) -> u32; 2] = [increment, increment];
+    let callback_refs = callbacks.each_ref();
+    let callback = *callback_refs[1];
+    assert_eq!(callback(41u32), 42u32);
+    let callback_ref_refs = callback_refs.each_ref();
+    let indirect = **callback_ref_refs[0];
+    assert_eq!(indirect(10u32), 11u32);
+    let rows: [[fn(u32) -> u32; 2]; 1] = [[increment, increment]];
+    let row_refs = rows.each_ref();
+    let nested = row_refs[0][1];
+    assert_eq!(nested(9u32), 10u32);
     assert_eq!(OFFSET, 4usize);
     assert_eq!(std::mem::offset_of!(Header, len), OFFSET);
     assert_eq!(core::mem::offset_of!(Header, len), OFFSET);

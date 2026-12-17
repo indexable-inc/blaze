@@ -77,6 +77,7 @@ struct MbType {
     bool is_unsized_slice;
     bool is_builtin_bump;
     bool is_fn_trait;       /* MB_TY_IMPL_TRAIT / MB_TY_DYN_TRAIT for Fn/FnMut/FnOnce */
+    bool is_from_fn_iterator;
     int32_t closure_id;     /* >= 0 if this named struct is a synthesized closure */
     int32_t dyn_trait_idx;  /* >= 0 for MB_TY_DYN_TRAIT */
 };
@@ -242,6 +243,8 @@ struct MbPat {
     int32_t resolved_struct_idx;
     MbType **resolved_bind_tys;
     MbType *resolved_ident_ty;
+    bool moves_value; /* By-value non-Copy binding, independent of drop glue. */
+    bool transfers_context; /* All owned fields of a linear struct move to new owners. */
     struct MbDropWith *resolved_drop_with;
     MbType *resolved_pat_ty;
     MbStr resolved_c_name;
@@ -413,7 +416,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_STRIP_PREFIX,
     MB_RT_STR_STRIP_SUFFIX,
     MB_RT_STR_GET_RANGE,
-    MB_RT_STR_MAKE_ASCII_LOWERCASE,
+    MB_RT_MAKE_ASCII_CASE,
     MB_RT_STR_PATTERN_ITER,
     MB_RT_STR_IS_ASCII,
     MB_RT_STR_AS_BYTES,
@@ -421,6 +424,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_ESCAPE_DEBUG,
     MB_RT_STR_CHAR_INDICES,
     MB_RT_STR_SPLIT_AT,
+    MB_RT_STR_SPLIT_AT_CHECKED,
     MB_RT_CHARS_NEXT,
     MB_RT_CHARS_COUNT,
     MB_RT_CHARS_AS_STR,
@@ -446,6 +450,7 @@ typedef enum MbRtMethodKind {
     MB_RT_ARRAY_TRY_FROM,
     MB_RT_INT_IS_POW2,
     MB_RT_INT_CHECKED_ADD,
+    MB_RT_NONZERO_CHECKED_ADD,
     MB_RT_INT_CHECKED_SUB,
     MB_RT_INT_CHECKED_MUL,
     MB_RT_INT_CHECKED_SHL,
@@ -887,6 +892,7 @@ typedef enum MbRtMethodKind {
     MB_RT_OPT_AS_SLICE,
     MB_RT_RES_AS_REF,
     MB_RT_RES_AND_THEN,
+    MB_RT_RES_OR_ELSE,
     MB_RT_PTR_ALIGN_OFFSET,
     MB_RT_STR_MIN,
     MB_RT_ITER_LOOP,
@@ -1103,6 +1109,8 @@ struct MbExpr {
     bool is_method_self_mut;
     bool is_compound_assign; /* Trait assignment call: capture the receiver place before RHS. */
     bool receiver_is_ptr;
+    bool projection_moves; /* A value read of this source projection moves its referent. */
+    bool projection_reborrow_mut; /* The containing place permits exclusive access. */
     bool is_slice_len;
     bool is_array_index;
     bool is_slice_range_index;
@@ -1226,6 +1234,7 @@ struct MbItem {
     bool derives_debug;
     bool derives_clone; /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
     bool derives_ord;
+    bool derives_partial_eq;
     bool is_linear;     /* #[blaze::linear] */
     bool is_consumes;   /* #[blaze::consumes] discharges ownership of self. */
     MbDropWith *resolved_self_drop_with;

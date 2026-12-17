@@ -67,6 +67,14 @@ impl<T: 'static> Metadata<T> {
 
 struct SizedBy<const N: usize>([u8; N]);
 
+const fn total<T: 'static, const N: usize>(extra: usize) -> usize {
+    Metadata::<T>::lengths::<N>() + extra
+}
+
+impl Row {
+    const WIDTH: usize = total::<Self, { Metadata::<Self>::COUNT }>(1);
+}
+
 #[repr(u16)]
 enum Tag {
     Last = 9,
@@ -113,6 +121,8 @@ fn main() -> i32 {
     assert_eq!(GRID[0][1], 2u32);
     assert_eq!(GRID[1][0], 3u32);
     const TOTAL: usize = tag() + 1;
+    let wider: SizedBy<{ Row::WIDTH }> = SizedBy([0; 11]);
+    assert_eq!(wider.0.len(), 11);
     let row: SizedBy<{ Metadata::<Row>::lengths::<{ Metadata::<Row>::COUNT }>() }> =
         SizedBy([0; TOTAL]);
     if row.0.len() != 10 || core::any::TypeId::of::<Row>().field(0, 1).name() != "values" {

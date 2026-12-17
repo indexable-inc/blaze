@@ -434,7 +434,16 @@ static const Stage0Case CASES[] = {
         "tests/92_match_guards.rs",
         "",
         0
-    }
+    },
+    { "nonzero_add", "tests/nonzero_add.rs", "", 0 },
+    { "ascii_mut", "tests/ascii_mut.rs", "", 0 },
+    { "opaque_early", "tests/opaque_early.rs", "", 0 },
+    { "peek_equal", "tests/peek_equal.rs", "", 0 },
+    { "variant_infer", "tests/variant_infer.rs", "", 0 },
+    { "str_split_checked", "tests/str_split_checked.rs", "", 0 },
+    { "guard_infer", "tests/guard_infer.rs", "", 0 },
+    { "iterator_combinators", "tests/iterator_combinators.rs", "", 0 },
+    { "borrow_drop", "tests/borrow_drop.rs", "", 0 }
 };
 
 typedef struct RealLeafTarget {
@@ -572,6 +581,16 @@ static bool run_cmd(const char *cmd) {
     int rc = system(cmd);
     return rc == 0;
 }
+
+#define STRICT_CC "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime "
+#define STAGE0_RUNTIME MB_TEST_TEMP_DIR "/mblaze_s0_%lu_runtime.o"
+/* The shim calls dlsym. Darwin exports it from libSystem, older Linux
+ * hosts require libdl after the object that references it. */
+#if defined(__linux__)
+#define STAGE0_LIBS "-pthread -lm -ldl"
+#else
+#define STAGE0_LIBS "-pthread -lm"
+#endif
 
 static bool run_case(
     const char *mblaze_bin,
@@ -746,11 +765,12 @@ static bool run_case(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime %s -o %s",
+        STRICT_CC "%s " STAGE0_RUNTIME " " STAGE0_LIBS " -o %s",
         cc_bin,
         extra_cflags,
         mblaze_dir,
         c_path,
+        run_pid,
         bin_path
     );
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
@@ -848,7 +868,7 @@ static bool run_rung1_leaf(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime -c %s -o %s",
+        STRICT_CC "-c %s -o %s",
         cc_bin,
         extra_cflags,
         mblaze_dir,
@@ -885,7 +905,7 @@ static bool run_rung1_harness(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime "
+        STRICT_CC
         "%s/tests/harness_rung1.c " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_0.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_1.o "
         MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_3.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_4.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_15.o "
         "-o %s && %s",
@@ -1278,6 +1298,9 @@ int main(int argc, char **argv) {
     size_t jobs = default_jobs();
     unsigned long run_pid = (unsigned long)getpid();
     size_t passed = 0u;
+    char runtime_path[256];
+    char cmd[4096];
+    int n;
 
     for (ai = 1; ai < argc; ai += 1) {
         if (strcmp(argv[ai], "--ladder") == 0) {
@@ -1306,6 +1329,21 @@ int main(int argc, char **argv) {
         pos_idx += 1;
     }
 
+    /* At -O0 unused generated functions can still reference the allocator.
+     * Compile its implementation once before forking the fixture workers. */
+    n = snprintf(runtime_path, sizeof(runtime_path), STAGE0_RUNTIME, run_pid);
+    if (n < 0 || (size_t)n >= sizeof(runtime_path)) {
+        (void)fprintf(stderr, "FAIL [verify_stage0]: runtime path too long\n");
+        return 1;
+    }
+    n = snprintf(cmd, sizeof(cmd), STRICT_CC "-pthread -c %s/runtime/mblaze_std_shim.c -o %s",
+                 cc_bin, extra_cflags, mblaze_dir, mblaze_dir, runtime_path);
+    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+        (void)fprintf(stderr, "FAIL [verify_stage0]: runtime compilation failed\n");
+        (void)remove(runtime_path);
+        return 1;
+    }
+
     if (jobs <= 1u) {
         size_t i;
         bool all_leaves_ok = true;
@@ -1328,6 +1366,7 @@ int main(int argc, char **argv) {
         (void)run_parallel_suite(mblaze_bin, mblaze_dir, cc_bin, extra_cflags,
                                  run_pid, jobs, &passed, &rung1_ok);
     }
+    (void)remove(runtime_path);
 
     (void)printf("Stage-0 + Rung-1a mblaze verification: %lu/%lu tests passed, real-crate harness=%s\n",
                  (unsigned long)passed, (unsigned long)count, rung1_ok ? "PASS" : "FAIL");

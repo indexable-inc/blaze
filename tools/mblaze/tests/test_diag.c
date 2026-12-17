@@ -304,17 +304,99 @@ static void test_argument_types(char *mblaze) {
         "fn wrong_payload() { let mut option = Some(42u32); option.get_or_insert(true); }\n"
         "fn expecting_u32(_: u32) {}\n"
         "fn wrong_width() { expecting_u32(42u64); }\n"
+        "fn wrong_error(r: Result<u32, u16>) -> Result<u32, u8> { r.or_else(|e: u8| Err(e)) }\n"
         "fn wrong_box_type() { core::hint::black_box::<u32>(1u8); }\n"
         "fn extra_box_type() { core::hint::black_box::<u8, u32>(1u8); }\n";
     char out[16384];
 
     run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
-    expect_occurrences(out, "\"stage\":\"resolve\"", 6u);
+    expect_occurrences(out, "\"stage\":\"resolve\"", 7u);
+    expect_occurrences(out, "\"msg\":\"Result::or_else callback must accept the receiver's error type\"", 1u);
     expect_occurrences(out, "\"msg\":\"argument type mismatch in black_box\"", 1u);
     expect_occurrences(out, "\"msg\":\"black_box takes at most one type argument\"", 1u);
     expect_occurrences(out, "\"msg\":\"Option insertion requires a mutable receiver\"", 2u);
     expect_occurrences(out, "\"msg\":\"Option insertion requires a matching payload\"", 1u);
     expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 1u);
+}
+
+static void test_receiver_and_trait_obligations(char *mblaze) {
+    const char *resolve_bad =
+        "struct Item(u8);\n"
+        "impl Drop for Item { fn drop(&mut self) {} }\n"
+        "struct Owner { items: [Item; 2] }\n"
+        "impl Drop for Owner { fn drop(&mut self) {} }\n"
+        "fn fill(mut owner: Owner) { owner.items.fill(Item(0)); }\n"
+        "fn cycle_owned() { core::iter::once(Item(1)).cycle(); }\n"
+        "fn copy_owned(item: &Item) { core::iter::once(item).copied(); }\n"
+        "fn copy_slice(items: &[Item]) { items.iter().copied(); }\n"
+        "fn copy_option(item: &Item) { Some(item).copied(); }\n"
+        "fn clone_owned(item: &Item) { core::iter::once(item).cloned(); }\n"
+        "fn copy_mut_slice(x: & &mut [u8]) { core::iter::once(x).copied(); }\n"
+        "fn clone_mut_slice(x: & &mut [u8]) { core::iter::once(x).cloned(); }\n"
+        "fn require_clone<T: Clone>(value: T) {}\n"
+        "fn bound_mut_slice(x: &mut [u8]) { require_clone(x); }\n"
+        "fn direct(item: Item) { item.clone(); }\n"
+        "fn direct_nested(item: Option<Item>) { item.clone(); }\n"
+        "#[derive(Clone)] struct Token(u8);\n"
+        "impl Drop for Token { fn drop(&mut self) {} }\n"
+        "fn once() { let mut it = core::iter::once(Token(1)); it.next(); it.clone(); }\n"
+        "fn array() { let mut it = [Token(1), Token(2)].into_iter(); it.next(); it.clone(); }\n"
+        "fn repeat() { let mut it = core::iter::repeat_n(Token(1), 1); it.next(); it.clone(); }\n"
+        "#[derive(Copy, Clone)] struct Nested(Item);\n"
+        "fn clone_nested(x: &Nested) { core::iter::once(x).cloned(); }\n"
+        "fn copy(mut owner: Owner, src: &[Item]) { owner.items.copy_from_slice(src); }\n"
+        "fn within(mut owner: Owner) { owner.items.copy_within(0..1, 1); }\n"
+        "fn not_range(mut a: [u8; 2]) { a.copy_within(1usize, 0); }\n"
+        "struct Holder<'a> { bytes: &'a mut [u8] }\n"
+        "fn slice(h: &Holder<'_>) { h.bytes.make_ascii_uppercase(); }\n"
+        "fn scalar(x: &mut & &mut u8) { x.make_ascii_lowercase(); }\n"
+        "fn raw(p: *const &mut u8) { unsafe { (*p).make_ascii_uppercase(); } }\n"
+        "struct Key(u8);\n"
+        "fn compare() { let mut it = core::iter::once(Key(1)).peekable(); it.next_if_eq(&Key(1)); }\n"
+        "fn immutable() { let it = core::iter::once(1u8).peekable(); it.next_if_eq(&1u8); }\n"
+        "fn invalid() -> impl Iterator<Item = u8> { return 42u32; }\n";
+    char out[16384];
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--check", "--jsonl-errors", NULL},
+               out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 24u);
+    expect_occurrences(out, "does not implement trait 'Clone'", 1u);
+    expect_occurrences(out, "\"msg\":\"clone requires a Clone implementation for", 5u);
+    expect_occurrences(out, "\"msg\":\"copied requires Copy elements\"", 4u);
+    expect_occurrences(out, "\"msg\":\"cloned requires an element Clone implementation\"", 3u);
+    expect_occurrences(out, "\"msg\":\"cycle requires a Copy iterator\"", 1u);
+    expect_occurrences(out, "\"msg\":\"slice method requires Clone elements 'fill'\"", 1u);
+    expect_occurrences(out, "\"msg\":\"copy_within requires a usize range\"", 1u);
+    expect_occurrences(out, "\"msg\":\"cannot call '&mut self' method on immutable receiver 'make_ascii_uppercase'\"", 1u);
+    expect_occurrences(out, "\"msg\":\"slice method requires Copy elements 'copy_from_slice'\"", 1u);
+    expect_occurrences(out, "\"msg\":\"slice method requires Copy elements 'copy_within'\"", 1u);
+    expect_occurrences(out, "\"msg\":\"mutable slice method requires a mutable receiver\"", 1u);
+    expect_occurrences(out, "\"msg\":\"cannot call '&mut self' method on immutable receiver 'make_ascii_lowercase'\"", 1u);
+    expect_occurrences(out, "\"msg\":\"next_if_eq requires PartialEq for 'Key'\"", 1u);
+    expect_occurrences(out, "\"msg\":\"cannot call '&mut self' method on immutable receiver 'next_if_eq'\"", 1u);
+    expect_occurrences(out, "\"msg\":\"type 'u32' does not implement trait 'Iterator'\"", 1u);
+}
+
+static void test_opaque_bounds(char *mblaze) {
+    const char *bad =
+        "fn chars(s: &str) -> impl ExactSizeIterator<Item = char> { s.chars() }\n"
+        "fn endless() -> impl DoubleEndedIterator<Item = usize> { 0usize.. }\n"
+        "fn repeat() -> impl DoubleEndedIterator<Item = u8> { core::iter::repeat_with(|| 1u8) }\n"
+        "fn mapped() -> impl FusedIterator<Item = u8> { core::iter::once(1u8).map_while(|x| Some(x)) }\n"
+        "fn nested() -> impl FusedIterator<Item = u8> { core::iter::once(2u8).map_while(|x| Some(x)).peekable() }\n"
+        "fn fused() -> impl FusedIterator<Item = u8> { core::iter::once(3u8).map_while(|x| Some(x)).fuse() }\n"
+        "trait Source { type Item; type Error; }\n"
+        "struct Reader;\n"
+        "impl Source for Reader { type Item = u8; type Error = u16; }\n"
+        "fn wrong_item() -> impl Source<Item = u32> { Reader }\n"
+        "fn wrong_error() -> impl Source<Item = u8, Error = u32> { Reader }\n";
+    char out[8192];
+    run_mblaze(mblaze, bad, (char *[]){"--check", "--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 7u);
+    expect_occurrences(out, "does not implement trait 'ExactSizeIterator'", 1u);
+    expect_occurrences(out, "does not implement trait 'DoubleEndedIterator'", 2u);
+    expect_occurrences(out, "does not implement trait 'FusedIterator'", 2u);
+    expect_occurrences(out, "opaque associated type 'Item' does not match declared type 'u32'", 1u);
+    expect_occurrences(out, "opaque associated type 'Error' does not match declared type 'u32'", 1u);
 }
 
 static void test_deferred_assignment(char *mblaze) {
@@ -375,6 +457,76 @@ static void test_drop_diagnostics(char *mblaze) {
     assert(unlink(path) == 0);
     assert(strncmp(out, path, strlen(path)) == 0);
     expect_occurrences(out, ":5:66: emit error: cannot partially move a field from a type with Drop", 1u);
+
+    /* Token is neither Copy nor Drop. Its owner alone imposes the move restriction. */
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Token }\n"
+               "impl Drop for Owner { fn drop(&mut self) {} }\n"
+               "fn take(owner: Owner) -> Token { match owner { Owner { token } => token } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a field owned by a destructor or an enclosing binding", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Token }\n"
+               "fn take(owner: &Owner) -> Token { match *owner { Owner { token } => token } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32);\n"
+               "fn take(owner: &Token) -> Token { *owner }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value (dereferenced type 'Token')", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32);\n"
+               "fn take(owner: *const Token) -> Token { unsafe { *owner } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32);\n"
+               "fn take(owner: &Token) -> Token { match *owner { t => t } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32);\n"
+               "fn take(owner: &Option<Token>) { if let Some(t) = *owner { drop(t); } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Token }\n"
+               "fn take(owner: *const Owner) -> Token { unsafe { let Owner { token } = *owner; token } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Token }\n"
+               "impl Drop for Owner { fn drop(&mut self) {} }\n"
+               "fn take(owner: Owner) -> Token { match owner.token { t => t } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot partially move a field from a type with Drop", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Option<Token> }\n"
+               "fn take(owner: &Owner) { if let Some(t) = owner.token { drop(t); } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { pair: (Token, u32) }\n"
+               "fn take(owner: &Owner) -> Token { let (t, _) = owner.pair; t }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Token }\n"
+               "impl Drop for Owner { fn drop(&mut self) {} }\n"
+               "fn take(owner: Owner) -> Token { owner.token }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot partially move a field from a type with Drop", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Token }\n"
+               "fn take(owner: &Owner) -> Token { owner.token }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
+    run_mblaze(mblaze,
+               "struct Token(u32); struct Owner { token: Token }\n"
+               "fn take(owner: *const Owner) -> Token { unsafe { (*owner).token } }\n",
+               (char *[]){"--lib", NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot move a non-Copy field out of a borrowed value", 1u);
 }
 
 static void test_integer_match_coverage(char *mblaze) {
@@ -405,6 +557,8 @@ int main(int argc, char **argv) {
     test_partial_c(mblaze);
     test_integer_match_coverage(mblaze);
     test_argument_types(mblaze);
+    test_receiver_and_trait_obligations(mblaze);
+    test_opaque_bounds(mblaze);
     test_deferred_assignment(mblaze);
     test_drop_diagnostics(mblaze);
     (void)puts("mblaze diagnostic tests passed");

@@ -366,6 +366,12 @@ typedef struct MbItemAttrs {
     bool provide;
     bool drop_with;
     bool consumes;
+    bool derives_default;
+    bool derives_copy;
+    bool derives_clone;
+    bool derives_debug;
+    bool derives_ord;
+    bool derives_partial_eq;
 } MbItemAttrs;
 
 static void apply_item_attrs(MbItem *it, const MbItemAttrs *attrs) {
@@ -374,6 +380,13 @@ static void apply_item_attrs(MbItem *it, const MbItemAttrs *attrs) {
         it->repr_align = attrs->align;
         it->repr_c = attrs->repr_c;
         it->is_linear = attrs->linear;
+        it->derives_default = attrs->derives_default && it->kind == MB_ITEM_STRUCT;
+        it->derives_copy = attrs->derives_copy;
+        it->derives_clone = attrs->derives_clone;
+        it->derives_debug = attrs->derives_debug;
+        it->derives_ord = attrs->derives_ord;
+        it->derives_partial_eq = attrs->derives_partial_eq;
+        if (attrs->derives_debug) { it->debug_name = it->name; }
     }
     if (it->kind == MB_ITEM_ENUM) {
         /* The Stage-0 C ABI uses a signed 32-bit C enum unless an explicit
@@ -388,9 +401,7 @@ static void apply_item_attrs(MbItem *it, const MbItemAttrs *attrs) {
 }
 
 static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_path_attr,
-                                bool *out_comptime, bool *out_derive_default,
-                                bool *out_copy, bool *out_clone, bool *out_debug, bool *out_ord,
-                                MbItemAttrs *attrs) {
+                                bool *out_comptime, MbItemAttrs *attrs) {
     if (out_cfg_test != NULL) {
         *out_cfg_test = false;
     }
@@ -463,19 +474,20 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
                 }
             }
         }
-        if ((out_derive_default != NULL || out_copy != NULL || out_clone != NULL || out_debug != NULL || out_ord != NULL) &&
-            p_peek(p, 1u)->kind == MB_TOK_IDENT &&
+        if (attrs != NULL && p_peek(p, 1u)->kind == MB_TOK_IDENT &&
             mb_str_eq_cstr(p_peek(p, 1u)->text, "derive") &&
             p_peek(p, 2u)->kind == MB_TOK_LPAREN) {
             size_t i;
             for (i = 3u; p_peek(p, i)->kind == MB_TOK_IDENT; i += 2u) {
                 while (p_peek(p, i + 1u)->kind == MB_TOK_COLONCOLON &&
                        p_peek(p, i + 2u)->kind == MB_TOK_IDENT) { i += 2u; }
-                if (out_derive_default != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Default")) { *out_derive_default = true; }
-                if (out_copy != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Copy")) { *out_copy = true; }
-                if (out_debug != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Debug")) { *out_debug = true; }
-                if (out_clone != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Clone")) { *out_clone = true; }
-                if (out_ord != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Ord")) { *out_ord = true; }
+                MbStr name = p_peek(p, i)->text;
+                if (mb_str_eq_cstr(name, "Default")) { attrs->derives_default = true; }
+                if (mb_str_eq_cstr(name, "Copy")) { attrs->derives_copy = true; }
+                if (mb_str_eq_cstr(name, "Debug")) { attrs->derives_debug = true; }
+                if (mb_str_eq_cstr(name, "Clone")) { attrs->derives_clone = true; }
+                if (mb_str_eq_cstr(name, "Ord")) { attrs->derives_ord = true; }
+                if (mb_str_eq_cstr(name, "PartialEq")) { attrs->derives_partial_eq = true; }
                 if (p_peek(p, i + 1u)->kind != MB_TOK_COMMA) { break; }
             }
         }
@@ -508,7 +520,7 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
 }
 
 static bool parse_outer_attrs(MbParser *p, bool *out_cfg_test) {
-    return parse_outer_attrs_ex(p, out_cfg_test, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return parse_outer_attrs_ex(p, out_cfg_test, NULL, NULL, NULL);
 }
 
 static bool parse_vis(MbParser *p, bool *out_is_pub) {
@@ -4062,12 +4074,11 @@ static MbExpr *parse_block(MbParser *p) {
             continue;
         }
         if (p_at(p, MB_TOK_HASH) && p_peek(p, 1u)->kind == MB_TOK_LBRACKET) {
-            if (!parse_outer_attrs_ex(p, NULL, NULL, &is_comptime, NULL, NULL, NULL, NULL, NULL, &attrs)) {
+            if (!parse_outer_attrs_ex(p, NULL, NULL, &is_comptime, &attrs)) {
                 vec_free(&stmts);
                 return NULL;
             }
-            if (!is_comptime && !attrs.linear && !attrs.provide && !attrs.drop_with && !attrs.consumes &&
-                attrs.align == 0u && !attrs.repr_c && attrs.tag_prim == MB_PRIM_NONE) { continue; }
+            if (p_at(p, MB_TOK_SEMI) || p_at(p, MB_TOK_RBRACE) || p_at(p, MB_TOK_EOF)) { continue; }
         }
         if (p_at(p, MB_TOK_KW_LET)) {
             MbStmt *st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
@@ -4720,7 +4731,7 @@ static MbItem *parse_fn_in_scope(
     vec_init(&usings, sizeof(MbUsingParam));
 
     if (allow_self) {
-        if (!parse_outer_attrs_ex(p, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &receiver_attrs)) {
+        if (!parse_outer_attrs_ex(p, NULL, NULL, NULL, &receiver_attrs)) {
             vec_free(&params);
             vec_free(&param_pats);
             vec_free(&usings);
@@ -4985,7 +4996,7 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
         bool skip_test = false;
         bool is_comptime = false;
         MbItemAttrs attrs = {0};
-        if (!parse_outer_attrs_ex(p, &skip_test, NULL, &is_comptime, NULL, NULL, NULL, NULL, NULL, &attrs)) {
+        if (!parse_outer_attrs_ex(p, &skip_test, NULL, &is_comptime, &attrs)) {
             vec_free(&methods);
             vec_free(&assoc_types);
             vec_free(&assoc_consts);
@@ -5183,7 +5194,7 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
         bool skip_test = false;
         bool is_comptime = false;
         MbItemAttrs attrs = {0};
-        if (!parse_outer_attrs_ex(p, &skip_test, NULL, &is_comptime, NULL, NULL, NULL, NULL, NULL, &attrs)) {
+        if (!parse_outer_attrs_ex(p, &skip_test, NULL, &is_comptime, &attrs)) {
             vec_free(&methods);
             vec_free(&assoc_types);
             vec_free(&assoc_consts);
@@ -5776,17 +5787,11 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         bool is_default = false;
         bool is_unsafe = false;
         bool is_comptime = false;
-        bool derives_default = false;
-        bool derives_copy = false;
-        bool derives_clone = false;
-        bool derives_debug = false;
-        bool derives_ord = false;
         MbItemAttrs attrs = {0};
         MbStr path_attr = mb_str_empty();
         MbItem *it = NULL;
 
-        if (!parse_outer_attrs_ex(p, &skip_cfg_test, &path_attr, &is_comptime, &derives_default,
-                                  &derives_copy, &derives_clone, &derives_debug, &derives_ord, &attrs)) {
+        if (!parse_outer_attrs_ex(p, &skip_cfg_test, &path_attr, &is_comptime, &attrs)) {
             goto item_failed;
         }
         if (p_eat(p, MB_TOK_SEMI)) {
@@ -5852,7 +5857,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                 while (!p_at(p, MB_TOK_RBRACE) && !p_at(p, MB_TOK_EOF)) {
                     bool f_skip = false;
                     bool f_pub = false;
-                    if (!parse_outer_attrs_ex(p, &f_skip, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)) {
+                    if (!parse_outer_attrs_ex(p, &f_skip, NULL, NULL, NULL)) {
                         goto item_failed;
                     }
                     if (!parse_vis(p, &f_pub)) {
@@ -5948,14 +5953,6 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             continue;
         }
         apply_item_attrs(it, &attrs);
-        it->derives_default = derives_default && it->kind == MB_ITEM_STRUCT;
-        if (it->kind == MB_ITEM_STRUCT || it->kind == MB_ITEM_ENUM) {
-            it->derives_copy = derives_copy;
-            it->derives_clone = derives_clone;
-            it->derives_debug = derives_debug;
-            it->derives_ord = derives_ord;
-            if (derives_debug) { it->debug_name = it->name; }
-        }
         if (is_comptime) { erase_comptime_body(p, it); }
         if (!vec_push(&items, &it)) {
             vec_free(&items);

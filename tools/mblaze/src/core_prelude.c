@@ -1403,6 +1403,9 @@ const char *mb_core_cell_source(void) {
     /* OnceCell never overwrites an occupied slot, so references returned by
      * get stay valid. Check occupancy after init in case it reenters set. */
     return
+        "impl<T: Copy> Clone for core::cell::Cell<T> {\n"
+        "    fn clone(&self) -> Self { core::cell::Cell::new(self.get()) }\n"
+        "}\n"
         "pub struct OnceCell<T> { value: UnsafeCell<Option<T>> }\n"
         "impl<T> OnceCell<T> {\n"
         "    pub const fn new() -> Self { Self { value: UnsafeCell::new(None) } }\n"
@@ -1616,6 +1619,10 @@ const char *mb_core_allocator_source(void) {
            "   }\n"
            "   Ok(block)\n"
            " }\n"
+           "}\n"
+           /* Keep allocator-backed cloning on the same to_vec_in path as slices. */
+           "impl<T: Clone, A: Allocator + Clone> Clone for std::vec::Vec<T, A> {\n"
+           " fn clone(&self) -> Self { self.as_slice().to_vec_in(self.alloc.clone()) }\n"
            "}\n";
 }
 const MbCoreTraitInfo *mb_core_lookup_trait(const char *path) {
@@ -1917,6 +1924,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_STR, "split_at", MB_CORE_SELF_REF, 1u, 1u, false, true, "(&str, &str)",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_split_at",
       "mb_str_split_at(({r}), ({0}))", NULL },
+    { MB_RECV_STR, "split_at_checked", MB_CORE_SELF_REF, 1u, 1u, false, true, "Option<(&str, &str)>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_STR, "is_char_boundary", MB_CORE_SELF_REF, 1u, 1u, false, true, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_is_char_boundary",
       "mb_str_is_char_boundary(({r}), ({0}))", NULL },
@@ -3178,7 +3187,8 @@ const char *const mb_std_host_source[] = {
     "}\n",
     "pub mod path {\n"
     "    pub struct Path { pub text: &str }\n"
-    "    #[derive(Clone)] pub struct PathBuf { pub path: Path }\n"
+    "    pub struct PathBuf { pub path: Path }\n"
+    "    impl Clone for PathBuf { fn clone(&self) -> Self { self.path.to_path_buf() } }\n"
     "    pub struct PathDisplay { text: &str }\n"
     "    extern \"C\" {\n"
     "        fn mb_host_path(text: &str) -> &Path;\n"

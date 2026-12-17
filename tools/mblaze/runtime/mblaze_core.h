@@ -2536,18 +2536,21 @@ static inline bool mb_str_is_char_boundary(MbStr s, size_t idx) {
     return !mb_utf8_is_cont(s.ptr[idx]);
 }
 
+static inline bool mb_str_split_at_checked(MbStr s, size_t mid, MbStrSplit *out) {
+    if (!mb_str_is_char_boundary(s, mid)) { return false; }
+    out->left.ptr = s.ptr;
+    out->left.len = mid;
+    out->right.ptr = (mid == 0u) ? s.ptr : (s.ptr + mid);
+    out->right.len = s.len - mid;
+    return true;
+}
+
 static inline MbStrSplit mb_str_split_at(MbStr s, size_t mid) {
     MbStrSplit out;
-    if (mid > s.len) {
-        mblaze_panic_bounds(mid, s.len);
-    }
-    if (!mb_str_is_char_boundary(s, mid)) {
+    if (!mb_str_split_at_checked(s, mid, &out)) {
+        if (mid > s.len) { mblaze_panic_bounds(mid, s.len); }
         mblaze_panic("mb_str_split_at: byte index is not a UTF-8 char boundary");
     }
-    out.left.ptr = s.ptr;
-    out.left.len = mid;
-    out.right.ptr = (mid == 0u) ? s.ptr : (s.ptr + mid);
-    out.right.len = s.len - mid;
     return out;
 }
 

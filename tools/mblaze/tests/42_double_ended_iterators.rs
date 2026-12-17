@@ -1,4 +1,14 @@
+fn words(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split_whitespace()
+}
+
 fn ends() {
+    let mut words = words(" first\tsecond　café ");
+    assert_eq!(words.next_back(), Some("café"));
+    assert_eq!(words.next(), Some("first"));
+    assert_eq!(words.next_back(), Some("second"));
+    assert!(words.next().is_none());
+
     let data = [1u8, 2, 3];
     let mut iter = data.iter();
     assert!(*iter.next_back().unwrap() == 3);
@@ -49,6 +59,19 @@ fn sources() {
 }
 
 fn range_queries() {
+    let mut stepped = (0usize..6usize).step_by(2usize);
+    assert!(stepped.len() == 3);
+    assert!(stepped.next_back() == Some(4usize));
+    assert!(stepped.next() == Some(0usize));
+    assert!(stepped.len() == 1);
+    assert!(stepped.next_back() == Some(2usize));
+    assert!(stepped.len() == 0 && stepped.next_back().is_none());
+    let mut odd = (0usize..7usize).step_by(3usize).rev();
+    assert!(odd.next() == Some(6usize));
+    assert!(odd.next() == Some(3usize));
+    assert!(odd.next() == Some(0usize));
+    assert!(odd.next().is_none());
+
     let mut range = 1usize..4;
     assert!(!range.is_empty() && range.len() == 3 && range.contains(&2));
     assert!(!range.contains(&4));

@@ -7,6 +7,14 @@ struct Bytes([u8; 3]);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank(u32, u32);
 
+impl From<u32> for Rank {
+    fn from(value: u32) -> Self { Rank(1, value) }
+}
+
+impl From<i32> for Rank {
+    fn from(value: i32) -> Self { Self::from(value.unsigned_abs()) }
+}
+
 fn increment(n: &u8) -> u8 {
     *n + 1
 }
@@ -169,6 +177,10 @@ fn arrays_and_integers() {
     let high = Rank(1, 9);
     assert!(high.min(low).1 == 7);
     assert!(low.max(high).1 == 9);
+    let limit = 8u32;
+    assert!(low.max(high).min(limit.into()).1 == 8);
+    let signed = -9i32;
+    assert!(Rank::from(signed).1 == 9);
     assert!(Rank(0, 10).clamp(low, high).1 == 7);
     assert!(Rank(2, 0).clamp(low, high).1 == 9);
     assert!(Rank(1, 8).clamp(low, high).1 == 8);
