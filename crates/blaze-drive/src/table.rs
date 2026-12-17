@@ -3,7 +3,7 @@
 //! on average, so a step costs the same at ten jobs and at a million.
 //!
 //! [`Table`] is open addressing with linear probing and backward-shift removal (no tombstones),
-//! at most half full, doubling when it would pass that. Its keys are content ids or counters, so
+//! at most 75% full, doubling when it would pass that. Its keys are content ids or counters, so
 //! the hash is the key's own bits ([`Hashed`]): no seed, no hasher state, and the layout is a
 //! function of the insertions alone (rule 25: nothing printed or stored follows it; what is
 //! written sorts first).
@@ -65,11 +65,50 @@ fn h2(hash: u64) -> u8 {
     (hash >> 57) as u8
 }
 
+/// Width follows the dense entry count, independent of the number of buckets.
+enum TableIndices<A: Allocator> {
+    U32(Vec<u32, A>),
+    Usize(Vec<usize, A>),
+}
+
+impl<A: Allocator + Clone> TableIndices<A> {
+    fn at(&self, bucket: usize) -> usize {
+        match self {
+            Self::U32(indices) => indices[bucket] as usize,
+            Self::Usize(indices) => indices[bucket],
+        }
+    }
+
+    fn set(&mut self, bucket: usize, entry: usize) {
+        match self {
+            Self::U32(indices) if entry < u32::MAX as usize => indices[bucket] = entry as u32,
+            Self::U32(indices) => {
+                // The first insertion beyond u32::MAX entries widens before
+                // the new control byte is published. Bucket positions stay put.
+                let mut wide = Vec::with_capacity_in(indices.len(), indices.allocator().clone());
+                for &index in indices.iter() {
+                    wide.push(index as usize);
+                }
+                wide[bucket] = entry;
+                *self = Self::Usize(wide);
+            }
+            Self::Usize(indices) => indices[bucket] = entry,
+        }
+    }
+
+    fn copy_bucket(&mut self, from: usize, to: usize) {
+        match self {
+            Self::U32(indices) => indices[to] = indices[from],
+            Self::Usize(indices) => indices[to] = indices[from],
+        }
+    }
+}
+
 pub struct Table<K, V, A: Allocator + Clone> {
     /// One byte per bucket: `EMPTY` or the 7-bit H2 fingerprint of the occupant's hash.
     ctrl: Vec<u8, A>,
     /// Bucket-to-entry index into `entries` (valid where `ctrl[i] != EMPTY`).
-    indices: Vec<u32, A>,
+    indices: TableIndices<A>,
     /// Densely packed live `(K, V)` entries (zero `Option` discriminant or empty-slot waste).
     entries: Vec<(K, V), A>,
     /// Reused list of buckets to shift, so a panicking hash leaves the table intact.
@@ -82,7 +121,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     pub fn new_in(alloc: A) -> Table<K, V, A> {
         Table {
             ctrl: Vec::new_in(alloc.clone()),
-            indices: Vec::new_in(alloc.clone()),
+            indices: TableIndices::U32(Vec::new_in(alloc.clone())),
             entries: Vec::new_in(alloc.clone()),
             shifts: Vec::new_in(alloc.clone()),
             alloc,
@@ -125,7 +164,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
                 return Err(at);
             }
             if c == tag {
-                let idx = self.indices[at] as usize;
+                let idx = self.indices.at(at);
                 if self.entries[idx].0 == *key {
                     return Ok(at);
                 }
@@ -139,7 +178,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
             return None;
         }
         let at = self.find(key).ok()?;
-        Some(&self.entries[self.indices[at] as usize].1)
+        Some(&self.entries[self.indices.at(at)].1)
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
@@ -147,7 +186,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
             return None;
         }
         let at = self.find(key).ok()?;
-        let idx = self.indices[at] as usize;
+        let idx = self.indices.at(at);
         Some(&mut self.entries[idx].1)
     }
 
@@ -157,19 +196,19 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         // 75% load factor (`(len + 1) / cap > 3 / 4`).
-        if (self.entries.len() + 1) * 4 > self.ctrl.len() * 3 {
+        if self.entries.len() >= self.ctrl.len() / 4 * 3 {
             self.grow();
         }
         match self.find(&key) {
             Ok(at) => {
-                let idx = self.indices[at] as usize;
+                let idx = self.indices.at(at);
                 Some(core::mem::replace(&mut self.entries[idx].1, value))
             }
             Err(at) => {
-                let idx = u32::try_from(self.entries.len()).expect("table exceeds u32::MAX entries");
-                self.ctrl[at] = h2(key.hash());
-                self.indices[at] = idx;
+                let tag = h2(key.hash());
+                self.indices.set(at, self.entries.len());
                 self.entries.push((key, value));
+                self.ctrl[at] = tag;
                 None
             }
         }
@@ -177,14 +216,15 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
 
     fn grow(&mut self) {
         let size = (self.ctrl.len() * 2).max(16);
-        let target_entries = (size * 3) / 4;
+        let target_entries = size / 4 * 3;
         if self.entries.capacity() < target_entries {
             self.entries.reserve(target_entries - self.entries.len());
         }
-        let mut ctrl = Vec::with_capacity_in(size, self.alloc.clone());
-        ctrl.resize(size, EMPTY);
-        let mut indices = Vec::with_capacity_in(size, self.alloc.clone());
-        indices.resize(size, 0);
+        let mut ctrl = Vec::from_elem_in(EMPTY, size, self.alloc.clone());
+        let mut indices = match &self.indices {
+            TableIndices::U32(_) => TableIndices::U32(Vec::from_elem_in(0, size, self.alloc.clone())),
+            TableIndices::Usize(_) => TableIndices::Usize(Vec::from_elem_in(0, size, self.alloc.clone())),
+        };
         let mask = size - 1;
         // Re-index existing entries in place without moving any `(K, V)` values.
         for (idx, (key, _)) in self.entries.iter().enumerate() {
@@ -194,7 +234,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
                 self.tick();
                 if ctrl[at] == EMPTY {
                     ctrl[at] = h2(h);
-                    indices[at] = idx as u32;
+                    indices.set(at, idx);
                     break;
                 }
                 at = (at + 1) & mask;
@@ -210,12 +250,16 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
             return None;
         }
         let at = self.find(key).ok()?;
-        let removed_idx = self.indices[at] as usize;
+        let removed_idx = self.indices.at(at);
         let last = self.entries.len() - 1;
         let moved = if removed_idx == last {
             None
         } else {
-            Some(self.find(&self.entries[last].0).expect("last entry must have a bucket"))
+            // Refuse removal before mutation if a key changed its hash.
+            match self.find(&self.entries[last].0) {
+                Ok(bucket) if self.indices.at(bucket) == last => Some(bucket),
+                Ok(_) | Err(_) => panic!("table invariant violated: last entry has no matching bucket"),
+            }
         };
         // Backward shift over the compact ctrl/index arrays: each later bucket of the run moves
         // into the hole unless its home lies after the hole (cyclically), keeping probe chains
@@ -230,7 +274,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
             if c == EMPTY {
                 break;
             }
-            let idx = self.indices[next] as usize;
+            let idx = self.indices.at(next);
             let home = self.entries[idx].0.hash() as usize & mask;
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
                 self.shifts.push(next);
@@ -241,12 +285,12 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         // All callbacks and allocations are complete. Patch the swap target first
         // so a shifted bucket carries its new dense index along with it.
         if let Some(bucket) = moved {
-            self.indices[bucket] = removed_idx as u32;
+            self.indices.copy_bucket(at, bucket);
         }
         hole = at;
         for &next in self.shifts.iter() {
             self.ctrl[hole] = self.ctrl[next];
-            self.indices[hole] = self.indices[next];
+            self.indices.copy_bucket(next, hole);
             hole = next;
         }
         self.ctrl[hole] = EMPTY;
@@ -271,7 +315,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     pub fn take_all(&mut self) -> <Vec<(K, V), A> as IntoIterator>::IntoIter {
         // Finish fallible allocator clones before detaching any of the arrays.
         let ctrl = Vec::new_in(self.alloc.clone());
-        let indices = Vec::new_in(self.alloc.clone());
+        let indices = TableIndices::U32(Vec::new_in(self.alloc.clone()));
         let entries = Vec::new_in(self.alloc.clone());
         let _old_ctrl = core::mem::replace(&mut self.ctrl, ctrl);
         let _old_indices = core::mem::replace(&mut self.indices, indices);
@@ -325,7 +369,25 @@ mod tests {
     use blaze_own::Alloc;
     use blaze_sim::{Broke, Config as SimConfig, check};
 
-    use super::Table;
+    use super::{Table, TableIndices};
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn widening_preserves_bucket_indices() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut indices = TableIndices::U32(blaze_own::Vec::from_elem_in(0, 3, alloc));
+        let limit = u32::MAX as usize;
+        indices.set(0, limit - 1);
+        assert!(matches!(&indices, TableIndices::U32(_)));
+        indices.set(1, limit);
+        assert!(matches!(&indices, TableIndices::Usize(_)));
+        indices.set(2, limit + 1);
+        assert_eq!(indices.at(0), limit - 1);
+        assert_eq!(indices.at(1), limit);
+        assert_eq!(indices.at(2), limit + 1);
+        indices.copy_bucket(2, 0);
+        assert_eq!(indices.at(0), limit + 1);
+    }
 
     /// A model check against `BTreeMap`: any sequence of inserts and removes over a small key
     /// space (so chains collide and wrap) leaves the same map.

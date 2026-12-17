@@ -244,7 +244,7 @@ enum TaskState<'a> {
     Ready,
     Running(Worker),
     /// Parked on a Need (R2): run again when each cell is final.
-    Waiting(Needs<'a>),
+    Waiting(Needs<'a>, Mark),
     /// Its result, merged when its tick closes (R3).
     Answered(Buffer<'a>),
     Merged,
@@ -267,8 +267,6 @@ struct Entry<'a> {
     stage: Stage,
     state: TaskState<'a>,
     parks: u16,
-    /// While Waiting: what it waits on.
-    mark: Option<Mark>,
 }
 
 impl Entry<'_> {
@@ -717,7 +715,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 let name = *self.running_set.first()?;
                 match self.tasks.get(&name)?.state {
                     TaskState::Running(worker) => Some(Wait::Worker { worker, name }),
-                    _ => None,
+                    TaskState::Ready | TaskState::Waiting(..) | TaskState::Answered(_) | TaskState::Merged => None,
                 }?
             }
         };
@@ -741,10 +739,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             (State::Ticking { left }, Event::Ran(returned)) => self.ran(left, returned, out),
             (State::Growing { by }, Event::Grown { by: grown, planned }) if grown == by => {
                 self.engine.grow(by, planned)?;
-                if self.to_grow.remove(&by)
-                    && let Some(into) = self.kinds.of(by.kind).and_then(|facts| facts.grows_into)
-                {
-                    self.to_grow_into[into.index()] -= 1;
+                if self.to_grow.remove(&by) {
+                    if let Some(into) = self.kinds.of(by.kind).and_then(|facts| facts.grows_into) {
+                        self.to_grow_into[into.index()] -= 1;
+                    }
                 }
                 self.open(out)
             }
@@ -792,8 +790,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             self.queue.push(*name);
         }
         if self.queue.is_empty() {
-            if let Some((name, read)) = self.first_waiting() {
-                return Err(self.stall(name, read));
+            if let Some(&name) = self.waiting_set.first() {
+                let Some(TaskState::Waiting(_, mark)) = self.tasks.get(&name).map(|entry| &entry.state) else {
+                    return Err(Error::PendingLeft { name });
+                };
+                return Err(self.stall(name, mark.need));
             }
             if let Some(&name) = self.held.first().or(self.dormant.first()) {
                 return Err(Error::PendingLeft { name });
@@ -807,9 +808,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
         self.next = 0;
         self.state = State::Ticking { left: self.queue.len() };
-        while self.next < self.queue.len()
-            && let Some(worker) = self.free.pop()
-        {
+        while self.next < self.queue.len() {
+            let Some(worker) = self.free.pop() else { break };
             self.start(worker, out)?;
         }
         Ok(Stepped::Going(self))
@@ -832,7 +832,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let Returned { worker, name, ran, out: written, took, learned } = returned;
         let key = match self.tasks.get(&name) {
             Some(entry) if matches!(entry.state, TaskState::Running(running) if running == worker) => entry.task.key,
-            _ => return Err(Error::NotRunning { name, worker }),
+            Some(_) | None => return Err(Error::NotRunning { name, worker }),
         };
         // An engine error the run's host met on the walk is the request's (rule 3); what the
         // host proved final stays proved for the rest of the request.
@@ -863,7 +863,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 TaskState::Answered(_) => {
                     self.answered_set.insert(name);
                 }
-                TaskState::Waiting(_) => {
+                TaskState::Waiting(..) => {
                     self.waiting_set.insert(name);
                 }
                 TaskState::Ready => {
@@ -909,10 +909,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             return Err(Error::ParkedTooOften { name, parks: entry.parks.saturating_add(1), cap });
         }
         entry.parks += 1;
-        entry.mark = Some(Mark { need: needs.first(), parked: now, since: now });
+        let mark = Mark { need: needs.first(), parked: now, since: now };
         let parks = entry.parks;
         self.most_parks = self.most_parks.max(parks);
-        Ok(TaskState::Waiting(needs))
+        Ok(TaskState::Waiting(needs, mark))
     }
 
     /// Keeps what a memo proved final (R1).
@@ -938,20 +938,20 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     /// Inserts `name` into `dormant`, maintaining per-stage dormant counters in O(1).
     #[inline]
     fn insert_dormant(&mut self, name: Name) {
-        if self.dormant.insert(name)
-            && let Some(facts) = self.kinds.of(name.kind)
-        {
-            self.dormant_by_stage[facts.stage.index()] += 1;
+        if self.dormant.insert(name) {
+            if let Some(facts) = self.kinds.of(name.kind) {
+                self.dormant_by_stage[facts.stage.index()] += 1;
+            }
         }
     }
 
     /// Removes `name` from `dormant`, maintaining per-stage dormant counters in O(1).
     #[inline]
     fn remove_dormant(&mut self, name: &Name) {
-        if self.dormant.remove(name)
-            && let Some(facts) = self.kinds.of(name.kind)
-        {
-            self.dormant_by_stage[facts.stage.index()] -= 1;
+        if self.dormant.remove(name) {
+            if let Some(facts) = self.kinds.of(name.kind) {
+                self.dormant_by_stage[facts.stage.index()] -= 1;
+            }
         }
     }
 
@@ -1026,8 +1026,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         {
             let facts = self.facts();
             for name in self.waiting_set.iter() {
-                let Some(entry) = self.tasks.get(name) else { continue };
-                let TaskState::Waiting(needs) = &entry.state else { continue };
+                let Some(TaskState::Waiting(needs, _)) = self.tasks.get(name).map(|entry| &entry.state) else {
+                    return Err(Error::PendingLeft { name: *name });
+                };
                 let mut waits_on = None;
                 for read in needs.cells().iter() {
                     if !facts.settled(read.of, &mut memo, Some(&mut found))? && waits_on.is_none() {
@@ -1040,19 +1041,21 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         self.absorb(&memo);
         let (now, lost) = (self.now, self.loses_wakes());
         for (name, waits_on) in looked.iter() {
-            let Some(mark) = self.tasks.get(name).and_then(|entry| entry.mark) else { continue };
-            self.charge_wait(name.kind, mark.need.of, now.0.saturating_sub(mark.since.0));
-            let Some(entry) = self.tasks.get_mut(name) else { continue };
+            let entry = self.tasks.get_mut(name).ok_or(Error::PendingLeft { name: *name })?;
+            let TaskState::Waiting(_, mark) = &mut entry.state else {
+                return Err(Error::PendingLeft { name: *name });
+            };
+            let previous = *mark;
             match waits_on {
                 None if !lost => {
                     self.waiting_set.remove(name);
                     self.ready_set.insert(*name);
                     entry.state = TaskState::Ready;
-                    entry.mark = None;
                 }
-                None => entry.mark = Some(Mark { since: now, ..mark }),
-                Some(need) => entry.mark = Some(Mark { need: *need, parked: mark.parked, since: now }),
+                None => mark.since = now,
+                Some(need) => *mark = Mark { need: *need, parked: previous.parked, since: now },
             }
+            self.charge_wait(name.kind, previous.need.of, now.0.saturating_sub(previous.since.0));
         }
         found.sort_unstable();
         found.dedup();
@@ -1225,19 +1228,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     /// Each merged task whose kind grows owes one growth (R4).
     fn owe_growth(&mut self, merged: &[Name]) {
         for name in merged.iter() {
-            if let Some(into) = self.kinds.of(name.kind).and_then(|facts| facts.grows_into)
-                && self.to_grow.insert(*name)
-            {
-                self.to_grow_into[into.index()] += 1;
+            if let Some(into) = self.kinds.of(name.kind).and_then(|facts| facts.grows_into) {
+                if self.to_grow.insert(*name) {
+                    self.to_grow_into[into.index()] += 1;
+                }
             }
         }
-    }
-
-    /// The first parked task, by name, and its first still-unresolved need.
-    fn first_waiting(&self) -> Option<(Name, CellId)> {
-        let name = *self.waiting_set.first()?;
-        let mark = self.tasks.get(&name).and_then(|entry| entry.mark).expect("waiting task has a wait mark");
-        Some((name, mark.need))
     }
 
     /// The task parked longest, by name on a tie, with what it waits on now (R5).
@@ -1245,7 +1241,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let mut longest: Option<Parked> = None;
         for name in self.waiting_set.iter() {
             let Some(entry) = self.tasks.get(name) else { continue };
-            let (TaskState::Waiting(_), Some(mark)) = (&entry.state, entry.mark) else { continue };
+            let TaskState::Waiting(_, mark) = &entry.state else { continue };
             if longest.is_none_or(|held| mark.parked.0 < held.since.0) {
                 longest = Some(Parked { name: *name, need: mark.need, since: mark.parked });
             }
@@ -1332,8 +1328,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             visited.insert(*start, Some(0));
             path.push((*start, 0));
             while let Some((at, next)) = path.last_mut() {
-                let Some(TaskState::Waiting(needs)) = self.tasks.get(at).map(|entry| &entry.state) else {
-                    unreachable!("waiting index contains a non-waiting task");
+                let Some(TaskState::Waiting(needs, _)) = self.tasks.get(at).map(|entry| &entry.state) else {
+                    return Error::PendingLeft { name: *at };
                 };
                 let Some(need) = needs.cells().get(*next) else {
                     visited.insert(*at, None);
@@ -1373,7 +1369,7 @@ fn admit<'a>(tasks: &mut SMap<'a, Name, Entry<'a>>, task: Task, cause: Cause, st
     if tasks.contains_key(&name) {
         return Err(Error::EnteredTwice { name });
     }
-    tasks.insert(name, Entry { task, cause, stage, state: TaskState::Ready, parks: 0, mark: None });
+    tasks.insert(name, Entry { task, cause, stage, state: TaskState::Ready, parks: 0 });
     Ok(())
 }
 

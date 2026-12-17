@@ -219,7 +219,7 @@ fn table(rows: &Rows, body: &Body, unit: usize, how: Plan) -> Option<u64> {
     }
     match rows.get(&body.name) {
         Some((checked, answer)) if *checked == unit || how == Plan::FirstChecksAlone => Some(*answer),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 

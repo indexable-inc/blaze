@@ -546,6 +546,50 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
     Ok(order)
 }
 
+/// End offsets and hash slots choose their widths independently. Only slots reserve MAX.
+#[derive(PartialEq, Eq)]
+enum IndexVec<'a> {
+    U32(SVec<'a, u32>),
+    Usize(SVec<'a, usize>),
+}
+
+impl<'a> IndexVec<'a> {
+    fn compact(capacity: usize, alloc: SharedAlloc<'a>) -> Self {
+        Self::U32(Vec::with_capacity_in(capacity, alloc))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::U32(v) => v.len(),
+            Self::Usize(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<usize> {
+        match self {
+            Self::U32(v) => v.get(idx).map(|&n| n as usize),
+            Self::Usize(v) => v.get(idx).copied(),
+        }
+    }
+
+    // Use the actual cumulative edge count, even if a merge overestimated its output.
+    fn push_end(&mut self, end: usize) {
+        match self {
+            Self::U32(v) => match u32::try_from(end) {
+                Ok(n) => v.push(n),
+                Err(_) => {
+                    let mut wide = Vec::with_capacity_in(v.capacity().max(v.len() + 1), *v.allocator());
+                    wide.extend(v.iter().map(|&n| n as usize));
+                    wide.push(end);
+                    *self = Self::Usize(wide);
+                }
+            },
+            Self::Usize(v) => v.push(end),
+        }
+    }
+}
+
 /// Flat Compressed Sparse Row reverse index of cell readers (`CellId -> sorted unique &[Name]`).
 ///
 /// Replaces `BTreeMap<CellId, BTreeSet<Name>>`: every cell key lives in one sorted `SVec<CellId>`
@@ -556,57 +600,79 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
 pub struct Readers<'a> {
     keys: SVec<'a, CellId>,
     items: SVec<'a, Name>,
-    ends: SVec<'a, u32>,
-    slots: SVec<'a, u32>,
+    // Offsets and row numbers are local vector indices, never wire-format counts.
+    ends: IndexVec<'a>,
+    slots: IndexVec<'a>,
     alloc: SharedAlloc<'a>,
 }
 
 impl<'a> Readers<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Readers<'a> {
-        Readers { keys: Vec::new_in(alloc), items: Vec::new_in(alloc), ends: Vec::new_in(alloc), slots: Vec::new_in(alloc), alloc }
+        Readers {
+            keys: Vec::new_in(alloc),
+            items: Vec::new_in(alloc),
+            ends: IndexVec::compact(0, alloc),
+            slots: IndexVec::compact(0, alloc),
+            alloc,
+        }
     }
 
-    /// Every nonempty row contributes at least one edge to the u32 end offsets,
-    /// so u32::MAX cannot be a row index. At least half the slots stay empty.
+    /// At least half the slots stay empty. A CellId occupies more than four
+    /// bytes, so even rounding twice the key count up to a power of two fits.
     fn reindex(&mut self) {
-        self.slots.clear();
-        if self.keys.is_empty() {
+        let compact = self.keys.len() < u32::MAX as usize;
+        if compact != matches!(&self.slots, IndexVec::U32(_)) {
+            self.slots = if compact {
+                IndexVec::compact(0, self.alloc)
+            } else {
+                IndexVec::Usize(Vec::new_in(self.alloc))
+            };
+        }
+        match &mut self.slots {
+            IndexVec::U32(v) => Self::fill_slots(&self.keys, v, u32::MAX, 0u32..),
+            IndexVec::Usize(v) => Self::fill_slots(&self.keys, v, usize::MAX, 0usize..),
+        }
+    }
+
+    fn fill_slots<I: Copy + Eq>(keys: &[CellId], slots: &mut SVec<'a, I>, empty: I, rows: impl Iterator<Item = I>) {
+        slots.clear();
+        if keys.is_empty() {
             return;
         }
-        let size = (2 * self.keys.len()).next_power_of_two();
-        self.slots.resize(size, u32::MAX);
-        for (row, id) in (0u32..).zip(self.keys.iter()) {
-            let mut slot = Self::home(id, size);
-            while self.slots[slot] != u32::MAX {
-                slot = (slot + 1) & (size - 1);
+        let size = (2 * keys.len()).next_power_of_two();
+        slots.resize(size, empty);
+        for (id, row) in keys.iter().zip(rows) {
+            let (before, after) = slots.split_at_mut(Self::home(id, size));
+            for slot in after.iter_mut().chain(before.iter_mut()) {
+                if *slot == empty {
+                    *slot = row;
+                    break;
+                }
             }
-            self.slots[slot] = row;
         }
     }
 
     #[inline]
     fn home(id: &CellId, size: usize) -> usize {
         // Only the low log2(size) bits select a slot, including on 32-bit hosts.
-        let mask = u64::try_from(size - 1).expect("reader slot mask fits u64");
-        usize::try_from(blaze_hash::DigestKey::digest_word(id) & mask).expect("masked slot fits usize")
+        (blaze_hash::DigestKey::digest_word(id) as usize) & (size - 1)
     }
 
     #[inline]
     fn row(&self, idx: usize) -> Option<&[Name]> {
-        let end = usize::try_from(*self.ends.get(idx)?).ok()?;
+        let end = self.ends.get(idx)?;
         let start = if idx == 0 {
             0
         } else {
-            usize::try_from(*self.ends.get(idx - 1)?).ok()?
+            self.ends.get(idx - 1)?
         };
         self.items.get(start..end)
     }
 
     #[inline]
-    fn push_csr_slice(items: &mut SVec<'a, Name>, ends: &mut SVec<'a, u32>, slice: &[Name]) {
+    fn push_csr_slice(items: &mut SVec<'a, Name>, ends: &mut IndexVec<'a>, slice: &[Name]) {
         items.extend_from_slice(slice);
-        let end = u32::try_from(items.len()).expect("Readers edges fit in u32");
-        ends.push(end);
+        ends.push_end(items.len());
     }
 
     #[inline]
@@ -630,13 +696,13 @@ impl<'a> Readers<'a> {
         if size == 0 {
             return None;
         }
-        let mut slot = Self::home(id, size);
-        while self.slots[slot] != u32::MAX {
-            let row = usize::try_from(self.slots[slot]).ok()?;
-            if self.keys[row] == *id {
+        let home = Self::home(id, size);
+        for slot in (home..size).chain(0..home) {
+            // Both empty sentinels lie outside the corresponding key range.
+            let row = self.slots.get(slot)?;
+            if self.keys.get(row)? == id {
                 return self.row(row);
             }
-            slot = (slot + 1) & (size - 1);
         }
         None
     }
@@ -666,21 +732,24 @@ impl<'a> Readers<'a> {
         if pairs.is_empty() {
             return Readers::new_in(alloc);
         }
-        canonicalize(&mut pairs, Alloc::from(alloc), |&(id, reader)| (name_order(id.of), id.cell.0, name_order(reader)));
+        crate::readers::canonicalize_in_place(&mut pairs);
         pairs.dedup();
         let distinct_cells = pairs.chunk_by(|a, b| a.0 == b.0).count();
         let mut keys = Vec::with_capacity_in(distinct_cells, alloc);
         let mut items = Vec::with_capacity_in(pairs.len(), alloc);
-        let mut ends = Vec::with_capacity_in(distinct_cells, alloc);
+        let mut ends = if pairs.len() > u32::MAX as usize {
+            IndexVec::Usize(Vec::with_capacity_in(distinct_cells, alloc))
+        } else {
+            IndexVec::compact(distinct_cells, alloc)
+        };
         for run in pairs.chunk_by(|a, b| a.0 == b.0) {
             if let Some(&(cell, _)) = run.first() {
                 keys.push(cell);
                 items.extend(run.iter().map(|&(_, reader)| reader));
-                let end = u32::try_from(items.len()).expect("Readers edges fit in u32");
-                ends.push(end);
+                ends.push_end(items.len());
             }
         }
-        let mut readers = Readers { keys, items, ends, slots: Vec::new_in(alloc), alloc };
+        let mut readers = Readers { keys, items, ends, slots: IndexVec::compact(0, alloc), alloc };
         readers.reindex();
         readers
     }
@@ -724,7 +793,7 @@ impl<'a> Readers<'a> {
             let est_cells = total.div_ceil(4);
             let mut keys = Vec::with_capacity_in(est_cells, alloc);
             let mut items = Vec::with_capacity_in(total, alloc);
-            let mut ends = Vec::with_capacity_in(est_cells, alloc);
+            let mut ends = IndexVec::compact(est_cells, alloc);
             let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
             for (id, delta) in edits.iter() {
                 scratch.clear();
@@ -759,7 +828,7 @@ impl<'a> Readers<'a> {
         let est_edges = self.items.len().saturating_add(added_edges);
         let mut new_keys = Vec::with_capacity_in(est_cells, alloc);
         let mut new_items = Vec::with_capacity_in(est_edges, alloc);
-        let mut new_ends = Vec::with_capacity_in(est_cells, alloc);
+        let mut new_ends = IndexVec::compact(est_cells, alloc);
         let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
 
         let mut old_iter = self.iter().peekable();
@@ -1686,7 +1755,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     let count = engine.edit_counts.entry(planned.phase).or_insert(0);
                     *count = count.saturating_add(1);
                 }
-                canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name));
+                canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name))?;
                 for name in removed_members(&old.names, &names).chain(removed_members(owed, &names)) {
                     engine.view.unowe(name);
                     retire_stack.push(name);
@@ -2061,7 +2130,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// once, sorted by name, and merged with the prior readers in one pass.
     fn readers_into(&mut self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
         self.base_readers_into(id, out)?;
-        self.index.edits_of(id, &mut self.edits);
+        self.index.edits_of(id, &mut self.edits)?;
         let stale = self.plant == Plant::ReadersStale;
         merge_readers(out, self.edits.iter().copied().filter(|&(_, added)| !stale || added), Vec::resize);
         Ok(())
@@ -2072,7 +2141,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if self.has_prior_rows || self.plant != Plant::None {
             self.view.last_readers_into(id, out)?;
             // Dense handle order need not be name order.
-            canonicalize(out, Alloc::from(self.alloc), |&name| name_order(name));
+            canonicalize(out, Alloc::from(self.alloc), |&name| name_order(name))?;
             out.dedup();
         }
         Ok(())
@@ -3399,7 +3468,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             for key in orphan_candidates.iter() {
                 sorted_orphans.push(key.0);
             }
-            canonicalize(&mut sorted_orphans, Alloc::from(alloc), |&name| name_order(name));
+            canonicalize(&mut sorted_orphans, Alloc::from(alloc), |&name| name_order(name))?;
             for &definer in sorted_orphans.iter() {
                 if detached.as_ref().is_none_or(|rows| !rows.contains(&NameKey(definer)))
                     && self.view.row(definer)?.is_some_and(|row| row.inline)
@@ -3408,7 +3477,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
             }
         }
-        canonicalize(&mut retired_cells, Alloc::from(alloc), |id| (name_order(id.of), id.cell.0));
+        canonicalize(&mut retired_cells, Alloc::from(alloc), |id| (name_order(id.of), id.cell.0))?;
         retired_cells.dedup();
         for &id in retired_cells.iter() {
             self.view.set_cell(id, None);
@@ -4071,6 +4140,20 @@ mod readers_csr_tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn readers_csr_widens_only_past_the_last_compact_end() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut ends = IndexVec::compact(2, alloc);
+        let last = u32::MAX as usize;
+        ends.push_end(last);
+        assert!(matches!(&ends, IndexVec::U32(_)));
+        ends.push_end(last + 1);
+        assert!(matches!(&ends, IndexVec::Usize(_)));
+        assert_eq!(ends.get(0), Some(last));
+        assert_eq!(ends.get(1), Some(last + 1));
+    }
+
     #[test]
     fn readers_csr_matches_btreemap_oracle_cold_and_incremental() {
         let alloc = blaze_own::testing::heap().shared();
@@ -4094,6 +4177,8 @@ mod readers_csr_tests {
         csr.apply_edits(&cold_edits);
 
         let check_eq = |csr: &Readers<'_>, oracle: &StdMap<CellId, StdSet<Name>>| {
+            assert!(matches!(&csr.ends, IndexVec::U32(_)));
+            assert!(matches!(&csr.slots, IndexVec::U32(_)));
             assert_eq!(csr.len(), oracle.len());
             assert_eq!(csr.is_empty(), oracle.is_empty());
             for (cid, expected) in oracle.iter() {

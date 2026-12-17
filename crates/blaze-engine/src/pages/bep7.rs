@@ -33,7 +33,7 @@ use super::view::{self, PageDicts, VerifiedPage};
 use super::{
     CAUSES, CELL, CELLS, FAILED, FILE_MEMBER, FILES, ID, INDEXED, INLINE, NAME, OWED_CELLS,
     OWED_TASKS, PAGE_MAGIC, READERS, RECORDS, ROWS, SECTIONS, SVec, put_id, put_name, put_phase,
-    PagesError, put_u32,
+    PagesError,
 };
 use crate::engine::{Cause, CellId, Gen, Planned, Row, SMap};
 use crate::overlay::ModBloom;
@@ -328,21 +328,22 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
         }
     }
 
-    fn finalize(&mut self) {
+    fn finalize(&mut self) -> Result<(), &'static str> {
         if self.tasks.is_none() {
             self.names.sort_unstable();
             for (i, &n) in self.names.iter().enumerate() {
-                self.name_map.insert(NameKey(n), u32::try_from(i).expect("dictionary fits the checked BEP9 page size"));
+                self.name_map.insert(NameKey(n), opt_u32(i).ok_or("dictionary index")?);
             }
             self.cells.sort_unstable();
             for (i, &c) in self.cells.iter().enumerate() {
-                self.cell_map.insert(CellKey(c), u32::try_from(i).expect("dictionary fits the checked BEP9 page size"));
+                self.cell_map.insert(CellKey(c), opt_u32(i).ok_or("dictionary index")?);
             }
         }
         self.ids.sort_unstable();
         for (i, &id) in self.ids.iter().enumerate() {
-            self.id_map.insert(IdKey(id), u32::try_from(i).expect("dictionary fits the checked BEP9 page size"));
+            self.id_map.insert(IdKey(id), opt_u32(i).ok_or("dictionary index")?);
         }
+        Ok(())
     }
 
     pub(super) fn names_len(&self) -> usize {
@@ -477,6 +478,11 @@ pub(super) fn cause_len_v7(cause: Cause) -> usize {
     }
 }
 
+pub(super) fn put_u32(out: &mut SVec<'_, u8>, value: usize) -> Result<(), &'static str> {
+    put_idx(out, opt_u32(value).ok_or("page count or offset")?);
+    Ok(())
+}
+
 pub(super) fn write_header_v7<A: Allocator + Copy>(
     page: &mut SVec<'_, u8>,
     bits: u8,
@@ -484,17 +490,18 @@ pub(super) fn write_header_v7<A: Allocator + Copy>(
     page_flags: u8,
     dicts: &DictBuilder<'_, '_, A>,
     counts: [usize; SECTIONS],
-) {
+) -> Result<(), &'static str> {
     page.extend_from_slice(PAGE_MAGIC);
     page.push(bits);
     page.extend_from_slice(&index.to_le_bytes());
     page.push(page_flags);
-    put_u32(page, dicts.names_len());
-    put_u32(page, dicts.cells_len());
-    put_u32(page, dicts.ids_len());
+    put_u32(page, dicts.names_len())?;
+    put_u32(page, dicts.cells_len())?;
+    put_u32(page, dicts.ids_len())?;
     for count in counts {
-        put_u32(page, count);
+        put_u32(page, count)?;
     }
+    Ok(())
 }
 
 #[inline]
@@ -1073,14 +1080,14 @@ fn write_entry_v8<A: Allocator + Copy>(
                     | u8::from(row.failed) * FAILED
                     | u8::from(bloom_count > 0) * HAS_BLOOMS;
                 out.push(flags);
-                put_u32(out, row.defines.len());
-                put_u32(out, row.reads.len());
+                put_u32(out, row.defines.len())?;
+                put_u32(out, row.reads.len())?;
                 for &(cell, digest) in row.defines.iter() {
                     out.extend_from_slice(&cell.0);
                     put_idx(out, dicts.id_idx(&digest)?);
                 }
                 let vslice = varint_arena.get(varint_start..varint_end).unwrap_or(&[]);
-                put_u32(out, vslice.len());
+                put_u32(out, vslice.len())?;
                 out.extend_from_slice(vslice);
                 if bloom_count > 0 {
                     out.extend_from_slice(&bloom_count.to_le_bytes());
@@ -1118,7 +1125,7 @@ fn write_entry_v8<A: Allocator + Copy>(
         EntrySource::FileFlat(b) => {
             put_idx(out, dicts.name_idx(view::name(b))?);
             let members = b.get(NAME + 4..).unwrap_or(&[]);
-            put_u32(out, members.len() / FILE_MEMBER);
+            put_u32(out, members.len() / FILE_MEMBER)?;
             if dicts.is_task_table() {
                 let mut rows: Vec<(u32, &[u8]), A> = Vec::with_capacity_in(members.len() / FILE_MEMBER, scratch);
                 for m in members.chunks_exact(FILE_MEMBER) {
@@ -1179,17 +1186,17 @@ fn write_entry_v8<A: Allocator + Copy>(
             if global_delta {
                 let PreEncoded::Readers { varint_start, varint_end, rflags, bloom_start, bloom_end } = pre else { return Err("compact entry layout") };
                 put_idx(out, dicts.cell_idx(&id)?);
-                put_u32(out, names.len());
+                put_u32(out, names.len())?;
                 out.push(rflags);
                 out.extend_from_slice(&[0u8; 3]);
                 let vslice = varint_arena.get(varint_start..varint_end).unwrap_or(&[]);
-                put_u32(out, vslice.len());
+                put_u32(out, vslice.len())?;
                 out.extend_from_slice(vslice);
                 out.extend_from_slice(bloom_arena.get(bloom_start..bloom_end).unwrap_or(&[]));
                 return Ok(None);
             }
             put_idx(out, dicts.cell_idx(&id)?);
-            put_u32(out, names.len());
+            put_u32(out, names.len())?;
             let has_blooms = blooms.is_some();
             out.push(u8::from(has_blooms) * READER_FLAG_BLOOMS);
             out.extend_from_slice(&[0u8; 3]);
@@ -1208,11 +1215,11 @@ fn write_entry_v8<A: Allocator + Copy>(
                 return Err("compact entry layout");
             };
             put_idx(out, dicts.cell_idx(&id)?);
-            put_u32(out, ids.len());
+            put_u32(out, ids.len())?;
             out.push(rflags);
             out.extend_from_slice(&[0u8; 3]);
             let vslice = varint_arena.get(varint_start..varint_end).ok_or("reader IDs")?;
-            put_u32(out, vslice.len());
+            put_u32(out, vslice.len())?;
             out.extend_from_slice(vslice);
             out.extend_from_slice(bloom_arena.get(bloom_start..bloom_end).ok_or("reader blooms")?);
             None
@@ -1247,8 +1254,8 @@ fn write_row_self_contained<A: Allocator + Copy>(
         | u8::from(eff_indexed) * INDEXED
         | u8::from(bloom_runs_count > 0) * HAS_BLOOMS;
     out.push(flags);
-    put_u32(out, row.defines.len());
-    put_u32(out, row.reads.len());
+    put_u32(out, row.defines.len())?;
+    put_u32(out, row.reads.len())?;
     for &(cell, digest) in row.defines.iter() {
         put_idx(out, dicts.cell_idx(&CellId { of: name, cell })?);
         put_idx(out, dicts.id_idx(&digest)?);
@@ -1606,7 +1613,7 @@ fn write_existing_entry<A: Allocator + Copy>(
         FILES => {
             put_idx(out, dicts.name_idx(old.name(view::word(b)))?);
             let members = b.get(8..).unwrap_or(&[]);
-            put_u32(out, members.len() / FILE_MEMBER_V7);
+            put_u32(out, members.len() / FILE_MEMBER_V7)?;
             for m in members.chunks_exact(FILE_MEMBER_V7) {
                 put_idx(out, dicts.name_idx(old.name(view::word(m)))?);
                 let standing = m.get(4).copied().unwrap_or(0);
@@ -1644,7 +1651,7 @@ fn write_existing_entry<A: Allocator + Copy>(
             put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b)))?);
             let count = usize::try_from(view::word(b.get(4..).unwrap_or(&[]))).unwrap_or(0);
             let rflags = b.get(8).copied().unwrap_or(0);
-            put_u32(out, count);
+            put_u32(out, count)?;
             out.push(rflags);
             out.extend_from_slice(&[0u8; 3]);
             let ids_end = READER_HEAD_V7 + count * IDX;
@@ -1754,15 +1761,15 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
     let body_at = body_start_v7(entries, dicts.names_len(), dicts.cells_len(), dicts.ids_len()).ok_or_else(|| invalid("page header size"))?;
     let total_len = body_at.checked_add(body_len).filter(|&n| u32::try_from(n).is_ok() && isize::try_from(n).is_ok())
         .ok_or_else(|| invalid("page byte count"))?;
-    dicts.finalize();
+    dicts.finalize().map_err(invalid)?;
     let mut page: SVec<'a, u8> = Vec::with_capacity_in(total_len, out_alloc);
-    write_header_v7(&mut page, bits, index, page_flags, &dicts, counts);
+    write_header_v7(&mut page, bits, index, page_flags, &dicts, counts).map_err(invalid)?;
     let mut at = body_at;
     for &len in lengths.iter() {
-        put_u32(&mut page, at);
+        put_u32(&mut page, at).map_err(invalid)?;
         at = at.saturating_add(len);
     }
-    put_u32(&mut page, total_len);
+    put_u32(&mut page, total_len).map_err(invalid)?;
     dicts.write_dicts(&mut page).map_err(invalid)?;
     let mut records: SVec<'a, (Name, Key)> =
         Vec::with_capacity_in(counts.get(RECORDS).copied().unwrap_or(0), out_alloc);
@@ -1815,8 +1822,8 @@ mod wire_tests {
         // also valid on input and must survive a rewrite of a neighboring entry.
         let start = sat_usize(view::word(&bytes[HEAD_V7..]));
         bytes[start + 8] = READER_FLAG_SPARSE_BLOOMS;
-        put_u32(&mut bytes, 1);
-        put_u32(&mut bytes, 0);
+        put_idx(&mut bytes, 1);
+        put_idx(&mut bytes, 0);
         bytes.extend_from_slice(&[9; 16]);
         let end = u32::try_from(bytes.len()).expect("small page");
         bytes[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&end.to_le_bytes());

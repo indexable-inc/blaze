@@ -187,11 +187,7 @@ pub fn project_kept_base<'a>(
             } else {
                 None
             };
-            let stored_row = match tasks {
-                Some(t) => page.row_with_tasks(name, t),
-                None => page.row(name),
-            };
-            let Some(stored_row) = stored_row else {
+            let Some(stored_row) = page.try_row(name, tasks)? else {
                 continue;
             };
             let is_gen = stored_row.is_gen_reads();
@@ -289,10 +285,7 @@ pub fn project_kept_base<'a>(
                 } else {
                     None
                 };
-                let ext_row = match tasks {
-                    Some(t) => page.row_with_tasks(cid.of, t),
-                    None => page.row(cid.of),
-                };
+                let ext_row = page.try_row(cid.of, tasks)?;
                 if ext_row.is_some_and(|ext| ext.facts.inline) && visited.insert(def_key) {
                     stats.inline_tasks = stats.inline_tasks.saturating_add(1);
                     worklist.push(cid.of);

@@ -397,7 +397,9 @@ fn stopped(request: u32, stop: Stop) -> Broken<ReadyBroken> {
         Error::Engine(EngineError::ReadAfterMerge { .. }) => ReadyBroken::ReadBeforeFinal { request, text },
         Error::Unplanned { .. } | Error::NeedAnswered { .. } => ReadyBroken::Unmeetable { request, text },
         Error::Stalled { .. } | Error::Cycle { .. } | Error::PendingLeft { .. } => ReadyBroken::Hang { request, text },
-        _ => ReadyBroken::Stopped { request, text },
+        Error::NoWorkers | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
+        | Error::NotRunning { .. } | Error::EnteredTwice { .. } | Error::NoKind { .. } | Error::ParkedTooOften { .. }
+        | Error::Unsettled { .. } | Error::Deadline { .. } | Error::Unrun { .. } | Error::Idle => ReadyBroken::Stopped { request, text },
     })
 }
 
@@ -519,7 +521,7 @@ fn rows_evidence(sides: [&str; 2], one: &Finished<'_>, other: &Finished<'_>) -> 
                 changed += 1;
                 true
             }
-            _ => false,
+            (Some(_), Some(_)) | (None, None) => false,
         };
         if differs && shown.len() < 5 {
             shown.push(*name);
@@ -544,7 +546,7 @@ fn rows_evidence(sides: [&str; 2], one: &Finished<'_>, other: &Finished<'_>) -> 
                     }
                 }
             }
-            _ => {
+            (Some(_), None) | (None, Some(_)) | (None, None) => {
                 for (side, fields) in [(sa, &fa), (sb, &fb)] {
                     match fields {
                         Some(fields) => {

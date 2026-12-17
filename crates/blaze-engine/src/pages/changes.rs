@@ -42,16 +42,20 @@ pub(super) fn claim(row: &Row<'_>, file: Name, owed: bool) -> Option<Claim> {
     (!owed && row.file == file).then_some(Claim { key: row.key, phase: row.phase, source: row.source })
 }
 
+fn file_capacity(count: usize, count_width: usize) -> Option<usize> {
+    count.checked_mul(FILE_MEMBER)?
+        .checked_add(NAME)?
+        .checked_add(count_width)
+        .filter(|&n| isize::try_from(n).is_ok())
+}
+
 fn file_record<'a>(file: Name, bits: u8, count: usize, alloc: SharedAlloc<'a>) -> Result<SVec<'a, u8>, PagesError> {
     let overflow = || PagesError::Total { page: content_page_of(file, bits), field: "file members" };
-    let wire_count = u32::try_from(count).map_err(|_| overflow())?;
-    let capacity = count.checked_mul(FILE_MEMBER)
-        .and_then(|n| n.checked_add(NAME + 4))
-        .filter(|&n| isize::try_from(n).is_ok())
-        .ok_or_else(overflow)?;
+    let wire_count = u32::try_from(count).map_err(|_| overflow())?.to_le_bytes();
+    let capacity = file_capacity(count, wire_count.len()).ok_or_else(overflow)?;
     let mut record = SVec::with_capacity_in(capacity, alloc);
     put_name(&mut record, file);
-    record.extend_from_slice(&wire_count.to_le_bytes());
+    record.extend_from_slice(&wire_count);
     Ok(record)
 }
 
@@ -75,9 +79,19 @@ pub(super) fn file_digest(bytes: &[u8]) -> ContentId {
 /// Fingerprint of today's sorted plans, compared to the digest made from the stored
 /// members' actual keys. A hand-built row under a different key cannot certify a plan.
 pub fn plan_digest(file: Name, plans: &[Planned], tools: &crate::Tools, alloc: SharedAlloc<'_>) -> ContentId {
-    let mut bytes = Vec::with_capacity_in(NAME + 4 + FILE_MEMBER * plans.len(), alloc);
+    // This public fingerprint also accepts plans too large to persist. A
+    // wider count keeps their digest input distinct from every wire record
+    // (the extra four bytes cannot equal a whole file member).
+    let narrow = u32::try_from(plans.len()).map(u32::to_le_bytes);
+    let wide = plans.len().to_le_bytes();
+    let count: &[u8] = match &narrow {
+        Ok(bytes) => bytes,
+        Err(_) => &wide,
+    };
+    let capacity = file_capacity(plans.len(), count.len()).expect("plan digest exceeds addressable bytes");
+    let mut bytes = Vec::with_capacity_in(capacity, alloc);
     put_name(&mut bytes, file);
-    put_u32(&mut bytes, plans.len());
+    bytes.extend_from_slice(count);
     for plan in plans {
         put_member(
             &mut bytes,
@@ -86,6 +100,10 @@ pub fn plan_digest(file: Name, plans: &[Planned], tools: &crate::Tools, alloc: S
         );
     }
     file_digest(&bytes)
+}
+
+fn put_count(bytes: &mut SVec<'_, u8>, value: usize) -> Result<(), PagesError> {
+    bep7::put_u32(bytes, value).map_err(|field| PagesError::Total { page: ROOT_PAGE, field })
 }
 
 fn file_shard_of(file: Name) -> usize {
@@ -133,9 +151,12 @@ pub(super) fn directory<'a>(kept: &Kept<'_>, alloc: SharedAlloc<'a>) -> Result<R
     Ok(root)
 }
 
-pub(super) fn encode_radix_shard<'a>(bits: u8, shard: u32, keys: &[Key], alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
+pub(super) fn encode_radix_shard<'a>(bits: u8, shard: u32, keys: &[Key], alloc: SharedAlloc<'a>) -> Result<Option<(Key, SVec<'a, u8>)>, PagesError> {
+    if keys.len() != RADIX_LEAF_PAGES {
+        return Err(PagesError::Total { page: ROOT_PAGE, field: "radix shard length" });
+    }
     if keys.iter().all(|k| *k == Key::default()) {
-        return None;
+        return Ok(None);
     }
     let mut bytes = SVec::with_capacity_in(RADIX_SHARD_BYTES, alloc);
     bytes.extend_from_slice(RADIX_SHARD_MAGIC);
@@ -144,20 +165,19 @@ pub(super) fn encode_radix_shard<'a>(bits: u8, shard: u32, keys: &[Key], alloc: 
     for key in keys {
         put_id(&mut bytes, &key.0);
     }
-    debug_assert_eq!(bytes.len(), RADIX_SHARD_BYTES, "a radix leaf shard has fixed size");
     let key = content_key(&bytes);
-    Some((key, bytes))
+    Ok(Some((key, bytes)))
 }
 
-fn encode_file_shard<'a>(shard: usize, files: &SMap<'_, Name, Option<ContentId>>, alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
+fn encode_file_shard<'a>(shard: usize, files: &SMap<'_, Name, Option<ContentId>>, alloc: SharedAlloc<'a>) -> Result<Option<(Key, SVec<'a, u8>)>, PagesError> {
     let count = files.keys().filter(|file| file_shard_of(**file) == shard).count();
     if count == 0 {
-        return None;
+        return Ok(None);
     }
     let mut bytes = SVec::with_capacity_in(4 + 1 + 4 + count * (NAME + 1 + ID), alloc);
     bytes.extend_from_slice(FILE_SHARD_MAGIC);
     bytes.push(u8::try_from(shard).unwrap_or(0));
-    put_u32(&mut bytes, count);
+    put_count(&mut bytes, count)?;
     for (&name, digest) in files.iter() {
         if file_shard_of(name) != shard {
             continue;
@@ -169,16 +189,16 @@ fn encode_file_shard<'a>(shard: usize, files: &SMap<'_, Name, Option<ContentId>>
         }
     }
     let key = content_key(&bytes);
-    Some((key, bytes))
+    Ok(Some((key, bytes)))
 }
 
-fn encode_places<'a>(places: &SMap<'_, Name, FilePlace>, alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
+fn encode_places<'a>(places: &SMap<'_, Name, FilePlace>, alloc: SharedAlloc<'a>) -> Result<Option<(Key, SVec<'a, u8>)>, PagesError> {
     if places.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut bytes = SVec::with_capacity_in(4 + 4 + places.len() * FILE_PLACE, alloc);
     bytes.extend_from_slice(PLACES_MAGIC);
-    put_u32(&mut bytes, places.len());
+    put_count(&mut bytes, places.len())?;
     for (&file, place) in places.iter() {
         put_name(&mut bytes, file);
         put_name(&mut bytes, place.unit);
@@ -186,26 +206,26 @@ fn encode_places<'a>(places: &SMap<'_, Name, FilePlace>, alloc: SharedAlloc<'a>)
         bytes.push(place.flags);
     }
     let key = content_key(&bytes);
-    Some((key, bytes))
+    Ok(Some((key, bytes)))
 }
 
-fn encode_summary<'a>(units: &[Name], findings: &SMap<'_, Name, u32>, alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
+fn encode_summary<'a>(units: &[Name], findings: &SMap<'_, Name, u32>, alloc: SharedAlloc<'a>) -> Result<Option<(Key, SVec<'a, u8>)>, PagesError> {
     if units.is_empty() && findings.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut bytes = SVec::with_capacity_in(4 + 4 + units.len() * NAME + 4 + findings.len() * (NAME + 4), alloc);
     bytes.extend_from_slice(SUMMARY_MAGIC);
-    put_u32(&mut bytes, units.len());
+    put_count(&mut bytes, units.len())?;
     for &name in units.iter() {
         put_name(&mut bytes, name);
     }
-    put_u32(&mut bytes, findings.len());
+    put_count(&mut bytes, findings.len())?;
     for (&name, &count) in findings.iter() {
         put_name(&mut bytes, name);
         bytes.extend_from_slice(&count.to_le_bytes());
     }
     let key = content_key(&bytes);
-    Some((key, bytes))
+    Ok(Some((key, bytes)))
 }
 
 /// Zero-clone lazy overlay over `last: &Root` for incremental `BER7` commits (both flat and radix).
@@ -500,16 +520,16 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         }
     }
 
-    fn encode_file_shard(&self, shard: usize, alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
+    fn encode_file_shard(&self, shard: usize, alloc: SharedAlloc<'a>) -> Result<Option<(Key, SVec<'a, u8>)>, PagesError> {
         let mut count = 0usize;
         self.for_each_file(|f| file_shard_of(f) == shard, |_, _| count = count.saturating_add(1));
         if count == 0 {
-            return None;
+            return Ok(None);
         }
         let mut bytes = SVec::with_capacity_in(4 + 1 + 4 + count * (NAME + 1 + ID), alloc);
         bytes.extend_from_slice(FILE_SHARD_MAGIC);
         bytes.push(u8::try_from(shard).unwrap_or(0));
-        put_u32(&mut bytes, count);
+        put_count(&mut bytes, count)?;
         self.for_each_file(
             |f| file_shard_of(f) == shard,
             |name, digest| {
@@ -521,18 +541,18 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
             },
         );
         let key = content_key(&bytes);
-        Some((key, bytes))
+        Ok(Some((key, bytes)))
     }
 
-    fn encode_places(&self, alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
+    fn encode_places(&self, alloc: SharedAlloc<'a>) -> Result<Option<(Key, SVec<'a, u8>)>, PagesError> {
         let mut count = 0usize;
         self.for_each_place(|_, _| count = count.saturating_add(1));
         if count == 0 {
-            return None;
+            return Ok(None);
         }
         let mut bytes = SVec::with_capacity_in(4 + 4 + count * FILE_PLACE, alloc);
         bytes.extend_from_slice(PLACES_MAGIC);
-        put_u32(&mut bytes, count);
+        put_count(&mut bytes, count)?;
         self.for_each_place(|file, place| {
             put_name(&mut bytes, file);
             put_name(&mut bytes, place.unit);
@@ -540,31 +560,31 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
             bytes.push(place.flags);
         });
         let key = content_key(&bytes);
-        Some((key, bytes))
+        Ok(Some((key, bytes)))
     }
 
-    fn encode_summary(&self, alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
+    fn encode_summary(&self, alloc: SharedAlloc<'a>) -> Result<Option<(Key, SVec<'a, u8>)>, PagesError> {
         let mut unit_count = 0usize;
         self.for_each_unit(|_| unit_count = unit_count.saturating_add(1));
         let mut finding_count = 0usize;
         self.for_each_finding(|_, _| finding_count = finding_count.saturating_add(1));
         if unit_count == 0 && finding_count == 0 {
-            return None;
+            return Ok(None);
         }
         let mut bytes = SVec::with_capacity_in(4 + 4 + unit_count * NAME + 4 + finding_count * (NAME + 4), alloc);
         bytes.extend_from_slice(SUMMARY_MAGIC);
-        put_u32(&mut bytes, unit_count);
+        put_count(&mut bytes, unit_count)?;
         self.for_each_unit(|name| put_name(&mut bytes, name));
-        put_u32(&mut bytes, finding_count);
+        put_count(&mut bytes, finding_count)?;
         self.for_each_finding(|name, count| {
             put_name(&mut bytes, name);
             bytes.extend_from_slice(&count.to_le_bytes());
         });
         let key = content_key(&bytes);
-        Some((key, bytes))
+        Ok(Some((key, bytes)))
     }
 
-    fn write_header(&self, is_radix: bool, bytes: &mut SVec<'a, u8>) {
+    fn write_header(&self, is_radix: bool, bytes: &mut SVec<'a, u8>) -> Result<(), PagesError> {
         let flags = u8::from(is_radix) * ROOT_FLAG_RADIX | u8::from(self.compact) * ROOT_FLAG_COMPACT;
         bytes.extend_from_slice(ROOT_MAGIC);
         bytes.extend_from_slice(&self.serial.0.to_le_bytes());
@@ -573,22 +593,24 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         bytes.push(flags);
         bytes.extend_from_slice(&self.live_pages.to_le_bytes());
         bytes.extend_from_slice(&self.outlines.to_le_bytes());
-        put_u32(bytes, self.task_chunks.len());
+        put_count(bytes, self.task_chunks.len())?;
         for key in self.task_chunks.iter() {
             put_id(bytes, &key.0);
         }
+        Ok(())
     }
 
-    fn write_owed(&self, bytes: &mut SVec<'a, u8>) {
-        put_u32(bytes, self.owed_tasks.len());
+    fn write_owed(&self, bytes: &mut SVec<'a, u8>) -> Result<(), PagesError> {
+        put_count(bytes, self.owed_tasks.len())?;
         for plan in self.owed_tasks.values() {
             put_plan(bytes, plan);
         }
-        put_u32(bytes, self.owed_cells.len());
+        put_count(bytes, self.owed_cells.len())?;
         for (id, &at) in self.owed_cells.iter() {
             put_cell_id(bytes, id);
             bytes.extend_from_slice(&at.0.to_le_bytes());
         }
+        Ok(())
     }
 
     fn finish_flat(
@@ -599,7 +621,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         records: SVec<'a, (Key, SVec<'a, (Name, Key)>)>,
         page_deltas: SVec<'a, PageDelta>,
         alloc: SharedAlloc<'a>,
-    ) -> Encoded<'a> {
+    ) -> Result<Encoded<'a>, PagesError> {
         let mut file_count = 0usize;
         let mut file_bytes = 0usize;
         self.for_each_file(
@@ -626,12 +648,12 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
             .saturating_add(4 + OWED_TASK * self.owed_tasks.len())
             .saturating_add(4 + OWED_CELL * self.owed_cells.len());
         let mut bytes = SVec::with_capacity_in(cap, alloc);
-        self.write_header(false, &mut bytes);
-        put_u32(&mut bytes, pages.len());
+        self.write_header(false, &mut bytes)?;
+        put_count(&mut bytes, pages.len())?;
         for key in pages.iter() {
             put_id(&mut bytes, &key.0);
         }
-        put_u32(&mut bytes, file_count);
+        put_count(&mut bytes, file_count)?;
         self.for_each_file(
             |_| true,
             |name, digest| {
@@ -642,21 +664,21 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
                 }
             },
         );
-        put_u32(&mut bytes, place_count);
+        put_count(&mut bytes, place_count)?;
         self.for_each_place(|file, place| {
             put_name(&mut bytes, file);
             put_name(&mut bytes, place.unit);
             bytes.push(place.edition);
             bytes.push(place.flags);
         });
-        put_u32(&mut bytes, unit_count);
+        put_count(&mut bytes, unit_count)?;
         self.for_each_unit(|name| put_name(&mut bytes, name));
-        put_u32(&mut bytes, finding_count);
+        put_count(&mut bytes, finding_count)?;
         self.for_each_finding(|name, count| {
             put_name(&mut bytes, name);
             bytes.extend_from_slice(&count.to_le_bytes());
         });
-        self.write_owed(&mut bytes);
+        self.write_owed(&mut bytes)?;
         let root = content_key(&bytes);
         puts.push((root, bytes));
         let mut tree_keys = SVec::with_capacity_in(self.task_chunks.len(), alloc);
@@ -665,7 +687,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
                 tree_keys.push(k);
             }
         }
-        Encoded {
+        Ok(Encoded {
             serial: self.serial,
             bits: self.bits,
             bytes: self.bytes,
@@ -685,7 +707,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
             changed_entries: 0,
             changed_pages: 0,
-        }
+        })
     }
 
     fn finish_radix(
@@ -696,14 +718,14 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         records: SVec<'a, (Key, SVec<'a, (Name, Key)>)>,
         page_deltas: SVec<'a, PageDelta>,
         alloc: SharedAlloc<'a>,
-    ) -> Encoded<'a> {
+    ) -> Result<Encoded<'a>, PagesError> {
         let mut file_shards = self.last.file_shards;
         for (s, slot) in file_shards.iter_mut().enumerate() {
             if (self.changed_file_shards & (1u16 << s)) == 0 {
                 continue;
             }
             let old_key = *slot;
-            match self.encode_file_shard(s, alloc) {
+            match self.encode_file_shard(s, alloc)? {
                 Some((key, bytes)) => {
                     *slot = key;
                     if key != old_key {
@@ -716,7 +738,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         let mut places_key = self.last.places_key;
         if self.places_changed {
             let old_key = places_key;
-            match self.encode_places(alloc) {
+            match self.encode_places(alloc)? {
                 Some((key, bytes)) => {
                     places_key = key;
                     if key != old_key {
@@ -729,7 +751,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         let mut summary_key = self.last.summary_key;
         if self.summary_changed {
             let old_key = summary_key;
-            match self.encode_summary(alloc) {
+            match self.encode_summary(alloc)? {
                 Some((key, bytes)) => {
                     summary_key = key;
                     if key != old_key {
@@ -765,8 +787,8 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
 
         let cap = ROOT_HEAD + 4 + ID * (self.task_chunks.len() + page_shards.len() + FILE_SHARDS + 2) + 8;
         let mut bytes = SVec::with_capacity_in(cap, alloc);
-        self.write_header(true, &mut bytes);
-        put_u32(&mut bytes, page_shards.len());
+        self.write_header(true, &mut bytes)?;
+        put_count(&mut bytes, page_shards.len())?;
         for key in page_shards.iter() {
             put_id(&mut bytes, &key.0);
         }
@@ -775,10 +797,10 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
         }
         put_id(&mut bytes, &places_key.0);
         put_id(&mut bytes, &summary_key.0);
-        self.write_owed(&mut bytes);
+        self.write_owed(&mut bytes)?;
         let root = content_key(&bytes);
         puts.push((root, bytes));
-        Encoded {
+        Ok(Encoded {
             serial: self.serial,
             bits: self.bits,
             bytes: self.bytes,
@@ -798,12 +820,12 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
             changed_entries: 0,
             changed_pages: 0,
-        }
+        })
     }
 }
 
 impl<'a> Root<'a> {
-    fn write_header(&self, is_radix: bool, bytes: &mut SVec<'a, u8>) {
+    fn write_header(&self, is_radix: bool, bytes: &mut SVec<'a, u8>) -> Result<(), PagesError> {
         let flags = u8::from(is_radix) * ROOT_FLAG_RADIX | u8::from(self.compact) * ROOT_FLAG_COMPACT;
         bytes.extend_from_slice(ROOT_MAGIC);
         bytes.extend_from_slice(&self.serial.0.to_le_bytes());
@@ -812,22 +834,24 @@ impl<'a> Root<'a> {
         bytes.push(flags);
         bytes.extend_from_slice(&self.live_pages.to_le_bytes());
         bytes.extend_from_slice(&self.outlines.to_le_bytes());
-        put_u32(bytes, self.task_chunks.len());
+        put_count(bytes, self.task_chunks.len())?;
         for key in self.task_chunks.iter() {
             put_id(bytes, &key.0);
         }
+        Ok(())
     }
 
-    fn write_owed(&self, bytes: &mut SVec<'a, u8>) {
-        put_u32(bytes, self.owed_tasks.len());
+    fn write_owed(&self, bytes: &mut SVec<'a, u8>) -> Result<(), PagesError> {
+        put_count(bytes, self.owed_tasks.len())?;
         for plan in self.owed_tasks.values() {
             put_plan(bytes, plan);
         }
-        put_u32(bytes, self.owed_cells.len());
+        put_count(bytes, self.owed_cells.len())?;
         for (id, &at) in self.owed_cells.iter() {
             put_cell_id(bytes, id);
             bytes.extend_from_slice(&at.0.to_le_bytes());
         }
+        Ok(())
     }
 
     fn finish_flat(
@@ -838,7 +862,7 @@ impl<'a> Root<'a> {
         page_deltas: Option<SVec<'a, PageDelta>>,
         plant: PagesPlant,
         alloc: SharedAlloc<'a>,
-    ) -> Encoded<'a> {
+    ) -> Result<Encoded<'a>, PagesError> {
         let file_bytes: usize = self.files.values().map(|d| NAME + 1 + usize::from(d.is_some()) * ID).sum();
         let cap = ROOT_HEAD
             .saturating_add(4 + ID * self.task_chunks.len())
@@ -850,12 +874,12 @@ impl<'a> Root<'a> {
             .saturating_add(4 + OWED_TASK * self.owed_tasks.len())
             .saturating_add(4 + OWED_CELL * self.owed_cells.len());
         let mut bytes = SVec::with_capacity_in(cap, alloc);
-        self.write_header(false, &mut bytes);
-        put_u32(&mut bytes, self.pages.len());
+        self.write_header(false, &mut bytes)?;
+        put_count(&mut bytes, self.pages.len())?;
         for key in self.pages.iter() {
             put_id(&mut bytes, &key.0);
         }
-        put_u32(&mut bytes, self.files.len());
+        put_count(&mut bytes, self.files.len())?;
         for (&name, digest) in self.files.iter() {
             put_name(&mut bytes, name);
             bytes.push(u8::from(digest.is_some()));
@@ -863,23 +887,23 @@ impl<'a> Root<'a> {
                 put_id(&mut bytes, digest);
             }
         }
-        put_u32(&mut bytes, self.places.len());
+        put_count(&mut bytes, self.places.len())?;
         for (&file, place) in self.places.iter() {
             put_name(&mut bytes, file);
             put_name(&mut bytes, place.unit);
             bytes.push(place.edition);
             bytes.push(place.flags);
         }
-        put_u32(&mut bytes, self.units.len());
+        put_count(&mut bytes, self.units.len())?;
         for &name in self.units.iter() {
             put_name(&mut bytes, name);
         }
-        put_u32(&mut bytes, self.findings.len());
+        put_count(&mut bytes, self.findings.len())?;
         for (&name, &count) in self.findings.iter() {
             put_name(&mut bytes, name);
             bytes.extend_from_slice(&count.to_le_bytes());
         }
-        self.write_owed(&mut bytes);
+        self.write_owed(&mut bytes)?;
         let root = content_key(&bytes);
         puts.push((root, bytes));
         let mut tree_keys = SVec::with_capacity_in(self.task_chunks.len(), alloc);
@@ -888,7 +912,7 @@ impl<'a> Root<'a> {
                 tree_keys.push(k);
             }
         }
-        Encoded {
+        Ok(Encoded {
             serial: self.serial,
             bits: self.bits,
             bytes: self.bytes,
@@ -908,7 +932,7 @@ impl<'a> Root<'a> {
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
             changed_entries: 0,
             changed_pages: 0,
-        }
+        })
     }
 
     fn finish_radix_top(
@@ -919,7 +943,7 @@ impl<'a> Root<'a> {
         page_deltas: Option<SVec<'a, PageDelta>>,
         plant: PagesPlant,
         alloc: SharedAlloc<'a>,
-    ) -> Encoded<'a> {
+    ) -> Result<Encoded<'a>, PagesError> {
         let mut tree_keys: SVec<'a, Key> =
             SVec::with_capacity_in(self.task_chunks.len() + self.page_shards.len() + FILE_SHARDS + 2, alloc);
         for &key in self.task_chunks.iter() {
@@ -946,8 +970,8 @@ impl<'a> Root<'a> {
 
         let cap = ROOT_HEAD + 4 + ID * (self.task_chunks.len() + self.page_shards.len() + FILE_SHARDS + 2) + 8;
         let mut bytes = SVec::with_capacity_in(cap, alloc);
-        self.write_header(true, &mut bytes);
-        put_u32(&mut bytes, self.page_shards.len());
+        self.write_header(true, &mut bytes)?;
+        put_count(&mut bytes, self.page_shards.len())?;
         for key in self.page_shards.iter() {
             put_id(&mut bytes, &key.0);
         }
@@ -956,10 +980,10 @@ impl<'a> Root<'a> {
         }
         put_id(&mut bytes, &self.places_key.0);
         put_id(&mut bytes, &self.summary_key.0);
-        self.write_owed(&mut bytes);
+        self.write_owed(&mut bytes)?;
         let root = content_key(&bytes);
         puts.push((root, bytes));
-        Encoded {
+        Ok(Encoded {
             serial: self.serial,
             bits: self.bits,
             bytes: self.bytes,
@@ -979,7 +1003,7 @@ impl<'a> Root<'a> {
             owed: u32::try_from(self.owed_tasks.len() + self.owed_cells.len()).unwrap_or(u32::MAX),
             changed_entries: 0,
             changed_pages: 0,
-        }
+        })
     }
 
     pub(super) fn finish_whole(
@@ -992,7 +1016,7 @@ impl<'a> Root<'a> {
         page_deltas: Option<SVec<'a, PageDelta>>,
         plant: PagesPlant,
         alloc: SharedAlloc<'a>,
-    ) -> Encoded<'a> {
+    ) -> Result<Encoded<'a>, PagesError> {
         if self.bits <= RADIX_FLAT_MAX_BITS {
             self.pages = flat_pages;
             return self.finish_flat(puts, task_puts, records, None, plant, alloc);
@@ -1001,7 +1025,7 @@ impl<'a> Root<'a> {
         let mut page_shards = SVec::with_capacity_in(shard_count, alloc);
         for (shard_idx, chunk) in flat_pages.chunks_exact(RADIX_LEAF_PAGES).enumerate() {
             let shard_u32 = u32::try_from(shard_idx).unwrap_or(u32::MAX);
-            match encode_radix_shard(self.bits, shard_u32, chunk, alloc) {
+            match encode_radix_shard(self.bits, shard_u32, chunk, alloc)? {
                 Some((key, bytes)) => {
                     page_shards.push(key);
                     if same_paging.is_none_or(|r| r.page_shards.get(shard_idx) != Some(&key)) {
@@ -1013,7 +1037,7 @@ impl<'a> Root<'a> {
         }
         self.page_shards = page_shards;
         for (s, slot) in self.file_shards.iter_mut().enumerate() {
-            match encode_file_shard(s, &self.files, alloc) {
+            match encode_file_shard(s, &self.files, alloc)? {
                 Some((key, bytes)) => {
                     *slot = key;
                     if same_paging.is_none_or(|r| r.file_shards.get(s) != Some(&key)) {
@@ -1023,7 +1047,7 @@ impl<'a> Root<'a> {
                 None => *slot = Key::default(),
             }
         }
-        match encode_places(&self.places, alloc) {
+        match encode_places(&self.places, alloc)? {
             Some((key, bytes)) => {
                 self.places_key = key;
                 if same_paging.is_none_or(|r| r.places_key != key) {
@@ -1032,7 +1056,7 @@ impl<'a> Root<'a> {
             }
             None => self.places_key = Key::default(),
         }
-        match encode_summary(&self.units, &self.findings, alloc) {
+        match encode_summary(&self.units, &self.findings, alloc)? {
             Some((key, bytes)) => {
                 self.summary_key = key;
                 if same_paging.is_none_or(|r| r.summary_key != key) {
@@ -2239,13 +2263,16 @@ where
     }
     root.live_pages = live_pages;
     let task_puts = u32::try_from(puts.len()).unwrap_or(u32::MAX);
-    Ok(Some(root.finish_whole(flat_pages, None, puts, task_puts, records, None, PagesPlant::None, alloc)))
+    Ok(Some(root.finish_whole(flat_pages, None, puts, task_puts, records, None, PagesPlant::None, alloc)?))
 }
 
 /// Permutes `items` in place according to `order`, where `order[dst].1` is the source index
 /// currently holding the element that belongs at `dst`. Consumes `order[..].1` as visited marks.
-fn apply_compact_permutation<T>(items: &mut [T], order: &mut [(u32, usize)]) {
-    debug_assert_eq!(items.len(), order.len());
+fn apply_compact_permutation<T>(items: &mut [T], order: &mut [(u32, usize)], page: u32) -> Result<(), PagesError> {
+    let invalid = || PagesError::Total { page, field: "compact permutation" };
+    if items.len() != order.len() {
+        return Err(invalid());
+    }
     for start in 0..order.len() {
         let mut dst = start;
         let first_src = order[dst].1;
@@ -2259,10 +2286,12 @@ fn apply_compact_permutation<T>(items: &mut [T], order: &mut [(u32, usize)]) {
             if src == start || src == usize::MAX {
                 break;
             }
+            if src >= items.len() { return Err(invalid()); }
             items.swap(dst, src);
             dst = src;
         }
     }
+    Ok(())
 }
 
 /// Merge the old `BEP7` page's entries with borrowed `PageEdits` directly inside `PageJob::run_in`
@@ -2592,7 +2621,7 @@ fn merge_page<'a, A: Allocator + Copy>(
             }
         }
         order.sort_unstable_by_key(|&(k, _)| k);
-        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice(), index)?;
     }
     if let Some(sec) = sections.get_mut(CELLS) {
         let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(CELLS), scratch);
@@ -2612,7 +2641,7 @@ fn merge_page<'a, A: Allocator + Copy>(
             }
         }
         order.sort_unstable_by_key(|&(k, _)| k);
-        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice(), index)?;
     }
     if let Some(sec) = sections.get_mut(OWED_CELLS) {
         let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(OWED_CELLS), scratch);
@@ -2632,7 +2661,7 @@ fn merge_page<'a, A: Allocator + Copy>(
             }
         }
         order.sort_unstable_by_key(|&(k, _)| k);
-        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice(), index)?;
     }
     if let Some(sec) = sections.get_mut(OWED_TASKS) {
         let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(OWED_TASKS), scratch);
@@ -2652,7 +2681,7 @@ fn merge_page<'a, A: Allocator + Copy>(
             }
         }
         order.sort_unstable_by_key(|&(k, _)| k);
-        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice(), index)?;
     }
     if let Some(sec) = sections.get_mut(FILES) {
         let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(FILES), scratch);
@@ -2672,7 +2701,7 @@ fn merge_page<'a, A: Allocator + Copy>(
             }
         }
         order.sort_unstable_by_key(|&(k, _)| k);
-        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice(), index)?;
     }
     if let Some(sec) = sections.get_mut(CAUSES) {
         let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(CAUSES), scratch);
@@ -2692,7 +2721,7 @@ fn merge_page<'a, A: Allocator + Copy>(
             }
         }
         order.sort_unstable_by_key(|&(k, _)| k);
-        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice(), index)?;
     }
     if let Some(sec) = sections.get_mut(RECORDS) {
         let mut order: Vec<(u32, usize), A> = Vec::with_capacity_in(section_cap(RECORDS), scratch);
@@ -2712,7 +2741,7 @@ fn merge_page<'a, A: Allocator + Copy>(
             }
         }
         order.sort_unstable_by_key(|&(k, _)| k);
-        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice());
+        apply_compact_permutation(sec.as_mut_slice(), order.as_mut_slice(), index)?;
     }
 
     let mut reader_scratch = CompactReaderScratch::new_in(alloc);
@@ -2885,7 +2914,7 @@ impl PageJob<'_, '_, '_, '_, '_> {
 }
 
 fn previous(source: &dyn StoredPages, name: Name) -> Result<Option<RowFacts>, PagesError> {
-    Ok(source.page_for(name, Ask::Row)?.and_then(|page| page.row(name)).map(|row| row.facts))
+    previous_with_tasks(source, name, None)
 }
 
 fn previous_with_tasks(
@@ -2896,10 +2925,7 @@ fn previous_with_tasks(
     let Some(page) = source.page_for(name, Ask::Row)? else {
         return Ok(None);
     };
-    Ok(match tasks {
-        Some(t) => page.row_with_tasks(name, t).map(|row| row.facts),
-        None => page.row(name).map(|row| row.facts),
-    })
+    Ok(page.try_row(name, tasks)?.map(|row| row.facts))
 }
 
 /// Writes for the sparse owed columns (zero heap allocation: passes `Planned`/`Gen` by value!).
@@ -3197,7 +3223,7 @@ where
             encoded.puts.push(r);
         }
     }
-    staged.commit(&encoded.task_chunks);
+    staged.commit(&encoded.task_chunks)?;
     Ok(encoded)
 }
 
@@ -3358,7 +3384,7 @@ where
             }
         }
         let task_puts = u32::try_from(puts.len()).unwrap_or(u32::MAX);
-        dir.finish_flat(pages, puts, task_puts, records, page_deltas, alloc)
+        dir.finish_flat(pages, puts, task_puts, records, page_deltas, alloc)?
     } else {
         let mut page_shards = SVec::from_slice_in(last.page_shards.as_slice(), alloc);
         let mut touched_shards: SMap<'a, usize, RadixShard<'a>> = SMap::new_in(alloc);
@@ -3428,7 +3454,7 @@ where
         for (shard_idx, shard) in touched_shards.into_iter() {
             let shard_u32 = u32::try_from(shard_idx).unwrap_or(u32::MAX);
             let old_shard_key = page_shards.get(shard_idx).copied().unwrap_or_default();
-            match encode_radix_shard(last.bits, shard_u32, shard.keys.as_slice(), alloc) {
+            match encode_radix_shard(last.bits, shard_u32, shard.keys.as_slice(), alloc)? {
                 Some((new_key, bytes)) => {
                     if let Some(slot) = page_shards.get_mut(shard_idx) {
                         *slot = new_key;
@@ -3444,7 +3470,7 @@ where
                 }
             }
         }
-        dir.finish_radix(page_shards, puts, task_puts, records, page_deltas, alloc)
+        dir.finish_radix(page_shards, puts, task_puts, records, page_deltas, alloc)?
     };
     encoded.changed_entries = changed_entries;
     encoded.changed_pages = changed_pages;

@@ -139,7 +139,9 @@ pub fn at_view(base: Name, view: UnitView) -> Name {
 pub trait ViewPlan {
     /// The strategy's name, as a profile or a refusal prints it.
     const NAME: &'static str;
-    /// The view of the holder at `at`.
+    /// The view of the holder at `at`. The CLI consumes a concrete view.
+    /// An out-of-range holder has no valid view, and assigning it the base
+    /// row would share another crate's answers.
     fn view_of(holders: &[ViewKey], at: usize) -> UnitView;
 }
 

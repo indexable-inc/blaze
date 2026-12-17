@@ -175,7 +175,8 @@ impl<'g> Run<'g> {
                 self.live[child.0] = false;
                 self.model.replies[child.0].clear();
             }
-            _ => {}
+            Event::Looked { .. } | Event::Direct { .. } | Event::Finished { .. } | Event::Produced { .. }
+            | Event::Reopen(_) | Event::Free(_) | Event::Tick => {}
         }
         let mut out = SVec::new_in(alloc());
         self.now += 1;
@@ -512,7 +513,7 @@ fn serial_demands_reuse_most_recently_warm_worker() {
     let build_worker = |out: &[Action]| -> Option<Worker> {
         out.iter().find_map(|a| match *a {
             Action::Build { worker, .. } => Some(worker),
-            _ => None,
+            Action::Lookup(_) | Action::AwaitProducer { .. } | Action::Publish { .. } | Action::Refuse { .. } | Action::Cancel(_) => None,
         })
     };
 
@@ -567,7 +568,7 @@ fn multi_suite_demands_route_by_suite_affinity_with_bounded_skip() {
     let build = |out: &[Action]| -> Option<(Worker, CodeKey)> {
         out.iter().find_map(|a| match *a {
             Action::Build { worker, key, .. } => Some((worker, key)),
-            _ => None,
+            Action::Lookup(_) | Action::AwaitProducer { .. } | Action::Publish { .. } | Action::Refuse { .. } | Action::Cancel(_) => None,
         })
     };
     let finish = |step: &mut dyn FnMut(&mut CodePool<'_>, Event<'_>, &mut SVec<'_, Action>), pool: &mut CodePool<'_>, out: &mut SVec<'_, Action>, w: Worker, k: CodeKey| {
@@ -683,7 +684,7 @@ fn reopen_exited_child_resets_slots_and_rejects_live_reopen() {
     pool.step(Time(8), Event::Demand { child: Child(0), thread: Thread(0), key: k1, affinity: Affinity(0) }, &mut out).unwrap();
     let published_slot = out.iter().find_map(|a| match *a {
         Action::Publish { demand, .. } => Some(demand.slot),
-        _ => None,
+        Action::Lookup(_) | Action::AwaitProducer { .. } | Action::Build { .. } | Action::Refuse { .. } | Action::Cancel(_) => None,
     });
     assert_eq!(published_slot, Some(Slot(0)), "reopened child must start with fresh Slot(0) ordinals");
     out.clear();

@@ -406,17 +406,20 @@ fn judge_stop(request: u32, tape: &Tape, error: Error<'static>, same: &Result<Fi
         Error::Deadline { parked: None, .. } => Ok(()),
         Error::ParkedTooOften { .. } | Error::Unsettled { .. } => match same {
             Err(Stop::Ready(why)) if format!("{why}") == text => {
-                match error {
-                    Error::ParkedTooOften { .. } => tape.reach(ShellPoint::ParkCap),
-                    _ => tape.reach(ShellPoint::OpenRounds),
+                if matches!(error, Error::ParkedTooOften { .. }) {
+                    tape.reach(ShellPoint::ParkCap);
+                } else {
+                    tape.reach(ShellPoint::OpenRounds);
                 }
                 Ok(())
             }
-            _ => Err(oracle(ShellBroken::Stops { request, text: format!("{text}; the core with the same limits {}", told(same)) })),
+            Ok(_) | Err(_) => Err(oracle(ShellBroken::Stops { request, text: format!("{text}; the core with the same limits {}", told(same)) })),
         },
         Error::Engine(EngineError::ReadAfterMerge { .. }) => Err(oracle(ShellBroken::ReadBeforeFinal { request, text })),
         Error::Stalled { .. } | Error::Cycle { .. } | Error::PendingLeft { .. } => Err(oracle(ShellBroken::Hang { request, text })),
-        _ => Err(oracle(ShellBroken::Stops { request, text: format!("{text}; the core with the same limits {}", told(same)) })),
+        Error::NoWorkers | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
+        | Error::NotRunning { .. } | Error::EnteredTwice { .. } | Error::NoKind { .. } | Error::NeedAnswered { .. }
+        | Error::Unplanned { .. } | Error::Unrun { .. } | Error::Idle => Err(oracle(ShellBroken::Stops { request, text: format!("{text}; the core with the same limits {}", told(same)) })),
     }
 }
 
@@ -525,7 +528,10 @@ fn deadline_twin(
             Err(Broken::Oracle(match error {
                 Error::Engine(EngineError::ReadAfterMerge { .. }) => ShellBroken::ReadBeforeFinal { request: 0, text },
                 Error::Stalled { .. } | Error::Cycle { .. } | Error::PendingLeft { .. } => ShellBroken::Hang { request: 0, text },
-                _ => ShellBroken::Stops { request: 0, text: format!("{text}, not at its deadline") },
+                Error::NoWorkers | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
+                | Error::NotRunning { .. } | Error::EnteredTwice { .. } | Error::NoKind { .. } | Error::NeedAnswered { .. }
+                | Error::Unplanned { .. } | Error::ParkedTooOften { .. } | Error::Unsettled { .. } | Error::Deadline { .. }
+                | Error::Unrun { .. } | Error::Idle => ShellBroken::Stops { request: 0, text: format!("{text}, not at its deadline") },
             }))
         }
         Err(ShellStop::Harness(why)) => Err(Broken::Harness(format!("request 0, the deadline twin: {why}"))),

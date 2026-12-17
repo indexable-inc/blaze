@@ -524,7 +524,9 @@ fn a_page_is_hashed_once_a_boot_by_its_segment_and_a_torn_one_is_refused_by_name
     planted.roots = store.roots.clone();
     match store.read(Plant::None).expect("the oracle holds") {
         (Outcome::Refused { segment: 0 }, counts) => assert_eq!(counts.hashed, segment_bytes, "{}", counts.line()),
-        _ => panic!("a torn segment of an earlier boot is refused by name"),
+        (Outcome::Nothing | Outcome::Whole(_) | Outcome::Refused { .. } | Outcome::Pages(_), _) => {
+            panic!("a torn segment of an earlier boot is refused by name")
+        }
     }
     let caught = planted.read(Plant::BootIgnored).err().expect("the boot ignored reads a torn page, and the oracle catches it");
     assert!(format!("{caught:?}").contains("its bytes are not its key's"), "{caught:?}");
@@ -1121,12 +1123,12 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
 
     let table_plant = match bug {
         CompactBug::StaleTaskIdReuse => crate::TaskTablePlant::StaleTaskIdReuse,
-        _ => crate::TaskTablePlant::None,
+        CompactBug::None | CompactBug::DropBloomBit | CompactBug::SkipGenerationBump => crate::TaskTablePlant::None,
     };
     let engine_plant = match bug {
         CompactBug::DropBloomBit => crate::Plant::DropBloomBit,
         CompactBug::SkipGenerationBump => crate::Plant::SkipGenerationBump,
-        _ => crate::Plant::None,
+        CompactBug::None | CompactBug::StaleTaskIdReuse => crate::Plant::None,
     };
 
     let mut tasks = crate::TaskTable::with_plant_in(table_plant, a);

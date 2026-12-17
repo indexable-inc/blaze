@@ -74,9 +74,9 @@ impl<F: FnMut(&[u8])> Writer<F> {
         self.raw(&value.to_le_bytes());
     }
 
-    /// A count of a list: a list longer than `u32::MAX` is no record anyone writes.
+    /// See the public record writers' BDR4 size precondition.
     pub(crate) fn count(&mut self, len: usize) {
-        self.u32(u32::try_from(len).expect("a record's list fits u32 (the drive's tables are capped below it)"));
+        self.u32(u32::try_from(len).expect("BDR4 list or payload length exceeds u32::MAX"));
     }
 
     pub(crate) fn id(&mut self, id: &ContentId) {

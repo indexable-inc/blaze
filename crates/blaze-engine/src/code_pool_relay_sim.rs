@@ -146,7 +146,7 @@ impl Sim {
         let key = kid.script[at];
         match key {
             Some(i) if self.refuses[i] => Seen::Refused(i),
-            _ => Seen::Made(bytes_of(Order { key, child, epoch: kid.epoch, at })),
+            Some(_) | None => Seen::Made(bytes_of(Order { key, child, epoch: kid.epoch, at })),
         }
     }
 
@@ -183,7 +183,7 @@ impl Sim {
                 let (worker, _, order) = self.inflight.swap_remove(j);
                 match order.key {
                     Some(i) if self.refuses[i] => relayed(self.relay.refused(now, worker, Refusal(i)))?,
-                    _ => {
+                    Some(_) | None => {
                         let mut made = SVec::new_in(alloc());
                         made.extend_from_slice(&bytes_of(order));
                         relayed(self.relay.made(now, worker, made))?;
@@ -284,8 +284,10 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
         return Err(Broken::Harness(format!("the run did not settle in {MOST_MOVES} moves")));
     }
     for (child, kid) in sim.kids.iter().enumerate() {
-        if kid.live && let Some(at) = kid.open {
-            return Err(Broken::Oracle(Invariant::Unanswered { child, at }));
+        if kid.live {
+            if let Some(at) = kid.open {
+                return Err(Broken::Oracle(Invariant::Unanswered { child, at }));
+            }
         }
     }
     for child in 0..children {
@@ -379,7 +381,7 @@ fn a_late_ask_is_answered_late_and_withdrawn() {
     relay.tick(Time(11)).expect("a tick");
     let late = relay.answer(Child(0), |reply| match reply {
         Reply::Late { key, waited } => Some((key, waited)),
-        _ => None,
+        Reply::Made(_) | Reply::Refused(_) => None,
     });
     assert_eq!(late, Ok(Some(Some((key_of(4), 10)))));
     relay.made(Time(12), worker, made(order)).expect("the late make lands on no one");
@@ -523,12 +525,10 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     // while not answered.
     let sync_late = |relay: &Relay<'static, Order, Refusal>, slots: &mut [ChurnSlot], now: u64| {
         for (idx, slot) in slots.iter_mut().enumerate() {
-            if slot.phase == SlotPhase::Live
-                && let Some((_, due)) = slot.open
-                && due <= now
-                && !relay.asking(Child(idx))
-            {
-                slot.phase = SlotPhase::Late;
+            if let Some((_, due)) = slot.open {
+                if slot.phase == SlotPhase::Live && due <= now && !relay.asking(Child(idx)) {
+                    slot.phase = SlotPhase::Late;
+                }
             }
         }
     };
@@ -633,7 +633,7 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                 now += 1;
                 match order.key {
                     Some(i) if refuses[i] => relayed(relay.refused(Time(now), worker, Refusal(i)))?,
-                    _ => {
+                    Some(_) | None => {
                         let mut bytes = SVec::new_in(alloc());
                         bytes.extend_from_slice(&bytes_of(order));
                         relayed(relay.made(Time(now), worker, bytes))?;
@@ -661,12 +661,13 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                         slot.phase = SlotPhase::Late;
                         tape.reached("late_answer_observed");
                     }
-                    other => {
-                        let expected = match slot.script[at] {
+                    Seen::Made(_) | Seen::Refused(_) => {
+                        let key = slot.script[at];
+                        let expected = match key {
                             Some(i) if refuses[i] => Seen::Refused(i),
-                            key => Seen::Made(bytes_of(Order { key, child: s, epoch: slot.epoch, at })),
+                            Some(_) | None => Seen::Made(bytes_of(Order { key, child: s, epoch: slot.epoch, at })),
                         };
-                        if other != expected {
+                        if seen != expected {
                             return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
                         }
                         total_answered += 1;
@@ -695,12 +696,11 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     }
 
     // Drain any remaining live slots and in-flight worker makes cleanly.
-    while !inflight.is_empty() {
-        let (worker, _, order) = inflight.pop().expect("non-empty inflight");
+    while let Some((worker, _, order)) = inflight.pop() {
         now += 1;
         match order.key {
             Some(i) if refuses[i] => relayed(relay.refused(Time(now), worker, Refusal(i)))?,
-            _ => {
+            Some(_) | None => {
                 let mut bytes = SVec::new_in(alloc());
                 bytes.extend_from_slice(&bytes_of(order));
                 relayed(relay.made(Time(now), worker, bytes))?;
@@ -711,28 +711,28 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     for (s, slot) in slots.iter_mut().enumerate() {
         if slot.phase != SlotPhase::Idle {
             // Any live non-late slot with an open ask MUST now be ready (no dropped wake).
-            if slot.phase == SlotPhase::Live
-                && let Some((at, due)) = slot.open
-                && due > now
-            {
-                if !relay.ready(Child(s)) {
-                    return Err(Broken::Oracle(Invariant::Unanswered { child: s, at }));
-                }
-                let seen = relayed(relay.answer(Child(s), |reply| match reply {
-                    Reply::Made(bytes) => Seen::Made(bytes.to_vec()),
-                    Reply::Refused(Refusal(i)) => Seen::Refused(*i),
-                    Reply::Late { .. } => Seen::Late,
-                }))?
-                .ok_or_else(|| Broken::Harness(format!("slot {s} ready at drain with no answer")))?;
-                if seen != Seen::Late {
-                    let expected = match slot.script[at] {
-                        Some(i) if refuses[i] => Seen::Refused(i),
-                        key => Seen::Made(bytes_of(Order { key, child: s, epoch: slot.epoch, at })),
-                    };
-                    if seen != expected {
-                        return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
+            if let (SlotPhase::Live, Some((at, due))) = (slot.phase, slot.open) {
+                if due > now {
+                    if !relay.ready(Child(s)) {
+                        return Err(Broken::Oracle(Invariant::Unanswered { child: s, at }));
                     }
-                    total_answered += 1;
+                    let seen = relayed(relay.answer(Child(s), |reply| match reply {
+                        Reply::Made(bytes) => Seen::Made(bytes.to_vec()),
+                        Reply::Refused(Refusal(i)) => Seen::Refused(*i),
+                        Reply::Late { .. } => Seen::Late,
+                    }))?
+                    .ok_or_else(|| Broken::Harness(format!("slot {s} ready at drain with no answer")))?;
+                    if seen != Seen::Late {
+                        let key = slot.script[at];
+                        let expected = match key {
+                            Some(i) if refuses[i] => Seen::Refused(i),
+                            Some(_) | None => Seen::Made(bytes_of(Order { key, child: s, epoch: slot.epoch, at })),
+                        };
+                        if seen != expected {
+                            return Err(Broken::Oracle(Invariant::Wrong { child: s, at }));
+                        }
+                        total_answered += 1;
+                    }
                 }
             }
             slot.phase = SlotPhase::Idle;
@@ -827,11 +827,11 @@ fn reopen_and_exit_protocol_violations_still_fail_loudly() {
         }
         let got = relay
             .answer(Child(0), |r| match r {
-                Reply::Made(b) => b.to_vec(),
-                other => panic!("expected Made, got {other:?}"),
+                Reply::Made(b) => Some(b.to_vec()),
+                Reply::Refused(_) | Reply::Late { .. } => None,
             })
             .expect("answer in epoch");
-        assert_eq!(got, Some(bytes_of(ord)));
+        assert_eq!(got, Some(Some(bytes_of(ord))));
         t += 1;
         relay.exited(Time(t), Child(0)).expect("exit epoch");
         if epoch < 128 {

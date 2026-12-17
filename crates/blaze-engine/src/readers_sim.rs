@@ -24,7 +24,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Phase, Plant, Planned, Pool, Report, SVec, Stage, Task, Tools, drive};
 use crate::pages::Kept;
-use crate::readers::{FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderIndex};
+use crate::readers::{FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderIndex, ReaderIndexOverflow};
 use crate::sim::{Crates, POISON, Pools, World, alloc, edit, first_world, grow_names, oracle, work};
 
 /// The words every oracle of the differential test says: the control waits for them.
@@ -447,7 +447,7 @@ const QUESTIONS: u32 = TASKS / PHASES;
 
 /// What one strategy held and cost after the scale test's stage, and the answers' total length
 /// (equal for both, or the strategies differ).
-fn scale<R: ReaderIndex<'static>>() -> (IndexCost, u64) {
+fn scale<R: ReaderIndex<'static>>() -> Result<(IndexCost, u64), ReaderIndexOverflow> {
     let mut index = R::new_in(alloc(), Plant::None);
     let mut out: SVec<'static, (Name, bool)> = blaze_own::Vec::new_in(alloc());
     let mut answered = 0u64;
@@ -461,18 +461,18 @@ fn scale<R: ReaderIndex<'static>>() -> (IndexCost, u64) {
             for r in 0..READS {
                 // Distinct cells a task, spread over the pool.
                 let j = (t.wrapping_mul(7_919).wrapping_add(r.wrapping_mul(104_729))) % CELLS;
-                index.write(scale_cell(j), reader, true);
+                index.try_write(scale_cell(j), reader, true)?;
             }
         }
         for q in 0..QUESTIONS {
-            index.edits_of(scale_cell((phase * QUESTIONS + q).wrapping_mul(31) % CELLS), &mut out);
+            index.edits_of(scale_cell((phase * QUESTIONS + q).wrapping_mul(31) % CELLS), &mut out)?;
             answered += out.len() as u64;
         }
         phase_max = phase_max.max(index.cost().allocations - before);
     }
     let mut cost = index.cost();
     cost.phase_allocations_max = phase_max;
-    (cost, answered)
+    Ok((cost, answered))
 }
 
 fn say(strategy: &str, cost: &IndexCost) -> String {
@@ -498,10 +498,10 @@ fn say(strategy: &str, cost: &IndexCost) -> String {
 /// (at least) ...", and the answers' lengths equal.
 #[test]
 #[ignore = "about 2 GB and a minute: run in release with --ignored"]
-fn scale_twenty_thousand_tasks_of_five_hundred_reads() {
-    let (columns, columns_answered) = scale::<Paired<'static>>();
+fn scale_twenty_thousand_tasks_of_five_hundred_reads() -> Result<(), ReaderIndexOverflow> {
+    let (columns, columns_answered) = scale::<Paired<'static>>()?;
     println!("{}", say("columns", &columns));
-    let (maps, maps_answered) = scale::<Mapped<'static>>();
+    let (maps, maps_answered) = scale::<Mapped<'static>>()?;
     println!("{}", say("maps", &maps));
     eprintln!("answers: {columns_answered} readers on the columns, {maps_answered} on the maps");
     assert_eq!(columns_answered, maps_answered, "the strategies answer the questions alike");
@@ -516,12 +516,13 @@ fn scale_twenty_thousand_tasks_of_five_hundred_reads() {
     // Bytes an edge: the pair, its flag, and the tail's place, within 25% of the floor at the end
     // (the merged runs hold one entry an edge; the tail keeps a phase's capacity).
     assert!(columns.bytes_per_edge() * 4 <= FLOOR_BYTES_PER_EDGE as u64 * 5 + 4 * 32, "{} bytes an edge against a floor of {FLOOR_BYTES_PER_EDGE}", columns.bytes_per_edge());
+    Ok(())
 }
 
 /// Round-trip equivalence, tail release after big seals, and compact interned memory density
 /// (well below the 82-byte un-interned `(CellId, Name)` floor).
 #[test]
-fn interned_soa_reader_index_round_trip_and_memory_density() {
+fn interned_soa_reader_index_round_trip_and_memory_density() -> Result<(), ReaderIndexOverflow> {
     let mut paired = Paired::new_in(alloc(), Plant::None);
     let mut mapped = Mapped::new_in(alloc(), Plant::None);
     let mut out_p: SVec<'static, (Name, bool)> = blaze_own::Vec::new_in(alloc());
@@ -538,8 +539,8 @@ fn interned_soa_reader_index_round_trip_and_memory_density() {
                 let j = (t.wrapping_mul(7_919).wrapping_add(r.wrapping_mul(104_729))) % cells;
                 let cell = scale_cell(j);
                 let reads = (phase + r) % 7 != 0;
-                paired.write(cell, reader, reads);
-                mapped.write(cell, reader, reads);
+                paired.try_write(cell, reader, reads)?;
+                mapped.try_write(cell, reader, reads)?;
             }
         }
         // Flip a few edges from phase 0 in later phases to exercise newest-wins across runs.
@@ -548,18 +549,18 @@ fn interned_soa_reader_index_round_trip_and_memory_density() {
                 let reader = scale_name(t);
                 let cell = scale_cell(t * 17 % cells);
                 let reads = phase % 2 == 0;
-                paired.write(cell, reader, reads);
-                mapped.write(cell, reader, reads);
+                paired.try_write(cell, reader, reads)?;
+                mapped.try_write(cell, reader, reads)?;
             }
         }
         // Trigger seal via a guaranteed-written cell plus 20 spread cells and verify identical answers.
-        paired.edits_of(scale_cell(0), &mut out_p);
-        mapped.edits_of(scale_cell(0), &mut out_m);
+        paired.edits_of(scale_cell(0), &mut out_p)?;
+        mapped.edits_of(scale_cell(0), &mut out_m)?;
         assert_eq!(out_p.as_slice(), out_m.as_slice(), "edits_of(cell 0) must match Mapped at phase {phase}");
         for q in 0..20u32 {
             let cell = scale_cell((phase * 97 + q * 31) % cells);
-            paired.edits_of(cell, &mut out_p);
-            mapped.edits_of(cell, &mut out_m);
+            paired.edits_of(cell, &mut out_p)?;
+            mapped.edits_of(cell, &mut out_m)?;
             assert_eq!(out_p.as_slice(), out_m.as_slice(), "edits_of must match Mapped exactly at phase {phase} query {q}");
         }
     }
@@ -577,20 +578,21 @@ fn interned_soa_reader_index_round_trip_and_memory_density() {
 
     // Exact finish round-trip equivalence (strictly ascending by `(CellId, Name)`) AND compact
     // finished representation (8 B/edge + intern tables, never 83 B/edge flat unpacking).
-    let finished_p = paired.finish(alloc());
-    let finished_m = mapped.finish(alloc());
+    let finished_p = paired.try_finish(alloc())?;
+    let finished_m = mapped.try_finish(alloc())?;
     assert_eq!(finished_p.len(), finished_m.len());
     let finished_bpe = finished_p.byte_size() / finished_p.len().max(1);
     assert!(
         finished_bpe <= 16,
-        "Paired::finish ReaderEdits must stay <= 16 B/edge (got {finished_bpe} B/edge, {} bytes for {} edges; flat is {} bytes)",
+        "Paired::try_finish ReaderEdits must stay <= 16 B/edge (got {finished_bpe} B/edge, {} bytes for {} edges; flat is {} bytes)",
         finished_p.byte_size(),
         finished_p.len(),
         finished_m.byte_size(),
     );
     let pairs_p: StdVec<_> = finished_p.pairs().collect();
     let pairs_m: StdVec<_> = finished_m.pairs().collect();
-    assert_eq!(pairs_p, pairs_m, "Paired::finish must match Mapped::finish entry-for-entry");
+    assert_eq!(pairs_p, pairs_m, "Paired::try_finish must match Mapped::try_finish entry-for-entry");
+    Ok(())
 }
 
 /// Randomized Rule-43 DST for `ModBloom` + `CellDelta` Bloom-filtered forward wake:

@@ -124,7 +124,9 @@ impl World {
                 Kind::Units => Stage::Units,
                 Kind::Script => Stage::Scripts,
                 Kind::Fetch => Stage::Heads,
-                _ => Stage::Bodies,
+                Kind::BodyCheck | Kind::UnitGraph | Kind::FileItems | Kind::ModuleScope | Kind::Group | Kind::Expansion
+                | Kind::Signature | Kind::ImplBucket | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+                | Kind::Surface | Kind::Owners | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => Stage::Bodies,
             };
             Planned { name, phase: Phase::new(stage, 0), source: self.source(name), file: FILE }
         })
@@ -147,7 +149,9 @@ impl Scope for Runs {
             Kind::Script => self.scripts,
             Kind::Fetch => self.fetch,
             Kind::BodyCheck => self.readers,
-            _ => true,
+            Kind::Units | Kind::UnitGraph | Kind::FileItems | Kind::ModuleScope | Kind::Group | Kind::Expansion
+            | Kind::Signature | Kind::ImplBucket | Kind::Code | Kind::Test | Kind::CrateScope | Kind::MacroModule
+            | Kind::Surface | Kind::Owners | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => true,
         }
     }
 }

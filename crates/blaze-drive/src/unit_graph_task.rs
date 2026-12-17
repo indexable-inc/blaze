@@ -231,21 +231,16 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         }
     }
 
-    fn finish_missing(&mut self, missing: &[LockId]) -> Result<SessionEntry<'a, 'static>, UnitGraphTaskError<'a>> {
+    fn finish_missing(&mut self, missing: &[LockId]) -> UnitGraphTaskError<'a> {
         let alloc = self.alloc;
-        if self.not_fetched > 0 {
-            return Ok(SessionEntry::NotFetched { count: self.not_fetched });
-        }
         let packages = with alloc = alloc {
             Scratch::from_iter(missing.iter().map(|id| {
                 let locked = self.lock.package(*id);
-                let mut named = Text::new_in(alloc);
-                fmt::Write::write_fmt(&mut named, format_args!("{} {}", locked.name, locked.version)).expect("write package name");
-                named
+                blaze_own::format_in!(alloc, "{} {}", locked.name, locked.version)
             }))
         };
         let findings = core::mem::replace(&mut self.findings, with alloc = alloc { Scratch::from_iter([]) });
-        Err(UnitGraphTaskError::Missing { packages, findings })
+        UnitGraphTaskError::Missing { packages, findings }
     }
 
     /// Loads `needs` from `records` into the resolution.
@@ -280,7 +275,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             self.res.package(id, package).map_err(UnitGraphTaskError::Resolve)?;
         }
         if !still_pending.is_empty() {
-            debug_assert!(self.pending.is_none());
+            // step_encoded takes the previous wave before feeding any needs.
             self.pending = Some(still_pending);
         }
         asks.as_mut_slice().sort_unstable();
@@ -324,11 +319,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
                         return Ok(SessionEntry::NotFetched { count: self.not_fetched });
                     }
                     // Refused for good: no graph is made without them (states.md 35), each named.
-                    return match self.finish_missing(partial.missing()) {
-                        Ok(SessionEntry::NotFetched { count }) => Ok(SessionEntry::NotFetched { count }),
-                        Err(err) => Err(err),
-                        Ok(_) => Err(UnitGraphTaskError::Passes),
-                    };
+                    return Err(self.finish_missing(partial.missing()));
                 }
                 Pass::Need(needs) => {
                     let asks = self.feed_needs(needs.as_slice(), records, unheld)?;

@@ -436,7 +436,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
 
     fn fresh(&self) -> CodeKey {
         // This request-local ordinal advances only on admission and never wraps.
-        let ordinal = u64::try_from(self.pool.demands).expect("32-bit and 64-bit demand counts fit u64");
+        let ordinal = self.pool.demands as u64; // usize is at most 64 bits on supported targets.
         CodeKey(ContentId::of(UNKEYED, &ordinal.to_le_bytes()))
     }
 
@@ -449,28 +449,38 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         self.pool.find(key).is_some_and(|id| !self.pool.rows[id].callers.is_empty())
     }
 
-    /// Whether any live child has an open ask or an untaken answer for `key`.
-    fn pinned(&self, key: CodeKey) -> bool {
-        self.pool.find(key).is_some_and(|id| self.pool.rows[id].callers.iter().any(|child| {
+    /// Whether any live child has an open ask or an untaken answer for this row.
+    fn pinned(&self, id: super::RowId) -> bool {
+        let row = &self.pool.rows[id];
+        let key = row.key;
+        row.callers.iter().any(|child| {
             let asker = &self.askers[child.0];
             asker.asked.is_some_and(|asked| asked.key == key)
                 || matches!(asker.got, Some(Got::Made(k) | Got::Refused(k)) if k == key)
-        }))
+        })
     }
 
     /// Evicts the oldest idle made entry so `self.held` stays within `self.opts.most_bytes`.
     fn evict_one_kept(&mut self) -> bool {
         // Skipping a pinned entry must not move it behind newer entries once unpinned.
         for i in 0..self.kept_order.len() {
-            let evict_key = self.kept_order[i];
-            if self.pinned(evict_key) || !self.pool.evict_ready(evict_key) {
+            let key = self.kept_order[i];
+            let id = self.pool.find(key).expect("relay eviction: kept key has no pool row");
+            if self.pinned(id) || !self.pool.can_evict(id) {
                 continue;
             }
-            self.kept_order.remove_shift(i).expect("indexed above with no intervening queue mutation");
-            if let Some(removed) = self.entries.remove(&evict_key) {
-                self.held -= removed.charge;
-                return true;
-            }
+            let blaze_own::btree::Entry::Occupied(entry) = self.entries.entry(key) else {
+                panic!("relay eviction: kept key has no payload");
+            };
+            let remaining = self.held.checked_sub(entry.get().charge).expect("relay eviction: charge exceeds held bytes");
+            // Commit only after every lookup, and debit before the payload can unwind.
+            let queued = self.kept_order.remove_shift(i);
+            assert_eq!(queued, Some(key), "relay eviction: inspected queue slot changed");
+            self.pool.evict_ready(id);
+            let removed = entry.remove();
+            self.held = remaining;
+            drop(removed);
+            return true;
         }
         false
     }
