@@ -418,9 +418,10 @@ pub fn fork_atomic_swap(
 
     #[cfg(target_os = "macos")]
     let pid = {
+        let fork_child = crate::macos::cold::fork();
         // SAFETY: the child uses lock-free atomics on the inherited target and async-signal-safe
         // calls (write, raise_signal and, on failure, exit_now). No destructor runs.
-        let pid = unsafe { fork() };
+        let pid = unsafe { fork_child() };
         if pid < 0 {
             return Err(sys_sig::errno());
         }
@@ -469,18 +470,20 @@ pub fn fork_atomic_swap(
     drop(wr);
     // LEN fits in an empty pipe. Reap before the nonblocking read so a concurrent
     // fork retaining another writer cannot hang us if our child exits early.
-    match crate::posix::retry_intr(|| sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE)) {
-        Ok(Some(_)) => {}
-        Ok(None) => return Err(crate::Errno::Io),
-        // A signal storm can interrupt a sleeping wait repeatedly. Keep the reaping
-        // obligation, but poll without sleeping until this short-lived child exits.
-        Err(crate::Errno::Intr) => loop {
-            match crate::posix::retry_intr(|| sys_proc::wait_pid(pid, sys_proc::WaitFlags::NO_HANG))? {
-                Some(_) => break,
-                None => core::hint::spin_loop(),
+    // EINTR never reaps the child. Keep the blocking wait obligation even
+    // under sustained interruption, without spinning on a descheduled child.
+    loop {
+        match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
+            Ok(Some((_, status))) => {
+                if status.exit_code().is_some() || status.signal().is_some() {
+                    break;
+                }
+                // A traced child can report a stop even without WUNTRACED. It still needs reaping.
             }
-        },
-        Err(err) => return Err(err),
+            Ok(None) => return Err(crate::Errno::Io),
+            Err(crate::Errno::Intr) => {}
+            Err(err) => return Err(err),
+        }
     }
     let mut buf = [0u8; LEN];
     let mut got = 0usize;

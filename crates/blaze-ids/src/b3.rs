@@ -148,8 +148,11 @@ fn stripe<const N: usize>(
                 rows[lane] = block_words(head);
                 rest
             };
-            for (batch, block) in tails.iter_mut().zip(trailing.as_chunks::<BLOCK_LEN>().0) {
+            let mut remaining = trailing;
+            for batch in &mut tails {
+                let (block, rest) = remaining.split_first_chunk::<BLOCK_LEN>()?;
                 batch[lane] = block;
+                remaining = rest;
             }
         }
         let full = [BLOCK_LEN as u32; N];

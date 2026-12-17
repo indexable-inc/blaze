@@ -41,11 +41,8 @@ impl LtHash16 {
     }
 
     pub fn from_le_bytes(bytes: [u8; LTHASH_BYTES]) -> Self {
-        let mut state = Self::ZERO;
-        for (lane, &src) in state.0.iter_mut().zip(bytes.as_chunks::<2>().0) {
-            *lane = u16::from_le_bytes(src);
-        }
-        state
+        // LTHASH_BYTES is exactly twice the lane count.
+        Self(core::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])))
     }
 
     pub fn of_item(domain: &str, bytes: &[u8]) -> Self {

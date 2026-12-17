@@ -264,19 +264,19 @@ fn leading_lanes_of<const N: usize>(
     let flags = DERIVE_KEY_MATERIAL;
     for batch in members.chunks(N) {
         // Resolve each input once. Empty lanes stay zero throughout the block loop.
-        let mut lanes: [&[[u8; BLOCK_LEN]]; N] = [&[]; N];
+        let mut lanes: [&[u8]; N] = [&[]; N];
         for (lane, &at) in lanes.iter_mut().zip(batch) {
             let Some(&input) = inputs.get(at as usize) else {
                 panic!("missing BLAKE3 input {at}");
             };
-            *lane = input.as_chunks::<BLOCK_LEN>().0;
-            assert!(lane.len() >= blocks, "BLAKE3 input {at} lacks {blocks} whole blocks");
+            assert!(input.len() / BLOCK_LEN >= blocks, "BLAKE3 input {at} lacks {blocks} whole blocks");
+            *lane = input;
         }
         let mut cv = broadcast::<N>(key);
         for block in 0..blocks {
             let mut rows = [[0; 16]; N];
             for (row, lane) in rows.iter_mut().zip(&mut lanes) {
-                if let Some((bytes, rest)) = lane.split_first() {
+                if let Some((bytes, rest)) = lane.split_first_chunk::<BLOCK_LEN>() {
                     *row = block_words(bytes);
                     *lane = rest;
                 }

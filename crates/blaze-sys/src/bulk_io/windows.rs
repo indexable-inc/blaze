@@ -308,7 +308,7 @@ impl WindowsSliceWriter<'_> {
     pub fn read_positioned_slice(&self, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
         let expected = dst.len();
         let end = offset.checked_add(expected as u64);
-        if end.is_none_or(|end| end > i64::MAX as u64) {
+        if !matches!(end, Some(end) if end <= i64::MAX as u64) {
             return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
         }
         if dst.is_empty() {

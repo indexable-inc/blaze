@@ -303,11 +303,19 @@ fn register<
         if cell.compare_exchange(core::ptr::null_mut(), RESERVED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             continue;
         }
-        let Ok(base) = NEXT_TOKEN.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(SLOTS)) else {
-            cell.store(core::ptr::null_mut(), Ordering::Release);
-            slot.timer.store(IDLE, Ordering::Release);
-            return Err(SampleError::Full);
-        };
+        // Only uniqueness is required here. The cell's release store publishes the slot.
+        let mut base = NEXT_TOKEN.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = base.checked_add(SLOTS) else {
+                cell.store(core::ptr::null_mut(), Ordering::Release);
+                slot.timer.store(IDLE, Ordering::Release);
+                return Err(SampleError::Full);
+            };
+            match NEXT_TOKEN.compare_exchange_weak(base, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => base = actual,
+            }
+        }
         let token = base | index;
         let timer = match create(SIGPROF, tid, token) {
             Ok(timer) => timer,

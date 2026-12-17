@@ -72,13 +72,19 @@ pub(crate) fn fail(failure: AllocFailure) -> ! {
     panic!("blaze_hash: {failure}")
 }
 
+/// Count partial groups without rounding the numerator past usize::MAX.
+#[inline]
+pub(crate) fn groups_needed(count: usize, width: usize) -> usize {
+    count / width + usize::from(count % width != 0)
+}
+
 /// The groups that hold `capacity` values: 0 for none, else a power of two.
 pub(crate) fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
     if capacity == 0 {
         return Ok(0);
     }
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: capacity };
-    capacity.div_ceil(SLOTS - 1).checked_next_power_of_two()
+    groups_needed(capacity, SLOTS - 1).checked_next_power_of_two()
         .filter(|groups| *groups <= usize::MAX / SLOTS)
         .ok_or(overflow)
 }

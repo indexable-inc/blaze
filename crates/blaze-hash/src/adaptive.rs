@@ -71,7 +71,7 @@ pub use drawn::switch_key_from;
 pub const fn refused_run(log_slots: u32) -> usize {
     // Even u32::MAX needs fewer than 45 bits before division. Cap an
     // unrepresentable walk at the largest addressable slot count.
-    let run = ((log_slots as u64 + 43) * 3589).div_ceil(1000);
+    let run = ((log_slots as u64 + 43) * 3589 + 999) / 1000;
     if run > usize::MAX as u64 { usize::MAX } else { run as usize }
 }
 

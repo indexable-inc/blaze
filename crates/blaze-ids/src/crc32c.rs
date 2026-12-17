@@ -63,9 +63,10 @@ pub fn extend(crc: u32, bytes: &[u8]) -> u32 {
 /// lookups only, on every record and page group the store checks (`#[blaze::noalloc]`).
 #[blaze::noalloc]
 fn portable(mut state: u32, bytes: &[u8]) -> u32 {
-    let (words, rem) = bytes.as_chunks::<8>();
-    for &bytes in words {
-        let v = u64::from_le_bytes(bytes) ^ u64::from(state);
+    let mut rem = bytes;
+    while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+        rem = rest;
+        let v = u64::from_le_bytes(*word) ^ u64::from(state);
         let at = |k: u32| ((v >> (8 * k)) & 0xff) as usize;
         state = TABLES[7][at(0)]
             ^ TABLES[6][at(1)]
@@ -177,6 +178,17 @@ fn combine(table: &Shift, a: u32, b: u32, c: u32) -> u32 {
     shift(table, shift(table, a) ^ b) ^ c
 }
 
+/// Each stream is a whole number of little-endian words.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn words(mut bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    core::iter::from_fn(move || {
+        let (word, rest) = bytes.split_first_chunk::<8>()?;
+        bytes = rest;
+        Some(u64::from_le_bytes(*word))
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
@@ -192,22 +204,20 @@ mod x86 {
                 let (b, rest) = rest.split_at(stream);
                 let (c, rest) = rest.split_at(stream);
                 let (mut x, mut y, mut z) = (u64::from(state), 0, 0);
-                let (a, _) = a.as_chunks::<8>();
-                let (b, _) = b.as_chunks::<8>();
-                let (c, _) = c.as_chunks::<8>();
-                for ((&a, &b), &c) in a.iter().zip(b).zip(c) {
-                    x = _mm_crc32_u64(x, u64::from_le_bytes(a));
-                    y = _mm_crc32_u64(y, u64::from_le_bytes(b));
-                    z = _mm_crc32_u64(z, u64::from_le_bytes(c));
+                for ((a, b), c) in super::words(a).zip(super::words(b)).zip(super::words(c)) {
+                    x = _mm_crc32_u64(x, a);
+                    y = _mm_crc32_u64(y, b);
+                    z = _mm_crc32_u64(z, c);
                 }
                 state = combine(table, x as u32, y as u32, z as u32);
                 bytes = rest;
             }
         }
-        let (words, rem) = bytes.as_chunks::<8>();
+        let mut rem = bytes;
         let mut wide = u64::from(state);
-        for &bytes in words {
-            wide = _mm_crc32_u64(wide, u64::from_le_bytes(bytes));
+        while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+            rem = rest;
+            wide = _mm_crc32_u64(wide, u64::from_le_bytes(*word));
         }
         let mut state = wide as u32;
         for &byte in rem {
@@ -232,21 +242,19 @@ mod arm {
                 let (b, rest) = rest.split_at(stream);
                 let (c, rest) = rest.split_at(stream);
                 let (mut x, mut y, mut z) = (state, 0, 0);
-                let (a, _) = a.as_chunks::<8>();
-                let (b, _) = b.as_chunks::<8>();
-                let (c, _) = c.as_chunks::<8>();
-                for ((&a, &b), &c) in a.iter().zip(b).zip(c) {
-                    x = __crc32cd(x, u64::from_le_bytes(a));
-                    y = __crc32cd(y, u64::from_le_bytes(b));
-                    z = __crc32cd(z, u64::from_le_bytes(c));
+                for ((a, b), c) in super::words(a).zip(super::words(b)).zip(super::words(c)) {
+                    x = __crc32cd(x, a);
+                    y = __crc32cd(y, b);
+                    z = __crc32cd(z, c);
                 }
                 state = combine(table, x, y, z);
                 bytes = rest;
             }
         }
-        let (words, mut rem) = bytes.as_chunks::<8>();
-        for &bytes in words {
-            state = __crc32cd(state, u64::from_le_bytes(bytes));
+        let mut rem = bytes;
+        while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+            rem = rest;
+            state = __crc32cd(state, u64::from_le_bytes(*word));
         }
         if let Some((w, rest)) = rem.split_first_chunk::<4>() {
             state = __crc32cw(state, u32::from_le_bytes(*w));

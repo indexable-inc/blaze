@@ -566,7 +566,7 @@ pub trait BulkIo {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
     let expected = dst.len();
-    if offset.checked_add(expected as u64).is_none_or(|end| end > i64::MAX as u64) {
+    if !matches!(offset.checked_add(expected as u64), Some(end) if end <= i64::MAX as u64) {
         return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
     }
     let mut transferred = 0;

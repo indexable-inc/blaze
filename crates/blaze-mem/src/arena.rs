@@ -379,7 +379,7 @@ impl<'a> ArenaLocal<'a> {
     /// Blocks (or a region) of its own for an allocation too big for the local block.
     fn alone(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.align() <= BLOCK && layout.size() <= CHUNK {
-            let n = layout.size().div_ceil(BLOCK).max(1) as u32;
+            let n = crate::align::units_for(layout.size(), BLOCK).max(1) as u32;
             return self.arena.blocks(n);
         }
         self.arena.large(layout)

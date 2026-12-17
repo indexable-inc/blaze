@@ -318,6 +318,7 @@ fn sizes(keys: usize) -> (u32, u32) {
         (1u32 << ((size.ln() / 3.33f64.ln() + 2.25).floor() as u32).min(18)).min(SEGMENT_MOST);
     let factor = (0.875 + 0.25 * 1e6f64.ln() / size.ln()).max(1.125);
     let room = (size * factor).round() as u64;
-    let segments = room.div_ceil(u64::from(length)).saturating_sub(2).max(1);
+    let width = u64::from(length);
+    let segments = (room / width + u64::from(room % width != 0)).saturating_sub(2).max(1);
     (length, u32::try_from(segments).expect("a filter of fewer than 2^31 keys"))
 }

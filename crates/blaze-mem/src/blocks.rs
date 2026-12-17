@@ -551,7 +551,7 @@ impl Class {
         while taken < TRIM_MOST && warm > goal {
             let mut step = TRIM_STEP.min(TRIM_MOST - taken);
             if goal > 0 {
-                let need = usize::try_from(warm - goal).unwrap_or(0).div_ceil(self.size);
+                let need = crate::align::units_for(usize::try_from(warm - goal).unwrap_or(0), self.size);
                 step = step.min(need);
             }
             let Some(dst) = held.get_mut(taken..taken + step) else {
@@ -844,7 +844,7 @@ fn class_of(bytes: usize, align: usize, tag: Tag) -> Result<usize, MemError> {
     // `2^(shift - STEP_BITS)` from `2^shift`.
     let shift = usize::BITS - 1 - size.leading_zeros();
     let unit = 1usize << (shift - STEP_BITS);
-    let step = size.div_ceil(unit) - STEPS;
+    let step = crate::align::units_for(size, unit) - STEPS;
     let mut index = (shift - MIN_SHIFT) as usize * STEPS + step;
     // A class of a size `align` does not divide: the next one that is aligned, at most the
     // next power of two (whose blocks are aligned to `size.next_power_of_two() >= align`).

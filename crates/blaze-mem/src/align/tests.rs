@@ -24,6 +24,11 @@ mod reference {
 }
 
 const _: () = {
+    assert!(units_for(0, 3) == 0);
+    assert!(units_for(6, 3) == 2);
+    assert!(units_for(7, 3) == 3);
+    assert!(units_for(usize::MAX, 1) == usize::MAX);
+    assert!(units_for(usize::MAX, 2) == usize::MAX / 2 + 1);
     assert!(align_up(0, 8) == 0);
     assert!(align_up(1, 8) == 8);
     assert!(align_up(8, 8) == 8);

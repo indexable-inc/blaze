@@ -178,22 +178,10 @@ pub const fn filetime_to_unix_timespec(low: u32, high: u32) -> Timespec {
     let secs_1601 = ticks / FILETIME_TICKS_PER_SEC;
     let rem_ticks = ticks % FILETIME_TICKS_PER_SEC;
     let nsec_u64 = rem_ticks.wrapping_mul(100);
-    let sec = if secs_1601 >= WINDOWS_TO_UNIX_EPOCH_SECS {
-        let delta = secs_1601.wrapping_sub(WINDOWS_TO_UNIX_EPOCH_SECS);
-        if delta > i64::MAX.cast_unsigned() {
-            i64::MAX
-        } else {
-            delta.cast_signed()
-        }
-    } else {
-        let neg_mag = WINDOWS_TO_UNIX_EPOCH_SECS.wrapping_sub(secs_1601);
-        if neg_mag > i64::MAX.cast_unsigned() {
-            i64::MIN
-        } else {
-            0i64.wrapping_sub(neg_mag.cast_signed())
-        }
-    };
-    Timespec { sec, nsec: nsec_u64.cast_signed() }
+    // Even u64::MAX ticks is under 2^41 seconds. Both epochs and their difference fit i64.
+    let sec = i64::from_ne_bytes(secs_1601.to_ne_bytes())
+        .wrapping_sub(i64::from_ne_bytes(WINDOWS_TO_UNIX_EPOCH_SECS.to_ne_bytes()));
+    Timespec { sec, nsec: i64::from_ne_bytes(nsec_u64.to_ne_bytes()) }
 }
 
 /// Converts a `QueryPerformanceCounter` `(ticks, frequency)` pair into a monotonic [`Timespec`]
@@ -204,8 +192,8 @@ pub const fn qpc_to_timespec(ticks: i64, freq: i64) -> Option<Timespec> {
     if ticks < 0 || freq <= 0 {
         return None;
     }
-    let t = ticks.cast_unsigned();
-    let f = freq.cast_unsigned();
+    let t = u64::from_ne_bytes(ticks.to_ne_bytes());
+    let f = u64::from_ne_bytes(freq.to_ne_bytes());
     let Some(secs) = t.checked_div(f) else {
         return None;
     };
@@ -220,11 +208,8 @@ pub const fn qpc_to_timespec(ticks: i64, freq: i64) -> Option<Timespec> {
     };
     let [n0, n1, n2, n3, n4, n5, n6, n7, ..] = nsec_128.to_le_bytes();
     let nsec = i64::from_le_bytes([n0, n1, n2, n3, n4, n5, n6, n7]);
-    let sec = if secs > i64::MAX.cast_unsigned() {
-        i64::MAX
-    } else {
-        secs.cast_signed()
-    };
+    // Positive frequency means secs <= ticks <= i64::MAX.
+    let sec = i64::from_ne_bytes(secs.to_ne_bytes());
     Some(Timespec { sec, nsec })
 }
 

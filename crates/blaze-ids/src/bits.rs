@@ -31,7 +31,7 @@ mod tests;
 /// The words a set of `bits` bits takes.
 #[inline]
 pub const fn words_for(bits: usize) -> usize {
-    bits.div_ceil(64)
+    bits / 64 + (bits % 64 != 0) as usize
 }
 
 #[inline]
@@ -1101,7 +1101,7 @@ impl Ranked {
     pub fn from_words(words: Vec<u64>, len: usize) -> Option<Ranked> {
         assert_eq!(words.len(), words_for(len), "the words of a ranked set of {len} bits");
         assert!(
-            len % 64 == 0 || words.last().is_none_or(|last| last & !below(len) == 0),
+            len % 64 == 0 || !words.last().is_some_and(|last| last & !below(len) != 0),
             "a ranked set of {len} bits with a bit past its end"
         );
         let ranks = ranks_of(&words)?;

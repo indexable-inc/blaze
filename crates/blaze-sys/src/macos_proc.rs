@@ -536,10 +536,10 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
             (out.get_mut(i), slice.get(base..base.wrapping_add(CPU_STATE_MAX)))
         {
             *dst = CpuCoreTicks {
-                user: user.cast_unsigned(),
-                system: system.cast_unsigned(),
-                idle: idle.cast_unsigned(),
-                nice: nice.cast_unsigned(),
+                user: u32::from_ne_bytes(user.to_ne_bytes()),
+                system: u32::from_ne_bytes(system.to_ne_bytes()),
+                idle: u32::from_ne_bytes(idle.to_ne_bytes()),
+                nice: u32::from_ne_bytes(nice.to_ne_bytes()),
             };
         }
         i = i.wrapping_add(1);

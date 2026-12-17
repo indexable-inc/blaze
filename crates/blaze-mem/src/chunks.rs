@@ -126,7 +126,7 @@ const _: () = assert!((Cast::<usize, u64>::widen(PLACES) << SHIFT) < Cast::<u32,
 const SEGMENT_CHUNKS: u32 = if cfg!(target_os = "linux") || COUNT < 2048 { COUNT } else { 2048 };
 
 /// The segments of a space, at most.
-const SEGMENTS: usize = idx(COUNT.div_ceil(SEGMENT_CHUNKS));
+const SEGMENTS: usize = crate::align::units_for(idx(COUNT), idx(SEGMENT_CHUNKS));
 
 /// A space's address space: segments of `per` chunks, each reserved when its first chunk is
 /// carved. A chunk's segment and offset follow from its local index, so a chunk never moves
@@ -996,9 +996,9 @@ impl<const N: usize> Space<N> {
             // SAFETY: coalescing covers only relinquished or popped chunks in first's
             // segment. Purged pages go cold until reuse, then owners write before reading.
             let given = unsafe { region.purge_batch(range_slice) };
-            // `seg_locals` is ascending, so `purge_batch` purges an exact prefix; `div_ceil`
-            // conservatively classifies any partially purged chunk as cold (ensuring `reuse`).
-            let purged_chunks = given.div_ceil(CHUNK).min(seg_locals.len());
+            // `purge_batch` purges a prefix of the ascending list. Count a partially
+            // purged chunk as cold so its next owner calls `reuse`.
+            let purged_chunks = crate::align::units_for(given, CHUNK).min(seg_locals.len());
             let (purged_slice, kept_slice) = seg_locals.split_at(purged_chunks);
             if !purged_slice.is_empty() {
                 self.cold_count

@@ -61,8 +61,11 @@ pub fn current_pid_ppid() -> (u32, u32) {
     ))]
     {
         let pid = u32::try_from(crate::posix::thread::getpid()).unwrap_or(0);
-        let ppid = u32::try_from(crate::posix::thread::getppid()).unwrap_or(0);
-        (pid, ppid)
+        #[cfg(target_os = "linux")]
+        let parent = crate::posix::thread::getppid();
+        #[cfg(target_os = "macos")]
+        let parent = crate::macos::cold::getppid();
+        (pid, u32::try_from(parent).unwrap_or(0))
     }
     #[cfg(not(any(
         target_os = "macos",
