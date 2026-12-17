@@ -530,7 +530,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
         });
     }
 
-    // 4c. Primitive obsession -> explicit `bstd::newtype!` (affine Offset/Len, typed IDs, Port, Alignment, Duration).
+    // 4c. Primitive obsession -> explicit `bstd::newtype::newtype!` (affine Offset/Len, typed IDs, Port, Alignment, Duration).
     if analysis.total_newtype_candidates > 0 {
         let sample: Vec<String> = analysis
             .crates
@@ -549,14 +549,14 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             id: "newtype:promote_primitives".to_owned(),
             category: QuestionCategory::Newtype,
             prompt: format!(
-                "Found {} bare-primitive domain parameters/fields (`offset`/`len`, `*_id`, `port`, `*_ms`, `align`). Generate `src/newtypes.rs` with explicit `bstd::newtype!` (affine `Offset`/`Len`, `bstd::id::id!`, Kotlin-style `delegate`, zero blanket `Deref`)?",
+                "Found {} bare-primitive domain parameters/fields (`offset`/`len`, `*_id`, `port`, `*_ms`, `align`). Generate `src/newtypes.rs` with explicit `bstd::newtype::newtype!` (affine `Offset`/`Len`, `bstd::id::id!`, Kotlin-style `delegate`, zero blanket `Deref`)?",
                 analysis.total_newtype_candidates
             ),
             affected: sample,
             options: vec![
                 QuestionOption {
                     key: "emit_newtypes_module".to_owned(),
-                    label: "Generate `src/newtypes.rs` using `bstd::newtype!` & `bstd::id::id!` (Recommended)".to_owned(),
+                    label: "Generate `src/newtypes.rs` using `bstd::newtype::newtype!` & `bstd::id::id!` (Recommended)".to_owned(),
                     impact: "Prevents `Offset + Offset` and `Offset`/`Len` mixups at compile time; composes cleanly with `bstd::TypeSet!` for order-independent typed bundles.".to_owned(),
                     recommended: true,
                 },
@@ -609,8 +609,8 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
             options: vec![
                 QuestionOption {
                     key: "named_bstd_lock".to_owned(),
-                    label: "Replace with named `bstd::sync::Lock` / `ReadLock` (Recommended)".to_owned(),
-                    impact: "Mechanical drop-in with lock-wait profiling and ranking; `OnceLock` flagged for explicit init.".to_owned(),
+                    label: "Replace with named `bstd::sync::Lock` / `RwLock` (Recommended)".to_owned(),
+                    impact: "Migrate lock names, context and initialization manually.".to_owned(),
                     recommended: true,
                 },
                 QuestionOption {

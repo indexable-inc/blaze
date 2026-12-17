@@ -84,7 +84,7 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
     w.u8(resolver_tag(graph.resolver))?;
     for desc in [target, host] {
         // Both readers require strictly increasing platform atoms.
-        if !desc.cfg.as_slice().is_sorted_by(|a, b| a < b) {
+        if !desc.cfg.as_slice().windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(refused);
         }
         w.text(&desc.triple)?;
@@ -197,7 +197,7 @@ fn is_test(kind: &UnitKind<'_>) -> bool {
 /// on `desc`, verified in-place with zero heap allocations.
 fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>) -> bool {
     // `unit_cfg` always produces strictly sorted, deduplicated atoms.
-    if !unit.cfg.as_slice().is_sorted_by(|a, b| a < b) {
+    if !unit.cfg.as_slice().windows(2).all(|pair| pair[0] < pair[1]) {
         return false;
     }
     let test = is_test(&unit.kind);
@@ -235,7 +235,10 @@ fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>) -> bool {
         return false;
     }
     // 2. Every atom present in `unit.cfg` must be justified by one of the sources above.
-    let features_sorted = unit.features.as_slice().is_sorted();
+    // Stage-0's structural slice comparison cannot use Text's lexical Ord.
+    // Compare the same string views as the binary search below.
+    let features_sorted = unit.features.as_slice().windows(2)
+        .all(|pair| pair[0].as_str() <= pair[1].as_str());
     for atom in unit.cfg.iter() {
         let name = atom.name.as_str();
         let val = atom.value.as_deref();
@@ -549,7 +552,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
             }
             // Resolution sorts features, but encode also accepts hand-built graphs.
             // Order only the borrowed scratch column before searching it.
-            if !feat_scratch.as_slice().is_sorted() {
+            if !feat_scratch.as_slice().windows(2).all(|pair| pair[0] <= pair[1]) {
                 feat_scratch.as_mut_slice().sort_unstable();
             }
             req_scratch.iter().all(|f| feat_scratch.binary_search(f).is_ok())

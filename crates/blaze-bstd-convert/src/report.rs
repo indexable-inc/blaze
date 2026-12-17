@@ -50,7 +50,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     );
     let _ = writeln!(
         out,
-        "- **Bare-primitive domain sites (recommended for `bstd::newtype!` / `bstd::id::id!`)**: {}\n",
+        "- **Bare-primitive domain sites (recommended for `bstd::newtype::newtype!` / `bstd::id::id!`)**: {}\n",
         analysis.total_newtype_candidates
     );
 
@@ -256,7 +256,7 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
     );
     let _ = writeln!(
         out,
-        "- **Explicit `bstd::newtype!` modules emitted**: {}\n",
+        "- **Explicit `bstd::newtype::newtype!` modules emitted**: {}\n",
         res.total_newtype_scaffolds
     );
 

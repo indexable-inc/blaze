@@ -30,11 +30,16 @@ pub fn map_std_leaf_no_std_core(rest: &str) -> (&'static str, String) {
     if path_under(rest, "sync::atomic") || path_under(rest, "time::Duration") {
         return ("core", rest.to_owned());
     }
-    if rest.starts_with("alloc::")
-        || rest == "alloc"
+    // std::alloc also exports System and the process-wide hook APIs.
+    // An import of the module or a glob cannot prove those are unused.
+    if matches!(rest.split_once("::"), Some(("alloc", tail)) if matches!(
+        tail.split("::").next(),
+        Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error"
+            | "AllocError" | "Allocator" | "Global" | "GlobalAlloc" | "Layout" | "LayoutError")
+    ))
         || rest.starts_with("boxed::")
         || rest.starts_with("string::")
-        || rest.starts_with("vec::")
+        || path_under(rest, "vec")
         || rest.starts_with("rc::")
         || path_under(rest, "sync::Arc")
         || path_under(rest, "sync::Weak")
@@ -58,14 +63,22 @@ fn path_under(path: &str, prefix: &str) -> bool {
     path == prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with("::"))
 }
 
-fn map_path(path: &str, core_only: bool, rewrites: &[(&str, &str)], budget: &mut Option<usize>) -> (String, bool, bool) {
+fn map_path(path: &str, strategy: Option<AllocStrategy>, rewrites: &[(&str, &str)], budget: &mut Option<usize>) -> (String, bool, bool) {
     let (absolute, bare) = match path.strip_prefix("::") {
         Some(rest) => ("::", rest),
         None => ("", path),
     };
     if let Some(rest) = bare.strip_prefix("std::") {
-        let (target, mapped) = if core_only { map_std_leaf_no_std_core(rest) } else { map_std_leaf(rest) };
+        let (target, mapped) = match strategy {
+            None => map_std_leaf_no_std_core(rest),
+            Some(AllocStrategy::KeepAllocForNow) if rest.starts_with("collections::")
+                || path_under(rest, "sync::Arc") || path_under(rest, "rc::Rc") => ("std", rest.to_owned()),
+            Some(_) => map_std_leaf(rest),
+        };
         return (format!("{absolute}{target}::{mapped}"), target == "std", target == "alloc");
+    }
+    if strategy.is_none() && bare.starts_with("alloc::") {
+        return (path.to_owned(), false, true);
     }
     // Treat destinations as terminal, including same-crate moves such as
     // foo:: -> foo::bar::. Otherwise each pass can add another segment.
@@ -91,7 +104,7 @@ fn map_path(path: &str, core_only: bool, rewrites: &[(&str, &str)], budget: &mut
 /// in a use tree is relative to its parent and must never be edited alone.
 fn rewrite_use(
     item: &ast::Use,
-    core_only: bool,
+    strategy: Option<AllocStrategy>,
     rewrites: &[(&str, &str)],
     budget: &mut Option<usize>,
     edits: &mut Vec<SpanEdit>,
@@ -118,7 +131,7 @@ fn rewrite_use(
             Some((p, a)) => (p, Some(a)),
             None => (leaf.as_str(), None),
         };
-        let (mut mapped, std, needs_alloc) = map_path(path, core_only, rewrites, budget);
+        let (mut mapped, std, needs_alloc) = map_path(path, strategy, rewrites, budget);
         remaining |= std;
         alloc |= needs_alloc;
         changed |= mapped != path;
@@ -165,7 +178,7 @@ fn is_editable_path(node: &syntax::SyntaxNode) -> bool {
 fn rewrite_path(
     path: &ast::Path,
     src: &str,
-    core_only: bool,
+    strategy: Option<AllocStrategy>,
     rewrites: &[(&str, &str)],
     budget: &mut Option<usize>,
     edits: &mut Vec<SpanEdit>,
@@ -181,7 +194,7 @@ fn rewrite_path(
     let Some(first) = names.first() else { return (false, false) };
     let parts: Vec<_> = names.iter().map(|n| n.text().to_string()).collect();
     let head = parts.join("::");
-    let (mapped, remaining, alloc) = map_path(&head, core_only, rewrites, budget);
+    let (mapped, remaining, alloc) = map_path(&head, strategy, rewrites, budget);
     if head != mapped {
         let mut target: Vec<_> = mapped.split("::").collect();
         let mut names_rev = names.iter().rev();
@@ -254,14 +267,14 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
             let txt = node.text().to_string();
             has_remaining_std |= txt.contains("path") && txt.contains("..");
         } else if let Some(item) = ast::Use::cast(node.clone()) {
-            let (remaining, alloc) = rewrite_use(&item, true, &[], &mut budget, &mut edits);
+            let (remaining, alloc) = rewrite_use(&item, None, &[], &mut budget, &mut edits);
             has_remaining_std |= remaining;
             needs_alloc |= alloc;
         } else if let Some(path) = ast::Path::cast(node.clone()) {
             if !is_editable_path(&node) {
                 continue;
             }
-            let (remaining, alloc) = rewrite_path(&path, src, true, &[], &mut budget, &mut edits);
+            let (remaining, alloc) = rewrite_path(&path, src, None, &[], &mut budget, &mut edits);
             has_remaining_std |= remaining;
             needs_alloc |= alloc;
             if let Some(name) = path.first_segment().and_then(|s| s.name_ref()) {
@@ -290,13 +303,21 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
                 alloc_prelude_needed.insert("string::ToString");
             }
         } else if let Some(mc) = ast::MacroCall::cast(node.clone()) {
-            let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
-            let leaf = mname.trim();
+            let Some(path) = mc.path() else { continue };
+            let mname = compact_path(path.syntax());
+            let leaf = mname.trim_start_matches("::");
+            needs_alloc |= leaf.starts_with("alloc::");
+            if matches!(leaf, "std::format" | "std::vec") {
+                let (remaining, alloc) = rewrite_path(&path, src, None, &[], &mut budget, &mut edits);
+                has_remaining_std |= remaining;
+                needs_alloc |= alloc;
+                continue;
+            }
             if !existing_imports.contains(leaf) && !local_defs.contains(leaf) {
                 if matches!(leaf, "format" | "vec") {
                     needs_alloc = true;
                     alloc_prelude_needed.insert(if leaf == "format" { "format" } else { "vec" });
-                } else if matches!(leaf, "println" | "eprintln" | "print" | "eprint" | "thread_local") {
+                } else if matches!(leaf, "println" | "eprintln" | "print" | "eprint" | "thread_local" | "dbg") {
                     has_remaining_std = true;
                 }
             }
@@ -419,7 +440,7 @@ fn map_std_leaf(rest: &str) -> (&'static str, String) {
     if is_std_core_leaf(mod_name, rest) {
         return ("core", rest.to_owned());
     }
-    if path_under(rest, "sync::atomic") {
+    if path_under(rest, "sync::atomic") || path_under(rest, "time::Duration") {
         return ("core", rest.to_owned());
     }
     match rest {
@@ -427,12 +448,10 @@ fn map_std_leaf(rest: &str) -> (&'static str, String) {
         "collections::HashSet" => ("bstd", "set::HashSet".to_owned()),
         "collections::BTreeMap" => ("bstd", "map::BTreeMap".to_owned()),
         "collections::BTreeSet" => ("bstd", "set::BTreeSet".to_owned()),
-        "time::Duration" => ("core", "time::Duration".to_owned()),
         "time::Instant" => ("bstd", "clock::Instant".to_owned()),
-        "sync::Mutex" => ("bstd", "sync::Lock".to_owned()),
-        "sync::RwLock" => ("bstd", "sync::ReadLock".to_owned()),
         "sync::Arc" => ("bstd", "boxed::Arc".to_owned()),
         "rc::Rc" => ("bstd", "boxed::Rc".to_owned()),
+        // In particular, bstd locks have different acquisition and poisoning contracts.
         _ => ("std", rest.to_owned()),
     }
 }
@@ -508,6 +527,7 @@ pub(super) fn rewrite_rust_source_expressions(
     src: &str,
     crate_rewrites: &[(&str, &str)],
     alloc_strategy: AllocStrategy,
+    lower_hash_bytes: bool,
 ) -> (String, usize, bool) {
     let mut edits = Vec::new();
     let mut has_remaining_std = false;
@@ -524,9 +544,21 @@ pub(super) fn rewrite_rust_source_expressions(
     }
     let alloc_arg = match alloc_strategy {
         AllocStrategy::ExplicitAllocHandle => Some("alloc"),
-        AllocStrategy::CxFrameScratch => Some("cx.frame().alloc()"),
+        AllocStrategy::CxFrameScratch => Some(super::capabilities::FRAME_ALLOC),
         AllocStrategy::KeepAllocForNow => None,
     };
+    // Associate elapsed() only with unique bindings whose initializer we
+    // actually rewrote. A sibling method on a user type must stay untouched.
+    let mut bindings = BTreeMap::new();
+    for binding in root.syntax().descendants().filter_map(ast::IdentPat::cast) {
+        let Some(name) = binding.name() else { continue };
+        let Some(func) = binding.syntax().ancestors().find(|n| n.kind() == SyntaxKind::FN) else { continue };
+        let key = (func.text_range().start(), name.text().trim_start_matches("r#").to_owned());
+        bindings.entry(key).and_modify(|unique| *unique = false).or_insert(true);
+    }
+    let mut instants = BTreeMap::new();
+    let maps_blake3 = !shadowed.contains("blake3")
+        && (lower_hash_bytes || crate_rewrites.contains(&("blake3::hash", "bstd::digest::blake3")));
     // Descendants are in source order. Once an expression is replaced,
     // its callee must not receive an independent path edit.
     let mut covered_until = 0usize;
@@ -548,7 +580,7 @@ pub(super) fn rewrite_rust_source_expressions(
             has_remaining_std |= txt.contains("path") && txt.contains("..");
             covered_until = end;
         } else if let Some(item) = ast::Use::cast(node.clone()) {
-            has_remaining_std |= rewrite_use(&item, false, crate_rewrites, &mut budget, &mut edits).0;
+            has_remaining_std |= rewrite_use(&item, Some(alloc_strategy), crate_rewrites, &mut budget, &mut edits).0;
         } else if let Some(path) = ast::Path::cast(node.clone()) {
             // A qualified macro invocation can name a replaced dependency
             // (e.g. log::info!). Its token tree remains opaque.
@@ -558,12 +590,10 @@ pub(super) fn rewrite_rust_source_expressions(
                         continue;
                     }
                 }
-                has_remaining_std |= rewrite_path(&path, src, false, crate_rewrites, &mut budget, &mut edits).0;
+                has_remaining_std |= rewrite_path(&path, src, Some(alloc_strategy), crate_rewrites, &mut budget, &mut edits).0;
             }
         } else if let Some(call) = ast::CallExpr::cast(node.clone()) {
-            if enclosing_threadable_fn(&node).is_none() {
-                continue;
-            }
+            let Some(func) = enclosing_threadable_fn(&node) else { continue };
             let Some(ast::Expr::PathExpr(callee)) = call.expr() else { continue };
             let Some(args) = call.arg_list() else { continue };
             let callee_text = callee.syntax().text().to_string();
@@ -572,13 +602,42 @@ pub(super) fn rewrite_rust_source_expressions(
             if shadowed.contains(head) || start != usize::from(callee.syntax().text_range().start()) {
                 continue;
             }
+            // Fully qualified constructors need the same allocator as their
+            // imported spelling. Match only known module/type combinations.
+            let bare = if path.starts_with("::std::") || path.starts_with("::alloc::") {
+                path.trim_start_matches("::")
+            } else {
+                path.as_str()
+            };
+            let path = match bare.strip_prefix("std::").or_else(|| bare.strip_prefix("alloc::")) {
+                Some(rest) if rest.starts_with("vec::Vec::") || rest.starts_with("string::String::")
+                    || rest.starts_with("boxed::Box::") || rest.starts_with("sync::Arc::")
+                    || rest.starts_with("rc::Rc::") || rest.starts_with("collections::HashMap::")
+                    || rest.starts_with("collections::HashSet::") || rest.starts_with("collections::BTreeMap::")
+                    || rest.starts_with("collections::BTreeSet::") => {
+                    rest.split_once("::").map_or(bare, |(_, tail)| tail)
+                }
+                _ => bare,
+            };
             let mut iter = args.args();
             let Some(arg) = iter.next() else {
                 if src.get(start..end).map_or(true, |text| text.contains('/')) {
                     continue;
                 }
-                let replacement = match (path.as_str(), alloc_arg) {
-                    ("Instant::now" | "std::time::Instant::now", _) => "clock.now()".to_owned(),
+                let replacement = match (path, alloc_arg) {
+                    ("Instant::now" | "std::time::Instant::now", _) => {
+                        let binding = node.parent().and_then(ast::LetStmt::cast).and_then(|stmt| stmt.pat());
+                        if let Some(ast::Pat::IdentPat(pat)) = binding {
+                            if let (Some(name), Some(scope)) = (pat.name(), node.parent().and_then(|stmt| stmt.parent())) {
+                                let id = name.text().to_string();
+                                let key = (func.syntax().text_range().start(), id.trim_start_matches("r#").to_owned());
+                                if bindings.get(&key) == Some(&true) && compact_path(pat.syntax()) == id {
+                                    instants.insert(key, scope.text_range());
+                                }
+                            }
+                        }
+                        "clock.now()".to_owned()
+                    }
                     ("SystemTime::now" | "std::time::SystemTime::now", _) => "clock.wall()".to_owned(),
                     ("rand::thread_rng" | "rand::rng" | "thread_rng", _) => "rng".to_owned(),
                     ("Vec::new", Some(a)) => format!("bstd::vec::Vec::new_in({a})"),
@@ -606,7 +665,7 @@ pub(super) fn rewrite_rust_source_expressions(
                 continue;
             }
             let string = arg.syntax().kind() == SyntaxKind::LITERAL && src.get(arg_start..arg_end).is_some_and(|text| text.starts_with('"'));
-            let (prefix, suffix) = match (path.as_str(), alloc_arg) {
+            let (prefix, suffix) = match (path, alloc_arg) {
                 ("env::var" | "std::env::var", _) if string => {
                     // Env::get returns Result<Option<&str>, NotAllowed>. Only
                     // an untyped discard can ignore the change from std's
@@ -643,8 +702,7 @@ pub(super) fn rewrite_rust_source_expressions(
             edits.push(SpanEdit { start: arg_end, end, replacement: suffix });
             covered_until = arg_start;
         } else if let Some(mc) = ast::MethodCallExpr::cast(node.clone()) {
-            let Some(a) = alloc_arg else { continue };
-            if enclosing_threadable_fn(&node).is_none() || mc.arg_list().map_or(true, |al| al.args().next().is_some()) {
+            if mc.arg_list().map_or(true, |al| al.args().next().is_some()) {
                 continue;
             }
             let Some(name) = mc.name_ref() else { continue };
@@ -655,6 +713,46 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let Some(receiver) = src.get(start..recv_end) else { return (src.to_owned(), 0, true) };
             let method = name.text().to_string();
+            // bstd returns bytes directly. Rewrite the callee and projection
+            // together, leaving the arguments available for other edits.
+            if maps_blake3 && method == "as_bytes" && mc.generic_arg_list().is_none() {
+                if let ast::Expr::CallExpr(call) = &recv {
+                    let Some(callee) = call.expr() else { continue };
+                    let callee_end = usize::from(callee.syntax().text_range().end());
+                    if matches!(src.get(start..callee_end), Some("blake3::hash" | "::blake3::hash")) {
+                        let absolute = if src[start..callee_end].starts_with("::") { "::" } else { "" };
+                        edits.push(SpanEdit { start, end: callee_end, replacement: format!("{absolute}bstd::digest::blake3") });
+                        covered_until = callee_end;
+                        let deref = node.parent().and_then(ast::PrefixExpr::cast)
+                            .filter(|expr| expr.op_kind() == Some(ast::UnaryOp::Deref))
+                            .and_then(|expr| expr.op_token());
+                        if let Some(star) = deref {
+                            let range = star.text_range();
+                            edits.push(SpanEdit { start: range.start().into(), end: range.end().into(), replacement: String::new() });
+                            edits.push(SpanEdit { start: recv_end, end, replacement: String::new() });
+                        } else {
+                            edits.push(SpanEdit { start, end: start, replacement: "(&".to_owned() });
+                            edits.push(SpanEdit { start: recv_end, end, replacement: ")".to_owned() });
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Some(func) = enclosing_threadable_fn(&node) else { continue };
+            if method == "elapsed" && mc.generic_arg_list().is_none() && matches!(recv, ast::Expr::PathExpr(_))
+                && instants.get(&(func.syntax().text_range().start(), receiver.trim_start_matches("r#").to_owned()))
+                    .is_some_and(|scope| scope.contains_range(range))
+            {
+                // std saturates backwards readings to zero.
+                edits.push(SpanEdit {
+                    start,
+                    end,
+                    replacement: format!("clock.now().since_start().saturating_sub({receiver}.since_start())"),
+                });
+                covered_until = end;
+                continue;
+            }
+            let Some(a) = alloc_arg else { continue };
             if method == "collect" && !shadowed.contains("Vec") {
                 if let Some(generic) = mc.generic_arg_list() {
                     let ty: String = generic.syntax().text().to_string().split_whitespace().collect();

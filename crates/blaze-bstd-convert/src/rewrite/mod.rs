@@ -301,6 +301,40 @@ fn has_bstd(krate: &CrateAnalysis) -> bool {
         && matches!(dep.package.as_str(), "blaze-std" | "bstd"))
 }
 
+// Machine fragments are also consumed independently. Supply the missing
+// prelude once per generated module, including collision submodules.
+fn machine_imports(code: &str, imports: &mut BTreeSet<&'static str>) {
+    let lex = syntax::LexedStr::new(Edition::CURRENT, code);
+    let mut tokens = (0..lex.len()).filter(|&i| !lex.kind(i).is_trivia())
+        .map(|i| lex.text(i)).peekable();
+    let (mut before, mut previous) = ("", "");
+    while let Some(text) = tokens.next() {
+        let qualified = previous == "::" || (previous == ":" && before == ":");
+        let next = tokens.peek().copied();
+        let import = match text {
+            ":" if previous == "alloc" && next == Some(":") => Some("extern crate alloc;"),
+            "::" if previous == "alloc" => Some("extern crate alloc;"),
+            "Duration" if !qualified => Some("use core::time::Duration;"),
+            "Vec" if !qualified => Some("use self::alloc::vec::Vec;"),
+            "Box" if !qualified => Some("use self::alloc::boxed::Box;"),
+            "String" if !qualified => Some("use self::alloc::string::String;"),
+            "vec" if !qualified && next == Some("!") => Some("use self::alloc::vec;"),
+            "format" if !qualified && next == Some("!") => Some("use self::alloc::format;"),
+            "to_string" if previous == "." => Some("use self::alloc::string::ToString;"),
+            "to_owned" if previous == "." => Some("use self::alloc::borrow::ToOwned;"),
+            _ => None,
+        };
+        if let Some(line) = import {
+            if line.starts_with("use self::alloc::") {
+                imports.insert("extern crate alloc;");
+            }
+            imports.insert(line);
+        }
+        before = previous;
+        previous = text;
+    }
+}
+
 fn convert_one_crate(
     krate: &CrateAnalysis,
     decisions: &Decisions,
@@ -340,8 +374,10 @@ fn convert_one_crate(
         }
     }
 
+    let lower_hash_bytes = replacements.iter().any(|(pkg, _)| *pkg == "blake3");
     let mut ast_edits_applied = 0usize;
     let mut lifted_machines_code = String::new();
+    let mut imports = BTreeSet::new();
     let mut lifted_machines = Vec::new();
     let mut refused_lifts = Vec::new();
     let mut used_machine_names: BTreeSet<String> = BTreeSet::new();
@@ -385,7 +421,7 @@ fn convert_one_crate(
             continue;
         };
         let (rewritten, edit_count, has_remaining_std) =
-            rewrite_rust_source_expressions(slot, &active_crate_rewrites, alloc_strategy);
+            rewrite_rust_source_expressions(slot, &active_crate_rewrites, alloc_strategy, lower_hash_bytes);
 
         if has_remaining_std {
             still_uses_std = true;
@@ -452,13 +488,16 @@ fn convert_one_crate(
                     lifted_machines.push(sm.machine_name);
                 }
                 let _ = writeln!(lifted_machines_code, "// --- Source: {} ---", rs_path.replace(['\r', '\n'], " "));
-                lifted_machines_code.push_str(&sm.sans_io_code);
-                lifted_machines_code.push('\n');
-                lifted_machines_code.push_str(&sm.bstd_driver_code);
-                lifted_machines_code.push('\n');
-                lifted_machines_code.push_str(&sm.sim_test_code);
-                lifted_machines_code.push('\n');
+                let mut local = BTreeSet::new();
+                for part in [sm.sans_io_code, sm.bstd_driver_code, sm.sim_test_code] {
+                    machine_imports(&part, if collision { &mut local } else { &mut imports });
+                    lifted_machines_code.push_str(&part);
+                    lifted_machines_code.push('\n');
+                }
                 if collision {
+                    for line in local {
+                        let _ = writeln!(lifted_machines_code, "{line}");
+                    }
                     lifted_machines_code.push_str("}\n");
                 }
             }
@@ -477,6 +516,12 @@ fn convert_one_crate(
             } else {
                 refactored_structs.push(format!("{}Core", cand.name));
             }
+            // Struct scaffolds use fully qualified alloc::vec::Vec.
+            if collision {
+                lifted_machines_code.push_str("extern crate alloc;\n");
+            } else {
+                imports.insert("extern crate alloc;");
+            }
             lifted_machines_code.push_str(&compile_struct_sm(cand));
             lifted_machines_code.push('\n');
             if collision {
@@ -491,6 +536,9 @@ fn convert_one_crate(
              //! Pure state machines carry `#![blaze::sans_io]` and take explicit `bstd::mem::Alloc` + narrowed capabilities.\n\
              #![forbid(unsafe_code)]\n\n",
         );
+        for line in imports {
+            let _ = writeln!(header, "{line}");
+        }
         header.push_str(&lifted_machines_code);
         let sm_path = if krate.dir.is_empty() {
             "src/sans_io_machines.rs".to_owned()
@@ -568,7 +616,9 @@ fn convert_one_crate(
             kept_deps.push(pkg.to_owned());
             // A partial rewrite may need both crates. With no path mapping,
             // retaining the original dependency requires no replacement at all.
-            if mapping.path_rewrites.is_empty() {
+            if mapping.path_rewrites.is_empty() || mapping.extra_blaze_crate.is_some_and(|extra| {
+                !remaining_names.contains(&extra.replace('-', "_"))
+            }) {
                 continue;
             }
         }
@@ -618,7 +668,7 @@ fn convert_one_crate(
     // Losing the std prelude can break an otherwise unchanged library. An
     // unresolved prelude name or opaque include blocks automatic graduation.
     let prelude_needed = ["std", "Vec", "Box", "String", "ToString", "ToOwned", "to_string", "to_owned",
-        "print", "println", "eprint", "eprintln", "dbg", "format", "vec"]
+        "print", "println", "eprint", "eprintln", "dbg", "format", "vec", "thread_local"]
         .iter().any(|name| remaining_names.contains(*name));
     if complete && !prelude_needed && !still_uses_std && kept_deps.is_empty() && !krate.is_proc_macro {
         let lib_path = if krate.dir.is_empty() {
@@ -675,8 +725,8 @@ fn file_disambiguator(rs_path: &str, file_idx: usize) -> String {
 ///   implicit-heap calls (`Vec::new`, `Vec::with_capacity`, `String::new`, `String::with_capacity`,
 ///   `String::from`, `Box::new`, `Arc::new`, `Rc::new`, `BTreeMap::new`, `BTreeSet::new`,
 ///   `HashMap::new`, `HashMap::with_capacity`, `HashSet::new`, `"lit".to_string()`, array literal `.to_vec()`,
-///   `format!`, `vec!`), and ambient capability calls (`Instant::now()`, `SystemTime::now()`,
-///   `env::var("K")`, `rand::thread_rng()`).
+///   `format!`, `vec!`), and ambient capability calls (`Instant::now()`,
+///   `env::var("K")`).
 /// - Pass B: propagates explicit `alloc` / `cx` / `clock` / `env` / `rng` parameters across the
 ///   call graph, adds explicit allocator lifetimes (`'a`) + rewrites heap return types, and forwards
 ///   arguments at intra-crate call sites.
@@ -686,7 +736,7 @@ pub fn rewrite_rust_source(
     alloc_strategy: AllocStrategy,
 ) -> (String, usize, bool) {
     let (pass_a, count_a, has_remaining_std) =
-        rewrite_rust_source_expressions(src, crate_rewrites, alloc_strategy);
+        rewrite_rust_source_expressions(src, crate_rewrites, alloc_strategy, false);
     if count_a != 0 && parsed_source(&pass_a).is_none() {
         return (src.to_owned(), 0, true);
     }

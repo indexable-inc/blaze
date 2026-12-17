@@ -20,7 +20,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use syntax::{AstNode, Edition, SourceFile, ast::{self, HasName}};
+use syntax::{AstNode, Edition, SourceFile, ast::{self, HasGenericParams, HasName}};
 
 use crate::{analyze::LineIndex, catalog::EffectKind};
 use cfg::{emission_plan, open_block_reached};
@@ -215,7 +215,12 @@ fn compile_fn_with_context(
     let unsupported_params = func.param_list().is_some_and(|p| {
         p.self_param().is_some() || p.params().count() != cfg.params.len()
     });
-    if unsupported_params || !supported_effects(&body, &cfg) {
+    // The generated items declare only the allocator lifetime. A source
+    // generic would be unbound, and a local named alloc would shadow the grant.
+    let shadows_alloc = alloc_mode == SmAllocMode::BstdExplicitAlloc
+        && func.syntax().descendants().filter_map(ast::IdentPat::cast)
+            .any(|pat| pat.name().is_some_and(|name| name.text().trim_start_matches("r#") == "alloc"));
+    if unsupported_params || func.generic_param_list().is_some() || shadows_alloc || !supported_effects(&body, &cfg) {
         return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
     }
     if let Some(open) = open_block_reached(&cfg) {
@@ -243,6 +248,11 @@ fn compile_fn_with_context(
         .ok_or_else(unsupported)?;
     let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode);
     let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
+    for code in [&sans_io_code, &bstd_driver_code, &sim_test_code] {
+        if !emit::portable_machine(code) {
+            return Err(unsupported());
+        }
+    }
 
     Ok(Some(CompiledStateMachine {
         fn_name: cfg.fn_name.clone(),
@@ -283,6 +293,9 @@ pub fn to_pascal_case(s: &str) -> String {
         } else {
             out.push(c);
         }
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert_str(0, "N");
     }
     if out.is_empty() {
         "Machine".to_owned()

@@ -22,6 +22,9 @@ use super::{
 };
 use crate::questions::AllocStrategy;
 
+// Frame implements Headed. Borrow its allocator for exactly the Cx borrow.
+pub(super) const FRAME_ALLOC: &str = "bstd::mem::Alloc::of(cx.frame())";
+
 /// Capability or explicit allocator parameter threaded across a crate's call graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CapParam {
@@ -49,7 +52,10 @@ impl CapParam {
                 Some(lt) => format!("alloc: bstd::mem::Alloc<{lt}>"),
                 None => "alloc: bstd::mem::Alloc<'_>".to_owned(),
             },
-            Self::Cx => "cx: &bstd::Cx".to_owned(),
+            Self::Cx => match alloc_lt {
+                Some(lt) => format!("cx: &{lt} bstd::Cx"),
+                None => "cx: &bstd::Cx".to_owned(),
+            },
             Self::Clock => "clock: &bstd::clock::Clock".to_owned(),
             Self::Env => "env: &bstd::env::Env".to_owned(),
             Self::Rng => "rng: &mut bstd::rng::Rng".to_owned(),
@@ -133,6 +139,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
     // 1. Collect all threadable functions & per-file cross-crate imports across the workspace.
     let mut modules = BTreeSet::new();
     let mut fns: Vec<FnCapInfo> = Vec::new();
+    let mut typed_locals = BTreeSet::new();
     let mut file_imports: Vec<BTreeMap<String, (String, String)>> = Vec::with_capacity(files.len());
 
     for (file_idx, wf) in files.iter().enumerate() {
@@ -188,6 +195,9 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                     &mut free_callees,
                     &mut cross_crate_callees,
                     &mut method_callees,
+                    &mut |ty| {
+                        typed_locals.insert((file_idx, ty.syntax().text_range().start()));
+                    },
                 );
             }
 
@@ -296,7 +306,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         }
     }
 
-    if added_by_fn.is_empty() {
+    if added_by_fn.is_empty() && typed_locals.is_empty() {
         return Some(0);
     }
 
@@ -314,7 +324,15 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         let shadowed = shadowed_names(&root);
 
         for node in root.syntax().descendants() {
-            if node.kind() == SyntaxKind::FN {
+            if let Some(stmt) = ast::LetStmt::cast(node.clone()) {
+                let Some(ty) = stmt.ty() else { continue };
+                let range = ty.syntax().text_range();
+                if typed_locals.contains(&(file_idx, range.start())) {
+                    if let Some(replacement) = rewrite_owned_type(&ty.syntax().text().to_string(), "'_", &shadowed) {
+                        edits.push(SpanEdit { start: range.start().into(), end: range.end().into(), replacement });
+                    }
+                }
+            } else if node.kind() == SyntaxKind::FN {
                 let Some(func) = ast::Fn::cast(node) else { continue };
                 let fn_start: usize = func.syntax().text_range().start().into();
                 let Some(added) = added_by_fn.get(&(file_idx, fn_start)) else { continue };
@@ -322,7 +340,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 let rparen = plist.r_paren_token()?;
 
                 let mut alloc_lt: Option<String> = None;
-                if added.contains(&CapParam::Alloc) {
+                if added.contains(&CapParam::Alloc) || added.contains(&CapParam::Cx) {
                     if let Some(ret_ty) = func.ret_type().and_then(|r| r.ty()) {
                         let raw_ret = ret_ty.syntax().text().to_string();
                         let chosen_lt = pick_fresh_alloc_lifetime(&func);
@@ -517,11 +535,13 @@ fn format_forwarded_args(
     Some(args.join(", "))
 }
 
-fn record_alloc_arg(arg: &ast::Expr, needed: &mut BTreeSet<CapParam>) {
-    if arg.syntax().text() == "alloc" {
-        needed.insert(CapParam::Alloc);
-    } else if arg.syntax().text() == "cx.frame().alloc()" {
-        needed.insert(CapParam::Cx);
+fn allocator_cap(arg: impl PartialEq<&'static str>) -> Option<CapParam> {
+    if arg == "alloc" {
+        Some(CapParam::Alloc)
+    } else if arg == FRAME_ALLOC {
+        Some(CapParam::Cx)
+    } else {
+        None
     }
 }
 
@@ -539,8 +559,9 @@ fn scan_body_caps_and_callees(
     free_callees: &mut BTreeSet<String>,
     cross_crate_callees: &mut BTreeSet<(String, String)>,
     method_callees: &mut BTreeSet<String>,
+    on_typed_local: &mut impl FnMut(ast::Type),
 ) {
-    // A plain local named rng, env or clock is not evidence for adding a
+    // A plain local named after a capability is not evidence for adding a
     // parameter. A let binding takes effect only after its initializer.
     let mut locals = BTreeMap::new();
     for node in body.descendants() {
@@ -555,7 +576,7 @@ fn scan_body_caps_and_callees(
             if let (Some(pat), Some(scope)) = (stmt.pat(), node.parent()) {
                 for binding in pat.syntax().descendants().filter_map(ast::IdentPat::cast) {
                     if let Some(name) = binding.name() {
-                        if matches!(name.text(), "rng" | "env" | "clock") {
+                        if matches!(name.text(), "rng" | "env" | "clock" | "alloc" | "cx") {
                             locals.entry((scope.text_range().start(), name.text().to_owned()))
                                 .or_insert(node.text_range().end());
                         }
@@ -569,6 +590,20 @@ fn scan_body_caps_and_callees(
                 locals.get(&(scope.text_range().start(), name.to_owned()))
                     .is_some_and(|&end| end <= node.text_range().start())
             })
+        };
+        // A direct constructor can also change the allocator argument of
+        // an explicit let type, even when the function already takes alloc.
+        let mut record_alloc = |cap: Option<CapParam>| {
+            let Some(cap) = cap else { return };
+            if !is_local(cap.param_name()) {
+                needed.insert(cap);
+            }
+            let parent = node.parent().and_then(|parent| {
+                if parent.kind() == SyntaxKind::MACRO_EXPR { parent.parent() } else { Some(parent) }
+            });
+            if let Some(ty) = parent.and_then(ast::LetStmt::cast).and_then(|stmt| stmt.ty()) {
+                on_typed_local(ty);
+            }
         };
         if node.kind() == SyntaxKind::CALL_EXPR {
             let Some(call) = ast::CallExpr::cast(node.clone()) else { continue };
@@ -591,13 +626,13 @@ fn scan_body_caps_and_callees(
                                 for field in fields.fields() {
                                     if field.name_ref().is_some_and(|name| name.text() == "alloc") {
                                         if let Some(value) = field.expr() {
-                                            record_alloc_arg(&value, needed);
+                                            record_alloc(allocator_cap(value.syntax().text()));
                                         }
                                     }
                                 }
                             }
                         } else {
-                            record_alloc_arg(&arg, needed);
+                            record_alloc(allocator_cap(arg.syntax().text()));
                         }
                     }
                 }
@@ -628,7 +663,7 @@ fn scan_body_caps_and_callees(
             if mname == "collect_in" {
                 if alloc_strategy != AllocStrategy::KeepAllocForNow {
                     if let Some(arg) = mc.arg_list().and_then(|al| al.args().next()) {
-                        record_alloc_arg(&arg, needed);
+                        record_alloc(allocator_cap(arg.syntax().text()));
                     }
                 }
                 continue;
@@ -654,17 +689,15 @@ fn scan_body_caps_and_callees(
             }
             method_callees.insert(mname);
         } else if node.kind() == SyntaxKind::MACRO_CALL {
-            let Some(mc) = ast::MacroCall::cast(node) else { continue };
+            let Some(mc) = ast::MacroCall::cast(node.clone()) else { continue };
             let mpath = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
             let compact: String = mpath.chars().filter(|c| !c.is_whitespace()).collect();
             if compact == "bstd::mem::format_in" || compact == "bstd::vec::vec_in" {
                 if let Some(tree) = mc.token_tree() {
                     let raw = tree.syntax().text().to_string();
                     let args = raw.get(1..).unwrap_or("").trim_start();
-                    if args.starts_with("cx.frame().alloc(),") || args.starts_with("cx.frame().alloc();") {
-                        needed.insert(CapParam::Cx);
-                    } else if args.starts_with("alloc,") || args.starts_with("alloc;") {
-                        needed.insert(CapParam::Alloc);
+                    if let Some((arg, _)) = args.split_once([',', ';']) {
+                        record_alloc(allocator_cap(arg.trim()));
                     }
                 }
             }

@@ -106,6 +106,27 @@
         "crates/blaze-bstd-convert/src/sm_compiler/lower.rs",
         "crates/blaze-bstd-convert/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H291",
+      "severity": "P1",
+      "summary": "Keep incompatible dependency APIs intact and guard generated no_std code",
+      "mechanism": "Preserve incompatible hasher and iterator APIs and limit automatic BLAKE3 hash conversion to direct byte extraction. Avoid unused replacement dependencies. Preserve std-only APIs and handle qualified macros, constructors, local types, frame lifetimes and elapsed time. Supply module-local alloc imports, reuse allocator type conversion in machines and check emitted syntax and tokens before publishing lifts. Parameterize scaffold fields and handles, disambiguate driver fields and IO variants, and correct reflection and newtype paths.",
+      "files": [
+        "crates/blaze-bstd-convert/src/analyze.rs",
+        "crates/blaze-bstd-convert/src/catalog.rs",
+        "crates/blaze-bstd-convert/src/questions.rs",
+        "crates/blaze-bstd-convert/src/report.rs",
+        "crates/blaze-bstd-convert/src/rewrite/capabilities.rs",
+        "crates/blaze-bstd-convert/src/rewrite/mod.rs",
+        "crates/blaze-bstd-convert/src/rewrite/rules.rs",
+        "crates/blaze-bstd-convert/src/rewrite/types.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/emit.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/mod.rs",
+        "crates/blaze-bstd-convert/src/sm_compiler/scaffold.rs",
+        "crates/blaze-bstd-convert/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -120,6 +141,7 @@
     "Wave-4 hostile-source/CLI sweep (#4058, H177) eliminated reachable production panics, unbounded recursion, unchecked UTF-8/slice/CFG indexing, and integer overflow across all 20 production files (17 modified).",
     "Syntax-only resolution retains inherent limits around cross-file shadowing, macro expansion, and third-party API equivalence.",
     "H226 added regressions for repeat conversion, lexical preservation and invalid spans. Verification was static only. In-place rename is atomic per file, with no workspace-wide rollback or exclusion of concurrent writers.",
-    "H253 static review only. Checked syntax and parser APIs, TOML, data, JSON and allocator signatures including test code. Replaced eight is_none_or calls. Used validated Document spans without the optional TOML editor, protected dependency edges and ordered additions and directory reads. Prevented overlapping collect edits, restricted environment rewrites and requested std-bridge for generated global allocator calls. Corrected driver IO, heap grants, allocator defaults, loop storage, resume liveness and duplicate C defines. No compilation or runtime tests were run."
+    "H253 static review only. Checked syntax and parser APIs, TOML, data, JSON and allocator signatures including test code. Replaced eight is_none_or calls. Used validated Document spans without the optional TOML editor, protected dependency edges and ordered additions and directory reads. Prevented overlapping collect edits, restricted environment rewrites and requested std-bridge for generated global allocator calls. Corrected driver IO, heap grants, allocator defaults, loop storage, resume liveness and duplicate C defines. No compilation or runtime tests were run.",
+    "H291 static Stage-0 review. Reviewed all 22 source files including both in-source test modules. LazyLock and repeat_n spellings are analyzer or refusal tokens. Added regression cases for module imports, dependency retention, macros, allocator types, clock arithmetic and digest results. User-defined types, traits and macro expansion still require downstream checking. No compilation or tests ran."
   ]
 }
