@@ -60,7 +60,7 @@
 //!   Callee-saved GPRs (`x19..=x28`, `x29`, `x30`) and `d8..=d15` are saved BEFORE
 //!   `smstart` and restored AFTER `smstop` (since `smstart`/`smstop` zero `v0..=v31`).
 
-use blaze_own::{Alloc, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
 
 use crate::enc::{self, Cond, FP, LR, SP, Size, X0, X1, X2, X8, X9, X10, X11, X12, X13};
 
@@ -3119,19 +3119,18 @@ pub struct Sme2EpilogueConfig {
 
 /// Emits a pure multi-vector SME2 ZA bias-add instruction sequence (`FADD ZA.S[..., VGx2/VGx4]`),
 /// never falling back to 1-vector SSVE.
-pub fn emit_sme2_epilogue_za_bias_add_s_words<'a>(
+pub fn emit_sme2_epilogue_za_bias_add_s_words(
     width: Sme2EpilogueWidth,
     rv_array: u32,
     off3: u32,
     bias_z_base: u32,
-    alloc: Alloc<'a>,
-) -> Vec<u32, Alloc<'a>> {
-    let mut out = Vec::with_capacity_in(1, alloc);
+) -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(blaze_own::cap::Vec::with_capacity(1), |v| v.drop_with(alloc));
     match width {
         Sme2EpilogueWidth::TwoVec => out.push(fadd_za_s_vgx2(rv_array, off3, bias_z_base)),
         Sme2EpilogueWidth::FourVec => out.push(fadd_za_s_vgx4(rv_array, off3, bias_z_base)),
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// Emits a pure 2-vector or 4-vector SME2 epilogue (`MOVA tile->Z` + `MOVA bias->ZA` +
@@ -3139,16 +3138,15 @@ pub fn emit_sme2_epilogue_za_bias_add_s_words<'a>(
 ///
 /// Every instruction executes on the multi-vector SME2 pipeline (501 GFLOPS/P-core on Apple M4/M5)
 /// with ZERO 1-vector SSVE instructions.
-pub fn emit_sme2_epilogue_za_scale_bias_relu_s_words<'a>(
+pub fn emit_sme2_epilogue_za_scale_bias_relu_s_words(
     cfg: Sme2EpilogueConfig,
-    alloc: Alloc<'a>,
-) -> Vec<u32, Alloc<'a>> {
+) -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
     let work = cfg.width.check_work_group(cfg.work_z_base);
     // Bias has the same group alignment and size as work.
     assert!(!work.contains(&cfg.bias_z_base), "MOVA would overwrite bias");
     assert!(!work.contains(&cfg.scale_z), "MOVA would overwrite scale");
     assert!(!cfg.apply_relu || !work.contains(&cfg.zero_z), "MOVA would overwrite ReLU zero");
-    let mut out = Vec::with_capacity_in(5, alloc);
+    let mut out = LinearGuard::new(blaze_own::cap::Vec::with_capacity(5), |v| v.drop_with(alloc));
     match cfg.width {
         Sme2EpilogueWidth::TwoVec => {
             out.push(mova_tile_to_z_h_s_x2(cfg.work_z_base, cfg.tile, cfg.rs_tile, cfg.pair_o1));
@@ -3169,12 +3167,12 @@ pub fn emit_sme2_epilogue_za_scale_bias_relu_s_words<'a>(
             }
         }
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// Emits a pure 2-vector or 4-vector SME2 tile-extract + ReLU + contiguous store epilogue
 /// (`MOVA tile->Z` + `FMAX {Z}, {Z}, z_zero` + `ST1W {Z}, pn, [dst]`), with zero 1-vector SSVE ops.
-pub fn emit_sme2_epilogue_tile_relu_store_s_words<'a>(
+pub fn emit_sme2_epilogue_tile_relu_store_s_words(
     width: Sme2EpilogueWidth,
     tile: u32,
     rs_tile: u32,
@@ -3183,11 +3181,10 @@ pub fn emit_sme2_epilogue_tile_relu_store_s_words<'a>(
     zero_z: u32,
     pn_pred: u32,
     dst_ptr_reg: u32,
-    alloc: Alloc<'a>,
-) -> Vec<u32, Alloc<'a>> {
+) -> blaze_own::cap::Vec<u32> using alloc: Alloc<'_> {
     let work = width.check_work_group(work_z_base);
     assert!(!work.contains(&zero_z), "MOVA would overwrite ReLU zero");
-    let mut out = Vec::with_capacity_in(3, alloc);
+    let mut out = LinearGuard::new(blaze_own::cap::Vec::with_capacity(3), |v| v.drop_with(alloc));
     match width {
         Sme2EpilogueWidth::TwoVec => {
             out.push(mova_tile_to_z_h_s_x2(work_z_base, tile, rs_tile, pair_o1));
@@ -3200,7 +3197,7 @@ pub fn emit_sme2_epilogue_tile_relu_store_s_words<'a>(
             out.push(st1w_x4_imm(work_z_base, pn_pred, dst_ptr_reg, 0));
         }
     }
-    out
+    LinearGuard::dismiss(out)
 }
 
 /// Emits a standalone SVL-agnostic 4-vector SME2 epilogue micro-kernel (`scale * src + bias`
@@ -3617,64 +3614,75 @@ mod tests {
     fn sme2_multivec_epilogue_emitters_never_use_single_vector_ssve() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        let bias_2v = emit_sme2_epilogue_za_bias_add_s_words(Sme2EpilogueWidth::TwoVec, 0, 1, 4, alloc);
-        assert_eq!(bias_2v.as_slice(), &[fadd_za_s_vgx2(0, 1, 4)]);
+        let cleanup = |words: blaze_own::cap::Vec<u32>| words.drop_with(alloc);
+        with alloc = alloc {
+            let bias_2v = LinearGuard::new(
+                emit_sme2_epilogue_za_bias_add_s_words(Sme2EpilogueWidth::TwoVec, 0, 1, 4),
+                cleanup,
+            );
+            assert_eq!(bias_2v.as_slice(), &[fadd_za_s_vgx2(0, 1, 4)]);
 
-        let bias_4v = emit_sme2_epilogue_za_bias_add_s_words(Sme2EpilogueWidth::FourVec, 0, 2, 8, alloc);
-        assert_eq!(bias_4v.as_slice(), &[fadd_za_s_vgx4(0, 2, 8)]);
+            let bias_4v = LinearGuard::new(
+                emit_sme2_epilogue_za_bias_add_s_words(Sme2EpilogueWidth::FourVec, 0, 2, 8),
+                cleanup,
+            );
+            assert_eq!(bias_4v.as_slice(), &[fadd_za_s_vgx4(0, 2, 8)]);
 
-        let cfg4 = Sme2EpilogueConfig {
-            width: Sme2EpilogueWidth::FourVec,
-            tile: 1,
-            rs_tile: 0,
-            pair_o1: 0,
-            rv_array: 0,
-            off3: 0,
-            work_z_base: 0,
-            bias_z_base: 4,
-            scale_z: 12,
-            zero_z: 13,
-            apply_relu: true,
-        };
-        let ep4 = emit_sme2_epilogue_za_scale_bias_relu_s_words(cfg4, alloc);
-        assert_eq!(
-            ep4.as_slice(),
-            &[
-                mova_tile_to_z_h_s_x4(0, 1, 0),
-                mova_z_to_array_x4(0, 0, 4),
-                fmla_za_s_vgx4_single(0, 0, 0, 12),
-                mova_array_to_z_x4(0, 0, 0),
-                fmax_s_x4_single(0, 13),
-            ]
-        );
+            let cfg4 = Sme2EpilogueConfig {
+                width: Sme2EpilogueWidth::FourVec,
+                tile: 1,
+                rs_tile: 0,
+                pair_o1: 0,
+                rv_array: 0,
+                off3: 0,
+                work_z_base: 0,
+                bias_z_base: 4,
+                scale_z: 12,
+                zero_z: 13,
+                apply_relu: true,
+            };
+            let ep4 = LinearGuard::new(emit_sme2_epilogue_za_scale_bias_relu_s_words(cfg4), cleanup);
+            assert_eq!(
+                ep4.as_slice(),
+                &[
+                    mova_tile_to_z_h_s_x4(0, 1, 0),
+                    mova_z_to_array_x4(0, 0, 4),
+                    fmla_za_s_vgx4_single(0, 0, 0, 12),
+                    mova_array_to_z_x4(0, 0, 0),
+                    fmax_s_x4_single(0, 13),
+                ]
+            );
 
-        let cfg2 = Sme2EpilogueConfig { width: Sme2EpilogueWidth::TwoVec, apply_relu: false, ..cfg4 };
-        let ep2 = emit_sme2_epilogue_za_scale_bias_relu_s_words(cfg2, alloc);
-        assert_eq!(
-            ep2.as_slice(),
-            &[
-                mova_tile_to_z_h_s_x2(0, 1, 0, 0),
-                mova_z_to_array_x2(0, 0, 4),
-                fmla_za_s_vgx2_single(0, 0, 0, 12),
-                mova_array_to_z_x2(0, 0, 0),
-            ]
-        );
+            let cfg2 = Sme2EpilogueConfig { width: Sme2EpilogueWidth::TwoVec, apply_relu: false, ..cfg4 };
+            let ep2 = LinearGuard::new(emit_sme2_epilogue_za_scale_bias_relu_s_words(cfg2), cleanup);
+            assert_eq!(
+                ep2.as_slice(),
+                &[
+                    mova_tile_to_z_h_s_x2(0, 1, 0, 0),
+                    mova_z_to_array_x2(0, 0, 4),
+                    fmla_za_s_vgx2_single(0, 0, 0, 12),
+                    mova_array_to_z_x2(0, 0, 0),
+                ]
+            );
 
-        let relu_store = emit_sme2_epilogue_tile_relu_store_s_words(
-            Sme2EpilogueWidth::FourVec,
-            2,
-            1,
-            0,
-            0,
-            13,
-            9,
-            X0,
-            alloc,
-        );
-        assert_eq!(
-            relu_store.as_slice(),
-            &[mova_tile_to_z_h_s_x4(0, 2, 1), fmax_s_x4_single(0, 13), st1w_x4_imm(0, 9, X0, 0)]
-        );
+            let relu_store = LinearGuard::new(
+                emit_sme2_epilogue_tile_relu_store_s_words(
+                    Sme2EpilogueWidth::FourVec,
+                    2,
+                    1,
+                    0,
+                    0,
+                    13,
+                    9,
+                    X0,
+                ),
+                cleanup,
+            );
+            assert_eq!(
+                relu_store.as_slice(),
+                &[mova_tile_to_z_h_s_x4(0, 2, 1), fmax_s_x4_single(0, 13), st1w_x4_imm(0, 9, X0, 0)]
+            );
+        }
 
         // Standalone 4-vector epilogue kernel must contain balanced smstart/smstop, 4V FMLA, 4V FMAX,
         // and ZERO 1-vector SSVE FP arithmetic (`0x65xx_xxxx` predicated SVE FP arithmetic space).
