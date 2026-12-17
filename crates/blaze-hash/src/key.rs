@@ -19,7 +19,7 @@ impl core::hash::Hasher for KeyHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        if let Some(word) = bytes.first_chunk::<8>() {
+        if let Some((word, _)) = bytes.split_first_chunk::<8>() {
             self.0 ^= u64::from_le_bytes(*word);
         }
     }

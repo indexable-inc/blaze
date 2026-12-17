@@ -389,20 +389,16 @@ fn unregister<#[blaze::noalloc] #[blaze::nopanic] D: FnOnce(TimerId) -> Result<(
 #[blaze::noalloc]
 fn mapping_of(address: u64) -> Result<Option<(u64, u64)>, SampleError> {
     let flags = super::OpenFlags::READ | super::OpenFlags::CLOSE_ON_EXEC;
-    let file = match super::openat(super::CWD, Path::new(c"/proc/self/maps"), flags, 0) {
-        Ok(file) => file,
-        Err(errno) => return Err(SampleError::Call { call: "openat /proc/self/maps", errno }),
-    };
+    let file = super::retry_intr(|| super::openat(super::CWD, Path::new(c"/proc/self/maps"), flags, 0))
+        .map_err(|errno| SampleError::Call { call: "openat /proc/self/maps", errno })?;
     let mut buf = [0u8; 4096];
     // Phase 0: the start's hex; 1: the end's; 2: the first permission; 3: the rest of the line.
     let (mut start, mut end, mut phase, mut readable) = (0u64, 0u64, 0u8, false);
     let mut has_digit = false;
     let invalid = SampleError::Call { call: "parse /proc/self/maps", errno: Errno::Inval };
     loop {
-        let n = match super::read(file.fd(), &mut buf) {
-            Ok(n) => n,
-            Err(errno) => return Err(SampleError::Call { call: "read /proc/self/maps", errno }),
-        };
+        let n = super::retry_intr(|| super::read(file.fd(), &mut buf))
+            .map_err(|errno| SampleError::Call { call: "read /proc/self/maps", errno })?;
         if n == 0 {
             if phase != 0 || has_digit {
                 return Err(invalid);

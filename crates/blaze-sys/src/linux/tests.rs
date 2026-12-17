@@ -313,6 +313,7 @@ fn the_layouts_are_the_kernels() {
     assert_eq!(size_of::<SockFilter>(), size_of::<libc::sock_filter>());
     assert_eq!(size_of::<UnixAddr>(), size_of::<libc::sockaddr_un>());
     assert_eq!(size_of::<V4Addr>(), size_of::<libc::sockaddr_in>());
+    assert_eq!(core::mem::align_of::<V4Addr>(), core::mem::align_of::<libc::sockaddr_in>());
     assert_eq!(size_of::<V6Addr>(), size_of::<libc::sockaddr_in6>());
     assert_eq!(size_of::<IoSlice<'_>>(), size_of::<libc::iovec>());
     assert_eq!(size_of::<SigSet>(), 8);
@@ -1907,4 +1908,16 @@ fn a_denied_probe_reads_denied() {
     }
     let facts = kernel_facts();
     assert_ne!(facts.presence(Fact::PidfdOpen), Presence::Denied, "the control: unfiltered");
+}
+
+#[test]
+fn file_retry_stops_on_short_success_or_permanent_error() {
+    for terminal in [Ok(1usize), Err(Errno::Io)] {
+        let mut replies = [Err(Errno::Intr), terminal, Ok(2)].into_iter();
+        assert_eq!(retry_intr(|| replies.next().unwrap_or(Err(Errno::Inval))), terminal);
+        assert_eq!(replies.next(), Some(Ok(2)));
+    }
+    let mut interruptions = [Err(Errno::Intr); 16].into_iter();
+    assert_eq!(retry_intr(|| interruptions.next().unwrap_or(Ok(()))), Err(Errno::Intr));
+    assert_eq!(interruptions.next(), None);
 }

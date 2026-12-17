@@ -69,6 +69,7 @@
     "Sharded interner waiters recover cleanly from abandoned growth unwinds instead of timing out into Hang panics (H74).",
     "Cross-crate hashing seam verification (H74): domain memoization derives content from domain text, keyed BLAKE3 frames domains with LE64 variable-length prefixes and option tags, ContentId contributes 32 bytes, persisted index SipKeys derive deterministically via LE words, string/path/bytes key forms have distinct tags, tuples include arity, and producer row framing is explicit.",
     "Miri-grade unsafe audit (H135): all 12 unsafe sites across 20 files verified sound with tightened SAFETY proofs in many.rs; zero soundness defects.",
-    "Stage-0, narrowing-cast, and panic-free sweep (H186): 11 files hardened (4 Stage-0 fixes, 0 finite-enum wildcards, 12 narrowing casts, 16 panic sites, 65 indexed accesses); zero open P0/P1 defects."
+    "Stage-0, narrowing-cast, and panic-free sweep (H186): 11 files hardened (4 Stage-0 fixes, 0 finite-enum wildcards, 12 narrowing casts, 16 panic sites, 65 indexed accesses); zero open P0/P1 defects.",
+    "H224 static ARM64 audit found no ordering defects or requested Stage-0 traps. Once publishes chunks, slots and domain keys. Swiss control words and levels pair release with acquire across insertion and growth. Relaxed shard counts publish no data, and the bitmap fast path explicitly permits a relaxed read."
   ]
 }

@@ -78,7 +78,7 @@ pub struct UnixAddr {
 
 /// `struct sockaddr_in`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(C)]
+#[repr(C, align(4))]
 pub struct V4Addr {
     family: u16,
     port_be: [u8; 2],

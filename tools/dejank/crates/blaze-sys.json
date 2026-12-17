@@ -1,6 +1,6 @@
 {
   "crate": "blaze-sys",
-  "status": "clean",
+  "status": "dirty",
   "wave": 3,
   "last_pr": 3893,
   "fixed": [
@@ -120,6 +120,30 @@
         "crates/blaze-sys/src/windows/threading.rs",
         "crates/blaze-sys/src/windows/whpx.rs"
       ]
+    },
+    {
+      "lane": "H224",
+      "severity": "P1",
+      "summary": "Correct Linux IPv4 alignment, reduce private fork pipe inheritance, retry interrupted internal I/O, and remove Stage-0 chunk calls.",
+      "mechanism": "Aligned sockaddr_in to four bytes. Used pipe2(O_CLOEXEC) on Linux and set FD_CLOEXEC writer-first on Darwin. Darwin still has a pipe-to-fcntl window. Reap before nonblocking reads to avoid waiting on inherited writers. Limit shared EINTR retries to 16 attempts for internal file operations, random chunks and pipe I/O. Switch interrupted blocking waits to nonblocking polling after that limit. Preserve single-close semantics. Static ARM64 and ABI review found no required ordering changes or changes to direct libSystem imports or Linux D180.",
+      "files": [
+        "crates/blaze-sys/src/facts.rs",
+        "crates/blaze-sys/src/linux/block.rs",
+        "crates/blaze-sys/src/linux/confine.rs",
+        "crates/blaze-sys/src/linux/fs.rs",
+        "crates/blaze-sys/src/linux/mod.rs",
+        "crates/blaze-sys/src/linux/net.rs",
+        "crates/blaze-sys/src/linux/notify.rs",
+        "crates/blaze-sys/src/linux/probe.rs",
+        "crates/blaze-sys/src/linux/rdma.rs",
+        "crates/blaze-sys/src/linux/sample.rs",
+        "crates/blaze-sys/src/linux/tests.rs",
+        "crates/blaze-sys/src/linux/vdso.rs",
+        "crates/blaze-sys/src/posix.rs",
+        "crates/blaze-sys/src/posix/io/random.rs",
+        "crates/blaze-sys/src/posix/proc/exec.rs",
+        "crates/blaze-sys/src/windows/threading.rs"
+      ]
     }
   ],
   "open": [
@@ -129,7 +153,7 @@
       "files": [
         "crates/blaze-sys/src/hv_windows_whpx.rs"
       ],
-      "blocked_by": "Requires changing receiver to &mut self in blaze-sys together with out-of-scope blaze-spawn/src/hv_windows_whpx.rs callers."
+      "blocked_by": "H224 verified crates/blaze-spawn/src/hv_windows_whpx.rs exposes ram(&self) at 188 and run(&self) at 194–195. The latter reads RAM at 208 and creates the vCPU at 213. An exclusive create_vcpu borrow requires a public signature change and a matching out-of-scope run receiver change."
     }
   ],
   "placement": {

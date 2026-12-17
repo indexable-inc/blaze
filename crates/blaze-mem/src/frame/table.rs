@@ -144,16 +144,18 @@ impl<'f, T> FrameTable<'f, T> {
     #[cold]
     fn refused(&self, rows: usize, error: Option<MemError>) -> TableRefused {
         let asked = rows.saturating_mul(mem::size_of::<T>());
+        // Keep the public 32-bit diagnostic field, as in the frame seal.
+        let frame = (self.frame.id & u64::from(u32::MAX)) as u32;
         match error {
             None | Some(MemError::Exhausted { .. }) => TableRefused::Full {
                 tag: self.rows.tag(),
-                frame: self.frame.id,
+                frame,
                 asked,
                 peak: self.peak(),
                 reserve: self.reserve(),
             },
             Some(error) => {
-                TableRefused::Memory { frame: self.frame.id, asked, peak: self.peak(), error }
+                TableRefused::Memory { frame, asked, peak: self.peak(), error }
             }
         }
     }

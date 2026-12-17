@@ -174,7 +174,14 @@ const LEND_AT: usize = 4096;
 #[repr(align(128))]
 struct Padded<T>(T);
 
-static IDS: Padded<AtomicU32> = Padded(AtomicU32::new(0));
+static IDS: Padded<AtomicU64> = Padded(AtomicU64::new(0));
+
+// A frame can reuse both the backing address and the marker sequence of an older frame.
+// Reserve disjoint IDs even after 2^32 tasks. Relaxed suffices for uniqueness.
+fn reserve_frame_ids(count: u64) -> u64 {
+    IDS.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(count))
+        .expect("frame IDs exhausted")
+}
 
 /// A block's header, at its first byte; its data follows.
 #[repr(C, align(64))]
@@ -270,7 +277,7 @@ pub struct Frame {
     parent: Option<Parent>,
     /// The subsystem of the task using it, for [`tag::task_ended`].
     tag: Cell<Tag>,
-    id: u32,
+    id: u64,
     /// A task's frame: its blocks come from and go back to its thread's shelves.
     task: bool,
     /// The rest of the current block is lent to an inner task's frame: `end` stops at the
@@ -298,13 +305,13 @@ pub struct Frame {
     cuts_len: Cell<usize>,
 }
 
-/// The high half of a live frame's seal, its id the low half.
+/// The high half of a live frame's seal, the low 32 bits of its id in the low half.
 const SEAL: u64 = 0x5ea1_f4a3 << 32;
 /// A dropped frame's seal.
 const UNSEALED: u64 = 0xdead_f4a3_dead_f4a3;
 
-fn sealed(id: u32) -> u64 {
-    SEAL | u64::from(id)
+fn sealed(id: u64) -> u64 {
+    SEAL | (id & u64::from(u32::MAX))
 }
 
 // SAFETY: a frame owns its blocks, and every value in them is borrowed from it. A frame handed
@@ -317,7 +324,7 @@ unsafe impl Send for Frame {}
 /// A point in a frame to roll back to with [`Frame::reset_to`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Marker {
-    frame: u32,
+    frame: u64,
     base: usize,
     used: usize,
     reset_epoch: u64,
@@ -417,14 +424,14 @@ impl Frame {
     /// bound. The `freestanding-bound` lint reports a call elsewhere.
     #[track_caller]
     pub fn with_reserve(bytes: usize, tag: Tag) -> Result<Frame, MemError> {
-        Ok(Frame::empty(bytes, tag, IDS.0.fetch_add(1, Ordering::Relaxed), false))
+        Ok(Frame::empty(bytes, tag, reserve_frame_ids(1), false))
     }
 
     /// A child of `parent` of `bytes`, which `parent` has granted it ([`Frame::grant`]):
     /// named `name`, made at the caller's place.
     #[track_caller]
     pub(crate) fn child_of(bytes: usize, tag: Tag, name: &'static str, parent: Parent) -> Frame {
-        let mut frame = Frame::empty(bytes, tag, IDS.0.fetch_add(1, Ordering::Relaxed), false);
+        let mut frame = Frame::empty(bytes, tag, reserve_frame_ids(1), false);
         frame.name = name;
         frame.parent = Some(parent);
         frame
@@ -488,7 +495,7 @@ impl Frame {
     }
 
     #[track_caller]
-    fn empty(limit: usize, tag: Tag, id: u32, task: bool) -> Frame {
+    fn empty(limit: usize, tag: Tag, id: u64, task: bool) -> Frame {
         Frame {
             header: Header::of::<Frame>(),
             cursor: Cell::new(ptr::without_provenance_mut(EMPTY)),
@@ -531,7 +538,7 @@ impl Frame {
     /// task's, when enough is left; else empty. `outer` stops short of the rest until
     /// [`Frame::take_back`].
     #[track_caller]
-    fn inner(outer: &Frame, tag: Tag, id: u32) -> (Frame, Option<usize>) {
+    fn inner(outer: &Frame, tag: Tag, id: u64) -> (Frame, Option<usize>) {
         let mut frame = Frame::empty(FRAME_RESERVE, tag, id, true);
         let current = outer.current.get();
         let in_span = !current.is_null() && header(current).span.is_some();
@@ -2300,7 +2307,7 @@ struct Stack {
     below: Cell<usize>,
     peak: Cell<usize>,
     /// Frame ids handed out to this thread's tasks, `next..end`.
-    ids: Cell<(u32, u32)>,
+    ids: Cell<(u64, u64)>,
     /// What the thread's global allocations outside any task count to, while [`heap_of`] runs.
     heap: Cell<Option<Tag>>,
 }
@@ -2336,14 +2343,14 @@ thread_local! {
 
 /// An id for a task's frame: from a block of 1024 the thread takes at once, so a task does not
 /// write a shared line for one.
-fn task_id(stack: &Stack) -> u32 {
+fn task_id(stack: &Stack) -> u64 {
     let (next, end) = stack.ids.get();
     if next != end {
-        stack.ids.set((next.wrapping_add(1), end));
+        stack.ids.set((next + 1, end));
         return next;
     }
-    let start = IDS.0.fetch_add(1024, Ordering::Relaxed);
-    stack.ids.set((start.wrapping_add(1), start.wrapping_add(1024)));
+    let start = reserve_frame_ids(1024);
+    stack.ids.set((start + 1, start + 1024));
     start
 }
 
@@ -2367,7 +2374,7 @@ unsafe fn innermost<'a>() -> Option<&'a Frame> {
 /// Reject a malformed enclosing address without reading through it.
 #[cold]
 #[inline(never)]
-fn refuse_unmapped(outer: *const Frame, starting: u32) -> ! {
+fn refuse_unmapped(outer: *const Frame, starting: u64) -> ! {
     panic!(
         "blaze-mem: task {starting} starts inside the frame at {outer:p}, which this thread's \
          stack names as the enclosing task's, and no frame can be there: it is {}; a task frame \
@@ -2388,7 +2395,7 @@ const LOWEST: usize = 1 << 16;
 
 #[cold]
 #[inline(never)]
-fn refuse_outer(outer: &Frame, starting: u32) -> ! {
+fn refuse_outer(outer: &Frame, starting: u64) -> ! {
     let seal = outer.seal.get();
     let owner = outer.id;
     let why = if seal == UNSEALED { "dropped" } else { "not a frame, or overwritten" };
@@ -2418,7 +2425,7 @@ fn refuse_outer(outer: &Frame, starting: u32) -> ! {
 }
 
 /// Details of a live frame whose seal indicates a premature task end.
-struct DroppedOwner(Option<(u32, &'static Location<'static>, &'static str)>);
+struct DroppedOwner(Option<(u64, &'static Location<'static>, &'static str)>);
 
 impl core::fmt::Display for DroppedOwner {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2478,7 +2485,7 @@ fn check_carried(frame: &Frame, switch: &'static str) {
 
 /// Reject implausible addresses before the first dereference.
 #[inline]
-fn check_outer_address(outer: *const Frame, starting: u32) {
+fn check_outer_address(outer: *const Frame, starting: u64) {
     if !outer.is_null() && (outer.addr() < LOWEST || !outer.is_aligned()) {
         refuse_unmapped(outer, starting);
     }
@@ -2553,10 +2560,10 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
 
 /// The thread's innermost frame, what the frames enclosing it use, and a new task's id.
 #[inline(never)]
-fn begin_task() -> (*const Frame, usize, u32) {
+fn begin_task() -> (*const Frame, usize, u64) {
     STACK
         .try_with(|stack| (stack.current.get(), stack.below.get(), task_id(stack)))
-        .unwrap_or_else(|_| (ptr::null(), 0, IDS.0.fetch_add(1, Ordering::Relaxed)))
+        .unwrap_or_else(|_| (ptr::null(), 0, reserve_frame_ids(1)))
 }
 
 #[inline(never)]
@@ -2899,6 +2906,20 @@ mod tests {
     use std::panic;
 
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "a marker of another frame")]
+    fn marker_rejects_reused_address_after_low_id_wrap() {
+        let earlier = Frame::empty(FRAME_RESERVE, Tag::Other, 7, false);
+        let stale = earlier.mark();
+        let mut later = Frame::empty(FRAME_RESERVE, Tag::Other, (1u64 << 32) + 7, false);
+        // Model a recycled stack address and the same sequence in a new frame.
+        later.origin.set(stale.base);
+        let current = later.mark();
+        assert_eq!(current.base, stale.base);
+        assert_eq!(current.seq, stale.seq);
+        later.reset_to(stale);
+    }
 
     /// What `task` panics with when this thread's stack names `stale` as the enclosing frame.
     fn started_inside(stale: &Frame) -> String {

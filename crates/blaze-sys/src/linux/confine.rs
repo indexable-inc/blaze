@@ -476,14 +476,10 @@ fn fmt_u32(mut n: u32, buf: &mut [u8]) -> usize {
 #[blaze::nopanic]
 fn write_proc_bytes(which: &'static str, path: &CStr, data: &[u8]) -> Result<(), TestConfineError> {
     let flags = OpenFlags::WRITE.with(OpenFlags::CLOSE_ON_EXEC);
-    let fd = openat(CWD, Path::new(path), flags, 0).map_err(|errno| TestConfineError::IdMap { which, errno })?;
-    let wrote = loop {
-        match write(fd.fd(), data) {
-            Ok(n) => break n,
-            Err(Errno::Intr) => {}
-            Err(errno) => return Err(TestConfineError::IdMap { which, errno }),
-        }
-    };
+    let fd = super::retry_intr(|| openat(CWD, Path::new(path), flags, 0))
+        .map_err(|errno| TestConfineError::IdMap { which, errno })?;
+    let wrote = super::retry_intr(|| write(fd.fd(), data))
+        .map_err(|errno| TestConfineError::IdMap { which, errno })?;
     if wrote != data.len() {
         return Err(TestConfineError::IdMap { which, errno: Errno::Io });
     }

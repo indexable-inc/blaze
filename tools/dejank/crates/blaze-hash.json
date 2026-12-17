@@ -84,6 +84,18 @@
         "crates/blaze-hash/src/sip.rs",
         "crates/blaze-hash/src/unmanaged_map.rs"
       ]
+    },
+    {
+      "lane": "H224",
+      "severity": "P2",
+      "summary": "Replaced seven first_chunk/last_chunk calls and removed two test lint allowances.",
+      "mechanism": "Use the same checked chunk splits as the long hash path, preserving overlapping loads and byte order. Static ARM64 review found no ordering defects. Pinned readers acquire published tables and entries. Growth initializes private slots before release publication, and cap maps protect control bytes with acquire/release shard locks.",
+      "files": [
+        "crates/blaze-hash/src/fold.rs",
+        "crates/blaze-hash/src/key.rs",
+        "crates/blaze-hash/src/plain.rs",
+        "crates/blaze-hash/src/tests.rs"
+      ]
     }
   ],
   "open": [

@@ -230,26 +230,26 @@ impl Aux {
     #[blaze::nopanic]
     pub fn from_proc() -> Result<Aux, AuxError> {
         use crate::linux::auxv::ROOM;
-        use crate::linux::{CWD, OpenFlags, OpenHow, Resolve, fstatfs, openat, openat2, read, task};
+        use crate::linux::{CWD, OpenFlags, OpenHow, Resolve, fstatfs, openat, openat2, read, retry_intr, task};
         // The table supplies addresses used as data and code. Pin the procfs root.
         let flags = OpenFlags::PATH.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
-        let root = openat(CWD, crate::Path::new(c"/proc"), flags, 0).map_err(AuxError::Proc)?;
+        let root = retry_intr(|| openat(CWD, crate::Path::new(c"/proc"), flags, 0)).map_err(AuxError::Proc)?;
         const PROC_SUPER_MAGIC: i64 = 0x9fa0;
-        let root_stat = task::fstat(root.fd()).map_err(AuxError::Proc)?;
-        if fstatfs(root.fd()).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC || root_stat.st_ino != 1 {
+        let root_stat = retry_intr(|| task::fstat(root.fd())).map_err(AuxError::Proc)?;
+        if retry_intr(|| fstatfs(root.fd())).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC || root_stat.st_ino != 1 {
             return Err(AuxError::Invalid { field: "procfs root" });
         }
         let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NO_FOLLOW);
         let path = crate::Path::new(c"self/auxv");
         let how = OpenHow::new(flags, 0, Resolve::NO_XDEV);
-        let file = match openat2(root.fd(), path, &how) {
+        let file = match retry_intr(|| openat2(root.fd(), path, &how)) {
             Ok(file) => file,
             Err(crate::Errno::NoSys) => {
                 // Pre-5.6 kernels lack NO_XDEV. Check the opened file itself and
                 // require the same procfs instance as the root.
-                let file = openat(root.fd(), path, flags, 0).map_err(AuxError::Proc)?;
-                if fstatfs(file.fd()).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC
-                    || task::fstat(file.fd()).map_err(AuxError::Proc)?.st_dev != root_stat.st_dev
+                let file = retry_intr(|| openat(root.fd(), path, flags, 0)).map_err(AuxError::Proc)?;
+                if retry_intr(|| fstatfs(file.fd())).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC
+                    || retry_intr(|| task::fstat(file.fd())).map_err(AuxError::Proc)?.st_dev != root_stat.st_dev
                 {
                     return Err(AuxError::Invalid { field: "procfs auxv" });
                 }
@@ -266,15 +266,14 @@ impl Aux {
             if rest.is_empty() {
                 return Err(AuxError::TooLong);
             }
-            match read(file.fd(), rest).map_err(AuxError::Proc)? {
-                0 => {
-                    let table = Auxv::from_bytes(room.get(..filled).ok_or(AuxError::TooLong)?)?;
-                    // SAFETY: procfs self/auxv supplies the caller's kernel-saved vector.
-                    // Older kernels require a trusted procfs layout (no same-device binds).
-                    return unsafe { Aux::from_own_table(&table) };
-                }
-                got => filled = filled.saturating_add(got),
+            let got = retry_intr(|| read(file.fd(), rest)).map_err(AuxError::Proc)?;
+            if got == 0 {
+                let table = Auxv::from_bytes(room.get(..filled).ok_or(AuxError::TooLong)?)?;
+                // SAFETY: procfs self/auxv supplies the caller's kernel-saved vector.
+                // Older kernels require a trusted procfs layout (no same-device binds).
+                return unsafe { Aux::from_own_table(&table) };
             }
+            filled = filled.saturating_add(got);
         }
         Err(AuxError::TooLong)
     }
@@ -336,7 +335,7 @@ impl Aux {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn from_parent(bytes: &[u8]) -> Result<Aux, AuxError> {
-        let Some(message) = bytes.first_chunk::<ENCODED>().filter(|_| bytes.len() == ENCODED) else {
+        let Ok(message) = <&[u8; ENCODED]>::try_from(bytes) else {
             return Err(AuxError::Length { found: bytes.len() });
         };
         let [version, words @ ..] = message;
@@ -498,15 +497,13 @@ impl Aux {
 pub fn parse_elf64_pt_tls(phdrs: &[u8]) -> Option<(u64, u64)> {
     const ELF64_PHDR_SIZE: usize = 56;
     const PT_TLS: u32 = 7;
-    let mut rest = phdrs;
-    while let Some((entry, tail)) = rest.split_first_chunk::<ELF64_PHDR_SIZE>() {
-        let p_type = u32::from_le_bytes(*entry.first_chunk::<4>()?);
-        if p_type == PT_TLS {
-            let p_memsz = u64::from_le_bytes(*entry.get(40..)?.first_chunk::<8>()?);
-            let p_align = u64::from_le_bytes(*entry.get(48..)?.first_chunk::<8>()?);
-            return Some((p_memsz, p_align));
+    for entry in phdrs.chunks_exact(ELF64_PHDR_SIZE) {
+        let Ok(kind) = entry.get(..4)?.try_into() else { return None };
+        if u32::from_le_bytes(kind) == PT_TLS {
+            let Ok(size) = entry.get(40..48)?.try_into() else { return None };
+            let Ok(align) = entry.get(48..)?.try_into() else { return None };
+            return Some((u64::from_le_bytes(size), u64::from_le_bytes(align)));
         }
-        rest = tail;
     }
     None
 }

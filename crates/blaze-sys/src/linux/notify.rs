@@ -145,7 +145,7 @@ impl<'a> Iterator for InotifyEvents<'a> {
             m0, m1, m2, m3,
             c0, c1, c2, c3,
             l0, l1, l2, l3,
-        ] = *self.left.first_chunk::<INOTIFY_EVENT_HEADER>()?;
+        ] = super::take::<INOTIFY_EVENT_HEADER>(self.left, 0)?;
         let watch = i32::from_ne_bytes([w0, w1, w2, w3]);
         let mask = u32::from_ne_bytes([m0, m1, m2, m3]);
         let cookie = u32::from_ne_bytes([c0, c1, c2, c3]);
@@ -398,16 +398,16 @@ impl<'a> Iterator for FanEvents<'a> {
     type Item = FanEvent<'a>;
 
     fn next(&mut self) -> Option<FanEvent<'a>> {
-        let Some(head) = self.left.first_chunk::<FAN_HEAD>() else {
+        let Some(head) = self.left.get(..FAN_HEAD) else {
             if !self.left.is_empty() {
                 self.refused = true;
                 self.left = &[];
             }
             return None;
         };
-        let event_len = u32::from_ne_bytes(*head.first_chunk::<4>()?) as usize;
+        let event_len = u32::from_ne_bytes(super::take::<4>(head, 0)?) as usize;
         let version = *head.get(4)?;
-        let metadata_len = u16::from_ne_bytes(*head.get(6..8)?.first_chunk::<2>()?) as usize;
+        let metadata_len = u16::from_ne_bytes(super::take::<2>(head, 6)?) as usize;
         if version != FAN_METADATA_VERSION
             || metadata_len < FAN_HEAD
             || event_len < metadata_len
@@ -417,9 +417,9 @@ impl<'a> Iterator for FanEvents<'a> {
             self.left = &[];
             return None;
         }
-        let mask = u64::from_ne_bytes(*head.get(8..16)?.first_chunk::<8>()?);
-        let fd = i32::from_ne_bytes(*head.get(16..20)?.first_chunk::<4>()?);
-        let pid = i32::from_ne_bytes(*head.get(20..24)?.first_chunk::<4>()?);
+        let mask = u64::from_ne_bytes(super::take::<8>(head, 8)?);
+        let fd = i32::from_ne_bytes(super::take::<4>(head, 16)?);
+        let pid = i32::from_ne_bytes(super::take::<4>(head, 20)?);
         let event = self.left.get(..event_len)?;
         let info = event.get(metadata_len..)?;
         self.left = self.left.get(event_len..)?;

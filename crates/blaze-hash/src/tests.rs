@@ -100,7 +100,7 @@ impl Hasher for Reference {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        if let Some(word) = bytes.first_chunk::<8>() {
+        if let Some((word, _)) = bytes.split_first_chunk::<8>() {
             self.0 ^= u64::from_le_bytes(*word);
         }
     }
@@ -265,7 +265,7 @@ fn sip_is_siphash() {
         let key = SipKey::new(k0, k1);
         for len in 0..=64 {
             let bytes = &message[..len];
-            #[allow(deprecated, reason = "std's SipHash-2-4, the reference here")]
+            #[expect(deprecated, reason = "std's SipHash-2-4, the reference here")]
             let mut two_four = std::hash::SipHasher::new_with_keys(k0, k1);
             two_four.write(bytes);
             assert_eq!(sip::<2, 4>(key, bytes), two_four.finish(), "SipHash-2-4 of {len} bytes");
@@ -401,7 +401,6 @@ fn hash_cost() {
         hash ^ (hash >> 33)
     };
     let sip = crate::SipKey::random();
-    #[allow(clippy::disallowed_types, reason = "the keyed foldhash candidate, measured here")]
     let random_fold = foldhash::fast::RandomState::default();
     fn time<K>(kinds: &[K], hash: impl Fn(&K) -> u64) -> f64 {
         let mut best = f64::MAX;

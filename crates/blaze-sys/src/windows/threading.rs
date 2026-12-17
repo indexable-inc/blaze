@@ -770,7 +770,7 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
     }
     let env_ptr: *const c_void = match spec.environment {
         Some(block) => {
-            if !matches!(block.last_chunk::<2>(), Some(&[0, 0])) {
+            if !block.ends_with(&[0, 0]) {
                 return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
             }
             block.as_ptr().cast()
