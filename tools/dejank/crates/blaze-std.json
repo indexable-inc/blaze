@@ -2,7 +2,7 @@
   "crate": "blaze-std",
   "status": "clean",
   "wave": 4,
-  "last_pr": 4108,
+  "last_pr": 4138,
   "fixed": [
     {
       "pr": 3877,
@@ -73,7 +73,7 @@
       "lane": "H133",
       "severity": "P0",
       "summary": "Harden bstd::gpu unified-slice lifetime bounds, drop-before-release ordering, Pod typed views, and scoped/RAII borrow guards",
-      "mechanism": "Bound UnifiedBytes::as_bytes to &self, privatized UnifiedBytesMut::into_bytes_mut, added Pod-enforcing try_as_slice/try_as_slice_mut, cleared Option<&[T]>/Option<&mut [T]> references before release on Drop and error/unwind paths in UnifiedSlice/UnifiedSliceMut/UnifiedBytesGuard/UnifiedBytesMutGuard, and added scoped GpuBackend::with_unified_bytes* and GpuBuf::with_unified_slice* callbacks (preserving trait compatibility for MetalGpuBackend until H118 migrates off ID-based release_unified_slice*).",
+      "mechanism": "Bound raw byte views to their guards, required Pod for typed casts, and cleared references before release on drop, error and unwind. Added scoped GpuBackend::with_unified_bytes* and GpuBuf::with_unified_slice* callbacks while retaining ID-based hooks during the Metal migration.",
       "files": [
         "crates/blaze-std/src/gpu.rs"
       ]
@@ -232,7 +232,7 @@
       "lane": "H210",
       "severity": "P1",
       "summary": "Eliminate all Stage-0 std-method/let-chain traps, fix ARM64 deque/idle-searcher ordering races and mapped_file/EINTR I/O bugs, and document remaining external blaze-silicon test callers of legacy GPU release hooks",
-      "mechanism": "Replaced all split_at_checked, split_at_mut_checked (including ZipExact macro), first_chunk_mut, checked_next_multiple_of, and let-chain sites across blaze-std with UTF-8/bounds/overflow-safe Stage-0 equivalents and narrowed 5 test #[allow(dead_code)] sites to #[expect(dead_code)]; upgraded task/deque.rs bottom publication from Relaxed to Release; fixed task/idle.rs searcher-count leak on wake/reservation race and pinned-wake ordering (counting before publishing searching state) with regression tests; added bounded EINTR retries (never retrying close()) in rt.rs, io/fast.rs, procs/hermetic*, block/direct_io.rs, and block/mapped_file.rs and fixed mapped_file.rs reporting successful final-attempt transfers as short; preserved GpuBackend::release_unified_slice* and borrow_unified_bytes* in gpu.rs because crates/blaze-silicon/src/tests.rs still invokes them at lines 1835, 1839, 1848, and 1864 (updated doc comments accordingly).",
+      "mechanism": "Replaced unsupported slice, rounding and conditional operations with Stage-0 equivalents that check UTF-8 boundaries, bounds and overflow. Narrowed five test lint exemptions to explicit expectations. Published deque updates with Release ordering and counted idle searchers before publishing the searching state. Added regression tests, bounded interrupted I/O retries without retrying close, and corrected final-attempt transfer reporting in mapped_file.rs. At the time, blaze-silicon tests still needed the ID-based GPU hooks.",
       "files": [
         "crates/blaze-std/src/alloc_stacks.rs",
         "crates/blaze-std/src/ansi.rs",
@@ -335,7 +335,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. Cross-crate handoff note (updated H210): MetalGpuBackend migrated to GpuBackend::with_unified_bytes* in #4025, but external callers of GpuBackend::borrow_unified_bytes (crates/blaze-silicon/src/tests.rs:1835), borrow_unified_bytes_mut (crates/blaze-silicon/src/tests.rs:1839), release_unified_slice_mut (crates/blaze-silicon/src/tests.rs:1848), and release_unified_slice (crates/blaze-silicon/src/tests.rs:1864) still remain in blaze-silicon tests; preserve those trait hooks in crates/blaze-std/src/gpu.rs until blaze-silicon/src/tests.rs removes them. H175 keeps saturation in telemetry/report.rs and buffer validation in the block and frame modules. H210 closed all remaining Stage-0 std-method/let-chain traps and hardened ARM64 task/deque + task/idle ordering and EINTR/mapped_file I/O."
+    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. MetalGpuBackend migrated to scoped callbacks in #4025. H305 retired the ID-based GPU hooks after the remaining blaze-silicon tests migrated. Pack 2 extends the H272 safety module and exposes sorted_entries through map as well. H175 keeps saturation in telemetry/report.rs and buffer validation in the block and frame modules. H210 closed the remaining Stage-0 method and let-chain traps and hardened ARM64 task/deque and task/idle ordering and EINTR/mapped_file I/O."
   },
   "conclusions": [
     "ct_eq_u64 and ct_mask_from_bool were audited and verified constant-time/sound (do not re-investigate).",
@@ -345,11 +345,12 @@
     "alloc_stacks.rs binds ScratchMark::scratch() to mark depth and requires &mut [MaybeUninit<u8>] via from_uninit, closing both P0 soundness holes (H74).",
     "Materialized staging flushes, txn commits, and File::set_len use existing-only SyncExisting/TruncateExisting, and linked process waits distinguish transient interrupt wakes from deadline expiry (H74).",
     "bstd::Heap layout forwarding, sync::Swap AllocatorClone + pin-bounded borrows + outside-lock retirement, VirtualStackAlloc commit-before-advance, Shared ownership Eq/Hash delegation, and eval/uuid/cache/replay_trace domain framing were verified clean (H74).",
-    "bstd::gpu unified views bind slice lifetimes to guards/callbacks, enforce Pod on all raw-byte typed casts, end active references before releasing borrows on drop/error/unwind, and provide scoped GpuBackend::with_unified_bytes* / GpuBuf::with_unified_slice* (H133); legacy GpuBackend::release_unified_slice* and borrow_unified_bytes* remain only because crates/blaze-silicon/src/tests.rs:1835,1839,1848,1864 still calls them (H210).",
+    "H305 found zero callers outside gpu.rs for the legacy shared and mutable ID-based GPU borrow and release hooks. Removed those hooks and their dependent guards. GpuBackend::with_unified_bytes* and GpuBuf::with_unified_slice* keep access scoped to callbacks and typed views require Pod.",
     "Finished telemetry reports saturate worker totals on overflow while live Cells::plus readings retain modular arithmetic (H175).",
     "Block I/O checks alignment and size conversions, and mapped reads enforce both mapping bounds and the slice size limit (H175).",
     "Zero Stage-0 split_at_checked/split_at_mut_checked/first_chunk_mut/checked_next_multiple_of/let-chain/+ use< traps remain in blaze-std; task/deque Release publication, task/idle searcher-count races, mapped_file final-attempt transfer reporting, and POSIX EINTR retries are hardened (H210).",
     "Cancellation now forwards request discard to the handler while pending operations retain cleanup ownership through waits (H242).",
-    "H272 (P1) The crate root and safety module expose checked alignment, canonical finite floats, bounded recursion and wire reads. WireSlice::checked_reserve_count bounds autodiff reservations by remaining input. PublishedBool, PublishedU64 and PublishedUsize provide acquire loads and release stores. MonotonicCounter saturates with relaxed compare-exchange for statistics. Source review only."
+    "H272 (P1) The crate root and safety module expose checked alignment, canonical finite floats, bounded recursion and wire reads. WireSlice::checked_reserve_count bounds autodiff reservations by remaining input. PublishedBool, PublishedU64 and PublishedUsize provide acquire loads and release stores. MonotonicCounter saturates with relaxed compare-exchange for statistics. Source review only.",
+    "H305 bstd Pack 2 adds non-hashable absolute FileOffset values and hashable RelSpan values for incremental cache keys. SliceSafeExt checks bounds and reports LenMismatch on unequal copies. IntNarrowExt makes checked, truncating and saturating conversions explicit. sorted_entries(map, scratch) orders borrowed map entries by key independently of insertion order. Source review only."
   ]
 }
