@@ -35,10 +35,8 @@ pub(crate) fn retain_copy<T: Copy>(
     vec: &mut Vec<T>,
     mut keep: impl FnMut(&T) -> bool,
 ) {
-    let len = vec.len();
-    let mut read = 0usize;
     let mut write = 0usize;
-    while read < len {
+    for read in 0..vec.len() {
         let item = match vec.as_slice().get(read) {
             Some(&v) => v,
             None => break,
@@ -49,9 +47,8 @@ pub(crate) fn retain_copy<T: Copy>(
                     *slot = item;
                 }
             }
-            write += 1;
+            write = write.saturating_add(1);
         }
-        read += 1;
     }
     vec.truncate(write);
 }
@@ -106,6 +103,6 @@ pub(crate) fn sorted_map_remove<K: Ord + Copy, V>(
     key: &K,
 ) -> Option<V> {
     let at = map.as_slice().binary_search_by(|(k, _)| k.cmp(key)).ok()?;
-    let (_, value) = map.remove_shift(at);
+    let (_, value) = remove_shift(map, at)?;
     Some(value)
 }

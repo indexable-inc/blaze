@@ -151,9 +151,10 @@ impl Header {
 
 /// The header in `bytes`, the reserved bit dropped.
 pub fn parse_header(bytes: &[u8; HEADER_LEN]) -> Header {
-    let len = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]);
-    let stream = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) & MAX_31;
-    Header { len, kind: FrameKind::from_code(bytes[3]), flags: bytes[4], stream: StreamId(stream) }
+    let [l0, l1, l2, kind, flags, s0, s1, s2, s3] = *bytes;
+    let len = u32::from_be_bytes([0, l0, l1, l2]);
+    let stream = u32::from_be_bytes([s0, s1, s2, s3]) & MAX_31;
+    Header { len, kind: FrameKind::from_code(kind), flags, stream: StreamId(stream) }
 }
 
 /// Appends a frame header. A length outside the 24-bit field returns CapacityOverflow.
@@ -169,9 +170,9 @@ pub fn write_header(
             what: "HTTP/2 frame payload", len: 0, additional: usize::try_from(len).unwrap_or(usize::MAX),
         });
     }
-    let l = len.to_be_bytes();
-    let s = (stream.0 & MAX_31).to_be_bytes();
-    out.try_extend_from_slice(&[l[1], l[2], l[3], kind.code(), flags, s[0], s[1], s[2], s[3]])
+    let [_, l0, l1, l2] = len.to_be_bytes();
+    let [s0, s1, s2, s3] = (stream.0 & MAX_31).to_be_bytes();
+    out.try_extend_from_slice(&[l0, l1, l2, kind.code(), flags, s0, s1, s2, s3])
 }
 
 /// The bytes of a payload past its padding (sections 6.1, 6.2): "Pad Length: An 8-bit field
@@ -189,8 +190,9 @@ pub fn unpad(header: Header, payload: &[u8]) -> Result<&[u8], Rule> {
     let Some((&pad, rest)) = payload.split_first() else {
         return Err(Rule::Length { len: header.len });
     };
-    let end = rest.len().checked_sub(usize::from(pad)).ok_or(Rule::Padding { pad, len: header.len })?;
-    Ok(&rest[..end])
+    rest.len().checked_sub(usize::from(pad))
+        .and_then(|end| rest.get(..end))
+        .ok_or(Rule::Padding { pad, len: header.len })
 }
 
 /// A priority signal (section 6.3; parsed and then ignored, as section 5.3.2 allows: "the
@@ -204,8 +206,9 @@ pub struct Priority {
 
 /// The 5 bytes of a priority.
 pub fn parse_priority(bytes: [u8; 5]) -> Priority {
-    let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    Priority { exclusive: word >> 31 == 1, depends_on: StreamId(word & MAX_31), weight: bytes[4] }
+    let [a, b, c, d, weight] = bytes;
+    let word = u32::from_be_bytes([a, b, c, d]);
+    Priority { exclusive: word >> 31 == 1, depends_on: StreamId(word & MAX_31), weight }
 }
 
 /// A HEADERS payload (section 6.2): padding off, the priority (when the PRIORITY flag says)
@@ -220,7 +223,8 @@ pub fn headers_payload(header: Header, payload: &[u8]) -> Result<(Option<Priorit
     let rest = unpad(header, payload)?;
     let Some((five, fragment)) = rest.split_first_chunk::<5>() else {
         // The mandatory fields fit before removing padding, so the padding overlaps priority.
-        return Err(Rule::Padding { pad: payload[0], len: header.len });
+        let &pad = payload.first().ok_or(Rule::Length { len: header.len })?;
+        return Err(Rule::Padding { pad, len: header.len });
     };
     Ok((Some(parse_priority(*five)), fragment))
 }
@@ -234,15 +238,23 @@ pub struct SettingEntry {
 
 /// The entries of a SETTINGS payload whose length is a multiple of 6.
 pub fn settings_entries(payload: &[u8]) -> impl Iterator<Item = SettingEntry> + '_ {
-    payload.chunks_exact(6).map(|c| SettingEntry {
-        id: u16::from_be_bytes([c[0], c[1]]),
-        value: u32::from_be_bytes([c[2], c[3], c[4], c[5]]),
+    let (entries, _) = payload.as_chunks::<6>();
+    entries.iter().map(|&[a, b, c, d, e, f]| SettingEntry {
+        id: u16::from_be_bytes([a, b]),
+        value: u32::from_be_bytes([c, d, e, f]),
     })
 }
 
-/// A big-endian u32 from 4 bytes at `at` (the caller checked the length).
+/// A big-endian u32 at `at`, or zero if the four bytes are incomplete.
+/// Frame parsers use the checked read to distinguish truncation from a zero word.
 pub fn be32(payload: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([payload[at], payload[at + 1], payload[at + 2], payload[at + 3]])
+    checked_be32(payload, at).unwrap_or(0)
+}
+
+pub(crate) fn checked_be32(payload: &[u8], at: usize) -> Result<u32, Rule> {
+    let word = payload.get(at..).and_then(|rest| rest.first_chunk::<4>())
+        .ok_or_else(|| Rule::Length { len: u32::try_from(payload.len()).unwrap_or(u32::MAX) })?;
+    Ok(u32::from_be_bytes(*word))
 }
 
 /// Bytes to reserve before writing a whole block, including its initial frame even when empty.
@@ -290,7 +302,9 @@ pub fn write_headers(
     let mut first = true;
     loop {
         let take = rest.len().min(max);
-        let (piece, after) = rest.split_at(take);
+        let (piece, after) = rest.split_at_checked(take).ok_or(AllocFailure::CapacityOverflow {
+            what: "HTTP/2 field block fragment", len: rest.len(), additional: take,
+        })?;
         let last = after.is_empty();
         let mut f = if last { flags::END_HEADERS } else { 0 };
         let kind = if first {

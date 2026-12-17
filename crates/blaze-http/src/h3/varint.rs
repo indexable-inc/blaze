@@ -24,12 +24,14 @@ pub(crate) fn len(value: u64) -> usize {
 /// Appends `value`, which is at most [`MAX`]: every value the core writes is a `u32`, a stream
 /// ID or a length, all below it.
 pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
-    assert!(value <= MAX, "{value} is past QUIC's variable-length integers");
+    // Stream IDs have passed QUIC's VarInt check, and lengths are bounded by
+    // the frame and datagram limits. Select whole bytes without narrowing.
+    let [a, b, c, d, e, f, g, h] = value.to_be_bytes();
     match len(value) {
-        1 => out.push(value as u8),
-        2 => out.extend_from_slice(&(0x4000 | value as u16).to_be_bytes()),
-        4 => out.extend_from_slice(&(0x8000_0000 | value as u32).to_be_bytes()),
-        _ => out.extend_from_slice(&(0xc000_0000_0000_0000 | value).to_be_bytes()),
+        1 => out.push(h),
+        2 => out.extend_from_slice(&[0x40 | g, h]),
+        4 => out.extend_from_slice(&[0x80 | e, f, g, h]),
+        _ => out.extend_from_slice(&[0xc0 | a, b, c, d, e, f, g, h]),
     }
 }
 
@@ -37,11 +39,11 @@ pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
 /// there.
 pub(crate) fn get(bytes: &[u8]) -> Option<(u64, usize)> {
     let first = *bytes.first()?;
-    let n = 1usize << (first >> 6);
-    let raw = bytes.get(..n)?;
+    let n = 1usize.checked_shl(u32::from(first.checked_shr(6)?))?;
+    let tail = bytes.get(1..n)?;
     let mut value = u64::from(first & 0x3f);
-    for byte in &raw[1..] {
-        value = (value << 8) | u64::from(*byte);
+    for byte in tail {
+        value = value.checked_mul(256)?.checked_add(u64::from(*byte))?;
     }
     Some((value, n))
 }

@@ -49,7 +49,7 @@ impl Limits {
     /// The values blaze's clients ship with: a 64 KiB head of at most 100 lines, a chunk-size
     /// line of at most 4096 bytes, and a body bounded by the caller alone.
     pub const SHIPPED: Limits =
-        Limits { most_head: 64 << 10, most_headers: 100, most_body: u64::MAX, most_chunk_line: 4096 };
+        Limits { most_head: 65_536, most_headers: 100, most_body: u64::MAX, most_chunk_line: 4096 };
 }
 
 /// The method of the request a response answers, as far as its framing cares (RFC 9112 section
@@ -98,6 +98,20 @@ pub struct ContentRange {
 struct Field {
     name: (u32, u32),
     value: (u32, u32),
+}
+
+impl Field {
+    fn parts(self, head: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (Ok(start), Ok(end), Ok(first), Ok(last)) = (
+            usize::try_from(self.name.0),
+            usize::try_from(self.name.1),
+            usize::try_from(self.value.0),
+            usize::try_from(self.value.1),
+        ) else {
+            return None;
+        };
+        Some((head.get(start..end)?, head.get(first..last)?))
+    }
 }
 
 /// Non-framing singletons in one head. Framing fields have their own typed slots.
@@ -267,7 +281,7 @@ impl<A: Allocator> Response<A> {
 
     fn progress(&mut self, at: usize, ran: Result<(), Why>) -> Result<Fed, Error> {
         // Only the diagnostic wire offset saturates. Body counts are checked before output.
-        self.taken = self.taken.saturating_add(at as u64);
+        self.taken = self.taken.saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
         if let Err(why) = ran {
             return Err(self.fail(why));
         }
@@ -365,10 +379,8 @@ impl<A: Allocator> Response<A> {
 
     /// Every header, in order.
     pub fn headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let head = &self.head[..];
-        self.fields.iter().map(move |f| {
-            (&head[f.name.0 as usize..f.name.1 as usize], &head[f.value.0 as usize..f.value.1 as usize])
-        })
+        let head: &[u8] = &self.head;
+        self.fields.iter().map_while(move |f| f.parts(head))
     }
 
     /// Bytes of body so far.
@@ -399,7 +411,7 @@ impl<A: Allocator> Response<A> {
         if got.first != asked.first || !ends_right {
             return Err(mismatch);
         }
-        let span = (got.last - got.first).checked_add(1).ok_or(fail(Why::ContentRange))?;
+        let span = got.last.checked_sub(got.first).and_then(|n| n.checked_add(1)).ok_or(fail(Why::ContentRange))?;
         if length.is_some_and(|len| len != span)
             || (self.method == Method::Other && (self.body > span || (self.is_done() && self.body != span)))
         {
@@ -414,11 +426,12 @@ impl<A: Allocator> Response<A> {
     fn head_line(&mut self, line_start: usize, input: &[u8], at: &mut usize) -> Result<bool, Why> {
         let most = self.limits.most_head;
         let malformed = if line_start == 0 { Why::StatusLine } else { Why::HeaderLine };
-        let limit = usize::try_from(most).map_err(|_| Why::HeadOver { most })? - self.interim_bytes;
+        let limit = usize::try_from(most).map_err(|_| Why::HeadOver { most })?
+            .checked_sub(self.interim_bytes).ok_or(Why::HeadOver { most })?;
         if !read_line(&mut self.head, input, at, limit, Why::HeadOver { most }, malformed)? {
             return Ok(false);
         }
-        let line = &self.head[line_start..];
+        let line = self.head.get(line_start..).ok_or(malformed)?;
         if line == b"\r\n" {
             self.parse_head()?;
         } else {
@@ -435,7 +448,7 @@ impl<A: Allocator> Response<A> {
         plant: impl Planted<H1Plant>,
     ) -> Result<(), Why> {
         loop {
-            let rest = &input[*at..];
+            let rest = input.get(*at..).ok_or(Why::AfterEnd)?;
             match self.state {
                 State::Ended { .. } => return Ok(()),
                 State::Head { line_start } => {
@@ -450,11 +463,9 @@ impl<A: Allocator> Response<A> {
                     if rest.is_empty() {
                         return Ok(());
                     }
-                    let n = left.min(rest.len() as u64) as usize;
-                    self.emit(&rest[..n], out)?;
-                    *at += n;
-                    let framing = Framing::Length { left: left - n as u64 };
-                    self.state = match n as u64 == left {
+                    let left = self.emit_part(rest, at, left, out)?;
+                    let framing = Framing::Length { left };
+                    self.state = match left == 0 {
                         true => State::Ended { whole, framing },
                         false => State::Body { whole, framing },
                     };
@@ -464,7 +475,7 @@ impl<A: Allocator> Response<A> {
                         return Err(Why::BodyOver { most: 0 });
                     }
                     self.emit(rest, out)?;
-                    *at += rest.len();
+                    *at = input.len();
                     return Ok(());
                 }
                 State::Body { whole, framing: Framing::Chunked(chunk) } => {
@@ -477,12 +488,33 @@ impl<A: Allocator> Response<A> {
         }
     }
 
+    /// Consume at most the remaining length of a fixed body or a data chunk.
+    fn emit_part<O: Out + ?Sized>(
+        &mut self,
+        rest: &[u8],
+        at: &mut usize,
+        left: u64,
+        out: &mut O,
+    ) -> Result<u64, Why> {
+        let n = rest.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let bytes = rest.get(..n).ok_or(Why::AfterEnd)?;
+        let end = at.checked_add(n).ok_or(Why::AfterEnd)?;
+        let remaining = left.checked_sub(u64::try_from(n).map_err(|_| Why::AfterEnd)?).ok_or(Why::AfterEnd)?;
+        self.emit(bytes, out)?;
+        *at = end;
+        Ok(remaining)
+    }
+
+    fn body_after(&self, amount: u64) -> Result<u64, Why> {
+        let most = self.limits.most_body;
+        self.body.checked_add(amount).filter(|&n| n <= most).ok_or(Why::BodyOver { most })
+    }
+
     fn emit<O: Out + ?Sized>(&mut self, bytes: &[u8], out: &mut O) -> Result<(), Why> {
-        if bytes.len() as u64 > self.limits.most_body - self.body {
-            return Err(Why::BodyOver { most: self.limits.most_body });
-        }
+        let amount = u64::try_from(bytes.len()).map_err(|_| Why::BodyOver { most: self.limits.most_body })?;
+        let body = self.body_after(amount)?;
         out.try_put(bytes).map_err(Why::Alloc)?;
-        self.body += bytes.len() as u64;
+        self.body = body;
         Ok(())
     }
 
@@ -496,15 +528,13 @@ impl<A: Allocator> Response<A> {
         out: &mut O,
         plant: impl Planted<H1Plant>,
     ) -> Result<(), Why> {
-        let rest = &input[*at..];
+        let rest = input.get(*at..).ok_or(Why::AfterEnd)?;
         let next = match chunk {
             Chunk::Data { left } => {
-                let n = left.min(rest.len() as u64) as usize;
-                self.emit(&rest[..n], out)?;
-                *at += n;
-                match n as u64 == left {
+                let left = self.emit_part(rest, at, left, out)?;
+                match left == 0 {
                     true => Chunk::DataCr,
-                    false => Chunk::Data { left: left - n as u64 },
+                    false => Chunk::Data { left },
                 }
             }
             Chunk::Size => {
@@ -516,13 +546,11 @@ impl<A: Allocator> Response<A> {
                 if !read_line(&mut self.line, input, at, usize::from(most), over, Why::ChunkSize)? {
                     return Ok(());
                 }
-                let left = chunk_size(&self.line[..self.line.len() - 2])?;
+                let left = chunk_size(self.line.strip_suffix(b"\r\n").ok_or(Why::ChunkSize)?)?;
                 if whole.status == 205 && left != 0 {
                     return Err(Why::BodyOver { most: 0 });
                 }
-                if left > self.limits.most_body - self.body {
-                    return Err(Why::BodyOver { most: self.limits.most_body });
-                }
+                self.body_after(left)?;
                 self.line.clear();
                 if left == 0 {
                     Chunk::Trailer { fields: 0, bytes: 0, etag: self.header("etag").is_some() }
@@ -530,18 +558,19 @@ impl<A: Allocator> Response<A> {
                     Chunk::Data { left }
                 }
             }
-            Chunk::DataCr if rest[0] == b'\r' => {
-                *at += 1;
+            Chunk::DataCr if rest.first() == Some(&b'\r') => {
+                *at = at.checked_add(1).ok_or(Why::ChunkEnd)?;
                 Chunk::DataLf
             }
-            Chunk::DataLf if rest[0] == b'\n' => {
-                *at += 1;
+            Chunk::DataLf if rest.first() == Some(&b'\n') => {
+                *at = at.checked_add(1).ok_or(Why::ChunkEnd)?;
                 Chunk::Size
             }
             Chunk::DataCr | Chunk::DataLf => return Err(Why::ChunkEnd),
             Chunk::Trailer { fields, bytes, etag } => {
                 let most = self.limits.most_head;
-                let limit = usize::try_from(most - bytes).map_err(|_| Why::HeadOver { most })?;
+                let room = most.checked_sub(bytes).ok_or(Why::HeadOver { most })?;
+                let limit = usize::try_from(room).map_err(|_| Why::HeadOver { most })?;
                 if !read_line(&mut self.line, input, at, limit, Why::HeadOver { most }, Why::HeaderLine)? {
                     return Ok(());
                 }
@@ -552,7 +581,7 @@ impl<A: Allocator> Response<A> {
                 if fields >= self.limits.most_headers {
                     return Err(Why::HeadersOver { most: self.limits.most_headers });
                 }
-                let (name, _) = field_parts(&self.line[..self.line.len() - 2])?;
+                let (name, _) = field_parts(self.line.strip_suffix(b"\r\n").ok_or(Why::HeaderLine)?)?;
                 let forbidden: &[&[u8]] = &[
                     b"content-length", b"transfer-encoding", b"host", b"connection", b"trailer",
                     b"upgrade", b"content-range", b"content-encoding", b"content-type", b"range", b"location",
@@ -567,7 +596,8 @@ impl<A: Allocator> Response<A> {
                 let line_len = u32::try_from(self.line.len()).map_err(|_| Why::HeadOver { most })?;
                 let bytes = bytes.checked_add(line_len).ok_or(Why::HeadOver { most })?;
                 self.line.clear();
-                Chunk::Trailer { fields: fields + 1, bytes, etag: etag || is_etag }
+                let fields = fields.checked_add(1).ok_or(Why::HeadersOver { most: self.limits.most_headers })?;
+                Chunk::Trailer { fields, bytes, etag: etag || is_etag }
             }
         };
         self.state = State::Body { whole, framing: Framing::Chunked(next) };
@@ -577,7 +607,7 @@ impl<A: Allocator> Response<A> {
     /// The whole head parsed, and the body's framing chosen.
     fn parse_head(&mut self) -> Result<(), Why> {
         self.fields.clear();
-        let head = &self.head[..];
+        let head: &[u8] = &self.head;
         let mut lines = head.split_inclusive(|&b| b == b'\n');
         let first = lines.next().ok_or(Why::StatusLine)?;
         let (version, status) = status_line(first.strip_suffix(b"\r\n").ok_or(Why::StatusLine)?)?;
@@ -586,7 +616,7 @@ impl<A: Allocator> Response<A> {
         let mut offset = first.len();
         for raw_line in lines {
             let start = offset;
-            offset += raw_line.len();
+            offset = offset.checked_add(raw_line.len()).ok_or(Why::HeadOver { most })?;
             let line = raw_line.strip_suffix(b"\r\n").ok_or(Why::HeaderLine)?;
             if line.is_empty() {
                 break;
@@ -595,14 +625,15 @@ impl<A: Allocator> Response<A> {
                 return Err(Why::HeadersOver { most: self.limits.most_headers });
             }
             let (name, raw) = field_parts(line)?;
-            let colon = name.len();
-            let lead = raw.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
-            let trail = raw[lead..].iter().rev().take_while(|&&b| b == b' ' || b == b'\t').count();
-            let v0 = start + colon + 1 + lead;
-            let v1 = start + colon + 1 + raw.len() - trail;
+            let colon = start.checked_add(name.len()).ok_or(Why::HeaderLine)?;
+            // field_byte permits only SP and HTAB among ASCII whitespace.
+            let trimmed = raw.trim_ascii_start();
+            let lead = raw.len().checked_sub(trimmed.len()).ok_or(Why::HeaderLine)?;
+            let v0 = colon.checked_add(1).and_then(|n| n.checked_add(lead)).ok_or(Why::HeaderLine)?;
+            let v1 = v0.checked_add(trimmed.trim_ascii_end().len()).ok_or(Why::HeaderLine)?;
             self.fields
                 .try_push(Field {
-                    name: (field_offset(start)?, field_offset(start + colon)?),
+                    name: (field_offset(start)?, field_offset(colon)?),
                     value: (field_offset(v0)?, field_offset(v1)?),
                 })
                 .map_err(|refused| Why::Alloc(refused.why))?;
@@ -613,7 +644,7 @@ impl<A: Allocator> Response<A> {
         let (framing, length) = self.framing(version, status)?;
         if status < 200 {
             // An interim response: the real one follows.
-            self.interim_bytes += self.head.len();
+            self.interim_bytes = self.interim_bytes.checked_add(self.head.len()).ok_or(Why::HeadOver { most })?;
             self.head.clear();
             self.fields.clear();
             self.state = State::Head { line_start: 0 };
@@ -640,7 +671,8 @@ impl<A: Allocator> Response<A> {
         let mut coding: Option<&[u8]> = None;
         let mut length: Option<u64> = None;
         let mut seen = Singletons::default();
-        for (name, value) in self.headers() {
+        for field in self.fields.iter() {
+            let (name, value) = field.parts(&self.head).ok_or(Why::HeaderLine)?;
             if name.eq_ignore_ascii_case(b"transfer-encoding") {
                 if coding.is_some() {
                     return Err(Why::TransferEncoding);
@@ -696,27 +728,30 @@ fn read_line<A: Allocator>(
     over: Why,
     malformed: Why,
 ) -> Result<bool, Why> {
-    let input = &input[*at..];
-    let room = limit - buf.len();
+    let input = input.get(*at..).ok_or(malformed)?;
+    let room = limit.checked_sub(buf.len()).ok_or(over)?;
     let mut cr = buf.last() == Some(&b'\r');
-    for (i, &byte) in input[..input.len().min(room)].iter().enumerate() {
+    for (i, &byte) in input.iter().take(room).enumerate() {
         if cr != (byte == b'\n') {
-            *at += i;
+            *at = at.checked_add(i).ok_or(over)?;
             return Err(malformed);
         }
         if cr {
-            buf.try_extend_from_slice(&input[..=i]).map_err(Why::Alloc)?;
-            *at += i + 1;
+            let line = input.get(..=i).ok_or(malformed)?;
+            let end = at.checked_add(line.len()).ok_or(over)?;
+            buf.try_extend_from_slice(line).map_err(Why::Alloc)?;
+            *at = end;
             return Ok(true);
         }
         cr = byte == b'\r';
     }
     if input.len() > room {
-        *at += room;
+        *at = at.checked_add(room).ok_or(over)?;
         return Err(over);
     }
+    let end = at.checked_add(input.len()).ok_or(over)?;
     buf.try_extend_from_slice(input).map_err(Why::Alloc)?;
-    *at += input.len();
+    *at = end;
     Ok(false)
 }
 
@@ -726,8 +761,8 @@ pub(crate) fn field_byte(byte: u8) -> bool {
 
 fn field_parts(line: &[u8]) -> Result<(&[u8], &[u8]), Why> {
     let colon = line.iter().position(|&b| b == b':').ok_or(Why::HeaderLine)?;
-    let name = &line[..colon];
-    let raw = &line[colon + 1..];
+    let name = line.get(..colon).ok_or(Why::HeaderLine)?;
+    let raw = line.get(colon..).and_then(|s| s.strip_prefix(b":")).ok_or(Why::HeaderLine)?;
     if !core::str::from_utf8(name).is_ok_and(is_token) || !raw.iter().copied().all(field_byte) {
         return Err(Why::HeaderLine);
     }
@@ -743,10 +778,10 @@ fn skip_ows(mut rest: &[u8]) -> &[u8] {
 
 fn after_token(rest: &[u8]) -> Result<&[u8], Why> {
     let end = rest.iter().position(|&b| matches!(b, b';' | b'=' | b' ' | b'\t')).unwrap_or(rest.len());
-    if !core::str::from_utf8(&rest[..end]).is_ok_and(is_token) {
+    if !core::str::from_utf8(rest.get(..end).ok_or(Why::ChunkSize)?).is_ok_and(is_token) {
         return Err(Why::ChunkSize);
     }
-    Ok(&rest[end..])
+    rest.get(end..).ok_or(Why::ChunkSize)
 }
 
 /// RFC 9112 §7.1.1 permits whitespace around separators, not after the last extension.
@@ -790,16 +825,15 @@ fn chunk_size(line: &[u8]) -> Result<u64, Why> {
 /// `HTTP/1.x NNN reason`: the version, and the status.
 fn status_line(line: &[u8]) -> Result<(Version, u16), Why> {
     let rest = line.strip_prefix(b"HTTP/1.").ok_or(Why::StatusLine)?;
-    match rest {
-        [minor @ (b'0' | b'1'), b' ', a @ b'1'..=b'5', b, c, b' ', tail @ ..] => {
-            if !b.is_ascii_digit() || !c.is_ascii_digit() || !tail.iter().copied().all(field_byte) {
-                return Err(Why::StatusLine);
-            }
-            let version = if *minor == b'1' { Version::Http11 } else { Version::Http10 };
-            Ok((version, u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0')))
-        }
-        _ => Err(Why::StatusLine),
+    let [minor @ (b'0' | b'1'), b' ', a @ b'1'..=b'5', b, c, b' ', tail @ ..] = rest else {
+        return Err(Why::StatusLine);
+    };
+    let code = digits(&[*a, *b, *c]).ok_or(Why::StatusLine)?;
+    if !tail.iter().copied().all(field_byte) {
+        return Err(Why::StatusLine);
     }
+    let version = if *minor == b'1' { Version::Http11 } else { Version::Http10 };
+    Ok((version, u16::try_from(code).map_err(|_| Why::StatusLine)?))
 }
 
 /// Decimal digits only, including all representable 20-digit lengths.
@@ -812,7 +846,7 @@ fn digits(value: &[u8]) -> Option<u64> {
         if !byte.is_ascii_digit() {
             return None;
         }
-        n = n.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+        n = n.checked_mul(10)?.checked_add(u64::from(byte.checked_sub(b'0')?))?;
     }
     Some(n)
 }
@@ -822,15 +856,11 @@ fn content_range(value: &[u8]) -> Option<ContentRange> {
     if !value.get(..6)?.eq_ignore_ascii_case(b"bytes ") {
         return None;
     }
-    let rest = &value[6..];
-    let dash = rest.iter().position(|&b| b == b'-')?;
-    let slash = rest.iter().position(|&b| b == b'/')?;
-    if slash < dash {
-        return None;
-    }
-    let first = digits(&rest[..dash])?;
-    let last = digits(&rest[dash + 1..slash])?;
-    let complete = match &rest[slash + 1..] {
+    let mut parts = value.get(6..)?.splitn(2, |&b| b == b'/');
+    let mut span = parts.next()?.splitn(2, |&b| b == b'-');
+    let first = digits(span.next()?)?;
+    let last = digits(span.next()?)?;
+    let complete = match parts.next()? {
         b"*" => None,
         n => Some(digits(n)?),
     };

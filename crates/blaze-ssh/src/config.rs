@@ -2,9 +2,9 @@
 //! and effective host resolver (`Host`, `HostName`, `User`, `Port`, `IdentityFile`, `ProxyJump`,
 //! `ProxyCommand`, `ForwardAgent`, `Include`).
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 
-use crate::{Guarded, List, Text};
+use crate::{Guarded, List, MAX_LINE_BYTES, Text};
 
 /// Explicit bounds for parsing untrusted OpenSSH config files (rule `bounded-progress`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub struct ConfigLimits {
 
 impl ConfigLimits {
     pub const SHIPPED: Self = Self {
-        max_file_bytes: 1 << 20, // 1 MiB
+        max_file_bytes: 1_048_576, // 1 MiB
         max_include_depth: 8,
         max_files: 64,
         max_blocks: 4096,
@@ -112,13 +112,17 @@ pub struct SshConfig<'a> {
 
 impl<'a> SshConfig<'a> {
     /// Resolve effective OpenSSH parameters for `alias` (first matching directive wins per OpenSSH).
+    /// Allocation refusal or an overlong alias yields an empty alias and no resolved fields.
     pub fn resolve(&self, alias: &str) -> ResolvedHost<'a> using alloc: Alloc<'a> {
-        self.resolve_fields(alias, true)
+        match self.resolve_fields(alias, true) {
+            Ok(host) => host,
+            Err(_) => Self::unresolved(),
+        }
     }
 
-    fn resolve_fields(&self, alias: &str, full: bool) -> ResolvedHost<'a> using alloc: Alloc<'a> {
-        let mut out = ResolvedHost {
-            alias: Text::from_str(alias),
+    fn unresolved() -> ResolvedHost<'a> using alloc: Alloc<'a> {
+        ResolvedHost {
+            alias: Text::guard(blaze_own::cap::String::new()),
             hostname: None,
             user: None,
             port: None,
@@ -126,9 +130,18 @@ impl<'a> SshConfig<'a> {
             proxy_jump: None,
             proxy_command: None,
             forward_agent: None,
-        };
-        if alias.len() > MAX_HOST_BYTES || !valid_atom(alias, false) {
-            return out;
+        }
+    }
+
+    fn resolve_fields(&self, alias: &str, full: bool) -> Result<ResolvedHost<'a>, AllocFailure>
+    using alloc: Alloc<'a> {
+        let mut out = Self::unresolved();
+        if alias.len() > MAX_HOST_BYTES {
+            return Ok(out);
+        }
+        out.alias = Text::try_from_str(alias)?;
+        if !valid_atom(alias, false) {
+            return Ok(out);
         }
         for blk in self.blocks.iter() {
             if !blk.matches(alias) {
@@ -136,12 +149,12 @@ impl<'a> SshConfig<'a> {
             }
             if out.hostname.is_none() {
                 if let Some(h) = &blk.hostname {
-                    out.hostname = expand_host_tokens(h.as_str(), alias);
+                    out.hostname = expand_host_tokens(h.as_str(), alias)?;
                 }
             }
             if out.user.is_none() {
                 if let Some(u) = &blk.user {
-                    out.user = Some(Text::from_str(u.as_str()));
+                    out.user = Some(Text::try_from_str(u.as_str())?);
                 }
             }
             if out.port.is_none() {
@@ -149,71 +162,88 @@ impl<'a> SshConfig<'a> {
             }
             if full {
                 for id in blk.identity_files.iter() {
-                    out.identity_files.push(Text::from_str(id.as_str()));
+                    out.identity_files.try_push(Text::try_from_str(id.as_str())?)?;
                 }
             }
             if out.proxy_jump.is_none() && out.proxy_command.is_none() {
                 if let Some(pj) = &blk.proxy_jump {
-                    out.proxy_jump = Some(Text::from_str(pj.as_str()));
+                    out.proxy_jump = Some(Text::try_from_str(pj.as_str())?);
                 } else if let Some(pc) = &blk.proxy_command {
-                    out.proxy_command = Some(Text::from_str(pc.as_str()));
+                    out.proxy_command = Some(Text::try_from_str(pc.as_str())?);
                 }
             }
             if out.forward_agent.is_none() {
                 out.forward_agent = blk.forward_agent;
             }
         }
-        out
+        Ok(out)
     }
 
     /// Enumerate all concrete (non-wildcard, non-negated) host aliases defined across stanzas,
     /// each paired with its resolved `HostName`/`User`/`Port`/`ProxyJump`.
+    /// Allocation refusal discards the partial list.
     pub fn list_hosts(&self, limit: usize, alloc: Alloc<'a>) -> List<'a, HostSummary<'a>> {
-        let mut out = with alloc = alloc { List::new() };
-        let mut seen = with alloc = alloc { Guarded::guard(blaze_own::cap::BTreeSet::new()) };
+        with alloc = alloc {
+            match self.try_list_hosts(limit) {
+                Ok(hosts) => hosts,
+                Err(_) => List::new(),
+            }
+        }
+    }
+
+    fn try_list_hosts(&self, limit: usize) -> Result<List<'a, HostSummary<'a>>, AllocFailure>
+    using alloc: Alloc<'a> {
+        let mut out = List::new();
+        let mut seen = Guarded::guard(blaze_own::cap::BTreeSet::new());
         for blk in self.blocks.iter() {
             for pat in blk.patterns.iter() {
                 if out.len() >= limit {
-                    return out;
+                    return Ok(out);
                 }
                 let raw = pat.pattern.as_str();
                 if pat.negated || raw.is_empty() || raw.contains('*') || raw.contains('?') {
                     continue;
                 }
-                let fresh = with alloc = alloc { seen.data_mut().insert(raw) };
+                let fresh = seen.data_mut().try_insert(raw).map_err(|e| e.why)?;
                 if !fresh {
                     continue;
                 }
-                let resolved = with alloc = alloc { self.resolve_fields(raw, false) };
-                out.push(HostSummary {
+                let resolved = self.resolve_fields(raw, false)?;
+                out.try_push(HostSummary {
                     alias: resolved.alias,
                     hostname: resolved.hostname,
                     user: resolved.user,
                     port: resolved.port,
                     proxy_jump: resolved.proxy_jump,
-                });
+                })?;
             }
         }
-        out
+        Ok(out)
     }
 }
 
 /// Parse a single OpenSSH config text buffer in-place (sans-IO, zero panics).
-/// Reject the entire file on control characters or lines over 64 KiB so a
+/// Reject the entire file on allocation refusal, control characters or lines over 64 KiB so a
 /// skipped stanza header cannot change the scope of later directives.
 pub fn parse_config<'a>(text: &str, limits: ConfigLimits, alloc: Alloc<'a>) -> SshConfig<'a> {
-    with alloc = alloc { parse(text, limits) }
+    with alloc = alloc {
+        match parse(text, limits) {
+            Ok(config) => config,
+            Err(_) => SshConfig { blocks: List::new(), includes: List::new() },
+        }
+    }
 }
 
-fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: Alloc<'a> {
+fn parse<'a>(text: &str, limits: ConfigLimits) -> Result<SshConfig<'a>, AllocFailure>
+using alloc: Alloc<'a> {
     let mut blocks = List::new();
     let mut includes = List::new();
     if limits.max_files == 0 || text.len() > limits.max_file_bytes
         || text.lines().any(|line| {
-            line.len() > 64 * 1024 || line.chars().any(|c| c.is_control() && c != '\t')
+            line.len() > MAX_LINE_BYTES || line.chars().any(|c| c.is_control() && c != '\t')
         })
     {
-        return SshConfig { blocks, includes };
+        return Ok(SshConfig { blocks, includes });
     }
 
     // Directives before any `Host` line apply globally (equivalent to `Host *`).
@@ -231,18 +261,19 @@ fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: All
         if key_raw.eq_ignore_ascii_case("include") {
             // A detached fragment cannot inherit conditional Host or Match scope.
             if in_match_block || current.as_ref().is_some_and(|blk| {
-                blk.patterns.len() != 1 || blk.patterns[0].negated
-                    || blk.patterns[0].pattern.as_str() != "*"
+                blk.patterns.len() != 1 || !blk.patterns.first().is_some_and(|pat| {
+                    !pat.negated && pat.pattern.as_str() == "*"
+                })
             }) {
                 continue;
             }
-            for tok in split_ssh_tokens(val_raw).iter() {
+            for tok in split_ssh_tokens(val_raw)?.iter() {
                 let path = tok.as_str();
                 if includes.len() < usize::from(limits.max_files)
                     && !path.contains('\\') && !path.split('/').any(|part| part == "..")
                     && !path.starts_with('-') && path.len() <= 4096
                 {
-                    includes.push(Text::from_str(tok.as_str()));
+                    includes.try_push(Text::try_from_str(tok.as_str())?)?;
                 }
             }
             continue;
@@ -250,7 +281,7 @@ fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: All
         if key_raw.eq_ignore_ascii_case("host") || key_raw.eq_ignore_ascii_case("match") {
             if let Some(prev) = current.take() {
                 if blocks.len() < limits.max_blocks {
-                    blocks.push(prev);
+                    blocks.try_push(prev)?;
                 }
             }
             in_match_block = key_raw.eq_ignore_ascii_case("match") || blocks.len() >= limits.max_blocks;
@@ -258,26 +289,17 @@ fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: All
                 continue;
             }
             let mut blk = HostBlock::new();
-            for tok in split_ssh_tokens(val_raw).iter() {
+            for tok in split_ssh_tokens(val_raw)?.iter() {
                 let s = tok.as_str();
                 let pattern = s.strip_prefix('!').unwrap_or(s);
                 if !valid_atom(pattern, true) || pattern.len() > MAX_HOST_BYTES {
                     in_match_block = true;
                     break;
                 }
-                if let Some(rest) = s.strip_prefix('!') {
-                    if !rest.is_empty() {
-                        blk.patterns.push(HostPattern {
-                            negated: true,
-                            pattern: Text::from_str(rest),
-                        });
-                    }
-                } else if !s.is_empty() {
-                    blk.patterns.push(HostPattern {
-                        negated: false,
-                        pattern: Text::from_str(s),
-                    });
-                }
+                blk.patterns.try_push(HostPattern {
+                    negated: s.starts_with('!'),
+                    pattern: Text::try_from_str(pattern)?,
+                })?;
             }
             if !in_match_block {
                 current = Some(blk);
@@ -287,14 +309,17 @@ fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: All
         if in_match_block {
             continue;
         }
-        let blk = current.get_or_insert_with(|| {
-            let mut global = HostBlock::new();
-            global.patterns.push(HostPattern {
-                negated: false,
-                pattern: Text::from_str("*"),
-            });
-            global
-        });
+        let blk = match &mut current {
+            Some(blk) => blk,
+            slot @ None => {
+                let mut global = HostBlock::new();
+                global.patterns.try_push(HostPattern {
+                    negated: false,
+                    pattern: Text::try_from_str("*")?,
+                })?;
+                slot.insert(global)
+            }
+        };
         let val = unquote(val_raw.trim());
         if val.is_empty() || val.chars().any(char::is_control) {
             continue;
@@ -308,25 +333,26 @@ fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: All
         }
         if key_raw.eq_ignore_ascii_case("hostname") {
             if blk.hostname.is_none() && val.len() <= MAX_HOST_BYTES {
-                blk.hostname = Some(Text::from_str(val));
+                blk.hostname = Some(Text::try_from_str(val)?);
             }
         } else if key_raw.eq_ignore_ascii_case("user") {
             if blk.user.is_none() {
-                blk.user = Some(Text::from_str(val));
+                blk.user = Some(Text::try_from_str(val)?);
             }
         } else if key_raw.eq_ignore_ascii_case("port") {
             if blk.port.is_none() {
                 blk.port = parse_port(val);
             }
         } else if key_raw.eq_ignore_ascii_case("identityfile") {
-            blk.identity_files.push(Text::from_str(val));
+            // Each retained identity consumes at least one byte of the checked file.
+            blk.identity_files.try_push(Text::try_from_str(val)?)?;
         } else if key_raw.eq_ignore_ascii_case("proxyjump") {
             if blk.proxy_jump.is_none() && blk.proxy_command.is_none() {
-                blk.proxy_jump = Some(Text::from_str(val));
+                blk.proxy_jump = Some(Text::try_from_str(val)?);
             }
         } else if key_raw.eq_ignore_ascii_case("proxycommand") {
             if blk.proxy_command.is_none() && blk.proxy_jump.is_none() {
-                blk.proxy_command = Some(Text::from_str(val));
+                blk.proxy_command = Some(Text::try_from_str(val)?);
             }
         } else if key_raw.eq_ignore_ascii_case("forwardagent") && blk.forward_agent.is_none() {
             if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") {
@@ -339,15 +365,16 @@ fn parse<'a>(text: &str, limits: ConfigLimits) -> SshConfig<'a> using alloc: All
 
     if let Some(last) = current {
         if blocks.len() < limits.max_blocks {
-            blocks.push(last);
+            blocks.try_push(last)?;
         }
     }
 
-    SshConfig { blocks, includes }
+    Ok(SshConfig { blocks, includes })
 }
 
 /// Sans-IO multi-file OpenSSH config loader supporting recursive `Include` directives with
 /// strict depth & file count caps (rule `sans-io-cores`, `bounded-progress`).
+/// Allocation refusal clears the loader and the next result is an empty configuration.
 pub struct ConfigLoader<'a> {
     limits: ConfigLimits,
     queue: List<'a, (Text<'a>, u8)>,
@@ -369,75 +396,121 @@ pub enum LoadStep<'a> {
 
 impl<'a> ConfigLoader<'a> {
     pub fn new(root_text: &str, limits: ConfigLimits, alloc: Alloc<'a>) -> Self {
-        let parsed = parse_config(root_text, limits, alloc);
-        let queue = with alloc = alloc {
-            let mut queue = List::new();
-            for inc in parsed.includes.iter() {
-                queue.push((Text::from_str(inc.as_str()), 1));
+        with alloc = alloc {
+            match Self::try_new(root_text, limits) {
+                Ok(loader) => loader,
+                Err(_) => Self::empty(limits),
             }
-            queue
-        };
-        Self {
-            limits,
-            queue,
-            pending: None,
-            requests_left: limits.max_files.saturating_sub(1),
-            files_loaded: 1,
-            blocks: parsed.blocks,
-            includes: parsed.includes,
         }
     }
 
+    fn empty(limits: ConfigLimits) -> Self using alloc: Alloc<'a> {
+        Self {
+            limits,
+            queue: List::new(),
+            pending: None,
+            requests_left: 0,
+            files_loaded: 0,
+            blocks: List::new(),
+            includes: List::new(),
+        }
+    }
+
+    fn try_new(root_text: &str, limits: ConfigLimits) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'a> {
+        let parsed = parse(root_text, limits)?;
+        let requests_left = limits.max_files.saturating_sub(1);
+        let queue = {
+            let mut queue = List::new();
+            if limits.max_include_depth > 0 {
+                // poll pops from the back. Keep the last requests when the root fills the cap.
+                let skip = parsed.includes.len().saturating_sub(usize::from(requests_left));
+                for inc in parsed.includes.iter().skip(skip) {
+                    queue.try_push((Text::try_from_str(inc.as_str())?, 1))?;
+                }
+            }
+            queue
+        };
+        Ok(Self {
+            limits,
+            queue,
+            pending: None,
+            requests_left,
+            files_loaded: 1,
+            blocks: parsed.blocks,
+            includes: parsed.includes,
+        })
+    }
+
     pub fn poll(&mut self) -> LoadStep<'a> {
+        with alloc = self.queue.alloc() {
+            match self.try_poll() {
+                Ok(step) => step,
+                Err(_) => {
+                    *self = Self::empty(self.limits);
+                    LoadStep::Done(SshConfig { blocks: List::new(), includes: List::new() })
+                }
+            }
+        }
+    }
+
+    fn try_poll(&mut self) -> Result<LoadStep<'a>, AllocFailure> using alloc: Alloc<'a> {
         if let Some((pattern, _depth)) = &self.pending {
-            let saved = with alloc = self.queue.alloc() { Text::from_str(pattern.as_str()) };
-            return LoadStep::NeedInclude(saved);
+            let saved = Text::try_from_str(pattern.as_str())?;
+            return Ok(LoadStep::NeedInclude(saved));
         }
         while let Some((pattern, depth)) = self.queue.data_mut().pop() {
             if self.requests_left > 0 && depth <= self.limits.max_include_depth
                 && self.files_loaded < self.limits.max_files
             {
-                self.requests_left -= 1;
-                let saved = with alloc = self.queue.alloc() { Text::from_str(pattern.as_str()) };
+                self.requests_left = self.requests_left.saturating_sub(1);
+                let saved = Text::try_from_str(pattern.as_str())?;
                 self.pending = Some((saved, depth));
-                return LoadStep::NeedInclude(pattern);
+                return Ok(LoadStep::NeedInclude(pattern));
             }
         }
-        with alloc = self.queue.alloc() {
-            LoadStep::Done(SshConfig {
-                blocks: core::mem::replace(&mut self.blocks, List::new()),
-                includes: core::mem::replace(&mut self.includes, List::new()),
-            })
-        }
+        Ok(LoadStep::Done(SshConfig {
+            blocks: core::mem::replace(&mut self.blocks, List::new()),
+            includes: core::mem::replace(&mut self.includes, List::new()),
+        }))
     }
 
     /// Supply one batch per request. Only the loader determines nesting depth.
     pub fn feed_files(&mut self, contents: &[&str], next_depth: u8) {
         let _ = next_depth;
-        let Some((_pattern, depth)) = self.pending.take() else { return };
-        let alloc = self.queue.alloc();
+        with alloc = self.queue.alloc() {
+            if self.try_feed(contents).is_err() {
+                *self = Self::empty(self.limits);
+            }
+        }
+    }
+
+    fn try_feed(&mut self, contents: &[&str]) -> Result<(), AllocFailure> using alloc: Alloc<'a> {
+        let Some((_pattern, depth)) = self.pending.take() else { return Ok(()) };
         for &text in contents {
             if self.files_loaded >= self.limits.max_files {
                 break;
             }
             self.files_loaded = self.files_loaded.saturating_add(1);
-            let mut parsed = parse_config(text, self.limits, alloc);
+            let mut parsed = parse(text, self.limits)?;
             // Move the bounded prefix in source order without shifting each remaining block.
             let blocks = parsed.blocks.data_mut();
             blocks.truncate(self.limits.max_blocks.saturating_sub(self.blocks.len()));
             blocks.reverse();
             while let Some(blk) = blocks.pop() {
-                self.blocks.push(blk);
+                self.blocks.try_push(blk)?;
             }
-            if depth < self.limits.max_include_depth {
+            let child = depth.checked_add(1).filter(|d| *d <= self.limits.max_include_depth);
+            if let Some(child_depth) = child {
                 let includes = parsed.includes.data_mut();
                 includes.truncate(usize::from(self.requests_left).saturating_sub(self.queue.len()));
                 includes.reverse();
                 while let Some(inc) = includes.pop() {
-                    self.queue.push((inc, depth + 1));
+                    self.queue.try_push((inc, child_depth))?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -485,64 +558,55 @@ pub(crate) fn parse_port(value: &str) -> Option<u16> {
     }
 }
 
-fn expand_host_tokens<'a>(raw: &str, alias: &str) -> Option<Text<'a>> using alloc: Alloc<'a> {
+fn expand_host_tokens<'a>(raw: &str, alias: &str) -> Result<Option<Text<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
     if raw.len() > MAX_HOST_BYTES {
-        return None;
+        return Ok(None);
     }
     if !raw.contains('%') {
-        return Some(Text::from_str(raw));
+        return Text::try_from_str(raw).map(Some);
     }
-    let mut out = Text::from_str("");
-    let mut chars = raw.chars();
+    let mut out = Text::guard(blaze_own::cap::String::new());
+    let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '%' {
-            match chars.next() {
-                Some('h') => {
-                    if alias.len() > MAX_HOST_BYTES - out.len() {
-                        return None;
-                    }
-                    out.data_mut().push_str(alias);
-                }
-                Some('%') => out.data_mut().push('%'),
-                Some(other) => {
-                    out.data_mut().push('%');
-                    out.data_mut().push(other);
-                }
-                None => out.data_mut().push('%'),
+        let remaining = MAX_HOST_BYTES.saturating_sub(out.len());
+        if c == '%' && chars.peek() == Some(&'h') {
+            if alias.len() > remaining {
+                return Ok(None);
             }
+            let _ = chars.next();
+            out.data_mut().try_push_str(alias)?;
         } else {
-            out.data_mut().push(c);
-        }
-        if out.len() > MAX_HOST_BYTES {
-            return None;
+            if c.len_utf8() > remaining {
+                return Ok(None);
+            }
+            if c == '%' && chars.peek() == Some(&'%') {
+                let _ = chars.next();
+            }
+            out.data_mut().try_push(c)?;
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn strip_comment(line: &str) -> &str {
     let mut in_quotes = false;
-    for (idx, b) in line.bytes().enumerate() {
-        if b == b'"' {
+    let comment = line.split_once(|c: char| {
+        if c == '"' {
             in_quotes = !in_quotes;
-        } else if b == b'#' && !in_quotes {
-            return &line[..idx];
         }
-    }
-    line
+        c == '#' && !in_quotes
+    });
+    comment.map_or(line, |(prefix, _)| prefix)
 }
 
 fn split_directive(line: &str) -> Option<(&str, &str)> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-        i += 1;
-    }
+    let i = line.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(line.len());
     if i == 0 {
         return None;
     }
-    let key = &line[..i];
-    let mut rest = line[i..].trim_start();
+    let key = line.get(..i)?;
+    let mut rest = line.get(i..)?.trim_start();
     if let Some(after_eq) = rest.strip_prefix('=') {
         rest = after_eq.trim_start();
     }
@@ -550,33 +614,35 @@ fn split_directive(line: &str) -> Option<(&str, &str)> {
 }
 
 fn unquote(s: &str) -> &str {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    }
+    s.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(s)
 }
 
-fn split_ssh_tokens<'a>(raw: &str) -> List<'a, Text<'a>> using alloc: Alloc<'a> {
+fn split_ssh_tokens<'a>(raw: &str) -> Result<List<'a, Text<'a>>, AllocFailure>
+using alloc: Alloc<'a> {
     let mut out = List::new();
-    let mut cur = Text::from_str("");
+    // Each token is nonempty and consumes disjoint input, bounding both count and bytes.
+    if raw.len() > MAX_LINE_BYTES {
+        return Ok(out);
+    }
+    let mut cur = Text::guard(blaze_own::cap::String::new());
     let mut in_quotes = false;
     for ch in raw.chars() {
         if ch == '"' {
             in_quotes = !in_quotes;
         } else if ch.is_whitespace() && !in_quotes {
             if !cur.is_empty() {
-                out.push(core::mem::replace(&mut cur, Text::from_str("")));
+                let empty = Text::guard(blaze_own::cap::String::new());
+                out.try_push(core::mem::replace(&mut cur, empty))?;
             }
         } else {
-            cur.data_mut().push(ch);
+            cur.data_mut().try_push(ch)?;
         }
     }
     if in_quotes {
-        return List::new();
+        return Ok(List::new());
     }
     if !cur.is_empty() {
-        out.push(cur);
+        out.try_push(cur)?;
     }
-    out
+    Ok(out)
 }

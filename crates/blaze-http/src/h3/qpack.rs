@@ -238,13 +238,13 @@ enum Text<'b> {
 }
 
 impl<'b> Text<'b> {
-    fn of<'s>(self, decoded: &'s str) -> &'s str
+    fn of<'s>(self, decoded: &'s str) -> Option<&'s str>
     where
         'b: 's,
     {
         match self {
-            Text::Borrowed(text) => text,
-            Text::Decoded { at, len } => &decoded[at..at + len],
+            Text::Borrowed(text) => Some(text),
+            Text::Decoded { at, len } => decoded.get(at..at.checked_add(len)?),
         }
     }
 }
@@ -264,7 +264,10 @@ impl<'b, A: Allocator> Section<'b, A> {
     /// Each field, as (name, value), in order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         let decoded = self.decoded.as_str();
-        self.lines.iter().map(move |&(name, value)| (name.of(decoded), value.of(decoded)))
+        // decode validates both ranges before storing a line. The text is immutable here.
+        self.lines.iter().map_while(move |&(name, value)| {
+            Some((name.of(decoded)?, value.of(decoded)?))
+        })
     }
 
     /// The value of the first field named `name`.
@@ -285,7 +288,8 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
     block: &'b [u8],
     alloc: A,
 ) -> Result<Section<'b, A>, QpackError> {
-    if block.len() as u64 > MOST_FRAME {
+    let limit = usize::try_from(MOST_FRAME).map_err(|_| QpackError::SectionTooLarge)?;
+    if block.len() > limit {
         return Err(QpackError::SectionTooLarge);
     }
     let mut at = 0;
@@ -298,7 +302,7 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
     if sign != 0 {
         return Err(QpackError::NegativeBase);
     }
-    let mut remaining = MOST_FRAME;
+    let mut remaining = limit;
     let mut strings = Strings {
         block,
         // A Huffman string's bytes before they are checked as UTF-8: reused for each.
@@ -311,7 +315,7 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
         if line == MOST_FIELDS {
             return Err(QpackError::TooManyFields);
         }
-        let first = block[at];
+        let first = *block.get(at).ok_or(QpackError::CutInteger)?;
         let field = if first & 0b1000_0000 != 0 {
             if first & 0b0100_0000 == 0 {
                 return Err(QpackError::Dynamic(DynamicRef::IndexedLine));
@@ -329,7 +333,8 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
             (Text::Borrowed(name), value)
         } else if first & 0b0010_0000 != 0 {
             let name = strings.get(&mut at, 3, line)?;
-            if name.of(&strings.decoded).bytes().any(|it| it.is_ascii_uppercase()) {
+            let text = name.of(&strings.decoded).ok_or(QpackError::NotUtf8 { line })?;
+            if text.bytes().any(|it| it.is_ascii_uppercase()) {
                 return Err(QpackError::UppercaseName { line });
             }
             let value = strings.get(&mut at, 7, line)?;
@@ -338,11 +343,12 @@ pub(crate) fn decode<'b, A: Allocator + Clone>(
             return Err(QpackError::Dynamic(DynamicRef::PostBase));
         };
         // RFC 9114 §4.2.2 counts both decoded strings and 32 bytes per field.
-        // String sizes are bounded by the frame and Huffman's 8/5 expansion.
-        let name_len = field.0.of(&strings.decoded).len() as u64;
-        let value_len = field.1.of(&strings.decoded).len() as u64;
+        let name = field.0.of(&strings.decoded).ok_or(QpackError::NotUtf8 { line })?;
+        let value = field.1.of(&strings.decoded).ok_or(QpackError::NotUtf8 { line })?;
         remaining = remaining
-            .checked_sub(32 + name_len + value_len)
+            .checked_sub(32)
+            .and_then(|left| left.checked_sub(name.len()))
+            .and_then(|left| left.checked_sub(value.len()))
             .ok_or(QpackError::SectionTooLarge)?;
         lines.push(field);
     }
@@ -357,18 +363,21 @@ fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
 /// Appends `value` as an integer with an `n`-bit prefix (RFC 7541, 5.1), `flags` in the
 /// first byte's high bits.
 fn put_int<A: Allocator>(out: &mut Vec<u8, A>, n: u32, flags: u8, value: u64) {
-    let most = (1u64 << n) - 1;
-    if value < most {
-        out.push(flags | value as u8);
+    // A full byte prefix has no flag bits.
+    let most = !u8::MAX.checked_shl(n).unwrap_or(0);
+    let Some(mut rest) = value.checked_sub(u64::from(most)) else {
+        let [low, ..] = value.to_le_bytes();
+        out.push(flags | low);
         return;
-    }
-    out.push(flags | most as u8);
-    let mut rest = value - most;
+    };
+    out.push(flags | most);
     while rest >= 0x80 {
-        out.push(((rest & 0x7f) as u8) | 0x80);
-        rest >>= 7;
+        let [low, ..] = rest.to_le_bytes();
+        out.push(low | 0x80);
+        rest = rest.saturating_div(128);
     }
-    out.push(rest as u8);
+    let [low, ..] = rest.to_le_bytes();
+    out.push(low);
 }
 
 /// A string with a 7-bit length prefix and no Huffman.
@@ -380,9 +389,9 @@ fn put_string<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
 /// The integer with an `n`-bit prefix at `*at`, and its first byte's bits above the prefix.
 fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError> {
     let first = *block.get(*at).ok_or(QpackError::CutInteger)?;
-    *at += 1;
-    let most = (1u64 << n) - 1;
-    let flags = if n == 8 { 0 } else { first >> n };
+    *at = at.checked_add(1).ok_or(QpackError::CutInteger)?;
+    let most = u64::from(!u8::MAX.checked_shl(n).unwrap_or(0));
+    let flags = first.checked_shr(n).unwrap_or(0);
     let mut value = u64::from(first) & most;
     if value < most {
         return Ok((flags, value));
@@ -390,18 +399,19 @@ fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError
     let mut shift = 0u32;
     loop {
         let byte = *block.get(*at).ok_or(QpackError::CutInteger)?;
-        *at += 1;
+        *at = at.checked_add(1).ok_or(QpackError::CutInteger)?;
         // The tenth group has room for one payload bit and no continuation.
         if shift == 63 && byte > 1 {
             return Err(QpackError::IntegerPast64Bits);
         }
-        value = value
-            .checked_add(u64::from(byte & 0x7f) << shift)
+        let group = u64::from(byte & 0x7f)
+            .checked_shl(shift)
             .ok_or(QpackError::IntegerPast64Bits)?;
-        shift += 7;
+        value = value.checked_add(group).ok_or(QpackError::IntegerPast64Bits)?;
         if byte & 0x80 == 0 {
             return Ok((flags, value));
         }
+        shift = shift.checked_add(7).ok_or(QpackError::IntegerPast64Bits)?;
     }
 }
 
@@ -421,21 +431,22 @@ impl<'b, A: Allocator> Strings<'b, A> {
         let block = self.block;
         let (flags, len) = get_int(block, at, n)?;
         let size = usize::try_from(len).map_err(|_| QpackError::StringPastSection { len })?;
-        let end = at.checked_add(size)
-            .filter(|&it| it <= block.len())
-            .ok_or(QpackError::StringPastSection { len })?;
-        let raw = &block[*at..end];
+        let end = at.checked_add(size).ok_or(QpackError::StringPastSection { len })?;
+        let raw = block.get(*at..end).ok_or(QpackError::StringPastSection { len })?;
         *at = end;
         if flags & 1 == 0 {
             return str::from_utf8(raw).map(Text::Borrowed).map_err(|_| QpackError::NotUtf8 { line });
         }
         self.scratch.clear();
-        // A Huffman code is at least 5 bits a byte: at most 8/5 of its input.
-        self.scratch.reserve(raw.len() * 8 / 5 + 1);
+        // Each symbol takes at least five bits. Grow scratch only for emitted symbols.
         huffman::decode(raw, &mut self.scratch).map_err(QpackError::Huffman)?;
         let text =
             str::from_utf8(self.scratch.as_slice()).map_err(|_| QpackError::NotUtf8 { line })?;
         let start = self.decoded.len();
+        let limit = usize::try_from(MOST_FRAME).map_err(|_| QpackError::SectionTooLarge)?;
+        if text.len() > limit.saturating_sub(start) {
+            return Err(QpackError::SectionTooLarge);
+        }
         self.decoded.push_str(text);
         Ok(Text::Decoded { at: start, len: text.len() })
     }

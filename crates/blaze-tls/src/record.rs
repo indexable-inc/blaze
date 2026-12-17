@@ -167,28 +167,25 @@ enum AeadEngine {
 }
 
 impl AeadEngine {
-    fn new(suite: CipherSuite, key_bytes: &[u8]) -> Self {
+    fn new(suite: CipherSuite, key_bytes: &[u8]) -> Option<Self> {
         match suite {
             CipherSuite::TlsAes128GcmSha256 => {
-                let mut k = [0u8; AES128_KEY_LEN];
-                k.copy_from_slice(&key_bytes[..AES128_KEY_LEN]);
+                let mut k = *key_bytes.first_chunk::<AES128_KEY_LEN>()?;
                 let engine = Self::Aes128(Aes128Gcm::new(k));
                 zeroize_bytes(&mut k);
-                engine
+                Some(engine)
             }
             CipherSuite::TlsAes256GcmSha384 => {
-                let mut k = [0u8; AES256_KEY_LEN];
-                k.copy_from_slice(&key_bytes[..AES256_KEY_LEN]);
+                let mut k = *key_bytes.first_chunk::<AES256_KEY_LEN>()?;
                 let engine = Self::Aes256(Aes256Gcm::new(k));
                 zeroize_bytes(&mut k);
-                engine
+                Some(engine)
             }
             CipherSuite::TlsChacha20Poly1305Sha256 => {
-                let mut k = [0u8; CHACHA20_KEY_LEN];
-                k.copy_from_slice(&key_bytes[..CHACHA20_KEY_LEN]);
+                let mut k = *key_bytes.first_chunk::<CHACHA20_KEY_LEN>()?;
                 let engine = Self::ChaCha20(ChaCha20Poly1305::new(k));
                 zeroize_bytes(&mut k);
-                engine
+                Some(engine)
             }
         }
     }
@@ -220,7 +217,7 @@ impl AeadEngine {
 /// Stateful per-direction TLS 1.3 record cipher (AEAD key + 12-byte static IV + 64-bit sequence
 /// counter). Zeroizes key and IV material on `Drop`.
 pub struct RecordCipher {
-    engine: AeadEngine,
+    engine: Option<AeadEngine>,
     iv: [u8; 12],
     seq: u64,
 }
@@ -236,6 +233,7 @@ impl RecordCipher {
     }
 
     /// Construct directly from raw key and IV bytes (useful for RFC test vectors).
+    /// A short key leaves the cipher unusable. Both record operations then fail.
     #[must_use]
     pub fn from_raw(suite: CipherSuite, key_bytes: &[u8], iv: [u8; 12]) -> Self {
         let engine = AeadEngine::new(suite, key_bytes);
@@ -243,16 +241,13 @@ impl RecordCipher {
     }
 
     /// Compute the RFC 8446 §5.3 per-record 96-bit nonce (`iv XOR padded_seq`).
-    fn next_nonce(&self) -> Result<[u8; 12], RecordError> {
-        if self.seq == u64::MAX {
-            return Err(RecordError::SequenceOverflow);
-        }
+    fn next_nonce(&self) -> Result<([u8; 12], u64), RecordError> {
+        let next_seq = self.seq.checked_add(1).ok_or(RecordError::SequenceOverflow)?;
         let mut nonce = self.iv;
-        let seq_be = self.seq.to_be_bytes();
-        for i in 0..8 {
-            nonce[4 + i] ^= seq_be[i];
+        for (byte, seq_byte) in nonce.iter_mut().skip(4).zip(self.seq.to_be_bytes()) {
+            *byte ^= seq_byte;
         }
-        Ok(nonce)
+        Ok((nonce, next_seq))
     }
 
     /// Encrypt one TLS 1.3 inner plaintext `(plaintext || content_type)` into a complete wire
@@ -268,13 +263,9 @@ impl RecordCipher {
         if plaintext.len() > cap {
             return Err(RecordError::OversizedPlaintext { len: plaintext.len(), max: cap });
         }
-        let inner_len = plaintext.len() + 1;
-        let ct_len = inner_len + AEAD_TAG_LEN;
-        let total_len = RECORD_HEADER_LEN + ct_len;
-        if out.len() < total_len {
-            return Err(RecordError::OutputBufferFull);
-        }
-
+        let inner_len = plaintext.len().checked_add(1).ok_or(RecordError::OutputBufferFull)?;
+        let ct_len = inner_len.checked_add(AEAD_TAG_LEN).ok_or(RecordError::OutputBufferFull)?;
+        let total_len = RECORD_HEADER_LEN.checked_add(ct_len).ok_or(RecordError::OutputBufferFull)?;
         let ct_len_u16 = u16::try_from(ct_len).map_err(|_| RecordError::OversizedCiphertext {
             len: ct_len,
             max: MAX_CIPHERTEXT_LEN,
@@ -282,19 +273,22 @@ impl RecordCipher {
         let [len_hi, len_lo] = ct_len_u16.to_be_bytes();
         let header = [ContentType::ApplicationData.to_u8(), 0x03, 0x03, len_hi, len_lo];
 
-        let nonce = self.next_nonce()?;
-
-        out[..RECORD_HEADER_LEN].copy_from_slice(&header);
-        out[RECORD_HEADER_LEN..RECORD_HEADER_LEN + plaintext.len()].copy_from_slice(plaintext);
-        out[RECORD_HEADER_LEN + plaintext.len()] = content_type.to_u8();
-
-        let tag = self.engine.seal_in_place(
-            nonce,
-            &header,
-            &mut out[RECORD_HEADER_LEN..RECORD_HEADER_LEN + inner_len],
-        );
-        out[RECORD_HEADER_LEN + inner_len..total_len].copy_from_slice(&tag);
-        self.seq += 1;
+        let engine = self.engine.as_ref().ok_or(RecordError::DecryptionFailed)?;
+        let (nonce, next_seq) = self.next_nonce()?;
+        let (wire_header, payload) = out.get_mut(..total_len)
+            .and_then(|wire| wire.split_first_chunk_mut::<RECORD_HEADER_LEN>())
+            .ok_or(RecordError::OutputBufferFull)?;
+        let (body, tag) = payload.split_last_chunk_mut::<AEAD_TAG_LEN>()
+            .ok_or(RecordError::OutputBufferFull)?;
+        let (kind, content) = body.split_last_mut().ok_or(RecordError::OutputBufferFull)?;
+        if content.len() != plaintext.len() {
+            return Err(RecordError::OutputBufferFull);
+        }
+        *wire_header = header;
+        content.copy_from_slice(plaintext);
+        *kind = content_type.to_u8();
+        *tag = engine.seal_in_place(nonce, &header, body);
+        self.seq = next_seq;
         Ok(total_len)
     }
 
@@ -310,38 +304,32 @@ impl RecordCipher {
         payload: &mut [u8],
         max_plaintext: usize,
     ) -> Result<(ContentType, usize), RecordError> {
-        if payload.len() < AEAD_TAG_LEN + 1 {
-            return Err(RecordError::TruncatedCiphertext { len: payload.len() });
-        }
         if payload.len() > MAX_CIPHERTEXT_LEN {
             return Err(RecordError::OversizedCiphertext {
                 len: payload.len(),
                 max: MAX_CIPHERTEXT_LEN,
             });
         }
-        let nonce = self.next_nonce()?;
-        let body_len = payload.len() - AEAD_TAG_LEN;
-        let mut tag = [0u8; AEAD_TAG_LEN];
-        tag.copy_from_slice(&payload[body_len..]);
-
-        self.engine.open_in_place(nonce, &header, &mut payload[..body_len], &tag)?;
-        self.seq += 1;
-
-        // Strip trailing zero padding per RFC 8446 §5.4 to find the inner content type byte.
-        let mut end = body_len;
-        while end > 0 && payload[end - 1] == 0 {
-            end -= 1;
+        let len = payload.len();
+        let (body, tag) = payload.split_last_chunk_mut::<AEAD_TAG_LEN>()
+            .ok_or(RecordError::TruncatedCiphertext { len })?;
+        if body.is_empty() {
+            return Err(RecordError::TruncatedCiphertext { len });
         }
-        if end == 0 {
+        let engine = self.engine.as_ref().ok_or(RecordError::DecryptionFailed)?;
+        let (nonce, next_seq) = self.next_nonce()?;
+        engine.open_in_place(nonce, &header, body, tag)?;
+        self.seq = next_seq;
+
+        // The index of the last nonzero byte is also the plaintext length.
+        let Some((plain_len, &ct_byte)) = body.iter().enumerate().rfind(|(_, b)| **b != 0) else {
             zeroize_bytes(payload);
             return Err(RecordError::EmptyInnerPlaintext);
-        }
-        let ct_byte = payload[end - 1];
+        };
         let Some(inner_ct) = ContentType::from_u8(ct_byte) else {
             zeroize_bytes(payload);
             return Err(RecordError::InvalidInnerContentType(ct_byte));
         };
-        let plain_len = end - 1;
         let cap = max_plaintext.min(MAX_PLAINTEXT_LEN);
         if plain_len > cap {
             zeroize_bytes(payload);
@@ -377,22 +365,21 @@ pub fn write_plaintext_record(
             max: MAX_PLAINTEXT_LEN,
         });
     }
-    let total = RECORD_HEADER_LEN + payload.len();
-    if out.len() < total {
-        return Err(RecordError::OutputBufferFull);
-    }
+    let total = RECORD_HEADER_LEN.checked_add(payload.len()).ok_or(RecordError::OutputBufferFull)?;
     let len_u16 = u16::try_from(payload.len()).map_err(|_| RecordError::OversizedPlaintext {
         len: payload.len(),
         max: MAX_PLAINTEXT_LEN,
     })?;
     let [v_hi, v_lo] = legacy_version.to_be_bytes();
     let [l_hi, l_lo] = len_u16.to_be_bytes();
-    out[0] = content_type.to_u8();
-    out[1] = v_hi;
-    out[2] = v_lo;
-    out[3] = l_hi;
-    out[4] = l_lo;
-    out[RECORD_HEADER_LEN..total].copy_from_slice(payload);
+    let (header, content) = out.get_mut(..total)
+        .and_then(|wire| wire.split_first_chunk_mut::<RECORD_HEADER_LEN>())
+        .ok_or(RecordError::OutputBufferFull)?;
+    if content.len() != payload.len() {
+        return Err(RecordError::OutputBufferFull);
+    }
+    *header = [content_type.to_u8(), v_hi, v_lo, l_hi, l_lo];
+    content.copy_from_slice(payload);
     Ok(total)
 }
 
@@ -407,12 +394,12 @@ pub fn inspect_record(
     encrypted: bool,
     max_plaintext: usize,
 ) -> Result<Option<(ContentType, [u8; RECORD_HEADER_LEN], usize)>, RecordError> {
-    if buf.len() < RECORD_HEADER_LEN {
+    let Some((&header, payload)) = buf.split_first_chunk::<RECORD_HEADER_LEN>() else {
         return Ok(None);
-    }
-    let header = [buf[0], buf[1], buf[2], buf[3], buf[4]];
-    let ct = ContentType::from_u8(header[0]).ok_or(RecordError::InvalidContentType(header[0]))?;
-    let legacy_version = u16::from_be_bytes([header[1], header[2]]);
+    };
+    let [kind, v_hi, v_lo, l_hi, l_lo] = header;
+    let ct = ContentType::from_u8(kind).ok_or(RecordError::InvalidContentType(kind))?;
+    let legacy_version = u16::from_be_bytes([v_hi, v_lo]);
     // RFC 8446 §5.1: legacy_record_version MUST be 0x0303 for all TLS 1.3 records,
     // except initial plaintext handshake/alert records where 0x0301..=0x0303 may appear.
     let version_ok = if encrypted && ct == ContentType::ApplicationData {
@@ -424,7 +411,7 @@ pub fn inspect_record(
         return Err(RecordError::BadRecordVersion(legacy_version));
     }
 
-    let payload_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    let payload_len = usize::from(u16::from_be_bytes([l_hi, l_lo]));
     if ct == ContentType::ApplicationData {
         if payload_len > MAX_CIPHERTEXT_LEN {
             return Err(RecordError::OversizedCiphertext {
@@ -439,7 +426,7 @@ pub fn inspect_record(
         }
     }
 
-    if buf.len() < RECORD_HEADER_LEN + payload_len {
+    if payload.len() < payload_len {
         return Ok(None);
     }
     Ok(Some((ct, header, payload_len)))

@@ -92,11 +92,13 @@ pub struct Canon {
     pub sorted: [u16; 257],
 }
 
+/// The code, computed once at compile time. Only this initializer indexes arrays
+/// directly, with the fixed Appendix B lengths and symbol count.
 #[expect(
     blaze::as_cast,
-    reason = "a const fn: `From` is not const; each cast widens or takes a value below 257"
+    reason = "a const initializer: `From` is not const; each cast widens or takes a value below 257"
 )]
-const fn canon() -> Canon {
+pub const CANON: Canon = {
     let mut c = Canon {
         codes: [0; 257],
         first: [0; MOST_BITS + 1],
@@ -125,19 +127,21 @@ const fn canon() -> Canon {
         len += 1;
     }
     c
-}
-
-/// The code, computed once at compile time.
-pub const CANON: Canon = canon();
+};
 
 /// The low byte of `v`.
 fn low_byte(v: u64) -> u8 {
-    v.to_le_bytes()[0]
+    let [low, ..] = v.to_le_bytes();
+    low
 }
 
 /// How many bytes `input` takes Huffman-coded.
 pub fn encoded_len(input: &[u8]) -> usize {
-    let bits: u128 = input.iter().map(|&b| u128::from(LENS[usize::from(b)])).sum();
+    let mut bits = 0u128;
+    for &byte in input {
+        let Some(&len) = LENS.get(usize::from(byte)) else { return usize::MAX };
+        bits += u128::from(len);
+    }
     usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)
 }
 
@@ -147,8 +151,12 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) -> Result<(), AllocFailure> using
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
     for &byte in input {
-        let len = u32::from(LENS[usize::from(byte)]);
-        acc = (acc << len) | u64::from(CANON.codes[usize::from(byte)]);
+        let symbol = usize::from(byte);
+        let overflow = AllocFailure::CapacityOverflow { what: "HPACK symbol", len: symbol, additional: 1 };
+        let len = u32::from(*LENS.get(symbol).ok_or(overflow)?);
+        let code = *CANON.codes.get(symbol).ok_or(overflow)?;
+        // At most seven bits left from the last symbol, then at most 30 new bits.
+        acc = (acc << len) | u64::from(code);
         bits += len;
         while bits >= 8 {
             bits -= 8;
@@ -177,22 +185,26 @@ pub(super) fn decode_bounded(
     let mut decoded = 0u64;
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
-    let mut at = 0;
+    let mut bytes = input.iter();
     loop {
-        while bits <= 56 && at < input.len() {
-            acc = (acc << 8) | u64::from(input[at]);
-            at += 1;
+        while bits <= 56 {
+            let Some(&byte) = bytes.next() else { break };
+            acc = (acc << 8) | u64::from(byte);
             bits += 8;
         }
         let mut found: Option<(u16, u32)> = None;
         let mut len: u32 = 5;
         while len <= 30 && len <= bits {
-            let candidate = u32::try_from((acc >> (bits - len)) & ((1u64 << len) - 1)).unwrap_or(u32::MAX);
-            let i = usize::try_from(len).unwrap_or(MOST_BITS);
-            let past_first = candidate.wrapping_sub(CANON.first[i]);
-            if past_first < CANON.count[i] {
-                let k = usize::from(CANON.offset[i]) + usize::try_from(past_first).unwrap_or(0);
-                found = Some((CANON.sorted[k], len));
+            // len is 5..=30 and bits is len..=64, so the right shift is at most 59.
+            let candidate = u32::try_from(acc >> (bits - len)).map_err(|_| HpackFault::IntegerOverflow)?;
+            let i = usize::try_from(len).map_err(|_| HpackFault::IntegerOverflow)?;
+            let first = *CANON.first.get(i).ok_or(HpackFault::IntegerOverflow)?;
+            let count = *CANON.count.get(i).ok_or(HpackFault::IntegerOverflow)?;
+            if let Some(delta) = candidate.checked_sub(first).filter(|&d| d < count) {
+                let base = *CANON.offset.get(i).ok_or(HpackFault::IntegerOverflow)?;
+                let delta = usize::try_from(delta).map_err(|_| HpackFault::IntegerOverflow)?;
+                let k = usize::from(base).checked_add(delta).ok_or(HpackFault::IntegerOverflow)?;
+                found = Some((*CANON.sorted.get(k).ok_or(HpackFault::IntegerOverflow)?, len));
                 break;
             }
             len += 1;
@@ -201,10 +213,12 @@ pub(super) fn decode_bounded(
             Some((EOS, _)) => return Err(HpackFault::HuffmanEos.into()),
             Some((symbol, len)) => {
                 if decoded < budget {
-                    out.try_extend_from_slice(&[low_byte(u64::from(symbol))])?;
+                    let byte = u8::try_from(symbol).map_err(|_| HpackFault::IntegerOverflow)?;
+                    out.try_extend_from_slice(&[byte])?;
                 }
-                decoded += 1;
-                bits -= len;
+                decoded = decoded.checked_add(1).ok_or(HpackFault::IntegerOverflow)?;
+                bits = bits.checked_sub(len).ok_or(HpackFault::IntegerOverflow)?;
+                // Removing a full symbol from the window leaves at most 59 bits.
                 acc &= (1u64 << bits) - 1;
             }
             None => {

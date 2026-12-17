@@ -36,10 +36,19 @@ const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 const PACKET_THRESHOLD: u64 = 3;
 const MIN_CWND: usize = 2_400;
 const SEND_STREAM_BUF_CAP: usize = 512 << 10;
+pub(crate) const MAX_RECEIVE_WINDOW: u64 = 16 << 20;
 const MAX_BUFFERED_0RTT: usize = 16;
 const MAX_FRAME_PAYLOAD: usize = 1_100;
 const MAX_CRYPTO_BUFFER_BYTES: usize = 64 << 10;
+const MAX_REASSEMBLY_CHUNKS: usize = 65_536;
+const MAX_RETRANSMIT_RANGES: usize = 1024;
 const MAX_SEND_DATAGRAMS: usize = 64;
+const MAX_SENT_PACKETS: usize = 16_384;
+// Closed streams retain final-size and reset state. Bound each map independently
+// of peer-advertised credit, including streams opened implicitly by a high ID.
+const MAX_STREAM_STATES: usize = 16_384;
+const MAX_PENDING_CONTROLS: usize = 16_384;
+const MAX_PENDING_EVENTS: usize = 16_384;
 const DATAGRAM_ENTRY_OVERHEAD: usize = 16;
 
 /// Packet number space index (RFC 9000 §12.3).
@@ -107,36 +116,39 @@ impl<'a> PnSpace<'a> {
         }
     }
 
-    /// Record a received packet number. Returns `true` if new, `false` if duplicate.
+    /// Process only packets we can record. Drop duplicates and packets we cannot track.
     fn record_recv(&mut self, pn: u64, now: Duration) -> bool {
         if pn < self.recv_floor || pn > MAX_PACKET_NUMBER {
             return false;
         }
-        let mut idx = self.recv_ranges.as_slice().partition_point(|&(_, end)| end < pn);
+        let idx = self.recv_ranges.as_slice().partition_point(|&(_, end)| end < pn);
         if self.recv_ranges.get(idx).is_some_and(|&(start, _)| start <= pn) {
             return false;
         }
-        self.recv_ranges.insert_shift(idx, (pn, pn));
-        // Merge with previous if adjacent.
-        if idx > 0 && self.recv_ranges[idx - 1].1 + 1 >= self.recv_ranges[idx].0 {
-            self.recv_ranges[idx - 1].1 = self.recv_ranges[idx - 1].1.max(self.recv_ranges[idx].1);
-            self.recv_ranges.remove_shift(idx);
-            idx -= 1;
-        }
-        // Merge with next if adjacent.
-        if idx + 1 < self.recv_ranges.len()
-            && self.recv_ranges[idx].1 + 1 >= self.recv_ranges[idx + 1].0
-        {
-            self.recv_ranges[idx].1 = self.recv_ranges[idx].1.max(self.recv_ranges[idx + 1].1);
-            self.recv_ranges.remove_shift(idx + 1);
+        let next = self.recv_ranges.get(idx).copied()
+            .filter(|&(start, _)| pn.checked_add(1) == Some(start));
+        let prev = idx.checked_sub(1).and_then(|i| self.recv_ranges.get_mut(i))
+            .filter(|range| range.1.checked_add(1) == Some(pn));
+        if let Some(left) = prev {
+            left.1 = next.map_or(pn, |(_, end)| end);
+            if next.is_some() {
+                self.recv_ranges.remove_shift(idx);
+            }
+        } else if let Some(right) = self.recv_ranges.get_mut(idx).filter(|_| next.is_some()) {
+            right.0 = pn;
+        } else {
+            // partition_point always returns an insertion position in 0..=len.
+            if self.recv_ranges.try_insert_slice_shift(idx, &[(pn, pn)]).is_err() {
+                return false;
+            }
         }
         // Forget old gaps together with old ACK ranges. Never process a replay
         // just because we stopped advertising its range (RFC 9000 §13.2.3).
         if self.recv_ranges.len() > 256 {
             let (_, end) = self.recv_ranges.remove_shift(0);
-            self.recv_floor = end + 1;
+            self.recv_floor = end.saturating_add(1);
         }
-        self.last_recv_reordered = self.largest_recv_pn.is_some_and(|prev| pn != prev + 1);
+        self.last_recv_reordered = self.largest_recv_pn.is_some_and(|prev| Some(pn) != prev.checked_add(1));
         if self.largest_recv_pn.is_none_or(|prev| pn > prev) {
             self.largest_recv_pn = Some(pn);
             self.largest_recv_time = now;
@@ -147,6 +159,21 @@ impl<'a> PnSpace<'a> {
     fn last_ack_eliciting_sent(&self) -> Option<Duration> {
         self.sent.values().rev().find(|p| p.ack_eliciting).map(|p| p.time_sent)
     }
+}
+
+/// At the range limit or on allocation refusal, retransmit all retained sent
+/// bytes in one existing slot. Both CRYPTO and STREAM permit duplicate data.
+fn queue_retransmit_range<T>(
+    queue: &mut VecDeque<(T, T), SharedAlloc<'_>>,
+    requested: (T, T),
+    retained: (T, T),
+) -> Result<(), TransportErrorCode> {
+    if queue.len() < MAX_RETRANSMIT_RANGES && queue.try_push_back(requested).is_ok() {
+        return Ok(());
+    }
+    *queue.front_mut().ok_or(TransportErrorCode::INTERNAL_ERROR)? = retained;
+    queue.truncate(1);
+    Ok(())
 }
 
 struct CryptoSend<'a> {
@@ -164,8 +191,11 @@ impl<'a> CryptoSend<'a> {
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+    fn push(&mut self, bytes: &[u8]) -> Result<(), TransportErrorCode> {
+        if bytes.len() > MAX_CRYPTO_BUFFER_BYTES.saturating_sub(self.buf.len()) {
+            return Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED);
+        }
+        self.buf.try_extend_from_slice(bytes).map_err(|_| TransportErrorCode::INTERNAL_ERROR)
     }
 
     fn has_pending(&self) -> bool {
@@ -184,25 +214,27 @@ impl<'a> CryptoSend<'a> {
             }
             let take_end = start.saturating_add(max_len).min(clamped_end);
             if take_end < clamped_end {
-                self.retransmit[0] = (take_end, clamped_end);
+                *self.retransmit.front_mut()? = (take_end, clamped_end);
             } else {
                 let _ = self.retransmit.pop_front();
             }
-            return Some((start, take_end - start));
+            return Some((start, take_end.checked_sub(start)?));
         }
         if self.next_send < self.buf.len() {
             let start = self.next_send;
-            let take = (self.buf.len() - start).min(max_len);
-            self.next_send += take;
+            let take = self.buf.len().checked_sub(start)?.min(max_len);
+            self.next_send = start.checked_add(take)?;
             return Some((start, take));
         }
         None
     }
 
-    fn queue_retransmit(&mut self, offset: usize, len: usize) {
-        if len > 0 {
-            self.retransmit.push_back((offset, offset.saturating_add(len)));
+    fn queue_retransmit(&mut self, offset: usize, len: usize) -> Result<(), TransportErrorCode> {
+        let end = offset.saturating_add(len).min(self.next_send);
+        if offset < end {
+            queue_retransmit_range(&mut self.retransmit, (offset, end), (0, self.next_send))?;
         }
+        Ok(())
     }
 }
 
@@ -219,8 +251,9 @@ impl<'a> CryptoRecv<'a> {
     }
 
     fn insert(&mut self, offset: u64, data: &[u8], past_level: bool) -> Result<(), TransportErrorCode> {
+        let len = u64::try_from(data.len()).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
         let end = offset
-            .checked_add(data.len() as u64)
+            .checked_add(len)
             .filter(|&end| end <= crate::varint::VARINT_MAX)
             .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
         if data.is_empty() || end <= self.next_offset {
@@ -236,8 +269,9 @@ impl<'a> CryptoRecv<'a> {
             return Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED);
         }
         let (eff_off, eff_data) = if offset < self.next_offset {
-            let skip = (self.next_offset - offset) as usize;
-            (self.next_offset, &data[skip..])
+            let skip = usize::try_from(self.next_offset.saturating_sub(offset))
+                .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
+            (self.next_offset, data.get(skip..).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?)
         } else {
             (offset, data)
         };
@@ -252,21 +286,28 @@ impl<'a> CryptoRecv<'a> {
         )
     }
 
-    fn drain_contiguous(&mut self, out: &mut Vec<u8, SharedAlloc<'a>>) {
-        while let Some((&off, _)) = self.chunks.first_key_value() {
+    fn drain_contiguous(&mut self, out: &mut Vec<u8, SharedAlloc<'a>>) -> Result<(), TransportErrorCode> {
+        while let Some((&off, chunk)) = self.chunks.first_key_value() {
             if off > self.next_offset {
                 break;
             }
-            let Some((_, chunk)) = self.chunks.pop_first() else { break };
-            self.buffered_bytes = self.buffered_bytes.saturating_sub(chunk.len());
-            let end = off.saturating_add(chunk.len() as u64);
-            if end <= self.next_offset {
-                continue;
+            // Insert clips consumed bytes and keeps the remaining intervals disjoint.
+            if off != self.next_offset {
+                return Err(TransportErrorCode::INTERNAL_ERROR);
             }
-            let skip = (self.next_offset - off) as usize;
-            out.extend_from_slice(&chunk[skip..]);
+            if chunk.len() > MAX_CRYPTO_BUFFER_BYTES.saturating_sub(out.len()) {
+                return Err(TransportErrorCode::CRYPTO_BUFFER_EXCEEDED);
+            }
+            let remaining = self.buffered_bytes.checked_sub(chunk.len())
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            let len = u64::try_from(chunk.len()).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+            let end = off.checked_add(len).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            out.try_extend_from_slice(chunk).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+            self.chunks.pop_first().ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            self.buffered_bytes = remaining;
             self.next_offset = end;
         }
+        Ok(())
     }
 }
 
@@ -282,27 +323,47 @@ fn insert_disjoint_chunk<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<(), TransportErrorCode> {
     let mut cur = offset;
-    let total_end = offset + data.len() as u64; // Both callers checked the original end.
-    let mut to_add: Vec<(u64, usize, usize), SharedAlloc<'a>> = Vec::new_in(alloc);
+    let len = u64::try_from(data.len()).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
+    let total_end = offset.checked_add(len)
+        .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
+    let mut to_add: Vec<(u64, &[u8]), SharedAlloc<'a>> = Vec::new_in(alloc);
+    let relative = |pos: u64, base: u64| {
+        let delta = pos.checked_sub(base).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+        usize::try_from(delta).map_err(|_| TransportErrorCode::INTERNAL_ERROR)
+    };
+    let mut retained = *buffered_bytes;
+    let available = MAX_REASSEMBLY_CHUNKS.saturating_sub(chunks.len());
+    let mut stage = |start: u64, end: u64| {
+        let bytes = data.get(relative(start, offset)?..relative(end, offset)?)
+            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+        if to_add.len() >= available {
+            return Err(limit_error);
+        }
+        retained = retained.checked_add(bytes.len()).filter(|&n| n <= max_bytes)
+            .ok_or(limit_error)?;
+        to_add.try_push((start, bytes)).map_err(|_| TransportErrorCode::INTERNAL_ERROR)
+    };
 
     // Only the immediate predecessor can extend into the new interval.
     let first = chunks.range(..offset).next_back().map_or(offset, |(&off, _)| off);
     for (&ex_off, ex_buf) in chunks.range(first..total_end) {
-        let ex_end = ex_off.saturating_add(ex_buf.len() as u64);
+        let ex_len = u64::try_from(ex_buf.len()).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+        let ex_end = ex_off.checked_add(ex_len)
+            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
         if ex_end <= cur {
             continue;
         }
         let overlap = ex_off.max(cur);
-        let len = (ex_end.min(total_end) - overlap) as usize;
-        let old = (overlap - ex_off) as usize;
-        let new = (overlap - offset) as usize;
-        if ex_buf[old..old + len] != data[new..new + len] {
+        let overlap_end = ex_end.min(total_end);
+        let old = ex_buf.get(relative(overlap, ex_off)?..relative(overlap_end, ex_off)?)
+            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+        let new = data.get(relative(overlap, offset)?..relative(overlap_end, offset)?)
+            .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+        if old != new {
             return Err(TransportErrorCode::PROTOCOL_VIOLATION);
         }
         if ex_off > cur {
-            let seg_start = (cur - offset) as usize;
-            let seg_end = (ex_off - offset) as usize;
-            to_add.push((cur, seg_start, seg_end));
+            stage(cur, ex_off)?;
         }
         cur = ex_end.max(cur);
         if cur >= total_end {
@@ -310,21 +371,21 @@ fn insert_disjoint_chunk<'a>(
         }
     }
     if cur < total_end {
-        let seg_start = (cur - offset) as usize;
-        to_add.push((cur, seg_start, data.len()));
+        stage(cur, total_end)?;
     }
 
-    let added_bytes: usize = to_add.iter().map(|&(_, s, e)| e - s).sum();
-    // Bound metadata separately so sparse single-byte frames cannot exhaust memory.
-    if added_bytes > max_bytes.saturating_sub(*buffered_bytes)
-        || to_add.len() > 65_536usize.saturating_sub(chunks.len())
-    {
-        return Err(limit_error);
+    for (committed, &(seg_off, bytes)) in to_add.iter().enumerate() {
+        let mut segment = Vec::new_in(alloc);
+        if segment.try_extend_from_slice(bytes).is_err()
+            || chunks.try_insert(seg_off, segment).is_err()
+        {
+            for &(off, _) in to_add.iter().take(committed) {
+                let _ = chunks.remove(&off);
+            }
+            return Err(TransportErrorCode::INTERNAL_ERROR);
+        }
     }
-    for (seg_off, seg_start, seg_end) in to_add {
-        chunks.insert(seg_off, Vec::from_slice_in(&data[seg_start..seg_end], alloc));
-    }
-    *buffered_bytes += added_bytes;
+    *buffered_bytes = retained;
     Ok(())
 }
 
@@ -389,6 +450,13 @@ impl<'a> SendStreamState<'a> {
         self.fin_queued && !self.fin_sent && self.next_send == self.write_end
     }
 
+    fn buf_index(&self, offset: u64) -> Option<usize> {
+        let Ok(delta) = usize::try_from(offset.checked_sub(self.buf_base)?) else {
+            return None;
+        };
+        self.buf_head.checked_add(delta).filter(|&idx| idx <= self.buf.len())
+    }
+
     /// Take up to `max_len` bytes to send. Returns `(offset, slice_start_in_buf, len, fin, fresh_bytes_consumed)`.
     fn take_send(&mut self, max_len: usize, conn_credit: u64) -> Option<(u64, usize, usize, bool, u64)> {
         if self.reset_code.is_some() || self.stopped_code.is_some() {
@@ -402,13 +470,15 @@ impl<'a> SendStreamState<'a> {
                 let _ = self.retransmit.pop_front();
                 continue;
             }
-            let take = ((eff_end - eff_start) as usize).min(max_len);
+            let buf_idx = self.buf_index(eff_start)?;
+            let take = self.buf_index(eff_end)?.checked_sub(buf_idx)?.min(max_len);
             if take == 0 {
                 return None;
             }
-            let new_start = eff_start + take as u64;
+            let Ok(taken) = u64::try_from(take) else { return None };
+            let new_start = eff_start.checked_add(taken)?;
             if new_start < eff_end {
-                self.retransmit[0] = (new_start, eff_end);
+                *self.retransmit.front_mut()? = (new_start, eff_end);
             } else {
                 let _ = self.retransmit.pop_front();
             }
@@ -416,7 +486,6 @@ impl<'a> SendStreamState<'a> {
             if fin {
                 self.fin_retransmit = false;
             }
-            let buf_idx = self.buf_head + (eff_start - self.buf_base) as usize;
             return Some((eff_start, buf_idx, take, fin, 0));
         }
 
@@ -430,18 +499,20 @@ impl<'a> SendStreamState<'a> {
         let fresh_avail = self.write_end.saturating_sub(self.next_send);
         if fresh_avail > 0 {
             let stream_credit = self.max_stream_data.saturating_sub(self.next_send);
-            let allowed = fresh_avail.min(stream_credit).min(conn_credit).min(max_len as u64);
+            let Ok(budget) = u64::try_from(max_len) else { return None };
+            let allowed = fresh_avail.min(stream_credit).min(conn_credit).min(budget);
             if allowed == 0 {
                 return None;
             }
             let offset = self.next_send;
-            let len = allowed as usize;
-            self.next_send += allowed;
+            let buf_idx = self.buf_index(offset)?;
+            let next = offset.checked_add(allowed)?;
+            let len = self.buf_index(next)?.checked_sub(buf_idx)?;
+            self.next_send = next;
             let fin = self.fin_queued && !self.fin_sent && self.next_send == self.write_end;
             if fin {
                 self.fin_sent = true;
             }
-            let buf_idx = self.buf_head + (offset - self.buf_base) as usize;
             return Some((offset, buf_idx, len, fin, allowed));
         }
 
@@ -454,30 +525,36 @@ impl<'a> SendStreamState<'a> {
         None
     }
 
-    fn queue_lost(&mut self, offset: u64, len: usize, fin: bool) {
+    fn queue_lost(&mut self, offset: u64, len: usize, fin: bool) -> Result<(), TransportErrorCode> {
         if self.reset_code.is_some() || self.stopped_code.is_some() {
-            return;
+            return Ok(());
         }
         if len > 0 {
-            let end = offset.saturating_add(len as u64);
-            if end > self.buf_base {
-                self.retransmit.push_back((offset.max(self.buf_base), end));
+            let start = offset.max(self.buf_base);
+            let len = u64::try_from(len).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+            let end = offset.saturating_add(len).min(self.next_send);
+            if end > start {
+                queue_retransmit_range(&mut self.retransmit, (start, end), (self.buf_base, self.next_send))?;
             }
         }
         if fin && !self.fin_acked {
             self.fin_retransmit = true;
         }
+        Ok(())
     }
 
     /// Mark `(offset, len, fin)` acknowledged. Returns `(emit_finished, became_writable)`.
-    fn on_acked(&mut self, offset: u64, len: usize, fin: bool) -> (bool, bool) {
+    fn on_acked(&mut self, offset: u64, len: usize, fin: bool) -> Result<(bool, bool), TransportErrorCode> {
         if self.reset_code.is_some() || self.stopped_code.is_some() {
-            return (false, false);
+            return Ok((false, false));
         }
         let prev_base = self.buf_base;
         if len > 0 {
             let mut start = offset;
-            let mut end = offset + len as u64;
+            let len = u64::try_from(len).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+            let Some(mut end) = offset.checked_add(len).filter(|&n| n <= self.write_end) else {
+                return Err(TransportErrorCode::INTERNAL_ERROR);
+            };
             if let Some((&left, &right)) = self.acked.range(..start).next_back() {
                 if right >= start {
                     start = left;
@@ -487,12 +564,12 @@ impl<'a> SendStreamState<'a> {
                 end = end.max(right);
                 let _ = self.acked.remove(&left);
             }
-            self.acked.insert(start, end);
+            self.acked.try_insert(start, end).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
             if start == 0 && end > self.buf_base {
-                self.buf_head += (end - self.buf_base) as usize;
+                self.buf_head = self.buf_index(end).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
                 self.buf_base = end;
                 // Compact only when each copied byte can be charged to one ACKed byte.
-                if self.buf_head >= self.buf.len() - self.buf_head {
+                if self.buf_head >= self.buf.len().saturating_sub(self.buf_head) {
                     self.buf.drain(..self.buf_head);
                     self.buf_head = 0;
                 }
@@ -516,7 +593,7 @@ impl<'a> SendStreamState<'a> {
         if became_writable {
             self.was_blocked = false;
         }
-        (emit_finished, became_writable)
+        Ok((emit_finished, became_writable))
     }
 }
 
@@ -574,7 +651,8 @@ impl<'a> RecvStreamState<'a> {
         fin: bool,
         conn_credit: u64,
     ) -> Result<(u64, bool), TransportErrorCode> {
-        let end = offset.checked_add(data.len() as u64)
+        let len = u64::try_from(data.len()).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
+        let end = offset.checked_add(len)
             .filter(|&end| end <= crate::varint::VARINT_MAX)
             .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
         let delta = end.saturating_sub(self.highest_recv);
@@ -595,14 +673,16 @@ impl<'a> RecvStreamState<'a> {
             && end > self.read_offset
         {
             let (eff_off, eff_data) = if offset < self.read_offset {
-                let skip = (self.read_offset - offset) as usize;
-                (self.read_offset, &data[skip..])
+                let skip = usize::try_from(self.read_offset.saturating_sub(offset))
+                    .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
+                (self.read_offset, data.get(skip..).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?)
             } else {
                 (offset, data)
             };
             // Store strictly disjoint intervals bounded by this stream's flow-control window.
-            let cap = usize::try_from(self.max_stream_data.saturating_sub(self.read_offset))
-                .unwrap_or(usize::MAX);
+            let window = self.max_stream_data.saturating_sub(self.read_offset);
+            let cap = usize::try_from(window.min(MAX_RECEIVE_WINDOW))
+                .map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
             insert_disjoint_chunk(
                 &mut self.chunks,
                 &mut self.buffered_bytes,
@@ -634,20 +714,29 @@ impl<'a> RecvStreamState<'a> {
             if max_len == 0 {
                 return Err(ReadError::Blocked);
             }
-            let skip = (self.read_offset - off) as usize;
+            let skip = usize::try_from(self.read_offset.saturating_sub(off))
+                .map_err(|_| ReadError::Blocked)?;
+            let available = first.get(skip..).ok_or(ReadError::Blocked)?;
+            let take = max_len.min(available.len());
+            let remaining = self.buffered_bytes.checked_sub(take).ok_or(ReadError::Blocked)?;
+            let taken = u64::try_from(take).map_err(|_| ReadError::Blocked)?;
+            let next = self.read_offset.checked_add(taken).ok_or(ReadError::Blocked)?;
             // Keep a partial chunk in place. Small reads copy only the bytes returned.
-            if max_len < first.len() - skip {
-                let bytes = Vec::from_slice_in(&first[skip..skip + max_len], self.alloc);
-                self.buffered_bytes -= max_len;
-                self.read_offset += max_len as u64;
-                return Ok(Some(bytes));
-            }
-            let (_, mut chunk) = self.chunks.pop_first().ok_or(ReadError::Blocked)?;
-            if skip > 0 {
-                chunk.drain(..skip);
-            }
-            self.buffered_bytes -= chunk.len();
-            self.read_offset += chunk.len() as u64;
+            let chunk = if take < available.len() {
+                let bytes = available.get(..take).ok_or(ReadError::Blocked)?;
+                let mut chunk = Vec::new_in(self.alloc);
+                chunk.try_extend_from_slice(bytes).map_err(|_| ReadError::Blocked)?;
+                chunk
+            } else {
+                let (_, mut chunk) = self.chunks.pop_first().ok_or(ReadError::Blocked)?;
+                if skip > 0 {
+                    // The checked suffix above belongs to this same first entry.
+                    chunk.drain(..skip);
+                }
+                chunk
+            };
+            self.buffered_bytes = remaining;
+            self.read_offset = next;
             return Ok(Some(chunk));
         }
         if self.final_size == Some(self.read_offset) {
@@ -663,7 +752,7 @@ impl<'a> RecvStreamState<'a> {
             return None;
         }
         let target = self.read_offset.saturating_add(self.window).min(crate::varint::VARINT_MAX);
-        if target.saturating_sub(self.max_stream_data) >= (self.window / 2).max(1) {
+        if target.saturating_sub(self.max_stream_data) >= self.window.checked_div(2)?.max(1) {
             self.max_stream_data = target;
             Some(target)
         } else {
@@ -707,7 +796,7 @@ impl CloseCode {
             Self::Transport(code) => {
                 // A large Retry token may leave little room for an Initial.
                 // Drop the entire reason to avoid splitting a UTF-8 code point.
-                let reason = if reason.len() + 12 > frame_limit { &[][..] } else { reason };
+                let reason: &[u8] = if reason.len().saturating_add(12) > frame_limit { &[] } else { reason };
                 put_connection_close_transport(out, code, reason);
             }
         }
@@ -739,7 +828,7 @@ struct PhaseBounds {
 impl PhaseBounds {
     fn advance(&mut self, largest: Option<u64>, pn: u64) {
         self.previous_floor = self.current_floor;
-        self.current_floor = largest.map_or(0, |n| n + 1);
+        self.current_floor = largest.map_or(0, |n| n.saturating_add(1));
         self.current_min = Some(pn);
     }
 
@@ -755,7 +844,7 @@ impl PhaseBounds {
         if pn < self.previous_floor || self.current_min.is_none_or(|n| pn >= n) {
             return false;
         }
-        self.current_floor = self.current_floor.max(pn + 1);
+        self.current_floor = self.current_floor.max(pn.saturating_add(1));
         true
     }
 }
@@ -783,7 +872,7 @@ mod epoch_tests {
         let mut recv = CryptoRecv::new(alloc);
         recv.insert(0, b"hello", false).unwrap();
         let mut bytes = Vec::new_in(alloc);
-        recv.drain_contiguous(&mut bytes);
+        assert_eq!(recv.drain_contiguous(&mut bytes), Ok(()));
         recv.insert(2, b"llo", true).unwrap();
         assert_eq!(recv.insert(4, b"o!", true), Err(TransportErrorCode::PROTOCOL_VIOLATION));
         assert_eq!(recv.insert(77, b"x", true), Err(TransportErrorCode::PROTOCOL_VIOLATION));
@@ -950,8 +1039,9 @@ impl<'a> Connection<'a> {
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, ConnectError> {
         let sni = ServerName::try_from_str(server_name).map_err(|_| ConnectError::InvalidServerName)?;
+        let local_transport = open.config.transport.bounded_receive();
         let local_tp = TransportParams::from_config(
-            &open.config.transport,
+            &local_transport,
             open.local_cid,
             None,
             open.max_udp_payload,
@@ -964,7 +1054,7 @@ impl<'a> Connection<'a> {
         let (tls, mut init_out) = QuicTlsClient::new(
             &open.config.tls,
             sni,
-            &tp_buf[..tp_len],
+            tp_buf.get(..tp_len).ok_or(ConnectError::Tls(TlsError::BufferFull))?,
             ticket,
             ClientEntropy::from_seed(open.seed),
             open.now_unix_secs,
@@ -991,15 +1081,18 @@ impl<'a> Connection<'a> {
                 orig_dcid: open.remote_cid,
                 remote_cid: open.remote_cid,
                 max_udp_payload: open.max_udp_payload,
-                local_transport: open.config.transport,
+                local_transport,
                 peer_params,
                 remembered_0rtt_params: if has_0rtt { remembered_tp } else { None },
-                tls: TlsRole::Client { tls: Box::new_in(tls, alloc), verifier: open.config.verifier },
+                tls: TlsRole::Client {
+                    tls: Box::try_new_in(tls, alloc).map_err(|_| ConnectError::Tls(TlsError::BufferFull))?,
+                    verifier: open.config.verifier,
+                },
                 initial_keys,
                 has_0rtt,
             },
             alloc,
-        );
+        ).map_err(ConnectError::Tls)?;
         conn.apply_tls_output(&mut init_out, open.now);
         Ok(conn)
     }
@@ -1009,8 +1102,9 @@ impl<'a> Connection<'a> {
         config: &ServerConfig,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, TlsError> {
+        let local_transport = config.transport.bounded_receive();
         let local_tp = TransportParams::from_config(
-            &config.transport,
+            &local_transport,
             open.local_cid,
             Some(open.orig_dcid),
             open.max_udp_payload,
@@ -1020,12 +1114,12 @@ impl<'a> Connection<'a> {
 
         let tls = QuicTlsServer::new(
             &config.tls,
-            &tp_buf[..tp_len],
+            tp_buf.get(..tp_len).ok_or(TlsError::BufferFull)?,
             ServerEntropy::from_seed(open.seed),
             open.now_unix_secs,
         )?;
         let initial_keys = derive_initial_keys(open.orig_dcid.as_bytes(), false);
-        Ok(Self::new_common(
+        Self::new_common(
             CommonOpen {
                 side: Side::Server,
                 now: open.now,
@@ -1034,22 +1128,29 @@ impl<'a> Connection<'a> {
                 orig_dcid: open.orig_dcid,
                 remote_cid: open.remote_cid,
                 max_udp_payload: open.max_udp_payload,
-                local_transport: config.transport,
+                local_transport,
                 peer_params: TransportParams::default(),
                 remembered_0rtt_params: None,
-                tls: TlsRole::Server { tls: Box::new_in(tls, alloc) },
+                tls: TlsRole::Server {
+                    tls: Box::try_new_in(tls, alloc).map_err(|_| TlsError::BufferFull)?,
+                },
                 initial_keys,
                 has_0rtt: false,
             },
             alloc,
-        ))
+        )
     }
 
-    fn new_common(open: CommonOpen<'a>, alloc: SharedAlloc<'a>) -> Self {
+    fn new_common(open: CommonOpen<'a>, alloc: SharedAlloc<'a>) -> Result<Self, TlsError> {
         let max_local_bidi = open.peer_params.initial_max_streams_bidi;
         let max_local_uni = open.peer_params.initial_max_streams_uni;
         let peer_max_data = open.peer_params.initial_max_data;
-        Self {
+        // Always leave room for ConnectionLost and for a replay check followed by Drained.
+        let mut events = VecDeque::new_in(alloc);
+        events.try_reserve(1).map_err(|_| TlsError::BufferFull)?;
+        let mut endpoint_events = VecDeque::new_in(alloc);
+        endpoint_events.try_reserve(2).map_err(|_| TlsError::BufferFull)?;
+        Ok(Self {
             alloc,
             side: open.side,
             remote: open.remote,
@@ -1086,7 +1187,7 @@ impl<'a> Connection<'a> {
             pto_count: 0,
             pto_probes_remaining: 0,
             bytes_in_flight: 0,
-            cwnd: (10 * open.max_udp_payload).min(14_720),
+            cwnd: open.max_udp_payload.saturating_mul(10).min(14_720),
             ssthresh: usize::MAX,
             congestion_recovery_start: None,
             connected: false,
@@ -1126,9 +1227,9 @@ impl<'a> Connection<'a> {
             recv_datagrams: VecDeque::new_in(alloc),
             recv_datagram_bytes: 0,
             buffered_0rtt: Vec::new_in(alloc),
-            events: VecDeque::new_in(alloc),
-            endpoint_events: VecDeque::new_in(alloc),
-        }
+            events,
+            endpoint_events,
+        })
     }
 
     pub(crate) const fn has_received_authenticated_packet(&self) -> bool {
@@ -1198,12 +1299,16 @@ impl<'a> Connection<'a> {
     }
 
     pub fn send_stream(&mut self, id: StreamId) -> SendStream<'_, 'a> {
-        self.materialize_peer_stream(id);
+        if let Err(code) = self.materialize_peer_stream(id) {
+            self.close_transport(self.last_activity, code, b"stream state limit");
+        }
         SendStream { conn: self, id }
     }
 
     pub fn recv_stream(&mut self, id: StreamId) -> RecvStream<'_, 'a> {
-        self.materialize_peer_stream(id);
+        if let Err(code) = self.materialize_peer_stream(id) {
+            self.close_transport(self.last_activity, code, b"stream state limit");
+        }
         RecvStream { conn: self, id }
     }
 
@@ -1250,6 +1355,25 @@ impl<'a> Connection<'a> {
         }));
     }
 
+    fn queue_event(&mut self, event: Event<'a>) {
+        // Keep one slot for the terminal ConnectionLost notification.
+        if self.events.len() >= MAX_PENDING_EVENTS.saturating_sub(1)
+            || self.events.try_reserve(2).is_err()
+        {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"event queue full");
+            return;
+        }
+        self.events.push_back(event);
+    }
+
+    fn queue_control(&mut self, control: RetransmitControl) {
+        if self.pending_controls.len() >= MAX_PENDING_CONTROLS
+            || self.pending_controls.try_push_back(control).is_err()
+        {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"control queue full");
+        }
+    }
+
     fn emit_lost(&mut self, reason: ConnectionError) {
         if !self.lost_emitted {
             self.lost_emitted = true;
@@ -1259,12 +1383,15 @@ impl<'a> Connection<'a> {
 
     /// Discard encryption keys and atomically clear all recovery state & in-flight bytes for `space_idx`.
     fn discard_space(&mut self, space_idx: usize) {
+        let (Some(sp), Some(crypto)) = (self.spaces.get_mut(space_idx), self.crypto_send.get_mut(space_idx)) else {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"invalid discard space");
+            return;
+        };
         match space_idx {
             0 => self.initial_keys = None,
             1 => self.handshake_keys = None,
-            _ => {}
+            2.. => {}
         }
-        let sp = &mut self.spaces[space_idx];
         for pkt in sp.sent.values() {
             if pkt.in_flight {
                 self.bytes_in_flight = self.bytes_in_flight.saturating_sub(pkt.size);
@@ -1277,8 +1404,8 @@ impl<'a> Connection<'a> {
         sp.ping_needed = false;
         self.pto_count = 0;
         self.pto_probes_remaining = 0;
-        self.crypto_send[space_idx].retransmit.clear();
-        self.crypto_send[space_idx].next_send = self.crypto_send[space_idx].buf.len();
+        crypto.retransmit.clear();
+        crypto.next_send = crypto.buf.len();
     }
 
     fn peer_max_ack_delay(&self) -> Duration {
@@ -1320,34 +1447,36 @@ impl<'a> Connection<'a> {
         let probe_delay = |include_delay: bool| {
             let mut base = self.pto_duration(include_delay);
             let mut shift = self.pto_count;
-            while shift >= 31 && base != Duration::MAX {
-                base = base.saturating_mul(1u32 << 31);
-                shift -= 31;
+            while shift > 0 && base != Duration::MAX {
+                let step = shift.min(31);
+                base = base.saturating_mul(2u32.saturating_pow(step));
+                shift = shift.saturating_sub(step);
             }
-            base.saturating_mul(1u32 << shift.min(31))
+            base
         };
         // RFC 9002 §6.2.2: a client may need to open the server's
         // amplification window even after all Initial packets were ACKed.
+        let [initial, handshake, _] = &self.spaces;
         if self.side == Side::Client && !self.handshake_confirmed
-            && self.spaces[1].largest_acked.is_none()
-            && self.spaces[0].last_ack_eliciting_sent().is_none()
-            && self.spaces[1].last_ack_eliciting_sent().is_none()
+            && handshake.largest_acked.is_none()
+            && initial.last_ack_eliciting_sent().is_none()
+            && handshake.last_ack_eliciting_sent().is_none()
         {
             let idx = if self.handshake_keys.is_some() { 1 } else { 0 };
             return self.last_activity.max(self.last_send).checked_add(probe_delay(false))
                 .map(|due| (idx, due));
         }
         let mut best: Option<(usize, Duration)> = None;
-        for space_idx in 0..3 {
+        for (space_idx, space) in self.spaces.iter().enumerate() {
             let active = match space_idx {
                 0 => self.initial_keys.is_some(),
                 1 => self.handshake_keys.is_some(),
-                _ => self.handshake_confirmed,
+                2.. => self.handshake_confirmed,
             };
             if !active {
                 continue;
             }
-            if let Some(t) = self.spaces[space_idx].last_ack_eliciting_sent() {
+            if let Some(t) = space.last_ack_eliciting_sent() {
                 let include_delay = space_idx == PnSpaceId::AppData as usize && self.handshake_confirmed;
                 if let Some(due) = t.checked_add(probe_delay(include_delay)) {
                     if best.is_none_or(|(_, cur)| due < cur) {
@@ -1386,7 +1515,8 @@ impl<'a> Connection<'a> {
             consider(Some(*expiry));
         }
         consider(self.pto_deadline().map(|(_, due)| due));
-        if self.connected && !self.spaces[PnSpaceId::AppData as usize].ping_needed {
+        let [_, _, app] = &self.spaces;
+        if self.connected && !app.ping_needed {
             consider(self.local_transport.keep_alive_interval.and_then(|ka| self.last_send.checked_add(ka)));
         }
         next
@@ -1419,8 +1549,8 @@ impl<'a> Connection<'a> {
         }
 
         // 2. Time-based loss detection per space.
-        for space_idx in 0..3 {
-            if self.spaces[space_idx].loss_time.is_some_and(|t| now >= t) {
+        for space_idx in 0..self.spaces.len() {
+            if self.spaces.get(space_idx).and_then(|sp| sp.loss_time).is_some_and(|t| now >= t) {
                 self.detect_losses(space_idx, now);
             }
         }
@@ -1435,17 +1565,22 @@ impl<'a> Connection<'a> {
 
         // 4. Probe Timeout (PTO — RFC 9002 §6.2.4: keep sent packets tracked, send ack-eliciting probes).
         if let Some((pto_space, _)) = self.pto_deadline().filter(|&(_, due)| now >= due) {
+            let Some(space) = self.spaces.get_mut(pto_space) else {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid probe space");
+                return;
+            };
+            space.ping_needed = true;
             self.pto_count = self.pto_count.saturating_add(1);
             self.pto_probes_remaining = 1;
             self.queue_pto_probe_data(pto_space);
-            self.spaces[pto_space].ping_needed = true;
         }
 
         // 5. Keep-alive PING.
         if self.connected
             && self.local_transport.keep_alive_interval.is_some_and(|ka| now.saturating_sub(self.last_send) >= ka)
         {
-            self.spaces[PnSpaceId::AppData as usize].ping_needed = true;
+            let [_, _, app] = &mut self.spaces;
+            app.ping_needed = true;
         }
     }
 
@@ -1459,6 +1594,12 @@ impl<'a> Connection<'a> {
             ConnectionEvent::Datagram { now, remote, bytes } => {
                 let consumed = self.handle_datagram_inner(now, remote, bytes.as_slice(), None);
                 if let Some(nonce) = consumed {
+                    // Only one nonce can be outstanding. Reserve the remaining slot for Drained.
+                    if !self.endpoint_events.is_empty() {
+                        self.close_transport(now, TransportErrorCode::INTERNAL_ERROR,
+                            b"duplicate replay check");
+                        return;
+                    }
                     self.endpoint_events.push_back(EndpointEvent::CheckTicketNonce(nonce));
                 }
             }
@@ -1517,8 +1658,8 @@ impl<'a> Connection<'a> {
     fn initial_frame_limit(&self, token_len: usize) -> usize {
         // The server can replace the Retry SCID with a full-length Initial SCID.
         // Each length fits in two bytes at the guaranteed 1200-byte path MTU.
-        let overhead = 7 + self.local_cid.len() + crate::MAX_CID_LEN
-            + 2 + token_len + 2 + 4 + blaze_tls::AEAD_TAG_LEN;
+        let fixed = 7 + crate::MAX_CID_LEN + 2 + 2 + 4 + blaze_tls::AEAD_TAG_LEN;
+        let overhead = fixed.saturating_add(self.local_cid.len()).saturating_add(token_len);
         crate::DEFAULT_MAX_UDP_PAYLOAD.saturating_sub(overhead).min(MAX_FRAME_PAYLOAD)
     }
 
@@ -1526,12 +1667,14 @@ impl<'a> Connection<'a> {
     // CID length, and the presence of a nonempty token followed by a full tag.
     fn handle_retry(&mut self, now: Duration, scid: ConnectionId, packet: &[u8], token_start: usize) {
         if self.side != Side::Client || self.retry.is_some() || self.has_authenticated_pkt
-            || self.spaces[0].next_pn == 0 || scid == self.orig_dcid
+            || !self.spaces.first().is_some_and(|sp| sp.next_pn != 0) || scid == self.orig_dcid
         {
             return;
         }
-        let (body, tag) = packet.split_at(packet.len() - blaze_tls::AEAD_TAG_LEN);
-        let token = &body[token_start..];
+        let Some(end) = packet.len().checked_sub(blaze_tls::AEAD_TAG_LEN) else { return };
+        let Some(body) = packet.get(..end) else { return };
+        let Some(tag) = packet.get(end..) else { return };
+        let Some(token) = body.get(token_start..).filter(|t| !t.is_empty()) else { return };
         // One ACK range needs at most 19 bytes, plus a possible probe PING.
         if self.initial_frame_limit(token.len()) < 20
             || !blaze_tls::verify_quic_retry_integrity_tag(self.orig_dcid.as_bytes(), body, tag)
@@ -1539,19 +1682,22 @@ impl<'a> Connection<'a> {
             return;
         }
 
-        self.retry = Some(AcceptedRetry {
-            source_connection_id: scid,
-            token: Vec::from_slice_in(token, self.alloc),
-        });
+        let mut saved_token = Vec::new_in(self.alloc);
+        if saved_token.try_extend_from_slice(token).is_err() {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"Retry token allocation failed");
+            return;
+        }
+        self.retry = Some(AcceptedRetry { source_connection_id: scid, token: saved_token });
         // Only the server's first Initial locks its SCID, which can differ from Retry.
         self.remote_cid = scid;
         self.discard_space(PnSpaceId::Initial as usize);
         self.initial_keys = Some(derive_initial_keys(scid.as_bytes(), true));
-        self.crypto_send[0].next_send = 0;
+        let Some(initial) = self.crypto_send.first_mut() else { return };
+        initial.next_send = 0;
 
         // RFC 9002 §6.3. Forget outstanding sends without congestion loss.
         // Reuse the exact ClientHello and 0-RTT keys, never packet numbers.
-        let app = &mut self.spaces[PnSpaceId::AppData as usize];
+        let Some(app) = self.spaces.get_mut(PnSpaceId::AppData as usize) else { return };
         app.ping_needed = false;
         app.loss_time = None;
         let sent = core::mem::replace(&mut app.sent, BTreeMap::new_in(self.alloc));
@@ -1573,7 +1719,7 @@ impl<'a> Connection<'a> {
         if matches!(self.close_state, CloseState::Drained | CloseState::Draining { .. }) {
             return None;
         }
-        if remote != self.remote || datagram.len() > 65_527 {
+        if remote != self.remote || datagram.len() > crate::wire::MAX_UDP_PAYLOAD {
             // Ignore packets from unexpected peer addresses (migration not active).
             return None;
         }
@@ -1593,9 +1739,8 @@ impl<'a> Connection<'a> {
 
         let mut datagram_cid = None;
         let mut consumed_nonce: Option<[u8; 8]> = None;
-        let mut offset = 0usize;
-        while offset < datagram.len() {
-            let slice = &datagram[offset..];
+        let mut slice = datagram;
+        while !slice.is_empty() {
             let Ok(hdr) = inspect_packet(slice, self.local_cid.len()) else {
                 break;
             };
@@ -1611,7 +1756,7 @@ impl<'a> Connection<'a> {
                 version: QUIC_VERSION_1, ty: LongPacketType::Retry, scid, pn_offset, ..
             } = hdr {
                 // Retry has no length field and occupies a datagram by itself.
-                if offset == 0 {
+                if slice.len() == datagram.len() {
                     self.handle_retry(now, scid, slice, pn_offset);
                 }
                 break;
@@ -1629,8 +1774,14 @@ impl<'a> Connection<'a> {
                         self.bytes_received_before_validation.saturating_add(datagram.len());
                 }
             }
-            let mut pkt_buf = Vec::from_slice_in(&slice[..pkt_end], self.alloc);
-            offset += pkt_end;
+            let Some(packet) = slice.get(..pkt_end).filter(|p| !p.is_empty()) else { break };
+            let Some(rest) = slice.get(pkt_end..) else { break };
+            slice = rest;
+            let mut pkt_buf = Vec::new_in(self.alloc);
+            if pkt_buf.try_extend_from_slice(packet).is_err() {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet allocation failed");
+                break;
+            }
 
             match hdr {
                 PacketHeader::Long { ty, version, scid, pn_offset, .. } => {
@@ -1640,8 +1791,9 @@ impl<'a> Connection<'a> {
                             && !self.has_authenticated_pkt
                             && self.retry.is_none()
                             && scid == self.orig_dcid
-                            && !slice[pn_offset..].chunks_exact(4)
-                                .any(|v| v == QUIC_VERSION_1.to_be_bytes())
+                            && packet.get(pn_offset..).is_some_and(|versions| {
+                                !versions.chunks_exact(4).any(|v| v == QUIC_VERSION_1.to_be_bytes())
+                            })
                         {
                             self.close_state = CloseState::Drained;
                             self.emit_lost(ConnectionError::VersionMismatch);
@@ -1669,7 +1821,8 @@ impl<'a> Connection<'a> {
                                 continue;
                             }
                             let Some(keys) = self.initial_keys.as_ref() else { continue };
-                            let largest = self.spaces[PnSpaceId::Initial as usize].largest_recv_pn;
+                            let Some(sp) = self.spaces.get(PnSpaceId::Initial as usize) else { break };
+                            let largest = sp.largest_recv_pn;
                             let opened = match unprotect_and_open(
                                 &mut pkt_buf,
                                 pn_offset,
@@ -1688,7 +1841,12 @@ impl<'a> Connection<'a> {
                                 }
                                 Err(OpenPacketError::DecryptFailed) => continue,
                             };
-                            if !self.spaces[PnSpaceId::Initial as usize].record_recv(opened.pn, now) {
+                            let Some(payload) = pkt_buf.get(opened.payload_start..opened.payload_end) else {
+                                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
+                                break;
+                            };
+                            let Some(sp) = self.spaces.get_mut(PnSpaceId::Initial as usize) else { break };
+                            if !sp.record_recv(opened.pn, now) {
                                 continue;
                             }
                             self.has_authenticated_pkt = true;
@@ -1703,7 +1861,7 @@ impl<'a> Connection<'a> {
                                 PnSpaceId::Initial,
                                 QuicEncryptionLevel::Initial,
                                 now,
-                                &pkt_buf[opened.payload_start..opened.payload_end],
+                                payload,
                                 is_ticket_replayed,
                             );
                             if n.is_some() {
@@ -1722,8 +1880,11 @@ impl<'a> Connection<'a> {
                                 };
                                 if (ch_still_pending || self.pending_replay_check)
                                     && self.buffered_0rtt.len() < MAX_BUFFERED_0RTT
+                                    && self.buffered_0rtt.try_push(pkt_buf).is_err()
                                 {
-                                    self.buffered_0rtt.push(pkt_buf);
+                                    self.close_transport(now, TransportErrorCode::INTERNAL_ERROR,
+                                        b"0-RTT packet queue allocation failed");
+                                    break;
                                 }
                                 continue;
                             }
@@ -1731,7 +1892,8 @@ impl<'a> Connection<'a> {
                         }
                         LongPacketType::Handshake => {
                             let Some(keys) = self.handshake_keys.as_ref() else { continue };
-                            let largest = self.spaces[PnSpaceId::Handshake as usize].largest_recv_pn;
+                            let Some(sp) = self.spaces.get(PnSpaceId::Handshake as usize) else { break };
+                            let largest = sp.largest_recv_pn;
                             let opened = match unprotect_and_open(
                                 &mut pkt_buf,
                                 pn_offset,
@@ -1750,7 +1912,12 @@ impl<'a> Connection<'a> {
                                 }
                                 Err(OpenPacketError::DecryptFailed) => continue,
                             };
-                            if !self.spaces[PnSpaceId::Handshake as usize].record_recv(opened.pn, now) {
+                            let Some(payload) = pkt_buf.get(opened.payload_start..opened.payload_end) else {
+                                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
+                                break;
+                            };
+                            let Some(sp) = self.spaces.get_mut(PnSpaceId::Handshake as usize) else { break };
+                            if !sp.record_recv(opened.pn, now) {
                                 continue;
                             }
                             self.has_authenticated_pkt = true;
@@ -1767,7 +1934,7 @@ impl<'a> Connection<'a> {
                                 PnSpaceId::Handshake,
                                 QuicEncryptionLevel::Handshake,
                                 now,
-                                &pkt_buf[opened.payload_start..opened.payload_end],
+                                payload,
                                 is_ticket_replayed,
                             );
                         }
@@ -1780,7 +1947,8 @@ impl<'a> Connection<'a> {
                         continue;
                     }
                     let Some(keys) = self.one_rtt_keys.as_ref() else { continue };
-                    let largest = self.spaces[PnSpaceId::AppData as usize].largest_recv_pn;
+                    let Some(sp) = self.spaces.get(PnSpaceId::AppData as usize) else { break };
+                    let largest = sp.largest_recv_pn;
                     let opened = match unprotect_and_open(
                         &mut pkt_buf,
                         pn_offset,
@@ -1806,7 +1974,8 @@ impl<'a> Connection<'a> {
                             let mut previous = None;
                             if let Some((old, expiry)) = self.previous_remote_keys.as_ref() {
                                 if now < *expiry {
-                                    pkt_buf.as_mut_slice().copy_from_slice(&slice[..pkt_end]);
+                                    if pkt_buf.len() != packet.len() { break }
+                                    pkt_buf.as_mut_slice().copy_from_slice(packet);
                                     match unprotect_and_open(&mut pkt_buf, pn_offset, false, largest, old) {
                                         Ok(o) => {
                                             if o.key_phase == self.one_rtt_key_phase
@@ -1831,7 +2000,8 @@ impl<'a> Connection<'a> {
                                 o
                             } else {
                                 let Some(next) = self.next_one_rtt_keys.as_ref() else { continue };
-                                pkt_buf.as_mut_slice().copy_from_slice(&slice[..pkt_end]);
+                                if pkt_buf.len() != packet.len() { break }
+                                pkt_buf.as_mut_slice().copy_from_slice(packet);
                                 let o = match unprotect_and_open(
                                     &mut pkt_buf, pn_offset, false, largest, &next.remote,
                                 ) {
@@ -1870,7 +2040,12 @@ impl<'a> Connection<'a> {
                     if self.side == Side::Server {
                         self.zero_rtt_keys = None;
                     }
-                    if !self.spaces[PnSpaceId::AppData as usize].record_recv(opened.pn, now) {
+                    let Some(payload) = pkt_buf.get(opened.payload_start..opened.payload_end) else {
+                        self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
+                        break;
+                    };
+                    let Some(sp) = self.spaces.get_mut(PnSpaceId::AppData as usize) else { break };
+                    if !sp.record_recv(opened.pn, now) {
                         continue;
                     }
                     self.has_authenticated_pkt = true;
@@ -1880,7 +2055,7 @@ impl<'a> Connection<'a> {
                         PnSpaceId::AppData,
                         QuicEncryptionLevel::OneRtt,
                         now,
-                        &pkt_buf[opened.payload_start..opened.payload_end],
+                        payload,
                         is_ticket_replayed,
                     );
                 }
@@ -1913,7 +2088,8 @@ impl<'a> Connection<'a> {
 
     fn process_one_0rtt_packet(&mut self, now: Duration, pn_offset: usize, pkt_buf: &mut [u8]) {
         let Some(keys) = self.zero_rtt_keys.as_ref() else { return };
-        let largest = self.spaces[PnSpaceId::AppData as usize].largest_recv_pn;
+        let Some(sp) = self.spaces.get(PnSpaceId::AppData as usize) else { return };
+        let largest = sp.largest_recv_pn;
         let opened = match unprotect_and_open(pkt_buf, pn_offset, true, largest, keys) {
             Ok(o) => o,
             Err(OpenPacketError::ProtocolViolation) => {
@@ -1926,11 +2102,16 @@ impl<'a> Connection<'a> {
             }
             Err(OpenPacketError::DecryptFailed) => return,
         };
-        if !self.spaces[PnSpaceId::AppData as usize].record_recv(opened.pn, now) {
+        let Some(payload) = pkt_buf.get(opened.payload_start..opened.payload_end) else {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid packet payload range");
+            return;
+        };
+        let Some(sp) = self.spaces.get_mut(PnSpaceId::AppData as usize) else { return };
+        if !sp.record_recv(opened.pn, now) {
             return;
         }
         // 0-RTT and 1-RTT share packet numbers, even across client Finished.
-        self.phase_bounds.current_floor = self.phase_bounds.current_floor.max(opened.pn + 1);
+        self.phase_bounds.current_floor = self.phase_bounds.current_floor.max(opened.pn.saturating_add(1));
         self.has_authenticated_pkt = true;
         self.last_activity = now;
         self.sent_since_last_recv = false;
@@ -1938,7 +2119,7 @@ impl<'a> Connection<'a> {
             PnSpaceId::AppData,
             QuicEncryptionLevel::ZeroRtt,
             now,
-            &pkt_buf[opened.payload_start..opened.payload_end],
+            payload,
             None,
         );
     }
@@ -1979,20 +2160,24 @@ impl<'a> Connection<'a> {
             self.close_transport(now, TransportErrorCode::PROTOCOL_VIOLATION, b"empty QUIC packet");
             return None;
         }
-        let mut pos = 0usize;
+        let mut remaining = payload;
         let mut ack_eliciting = false;
         let mut crypto_touched = false;
         let mut consumed_nonce = None;
 
-        while pos < payload.len() {
-            let (frame, used) = match decode_frame(&payload[pos..], self.alloc) {
+        while !remaining.is_empty() {
+            let (frame, used) = match decode_frame(remaining, self.alloc) {
                 Ok(v) => v,
                 Err(code) => {
                     self.close_transport(now, code, b"malformed QUIC frame");
                     return consumed_nonce;
                 }
             };
-            pos += used;
+            let Some(rest) = remaining.get(used..).filter(|_| used != 0) else {
+                self.close_transport(now, TransportErrorCode::FRAME_ENCODING_ERROR, b"invalid QUIC frame length");
+                return consumed_nonce;
+            };
+            remaining = rest;
             if !self.is_frame_allowed(level, &frame) {
                 self.close_transport(
                     now,
@@ -2031,9 +2216,20 @@ impl<'a> Connection<'a> {
                         QuicEncryptionLevel::Initial => (0, self.handshake_keys.is_some() || self.connected),
                         QuicEncryptionLevel::Handshake => (1, self.connected),
                         QuicEncryptionLevel::OneRtt => (2, false),
-                        QuicEncryptionLevel::ZeroRtt => unreachable!(),
+                        QuicEncryptionLevel::ZeroRtt => {
+                            self.close_transport(
+                                now,
+                                TransportErrorCode::PROTOCOL_VIOLATION,
+                                b"CRYPTO frame in 0-RTT",
+                            );
+                            return consumed_nonce;
+                        }
                     };
-                    if let Err(code) = self.crypto_recv[level_idx].insert(offset, data, past_level) {
+                    let Some(recv) = self.crypto_recv.get_mut(level_idx) else {
+                        self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"missing CRYPTO level");
+                        return consumed_nonce;
+                    };
+                    if let Err(code) = recv.insert(offset, data, past_level) {
                         self.close_transport(now, code, b"invalid CRYPTO range or encryption level");
                         return consumed_nonce;
                     }
@@ -2082,8 +2278,9 @@ impl<'a> Connection<'a> {
                     };
                     if limit > st.max_stream_data {
                         st.max_stream_data = limit;
-                        if st.has_sendable(u64::MAX) {
-                            self.pending_streams.insert(id);
+                        if st.has_sendable(u64::MAX) && self.pending_streams.try_insert(id).is_err() {
+                            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"stream queue allocation failed");
+                            return consumed_nonce;
                         }
                     }
                 }
@@ -2094,12 +2291,15 @@ impl<'a> Connection<'a> {
                     };
                     if limit > *slot {
                         *slot = limit;
-                        self.events.push_back(Event::Stream(StreamEvent::Available { dir }));
+                        self.queue_event(Event::Stream(StreamEvent::Available { dir }));
                     }
                 }
                 Frame::PathChallenge(token) => {
-                    if self.pending_path_responses.len() < 16 {
-                        self.pending_path_responses.push_back(token);
+                    if self.pending_path_responses.len() < 16
+                        && self.pending_path_responses.try_push_back(token).is_err()
+                    {
+                        self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"path response allocation failed");
+                        return consumed_nonce;
                     }
                 }
                 Frame::HandshakeDone => {
@@ -2117,7 +2317,7 @@ impl<'a> Connection<'a> {
                         );
                         return consumed_nonce;
                     };
-                    if (encoded_len as u64) > local_max {
+                    if !u64::try_from(encoded_len).is_ok_and(|len| len <= local_max) {
                         self.close_transport(
                             now,
                             TransportErrorCode::PROTOCOL_VIOLATION,
@@ -2125,13 +2325,20 @@ impl<'a> Connection<'a> {
                         );
                         return consumed_nonce;
                     }
-                    let charge = data.len() + DATAGRAM_ENTRY_OVERHEAD;
-                    if charge <= self.local_transport.datagram_receive_buffer_size
-                        .saturating_sub(self.recv_datagram_bytes)
-                    {
-                        self.recv_datagram_bytes += charge;
-                        self.recv_datagrams.push_back(Vec::from_slice_in(data, self.alloc));
-                        self.events.push_back(Event::DatagramReceived);
+                    let total = self.recv_datagram_bytes.checked_add(DATAGRAM_ENTRY_OVERHEAD)
+                        .and_then(|n| n.checked_add(data.len()));
+                    const MAX_RECV_DATAGRAM_BYTES: usize = 16 << 20;
+                    let limit = self.local_transport.datagram_receive_buffer_size.min(MAX_RECV_DATAGRAM_BYTES);
+                    if let Some(total) = total.filter(|&n| n <= limit) {
+                        let mut bytes = Vec::new_in(self.alloc);
+                        if bytes.try_extend_from_slice(data).is_err()
+                            || self.recv_datagrams.try_push_back(bytes).is_err()
+                        {
+                            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"datagram allocation failed");
+                            return consumed_nonce;
+                        }
+                        self.recv_datagram_bytes = total;
+                        self.queue_event(Event::DatagramReceived);
                     }
                 }
                 Frame::ConnectionCloseTransport { error_code, reason, .. } => {
@@ -2153,10 +2360,16 @@ impl<'a> Connection<'a> {
                     return consumed_nonce;
                 }
             }
+            if self.is_closed() {
+                return consumed_nonce;
+            }
         }
 
         if ack_eliciting {
-            let sp = &mut self.spaces[space as usize];
+            let Some(sp) = self.spaces.get_mut(space as usize) else {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"missing ACK space");
+                return consumed_nonce;
+            };
             sp.ack_eliciting_since_ack = sp.ack_eliciting_since_ack.saturating_add(1);
             // Report a newly observed gap or a gap fill immediately (§13.2.1).
             if space != PnSpaceId::AppData || sp.last_recv_reordered
@@ -2188,12 +2401,22 @@ impl<'a> Connection<'a> {
             QuicEncryptionLevel::ZeroRtt => return None,
         };
         let mut bytes = Vec::new_in(self.alloc);
-        self.crypto_recv[level_idx].drain_contiguous(&mut bytes);
+        let Some(recv) = self.crypto_recv.get_mut(level_idx) else {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"missing CRYPTO level");
+            return None;
+        };
+        if let Err(code) = recv.drain_contiguous(&mut bytes) {
+            self.close_transport(now, code, b"invalid contiguous CRYPTO range");
+            return None;
+        }
         if bytes.is_empty() {
             return None;
         }
 
-        let mut out = Box::new_in(QuicTlsOutput::empty(), self.alloc);
+        let Ok(mut out) = Box::try_new_in(QuicTlsOutput::empty(), self.alloc) else {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"TLS output allocation failed");
+            return None;
+        };
         let res = match &mut self.tls {
             TlsRole::Client { tls, verifier } => {
                 tls.handle_crypto_into(level, &bytes, verifier.as_ref(), &mut out)
@@ -2210,7 +2433,7 @@ impl<'a> Connection<'a> {
                 // TLS sees only contiguous bytes. Reject any undelivered tail
                 // before publishing keys, tickets, early data or Connected.
                 if (out.handshake_keys.is_some() || out.handshake_complete)
-                    && self.crypto_recv[level_idx].buffered_bytes != 0
+                    && recv.buffered_bytes != 0
                 {
                     self.close_transport(now, TransportErrorCode::PROTOCOL_VIOLATION,
                         b"unconsumed CRYPTO at encryption level change");
@@ -2240,11 +2463,10 @@ impl<'a> Connection<'a> {
                 let code = tls_error_code(err, self.side, level);
                 let mut reason_buf = [0u8; MAX_CLOSE_REASON_LEN];
                 let reason_len = write_error_summary(&err, &mut reason_buf);
-                self.close_transport(
-                    now,
-                    code,
-                    &reason_buf[..reason_len],
-                );
+                match reason_buf.get(..reason_len) {
+                    Some(reason) => self.close_transport(now, code, reason),
+                    None => self.close_transport(now, code, b"invalid TLS error summary length"),
+                }
                 None
             }
         }
@@ -2322,8 +2544,10 @@ impl<'a> Connection<'a> {
                                 Dir::Uni => tp.initial_max_stream_data_uni,
                             };
                             stream.max_stream_data = stream.max_stream_data.max(limit);
-                            if stream.has_sendable(u64::MAX) {
-                                self.pending_streams.insert(id);
+                            if stream.has_sendable(u64::MAX) && self.pending_streams.try_insert(id).is_err() {
+                                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR,
+                                    b"early stream queue allocation failed");
+                                return;
                             }
                         }
                     }
@@ -2339,14 +2563,13 @@ impl<'a> Connection<'a> {
             }
         }
 
-        if !out.crypto_initial().is_empty() {
-            self.crypto_send[0].push(out.crypto_initial());
-        }
-        if !out.crypto_handshake().is_empty() {
-            self.crypto_send[1].push(out.crypto_handshake());
-        }
-        if !out.crypto_one_rtt().is_empty() {
-            self.crypto_send[2].push(out.crypto_one_rtt());
+        let [initial, handshake, app] = &mut self.crypto_send;
+        let queued = initial.push(out.crypto_initial())
+            .and_then(|()| handshake.push(out.crypto_handshake()))
+            .and_then(|()| app.push(out.crypto_one_rtt()));
+        if let Err(code) = queued {
+            self.close_transport(now, code, b"could not buffer TLS flight");
+            return;
         }
         if let Some(zrtt) = out.zero_rtt_keys.take() {
             self.zero_rtt_keys = Some(zrtt);
@@ -2358,7 +2581,14 @@ impl<'a> Connection<'a> {
             self.one_rtt_keys = Some(app);
         }
         if let Some(ticket) = out.new_ticket.take() {
-            self.events.push_back(Event::Ticket(Box::new_in(ticket, self.alloc)));
+            let Ok(ticket) = Box::try_new_in(ticket, self.alloc) else {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"ticket allocation failed");
+                return;
+            };
+            self.queue_event(Event::Ticket(ticket));
+            if self.is_closed() {
+                return;
+            }
         }
 
         if out.handshake_complete && !self.connected {
@@ -2390,7 +2620,11 @@ impl<'a> Connection<'a> {
                 self.peer_max_data = self.peer_params.initial_max_data;
                 // Release bytes_in_flight for discarded 0-RTT packets before removing them.
                 let mut discarded_bytes = 0usize;
-                self.spaces[PnSpaceId::AppData as usize].sent.retain(|_, p| {
+                let Some(app) = self.spaces.get_mut(PnSpaceId::AppData as usize) else {
+                    self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"missing application space");
+                    return;
+                };
+                app.sent.retain(|_, p| {
                     if p.is_zero_rtt {
                         if p.in_flight {
                             discarded_bytes = discarded_bytes.saturating_add(p.size);
@@ -2408,13 +2642,16 @@ impl<'a> Connection<'a> {
 
             if self.side == Side::Server {
                 self.handshake_confirmed = true;
-                self.pending_controls.push_back(RetransmitControl::HandshakeDone);
+                self.queue_control(RetransmitControl::HandshakeDone);
+                if self.is_closed() {
+                    return;
+                }
                 self.discard_space(PnSpaceId::Handshake as usize);
             }
             // Reset idle clock on handshake completion and emit Connected!
             self.last_activity = now;
             self.sent_since_last_recv = false;
-            self.events.push_back(Event::Connected);
+            self.queue_event(Event::Connected);
         }
     }
 
@@ -2429,7 +2666,8 @@ impl<'a> Connection<'a> {
         ack: &AckFrame<'_>,
     ) -> Result<(), TransportErrorCode> {
         // RFC 9000 §13.1: ACK for a packet number never sent is a PROTOCOL_VIOLATION.
-        if ack.largest >= self.spaces[space_idx].next_pn {
+        let space = self.spaces.get_mut(space_idx).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+        if ack.largest >= space.next_pn {
             return Err(TransportErrorCode::PROTOCOL_VIOLATION);
         }
         let mut newly_acked_largest: Option<Duration> = None;
@@ -2437,14 +2675,19 @@ impl<'a> Connection<'a> {
 
         // The decoder guarantees disjoint ranges. Seek each range once,
         // visiting only tracked packets, even across huge numeric gaps.
+        let mut upper_bound = space.next_pn;
         for &(start, end) in ack.ranges.iter() {
-            for (&pn, _) in self.spaces[space_idx].sent.range(start..=end) {
-                newly_acked_pns.push(pn);
+            if start > end || end >= upper_bound || end > ack.largest {
+                return Err(TransportErrorCode::PROTOCOL_VIOLATION);
+            }
+            upper_bound = start;
+            for (&pn, _) in space.sent.range(start..=end) {
+                newly_acked_pns.try_push(pn).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
             }
         }
-        let prev_largest = self.spaces[space_idx].largest_acked;
+        let prev_largest = space.largest_acked;
         let new_largest = prev_largest.map_or(ack.largest, |prev| prev.max(ack.largest));
-        self.spaces[space_idx].largest_acked = Some(new_largest);
+        space.largest_acked = Some(new_largest);
         if newly_acked_pns.is_empty() {
             // An untracked ACK-only packet can still advance the loss threshold.
             if prev_largest != Some(new_largest) {
@@ -2452,7 +2695,8 @@ impl<'a> Connection<'a> {
             }
             return Ok(());
         }
-        if self.side == Side::Server || self.handshake_confirmed || self.spaces[1].largest_acked.is_some() {
+        let [_, handshake, _] = &self.spaces;
+        if self.side == Side::Server || self.handshake_confirmed || handshake.largest_acked.is_some() {
             self.pto_count = 0;
         }
 
@@ -2460,7 +2704,9 @@ impl<'a> Connection<'a> {
         let mut acked_for_cc = 0usize;
         let mut fin_acked_streams = Vec::new_in(self.alloc);
         for pn in newly_acked_pns {
-            let pkt = self.spaces[space_idx].sent.remove(&pn).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
+            let pkt = self.spaces.get_mut(space_idx)
+                .and_then(|space| space.sent.remove(&pn))
+                .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
             acked_eliciting |= pkt.ack_eliciting;
             if pkt.in_flight {
                 self.bytes_in_flight = self.bytes_in_flight.checked_sub(pkt.size)
@@ -2478,13 +2724,13 @@ impl<'a> Connection<'a> {
             }
             for (sid, off, len, fin) in pkt.stream_chunks {
                 if let Some(st) = self.send_streams.get_mut(&sid) {
-                    let (emit_fin, became_writable) = st.on_acked(off, len, fin);
+                    let (emit_fin, became_writable) = st.on_acked(off, len, fin)?;
                     if emit_fin {
-                        self.events.push_back(Event::Stream(StreamEvent::Finished { id: sid }));
-                        fin_acked_streams.push(sid);
+                        self.queue_event(Event::Stream(StreamEvent::Finished { id: sid }));
+                        fin_acked_streams.try_push(sid).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
                     }
                     if became_writable {
-                        self.events.push_back(Event::Stream(StreamEvent::Writable { id: sid }));
+                        self.queue_event(Event::Stream(StreamEvent::Writable { id: sid }));
                     }
                 }
             }
@@ -2500,33 +2746,36 @@ impl<'a> Connection<'a> {
             if !self.has_rtt_sample {
                 self.min_rtt = latest;
                 self.smoothed_rtt = latest;
-                self.rttvar = latest / 2;
+                self.rttvar = latest.checked_div(2).ok_or(TransportErrorCode::INTERNAL_ERROR)?;
                 self.has_rtt_sample = true;
             } else {
                 self.min_rtt = self.min_rtt.min(latest);
                 let ack_delay = if space_idx == PnSpaceId::AppData as usize && self.handshake_confirmed {
-                    let ack_delay_us =
-                        ack.delay.saturating_mul(1u64 << self.peer_params.ack_delay_exponent.min(20));
+                    let exponent = u32::try_from(self.peer_params.ack_delay_exponent.min(20))
+                        .map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+                    let ack_delay_us = ack.delay.saturating_mul(2u64.saturating_pow(exponent));
                     Duration::from_micros(ack_delay_us).min(self.peer_max_ack_delay())
                 } else {
                     Duration::ZERO
                 };
-                let adjusted = if latest - self.min_rtt >= ack_delay {
-                    latest - ack_delay
+                let adjusted = if latest.saturating_sub(self.min_rtt) >= ack_delay {
+                    latest.saturating_sub(ack_delay)
                 } else {
                     latest
                 };
                 // Move toward the sample by a fraction of the difference.
                 // Both estimates remain between the inputs even near Duration::MAX.
                 let smooth = |old: Duration, sample: Duration, divisor: u32| {
+                    let step = sample.abs_diff(old).checked_div(divisor)
+                        .ok_or(TransportErrorCode::INTERNAL_ERROR)?;
                     if sample >= old {
-                        old + (sample - old) / divisor
+                        old.checked_add(step)
                     } else {
-                        old - (old - sample) / divisor
-                    }
+                        old.checked_sub(step)
+                    }.ok_or(TransportErrorCode::INTERNAL_ERROR)
                 };
-                self.smoothed_rtt = smooth(self.smoothed_rtt, adjusted, 8);
-                self.rttvar = smooth(self.rttvar, self.smoothed_rtt.abs_diff(adjusted), 4);
+                self.smoothed_rtt = smooth(self.smoothed_rtt, adjusted, 8)?;
+                self.rttvar = smooth(self.rttvar, self.smoothed_rtt.abs_diff(adjusted), 4)?;
             }
         }
 
@@ -2537,38 +2786,55 @@ impl<'a> Connection<'a> {
             let increment = if self.cwnd < self.ssthresh {
                 acked_for_cc
             } else {
-                (self.max_udp_payload.saturating_mul(acked_for_cc) / self.cwnd.max(1)).max(1)
+                self.max_udp_payload.saturating_mul(acked_for_cc)
+                    .checked_div(self.cwnd).ok_or(TransportErrorCode::INTERNAL_ERROR)?.max(1)
             };
-            self.cwnd = self.cwnd.saturating_add(increment).min(4 << 20);
+            self.cwnd = self.cwnd.saturating_add(increment).min(4_194_304);
         }
         Ok(())
     }
 
     fn detect_losses(&mut self, space_idx: usize, now: Duration) {
-        let Some(largest_acked) = self.spaces[space_idx].largest_acked else { return };
+        let Some(space) = self.spaces.get_mut(space_idx) else {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid loss space");
+            return;
+        };
+        let Some(largest_acked) = space.largest_acked else { return };
         let max_rtt = self.latest_rtt.max(self.smoothed_rtt);
-        let loss_delay = max_rtt.saturating_add(max_rtt / 8).max(GRANULARITY);
+        let Some(margin) = max_rtt.checked_div(8) else {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"invalid loss delay");
+            return;
+        };
+        let loss_delay = max_rtt.saturating_add(margin).max(GRANULARITY);
 
         let mut lost_pns = Vec::new_in(self.alloc);
         let mut next_loss_time: Option<Duration> = None;
 
-        for (&pn, pkt) in self.spaces[space_idx].sent.range(..largest_acked) {
+        let collected = space.sent.range(..largest_acked).try_for_each(|(&pn, pkt)| {
             // Subtract the send timestamp, not the threshold: a packet sent at
             // time zero must not be lost before a full loss delay has passed.
-            if now.saturating_sub(pkt.time_sent) >= loss_delay || largest_acked - pn >= PACKET_THRESHOLD {
-                lost_pns.push(pn);
-            } else if let Some(due) = pkt.time_sent.checked_add(loss_delay) {
+            if now.saturating_sub(pkt.time_sent) >= loss_delay
+                || largest_acked.saturating_sub(pn) >= PACKET_THRESHOLD
+            {
+                return lost_pns.try_push(pn);
+            }
+            if let Some(due) = pkt.time_sent.checked_add(loss_delay) {
                 next_loss_time = Some(next_loss_time.map_or(due, |prev| prev.min(due)));
             }
+            Ok(())
+        });
+        if collected.is_err() {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"loss queue allocation failed");
+            return;
         }
-        self.spaces[space_idx].loss_time = next_loss_time;
+        space.loss_time = next_loss_time;
 
         if lost_pns.is_empty() {
             return;
         }
         let mut largest_lost_sent_time: Option<Duration> = None;
         for pn in lost_pns {
-            let Some(pkt) = self.spaces[space_idx].sent.remove(&pn) else {
+            let Some(pkt) = self.spaces.get_mut(space_idx).and_then(|sp| sp.sent.remove(&pn)) else {
                 self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"lost packet missing");
                 return;
             };
@@ -2584,7 +2850,7 @@ impl<'a> Connection<'a> {
             self.congestion_recovery_start.is_none_or(|start| lost_at > start)
         }) {
             self.congestion_recovery_start = Some(now);
-            self.ssthresh = (self.cwnd / 2).max(MIN_CWND).max(self.max_udp_payload.saturating_mul(2));
+            self.ssthresh = self.cwnd.saturating_div(2).max(MIN_CWND).max(self.max_udp_payload.saturating_mul(2));
             self.cwnd = self.ssthresh;
         }
     }
@@ -2592,60 +2858,64 @@ impl<'a> Connection<'a> {
     /// Re-queue frames from the oldest ack-eliciting packet for PTO probing WITHOUT removing it
     /// from `sent` (RFC 9002 §6.2.4: PTO does not declare packets lost!).
     fn queue_pto_probe_data(&mut self, space_idx: usize) {
-        let mut crypto_range = None;
+        let Some(pkt) = self.spaces.get(space_idx)
+            .and_then(|space| space.sent.values().find(|p| p.ack_eliciting)) else { return };
+        let crypto_range = pkt.crypto_range;
         let mut stream_chunks = Vec::new_in(self.alloc);
         let mut controls = Vec::new_in(self.alloc);
-        if let Some((_, pkt)) = self.spaces[space_idx].sent.iter().find(|(_, p)| p.ack_eliciting) {
-            crypto_range = pkt.crypto_range;
-            for &chunk in &pkt.stream_chunks {
-                stream_chunks.push(chunk);
-            }
-            for &ctrl in &pkt.controls {
-                controls.push(ctrl);
-            }
+        if stream_chunks.try_extend_from_slice(&pkt.stream_chunks).is_err()
+            || controls.try_extend_from_slice(&pkt.controls).is_err()
+        {
+            self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"probe allocation failed");
+            return;
         }
+        self.requeue_frames(crypto_range, stream_chunks, controls);
+    }
+
+    fn requeue_packet_contents(&mut self, pkt: SentPacket<'a>) {
+        self.requeue_frames(pkt.crypto_range, pkt.stream_chunks, pkt.controls);
+    }
+
+    fn requeue_frames(
+        &mut self,
+        crypto_range: Option<(QuicEncryptionLevel, usize, usize)>,
+        stream_chunks: Vec<(StreamId, u64, usize, bool), SharedAlloc<'a>>,
+        controls: Vec<RetransmitControl, SharedAlloc<'a>>,
+    ) {
         if let Some((lvl, off, len)) = crypto_range {
-            let idx = match lvl {
-                QuicEncryptionLevel::Initial => 0,
-                QuicEncryptionLevel::Handshake => 1,
-                QuicEncryptionLevel::OneRtt => 2,
-                QuicEncryptionLevel::ZeroRtt => return,
+            let [initial, handshake, app] = &mut self.crypto_send;
+            let crypto = match lvl {
+                QuicEncryptionLevel::Initial => initial,
+                QuicEncryptionLevel::Handshake => handshake,
+                QuicEncryptionLevel::OneRtt => app,
+                QuicEncryptionLevel::ZeroRtt => {
+                    self.close_transport(self.last_activity, TransportErrorCode::INTERNAL_ERROR, b"0-RTT CRYPTO");
+                    return;
+                }
             };
-            self.crypto_send[idx].queue_retransmit(off, len);
+            if let Err(code) = crypto.queue_retransmit(off, len) {
+                self.close_transport(self.last_activity, code, b"CRYPTO retransmission failed");
+                return;
+            }
         }
         for (sid, off, len, fin) in stream_chunks {
             if let Some(st) = self.send_streams.get_mut(&sid) {
-                st.queue_lost(off, len, fin);
-                if st.has_sendable(u64::MAX) {
-                    self.pending_streams.insert(sid);
+                if let Err(code) = st.queue_lost(off, len, fin) {
+                    self.close_transport(self.last_activity, code, b"STREAM retransmission failed");
+                    return;
+                }
+                if st.has_sendable(u64::MAX) && self.pending_streams.try_insert(sid).is_err() {
+                    self.close_transport(
+                        self.last_activity,
+                        TransportErrorCode::INTERNAL_ERROR,
+                        b"pending stream allocation failed",
+                    );
+                    return;
                 }
             }
         }
         for ctrl in controls {
-            self.pending_controls.push_back(ctrl);
-        }
-    }
-
-    fn requeue_packet_contents(&mut self, pkt: SentPacket<'a>) {
-        if let Some((lvl, off, len)) = pkt.crypto_range {
-            let idx = match lvl {
-                QuicEncryptionLevel::Initial => 0,
-                QuicEncryptionLevel::Handshake => 1,
-                QuicEncryptionLevel::OneRtt => 2,
-                QuicEncryptionLevel::ZeroRtt => return,
-            };
-            self.crypto_send[idx].queue_retransmit(off, len);
-        }
-        for (sid, off, len, fin) in pkt.stream_chunks {
-            if let Some(st) = self.send_streams.get_mut(&sid) {
-                st.queue_lost(off, len, fin);
-                if st.has_sendable(u64::MAX) {
-                    self.pending_streams.insert(sid);
-                }
-            }
-        }
-        for ctrl in pkt.controls {
-            self.pending_controls.push_back(ctrl);
+            self.queue_control(ctrl);
         }
     }
 
@@ -2670,32 +2940,41 @@ impl<'a> Connection<'a> {
             Dir::Bi => (&mut self.next_peer_bidi, self.max_peer_bidi),
             Dir::Uni => (&mut self.next_peer_uni, self.max_peer_uni),
         };
-        if idx >= max_slot {
+        if idx >= max_slot.min(crate::wire::MAX_STREAM_COUNT) {
             return Err(TransportErrorCode::STREAM_LIMIT_ERROR);
         }
         if idx >= *next_slot {
             // Lower IDs open implicitly. Keep the interval until a stream is used.
-            *next_slot = idx + 1;
-            self.events.push_back(Event::Stream(StreamEvent::Opened { dir }));
+            *next_slot = idx.checked_add(1).ok_or(TransportErrorCode::STREAM_LIMIT_ERROR)?;
+            self.queue_event(Event::Stream(StreamEvent::Opened { dir }));
         }
-        self.materialize_peer_stream(id);
-        Ok(())
+        self.materialize_peer_stream(id)
     }
 
-    fn materialize_peer_stream(&mut self, id: StreamId) {
+    fn materialize_peer_stream(&mut self, id: StreamId) -> Result<(), TransportErrorCode> {
         let opened = match id.dir() {
             Dir::Bi => self.next_peer_bidi,
             Dir::Uni => self.next_peer_uni,
         };
         if id.initiator() == self.side || id.index() >= opened || self.recv_streams.contains_key(&id) {
-            return;
+            return Ok(());
+        }
+        if self.recv_streams.len() >= MAX_STREAM_STATES
+            || (id.dir() == Dir::Bi && self.send_streams.len() >= MAX_STREAM_STATES)
+        {
+            return Err(TransportErrorCode::INTERNAL_ERROR);
         }
         let window = self.local_transport.initial_max_stream_data;
-        self.recv_streams.insert(id, RecvStreamState::new(window, self.alloc));
+        self.recv_streams.try_insert(id, RecvStreamState::new(window, self.alloc))
+            .map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
         if id.dir() == Dir::Bi {
             let limit = self.peer_params.initial_max_stream_data_bidi_local;
-            self.send_streams.insert(id, SendStreamState::new(limit, self.alloc));
+            if self.send_streams.try_insert(id, SendStreamState::new(limit, self.alloc)).is_err() {
+                self.recv_streams.remove(&id);
+                return Err(TransportErrorCode::INTERNAL_ERROR);
+            }
         }
+        Ok(())
     }
 
     fn on_stream_frame(
@@ -2709,7 +2988,8 @@ impl<'a> Connection<'a> {
         let st = self.recv_streams.get_mut(&id).ok_or(TransportErrorCode::STREAM_STATE_ERROR)?;
         let credit = self.local_max_data.saturating_sub(self.total_recv_data);
         let (delta, readable) = st.insert(offset, data, fin, credit)?;
-        self.total_recv_data += delta;
+        self.total_recv_data = self.total_recv_data.checked_add(delta)
+            .ok_or(TransportErrorCode::FLOW_CONTROL_ERROR)?;
         if st.stopped_code.is_some() {
             st.read_offset = st.highest_recv;
             if delta > 0 {
@@ -2720,7 +3000,7 @@ impl<'a> Connection<'a> {
             }
         }
         if readable {
-            self.events.push_back(Event::Stream(StreamEvent::Readable { id }));
+            self.queue_event(Event::Stream(StreamEvent::Readable { id }));
         }
         Ok(())
     }
@@ -2747,7 +3027,8 @@ impl<'a> Connection<'a> {
             st.final_size = Some(final_size);
         }
         st.highest_recv = final_size;
-        self.total_recv_data += delta;
+        self.total_recv_data = self.total_recv_data.checked_add(delta)
+            .ok_or(TransportErrorCode::FLOW_CONTROL_ERROR)?;
         if st.reset_code.is_none() && !st.fin_delivered {
             let discarded_credit = final_size.saturating_sub(st.read_offset);
             st.read_offset = final_size;
@@ -2755,7 +3036,7 @@ impl<'a> Connection<'a> {
             st.chunks.clear();
             st.buffered_bytes = 0;
             if st.stopped_code.is_none() {
-                self.events.push_back(Event::Stream(StreamEvent::Readable { id }));
+                self.queue_event(Event::Stream(StreamEvent::Readable { id }));
             }
             if discarded_credit > 0 {
                 self.maybe_replenish_conn_window(discarded_credit);
@@ -2791,12 +3072,13 @@ impl<'a> Connection<'a> {
             st.stopped_code = Some(error_code);
             st.buf.clear();
             st.retransmit.clear();
-            self.pending_controls.push_back(RetransmitControl::ResetStream {
+            let final_size = st.next_send;
+            self.queue_control(RetransmitControl::ResetStream {
                 id,
                 code: error_code,
-                final_size: st.next_send,
+                final_size,
             });
-            self.events.push_back(Event::Stream(StreamEvent::Stopped { id, error_code }));
+            self.queue_event(Event::Stream(StreamEvent::Stopped { id, error_code }));
             self.maybe_replenish_peer_streams(id);
         }
         Ok(())
@@ -2846,11 +3128,11 @@ impl<'a> Connection<'a> {
                 self.local_transport.initial_max_streams_uni,
             ),
         };
-        *closed += 1;
-        let target = closed.saturating_add(init_limit).min(1u64 << 60);
-        if target.saturating_sub(*max_slot) >= (init_limit / 2).max(1) {
+        *closed = closed.saturating_add(1);
+        let target = closed.saturating_add(init_limit).min(crate::wire::MAX_STREAM_COUNT);
+        if target.saturating_sub(*max_slot) >= init_limit.checked_div(2).unwrap_or(0).max(1) {
             *max_slot = target;
-            self.pending_controls.push_back(RetransmitControl::MaxStreams { dir, limit: target });
+            self.queue_control(RetransmitControl::MaxStreams { dir, limit: target });
         }
     }
 
@@ -2858,9 +3140,9 @@ impl<'a> Connection<'a> {
         self.total_consumed_data = self.total_consumed_data.saturating_add(consumed);
         let window = self.local_transport.initial_max_data;
         let target = self.total_consumed_data.saturating_add(window).min(crate::varint::VARINT_MAX);
-        if target.saturating_sub(self.local_max_data) >= (window / 2).max(1) {
+        if target.saturating_sub(self.local_max_data) >= window.checked_div(2).unwrap_or(0).max(1) {
             self.local_max_data = target;
-            self.pending_controls.push_back(RetransmitControl::MaxData(target));
+            self.queue_control(RetransmitControl::MaxData(target));
         }
     }
 
@@ -2886,11 +3168,18 @@ impl<'a> Connection<'a> {
         {
             return None;
         }
+        if out.try_reserve(crate::DEFAULT_MAX_UDP_PAYLOAD).is_err() {
+            return None;
+        }
 
         // RFC 9000 §10.2.3: the peer may have missed any part of our flight.
         // Send one datagram per available level, preserving the Initial padding
         // and anti-amplification checks on every poll.
         if let CloseState::Closing { code, next, .. } = &mut self.close_state {
+            let mut payload = Vec::new_in(self.alloc);
+            if payload.try_reserve(MAX_CLOSE_REASON_LEN.saturating_add(12)).is_err() {
+                return None;
+            }
             let app = self.one_rtt_keys.as_ref().map(|_| PnSpaceId::AppData);
             let handshake = self.handshake_keys.as_ref().map(|_| PnSpaceId::Handshake);
             let (space, keys, pn) = loop {
@@ -2910,7 +3199,7 @@ impl<'a> Connection<'a> {
                     }
                 };
                 if let Some(keys) = keys {
-                    let pn = self.spaces[space as usize].next_pn;
+                    let pn = self.spaces.get(space as usize)?.next_pn;
                     if pn <= MAX_PACKET_NUMBER
                         && (!self.handshake_confirmed || space == PnSpaceId::AppData)
                     {
@@ -2919,14 +3208,16 @@ impl<'a> Connection<'a> {
                 }
             };
             let code = *code;
-            self.spaces[space as usize].next_pn += 1;
-            let mut payload = Vec::new_in(self.alloc);
+            self.spaces.get_mut(space as usize)?.next_pn = pn.checked_add(1)?;
             let limit = if space == PnSpaceId::Initial {
                 self.initial_frame_limit(self.initial_token().len())
             } else {
                 MAX_FRAME_PAYLOAD
             };
             code.encode(space, self.close_reason.as_bytes(), limit, &mut payload);
+            if payload.is_empty() {
+                return None;
+            }
             match space {
                 PnSpaceId::Initial => write_long_packet_with_token(
                     LongPacketType::Initial,
@@ -2958,8 +3249,8 @@ impl<'a> Connection<'a> {
                     out,
                 ),
             }
+            let size = out.len().checked_sub(start).filter(|&n| n != 0)?;
             self.last_send = now;
-            let size = out.len() - start;
             if self.side == Side::Server && !self.addr_validated {
                 self.bytes_sent_before_validation =
                     self.bytes_sent_before_validation.saturating_add(size);
@@ -2978,10 +3269,9 @@ impl<'a> Connection<'a> {
         }
 
         // 2. Initial packet (if Initial keys exist and anything pending).
+        let initial = self.spaces.first()?;
         if self.initial_keys.is_some()
-            && (self.crypto_send[0].has_pending()
-                || self.spaces[0].ack_needed
-                || self.spaces[0].ping_needed)
+            && (self.crypto_send.first()?.has_pending() || initial.ack_needed || initial.ping_needed)
         {
             if let Some(tx) = self.emit_long_crypto_packet(
                 now,
@@ -2998,10 +3288,11 @@ impl<'a> Connection<'a> {
         }
 
         // 3. Handshake packet (if Handshake keys exist and anything pending).
+        let handshake = self.spaces.get(PnSpaceId::Handshake as usize)?;
         if self.handshake_keys.is_some()
-            && (self.crypto_send[1].has_pending()
-                || self.spaces[1].ack_needed
-                || self.spaces[1].ping_needed)
+            && (self.crypto_send.get(PnSpaceId::Handshake as usize)?.has_pending()
+                || handshake.ack_needed
+                || handshake.ping_needed)
         {
             if let Some(tx) = self.emit_long_crypto_packet(
                 now,
@@ -3043,28 +3334,45 @@ impl<'a> Connection<'a> {
     ) -> Option<Transmit> {
         let start = out.len();
         let space_idx = space as usize;
-        let can_send = self.cwnd.saturating_sub(self.bytes_in_flight) >= 1200
-            || (self.pto_probes_remaining > 0 && self.spaces[space_idx].ping_needed);
-        if !can_send && ty == LongPacketType::Initial && self.side == Side::Client {
-            return None;
-        }
-        let mut payload = Vec::new_in(self.alloc);
-        let mut ack_eliciting = false;
-        let mut crypto_range = None;
-
         let frame_limit = if ty == LongPacketType::Initial {
             self.initial_frame_limit(self.initial_token().len())
         } else {
             MAX_FRAME_PAYLOAD
         };
-        if self.spaces[space_idx].ack_needed && !self.spaces[space_idx].recv_ranges.is_empty() {
-            let ranges = self.spaces[space_idx].recv_ranges.as_slice();
+        let state = self.spaces.get_mut(space_idx)?;
+        let pn = state.next_pn;
+        if pn > MAX_PACKET_NUMBER {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet number exhausted");
+            return None;
+        }
+        if state.sent.len() >= MAX_SENT_PACKETS {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"sent packet limit");
+            return None;
+        }
+        let can_send = self.cwnd.saturating_sub(self.bytes_in_flight) >= 1200
+            || (self.pto_probes_remaining > 0 && state.ping_needed);
+        if !can_send && ty == LongPacketType::Initial && self.side == Side::Client {
+            return None;
+        }
+        let mut payload = Vec::new_in(self.alloc);
+        if payload.try_reserve(frame_limit).is_err() {
+            return None;
+        }
+        let mut ack_eliciting = false;
+        let mut crypto_range = None;
+
+        if state.ack_needed && !state.recv_ranges.is_empty() {
+            let ranges = state.recv_ranges.as_slice();
             // Worst case 19 bytes for the first range, 16 per extra range.
-            let count = 1 + frame_limit.saturating_sub(20) / 16;
-            put_ack(&mut payload, &ranges[ranges.len().saturating_sub(count)..], 0);
-            self.spaces[space_idx].ack_needed = false;
-            self.spaces[space_idx].ack_due = None;
-            self.spaces[space_idx].ack_eliciting_since_ack = 0;
+            let count = frame_limit.checked_sub(20)?.checked_div(16)?.checked_add(1)?;
+            put_ack(&mut payload, ranges.get(ranges.len().saturating_sub(count)..)?, 0);
+            if payload.is_empty() {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"ACK encoding");
+                return None;
+            }
+            state.ack_needed = false;
+            state.ack_due = None;
+            state.ack_eliciting_since_ack = 0;
         }
 
         let budget = if can_send {
@@ -3072,20 +3380,28 @@ impl<'a> Connection<'a> {
         } else {
             0
         };
-        if let Some((off, len)) = self.crypto_send[space_idx].take_chunk(budget) {
-            put_crypto(
-                &mut payload,
-                off as u64,
-                &self.crypto_send[space_idx].buf[off..off + len],
-            );
+        let crypto = self.crypto_send.get_mut(space_idx)?;
+        if let Some((off, len)) = crypto.take_chunk(budget) {
+            let bytes = off.checked_add(len).and_then(|end| crypto.buf.get(off..end));
+            let (Ok(offset), Some(bytes)) = (u64::try_from(off), bytes) else {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto range");
+                return None;
+            };
+            let before = payload.len();
+            put_crypto(&mut payload, offset, bytes);
+            if payload.len() == before {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto frame");
+                return None;
+            }
             crypto_range = Some((level, off, len));
             ack_eliciting = true;
         }
 
-        if can_send && self.spaces[space_idx].ping_needed {
-            self.spaces[space_idx].ping_needed = false;
+        if can_send && state.ping_needed {
+            state.ping_needed = false;
             if !ack_eliciting {
-                payload.push(FRAME_PING as u8);
+                let Ok(ping) = u8::try_from(FRAME_PING) else { return None };
+                payload.push(ping);
                 ack_eliciting = true;
             }
         }
@@ -3094,12 +3410,7 @@ impl<'a> Connection<'a> {
             return None;
         }
 
-        let pn = self.spaces[space_idx].next_pn;
-        if pn > MAX_PACKET_NUMBER {
-            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet number exhausted");
-            return None;
-        }
-        self.spaces[space_idx].next_pn += 1;
+        state.next_pn = pn.checked_add(1)?;
         // RFC 9000 §14.1: Client Initial and ack-eliciting Server Initial padded to >= 1200 bytes.
         let pad = if ty == LongPacketType::Initial && (self.side == Side::Client || ack_eliciting) {
             1200
@@ -3116,13 +3427,27 @@ impl<'a> Connection<'a> {
         write_long_packet_with_token(
             ty, &self.remote_cid, &self.local_cid, token, pn, &payload, pad, keys, out,
         );
-        let size = out.len() - start;
-        self.last_send = now;
-        if self.side == Side::Server && !self.addr_validated {
-            self.bytes_sent_before_validation =
-                self.bytes_sent_before_validation.saturating_add(size);
-        }
+        let Some(size) = out.len().checked_sub(start).filter(|&n| n != 0) else {
+            out.truncate(start);
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"long packet encoding");
+            return None;
+        };
         if ack_eliciting || pad != 0 {
+            let packet = SentPacket {
+                time_sent: now,
+                ack_eliciting,
+                in_flight: true,
+                size,
+                is_zero_rtt: false,
+                crypto_range,
+                stream_chunks: Vec::new_in(self.alloc),
+                controls: Vec::new_in(self.alloc),
+            };
+            if self.spaces.get_mut(space_idx).is_none_or(|s| s.sent.try_insert(pn, packet).is_err()) {
+                out.truncate(start);
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet history");
+                return None;
+            }
             self.bytes_in_flight = self.bytes_in_flight.saturating_add(size);
             if ack_eliciting && !self.sent_since_last_recv {
                 self.last_activity = now;
@@ -3131,19 +3456,11 @@ impl<'a> Connection<'a> {
             if ack_eliciting {
                 self.pto_probes_remaining = self.pto_probes_remaining.saturating_sub(1);
             }
-            self.spaces[space_idx].sent.insert(
-                pn,
-                SentPacket {
-                    time_sent: now,
-                    ack_eliciting,
-                    in_flight: true,
-                    size,
-                    is_zero_rtt: false,
-                    crypto_range,
-                    stream_chunks: Vec::new_in(self.alloc),
-                    controls: Vec::new_in(self.alloc),
-                },
-            );
+        }
+        self.last_send = now;
+        if self.side == Side::Server && !self.addr_validated {
+            self.bytes_sent_before_validation =
+                self.bytes_sent_before_validation.saturating_add(size);
         }
         // RFC 9001 §4.9.1: Client discards Initial keys when sending its first Handshake packet.
         if ty == LongPacketType::Handshake && self.side == Side::Client && self.initial_keys.is_some()
@@ -3161,8 +3478,22 @@ impl<'a> Connection<'a> {
     ) -> Option<Transmit> {
         let start = out.len();
         let space_idx = PnSpaceId::AppData as usize;
-        let can_send_data = self.cwnd.saturating_sub(self.bytes_in_flight) >= 1200
-            || (self.pto_probes_remaining > 0 && self.spaces[space_idx].ping_needed);
+        let state = self.spaces.get_mut(space_idx)?;
+        let pn = state.next_pn;
+        if pn > MAX_PACKET_NUMBER {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet number exhausted");
+            return None;
+        }
+        // ACK-only packets need no history. Reserve the final slot for a PTO
+        // probe and fail explicitly if even that probe goes unacknowledged.
+        let probe = self.pto_probes_remaining > 0 && state.ping_needed;
+        if probe && state.sent.len() >= MAX_SENT_PACKETS {
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"sent packet limit");
+            return None;
+        }
+        let can_send_data = probe
+            || (state.sent.len() < MAX_SENT_PACKETS.saturating_sub(1)
+                && self.cwnd.saturating_sub(self.bytes_in_flight) >= 1200);
         let mut payload = Vec::new_in(self.alloc);
         let mut ack_eliciting = false;
         let mut crypto_range = None;
@@ -3170,38 +3501,58 @@ impl<'a> Connection<'a> {
         let mut controls = Vec::new_in(self.alloc);
 
         // 1. ACK (1-RTT only; never in 0-RTT per RFC 9000 §12.5).
-        let send_ack = !is_zero_rtt
-            && self.spaces[space_idx].ack_needed
-            && !self.spaces[space_idx].recv_ranges.is_empty();
+        let send_ack = !is_zero_rtt && state.ack_needed && !state.recv_ranges.is_empty();
+        let queued = !self.send_datagrams.is_empty() || !self.pending_streams.is_empty()
+            || (!is_zero_rtt && (state.ping_needed || !self.pending_path_responses.is_empty()
+                || !self.pending_controls.is_empty() || self.crypto_send.get(space_idx)?.has_pending()));
+        if !send_ack && !(can_send_data && queued) {
+            return None;
+        }
+        if payload.try_reserve(MAX_FRAME_PAYLOAD).is_err() {
+            return None;
+        }
         if send_ack {
-            let delay_us = now
-                .saturating_sub(self.spaces[space_idx].largest_recv_time)
-                .as_micros();
-            let delay_enc = (delay_us >> 3).min(u128::from(crate::VARINT_MAX)) as u64; // default ack_delay_exponent = 3
-            put_ack(&mut payload, &self.spaces[space_idx].recv_ranges, delay_enc);
-            self.spaces[space_idx].ack_needed = false;
-            self.spaces[space_idx].ack_due = None;
-            self.spaces[space_idx].ack_eliciting_since_ack = 0;
+            let delay_us = now.saturating_sub(state.largest_recv_time).as_micros();
+            // Default ack_delay_exponent = 3.
+            let delay = delay_us.checked_shr(3)?.min(u128::from(crate::VARINT_MAX));
+            let Ok(delay_enc) = u64::try_from(delay) else { return None };
+            put_ack(&mut payload, &state.recv_ranges, delay_enc);
+            if payload.is_empty() {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"ACK encoding");
+                return None;
+            }
+            state.ack_needed = false;
+            state.ack_due = None;
+            state.ack_eliciting_since_ack = 0;
         }
 
         // 2. PATH_RESPONSE (1-RTT only).
         if can_send_data && !is_zero_rtt {
-            while let Some(tok) = self.pending_path_responses.pop_front() {
-                if payload.len() + 9 > MAX_FRAME_PAYLOAD {
-                    self.pending_path_responses.push_front(tok);
-                    break;
-                }
-                payload.push(FRAME_PATH_RESPONSE as u8);
+            while MAX_FRAME_PAYLOAD.saturating_sub(payload.len()) >= 9 {
+                let Some(tok) = self.pending_path_responses.pop_front() else { break };
+                let Ok(response) = u8::try_from(FRAME_PATH_RESPONSE) else { return None };
+                payload.push(response);
                 payload.extend_from_slice(&tok);
                 ack_eliciting = true;
             }
         }
 
         // 3. 1-RTT CRYPTO (`NewSessionTicket`, 1-RTT only).
-        if can_send_data && !is_zero_rtt && self.crypto_send[2].has_pending() {
+        if can_send_data && !is_zero_rtt {
             let budget = MAX_FRAME_PAYLOAD.saturating_sub(payload.len()).saturating_sub(16);
-            if let Some((off, len)) = self.crypto_send[2].take_chunk(budget) {
-                put_crypto(&mut payload, off as u64, &self.crypto_send[2].buf[off..off + len]);
+            let crypto = self.crypto_send.get_mut(space_idx)?;
+            if let Some((off, len)) = crypto.take_chunk(budget) {
+                let bytes = off.checked_add(len).and_then(|end| crypto.buf.get(off..end));
+                let (Ok(offset), Some(bytes)) = (u64::try_from(off), bytes) else {
+                    self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto range");
+                    return None;
+                };
+                let before = payload.len();
+                put_crypto(&mut payload, offset, bytes);
+                if payload.len() == before {
+                    self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"crypto frame");
+                    return None;
+                }
                 crypto_range = Some((QuicEncryptionLevel::OneRtt, off, len));
                 ack_eliciting = true;
             }
@@ -3209,14 +3560,13 @@ impl<'a> Connection<'a> {
 
         // 4. Pending control frames (`HANDSHAKE_DONE`, `RESET_STREAM`, `STOP_SENDING`, `MAX_*`).
         if can_send_data && !is_zero_rtt {
-            while let Some(ctrl) = self.pending_controls.pop_front() {
-                if payload.len() + 32 > MAX_FRAME_PAYLOAD {
-                    self.pending_controls.push_front(ctrl);
-                    break;
-                }
+            while MAX_FRAME_PAYLOAD.saturating_sub(payload.len()) >= 32 {
+                let Some(ctrl) = self.pending_controls.pop_front() else { break };
+                let before = payload.len();
                 match ctrl {
                     RetransmitControl::HandshakeDone => {
-                        payload.push(FRAME_HANDSHAKE_DONE as u8);
+                        let Ok(done) = u8::try_from(FRAME_HANDSHAKE_DONE) else { return None };
+                        payload.push(done);
                     }
                     RetransmitControl::ResetStream { id, code, final_size } => {
                         put_reset_stream(&mut payload, id, code, final_size);
@@ -3234,7 +3584,10 @@ impl<'a> Connection<'a> {
                         put_max_streams(&mut payload, dir, limit);
                     }
                 }
-                controls.push(ctrl);
+                if payload.len() == before || controls.try_push(ctrl).is_err() {
+                    self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"control frame");
+                    return None;
+                }
                 ack_eliciting = true;
             }
         }
@@ -3242,11 +3595,20 @@ impl<'a> Connection<'a> {
         // 5. RFC 9221 permits DATAGRAM in both 0-RTT and 1-RTT.
         if can_send_data {
             while let Some(dgram) = self.send_datagrams.front() {
-                if payload.len() + dgram.len() + 8 > MAX_FRAME_PAYLOAD && !payload.is_empty() {
+                // Admission checked the encoded length against MAX_FRAME_PAYLOAD.
+                // Reserve a conservative header when packing additional frames.
+                if !payload.is_empty()
+                    && dgram.len().saturating_add(8) > MAX_FRAME_PAYLOAD.saturating_sub(payload.len())
+                {
                     break;
                 }
                 let Some(dgram) = self.send_datagrams.pop_front() else { break };
+                let before = payload.len();
                 put_datagram(&mut payload, &dgram);
+                if payload.len() == before {
+                    self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"datagram frame");
+                    return None;
+                }
                 ack_eliciting = true;
             }
         }
@@ -3257,25 +3619,43 @@ impl<'a> Connection<'a> {
             // Keep connection-blocked streams pending. Stream-blocked ones
             // are reactivated by MAX_STREAM_DATA, and completed ones leave the set.
             let mut inactive = Vec::new_in(self.alloc);
+            let mut stream_error: Option<&[u8]> = None;
             for &id in self.pending_streams.iter() {
                 let budget = MAX_FRAME_PAYLOAD.saturating_sub(payload.len()).saturating_sub(24);
                 if budget == 0 {
                     break;
                 }
-                let Some(st) = self.send_streams.get_mut(&id) else {
-                    inactive.push(id);
-                    continue;
-                };
-                if let Some((off, buf_idx, len, fin, fresh)) = st.take_send(budget, conn_credit) {
-                    put_stream(&mut payload, id, off, fin, &st.buf[buf_idx..buf_idx + len]);
-                    self.total_sent_data += fresh;
-                    conn_credit = conn_credit.saturating_sub(fresh);
-                    stream_chunks.push((id, off, len, fin));
-                    ack_eliciting = true;
+                if let Some(st) = self.send_streams.get_mut(&id) {
+                    if let Some((off, at, len, fin, fresh)) = st.take_send(budget, conn_credit) {
+                        let bytes = at.checked_add(len).and_then(|end| st.buf.get(at..end));
+                        let (Some(bytes), Some(credit), Some(total)) = (
+                            bytes, conn_credit.checked_sub(fresh), self.total_sent_data.checked_add(fresh),
+                        ) else {
+                            stream_error = Some(b"stream range or credit");
+                            break;
+                        };
+                        let before = payload.len();
+                        put_stream(&mut payload, id, off, fin, bytes);
+                        if payload.len() == before || stream_chunks.try_push((id, off, len, fin)).is_err() {
+                            stream_error = Some(b"stream frame");
+                            break;
+                        }
+                        conn_credit = credit;
+                        self.total_sent_data = total;
+                        ack_eliciting = true;
+                    }
+                    if st.has_sendable(u64::MAX) {
+                        continue;
+                    }
                 }
-                if !st.has_sendable(u64::MAX) {
-                    inactive.push(id);
+                if inactive.try_push(id).is_err() {
+                    stream_error = Some(b"inactive stream list");
+                    break;
                 }
+            }
+            if let Some(reason) = stream_error {
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, reason);
+                return None;
             }
             for id in inactive {
                 self.pending_streams.remove(&id);
@@ -3283,10 +3663,11 @@ impl<'a> Connection<'a> {
         }
 
         // 7. Keep-alive or PTO PING.
-        if can_send_data && !is_zero_rtt && self.spaces[space_idx].ping_needed {
-            self.spaces[space_idx].ping_needed = false;
+        if can_send_data && !is_zero_rtt && state.ping_needed {
+            state.ping_needed = false;
             if !ack_eliciting {
-                payload.push(FRAME_PING as u8);
+                let Ok(ping) = u8::try_from(FRAME_PING) else { return None };
+                payload.push(ping);
                 ack_eliciting = true;
             }
         }
@@ -3295,12 +3676,7 @@ impl<'a> Connection<'a> {
             return None;
         }
 
-        let pn = self.spaces[space_idx].next_pn;
-        if pn > MAX_PACKET_NUMBER {
-            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet number exhausted");
-            return None;
-        }
-        self.spaces[space_idx].next_pn += 1;
+        state.next_pn = pn.checked_add(1)?;
         if is_zero_rtt {
             let keys = self.zero_rtt_keys.as_ref()?;
             write_long_packet(
@@ -3323,37 +3699,43 @@ impl<'a> Connection<'a> {
                 keys,
                 out,
             );
-            // The highest acknowledged PN belongs to the latest phase.
-            if send_ack && self.connected && self.next_one_rtt_keys.is_none() && out.len() > start {
-                self.prepare_next_phase();
-            }
         }
-        let size = out.len() - start;
-        self.last_send = now;
-        if self.side == Side::Server && !self.addr_validated {
-            self.bytes_sent_before_validation =
-                self.bytes_sent_before_validation.saturating_add(size);
-        }
+        let Some(size) = out.len().checked_sub(start).filter(|&n| n != 0) else {
+            out.truncate(start);
+            self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"app packet encoding");
+            return None;
+        };
         if ack_eliciting {
+            let packet = SentPacket {
+                time_sent: now,
+                ack_eliciting,
+                in_flight: true,
+                size,
+                is_zero_rtt,
+                crypto_range,
+                stream_chunks,
+                controls,
+            };
+            if state.sent.try_insert(pn, packet).is_err() {
+                out.truncate(start);
+                self.close_transport(now, TransportErrorCode::INTERNAL_ERROR, b"packet history");
+                return None;
+            }
             self.bytes_in_flight = self.bytes_in_flight.saturating_add(size);
             if !self.sent_since_last_recv {
                 self.last_activity = now;
                 self.sent_since_last_recv = true;
             }
             self.pto_probes_remaining = self.pto_probes_remaining.saturating_sub(1);
-            self.spaces[space_idx].sent.insert(
-                pn,
-                SentPacket {
-                    time_sent: now,
-                    ack_eliciting,
-                    in_flight: true,
-                    size,
-                    is_zero_rtt,
-                    crypto_range,
-                    stream_chunks,
-                    controls,
-                },
-            );
+        }
+        // The highest acknowledged PN belongs to the latest phase.
+        if send_ack && self.connected && self.next_one_rtt_keys.is_none() {
+            self.prepare_next_phase();
+        }
+        self.last_send = now;
+        if self.side == Side::Server && !self.addr_validated {
+            self.bytes_sent_before_validation =
+                self.bytes_sent_before_validation.saturating_add(size);
         }
         Some(Transmit { destination: self.remote, size })
     }
@@ -3369,7 +3751,7 @@ pub struct Streams<'c, 'a> {
 }
 
 impl<'a> Streams<'_, 'a> {
-    /// Open the next locally-initiated stream of direction `dir`, or `None` if at peer's `MAX_STREAMS`.
+    /// Open a local stream if peer credit and local stream state are available.
     pub fn open(&mut self, dir: Dir) -> Option<StreamId> {
         let (next_slot, max_slot, send_win) = match dir {
             Dir::Bi => (
@@ -3384,17 +3766,28 @@ impl<'a> Streams<'_, 'a> {
                 self.conn.peer_params.initial_max_stream_data_uni,
             ),
         };
-        if *next_slot >= max_slot.min(1u64 << 60) {
+        if *next_slot >= max_slot.min(crate::wire::MAX_STREAM_COUNT)
+            || self.conn.send_streams.len() >= MAX_STREAM_STATES
+            || (dir == Dir::Bi && self.conn.recv_streams.len() >= MAX_STREAM_STATES)
+        {
             return None;
         }
         let idx = *next_slot;
-        *next_slot += 1;
+        let next = idx.checked_add(1)?;
         let id = StreamId::new(self.conn.side, dir, idx);
-        self.conn.send_streams.insert(id, SendStreamState::new(send_win, self.conn.alloc));
+        let send = SendStreamState::new(send_win, self.conn.alloc);
+        if self.conn.send_streams.try_insert(id, send).is_err() {
+            return None;
+        }
         if dir == Dir::Bi {
             let recv_win = self.conn.local_transport.initial_max_stream_data;
-            self.conn.recv_streams.insert(id, RecvStreamState::new(recv_win, self.conn.alloc));
+            let recv = RecvStreamState::new(recv_win, self.conn.alloc);
+            if self.conn.recv_streams.try_insert(id, recv).is_err() {
+                self.conn.send_streams.remove(&id);
+                return None;
+            }
         }
+        *next_slot = next;
         Some(id)
     }
 
@@ -3404,7 +3797,7 @@ impl<'a> Streams<'_, 'a> {
             Dir::Bi => (&mut self.conn.next_accept_bidi, self.conn.next_peer_bidi),
             Dir::Uni => (&mut self.conn.next_accept_uni, self.conn.next_peer_uni),
         };
-        if *next >= opened {
+        if *next >= opened.min(crate::wire::MAX_STREAM_COUNT) {
             return None;
         }
         let peer = match self.conn.side {
@@ -3412,7 +3805,7 @@ impl<'a> Streams<'_, 'a> {
             Side::Server => Side::Client,
         };
         let id = StreamId::new(peer, dir, *next);
-        *next += 1;
+        *next = next.checked_add(1)?;
         Some(id)
     }
 }
@@ -3433,21 +3826,32 @@ impl SendStream<'_, '_> {
         if st.fin_queued || st.reset_code.is_some() {
             return Err(WriteError::ClosedStream);
         }
-        let room = SEND_STREAM_BUF_CAP.saturating_sub(st.buf.len() - st.buf_head);
+        let queued = st.buf.len().checked_sub(st.buf_head).ok_or(WriteError::ClosedStream)?;
+        let room = SEND_STREAM_BUF_CAP.saturating_sub(queued);
         if room == 0 {
             st.was_blocked = true;
             return Err(WriteError::Blocked);
         }
-        let remaining = crate::varint::VARINT_MAX - st.write_end;
+        let remaining = crate::varint::VARINT_MAX.saturating_sub(st.write_end);
         if remaining == 0 {
             return Err(WriteError::ClosedStream);
         }
         let take = data.len().min(room).min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        st.buf.extend_from_slice(&data[..take]);
-        st.write_end += take as u64;
-        if st.has_sendable(u64::MAX) {
-            self.conn.pending_streams.insert(self.id);
+        let bytes = data.get(..take).ok_or(WriteError::ClosedStream)?;
+        let len = u64::try_from(take).map_err(|_| WriteError::ClosedStream)?;
+        let end = st.write_end.checked_add(len).ok_or(WriteError::ClosedStream)?;
+        if st.buf.try_reserve(take).is_err() {
+            self.conn.close_transport(self.conn.last_activity, TransportErrorCode::INTERNAL_ERROR, b"stream send buffer");
+            return Err(WriteError::ClosedStream);
         }
+        if st.has_sendable(u64::MAX) || (end > st.next_send && st.next_send < st.max_stream_data) {
+            if self.conn.pending_streams.try_insert(self.id).is_err() {
+                self.conn.close_transport(self.conn.last_activity, TransportErrorCode::INTERNAL_ERROR, b"pending stream allocation");
+                return Err(WriteError::ClosedStream);
+            }
+        }
+        st.buf.extend_from_slice(bytes);
+        st.write_end = end;
         if take < data.len() {
             st.was_blocked = true;
         }
@@ -3463,8 +3867,11 @@ impl SendStream<'_, '_> {
         if st.reset_code.is_some() || st.fin_queued {
             return Err(FinishError::ClosedStream);
         }
+        if self.conn.pending_streams.try_insert(self.id).is_err() {
+            self.conn.close_transport(self.conn.last_activity, TransportErrorCode::INTERNAL_ERROR, b"pending FIN allocation");
+            return Err(FinishError::ClosedStream);
+        }
         st.fin_queued = true;
-        self.conn.pending_streams.insert(self.id);
         Ok(())
     }
 
@@ -3478,7 +3885,7 @@ impl SendStream<'_, '_> {
         let final_size = st.next_send;
         st.buf.clear();
         st.retransmit.clear();
-        self.conn.pending_controls.push_back(RetransmitControl::ResetStream {
+        self.conn.queue_control(RetransmitControl::ResetStream {
             id: self.id,
             code: error_code,
             final_size,
@@ -3509,15 +3916,15 @@ impl<'c, 'a> RecvStream<'c, 'a> {
         if st.stopped_code.is_some() || st.fin_delivered || st.reset_code.is_some() {
             return Err(ClosedStream);
         }
+        let discarded = st.highest_recv.checked_sub(st.read_offset).ok_or(ClosedStream)?;
         st.stopped_code = Some(error_code);
-        let discarded = st.highest_recv - st.read_offset;
         st.read_offset = st.highest_recv;
         st.chunks.clear();
         st.buffered_bytes = 0;
         if discarded > 0 {
             self.conn.maybe_replenish_conn_window(discarded);
         }
-        self.conn.pending_controls.push_back(RetransmitControl::StopSending {
+        self.conn.queue_control(RetransmitControl::StopSending {
             id: self.id,
             code: error_code,
         });
@@ -3544,9 +3951,15 @@ impl<'a> Chunks<'_, 'a> {
         let Some(st) = self.conn.recv_streams.get_mut(&self.id) else {
             return Ok(None);
         };
-        match st.next_chunk(max_len)? {
+        let result = st.next_chunk(max_len);
+        // A readable stream cannot generate another readability edge if copying
+        // a partial chunk failed. Wake the caller through ConnectionLost.
+        if matches!(&result, Err(ReadError::Blocked)) && max_len != 0 && st.has_readable() {
+            self.conn.close_transport(self.conn.last_activity, TransportErrorCode::INTERNAL_ERROR, b"stream read buffer");
+        }
+        match result? {
             Some(bytes) => {
-                self.consumed += bytes.len() as u64;
+                self.consumed = self.consumed.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
                 Ok(Some(Chunk { bytes }))
             }
             None => {
@@ -3563,9 +3976,7 @@ impl<'a> Chunks<'_, 'a> {
         if let Some(new_limit) = self.conn.recv_streams.get_mut(&self.id)
             .and_then(RecvStreamState::maybe_replenish_window)
         {
-            self.conn
-                .pending_controls
-                .push_back(RetransmitControl::MaxStreamData { id: self.id, limit: new_limit });
+            self.conn.queue_control(RetransmitControl::MaxStreamData { id: self.id, limit: new_limit });
             sent_fc = true;
         }
         if self.consumed > 0 {
@@ -3592,23 +4003,27 @@ impl<'a> Datagrams<'_, 'a> {
             return Err(SendDatagramError::UnsupportedByPeer);
         };
         // RFC 9221 §3: max_datagram_frame_size applies to the encoded DATAGRAM frame (type + len + payload).
-        let len_vi = VarInt::from_u64(data.len() as u64).map_or(8, VarInt::encoded_len);
+        let len = u64::try_from(data.len()).map_err(|_| SendDatagramError::TooLarge)?;
+        let len_vi = VarInt::from_u64(len).map_err(|_| SendDatagramError::TooLarge)?.encoded_len();
         let encoded_len = 1usize.saturating_add(len_vi).saturating_add(data.len());
-        if (encoded_len as u64) > peer_max || encoded_len > MAX_FRAME_PAYLOAD {
+        if encoded_len > MAX_FRAME_PAYLOAD
+            || u64::try_from(encoded_len).map_err(|_| SendDatagramError::TooLarge)? > peer_max
+        {
             return Err(SendDatagramError::TooLarge);
         }
+        let mut payload = Vec::new_in(self.conn.alloc);
+        payload.try_extend_from_slice(data).map_err(|_| SendDatagramError::Disabled)?;
         if self.conn.send_datagrams.len() >= MAX_SEND_DATAGRAMS {
             self.conn.send_datagrams.pop_front();
         }
-        self.conn.send_datagrams.push_back(Vec::from_slice_in(data, self.conn.alloc));
-        Ok(())
+        self.conn.send_datagrams.try_push_back(payload).map_err(|_| SendDatagramError::Disabled)
     }
 
     /// Pop the oldest received unreliable QUIC `DATAGRAM` payload.
     pub fn pop_received(&mut self) -> Option<Vec<u8, SharedAlloc<'a>>> {
         let dgram = self.conn.recv_datagrams.pop_front()?;
         self.conn.recv_datagram_bytes =
-            self.conn.recv_datagram_bytes.saturating_sub(dgram.len() + DATAGRAM_ENTRY_OVERHEAD);
+            self.conn.recv_datagram_bytes.saturating_sub(dgram.len().saturating_add(DATAGRAM_ENTRY_OVERHEAD));
         Some(dgram)
     }
 }
@@ -3710,10 +4125,12 @@ pub(crate) fn write_error_summary(err: &TlsError, out: &mut [u8; MAX_CLOSE_REASO
     }
     impl Write for SliceWriter<'_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let bytes = s.as_bytes();
-            let take = bytes.len().min(self.buf.len() - self.pos);
-            self.buf[self.pos..self.pos + take].copy_from_slice(&bytes[..take]);
-            self.pos += take;
+            let tail = self.buf.get_mut(self.pos..).ok_or(core::fmt::Error)?;
+            let take = s.len().min(tail.len());
+            for (dst, byte) in tail.iter_mut().zip(s.bytes()) {
+                *dst = byte;
+            }
+            self.pos = self.pos.checked_add(take).ok_or(core::fmt::Error)?;
             Ok(())
         }
     }

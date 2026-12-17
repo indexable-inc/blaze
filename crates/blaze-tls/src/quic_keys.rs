@@ -28,7 +28,7 @@ use blaze_pqc::ml_kem::{
 use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
 use blaze_pqc::zeroize_bytes;
 
-use crate::error::{AlertDescription, HandshakeError, RecordError, TlsError};
+use crate::error::{AlertDescription, HandshakeError, RecordError, TlsError, X509Error};
 use crate::handshake::{
     AlpnList, ClientEntropy, EXT_ALPN, EXT_COOKIE, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY,
     EXT_PSK_KEY_EXCHANGE_MODES, EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME,
@@ -39,8 +39,8 @@ use crate::handshake::{
     check_downgrade_sentinel, verify_certificate_verify_sig,
 };
 use crate::key_schedule::{
-    HashAlgorithm, KeySchedule, MAX_HASH_LEN, MasterSecret, SecretBytes, TranscriptHash,
-    compute_finished_verify_data, derive_resumption_psk, derive_secret, hkdf_expand_label,
+    FixedLabel, HashAlgorithm, KeySchedule, MAX_HASH_LEN, MasterSecret, SecretBytes, TranscriptHash,
+    compute_finished_verify_data, derive_resumption_psk, derive_secret, expand_fixed_label,
     hkdf_extract, verify_finished_mac,
 };
 use crate::record::{AEAD_TAG_LEN, CipherSuite, LEGACY_VERSION_TLS12};
@@ -50,8 +50,8 @@ use crate::server::{
     build_certificate_verify_msg, build_encrypted_extensions, build_finished_msg,
     build_server_hello, parse_client_hello, server_key_agreement, server_suites_for_policy,
 };
-use crate::x509::{CertVerifier, OwnedPublicKey, ServerName};
-use crate::{ByteBuf, TlsClientConfig, ZeroizeArray};
+use crate::x509::{CertVerifier, MAX_CHAIN_DEPTH, OwnedPublicKey, ServerName};
+use crate::{ByteBuf, TlsClientConfig, ZeroizeArray, copy_prefix};
 
 /// RFC 9001 §5.2 QUIC v1 Initial salt (`0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a`).
 pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
@@ -152,7 +152,7 @@ fn ticket_is_current(issued_unix_s: u64, lifetime_s: u32, now_unix_secs: u64) ->
     lifetime_s > 0
         && lifetime_s <= MAX_TICKET_LIFETIME_SECS
         && now_unix_secs >= issued_unix_s
-        && now_unix_secs - issued_unix_s <= u64::from(lifetime_s)
+        && now_unix_secs.saturating_sub(issued_unix_s) <= u64::from(lifetime_s)
 }
 
 /// QUIC encryption level (RFC 9001 §2.1).
@@ -164,65 +164,83 @@ pub enum QuicEncryptionLevel {
     OneRtt,
 }
 
+// The suite determines the key width at derivation. Packet operations never
+// need to truncate a variable-length secret or recover from a wrong key size.
+enum PacketKey {
+    Aes128(ZeroizeArray<AES128_KEY_LEN>),
+    Aes256(ZeroizeArray<AES256_KEY_LEN>),
+    ChaCha20(ZeroizeArray<CHACHA20_KEY_LEN>),
+}
+
+impl PacketKey {
+    fn derive(suite: CipherSuite, secret: &SecretBytes, label: FixedLabel) -> Self {
+        let alg = suite.hash_algorithm();
+        match suite {
+            CipherSuite::TlsAes128GcmSha256 => {
+                Self::Aes128(ZeroizeArray(expand_fixed_label(alg, secret, label)))
+            }
+            CipherSuite::TlsAes256GcmSha384 => {
+                Self::Aes256(ZeroizeArray(expand_fixed_label(alg, secret, label)))
+            }
+            CipherSuite::TlsChacha20Poly1305Sha256 => {
+                Self::ChaCha20(ZeroizeArray(expand_fixed_label(alg, secret, label)))
+            }
+        }
+    }
+
+    fn clone_key(&self) -> Self {
+        match self {
+            Self::Aes128(k) => Self::Aes128(ZeroizeArray(k.0)),
+            Self::Aes256(k) => Self::Aes256(ZeroizeArray(k.0)),
+            Self::ChaCha20(k) => Self::ChaCha20(ZeroizeArray(k.0)),
+        }
+    }
+
+    #[cfg(test)]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Aes128(k) => &k.0,
+            Self::Aes256(k) => &k.0,
+            Self::ChaCha20(k) => &k.0,
+        }
+    }
+}
+
 /// Directional QUIC packet & header protection keys (RFC 9001 §5.1).
 ///
 /// Redacts all key material in `Debug` and zeroizes on `Drop`.
 pub struct QuicPacketKeys {
-    suite: CipherSuite,
-    key: SecretBytes,
+    key: PacketKey,
     iv: [u8; 12],
-    hp_key: SecretBytes,
+    hp_key: PacketKey,
 }
 
 impl QuicPacketKeys {
-    /// Derive `quic key` and `quic iv` from a TLS 1.3 traffic secret (RFC 9001 §5.1).
-    fn derive_packet_key_and_iv(
-        suite: CipherSuite,
-        secret: &SecretBytes,
-    ) -> (SecretBytes, [u8; 12]) {
-        let alg = suite.hash_algorithm();
-        let key_len = suite.key_len();
-
-        let mut key_buf = [0u8; 32];
-        assert!(
-            hkdf_expand_label(alg, secret.as_bytes(), b"quic key", &[], &mut key_buf[..key_len]),
-            "HKDF-Expand-Label bounds exceeded"
-        );
-        let key = SecretBytes::from_slice(&key_buf[..key_len]);
-        zeroize_bytes(&mut key_buf);
-
-        let mut iv = [0u8; 12];
-        assert!(
-            hkdf_expand_label(alg, secret.as_bytes(), b"quic iv", &[], &mut iv),
-            "HKDF-Expand-Label bounds exceeded"
-        );
-
-        (key, iv)
+    fn derive(suite: CipherSuite, secret: &SecretBytes, hp_key: PacketKey) -> Self {
+        Self {
+            key: PacketKey::derive(suite, secret, FixedLabel::QuicKey),
+            iv: expand_fixed_label(suite.hash_algorithm(), secret, FixedLabel::QuicIv),
+            hp_key,
+        }
     }
 
     /// Derive `quic key`, `quic iv`, and `quic hp` from a TLS 1.3 traffic secret (RFC 9001 §5.1).
+    /// Callers must provide valid traffic secret material for the suite. HKDF
+    /// accepts arbitrary input bytes and cannot validate their provenance.
     #[must_use]
     pub fn from_secret(suite: CipherSuite, secret: &SecretBytes) -> Self {
-        let (key, iv) = Self::derive_packet_key_and_iv(suite, secret);
-        let alg = suite.hash_algorithm();
-        let key_len = suite.key_len();
-
-        let mut hp_buf = [0u8; 32];
-        assert!(
-            hkdf_expand_label(alg, secret.as_bytes(), b"quic hp", &[], &mut hp_buf[..key_len]),
-            "HKDF-Expand-Label bounds exceeded"
-        );
-        let hp_key = SecretBytes::from_slice(&hp_buf[..key_len]);
-        zeroize_bytes(&mut hp_buf);
-
-        Self { suite, key, iv, hp_key }
+        Self::derive(suite, secret, PacketKey::derive(suite, secret, FixedLabel::QuicHp))
     }
 
     /// Negotiated cipher suite.
     #[inline]
     #[must_use]
     pub const fn suite(&self) -> CipherSuite {
-        self.suite
+        match &self.key {
+            PacketKey::Aes128(_) => CipherSuite::TlsAes128GcmSha256,
+            PacketKey::Aes256(_) => CipherSuite::TlsAes256GcmSha384,
+            PacketKey::ChaCha20(_) => CipherSuite::TlsChacha20Poly1305Sha256,
+        }
     }
 
     /// Compute RFC 9001 §5.3 packet nonce (`iv XOR padded_be(packet_number)`).
@@ -231,8 +249,8 @@ impl QuicPacketKeys {
     pub fn packet_nonce(&self, packet_number: u64) -> [u8; 12] {
         let mut nonce = self.iv;
         let pn = packet_number.to_be_bytes();
-        for i in 0..8 {
-            nonce[4 + i] ^= pn[i];
+        for (dst, byte) in nonce.iter_mut().skip(4).zip(pn) {
+            *dst ^= byte;
         }
         nonce
     }
@@ -247,27 +265,11 @@ impl QuicPacketKeys {
         payload: &mut [u8],
     ) -> [u8; AEAD_TAG_LEN] {
         let nonce = self.packet_nonce(packet_number);
-        match self.suite {
-            CipherSuite::TlsAes128GcmSha256 => {
-                let mut k = [0u8; AES128_KEY_LEN];
-                k.copy_from_slice(&self.key.as_bytes()[..AES128_KEY_LEN]);
-                let tag = Aes128Gcm::new(k).seal_in_place(nonce, aad, payload);
-                zeroize_bytes(&mut k);
-                tag
-            }
-            CipherSuite::TlsAes256GcmSha384 => {
-                let mut k = [0u8; AES256_KEY_LEN];
-                k.copy_from_slice(&self.key.as_bytes()[..AES256_KEY_LEN]);
-                let tag = Aes256Gcm::new(k).seal_in_place(nonce, aad, payload);
-                zeroize_bytes(&mut k);
-                tag
-            }
-            CipherSuite::TlsChacha20Poly1305Sha256 => {
-                let mut k = [0u8; CHACHA20_KEY_LEN];
-                k.copy_from_slice(&self.key.as_bytes()[..CHACHA20_KEY_LEN]);
-                let tag = ChaCha20Poly1305::new(k).seal_in_place(nonce, aad, payload);
-                zeroize_bytes(&mut k);
-                tag
+        match &self.key {
+            PacketKey::Aes128(k) => Aes128Gcm::new(k.0).seal_in_place(nonce, aad, payload),
+            PacketKey::Aes256(k) => Aes256Gcm::new(k.0).seal_in_place(nonce, aad, payload),
+            PacketKey::ChaCha20(k) => {
+                ChaCha20Poly1305::new(k.0).seal_in_place(nonce, aad, payload)
             }
         }
     }
@@ -282,27 +284,11 @@ impl QuicPacketKeys {
         tag: &[u8; AEAD_TAG_LEN],
     ) -> Result<(), RecordError> {
         let nonce = self.packet_nonce(packet_number);
-        let res = match self.suite {
-            CipherSuite::TlsAes128GcmSha256 => {
-                let mut k = [0u8; AES128_KEY_LEN];
-                k.copy_from_slice(&self.key.as_bytes()[..AES128_KEY_LEN]);
-                let r = Aes128Gcm::new(k).open_in_place(nonce, aad, payload, tag);
-                zeroize_bytes(&mut k);
-                r
-            }
-            CipherSuite::TlsAes256GcmSha384 => {
-                let mut k = [0u8; AES256_KEY_LEN];
-                k.copy_from_slice(&self.key.as_bytes()[..AES256_KEY_LEN]);
-                let r = Aes256Gcm::new(k).open_in_place(nonce, aad, payload, tag);
-                zeroize_bytes(&mut k);
-                r
-            }
-            CipherSuite::TlsChacha20Poly1305Sha256 => {
-                let mut k = [0u8; CHACHA20_KEY_LEN];
-                k.copy_from_slice(&self.key.as_bytes()[..CHACHA20_KEY_LEN]);
-                let r = ChaCha20Poly1305::new(k).open_in_place(nonce, aad, payload, tag);
-                zeroize_bytes(&mut k);
-                r
+        let res = match &self.key {
+            PacketKey::Aes128(k) => Aes128Gcm::new(k.0).open_in_place(nonce, aad, payload, tag),
+            PacketKey::Aes256(k) => Aes256Gcm::new(k.0).open_in_place(nonce, aad, payload, tag),
+            PacketKey::ChaCha20(k) => {
+                ChaCha20Poly1305::new(k.0).open_in_place(nonce, aad, payload, tag)
             }
         };
         res.map_err(|_| RecordError::DecryptionFailed)
@@ -312,44 +298,27 @@ impl QuicPacketKeys {
     /// original header-protection key per RFC 9001 §6.1.
     #[must_use]
     pub fn with_updated_packet_secret(&self, next_secret: &SecretBytes) -> Self {
-        let (key, iv) = Self::derive_packet_key_and_iv(self.suite, next_secret);
-        Self { suite: self.suite, key, iv, hp_key: self.hp_key.clone_secret() }
+        Self::derive(self.suite(), next_secret, self.hp_key.clone_key())
     }
 
     /// Compute the 5-byte QUIC header protection mask from a 16-byte ciphertext sample
     /// (RFC 9001 §5.4.3 AES-ECB, §5.4.4 ChaCha20).
     #[must_use]
     pub fn header_protection_mask(&self, sample: [u8; 16]) -> [u8; 5] {
-        match self.suite {
-            CipherSuite::TlsAes128GcmSha256 => {
-                let mut k = [0u8; AES128_KEY_LEN];
-                k.copy_from_slice(&self.hp_key.as_bytes()[..AES128_KEY_LEN]);
-                let block = Aes128Gcm::new(k).encrypt_block(sample);
-                zeroize_bytes(&mut k);
-                [block[0], block[1], block[2], block[3], block[4]]
-            }
-            CipherSuite::TlsAes256GcmSha384 => {
-                let mut k = [0u8; AES256_KEY_LEN];
-                k.copy_from_slice(&self.hp_key.as_bytes()[..AES256_KEY_LEN]);
-                let block = Aes256Gcm::new(k).encrypt_block(sample);
-                zeroize_bytes(&mut k);
-                [block[0], block[1], block[2], block[3], block[4]]
-            }
-            CipherSuite::TlsChacha20Poly1305Sha256 => {
-                let mut k = [0u8; CHACHA20_KEY_LEN];
-                k.copy_from_slice(&self.hp_key.as_bytes()[..CHACHA20_KEY_LEN]);
-                let mask = ChaCha20Poly1305::new(k).quic_header_mask(sample);
-                zeroize_bytes(&mut k);
-                mask
-            }
-        }
+        let block = match &self.hp_key {
+            PacketKey::Aes128(k) => Aes128Gcm::new(k.0).encrypt_block(sample),
+            PacketKey::Aes256(k) => Aes256Gcm::new(k.0).encrypt_block(sample),
+            PacketKey::ChaCha20(k) => return ChaCha20Poly1305::new(k.0).quic_header_mask(sample),
+        };
+        let [a, b, c, d, e, ..] = block;
+        [a, b, c, d, e]
     }
 }
 
 impl fmt::Debug for QuicPacketKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QuicPacketKeys")
-            .field("suite", &self.suite)
+            .field("suite", &self.suite())
             .finish_non_exhaustive()
     }
 }
@@ -431,21 +400,21 @@ impl QuicTicketData {
     #[inline]
     #[must_use]
     pub fn ticket_bytes(&self) -> &[u8] {
-        &self.ticket[..self.ticket_len]
+        self.ticket.get(..self.ticket_len).unwrap_or_default()
     }
 
     /// Borrow the negotiated ALPN protocol.
     #[inline]
     #[must_use]
     pub fn alpn(&self) -> &[u8] {
-        &self.alpn[..self.alpn_len]
+        self.alpn.get(..self.alpn_len).unwrap_or_default()
     }
 
     /// Borrow the server's remembered QUIC transport parameters.
     #[inline]
     #[must_use]
     pub fn transport_params(&self) -> &[u8] {
-        &self.transport_params[..self.transport_params_len]
+        self.transport_params.get(..self.transport_params_len).unwrap_or_default()
     }
 
     /// Clone ticket data (preserving secret zeroization on drop).
@@ -470,56 +439,32 @@ impl QuicTicketData {
     /// Serialize into `out`, returning the byte count written (or `None` if `out` is too small).
     #[must_use]
     pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
-        let needed = 4
-            + 2
-            + 8
-            + 4
-            + 4
-            + 1
-            + 1
-            + self.psk.len()
-            + 1
-            + self.alpn_len
-            + 2
-            + self.ticket_len
-            + 2
-            + self.transport_params_len;
-        if out.len() < needed {
+        if self.psk.len() != self.suite.hash_algorithm().hash_len() {
             return None;
         }
-        let mut p = 0usize;
-        out[p..p + 4].copy_from_slice(&CLIENT_TICKET_MAGIC);
-        p += 4;
-        out[p..p + 2].copy_from_slice(&self.suite.wire_code().to_be_bytes());
-        p += 2;
-        out[p..p + 8].copy_from_slice(&self.issued_unix_s.to_be_bytes());
-        p += 8;
-        out[p..p + 4].copy_from_slice(&self.lifetime_s.to_be_bytes());
-        p += 4;
-        out[p..p + 4].copy_from_slice(&self.age_add.to_be_bytes());
-        p += 4;
-        out[p] = u8::from(self.early_data_allowed);
-        p += 1;
-        out[p] = u8::try_from(self.psk.len()).ok()?;
-        p += 1;
-        out[p..p + self.psk.len()].copy_from_slice(self.psk.as_bytes());
-        p += self.psk.len();
-        out[p] = u8::try_from(self.alpn_len).ok()?;
-        p += 1;
-        out[p..p + self.alpn_len].copy_from_slice(&self.alpn[..self.alpn_len]);
-        p += self.alpn_len;
-        let tlen = u16::try_from(self.ticket_len).ok()?;
-        out[p..p + 2].copy_from_slice(&tlen.to_be_bytes());
-        p += 2;
-        out[p..p + self.ticket_len].copy_from_slice(&self.ticket[..self.ticket_len]);
-        p += self.ticket_len;
-        let tpl = u16::try_from(self.transport_params_len).ok()?;
-        out[p..p + 2].copy_from_slice(&tpl.to_be_bytes());
-        p += 2;
-        out[p..p + self.transport_params_len]
-            .copy_from_slice(&self.transport_params[..self.transport_params_len]);
-        p += self.transport_params_len;
-        Some(p)
+        // Check the entire destination before copying any PSK material.
+        const FIXED: usize = 4 + 2 + 8 + 4 + 4 + 1 + 1 + 1 + 2 + 2;
+        let needed = FIXED
+            .checked_add(self.psk.len())?
+            .checked_add(self.alpn_len)?
+            .checked_add(self.ticket_len)?
+            .checked_add(self.transport_params_len)?;
+        let mut w = Writer::new(out.get_mut(..needed)?);
+        w.push_slice(&CLIENT_TICKET_MAGIC).ok()?;
+        w.push_u16(self.suite.wire_code()).ok()?;
+        w.push_slice(&self.issued_unix_s.to_be_bytes()).ok()?;
+        w.push_u32(self.lifetime_s).ok()?;
+        w.push_u32(self.age_add).ok()?;
+        w.push_u8(u8::from(self.early_data_allowed)).ok()?;
+        w.push_u8(u8::try_from(self.psk.len()).ok()?).ok()?;
+        w.push_slice(self.psk()).ok()?;
+        w.push_u8(u8::try_from(self.alpn_len).ok()?).ok()?;
+        w.push_slice(self.alpn.get(..self.alpn_len)?).ok()?;
+        w.push_u16(u16::try_from(self.ticket_len).ok()?).ok()?;
+        w.push_slice(self.ticket.get(..self.ticket_len)?).ok()?;
+        w.push_u16(u16::try_from(self.transport_params_len).ok()?).ok()?;
+        w.push_slice(self.transport_params.get(..self.transport_params_len)?).ok()?;
+        Some(w.pos)
     }
 
     /// Decode a serialized [`QuicTicketData`], refusing malformed or unknown layouts.
@@ -542,7 +487,7 @@ impl QuicTicketData {
         let early_data_allowed = match early_flag {
             0 => false,
             1 => true,
-            _ => return None,
+            2..=u8::MAX => return None,
         };
         let psk_slice = r.read_vec_u8("ticket psk").ok()?;
         if psk_slice.len() != suite.hash_algorithm().hash_len() {
@@ -563,11 +508,11 @@ impl QuicTicketData {
         r.expect_empty("ticket trailing").ok()?;
 
         let mut alpn = [0u8; MAX_ALPN_LEN];
-        alpn[..alpn_slice.len()].copy_from_slice(alpn_slice);
+        copy_prefix(&mut alpn, alpn_slice).ok()?;
         let mut ticket = [0u8; MAX_OPAQUE_TICKET_LEN];
-        ticket[..ticket_slice.len()].copy_from_slice(ticket_slice);
+        copy_prefix(&mut ticket, ticket_slice).ok()?;
         let mut transport_params = [0u8; MAX_QUIC_TRANSPORT_PARAMS_LEN];
-        transport_params[..tp_slice.len()].copy_from_slice(tp_slice);
+        copy_prefix(&mut transport_params, tp_slice).ok()?;
 
         Some(Self {
             suite,
@@ -613,11 +558,11 @@ fn hash_stable_transport_params(tp: &[u8]) -> Option<[u8; 32]> {
     let mut remaining = tp;
     while !remaining.is_empty() {
         let (id, id_n) = decode_quic_varint(remaining)?;
-        let (len, len_n) = decode_quic_varint(&remaining[id_n..])?;
+        let (len, len_n) = decode_quic_varint(remaining.get(id_n..)?)?;
         let Ok(size) = usize::try_from(len) else {
             return None;
         };
-        let (val, rest) = remaining[id_n + len_n..].split_at_checked(size)?;
+        let (val, rest) = remaining.get(id_n.checked_add(len_n)?..)?.split_at_checked(size)?;
         remaining = rest;
         if !matches!(id, 0x00 | 0x02 | 0x0f | 0x10) {
             h.update(&id.to_be_bytes());
@@ -630,13 +575,10 @@ fn hash_stable_transport_params(tp: &[u8]) -> Option<[u8; 32]> {
 
 fn decode_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;
-    let len = 1usize << (first >> 6);
-    if buf.len() < len {
-        return None;
-    }
+    let len = 1usize.checked_shl(u32::from(first.checked_shr(6)?))?;
     let mut v = u64::from(first & 0x3f);
-    for &b in &buf[1..len] {
-        v = (v << 8) | u64::from(b);
+    for &b in buf.get(1..len)? {
+        v = v.checked_mul(256)? | u64::from(b);
     }
     Some((v, len))
 }
@@ -662,40 +604,30 @@ fn seal_server_ticket(
     spec: &ServerTicketSpec<'_>,
     out: &mut [u8; MAX_OPAQUE_TICKET_LEN],
 ) -> Option<usize> {
-    if spec.alpn.len() > MAX_ALPN_LEN {
+    if spec.alpn.len() > MAX_ALPN_LEN || spec.psk.len() != spec.suite.hash_algorithm().hash_len() {
         return None;
     }
     let alpn_len = u8::try_from(spec.alpn.len()).ok()?;
-    let plain_len = 8 + 2 + 8 + 4 + 4 + 32 + 1 + spec.psk.len() + 1 + spec.alpn.len();
-    let total = 12 + plain_len + AES_GCM_TAG_LEN;
-    if total > out.len() {
-        return None;
-    }
-    out[..12].copy_from_slice(&spec.aead_nonce);
-    let mut p = 12usize;
-    out[p..p + 8].copy_from_slice(&spec.replay_nonce);
-    p += 8;
-    out[p..p + 2].copy_from_slice(&spec.suite.wire_code().to_be_bytes());
-    p += 2;
-    out[p..p + 8].copy_from_slice(&spec.issued_unix_s.to_be_bytes());
-    p += 8;
-    out[p..p + 4].copy_from_slice(&spec.lifetime_s.to_be_bytes());
-    p += 4;
-    out[p..p + 4].copy_from_slice(&spec.age_add.to_be_bytes());
-    p += 4;
-    out[p..p + 32].copy_from_slice(&spec.tp_hash);
-    p += 32;
-    out[p] = u8::try_from(spec.psk.len()).ok()?;
-    p += 1;
-    out[p..p + spec.psk.len()].copy_from_slice(spec.psk.as_bytes());
-    p += spec.psk.len();
-    out[p] = alpn_len;
-    p += 1;
-    out[p..p + spec.alpn.len()].copy_from_slice(spec.alpn);
+    const FIXED: usize = 12 + 8 + 2 + 8 + 4 + 4 + 32 + 1 + 1 + AES_GCM_TAG_LEN;
+    let total = FIXED.checked_add(spec.psk.len())?.checked_add(spec.alpn.len())?;
+    let (prefix, suffix) = out.get_mut(..total)?.split_at_mut_checked(12)?;
+    copy_prefix(prefix, &spec.aead_nonce).ok()?;
+    let (plain, tag_out) = suffix.split_at_mut_checked(suffix.len().checked_sub(AES_GCM_TAG_LEN)?)?;
+    let mut w = Writer::new(plain);
+    w.push_slice(&spec.replay_nonce).ok()?;
+    w.push_u16(spec.suite.wire_code()).ok()?;
+    w.push_slice(&spec.issued_unix_s.to_be_bytes()).ok()?;
+    w.push_u32(spec.lifetime_s).ok()?;
+    w.push_u32(spec.age_add).ok()?;
+    w.push_slice(&spec.tp_hash).ok()?;
+    w.push_u8(u8::try_from(spec.psk.len()).ok()?).ok()?;
+    w.push_slice(spec.psk.as_bytes()).ok()?;
+    w.push_u8(alpn_len).ok()?;
+    w.push_slice(spec.alpn).ok()?;
 
     let cipher = Aes256Gcm::new(*ticket_key);
-    let tag = cipher.seal_in_place(spec.aead_nonce, SERVER_TICKET_AAD, &mut out[12..12 + plain_len]);
-    out[12 + plain_len..total].copy_from_slice(&tag);
+    let tag = cipher.seal_in_place(spec.aead_nonce, SERVER_TICKET_AAD, plain);
+    copy_prefix(tag_out, &tag).ok()?;
     Some(total)
 }
 
@@ -721,15 +653,12 @@ fn open_server_ticket(ticket_key: &[u8; 32], blob: &[u8]) -> Option<OpenedServer
     if !(MIN_TICKET_BLOB_LEN..=MAX_OPAQUE_TICKET_LEN).contains(&blob.len()) {
         return None;
     }
-    let mut nonce12 = [0u8; 12];
-    nonce12.copy_from_slice(&blob[..12]);
-
-    let plain_len = blob.len() - 12 - AES_GCM_TAG_LEN;
+    let (nonce, rest) = blob.split_at_checked(12)?;
+    let nonce12: [u8; 12] = nonce.try_into().ok()?;
+    let (encrypted, tag_bytes) = rest.split_at_checked(rest.len().checked_sub(AES_GCM_TAG_LEN)?)?;
+    let tag: [u8; AES_GCM_TAG_LEN] = tag_bytes.try_into().ok()?;
     let mut scratch = ZeroizeArray([0u8; MAX_OPAQUE_TICKET_LEN]);
-    let plain = &mut scratch.0[..plain_len];
-    plain.copy_from_slice(&blob[12..12 + plain_len]);
-    let mut tag = [0u8; AES_GCM_TAG_LEN];
-    tag.copy_from_slice(&blob[12 + plain_len..]);
+    let plain = copy_prefix(&mut scratch.0, encrypted).ok()?;
 
     let cipher = Aes256Gcm::new(*ticket_key);
     if cipher.open_in_place(nonce12, SERVER_TICKET_AAD, plain, &tag).is_err() {
@@ -755,7 +684,7 @@ fn open_server_ticket(ticket_key: &[u8; 32], blob: &[u8]) -> Option<OpenedServer
 
     let psk = SecretBytes::from_slice(psk_slice);
     let mut alpn = [0u8; MAX_ALPN_LEN];
-    alpn[..alpn_slice.len()].copy_from_slice(alpn_slice);
+    copy_prefix(&mut alpn, alpn_slice).ok()?;
     let alpn_len = alpn_slice.len();
 
     Some(OpenedServerTicket {
@@ -928,42 +857,29 @@ impl QuicTlsClient {
         let ent = QuicClientEntropy::from_client_entropy(&entropy);
 
         match config.policy {
-            TlsPolicy::HybridPostQuantumPreferred => {
+            TlsPolicy::HybridPostQuantumPreferred | TlsPolicy::PostQuantumRequired => {
                 let kp = MlKem768KeyPair::generate(ent.mlkem_d, ent.mlkem_z);
                 let (ek, dk) = kp.into_parts();
                 let hyb_pk = x25519_public_key(ent.hybrid_x25519_sk);
                 let mut combined = [0u8; MLKEM768_EK_LEN + 32];
-                combined[..MLKEM768_EK_LEN].copy_from_slice(ek.as_bytes());
-                combined[MLKEM768_EK_LEN..].copy_from_slice(&hyb_pk);
-                mlkem_dk = Some(dk);
-                hybrid_x25519_sk = Some(ZeroizeArray(ent.hybrid_x25519_sk));
-                hybrid_share = Some(combined);
-
-                let x_pk = x25519_public_key(ent.x25519_sk);
-                x25519_sk = Some(ZeroizeArray(ent.x25519_sk));
-                x25519_share = Some(x_pk);
-            }
-            TlsPolicy::PostQuantumRequired => {
-                let kp = MlKem768KeyPair::generate(ent.mlkem_d, ent.mlkem_z);
-                let (ek, dk) = kp.into_parts();
-                let hyb_pk = x25519_public_key(ent.hybrid_x25519_sk);
-                let mut combined = [0u8; MLKEM768_EK_LEN + 32];
-                combined[..MLKEM768_EK_LEN].copy_from_slice(ek.as_bytes());
-                combined[MLKEM768_EK_LEN..].copy_from_slice(&hyb_pk);
+                let mut share = Writer::new(&mut combined);
+                share.push_slice(ek.as_bytes())?;
+                share.push_slice(&hyb_pk)?;
                 mlkem_dk = Some(dk);
                 hybrid_x25519_sk = Some(ZeroizeArray(ent.hybrid_x25519_sk));
                 hybrid_share = Some(combined);
             }
-            TlsPolicy::ClassicalOnly => {
-                let x_pk = x25519_public_key(ent.x25519_sk);
-                x25519_sk = Some(ZeroizeArray(ent.x25519_sk));
-                x25519_share = Some(x_pk);
-            }
+            TlsPolicy::ClassicalOnly => {}
+        }
+        if config.policy != TlsPolicy::PostQuantumRequired {
+            x25519_sk = Some(ZeroizeArray(ent.x25519_sk));
+            x25519_share = Some(x25519_public_key(ent.x25519_sk));
         }
 
         // Never expose early keys for an application protocol the client no longer offers.
         let usable_ticket = ticket.filter(|t| {
             client_suites_for_policy(config.policy).contains(&t.suite)
+                && t.psk.len() == t.suite.hash_algorithm().hash_len()
                 && config.alpn.contains(t.alpn())
                 && ticket_is_current(t.issued_unix_s, t.lifetime_s, now_unix_secs)
         });
@@ -979,11 +895,11 @@ impl QuicTlsClient {
         w.push_u8(0)?;
 
         let suites = client_suites_for_policy(config.policy);
-        let cs_len = u16::try_from(suites.len() * 2).map_err(|_| HandshakeError::BufferTooSmall)?;
-        w.push_u16(cs_len)?;
+        let suites_at = w.reserve_u16()?;
         for &s in suites {
             w.push_u16(s.wire_code())?;
         }
+        w.patch_u16(suites_at)?;
         w.push_u8(1)?;
         w.push_u8(0)?;
 
@@ -1011,22 +927,24 @@ impl QuicTlsClient {
         // 3. supported_groups
         let groups = client_groups_for_policy(config.policy);
         w.push_u16(EXT_SUPPORTED_GROUPS)?;
-        let sg_list = u16::try_from(groups.len() * 2).map_err(|_| HandshakeError::BufferTooSmall)?;
-        w.push_u16(sg_list + 2)?;
-        w.push_u16(sg_list)?;
+        let groups_ext_at = w.reserve_u16()?;
+        let groups_at = w.reserve_u16()?;
         for &g in groups {
             w.push_u16(g.wire_code())?;
         }
+        w.patch_u16(groups_at)?;
+        w.patch_u16(groups_ext_at)?;
 
         // 4. signature_algorithms
         const SIG_ALGS: [u16; 6] = [0x0807, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806];
         w.push_u16(EXT_SIGNATURE_ALGORITHMS)?;
-        let sa_len = u16::try_from(SIG_ALGS.len() * 2).map_err(|_| HandshakeError::BufferTooSmall)?;
-        w.push_u16(sa_len + 2)?;
-        w.push_u16(sa_len)?;
+        let schemes_ext_at = w.reserve_u16()?;
+        let schemes_at = w.reserve_u16()?;
         for code in SIG_ALGS {
             w.push_u16(code)?;
         }
+        w.patch_u16(schemes_at)?;
+        w.patch_u16(schemes_ext_at)?;
 
         // 5. ALPN (RFC 9001 §8.1)
         {
@@ -1101,24 +1019,25 @@ impl QuicTlsClient {
             let age_ms = now_unix_secs
                 .saturating_sub(t.issued_unix_s)
                 .saturating_mul(1_000)
-                .min(u64::from(u32::MAX)) as u32;
+                .min(u64::from(u32::MAX));
+            let age_ms = u32::try_from(age_ms).map_err(|_| HandshakeError::BufferTooSmall)?;
+            // RFC 8446 §4.2.11.1 defines age obfuscation modulo 2^32.
             w.push_u32(age_ms.wrapping_add(t.age_add))?;
             w.patch_u16(ids_at)?;
 
             let binders_start = w.pos;
-            let binders_len = u16::try_from(1 + hash_len).map_err(|_| HandshakeError::BufferTooSmall)?;
-            w.push_u16(binders_len)?;
             let b_len_u8 = u8::try_from(hash_len).map_err(|_| HandshakeError::BufferTooSmall)?;
+            w.push_u16(u16::from(b_len_u8).saturating_add(1))?;
             w.push_u8(b_len_u8)?;
             let binder_value_at = w.pos;
             let zeros = [0u8; MAX_HASH_LEN];
-            w.push_slice(&zeros[..hash_len])?;
+            w.push_slice(zeros.get(..hash_len).ok_or(HandshakeError::BufferTooSmall)?)?;
             w.patch_u16(psk_ext_at)?;
 
             let ks = KeySchedule::new_with_psk(alg, t.psk());
             let mut remembered_alpn = [0u8; MAX_ALPN_LEN];
             let talpn = t.alpn();
-            remembered_alpn[..talpn.len()].copy_from_slice(talpn);
+            copy_prefix(&mut remembered_alpn, talpn)?;
             offered_psk =
                 Some((t.suite, SecretBytes::from_slice(t.psk()), remembered_alpn, talpn.len()));
             psk_ks = Some(ks);
@@ -1131,13 +1050,15 @@ impl QuicTlsClient {
 
         // Fill PSK binder over truncated ClientHello (RFC 8446 §4.2.11.2).
         if let (Some((binders_start, binder_val_at, alg)), Some(ks)) = (binder_patch_at, psk_ks.as_ref()) {
-            let truncated_hash = alg.digest(&ch_buf[..binders_start]);
+            let prefix = ch_buf.get(..binders_start).ok_or(HandshakeError::BufferTooSmall)?;
+            let truncated_hash = alg.digest(prefix);
             let binder_key = ks.derive_binder_key();
             let binder = compute_finished_verify_data(alg, &binder_key, &truncated_hash);
-            ch_buf[binder_val_at..binder_val_at + binder.len()].copy_from_slice(binder.as_bytes());
+            let dest = ch_buf.get_mut(binder_val_at..ch_len).ok_or(HandshakeError::BufferTooSmall)?;
+            copy_prefix(dest, binder.as_bytes())?;
         }
 
-        let ch_msg = &ch_buf[..ch_len];
+        let ch_msg = ch_buf.get(..ch_len).ok_or(HandshakeError::BufferTooSmall)?;
         let mut transcript = TranscriptHash::new();
         transcript.update(ch_msg);
 
@@ -1156,7 +1077,7 @@ impl QuicTlsClient {
                 out.zero_rtt_keys = Some(QuicPacketKeys::from_secret(t.suite, &c_early));
                 has_0rtt = true;
                 let remembered = t.transport_params();
-                peer_tp[..remembered.len()].copy_from_slice(remembered);
+                copy_prefix(&mut peer_tp, remembered)?;
                 peer_tp_len = remembered.len();
             }
         }
@@ -1233,7 +1154,7 @@ impl QuicTlsClient {
         if self.negotiated_alpn_len == 0 {
             None
         } else {
-            Some(&self.negotiated_alpn[..self.negotiated_alpn_len])
+            self.negotiated_alpn.get(..self.negotiated_alpn_len)
         }
     }
 
@@ -1243,7 +1164,7 @@ impl QuicTlsClient {
         if self.peer_transport_params_len == 0 {
             None
         } else {
-            Some(&self.peer_transport_params[..self.peer_transport_params_len])
+            self.peer_transport_params.get(..self.peer_transport_params_len)
         }
     }
 
@@ -1303,9 +1224,9 @@ impl QuicTlsClient {
         verifier: &dyn CertVerifier,
         out: &mut QuicTlsOutput,
     ) -> Result<(), TlsError> {
-        if data.is_empty() {
+        let Some(&first) = data.first() else {
             return Ok(());
-        }
+        };
         // Check even a one-byte fragment before it can enter the shared reassembly buffer.
         // A transition below requires that the previous level was completely consumed.
         let expected_level = match self.phase {
@@ -1319,7 +1240,7 @@ impl QuicTlsClient {
         if level != expected_level {
             return Err(HandshakeError::UnexpectedMessage {
                 expected: "CRYPTO at the current encryption level",
-                got: data[0],
+                got: first,
             }
             .into());
         }
@@ -1331,30 +1252,12 @@ impl QuicTlsClient {
             .into());
         }
 
-        while self.hs_buf.len() >= 4 {
-            let buf = self.hs_buf.as_slice();
-            let body_len =
-                (usize::from(buf[1]) << 16) | (usize::from(buf[2]) << 8) | usize::from(buf[3]);
-            let total = 4usize.saturating_add(body_len);
-            if total > QUIC_HS_BUF_CAP {
-                return Err(HandshakeError::MessageTooLarge {
-                    len: total,
-                    max: QUIC_HS_BUF_CAP,
-                }
-                .into());
-            }
-            if self.hs_buf.len() < total {
-                break;
-            }
-
-            let mut msg = [0u8; QUIC_HS_BUF_CAP];
-            msg[..total].copy_from_slice(&self.hs_buf.as_slice()[..total]);
-            self.hs_buf.consume(total);
-
-            if matches!(msg[0], HT_SERVER_HELLO | HT_FINISHED) && !self.hs_buf.is_empty() {
+        let mut scratch = [0u8; QUIC_HS_BUF_CAP];
+        while let Some((kind, msg)) = self.hs_buf.pop_handshake(&mut scratch)? {
+            if matches!(kind, HT_SERVER_HELLO | HT_FINISHED) && !self.hs_buf.is_empty() {
                 return Err(HandshakeError::QUIC_TRAILING_CRYPTO.into());
             }
-            self.handle_one_message(&msg[..total], verifier, out)?;
+            self.handle_one_message(msg, verifier, out)?;
         }
         Ok(())
     }
@@ -1377,8 +1280,10 @@ impl QuicTlsClient {
         verifier: &dyn CertVerifier,
         out: &mut QuicTlsOutput,
     ) -> Result<(), TlsError> {
-        let msg_type = raw_msg[0];
-        let body = &raw_msg[4..];
+        let mut reader = Reader::new(raw_msg);
+        let msg_type = reader.read_u8("handshake type")?;
+        let body = reader.read_vec_u24("handshake body")?;
+        reader.expect_empty("handshake trailing")?;
 
         match self.phase {
             QuicClientPhase::ExpectServerHello => {
@@ -1492,7 +1397,7 @@ impl QuicTlsClient {
                     if selected_version.is_some() {
                         return Err(HandshakeError::UnexpectedExtension(et).into());
                     }
-                    selected_version = Some(u16::from_be_bytes([ed[0], ed[1]]));
+                    selected_version = Some(Reader::new(ed).read_u16("SH.version")?);
                 }
                 EXT_KEY_SHARE => {
                     if key_share_ext.is_some() {
@@ -1502,7 +1407,7 @@ impl QuicTlsClient {
                 }
                 EXT_PRE_SHARED_KEY if ed.len() == 2 => {
                     if psk_selected
-                        || u16::from_be_bytes([ed[0], ed[1]]) != 0
+                        || ed != [0, 0]
                         || self.offered_psk.is_none()
                     {
                         return Err(HandshakeError::UnexpectedExtension(et).into());
@@ -1538,7 +1443,7 @@ impl QuicTlsClient {
                 let ss = ZeroizeArray(
                     x25519_checked(sk.0, pk).map_err(|_| HandshakeError::InvalidKeyShare)?,
                 );
-                shared.0[..32].copy_from_slice(&ss.0);
+                copy_prefix(&mut shared.0, &ss.0)?;
                 32
             }
             NamedGroup::X25519MlKem768 => {
@@ -1558,8 +1463,9 @@ impl QuicTlsClient {
                 let x_ss = ZeroizeArray(
                     x25519_checked(sk.0, pk).map_err(|_| HandshakeError::InvalidKeyShare)?,
                 );
-                shared.0[..32].copy_from_slice(ml_ss.as_bytes());
-                shared.0[32..64].copy_from_slice(&x_ss.0);
+                let mut combined = Writer::new(&mut shared.0);
+                combined.push_slice(ml_ss.as_bytes())?;
+                combined.push_slice(&x_ss.0)?;
                 64
             }
             NamedGroup::Secp256r1 | NamedGroup::Secp384r1 => {
@@ -1593,8 +1499,10 @@ impl QuicTlsClient {
             KeySchedule::new(alg)
         };
 
-        let (client_hs, server_hs) =
-            ks.derive_handshake_traffic_secrets(&shared.0[..shared_len], &ch_to_sh);
+        let (client_hs, server_hs) = ks.derive_handshake_traffic_secrets(
+            shared.0.get(..shared_len).ok_or(HandshakeError::BufferTooSmall)?,
+            &ch_to_sh,
+        );
         drop(shared);
 
         out.handshake_keys = Some(QuicKeyPair {
@@ -1696,14 +1604,14 @@ impl QuicTlsClient {
             if self.offered_psk_suite != self.negotiated_suite {
                 return Err(HandshakeError::InvalidServerHello("0-RTT suite mismatch").into());
             }
-            if &self.offered_psk_alpn[..self.offered_psk_alpn_len] != proto {
+            if self.offered_psk_alpn.get(..self.offered_psk_alpn_len) != Some(proto) {
                 return Err(HandshakeError::InvalidAlpn.into());
             }
         }
         // Publish the new peer settings together only after validating the entire message.
-        self.negotiated_alpn[..proto.len()].copy_from_slice(proto);
+        copy_prefix(&mut self.negotiated_alpn, proto)?;
         self.negotiated_alpn_len = proto.len();
-        self.peer_transport_params[..params.len()].copy_from_slice(params);
+        copy_prefix(&mut self.peer_transport_params, params)?;
         self.peer_transport_params_len = params.len();
         self.early_data_accepted = self.psk_accepted && seen_early;
         self.transcript.update(raw_msg);
@@ -1731,7 +1639,7 @@ impl QuicTlsClient {
 
         let mut lr = Reader::new(list);
         let mut leaf: Option<&[u8]> = None;
-        let mut inters: [&[u8]; 8] = [&[]; 8];
+        let mut inters: [&[u8]; MAX_CHAIN_DEPTH] = [&[]; MAX_CHAIN_DEPTH];
         let mut inter_count = 0usize;
         while !lr.is_empty() {
             let data = lr.read_vec_u24("Cert.entry")?;
@@ -1741,15 +1649,15 @@ impl QuicTlsClient {
             }
             if leaf.is_none() {
                 leaf = Some(data);
-            } else if inter_count < inters.len() {
-                inters[inter_count] = data;
-                inter_count += 1;
+            } else {
+                *inters.get_mut(inter_count).ok_or(X509Error::ChainTooDeep)? = data;
+                inter_count = inter_count.checked_add(1).ok_or(X509Error::ChainTooDeep)?;
             }
         }
         let leaf_der = leaf.ok_or(HandshakeError::EmptyCertificateChain)?;
         let pk = verifier.verify_server_cert(
             leaf_der,
-            &inters[..inter_count],
+            inters.get(..inter_count).ok_or(X509Error::ChainTooDeep)?,
             &self.server_name,
             self.now_unix_secs,
         )?;
@@ -1823,7 +1731,7 @@ impl QuicTlsClient {
 
         let mut cf_buf = [0u8; 4 + 48];
         let cf_len = build_finished_msg(&cf_vd, &mut cf_buf)?;
-        let cf_msg = &cf_buf[..cf_len];
+        let cf_msg = cf_buf.get(..cf_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(cf_msg);
         if !out.crypto_handshake.try_extend(cf_msg) {
             return Err(TlsError::BufferFull);
@@ -1869,10 +1777,9 @@ impl QuicTlsClient {
                 if early_data_allowed {
                     return Err(HandshakeError::UnexpectedExtension(et).into());
                 }
-                if ed.len() != 4 {
-                    return Err(HandshakeError::MalformedMessage("NST early_data len").into());
-                }
-                let max_early = u32::from_be_bytes([ed[0], ed[1], ed[2], ed[3]]);
+                let max_early = u32::from_be_bytes(
+                    ed.try_into().map_err(|_| HandshakeError::MalformedMessage("NST early_data len"))?,
+                );
                 if max_early != u32::MAX {
                     return Err(HandshakeError::QUIC_INVALID_EARLY_DATA_SIZE.into());
                 }
@@ -1892,8 +1799,11 @@ impl QuicTlsClient {
             return Ok(());
         };
         let psk = derive_resumption_psk(suite.hash_algorithm(), rms, nonce);
+        if psk.len() != suite.hash_algorithm().hash_len() {
+            return Err(HandshakeError::MalformedMessage("invalid resumption PSK length").into());
+        }
         let mut tbuf = [0u8; MAX_OPAQUE_TICKET_LEN];
-        tbuf[..ticket.len()].copy_from_slice(ticket);
+        copy_prefix(&mut tbuf, ticket)?;
         out.new_ticket = Some(QuicTicketData {
             suite,
             issued_unix_s: self.now_unix_secs,
@@ -1969,7 +1879,7 @@ impl QuicTlsServer {
             return Err(HandshakeError::BufferTooSmall.into());
         }
         let mut tp = [0u8; MAX_QUIC_TRANSPORT_PARAMS_LEN];
-        tp[..local_transport_params.len()].copy_from_slice(local_transport_params);
+        copy_prefix(&mut tp, local_transport_params)?;
         let ticket_nonce = entropy.ticket_nonce;
         let ticket_aead_nonce = entropy.ticket_aead_nonce;
         let ticket_age_add = entropy.ticket_age_add;
@@ -2068,7 +1978,7 @@ impl QuicTlsServer {
         if self.negotiated_alpn_len == 0 {
             None
         } else {
-            Some(&self.negotiated_alpn[..self.negotiated_alpn_len])
+            self.negotiated_alpn.get(..self.negotiated_alpn_len)
         }
     }
 
@@ -2078,7 +1988,7 @@ impl QuicTlsServer {
         if self.peer_transport_params_len == 0 {
             None
         } else {
-            Some(&self.peer_transport_params[..self.peer_transport_params_len])
+            self.peer_transport_params.get(..self.peer_transport_params_len)
         }
     }
 
@@ -2111,9 +2021,9 @@ impl QuicTlsServer {
         is_ticket_replayed: impl Fn(&[u8; 8]) -> bool,
         out: &mut QuicTlsOutput,
     ) -> Result<(), TlsError> {
-        if data.is_empty() {
+        let Some(&first) = data.first() else {
             return Ok(());
-        }
+        };
         let valid_level = match self.phase {
             QuicServerPhase::ExpectClientHello => level == QuicEncryptionLevel::Initial,
             QuicServerPhase::ExpectClientFinished => level == QuicEncryptionLevel::Handshake,
@@ -2122,7 +2032,7 @@ impl QuicTlsServer {
         if !valid_level {
             return Err(HandshakeError::UnexpectedMessage {
                 expected: "ClientHello at Initial or Finished at Handshake",
-                got: data[0],
+                got: first,
             }
             .into());
         }
@@ -2134,40 +2044,22 @@ impl QuicTlsServer {
             .into());
         }
 
-        while self.hs_buf.len() >= 4 {
-            let buf = self.hs_buf.as_slice();
-            let body_len =
-                (usize::from(buf[1]) << 16) | (usize::from(buf[2]) << 8) | usize::from(buf[3]);
-            let total = 4usize.saturating_add(body_len);
-            if total > QUIC_HS_BUF_CAP {
-                return Err(HandshakeError::MessageTooLarge {
-                    len: total,
-                    max: QUIC_HS_BUF_CAP,
-                }
-                .into());
-            }
-            if self.hs_buf.len() < total {
-                break;
-            }
-
-            let mut msg = [0u8; QUIC_HS_BUF_CAP];
-            msg[..total].copy_from_slice(&self.hs_buf.as_slice()[..total]);
-            self.hs_buf.consume(total);
-
-            if matches!(msg[0], HT_CLIENT_HELLO | HT_FINISHED) && !self.hs_buf.is_empty() {
+        let mut scratch = [0u8; QUIC_HS_BUF_CAP];
+        while let Some((kind, msg)) = self.hs_buf.pop_handshake(&mut scratch)? {
+            if matches!(kind, HT_CLIENT_HELLO | HT_FINISHED) && !self.hs_buf.is_empty() {
                 return Err(HandshakeError::QUIC_TRAILING_CRYPTO.into());
             }
             match self.phase {
                 QuicServerPhase::ExpectClientHello => {
-                    self.on_client_hello(&msg[..total], &is_ticket_replayed, out)?;
+                    self.on_client_hello(msg, &is_ticket_replayed, out)?;
                 }
                 QuicServerPhase::ExpectClientFinished => {
-                    self.on_client_finished(&msg[..total], out)?;
+                    self.on_client_finished(msg, out)?;
                 }
                 QuicServerPhase::Connected => {
                     return Err(HandshakeError::UnexpectedMessage {
                         expected: "none",
-                        got: msg[0],
+                        got: kind,
                     }
                     .into());
                 }
@@ -2210,9 +2102,9 @@ impl QuicTlsServer {
             return Err(HandshakeError::BufferTooSmall.into());
         }
         let proto = parsed.negotiated_alpn.ok_or(HandshakeError::InvalidAlpn)?;
-        self.peer_transport_params[..peer_tp.len()].copy_from_slice(peer_tp);
+        copy_prefix(&mut self.peer_transport_params, peer_tp)?;
         self.peer_transport_params_len = peer_tp.len();
-        self.negotiated_alpn[..proto.len()].copy_from_slice(proto);
+        copy_prefix(&mut self.negotiated_alpn, proto)?;
         self.negotiated_alpn_len = proto.len();
 
         let entropy = self
@@ -2239,8 +2131,7 @@ impl QuicTlsServer {
                     opened.lifetime_s,
                     self.now_unix_secs,
                 );
-                let alpn_matches = opened.alpn[..opened.alpn_len]
-                    == self.negotiated_alpn[..self.negotiated_alpn_len];
+                let alpn_matches = opened.alpn.get(..opened.alpn_len) == Some(proto);
                 if suite_allowed && current && alpn_matches && !is_ticket_replayed(&opened.nonce8) {
                     let alg = opened.suite.hash_algorithm();
                     let ks_check = KeySchedule::new_with_psk(alg, opened.psk.as_bytes());
@@ -2253,9 +2144,11 @@ impl QuicTlsServer {
                         return Err(HandshakeError::InvalidFinishedMac.into());
                     }
                     // RFC 8446 §4.2.10: compare the client's de-obfuscated age to elapsed time.
+                    // Undo RFC 8446 §4.2.11.1 age obfuscation modulo 2^32.
                     let client_age_ms = u64::from(obf_age.wrapping_sub(opened.age_add));
-                    let server_age_ms =
-                        (self.now_unix_secs - opened.issued_unix_s).saturating_mul(1_000);
+                    let server_age_ms = self.now_unix_secs
+                        .saturating_sub(opened.issued_unix_s)
+                        .saturating_mul(1_000);
                     let age_window_ok = client_age_ms.abs_diff(server_age_ms) <= 60_000;
                     chosen_suite = opened.suite;
                     allow_early_for_ticket =
@@ -2317,11 +2210,11 @@ impl QuicTlsServer {
             parsed.legacy_session_id,
             chosen_suite,
             parsed.group,
-            &server_share[..share_len],
+            server_share.get(..share_len).ok_or(HandshakeError::BufferTooSmall)?,
             psk_selected.then_some(0),
             &mut sh_buf,
         )?;
-        let sh_msg = &sh_buf[..sh_len];
+        let sh_msg = sh_buf.get(..sh_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(sh_msg);
         if !out.crypto_initial.try_extend(sh_msg) {
             return Err(TlsError::BufferFull);
@@ -2329,8 +2222,10 @@ impl QuicTlsServer {
 
         // Derive Handshake keys
         let ch_to_sh = self.transcript.current_hash(alg);
-        let (client_hs, server_hs) =
-            ks.derive_handshake_traffic_secrets(&shared_secret.0[..ss_len], &ch_to_sh);
+        let (client_hs, server_hs) = ks.derive_handshake_traffic_secrets(
+            shared_secret.0.get(..ss_len).ok_or(HandshakeError::BufferTooSmall)?,
+            &ch_to_sh,
+        );
         drop(shared_secret);
         out.handshake_keys = Some(QuicKeyPair {
             local: QuicPacketKeys::from_secret(chosen_suite, &server_hs),
@@ -2341,11 +2236,15 @@ impl QuicTlsServer {
         let mut ee_buf = [0u8; MAX_EE_MSG_LEN];
         let ee_len = build_encrypted_extensions(
             parsed.negotiated_alpn,
-            Some(&self.local_transport_params[..self.local_transport_params_len]),
+            Some(
+                self.local_transport_params
+                    .get(..self.local_transport_params_len)
+                    .ok_or(HandshakeError::BufferTooSmall)?,
+            ),
             early_accepted,
             &mut ee_buf,
         )?;
-        let ee_msg = &ee_buf[..ee_len];
+        let ee_msg = ee_buf.get(..ee_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(ee_msg);
         if !out.crypto_handshake.try_extend(ee_msg) {
             return Err(TlsError::BufferFull);
@@ -2355,7 +2254,7 @@ impl QuicTlsServer {
         if let Some(signing_key) = signing_key {
             let mut cert_buf = [0u8; MAX_CERT_MSG_LEN];
             let cert_len = build_certificate_msg(self.config.cert_der(), &mut cert_buf)?;
-            let cert_msg = &cert_buf[..cert_len];
+            let cert_msg = cert_buf.get(..cert_len).ok_or(HandshakeError::BufferTooSmall)?;
             self.transcript.update(cert_msg);
             if !out.crypto_handshake.try_extend(cert_msg) {
                 return Err(TlsError::BufferFull);
@@ -2364,7 +2263,7 @@ impl QuicTlsServer {
             let before_cv = self.transcript.current_hash(alg);
             let mut cv_buf = [0u8; MAX_CERT_VERIFY_SIG_LEN + 16];
             let cv_len = build_certificate_verify_msg(&signing_key, &before_cv, &mut cv_buf)?;
-            let cv_msg = &cv_buf[..cv_len];
+            let cv_msg = cv_buf.get(..cv_len).ok_or(HandshakeError::BufferTooSmall)?;
             self.transcript.update(cv_msg);
             if !out.crypto_handshake.try_extend(cv_msg) {
                 return Err(TlsError::BufferFull);
@@ -2376,7 +2275,7 @@ impl QuicTlsServer {
         let sf_vd = compute_finished_verify_data(alg, &server_hs, &before_sf);
         let mut sf_buf = [0u8; 4 + 48];
         let sf_len = build_finished_msg(&sf_vd, &mut sf_buf)?;
-        let sf_msg = &sf_buf[..sf_len];
+        let sf_msg = sf_buf.get(..sf_len).ok_or(HandshakeError::BufferTooSmall)?;
         self.transcript.update(sf_msg);
         if !out.crypto_handshake.try_extend(sf_msg) {
             return Err(TlsError::BufferFull);
@@ -2406,14 +2305,14 @@ impl QuicTlsServer {
         raw_cf: &[u8],
         out: &mut QuicTlsOutput,
     ) -> Result<(), TlsError> {
-        if raw_cf.len() < 4 || raw_cf[0] != HT_FINISHED {
+        if raw_cf.len() < 4 || raw_cf.first() != Some(&HT_FINISHED) {
             return Err(HandshakeError::UnexpectedMessage {
                 expected: "Finished",
                 got: raw_cf.first().copied().unwrap_or(0),
             }
             .into());
         }
-        let body = &raw_cf[4..];
+        let body = raw_cf.get(4..).ok_or(HandshakeError::MalformedMessage("Finished"))?;
         let suite = self
             .negotiated_suite
             .ok_or(HandshakeError::MalformedMessage("missing suite"))?;
@@ -2452,32 +2351,35 @@ impl QuicTlsServer {
                 lifetime_s,
                 age_add: self.ticket_age_add,
                 psk: &psk,
-                alpn: &self.negotiated_alpn[..self.negotiated_alpn_len],
+                alpn: self
+                    .negotiated_alpn
+                    .get(..self.negotiated_alpn_len)
+                    .ok_or(HandshakeError::BufferTooSmall)?,
                 tp_hash: self.local_tp_hash,
             };
             let mut blob = [0u8; MAX_OPAQUE_TICKET_LEN];
-            if let Some(blob_len) = seal_server_ticket(&self.config.ticket_key, &spec, &mut blob) {
-                let mut nst = [0u8; 448];
-                let mut w = Writer::new(&mut nst);
-                w.push_u8(HT_NEW_SESSION_TICKET)?;
-                let body_at = w.reserve_u24()?;
-                w.push_u32(lifetime_s)?;
-                w.push_u32(self.ticket_age_add)?;
-                w.push_u8(8)?;
-                w.push_slice(&self.ticket_nonce)?;
-                let blen = u16::try_from(blob_len).map_err(|_| HandshakeError::BufferTooSmall)?;
-                w.push_u16(blen)?;
-                w.push_slice(&blob[..blob_len])?;
-                // Extensions: early_data(0x002A) with max_early_data_size = 0xFFFF_FFFF (RFC 9001 §4.6.1).
-                w.push_u16(8)?;
-                w.push_u16(EXT_EARLY_DATA)?;
-                w.push_u16(4)?;
-                w.push_u32(u32::MAX)?;
-                w.patch_u24(body_at)?;
-                let nst_msg = w.written();
-                if !out.crypto_one_rtt.try_extend(nst_msg) {
-                    return Err(TlsError::BufferFull);
-                }
+            let blob_len = seal_server_ticket(&self.config.ticket_key, &spec, &mut blob)
+                .ok_or(HandshakeError::MalformedMessage("invalid server ticket fields"))?;
+            let mut nst = [0u8; 448];
+            let mut w = Writer::new(&mut nst);
+            w.push_u8(HT_NEW_SESSION_TICKET)?;
+            let body_at = w.reserve_u24()?;
+            w.push_u32(lifetime_s)?;
+            w.push_u32(self.ticket_age_add)?;
+            w.push_u8(8)?;
+            w.push_slice(&self.ticket_nonce)?;
+            let blen = u16::try_from(blob_len).map_err(|_| HandshakeError::BufferTooSmall)?;
+            w.push_u16(blen)?;
+            w.push_slice(blob.get(..blob_len).ok_or(HandshakeError::BufferTooSmall)?)?;
+            // Extensions: early_data(0x002A) with max_early_data_size = 0xFFFF_FFFF (RFC 9001 §4.6.1).
+            w.push_u16(8)?;
+            w.push_u16(EXT_EARLY_DATA)?;
+            w.push_u16(4)?;
+            w.push_u32(u32::MAX)?;
+            w.patch_u24(body_at)?;
+            let nst_msg = w.written();
+            if !out.crypto_one_rtt.try_extend(nst_msg) {
+                return Err(TlsError::BufferFull);
             }
         }
         Ok(())

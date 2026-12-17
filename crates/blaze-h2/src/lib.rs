@@ -66,7 +66,11 @@ impl<'a, T> Buffer<'a, T> {
 
 impl Buffer<'_, u8> {
     fn discard_prefix(&mut self, count: usize) {
-        let live = self.len() - count;
+        if count >= self.len() {
+            self.clear();
+            return;
+        }
+        let live = self.len().saturating_sub(count);
         self.as_mut_slice().copy_within(count.., 0);
         self.truncate(live);
     }

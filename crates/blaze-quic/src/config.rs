@@ -20,9 +20,9 @@ pub struct TransportConfig {
     pub max_idle_timeout: Option<Duration>,
     /// Periodic `PING` interval (`None` = disabled).
     pub keep_alive_interval: Option<Duration>,
-    /// Initial connection-level receive flow control limit (bytes).
+    /// Initial connection-level receive flow control limit (capped at 16 MiB).
     pub initial_max_data: u64,
-    /// Initial per-stream receive flow control limit (bytes).
+    /// Initial per-stream receive flow control limit (capped at 16 MiB).
     pub initial_max_stream_data: u64,
     /// Initial maximum concurrent peer-initiated bidirectional streams.
     pub initial_max_streams_bidi: u64,
@@ -30,7 +30,7 @@ pub struct TransportConfig {
     pub initial_max_streams_uni: u64,
     /// Maximum RFC 9221 `DATAGRAM` frame size advertised (`None` = datagrams disabled).
     pub max_datagram_frame_size: Option<u64>,
-    /// Maximum buffered inbound datagrams per connection.
+    /// Byte budget for buffered inbound datagrams, including overhead (capped at 16 MiB).
     pub datagram_receive_buffer_size: usize,
 }
 
@@ -71,6 +71,18 @@ impl TransportConfig {
         self.max_idle_timeout(self.max_idle_timeout)?;
         self.keep_alive_interval(self.keep_alive_interval);
         Ok(())
+    }
+
+    // Apply the same budget to advertised and replenished credit. Leave
+    // invalid wire values for the transport parameter encoder to reject.
+    pub(crate) fn bounded_receive(mut self) -> Self {
+        if self.initial_max_data <= VARINT_MAX {
+            self.initial_max_data = self.initial_max_data.min(crate::conn::MAX_RECEIVE_WINDOW);
+        }
+        if self.initial_max_stream_data <= VARINT_MAX {
+            self.initial_max_stream_data = self.initial_max_stream_data.min(crate::conn::MAX_RECEIVE_WINDOW);
+        }
+        self
     }
 }
 

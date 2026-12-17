@@ -43,6 +43,24 @@ pub const LINGER: Duration = Duration::from_secs(1);
 pub const WINDOW: usize = 256 << 10;
 /// The most WebTransport streams one connection holds for sessions not yet open.
 pub const MOST_HELD: usize = 16;
+/// Local admission limits. Leave room for terminal events from admitted work
+/// after the event high-water mark stops new input.
+pub(crate) const MOST_CONNECTIONS: usize = 1024;
+pub(crate) const MOST_STREAMS: usize = 4096;
+pub(crate) const MOST_SEND: usize = 64 << 20;
+const EVENT_HIGH_WATER: usize = 16_384;
+const MOST_TRANSMITS: usize = 4096;
+
+/// A frame or capsule header has at most two eight-byte varints. Retain
+/// at most one partial unit before adding a new read.
+fn fits_buffer(retained: usize, incoming: usize, batch: usize) -> bool {
+    incoming <= batch && u64::try_from(retained)
+        .is_ok_and(|n| n <= frame::MOST_FRAME.saturating_add(16))
+}
+
+fn frame_end(at: usize, len: usize, available: usize) -> Option<usize> {
+    at.checked_add(len).filter(|&end| end > at && end <= available)
+}
 
 /// A connection, numbered by the core; never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -207,6 +225,8 @@ pub struct Endpoint<'a> {
     conns: BTreeMap<ConnId, Conn<'a>, SharedAlloc<'a>>,
     handles: BTreeMap<usize, ConnId, SharedAlloc<'a>>,
     transmits: VecDeque<Transmit, SharedAlloc<'a>>,
+    /// QUIC polling was paused until the driver drains a full batch.
+    transmits_pending: bool,
     events: VecDeque<Event<'a>, SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
 }
@@ -405,6 +425,7 @@ impl<'a> Endpoint<'a> {
             conns: BTreeMap::new_in(alloc),
             handles: BTreeMap::new_in(alloc),
             transmits: VecDeque::new_in(alloc),
+            transmits_pending: false,
             events: VecDeque::new_in(alloc),
             alloc,
         })
@@ -458,6 +479,16 @@ impl<'a> Endpoint<'a> {
 
     /// The next datagram to send.
     pub fn next_transmit(&mut self) -> Option<Transmit> {
+        if self.transmits.is_empty() && core::mem::take(&mut self.transmits_pending) {
+            // Resume polling after a full queue without losing a QUIC transmit.
+            let ids = Vec::from_iter_in(self.conns.keys().copied(), self.alloc);
+            for id in ids {
+                self.drive(id);
+                if self.transmits.len() == MOST_TRANSMITS {
+                    break;
+                }
+            }
+        }
         self.transmits.pop_front()
     }
 
@@ -472,8 +503,19 @@ impl<'a> Endpoint<'a> {
         self.conns.values().all(|it| it.quic.is_closed())
     }
 
-    /// Takes a UDP datagram from `from`.
+    fn can_connect(&self) -> bool {
+        self.next_conn < u64::MAX && self.conns.len() < MOST_CONNECTIONS
+            && self.events.len() < EVENT_HIGH_WATER
+    }
+
+    /// Takes a UDP datagram from `from`. As on a full UDP socket, datagrams
+    /// are lost until the driver drains the output queues.
     pub fn received(&mut self, from: SocketAddr, bytes: &[u8]) {
+        if self.events.len() >= EVENT_HIGH_WATER || self.transmits.len() >= MOST_TRANSMITS
+            || bytes.len() > usize::from(u16::MAX)
+        {
+            return;
+        }
         let mut buf = Vec::new_in(self.alloc);
         match self.quic.handle(self.now, from, bytes) {
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
@@ -484,11 +526,17 @@ impl<'a> Endpoint<'a> {
                 self.drive(id);
             }
             Some(DatagramEvent::NewConnection(incoming)) => {
-                if self.serving.is_none() {
+                if self.serving.is_none() || !self.can_connect() {
                     let transmit = self.quic.refuse(&incoming, &mut buf);
+                    let Some(packet) = buf.get(..transmit.size) else {
+                        let error = error(self.alloc, Some(from), Step::Datagram,
+                            format_args!("QUIC refusal exceeds its output buffer"));
+                        self.events.push_back(Event::Refused { peer: from, error });
+                        return;
+                    };
                     self.transmits.push_back(Transmit {
                         to: transmit.destination,
-                        bytes: std::vec::Vec::from(&buf[..transmit.size]),
+                        bytes: std::vec::Vec::from(packet),
                     });
                     return;
                 }
@@ -525,9 +573,15 @@ impl<'a> Endpoint<'a> {
                     }
                     Err(refused) => {
                         if let Some(transmit) = refused.response {
+                            let Some(packet) = buf.get(..transmit.size) else {
+                                let error = error(self.alloc, Some(from), Step::Datagram,
+                                    format_args!("QUIC response exceeds its output buffer"));
+                                self.events.push_back(Event::Refused { peer: from, error });
+                                return;
+                            };
                             self.transmits.push_back(Transmit {
                                 to: transmit.destination,
-                                bytes: std::vec::Vec::from(&buf[..transmit.size]),
+                                bytes: std::vec::Vec::from(packet),
                             });
                         }
                         let error = error(
@@ -554,7 +608,8 @@ impl<'a> Endpoint<'a> {
         connect: Option<Connect<'a>>,
     ) -> ConnId {
         let id = ConnId(self.next_conn);
-        self.next_conn += 1;
+        // All admissions checked can_connect before creating the QUIC handle.
+        self.next_conn = self.next_conn.saturating_add(1);
         let serves = side == Side::Server && self.serves_requests;
         let alloc = self.alloc;
         let conn = Conn {
@@ -612,13 +667,21 @@ impl<'a> Endpoint<'a> {
                 break;
             }
         }
-        loop {
+        while self.transmits.len() < MOST_TRANSMITS {
             let mut buf = Vec::new_in(self.alloc);
             let Some(transmit) = conn.quic.poll_transmit(self.now, 1, &mut buf) else { break };
+            let Some(packet) = buf.get(..transmit.size) else {
+                conn.fail(code::H3_DATAGRAM_ERROR, Step::Datagram,
+                    format_args!("QUIC transmit exceeds its output buffer"), &mut cx);
+                break;
+            };
             self.transmits.push_back(Transmit {
                 to: transmit.destination,
-                bytes: std::vec::Vec::from(&buf[..transmit.size]),
+                bytes: std::vec::Vec::from(packet),
             });
+        }
+        if self.transmits.len() == MOST_TRANSMITS {
+            self.transmits_pending = true;
         }
         if conn.quic.is_drained() {
             let peer = conn.peer;
@@ -669,6 +732,9 @@ impl<'a> Endpoint<'a> {
     ) -> Result<SessionId, Error<'a>> {
         let alloc = self.alloc;
         let fail = |why: fmt::Arguments<'_>| error(alloc, Some(to), Step::Connect, why);
+        if !self.can_connect() || u64::try_from(url.len()).map_or(true, |n| n > frame::MOST_FRAME) {
+            return Err(fail(format_args!("endpoint or CONNECT URL limit exceeded")));
+        }
         if self.client.is_none() {
             return Err(fail(format_args!("this endpoint was made without a ClientConfig")));
         }
@@ -695,16 +761,17 @@ impl<'a> Endpoint<'a> {
             (":path", parsed.target()),
             (":protocol", "webtransport"),
         ];
-        if headers.len() > qpack::MOST_FIELDS - pseudo.len() {
+        let count = headers.len().saturating_add(pseudo.len());
+        if count > qpack::MOST_FIELDS {
             return Err(fail(format_args!("too many CONNECT fields")));
         }
-        let mut fields = Vec::with_capacity_in(pseudo.len() + headers.len(), alloc);
+        let mut fields = Vec::with_capacity_in(count, alloc);
         fields.extend_from_slice(&pseudo);
         fields.extend_from_slice(headers);
         let mut size = 0usize;
         for &(name, value) in fields.iter() {
             size = size.saturating_add(name.len()).saturating_add(value.len()).saturating_add(32);
-            if size as u64 > frame::MOST_FRAME {
+            if u64::try_from(size).map_or(true, |n| n > frame::MOST_FRAME) {
                 return Err(fail(format_args!("CONNECT field section exceeds the size limit")));
             }
         }
@@ -828,6 +895,11 @@ impl<'a> Endpoint<'a> {
                     format_args!("session {} is not open", session.stream),
                 ));
             }
+            if conn.streams.len().saturating_add(conn.acking.len()) >= MOST_STREAMS
+                || cx.events.len() >= EVENT_HIGH_WATER
+            {
+                return Err(conn.error(Step::Stream, format_args!("stream limit reached")));
+            }
             let Some(id) = conn.quic.streams().open(direction.quic()) else { return Ok(None) };
             let mut stream = Stream::new(Kind::Wt { session: sid, open: true }, alloc);
             let signal = match direction {
@@ -859,6 +931,16 @@ impl<'a> Endpoint<'a> {
                     Step::Stream,
                     format_args!("stream {} was finished", stream.stream),
                 ));
+            }
+            let Some(pending) = entry.out.len().checked_sub(entry.out_at) else {
+                return Err(conn.error(Step::Stream, format_args!("invalid send offset")));
+            };
+            if pending.saturating_add(bytes.len()) > MOST_SEND || cx.events.len() >= EVENT_HIGH_WATER {
+                return Err(conn.error(Step::Stream, format_args!("send queue limit reached")));
+            }
+            if entry.out.len().saturating_add(bytes.len()) > MOST_SEND {
+                entry.out.drain(..entry.out_at);
+                entry.out_at = 0;
             }
             entry.out.extend_from_slice(bytes);
             entry.asked = true;
@@ -964,8 +1046,15 @@ impl<'a> Endpoint<'a> {
             if bytes.len() > usize::from(u16::MAX) {
                 return Err(conn.error(Step::Datagram, format_args!("datagram exceeds UDP limits")));
             }
-            let mut payload = Vec::with_capacity_in(8 + bytes.len(), alloc);
-            varint::put(&mut payload, session.stream / 4);
+            let Some(quarter) = session.stream.checked_div(4) else {
+                return Err(conn.error(Step::Datagram, format_args!("invalid quarter stream ID")));
+            };
+            let size = bytes.len().saturating_add(varint::len(quarter));
+            if size > usize::from(u16::MAX) {
+                return Err(conn.error(Step::Datagram, format_args!("prefixed datagram exceeds UDP limits")));
+            }
+            let mut payload = Vec::with_capacity_in(size, alloc);
+            varint::put(&mut payload, quarter);
             payload.extend_from_slice(bytes);
             let peer = conn.peer;
             conn.quic
@@ -990,6 +1079,7 @@ impl<'a> Endpoint<'a> {
     /// Closes every session with `code` and `reason`, and then every connection; a driver
     /// that is stopping runs until [`Endpoint::all_closed`].
     pub fn close_all(&mut self, code: u32, reason: &str) {
+        let reason = frame::close_reason(reason);
         let ids = Vec::from_iter_in(self.conns.keys().copied(), self.alloc);
         for id in ids {
             _ = self.with(id, |conn, cx| {
@@ -1134,9 +1224,9 @@ impl<'a> Conn<'a> {
         if self.failed.is_some() {
             return;
         }
-        let mut reason = error.why.as_bytes();
-        reason = &reason[..reason.len().min(256)];
-        self.quic.close(cx.now, h3_code(h3), reason);
+        let reason = error.why.as_str();
+        let reason = reason.get(..reason.floor_char_boundary(256)).unwrap_or_default();
+        self.quic.close(cx.now, h3_code(h3), reason.as_bytes());
         self.end_sessions(&Closed::Failed(error.clone()), cx);
         self.end_requests(&error, cx);
         self.failed = Some(error);
@@ -1212,6 +1302,7 @@ impl<'a> Conn<'a> {
     }
 
     fn close_session(&mut self, sid: StreamId, code: u32, reason: &str, cx: &mut Cx<'_, 'a>) {
+        let reason = frame::close_reason(reason);
         let Some(session) = self.sessions.get(&sid) else { return };
         let open = matches!(session.state, State::Open);
         let closed = Closed::Local { code, reason: String::from_str_in(reason, self.alloc) };
@@ -1233,6 +1324,12 @@ impl<'a> Conn<'a> {
     /// Writes a frame on stream `id`.
     fn send_frame(&mut self, id: StreamId, ty: u64, payload: &[u8], cx: &mut Cx<'_, 'a>) {
         let Some(stream) = self.streams.get_mut(&id) else { return };
+        if u64::try_from(payload.len()).map_or(true, |n| n > frame::MOST_FRAME)
+            || stream.out.len().saturating_add(payload.len()).saturating_add(16) > MOST_SEND
+        {
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
+                format_args!("frame queue limit on stream {id}"), cx);
+        }
         frame::put(&mut stream.out, ty, payload);
         self.flush(id, cx);
     }
@@ -1256,9 +1353,15 @@ impl<'a> Conn<'a> {
     fn flush(&mut self, id: StreamId, cx: &mut Cx<'_, 'a>) {
         let Some(stream) = self.streams.get_mut(&id) else { return };
         while stream.out_at < stream.out.len() {
-            match self.quic.send_stream(id).write(&stream.out[stream.out_at..]) {
+            let Some(pending) = stream.out.get(stream.out_at..) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
+                    format_args!("invalid write offset for stream {id}"), cx);
+            };
+            match self.quic.send_stream(id).write(pending) {
                 Ok(0) => return,
-                Ok(n) => stream.out_at += n,
+                Ok(n) if n <= pending.len() => stream.out_at = stream.out_at.saturating_add(n),
+                Ok(_) => return self.fail(code::H3_FRAME_ERROR, Step::Stream,
+                    format_args!("QUIC wrote beyond the queued bytes for stream {id}"), cx),
                 Err(WriteError::Blocked) => return,
                 Err(WriteError::Stopped(_) | WriteError::ClosedStream) => {
                     // The peer's STOP_SENDING comes as its own event, which tells the asker.
@@ -1372,6 +1475,10 @@ impl<'a> Conn<'a> {
             }
             blaze_quic::Event::Stream(StreamEvent::Opened { dir }) => loop {
                 let Some(id) = self.quic.streams().accept(dir) else { break };
+                if self.streams.len() >= MOST_STREAMS || cx.events.len() >= EVENT_HIGH_WATER {
+                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
+                        format_args!("peer stream or event limit reached"), cx);
+                }
                 let kind = if dir == Dir::Uni { Kind::PeerUni } else { Kind::PeerBidi };
                 if dir == Dir::Bi && self.side == Side::Server {
                     self.seen_bidi(id);
@@ -1420,7 +1527,15 @@ impl<'a> Conn<'a> {
                     // datagrams may be.
                     if matches!(self.sessions.get(&sid).map(|it| &it.state), Some(State::Open)) {
                         let session = SessionId { conn: cx.id, stream: u64::from(sid) };
-                        let bytes = Vec::from_slice_in(&bytes[n..], self.alloc);
+                        let Some(data) = bytes.get(n..) else {
+                            return self.fail(code::H3_DATAGRAM_ERROR, Step::Datagram,
+                                format_args!("truncated datagram stream ID"), cx);
+                        };
+                        if cx.events.len() >= EVENT_HIGH_WATER {
+                            // DATAGRAM is unreliable. Keep draining the QUIC receive queue.
+                            continue;
+                        }
+                        let bytes = Vec::from_slice_in(data, self.alloc);
                         cx.events.push_back(Event::Datagram { session, bytes });
                     }
                 }
@@ -1430,6 +1545,11 @@ impl<'a> Conn<'a> {
 
     /// The handshake is done: this side's control stream and SETTINGS go out.
     fn connected(&mut self, cx: &mut Cx<'_, 'a>) {
+        // Repeating this transition could resend previously rejected early data.
+        if self.connected {
+            return self.fail(code::H3_STREAM_CREATION_ERROR, Step::Handshake,
+                format_args!("duplicate handshake completion"), cx);
+        }
         self.connected = true;
         // First, so the streams quinn-proto discarded with refused early data are forgotten
         // before any stream (the control stream's included) takes their IDs again.
@@ -1536,6 +1656,7 @@ impl<'a> Conn<'a> {
             // One read's bytes, at most WINDOW.
             let mut got = Vec::new_in(self.alloc);
             let mut end = None;
+            let mut invalid_chunk = false;
             {
                 let mut recv = self.quic.recv_stream(id);
                 let Ok(mut chunks) = recv.read(true) else {
@@ -1545,8 +1666,15 @@ impl<'a> Conn<'a> {
                     return;
                 };
                 while got.len() < room {
-                    match chunks.next(room - got.len()) {
-                        Ok(Some(chunk)) => got.extend_from_slice(&chunk.bytes),
+                    let remaining = room.saturating_sub(got.len());
+                    match chunks.next(remaining) {
+                        Ok(Some(chunk)) if !chunk.bytes.is_empty() && chunk.bytes.len() <= remaining => {
+                            got.extend_from_slice(&chunk.bytes);
+                        }
+                        Ok(Some(_)) => {
+                            invalid_chunk = true;
+                            break;
+                        }
                         Ok(None) => {
                             end = Some(End::Fin);
                             break;
@@ -1562,6 +1690,10 @@ impl<'a> Conn<'a> {
                 // every call anyway.
                 _ = chunks.finalize();
             }
+            if invalid_chunk {
+                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
+                    format_args!("invalid read size on stream {id}"), cx);
+            }
             let more = got.len() >= room && end.is_none();
             self.took(id, &got, end, cx);
             if !more {
@@ -1576,6 +1708,10 @@ impl<'a> Conn<'a> {
         if end.is_some() {
             stream.ended = end;
             stream.recv_open = false;
+        }
+        if !fits_buffer(stream.inbuf.len(), got.len(), WINDOW) {
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
+                format_args!("input buffer limit on stream {id}"), cx);
         }
         stream.inbuf.extend_from_slice(got);
         if let Kind::Wt { open: true, .. } = stream.kind {
@@ -1663,7 +1799,11 @@ impl<'a> Conn<'a> {
         }
         // The buffer itself goes to the asker; the stream starts an empty one.
         let bytes = core::mem::replace(&mut stream.inbuf, Vec::new_in(alloc));
-        stream.unconsumed += bytes.len();
+        if cx.events.len() >= EVENT_HIGH_WATER {
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Stream,
+                format_args!("event queue full on stream {id}"), cx);
+        }
+        stream.unconsumed = stream.unconsumed.saturating_add(bytes.len());
         cx.events.push_back(Event::StreamData {
             stream: StreamRef { conn: cx.id, stream: u64::from(id) },
             bytes,
@@ -1687,6 +1827,10 @@ impl<'a> Conn<'a> {
                                     cx,
                                 );
                                 return;
+                            }
+                            if n > stream.inbuf.len() {
+                                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
+                                    format_args!("invalid control header length"), cx);
                             }
                             stream.inbuf.drain(..n);
                             stream.kind = Kind::PeerControl;
@@ -1729,10 +1873,12 @@ impl<'a> Conn<'a> {
                             return;
                         }
                         frame::STREAM_WEBTRANSPORT => {
-                            let Some((session, m)) = varint::get(&stream.inbuf[n..]) else {
-                                return;
+                            let Some((session, m)) = stream.inbuf.get(n..).and_then(varint::get) else { return };
+                            let Some(end) = frame_end(n, m, stream.inbuf.len()) else {
+                                return self.fail(code::H3_FRAME_ERROR, Step::Stream,
+                                    format_args!("invalid WebTransport header length"), cx);
                             };
-                            stream.inbuf.drain(..n + m);
+                            stream.inbuf.drain(..end);
                             self.wt_header(id, session, cx);
                         }
                         // A type this endpoint does not know, GREASE included (RFC 9114, 6.2).
@@ -1749,8 +1895,12 @@ impl<'a> Conn<'a> {
                 Kind::PeerBidi => {
                     let Some((first, n)) = varint::get(&stream.inbuf) else { return };
                     if first == frame::WEBTRANSPORT_STREAM {
-                        let Some((session, m)) = varint::get(&stream.inbuf[n..]) else { return };
-                        stream.inbuf.drain(..n + m);
+                        let Some((session, m)) = stream.inbuf.get(n..).and_then(varint::get) else { return };
+                        let Some(end) = frame_end(n, m, stream.inbuf.len()) else {
+                            return self.fail(code::H3_FRAME_ERROR, Step::Stream,
+                                format_args!("invalid WebTransport header length"), cx);
+                        };
+                        stream.inbuf.drain(..end);
                         self.wt_header(id, session, cx);
                     } else if self.side == Side::Server {
                         stream.kind = Kind::Request;
@@ -1841,7 +1991,11 @@ impl<'a> Conn<'a> {
         let mut at = 0;
         while self.failed.is_none() {
             let Some(stream) = self.streams.get_mut(&id) else { return };
-            let found = match frame::next(&stream.inbuf[at..]) {
+            let Some(rest) = stream.inbuf.get(at..) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Settings,
+                    format_args!("invalid control frame offset"), cx);
+            };
+            let found = match frame::next(rest) {
                 Ok(None) => {
                     stream.inbuf.drain(..at);
                     return;
@@ -1851,7 +2005,11 @@ impl<'a> Conn<'a> {
                     return self.fail(error.code, Step::Settings, format_args!("{}", error.why), cx);
                 }
             };
-            at += found.len;
+            let Some(end) = frame_end(at, found.len, stream.inbuf.len()) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Settings,
+                    format_args!("invalid control frame length"), cx);
+            };
+            at = end;
             let ty = found.ty;
             match ty {
                 frame::SETTINGS if self.peer_settings.is_none() => {
@@ -1996,14 +2154,22 @@ impl<'a> Conn<'a> {
             if stream.kind != Kind::Request || stream.fin || self.failed.is_some() {
                 return;
             }
-            let found = match frame::next(&input[at..]) {
+            let Some(rest) = input.get(at..) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Connect,
+                    format_args!("invalid CONNECT frame offset"), cx);
+            };
+            let found = match frame::next(rest) {
                 Ok(None) => break,
                 Ok(Some(found)) => found,
                 Err(error) => {
                     return self.fail(error.code, Step::Connect, format_args!("{}", error.why), cx);
                 }
             };
-            at += found.len;
+            let Some(end) = frame_end(at, found.len, input.len()) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Connect,
+                    format_args!("invalid CONNECT frame length"), cx);
+            };
+            at = end;
             let ty = found.ty;
             let state = self.sessions.get(&id).map(|it| &it.state);
             if state.is_none() && self.side == Side::Client {
@@ -2194,17 +2360,31 @@ impl<'a> Conn<'a> {
     fn capsules(&mut self, id: StreamId, payload: &[u8], cx: &mut Cx<'_, 'a>) {
         let Some(session) = self.sessions.get_mut(&id) else { return };
         // At most one partial capsule plus one bounded DATA payload.
+        if !fits_buffer(session.capsules.len(), payload.len(), WINDOW)
+            || u64::try_from(payload.len()).map_or(true, |n| n > frame::MOST_FRAME)
+        {
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Session,
+                format_args!("capsule buffer limit on stream {id}"), cx);
+        }
         session.capsules.extend_from_slice(payload);
         let mut at = 0;
         while at < session.capsules.len() {
-            let (ty, body, len) = match frame::next_capsule(&session.capsules[at..]) {
+            let Some(rest) = session.capsules.get(at..) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Session,
+                    format_args!("invalid capsule offset"), cx);
+            };
+            let (ty, body, len) = match frame::next_capsule(rest) {
                 Ok(Some(capsule)) => capsule,
                 Ok(None) => break,
                 Err(error) => {
                     return self.fail(error.code, Step::Session, format_args!("{}", error.why), cx);
                 }
             };
-            at += len;
+            let Some(end) = frame_end(at, len, session.capsules.len()) else {
+                return self.fail(code::H3_FRAME_ERROR, Step::Session,
+                    format_args!("invalid capsule length"), cx);
+            };
+            at = end;
             if ty == frame::DRAIN_WEBTRANSPORT_SESSION && !body.is_empty() {
                 return self.fail(
                     code::H3_MESSAGE_ERROR,

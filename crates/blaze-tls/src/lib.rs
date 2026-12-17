@@ -98,9 +98,21 @@ pub(crate) const EARLY_PLAIN_CAP: usize = 4_096;
 /// Bounded handshake message reassembly capacity (holds multi-record certificate chains up to 32 KiB).
 pub(crate) const HS_REASSEMBLY_CAP: usize = 32_768;
 
+/// Return exactly the initialized bytes, leaving the rest of the buffer untouched.
+pub(crate) fn copy_prefix<'a>(
+    dst: &'a mut [u8],
+    src: &[u8],
+) -> Result<&'a mut [u8], HandshakeError> {
+    let prefix = dst.get_mut(..src.len()).ok_or(HandshakeError::BufferTooSmall)?;
+    prefix.copy_from_slice(src);
+    Ok(prefix)
+}
+
 /// Fixed-capacity inline byte buffer (zero heap allocation, zero panics).
 pub(crate) struct ByteBuf<const N: usize> {
     data: [u8; N],
+    // Only commit grows len, clamped to N. Both views expose zero bytes if
+    // this invariant ever breaks, keeping stale bytes outside the readable view.
     len: usize,
 }
 
@@ -121,56 +133,102 @@ impl<const N: usize> ByteBuf<N> {
 
     #[inline]
     pub(crate) const fn remaining_capacity(&self) -> usize {
-        N - self.len
+        N.saturating_sub(self.len)
     }
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.data[..self.len]
+        self.data.get(..self.len).unwrap_or_default()
     }
 
     #[inline]
     pub(crate) fn spare_mut(&mut self) -> &mut [u8] {
-        &mut self.data[self.len..]
+        self.data.get_mut(self.len..).unwrap_or_default()
     }
 
     pub(crate) fn push_slice(&mut self, src: &[u8]) -> usize {
         let take = src.len().min(self.remaining_capacity());
-        self.data[self.len..self.len + take].copy_from_slice(&src[..take]);
-        self.len += take;
-        take
+        let Some(prefix) = src.get(..take) else {
+            return 0;
+        };
+        if self.try_extend(prefix) { take } else { 0 }
     }
 
     pub(crate) fn try_extend(&mut self, src: &[u8]) -> bool {
-        if src.len() > self.remaining_capacity() {
+        if copy_prefix(self.spare_mut(), src).is_err() {
             return false;
         }
-        self.data[self.len..self.len + src.len()].copy_from_slice(src);
-        self.len += src.len();
+        self.commit(src.len());
         true
     }
 
     pub(crate) fn commit(&mut self, written: usize) {
-        self.len = (self.len + written).min(N);
+        self.len = self.len.saturating_add(written).min(N);
     }
 
     pub(crate) fn consume(&mut self, n: usize) {
-        let drop_n = n.min(self.len);
-        if drop_n == self.len {
+        if n >= self.len {
             self.len = 0;
-        } else if drop_n > 0 {
-            self.data.copy_within(drop_n..self.len, 0);
-            self.len -= drop_n;
+        } else if n > 0 && self.len <= N {
+            // n < len <= N, so the source fits and the destination is shorter than len.
+            self.data.copy_within(n..self.len, 0);
+            self.len = self.len.saturating_sub(n);
         }
     }
 
     pub(crate) fn drain_into(&mut self, dst: &mut [u8]) -> usize {
         let take = self.len.min(dst.len());
-        if take > 0 {
-            dst[..take].copy_from_slice(&self.data[..take]);
-            self.consume(take);
+        let Some(prefix) = self.as_slice().get(..take) else {
+            return 0;
+        };
+        if copy_prefix(dst, prefix).is_err() {
+            return 0;
         }
+        self.consume(take);
         take
+    }
+
+    /// Consume a complete record only after its inspected payload fits in scratch.
+    pub(crate) fn pop_record<'a>(
+        &mut self,
+        payload_len: usize,
+        scratch: &'a mut [u8; MAX_CIPHERTEXT_LEN],
+    ) -> Result<&'a mut [u8], TlsError> {
+        let oversized = RecordError::OversizedCiphertext {
+            len: payload_len,
+            max: MAX_CIPHERTEXT_LEN,
+        };
+        let total = RECORD_HEADER_LEN.checked_add(payload_len).ok_or(oversized)?;
+        let src = self.as_slice().get(RECORD_HEADER_LEN..total).ok_or(
+            RecordError::TruncatedCiphertext { len: self.len.saturating_sub(RECORD_HEADER_LEN) },
+        )?;
+        let payload = copy_prefix(scratch, src).map_err(|_| oversized)?;
+        self.consume(total);
+        Ok(payload)
+    }
+
+    /// Keep incomplete frames buffered. TLS and QUIC have different reassembly limits.
+    pub(crate) fn pop_handshake<'a>(
+        &mut self,
+        scratch: &'a mut [u8; N],
+    ) -> Result<Option<(u8, &'a [u8])>, HandshakeError> {
+        let bytes = self.as_slice();
+        let Some(header) = bytes.get(..4) else {
+            return Ok(None);
+        };
+        let mut reader = handshake::Reader::new(header);
+        let kind = reader.read_u8("handshake type")?;
+        let body_len = reader.read_u24("handshake length")?;
+        let total = header.len().saturating_add(body_len);
+        if total > N {
+            return Err(HandshakeError::MessageTooLarge { len: total, max: N });
+        }
+        let Some(message) = bytes.get(..total) else {
+            return Ok(None);
+        };
+        let copied = copy_prefix(scratch, message)?;
+        self.consume(total);
+        Ok(Some((kind, copied)))
     }
 
     pub(crate) fn clear(&mut self) {
@@ -431,7 +489,7 @@ impl TlsClientConnection {
         if self.is_handshaking() {
             return Ok(self.early_plain.push_slice(plain));
         }
-        self.seal_plaintext_chunks(plain)
+        seal_plaintext_chunks(&mut self.send_cipher, &mut self.out_wire, self.max_record_size, plain)
     }
 
     /// Queue an encrypted `close_notify` alert to shut down the write side cleanly.
@@ -491,8 +549,6 @@ impl TlsClientConnection {
                     }
                 };
 
-            let total_record_len = RECORD_HEADER_LEN + payload_len;
-
             // If we are connected and might produce application plaintext, ensure `in_plain`
             // has room for this record before consuming it from `in_wire` so we never drop data.
             if encrypted
@@ -506,13 +562,9 @@ impl TlsClientConnection {
             // Copy record payload out to a stack buffer and consume from `in_wire` so `in_wire`
             // stays clean and compact even on streaming feeds.
             let mut rec_buf = [0u8; MAX_CIPHERTEXT_LEN];
-            rec_buf[..payload_len]
-                .copy_from_slice(&self.in_wire.as_slice()[RECORD_HEADER_LEN..total_record_len]);
-            self.in_wire.consume(total_record_len);
-
-            let res =
-                self.process_one_record(outer_ct, header, &mut rec_buf[..payload_len], verifier);
-            zeroize_bytes(&mut rec_buf[..payload_len]);
+            let payload = self.in_wire.pop_record(payload_len, &mut rec_buf)?;
+            let res = self.process_one_record(outer_ct, header, payload, verifier);
+            zeroize_bytes(payload);
             if let Err(e) = res {
                 self.closed_or_failed = true;
                 return Err(e);
@@ -521,10 +573,12 @@ impl TlsClientConnection {
 
         // Flush any early plaintext buffered before the handshake finished.
         if !self.is_handshaking() && !self.early_plain.is_empty() {
-            let mut tmp = ZeroizeArray([0u8; EARLY_PLAIN_CAP]);
-            let n = self.early_plain.len();
-            tmp.0[..n].copy_from_slice(self.early_plain.as_slice());
-            let accepted = self.seal_plaintext_chunks(&tmp.0[..n])?;
+            let accepted = seal_plaintext_chunks(
+                &mut self.send_cipher,
+                &mut self.out_wire,
+                self.max_record_size,
+                self.early_plain.as_slice(),
+            )?;
             self.early_plain.consume(accepted);
         }
 
@@ -555,7 +609,7 @@ impl TlsClientConnection {
                 {
                     return Err(RecordError::InvalidChangeCipherSpec.into());
                 }
-                self.ccs_received_count += 1;
+                self.ccs_received_count = self.ccs_received_count.saturating_add(1);
                 Ok(())
             }
             ContentType::Alert => {
@@ -580,7 +634,7 @@ impl TlsClientConnection {
                 let (inner_ct, plain_len) =
                     cipher.open_record(header, payload, self.max_record_size)?;
                 record::check_handshake_fragment(inner_ct, !self.hs_buf.is_empty())?;
-                let plain = &payload[..plain_len];
+                let plain = payload.get(..plain_len).ok_or(RecordError::DecryptionFailed)?;
                 match inner_ct {
                     ContentType::ApplicationData => {
                         if !matches!(self.hs.phase, Phase::Connected) {
@@ -607,11 +661,10 @@ impl TlsClientConnection {
     }
 
     fn handle_alert(&mut self, payload: &[u8]) -> Result<(), TlsError> {
-        if payload.len() != 2 {
+        let &[level, description] = payload else {
             return Err(HandshakeError::MalformedMessage("alert record").into());
-        }
-        let level = payload[0];
-        let desc = AlertDescription::from_u8(payload[1]);
+        };
+        let desc = AlertDescription::from_u8(description);
         if desc == AlertDescription::CloseNotify {
             self.peer_closed = true;
             return Ok(());
@@ -635,29 +688,10 @@ impl TlsClientConnection {
             .into());
         }
 
-        while self.hs_buf.len() >= 4 {
-            let buf = self.hs_buf.as_slice();
-            let body_len =
-                (usize::from(buf[1]) << 16) | (usize::from(buf[2]) << 8) | usize::from(buf[3]);
-            let total = 4usize.saturating_add(body_len);
-            if total > HS_REASSEMBLY_CAP {
-                return Err(HandshakeError::MessageTooLarge {
-                    len: total,
-                    max: HS_REASSEMBLY_CAP,
-                }
-                .into());
-            }
-            if self.hs_buf.len() < total {
-                break;
-            }
-
-            // Copy complete handshake message onto a bounded scratch buffer and consume it first.
-            let mut msg_copy = [0u8; HS_REASSEMBLY_CAP];
-            msg_copy[..total].copy_from_slice(&self.hs_buf.as_slice()[..total]);
-            self.hs_buf.consume(total);
-
+        let mut scratch = [0u8; HS_REASSEMBLY_CAP];
+        while let Some((_, message)) = self.hs_buf.pop_handshake(&mut scratch)? {
             let step = self.hs.handle_message(
-                &msg_copy[..total],
+                message,
                 verifier,
                 &mut self.send_cipher,
                 &mut self.recv_cipher,
@@ -676,30 +710,34 @@ impl TlsClientConnection {
         }
         Ok(())
     }
+}
 
-    fn seal_plaintext_chunks(&mut self, plain: &[u8]) -> Result<usize, TlsError> {
-        let Some(cipher) = self.send_cipher.as_mut() else {
-            return Err(TlsError::ConnectionClosed);
-        };
-        let mut offset = 0usize;
-        while offset < plain.len() {
-            let max_chunk = (plain.len() - offset).min(self.max_record_size);
-            let overhead = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
-            if self.out_wire.remaining_capacity() < overhead + 1 {
-                break;
-            }
-            let fit = (self.out_wire.remaining_capacity() - overhead).min(max_chunk);
-            let written = cipher.seal_record(
-                ContentType::ApplicationData,
-                &plain[offset..offset + fit],
-                self.max_record_size,
-                self.out_wire.spare_mut(),
-            )?;
-            self.out_wire.commit(written);
-            offset += fit;
+fn seal_plaintext_chunks(
+    send_cipher: &mut Option<RecordCipher>,
+    out_wire: &mut ByteBuf<WIRE_BUF_CAP>,
+    max_record_size: usize,
+    plain: &[u8],
+) -> Result<usize, TlsError> {
+    const OVERHEAD: usize = RECORD_HEADER_LEN + 1 + AEAD_TAG_LEN;
+    let cipher = send_cipher.as_mut().ok_or(TlsError::ConnectionClosed)?;
+    let mut remaining = plain;
+    while !remaining.is_empty() {
+        let capacity = out_wire.remaining_capacity().saturating_sub(OVERHEAD);
+        let fit = remaining.len().min(max_record_size).min(capacity);
+        if fit == 0 {
+            break;
         }
-        Ok(offset)
+        let (chunk, rest) = remaining.split_at_checked(fit).ok_or(TlsError::BufferFull)?;
+        let written = cipher.seal_record(
+            ContentType::ApplicationData,
+            chunk,
+            max_record_size,
+            out_wire.spare_mut(),
+        )?;
+        out_wire.commit(written);
+        remaining = rest;
     }
+    Ok(plain.len().saturating_sub(remaining.len()))
 }
 
 impl fmt::Debug for TlsClientConnection {

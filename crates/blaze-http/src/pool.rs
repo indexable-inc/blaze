@@ -35,8 +35,10 @@ pub(crate) struct Pool<'a> {
 }
 
 impl<'a> Pool<'a> {
-    /// Grow only for actual idle sockets. The configured ceiling may be usize::MAX.
+    /// Leave a free connection slot for a request to a new origin, even when
+    /// the configured ceiling is usize::MAX.
     pub(crate) fn new(most: usize, keep: Duration, alloc: SharedAlloc<'a>) -> Pool<'a> {
+        let most = most.min(crate::mailbox::INBOX_LIMIT.saturating_sub(1));
         Pool { idle: VecDeque::new_in(alloc), most, keep }
     }
 

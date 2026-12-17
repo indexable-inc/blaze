@@ -568,20 +568,16 @@ impl core::error::Error for HuffmanError {}
 /// (RFC 7541, 5.2). On an error, `out` holds the symbols decoded before it.
 pub(crate) fn decode<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result<(), HuffmanError> {
     let mut code: u32 = 0;
-    let mut len: usize = 0;
-    for byte in input {
-        for shift in (0..8).rev() {
-            code = (code << 1) | u32::from((byte >> shift) & 1);
-            len += 1;
-            if len > 30 {
-                return Err(HuffmanError::CodePast30Bits);
-            }
-            if let Ok(at) = BY_LEN[len].binary_search_by_key(&code, |&(it, _)| it) {
-                let symbol = BY_LEN[len][at].1;
-                if symbol == 256 {
-                    return Err(HuffmanError::Eos);
-                }
-                out.push(symbol as u8);
+    let mut len = 0usize;
+    for &byte in input {
+        for mask in [128u8, 64, 32, 16, 8, 4, 2, 1] {
+            len = len.checked_add(1).ok_or(HuffmanError::CodePast30Bits)?;
+            let codes = BY_LEN.get(len).ok_or(HuffmanError::CodePast30Bits)?;
+            code = code.checked_shl(1).ok_or(HuffmanError::CodePast30Bits)?
+                | u32::from(byte & mask != 0);
+            if let Ok(at) = codes.binary_search_by_key(&code, |&(it, _)| it) {
+                let symbol = codes.get(at).ok_or(HuffmanError::CodePast30Bits)?.1;
+                out.push(u8::try_from(symbol).map_err(|_| HuffmanError::Eos)?);
                 code = 0;
                 len = 0;
             }
@@ -590,7 +586,9 @@ pub(crate) fn decode<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Result
     if len > 7 {
         return Err(HuffmanError::LongPadding);
     }
-    if code != (1u32 << len) - 1 {
+    let bits = u32::try_from(len).map_err(|_| HuffmanError::LongPadding)?;
+    let ones = 1u32.checked_shl(bits).ok_or(HuffmanError::LongPadding)?.saturating_sub(1);
+    if code != ones {
         return Err(HuffmanError::PaddingNotOnes);
     }
     Ok(())

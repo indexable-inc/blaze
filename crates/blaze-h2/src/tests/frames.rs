@@ -101,6 +101,16 @@ fn headers_padding_cannot_cover_priority() {
 }
 
 #[test]
+fn checked_words_distinguish_zero_from_truncation() {
+    let payload = [0, 0, 0, 0, 0x80, 0x12, 0x34, 0x56];
+    assert_eq!(frame::checked_be32(&payload, 0), Ok(0));
+    assert_eq!(frame::checked_be32(&payload, 4), Ok(0x8012_3456));
+    for at in [5, 6, 7, 8, usize::MAX] {
+        assert_eq!(frame::checked_be32(&payload, at), Err(crate::Rule::Length { len: 8 }));
+    }
+}
+
+#[test]
 fn frame_sizes_are_checked_before_output() {
     assert_eq!(frame::framed_len(0, 16), Ok(frame::HEADER_LEN));
     assert_eq!(frame::framed_len(40, 16), Ok(40 + 3 * frame::HEADER_LEN));
@@ -109,7 +119,13 @@ fn frame_sizes_are_checked_before_output() {
     let mut out = Buffer::new_in(alloc());
     with alloc = out.alloc() {
         frame::write_header(&mut out, 0xff_ffff, FrameKind::Data, 0, StreamId(1)).unwrap();
-        assert!(frame::write_header(&mut out, 0x100_0000, FrameKind::Data, 0, StreamId(1)).is_err());
+        for len in [0x100_0000, u32::MAX] {
+            assert!(matches!(
+                frame::write_header(&mut out, len, FrameKind::Data, 0, StreamId(1)),
+                Err(blaze_own::AllocFailure::CapacityOverflow { .. })
+            ));
+            assert_eq!(bytes(&out), hex("ffffff 00 00 00000001"));
+        }
         assert!(frame::write_headers(&mut out, StreamId(1), b"x", false, 0).is_err());
     }
     assert_eq!(bytes(&out), hex("ffffff 00 00 00000001"));

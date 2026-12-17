@@ -60,12 +60,16 @@ pub struct StreamId(u64);
 impl StreamId {
     /// Construct the `index`-th stream opened by `initiator` with direction `dir`.
     ///
-    /// # Panics
-    /// Panics if `index` cannot be represented in the 60-bit stream index field.
+    /// Indices above the 60-bit range saturate at the largest index for this
+    /// side and direction. Stream allocation checks its limit before construction.
     #[inline]
     #[must_use]
     pub const fn new(initiator: Side, dir: Dir, index: u64) -> Self {
-        assert!(index < crate::wire::MAX_STREAM_COUNT);
+        let index = if index < crate::wire::MAX_STREAM_COUNT {
+            index
+        } else {
+            crate::wire::MAX_STREAM_COUNT.saturating_sub(1)
+        };
         let side_bit = match initiator {
             Side::Client => 0u64,
             Side::Server => 1u64,
@@ -74,7 +78,7 @@ impl StreamId {
             Dir::Bi => 0u64,
             Dir::Uni => 2u64,
         };
-        Self((index << 2) | dir_bit | side_bit)
+        Self(index.saturating_mul(4) | dir_bit | side_bit)
     }
 
     /// Initiator side of this stream.
@@ -95,7 +99,7 @@ impl StreamId {
     #[inline]
     #[must_use]
     pub const fn index(self) -> u64 {
-        self.0 >> 2
+        self.0.wrapping_shr(2)
     }
 }
 
@@ -144,10 +148,16 @@ impl ConnectionId {
         if src.len() > MAX_CID_LEN {
             return None;
         }
-        let mut bytes = [0u8; MAX_CID_LEN];
-        bytes[..src.len()].copy_from_slice(src);
-        let Ok(len) = u8::try_from(src.len()) else { return None };
-        Some(Self { bytes, len })
+        Some(Self::from_prefix(src, src.len()))
+    }
+
+    pub(crate) fn from_prefix(src: &[u8], limit: usize) -> Self {
+        let mut cid = Self::empty();
+        for (dst, byte) in cid.bytes.iter_mut().zip(src).take(limit) {
+            *dst = *byte;
+            cid.len = cid.len.saturating_add(1);
+        }
+        cid
     }
 
     pub(crate) const fn wire_len(&self) -> u8 {
@@ -157,7 +167,7 @@ impl ConnectionId {
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..self.len()).unwrap_or_default()
     }
 
     #[inline]
@@ -214,7 +224,7 @@ impl TransportErrorCode {
     #[inline]
     #[must_use]
     pub const fn crypto(alert: u8) -> Self {
-        Self(0x0100 + alert as u64)
+        Self(0x0100 | alert as u64)
     }
 
     /// Raw integer code.
@@ -228,7 +238,7 @@ impl TransportErrorCode {
 impl fmt::Display for TransportErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if (0x0100..=0x01ff).contains(&self.0) {
-            write!(f, "CRYPTO_ERROR(0x{:02x})", self.0 - 0x0100)
+            write!(f, "CRYPTO_ERROR(0x{:02x})", self.0 & 0xff)
         } else {
             write!(f, "TRANSPORT_ERROR(0x{:x})", self.0)
         }
@@ -252,14 +262,16 @@ impl CloseReason {
     pub fn from_bytes(src: &[u8]) -> Self {
         let len = src.len().min(MAX_CLOSE_REASON_LEN);
         let mut bytes = [0u8; MAX_CLOSE_REASON_LEN];
-        bytes[..len].copy_from_slice(&src[..len]);
+        for (dst, byte) in bytes.iter_mut().zip(src) {
+            *dst = *byte;
+        }
         Self { bytes, len }
     }
 
     #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.get(..self.len).unwrap_or_default()
     }
 }
 

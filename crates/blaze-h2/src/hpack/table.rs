@@ -134,8 +134,8 @@ struct Entry {
 /// A dynamic table.
 pub struct Table<'a> {
     side: Side,
-    /// Live bytes, oldest entry first, from `bytes[start]`. `bytes[0]` is logical offset
-    /// `origin`.
+    /// Live bytes, oldest entry first, following a dead prefix. The buffer starts at
+    /// logical offset `origin`.
     bytes: Buffer<'a, u8>,
     origin: usize,
     /// The logical offset one past the newest entry's bytes.
@@ -181,10 +181,10 @@ impl<'a> Table<'a> {
     pub fn get(&self, i: u32) -> Option<(&[u8], &[u8])> {
         let len = self.entries.len();
         let Ok(i) = usize::try_from(i) else { return None };
-        if i == 0 || i > len {
+        if i == 0 {
             return None;
         }
-        let entry = *self.entries.get(len - i)?;
+        let entry = *self.entries.get(len.checked_sub(i)?)?;
         let start = entry.at.wrapping_sub(self.origin);
         let name_end = start.checked_add(entry.name)?;
         let value_end = name_end.checked_add(entry.value)?;
@@ -199,7 +199,7 @@ impl<'a> Table<'a> {
 
     fn evict_oldest(&mut self) {
         if let Some(entry) = self.entries.pop_front() {
-            self.size -= size_from_lengths(entry.name, entry.value);
+            self.size = self.size.saturating_sub(size_from_lengths(entry.name, entry.value));
         }
         if self.entries.is_empty() {
             // Nothing live: the whole buffer is dead.
@@ -235,10 +235,13 @@ impl<'a> Table<'a> {
         // How many of the oldest entries must go so that size <= max - new.
         let mut evict = 0usize;
         let mut size = self.size;
-        let remaining = u64::from(self.max) - new;
+        let additional = name.len().checked_add(value.len()).ok_or(AllocFailure::CapacityOverflow {
+            what: "HPACK entry", len: name.len(), additional: value.len(),
+        })?;
+        let remaining = u64::from(self.max).saturating_sub(new);
         while size > remaining {
             let Some(entry) = self.entries.get(evict) else { break };
-            size -= size_from_lengths(entry.name, entry.value);
+            size = size.saturating_sub(size_from_lengths(entry.name, entry.value));
             evict += 1;
         }
         if evict > 0 && self.side == Side::Decoder && plant::on(Plant::EvictOneTooFew) {
@@ -249,20 +252,23 @@ impl<'a> Table<'a> {
         }
         self.compact();
         let at = self.end;
+        let keep = self.bytes.len();
         with alloc = self.bytes.alloc() {
-            self.bytes.try_reserve(name.len() + value.len())?;
+            self.bytes.try_reserve(additional)?;
             self.bytes.try_extend_from_slice(name)?;
-            self.bytes.try_extend_from_slice(value)?;
+            if let Err(failure) = self.bytes.try_extend_from_slice(value) {
+                self.bytes.truncate(keep);
+                return Err(failure);
+            }
         }
         if let Err(refused) = self.entries.try_push_back(Entry { at, name: name.len(), value: value.len() }) {
-            // Take the bytes back so the table stays as it was before the call.
-            let keep = self.bytes.len() - name.len() - value.len();
+            // Keep the surviving entries and discard the uncommitted bytes.
             self.bytes.truncate(keep);
             return Err(refused.why);
         }
         // Offsets are modular. The distance to origin is bounded by the byte buffer.
-        self.end = self.end.wrapping_add(name.len() + value.len());
-        self.size += new;
+        self.end = self.end.wrapping_add(additional);
+        self.size = self.size.saturating_add(new);
         Ok(())
     }
 
@@ -274,8 +280,7 @@ impl<'a> Table<'a> {
             return;
         };
         let dead = oldest.at.wrapping_sub(self.origin);
-        let live = self.bytes.len() - dead;
-        if dead > live && dead > 0 {
+        if self.bytes.len().checked_sub(dead).is_some_and(|live| dead > live) {
             self.bytes.discard_prefix(dead);
             self.origin = oldest.at;
         }
@@ -285,9 +290,8 @@ impl<'a> Table<'a> {
 /// Where a field is found in the static table: a full match's index, else a name match's.
 pub fn find_static(name: &[u8], value: &[u8]) -> (Option<u32>, Option<u32>) {
     let mut name_at = None;
-    for (i, (n, v)) in STATIC.iter().enumerate() {
+    for (index, (n, v)) in (1..=STATIC_LEN).zip(STATIC.iter()) {
         if *n == name {
-            let index = u32::try_from(i).unwrap_or(0) + 1;
             if *v == value {
                 return (Some(index), name_at.or(Some(index)));
             }

@@ -114,11 +114,11 @@ impl<'a> Encoder<'a> {
     fn field(&mut self, field: Field<'_>, out: &mut Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let (static_full, static_name) = find_static(field.name, field.value);
         let (dynamic_full, dynamic_name) = self.find_dynamic(field.name, field.value);
-        let name_index = static_name.or(dynamic_name.map(|i| i + STATIC_LEN));
+        let name_index = static_name.or(dynamic_name.and_then(|i| i.checked_add(STATIC_LEN)));
         if field.sensitive {
             return self.literal(0x10, 4, name_index, field, out);
         }
-        if let Some(index) = static_full.or(dynamic_full.map(|i| i + STATIC_LEN)) {
+        if let Some(index) = static_full.or(dynamic_full.and_then(|i| i.checked_add(STATIC_LEN))) {
             return put_int(out, 0x80, 7, index);
         }
         if entry_size(field.name, field.value) > u64::from(self.table.max()) {

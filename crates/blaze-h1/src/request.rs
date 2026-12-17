@@ -67,7 +67,8 @@ pub fn check_header(name: &str, value: &str) -> Result<(), HeaderFault> {
     Ok(())
 }
 
-/// `request`'s head, appended to `out`.
+/// `request`'s head, appended to `out`. Head bytes and caller header count must
+/// fit the same size types used by the reader.
 pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Result<(), Error> {
     let fail = |why| Error { at: 0, why };
     if !is_token(request.method) {
@@ -86,15 +87,19 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
         if !scheme.eq_ignore_ascii_case("http") {
             return Err(fail(Why::Target));
         }
-        let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+        let authority = rest.split(['/', '?']).next().ok_or(fail(Why::Target))?;
         let proxy = endpoint(Origin { scheme: "http", authority }).ok_or(fail(Why::Target))?;
         if !host.same(proxy) {
             return Err(fail(Why::Target));
         }
     }
+    let too_many = fail(Why::HeadersOver { most: u16::MAX });
+    if request.headers.len() > usize::from(u16::MAX) {
+        return Err(too_many);
+    }
     let mut seen = crate::response::Singletons::default();
     for (i, &(name, value)) in request.headers.iter().enumerate() {
-        let index = u16::try_from(i).unwrap_or(u16::MAX);
+        let index = u16::try_from(i).map_err(|_| too_many)?;
         match check_header(name, value) {
             Ok(()) => seen.record(name.as_bytes()).map_err(|_| fail(Why::HeaderName { index }))?,
             Err(HeaderFault::NotToken | HeaderFault::Owned) => return Err(fail(Why::HeaderName { index })),
@@ -109,18 +114,26 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
     // Reserve only the emitted bytes so a bounded Out can accept an exact fit.
     let mut len = request.method.len().saturating_add(t.len()).saturating_add(h.len())
         .saturating_add(b"  HTTP/1.1\r\nHost: \r\n\r\n".len());
-    let digit_count = |n: u64| n.max(1).ilog10() as usize + 1;
+    let digit_count = |n: u64| {
+        usize::try_from(n.checked_ilog10().unwrap_or(0)).unwrap_or(usize::MAX).saturating_add(1)
+    };
     if let Some(range) = request.range {
-        len = len.saturating_add(b"Range: bytes=-\r\n".len() + digit_count(range.first) + range.last.map_or(0, digit_count));
+        len = len.saturating_add(b"Range: bytes=-\r\n".len())
+            .saturating_add(digit_count(range.first))
+            .saturating_add(range.last.map_or(0, digit_count));
     }
     if let Some(n) = request.body_len {
-        len = len.saturating_add(b"Content-Length: \r\n".len() + digit_count(n));
+        len = len.saturating_add(b"Content-Length: \r\n".len()).saturating_add(digit_count(n));
     }
     if request.close {
         len = len.saturating_add(b"Connection: close\r\n".len());
     }
     for (name, value) in request.headers {
         len = len.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4);
+    }
+    let most = u32::try_from(isize::MAX).unwrap_or(u32::MAX);
+    if u32::try_from(len).map_or(true, |n| n > most) {
+        return Err(fail(Why::HeadOver { most }));
     }
     out.try_reserve_more(len).map_err(|e| fail(Why::Alloc(e)))?;
     // Within the room just reserved: a failure here is the allocator's after all, and the head
@@ -176,13 +189,19 @@ pub(crate) fn is_token(s: &str) -> bool {
 }
 
 pub(crate) fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut at = buf.len();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (value % 10) as u8;
-        value /= 10;
+    // Every u64 fits in 20 decimal digits. NUL marks unused slots, distinct from ASCII '0'.
+    buf.fill(0);
+    for slot in buf.iter_mut().rev() {
+        let [digit, ..] = (value % 10).to_le_bytes();
+        *slot = b'0'.saturating_add(digit);
+        value = value.saturating_div(10);
         if value == 0 {
-            return &buf[at..];
+            break;
         }
     }
+    let mut digits = buf.as_slice();
+    while let [0, rest @ ..] = digits {
+        digits = rest;
+    }
+    digits
 }

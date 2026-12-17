@@ -80,6 +80,11 @@ pub const WINDOW: usize = 256 << 10;
 /// The most bytes of a redirect's body read to keep its connection; past it the connection
 /// closes.
 const DRAIN_MOST: u64 = 64 << 10;
+// Stop admitting work while the driver is behind. Existing exchanges can still
+// publish their terminal events and close their connections.
+const MAX_ACTIVE: usize = crate::mailbox::INBOX_LIMIT;
+const MAX_PENDING: usize = 64 << 10;
+const MAX_HEAD: usize = 64 << 10;
 
 /// A request, named by its driver: unique among the requests in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -621,7 +626,11 @@ impl Out for Dropped {
     }
 
     fn try_put(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
-        self.0 += bytes.len() as u64;
+        let overflow = AllocFailure::CapacityOverflow {
+            what: "redirect body", len: usize::try_from(self.0).unwrap_or(usize::MAX), additional: bytes.len(),
+        };
+        let count = u64::try_from(bytes.len()).map_err(|_| overflow)?;
+        self.0 = self.0.checked_add(count).ok_or(overflow)?;
         Ok(())
     }
 }
@@ -764,12 +773,36 @@ impl<'a> Client<'a> {
 
     /// Starts `request` as `id`. A request that can't be asked (its address, a header, HTTPS
     /// only) fails at once, as an [`Event::Failed`]. An `id` already in flight is refused here,
-    /// changing nothing: its events would go to the other request's asker.
+    /// changing nothing: its events would go to the other request's asker. Admission
+    /// also fails directly if the driver has fallen behind.
     pub fn request(&mut self, id: RequestId, request: Request<'a>) -> Result<(), Error<'a>> {
-        if self.exchanges.contains_key(&id) {
-            return Err(Error { url: request.url, kind: Kind::InUse });
-        }
         let alloc = self.config.alloc;
+        // Admission can fail before URL parsing has ruled out credentials.
+        let unparsed = |url: String<SharedAlloc<'a>>| {
+            if url.len() > MAX_HEAD || url.as_str().contains('@') {
+                String::from_str_in("(unparsed URL omitted)", alloc)
+            } else {
+                url
+            }
+        };
+        if self.exchanges.contains_key(&id) {
+            return Err(Error { url: unparsed(request.url), kind: Kind::InUse });
+        }
+        if self.exchanges.len() >= MAX_ACTIVE
+            || self.io.len() >= MAX_PENDING || self.events.len() >= MAX_PENDING
+        {
+            let kind = Kind::Io {
+                step: Step::Connect, host: String::new_in(alloc), port: 0,
+                why: IoWhy::System(String::from_str_in("HTTP client queue full", alloc)),
+            };
+            return Err(Error { url: unparsed(request.url), kind });
+        }
+        if request.url.len() > MAX_HEAD {
+            let why = blaze_h1::Why::HeadOver { most: ANSWER.most_head };
+            let kind = Kind::Header(HeaderRefused::Written(blaze_h1::Error { at: 0, why }));
+            self.events.push_back(Event::Failed { request: id, error: Error { url: unparsed(request.url), kind } });
+            return Ok(());
+        }
         let url = match Url::parse(&request.url) {
             Ok(url) => url,
             Err(e) => {
@@ -778,7 +811,7 @@ impl<'a> Client<'a> {
                 let url = if e.why == UrlWhy::UserInfo {
                     String::from_str_in("(a URL naming a user, not quoted)", alloc)
                 } else {
-                    request.url
+                    unparsed(request.url)
                 };
                 self.events.push_back(Event::Failed { request: id, error: Error { url, kind } });
                 return Ok(());
@@ -786,6 +819,14 @@ impl<'a> Client<'a> {
         };
         let refused = if request.https_only && url.scheme().as_str() != "https" {
             Some(Kind::NotHttps)
+        } else if request.headers.len() > usize::from(ANSWER.most_headers) {
+            let why = blaze_h1::Why::HeadersOver { most: ANSWER.most_headers };
+            Some(Kind::Header(HeaderRefused::Written(blaze_h1::Error { at: 0, why })))
+        } else if request.headers.iter().fold(0usize, |n, (name, value)| {
+            n.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4)
+        }) > MAX_HEAD {
+            let why = blaze_h1::Why::HeadOver { most: ANSWER.most_head };
+            Some(Kind::Header(HeaderRefused::Written(blaze_h1::Error { at: 0, why })))
         } else {
             request.headers.iter().find_map(|(name, value)| refuse_header(name, value, alloc)).map(Kind::Header)
         };
@@ -909,11 +950,21 @@ impl<'a> Client<'a> {
             Err(kind) => return self.fail(id, kind),
         };
         let fresh = exchange.fresh;
+        if self.io.len() >= MAX_PENDING {
+            let why = IoWhy::System(String::from_str_in("HTTP connection queue full", alloc));
+            return self.fail(id, Kind::Io { step: Step::Connect, host: origin.host, port: origin.port, why });
+        }
         // The proxy every connection to this origin goes through: the config's, which never
         // changes, so a pooled connection went the way a new one would.
         let proxy = self.config.proxies.of(origin.https, &origin.host);
         // An `http` origin through an HTTP proxy: each request to the proxy, in absolute form.
         let forward = proxy.filter(|it| !origin.https && it.kind == ProxyKind::Http);
+        if let Some(via) = proxy {
+            if let Err(why) = via.check_size() {
+                let why = IoWhy::Tunnel { via: String::from_str_in("configured proxy", alloc), why };
+                return self.fail(id, Kind::Io { step: Step::Proxy, host: origin.host, port: origin.port, why });
+            }
+        }
         let target = match forward {
             Some(_) => absolute_of(&exchange.url, alloc),
             None => target_of(&exchange.url, alloc),
@@ -924,8 +975,7 @@ impl<'a> Client<'a> {
         let method = exchange.request.method;
         // One per exchange, its headers as blaze-h1 takes them: the client's, then the
         // caller's, names as given (the client's in lower case, as hyper wrote them).
-        let mut headers: Vec<(&str, &str), SharedAlloc<'a>> =
-            Vec::with_capacity_in(3 + exchange.request.headers.len(), alloc);
+        let mut headers: Vec<(&str, &str), SharedAlloc<'a>> = Vec::new_in(alloc);
         if let Some(credentials) = proxy_authorization.as_deref() {
             headers.push(("proxy-authorization", credentials));
         }
@@ -941,7 +991,10 @@ impl<'a> Client<'a> {
                 headers.push((name.as_str(), value.as_str()));
             }
         }
-        let body = exchange.request.body.len() as u64;
+        let body = match u64::try_from(exchange.request.body.len()) {
+            Ok(n) => n,
+            Err(_) => return self.fail(id, Kind::TooBig { most: u64::MAX, said: None, decoded: false }),
+        };
         let head = blaze_h1::Request {
             method: method.as_str(),
             target: &target,
@@ -952,15 +1005,37 @@ impl<'a> Client<'a> {
             close: false,
         };
         // One per exchange, its head and body as written.
-        let mut written: Vec<u8, SharedAlloc<'a>> = Vec::with_capacity_in(512 + exchange.request.body.len(), alloc);
+        let fields = headers.iter().fold(target.len().saturating_add(host.len()), |n, (name, value)| {
+            n.saturating_add(name.len()).saturating_add(value.len()).saturating_add(4)
+        });
+        let over = blaze_h1::Error { at: 0, why: blaze_h1::Why::HeadOver { most: ANSWER.most_head } };
+        if fields > MAX_HEAD {
+            return self.fail(id, Kind::Header(HeaderRefused::Written(over)));
+        }
+        let mut written: Vec<u8, SharedAlloc<'a>> = Vec::new_in(alloc);
         if let Err(e) = blaze_h1::write_request(&head, &mut written) {
             return self.fail(id, Kind::Header(HeaderRefused::Written(e)));
         }
-        written.extend_from_slice(&exchange.request.body);
+        if written.len() > MAX_HEAD {
+            return self.fail(id, Kind::Header(HeaderRefused::Written(over)));
+        }
+        let room = crate::tls::MOST_REQUEST_BYTES.saturating_sub(written.len());
+        if exchange.request.body.len() > room {
+            let most = u64::try_from(room).unwrap_or(u64::MAX);
+            return self.fail(id, Kind::TooBig { most, said: Some(body), decoded: false });
+        }
+        if let Err(failure) = written.try_extend_from_slice(&exchange.request.body) {
+            let error = blaze_h1::Error { at: 0, why: blaze_h1::Why::Alloc(failure) };
+            return self.fail(id, Kind::Header(HeaderRefused::Written(error)));
+        }
         let pooled = if fresh { None } else { self.pool.take(&origin) };
         let conn = match pooled {
             Some(conn) => conn,
             None => {
+                if self.conns.len() >= MAX_ACTIVE {
+                    let why = IoWhy::System(String::from_str_in("HTTP connection limit reached", alloc));
+                    return self.fail(id, Kind::Io { step: Step::Connect, host: origin.host, port: origin.port, why });
+                }
                 let session = if origin.https {
                     match Session::tls(&self.config.tls, &origin.host, alloc) {
                         Ok(session) => session,
@@ -976,7 +1051,11 @@ impl<'a> Client<'a> {
                     Session::Plain
                 };
                 let conn = ConnId(self.next_conn);
-                self.next_conn += 1;
+                let Some(next) = self.next_conn.checked_add(1) else {
+                    let why = IoWhy::System(String::from_str_in("HTTP connection IDs exhausted", alloc));
+                    return self.fail(id, Kind::Io { step: Step::Connect, host: origin.host, port: origin.port, why });
+                };
+                self.next_conn = next;
                 // One per connection, its origin.
                 let mut made = Conn::new(origin.clone(), session, alloc);
                 match proxy {
@@ -1048,6 +1127,10 @@ impl<'a> Client<'a> {
         if !conn.connected {
             return;
         }
+        if self.io.len() >= MAX_PENDING {
+            let why = IoWhy::System(String::from_str_in("HTTP IO queue full", alloc));
+            return self.conn_failed(id, Step::Send, why);
+        }
         if !conn.sending {
             // Through a tunnel still opening, only its handshake goes: the session waits.
             let made = match conn.tunnel.as_mut() {
@@ -1081,10 +1164,15 @@ impl<'a> Client<'a> {
     }
 
     /// What `conn`'s peer sent, for its [`Io::Recv`]: borrowed (the driver's buffer, nothing
-    /// copied at the seam); empty when the peer closed the connection.
+    /// copied at the seam); at most [`WINDOW`] per receive, empty when the peer closed.
     pub fn received(&mut self, id: ConnId, bytes: &[u8]) {
         let alloc = self.config.alloc;
         let Some(conn) = self.conns.get_mut(&id) else { return };
+        if bytes.len() > WINDOW || self.events.len() >= MAX_PENDING {
+            let message = if bytes.len() > WINDOW { "HTTP receive exceeds window" } else { "HTTP event queue full" };
+            let why = IoWhy::System(String::from_str_in(message, alloc));
+            return self.conn_failed(id, Step::Body, why);
+        }
         conn.receiving = false;
         // What came after a tunnel's handshake, the origin's first bytes.
         let mut after = None;
@@ -1161,11 +1249,12 @@ impl<'a> Client<'a> {
                     let Ok(fed) = answer.feed(&conn.plain, &mut dropped) else {
                         return self.close(id);
                     };
-                    conn.plain.drain(..fed.consumed);
-                    if dropped.0 > *left {
+                    if fed.consumed > conn.plain.len() {
                         return self.close(id);
                     }
-                    *left -= dropped.0;
+                    conn.plain.drain(..fed.consumed);
+                    let Some(remaining) = left.checked_sub(dropped.0) else { return self.close(id) };
+                    *left = remaining;
                     if fed.done && answer.reusable() && conn.plain.is_empty() && !conn.eof {
                         return self.idle(id);
                     }
@@ -1182,6 +1271,10 @@ impl<'a> Client<'a> {
                         Ok(fed) => fed,
                         Err(e) => return self.conn_failed(id, Step::Head, IoWhy::Answer(e)),
                     };
+                    if fed.consumed > conn.plain.len() {
+                        let why = IoWhy::System(String::from_str_in("HTTP head parser consumed past input", alloc));
+                        return self.conn_failed(id, Step::Head, why);
+                    }
                     conn.plain.drain(..fed.consumed);
                     if !answer.has_head() {
                         if conn.eof {
@@ -1210,6 +1303,10 @@ impl<'a> Client<'a> {
                         Ok(fed) => fed,
                         Err(e) => return self.conn_failed(id, Step::Body, IoWhy::Answer(e)),
                     };
+                    if fed.consumed > conn.plain.len() {
+                        let why = IoWhy::System(String::from_str_in("HTTP body parser consumed past input", alloc));
+                        return self.conn_failed(id, Step::Body, why);
+                    }
                     conn.plain.drain(..fed.consumed);
                     if fed.consumed > 0 {
                         exchange.deadline = Some(self.now.saturating_add(self.config.timeout));
@@ -1278,7 +1375,7 @@ impl<'a> Client<'a> {
             if exchange.hops >= redirects {
                 return self.fail(request, Kind::Redirects { most: redirects });
             }
-            exchange.hops += 1;
+            exchange.hops = exchange.hops.saturating_add(1);
             let same_origin = exchange.url.origin().zip(next.origin()).is_some_and(|(a, b)| {
                 a.scheme() == b.scheme()
                     && a.at().port() == b.at().port()
@@ -1397,7 +1494,7 @@ impl<'a> Client<'a> {
         if exchange.request.method.idempotent() && closed_as_taken && !exchange.retried {
             exchange.retried = true;
             exchange.fresh = true;
-            self.retries.idempotent += 1;
+            self.retries.idempotent = self.retries.idempotent.saturating_add(1);
             return self.start(request);
         }
         self.fail(request, Kind::Io { step, host, port, why });
@@ -1432,11 +1529,9 @@ fn deliver<'a>(
         return Ok(());
     }
     let most = exchange.request.most;
-    let count = data.len() as u64;
-    if count > most - exchange.raw {
-        return Err(Kind::TooBig { most, said: None, decoded: false });
-    }
-    exchange.raw += count;
+    let too_big = || Kind::TooBig { most, said: None, decoded: false };
+    let count = u64::try_from(data.len()).map_err(|_| too_big())?;
+    exchange.raw = exchange.raw.checked_add(count).filter(|n| *n <= most).ok_or_else(too_big)?;
     let bytes = match exchange.gzip.as_mut() {
         Some(gzip) => gzip.feed(&data)?,
         None => data,
@@ -1457,13 +1552,13 @@ fn give<'a>(
     }
     if exchange.gzip.is_some() {
         let most = exchange.request.most;
-        let count = bytes.len() as u64;
-        if count > most - exchange.decoded {
-            return Err(Kind::TooBig { most, said: None, decoded: true });
-        }
-        exchange.decoded += count;
+        let too_big = || Kind::TooBig { most, said: None, decoded: true };
+        let count = u64::try_from(bytes.len()).map_err(|_| too_big())?;
+        exchange.decoded = exchange.decoded.checked_add(count).filter(|n| *n <= most).ok_or_else(too_big)?;
     }
-    exchange.unconsumed += bytes.len();
+    exchange.unconsumed = exchange.unconsumed.checked_add(bytes.len()).ok_or(Kind::TooBig {
+        most: exchange.request.most, said: None, decoded: exchange.gzip.is_some(),
+    })?;
     if exchange.unconsumed >= WINDOW {
         exchange.deadline = None;
     }
