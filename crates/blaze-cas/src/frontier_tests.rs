@@ -33,13 +33,13 @@ fn lthash_incremental_matches_recompute() {
     left.remove(&a);
     assert_eq!(left, LtHash::zero());
 
-    let keys: [[u8; 32]; 32] = core::array::from_fn(|i| key(i as u64));
+    let keys: [[u8; 32]; 32] = core::array::from_fn(|i| key(u64::try_from(i).unwrap()));
     let mut present = [false; 32];
     let tape = Tape::seeded(9128);
     // Visit the full and empty sets, toggling every key in both directions before the
     // seeded mixed history. Recomputing a full hash on every step dominates the test cost.
     let every_key_both_ways = (0..keys.len()).chain((0..keys.len()).rev());
-    let mixed = (0..512).map(|_| tape.below(keys.len() as u64, "multiset member") as usize);
+    let mixed = (0..512).map(|_| usize::try_from(tape.below(blaze_int::Cast::<usize, u64>::widen(keys.len()), "multiset member")).unwrap());
     for at in every_key_both_ways.chain(mixed) {
         if present[at] {
             left.remove(&keys[at]);
@@ -72,7 +72,7 @@ fn ribbon_round_trip_is_deterministic_at_block_boundaries() {
             assert!(members.iter().all(|key| view.may_contain(key)));
             let mut legacy = filter.as_bytes().to_vec();
             for tag in [0, 0x80] {
-                legacy[4] = tag | width as u8;
+                legacy[4] = tag | width.bits();
                 assert!(RibbonFilterRef::from_bytes(&legacy).is_none());
             }
         }
@@ -93,14 +93,14 @@ fn ribbon_size_and_false_positive_rate() {
         let view = RibbonFilterRef::from_bytes(mapped.bytes()).expect("borrow mapped Ribbon bytes");
         assert!(keys.iter().all(|key| view.may_contain(key)));
         let positives = negatives.iter().filter(|key| view.may_contain(key)).count();
-        let bits = (filter.as_bytes().len() * 8) as f64 / keys.len() as f64;
-        let expected = negatives.len() as f64 / f64::from(1u16 << width as u8);
-        let reduction = 1.0 - bits * core::f64::consts::LN_2 / f64::from(width as u8);
-        println!("Ribbon r={} bits/key={bits:.4}, false positives={positives}/{}, Bloom reduction={:.3}%", width as u8, negatives.len(), 100.0 * reduction);
+        let bits = f64::from(u32::try_from(filter.as_bytes().len() * 8).unwrap()) / f64::from(u32::try_from(keys.len()).unwrap());
+        let expected = f64::from(u32::try_from(negatives.len()).unwrap()) / f64::from(1u16 << width.bits());
+        let reduction = 1.0 - bits * core::f64::consts::LN_2 / f64::from(width.bits());
+        println!("Ribbon r={} bits/key={bits:.4}, false positives={positives}/{}, Bloom reduction={:.3}%", width.bits(), negatives.len(), 100.0 * reduction);
         assert!(bits <= limit);
         assert!(reduction >= 0.28);
         assert!(1.0 - bits / bloom_bits >= 0.30);
-        assert!((positives as f64 - expected).abs() <= 4.0 * expected.sqrt());
+        assert!((f64::from(u32::try_from(positives).unwrap()) - expected).abs() <= 4.0 * expected.sqrt());
     }
 }
 
@@ -119,7 +119,7 @@ fn ptrhash_builds_100k_bounded() {
         occupied[at] = true;
     }
     assert!(occupied.iter().all(|&used| used));
-    let bits = (hash.as_bytes().len() * 8) as f64 / keys.len() as f64;
+    let bits = f64::from(u32::try_from(hash.as_bytes().len() * 8).unwrap()) / f64::from(u32::try_from(keys.len()).unwrap());
     println!("PtrHash n=100000 build={elapsed:?} bits/key={bits:.4}");
     assert!(bits <= 3.0);
 }
@@ -127,9 +127,9 @@ fn ptrhash_builds_100k_bounded() {
 #[test]
 fn ptrhash_remap_decodes_across_u16_boundary() {
     for (count, width) in [(65_536u32, 2), (65_537, 3)] {
-        let buckets = crate::ceil_ratio(count as usize * 4, 13);
+        let buckets = crate::ceil_ratio(blaze_int::idx(count) * 4, 13);
         let remap = 8 + buckets;
-        let mut bytes = vec![0; remap + count as usize / 50 * width];
+        let mut bytes = vec![0; remap + blaze_int::idx(count) / 50 * width];
         bytes[..4].copy_from_slice(&count.to_le_bytes());
         bytes[7] = 0xc0;
         bytes[remap..remap + width].copy_from_slice(&(count - 1).to_le_bytes()[..width]);
@@ -172,7 +172,7 @@ fn ptrhash_round_trip_is_bijective() {
             occupied[at] = true;
         }
         assert!(occupied.iter().all(|&used| used));
-        let bits = (hash.as_bytes().len() * 8) as f64 / n as f64;
+        let bits = f64::from(u32::try_from(hash.as_bytes().len() * 8).unwrap()) / f64::from(u32::try_from(n).unwrap());
         println!("PtrHash n={n} bits/key={bits:.4}");
         if n == 20_000 {
             assert!(bits <= 3.0);

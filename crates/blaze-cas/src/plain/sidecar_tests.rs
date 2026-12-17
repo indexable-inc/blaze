@@ -39,10 +39,10 @@ fn key(n: u32) -> Key {
 }
 
 fn value(n: u32) -> FixedVec<u8, 347> {
-    let len = 48 + (n as usize * 29) % 300;
+    let len = 48 + (blaze_int::idx(n) * 29) % 300;
     let mut out = FixedVec::new();
     for i in 0..len {
-        out.push((n as usize).wrapping_mul(19).wrapping_add(i) as u8).expect("48 plus at most 299 bytes");
+        out.push(blaze_int::idx(n).wrapping_mul(19).wrapping_add(i).to_le_bytes()[0]).expect("48 plus at most 299 bytes");
     }
     out
 }
@@ -63,12 +63,12 @@ fn records(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
         }
         assert_eq!(&bytes[..4], b"BLPR");
         assert_eq!(field(bytes, 4), 2);
-        let rows = if field(bytes, 56) & 1 != 0 { field(bytes, 40) as usize * 4 } else { 0 };
+        let rows = if field(bytes, 56) & 1 != 0 { blaze_int::idx(field(bytes, 40)) * 4 } else { 0 };
         let raw_end = RECORD_HEADER
-            + field(bytes, 44) as usize
-            + field(bytes, 48) as usize
+            + blaze_int::idx(field(bytes, 44))
+            + blaze_int::idx(field(bytes, 48))
             + rows
-            + field(bytes, 52) as usize;
+            + blaze_int::idx(field(bytes, 52));
         let end = crate::round_up(raw_end, 16);
         assert_eq!(
             field(bytes, 60),
@@ -170,9 +170,9 @@ fn one_kib_commit_leaves_a_thousand_unrelated_roots_untouched() {
     assert_eq!(delta.manifest_at, full.log_end());
     let file = FileName::new(&format!("plain/manifests-{:016x}", delta.log)).unwrap();
     let log = store.driver().contents(&file);
-    let at = full.manifest_at as usize;
+    let at = usize::try_from(full.manifest_at).unwrap();
     assert!(matches!(&log[at..at + 4], b"BLPM" | b"BLPC"));
-    let at = delta.manifest_at as usize;
+    let at = usize::try_from(delta.manifest_at).unwrap();
     assert_eq!(&log[at..at + 4], b"BLPD");
     assert!(full.manifest_len > 60_000, "checkpoint was {} bytes", full.manifest_len);
     assert!(delta.manifest_len < 1_024, "delta was {} bytes", delta.manifest_len);
@@ -201,7 +201,7 @@ fn ribbon_maps_alongside_the_head_and_uses_less_space_than_a_twelve_bit_filter()
     assert_eq!(field(filter, 40), count);
     assert_eq!(field(filter, 56), 0);
     assert!(commit.next().is_none());
-    let bloom_bytes = crate::ceil_ratio(count as usize * 12, 8);
+    let bloom_bytes = crate::ceil_ratio(usize::try_from(count).unwrap() * 12, 8);
     assert!(bytes.len() * 4 <= bloom_bytes * 3, "the framed commit filter must save at least 25%");
     store.seal_foreground().expect("seal");
     assert!(!store.driver().exists(&legacy), "seal must use Ribbon");
@@ -496,7 +496,7 @@ fn corrupt_or_truncated_sidecar_is_never_trusted_and_plant_is_caught() {
     let mut at = 0usize;
     for record in records(&original) {
         let body = at + RECORD_HEADER;
-        let ribbon_end = body + field(record, 44) as usize;
+        let ribbon_end = body + blaze_int::idx(field(record, 44));
         for byte in &mut corrupt[body + 5..ribbon_end] {
             *byte ^= u8::MAX;
         }
@@ -764,7 +764,7 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
         // Append > 128 KiB of valid framed dead-segment sidecar records so `needs_compact` triggers.
         let mut bloated = sim.contents(&sidecar_file);
         for _ in 0..16 {
-            bloated.extend_from_slice(&dead_record);
+            bloated.extend_from_slice(dead_record.as_slice());
         }
         let bloated_len = bloated.len();
         sim.change(&sidecar_file, &bloated);

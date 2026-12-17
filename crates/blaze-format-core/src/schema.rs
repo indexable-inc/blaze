@@ -296,16 +296,10 @@ const fn derive_key(context: &str, material: Input<'_>) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
-
     use super::*;
 
     fn runtime(material: &[u8]) -> [u8; 32] {
         ContentId::of(SCHEMA_DOMAIN, material).0
-    }
-
-    fn bytes(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i % 251) as u8).collect()
     }
 
     #[test]
@@ -314,19 +308,20 @@ mod tests {
             0, 1, 2, 3, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 3073,
             4096, 4097, 5000, 8192, 8193, 16_385, 31_744, 65_537,
         ];
+        let bytes: [u8; 65_537] = core::array::from_fn(|i| u8::try_from(i % 251).expect("below 251"));
         for len in lens {
-            let input = bytes(len);
+            let input = &bytes[..len];
             assert_eq!(
-                derive_key(SCHEMA_DOMAIN, Input::Bytes(&input)),
-                runtime(&input),
+                derive_key(SCHEMA_DOMAIN, Input::Bytes(input)),
+                runtime(input),
                 "{len} bytes"
             );
         }
         let long = "a context longer than one block of sixty-four bytes, so the key takes two";
-        let input = bytes(3000);
+        let input = &bytes[..3000];
         let expected =
-            blaze_ids::b3::Hasher::new_derive_key(long).update(&input).finalize();
-        assert_eq!(derive_key(long, Input::Bytes(&input)), expected);
+            blaze_ids::b3::Hasher::new_derive_key(long).update(input).finalize();
+        assert_eq!(derive_key(long, Input::Bytes(input)), expected);
     }
 
     #[test]
@@ -340,27 +335,28 @@ mod tests {
     fn parts_are_framed() {
         let inner = schema("u32");
         let parts = [Part::Str("node"), Part::U64(1), Part::Str("kind"), Part::Schema(inner)];
-        let mut framed = Vec::new();
-        for part in parts {
-            let bytes: Vec<u8> = match part {
-                Part::Str(it) => it.as_bytes().to_vec(),
-                Part::U64(it) => it.to_le_bytes().to_vec(),
-                Part::Schema(it) => it.0.0.to_vec(),
-            };
-            framed.extend((bytes.len() as u64).to_le_bytes());
-            framed.extend(bytes);
+        let mut framed = [0u8; 4 * 8 + 4 + 8 + 4 + 32];
+        let mut rest = framed.as_mut_slice();
+        for bytes in [b"node".as_slice(), &1u64.to_le_bytes(), b"kind", &inner.0.0] {
+            let (len, payload) = rest.split_at_mut(8);
+            len.copy_from_slice(&crate::wire_size(bytes.len()).to_le_bytes());
+            let (part, tail) = payload.split_at_mut(bytes.len());
+            part.copy_from_slice(bytes);
+            rest = tail;
         }
+        assert!(rest.is_empty());
         assert_eq!(schema_of(&parts).0.0, runtime(&framed));
         assert_ne!(
             schema_of(&[Part::Str("ab"), Part::Str("c")]),
             schema_of(&[Part::Str("a"), Part::Str("bc")])
         );
         assert_eq!(schema_of(&[]).0.0, runtime(&[]));
-        let many: Vec<Part<'_>> = (0..200).map(Part::U64).collect();
-        let mut framed = Vec::new();
-        for n in 0..200u64 {
-            framed.extend(8u64.to_le_bytes());
-            framed.extend(n.to_le_bytes());
+        let many: [Part<'_>; 200] = core::array::from_fn(|n| Part::U64(crate::wire_size(n)));
+        let mut framed = [0u8; 200 * 16];
+        for (n, frame) in framed.chunks_exact_mut(16).enumerate() {
+            let (len, value) = frame.split_at_mut(8);
+            len.copy_from_slice(&8u64.to_le_bytes());
+            value.copy_from_slice(&crate::wire_size(n).to_le_bytes());
         }
         assert_eq!(schema_of(&many).0.0, runtime(&framed));
     }

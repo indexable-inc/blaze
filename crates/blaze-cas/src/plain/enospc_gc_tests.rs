@@ -130,7 +130,7 @@ fn payload_of(id: u32, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let seed = id.wrapping_mul(2654435761);
     for i in 0..len {
-        out.push(((seed.wrapping_add(i as u32 * 31)) & 0xff) as u8);
+        out.push(((seed.wrapping_add(u32::try_from(i).unwrap() * 31)) & 0xff).to_le_bytes()[0]);
     }
     out
 }

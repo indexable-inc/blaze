@@ -73,10 +73,10 @@ fn key_of(id: u32) -> Key {
 
 /// Deterministic payload for record `id` (48..303 bytes, non-empty and unique per `id`).
 fn payload_of(id: u32) -> std::vec::Vec<u8> {
-    let len = 48 + ((id as usize).wrapping_mul(29) % 256);
+    let len = 48 + (blaze_int::idx(id).wrapping_mul(29) % 256);
     let mut out = std::vec::Vec::with_capacity(len);
     for i in 0..len {
-        out.push(((id as usize).wrapping_mul(37).wrapping_add(i).wrapping_mul(13) & 0xff) as u8);
+        out.push((blaze_int::idx(id).wrapping_mul(37).wrapping_add(i).wrapping_mul(13) & 0xff).to_le_bytes()[0]);
     }
     out
 }
@@ -417,7 +417,7 @@ fn run_f929ac3c_forensic(
 
     if age_past_window {
         // Age `seg-7832e071` & `seg-efe44e34` past `WINDOW=16` via unrelated checkout commits.
-        for g in 0..(WINDOW as u32 + 2) {
+        for g in 0..(u32::try_from(WINDOW).unwrap() + 2) {
             let mut s = open_proc(&mut sim, &mut next_id, 1, false, Plant::None, root)?;
             let k = put_record(&mut s, 10_000 + g, &mut model)?;
             if let Err(why) = s.root_for("unrelated.age", &[k], ROOT_LIFE_NS) {
@@ -704,7 +704,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
             // Independently catches `CasPlant::ReachedIgnoresYoung` (even with Fix 1 & Fix 2 on).
             3 => {
                 let mut young_recs: std::vec::Vec<(u32, u64)> = std::vec::Vec::new();
-                for _ in 0..=(TIER_SEGMENTS_MOST as u32) {
+                for _ in 0..=(blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST)) {
                     let id = next_rec;
                     next_rec += 1;
                     let mut s = open_proc(&mut sim, &mut next_id, boot, durable, plant, &root)?;

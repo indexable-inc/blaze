@@ -88,12 +88,12 @@ fn key(n: u32) -> Key {
 
 /// Record `n`'s one value: 40 to 440 bytes.
 fn value(n: u32) -> Vec<u8> {
-    (0..40 + (n as usize * 37) % 400).map(|i| (n as usize).wrapping_mul(17).wrapping_add(i) as u8).collect()
+    (0..40 + (blaze_int::idx(n) * 37) % 400).map(|i| blaze_int::idx(n).wrapping_mul(17).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 /// The record of checkout `c`'s slot `slot` at `version`.
 fn record(c: u64, slot: u32, version: u32) -> u32 {
-    c as u32 * 100_000 + slot * 1_000 + version
+    u32::try_from(c).unwrap() * 100_000 + slot * 1_000 + version
 }
 
 /// splitmix64: the history's choices, from its seed.
@@ -411,7 +411,7 @@ fn bytes(w: &mut World<'_>) ->Result<(u64, u64, u64), String> {
     let mut live = 0u64;
     for k in rooted(w, &r)? {
         let Some(got) = r.get(&k) else { return Err(format!("a rooted record {:?} does not read", k.0)) };
-        live += aligned(got.bytes.len() as u64) + ENTRY as u64;
+        live += aligned(blaze_int::Cast::<usize, u64>::widen(got.bytes.len())) + blaze_int::Cast::<usize, u64>::widen(ENTRY);
     }
     drop(r);
     let mut effects = vec![Effect::List { dir: dir().into(), tag: EffectTag(OWN) }];
@@ -421,8 +421,8 @@ fn bytes(w: &mut World<'_>) ->Result<(u64, u64, u64), String> {
         w.sim.poll(&mut done, Deadline::after(w.sim.now(), Duration::from_secs(1)));
     }
     let Some(Completion { done: Done::Listed(listed), .. }) = done.pop() else { panic!("a listing") };
-    let segments: Vec<u64> = listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| w.sim.contents(&name).len() as u64).collect();
-    Ok((live, segments.iter().sum(), segments.len() as u64))
+    let segments: Vec<u64> = listed.into_iter().filter(|(name, meta)| !meta.dir && name.as_str().contains("/seg-")).map(|(name, _)| blaze_int::Cast::<usize, u64>::widen(w.sim.contents(&name).len())).collect();
+    Ok((live, segments.iter().sum(), blaze_int::Cast::<usize, u64>::widen(segments.len())))
 }
 
 /// What a history showed.
@@ -457,7 +457,7 @@ fn dead_records() -> Vec<u32> {
 fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) -> Outcome {
     let mut w = World::new(seed, plant, root);
     let mut rng = Rng(seed);
-    let mut versions = [[0u32; SLOTS as usize]; CHECKOUTS as usize];
+    let mut versions = [[0u32; blaze_int::idx(SLOTS)]; blaze_int::Cast::<u64, usize>::narrow_or_stop(CHECKOUTS)];
     let mut problems = Vec::new_in(Global);
     let short = (8_000_000..8_000_010).collect();
     wave(&mut w, vec![Job::Answer { root: "short".to_owned(), records: short, life_ns: 30 * 60 * 1_000_000_000, fold: false }], None);
@@ -468,12 +468,12 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
         for _ in 0..per_wave {
             let c = rng.below(CHECKOUTS);
             for _ in 0..2 {
-                let slot = rng.below(u64::from(SLOTS)) as usize;
-                let v = &mut versions[c as usize][slot];
+                let slot = usize::try_from(rng.below(u64::from(SLOTS))).unwrap();
+                let v = &mut versions[usize::try_from(c).unwrap()][slot];
                 // Now and then back to an older version: a record reused by key, perhaps dead.
                 if *v > 0 && rng.below(4) == 0 { *v -= 1 } else { *v += 1 }
             }
-            let records = (0..SLOTS).map(|slot| record(c, slot, versions[c as usize][slot as usize])).collect();
+            let records = (0..SLOTS).map(|slot| record(c, slot, versions[usize::try_from(c).unwrap()][blaze_int::idx(slot)])).collect();
             jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold: true });
             ran += 1;
         }
@@ -540,13 +540,13 @@ fn a_thousand_commands_keep_what_roots_reach_wait_on_no_cleanup_and_hold_twice_t
     assert!(!out.short_root_left, "a root past its life is still named");
     let (live, on_disk, segments) = out.disk;
     // Each segment's header and footer, and the last command's own segment (one root record).
-    let slack = segments * (HEADER + FOOTER) as u64 + 4096;
+    let slack = segments * blaze_int::Cast::<usize, u64>::widen(HEADER + FOOTER) + 4096;
     assert!(on_disk <= 2 * live + slack, "segments hold {on_disk} bytes for {live} live ({segments} segments): past twice the live bytes");
     println!(
         "cleanup: 1000 commands, 3 at a time: {} slices folded into commits, 0 waits on cleanup, {} records carried forward under a slice, 0 refused; segments {on_disk} bytes for {live} live (ratio {:.2}, {segments} segments); every rooted record read back; the dead holder's lease and records gone; the short root gone",
         out.slices,
         out.carried,
-        on_disk as f64 / live.max(1) as f64
+        crate::metric_count(on_disk) / crate::metric_count(live.max(1))
     );
 }
 
@@ -589,16 +589,16 @@ fn a_commit_a_slice_lands_under_carries_its_records_forward_and_a_skipped_carry_
 fn cut_history(plant: Plant, at: Option<u64>, power: bool, root: &Frame) -> (Vec<String>, bool) {
     let mut w = World::new(17, plant, root);
     let mut rng = Rng(17);
-    let mut versions = [[0u32; SLOTS as usize]; 2];
-    let jobs_of = |rng: &mut Rng, versions: &mut [[u32; SLOTS as usize]; 2], fold: bool| -> Vec<Job> {
+    let mut versions = [[0u32; blaze_int::idx(SLOTS)]; 2];
+    let jobs_of = |rng: &mut Rng, versions: &mut [[u32; blaze_int::idx(SLOTS)]; 2], fold: bool| -> Vec<Job> {
         let mut jobs = Vec::new_in(Global);
         for c in 0..2u64 {
-            for slot in 0..SLOTS as usize {
+            for slot in 0..blaze_int::idx(SLOTS) {
                 if rng.below(2) == 0 {
-                    versions[c as usize][slot] += 1;
+                    versions[usize::try_from(c).unwrap()][slot] += 1;
                 }
             }
-            let records = (0..SLOTS).map(|slot| record(c, slot, versions[c as usize][slot as usize])).collect();
+            let records = (0..SLOTS).map(|slot| record(c, slot, versions[usize::try_from(c).unwrap()][blaze_int::idx(slot)])).collect();
             jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold });
         }
         jobs

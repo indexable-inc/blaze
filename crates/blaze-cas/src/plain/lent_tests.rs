@@ -46,12 +46,12 @@ fn key(n: u32) -> Key {
 }
 
 fn value(n: u32) -> Vec<u8> {
-    (0..40 + n as usize % 300).map(|i| (n as usize).wrapping_mul(7).wrapping_add(i) as u8).collect()
+    (0..40 + blaze_int::idx(n) % 300).map(|i| blaze_int::idx(n).wrapping_mul(7).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 /// Puts larger than a chunk: each takes a chunk of its own.
 fn big(n: u32) -> Vec<u8> {
-    vec![n as u8; (1 << 20) + 16]
+    vec![n.to_le_bytes()[0]; (1 << 20) + 16]
 }
 
 /// Three committed segments (keys 0..10, 10..30, 30..60) and a lazy store over them, in a Lent.
@@ -69,7 +69,7 @@ fn lent(seed: u64, plant: LentPlant, root: &blaze_mem::Frame) -> Lent<Sim, &blaz
 
 /// The address of `n`'s bytes as `lent` lends them now.
 fn address(lent: &Lent<Sim, &blaze_mem::Frame>, k: &Key) -> usize {
-    lent.get(k).unwrap().expect("held").bytes.as_ptr() as usize
+    lent.get(k).unwrap().expect("held").bytes.as_ptr().addr()
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn lends_keep_their_address_and_bytes_across_maps_and_chunks() {
     let mut early = Vec::new();
     early.push((key(1000), lent.get(&key(1000)).unwrap().unwrap(), value(1000)));
     early.push((key(15), lent.get(&key(15)).unwrap().unwrap(), value(15)));
-    let addresses: Vec<usize> = early.iter().map(|(_, lend, _)| lend.bytes.as_ptr() as usize).collect();
+    let addresses: Vec<usize> = early.iter().map(|(_, lend, _)| lend.bytes.as_ptr().addr()).collect();
     // Later puts that add chunks, and gets that map the other segments.
     for n in 0..5 {
         lent.put(&key(2000 + n), Namespace::LOCAL, TAG, &big(n)).unwrap();
@@ -95,9 +95,9 @@ fn lends_keep_their_address_and_bytes_across_maps_and_chunks() {
     assert!(lent.counts().chunks >= 5, "the puts added fewer chunks than the test needs: {:?}", lent.counts());
     for (i, (k, lend, want)) in early.iter().enumerate() {
         assert_eq!(lend.bytes, &want[..], "lend {i} changed its bytes");
-        assert_eq!(address(&lent, k), lend.bytes.as_ptr() as usize, "lend {i} moved");
+        assert_eq!(address(&lent, k), lend.bytes.as_ptr().addr(), "lend {i} moved");
     }
-    assert_eq!(addresses, early[..2].iter().map(|(_, lend, _)| lend.bytes.as_ptr() as usize).collect::<Vec<_>>());
+    assert_eq!(addresses, early[..2].iter().map(|(_, lend, _)| lend.bytes.as_ptr().addr()).collect::<Vec<_>>());
     println!("lent: {} lends kept their address and bytes across {mapped} maps and {} chunks", early.len(), lent.counts().chunks);
 }
 
@@ -111,7 +111,7 @@ fn the_planted_one_buffer_arena_moves_a_lend() {
         lent.put(&key(2000 + n), Namespace::LOCAL, TAG, &big(n)).unwrap();
     }
     let now = address(&lent, &key(1000));
-    assert_ne!(first.as_ptr() as usize, now, "the one growing buffer did not move: the plant was not exercised");
+    assert_ne!(first.as_ptr().addr(), now, "the one growing buffer did not move: the plant was not exercised");
     assert_eq!(first, &value(1000)[..]);
     println!("lent, planted OneBuffer: caught (a lent address moved)");
 }
@@ -134,7 +134,7 @@ fn equal_bytes_under_one_key_are_kept_and_other_bytes_refused_by_offset() {
     other[3] ^= 1;
     let refused = lent.put(&key(5), Namespace::LOCAL, TAG, &other).expect_err("other bytes under a committed key were kept");
     let LentError::TwoValues { two, .. } = refused else { panic!("not a two-values refusal: {refused}") };
-    assert_eq!((two.len, two.held_len, two.held, two.differs_at), (Some(other.len() as u64), value(5).len() as u64, Holder::Committed, Some(3)), "{refused}");
+    assert_eq!((two.len, two.held_len, two.held, two.differs_at), (Some(blaze_int::Cast::<usize, u64>::widen(other.len())), blaze_int::Cast::<usize, u64>::widen(value(5).len()), Holder::Committed, Some(3)), "{refused}");
     let words = std::format!("a committed record of kind {} and {} bytes, and a put of kind {} and {} bytes, first differing at byte 3", TAG.0, value(5).len(), TAG.0, other.len());
     assert!(refused.to_string().contains(words.as_str()), "{refused}");
     // This command's own put: once written, the same bytes again are the same value.
@@ -145,7 +145,7 @@ fn equal_bytes_under_one_key_are_kept_and_other_bytes_refused_by_offset() {
     longer.push(0);
     let refused = lent.put(&key(1000), Namespace::LOCAL, TAG, &longer).expect_err("a longer value under an own key was kept");
     let LentError::TwoValues { two, .. } = refused else { panic!("not a two-values refusal: {refused}") };
-    assert_eq!((two.held, two.differs_at), (Holder::ThisProcess, Some(own_len as u64)), "{refused}");
+    assert_eq!((two.held, two.differs_at), (Holder::ThisProcess, Some(u64::try_from(own_len).unwrap())), "{refused}");
     let refused = lent.put(&key(1000), Namespace::LOCAL, Tag(2), &value(1000)).expect_err("equal bytes of another tag were kept");
     let LentError::TwoValues { two: TwoValues { differs_at: None, .. }, .. } = refused else { panic!("equal bytes not said equal: {refused}") };
     println!("lent, one key: equal bytes kept over two commits and the arena; refused at byte 3 (committed), at {own_len} (own), equal bytes of another tag refused");
@@ -162,7 +162,7 @@ fn a_put_of_parts_is_the_put_of_their_concatenation() {
     let lent = lent(24, LentPlant::None, &root);
     for n in 2000u32..2040 {
         let whole = value(n);
-        let at = (n as usize - 2000) % whole.len();
+        let at = (blaze_int::idx(n) - 2000) % whole.len();
         let (head, tail) = whole.split_at(at);
         assert!(matches!(lent.put_parts(&key(n), Namespace::LOCAL, TAG, &[head, tail]).expect("a fresh put of parts refused"), Put::Written), "parts split at {at}");
         assert_eq!(lent.get(&key(n)).unwrap().expect("held").bytes, &whole[..], "the bytes lent are the parts joined (split at {at})");
@@ -172,7 +172,7 @@ fn a_put_of_parts_is_the_put_of_their_concatenation() {
         let (head, tail) = other.split_at(at);
         let refused = lent.put_parts(&key(n), Namespace::LOCAL, TAG, &[head, tail]).expect_err("other parts under a held key were kept");
         let LentError::TwoValues { two, .. } = refused else { panic!("not a two-values refusal: {refused}") };
-        assert_eq!(two.differs_at, Some(whole.len() as u64 - 1), "{refused}");
+        assert_eq!(two.differs_at, Some(blaze_int::Cast::<usize, u64>::widen(whole.len()) - 1), "{refused}");
     }
     // A committed key: parts of its bytes are the same value (the commit's segment).
     let whole = value(7);
@@ -201,7 +201,7 @@ fn a_commit_frees_every_put_no_get_lent() {
             lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).unwrap();
         }
         let before = lent.counts();
-        assert!(before.held_bytes >= (big(3001).len() + 98 * 40) as u64, "the arena holds its puts before the commit: {before:?}");
+        assert!(before.held_bytes >= u64::try_from(big(3001).len() + 98 * 40).unwrap(), "the arena holds its puts before the commit: {before:?}");
         lent.commit().unwrap();
         let after = lent.counts();
         if plant == LentPlant::FreesLent {
@@ -370,7 +370,7 @@ fn reused_dedups_shared_indexes_across_many_roots() {
     for (idx_i, slot) in shared_indexes.iter_mut().enumerate() {
         let mut keys = [key(0); KEYS_PER_INDEX];
         for (key_j, key_slot) in keys.iter_mut().enumerate() {
-            let id = 10_000 + (idx_i * KEYS_PER_INDEX + key_j) as u32;
+            let id = 10_000 + u32::try_from(idx_i * KEYS_PER_INDEX + key_j).unwrap();
             let k = key(id);
             store.put(k, Namespace::LOCAL, TAG, &value(id)).expect("put");
             *key_slot = k;
@@ -448,9 +448,9 @@ fn needs_housekeeping_clean_and_each_trigger_condition() {
     // Trigger 3: tier exceeds K (TIER_SEGMENTS_MOST = 4).
     let mut keys = [k0; TIER_SEGMENTS_MOST + 1];
     for i in 1..=TIER_SEGMENTS_MOST {
-        let k = key(6000 + i as u32);
+        let k = key(6000 + u32::try_from(i).unwrap());
         keys[i] = k;
-        store.put(k, Namespace::LOCAL, TAG, &value(6000 + i as u32)).expect("put");
+        store.put(k, Namespace::LOCAL, TAG, &value(6000 + u32::try_from(i).unwrap())).expect("put");
         store.root_for("keep", &keys[..=i], ROOT_LIFE_NS).expect("root");
         store.release_lease();
         store.commit_with(&[]).expect("commit");

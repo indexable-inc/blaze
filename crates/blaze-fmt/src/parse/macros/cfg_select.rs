@@ -4,14 +4,15 @@
 //! https://doc.rust-lang.org/nightly/reference/conditional-compilation.html#the-cfg_select-macro
 //! ) for grammar.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 
 use crate::ast;
 use crate::ast::token;
 use crate::ast::token::{Token, TokenKind};
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{ForceCollect, Parser, exp};
-use crate::span::Span;
+use crate::parse::stream::{Exp, ForceCollect, Parser};
+use crate::span::{Span, kw};
 use blaze_trace::debug;
 
 use crate::comment::contains_comment;
@@ -44,20 +45,20 @@ fn parse_items_from_cfg_select_inner<'a>(
     let mut items = vec![];
 
     while parser.token.kind != TokenKind::Eof {
-        if !parser.eat_keyword(exp!(Underscore)) {
+        if !parser.eat_keyword(Exp::Kw(kw::Underscore)) {
             parser.parse_attr_item(ForceCollect::No).map_err(|e| {
                 e.cancel();
                 "Failed to parse attr item"
             })?;
         }
 
-        if !parser.eat(exp!(FatArrow)) {
+        if !parser.eat(Exp::Tok(TokenKind::FatArrow)) {
             return Err("Expected a fat arrow");
         }
 
         super::parse_cfg_block(&mut parser, &mut items, super::CfgMacro::Select)?;
-        parser.eat(exp!(Comma));
-        if parser.eat(exp!(Eof)) {
+        parser.eat(Exp::Tok(TokenKind::Comma));
+        if parser.eat(Exp::Tok(TokenKind::Eof)) {
             break;
         }
     }
@@ -179,7 +180,7 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
     let mut parser = Parser::new(psess, ts);
 
     while parser.token != token::Eof {
-        let predicate = if parser.eat_keyword(exp!(Underscore)) {
+        let predicate = if parser.eat_keyword(Exp::Kw(kw::Underscore)) {
             CfgSelectFormatPredicate::Wildcard(parser.prev_token.span)
         } else {
             let Ok(meta_item) = parser.parse_meta_item_inner().map_err(|e| e.cancel()) else {
@@ -190,7 +191,7 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             CfgSelectFormatPredicate::Cfg(meta_item)
         };
 
-        if let Err(e) = parser.expect(exp!(FatArrow)) {
+        if let Err(e) = parser.expect(Exp::Tok(TokenKind::FatArrow)) {
             e.cancel();
             debug!("Expected to find a `=>` after cfg_select! predicate.");
             return None;
@@ -204,7 +205,7 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
         };
 
         let braced = parser.prev_token.kind == TokenKind::CloseBrace;
-        let trailing_comma = if parser.eat(exp!(Comma)) {
+        let trailing_comma = if parser.eat(Exp::Tok(TokenKind::Comma)) {
             Some(parser.prev_token.span)
         } else if !braced && parser.token.kind != TokenKind::Eof {
             return None;

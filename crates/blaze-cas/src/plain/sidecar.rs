@@ -93,18 +93,8 @@ impl SidecarRecord {
     fn resize(&mut self, len: usize, byte: u8) {
         with (alloc = SIDECAR_OWNER.handle()) { self.0.resize(len, byte); }
     }
-}
 
-impl core::ops::Deref for SidecarRecord {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl core::ops::DerefMut for SidecarRecord {
-    fn deref_mut(&mut self) -> &mut [u8] {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
         self.0.as_mut_slice()
     }
 }
@@ -273,13 +263,13 @@ impl SidecarBuilder {
         let mut record = SidecarRecord(frame);
         record.extend_from_slice(ptrhash);
         if let Some((table, hashes)) = hash.as_ref() {
-            let rows_at = record.len();
+            let rows_at = record.as_slice().len();
             record.resize(rows_at + rows_len, 0);
             let table = table.as_ref();
             for (row, &hash) in hashes.iter().enumerate() {
                 let Some(dest) = table.index_hashed(hash).checked_mul(4)
                     .and_then(|offset| rows_at.checked_add(offset))
-                    .and_then(|at| record.get_mut(at..))
+                    .and_then(|at| record.as_mut_slice().get_mut(at..))
                     .and_then(|tail| tail.get_mut(..4))
                 else { return SidecarRecord::new() };
                 let Ok(row) = u32::try_from(row) else { return SidecarRecord::new() };
@@ -287,9 +277,9 @@ impl SidecarBuilder {
             }
         }
         record.extend_from_slice(repgm);
-        let raw_len = record.len();
-        let Some(crc) = checked_record_crc(&record, raw_len) else { return SidecarRecord::new() };
-        let Some(field) = record.get_mut(CRC_AT..RECORD_HEADER) else { return SidecarRecord::new() };
+        let raw_len = record.as_slice().len();
+        let Some(crc) = checked_record_crc(record.as_slice(), raw_len) else { return SidecarRecord::new() };
+        let Some(field) = record.as_mut_slice().get_mut(CRC_AT..RECORD_HEADER) else { return SidecarRecord::new() };
         field.copy_from_slice(&crc.to_le_bytes());
         record.resize(crate::round_up(raw_len, ALIGN), 0);
         record
@@ -478,7 +468,7 @@ pub(crate) struct SidecarOwned {
 
 impl SidecarOwned {
     fn accel(&self) -> Option<SealedAccel<'_>> {
-        self.layout.parts(&self.record)
+        self.layout.parts(self.record.as_slice())
     }
 }
 
@@ -753,11 +743,11 @@ impl SidecarIndex {
     }
 
     pub(super) fn insert_owned(&mut self, record: SidecarRecord, mapped: impl Fn(u64) -> bool) {
-        let Some((digest, layout)) = SidecarRef::parse(&record, 0, 0) else { return };
+        let Some((digest, layout)) = SidecarRef::parse(record.as_slice(), 0, 0) else { return };
         // Verify CRC and accelerator layout once before admitting into `SidecarOwned`, ensuring
         // `PtrHashRef::from_verified_bytes` and `RePgmView::from_verified_bytes` only ever read
         // proved sidecar bytes.
-        if !layout.valid(&record) {
+        if !layout.valid(record.as_slice()) {
             return;
         }
         let owned = Arc::new_in(SidecarOwned { record, layout }, SIDECAR_ALLOC);
@@ -957,7 +947,7 @@ impl SidecarIndex {
     pub(crate) fn raw_record_digest(&self, digest: &ContentId) -> Option<&[u8]> {
         match self.entries.get(&digest.0)? {
             SnapshotSidecar::Mapped(layout) => layout.mapped_record(self.shared.as_ref()?),
-            SnapshotSidecar::Owned(owned) => Some(&owned.record),
+            SnapshotSidecar::Owned(owned) => Some(owned.record.as_slice()),
         }
     }
 
@@ -1045,48 +1035,48 @@ mod tests {
         let mut run = SidecarRecord::new();
         for i in 0..256u64 {
             run.extend_from_slice(&i.to_be_bytes());
-            run.resize(run.len() + ENTRY - 8, 0);
+            run.resize(run.as_slice().len() + ENTRY - 8, 0);
         }
-        let digest = ContentId::of("sidecar fallback test", &run);
-        let key = Key(format::key_at(&run, 64));
-        let mut record = SidecarBuilder::build_sealed_from_run(&run, &digest);
-        let (_, layout) = SidecarRef::parse(&record, 0, 0).unwrap();
-        assert!(layout.valid(&record));
-        assert!(!layout.valid(&record[..RECORD_HEADER - 1]));
+        let digest = ContentId::of("sidecar fallback test", run.as_slice());
+        let key = Key(format::key_at(run.as_slice(), 64));
+        let mut record = SidecarBuilder::build_sealed_from_run(run.as_slice(), &digest);
+        let (_, layout) = SidecarRef::parse(record.as_slice(), 0, 0).unwrap();
+        assert!(layout.valid(record.as_slice()));
+        assert!(!layout.valid(&record.as_slice()[..RECORD_HEADER - 1]));
         let hash = RECORD_HEADER + layout.ribbon_len;
         let rows = hash + layout.ptrhash_len;
         let end = layout.raw_len().unwrap();
         assert_eq!(end - rows, 256 * 4);
         // A stale but in-bounds permutation still passes structural checks.
-        record[rows..end].rotate_left(4);
-        let crc = record_crc(&record, end);
-        record[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
-        let (_, layout) = SidecarRef::parse(&record, 0, 0).unwrap();
-        assert!(layout.valid(&record));
-        assert!(matches!(probe_segment(layout.parts(&record), &run, &key), IndexProbe::Sorted(Some(64))));
+        record.as_mut_slice()[rows..end].rotate_left(4);
+        let crc = record_crc(record.as_slice(), end);
+        record.as_mut_slice()[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+        let (_, layout) = SidecarRef::parse(record.as_slice(), 0, 0).unwrap();
+        assert!(layout.valid(record.as_slice()));
+        assert!(matches!(probe_segment(layout.parts(record.as_slice()), run.as_slice(), &key), IndexProbe::Sorted(Some(64))));
 
         // A model for a disjoint run of the same size predicts an empty window.
         let model = RePgm::build_by(256, |i| 256 + i.widen_to::<u64>(), 8, SIDECAR_ALLOC).unwrap();
-        let mut accel = layout.parts(&record).unwrap();
+        let mut accel = layout.parts(record.as_slice()).unwrap();
         accel.hash = &[];
         accel.rows = &[];
         accel.learned = model.as_bytes();
-        assert!(matches!(accel.probe_segment(&run, &key), IndexProbe::Sorted(Some(64))));
+        assert!(matches!(accel.probe_segment(run.as_slice(), &key), IndexProbe::Sorted(Some(64))));
 
         for tag in [0, 0x80] {
-            record[hash + 7] = tag;
-            let crc = record_crc(&record, end);
-            record[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
-            let (_, layout) = SidecarRef::parse(&record, 0, 0).unwrap();
-            assert!(!layout.valid(&record));
+            record.as_mut_slice()[hash + 7] = tag;
+            let crc = record_crc(record.as_slice(), end);
+            record.as_mut_slice()[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+            let (_, layout) = SidecarRef::parse(record.as_slice(), 0, 0).unwrap();
+            assert!(!layout.valid(record.as_slice()));
         }
 
         let mut empty = SidecarBuilder::build_ribbon_from_run(&[], &digest);
-        empty[40..44].copy_from_slice(&256u32.to_le_bytes());
-        let crc = record_crc(&empty, RECORD_HEADER + 5);
-        empty[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
-        let (_, layout) = SidecarRef::parse(&empty, 0, 0).unwrap();
-        assert!(!layout.valid(&empty));
+        empty.as_mut_slice()[40..44].copy_from_slice(&256u32.to_le_bytes());
+        let crc = record_crc(empty.as_slice(), RECORD_HEADER + 5);
+        empty.as_mut_slice()[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+        let (_, layout) = SidecarRef::parse(empty.as_slice(), 0, 0).unwrap();
+        assert!(!layout.valid(empty.as_slice()));
     }
 
     #[test]
@@ -1094,14 +1084,14 @@ mod tests {
         let mut run = SidecarRecord::new();
         for i in 0..128u64 {
             run.extend_from_slice(&i.to_be_bytes());
-            run.resize(run.len() + ENTRY - 8, 0);
+            run.resize(run.as_slice().len() + ENTRY - 8, 0);
         }
-        let digest = ContentId::of("sidecar test run", &run);
+        let digest = ContentId::of("sidecar test run", run.as_slice());
         let seg = Segment {
             id: u64::from_le_bytes(digest.0[..8].try_into().unwrap()),
             digest,
             count: 128,
-            len: run.len().widen_to::<u64>(),
+            len: run.as_slice().len().widen_to::<u64>(),
             index_at: 0,
             namespace: Namespace::LOCAL,
             temperature: format::Temperature::Warm,
@@ -1112,38 +1102,38 @@ mod tests {
             sealed: true,
             touched: 0,
         };
-        let mut bytes = SidecarBuilder::build_ribbon_from_run(&run, &digest);
-        bytes.extend_from_slice(&SidecarBuilder::build_ribbon_from_run(&run, &ContentId([0; 32])));
-        let sealed = SidecarBuilder::build_sealed_from_run(&run, &digest);
-        bytes.extend_from_slice(&sealed);
-        bytes.extend_from_slice(&sealed[..RECORD_HEADER + 1]);
+        let mut bytes = SidecarBuilder::build_ribbon_from_run(run.as_slice(), &digest);
+        bytes.extend_from_slice(SidecarBuilder::build_ribbon_from_run(run.as_slice(), &ContentId([0; 32])).as_slice());
+        let sealed = SidecarBuilder::build_sealed_from_run(run.as_slice(), &digest);
+        bytes.extend_from_slice(sealed.as_slice());
+        bytes.extend_from_slice(&sealed.as_slice()[..RECORD_HEADER + 1]);
         let mut index = SidecarIndex::new();
-        index.set_mapping(Mapping::copy(&bytes));
+        index.set_mapping(Mapping::copy(bytes.as_slice()));
         index.index_manifest(&[seg], &[]);
         assert!(index.has_torn_tail());
         assert_eq!(index.shared.as_ref().unwrap().0.states.len(), 1);
         assert_eq!(index.raw_record_digest(&seg.digest), Some(sealed.as_slice()));
         assert!(index.has_sealed(&seg));
         assert!(index.snapshot_ref(&Segment { count: 127, ..seg }, false).is_none());
-        let key = Key(format::key_at(&run, 64));
+        let key = Key(format::key_at(run.as_slice(), 64));
         assert!(matches!(
-            probe_segment(index.accel(&seg, false), &run, &key),
+            probe_segment(index.accel(&seg, false), run.as_slice(), &key),
             IndexProbe::Learned(Some(64))
         ));
 
         // A CRC-valid v1 frame must never reach either admission path, even
         // if its payload would decode as v2. Check the raw width guard too.
         for (version, width) in [(1u32, 8), (1, 0xc8), (2, 8), (2, 0x88)] {
-            let mut old = SidecarBuilder::build_ribbon_from_run(&run, &digest);
-            old[4..8].copy_from_slice(&version.to_le_bytes());
-            old[RECORD_HEADER + 4] = width;
-            let end = RECORD_HEADER + read_u32(&old, 44).unwrap().widen_to::<usize>();
+            let mut old = SidecarBuilder::build_ribbon_from_run(run.as_slice(), &digest);
+            old.as_mut_slice()[4..8].copy_from_slice(&version.to_le_bytes());
+            old.as_mut_slice()[RECORD_HEADER + 4] = width;
+            let end = RECORD_HEADER + read_u32(old.as_slice(), 44).unwrap().widen_to::<usize>();
             // Zero planes solve every homogeneous system, including v1.
-            old[RECORD_HEADER + 5..end].fill(0);
-            let crc = record_crc(&old, end);
-            old[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+            old.as_mut_slice()[RECORD_HEADER + 5..end].fill(0);
+            let crc = record_crc(old.as_slice(), end);
+            old.as_mut_slice()[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
             let mut reopened = SidecarIndex::new();
-            reopened.set_mapping(Mapping::copy(&old));
+            reopened.set_mapping(Mapping::copy(old.as_slice()));
             reopened.index_manifest(&[seg], &[]);
             assert_eq!(reopened.has_torn_tail(), version == 1);
             assert!(reopened.may_contain(&seg, &key.0.0, false));
@@ -1152,24 +1142,24 @@ mod tests {
             owned.insert_owned(old, |_| true);
             assert!(!owned.has(&seg));
             for row in 0..128 {
-                let member = Key(format::key_at(&run, row));
+                let member = Key(format::key_at(run.as_slice(), row));
                 assert!(matches!(
-                    probe_segment(reopened.accel(&seg, false), &run, &member),
+                    probe_segment(reopened.accel(&seg, false), run.as_slice(), &member),
                     IndexProbe::Sorted(Some(found)) if found == row
                 ));
             }
         }
 
-        let mut bytes = SidecarBuilder::build_ribbon_from_run(&run, &digest);
-        let later = bytes.len();
-        bytes.extend_from_slice(&sealed);
-        bytes[later + CRC_AT] ^= 1;
+        let mut bytes = SidecarBuilder::build_ribbon_from_run(run.as_slice(), &digest);
+        let later = bytes.as_slice().len();
+        bytes.extend_from_slice(sealed.as_slice());
+        bytes.as_mut_slice()[later + CRC_AT] ^= 1;
         let mut index = SidecarIndex::new();
-        index.set_mapping(Mapping::copy(&bytes));
+        index.set_mapping(Mapping::copy(bytes.as_slice()));
         index.index_manifest(&[seg], &[]);
         assert!(!index.has_torn_tail());
         assert!(matches!(
-            probe_segment(index.accel(&seg, false), &run, &key),
+            probe_segment(index.accel(&seg, false), run.as_slice(), &key),
             IndexProbe::Sorted(Some(64))
         ));
         assert_eq!(index.corrupt(), 1);
@@ -1180,20 +1170,20 @@ mod tests {
 
         // A stale snapshot's report after a repair must neither discard the repair
         // nor hide a second, still-live report in the same drain.
-        let other_digest = ContentId::of("other sidecar test run", &run);
+        let other_digest = ContentId::of("other sidecar test run", run.as_slice());
         let other = Segment { digest: other_digest, id: format::segment_id(&other_digest), ..seg };
-        let mut bad = SidecarBuilder::build_sealed_from_run(&run, &other_digest);
-        bad[CRC_AT] ^= 1;
-        bytes.extend_from_slice(&bad);
+        let mut bad = SidecarBuilder::build_sealed_from_run(run.as_slice(), &other_digest);
+        bad.as_mut_slice()[CRC_AT] ^= 1;
+        bytes.extend_from_slice(bad.as_slice());
         let mut index = SidecarIndex::new();
-        index.set_mapping(Mapping::copy(&bytes));
+        index.set_mapping(Mapping::copy(bytes.as_slice()));
         index.index_manifest(&[seg, other], &[]);
         let stale = index.snapshot_ref(&seg, false).unwrap();
         let shared = index.shared_mapped();
-        let repaired_len = sealed.len().widen_to::<u64>();
+        let repaired_len = sealed.as_slice().len().widen_to::<u64>();
         index.insert_owned(sealed, |_| true);
         assert!(matches!(
-            stale.probe_segment(shared.as_ref(), &run, &key),
+            stale.probe_segment(shared.as_ref(), run.as_slice(), &key),
             IndexProbe::Sorted(Some(64))
         ));
         assert!(index.raw_record_digest(&other.digest).is_none());
@@ -1262,8 +1252,8 @@ mod tests {
             let mut builder = SidecarBuilder::with_width(1, Width::Ten);
             builder.insert(&key.0);
             let record = builder.finish(&digest);
-            let at = bytes.len();
-            bytes.extend_from_slice(&record);
+            let at = bytes.as_slice().len();
+            bytes.extend_from_slice(record.as_slice());
             if i % 2 == 0 {
                 with (alloc = alloc) {
                     roots.push(Root {
@@ -1273,12 +1263,12 @@ mod tests {
                         expires_ns: u64::MAX,
                         fifo: Default::default(),
                     });
-                    records.push((digest, at..bytes.len()));
+                    records.push((digest, at..bytes.as_slice().len()));
                 }
             }
         }
         let mut index = SidecarIndex::new();
-        index.set_mapping(Mapping::copy(&bytes));
+        index.set_mapping(Mapping::copy(bytes.as_slice()));
         reset_root_filter_digest_calls();
         index.index_manifest(&[], &roots);
         assert_eq!(root_filter_digest_calls(), roots.len());
@@ -1293,7 +1283,7 @@ mod tests {
         assert_eq!(root_filter_digest_calls(), roots.len());
         assert_eq!(index.shared.as_ref().unwrap().0.states.len(), records.len());
         for (digest, range) in records.iter() {
-            assert_eq!(index.raw_record_digest(digest), Some(&bytes[range.clone()]));
+            assert_eq!(index.raw_record_digest(digest), Some(&bytes.as_slice()[range.clone()]));
         }
         let before = index.live_bytes();
         let mut delta = SidecarDelta::new();

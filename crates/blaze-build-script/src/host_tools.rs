@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(run_kind(false), RUN_KIND);
         assert!(marked(run_kind(true)));
         assert!(!marked(run_kind(false)));
-        assert!(std::str::from_utf8(RUN_KIND_HOST_TOOL).expect("text").ends_with(MARK));
+        assert!(core::str::from_utf8(RUN_KIND_HOST_TOOL).expect("text").ends_with(MARK));
     }
 
     /// Unsorted names are refused, never read in some order.

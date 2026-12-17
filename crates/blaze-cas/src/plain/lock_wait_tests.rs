@@ -152,7 +152,7 @@ fn a_commit_lands_within_one_step_of_the_locks_release() {
         assert!(matches!(store.take_committed(), Some(Ok(_))), "seed {seed}: the commit lands: {:?}", store.broken());
         let waited = store.lock_waited();
         assert!(waited.asks >= 5, "seed {seed}: {waited:?}");
-        assert!(waited.ns >= held.as_nanos() as u64 / 2, "seed {seed}: {waited:?} for a hold of {held:?}");
+        assert!(waited.ns >= u64::try_from(held.as_nanos()).unwrap() / 2, "seed {seed}: {waited:?} for a hold of {held:?}");
         // From the release to the end: at most one step, then the flip's own effects.
         let after = sim.now() - released;
         assert!(after < Duration::from_millis(2) + Duration::from_secs(1), "seed {seed}: {after:?} after the release");

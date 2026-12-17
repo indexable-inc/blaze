@@ -63,19 +63,21 @@ impl<'a> Served<'a> {
         let mut index = Scratch::new();
         index.extend_from_slice(b"DIRC");
         index.extend_from_slice(&2u32.to_be_bytes());
-        index.extend_from_slice(&(nodes.len() as u32).to_be_bytes());
+        index.extend_from_slice(&u32::try_from(nodes.len()).expect("Git fixture u32").to_be_bytes());
         for (at, (path, node)) in nodes.iter().enumerate() {
             let start = index.len();
             let mode = match node {
                 Node::File(_) => 0o100644,
                 Node::Link(_) => 0o120000,
             };
-            let size = node.blob().len() as u32;
-            for field in [NODE_TIME as u32, 0, NODE_TIME as u32, 0, 0, at as u32 + 1, mode, 0, 0, size] {
+            let size = u32::try_from(node.blob().len()).expect("Git fixture u32");
+            let time = u32::try_from(NODE_TIME).expect("index timestamp");
+            let ino = u32::try_from(at + 1).expect("index inode");
+            for field in [time, 0, time, 0, 0, ino, mode, 0, 0, size] {
                 index.extend_from_slice(&field.to_be_bytes());
             }
             index.extend_from_slice(&oid_of(Kind::Blob, node.blob()).0);
-            index.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            index.extend_from_slice(&u16::try_from(path.len()).expect("Git fixture u16").to_be_bytes());
             index.extend_from_slice(path.as_bytes());
             let length = index.len() - start;
             for _ in 0..(length + 8) / 8 * 8 - length {
@@ -84,7 +86,7 @@ impl<'a> Served<'a> {
         }
         let root_line: &[u8] = b"\x003 0\n";
         index.extend_from_slice(b"TREE");
-        index.extend_from_slice(&((root_line.len() + TREE.0.len()) as u32).to_be_bytes());
+        index.extend_from_slice(&u32::try_from(root_line.len() + TREE.0.len()).expect("Git fixture u32").to_be_bytes());
         index.extend_from_slice(root_line);
         index.extend_from_slice(&TREE.0);
         let sum = blaze_sha1::digest(&index);
@@ -116,14 +118,14 @@ impl GitFiles for Served<'_> {
     fn stat(&mut self, rel: &str) -> Option<FileStat> {
         let stat = |kind, size, mtime, ino| FileStat { kind, size, mtime: (mtime, 0), ctime: (NODE_TIME, 0), ino, uid: 0, gid: 0, executable: false };
         if rel == ".git/index" {
-            return Some(stat(FileKind::File, self.index.len() as u64, INDEX_TIME, 0));
+            return Some(stat(FileKind::File, crate::wire_len(self.index.len()), INDEX_TIME, 0));
         }
         let (at, node) = self.node(rel)?;
         let kind = match node {
             Node::File(_) => FileKind::File,
             Node::Link(_) => FileKind::Symlink,
         };
-        Some(stat(kind, node.blob().len() as u64, NODE_TIME, at as u64 + 1 + self.ino_shift))
+        Some(stat(kind, crate::wire_len(node.blob().len()), NODE_TIME, crate::wire_len(at) + 1 + self.ino_shift))
     }
 
     fn list<'b>(&mut self, _rel: &str, _into: &mut Vec<GuardedString<'b>>) using alloc: Alloc<'b> {}

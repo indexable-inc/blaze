@@ -45,14 +45,15 @@ impl GitFiles for Mem {
     }
     fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Some((bytes, _)) = self.files.get(rel) else { return false };
-        let Some(end) = at.checked_add(len).filter(|end| *end <= bytes.len() as u64) else { return false };
-        into.extend_from_slice(&bytes[at as usize..end as usize]);
+        let (Ok(at), Ok(len)) = (usize::try_from(at), usize::try_from(len)) else { return false };
+        let Some(range) = bytes.get(at..).and_then(|rest| rest.get(..len)) else { return false };
+        into.extend_from_slice(range);
         true
     }
     fn stat(&mut self, rel: &str) -> Option<FileStat> {
         let file = |size: u64, mtime: i64, ino: u64| FileStat { kind: FileKind::File, size, mtime: (mtime, 0), ctime: (1000, 0), ino, uid: 0, gid: 0, executable: false };
         if let Some((bytes, mtime)) = self.files.get(rel) {
-            return Some(file(bytes.len() as u64, *mtime, self.ino(rel)));
+            return Some(file(crate::wire_len(bytes.len()), *mtime, self.ino(rel)));
         }
         let prefix = format!("{rel}/");
         self.files.keys().any(|k| rel.is_empty() || k.starts_with(&prefix)).then(|| FileStat { kind: FileKind::Dir, ..file(0, 1000, 0) })
@@ -87,7 +88,7 @@ fn zlib(data: &[u8]) -> std::vec::Vec<u8> {
     let last = chunks.len() - 1;
     for (at, chunk) in chunks.iter().enumerate() {
         out.push(u8::from(at == last));
-        let len = chunk.len() as u16;
+        let len = u16::try_from(chunk.len()).expect("Git fixture u16");
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&(!len).to_le_bytes());
         out.extend_from_slice(chunk);
@@ -125,11 +126,11 @@ fn commit(seconds: &str, zone: &str, message: &str) -> std::vec::Vec<u8> {
 /// 4 bits, then 7 bits per byte while the high bit is set.
 fn entry_header(kind: u8, size: u64) -> std::vec::Vec<u8> {
     let mut out = vec![];
-    let mut c = (kind << 4) | (size & 15) as u8;
+    let mut c = (kind << 4) | u8::try_from(size & 15).expect("Git fixture u8");
     let mut s = size >> 4;
     while s != 0 {
         out.push(c | 0x80);
-        c = (s & 0x7f) as u8;
+        c = u8::try_from(s & 0x7f).expect("Git fixture u8");
         s >>= 7;
     }
     out.push(c);
@@ -139,11 +140,11 @@ fn entry_header(kind: u8, size: u64) -> std::vec::Vec<u8> {
 /// An `OFS_DELTA`'s distance back: 7 bits per byte, most significant first, each continuation
 /// adding one before the shift (pack-format.txt "offset encoding").
 fn ofs(back: u64) -> std::vec::Vec<u8> {
-    let mut out = vec![(back & 127) as u8];
+    let mut out = vec![u8::try_from(back & 127).expect("Git fixture u8")];
     let mut o = back >> 7;
     while o != 0 {
         o -= 1;
-        out.insert(0, 0x80 | (o & 127) as u8);
+        out.insert(0, 0x80 | u8::try_from(o & 127).expect("Git fixture u8"));
         o >>= 7;
     }
     out
@@ -163,22 +164,22 @@ fn delta(base_len: u64, result_len: u64, offset: u32, len: u32, tail: &[u8]) -> 
     varint(result_len, &mut out);
     let mut op = 0x80u8;
     let mut args = vec![];
-    for i in 0..4 {
-        if (offset >> (8 * i)) & 0xff != 0 {
+    for (i, byte) in offset.to_le_bytes().into_iter().enumerate() {
+        if byte != 0 {
             op |= 1 << i;
-            args.push((offset >> (8 * i)) as u8);
+            args.push(byte);
         }
     }
-    for i in 0..3 {
-        if (len >> (8 * i)) & 0xff != 0 {
+    for (i, byte) in len.to_le_bytes().into_iter().take(3).enumerate() {
+        if byte != 0 {
             op |= 0x10 << i;
-            args.push((len >> (8 * i)) as u8);
+            args.push(byte);
         }
     }
     out.push(op);
     out.extend(args);
     for chunk in tail.chunks(127) {
-        out.push(chunk.len() as u8);
+        out.push(u8::try_from(chunk.len()).expect("Git fixture u8"));
         out.extend_from_slice(chunk);
     }
     out
@@ -195,22 +196,22 @@ impl Pack {
         Pack { bytes: b"PACK\0\0\0\x02\0\0\0\0".to_vec(), count: 0 }
     }
     fn raw(&mut self, header: &[u8], data: &[u8]) -> u64 {
-        let at = self.bytes.len() as u64;
+        let at = crate::wire_len(self.bytes.len());
         self.bytes.extend_from_slice(header);
         self.bytes.extend_from_slice(data);
         self.count += 1;
         at
     }
     fn whole(&mut self, kind: u8, body: &[u8]) -> u64 {
-        self.raw(&entry_header(kind, body.len() as u64), &zlib(body))
+        self.raw(&entry_header(kind, crate::wire_len(body.len())), &zlib(body))
     }
     fn ofs_delta(&mut self, base_at: u64, delta: &[u8]) -> u64 {
-        let mut header = entry_header(6, delta.len() as u64);
-        header.extend(ofs(self.bytes.len() as u64 - base_at));
+        let mut header = entry_header(6, crate::wire_len(delta.len()));
+        header.extend(ofs(crate::wire_len(self.bytes.len()) - base_at));
         self.raw(&header, &zlib(delta))
     }
     fn ref_delta(&mut self, base: &Oid, delta: &[u8]) -> u64 {
-        let mut header = entry_header(7, delta.len() as u64);
+        let mut header = entry_header(7, crate::wire_len(delta.len()));
         header.extend_from_slice(&base.0);
         self.raw(&header, &zlib(delta))
     }
@@ -231,15 +232,15 @@ fn idx(entries: &[(Oid, u64)], large: bool, pack_sum: [u8; 20]) -> std::vec::Vec
     sorted.sort_by(|a, b| a.0.0.cmp(&b.0.0));
     let mut out = b"\xfftOc\0\0\0\x02".to_vec();
     for byte in 0..256usize {
-        let count = sorted.iter().filter(|(id, _)| usize::from(id.0[0]) <= byte).count() as u32;
+        let count = u32::try_from(sorted.iter().filter(|(id, _)| usize::from(id.0[0]) <= byte).count()).expect("fanout count");
         out.extend_from_slice(&count.to_be_bytes());
     }
     for (id, _) in &sorted {
         out.extend_from_slice(&id.0);
     }
-    out.extend(std::iter::repeat(0u8).take(4 * sorted.len()));
+    out.extend(core::iter::repeat(0u8).take(4 * sorted.len()));
     for (at, (_, offset)) in sorted.iter().enumerate() {
-        let small = if large { 0x8000_0000 | at as u32 } else { *offset as u32 };
+        let small = if large { 0x8000_0000 | u32::try_from(at).expect("Git fixture u32") } else { u32::try_from(*offset).expect("Git fixture u32") };
         out.extend_from_slice(&small.to_be_bytes());
     }
     if large {
@@ -331,15 +332,16 @@ fn repository_lookup_requires_a_served_path_and_one_gitdir_line() {
 fn three() -> (std::vec::Vec<u8>, [u8; 20], [(Oid, u64); 3]) {
     let base = commit("1700000000", "+0530", "base");
     let base_id = oid_of(Kind::Commit, &base);
-    let keep = base.len() as u32 - 5;
-    let mut ofs_body = base[..keep as usize].to_vec();
+    let keep = base.len() - 5;
+    let mut ofs_body = base[..keep].to_vec();
     ofs_body.extend_from_slice(b"ofs!\n");
-    let mut ref_body = base[..keep as usize].to_vec();
+    let mut ref_body = base[..keep].to_vec();
     ref_body.extend_from_slice(b"ref!\n");
     let mut pack = Pack::new();
     let at = pack.whole(1, &base);
-    let ofs_at = pack.ofs_delta(at, &delta(base.len() as u64, ofs_body.len() as u64, 0, keep, b"ofs!\n"));
-    let ref_at = pack.ref_delta(&base_id, &delta(base.len() as u64, ref_body.len() as u64, 0, keep, b"ref!\n"));
+    let keep = u32::try_from(keep).expect("delta copy length");
+    let ofs_at = pack.ofs_delta(at, &delta(crate::wire_len(base.len()), crate::wire_len(ofs_body.len()), 0, keep, b"ofs!\n"));
+    let ref_at = pack.ref_delta(&base_id, &delta(crate::wire_len(base.len()), crate::wire_len(ref_body.len()), 0, keep, b"ref!\n"));
     let (bytes, sum) = pack.finish();
     (bytes, sum, [(base_id, at), (oid_of(Kind::Commit, &ofs_body), ofs_at), (oid_of(Kind::Commit, &ref_body), ref_at)])
 }
@@ -407,7 +409,7 @@ fn chain(depth: usize) -> (Mem, Oid) {
         entries.push((oid_of(Kind::Commit, &base), at));
         let tail = format!("{step:08}\n");
         base[keep..].copy_from_slice(tail.as_bytes());
-        let edit = delta(base.len() as u64, base.len() as u64, 0, keep as u32, tail.as_bytes());
+        let edit = delta(crate::wire_len(base.len()), crate::wire_len(base.len()), 0, u32::try_from(keep).expect("Git fixture u32"), tail.as_bytes());
         at = pack.ofs_delta(at, &edit);
     }
     let id = oid_of(Kind::Commit, &base);
@@ -608,7 +610,7 @@ fn hostile_a_fanout_that_is_not_monotonic() {
 #[test]
 fn hostile_an_offset_past_the_packs_end() {
     let (pack, sum, mut ids) = three();
-    ids[0].1 = pack.len() as u64 + 100;
+    ids[0].1 = crate::wire_len(pack.len()) + 100;
     let mut bytes = idx(&ids, false, sum);
     let mut mem = Mem::default();
     install(&mut mem, &pack, &bytes, sum);
@@ -671,7 +673,7 @@ fn one_delta(delta_bytes: &[u8]) -> (Mem, Oid) {
 /// A delta's first size must equal its base's length.
 #[test]
 fn hostile_a_delta_whose_base_size_does_not_match() {
-    let len = commit("1700000000", "+0000", "base").len() as u64;
+    let len = crate::wire_len(commit("1700000000", "+0000", "base").len());
     let (mut mem, id) = one_delta(&delta(len + 1, 4, 0, 4, b""));
     assert!(matches!(refused_why(read(&mut mem, &id)).1, StoreWhy::Entry(PackWhy::Delta(DeltaWhy::BaseSize { .. }))));
 }
@@ -679,8 +681,8 @@ fn hostile_a_delta_whose_base_size_does_not_match() {
 /// A copy instruction must lie inside its base.
 #[test]
 fn hostile_a_delta_copy_past_its_base() {
-    let len = commit("1700000000", "+0000", "base").len() as u64;
-    let (mut mem, id) = one_delta(&delta(len, len + 10, 0, len as u32 + 10, b""));
+    let len = crate::wire_len(commit("1700000000", "+0000", "base").len());
+    let (mut mem, id) = one_delta(&delta(len, len + 10, 0, u32::try_from(len).expect("Git fixture u32") + 10, b""));
     assert!(matches!(refused_why(read(&mut mem, &id)).1, StoreWhy::Entry(PackWhy::Delta(DeltaWhy::CopyPast { .. }))));
 }
 
@@ -736,31 +738,34 @@ const TREE: Oid = Oid([0x11; 20]);
 fn index(version: u32, entries: &[(&str, &[u8], i64)]) -> std::vec::Vec<u8> {
     let mut out = b"DIRC".to_vec();
     out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32::try_from(entries.len()).expect("Git fixture u32").to_be_bytes());
     let mut previous = "";
     for (at, (path, content, mtime)) in entries.iter().enumerate() {
         let start = out.len();
-        for field in [1000, 0, *mtime as u32, 0, 0, at as u32 + 1, 0o100644, 0, 0, content.len() as u32] {
+        let time = u32::try_from(*mtime).expect("index timestamp");
+        let ino = u32::try_from(at + 1).expect("index inode");
+        let size = u32::try_from(content.len()).expect("index file size");
+        for field in [1000, 0, time, 0, 0, ino, 0o100644, 0, 0, size] {
             out.extend_from_slice(&u32::to_be_bytes(field));
         }
         out.extend_from_slice(&oid_of(Kind::Blob, content).0);
-        out.extend_from_slice(&(path.len().min(0xfff) as u16).to_be_bytes());
+        out.extend_from_slice(&u16::try_from(path.len().min(0xfff)).expect("Git fixture u16").to_be_bytes());
         if version == 4 {
             let shared = previous.bytes().zip(path.bytes()).take_while(|(a, b)| a == b).count();
-            out.extend(ofs((previous.len() - shared) as u64));
+            out.extend(ofs(crate::wire_len(previous.len() - shared)));
             out.extend_from_slice(&path.as_bytes()[shared..]);
             out.push(0);
         } else {
             out.extend_from_slice(path.as_bytes());
             let length = out.len() - start;
-            out.extend(std::iter::repeat(0u8).take((length + 8) / 8 * 8 - length));
+            out.extend(core::iter::repeat(0u8).take((length + 8) / 8 * 8 - length));
         }
         previous = path;
     }
     let mut tree = format!("\0{} 0\n", entries.len()).into_bytes();
     tree.extend_from_slice(&TREE.0);
     out.extend_from_slice(b"TREE");
-    out.extend_from_slice(&(tree.len() as u32).to_be_bytes());
+    out.extend_from_slice(&u32::try_from(tree.len()).expect("Git fixture u32").to_be_bytes());
     out.extend(tree);
     let sum = blaze_sha1::digest(&out);
     out.extend_from_slice(&sum);
@@ -788,10 +793,10 @@ fn write_index(mem: &mut Mem, version: u32, entries: &[(&str, &[u8], i64)], at_t
     let mut at = 12;
     let mut previous = "";
     for (path, _, _) in entries {
-        let ino = mem.ino(path) as u32;
+        let ino = u32::try_from(mem.ino(path)).expect("Git fixture u32");
         bytes[at + 20..at + 24].copy_from_slice(&ino.to_be_bytes());
         let shared = previous.bytes().zip(path.bytes()).take_while(|(a, b)| a == b).count();
-        at += if version == 4 { 62 + ofs((previous.len() - shared) as u64).len() + (path.len() - shared) + 1 } else { (62 + path.len() + 8) / 8 * 8 };
+        at += if version == 4 { 62 + ofs(crate::wire_len(previous.len() - shared)).len() + (path.len() - shared) + 1 } else { (62 + path.len() + 8) / 8 * 8 };
         previous = path;
     }
     let end = bytes.len() - 20;
@@ -975,7 +980,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
     let good_index = index(2, &[("a.txt", b"hello\n", 1000), ("b/c.rs", b"c\n", 1000)]);
     {
         let mut files = [pack.clone(), good_idx.clone(), good_index.clone()];
-        let which = tape.below(3, "file") as usize;
+        let which = usize::try_from(tape.below(3, "file")).expect("bounded tape choice");
         let file = &mut files[which];
         if which == 0 && tape.coin("well-formed lie") {
             // Sound zlib and headers, but the base object's bytes are not the ones its id
@@ -983,9 +988,9 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             // The same three entries at the same offsets, so the index's bounds still fit.
             let mut base = commit("1700000000", "+0530", "base");
             let base_id = oid_of(Kind::Commit, &base);
-            let len = base.len() as u64;
-            let keep = base.len() as u32 - 5;
-            let at = tape.below(len, "lie at") as usize;
+            let len = crate::wire_len(base.len());
+            let keep = u32::try_from(base.len()).expect("Git fixture u32") - 5;
+            let at = usize::try_from(tape.below(len, "lie at")).expect("bounded tape choice");
             base[at] ^= 1 << tape.below(8, "lie bit");
             let mut lie = Pack::new();
             let base_at = lie.whole(1, &base);
@@ -994,7 +999,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             *file = lie.finish().0;
         }
         if tape.coin("random") {
-            let mut noise = vec![0u8; tape.below(200, "len") as usize];
+            let mut noise = vec![0u8; usize::try_from(tape.below(200, "len")).expect("bounded tape choice")];
             tape.fill(&mut noise, "noise");
             *file = noise;
         }
@@ -1002,7 +1007,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             if file.is_empty() {
                 break;
             }
-            let at = tape.below(file.len() as u64, "at") as usize;
+            let at = usize::try_from(tape.below(crate::wire_len(file.len()), "at")).expect("bounded tape choice");
             match tape.below(3, "kind") {
                 0 => file[at] ^= 1 << tape.below(8, "bit"),
                 1 => file.truncate(at),
@@ -1040,7 +1045,7 @@ mod after {
     //! named path): its work is bounded by the changed paths, never a walk.
 
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fmt;
+    use core::fmt;
 
     use blaze_own::Alloc;
     use blaze_own::cap::Vec;
@@ -1242,13 +1247,13 @@ mod after {
 
         fn restage(&mut self, at_time: i64) {
             let entries: std::vec::Vec<(&str, &[u8], i64)> = self.staged.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice(), self.mem.files.get(path).map_or(1000, |(_, mtime)| *mtime))).collect();
-            let mut mem = std::mem::take(&mut self.mem);
+            let mut mem = core::mem::take(&mut self.mem);
             write_index(&mut mem, 2, &entries, at_time);
             self.mem = mem;
         }
 
         fn step(&mut self, tape: &Tape) {
-            let content = CONTENTS[tape.below(CONTENTS.len() as u64, "content") as usize];
+            let content = CONTENTS[usize::try_from(tape.below(crate::wire_len(CONTENTS.len()), "content")).expect("bounded tape choice")];
             match tape.below(11, "step") {
                 // An edit.
                 0 => {
@@ -1367,7 +1372,7 @@ mod after {
             if all {
                 return changed;
             }
-            let ends = changed.match_indices('/').map(|(at, _)| at).chain(std::iter::once(changed.len()));
+            let ends = changed.match_indices('/').map(|(at, _)| at).chain(core::iter::once(changed.len()));
             for end in ends {
                 let folder = &changed[..end];
                 if !self.staged.keys().any(|path| inside(folder, path)) {
@@ -1425,7 +1430,7 @@ mod after {
             };
             let after = after
                 .map_err(|why| Broken::Harness(format!("the status after refused: {why:?}")))?;
-            let asked = std::mem::take(&mut counting.asked);
+            let asked = core::mem::take(&mut counting.asked);
             let whole = with alloc = alloc { whole(".git", ".git", "", true, all, TREE, &mut self.mem) };
             let whole = whole.map_err(|why| Broken::Harness(format!("the whole status refused: {why:?}")))?;
             match after.made {

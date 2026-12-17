@@ -136,7 +136,7 @@ fn lthash_ribbon_ptrhash_track_and_probe_a_sealed_segment() {
     assert_eq!(probes.cold_rebuilds, 0);
 
     store.disable_auto_merge();
-    for batch in 0..TIER_SEGMENTS_MOST as u32 {
+    for batch in 0..blaze_int::Cast::<usize, u32>::narrow_or_stop(TIER_SEGMENTS_MOST) {
         let n = 5000 + batch;
         store.put(key(n), Namespace::LOCAL, Tag(1), &n.to_le_bytes()).expect("put another segment");
         store.commit_with(&[]).expect("commit another segment");

@@ -4,7 +4,8 @@
 //! a construct the lowering does not cover yet is a parse error, and rustfmt leaves the file
 //! alone.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use core::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

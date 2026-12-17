@@ -60,7 +60,7 @@ fn key(n: u32) -> Key {
 }
 
 fn value(n: u32) -> Vec<u8> {
-    (0..20 + n as usize % 200).map(|i| (n as usize).wrapping_mul(13).wrapping_add(i) as u8).collect()
+    (0..20 + blaze_int::idx(n) % 200).map(|i| blaze_int::idx(n).wrapping_mul(13).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 /// The model: the value of the key `k` names, when `k` is one of the test's.
@@ -73,7 +73,7 @@ fn process(sim: Sim, n: u64, plant: LentPlant, root: &Frame) -> Store<'_> {
 }
 
 /// One command: the records of `range` put, the root `last` set to name them, one commit.
-fn command(lent: &Store<'_>, range: std::ops::Range<u32>) -> Result<(), super::lent::LentError> {
+fn command(lent: &Store<'_>, range: core::ops::Range<u32>) -> Result<(), super::lent::LentError> {
     let mut keys = Vec::new();
     for n in range {
         lent.put(&key(n), Namespace::LOCAL, TAG, &value(n))?;

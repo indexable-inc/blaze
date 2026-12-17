@@ -52,7 +52,7 @@ fn target(n: u32) -> Key {
 }
 
 fn value(n: u32) -> Vec<u8> {
-    (0..24 + n as usize % 100).map(|i| (n as usize).wrapping_mul(29).wrapping_add(i) as u8).collect()
+    (0..24 + blaze_int::idx(n) % 100).map(|i| blaze_int::idx(n).wrapping_mul(29).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 fn process(sim: Sim, n: u64, lent: LentPlant, core: Plant, root: &Frame) -> Store<'_> {
@@ -169,7 +169,7 @@ impl<'r> Proc<'r> {
         let mut batch = Batch::new(Namespace::LOCAL);
         batch.put(name(0), ReservedTag::Pointer.tag(),&target(t).0.0).expect("a pointer laid");
         self.store.commit(&[&batch], sim.wall_ns(), &mut self.effects).expect("a commit asked");
-        settle(sim, std::slice::from_mut(self));
+        settle(sim, core::slice::from_mut(self));
         assert!(matches!(self.store.take_committed(), Some(Ok(_))), "the commit of name 0 to target {t}");
     }
 }
@@ -215,7 +215,7 @@ fn of_two_processes_the_later_commit_wins() {
     for (n, (writer, t)) in [(0u8, 0u32), (1, 1), (0, 0), (1, 2)].into_iter().enumerate() {
         let p = if writer == 0 { &mut a } else { &mut b };
         p.point(&mut sim, t);
-        let (back, got) = pointed_now(sim, 10 + n as u64, &root);
+        let (back, got) = pointed_now(sim, 10 + u64::try_from(n).unwrap(), &root);
         sim = back;
         assert_eq!(got, Some(target(t)), "commit {n}, by process {writer}, to target {t}: not the newest value");
         won += 1;
@@ -258,7 +258,7 @@ fn snapshots_keep_their_uncommitted_pointer_targets_across_a_repoint() {
 /// of the name`.
 #[test]
 fn compaction_between_commits_keeps_the_newest_value() {
-    let all: [u32; 20] = std::array::from_fn(|i| i as u32);
+    let all: [u32; 20] = core::array::from_fn(|i| u32::try_from(i).unwrap());
     let root = test_root();
     let sim = targets(Sim::new(47, Faults::default()), 1, &all, &root);
     let lent = process(sim, 2, LentPlant::None, Plant::None, &root);

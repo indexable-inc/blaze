@@ -99,14 +99,17 @@ impl<'a> Served<'a> {
         let mut index = Scratch::new();
         index.extend_from_slice(b"DIRC");
         index.extend_from_slice(&2u32.to_be_bytes());
-        index.extend_from_slice(&(nodes.len() as u32).to_be_bytes());
+        index.extend_from_slice(&u32::try_from(nodes.len()).expect("Git fixture u32").to_be_bytes());
         for (at, node) in nodes.iter().enumerate() {
             let start = index.len();
-            for field in [NODE_TIME as u32, 0, NODE_TIME as u32, 0, 0, at as u32 + 1, 0o100644, 0, 0, node.work.len() as u32] {
+            let time = u32::try_from(NODE_TIME).expect("index timestamp");
+            let ino = u32::try_from(at + 1).expect("index inode");
+            let size = u32::try_from(node.work.len()).expect("index file size");
+            for field in [time, 0, time, 0, 0, ino, 0o100644, 0, 0, size] {
                 index.extend_from_slice(&field.to_be_bytes());
             }
             index.extend_from_slice(&oid_of(Kind::Blob, node.blob).0);
-            index.extend_from_slice(&(node.path.len() as u16).to_be_bytes());
+            index.extend_from_slice(&u16::try_from(node.path.len()).expect("Git fixture u16").to_be_bytes());
             index.extend_from_slice(node.path.as_bytes());
             let length = index.len() - start;
             for _ in 0..(length + 8) / 8 * 8 - length {
@@ -115,7 +118,7 @@ impl<'a> Served<'a> {
         }
         let root_line: &[u8] = b"\x003 0\n";
         index.extend_from_slice(b"TREE");
-        index.extend_from_slice(&((root_line.len() + TREE.0.len()) as u32).to_be_bytes());
+        index.extend_from_slice(&u32::try_from(root_line.len() + TREE.0.len()).expect("Git fixture u32").to_be_bytes());
         index.extend_from_slice(root_line);
         index.extend_from_slice(&TREE.0);
         let sum = blaze_sha1::digest(&index);
@@ -138,7 +141,7 @@ fn put_loose(body: &[u8], into: &mut Vec<u8>) using alloc: Alloc<'_> {
     let mut whole = std::format!("blob {}\0", body.len()).into_bytes();
     whole.extend_from_slice(body);
     into.extend_from_slice(&[0x78, 0x01, 0x01]);
-    let len = whole.len() as u16;
+    let len = u16::try_from(whole.len()).expect("Git fixture u16");
     into.extend_from_slice(&len.to_le_bytes());
     into.extend_from_slice(&(!len).to_le_bytes());
     into.extend_from_slice(&whole);
@@ -172,10 +175,10 @@ impl GitFiles for Served<'_> {
     fn stat(&mut self, rel: &str) -> Option<FileStat> {
         let stat = |size, mtime, ino| FileStat { kind: FileKind::File, size, mtime: (mtime, 0), ctime: (NODE_TIME, 0), ino, uid: 0, gid: 0, executable: false };
         if rel == ".git/index" {
-            return Some(stat(self.index.len() as u64, INDEX_TIME, 0));
+            return Some(stat(crate::wire_len(self.index.len()), INDEX_TIME, 0));
         }
         let at = self.nodes.iter().position(|node| node.path == rel)?;
-        Some(stat(self.nodes[at].work.len() as u64, NODE_TIME, at as u64 + 101))
+        Some(stat(crate::wire_len(self.nodes[at].work.len()), NODE_TIME, crate::wire_len(at) + 101))
     }
 
     fn list<'b>(&mut self, _rel: &str, _into: &mut Vec<GuardedString<'b>>) using alloc: Alloc<'b> {}

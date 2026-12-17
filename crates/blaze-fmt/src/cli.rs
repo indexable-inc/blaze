@@ -200,26 +200,35 @@ impl core::error::Error for OperationError<'_> {
     }
 }
 
-macro_rules! operation_errors {
-    ($lifetime:lifetime, $($variant:ident($error:ty)),+ $(,)?) => {
-        $(
-            impl<$lifetime> From<$error> for OperationError<$lifetime> {
-                fn from(e: $error) -> Self {
-                    Self::$variant(e)
-                }
-            }
-        )+
-    };
+impl<'a> From<IoError> for OperationError<'a> {
+    fn from(error: IoError) -> Self {
+        Self::IoError(error)
+    }
 }
 
-operation_errors!(
-    'a,
-    IoError(IoError),
-    Getopts(Fail),
-    FileLines(FileLinesError),
-    Config(ConfigError),
-    ToToml(ToTomlError<'a>),
-);
+impl<'a> From<Fail> for OperationError<'a> {
+    fn from(error: Fail) -> Self {
+        Self::Getopts(error)
+    }
+}
+
+impl<'a> From<FileLinesError> for OperationError<'a> {
+    fn from(error: FileLinesError) -> Self {
+        Self::FileLines(error)
+    }
+}
+
+impl<'a> From<ConfigError> for OperationError<'a> {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl<'a> From<ToTomlError<'a>> for OperationError<'a> {
+    fn from(error: ToTomlError<'a>) -> Self {
+        Self::ToToml(error)
+    }
+}
 
 type Result<'a, T, E = OperationError<'a>> = core::result::Result<T, E>;
 

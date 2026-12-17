@@ -18,7 +18,7 @@ pub enum Width {
 }
 
 impl Width {
-    const fn bits(self) -> u8 {
+    pub(crate) const fn bits(self) -> u8 {
         match self {
             Self::Eight => 8,
             Self::Ten => 10,
@@ -92,7 +92,7 @@ fn band_has_stable_words_and_uses_every_input_bit() {
             let delta = a ^ b;
             assert_ne!(delta, 0);
             for (bit, count) in counts.iter_mut().enumerate() {
-                *count += ((delta >> bit) & 1) as u16;
+                *count += u16::from((delta >> bit) & 1 != 0);
             }
         }
     };
@@ -256,6 +256,6 @@ fn ribbon_rejects_plane_lengths_that_wrap_on_32_bit_hosts() {
     // 53,687,092 blocks of 80 bytes require 2^32 + 64 bytes.
     let mut bytes = [0; HEADER + 64];
     bytes[..4].copy_from_slice(&(53_687_090u32 * 64).to_le_bytes());
-    bytes[4] = BAND_TAG | Width::Ten as u8;
+    bytes[4] = BAND_TAG | Width::Ten.bits();
     assert!(RibbonFilterRef::from_bytes(&bytes).is_none());
 }

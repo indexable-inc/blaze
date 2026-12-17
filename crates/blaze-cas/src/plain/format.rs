@@ -2626,25 +2626,31 @@ mod par_tests {
     #[test]
     fn digest_cannot_certify_overlapping_payloads() {
         let root = test_root();
-        let (mut entries, mut payloads, pads, index_at) = build_test_segment(&[16, 16], 1, &root);
-        // A carry can put the second key first in the payload area.
-        payloads.as_mut_slice().swap(0, 1);
-        let second = entries[1].at;
-        entries[1].at = HEADER.widen_to::<u64>();
-        let read = |rows: &[Entry]| {
-            let sealed = seal_entries(
-                Namespace::LOCAL, Temperature::Warm, rows, index_at,
-                (0..rows.len()).map(|i| (payloads[i].as_slice(), pads[i])),
-            );
-            let bytes = materialize_segment(&sealed, rows, payloads.as_slice(), pads.as_slice(), &root);
-            check_segment(bytes.as_slice())
-        };
-        entries[0].at = second;
-        assert!(read(entries.as_slice()).is_ok());
-        entries[0].at = HEADER.widen_to::<u64>();
-        assert!(matches!(read(entries.as_slice()), Err(StoreError::Layout {
-            what: "payloads overlap", ..
-        })));
+        let owner = Erased::new(&root);
+        let alloc = owner.handle();
+        with_test_segment(&[16, 16], 1, alloc, |entries, payloads, pads, index_at| {
+            // A carry can put the second key first in the payload area.
+            let mut rows = [entries[0], entries[1]];
+            let payloads = [payloads[1], payloads[0]];
+            let read = |rows: &[Entry]| {
+                let sealed = seal_entries(
+                    Namespace::LOCAL, Temperature::Warm, rows, index_at,
+                    payloads.iter().copied().zip(pads.iter().copied()),
+                );
+                let mut bytes = crate::scratch_vec(usize::try_from(sealed.len).unwrap(), alloc);
+                with (alloc = alloc) {
+                    materialize_segment(&sealed, rows, &payloads, pads, &mut bytes);
+                }
+                check_segment(bytes.as_slice())
+            };
+            rows[0].at = entries[1].at;
+            rows[1].at = entries[0].at;
+            assert!(read(&rows).is_ok());
+            rows[0].at = entries[0].at;
+            assert!(matches!(read(&rows), Err(StoreError::Layout {
+                what: "payloads overlap", ..
+            })));
+        });
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use crate::ast;
 use crate::ast::token::{Delimiter, NonterminalKind, NtExprKind::*, NtPatKind::*, TokenKind};
 use crate::ast::tokenstream::TokenStream;
-use crate::parse::stream::{AllowConstBlockItems, ForceCollect, Parser, exp};
+use crate::parse::stream::{Exp, AllowConstBlockItems, ForceCollect, Parser};
 use crate::span::{BytePos, Pos, symbol};
 
 use crate::macros::MacroArg;
@@ -32,7 +32,7 @@ fn parse_cfg_block(
     items: &mut Vec<ast::Item>,
     kind: CfgMacro,
 ) -> Result<(), &'static str> {
-    if !parser.eat(exp!(OpenBrace)) {
+    if !parser.eat(Exp::Tok(TokenKind::OpenBrace)) {
         return Err("Expected an opening brace");
     }
     let mode = match kind {
@@ -60,44 +60,49 @@ fn parse_cfg_block(
             }
         }
     }
-    if !parser.eat(exp!(CloseBrace)) {
+    if !parser.eat(Exp::Tok(TokenKind::CloseBrace)) {
         return Err("Expected a closing brace");
     }
     Ok(())
 }
 
 fn parse_macro_arg(parser: &mut Parser<'_>) -> Option<MacroArg> {
-    macro_rules! parse_macro_arg {
-        ($nt_kind:expr, $method:ident($($arg:expr),*), $value:ident => $wrap:expr) => {
-            if Parser::nonterminal_may_begin_with($nt_kind, &parser.token)
-                || matches!(parser.token.kind, TokenKind::DocComment(..))
-            {
-                let mut trial = (*parser).clone();
-                match trial.$method($($arg),*) {
-                    Ok($value) => {
-                        *parser = trial;
-                        return Some($wrap);
-                    }
-                    Err(e) => e.cancel(),
-                }
+    fn attempt<'a, T>(
+        parser: &mut Parser<'a>,
+        kind: NonterminalKind,
+        parse: impl FnOnce(&mut Parser<'a>) -> crate::parse::stream::PResult<T>,
+    ) -> Option<T> {
+        if !Parser::nonterminal_may_begin_with(kind, &parser.token)
+            && !matches!(parser.token.kind, TokenKind::DocComment(..))
+        {
+            return None;
+        }
+        let mut trial = (*parser).clone();
+        match parse(&mut trial) {
+            Ok(value) => {
+                *parser = trial;
+                Some(value)
             }
-        };
+            Err(err) => {
+                err.cancel();
+                None
+            }
+        }
     }
 
-    parse_macro_arg!(NonterminalKind::Expr(Expr), parse_expr(), x => MacroArg::Expr(x));
-    parse_macro_arg!(NonterminalKind::Ty, parse_ty(), x => MacroArg::Ty(x));
-    parse_macro_arg!(
-        NonterminalKind::Pat(PatParam { inferred: false }),
-        parse_pat_no_top_alt(None, None),
-        x => MacroArg::Pat(Box::new(x))
-    );
-    parse_macro_arg!(
-        NonterminalKind::Item,
-        parse_item(ForceCollect::No, AllowConstBlockItems::Yes),
-        x => MacroArg::Item(x?)
-    );
-
-    None
+    if let Some(expr) = attempt(parser, NonterminalKind::Expr(Expr), Parser::parse_expr) {
+        return Some(MacroArg::Expr(expr));
+    }
+    if let Some(ty) = attempt(parser, NonterminalKind::Ty, Parser::parse_ty) {
+        return Some(MacroArg::Ty(ty));
+    }
+    let pat = NonterminalKind::Pat(PatParam { inferred: false });
+    if let Some(pat) = attempt(parser, pat, |p| p.parse_pat_no_top_alt(None, None)) {
+        return Some(MacroArg::Pat(Box::new(pat)));
+    }
+    attempt(parser, NonterminalKind::Item, |p| {
+        p.parse_item(ForceCollect::No, AllowConstBlockItems::Yes)
+    })?.map(MacroArg::Item)
 }
 
 pub(crate) struct ParsedMacroArgs {
@@ -141,7 +146,7 @@ pub(crate) fn parse_macro_args(
             if parser.token.kind == TokenKind::Eof {
                 break;
             }
-            if parser.eat(exp!(Semi)) {
+            if parser.eat(Exp::Tok(TokenKind::Semi)) {
                 if !forced_bracket || !matches!(args.as_slice(), [MacroArg::Expr(_)]) {
                     return None;
                 }
@@ -160,7 +165,7 @@ pub(crate) fn parse_macro_args(
                 }
                 continue;
             }
-            if !parser.eat(exp!(Comma)) {
+            if !parser.eat(Exp::Tok(TokenKind::Comma)) {
                 return None;
             }
 
@@ -227,7 +232,7 @@ pub(crate) fn parse_expr(
     let mut parser = Parser::new(context.psess, tokens);
     let expr = parser.parse_expr().map_err(|e| e.cancel()).ok()?;
     // try!(expr,) is valid, but converting just a prefix would erase tokens.
-    parser.eat(exp!(Comma));
+    parser.eat(Exp::Tok(TokenKind::Comma));
     if parser.token.kind != TokenKind::Eof {
         return None;
     }

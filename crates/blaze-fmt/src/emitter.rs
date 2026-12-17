@@ -219,7 +219,7 @@ fn publish_file(
     text: &str,
     existing: Option<Replacement<'_>>,
 ) -> io::Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     let mut options = fs::OpenOptions::new();

@@ -3,7 +3,8 @@
 //! This module contains types and functions to support formatting specific line ranges.
 
 use crate::iter::IterExt;
-use std::alloc::{Allocator, Global};
+use core::alloc::Allocator;
+use std::alloc::Global;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;

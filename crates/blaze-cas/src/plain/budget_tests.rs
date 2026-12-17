@@ -162,7 +162,7 @@ fn compaction_maps_merge_candidates_without_mapping_an_unrelated_namespace() {
     writer.put(key(100), Namespace::PUBLIC, TAG, value(100, 64, &root)).unwrap();
     commit_ok(&mut sim, &mut writer);
     let unrelated = writer.named_rows()[0].id;
-    let candidates = (super::core::Tiers::STORE.most() + 1) as u32;
+    let candidates = u32::try_from(super::core::Tiers::STORE.most() + 1).unwrap();
     for n in 0..candidates {
         writer.put(key(n), Namespace::LOCAL, TAG, value(n, 64, &root)).unwrap();
         commit_ok(&mut sim, &mut writer);
@@ -247,7 +247,7 @@ fn s3_fifo_keeps_reused_roots_through_a_one_hit_flood() {
                 commit_ok(&mut sim, &mut reader);
             }
             let mut writer = open_whole(&mut sim, u64::from(i + 1), 1, u64::MAX, false, Plant::None, &root);
-            let name = if i < 4 { names[i as usize].to_owned() } else { format!("scan.{i}") };
+            let name = if i < 4 { names[usize::try_from(i).unwrap()].to_owned() } else { format!("scan.{i}") };
             let k = key(i);
             writer.put(k, Namespace::LOCAL, TAG, value(i, 3000, &root)).expect("put");
             writer.root_for(&name, &[k], ROOT_LIFE_NS).expect("admit");
@@ -922,7 +922,7 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
         next_id += 1;
         s.put(dead, Namespace::LOCAL, TAG, value(99_000 + r, 2500, &root)).expect("put dead");
         let name = format!("expiring-{r}");
-        s.root_for(&name, &rkeys, 5 * MINUTE.as_nanos() as u64).expect("expiring root");
+        s.root_for(&name, &rkeys, 5 * u64::try_from(MINUTE.as_nanos()).unwrap()).expect("expiring root");
         s.release_lease();
         commit_ok(&mut sim, &mut s);
     }
@@ -1449,8 +1449,8 @@ fn headless_answer_family_evicts_and_expires_as_one_fate_group() {
         let groups = ["jit.aaaa000011112222", "jit.bbbb000011112222"];
         for (g, prefix) in groups.iter().enumerate() {
             sim.advance(HOUR);
-            let mut s = open_whole(&mut sim, (g as u64) + 1, 1, CAP, false, plant, root);
-            let base = (g as u32) * 100;
+            let mut s = open_whole(&mut sim, (u64::try_from(g).unwrap()) + 1, 1, CAP, false, plant, root);
+            let base = (u32::try_from(g).unwrap()) * 100;
             let k_ans = key(5000 + base);
             let k_p0 = key(5001 + base);
             let k_p1 = key(5002 + base);
@@ -1489,7 +1489,7 @@ fn headless_answer_family_evicts_and_expires_as_one_fate_group() {
                 split += 1;
             }
             if live_ans {
-                let base = (g as u32) * 100;
+                let base = (u32::try_from(g).unwrap()) * 100;
                 if !live_00
                     || !live_01
                     || check.get(&key(5001 + base)).is_none()
@@ -1522,7 +1522,7 @@ fn interleaved_keys_pack_into_one_segment_per_lifetime_stream() {
     let mut keys = [key(1), key(2), key(3), key(4), key(5), key(6)];
     keys.sort_unstable_by_key(|key| key.0);
     for (i, &key) in keys.iter().enumerate() {
-        batches[i % temperatures.len()].put(key, TAG, value(i as u32, 64, &frame)).expect("batch input");
+        batches[i % temperatures.len()].put(key, TAG, value(u32::try_from(i).unwrap(), 64, &frame)).expect("batch input");
     }
     let mut effects = core::default::Default::default();
     store.commit(&[&batches[0], &batches[1], &batches[2]], sim.wall_ns(), &mut effects).expect("commit starts");
@@ -1577,11 +1577,11 @@ fn lifetime_streams_drop_dead_edits_without_copying_cold_records() {
     let (mixed_initial, mixed) = collect(Temperature::Cold);
     assert_eq!((segregated.kept, segregated.bytes_out), (0, 0), "{segregated:?}");
     assert_eq!(mixed.kept, 2, "{mixed:?}");
-    assert_eq!(mixed.bytes_out, (super::HEADER + 1024 + 32 + 2 * super::ENTRY + super::FOOTER) as u64);
+    assert_eq!(mixed.bytes_out, blaze_int::Cast::<usize, u64>::widen(super::HEADER + 1024 + 32 + 2 * super::ENTRY + super::FOOTER));
     assert_eq!(mixed.merge_passes, 1, "{mixed:?}");
     // Segment write amplification is (initial bytes + copy bytes) / initial bytes.
-    let framing = (super::HEADER + super::FOOTER) as u64;
-    let input = (9 * 1024 + 32 + 10 * super::ENTRY) as u64;
+    let framing = blaze_int::Cast::<usize, u64>::widen(super::HEADER + super::FOOTER);
+    let input = blaze_int::Cast::<usize, u64>::widen(9 * 1024 + 32 + 10 * super::ENTRY);
     let segregated_written = (segregated_initial + segregated.bytes_out, segregated_initial);
     let mixed_written = (mixed_initial + mixed.bytes_out, mixed_initial);
     assert_eq!(segregated_written, (input + 2 * framing, input + 2 * framing));

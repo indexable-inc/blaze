@@ -475,7 +475,7 @@ impl Driver for Watched<'_> {
                 }
             }
             if let Done::MappedWrite(map) = &mut completion.done {
-                self.write_base.set(map.bytes_mut().as_ptr() as usize);
+                self.write_base.set(map.bytes_mut().as_ptr().addr());
             }
         }
         n
@@ -535,7 +535,7 @@ fn producer_writes_the_mapping_or_abandons_without_publishing() {
     assert_eq!(w.get_extent(tiny.key()).unwrap().unwrap().bytes, b"x");
     w.driver().refuse = false;
     let admitted = w.write_extent(NS, s, |dest| {
-        assert_eq!(dest.as_ptr() as usize, base.get() + PAGE);
+        assert_eq!(dest.as_ptr().addr(), base.get() + PAGE);
         dest.copy_from_slice(b"bytes");
         Ok(())
     }).unwrap();

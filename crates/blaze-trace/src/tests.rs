@@ -491,7 +491,7 @@ fn per_thread_lock_free_buffers_merge_concurrent_threads_without_loss() {
                     {
                         let inner = crate::info_span!("worker_inner", iter = iter).entered();
                         crate::info!("inside");
-                        let _cloned = inner.clone();
+                        let _cloned = inner.span.clone();
                     }
                 }
             });

@@ -12,9 +12,6 @@
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod blake3;
 mod casefold;
 pub mod cut;

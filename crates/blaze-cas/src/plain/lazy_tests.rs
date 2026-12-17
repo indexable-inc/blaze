@@ -56,13 +56,13 @@ fn key(n: u32) -> Key {
 
 /// Never empty: 37 to 736 bytes.
 fn value(n: u32) -> Vec<u8> {
-    let len = 37 + (n as usize * 37) % 700;
-    (0..len).map(|i| (n as usize).wrapping_mul(31).wrapping_add(i) as u8).collect()
+    let len = 37 + (blaze_int::idx(n) * 37) % 700;
+    (0..len).map(|i| blaze_int::idx(n).wrapping_mul(31).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 /// A writer of boot 1 on a fresh simulation, committing each range of `commits` as one segment
 /// of `LOCAL` (no seal: an unsealed tail): the simulation back, and each commit's segment id.
-fn written(seed: u64, commits: &[std::ops::Range<u32>], root: &Frame) -> (Sim, Vec<u64>) {
+fn written(seed: u64, commits: &[core::ops::Range<u32>], root: &Frame) -> (Sim, Vec<u64>) {
     let mut w = Driven::with(Sim::new(seed, Faults::default()), Path::new("/sim"), cfg(0, 1, root), root).expect("the writer opens");
     let mut ids = Vec::new();
     for range in commits {
@@ -204,10 +204,10 @@ fn a_holder_that_maps_all_in_the_grace_outlives_the_unlink_and_a_lazy_one_is_ref
         let (sim, ids) = written(16, &[1..4, 10..20, 30..36], &root);
         let mut r = reader(sim, 1, 1, Plant::None, &root);
         if map_first {
-            r.driver().advance(std::time::Duration::from_secs(60));
+            r.driver().advance(core::time::Duration::from_secs(60));
             r.map_all_for_maintenance().expect("map_all inside the grace");
         }
-        r.driver().advance(std::time::Duration::from_nanos(GRACE_NS + 1));
+        r.driver().advance(core::time::Duration::from_nanos(GRACE_NS + 1));
         for id in &ids {
             let file = FileName::new(&format!("plain/seg-{id:016x}")).unwrap();
             r.driver().delete(&file);

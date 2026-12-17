@@ -28,7 +28,7 @@ fn words(finding: &Finding<'_>) -> String {
 #[test]
 fn every_cause_has_a_rule_and_words() {
     for (n, kind) in CauseKind::ALL.into_iter().enumerate() {
-        assert_eq!(kind as usize, n, "{kind:?}: ALL is in tag order");
+        assert_eq!(usize::from(kind.codes().0), n, "{kind:?}: ALL is in tag order");
         let cause = sample(kind);
         assert_eq!(cause.kind(), kind);
         let row = wording(Area::Cli, kind.rule()).unwrap_or_else(|| panic!("{kind:?}: rule {} has no row", kind.rule()));

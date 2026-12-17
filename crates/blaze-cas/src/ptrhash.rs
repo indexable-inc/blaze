@@ -340,7 +340,7 @@ fn read_target(entry: &[u8]) -> Option<usize> {
 fn retry_separates_an_overfull_bucket_and_persists_the_seed() {
     let alloc = crate::plain::test_root();
     const N: usize = MAX_BUCKET_MEMBERS + 1;
-    let buckets = sizes(N as u32).unwrap().0;
+    let buckets = sizes(u32::try_from(N).unwrap()).unwrap().0;
     // Force seed zero past the bucket limit without assuming a hash collision.
     let mut candidates = (0..16_384u64).map(|i| {
         let mut key = [0; 32];

@@ -68,7 +68,10 @@ impl<A: Allocator + Clone> Plain<A> {
         self.reset_commit();
         self.direct_extent = Some((key, loc));
         if self.cfg.reads.contains(&seg.namespace) {
-            self.committed_in_commit.push((seg.namespace, key.0));
+            let store_alloc = blaze_own::Erased::new(&self.alloc);
+            with (alloc = store_alloc.handle()) {
+                self.committed_in_commit.push((seg.namespace, key.0));
+            }
         }
 
         let mut roots = self.alloc_vec();

@@ -173,7 +173,7 @@ fn the_walk_follows_exactly_what_the_registry_calls_an_index() {
 fn every_reserved_tag_round_trips_through_the_store() {
     let root = test_root();
     let mut w = World { sim: Sim::new(71, Faults::default()), next: 0, plant: Plant::None, root: &root };
-    let tagged: Vec<(u32, ReservedTag)> = ReservedTag::ALL.iter().enumerate().map(|(at, it)| (40_000 + at as u32, *it)).collect();
+    let tagged: Vec<(u32, ReservedTag)> = ReservedTag::ALL.iter().enumerate().map(|(at, it)| (40_000 + u32::try_from(at).unwrap(), *it)).collect();
     w.command(
         &[],
         |store| {

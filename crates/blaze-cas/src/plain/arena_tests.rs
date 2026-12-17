@@ -245,7 +245,7 @@ fn key(n: u32) -> Key {
 /// past a block exactly.
 fn value(n: u32) -> Vec<u8> {
     let mut bytes = n.to_le_bytes().to_vec();
-    bytes.extend((0..(n as usize * 53) % 400).map(|i| (n as usize).wrapping_mul(31).wrapping_add(i) as u8));
+    bytes.extend((0..(blaze_int::idx(n) * 53) % 400).map(|i| blaze_int::idx(n).wrapping_mul(31).wrapping_add(i).to_le_bytes()[0]));
     bytes
 }
 
@@ -277,12 +277,12 @@ enum Op {
 
 fn op(tape: &Tape) -> Op {
     match tape.below(15, "op") {
-        0..=5 => Op::Put(tape.below(u64::from(KEYS), "key") as u32),
+        0..=5 => Op::Put(u32::try_from(tape.below(u64::from(KEYS), "key")).unwrap()),
         6 | 7 => Op::Commit,
         8..=10 => Op::Take(tape.index(READERS, "reader")),
         11 => Op::Drop(tape.index(READERS, "reader")),
         12 => Op::Crash { power: tape.coin("power cut") },
-        13 => Op::Point(tape.below(u64::from(KEYS), "target") as u32),
+        13 => Op::Point(u32::try_from(tape.below(u64::from(KEYS), "target")).unwrap()),
         _ => Op::CutCommit(tape.int_in(0..=40u32, "cut after")),
     }
 }
@@ -482,9 +482,9 @@ fn the_oracle_catches_every_arena_plant() {
 
 fn hostile_caps(tape: &Tape) -> ArenaCaps {
     ArenaCaps {
-        blocks: tape.tiny_cap(16u32, 48, "slab blocks") as usize,
-        records: tape.tiny_cap(4u32, 10, "slab records") as usize,
-        runs: tape.tiny_cap(2u32, 4, "slab runs") as usize,
+        blocks: blaze_int::idx(tape.tiny_cap(16u32, 48, "slab blocks")),
+        records: blaze_int::idx(tape.tiny_cap(4u32, 10, "slab records")),
+        runs: blaze_int::idx(tape.tiny_cap(2u32, 4, "slab runs")),
     }
 }
 
@@ -528,8 +528,8 @@ fn mixed_slab_lends(tape: &Tape, caps: ArenaCaps, plant: LentPlant) -> Result<()
     lent.commit().map_err(|why| refused("a commit", None, why))?;
     let counts = lent.counts();
     let kept = lent.kept_arenas();
-    if lent.shared_slabs() != 0 || kept != 1 || counts.freed_chunks as usize + kept != slabs
-        || counts.held_bytes != crate::ceil_ratio(value(first).len(), 16) as u64 * 16
+    if lent.shared_slabs() != 0 || kept != 1 || usize::try_from(counts.freed_chunks).unwrap() + kept != slabs
+        || counts.held_bytes != u64::try_from(crate::ceil_ratio(value(first).len(), 16)).unwrap() * 16
         || held.bytes.as_ptr() != address || held.bytes != value(first).as_slice()
     {
         return Err(oracle(ArenaBroken::SlabRetention { kept, freed: counts.freed_chunks, held: counts.held_bytes }));
@@ -650,7 +650,7 @@ fn an_arena_snapshot_is_read_from_eight_threads_at_once() {
                             if n < 40 {
                                 assert_eq!(got, Some(value(n).as_slice()), "thread {t}, key {n}");
                                 if n >= 20 {
-                                    assert_eq!(got.expect("read").as_ptr() as usize % 16, 0, "thread {t}, key {n}: an arena record at a block boundary");
+                                    assert_eq!(got.expect("read").as_ptr().addr() % 16, 0, "thread {t}, key {n}: an arena record at a block boundary");
                                 }
                             } else {
                                 assert_eq!(got, None, "thread {t}, key {n}: put after the take, or never put");
@@ -674,7 +674,7 @@ fn an_arena_snapshot_is_read_from_eight_threads_at_once() {
 fn the_two_visibilities_write_the_same_segments() {
     blaze_sim::check(SimConfig::cases(128), |tape| {
         let seed = tape.next_u64("sim seed");
-        let ops = tape.vec(1..=60, "ops", |tape| if tape.below(5, "commit or put") == 0 { None } else { Some(tape.below(u64::from(KEYS), "key") as u32) });
+        let ops = tape.vec(1..=60, "ops", |tape| if tape.below(5, "commit or put") == 0 { None } else { Some(u32::try_from(tape.below(u64::from(KEYS), "key")).unwrap()) });
         let root = test_root();
         let after = open(Sim::new(seed, Faults::default()), 1, 1, &root, Visibility::AfterCommit)?;
         let arena = open(Sim::new(seed, Faults::default()), 1, 1, &root, IN_ARENA)?;
@@ -719,7 +719,7 @@ fn checkpoints_at_any_points_give_the_same_records_and_answer_pointer() {
     const ANSWER: u32 = 1000;
     blaze_sim::check(SimConfig::cases(128), |tape| {
         let seed = tape.next_u64("sim seed");
-        let puts = tape.vec(1..=50, "puts", |tape| (tape.below(u64::from(KEYS), "key") as u32, tape.coin("a checkpoint after it")));
+        let puts = tape.vec(1..=50, "puts", |tape| (u32::try_from(tape.below(u64::from(KEYS), "key")).unwrap(), tape.coin("a checkpoint after it")));
         let root = test_root();
         let checkpoints = open(Sim::new(seed, Faults::default()), 1, 1, &root, IN_ARENA)?;
         let once = open(Sim::new(seed ^ 1, Faults::default()), 1, 1, &root, IN_ARENA)?;
@@ -776,7 +776,7 @@ enum RootOp {
 
 fn root_op(tape: &Tape) -> RootOp {
     match tape.below(10, "op") {
-        0..=4 => RootOp::Put(tape.below(u64::from(KEYS), "key") as u32),
+        0..=4 => RootOp::Put(u32::try_from(tape.below(u64::from(KEYS), "key")).unwrap()),
         5..=7 => RootOp::Commit { same: tape.coin("the root in the same commit") },
         8 => RootOp::Crash { power: tape.coin("power cut") },
         _ => RootOp::CutCommit(tape.int_in(0..=40u32, "cut after")),
