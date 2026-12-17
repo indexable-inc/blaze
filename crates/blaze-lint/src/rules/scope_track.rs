@@ -22,6 +22,7 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
             continue;
         }
         let mut outer_end = None;
+        let mut outer_start = i;
         // Adjacent outer attributes share a single target scan.
         while view.punct(i, b'#') {
             let inner = view.punct(i + 1, b'!');
@@ -31,6 +32,9 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
                 break;
             };
             i = close + 1;
+            if inner {
+                outer_start = i;
+            }
             // Like RootMarks, we have no active cfg set. Leave conditional
             // payloads to policy lints instead of granting a suppression.
             if view.tok(open + 1).is_some_and(|tok| tok.word() == W_CFG_ATTR) {
@@ -85,8 +89,17 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<RuleMask>) using alloc:
                 masks.resize(view.len(), RuleMask::EMPTY);
             }
             while let Some(bit) = bits.pop_first() {
-                let id = bit as usize;
-                let start = i.max(covered[id]);
+                let id = usize::from(bit);
+                // Macro definitions are diagnosed on the attribute itself. A
+                // later allow on the same item covers earlier outer attributes.
+                let from = if !inner && (id == Rule::NoMacrosInBlazeEdition.index()
+                    || id == Rule::ProcMacroFnLike.index())
+                {
+                    outer_start
+                } else {
+                    i
+                };
+                let start = from.max(covered[id]);
                 if start < end {
                     for mask in &mut masks[start..end] {
                         *mask = mask.union(RuleMask::bit(bit));

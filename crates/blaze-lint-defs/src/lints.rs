@@ -752,7 +752,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::incomplete_key_hash_destructure", Deny, "detects rest patterns that omit fields from cache key digests")
         .externally_loaded(),
-    l("blaze::lossy_map_err", Warn, "detects discarded error bindings in `map_err` closures")
+    l("blaze::lossy_map_err", Deny, "detects discarded error bindings in production `map_err` closures")
         .externally_loaded(),
     l("blaze::eager_ok_or_construct", Warn, "detects eager error construction in `Option::ok_or`")
         .externally_loaded(),
@@ -781,5 +781,11 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::unchecked_index_in_prod", Deny, "denies unchecked indexing and slicing in Blaze production code")
         .externally_loaded(),
     l("blaze::forbid_unsafe_by_default", Deny, "denies unsafe code without an explicit opt-in in Blaze editions")
+        .externally_loaded(),
+    l("blaze::no_macros_in_blaze_edition", Deny, "denies `macro_rules!` and procedural macro definitions in Blaze editions")
+        .externally_loaded(),
+    l("blaze::ignored_fallible_result", Deny, "detects production `let _ =` statements that discard a fallible call's result")
+        .externally_loaded(),
+    l("blaze::unused_non_unit_return", Deny, "detects discarded non-unit return values in Blaze production code")
         .externally_loaded(),
 ];

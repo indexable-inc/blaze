@@ -5,7 +5,9 @@ use blaze_ids::bits::BitArray;
 
 use super::{LintId, index::LINT_COUNT};
 
-const WORDS: usize = (LINT_COUNT + 63) / 64;
+// Reserve the 24th word for new registrations. Only registered bits decode to LintId.
+const WORDS: usize = 24;
+const _: () = assert!(LINT_COUNT <= WORDS * 64);
 
 impl LintId {
     /// Decode an external bit index without admitting the last word's padding.
@@ -14,9 +16,9 @@ impl LintId {
     }
 }
 
-/// A set of lints: 8 bytes for every block of 64 registered or declared lints. A test, an
-/// insert or a removal is one load and one bit operation. Its own type, not a [`BitArray`],
-/// for a `Debug` that names its lints.
+/// A set with room for 1,536 lints. A membership test, insertion or removal takes
+/// one load and one bit operation. The wrapper gives [`BitArray`] a `Debug`
+/// implementation that names its lints.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LintSet(BitArray<WORDS>);
 

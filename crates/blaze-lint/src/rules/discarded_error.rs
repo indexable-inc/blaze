@@ -57,7 +57,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::DiscardedError,
     name: "discarded-error",
     lint: "discarded_error",
-    version: 3,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &KINDS,
 };
@@ -129,10 +129,12 @@ const MOST_SCRUTINEE: usize = 64;
 
 /// Fused single-pass entry point called from `Pass::on_word` for words with `WC_MOD_DISCARDED`.
 #[inline]
-pub(crate) fn check_word(v: &View<'_, '_>, i: usize, word_id: u16, brace: Option<usize>, sink: &mut Sink<'_, '_>) {
+pub(crate) fn check_word(
+    v: &View<'_, '_>, i: usize, word_id: u16, brace: Option<usize>, ignored_fallible: bool, sink: &mut Sink<'_, '_>,
+) {
     match word_id {
-        W_OK => ok(v, i, sink),
-        W_LET => let_underscore(v, i, sink),
+        W_OK => ok(v, i, ignored_fallible, sink),
+        W_LET => let_underscore(v, i, ignored_fallible, sink),
         W_UNDERSCORE => bare_underscore(v, i, sink),
         W_ERR => err_wildcard(v, i, brace, sink),
         W_IF => if_let_ok(v, i, sink),
@@ -183,8 +185,18 @@ pub(super) fn callee<'u>(v: &View<'u, '_>, close: usize) -> Option<&'u str> {
 }
 
 /// Whether the call ending at `close` is one whose `Err` is no error.
-pub(super) fn not_an_error(v: &View<'_, '_>, close: usize) -> bool {
-    v.punct(close, b')') && callee(v, close).is_some_and(|name| NOT_ERRORS.contains(&name))
+pub(super) fn not_an_error(v: &View<'_, '_>, mut close: usize) -> bool {
+    // Peel grouping parentheses, never the argument list of an outer call.
+    while v.punct(close, b')') {
+        let Some(open) = v.opening(close) else { return false };
+        if open > 0 && !matches!(v.kind(open - 1), Some(K::P(b'(' | b'[' | b'{' | b'=' | b',' | b';' | b'|')))
+            && !matches!(v.ident(open - 1), Some("return" | "break" | "if" | "while" | "match"))
+        {
+            return callee(v, close).is_some_and(|name| NOT_ERRORS.contains(&name));
+        }
+        close -= 1;
+    }
+    false
 }
 
 /// Jump nested expressions. Only the first condition supplies the scrutinee,
@@ -219,7 +231,7 @@ fn stops_or_errs(v: &View<'_, '_>, mut at: usize) -> bool {
 }
 
 /// `.ok()`, not then `.ok_or(`/`.ok_or_else(`, on a receiver that is not a non-error call.
-fn ok(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
+fn ok(v: &View<'_, '_>, i: usize, ignored_fallible: bool, sink: &mut Sink<'_, '_>) {
     if !(i > 0 && v.punct(i - 1, b'.') && v.punct(i + 1, b'(') && v.punct(i + 2, b')')) {
         return;
     }
@@ -229,11 +241,48 @@ fn ok(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
     if i >= 2 && not_an_error(v, i - 2) {
         return;
     }
+    if ignored_fallible && ends_ignored_call(v, i) {
+        return;
+    }
     sink.report(v.span(i - 1, i + 2), OK);
 }
 
+/// A terminal `.ok()` may already belong to the more specific wildcard
+/// binding rule. Jump argument groups back to the start of this statement.
+fn ends_ignored_call(v: &View<'_, '_>, mut at: usize) -> bool {
+    let after_call = at + 3;
+    let mut end = after_call;
+    while v.punct(end, b')') {
+        let Some(open) = v.opening(end) else { return false };
+        // Only consecutive grouping parentheses can enclose the complete
+        // initializer. In `(tx.send(r.ok()))`, `.ok()` belongs to the argument.
+        if end > after_call && open + 1 != at {
+            return false;
+        }
+        at = open;
+        end += 1;
+    }
+    if !v.punct(end, b';') || end > after_call && (at == 0 || !v.punct(at - 1, b'=')) {
+        return false;
+    }
+    while let Some(prev) = at.checked_sub(1) {
+        if v.punct(prev, b'=') {
+            return prev >= 2 && v.is_ident(prev - 2, "let") && super::ignored_fallible_result::check_at(v, prev - 2);
+        }
+        match v.kind(prev) {
+            Some(K::P(b')' | b']' | b'}')) => {
+                let Some(open) = v.opening(prev) else { return false };
+                at = open;
+            }
+            Some(K::P(b';' | b'(' | b'[' | b'{')) | None => return false,
+            Some(K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other) => at = prev,
+        }
+    }
+    false
+}
+
 /// The `;` that ends the statement whose expression starts at `from`, brackets passed over.
-fn statement_end(v: &View<'_, '_>, from: usize) -> Option<usize> {
+pub(super) fn statement_end(v: &View<'_, '_>, from: usize) -> Option<usize> {
     let mut j = from;
     // Bounded: each turn moves `j` forward, to the last token at most.
     while let Some(k) = v.kind(j) {
@@ -253,24 +302,27 @@ fn statement_end(v: &View<'_, '_>, from: usize) -> Option<usize> {
 
 /// The expression from `from` to the statement's `;` drops a call's value: it ends in `)`, not
 /// in `?`, and is not a non-error call.
-fn report_dropped_call(v: &View<'_, '_>, start: usize, from: usize, sink: &mut Sink<'_, '_>) {
+fn report_dropped_call(v: &View<'_, '_>, start: usize, from: usize, ignored_fallible: bool, sink: &mut Sink<'_, '_>) {
     let Some(end) = statement_end(v, from) else { return };
     let last = end.saturating_sub(1);
     if last < from || !v.punct(last, b')') || not_an_error(v, last) {
+        return;
+    }
+    if ignored_fallible && super::ignored_fallible_result::fallible(v, from, end) {
         return;
     }
     sink.report(v.span(start, last), LET_UNDERSCORE);
 }
 
 /// `=` at `at` is an assignment: not `==` or `=>`.
-fn assigns(v: &View<'_, '_>, at: usize) -> bool {
+pub(super) fn assigns(v: &View<'_, '_>, at: usize) -> bool {
     v.punct(at, b'=') && !v.pair(at, b'=', b'=') && !v.pair(at, b'=', b'>')
 }
 
 /// `let _ = <call>;`.
-fn let_underscore(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
+fn let_underscore(v: &View<'_, '_>, i: usize, ignored_fallible: bool, sink: &mut Sink<'_, '_>) {
     if v.is_ident(i + 1, "_") && assigns(v, i + 2) {
-        report_dropped_call(v, i, i + 3, sink);
+        report_dropped_call(v, i, i + 3, ignored_fallible, sink);
     }
 }
 
@@ -278,7 +330,7 @@ fn let_underscore(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
 fn bare_underscore(v: &View<'_, '_>, i: usize, sink: &mut Sink<'_, '_>) {
     let starts = i == 0 || matches!(v.kind(i - 1), Some(K::P(b';' | b'{' | b'}')));
     if starts && assigns(v, i + 1) {
-        report_dropped_call(v, i, i + 2, sink);
+        report_dropped_call(v, i, i + 2, false, sink);
     }
 }
 
@@ -430,6 +482,8 @@ mod tests {
         none(R, &["fn f() -> Result<u8, E> { r.ok().ok_or(E::Gone) }"]);
         // `ok`'s `not_an_error`: the insertion point is no error.
         none(R, &["fn f() -> Option<usize> { v.binary_search(&k).ok() }"]);
+        none(R, &["fn f() -> Option<usize> { ((v.binary_search(&k))).ok() }"]);
+        assert_eq!(kinds(R, "fn f() { wrap(v.binary_search(&k)).ok(); }"), ["ok"]);
         none(R, &["fn f() { v.binary_search_by::<fn() -> T>(cmp).ok() }"]);
         assert_eq!(kinds(R, "fn f() { a > (x).ok(); b > (y).ok(); }"), ["ok", "ok"]);
         // `exempt: TestBits::ANY`: test code.
@@ -444,6 +498,18 @@ mod tests {
         none(R, &["fn f() -> R { let _ = fs.remove(p)?; Ok(()) }", "fn f() { let _ = pid; }", "fn f() { let _: u8 = g(); }"]);
         // `assigns`: a comparison is no binding.
         none(R, &["fn f() { if x == _ {} }"]);
+    }
+
+    #[test]
+    fn ignored_outer_call_does_not_own_argument_errors() {
+        use crate::{Findings, RuleSet, Unit, lint};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = Findings::new_in(alloc);
+        let rules = RuleSet::only(&[R, Rule::IgnoredFallibleResult]);
+        let text = "fn f() { let _ = (tx.send(r.ok())); let _ = ((s.ok())); }";
+        assert!(lint(&rules, &Unit { text, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+        assert_eq!(out.list.len(), 3);
+        assert_eq!(out.list.iter().filter(|f| f.template.rule() == R && f.range.of(text) == ".ok()").count(), 1);
     }
 
     #[test]

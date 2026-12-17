@@ -85,6 +85,8 @@ pub(crate) mod unordered_map_iter_in_codegen;
 mod unwrap_expect_in_prod;
 mod unchecked_index_in_prod;
 mod forbid_unsafe_by_default;
+mod ignored_fallible_result;
+mod unused_non_unit_return;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -166,7 +168,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &crate::redundant_auto_derive::RULE,
     &silent_store_error_drop::RULE,
     &incomplete_key_hash_destructure::RULE,
-    &lossy_map_err::RULE,
+    &blaze_edition_proc_macro::FN_LIKE,
     &fail_open_budget_break::RULE,
     &bool_state_across_try::RULE,
     &lossy_io_in_digest::RULE,
@@ -183,6 +185,10 @@ pub(crate) const MODULES: &[&Module] = &[
     &unwrap_expect_in_prod::RULE,
     &unchecked_index_in_prod::RULE,
     &forbid_unsafe_by_default::RULE,
+    &blaze_edition_proc_macro::NO_MACROS,
+    &lossy_map_err::RULE,
+    &ignored_fallible_result::RULE,
+    &unused_non_unit_return::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -226,7 +232,7 @@ pub(crate) const fn module(rule: Rule) -> Option<&'static Module> {
     let mut at = 0;
     // Bounded: one turn per module rule.
     while at < MODULES.len() {
-        if MODULES[at].rule as u16 == rule as u16 {
+        if MODULES[at].rule.id() == rule.id() {
             return Some(MODULES[at]);
         }
         at += 1;
@@ -239,7 +245,7 @@ pub(crate) const fn by_template(template: Template) -> Option<&'static Module> {
     let mut at = 0;
     // Bounded: one turn per module rule.
     while at < MODULES.len() {
-        if MODULES[at].template as u16 == template as u16 {
+        if MODULES[at].template.id() == template.id() {
             return Some(MODULES[at]);
         }
         at += 1;
@@ -252,8 +258,8 @@ const _: () = {
     let mut at = 0;
     // Bounded: one turn per module rule.
     while at < MODULES.len() {
-        assert!(at == 0 || (MODULES[at - 1].rule as u16) < MODULES[at].rule as u16, "module rules are in ascending id order");
-        assert!(MODULES[at].template as u16 == TEMPLATE_BASE + MODULES[at].rule as u16, "a module rule's template is its id plus TEMPLATE_BASE");
+        assert!(at == 0 || MODULES[at - 1].rule.id() < MODULES[at].rule.id(), "module rules are in ascending id order");
+        assert!(MODULES[at].template.id() == TEMPLATE_BASE + MODULES[at].rule.id(), "a module rule's template is its id plus TEMPLATE_BASE");
         assert!(!MODULES[at].kinds.is_empty(), "a module rule has a kind");
         at += 1;
     }
@@ -298,17 +304,22 @@ pub(crate) const INHERITED_LOCAL_TRUST: FileMarks = FileMarks(1 << 15);
 
 // Suppressions on a parent item must survive when a nested item becomes its own
 // unit. FileMarks already participates in the child's ScopeKey.
-const SAFETY_SUPPRESSIONS: [Rule; 5] = [
+const SAFETY_SUPPRESSIONS: [Rule; 10] = [
     Rule::BlazeEditionAsCast,
     Rule::UnwrapExpectInProd,
     Rule::UncheckedIndexInProd,
     Rule::ForbidUnsafeByDefault,
     Rule::PreferExpectOverAllow,
+    Rule::ProcMacroFnLike,
+    Rule::NoMacrosInBlazeEdition,
+    Rule::LossyMapErr,
+    Rule::IgnoredFallibleResult,
+    Rule::UnusedNonUnitReturn,
 ];
 const SAFETY_START: usize = 15 - SAFETY_SUPPRESSIONS.len();
 const _: () = {
     assert!(FILE_MARKS.len() <= SAFETY_START, "file marks overlap inherited suppressions");
-    let required = RuleSet::SAFETY_MASK.union(Rule::PreferExpectOverAllow.bit());
+    let required = RuleSet::DEFAULT_DENY_MASK.union(Rule::ProcMacroFnLike.bit());
     let mapped = RuleSet::only(&SAFETY_SUPPRESSIONS).enabled_bits();
     assert!(required.without(mapped).is_empty() && mapped.without(required).is_empty());
 };
@@ -383,7 +394,7 @@ impl<'u, 't> View<'u, 't> {
     #[inline]
     pub(crate) fn str_at(&self, i: usize) -> &'u str {
         match self.toks.get(i) {
-            Some(t) => self.text.get(t.start as usize..t.end as usize).unwrap_or(""),
+            Some(t) => self.text.get(crate::index(t.start)..crate::index(t.end)).unwrap_or(""),
             None => "",
         }
     }
@@ -465,7 +476,7 @@ impl<'u, 't> View<'u, 't> {
             return None;
         }
         let m = *self.match_pos.get(open)?;
-        if m != crate::engine::NO_MATCH_POS { Some(m as usize) } else { None }
+        if m != crate::engine::NO_MATCH_POS { Some(crate::index(m)) } else { None }
     }
 
     /// The bracket that opens the one that closes at `close`, resolved in O(1) from `match_pos`.
@@ -476,7 +487,7 @@ impl<'u, 't> View<'u, 't> {
             return None;
         }
         let m = *self.match_pos.get(close)?;
-        if m != crate::engine::NO_MATCH_POS { Some(m as usize) } else { None }
+        if m != crate::engine::NO_MATCH_POS { Some(crate::index(m)) } else { None }
     }
 
     /// The contents of the plain string literal at `i` (`"text"`), when it holds no escape;
@@ -514,6 +525,11 @@ impl<'u, 't> View<'u, 't> {
         (mark != FileMarks::NONE && self.marked(mark))
             || self.local_allows.get(i).is_some_and(|mask| mask.contains(rule))
     }
+
+    /// A suppressed policy leaves the mandatory language gate responsible for this site.
+    fn macro_policy_at(&self, rules: &RuleSet, i: usize) -> bool {
+        rules.macro_policy(self.scope.blaze_edition) && !self.safety_allowed(i, Rule::NoMacrosInBlazeEdition)
+    }
 }
 
 /// Where a module rule's findings go: candidates of its one template, filtered by test code
@@ -545,7 +561,7 @@ pub(crate) fn record_cost(rules: &RuleSet, scope: Scope, cost: &mut crate::Cost)
         enabled = enabled.without(RuleSet::BLAZE_EDITION_ONLY_MASK);
     }
     while let Some(id) = enabled.pop_first() {
-        let slot = &mut cost.0[id as usize - 1];
+        let slot = &mut cost.0[usize::from(id) - 1];
         *slot = slot.saturating_add(1);
     }
 }
@@ -560,12 +576,12 @@ pub(crate) fn edition_token(
     in_use: bool,
 ) using alloc: Alloc<'_> {
     let Some(tok) = view.tok(i) else { return };
-    let mut sink = Sink { cands, template: Template::BlazeEditionProcMacro, alloc };
-    if tok.k == K::P(b'#') && rules.runs(Rule::BlazeEditionProcMacro) {
-        blaze_edition_proc_macro::check_at(view, &mut sink, i);
-    }
     if tok.in_attr() {
         return;
+    }
+    let mut sink = Sink { cands, template: Template::BlazeEditionProcMacro, alloc };
+    if tok.k == K::P(b'#') && rules.runs(Rule::BlazeEditionProcMacro) && !view.macro_policy_at(rules, i) {
+        blaze_edition_proc_macro::check_at(view, &mut sink, i);
     }
     match view.path_ident(i) {
         Some("mem") if rules.runs(Rule::BlazeEditionForget) => {
@@ -575,7 +591,7 @@ pub(crate) fn edition_token(
         Some("proc_macro") if rules.runs(Rule::BlazeEditionProcMacro) => {
             blaze_edition_proc_macro::check_at(view, &mut sink, i);
         }
-        Some("macro_rules") if rules.runs(Rule::BlazeEditionMacroRules) => {
+        Some("macro_rules") if rules.runs(Rule::BlazeEditionMacroRules) && !view.macro_policy_at(rules, i) => {
             sink.template = Template::BlazeEditionMacroRules;
             blaze_edition_macro_rules::check_at(view, &mut sink, i);
         }
@@ -642,7 +658,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 39] = [
+const STREAM_TEMPLATES: [Template; 43] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -682,9 +698,13 @@ const STREAM_TEMPLATES: [Template; 39] = [
     Template::UnwrapExpectInProd,
     Template::UncheckedIndexInProd,
     Template::ForbidUnsafeByDefault,
+    Template::ProcMacroFnLike,
+    Template::NoMacrosInBlazeEdition,
+    Template::IgnoredFallibleResult,
+    Template::UnusedNonUnitReturn,
 ];
 
-const STREAM_MASK: RuleMask = {
+pub(crate) const STREAM_MASK: RuleMask = {
     let mut mask = RuleMask::EMPTY;
     let mut i = 0;
     while i < STREAM_TEMPLATES.len() {
@@ -745,14 +765,23 @@ pub(crate) struct Stream<'u> {
     transmutes: transmute_lifetime_extend::Stream<'u>,
     scans: Option<nested_linear_scan::Stream<'u>>,
     macro_skip_until: usize,
-    quoted_until: usize,
+    pub(crate) quoted_until: usize,
     state_skip_until: usize,
     attr_skip_until: usize,
 }
 
+// Keep quoting consistent when any of these checks runs alone.
+const QUOTE_READERS: RuleMask = RuleSet::BLAZE_EDITION_ONLY_MASK
+    .union(Rule::ProcMacroDef.bit())
+    .union(Rule::ProcMacroFnLike.bit())
+    .union(Rule::DiscardedError.bit())
+    .union(Rule::SilentStoreErrorDrop.bit())
+    .union(Rule::LossyMapErr.bit())
+    .union(Rule::SwallowedErrorCause.bit());
+
 impl<'u> Stream<'u> {
     pub(crate) const fn enabled(rules: &RuleSet) -> bool {
-        rules.runs_any(STREAM_MASK) || rules.runs(Rule::BlazeEditionAsCast)
+        rules.runs_any(STREAM_MASK.union(QUOTE_READERS))
     }
 
     pub(crate) fn new(saw: u64, enabled: bool) -> Self using alloc: Alloc<'_> {
@@ -830,7 +859,33 @@ impl<'u> Stream<'u> {
         }
         let stage0 = rules.runs(Rule::Stage0UnsupportedStd) && view.scope.statics & crate::allowed::ALLOW_STAGE0 == 0;
         let safety = view.scope.blaze_edition && rules.runs_any(RuleSet::SAFETY_MASK);
-        if i >= self.quoted_until && !tok.in_attr() && (stage0 || safety) {
+        let ignored = rules.runs(Rule::IgnoredFallibleResult);
+        if i >= self.quoted_until && !tok.in_attr() {
+            if (tok.k == K::P(b'#') || view.is_ident(i, "macro_rules")) && view.macro_policy_at(rules, i) {
+                if tok.k == K::P(b'#') {
+                    blaze_edition_proc_macro::check_at(view, &mut self.findings.sink(Template::NoMacrosInBlazeEdition, alloc), i);
+                } else {
+                    blaze_edition_macro_rules::check_at(view, &mut self.findings.sink(Template::NoMacrosInBlazeEdition, alloc), i);
+                }
+            } else if tok.k == K::P(b'#') && rules.runs(Rule::ProcMacroFnLike)
+                && !rules.macro_policy(view.scope.blaze_edition)
+                && !(view.scope.blaze_edition && rules.runs(Rule::BlazeEditionProcMacro))
+                && view.punct(i + 1, b'[') && view.is_ident(i + 2, "proc_macro") && view.punct(i + 3, b']')
+                && !view.safety_allowed(i, Rule::ProcMacroFnLike)
+            {
+                self.findings.sink(Template::ProcMacroFnLike, alloc).report(view.span(i, i + 3), 0);
+            }
+            if safety && i >= self.macro_skip_until && tok.k == K::P(b';') && rules.runs(Rule::UnusedNonUnitReturn)
+                && BlazeEdition::LATEST.is_blaze_safe_by_default()
+            {
+                if let Some(start) = unused_non_unit_return::statement(view, i) {
+                    if !view.safety_allowed(start, Rule::UnusedNonUnitReturn) {
+                        self.findings.sink(Template::UnusedNonUnitReturn, alloc).report(view.span(start, i - 1), 0);
+                    }
+                }
+            }
+        }
+        if i >= self.quoted_until && !tok.in_attr() && (stage0 || ignored || rules.runs_any(QUOTE_READERS)) {
             // Assertions and formatting macros evaluate their arguments. Keep
             // skipping quoted tokens, including stringify! nested inside them.
             if let Some(end) = macro_input_end(view, i) {
@@ -844,6 +899,11 @@ impl<'u> Stream<'u> {
                 self.quoted_until = end + 1;
             } else if stage0 && (tok.after_dot() || tok.after_colons()) && stage0_unsupported_std::is_call(view, i) {
                 self.findings.sink(Template::Stage0UnsupportedStd, alloc).report(view.span(i, i), 0);
+            }
+            if ignored && i >= self.quoted_until && word == crate::sequences::W_LET && tok.k == K::Ident
+                && !view.safety_allowed(i, Rule::IgnoredFallibleResult) && ignored_fallible_result::check_at(view, i)
+            {
+                self.findings.sink(Template::IgnoredFallibleResult, alloc).report(view.span(i, i + 1), 0);
             }
             if safety && i >= self.quoted_until {
                 if word == W_AS && tok.k == K::Ident && rules.runs(Rule::BlazeEditionAsCast)
@@ -1225,7 +1285,7 @@ pub(crate) fn nested_item_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
 pub(crate) fn show<P: blaze_text::Put + ?Sized>(module: &Module, range: &str, args: &[Arg], out: &mut P) {
     use blaze_text::Writes;
     let kind = match args.first() {
-        Some(Arg::Int(at)) => module.kinds.get(*at as usize),
+        Some(Arg::Int(at)) => module.kinds.get(crate::index(*at)),
         Some(Arg::Span(_) | Arg::Text(_)) | None => None,
     };
     out.str("`").str(range).str("`: ").str(kind.map_or("?", |kind| kind.message));
@@ -1238,7 +1298,7 @@ pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
     }
     let module = by_template(template)?;
     match args.first() {
-        Some(Arg::Int(at)) => module.kinds.get(*at as usize).map(|kind| kind.name),
+        Some(Arg::Int(at)) => module.kinds.get(crate::index(*at)).map(|kind| kind.name),
         Some(Arg::Span(_) | Arg::Text(_)) | None => None,
     }
 }

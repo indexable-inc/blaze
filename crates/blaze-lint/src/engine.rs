@@ -37,7 +37,7 @@ use crate::sequences::{
 };
 use crate::{
     Arg, Block, Cost, Finding, Findings, Fix, LintError, Mark, ONLY_OWN, Owner, Rule, RuleSet, Run, Scope, Span,
-    Template, TestBits, Unit, Walk, count,
+    Template, TestBits, Unit, Walk, count, low_u32,
 };
 
 /// The capability vector supports only the shift and swap entries in the vector rename table.
@@ -442,7 +442,7 @@ impl<'a> Scratch<'a> {
             fns: Vec::new(),
             children: Vec::new(),
         };
-        Scratch { alloc, buffers: LinearGuard::new((buffers, alloc), ScratchBuffers::release as fn(_)) }
+        Scratch { alloc, buffers: LinearGuard::new((buffers, alloc), ScratchBuffers::release) }
     }
 
     /// Empties every work buffer while retaining allocated capacities for the next unit.
@@ -627,7 +627,7 @@ fn run<'a>(
         (true, true) => pass.walk::<true, true>(false, wave1),
     }
     crate::rules::record_cost(rules, unit.scope, &mut pass.cost);
-    let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
+    let test_at_end = pass.test_at(low_u32(unit.text.len().saturating_sub(1)));
     let from = count(out.list.len())?;
     with alloc = out.allocator() { pass.emit(out.columns_mut())?; }
     let to = count(out.list.len())?;
@@ -724,7 +724,7 @@ pub(crate) fn run_file_imports<'a>(
 /// The bytes of `unit` outside its holes (holes not yet checked: a bad one only mis-sizes).
 fn own_bytes(unit: &Unit<'_>) -> usize {
     // This reservation estimate precedes validation of potentially overlapping holes.
-    unit.holes.iter().fold(unit.text.len(), |n, h| n.saturating_sub(h.end.saturating_sub(h.start) as usize))
+    unit.holes.iter().fold(unit.text.len(), |n, h| n.saturating_sub(crate::index(h.end.saturating_sub(h.start))))
 }
 
 pub(crate) struct Pass<'u, 's, 'a> {
@@ -876,7 +876,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut at = 0usize;
         let mut st = LexState::new();
         for (index, hole) in holes.iter().enumerate() {
-            let (start, end) = (hole.start as usize, hole.end as usize);
+            let (start, end) = (crate::index(hole.start), crate::index(hole.end));
             let fits = start >= at
                 && end >= start
                 && end <= len
@@ -930,8 +930,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return Ok(());
         };
         let bad = LintError::BadZirUnit { unit: tokens.unit };
-        let file_start = tokens.base.checked_add(from as u32).ok_or(bad)?;
-        let file_end = tokens.base.checked_add(to as u32).ok_or(bad)?;
+        let file_start = tokens.base.checked_add(low_u32(from)).ok_or(bad)?;
+        let file_end = tokens.base.checked_add(low_u32(to)).ok_or(bad)?;
         let skipped = if tokens.ranges.first().is_some_and(|range| range.start < file_start) {
             tokens.ranges.partition_point(|range| range.start < file_start)
         } else {
@@ -950,19 +950,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             let start = range.start - tokens.base;
             let end = range.end - tokens.base;
-            let text = self.text.get(start as usize..end as usize).ok_or(bad)?;
-            if (start as usize) < at {
+            let text = self.text.get(crate::index(start)..crate::index(end)).ok_or(bad)?;
+            if crate::index(start) < at {
                 return Err(bad);
             }
-            self.read_zir_trivia(at, start as usize, st);
+            self.read_zir_trivia(at, crate::index(start), st);
             let kind = word_kind(word);
             if matches!(kind, SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT | SyntaxKind::COMMENT) {
-                self.read_zir_trivia(start as usize, end as usize, st);
+                self.read_zir_trivia(crate::index(start), crate::index(end), st);
             } else if matches!(kind, SyntaxKind::FRONTMATTER | SyntaxKind::SHEBANG)
                 || (text.len() > 1 && kind.is_punct())
             {
                 // Grouped operators like `..=` need individual punctuation spans.
-                self.lex_run(start as usize, end as usize, st);
+                self.lex_run(crate::index(start), crate::index(end), st);
             } else {
                 let k = if kind == SyntaxKind::IDENT && (text.starts_with("r#") || text.starts_with("k#")) {
                     K::Raw
@@ -983,7 +983,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 };
                 self.push_token(k, start, end, st);
             }
-            at = end as usize;
+            at = crate::index(end);
             consumed += 1;
         }
         tokens.words = &tokens.words[consumed..];
@@ -1012,7 +1012,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             return;
         }
-        let mut pos = from as u32;
+        let mut pos = low_u32(from);
         for token in tokenize(&self.text[from..to], FrontmatterAllowed::No, Cpu::BASELINE) {
             let start = pos;
             let end = pos + token.len;
@@ -1036,11 +1036,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let mut trig = 0u64;
         let word = match k {
             K::Ident => {
-                let at = start as usize;
-                let len = (end - start) as usize;
+                let at = crate::index(start);
+                let len = crate::index(end - start);
                 let w = lookup_word_in(self.bytes, at, len);
                 if w != NO_WORD {
-                    trig = WORD_TRIGGERS[w as usize];
+                    trig = WORD_TRIGGERS[usize::from(w)];
                     self.saw |= trig;
                     if (trig & SAW_VEC) != 0 {
                         self.vec_count = self.vec_count.saturating_add(1);
@@ -1050,7 +1050,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             K::Int | K::Float => {
                 if (self.saw & SAW_FMT_MAGIC) == 0 {
-                    let raw = &self.text[start as usize..end as usize];
+                    let raw = &self.text[crate::index(start)..crate::index(end)];
                     if crate::rules::fmt_idiom::is_magic_number_token(k, raw) {
                         self.saw |= SAW_FMT_MAGIC;
                     }
@@ -1099,7 +1099,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             } else if k == K::P(b']') {
                 st.attr_bracket_depth -= 1;
             } else if word == W_ALLOW || word == W_EXPECT
-                || (k == K::Ident && self.text.get(start as usize..end as usize) == Some("allow_unsafe"))
+                || (k == K::Ident && self.text.get(crate::index(start)..crate::index(end)) == Some("allow_unsafe"))
             {
                 self.saw_allow_attr = true;
             }
@@ -1263,7 +1263,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.match_pos.push(NO_MATCH_POS);
         match k {
             K::P(b'(' | b'[' | b'{') => {
-                self.delim_stack.push(tok_idx as u32);
+                self.delim_stack.push(low_u32(tok_idx));
             }
             K::P(close_ch @ (b')' | b']' | b'}')) => {
                 let want_open = match close_ch {
@@ -1272,9 +1272,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     _ => b'{',
                 };
                 if let Some(&open) = self.delim_stack.last() {
-                    if self.toks[open as usize].k == K::P(want_open) {
+                    if self.toks[crate::index(open)].k == K::P(want_open) {
                         self.delim_stack.pop();
-                        self.match_pos[open as usize] = tok_idx as u32;
+                        self.match_pos[crate::index(open)] = low_u32(tok_idx);
                         self.match_pos[tok_idx] = open;
                     }
                 }
@@ -1294,7 +1294,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             0
         };
         st.prev_decl_intro =
-            word != NO_WORD && (WORD_CLASS[word as usize] & WC_DECL_INTRO) != 0;
+            word != NO_WORD && (WORD_CLASS[usize::from(word)] & WC_DECL_INTRO) != 0;
         st.prev_let = word == W_LET;
         st.prev_end = end;
     }
@@ -1317,7 +1317,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 b' ' | b'\n' | b'\r' | b'\t' => i += 1,
                 b'/' => {
                     let end = memchr(b'\n', &self.bytes[i + 2..to]).map_or(to, |nl| i + 2 + nl);
-                    self.line_comment(i as u32, end as u32);
+                    self.line_comment(low_u32(i), low_u32(end));
                     i = if end < to { end + 1 } else { to };
                 }
                 _ => break,
@@ -1339,7 +1339,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     #[inline]
     fn str_of(&self, t: Tok) -> &'u str {
-        &self.text[t.start as usize..t.end as usize]
+        &self.text[crate::index(t.start)..crate::index(t.end)]
     }
 
     #[inline]
@@ -1379,16 +1379,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return None;
         }
         let m = *self.match_pos.get(open)?;
-        if m != NO_MATCH_POS { Some(m as usize) } else { None }
+        if m != NO_MATCH_POS { Some(crate::index(m)) } else { None }
     }
 
     /// The closing `}` token index of the innermost open `{` frame in O(1) via `match_pos`, or
     /// `None` if unclosed / outside any brace frame.
     #[inline]
     pub(crate) fn enclosing_brace_end(&self) -> Option<usize> {
-        let open = self.frames.last()?.open_tok as usize;
+        let open = crate::index(self.frames.last()?.open_tok);
         let m = *self.match_pos.get(open)?;
-        if m != NO_MATCH_POS { Some(m as usize) } else { None }
+        if m != NO_MATCH_POS { Some(crate::index(m)) } else { None }
     }
 
     // ---- lines --------------------------------------------------------------------------
@@ -1406,12 +1406,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Return only lexer-proven comments. Text in raw strings or block comments
     /// cannot justify an unsafe operation, even on a line beginning with `//`.
     fn comment_on_line(&self, start: usize, end: usize) -> Option<&'u str> {
-        let i = self.line_comments.partition_point(|s| (s.start as usize) < start);
+        let i = self.line_comments.partition_point(|s| crate::index(s.start) < start);
         let span = self.line_comments.get(i)?;
-        if span.start as usize >= end {
+        if crate::index(span.start) >= end {
             return None;
         }
-        self.text.get(span.start as usize..span.end as usize)
+        self.text.get(crate::index(span.start)..crate::index(span.end))
     }
 
     /// Sites arrive in token order, so every line and its bounded lookback
@@ -1422,10 +1422,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 return context;
             }
         }
-        let start = self.line_start(pos as usize);
-        let end = self.line_end(pos as usize);
+        let start = self.line_start(crate::index(pos));
+        let end = self.line_end(crate::index(pos));
         let context = self.classify_line(start, end);
-        self.line_cache = Some((Span::new(start as u32, end as u32), context));
+        self.line_cache = Some((Span::new(low_u32(start), low_u32(end)), context));
         context
     }
 
@@ -1554,7 +1554,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if WAVE1 || WAVE2 {
                 let function_end = self.frames.last().and_then(|frame| {
                     if frame.block == Block::Fn {
-                        self.match_pos.get(frame.open_tok as usize).map(|&end| end as usize)
+                        self.match_pos.get(crate::index(frame.open_tok)).map(|&end| crate::index(end))
                     } else {
                         None
                     }
@@ -1562,12 +1562,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 wave1.cap_types = self.cap_types;
                 wave1.token::<WAVE1, WAVE2>(
                     self.text, self.toks, self.match_pos, i, self.in_use, function_end,
-                    self.frames.last().map_or(usize::MAX, |frame| frame.open_tok as usize),
+                    self.frames.last().map_or(usize::MAX, |frame| crate::index(frame.open_tok)),
                 );
             }
             let before = self.cands.len();
             if run_imports {
-                let scope_open = self.frames.last().map(|frame| frame.open_tok as usize);
+                let scope_open = self.frames.last().map(|frame| crate::index(frame.open_tok));
                 self.import_event(i, t, scope_open, &mut imports);
             }
             if top_level_imports {
@@ -1599,7 +1599,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let map_call = run_map_err && t.after_dot() && !t.in_attr()
                 && (t.word() == crate::sequences::W_MAP_ERR || (t.k == K::Raw && self.str_of(t) == "r#map_err"));
             let error_class = if t.k == K::Ident && t.word() != NO_WORD {
-                WORD_CLASS[t.word() as usize]
+                WORD_CLASS[usize::from(t.word())]
             } else if t.k == K::Raw {
                 match self.str_of(t) {
                     "r#Err" => WC_MOD_STORE_DROP | WC_MOD_SWALLOWED_ERROR,
@@ -1631,11 +1631,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if map_errors.active() {
                     map_errors.observe(&view, i, t);
                 }
-                if map_call {
-                    map_errors.check(&view, i, self.rules);
-                }
-                if store_word || err_arm {
-                    let brace = self.frames.last().map(|frame| frame.open_tok as usize);
+                if (store_word || err_arm) && i >= module_stream.quoted_until() {
+                    let brace = self.frames.last().map(|frame| crate::index(frame.open_tok));
                     if store_word {
                         let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };
                         store_bindings.check_word(&view, i, brace, &mut sink);
@@ -1656,8 +1653,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if run_module_stream {
                     module_stream.token(self.rules, &view, self.cands, i, self.in_use);
                 }
-                if run_edition {
-                    crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use);
+                if (map_call || run_edition) && i >= module_stream.quoted_until() {
+                    if map_call {
+                        map_errors.check(&view, i, self.rules);
+                    }
+                    if run_edition {
+                        crate::rules::edition_token(self.rules, &view, self.cands, self.fix_buf, i, self.in_use);
+                    }
                 }
             }
             if run_seqs && i >= seq_skip_until {
@@ -1665,8 +1667,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     match t.k {
                         K::Ident => {
                             let w = t.word();
-                            if (w as usize) < SEQ_WORD_COUNT {
-                                let to = SEQ_DFA.root_of_sym(w as u8);
+                            if usize::from(w) < SEQ_WORD_COUNT {
+                                let to = SEQ_DFA.root_of_sym(w.to_le_bytes()[0]);
                                 if to != 0 {
                                     seq_state = to;
                                     if SEQ_DFA.has_match(to) {
@@ -1873,7 +1875,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     {
                         self.const_depth.get_or_insert(0);
                     }
-                    self.on_word(i, t, &mut handles, mutations.as_ref());
+                    self.on_word(i, t, module_stream.quoted_until(), &mut handles, mutations.as_ref());
                 }
                 K::Raw => self.defining = false,
                 K::Lit => {
@@ -1932,16 +1934,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 ranks[i] = 5 + i;
                 i += 1;
             }
-            ranks[Rule::MutForUniqBorrow as usize] = 0;
-            ranks[Rule::IoRef as usize] = 1;
-            ranks[Rule::UnusedImport as usize] = 2;
-            ranks[Rule::ParallelVecs as usize] = 3;
-            ranks[Rule::LinearInLoop as usize] = 4;
+            ranks[Rule::MutForUniqBorrow.index()] = 0;
+            ranks[Rule::IoRef.index()] = 1;
+            ranks[Rule::UnusedImport.index()] = 2;
+            ranks[Rule::ParallelVecs.index()] = 3;
+            ranks[Rule::LinearInLoop.index()] = 4;
             ranks
         };
         deferred.sort_unstable_by_key(|cand| {
-            let rank = DEFERRED_RANK[cand.template.rule() as usize];
-            (rank, cand.range.start, cand.range.end, cand.template as u16)
+            let rank = DEFERRED_RANK[cand.template.rule().index()];
+            (rank, cand.range.start, cand.range.end, cand.template.id())
         });
         self.cands.extend_from_slice(&deferred);
         deferred.free();
@@ -1999,7 +2001,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         saved_const_depth,
                         block: Block::Other,
                         query: false,
-                        open_tok: open_tok as u32,
+                        open_tok: low_u32(open_tok),
                         saved_battery_bound: self.battery_bound,
                         saved_cap_types: self.cap_types,
                         saved_digest_context: self.scope.has_digest_context,
@@ -2039,7 +2041,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             saved_const_depth,
             block,
             query,
-            open_tok: open_tok as u32,
+            open_tok: low_u32(open_tok),
             saved_battery_bound: self.battery_bound,
             saved_cap_types: self.cap_types,
             saved_digest_context: self.scope.has_digest_context,
@@ -2203,7 +2205,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     fn on_word(
-        &mut self, i: usize, t: Tok,
+        &mut self, i: usize, t: Tok, quoted_until: usize,
         handles: &mut HandleIndex<'u>, mutations: Option<&crate::autofix::Mutations<'u>>,
     ) using alloc: Alloc<'_> {
         if self.rules.runs(Rule::Renamed) {
@@ -2238,7 +2240,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             return;
         }
-        let class = WORD_CLASS[word_id as usize];
+        let class = WORD_CLASS[usize::from(word_id)];
         let was_defining = core::mem::replace(&mut self.defining, class & WC_DEFINING != 0);
         let rules = self.rules;
         if class & WC_DISPATCHED != 0 {
@@ -2584,7 +2586,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 W_SELF => {
                     if let Some(sig) = self.sig.filter(|sig| sig.depth == 1) {
-                        if let Some(fn_rec) = self.fns.get_mut(sig.item as usize) {
+                        if let Some(fn_rec) = self.fns.get_mut(crate::index(sig.item)) {
                             fn_rec.has_self = true;
                         }
                     }
@@ -2728,7 +2730,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_PROC_MACRO | W_PROC_MACRO_DERIVE | W_PROC_MACRO_ATTRIBUTE
-                    if rules.runs(Rule::ProcMacroDef)
+                    if i >= quoted_until && rules.runs(Rule::ProcMacroDef)
+                        && !(word_id == W_PROC_MACRO && rules.runs(Rule::ProcMacroFnLike))
+                        && !rules.macro_policy(self.scope.blaze_edition)
+                        && !(self.scope.blaze_edition && rules.runs(Rule::BlazeEditionProcMacro))
+                        && !self.colons_at(i + 1)
                         && self.back(i, 1).is_some_and(|b| b.k == K::P(b'['))
                         && self.back(i, 2).is_some_and(|b| b.k == K::P(b'#')) =>
                 {
@@ -2817,10 +2823,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
-                let brace = self.frames.last().map(|frame| frame.open_tok as usize);
-                if (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
+                let brace = self.frames.last().map(|frame| crate::index(frame.open_tok));
+                if i >= quoted_until && !t.in_attr() && (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
-                    crate::rules::discarded_error::check_word(&view, i, word_id, brace, &mut sink);
+                    crate::rules::discarded_error::check_word(
+                        &view, i, word_id, brace, rules.runs(Rule::IgnoredFallibleResult), &mut sink,
+                    );
                 }
                 if (class & WC_MOD_HOST_TARGET) != 0
                     && rules.runs(Rule::HostTargetFact)
@@ -2922,7 +2930,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if t.in_attr() {
             return;
         }
-        let pos = t.start as usize;
+        let pos = crate::index(t.start);
         if self.constant_time_attr(i) {
             return;
         }
@@ -2939,8 +2947,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         let Some(close) = self.closing(open) else { return };
         if self.rules.runs(Rule::Allocs) && self.first_on_line(pos) {
-            if let Some(end) = expects_implicit_allocator(&self.text[pos..self.toks[close].end as usize]) {
-                self.push(Template::AllocExpect, t.start, t.start + end as u32, None);
+            if let Some(end) = expects_implicit_allocator(&self.text[pos..crate::index(self.toks[close].end)]) {
+                self.push(Template::AllocExpect, t.start, t.start + low_u32(end), None);
             }
         }
         let Some(flavor) = self.test_attribute(open + 1, close, inner) else { return };
@@ -2949,7 +2957,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         }
         if inner {
-            let end = self.enclosing_brace_end().map_or(self.text.len() as u32, |at| self.toks[at].end);
+            let end = self.enclosing_brace_end().map_or(low_u32(self.text.len()), |at| self.toks[at].end);
             self.push_region(Span::new(t.start, end), flavor);
             return;
         }
@@ -3009,7 +3017,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             j += 1;
         }
-        self.text.len() as u32
+        low_u32(self.text.len())
     }
 
     // ---- casts --------------------------------------------------------------------------
@@ -3255,9 +3263,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let item = if run_rec || self.rules.runs(Rule::Renamed) || run_unproven {
                 let marked = run_rec && self.line_context(t.start).recursion_above != 0;
                 let has_contract = run_unproven && self.fn_has_contract(i);
-                let idx = self.fns.len() as u32;
+                let idx = low_u32(self.fns.len());
                 self.fns.push(FnRec {
-                    at: i as u32,
+                    at: low_u32(i),
                     name: Span::new(n.start, n.end),
                     assoc: self.assoc_now(),
                     has_self: false,
@@ -3911,10 +3919,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match tok.k {
                 K::P(b'<') => {
                     self.delim_stack[i] = pending;
-                    pending = i as u32;
+                    pending = low_u32(i);
                 }
                 K::P(b'>') if pending != NO_MATCH_POS && !self.arrow(i) => {
-                    pending = core::mem::replace(&mut self.delim_stack[pending as usize], i as u32);
+                    pending = core::mem::replace(&mut self.delim_stack[crate::index(pending)], low_u32(i));
                 }
                 K::P(b'(' | b'[' | b'{') => {
                     self.delim_stack[i] = pending;
@@ -3922,7 +3930,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 K::P(b')' | b']' | b'}') => {
                     let open = self.match_pos[i];
-                    pending = if open != NO_MATCH_POS { self.delim_stack[open as usize] } else { NO_MATCH_POS };
+                    pending = if open != NO_MATCH_POS { self.delim_stack[crate::index(open)] } else { NO_MATCH_POS };
                 }
                 K::P(b';') | K::Hole => pending = NO_MATCH_POS,
                 K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
@@ -3931,7 +3939,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     fn closing_angle(&self, open: usize, limit: usize) -> Option<usize> {
-        let close = *self.delim_stack.get(open)? as usize;
+        let close = crate::index(*self.delim_stack.get(open)?);
         (open < close && close < limit).then_some(close)
     }
 
@@ -4070,7 +4078,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// is (bare or `self::` for a free one, `Self::` or `self.` for an associated one).
     fn recursion_name(&mut self, i: usize, t: Tok) {
         let Some(&inner) = self.bodies.last() else { return };
-        let f = self.fns[inner as usize];
+        let f = self.fns[crate::index(inner)];
         if f.recursive || f.name.len() != t.end - t.start || f.name.of(self.text) != self.str_of(t) {
             return;
         }
@@ -4081,7 +4089,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Some(Called::Other) | None => false,
         };
         if recursive {
-            self.fns[inner as usize].recursive = true;
+            self.fns[crate::index(inner)].recursive = true;
             if !f.marked {
                 self.push(Template::Recursion, f.name.start, f.name.end, Some(Arg::Span(Span::new(t.start, t.end))));
             }
@@ -4837,7 +4845,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// True iff the innermost enclosing function carries a `requires`/`ensures` or `where`
     /// refinement contract on its signature.
     fn enclosing_fn_has_contract(&self) -> bool {
-        self.bodies.last().is_some_and(|&idx| self.fns[idx as usize].has_contract)
+        self.bodies.last().is_some_and(|&idx| self.fns[crate::index(idx)].has_contract)
     }
 
     /// Recognizes local outer `#[blaze::proof(<non-empty>)]` and
@@ -5351,8 +5359,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         match t.k {
             K::Ident => {
                 let w = t.word();
-                if (w as usize) < SEQ_WORD_COUNT {
-                    (w as u8, 1)
+                if usize::from(w) < SEQ_WORD_COUNT {
+                    (w.to_le_bytes()[0], 1)
                 } else {
                     (OTHER, 1)
                 }
@@ -5384,11 +5392,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         wave1: &mut crate::wave1::Stream<'_, '_>,
     ) {
         SEQ_DFA.for_each_match(state, |seq| {
-            let row = seq as usize;
+            let row = usize::from(seq);
             if WAVE1 {
                 wave1.sequence(crate::sequences::WAVE1_SEQUENCE_MASK[row], last);
             }
-            let first = last + 1 - SEQ_TOK_LEN[row] as usize;
+            let first = last + 1 - usize::from(SEQ_TOK_LEN[row]);
             let template = SEQS[row].template;
             let covered = first == *std_table_at
                 && matches!(template, Template::ReadHashSeed | Template::HasherDefault);
@@ -5430,11 +5438,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if t.word() == W_USE && !t.in_attr() && !t.after_dot() && !t.after_colons()
                 && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
             {
-                imports.read_use(&self.text[t.end as usize..]);
+                imports.read_use(&self.text[crate::index(t.end)..]);
             } else if read_digest && t.word() == W_EXTERN && !t.in_attr()
                 && self.tok(i + 1).is_some_and(|next| next.word() == W_CRATE)
             {
-                imports.read_extern(&self.text[t.end as usize..]);
+                imports.read_extern(&self.text[crate::index(t.end)..]);
             }
             i = self.closing(i).unwrap_or(i) + 1;
         }
@@ -5493,7 +5501,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let (a, b) = (self.toks[from], self.toks[to]);
         let arg = match seq.arg {
             ArgOf::None => None,
-            ArgOf::Row => Some(Arg::Int(row as u32)),
+            ArgOf::Row => Some(Arg::Int(low_u32(row))),
             ArgOf::FirstToken => {
                 let head = self.toks[first];
                 Some(Arg::Span(Span::new(head.start, head.end)))
@@ -5612,7 +5620,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 Some(name) if !matches!(self.back(i, 3), Some(b) if b.k == K::P(b'.')) => {
                     // The bindings of the innermost open function's body before the call: the
                     // same tokens whether the function is linted alone or in its file.
-                    let body = self.bodies.last().map(|f| self.fns[*f as usize].at as usize);
+                    let body = self.bodies.last().map(|f| crate::index(self.fns[crate::index(*f)].at));
                     body.and_then(|from| handles.owners.get(&(from, name)).copied().flatten())
                 }
                 Some(_) | None => None,
@@ -5645,13 +5653,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.push_cand(Cand {
                     template: Template::RenamedFixed,
                     range: Span::new(t.start, t.end),
-                    arg: Some(Arg::Int(row as u32)),
-                    plan: Plan::Rename { row: row as u32, name: Span::new(t.start, t.end), after },
+                    arg: Some(Arg::Int(low_u32(row))),
+                    plan: Plan::Rename { row: low_u32(row), name: Span::new(t.start, t.end), after },
                 });
             }
             None if ONLY_OWN.contains(&w) => {
                 if let Some(row) = renames.iter().position(|r| r.owner == Owner::Vec && r.old == w) {
-                    self.push(Template::RenamedReport, t.start, t.end, Some(Arg::Int(row as u32)));
+                    self.push(Template::RenamedReport, t.start, t.end, Some(Arg::Int(low_u32(row))));
                 }
             }
             None => {}
@@ -5665,7 +5673,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Some(sig) => sig.fn_at,
             None => {
                 let Some(&body) = self.bodies.last() else { return };
-                self.fns[body as usize].at as usize
+                crate::index(self.fns[crate::index(body)].at)
             }
         };
         let prev = self.back(k, 1);
@@ -5932,7 +5940,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return None;
         }
         let m = *self.match_pos.get(open_idx)?;
-        (m != NO_MATCH_POS).then_some(m as usize)
+        (m != NO_MATCH_POS).then_some(crate::index(m))
     }
 
     /// Parses a magic slice range inside tokens `[from..to)`:
@@ -6022,8 +6030,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match tok.k {
                 K::P(b'(' | b'[' | b'{') => {
                     let close = *self.match_pos.get(j)?;
-                    if close == NO_MATCH_POS || close as usize >= to { return None; }
-                    j = close as usize;
+                    if close == NO_MATCH_POS || crate::index(close) >= to { return None; }
+                    j = crate::index(close);
                     saw_token_in_elem = true;
                 }
                 // A comma in a generic argument list or closure parameter list
@@ -6321,7 +6329,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return None;
         }
         let m = *self.match_pos.get(close_idx)?;
-        (m != NO_MATCH_POS).then_some(m as usize)
+        (m != NO_MATCH_POS).then_some(crate::index(m))
     }
 
     /// True if tokens inside `[from..to)` contain a top-level boolean comparison/logical operator
@@ -6338,8 +6346,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match tok.k {
                 K::P(b'(' | b'[' | b'{') => {
                     let Some(&close) = self.match_pos.get(j) else { return false };
-                    if close == NO_MATCH_POS || close as usize >= to { return false; }
-                    j = close as usize;
+                    if close == NO_MATCH_POS || crate::index(close) >= to { return false; }
+                    j = crate::index(close);
                 }
                 K::P(b'<') => {
                     // Distinguish comparison `<` from turbofish `::<` (preceded by `::`) and `<<`.
@@ -6759,7 +6767,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// allocs.rs's `keeps`: a line comment with `// alloc: <reason>`, the reason not empty.
     fn alloc_comment(&mut self, start: u32, end: u32) {
-        let comment = &self.text[start as usize..end as usize];
+        let comment = &self.text[crate::index(start)..crate::index(end)];
         let mut rest = comment;
         // Bounded: each turn moves past one `//`.
         while let Some(at) = rest.find("//") {
@@ -6795,7 +6803,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match c.plan {
                 Plan::None => {}
                 Plan::Rename { row, name, after } => {
-                    let rename = renames[row as usize];
+                    let rename = renames[crate::index(row)];
                     let edits_from = count(out.edits.len())?;
                     out.push_edit(name, rename.new)?;
                     if after != u32::MAX {
@@ -7073,7 +7081,7 @@ fn is_ignorable_gap(bytes: &[u8]) -> bool {
                 continue;
             }
             let non_ws = !ws & ALL_HIGH;
-            i += (non_ws.trailing_zeros() >> 3) as usize;
+            i += crate::index(non_ws.trailing_zeros() >> 3);
             break;
         }
         if i >= len {

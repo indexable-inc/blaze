@@ -10,17 +10,17 @@ use crate::{Arg, Finding, Findings, RuleSet, Template};
 pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Findings<'_>, finding: &Finding, out: &mut P) {
     let args = findings.args_of(finding);
     let span = |at: usize| match args.get(at) {
-        Some(Arg::Span(span)) if span.end as usize <= item.len() && span.start <= span.end => Some(span.of(item)),
+        Some(Arg::Span(span)) if crate::index(span.end) <= item.len() && span.start <= span.end => Some(span.of(item)),
         Some(Arg::Span(_) | Arg::Int(_) | Arg::Text(_)) | None => None,
     };
     let row = |at: usize| match args.get(at) {
-        Some(Arg::Int(row)) => rules.renames().get(*row as usize),
+        Some(Arg::Int(row)) => rules.renames().get(crate::index(*row)),
         Some(Arg::Span(_) | Arg::Text(_)) | None => None,
     };
     let range = finding.range.of(item);
     // A sequence's row: what to write instead of it.
     let instead = || match args.first() {
-        Some(Arg::Int(row)) => crate::sequences::SEQS.get(*row as usize).map_or("?", |seq| seq.instead),
+        Some(Arg::Int(row)) => crate::sequences::SEQS.get(crate::index(*row)).map_or("?", |seq| seq.instead),
         Some(Arg::Span(_) | Arg::Text(_)) | None => "?",
     };
     match finding.template {
@@ -385,7 +385,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         }
         Template::PreferBstdBattery => match args.first() {
             Some(Arg::Int(idx)) => {
-                match blaze_lint_defs::batteries::BATTERY_REPLACEMENTS.get(*idx as usize) {
+                match blaze_lint_defs::batteries::BATTERY_REPLACEMENTS.get(crate::index(*idx)) {
                     Some(b) => {
                         out.str("third-party crate `")
                             .str(b.external_crate)
@@ -434,7 +434,8 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         | Template::UncheckedAlignRound | Template::BrandedAllocNew | Template::UncheckedSliceCopyCast
         | Template::UncheckedSymbolUnderscoreStrip | Template::TransmuteLifetimeExtend | Template::UncheckedNanPartialCmpSort
         | Template::UnboundedWithCapacity | Template::Stage0UnsupportedStd | Template::UnorderedMapIterInCodegen
-        | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault => match crate::rules::by_template(finding.template) {
+        | Template::UnwrapExpectInProd | Template::UncheckedIndexInProd | Template::ForbidUnsafeByDefault
+        | Template::ProcMacroFnLike | Template::NoMacrosInBlazeEdition | Template::IgnoredFallibleResult | Template::UnusedNonUnitReturn => match crate::rules::by_template(finding.template) {
             Some(module) => crate::rules::show(module, range, args, out),
             None => {
                 out.str("`").str(range).str("`");

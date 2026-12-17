@@ -55,6 +55,11 @@ impl<'u> Stream<'u> {
         self.modules.as_ref().map_or(0, |modules| modules.symbols.bits(i))
     }
 
+    /// Share the token stream's distinction between quoted and evaluated macro arguments.
+    pub(crate) fn quoted_until(&self) -> usize {
+        self.modules.as_ref().map_or(0, |modules| modules.quoted_until)
+    }
+
     pub(crate) fn token(&mut self, set: &RuleSet, v: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize, in_use: bool)
     using alloc: Alloc<'_> {
         if let Some(modules) = &mut self.modules {

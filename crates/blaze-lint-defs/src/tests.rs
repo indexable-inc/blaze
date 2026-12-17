@@ -69,11 +69,11 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 356);
-    assert_eq!(index::LINT_COUNT, 1469);
-    assert_eq!(core::mem::size_of::<LintSet>(), 23 * 8);
+    assert_eq!(blaze_lints().len(), 359);
+    assert_eq!(index::LINT_COUNT, 1472);
+    assert_eq!(core::mem::size_of::<LintSet>(), 24 * 8);
     assert_eq!(blaze_phf::slots(index::LINT_COUNT), 4096);
-    assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 368);
+    assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 369);
     assert_eq!(groups().len(), 32);
     assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
@@ -88,7 +88,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ["blaze::const_impure", "blaze::dead", "blaze::test_only", "blaze::cfg_only", "blaze::vecreport"]
     );
     let general = group("blaze::general").expect("blaze's general group");
-    assert_eq!(general.lints.len(), 129);
+    assert_eq!(general.lints.len(), 130);
     let internal = group("blaze::internal").expect("blaze's internal group");
     let pedantic = group("blaze::pedantic_perf").expect("blaze's pedantic_perf group");
     let edition = group("blaze::edition").expect("blaze's edition group");
@@ -130,6 +130,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ("blaze::unwrap_expect_in_prod", false),
         ("blaze::unchecked_index_in_prod", false),
         ("blaze::forbid_unsafe_by_default", false),
+        ("blaze::no_macros_in_blaze_edition", false),
+        ("blaze::unused_non_unit_return", false),
         ("blaze::redundant_auto_derive", true),
     ];
     assert_eq!(edition.lints.len(), warns.len());
@@ -144,6 +146,10 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::unwrap_expect_in_prod",
         "blaze::unchecked_index_in_prod",
         "blaze::forbid_unsafe_by_default",
+        "blaze::no_macros_in_blaze_edition",
+        "blaze::lossy_map_err",
+        "blaze::ignored_fallible_result",
+        "blaze::unused_non_unit_return",
         "blaze::checkfree",
         "blaze::nopanic",
         "blaze::noalloc",
@@ -1070,6 +1076,7 @@ fn bit_index_cannot_forge_an_unregistered_lint_id() {
     let last = LintId::from_bit(index::LINT_COUNT - 1).expect("last registered bit");
     assert_eq!(last.lint().id(), last);
     assert_eq!(LintId::from_bit(index::LINT_COUNT), None);
+    assert_eq!(LintId::from_bit(1535), None);
     assert_eq!(LintId::from_bit(usize::MAX), None);
 }
 
@@ -1232,7 +1239,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
 
 #[test]
 fn correctness_lint_ids_round_trip_through_the_store() {
-    const IDS: [LintId; 17] = [
+    const IDS: [LintId; 21] = [
         LintId::named("blaze::fail_open_budget_break"),
         LintId::named("blaze::bool_state_across_try"),
         LintId::named("blaze::lossy_io_in_digest"),
@@ -1250,6 +1257,10 @@ fn correctness_lint_ids_round_trip_through_the_store() {
         LintId::named("blaze::unwrap_expect_in_prod"),
         LintId::named("blaze::unchecked_index_in_prod"),
         LintId::named("blaze::forbid_unsafe_by_default"),
+        LintId::named("blaze::no_macros_in_blaze_edition"),
+        LintId::named("blaze::lossy_map_err"),
+        LintId::named("blaze::ignored_fallible_result"),
+        LintId::named("blaze::unused_non_unit_return"),
     ];
     let store = Store::default();
     for id in IDS {

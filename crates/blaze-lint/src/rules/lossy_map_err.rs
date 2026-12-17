@@ -1,5 +1,5 @@
-//! Both cause-loss rules share one token walk. The deny owns untyped and
-//! named parameters. Advice covers typed underscores and standalone use.
+//! Both cause-loss rules share one token walk. Give underscore parameters to
+//! lossy_map_err before suppression so the other rule cannot re-report them.
 
 use blaze_hash::cap::Map;
 use blaze_own::{Alloc, cap::Vec};
@@ -13,11 +13,11 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyMapErr,
     name: "lossy-map-err",
     lint: "lossy_map_err",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "map-err",
-        message: "map_err discards the cause: propagate the error or attach it to the replacement",
+        message: "map_err discards the cause: attach it to the replacement or propagate it with ErrA | ErrB",
     }],
 };
 
@@ -65,27 +65,44 @@ impl<'u> Bindings<'u> {
     }
 
     pub(crate) fn check(&mut self, v: &View<'u, '_>, i: usize, rules: &RuleSet) using alloc: Alloc<'_> {
-        if i < 2 || !v.punct(i + 1, b'(') {
+        if i < 2 {
             return;
         }
-        let pipe = i + 2 + usize::from(v.is_ident(i + 2, "move"));
+        let mut open = i + 1;
+        if v.colons(open) && v.punct(open + 2, b'<') {
+            let Some(last) = super::scope_track::matching_angle_close(v, open + 2) else { return };
+            open = last + 1;
+        }
+        if !v.punct(open, b'(') {
+            return;
+        }
+        let Some(close) = v.closing(open) else { return };
+        let mut start = open + 1;
+        let mut end = close - usize::from(v.punct(close - 1, b','));
+        // Parentheses around the entire closure preserve its parameter.
+        while start < end && v.punct(start, b'(') && v.closing(start) == Some(end - 1) {
+            start += 1;
+            end -= 1;
+        }
+        let pipe = start + usize::from(v.is_ident(start, "move"));
         if !v.punct(pipe, b'|') {
             return;
         }
         let param = pipe + 1 + usize::from(v.is_ident(pipe + 1, "mut"));
         let Some(name) = v.path_ident(param) else { return };
         let typed = v.punct(param + 1, b':') && !v.colons(param + 1);
-        let template = if rules.runs(Rule::SwallowedErrorCause) && (!typed || !name.starts_with('_')) {
-            Template::SwallowedErrorCause
-        } else if rules.runs(Rule::LossyMapErr) && name.starts_with('_') {
+        let template = if rules.runs(Rule::LossyMapErr) && name.starts_with('_') {
+            if v.safety_allowed(i, Rule::LossyMapErr) {
+                return;
+            }
             Template::LossyMapErr
+        } else if rules.runs(Rule::SwallowedErrorCause) && (!typed || !name.starts_with('_')) {
+            Template::SwallowedErrorCause
         } else {
             return;
         };
-        let Some(close) = v.closing(i + 1) else { return };
-        let Some(body) = body_start(v, param + 1, close) else { return };
-        let end = close - usize::from(v.punct(close - 1, b','));
-        if body >= end || not_an_error(v, i - 2) || intentional(v, body, end, template == Template::LossyMapErr) {
+        let Some(body) = body_start(v, param + 1, end) else { return };
+        if body >= end || not_an_error(v, i - 2) || diverges(v, body, end) {
             return;
         }
         self.track(name, v.span(param, param), template, 0, body, close);
@@ -222,30 +239,51 @@ fn body_start(v: &View<'_, '_>, mut at: usize, close: usize) -> Option<usize> {
     if v.punct(at, b',') {
         at += 1;
     }
-    (at < close && v.punct(at, b'|')).then_some(at + 1)
+    if at >= close || !v.punct(at, b'|') {
+        return None;
+    }
+    at += 1;
+    // An explicit return type requires a block. References in the type
+    // are not reads of the error binding.
+    if v.pair(at, b'-', b'>') {
+        let block = v.opening(close - 1)?;
+        return (block > at + 2 && v.punct(block, b'{')).then_some(block);
+    }
+    Some(at)
 }
 
-fn intentional(v: &View<'_, '_>, mut at: usize, mut end: usize, skip_unit: bool) -> bool {
-    if skip_unit && v.pair(at, b'-', b'>') && v.punct(at + 2, b'(') && v.punct(at + 3, b')') {
-        return true;
-    }
-    // Peel only groups enclosing the entire result. In particular, () followed
-    // by a method call is not a unit mapping.
+fn diverges(v: &View<'_, '_>, mut at: usize, mut end: usize) -> bool {
+    // Peel only groups enclosing the entire result.
     while at < end && (v.punct(at, b'{') || v.punct(at, b'(')) && v.closing(at) == Some(end - 1) {
-        if skip_unit && v.punct(at, b'{') && v.punct(end - 2, b';') && !v.is_ident(at + 1, "return") {
-            return true;
-        }
         at += 1;
         end -= 1;
     }
-    (skip_unit && at == end) || (matches!(v.ident(at), Some("panic" | "unreachable" | "todo" | "unimplemented"))
-        && v.punct(at + 1, b'!'))
+    matches!(v.ident(at), Some("panic" | "unreachable" | "todo" | "unimplemented"))
+        && v.punct(at + 1, b'!')
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{FILE, found, none};
     use crate::Rule;
+
+    #[test]
+    fn grouped_and_generic_map_err_closures() {
+        let rule = Rule::LossyMapErr;
+        for src in [
+            "fn f() { x.map_err::<E, _>(|_| E::Bad) }",
+            "fn f() { x.map_err((move |_| E::Bad),) }",
+            "fn f() { x.map_err::<E<A>, _>((|_| -> E<A> { E::Bad })) }",
+        ] {
+            assert_eq!(found(rule, src, FILE), [("map-err", "_")]);
+        }
+        none(rule, &[
+            "fn f() { x.map_err::<E, _>(|_e| E::Io(_e)) }",
+            "fn f() { (xs.binary_search(k)).map_err(|_| E::Missing) }",
+            "fn f() { x.map_err(|_| -> E { panic!() }) }",
+            "fn f() { x.map_err((|_e| -> E { E::Io(_e) })) }",
+        ]);
+    }
 
     #[test]
     fn typed_named_parameters_are_checked_for_cause_loss() {
