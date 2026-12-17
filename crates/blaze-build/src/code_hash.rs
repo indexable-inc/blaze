@@ -312,15 +312,18 @@ mod tests {
     fn commits_to_implementation_and_ground_call_boundary() {
         let heap = blaze_own::testing::heap();
         let tys = PTys::flat(NODES, &[PTy(6)]);
-        let hash = |root, code| hash_fn_code(&Mock(code), tys, root, heap.alloc()).unwrap();
+        let hash = |root, code| match hash_fn_code(&Mock(code), tys, root, heap.alloc()) {
+            Ok(digest) => digest,
+            Err(err) => panic!("hashing fixture failed: {err:?}"),
+        };
         let initial = hash(ITEM, CODE);
         assert_eq!(initial, hash(ITEM, CODE));
         // An unrelated type and a different interning order must not enter the digest.
         let reordered = [PNode::Char, PNode::Bool, PNode::Uint(UintTy::U32), NODES[2]];
         let moved = Mock(FnCode { params: &[PTy(2)], ..CODE });
         assert_eq!(
-            initial,
-            hash_fn_code(&moved, PTys::flat(&reordered, &[]), PTy(3), heap.alloc()).unwrap(),
+            Ok(initial),
+            hash_fn_code(&moved, PTys::flat(&reordered, &[]), PTy(3), heap.alloc()),
         );
         assert_ne!(initial, hash(CLOSURE, CODE));
         assert_ne!(initial, hash(ITEM, FnCode { body_hash: [2; 32], ..CODE }));

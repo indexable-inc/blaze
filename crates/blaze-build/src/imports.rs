@@ -206,11 +206,12 @@ mod tests {
         let spelling = |n: u8| [b'a' + (n >> 4), b'a' + (n & 15)];
         for n in (0..=255u8).rev() {
             let bytes = spelling(n);
-            assert_eq!(i.intern(core::str::from_utf8(&bytes).unwrap()), Ok(SymbolId(u32::from(255 - n))));
+            let Ok(name) = core::str::from_utf8(&bytes) else { panic!("invalid spelling for {n}") };
+            assert_eq!(i.intern(name), Ok(SymbolId(u32::from(255 - n))));
         }
         for n in 0..=255u8 {
             let bytes = spelling(n);
-            let name = core::str::from_utf8(&bytes).unwrap();
+            let Ok(name) = core::str::from_utf8(&bytes) else { panic!("invalid spelling for {n}") };
             let id = SymbolId(u32::from(255 - n));
             assert_eq!(i.name(id), name);
             assert_eq!(i.intern(name), Ok(id));
@@ -224,12 +225,12 @@ mod tests {
     fn each_name_is_one_symbol_resolved_once() {
         let h = heap();
         let mut i = Imports::new_in(h.alloc());
-        let write = i.intern("write").unwrap();
-        let exit = i.intern("exit").unwrap();
+        let Ok(write) = i.intern("write") else { panic!("failed to intern write") };
+        let Ok(exit) = i.intern("exit") else { panic!("failed to intern exit") };
         assert_eq!(i.intern("write"), Ok(write), "a name named twice is one symbol");
         assert_eq!((write, exit, i.len()), (SymbolId(0), SymbolId(1), 2));
         let asked = Cell::new(0);
-        let r = i
+        let r = match i
             .resolve(
                 |n| {
                     asked.set(asked.get() + 1);
@@ -241,9 +242,12 @@ mod tests {
                 },
                 h.alloc(),
             )
-            .unwrap();
+        {
+            Ok(resolved) => resolved,
+            Err(err) => panic!("symbol resolution failed: {err:?}"),
+        };
         assert_eq!((r.get(write), r.get(exit), asked.get()), (0x1000, 0x2000, 2), "one lookup per symbol");
-        let symbol = i.intern("café").unwrap();
+        let Ok(symbol) = i.intern("café") else { panic!("failed to intern café") };
         assert_eq!(i.name(symbol), "café");
         assert_eq!(i.intern("café"), Ok(symbol));
         assert_eq!(i.intern(""), Err(BadName::Empty));
@@ -255,7 +259,9 @@ mod tests {
         let h = heap();
         let mut i = Imports::new_in(h.alloc());
         for n in ["write", "blaze_absent_one", "blaze_absent_two"] {
-            i.intern(n).unwrap();
+            if let Err(err) = i.intern(n) {
+                panic!("failed to intern {n}: {err:?}");
+            }
         }
         let Err(ResolveError::Absent(e)) = i.resolve(|n| (n == "write").then_some(8), h.alloc()) else { panic!("resolved") };
         assert_eq!(e, Absent { name: "blaze_absent_one", others: 1 });

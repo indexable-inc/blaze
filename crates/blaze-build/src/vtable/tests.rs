@@ -35,7 +35,11 @@ const C: ItemKey = ItemKey(0x40);
 
 #[test]
 fn relocation_limits_count_header_bytes_before_allocation() {
-    let limit = idx(u32::MAX).min(usize::try_from(isize::MAX).unwrap()) / 8;
+    let max_size = match usize::try_from(isize::MAX) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let limit = idx(u32::MAX).min(max_size) / 8;
     for header in [HEADER_WORDS, super::WITNESS_HEADER_WORDS] {
         let body = limit - idx(header);
         assert_eq!(super::table_bytes(body, header), Ok(limit * 8));
@@ -53,7 +57,10 @@ fn repeated_supers_keep_first_visit_order_across_index_growth() {
         supers: if t == C { supers.as_slice() } else { &[] },
         tys: PTys::EMPTY, methods: &[], shape: id("empty"),
     });
-    let shape = Shape::of(C, facts, alloc).unwrap();
+    let shape = match Shape::of(C, facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
     assert_eq!(&shape.prefix[..], &[ItemKey(100), C]);
     assert_eq!(shape.words.len(), 99);
     for (i, w) in shape.words.iter().enumerate() {
@@ -138,7 +145,10 @@ fn super_word(trait_: ItemKey) -> Word {
 fn the_shape_follows_the_traits_text() {
     let alloc = blaze_own::testing::heap().alloc();
     let f = Fixture::new(false);
-    let s = Shape::of(C, |t| f.facts(t), alloc).unwrap();
+    let s = match Shape::of(C, |t| f.facts(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
     assert_eq!(items(&s.words), [method(Z, 0x11), method(A, 0x21), method(B, 0x31), super_word(B), method(C, 0x41)]);
     assert_eq!(s.words[4], method(C, 0x41), "the principal's own methods are at its whole argument list");
     assert_eq!((s.slot(ItemKey(0x11)), s.slot(ItemKey(0x21)), s.slot(ItemKey(0x31)), s.slot(ItemKey(0x41))), (Some(0), Some(1), Some(2), Some(4)));
@@ -147,7 +157,10 @@ fn the_shape_follows_the_traits_text() {
     assert_eq!(s.upcast(B), Some(Upcast::Load(3)), "B is off the first chain: one load");
     assert_eq!(s.upcast(ItemKey(0x99)), None);
     // `A`'s own table is a prefix of `C`'s: an upcast keeps the pointer.
-    let sa = Shape::of(A, |t| f.facts(t), alloc).unwrap();
+    let sa = match Shape::of(A, |t| f.facts(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
     assert_eq!(items(&s.words[..sa.words.len()]), items(&sa.words));
     assert!(Shape::of(ItemKey(0x99), |t| f.facts(t), alloc).is_err(), "a trait with no facts is refused by name");
 }
@@ -160,11 +173,19 @@ fn the_shape_follows_the_traits_text() {
 fn the_record_is_bytes_and_relocations_and_its_key_covers_the_shape() {
     let alloc = blaze_own::testing::heap().alloc();
     let f = Fixture::new(false);
-    let s = Shape::of(C, |t| f.facts(t), alloc).unwrap();
+    let s = match Shape::of(C, |t| f.facts(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
     let mut g = PortableTys::new_in(alloc);
-    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-    let alone = g.intern_list(&[u32_]).unwrap();
-    let build = |g: &mut PortableTys<'_>, drop: Option<Instance>| Vtable::build(&s, u32_, &[], 4, 4, drop, None, g, &NoFacts, alloc, alloc).unwrap();
+    let Ok(u32_) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("failed to intern u32_") };
+    let Ok(alone) = g.intern_list(&[u32_]) else { panic!("failed to intern alone") };
+    let build = |g: &mut PortableTys<'_>, drop: Option<Instance>| {
+        match Vtable::build(&s, u32_, &[], 4, 4, drop, None, g, &NoFacts, alloc, alloc) {
+            Ok(table) => table,
+            Err(err) => panic!("building vtable: {err:?}"),
+        }
+    };
     let t1 = build(&mut g, None);
     let t2 = build(&mut g, None);
     assert_eq!(t1.bytes.len(), 8 * (idx(HEADER_WORDS) + 5));
@@ -183,18 +204,33 @@ fn the_record_is_bytes_and_relocations_and_its_key_covers_the_shape() {
     assert_eq!(t3.relocs[0], (0, VtableTarget::Fn(glue)), "drop glue at word 0");
     assert_eq!(&t3.bytes[..], &t1.bytes[..], "the glue is a relocation, not bytes");
 
-    let key = |g: &mut PortableTys<'_>, f: &Fixture, t| vtable_key(u32_, t, &[], f.facts(t).unwrap().shape, g, alloc).unwrap();
+    let key = |g: &mut PortableTys<'_>, f: &Fixture, t| {
+        let Some(facts) = f.facts(t) else { panic!("missing trait facts for {t:?}") };
+        match vtable_key(u32_, t, &[], facts.shape, g, alloc) {
+            Ok(key) => key,
+            Err(err) => panic!("computing vtable key: {err:?}"),
+        }
+    };
     let (kc, kb) = (key(&mut g, &f, C), key(&mut g, &f, B));
     assert_eq!(kc, key(&mut g, &f, C), "one pair, one key");
     assert_ne!(kc, kb);
     let f2 = Fixture::new(true);
-    let s2 = Shape::of(C, |t| f2.facts(t), alloc).unwrap();
+    let s2 = match Shape::of(C, |t| f2.facts(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
     assert_eq!(&s2.words[..5], &s.words[..], "an appended method only adds a word at the end");
     assert_eq!(s2.words.len(), 6);
     assert_ne!(key(&mut g, &f2, C), kc, "C's tables change key");
     assert_eq!(key(&mut g, &f2, B), kb, "B's tables do not");
-    let sb = Shape::of(B, |t| f.facts(t), alloc).unwrap();
-    let sb2 = Shape::of(B, |t| f2.facts(t), alloc).unwrap();
+    let sb = match Shape::of(B, |t| f.facts(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let sb2 = match Shape::of(B, |t| f2.facts(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
     assert_eq!(&sb.words[..], &sb2.words[..]);
 }
 
@@ -250,15 +286,21 @@ fn fn_facts(t: ItemKey) -> Option<ObjectTrait<'static>> {
 #[test]
 fn a_generic_supertrait_is_laid_out_at_the_principals_arguments() {
     let alloc = blaze_own::testing::heap().alloc();
-    let s = Shape::of(FN, fn_facts, alloc).expect("Fn_'s shape");
+    let s = match Shape::of(FN, fn_facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Fn_'s shape: {err:?}"),
+    };
     assert_eq!(items(&s.words), [method(MUT, 0x61), method(FN, 0x71)]);
     assert_eq!(&s.prefix[..], &[ONCE, MUT, FN], "the whole tree is the first chain");
     assert_eq!((s.upcast(MUT), s.upcast(ONCE)), (Some(Upcast::Prefix), Some(Upcast::Prefix)));
     let mut g = PortableTys::new_in(alloc);
-    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let at_args = g.intern_list(&[u32_, u64_]).unwrap();
-    let table = Vtable::build(&s, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Fn_'s table at (u32, u64)");
+    let Ok(u32_) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("failed to intern u32_") };
+    let Ok(u64_) = g.intern(PNode::Uint(UintTy::U64)) else { panic!("failed to intern u64_") };
+    let Ok(at_args) = g.intern_list(&[u32_, u64_]) else { panic!("failed to intern at_args") };
+    let table = match Vtable::build(&s, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Fn_'s table at (u32, u64): {err:?}"),
+    };
     let relocs: Vec<(u32, VtableTarget)> = table.relocs.iter().copied().collect();
     let shown: Vec<String> = relocs
         .iter()
@@ -273,13 +315,19 @@ fn a_generic_supertrait_is_laid_out_at_the_principals_arguments() {
 
     assert_eq!(Shape::of(TWICE, fn_facts, alloc).err(), Some(VtableError::TwiceAtOtherArgs(MUT)));
     // `Off<P>: Plain + Mut<P>`: `Once<P>` and `Mut<P>` are off the first chain, each carrying `[P]`.
-    let off = Shape::of(OFF, fn_facts, alloc).expect("Off's shape");
+    let off = match Shape::of(OFF, fn_facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Off's shape: {err:?}"),
+    };
     assert_eq!(off.upcast(PLAIN), Some(Upcast::Prefix));
     assert_eq!(off.upcast(ONCE), Some(Upcast::Load(1)));
     assert_eq!(off.upcast(MUT), Some(Upcast::Load(3)));
-    let off_table = Vtable::build(&off, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Off's table");
-    let just_u64 = g.intern_list(&[u64_]).unwrap();
-    let just_u32 = g.intern_list(&[u32_]).unwrap();
+    let off_table = match Vtable::build(&off, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Off's table: {err:?}"),
+    };
+    let Ok(just_u64) = g.intern_list(&[u64_]) else { panic!("failed to intern just_u64") };
+    let Ok(just_u32) = g.intern_list(&[u32_]) else { panic!("failed to intern just_u32") };
     assert_eq!(
         &off_table.relocs[..],
         &[
@@ -319,32 +367,32 @@ fn concrete_compound_and_transitive_supertrait_args() {
     const OPT_ADT: ItemKey = ItemKey(0x900);
 
     let mut tys_buf = PortableTys::new_in(alloc);
-    let u8_ = tys_buf.intern(PNode::Uint(UintTy::U8)).unwrap();
-    let slice_u8 = tys_buf.intern(PNode::Slice(u8_)).unwrap();
-    let list_slice_u8 = tys_buf.intern_list(&[slice_u8]).unwrap();
+    let Ok(u8_) = tys_buf.intern(PNode::Uint(UintTy::U8)) else { panic!("failed to intern u8_") };
+    let Ok(slice_u8) = tys_buf.intern(PNode::Slice(u8_)) else { panic!("failed to intern slice_u8") };
+    let Ok(list_slice_u8) = tys_buf.intern_list(&[slice_u8]) else { panic!("failed to intern list_slice_u8") };
 
     let mut tys_sub = PortableTys::new_in(alloc);
-    let p1_sub = tys_sub.intern(PNode::Param(1)).unwrap();
-    let p1_list = tys_sub.intern_list(&[p1_sub]).unwrap();
-    let opt_p1 = tys_sub.intern(PNode::Adt(OPT_ADT, p1_list)).unwrap();
-    let list_opt_p1 = tys_sub.intern_list(&[opt_p1]).unwrap();
+    let Ok(p1_sub) = tys_sub.intern(PNode::Param(1)) else { panic!("failed to intern p1_sub") };
+    let Ok(p1_list) = tys_sub.intern_list(&[p1_sub]) else { panic!("failed to intern p1_list") };
+    let Ok(opt_p1) = tys_sub.intern(PNode::Adt(OPT_ADT, p1_list)) else { panic!("failed to intern opt_p1") };
+    let Ok(list_opt_p1) = tys_sub.intern_list(&[opt_p1]) else { panic!("failed to intern list_opt_p1") };
 
     let mut tys_mid = PortableTys::new_in(alloc);
-    let p1_mid = tys_mid.intern(PNode::Param(1)).unwrap();
-    let ref_p1 = tys_mid.intern(PNode::Ref(Mutbl::Not, p1_mid)).unwrap();
-    let list_ref_p1 = tys_mid.intern_list(&[ref_p1]).unwrap();
-    let p1_mid_list = tys_mid.intern_list(&[p1_mid]).unwrap();
-    let opt_p1_mid = tys_mid.intern(PNode::Adt(OPT_ADT, p1_mid_list)).unwrap();
-    let list_opt_p1_mid = tys_mid.intern_list(&[opt_p1_mid]).unwrap();
+    let Ok(p1_mid) = tys_mid.intern(PNode::Param(1)) else { panic!("failed to intern p1_mid") };
+    let Ok(ref_p1) = tys_mid.intern(PNode::Ref(Mutbl::Not, p1_mid)) else { panic!("failed to intern ref_p1") };
+    let Ok(list_ref_p1) = tys_mid.intern_list(&[ref_p1]) else { panic!("failed to intern list_ref_p1") };
+    let Ok(p1_mid_list) = tys_mid.intern_list(&[p1_mid]) else { panic!("failed to intern p1_mid_list") };
+    let Ok(opt_p1_mid) = tys_mid.intern(PNode::Adt(OPT_ADT, p1_mid_list)) else { panic!("failed to intern opt_p1_mid") };
+    let Ok(list_opt_p1_mid) = tys_mid.intern_list(&[opt_p1_mid]) else { panic!("failed to intern list_opt_p1_mid") };
 
     let mut tys_diamond = PortableTys::new_in(alloc);
-    let du8 = tys_diamond.intern(PNode::Uint(UintTy::U8)).unwrap();
-    let du16 = tys_diamond.intern(PNode::Uint(UintTy::U16)).unwrap();
-    let du8_l = tys_diamond.intern_list(&[du8]).unwrap();
-    let opt_u8 = tys_diamond.intern(PNode::Adt(OPT_ADT, du8_l)).unwrap();
-    let list_opt_u8 = tys_diamond.intern_list(&[opt_u8]).unwrap();
-    let list_u8 = tys_diamond.intern_list(&[du8]).unwrap();
-    let list_u16 = tys_diamond.intern_list(&[du16]).unwrap();
+    let Ok(du8) = tys_diamond.intern(PNode::Uint(UintTy::U8)) else { panic!("failed to intern du8") };
+    let Ok(du16) = tys_diamond.intern(PNode::Uint(UintTy::U16)) else { panic!("failed to intern du16") };
+    let Ok(du8_l) = tys_diamond.intern_list(&[du8]) else { panic!("failed to intern du8_l") };
+    let Ok(opt_u8) = tys_diamond.intern(PNode::Adt(OPT_ADT, du8_l)) else { panic!("failed to intern opt_u8") };
+    let Ok(list_opt_u8) = tys_diamond.intern_list(&[opt_u8]) else { panic!("failed to intern list_opt_u8") };
+    let Ok(list_u8) = tys_diamond.intern_list(&[du8]) else { panic!("failed to intern list_u8") };
+    let Ok(list_u16) = tys_diamond.intern_list(&[du16]) else { panic!("failed to intern list_u16") };
 
     let m_as_ref = [m(0x1001, true)];
     let m_as_mut = [m(0x1002, true)];
@@ -385,18 +433,24 @@ fn concrete_compound_and_transitive_supertrait_args() {
     };
 
     let mut g = PortableTys::new_in(alloc);
-    let conc = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-    let gu8 = g.intern(PNode::Uint(UintTy::U8)).unwrap();
-    let g_slice_u8 = g.intern(PNode::Slice(gu8)).unwrap();
-    let g_conc_only = g.intern_list(&[conc]).unwrap();
-    let g_conc_slice = g.intern_list(&[conc, g_slice_u8]).unwrap();
-    let g_just_slice = g.intern_list(&[g_slice_u8]).unwrap();
+    let Ok(conc) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("failed to intern conc") };
+    let Ok(gu8) = g.intern(PNode::Uint(UintTy::U8)) else { panic!("failed to intern gu8") };
+    let Ok(g_slice_u8) = g.intern(PNode::Slice(gu8)) else { panic!("failed to intern g_slice_u8") };
+    let Ok(g_conc_only) = g.intern_list(&[conc]) else { panic!("failed to intern g_conc_only") };
+    let Ok(g_conc_slice) = g.intern_list(&[conc, g_slice_u8]) else { panic!("failed to intern g_conc_slice") };
+    let Ok(g_just_slice) = g.intern_list(&[g_slice_u8]) else { panic!("failed to intern g_just_slice") };
 
     // 1. Buffer: AsRef<[u8]> + AsMut<[u8]>
-    let buf_shape = Shape::of(BUFFER, facts, alloc).expect("Buffer shape");
+    let buf_shape = match Shape::of(BUFFER, facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Buffer shape: {err:?}"),
+    };
     assert_eq!(buf_shape.upcast(AS_REF), Some(Upcast::Prefix));
     assert_eq!(buf_shape.upcast(AS_MUT), Some(Upcast::Load(2)));
-    let buf_vt = Vtable::build(&buf_shape, conc, &[], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Buffer vtable");
+    let buf_vt = match Vtable::build(&buf_shape, conc, &[], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Buffer vtable: {err:?}"),
+    };
     assert_eq!(
         &buf_vt.relocs[..],
         &[
@@ -408,31 +462,50 @@ fn concrete_compound_and_transitive_supertrait_args() {
     );
 
     // 2. Sub<T>: Super<Option<T>>, instantiated at u32 and u64
-    let sub_shape = Shape::of(SUB_OPT, facts, alloc).expect("Sub shape");
-    let gu64 = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let g_u32_l = g.intern_list(&[conc]).unwrap();
-    let g_opt_u32 = g.intern(PNode::Adt(OPT_ADT, g_u32_l)).unwrap();
-    let g_u64_l = g.intern_list(&[gu64]).unwrap();
-    let g_opt_u64 = g.intern(PNode::Adt(OPT_ADT, g_u64_l)).unwrap();
-    let sub_vt_32 = Vtable::build(&sub_shape, conc, &[conc], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Sub<u32>");
-    let sub_vt_64 = Vtable::build(&sub_shape, conc, &[gu64], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Sub<u64>");
-    assert_eq!(sub_vt_32.relocs[0].1, VtableTarget::Fn(Instance { item: ItemKey(0x1101), args: g.intern_list(&[conc, g_opt_u32]).unwrap() }));
-    assert_eq!(sub_vt_64.relocs[0].1, VtableTarget::Fn(Instance { item: ItemKey(0x1101), args: g.intern_list(&[conc, g_opt_u64]).unwrap() }));
+    let sub_shape = match Shape::of(SUB_OPT, facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Sub shape: {err:?}"),
+    };
+    let Ok(gu64) = g.intern(PNode::Uint(UintTy::U64)) else { panic!("failed to intern gu64") };
+    let Ok(g_u32_l) = g.intern_list(&[conc]) else { panic!("failed to intern g_u32_l") };
+    let Ok(g_opt_u32) = g.intern(PNode::Adt(OPT_ADT, g_u32_l)) else { panic!("failed to intern g_opt_u32") };
+    let Ok(g_u64_l) = g.intern_list(&[gu64]) else { panic!("failed to intern g_u64_l") };
+    let Ok(g_opt_u64) = g.intern(PNode::Adt(OPT_ADT, g_u64_l)) else { panic!("failed to intern g_opt_u64") };
+    let sub_vt_32 = match Vtable::build(&sub_shape, conc, &[conc], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Sub<u32>: {err:?}"),
+    };
+    let sub_vt_64 = match Vtable::build(&sub_shape, conc, &[gu64], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Sub<u64>: {err:?}"),
+    };
+    let Ok(g_opt_u32_args) = g.intern_list(&[conc, g_opt_u32]) else { panic!("failed to intern g_opt_u32 arguments") };
+    let Ok(g_opt_u64_args) = g.intern_list(&[conc, g_opt_u64]) else { panic!("failed to intern g_opt_u64 arguments") };
+    assert_eq!(sub_vt_32.relocs[0].1, VtableTarget::Fn(Instance { item: ItemKey(0x1101), args: g_opt_u32_args }));
+    assert_eq!(sub_vt_64.relocs[0].1, VtableTarget::Fn(Instance { item: ItemKey(0x1101), args: g_opt_u64_args }));
 
     // 3. Transitive: Top: Mid<[u8]>, Mid<X>: LeafRef<&X> + LeafOpt<Option<X>>
-    let top_shape = Shape::of(TOP, facts, alloc).expect("Top shape");
+    let top_shape = match Shape::of(TOP, facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Top shape: {err:?}"),
+    };
     assert_eq!(top_shape.upcast(LEAF_REF), Some(Upcast::Prefix));
     assert_eq!(top_shape.upcast(MID), Some(Upcast::Prefix));
     assert_eq!(top_shape.upcast(LEAF_OPT), Some(Upcast::Load(2)));
-    let top_vt = Vtable::build(&top_shape, conc, &[], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Top vtable");
-    let g_ref_slice = g.intern(PNode::Ref(Mutbl::Not, g_slice_u8)).unwrap();
-    let g_opt_slice = g.intern(PNode::Adt(OPT_ADT, g_just_slice)).unwrap();
-    let g_just_opt_slice = g.intern_list(&[g_opt_slice]).unwrap();
+    let top_vt = match Vtable::build(&top_shape, conc, &[], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Top vtable: {err:?}"),
+    };
+    let Ok(g_ref_slice) = g.intern(PNode::Ref(Mutbl::Not, g_slice_u8)) else { panic!("failed to intern g_ref_slice") };
+    let Ok(g_opt_slice) = g.intern(PNode::Adt(OPT_ADT, g_just_slice)) else { panic!("failed to intern g_opt_slice") };
+    let Ok(g_just_opt_slice) = g.intern_list(&[g_opt_slice]) else { panic!("failed to intern g_just_opt_slice") };
+    let Ok(g_ref_slice_args) = g.intern_list(&[conc, g_ref_slice]) else { panic!("failed to intern g_ref_slice arguments") };
+    let Ok(g_opt_slice_args) = g.intern_list(&[conc, g_opt_slice]) else { panic!("failed to intern g_opt_slice arguments") };
     assert_eq!(
         &top_vt.relocs[..],
         &[
-            (24, VtableTarget::Fn(Instance { item: ItemKey(0x1201), args: g.intern_list(&[conc, g_ref_slice]).unwrap() })),
-            (32, VtableTarget::Fn(Instance { item: ItemKey(0x1202), args: g.intern_list(&[conc, g_opt_slice]).unwrap() })),
+            (24, VtableTarget::Fn(Instance { item: ItemKey(0x1201), args: g_ref_slice_args })),
+            (32, VtableTarget::Fn(Instance { item: ItemKey(0x1202), args: g_opt_slice_args })),
             (40, VtableTarget::Super(VtableRef { concrete: conc, principal: LEAF_OPT, args: g_just_opt_slice, slot_mask: None })),
             (48, VtableTarget::Fn(Instance { item: ItemKey(0x1203), args: g_conc_slice })),
             (56, VtableTarget::Fn(Instance { item: ItemKey(0x1204), args: g_conc_only })),
@@ -440,7 +513,10 @@ fn concrete_compound_and_transitive_supertrait_args() {
     );
 
     // 4. Diamond: equal compound args deduplicate; distinct compound args return TwiceAtOtherArgs.
-    let dia_ok = Shape::of(DIAMOND_OK, facts, alloc).expect("Diamond at equal Option<u8>");
+    let dia_ok = match Shape::of(DIAMOND_OK, facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Diamond at equal Option<u8>: {err:?}"),
+    };
     assert_eq!(dia_ok.words.iter().filter(|w| matches!(w, Word::Method { item, .. } if *item == ItemKey(0x1101))).count(), 1);
     assert_eq!(Shape::of(DIAMOND_BAD, facts, alloc).err(), Some(VtableError::TwiceAtOtherArgs(SUPER_OPT)));
 }
@@ -451,13 +527,25 @@ fn concrete_compound_and_transitive_supertrait_args() {
 #[cfg(target_arch = "aarch64")]
 fn place_table(f: &Fixture, t: ItemKey, concrete: blaze_typeck::PTy, size: u64, align: u64, g: &mut PortableTys<'_>) -> u64 {
     let alloc = blaze_own::testing::heap().alloc();
-    let shape = Shape::of(t, |x| f.facts(x), alloc).unwrap();
-    let table = Vtable::build(&shape, concrete, &[], size, align, None, None, g, &NoFacts, alloc, alloc).unwrap();
-    let words: Vec<u64> = table.bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let shape = match Shape::of(t, |x| f.facts(x), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let table = match Vtable::build(&shape, concrete, &[], size, align, None, None, g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let words: Vec<u64> = table.bytes.chunks(8).map(|c| {
+        let Ok(bytes) = <[u8; 8]>::try_from(c) else { panic!("incomplete vtable word") };
+        u64::from_le_bytes(bytes)
+    }).collect();
     let words: &'static mut [u64] = Vec::leak(words);
     for &(offset, to) in table.relocs.iter() {
         words[idx(offset) / 8] = match to {
-            VtableTarget::Fn(i) | VtableTarget::ByValueShim(i) => 0x1000 + u64::try_from(i.item.0).unwrap(),
+            VtableTarget::Fn(i) | VtableTarget::ByValueShim(i) => {
+                let Ok(item) = u64::try_from(i.item.0) else { panic!("item does not fit in a vtable word") };
+                0x1000 + item
+            }
             VtableTarget::Super(sup) => place_table(f, sup.principal, concrete, size, align, g),
         };
     }
@@ -483,7 +571,7 @@ fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     let alloc = blaze_own::testing::heap().alloc();
     let f = Fixture::new(false);
     let mut g = PortableTys::new_in(alloc);
-    let concrete = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let Ok(concrete) = g.intern(PNode::Uint(UintTy::U64)) else { panic!("failed to intern concrete") };
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
     b.set_signature(sig);
@@ -492,14 +580,23 @@ fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     b.begin(entry);
     let at = b.data_addr(vt);
     b.ret(&[at]);
-    let func = b.finish_checked().expect("builds");
+    let func = match b.finish_checked() {
+        Ok(value) => value,
+        Err(err) => panic!("builds: {err:?}"),
+    };
     assert!(blaze_lir::print(func.view()).contains("= vtable 0"), "{}", blaze_lir::print(func.view()));
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut code).expect("emits");
+    let verified = match blaze_lir::verify(func.view()) {
+        Ok(verified) => verified,
+        Err(err) => panic!("the test's function is LIR: {err:?}"),
+    };
+    if let Err(err) = emit(verified, &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut code) {
+        panic!("emits: {err:?}");
+    }
     let named: Vec<RelocTo> = code.relocs.iter().map(|r| r.to).collect();
     assert_eq!(named, [RelocTo::Vtable(0)], "one literal word, the table's");
     let table = place_table(&f, C, concrete, 24, 8, &mut g);
-    let exec = Executable::written(code.bytes.len(), 0, |out, _| {
+    let exec = match Executable::written(code.bytes.len(), 0, |out, _| {
         let base = Cast::<usize, u64>::widen(out.as_ptr().expose_provenance());
         out.copy_from_slice(&code.bytes);
         for r in code.relocs.iter() {
@@ -511,18 +608,28 @@ fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
             let at = idx(r.at);
             out[at..at + 8].copy_from_slice(&to.wrapping_add_signed(r.addend).to_le_bytes());
         }
-    })
-    .expect("the code maps");
+    }) {
+        Ok(exec) => exec,
+        Err(err) => panic!("the code maps: {err:?}"),
+    };
     // SAFETY: the code is `fn() -> ptr` of the C convention, mapped and held by `exec`.
     let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
     let got = run();
     assert_eq!(got, table);
-    let table_ptr = core::ptr::with_exposed_provenance::<u64>(usize::try_from(got).unwrap());
+    let table_addr = match usize::try_from(got) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let table_ptr = core::ptr::with_exposed_provenance::<u64>(table_addr);
     // SAFETY: `got` is the leaked 8-word table `place_table` made (header 3 + 5 words).
     let words = unsafe { core::slice::from_raw_parts(table_ptr, 8) };
     assert_eq!((words[0], words[1], words[2]), (0, 24, 8), "no glue; size 24; alignment 8");
     assert_eq!(words[3], 0x1000 + 0x11, "z1 first: the first chain's root");
-    let b_ptr = core::ptr::with_exposed_provenance::<u64>(usize::try_from(words[6]).unwrap());
+    let b_addr = match usize::try_from(words[6]) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let b_ptr = core::ptr::with_exposed_provenance::<u64>(b_addr);
     // SAFETY: word 6 is the address of `(u64, B)`'s leaked table (header 3 + b1, z1 is shared: 2 words).
     let b_words = unsafe { core::slice::from_raw_parts(b_ptr, 5) };
     assert_eq!((b_words[1], b_words[2]), (24, 8));
@@ -551,18 +658,27 @@ fn by_value_shim_method_gets_slot_and_by_value_target() {
         })
     };
     let alloc = blaze_own::testing::heap().alloc();
-    let s_once = Shape::of(ONCE, facts, alloc).expect("Once shape");
+    let s_once = match Shape::of(ONCE, facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Once shape: {err:?}"),
+    };
     assert_eq!(s_once.slot_info(ItemKey(0x51)), Some((0, true)));
-    let s_fn = Shape::of(FN, facts, alloc).expect("Fn shape");
+    let s_fn = match Shape::of(FN, facts, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Fn shape: {err:?}"),
+    };
     assert_eq!(s_fn.slot_info(ItemKey(0x51)), Some((0, true)));
     assert_eq!(s_fn.slot_info(ItemKey(0x61)), Some((1, false)));
     assert_eq!(s_fn.slot_info(ItemKey(0x71)), Some((2, false)));
     assert_eq!(s_fn.upcast(ONCE), Some(Upcast::Prefix));
     let mut g = PortableTys::new_in(alloc);
-    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let at_args = g.intern_list(&[u32_, u64_]).unwrap();
-    let vt = Vtable::build(&s_fn, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Fn vtable");
+    let Ok(u32_) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("failed to intern u32_") };
+    let Ok(u64_) = g.intern(PNode::Uint(UintTy::U64)) else { panic!("failed to intern u64_") };
+    let Ok(at_args) = g.intern_list(&[u32_, u64_]) else { panic!("failed to intern at_args") };
+    let vt = match Vtable::build(&s_fn, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("Fn vtable: {err:?}"),
+    };
     assert_eq!(
         &vt.relocs[..],
         &[
@@ -578,16 +694,34 @@ fn by_value_shim_method_gets_slot_and_by_value_target() {
 #[test]
 fn auto_only_principal_builds_header_only_vtable() {
     let alloc = blaze_own::testing::heap().alloc();
-    let shape = Shape::of(super::AUTO_ONLY_PRINCIPAL, |_| None, alloc).expect("auto-only shape");
+    let shape = match Shape::of(super::AUTO_ONLY_PRINCIPAL, |_| None, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("auto-only shape: {err:?}"),
+    };
     assert!(shape.words.is_empty());
     assert!(shape.prefix.is_empty());
     let mut g = PortableTys::new_in(alloc);
-    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-    let drop_fn = Instance { item: ItemKey(0xdd), args: g.intern_list(&[u32_]).unwrap() };
-    let vt = Vtable::build(&shape, u32_, &[], 16, 8, Some(drop_fn), None, &mut g, &NoFacts, alloc, alloc).expect("auto-only vtable");
+    let Ok(u32_) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("failed to intern u32_") };
+    let drop_args = match g.intern_list(&[u32_]) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let drop_fn = Instance { item: ItemKey(0xdd), args: drop_args };
+    let vt = match Vtable::build(&shape, u32_, &[], 16, 8, Some(drop_fn), None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("auto-only vtable: {err:?}"),
+    };
     assert_eq!(vt.bytes.len(), 24);
-    assert_eq!(u64::from_le_bytes(vt.bytes[8..16].try_into().unwrap()), 16);
-    assert_eq!(u64::from_le_bytes(vt.bytes[16..24].try_into().unwrap()), 8);
+    let size = match <[u8; 8]>::try_from(&vt.bytes[8..16]) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    assert_eq!(u64::from_le_bytes(size), 16);
+    let align = match <[u8; 8]>::try_from(&vt.bytes[16..24]) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    assert_eq!(u64::from_le_bytes(align), 8);
     assert_eq!(&vt.relocs[..], &[(0, VtableTarget::Fn(drop_fn))]);
     for (size, align) in [(0, 0), (12, 3), (12, 8)] {
         assert!(Vtable::build(&shape, u32_, &[], size, align, None, None, &mut g, &NoFacts, alloc, alloc).is_err());
@@ -605,8 +739,15 @@ fn poly_witness_descriptor_matches_header_words_and_keys_slot_mask() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let f = Fixture::new(false);
-    let shape = Shape::of(C, |t| f.facts(t), alloc).expect("C shape");
-    let desc = PolyWitness::of_shape(&shape, f.facts(C).unwrap().shape).expect("PolyWitness descriptor");
+    let shape = match Shape::of(C, |t| f.facts(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("C shape: {err:?}"),
+    };
+    let Some(facts) = f.facts(C) else { panic!("missing C facts") };
+    let desc = match PolyWitness::of_shape(&shape, facts.shape) {
+        Ok(desc) => desc,
+        Err(err) => panic!("PolyWitness descriptor: {err:?}"),
+    };
     assert_eq!(HEADER_WORDS, 3);
     assert_eq!(WITNESS_HEADER_WORDS, 6);
     assert_eq!(WITNESS_DROP_OFFSET, 0);
@@ -618,25 +759,54 @@ fn poly_witness_descriptor_matches_header_words_and_keys_slot_mask() {
     assert_eq!(desc.header_words, 6);
     assert_eq!(idx(desc.body_words), shape.words.len());
     assert_eq!(desc.byte_len(), 8 * (6 + Cast::<usize, u64>::widen(shape.words.len())));
-    assert_eq!(PolyWitness::method_offset(0).unwrap(), 48);
-    assert_eq!(PolyWitness::method_offset(1).unwrap(), 56);
+    let first = match PolyWitness::method_offset(0) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    assert_eq!(first, 48);
+    let second = match PolyWitness::method_offset(1) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    assert_eq!(second, 56);
 
     let mut g = PortableTys::new_in(alloc);
-    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
-    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let Ok(u32_) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("failed to intern u32_") };
+    let Ok(u64_) = g.intern(PNode::Uint(UintTy::U64)) else { panic!("failed to intern u64_") };
     let bound = PolyWitnessBound { param_index: 1, principal: C, args: List::EMPTY };
-    let vref = PolyWitness::vtable_ref_for(bound, Some(0b1), &[u32_, u64_]).expect("vtable ref for param 1");
+    let vref = match PolyWitness::vtable_ref_for(bound, Some(0b1), &[u32_, u64_]) {
+        Ok(value) => value,
+        Err(err) => panic!("vtable ref for param 1: {err:?}"),
+    };
     assert_eq!(vref, VtableRef { concrete: u64_, principal: C, args: List::EMPTY, slot_mask: Some(0b1) });
-    let k_witness = poly_witness_key(u64_, C, &[], desc.shape, 1, &mut g, alloc).expect("witness key");
-    let k_vtable = vtable_key(u64_, C, &[], desc.shape, &mut g, alloc).expect("vtable key");
+    let k_witness = match poly_witness_key(u64_, C, &[], desc.shape, 1, &mut g, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("witness key: {err:?}"),
+    };
+    let k_vtable = match vtable_key(u64_, C, &[], desc.shape, &mut g, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("vtable key: {err:?}"),
+    };
     assert_ne!(k_witness, k_vtable);
-    assert_ne!(k_witness, poly_witness_key(u64_, C, &[], desc.shape, 0, &mut g, alloc).unwrap());
+    let unmasked = match poly_witness_key(u64_, C, &[], desc.shape, 0, &mut g, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    assert_ne!(k_witness, unmasked);
 
-    let full_vt = Vtable::build(&shape, u64_, &[], 8, 8, None, None, &mut g, &NoFacts, alloc, alloc).expect("full C vtable");
+    let full_vt = match Vtable::build(&shape, u64_, &[], 8, 8, None, None, &mut g, &NoFacts, alloc, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("full C vtable: {err:?}"),
+    };
     let mut layouts = Layouts::new_in(alloc);
-    let id = layouts.of(u64_, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }).unwrap();
-    let masked_vt = Vtable::build(&shape, u64_, &[], 8, 8, None, Some((1, *layouts.get(id))), &mut g, &NoFacts, alloc, alloc)
-        .expect("masked C vtable");
+    let id = match layouts.of(u64_, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
+    let masked_vt = match Vtable::build(&shape, u64_, &[], 8, 8, None, Some((1, *layouts.get(id))), &mut g, &NoFacts, alloc, alloc) {
+        Ok(table) => table,
+        Err(err) => panic!("masked C vtable: {err:?}"),
+    };
     assert_eq!(masked_vt.bytes.len(), full_vt.bytes.len() + 24);
     assert_eq!(full_vt.relocs[0].0, 24);
     let [(32, VtableTarget::Fn(get)), (40, VtableTarget::Fn(store)), (48, _)] = &masked_vt.relocs[..] else {
@@ -654,17 +824,20 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut g = PortableTys::new_in(alloc);
-    let u8_ = g.intern(PNode::Uint(UintTy::U8)).unwrap();
-    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
-    let align16 = g.intern(PNode::Uint(UintTy::U128)).unwrap();
-    let zst = g.intern(PNode::Tuple(List::EMPTY)).unwrap();
-    let ref_u64 = g.intern(PNode::Ref(Mutbl::Not, u64_)).unwrap();
-    let ref_u8 = g.intern(PNode::Ref(Mutbl::Not, u8_)).unwrap();
-    let bool_ = g.intern(PNode::Bool).unwrap();
-    let char_ = g.intern(PNode::Char).unwrap();
+    let Ok(u8_) = g.intern(PNode::Uint(UintTy::U8)) else { panic!("failed to intern u8_") };
+    let Ok(u64_) = g.intern(PNode::Uint(UintTy::U64)) else { panic!("failed to intern u64_") };
+    let Ok(align16) = g.intern(PNode::Uint(UintTy::U128)) else { panic!("failed to intern align16") };
+    let Ok(zst) = g.intern(PNode::Tuple(List::EMPTY)) else { panic!("failed to intern zst") };
+    let Ok(ref_u64) = g.intern(PNode::Ref(Mutbl::Not, u64_)) else { panic!("failed to intern ref_u64") };
+    let Ok(ref_u8) = g.intern(PNode::Ref(Mutbl::Not, u8_)) else { panic!("failed to intern ref_u8") };
+    let Ok(bool_) = g.intern(PNode::Bool) else { panic!("failed to intern bool_") };
+    let Ok(char_) = g.intern(PNode::Char) else { panic!("failed to intern char_") };
     let null = Niche { offset: 0, prim_bytes: 8, start: 0 };
     let mut layouts = Layouts::new_in(alloc);
-    let shape = Shape::of(WITNESS_LAYOUT_PRINCIPAL, |_| None, alloc).unwrap();
+    let shape = match Shape::of(WITNESS_LAYOUT_PRINCIPAL, |_| None, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("unexpected error: {err:?}"),
+    };
     let mut pointer_tag = None;
     for (ty, expected, extra) in [
         (ref_u64, null, 1),
@@ -676,24 +849,40 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
         (u64_, Direct { tag_bytes: 8 }, 0),
         (align16, Direct { tag_bytes: 16 }, 0),
     ] {
-        let id = layouts.of(ty, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }).unwrap();
+        let id = match layouts.of(ty, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }) {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        };
         let layout = *layouts.get(id);
-        assert_eq!(SinglePayloadTagSpec::of(&layout).unwrap(), expected);
+        let spec = match SinglePayloadTagSpec::of(&layout) {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        };
+        assert_eq!(spec, expected);
         if ty == ref_u64 {
             let mut short = layout;
             short.size -= 1;
             assert!(SinglePayloadTagSpec::of(&short).is_err());
             assert!(Vtable::build(&shape, ty, &[], 8, 4, None, Some((0, layout)), &mut g, &NoFacts, alloc, alloc).is_err());
         }
-        let table = Vtable::build(&shape, ty, &[], layout.size, layout.align_bytes(), None, Some((0, layout)), &mut g, &NoFacts, alloc, alloc).unwrap();
-        assert_eq!(u64::from_le_bytes(table.bytes[24..32].try_into().unwrap()), extra);
+        let table = match Vtable::build(&shape, ty, &[], layout.size, layout.align_bytes(), None, Some((0, layout)), &mut g, &NoFacts, alloc, alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        };
+        let extra_bytes = match <[u8; 8]>::try_from(&table.bytes[24..32]) {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        };
+        assert_eq!(u64::from_le_bytes(extra_bytes), extra);
         let [(32, VtableTarget::Fn(get)), (40, VtableTarget::Fn(store))] = &table.relocs[..] else {
             panic!("unexpected value-only witness relocations {:?}", table.relocs);
         };
         for (f, is_store) in [(*get, false), (*store, true)] {
-            let tag = VwtEnumTag::of(f, g.view()).unwrap();
+            let Some(tag) = VwtEnumTag::of(f, g.view()) else { panic!("missing enum tag") };
             assert_eq!(tag, VwtEnumTag { is_store, spec: expected });
-            let _ = tag.build(alloc).expect("verified tag LIR");
+            if let Err(err) = tag.build(alloc) {
+                panic!("verified tag LIR: {err:?}");
+            }
         }
         if ty == ref_u64 {
             pointer_tag = Some((*get, *store));

@@ -124,12 +124,12 @@ fn a_dyn_tail_two_structs_deep_is_rounded_at_each_level() {
     let mut b = Bb::new();
     let usize_ = b.ty(PNode::Uint(UintTy::Usize));
     let u128_ = b.ty(PNode::Uint(UintTy::U128));
-    let pair_ty = b.t.intern_list(&[usize_, usize_]).expect("list");
+    let Ok(pair_ty) = b.t.intern_list(&[usize_, usize_]) else { panic!("list") };
     let pair_ty = b.ty(PNode::Tuple(pair_ty));
-    let buf_ty = b.t.intern_list(&[u128_, u128_, u128_, u128_]).expect("list");
+    let Ok(buf_ty) = b.t.intern_list(&[u128_, u128_, u128_, u128_]) else { panic!("list") };
     let buf_ty = b.ty(PNode::Tuple(buf_ty));
     let nest_dyn = dyn_ty(&mut b, a.get_tr, |b, d| {
-        let l = b.t.intern_list(&[d]).expect("list");
+        let Ok(l) = b.t.intern_list(&[d]) else { panic!("list") };
         let n = b.ty(PNode::Adt(a.nest, l));
         b.ty(PNode::Ref(Mutbl::Not, n))
     });
@@ -201,7 +201,7 @@ fn a_dyn_tail_two_structs_deep_is_rounded_at_each_level() {
     let root = b.block(&stmts, Some(sum));
     let main = build(&w, &b, w.main, root, &lits, &mut ground);
 
-    let gu128 = ground.intern(PNode::Uint(UintTy::U128)).expect("the ground table is full");
+    let Ok(gu128) = ground.intern(PNode::Uint(UintTy::U128)) else { panic!("the ground table is full") };
     let impls = [(a.get, gu128, a.get_u128)];
     let sizes = [(gu128, 16, 16, None)];
     let facts = |t| w.object_trait(t);

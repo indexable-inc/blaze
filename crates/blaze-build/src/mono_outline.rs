@@ -1696,22 +1696,42 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let mut tys = PortableTys::new_in(heap.alloc());
         for n in 0..unrelated {
-            tys.usize_value(n).expect("unrelated constant");
+            if let Err(err) = tys.usize_value(n) {
+                panic!("unrelated constant: {err:?}");
+            }
         }
         let owner = ItemKey(1);
         let scratch = blaze_own::HeapArena::new();
-        let mut ty = tys.intern(PNode::Bool).expect("bool");
+        let mut ty = match tys.intern(PNode::Bool) {
+            Ok(ty) => ty,
+            Err(err) => panic!("bool: {err:?}"),
+        };
         assert!(is_concrete(tys.view(), ty, owner, scratch.alloc()));
         assert_eq!(scratch.used(), 0);
         for _ in 0..40 {
-            let pair = tys.intern_list(&[ty, ty]).expect("pair");
-            ty = tys.intern(PNode::Tuple(pair)).expect("tuple");
+            let pair = match tys.intern_list(&[ty, ty]) {
+                Ok(pair) => pair,
+                Err(err) => panic!("pair: {err:?}"),
+            };
+            ty = match tys.intern(PNode::Tuple(pair)) {
+                Ok(tuple) => tuple,
+                Err(err) => panic!("tuple: {err:?}"),
+            };
         }
         assert!(is_concrete(tys.view(), ty, owner, scratch.alloc()));
         let bytes = scratch.used();
-        let param = tys.intern(PNode::Param(0)).expect("T");
-        let mixed = tys.intern_list(&[param, ty]).expect("mixed pair");
-        let generic = tys.intern(PNode::Tuple(mixed)).expect("(T, tuple)");
+        let param = match tys.intern(PNode::Param(0)) {
+            Ok(param) => param,
+            Err(err) => panic!("T: {err:?}"),
+        };
+        let mixed = match tys.intern_list(&[param, ty]) {
+            Ok(mixed) => mixed,
+            Err(err) => panic!("mixed pair: {err:?}"),
+        };
+        let generic = match tys.intern(PNode::Tuple(mixed)) {
+            Ok(generic) => generic,
+            Err(err) => panic!("(T, tuple): {err:?}"),
+        };
         assert!(!is_concrete(tys.view(), generic, owner, scratch.alloc()));
         assert!(!is_concrete(tys.view(), PTy(u32::MAX), owner, scratch.alloc()));
         bytes
@@ -1723,14 +1743,14 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_or_owner_dependent_fields_prevent_outlining() {
+    fn unresolved_or_owner_dependent_fields_prevent_outlining() -> Result<(), blaze_typeck::CheckError> {
         let heap = blaze_own::testing::heap();
         let mut tys = PortableTys::new_in(heap.alloc());
         let scratch = blaze_own::HeapArena::new();
         let owner = ItemKey(1);
         let unrelated = ItemKey(2);
-        let concrete = tys.intern(PNode::Bool).unwrap();
-        let len = tys.intern(PNode::ConstParam(0)).unwrap();
+        let concrete = tys.intern(PNode::Bool)?;
+        let len = tys.intern(PNode::ConstParam(0))?;
         for node in [
             PNode::Opaque(unrelated, List::EMPTY),
             PNode::Closure { owner, ordinal: 0, args: List::EMPTY },
@@ -1738,10 +1758,11 @@ mod tests {
             PNode::Param(0),
             PNode::Array(concrete, len),
         ] {
-            let field = tys.intern(node).unwrap();
-            let fields = tys.intern_list(&[concrete, field]).unwrap();
-            let aggregate = tys.intern(PNode::Tuple(fields)).unwrap();
+            let field = tys.intern(node)?;
+            let fields = tys.intern_list(&[concrete, field])?;
+            let aggregate = tys.intern(PNode::Tuple(fields))?;
             assert!(!is_concrete(tys.view(), aggregate, owner, scratch.alloc()));
         }
+        Ok(())
     }
 }

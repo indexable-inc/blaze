@@ -26,23 +26,22 @@ fn evaluated_alias_is_read_by_typeck_and_lowered_to_lir() {
     let edition = blaze_typeck::BlazeEdition::LATEST;
     let mut types = guard(ComptimeTypes::new(PTys::EMPTY, &|item| item == MAIN), alloc);
     let registered = with alloc = alloc {
-        let mut resolver = guard(ComptimeTypeResolver::with_builtins().expect("resolver"), alloc);
-        let source = resolver.0.arena.register_source_struct(
+        let mut resolver = guard(fixture_ok(ComptimeTypeResolver::with_builtins(), "resolver"), alloc);
+        let source = fixture_ok(resolver.0.arena.register_source_struct(
             "Empty", Default::default(), Default::default(), &[],
-        ).expect("reflected source");
-        let mut function = resolver.0.arena.key_of(source).expect("source key");
+        ), "reflected source");
+        let Some(mut function) = resolver.0.arena.key_of(source) else { panic!("source key") };
         function.0 = [1; 32];
         let mut ctor_key = function;
         ctor_key.0 = [2; 32];
-        resolver.0.register_fn("Wrap", ComptimeStructTransform::WrapGeneric {
+        fixture_ok(resolver.0.register_fn("Wrap", ComptimeStructTransform::WrapGeneric {
             fn_key: function, repr: Default::default(), ctor_key, ctor_name: blaze_own::TextHead::of("Cell"),
-        }).expect("register Wrap");
-        let key = comptime_call_key(&resolver.0.arena, function, &[ComptimeTypeArg::Type(source)])
-            .expect("invocation key");
+        }), "register Wrap");
+        let key = fixture_ok(comptime_call_key(&resolver.0.arena, function, &[ComptimeTypeArg::Type(source)]), "invocation key");
         // WrapGeneric dispatches through typeck's MappedFields evaluator hook.
-        let result = guard(resolver.0.eval_type_expr(
+        let result = guard(fixture_ok(resolver.0.eval_type_expr(
             "Wrapped", "Wrap<Empty>", edition.rust(), edition.default_extensions(),
-        ).expect("evaluate Wrap"), alloc);
+        ), "evaluate Wrap"), alloc);
         let wrong = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::C, fields: &[] });
         assert!(matches!(
             types.0.intern_resolved(
@@ -51,11 +50,12 @@ fn evaluated_alias_is_read_by_typeck_and_lowered_to_lir() {
             Err(Error::Synth(SynthTypeError::ConflictingDefinition { .. }))
         ));
         let def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::Rust, fields: &[] });
-        let published = types.0.intern_resolved(
+        let published = fixture_ok(types.0.intern_resolved(
             &mut resolver.0, Some(edition), &result.0, key.comptime_args_digest, def, |_| None,
-        ).expect("publish evaluated result");
+        ), "publish evaluated result");
         let table = resolver.0.nominal_types();
-        assert_eq!(table.digest(table.lookup(key).expect("evaluated call")), Some(published.digest));
+        let Some(call) = table.lookup(key) else { panic!("evaluated call") };
+        assert_eq!(table.digest(call), Some(published.digest));
         published
     };
 
@@ -71,24 +71,28 @@ fn evaluated_alias_is_read_by_typeck_and_lowered_to_lir() {
     let root = body.e(Expr::Struct { path, fields: List::EMPTY, base: blaze_typeck::StructBase::None });
     let view = body.view(MAIN, root);
     let mut infer = InferCtx::new_in(alloc);
-    let Outcome::Done(checked) = blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
-        .expect("type check") else { panic!("missing alias facts") };
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
+        "type check",
+    ) else { panic!("missing alias facts") };
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
     assert!(checked.reads.holds(&blaze_typeck::Question::TypeAlias(item)));
     assert_eq!(
-        blaze_typeck::replay(&world, &view, &checked.reads, alloc).expect("replay alias lookup"),
+        fixture_ok(blaze_typeck::replay(&world, &view, &checked.reads, alloc), "replay alias lookup"),
         blaze_typeck::Replay::Holds,
     );
 
     let inner = TestAdts { world: &world, body: &body };
-    let alias = world.nominal.as_ref().expect("published alias");
+    let Some(alias) = world.nominal.as_ref() else { panic!("published alias") };
     let adts = ComptimeAdts::new(&inner, &alias.types.0);
-    let sig = world.sig(MAIN).expect("main signature");
+    let Some(sig) = world.sig(MAIN) else { panic!("main signature") };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let stage = crate::build_checked_stage_b(&view, &checked, &sig, &mut subst, &adts, Global)
-        .expect("lower alias constructor");
-    blaze_lir::verify(stage.lir.view()).expect("verified LIR");
+    let stage = fixture_ok(
+        crate::build_checked_stage_b(&view, &checked, &sig, &mut subst, &adts, Global),
+        "lower alias constructor",
+    );
+    fixture_ok(blaze_lir::verify(stage.lir.view()), "verified LIR");
 }
 
 /// let p = P { a: 40, b: 2 };
@@ -97,7 +101,7 @@ fn evaluated_alias_is_read_by_typeck_and_lowered_to_lir() {
 fn checked_synthesized_struct_and_enum_reach_verified_lir() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut source = PortableTys::new_in(alloc);
-    let scalar = source.intern(I32).expect("field type");
+    let scalar = fixture_ok(source.intern(I32), "field type");
     let occupied = |key: ItemKey| key == MAIN;
     let mut types = guard(ComptimeTypes::new(source.view(), &occupied), alloc);
     let key = |id| ComptimeTypeKey { def_id: ContentId([id; 32]), comptime_args_digest: [0; 32] };
@@ -109,33 +113,36 @@ fn checked_synthesized_struct_and_enum_reach_verified_lir() {
     world.func(MAIN.0, "main", &[], I32);
     let edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
     with alloc = alloc {
-        let mut resolver = guard(ComptimeTypeResolver::with_builtins().expect("resolver"), alloc);
+        let mut resolver = guard(fixture_ok(ComptimeTypeResolver::with_builtins(), "resolver"), alloc);
         let fields = [field("a"), field("b")];
         let record = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::C, fields: &fields });
         assert!(matches!(
             types.0.intern_from_resolver(&mut resolver.0, None, key(1), record, resolve),
             Err(Error::Resolver(ComptimeTypeError::RequiresBlazeEdition))
         ));
-        let p = types.0.intern_from_resolver(&mut resolver.0, edition, key(1), record, resolve)
-            .expect("synthesize P").item;
+        let p = fixture_ok(types.0.intern_from_resolver(&mut resolver.0, edition, key(1), record, resolve), "synthesize P").item;
         let payload = [int];
         let variants = [
             SynthVariant { name: "Empty", discriminant: 7, fields: SynthVariantFields::Unit },
             SynthVariant { name: "Present", discriminant: 23, fields: SynthVariantFields::Tuple(&payload) },
         ];
         let choice = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::U8, variants: &variants });
-        let e = types.0.intern_from_resolver(&mut resolver.0, edition, key(2), choice, resolve)
-            .expect("synthesize choice").item;
+        let e = fixture_ok(
+            types.0.intern_from_resolver(&mut resolver.0, edition, key(2), choice, resolve),
+            "synthesize choice",
+        ).item;
 
         // The fixture resolves imported constructors by name. Populate it from
         // the published ADTs, binding the anonymous record to the local alias P.
         for key in [p, e] {
-            let adt = types.0.adt(key).expect("published type");
+            let Some(adt) = types.0.adt(key) else { panic!("published type") };
             let mut variants = guard(CapVec::from_slice(adt.variants), alloc);
             if key == p {
-                variants.0.as_mut_slice().first_mut().expect("struct constructor").name = Name::of("P");
+                let Some(ctor) = variants.0.as_mut_slice().first_mut() else { panic!("struct constructor") };
+                ctor.name = Name::of("P");
             } else {
-                let ctor = variants.0.as_slice().get(1).expect("Present").key;
+                let Some(present) = variants.0.as_slice().get(1) else { panic!("Present") };
+                let ctor = present.key;
                 world.func(ctor.0, "(ctor)", &[I32], PNode::Adt(e, List::EMPTY));
             }
             world.structs.0.push(Struct {
@@ -174,20 +181,24 @@ fn checked_synthesized_struct_and_enum_reach_verified_lir() {
     let root = body.block(&[Stmt::Let { pat: p, ty: None, init: Some(init), else_: None }], Some(read));
     let view = body.view(MAIN, root);
     let mut infer = InferCtx::new_in(alloc);
-    let Outcome::Done(checked) = blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
-        .expect("type check") else { panic!("incomplete fixture") };
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
+        "type check",
+    ) else { panic!("incomplete fixture") };
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 
     // Force both ADT and layout lookups through the production overlay.
     world.structs.0.clear();
     let inner = TestAdts { world: &world, body: &body };
     let adts = ComptimeAdts::new(&inner, &types.0);
-    let sig = world.sig(MAIN).expect("main signature");
+    let Some(sig) = world.sig(MAIN) else { panic!("main signature") };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let stage = crate::build_checked_stage_b(&view, &checked, &sig, &mut subst, &adts, Global)
-        .expect("lower synthesized constructors, projections and match");
-    blaze_lir::verify(stage.lir.view()).expect("verified LIR");
+    let stage = fixture_ok(
+        crate::build_checked_stage_b(&view, &checked, &sig, &mut subst, &adts, Global),
+        "lower synthesized constructors, projections and match",
+    );
+    fixture_ok(blaze_lir::verify(stage.lir.view()), "verified LIR");
     let built = crate::finish_build(stage, Global);
     emits(&built, &[]);
     assert_eq!(one(&built, &[]), 42);

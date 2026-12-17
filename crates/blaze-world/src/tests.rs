@@ -43,7 +43,10 @@ impl Shelf for Memory {
         blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
-        Ok(self.0.get(name).map(|b| u64::try_from(b.len()).expect("fixture length")))
+        Ok(self.0.get(name).map(|b| match u64::try_from(b.len()) {
+            Ok(len) => len,
+            Err(err) => panic!("fixture length: {err:?}"),
+        }))
     }
     fn read(&mut self, name: &str, _size: u64) -> Result<StdVec<u8>, &'static str> {
         self.0.get(name).cloned().ok_or("gone")
@@ -120,7 +123,7 @@ pub(crate) fn t(s: &str) -> Text<'static> {
 
 /// One unit as the unit graph makes it.
 pub(crate) fn unit(lock: &Lock<'static>, name: &str, kind: UnitKind<'static>, for_host: bool, edition: PackageEdition, deps: &[(&str, u32)], build_script: Option<u32>) -> Unit<'static> {
-    let package = lock.named(name).next().expect("in the lock");
+    let Some(package) = lock.named(name).next() else { panic!("in the lock") };
     let mut cfg = with alloc = g() {
         Scratch::from_iter([CfgAtom::flag("debug_assertions", g()), CfgAtom::pair("target_os", "macos", g()), CfgAtom::flag("unix", g())])
     };
@@ -174,7 +177,10 @@ fn graph(lock: &Lock<'static>, order: &[u32; 9]) -> &'static UnitGraph<'static> 
     // `order[i]` is the fixed unit listed at position i; ids are remapped to positions.
     let mut at = [0u32; 9];
     for (i, f) in order.iter().enumerate() {
-        at[crate::index(*f)] = u32::try_from(i).expect("fixture position");
+        at[crate::index(*f)] = match u32::try_from(i) {
+            Ok(position) => position,
+            Err(err) => panic!("fixture position: {err:?}"),
+        };
     }
     fixture_graph(order.iter().map(|f| {
         let mut u = fixed[crate::index(*f)].clone();
@@ -232,7 +238,10 @@ impl Packages<'static> for Store {
             "app" => Ok(Place::Checkout { dir: self.app_dir }),
             "blz" => Ok(Place::Checkout { dir: "blz" }),
             _ => match self.packs.get(name) {
-                Some(bytes) => Ok(Place::Pack { view: PackView::open_verified(bytes).expect("a pack"), dir: "" }),
+                Some(bytes) => match PackView::open_verified(bytes) {
+                    Ok(view) => Ok(Place::Pack { view, dir: "" }),
+                    Err(err) => panic!("a pack: {err:?}"),
+                },
                 None => Err(WorldError::PathNotPlaced { package: name }),
             },
         }
@@ -275,7 +284,10 @@ fn scripts(file: &str, version: &str) -> OutputsRef<'static> {
 }
 
 fn lock() -> &'static Lock<'static> {
-    StdBox::leak(StdBox::new(Lock::read(LOCK.as_bytes(), g()).expect("the lock reads")))
+    match Lock::read(LOCK.as_bytes(), g()) {
+        Ok(lock) => StdBox::leak(StdBox::new(lock)),
+        Err(err) => panic!("the lock reads: {err:?}"),
+    }
 }
 
 fn made(order: &[u32; 9]) -> World<'static> {
@@ -305,7 +317,7 @@ fn graphs_bypassing_manifest_layout_still_obey_blaze_editions() {
             // A Rust script row alone is legal. The Blaze library's edge must fail.
             let build = script.map(|_| unit(lock, "util", UnitKind::BuildScript, true, RUST21, &[], None));
             let graph = fixture_graph(core::iter::once(member).chain(build));
-            let error = listed_or(graph, lock, &mut store).err().expect("forbidden Blaze unit");
+            let Err(error) = listed_or(graph, lock, &mut store) else { panic!("forbidden Blaze unit") };
             if is_macro {
                 assert!(matches!(error, WorldError::BlazeEditionProcMacro { package: "util" }));
             } else {
@@ -356,7 +368,10 @@ fn macro_side_shelf_rejects_a_blaze_proc_macro_before_opening_its_pack() {
         TargetIn { triple: blaze_scope::units::MACRO_TARGET, units: &side, cfg: &[] },
     ];
     let bytes: &'static [u8] = StdBox::leak(crate::fixture::manifest_bytes(&crates, &targets, g()).into_boxed_slice());
-    let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("manifest");
+    let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+        Ok(value) => value,
+        Err(err) => panic!("manifest: {err:?}"),
+    };
     let lock = lock();
     let graph = fixture_graph([
         unit(lock, "blz", UnitKind::ProcMacro, true, RUST21, &[], None),
@@ -379,7 +394,8 @@ fn member_and_fetched_library_keep_their_own_blaze_editions() {
         let list = listed(graph, lock, &mut store);
         let w = world(graph, lock, list, &mut store, checkout(), b()).unwrap_or_else(|e| panic!("{e}"));
         for (name, expected) in [("util", blaze), ("app", BlazeEdition::Blaze2026_11)] {
-            let input = &w.crates.iter().find(|c| c.input.name == name).expect("library").input;
+            let Some(krate) = w.crates.iter().find(|c| c.input.name == name) else { panic!("library") };
+            let input = &krate.input;
             assert_eq!(input.implicit.std.blaze_edition(), Some(expected));
             assert_eq!(input.implicit.prelude, blaze_unit_graph::Prelude::Blaze(expected));
         }
@@ -400,7 +416,8 @@ fn the_inputs_hold_what_each_unit_is_given() {
     assert_eq!(held, ["app", "app", "blz", "derive_it", "testkit", "util"]);
     assert_eq!(w.crate_of_unit[1], None, "a build script is no crate");
     assert_eq!(w.crate_of_unit[2], None, "the proc macro's host-side helper is no crate");
-    let (lib, test) = (w.crate_of_unit[5].expect("the library is a crate"), w.crate_of_unit[6].expect("a test target is a crate"));
+    let Some(lib) = w.crate_of_unit[5] else { panic!("the library is a crate") };
+    let Some(test) = w.crate_of_unit[6] else { panic!("a test target is a crate") };
     assert_ne!(lib, test);
     let tested: StdVec<&str> = w.crates[crate::index(test)].input.deps.iter().map(|(n, _)| *n).collect();
     assert!(tested.contains(&"app") && tested.contains(&"testkit"), "the test target reaches its library and its dev-dependency: {tested:?}");
@@ -496,7 +513,11 @@ fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
         ],
         alloc,
     );
-    let digest = blaze_toolchain::shelf::pack_digest(&library).expect("pack footer");
+    let Some(digest) = blaze_toolchain::shelf::pack_digest(&library) else { panic!("pack footer") };
+    let pack_len = match u64::try_from(library.len()) {
+        Ok(len) => len,
+        Err(err) => panic!("fixture length: {err:?}"),
+    };
     let row = |name: &'static str, dir: &'static str, role: Role| CrateIn {
         name,
         version: "1.0.0",
@@ -506,7 +527,7 @@ fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
         dir,
         role,
         pack_kind: 3,
-        pack_len: u64::try_from(library.len()).expect("fixture length"),
+        pack_len,
         pack: digest,
     };
     let crates = [
@@ -549,8 +570,14 @@ fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
     files.insert(blaze_toolchain::Hex::of(&digest).as_str().to_string(), library);
 
     let needs = crate::Needs { std: true, bstd: false, proc_macro: true, test: false };
-    let full = Toolchain::open(&mut Memory(files.clone()), id, TRIPLE, needs, b()).expect("open full");
-    let lean = Toolchain::open_without_std_backtrace(&mut Memory(files), id, TRIPLE, needs, b()).expect("open lean");
+    let full = match Toolchain::open(&mut Memory(files.clone()), id, TRIPLE, needs, b()) {
+        Ok(value) => value,
+        Err(err) => panic!("open full: {err:?}"),
+    };
+    let lean = match Toolchain::open_without_std_backtrace(&mut Memory(files), id, TRIPLE, needs, b()) {
+        Ok(value) => value,
+        Err(err) => panic!("open lean: {err:?}"),
+    };
 
     let full_names: StdVec<&str> = full.crates().iter().map(|c| c.name).collect();
     let lean_names: StdVec<&str> = lean.crates().iter().map(|c| c.name).collect();
@@ -561,21 +588,27 @@ fn open_without_std_backtrace_strips_symbolizer_and_keeps_core_key() {
     assert!(!lean_names.contains(&"miniz_oxide"), "lean std must omit miniz_oxide: {lean_names:?}");
     assert!(lean_names.contains(&"rustc_demangle"), "non-optional rustc_demangle stays: {lean_names:?}");
 
-    let full_std = &full.crates()[full.std().expect("full std")];
-    let lean_std = &lean.crates()[lean.std().expect("lean std")];
+    let Some(full_std) = full.std() else { panic!("full std") };
+    let full_std = &full.crates()[full_std];
+    let Some(lean_std) = lean.std() else { panic!("lean std") };
+    let lean_std = &lean.crates()[lean_std];
     assert!(lean_std.cfg.contains(&("backtrace_in_libstd", None)), "backtrace_in_libstd must stay set so symbolize selects mod noop");
     assert!(lean_std.features.contains(&"panic-unwind"), "panic-unwind must stay enabled");
     assert!(!lean_std.features.contains(&"backtrace"), "backtrace feature must be stripped");
     assert!(!lean_std.cfg.contains(&("feature", Some("backtrace"))));
     assert_ne!(full_std.key, lean_std.key, "lean std must get a distinct CrateItemKey (Rule 21)");
+    let Some(full_core) = full.core() else { panic!("full core") };
+    let Some(lean_core) = lean.core() else { panic!("lean core") };
     assert_eq!(
-        full.crates()[full.core().expect("full core")].key,
-        lean.crates()[lean.core().expect("lean core")].key,
+        full.crates()[full_core].key,
+        lean.crates()[lean_core].key,
         "core key must remain identical for Stage::Names sharing"
     );
+    let Some(full_alloc) = full.alloc() else { panic!("full alloc") };
+    let Some(lean_alloc) = lean.alloc() else { panic!("lean alloc") };
     assert_eq!(
-        full.crates()[full.alloc().expect("full alloc")].key,
-        lean.crates()[lean.alloc().expect("lean alloc")].key,
+        full.crates()[full_alloc].key,
+        lean.crates()[lean_alloc].key,
         "alloc key must remain identical for Stage::Names sharing"
     );
 }
@@ -641,7 +674,10 @@ fn a_toolchain_crates_key_covers_its_target_and_dependencies() {
     let std = "#![no_std]\npub mod prelude { pub mod rust_2021 {} pub mod rust_2024 {} }";
     let mac: &[(&str, Option<&str>)] = &[("target_os", Some("macos")), ("unix", None)];
     let linux: &[(&str, Option<&str>)] = &[("target_os", Some("linux")), ("unix", None)];
-    let key = |tc: &Toolchain<'static, StdVec<u8>>, role: Option<usize>| tc.crates()[role.expect("the role")].key;
+    let key = |tc: &Toolchain<'static, StdVec<u8>>, role: Option<usize>| {
+        let Some(index) = role else { panic!("the role") };
+        tc.crates()[index].key
+    };
     let (a, same, other_std, other_target) = (toolchain_of(needs, std, mac), toolchain_of(needs, std, mac), toolchain_of(needs, "#![no_std]\npub mod prelude { pub mod rust_2021 {} pub mod rust_2024 {} pub fn added() {} }", mac), toolchain_of(needs, std, linux));
     assert_eq!(key(a, a.std()), key(same, same.std()));
     assert_ne!(key(a, a.std()), key(other_std, other_std.std()), "a changed std left its key unchanged");
@@ -710,7 +746,7 @@ fn the_world_resolves() {
     let inputs = w.inputs(g());
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
     let app = by_name(&w, "app")[0];
-    let at = w.crates.iter().position(|c| core::ptr::eq(c, app)).expect("app");
+    let Some(at) = w.crates.iter().position(|c| core::ptr::eq(c, app)) else { panic!("app") };
     let c = names.krate(at);
     // Its root, `inner` from its file, `off` cfg'd out.
     assert_eq!(c.tree.modules.len(), 2, "{:?}", c.tree.notes);
@@ -750,7 +786,7 @@ fn an_include_under_the_crates_own_root_is_served() {
     let w = made(&IN_ORDER);
     let inputs = w.inputs(g());
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
-    let at = w.crates.iter().position(|c| c.input.name == "util").expect("util");
+    let Some(at) = w.crates.iter().position(|c| c.input.name == "util") else { panic!("util") };
     let c = names.krate(at);
     let made: StdVec<&str> = c.expansions.values().filter_map(|e| e.made.map(|m| m.text)).collect();
     assert!(made.contains(&"pub fn more( ) { }"), "util's include of its own file by CARGO_MANIFEST_DIR: {made:?}; notes: {:?}", c.notes);
@@ -769,7 +805,7 @@ fn file_in_a_dependency_is_its_name_version_and_path() {
     let w = made(&IN_ORDER);
     let inputs = w.inputs(g());
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
-    let at = w.crates.iter().position(|c| c.input.name == "util").expect("util");
+    let Some(at) = w.crates.iter().position(|c| c.input.name == "util") else { panic!("util") };
     let c = names.krate(at);
     let made: StdVec<&str> = c.expansions.values().filter_map(|e| e.made.map(|m| m.text)).collect();
     assert!(made.contains(&"pub fn named( ) { }"), "util's include by file!(): {made:?}; notes: {:?}", c.notes);
@@ -789,7 +825,7 @@ fn module_path_line_and_column_in_eager_input_are_the_call_s() {
     let w = made(&IN_ORDER);
     let inputs = w.inputs(g());
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
-    let at = w.crates.iter().position(|c| c.input.name == "util").expect("util");
+    let Some(at) = w.crates.iter().position(|c| c.input.name == "util") else { panic!("util") };
     let c = names.krate(at);
     let made: StdVec<&str> = c.expansions.values().filter_map(|e| e.made.map(|m| m.text)).collect();
     assert!(made.contains(&"pub fn placed( ) { }"), "util's include by module_path!/line!/column!: {made:?}; notes: {:?}", c.notes);
@@ -874,7 +910,11 @@ fn target_lib_extern_crate_proc_macro_resolves_and_negative_control_fails() {
 name = "pm2"
 version = "0.1.0"
 "#;
-    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(PM2_LOCK.as_bytes(), g()).expect("lock")));
+    let lock = match Lock::read(PM2_LOCK.as_bytes(), g()) {
+        Ok(lock) => lock,
+        Err(err) => panic!("lock: {err:?}"),
+    };
+    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(lock));
     let graph = fixture_graph([unit(lock, "pm2", UnitKind::Lib, false, RUST21, &[], None)]);
 
     struct OneMember;
@@ -892,7 +932,7 @@ version = "0.1.0"
         m.insert("pm2/src/lib.rs", src);
         let co: &'static Files = StdBox::leak(StdBox::new(Files(m)));
         let w = world(graph, lock, listed, &mut places, co, b()).unwrap_or_else(|e| panic!("{e}"));
-        let pm_id = w.sysroot.proc_macro.expect("Rust target world populates Sysroot::proc_macro");
+        let Some(pm_id) = w.sysroot.proc_macro else { panic!("Rust target world populates Sysroot::proc_macro") };
         assert_eq!(w.crates[pm_id.index()].input.name, "proc_macro");
         let bytes = encode(&w, &|_| None, g()).unwrap_or_else(|e| panic!("{e}"));
         let cl = CrateList::open(&bytes).unwrap_or_else(|e| panic!("{e}"));
@@ -900,7 +940,8 @@ version = "0.1.0"
         assert_eq!(cl.sysroot()[3], Some(pm_id.index()));
         let inputs = w.inputs(g());
         let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
-        let at = crate::index(w.crate_of_unit[0].expect("pm2"));
+        let Some(pm2) = w.crate_of_unit[0] else { panic!("pm2") };
+        let at = crate::index(pm2);
         let errors: usize = names.krate(at).done.values().map(|r| r.scope.errors.len()).sum();
         let bound = names
             .lookup(names.root(at), blaze_surface::Namespace::Types, "TokenStream")
@@ -938,8 +979,12 @@ version = "0.1.0"
 name = "rust_sib"
 version = "0.1.0"
 "#;
-    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(MIXED_LOCK.as_bytes(), g()).expect("lock")));
-    let blz_pkg = lock.named("blz").next().expect("blz");
+    let lock = match Lock::read(MIXED_LOCK.as_bytes(), g()) {
+        Ok(lock) => lock,
+        Err(err) => panic!("lock: {err:?}"),
+    };
+    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(lock));
+    let Some(blz_pkg) = lock.named("blz").next() else { panic!("blz") };
 
     struct Placed {
         blz: LockId,
@@ -966,7 +1011,8 @@ version = "0.1.0"
         m.insert("rust_sib/src/lib.rs", "pub fn ok() {}\n");
         let co: &'static Files = StdBox::leak(StdBox::new(Files(m)));
         let w = world(graph, lock, listed, &mut places, co, b()).unwrap_or_else(|e| panic!("{e}"));
-        let blz_at = crate::index(w.crate_of_unit[0].expect("blz"));
+        let Some(blz) = w.crate_of_unit[0] else { panic!("blz") };
+        let blz_at = crate::index(blz);
         let blz_key = w.crates[blz_at].input.key;
         let imp_key = crate::implicit_key(&listed.toolchain, w.crates[blz_at].input.implicit).unwrap_or_else(|e| panic!("{e}"));
         let inputs = w.inputs(g());
@@ -1006,7 +1052,10 @@ fn a_checkout_placement_must_agree_on_directory_and_membership() {
 fn implicit_identity_includes_entry_and_prelude() {
     let tc = toolchain(crate::Needs { std: false, bstd: true, proc_macro: false, test: false });
     let implicit = blaze_unit_graph::implicit(BLAZE, &UnitKind::Lib);
-    let key = |i| crate::implicit_key(tc, i).expect("bstd");
+    let key = |i| match crate::implicit_key(tc, i) {
+        Ok(key) => key,
+        Err(err) => panic!("bstd: {err:?}"),
+    };
     let mut changed = implicit;
     changed.entry = !implicit.entry;
     assert_ne!(key(implicit), key(changed));
@@ -1017,7 +1066,8 @@ fn implicit_identity_includes_entry_and_prelude() {
     let mut world = made(&IN_ORDER);
     let mut before = GuardedVec::new_in(g());
     world.write(&mut before);
-    let blz = crate::index(world.crate_of_unit[7].expect("blz"));
+    let Some(blz) = world.crate_of_unit[7] else { panic!("blz") };
+    let blz = crate::index(blz);
     world.crates[blz].input.implicit.entry = true;
     let mut after = GuardedVec::new_in(g());
     world.write(&mut after);
@@ -1028,17 +1078,28 @@ fn implicit_identity_includes_entry_and_prelude() {
 fn a_failed_correction_read_preserves_the_pack_refusal() {
     use blaze_fetch::correct::{TABLE, Table};
     use blaze_fetch::pack::{Builder, Kind, Limits};
-    let table = Table::read(TABLE, blaze_lex::Cpu::BASELINE, g()).unwrap_or_else(|_| panic!("correction table"));
-    let row = table.find_text("synstructure", "0.13.1").expect("synstructure correction");
+    let Ok(table) = Table::read(TABLE, blaze_lex::Cpu::BASELINE, g()) else { panic!("correction table") };
+    let Some(row) = table.find_text("synstructure", "0.13.1") else { panic!("synstructure correction") };
     let limits = Limits { most_files: 8, most_bytes: 4096, most_path: 128 };
-    let mut builder = Builder::new(Kind::Tree, [7; 32], limits, 0, g()).expect("builder");
-    builder.file("src", blaze_fetch::Mode::Submodule, &[1; 20]).expect("gitlink");
-    let bytes = builder.finish().expect("pack").to_vec();
-    let pack = PackView::open_verified(StdBox::leak(bytes.into_boxed_slice())).expect("verified pack");
+    let mut builder = match Builder::new(Kind::Tree, [7; 32], limits, 0, g()) {
+        Ok(value) => value,
+        Err(err) => panic!("builder: {err:?}"),
+    };
+    if let Err(err) = builder.file("src", blaze_fetch::Mode::Submodule, &[1; 20]) {
+        panic!("gitlink: {err:?}");
+    }
+    let bytes = match builder.finish() {
+        Ok(bytes) => bytes.to_vec(),
+        Err(err) => panic!("pack: {err:?}"),
+    };
+    let pack = match PackView::open_verified(StdBox::leak(bytes.into_boxed_slice())) {
+        Ok(value) => value,
+        Err(err) => panic!("verified pack: {err:?}"),
+    };
     let unit = StdBox::leak(StdBox::new(unit(lock(), "util", UnitKind::Lib, false, RUST21, &[], None)));
     let mut corrected = GuardedVec::new_in(g());
     let mut used = GuardedVec::new_in(g());
-    let error = crate::correct_pack(row, pack, 1, "", unit, &mut corrected, &mut used, b()).expect_err("refused read");
+    let Err(error) = crate::correct_pack(row, pack, 1, "", unit, &mut corrected, &mut used, b()) else { panic!("refused read") };
     assert!(matches!(error, WorldError::Correction { why, .. } if why.contains("src/lib.rs") && why.contains("Submodule")));
     assert!(corrected.is_empty() && used.is_empty());
 }

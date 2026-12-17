@@ -134,7 +134,7 @@ mod tests {
     use blaze_typeck::{Mutbl, Name, UsingParam};
 
     #[test]
-    fn capability_names_and_ground_abi_round_trip() {
+    fn capability_names_and_ground_abi_round_trip() -> Result<(), BuildError> {
         let custom = UsingCap::Custom(Name::of("io"));
         for written in ["__caller_location", "__witness"] {
             let name = Name::of(written);
@@ -145,25 +145,26 @@ mod tests {
             assert_eq!(UsingParam::from_cap(cap, Mutbl::Not, 4).cap(), cap);
         }
         let mut caps = UsingCapList::EMPTY;
-        caps.push(UsingCap::Alloc).unwrap();
-        let caps = caps.with_caller_location().unwrap().with_witnesses(2).unwrap();
+        caps.push(UsingCap::Alloc)?;
+        let caps = caps.with_caller_location()?.with_witnesses(2)?;
         assert_eq!(caps.alloc_count(), 1);
         assert_eq!(caps.witness_count(), 2);
-        assert_eq!(caps.with_caller_location().unwrap(), caps);
+        assert_eq!(caps.with_caller_location()?, caps);
         assert_eq!(
-            UsingCapList::EMPTY.with_witnesses(2).unwrap().with_caller_location().unwrap().as_slice(),
+            UsingCapList::EMPTY.with_witnesses(2)?.with_caller_location()?.as_slice(),
             &[UsingCap::CallerLocation, UsingCap::Witness, UsingCap::Witness],
         );
         assert!(crate::hot_sig::FnAbiFlags::default().with_using_caps(caps).track_caller);
         assert!(UsingCapQuery::Known(caps).tracks_caller());
         assert!(!UsingCapQuery::Unknown.tracks_caller());
-        assert_eq!(UsingCapList::from_bits(caps.encode_bits().unwrap()), Some(caps));
+        assert_eq!(caps.encode_bits().and_then(UsingCapList::from_bits), Some(caps));
         assert_eq!(UsingCapList::from_bits(4), None);
-        let full = UsingCapList::EMPTY.with_witnesses(16).unwrap();
+        let full = UsingCapList::EMPTY.with_witnesses(16)?;
         assert_eq!(UsingCapList::from_bits(u32::MAX), Some(full));
         assert!(full.with_witnesses(1).is_err());
         let mut mixed = caps;
-        mixed.push(custom).unwrap();
+        mixed.push(custom)?;
         assert_eq!(mixed.encode_bits(), None);
+        Ok(())
     }
 }

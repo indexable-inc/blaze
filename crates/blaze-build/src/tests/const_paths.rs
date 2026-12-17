@@ -33,8 +33,8 @@ fn a_const_parameter_is_the_instances_argument() {
     let root = b.bin(BinOp::Add, n, one_);
     for (arg, want) in [(41u128, 42u128), (6, 7)] {
         let mut ground = PortableTys::new_in(Alloc::global());
-        let ty = ground.intern(U32).expect("a type interns");
-        let value = ground.intern(PNode::ConstValue { ty, bits: arg }).expect("a value interns");
+        let ty = fixture_ok(ground.intern(U32), "a type interns");
+        let value = fixture_ok(ground.intern(PNode::ConstValue { ty, bits: arg }), "a value interns");
         let built = build_instance(&w, &b, MAIN, root, &[value], &mut ground).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(one(&built, &[]), want, "`N + 1` at N = {arg}");
     }
@@ -52,7 +52,7 @@ fn a_const_parameter_is_the_instances_argument() {
 fn a_constants_fn_pointer_is_a_reference_of_the_function() {
     let mut w = TestWorld::new();
     let u32_ = w.ty(U32);
-    let io = w.types.intern_list(&[u32_]).expect("a list interns");
+    let io = fixture_ok(w.types.intern_list(&[u32_]), "a list interns");
     let fn_ptr = PNode::FnPtr(io, blaze_typeck::FnPtrHeader::RUST);
     w.func(1, "main", &[], fn_ptr);
     w.func(40, "seven", &[], U32);

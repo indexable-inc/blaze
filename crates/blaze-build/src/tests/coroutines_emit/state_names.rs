@@ -16,6 +16,7 @@
 //! - The control: the same table without `a`'s row: `a`'s home is a slot the walk made that the
 //!   table does not name, read after the resume (`a + r`): refused by name.
 
+use crate::tests::fixture_ok;
 use alloc::alloc::Global;
 use alloc::vec::Vec as StdVec;
 
@@ -49,7 +50,7 @@ impl Laid {
             .map(|(i, s)| StateName {
                 identity: s.0,
                 offset: l.field[i],
-                size: u32::try_from(s.1.0).expect("fixture fits u32"),
+                size: fixture_ok(u32::try_from(s.1.0), "fixture fits u32"),
                 flag: l.flag[i],
                 rest: l.rest[i],
             })
@@ -134,7 +135,7 @@ fn lay_state_with_upvar_flags_places_flags_inside_region() {
     for (i, &flag_off) in laid.upvar_flag.iter().enumerate() {
         assert!(flag_off >= region.start && flag_off + 1 <= region.end);
         rows.push(StateName {
-            identity: Identity::Binding(PatId(u32::try_from(i).expect("fixture fits u32"))),
+            identity: Identity::Binding(PatId(fixture_ok(u32::try_from(i), "fixture fits u32"))),
             offset: flag_off,
             size: 0,
             flag: Some(flag_off),
@@ -143,9 +144,9 @@ fn lay_state_with_upvar_flags_places_flags_inside_region() {
     }
     for (i, &(size, _)) in saved_sizes.iter().enumerate() {
         rows.push(StateName {
-            identity: Identity::Binding(PatId(u32::try_from(i + 10).expect("fixture fits u32"))),
+            identity: Identity::Binding(PatId(fixture_ok(u32::try_from(i + 10), "fixture fits u32"))),
             offset: laid.field[i],
-            size: u32::try_from(size).expect("fixture fits u32"),
+            size: fixture_ok(u32::try_from(size), "fixture fits u32"),
             flag: laid.flag[i],
             rest: laid.rest[i],
         });

@@ -425,8 +425,8 @@ mod tests {
             let ro = handler.root().narrow_read_only();
 
             // 1. Existing non-empty file reads back exact bytes into caller-owned DmaBuf.
-            let expected_len = u32::try_from(expected.len()).expect("fixture length");
-            let capacity = expected_len.checked_add(32).expect("fixture capacity");
+            let Ok(expected_len) = u32::try_from(expected.len()) else { panic!("fixture length") };
+            let Some(capacity) = expected_len.checked_add(32) else { panic!("fixture capacity") };
             let buf = DmaBuf::with_capacity_in(ByteLen(capacity), alloc);
             let filled = match drive(
                 &mut handler,
@@ -500,9 +500,9 @@ mod tests {
     fn stored_file_fetch_readback_empty_and_not_found_over_direct_sim() {
         let h = heap();
         let mut sim = Sim::new(42, Faults::default());
-        let present = FileName::new("files/deadbeef").expect("valid path");
-        let empty = FileName::new("files/empty").expect("valid path");
-        let missing = FileName::new("files/missing").expect("valid path");
+        let Some(present) = FileName::new("files/deadbeef") else { panic!("valid path") };
+        let Some(empty) = FileName::new("files/empty") else { panic!("valid path") };
+        let Some(missing) = FileName::new("files/missing") else { panic!("valid path") };
         let payload = b"pub const GENERATED_CONST: u32 = 42;\n";
 
         sim.change(&present, payload);
@@ -516,14 +516,20 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let mut fs = InMemoryDirectFs::new(alloc);
-        let present = FileName::new("files/cafebabe").expect("valid path");
-        let empty = FileName::new("files/zero").expect("valid path");
-        let missing = FileName::new("files/absent").expect("valid path");
+        let Some(present) = FileName::new("files/cafebabe") else { panic!("valid path") };
+        let Some(empty) = FileName::new("files/zero") else { panic!("valid path") };
+        let Some(missing) = FileName::new("files/absent") else { panic!("valid path") };
         let payload = b"stored-in-memory-bytes";
 
-        fs.open_write(&present, true, true).expect("create present");
-        fs.write_at(&present, 0, payload).expect("write present");
-        fs.open_write(&empty, true, true).expect("create empty");
+        if let Err(err) = fs.open_write(&present, true, true) {
+            panic!("{}: {err:?}", "create present");
+        }
+        if let Err(err) = fs.write_at(&present, 0, payload) {
+            panic!("{}: {err:?}", "write present");
+        }
+        if let Err(err) = fs.open_write(&empty, true, true) {
+            panic!("{}: {err:?}", "create empty");
+        }
 
         run_readback_over_backend(&mut fs, &present, payload, &empty, &missing, alloc);
     }
@@ -531,12 +537,13 @@ mod tests {
     #[test]
     fn fetch_requires_eof_even_with_a_full_or_preinitialized_buffer() {
         let alloc = heap().alloc();
-        let file = FileName::new("files/payload").expect("valid path");
+        let Some(file) = FileName::new("files/payload") else { panic!("valid path") };
         for (capacity, short) in [(0, false), (3, false), (8, false), (16, false), (8, true), (16, true)] {
             let mut sim = Sim::new(19, Faults::default());
             sim.change(&file, b"12345678");
             if short {
-                sim.short_reads(FileName::new("files").expect("valid dir"), 1);
+                let Some(dir) = FileName::new("files") else { panic!("valid dir") };
+                sim.short_reads(dir, 1);
             }
             with_brand(|brand| {
                 let mut handler = DirectFsHandler::new(&mut sim, TaskId(704), brand, alloc);
@@ -569,9 +576,10 @@ mod tests {
 
     #[test]
     fn stored_file_size_changes_after_stat_fail_even_with_short_reads() {
-        let file = FileName::new("files/payload").expect("valid path");
+        let Some(file) = FileName::new("files/payload") else { panic!("valid path") };
         let mut sim = Sim::new(19, Faults::default());
-        sim.short_reads(FileName::new("files").expect("valid dir"), 1);
+        let Some(dir) = FileName::new("files") else { panic!("valid dir") };
+        sim.short_reads(dir, 1);
         sim.change(&file, b"12345678");
         let mut bytes = [0; 9];
         assert!(matches!(super::fill_exact(&mut sim, &file, &mut bytes), Err(FsError::Io { .. })));
@@ -586,8 +594,8 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let mut sim = Sim::new(99, Faults::default());
-        let dir_name = FileName::new("files").expect("valid dir");
-        let faulty = FileName::new("files/faulty").expect("valid path");
+        let Some(dir_name) = FileName::new("files") else { panic!("valid dir") };
+        let Some(faulty) = FileName::new("files/faulty") else { panic!("valid path") };
 
         sim.change(&faulty, b"unreadable-sector-data");
         // `OpenRead` succeeds, then `ReadInto` fails with `FsError::Io`: the machine MUST emit
@@ -671,7 +679,7 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let mut sim = Sim::new(107, Faults::default());
-        let file = FileName::new("files/cancelled").expect("valid path");
+        let Some(file) = FileName::new("files/cancelled") else { panic!("valid path") };
         sim.change(&file, b"cancelled-mid-read");
 
         with_brand(|brand| {

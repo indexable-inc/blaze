@@ -893,13 +893,13 @@ fn transparent_calls_inherit_only_the_abi_fields_convention() {
     let s = g.n(PNode::Str);
     let wide = g.r(s);
     let principal = g.n(PNode::ExTrait(ItemKey(0x77), List::EMPTY));
-    let predicates = g.t.intern_list(&[principal]).unwrap();
+    let Ok(predicates) = g.t.intern_list(&[principal]) else { panic!("failed to intern {:?}", &[principal]) };
     let object = g.n(PNode::Dynamic(predicates));
     let receiver = g.r(object);
     let raw = g.n(PNode::Ptr(Mutbl::Not, u));
     let low = g.n(PNode::ConstValue { bits: 1, ty: u });
     let high = g.n(PNode::ConstValue { bits: u128::from(u64::MAX), ty: u });
-    let range = g.t.intern_list(&[low, high]).unwrap();
+    let Ok(range) = g.t.intern_list(&[low, high]) else { panic!("failed to intern {:?}", &[low, high]) };
     let nonnull = g.n(PNode::Pat(raw, range));
     let nn = g.adt(wrapper, &[nonnull]);
     let nullable = g.adt(option, &[nn]);
@@ -924,14 +924,16 @@ fn transparent_calls_inherit_only_the_abi_fields_convention() {
         (g.adt(wrapper, &[aggregate]), Pass::Ref),
         (g.adt(union, &[u]), Pass::Ref),
     ] {
-        let row = lay(&w, &mut g, &mut ls, ty).unwrap();
-        assert_eq!(ls.get(row).rust_pass(g.t.view()).unwrap(), want, "ground type {ty:?}");
+        let Ok(row) = lay(&w, &mut g, &mut ls, ty) else { panic!("expected a layout for {:?}", ty) };
+        let Ok(pass) = ls.get(row).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for {ty:?}") };
+        assert_eq!(pass, want, "ground type {ty:?}");
     }
     // Plant the old classification for the erased formatter's argument only. The
     // same pointer bytes now cross as the address of their storage.
-    let row = lay(&w, &mut g, &mut ls, nn).unwrap();
+    let Ok(row) = lay(&w, &mut g, &mut ls, nn) else { panic!("expected a layout for {:?}", nn) };
     let old = Layout { call_ty: nn, ..*ls.get(row) };
-    assert_eq!(old.rust_pass(g.t.view()).unwrap(), Pass::Ref);
+    let Ok(pass) = old.rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for the old layout") };
+    assert_eq!(pass, Pass::Ref);
     println!("transparent scalar, nullable pointer, two-word and indirect ABI classes verified");
 }
 
@@ -954,7 +956,7 @@ fn niche_single_scalar_enum_over_plain_newtype_matches_underlying_scalar_rust_pa
     let unit = g.tuple(&[]);
     let nz_i32_lo = g.n(PNode::ConstValue { bits: 1, ty: u32_t });
     let nz_i32_hi = g.n(PNode::ConstValue { bits: u128::from(u32::MAX), ty: u32_t });
-    let nz_range = g.t.intern_list(&[nz_i32_lo, nz_i32_hi]).unwrap();
+    let Ok(nz_range) = g.t.intern_list(&[nz_i32_lo, nz_i32_hi]) else { panic!("failed to intern {:?}", &[nz_i32_lo, nz_i32_hi]) };
     let nz_i32_pat = g.n(PNode::Pat(i32_t, nz_range));
     let nz_u32_pat = g.n(PNode::Pat(u32_t, nz_range));
     let non_zero_i32 = g.adt(nz_wrapper, &[nz_i32_pat]);
@@ -969,12 +971,14 @@ fn niche_single_scalar_enum_over_plain_newtype_matches_underlying_scalar_rust_pa
     let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
     let want = Pass::Scalar { ty: Ty::I32, ext: Ext::None, agg: true };
     for ty in [res_nz_i32, res_err_i32, res_err_u32] {
-        let row = lay(&w, &mut g, &mut ls, ty).unwrap();
-        assert_eq!(ls.get(row).rust_pass(g.t.view()).unwrap(), want);
+        let Ok(row) = lay(&w, &mut g, &mut ls, ty) else { panic!("expected a layout for {:?}", ty) };
+        let Ok(pass) = ls.get(row).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for {ty:?}") };
+        assert_eq!(pass, want);
     }
     // Control: the plain newtype struct itself stays indirect (`Pass::Ref`).
-    let err_row = lay(&w, &mut g, &mut ls, error_i32).unwrap();
-    assert_eq!(ls.get(err_row).rust_pass(g.t.view()).unwrap(), Pass::Ref);
+    let Ok(err_row) = lay(&w, &mut g, &mut ls, error_i32) else { panic!("expected a layout for {:?}", error_i32) };
+    let Ok(pass) = ls.get(err_row).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for the plain newtype") };
+    assert_eq!(pass, Pass::Ref);
 }
 
 #[cfg(test)]
@@ -1009,7 +1013,10 @@ fn repr_soa_plan_and_repr_wire_declaration_order() {
     let mut cols = scratch_vec(CapVec::new(), heap.alloc());
     let plan = with alloc = heap.alloc() {
         let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: heap.alloc() };
-        ls.soa_plan(particle_ty, &mut cx, &mut cols).expect("repr(soa) struct must produce SoaPlan")
+        match ls.soa_plan(particle_ty, &mut cx, &mut cols) {
+            Ok(plan) => plan,
+            Err(err) => panic!("repr(soa) struct must produce SoaPlan: {err:?}"),
+        }
     };
     assert_eq!(plan.ty, particle_ty);
     assert_eq!(plan.column_count, 4);
@@ -1023,7 +1030,10 @@ fn repr_soa_plan_and_repr_wire_declaration_order() {
 
     // Slab offsets for 10 rows: col0 [0..10], col1 aligned to 8 -> [16..96], col2 ZST -> 0, col3 [96..136], total 136.
     let mut offsets = [0u64; 4];
-    let total = SoaPlan::slab_offsets(&cols, 10, &mut offsets).expect("slab offsets");
+    let total = match SoaPlan::slab_offsets(&cols, 10, &mut offsets) {
+        Ok(total) => total,
+        Err(err) => panic!("slab offsets: {err:?}"),
+    };
     assert_eq!(offsets, [0, 16, 0, 96]);
     assert_eq!(total, 136);
 
@@ -1036,10 +1046,16 @@ fn repr_soa_plan_and_repr_wire_declaration_order() {
     assert_eq!(cols.len(), 4);
 
     // `#[repr(wire(v1))]` preserves declaration field order (unlike `repr(Rust)` which reorders).
-    let wire_row = lay(&w, &mut g, &mut ls, wire_ty).expect("wire layout");
+    let wire_row = match lay(&w, &mut g, &mut ls, wire_ty) {
+        Ok(row) => row,
+        Err(err) => panic!("wire layout: {err:?}"),
+    };
     assert_eq!(ls.field_offset(wire_row, 0), Some(0));
     assert_eq!(ls.field_offset(wire_row, 1), Some(8));
-    let rust_row = lay(&w, &mut g, &mut ls, plain_ty).expect("rust layout");
+    let rust_row = match lay(&w, &mut g, &mut ls, plain_ty) {
+        Ok(row) => row,
+        Err(err) => panic!("rust layout: {err:?}"),
+    };
     assert_eq!(ls.field_offset(rust_row, 1), Some(0));
     assert_eq!(ls.field_offset(rust_row, 0), Some(8));
 }
@@ -1097,7 +1113,7 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
     let unit = g.tuple(&[]);
     let nz_lo = g.n(PNode::ConstValue { bits: 1, ty: u32_t });
     let nz_hi = g.n(PNode::ConstValue { bits: u128::from(u32::MAX), ty: u32_t });
-    let nz_range = g.t.intern_list(&[nz_lo, nz_hi]).unwrap();
+    let Ok(nz_range) = g.t.intern_list(&[nz_lo, nz_hi]) else { panic!("failed to intern {:?}", &[nz_lo, nz_hi]) };
     let nz_pat = g.n(PNode::Pat(i32_t, nz_range));
     let non_zero_i32 = g.adt(nz_wrapper, &[nz_pat]);
     let error_i32 = g.adt(plain_newtype, &[non_zero_i32]);
@@ -1122,7 +1138,7 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
         let nested = g.adt(nested_outer, &[inner_enum]);
         let one_var = g.adt(single_enum, &[inner_enum]);
         let cell = g.adt(unsafe_cell, &[inner_enum]);
-        let single_arm_list = g.t.intern_list(&[inner_enum]).unwrap();
+        let Ok(single_arm_list) = g.t.intern_list(&[inner_enum]) else { panic!("failed to intern {:?}", &[inner_enum]) };
         let single_arm_union = g.n(PNode::Union(single_arm_list));
 
         for (kind, ty) in [
@@ -1133,9 +1149,10 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
             ("UnsafeCell<E>", cell),
             ("PNode::Union([E])", single_arm_union),
         ] {
-            let row = lay(&w, &mut g, &mut ls, ty).unwrap();
+            let Ok(row) = lay(&w, &mut g, &mut ls, ty) else { panic!("expected a layout for {:?}", ty) };
+            let Ok(pass) = ls.get(row).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for {kind} over {label}") };
             assert_eq!(
-                ls.get(row).rust_pass(g.t.view()).unwrap(),
+                pass,
                 want,
                 "{kind} over {label} must preserve niche-scalar Rust pass"
             );
@@ -1146,7 +1163,7 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
         let plain = g.adt(plain_wrap, &[inner_enum]);
         let mu = g.adt(maybe_uninit, &[inner_enum]);
         let u_adt = g.adt(multi_union, &[inner_enum]);
-        let multi_arm_list = g.t.intern_list(&[inner_enum, u64_t]).unwrap();
+        let Ok(multi_arm_list) = g.t.intern_list(&[inner_enum, u64_t]) else { panic!("failed to intern {:?}", &[inner_enum, u64_t]) };
         let multi_arm_union = g.n(PNode::Union(multi_arm_list));
         for (kind, ty) in [
             ("Plain(E)", plain),
@@ -1154,9 +1171,10 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
             ("MultiUnion<E>", u_adt),
             ("PNode::Union([E, u64])", multi_arm_union),
         ] {
-            let row = lay(&w, &mut g, &mut ls, ty).unwrap();
+            let Ok(row) = lay(&w, &mut g, &mut ls, ty) else { panic!("expected a layout for {:?}", ty) };
+            let Ok(pass) = ls.get(row).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for {kind} over {label}") };
             assert_eq!(
-                ls.get(row).rust_pass(g.t.view()).unwrap(),
+                pass,
                 Pass::Ref,
                 "{kind} over {label} must stay indirect (Pass::Ref)"
             );
@@ -1166,11 +1184,13 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
     // Confirm `MaybeUninit<u32>` agrees with `MaybeUninit<E>` (`Pass::Ref`), while
     // `ManuallyDrop<u32>` agrees with `ManuallyDrop<Result<(), Error>>` (`Pass::Scalar(I32)`).
     let mu_u32_ty = g.adt(maybe_uninit, &[u32_t]);
-    let mu_u32 = lay(&w, &mut g, &mut ls, mu_u32_ty).unwrap();
-    assert_eq!(ls.get(mu_u32).rust_pass(g.t.view()).unwrap(), Pass::Ref);
+    let Ok(mu_u32) = lay(&w, &mut g, &mut ls, mu_u32_ty) else { panic!("expected a layout for {:?}", mu_u32_ty) };
+    let Ok(pass) = ls.get(mu_u32).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for MaybeUninit<u32>") };
+    assert_eq!(pass, Pass::Ref);
     let md_u32_ty = g.adt(manually_drop, &[u32_t]);
-    let md_u32 = lay(&w, &mut g, &mut ls, md_u32_ty).unwrap();
-    assert_eq!(ls.get(md_u32).rust_pass(g.t.view()).unwrap(), Pass::Scalar { ty: Ty::I32, ext: Ext::None, agg: true });
+    let Ok(md_u32) = lay(&w, &mut g, &mut ls, md_u32_ty) else { panic!("expected a layout for {:?}", md_u32_ty) };
+    let Ok(pass) = ls.get(md_u32).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for ManuallyDrop<u32>") };
+    assert_eq!(pass, Pass::Scalar { ty: Ty::I32, ext: Ext::None, agg: true });
 
     // Multi-word niche enum (`Option<(u64, NonZeroI32)>`) has no single scalar and stays `Pass::Ref`,
     // even inside `ManuallyDrop`.
@@ -1178,8 +1198,9 @@ fn transparent_wrappers_preserve_niche_single_scalar_enum_rust_pass() {
     let pair_niche = g.adt(option, &[pair_ty]);
     let md_pair_niche = g.adt(manually_drop, &[pair_niche]);
     for ty in [pair_niche, md_pair_niche] {
-        let row = lay(&w, &mut g, &mut ls, ty).unwrap();
-        assert_eq!(ls.get(row).rust_pass(g.t.view()).unwrap(), Pass::Ref);
+        let Ok(row) = lay(&w, &mut g, &mut ls, ty) else { panic!("expected a layout for {:?}", ty) };
+        let Ok(pass) = ls.get(row).rust_pass(g.t.view()) else { panic!("expected a Rust ABI class for {ty:?}") };
+        assert_eq!(pass, Pass::Ref);
     }
 }
 

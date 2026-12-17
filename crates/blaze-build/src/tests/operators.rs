@@ -491,8 +491,14 @@ fn agree(w: &World, form: Form, named: bool, a: i32, b: i32, planted: Planted) -
 /// through locals.
 fn operators_agree(w: &World, tape: &Tape, planted: Planted) -> Result<(), Broke> {
     let form = FORMS[tape.index(FORMS.len(), "operator")];
-    let a = i32::try_from(tape.below(20_001, "a")).expect("bounded operand") - 10_000;
-    let b = if tape.coin("equal operands") { a } else { i32::try_from(tape.below(20_001, "b")).expect("bounded operand") - 10_000 };
+    let Ok(a) = i32::try_from(tape.below(20_001, "a")) else { panic!("bounded operand") };
+    let a = a - 10_000;
+    let b = if tape.coin("equal operands") {
+        a
+    } else {
+        let Ok(b) = i32::try_from(tape.below(20_001, "b")) else { panic!("bounded operand") };
+        b - 10_000
+    };
     let named = tape.coin("operands bound to locals first");
     agree(w, form, named, a, b, planted)
 }
@@ -555,7 +561,10 @@ fn an_operator_with_no_callee_row_and_no_builtin_types_is_refused_by_name() {
     fx.finish();
     let w = World { fx, main, impls: StdVec::new() };
     let (mb, root, lits) = main_body(Form::Cmp(BinOp::Eq), (1, 1), false, 4, 4);
-    let error = run_main(&w, &mb, root, &lits, Planted::Nothing).expect_err("a comparison of references with no callee is refused");
+    let error = match run_main(&w, &mb, root, &lits, Planted::Nothing) {
+        Err(error) => error,
+        Ok(value) => panic!("a comparison of references with no callee is refused: got Ok({value:?})"),
+    };
     assert!(error.contains("operator `==` on Ref("), "{error}");
     assert!(error.contains("recorded no callee"), "{error}");
 }

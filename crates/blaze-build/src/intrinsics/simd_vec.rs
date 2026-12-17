@@ -279,17 +279,20 @@ mod shuffle_tests {
     // Label each input lane with its absolute index in xy. Interpret only
     // binary native shuffles so a wide or scalar operation cannot pass.
     fn check<const N: usize>(indices: [u32; N], expected: usize) {
-        let chunk = ShuffleChunk::plan(&indices).expect("native shuffle tree");
-        let lanes = u32::try_from(N).expect("lane count");
+        let Some(chunk) = ShuffleChunk::plan(&indices) else { panic!("native shuffle tree") };
+        let Ok(lanes) = u32::try_from(N) else { panic!("lane count") };
         let inputs: [[u32; N]; 4] = chunk.sources.map(|s| {
-            core::array::from_fn(|i| s * lanes + u32::try_from(i).expect("lane index"))
+            core::array::from_fn(|i| {
+                let Ok(index) = u32::try_from(i) else { panic!("lane index") };
+                s * lanes + index
+            })
         });
         let mut shuffles = 0;
         let result = chunk.emit(inputs, |left, right, mask| {
             shuffles += 1;
             assert_eq!(mask.len(), N);
             core::array::from_fn(|i| {
-                let j = usize::try_from(mask[i]).expect("shuffle index");
+                let Ok(j) = usize::try_from(mask[i]) else { panic!("shuffle index") };
                 if j < N { left[j] } else { right[j - N] }
             })
         });

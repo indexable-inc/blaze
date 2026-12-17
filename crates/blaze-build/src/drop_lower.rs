@@ -1311,23 +1311,26 @@ mod tests {
 
     fn add_local(body: &mut AirBodyBuilder, ty: AirTy, kind: LocalKind) -> PlaceId
     using alloc: Alloc<'_> {
-        let local = Local(u32::try_from(body.locals.len()).unwrap());
+        let Ok(local_index) = u32::try_from(body.locals.len()) else { panic!("local index exceeds u32") };
+        let local = Local(local_index);
         body.locals.push(LocalDecl {
             ty, kind, mutable: true, drop_context: None, region_alloc: false,
         });
-        let place = PlaceId(u32::try_from(body.places.len()).unwrap());
+        let Ok(place_index) = u32::try_from(body.places.len()) else { panic!("place index exceeds u32") };
+        let place = PlaceId(place_index);
         body.places.push(Place { local, parent: None, projection: None, ty });
         place
     }
 
     fn add_block(body: &mut AirBodyBuilder, statements: &[StmtKind]) -> u32
     using alloc: Alloc<'_> {
-        let start = u32::try_from(body.statements.len()).unwrap();
+        let Ok(start) = u32::try_from(body.statements.len()) else { panic!("block start exceeds u32") };
         for &kind in statements {
             body.statements.push(Statement { kind, span: Span::default() });
         }
+        let Ok(end) = u32::try_from(body.statements.len()) else { panic!("block end exceeds u32") };
         body.blocks.push(BlockDecl {
-            stmts: Range { start, end: u32::try_from(body.statements.len()).unwrap() },
+            stmts: Range { start, end },
             kind: BlockKind::Normal,
         });
         start
@@ -1348,7 +1351,8 @@ mod tests {
             let contextual = add_local(&mut body, int, LocalKind::Param(1));
             let linear = add_local(&mut body, int, LocalKind::Param(2));
             let selector = add_local(&mut body, int, LocalKind::Param(3));
-            let ctx = Local(u32::try_from(body.locals.len()).unwrap());
+            let Ok(ctx_index) = u32::try_from(body.locals.len()) else { panic!("context index exceeds u32") };
+            let ctx = Local(ctx_index);
             add_local(&mut body, int, LocalKind::Param(4));
             let sink = add_local(&mut body, int, LocalKind::Temp(0));
             let linear_local = body.places[linear.index()].local;
@@ -1388,15 +1392,24 @@ mod tests {
             ]);
 
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
-            let body = body.verify().unwrap();
+            let body = match body.verify() {
+                Ok(body) => body,
+                Err(err) => panic!("drop fixture verification failed: {err:?}"),
+            };
             let adts = TestAdts;
             let mut ground = GroundTys::new_in(alloc);
-            let int = ground.intern(PNode::Int(IntTy::I32)).unwrap();
+            let int = match ground.intern(PNode::Int(IntTy::I32)) {
+                Ok(int) => int,
+                Err(err) => panic!("failed to intern i32: {err:?}"),
+            };
             let mut layout_cx = LayoutCx { ground: &mut ground, facts: &adts, scratch: alloc };
-            let analysis = analyze_with_coroutine(
+            let analysis = match analyze_with_coroutine(
                 body.as_lowering(), &[int], &mut Layouts::new_in(Global), &mut layout_cx, &adts,
                 &[linear_local], None, None, Global,
-            ).unwrap();
+            ) {
+                Ok(analysis) => analysis,
+                Err(err) => panic!("drop analysis failed: {err:?}"),
+            };
 
             let obligations = [
                 LinearObligation { statement: glue_stmt, place: glue, kind: ObligationKind::DropGlue },
@@ -1412,8 +1425,12 @@ mod tests {
                 assert_eq!(analysis.obligation_kind(row.statement), Some(row.kind));
             }
             assert_eq!(analysis.obligation_kind(entry), None);
-            assert_eq!(analysis.state(glue_stmt).unwrap(), drop_state);
-            assert_eq!(analysis.state(contextual_stmt).unwrap(), drop_state);
+            for statement in [glue_stmt, contextual_stmt] {
+                match analysis.state(statement) {
+                    Ok(state) => assert_eq!(state, drop_state),
+                    Err(err) => panic!("drop state at {statement}: {err:?}"),
+                }
+            }
             if drop_state == DropState::Maybe {
                 let flags = analysis.flags();
                 assert_eq!(flags.places, &[glue, contextual]);
@@ -1427,16 +1444,20 @@ mod tests {
                 assert_eq!(analysis.linear_violations(), &[LinearViolation {
                     statement: linear_stmt, place: linear, definitely_unconsumed,
                 }]);
-                match analysis.state(linear_stmt).unwrap_err() {
-                    StageBError::Unsupported { statement, operation } => {
+                match analysis.state(linear_stmt) {
+                    Err(StageBError::Unsupported { statement, operation }) => {
                         assert_eq!(statement, linear_stmt);
                         assert_eq!(operation, expected);
                     }
-                    error => panic!("unexpected linear obligation error: {error:?}"),
+                    Err(error) => panic!("unexpected linear obligation error: {error:?}"),
+                    Ok(state) => panic!("expected linear obligation error, got {state:?}"),
                 }
             } else {
                 assert!(analysis.linear_violations().is_empty());
-                assert_eq!(analysis.state(linear_stmt).unwrap(), DropState::Uninit);
+                match analysis.state(linear_stmt) {
+                    Ok(state) => assert_eq!(state, DropState::Uninit),
+                    Err(err) => panic!("linear drop state failed: {err:?}"),
+                }
             }
         }
     }

@@ -62,7 +62,10 @@ impl Shelf for Memory {
         blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
-        Ok(self.0.get(name).map(|b| u64::try_from(b.len()).expect("fixture length")))
+        Ok(self.0.get(name).map(|b| match u64::try_from(b.len()) {
+            Ok(len) => len,
+            Err(err) => panic!("fixture length: {err:?}"),
+        }))
     }
     fn read(&mut self, name: &str, _size: u64) -> Result<StdVec<u8>, &'static str> {
         self.0.get(name).cloned().ok_or("gone")
@@ -89,7 +92,11 @@ impl Tree for NoFiles {
 /// `std`.
 fn hello(std: &str) -> World<'static> {
     let text = "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n";
-    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(text.as_bytes(), a()).expect("the lock reads")));
+    let lock = match Lock::read(text.as_bytes(), a()) {
+        Ok(lock) => lock,
+        Err(err) => panic!("the lock reads: {err:?}"),
+    };
+    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(lock));
     let edition = PackageEdition { syntax: Syntax::Edition2021, blaze: None };
     let mut member = crate::tests::unit(lock, "hello", UnitKind::Lib, false, edition, &[], None);
     member.cfg.clear();
@@ -185,7 +192,11 @@ fn library_features_record_round_trips_in_bytes() {
     assert!(back.iter().any(|phase| phase.needs == Needs::Std && phase.declared.contains(&"xp_probe")), "std's own feature is in the record");
     let again = encode(key, &back, a()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(bytes[..], again[..], "read back and written again: the same bytes");
-    let stored = held.get(key).unwrap_or_else(|e| panic!("{e}")).expect("the record is under its key");
+    let stored = match held.get(key) {
+        Ok(Some(stored)) => stored,
+        Ok(None) => panic!("the record is under its key"),
+        Err(e) => panic!("{e}"),
+    };
     assert_eq!(stored, &bytes[..], "the record held is the walk's listing written");
     std::println!("library features record: {} bytes, {} rows", bytes.len(), made.len());
 }
@@ -201,7 +212,7 @@ fn library_features_key_moves_with_each_input() {
     assert_ne!(at, key_of(&base, "aarch64-unknown-linux-gnu", TOOL), "the triple");
     assert_ne!(at, key_of(&base, TRIPLE, ContentId([4; 32])), "the tool");
 
-    let std_at = base.crates.iter().position(|krate| krate.input.name == "std" && matches!(krate.side, Side::Target)).expect("the world opens std");
+    let Some(std_at) = base.crates.iter().position(|krate| krate.input.name == "std" && matches!(krate.side, Side::Target)) else { panic!("the world opens std") };
     let mut cfg = hello(STAGED_STD);
     cfg.crates[std_at].input.cfg = &[("target_os", Some("linux")), ("unix", None)];
     assert_ne!(at, key_of(&cfg, TRIPLE, TOOL), "std's cfg");
@@ -212,7 +223,11 @@ fn library_features_key_moves_with_each_input() {
 
     let pack = hello(STAGED_STD);
     let root = pack.crates[std_at].input.root;
-    let tree: usize = root.strip_prefix('/').and_then(|rest| rest.split_once('/')).and_then(|(tree, _)| tree.parse().ok()).expect("a root names its tree");
+    let Some((tree, _)) = root.strip_prefix('/').and_then(|rest| rest.split_once('/')) else { panic!("a root names its tree") };
+    let tree = match tree.parse::<usize>() {
+        Ok(tree) => tree,
+        Err(err) => panic!("a root names its tree: {err:?}"),
+    };
     assert!(matches!(pack.texts.origins[tree - 1], PackOrigin::Shelf { .. }), "std's tree is a shelf pack");
     pack.texts.origins[tree - 1] = PackOrigin::Shelf { digest: [7; 32] };
     assert_ne!(at, key_of(&pack, TRIPLE, TOOL), "std's pack");
@@ -285,8 +300,8 @@ fn library_features_record_that_does_not_read_is_refused_by_name() {
 #[test]
 fn a_missing_toolchain_root_never_publishes_a_negative_listing() {
     let mut w = hello(STAGED_STD);
-    let std = w.crates.iter_mut().find(|krate| krate.input.name == "std" && krate.side == Side::Target).expect("std");
-    let (dir, _) = std.input.root.rsplit_once('/').expect("shelf root");
+    let Some(std) = w.crates.iter_mut().find(|krate| krate.input.name == "std" && krate.side == Side::Target) else { panic!("std") };
+    let Some((dir, _)) = std.input.root.rsplit_once('/') else { panic!("shelf root") };
     std.input.root = b().alloc_str(&std::format!("{dir}/absent.rs"));
     let mut held = FeatureMemory::new(a());
     match feature_table(&w, Side::Target, TRIPLE, TOOL, &mut held, a()) {
@@ -303,21 +318,29 @@ fn a_missing_toolchain_root_never_publishes_a_negative_listing() {
 #[test]
 fn a_hit_must_match_the_worlds_phase_count_and_needs() {
     let mut w = hello(STAGED_STD);
-    let std = w.crates.iter_mut().find(|krate| krate.input.name == "std" && krate.side == Side::Target).expect("std");
+    let Some(std) = w.crates.iter_mut().find(|krate| krate.input.name == "std" && krate.side == Side::Target) else { panic!("std") };
     std.input.name = "other";
     let plan = phases(&w, Side::Target, a());
     assert_eq!(plan.len(), 1);
     assert_eq!(plan[0].needs, Needs::Core);
     let key = key_of(&w, TRIPLE, TOOL);
-    let mut walked = scan_phases(&w, &plan, TRIPLE, a()).expect("scan core");
+    let mut walked = match scan_phases(&w, &plan, TRIPLE, a()) {
+        Ok(value) => value,
+        Err(err) => panic!("scan core: {err:?}"),
+    };
     walked[0].needs = Needs::Std;
     for (listing, why) in [
         (&walked[..0], FeatureRecordWhy::Phases { count: 0 }),
         (&walked[..], FeatureRecordWhy::Needs { at: crate::lib_features_record::HEADER, found: 1 }),
     ] {
-        let bytes = encode(key, listing, a()).expect("well-formed record");
+        let bytes = match encode(key, listing, a()) {
+            Ok(value) => value,
+            Err(err) => panic!("well-formed record: {err:?}"),
+        };
         let mut held = FeatureMemory::new(a());
-        held.put(key, &bytes).expect("insert");
+        if let Err(err) = held.put(key, &bytes) {
+            panic!("insert: {err:?}");
+        }
         match feature_table_by(&w, Side::Target, TRIPLE, TOOL, &mut held, a(), |_, _| panic!("hit walked")) {
             Err(FeatureTableError::Record(error)) => assert_eq!(error.why, why),
             Err(error) => panic!("wrong refusal: {error}"),

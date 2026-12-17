@@ -1506,11 +1506,16 @@ mod digest_tests {
     fn projection_identity_preserves_both_the_trait_and_the_name() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut g = PortableTys::new_in(alloc);
-        let term = g.intern(PNode::Bool).unwrap();
+        let Ok(term) = g.intern(PNode::Bool) else { panic!("expected bool") };
         let mut projection = |key, name| {
-            let p = g.intern(PNode::ExProj { trait_: ItemKey(key), name: Name(name), args: List::EMPTY, term }).unwrap();
-            let list = g.intern_list(&[p]).unwrap();
-            type_id_hash(g.intern(PNode::Dynamic(list)).unwrap(), g.view(), alloc).unwrap()
+            let Ok(p) = g.intern(PNode::ExProj { trait_: ItemKey(key), name: Name(name), args: List::EMPTY, term })
+            else { panic!("expected projection") };
+            let Ok(list) = g.intern_list(&[p]) else { panic!("expected projection list") };
+            let Ok(ty) = g.intern(PNode::Dynamic(list)) else { panic!("expected dynamic type") };
+            match type_id_hash(ty, g.view(), alloc) {
+                Ok(hash) => hash,
+                Err(err) => panic!("projection hash: {err:?}"),
+            }
         };
         let high = 1u128 << 64;
         let both = projection(high | 7, 3);
@@ -1523,12 +1528,17 @@ mod digest_tests {
     fn doubling(ground: &mut PortableTys<'_>, depth: u32, noise: usize) -> PTy {
         let others = [PNode::Bool, PNode::Char, PNode::Str, PNode::Never, PNode::Uint(UintTy::U16)];
         for &other in others.iter().take(noise) {
-            ground.intern(other).expect("an unrelated type");
+            if let Err(err) = ground.intern(other) {
+                panic!("an unrelated type: {err:?}");
+            }
         }
-        let mut t = ground.intern(PNode::Uint(UintTy::U8)).expect("u8");
+        let Ok(mut t) = ground.intern(PNode::Uint(UintTy::U8)) else { panic!("u8") };
         for _ in 0..depth {
-            let pair = ground.intern_list(&[t, t]).expect("a pair");
-            t = ground.intern(PNode::Tuple(pair)).expect("a tuple");
+            let Ok(pair) = ground.intern_list(&[t, t]) else { panic!("a pair") };
+            t = match ground.intern(PNode::Tuple(pair)) {
+                Ok(tuple) => tuple,
+                Err(err) => panic!("a tuple: {err:?}"),
+            };
         }
         t
     }
@@ -1575,18 +1585,21 @@ mod digest_tests {
         let mut g = PortableTys::new_in(alloc);
         let dag = doubling(&mut g, 40, 0);
         let key = ItemKey(91);
-        let opaque = g.intern(PNode::Opaque(key, List::EMPTY)).unwrap();
-        let concrete = g.intern(PNode::Char).unwrap();
+        let Ok(opaque) = g.intern(PNode::Opaque(key, List::EMPTY)) else { panic!("expected opaque type") };
+        let Ok(concrete) = g.intern(PNode::Char) else { panic!("expected char") };
         let mut root = |ty| {
-            let wrapped = g.intern(PNode::OutRef(ty)).unwrap();
-            let args = g.intern_list(&[wrapped, dag]).unwrap();
-            g.intern(PNode::Tuple(args)).unwrap()
+            let Ok(wrapped) = g.intern(PNode::OutRef(ty)) else { panic!("expected out ref") };
+            let Ok(args) = g.intern_list(&[wrapped, dag]) else { panic!("expected tuple arguments") };
+            match g.intern(PNode::Tuple(args)) {
+                Ok(tuple) => tuple,
+                Err(err) => panic!("root tuple: {err:?}"),
+            }
         };
         let tr = root(opaque);
         let imp = root(concrete);
         let mut out = Vec::new_in(alloc);
         for _ in 0..2 {
-            rpitit_opaques(g.view(), tr, &mut out, alloc).unwrap();
+            assert_eq!(rpitit_opaques(g.view(), tr, &mut out, alloc), Ok(()));
             assert_eq!(&out[..], &[(key, opaque, List::EMPTY)]);
         }
         assert_eq!(rpitit_place(g.view(), tr, g.view(), imp, key, alloc), Ok(concrete));
@@ -1602,7 +1615,10 @@ mod digest_tests {
             visits += 1;
             kids.clear();
             with alloc = scratch {
-                each_child_cap(ground, ground.node(t).expect("a ground type"), &mut kids).expect("its children");
+                let Ok(node) = ground.node(t) else { panic!("a ground type") };
+                if let Err(err) = each_child_cap(ground, node, &mut kids) {
+                    panic!("its children: {err:?}");
+                }
                 left.extend_from_slice(&kids);
             }
         }
@@ -1619,27 +1635,35 @@ mod digest_tests {
         let mut a = PortableTys::new_in(alloc);
         let t = doubling(&mut a, 40, 0);
         let mut digests = Digests::new_in(alloc);
-        let d = digests.of(t, a.view()).expect("a digest");
+        let Ok(d) = digests.of(t, a.view()) else { panic!("a digest") };
         assert_eq!(digests.hashed, 41, "one hash a distinct type");
         assert_eq!(digests.memo.len(), 41);
         let mut b = PortableTys::new_in(alloc);
         let u = doubling(&mut b, 40, 5);
         assert_ne!(t, u, "the two tables give the type other ids");
         let mut again = Digests::new_in(alloc);
-        assert_eq!(again.of(u, b.view()).expect("a digest"), d, "content only (rule 25)");
+        let Ok(other) = again.of(u, b.view()) else { panic!("a digest") };
+        assert_eq!(other, d, "content only (rule 25)");
         let code = ContentId([3; 32]);
-        let key_a = instance_key(code, a.intern_list(&[t]).expect("args"), a.view(), alloc).expect("a key");
-        let key_b = instance_key(code, b.intern_list(&[u]).expect("args"), b.view(), alloc).expect("a key");
+        let Ok(args_a) = a.intern_list(&[t]) else { panic!("args") };
+        let Ok(key_a) = instance_key(code, args_a, a.view(), alloc) else { panic!("a key") };
+        let Ok(args_b) = b.intern_list(&[u]) else { panic!("args") };
+        let Ok(key_b) = instance_key(code, args_b, b.view(), alloc) else { panic!("a key") };
         assert_eq!(key_a, key_b);
         let shallower = doubling(&mut a, 39, 0);
-        let key_c = instance_key(code, a.intern_list(&[shallower]).expect("args"), a.view(), alloc).expect("a key");
+        let Ok(args_c) = a.intern_list(&[shallower]) else { panic!("args") };
+        let Ok(key_c) = instance_key(code, args_c, a.view(), alloc) else { panic!("a key") };
         assert_ne!(key_a, key_c, "another type, another key");
-        assert_eq!(type_id_hash(t, a.view(), alloc).expect("a type id"), type_id_hash(u, b.view(), alloc).expect("a type id"));
+        let Ok(id_a) = type_id_hash(t, a.view(), alloc) else { panic!("a type id") };
+        let Ok(id_b) = type_id_hash(u, b.view(), alloc) else { panic!("a type id") };
+        assert_eq!(id_a, id_b);
         // Control: the tree walk it replaced.
         let small = doubling(&mut a, 10, 0);
         assert_eq!(tree_walk_visits(a.view(), small, alloc), (1 << 11) - 1, "control: the tree is exponential");
         let mut small_digests = Digests::new_in(alloc);
-        small_digests.of(small, a.view()).expect("a digest");
+        if let Err(err) = small_digests.of(small, a.view()) {
+            panic!("a digest: {err:?}");
+        }
         assert_eq!(small_digests.hashed, 11, "and the digest linear at the same depth");
     }
 
@@ -1675,9 +1699,11 @@ mod digest_tests {
 
     /// Interns `count` distinct dummy types into `table` so subsequent types have index `>= count`.
     fn fill_dummy_types(table: &mut PortableTys<'_>, count: u32) {
-        let u64_ty = table.intern(PNode::Uint(UintTy::U64)).expect("u64");
+        let Ok(u64_ty) = table.intern(PNode::Uint(UintTy::U64)) else { panic!("u64") };
         for bits in 0..u128::from(count) {
-            table.intern(PNode::ConstValue { ty: u64_ty, bits }).expect("dummy const");
+            if let Err(err) = table.intern(PNode::ConstValue { ty: u64_ty, bits }) {
+                panic!("dummy const: {err:?}");
+            }
         }
     }
 
@@ -1690,19 +1716,19 @@ mod digest_tests {
         let alloc = heap.alloc();
         let mut from = PortableTys::new_in(alloc);
         fill_dummy_types(&mut from, 100_000);
-        let p0 = from.intern(PNode::Param(0)).expect("Param(0)");
-        let p1 = from.intern(PNode::Param(1)).expect("Param(1)");
-        let ref_p0 = from.intern(PNode::Ref(blaze_typeck::Mutbl::Mut, p0)).expect("&mut T0");
-        let len_ty = from.intern(PNode::Uint(UintTy::Usize)).expect("usize");
-        let four = from.intern(PNode::ConstValue { ty: len_ty, bits: 4 }).expect("4");
-        let arr_p1 = from.intern(PNode::Array(p1, four)).expect("[T1; 4]");
-        let parts = from.intern_list(&[ref_p0, arr_p1, ref_p0]).expect("tuple list");
-        let compound = from.intern(PNode::Tuple(parts)).expect("compound");
+        let Ok(p0) = from.intern(PNode::Param(0)) else { panic!("Param(0)") };
+        let Ok(p1) = from.intern(PNode::Param(1)) else { panic!("Param(1)") };
+        let Ok(ref_p0) = from.intern(PNode::Ref(blaze_typeck::Mutbl::Mut, p0)) else { panic!("&mut T0") };
+        let Ok(len_ty) = from.intern(PNode::Uint(UintTy::Usize)) else { panic!("usize") };
+        let Ok(four) = from.intern(PNode::ConstValue { ty: len_ty, bits: 4 }) else { panic!("4") };
+        let Ok(arr_p1) = from.intern(PNode::Array(p1, four)) else { panic!("[T1; 4]") };
+        let Ok(parts) = from.intern_list(&[ref_p0, arr_p1, ref_p0]) else { panic!("tuple list") };
+        let Ok(compound) = from.intern(PNode::Tuple(parts)) else { panic!("compound") };
         assert!(compound.0 >= 100_000, "compound type sits past 100,000 dummy types: {}", compound.0);
 
         let mut g = PortableTys::new_in(alloc);
-        let g_u8 = g.intern(PNode::Uint(UintTy::U8)).expect("u8");
-        let g_u32 = g.intern(PNode::Uint(UintTy::U32)).expect("u32");
+        let Ok(g_u8) = g.intern(PNode::Uint(UintTy::U8)) else { panic!("u8") };
+        let Ok(g_u32) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("u32") };
         let facts = SparseFacts { trait_: ItemKey(1), assoc: blaze_typeck::Name(1) };
 
         // Bounded bump arena strictly under 1 MiB (512 KiB); refuses if full, never falls back.
@@ -1710,17 +1736,25 @@ mod digest_tests {
         let erased = blaze_own::Erased::new(&*arena);
         let scratch = erased.handle();
 
-        let expected = ground(from.view(), compound, &[g_u8, g_u32], &mut g, scratch, &facts).expect("initial ground");
+        let expected = match ground(from.view(), compound, &[g_u8, g_u32], &mut g, scratch, &facts) {
+            Ok(ty) => ty,
+            Err(err) => panic!("initial ground: {err:?}"),
+        };
         for _ in 0..100 {
-            let got = ground(from.view(), compound, &[g_u8, g_u32], &mut g, scratch, &facts).expect("sparse ground");
+            let got = match ground(from.view(), compound, &[g_u8, g_u32], &mut g, scratch, &facts) {
+                Ok(ty) => ty,
+                Err(err) => panic!("sparse ground: {err:?}"),
+            };
             assert_eq!(got, expected);
         }
         // Verify structure of grounded result: `(&mut u8, [u32; 4], &mut u8)`.
-        let PNode::Tuple(gl) = g.view().node(expected).expect("tuple") else { panic!("expected tuple") };
-        let elems = g.view().list(gl).expect("tuple elems");
+        let Ok(node) = g.view().node(expected) else { panic!("tuple") };
+        let PNode::Tuple(gl) = node else { panic!("expected tuple") };
+        let Ok(elems) = g.view().list(gl) else { panic!("tuple elems") };
         assert_eq!(elems.len(), 3);
         assert_eq!(elems[0], elems[2]);
-        assert_eq!(g.view().node(elems[0]).expect("ref"), PNode::Ref(blaze_typeck::Mutbl::Mut, g_u8));
+        let Ok(first) = g.view().node(elems[0]) else { panic!("ref") };
+        assert_eq!(first, PNode::Ref(blaze_typeck::Mutbl::Mut, g_u8));
     }
 
     /// Regression test covering the other `O(top)` sites over a shared `PortableTys` table:
@@ -1732,14 +1766,14 @@ mod digest_tests {
         let alloc = heap.alloc();
         let mut g = PortableTys::new_in(alloc);
         fill_dummy_types(&mut g, 100_000);
-        let u32_ty = g.intern(PNode::Uint(UintTy::U32)).expect("u32");
-        let bool_ty = g.intern(PNode::Bool).expect("bool");
+        let Ok(u32_ty) = g.intern(PNode::Uint(UintTy::U32)) else { panic!("u32") };
+        let Ok(bool_ty) = g.intern(PNode::Bool) else { panic!("bool") };
         let trait_ = ItemKey(0xCAFE);
         let assoc = blaze_typeck::Name(7);
-        let alias_args = g.intern_list(&[u32_ty]).expect("alias args");
-        let alias = g.intern(PNode::Alias { trait_, name: assoc, args: alias_args }).expect("alias");
-        let tup_list = g.intern_list(&[alias, bool_ty]).expect("tuple list");
-        let proj_tuple = g.intern(PNode::Tuple(tup_list)).expect("proj tuple");
+        let Ok(alias_args) = g.intern_list(&[u32_ty]) else { panic!("alias args") };
+        let Ok(alias) = g.intern(PNode::Alias { trait_, name: assoc, args: alias_args }) else { panic!("alias") };
+        let Ok(tup_list) = g.intern_list(&[alias, bool_ty]) else { panic!("tuple list") };
+        let Ok(proj_tuple) = g.intern(PNode::Tuple(tup_list)) else { panic!("proj tuple") };
         assert!(proj_tuple.0 >= 100_000);
 
         let facts = SparseFacts { trait_, assoc };
@@ -1750,25 +1784,27 @@ mod digest_tests {
         // 1) `normalize_ground` 100 times on a high-index projection tuple.
         let mut normalized = proj_tuple;
         for _ in 0..100 {
-            normalized = crate::normalize::normalize_ground(&mut g, proj_tuple, &facts, scratch).expect("sparse normalize");
+            normalized = match crate::normalize::normalize_ground(&mut g, proj_tuple, &facts, scratch) {
+                Ok(ty) => ty,
+                Err(err) => panic!("sparse normalize: {err:?}"),
+            };
         }
-        let expected_list = g.intern_list(&[u32_ty, bool_ty]).expect("expected list");
-        let expected_tuple = g.intern(PNode::Tuple(expected_list)).expect("expected tuple");
+        let Ok(expected_list) = g.intern_list(&[u32_ty, bool_ty]) else { panic!("expected list") };
+        let Ok(expected_tuple) = g.intern(PNode::Tuple(expected_list)) else { panic!("expected tuple") };
         assert_eq!(normalized, expected_tuple);
         assert!(normalized.0 >= 100_000);
 
         // 2) `Layouts::of` and `inhabited` on a high-index tuple inside the same `< 1 MiB` arena.
         let mut ls = crate::layout::Layouts::new_in(&*arena);
         let mut cx = crate::layout::LayoutCx { ground: &mut g, facts: &facts, scratch };
-        let id = ls.of(normalized, &mut cx).expect("sparse layout");
+        let Ok(id) = ls.of(normalized, &mut cx) else { panic!("sparse layout") };
         assert_eq!(ls.get(id).size, 8);
-        let ok = crate::intrinsics::validity::permits(
+        let Ok(ok) = crate::intrinsics::validity::permits(
             crate::intrinsics::validity::Check::Inhabited,
             normalized,
             &mut ls,
             &mut cx,
-        )
-        .expect("sparse inhabited");
+        ) else { panic!("sparse inhabited") };
         assert!(ok);
     }
 
@@ -1787,13 +1823,18 @@ mod digest_tests {
         let erased = blaze_own::Erased::new(&*arena);
         let scratch = erased.handle();
 
-        let grounded = ground(from.view(), dag, &[], &mut g, scratch, &facts).expect("linear DAG ground");
-        assert_eq!(type_id_hash(dag, from.view(), scratch).unwrap(), type_id_hash(grounded, g.view(), scratch).unwrap());
+        let Ok(grounded) = ground(from.view(), dag, &[], &mut g, scratch, &facts) else { panic!("linear DAG ground") };
+        let Ok(original) = type_id_hash(dag, from.view(), scratch) else { panic!("expected DAG hash") };
+        let Ok(grounded_hash) = type_id_hash(grounded, g.view(), scratch) else { panic!("expected grounded hash") };
+        assert_eq!(grounded_hash, original);
 
         // Malformed table where a parent references a child at a higher index: refused by name.
         let bad_nodes = [PNode::Ref(blaze_typeck::Mutbl::Not, PTy(1)), PNode::Bool];
         let bad_view = PTys::flat(&bad_nodes, &[]);
-        let err = ground(bad_view, PTy(0), &[], &mut g, scratch, &facts).unwrap_err();
+        let err = match ground(bad_view, PTy(0), &[], &mut g, scratch, &facts) {
+            Err(err) => err,
+            Ok(ty) => panic!("expected Err, got Ok({ty:?})"),
+        };
         assert!(matches!(err, BuildError::Malformed { what: "a child after its parent" }), "got {err:?}");
     }
 }

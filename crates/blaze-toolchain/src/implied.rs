@@ -1309,7 +1309,10 @@ mod tests {
     }
 
     fn of(text: &str) -> RootFacts {
-        root_facts(text, MAC).unwrap_or_else(|e| panic!("{e}"))
+        match root_facts(text, MAC) {
+            Ok(facts) => facts,
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// A crate of `files` (pack path, text), its root the first.
@@ -1366,11 +1369,18 @@ mod tests {
                 ("x/child.rs", "extern crate alloc;"),
                 ("child.rs", "extern crate std;"),
             ];
-            let facts = files_of(&files, MAC).expect("both child directories");
+            let facts = match files_of(&files, MAC) {
+                Ok(value) => value,
+                Err(err) => panic!("both child directories: {err:?}"),
+            };
             assert!(facts.extern_alloc && facts.extern_std);
         }
         let files = [("lib.rs", r#"#[path = "./nested"] mod m { mod x; }"#), ("nested/x.rs", "extern crate alloc;")];
-        assert!(files_of(&files, MAC).expect("normalized").extern_alloc);
+        let normalized = match files_of(&files, MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("normalized: {err:?}"),
+        };
+        assert!(normalized.extern_alloc);
         for bad in [r#"#[path = "/x.rs"] mod x;"#, r#"#[path = ".."] mod m { mod x; }"#] {
             assert_eq!(root_facts(bad, MAC), Err(ImpliedRefused::ModulePath { line: 1 }));
         }
@@ -1399,12 +1409,18 @@ mod tests {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
         let erased = blaze_own::Erased::new(&counting);
         let cycle = "#[path = \"./lib.rs\"] mod again; extern crate alloc;";
-        let facts = crate_facts("lib.rs", |p| (p == "lib.rs").then_some(cycle), MAC, erased.handle()).expect("already queued");
+        let facts = match crate_facts("lib.rs", |p| (p == "lib.rs").then_some(cycle), MAC, erased.handle()) {
+            Ok(value) => value,
+            Err(err) => panic!("already queued: {err:?}"),
+        };
         assert!(facts.extern_alloc);
         counting.assert_empty();
         let broken = [("lib.rs", "mod child;"), ("child.rs", "mod ok;\nmod gone;"), ("child/ok.rs", "")];
         let read = |p: &str| broken.iter().find(|(path, _)| *path == p).map(|(_, text)| *text);
-        let error = crate_facts("lib.rs", read, MAC, erased.handle()).expect_err("missing second child");
+        let error = match crate_facts("lib.rs", read, MAC, erased.handle()) {
+            Err(err) => err,
+            Ok(value) => panic!("missing second child: got Ok({value:?})"),
+        };
         assert_eq!(error.file(), "child.rs");
         assert_eq!(error.why, ImpliedRefused::ModuleFile { name: "gone", line: 2 });
         drop(error);
@@ -1421,13 +1437,25 @@ mod tests {
     fn an_extern_crate_in_any_module_file_is_an_edge() {
         let root = "#![no_std]\nextern crate alloc;\nmod rt;\n";
         let rt = "pub(crate) type Mark = u8;\nextern crate std;\n";
-        let nested = files_of(&[("src/lib.rs", root), ("src/rt.rs", rt)], MAC).expect("reads");
+        let nested = match files_of(&[("src/lib.rs", root), ("src/rt.rs", rt)], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(nested.extern_std && nested.extern_alloc && nested.sysroot == ImplicitSysroot::Core, "{nested:?}");
-        let off = files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(windows)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC).expect("reads");
+        let off = match files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(windows)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(!off.extern_std, "CONTROL: under a cfg that does not hold the module is not read: {off:?}");
-        let inner_off = files_of(&[("src/lib.rs", root), ("src/rt.rs", "#![cfg(windows)]\nextern crate std;\n")], MAC).expect("reads");
+        let inner_off = match files_of(&[("src/lib.rs", root), ("src/rt.rs", "#![cfg(windows)]\nextern crate std;\n")], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(!inner_off.extern_std, "a `#![cfg]` that does not hold takes its file's items");
-        let on = files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(unix)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC).expect("reads");
+        let on = match files_of(&[("src/lib.rs", "#![no_std]\n#[cfg(unix)]\nmod rt;\n"), ("src/rt.rs", rt)], MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(on.extern_std, "a cfg that holds");
         // Deeper: an inline module's `mod`, a `name/mod.rs`, a non-root file's child under its
         // stem, a `#[path]`, a block and a rename.
@@ -1438,7 +1466,10 @@ mod tests {
             ("src/a/b/c/d.rs", "fn f() { extern crate std as s; }\n"),
             ("src/other/p.rs", "extern crate core;\n"),
         ];
-        let deep = files_of(&deep, MAC).expect("reads");
+        let deep = match files_of(&deep, MAC) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(deep.extern_std && deep.extern_core, "{deep:?}");
         let in_macro = of("#![no_std]\nmacro_rules! m { () => { extern crate std; } }\nm! { extern crate std; }\nmacro m2($x:tt) { extern crate std; }\n");
         assert!(!in_macro.extern_std, "a macro's tokens are no items: {in_macro:?}");
@@ -1455,9 +1486,15 @@ mod tests {
         let generics = of("#![no_std]\n#[cfg(windows)] fn f<T, U>() { extern crate std; }\nfn g<#[cfg(windows)] T, U>() { extern crate alloc; }");
         assert!(!generics.extern_std && generics.extern_alloc, "only the item cfg controls its body");
         // A live `mod` with no file, or with two, is refused by name.
-        let missing = files_of(&[("src/lib.rs", "mod gone;\n")], MAC).expect_err("no file");
+        let missing = match files_of(&[("src/lib.rs", "mod gone;\n")], MAC) {
+            Err(err) => err,
+            Ok(value) => panic!("no file: got Ok({value:?})"),
+        };
         assert!(blaze_own::TextHead::<255>::shown(&missing).kept().contains("`mod gone;`"), "{missing}");
-        let two = files_of(&[("src/lib.rs", "mod x;\n"), ("src/x.rs", ""), ("src/x/mod.rs", "")], MAC).expect_err("two files");
+        let two = match files_of(&[("src/lib.rs", "mod x;\n"), ("src/x.rs", ""), ("src/x/mod.rs", "")], MAC) {
+            Err(err) => err,
+            Ok(value) => panic!("two files: got Ok({value:?})"),
+        };
         assert!(blaze_own::TextHead::<255>::shown(&two).kept().contains("E0761"), "{two}");
     }
 
@@ -1492,12 +1529,19 @@ mod tests {
         assert_eq!(of("#![cfg_attr(test, no_std)]").sysroot, ImplicitSysroot::Std, "CONTROL: `test` is false");
         let libc = "#![cfg_attr(feature = \"rustc-dep-of-std\", feature(link_cfg, no_core))]\n#![cfg_attr(not(feature = \"rustc-dep-of-std\"), no_std)]\n#![cfg_attr(feature = \"rustc-dep-of-std\", no_core)]";
         let dep_of_std: &[(&str, Option<&str>)] = &[("feature", Some("rustc-dep-of-std")), ("unix", None)];
-        let in_std = root_facts(libc, dep_of_std).expect("libc reads");
+        let in_std = match root_facts(libc, dep_of_std) {
+            Ok(value) => value,
+            Err(err) => panic!("libc reads: {err:?}"),
+        };
         assert_eq!(in_std.sysroot, ImplicitSysroot::None);
         assert_eq!(of(libc).sysroot, ImplicitSysroot::Core);
         let gated = "#![cfg_attr(not(any(feature = \"std\", all(unix, not(unix)))), no_std)]";
         assert_eq!(of(gated).sysroot, ImplicitSysroot::Core);
-        assert_eq!(root_facts(gated, &[("feature", Some("std"))]).expect("reads").sysroot, ImplicitSysroot::Std);
+        let with_std = match root_facts(gated, &[("feature", Some("std"))]) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
+        assert_eq!(with_std.sysroot, ImplicitSysroot::Std);
         assert_eq!(of("#![cfg_attr(unix, cfg_attr(target_os = \"macos\", no_std))]").sysroot, ImplicitSysroot::Core, "nested");
         assert_eq!(of("#![cfg_attr(debug_assertions, allow(dead_code))]").sysroot, ImplicitSysroot::Std);
         assert!(matches!(root_facts("#![cfg_attr(debug_assertions, no_std)]", MAC), Err(ImpliedRefused::ProfileAtom { name: "debug_assertions", line: 1 })));
@@ -1515,7 +1559,10 @@ mod tests {
         let plain = of(own);
         assert_eq!(plain.sysroot, ImplicitSysroot::Core);
         assert!(!plain.extern_std && plain.extern_alloc && plain.extern_core);
-        let with_std = root_facts(own, &[("feature", Some("std"))]).expect("reads");
+        let with_std = match root_facts(own, &[("feature", Some("std"))]) {
+            Ok(value) => value,
+            Err(err) => panic!("reads: {err:?}"),
+        };
         assert!(with_std.extern_std, "CONTROL: under `std` it is live");
         let stacked = of("#![no_std]\n#[cfg(test)]\n#[macro_use]\nextern crate std;\nfn g<'a>(x: &'a u8) -> char { let _ = *x; '}' }\nextern crate core;");
         assert!(!stacked.extern_std && stacked.extern_core, "the `#[cfg(test)]` holds to its item only; a `'}}'` closes nothing");
@@ -1536,22 +1583,29 @@ mod tests {
         assert_eq!(implied_edges(&none_row, units, |_| false), [None, None, None]);
         // A std edge from a crate std is built from is a cycle: found, by unit.
         let deps: [&[u32]; 3] = [&[], &[0, 2], &[1]];
-        let found = first_in_cycle(&deps, blaze_own::testing::heap().alloc()).expect("memory");
+        let found = match first_in_cycle(&deps, blaze_own::testing::heap().alloc()) {
+            Ok(value) => value,
+            Err(err) => panic!("memory: {err:?}"),
+        };
         assert!(matches!(found, Some(1 | 2)), "{found:?}");
         let dag: [&[u32]; 3] = [&[], &[0], &[1, 0]];
-        assert_eq!(first_in_cycle(&dag, blaze_own::testing::heap().alloc()).expect("memory"), None);
+        assert_eq!(first_in_cycle(&dag, blaze_own::testing::heap().alloc()), Ok(None), "memory");
         let forward: [&[u32]; 4] = [&[1, 2], &[2], &[3], &[]];
         let heap = blaze_own::testing::heap().alloc();
-        assert_eq!(first_in_cycle(&forward, heap).expect("memory"), None);
-        assert_eq!(first_in_cycle(&[&[2], &[], &[2]], heap).expect("memory"), Some(0));
-        assert_eq!(first_in_cycle(&[&[], &[2]], heap).expect("memory"), Some(1));
+        assert_eq!(first_in_cycle(&forward, heap), Ok(None), "memory");
+        assert_eq!(first_in_cycle(&[&[2], &[], &[2]], heap), Ok(Some(0)), "memory");
+        assert_eq!(first_in_cycle(&[&[], &[2]], heap), Ok(Some(1)), "memory");
     }
 
     fn manifest(sysroot: ImplicitSysroot) -> crate::tests::Bytes {
         let crates = [CrateIn { name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "src/lib.rs", dir: "core", role: Role::Core, pack_kind: 3, pack_len: 0, pack: [0; 32] }];
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot }];
         let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &units, cfg: &[] }];
-        crate::tests::Bytes::own(record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record"))
+        let record = match record::write(&crates, &targets, blaze_own::testing::heap().alloc()) {
+            Ok(value) => value,
+            Err(err) => panic!("a record: {err:?}"),
+        };
+        crate::tests::Bytes::own(record)
     }
 
     /// The unit row carries its sysroot; a manifest of the form before it (`BLZTCH02`, cut
@@ -1561,8 +1615,12 @@ mod tests {
     fn the_row_holds_the_sysroot_and_an_old_manifest_is_refused() {
         let bytes = manifest(ImplicitSysroot::Core);
         let bytes = bytes.as_ref();
-        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("this form opens");
-        let row = view.units("aarch64-apple-darwin").expect("the target").next().expect("a unit");
+        let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+            Ok(value) => value,
+            Err(err) => panic!("this form opens: {err:?}"),
+        };
+        let Some(mut units) = view.units("aarch64-apple-darwin") else { panic!("the target") };
+        let Some(row) = units.next() else { panic!("a unit") };
         assert_eq!(row.sysroot, ImplicitSysroot::Core);
         let mut old = crate::tests::Bytes::copy(bytes);
         let old = old.as_mut();

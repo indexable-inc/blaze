@@ -156,10 +156,20 @@ mod tests {
         let v_data = b.iconst(f.data_ty(), u128::from(data_bits));
         let res = build(&mut b, f, v_crc, v_data);
         b.ret(&[res]);
-        let func: Func<TestHeap> = b.finish_checked().expect("valid CRC32 LIR");
-        match run_in(func.view(), &[], 1_000_000, TestHeap).expect("LIR eval") {
+        let func: Func<TestHeap> = match b.finish_checked() {
+            Ok(value) => value,
+            Err(err) => panic!("{}: {err:?}", "valid CRC32 LIR"),
+        };
+        let outcome = match run_in(func.view(), &[], 1_000_000, TestHeap) {
+            Ok(outcome) => outcome,
+            Err(err) => panic!("{}: {err:?}", "LIR eval"),
+        };
+        match outcome {
             Outcome::Returned(v) => match v.first() {
-                Some(Val::Int(x)) => u64::try_from(*x).expect("u64 bits"),
+                Some(Val::Int(x)) => match u64::try_from(*x) {
+                    Ok(value) => value,
+                    Err(err) => panic!("{}: {err:?}", "u64 bits"),
+                },
                 other => panic!("expected Int, got {other:?}"),
             },
             other => panic!("did not return: {other:?}"),
@@ -188,15 +198,23 @@ mod tests {
             assert_eq!(Target::Crc32(f).link_name(), name);
             for (crc, data) in [(0u64, 0u64), (0x1234_5678_ffff_ffff, 0x0123_4567_89ab_cdef), (0xabcd_0000_dead_beef, 0xfedc_ba98_7654_3210)] {
                 let got = run_lir(f, crc, data);
-                let crc32 = u32::try_from(crc & u64::from(u32::MAX)).expect("low CRC word");
+                let Ok(crc32) = u32::try_from(crc & u64::from(u32::MAX)) else {
+                    panic!("low CRC word");
+                };
                 let want = u64::from(ref_crc(crc32, data, bits, poly));
                 assert_eq!(got, want, "{name}({crc:#x}, {data:#x})");
                 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
                 #[expect(unsafe_code, reason = "compare with hardware CRC intrinsics on CRC-enabled AArch64")]
                 unsafe {
-                    let byte = u8::try_from(data & u64::from(u8::MAX)).expect("low byte");
-                    let half = u16::try_from(data & u64::from(u16::MAX)).expect("low halfword");
-                    let word = u32::try_from(data & u64::from(u32::MAX)).expect("low word");
+                    let Ok(byte) = u8::try_from(data & u64::from(u8::MAX)) else {
+                        panic!("low byte");
+                    };
+                    let Ok(half) = u16::try_from(data & u64::from(u16::MAX)) else {
+                        panic!("low halfword");
+                    };
+                    let Ok(word) = u32::try_from(data & u64::from(u32::MAX)) else {
+                        panic!("low word");
+                    };
                     let hw = match f {
                         Crc32Fn::Crc32b => u64::from(core::arch::aarch64::__crc32b(crc32, byte)),
                         Crc32Fn::Crc32h => u64::from(core::arch::aarch64::__crc32h(crc32, half)),

@@ -72,7 +72,10 @@ fn stub_lang_start() -> Func<Global> {
     let if_sigpipe = b.select(Flags::NONE, sigpipe_ok, seven, one);
     let status = b.select(Flags::NONE, argc_ok, if_sigpipe, one);
     b.ret(&[status]);
-    b.finish_checked().expect("the stub lang_start builds")
+    match b.finish_checked() {
+        Ok(func) => func,
+        Err(err) => panic!("the stub lang_start builds: {err:?}"),
+    }
 }
 
 /// The root's `fn main() {}`: no parameters, no result.
@@ -83,7 +86,10 @@ fn unit_main() -> Func<Global> {
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     b.ret(&[]);
-    b.finish_checked().expect("main builds")
+    match b.finish_checked() {
+        Ok(func) => func,
+        Err(err) => panic!("main builds: {err:?}"),
+    }
 }
 
 /// The shim calls `lang_start` by reference 0 and takes `main`'s address by reference 1.
@@ -124,15 +130,24 @@ fn c_main_shim_passes_argc_and_sigpipe_and_returns_lang_starts_status() {
     let lang_start = b.reference(RefKind::Func, LANG_START_PLACE);
     let main = b.reference(RefKind::Func, MAIN_PLACE);
     assert_eq!((lang_start, main), (RefId(0), RefId(1)), "the references are rows 0 and 1");
-    c_main_shim(&mut b, lang_start, main).expect("the shim builds");
-    let shim = b.finish_checked().expect("the shim verifies");
+    if let Err(err) = c_main_shim(&mut b, lang_start, main) {
+        panic!("the shim builds: {err:?}");
+    }
+    let shim = match b.finish_checked() {
+        Ok(func) => func,
+        Err(err) => panic!("the shim verifies: {err:?}"),
+    };
     let program = Program { lang_start: stub_lang_start(), main: unit_main() };
     for view in [shim.view(), program.lang_start.view(), program.main.view()] {
-        verify(view).expect("every body of the run verifies");
+        if let Err(err) = verify(view) {
+            panic!("every body of the run verifies: {err:?}");
+        }
     }
     let argv_null = Val::Ptr { slot: Val::NO_SLOT, offset: 0 };
-    let outcome = run_calls_in(shim.view(), SHIM, &[Val::Int(ARGC_I32), argv_null], FUEL, &program, Global)
-        .expect("the evaluator runs the shim");
+    let outcome = match run_calls_in(shim.view(), SHIM, &[Val::Int(ARGC_I32), argv_null], FUEL, &program, Global) {
+        Ok(outcome) => outcome,
+        Err(err) => panic!("the evaluator runs the shim: {err:?}"),
+    };
     match outcome {
         Outcome::Returned(values) => {
             assert_eq!(&values[..], &[Val::Int(7)], "the C main returns lang_start's status, truncated to i32")

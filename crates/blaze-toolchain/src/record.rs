@@ -737,13 +737,26 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let a = TargetIn { triple: "a", units: &[LIB], cfg: &[] };
         let b = TargetIn { triple: "b", units: &[], cfg: &[("unix", None)] };
-        let bytes = Bytes::own(write(&[CORE], &[b, a], alloc).expect("two targets"));
-        let ordered = Bytes::own(write(&[CORE], &[a, b], alloc).expect("ordered"));
+        let record = match write(&[CORE], &[b, a], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("two targets: {err:?}"),
+        };
+        let bytes = Bytes::own(record);
+        let record = match write(&[CORE], &[a, b], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("ordered: {err:?}"),
+        };
+        let ordered = Bytes::own(record);
         assert_eq!(bytes.as_ref(), ordered.as_ref());
         let bytes = bytes.as_ref();
-        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("valid");
-        assert_eq!(view.units("a").expect("a").count(), 1);
-        assert!(view.cfg("b").expect("b").eq([("unix", None)]));
+        let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
+        let Some(units) = view.units("a") else { panic!("a") };
+        assert_eq!(units.count(), 1);
+        let Some(cfg) = view.cfg("b") else { panic!("b") };
+        assert!(cfg.eq([("unix", None)]));
         assert!(matches!(write(&[CORE], &[a, b, a], alloc).map(Bytes::own), Err(RecordRefused::Form { .. })));
     }
 
@@ -766,24 +779,37 @@ mod tests {
     #[test]
     fn manifest_rejects_invalid_utf8_and_split_characters() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut bytes = Bytes::own(write(&[CORE], &[], alloc).expect("valid"));
+        let record = match write(&[CORE], &[], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
+        let mut bytes = Bytes::own(record);
         let bytes = bytes.as_mut();
         let end = bytes.len() - FOOTER;
-        let body = bytes.get_mut(..end).expect("body");
+        let Some(body) = bytes.get_mut(..end) else { panic!("body") };
         let boundary = HEADER + CRATE + CORE.name.len();
         let pair = boundary - 1..boundary + 1;
-        body.get_mut(pair.clone()).expect("name and version").copy_from_slice(&[0xff, b'0']);
+        let Some(field) = body.get_mut(pair.clone()) else { panic!("name and version") };
+        field.copy_from_slice(&[0xff, b'0']);
         assert!(matches!(ToolchainView::validate_body(body), Err(RecordRefused::StringEncoding(why)) if why.valid_up_to() == CORE.name.len() - 1));
-        body.get_mut(pair).expect("name and version").copy_from_slice("é".as_bytes());
+        let Some(field) = body.get_mut(pair) else { panic!("name and version") };
+        field.copy_from_slice("é".as_bytes());
         assert!(matches!(ToolchainView::validate_body(body), Err(RecordRefused::Form { .. })));
     }
 
     #[test]
     fn crate_index_cannot_address_another_table() {
         let alloc = blaze_own::testing::heap().alloc();
-        let bytes = Bytes::own(write(&[CORE], &[], alloc).expect("valid"));
+        let record = match write(&[CORE], &[], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
+        let bytes = Bytes::own(record);
         let bytes = bytes.as_ref();
-        let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("valid");
+        let view = match ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)) {
+            Ok(value) => value,
+            Err(err) => panic!("valid: {err:?}"),
+        };
         assert_eq!(view.krate(0).name, CORE.name);
         for index in [view.crate_count(), u32::MAX] {
             let row = view.krate(index);
@@ -799,7 +825,11 @@ mod tests {
         let host = UnitIn { for_host: true, deps: &[("core", 0)], ..LIB };
         let units = [LIB, host];
         let t = TargetIn { triple: "t", units: &units, cfg: &[] };
-        let bytes = Bytes::own(write(&[CORE], &[t], alloc).expect("valid ranges"));
+        let record = match write(&[CORE], &[t], alloc) {
+            Ok(value) => value,
+            Err(err) => panic!("valid ranges: {err:?}"),
+        };
+        let bytes = Bytes::own(record);
         let second = HEADER + CRATE + TARGET + UNIT;
         for (at, value) in [(second + 16, 0u32), (second + 20, u32::MAX), (second + 28, 0), (second + 8, 0)] {
             let mut changed = Bytes::copy(bytes.as_ref());

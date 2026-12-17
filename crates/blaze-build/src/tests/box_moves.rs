@@ -93,8 +93,8 @@ fn box_world(contents_is_p: bool) -> (TestWorld, PNode) {
     with alloc = blaze_own::testing::heap().alloc() {
         w.drops.0.push((BOX, BOX_DROP));
     }
-    let lg = w.types.intern_list(&[gt]).expect("intern");
-    let lp = w.types.intern_list(&[pt]).expect("intern");
+    let lg = fixture_ok(w.types.intern_list(&[gt]), "intern");
+    let lp = fixture_ok(w.types.intern_list(&[pt]), "intern");
     let (box_g, box_p) = (PNode::Adt(BOX, lg), PNode::Adt(BOX, lp));
     w.func(33, "mk", &[I32], box_g);
     w.func(34, "mk_p", &[I32, I32], box_p);
@@ -121,8 +121,8 @@ fn glue(w: &TestWorld, ground: &mut PortableTys<'static>, t: PTy) -> (List, Buil
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
     };
-    let sig = w.sig(DROP_IN_PLACE).expect("a signature");
-    let args = ground.intern_list(&[t]).expect("intern");
+    let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+    let args = fixture_ok(ground.intern_list(&[t]), "intern");
     let mut subst = Subst { args: &[t], ground: &mut *ground, scratch: Alloc::global() };
     let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
         .unwrap_or_else(|e| panic!("the glue of {t:?}: {e}"));
@@ -138,12 +138,12 @@ fn run(w: &TestWorld, body: impl FnOnce(&mut BodyBuf) -> ExprId) -> Vec<i32, Glo
     let main = build_instance(w, &b, MAIN, root, &[], &mut ground).unwrap_or_else(|e| panic!("the build of main: {e}"));
     let text = blaze_lir::print(main.func.view());
     assert!(main.refs.iter().all(|r| r.item != BOX_DEREF), "a `Box`'s dereference called `Deref::deref`:\n{text}");
-    let gg = ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)).expect("intern");
-    let pg = ground.intern(PNode::Adt(P, List::EMPTY)).expect("intern");
-    let lg = ground.intern_list(&[gg]).expect("intern");
-    let lp = ground.intern_list(&[pg]).expect("intern");
-    let bg = ground.intern(PNode::Adt(BOX, lg)).expect("intern");
-    let bp = ground.intern(PNode::Adt(BOX, lp)).expect("intern");
+    let gg = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern");
+    let pg = fixture_ok(ground.intern(PNode::Adt(P, List::EMPTY)), "intern");
+    let lg = fixture_ok(ground.intern_list(&[gg]), "intern");
+    let lp = fixture_ok(ground.intern_list(&[pg]), "intern");
+    let bg = fixture_ok(ground.intern(PNode::Adt(BOX, lg)), "intern");
+    let bp = fixture_ok(ground.intern(PNode::Adt(BOX, lp)), "intern");
     // Callees before their callers: G's glue, P's (calls G's), the boxes' (call theirs).
     let glues = [glue(w, &mut ground, gg), glue(w, &mut ground, pg), glue(w, &mut ground, bg), glue(w, &mut ground, bp)];
     let mut fns: Vec<(ItemKey, Option<List>, &Built<Global>), Global> = Vec::new_in(Global);
@@ -423,14 +423,14 @@ fn a_field_moved_out_of_a_temporary_or_nested_box_drops_the_rest_then_frees() {
     const MK_BP: ItemKey = ItemKey(36);
     let (mut nw, _) = box_world(true);
     let pt = nw.ty(PNode::Adt(P, List::EMPTY));
-    let lp = nw.types.intern_list(&[pt]).expect("intern");
+    let lp = fixture_ok(nw.types.intern_list(&[pt]), "intern");
     let box_p = PNode::Adt(BOX, lp);
     let bpt = nw.ty(box_p);
-    let lbp = nw.types.intern_list(&[bpt]).expect("intern");
+    let lbp = fixture_ok(nw.types.intern_list(&[bpt]), "intern");
     let box_box_p = PNode::Adt(BOX, lbp);
     nw.func(36, "mk_bp", &[I32, I32], box_box_p);
     let t_param = nw.ty(T);
-    let lt = nw.types.intern_list(&[t_param]).expect("intern");
+    let lt = fixture_ok(nw.types.intern_list(&[t_param]), "intern");
     let box_t = PNode::Adt(BOX, lt);
     nw.deref_generic_impl(1, box_t, T, BOX_DEREF);
 
@@ -439,12 +439,12 @@ fn a_field_moved_out_of_a_temporary_or_nested_box_drops_the_rest_then_frees() {
         let root = body(&mut b);
         let mut ground = PortableTys::new_in(Alloc::global());
         let main = build_instance(&nw, &b, MAIN, root, &[], &mut ground).unwrap_or_else(|e| panic!("nested box build: {e}"));
-        let gg = ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)).expect("intern");
-        let pg = ground.intern(PNode::Adt(P, List::EMPTY)).expect("intern");
-        let lp = ground.intern_list(&[pg]).expect("intern");
-        let bp = ground.intern(PNode::Adt(BOX, lp)).expect("intern");
-        let lbp = ground.intern_list(&[bp]).expect("intern");
-        let bbp = ground.intern(PNode::Adt(BOX, lbp)).expect("intern");
+        let gg = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern");
+        let pg = fixture_ok(ground.intern(PNode::Adt(P, List::EMPTY)), "intern");
+        let lp = fixture_ok(ground.intern_list(&[pg]), "intern");
+        let bp = fixture_ok(ground.intern(PNode::Adt(BOX, lp)), "intern");
+        let lbp = fixture_ok(ground.intern_list(&[bp]), "intern");
+        let bbp = fixture_ok(ground.intern(PNode::Adt(BOX, lbp)), "intern");
         let glues = [
             glue(&nw, &mut ground, gg),
             glue(&nw, &mut ground, pg),
@@ -576,15 +576,15 @@ fn a_call_that_unwinds_after_a_box_move_frees_the_box_alone() {
             other => panic!("the check did not finish: {:?}", other.err()),
         };
         assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-        let sig = w.sig(MAIN).expect("a signature");
+        let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
         let main = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
             .unwrap_or_else(|e| panic!("the build of main: {e}"));
         blaze_lir::verify(main.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
-        let gg = ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)).expect("intern");
-        let lg = ground.intern_list(&[gg]).expect("intern");
-        let bg = ground.intern(PNode::Adt(BOX, lg)).expect("intern");
-        let (lgg, lbg) = (ground.intern_list(&[gg]).expect("intern"), ground.intern_list(&[bg]).expect("intern"));
+        let gg = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern");
+        let lg = fixture_ok(ground.intern_list(&[gg]), "intern");
+        let bg = fixture_ok(ground.intern(PNode::Adt(BOX, lg)), "intern");
+        let (lgg, lbg) = (fixture_ok(ground.intern_list(&[gg]), "intern"), fixture_ok(ground.intern_list(&[bg]), "intern"));
         let count = |item: ItemKey, args: List| {
             main.refs.iter().enumerate().filter(|(_, r)| r.item == item && r.args == args).map(|(i, _)| calls_of(&main, i)).sum::<usize>()
         };

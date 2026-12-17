@@ -1780,16 +1780,19 @@ mod contract_erasure_tests {
         view.ensures = &enss;
 
         let mut infer = InferCtx::new_in(alloc);
-        let Outcome::Done(checked) =
-            blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
-                .expect("type check")
-        else {
-            panic!("fixture needs additional facts");
+        let checked = match blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(checked)) => checked,
+            Ok(Outcome::Need(_)) => panic!("fixture needs additional facts"),
+            Err(err) => panic!("type check: {err:?}"),
         };
         assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 
         let projected = with alloc = alloc { blaze_typeck::project_exec(&view, &checked) };
-        let exec = projected.expect("clean projection").expect("runtime function");
+        let exec = match projected {
+            Ok(Some(exec)) => exec,
+            Ok(None) => panic!("runtime function"),
+            Err(err) => panic!("clean projection: {err:?}"),
+        };
         let runtime = exec.body();
         assert!(runtime.requires.is_empty() && runtime.ensures.is_empty());
         assert!(runtime.recommends.is_empty() && runtime.decreases.is_empty());
@@ -1802,15 +1805,20 @@ mod contract_erasure_tests {
         assert_eq!(exec.verification().checked.expr_ty.len(), view.exprs.len());
 
         let facts = ContractFacts { world: &world };
-        let sig = world.sig_of(owner).expect("signature");
+        let Some(sig) = world.sig_of(owner) else { panic!("signature") };
 
         {
             let mut ground = PortableTys::new_in(alloc);
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-            let air = lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc)
-                .expect("default lower AIR");
+            let air = match lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc) {
+                Ok(air) => air,
+                Err(err) => panic!("default lower AIR: {err:?}"),
+            };
             let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-            let verified_air = air.body.verify().expect("valid default AIR");
+            let verified_air = match air.body.verify() {
+                Ok(verified) => verified,
+                Err(err) => panic!("valid default AIR: {err:?}"),
+            };
             let default_assumes = verified_air
                 .view()
                 .statements

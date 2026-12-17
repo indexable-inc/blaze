@@ -58,7 +58,8 @@ fn pin_macro_value_lives_past_its_block() {
     // `{ super let v = G { x: 1 }; &v }`
     let v_init = g_lit(&mut b, 1);
     let v_ref = ref_local(&mut b, v);
-    let super_v = StmtId(u32::try_from(b.stmts.0.len()).expect("fixture index"));
+    let Ok(v_index) = u32::try_from(b.stmts.0.len()) else { panic!("fixture index") };
+    let super_v = StmtId(v_index);
     let p_init = b.block(&[Stmt::Let { pat: v, ty: None, init: Some(v_init), else_: None }], Some(v_ref));
     // `mark(p)`
     let p_use = b.local(p);
@@ -66,7 +67,8 @@ fn pin_macro_value_lives_past_its_block() {
     // `mark({ super let w = G { x: 3 }; &w })`
     let w_init = g_lit(&mut b, 3);
     let w_ref = ref_local(&mut b, wb);
-    let super_w = StmtId(u32::try_from(b.stmts.0.len()).expect("fixture index"));
+    let Ok(w_index) = u32::try_from(b.stmts.0.len()) else { panic!("fixture index") };
+    let super_w = StmtId(w_index);
     let w_block = b.block(&[Stmt::Let { pat: wb, ty: None, init: Some(w_init), else_: None }], Some(w_ref));
     let mark_w = b.call("mark", &[w_block]);
     let a_init = g_lit(&mut b, 2);
@@ -88,7 +90,7 @@ fn pin_macro_value_lives_past_its_block() {
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let main = {
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
@@ -111,9 +113,9 @@ fn pin_macro_value_lives_past_its_block() {
             Ok(Outcome::Done(c)) => c,
             other => panic!("the check did not finish: {:?}", other.err()),
         };
-        let gsig = w.sig(DROP_IN_PLACE).expect("a signature");
-        let ty = ground.intern(g).expect("intern");
-        let args = ground.intern_list(&[ty]).expect("intern");
+        let Some(gsig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
+        let Ok(ty) = ground.intern(g) else { panic!("intern") };
+        let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
         let glue = crate::build_drop_glue(&gview, &gchecked, &gsig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
             .unwrap_or_else(|e| panic!("{e}"));

@@ -539,7 +539,10 @@ mod overlap_tests {
             assert!(matches!(lay_state((size, 0), &[], &[], 0, a, a), Err(BuildError::UnsupportedSig { .. })));
             assert!(matches!(lay_state((0, 0), &[(size, 0)], &[false], 0, a, a), Err(BuildError::UnsupportedSig { .. })));
         }
-        let last = lay_state((u64::from(u32::MAX) - 1, 0), &[], &[], 0, a, a).expect("last legal tag");
+        let last = match lay_state((u64::from(u32::MAX) - 1, 0), &[], &[], 0, a, a) {
+            Ok(last) => last,
+            Err(err) => panic!("last legal tag: {err:?}"),
+        };
         assert_eq!(last.state.shape.size, u32::MAX);
         assert!(lay_state_with_upvar_flags((0, 0), &[], &[], usize::MAX, 0, a, a).is_err());
         assert!(lay_state_with_upvar_flags((1, 0), &[], &[], crate::u32_to_usize(u32::MAX) - 1, 0, a, a).is_err());
@@ -553,7 +556,10 @@ mod overlap_tests {
         );
         assert!(matches!(plan(&[2]), Err(BuildError::Malformed { .. })));
         for matrix in [[2, 0], [0, 1]] {
-            let laid = plan(&matrix).expect("one conflict");
+            let laid = match plan(&matrix) {
+                Ok(laid) => laid,
+                Err(err) => panic!("one conflict: {err:?}"),
+            };
             assert_eq!(laid.field[1], 8);
         }
     }
@@ -571,16 +577,20 @@ mod overlap_tests {
         ];
         let flags = [true, true, true];
         let rests = [false, false, false];
-        let laid = lay_state_with_conflicts((8, 3), &saved, Some(&conflicts), &flags, &rests, &[], &[], 2, alloc, alloc)
-            .expect("lay_state_with_conflicts");
+        let laid = match lay_state_with_conflicts(
+            (8, 3), &saved, Some(&conflicts), &flags, &rests, &[], &[], 2, alloc, alloc,
+        ) {
+            Ok(laid) => laid,
+            Err(err) => panic!("lay_state_with_conflicts: {err:?}"),
+        };
         assert_eq!(laid.field[0], laid.field[1], "disjoint sequential sub-futures must share the same offset");
         assert!(laid.field[2] >= laid.field[0] + 1024 || laid.field[2] + 16 <= laid.field[0], "conflicting local must not overlap sub-futures");
         // Drop flags must be strictly past the saved fields and distinct.
-        let max_field_end = (0..3).map(|i| laid.field[i] + u32::try_from(saved[i].0).unwrap()).max().unwrap_or(0);
-        let f0 = laid.flag[0].expect("flag 0");
-        let f1 = laid.flag[1].expect("flag 1");
-        let f2 = laid.flag[2].expect("flag 2");
-        assert!(f0 >= max_field_end && f1 > f0 && f2 > f1, "drop flags must stay non-overlapping past fields");
+        let max_field_end = (0..3).map(|i| u64::from(laid.field[i]) + saved[i].0).max().unwrap_or(0);
+        let Some(f0) = laid.flag[0] else { panic!("flag 0") };
+        let Some(f1) = laid.flag[1] else { panic!("flag 1") };
+        let Some(f2) = laid.flag[2] else { panic!("flag 2") };
+        assert!(u64::from(f0) >= max_field_end && f1 > f0 && f2 > f1, "drop flags must stay non-overlapping past fields");
         assert!(laid.state.shape.size < 1200, "overlapping layout must stay near 1 KiB instead of 2+ KiB, got {}", laid.state.shape.size);
     }
 }

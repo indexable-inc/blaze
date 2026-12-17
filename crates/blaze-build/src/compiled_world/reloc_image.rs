@@ -1160,7 +1160,10 @@ pub(super) mod tests {
     }
 
     pub(in crate::compiled_world) fn fixture() -> Vec<u8> {
-        writer().fixture_bytes().unwrap()
+        match writer().fixture_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("failed to encode fixture: {err:?}"),
+        }
     }
 
     #[test]
@@ -1169,7 +1172,7 @@ pub(super) mod tests {
         let heap = Alloc::global();
         let mut reused = scratch(CapVec::new(), heap);
         with alloc = heap { reused.resize(bytes.len() + 9, 0xff); }
-        writer().write_to(&mut reused, heap).unwrap();
+        assert_eq!(writer().write_to(&mut reused, heap), Ok(()));
         assert_eq!(bytes.as_slice(), reused.as_slice());
         let alloc = blaze_own::testing::FailAt::never(Global);
         let mut moved = Vec::new_in(&alloc);
@@ -1177,8 +1180,14 @@ pub(super) mod tests {
         moved.extend_from_slice(&bytes);
         let mapped = &moved[1..];
         let before = alloc.seen();
-        let world = VerifiedRelocWorld::mount_verified(mapped).unwrap();
-        let remount = VerifiedRelocWorld::mount_preverified(world.preverified()).unwrap();
+        let world = match VerifiedRelocWorld::mount_verified(mapped) {
+            Ok(world) => world,
+            Err(err) => panic!("failed to mount unaligned fixture: {err:?}"),
+        };
+        let remount = match VerifiedRelocWorld::mount_preverified(world.preverified()) {
+            Ok(world) => world,
+            Err(err) => panic!("failed to remount unaligned fixture: {err:?}"),
+        };
         assert_eq!(size_of::<VerifiedRelocWorld<'_>>(), size_of::<&[u8]>());
         for view in [world, remount] {
             assert!(core::ptr::eq(view.as_bytes(), mapped));
@@ -1190,16 +1199,20 @@ pub(super) mod tests {
             let sections = [h.crates, h.symbols, h.impls, h.heads, h.bodies, h.code_index];
             let mut end = HEADER_SIZE;
             for (r, len) in sections.into_iter().zip([59, 84, 44, 16, 17, 25]) {
-                let start = usize::try_from(r.offset).unwrap();
+                let start = u32_to_usize(r.offset);
                 assert_eq!(start, end + (8 - end % 8) % 8);
                 assert_eq!(r.len, len);
                 assert!(mapped[end..start].iter().all(|&b| b == 0));
-                end = usize::try_from(r.offset + r.len).unwrap();
+                end = u32_to_usize(r.offset + r.len);
             }
             assert_eq!(end, mapped.len());
-            let krate = view.crate_entry(CrateIdx(0)).unwrap();
+            let Some(krate) = view.crate_entry(CrateIdx(0)) else {
+                panic!("missing fixture crate");
+            };
             assert_eq!(krate, writer().crates[0]);
-            let id = view.world_item(CrateIdx(0), LocalItemIdx(0)).unwrap();
+            let Some(id) = view.world_item(CrateIdx(0), LocalItemIdx(0)) else {
+                panic!("missing fixture item ID");
+            };
             assert_eq!(view.world_item(CrateIdx(0), LocalItemIdx(1)), None);
             assert_eq!(view.lookup_symbol(1, 5, 2), Some(id));
             assert_eq!(view.lookup_symbol(1, 5, 3), None);
@@ -1211,28 +1224,29 @@ pub(super) mod tests {
             assert_eq!(view.impl_row(0), Some(writer().impls[0]));
             assert_eq!(view.impl_postings(7, 9), &0u32.to_le_bytes());
             assert!(view.impl_postings(7, 0).is_empty());
-            let head = view.head_bytes(id).unwrap();
-            let body = view.body_bytes(id).unwrap();
+            let Some(head) = view.head_bytes(id) else { panic!("missing fixture head") };
+            let Some(body) = view.body_bytes(id) else { panic!("missing fixture body") };
             assert_eq!(head, b"head");
             assert_eq!(body, b"body!");
             assert_eq!(
                 view.code_entry(WorldFnId(0)),
                 Some(CodeIndexEntry { code_off: 20, code_len: 3, reloc_off: 23, reloc_len: 2 })
             );
-            let code = view.code(WorldFnId(0)).unwrap();
+            let Some(code) = view.code(WorldFnId(0)) else { panic!("missing fixture code") };
             assert_eq!(code, writer().code[0]);
+            let Some(item) = view.item(id) else { panic!("missing fixture item") };
             for (bytes, section, offset) in [
                 (krate.name, h.crates, 56),
                 (view.symbols(), h.symbols, 0),
                 (view.impl_postings(7, 9), h.impls, 40),
                 (view.impl_postings(7, 0), h.impls, 0),
                 (head, h.heads, 12),
-                (view.item(id).unwrap().payload, h.heads, 12),
+                (item.payload, h.heads, 12),
                 (body, h.bodies, 12),
                 (code.code, h.code_index, 20),
                 (code.relocations, h.code_index, 23),
             ] {
-                let start = usize::try_from(section.offset).unwrap() + offset;
+                let start = u32_to_usize(section.offset) + offset;
                 assert!(core::ptr::eq(bytes, &mapped[start..start + bytes.len()]));
             }
             assert_eq!(view.crate_entry(CrateIdx(u32::MAX)), None);
@@ -1248,7 +1262,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn aliases_exact_misses_dense_ordinals_and_ordered_postings() {
+    fn aliases_exact_misses_dense_ordinals_and_ordered_postings() -> Result<(), RelocError> {
         let base = writer();
         let mut names = Vec::new_in(Global);
         for i in 0..257 {
@@ -1273,8 +1287,8 @@ pub(super) mod tests {
             impls: &rows,
             ..base
         };
-        let bytes = input.fixture_bytes().unwrap();
-        let view = VerifiedRelocWorld::mount_verified(&bytes).unwrap();
+        let bytes = input.fixture_bytes()?;
+        let view = VerifiedRelocWorld::mount_verified(&bytes)?;
         for name in &names {
             assert_eq!(view.lookup_symbol(4, name.name_sym, 1), Some(name.item));
             assert_eq!(view.lookup_symbol(5, name.name_sym, 1), None);
@@ -1288,7 +1302,8 @@ pub(super) mod tests {
         assert_eq!(view.body_bytes(WorldItemId(2)), Some(&b""[..]));
         let mut reversed = names.clone();
         reversed.reverse();
-        assert_eq!(RelocWorldWriter { symbols: &reversed, ..input }.fixture_bytes().unwrap(), bytes);
+        assert_eq!(RelocWorldWriter { symbols: &reversed, ..input }.fixture_bytes()?, bytes);
+        Ok(())
     }
 
     #[test]
@@ -1300,15 +1315,25 @@ pub(super) mod tests {
             for ns in [0, 1] {
                 let pair = mix(seed ^ u64::from(ns));
                 names.push(RelocSymbol {
-                    parent_mod: u32::try_from(pair >> 32).unwrap(),
+                    parent_mod: match u32::try_from(pair >> 32) {
+                        Ok(parent) => parent,
+                        Err(err) => panic!("upper half of symbol pair exceeds u32: {err:?}"),
+                    },
                     name_sym: blaze_own::blaze_int::Cast::<u64, u32>::truncate(pair),
                     ns,
                     item: WorldItemId(0),
                 });
             }
         }
-        let bytes = RelocWorldWriter { symbols: &names[..2], ..writer() }.fixture_bytes().unwrap();
-        let view = VerifiedRelocWorld::mount_verified(&bytes).unwrap();
+        let input = RelocWorldWriter { symbols: &names[..2], ..writer() };
+        let bytes = match input.fixture_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("failed to encode colliding symbols: {err:?}"),
+        };
+        let view = match VerifiedRelocWorld::mount_verified(&bytes) {
+            Ok(view) => view,
+            Err(err) => panic!("failed to mount colliding symbols: {err:?}"),
+        };
         assert_ne!(u64::from_le_bytes(field(view.symbols(), 8)), 0);
         for s in &names[..2] {
             assert_eq!(view.lookup_symbol(s.parent_mod, s.name_sym, s.ns), Some(s.item));
@@ -1325,49 +1350,48 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn signature_hook_binds_identity_directory_and_payload() {
+    fn signature_hook_binds_identity_directory_and_payload() -> Result<(), RelocError> {
         let mut signed_message = [0; 160];
         let alloc = Alloc::global();
-        let bytes = writer()
-            .encode_signed(alloc, |m| {
-                signed_message = *m;
-                [19; 64]
-            })
-            .unwrap();
+        let bytes = writer().encode_signed(alloc, |m| {
+            signed_message = *m;
+            [19; 64]
+        })?;
         let bytes = scratch(bytes, alloc);
         assert_eq!(&signed_message[..112], &bytes[..112]);
         assert_eq!(&signed_message[112..], &bytes[DIRECTORY..ROOT]);
         assert_eq!(
-            VerifiedRelocWorld::mount_verified(&bytes).unwrap_err(),
-            RelocError::SignatureRequired
+            VerifiedRelocWorld::mount_verified(&bytes).err(),
+            Some(RelocError::SignatureRequired)
         );
         assert_eq!(
-            VerifiedRelocWorld::mount_verified_signed(&fixture(), |_, _| true).unwrap_err(),
-            RelocError::SignatureRequired
+            VerifiedRelocWorld::mount_verified_signed(&fixture(), |_, _| true).err(),
+            Some(RelocError::SignatureRequired)
         );
         assert_eq!(
-            VerifiedRelocWorld::mount_verified_signed(&bytes, |_, _| false).unwrap_err(),
-            RelocError::BadSignature
+            VerifiedRelocWorld::mount_verified_signed(&bytes, |_, _| false).err(),
+            Some(RelocError::BadSignature)
         );
         let verify = |m: &[u8; 160], sig: &[u8; 64]| *m == signed_message && *sig == [19; 64];
-        let world = VerifiedRelocWorld::mount_verified_signed(&bytes, verify).unwrap();
+        let world = VerifiedRelocWorld::mount_verified_signed(&bytes, verify)?;
         assert_eq!(world.header().flags, SIGNED);
-        let remounted = VerifiedRelocWorld::mount_preverified(world.preverified()).unwrap();
+        let remounted = VerifiedRelocWorld::mount_preverified(world.preverified())?;
         assert!(core::ptr::eq(remounted.as_bytes(), bytes.as_slice()));
         let mut changed = bytes;
         changed[112] ^= 1;
         reseal(&mut changed);
         assert_eq!(
-            VerifiedRelocWorld::mount_verified_signed(&changed, verify).unwrap_err(),
-            RelocError::BadSignature
+            VerifiedRelocWorld::mount_verified_signed(&changed, verify).err(),
+            Some(RelocError::BadSignature)
         );
         changed[112] ^= 1;
         changed[16] ^= 1;
         reseal(&mut changed);
         assert_eq!(
-            VerifiedRelocWorld::mount_verified_signed(&changed, verify).unwrap_err(),
-            RelocError::BadSignature
+            VerifiedRelocWorld::mount_verified_signed(&changed, verify).err(),
+            Some(RelocError::BadSignature)
         );
+        Ok(())
     }
 
     fn reseal(bytes: &mut [u8]) {
@@ -1393,8 +1417,8 @@ pub(super) mod tests {
     fn rejects_truncation_corruption_and_invalid_section_geometry() {
         let original = fixture();
         assert_eq!(
-            VerifiedRelocWorld::mount_verified(&original[..HEADER_SIZE - 1]).unwrap_err(),
-            RelocError::TruncatedHeader
+            VerifiedRelocWorld::mount_verified(&original[..HEADER_SIZE - 1]).err(),
+            Some(RelocError::TruncatedHeader)
         );
         for len in 0..original.len() {
             assert!(VerifiedRelocWorld::mount_verified(&original[..len]).is_err());
@@ -1403,7 +1427,7 @@ pub(super) mod tests {
             let mut bytes = original.clone();
             put(&mut bytes, kind.descriptor() + 4, 0);
             reseal(&mut bytes);
-            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).unwrap_err(), Bounds);
+            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).err(), Some(Bounds));
         }
         for (at, value, error) in [
             (0, 0, RelocError::Magic),
@@ -1418,7 +1442,7 @@ pub(super) mod tests {
         ] {
             let mut bytes = original.clone();
             put(&mut bytes, at, value);
-            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).unwrap_err(), error);
+            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).err(), Some(error));
         }
         for (at, error) in [
             (16, RelocError::HeaderDigest),
@@ -1427,7 +1451,7 @@ pub(super) mod tests {
         ] {
             let mut bytes = original.clone();
             bytes[at] ^= 1;
-            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).unwrap_err(), error);
+            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).err(), Some(error));
         }
     }
 
@@ -1470,7 +1494,7 @@ pub(super) mod tests {
             (5, 16),
         ] {
             let mut bytes = original.clone();
-            let base = usize::try_from(word(&bytes, DIRECTORY + i * 8)).unwrap();
+            let base = u32_to_usize(word(&bytes, DIRECTORY + i * 8));
             put(&mut bytes, base + off, u32::MAX);
             reseal(&mut bytes);
             assert!(
@@ -1481,15 +1505,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn resealed_in_range_ordinals_must_preserve_order_and_coverage() {
+    fn resealed_in_range_ordinals_must_preserve_order_and_coverage() -> Result<(), RelocError> {
         let base = writer();
         let mut items = [base.items[0]; 2];
         items[1].head.key = ItemKey(43);
         let crates = [RelocCrate { item_count: 2, ..base.crates[0] }];
         let rows = [base.impls[0]; 2];
         let input = RelocWorldWriter { items: &items, crates: &crates, impls: &rows, ..base };
-        let original = input.fixture_bytes().unwrap();
-        VerifiedRelocWorld::mount_verified(&original).unwrap();
+        let original = input.fixture_bytes()?;
+        VerifiedRelocWorld::mount_verified(&original)?;
         for (kind, off, value, why) in [
             (Symbols, 16 + 2 * 44 + 4, 0, "key order"),
             (Impls, 8 + 2 * 16 + 16 + 4, 0, "impl posting"),
@@ -1497,23 +1521,23 @@ pub(super) mod tests {
             (Impls, 8 + 2 * 16 + 12, 0, "impl directory"),
         ] {
             let mut bytes = original.clone();
-            let start = usize::try_from(word(&bytes, kind.descriptor())).unwrap();
+            let start = u32_to_usize(word(&bytes, kind.descriptor()));
             put(&mut bytes, start + off, value);
             reseal(&mut bytes);
-            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).unwrap_err(), InvalidTable(why));
+            assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).err(), Some(InvalidTable(why)));
         }
         for (kind, column) in [(Heads, 4), (Bodies, 8)] {
             let mut bytes = original.clone();
             let data = range(&bytes, kind.descriptor());
-            let symbols = usize::try_from(word(&bytes, Symbols.descriptor())).unwrap();
+            let symbols = u32_to_usize(word(&bytes, Symbols.descriptor()));
             // Keep the redundant row offset consistent, but place it beyond
             // the final sentinel so only the monotonicity check can reject it.
-            put(&mut bytes, usize::try_from(data.offset).unwrap() + 8, data.len + 1);
+            put(&mut bytes, u32_to_usize(data.offset) + 8, data.len + 1);
             put(&mut bytes, symbols + 16 + 12 + column, data.len + 1);
             reseal(&mut bytes);
             assert_eq!(
-                VerifiedRelocWorld::mount_verified(&bytes).unwrap_err(),
-                InvalidTable("blob offset")
+                VerifiedRelocWorld::mount_verified(&bytes).err(),
+                Some(InvalidTable("blob offset"))
             );
         }
         items[1].head.key = items[0].head.key;
@@ -1521,11 +1545,12 @@ pub(super) mod tests {
             RelocWorldWriter { items: &items, crates: &crates, ..writer() }.fixture_bytes(),
             Err(InvalidTable("duplicate item key"))
         );
+        Ok(())
     }
 
     #[test]
     fn writer_releases_each_partial_allocation_on_refusal() {
-        let events = blaze_own::testing::every_failure(&Global, |allocator| {
+        let events = match blaze_own::testing::every_failure(&Global, |allocator| {
             let erased = blaze_own::Erased::new(allocator);
             let alloc = erased.handle();
             let result = writer().encode(alloc);
@@ -1535,7 +1560,10 @@ pub(super) mod tests {
             let bytes = scratch(result?, alloc);
             VerifiedRelocWorld::mount_verified(&bytes)?;
             Ok::<(), RelocError>(())
-        }).unwrap();
+        }) {
+            Ok(events) => events,
+            Err(err) => panic!("writer allocation failure simulation failed: {err:?}"),
+        };
         assert!(events > 0);
     }
 
@@ -1554,7 +1582,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn empty_world_and_writer_limits() {
+    fn empty_world_and_writer_limits() -> Result<(), RelocError> {
         let input = RelocWorldWriter {
             crates: &[],
             items: &[],
@@ -1563,8 +1591,8 @@ pub(super) mod tests {
             code: &[],
             ..writer()
         };
-        let bytes = input.fixture_bytes().unwrap();
-        let world = VerifiedRelocWorld::mount_verified(&bytes).unwrap();
+        let bytes = input.fixture_bytes()?;
+        let world = VerifiedRelocWorld::mount_verified(&bytes)?;
         assert_eq!(world.lookup_symbol(0, 0, 0), None);
         assert_eq!(world.lookup_item(ItemKey(0)), None);
         assert!(world.impl_postings(0, 0).is_empty());
@@ -1580,5 +1608,6 @@ pub(super) mod tests {
         crates[0].item_count = u32::MAX;
         crates[1].first_item = u32::MAX;
         assert_eq!(RelocWorldWriter { crates: &crates, ..writer() }.fixture_bytes(), Err(TooLarge));
+        Ok(())
     }
 }

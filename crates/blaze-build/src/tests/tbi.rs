@@ -31,13 +31,14 @@ impl Names for LeafNames {
 }
 
 fn match_arms(body: &mut BodyBuf, scrutinee: ExprId, arms: &[(PatId, ExprId)]) -> ExprId {
-    let start = u32::try_from(body.arms.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(body.arms.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         for &(pat, value) in arms {
             body.arms.0.push(Arm { pat, guard: None, body: value });
         }
     }
-    body.e(Expr::Match { scrutinee, arms: List { start, len: u32::try_from(arms.len()).expect("fixture index") } })
+    let Ok(len) = u32::try_from(arms.len()) else { panic!("fixture index") };
+    body.e(Expr::Match { scrutinee, arms: List { start, len } })
 }
 
 fn variant_pat(body: &mut BodyBuf, name: &str, payload: PatId) -> PatId {
@@ -48,8 +49,8 @@ fn variant_pat(body: &mut BodyBuf, name: &str, payload: PatId) -> PatId {
 
 fn make_enum(left: &str, right: &str, empty: bool) -> (TestWorld, PNode, PNode, PNode) {
     let mut world = TestWorld::new();
-    let a = world.types.intern(U64).unwrap();
-    let b = world.types.intern(U32).unwrap();
+    let Ok(a) = world.types.intern(U64) else { panic!("intern u64") };
+    let Ok(b) = world.types.intern(U32) else { panic!("intern u32") };
     let a = PNode::Ref(Mutbl::Not, a);
     let b = PNode::Ref(Mutbl::Not, b);
     let args = if empty {
@@ -66,7 +67,10 @@ fn make_enum(left: &str, right: &str, empty: bool) -> (TestWorld, PNode, PNode, 
             (right, CtorKind::Tuple, &[("0", PNode::Param(1))]),
         ]);
         let args = [world.ty(a), world.ty(b)];
-        world.types.intern_list(&args).unwrap()
+        match world.types.intern_list(&args) {
+            Ok(list) => list,
+            Err(err) => panic!("intern enum arguments: {err:?}"),
+        }
     };
     (world, a, b, PNode::Adt(ENUM, args))
 }
@@ -101,12 +105,15 @@ fn build_constructor(left: &str, right: &str, empty: bool) -> Built<Global> {
         match_arms(&mut body, scrutinee, &[(zero, a), (wild, b)])
     };
     let root = body.call("transmute", &[value]);
-    build(&world, &body, root).unwrap()
+    match build(&world, &body, root) {
+        Ok(built) => built,
+        Err(err) => panic!("build enum constructor: {err}"),
+    }
 }
 
 fn build_match(left: &str, right: &str, empty: bool, compare: bool) -> Built<Global> {
     let (mut world, _, ref_u32, enum_node) = make_enum(left, right, empty);
-    let enum_ty = world.types.intern(enum_node).unwrap();
+    let Ok(enum_ty) = world.types.intern(enum_node) else { panic!("intern enum") };
     world.func(MAIN.0, "main", &[PNode::Ref(Mutbl::Not, enum_ty), ref_u32], U64);
     if compare {
         world.generic_func(6, "ptr_cmp", 1, &[PNode::Param(0), PNode::Param(0)], U8);
@@ -142,15 +149,15 @@ fn build_match(left: &str, right: &str, empty: bool, compare: bool) -> Built<Glo
     let b = body.e(Expr::Unary { op: UnOp::Deref, operand: b });
     let b = if compare {
         let expected = body.local(expected);
-        let u32_ty = body.types.intern(U32).unwrap();
-        let raw_ptr = body.types.intern(PNode::Ptr(Mutbl::Not, u32_ty)).unwrap();
+        let Ok(u32_ty) = body.types.intern(U32) else { panic!("intern u32") };
+        let Ok(raw_ptr) = body.types.intern(PNode::Ptr(Mutbl::Not, u32_ty)) else { panic!("intern *const u32") };
         let b = body.e(Expr::Cast { operand: b, ty: raw_ptr });
         let expected = body.e(Expr::Cast { operand: expected, ty: raw_ptr });
         body.call("ptr_cmp", &[b, expected])
     } else {
         b
     };
-    let out = body.types.intern(U64).unwrap();
+    let Ok(out) = body.types.intern(U64) else { panic!("intern u64") };
     let b = body.e(Expr::Cast { operand: b, ty: out });
     let root = if empty {
         let path = body.path("Empty");
@@ -160,33 +167,46 @@ fn build_match(left: &str, right: &str, empty: bool, compare: bool) -> Built<Glo
     } else {
         match_arms(&mut body, scrutinee, &[(pa, a), (pb, b)])
     };
-    build(&world, &body, root).unwrap()
+    match build(&world, &body, root) {
+        Ok(built) => built,
+        Err(err) => panic!("build enum match: {err}"),
+    }
 }
 
 fn native(built: &Built<Global>, profile: Option<EmitProfile>, check: impl FnOnce(&[u8])) -> Executable {
     assert!(built.refs.is_empty());
     let func = built.func.verified();
     let alloc = Alloc::global();
-    let emitted = match profile {
+    let record = match profile {
         Some(profile) => emit_opt_record_with_profile(
             func, &LeafNames, &RoutinePlaces::NONE, MACHINE, profile, &[], alloc,
-        ).unwrap().0,
+        ).map(|(emitted, _, _)| emitted),
         None => {
             let isa = Isa {
                 arch: MACHINE.arch,
                 lse: MACHINE.features & Machine::LSE != 0,
                 os: if cfg!(target_os = "macos") { blaze_emit::Os::MacOs } else { blaze_emit::Os::Linux },
             };
-            emit_record(func, &LeafNames, &RoutinePlaces::NONE, isa, alloc).unwrap().0
+            emit_record(func, &LeafNames, &RoutinePlaces::NONE, isa, alloc).map(|(emitted, _)| emitted)
         }
+    };
+    let emitted = match record {
+        Ok(emitted) => emitted,
+        Err(err) => panic!("emit native code: {err:?}"),
     };
     assert!(emitted.relocs.is_empty() && emitted.words.is_empty() && emitted.relro.is_empty());
     check(&emitted.code);
-    Executable::new(&emitted.code, 0).unwrap()
+    match Executable::new(&emitted.code, 0) {
+        Ok(executable) => executable,
+        Err(err) => panic!("create executable: {err:?}"),
+    }
 }
 
 fn contains_instruction(code: &[u8], mask: u32, bits: u32) -> bool {
-    code.chunks_exact(4).any(|word| u32::from_le_bytes(word.try_into().unwrap()) & mask == bits)
+    code.chunks_exact(4).any(|word| {
+        let Ok(bytes) = <[u8; 4]>::try_from(word) else { panic!("expected a four-byte instruction") };
+        u32::from_le_bytes(bytes) & mask == bits
+    })
 }
 
 #[test]

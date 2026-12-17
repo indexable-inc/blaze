@@ -47,7 +47,7 @@ fn one_call(panic: crate::Panic, c_abi: bool, local: bool) -> (String, Built<Glo
         other => panic!("the check did not finish: {:?}", other.err()),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.sig(MAIN).expect("a signature");
+    let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)

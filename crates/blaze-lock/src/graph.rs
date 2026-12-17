@@ -267,7 +267,7 @@ mod tests {
     use blaze_own::{Vec, testing::TestHeap};
 
     #[test]
-    fn registration_owns_the_sample_and_survives_swap_removal() {
+    fn registration_owns_the_sample_and_survives_swap_removal() -> Result<(), AllocFailure> {
         let on = Blocked::Wait("graph.sample");
         let first = register(on, 1, 0, None, None, None);
         let mark = if thread_mark() == 7 { 8 } else { 7 };
@@ -280,17 +280,18 @@ mod tests {
         drop(first);
         let third = register(on, 3, 0, None, None, None);
         let mut rows = Vec::new_in(TestHeap);
-        snapshot_into(&mut rows).unwrap();
+        snapshot_into(&mut rows)?;
         assert!(rows.iter().any(|r| r.on == on && r.span == 2 && r.holder == Some(mark)));
         drop(second);
-        snapshot_into(&mut rows).unwrap();
+        snapshot_into(&mut rows)?;
         assert!(!rows.iter().any(|r| r.on == on && r.span == 2));
         assert!(rows.iter().any(|r| r.on == on && r.span == 3));
         drop(third);
+        Ok(())
     }
 
     #[test]
-    fn live_stamps_follow_handoffs_and_forgotten_waits_retire_with_lock() {
+    fn live_stamps_follow_handoffs_and_forgotten_waits_retire_with_lock() -> Result<(), AllocFailure> {
         let on = lock("graph.live", Mode::Lock, 1);
         let mut rows = Vec::new_in(TestHeap);
         {
@@ -303,13 +304,16 @@ mod tests {
             let _abandoned = core::mem::ManuallyDrop::new(register_lock(&meta, row));
             for mark in [2, 0, 3, 1] {
                 meta.graph.publish(&meta, mark);
-                snapshot_into(&mut rows).unwrap();
-                let found = rows.iter().find(|r| r.on == on).unwrap();
+                snapshot_into(&mut rows)?;
+                let Some(found) = rows.iter().find(|r| r.on == on) else {
+                    panic!("live wait missing from snapshot");
+                };
                 let expected = mark != 0 && (mark != 1 || cfg!(target_thread_local));
                 assert_eq!(found.holder, expected.then_some(mark));
             }
         }
-        snapshot_into(&mut rows).unwrap();
+        snapshot_into(&mut rows)?;
         assert!(!rows.iter().any(|r| r.on == on));
+        Ok(())
     }
 }

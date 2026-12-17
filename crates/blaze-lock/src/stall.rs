@@ -333,52 +333,56 @@ mod tests {
     }
 
     #[test]
-    fn convoy_counts_young_waiters_on_shared_paths_at_threshold() {
+    fn convoy_counts_young_waiters_on_shared_paths_at_threshold() -> Result<(), StallError> {
         let mut rows = [
             row(1, 0, Some(3)),
             row(2, 9, Some(3)),
             row(3, 8, Some(4)),
             row(4, 7, None),
         ];
-        assert!(analyze_in(&rows, 9, 10, TestHeap).unwrap().is_empty());
-        let stalls = analyze_in(&rows, 10, 10, TestHeap).unwrap();
+        assert!(analyze_in(&rows, 9, 10, TestHeap)?.is_empty());
+        let stalls = analyze_in(&rows, 10, 10, TestHeap)?;
         let [Stall::Convoy { head: 4, head_wait, oldest, waiters: 3, .. }] = stalls.as_slice() else {
             panic!("expected all three waits behind the blocked head");
         };
         assert_eq!(*head_wait, Some(rows[3]));
         assert_eq!(*oldest, rows[0]);
         rows.reverse();
-        assert_eq!(stalls, analyze_in(&rows, 10, 10, TestHeap).unwrap());
+        assert_eq!(stalls, analyze_in(&rows, 10, 10, TestHeap)?);
+        Ok(())
     }
 
     #[test]
-    fn ambiguous_thread_marks_do_not_invent_cycles_by_row_order() {
+    fn ambiguous_thread_marks_do_not_invent_cycles_by_row_order() -> Result<(), StallError> {
         let mut rows = [row(1, 0, Some(2)), row(2, 0, None), row(2, 1, Some(1))];
-        let stalls = analyze_in(&rows, 10, 1, TestHeap).unwrap();
+        let stalls = analyze_in(&rows, 10, 1, TestHeap)?;
         assert!(matches!(stalls.as_slice(), [Stall::Convoy { head: 2, waiters: 1, .. }]));
         rows.reverse();
-        assert_eq!(stalls, analyze_in(&rows, 10, 1, TestHeap).unwrap());
+        assert_eq!(stalls, analyze_in(&rows, 10, 1, TestHeap)?);
+        Ok(())
     }
 
     #[test]
-    fn self_cycle_ages_from_its_own_wait_even_after_clock_regression() {
+    fn self_cycle_ages_from_its_own_wait_even_after_clock_regression() -> Result<(), StallError> {
         let rows = [row(1, 0, Some(2)), row(2, 10, Some(2))];
-        assert!(analyze_in(&rows, 9, 5, TestHeap).unwrap().is_empty());
-        assert!(analyze_in(&rows, 14, 5, TestHeap).unwrap().is_empty());
-        let stalls = analyze_in(&rows, 15, 5, TestHeap).unwrap();
+        assert!(analyze_in(&rows, 9, 5, TestHeap)?.is_empty());
+        assert!(analyze_in(&rows, 14, 5, TestHeap)?.is_empty());
+        let stalls = analyze_in(&rows, 15, 5, TestHeap)?;
         let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
             panic!("expected one self-cycle");
         };
         assert_eq!(cycle.as_slice(), &rows[1..]);
+        Ok(())
     }
 
     #[test]
-    fn a_cycle_with_a_deadline_can_break_itself() {
+    fn a_cycle_with_a_deadline_can_break_itself() -> Result<(), StallError> {
         let mut rows = [row(1, 0, Some(2)), row(2, 0, Some(1))];
         rows[1].deadline_ns = Some(100);
-        assert!(analyze_in(&rows, 10, 1, TestHeap).unwrap().is_empty());
+        assert!(analyze_in(&rows, 10, 1, TestHeap)?.is_empty());
         rows[1].deadline_ns = None;
-        assert_eq!(analyze_in(&rows, 10, 1, TestHeap).unwrap().len(), 1);
+        assert_eq!(analyze_in(&rows, 10, 1, TestHeap)?.len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -392,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn long_tail_never_enters_or_duplicates_the_cycle() {
+    fn long_tail_never_enters_or_duplicates_the_cycle() -> Result<(), StallError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut rows = LinearGuard::new(CapVec::<WaitRow>::new(), |v| v.drop_with(alloc));
         with alloc = alloc {
@@ -401,12 +405,13 @@ mod tests {
             }
             rows.push(row(4096, 0, Some(4095)));
         }
-        let stalls = analyze_in(rows.as_slice(), 1, 1, TestHeap).unwrap();
+        let stalls = analyze_in(rows.as_slice(), 1, 1, TestHeap)?;
         let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
             panic!("expected one cycle");
         };
         assert_eq!(cycle.as_slice(), &rows.as_slice()[4094..]);
         rows.as_mut_slice().reverse();
-        assert_eq!(stalls, analyze_in(rows.as_slice(), 1, 1, TestHeap).unwrap());
+        assert_eq!(stalls, analyze_in(rows.as_slice(), 1, 1, TestHeap)?);
+        Ok(())
     }
 }

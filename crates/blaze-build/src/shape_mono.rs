@@ -1023,6 +1023,20 @@ mod tests {
     const ARM: TargetAbi = TargetAbi::Aapcs64;
     const X86: TargetAbi = TargetAbi::SysV64;
 
+    #[track_caller]
+    fn require_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn require_some<T>(value: Option<T>) -> T {
+        let Some(value) = value else { panic!("expected Some") };
+        value
+    }
+
     #[test]
     fn ignored_arguments_keep_inhabitance_and_indirect_arguments_keep_alignment() {
         use crate::abi::Pass;
@@ -1036,8 +1050,8 @@ mod tests {
         let bytes = g.array(byte, 4);
         let words = g.array(word, 1);
         let [zst, empty, a, b] = [unit, never, bytes, words].map(|ty| {
-            let id = lay(&World::default(), &mut g, &mut layouts, ty).unwrap();
-            VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap()
+            let id = require_ok(lay(&World::default(), &mut g, &mut layouts, ty));
+            require_some(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())))
         });
         assert_eq!(zst.pass(), Pass::Ignore);
         assert_eq!(empty.pass(), Pass::Ignore);
@@ -1060,10 +1074,10 @@ mod tests {
         let mut g = G::new();
         for (uint, ty, mask) in [(UintTy::U8, Ty::I8, 255), (UintTy::U16, Ty::I16, 65535)] {
             let arg = g.n(PNode::Uint(uint));
-            let id = lay(&World::default(), &mut g, &mut layouts, arg).unwrap();
-            let x86_id = lay(&World::default(), &mut g, &mut x86, arg).unwrap();
-            let sysv = VerifiedAbiProjection::of(X86, x86_id, &x86, g.t.view()).unwrap().unwrap();
-            let project = |target| VerifiedAbiProjection::of(target, id, &layouts, g.t.view()).unwrap().unwrap();
+            let id = require_ok(lay(&World::default(), &mut g, &mut layouts, arg));
+            let x86_id = require_ok(lay(&World::default(), &mut g, &mut x86, arg));
+            let sysv = require_some(require_ok(VerifiedAbiProjection::of(X86, x86_id, &x86, g.t.view())));
+            let project = |target| require_some(require_ok(VerifiedAbiProjection::of(target, id, &layouts, g.t.view())));
             let zero = project(ARM);
             assert!(zero == project(ARM));
             assert!(zero != sysv);
@@ -1081,7 +1095,7 @@ mod tests {
             assert!(none != zero);
             assert!(sign != zero);
             assert!(sign != none);
-            let proof = zero.narrow_zero_ext(mask).unwrap();
+            let proof = require_some(zero.narrow_zero_ext(mask));
             assert!(Some(proof) == none.narrow_zero_ext(mask));
             assert!(Some(proof) != none.narrow_zero_ext(mask - 1));
             assert!(Some(proof) != sysv.narrow_zero_ext(mask));
@@ -1099,16 +1113,16 @@ mod tests {
         let mut g = G::new();
         let byte = g.n(PNode::Uint(UintTy::U8));
         let thin = g.r(byte);
-        let sig = g.t.intern_list(&[byte]).unwrap();
+        let sig = require_ok(g.t.intern_list(&[byte]));
         let code = g.n(PNode::FnPtr(sig, blaze_typeck::FnPtrHeader::RUST));
         let slice = g.n(PNode::Slice(byte));
         let principal = g.n(PNode::ExTrait(ItemKey(0x77), blaze_typeck::List::EMPTY));
-        let predicates = g.t.intern_list(&[principal]).unwrap();
+        let predicates = require_ok(g.t.intern_list(&[principal]));
         let object = g.n(PNode::Dynamic(predicates));
         let pointers = [thin, code, g.r(slice), g.r(object)];
         let [data, function, length, vtable] = pointers.map(|ty| {
-            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
-            VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap()
+            let id = require_ok(lay(&world, &mut g, &mut layouts, ty));
+            require_some(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())))
         });
         assert_eq!(data.metadata(), Some(Metadata::Thin));
         assert_eq!(function.metadata(), Some(Metadata::Function));
@@ -1120,19 +1134,19 @@ mod tests {
         assert!(data != function);
         assert!(length != vtable);
         let opt = g.adt(option, &[thin]);
-        let id = lay(&world, &mut g, &mut layouts, opt).unwrap();
+        let id = require_ok(lay(&world, &mut g, &mut layouts, opt));
         let row = layouts.get(id);
-        let nullable = VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap();
+        let nullable = require_some(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())));
         assert!(nullable.niche_scalar());
         assert_eq!(nullable.niche(), row.niche);
         assert_eq!(AbiClass::from_ground(row, g.t.view()), None);
         let raw = g.n(PNode::Ptr(Mutbl::Not, byte));
-        let raw_id = lay(&world, &mut g, &mut layouts, raw).unwrap();
-        let pointer = VerifiedAbiProjection::of(ARM, raw_id, &layouts, g.t.view()).unwrap().unwrap();
+        let raw_id = require_ok(lay(&world, &mut g, &mut layouts, raw));
+        let pointer = require_some(require_ok(VerifiedAbiProjection::of(ARM, raw_id, &layouts, g.t.view())));
         assert!(!pointer.niche_scalar());
         assert!(pointer != nullable);
-        let id = lay(&world, &mut g, &mut layouts, slice).unwrap();
-        assert!(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().is_none());
+        let id = require_ok(lay(&world, &mut g, &mut layouts, slice));
+        assert!(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())).is_none());
     }
 
     #[test]
@@ -1144,7 +1158,7 @@ mod tests {
         let option = world.option();
         let mut g = G::new();
         let byte = g.n(PNode::Uint(UintTy::U8));
-        let sig = g.t.intern_list(&[byte]).unwrap();
+        let sig = require_ok(g.t.intern_list(&[byte]));
         let code = g.n(PNode::FnPtr(sig, blaze_typeck::FnPtrHeader::RUST));
         let mut foreign = G::new();
         let other = foreign.n(PNode::Uint(UintTy::U8));
@@ -1152,8 +1166,8 @@ mod tests {
         let wrapped = g.adt(wrapper, &[code]);
         let nullable = g.adt(option, &[wrapped]);
         for ty in [code, wrapped, nullable] {
-            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
-            let abi = VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap();
+            let id = require_ok(lay(&world, &mut g, &mut layouts, ty));
+            let abi = require_some(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())));
             assert_eq!(abi.metadata(), Some(Metadata::Function));
             assert!(matches!(
                 VerifiedAbiProjection::of(ARM, id, &layouts, foreign.t.view()),
@@ -1168,25 +1182,25 @@ mod tests {
         let arena = HeapArena::new();
         let mut template = G::new();
         let unit = template.tuple(&[]);
-        let sig = template.t.intern_list(&[unit]).unwrap();
+        let sig = require_ok(template.t.intern_list(&[unit]));
         let nodes = [
             PNode::Bool, PNode::Uint(UintTy::U8), PNode::Char, PNode::Uint(UintTy::U32),
             PNode::Int(IntTy::I64), PNode::Uint(UintTy::U64), PNode::Float(FloatTy::F64),
             PNode::Float(FloatTy::F32), PNode::Ptr(Mutbl::Not, unit), PNode::FnPtr(sig, FnPtrHeader::RUST),
-            PNode::Uint(UintTy::bits(65).unwrap()), PNode::Uint(UintTy::bits(66).unwrap()),
+            PNode::Uint(require_some(UintTy::bits(65))), PNode::Uint(require_some(UintTy::bits(66))),
         ];
         let ground = |node| {
             let mut g = G::new();
             assert_eq!(g.tuple(&[]), unit);
-            assert_eq!(g.t.intern_list(&[unit]).unwrap(), sig);
+            assert_eq!(require_ok(g.t.intern_list(&[unit])), sig);
             let ty = g.n(node);
             (g, ty)
         };
         for node in nodes {
             let (mut g, ty) = ground(node);
             let mut layouts = Layouts::with_target_in(8, LayoutArch::Aarch64, arena.alloc());
-            let id = lay(&World::default(), &mut g, &mut layouts, ty).unwrap();
-            assert!(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().is_some());
+            let id = require_ok(lay(&World::default(), &mut g, &mut layouts, ty));
+            assert!(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())).is_some());
             for other in nodes {
                 if other != node {
                     let (foreign, alias) = ground(other);
@@ -1210,12 +1224,12 @@ mod tests {
             (4, LayoutArch::X86_64), (8, LayoutArch::X86_64), (8, LayoutArch::Other),
         ] {
             let mut layouts = Layouts::with_target_in(width, arch, arena.alloc());
-            let id = lay(&World::default(), &mut g, &mut layouts, byte).unwrap();
+            let id = require_ok(lay(&World::default(), &mut g, &mut layouts, byte));
             for (target, required) in [
                 (ARM, LayoutArch::Aarch64), (TargetAbi::AppleArm64, LayoutArch::Aarch64),
                 (X86, LayoutArch::X86_64),
             ] {
-                let projected = VerifiedAbiProjection::of(target, id, &layouts, g.t.view()).unwrap();
+                let projected = require_ok(VerifiedAbiProjection::of(target, id, &layouts, g.t.view()));
                 assert_eq!(projected.is_some(), width == 8 && arch == required);
             }
             assert!(matches!(
@@ -1243,20 +1257,20 @@ mod tests {
         let multi = world.def(AdtKind::Enum, 2, &[&[], &[F::P(0), F::P(1)]], ReprAttrs::RUST);
         let mut g = G::new();
         let unit = g.n(PNode::Tuple(blaze_typeck::List::EMPTY));
-        let sig = g.t.intern_list(&[unit]).unwrap();
+        let sig = require_ok(g.t.intern_list(&[unit]));
         let code = g.n(PNode::FnPtr(sig, blaze_typeck::FnPtrHeader::RUST));
         let [a, b] = [option, reversed].map(|key| {
             let ty = g.adt(key, &[code]);
-            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
-            VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().unwrap()
+            let id = require_ok(lay(&world, &mut g, &mut layouts, ty));
+            require_some(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())))
         });
         assert_eq!(a.metadata(), Some(Metadata::Function));
         assert_eq!(a.metadata(), b.metadata());
         assert!(a != b);
         let ty = g.adt(multi, &[unit, code]);
-        let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
+        let id = require_ok(lay(&world, &mut g, &mut layouts, ty));
         assert!(layouts.get(id).niche_scalar);
-        assert!(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view()).unwrap().is_none());
+        assert!(require_ok(VerifiedAbiProjection::of(ARM, id, &layouts, g.t.view())).is_none());
     }
 
     // Use actual ground argument layouts. The observer receives T, the
@@ -1274,8 +1288,8 @@ mod tests {
             PNode::Ptr(Mutbl::Not, ty)
         });
         let mut layouts = Layouts::new_in(arena.alloc());
-        let id = lay(&World::default(), &mut ground, &mut layouts, arg).unwrap();
-        Layout::from_ground(layouts.get(id), ground.t.view()).unwrap()
+        let id = require_ok(lay(&World::default(), &mut ground, &mut layouts, arg));
+        require_some(Layout::from_ground(layouts.get(id), ground.t.view()))
     }
 
     #[test]
@@ -1293,24 +1307,24 @@ mod tests {
         // Core's NonNull uses a pointer pattern with a nonzero address.
         let start = g.n(PNode::ConstValue { ty: raw, bits: 1 });
         let end = g.n(PNode::ConstValue { ty: raw, bits: u128::from(u64::MAX) });
-        let bounds = g.t.intern_list(&[start, end]).unwrap();
+        let bounds = require_ok(g.t.intern_list(&[start, end]));
         let valid = g.n(PNode::Pat(raw, bounds));
-        let sig = g.t.intern_list(&[byte]).unwrap();
+        let sig = require_ok(g.t.intern_list(&[byte]));
         let code = g.n(PNode::FnPtr(sig, blaze_typeck::FnPtrHeader::RUST));
         let reference = g.r(byte);
         let nn = g.adt(wrapper, &[valid]);
         let bx = g.adt(boxed, &[valid]);
         for ty in [raw, reference, nn, bx, code] {
-            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
-            let shape = Layout::from_ground(layouts.get(id), g.t.view()).unwrap();
+            let id = require_ok(lay(&world, &mut g, &mut layouts, ty));
+            let shape = require_some(Layout::from_ground(layouts.get(id), g.t.view()));
             let metadata = if ty == code { Metadata::Function } else { Metadata::Thin };
             assert_eq!(shape, Layout::Pointer { nonnull: ty != raw, metadata });
             let opt = g.adt(option, &[ty]);
-            let opt_id = lay(&world, &mut g, &mut layouts, opt).unwrap();
+            let opt_id = require_ok(lay(&world, &mut g, &mut layouts, opt));
             assert_eq!(layouts.get(opt_id).size, if ty == raw { 16 } else { 8 });
             assert_eq!(Layout::from_ground(layouts.get(opt_id), g.t.view()), None);
             let wrapped = g.adt(wrapper, &[opt]);
-            let wrapped_id = lay(&world, &mut g, &mut layouts, wrapped).unwrap();
+            let wrapped_id = require_ok(lay(&world, &mut g, &mut layouts, wrapped));
             assert_eq!(Layout::from_ground(layouts.get(wrapped_id), g.t.view()), None);
         }
     }
@@ -1376,7 +1390,7 @@ mod tests {
         let param = def.n(PNode::Param(0));
         let raw = def.n(PNode::Ptr(Mutbl::Not, param));
         let word = def.n(PNode::Uint(UintTy::Usize));
-        let ty = def.t.pattern(raw, word, 64, &[(1, u128::from(u64::MAX))]).unwrap();
+        let ty = require_ok(def.t.pattern(raw, word, 64, &[(1, u128::from(u64::MAX))]));
         let world = WithNonNull(world, nn, def, [blaze_typeck::Field { name: blaze_typeck::Name(0), ty }]);
         let mut g = G::new();
         let error = g.n(PNode::Uint(UintTy::U32));
@@ -1394,9 +1408,9 @@ mod tests {
             let target = if arch == LayoutArch::Aarch64 { ARM } else { X86 };
             for row in pairs {
                 for (i, ty) in row.into_iter().enumerate() {
-                    let rep = AbiClass::aggregate_representative(ty, &mut layouts, &mut cx).unwrap().unwrap();
-                    let args = cx.ground.intern_list(&[rep]).unwrap();
-                    let id = crate::instance_key(blaze_ids::ContentId([0; 32]), args, cx.ground.view(), alloc).unwrap();
+                    let rep = require_some(require_ok(AbiClass::aggregate_representative(ty, &mut layouts, &mut cx)));
+                    let args = require_ok(cx.ground.intern_list(&[rep]));
+                    let id = require_ok(crate::instance_key(blaze_ids::ContentId([0; 32]), args, cx.ground.view(), alloc));
                     assert_eq!(table.push(QuotientKey::ground(ItemKey(8), target, args, id.0)), CanonicalShapeId(i));
                 }
             }
@@ -1420,7 +1434,7 @@ mod tests {
             let ptr = g.n(PNode::Ptr(Mutbl::Not, inner));
             let ty = g.adt(option, &[ptr]);
             let mut cx = LayoutCx { ground: &mut g.t, facts: &world, scratch: arena.alloc() };
-            assert_eq!(AbiClass::aggregate_representative(ty, &mut layouts, &mut cx).unwrap(), None);
+            assert_eq!(require_ok(AbiClass::aggregate_representative(ty, &mut layouts, &mut cx)), None);
         }
     }
 
@@ -1438,18 +1452,18 @@ mod tests {
         let ptr = g.n(PNode::Ptr(Mutbl::Not, u));
         let [a, b] = [plain, transparent].map(|k| {
             let ty = g.adt(k, &[ptr]);
-            lay(&world, &mut g, &mut layouts, ty).unwrap()
+            require_ok(lay(&world, &mut g, &mut layouts, ty))
         });
         assert_eq!(layouts.get(a).size, layouts.get(b).size);
-        assert_eq!(layouts.get(a).rust_pass(g.t.view()).unwrap(), Pass::Ref);
+        assert_eq!(require_ok(layouts.get(a).rust_pass(g.t.view())), Pass::Ref);
         assert!(matches!(layouts.get(b).rust_pass(g.t.view()), Ok(Pass::Scalar { .. })));
         let args = [
             PNode::Bool, PNode::Char, PNode::Uint(UintTy::U8), PNode::Uint(UintTy::U32),
             PNode::Int(IntTy::I32), PNode::Int(IntTy::I64), PNode::Float(blaze_typeck::FloatTy::F64),
         ].map(|node| {
             let ty = g.n(node);
-            let id = lay(&world, &mut g, &mut layouts, ty).unwrap();
-            [AbiClass::from_ground(layouts.get(id), g.t.view()).unwrap()]
+            let id = require_ok(lay(&world, &mut g, &mut layouts, ty));
+            [require_some(AbiClass::from_ground(layouts.get(id), g.t.view()))]
         });
         let mut table = ShapeDeduper::new_in(arena.alloc());
         for arg in &args {
@@ -1529,8 +1543,8 @@ mod tests {
         assert_eq!(f[0].passing(X86), Some(Passing::Eightbytes([Sse, Sse])));
         assert_eq!(i[0].passing(X86), Some(Passing::Eightbytes([Integer, Integer])));
         for abi in [ARM, X86] {
-            assert_ne!(QuotientKey::new(ItemKey(2), abi, &f, Ok(PURE)).unwrap(),
-                QuotientKey::new(ItemKey(2), abi, &i, Ok(PURE)).unwrap());
+            assert_ne!(require_ok(QuotientKey::new(ItemKey(2), abi, &f, Ok(PURE))),
+                require_ok(QuotientKey::new(ItemKey(2), abi, &i, Ok(PURE))));
         }
         let vectors = [0u32, 1].map(|index| Field {
             index, offset: u64::from(index) * 16, scalar: Scalar::Vector(16),
@@ -1642,29 +1656,29 @@ mod tests {
         let target = builder.reference(RefKind::Func, 0);
         let result = builder.call(Flags::NONE, target, sig, &[x]);
         builder.ret(&[result]);
-        let f = builder.finish_verified().unwrap();
+        let f = require_ok(builder.finish_verified());
         let mut table = ShapeDeduper::new_in(alloc);
         let mut world = CompiledWorldBuilder::new_in(alloc);
-        world.push_outline(OutlineRow { item_key: 1, parent_item: u32::MAX, ..OutlineRow::default() }).unwrap();
+        require_ok(world.push_outline(OutlineRow { item_key: 1, parent_item: u32::MAX, ..OutlineRow::default() }));
         for id in 0..2 {
-            world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
-            world.push_air(AirRow { fn_id: id, ..AirRow::default() }, &[], &[WorldFnId(id)]).unwrap();
+            require_ok(world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]));
+            require_ok(world.push_air(AirRow { fn_id: id, ..AirRow::default() }, &[], &[WorldFnId(id)]));
         }
-        let view = world.view().unwrap();
-        let deps = view.fn_emit_view(WorldFnId(0)).unwrap().air_deps;
-        let different = view.fn_emit_view(WorldFnId(1)).unwrap().air_deps;
+        let view = require_ok(world.view());
+        let deps = require_some(view.fn_emit_view(WorldFnId(0))).air_deps;
+        let different = require_some(view.fn_emit_view(WorldFnId(1))).air_deps;
         let original = |_| Some((f.verified(), deps));
         let first = table.push_lowered(ARM, f.verified(), deps, original);
         assert_eq!(first, table.push_lowered(ARM, f.verified(), deps, original));
         assert_ne!(first, table.push_lowered(ARM, f.verified(), different, original));
         let mut other_abi = f.view().to_func_in(alloc);
-        other_abi.sigs[0].conv = (0..=u8::MAX).find(|&tag| Conv::from_byte(tag) == Some(Conv::PreserveMost)).unwrap();
-        let other_abi = blaze_lir::VerifiedFunc::new(other_abi).unwrap();
+        other_abi.sigs[0].conv = require_some((0..=u8::MAX).find(|&tag| Conv::from_byte(tag) == Some(Conv::PreserveMost)));
+        let other_abi = require_ok(blaze_lir::VerifiedFunc::new(other_abi));
         assert_ne!(first, table.push_lowered(ARM, other_abi.verified(), deps, original));
         let mut changed = f.view().to_func_in(alloc);
         // Deliberate bucket collision: features are outside the probe hash.
         changed.features.extend_from_slice(b"+neon");
-        let changed = blaze_lir::VerifiedFunc::new(changed).unwrap();
+        let changed = require_ok(blaze_lir::VerifiedFunc::new(changed));
         assert_ne!(first, table.push_lowered(ARM, changed.verified(), deps, original));
         assert_eq!(table.stats().canonical_shapes, 4);
         assert_eq!(table.stats().ineligible, 1);

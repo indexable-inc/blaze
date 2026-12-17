@@ -166,7 +166,7 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
             let usize_ = fx.usize();
             let lo = fx.ty(PNode::ConstValue { ty: usize_, bits: 1 });
             let hi = fx.ty(PNode::ConstValue { ty: usize_, bits: u128::from(u64::MAX) });
-            let not_null = fx.t.intern_list(&[lo, hi]).expect("the world's table is full");
+            let Ok(not_null) = fx.t.intern_list(&[lo, hi]) else { panic!("the world's table is full") };
             let pat = fx.ty(PNode::Pat(ptr_t, not_null));
             let non_null = fx.strukt("NonNull", 1, &[("pointer", pat)]);
             fx.adt(non_null, &[p0])
@@ -248,7 +248,7 @@ fn log(v: u64) {
 
 #[expect(unsafe_code, reason = "allocate and initialize a tracked fixture word")]
 fn host_alloc(x: u64) -> *mut u64 {
-    let layout = alloc::alloc::Layout::from_size_align(8, 8).expect("a layout");
+    let Ok(layout) = alloc::alloc::Layout::from_size_align(8, 8) else { panic!("a layout") };
     // SAFETY: the layout is of nonzero size.
     let p = unsafe { alloc::alloc::alloc(layout) }.cast::<u64>();
     assert!(!p.is_null(), "the host allocation failed");
@@ -318,9 +318,11 @@ extern "C" fn host_box_drop(p: *const u64) {
     });
     match found {
         Some((a, size)) => {
-            let layout = alloc::alloc::Layout::from_size_align(usize::try_from(size).expect("host allocation"), 8).expect("a layout");
+            let Ok(bytes) = usize::try_from(size) else { panic!("host allocation") };
+            let Ok(layout) = alloc::alloc::Layout::from_size_align(bytes, 8) else { panic!("a layout") };
+            let Ok(addr) = usize::try_from(a) else { panic!("host allocation") };
             // SAFETY: `a` was allocated by `host_alloc` with this layout and is freed once.
-            unsafe { alloc::alloc::dealloc(core::ptr::with_exposed_provenance_mut::<u8>(usize::try_from(a).expect("host allocation")), layout) };
+            unsafe { alloc::alloc::dealloc(core::ptr::with_exposed_provenance_mut::<u8>(addr), layout) };
             log(100 + size);
         }
         // A panic here would abort (an `extern "C"` fn): an address the host never allocated
@@ -438,7 +440,7 @@ fn build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u128)
         Err(error) => panic!("the check of {owner:?} failed: {error:?}"),
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-    let sig = w.fx.sig_of(owner).expect("the owner's signature");
+    let Some(sig) = w.fx.sig_of(owner) else { panic!("the owner's signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
     let built = crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w, lits }, Global).unwrap_or_else(|e| panic!("the build of {owner:?} failed: {e}"));
     super::emits(&built, &[]);
@@ -467,7 +469,7 @@ fn run_main(w: &World, x_ty: PTy, obj: ItemKey, tail: impl FnOnce(&mut Bb, ExprI
 /// `wrap(dyn <obj>)` in the body's table.
 fn dyn_ty(b: &mut Bb, obj: ItemKey, wrap: impl FnOnce(&mut Bb, PTy) -> PTy) -> PTy {
     let ex = b.ty(PNode::ExTrait(obj, blaze_typeck::List::EMPTY));
-    let dyn_ = b.t.dynamic(&[ex]).expect("dyn");
+    let Ok(dyn_) = b.t.dynamic(&[ex]) else { panic!("dyn") };
     wrap(b, dyn_)
 }
 
@@ -475,7 +477,7 @@ fn dyn_ty(b: &mut Bb, obj: ItemKey, wrap: impl FnOnce(&mut Bb, PTy) -> PTy) -> P
 fn box_dyn(w: &World, b: &mut Bb) -> PTy {
     let k = w.boxes.box_k;
     dyn_ty(b, w.boxes.ob, |b, d| {
-        let l = b.t.intern_list(&[d]).expect("list");
+        let Ok(l) = b.t.intern_list(&[d]) else { panic!("list") };
         b.ty(PNode::Adt(k, l))
     })
 }
@@ -488,12 +490,13 @@ fn run_body(w: &World, owner: ItemKey, body: impl FnOnce(&mut Bb) -> (ExprId, St
     let bx = &w.boxes;
     let full = "the ground table is full";
     let conc: StdVec<PTy> = bx.concrete.iter().map(|&(_, c)| ground_of(&w.fx, &mut ground, c)).collect();
-    let ex = ground.intern(PNode::ExTrait(bx.ob, blaze_typeck::List::EMPTY)).expect(full);
-    let dyn_ob = ground.dynamic(&[ex]).expect(full);
+    let Ok(ex) = ground.intern(PNode::ExTrait(bx.ob, blaze_typeck::List::EMPTY)) else { panic!("{full}") };
+    let Ok(dyn_ob) = ground.dynamic(&[ex]) else { panic!("{full}") };
     let mut glue_tys: StdVec<PTy> = conc.clone();
     for &t in conc.iter().chain([dyn_ob].iter()) {
-        let l = ground.intern_list(&[t]).expect(full);
-        glue_tys.push(ground.intern(PNode::Adt(bx.box_k, l)).expect(full));
+        let Ok(l) = ground.intern_list(&[t]) else { panic!("{full}") };
+        let Ok(box_ty) = ground.intern(PNode::Adt(bx.box_k, l)) else { panic!("{full}") };
+        glue_tys.push(box_ty);
     }
     glue_tys.push(dyn_ob);
     let mut gb = Bb::new();
@@ -505,10 +508,10 @@ fn run_body(w: &World, owner: ItemKey, body: impl FnOnce(&mut Bb) -> (ExprId, St
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
     };
-    let sig = w.fx.sig_of(bx.dip).expect("`drop_in_place`'s signature");
+    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
     let mut glues = StdVec::new();
     for &t in glue_tys.iter() {
-        let args = ground.intern_list(&[t]).expect(full);
+        let Ok(args) = ground.intern_list(&[t]) else { panic!("{full}") };
         let mut subst = Subst { args: &[t], ground: &mut ground, scratch: Alloc::global() };
         let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &FxAdts { w, lits: &[] }, Global)
             .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
@@ -545,12 +548,14 @@ fn logged() -> StdVec<u64> {
 
 /// A primitive type of the world's table in the body's table (`let` annotations are the body's).
 fn map_ty(fx: &Fx, b: &mut Bb, t: PTy) -> PTy {
-    let node = fx.t.view().node(t).expect("a world type");
+    let Ok(node) = fx.t.view().node(t) else { panic!("a world type") };
     b.ty(node)
 }
 
 fn ground_of(fx: &Fx, g: &mut PortableTys<'static>, t: PTy) -> PTy {
-    g.intern(fx.t.view().node(t).expect("a world type")).expect("interned")
+    let Ok(node) = fx.t.view().node(t) else { panic!("a world type") };
+    let Ok(ty) = g.intern(node) else { panic!("interned") };
+    ty
 }
 
 /// `<path>(r)`.
@@ -604,7 +609,7 @@ fn an_upcast_then_a_call() {
         move |b: &mut Bb, r: ExprId| {
             let t = b.bind("t");
             let ex = b.ty(PNode::ExTrait(to, blaze_typeck::List::EMPTY));
-            let dyn_ = b.t.dynamic(&[ex]).expect("dyn");
+            let Ok(dyn_) = b.t.dynamic(&[ex]) else { panic!("dyn") };
             let t_ty = b.ty(PNode::Ref(Mutbl::Not, dyn_));
             let s = b.let_(t, Some(t_ty), r);
             let te = b.local(t);
@@ -790,12 +795,21 @@ fn records(w: &World, obj: ItemKey, method: &str) -> Records {
     let main = build(w, &b, w.main, root, &[(lit, 5)], &mut ground);
     let main_key = record_key_of(w, &b, w.main, root, &[(lit, 5)], &mut ground);
     let gu64 = ground_of(&w.fx, &mut ground, w.u64_);
-    let facts = w.object_trait(obj).expect("the trait's facts");
+    let Some(facts) = w.object_trait(obj) else { panic!("the trait's facts") };
     let alloc = blaze_own::testing::heap().alloc();
-    let key = crate::vtable::vtable_key(gu64, obj, &[], facts.shape, &mut ground, alloc).expect("the key");
+    let key = match crate::vtable::vtable_key(gu64, obj, &[], facts.shape, &mut ground, alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("the key: {err:?}"),
+    };
     let adts = FxAdts { w, lits: &[] };
-    let shape = crate::vtable::Shape::of(obj, |t| w.object_trait(t), alloc).expect("the shape");
-    let table = crate::vtable::Vtable::build(&shape, gu64, &[], 8, 8, None, None, &mut ground, &adts, alloc, Global).expect("the table");
+    let shape = match crate::vtable::Shape::of(obj, |t| w.object_trait(t), alloc) {
+        Ok(value) => value,
+        Err(err) => panic!("the shape: {err:?}"),
+    };
+    let table = match crate::vtable::Vtable::build(&shape, gu64, &[], 8, 8, None, None, &mut ground, &adts, alloc, Global) {
+        Ok(value) => value,
+        Err(err) => panic!("the table: {err:?}"),
+    };
     Records { main: blaze_lir::print(main.func.view()), main_key, key, bytes: table.bytes.to_vec(), relocs: table.relocs.to_vec() }
 }
 
@@ -808,10 +822,17 @@ fn record_key_of(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprI
         panic!("the check of {owner:?}");
     };
     let code = ContentId::of("objects test code", &owner.0.to_le_bytes());
-    let instance = crate::instance_key(code, blaze_typeck::List::EMPTY, ground.view(), Alloc::global()).expect("an instance key");
+    let instance = match crate::instance_key(code, blaze_typeck::List::EMPTY, ground.view(), Alloc::global()) {
+        Ok(value) => value,
+        Err(err) => panic!("an instance key: {err:?}"),
+    };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
     let reads = with alloc = Alloc::global() {
-        crate::guarded::scratch(crate::object_reads(&view, &checked, &mut subst, &FxAdts { w, lits }).expect("the object reads"), alloc)
+        let reads = match crate::object_reads(&view, &checked, &mut subst, &FxAdts { w, lits }) {
+            Ok(reads) => reads,
+            Err(err) => panic!("the object reads: {err:?}"),
+        };
+        crate::guarded::scratch(reads, alloc)
     };
     crate::vtable::record_key(instance, &reads)
 }
@@ -826,7 +847,7 @@ fn a_trait_edit_rekeys_exactly_the_callers_whose_slot_moved() {
     let calls = |w: &World| [records(w, w.tr, "m").main_key, records(w, w.sub, "m").main_key, records(w, w.sub, "n").main_key];
     let callee = |w: &World| {
         let mut ground = PortableTys::new_in(Alloc::global());
-        let &(_, _, f, _) = w.impls.first().expect("`impl Tr for u64`");
+        let Some(&(_, _, f, _)) = w.impls.first() else { panic!("`impl Tr for u64`") };
         let mut b = Bb::new();
         b.param("self");
         let e = b.int(None);
@@ -838,7 +859,7 @@ fn a_trait_edit_rekeys_exactly_the_callers_whose_slot_moved() {
     let (tr, e) = (w.tr, w.boxes.get);
     let edit = |at_end: bool| {
         let mut w = world();
-        let methods = &mut w.traits.iter_mut().find(|(k, _, _)| *k == tr).expect("Tr").2;
+        let Some((_, _, methods)) = w.traits.iter_mut().find(|(k, _, _)| *k == tr) else { panic!("Tr") };
         let new = ObjectMethod { item: e, dispatch: MethodDispatch::Direct };
         if at_end { methods.push(new) } else { methods.insert(0, new) }
         w
@@ -859,7 +880,7 @@ fn a_trait_edit_rekeys_exactly_the_callers_whose_slot_moved() {
 /// `fn m(&self) -> u64 { <v> }` for `u64`, as LIR text.
 fn impl_text(w: &World, v: u128) -> alloc::string::String {
     let mut ground = PortableTys::new_in(Alloc::global());
-    let &(_, _, f, _) = w.impls.first().expect("`impl Tr for u64`");
+    let Some(&(_, _, f, _)) = w.impls.first() else { panic!("`impl Tr for u64`") };
     let mut b = Bb::new();
     b.param("self");
     let e = b.int(None);
@@ -894,7 +915,7 @@ fn a_trait_method_added_rebuilds_tables_and_only_callers_of_moved_slots() {
     let base = [records(&w, w.tr, "m"), records(&w, w.sub, "m"), records(&w, w.sub, "n")];
     let (tr, e) = (w.tr, w.boxes.get);
     let edit = |w: &mut World, at_end: bool| {
-        let methods = &mut w.traits.iter_mut().find(|(k, _, _)| *k == tr).expect("Tr").2;
+        let Some((_, _, methods)) = w.traits.iter_mut().find(|(k, _, _)| *k == tr) else { panic!("Tr") };
         let new = ObjectMethod { item: e, dispatch: MethodDispatch::Direct };
         if at_end { methods.push(new) } else { methods.insert(0, new) }
     };
@@ -933,7 +954,8 @@ fn a_slotless_method_on_an_object_is_refused_not_called_directly() {
         let mut w = world();
         let tr = w.tr;
         let obj = if obj == "tr" { w.tr } else { w.sub };
-        for m in w.traits.iter_mut().find(|(k, _, _)| *k == tr).expect("Tr").2.iter_mut() {
+        let Some((_, _, methods)) = w.traits.iter_mut().find(|(k, _, _)| *k == tr) else { panic!("Tr") };
+        for m in methods.iter_mut() {
             m.dispatch = MethodDispatch::None;
         }
         let mut b = Bb::new();
@@ -957,7 +979,7 @@ fn a_slotless_method_on_an_object_is_refused_not_called_directly() {
             other => panic!("the check of `main` did not finish: {:?}", other.err()),
         };
         assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
-        let sig = w.fx.sig_of(w.main).expect("main's signature");
+        let Some(sig) = w.fx.sig_of(w.main) else { panic!("main's signature") };
         let mut ground = PortableTys::new_in(Alloc::global());
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
         match crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w: &w, lits: &lits }, Global) {

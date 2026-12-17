@@ -101,6 +101,18 @@
         "crates/blaze-toolchain/src/side.rs",
         "crates/blaze-toolchain/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H505",
+      "severity": "P1",
+      "summary": "Eliminate all 81 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across crates/blaze-toolchain/src/** and preserve edition_2026_11_ready: true.",
+      "mechanism": "Replaced all 81 test panicking extractions across implied.rs, record.rs, side.rs, and tests.rs with explicit match / let Some/Ok/Err ... else { panic!(...) } checks while preserving macro_rules! parser fixture strings in implied.rs and edition_2026_11_ready: true. Static and adversarial diff review only.",
+      "files": [
+        "crates/blaze-toolchain/src/implied.rs",
+        "crates/blaze-toolchain/src/record.rs",
+        "crates/blaze-toolchain/src/side.rs",
+        "crates/blaze-toolchain/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -121,6 +133,7 @@
     "H353 reviewed production source only. Exposed the existing Role and ImplicitSysroot record byte encoders for world keys and let the diagnostic guard coerce its release function. No legacy vectors or production numeric or pointer casts found. No compilation or tests ran.",
     "H393 found no external exhaustive matches on the extended errors, legacy containers or panicking public APIs. Macro and allow examples occur only in comments or fixture text. No blaze-std dependency. Added malformed UTF-8 and split-character coverage. Static review only.",
     "H425 source audit only. Vectors use cap::Vec. The macro_rules! mentions in implied.rs are comments and parser fixtures. No CompletionV1.",
-    "H463 static review. Already on blaze-2026.11. No remaining blockers found after removing the test deref implementations. Rust std imports and macro definitions in implied.rs are fixture text. The record retains the original edition spelling for #4295's proc-macro validation and toolchain unit hash in blaze-world. blaze-scope parses it into syntax and implicit imports."
+    "H463 static review. Already on blaze-2026.11. No remaining blockers found after removing the test deref implementations. Rust std imports and macro definitions in implied.rs are fixture text. The record retains the original edition spelling for #4295's proc-macro validation and toolchain unit hash in blaze-world. blaze-scope parses it into syntax and implicit imports.",
+    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions (only comments and parser fixture strings in implied.rs) and eliminated all 81 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**; edition_2026_11_ready remains true. Static and adversarial diff review only."
   ]
 }

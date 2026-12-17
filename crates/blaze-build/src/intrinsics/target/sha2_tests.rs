@@ -44,24 +44,39 @@ fn eval(f: Sha2Fn, ops: &[[u8; 16]]) -> [u64; 2] {
         let addr = b.slot_addr(slot);
         for (i, &byte) in bytes.iter().enumerate() {
             let v = b.iconst(Ty::I8, u128::from(byte));
-            b.store(Flags::NONE, v, addr, i32::try_from(i).expect("byte offset"), MemAttrs::aligned(0));
+            let Ok(offset) = i32::try_from(i) else { panic!("byte offset") };
+            b.store(Flags::NONE, v, addr, offset, MemAttrs::aligned(0));
         }
         loaded[k] = b.load(f.shape().ty(), Flags::NONE, addr, 0, MemAttrs::aligned(4));
     }
-    let r = super::sha2::build(&mut b, f, &loaded[..ops.len()]).expect("the operand count of the function");
+    let Some(r) = super::sha2::build(&mut b, f, &loaded[..ops.len()]) else {
+        panic!("the operand count of the function");
+    };
     let slot = b.slot(16, 4, SlotKind::Temp);
     let addr = b.slot_addr(slot);
     b.store(Flags::NONE, r, addr, 0, MemAttrs::aligned(4));
     let lo = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
     let hi = b.load(Ty::I64, Flags::NONE, addr, 8, MemAttrs::aligned(3));
     b.ret(&[lo, hi]);
-    let func: Func<Global> = b.finish_checked().unwrap_or_else(|e| panic!("{}: the built function verifies: {e:?}", f.link_name()));
+    let func: Func<Global> = match b.finish_checked() {
+        Ok(func) => func,
+        Err(e) => panic!("{}: the built function verifies: {e:?}", f.link_name()),
+    };
     let alloc = heap.alloc();
     let mut legal = func.view().to_func_in(alloc);
-    legalize(&mut legal, &NoRoutines, alloc).unwrap_or_else(|e| panic!("{}: the vector operations legalize: {e:?}", f.link_name()));
-    match run_in(legal.view(), &[], 1_000_000, Global).expect("the evaluator models it") {
+    if let Err(e) = legalize(&mut legal, &NoRoutines, alloc) {
+        panic!("{}: the vector operations legalize: {e:?}", f.link_name());
+    }
+    let outcome = match run_in(legal.view(), &[], 1_000_000, Global) {
+        Ok(outcome) => outcome,
+        Err(err) => panic!("{}: {err:?}", "the evaluator models it"),
+    };
+    match outcome {
         Outcome::Returned(v) => match (v.first(), v.get(1)) {
-            (Some(Val::Int(lo)), Some(Val::Int(hi))) => [u64::try_from(*lo).expect("an i64's bits"), u64::try_from(*hi).expect("an i64's bits")],
+            (Some(Val::Int(lo)), Some(Val::Int(hi))) => {
+                let (Ok(lo), Ok(hi)) = (u64::try_from(*lo), u64::try_from(*hi)) else { panic!("an i64's bits") };
+                [lo, hi]
+            }
             other => panic!("not two integers: {other:?}"),
         },
         other => panic!("the run did not return: {other:?}"),
@@ -90,7 +105,10 @@ fn q32(f: Sha2Fn, ops: &[[u32; 4]]) -> [u32; 4] {
         bytes[k] = bytes32(v);
     }
     let [lo, hi] = eval(f, &bytes[..ops.len()]);
-    [lo, lo >> 32, hi, hi >> 32].map(|word| u32::try_from(word & u64::from(u32::MAX)).expect("low word"))
+    [lo, lo >> 32, hi, hi >> 32].map(|word| match u32::try_from(word & u64::from(u32::MAX)) {
+        Ok(value) => value,
+        Err(err) => panic!("{}: {err:?}", "low word"),
+    })
 }
 
 /// A SHA-512 intrinsic of `uint64x2_t` operands, evaluated.
@@ -172,7 +190,12 @@ fn every_sha2_name_round_trips() {
 #[test]
 fn sha256_of_abc_is_the_fips_vector() {
     let block = abc_block::<64>();
-    let mut s: [[u32; 4]; 4] = core::array::from_fn(|k| core::array::from_fn(|i| u32::from_be_bytes(block[16 * k + 4 * i..16 * k + 4 * i + 4].try_into().expect("4 bytes"))));
+    let mut s: [[u32; 4]; 4] = core::array::from_fn(|k| {
+        core::array::from_fn(|i| {
+            let Ok(bytes) = <[u8; 4]>::try_from(&block[16 * k + 4 * i..16 * k + 4 * i + 4]) else { panic!("4 bytes") };
+            u32::from_be_bytes(bytes)
+        })
+    });
     let state: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
     let (abcd_orig, efgh_orig) = ([state[0], state[1], state[2], state[3]], [state[4], state[5], state[6], state[7]]);
     let (mut abcd, mut efgh) = (abcd_orig, efgh_orig);
@@ -198,7 +221,12 @@ fn sha256_of_abc_is_the_fips_vector() {
 #[test]
 fn sha512_of_abc_is_the_fips_vector() {
     let block = abc_block::<128>();
-    let mut s: [[u64; 2]; 8] = core::array::from_fn(|k| core::array::from_fn(|i| u64::from_be_bytes(block[16 * k + 8 * i..16 * k + 8 * i + 8].try_into().expect("8 bytes"))));
+    let mut s: [[u64; 2]; 8] = core::array::from_fn(|k| {
+        core::array::from_fn(|i| {
+            let Ok(bytes) = <[u8; 8]>::try_from(&block[16 * k + 8 * i..16 * k + 8 * i + 8]) else { panic!("8 bytes") };
+            u64::from_be_bytes(bytes)
+        })
+    });
     let h: [u64; 8] = [
         0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b,
         0x5be0cd19137e2179,

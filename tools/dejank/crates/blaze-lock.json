@@ -99,6 +99,17 @@
         "crates/blaze-lock/src/raw.rs",
         "crates/blaze-lock/src/raw/tests.rs"
       ]
+    },
+    {
+      "lane": "H505",
+      "severity": "P1",
+      "summary": "Eliminate all 32 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across crates/blaze-lock/src/** and confirm zero macro_rules! definitions.",
+      "mechanism": "Replaced all 32 test panicking extractions in graph.rs, stall.rs, and raw/tests.rs with Result-returning tests (?) and explicit let Some/Ok ... else { panic!(...) } / match handling while preserving #[should_panic(expected = \"deadlock\")] assertions. Static and adversarial diff review only.",
+      "files": [
+        "crates/blaze-lock/src/graph.rs",
+        "crates/blaze-lock/src/raw/tests.rs",
+        "crates/blaze-lock/src/stall.rs"
+      ]
     }
   ],
   "open": [],
@@ -119,6 +130,7 @@
     "H353 reviewed production source only. Migrated the wait graph walk path to a guarded cap::Vec in stall.rs. The returned stalls, deadlock cycles and caller-owned snapshot keep their public vector types. Replaced five pointer casts in lib.rs and pool.rs with from_ref and addr. No compilation or tests ran.",
     "H393 kept graph::snapshot_into, stall::analyze_in and Stall::Deadlock.cycle vector types for blaze-core/src/lock_tests.rs. No macros, allow attributes or blaze-std dependency. Static review only.",
     "H425 source audit only. blaze-core lock_tests names the snapshot and stall result vector types. Preserved those APIs and the public deadlock cycle. The private walk uses cap::Vec. No macro_rules! or CompletionV1.",
-    "H463 static audit. No numeric or pointer casts, macro_rules!, allow attributes or mem::forget remain. Scoped expect(unsafe_code) is recognized by blaze-lint. The four public guards still implement Deref and three implement DerefMut, including the Guard required by blaze_hash::shared::ShardLock. Hosted unwind builds need Rust std::thread::panicking and tests need Rust threads, synchronization, collections and catch_unwind. The manifest has only workspace dependencies and no std feature. No builds or tests ran."
+    "H463 static audit. No numeric or pointer casts, macro_rules!, allow attributes or mem::forget remain. Scoped expect(unsafe_code) is recognized by blaze-lint. The four public guards still implement Deref and three implement DerefMut, including the Guard required by blaze_hash::shared::ShardLock. Hosted unwind builds need Rust std::thread::panicking and tests need Rust threads, synchronization, collections and catch_unwind. The manifest has only workspace dependencies and no std feature. No builds or tests ran.",
+    "H505 zero-macros & zero-unwrap sweep. Confirmed 0 macro_rules! definitions and removed all 32 .unwrap()/.expect()/.unwrap_err()/.expect_err() calls across src/**. Static and adversarial diff review only; no local builds or tests ran."
   ]
 }

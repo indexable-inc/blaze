@@ -62,7 +62,8 @@ fn a_tracked_call_passes_its_location_last() {
     let view = main.func.view();
     let text = blaze_lir::print(view);
     assert!(has_call_sig(&main, &[Ty::I32, Ty::PTR], &[Ty::I32]), "{text}");
-    let with = (0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId).find(|&d| !view.data_positions_of(d).is_empty());
+    let Ok(data_count) = u32::try_from(view.datas.len()) else { panic!("fixture index") };
+    let with = (0..data_count).map(blaze_lir::func::DataId).find(|&d| !view.data_positions_of(d).is_empty());
     let row = with.unwrap_or_else(|| panic!("no `Location` row with source positions: {text}"));
     let positions = view.data_positions_of(row);
     assert_eq!(positions.len(), 2, "a line and a column: {text}");
@@ -135,7 +136,8 @@ fn a_fn_shim_passes_its_fn_methods_definition_site() {
     assert!(has_call_sig(&shim, &[Ty::I32, Ty::PTR], &[Ty::I32]), "the location passed last: {text}");
     let rows: Vec<_, Global> = {
         let mut v = Vec::new_in(Global);
-        v.extend((0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId).filter(|&d| !view.data_positions_of(d).is_empty()));
+        let Ok(data_count) = u32::try_from(view.datas.len()) else { panic!("fixture index") };
+        v.extend((0..data_count).map(blaze_lir::func::DataId).filter(|&d| !view.data_positions_of(d).is_empty()));
         v
     };
     assert_eq!(rows.len(), 1, "one `Location` row: {text}");
@@ -174,7 +176,7 @@ fn build_reify(tracked: bool, site: bool) -> Result<Built<blaze_own::Alloc<'stat
     }
     w.def_site = site.then_some(CALLEE_DEF_SITE);
     let mut ground = PortableTys::new_in(alloc);
-    let sig = w.sig(CALLEE).expect("callee's signature");
+    let Some(sig) = w.sig(CALLEE) else { panic!("callee's signature") };
     let body = BodyBuf::new();
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let built = crate::build_reify_shim(CALLEE, &sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)?;
@@ -204,9 +206,18 @@ fn reifying_a_tracked_fn_references_its_reify_shim() {
         with alloc = blaze_own::testing::heap().alloc() {
             b.params.0.push(x);
         }
-        let u32_t = b.types.intern(U32).expect("intern u32");
-        let fl = b.types.intern_list(&[u32_t, u32_t]).expect("intern fn ptr list");
-        let fn_ty = b.types.intern(PNode::FnPtr(fl, blaze_typeck::FnPtrHeader::RUST)).expect("intern fn ptr");
+        let u32_t = match b.types.intern(U32) {
+            Ok(value) => value,
+            Err(err) => panic!("intern u32: {err:?}"),
+        };
+        let fl = match b.types.intern_list(&[u32_t, u32_t]) {
+            Ok(value) => value,
+            Err(err) => panic!("intern fn ptr list: {err:?}"),
+        };
+        let fn_ty = match b.types.intern(PNode::FnPtr(fl, blaze_typeck::FnPtrHeader::RUST)) {
+            Ok(value) => value,
+            Err(err) => panic!("intern fn ptr: {err:?}"),
+        };
         let f = b.bind("f");
         let c_path = b.path("callee");
         let c_expr = b.e(Expr::Path(c_path));
@@ -224,16 +235,20 @@ fn reifying_a_tracked_fn_references_its_reify_shim() {
             Err(error) => panic!("check failed: {error:?}"),
         };
         assert!(checked.diags.is_empty(), "diags: {:?}", checked.diags);
-        let sig = w.sig(MAIN).expect("main sig");
+        let Some(sig) = w.sig(MAIN) else { panic!("main sig") };
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
         let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
-        blaze_lir::verify(built.func.view()).expect("verifies");
+        if let Err(err) = blaze_lir::verify(built.func.view()) {
+            panic!("verifies: {err:?}");
+        }
         assert_eq!(built.refs.len(), 1, "one func ref");
         if tracked {
             assert_eq!(built.refs[0].item, crate::REIFY_SHIM_ITEM, "tracked fn reifies to REIFY_SHIM_ITEM");
-            let inner = crate::reify_shim_of(built.refs[0], ground.view()).expect("reify_shim_of decodes");
+            let Some(inner) = crate::reify_shim_of(built.refs[0], ground.view()) else {
+                panic!("reify_shim_of decodes");
+            };
             assert_eq!(inner, Instance { item: CALLEE, args: List::EMPTY });
         } else {
             assert_eq!(built.refs[0], Instance { item: CALLEE, args: List::EMPTY }, "untracked fn reifies directly");
@@ -283,7 +298,8 @@ fn a_reify_shim_passes_its_fns_own_definition_site() {
     assert_eq!(shim.refs.as_slice(), &[Instance { item: CALLEE, args: List::EMPTY }], "{text}");
     assert!(has_direct_call_sig(view, &[Ty::I32, Ty::PTR], &[Ty::I32]), "reify shim calls callee with hidden location last: {text}");
     let mut rows = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-    for d in (0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId) {
+    let Ok(data_count) = u32::try_from(view.datas.len()) else { panic!("fixture index") };
+    for d in (0..data_count).map(blaze_lir::func::DataId) {
         if !view.data_positions_of(d).is_empty() {
             with alloc = alloc {
                 rows.0.push(d);
@@ -315,13 +331,18 @@ fn a_reify_shim_passes_its_fns_own_definition_site() {
     }
     w.def_site = Some(CALLEE_DEF_SITE);
     let mut ground = PortableTys::new_in(alloc);
-    let pair_g = ground.intern(pair).expect("intern pair");
-    let sig = w.sig(CALLEE).expect("gen_callee sig");
+    let pair_g = match ground.intern(pair) {
+        Ok(value) => value,
+        Err(err) => panic!("intern pair: {err:?}"),
+    };
+    let Some(sig) = w.sig(CALLEE) else { panic!("gen_callee sig") };
     let body = BodyBuf::new();
     let mut subst = Subst { args: &[pair_g], ground: &mut ground, scratch: alloc };
     let gen_shim = crate::build_reify_shim(CALLEE, &sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
         .unwrap_or_else(|e| panic!("generic agg reify shim failed: {e}"));
-    blaze_lir::verify(gen_shim.func.view()).expect("generic agg reify shim verifies");
+    if let Err(err) = blaze_lir::verify(gen_shim.func.view()) {
+        panic!("generic agg reify shim verifies: {err:?}");
+    }
     let gview = gen_shim.func.view();
     let gtext = blaze_lir::print(gview);
     // Own sig: `(sret: ptr, arg: ptr) -> ()`; call sig: `(sret: ptr, arg: ptr, loc: ptr) -> ()`.
@@ -361,15 +382,17 @@ fn test_report_shim_builds_for_exit_code_sret_and_never() {
     w.generic_func(43, "test_never", 0, &[], PNode::Never);
 
     let body = BodyBuf::new();
-    let report_sig = w.sig(report_item).expect("report sig");
+    let Some(report_sig) = w.sig(report_item) else { panic!("report sig") };
 
     // 1. 1-byte `ExitCode` return.
     let mut ground = PortableTys::new_in(alloc);
-    let exit_sig = w.sig(test_exit).expect("test_exit sig");
+    let Some(exit_sig) = w.sig(test_exit) else { panic!("test_exit sig") };
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let built_exit = crate::build_test_report_shim(test_exit, &exit_sig, report_item, &report_sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
         .unwrap_or_else(|e| panic!("test_exit report shim failed: {e}"));
-    blaze_lir::verify(built_exit.func.view()).expect("test_exit report shim verifies");
+    if let Err(err) = blaze_lir::verify(built_exit.func.view()) {
+        panic!("test_exit report shim verifies: {err:?}");
+    }
     let exit_text = blaze_lir::print(built_exit.func.view());
     assert!(has_own_sig(built_exit.func.view(), &[Ty::I32, Ty::PTR], &[Ty::I32]), "c-main sig: {exit_text}");
     assert_eq!(built_exit.refs.len(), 2, "calls test and Termination::report: {exit_text}");
@@ -378,11 +401,13 @@ fn test_report_shim_builds_for_exit_code_sret_and_never() {
 
     // 2. 24-byte sret aggregate return.
     let mut ground = PortableTys::new_in(alloc);
-    let big_sig = w.sig(test_big).expect("test_big sig");
+    let Some(big_sig) = w.sig(test_big) else { panic!("test_big sig") };
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let built_big = crate::build_test_report_shim(test_big, &big_sig, report_item, &report_sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
         .unwrap_or_else(|e| panic!("test_big report shim failed: {e}"));
-    blaze_lir::verify(built_big.func.view()).expect("test_big report shim verifies");
+    if let Err(err) = blaze_lir::verify(built_big.func.view()) {
+        panic!("test_big report shim verifies: {err:?}");
+    }
     let big_text = blaze_lir::print(built_big.func.view());
     assert!(has_own_sig(built_big.func.view(), &[Ty::I32, Ty::PTR], &[Ty::I32]), "c-main sig: {big_text}");
     assert_eq!(built_big.refs.len(), 2, "calls test_big and Termination::report: {big_text}");
@@ -391,11 +416,13 @@ fn test_report_shim_builds_for_exit_code_sret_and_never() {
 
     // 3. Diverging `-> !` return does not call `Termination::report` (unreachable after test call).
     let mut ground = PortableTys::new_in(alloc);
-    let never_sig = w.sig(test_never).expect("test_never sig");
+    let Some(never_sig) = w.sig(test_never) else { panic!("test_never sig") };
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let built_never = crate::build_test_report_shim(test_never, &never_sig, report_item, &report_sig, &mut subst, &TestAdts { world: &w, body: &body }, alloc)
         .unwrap_or_else(|e| panic!("test_never report shim failed: {e}"));
-    blaze_lir::verify(built_never.func.view()).expect("test_never report shim verifies");
+    if let Err(err) = blaze_lir::verify(built_never.func.view()) {
+        panic!("test_never report shim verifies: {err:?}");
+    }
     assert_eq!(built_never.refs.as_slice(), &[Instance { item: test_never, args: List::EMPTY }]);
 }
 
@@ -436,9 +463,12 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
             Ok(Outcome::Need(n)) => panic!("check needed {:?}", n.questions),
             Err(error) => panic!("check failed: {error:?}"),
         };
-        let sig = w.sig(DROP_IN_PLACE).expect("drop_in_place sig");
+        let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("drop_in_place sig") };
         let mut ground = PortableTys::new_in(alloc);
-        let g = ground.intern(g_node).expect("intern G");
+        let g = match ground.intern(g_node) {
+            Ok(value) => value,
+            Err(err) => panic!("intern G: {err:?}"),
+        };
         let mut subst = Subst { args: &[g], ground: &mut ground, scratch: alloc };
         let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, alloc)?;
         blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
@@ -452,7 +482,8 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
     assert!(has_own_sig(view, &[Ty::PTR], &[]), "drop_in_place takes no hidden location: {text}");
     assert!(has_direct_call_sig(view, &[Ty::PTR, Ty::PTR], &[]), "drop_glue passes location last to tracked Drop::drop: {text}");
     let mut rows = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-    for d in (0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId) {
+    let Ok(data_count) = u32::try_from(view.datas.len()) else { panic!("fixture index") };
+    for d in (0..data_count).map(blaze_lir::func::DataId) {
         if !view.data_positions_of(d).is_empty() {
             with alloc = alloc {
                 rows.0.push(d);
@@ -513,13 +544,18 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
         Ok(Outcome::Need(n)) => panic!("check needed {:?}", n.questions),
         Err(error) => panic!("check failed: {error:?}"),
     };
-    let dip_sig = w.sig(DROP_IN_PLACE).expect("drop_in_place sig");
+    let Some(dip_sig) = w.sig(DROP_IN_PLACE) else { panic!("drop_in_place sig") };
     let mut ground = PortableTys::new_in(alloc);
-    let wrap_g = ground.intern(wrap_node).expect("intern Wrap");
+    let wrap_g = match ground.intern(wrap_node) {
+        Ok(value) => value,
+        Err(err) => panic!("intern Wrap: {err:?}"),
+    };
     let mut subst = Subst { args: &[wrap_g], ground: &mut ground, scratch: alloc };
     let wrap_glue = crate::build_drop_glue(&gview, &gchecked, &dip_sig, &mut subst, &TestAdts { world: &w, body: &gb }, alloc)
         .unwrap_or_else(|e| panic!("Wrap drop_glue failed: {e}"));
-    blaze_lir::verify(wrap_glue.func.view()).expect("Wrap drop_glue verifies");
+    if let Err(err) = blaze_lir::verify(wrap_glue.func.view()) {
+        panic!("Wrap drop_glue verifies: {err:?}");
+    }
     let wtext = blaze_lir::print(wrap_glue.func.view());
     assert!(has_own_sig(wrap_glue.func.view(), &[Ty::PTR], &[]), "Wrap drop_in_place own sig is (ptr): {wtext}");
     assert!(has_direct_call_sig(wrap_glue.func.view(), &[Ty::PTR], &[]), "drop_at calls drop_in_place::<G> with (ptr): {wtext}");
@@ -540,23 +576,30 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
         Ok(Outcome::Need(n)) => panic!("check needed {:?}", n.questions),
         Err(error) => panic!("check failed: {error:?}"),
     };
-    let main_sig = w.sig(MAIN).expect("main sig");
+    let Some(main_sig) = w.sig(MAIN) else { panic!("main sig") };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let built_main = crate::build(&mview, &mchecked, &main_sig, &mut subst, &TestAdts { world: &w, body: &mb }, alloc)
         .unwrap_or_else(|e| panic!("main drop failed: {e}"));
-    blaze_lir::verify(built_main.func.view()).expect("main verifies");
+    if let Err(err) = blaze_lir::verify(built_main.func.view()) {
+        panic!("main verifies: {err:?}");
+    }
     let mtext = blaze_lir::print(built_main.func.view());
     assert!(has_direct_call_sig(built_main.func.view(), &[Ty::PTR], &[]), "scope drop calls drop_in_place with (ptr): {mtext}");
     assert!(!has_direct_call_sig(built_main.func.view(), &[Ty::PTR, Ty::PTR], &[]), "scope drop must not pass location to drop_in_place: {mtext}");
 
     // 4c. `drop_in_place::<G>` itself still passes `(ptr, ptr) -> ()` to tracked `G_DROP`.
     let mut ground = PortableTys::new_in(alloc);
-    let g_ty = ground.intern(g_node).expect("intern G");
+    let g_ty = match ground.intern(g_node) {
+        Ok(value) => value,
+        Err(err) => panic!("intern G: {err:?}"),
+    };
     let mut subst = Subst { args: &[g_ty], ground: &mut ground, scratch: alloc };
     let g_glue = crate::build_drop_glue(&gview, &gchecked, &dip_sig, &mut subst, &TestAdts { world: &w, body: &gb }, alloc)
         .unwrap_or_else(|e| panic!("G drop_glue failed: {e}"));
-    blaze_lir::verify(g_glue.func.view()).expect("G drop_glue verifies");
+    if let Err(err) = blaze_lir::verify(g_glue.func.view()) {
+        panic!("G drop_glue verifies: {err:?}");
+    }
     let gtext = blaze_lir::print(g_glue.func.view());
     assert!(has_own_sig(g_glue.func.view(), &[Ty::PTR], &[]), "G drop_in_place own sig is (ptr): {gtext}");
     assert!(has_direct_call_sig(g_glue.func.view(), &[Ty::PTR, Ty::PTR], &[]), "DropStep::Impl passes (ptr, ptr) to tracked G_DROP: {gtext}");

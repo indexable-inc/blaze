@@ -30,7 +30,7 @@ fn match_a_ref(b: &mut BodyBuf, scrutinee: ExprId, name: &str) -> ExprId {
     let b_path = b.path("B");
     let b_pat = b.pat(Pat::Path(b_path));
     let zero = b.int(0, None);
-    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("fixture index") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: a_pat, guard: None, body: s_x });
         b.arms.0.push(Arm { pat: b_pat, guard: None, body: zero });
@@ -60,11 +60,11 @@ fn run_with_g_glues(
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check did not finish: {:?}", other.err()),
     };
-    let sig = w.sig(DROP_IN_PLACE).expect("a signature");
+    let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
     let mut built_glues = blaze_own::FixedVec::<_, 4>::new();
     for &t in glue_tys {
-        let ty = ground.intern(t).expect("intern");
-        let args = ground.intern_list(&[ty]).expect("intern");
+        let Ok(ty) = ground.intern(t) else { panic!("intern") };
+        let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground, scratch: heap };
         let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -176,9 +176,9 @@ fn match_on_deref_with_ref_binding() {
 
     let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let main = build_instance(&w, &b, MAIN, root, &[], &mut ground).unwrap_or_else(|e| panic!("{e}"));
-    let g_ty = ground.intern(g).expect("intern");
-    let i32_ty = ground.intern(I32).expect("intern");
-    let elems = ground.intern_list(&[g_ty, i32_ty]).expect("intern");
+    let Ok(g_ty) = ground.intern(g) else { panic!("intern") };
+    let Ok(i32_ty) = ground.intern(I32) else { panic!("intern") };
+    let Ok(elems) = ground.intern_list(&[g_ty, i32_ty]) else { panic!("intern") };
     let pair = PNode::Tuple(elems);
     let ret = run_with_g_glues(&w, &mut ground, &main, &[g, e_ty, pair], &[5, 4]);
     assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(ret), 4564);
@@ -244,7 +244,7 @@ fn let_ref_and_ref_mut_over_value_initializers_extend_temporaries() {
     let h_pat = ref_bind(&mut b, "h");
     let h_use = b.local(h_pat);
     let h_x = b.field(h_use, "x");
-    let start = u32::try_from(b.arms.0.len()).expect("arms fit u32");
+    let Ok(start) = u32::try_from(b.arms.0.len()) else { panic!("arms fit u32") };
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: h_pat, guard: None, body: h_x });
     }
@@ -274,9 +274,9 @@ fn let_ref_and_ref_mut_over_value_initializers_extend_temporaries() {
 
     let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let main = build_instance(&w, &b, MAIN, root, &[], &mut ground).unwrap_or_else(|e| panic!("{e}"));
-    let g_ty = ground.intern(g).expect("intern");
-    let i32_ty = ground.intern(I32).expect("intern");
-    let elems = ground.intern_list(&[g_ty, i32_ty]).expect("intern");
+    let Ok(g_ty) = ground.intern(g) else { panic!("intern") };
+    let Ok(i32_ty) = ground.intern(I32) else { panic!("intern") };
+    let Ok(elems) = ground.intern_list(&[g_ty, i32_ty]) else { panic!("intern") };
     let pair = PNode::Tuple(elems);
     let ret = run_with_g_glues(&w, &mut ground, &main, &[g, pair], &[6, 5]);
     assert_eq!(ret, 34567);

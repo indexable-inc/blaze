@@ -15,7 +15,7 @@ use blaze_lir::{Builder, Flags, Full, Ty};
 use blaze_typeck::{Mutbl, PNode, PTy};
 use alloc::alloc::Global;
 
-use super::{Env, ISIZE, U32, eval, func, scalar};
+use super::{Env, ISIZE, U32, eval, func, rejected, scalar};
 use crate::intrinsics::{Arg, Call, GenericArg, Which};
 
 /// Writes a `u32` through `which::<generics>(base, 2)` and reads it back at `base + byte`.
@@ -26,13 +26,13 @@ fn written_at(env: &mut Env, which: Which, generics: &[GenericArg], ret: PTy, by
         let slot = b.slot(32, 2, SlotKind::Temp);
         let base = b.slot_addr(slot);
         let c = Call { which, generics, args: &[Arg::Scalar(base), Arg::Scalar(a[1])], ret, site: None };
-        let at = scalar(env.call(b, &c).unwrap());
+        let at = scalar(env.built(b, &c));
         let c = Call { which: Which::WriteViaMove, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(at), Arg::Scalar(a[0])], ret: unit, site: None };
-        env.call(b, &c).unwrap();
+        env.built(b, &c);
         let byte = b.iconst(Ty::I64, byte);
         let expected = b.ptr_add(Flags::NONE, base, byte);
         let c = Call { which: Which::ReadViaCopy, generics: &[GenericArg::Ty(u32_)], args: &[Arg::Scalar(expected)], ret: u32_, site: None };
-        vec![scalar(env.call(b, &c).unwrap())]
+        vec![scalar(env.built(b, &c))]
     });
     eval(&f, &[0xdead_beef, 2])[0]
 }
@@ -58,6 +58,6 @@ fn offset_intrinsics_step_by_the_element_their_signature_names() {
     let p = b.iconst(Ty::I64, 0);
     let d = b.iconst(Ty::I64, 2);
     let c = Call { which: Which::Offset, generics: &[GenericArg::Ty(u32_), GenericArg::Ty(isize_)], args: &[Arg::Scalar(p), Arg::Scalar(d)], ret: u32_, site: None };
-    let error = env.call(&mut b, &c).unwrap_err();
+    let error = rejected(env.call(&mut b, &c));
     assert_eq!(error.to_string(), "intrinsic `offset`: a generic argument that should be a pointer is not one");
 }
