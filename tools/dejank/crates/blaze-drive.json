@@ -2,7 +2,7 @@
   "crate": "blaze-drive",
   "status": "clean",
   "wave": 4,
-  "last_pr": 3943,
+  "last_pr": 4077,
   "fixed": [
     {
       "pr": 3879,
@@ -25,6 +25,7 @@
       ]
     },
     {
+      "pr": 4077,
       "lane": "H204",
       "severity": "P1",
       "summary": "Gate verification bypass to test builds and harden unit-graph state transitions, cycle reporting, profile counters, view selection, and exhaustive matching",

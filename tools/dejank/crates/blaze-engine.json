@@ -2,7 +2,7 @@
   "crate": "blaze-engine",
   "status": "dirty",
   "wave": 4,
-  "last_pr": 4035,
+  "last_pr": 4077,
   "fixed": [
     {
       "pr": 3890,
@@ -109,6 +109,7 @@
       ]
     },
     {
+      "pr": 4077,
       "lane": "H204",
       "severity": "P1",
       "summary": "Deep incremental cache-key/invalidation, concurrency, rollback, memory-retention, and Stage-0/wildcard sweep across blaze-engine",
