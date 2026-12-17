@@ -78,16 +78,18 @@ pub(crate) struct Vacant {
 
 pub(crate) struct Index<'a> {
     groups: GuardedVec<'a, Group>,
-    /// Groups minus one; the group count is a power of two.
-    mask: usize,
     len: usize,
 }
+
+const _: () = assert!(core::mem::size_of::<Index<'static>>() <= 5 * core::mem::size_of::<usize>());
 
 /// Independent probe tables over a shared row number space. A growth only
 /// rehashes the affected prefix. Row ids never contain the shard number.
 pub struct ShardedIndex<'a> {
     shards: [Index<'a>; 1 << PREFIX_BITS],
 }
+
+const _: () = assert!(core::mem::size_of::<ShardedIndex<'static>>() <= 20 * core::mem::size_of::<usize>());
 
 impl<'a> ShardedIndex<'a> {
     pub const SHARDS: usize = 1 << PREFIX_BITS;
@@ -149,7 +151,7 @@ fn reservation_matches_the_growth_threshold() {
     let alloc = blaze_own::testing::heap().alloc();
     for (rows, mask) in [(0, 0), (LOAD_PER_GROUP, 0), (LOAD_PER_GROUP + 1, 1), (2 * LOAD_PER_GROUP, 1)] {
         let index = Index::with_capacity_in(rows, alloc);
-        assert_eq!(index.mask, mask);
+        assert_eq!(index.mask(), mask);
         assert!(matches!(index.probe(0, |_| false), Probe::Vacant(_)));
         assert_eq!(index.ahead(0), None);
     }
@@ -206,7 +208,13 @@ impl<'a> Index<'a> {
         let groups = rows.div_ceil(LOAD_PER_GROUP).max(1).next_power_of_two();
         let mut g = GuardedVec::new_in(alloc);
         g.resize(groups, BLANK);
-        Index { groups: g, mask: groups - 1, len: 0 }
+        Index { groups: g, len: 0 }
+    }
+
+    /// Construction reserves a nonzero power of two and growth only doubles it.
+    #[inline(always)]
+    fn mask(&self) -> usize {
+        self.groups.len() - 1
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -222,23 +230,26 @@ impl<'a> Index<'a> {
     /// `Tys::intern_many`, as of blaze-swiss's `Index::find_many`).
     #[inline(always)]
     pub(crate) fn prefetch(&self, hash: u64) {
-        let g = &self.groups[hash.truncate_to::<usize>() & self.mask];
-        core::hint::prefetch_read(core::ptr::from_ref(g), core::hint::Locality::L1);
+        if let Some(g) = self.groups.get(hash.truncate_to::<usize>() & self.mask()) {
+            core::hint::prefetch_read(core::ptr::from_ref(g), core::hint::Locality::L1);
+        }
     }
 
     /// The id in the first slot of `hash`'s tag in its home group: the row a batch prefetches
     /// before probing (a hint: another key's tag makes it wasted, never wrong).
     #[inline(always)]
     pub(crate) fn ahead(&self, hash: u64) -> Option<u32> {
-        let g = &self.groups[hash.truncate_to::<usize>() & self.mask];
-        first(&matches(g, tag(hash))).map(|at| g.ids[at % SLOTS])
+        let g = self.groups.get(hash.truncate_to::<usize>() & self.mask())?;
+        let at = first(&matches(g, tag(hash)))?;
+        g.ids.get(at % SLOTS).copied()
     }
 
     /// The id whose `is` holds among those of `hash`'s tag, or where an id of `hash` goes.
     #[inline]
     pub(crate) fn probe(&self, hash: u64, mut is: impl FnMut(u32) -> bool) -> Probe {
         let t = tag(hash);
-        let mut g = hash.truncate_to::<usize>() & self.mask;
+        let mask = self.mask();
+        let mut g = hash.truncate_to::<usize>() & mask;
         let mut stride = 0;
         loop {
             let group = &self.groups[g];
@@ -260,7 +271,7 @@ impl<'a> Index<'a> {
             }
             // Triangular probing visits every group of a power-of-two table.
             stride += 1;
-            g = (g + stride) & self.mask;
+            g = (g + stride) & mask;
         }
     }
 
@@ -281,7 +292,8 @@ impl<'a> Index<'a> {
 
     /// Puts `id` in the first empty slot of `hash`'s probe path.
     fn place(&mut self, hash: u64, id: u32) {
-        let mut g = hash.truncate_to::<usize>() & self.mask;
+        let mask = self.mask();
+        let mut g = hash.truncate_to::<usize>() & mask;
         let mut stride = 0;
         loop {
             let group = &mut self.groups[g];
@@ -292,7 +304,7 @@ impl<'a> Index<'a> {
                 return;
             }
             stride += 1;
-            g = (g + stride) & self.mask;
+            g = (g + stride) & mask;
         }
     }
 
@@ -300,11 +312,10 @@ impl<'a> Index<'a> {
     #[cold]
     fn grow(&mut self, rehash: impl Fn(u32) -> u64) {
         let alloc = self.groups.allocator();
-        let count = (self.mask + 1) * 2;
+        let count = self.groups.len() * 2;
         let mut groups = GuardedVec::new_in(alloc);
         groups.resize(count, BLANK);
         let old = core::mem::replace(&mut self.groups, groups);
-        self.mask = count - 1;
         for g in old.iter() {
             for (t, id) in g.tags[..SLOTS].iter().zip(g.ids.iter()) {
                 if *t != EMPTY {

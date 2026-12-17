@@ -416,7 +416,7 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
         let s = cur.read_str()?;
         policy.proc_deny.try_extend_from_slice(alloc, &[ProcRule::new(s)?])?;
     }
-    if cur.remaining() != 0 {
+    if !cur.bytes.is_empty() {
         return Err(ManifestError::TrailingBytes);
     }
     // A trailer over an alternate ordering or repeated rows is not a
@@ -510,24 +510,19 @@ fn encode_net_rule(
 
 struct Reader<'a> {
     bytes: &'a [u8],
-    pos: usize,
 }
+
+const _: () = assert!(core::mem::size_of::<Reader<'static>>() <= 16);
 
 impl<'a> Reader<'a> {
     #[inline]
     const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    #[inline]
-    const fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
+        Self { bytes }
     }
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ManifestError> {
-        let end = self.pos.checked_add(len).ok_or(ManifestError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(ManifestError::Truncated)?;
-        self.pos = end;
+        let slice = self.bytes.get(..len).ok_or(ManifestError::Truncated)?;
+        self.bytes = self.bytes.get(len..).ok_or(ManifestError::Truncated)?;
         Ok(slice)
     }
 

@@ -217,6 +217,10 @@ impl AliasKind {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FnHeader(pub u32);
 
+const _: () = assert!(core::mem::size_of::<Ty>() <= 4);
+const _: () = assert!(core::mem::size_of::<FnHeader>() <= 4);
+const _: () = assert!(core::mem::size_of::<Row>() <= 12);
+
 /// The "a row is declared" flag of [`FnHeader`].
 const EFFECTS_DECLARED: u32 = 1 << 10;
 /// Where [`FnHeader`]'s effect row starts.

@@ -345,7 +345,7 @@ pub const fn check_async_signal_safe(
         return Err(AsyncSignalSafetyError::DisallowedSyscalls { disallowed });
     }
     let disallowed = effects.difference(EffectSet::PANIC.union(EffectSet::DIVERGE));
-    if !disallowed.is_empty() {
+    if !disallowed.is_pure() {
         return Err(AsyncSignalSafetyError::DisallowedEffects { disallowed });
     }
     Ok(())
@@ -353,7 +353,9 @@ pub const fn check_async_signal_safe(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AsyncSignalSafetyError, EffectSet, SyscallSet, check_async_signal_safe, check_sans_io, is_async_signal_safe,
+    };
 
     const ALL_DOMAINS: [SyscallSet; 8] = [
         SyscallSet::CLOCK,

@@ -240,12 +240,13 @@ pub struct MarksReader {
     nonblocking: bool,
     sig_pure: bool,
     sig_has_effects: bool,
-    sig_open_bound: Option<EffectSet>,
     sig_row: Option<EffectSet>,
     trusted: EffectSet,
     exact: Option<EffectSet>,
     error: Option<MarkError>,
 }
+
+const _: () = assert!(core::mem::size_of::<MarksReader>() <= 18);
 
 impl Default for MarksReader {
     fn default() -> Self {
@@ -267,7 +268,6 @@ impl MarksReader {
             nonblocking: false,
             sig_pure: false,
             sig_has_effects: false,
-            sig_open_bound: None,
             sig_row: None,
             trusted: EffectSet::PURE,
             exact: None,
@@ -307,22 +307,21 @@ impl MarksReader {
             self.fail(MarkError::PureWithEffects);
             return;
         }
-        if has_row_var {
-            let open = if concrete.contains(EffectSet::DEVICE) {
+        // Open and closed bounds intersect in either order. Legacy Rust defers
+        // open clauses, but still needs the evidence above for pure conflicts.
+        let bound = if has_row_var {
+            if self.edition == EffectEdition::LegacyRust {
+                return;
+            }
+            if concrete.contains(EffectSet::DEVICE) {
                 EffectSet::INTRINSIC_MASK.difference(EffectSet::DEVICE_FORBIDDEN)
             } else {
                 EffectSet::INTRINSIC_HOST_ALL.union(concrete)
-            };
-            self.sig_open_bound = Some(match self.sig_open_bound {
-                Some(prev) => prev.intersection(open),
-                None => open,
-            });
+            }
         } else {
-            self.sig_row = Some(match self.sig_row {
-                Some(prev) => prev.intersection(concrete),
-                None => concrete,
-            });
-        }
+            concrete
+        };
+        self.sig_row = Some(self.sig_row.map_or(bound, |prev| prev.intersection(bound)));
     }
 
     /// Records a named error discovered while decoding a signature effect row (`/ {..}`).
@@ -389,8 +388,6 @@ impl MarksReader {
         });
         let sig_bound = if self.sig_pure {
             Some(EffectSet::PURE)
-        } else if let Some(open) = self.sig_open_bound && self.edition == EffectEdition::Blaze2026_11 {
-            Some(self.sig_row.map_or(open, |closed| open.intersection(closed)))
         } else {
             self.sig_row
         };
@@ -573,25 +570,29 @@ impl EffectCapBridge {
         Ok(out)
     }
 
+    /// Encode only the three domains representable in legacy solver rows.
+    /// Other capabilities stay in the explicit `using` set.
+    pub const fn legacy_effects_from_caps(caps: CapSet) -> EffectSet {
+        let mut row = EffectSet::PURE;
+        if caps.contains(CapSet::ALLOC) {
+            row = row.union(EffectSet::ALLOC);
+        }
+        if caps.contains(CapSet::FS) {
+            row = row.union(EffectSet::FS);
+        }
+        if caps.contains(CapSet::NET) {
+            row = row.union(EffectSet::NET);
+        }
+        row
+    }
+
     /// Legacy permission checks report only missing allocation, filesystem and network bits.
     pub fn check_policy_permits(
         effects: EffectSet,
         policy: &CapabilityPolicy<'_>,
     ) -> Result<(), EffectSet> {
         let required = Self::legacy_caps_from_effects(effects.capability_bits());
-        policy.permits_caps(required).map_err(|missing| {
-            let mut denied = EffectSet::PURE;
-            if missing.contains(CapSet::ALLOC) {
-                denied = denied.union(EffectSet::ALLOC);
-            }
-            if missing.contains(CapSet::FS) {
-                denied = denied.union(EffectSet::FS);
-            }
-            if missing.contains(CapSet::NET) {
-                denied = denied.union(EffectSet::NET);
-            }
-            denied
-        })
+        policy.permits_caps(required).map_err(Self::legacy_effects_from_caps)
     }
 }
 
@@ -667,7 +668,9 @@ fn expect_list(text: &str) -> Result<EffectSet, MarkError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Args, Declared, EffectEdition, EffectSet, ItemRow, MarkError, MarksReader, expect_list};
+    #[cfg(feature = "cap")]
+    use super::{BrandedAlloc, CapSet, CapabilityPolicy, EffectCapBridge, ResourceLimits};
 
     #[test]
     fn edition_resolves_defaults_and_rechecks_stored_rows() {
@@ -1018,6 +1021,17 @@ mod tests {
             fs_net.finish(),
             ItemRow::Declared(Declared::Bound(EffectSet::FS.union(EffectSet::NET)))
         );
+    }
+
+    #[cfg(feature = "cap")]
+    #[test]
+    fn legacy_rows_preserve_only_representable_capabilities() {
+        for (_, bit) in EffectSet::WORDS {
+            let caps = EffectCapBridge::legacy_caps_from_effects(bit);
+            assert_eq!(EffectCapBridge::legacy_effects_from_caps(caps), bit.capability_bits());
+        }
+        let caps = CapSet::ALLOC.union(CapSet::FS).union(CapSet::NET).union(CapSet::STDIO);
+        assert_eq!(EffectCapBridge::legacy_effects_from_caps(caps), EffectSet::CAPABILITY_MASK);
     }
 
     #[cfg(feature = "cap")]

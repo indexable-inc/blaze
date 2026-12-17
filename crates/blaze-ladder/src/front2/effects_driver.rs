@@ -1366,15 +1366,21 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EffectFinding<'a> {
     /// Primary item-relative span in the checked body (`Span::default()` when no site exists, e.g.
-    /// a stale `#[blaze::expect(..)]` word).
+    /// a stale declaration).
     pub(crate) span: Span,
-    /// First offending effect word (`EffectSet::STATE`, `EffectSet::ALLOC`, ...).
-    pub(crate) word: EffectSet,
-    /// Witness steps kept in the same allocation region as the diagnostic.
-    pub(crate) chain: Option<Covariant<'a, CapVec<Step<EffectInst>>>>,
+    // Tests inspect the structured evidence. Production releases it after formatting.
+    #[cfg(test)]
+    word: EffectSet,
+    #[cfg(test)]
+    chain: Option<Covariant<'a, CapVec<Step<EffectInst>>>>,
     /// Human-readable diagnostic message naming the violation, site span, and full witness chain.
     pub(crate) message: Covariant<'a, String>,
 }
+
+#[cfg(all(target_pointer_width = "64", not(test)))]
+const _: () = assert!(core::mem::size_of::<EffectFinding<'static>>() <= 40);
+#[cfg(all(target_pointer_width = "64", test))]
+const _: () = assert!(core::mem::size_of::<EffectFinding<'static>>() <= 80);
 
 /// Verdict of [`check_body_effects_with_solver`] for one checked body.
 #[derive(Debug)]
@@ -1384,7 +1390,7 @@ pub(crate) enum EffectCheckOutcome<'a> {
     Clean,
     /// An effect attribute on the owner function or one of its type parameters is malformed.
     Malformed(MarkError),
-    /// One or more effect violations with structured and formatted witness chains.
+    /// One or more effect violations with formatted witness chains.
     Violations(Covariant<'a, CapVec<EffectFinding<'a>>>),
     /// A dependency is not materialized yet; build it and retry.
     Need(EffectNeed),
@@ -1417,10 +1423,14 @@ where
     P: EffectProvider,
     B: EffectBodies,
 {
-    let effective_declared = effective_declared(owner_summary.declared, blaze_edition);
-    if let ItemRow::Malformed(err) = effective_declared {
-        return EffectCheckOutcome::Malformed(err);
-    }
+    let declaration = match effective_declared(owner_summary.declared, blaze_edition) {
+        ItemRow::Malformed(err) => return EffectCheckOutcome::Malformed(err),
+        ItemRow::Declared(declared) => Some(declared),
+        ItemRow::Trusted { bound, trusted } if !bound.union(trusted).contains(EffectSet::HOST_ALL) => {
+            Some(Declared::Bound(bound))
+        }
+        ItemRow::Unmarked | ItemRow::Trusted { .. } => None,
+    };
     if let Some(err) = owner_summary.first_malformed_param() {
         return EffectCheckOutcome::Malformed(err);
     }
@@ -1431,14 +1441,9 @@ where
         Err(e) => return EffectCheckOutcome::Error(EffectCheckError::Driver(e)),
     };
 
-    let all_trusted = matches!(
-        effective_declared,
-        ItemRow::Trusted { bound, trusted } if bound.union(trusted).contains(EffectSet::HOST_ALL)
-    );
-
     // Zero-cost fast path for unmarked or fully-trusted code that calls no effect-bounded generic
     // function.
-    if (effective_declared == ItemRow::Unmarked || all_trusted) && !any_bounded_callee {
+    if declaration.is_none() && !any_bounded_callee {
         return EffectCheckOutcome::Clean;
     }
 
@@ -1451,45 +1456,23 @@ where
         need_root_bound_args: any_bounded_callee,
     };
 
-    let mut declared_violation: Option<(Declared, Violation<EffectInst>)> = None;
-    match effective_declared {
-        ItemRow::Declared(declared) => {
-            match solver.solve(root, &mut src) {
-                Ok(Answer::Have(())) => {}
-                Ok(Answer::Need(need)) => return EffectCheckOutcome::Need(need),
-                Err(e) => return EffectCheckOutcome::Error(EffectCheckError::from_solve(e)),
-            }
-            if let Some(summary) = solver.summary(root) {
-                let judged = judge(summary);
-                if let Err(v) = check_declared(&judged, declared) {
-                    declared_violation = Some((declared, v));
-                }
-            }
-        }
-        ItemRow::Trusted { bound, trusted } if !bound.union(trusted).contains(EffectSet::HOST_ALL) => {
-            let declared = Declared::Bound(bound);
-            match solver.solve(root, &mut src) {
-                Ok(Answer::Have(())) => {}
-                Ok(Answer::Need(need)) => return EffectCheckOutcome::Need(need),
-                Err(e) => return EffectCheckOutcome::Error(EffectCheckError::from_solve(e)),
-            }
-            if let Some(summary) = solver.summary(root) {
-                let judged = judge(summary);
-                if let Err(v) = check_declared(&judged, declared) {
-                    declared_violation = Some((declared, v));
-                }
-            }
-        }
-        ItemRow::Unmarked | ItemRow::Trusted { .. } => {
-            // Only scan the root body to collect its bounded call arguments; avoid solving
-            // unrelated unmarked callees of this body.
-            match solver.ensure_known(root, &mut src) {
-                Ok(Answer::Have(())) => {}
-                Ok(Answer::Need(need)) => return EffectCheckOutcome::Need(need),
-                Err(e) => return EffectCheckOutcome::Error(EffectCheckError::from_solve(e)),
-            }
-        }
-        ItemRow::Malformed(err) => return EffectCheckOutcome::Malformed(err),
+    let result = if declaration.is_some() {
+        solver.solve(root, &mut src)
+    } else {
+        // Only scan the root to collect bounded arguments, skipping unrelated callees.
+        solver.ensure_known(root, &mut src)
+    };
+    match result {
+        Ok(Answer::Have(())) => {}
+        Ok(Answer::Need(need)) => return EffectCheckOutcome::Need(need),
+        Err(e) => return EffectCheckOutcome::Error(EffectCheckError::from_solve(e)),
+    }
+    let mut declared_violation = None;
+    if let Some(declared) = declaration
+        && let Some(summary) = solver.summary(root)
+        && let Err(v) = check_declared(&judge(summary), declared)
+    {
+        declared_violation = Some((declared, v));
     }
 
     let root_bound_args = guard(CapVec::from_slice(solver.bound_args(root)), alloc);
@@ -1656,12 +1639,12 @@ fn format_declared_finding<'a, P: EffectProvider>(
     match violation.error {
         EffectError::UndeclaredEffects { missing } => {
             msg.push_str("performs undeclared `");
-            format_effect_words(missing, &mut msg);
+            format_effect_row(missing, &mut msg);
             msg.push('`');
         }
         EffectError::UnfulfilledEffects { extra } => {
             msg.push_str("declared `");
-            format_effect_words(extra, &mut msg);
+            format_effect_row(extra, &mut msg);
             msg.push_str("` never occurs (stale mark)");
         }
         other @ (EffectError::FnPtrEffectMismatch { .. } | EffectError::FnHeaderIncompatible) => {
@@ -1669,7 +1652,14 @@ fn format_declared_finding<'a, P: EffectProvider>(
         }
     }
     format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
-    EffectFinding { span, word: violation.word, chain: steps, message: msg }
+    EffectFinding {
+        span,
+        #[cfg(test)]
+        word: violation.word,
+        #[cfg(test)]
+        chain: steps,
+        message: msg,
+    }
 }
 
 fn format_arg_finding<'a, P: EffectProvider>(
@@ -1684,7 +1674,6 @@ fn format_arg_finding<'a, P: EffectProvider>(
         }
         (Target::Body(_) | Target::Allocator(_), None) | (Target::Row { .. } | Target::Unseen(_), _) => None,
     };
-    let word = violation.extra.first().and_then(EffectSet::bit).unwrap_or(EffectSet::PURE);
     let mut msg = Covariant::new(String::new(), alloc);
     msg.push('`');
     provider.format_inst(owner, &mut msg);
@@ -1693,9 +1682,9 @@ fn format_arg_finding<'a, P: EffectProvider>(
         "` @{}..{}: argument #{} violates parameter bound `",
         violation.arg.at.lo, violation.arg.at.hi, violation.arg.arg
     );
-    format_effect_words(violation.arg.bound, &mut msg);
+    format_effect_row(violation.arg.bound, &mut msg);
     msg.push_str("` with disallowed `");
-    format_effect_words(violation.extra, &mut msg);
+    format_effect_row(violation.extra, &mut msg);
     msg.push('`');
     match violation.arg.value {
         Target::Body(inst) | Target::Allocator(inst) => {
@@ -1705,7 +1694,7 @@ fn format_arg_finding<'a, P: EffectProvider>(
         }
         Target::Row { row, from } => {
             msg.push_str(" (argument has `");
-            format_effect_words(row, &mut msg);
+            format_effect_row(row, &mut msg);
             msg.push_str("` from ");
             format_row_from(from, &mut msg);
             msg.push(')');
@@ -1715,43 +1704,43 @@ fn format_arg_finding<'a, P: EffectProvider>(
         }
     }
     format_chain(steps.as_deref().map(CapVec::as_slice), provider, &mut msg);
-    EffectFinding { span: violation.arg.at, word, chain: steps, message: msg }
+    EffectFinding {
+        span: violation.arg.at,
+        #[cfg(test)]
+        word: violation.extra.first().and_then(EffectSet::bit).unwrap_or(EffectSet::PURE),
+        #[cfg(test)]
+        chain: steps,
+        message: msg,
+    }
 }
 
 fn format_declared(declared: Declared, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
-    match declared {
-        Declared::Exact(row) => {
-            out.push_str("`#[blaze::");
-            row.emit_canonical(|s| out.push_str(s));
-            out.push_str("]`");
-        }
+    let row = match declared {
+        Declared::Exact(row) => row,
         Declared::Bound(bound) => {
-            if bound == EffectSet::PURE_BOUND {
-                out.push_str("`#[blaze::pure]`");
-            } else {
-                out.push_str("declared bound `");
-                format_effect_words(bound, out);
-                out.push('`');
-            }
+            out.push_str("declared bound ");
+            bound
         }
-    }
+    };
+    out.push('`');
+    format_effect_row(row, out);
+    out.push('`');
 }
 
-fn format_effect_words(set: EffectSet, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
-    if set.is_pure() {
-        out.push_str("pure");
-        return;
-    }
-    let mut first = true;
-    for &(name, bit) in EffectSet::WORDS.iter() {
-        if set.contains(bit) {
-            if !first {
-                out.push_str(", ");
+fn format_effect_row(set: EffectSet, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
+    let caps = set.capability_bits();
+    if !caps.is_pure() {
+        let mut separator = "using (";
+        for (name, bit) in EffectSet::WORDS {
+            if caps.contains(bit) {
+                out.push_str(separator);
+                out.push_str(name);
+                separator = ", ";
             }
-            out.push_str(name);
-            first = false;
         }
+        out.push_str(") ");
     }
+    set.intrinsic_only().emit_canonical(|s| out.push_str(s));
 }
 
 fn format_chain<'a, P: EffectProvider>(
@@ -1839,14 +1828,16 @@ mod unmarked_tests {
     use super::{
         BodyOrSummary, EffectAirView, EffectBodies, EffectCallee, EffectCheckOutcome,
         EffectDriverError, EffectInst, EffectNeed, EffectProvider, FnEffectSummary,
-        check_body_effects_with_solver,
+        check_body_effects_with_solver, format_declared,
     };
     use crate::guarded::Covariant;
     use blaze_effects::EffectSet;
+    use blaze_effects::check::Declared;
     use blaze_effects::facts::{Answer, StaticKind, Target};
     use blaze_effects::scan::{Cause, Op};
     use blaze_effects::solve::Solver;
     use blaze_own::Alloc;
+    use blaze_own::cap::String;
     use blaze_typeck::typed_body::{
         AirBodyBuilder, BlockDecl, BlockKind, Local, LocalDecl, LocalKind, Place, PortableTy,
         PortableTys, Range, Span, Statement, StmtKind,
@@ -1856,6 +1847,23 @@ mod unmarked_tests {
 
     const OWNER: ItemKey = ItemKey(1);
     const SITE: Span = Span { lo: 7, hi: 11 };
+
+    #[test]
+    fn declarations_separate_capabilities_from_intrinsic_rows() {
+        let alloc = Alloc::global();
+        with alloc = alloc {
+            for (declared, expected) in [
+                (Declared::Exact(EffectSet::PURE), "`/ {}`"),
+                (Declared::Exact(EffectSet::STATE), "`/ {state}`"),
+                (Declared::Bound(EffectSet::PURE_BOUND), "declared bound `using (alloc) / {panic, diverge}`"),
+                (Declared::Exact(EffectSet::CAPABILITY_MASK), "`using (alloc, fs, net) / {}`"),
+            ] {
+                let mut out = Covariant::new(String::new(), alloc);
+                format_declared(declared, &mut out);
+                assert_eq!(out.as_str(), expected);
+            }
+        }
+    }
 
     struct NoCallees;
 

@@ -1314,6 +1314,19 @@ fn foreign_rows_include_blocking_and_each_reachable_host_domain() {
 }
 
 #[test]
+fn unseen_summary_keeps_sparse_witness_indices() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for row in [EffectSet::PURE, EffectSet::INTRINSIC_MASK, EffectSet::CAPABILITY_MASK, EffectSet::HOST_ALL] {
+        let summary = guard(crate::Summary::<u128>::unseen(row, Unseen::NoBody), alloc);
+        assert_eq!(summary.row, row);
+        for (_, bit) in EffectSet::WORDS {
+            let site = bit.first().and_then(|i| summary.witness.get(i)).copied().flatten();
+            assert_eq!(site.map(|w| w.cause), row.contains(bit).then_some(Cause::Unseen(Unseen::NoBody)));
+        }
+    }
+}
+
+#[test]
 fn pure_signature_rejects_open_or_intersected_effects_in_either_order() {
     use crate::{ItemRow, MarkError, MarksReader};
 

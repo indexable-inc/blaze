@@ -8,6 +8,7 @@
 //!
 //! "Own" is the program's crate, index 0 of `names` ([`super::Front2::new`]'s convention).
 
+use blaze_effects::{CapSet, EffectCapBridge, EffectSet};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_scope::body_macros::Prepares;
@@ -1537,15 +1538,16 @@ impl EffectCrates {
         prefix == self.core || prefix == self.alloc || prefix == self.std
     }
 
-    fn allocator_shim(self, lib: LibKey, name: &str) -> Option<blaze_effects::EffectSet> {
-        use blaze_effects::EffectSet;
+    fn allocator_shim(self, lib: LibKey, name: &str) -> Option<(CapSet, EffectSet)> {
         if !self.contains(lib) {
             return None;
         }
         match name {
-            "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_realloc" | "__rust_dealloc" => Some(EffectSet::ALLOC),
-            "__rust_alloc_error_handler" => Some(EffectSet::PANIC),
-            "__rust_no_alloc_shim_is_unstable_v2" => Some(EffectSet::PURE),
+            "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_realloc" | "__rust_dealloc" => {
+                Some((CapSet::ALLOC, EffectSet::PURE))
+            }
+            "__rust_alloc_error_handler" => Some((CapSet::NONE, EffectSet::PANIC)),
+            "__rust_no_alloc_shim_is_unstable_v2" => Some((CapSet::NONE, EffectSet::PURE)),
             _ => None,
         }
     }
@@ -1570,7 +1572,7 @@ struct ProjectEffectProvider<'p, 'r, 'n, S: NamesSource<'n>> {
 }
 
 impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
-    fn is_allocator_fn(&self, key: blaze_typeck::ItemKey) -> Option<blaze_effects::EffectSet> {
+    fn allocator_contract(&self, key: blaze_typeck::ItemKey) -> Option<(CapSet, EffectSet)> {
         if blaze_build::synthetic_item::is_synthetic_item_key(key) {
             return None;
         }
@@ -1586,8 +1588,8 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
         let shown = super::item_shown::ItemShown::of(self.r.names, self.r.keys, key);
         match shown.path()? {
             "alloc::alloc::alloc" | "alloc::alloc::alloc_zeroed" | "alloc::alloc::realloc"
-            | "alloc::alloc::dealloc" => Some(blaze_effects::EffectSet::ALLOC),
-            "alloc::alloc::handle_alloc_error" => Some(blaze_effects::EffectSet::PANIC),
+            | "alloc::alloc::dealloc" => Some((CapSet::ALLOC, EffectSet::PURE)),
+            "alloc::alloc::handle_alloc_error" => Some((CapSet::NONE, EffectSet::PANIC)),
             _ => None,
         }
     }
@@ -1738,12 +1740,14 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
         is_allocator: bool,
     ) -> Result<blaze_effects::Answer<blaze_effects::Target<super::effects_driver::EffectInst>, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
         use blaze_effects::facts::{RowFrom, Target, Unseen};
-        use blaze_effects::{Answer, Declared, EffectSet, ItemRow};
+        use blaze_effects::{Answer, Declared, ItemRow};
         use super::effects_driver::{EffectInst, EffectNeed};
         if self.r.store.ctors.contains_key(&key) {
             return Ok(Answer::Have(Target::Row { row: EffectSet::PURE, from: RowFrom::Trusted }));
         }
-        if let Some(row) = self.is_allocator_fn(key) {
+        if let Some((caps, intrinsic)) = self.allocator_contract(key) {
+            // Target::Row still transports capabilities for legacy noalloc checks.
+            let row = EffectCapBridge::legacy_effects_from_caps(caps).union(intrinsic);
             return Ok(Answer::Have(Target::Row { row, from: RowFrom::Foreign }));
         }
         let Some(head) = self.r.store.fns.get(&key) else {
@@ -1798,7 +1802,8 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
         if !head.has_body {
             use blaze_typeck::Abi;
             if is_allocator {
-                return Ok(Answer::Have(Target::Row { row: EffectSet::ALLOC, from: RowFrom::Bound }));
+                let row = EffectCapBridge::legacy_effects_from_caps(CapSet::ALLOC);
+                return Ok(Answer::Have(Target::Row { row, from: RowFrom::Bound }));
             }
             if is_method {
                 return Ok(Answer::Have(Target::Unseen(Unseen::Generic)));
@@ -2190,30 +2195,11 @@ struct ProjectEffectBodies<'b, 'n, 'a> {
 }
 
 fn declared_unseen_row(effects: blaze_effects::ItemRow) -> blaze_effects::EffectSet {
-    use blaze_effects::{Declared, EffectSet, ItemRow};
+    use blaze_effects::{Declared, ItemRow};
     match effects {
         ItemRow::Declared(Declared::Bound(bound) | Declared::Exact(bound))
         | ItemRow::Trusted { bound, .. } => bound,
         ItemRow::Unmarked | ItemRow::Malformed(_) => EffectSet::HOST_ALL,
-    }
-}
-
-fn unseen_no_body_summary(row: blaze_effects::EffectSet) -> blaze_effects::Summary<super::effects_driver::EffectInst> {
-    let wit = blaze_effects::Witness {
-        at: blaze_typeck::typed_body::Span::default(),
-        cause: blaze_effects::Cause::Unseen(blaze_effects::Unseen::NoBody),
-    };
-    let mut witness = [None; blaze_effects::EFFECT_BITS];
-    for (slot, (_, one)) in witness.iter_mut().zip(blaze_effects::EffectSet::WORDS.iter()) {
-        if row.contains(*one) {
-            *slot = Some(wit);
-        }
-    }
-    blaze_effects::Summary {
-        row,
-        witness,
-        via: Vec::new(),
-        hops: Vec::new(),
     }
 }
 
@@ -2243,7 +2229,8 @@ impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
                     .map_or(blaze_effects::EffectSet::HOST_ALL, |head| declared_unseen_row(head.effects)),
                 EffectInst::Closure { .. } => blaze_effects::EffectSet::HOST_ALL,
             };
-            return Ok(Answer::Have(BodyOrSummary::Summary(unseen_no_body_summary(row))));
+            let summary = blaze_effects::Summary::unseen(row, blaze_effects::Unseen::NoBody);
+            return Ok(Answer::Have(BodyOrSummary::Summary(summary)));
         }
         let Some(entry) = self.cached.get(&body_key) else {
             return Ok(Answer::Need(EffectNeed::Body(body_key)));
@@ -3548,27 +3535,26 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
 #[cfg(test)]
 #[test]
 fn allocator_shims_require_a_lang_crate() {
-    use blaze_effects::EffectSet;
     let item = |byte: u8| blaze_id::ItemKey(blaze_id::ContentId([byte; 32]));
     let crates = EffectCrates {
         core: Some(item(1).crate_prefix()),
         alloc: Some(item(2).crate_prefix()),
         std: Some(item(3).crate_prefix()),
     };
-    for (name, row) in [
-        ("__rust_no_alloc_shim_is_unstable_v2", EffectSet::PURE),
-        ("__rust_alloc", EffectSet::ALLOC),
-        ("__rust_alloc_zeroed", EffectSet::ALLOC),
-        ("__rust_dealloc", EffectSet::ALLOC),
-        ("__rust_realloc", EffectSet::ALLOC),
-        ("__rust_alloc_error_handler", EffectSet::PANIC),
+    for (name, caps, intrinsic) in [
+        ("__rust_no_alloc_shim_is_unstable_v2", CapSet::NONE, EffectSet::PURE),
+        ("__rust_alloc", CapSet::ALLOC, EffectSet::PURE),
+        ("__rust_alloc_zeroed", CapSet::ALLOC, EffectSet::PURE),
+        ("__rust_dealloc", CapSet::ALLOC, EffectSet::PURE),
+        ("__rust_realloc", CapSet::ALLOC, EffectSet::PURE),
+        ("__rust_alloc_error_handler", CapSet::NONE, EffectSet::PANIC),
     ] {
-        assert_eq!(crates.allocator_shim(item(4), name), None);
+        assert!(crates.allocator_shim(item(4), name).is_none());
         for lib in [item(1), item(2), item(3)] {
-            assert_eq!(crates.allocator_shim(lib, name), Some(row));
+            assert!(crates.allocator_shim(lib, name) == Some((caps, intrinsic)), "{name}");
         }
     }
-    assert_eq!(crates.allocator_shim(item(2), "__rust_other"), None);
+    assert!(crates.allocator_shim(item(2), "__rust_other").is_none());
 }
 
 #[cfg(test)]
