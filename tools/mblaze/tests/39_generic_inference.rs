@@ -241,10 +241,31 @@ unsafe impl core::alloc::Allocator for Global {
     }
 }
 
+struct Refuse;
+
+// SAFETY: this test allocator never hands out storage.
+unsafe impl core::alloc::Allocator for Refuse {
+    fn allocate(&self, _: core::alloc::Layout)
+        -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError>
+    {
+        Err(core::alloc::AllocError)
+    }
+
+    unsafe fn deallocate(&self, _: core::ptr::NonNull<u8>, _: core::alloc::Layout) {
+        panic!("no block was allocated");
+    }
+}
+
 fn check_prelude_vec_allocator() {
     let values: alloc::vec::Vec<u16, Global> = alloc::vec::Vec::new_in(Global { tag: 11u32 });
     assert!(values.is_empty());
     assert!(values.allocator().tag == 11u32);
+    let mut values: alloc::vec::Vec<u16, Refuse> = alloc::vec::Vec::new_in(Refuse);
+    assert!(values.try_reserve_exact(0usize).is_ok());
+    assert!(values.try_reserve_exact(usize::MAX).is_err());
+    assert!(values.try_reserve_exact(2usize).is_err());
+    assert_eq!(values.capacity(), 0usize);
+    assert!(values.is_empty());
 }
 
 fn check_closure_inference() {
