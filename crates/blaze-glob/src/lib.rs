@@ -8,8 +8,8 @@
 //! order. `?` is one character, `*` any run, `**` a whole component of any depth, `[ab]`,
 //! `[a-z]` and `[!ab]` one character in or out of a class (`[]]` and `[!]]` hold `]`).
 //!
-//! A match is a table over (token, character) positions, so a pattern of `t` tokens over a text
-//! of `n` characters takes `O(t * n)` however many `*` it has; glob's own matcher backtracks.
+//! Matching consumes fixed ends once. Between stars it uses a single row of a table over
+//! (token, character) positions, bounded by O(pattern length × text length) without backtracking.
 //!
 //! A [`Pattern`] is a core: it borrows its text and keeps its tokens, and the table a match
 //! fills, in the allocator it was made in ([`Pattern::new_in`]). [`glob_in`] and [`Tree`] are
@@ -17,7 +17,7 @@
 //! explicit allocator `A`.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -38,7 +38,7 @@ pub use path::{PathPattern, PathPatternError};
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{BTreeMap, BTreeSet, String as OwnString, Vec as OwnVec};
 
 #[inline]
 fn is_separator(c: char) -> bool {
@@ -92,6 +92,22 @@ enum Token<A: Allocator> {
     AnyRecursiveSequence,
     AnyWithin(OwnVec<Class, A>),
     AnyExcept(OwnVec<Class, A>),
+}
+
+impl<A: Allocator> Token<A> {
+    fn variable(&self) -> bool {
+        matches!(self, Self::AnySequence | Self::AnyRecursiveSequence)
+    }
+
+    fn takes(&self, c: char) -> bool {
+        match self {
+            Self::Char(it) => *it == c,
+            Self::AnyChar => true,
+            Self::AnyWithin(classes) => Class::holds(classes, c),
+            Self::AnyExcept(classes) => !Class::holds(classes, c),
+            Self::AnySequence | Self::AnyRecursiveSequence => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,64 +240,77 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
         self.meta
     }
 
-    /// Whether `text` matches it whole. Its characters and the match's two rows of `n + 1`
-    /// flags are in the pattern's allocator, freed on return.
+    /// Fixed ends and patterns with at most one star token need no scratch allocation.
     pub fn matches(&self, text: &str) -> bool {
-        let alloc = self.tokens.allocator();
-        let chars: OwnVec<char, A> = {
-            let mut it = OwnVec::new_in(alloc.clone());
-            it.extend(text.chars());
-            it
+        if !self.meta {
+            return self.original == text;
+        }
+        if !self.original.contains(['?', '[']) && !self.original.contains("**") {
+            return path::literal_runs(self.original, text);
+        }
+        let mut chars = text.chars();
+        let mut tokens = self.tokens.as_slice();
+        while let Some((first, rest)) = tokens.split_first() {
+            if first.variable() {
+                break;
+            }
+            if !chars.next().is_some_and(|c| first.takes(c)) {
+                return false;
+            }
+            tokens = rest;
+        }
+        let mut anchored = false;
+        while let Some((last, rest)) = tokens.split_last() {
+            if last.variable() {
+                break;
+            }
+            if !chars.next_back().is_some_and(|c| last.takes(c)) {
+                return false;
+            }
+            anchored = true;
+            tokens = rest;
+        }
+        let middle = chars.as_str();
+        let Some((last, rest)) = tokens.split_last() else {
+            return middle.is_empty();
         };
-        let n = chars.len();
-        // `rest[p]`: the tokens from the one at hand on match `chars[p..]`; filled from the last
-        // token back, starting from the empty pattern, which matches only the empty rest.
-        let mut rest = OwnVec::new_in(alloc.clone());
-        rest.resize(n + 1, false);
-        rest[n] = true;
-        let mut next = OwnVec::new_in(alloc.clone());
-        next.resize(n + 1, false);
-        for token in self.tokens.iter().rev() {
-            core::mem::swap(&mut rest, &mut next);
-            // `next` is the tokens after this one; `rest` becomes this one's.
+        // A trailing ** can take the whole remaining text. Before a fixed suffix
+        // it may stop only at its start or just after a separator.
+        let free_end = !anchored || matches!(last, Token::AnySequence) || middle.ends_with(is_separator);
+        if rest.is_empty() {
+            return free_end || middle.is_empty();
+        }
+        // At UTF-8 boundaries row[p] says whether the processed tokens match
+        // middle[p..]. Fold stars right to left and fixed tokens left to right
+        // so each update still reads its predecessor's value.
+        let n = middle.len();
+        let mut row = OwnVec::new_in(self.tokens.allocator().clone());
+        row.resize(n + 1, free_end);
+        row[n] = true;
+        for token in rest.iter().rev() {
             match token {
-                Token::AnySequence => {
-                    let mut any = false;
-                    for p in (0..=n).rev() {
-                        any |= next[p];
-                        rest[p] = any;
-                    }
-                }
-                Token::AnyRecursiveSequence => {
-                    // Matches empty, a run ending just after a separator, or the whole rest of
-                    // the text: glob's loop, finding no separator it can stop after, runs off
-                    // the end and hands the tokens after it the empty rest, so a trailing `**`
-                    // (or `**/`) takes `a/b/c` and `a` alike.
-                    let mut any = next[n];
-                    for p in (0..=n).rev() {
-                        rest[p] = next[p] || any;
-                        if p > 0 && is_separator(chars[p - 1]) {
-                            any |= next[p];
+                Token::AnySequence | Token::AnyRecursiveSequence => {
+                    let mut any = !anchored && row[n];
+                    let mut next = n;
+                    for (p, c) in middle.char_indices().rev() {
+                        let matched = row[next];
+                        row[next] |= any;
+                        if matches!(token, Token::AnySequence) || is_separator(c) {
+                            any |= matched;
                         }
+                        next = p;
                     }
+                    row[0] |= any;
                 }
                 Token::Char(_) | Token::AnyChar | Token::AnyWithin(_) | Token::AnyExcept(_) => {
-                    rest[n] = false;
-                    for p in 0..n {
-                        let c = chars[p];
-                        let takes = match token {
-                            Token::Char(it) => *it == c,
-                            Token::AnyChar => true,
-                            Token::AnyWithin(classes) => Class::holds(classes, c),
-                            Token::AnyExcept(classes) => !Class::holds(classes, c),
-                            Token::AnySequence | Token::AnyRecursiveSequence => false,
-                        };
-                        rest[p] = takes && next[p + 1];
+                    for (p, c) in middle.char_indices() {
+                        row[p] = row[p + c.len_utf8()] && token.takes(c);
                     }
+                    row[n] = false;
                 }
             }
         }
-        rest[0]
+        row[0]
     }
 
     /// Whether its first token is a literal `.`, so that it may match `.` and `..`.
@@ -338,8 +367,8 @@ impl<E: core::error::Error + 'static, A: Allocator + fmt::Debug> core::error::Er
 /// Keep both matched prefixes and untested directory entries on the worklist.
 /// Even a chain of literal `./` components can be arbitrarily deep.
 enum Todo<A: Allocator> {
-    Expand { path: OwnString<A>, dir: bool, at: usize },
-    Match { path: OwnString<A>, dir: bool, at: usize },
+    Expand { parent: Prefix, name: OwnString<A>, dir: bool, at: usize },
+    Match { parent: Prefix, name: OwnString<A>, dir: bool, at: usize },
 }
 
 /// Splits `pattern` into `(scope, rest)`:
@@ -366,28 +395,45 @@ fn split_root(pattern: &str) -> (&str, &str, bool) {
     }
 }
 
-fn join_path<A: Allocator>(dir: &str, name: &str, alloc: A) -> OwnString<A> {
-    let mut out = OwnString::new_in(alloc);
-    out.push_str(dir);
-    if !dir.ends_with('/') && !dir.ends_with('\\') {
-        out.push('/');
-    }
-    out.push_str(name);
-    out
+#[derive(Clone, Copy)]
+struct Prefix {
+    len: usize,
+    id: usize,
 }
 
-fn file_name(path: &str) -> Option<&str> {
-    let trimmed = path.trim_end_matches(is_separator);
-    if trimmed.is_empty() {
-        return None;
+/// DFS keeps the parent prefix live until its last child has been popped.
+/// With multiple globstars, intern edges so recording all visited prefixes
+/// of a long chain costs linear space instead of storing each path in full.
+struct WalkPath<A: Allocator> {
+    text: OwnString<A>,
+    id: usize,
+    edges: Option<BTreeMap<(usize, OwnString<A>), usize, A>>,
+}
+
+impl<A: Allocator + Clone> WalkPath<A> {
+    fn prefix(&self) -> Prefix {
+        Prefix { len: self.text.len(), id: self.id }
     }
-    let name = trimmed.rsplit(is_separator).next()?;
-    (!name.is_empty()).then_some(name)
+
+    fn descend(&mut self, parent: Prefix, name: &str) {
+        self.text.truncate(parent.len);
+        if parent.len != 0 && !self.text.ends_with(is_separator) {
+            self.text.push('/');
+        }
+        self.text.push_str(name);
+        if let Some(edges) = &mut self.edges {
+            let key = (parent.id, OwnString::from_str_in(name, self.text.allocator().clone()));
+            let next = edges.len() + 1;
+            self.id = *edges.entry(key).or_insert(next);
+        }
+    }
 }
 
 /// The paths of `tree` that `pattern` matches, in glob's (alphabetical) order, with a
 /// [`GlobError`] for each directory that could not be listed: glob 0.3's `glob_with` and
 /// `fill_todo` under its default options, all allocations in `alloc`.
+/// If several partitions of a path among recursive wildcards reach the same
+/// directory at the same wildcard, only its first expansion contributes results.
 pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
     tree: &T,
     pattern: &str,
@@ -395,12 +441,20 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
 ) -> Result<OwnVec<Result<OwnString<A>, GlobError<T::Error, A>>, A>, PatternError> {
     Pattern::new_in(pattern, alloc.clone())?;
     let (scope_str, rest, has_root) = split_root(pattern);
-    let scope = OwnString::from_str_in(scope_str, alloc.clone());
 
     let mut parts = OwnVec::new_in(alloc.clone());
+    let mut first_recursive = usize::MAX;
+    let mut overlapping = false;
     for component in rest.split_terminator(is_separator) {
         if component.is_empty() {
             continue;
+        }
+        if component == "**" {
+            if parts.last().is_some_and(Pattern::recursive) {
+                continue;
+            }
+            overlapping = first_recursive != usize::MAX;
+            first_recursive = first_recursive.min(parts.len());
         }
         parts.push(Pattern::new_in(component, alloc.clone())?);
     }
@@ -409,100 +463,89 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
     }
     let require_dir = pattern.chars().next_back().is_some_and(is_separator);
 
-    let mut out = OwnVec::new_in(alloc.clone());
-    let mut todo: OwnVec<Result<Todo<A>, GlobError<T::Error, A>>, A> = OwnVec::new_in(alloc.clone());
-    let scope_dir = tree.is_dir(scope.as_str());
-    if !parts.is_empty() {
-        todo.push(Ok(Todo::Expand { path: scope, dir: scope_dir, at: 0 }));
-    }
-    while let Some(next) = todo.pop() {
-        let (path, dir, mut at) = match next {
-            Ok(Todo::Match { path, dir, at }) => (path, dir, at),
-            Ok(Todo::Expand { path, dir, at }) => {
-                if at < parts.len() {
-                    fill(tree, &mut todo, &parts, at, path.as_str(), dir, &alloc);
-                } else if !require_dir || dir {
-                    out.push(Ok(path));
-                }
-                continue;
-            }
-            Err(e) => {
-                out.push(Err(e));
-                continue;
-            }
-        };
-        if parts[at].recursive() {
-            let mut last = at;
-            while last + 1 < parts.len() && parts[last + 1].recursive() {
-                last += 1;
-            }
-            if dir {
-                fill(tree, &mut todo, &parts, last, path.as_str(), dir, &alloc);
-                if last == parts.len() - 1 {
-                    out.push(Ok(path));
-                    continue;
-                }
-                at = last + 1;
-            } else if last == parts.len() - 1 {
-                continue;
-            } else {
-                at = last + 1;
-            }
-        }
-        let Some(name) = file_name(path.as_str()) else { continue };
-        if parts[at].matches(name) {
-            if at == parts.len() - 1 {
-                if !require_dir || dir {
-                    out.push(Ok(path));
-                }
-            } else {
-                fill(tree, &mut todo, &parts, at + 1, path.as_str(), dir, &alloc);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn fill<A: Allocator + Clone, T: Tree<A>>(
-    tree: &T,
-    todo: &mut OwnVec<Result<Todo<A>, GlobError<T::Error, A>>, A>,
-    parts: &[Pattern<'_, A>],
-    at: usize,
-    path: &str,
-    dir: bool,
-    alloc: &A,
-) {
-    let add = |todo: &mut OwnVec<Result<Todo<A>, GlobError<T::Error, A>>, A>, next: OwnString<A>| {
-        let next_dir = tree.is_dir(next.as_str());
-        todo.push(Ok(Todo::Expand { path: next, dir: next_dir, at: at + 1 }));
+    let mut path = WalkPath {
+        text: OwnString::from_str_in(scope_str, alloc.clone()),
+        id: 0,
+        edges: overlapping.then(|| BTreeMap::new_in(alloc.clone())),
     };
-    let part = &parts[at];
-    let curdir = path == ".";
-    if !part.meta {
-        let s = part.as_str();
-        let special = s == "." || s == "..";
-        let next = if curdir { OwnString::from_str_in(s, alloc.clone()) } else { join_path(path, s, alloc.clone()) };
-        if (special && dir) || (!special && tree.exists(next.as_str())) {
-            add(todo, next);
-        }
-    } else if dir {
-        match tree.list(path, alloc.clone()) {
-            Ok(names) => {
-                for (name, is_dir) in names.into_iter().rev() {
-                    let child = if curdir { name } else { join_path(path, name.as_str(), alloc.clone()) };
-                    // glob follows a link to learn whether it is a directory.
-                    let child_dir = is_dir || tree.is_dir(child.as_str());
-                    todo.push(Ok(Todo::Match { path: child, dir: child_dir, at }));
+    let mut out = OwnVec::new_in(alloc.clone());
+    let mut todo = OwnVec::new_in(alloc.clone());
+    let mut expanded = BTreeSet::new_in(alloc.clone());
+    let mut step = (!parts.is_empty()).then(|| (0, tree.is_dir(scope_str)));
+    loop {
+        if let Some((at, dir)) = step.take() {
+            if at == parts.len() {
+                if !require_dir || dir {
+                    out.push(Ok(path.text.clone()));
                 }
-                if part.leading_dot() {
-                    for special in [".", ".."] {
-                        if part.matches(special) {
-                            add(todo, join_path(path, special, alloc.clone()));
+            } else {
+                let part = &parts[at];
+                let parent = if path.text.as_str() == "." { Prefix { len: 0, id: 0 } } else { path.prefix() };
+                if !part.meta {
+                    let s = part.as_str();
+                    path.descend(parent, s);
+                    let special = s == "." || s == "..";
+                    if (special && dir) || (!special && tree.exists(path.text.as_str())) {
+                        step = Some((at + 1, tree.is_dir(path.text.as_str())));
+                        continue;
+                    }
+                } else if dir {
+                    // Only a second ** can reach the same directory at the same
+                    // pattern position through different partitions of a path.
+                    let overlap = at > first_recursive && part.recursive();
+                    if !overlap || expanded.insert((at, path.id)) {
+                        match tree.list(path.text.as_str(), alloc.clone()) {
+                            Ok(names) => {
+                                for (name, dir) in names.into_iter().rev() {
+                                    todo.push(Todo::Match { parent, name, dir, at });
+                                }
+                                if part.leading_dot() {
+                                    for special in [".", ".."] {
+                                        if part.matches(special) {
+                                            todo.push(Todo::Expand {
+                                                parent: path.prefix(),
+                                                dir: false,
+                                                name: OwnString::from_str_in(special, alloc.clone()),
+                                                at: at + 1,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => out.push(Err(GlobError { path: path.text.clone(), error })),
                         }
                     }
                 }
             }
-            Err(error) => todo.push(Err(GlobError { path: OwnString::from_str_in(path, alloc.clone()), error })),
+        }
+        let Some(next) = todo.pop() else { break };
+        match next {
+            Todo::Expand { parent, name, dir, at } => {
+                path.descend(parent, name.as_str());
+                step = Some((at, dir || tree.is_dir(path.text.as_str())));
+            }
+            Todo::Match { parent, name, dir, at } => {
+                path.descend(parent, name.as_str());
+                let dir = dir || tree.is_dir(path.text.as_str());
+                if parts[at].recursive() {
+                    // Schedule the deeper walk first so the zero-depth match
+                    // runs before it. A final ** emits only directories.
+                    let matches_next = parts.get(at + 1).is_some_and(|part| part.matches(name.as_str()));
+                    if dir {
+                        todo.push(Todo::Expand { parent, name, dir, at });
+                    }
+                    if at + 1 == parts.len() {
+                        if dir {
+                            out.push(Ok(path.text.clone()));
+                        }
+                    } else if matches_next {
+                        step = Some((at + 2, dir));
+                    }
+                } else if parts[at].matches(name.as_str()) {
+                    step = Some((at + 1, dir));
+                }
+            }
         }
     }
+    Ok(out)
 }

@@ -13,7 +13,7 @@ use core::alloc::Allocator;
 use core::{fmt, mem, ops::ControlFlow};
 
 use blaze_own::{
-    AllocFailure, String, Vec,
+    AllocFailure, BTreeMap, String, Vec,
     planted::{NoPlant, Planted},
 };
 
@@ -25,6 +25,65 @@ pub struct Map<A: Allocator> {
     order: Vec<usize, A>,
 }
 
+/// Keep small objects compact. For wider objects build the sorted index once
+/// at close, avoiding repeated shifts when keys arrive in descending order.
+/// Only the builder sees the vacant key slots while the tree owns the keys.
+pub(crate) struct MapBuilder<A: Allocator> {
+    map: Map<A>,
+    keys: BTreeMap<String<A>, usize, A>,
+}
+
+impl<A: Allocator + Clone> MapBuilder<A> {
+    pub(crate) fn new(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self {
+            map: Map::try_with_capacity_in(capacity, alloc.clone())?,
+            keys: BTreeMap::new_in(alloc),
+        })
+    }
+
+    pub(crate) fn position(&self, key: &str) -> Option<usize> {
+        if self.keys.is_empty() {
+            self.map.position(key)
+        } else {
+            self.keys.get(key).copied()
+        }
+    }
+
+    /// Callers discard the entire builder after an allocation failure.
+    pub(crate) fn try_insert(&mut self, key: String<A>, value: Value<A>) -> Result<(), AllocFailure> {
+        if self.map.len() < INITIAL_ITEMS {
+            drop(self.map.try_insert(key, value)?);
+            return Ok(());
+        }
+        if let Some(index) = self.position(key.as_str()) {
+            self.map.entries[index].1 = value;
+            return Ok(());
+        }
+        let alloc = self.map.allocator().clone();
+        if self.keys.is_empty() {
+            for (index, (name, _)) in self.map.entries.iter_mut().enumerate() {
+                let name = mem::replace(name, String::new_in(alloc.clone()));
+                let _ = self.keys.try_insert(name, index).map_err(|r| r.why)?;
+            }
+            self.map.order.clear();
+        }
+        let _ = self.keys.try_insert(key, self.map.len()).map_err(|r| r.why)?;
+        self.map.entries.try_push((String::new_in(alloc), value)).map_err(|r| r.why)
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Map<A>, AllocFailure> {
+        self.map.order.try_reserve(self.keys.len())?;
+        for (key, index) in self.keys {
+            self.map.entries[index].0 = key;
+            self.map.order.push(index);
+        }
+        Ok(self.map)
+    }
+}
+
+/// A decoder's count is only a hint until the corresponding values arrive.
+pub(crate) const INITIAL_ITEMS: usize = 32;
+
 /// An insert refused because the key is there: the entry handed back, and where the key was
 /// first (its index in insertion order).
 pub struct Taken<A: Allocator> {
@@ -34,6 +93,10 @@ pub struct Taken<A: Allocator> {
 }
 
 impl<A: Allocator> Map<A> {
+    pub(crate) fn allocator(&self) -> &A {
+        self.entries.allocator()
+    }
+
     pub fn new_in(alloc: A) -> Map<A>
     where
         A: Clone,
@@ -55,6 +118,7 @@ impl<A: Allocator> Map<A> {
     where
         A: Clone,
     {
+        let capacity = capacity.min(INITIAL_ITEMS);
         Ok(Map {
             entries: Vec::try_with_capacity_in(capacity, alloc.clone())?,
             order: Vec::try_with_capacity_in(capacity, alloc)?,
@@ -81,6 +145,17 @@ impl<A: Allocator> Map<A> {
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value<A>> {
         let index = self.position(key)?;
         self.entries.get_mut(index).map(|(_, value)| value)
+    }
+
+    #[cfg(not(blaze_stage0_rustc))]
+    pub(crate) fn get_mut_by(&mut self, mut cmp: impl FnMut(&str) -> core::cmp::Ordering) -> Option<&mut Value<A>> {
+        let slot = self.order.binary_search_by(|&i| cmp(self.entries[i].0.as_str())).ok()?;
+        self.entries.get_mut(self.order[slot]).map(|(_, value)| value)
+    }
+
+    #[cfg(not(blaze_stage0_rustc))]
+    pub(crate) fn into_entries(self) -> Vec<(String<A>, Value<A>), A> {
+        self.entries
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
@@ -121,6 +196,22 @@ impl<A: Allocator> Map<A> {
         self.entries.reserve(1);
         self.order.insert_shift(slot, self.entries.len());
         self.entries.push((key, value));
+    }
+
+    /// The caller has already excluded existing and duplicate keys. Commit
+    /// both columns together, sorting once rather than shifting per key.
+    pub(crate) fn append_disjoint(&mut self, mut more: Vec<(String<A>, Value<A>), A>) {
+        if more.is_empty() {
+            return;
+        }
+        let first = self.entries.len();
+        self.order.reserve(more.len());
+        self.entries.append(&mut more);
+        for index in first..self.entries.len() {
+            self.order.push(index);
+        }
+        let entries = &self.entries;
+        self.order.sort_unstable_by_key(|&i| entries[i].0.as_str());
     }
 
     /// [`Map::insert`] with a control's plant: [`DataPlant::DuplicateOnHit`] adds a present key

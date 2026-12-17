@@ -273,8 +273,8 @@ fn widen_at_path<A: Allocator + Copy>(
     cast: WideningCast,
     alloc: A,
 ) -> Result<(), StateError> {
-    // Support plain dotted paths as well as `field[*]` list-element and `field.*` map-value paths
-    // iteratively via an explicit worklist.
+    // A path from a verified schema fits within this bound, including the root field.
+    const MAX_SEGMENTS: usize = CborLimits::SHIPPED.most_depth;
     let mut segments: OwnVec<&str, A> = OwnVec::new_in(alloc);
     for raw in path.split('.') {
         if raw.is_empty() {
@@ -284,40 +284,61 @@ fn widen_at_path<A: Allocator + Copy>(
         while let Some(shorter) = prefix.strip_suffix("[*]") {
             prefix = shorter;
         }
+        let selectors = (raw.len() - prefix.len()) / 3;
+        if selectors + usize::from(!prefix.is_empty()) > MAX_SEGMENTS - segments.len() {
+            return Err(StateError::WalkLimitExceeded { limit: MAX_SEGMENTS });
+        }
         if !prefix.is_empty() {
             segments.try_push(prefix).map_err(|r| StateError::Alloc(r.why))?;
         }
-        for _ in 0..(raw.len() - prefix.len()) / 3 {
+        for _ in 0..selectors {
             segments.try_push("[*]").map_err(|r| StateError::Alloc(r.why))?;
         }
     }
 
-    let mut work: OwnVec<(&mut Value<A>, usize), A> = OwnVec::new_in(alloc);
-    work.try_push((root, 0)).map_err(|r| StateError::Alloc(r.why))?;
+    // Keep one continuation per wildcard instead of queuing all siblings.
+    enum Work<'a, A: Allocator, I> {
+        Node(&'a mut Value<A>),
+        List(core::slice::IterMut<'a, Value<A>>),
+        Map(I),
+    }
+    let mut work = OwnVec::new_in(alloc);
+    work.try_push((Work::Node(root), 0usize)).map_err(|r| StateError::Alloc(r.why))?;
 
-    while let Some((node, idx)) = work.pop() {
+    while let Some((task, idx)) = work.pop() {
+        let node: &mut Value<A> = match task {
+            Work::Node(node) => node,
+            Work::List(mut items) => {
+                let Some(item) = items.next() else { continue };
+                work.try_push((Work::List(items), idx)).map_err(|r| StateError::Alloc(r.why))?;
+                item
+            }
+            Work::Map(mut entries) => {
+                let Some((_, item)) = Iterator::next(&mut entries) else { continue };
+                work.try_push((Work::Map(entries), idx)).map_err(|r| StateError::Alloc(r.why))?;
+                item
+            }
+        };
         let Some(&seg) = segments.get(idx) else {
             apply_widening_cast(node, cast, path, alloc)?;
             continue;
         };
         if seg == "?" {
             if !node.is_null() {
-                work.try_push((node, idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
+                work.try_push((Work::Node(node), idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
             }
         } else if seg == "[*]" {
             let Some(list) = node.as_list_mut() else {
                 return Err(StateError::migration_failed(path, "expected list for [*] widening"));
             };
-            for item in list.as_mut_slice().iter_mut() {
-                work.try_push((item, idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
-            }
+            work.try_push((Work::List(list.as_mut_slice().iter_mut()), idx + 1))
+                .map_err(|r| StateError::Alloc(r.why))?;
         } else if seg == "*" {
             let Some(map) = node.as_map_mut() else {
                 return Err(StateError::migration_failed(path, "expected map for .* widening"));
             };
-            for (_, v) in map.values_mut() {
-                work.try_push((v, idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
-            }
+            work.try_push((Work::Map(map.values_mut()), idx + 1))
+                .map_err(|r| StateError::Alloc(r.why))?;
         } else {
             let Some(map) = node.as_map_mut() else {
                 return Err(StateError::migration_failed(path, "expected map while navigating path"));
@@ -325,7 +346,7 @@ fn widen_at_path<A: Allocator + Copy>(
             let Some(child) = map.get_mut(seg) else {
                 return Err(StateError::migration_failed(path, "missing field for widening"));
             };
-            work.try_push((child, idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
+            work.try_push((Work::Node(child), idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
         }
     }
     Ok(())
@@ -434,7 +455,7 @@ pub fn build_migration_prompt_tab<A: Allocator + Copy>(
     );
 
     let mut steps = 0usize;
-    let mut breaking_rows = OwnVec::try_with_capacity_in(spec.breaking.len(), alloc)?;
+    let mut breaking_rows = OwnVec::try_with_capacity_in(spec.breaking.len().min(64), alloc)?;
     for delta in spec.breaking.as_slice() {
         let mut row = Map::new_in(alloc);
         match delta {
@@ -572,7 +593,7 @@ fn truncate_sample_value<A: Allocator + Copy>(
                         .try_push(SampleFrame::List {
                             src: items.as_slice(),
                             next: 0,
-                            out: OwnVec::try_with_capacity_in(take, alloc)?,
+                            out: OwnVec::try_with_capacity_in(take.min(64), alloc)?,
                             limit: take,
                         })
                         .map_err(|r| StateError::Alloc(r.why))?;
@@ -582,7 +603,7 @@ fn truncate_sample_value<A: Allocator + Copy>(
                         .try_push(SampleFrame::Map {
                             src: map,
                             next: 0,
-                            out: Map::with_capacity_in(map.len(), alloc),
+                            out: Map::with_capacity_in(map.len().min(64), alloc),
                             cur_key: None,
                         })
                         .map_err(|r| StateError::Alloc(r.why))?;
@@ -622,7 +643,9 @@ fn truncate_sample_value<A: Allocator + Copy>(
                 }
             }
             SampleFrame::Map { src, next, cur_key, .. } => {
-                if let Some((k, v)) = src.entry_at(*next) {
+                // Pretty TAB emits sorted keys. Copy in that order so each insertion
+                // appends to the map index even for reverse-ordered source keys.
+                if let Some((k, v)) = src.sorted_at(*next) {
                     *next += 1;
                     *cur_key = Some(k);
                     pending = Some(v);

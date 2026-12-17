@@ -48,6 +48,27 @@ fn req_err(text: &str) -> Error {
 }
 
 #[test]
+fn repeated_bounds_on_long_prerelease_components() {
+    let digits = "9".repeat(256);
+    let version = v(&format!("1.2.3-a.12.x.{digits}.rc"));
+    for (bound, expected) in [
+        (">1.2.3-a.12.x.99", true),
+        ("<1.2.3-a.12.x.99", false),
+        ("<1.2.3-a.12.x.beta", true),
+        (">1.2.3-a.12.x", true),
+    ] {
+        let text = [bound; 64].join(", ");
+        let limits = Limits { most_len: text.len(), most_comparators: 64 };
+        let range = Req::parse_in(&text, limits, heap()).expect("valid repeated bound");
+        assert_eq!(range.matches(&version), expected, "{bound}");
+        assert_eq!(range.matches(&version), req(bound).matches(&version));
+    }
+    let bound = format!("1.2.3-a.12.x.{digits}");
+    assert!(req(&format!(">{bound}, <{bound}.z")).matches(&version));
+    assert!(!req(&format!(">{bound}, <{bound}.rc")).matches(&version));
+}
+
+#[test]
 fn the_specs_order() {
     // SemVer 2.0.0, section 11.
     let chain = [

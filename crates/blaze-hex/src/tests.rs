@@ -76,6 +76,15 @@ fn an_array_encodes_to_its_str_on_the_stack() {
 }
 
 #[test]
+fn malformed_input_allocates_nothing() {
+    let alloc = blaze_own::testing::Counting::new(heap());
+    for text in [b"012345x7", b"0123456x"] {
+        assert!(decode_in(text, &alloc).is_err());
+    }
+    assert_eq!(alloc.allocations(), 0);
+}
+
+#[test]
 fn every_refusal_names_its_offset() {
     assert_eq!(decode_in(b"abc", heap()).map(|_| ()), Err(DecodeError::OddLength { len: 3 }));
     assert_eq!(

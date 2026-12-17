@@ -40,7 +40,7 @@
 //!
 //! [`prepare`]: Connection::prepare
 
-#![feature(allocator_ext, default_field_values)]
+#![feature(allocator_api, allocator_ext, default_field_values)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::trust(
@@ -59,6 +59,7 @@ use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::str::Utf8Error;
 use std::alloc::Global;
+use std::collections::HashMap;
 use std::ffi::CString;
 
 use blaze_int::{Int, idx};
@@ -322,7 +323,6 @@ pub struct ColumnTypeError {
 
 /// Why the driver refused or SQLite failed. Each names the statement, table, column or
 /// parameter it is about. Placeholders count from 1, columns from 0.
-#[derive(Debug)]
 pub enum Error {
     /// SQLite answered `call` with result code `code` while running `statement`.
     Sqlite {
@@ -469,6 +469,9 @@ pub struct Statement<'c> {
     state: State,
 }
 
+/// Shapes can exceed their source descriptors in size. Grow with the copies.
+const INITIAL_SHAPES: usize = 256;
+
 /// A parameter or a result column: its name and what it admits.
 struct Shape {
     name: Text,
@@ -566,8 +569,8 @@ const MAIN_SCHEMA_C: &CStr = c"main";
 /// Display name for an in-memory database.
 const MEMORY_PATH: &str = ":memory:";
 
-/// The tables, views and virtual tables of every attached schema, by name.
-const TABLE_LIST: &str = "select schema, name, type, strict from pragma_table_list order by name";
+/// The tables, views and virtual tables of every attached schema.
+const TABLE_LIST: &str = "select schema, name, type, strict from pragma_table_list";
 /// [`TABLE_LIST`]'s column of the schema a table is in.
 const LIST_SCHEMA: u32 = 0;
 /// [`TABLE_LIST`]'s column of the table's name.
@@ -949,16 +952,15 @@ impl Connection {
     /// A Boolean column's `check (.. in (0, 1))` is not read back; [`Statement::column`]
     /// refuses any other integer in it.
     pub fn verify(&self, schema: &Schema<'_>) -> Result<(), Error> {
-        let mut tables = heap::list(0);
+        let mut tables = HashMap::new();
         self.tables(&mut tables)?;
         for table in schema.tables {
             let refuse =
                 |difference| Error::Schema(SchemaError { table: Text::of(table.name), difference });
-            let Some(found) =
-                tables.iter().find(|found| found.name.eq_ignore_ascii_case(table.name))
-            else {
+            let Some(found) = tables.get_mut(&table.name.to_ascii_lowercase()) else {
                 return Err(refuse(SchemaDifference::Missing));
             };
+            found.matched = true;
             if found.kind != TABLE_KIND {
                 return Err(refuse(SchemaDifference::NotATable { kind: found.kind.copy() }));
             }
@@ -969,20 +971,22 @@ impl Connection {
             self.columns(table.name, &mut columns)?;
             compare_columns(table, &columns).map_err(refuse)?;
         }
-        for found in &tables {
-            if found.kind == TABLE_KIND && schema.table(&found.name).is_none() {
-                return Err(Error::Schema(SchemaError {
-                    table: found.name.copy(),
-                    difference: SchemaDifference::Extra,
-                }));
-            }
+        // Keep SQLite's binary name order for diagnostics without sorting the entire list.
+        if let Some(extra) = tables
+            .into_values()
+            .filter(|found| !found.matched && found.kind == TABLE_KIND)
+            .min_by(|a, b| a.name.as_str().cmp(b.name.as_str()))
+        {
+            return Err(Error::Schema(SchemaError {
+                table: extra.name,
+                difference: SchemaDifference::Extra,
+            }));
         }
         Ok(())
     }
 
-    /// Pushes onto `into` the tables and views of the `main` schema, by name, without
-    /// SQLite's own (`sqlite_..`).
-    fn tables(&self, into: &mut Vec<DbTable, Global>) -> Result<(), Error> {
+    /// Index main's tables and views by SQLite's ASCII-insensitive names.
+    fn tables(&self, into: &mut HashMap<String, DbTable>) -> Result<(), Error> {
         let mut raw = Raw::prepare(self, Text::of(TABLE_LIST), 0)?;
         while raw.step()? {
             if raw.text_at(LIST_SCHEMA)? != MAIN_SCHEMA {
@@ -995,10 +999,11 @@ impl Connection {
             {
                 continue;
             }
-            into.push(DbTable {
+            into.entry(name.to_ascii_lowercase()).or_insert(DbTable {
                 name: Text::of(name),
                 kind: Text::of(raw.text_at(LIST_KIND)?),
                 strict: raw.integer_at(LIST_STRICT)? != 0,
+                matched: false,
             });
         }
         Ok(())
@@ -1043,7 +1048,7 @@ impl Connection {
             |difference| Error::Prepare(PrepareError { statement: raw.text.copy(), difference });
 
         let description = checked.description();
-        let mut params = heap::list(description.params.len());
+        let mut params = heap::list(description.params.len().min(INITIAL_SHAPES));
         for param in description.params.iter() {
             params.push(Shape {
                 name: Text::of(param.name),
@@ -1054,7 +1059,7 @@ impl Connection {
             Returns::Rows(rows) => rows,
             Returns::Count => &[],
         };
-        let mut columns = heap::list(rows.len());
+        let mut columns = heap::list(rows.len().min(INITIAL_SHAPES));
         for column in rows.iter() {
             columns.push(Shape {
                 name: Text::of(column.name),
@@ -1180,6 +1185,7 @@ struct DbTable {
     name: Text,
     kind: Text,
     strict: bool,
+    matched: bool,
 }
 
 /// A row of `pragma_table_xinfo`.
@@ -1465,6 +1471,12 @@ impl<'c> Raw<'c> {
         let Ok(length) = usize::try_from(length) else {
             return Err(self.connection.failure(call, ffi::SQLITE_MISUSE, &self.text));
         };
+        isize::try_from(length).map_err(|source| Error::Range {
+            statement: self.text.copy(),
+            what: "a column byte length",
+            value: length.widen_to::<i128>(),
+            source,
+        })?;
         if length == 0 {
             // SQLite gives a null pointer for an empty blob.
             return Ok(&[]);
@@ -1474,7 +1486,7 @@ impl<'c> Raw<'c> {
             return Err(self.connection.failure(call, ffi::SQLITE_NOMEM, &self.text));
         }
         // SAFETY: The caller supplies one initialized cell, non-null above, aligned for u8.
-        // A positive c_int fits isize on SQLite's 32- and 64-bit targets.
+        // The byte count fits isize as checked above.
         // SQLite keeps these `length` bytes valid until the statement steps,
         // resets or is finalized, or the column is read as another type. Stepping and resetting
         // take `&mut` of the statement and finalizing is its drop, so none happens while the
@@ -1748,13 +1760,16 @@ impl Statement<'_> {
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`. A reset is allowed in any state.
         let code = unsafe { ffi::sqlite3_reset(stmt) };
+        // A second SQLite call may replace the connection's diagnostic.
+        let reset_error = (code != ffi::SQLITE_OK && !failed)
+            .then(|| self.raw.connection.failure("sqlite3_reset", code, &self.raw.text));
         // SAFETY: `Raw::stmt` is live (the `# Invariants` of [`Raw`]); upheld by
         // `Raw::prepare`. Clearing the bindings is allowed in any state.
         let cleared = unsafe { ffi::sqlite3_clear_bindings(stmt) };
         self.bound.fill(false);
         self.state = State::Ready;
-        if code != ffi::SQLITE_OK && !failed {
-            return Err(self.raw.connection.failure("sqlite3_reset", code, &self.raw.text));
+        if let Some(error) = reset_error {
+            return Err(error);
         }
         if cleared != ffi::SQLITE_OK {
             return Err(self.raw.connection.failure(
@@ -2006,8 +2021,71 @@ impl fmt::Display for ColumnTypeError {
     }
 }
 
+// The driver creates at most one rollback layer, but callers can nest this enum.
+const MAX_ERROR_DEPTH: usize = 64;
+
+struct DebugError<'a>(&'a Error, usize);
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&DebugError(self, 0), f)
+    }
+}
+
+impl fmt::Debug for DebugError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.1 >= MAX_ERROR_DEPTH {
+            return f.write_str("(nested SQLite error omitted)");
+        }
+        // Match the derived representation, passing depth only through the recursive fields.
+        macro_rules! debug_error {
+            ($($variant:ident { $($field:ident),+ }),+ $(,)?) => {
+                match self.0 {
+                    $(Error::$variant { $($field),+ } => f.debug_struct(stringify!($variant))
+                        $(.field(stringify!($field), $field))+
+                        .finish(),)+
+                    Error::Render(value) => f.debug_tuple("Render").field(value).finish(),
+                    Error::Prepare(value) => f.debug_tuple("Prepare").field(value).finish(),
+                    Error::Schema(value) => f.debug_tuple("Schema").field(value).finish(),
+                    Error::ColumnType(value) => f.debug_tuple("ColumnType").field(value).finish(),
+                    Error::Rollback { create, rollback } => f.debug_struct("Rollback")
+                        .field("create", &DebugError(create, self.1 + 1))
+                        .field("rollback", &DebugError(rollback, self.1 + 1))
+                        .finish(),
+                }
+            };
+        }
+        debug_error! {
+            Sqlite { call, code, code_text, message, statement },
+            Open { path, code, code_text, message },
+            Pragma { path, pragma, what },
+            Nul { what, text, at },
+            Ddl { table, source },
+            NotUtf8 { statement, column, index, source },
+            StorageClass { statement, index, class },
+            BindType { statement, placeholder, param, expected, got },
+            BindNan { statement, placeholder, param },
+            NoPlaceholder { statement, placeholder, count },
+            NoColumn { statement, index, width },
+            Unbound { statement, placeholder, param },
+            State { statement, call, state },
+            Changes { statement, count, source },
+            Range { statement, what, value, source },
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_at(f, 0)
+    }
+}
+
+impl Error {
+    fn fmt_at(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        if depth >= MAX_ERROR_DEPTH {
+            return f.write_str("(nested SQLite error omitted)");
+        }
         match self {
             Error::Sqlite { call, code, code_text, message, statement } => write!(
                 f,
@@ -2029,10 +2107,13 @@ impl fmt::Display for Error {
             Error::Ddl { table, source } => {
                 write!(f, "writing `create table` for `{table}` failed: {source}")
             }
-            Error::Rollback { create, rollback } => write!(
-                f,
-                "creating the tables failed ({create}), and rolling back failed too ({rollback})"
-            ),
+            Error::Rollback { create, rollback } => {
+                f.write_str("creating the tables failed (")?;
+                create.fmt_at(f, depth + 1)?;
+                f.write_str("), and rolling back failed too (")?;
+                rollback.fmt_at(f, depth + 1)?;
+                f.write_str(")")
+            }
             Error::Prepare(error) => fmt::Display::fmt(error, f),
             Error::Schema(error) => fmt::Display::fmt(error, f),
             Error::ColumnType(error) => fmt::Display::fmt(error, f),

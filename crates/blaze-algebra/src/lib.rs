@@ -43,7 +43,7 @@ use core::cell::RefCell;
 use core::fmt;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
 use blaze_own::{String as OwnString, Vec as OwnVec};
 
 pub use comptime::{ConstExpr, ConstGraph};
@@ -99,8 +99,7 @@ pub enum AlgebraError {
     InvalidExpr { expr: ExprId, node_count: usize },
     /// Fixed-capacity `ConstGraph` exceeded its node budget (`bounded-progress`).
     ConstCapacityExceeded { capacity: usize },
-    /// E-graph reached its node or iteration bound, or a derivative computation
-    /// exceeded the element limit for a single allocation.
+    /// A graph operation reached its work, output, or allocation limit.
     SaturationBoundHit { limit: usize },
 }
 
@@ -117,7 +116,7 @@ impl fmt::Display for AlgebraError {
                 write!(f, "ConstGraph exceeded fixed node capacity {capacity}")
             }
             Self::SaturationBoundHit { limit } => {
-                write!(f, "e-graph saturation reached bound {limit}")
+                write!(f, "algebra operation reached bound {limit}")
             }
         }
     }
@@ -237,11 +236,37 @@ pub fn det_tanh(x: f64) -> f64 {
     if x < 0.0 { -mag } else { mag }
 }
 
+// Shared subexpressions can expand exponentially when printed or differentiated
+// repeatedly. Allow one million units of extra work, scaling to sixteen times
+// the input prefix for larger graphs. Charge before expanding each repeat.
+fn expansion_budget(n: usize) -> impl FnMut(usize) -> Result<(), AlgebraError> {
+    let limit = n.saturating_mul(16).max(u32_to_usize(1 << 20));
+    let mut remaining = limit;
+    move |cost| {
+        remaining = remaining.checked_sub(cost)
+            .ok_or(AlgebraError::SaturationBoundHit { limit })?;
+        Ok(())
+    }
+}
+
+fn filled_table<T: Copy, A: Allocator + Copy>(
+    len: usize,
+    value: T,
+    alloc: A,
+) -> Result<OwnVec<T, A>, AlgebraError> {
+    let mut table = OwnVec::try_with_capacity_in(len, alloc)
+        .map_err(|_| AlgebraError::SaturationBoundHit {
+            limit: isize::MAX.cast_unsigned() / core::mem::size_of::<T>().max(1),
+        })?;
+    table.resize(len, value);
+    Ok(table)
+}
+
 /// Hash-consed symbolic expression DAG backed by an explicit caller-provided allocator `A`.
 pub struct ExprGraph<A: Allocator + Copy> {
     nodes: OwnVec<Op, A>,
     intern_map: Map<Op, ExprId, FixedState, A>,
-    var_names: OwnVec<OwnString<A>, A>,
+    var_names: OrderSet<OwnString<A>, FixedState, A>,
     alloc: A,
 }
 
@@ -255,7 +280,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                 alloc: alloc,
                 capacity: None,
             }),
-            var_names: OwnVec::new_in(alloc),
+            var_names: OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None }),
             alloc,
         }
     }
@@ -283,9 +308,16 @@ impl<A: Allocator + Copy> ExprGraph<A> {
             .ok_or(AlgebraError::InvalidExpr { expr: id, node_count: self.nodes.len() })
     }
 
+    // Interning validates every operand before insertion. Only this prefix can
+    // be reached, even if a sweep appends nodes or substitutes a newer value.
+    fn root_len(&self, root: ExprId) -> Result<usize, AlgebraError> {
+        self.node(root)?;
+        Ok(u32_to_usize(root.0) + 1)
+    }
+
     #[inline]
     pub fn var_name(&self, var: VarId) -> Option<&str> {
-        self.var_names.get(u32_to_usize(var.0)).map(|s| s.as_str())
+        self.var_names.get_index(u32_to_usize(var.0)).map(|s| s.as_str())
     }
 
     #[inline]
@@ -295,15 +327,14 @@ impl<A: Allocator + Copy> ExprGraph<A> {
 
     /// Declare or look up a named variable (idempotent by name).
     pub fn var(&mut self, name: &str) -> (VarId, ExprId) {
-        for (idx, existing) in self.var_names.iter().enumerate() {
-            if existing.as_str() == name {
-                let vid = VarId(usize_to_u32(idx));
-                let eid = self.intern(Op::Var(vid));
-                return (vid, eid);
+        let vid = match self.var_names.get_index_of(name) {
+            Some(idx) => VarId(usize_to_u32(idx)),
+            None => {
+                let next = VarId(usize_to_u32(self.var_names.len()));
+                self.var_names.insert(OwnString::from_str_in(name, self.alloc));
+                next
             }
-        }
-        let vid = VarId(usize_to_u32(self.var_names.len()));
-        self.var_names.push(OwnString::from_str_in(name, self.alloc));
+        };
         let eid = self.intern(Op::Var(vid));
         (vid, eid)
     }
@@ -593,14 +624,8 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     /// Evaluate `root` deterministically using `blaze-math` with memoization over the DAG.
     /// Results use the same NaN and signed-zero policy as [`canonical_f64_bits`].
     pub fn eval(&self, root: ExprId, env: &[f64]) -> Result<f64, AlgebraError> {
-        let n = self.nodes.len();
-        if u32_to_usize(root.0) >= n {
-            return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-        }
-        let mut cache: OwnVec<Option<f64>, A> = OwnVec::with_capacity_in(n, self.alloc);
-        for _ in 0..n {
-            cache.push(None);
-        }
+        let n = self.root_len(root)?;
+        let mut cache: OwnVec<Option<f64>, A> = filled_table(n, None, self.alloc)?;
         let get_v = |cache: &[Option<f64>], e: ExprId| -> f64 {
             cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(f64::NAN)
         };
@@ -720,14 +745,8 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     /// Substitute `var := replacement` across `root`, returning a new interned [`ExprId`].
     pub fn substitute(&mut self, root: ExprId, var: VarId, replacement: ExprId) -> Result<ExprId, AlgebraError> {
         self.node(replacement)?;
-        let n = self.nodes.len();
-        if u32_to_usize(root.0) >= n {
-            return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-        }
-        let mut cache: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, self.alloc);
-        for _ in 0..n {
-            cache.push(None);
-        }
+        let n = self.root_len(root)?;
+        let mut cache: OwnVec<Option<ExprId>, A> = filled_table(n, None, self.alloc)?;
         let get_s = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
             cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(e)
         };
@@ -872,10 +891,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
 
     /// True if `var` occurs anywhere inside the DAG rooted at `root`.
     pub fn contains_var(&self, root: ExprId, var: VarId) -> bool {
-        let n = self.nodes.len();
-        if u32_to_usize(root.0) >= n {
-            return false;
-        }
+        let Ok(n) = self.root_len(root) else { return false };
         let mut seen: OwnVec<bool, A> = OwnVec::with_capacity_in(n, self.alloc);
         for _ in 0..n {
             seen.push(false);

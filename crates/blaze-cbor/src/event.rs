@@ -89,6 +89,8 @@ pub struct Decoder<'a, A: Allocator> {
     reader: Reader<'a>,
     limits: Limits,
     values_left: usize,
+    /// One byte per unread head, including keys and siblings in all ancestors.
+    heads_due: usize,
     payload_left: usize,
     stack: Vec<Frame, A>,
     place: Place,
@@ -118,6 +120,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             reader: Reader::new(input),
             limits,
             values_left: Limits::MOST_VALUES - 1, // the root
+            heads_due: 1,
             payload_left: limits.most_bytes.min(Limits::SHIPPED.most_bytes),
             stack: Vec::new_in(alloc),
             place: Place::Before,
@@ -155,6 +158,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         // pushes a new frame, so remember the parent's index before reading.
         let parent = self.stack.len().checked_sub(1);
         let item = self.value()?;
+        self.heads_due -= 1;
         if let Some(index) = parent {
             let error = Error { at, why: why::END_IN_VALUE };
             let top = self.stack.get_mut(index).ok_or(error)?;
@@ -185,6 +189,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             return self.fail(start, why);
         }
         self.payload_left -= key.len();
+        self.heads_due -= 1;
         top.prev = (start, end);
         top.due = Due::Value;
         Ok(Item { at: start, event: Event::Key(key) })
@@ -211,12 +216,21 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             self.reader.at = start;
             return self.fail(start, why::TOO_MANY_VALUES);
         };
+        // Reader checked the new count in isolation. Reserve space for siblings
+        // too, without walking the stack. The current head retires in next().
+        // At most two heads per charged value can be outstanding.
+        let children = if map { 2 * len } else { len };
+        if self.heads_due - 1 + children > self.reader.input.len() - self.reader.at {
+            self.reader.at = start;
+            return self.fail(start, if map { why::MAP_PAST_INPUT } else { why::ARRAY_PAST_INPUT });
+        }
         let frame = Frame { left: len, due: Due::opened(map), prev: (0, 0) };
         if self.stack.try_push(frame).is_err() {
             self.reader.at = start;
             return self.fail(start, why::ALLOCATION);
         }
         self.values_left = left;
+        self.heads_due += children;
         Ok(())
     }
 

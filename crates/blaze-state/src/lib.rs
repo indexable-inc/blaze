@@ -2,9 +2,10 @@
 //! auto-migration, LLM migration prompt & verification hooks, commit-per-transaction
 //! [`vfs_tx::VfsTxGate`], and quiescent turn-boundary dual-version JIT [`reload::ReloadHost`].
 //!
-//! Built strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` over Blaze's
-//! own data, CBOR, TAB, schema-hash, and sans-IO machine crates (`blaze-data`, `blaze-cbor`,
-//! `blaze-tab`, `blaze-format-core`, `blaze-ids`, `blaze-machine`, `blaze-own`).
+//! This `no_std` crate forbids unsafe code. Each core module is marked sans-IO.
+//! The crate builds on Blaze's data, CBOR, TAB, schema-hash, and sans-IO machine crates
+//! (`blaze-data`, `blaze-cbor`, `blaze-tab`, `blaze-format-core`, `blaze-ids`, `blaze-machine`,
+//! `blaze-own`).
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]

@@ -11,7 +11,7 @@ use blaze_data::Value;
 use blaze_format_core::SchemaHash;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{BTreeMap, BTreeSet, String as OwnString, Vec as OwnVec};
 
 use crate::StateError;
 use crate::plant::StatePlant;
@@ -85,8 +85,42 @@ pub enum AutoOp<A: Allocator> {
     EnumPreserve { path: OwnString<A>, variant_ops: OwnVec<AutoOp<A>, A> },
 }
 
+// Plans only emit flat operations, but callers can construct nested operations
+// and inspect them before verification. Keep their trait walks off the call stack.
 impl<A: Allocator + Clone> Clone for AutoOp<A> {
     fn clone(&self) -> Self {
+        let Self::EnumPreserve { variant_ops, .. } = self else {
+            return self.clone_node();
+        };
+        let mut parents = OwnVec::new_in(variant_ops.allocator());
+        let mut next = self;
+        'descend: loop {
+            let mut node = next.clone_node();
+            if let Self::EnumPreserve { variant_ops, .. } = next {
+                if let Some((first, rest)) = variant_ops.as_slice().split_first() {
+                    parents.push((node, rest));
+                    next = first;
+                    continue;
+                }
+            }
+            while let Some((mut parent, rest)) = parents.pop() {
+                if let Self::EnumPreserve { variant_ops, .. } = &mut parent {
+                    variant_ops.push(node);
+                }
+                if let Some((first, tail)) = rest.split_first() {
+                    parents.push((parent, tail));
+                    next = first;
+                    continue 'descend;
+                }
+                node = parent;
+            }
+            return node;
+        }
+    }
+}
+
+impl<A: Allocator + Clone> AutoOp<A> {
+    fn clone_node(&self) -> Self {
         match self {
             AutoOp::CopyField { path, src_name, dst_name } => AutoOp::CopyField {
                 path: path.clone(),
@@ -114,7 +148,7 @@ impl<A: Allocator + Clone> Clone for AutoOp<A> {
             }
             AutoOp::EnumPreserve { path, variant_ops } => AutoOp::EnumPreserve {
                 path: path.clone(),
-                variant_ops: variant_ops.clone(),
+                variant_ops: OwnVec::new_in(variant_ops.allocator().clone()),
             },
         }
     }
@@ -122,6 +156,33 @@ impl<A: Allocator + Clone> Clone for AutoOp<A> {
 
 impl<A: Allocator> PartialEq for AutoOp<A> {
     fn eq(&self, other: &Self) -> bool {
+        if !self.same_node(other) {
+            return false;
+        }
+        let (Self::EnumPreserve { variant_ops: a, .. }, Self::EnumPreserve { variant_ops: b, .. })
+            = (self, other) else { return true };
+        let mut stack = OwnVec::new_in(a.allocator());
+        stack.push(a.iter().zip(b.iter()));
+        while let Some(mut siblings) = stack.pop() {
+            while let Some((left, right)) = siblings.next() {
+                if !left.same_node(right) {
+                    return false;
+                }
+                if let (Self::EnumPreserve { variant_ops: x, .. }, Self::EnumPreserve { variant_ops: y, .. })
+                    = (left, right)
+                {
+                    stack.push(siblings);
+                    stack.push(x.iter().zip(y.iter()));
+                    break;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl<A: Allocator> AutoOp<A> {
+    fn same_node(&self, other: &Self) -> bool {
         match (self, other) {
             (
                 AutoOp::CopyField { path: pa, src_name: sa, dst_name: da },
@@ -155,7 +216,7 @@ impl<A: Allocator> PartialEq for AutoOp<A> {
             (
                 AutoOp::EnumPreserve { path: pa, variant_ops: va },
                 AutoOp::EnumPreserve { path: pb, variant_ops: vb },
-            ) => pa.as_str() == pb.as_str() && va.as_slice() == vb.as_slice(),
+            ) => pa.as_str() == pb.as_str() && va.len() == vb.len(),
             (AutoOp::CopyField { .. }, _)
             | (AutoOp::RenameField { .. }, _)
             | (AutoOp::InsertDefault { .. }, _)
@@ -170,6 +231,30 @@ impl<A: Allocator> Eq for AutoOp<A> {}
 
 impl<A: Allocator> fmt::Debug for AutoOp<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_node(f)?;
+        let Self::EnumPreserve { variant_ops, .. } = self else { return Ok(()) };
+        let mut stack = OwnVec::new_in(variant_ops.allocator());
+        stack.push(variant_ops.iter().enumerate());
+        while let Some(mut siblings) = stack.pop() {
+            let Some((index, child)) = siblings.next() else {
+                f.write_str("] }")?;
+                continue;
+            };
+            if index != 0 {
+                f.write_str(", ")?;
+            }
+            stack.push(siblings);
+            child.fmt_node(f)?;
+            if let Self::EnumPreserve { variant_ops, .. } = child {
+                stack.push(variant_ops.iter().enumerate());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<A: Allocator> AutoOp<A> {
+    fn fmt_node(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AutoOp::CopyField { path, src_name, dst_name } => f
                 .debug_struct("CopyField")
@@ -199,11 +284,9 @@ impl<A: Allocator> fmt::Debug for AutoOp<A> {
             AutoOp::WidenValue { path, cast } => {
                 f.debug_struct("WidenValue").field("path", path).field("cast", cast).finish()
             }
-            AutoOp::EnumPreserve { path, variant_ops } => f
-                .debug_struct("EnumPreserve")
-                .field("path", path)
-                .field("variant_ops", variant_ops)
-                .finish(),
+            AutoOp::EnumPreserve { path, .. } => {
+                write!(f, "EnumPreserve {{ path: {path:?}, variant_ops: [")
+            }
         }
     }
 }
@@ -757,8 +840,7 @@ fn join_dotted<A: Allocator + Copy>(
     if parent.is_empty() {
         return Ok(OwnString::try_from_str_in(child, alloc)?);
     }
-    let mut out = OwnString::try_with_capacity_in(parent.len() + 1 + child.len(), alloc)?;
-    out.try_push_str(parent)?;
+    let mut out = OwnString::try_from_str_in(parent, alloc)?;
     out.try_push('.')?;
     out.try_push_str(child)?;
     Ok(out)
@@ -927,11 +1009,16 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                         (TypeDesc::Enum(e1), TypeDesc::Enum(e2)) => {
                             // The wire plan has no active-variant selector. Only additive
                             // changes can safely leave every existing payload untouched.
+                            let mut variants = BTreeMap::new_in(alloc);
+                            for variant in e2.variants.as_slice() {
+                                let _ = variants.try_insert(variant.name.as_str(), variant)
+                                    .map_err(|r| StateError::Alloc(r.why))?;
+                            }
                             let mut removed = false;
                             let mut changed = false;
                             for old in e1.variants.as_slice() {
                                 tick_schema_walk(&mut steps)?;
-                                match e2.variants.iter().find(|v| v.name == old.name) {
+                                match variants.get(old.name.as_str()).copied() {
                                     None => {
                                         removed = true;
                                         breaking
@@ -965,8 +1052,13 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                             TypeDesc::EcsWorld { components: c1 },
                             TypeDesc::EcsWorld { components: c2 },
                         ) => {
+                            let mut components = BTreeMap::new_in(alloc);
+                            for component in c2.as_slice() {
+                                let _ = components.try_insert(component.name.as_str(), component)
+                                    .map_err(|r| StateError::Alloc(r.why))?;
+                            }
                             if c1.len() != c2.len()
-                                || c1.iter().any(|old| !c2.iter().any(|new| new.name == old.name))
+                                || c1.iter().any(|old| !components.contains_key(old.name.as_str()))
                             {
                                 breaking
                                     .try_push(BreakingDelta::IncompatibleTypeChange {
@@ -979,11 +1071,7 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                             }
                             for comp1 in c1.as_slice() {
                                 tick_schema_walk(&mut steps)?;
-                                if let Some(comp2) = c2
-                                    .as_slice()
-                                    .iter()
-                                    .find(|c| c.name.as_str() == comp1.name.as_str())
-                                {
+                                if let Some(&comp2) = components.get(comp1.name.as_str()) {
                                     if comp1.hash != comp2.hash {
                                         let cpath = join_dotted(
                                             path.as_str(),
@@ -1066,41 +1154,49 @@ fn diff_field_list<'a, A: Allocator + Copy>(
     let mut amb_removed: OwnVec<OwnString<A>, A> = OwnVec::new_in(alloc);
     let mut amb_added: OwnVec<OwnString<A>, A> = OwnVec::new_in(alloc);
 
-    for (i, f2) in v2_fields.iter().enumerate() {
+    // verify_hash already established unique field IDs and names. Keep declaration
+    // order for emitted operations, using borrowed indexes only for lookup.
+    let mut by_id = BTreeMap::new_in(alloc);
+    let mut by_name = BTreeMap::new_in(alloc);
+    for (idx, field) in v1_fields.iter().enumerate() {
+        let _ = by_id.try_insert(field.id, field).map_err(|r| StateError::Alloc(r.why))?;
+        let _ = by_name.try_insert(field.name.as_str(), (idx, field))
+            .map_err(|r| StateError::Alloc(r.why))?;
+    }
+    let mut names = BTreeSet::new_in(alloc);
+    let mut claims = BTreeSet::new_in(alloc);
+    let mut duplicates = BTreeSet::new_in(alloc);
+    for field in v2_fields {
+        names.try_insert(field.name.as_str()).map_err(|r| StateError::Alloc(r.why))?;
+        if let Some(source) = field.renamed_from.as_deref() {
+            if !claims.try_insert(source).map_err(|r| StateError::Alloc(r.why))? {
+                duplicates.try_insert(source).map_err(|r| StateError::Alloc(r.why))?;
+            }
+        }
+    }
+    let mut reported = BTreeSet::new_in(alloc);
+    for f2 in v2_fields {
         tick_schema_walk(steps)?;
         // A reused stable ID must not silently turn a rename into drop + default,
         // or redirect an explicit rename to a different source.
-        if let Some(previous) = v1_fields.iter().find(|field| field.id == f2.id) {
+        if let Some(previous) = by_id.get(&f2.id) {
             let source = f2.renamed_from.as_deref().unwrap_or(f2.name.as_str());
             if previous.name.as_str() != source {
                 ambiguous_renames = true;
+                reported.try_insert(previous.name.as_str()).map_err(|r| StateError::Alloc(r.why))?;
                 amb_removed.try_push(previous.name.clone()).map_err(|r| StateError::Alloc(r.why))?;
                 amb_added.try_push(f2.name.clone()).map_err(|r| StateError::Alloc(r.why))?;
                 continue;
             }
         }
         if let Some(old_name) = &f2.renamed_from {
-            let duplicate_target = v2_fields
-                .iter()
-                .enumerate()
-                .any(|(j, other)| {
-                    j != i
-                        && other
-                            .renamed_from
-                            .as_ref()
-                            .is_some_and(|r| r.as_str() == old_name.as_str())
-                });
-            let target_still_exists = v2_fields
-                .iter()
-                .enumerate()
-                .any(|(j, other)| j != i && other.name.as_str() == old_name.as_str());
-            let target_missing_in_v1 = !v1_fields.iter().any(|f1| f1.name.as_str() == old_name.as_str());
-
-            let would_overwrite = old_name != &f2.name
-                && v1_fields.iter().any(|f| f.name == f2.name);
+            let duplicate_target = duplicates.contains(old_name.as_str());
+            let target_still_exists = old_name != &f2.name && names.contains(old_name.as_str());
+            let target_missing_in_v1 = !by_name.contains_key(old_name.as_str());
+            let would_overwrite = old_name != &f2.name && by_name.contains_key(f2.name.as_str());
             if duplicate_target || target_still_exists || target_missing_in_v1 || would_overwrite {
                 ambiguous_renames = true;
-                if !amb_removed.iter().any(|s| s.as_str() == old_name.as_str()) {
+                if reported.try_insert(old_name.as_str()).map_err(|r| StateError::Alloc(r.why))? {
                     amb_removed
                         .try_push(OwnString::try_from_str_in(old_name.as_str(), alloc)?)
                         .map_err(|r| StateError::Alloc(r.why))?;
@@ -1135,21 +1231,9 @@ fn diff_field_list<'a, A: Allocator + Copy>(
         let fpath = join_dotted(parent_path, f2.name.as_str(), alloc)?;
 
         // Match by explicit `renamed_from` first, then by exact field name.
-        let matched = if let Some(old_name) = &f2.renamed_from {
-            v1_fields
-                .iter()
-                .enumerate()
-                .find(|(_, f1)| f1.name.as_str() == old_name.as_str())
-                .map(|(idx, f1)| (idx, f1, true))
-        } else {
-            v1_fields
-                .iter()
-                .enumerate()
-                .find(|(_, f1)| f1.name.as_str() == f2.name.as_str())
-                .map(|(idx, f1)| (idx, f1, false))
-        };
-
-        if let Some((idx, f1, is_rename)) = matched {
+        let source = f2.renamed_from.as_deref().unwrap_or(f2.name.as_str());
+        if let Some(&(idx, f1)) = by_name.get(source) {
+            let is_rename = f2.renamed_from.is_some();
             if let Some(slot) = v1_matched.get_mut(idx) {
                 *slot = true;
             }
@@ -1318,6 +1402,11 @@ fn diff_field_list<'a, A: Allocator + Copy>(
 impl<A: Allocator + Copy> AutoPlan<A> {
     /// Check the sealed operation digest before executing this plan.
     pub fn verify(&self, alloc: A) -> Result<(), StateError> {
+        // Each field costs at least two hash steps. A matched pair emits at most
+        // two operations (copy + widen), an unmatched field at most one.
+        if self.ops.len() > MAX_SCHEMA_WALK {
+            return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
+        }
         // No selector exists for nested variant programs. Reject them before hashing.
         for op in self.ops.as_slice() {
             let AutoOp::EnumPreserve { path, variant_ops } = op else {

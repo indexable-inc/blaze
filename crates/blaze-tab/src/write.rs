@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Map, Step, Value};
-use blaze_own::{Alloc, BTreeSet, Int as _, String, Vec};
+use blaze_own::{Alloc, BTreeMap, Int as _, String, Vec, btree::Entry};
 
 use crate::{Limits, append_path_step, is_bare_key, is_bare_value};
 
@@ -138,6 +138,11 @@ pub fn write_with<'a, A: Allocator>(
     Ok(out)
 }
 
+struct Columns<'v, 'a, A: Allocator> {
+    positions: BTreeMap<&'v str, usize, Alloc<'a>>,
+    cells: Vec<(&'v str, Option<&'v Value<A>>), Alloc<'a>>,
+}
+
 enum WriteFrame<'v, 'a, A: Allocator> {
     List {
         items: &'v [Value<A>],
@@ -149,7 +154,7 @@ enum WriteFrame<'v, 'a, A: Allocator> {
     },
     Table {
         items: &'v [Value<A>],
-        cols: Vec<&'v str, Alloc<'a>>,
+        cols: Columns<'v, 'a, A>,
         row: usize,
         col: usize,
         in_row: bool,
@@ -198,7 +203,7 @@ pub fn write_into<'a, A: Allocator>(
                             });
                         }
                         out.push_str("[[");
-                        for (i, &col) in cols.iter().enumerate() {
+                        for (i, &(col, _)) in cols.cells.iter().enumerate() {
                             if i > 0 {
                                 out.push(' ');
                             }
@@ -287,7 +292,13 @@ pub fn write_into<'a, A: Allocator>(
             WriteFrame::Table { items, cols, row, col, in_row } => {
                 if !*in_row {
                     let row_idx = *row;
-                    if row_idx < items.len() {
+                    if let Some(map) = (*items).get(row_idx).and_then(Value::as_map) {
+                        // Charge comparisons to present keys. Looking up every absent
+                        // header in every row can rescan long common prefixes.
+                        for (key, value) in map.iter() {
+                            let index = cols.positions[key];
+                            cols.cells[index].1 = Some(value);
+                        }
                         match options.style {
                             Style::Compact => {
                                 if row_idx > 0 {
@@ -307,12 +318,13 @@ pub fn write_into<'a, A: Allocator>(
                     }
                 } else {
                     let col_idx = *col;
-                    if let Some(&col_name) = cols.get(col_idx) {
+                    if let Some((_, cell)) = cols.cells.get_mut(col_idx) {
                         *col += 1;
                         if col_idx > 0 {
                             out.push(' ');
                         }
-                        match items.get(*row).and_then(Value::as_map).and_then(|m| m.get(col_name)) {
+                        // Consuming each slot leaves it empty for the next row.
+                        match cell.take() {
                             Some(cell) => pending = Some(cell),
                             None => out.push('_'),
                         }
@@ -339,7 +351,7 @@ fn detect_table<'v, 'a, A: Allocator>(
     options: WriteOptions,
     alloc: Alloc<'a>,
     tables: &mut TableSizes,
-) -> Option<Vec<&'v str, Alloc<'a>>> {
+) -> Option<Columns<'v, 'a, A>> {
     let min_coverage_pct = match options.tables {
         TableMode::Off => return None,
         TableMode::HomogeneousOnly => 100u8,
@@ -349,8 +361,7 @@ fn detect_table<'v, 'a, A: Allocator>(
         return None;
     }
 
-    let mut seen: BTreeSet<&'v str, Alloc<'a>> = BTreeSet::new_in(alloc);
-    let mut cols_insertion: Vec<&'v str, Alloc<'a>> = Vec::new_in(alloc);
+    let mut positions = BTreeMap::new_in(alloc);
     let mut total_present: usize = 0;
     let mut copied_keys = tables.copied_keys;
     let mut min_bytes = tables.min_bytes;
@@ -360,16 +371,15 @@ fn detect_table<'v, 'a, A: Allocator>(
         total_present = total_present.checked_add(map.len())?;
         for (k, _) in map.iter() {
             copied_keys = copied_keys.checked_add(k.len())?;
-            if seen.insert(k) {
+            let next = positions.len();
+            if let Entry::Vacant(entry) = positions.entry(k) {
+                entry.insert(next);
                 min_bytes = min_bytes.checked_add(k.len())?;
-                if options.keys == KeyOrder::Insertion {
-                    cols_insertion.push(k);
-                }
             }
         }
     }
 
-    let col_count = seen.len();
+    let col_count = positions.len();
     if col_count == 0 {
         return None;
     }
@@ -403,16 +413,15 @@ fn detect_table<'v, 'a, A: Allocator>(
     }
     *tables = TableSizes { copied_keys, min_bytes };
 
-    match options.keys {
-        KeyOrder::Sorted => {
-            let mut cols = Vec::with_capacity_in(col_count, alloc);
-            for &k in seen.iter() {
-                cols.push(k);
-            }
-            Some(cols)
+    let mut cells = Vec::with_capacity_in(col_count, alloc);
+    cells.resize_with(col_count, || ("", None));
+    for (sorted, (&name, position)) in positions.iter_mut().enumerate() {
+        if options.keys == KeyOrder::Sorted {
+            *position = sorted;
         }
-        KeyOrder::Insertion => Some(cols_insertion),
+        cells[*position].0 = name;
     }
+    Some(Columns { positions, cells })
 }
 
 pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
@@ -446,7 +455,7 @@ fn format_write_path<'v, 'a, A: Allocator>(
                 if *in_row {
                     append_path_step(&mut out, Step::Index(*row));
                     if *col > 0 {
-                        if let Some(&col_name) = cols.get(*col - 1) {
+                        if let Some(&(col_name, _)) = cols.cells.get(*col - 1) {
                             append_path_step(&mut out, Step::Key(col_name));
                         }
                     }

@@ -12,6 +12,7 @@ use core::fmt;
 use blaze_own::{String, Vec};
 
 use crate::{Map, Step, Value, path::write_step};
+use crate::map::{INITIAL_ITEMS, MapBuilder};
 
 /// The order a walk visits a map's entries in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -170,7 +171,7 @@ impl<'v, A: Allocator, S: Allocator + Clone> Iterator for Walk<'v, A, S> {
 enum Open<A: Allocator> {
     List(Vec<Value<A>, A>),
     /// A map and the key whose value is due, if one is.
-    Map(Map<A>, Option<String<A>>),
+    Map(MapBuilder<A>, Option<String<A>>),
 }
 
 enum Root<A: Allocator> {
@@ -235,14 +236,14 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
 
     pub fn start_list(&mut self, capacity: usize) {
         if self.value_due() {
-            let list = Vec::try_with_capacity_in(capacity, self.alloc.clone());
+            let list = Vec::try_with_capacity_in(capacity.min(INITIAL_ITEMS), self.alloc.clone());
             self.start(list.map(Open::List));
         }
     }
 
     pub fn start_map(&mut self, capacity: usize) {
         if self.value_due() {
-            let map = Map::try_with_capacity_in(capacity, self.alloc.clone());
+            let map = MapBuilder::new(capacity, self.alloc.clone());
             self.start(map.map(|map| Open::Map(map, None)));
         }
     }
@@ -306,7 +307,13 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
         }
         let value = match self.open.pop() {
             Some(Open::List(list)) => Value::List(list),
-            Some(Open::Map(map, None)) => Value::Map(map),
+            Some(Open::Map(map, None)) => match map.finish() {
+                Ok(map) => Value::Map(map),
+                Err(_) => {
+                    self.root = Root::AllocFailed;
+                    return;
+                }
+            },
             Some(Open::Map(_, Some(_))) | None => {
                 self.root = Root::Invalid;
                 return;

@@ -625,7 +625,13 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
         let remaining = self.limits.most_out.saturating_sub(self.out_total);
         let mut words = u64::from(self.block_max);
         if !self.plant.has(Bzip2Plant::OutputUnbounded) {
-            words = words.min(remaining.saturating_add(remaining / 4));
+            let budget = remaining.saturating_add(remaining / 4);
+            // append uses the accessible prefix as its budget, including on reused blocks.
+            // A budget wider than usize already covers every possible slot.
+            if let Ok(limit) = usize::try_from(budget) {
+                self.tt.truncate(limit);
+            }
+            words = words.min(budget);
         }
         let need = usize::try_from(words).map_err(|_| Why::BlockOver { most: self.block_max, run: 1 })?;
         if self.tt.len() < need {

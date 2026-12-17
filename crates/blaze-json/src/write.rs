@@ -344,11 +344,11 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
         }
         let in_map = self.stack.top() == Some(true);
         let after_key = self.due == Due::AfterKey;
-        match (key, in_map, after_key) {
-            (true, true, false) => {}
-            (true, _, _) => return Err(self.refuse(StreamWhat::KeyHere)),
-            (false, true, false) => return Err(self.refuse(StreamWhat::ValueWithoutKey)),
-            (false, _, _) => {}
+        if key && (!in_map || after_key) {
+            return Err(self.refuse(StreamWhat::KeyHere));
+        }
+        if !key && in_map && !after_key {
+            return Err(self.refuse(StreamWhat::ValueWithoutKey));
         }
         if self.due == Due::Next {
             self.out.push(',');

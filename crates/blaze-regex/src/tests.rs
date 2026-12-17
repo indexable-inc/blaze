@@ -652,3 +652,64 @@ fn named_captures_full_match_and_non_regular_rejections() {
     let bad = Regex::compile(r"(?<1bad>a)", lim, a).expect_err("invalid capture name");
     assert_eq!(bad.kind, RegexErrorKind::InvalidCaptureName);
 }
+
+#[test]
+fn compile_work_tracks_emitted_states() {
+    let h = heap();
+    let a = h.alloc();
+    let limits = RegexLimits { most_repeat: 1_000_000, most_states: 4, ..RegexLimits::USUAL };
+    for pattern in [
+        "(?:(?:){1000000}){1000000}",
+        "(?:){999999,1000000}",
+        "(?:){1000000,}",
+        "(?:(?:a{1000000}){1000000}){0}",
+    ] {
+        let re = Regex::compile(pattern, limits, a).expect("empty body");
+        assert!(re.is_full_match("", 100, a).expect("empty"));
+    }
+    let re = Regex::compile("(?:a{0}b{1}){1}", limits, a).expect("identity repeats");
+    assert_eq!(re.state_count(), 4);
+    assert!(re.is_full_match("b", 100, a).expect("literal"));
+    assert!(matches!(
+        Regex::compile("(?:a{1000000}){1000000}", limits, a),
+        Err(RegexError { kind: RegexErrorKind::TooManyStates { limit: 4 }, .. })
+    ));
+}
+
+#[test]
+fn repeated_search_reuses_failed_suffixes_without_losing_winners() {
+    let h = heap();
+    let a = h.alloc();
+    let text = repeat_char('a', 2048, a);
+    let re = Regex::compile("a*b|(a)", RegexLimits::USUAL, a).expect("compile");
+    let steps = 100_000;
+    assert_eq!(re.find_all(text.as_str(), steps, a).expect("all").len(), 2048);
+    assert_eq!(re.split(text.as_str(), steps, a).expect("split").len(), 2049);
+    let out = re.replace_all(text.as_str(), "$1", steps, a).expect("replace");
+    assert_eq!(out.as_str(), text.as_str());
+    let out = re.replace_all("aaaabaaabaaa", "<$1>", steps, a).expect("later winners");
+    assert_eq!(out.as_str(), "<><><a><a><a>");
+    let re = Regex::compile("(?:ab)*z|.", RegexLimits::USUAL, a).expect("periodic");
+    assert_eq!(re.find_all("ababababab", steps, a).expect("all").len(), 10);
+}
+
+#[test]
+fn irregular_failed_suffixes_report_effective_scan_limit() {
+    let h = heap();
+    let a = h.alloc();
+    let re = Regex::compile(".*z|.", RegexLimits::USUAL, a).expect("compile");
+    // Alternating UTF-8 widths prevent the failed offsets from forming one run.
+    let mut text = OwnString::new_in(a);
+    for _ in 0..512 {
+        text.push_str("aé");
+    }
+    let text = text.as_str();
+    let limit = 32 * (text.len() + 1) * re.state_count();
+    let expected = RegexErrorKind::StepLimitExceeded { steps: limit, limit };
+    assert_eq!(re.find_all(text, usize::MAX, a).expect_err("scan ceiling").kind, expected);
+    assert_eq!(re.split(text, usize::MAX, a).expect_err("scan ceiling").kind, expected);
+    let err = re.replace_all(text, "x", usize::MAX, a).expect_err("scan ceiling");
+    assert_eq!(err.kind, expected);
+    let err = re.find_all(text, 7, a).expect_err("caller budget");
+    assert_eq!(err.kind, RegexErrorKind::StepLimitExceeded { steps: 7, limit: 7 });
+}

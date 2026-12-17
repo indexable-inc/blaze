@@ -8,6 +8,7 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_own::Vec;
 
+use crate::ident::{Long, with_long_components};
 use crate::{Cursor, Error, Ident, Limits, Part, Prerelease, Version, What};
 
 /// A comparator's operator.
@@ -104,7 +105,14 @@ impl<A: Allocator> VersionReq<A> {
     /// does not admit `1.3.0-alpha`, `>=1.2.0-alpha, <2` admits `1.2.0-beta` but not
     /// `1.3.0-beta`).
     pub fn matches<B: Allocator>(&self, version: &Version<B>) -> bool {
-        if !self.comparators.iter().all(|c| c.matches_ignoring_pre_rule(version)) {
+        let all = |long: &[Long]| self.comparators.iter().all(|c| c.matches_indexed(version, long));
+        let pre = version.pre.as_str();
+        let matched = if self.comparators.len() > 1 && pre.len() > crate::INLINE {
+            with_long_components(pre, all)
+        } else {
+            all(&[])
+        };
+        if !matched {
             return false;
         }
         version.pre.is_empty() || self.comparators.iter().any(|c| c.admits_pre_of(version))
@@ -185,14 +193,18 @@ fn comparator<A: Allocator>(cursor: &mut Cursor<'_>, alloc: A) -> Result<Compara
 impl<A: Allocator> Comparator<A> {
     /// Whether `version` satisfies this comparator, before the pre-release rule.
     pub fn matches_ignoring_pre_rule<B: Allocator>(&self, v: &Version<B>) -> bool {
+        self.matches_indexed(v, &[])
+    }
+
+    fn matches_indexed<B: Allocator>(&self, v: &Version<B>, long: &[Long]) -> bool {
         match self.op {
             Op::Exact | Op::Wildcard => self.exact(v),
-            Op::Greater => self.greater(v),
-            Op::GreaterEq => self.exact(v) || self.greater(v),
-            Op::Less => self.less(v),
-            Op::LessEq => self.exact(v) || self.less(v),
-            Op::Tilde => self.tilde(v),
-            Op::Caret => self.caret(v),
+            Op::Greater => self.greater(v, long),
+            Op::GreaterEq => self.exact(v) || self.greater(v, long),
+            Op::Less => self.less(v, long),
+            Op::LessEq => self.exact(v) || self.less(v, long),
+            Op::Tilde => self.tilde(v, long),
+            Op::Caret => self.caret(v, long),
         }
     }
 
@@ -204,14 +216,14 @@ impl<A: Allocator> Comparator<A> {
             && !self.pre.is_empty()
     }
 
-    fn pre_cmp<B: Allocator>(&self, v: &Version<B>) -> core::cmp::Ordering {
+    fn pre_cmp<B: Allocator>(&self, v: &Version<B>, long: &[Long]) -> core::cmp::Ordering {
         // Both orders treat the empty pre-release as the greatest; compare by text across
         // allocators.
         match (v.pre.is_empty(), self.pre.is_empty()) {
             (true, true) => core::cmp::Ordering::Equal,
             (true, false) => core::cmp::Ordering::Greater,
             (false, true) => core::cmp::Ordering::Less,
-            (false, false) => crate::ident::cmp_pre_text(v.pre.as_str(), self.pre.as_str()),
+            (false, false) => crate::ident::cmp_pre_text(v.pre.as_str(), self.pre.as_str(), long),
         }
     }
 
@@ -222,7 +234,7 @@ impl<A: Allocator> Comparator<A> {
             && v.pre.as_str() == self.pre.as_str()
     }
 
-    fn greater<B: Allocator>(&self, v: &Version<B>) -> bool {
+    fn greater<B: Allocator>(&self, v: &Version<B>, long: &[Long]) -> bool {
         if v.major != self.major {
             return v.major > self.major;
         }
@@ -234,10 +246,10 @@ impl<A: Allocator> Comparator<A> {
         if v.patch != patch {
             return v.patch > patch;
         }
-        self.pre_cmp(v).is_gt()
+        self.pre_cmp(v, long).is_gt()
     }
 
-    fn less<B: Allocator>(&self, v: &Version<B>) -> bool {
+    fn less<B: Allocator>(&self, v: &Version<B>, long: &[Long]) -> bool {
         if v.major != self.major {
             return v.major < self.major;
         }
@@ -249,10 +261,10 @@ impl<A: Allocator> Comparator<A> {
         if v.patch != patch {
             return v.patch < patch;
         }
-        self.pre_cmp(v).is_lt()
+        self.pre_cmp(v, long).is_lt()
     }
 
-    fn tilde<B: Allocator>(&self, v: &Version<B>) -> bool {
+    fn tilde<B: Allocator>(&self, v: &Version<B>, long: &[Long]) -> bool {
         if v.major != self.major {
             return false;
         }
@@ -264,10 +276,10 @@ impl<A: Allocator> Comparator<A> {
                 return v.patch > patch;
             }
         }
-        self.pre_cmp(v).is_ge()
+        self.pre_cmp(v, long).is_ge()
     }
 
-    fn caret<B: Allocator>(&self, v: &Version<B>) -> bool {
+    fn caret<B: Allocator>(&self, v: &Version<B>, long: &[Long]) -> bool {
         if v.major != self.major {
             return false;
         }
@@ -295,7 +307,7 @@ impl<A: Allocator> Comparator<A> {
         } else if v.minor != minor || v.patch != patch {
             return false;
         }
-        self.pre_cmp(v).is_ge()
+        self.pre_cmp(v, long).is_ge()
     }
 }
 
@@ -377,8 +389,11 @@ impl<A: Allocator> fmt::Display for Comparator<A> {
                     f.write_str(".*")?;
                 }
             }
-            (None, _) if self.op == Op::Wildcard => f.write_str(".*")?,
-            (None, _) => {}
+            (None, None | Some(_)) => {
+                if self.op == Op::Wildcard {
+                    f.write_str(".*")?;
+                }
+            }
         }
         Ok(())
     }

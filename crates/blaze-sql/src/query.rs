@@ -14,8 +14,10 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Allocator;
+use core::fmt;
 
 use crate::ast::{CallArgs, Expr, Name, ResultColumn, Span};
+use crate::parse::MAX_DEPTH;
 
 /// One statement of a script.
 #[derive(Debug)]
@@ -27,7 +29,6 @@ pub enum Statement<'s, A: Allocator> {
 }
 
 /// `[with ..] body [order by ..] [limit ..] [offset ..]`.
-#[derive(Debug)]
 pub struct Query<'s, A: Allocator> {
     pub with: Option<With<'s, A>>,
     pub body: SetExpr<'s, A>,
@@ -53,7 +54,6 @@ pub struct Cte<'s, A: Allocator> {
 }
 
 /// A `select`, a parenthesized query, or a set operation of two.
-#[derive(Debug)]
 pub enum SetExpr<'s, A: Allocator> {
     Core(Box<Core<'s, A>, A>),
     Nested(Box<Query<'s, A>, A>),
@@ -110,7 +110,6 @@ pub enum FromItem<'s, A: Allocator> {
     Join(Box<Join<'s, A>, A>),
 }
 
-#[derive(Debug)]
 pub struct Join<'s, A: Allocator> {
     pub kind: JoinKind,
     pub left: FromItem<'s, A>,
@@ -118,6 +117,100 @@ pub struct Join<'s, A: Allocator> {
     pub constraint: Constraint<'s, A>,
     /// The join's keyword, for errors.
     pub span: Span,
+}
+
+// Public constructors can bypass the parser. Check all paths back into query
+// formatting, including paths that alternate between CTEs, sets and joins.
+// Expr's formatter summarizes analytic expressions without following them.
+impl<A: Allocator> Query<'_, A> {
+    fn fits_debug(&self, depth: u32) -> bool {
+        depth < MAX_DEPTH
+            && self.with.as_ref().is_none_or(|with| {
+                with.ctes.iter().all(|cte| cte.query.fits_debug(depth + 1))
+            })
+            && self.body.fits_debug(depth + 1)
+    }
+}
+
+impl<A: Allocator> SetExpr<'_, A> {
+    fn fits_debug(&self, depth: u32) -> bool {
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        match self {
+            Self::Core(core) => core.from.iter().all(|item| item.fits_debug(depth + 1)),
+            Self::Nested(query) => query.fits_debug(depth + 1),
+            Self::SetOp { left, right, .. } => {
+                left.fits_debug(depth + 1) && right.fits_debug(depth + 1)
+            }
+        }
+    }
+}
+
+impl<A: Allocator> FromItem<'_, A> {
+    fn fits_debug(&self, depth: u32) -> bool {
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        match self {
+            Self::Table { .. } | Self::Function { .. } => true,
+            Self::Subquery { query, .. } => query.fits_debug(depth + 1),
+            Self::Join(join) => {
+                join.left.fits_debug(depth + 1) && join.right.fits_debug(depth + 1)
+            }
+        }
+    }
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for Query<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("Query");
+        if !self.fits_debug(0) {
+            return out.field("span", &self.span).finish_non_exhaustive();
+        }
+        out.field("with", &self.with)
+            .field("body", &self.body)
+            .field("order_by", &self.order_by)
+            .field("limit", &self.limit)
+            .field("offset", &self.offset)
+            .field("span", &self.span)
+            .finish()
+    }
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for SetExpr<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.fits_debug(0) {
+            return f.write_str("SetExpr(..)");
+        }
+        match self {
+            Self::Core(core) => f.debug_tuple("Core").field(core).finish(),
+            Self::Nested(query) => f.debug_tuple("Nested").field(query).finish(),
+            Self::SetOp { op, all, by_name, left, right } => f
+                .debug_struct("SetOp")
+                .field("op", op)
+                .field("all", all)
+                .field("by_name", by_name)
+                .field("left", left)
+                .field("right", right)
+                .finish(),
+        }
+    }
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for Join<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("Join");
+        if !self.left.fits_debug(1) || !self.right.fits_debug(1) {
+            return out.field("span", &self.span).finish_non_exhaustive();
+        }
+        out.field("kind", &self.kind)
+            .field("left", &self.left)
+            .field("right", &self.right)
+            .field("constraint", &self.constraint)
+            .field("span", &self.span)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

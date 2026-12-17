@@ -80,12 +80,12 @@ fn field_table<A: Allocator>(
     child: Option<usize>,
 ) -> usize {
     let name = b.string(name);
-    let (tag, ty) = match leaf {
-        Some((scalar, _)) => type_table(b, scalar),
-        None => (ty::LIST, empty(b)),
+    let ((tag, ty), dictionary_id) = match leaf {
+        Some((scalar, id)) => (type_table(b, scalar), id),
+        None => ((ty::LIST, empty(b)), None),
     };
-    let dictionary = match leaf {
-        Some((_, Some(id))) => {
+    let dictionary = match dictionary_id {
+        Some(id) => {
             let mut index = b.start();
             b.i32(&mut index, 0, 32);
             b.bool(&mut index, 1, false);
@@ -96,7 +96,7 @@ fn field_table<A: Allocator>(
             b.bool(&mut t, 2, false);
             Some(b.end(t))
         }
-        Some((_, None)) | None => None,
+        None => None,
     };
     let children = match child {
         Some(it) => b.offsets(&[it]),
@@ -354,8 +354,10 @@ fn record_message<A: Allocator + Clone>(
     alloc: &A,
 ) -> Result<Block, IpcError> {
     let mut body = Body::new(alloc);
+    // Both callers collect dictionary keys in schema order.
+    let mut keys = keys.iter().peekable();
     for (at, column) in batch.columns().iter().enumerate() {
-        let own = keys.iter().find(|it| it.0 == at).map(|it| it.1.as_slice());
+        let own = keys.next_if(|it| it.0 == at).map(|it| it.1.as_slice());
         body.column(column, own, at)?;
     }
     message(out, header::RECORD, &body.bytes, alloc, |b| record_table(b, batch.num_rows(), &body))

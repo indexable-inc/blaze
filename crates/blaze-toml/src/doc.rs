@@ -74,6 +74,12 @@ pub(crate) struct Text {
 
 impl Text {
     pub(crate) const EMPTY: Text = Text { at: 0, len: 0, arena: false };
+
+    fn resolve<'a>(self, source: &'a str, arena: &'a str) -> &'a str {
+        let text = if self.arena { arena } else { source };
+        let start = widen(self.at);
+        &text[start..start + widen(self.len)]
+    }
 }
 
 /// A byte range of the source.
@@ -110,6 +116,7 @@ blaze_own::soa! {
         pub(crate) payload: u64 => payloads / payloads_mut,
         pub(crate) first_child: u32 => first_children / first_children_mut,
         pub(crate) last_child: u32 => last_children / last_children_mut,
+        pub(crate) child_count: u32 => child_counts / child_counts_mut,
         pub(crate) next_sibling: u32 => next_siblings / next_siblings_mut,
     }
 }
@@ -200,6 +207,8 @@ pub struct Document<'t, 'id> {
     pub(crate) nodes: Nodes<'id>,
     pub(crate) arena: CompactString,
     pub(crate) datetimes: CompactVec<Datetime>,
+    /// Keyed nodes in sorted runs, largest first, one run for each set bit of the length.
+    pub(crate) index: CompactVec<u32>,
 }
 
 impl<'t, 'id> Document<'t, 'id> {
@@ -222,32 +231,51 @@ impl<'t, 'id> Document<'t, 'id> {
         self.nodes.len() <= 1
     }
 
-    /// Frees the document's node columns, string arena, and datetimes in `alloc`.
+    /// Frees the document's node columns, key index, string arena, and datetimes in `alloc`.
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let Document { text: _, nodes, arena, datetimes } = self;
+        let Document { text: _, nodes, arena, datetimes, index } = self;
         let erased = Erased::new(alloc.alloc());
         let handle = erased.handle();
+        let _index = LinearGuard::new(index, move |v| v.drop_with(handle));
         let _datetimes = LinearGuard::new(datetimes, move |v| v.drop_with(handle));
         let _arena = LinearGuard::new(arena, move |s| s.drop_with(handle));
         nodes.free(alloc);
     }
 
     pub(crate) fn text_of(&self, text: Text) -> &str {
-        let range = widen(text.at)..widen(text.at) + widen(text.len);
-        match text.arena {
-            true => &self.arena.as_str()[range],
-            false => &self.text[range],
-        }
+        text.resolve(self.text, self.arena.as_str())
     }
 
+    fn order<'a>(nodes: &'a Nodes<'id>, source: &'a str, arena: &'a str, id: u32) -> (u32, usize, &'a str) {
+        let key = nodes.keys()[widen(id)].resolve(source, arena);
+        (nodes.parents()[widen(id)], key.len(), key)
+    }
+
+    pub(crate) fn sort_new_run(&mut self) {
+        // A binary carry combines only the trailing runs. Each ID participates
+        // at most once per size, and document sibling order never changes.
+        let end = self.index.len();
+        let start = end & (end - 1);
+        let nodes = &self.nodes;
+        let source = self.text;
+        let arena = self.arena.as_str();
+        self.index.as_mut_slice()[start..].sort_unstable_by_key(|&id| Self::order(nodes, source, arena, id));
+    }
+
+    /// Share the parser's duplicate index with readers and batches of edits.
     pub(crate) fn child(&self, parent: u32, key: &str) -> Option<u32> {
-        let mut at = self.nodes.first_children()[widen(parent)];
-        while at != NONE {
-            if self.text_of(self.nodes.keys()[widen(at)]) == key {
-                return Some(at);
+        let wanted = (parent, key.len(), key);
+        let ids = self.index.as_slice();
+        let mut end = ids.len();
+        while end != 0 {
+            let start = end & (end - 1);
+            let run = &ids[start..end];
+            let slot = run.binary_search_by_key(&wanted, |&id| Self::order(&self.nodes, self.text, self.arena.as_str(), id));
+            if let Ok(i) = slot {
+                return Some(run[i]);
             }
-            at = self.nodes.next_siblings()[widen(at)];
+            end = start;
         }
         None
     }
@@ -366,7 +394,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
 
     /// How many entries or elements.
     pub fn len(&self) -> usize {
-        self.children().count()
+        widen(self.doc.nodes.child_counts()[self.i()])
     }
 
     pub fn is_empty(&self) -> bool {
@@ -376,6 +404,10 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     /// The element `index` of an array.
     pub fn at(&self, index: usize) -> Option<Item<'d, 't, 'id>> {
         match self.kind() {
+            Kind::Array if index >= self.len() => None,
+            Kind::Array if index + 1 == self.len() => {
+                Some(Item { doc: self.doc, id: self.doc.nodes.last_children()[self.i()] })
+            }
             Kind::Array => self.children().nth(index),
             Kind::Datetime | Kind::Table | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }

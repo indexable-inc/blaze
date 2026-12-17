@@ -322,6 +322,26 @@ pub fn encode<A: Allocator>(value: ValueRef<'_>, out: &mut Vec<u8, A>) -> Result
     Ok(())
 }
 
+/// Payload bytes excluding the length word. No payload is copied for sizing.
+pub(crate) fn body_len(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Null => 0,
+        ValueRef::Boolean(_) => 1,
+        ValueRef::Integer(_) | ValueRef::Real(_) => WIDE,
+        ValueRef::Text(text) => text.len(),
+        ValueRef::Blob(bytes) => bytes.len(),
+    }
+}
+
+pub(crate) fn array_len(items: &[ValueRef<'_>]) -> usize {
+    let header_words = if items.is_empty() { 3 } else { 5 };
+    let minimum = items.len().saturating_add(header_words).saturating_mul(INT32_BYTES);
+    if minimum > MESSAGE_MOST {
+        return minimum;
+    }
+    items.iter().fold(minimum, |len, &item| len.saturating_add(body_len(item)))
+}
+
 /// Writes a one-dimensional array of `storage` holding `items` (nulls allowed), with its
 /// `int32` length first, as a bind parameter.
 #[blaze::pure]
@@ -332,18 +352,12 @@ pub fn encode_array<A: Allocator>(
     items: &[ValueRef<'_>],
     out: &mut Vec<u8, A>,
 ) -> Result<(), EncodeError> {
-    let length_at = out.len();
-    put_i32(out, 0);
-    let start = out.len();
+    let len = array_len(items);
+    put_len(out, len)?;
     let has_null = items.iter().any(|it| matches!(it, ValueRef::Null));
-    // Each element takes at least its `int32` length.
-    let too_many = EncodeError::TooLong { len: items.len().saturating_mul(INT32_BYTES) };
-    if items.len() > MESSAGE_MOST / INT32_BYTES {
-        return Err(too_many);
-    }
     // At most `MESSAGE_MOST / INT32_BYTES`, checked above, so this refuses nothing more.
     let Ok(count) = i32::try_from(items.len()) else {
-        return Err(too_many);
+        return Err(EncodeError::TooLong { len });
     };
     put_i32(out, i32::from(!items.is_empty()));
     put_i32(out, i32::from(has_null));
@@ -358,19 +372,6 @@ pub fn encode_array<A: Allocator>(
             return Err(EncodeError::ElementStorage { index, expected: storage, got });
         }
         encode(*item, out)?;
-        let len = out.len().saturating_sub(start);
-        if len > MESSAGE_MOST {
-            return Err(EncodeError::TooLong { len });
-        }
-    }
-    let len = out.len().saturating_sub(start);
-    // Checked against `MESSAGE_MOST` after each element, below `i32::MAX`, so this refuses
-    // nothing more.
-    let Ok(field) = i32::try_from(len) else {
-        return Err(EncodeError::TooLong { len });
-    };
-    if let Some(slot) = out.get_mut(length_at..start) {
-        slot.copy_from_slice(&field.to_be_bytes());
     }
     Ok(())
 }
@@ -479,6 +480,10 @@ pub fn decode_array(storage: Storage, bytes: &[u8]) -> Result<Elements<'_>, Valu
         }
         dimensions => return Err(ValueError::Dimensions { dimensions }),
     };
+    // Do not expose an impossible count to left() or size_hint().
+    if blaze_int::idx(left) > rest.len() / INT32_BYTES {
+        return Err(ValueError::Truncated { field: "array's elements" });
+    }
     Ok(Elements { storage, rest, left, index: 0, nulls: flag == 1 })
 }
 

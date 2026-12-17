@@ -54,6 +54,11 @@ fn patterns_match_as_glob_s_do() {
         ("**/", "a/b", true),
         ("a/**", "a/xyz", true),
         ("**/b", "a/c", false),
+        ("**/a/**/b/**/c", "α/a/β/b/γ/c", true),
+        ("**/a/**/b/**/c", "α/a/β/b/γc", false),
+        ("**/a/**/b/**/c", "α/a/βb/γ/c", false),
+        ("**/a/**/b/**/c", "αa/β/b/γ/c", false),
+        ("*é*?", "xéζλ", true),
         ("é?", "éé", true),
     ];
     for &(pattern, text, want) in cases {
@@ -229,4 +234,22 @@ fn a_walk_is_glob_s() {
     for &(pattern, want) in cases {
         assert_eq!(walked(&tree, pattern), want, "{pattern}");
     }
+}
+
+#[test]
+fn separated_globstars_expand_each_directory_once_per_position() {
+    let tree = Mem::of(&["/a/a/a/b/b/c", "/a/a/a/b/b/d/", "/a/a/a/b/b/e"]);
+    assert_eq!(walked(&tree, "/**/a/**/b/**/c"), ["/a/a/a/b/b/c"]);
+    assert_eq!(walked(&tree, "/**/a/**/b/**"), ["/a/a/a/b/b", "/a/a/a/b/b/d"]);
+    assert_eq!(walked(&tree, "/**/**/a/**/**/e"), ["/a/a/a/b/b/e"]);
+    assert!(walked(&tree, "/**/a/**/b/**/missing").is_empty());
+}
+
+#[test]
+fn fixed_ends_and_single_stars_scale_with_characters() {
+    let fixed = "?".repeat(16_384);
+    let text = "é".repeat(16_384);
+    assert!(Pattern::new_in(&fixed, Global).unwrap().matches(&text));
+    let suffix = String::from("*") + &fixed;
+    assert!(Pattern::new_in(&suffix, Global).unwrap().matches(&text));
 }

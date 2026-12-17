@@ -35,8 +35,7 @@
 //! `Value`'s drop links parents through vacated child slots without allocating. So a value at
 //! any depth a reader accepts is read, written, copied and dropped in a small stack. Cloning a
 //! list or map uses the outer container's allocator for the traversal and all descendants.
-//! `==` and `Debug` still recurse (they have no allocator for a stack); they are for values a
-//! program built, not ones read from untrusted bytes.
+//! Equality and diagnostic formatting borrow the outer allocator for their iterative walks.
 //!
 //! [`value!`] builds a value from JSON-like syntax (`value!(in alloc; {"a": [1, x, null]})`),
 //! taking the allocator first as everything here does.

@@ -7,7 +7,8 @@ use core::fmt::Write as _;
 
 use blaze_own::{String as OwnString, Vec as OwnVec};
 
-use crate::{AlgebraError, ExprGraph, ExprId, Op, u32_to_usize, usize_to_u32};
+use crate::diff::collect_reachable_postorder;
+use crate::{AlgebraError, ExprGraph, ExprId, Op, filled_table, u32_to_usize, usize_to_u32};
 
 enum FmtTask {
     Node(ExprId, u8),
@@ -15,10 +16,17 @@ enum FmtTask {
 }
 
 /// Format `root` as a clean human-readable infix formula with minimal parentheses.
+/// Returns `SaturationBoundHit` if expanding shared subexpressions exceeds the
+/// repeat budget. Use [`emit_rust_fn`] for linear-size output in that case.
 pub fn format_expr<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
 ) -> Result<OwnString<A>, AlgebraError> {
+    let n = g.root_len(root)?;
+    let mut seen = filled_table(n, false, g.alloc())?;
+    // A tree never spends this budget. Charge repeated nodes, including
+    // the bytes copied for variable names, even when an operand is empty.
+    let mut charge = crate::expansion_budget(n);
     let mut out = OwnString::new_in(g.alloc());
     let mut stack: OwnVec<FmtTask, A> = OwnVec::new_in(g.alloc());
     stack.push(FmtTask::Node(root, 0));
@@ -27,6 +35,16 @@ pub fn format_expr<A: Allocator + Copy>(
             FmtTask::Str(s) => out.push_str(s),
             FmtTask::Node(id, parent_prec) => {
                 let op = g.node(id)?;
+                let visited = seen.get_mut(u32_to_usize(id.0))
+                    .ok_or(AlgebraError::InvalidExpr { expr: id, node_count: n })?;
+                if *visited {
+                    let mut cost = 1;
+                    if let Op::Var(var) = op {
+                        cost = g.var_name(var).map_or(1, |name| name.len().max(1));
+                    }
+                    charge(cost)?;
+                }
+                *visited = true;
                 let prec = op_prec(op);
                 let need_parens = prec < parent_prec;
                 if need_parens {
@@ -167,21 +185,16 @@ fn emit_ssa_body<A: Allocator + Copy>(
     roots: &[ExprId],
     as_array: bool,
 ) -> Result<OwnString<A>, AlgebraError> {
-    let n = g.len();
+    let mut n = 0;
     for &root in roots {
-        if u32_to_usize(root.0) >= n {
-            return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
-        }
+        n = n.max(g.root_len(root)?);
     }
     // Topological post-order walk across ALL roots (guarantees every child precedes its parent
     // and every node shared across multiple outputs is emitted exactly once).
-    let mut visited: OwnVec<bool, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        visited.push(false);
-    }
+    let mut visited = filled_table(n, false, g.alloc())?;
     let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
     for &root in roots {
-        collect_postorder(g, root, &mut visited, &mut order)?;
+        collect_reachable_postorder(g, root, &mut visited, &mut order)?;
     }
 
     let mut out = OwnString::new_in(g.alloc());
@@ -304,50 +317,4 @@ fn emit_ssa_body<A: Allocator + Copy>(
     }
     out.push_str("}\n");
     Ok(out)
-}
-
-fn collect_postorder<A: Allocator + Copy>(
-    g: &ExprGraph<A>,
-    root: ExprId,
-    visited: &mut OwnVec<bool, A>,
-    order: &mut OwnVec<ExprId, A>,
-) -> Result<(), AlgebraError> {
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, false));
-    while let Some((id, expanded)) = stack.pop() {
-        let idx = u32_to_usize(id.0);
-        if expanded {
-            order.push(id);
-            continue;
-        }
-        if visited.get(idx).copied().unwrap_or(true) {
-            continue;
-        }
-        if let Some(slot) = visited.get_mut(idx) {
-            *slot = true;
-        }
-        stack.push((id, true));
-        match g.node(id)? {
-            Op::Const(_) | Op::Var(_) => {}
-            Op::Neg(a)
-            | Op::Sin(a)
-            | Op::Cos(a)
-            | Op::Tan(a)
-            | Op::Exp(a)
-            | Op::Ln(a)
-            | Op::Sqrt(a)
-            | Op::Tanh(a)
-            | Op::Abs(a) => stack.push((a, false)),
-            Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
-                stack.push((b, false));
-                stack.push((a, false));
-            }
-            Op::Select(c, t, e) | Op::Fma(c, t, e) => {
-                stack.push((e, false));
-                stack.push((t, false));
-                stack.push((c, false));
-            }
-        }
-    }
-    Ok(())
 }

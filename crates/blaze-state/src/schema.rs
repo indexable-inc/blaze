@@ -123,46 +123,204 @@ pub enum TypeDesc<A: Allocator> {
     EcsWorld { components: OwnVec<SchemaDesc<A>, A> },
 }
 
-impl<A: Allocator + Clone> Clone for TypeDesc<A> {
-    fn clone(&self) -> Self {
+impl<A: Allocator> TypeDesc<A> {
+    // Every non-leaf owns storage. Borrow its allocator for the traversal stack,
+    // keeping equality and diagnostics available even when A cannot be cloned.
+    fn walk_allocator(&self) -> Option<&A> {
         match self {
-            TypeDesc::Prim(p) => TypeDesc::Prim(*p),
-            TypeDesc::Option(inner) => TypeDesc::Option(inner.clone()),
-            TypeDesc::List(inner) => TypeDesc::List(inner.clone()),
-            TypeDesc::Map { key, value } => TypeDesc::Map { key: *key, value: value.clone() },
-            TypeDesc::Struct(s) => TypeDesc::Struct(s.clone()),
-            TypeDesc::Enum(e) => TypeDesc::Enum(e.clone()),
-            TypeDesc::EcsWorld { components } => {
-                TypeDesc::EcsWorld { components: components.clone() }
+            Self::Prim(_) => None,
+            Self::Option(b) | Self::List(b) | Self::Map { value: b, .. } => Some(OwnBox::allocator(b)),
+            Self::Struct(s) => Some(s.fields.allocator()),
+            Self::Enum(e) => Some(e.variants.allocator()),
+            Self::EcsWorld { components } => Some(components.allocator()),
+        }
+    }
+}
+
+impl<A: Allocator + Clone> TypeDesc<A> {
+    // Build one level at a time. Only take references into a destination vector
+    // after all its entries are in place, so the queued slots never move.
+    fn clone_fields(fields: &OwnVec<FieldDesc<A>, A>) -> OwnVec<FieldDesc<A>, A> {
+        let mut out = OwnVec::with_capacity_in(fields.len(), fields.allocator().clone());
+        for field in fields.as_slice() {
+            out.push(FieldDesc {
+                id: field.id,
+                name: field.name.clone(),
+                ty: Self::Prim(PrimTy::Bool),
+                default: field.default.clone(),
+                renamed_from: field.renamed_from.clone(),
+            });
+        }
+        out
+    }
+
+    fn clone_schema(s: &SchemaDesc<A>) -> SchemaDesc<A> {
+        SchemaDesc {
+            name: s.name.clone(),
+            version: s.version,
+            fields: Self::clone_fields(&s.fields),
+            hash: s.hash,
+        }
+    }
+
+    fn clone_level(&self) -> Self {
+        let slot = |b: &OwnBox<Self, A>| {
+            OwnBox::new_in(Self::Prim(PrimTy::Bool), OwnBox::allocator(b).clone())
+        };
+        match self {
+            Self::Prim(p) => Self::Prim(*p),
+            Self::Option(b) => Self::Option(slot(b)),
+            Self::List(b) => Self::List(slot(b)),
+            Self::Map { key, value } => Self::Map { key: *key, value: slot(value) },
+            Self::Struct(s) => Self::Struct(Self::clone_schema(s)),
+            Self::Enum(e) => {
+                let mut variants = OwnVec::new_in(e.variants.allocator().clone());
+                for v in e.variants.as_slice() {
+                    variants.push(EnumVariantDesc {
+                        name: v.name.clone(),
+                        discriminant: v.discriminant,
+                        fields: Self::clone_fields(&v.fields),
+                    });
+                }
+                Self::Enum(EnumDesc { name: e.name.clone(), variants })
+            }
+            Self::EcsWorld { components } => {
+                let mut copied = OwnVec::new_in(components.allocator().clone());
+                for c in components.as_slice() {
+                    copied.push(Self::clone_schema(c));
+                }
+                Self::EcsWorld { components: copied }
             }
         }
     }
 }
 
+type CloneSlots<'s, 'd, A> = OwnVec<(&'s TypeDesc<A>, &'d mut TypeDesc<A>), &'s A>;
+
+fn queue_fields<'s, 'd, A: Allocator>(
+    source: &'s [FieldDesc<A>],
+    target: &'d mut [FieldDesc<A>],
+    slots: &mut CloneSlots<'s, 'd, A>,
+) {
+    for (a, b) in source.iter().zip(target) {
+        slots.push((&a.ty, &mut b.ty));
+    }
+}
+
+impl<A: Allocator + Clone> Clone for TypeDesc<A> {
+    fn clone(&self) -> Self {
+        let Some(alloc) = self.walk_allocator() else { return self.clone_level() };
+        let mut out = Self::Prim(PrimTy::Bool);
+        let mut slots = OwnVec::new_in(alloc);
+        slots.push((self, &mut out));
+        while let Some((src, dst)) = slots.pop() {
+            *dst = src.clone_level();
+            match (src, dst) {
+                (Self::Prim(_), Self::Prim(_)) => {}
+                (Self::Option(a), Self::Option(b))
+                | (Self::List(a), Self::List(b))
+                | (Self::Map { value: a, .. }, Self::Map { value: b, .. }) => {
+                    slots.push((a.as_ref(), b.as_mut()));
+                }
+                (Self::Struct(a), Self::Struct(b)) => {
+                    queue_fields(a.fields.as_slice(), b.fields.as_mut_slice(), &mut slots);
+                }
+                (Self::Enum(a), Self::Enum(b)) => {
+                    for (x, y) in a.variants.as_slice().iter().zip(b.variants.as_mut_slice()) {
+                        queue_fields(x.fields.as_slice(), y.fields.as_mut_slice(), &mut slots);
+                    }
+                }
+                (Self::EcsWorld { components: a }, Self::EcsWorld { components: b }) => {
+                    for (x, y) in a.as_slice().iter().zip(b.as_mut_slice()) {
+                        queue_fields(x.fields.as_slice(), y.fields.as_mut_slice(), &mut slots);
+                    }
+                }
+                (Self::Prim(_) | Self::Option(_) | Self::List(_) | Self::Map { .. }
+                | Self::Struct(_) | Self::Enum(_) | Self::EcsWorld { .. }, _) => {
+                    unreachable!("clone_level preserves the descriptor variant")
+                }
+            }
+        }
+        drop(slots);
+        out
+    }
+}
+
+type TypePairs<'a, A> = OwnVec<(&'a TypeDesc<A>, &'a TypeDesc<A>, usize), &'a A>;
+
+fn compare_fields<'a, A: Allocator>(
+    a: &'a [FieldDesc<A>],
+    b: &'a [FieldDesc<A>],
+    depth: usize,
+    pairs: &mut TypePairs<'a, A>,
+) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| {
+        pairs.push((&x.ty, &y.ty, depth));
+        // A depth-only probe need not traverse default values.
+        core::ptr::eq(x, y)
+            || (x.id == y.id && x.name.as_str() == y.name.as_str()
+                && x.default == y.default && x.renamed_from.as_deref() == y.renamed_from.as_deref())
+    })
+}
+
+fn compare_schema<'a, A: Allocator>(
+    a: &'a SchemaDesc<A>,
+    b: &'a SchemaDesc<A>,
+    depth: usize,
+    pairs: &mut TypePairs<'a, A>,
+) -> bool {
+    a.name.as_str() == b.name.as_str() && a.version == b.version && a.hash == b.hash
+        && compare_fields(a.fields.as_slice(), b.fields.as_slice(), depth, pairs)
+}
+
+impl<A: Allocator> TypeDesc<A> {
+    fn equal_within(&self, other: &Self, limit: usize) -> bool {
+        let Some(alloc) = self.walk_allocator() else {
+            return matches!((self, other), (Self::Prim(a), Self::Prim(b)) if a == b);
+        };
+        let mut pairs = OwnVec::new_in(alloc);
+        pairs.push((self, other, 0usize));
+        while let Some((left, right, depth)) = pairs.pop() {
+            if depth >= limit {
+                return false;
+            }
+            let next = depth + 1;
+            let same = match (left, right) {
+                (Self::Prim(a), Self::Prim(b)) => a == b,
+                (Self::Option(a), Self::Option(b)) | (Self::List(a), Self::List(b)) => {
+                    pairs.push((a.as_ref(), b.as_ref(), next));
+                    true
+                }
+                (Self::Map { key: ka, value: a }, Self::Map { key: kb, value: b }) => {
+                    pairs.push((a.as_ref(), b.as_ref(), next));
+                    ka == kb
+                }
+                (Self::Struct(a), Self::Struct(b)) => compare_schema(a, b, next, &mut pairs),
+                (Self::Enum(a), Self::Enum(b)) => {
+                    a.name.as_str() == b.name.as_str() && a.variants.len() == b.variants.len()
+                        && a.variants.as_slice().iter().zip(b.variants.as_slice()).all(|(x, y)| {
+                            x.name.as_str() == y.name.as_str() && x.discriminant == y.discriminant
+                                && compare_fields(x.fields.as_slice(), y.fields.as_slice(), next, &mut pairs)
+                        })
+                }
+                (Self::EcsWorld { components: a }, Self::EcsWorld { components: b }) => {
+                    a.len() == b.len() && a.as_slice().iter().zip(b.as_slice())
+                        .all(|(x, y)| compare_schema(x, y, next, &mut pairs))
+                }
+                (Self::Prim(_) | Self::Option(_) | Self::List(_) | Self::Map { .. }
+                | Self::Struct(_) | Self::Enum(_) | Self::EcsWorld { .. }, _) => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl<A: Allocator> PartialEq for TypeDesc<A> {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (TypeDesc::Prim(a), TypeDesc::Prim(b)) => a == b,
-            (TypeDesc::Option(a), TypeDesc::Option(b)) => a == b,
-            (TypeDesc::List(a), TypeDesc::List(b)) => a == b,
-            (
-                TypeDesc::Map { key: ka, value: va },
-                TypeDesc::Map { key: kb, value: vb },
-            ) => ka == kb && va == vb,
-            (TypeDesc::Struct(a), TypeDesc::Struct(b)) => a == b,
-            (TypeDesc::Enum(a), TypeDesc::Enum(b)) => a == b,
-            (
-                TypeDesc::EcsWorld { components: a },
-                TypeDesc::EcsWorld { components: b },
-            ) => a.as_slice() == b.as_slice(),
-            (TypeDesc::Prim(_), _)
-            | (TypeDesc::Option(_), _)
-            | (TypeDesc::List(_), _)
-            | (TypeDesc::Map { .. }, _)
-            | (TypeDesc::Struct(_), _)
-            | (TypeDesc::Enum(_), _)
-            | (TypeDesc::EcsWorld { .. }, _) => false,
-        }
+        self.equal_within(other, usize::MAX)
     }
 }
 
@@ -170,6 +328,10 @@ impl<A: Allocator> Eq for TypeDesc<A> {}
 
 impl<A: Allocator> fmt::Debug for TypeDesc<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Debug builders recurse through fields. Prove the entire remaining depth first.
+        if !self.equal_within(self, 32) {
+            return f.write_str("TypeDesc(…)");
+        }
         match self {
             TypeDesc::Prim(p) => f.debug_tuple("Prim").field(p).finish(),
             TypeDesc::Option(inner) => f.debug_tuple("Option").field(inner).finish(),
@@ -343,16 +505,89 @@ impl<A: Allocator> fmt::Debug for SchemaDesc<A> {
     }
 }
 
+// Rejected descriptors may be much deeper than the accepted schema limit. Reverse
+// child links in place so error cleanup needs neither an allocation nor recursive
+// drop glue. Keep TypeDesc movable by value for callers destructuring public variants.
+impl<A: Allocator> TypeDesc<A> {
+    fn last_child_for_cleanup(&mut self) -> Option<&mut Self> {
+        match self {
+            Self::Prim(_) => None,
+            Self::Option(inner) | Self::List(inner) | Self::Map { value: inner, .. } => {
+                Some(inner.as_mut())
+            }
+            Self::Struct(schema) => schema.fields.last_mut().map(|field| &mut field.ty),
+            Self::Enum(desc) => {
+                while desc.variants.as_slice().last().is_some_and(|v| v.fields.is_empty()) {
+                    drop(desc.variants.pop());
+                }
+                Some(&mut desc.variants.last_mut()?.fields.last_mut()?.ty)
+            }
+            Self::EcsWorld { components } => {
+                while components.as_slice().last().is_some_and(|c| c.fields.is_empty()) {
+                    drop(components.pop());
+                }
+                Some(&mut components.last_mut()?.fields.last_mut()?.ty)
+            }
+        }
+    }
+
+    pub(crate) fn clear_iteratively(&mut self) {
+        let mut parent = Self::Prim(PrimTy::Bool);
+        loop {
+            if let Some(child) = self.last_child_for_cleanup() {
+                if child.last_child_for_cleanup().is_some() {
+                    core::mem::swap(child, &mut parent);
+                    core::mem::swap(self, &mut parent);
+                    continue;
+                }
+            } else if let Some(slot) = parent.last_child_for_cleanup() {
+                core::mem::swap(slot, self);
+                core::mem::swap(self, &mut parent);
+            } else {
+                return;
+            }
+            match self {
+                Self::Option(_) | Self::List(_) | Self::Map { .. } => {
+                    *self = Self::Prim(PrimTy::Bool);
+                }
+                Self::Struct(schema) => drop(schema.fields.pop()),
+                Self::Enum(desc) => {
+                    if let Some(v) = desc.variants.last_mut() {
+                        drop(v.fields.pop());
+                    }
+                }
+                Self::EcsWorld { components } => {
+                    if let Some(c) = components.last_mut() {
+                        drop(c.fields.pop());
+                    }
+                }
+                Self::Prim(_) => return,
+            }
+        }
+    }
+}
+
 impl<A: Allocator + Copy> SchemaDesc<A> {
+    pub(crate) fn clear_iteratively(&mut self) {
+        for field in self.fields.as_mut_slice() {
+            field.ty.clear_iteratively();
+        }
+    }
+
     /// Construct a [`SchemaDesc`] and compute its canonical BLAKE3 [`SchemaHash`] iteratively
     /// under [`blaze_format_core::SCHEMA_DOMAIN`].
     pub fn new(
         name: OwnString<A>,
         version: u32,
-        fields: OwnVec<FieldDesc<A>, A>,
+        mut fields: OwnVec<FieldDesc<A>, A>,
         alloc: A,
     ) -> Result<Self, StateError> {
-        let hash = compute_struct_schema_hash(name.as_str(), version, fields.as_slice(), alloc)?;
+        let hash = compute_struct_schema_hash(name.as_str(), version, fields.as_slice(), alloc)
+            .inspect_err(|_| {
+                for field in fields.as_mut_slice() {
+                    field.ty.clear_iteratively();
+                }
+            })?;
         Ok(Self { name, version, fields, hash })
     }
 
@@ -364,13 +599,24 @@ impl<A: Allocator + Copy> SchemaDesc<A> {
         fields: OwnVec<FieldDesc<A>, A>,
         hash: SchemaHash,
     ) -> Result<Self, StateError> {
-        let schema = Self { name, version, fields, hash };
-        schema.verify_hash(*schema.fields.allocator())?;
+        let mut schema = Self { name, version, fields, hash };
+        if let Err(err) = schema.verify_hash(*schema.fields.allocator()) {
+            for field in schema.fields.as_mut_slice() {
+                field.ty.clear_iteratively();
+            }
+            return Err(err);
+        }
         Ok(schema)
     }
 
     pub(crate) fn verify_hash(&self, alloc: A) -> Result<(), StateError> {
-        let wanted = self.recompute_hash(alloc)?;
+        self.verify_hash_with_limit(alloc, MAX_SCHEMA_WALK)
+    }
+
+    pub(crate) fn verify_hash_with_limit(&self, alloc: A, limit: usize) -> Result<(), StateError> {
+        let wanted = hash_struct_with_limit(
+            self.name.as_str(), self.version, self.fields.as_slice(), alloc, limit.min(MAX_SCHEMA_WALK),
+        )?;
         if self.hash != wanted {
             return Err(StateError::SchemaMismatch { found: self.hash, wanted });
         }
@@ -406,8 +652,14 @@ impl<A: Allocator + Copy> SchemaDesc<A> {
     where
         A: Clone,
     {
+        if fields.len() > MAX_SCHEMA_WALK {
+            return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
+        }
+        let mut steps = 0;
         let mut out_fields = OwnVec::try_with_capacity_in(fields.len(), alloc)?;
         for rf in fields {
+            tick_walk(&mut steps)?;
+            compute_type_hash(&rf.ty, &mut steps, alloc)?;
             let field_name = OwnString::try_from_str_in(rf.name, alloc)?;
             let id = rf.id.unwrap_or_else(|| FieldId::from_name(rf.name));
             let renamed_from = match rf.renamed_from {
@@ -442,9 +694,10 @@ pub struct ReflectedSchemaField<A: Allocator> {
 // name and identity in scratch storage without changing declaration order in the hash.
 fn validate_scope<'a, A: Allocator, K: Copy + Ord>(
     entries: impl ExactSizeIterator<Item = (&'a str, K)>,
+    remaining: usize,
     alloc: A,
 ) -> Result<(), StateError> {
-    if entries.len() > MAX_SCHEMA_WALK {
+    if entries.len() > remaining {
         return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
     }
     let mut keys = OwnVec::try_with_capacity_in(entries.len(), alloc)?;
@@ -477,16 +730,35 @@ pub fn compute_struct_schema_hash<A: Allocator + Copy>(
     fields: &[FieldDesc<A>],
     alloc: A,
 ) -> Result<SchemaHash, StateError> {
-    validate_scope(fields.iter().map(|field| (field.name.as_str(), field.id)), alloc)?;
+    hash_struct_with_limit(name, version, fields, alloc, MAX_SCHEMA_WALK)
+}
+
+fn hash_struct_with_limit<A: Allocator + Copy>(
+    name: &str,
+    version: u32,
+    fields: &[FieldDesc<A>],
+    alloc: A,
+    limit: usize,
+) -> Result<SchemaHash, StateError> {
+    if fields.len() > limit {
+        return Err(StateError::WalkLimitExceeded { limit });
+    }
+    validate_scope(fields.iter().map(|field| (field.name.as_str(), field.id)), limit, alloc)?;
     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
     hasher.part(b"state_struct");
     hasher.part(name.as_bytes());
     hasher.part(&u64::from(version).to_le_bytes());
 
-    let mut steps = 0usize;
+    let mut steps = MAX_SCHEMA_WALK - limit;
     for field in fields {
-        tick_walk(&mut steps)?;
-        let ty_hash = compute_type_hash(&field.ty, &mut steps, alloc)?;
+        tick_walk(&mut steps).map_err(|_| StateError::WalkLimitExceeded { limit })?;
+        let ty_hash = compute_type_hash(&field.ty, &mut steps, alloc).map_err(|err| {
+            if matches!(err, StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK }) {
+                StateError::WalkLimitExceeded { limit }
+            } else {
+                err
+            }
+        })?;
         hasher.part(field.name.as_bytes());
         hasher.part(&u64::from(field.id.0).to_le_bytes());
         hasher.part(&ty_hash.0.0);
@@ -514,12 +786,27 @@ pub fn compute_type_hash<A: Allocator + Copy>(
     steps: &mut usize,
     alloc: A,
 ) -> Result<SchemaHash, StateError> {
+    // Validated descriptors are later cloned, compared and dropped by ordinary traits.
+    // Charge each open container once, independently of the total work budget.
+    const MAX_DEPTH: usize = 64;
+    let mut depth = 0usize;
     let mut stack: OwnVec<HashTask<'_, A>, A> = OwnVec::new_in(alloc);
     let mut results: OwnVec<SchemaHash, A> = OwnVec::new_in(alloc);
     stack.try_push(HashTask::Enter(ty)).map_err(|r| StateError::Alloc(r.why))?;
 
     while let Some(task) = stack.pop() {
         tick_walk(steps)?;
+        if matches!(
+            &task,
+            HashTask::Enter(TypeDesc::Option(_) | TypeDesc::List(_) | TypeDesc::Map { .. }
+                | TypeDesc::Enum(_) | TypeDesc::EcsWorld { .. })
+                | HashTask::EnterStruct(_)
+        ) {
+            if depth >= MAX_DEPTH {
+                return Err(StateError::WalkLimitExceeded { limit: MAX_DEPTH });
+            }
+            depth += 1;
+        }
         match task {
             HashTask::Enter(node) => match node {
                 TypeDesc::Prim(p) => {
@@ -545,6 +832,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                 TypeDesc::Enum(e) => {
                     validate_scope(
                         e.variants.as_slice().iter().map(|v| (v.name.as_str(), v.discriminant)),
+                        MAX_SCHEMA_WALK - *steps,
                         alloc,
                     )?;
                     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
@@ -563,6 +851,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                 TypeDesc::EcsWorld { components } => {
                     validate_scope(
                         components.as_slice().iter().enumerate().map(|(i, c)| (c.name.as_str(), i)),
+                        MAX_SCHEMA_WALK - *steps,
                         alloc,
                     )?;
                     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
@@ -577,18 +866,21 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                 }
             },
             HashTask::FinishOption => {
+                depth -= 1;
                 let inner = results.pop().ok_or_else(|| StateError::invalid_phase("missing option inner hash"))?;
                 let mut h = Hasher::new(SCHEMA_DOMAIN);
                 h.part(b"option").part(&inner.0.0);
                 results.try_push(SchemaHash(h.finish())).map_err(|r| StateError::Alloc(r.why))?;
             }
             HashTask::FinishList => {
+                depth -= 1;
                 let inner = results.pop().ok_or_else(|| StateError::invalid_phase("missing list inner hash"))?;
                 let mut h = Hasher::new(SCHEMA_DOMAIN);
                 h.part(b"list").part(&inner.0.0);
                 results.try_push(SchemaHash(h.finish())).map_err(|r| StateError::Alloc(r.why))?;
             }
             HashTask::FinishMap { key } => {
+                depth -= 1;
                 let val = results.pop().ok_or_else(|| StateError::invalid_phase("missing map value hash"))?;
                 let mut h = Hasher::new(SCHEMA_DOMAIN);
                 h.part(b"map").part(&key.type_hash().0.0).part(&val.0.0);
@@ -597,6 +889,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
             HashTask::EnterStruct(schema) => {
                 validate_scope(
                     schema.fields.as_slice().iter().map(|field| (field.name.as_str(), field.id)),
+                    MAX_SCHEMA_WALK - *steps,
                     alloc,
                 )?;
                 let mut hasher = Hasher::new(SCHEMA_DOMAIN);
@@ -626,6 +919,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                         .try_push(HashTask::Enter(&field.ty))
                         .map_err(|r| StateError::Alloc(r.why))?;
                 } else {
+                    depth -= 1;
                     let wanted = SchemaHash(hasher.finish());
                     if schema.hash != wanted {
                         return Err(StateError::SchemaMismatch { found: schema.hash, wanted });
@@ -651,6 +945,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                     if f_idx == 0 {
                         validate_scope(
                             variant.fields.as_slice().iter().map(|f| (f.name.as_str(), f.id)),
+                            MAX_SCHEMA_WALK - *steps,
                             alloc,
                         )?;
                         hasher.part(b"variant");
@@ -688,6 +983,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                             .map_err(|r| StateError::Alloc(r.why))?;
                     }
                 } else {
+                    depth -= 1;
                     results
                         .try_push(SchemaHash(hasher.finish()))
                         .map_err(|r| StateError::Alloc(r.why))?;
@@ -715,6 +1011,7 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                         .try_push(HashTask::EnterStruct(comp))
                         .map_err(|r| StateError::Alloc(r.why))?;
                 } else {
+                    depth -= 1;
                     results
                         .try_push(SchemaHash(hasher.finish()))
                         .map_err(|r| StateError::Alloc(r.why))?;
@@ -759,6 +1056,9 @@ fn schema_to_value_bounded<A: Allocator + Copy>(
         Value::Text(hex_hash),
     );
 
+    if schema.fields.len() > MAX_SCHEMA_WALK - *steps {
+        return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
+    }
     let mut field_list = OwnVec::try_with_capacity_in(schema.fields.len(), alloc)?;
     for f in schema.fields.as_slice() {
         let mut fm = Map::new_in(alloc);
@@ -790,84 +1090,79 @@ fn schema_to_value_bounded<A: Allocator + Copy>(
     Ok(Value::Map(root))
 }
 
-enum TypeFmtTask<'a, A: Allocator> {
-    Ty(&'a TypeDesc<A>),
-    Lit(&'static str),
-    Str(&'a str),
-}
-
-/// Format a [`TypeDesc`] concisely (e.g. `option<u64>`, `list<struct:Row>`) without recursion.
+/// Format a type without recursion. Only unary wrappers need a closing delimiter
+/// after their child, so one counter suffices regardless of the number of variants.
 pub(crate) fn format_type_desc_iterative<A: Allocator + Copy>(
     ty: &TypeDesc<A>,
     steps: &mut usize,
     alloc: A,
 ) -> Result<OwnString<A>, StateError> {
     let mut out = OwnString::new_in(alloc);
-    let mut stack: OwnVec<TypeFmtTask<'_, A>, A> = OwnVec::new_in(alloc);
-    stack.try_push(TypeFmtTask::Ty(ty)).map_err(|r| StateError::Alloc(r.why))?;
-
-    while let Some(item) = stack.pop() {
+    let mut node = ty;
+    let mut closers = 0usize;
+    loop {
         tick_walk(steps)?;
-        match item {
-            TypeFmtTask::Lit(s) => out.try_push_str(s)?,
-            TypeFmtTask::Str(s) => out.try_push_str(s)?,
-            TypeFmtTask::Ty(node) => match node {
-                TypeDesc::Prim(p) => out.try_push_str(p.name())?,
-                TypeDesc::Option(inner) => {
-                    out.try_push_str("option<")?;
-                    stack.try_push(TypeFmtTask::Lit(">")).map_err(|r| StateError::Alloc(r.why))?;
-                    stack.try_push(TypeFmtTask::Ty(inner)).map_err(|r| StateError::Alloc(r.why))?;
-                }
-                TypeDesc::List(inner) => {
-                    out.try_push_str("list<")?;
-                    stack.try_push(TypeFmtTask::Lit(">")).map_err(|r| StateError::Alloc(r.why))?;
-                    stack.try_push(TypeFmtTask::Ty(inner)).map_err(|r| StateError::Alloc(r.why))?;
-                }
-                TypeDesc::Map { key, value } => {
-                    out.try_push_str("map<")?;
-                    out.try_push_str(key.name())?;
-                    out.try_push_str(",")?;
-                    stack.try_push(TypeFmtTask::Lit(">")).map_err(|r| StateError::Alloc(r.why))?;
-                    stack.try_push(TypeFmtTask::Ty(value)).map_err(|r| StateError::Alloc(r.why))?;
-                }
-                TypeDesc::Struct(s) => {
-                    out.try_push_str("struct:")?;
-                    out.try_push_str(s.name.as_str())?;
-                }
-                TypeDesc::Enum(e) => {
-                    out.try_push_str("enum:")?;
-                    out.try_push_str(e.name.as_str())?;
-                    out.try_push_str("(")?;
-                    stack.try_push(TypeFmtTask::Lit(")")).map_err(|r| StateError::Alloc(r.why))?;
-                    for (idx, v) in e.variants.as_slice().iter().enumerate().rev() {
-                        stack
-                            .try_push(TypeFmtTask::Str(v.name.as_str()))
-                            .map_err(|r| StateError::Alloc(r.why))?;
-                        if idx > 0 {
-                            stack
-                                .try_push(TypeFmtTask::Lit("|"))
-                                .map_err(|r| StateError::Alloc(r.why))?;
-                        }
+        match node {
+            TypeDesc::Prim(p) => {
+                out.try_push_str(p.name())?;
+                break;
+            }
+            TypeDesc::Option(inner) => {
+                out.try_push_str("option<")?;
+                node = inner;
+            }
+            TypeDesc::List(inner) => {
+                out.try_push_str("list<")?;
+                node = inner;
+            }
+            TypeDesc::Map { key, value } => {
+                out.try_push_str("map<")?;
+                out.try_push_str(key.name())?;
+                out.try_push(',')?;
+                node = value;
+            }
+            TypeDesc::Struct(s) => {
+                out.try_push_str("struct:")?;
+                out.try_push_str(s.name.as_str())?;
+                break;
+            }
+            TypeDesc::Enum(e) => {
+                out.try_push_str("enum:")?;
+                out.try_push_str(e.name.as_str())?;
+                out.try_push('(')?;
+                for (idx, v) in e.variants.as_slice().iter().enumerate() {
+                    if idx > 0 {
+                        tick_walk(steps)?;
+                        out.try_push('|')?;
                     }
+                    tick_walk(steps)?;
+                    out.try_push_str(v.name.as_str())?;
                 }
-                TypeDesc::EcsWorld { components } => {
-                    out.try_push_str("ecs_world[")?;
-                    stack.try_push(TypeFmtTask::Lit("]")).map_err(|r| StateError::Alloc(r.why))?;
-                    for (idx, c) in components.as_slice().iter().enumerate().rev() {
-                        stack
-                            .try_push(TypeFmtTask::Str(c.name.as_str()))
-                            .map_err(|r| StateError::Alloc(r.why))?;
-                        if idx > 0 {
-                            stack
-                                .try_push(TypeFmtTask::Lit(","))
-                                .map_err(|r| StateError::Alloc(r.why))?;
-                        }
+                tick_walk(steps)?;
+                out.try_push(')')?;
+                break;
+            }
+            TypeDesc::EcsWorld { components } => {
+                out.try_push_str("ecs_world[")?;
+                for (idx, c) in components.as_slice().iter().enumerate() {
+                    if idx > 0 {
+                        tick_walk(steps)?;
+                        out.try_push(',')?;
                     }
+                    tick_walk(steps)?;
+                    out.try_push_str(c.name.as_str())?;
                 }
-            },
+                tick_walk(steps)?;
+                out.try_push(']')?;
+                break;
+            }
         }
+        closers += 1;
     }
-
+    for _ in 0..closers {
+        tick_walk(steps)?;
+        out.try_push('>')?;
+    }
     Ok(out)
 }
 

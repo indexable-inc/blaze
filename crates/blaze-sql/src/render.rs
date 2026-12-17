@@ -23,7 +23,7 @@ use crate::ast::{
     self, CallArgs, CompareOp, Expr, ExprKind, JoinKind, Name, ResultColumn, Span, Statement,
     TableRef, UnaryOp,
 };
-use crate::desc::{Backend, Param, Rendered, Slot, Storage};
+use crate::desc::{Backend, Rendered, Slot, Storage};
 use crate::funcs::{self, Postgres};
 use crate::infer::{self, Cx, Entry, TypeError, keyword};
 // The one bound on nesting, the parser's: rendering recurses once per level, and the checker
@@ -202,9 +202,12 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     alloc: B,
 ) -> Result<Rendered<B>, RenderError> {
     let params = checked.description.params.as_slice();
+    let mut by_name = infer::NameIndex::new(alloc);
     let mut list_of = Vec::with_capacity_in(params.len(), alloc);
     let mut lists: usize = 0;
-    for param in params {
+    for (index, param) in params.iter().enumerate() {
+        // Inference emits each parameter once, in first-use order.
+        let _ = by_name.insert(param.name, false, index);
         if param.list {
             list_of.push(Some(lists));
             lists = lists.saturating_add(1);
@@ -219,7 +222,7 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     numbers.resize(params.len(), UNNUMBERED);
     let mut writer = Writer {
         backend,
-        params,
+        by_name,
         list_lens,
         list_of: list_of.into_boxed_slice(),
         numbers,
@@ -281,7 +284,7 @@ impl<B: Allocator> fmt::Write for Bytes<'_, B> {
 
 struct Writer<'c, 's, B: Allocator + Copy> {
     backend: Backend,
-    params: &'c [Param<'s>],
+    by_name: infer::NameIndex<'s, usize, B>,
     list_lens: &'c [u32],
     /// Per parameter: its index in `list_lens`, or `None` for a scalar.
     list_of: Box<[Option<usize>], B>,
@@ -360,10 +363,10 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         }
     }
 
-    /// Adds a placeholder binding `slot`, and gives its number.
-    fn push_slot(&mut self, slot: Slot, name: &Name<'_>) -> Result<u32, RenderError> {
+    /// Reject an entire list before writing any of its placeholders.
+    fn require_slots(&self, count: u32, name: &Name<'_>) -> Result<(), RenderError> {
         let limit = self.limit();
-        if self.placeholders >= limit {
+        if count > limit.saturating_sub(self.placeholders) {
             return Err(RenderError::TooManyPlaceholders {
                 backend: self.backend,
                 limit,
@@ -371,6 +374,12 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 span: name.span,
             });
         }
+        Ok(())
+    }
+
+    /// Adds a placeholder binding `slot`, and gives its number.
+    fn push_slot(&mut self, slot: Slot, name: &Name<'_>) -> Result<u32, RenderError> {
+        self.require_slots(1, name)?;
         self.slots.push(slot);
         // Below `limit`, so one more fits a u32.
         self.placeholders += 1;
@@ -378,16 +387,11 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
     }
 
     fn param_index(&self, name: &Name<'_>) -> Result<ParamAt, RenderError> {
-        self.params
-            .iter()
-            .enumerate()
-            .zip(0..=u32::MAX)
-            .find(|((_, param), _)| param.name == name.text)
-            .map(|((index, _), slot)| ParamAt { index, slot })
-            .ok_or(RenderError::NotInDescription {
-                param: ParamName::new(name.text),
-                span: name.span,
-            })
+        let index = self.by_name.get(name.text, false).ok_or_else(|| {
+            RenderError::NotInDescription { param: ParamName::new(name.text), span: name.span }
+        })?;
+        let slot = u32::try_from(index).map_err(|_| RenderError::Inconsistent { span: name.span })?;
+        Ok(ParamAt { index, slot })
     }
 
     fn param(&mut self, name: &Name<'_>) -> Result<(), RenderError> {
@@ -427,6 +431,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 let Some(&len) = self.list_lens.get(ord) else {
                     return Err(RenderError::Inconsistent { span: name.span });
                 };
+                self.require_slots(len, name)?;
                 self.put(match membership {
                     Membership::In => " in (",
                     Membership::NotIn => " not in (",
@@ -506,9 +511,11 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
             self.spaced(keyword::HAVING);
             self.expr(having)?;
         }
+        let aliases = (!select.order_by.is_empty())
+            .then(|| infer::aliases(&select.columns, *self.text.allocator()));
         for (index, term) in select.order_by.iter().enumerate() {
             self.put(if index == 0 { " order by " } else { ", " });
-            match infer::order_alias(&term.expr, &select.columns) {
+            match aliases.as_ref().and_then(|index| index.order_alias(&term.expr)) {
                 Some(alias) => self.identifier(alias.text)?,
                 None => self.expr(&term.expr)?,
             }
@@ -650,7 +657,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
             if index > 0 {
                 self.put(", ");
             }
-            let Some(column) = infer::column_of(table, name)? else {
+            let Some(column) = self.cx.column_of(table, name)? else {
                 return Err(RenderError::Inconsistent { span: name.span });
             };
             self.identifier(column.name)?;
@@ -683,7 +690,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
             } else {
                 self.put(", ");
             }
-            let Some(column) = infer::column_of(table, &assignment.column)? else {
+            let Some(column) = self.cx.column_of(table, &assignment.column)? else {
                 return Err(RenderError::Inconsistent { span: assignment.column.span });
             };
             self.identifier(column.name)?;

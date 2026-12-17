@@ -1,8 +1,8 @@
 //! Zero-UB comptime struct-layout schema representation, deterministic diffing, rollback-safe
 //! raw-byte state migration, and comptime reflection bridge (`for const f in fields_of::<T>()`).
 //!
-//! All types here are strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`,
-//! and content-addressed with item-relative deterministic BLAKE3 hashes (zero host paths or
+//! This sans-IO module inherits the crate's `no_std` environment and ban on unsafe code.
+//! Item-relative deterministic BLAKE3 hashes address each type by content (zero host paths or
 //! memory addresses — rule 21 `keys-cover-every-input`, rule 25 `deterministic-output`).
 
 #![blaze::sans_io]
@@ -809,109 +809,55 @@ mod raw_enum;
 #[cfg(not(blaze_stage0_rustc))]
 pub use raw_enum::{RawEnumLayout, RawVariantLayout, RawVariantSpec};
 
-#[cfg(not(blaze_stage0_rustc))]
-fn validate_reflected_fields(
-    type_name: &str,
-    size: usize,
-    align: usize,
-    fields: &[ReflectedFieldInfo],
-) -> Result<(), HotReloadRefused> {
-    if !align.is_power_of_two() {
-        return Err(HotReloadRefused::AlignmentUnsupported {
-            type_name: TextHead::of(type_name),
-            align,
-        });
-    }
-    if fields.len() > MAX_LAYOUT_FIELDS {
-        return Err(HotReloadRefused::bound_exceeded("layout fields", MAX_LAYOUT_FIELDS));
-    }
-    let mut remaining = fields.iter();
-    while let Some(f) = remaining.next() {
-        if !f.align.is_power_of_two() || f.align > align {
-            return Err(HotReloadRefused::AlignmentUnsupported {
-                type_name: TextHead::of(type_name),
-                align: f.align,
-            });
-        }
-        if f.offset % f.align != 0 {
-            return Err(HotReloadRefused::BufferAlignmentMismatch {
-                type_name: TextHead::of(type_name),
-                align: f.align,
-                addr: f.offset,
-            });
-        }
-        let Some(end) = f.offset.checked_add(f.size) else {
-            return Err(HotReloadRefused::LayoutSizeOverflow {
-                type_name: TextHead::of(type_name),
-            });
-        };
-        if end > size {
-            return Err(HotReloadRefused::FieldOutOfBounds {
-                type_name: TextHead::of(type_name),
-                field_name: TextHead::of(f.name),
-                end,
-                struct_size: size,
-            });
-        }
-        for other in remaining.as_slice() {
-            if f.name == other.name {
-                return Err(HotReloadRefused::DuplicateFieldName {
-                    type_name: TextHead::of(type_name),
-                    field_name: TextHead::of(f.name),
-                });
-            }
-            if f.size > 0 && other.size > 0 {
-                let other_end = other.offset.saturating_add(other.size);
-                if f.offset < other_end && other.offset < end {
-                    return Err(HotReloadRefused::OverlappingFields {
-                        type_name: TextHead::of(type_name),
-                        field_a: TextHead::of(f.name),
-                        field_b: TextHead::of(other.name),
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
+// Keep declaration order intact for hashing and migration. The scratch indices also
+// serve as the old-field lookup table when planning a migration.
 fn validate_struct_layout<A: Allocator>(
     type_name: &str,
     size: usize,
     align: usize,
     fields: &[LayoutFieldDesc<A>],
-) -> Result<(), HotReloadRefused> {
+) -> Result<[usize; MAX_LAYOUT_FIELDS], HotReloadRefused> {
+    validate_layout_fields(type_name, size, align, fields.len(), |i| {
+        let f = &fields[i];
+        (f.name.as_str(), f.offset, f.size, f.align)
+    })
+}
+
+fn validate_layout_fields<'a>(
+    type_name: &str,
+    size: usize,
+    align: usize,
+    count: usize,
+    field: impl Fn(usize) -> (&'a str, usize, usize, usize),
+) -> Result<[usize; MAX_LAYOUT_FIELDS], HotReloadRefused> {
     if !align.is_power_of_two() {
         return Err(HotReloadRefused::AlignmentUnsupported {
             type_name: TextHead::of(type_name),
             align,
         });
     }
-    if fields.len() > MAX_LAYOUT_FIELDS {
+    if count > MAX_LAYOUT_FIELDS {
         return Err(HotReloadRefused::bound_exceeded("layout fields", MAX_LAYOUT_FIELDS));
     }
-
-    for (i, f) in fields.iter().enumerate() {
-        if !f.align.is_power_of_two() {
+    let mut indices = [0usize; MAX_LAYOUT_FIELDS];
+    let order = &mut indices[..count];
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+        let (name, offset, width, alignment) = field(i);
+        if !alignment.is_power_of_two() || alignment > align {
             return Err(HotReloadRefused::AlignmentUnsupported {
                 type_name: TextHead::of(type_name),
-                align: f.align,
+                align: alignment,
             });
         }
-        if f.align > align {
-            return Err(HotReloadRefused::AlignmentUnsupported {
-                type_name: TextHead::of(type_name),
-                align: f.align,
-            });
-        }
-        if f.offset % f.align != 0 {
+        if offset % alignment != 0 {
             return Err(HotReloadRefused::BufferAlignmentMismatch {
                 type_name: TextHead::of(type_name),
-                align: f.align,
-                addr: f.offset,
+                align: alignment,
+                addr: offset,
             });
         }
-        let Some(end) = f.offset.checked_add(f.size) else {
+        let Some(end) = offset.checked_add(width) else {
             return Err(HotReloadRefused::LayoutSizeOverflow {
                 type_name: TextHead::of(type_name),
             });
@@ -919,33 +865,47 @@ fn validate_struct_layout<A: Allocator>(
         if end > size {
             return Err(HotReloadRefused::FieldOutOfBounds {
                 type_name: TextHead::of(type_name),
-                field_name: TextHead::of(f.name.as_str()),
+                field_name: TextHead::of(name),
                 end,
                 struct_size: size,
             });
         }
+    }
 
-        // Pairwise check for duplicate field names and overlapping non-ZST spans.
-        for prev in fields.iter().take(i) {
-            if prev.name.as_str() == f.name.as_str() {
-                return Err(HotReloadRefused::DuplicateFieldName {
-                    type_name: TextHead::of(type_name),
-                    field_name: TextHead::of(f.name.as_str()),
-                });
-            }
-            if prev.size > 0 && f.size > 0 {
-                let prev_end = prev.offset + prev.size;
-                if prev.offset < end && f.offset < prev_end {
+    order.sort_unstable_by_key(|&i| field(i).1);
+    let mut previous = None;
+    for &i in order.iter() {
+        let (name, offset, width, _) = field(i);
+        if width != 0 {
+            if let Some((other, end)) = previous {
+                if offset < end {
+                    if other == name {
+                        return Err(HotReloadRefused::DuplicateFieldName {
+                            type_name: TextHead::of(type_name),
+                            field_name: TextHead::of(name),
+                        });
+                    }
                     return Err(HotReloadRefused::OverlappingFields {
                         type_name: TextHead::of(type_name),
-                        field_a: TextHead::of(prev.name.as_str()),
-                        field_b: TextHead::of(f.name.as_str()),
+                        field_a: TextHead::of(other),
+                        field_b: TextHead::of(name),
                     });
                 }
             }
+            previous = Some((name, offset + width));
         }
     }
-    Ok(())
+    order.sort_unstable_by_key(|&i| field(i).0);
+    for pair in order.windows(2) {
+        let name = field(pair[0]).0;
+        if name == field(pair[1]).0 {
+            return Err(HotReloadRefused::DuplicateFieldName {
+                type_name: TextHead::of(type_name),
+                field_name: TextHead::of(name),
+            });
+        }
+    }
+    Ok(indices)
 }
 
 /// Deterministic item-relative [`TypeLayoutId`] computation over a [`RawStructLayout`].
@@ -1334,15 +1294,19 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
     plant: impl Planted<HotPatchPlant>,
 ) -> Result<RawMigrationPlan<A>, HotReloadRefused> {
     // Re-validate layouts if a caller manually mutated public fields.
-    for layout in [old, new] {
+    let validate = |layout: &RawStructLayout<A>| {
         let name = layout.name.as_str();
         let fields = layout.fields.as_slice();
-        validate_struct_layout(name, layout.size, layout.align, fields)?;
+        let index = validate_struct_layout(name, layout.size, layout.align, fields)?;
         let actual = compute_raw_layout_id(name, layout.size, layout.align, layout.flags, fields);
         if actual != layout.layout_id {
             return Err(HotReloadRefused::field_type_changed(name, "", layout.layout_id, actual));
         }
-    }
+        Ok(index)
+    };
+    let old_index = validate(old)?;
+    let old_order = &old_index[..old.fields.len()];
+    validate(new)?;
 
     let type_name = new.name.as_str();
     let identical = old.layout_id == new.layout_id
@@ -1391,16 +1355,34 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
     let mut next_drop_idx = 0u32;
     let mut discarded_pod_fields = 0usize;
 
+    // Only a byte move transfers ownership. Converters borrow their source.
+    #[derive(Clone, Copy)]
+    enum SourceUse {
+        Removed,
+        Moved,
+        Converted,
+    }
+    let mut uses = [SourceUse::Removed; MAX_LAYOUT_FIELDS];
+
     // 1. Classify every field in `new`: surviving Copy, explicit Convert, DefaultInit, or ZeroInit.
     for nf in new.fields.as_slice() {
-        let matched = old.fields.as_slice().iter().find(|of| of.name.as_str() == nf.name.as_str());
+        let matched = match old_order.binary_search_by(|&i| {
+            old.fields[i].name.as_str().cmp(nf.name.as_str())
+        }) {
+            Ok(pos) => {
+                let i = old_order[pos];
+                Some((i, &old.fields[i]))
+            }
+            Err(_) => None,
+        };
         match matched {
-            Some(of) => {
+            Some((i, of)) => {
                 if of.type_id == nf.type_id
                     && of.size == nf.size
                     && of.align == nf.align
                     && of.flags.needs_drop() == nf.flags.needs_drop()
                 {
+                    uses[i] = SourceUse::Moved;
                     let name_start = op_names.len();
                     op_names.try_push_str(nf.name.as_str())?;
                     let name_end = op_names.len();
@@ -1416,6 +1398,7 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
                 } else if let Some(converter_idx) =
                     converters.lookup(nf.name.as_str(), of.type_id, nf.type_id)
                 {
+                    uses[i] = SourceUse::Converted;
                     let name_start = op_names.len();
                     op_names.try_push_str(nf.name.as_str())?;
                     let name_end = op_names.len();
@@ -1481,14 +1464,8 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
         }
     }
 
-    // Converters borrow the old value. Only a byte move transfers ownership to the new buffer.
-    for of in old.fields.as_slice() {
-        let moved = ops.as_slice().iter().any(|op| {
-            let (start, end) = op.name_range();
-            matches!(op, RawFieldOp::Copy { .. })
-                && op_names.as_str().get(start..end) == Some(of.name.as_str())
-        });
-        if !moved {
+    for (i, of) in old.fields.as_slice().iter().enumerate() {
+        if !matches!(uses[i], SourceUse::Moved) {
             if of.flags.needs_drop() {
                 let drop_idx = next_drop_idx;
                 next_drop_idx = next_drop_idx.saturating_add(1);
@@ -1503,7 +1480,7 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
                     drop_idx,
                 })
                 .map_err(|r| HotReloadRefused::Alloc(r.why))?;
-            } else if !new.fields.as_slice().iter().any(|nf| nf.name.as_str() == of.name.as_str()) {
+            } else if matches!(uses[i], SourceUse::Removed) {
                 discarded_pod_fields += 1;
             }
         }

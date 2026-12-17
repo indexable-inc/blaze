@@ -1,4 +1,4 @@
-use std::{format, vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 
 use blaze_sim::{Broke, Config, Tape};
 

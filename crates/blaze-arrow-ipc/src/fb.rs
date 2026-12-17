@@ -273,8 +273,19 @@ impl<'a> Tab<'a> {
         }
     }
 
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn string(&self, slot: usize) -> Result<Option<&'a str>, IpcError> {
+        self.bounded_string(slot, &mut self.byte_len())
+    }
+
+    pub(crate) fn bounded_string(&self, slot: usize, remaining: &mut usize) -> Result<Option<&'a str>, IpcError> {
         let Some((start, text)) = self.vector(slot, 1)? else { return Ok(None) };
+        *remaining = remaining.checked_sub(text.len())
+            .ok_or(IpcError::Flatbuffer { what: "schema string expansion limit exceeded", at: start })?;
         let end = start + text.len(); // vector checked the entire range.
         if self.bytes.get(end) != Some(&0) {
             return Err(IpcError::Flatbuffer { what: "a string without a NUL terminator", at: end });

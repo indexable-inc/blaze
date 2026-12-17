@@ -221,3 +221,16 @@ fn property_matches_the_recursive_reference() {
         );
     });
 }
+
+#[test]
+fn long_anchored_suffixes_and_disjoint_star_runs() {
+    let segments = "a/".repeat(16_384);
+    let pattern = StdString::from("**/") + &segments + "b";
+    assert!(pat(&pattern).matches(&(segments.clone() + "b")));
+    assert!(!pat(&pattern).matches(&(segments.repeat(2) + "c")));
+    assert!(pat("**/**/x").matches("x"));
+    assert!(!pat("a/**/x").matches("x"));
+    assert!(pat("α*β**γ*δ").matches("αβγδ"));
+    assert!(!pat("a*aa*a").matches("aaa"));
+    assert!(pat(r"x\*y*").matches("x*y"));
+}

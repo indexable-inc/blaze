@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, Vec};
+use blaze_own::{BTreeSet, String, Vec};
 
 use super::{RegexError, RegexErrorKind, RegexLimits, RegexPlant};
 
@@ -250,6 +250,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
     let mut children: Vec<NodeId, A> = Vec::new_in(alloc);
     let mut ranges: Vec<CharRange, A> = Vec::new_in(alloc);
     let mut named_captures: Vec<NamedCapture, A> = Vec::new_in(alloc);
+    let mut declarations = BTreeSet::new_in(alloc);
     let mut capture_names: String<A> = String::new_in(alloc);
 
     let mut frames: Vec<GroupFrame, A> = Vec::new_in(alloc);
@@ -315,6 +316,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
                                 &mut cursor,
                                 offset,
                                 group_u32,
+                                &mut declarations,
                                 &mut named_captures,
                                 &mut capture_names,
                             )?;
@@ -342,6 +344,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
                                 &mut cursor,
                                 offset,
                                 group_u32,
+                                &mut declarations,
                                 &mut named_captures,
                                 &mut capture_names,
                             )?;
@@ -560,10 +563,11 @@ fn next_capture_group(
 }
 
 /// Parse `<name>` right after `<` in `(?<name>...)` or `(?P<name>...)`.
-fn parse_capture_name<A: Allocator>(
-    cursor: &mut Cursor<'_>,
+fn parse_capture_name<'p, A: Allocator>(
+    cursor: &mut Cursor<'p>,
     open_offset: usize,
     group: u32,
+    declarations: &mut BTreeSet<&'p str, A>,
     named_captures: &mut Vec<NamedCapture, A>,
     capture_names: &mut String<A>,
 ) -> Result<(), RegexError> {
@@ -596,12 +600,8 @@ fn parse_capture_name<A: Allocator>(
         return Err(RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName));
     };
 
-    for &existing in named_captures.as_slice() {
-        let es = usize::try_from(existing.name_start).unwrap_or(0);
-        let el = usize::try_from(existing.name_len).unwrap_or(0);
-        if capture_names.as_str().get(es..es.saturating_add(el)) == Some(name) {
-            return Err(RegexError::new(open_offset, RegexErrorKind::DuplicateCaptureName));
-        }
+    if !declarations.try_insert(name).map_err(|r| RegexError::alloc(r.why))? {
+        return Err(RegexError::new(open_offset, RegexErrorKind::DuplicateCaptureName));
     }
 
     let name_start = u32::try_from(capture_names.len())

@@ -36,7 +36,7 @@ impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for StdVec<T> {
 
 impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for StdVec<T> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<StdVec<T>, ShapeError<A>> {
-        let mut out = StdVec::with_capacity(c.list()?.len());
+        let mut out = StdVec::with_capacity(c.list()?.len().min(crate::map::INITIAL_ITEMS));
         c.each(|item| {
             out.push(item.get()?);
             Ok::<(), ShapeError<A>>(())

@@ -61,9 +61,9 @@ pub const TEXT_MOST: usize = 1 << 20;
 /// fails naming every one over it. Dropping a tree is not measured by the probe.
 pub const STACK_MOST: usize = 512 * 1024;
 
-/// The deepest the parser's one recursion, `expr_at`, goes. Printed text nests at most two
-/// calls per level of its tree (an operand and the parenthesis around it), plus the top one,
-/// so every tree of [`MAX_DEPTH`] reads back.
+/// Recursion budget shared by expressions and analytic queries. Printed text nests at most
+/// two calls per expression level (an operand and its parentheses), plus the top one.
+/// A query keeps the larger statement and clause frames live and costs two units.
 const MAX_NESTING: u32 = 2 * MAX_DEPTH + 1;
 
 // How tightly each operator binds, loosest first.
@@ -340,7 +340,7 @@ pub fn parse<'s, A: Allocator + Copy>(
     }
     let mut lex = Lexer::new(text);
     let tok = lex.next_token()?;
-    let mut parser = Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0 };
+    let mut parser = Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0, clause_height: 0 };
     let statement = parser.statement()?;
     parser.end()?;
     Ok(statement)
@@ -404,10 +404,12 @@ struct Parser<'s, A: Allocator + Copy> {
     /// The current token, not yet taken.
     tok: Token<'s>,
     alloc: A,
-    /// Calls of `expr_at` and `query` now open.
+    /// Recursion budget in use by `expr_at` and `query`.
     depth: u32,
     /// Longest path of joins and set operations in the current analytic subtree.
     boxed_depth: u32,
+    /// Maximum expression height in the current subquery or aggregate's clauses.
+    clause_height: u32,
 }
 
 impl<'s, A: Allocator + Copy> Parser<'s, A> {
@@ -776,22 +778,25 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         self.node(ExprKind::Unary { op, operand: operand.expr }, span, operand.height)
     }
 
-    /// Opens one level of [`Parser::expr_at`], refusing past [`MAX_NESTING`] of them.
-    fn enter(&mut self) -> Parsed<'s, ()> {
-        if self.depth >= MAX_NESTING {
+    /// Returns the previous budget usage for restoration after the recursive call.
+    fn enter(&mut self, cost: u32) -> Parsed<'s, u32> {
+        if cost > MAX_NESTING - self.depth {
             return Err(error(SyntaxErrorKind::NestedTooDeeply, self.tok.span));
         }
-        self.depth += 1;
-        Ok(())
-    }
-
-    fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+        let outer = self.depth;
+        self.depth += cost;
+        Ok(outer)
     }
 
     /// An expression where a whole one stands (a clause, a list entry), out of its box.
     fn top(&mut self) -> Parsed<'s, Expr<'s, A>> {
-        let node = self.expr_at(OR)?;
+        self.clause_expr(OR)
+    }
+
+    /// Retain the height when a clause takes an expression out of its parser node.
+    fn clause_expr(&mut self, min: u8) -> Parsed<'s, Expr<'s, A>> {
+        let node = self.expr_at(min)?;
+        self.clause_height = self.clause_height.max(node.height);
         Ok(*node.expr)
     }
 
@@ -799,7 +804,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     fn expr_at(&mut self, min: u8) -> Parsed<'s, Node<'s, A>> {
         #[cfg(test)]
         crate::tests::stack::touch();
-        self.enter()?;
+        let outer = self.enter(1)?;
         let mut left = self.operand(min)?;
         // Every turn takes at least one token, so the text's length bounds the loop.
         loop {
@@ -822,7 +827,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 break;
             }
         }
-        self.leave();
+        self.depth = outer;
         Ok(left)
     }
 

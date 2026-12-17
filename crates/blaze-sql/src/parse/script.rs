@@ -8,8 +8,7 @@
 //! `qualify`, `asof`, ..) are names to the lexer and words here, by text; [`CONTEXTUAL`] keeps
 //! them from being taken as an implicit alias.
 //!
-//! Nesting: a query inside a query opens a level of [`Parser::enter`], as an expression does, so
-//! the one bound on recursion covers both.
+//! Nested queries and expressions draw on the same recursion budget through [`Parser::enter`].
 
 #![blaze::sans_io]
 
@@ -105,7 +104,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         }
         let mut lex = Lexer::for_queries(text);
         let tok = lex.next_token()?;
-        Ok(Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0 })
+        Ok(Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0, clause_height: 0 })
     }
 
     // Words.
@@ -189,7 +188,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     fn query(&mut self) -> Parsed<'s, Query<'s, A>> {
         #[cfg(test)]
         crate::tests::stack::touch();
-        self.enter()?;
+        let outer = self.enter(2)?;
         let start = self.tok.span;
         let with = if self.eat_word("with")?.is_some() {
             let recursive = self.eat_word("recursive")?.is_some();
@@ -228,7 +227,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         };
         let limit = self.clause(Keyword::Limit)?;
         let offset = self.clause(Keyword::Offset)?;
-        self.leave();
+        self.depth = outer;
         Ok(Query { with, body, order_by, limit, offset, span: self.since(start) })
     }
 
@@ -488,6 +487,15 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     // Expressions.
 
+    /// Expressions reached through query clauses still lie below the enclosing
+    /// analytic node. Isolate them from sibling clauses when computing its height.
+    fn expression_query(&mut self) -> Parsed<'s, (Query<'s, A>, u32)> {
+        let outer = core::mem::take(&mut self.clause_height);
+        let query = self.query()?;
+        let below = core::mem::replace(&mut self.clause_height, outer);
+        Ok((query, below))
+    }
+
     fn analytic(
         &self,
         analytic: Analytic<'s, A>,
@@ -515,9 +523,9 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         }
         let mut primary = if self.query_ahead()? {
             self.bump()?;
-            let query = self.query()?;
+            let (query, below) = self.expression_query()?;
             let close = self.expect_punct(Punct::RParen, "`)` to close the subquery")?;
-            self.analytic(Analytic::Subquery(query), cover(start, close), 0)?
+            self.analytic(Analytic::Subquery(query), cover(start, close), below)?
         } else if self.at_punct(Punct::LParen) {
             self.bump()?;
             let mut inner = self.expr_at(OR)?;
@@ -530,9 +538,9 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 return Err(self.expected("`(` and a query after `exists`"));
             }
             self.bump()?;
-            let query = self.query()?;
+            let (query, below) = self.expression_query()?;
             let close = self.expect_punct(Punct::RParen, "`)` to close the `exists` query")?;
-            self.analytic(Analytic::Exists(query), cover(start, close), 0)?
+            self.analytic(Analytic::Exists(query), cover(start, close), below)?
         } else if self.at_keyword(Keyword::Case) {
             self.case()?
         } else if self.at_keyword(Keyword::Cast) {
@@ -593,7 +601,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
     /// A call's arguments after its `(`, then an inner `order by`, `filter (where ..)` and
     /// `over (..)`. Without any of the three it is the subset's [`ExprKind::Call`].
     fn query_call(&mut self, function: Name<'s>) -> Parsed<'s, Node<'s, A>> {
-        let mut below = 0;
+        let outer = core::mem::take(&mut self.clause_height);
         let args = if self.eat_punct(Punct::Star)?.is_some() {
             CallArgs::Star
         } else {
@@ -601,9 +609,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             let mut args = Vec::new_in(self.alloc);
             if distinct || !self.at_punct(Punct::RParen) {
                 loop {
-                    let arg = self.expr_at(OR)?;
-                    below = below.max(arg.height);
-                    args.push(*arg.expr);
+                    args.push(self.top()?);
                     if self.eat_punct(Punct::Comma)?.is_none() {
                         break;
                     }
@@ -640,6 +646,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             None
         };
         let span = cover(function.span, close);
+        let below = core::mem::replace(&mut self.clause_height, outer);
         if order_by.is_empty() && filter.is_none() && over.is_none() {
             return self.node(ExprKind::Call { function, args }, span, below);
         }
@@ -702,7 +709,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             self.expect_word("row", "`row` after `current`")?;
             return Ok(Bound::CurrentRow);
         }
-        let offset = *self.expr_at(ADD)?.expr;
+        let offset = self.clause_expr(ADD)?;
         if self.eat_word("preceding")?.is_some() {
             return Ok(Bound::Preceding(offset));
         }
@@ -730,10 +737,10 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         negated: bool,
     ) -> Parsed<'s, Node<'s, A>> {
         self.bump()?;
-        let query = self.query()?;
+        let (query, below) = self.expression_query()?;
         let close = self.expect_punct(Punct::RParen, "`)` to close the `in` query")?;
         let span = cover(left.expr.span, close);
-        let height = left.height;
+        let height = left.height.max(below);
         let analytic = Analytic::InQuery { operand: *left.expr, query, negated };
         self.analytic(analytic, span, height)
     }

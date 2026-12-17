@@ -420,14 +420,21 @@ fn rejected_values_do_not_advance_the_stream() {
         ("", 0, 0, why::END_AT_VALUE),
         ("81 ff", 1, 1, why::INDEFINITE),
         ("a1 60 61 ff", 2, 2, why::NOT_UTF8),
+        // The inner count fits only if it reuses the outer sibling's bytes.
+        ("82 81 00", 1, 1, why::ARRAY_PAST_INPUT),
+        ("a2 60 a1 60 00", 2, 2, why::MAP_PAST_INPUT),
+        ("82 81 81 00", 2, 2, why::ARRAY_PAST_INPUT),
     ] {
         let bytes = hex(text, alloc);
+        let error = Error { at, why };
+        assert_eq!(crate::check(&bytes, Limits::DEFAULT, alloc), Err(error));
+        assert_eq!(read_in(&bytes, Limits::DEFAULT, alloc).map(drop), Err(error));
         let mut decoder = Decoder::new_in(&bytes, Limits::DEFAULT, alloc).unwrap();
         for _ in 0..events {
             assert!(decoder.next().unwrap().is_some());
         }
         for _ in 0..2 {
-            assert_eq!(decoder.next(), Err(Error { at, why }));
+            assert_eq!(decoder.next(), Err(error));
             assert_eq!(decoder.at(), at);
         }
     }

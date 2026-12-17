@@ -304,8 +304,7 @@ pub(crate) fn decode_snapshot_envelope<A: Allocator + Copy>(
 
     let doc = blaze_cbor::read_in(bytes, limits, alloc)?;
     let root = Cursor::root(&doc, alloc);
-
-    root.fields(|f| -> Result<DecodedEnvelope<A>, StateError> {
+    let (schema_hash, generation, committed) = root.fields(|f| -> Result<_, StateError> {
         let hash_cursor = f.cursor("schema_hash")?;
         let hash_slice = hash_cursor.bytes()?;
         let Ok(hash_arr): Result<[u8; 32], _> = hash_slice.try_into() else {
@@ -326,29 +325,29 @@ pub(crate) fn decode_snapshot_envelope<A: Allocator + Copy>(
             None => None,
         };
 
-        let preserved_unknown = match f.cursor_opt("unknown")? {
-            Some(uc) => {
-                let unknown = uc.map()?;
-                if unknown.is_empty() {
-                    return Err(StateError::from_shape(
-                        &uc.invalid("unknown", &"omit the field when empty"),
-                    ));
-                }
-                unknown.copy_in(alloc)
+        if let Some(uc) = f.cursor_opt("unknown")? {
+            if uc.map()?.is_empty() {
+                return Err(StateError::from_shape(
+                    &uc.invalid("unknown", &"omit the field when empty"),
+                ));
             }
-            None => Map::new_in(alloc),
-        };
+        }
+        let _ = f.cursor("value")?;
+        Ok((schema_hash, generation, committed))
+    })?;
 
-        let value = f.cursor("value")?.value().copy_in(alloc);
-
-        Ok(DecodedEnvelope {
-            committed,
-            schema_hash,
-            generation,
-            value,
-            preserved_unknown,
-        })
-    })
+    // Move the payloads only after strict field validation. The envelope has at most
+    // five entries, so extracting both fields never shifts a payload-sized map.
+    let mut envelope = doc.into_map()
+        .ok_or_else(|| StateError::invariant("missing snapshot envelope"))?;
+    let value = envelope.remove("value")
+        .ok_or_else(|| StateError::invariant("missing snapshot value"))?;
+    let preserved_unknown = match envelope.remove("unknown") {
+        Some(archive) => archive.into_map()
+            .ok_or_else(|| StateError::invariant("invalid snapshot archive"))?,
+        None => Map::new_in(alloc),
+    };
+    Ok(DecodedEnvelope { committed, schema_hash, generation, value, preserved_unknown })
 }
 
 fn decode_committed_gen<A: Allocator + Copy>(
@@ -488,7 +487,7 @@ impl<S: StateSchema, A: Allocator + Copy> StateRoot<S, A> {
             },
             StateQuery::JsonPath { expr, limits } => {
                 let matches = pointer::query(&root_val, expr, limits, self.alloc)?;
-                let mut out = OwnVec::try_with_capacity_in(matches.len(), self.alloc)?;
+                let mut out = OwnVec::try_with_capacity_in(matches.len().min(256), self.alloc)?;
                 for item in matches.as_slice() {
                     out.try_push(item.copy_in(self.alloc))
                         .map_err(|r| StateError::Alloc(r.why))?;
@@ -661,6 +660,25 @@ struct DiffFrame<'a, A: Allocator> {
     before: &'a Value<A>,
     after: &'a Value<A>,
     next: usize,
+    next_after: usize,
+}
+
+// Keys arrive in ascending order. Each entry is passed at most once per scan.
+fn sorted_match<'a, A: Allocator>(
+    map: &'a Map<A>,
+    index: &mut usize,
+    key: &str,
+) -> Option<&'a Value<A>> {
+    while let Some((candidate, value)) = map.sorted_at(*index) {
+        if candidate > key {
+            return None;
+        }
+        *index += 1;
+        if candidate == key {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn diff_pointer<'a, A: Allocator + Copy>(
@@ -704,7 +722,7 @@ pub fn diff_state_values<A: Allocator + Copy>(
 ) -> Result<OwnVec<ValueDiffEntry<A>, A>, StateError> {
     let mut out = OwnVec::new_in(alloc);
     let mut stack: OwnVec<DiffFrame<'_, A>, A> = OwnVec::new_in(alloc);
-    let mut frame = DiffFrame { step: Step::Root, before, after, next: 0 };
+    let mut frame = DiffFrame { step: Step::Root, before, after, next: 0, next_after: 0 };
 
     loop {
         let mut emit = |suffix: Step<'_>, kind, old: Option<&Value<A>>, new: Option<&Value<A>>| {
@@ -724,21 +742,26 @@ pub fn diff_state_values<A: Allocator + Copy>(
         let child = match (frame.before, frame.after) {
             (Value::Map(mb), Value::Map(ma)) => {
                 if frame.next == 0 {
-                    for (key, value) in mb.sorted() {
-                        if !ma.contains_key(key) {
-                            emit(Step::Key(key), ValueDiffKind::Removed, Some(value), None)?;
-                        }
-                    }
-                    for (key, value) in ma.sorted() {
-                        if !mb.contains_key(key) {
-                            emit(Step::Key(key), ValueDiffKind::Added, None, Some(value))?;
+                    // Merge the sorted views in each direction to retain removal-first
+                    // output order without doing a fresh key lookup for every entry.
+                    for (source, other, kind) in [
+                        (mb, ma, ValueDiffKind::Removed),
+                        (ma, mb, ValueDiffKind::Added),
+                    ] {
+                        let mut index = 0;
+                        for (key, value) in source.sorted() {
+                            if sorted_match(other, &mut index, key).is_none() {
+                                let old = (kind == ValueDiffKind::Removed).then_some(value);
+                                let new = (kind == ValueDiffKind::Added).then_some(value);
+                                emit(Step::Key(key), kind, old, new)?;
+                            }
                         }
                     }
                 }
                 let mut child = None;
                 while let Some((key, old)) = mb.sorted_at(frame.next) {
                     frame.next += 1;
-                    if let Some(new) = ma.get(key) {
+                    if let Some(new) = sorted_match(ma, &mut frame.next_after, key) {
                         child = Some((Step::Key(key), old, new));
                         break;
                     }
@@ -782,7 +805,7 @@ pub fn diff_state_values<A: Allocator + Copy>(
         };
         if let Some((step, before, after)) = child {
             stack.try_push(frame).map_err(|r| StateError::Alloc(r.why))?;
-            frame = DiffFrame { step, before, after, next: 0 };
+            frame = DiffFrame { step, before, after, next: 0, next_after: 0 };
         } else if let Some(parent) = stack.pop() {
             frame = parent;
         } else {
@@ -796,7 +819,7 @@ pub fn diff_state_values_tab<A: Allocator + Copy>(
     entries: &[ValueDiffEntry<A>],
     alloc: A,
 ) -> Result<OwnString<A>, StateError> {
-    let mut rows = OwnVec::try_with_capacity_in(entries.len(), alloc)?;
+    let mut rows = OwnVec::try_with_capacity_in(entries.len().min(256), alloc)?;
     for entry in entries {
         let mut row = Map::new_in(alloc);
         let _ = row.insert(

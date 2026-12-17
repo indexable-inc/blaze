@@ -24,7 +24,7 @@ use blaze_own::{
 
 use crate::{
     Cursor, FromValue, Map, ShapeError, Step, Value,
-    path::closest,
+    path::{Asked, closest},
     write_step,
 };
 
@@ -193,7 +193,7 @@ pub fn decode_lossy<T: FromValueLossy<A>, A: Allocator + Clone>(
 
 struct LossyState<A: Allocator> {
     /// Field names asked for, in order asked.
-    asked: Vec<&'static str, A>,
+    asked: Asked<A>,
     /// Preserved unknown sub-maps merged up from nested lossy struct reads.
     nested_unknown: Map<A>,
     /// Dotted paths of defaulted fields (both at this level and from nested structs).
@@ -218,7 +218,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
             cursor,
             map,
             state: RefCell::new(LossyState {
-                asked: Vec::new_in(alloc.clone()),
+                asked: Asked::new(alloc.clone()),
                 nested_unknown: Map::new_in(alloc.clone()),
                 defaulted: Vec::new_in(alloc),
             }),
@@ -226,10 +226,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     }
 
     fn ask(&self, key: &'static str) {
-        let mut state = self.state.borrow_mut();
-        if !state.asked.iter().any(|name| *name == key) {
-            state.asked.push(key);
-        }
+        self.state.borrow_mut().asked.ask(key);
     }
 
     fn record_defaulted(&self, key: &str) {
@@ -372,29 +369,32 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     fn finish<T>(self, value: T, plant: impl Planted<LossyPlant>) -> Decoded<T, A> {
         let alloc = self.cursor.alloc().clone();
         let mut state = self.state.into_inner();
-        let mut unknown = Map::new_in(alloc.clone());
+        let mut pending = Vec::new_in(alloc.clone());
 
         for (key, val) in self.map.iter() {
-            if !state.asked.iter().any(|name| *name == key) {
+            if !state.asked.contains(key) {
                 if !plant.has(LossyPlant::DropUnknownFields) {
-                    unknown.insert(
+                    pending.push((
                         String::from_str_in(key, alloc.clone()),
                         val.copy_in(alloc.clone()),
-                    );
+                    ));
                 }
-            } else if let Some(child_unknown) = state.nested_unknown.remove(key) {
-                unknown.insert(String::from_str_in(key, alloc.clone()), child_unknown);
+            } else if let Some(child) = state.nested_unknown.get_mut(key) {
+                let moved = core::mem::replace(child, Value::Null);
+                pending.push((String::from_str_in(key, alloc.clone()), moved));
             }
         }
         // Preserve any nested unknown entry merged under a key not directly in `self.map`.
         for (key, val) in state.nested_unknown.iter() {
-            if !unknown.contains_key(key) {
-                unknown.insert(
+            if !self.map.contains_key(key) {
+                pending.push((
                     String::from_str_in(key, alloc.clone()),
                     val.copy_in(alloc.clone()),
-                );
+                ));
             }
         }
+        let mut unknown = Map::new_in(alloc);
+        unknown.append_disjoint(pending);
 
         if plant.has(LossyPlant::DropDefaultedPath) {
             let _ = state.defaulted.pop();
@@ -429,7 +429,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<Decoded<T, A>, E> {
         let fields = LossyFields::new(self)?;
         let value = read(&fields)?;
-        self.check_lossy_fields(fields.map, fields.state.borrow().asked.as_slice())?;
+        self.check_lossy_fields(fields.map, &fields.state.borrow().asked)?;
         Ok(fields.finish(value, plant))
     }
 }
@@ -458,12 +458,13 @@ pub fn merge_unknown_into_planted<A: Allocator + Clone>(
     stack.push((map, unknown));
     while let Some((dst, src)) = stack.pop() {
         let existing = dst.len();
+        let mut pending = Vec::new_in(alloc.clone());
         for (key, src_val) in src.iter() {
             if !dst.contains_key(key) {
-                dst.insert(
+                pending.push((
                     String::from_str_in(key, alloc.clone()),
                     src_val.copy_in(alloc.clone()),
-                );
+                ));
             } else if plant.has(LossyPlant::OverwriteOnMerge)
                 && !matches!((dst.get(key), src_val), (Some(Value::Map(_)), Value::Map(_)))
             {
@@ -473,6 +474,7 @@ pub fn merge_unknown_into_planted<A: Allocator + Clone>(
                 );
             }
         }
+        dst.append_disjoint(pending);
         // Only descend into entries that already existed in `dst` before the inserts above.
         for (key, dst_val) in Map::values_mut(dst).take(existing) {
             if let Value::Map(dst_child) = dst_val {
@@ -640,7 +642,7 @@ where
 {
     let list = cursor.list()?;
     let alloc = cursor.alloc().clone();
-    let mut items = Vec::with_capacity_in(list.len(), alloc.clone());
+    let mut items = Vec::with_capacity_in(list.len().min(crate::map::INITIAL_ITEMS), alloc.clone());
     let mut degraded_count = 0usize;
     let mut index = 0usize;
     cursor.each(|item_cursor| {

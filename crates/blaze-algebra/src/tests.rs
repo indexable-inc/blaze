@@ -914,6 +914,40 @@ fn jvp_hvp_and_active_vars_sparsity_match_full_hessian_oracle() {
 }
 
 #[test]
+fn format_expr_bounds_repeated_expansion_of_shared_sums() {
+    let mut g = ExprGraph::new_in(heap());
+    let (_, mut sum) = g.var("x");
+    for _ in 0..21 {
+        sum = g.add(sum, sum);
+    }
+    assert!(matches!(
+        format_expr(&g, sum),
+        Err(crate::AlgebraError::SaturationBoundHit { .. })
+    ));
+}
+
+#[test]
+fn lean_export_binds_each_shared_sum_once_per_side() {
+    let mut pat = [PatNode::Var(0); 17];
+    for (i, node) in pat.iter_mut().enumerate().skip(1) {
+        *node = PatNode::Add(i - 1, i - 1);
+    }
+    let rule = crate::AlgebraicRule {
+        name: "shared_sum",
+        mode: RewriteMode::FastMath,
+        requires: "",
+        doc: "Repeated doubling is reflexive.",
+        lhs: &pat,
+        rhs: &pat,
+    };
+    let lean = export_lean_theorems(&[rule], &[], heap());
+    let src = lean.as_str();
+    assert_eq!(src.matches("let p").count(), 2 * (pat.len() - 2));
+    assert_eq!(src.matches(" + ").count(), 2 * (pat.len() - 1));
+    assert_eq!(src.matches("(p15 + p15)").count(), 2);
+}
+
+#[test]
 fn declarative_rules_table_drives_egraph_and_exports_lean4_obligations() {
     // 1. Same STANDARD_REWRITE_RULES drives Rust e-graph saturation:
     let s = SymScope::new_in(heap());

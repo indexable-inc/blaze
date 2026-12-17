@@ -285,6 +285,8 @@ fn edits_keep_a_toml_1_1_inline_table() {
         (removed("a = { x = 1, }\n", "x"), "a = { }\n"),
         // An entry of a dotted table stands between `x` and its next sibling `y`.
         (removed("a = { b.c = 1, x = 2, b.d = 3, y = 4 }\n", "x"), "a = { b.c = 1, b.d = 3, y = 4 }\n"),
+        (removed("a = { b.c = 1, x = 2, b.d = [{ z = 3 }], y = 4 }\n", "y"), "a = { b.c = 1, x = 2, b.d = [{ z = 3 }] }\n"),
+        (set("a = { b.c = 1, x = 2, b.d = [3] }\n"), "a = { b.c = 1, x = 2, b.d = [3], k = 3 }\n"),
         (set("a = {\n  x = 1, # one\n  y = 2,\n}\n"), "a = {\n  x = 1, # one\n  y = 2, k = 3,\n}\n"),
         (set("a = { x = 1 # c\n}\n"), "a = { x = 1, k = 3 # c\n}\n"),
         (set("a = {\n}\n"), "a = { k = 3 }\n"),
@@ -352,6 +354,23 @@ fn nested_toml(n: usize) -> StdString {
         text.push_str(if i % 2 == 0 { "]" } else { " }" });
     }
     text
+}
+
+#[test]
+fn dotted_keys_multiply_inline_depth_without_recursing() {
+    small_stack(|| {
+        let limits = Limits::CARGO;
+        let key = format!("{}z", "k.".repeat(limits.most_key_parts - 1));
+        let open = format!("{{ {key} = ");
+        let text = format!("a = {}1{}\n", open.repeat(limits.most_depth), " }".repeat(limits.most_depth));
+        with_doc(&text, |doc| {
+            assert_eq!(doc.len(), 2 + limits.most_depth * limits.most_key_parts);
+            let value = doc.to_value_in(heap());
+            let mut out = String::new_in(heap());
+            write_inline(value.get("a").unwrap(), &mut out).unwrap();
+            assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
+        });
+    });
 }
 
 #[test]
@@ -1082,7 +1101,11 @@ fn said_before(what: What) -> StdString {
         What::BadEscape { found } => format!("`\\{found}` is no escape"),
         What::NotAScalar { value } => format!("U+{value:04X} is not a Unicode scalar value"),
         What::Closed { first } => format!("the inline table or array at byte {first} is closed once written"),
-        other => panic!("no oracle for {other:?}"),
+        What::TooManyNodes { .. } | What::KeyTooLong { .. } | What::End { .. }
+        | What::BareCarriageReturn | What::LeadingZero | What::Underscore | What::NumberTooLong { .. }
+        | What::IntegerOutOfRange | What::FloatOutOfRange | What::NoSuchDatetime | What::Duplicate { .. }
+        | What::Redefined { .. } | What::NotATable { .. } | What::NotAnArrayOfTables { .. }
+        | What::Memory(_) => panic!("no oracle for {what:?}"),
     }
 }
 
@@ -1248,7 +1271,11 @@ fn indexed_keys_compare_decoded_text_within_each_parent() {
     text.push_str("[[a]]\n'é'=2\n[[a]]\n'é'=3\n");
     with_doc(&text, |doc| {
         assert_eq!(doc.root().children().next().unwrap().as_integer(), Some(0));
-        assert_eq!(doc.root().get("a").unwrap().children().count(), 2);
+        assert_eq!(doc.root().len(), 1026);
+        let array = doc.root().get("a").unwrap();
+        assert_eq!(array.len(), 2);
+        assert_eq!(array.at(1).unwrap().get("é").unwrap().as_integer(), Some(3));
+        assert!(array.at(usize::MAX).is_none());
     });
 }
 

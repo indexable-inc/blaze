@@ -9,6 +9,7 @@ use core::alloc::Allocator;
 
 use blaze_columns::{Batch, Column, Field, Name, Scalar, Texts, Type, Values};
 use blaze_int::Int;
+use blaze_kit::Dict;
 use blaze_own::{String, Vec};
 
 use crate::{
@@ -41,9 +42,19 @@ pub(crate) fn decoded_room(name: &str, scalar: Scalar, entries: usize, rows: usi
         .ok_or_else(|| ParquetError::TooLarge { column: column_name(name), what: "decoded column buffers past 1 GiB" })
 }
 
-fn reserve_hybrid<T, A: Allocator>(out: &mut Vec<T, A>, count: usize, name: &str) -> Result<(), ParquetError> {
-    out.try_reserve_exact(count)
-        .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "cannot allocate levels or dictionary indices" })
+// Grow only after a run has been decoded. A short page can claim the full expansion limit.
+fn decode_hybrid<T, A: Allocator>(
+    out: &mut Vec<T, A>, bytes: &[u8], width: u8, count: usize, name: &str,
+    what: &'static str, mut convert: impl FnMut(u32) -> T,
+) -> Result<usize, ParquetError> {
+    let mut allocation = Ok(());
+    let used = levels::decode(bytes, width, count, |value| {
+        if allocation.is_ok() && out.try_push(convert(value)).is_err() {
+            allocation = Err(ParquetError::TooLarge { column: column_name(name), what: "cannot allocate levels or dictionary indices" });
+        }
+    });
+    allocation?;
+    used.map_err(|_| corrupt(name, what))
 }
 
 /// How a top-level column is read: its leaf, its levels and the type it is read as.
@@ -292,10 +303,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         // The deprecated `min`/`max` are in signed order: read only for a signed column.
         let low = stats.min_value.as_deref().or(if unsigned { None } else { stats.min.as_deref() });
         let high = stats.max_value.as_deref().or(if unsigned { None } else { stats.max.as_deref() });
-        let range = match (low.and_then(decode), high.and_then(decode)) {
-            (Some(low), Some(high)) => Some((low, high)),
-            (None, _) | (Some(_), None) => None,
-        };
+        let range = low.and_then(decode).zip(high.and_then(decode));
         Some(IntStats { nulls: stats.null_count, range })
     }
 
@@ -339,12 +347,25 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
 
     /// The columns named `names`, a batch a row group; a name the file lacks is refused.
     pub fn read_named(&self, names: &[&str]) -> Result<Vec<Batch<A>, A>, ParquetError> {
+        // Index the projection once and keep the first field matching each requested name.
+        let mut requested = Dict::<u32, &str, A>::new_in(self.alloc);
+        let mut first = Vec::new_in(self.alloc);
+        for &name in names {
+            let code = requested.try_push(name)
+                .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "cannot index requested columns" })?;
+            if code.widen_to::<usize>() == first.len() {
+                first.push(None);
+            }
+        }
+        for (index, field) in self.fields.iter().enumerate() {
+            if let Some(code) = requested.code_of(&field.name()) {
+                first[code.widen_to::<usize>()].get_or_insert(index);
+            }
+        }
         let mut columns = Vec::with_capacity_in(names.len(), self.alloc);
-        for name in names {
-            columns.push(
-                self.column(name)
-                    .ok_or(ParquetError::Field { column: column_name(name), why: "a column the file does not have" })?,
-            );
+        for (&name, &code) in names.iter().zip(requested.codes()) {
+            columns.push(first[code.widen_to::<usize>()]
+                .ok_or_else(|| ParquetError::Field { column: column_name(name), why: "a column the file does not have" })?);
         }
         self.read(&columns)
     }
@@ -495,7 +516,20 @@ pub(crate) fn footer<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<(Fil
     let start = data.len().checked_sub(len).filter(|&at| at >= MAGIC.len())
         .ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
     let metadata = data.get(start..).ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
-    Ok((meta::read_file_meta(metadata, alloc)?, start))
+    let meta = meta::read_file_meta(metadata, alloc)?;
+    // Bound total work for both reading and merging, regardless of physical chunk order.
+    // Out-of-file chunks are rejected lazily by the reader before it touches any bytes.
+    let mut remaining = start - MAGIC.len();
+    for group in meta.row_groups.iter() {
+        for column in group.columns.iter().filter_map(|chunk| chunk.local_meta()) {
+            if let (Ok(offset), Ok(size)) = (usize::try_from(column.start()), usize::try_from(column.total_compressed_size)) {
+                if offset >= MAGIC.len() && offset.checked_add(size).is_some_and(|end| end <= start) {
+                    remaining = remaining.checked_sub(size).ok_or_else(|| corrupt("", "column chunks exceed the file's data"))?;
+                }
+            }
+        }
+    }
+    Ok((meta, start))
 }
 
 /// A column's values as they are read: one buffer of the type the column is read as.
@@ -570,7 +604,12 @@ impl<A: Allocator + Copy> Sink<A> {
                 }
                 append_text(it, room, from.get(at), name)?;
             }
-            (Sink::Bool(_) | Sink::I32(_) | Sink::U16(_) | Sink::U32(_) | Sink::I64(_) | Sink::U64(_) | Sink::F64(_) | Sink::Text(_, _), _) => {
+            (
+                Sink::Bool(_) | Sink::I32(_) | Sink::U16(_) | Sink::U32(_)
+                | Sink::I64(_) | Sink::U64(_) | Sink::F64(_) | Sink::Text(_, _),
+                Sink::Bool(_) | Sink::I32(_) | Sink::U16(_) | Sink::U32(_)
+                | Sink::I64(_) | Sink::U64(_) | Sink::F64(_) | Sink::Text(_, _),
+            ) => {
                 return Err(corrupt(name, "a dictionary of another type than its column"));
             }
         }
@@ -891,13 +930,12 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
     /// `count` levels of at most `max` into `out`, from the hybrid in `bytes`.
     fn levels(&self, bytes: &[u8], max: u8, count: usize, out: &mut Vec<u8, A>) -> Result<(), ParquetError> {
         out.clear();
-        reserve_hybrid(out, count, self.name)?;
         let mut over = false;
-        let used = levels::decode(bytes, levels::bit_width(max.into()), count, |level| {
-            over |= level > u32::from(max);
-            out.push(level.truncate_to::<u8>());
-        })
-        .map_err(|_| corrupt(self.name, "levels that end early or say too much"))?;
+        let used = decode_hybrid(out, bytes, levels::bit_width(max.into()), count, self.name,
+            "levels that end early or say too much", |level| {
+                over |= level > u32::from(max);
+                level.truncate_to::<u8>()
+            })?;
         if used != bytes.len() {
             return Err(corrupt(self.name, "trailing bytes in levels"));
         }
@@ -973,9 +1011,8 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
                 let dict = dict.ok_or_else(|| corrupt(name, "dictionary indices before a dictionary page"))?;
                 let (&width, packed) = values.split_first().ok_or_else(|| corrupt(name, "a page of no indices' width"))?;
                 let mut indices = Vec::new_in(self.alloc);
-                reserve_hybrid(&mut indices, present, name)?;
-                let used = levels::decode(packed, width, present, |it| indices.push(it))
-                    .map_err(|_| corrupt(name, "dictionary indices that end early or say too much"))?;
+                let used = decode_hybrid(&mut indices, packed, width, present, name,
+                    "dictionary indices that end early or say too much", |it| it)?;
                 if used != packed.len() {
                     return Err(corrupt(name, "trailing bytes in dictionary indices"));
                 }
