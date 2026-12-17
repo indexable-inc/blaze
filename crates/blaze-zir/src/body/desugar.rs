@@ -1223,7 +1223,7 @@ mod tests {
             assert!(view.diags.is_empty(), "{src}");
             let mut loops = 0;
             for i in 0..view.exprs.len() {
-                if let Expr::Loop { source, .. } = view.expr(ExprId(i as u32)).unwrap() {
+                if let Expr::Loop { source, .. } = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() {
                     assert_eq!(source, LoopSource::ForLoop, "{src}");
                     loops += 1;
                 }
@@ -1245,7 +1245,7 @@ mod tests {
             let mut diags = view.diags();
             let diag = diags.next().expect(src).unwrap();
             assert_eq!(diag.kind, DiagKind::Syntax);
-            assert_eq!(diag.range.raw().start as usize, src.rfind("..").unwrap());
+            assert_eq!(usize::try_from(diag.range.raw().start).unwrap(), src.rfind("..").unwrap());
             assert!(diags.next().is_none());
         }
         let src = "fn f() { (.., S(x, ..), [.., y]) = (1, S(2), [3]); }";

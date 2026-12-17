@@ -370,7 +370,7 @@ mod tests {
             #[r#repr(r#C)] #[r#blaze::r#linear] struct S;"#;
         let alloc = blaze_own::testing::heap().alloc();
         let file = guard(with alloc = alloc { ZirFile::parse(text) }.expect("raw attributes"), alloc);
-        assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::CfgGate as u8).count(), 2);
+        assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::CfgGate.byte()).count(), 2);
         assert_eq!(file.item_flags[0], item_flags::CFG_GATED);
         assert_eq!(file.item_metadata(0).repr.flags, repr_flags::C);
         assert_eq!(file.item_metadata(0).blaze, blaze_flags::LINEAR);

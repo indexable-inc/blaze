@@ -534,7 +534,7 @@ mod tests {
         ] {
             let args = CheckedReprArgs::parse_str(text).unwrap();
             assert_eq!(args.align(), Some(n));
-            assert_eq!(args.align_shift(), Some(n.trailing_zeros() as u8));
+            assert_eq!(args.align_shift(), Some(u8::try_from(n.trailing_zeros()).unwrap()));
         }
         for (text, n) in [
             ("(packed ( 4 ))", 4),
@@ -546,7 +546,7 @@ mod tests {
         ] {
             let args = CheckedReprArgs::parse_str(text).unwrap();
             assert_eq!(args.packed(), Some(n));
-            assert_eq!(args.packed_shift(), Some(n.trailing_zeros() as u8));
+            assert_eq!(args.packed_shift(), Some(u8::try_from(n.trailing_zeros()).unwrap()));
         }
     }
 

@@ -906,7 +906,7 @@ impl ZirFile {
 #[test]
 fn column_displacement_includes_the_root_field_offset() {
     let offset = MAGIC.len() + 2 * core::mem::size_of::<u32>();
-    let root = (1u64 << 31) - offset as u64;
+    let root = (1u64 << 31) - u64::try_from(offset).unwrap();
     let tags = column_ref::<u8>(root, offset, 0, 1).unwrap();
     assert_eq!(tags.offset, i32::MIN);
     assert!(matches!(column_ref::<u8>(root + 1, offset, 0, 1),

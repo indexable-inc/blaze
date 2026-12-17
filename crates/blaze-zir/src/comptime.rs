@@ -967,11 +967,11 @@ mod tests {
             assert!(slab.file.raw_tokens.is_empty());
             slab.view().validate().expect("valid ZirView");
             assert_eq!(slab.file.item_count(), 3);
-            assert_eq!(slab.file.item_kind[0], ItemKind::Struct as u8);
+            assert_eq!(slab.file.item_kind[0], ItemKind::Struct.byte());
             assert_eq!(slab.file.item_name_text(0), "UserPatch");
             assert_eq!(slab.file.item_sig_hash[0], entry.key.0);
             assert_eq!(slab.file.item_metadata(0).blaze & blaze_flags::REFLECT, blaze_flags::REFLECT);
-            assert_eq!(slab.file.item_kind[1], ItemKind::Field as u8);
+            assert_eq!(slab.file.item_kind[1], ItemKind::Field.byte());
             assert_eq!(slab.file.item_name_text(1), "id");
             assert_eq!(synthesized_item_detail_text(slab.view(), 1), Some("Option<u64>"));
             assert_eq!(slab.file.item_parent[1], 0);
@@ -1025,7 +1025,7 @@ mod tests {
             let patch_idx = (0..view.item_kind.len())
                 .find(|&i| view.item_name_text(i) == "Patch")
                 .expect("Patch assoc type");
-            let alias1 = extract_comptime_type_alias(view, ItemIdx(patch_idx as u32))
+            let alias1 = extract_comptime_type_alias(view, ItemIdx(u32::try_from(patch_idx).unwrap()))
                 .expect("blanket Patch alias");
             assert_eq!(alias1.fn_name, "Partial");
             assert_eq!(alias1.arg_text, "T");
@@ -1033,9 +1033,10 @@ mod tests {
             // 3. `comptime for f in User::FIELDS { ... }` inside `impl User`
             let impl_idx = (0..view.item_kind.len())
                 .rev()
-                .find(|&i| view.item_kind[i] == ItemKind::Impl as u8)
+                .find(|&i| view.item_kind[i] == ItemKind::Impl.byte())
                 .expect("impl User");
-            let blocks = guard(extract_comptime_for_blocks(view, ItemIdx(impl_idx as u32)), alloc);
+            let implementation = ItemIdx(u32::try_from(impl_idx).unwrap());
+            let blocks = guard(extract_comptime_for_blocks(view, implementation), alloc);
             assert_eq!(blocks.len(), 1);
             assert_eq!(blocks.as_slice()[0].loop_var, "f");
             assert_eq!(blocks.as_slice()[0].iter_target, "User::FIELDS");
@@ -1046,14 +1047,14 @@ mod tests {
             assert_eq!(tmpls.as_slice()[1].name_template, "set_{f.name}");
 
             let explicit = guard(
-                extract_explicit_impl_items(view, ItemIdx(impl_idx as u32), blocks.as_slice()),
+                extract_explicit_impl_items(view, implementation, blocks.as_slice()),
                 alloc,
             );
             assert_eq!(
                 explicit.as_slice(),
                 &[ExistingAssocItem { kind: AssocItemKind::Fn, name: "existing" }]
             );
-            assert_eq!(extract_impl_receiver_name(view, ItemIdx(impl_idx as u32)), Some("User"));
+            assert_eq!(extract_impl_receiver_name(view, implementation), Some("User"));
 
             // 4. Expand directly into a validated ZirSlab!
             let mut arena = guard(ComptimeTypeArena::new(), alloc);

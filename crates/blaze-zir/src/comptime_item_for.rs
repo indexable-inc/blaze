@@ -1841,7 +1841,7 @@ mod tests {
             assert_eq!(view.item_kind.len(), 17);
 
             for (i, &expected_ty) in PRIM_TYPE_NAMES.iter().enumerate() {
-                assert_eq!(view.item_kind[i], ItemKind::Impl as u8);
+                assert_eq!(view.item_kind[i], ItemKind::Impl.byte());
                 assert_eq!(
                     extract_impl_receiver_name(view, ItemIdx(u32::try_from(i).unwrap())),
                     Some(expected_ty),
@@ -1930,7 +1930,7 @@ mod tests {
                 };
                 let view = payload.slab.view();
                 assert_eq!(count_top_level_items(view), 2, "{src}");
-                assert_eq!(view.item_kind[1], ItemKind::Fn as u8, "{src}");
+                assert_eq!(view.item_kind[1], ItemKind::Fn.byte(), "{src}");
                 assert_eq!(view.item_name_text(1), "next", "{src}");
             }
         }

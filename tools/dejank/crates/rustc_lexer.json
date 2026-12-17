@@ -1,6 +1,11 @@
 {
   "crate": "rustc_lexer",
   "status": "clean",
+  "lane": "H458",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "Nine inline snapshots in src/tests.rs invoke test_utils::expect!, a macro_rules! macro rejected by blaze-expand for Blaze callers. test-utils/src/expect.rs::locate requires the expect! call syntax for UPDATE_EXPECT, so replacing the calls with plain string comparisons would lose snapshot updates."
+  ],
   "wave": 3,
   "last_pr": 4060,
   "fixed": [
@@ -14,6 +19,16 @@
         "crates/rustc_lexer/src/lib.rs",
         "crates/rustc_lexer/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H458",
+      "severity": "P2",
+      "summary": "Remove direct test std usage and two raw delimiter count casts.",
+      "mechanism": "Use test-only alloc for String and fmt::format with format_args!, and widen u8::MAX with usize::from for the 255 and 256 hash fixtures.",
+      "files": [
+        "crates/rustc_lexer/src/lib.rs",
+        "crates/rustc_lexer/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -23,6 +38,7 @@
     "notes": "Vendored pinned-nightly upstream rustc_lexer (#![no_std] sans-IO with minimal blaze-unicode and zero-alloc frontmatter markers) kept verbatim as the ground-truth lexer for parser and proc_macro TokenStream::from_str."
   },
   "conclusions": [
+    "H458 static audit/refactor only. No local builds, checks or tests ran. Production remains allocation-free. The 2024 manifest has only test-utils as a dev-dependency. No direct std or bstd paths, casts, macro definitions, allow attributes or unsafe code remain under src. Retained the nine expect! calls for snapshot diagnostics and updates.",
     "Audited in Wave-2 (#3927 H32) and Wave-3 cross-crate tuple (#3952 H93): zero concrete P0/P1 defects or cross-crate tokenization divergences found against blaze-lex and parser within representable u32 token lengths.",
     "Token kinds, literal kinds, raw delimiter counting, guarded strings, c-strings, raw lifetimes, nested block comments, doc comments, frontmatter fences, and Unicode XID/whitespace rules align 100% across rustc_lexer, blaze-lex, and parser (#3952).",
     "Downstream follow-ups noted during tuple audit (outside H93 scope): crates/blaze-cli/src/print.rs (FileTokens::item_range + edition slot table), crates/blaze-zir/src/{split,chunk_split}.rs (edition-aware skip_body_with), and crates/blaze-zir/src/body/fmt.rs (nested f-string/raw-regex interpolation scanning).",

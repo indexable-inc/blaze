@@ -1,4 +1,4 @@
-use std::{format, string::String};
+use alloc::{fmt::format, string::String};
 
 use test_utils::{Expect, expect};
 
@@ -16,7 +16,7 @@ fn guarded_string_after_guarded_prefix() {
 }
 
 fn check_raw_str(s: &str, expected: Result<u8, RawStrError>) {
-    let s = &format!("r{}", s);
+    let s = &format(format_args!("r{s}"));
     let mut cursor = Cursor::new(s, FrontmatterAllowed::No);
     cursor.bump();
     let res = cursor.raw_double_quoted_string(0);
@@ -38,7 +38,7 @@ fn newline_fence_is_upstreams_find() {
                 rest /= 3;
             }
             for dashes in 0..=4usize {
-                let upstream = text.find(&format!("\n{:-<1$}", "", dashes));
+                let upstream = text.find(&format(format_args!("\n{:-<1$}", "", dashes)));
                 assert_eq!(find_newline_fence(&text, dashes), upstream, "{text:?} with {dashes} dashes");
             }
         }
@@ -99,8 +99,8 @@ fn test_unterminated_no_pound() {
 #[test]
 fn test_too_many_hashes() {
     let max_count = u8::MAX;
-    let hashes1 = "#".repeat(max_count as usize);
-    let hashes2 = "#".repeat(max_count as usize + 1);
+    let hashes1 = "#".repeat(usize::from(max_count));
+    let hashes2 = "#".repeat(usize::from(max_count) + 1);
     let middle = "\"abc\"";
     let s1 = [&hashes1, middle, &hashes1].join("");
     let s2 = [&hashes2, middle, &hashes2].join("");
@@ -160,8 +160,9 @@ fn test_valid_shebang() {
 }
 
 fn check_lexing(src: &str, frontmatter_allowed: FrontmatterAllowed, expect: Expect) {
-    let actual: String =
-        tokenize(src, frontmatter_allowed).map(|token| format!("{:?}\n", token)).collect();
+    let actual: String = tokenize(src, frontmatter_allowed)
+        .map(|token| format(format_args!("{token:?}\n")))
+        .collect();
     expect.assert_eq(&actual)
 }
 

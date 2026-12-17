@@ -402,7 +402,7 @@ mod tests {
             let mut columns = file_items::TokenColumns::new();
             let kinds = [K::FN_KW, K::GEN_KW, K::L_PAREN, K::R_PAREN, K::L_CURLY, K::R_CURLY];
             for &(start, end, at) in &places {
-                let word = parser::word(kinds[at as usize], K::EOF, Edition::Edition2024);
+                let word = parser::word(kinds[usize::try_from(at).unwrap()], K::EOF, Edition::Edition2024);
                 columns.push(word, start, end).unwrap();
             }
             for columns in [None, Some(&columns)] {
@@ -441,7 +441,7 @@ mod tests {
             tokens.open(Delim::Paren, marked).unwrap();
             tokens.literal(LitKind::Integer, "-1i32", 3, marked).unwrap();
             tokens.close(Delim::Paren, marked).unwrap();
-            let origins = (0..tokens.len()).map(|at| TokenOrigin::Def(at as u32));
+            let origins = (0..tokens.len()).map(|at| TokenOrigin::Def(u32::try_from(at).unwrap()));
             let expansion = test_expansion(tokens, origins, None);
             let slab = crate::scratch::guard(ZirSlab::from_expansion(
                 &expansion, Edition::Edition2021, Extensions::NONE, Fragment::Expr,
@@ -456,7 +456,7 @@ mod tests {
             assert_eq!(view.raw_token_text(6), "1i32");
             assert_eq!(view.token_input(5), Some(RangeU32 { start: 6, end: 7 }));
             assert_eq!(view.token_input(5), view.token_input(6));
-            assert!(view.tags.contains(&(ZirTag::Unary as u8)));
+            assert!(view.tags.contains(&ZirTag::Unary.byte()));
         }
     }
 
@@ -478,7 +478,7 @@ mod tests {
             for (at, piece) in ["macro_rules", "!", "exported", "{", "(", ")", "=", ">", "{",
                 "$crate", "(", "'", "a", ",", "0u32", ")", "}", "}"].into_iter().enumerate()
             {
-                let at = at as u32;
+                let at = u32::try_from(at).unwrap();
                 let spacing = Spacing::Alone;
                 let kind = match piece {
                     "{" => TokenKind::Open(Delim::Brace),
@@ -496,9 +496,9 @@ mod tests {
                 if piece != "a" && piece != ">" && !text.is_empty() {
                     text.push(' ');
                 }
-                let start = text.len() as u32;
+                let start = u32::try_from(text.len()).unwrap();
                 text.push_str(piece);
-                places.push((start, text.len() as u32, at));
+                places.push((start, u32::try_from(text.len()).unwrap(), at));
                 tokens.push(kind, spelling, if piece == "$crate" { marked } else { root }).unwrap();
                 if piece == "0u32" {
                     line = Some(at);
@@ -518,14 +518,14 @@ mod tests {
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
             let view = ZirView::read(&bytes).expect("rendered expansion round-trip");
             let word = |text| {
-                (0..view.raw_tokens.len()).find(|&at| view.raw_token_text(at) == text).unwrap() as u32
+                u32::try_from((0..view.raw_tokens.len()).find(|&at| view.raw_token_text(at) == text).unwrap()).unwrap()
             };
             let dollar = word("$");
             let crate_word = word("crate");
             for at in [dollar, crate_word] {
                 assert_eq!(view.token_input(at), Some(RangeU32 { start: 9, end: 10 }));
                 let node = view.token_context(at).unwrap().node().unwrap();
-                assert_eq!(view.hygiene[node as usize].node().mark.site, site);
+                assert_eq!(view.hygiene[usize::try_from(node).unwrap()].node().mark.site, site);
             }
             assert_eq!(view.token_input(word("'a")), Some(RangeU32 { start: 11, end: 13 }));
             assert_eq!(view.holes, &[Hole::new(word("0u32"), HoleOf::Line)]);
@@ -580,7 +580,7 @@ mod tests {
             assert_eq!(view.raw_tokens.len(), 6);
             assert_eq!(parser::word_kind(view.raw_tokens[0]), parser::SyntaxKind::IDENT);
             assert_ne!(view.raw_tokens[3] & parser::FRAGMENT, 0);
-            let call = ZirInst(view.tags.iter().position(|&tag| tag == ZirTag::MacroCall as u8).unwrap() as u32);
+            let call = ZirInst(u32::try_from(view.tags.iter().position(|&tag| tag == ZirTag::MacroCall.byte()).unwrap()).unwrap());
             assert_eq!(view.macro_call(call).unwrap().hygiene_ctx, 0);
             let origins = view.inst_origins(call);
             assert_eq!(origins[0].token_origin(), Some(TokenOrigin::Def(17)));
@@ -597,8 +597,8 @@ mod tests {
             assert_eq!(view.holes, &[Hole::new(3, HoleOf::Line)]);
             assert_eq!(view.raw_token_text(3), "0u32");
             let context = view.token_context(3).unwrap();
-            let inner = view.hygiene[context.node().unwrap() as usize].node();
-            let outer = view.hygiene[inner.parent.node().unwrap() as usize].node();
+            let inner = view.hygiene[usize::try_from(context.node().unwrap()).unwrap()].node();
+            let outer = view.hygiene[usize::try_from(inner.parent.node().unwrap()).unwrap()].node();
             assert_eq!(outer.parent.root_edition(), Some(edition));
             assert_eq!(outer.mark.of, blaze_tokens::MarkOf::Outer(ContentId([5; 32])));
             assert_eq!(outer.mark.site, site);

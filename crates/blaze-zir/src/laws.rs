@@ -402,23 +402,25 @@ mod tests {
             let view = file.view();
 
             let trait_idx = (0..view.item_kind.len())
-                .find(|&i| view.item_kind[i] == ItemKind::Trait as u8)
+                .find(|&i| view.item_kind[i] == ItemKind::Trait.byte())
                 .expect("trait item");
             let impl_idx = (0..view.item_kind.len())
-                .find(|&i| view.item_kind[i] == ItemKind::Impl as u8)
+                .find(|&i| view.item_kind[i] == ItemKind::Impl.byte())
                 .expect("impl item");
+            let trait_idx = ItemIdx(u32::try_from(trait_idx).unwrap());
+            let impl_idx = ItemIdx(u32::try_from(impl_idx).unwrap());
 
             // Erasure check: ONLY runtime `fn cmp` items appear as children of Trait and Impl!
             let trait_children: usize = (0..view.item_kind.len())
-                .filter(|&i| view.item_parent[i] == trait_idx as u32)
+                .filter(|&i| view.item_parent[i] == trait_idx.0)
                 .count();
             let impl_children: usize = (0..view.item_kind.len())
-                .filter(|&i| view.item_parent[i] == impl_idx as u32)
+                .filter(|&i| view.item_parent[i] == impl_idx.0)
                 .count();
             assert_eq!(trait_children, 1, "laws must be erased from runtime trait children");
             assert_eq!(impl_children, 1, "proofs must be erased from runtime impl children");
 
-            let laws = guard(extract_trait_laws(view, ItemIdx(trait_idx as u32)), alloc);
+            let laws = guard(extract_trait_laws(view, trait_idx), alloc);
             assert_eq!(laws.len(), 3);
             assert_eq!(laws.as_slice()[0].name, "reflexive");
             assert_eq!(laws.as_slice()[0].params_text, "&self, a: &T");
@@ -426,7 +428,7 @@ mod tests {
             assert_eq!(laws.as_slice()[1].name, "antisymmetric");
             assert_eq!(laws.as_slice()[2].name, "transitive");
 
-            let proofs = guard(extract_impl_proofs(view, ItemIdx(impl_idx as u32)), alloc);
+            let proofs = guard(extract_impl_proofs(view, impl_idx), alloc);
             assert_eq!(proofs.len(), 3);
             assert_eq!(proofs.as_slice()[0].law_name, "reflexive");
             assert_eq!(
@@ -472,13 +474,13 @@ mod tests {
             let bogus_file = guard(lower_file(bogus_src, Edition::Edition2024, ext).expect("lower bogus file"), alloc);
             let bv = bogus_file.view();
             let trait_idx = (0..bv.item_kind.len())
-                .find(|&i| bv.item_kind[i] == ItemKind::Trait as u8)
+                .find(|&i| bv.item_kind[i] == ItemKind::Trait.byte())
                 .unwrap();
             let impl_idx = (0..bv.item_kind.len())
-                .find(|&i| bv.item_kind[i] == ItemKind::Impl as u8)
+                .find(|&i| bv.item_kind[i] == ItemKind::Impl.byte())
                 .unwrap();
-            let blaws = guard(extract_trait_laws(bv, ItemIdx(trait_idx as u32)), alloc);
-            let bproofs = guard(extract_impl_proofs(bv, ItemIdx(impl_idx as u32)), alloc);
+            let blaws = guard(extract_trait_laws(bv, ItemIdx(u32::try_from(trait_idx).unwrap())), alloc);
+            let bproofs = guard(extract_impl_proofs(bv, ItemIdx(u32::try_from(impl_idx).unwrap())), alloc);
             assert!(blaws.is_empty(), "non-`law` identifier must not extract as a trait law");
             assert!(bproofs.is_empty(), "non-`proof` identifier must not extract as an impl proof");
         }

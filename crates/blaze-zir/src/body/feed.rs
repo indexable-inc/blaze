@@ -614,7 +614,7 @@ impl<'z> ZirFeed<'z, '_> {
                         words
                     };
                     let mut adapted = crate::scratch::vector::<u32>(scratch);
-                    let comptime = self.zir.extensions.is_none()
+                    let comptime = self.zir.extensions != parser::Extensions::ALL_BLAZE
                         && crate::fingerprint::has_comptime_qualifier(self.zir, usize::try_from(self.item).ok()?);
                     let input = crate::syntax::metatype_tokens(
                         Tokens::new(&words, true), &words, true, self.zir.extensions, comptime, &mut adapted,
@@ -928,14 +928,14 @@ pub(super) mod macro_tests {
             let body = lower(text);
             let view = body.view();
             let mut bindings = (0..view.pats.len()).filter_map(|i| {
-                let id = PatId(i as u32);
+                let id = PatId(u32::try_from(i).unwrap());
                 let Pat::Bind { name, .. } = view.pat(id).unwrap() else { return None };
                 (view.name_text(name).unwrap() == "x").then_some(id)
             });
             let first = bindings.next().unwrap();
             let second = bindings.next().unwrap();
             let captures = (0..view.exprs.len()).filter_map(|i| {
-                let Expr::Local { pat, .. } = view.expr(ExprId(i as u32)).unwrap() else { return None };
+                let Expr::Local { pat, .. } = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() else { return None };
                 Some(pat)
             });
             assert!(captures.eq([first, second]), "{text}");
@@ -953,7 +953,7 @@ pub(super) mod macro_tests {
         }");
         let view = body.view();
         let literals = (0..view.exprs.len()).filter_map(|i| {
-            let id = ExprId(i as u32);
+            let id = ExprId(u32::try_from(i).unwrap());
             let Expr::Lit(_) = view.expr(id).unwrap() else { return None };
             Some(view.text_at(view.expr_range(id).unwrap()).unwrap())
         });
@@ -970,7 +970,7 @@ pub(super) mod macro_tests {
         let view = body.view();
         assert_eq!(view.expansion_calls().count(), 2);
         let len = (0..view.exprs.len()).find_map(|i| {
-            let Expr::Repeat { len, .. } = view.expr(ExprId(i as u32)).unwrap() else { return None };
+            let Expr::Repeat { len, .. } = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() else { return None };
             Some(len)
         }).expect("repeat length");
         assert_eq!(view.text_at(view.expr_range(len).unwrap()).unwrap(), "1 + n!()");

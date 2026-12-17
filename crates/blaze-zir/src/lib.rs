@@ -542,7 +542,7 @@ impl ZirFile {
                 file.holes.try_push(Hole { token, ..*hole }).map_err(ParseError::refused)?;
             }
         }
-        let comptime = self.extensions.is_none() && fingerprint::has_comptime_qualifier(parent, i);
+        let comptime = self.extensions != Extensions::ALL_BLAZE && fingerprint::has_comptime_qualifier(parent, i);
         let file = lower::lower_tokens(LinearGuard::dismiss(file), parser::TopEntryPoint::Expr, comptime)?;
         Ok(ZirSlab { file })
     }

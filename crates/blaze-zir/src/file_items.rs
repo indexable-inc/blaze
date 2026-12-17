@@ -646,7 +646,7 @@ mod extensions_tests {
         for item in exact.items() {
             assert!(zir.attrs(item).eq(exact.attrs(item).iter().copied()));
         }
-        for at in (0..exact.len()).map(|at| ItemIndex(at as u32)) {
+        for at in (0..exact.len()).map(|at| ItemIndex(u32::try_from(at).unwrap())) {
             assert_eq!(zir.names_digest(at), Some(exact.names_digest(at)));
             assert_eq!(zir.view().item_chain(at), Some(chain_at(&exact, at, text)));
         }
@@ -664,22 +664,22 @@ mod extensions_tests {
         let second = "enum E { A, B(u32) } fn repeated() {}";
         let left = outline(first, Edition::E2024, alloc);
         let right = outline(second, Edition::E2024, alloc);
-        let parts = [(0, &left), (first.len() as u32, &right)];
+        let parts = [(0, &left), (u32::try_from(first.len()).unwrap(), &right)];
         let placed = with alloc = alloc { Assembled::new(parts.into_iter()) };
         for (index, item) in placed.items().enumerate() {
-            assert_eq!(placed.item(ItemIndex(index as u32)), item);
+            assert_eq!(placed.item(ItemIndex(u32::try_from(index).unwrap())), item);
         }
         let assembled = with alloc = alloc { placed.to_outline() };
         let copied = assembled.copy_in(alloc);
         for outline in [&left, &right, &assembled, &copied] {
             let topology = outline.topology();
-            assert_eq!(topology.len() as usize, outline.items().len());
+            assert_eq!(usize::try_from(topology.len()).unwrap(), outline.items().len());
             for (index, item) in outline.items().iter().enumerate() {
-                let index = ItemIndex(index as u32);
+                let index = ItemIndex(u32::try_from(index).unwrap());
                 assert_eq!(outline.parent(index), item.parent);
                 assert_eq!(outline.subtree_size(index), item.end.0 - index.0);
                 let ancestors = core::iter::successors(Some(index), |&id| outline.item(id).parent);
-                assert_eq!(outline.depth(index) as usize, ancestors.clone().count() - 1);
+                assert_eq!(usize::try_from(outline.depth(index)).unwrap(), ancestors.clone().count() - 1);
                 for other in (0..topology.len()).map(ItemIndex) {
                     let expected = ancestors.clone().find(|&ancestor| {
                         ancestor.0 <= other.0 && other.0 < outline.item(ancestor).end.0
@@ -695,7 +695,7 @@ mod extensions_tests {
                     .iter()
                     .enumerate()
                     .filter(|(_, item)| item.parent == parent)
-                    .map(|(index, _)| ItemIndex(index as u32));
+                    .map(|(index, _)| ItemIndex(u32::try_from(index).unwrap()));
                 assert!(outline.children(parent).map(|(index, _)| index).eq(expected.clone()));
                 let mut expected = expected.peekable();
                 if let Some(parent) = parent {

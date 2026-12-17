@@ -59,7 +59,7 @@ mod tests {
             let calls_macros =
                 item.parent.map_or(true, |parent| lowered_one_by_one(outline.item(parent).detail));
             let one = with alloc = alloc {
-                names_digest(&text, Edition::E2024 as u8, item, outline.attrs(item), calls_macros)
+                names_digest(&text, Edition::E2024.byte(), item, outline.attrs(item), calls_macros)
             };
             let index = ItemIndex(u32::try_from(at).expect("a small fixture"));
             assert_eq!(outline.names_digest(index), one, "entry {at}: {item:?}");

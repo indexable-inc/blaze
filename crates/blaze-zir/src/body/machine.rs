@@ -5719,7 +5719,7 @@ mod verification_tests {
         assert_ne!(recommendations, measures);
         for expected in [BlockKind::Ghost, BlockKind::Proof] {
             assert!((0..v.exprs.len()).any(|i| {
-                matches!(v.expr(ExprId(i as u32)), Ok(Expr::Block { kind, .. }) if kind == expected)
+                matches!(v.expr(ExprId(u32::try_from(i).unwrap())), Ok(Expr::Block { kind, .. }) if kind == expected)
             }));
         }
         with alloc = alloc {

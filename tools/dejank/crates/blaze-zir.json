@@ -1,5 +1,12 @@
 {
   "crate": "blaze-zir",
+  "lane": "H458",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/lib.rs byte_enum! and src/record.rs columns! are local macro_rules! definitions. They share wire tags and column order across encoding and decoding. The wire schema also uses blaze_format::record!.",
+    "src/scratch.rs implements core::ops::Deref and DerefMut for Guarded.",
+    "src/lib.rs imports std for tests. src/tests.rs walks the source corpus with std::env and std::fs. src/tests.rs and src/body/feed.rs use std formatting."
+  ],
   "status": "clean",
   "wave": 3,
   "last_pr": 4060,
@@ -209,6 +216,35 @@
         "crates/blaze-zir/src/syntax.rs",
         "crates/blaze-zir/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H458",
+      "severity": "P0",
+      "summary": "Correct the token record argument to metatype lowering and keep partial Rust syntax opt-ins from enabling unrelated metatype syntax.",
+      "mechanism": "Handle the Result from Tokens::words before passing its slice to metatype_tokens. Preserve explicit comptime qualifiers during deferred replay with partial extension sets. In both eager and deferred lowering, prevent comptime qualifiers on function pointer types and their parameters from enabling metatype syntax in the enclosing body. Cover token-record item boundaries and partial extensions in regression fixtures. Replace executable test casts with checked conversions, wire byte accessors and pointer addresses.",
+      "files": [
+        "crates/blaze-zir/src/body.rs",
+        "crates/blaze-zir/src/body/desugar.rs",
+        "crates/blaze-zir/src/body/feed.rs",
+        "crates/blaze-zir/src/body/machine.rs",
+        "crates/blaze-zir/src/bp_tree.rs",
+        "crates/blaze-zir/src/comptime.rs",
+        "crates/blaze-zir/src/comptime_item_for.rs",
+        "crates/blaze-zir/src/expand.rs",
+        "crates/blaze-zir/src/file_items.rs",
+        "crates/blaze-zir/src/file_items/names_digest.rs",
+        "crates/blaze-zir/src/file_items/parallel/tests.rs",
+        "crates/blaze-zir/src/file_items/walk.rs",
+        "crates/blaze-zir/src/file_items/walk/token_outline.rs",
+        "crates/blaze-zir/src/fingerprint.rs",
+        "crates/blaze-zir/src/laws.rs",
+        "crates/blaze-zir/src/lib.rs",
+        "crates/blaze-zir/src/nested.rs",
+        "crates/blaze-zir/src/record.rs",
+        "crates/blaze-zir/src/repr.rs",
+        "crates/blaze-zir/src/syntax.rs",
+        "crates/blaze-zir/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -256,6 +292,7 @@
     "notes": "Canonical ZIR outline, digest, comptime expansion, and body lowering crate; zero open P0/P1 findings after Wave-2 (H31 #3901, H68 #3937)."
   },
   "conclusions": [
+    "H458 static audit/refactor only. No local builds, checks or tests ran. Reviewed #4290 across the workspace. No callers use the removed inst_flags::EXTENSION or match file_items::TokensRefused externally. blaze-scope still accepts TokenColumns results. BodyCx forwards the correct ExpandCx::blaze_edition signature, but blaze-ladder front2/body_host.rs still inherits the trait default None. The host is outside this lane. Remaining numeric cast spellings are parser inputs.",
     "H2 closed the Wave-1 ZIR/parser/lex seam P0s across body, comptime_item_for, fingerprint, header, and syntax (#3869).",
     "H31 closed 2 soundness P0s (unsafe #[may_dangle], syntactic .indices() bounds elision) and 46 P1s across 33 blaze-zir files (#3901).",
     "H68 closed the final two in-crate polish items (O(N) descendant by_bytes propagation in file_items/digest.rs + outline oracle/regression tests, and exhaustive closed-enum/SyntaxKind classifiers) and marked blaze-zir clean (#3937).",

@@ -1,6 +1,8 @@
 {
   "crate": "blaze-coff",
   "status": "clean",
+  "lane": "H458",
+  "edition_2026_11_ready": true,
   "wave": 3,
   "last_pr": 4060,
   "fixed": [
@@ -24,6 +26,15 @@
       "files": [
         "crates/blaze-coff/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H458",
+      "severity": "P1",
+      "summary": "Remove the unused test-only extern crate std declaration.",
+      "mechanism": "Keep the COFF and archive fixtures on core and blaze_own::cap::Vec with LinearGuard teardown. The existing blaze-own dev features supply Counting and TestHeap.",
+      "files": [
+        "crates/blaze-coff/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +44,7 @@
     "notes": "COFF parsing and relocation use only core. Tests use blaze-own for explicit allocation."
   },
   "conclusions": [
+    "H458 static audit/refactor only. Verified test helper signatures against blaze-own, including Erased::handle, vector growth and DropWith. No edition blockers found in production or tests. No local builds, checks or tests ran.",
     "Consumers can read COFF objects and Windows import libraries without pulling in the native linker.",
     "Both archive readers share AR_GLOBAL_HEADER.",
     "Wave-3 H178 (#4060) eliminated reachable production panics on malformed COFF objects, short imports, relocations, and Windows .lib archives in blaze-coff.",

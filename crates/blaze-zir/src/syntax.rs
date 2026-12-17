@@ -26,9 +26,13 @@ pub(crate) fn metatype_tokens<'t>(
     use SyntaxKind::*;
     scratch.clear();
     let mut scope = None;
+    let mut pointer_params = None;
     let mut depth = 0usize;
     let mut opaque = 0usize;
     let mut prev = EOF;
+    // A Rust crate may opt into individual extensions such as uniq. Only the
+    // full Blaze set enables unqualified metatypes, including on expansion words.
+    let blaze_marks = u32::from(Extensions::ALL_BLAZE.bits()) << (parser::FRAGMENT.trailing_zeros() + 1);
     // Every caller supplies the same words as the parser view, with optional EOF padding.
     let words = words.split_at(words.len().min(tokens.len())).0;
     for (i, &word) in words.iter().enumerate() {
@@ -52,7 +56,15 @@ pub(crate) fn metatype_tokens<'t>(
             }
         } else if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
             depth += 1;
+            // The grammar handles metatypes in type position. Qualifiers in
+            // a pointer's parameter list cannot enable values in the caller.
+            if pointer_params.is_none() && kind == L_PAREN && prev == FN_KW {
+                pointer_params = Some(depth);
+            }
         } else if matches!(kind, R_PAREN | R_BRACK | R_CURLY) {
+            if pointer_params == Some(depth) {
+                pointer_params = None;
+            }
             depth = depth.saturating_sub(1);
             // A braced const argument in the header is followed by ',' or '>'.
             if kind == R_CURLY && scope.is_some_and(|base| depth <= base)
@@ -65,15 +77,30 @@ pub(crate) fn metatype_tokens<'t>(
             }
         } else if kind == SEMICOLON && scope == Some(depth) {
             scope = None;
-        } else if scope.is_none() && kind == IDENT && tokens.contextual_kind(i) == COMPTIME_KW
+        } else if scope.is_none() && pointer_params.is_none()
+            && kind == IDENT && tokens.contextual_kind(i) == COMPTIME_KW
             && matches!(tokens.kind(i + 1), FN_KW | IDENT | MUT_KW | UNSAFE_KW | CONST_KW
                 | ASYNC_KW | EXTERN_KW | FINAL_KW | GEN_KW)
         {
             // An explicitly qualified item can also be parsed in isolation, without
             // the enclosing crate's extension set. Do not affect the following item.
-            scope = Some(depth);
-        } else if kind == TYPE_KW && (in_comptime || scope.is_some() || !extensions.is_none()
-            || matches!(parser::token_word(word), Err(parser::WordRefused::Extensions)))
+            // A function pointer such as `f: comptime unsafe extern "C" fn()`
+            // qualifies that type, not the surrounding function's body.
+            let mut at = i + 1;
+            if tokens.kind(at) == UNSAFE_KW {
+                at += 1;
+            }
+            if tokens.kind(at) == EXTERN_KW {
+                at += 1;
+                if tokens.kind(at) == STRING {
+                    at += 1;
+                }
+            }
+            if tokens.kind(at) != FN_KW || tokens.kind(at + 1) != L_PAREN {
+                scope = Some(depth);
+            }
+        } else if kind == TYPE_KW && (in_comptime || scope.is_some()
+            || extensions == Extensions::ALL_BLAZE || word & blaze_marks == blaze_marks)
         {
             let next = tokens.kind(i + 1);
             // Leave `type Name = ...`, `type const ...` and associated types alone.

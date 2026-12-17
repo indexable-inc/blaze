@@ -1,6 +1,8 @@
 {
   "crate": "blaze-tbd",
   "status": "clean",
+  "lane": "H458",
+  "edition_2026_11_ready": true,
   "wave": 3,
   "last_pr": 4060,
   "fixed": [
@@ -23,6 +25,7 @@
     "notes": "Parsing the first TAPI document and validating the arm64 macOS target require only core."
   },
   "conclusions": [
+    "H458 static audit only. Already on blaze-2026.11. The dependency-free reader and tests contain no casts, macro_rules!, allow attributes, std or bstd imports or unsafe code. No local builds, checks or tests ran.",
     "Callers can read SDK install names without the native linker or an allocator.",
     "blaze-native re-exports the reader as blaze_native::tbd.",
     "End markers with trailing whitespace or comments stop both key scanning and multiline target parsing.",
