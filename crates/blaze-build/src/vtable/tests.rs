@@ -573,6 +573,9 @@ fn auto_only_principal_builds_header_only_vtable() {
     assert_eq!(u64::from_le_bytes(vt.bytes[8..16].try_into().unwrap()), 16);
     assert_eq!(u64::from_le_bytes(vt.bytes[16..24].try_into().unwrap()), 8);
     assert_eq!(&vt.relocs[..], &[(0, VtableTarget::Fn(drop_fn))]);
+    for (size, align) in [(0, 0), (12, 3), (12, 8)] {
+        assert!(Vtable::build(&shape, u32_, &[], size, align, None, None, &mut g, &NoFacts, alloc, alloc).is_err());
+    }
 }
 
 #[test]
@@ -660,6 +663,12 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
         let id = layouts.of(ty, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }).unwrap();
         let layout = *layouts.get(id);
         assert_eq!(SinglePayloadTagSpec::of(&layout).unwrap(), expected);
+        if ty == ref_u64 {
+            let mut short = layout;
+            short.size -= 1;
+            assert!(SinglePayloadTagSpec::of(&short).is_err());
+            assert!(Vtable::build(&shape, ty, &[], 8, 4, None, Some((0, layout)), &mut g, &NoFacts, alloc, alloc).is_err());
+        }
         let table = Vtable::build(&shape, ty, &[], layout.size, layout.align_bytes(), None, Some((0, layout)), &mut g, &NoFacts, alloc, alloc).unwrap();
         assert_eq!(u64::from_le_bytes(table.bytes[24..32].try_into().unwrap()), extra);
         let [(32, VtableTarget::Fn(get)), (40, VtableTarget::Fn(store))] = &table.relocs[..] else {

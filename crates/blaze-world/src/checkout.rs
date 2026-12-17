@@ -100,12 +100,10 @@ impl Tree for Checkout {
             let full = self.root.join(path);
             match std::fs::read(&full) {
                 Ok(bytes) => Found::Known(bytes.into_boxed_slice()),
-                Err(error) => match error.kind() {
-                    ErrorKind::NotFound | ErrorKind::IsADirectory | ErrorKind::NotADirectory => Found::Absent,
-                    #[cfg(windows)]
-                    ErrorKind::PermissionDenied if full.is_dir() => Found::Absent,
-                    _ => Found::Unknown(Failed { path: StdBox::from(path), error }),
-                },
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory | ErrorKind::NotADirectory) => Found::Absent,
+                #[cfg(windows)]
+                Err(error) if error.kind() == ErrorKind::PermissionDenied && full.is_dir() => Found::Absent,
+                Err(error) => Found::Unknown(Failed { path: StdBox::from(path), error }),
             }
         });
         match answer {
@@ -142,7 +140,7 @@ mod tests {
 
     /// A file the OS refuses to read is `Unknown`, never `Absent` (the `.ok()?` this replaced
     /// read it as "not in the tree"); a missing file and a directory stay `Absent`. Removing the
-    /// `_ =>` arm's `Unknown` (reading every error as `Absent`) fails the first assertion.
+    /// final `Err` arm's `Unknown` (reading every error as `Absent`) fails the first assertion.
     #[test]
     fn a_refused_read_is_unknown_not_absent() {
         let root = std::env::temp_dir().join(std::format!("blaze-world-checkout-{}", std::process::id()));

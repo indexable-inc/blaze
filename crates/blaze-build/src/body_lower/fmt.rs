@@ -366,7 +366,11 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 FmtPiece::Text(text) => encode_text(text, &mut self.air.0.data)?,
                 FmtPiece::Arg { spec } => {
                     let options = parse_spec(spec).map_err(|why| self.unsupported(expr, why.what()))?;
-                    let (counts, rest) = remaining.split_at_checked(counts_of(options)).ok_or_else(mismatch)?;
+                    let count = counts_of(options);
+                    if count > remaining.len() {
+                        return Err(mismatch());
+                    }
+                    let (counts, rest) = remaining.split_at(count);
                     let (value, rest) = rest.split_first().ok_or_else(mismatch)?;
                     if value.trait_ == FmtTrait::Count || counts.iter().any(|u| u.trait_ != FmtTrait::Count) {
                         return Err(mismatch());

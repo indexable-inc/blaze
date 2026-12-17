@@ -1,8 +1,8 @@
 //! The wait-for graph's analysis, a sans-IO core: given what every waiting thread is blocked
 //! on and who holds it (the rows [`super::graph::snapshot_into`] takes), it says which waits
 //! that are older than a threshold are a deadlock (a cycle of threads each waiting on a lock
-//! the next holds) and which a convoy (a chain that ends at one head: a thread running, or
-//! waiting on something no thread holds, such as IO). It reads no clock; `now_ns` is given.
+//! the next holds) and which a convoy (a chain ending at a thread with no unique outgoing
+//! edge, for example a thread waiting on IO). It reads no clock; `now_ns` is given.
 //! It allocates only from the allocator it is handed, including each reported cycle.
 //!
 //! Each thread waits on at most one thing, so the graph is functional (one edge out of each
@@ -70,9 +70,9 @@ pub enum Stall<A: Allocator> {
     /// row names a thread, what it waits on and (as the previous row's `on`) what it holds.
     /// The first row is the cycle's least thread.
     Deadlock { cycle: Vec<WaitRow, A> },
-    /// A chain ending at `head`, which holds what the first link waits on and is not itself
-    /// waiting on a lock another holds: `head_wait` is its own wait when it has one (IO, a
-    /// signal), `None` when it is running. `waiters` counts every wait whose chain ends at it.
+    /// A chain ending at `head`, which holds what the first link waits on. `head_wait`
+    /// is its own wait if exactly one row names it as a waiter, otherwise `None`.
+    /// `waiters` counts every wait whose chain ends at it.
     Convoy {
         head: u64,
         head_wait: Option<WaitRow>,
@@ -116,14 +116,14 @@ impl<A: Allocator> fmt::Display for Said<'_, A> {
                 let (kind, name) = holds.said();
                 write!(
                     f,
-                    "convoy: {waiters} behind thread {head} on {kind} {name} (oldest {} ms); the head is ",
+                    "convoy: {waiters} behind thread {head} on {kind} {name} (oldest {} ms); the head ",
                     ms(oldest)
                 )?;
                 match head_wait {
-                    None => f.write_str("running"),
+                    None => f.write_str("has no unique recorded wait"),
                     Some(it) => {
                         let (kind, name) = it.on.said();
-                        write!(f, "in {kind} {name} for {} ms", ms(it))
+                        write!(f, "is in {kind} {name} for {} ms", ms(it))
                     }
                 }
             }
@@ -348,6 +348,18 @@ mod tests {
         assert!(matches!(stalls.as_slice(), [Stall::Convoy { head: 2, waiters: 1, .. }]));
         rows.reverse();
         assert_eq!(stalls, analyze_in(&rows, 10, 1, TestHeap).unwrap());
+    }
+
+    #[test]
+    fn self_cycle_ages_from_its_own_wait_even_after_clock_regression() {
+        let rows = [row(1, 0, Some(2)), row(2, 10, Some(2))];
+        assert!(analyze_in(&rows, 9, 5, TestHeap).unwrap().is_empty());
+        assert!(analyze_in(&rows, 14, 5, TestHeap).unwrap().is_empty());
+        let stalls = analyze_in(&rows, 15, 5, TestHeap).unwrap();
+        let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
+            panic!("expected one self-cycle");
+        };
+        assert_eq!(cycle.as_slice(), &rows[1..]);
     }
 
     #[test]

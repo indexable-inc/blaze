@@ -74,6 +74,35 @@ fn peek_of(b: &mut BodyBuf, v: u128) -> ExprId {
     b.call("peek", &[r])
 }
 
+/// In 2021 the binding drops at the end of the consequent, but the remaining
+/// scrutinee drops after the second tuple element on both paths.
+#[test]
+fn if_let_scrutinee_survives_the_join_in_2021() {
+    for value in [Scrut::A, Scrut::B] {
+        let mut w = TestWorld::new();
+        let (g, n, e) = match_world(&mut w);
+        let mut b = BodyBuf::new();
+        b.edition = Edition::E2021;
+        let init = scrut_value(&mut b, value);
+        let x = b.bind("x");
+        let wild = b.pat(Pat::Wild);
+        let pat = variant_pat(&mut b, "A", &[x, wild]);
+        let cond = b.e(Expr::Let { pat, init });
+        let then = b.block(&[], None);
+        let first = b.e(Expr::If { cond, then, else_: None });
+        let y = b.bind("y");
+        let g4 = g_lit(&mut b, 4);
+        let second = b.block(&[Stmt::Let { pat: y, ty: None, init: Some(g4), else_: None }], None);
+        let expr = b.tuple(&[first, second]);
+        let root = b.block(&[Stmt::Expr { expr, semi: true }], None);
+        let seen = g_drops(&w, &b, root, [g, n, e]).unwrap_or_else(|err| panic!("{err}"));
+        if cfg!(target_arch = "aarch64") {
+            let expected: &[i32] = if matches!(value, Scrut::A) { &[1, 4, 2] } else { &[4, 3] };
+            assert_eq!(seen.as_slice(), expected);
+        }
+    }
+}
+
 /// The Reference, "Temporary scopes": "the temporary scope of an expression is the smallest
 /// scope that contains the expression and is one of: ... A statement"; "Drop scopes": dropped
 /// "in reverse order of declaration"; "Temporary lifetime extension": "The temporary scopes for
@@ -173,10 +202,11 @@ fn eq_int(b: &mut BodyBuf, l: ExprId, v: u128) -> ExprId {
 ///         // its flag clear: never dropped
 ///     let k = peek(&G { x: 6 }) == 0 || peek(&G { x: 7 }) == 7;
 ///         // "Each operand of a lazy boolean expression": 6 before the right side runs, then 7
-///     let m = match peek(&G { x: 8 }) { 8 if peek(&G { x: 9 }) == 0 => 0, _ => peek(&G { x: 10 }) };
+///     let m = match peek(&G { x: 8 }) { 8 if peek(&G { x: 9 }) == 0 => 0, _ => peek(&G { x: 10 }) }
+///         + peek(&G { x: 15 });
 ///         // 9: "a non-pattern-matching match guard condition operand"; 10: "The body
 ///         // expression for a match arm"; 8: "The scrutinee of a `match` expression is not a
-///         // temporary scope": at the statement's end
+///         // temporary scope": at the statement's end, after the later operand's 15
 ///     let n = { let a = G { x: 11 }; peek(&G { x: 12 }) };
 ///         // 2024: "temporaries of tail expressions of blocks are dropped immediately after the
 ///         // tail expression is evaluated": 12 before the block's local 11
@@ -186,7 +216,7 @@ fn eq_int(b: &mut BodyBuf, l: ExprId, v: u128) -> ExprId {
 ///         // 13, 14, 13
 /// }   // "in reverse order of declaration": the hidden locals before f, t, r: 5, 2, 1
 /// ```
-/// Drops: 3, 6, 7, 9, 10, 8, 12, 11, 13, 14, 13, 14, 13, 5, 2, 1. A wrong extension drops 1, 2
+/// Drops: 3, 6, 7, 9, 10, 15, 8, 12, 11, 13, 14, 13, 14, 13, 5, 2, 1. A wrong extension drops 1, 2
 /// or 5 at their statements' ends; a missing flag drops the never-made 4 (whatever its slot
 /// holds) beside 5; a late drop puts 3 after 5, 7 before 6, 8 before 9 or 11 before 12, or
 /// drops 13 once.
@@ -220,7 +250,7 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
     let p7 = peek_of(&mut b, 7);
     let r7 = eq_int(&mut b, p7, 7);
     let k_init = b.bin(BinOp::Or, l6, r7);
-    // let m = match peek(&G { x: 8 }) { 8 if peek(&G { x: 9 }) == 0 => 0, _ => peek(&G { x: 10 }) };
+    // The scrutinee outlives the right operand's temporary.
     let p8 = peek_of(&mut b, 8);
     let pat8 = b.pat_int(8);
     let p9 = peek_of(&mut b, 9);
@@ -233,7 +263,9 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
         b.arms.0.push(Arm { pat: pat8, guard: Some(g9), body: arm0 });
         b.arms.0.push(Arm { pat: wild, guard: None, body: p10 });
     }
-    let m_init = b.e(Expr::Match { scrutinee: p8, arms: List { start, len: 2 } });
+    let matched = b.e(Expr::Match { scrutinee: p8, arms: List { start, len: 2 } });
+    let p15 = peek_of(&mut b, 15);
+    let m_init = b.bin(BinOp::Add, matched, p15);
     // let n = { let a = G { x: 11 }; peek(&G { x: 12 }) };
     let a_init = g_lit(&mut b, 11);
     let p12 = peek_of(&mut b, 12);
@@ -293,7 +325,7 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
             &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)],
         );
         let seen = DROPPED.with(|d| d.borrow().clone());
-        assert_eq!(seen.as_slice(), &[3, 6, 7, 9, 10, 8, 12, 11, 13, 14, 13, 14, 13, 5, 2, 1]);
+        assert_eq!(seen.as_slice(), &[3, 6, 7, 9, 10, 15, 8, 12, 11, 13, 14, 13, 14, 13, 5, 2, 1]);
     }
     let _ = main;
 }

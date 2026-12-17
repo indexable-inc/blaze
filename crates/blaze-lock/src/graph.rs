@@ -53,12 +53,12 @@ struct Registry {
 
 impl Registry {
     fn insert(&mut self, row: WaitRow, owner: Option<usize>) -> Registered {
-        let token = if self.free == END {
+        if self.free == END {
             self.positions.push(Cell::new(END));
-            self.positions.len() - 1
-        } else {
-            self.free
-        };
+            self.free = self.positions.len() - 1;
+        }
+        // Keep the token on the free list until row growth succeeds.
+        let token = self.free;
         let at = self.rows.len();
         self.rows.push(Entry { token, row, owner });
         self.free = self.positions.at(token).replace(at);

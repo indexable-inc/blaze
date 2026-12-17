@@ -207,10 +207,8 @@ pub fn installed() -> Option<&'static dyn Probe> {
 pub(crate) struct Contention {
     /// The lock's own probe; `None` records into the process's.
     probe: Option<&'static dyn Probe>,
-    /// When the first of the current waiters began, on the probe's clock.
-    since_ns: AtomicU64,
-    /// The last holder that let go while someone waited, for the next waiter to take.
-    held: raw::Mutex<Option<Held>>,
+    /// A new group of waiters resets the clock and the holder together.
+    group: raw::Mutex<WaitGroup>,
     /// The lock's own clock origin when it has no probe: monotonic nanoseconds taken when the
     /// slot was made (its first contended acquire), read only on a slow path.
     base_ns: u64,
@@ -218,12 +216,16 @@ pub(crate) struct Contention {
     plant: LockPlant,
 }
 
+struct WaitGroup {
+    since_ns: u64,
+    held: Option<Held>,
+}
+
 impl Contention {
     fn new(probe: Option<&'static dyn Probe>, plant: LockPlant) -> Contention {
         Contention {
             probe,
-            since_ns: AtomicU64::new(0),
-            held: raw::Mutex::new(None),
+            group: raw::Mutex::new(WaitGroup { since_ns: 0, held: None }),
             base_ns: raw::monotonic_ns(),
             plant,
         }
@@ -357,22 +359,28 @@ impl Meta {
         let probe = self.probe();
         let slot = self.slot_or_make();
         let now = Meta::now_ns(probe, slot);
-        let since = slot.since_ns.load(Ordering::Relaxed);
+        let span = probe.map_or(0, |probe| probe.span());
+        let thread = probe.map_or(0, |probe| probe.thread());
+        let doing = blaze_meter::doing();
+        let mut group = slot.group.lock();
+        if self.waiting.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let since = group.since_ns;
         let (from, whole) = match acquired_ns {
             0 => (since, false),
             at => (at, true),
         };
-        let held = Held {
+        group.held = Some(Held {
             site,
             mode,
-            span: probe.map_or(0, |probe| probe.span()),
-            thread: probe.map_or(0, |probe| probe.thread()),
+            span,
+            thread,
             hold_ns: now.saturating_sub(from),
             whole,
-            doing: blaze_meter::doing(),
+            doing,
             before_ns: whole.then(|| since.saturating_sub(acquired_ns)),
-        };
-        *slot.held.lock() = Some(held);
+        });
     }
 }
 
@@ -438,8 +446,12 @@ impl<'a> Waiting<'a> {
                 self.0.end_wait();
             }
         }
-        if meta.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1)) == Ok(0) {
-            slot.since_ns.store(start_ns, Ordering::Relaxed);
+        {
+            let mut group = slot.group.lock();
+            if meta.waiting.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1)) == Ok(0) {
+                // The previous group's last waiter may have cancelled after release.
+                *group = WaitGroup { since_ns: start_ns, held: None };
+            }
         }
         let starting = Starting(meta);
         let (span, token) = match probe {
@@ -521,6 +533,9 @@ impl<'a> Waiting<'a> {
             }
         }
 
+        // Consume this group's holder before unregistering can end the group.
+        let slot = self.meta.slot_or_make();
+        let holder = slot.group.lock().held.take();
         // Remove our wait edge before the graph can see us as the owner.
         self.unregister();
         let rollback = match self.mode {
@@ -531,9 +546,7 @@ impl<'a> Waiting<'a> {
             }
         };
         Span::finish(self.token.take());
-        let slot = self.meta.slot_or_make();
         let now = Meta::now_ns(self.probe, slot);
-        let holder = slot.held.lock().take();
         self.charge(slot, now, holder);
         if let Some(probe) = self.probe {
             probe.record(&LockWait {
@@ -899,11 +912,18 @@ impl<T: ?Sized> ReadLock<T> {
     #[track_caller]
     pub fn try_read_for(&self, timeout: Duration) -> Option<ReadGuard<'_, T>> {
         let site = Location::caller();
-        if let Some(inner) = self.raw.try_read() {
+        if let Some(inner) = self.raw.try_read_for(Duration::ZERO) {
             return Some(ReadGuard { meta: &self.meta, site, acquired_ns: 0, inner });
         }
+        let started = raw::Clock::start(timeout);
         let waiting = Waiting::begin(&self.meta, site, Mode::Read, type_name::<T>(), Some(timeout));
-        let Some(inner) = self.raw.try_read_for(timeout) else {
+        // Registration and probe callbacks count against the retry budget.
+        let remaining = timeout.saturating_sub(started.spent());
+        if remaining.is_zero() {
+            waiting.timed_out();
+            return None;
+        }
+        let Some(inner) = self.raw.try_read_for(remaining) else {
             waiting.timed_out();
             return None;
         };
@@ -915,12 +935,18 @@ impl<T: ?Sized> ReadLock<T> {
     #[track_caller]
     pub fn try_write_for(&self, timeout: Duration) -> Option<WriteGuard<'_, T>> {
         let site = Location::caller();
-        if let Some(inner) = self.raw.try_write() {
+        if let Some(inner) = self.raw.try_write_for(Duration::ZERO) {
             self.meta.stamp();
             return Some(WriteGuard { meta: &self.meta, site, acquired_ns: 0, inner });
         }
+        let started = raw::Clock::start(timeout);
         let waiting = Waiting::begin(&self.meta, site, Mode::Write, type_name::<T>(), Some(timeout));
-        let Some(inner) = self.raw.try_write_for(timeout) else {
+        let remaining = timeout.saturating_sub(started.spent());
+        if remaining.is_zero() {
+            waiting.timed_out();
+            return None;
+        }
+        let Some(inner) = self.raw.try_write_for(remaining) else {
             waiting.timed_out();
             return None;
         };
@@ -1215,6 +1241,26 @@ mod tests {
         assert_eq!(deadline(42, Some(Duration::ZERO)), Some(42));
         assert_eq!(deadline(42, Some(Duration::from_nanos(5))), Some(47));
         assert_eq!(deadline(42, Some(Duration::MAX)), Some(u64::MAX));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn cancelled_wait_does_not_pass_its_holder_to_a_new_group() {
+        struct Fresh;
+        impl Probe for Fresh {
+            fn now_ns(&self) -> u64 { 1 }
+            fn span(&self) -> u64 { 0 }
+            fn thread(&self) -> u64 { thread_mark() }
+            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn wait_end(&self, _: u64) {}
+            fn record(&self, wait: &LockWait) { assert!(wait.holder.is_none()); }
+        }
+        let lock = Lock::probed("cancel.holder", (), &Fresh);
+        let guard = lock.lock();
+        let cancelled = lock.enqueue();
+        drop(guard);
+        drop(cancelled);
+        assert!(lock.enqueue().take().is_ok());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

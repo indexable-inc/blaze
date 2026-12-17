@@ -444,7 +444,7 @@ impl RelocWorldWriter<'_> {
         }
         let mut end = HEADER_SIZE as u64;
         for len in [crates, symbols, impls, heads, bodies, code] {
-            end = end.checked_next_multiple_of(8)
+            end = end.checked_add(end.wrapping_neg() & 7)
                 .and_then(|aligned| aligned.checked_add(len))
                 .ok_or(TooLarge)?;
             if end > u64::from(u32::MAX) || end > isize::MAX as u64 {
@@ -524,7 +524,7 @@ impl RelocWorldWriter<'_> {
         ids.sort_unstable_by_key(|&id| (self.impl_key(id), id));
         let groups = ids.chunk_by(|&a, &b| self.impl_key(a) == self.impl_key(b)).count();
         let len = self.encoded_len(narrow(groups)?)?;
-        out.reserve_exact(len);
+        out.try_reserve_exact(len).map_err(|_| TooLarge)?;
         out.resize(HEADER_SIZE, 0);
         out[..8].copy_from_slice(&MAGIC);
         put(out, 8, VERSION);

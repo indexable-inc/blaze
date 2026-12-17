@@ -186,9 +186,8 @@ enum V {
 
 fn second(base: i32, first: Prim, second: Prim) -> Result<i32, BuildError> {
     let invalid = || BuildError::Malformed { what: "a scalar pair with an invalid second offset" };
-    let delta = 1u64.checked_shl(u32::from(second.align()))
-        .and_then(|align| first.size().checked_next_multiple_of(align))
-        .ok_or_else(invalid)?;
+    let mask = 1u64.checked_shl(u32::from(second.align())).ok_or_else(invalid)? - 1;
+    let delta = first.size().checked_add(mask).ok_or_else(invalid)? & !mask;
     base.checked_add(i32::try_from(delta).map_err(|_| invalid())?).ok_or_else(invalid)
 }
 
@@ -368,7 +367,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 Flags::NONE,
                 ptr,
                 off,
-                MemAttrs::aligned(s.prim.align()),
+                MemAttrs::aligned(s.prim.align().min(l.align)),
             )));
         }
         if let Some((a, b)) = l.pair {
@@ -377,14 +376,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 Flags::NONE,
                 ptr,
                 off,
-                MemAttrs::aligned(a.prim.align()),
+                MemAttrs::aligned(a.prim.align().min(l.align)),
             );
             let y = self.b.load(
                 lir(b.prim).0,
                 Flags::NONE,
                 ptr,
                 second(off, a.prim, b.prim)?,
-                MemAttrs::aligned(b.prim.align()),
+                MemAttrs::aligned(b.prim.align().min(l.align)),
             );
             return Ok(V::Two(x, y));
         }
@@ -2624,7 +2623,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 ty => ty,
             };
             let bits = self.b.iconst(ty, tag.value);
-            self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(tag.scalar.prim.align()));
+            // A niche can occupy a packed field at an unaligned offset.
+            let align = tag.scalar.prim.align().min(self.field_alignment(lay, at));
+            self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(align));
         }
         Ok(())
     }

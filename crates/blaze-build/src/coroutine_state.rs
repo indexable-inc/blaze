@@ -146,7 +146,7 @@ const MOST_ALIGN: u8 = 31;
 
 fn align_up(at: u64, align: u8) -> Result<u64, BuildError> {
     1u64.checked_shl(u32::from(align))
-        .and_then(|a| at.checked_next_multiple_of(a))
+        .and_then(|a| at.checked_add(a - 1).map(|sum| sum & !(a - 1)))
         .ok_or(BuildError::UnsupportedSig { what: "coroutine state alignment overflow" })
 }
 
@@ -181,8 +181,9 @@ pub fn lay_state_with_upvar_flags<A: Allocator + Copy>(
     scratch: Alloc<'_>,
     alloc: A,
 ) -> Result<Laid<A>, BuildError> {
-    // Each requested upvar flag and the mandatory tag take at least one byte.
-    if !matches!(u32::try_from(upvar_flags), Ok(n) if n < u32::MAX) {
+    // Check the prefix plus flags before allocating both flag tables. The
+    // mandatory tag needs at least one more byte even with no saved fields.
+    if !matches!(u32::try_from(upvar_flags), Ok(n) if env.0 < u64::from(u32::MAX - n)) {
         return Err(BuildError::UnsupportedSig { what: "a coroutine state past 4 GiB" });
     }
     let mut needs_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
@@ -538,6 +539,7 @@ mod overlap_tests {
         let last = lay_state((u64::from(u32::MAX) - 1, 0), &[], &[], 0, a, a).expect("last legal tag");
         assert_eq!(last.state.shape.size, u32::MAX);
         assert!(lay_state_with_upvar_flags((0, 0), &[], &[], usize::MAX, 0, a, a).is_err());
+        assert!(lay_state_with_upvar_flags((1, 0), &[], &[], u32::MAX as usize - 1, 0, a, a).is_err());
     }
 
     #[test]

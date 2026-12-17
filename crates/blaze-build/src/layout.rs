@@ -604,7 +604,12 @@ pub struct Niche {
 }
 
 impl Niche {
-    fn of(offset: u64, scalar: Scalar) -> Option<Niche> {
+    fn of(offset: u64, mut scalar: Scalar, ptr_bytes: u8) -> Option<Niche> {
+        // Prim::Ptr describes the native ABI. A cross-target niche reads address
+        // bits at the target width, or even a raw wasm32 pointer appears to have niches.
+        if scalar.prim == Prim::Ptr && u64::from(ptr_bytes) != PTR_BYTES {
+            scalar.prim = Prim::Int { bytes: ptr_bytes, signed: false };
+        }
         (scalar.valid.invalid(scalar.prim.bits()) > 0).then_some(Niche { offset, scalar })
     }
 
@@ -766,7 +771,7 @@ pub struct Layout {
     pub(crate) fn_ptr: bool,
     /// The value is one scalar at offset 0 of the whole size.
     pub scalar: Option<Scalar>,
-    /// The value is two scalars at offsets 0 and 8 (a wide pointer, or a newtype of one).
+    /// The value is two consecutive target words (a wide pointer, or a newtype of one).
     pub pair: Option<(Scalar, Scalar)>,
     pub fields: Fields,
     pub variants: Variants,
@@ -824,10 +829,10 @@ impl Layout {
 
 pub(crate) fn rust_scalar(ty: blaze_lir::Ty, signed: bool, agg: bool) -> crate::abi::Pass {
     use blaze_lir::{Ty, func::Ext};
-    let ext = match (ty, signed) {
-        (Ty::I8 | Ty::I16, true) => Ext::Sext,
-        (Ty::I8 | Ty::I16, false) => Ext::Zext,
-        _ => Ext::None,
+    let ext = if matches!(ty, Ty::I8 | Ty::I16) {
+        if signed { Ext::Sext } else { Ext::Zext }
+    } else {
+        Ext::None
     };
     crate::abi::Pass::Scalar { ty, ext, agg }
 }
@@ -1728,7 +1733,14 @@ impl<A: Allocator + Clone> Layouts<A> {
                 let m = mask(tag.prim.bits());
                 match encoding {
                     TagEncoding::Direct => {
-                        (0..count).find(|&v| self.discriminant(id, v).is_some_and(|d| (d as u128) & m == bits & m))
+                        // Only inhabited variants constrain the Rust tag width. Truncating
+                        // an absent variant's discriminant can alias a live variant.
+                        let value = if matches!(tag.prim, Prim::Int { signed: true, .. }) {
+                            sign_extend(bits, tag.prim.bits())
+                        } else {
+                            (bits & m).cast_signed()
+                        };
+                        (0..count).find(|&v| self.discriminant(id, v) == Some(value))
                     }
                     TagEncoding::Niche { untagged, first, last, start } => {
                         let rel = bits.wrapping_sub(start) & m;
@@ -2115,6 +2127,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     }
 
     fn compute(&mut self, t: PTy, node: PNode, cx: &mut LayoutCx<'_, '_>, parts: &[PTy]) -> Result<LayoutId, Refusal> {
+        let ptr_bytes_u8 = self.ptr_bytes;
         let prim = |p: Prim, valid: Option<WrappingRange>| {
             let scalar = Scalar { prim: p, valid: valid.unwrap_or(WrappingRange::full(p.bits())) };
             Layout {
@@ -2131,7 +2144,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 pair: None,
                 fields: Fields::Primitive,
                 variants: Variants::Single { index: 0 },
-                niche: Niche::of(0, scalar),
+                niche: Niche::of(0, scalar, ptr_bytes_u8),
                 discrs: (0, 0),
             }
         };
@@ -2152,7 +2165,6 @@ impl<A: Allocator + Clone> Layouts<A> {
             niche: None,
             discrs: (0, 0),
         };
-        let ptr_bytes_u8 = self.ptr_bytes;
         let ptr_bytes = u64::from(ptr_bytes_u8);
         let ptr_bits = u32::from(ptr_bytes_u8) * 8;
         let ptr_align = ptr_bytes_u8.trailing_zeros() as u8;
@@ -2173,7 +2185,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 pair: None,
                 fields: Fields::Primitive,
                 variants: Variants::Single { index: 0 },
-                niche: Niche::of(0, scalar),
+                niche: Niche::of(0, scalar, ptr_bytes_u8),
                 discrs: (0, 0),
             }
         };
@@ -2214,7 +2226,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 // reaching outside the base's own valid values would call an invalid value
                 // valid: refused by name (typeck admits none).
                 let narrowed = |s: Scalar| -> Result<Scalar, Refusal> {
-                    let bits = s.prim.bits();
+                    let bits = if s.prim == Prim::Ptr { ptr_bits } else { s.prim.bits() };
                     let m = mask(bits);
                     let r = WrappingRange { start: valid.start & m, end: valid.end & m };
                     let rel = |v: u128| v.wrapping_sub(s.valid.start) & m;
@@ -2227,12 +2239,12 @@ impl<A: Allocator + Clone> Layouts<A> {
                     (Some(s), _) => {
                         let scalar = narrowed(s)?;
                         // Core's `NonNull` uses the non-null pattern over its raw pointer.
-                        let thin_data_ptr = base.thin_data_ptr && scalar.valid.start == 1 && scalar.valid.end == mask(scalar.prim.bits());
-                        Layout { ty: t, thin_data_ptr, scalar: Some(scalar), niche: Niche::of(0, scalar), ..base }
+                        let thin_data_ptr = base.thin_data_ptr && scalar.valid.start == 1 && scalar.valid.end == mask(ptr_bits);
+                        Layout { ty: t, thin_data_ptr, scalar: Some(scalar), niche: Niche::of(0, scalar, ptr_bytes_u8), ..base }
                     }
                     (None, Some((addr, len))) => {
                         let addr = narrowed(addr)?;
-                        Layout { ty: t, pair: Some((addr, len)), niche: Niche::of(0, addr), ..base }
+                        Layout { ty: t, pair: Some((addr, len)), niche: Niche::of(0, addr, ptr_bytes_u8), ..base }
                     }
                     (None, None) => return Err(Refusal::Unsupported("a pattern type over a base that is not a scalar")),
                 }
@@ -2264,7 +2276,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                         pair: Some((addr, len)),
                         fields: Fields::Struct { first, len: 2 },
                         variants: Variants::Single { index: 0 },
-                        niche: Niche::of(0, addr),
+                        niche: Niche::of(0, addr, ptr_bytes_u8),
                         discrs: (0, 0),
                     }
                 } else {
@@ -2385,7 +2397,9 @@ impl<A: Allocator + Clone> Layouts<A> {
                 let size = u64::from(state.size);
                 let tag = crate::coroutine_niche::tag_prim(state.tag_ty)
                     .map_err(|refused| Refusal::Malformed(refused.what()))?;
-                if align_up(size, state.align)? != size || u64::from(state.tag_offset) + tag.size() > size {
+                if align_up(size, state.align)? != size || state.align < tag.align()
+                    || u64::from(state.tag_offset) % tag.size() != 0 || u64::from(state.tag_offset) + tag.size() > size
+                {
                     return Err(Refusal::Malformed("a misaligned coroutine state or out-of-bounds tag"));
                 }
                 row.size = size;
@@ -2656,17 +2670,17 @@ impl<A: Allocator + Clone> Layouts<A> {
                 let range = facts.valid_range(key).map_err(Missing::head)?;
                 if range.start.is_some() || range.end.is_some() {
                     let narrow = |s: Scalar| {
-                        let m = mask(s.prim.bits());
+                        let m = mask(if s.prim == Prim::Ptr { u32::from(self.ptr_bytes) * 8 } else { s.prim.bits() });
                         Scalar { prim: s.prim, valid: WrappingRange { start: range.start.unwrap_or(s.valid.start) & m, end: range.end.unwrap_or(s.valid.end) & m } }
                     };
                     if let Some(s) = u.scalar {
                         let s = narrow(s);
                         u.scalar = Some(s);
-                        u.niche = Niche::of(0, s);
+                        u.niche = Niche::of(0, s, self.ptr_bytes);
                     } else if let Some((a, b)) = u.pair {
                         let a = narrow(a);
                         u.pair = Some((a, b));
-                        u.niche = Niche::of(0, a);
+                        u.niche = Niche::of(0, a, self.ptr_bytes);
                     } else {
                         return Err(Refusal::Unsupported("a valid-range attribute on a struct that is not one scalar or one wide pointer"));
                     }
@@ -2801,11 +2815,14 @@ impl<A: Allocator + Clone> Layouts<A> {
 
     fn transparent(&mut self, fields: &[PTy]) -> Result<Uni, Refusal> {
         let mut inner = None;
+        // Even a field ignored for the ABI can make the wrapper impossible to construct.
+        let mut uninhabited = false;
         let mut align = 0u8;
         for &p in fields {
             let id = self.done(p).ok_or(Refusal::Malformed("a field not laid out"))?;
             let l = *self.get(id);
             align = align.max(l.align);
+            uninhabited |= l.uninhabited;
             if !l.is_zst() || l.align != 0 {
                 if inner.is_some() {
                     return Err(Refusal::Malformed("a transparent type with two fields other than size zero and alignment one"));
@@ -2838,12 +2855,12 @@ impl<A: Allocator + Clone> Layouts<A> {
                 size: l.size,
                 align: l.align,
                 tail: l.tail,
-                uninhabited: l.uninhabited,
+                uninhabited,
                 niche: l.niche,
                 scalar: l.scalar,
                 pair: l.pair,
             },
-            None => Uni { call_ty: None, niche_scalar: false, thin_data_ptr: false, fn_ptr: false, first, len, size: 0, align, tail: Tail::Sized, uninhabited: false, niche: None, scalar: None, pair: None },
+            None => Uni { call_ty: None, niche_scalar: false, thin_data_ptr: false, fn_ptr: false, first, len, size: 0, align, tail: Tail::Sized, uninhabited, niche: None, scalar: None, pair: None },
         })
     }
 
@@ -3118,7 +3135,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 pair: None,
                 fields: Fields::Struct { first: 0, len: 0 },
                 variants: Variants::Multiple { tag, tag_offset: 0, encoding: TagEncoding::TbiTopByte, first, count },
-                niche: Niche::of(0, tag),
+                niche: Niche::of(0, tag, layouts.ptr_bytes),
                 discrs,
             })
         };
@@ -3157,7 +3174,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             shift.push(at);
         }
-        let enum_niche = Niche::of(niche.offset, reserved);
+        let enum_niche = Niche::of(niche.offset, reserved, self.ptr_bytes);
         // The smaller layout; at equal sizes the one with the larger niche; else the tagged one.
         let tagged_size = self.get(tagged).size;
         let tagged_niche = self.get(tagged).niche.map_or(0, |x| x.available());
@@ -3200,10 +3217,17 @@ impl<A: Allocator + Clone> Layouts<A> {
         // the niche's half of a pair is always initialized: the other is its full range.
         let others_zst = probes.iter().enumerate().all(|(v, p)| v == largest || p.size == 0);
         let whole = size == probes[largest].size && align == probes[largest].align && others_zst;
-        let scalar = probes[largest].scalar.filter(|_| whole && niche.offset == 0).map(|_| reserved);
+        let with_reserved = |s: Scalar| Scalar { valid: reserved.valid, ..s };
+        let scalar = probes[largest].scalar.filter(|_| whole && niche.offset == 0).map(with_reserved);
+        // Both words of a wide pointer use the target width, including a dyn vtable pointer.
+        let full_word = WrappingRange::full(u32::from(self.ptr_bytes) * 8);
         let pair = match probes[largest].pair {
-            Some((a, b)) if whole && niche.offset == 0 && a.prim == reserved.prim => Some((reserved, Scalar::full(b.prim))),
-            Some((a, b)) if whole && niche.offset == PTR_BYTES && b.prim == reserved.prim => Some((Scalar::full(a.prim), reserved)),
+            Some((a, b)) if whole && niche.offset == 0 && (a.prim == reserved.prim || a.prim == Prim::Ptr) => {
+                Some((with_reserved(a), Scalar { valid: full_word, ..b }))
+            }
+            Some((a, b)) if whole && niche.offset == u64::from(self.ptr_bytes) && (b.prim == reserved.prim || b.prim == Prim::Ptr) => {
+                Some((Scalar { valid: full_word, ..a }, with_reserved(b)))
+            }
             Some(_) | None => None,
         };
         // A nullable scalar payload, including Option<NonNull<u8>>, has the
@@ -3330,7 +3354,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             pair: None,
             fields: Fields::Struct { first: 0, len: 0 },
             variants: Variants::Multiple { tag, tag_offset, encoding: TagEncoding::Direct, first, count },
-            niche: Niche::of(tag_offset, tag),
+            niche: Niche::of(tag_offset, tag, self.ptr_bytes),
             discrs,
         })
     }

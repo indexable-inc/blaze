@@ -420,7 +420,12 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         self.run_defers(defers, span)?;
         self.finish_initializer(mark, self.live.len(), span)?;
-        joined.extend_from_slice(self.live.get(mark..).ok_or(malformed("an AIR branch scope"))?);
+        for mut entry in self.live.get(mark..).ok_or(malformed("an AIR branch scope"))?.iter().copied() {
+            // The merged prefix includes earlier arms' conditional entries.
+            // A cleanup cached in this arm would skip those entries on unwind.
+            entry.cleanup = None;
+            joined.push(entry);
+        }
         Ok(())
     }
 
@@ -503,7 +508,8 @@ using alloc: Alloc<'a> {
         let pre_2024 = self.body.expr_edition(expr) != blaze_typeck::Edition::E2024;
         let scrutinee = if pre_2024 { Some(self.expr(cond)?) } else { None };
         let keep = if let Some(Expr::Let { pat, init }) = scrutinee {
-            // Before 2024 the scrutinee is in scope in both arms of a plain if-let.
+            // Before 2024 the enclosing temporary scope owns the scrutinee,
+            // including across the join when the if-let is a subexpression.
             let source = self.place_base(init)?;
             let keep = self.live.len();
             let mut choice = Vec::new_in(self.backing);
@@ -518,8 +524,6 @@ using alloc: Alloc<'a> {
         self.lower_into(then, dest)?;
         if self.current.is_some() {
             self.finish_branch(keep, defers, &mut joined, span)?;
-            // A pre-2024 if-let scrutinee is still needed on the failure edge.
-            self.drop_range(mark, keep, span)?;
             self.emit(StmtKind::Goto(join), span)?;
         }
         self.live.truncate(keep);
@@ -527,14 +531,16 @@ using alloc: Alloc<'a> {
         self.begin(fail)?;
         self.result(else_, dest, span)?;
         if self.current.is_some() {
-            self.finish_branch(mark, defers, &mut joined, span)?;
+            self.finish_branch(keep, defers, &mut joined, span)?;
             self.emit(StmtKind::Goto(join), span)?;
         }
-        self.live.truncate(mark);
+        self.live.truncate(keep);
         self.defers.truncate(defers);
         if self.has_jump(join)? {
             self.begin(join)?;
             self.live.extend(joined);
+        } else {
+            self.live.truncate(mark);
         }
         Ok(())
     }
@@ -720,15 +726,13 @@ using alloc: Alloc<'a> {
         self.emit(StmtKind::Unreachable, span)?;
         if self.has_jump(join)? {
             self.begin(join)?;
-            let after_scrutinee = self.live.len();
+            // Only the arms introduce temporary scopes. The enclosing expression
+            // may still use a borrow of the scrutinee after the match returns.
             self.live.extend(joined);
-            self.run_defers(outer_defers, span)?;
-            self.drop_range(outer, after_scrutinee, span)?;
-            self.remove_live_range(outer, after_scrutinee)?;
         } else {
             self.live.truncate(outer);
+            self.defers.truncate(outer_defers);
         }
-        self.defers.truncate(outer_defers);
         Ok(())
     }
 

@@ -157,14 +157,17 @@ pub fn read_back<A: Allocator + Clone>(
         if a.align > 4 {
             return Err(ReadBackError::Record { why: "an allocation aligned past 16 bytes" });
         }
-        let start = end.checked_next_multiple_of(1u64 << a.align).ok_or_else(too_large)?;
+        let mask = 1u64.checked_shl(u32::from(a.align)).ok_or_else(too_large)? - 1;
+        let start = end.checked_add(mask).ok_or_else(too_large)? & !mask;
         at.push(start);
         let len = u64::try_from(a.bytes.len()).map_err(|_| too_large())?;
         end = start.checked_add(len).filter(|&n| n <= limit).ok_or_else(too_large)?;
     }
     let mut words: Vec<u128, A> = Vec::new_in(alloc.clone());
     let end = host_size(end)?;
-    words.resize(end.div_ceil(16) + 1, 0);
+    let word_count = end.div_ceil(16) + 1;
+    words.try_reserve_exact(word_count).map_err(|_| too_large())?;
+    words.resize(word_count, 0);
     let buf = blaze_own::pod::as_bytes_slice_mut(words.as_mut_slice()).get_mut(..end).ok_or_else(too_large)?;
     let base = buf.as_ptr() as u64;
     for (a, &start) in record.allocs.iter().zip(at.iter()) {
@@ -215,6 +218,9 @@ pub fn read_back<A: Allocator + Clone>(
         let refused = |why| ReadBackError::Refused { ty: p.ty, why };
         let id = layouts.of(p.ty, cx)?;
         let l = *layouts.get(id);
+        if l.uninhabited {
+            return Err(refused("an uninhabited value"));
+        }
         if l.is_zst() {
             continue;
         }
@@ -268,6 +274,9 @@ pub fn read_back<A: Allocator + Clone>(
                         if referent.tail != Tail::Sized {
                             return Err(refused("an unsized referent other than a slice or str"));
                         }
+                        if referent.uninhabited {
+                            return Err(refused("an uninhabited referent"));
+                        }
                         if !referent.is_zst() {
                             let (allocation, offset) = target(referent.size)?;
                             charge_parts(&mut remaining, 1, p.ty)?;
@@ -283,6 +292,9 @@ pub fn read_back<A: Allocator + Clone>(
                         let element = layouts.get(eid);
                         if element.tail != Tail::Sized {
                             return Err(refused("an unsized slice element"));
+                        }
+                        if n != 0 && element.uninhabited {
+                            return Err(refused("a nonempty slice of an uninhabited type"));
                         }
                         if element.is_zst() || n == 0 {
                             continue;
@@ -313,7 +325,7 @@ pub fn read_back<A: Allocator + Clone>(
                 layouts.field_types(p.ty, cx, &mut parts)?;
                 // The fields of the variant the record holds, and that variant's layout.
                 let (first, vid, tbi) = match l.variants {
-                    Variants::Single { index: 0 } => (0, Some(id), p.tbi),
+                    Variants::Single { index: 0 } => (0, id, p.tbi),
                     Variants::Single { .. } => {
                         return Err(refused("an enum laid out as its one present variant when that is not its first"));
                     }
@@ -342,7 +354,11 @@ pub fn read_back<A: Allocator + Clone>(
                             bits |= u128::from(host_read(value, start + 8, 8)?) << 64;
                         }
                         let index = layouts.variant_of_tag(id, bits).ok_or(refused("a tag no variant has"))?;
-                        (variant_first(layouts, id, index), layouts.variant(id, index), layouts.is_tbi_ptr_variant(id, index))
+                        let vid = layouts.variant(id, index).ok_or(refused("a missing variant layout"))?;
+                        if layouts.get(vid).uninhabited {
+                            return Err(refused("a tag for an uninhabited variant"));
+                        }
+                        (variant_first(layouts, id, index), vid, layouts.is_tbi_ptr_variant(id, index))
                     }
                 };
                 match l.fields {
@@ -357,10 +373,15 @@ pub fn read_back<A: Allocator + Clone>(
                         }
                     }
                     Fields::Struct { .. } | Fields::Primitive => {
-                        let Some(vid) = vid else { continue };
                         let Fields::Struct { len, .. } = layouts.get(vid).fields else { continue };
                         charge_parts(&mut remaining, u64::from(len), p.ty)?;
                         for i in (0..len).rev() {
+                            // A byte load at the rounded offset would include neighbouring bits.
+                            if let Some(span) = layouts.field_bit_layout(vid, i) {
+                                if span.bit_offset % 8 != 0 || !matches!(span.bit_width, 8 | 16 | 32 | 64) {
+                                    return Err(refused("a bit-packed field requiring bit extraction"));
+                                }
+                            }
                             let fo = layouts.field_offset(vid, i).ok_or(refused("a field the layout lacks"))?;
                             let index = host_size(first + u64::from(i))?;
                             let ft = *parts.get(index).ok_or(refused("a field type the layout lacks"))?;
@@ -431,6 +452,26 @@ fn variant_first<A: Allocator + Clone>(layouts: &Layouts<A>, id: crate::layout::
 // The harness runs the arm64 code it emits.
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn a_tag_cannot_select_an_uninhabited_zst_payload() {
+    use std::alloc::Global;
+    use blaze_own::Alloc;
+    use blaze_typeck::AdtKind;
+    use crate::layout::{IntRepr, ReprAttrs, tests::{F, G, World}};
+
+    let mut world = World::default();
+    let mut ground = G::new();
+    let repr = ReprAttrs { int: Some(IntRepr::Unsigned(UintTy::U8)), ..ReprAttrs::RUST };
+    let key = world.def(AdtKind::Enum, 0, &[&[], &[F::Leaf(PNode::Never)]], repr);
+    let ty = ground.adt(key, &[]);
+    let mut layouts = Layouts::new_in(Global);
+    let mut cx = LayoutCx { ground: &mut ground.t, facts: &world, scratch: Alloc::global() };
+    let record = DataRecord::literal(&[1], Global);
+    assert!(matches!(read_back(ty, &record, &mut layouts, &mut cx),
+        Err(ReadBackError::Refused { why: "a tag for an uninhabited variant", .. })));
+}
 
 #[cfg(test)]
 #[test]

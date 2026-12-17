@@ -347,10 +347,11 @@ impl State {
         let (size, align) = match (platform, variadic) {
             (Platform::Apple, false) => (size, align),
             (Platform::Apple, true) | (Platform::Aapcs, _) => (
-                size.checked_next_multiple_of(8).ok_or(CAbiError::TooLarge)?, align.max(8),
+                size.checked_add(7).ok_or(CAbiError::TooLarge)? & !7, align.max(8),
             ),
         };
-        let at = self.nsaa.checked_next_multiple_of(align).ok_or(CAbiError::TooLarge)?;
+        let mask = align - 1;
+        let at = self.nsaa.checked_add(mask).ok_or(CAbiError::TooLarge)? & !mask;
         let end = at.checked_add(size).ok_or(CAbiError::TooLarge)?;
         if end > i32::MAX as u64 {
             return Err(CAbiError::TooLarge);

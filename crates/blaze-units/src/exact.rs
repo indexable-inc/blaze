@@ -98,6 +98,29 @@ fn grid_value(result: GridResult<i64>, what: &'static str) -> i64 {
     }
 }
 
+/// Divide by an integral unit with a single round to nearest, ties to even.
+#[blaze::pure]
+fn from_grid(count: i64, unit: i64) -> f64 {
+    let magnitude = count.unsigned_abs();
+    if magnitude <= 1u64 << 53 {
+        return count as f64 / unit as f64;
+    }
+    // All units are between 1000 and 2^41, so the whole quotient is nonzero
+    // and its top bit is at most 53. Even after scaling, n needs at most 94 bits.
+    let divisor = unit.unsigned_abs();
+    let exponent = 63 - (magnitude / divisor).leading_zeros();
+    let up = 52u32.saturating_sub(exponent);
+    let down = exponent.saturating_sub(52);
+    let n = u128::from(magnitude) << up;
+    let d = u128::from(divisor) << down;
+    let q = n / d;
+    let twice = (n % d) * 2;
+    let rounded = q + u128::from(twice > d || (twice == d && q & 1 != 0));
+    // Both the rounded significand (including a carry) and the scale are exact.
+    let value = rounded as f64 * (1u64 << down) as f64 / (1u64 << up) as f64;
+    if count < 0 { -value } else { value }
+}
+
 /// A length: a whole number of nanometres (see the crate's doc for why).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Length<K: Kind = Plain> {
@@ -157,18 +180,18 @@ impl<K: Kind> Length<K> {
 
     /// In micrometres: the nanometres as f64 divided by 10^3 (one rounding).
     pub fn as_um(self) -> f64 {
-        self.nm as f64 / 1e3
+        from_grid(self.nm, 1_000)
     }
 
     /// In millimetres: the nanometres as f64 divided by 10^6 (one rounding).
     pub fn as_mm(self) -> f64 {
-        self.nm as f64 / 1e6
+        from_grid(self.nm, 1_000_000)
     }
 
     /// In metres: the nanometres as f64 divided by 10^9 (one rounding): THE conversion the
     /// interpreters use, so one length is one f64 everywhere.
     pub fn as_m(self) -> f64 {
-        self.nm as f64 / 1e9
+        from_grid(self.nm, 1_000_000_000)
     }
 
     /// The magnitude.
@@ -329,12 +352,12 @@ impl<K: Kind> Angle<K> {
 
     /// In degrees (one rounding).
     pub fn as_degrees(self) -> f64 {
-        self.units as f64 / 3_600_000_000.0
+        from_grid(self.units, 3_600_000_000)
     }
 
     /// In turns (one rounding).
     pub fn as_turns(self) -> f64 {
-        self.units as f64 / 1_296_000_000_000.0
+        from_grid(self.units, MICROARCSEC_PER_TURN)
     }
 
     /// In radians (two roundings: the integer to f64 is exact below 2^53, then one product).

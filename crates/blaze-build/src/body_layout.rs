@@ -1104,9 +1104,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             .map_err(|error| BuildError::Vtable { at: None, error })
     }
 
-    fn vtable_offset(&self, slot: u32) -> Result<i32, BuildError> {
+    fn vtable_offset(slot: u32) -> Result<i32, BuildError> {
         let word = u64::from(crate::vtable::HEADER_WORDS) + u64::from(slot);
-        i32::try_from(word * u64::from(self.layouts.ptr_bytes())).map_err(|_| BuildError::Malformed {
+        i32::try_from(word * u64::from(crate::vtable::WORD_BYTES)).map_err(|_| BuildError::Malformed {
             what: "an AIR trait-object vtable slot past 2^31 bytes",
         })
     }
@@ -1131,7 +1131,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     gap: None,
                 });
             }
-            return Ok(Some(WitnessPlan::Dynamic { method_offset: self.vtable_offset(slot)?, by_value }));
+            return Ok(Some(WitnessPlan::Dynamic { method_offset: Self::vtable_offset(slot)?, by_value }));
         }
         let traits = shape.prefix.iter().copied().chain(shape.words.iter().filter_map(|word| {
             match *word {
@@ -1191,7 +1191,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 } else {
                     match self.vtable_shape(source)?.upcast(target) {
                         Some(Upcast::Prefix) => None,
-                        Some(Upcast::Load(slot)) => Some(self.vtable_offset(slot)?),
+                        Some(Upcast::Load(slot)) => Some(Self::vtable_offset(slot)?),
                         None => return Err(BuildError::Malformed {
                             what: "a trait-object upcast to a non-supertrait",
                         }),
@@ -2641,9 +2641,13 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         if self.is_array_literal(ty) {
                             let elem = self.layouts.get(elem).ty;
                             let field = self.ground_to_air.get(elem);
-                            if let Ok(reserve) = usize::try_from(count) {
-                                self.fields.reserve(reserve);
+                            // A literal supplies one AIR operand per element, even for ZSTs
+                            // whose array length has no bound from the storage size.
+                            let reserve = usize::try_from(count).map_err(|_| StageBError::Layout { ty })?;
+                            if reserve > self.body.view().operands.len() {
+                                return Err(StageBError::Layout { ty });
                             }
+                            self.fields.try_reserve(reserve).map_err(|_| StageBError::Layout { ty })?;
                             for index in 0..count {
                                 self.fields.push(FieldLayout::byte(field, index * stride));
                             }

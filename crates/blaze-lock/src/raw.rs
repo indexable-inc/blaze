@@ -420,7 +420,7 @@ fn left(within: Option<Duration>, spent: Duration) -> Option<Duration> {
 }
 
 /// The clock of a wait with a limit, read only on a slow path that has one.
-struct Clock(u64);
+pub(super) struct Clock(u64);
 
 impl Clock {
     fn require_supported(limit: Duration) {
@@ -429,13 +429,13 @@ impl Clock {
         }
     }
 
-    fn start(limit: Duration) -> Clock {
+    pub(super) fn start(limit: Duration) -> Clock {
         // Reject unsupported deadlines before registering any wait bits.
         Self::require_supported(limit);
         Clock(monotonic_ns())
     }
 
-    fn spent(&self) -> Duration {
+    pub(super) fn spent(&self) -> Duration {
         Duration::from_nanos(monotonic_ns().saturating_sub(self.0))
     }
 }
@@ -827,12 +827,12 @@ impl RawRwLock {
             && self
                 .state
                 .value
-                .compare_exchange_weak(state, state + READ_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange(state, state + READ_LOCKED, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         {
             return true;
         }
-        self.read_contended(Some(within))
+        !within.is_zero() && self.read_contended(Some(within))
     }
 
     #[cold]
@@ -841,6 +841,12 @@ impl RawRwLock {
         let started = within.map(Clock::start);
         let mut state = self.spin_read();
         loop {
+            // A changing reader count can keep losing the CAS without ever parking.
+            let spent = started.as_ref().map_or(Duration::ZERO, Clock::spent);
+            let remaining = left(within, spent);
+            if remaining == Some(Duration::ZERO) {
+                return false;
+            }
             if is_read_lockable(state) {
                 match self.state.value.compare_exchange_weak(
                     state,
@@ -854,11 +860,6 @@ impl RawRwLock {
                         continue;
                     }
                 }
-            }
-            let spent = started.as_ref().map_or(Duration::ZERO, Clock::spent);
-            let remaining = left(within, spent);
-            if remaining == Some(Duration::ZERO) {
-                return false;
             }
             if state == MAX_READERS {
                 // The next count is the writer sentinel. Wait on the exact
@@ -940,12 +941,12 @@ impl RawRwLock {
         if self
             .state
             .value
-            .compare_exchange_weak(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(0, WRITE_LOCKED, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
             return true;
         }
-        self.write_contended(Some(within))
+        !within.is_zero() && self.write_contended(Some(within))
     }
 
     #[cold]
@@ -955,6 +956,12 @@ impl RawRwLock {
         let mut state = self.spin_write();
         let mut registration: Option<QueuedWriter<'_>> = None;
         loop {
+            // Expiry also cancels a queued writer through QueuedWriter::drop.
+            let spent = started.as_ref().map_or(Duration::ZERO, Clock::spent);
+            let remaining = left(within, spent);
+            if remaining == Some(Duration::ZERO) {
+                return false;
+            }
             if is_unlocked(state) {
                 match self.state.value.compare_exchange_weak(
                     state,
@@ -973,11 +980,6 @@ impl RawRwLock {
                         continue;
                     }
                 }
-            }
-            let spent = started.as_ref().map_or(Duration::ZERO, Clock::spent);
-            let remaining = left(within, spent);
-            if remaining == Some(Duration::ZERO) {
-                return false;
             }
             if registration.is_none() {
                 registration = self.register_writer();

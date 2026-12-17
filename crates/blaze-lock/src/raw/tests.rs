@@ -16,6 +16,18 @@ mod threads {
     const EACH: usize = 10_000;
 
     #[test]
+    fn expired_rw_retries_stop_even_if_the_lock_is_now_free() {
+        use core::time::Duration;
+
+        let lock = RwLock::new(());
+        assert!(!lock.raw.read_contended(Some(Duration::ZERO)));
+        assert!(!lock.raw.write_contended(Some(Duration::ZERO)));
+        // An initial, uncontended attempt still succeeds with a zero budget.
+        assert!(lock.try_read_for(Duration::ZERO).is_some());
+        assert!(lock.try_write_for(Duration::ZERO).is_some());
+    }
+
+    #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn reader_capacity_times_out_without_installing_a_writer_or_wait_bit() {
         use super::super::{MAX_READERS, Ordering, RawRwLock};

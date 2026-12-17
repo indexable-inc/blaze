@@ -3896,6 +3896,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         {
             return Ok(None);
         }
+        // The fill byte must match the scalar store, including iN's sign bits.
+        let bits = match self.bit_int_spec(row.ty) {
+            Some((signed, width)) => normalize_const_bits(bits, ty.bits(self.opts.ptr_bits), signed, width),
+            None => bits,
+        };
         let bytes = bits.to_le_bytes();
         let len = usize::try_from(elem.size).map_err(|_| StageBError::Layout { ty: row.ty })?;
         let Some((&first, rest)) = bytes.get(..len).and_then(|slice| slice.split_first()) else {
@@ -4130,7 +4135,27 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     | CastKind::MutToConstPointer
                     | CastKind::ArrayToPointer => return Err(self.unsupported("unsupported cast ABI")),
                 };
-                self.builder.convert(op, Flags::NONE, to, operand)
+                let mut converted = self.builder.convert(op, Flags::NONE, to, operand);
+                if kind == CastKind::FloatToInt {
+                    if let Some((signed, bits)) = self.bit_int_spec(ty) {
+                        // FptoSi/FptoUi saturate at the storage width. Narrower
+                        // integers also need a clamp to their logical range.
+                        let storage = to.bits(self.opts.ptr_bits);
+                        if bits != 0 && u32::from(bits) < storage {
+                            let bound = 1u128 << (bits - u8::from(signed));
+                            if signed {
+                                let min = self.builder.iconst(to, normalize_const_bits(bound, storage, true, bits));
+                                let below = self.builder.icmp(IntCond::Slt, converted, min);
+                                converted = self.builder.select(Flags::NONE, below, min, converted);
+                            }
+                            let max = self.builder.iconst(to, bound - 1);
+                            let cond = if signed { IntCond::Sgt } else { IntCond::Ugt };
+                            let above = self.builder.icmp(cond, converted, max);
+                            converted = self.builder.select(Flags::NONE, above, max, converted);
+                        }
+                    }
+                }
+                converted
             }
             Value::Aggregate { kind, ty, operands } => return self.aggregate(dest, kind, ty, operands),
             Value::Discriminant(place) => {
@@ -6389,6 +6414,8 @@ mod tests {
                 (2, 2, LayoutKind::Scalar(Ty::I16), &[][..])
             } else if matches!(kind, PortableTy::U32 | PortableTy::I32) {
                 (4, 4, LayoutKind::Scalar(Ty::I32), &[][..])
+            } else if kind == PortableTy::F32 {
+                (4, 4, LayoutKind::Scalar(Ty::F32), &[][..])
             } else if matches!(kind, PortableTy::U64 | PortableTy::I64) {
                 (8, 8, LayoutKind::Scalar(Ty::I64), &[][..])
             } else if let PortableTy::BitInt { bits, .. } = kind {
@@ -6570,6 +6597,40 @@ mod tests {
                 "unexpected Header round-trip outcome: {:?}",
                 report.outcome
             );
+        }
+    }
+
+    #[test]
+    fn float_cast_saturates_to_the_logical_bit_width() {
+        use blaze_lir::interp::{EvalMem, EvalOutcome, NoCallees, SimVal, eval};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for signed in [false, true] {
+                let mut types = PortableTys::new();
+                let float = types.push(PortableTy::F32);
+                let narrow = types.push(PortableTy::BitInt { signed, bits: 5 });
+                let mut body = AirBodyBuilder::new(types);
+                let ret = add_local(&mut body, narrow, LocalKind::Return);
+                let param = add_local(&mut body, float, LocalKind::Param(0));
+                add_statement(&mut body, StmtKind::Assign {
+                    dest: ret,
+                    value: Value::Cast { kind: CastKind::FloatToInt, operand: Operand::Copy(param), ty: narrow },
+                });
+                add_statement(&mut body, StmtKind::Return);
+                end_block(&mut body, 0);
+                let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+                let checked = body.verify().unwrap();
+                let mut facts = BitfieldFacts { header_fields: &[], pair_fields: &[] };
+                let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
+                for (input, i5, u5) in [(-17.0f32, 0xf0u128, 0u128), (10.75, 10, 10), (32.0, 15, 31)] {
+                    let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
+                    let args = [SimVal::Scalar(u128::from(input.to_bits()))];
+                    let report = eval(lowered.view(), &args, &mut mem, &NoCallees, alloc);
+                    let expected = if signed { i5 } else { u5 };
+                    assert!(matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if val & 0xff == expected));
+                }
+            }
         }
     }
 

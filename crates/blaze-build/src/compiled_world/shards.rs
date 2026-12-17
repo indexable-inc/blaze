@@ -652,10 +652,8 @@ impl<A: Allocator + Copy> ShardIndex<A> {
             .and_then(usize::checked_next_power_of_two)
             .ok_or(ShardError::Overflow)?;
         // An index can outgrow the address space even when the wire rows fit.
-        if size > isize::MAX as usize / core::mem::size_of::<Option<(ItemKey, u128)>>() {
-            return Err(ShardError::Overflow);
-        }
-        let mut entries = Vec::with_capacity_in(size, alloc);
+        let mut entries = Vec::new_in(alloc);
+        entries.try_reserve_exact(size).map_err(|_| ShardError::Overflow)?;
         entries.resize(size, None);
         Ok(Self { partition_bits: count.trailing_zeros(), entries })
     }
