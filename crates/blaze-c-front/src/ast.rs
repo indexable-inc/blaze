@@ -1072,7 +1072,26 @@ impl Ast {
                 let [start, len] = self.extra_words(ExtraIdx(row.rhs))?;
                 Some(NodeRange { start, len })
             }
-            _ => None,
+            NodeKind::TypedefDecl | NodeKind::VarDecl | NodeKind::FnDecl | NodeKind::ParamDecl
+            | NodeKind::FieldDecl | NodeKind::EnumDecl | NodeKind::EnumeratorDecl
+            | NodeKind::StaticAssert | NodeKind::AsmDecl | NodeKind::PragmaPack
+            | NodeKind::NamespaceDecl | NodeKind::TyBuiltin | NodeKind::TyPointer
+            | NodeKind::TyReference | NodeKind::TyArray | NodeKind::TyFunction
+            | NodeKind::TyNamed | NodeKind::TyRecord | NodeKind::TyEnum | NodeKind::TyTypeof
+            | NodeKind::TyAtomic | NodeKind::TyComplex | NodeKind::TyAttributed
+            | NodeKind::StmtExpr | NodeKind::StmtIf | NodeKind::StmtSwitch | NodeKind::StmtCase
+            | NodeKind::StmtDefault | NodeKind::StmtWhile | NodeKind::StmtDoWhile
+            | NodeKind::StmtFor | NodeKind::StmtReturn | NodeKind::StmtBreak
+            | NodeKind::StmtContinue | NodeKind::StmtGoto | NodeKind::StmtLabel
+            | NodeKind::StmtAsm | NodeKind::StmtEmpty | NodeKind::ExprIntLit
+            | NodeKind::ExprFloatLit | NodeKind::ExprCharLit | NodeKind::ExprStrLit
+            | NodeKind::ExprBoolLit | NodeKind::ExprNullptr | NodeKind::ExprIdent
+            | NodeKind::ExprUnary | NodeKind::ExprBinary | NodeKind::ExprTernary
+            | NodeKind::ExprIndex | NodeKind::ExprMember | NodeKind::ExprCast
+            | NodeKind::ExprCompoundLit | NodeKind::ExprDesignatedInit
+            | NodeKind::ExprSizeofExpr | NodeKind::ExprSizeofType | NodeKind::ExprAlignofType
+            | NodeKind::ExprOffsetof | NodeKind::ExprGeneric | NodeKind::ExprStmtExpr
+            | NodeKind::ExprVaArg => None,
         }
     }
 

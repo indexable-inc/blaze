@@ -197,7 +197,20 @@ fn qualifier(word: K) -> Option<u16> {
         K::Const => Some(DeclFlags::CONST),
         K::Volatile => Some(DeclFlags::VOLATILE),
         K::Restrict => Some(DeclFlags::RESTRICT),
-        _ => None,
+        K::Auto | K::Break | K::Case | K::Char | K::Continue | K::Default | K::Do | K::Double
+        | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If | K::Inline
+        | K::Int | K::Long | K::Register | K::Return | K::Short | K::Signed | K::Sizeof
+        | K::Static | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void
+        | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic
+        | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt
+        | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual
+        | K::Extension | K::Attribute | K::Asm | K::AutoType | K::Int128 | K::Float16
+        | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
+        | K::Template | K::Typename | K::Public | K::Private | K::Protected | K::Virtual
+        | K::Override | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend
+        | K::Explicit | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch
+        | K::Decltype | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
+        | K::WcharT | K::Char8T | K::Char16T | K::Char32T => None,
     }
 }
 
@@ -226,7 +239,21 @@ impl BuiltinSpec {
             K::Long if !self.short && self.longs < 2 => self.longs += 1,
             K::Void | K::Bool | K::Char | K::Int | K::Float | K::Double
             | K::Int128 | K::Float16 | K::Float128 if self.base.is_none() => self.base = Some(word),
-            _ => return false,
+            K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do
+            | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For | K::Goto | K::If
+            | K::Inline | K::Int | K::Long | K::Register | K::Restrict | K::Return | K::Short
+            | K::Signed | K::Sizeof | K::Static | K::Struct | K::Switch | K::Typedef | K::Union
+            | K::Unsigned | K::Void | K::Volatile | K::While | K::Alignas | K::Alignof
+            | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary | K::Noreturn
+            | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr | K::False
+            | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Attribute
+            | K::Asm | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull
+            | K::Nullable | K::NullUnspecified | K::Class | K::Namespace | K::Template
+            | K::Typename | K::Public | K::Private | K::Protected | K::Virtual | K::Override
+            | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit
+            | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch
+            | K::Decltype | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
+            | K::WcharT | K::Char8T | K::Char16T | K::Char32T => return false,
         }
         true
     }
@@ -242,7 +269,24 @@ impl BuiltinSpec {
             (K::Char, false, 0) => match self.sign {
                 Some(K::Unsigned) => B::UChar,
                 Some(K::Signed) => B::SChar,
-                _ => B::Char,
+                None | Some(
+                    K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default
+                    | K::Do | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For
+                    | K::Goto | K::If | K::Inline | K::Int | K::Long | K::Register | K::Restrict
+                    | K::Return | K::Short | K::Sizeof | K::Static | K::Struct | K::Switch
+                    | K::Typedef | K::Union | K::Void | K::Volatile | K::While | K::Alignas
+                    | K::Alignof | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary
+                    | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt | K::Constexpr
+                    | K::False | K::Nullptr | K::True | K::Typeof | K::TypeofUnqual
+                    | K::Extension | K::Attribute | K::Asm | K::AutoType | K::Int128
+                    | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified
+                    | K::Class | K::Namespace | K::Template | K::Typename | K::Public
+                    | K::Private | K::Protected | K::Virtual | K::Override | K::Final | K::Using
+                    | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
+                    | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype
+                    | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
+                    | K::WcharT | K::Char8T | K::Char16T | K::Char32T
+                ) => B::Char,
             },
             (K::Int128, false, 0) => if unsigned { B::UInt128 } else { B::Int128 },
             (base, false, longs) if self.sign.is_none() => match (base, longs) {
@@ -253,9 +297,46 @@ impl BuiltinSpec {
                 (K::Double, 1) => B::LongDouble,
                 (K::Float16, 0) => B::Float16,
                 (K::Float128, 0) => B::Float128,
-                _ => return None,
+                (
+                    K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default
+                    | K::Do | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For
+                    | K::Goto | K::If | K::Inline | K::Int | K::Long | K::Register | K::Restrict
+                    | K::Return | K::Short | K::Signed | K::Sizeof | K::Static | K::Struct
+                    | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile
+                    | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex
+                    | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal
+                    | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
+                    | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType
+                    | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable
+                    | K::NullUnspecified | K::Class | K::Namespace | K::Template | K::Typename
+                    | K::Public | K::Private | K::Protected | K::Virtual | K::Override
+                    | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit
+                    | K::Mutable | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch
+                    | K::Decltype | K::ConstCast | K::DynamicCast | K::ReinterpretCast
+                    | K::StaticCast | K::WcharT | K::Char8T | K::Char16T | K::Char32T,
+                    _,
+                ) => return None,
             },
-            _ => return None,
+            (
+                K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default
+                | K::Do | K::Double | K::Else | K::Enum | K::Extern | K::Float | K::For
+                | K::Goto | K::If | K::Inline | K::Int | K::Long | K::Register | K::Restrict
+                | K::Return | K::Short | K::Signed | K::Sizeof | K::Static | K::Struct
+                | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void | K::Volatile
+                | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex
+                | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal
+                | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
+                | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm | K::AutoType
+                | K::Int128 | K::Float16 | K::Float128 | K::Nonnull | K::Nullable
+                | K::NullUnspecified | K::Class | K::Namespace | K::Template | K::Typename
+                | K::Public | K::Private | K::Protected | K::Virtual | K::Override | K::Final
+                | K::Using | K::Noexcept | K::Operator | K::Friend | K::Explicit | K::Mutable
+                | K::New | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype
+                | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast | K::WcharT
+                | K::Char8T | K::Char16T | K::Char32T,
+                _,
+                _,
+            ) => return None,
         })
     }
 }
@@ -331,7 +412,7 @@ impl Parser<'_> {
                 self.pos += 1;
                 Ok(token.sym)
             }
-            _ => Err(self.expected("identifier")),
+            Some(_) | None => Err(self.expected("identifier")),
         }
     }
 
@@ -463,7 +544,26 @@ impl Parser<'_> {
                         Some(K::Static) => DeclFlags::STATIC,
                         Some(K::Extern) => DeclFlags::EXTERN,
                         Some(K::Inline) => DeclFlags::INLINE,
-                        _ => 0,
+                        None | Some(
+                            K::Auto | K::Break | K::Case | K::Char | K::Const | K::Continue
+                            | K::Default | K::Do | K::Double | K::Else | K::Enum | K::Float
+                            | K::For | K::Goto | K::If | K::Int | K::Long | K::Register
+                            | K::Restrict | K::Return | K::Short | K::Signed | K::Sizeof
+                            | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned
+                            | K::Void | K::Volatile | K::While | K::Alignas | K::Alignof
+                            | K::Atomic | K::Bool | K::Complex | K::Generic | K::Imaginary
+                            | K::Noreturn | K::StaticAssert | K::ThreadLocal | K::BitInt
+                            | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
+                            | K::TypeofUnqual | K::Extension | K::Attribute | K::Asm
+                            | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull
+                            | K::Nullable | K::NullUnspecified | K::Class | K::Namespace
+                            | K::Template | K::Typename | K::Public | K::Private | K::Protected
+                            | K::Virtual | K::Override | K::Final | K::Using | K::Noexcept
+                            | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New
+                            | K::Delete | K::This | K::Throw | K::Try | K::Catch | K::Decltype
+                            | K::ConstCast | K::DynamicCast | K::ReinterpretCast | K::StaticCast
+                            | K::WcharT | K::Char8T | K::Char16T | K::Char32T
+                        ) => 0,
                     };
                     self.pos += 1;
                 }
@@ -488,7 +588,24 @@ impl Parser<'_> {
                     let name = self.name()?;
                     ty = self.ast.push_named_ty(name, at)?;
                 }
-                _ => break,
+                None | Some(
+                    K::Break | K::Case | K::Char | K::Const | K::Continue | K::Default | K::Do
+                    | K::Double | K::Else | K::Enum | K::Float | K::For | K::Goto | K::If
+                    | K::Int | K::Long | K::Restrict | K::Return | K::Short | K::Signed
+                    | K::Sizeof | K::Struct | K::Switch | K::Union | K::Unsigned | K::Void
+                    | K::Volatile | K::While | K::Alignas | K::Alignof | K::Atomic | K::Bool
+                    | K::Complex | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert
+                    | K::ThreadLocal | K::BitInt | K::Constexpr | K::False | K::Nullptr
+                    | K::True | K::Typeof | K::TypeofUnqual | K::Extension | K::Asm
+                    | K::AutoType | K::Int128 | K::Float16 | K::Float128 | K::Nonnull
+                    | K::Nullable | K::NullUnspecified | K::Class | K::Namespace | K::Template
+                    | K::Typename | K::Public | K::Private | K::Protected | K::Virtual
+                    | K::Override | K::Final | K::Using | K::Noexcept | K::Operator | K::Friend
+                    | K::Explicit | K::Mutable | K::New | K::Delete | K::This | K::Throw
+                    | K::Try | K::Catch | K::Decltype | K::ConstCast | K::DynamicCast
+                    | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T | K::Char16T
+                    | K::Char32T
+                ) => break,
             }
         }
         let quals = flags & QUALIFIERS;
@@ -622,7 +739,18 @@ impl Parser<'_> {
                     let (params, variadic) = self.parameters(depth + 1)?;
                     Derived::Function { params, variadic, span: self.through_previous(span) }
                 }
-                _ => break,
+                T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit
+                | T::U16StrLit | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit
+                | T::U16CharLit | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle
+                | T::HeaderNameQuote | T::RParen | T::RBracket | T::LBrace | T::RBrace | T::Dot
+                | T::Ellipsis | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question
+                | T::Tilde | T::Bang | T::BangEq | T::Plus | T::PlusPlus | T::PlusEq | T::Minus
+                | T::MinusMinus | T::MinusEq | T::Star | T::StarEq | T::Slash | T::SlashEq
+                | T::Percent | T::PercentEq | T::Amp | T::AmpAmp | T::AmpEq | T::Pipe
+                | T::PipePipe | T::PipeEq | T::Caret | T::CaretEq | T::Eq | T::EqEq | T::Lt
+                | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt | T::GtGtEq
+                | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
+                | T::Spaceship | T::Invalid => break,
             };
             ops.try_push(op)?;
         }
@@ -959,7 +1087,18 @@ impl Parser<'_> {
                 }
                 T::RParen => depth -= 1,
                 T::Eof => return Err(self.expected("closing parenthesis of assembly")),
-                _ => {}
+                T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit
+                | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit
+                | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle | T::HeaderNameQuote
+                | T::LBracket | T::RBracket | T::LBrace | T::RBrace | T::Dot | T::Ellipsis
+                | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question | T::Tilde | T::Bang
+                | T::BangEq | T::Plus | T::PlusPlus | T::PlusEq | T::Minus | T::MinusMinus
+                | T::MinusEq | T::Star | T::StarEq | T::Slash | T::SlashEq | T::Percent
+                | T::PercentEq | T::Amp | T::AmpAmp | T::AmpEq | T::Pipe | T::PipePipe
+                | T::PipeEq | T::Caret | T::CaretEq | T::Eq | T::EqEq | T::Lt | T::LtEq
+                | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt | T::GtGtEq | T::Hash
+                | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar | T::Spaceship
+                | T::Invalid => {}
             }
             self.pos += 1;
         }
@@ -1028,7 +1167,23 @@ impl Parser<'_> {
                 let span = self.asm(true)?;
                 self.ast.push_asm_stmt(span)?
             }
-            _ => {
+            None | Some(
+                K::Auto | K::Case | K::Char | K::Const | K::Default | K::Double | K::Else
+                | K::Enum | K::Extern | K::Float | K::Goto | K::Inline | K::Int | K::Long
+                | K::Register | K::Restrict | K::Short | K::Signed | K::Sizeof | K::Static
+                | K::Struct | K::Switch | K::Typedef | K::Union | K::Unsigned | K::Void
+                | K::Volatile | K::Alignas | K::Alignof | K::Atomic | K::Bool | K::Complex
+                | K::Generic | K::Imaginary | K::Noreturn | K::StaticAssert | K::ThreadLocal
+                | K::BitInt | K::Constexpr | K::False | K::Nullptr | K::True | K::Typeof
+                | K::TypeofUnqual | K::Extension | K::Attribute | K::AutoType | K::Int128
+                | K::Float16 | K::Float128 | K::Nonnull | K::Nullable | K::NullUnspecified
+                | K::Class | K::Namespace | K::Template | K::Typename | K::Public | K::Private
+                | K::Protected | K::Virtual | K::Override | K::Final | K::Using | K::Noexcept
+                | K::Operator | K::Friend | K::Explicit | K::Mutable | K::New | K::Delete
+                | K::This | K::Throw | K::Try | K::Catch | K::Decltype | K::ConstCast
+                | K::DynamicCast | K::ReinterpretCast | K::StaticCast | K::WcharT | K::Char8T
+                | K::Char16T | K::Char32T
+            ) => {
                 let expr = self.expression(COMMA, child)?;
                 self.expect(T::Semi)?;
                 self.ast.push_expr_stmt(expr, self.through_previous(start))?
@@ -1096,7 +1251,16 @@ impl Parser<'_> {
             T::PlusPlus => Some(UnaryOp::PreInc),
             T::MinusMinus => Some(UnaryOp::PreDec),
             T::Ident if self.keyword(0) == Some(K::Extension) => Some(UnaryOp::Extension),
-            _ => None,
+            T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit | T::U16StrLit
+            | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit | T::U16CharLit
+            | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle | T::HeaderNameQuote
+            | T::LParen | T::RParen | T::LBracket | T::RBracket | T::LBrace | T::RBrace | T::Dot
+            | T::Ellipsis | T::Arrow | T::Comma | T::Semi | T::Colon | T::Question | T::BangEq
+            | T::PlusEq | T::MinusEq | T::StarEq | T::Slash | T::SlashEq | T::Percent
+            | T::PercentEq | T::AmpAmp | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq | T::Caret
+            | T::CaretEq | T::Eq | T::EqEq | T::Lt | T::LtEq | T::LtLt | T::LtLtEq | T::Gt
+            | T::GtEq | T::GtGt | T::GtGtEq | T::Hash | T::HashHash | T::ColonColon
+            | T::ArrowStar | T::DotStar | T::Spaceship | T::Invalid => None,
         };
         if let Some(op) = op {
             self.pos += 1;
@@ -1146,7 +1310,17 @@ impl Parser<'_> {
                     let op = if kind == T::PlusPlus { UnaryOp::PostInc } else { UnaryOp::PostDec };
                     self.ast.push_unary(op, expr, self.through_previous(start))?
                 }
-                _ => break,
+                T::Eof | T::Newline | T::Ident | T::Number | T::StrLit | T::U8StrLit
+                | T::U16StrLit | T::U32StrLit | T::WideStrLit | T::CharLit | T::U8CharLit
+                | T::U16CharLit | T::U32CharLit | T::WideCharLit | T::HeaderNameAngle
+                | T::HeaderNameQuote | T::RParen | T::RBracket | T::LBrace | T::RBrace
+                | T::Ellipsis | T::Comma | T::Semi | T::Colon | T::Question | T::Tilde | T::Bang
+                | T::BangEq | T::Plus | T::PlusEq | T::Minus | T::MinusEq | T::Star | T::StarEq
+                | T::Slash | T::SlashEq | T::Percent | T::PercentEq | T::Amp | T::AmpAmp
+                | T::AmpEq | T::Pipe | T::PipePipe | T::PipeEq | T::Caret | T::CaretEq | T::Eq
+                | T::EqEq | T::Lt | T::LtEq | T::LtLt | T::LtLtEq | T::Gt | T::GtEq | T::GtGt
+                | T::GtGtEq | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
+                | T::Spaceship | T::Invalid => break,
             };
         }
         Ok(expr)

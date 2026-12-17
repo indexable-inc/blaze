@@ -188,7 +188,22 @@ impl TokenKind {
             TokenKind::U16StrLit | TokenKind::U16CharLit => Some(LiteralPrefix::Utf16),
             TokenKind::U32StrLit | TokenKind::U32CharLit => Some(LiteralPrefix::Utf32),
             TokenKind::WideStrLit | TokenKind::WideCharLit => Some(LiteralPrefix::Wide),
-            _ => None,
+            TokenKind::Eof | TokenKind::Newline | TokenKind::Ident | TokenKind::Number
+            | TokenKind::HeaderNameAngle | TokenKind::HeaderNameQuote | TokenKind::LParen
+            | TokenKind::RParen | TokenKind::LBracket | TokenKind::RBracket | TokenKind::LBrace
+            | TokenKind::RBrace | TokenKind::Dot | TokenKind::Ellipsis | TokenKind::Arrow
+            | TokenKind::Comma | TokenKind::Semi | TokenKind::Colon | TokenKind::Question
+            | TokenKind::Tilde | TokenKind::Bang | TokenKind::BangEq | TokenKind::Plus
+            | TokenKind::PlusPlus | TokenKind::PlusEq | TokenKind::Minus | TokenKind::MinusMinus
+            | TokenKind::MinusEq | TokenKind::Star | TokenKind::StarEq | TokenKind::Slash
+            | TokenKind::SlashEq | TokenKind::Percent | TokenKind::PercentEq | TokenKind::Amp
+            | TokenKind::AmpAmp | TokenKind::AmpEq | TokenKind::Pipe | TokenKind::PipePipe
+            | TokenKind::PipeEq | TokenKind::Caret | TokenKind::CaretEq | TokenKind::Eq
+            | TokenKind::EqEq | TokenKind::Lt | TokenKind::LtEq | TokenKind::LtLt
+            | TokenKind::LtLtEq | TokenKind::Gt | TokenKind::GtEq | TokenKind::GtGt
+            | TokenKind::GtGtEq | TokenKind::Hash | TokenKind::HashHash | TokenKind::ColonColon
+            | TokenKind::ArrowStar | TokenKind::DotStar | TokenKind::Spaceship
+            | TokenKind::Invalid => None,
         }
     }
 
@@ -247,7 +262,12 @@ impl TokenKind {
             TokenKind::ArrowStar => Some("->*"),
             TokenKind::DotStar => Some(".*"),
             TokenKind::Spaceship => Some("<=>"),
-            _ => None,
+            TokenKind::Eof | TokenKind::Newline | TokenKind::Ident | TokenKind::Number
+            | TokenKind::StrLit | TokenKind::U8StrLit | TokenKind::U16StrLit
+            | TokenKind::U32StrLit | TokenKind::WideStrLit | TokenKind::CharLit
+            | TokenKind::U8CharLit | TokenKind::U16CharLit | TokenKind::U32CharLit
+            | TokenKind::WideCharLit | TokenKind::HeaderNameAngle | TokenKind::HeaderNameQuote
+            | TokenKind::Invalid => None,
         }
     }
 }
@@ -604,7 +624,7 @@ impl<'src> Lexer<'src> {
                     }
                     skipped = true;
                 }
-                _ => break,
+                Some(_) | None => break,
             }
         }
         Ok(skipped)
@@ -676,7 +696,7 @@ impl<'src> Lexer<'src> {
                 }
                 RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags }
             }
-            _ => {
+            Some(_) | None => {
                 // Rewind nothing; reuse `leading_space` by lexing the next regular token.
                 let mut tok = self.next_token_after_ws(leading_space);
                 if leading_space {
@@ -728,7 +748,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     return self.lex_quoted(start, b'\'', TokenKind::U8CharLit, flags);
                 }
-                _ => {}
+                Some(_) | None => {}
             }
         }
         if matches!(b, b'u' | b'U' | b'L') {
@@ -751,7 +771,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     return self.lex_quoted(start, b'\'', kind, flags);
                 }
-                _ => {}
+                Some(_) | None => {}
             }
         }
 
@@ -918,7 +938,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::DotStar
                 }
-                _ => TokenKind::Dot,
+                (Some(_) | None, Some(_) | None) => TokenKind::Dot,
             },
             b':' => match next {
                 Some(b':') if is_cxx => {
@@ -930,7 +950,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::RBracket
                 }
-                _ => TokenKind::Colon,
+                Some(_) | None => TokenKind::Colon,
             },
             b'!' => {
                 if next == Some(b'=') {
@@ -949,7 +969,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::PlusEq
                 }
-                _ => TokenKind::Plus,
+                Some(_) | None => TokenKind::Plus,
             },
             b'-' => match (next, next2) {
                 (Some(b'>'), Some(b'*')) if is_cxx => {
@@ -968,7 +988,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::MinusEq
                 }
-                _ => TokenKind::Minus,
+                (Some(_) | None, Some(_) | None) => TokenKind::Minus,
             },
             b'*' => {
                 if next == Some(b'=') {
@@ -1006,7 +1026,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::Hash
                 }
-                _ => TokenKind::Percent,
+                (Some(_) | None, Some(_) | None) => TokenKind::Percent,
             },
             b'&' => match next {
                 Some(b'&') => {
@@ -1017,7 +1037,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::AmpEq
                 }
-                _ => TokenKind::Amp,
+                Some(_) | None => TokenKind::Amp,
             },
             b'|' => match next {
                 Some(b'|') => {
@@ -1028,7 +1048,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::PipeEq
                 }
-                _ => TokenKind::Pipe,
+                Some(_) | None => TokenKind::Pipe,
             },
             b'^' => {
                 if next == Some(b'=') {
@@ -1077,7 +1097,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::LBrace
                 }
-                _ => TokenKind::Lt,
+                (Some(_) | None, Some(_) | None) => TokenKind::Lt,
             },
             b'>' => match (next, next2) {
                 (Some(b'>'), Some(b'=')) => {
@@ -1092,7 +1112,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     TokenKind::GtEq
                 }
-                _ => TokenKind::Gt,
+                (Some(_) | None, Some(_) | None) => TokenKind::Gt,
             },
             b'#' => {
                 if next == Some(b'#') {
@@ -1450,7 +1470,7 @@ fn scan_ucn(src: &[u8], pos: usize) -> Option<usize> {
     let need = match src.get(pos + 1) {
         Some(b'u') => 4usize,
         Some(b'U') => 8usize,
-        _ => return None,
+        Some(_) | None => return None,
     };
     let end = pos.checked_add(2 + need)?;
     if end > src.len() {

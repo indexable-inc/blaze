@@ -7,6 +7,8 @@
 //! storage buffer in WGSL) carrying 64-bit GPU pointers and 32-bit bindless [`crate::abi::TexId`]
 //! indices.
 
+#![forbid(unsafe_code)]
+
 use crate::abi::{PipelineKey, ThinRasterDesc};
 use core::fmt::{self, Write};
 

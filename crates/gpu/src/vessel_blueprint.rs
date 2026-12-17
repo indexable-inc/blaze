@@ -8,6 +8,8 @@
 //! (`storm_world_pass`, `hull_wake_step`, `deck_swe_step`) call the exact same functions and
 //! splice [`VESSEL_BLUEPRINT_IR`] into their `ShaderModule::helpers` — zero duplicate geometry!
 
+#![forbid(unsafe_code)]
+
 use crate as gpu;
 use crate::emit::IrFn;
 use crate::math::{abs, length, smoothstep, sqrt};

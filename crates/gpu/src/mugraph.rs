@@ -259,13 +259,18 @@ impl MuGraph {
                         let valid = match op {
                             ElemOp::Add => left == right || row_bias,
                             ElemOp::Bias => row_bias,
-                            _ => left == right,
+                            ElemOp::Mul | ElemOp::Scale { .. } | ElemOp::Silu | ElemOp::Exp => {
+                                left == right
+                            }
                         };
                         if !valid {
                             return Err(MuGraphError::ShapeMismatch);
                         }
                     }
-                    _ => return Err(MuGraphError::InvalidArity),
+                    (ElemOp::Add | ElemOp::Bias | ElemOp::Mul, None)
+                    | (ElemOp::Scale { .. } | ElemOp::Silu | ElemOp::Exp, Some(_)) => {
+                        return Err(MuGraphError::InvalidArity);
+                    }
                 }
                 left
             }
@@ -343,7 +348,14 @@ impl MuGraph {
     fn inputs(&self) -> impl Iterator<Item = (u16, TensorShape)> + '_ {
         self.ops().iter().filter_map(|&op| match op {
             MuOp::Input { slot, shape } => Some((slot, shape)),
-            _ => None,
+            MuOp::MatMul { .. }
+            | MuOp::ElemWise { .. }
+            | MuOp::Reduce { .. }
+            | MuOp::SoftMax { .. }
+            | MuOp::OnlineSoftMaxMatMul { .. }
+            | MuOp::Transpose { .. }
+            | MuOp::TileSplit { .. }
+            | MuOp::TileMerge { .. } => None,
         })
     }
 
@@ -373,7 +385,7 @@ impl MuGraph {
                     shared_bytes = shared_bytes.saturating_add(bytes);
                     shape.elems().saturating_mul(2)
                 }
-                _ => 0,
+                MemLevel::Global | MemLevel::Register => 0,
             };
             let work = match op {
                 MuOp::MatMul { lhs, .. } | MuOp::OnlineSoftMaxMatMul { qk: lhs, .. } => {
@@ -387,7 +399,10 @@ impl MuGraph {
                         .saturating_mul(padded(k, target.matrix_tile_k))
                 }
                 MuOp::Input { .. } | MuOp::TileSplit { .. } | MuOp::TileMerge { .. } => 0,
-                _ => shape.elems(),
+                MuOp::ElemWise { .. }
+                | MuOp::Reduce { .. }
+                | MuOp::SoftMax { .. }
+                | MuOp::Transpose { .. } => shape.elems(),
             };
             cost = cost.saturating_add(placement).saturating_add(work);
         }
@@ -409,7 +424,12 @@ impl MuGraph {
             | MuOp::Reduce { kind: ReduceKind::Max, .. }
             | MuOp::SoftMax { .. }
             | MuOp::OnlineSoftMaxMatMul { .. } => u32::MAX,
-            _ => op.operands().map(degree).max().unwrap_or(0),
+            MuOp::ElemWise { op: ElemOp::Add | ElemOp::Bias | ElemOp::Scale { .. }, .. }
+            | MuOp::ElemWise { op: ElemOp::Mul, rhs: None, .. }
+            | MuOp::Reduce { kind: ReduceKind::Sum, .. }
+            | MuOp::Transpose { .. }
+            | MuOp::TileSplit { .. }
+            | MuOp::TileMerge { .. } => op.operands().map(degree).max().unwrap_or(0),
         }
     }
 
@@ -670,7 +690,7 @@ fn evaluate<A: TensorArithmetic>(
                 let right = rhs.map(tensor);
                 let scale = match op {
                     ElemOp::Scale { numer, denom } => A::scale(numer, denom),
-                    _ => A::ZERO,
+                    ElemOp::Add | ElemOp::Mul | ElemOp::Bias | ElemOp::Silu | ElemOp::Exp => A::ZERO,
                 };
                 for (i, (out, &a)) in out.iter_mut().zip(left).enumerate() {
                     *out = match right {
@@ -682,7 +702,9 @@ fn evaluate<A: TensorArithmetic>(
                             ElemOp::Scale { .. } => A::mul(a, scale),
                             ElemOp::Silu => arith.silu(a),
                             ElemOp::Exp => arith.exp(a),
-                            _ => unreachable!("validated unary operation"),
+                            ElemOp::Add | ElemOp::Mul | ElemOp::Bias => {
+                                unreachable!("validated unary operation")
+                            }
                         },
                     };
                 }
@@ -767,24 +789,43 @@ fn attention(graph: &MuGraph, op: MuOp) -> Option<(NodeId, NodeId)> {
         MuOp::OnlineSoftMaxMatMul { qk, v, .. } => Some((qk, v)),
         MuOp::MatMul { lhs, rhs } => match graph.ops[lhs.index()] {
             MuOp::SoftMax { src } => Some((src, rhs)),
-            _ => None,
+            MuOp::Input { .. }
+            | MuOp::MatMul { .. }
+            | MuOp::ElemWise { .. }
+            | MuOp::Reduce { .. }
+            | MuOp::OnlineSoftMaxMatMul { .. }
+            | MuOp::Transpose { .. }
+            | MuOp::TileSplit { .. }
+            | MuOp::TileMerge { .. } => None,
         },
-        _ => None,
+        MuOp::Input { .. }
+        | MuOp::ElemWise { .. }
+        | MuOp::Reduce { .. }
+        | MuOp::SoftMax { .. }
+        | MuOp::Transpose { .. }
+        | MuOp::TileSplit { .. }
+        | MuOp::TileMerge { .. } => None,
     }
 }
 
 fn transparent(graph: &MuGraph, mut id: NodeId) -> MuOp {
     loop {
-        match graph.ops[id.index()] {
+        let op = graph.ops[id.index()];
+        match op {
             MuOp::TileSplit { src, .. } | MuOp::TileMerge { src, .. } => id = src,
             MuOp::Transpose { src } => {
                 if let MuOp::Transpose { src } = graph.ops[src.index()] {
                     id = src;
                 } else {
-                    return graph.ops[id.index()];
+                    return op;
                 }
             }
-            op => return op,
+            MuOp::Input { .. }
+            | MuOp::MatMul { .. }
+            | MuOp::ElemWise { .. }
+            | MuOp::Reduce { .. }
+            | MuOp::SoftMax { .. }
+            | MuOp::OnlineSoftMaxMatMul { .. } => return op,
         }
     }
 }
@@ -830,7 +871,12 @@ fn domains<'a>(
                 let shape = graph.shapes[src.index()];
                 Some((true, shape, shape.cols))
             }
-            _ => None,
+            MuOp::Input { .. }
+            | MuOp::MatMul { .. }
+            | MuOp::ElemWise { .. }
+            | MuOp::Transpose { .. }
+            | MuOp::TileSplit { .. }
+            | MuOp::TileMerge { .. } => None,
         }
     })
 }
@@ -1104,7 +1150,13 @@ fn rewrites(
             choices[1] = match graph.ops[src.index()] {
                 MuOp::Transpose { src } => Some(Rewrite::Alias(src)),
                 MuOp::MatMul { lhs, rhs } => Some(Rewrite::TransposedProduct { lhs, rhs }),
-                _ => None,
+                MuOp::Input { .. }
+                | MuOp::ElemWise { .. }
+                | MuOp::Reduce { .. }
+                | MuOp::SoftMax { .. }
+                | MuOp::OnlineSoftMaxMatMul { .. }
+                | MuOp::TileSplit { .. }
+                | MuOp::TileMerge { .. } => None,
             };
         }
         MuOp::TileSplit { src, .. } => {
@@ -1114,7 +1166,11 @@ fn rewrites(
                 layout,
             });
         }
-        _ => {}
+        MuOp::Input { .. }
+        | MuOp::Reduce { .. }
+        | MuOp::SoftMax { .. }
+        | MuOp::OnlineSoftMaxMatMul { .. }
+        | MuOp::TileMerge { .. } => {}
     }
     choices
 }

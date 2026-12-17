@@ -745,7 +745,11 @@ impl<A: IndexSet, B: IndexSet> IndexSet for ProdIx<A, B> {
 
     #[inline]
     fn to_ordinal(self) -> usize {
-        self.0.to_ordinal() * B::LEN + self.1.to_ordinal()
+        // A direct call need not evaluate the product's LEN.
+        self.0.to_ordinal()
+            .checked_mul(B::LEN)
+            .and_then(|base| base.checked_add(self.1.to_ordinal()))
+            .expect("product index exceeds usize")
     }
 
     #[inline]
@@ -786,7 +790,7 @@ impl<Outer: IndexSet, Inner: IndexSet> IndexSet for TiledIx<Outer, Inner> {
 
     #[inline]
     fn to_ordinal(self) -> usize {
-        self.outer.to_ordinal() * Inner::LEN + self.inner.to_ordinal()
+        ProdIx(self.outer, self.inner).to_ordinal()
     }
 
     #[inline]

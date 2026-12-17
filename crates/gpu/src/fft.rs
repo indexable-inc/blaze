@@ -9,6 +9,8 @@
 //!   128-thread GPU butterfly formula bit-for-bit.
 //! - [`dft128_reference_cpu`]: exact $O(N^2)$ DFT reference oracle for differential verification.
 
+#![forbid(unsafe_code)]
+
 use crate as gpu;
 use crate::math::{cos, sin, to_f32};
 

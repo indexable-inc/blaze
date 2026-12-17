@@ -8,6 +8,8 @@
 //!   [`crate::cpu::eval_quad_2x2`] or [`crate::cpu::rasterize_triangles`] which supply explicit
 //!   quad context with zero global mutable state.
 
+#![forbid(unsafe_code)]
+
 use crate::entry::{AddressMode, Filter, Sampler, Texture2d};
 use crate::math::{floor, fract, lerp};
 use crate::vec::{IVec2, Vec2, Vec4};
@@ -61,8 +63,8 @@ fn wrap_uv(u: f32, mode: AddressMode) -> f32 {
 }
 
 #[inline]
-fn wrap_texel(idx: i32, size: u32, mode: AddressMode) -> usize {
-    let n = size as i32;
+fn wrap_texel(idx: i64, size: u32, mode: AddressMode) -> usize {
+    let n = i64::from(size);
     match mode {
         AddressMode::ClampToEdge => idx.clamp(0, n - 1) as usize,
         AddressMode::Repeat => idx.rem_euclid(n) as usize,
@@ -81,22 +83,24 @@ fn sample_mip(tex: &Texture2d, smp: &Sampler, uv: Vec2, level: u32) -> Vec4 {
         Filter::Nearest => {
             let u = wrap_uv(uv.x, smp.address_u);
             let v = wrap_uv(uv.y, smp.address_v);
-            let ix = (floor(u * (w as f32)) as i32).clamp(0, (w as i32) - 1) as usize;
-            let iy = (floor(v * (h as f32)) as i32).clamp(0, (h as i32) - 1) as usize;
+            let ix = (floor(u * (w as f32)) as u32).min(w - 1) as usize;
+            let iy = (floor(v * (h as f32)) as u32).min(h - 1) as usize;
             data[iy * stride + ix]
         }
         Filter::Linear => {
             let x = uv.x * (w as f32) - 0.5;
             let y = uv.y * (h as f32) - 0.5;
-            let ix0 = floor(x) as i32;
-            let iy0 = floor(y) as i32;
-            let fx = x - (ix0 as f32);
-            let fy = y - (iy0 as f32);
+            let x0_f = floor(x);
+            let y0_f = floor(y);
+            let fx = (x - x0_f).clamp(0.0, 1.0);
+            let fy = (y - y0_f).clamp(0.0, 1.0);
+            let ix0 = x0_f as i64;
+            let iy0 = y0_f as i64;
 
             let x0 = wrap_texel(ix0, w, smp.address_u);
-            let x1 = wrap_texel(ix0 + 1, w, smp.address_u);
+            let x1 = wrap_texel(ix0.saturating_add(1), w, smp.address_u);
             let y0 = wrap_texel(iy0, h, smp.address_v);
-            let y1 = wrap_texel(iy0 + 1, h, smp.address_v);
+            let y1 = wrap_texel(iy0.saturating_add(1), h, smp.address_v);
 
             let c00 = data[y0 * stride + x0];
             let c10 = data[y0 * stride + x1];
@@ -131,7 +135,7 @@ impl Texture2d {
             }
             Filter::Linear => {
                 let l0 = floor(clamped) as u32;
-                let l1 = (l0 + 1).min(max_mip);
+                let l1 = l0.saturating_add(1).min(max_mip);
                 let frac_l = clamped - (l0 as f32);
                 let c0 = sample_mip(self, smp, uv, l0);
                 if l0 == l1 || frac_l == 0.0 {
@@ -152,7 +156,7 @@ impl Texture2d {
             return Vec4::splat(0.0);
         }
         let (w, h, data) = self.mip_slice(level);
-        if at.x < 0 || at.y < 0 || at.x >= w as i32 || at.y >= h as i32 {
+        if at.x < 0 || at.y < 0 || at.x as u32 >= w || at.y as u32 >= h {
             return Vec4::splat(0.0);
         }
         data[(at.y as usize) * (w as usize) + (at.x as usize)]

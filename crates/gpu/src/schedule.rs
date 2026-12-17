@@ -6,6 +6,8 @@
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
+#![forbid(unsafe_code)]
+
 use crate::layout::{
     BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind,
     LayoutGraph, LayoutInferError, LayoutNode, LayoutSolution, SpaceKind, Swizzle, TvLayout,
@@ -1046,7 +1048,7 @@ impl ConfigSpace {
                     for stages in 1u8..=max_stages {
                         let async_copy = target.has_async_copy && stages >= 2;
                         let producer_wg = if target.has_warp_specialization && async_copy { 1 } else { 0 };
-                        let vec_w = if (tk * elem_bytes).is_multiple_of(16) {
+                        let vec_w = if (u64::from(tk) * u64::from(elem_bytes)).is_multiple_of(16) {
                             (16 / elem_bytes).clamp(1, 8) as u8
                         } else {
                             1

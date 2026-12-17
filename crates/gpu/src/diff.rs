@@ -25,6 +25,8 @@
 //!   `x - x -> 0`, basis-vector `dot`/swizzle collapsing), MSL/WGSL emission, and `#![no_std]`
 //!   CPU evaluation ([`DiffArena::eval`] and [`eval_symbolic_grad_fn`]).
 
+#![forbid(unsafe_code)]
+
 use core::fmt::{self, Write};
 
 use crate::emit::{IrBinOp, IrExpr, IrFn, IrStmt, IrTy, IrUnaryOp, StackWriter};
@@ -182,7 +184,8 @@ impl EvalVal {
     pub fn as_f32(self) -> Option<f32> {
         match self {
             Self::F32(v) => Some(v),
-            _ => None,
+            Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_) | Self::BoolVec4(_)
+            | Self::U32(_) | Self::I32(_) | Self::Vec2(_) | Self::Vec3(_) | Self::Vec4(_) => None,
         }
     }
 
@@ -190,7 +193,8 @@ impl EvalVal {
     pub fn as_vec2(self) -> Option<Vec2> {
         match self {
             Self::Vec2(v) => Some(v),
-            _ => None,
+            Self::F32(_) | Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_)
+            | Self::BoolVec4(_) | Self::U32(_) | Self::I32(_) | Self::Vec3(_) | Self::Vec4(_) => None,
         }
     }
 
@@ -198,7 +202,8 @@ impl EvalVal {
     pub fn as_vec3(self) -> Option<Vec3> {
         match self {
             Self::Vec3(v) => Some(v),
-            _ => None,
+            Self::F32(_) | Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_)
+            | Self::BoolVec4(_) | Self::U32(_) | Self::I32(_) | Self::Vec2(_) | Self::Vec4(_) => None,
         }
     }
 
@@ -206,21 +211,23 @@ impl EvalVal {
     pub fn as_vec4(self) -> Option<Vec4> {
         match self {
             Self::Vec4(v) => Some(v),
-            _ => None,
+            Self::F32(_) | Self::Bool(_) | Self::BoolVec2(_) | Self::BoolVec3(_)
+            | Self::BoolVec4(_) | Self::U32(_) | Self::I32(_) | Self::Vec2(_) | Self::Vec3(_) => None,
         }
     }
 
     #[inline]
     pub fn zero_of(ty: IrTy) -> Self {
         match ty {
-            IrTy::F32 => Self::F32(0.0),
             IrTy::Vec2 => Self::Vec2(Vec2::splat(0.0)),
             IrTy::Vec3 => Self::Vec3(Vec3::splat(0.0)),
             IrTy::Vec4 => Self::Vec4(Vec4::splat(0.0)),
             IrTy::Bool => Self::Bool(false),
             IrTy::U32 => Self::U32(0),
             IrTy::I32 => Self::I32(0),
-            _ => Self::F32(0.0),
+            IrTy::Void | IrTy::F32 | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2
+            | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4
+            | IrTy::Struct(_) | IrTy::Array(..) => Self::F32(0.0),
         }
     }
 }
@@ -337,7 +344,9 @@ const fn vec_len(ty: IrTy) -> Option<u8> {
         IrTy::Vec2 => Some(2),
         IrTy::Vec3 => Some(3),
         IrTy::Vec4 => Some(4),
-        _ => None,
+        IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32 | IrTy::UVec2
+        | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2
+        | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => None,
     }
 }
 
@@ -547,7 +556,6 @@ impl<'a> DiffArena<'a> {
     /// Constructs an exact zero value of type `ty`.
     pub fn zero(&mut self, ty: IrTy) -> Result<SymId, DiffError> {
         match ty {
-            IrTy::F32 => self.lit_f32(0.0),
             IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4 => {
                 let z = self.lit_f32(0.0)?;
                 let (off, cnt) = self.push_args(&[z])?;
@@ -556,20 +564,23 @@ impl<'a> DiffArena<'a> {
             IrTy::U32 => self.lit_u32(0),
             IrTy::I32 => self.lit_i32(0),
             IrTy::Bool => self.lit_bool(false),
-            _ => self.lit_f32(0.0),
+            IrTy::Void | IrTy::F32 | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2
+            | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4
+            | IrTy::Struct(_) | IrTy::Array(..) => self.lit_f32(0.0),
         }
     }
 
     /// Constructs a scalar `1.0` or vector splat `VecN(1.0)`.
     pub fn one(&mut self, ty: IrTy) -> Result<SymId, DiffError> {
         match ty {
-            IrTy::F32 => self.lit_f32(1.0),
             IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4 => {
                 let o = self.lit_f32(1.0)?;
                 let (off, cnt) = self.push_args(&[o])?;
                 self.push(SymNode::Construct(ty, off, cnt), ty)
             }
-            _ => self.lit_f32(1.0),
+            IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32 | IrTy::UVec2
+            | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2
+            | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => self.lit_f32(1.0),
         }
     }
 
@@ -595,7 +606,11 @@ impl<'a> DiffArena<'a> {
             SymNode::Construct(ty, off, cnt) if is_vec_ty(ty) && cnt > 0 => {
                 self.args_slice(off, cnt).iter().all(|&a| self.is_zero(a))
             }
-            _ => false,
+            SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) | SymNode::Var(_)
+            | SymNode::DVar(..) | SymNode::TapeVar(_) | SymNode::AdjVar(_)
+            | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+            | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+            | SymNode::Select { .. } => false,
         }
     }
 
@@ -604,7 +619,11 @@ impl<'a> DiffArena<'a> {
     pub fn as_lit_f32(&self, id: SymId) -> Option<f32> {
         match self.nodes[id.index()] {
             SymNode::LitF32(v) => Some(v),
-            _ => None,
+            SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) | SymNode::Var(_)
+            | SymNode::DVar(..) | SymNode::TapeVar(_) | SymNode::AdjVar(_)
+            | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+            | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+            | SymNode::Select { .. } => None,
         }
     }
 
@@ -615,7 +634,11 @@ impl<'a> DiffArena<'a> {
             SymNode::Construct(ty, off, cnt) if is_vec_ty(ty) && cnt > 0 => {
                 self.args_slice(off, cnt).iter().all(|&a| self.is_one(a))
             }
-            _ => false,
+            SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_) | SymNode::Var(_)
+            | SymNode::DVar(..) | SymNode::TapeVar(_) | SymNode::AdjVar(_)
+            | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+            | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+            | SymNode::Select { .. } => false,
         }
     }
 
@@ -687,7 +710,11 @@ impl<'a> DiffArena<'a> {
                     && self.sym_eq_depth(tx, ty, depth - 1)
                     && self.sym_eq_depth(ex, ey, depth - 1)
             }
-            _ => false,
+            (SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_)
+            | SymNode::LitI32(_) | SymNode::Var(_) | SymNode::DVar(..) | SymNode::TapeVar(_)
+            | SymNode::AdjVar(_) | SymNode::Unary(..) | SymNode::Binary(..)
+            | SymNode::Field(..) | SymNode::Construct(..) | SymNode::Call(..)
+            | SymNode::Cast(..) | SymNode::Select { .. }, _) => false,
         }
     }
 
@@ -1203,7 +1230,11 @@ impl<'a> DiffArena<'a> {
                             self.div(num, b2)?
                         }
                     }
-                    _ => self.zero(self.ty(p))?,
+                    IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le
+                    | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd
+                    | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl | IrBinOp::Shr => {
+                        self.zero(self.ty(p))?
+                    }
                 };
                 Ok((p, d))
             }
@@ -1642,7 +1673,8 @@ impl<'a> DiffArena<'a> {
                     self.emit_expr(lang, else_val, out)?;
                     out.write_str("))")
                 }
-                _ => {
+                (DiffLang::Msl, SymSelectKind::ComponentCond)
+                | (DiffLang::Wgsl, SymSelectKind::ScalarCond | SymSelectKind::ComponentCond) => {
                     // Both Metal (`metal::select(a, b, c)`) and WGSL (`select(f, t, c)`) put
                     // `(false_val, true_val, cond)` in the exact same order!
                     out.write_str("select(")?;
@@ -2047,7 +2079,8 @@ fn emit_diff_helper(
                     diffs[ch] = VarDiff::UnitBasis { ty: vty, comp: ch as u8 };
                 }
             }
-            _ => {}
+            DiffTarget::ScalarParam(_) | DiffTarget::VecComp(..) | DiffTarget::VecGrad(..)
+            | DiffTarget::Jvp => {}
         }
         scope.set(p.name, p.ty, diffs)?;
     }
@@ -2282,7 +2315,17 @@ fn emit_stmts<'a>(
                         arena.emit_expr(lang, p_val, out)?;
                         writeln!(out, ";")?;
                     }
-                    _ => return Err(DiffError::UnsupportedExpr("complex assign target")),
+                    IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_)
+                    | IrExpr::LitBool(_) | IrExpr::Unary(..) | IrExpr::Binary(..)
+                    | IrExpr::Field(..) | IrExpr::Index(..) | IrExpr::Construct(..)
+                    | IrExpr::Call(..) | IrExpr::Cast(..) | IrExpr::Select { .. }
+                    | IrExpr::Sample2d { .. } | IrExpr::Load2d { .. }
+                    | IrExpr::LoadTexel2d { .. } | IrExpr::Store2d { .. }
+                    | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+                    | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+                    | IrExpr::ThreadGroup(_) => {
+                        return Err(DiffError::UnsupportedExpr("complex assign target"));
+                    }
                 }
             }
             IrStmt::If { cond, then_body, else_body } => {
@@ -2521,7 +2564,8 @@ pub fn eval_symbolic_grad_fn<'a>(
                     diffs[ch] = VarDiff::UnitBasis { ty: vty, comp: ch as u8 };
                 }
             }
-            _ => {}
+            DiffTarget::ScalarParam(_) | DiffTarget::VecComp(..) | DiffTarget::VecGrad(..)
+            | DiffTarget::Jvp => {}
         }
         scope.set(p.name, p.ty, diffs)?;
     }
@@ -2623,7 +2667,14 @@ fn eval_stmts<'a>(
                     }
                     frame.set_primal(name, p_val)?;
                 }
-                _ => return Err(DiffError::UnsupportedExpr("eval complex assign")),
+                IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_) | IrExpr::LitBool(_)
+                | IrExpr::Unary(..) | IrExpr::Binary(..) | IrExpr::Field(..)
+                | IrExpr::Index(..) | IrExpr::Construct(..) | IrExpr::Call(..)
+                | IrExpr::Cast(..) | IrExpr::Select { .. } | IrExpr::Sample2d { .. }
+                | IrExpr::Load2d { .. } | IrExpr::LoadTexel2d { .. } | IrExpr::Store2d { .. }
+                | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+                | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+                | IrExpr::ThreadGroup(_) => return Err(DiffError::UnsupportedExpr("eval complex assign")),
             },
             IrStmt::If { cond, then_body, else_body } => {
                 let cond_id = arena.lower_expr(cond, &env)?;
@@ -2682,7 +2733,10 @@ fn eval_stmts<'a>(
                             }
                         }
                     }
-                    _ => return Err(DiffError::UnsupportedExpr("for range bounds")),
+                    (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_)
+                    | EvalVal::BoolVec3(_) | EvalVal::BoolVec4(_) | EvalVal::U32(_)
+                    | EvalVal::I32(_) | EvalVal::Vec2(_) | EvalVal::Vec3(_)
+                    | EvalVal::Vec4(_), _) => return Err(DiffError::UnsupportedExpr("for range bounds")),
                 }
             }
             IrStmt::Return(Some(expr)) => {
@@ -2691,7 +2745,9 @@ fn eval_stmts<'a>(
             IrStmt::Expr(expr) if is_last && ret_ty != IrTy::Void => {
                 return Ok(Some(eval_return_deriv(expr, &env, scope, frame, arena, ret_ty)?));
             }
-            _ => {}
+            IrStmt::While { .. } | IrStmt::SharedArray { .. } | IrStmt::WorkgroupBarrier
+            | IrStmt::Break | IrStmt::Continue | IrStmt::Discard | IrStmt::Return(None)
+            | IrStmt::Expr(_) => {}
         }
     }
     Ok(None)
@@ -2723,7 +2779,11 @@ fn eval_return_deriv<'a>(
             IrTy::Vec2 => Ok(EvalVal::Vec2(vec2(comps[0], comps[1]))),
             IrTy::Vec3 => Ok(EvalVal::Vec3(vec3(comps[0], comps[1], comps[2]))),
             IrTy::Vec4 => Ok(EvalVal::Vec4(vec4(comps[0], comps[1], comps[2], comps[3]))),
-            _ => Err(DiffError::NonDifferentiableReturn),
+            IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32 | IrTy::UVec2
+            | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2
+            | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => {
+                Err(DiffError::NonDifferentiableReturn)
+            }
         }
     }
 }
@@ -2902,9 +2962,14 @@ fn eval_unary(op: IrUnaryOp, v: EvalVal) -> Result<EvalVal, DiffError> {
         (IrUnaryOp::Neg, EvalVal::Vec2(x)) => Ok(EvalVal::Vec2(-x)),
         (IrUnaryOp::Neg, EvalVal::Vec3(x)) => Ok(EvalVal::Vec3(-x)),
         (IrUnaryOp::Neg, EvalVal::Vec4(x)) => Ok(EvalVal::Vec4(-x)),
-        (IrUnaryOp::Neg, EvalVal::I32(x)) => Ok(EvalVal::I32(-x)),
+        (IrUnaryOp::Neg, EvalVal::I32(x)) => Ok(EvalVal::I32(x.wrapping_neg())),
         (IrUnaryOp::Not, EvalVal::Bool(b)) => Ok(EvalVal::Bool(!b)),
-        _ => Err(DiffError::UnsupportedExpr("eval unary")),
+        (IrUnaryOp::Neg, EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_))
+        | (IrUnaryOp::Not, EvalVal::F32(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+            | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_))
+        | (IrUnaryOp::BitNot, _) => Err(DiffError::UnsupportedExpr("eval unary")),
     }
 }
 
@@ -3010,15 +3075,30 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
         (IrBinOp::Add, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_add(y))),
         (IrBinOp::Sub, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_sub(y))),
         (IrBinOp::Mul, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x.wrapping_mul(y))),
-        (IrBinOp::Div, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => Ok(EvalVal::I32(x / y)),
-        (IrBinOp::Rem, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => Ok(EvalVal::I32(x % y)),
+        (IrBinOp::Div, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => {
+            Ok(EvalVal::I32(x.wrapping_div(y)))
+        }
+        (IrBinOp::Rem, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => {
+            Ok(EvalVal::I32(x.wrapping_rem(y)))
+        }
         (IrBinOp::Lt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x < y)),
         (IrBinOp::Le, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x <= y)),
         (IrBinOp::Gt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x > y)),
         (IrBinOp::Ge, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x >= y)),
         (IrBinOp::Eq, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x == y)),
         (IrBinOp::Ne, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x != y)),
-        _ => Err(DiffError::UnsupportedExpr("eval binary")),
+        // Every operator and left operand still has unsupported right operands.
+        // This includes zero divisors rejected by the integer guards above.
+        (
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem
+            | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+            | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+            | IrBinOp::Shl | IrBinOp::Shr,
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+            | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+            _,
+        ) => Err(DiffError::UnsupportedExpr("eval binary")),
     }
 }
 
@@ -3035,7 +3115,11 @@ fn eval_field(v: EvalVal, field: &str) -> Result<EvalVal, DiffError> {
             (EvalVal::Vec4(u), 1) => Ok(u.y),
             (EvalVal::Vec4(u), 2) => Ok(u.z),
             (EvalVal::Vec4(u), 3) => Ok(u.w),
-            _ => Err(DiffError::UnsupportedExpr("field index")),
+            (EvalVal::Vec2(_), 2..) | (EvalVal::Vec3(_), 3..) | (EvalVal::Vec4(_), 4..)
+            | (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_), _) => {
+                Err(DiffError::UnsupportedExpr("field index"))
+            }
         }
     };
     let bytes = field.as_bytes();
@@ -3072,7 +3156,11 @@ fn eval_construct(ty: IrTy, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
                 flat = [v.x, v.y, v.z, v.w];
                 n = 4;
             }
-            _ => return Err(DiffError::UnsupportedExpr("eval construct")),
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+            | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_) => {
+                return Err(DiffError::UnsupportedExpr("eval construct"));
+            }
         }
     }
     match ty {
@@ -3097,7 +3185,11 @@ fn eval_construct(ty: IrTy, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
                 Ok(EvalVal::Vec4(vec4(flat[0], flat[1], flat[2], flat[3])))
             }
         }
-        _ => Err(DiffError::UnsupportedExpr("eval construct ty")),
+        IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::I32 | IrTy::U32
+        | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4
+        | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => {
+            Err(DiffError::UnsupportedExpr("eval construct ty"))
+        }
     }
 }
 
@@ -3107,7 +3199,14 @@ fn eval_cast(ty: IrTy, v: EvalVal) -> Result<EvalVal, DiffError> {
         (IrTy::F32, EvalVal::U32(x)) => Ok(EvalVal::F32(math::to_f32(x))),
         (IrTy::F32, EvalVal::I32(x)) => Ok(EvalVal::F32(x as f32)),
         (IrTy::U32, EvalVal::F32(x)) => Ok(EvalVal::U32(math::to_u32(x))),
-        _ => Err(DiffError::UnsupportedExpr("eval cast")),
+        (IrTy::F32 | IrTy::U32, EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_))
+        | (IrTy::U32, EvalVal::U32(_) | EvalVal::I32(_))
+        | (IrTy::Void | IrTy::Bool | IrTy::I32 | IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4
+            | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4
+            | IrTy::Mat2 | IrTy::Mat3 | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..), _) => {
+            Err(DiffError::UnsupportedExpr("eval cast"))
+        }
     }
 }
 
@@ -3128,7 +3227,12 @@ fn eval_select(cond: EvalVal, then_val: EvalVal, else_val: EvalVal) -> Result<Ev
             if c[2] { t.z } else { f.z },
             if c[3] { t.w } else { f.w },
         ))),
-        _ => Err(DiffError::UnsupportedExpr("eval select")),
+        (
+            EvalVal::F32(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_) | EvalVal::BoolVec4(_)
+            | EvalVal::U32(_) | EvalVal::I32(_) | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+            _,
+            _,
+        ) => Err(DiffError::UnsupportedExpr("eval select")),
     }
 }
 
@@ -3138,7 +3242,10 @@ fn map_unary_f32(v: EvalVal, f: fn(f32) -> f32) -> Result<EvalVal, DiffError> {
         EvalVal::Vec2(u) => Ok(EvalVal::Vec2(vec2(f(u.x), f(u.y)))),
         EvalVal::Vec3(u) => Ok(EvalVal::Vec3(vec3(f(u.x), f(u.y), f(u.z)))),
         EvalVal::Vec4(u) => Ok(EvalVal::Vec4(vec4(f(u.x), f(u.y), f(u.z), f(u.w)))),
-        _ => Err(DiffError::UnsupportedExpr("eval unary fn")),
+        EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+        | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+            Err(DiffError::UnsupportedExpr("eval unary fn"))
+        }
     }
 }
 
@@ -3166,7 +3273,12 @@ fn map_binary_f32(a: EvalVal, b: EvalVal, f: fn(f32, f32) -> f32) -> Result<Eval
         (EvalVal::F32(s), EvalVal::Vec4(x)) => {
             Ok(EvalVal::Vec4(vec4(f(s, x.x), f(s, x.y), f(s, x.z), f(s, x.w))))
         }
-        _ => Err(DiffError::UnsupportedExpr("eval binary fn")),
+        (
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+            | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+            _,
+        ) => Err(DiffError::UnsupportedExpr("eval binary fn")),
     }
 }
 
@@ -3240,41 +3352,73 @@ fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
                 math::smoothstep(e0, e1, x.z),
                 math::smoothstep(e0, e1, x.w),
             ))),
-            _ => Err(DiffError::UnsupportedExpr("eval smoothstep")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval smoothstep")),
         },
         ("dot", 2) => match (args[0], args[1]) {
             (EvalVal::Vec2(a), EvalVal::Vec2(b)) => Ok(EvalVal::F32(math::dot(a, b))),
             (EvalVal::Vec3(a), EvalVal::Vec3(b)) => Ok(EvalVal::F32(math::dot(a, b))),
             (EvalVal::Vec4(a), EvalVal::Vec4(b)) => Ok(EvalVal::F32(math::dot(a, b))),
-            _ => Err(DiffError::UnsupportedExpr("eval dot")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval dot")),
         },
         ("length", 1) => match args[0] {
             EvalVal::Vec2(v) => Ok(EvalVal::F32(math::length(v))),
             EvalVal::Vec3(v) => Ok(EvalVal::F32(math::length(v))),
             EvalVal::Vec4(v) => Ok(EvalVal::F32(math::length(v))),
-            _ => Err(DiffError::UnsupportedExpr("eval length")),
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+                Err(DiffError::UnsupportedExpr("eval length"))
+            }
         },
         ("distance", 2) => match (args[0], args[1]) {
             (EvalVal::Vec2(a), EvalVal::Vec2(b)) => Ok(EvalVal::F32(math::distance(a, b))),
             (EvalVal::Vec3(a), EvalVal::Vec3(b)) => Ok(EvalVal::F32(math::distance(a, b))),
             (EvalVal::Vec4(a), EvalVal::Vec4(b)) => Ok(EvalVal::F32(math::distance(a, b))),
-            _ => Err(DiffError::UnsupportedExpr("eval distance")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval distance")),
         },
         ("normalize", 1) => match args[0] {
             EvalVal::Vec2(v) => Ok(EvalVal::Vec2(math::normalize(v))),
             EvalVal::Vec3(v) => Ok(EvalVal::Vec3(math::normalize(v))),
             EvalVal::Vec4(v) => Ok(EvalVal::Vec4(math::normalize(v))),
-            _ => Err(DiffError::UnsupportedExpr("eval normalize")),
+            EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+            | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+                Err(DiffError::UnsupportedExpr("eval normalize"))
+            }
         },
         ("cross", 2) => match (args[0], args[1]) {
             (EvalVal::Vec3(a), EvalVal::Vec3(b)) => Ok(EvalVal::Vec3(math::cross(a, b))),
-            _ => Err(DiffError::UnsupportedExpr("eval cross")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval cross")),
         },
         ("reflect", 2) => match (args[0], args[1]) {
             (EvalVal::Vec2(i), EvalVal::Vec2(n)) => Ok(EvalVal::Vec2(math::reflect(i, n))),
             (EvalVal::Vec3(i), EvalVal::Vec3(n)) => Ok(EvalVal::Vec3(math::reflect(i, n))),
             (EvalVal::Vec4(i), EvalVal::Vec4(n)) => Ok(EvalVal::Vec4(math::reflect(i, n))),
-            _ => Err(DiffError::UnsupportedExpr("eval reflect")),
+            (
+                EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
+                | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_),
+                _,
+            ) => Err(DiffError::UnsupportedExpr("eval reflect")),
         },
         _ => Err(DiffError::unsupported_call(name)),
     }
@@ -3485,7 +3629,11 @@ fn accum_eval_val(target: &mut EvalVal, delta: EvalVal) -> Result<(), DiffError>
             t.accum(d);
             Ok(())
         }
-        _ => Err(DiffError::UnsupportedExpr("accum type mismatch")),
+        (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+        | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) | EvalVal::Vec2(_)
+        | EvalVal::Vec3(_) | EvalVal::Vec4(_), _) => {
+            Err(DiffError::UnsupportedExpr("accum type mismatch"))
+        }
     }
 }
 
@@ -3527,7 +3675,11 @@ fn accum_eval_comp(target: &mut EvalVal, comp: u8, delta: f32) -> Result<(), Dif
             t.w.accum(delta);
             Ok(())
         }
-        _ => Err(DiffError::UnsupportedExpr("accum comp mismatch")),
+        (EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+        | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) | EvalVal::Vec2(_)
+        | EvalVal::Vec3(_) | EvalVal::Vec4(_), _) => {
+            Err(DiffError::UnsupportedExpr("accum comp mismatch"))
+        }
     }
 }
 
@@ -3702,11 +3854,20 @@ fn eval_const_int(
                 IrBinOp::Mul => a.checked_mul(b)?,
                 IrBinOp::Div if b != 0 => a.checked_div(b)?,
                 IrBinOp::Rem if b != 0 => a.checked_rem(b)?,
-                _ => return None,
+                IrBinOp::Div | IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt
+                | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or
+                | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl
+                | IrBinOp::Shr => return None,
             };
             Some((res, ta))
         }
-        _ => None,
+        IrExpr::Unary(IrUnaryOp::Not | IrUnaryOp::BitNot, _) | IrExpr::LitF32(_)
+        | IrExpr::LitBool(_) | IrExpr::Field(..) | IrExpr::Index(..) | IrExpr::Construct(..)
+        | IrExpr::Call(..) | IrExpr::Cast(..) | IrExpr::Select { .. }
+        | IrExpr::Sample2d { .. } | IrExpr::Load2d { .. } | IrExpr::LoadTexel2d { .. }
+        | IrExpr::Store2d { .. } | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+        | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+        | IrExpr::ThreadGroup(_) => None,
     }
 }
 
@@ -3718,7 +3879,9 @@ fn block_always_returns(stmts: &[IrStmt<'_>]) -> bool {
                 && block_always_returns(then_body)
                 && block_always_returns(else_body)
         }
-        _ => false,
+        None | Some(IrStmt::Let { .. } | IrStmt::Assign { .. } | IrStmt::ForRange { .. }
+        | IrStmt::While { .. } | IrStmt::SharedArray { .. } | IrStmt::WorkgroupBarrier
+        | IrStmt::Break | IrStmt::Continue | IrStmt::Discard | IrStmt::Expr(_)) => false,
     }
 }
 
@@ -3899,9 +4062,11 @@ impl<'a> PrimalTape<'a> {
             IrExpr::Var(name) => {
                 if let Some((val, ty)) = loop_consts.get(name) {
                     return match ty {
-                        IrTy::U32 => self.arena.lit_u32(val as u32),
                         IrTy::I32 => self.arena.lit_i32(val as i32),
-                        _ => self.arena.lit_u32(val as u32),
+                        IrTy::Void | IrTy::Bool | IrTy::F32 | IrTy::U32 | IrTy::Vec2
+                        | IrTy::Vec3 | IrTy::Vec4 | IrTy::UVec2 | IrTy::UVec3 | IrTy::UVec4
+                        | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3
+                        | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..) => self.arena.lit_u32(val as u32),
                     };
                 }
                 let slot = scope.get(name).ok_or(DiffError::UnknownParam)?;
@@ -4014,7 +4179,10 @@ impl<'a> PrimalTape<'a> {
                 }
             }
             SymNode::TapeVar(slot) => return Ok(slot),
-            _ => {}
+            SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_)
+            | SymNode::DVar(..) | SymNode::AdjVar(_) | SymNode::Unary(..)
+            | SymNode::Binary(..) | SymNode::Field(..) | SymNode::Construct(..)
+            | SymNode::Call(..) | SymNode::Cast(..) | SymNode::Select { .. } => {}
         }
         let dst = self.alloc_slot(self.ret_ty, None, in_branch)?;
         self.push_stmt(block, TapeStmt::Bind { dst, expr: expr_id })?;
@@ -4091,7 +4259,17 @@ impl<'a> PrimalTape<'a> {
                         self.push_stmt(&mut block, TapeStmt::Bind { dst, expr: new_vec })?;
                         scope.assign(name, dst)?;
                     }
-                    _ => return Err(DiffError::UnsupportedExpr("complex assign target")),
+                    IrExpr::LitF32(_) | IrExpr::LitU32(_) | IrExpr::LitI32(_)
+                    | IrExpr::LitBool(_) | IrExpr::Unary(..) | IrExpr::Binary(..)
+                    | IrExpr::Field(..) | IrExpr::Index(..) | IrExpr::Construct(..)
+                    | IrExpr::Call(..) | IrExpr::Cast(..) | IrExpr::Select { .. }
+                    | IrExpr::Sample2d { .. } | IrExpr::Load2d { .. }
+                    | IrExpr::LoadTexel2d { .. } | IrExpr::Store2d { .. }
+                    | IrExpr::TraceClosest { .. } | IrExpr::TraceOccluded { .. }
+                    | IrExpr::BufferLen(_) | IrExpr::ThreadGlobal(_) | IrExpr::ThreadLocal(_)
+                    | IrExpr::ThreadGroup(_) => {
+                        return Err(DiffError::UnsupportedExpr("complex assign target"));
+                    }
                 },
                 IrStmt::If { cond, then_body, else_body } => {
                     let cond_expr = self.lower_tape_expr(cond, scope, loop_consts)?;
@@ -4165,7 +4343,7 @@ impl<'a> PrimalTape<'a> {
                             Some(ret_phi)
                         }
                         (None, None) => None,
-                        _ => {
+                        (Some(_), None) | (None, Some(_)) => {
                             return Err(DiffError::UnsupportedExpr(
                                 "partial early return inside if/else",
                             ));
@@ -4429,7 +4607,9 @@ fn has_diff_dep(tape: &PrimalTape<'_>, id: SymId) -> bool {
             IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div => {
                 has_diff_dep(tape, lhs) || has_diff_dep(tape, rhs)
             }
-            _ => false,
+            IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt
+            | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd | IrBinOp::BitOr
+            | IrBinOp::BitXor | IrBinOp::Shl | IrBinOp::Shr => false,
         },
         SymNode::Construct(ty, off, cnt) => {
             is_diff_ty(ty) && tape.arena.args_slice(off, cnt).iter().any(|&a| has_diff_dep(tape, a))
@@ -4483,7 +4663,17 @@ fn mark_expr_active(tape: &PrimalTape<'_>, id: SymId, active: &mut [bool; MAX_TA
             mark_expr_active(tape, then_val, active);
             mark_expr_active(tape, else_val, active);
         }
-        _ => {}
+        SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_) | SymNode::LitI32(_)
+        | SymNode::DVar(..) | SymNode::AdjVar(_) | SymNode::Binary(..)
+        | SymNode::Construct(..) | SymNode::Call(..)
+        | SymNode::Unary(IrUnaryOp::Not | IrUnaryOp::BitNot, _)
+        | SymNode::Cast(
+            IrTy::Void | IrTy::Bool | IrTy::I32
+            | IrTy::U32 | IrTy::Vec2 | IrTy::Vec3 | IrTy::Vec4 | IrTy::UVec2 | IrTy::UVec3
+            | IrTy::UVec4 | IrTy::IVec2 | IrTy::IVec3 | IrTy::IVec4 | IrTy::Mat2 | IrTy::Mat3
+            | IrTy::Mat4 | IrTy::Struct(_) | IrTy::Array(..),
+            _,
+        ) => {}
     }
 }
 
@@ -4672,7 +4862,9 @@ fn pullback_sym<'a>(
                     }
                     Ok(())
                 }
-                _ => Ok(()),
+                IrBinOp::Rem | IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le
+                | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::And | IrBinOp::Or | IrBinOp::BitAnd
+                | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl | IrBinOp::Shr => Ok(()),
             }
         }
         SymNode::Field(base, field) => {
@@ -4684,7 +4876,11 @@ fn pullback_sym<'a>(
             let direct_slot = match tape.arena.node(base) {
                 SymNode::Var(name) => tape.slot_of_param(name),
                 SymNode::TapeVar(s) => Some(s),
-                _ => None,
+                SymNode::LitF32(_) | SymNode::LitBool(_) | SymNode::LitU32(_)
+                | SymNode::LitI32(_) | SymNode::DVar(..) | SymNode::AdjVar(_)
+                | SymNode::Unary(..) | SymNode::Binary(..) | SymNode::Field(..)
+                | SymNode::Construct(..) | SymNode::Call(..) | SymNode::Cast(..)
+                | SymNode::Select { .. } => None,
             };
             if let Some(slot) = direct_slot.filter(|&s| is_diff_ty(tape.slots[s as usize].ty)) {
                 for (k, &ch) in bytes.iter().enumerate() {

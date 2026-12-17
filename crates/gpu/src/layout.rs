@@ -6,6 +6,8 @@
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
+#![forbid(unsafe_code)]
+
 use crate::schedule::{TargetModel, Vendor};
 use core::marker::PhantomData;
 

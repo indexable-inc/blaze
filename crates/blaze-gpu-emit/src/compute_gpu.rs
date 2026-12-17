@@ -738,8 +738,8 @@ fn emit_compute_msl41_matmul<W: Write>(
     writeln!(out, "    const uint M = {m}u;")?;
     writeln!(out, "    const uint N = {n}u;")?;
     writeln!(out, "    const uint K = {k}u;")?;
-    writeln!(out, "    uint tiles_n = (N + uint(BN) - 1u) / uint(BN);")?;
-    writeln!(out, "    uint tiles_m = (M + uint(BM) - 1u) / uint(BM);")?;
+    writeln!(out, "    uint tiles_n = {}u;", n.div_ceil(bn))?;
+    writeln!(out, "    uint tiles_m = {}u;", m.div_ceil(bm))?;
     writeln!(out, "    uint linear = tg_id.y * tiles_n + tg_id.x;")?;
     writeln!(out, "    uint group_m = SWIZZLE_M;")?;
     writeln!(out, "    uint group_size = group_m * tiles_n;")?;

@@ -3,6 +3,8 @@
 //!
 //! The caller's [`Alloc`] capability supplies all temporary and output buffers.
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 
 use blaze_gpu_emit::gpu::{

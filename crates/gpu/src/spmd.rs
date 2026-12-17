@@ -11,6 +11,8 @@
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
+#![forbid(unsafe_code)]
+
 use crate::worklist::Monoid;
 
 /// Value guaranteed identical across every invocation in the workgroup (`Uniform` bottom of the
