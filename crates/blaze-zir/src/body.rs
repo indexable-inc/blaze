@@ -197,9 +197,14 @@ pub fn cfg_outcome(predicate: &blaze_expand::TokenStream<'_>, cfg: &mut dyn Cfg,
     let mut atom = |name: &str, value: Option<&str>| match cfg.atom(name, value) {
         CfgAnswer::Yes => Ok(true),
         CfgAnswer::No => Ok(false),
-        CfgAnswer::Need => Err(()),
+        CfgAnswer::Need => Err(refused),
     };
-    blaze_expand::cfg_predicate_with_version(predicate, cfg_version, alloc, &mut atom).map_err(|_| refused)
+    use blaze_expand::CfgPredicateError;
+    blaze_expand::cfg_predicate_with_version(predicate, cfg_version, alloc, &mut atom).map_err(|error| match error {
+        CfgPredicateError::Atom(cause) => cause,
+        CfgPredicateError::Malformed { .. } | CfgPredicateError::NotTakesOne { .. }
+        | CfgPredicateError::UnstableCfgVersion { .. } => refused,
+    })
 }
 
 /// A lowering that met `cfg` atoms, or identifier patterns' names ([`ValueName::Need`]), not
@@ -216,9 +221,10 @@ fn refused_input<'a>(alloc: Alloc<'a>) -> Need<'a> {
 
 fn item_end<'a>(text: &str, alloc: Alloc<'a>) -> Result<u32, Need<'a>> {
     // NONE marks an absent offset in the head and an unopened machine frame.
-    let end = u32::try_from(text.len()).map_err(|_| refused_input(alloc))?;
-    if end == NONE { return Err(refused_input(alloc)); }
-    Ok(end)
+    match u32::try_from(text.len()) {
+        Ok(end) if end != NONE => Ok(end),
+        Ok(_) | Err(_) => Err(refused_input(alloc)),
+    }
 }
 
 /// Lowers one item's signature from its text (from its first attribute to its last token).

@@ -523,9 +523,16 @@ pub(crate) fn outline<C: Compress, F: Feed>(
     verification: parser::VerificationEnabled,
     scratch: &mut OutlineScratch<'_>,
 ) {
-    let _ = outline_source_part::<C, F>(
+    if outline_source_part::<C, F>(
         text, edition, bodies, extensions, verification, true, scratch,
-    );
+    ).is_none() {
+        // At file start the only refusal is a source too large for byte offsets.
+        let out = &mut scratch.out;
+        with alloc = out.errors.alloc() {
+            push_error(&mut out.errors, &mut out.messages, Range::new(0, 0), ErrorOrigin::Lexer,
+                "source exceeds the u32 byte range");
+        }
+    }
 }
 
 /// Read a source fragment with the file grammar. A script prelude recognized
@@ -542,11 +549,6 @@ pub(crate) fn outline_source_part<C: Compress, F: Feed>(
 ) -> Option<u32> {
     scratch.empty();
     if u32::try_from(text.len()).is_err() {
-        let out = &mut scratch.out;
-        with alloc = out.errors.alloc() {
-            push_error(&mut out.errors, &mut out.messages, Range::new(0, 0), ErrorOrigin::Lexer,
-                "source exceeds the u32 byte range");
-        }
         return None;
     }
     let OutlineScratch { out, working } = scratch;

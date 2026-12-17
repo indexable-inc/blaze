@@ -577,7 +577,10 @@ impl OutlineScratch<'_> {
         &mut self, text: &str, words: &[u32], ranges: &[RangeU32], edition: Edition,
         extensions: Extensions,
     ) -> Result<ZirFile, TokensRefused> using alloc: Alloc<'_> {
-        if text.len() > wide(u32::MAX) || words.len() > wide(u32::MAX) {
+        let Ok(source_len) = u32::try_from(text.len()) else {
+            return Err(TokensRefused::TooLarge);
+        };
+        if words.len() > wide(u32::MAX) {
             return Err(TokensRefused::TooLarge);
         }
         if words.len() != ranges.len() {
@@ -601,7 +604,7 @@ impl OutlineScratch<'_> {
         }
         let mut file = LinearGuard::new(ZirFile::empty(edition, extensions), |file: ZirFile| file.drop_with(alloc));
         file.verification = detect_verification_enabled(text);
-        file.source_len = u32::try_from(text.len()).map_err(|_| TokensRefused::TooLarge)?;
+        file.source_len = source_len;
         file.strings.extend_from_slice(text.as_bytes());
         file.raw_tokens.extend_from_slice(words);
         file.token_ranges.extend_from_slice(ranges);

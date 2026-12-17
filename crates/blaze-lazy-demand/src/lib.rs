@@ -51,9 +51,30 @@ use blaze_drive::Kind;
 use blaze_drive::key::Name;
 use blaze_engine::{Planned, Stage, Task};
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{BTreeSet, Vec};
+use blaze_own::{Alloc, BTreeSet, DropWith, Erased, LinearGuard, Vec, cap, replace_linear};
+use bstd::sort::sort_stable_by_in;
 use blaze_surface::{AttrKind, FileItemsView, ItemDetail, ItemKind, Rename, WrittenVis};
 use bstd::mem::Frame;
+
+// A partially constructed graph or scheduler can exit through any allocation or
+// validation. Keep each buffer guarded until its owning object takes over.
+fn guarded<'a, T>(
+    #[blaze::consumes] values: cap::Vec<T>,
+    alloc: Alloc<'a>,
+) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a> {
+    LinearGuard::new(values, move |v| v.drop_with(alloc))
+}
+
+// Every scratch buffer lives within the frame that backs it. Reclaim the
+// frame in bulk, including on a failed parse or an early demand refusal.
+fn scratch<'f, T>(
+    frame: &'f Frame,
+    capacity: usize,
+) -> Option<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'f>> {
+    let buffer = with alloc = frame.arena().alloc() { cap::Vec::try_with_capacity(capacity) };
+    let Ok(values) = buffer else { return None };
+    Some(LinearGuard::new(values, |v| v.drop_in_bump()))
+}
 
 /// Dense crate index inside a [`LazyModuleGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -210,15 +231,24 @@ pub struct ItemEdge {
 ///
 /// All adjacency lists live in flat CSR arrays (zero nested `Vec<Vec<_>>`, Rules 11 & 95).
 pub struct LazyModuleGraph<A: Allocator> {
-    modules: Vec<ModuleSpec, A>,
-    items: Vec<ItemSpec, A>,
+    storage: A,
+    modules: cap::Vec<ModuleSpec>,
+    items: cap::Vec<ItemSpec>,
     mod_edges: Adjacency<(usize, EdgeKind), A>,
     /// Sorted by crate ID so sparse IDs never determine allocation size.
-    crate_mods: Vec<(CrateId, usize), A>,
+    crate_mods: cap::Vec<(CrateId, usize)>,
     item_fwd: Adjacency<usize, A>,
     #[cfg(test)]
     item_rev: Adjacency<usize, A>,
     mod_items: Adjacency<usize, A>,
+}
+
+impl<A: Allocator> Drop for LazyModuleGraph<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.modules, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.items, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.crate_mods, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 /// Output of [`LazyModuleGraph::solve`], allocated in the caller's scratch [`Frame`].
@@ -250,74 +280,80 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         item_edges_in: &[ItemEdge],
         alloc: A,
     ) -> LazyModuleGraph<A> {
-        let mod_count = modules_in.len();
-        let item_count = items_in.len();
+        let storage = alloc;
+        let erased = Erased::new(storage);
+        with alloc = erased.handle() {
+            let mod_count = modules_in.len();
+            let item_count = items_in.len();
 
-        let modules = Vec::from_slice_in(modules_in, alloc);
-        let items = Vec::from_slice_in(items_in, alloc);
+            let modules = guarded(cap::Vec::from_slice(modules_in), erased.handle());
+            let items = guarded(cap::Vec::from_slice(items_in), erased.handle());
 
-        let mod_edges = Adjacency::new(
-            mod_count,
-            mod_edges_in.iter().filter_map(|edge| {
-                let from = usize::try_from(edge.from.0).ok()?;
-                let to = usize::try_from(edge.to.0).ok()?;
-                (to < mod_count).then_some((from, (to, edge.kind)))
-            }),
-            (0, EdgeKind::SubmoduleDecl),
-            alloc,
-        );
+            let mod_edges = Adjacency::new(
+                mod_count,
+                mod_edges_in.iter().filter_map(|edge| {
+                    let from = usize::try_from(edge.from.0).ok()?;
+                    let to = usize::try_from(edge.to.0).ok()?;
+                    (to < mod_count).then_some((from, (to, edge.kind)))
+                }),
+                (0, EdgeKind::SubmoduleDecl),
+                storage,
+            );
 
-        let mut crate_mods = Vec::with_capacity_in(mod_count, alloc);
-        for (idx, m) in modules.iter().enumerate() {
-            crate_mods.push((m.crate_id, idx));
-        }
-        crate_mods.sort_unstable();
+            let mut crate_mods = guarded(cap::Vec::with_capacity(mod_count), erased.handle());
+            for (idx, m) in modules.iter().enumerate() {
+                crate_mods.push((m.crate_id, idx));
+            }
+            crate_mods.sort_unstable();
 
-        let mut item_id_map = Vec::with_capacity_in(item_count, alloc);
-        for (idx, item) in items.iter().enumerate() {
-            item_id_map.push((item.item_id, idx));
-        }
-        item_id_map.sort_unstable();
-        let lookup_item = |id: ItemId| -> Option<usize> {
-            let pos = item_id_map.partition_point(|&(key, _)| key < id);
-            let &(key, slot) = item_id_map.get(pos)?;
-            (key == id).then_some(slot)
-        };
-        let dependencies = item_edges_in.iter().filter_map(|edge| {
-            Some((lookup_item(edge.from)?, lookup_item(edge.to)?))
-        });
-        #[cfg(test)]
-        let item_rev = Adjacency::new(
-            item_count,
-            dependencies.clone().map(|(from, to)| (to, from)),
-            0,
-            alloc,
-        );
-        let item_fwd = Adjacency::new(item_count, dependencies, 0, alloc);
-        let mod_items = Adjacency::new(
-            mod_count,
-            items.iter().enumerate().filter_map(|(idx, item)| {
-                Some((usize::try_from(item.module_id.0).ok()?, idx))
-            }),
-            0,
-            alloc,
-        );
-
-        LazyModuleGraph {
-            modules,
-            items,
-            mod_edges,
-            crate_mods,
-            item_fwd,
+            let mut item_id_map = guarded(cap::Vec::with_capacity(item_count), erased.handle());
+            for (idx, item) in items.iter().enumerate() {
+                item_id_map.push((item.item_id, idx));
+            }
+            item_id_map.sort_unstable();
+            let lookup_item = |id: ItemId| -> Option<usize> {
+                let pos = item_id_map.partition_point(|&(key, _)| key < id);
+                let &(key, slot) = item_id_map.get(pos)?;
+                (key == id).then_some(slot)
+            };
+            let dependencies = item_edges_in.iter().filter_map(|edge| {
+                Some((lookup_item(edge.from)?, lookup_item(edge.to)?))
+            });
             #[cfg(test)]
-            item_rev,
-            mod_items,
+            let item_rev = Adjacency::new(
+                item_count,
+                dependencies.clone().map(|(from, to)| (to, from)),
+                0,
+                storage,
+            );
+            let item_fwd = Adjacency::new(item_count, dependencies, 0, storage);
+            let mod_items = Adjacency::new(
+                mod_count,
+                items.iter().enumerate().filter_map(|(idx, item)| {
+                    Some((usize::try_from(item.module_id.0).ok()?, idx))
+                }),
+                0,
+                storage,
+            );
+
+            LazyModuleGraph {
+                storage,
+                modules: LinearGuard::dismiss(modules),
+                items: LinearGuard::dismiss(items),
+                mod_edges,
+                crate_mods: LinearGuard::dismiss(crate_mods),
+                item_fwd,
+                #[cfg(test)]
+                item_rev,
+                mod_items,
+            }
         }
     }
 
     /// Solves the minimal transitive demand frontier under `demand`.
     pub fn solve<'f>(&self, demand: DemandMode, frame: &'f Frame) -> DemandPlan<'f> {
         let mod_count = self.modules.len();
+        #[cfg(test)]
         let item_count = self.items.len();
 
         match demand {
@@ -344,8 +380,6 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                     pulled_head_names.sort_unstable();
                     pulled_head_names.dedup();
                 }
-                #[cfg(not(test))]
-                let _ = item_count;
                 DemandPlan {
                     #[cfg(test)]
                     pulled_modules,
@@ -371,219 +405,223 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
     }
 
     fn solve_reachable<'f>(&self, frame: &'f Frame) -> Option<DemandPlan<'f>> {
-        let mod_count = self.modules.len();
-        let item_count = self.items.len();
+        with alloc = frame.arena().alloc() {
+            let mod_count = self.modules.len();
+            let item_count = self.items.len();
 
-        let visited = |count: usize| -> Option<Vec<bool, &'f Frame>> {
-            let Ok(mut flags) = Vec::try_with_capacity_in(count, frame) else { return None };
-            flags.resize(count, false);
-            Some(flags)
-        };
-        let mut pulled_modules = visited(mod_count)?;
-        let mut pulled_items = visited(item_count)?;
-        let mut glob_expanded = visited(mod_count)?;
-        // A sparse frontier only needs space for slots it actually visits.
-        let mut mod_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
-        let mut glob_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
-        let mut item_queue: Vec<usize, &'f Frame> = Vec::new_in(frame);
-        let mut fail_closed_globs = 0u32;
-        let mut fail_closed_macros = 0u32;
+            let visited = |count: usize| {
+                let mut flags = scratch(frame, count)?;
+                flags.resize(count, false);
+                Some(flags)
+            };
+            let mut pulled_modules = visited(mod_count)?;
+            let mut pulled_items = visited(item_count)?;
+            let mut glob_expanded = visited(mod_count)?;
+            // A sparse frontier only needs space for slots it actually visits.
+            let mut mod_queue = scratch(frame, 0)?;
+            let mut glob_queue = scratch(frame, 0)?;
+            let mut item_queue = scratch(frame, 0)?;
+            let mut fail_closed_globs = 0u32;
+            let mut fail_closed_macros = 0u32;
 
-        // Each queue admits a slot only on its first visit, even in cyclic graphs.
-        let mut crate_expanded = visited(mod_count)?;
-        for (idx, m) in self.modules.iter().enumerate() {
-            if m.is_entry_file || m.has_soundness_root || m.has_foreign_implicit_impl {
-                enqueue_once(idx, &mut pulled_modules, &mut mod_queue)?;
-            }
-        }
-        for (idx, item) in self.items.iter().enumerate() {
-            if item.is_entry_root || item.is_soundness_root {
-                enqueue_once(idx, &mut pulled_items, &mut item_queue)?;
-                let Ok(m) = usize::try_from(item.module_id.0) else { return None };
-                enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
-            }
-        }
-
-        if mod_queue.is_empty() && item_queue.is_empty() {
-            return None;
-        }
-
-        // Interleaved fixed-point BFS over item edges, module edges, and fail-closed globs.
-        let mut mod_head = 0usize;
-        let mut glob_head = 0usize;
-        let mut item_head = 0usize;
-        while item_head < item_queue.len() || mod_head < mod_queue.len() || glob_head < glob_queue.len() {
-            while let Some(&u) = item_queue.get(item_head) {
-                item_head = item_head.saturating_add(1);
-                let item = self.items.get(u)?;
-                let Ok(m) = usize::try_from(item.module_id.0) else { return None };
-                enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
-                if item.fail_closed_mod && enqueue_once(m, &mut glob_expanded, &mut glob_queue)? {
-                    fail_closed_macros = fail_closed_macros.saturating_add(1);
+            // Each queue admits a slot only on its first visit, even in cyclic graphs.
+            let mut crate_expanded = visited(mod_count)?;
+            for (idx, m) in self.modules.iter().enumerate() {
+                if m.is_entry_file || m.has_soundness_root || m.has_foreign_implicit_impl {
+                    enqueue_once(idx, &mut pulled_modules, &mut mod_queue)?;
                 }
-                for &v in self.item_fwd.row(u) {
-                    enqueue_once(v, &mut pulled_items, &mut item_queue)?;
+            }
+            for (idx, item) in self.items.iter().enumerate() {
+                if item.is_entry_root || item.is_soundness_root {
+                    enqueue_once(idx, &mut pulled_items, &mut item_queue)?;
+                    let Ok(m) = usize::try_from(item.module_id.0) else { return None };
+                    enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
                 }
             }
 
-            while let Some(&m) = mod_queue.get(mod_head) {
-                mod_head = mod_head.saturating_add(1);
-                let spec = self.modules.get(m)?;
-                match spec.fail_closed {
-                    FailClosedScope::None => {}
-                    FailClosedScope::Module => {
-                        if enqueue_once(m, &mut glob_expanded, &mut glob_queue)? {
-                            fail_closed_macros = fail_closed_macros.saturating_add(1);
-                        }
-                    }
-                    FailClosedScope::Crate => {
+            if mod_queue.is_empty() && item_queue.is_empty() {
+                return None;
+            }
+
+            // Interleaved fixed-point BFS over item edges, module edges, and fail-closed globs.
+            let mut mod_head = 0usize;
+            let mut glob_head = 0usize;
+            let mut item_head = 0usize;
+            while item_head < item_queue.len() || mod_head < mod_queue.len() || glob_head < glob_queue.len() {
+                while let Some(&u) = item_queue.get(item_head) {
+                    item_head = item_head.saturating_add(1);
+                    let item = self.items.get(u)?;
+                    let Ok(m) = usize::try_from(item.module_id.0) else { return None };
+                    enqueue_once(m, &mut pulled_modules, &mut mod_queue)?;
+                    if item.fail_closed_mod && enqueue_once(m, &mut glob_expanded, &mut glob_queue)? {
                         fail_closed_macros = fail_closed_macros.saturating_add(1);
-                        let lo = self.crate_mods.partition_point(|&(id, _)| id < spec.crate_id);
-                        let expanded = crate_expanded.get_mut(lo)?;
-                        if !*expanded {
-                            *expanded = true;
-                            for &(id, cm) in self.crate_mods.iter().skip(lo) {
-                                if id != spec.crate_id {
-                                    break;
+                    }
+                    for &v in self.item_fwd.row(u) {
+                        enqueue_once(v, &mut pulled_items, &mut item_queue)?;
+                    }
+                }
+
+                while let Some(&m) = mod_queue.get(mod_head) {
+                    mod_head = mod_head.saturating_add(1);
+                    let spec = self.modules.get(m)?;
+                    match spec.fail_closed {
+                        FailClosedScope::None => {}
+                        FailClosedScope::Module => {
+                            if enqueue_once(m, &mut glob_expanded, &mut glob_queue)? {
+                                fail_closed_macros = fail_closed_macros.saturating_add(1);
+                            }
+                        }
+                        FailClosedScope::Crate => {
+                            fail_closed_macros = fail_closed_macros.saturating_add(1);
+                            let lo = self.crate_mods.partition_point(|&(id, _)| id < spec.crate_id);
+                            let expanded = crate_expanded.get_mut(lo)?;
+                            if !*expanded {
+                                *expanded = true;
+                                for &(id, cm) in self.crate_mods.iter().skip(lo) {
+                                    if id != spec.crate_id {
+                                        break;
+                                    }
+                                    enqueue_once(cm, &mut pulled_modules, &mut mod_queue)?;
+                                    enqueue_once(cm, &mut glob_expanded, &mut glob_queue)?;
                                 }
-                                enqueue_once(cm, &mut pulled_modules, &mut mod_queue)?;
-                                enqueue_once(cm, &mut glob_expanded, &mut glob_queue)?;
                             }
                         }
                     }
-                }
-                for &(target, kind) in self.mod_edges.row(m) {
-                    match kind {
-                        EdgeKind::SubmoduleDecl => continue,
-                        EdgeKind::ExplicitUse | EdgeKind::ExternCrate => {}
-                        EdgeKind::GlobImport => {
-                            fail_closed_globs = fail_closed_globs.saturating_add(1);
-                            enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
+                    for &(target, kind) in self.mod_edges.row(m) {
+                        match kind {
+                            EdgeKind::SubmoduleDecl => continue,
+                            EdgeKind::ExplicitUse | EdgeKind::ExternCrate => {}
+                            EdgeKind::GlobImport => {
+                                fail_closed_globs = fail_closed_globs.saturating_add(1);
+                                enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
+                            }
+                            EdgeKind::MacroCall => {
+                                fail_closed_macros = fail_closed_macros.saturating_add(1);
+                                enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
+                            }
                         }
-                        EdgeKind::MacroCall => {
-                            fail_closed_macros = fail_closed_macros.saturating_add(1);
-                            enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
-                        }
+                        enqueue_once(target, &mut pulled_modules, &mut mod_queue)?;
                     }
-                    enqueue_once(target, &mut pulled_modules, &mut mod_queue)?;
+                }
+
+                while let Some(&m) = glob_queue.get(glob_head) {
+                    glob_head = glob_head.saturating_add(1);
+                    for &it in self.mod_items.row(m) {
+                        enqueue_once(it, &mut pulled_items, &mut item_queue)?;
+                    }
+                    for &(target, _) in self.mod_edges.row(m) {
+                        enqueue_once(target, &mut pulled_modules, &mut mod_queue)?;
+                        enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
+                    }
                 }
             }
 
-            while let Some(&m) = glob_queue.get(glob_head) {
-                glob_head = glob_head.saturating_add(1);
-                for &it in self.mod_items.row(m) {
-                    enqueue_once(it, &mut pulled_items, &mut item_queue)?;
-                }
-                for &(target, _) in self.mod_edges.row(m) {
-                    enqueue_once(target, &mut pulled_modules, &mut mod_queue)?;
-                    enqueue_once(target, &mut glob_expanded, &mut glob_queue)?;
+            // 3. Summarize pulled vs skipped modules, heads, and exact Rule-23 counters.
+            let mut lazy_modules_pulled = 0u32;
+            let mut lazy_modules_skipped = 0u32;
+            let mut lazy_heads_skipped = 0u32;
+            #[cfg(test)]
+            let mut pulled_module_files = Vec::new_in(frame);
+            let mut skipped_module_files = Vec::new_in(frame);
+            for (m, &pulled) in self.modules.iter().zip(pulled_modules.iter()) {
+                if pulled {
+                    lazy_modules_pulled = lazy_modules_pulled.saturating_add(1);
+                    #[cfg(test)]
+                    pulled_module_files.push(m.file_name);
+                } else {
+                    lazy_modules_skipped = lazy_modules_skipped.saturating_add(1);
+                    lazy_heads_skipped = lazy_heads_skipped.saturating_add(m.head_count);
+                    if skipped_module_files.try_push(m.file_name).is_err() {
+                        return None;
+                    }
                 }
             }
-        }
+            #[cfg(test)]
+            {
+                pulled_module_files.sort_unstable();
+                pulled_module_files.dedup();
+            }
+            skipped_module_files.sort_unstable();
+            skipped_module_files.dedup();
 
-        // 3. Summarize pulled vs skipped modules, heads, and exact Rule-23 counters.
-        let mut lazy_modules_pulled = 0u32;
-        let mut lazy_modules_skipped = 0u32;
-        let mut lazy_heads_skipped = 0u32;
-        #[cfg(test)]
-        let mut pulled_module_files = Vec::new_in(frame);
-        let mut skipped_module_files = Vec::new_in(frame);
-        for (m, &pulled) in self.modules.iter().zip(pulled_modules.iter()) {
-            if pulled {
-                lazy_modules_pulled = lazy_modules_pulled.saturating_add(1);
+            // Partition-invariant: `pulled_head_names` depends strictly on `pulled_items[idx]`
+            // (fail-closed modules already marked all their items in `pulled_items` via `glob_queue`).
+            #[cfg(test)]
+            let mut pulled_head_names = Vec::from_iter_in(
+                self.items
+                    .iter()
+                    .zip(pulled_items.iter())
+                    .filter_map(|(item, &pulled)| pulled.then_some(item.head_name).flatten()),
+                frame,
+            );
+            #[cfg(test)]
+            {
+                pulled_head_names.sort_unstable();
+                pulled_head_names.dedup();
+            }
+
+            Some(DemandPlan {
                 #[cfg(test)]
-                pulled_module_files.push(m.file_name);
-            } else {
-                lazy_modules_skipped = lazy_modules_skipped.saturating_add(1);
-                lazy_heads_skipped = lazy_heads_skipped.saturating_add(m.head_count);
-                if skipped_module_files.try_push(m.file_name).is_err() {
-                    return None;
-                }
-            }
+                pulled_modules: Vec::from_slice_in(pulled_modules.as_slice(), frame),
+                #[cfg(test)]
+                pulled_items: Vec::from_slice_in(pulled_items.as_slice(), frame),
+                #[cfg(test)]
+                pulled_module_files,
+                skipped_module_files,
+                #[cfg(test)]
+                pulled_head_names,
+                counts: LazyDemandCounts {
+                    lazy_modules_pulled,
+                    lazy_modules_skipped,
+                    lazy_heads_skipped,
+                    fail_closed_globs,
+                    fail_closed_macros,
+                },
+            })
         }
-        #[cfg(test)]
-        {
-            pulled_module_files.sort_unstable();
-            pulled_module_files.dedup();
-        }
-        skipped_module_files.sort_unstable();
-        skipped_module_files.dedup();
-
-        // Partition-invariant: `pulled_head_names` depends strictly on `pulled_items[idx]`
-        // (fail-closed modules already marked all their items in `pulled_items` via `glob_queue`).
-        #[cfg(test)]
-        let mut pulled_head_names = Vec::from_iter_in(
-            self.items
-                .iter()
-                .zip(pulled_items.iter())
-                .filter_map(|(item, &pulled)| pulled.then_some(item.head_name).flatten()),
-            frame,
-        );
-        #[cfg(test)]
-        {
-            pulled_head_names.sort_unstable();
-            pulled_head_names.dedup();
-        }
-
-        Some(DemandPlan {
-            #[cfg(test)]
-            pulled_modules,
-            #[cfg(test)]
-            pulled_items,
-            #[cfg(test)]
-            pulled_module_files,
-            skipped_module_files,
-            #[cfg(test)]
-            pulled_head_names,
-            counts: LazyDemandCounts {
-                lazy_modules_pulled,
-                lazy_modules_skipped,
-                lazy_heads_skipped,
-                fail_closed_globs,
-                fail_closed_macros,
-            },
-        })
     }
 
     /// Computes the exact reverse dependency cone `Cone_G(Δ)` for edited items in
     /// `O(|Cone_G(Δ)|)` time — strictly independent of `|C|` and `|F|`.
     #[cfg(test)]
     pub fn incremental_cone<'f>(&self, edited: &[ItemId], frame: &'f Frame) -> Vec<ItemId, &'f Frame> {
-        let item_count = self.items.len();
-        let mut id_to_slot: Vec<(u32, usize), &'f Frame> = Vec::with_capacity_in(item_count, frame);
-        for (slot, item) in self.items.iter().enumerate() {
-            id_to_slot.push((item.item_id.0, slot));
-        }
-        id_to_slot.sort_unstable_by_key(|&(id, _)| id);
+        with alloc = frame.arena().alloc() {
+            let item_count = self.items.len();
+            let mut id_to_slot = guarded(cap::Vec::<(u32, usize)>::with_capacity(item_count), frame.arena().alloc());
+            for (slot, item) in self.items.iter().enumerate() {
+                id_to_slot.push((item.item_id.0, slot));
+            }
+            id_to_slot.sort_unstable_by_key(|&(id, _)| id);
 
-        let mut visited: BTreeSet<usize, &'f Frame> = BTreeSet::new_in(frame);
-        let mut queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(edited.len(), frame);
-        let mut out: Vec<ItemId, &'f Frame> = Vec::with_capacity_in(edited.len(), frame);
+            let mut visited: BTreeSet<usize, &'f Frame> = BTreeSet::new_in(frame);
+            let mut queue = guarded(cap::Vec::<usize>::with_capacity(edited.len()), frame.arena().alloc());
+            let mut out: Vec<ItemId, &'f Frame> = Vec::with_capacity_in(edited.len(), frame);
 
-        for &id in edited.iter() {
-            if let Ok(pos) = id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k) {
-                if let Some(&(_, slot)) = id_to_slot.get(pos) {
-                    if visited.insert(slot) {
-                        queue.push(slot);
-                        out.push(id);
+            for &id in edited.iter() {
+                if let Ok(pos) = id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k) {
+                    if let Some(&(_, slot)) = id_to_slot.get(pos) {
+                        if visited.insert(slot) {
+                            queue.push(slot);
+                            out.push(id);
+                        }
                     }
                 }
             }
-        }
-        let mut head = 0usize;
-        while let Some(&u) = queue.get(head) {
-            head = head.saturating_add(1);
-            for &dep_slot in self.item_rev.row(u) {
-                if let Some(item) = self.items.get(dep_slot) {
-                    if visited.insert(dep_slot) {
-                        queue.push(dep_slot);
-                        out.push(item.item_id);
+            let mut head = 0usize;
+            while let Some(&u) = queue.get(head) {
+                head = head.saturating_add(1);
+                for &dep_slot in self.item_rev.row(u) {
+                    if let Some(item) = self.items.get(dep_slot) {
+                        if visited.insert(dep_slot) {
+                            queue.push(dep_slot);
+                            out.push(item.item_id);
+                        }
                     }
                 }
             }
+            out.sort_unstable();
+            out
         }
-        out.sort_unstable();
-        out
     }
 }
 
@@ -645,9 +683,25 @@ pub fn analyze_outlined_modules<'a, 'f, F>(
     files: &[OutlinedModuleInput<'a>],
     entry_items: &[&str],
     demand: DemandMode,
+    load_text: F,
+    frame: &'f Frame,
+) -> Option<DemandPlan<'f>>
+where
+    F: FnMut(usize) -> Option<&'a str>,
+{
+    with alloc = frame.arena().alloc() {
+        analyze_in(files, entry_items, demand, load_text, frame)
+    }
+}
+
+fn analyze_in<'a, 'f, F>(
+    files: &[OutlinedModuleInput<'a>],
+    entry_items: &[&str],
+    demand: DemandMode,
     mut load_text: F,
     frame: &'f Frame,
 ) -> Option<DemandPlan<'f>>
+using alloc: Alloc<'_>
 where
     F: FnMut(usize) -> Option<&'a str>,
 {
@@ -661,7 +715,7 @@ where
     }
 
     if demand == DemandMode::AllWorkspace {
-        let Ok(mut specs) = Vec::try_with_capacity_in(n, frame) else { return None };
+        let mut specs = scratch(frame, n)?;
         for f in files.iter() {
             specs.push(ModuleSpec {
                 crate_id: f.crate_id,
@@ -689,10 +743,10 @@ where
     }
 
     // Index files by `Name`, crate roots by crate id/name, and module stems.
-    let Ok(mut by_file_name) = Vec::try_with_capacity_in(n, frame) else { return None };
-    let Ok(mut crate_roots_by_name) = Vec::try_with_capacity_in(root_names, frame) else { return None };
-    let Ok(mut crate_root_by_id) = Vec::try_with_capacity_in(root_count, frame) else { return None };
-    let Ok(mut mod_by_stem) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let mut by_file_name = scratch(frame, n)?;
+    let mut crate_roots_by_name = scratch(frame, root_names)?;
+    let mut crate_root_by_id = scratch(frame, root_count)?;
+    let mut mod_by_stem = scratch(frame, n)?;
 
     for (idx, f) in files.iter().enumerate() {
         by_file_name.push((f.file_name, idx));
@@ -725,7 +779,7 @@ where
     mod_by_stem.dedup();
 
     // Cached lazy text loader.
-    let Ok(mut texts) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let mut texts = scratch(frame, n)?;
     texts.resize(n, None::<&'a str>);
     let mut ensure_text = |idx: usize| -> Option<&'a str> {
         let slot = texts.get_mut(idx)?;
@@ -735,17 +789,17 @@ where
         *slot
     };
 
-    let Ok(mut specs) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let mut specs = scratch(frame, n)?;
     if u32::try_from(child_count).is_err() {
         return None;
     }
-    let Ok(mut mod_edges) = Vec::try_with_capacity_in(child_count, frame) else { return None };
-    let Ok(mut pulled) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let mut mod_edges = scratch(frame, child_count)?;
+    let mut pulled = scratch(frame, n)?;
     pulled.resize(n, false);
-    let Ok(mut glob_expanded) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let mut glob_expanded = scratch(frame, n)?;
     glob_expanded.resize(n, false);
-    let Ok(mut queue) = Vec::try_with_capacity_in(n, frame) else { return None };
-    let Ok(mut glob_queue) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let mut queue = scratch(frame, n)?;
+    let mut glob_queue = scratch(frame, n)?;
     let mut entry_seeded = false;
 
     // Step 1: O(item headers) scan — seed entry files, soundness roots, `#[macro_export]`,
@@ -889,11 +943,11 @@ where
         }
     }
     // A deferred alias/inline-module chain contributes segments but no file edge.
-    let Ok(mut reexports) = Vec::try_with_capacity_in(root_count, frame) else { return None };
+    let mut reexports = scratch(frame, root_count)?;
     // `(owner_idx, mod_ident, child_file_idx)`
-    let Ok(mut declared_children) = Vec::try_with_capacity_in(child_count, frame) else { return None };
-    let mut ident_scratch: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
-    let mut macro_call_scratch: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
+    let mut declared_children = scratch(frame, child_count)?;
+    let mut ident_scratch = scratch::<&'a str>(frame, 0)?;
+    let mut macro_call_scratch = scratch::<&'a str>(frame, 0)?;
 
     let mut q_head = 0usize;
     let mut g_head = 0usize;
@@ -913,13 +967,10 @@ where
             // Pass A: collect ALL `mod child;` declarations (and `#[macro_use] mod`), plus ALL
             // `extern crate foo as bar;` aliases BEFORE inspecting any `use` item (so `pub use
             // m02::f;` preceding `pub mod m02;` always resolves cleanly!).
-            let Ok(mut matched_children) = Vec::try_with_capacity_in(f.child_files.len(), frame)
-            else {
-                return None;
-            };
+            let mut matched_children = scratch(frame, f.child_files.len())?;
             matched_children.resize(f.child_files.len(), false);
-            let Ok(mut local_mod_map) = Vec::try_with_capacity_in(f.child_files.len(), frame) else { return None };
-            let mut local_crate_aliases: Vec<(&'a str, usize), &'f Frame> = Vec::new_in(frame);
+            let mut local_mod_map = scratch(frame, f.child_files.len())?;
+            let mut local_crate_aliases = scratch::<(&'a str, usize)>(frame, 0)?;
 
             for entry in f.view.items() {
                 let item = entry.item;
@@ -997,7 +1048,7 @@ where
                             if local_crate_aliases.try_reserve(roots.len()).is_err() {
                                 return None;
                             }
-                            local_crate_aliases.extend(roots.iter().map(|&(_, root_idx)| (alias, root_idx)));
+                            local_crate_aliases.extend_from_iter(roots.iter().map(|&(_, root_idx)| (alias, root_idx)));
                         }
                         for &(_, root_idx) in roots {
                             push_module_edge(idx, root_idx, EdgeKind::ExternCrate, &mut mod_edges)?;
@@ -1019,10 +1070,10 @@ where
             if declared_children.try_reserve(local_mod_map.len()).is_err() {
                 return None;
             }
-            declared_children.extend(local_mod_map.iter().map(|&(name, child)| (idx, name, child)));
+            declared_children.extend_from_iter(local_mod_map.iter().map(|&(name, child)| (idx, name, child)));
             // Keep source order among duplicate bindings, including ambiguous aliases.
-            if local_mod_map.try_sort_stable_by(|a, b| a.0.cmp(b.0), frame).is_err()
-                || local_crate_aliases.try_sort_stable_by(|a, b| a.0.cmp(b.0), frame).is_err()
+            if sort_stable_by_in(alloc, local_mod_map.as_mut_slice(), |a, b| a.0 < b.0).is_err()
+                || sort_stable_by_in(alloc, local_crate_aliases.as_mut_slice(), |a, b| a.0 < b.0).is_err()
             {
                 return None;
             }
@@ -1036,13 +1087,13 @@ where
                         item.visibility,
                         WrittenVis::Private | WrittenVis::SelfOnly
                     );
-                    let mut use_paths: Vec<UsePathRef<'a, 'f>, &'f Frame> = Vec::new_in(frame);
+                    let mut use_paths = scratch::<UsePathRef<'a, '_>>(frame, 0)?;
                     parse_use_paths(use_slice, &mut use_paths, frame)?;
-                    for path_ref in use_paths {
+                    for path_ref in use_paths.iter() {
                         if path_ref.is_glob {
                             // Always record all segments in `mentioned_idents` (so enum globs like
                             // `use dep_lib::m02::Color::*;` always pull `m02`!).
-                            for &seg in path_ref.segments.as_slice().iter() {
+                            for &seg in path_ref.segments.iter() {
                                 let Ok(inserted) = mentioned_idents.try_insert(seg) else { return None };
                                 mentions_dirty |= inserted;
                             }
@@ -1057,7 +1108,7 @@ where
                                 mod_by_stem: mod_by_stem.as_slice(),
                             };
                             let resolved = pull_glob_targets(
-                                &path_ref,
+                                path_ref,
                                 &glob_ctx,
                                 &mut pulled,
                                 &mut glob_expanded,
@@ -1084,7 +1135,7 @@ where
                         if is_reexport && f.is_crate_root {
                             let exported = path_ref.alias.unwrap_or(path_ref.leaf);
                             if !exported.is_empty() {
-                                let seg_slice: &[&'a str] = path_ref.segments.into_bump_slice();
+                                let seg_slice: &[&'a str] = path_ref.segments;
                                 let before = reexports.len();
                                 if let Some(target_mod) = path_ref.first_non_kw_mod {
                                     let children = range_in_sorted_by_key(local_mod_map.as_slice(), target_mod);
@@ -1116,7 +1167,7 @@ where
                                 }
                             }
                         } else {
-                            for &seg in path_ref.segments.as_slice().iter() {
+                            for &seg in path_ref.segments.iter() {
                                 let Ok(inserted) = mentioned_idents.try_insert(seg) else { return None };
                                 mentions_dirty |= inserted;
                                 for &(_, root_idx) in range_in_sorted_by_key(local_crate_aliases.as_slice(), seg) {
@@ -1282,7 +1333,7 @@ where
 }
 
 // Mark on insertion so even cyclic imports schedule each module once per queue.
-fn enqueue_module(idx: usize, seen: &mut [bool], queue: &mut Vec<usize, &Frame>) -> Option<()> {
+fn enqueue_module(idx: usize, seen: &mut [bool], queue: &mut cap::Vec<usize>) -> Option<()> using alloc: Alloc<'_> {
     enqueue_once(idx, seen, queue)?;
     Some(())
 }
@@ -1291,8 +1342,8 @@ fn push_module_edge(
     from: usize,
     to: usize,
     kind: EdgeKind,
-    edges: &mut Vec<ModuleEdge, &Frame>,
-) -> Option<()> {
+    edges: &mut cap::Vec<ModuleEdge>,
+) -> Option<()> using alloc: Alloc<'_> {
     if u32::try_from(edges.len().checked_add(1)?).is_err() {
         return None;
     }
@@ -1320,10 +1371,10 @@ fn pull_glob_targets<'a, 'f>(
     ctx: &GlobResolveCtx<'a, '_>,
     pulled: &mut [bool],
     glob_expanded: &mut [bool],
-    queue: &mut Vec<usize, &'f Frame>,
-    glob_queue: &mut Vec<usize, &'f Frame>,
-    mod_edges: &mut Vec<ModuleEdge, &'f Frame>,
-) -> Option<bool> {
+    queue: &mut cap::Vec<usize>,
+    glob_queue: &mut cap::Vec<usize>,
+    mod_edges: &mut cap::Vec<ModuleEdge>,
+) -> Option<bool> using alloc: Alloc<'_> {
     let mut hit = false;
     let leaf = path_ref.leaf;
 
@@ -1341,7 +1392,7 @@ fn pull_glob_targets<'a, 'f>(
 
     // 2. Check crate roots & local `extern crate` aliases along the path.
     let mut target_crate: Option<CrateId> = None;
-    for &seg in path_ref.segments.as_slice().iter() {
+    for &seg in path_ref.segments.iter() {
         let aliases = range_in_sorted_by_key(ctx.local_crate_aliases, seg);
         let roots = range_in_sorted_by_key(ctx.crate_roots_by_name, seg);
         for &(_, root_idx) in aliases.iter().chain(roots.iter()) {
@@ -1364,7 +1415,7 @@ fn pull_glob_targets<'a, 'f>(
     //    so both `use dep_lib::big_mod::*;` AND enum globs `use dep_lib::m02::Color::*;` pull
     //    the containing module cleanly.
     let want_crate = target_crate.unwrap_or(ctx.origin_crate);
-    for &seg in path_ref.segments.as_slice().iter() {
+    for &seg in path_ref.segments.iter() {
         for &(_, child_idx) in range_in_sorted_by_key(ctx.local_mod_map, seg) {
             hit = true;
             push_module_edge(ctx.origin_idx, child_idx, EdgeKind::GlobImport, mod_edges)?;
@@ -1459,18 +1510,30 @@ impl StreamingMetrics {
 /// Barrierless, item/chunk-granular Kahn forward-wake + LPT heaviest-first streaming scheduler
 /// (Rule 100: `Max(critical_path)`, never `Sum(phases)`; Partition-Invariance Law).
 pub struct StreamingCoordinator<A: Allocator> {
-    units: Vec<WorkUnit, A>,
+    storage: A,
+    units: cap::Vec<WorkUnit>,
     /// Sorted `(WorkUnitId.0, slot_idx)` lookup so arbitrary/permuted `WorkUnitId`s resolve safely.
-    id_to_slot: Vec<(u32, u32), A>,
-    statuses: Vec<UnitStatus, A>,
-    remaining_deps: Vec<usize, A>,
-    critical_height: Vec<u64, A>,
+    id_to_slot: cap::Vec<(u32, u32)>,
+    statuses: cap::Vec<UnitStatus>,
+    remaining_deps: cap::Vec<usize>,
+    critical_height: cap::Vec<u64>,
     forward: Adjacency<u32, A>,
-    ready_heap: Vec<u32, A>,
+    ready_heap: cap::Vec<u32>,
     unfinished_by_stage: [usize; 4],
     first_start_ns: Option<u64>,
     last_end_ns: u64,
     metrics: StreamingMetrics,
+}
+
+impl<A: Allocator> Drop for StreamingCoordinator<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.units, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.id_to_slot, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.statuses, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.remaining_deps, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.critical_height, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.ready_heap, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<A: Allocator + Copy> StreamingCoordinator<A> {
@@ -1484,109 +1547,119 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         let n = units_in.len();
         // The heap stores zero-based slots. Reject oversized input before copying it.
         if let Some(last) = n.checked_sub(1) {
-            u32::try_from(last).map_err(|_| CycleError)?;
-        }
-        let units = Vec::from_slice_in(units_in, alloc);
-
-        let mut id_to_slot = Vec::with_capacity_in(n, alloc);
-        for (slot, u) in units.iter().enumerate() {
-            id_to_slot.push((u.id.0, u32::try_from(slot).map_err(|_| CycleError)?));
-        }
-        id_to_slot.sort_unstable_by_key(|&(id, _)| id);
-        // Two slots sharing an ID cannot be completed independently.
-        if id_to_slot.iter().zip(id_to_slot.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
-            return Err(CycleError);
-        }
-
-        let lookup = |id: WorkUnitId| -> Option<u32> {
-            let pos = id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k).ok()?;
-            Some(id_to_slot.get(pos)?.1)
-        };
-        let forward = Adjacency::new(
-            n,
-            edges_in.iter().filter_map(|edge| {
-                Some((usize::try_from(lookup(edge.from)?).ok()?, lookup(edge.to)?))
-            }),
-            0,
-            alloc,
-        );
-        // Every edge must resolve once. Dropping an unknown producer would
-        // let its consumer run before the dependency was satisfied.
-        if forward.values.len() != edges_in.len() {
-            return Err(CycleError);
-        }
-        let mut in_degree = Vec::from_elem_in(0usize, n, alloc);
-        for &to in forward.values.iter() {
-            let slot = usize::try_from(to).map_err(|_| CycleError)?;
-            let degree = in_degree.get_mut(slot).ok_or(CycleError)?;
-            *degree = degree.checked_add(1).ok_or(CycleError)?;
-        }
-
-        // Kahn topological sort to detect cycles and compute bottom-up critical heights.
-        let mut deg_copy = Vec::from_slice_in(&in_degree, alloc);
-        let mut topo = Vec::with_capacity_in(n, alloc);
-        for (idx, &deg) in deg_copy.iter().enumerate() {
-            if deg == 0 {
-                topo.push(idx);
+            if u32::try_from(last).is_err() {
+                return Err(CycleError);
             }
         }
-        let mut head = 0usize;
-        while let Some(&u) = topo.get(head) {
-            head = head.saturating_add(1);
-            for &v_u32 in forward.row(u) {
-                let v = usize::try_from(v_u32).map_err(|_| CycleError)?;
-                let degree = deg_copy.get_mut(v).ok_or(CycleError)?;
-                *degree = degree.checked_sub(1).ok_or(CycleError)?;
-                if *degree == 0 {
-                    topo.push(v);
+        let storage = alloc;
+        let erased = Erased::new(storage);
+        with alloc = erased.handle() {
+            let units = guarded(cap::Vec::from_slice(units_in), erased.handle());
+
+            let mut id_to_slot = guarded(cap::Vec::with_capacity(n), erased.handle());
+            for (slot, u) in units.iter().enumerate() {
+                let Ok(index) = u32::try_from(slot) else { return Err(CycleError) };
+                id_to_slot.push((u.id.0, index));
+            }
+            id_to_slot.sort_unstable_by_key(|&(id, _)| id);
+            // Two slots sharing an ID cannot be completed independently.
+            if id_to_slot.iter().zip(id_to_slot.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
+                return Err(CycleError);
+            }
+
+            let lookup = |id: WorkUnitId| -> Option<u32> {
+                let pos = id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k).ok()?;
+                Some(id_to_slot.get(pos)?.1)
+            };
+            let forward = Adjacency::new(
+                n,
+                edges_in.iter().filter_map(|edge| {
+                    Some((usize::try_from(lookup(edge.from)?).ok()?, lookup(edge.to)?))
+                }),
+                0,
+                storage,
+            );
+            // Every edge must resolve once. Dropping an unknown producer would
+            // let its consumer run before the dependency was satisfied.
+            if forward.values.len() != edges_in.len() {
+                return Err(CycleError);
+            }
+            let mut in_degree = guarded(cap::Vec::from_elem(0usize, n), erased.handle());
+            for &to in forward.values.iter() {
+                let Ok(slot) = usize::try_from(to) else { return Err(CycleError) };
+                let degree = in_degree.get_mut(slot).ok_or(CycleError)?;
+                *degree = degree.checked_add(1).ok_or(CycleError)?;
+            }
+
+            // Kahn topological sort to detect cycles and compute bottom-up critical heights.
+            let mut deg_copy = guarded(cap::Vec::from_slice(in_degree.as_slice()), erased.handle());
+            let mut topo = guarded(cap::Vec::with_capacity(n), erased.handle());
+            for (idx, &deg) in deg_copy.iter().enumerate() {
+                if deg == 0 {
+                    topo.push(idx);
                 }
             }
-        }
-        if topo.len() != n {
-            return Err(CycleError);
-        }
-
-        let mut critical_height = Vec::from_elem_in(0u64, n, alloc);
-        for &u in topo.iter().rev() {
-            let mut max_child = 0u64;
-            for &child in forward.row(u) {
-                let v = usize::try_from(child).map_err(|_| CycleError)?;
-                max_child = max_child.max(*critical_height.get(v).ok_or(CycleError)?);
+            let mut head = 0usize;
+            while let Some(&u) = topo.get(head) {
+                head = head.saturating_add(1);
+                for &v_u32 in forward.row(u) {
+                    let Ok(v) = usize::try_from(v_u32) else { return Err(CycleError) };
+                    let degree = deg_copy.get_mut(v).ok_or(CycleError)?;
+                    *degree = degree.checked_sub(1).ok_or(CycleError)?;
+                    if *degree == 0 {
+                        topo.push(v);
+                    }
+                }
             }
-            let weight = units.get(u).ok_or(CycleError)?.weight;
-            *critical_height.get_mut(u).ok_or(CycleError)? =
-                u64::from(weight).saturating_add(max_child);
-        }
-
-        let mut unfinished_by_stage = [0usize; 4];
-        let statuses = Vec::from_elem_in(UnitStatus::Pending, n, alloc);
-        for u in units.iter() {
-            let si = u.stage.index();
-            let count = unfinished_by_stage.get_mut(si).ok_or(CycleError)?;
-            *count = count.saturating_add(1);
-        }
-
-        let mut coord = StreamingCoordinator {
-            units,
-            id_to_slot,
-            statuses,
-            remaining_deps: in_degree,
-            critical_height,
-            forward,
-            ready_heap: Vec::with_capacity_in(n, alloc),
-            unfinished_by_stage,
-            first_start_ns: None,
-            last_end_ns: 0,
-            metrics: StreamingMetrics::default(),
-        };
-
-        for idx in 0..n {
-            if coord.remaining_deps.get(idx) == Some(&0) {
-                *coord.statuses.get_mut(idx).ok_or(CycleError)? = UnitStatus::Ready;
-                coord.heap_push(u32::try_from(idx).map_err(|_| CycleError)?);
+            if topo.len() != n {
+                return Err(CycleError);
             }
+
+            let mut critical_height = guarded(cap::Vec::from_elem(0u64, n), erased.handle());
+            for &u in topo.iter().rev() {
+                let mut max_child = 0u64;
+                for &child in forward.row(u) {
+                    let Ok(v) = usize::try_from(child) else { return Err(CycleError) };
+                    max_child = max_child.max(*critical_height.get(v).ok_or(CycleError)?);
+                }
+                let weight = units.get(u).ok_or(CycleError)?.weight;
+                *critical_height.get_mut(u).ok_or(CycleError)? =
+                    u64::from(weight).saturating_add(max_child);
+            }
+
+            let mut unfinished_by_stage = [0usize; 4];
+            let statuses = guarded(cap::Vec::from_elem(UnitStatus::Pending, n), erased.handle());
+            for u in units.iter() {
+                let si = u.stage.index();
+                let count = unfinished_by_stage.get_mut(si).ok_or(CycleError)?;
+                *count = count.saturating_add(1);
+            }
+
+            let ready_heap = cap::Vec::with_capacity(n);
+            let mut coord = StreamingCoordinator {
+                storage,
+                units: LinearGuard::dismiss(units),
+                id_to_slot: LinearGuard::dismiss(id_to_slot),
+                statuses: LinearGuard::dismiss(statuses),
+                remaining_deps: LinearGuard::dismiss(in_degree),
+                critical_height: LinearGuard::dismiss(critical_height),
+                forward,
+                ready_heap,
+                unfinished_by_stage,
+                first_start_ns: None,
+                last_end_ns: 0,
+                metrics: StreamingMetrics::default(),
+            };
+
+            for idx in 0..n {
+                if coord.remaining_deps.get(idx) == Some(&0) {
+                    *coord.statuses.get_mut(idx).ok_or(CycleError)? = UnitStatus::Ready;
+                    let Ok(slot) = u32::try_from(idx) else { return Err(CycleError) };
+                    coord.heap_push(slot);
+                }
+            }
+            Ok(coord)
         }
-        Ok(coord)
     }
 
     #[inline]
@@ -1667,6 +1740,10 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         now_ns: u64,
         woken_out: &mut Vec<WorkUnitId, B>,
     ) {
+        self.complete_with(id, cpu_ns, now_ns, |child| woken_out.push(child));
+    }
+
+    fn complete_with(&mut self, id: WorkUnitId, cpu_ns: u64, now_ns: u64, mut wake: impl FnMut(WorkUnitId)) {
         let Some(u) = self.slot_of(id) else {
             return;
         };
@@ -1701,7 +1778,7 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
                 if *deps == 0 {
                     let Some(child) = self.units.get(v) else { return };
                     *status = UnitStatus::Ready;
-                    woken_out.push(child.id);
+                    wake(child.id);
                     self.heap_push(v_u32);
                 }
             }
@@ -1735,7 +1812,8 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     }
 
     fn heap_push(&mut self, slot: u32) {
-        self.ready_heap.push(slot);
+        let erased = Erased::new(&self.storage);
+        with alloc = erased.handle() { self.ready_heap.push(slot); }
         let mut idx = self.ready_heap.len().saturating_sub(1);
         while idx > 0 {
             let parent = idx.saturating_sub(1) / 2;
@@ -1796,69 +1874,81 @@ pub enum LivePlanError {
 /// `one_phase` (Rule 102: wires [`StreamingCoordinator`] into production with zero bytes added to
 /// `Drive`).
 pub struct LiveStreamingSession<A: Allocator> {
+    storage: A,
     coord: StreamingCoordinator<A>,
     /// Sorted `(Name, WorkUnitId)` lookup for active planned `Names`/`Heads`/`Bodies` tasks.
-    name_to_unit: Vec<(Name, WorkUnitId), A>,
-    woken_scratch: Vec<WorkUnitId, A>,
+    name_to_unit: cap::Vec<(Name, WorkUnitId)>,
     heads_while_names_pending: u32,
     bodies_while_upstream_pending: u32,
+}
+
+impl<A: Allocator> Drop for LiveStreamingSession<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.name_to_unit, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<A: Allocator + Copy> LiveStreamingSession<A> {
     /// Builds a live item-granular [`StreamingCoordinator`] over `planned` tasks in `alloc`.
     pub fn from_planned(planned: &[Planned], alloc: A) -> Result<Self, LivePlanError> {
-        let mut units: Vec<WorkUnit, A> = Vec::new_in(alloc);
-        let mut name_to_unit: Vec<(Name, WorkUnitId), A> = Vec::new_in(alloc);
-        let mut file_heads: Vec<(Name, WorkUnitId), A> = Vec::new_in(alloc);
-        let mut file_bodies: Vec<(Name, WorkUnitId), A> = Vec::new_in(alloc);
+        let storage = alloc;
+        let erased = Erased::new(storage);
+        with alloc = erased.handle() {
+            let mut units = guarded(cap::Vec::<WorkUnit>::new(), erased.handle());
+            let mut name_to_unit = guarded(cap::Vec::<(Name, WorkUnitId)>::new(), erased.handle());
+            let mut file_heads = guarded(cap::Vec::<(Name, WorkUnitId)>::new(), erased.handle());
+            let mut file_bodies = guarded(cap::Vec::<(Name, WorkUnitId)>::new(), erased.handle());
 
-        for task in planned.iter() {
-            let stream_stage = match task.phase.stage {
-                Stage::Outlines => StreamStage::Outline,
-                Stage::Names => StreamStage::Names,
-                Stage::Heads => StreamStage::Heads,
-                Stage::Bodies => StreamStage::Bodies,
-                Stage::Units | Stage::Scripts | Stage::Lints => continue,
-            };
-            let id_u32 = u32::try_from(units.len()).map_err(|_| LivePlanError::TooManyUnits)?;
-            let uid = WorkUnitId(id_u32);
-            units.push(WorkUnit {
-                id: uid,
-                stage: stream_stage,
-                item_id: ItemId(id_u32),
-                weight: 1,
-            });
-            name_to_unit.push((task.name, uid));
-            match stream_stage {
-                StreamStage::Heads => file_heads.push((task.file, uid)),
-                StreamStage::Bodies => file_bodies.push((task.file, uid)),
-                StreamStage::Outline | StreamStage::Names => {}
+            for task in planned.iter() {
+                let stream_stage = match task.phase.stage {
+                    Stage::Outlines => StreamStage::Outline,
+                    Stage::Names => StreamStage::Names,
+                    Stage::Heads => StreamStage::Heads,
+                    Stage::Bodies => StreamStage::Bodies,
+                    Stage::Units | Stage::Scripts | Stage::Lints => continue,
+                };
+                let Ok(id_u32) = u32::try_from(units.len()) else {
+                    return Err(LivePlanError::TooManyUnits);
+                };
+                let uid = WorkUnitId(id_u32);
+                units.push(WorkUnit {
+                    id: uid,
+                    stage: stream_stage,
+                    item_id: ItemId(id_u32),
+                    weight: 1,
+                });
+                name_to_unit.push((task.name, uid));
+                match stream_stage {
+                    StreamStage::Heads => file_heads.push((task.file, uid)),
+                    StreamStage::Bodies => file_bodies.push((task.file, uid)),
+                    StreamStage::Outline | StreamStage::Names => {}
+                }
             }
-        }
-        name_to_unit.sort_unstable();
-        // The first head of a file must be its earliest planned unit even
-        // when the sort implementation reorders equal keys.
-        file_heads.sort_unstable();
+            name_to_unit.sort_unstable();
+            // The first head of a file must be its earliest planned unit even
+            // when the sort implementation reorders equal keys.
+            file_heads.sort_unstable();
 
-        // Wire per-file `Heads -> Bodies` item edges (no global crate/phase barrier).
-        let mut edges: Vec<WorkEdge, A> = Vec::new_in(alloc);
-        for &(file, body_uid) in file_bodies.iter() {
-            let lo = file_heads.partition_point(|&(f, _)| f < file);
-            let hi = file_heads.partition_point(|&(f, _)| f <= file);
-            if let Some(&(_, first_head)) = file_heads.get(lo..hi).and_then(|heads| heads.first()) {
-                edges.push(WorkEdge { from: first_head, to: body_uid });
+            // Wire per-file `Heads -> Bodies` item edges (no global crate/phase barrier).
+            let mut edges = guarded(cap::Vec::<WorkEdge>::new(), erased.handle());
+            for &(file, body_uid) in file_bodies.iter() {
+                let lo = file_heads.partition_point(|&(f, _)| f < file);
+                let hi = file_heads.partition_point(|&(f, _)| f <= file);
+                if let Some(&(_, first_head)) = file_heads.get(lo..hi).and_then(|heads| heads.first()) {
+                    edges.push(WorkEdge { from: first_head, to: body_uid });
+                }
             }
-        }
 
-        let coord = StreamingCoordinator::new(units.as_slice(), edges.as_slice(), alloc)
-            .map_err(LivePlanError::Cycle)?;
-        Ok(Self {
-            coord,
-            name_to_unit,
-            woken_scratch: Vec::new_in(alloc),
-            heads_while_names_pending: 0,
-            bodies_while_upstream_pending: 0,
-        })
+            let coord = StreamingCoordinator::new(units.as_slice(), edges.as_slice(), storage)
+                .map_err(LivePlanError::Cycle)?;
+            Ok(Self {
+                coord,
+                storage,
+                name_to_unit: LinearGuard::dismiss(name_to_unit),
+                heads_while_names_pending: 0,
+                bodies_while_upstream_pending: 0,
+            })
+        }
     }
 
     /// Records the dispatch of a stage wave (`one_phase` before `run_stage`).
@@ -1898,10 +1988,9 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
     pub fn note_wave_ended(&mut self, entered: &[Task], cpu_ns: u64, now_ns: u64) {
         let count = u64::try_from(entered.len()).unwrap_or(u64::MAX).max(1);
         let per_task_cpu = cpu_ns / count;
-        self.woken_scratch.clear();
         for task in entered.iter() {
             if let Some(uid) = self.planned_unit(task.planned.name) {
-                self.coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
+                self.coord.complete_with(uid, per_task_cpu, now_ns, |_| {});
             }
         }
     }
@@ -1975,7 +2064,7 @@ pub fn format_profile_line(
 // Pure Internal Helpers (Zero IO, Zero `as` Casts, Zero Ambient Heap)
 // ================================================================================================
 
-fn enqueue_once<A: Allocator>(slot: usize, seen: &mut [bool], queue: &mut Vec<usize, A>) -> Option<bool> {
+fn enqueue_once(slot: usize, seen: &mut [bool], queue: &mut cap::Vec<usize>) -> Option<bool> using alloc: Alloc<'_> {
     let flag = seen.get_mut(slot)?;
     if *flag {
         return Some(false);
@@ -1989,8 +2078,16 @@ fn enqueue_once<A: Allocator>(slot: usize, seen: &mut [bool], queue: &mut Vec<us
 
 /// Private CSR storage. Offsets count entries in a slice, independently of the u32 ID space.
 struct Adjacency<T, A: Allocator> {
-    offsets: Vec<usize, A>,
-    values: Vec<T, A>,
+    storage: A,
+    offsets: cap::Vec<usize>,
+    values: cap::Vec<T>,
+}
+
+impl<T, A: Allocator> Drop for Adjacency<T, A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.offsets, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<T: Copy, A: Allocator + Copy> Adjacency<T, A> {
@@ -2000,31 +2097,39 @@ impl<T: Copy, A: Allocator + Copy> Adjacency<T, A> {
         empty: T,
         alloc: A,
     ) -> Self {
-        let mut cursor = Vec::from_elem_in(0usize, rows, alloc);
-        for (from, _) in edges.clone() {
-            if let Some(count) = cursor.get_mut(from) {
-                *count = count.saturating_add(1);
-            }
-        }
-        let mut offsets = Vec::with_capacity_in(rows.saturating_add(1), alloc);
-        let mut total = 0usize;
-        for count in cursor.iter_mut() {
-            offsets.push(total);
-            let start = total;
-            total = total.saturating_add(*count);
-            *count = start;
-        }
-        offsets.push(total);
-        let mut values = Vec::from_elem_in(empty, total, alloc);
-        for (from, value) in edges {
-            if let Some(pos) = cursor.get_mut(from) {
-                if let Some(dest) = values.get_mut(*pos) {
-                    *dest = value;
-                    *pos = pos.saturating_add(1);
+        let storage = alloc;
+        let erased = Erased::new(storage);
+        with alloc = erased.handle() {
+            let mut cursor = guarded(cap::Vec::from_elem(0usize, rows), erased.handle());
+            for (from, _) in edges.clone() {
+                if let Some(count) = cursor.get_mut(from) {
+                    *count = count.saturating_add(1);
                 }
             }
+            let mut offsets = guarded(cap::Vec::with_capacity(rows.saturating_add(1)), erased.handle());
+            let mut total = 0usize;
+            for count in cursor.iter_mut() {
+                offsets.push(total);
+                let start = total;
+                total = total.saturating_add(*count);
+                *count = start;
+            }
+            offsets.push(total);
+            let mut values = guarded(cap::Vec::from_elem(empty, total), erased.handle());
+            for (from, value) in edges {
+                if let Some(pos) = cursor.get_mut(from) {
+                    if let Some(dest) = values.get_mut(*pos) {
+                        *dest = value;
+                        *pos = pos.saturating_add(1);
+                    }
+                }
+            }
+            Self {
+                storage,
+                offsets: LinearGuard::dismiss(offsets),
+                values: LinearGuard::dismiss(values),
+            }
         }
-        Self { offsets, values }
     }
 
     fn row(&self, slot: usize) -> &[T] {
@@ -2144,12 +2249,12 @@ fn is_builtin_safe_macro(name: &str) -> bool {
     )
 }
 
-fn tokenize_non_ws<'a, 'f>(slice: &'a str, frame: &'f Frame) -> Option<Vec<(TokenKind, &'a str), &'f Frame>> {
+fn tokenize_non_ws<'a, 'f>(slice: &'a str, frame: &'f Frame) -> Option<LinearGuard<cap::Vec<(TokenKind, &'a str)>, impl FnOnce(cap::Vec<(TokenKind, &'a str)>) + 'f>> {
     // The lexer represents each token's byte length in u32.
     if u32::try_from(slice.len()).is_err() {
         return None;
     }
-    let mut tokens: Vec<(TokenKind, &'a str), &'f Frame> = Vec::new_in(frame);
+    let mut tokens = scratch::<(TokenKind, &'a str)>(frame, 0)?;
     let mut pos = 0usize;
     for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
@@ -2161,7 +2266,7 @@ fn tokenize_non_ws<'a, 'f>(slice: &'a str, frame: &'f Frame) -> Option<Vec<(Toke
         ) {
             continue;
         }
-        if tokens.try_push((tok.kind, slice.get(start..pos)?)).is_err() {
+        if (with alloc = frame.arena().alloc() { tokens.try_push((tok.kind, slice.get(start..pos)?)) }).is_err() {
             return None;
         }
     }
@@ -2382,7 +2487,7 @@ fn impl_header_needs_eager_pull<'a, 'f>(
     };
     // Collect generic parameter names from `impl<T, U: ...>` so blanket `impl<T> Trait for T`
     // is never confused with a local `struct T;`.
-    let mut generic_params: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
+    let mut generic_params = scratch::<&'a str>(frame, 0)?;
     if matches!(slice.get(idx), Some((TokenKind::Lt, _))) {
         let mut depth = 0usize;
         let mut pdepth = 0usize;
@@ -2417,7 +2522,7 @@ fn impl_header_needs_eager_pull<'a, 'f>(
                 {
                     let ident = strip_raw_prefix(word);
                     if ident != "const" {
-                        if generic_params.try_push(ident).is_err() {
+                        if (with alloc = frame.arena().alloc() { generic_params.try_push(ident) }).is_err() {
                             return None;
                         }
                         expect_param = false;
@@ -2491,7 +2596,7 @@ fn impl_header_needs_eager_pull<'a, 'f>(
 }
 
 struct UsePathRef<'a, 'f> {
-    segments: Vec<&'a str, &'f Frame>,
+    segments: &'f [&'a str],
     first_non_kw_mod: Option<&'a str>,
     leaf: &'a str,
     alias: Option<&'a str>,
@@ -2501,15 +2606,15 @@ struct UsePathRef<'a, 'f> {
 
 fn parse_use_paths<'a, 'f>(
     use_slice: &'a str,
-    out: &mut Vec<UsePathRef<'a, 'f>, &'f Frame>,
+    out: &mut cap::Vec<UsePathRef<'a, 'f>>,
     frame: &'f Frame,
 ) -> Option<()> {
     use TokenKind::*;
     let tokens = tokenize_non_ws(use_slice, frame)?;
     let slice = tokens.as_slice();
     let use_pos = slice.iter().position(|&(k, w)| k == TokenKind::Ident && w == "use")?;
-    let mut prefix: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
-    let mut group_stack: Vec<usize, &'f Frame> = Vec::new_in(frame);
+    let mut prefix = scratch::<&'a str>(frame, 0)?;
+    let mut group_stack = scratch::<usize>(frame, 0)?;
     let mut alias: Option<&'a str> = None;
     let mut saw_as = false;
     let mut saw_star = false;
@@ -2521,7 +2626,7 @@ fn parse_use_paths<'a, 'f>(
     let mut flush_path = |prefix: &[&'a str],
                           alias: Option<&'a str>,
                           is_glob: bool,
-                          out: &mut Vec<UsePathRef<'a, 'f>, &'f Frame>,
+                          out: &mut cap::Vec<UsePathRef<'a, 'f>>,
                           frame: &'f Frame| -> Option<()> {
         if prefix.is_empty() && !is_glob {
             return Some(());
@@ -2529,7 +2634,8 @@ fn parse_use_paths<'a, 'f>(
         segments_left = segments_left.checked_sub(prefix.len())?;
         let has_crate_or_super_root =
             prefix.first().is_some_and(|&s| matches!(s, "crate" | "super"));
-        let Ok(mut segs) = Vec::try_with_capacity_in(prefix.len(), frame) else { return None };
+        let Ok(segs) = frame.arena().try_put_slice(prefix) else { return None };
+        let mut len = 0usize;
         let mut first_non_kw_mod = None;
         let mut leaf = "";
         for &seg in prefix.iter() {
@@ -2540,20 +2646,19 @@ fn parse_use_paths<'a, 'f>(
                     first_non_kw_mod = Some(seg);
                 }
                 leaf = seg;
-                if segs.try_push(seg).is_err() {
-                    return None;
-                }
+                *segs.get_mut(len)? = seg;
+                len = len.checked_add(1)?;
             }
         }
         let path = UsePathRef {
-            segments: segs,
+            segments: segs.get(..len)?,
             first_non_kw_mod,
             leaf,
             alias,
             is_glob,
             has_crate_or_super_root,
         };
-        if out.try_push(path).is_err() {
+        if (with alloc = frame.arena().alloc() { out.try_push(path) }).is_err() {
             return None;
         }
         Some(())
@@ -2570,7 +2675,7 @@ fn parse_use_paths<'a, 'f>(
                 } else if word == "as" {
                     saw_as = true;
                 } else {
-                    if prefix.try_push(word).is_err() {
+                    if (with alloc = frame.arena().alloc() { prefix.try_push(word) }).is_err() {
                         return None;
                     }
                     seg_pushed_since_split = true;
@@ -2581,7 +2686,7 @@ fn parse_use_paths<'a, 'f>(
                 seg_pushed_since_split = true;
             }
             TokenKind::OpenBrace => {
-                if group_stack.len() >= 128 || group_stack.try_push(prefix.len()).is_err() {
+                if group_stack.len() >= 128 || (with alloc = frame.arena().alloc() { group_stack.try_push(prefix.len()) }).is_err() {
                     return None;
                 }
                 seg_pushed_since_split = false;
@@ -2594,9 +2699,7 @@ fn parse_use_paths<'a, 'f>(
                     flush_path(prefix.as_slice(), alias, saw_star, out, frame)?;
                 }
                 let base = group_stack.last().copied().unwrap_or(0);
-                while prefix.len() > base {
-                    let _ = prefix.pop();
-                }
+                prefix.truncate(base);
                 seg_pushed_since_split = false;
                 saw_as = false;
                 saw_star = false;
@@ -2607,9 +2710,7 @@ fn parse_use_paths<'a, 'f>(
                     flush_path(prefix.as_slice(), alias, saw_star, out, frame)?;
                 }
                 let base = group_stack.pop()?;
-                while prefix.len() > base {
-                    let _ = prefix.pop();
-                }
+                prefix.truncate(base);
                 seg_pushed_since_split = false;
                 saw_as = false;
                 saw_star = false;
@@ -2635,11 +2736,11 @@ fn parse_use_paths<'a, 'f>(
     None
 }
 
-fn scan_idents_and_macros_in_slice<'a, 'f>(
+fn scan_idents_and_macros_in_slice<'a>(
     slice: &'a str,
-    idents_out: &mut Vec<&'a str, &'f Frame>,
-    macros_out: &mut Vec<&'a str, &'f Frame>,
-) -> Option<()> {
+    idents_out: &mut cap::Vec<&'a str>,
+    macros_out: &mut cap::Vec<&'a str>,
+) -> Option<()> using alloc: Alloc<'_> {
     use TokenKind::*;
     if u32::try_from(slice.len()).is_err() {
         return None;
@@ -2727,17 +2828,19 @@ mod tests {
     #[test]
     fn contextual_names_survive_lazy_head_scans_and_imports() {
         let frame = test_frame();
-        let mut idents = Vec::new_in(&frame);
-        let mut macros = Vec::new_in(&frame);
-        scan_idents_and_macros_in_slice("union(async, await, dyn);", &mut idents, &mut macros)
-            .expect("scan contextual names");
+        let mut idents = scratch(&frame, 0).expect("frame scratch");
+        let mut macros = scratch(&frame, 0).expect("frame scratch");
+        let scanned = with alloc = frame.arena().alloc() {
+            scan_idents_and_macros_in_slice("union(async, await, dyn);", &mut idents, &mut macros)
+        };
+        scanned.expect("scan contextual names");
         assert_eq!(idents.as_slice(), &["union", "async", "await", "dyn"]);
 
-        let mut paths = Vec::new_in(&frame);
+        let mut paths = scratch(&frame, 0).expect("frame scratch");
         parse_use_paths("use async::dyn::union as await;", &mut paths, &frame)
             .expect("parse contextual names");
         assert_eq!(paths.len(), 1);
-        assert_eq!(paths[0].segments.as_slice(), &["async", "dyn", "union"]);
+        assert_eq!(paths[0].segments, &["async", "dyn", "union"]);
         assert_eq!(paths[0].alias, Some("await"));
     }
 
@@ -2804,127 +2907,129 @@ mod tests {
     #[test]
     fn lazy_demand_100_modules_skips_98_and_glob_fails_closed() {
         let frame = test_frame();
-        let mut modules = Vec::new_in(&frame);
-        let mut items = Vec::new_in(&frame);
-        let mut mod_edges = Vec::new_in(&frame);
-        let mut item_edges = Vec::new_in(&frame);
+        with alloc = frame.arena().alloc() {
+            let mut modules = scratch(&frame, 0).expect("frame scratch");
+            let mut items = scratch(&frame, 0).expect("frame scratch");
+            let mut mod_edges = scratch(&frame, 0).expect("frame scratch");
+            let mut item_edges = scratch(&frame, 0).expect("frame scratch");
 
-        modules.push(ModuleSpec {
-            crate_id: CrateId(0),
-            file_name: file_name("app/src/main.rs"),
-            is_entry_file: true,
-            has_soundness_root: false,
-            has_foreign_implicit_impl: false,
-            fail_closed: FailClosedScope::None,
-            head_count: 1,
-        });
-        items.push(ItemSpec {
-            item_id: ItemId(0),
-            module_id: ModuleId(0),
-            head_name: Some(sig_name("app::main")),
-            is_entry_root: true,
-            is_soundness_root: false,
-            fail_closed_mod: false,
-        });
+            modules.push(ModuleSpec {
+                crate_id: CrateId(0),
+                file_name: file_name("app/src/main.rs"),
+                is_entry_file: true,
+                has_soundness_root: false,
+                has_foreign_implicit_impl: false,
+                fail_closed: FailClosedScope::None,
+                head_count: 1,
+            });
+            items.push(ItemSpec {
+                item_id: ItemId(0),
+                module_id: ModuleId(0),
+                head_name: Some(sig_name("app::main")),
+                is_entry_root: true,
+                is_soundness_root: false,
+                fail_closed_mod: false,
+            });
 
-        modules.push(ModuleSpec {
-            crate_id: CrateId(1),
-            file_name: file_name("dep_lib/src/lib.rs"),
-            is_entry_file: false,
-            has_soundness_root: false,
-            has_foreign_implicit_impl: false,
-            fail_closed: FailClosedScope::None,
-            head_count: 1,
-        });
-        mod_edges.push(ModuleEdge {
-            from: ModuleId(0),
-            to: ModuleId(1),
-            kind: EdgeKind::ExternCrate,
-        });
-
-        for i in 0u32..100u32 {
-            let mid = ModuleId(i + 2);
-            let path = bstd::mem::format_in!(&frame, "dep_lib/src/m{i:02}.rs");
             modules.push(ModuleSpec {
                 crate_id: CrateId(1),
-                file_name: file_name(path.as_str()),
+                file_name: file_name("dep_lib/src/lib.rs"),
                 is_entry_file: false,
                 has_soundness_root: false,
                 has_foreign_implicit_impl: false,
                 fail_closed: FailClosedScope::None,
-                head_count: 2,
+                head_count: 1,
             });
             mod_edges.push(ModuleEdge {
-                from: ModuleId(1),
-                to: mid,
+                from: ModuleId(0),
+                to: ModuleId(1),
+                kind: EdgeKind::ExternCrate,
+            });
+
+            for i in 0u32..100u32 {
+                let mid = ModuleId(i + 2);
+                let path = bstd::mem::format_in!(&frame, "dep_lib/src/m{i:02}.rs");
+                modules.push(ModuleSpec {
+                    crate_id: CrateId(1),
+                    file_name: file_name(path.as_str()),
+                    is_entry_file: false,
+                    has_soundness_root: false,
+                    has_foreign_implicit_impl: false,
+                    fail_closed: FailClosedScope::None,
+                    head_count: 2,
+                });
+                mod_edges.push(ModuleEdge {
+                    from: ModuleId(1),
+                    to: mid,
+                    kind: EdgeKind::SubmoduleDecl,
+                });
+                let tag = bstd::mem::format_in!(&frame, "dep_lib::m{i:02}::f");
+                items.push(ItemSpec {
+                    item_id: ItemId(i + 1),
+                    module_id: mid,
+                    head_name: Some(sig_name(tag.as_str())),
+                    is_entry_root: false,
+                    is_soundness_root: false,
+                    fail_closed_mod: false,
+                });
+            }
+            let big_mod = ModuleId(52);
+            let big_mod_child = ModuleId(102);
+            modules.push(ModuleSpec {
+                crate_id: CrateId(1),
+                file_name: file_name("dep_lib/src/m50/sub.rs"),
+                is_entry_file: false,
+                has_soundness_root: false,
+                has_foreign_implicit_impl: false,
+                fail_closed: FailClosedScope::None,
+                head_count: 3,
+            });
+            mod_edges.push(ModuleEdge {
+                from: big_mod,
+                to: big_mod_child,
                 kind: EdgeKind::SubmoduleDecl,
             });
-            let tag = bstd::mem::format_in!(&frame, "dep_lib::m{i:02}::f");
-            items.push(ItemSpec {
-                item_id: ItemId(i + 1),
-                module_id: mid,
-                head_name: Some(sig_name(tag.as_str())),
-                is_entry_root: false,
-                is_soundness_root: false,
-                fail_closed_mod: false,
+
+            item_edges.push(ItemEdge { from: ItemId(0), to: ItemId(1) });
+            item_edges.push(ItemEdge { from: ItemId(0), to: ItemId(2) });
+
+            let graph = LazyModuleGraph::build(
+                modules.as_slice(),
+                items.as_slice(),
+                mod_edges.as_slice(),
+                item_edges.as_slice(),
+                &frame,
+            );
+            let plan = graph.solve(DemandMode::ReachableFromEntry, &frame);
+            assert!(plan.counts.lazy_modules_skipped >= 95);
+            assert_eq!(plan.counts.lazy_modules_pulled, 4);
+            assert_eq!(plan.counts.lazy_modules_skipped, 99);
+            assert_eq!(plan.counts.lazy_heads_skipped, 98 * 2 + 3);
+            assert!(!plan.pulled_modules[usize::try_from(big_mod.0).expect("idx")]);
+            assert!(!plan.pulled_modules[usize::try_from(big_mod_child.0).expect("idx")]);
+
+            mod_edges.push(ModuleEdge {
+                from: ModuleId(0),
+                to: big_mod,
+                kind: EdgeKind::GlobImport,
             });
+            let glob_graph = LazyModuleGraph::build(
+                modules.as_slice(),
+                items.as_slice(),
+                mod_edges.as_slice(),
+                item_edges.as_slice(),
+                &frame,
+            );
+            let glob_plan = glob_graph.solve(DemandMode::ReachableFromEntry, &frame);
+            assert!(glob_plan.pulled_modules[usize::try_from(big_mod.0).expect("idx")]);
+            assert!(glob_plan.pulled_modules[usize::try_from(big_mod_child.0).expect("idx")]);
+            assert!(glob_plan.counts.fail_closed_globs >= 1);
+            assert_eq!(glob_plan.counts.lazy_modules_skipped, 97);
+
+            let all_plan = glob_graph.solve(DemandMode::AllWorkspace, &frame);
+            assert_eq!(all_plan.counts.lazy_modules_skipped, 0);
+            assert_eq!(all_plan.counts.lazy_heads_skipped, 0);
         }
-        let big_mod = ModuleId(52);
-        let big_mod_child = ModuleId(102);
-        modules.push(ModuleSpec {
-            crate_id: CrateId(1),
-            file_name: file_name("dep_lib/src/m50/sub.rs"),
-            is_entry_file: false,
-            has_soundness_root: false,
-            has_foreign_implicit_impl: false,
-            fail_closed: FailClosedScope::None,
-            head_count: 3,
-        });
-        mod_edges.push(ModuleEdge {
-            from: big_mod,
-            to: big_mod_child,
-            kind: EdgeKind::SubmoduleDecl,
-        });
-
-        item_edges.push(ItemEdge { from: ItemId(0), to: ItemId(1) });
-        item_edges.push(ItemEdge { from: ItemId(0), to: ItemId(2) });
-
-        let graph = LazyModuleGraph::build(
-            modules.as_slice(),
-            items.as_slice(),
-            mod_edges.as_slice(),
-            item_edges.as_slice(),
-            &frame,
-        );
-        let plan = graph.solve(DemandMode::ReachableFromEntry, &frame);
-        assert!(plan.counts.lazy_modules_skipped >= 95);
-        assert_eq!(plan.counts.lazy_modules_pulled, 4);
-        assert_eq!(plan.counts.lazy_modules_skipped, 99);
-        assert_eq!(plan.counts.lazy_heads_skipped, 98 * 2 + 3);
-        assert!(!plan.pulled_modules[usize::try_from(big_mod.0).expect("idx")]);
-        assert!(!plan.pulled_modules[usize::try_from(big_mod_child.0).expect("idx")]);
-
-        mod_edges.push(ModuleEdge {
-            from: ModuleId(0),
-            to: big_mod,
-            kind: EdgeKind::GlobImport,
-        });
-        let glob_graph = LazyModuleGraph::build(
-            modules.as_slice(),
-            items.as_slice(),
-            mod_edges.as_slice(),
-            item_edges.as_slice(),
-            &frame,
-        );
-        let glob_plan = glob_graph.solve(DemandMode::ReachableFromEntry, &frame);
-        assert!(glob_plan.pulled_modules[usize::try_from(big_mod.0).expect("idx")]);
-        assert!(glob_plan.pulled_modules[usize::try_from(big_mod_child.0).expect("idx")]);
-        assert!(glob_plan.counts.fail_closed_globs >= 1);
-        assert_eq!(glob_plan.counts.lazy_modules_skipped, 97);
-
-        let all_plan = glob_graph.solve(DemandMode::AllWorkspace, &frame);
-        assert_eq!(all_plan.counts.lazy_modules_skipped, 0);
-        assert_eq!(all_plan.counts.lazy_heads_skipped, 0);
     }
 
     /// Rule-23 Test 1b (Real `FileItemsView` Source Analyzer):
@@ -2939,21 +3044,22 @@ mod tests {
 
         let mut lib_src = bstd::mem::String::new_in(&frame);
         // Intentionally write `pub use m03::f03 as reexported_f03;` BEFORE `pub mod m03;`!
-        let _ = writeln!(lib_src, "pub use m03::f03 as reexported_f03;");
-        let mut child_names = Vec::with_capacity_in(100, &frame);
-        let mut mod_paths: Vec<&str, &Frame> = Vec::with_capacity_in(100, &frame);
-        let mut mod_srcs: Vec<&str, &Frame> = Vec::with_capacity_in(100, &frame);
-        for i in 0u32..100u32 {
-            let _ = writeln!(lib_src, "pub mod m{i:02};");
-            let p = bstd::mem::format_in!(&frame, "dep_lib/src/m{i:02}.rs");
-            let p_str: &str = frame.alloc_str(p.as_str());
-            mod_paths.push(p_str);
-            child_names.push(file_name(p_str));
-            let s = bstd::mem::format_in!(&frame, "pub fn f{i:02}() -> u32 {{ {i} }}\n");
-            let s_str: &str = frame.alloc_str(s.as_str());
-            mod_srcs.push(s_str);
+        writeln!(lib_src, "pub use m03::f03 as reexported_f03;").expect("write test source");
+        let mut child_names = scratch(&frame, 100).expect("frame scratch");
+        let mut mod_paths = scratch(&frame, 100).expect("frame scratch");
+        let mut mod_srcs = scratch(&frame, 100).expect("frame scratch");
+        with alloc = frame.arena().alloc() {
+            for i in 0u32..100u32 {
+                writeln!(lib_src, "pub mod m{i:02};").expect("write test source");
+                let p = bstd::mem::format_in!(&frame, "dep_lib/src/m{i:02}.rs");
+                let p_str: &str = frame.alloc_str(p.as_str());
+                mod_paths.push(p_str);
+                child_names.push(file_name(p_str));
+                let s = bstd::mem::format_in!(&frame, "pub fn f{i:02}() -> u32 {{ {i} }}\n");
+                let s_str: &str = frame.alloc_str(s.as_str());
+                mod_srcs.push(s_str);
+            }
         }
-
         let main_two = "use dep_lib::m00::f00;\nfn main() { let _ = f00() + dep_lib::m01::f01(); }\n";
         let main_reexport =
             "use dep_lib::m00::f00;\nfn main() { let _ = f00() + dep_lib::reexported_f03(); }\n";
@@ -2968,70 +3074,70 @@ mod tests {
             child_names: &[Name],
             frame: &'f Frame,
         ) -> DemandPlan<'f> {
-            let erased = blaze_own::Erased::new(frame);
-            let alloc = erased.handle();
-            let mut all_paths: Vec<&str, &'f Frame> = Vec::with_capacity_in(102, frame);
-            let mut all_texts: Vec<&str, &'f Frame> = Vec::with_capacity_in(102, frame);
-            all_paths.push("app/src/main.rs");
-            all_texts.push(main_src);
-            all_paths.push("dep_lib/src/lib.rs");
-            all_texts.push(lib_src);
-            for i in 0..100 {
-                all_paths.push(mod_paths[i]);
-                all_texts.push(mod_srcs[i]);
-            }
+            let arena_alloc = frame.arena().alloc();
+            with alloc = arena_alloc {
+                let mut all_paths = scratch(frame, 102).expect("frame scratch");
+                let mut all_texts = scratch(frame, 102).expect("frame scratch");
+                all_paths.push("app/src/main.rs");
+                all_texts.push(main_src);
+                all_paths.push("dep_lib/src/lib.rs");
+                all_texts.push(lib_src);
+                for i in 0..100 {
+                    all_paths.push(mod_paths[i]);
+                    all_texts.push(mod_srcs[i]);
+                }
 
-            let mut encoded_views = Vec::with_capacity_in(102, frame);
-            for i in 0..102 {
-                let outline = blaze_zir::file_items::outline(
-                    all_texts[i],
-                    blaze_surface::Edition::E2024,
-                    alloc,
-                );
-                let bytes = outline
-                    .to_file_items(
+                let mut encoded_views = scratch(frame, 102).expect("frame scratch");
+                for i in 0..102 {
+                    let outline = blaze_zir::file_items::outline(
                         all_texts[i],
-                        ContentId::of("lazy_demand source test", all_texts[i].as_bytes()),
-                        alloc,
-                    )
-                    .expect("outline serializes");
-                encoded_views.push(bytes);
-            }
+                        blaze_surface::Edition::E2024,
+                        arena_alloc,
+                    );
+                    let bytes = outline
+                        .to_file_items(
+                            all_texts[i],
+                            ContentId::of("lazy_demand source test", all_texts[i].as_bytes()),
+                            arena_alloc,
+                        )
+                        .expect("outline serializes");
+                    encoded_views.push(bytes);
+                }
 
-            let mut inputs: Vec<OutlinedModuleInput<'_>, &'f Frame> =
-                Vec::with_capacity_in(102, frame);
-            for i in 0..102 {
-                let view = FileItemsView::read(&encoded_views[i]).expect("view reads");
-                let sig_count = u32::try_from(view.len()).unwrap_or(u32::MAX);
-                let children: &[Name] = if i == 1 { child_names } else { &[] };
-                inputs.push(OutlinedModuleInput {
-                    file_name: file_name(all_paths[i]),
-                    path: all_paths[i],
-                    crate_id: if i == 0 { CrateId(0) } else { CrateId(1) },
-                    crate_name: if i == 0 { "app" } else { "dep_lib" },
-                    crate_aliases: &[],
-                    is_entry_file: i == 0,
-                    is_crate_root: i == 0 || i == 1,
-                    view,
-                    child_files: children,
-                    sig_count,
-                });
-            }
+                let mut inputs = scratch(frame, 102).expect("frame scratch");
+                for i in 0..102 {
+                    let view = FileItemsView::read(&encoded_views[i]).expect("view reads");
+                    let sig_count = u32::try_from(view.len()).unwrap_or(u32::MAX);
+                    let children: &[Name] = if i == 1 { child_names } else { &[] };
+                    inputs.push(OutlinedModuleInput {
+                        file_name: file_name(all_paths[i]),
+                        path: all_paths[i],
+                        crate_id: if i == 0 { CrateId(0) } else { CrateId(1) },
+                        crate_name: if i == 0 { "app" } else { "dep_lib" },
+                        crate_aliases: &[],
+                        is_entry_file: i == 0,
+                        is_crate_root: i == 0 || i == 1,
+                        view,
+                        child_files: children,
+                        sig_count,
+                    });
+                }
 
-            let mut reads = 0u32;
-            let plan = analyze_outlined_modules(
-                inputs.as_slice(),
-                &["main"],
-                DemandMode::ReachableFromEntry,
-                |idx| {
-                    reads = reads.saturating_add(1);
-                    Some(all_texts[idx])
-                },
-                frame,
-            )
-            .expect("analyze succeeds");
-            assert!(reads <= 6, "lazy analyzer must not read unreferenced module texts (reads={reads})");
-            plan
+                let mut reads = 0u32;
+                let plan = analyze_outlined_modules(
+                    inputs.as_slice(),
+                    &["main"],
+                    DemandMode::ReachableFromEntry,
+                    |idx| {
+                        reads = reads.saturating_add(1);
+                        Some(all_texts[idx])
+                    },
+                    frame,
+                )
+                .expect("analyze succeeds");
+                assert!(reads <= 6, "lazy analyzer must not read unreferenced module texts (reads={reads})");
+                plan
+            }
         }
 
         let plan_two = run_case(
@@ -3086,49 +3192,50 @@ mod tests {
     #[test]
     fn streaming_8_crate_dag_fast_crates_finish_bodies_before_slow_leaf_finishes_names() {
         let frame = test_frame();
-        let mut units = Vec::with_capacity_in(24, &frame);
-        let mut edges = Vec::with_capacity_in(16, &frame);
-        let mut durations_ns = Vec::with_capacity_in(24, &frame);
+        let mut units = scratch(&frame, 24).expect("frame scratch");
+        let mut edges = scratch(&frame, 16).expect("frame scratch");
+        let mut durations_ns = scratch(&frame, 24).expect("frame scratch");
 
-        for c in 0u32..8u32 {
-            let base = c * 3;
-            let (names_ms, heads_ms, bodies_ms) = if c == 0 {
-                (500u32, 20u32, 20u32)
-            } else {
-                (5u32, 5u32, 5u32)
-            };
-            units.push(WorkUnit {
-                id: WorkUnitId(base),
-                stage: StreamStage::Names,
-                item_id: ItemId(c),
-                weight: names_ms,
-            });
-            durations_ns.push(u64::from(names_ms) * 1_000_000);
-            units.push(WorkUnit {
-                id: WorkUnitId(base + 1),
-                stage: StreamStage::Heads,
-                item_id: ItemId(c),
-                weight: heads_ms,
-            });
-            durations_ns.push(u64::from(heads_ms) * 1_000_000);
-            units.push(WorkUnit {
-                id: WorkUnitId(base + 2),
-                stage: StreamStage::Bodies,
-                item_id: ItemId(c),
-                weight: bodies_ms,
-            });
-            durations_ns.push(u64::from(bodies_ms) * 1_000_000);
+        with alloc = frame.arena().alloc() {
+            for c in 0u32..8u32 {
+                let base = c * 3;
+                let (names_ms, heads_ms, bodies_ms) = if c == 0 {
+                    (500u32, 20u32, 20u32)
+                } else {
+                    (5u32, 5u32, 5u32)
+                };
+                units.push(WorkUnit {
+                    id: WorkUnitId(base),
+                    stage: StreamStage::Names,
+                    item_id: ItemId(c),
+                    weight: names_ms,
+                });
+                durations_ns.push(u64::from(names_ms) * 1_000_000);
+                units.push(WorkUnit {
+                    id: WorkUnitId(base + 1),
+                    stage: StreamStage::Heads,
+                    item_id: ItemId(c),
+                    weight: heads_ms,
+                });
+                durations_ns.push(u64::from(heads_ms) * 1_000_000);
+                units.push(WorkUnit {
+                    id: WorkUnitId(base + 2),
+                    stage: StreamStage::Bodies,
+                    item_id: ItemId(c),
+                    weight: bodies_ms,
+                });
+                durations_ns.push(u64::from(bodies_ms) * 1_000_000);
 
-            edges.push(WorkEdge { from: WorkUnitId(base), to: WorkUnitId(base + 1) });
-            edges.push(WorkEdge { from: WorkUnitId(base + 1), to: WorkUnitId(base + 2) });
+                edges.push(WorkEdge { from: WorkUnitId(base), to: WorkUnitId(base + 1) });
+                edges.push(WorkEdge { from: WorkUnitId(base + 1), to: WorkUnitId(base + 2) });
+            }
         }
-
         let mut coord = StreamingCoordinator::new(units.as_slice(), edges.as_slice(), &frame)
             .expect("acyclic 8-crate DAG");
 
         const WORKERS: usize = 4;
         let mut worker_slot: [Option<(WorkUnitId, u64, u64)>; WORKERS] = [None; WORKERS];
-        let mut done_at_ns = Vec::from_elem_in(0u64, 24, &frame);
+        let mut done_at_ns = [0u64; 24];
         let mut woken: Vec<WorkUnitId, &Frame> = Vec::new_in(&frame);
         let mut now_ns = 0u64;
 
@@ -3188,53 +3295,54 @@ mod tests {
         let frame = test_frame();
         let tools = Tools([Tool(ContentId([0xA5; 32])); blaze_drive::key::KINDS]);
 
-        let mut modules = Vec::new_in(&frame);
-        let mut items = Vec::new_in(&frame);
-        let mut planned_all = Vec::new_in(&frame);
+        let mut modules = scratch(&frame, 0).expect("frame scratch");
+        let mut items = scratch(&frame, 0).expect("frame scratch");
+        let mut planned_all = scratch(&frame, 0).expect("frame scratch");
 
-        for m in 0u32..10u32 {
-            let p = bstd::mem::format_in!(&frame, "lib/src/m{m:02}.rs");
-            let fname = file_name(p.as_str());
-            let sname = sig_name(p.as_str());
-            let bname = body_name(p.as_str());
-            let src = ContentId::of("sig source", p.as_bytes());
-            modules.push(ModuleSpec {
-                crate_id: CrateId(if m == 0 { 0 } else { 1 }),
-                file_name: fname,
-                is_entry_file: m == 0,
-                has_soundness_root: false,
-                has_foreign_implicit_impl: false,
-                fail_closed: FailClosedScope::None,
-                head_count: 1,
-            });
-            items.push(ItemSpec {
-                item_id: ItemId(m),
-                module_id: ModuleId(m),
-                head_name: Some(sname),
-                is_entry_root: m == 0,
-                is_soundness_root: false,
-                fail_closed_mod: false,
-            });
+        with alloc = frame.arena().alloc() {
+            for m in 0u32..10u32 {
+                let p = bstd::mem::format_in!(&frame, "lib/src/m{m:02}.rs");
+                let fname = file_name(p.as_str());
+                let sname = sig_name(p.as_str());
+                let bname = body_name(p.as_str());
+                let src = ContentId::of("sig source", p.as_bytes());
+                modules.push(ModuleSpec {
+                    crate_id: CrateId(if m == 0 { 0 } else { 1 }),
+                    file_name: fname,
+                    is_entry_file: m == 0,
+                    has_soundness_root: false,
+                    has_foreign_implicit_impl: false,
+                    fail_closed: FailClosedScope::None,
+                    head_count: 1,
+                });
+                items.push(ItemSpec {
+                    item_id: ItemId(m),
+                    module_id: ModuleId(m),
+                    head_name: Some(sname),
+                    is_entry_root: m == 0,
+                    is_soundness_root: false,
+                    fail_closed_mod: false,
+                });
+                planned_all.push(Planned {
+                    name: sname,
+                    phase: Phase::new(Stage::Heads, 0),
+                    source: src,
+                    file: fname,
+                });
+                planned_all.push(Planned {
+                    name: bname,
+                    phase: Phase::new(Stage::Bodies, 0),
+                    source: src,
+                    file: fname,
+                });
+            }
             planned_all.push(Planned {
-                name: sname,
+                name: impl_name("lib"),
                 phase: Phase::new(Stage::Heads, 0),
-                source: src,
-                file: fname,
-            });
-            planned_all.push(Planned {
-                name: bname,
-                phase: Phase::new(Stage::Bodies, 0),
-                source: src,
-                file: fname,
+                source: ContentId::of("impl source", b"lib"),
+                file: file_name("lib/src/m01.rs"),
             });
         }
-        planned_all.push(Planned {
-            name: impl_name("lib"),
-            phase: Phase::new(Stage::Heads, 0),
-            source: ContentId::of("impl source", b"lib"),
-            file: file_name("lib/src/m01.rs"),
-        });
-
         let item_edges = [ItemEdge { from: ItemId(0), to: ItemId(1) }];
         let graph = LazyModuleGraph::build(
             modules.as_slice(),
@@ -3295,86 +3403,90 @@ mod tests {
         ];
 
         fn build_graph<'f>(split: bool, item_edges: &[ItemEdge], frame: &'f Frame) -> LazyModuleGraph<&'f Frame> {
-            let mut modules = Vec::new_in(frame);
-            let mut items = Vec::new_in(frame);
-            if split {
-                for m in 0u32..20u32 {
-                    let p = bstd::mem::format_in!(frame, "split/src/m{m:02}.rs");
+            with alloc = frame.arena().alloc() {
+                let mut modules = scratch(frame, 0).expect("frame scratch");
+                let mut items = scratch(frame, 0).expect("frame scratch");
+                if split {
+                    for m in 0u32..20u32 {
+                        let p = bstd::mem::format_in!(frame, "split/src/m{m:02}.rs");
+                        modules.push(ModuleSpec {
+                            crate_id: CrateId(m / 5),
+                            file_name: file_name(p.as_str()),
+                            is_entry_file: m == 0,
+                            has_soundness_root: false,
+                            has_foreign_implicit_impl: false,
+                            fail_closed: FailClosedScope::None,
+                            head_count: 1,
+                        });
+                    }
+                } else {
                     modules.push(ModuleSpec {
-                        crate_id: CrateId(m / 5),
-                        file_name: file_name(p.as_str()),
-                        is_entry_file: m == 0,
+                        crate_id: CrateId(0),
+                        file_name: file_name("mega/src/main.rs"),
+                        is_entry_file: true,
                         has_soundness_root: false,
                         has_foreign_implicit_impl: false,
                         fail_closed: FailClosedScope::None,
-                        head_count: 1,
+                        head_count: 20,
                     });
                 }
-            } else {
-                modules.push(ModuleSpec {
-                    crate_id: CrateId(0),
-                    file_name: file_name("mega/src/main.rs"),
-                    is_entry_file: true,
-                    has_soundness_root: false,
-                    has_foreign_implicit_impl: false,
-                    fail_closed: FailClosedScope::None,
-                    head_count: 20,
-                });
-            }
 
-            for i in 0u32..20u32 {
-                let mid = if split { ModuleId(i) } else { ModuleId(0) };
-                let tag = bstd::mem::format_in!(frame, "item_{i:02}");
-                items.push(ItemSpec {
-                    item_id: ItemId(i),
-                    module_id: mid,
-                    head_name: Some(sig_name(tag.as_str())),
-                    is_entry_root: i == 0,
-                    is_soundness_root: false,
-                    fail_closed_mod: false,
-                });
-            }
+                for i in 0u32..20u32 {
+                    let mid = if split { ModuleId(i) } else { ModuleId(0) };
+                    let tag = bstd::mem::format_in!(frame, "item_{i:02}");
+                    items.push(ItemSpec {
+                        item_id: ItemId(i),
+                        module_id: mid,
+                        head_name: Some(sig_name(tag.as_str())),
+                        is_entry_root: i == 0,
+                        is_soundness_root: false,
+                        fail_closed_mod: false,
+                    });
+                }
 
-            LazyModuleGraph::build(
-                modules.as_slice(),
-                items.as_slice(),
-                &[],
-                item_edges,
-                frame,
-            )
+                LazyModuleGraph::build(
+                    modules.as_slice(),
+                    items.as_slice(),
+                    &[],
+                    item_edges,
+                    frame,
+                )
+            }
         }
 
         fn build_streaming_from_plan<'f>(
             plan: &DemandPlan<'_>,
             item_edges: &[ItemEdge],
             frame: &'f Frame,
-        ) -> (Vec<WorkUnit, &'f Frame>, Vec<WorkEdge, &'f Frame>) {
-            let mut units = Vec::new_in(frame);
-            let mut edges = Vec::new_in(frame);
-            for (idx, &pulled) in plan.pulled_items.iter().enumerate() {
-                if !pulled {
-                    continue;
+        ) -> StreamingCoordinator<&'f Frame> {
+            with alloc = frame.arena().alloc() {
+                let mut units = scratch(frame, 0).expect("frame scratch");
+                let mut edges = scratch(frame, 0).expect("frame scratch");
+                for (idx, &pulled) in plan.pulled_items.iter().enumerate() {
+                    if !pulled {
+                        continue;
+                    }
+                    let i = u32::try_from(idx).expect("small");
+                    let w = 10 + (i % 5) * 3;
+                    let base = i * 3;
+                    units.push(WorkUnit { id: WorkUnitId(base), stage: StreamStage::Names, item_id: ItemId(i), weight: w });
+                    units.push(WorkUnit { id: WorkUnitId(base + 1), stage: StreamStage::Heads, item_id: ItemId(i), weight: w });
+                    units.push(WorkUnit { id: WorkUnitId(base + 2), stage: StreamStage::Bodies, item_id: ItemId(i), weight: w * 2 });
+                    edges.push(WorkEdge { from: WorkUnitId(base), to: WorkUnitId(base + 1) });
+                    edges.push(WorkEdge { from: WorkUnitId(base + 1), to: WorkUnitId(base + 2) });
                 }
-                let i = u32::try_from(idx).expect("small");
-                let w = 10 + (i % 5) * 3;
-                let base = i * 3;
-                units.push(WorkUnit { id: WorkUnitId(base), stage: StreamStage::Names, item_id: ItemId(i), weight: w });
-                units.push(WorkUnit { id: WorkUnitId(base + 1), stage: StreamStage::Heads, item_id: ItemId(i), weight: w });
-                units.push(WorkUnit { id: WorkUnitId(base + 2), stage: StreamStage::Bodies, item_id: ItemId(i), weight: w * 2 });
-                edges.push(WorkEdge { from: WorkUnitId(base), to: WorkUnitId(base + 1) });
-                edges.push(WorkEdge { from: WorkUnitId(base + 1), to: WorkUnitId(base + 2) });
-            }
-            for e in item_edges.iter() {
-                let from_idx = usize::try_from(e.from.0).expect("idx");
-                let to_idx = usize::try_from(e.to.0).expect("idx");
-                if plan.pulled_items[from_idx] && plan.pulled_items[to_idx] {
-                    edges.push(WorkEdge {
-                        from: WorkUnitId(e.to.0 * 3 + 1),
-                        to: WorkUnitId(e.from.0 * 3 + 2),
-                    });
+                for e in item_edges.iter() {
+                    let from_idx = usize::try_from(e.from.0).expect("idx");
+                    let to_idx = usize::try_from(e.to.0).expect("idx");
+                    if plan.pulled_items[from_idx] && plan.pulled_items[to_idx] {
+                        edges.push(WorkEdge {
+                            from: WorkUnitId(e.to.0 * 3 + 1),
+                            to: WorkUnitId(e.from.0 * 3 + 2),
+                        });
+                    }
                 }
+                StreamingCoordinator::new(units.as_slice(), edges.as_slice(), frame).expect("acyclic")
             }
-            (units, edges)
         }
 
         let mega_graph = build_graph(false, &item_edges, &frame);
@@ -3395,18 +3507,16 @@ mod tests {
         assert_eq!(mega_cone.as_slice(), &[ItemId(0), ItemId(3), ItemId(7)]);
         assert_eq!(mega_cone.as_slice(), split_cone.as_slice());
 
-        let (mega_units, mega_edges) = build_streaming_from_plan(&mega_plan, &item_edges, &frame);
-        let (split_units, split_edges) = build_streaming_from_plan(&split_plan, &item_edges, &frame);
+        let mega_coord = build_streaming_from_plan(&mega_plan, &item_edges, &frame);
+        let split_coord = build_streaming_from_plan(&split_plan, &item_edges, &frame);
 
         fn sim_run<'f>(
-            units: &[WorkUnit],
-            edges: &[WorkEdge],
+            mut coord: StreamingCoordinator<&'f Frame>,
             frame: &'f Frame,
-        ) -> (u64, u64, Vec<(ItemId, StreamStage), &'f Frame>) {
-            let mut coord = StreamingCoordinator::new(units, edges, frame).expect("acyclic");
+            order: &mut cap::Vec<(ItemId, StreamStage)>,
+        ) -> (u64, u64) {
             let span = coord.critical_path_span();
             let mut slots: [Option<(WorkUnitId, u64, u64)>; 4] = [None; 4];
-            let mut order: Vec<(ItemId, StreamStage), &'f Frame> = Vec::new_in(frame);
             let mut woken: Vec<WorkUnitId, &Frame> = Vec::new_in(frame);
             let mut now = 0u64;
             while !coord.is_done() {
@@ -3416,7 +3526,7 @@ mod tests {
                     }
                     if let Some(uid) = coord.pop_next(now) {
                         let u = *coord.unit(uid).expect("unit");
-                        order.push((u.item_id, u.stage));
+                        with alloc = frame.arena().alloc() { order.push((u.item_id, u.stage)); }
                         let dur = u64::from(u.weight) * 1_000_000;
                         *slot = Some((uid, dur, now + dur));
                     }
@@ -3431,11 +3541,13 @@ mod tests {
                     }
                 }
             }
-            (span, coord.metrics().wall_ns, order)
+            (span, coord.metrics().wall_ns)
         }
 
-        let (mega_span, mega_wall, mega_order) = sim_run(mega_units.as_slice(), mega_edges.as_slice(), &frame);
-        let (split_span, split_wall, split_order) = sim_run(split_units.as_slice(), split_edges.as_slice(), &frame);
+        let mut mega_order = scratch(&frame, 0).expect("frame scratch");
+        let mut split_order = scratch(&frame, 0).expect("frame scratch");
+        let (mega_span, mega_wall) = sim_run(mega_coord, &frame, &mut mega_order);
+        let (split_span, split_wall) = sim_run(split_coord, &frame, &mut split_order);
         assert_eq!(mega_span, split_span);
         assert_eq!(mega_wall, split_wall);
         assert_eq!(mega_order.as_slice(), split_order.as_slice());

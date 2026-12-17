@@ -413,8 +413,8 @@ impl<'a> VerifiedCoff<'a> {
         let headers_end = section_table_offset + section_table_bytes;
 
         // Verify symbol table & string table bounds.
-        let sym_table_offset = usize::try_from(sym_ptr).map_err(|_| CoffError::Truncated { at: 8 })?;
-        let sym_count_usize = usize::try_from(sym_count).map_err(|_| CoffError::Truncated { at: 12 })?;
+        let sym_table_offset = u32_to_usize(sym_ptr).ok_or(CoffError::Truncated { at: 8 })?;
+        let sym_count_usize = u32_to_usize(sym_count).ok_or(CoffError::Truncated { at: 12 })?;
         if sym_count > 0 && sym_ptr == 0 {
             return Err(CoffError::Malformed { what: "number_of_symbols > 0 with pointer_to_symbol_table == 0", at: 8 });
         }
@@ -438,7 +438,7 @@ impl<'a> VerifiedCoff<'a> {
                 if st_len_u32 < 4 {
                     return Err(CoffError::Malformed { what: "coff string table length < 4", at: at32(st_off) });
                 }
-                let st_len = usize::try_from(st_len_u32).map_err(|_| CoffError::Truncated { at: at32(st_off) })?;
+                let st_len = u32_to_usize(st_len_u32).ok_or(CoffError::Truncated { at: at32(st_off) })?;
                 (st_off, st_len)
             }
         };
@@ -465,7 +465,7 @@ impl<'a> VerifiedCoff<'a> {
                 verify_strtab_offset(terminated, off, at32(at))?;
             }
             let sec_num = i16::from_le_bytes(u16_at(bytes, at + 12)?.to_le_bytes());
-            let _ = decode_section_number(sec_num, raw_sec_count, at32(at + 12))?;
+            decode_section_number(sec_num, raw_sec_count, at32(at + 12))?;
             let aux_count = usize::from(*bytes.get(at + 17).ok_or(CoffError::Truncated { at: at32(at) })?);
             let next_i = sym_i
                 .checked_add(1)
@@ -481,8 +481,10 @@ impl<'a> VerifiedCoff<'a> {
                 let boundary = (sym_i / stride + 1) * stride;
                 if boundary < next_i {
                     let slot = primary_offsets.get_mut(boundary / stride).ok_or(CoffError::Truncated { at: at32(at) })?;
-                    *slot = u8::try_from(next_i - boundary)
-                        .map_err(|_| CoffError::Malformed { what: "auxiliary run overflow", at: at32(at + 17) })?;
+                    let Ok(run) = u8::try_from(next_i - boundary) else {
+                        return Err(CoffError::Malformed { what: "auxiliary run overflow", at: at32(at + 17) });
+                    };
+                    *slot = run;
                 }
             }
             sym_i = next_i;
@@ -516,8 +518,8 @@ impl<'a> VerifiedCoff<'a> {
                 return Err(CoffError::Malformed { what: "missing raw section data", at: at32(sh_at + 20) });
             }
             if !is_bss && ptr_to_raw != 0 {
-                let raw_off = usize::try_from(ptr_to_raw).map_err(|_| CoffError::Truncated { at: at32(sh_at + 20) })?;
-                let raw_len = usize::try_from(size_of_raw).map_err(|_| CoffError::Truncated { at: at32(sh_at + 16) })?;
+                let raw_off = u32_to_usize(ptr_to_raw).ok_or(CoffError::Truncated { at: at32(sh_at + 20) })?;
+                let raw_len = u32_to_usize(size_of_raw).ok_or(CoffError::Truncated { at: at32(sh_at + 16) })?;
                 if raw_len != 0 && raw_off < headers_end {
                     return Err(CoffError::Malformed { what: "section data overlaps headers", at: at32(sh_at + 20) });
                 }
@@ -526,7 +528,7 @@ impl<'a> VerifiedCoff<'a> {
 
             // Extended relocation count (`IMAGE_SCN_LNK_NRELOC_OVFL`) handling.
             let has_ovfl = (scn_chars & IMAGE_SCN_LNK_NRELOC_OVFL) != 0;
-            let base_off = usize::try_from(ptr_to_relocs).map_err(|_| CoffError::Truncated { at: at32(sh_at + 24) })?;
+            let base_off = u32_to_usize(ptr_to_relocs).ok_or(CoffError::Truncated { at: at32(sh_at + 24) })?;
             if num_relocs_u16 != 0 && base_off < headers_end {
                 return Err(CoffError::Malformed { what: "missing relocation table or overlaps headers", at: at32(sh_at + 24) });
             }
@@ -552,7 +554,7 @@ impl<'a> VerifiedCoff<'a> {
                         at: at32(base_off),
                     });
                 }
-                let total_usize = usize::try_from(total_entries).map_err(|_| CoffError::Truncated { at: at32(base_off) })?;
+                let total_usize = u32_to_usize(total_entries).ok_or(CoffError::Truncated { at: at32(base_off) })?;
                 let total_bytes = total_usize
                     .checked_mul(COFF_RELOC_LEN)
                     .ok_or(CoffError::Truncated { at: at32(base_off) })?;
@@ -568,7 +570,7 @@ impl<'a> VerifiedCoff<'a> {
                 (0, 0)
             };
 
-            let reloc_count_usize = usize::try_from(reloc_count).map_err(|_| CoffError::Truncated { at: at32(sh_at + 32) })?;
+            let reloc_count_usize = u32_to_usize(reloc_count).ok_or(CoffError::Truncated { at: at32(sh_at + 32) })?;
             // Aliasing the same table across many section headers must not
             // multiply verification work beyond the total number of records.
             remaining_relocs = remaining_relocs.checked_sub(reloc_count_usize)
@@ -591,7 +593,7 @@ impl<'a> VerifiedCoff<'a> {
                         at: at32(r_at + 4),
                     });
                 }
-                let r_sym_usize = usize::try_from(r_sym).map_err(|_| CoffError::Truncated { at: at32(r_at + 4) })?;
+                let r_sym_usize = u32_to_usize(r_sym).ok_or(CoffError::Truncated { at: at32(r_at + 4) })?;
                 let primary = if bitmap {
                     let mask = primary_offsets.get(r_sym_usize >> 3).ok_or(CoffError::Truncated { at: at32(r_at) })?;
                     *mask & (1u8 << (r_sym_usize & 7)) != 0
@@ -1031,7 +1033,7 @@ impl<'a> VerifiedShortImport<'a> {
             _ => return Err(CoffError::Malformed { what: "invalid short import ImportNameType", at: 18 }),
         };
 
-        let payload_len = usize::try_from(size_of_data).map_err(|_| CoffError::Truncated { at: 12 })?;
+        let payload_len = u32_to_usize(size_of_data).ok_or(CoffError::Truncated { at: 12 })?;
         let payload = checked_range(bytes, IMPORT_OBJECT_HDR_LEN, payload_len, 12)?;
         if bytes.len() != IMPORT_OBJECT_HDR_LEN + payload.len() {
             return Err(CoffError::Malformed { what: "bytes after short import payload", at: 12 });
@@ -1301,7 +1303,7 @@ pub fn apply_relocation(
         return Ok(());
     }
     let at_u32 = reloc.virtual_address;
-    let at = usize::try_from(at_u32).map_err(|_| CoffError::RelocOutOfRange { at: at_u32 })?;
+    let at = u32_to_usize(at_u32).ok_or(CoffError::RelocOutOfRange { at: at_u32 })?;
     let out_of_range = CoffError::RelocOutOfRange { at: at_u32 };
     let patch = section_bytes.get_mut(at..).ok_or(out_of_range)?;
     let overflow = CoffError::RelocOverflow { at: at_u32 };
@@ -1326,7 +1328,7 @@ pub fn apply_relocation(
             } else {
                 effective_va(addend)?
             };
-            let val = u32::try_from(value).map_err(|_| overflow)?;
+            let Ok(val) = u32::try_from(value) else { return Err(overflow) };
             *field = val.to_le_bytes();
             Ok(())
         }
@@ -1354,7 +1356,7 @@ pub fn apply_relocation(
                 .checked_add(4 + extra)
                 .ok_or(CoffError::RelocOverflow { at: at_u32 })?;
             let delta = i128::from(effective_va(i64::from(existing))?) - i128::from(next_ip);
-            let val = i32::try_from(delta).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(val) = i32::try_from(delta) else { return Err(overflow) };
             *field = val.to_le_bytes();
             Ok(())
         }
@@ -1384,7 +1386,7 @@ pub fn apply_relocation(
             if imm26 < min_val || imm26 > max_val {
                 return Err(CoffError::RelocOverflow { at: at_u32 });
             }
-            let imm26_i32 = i32::try_from(imm26).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(imm26_i32) = i32::try_from(imm26) else { return Err(overflow) };
             let encoded = (insn & 0xFC00_0000) | (i32_to_u32_bits(imm26_i32) & 0x03FF_FFFF);
             *field = encoded.to_le_bytes();
             Ok(())
@@ -1406,7 +1408,7 @@ pub fn apply_relocation(
             if imm19 < min_val || imm19 > max_val {
                 return Err(CoffError::RelocOverflow { at: at_u32 });
             }
-            let imm19_i32 = i32::try_from(imm19).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(imm19_i32) = i32::try_from(imm19) else { return Err(overflow) };
             let bits = (i32_to_u32_bits(imm19_i32) & 0x0007_FFFF) << 5;
             let encoded = (insn & !(0x0007_FFFF << 5)) | bits;
             *field = encoded.to_le_bytes();
@@ -1429,7 +1431,7 @@ pub fn apply_relocation(
             if imm14 < min_val || imm14 > max_val {
                 return Err(CoffError::RelocOverflow { at: at_u32 });
             }
-            let imm14_i32 = i32::try_from(imm14).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(imm14_i32) = i32::try_from(imm14) else { return Err(overflow) };
             let bits = (i32_to_u32_bits(imm14_i32) & 0x3FFF) << 5;
             let encoded = (insn & !(0x3FFF << 5)) | bits;
             *field = encoded.to_le_bytes();
@@ -1453,7 +1455,7 @@ pub fn apply_relocation(
             if page_delta < min_val || page_delta > max_val {
                 return Err(CoffError::RelocOverflow { at: at_u32 });
             }
-            let delta_i32 = i32::try_from(page_delta).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(delta_i32) = i32::try_from(page_delta) else { return Err(overflow) };
             let bits = i32_to_u32_bits(delta_i32);
             let new_lo = (bits & 0x3) << 29;
             let new_hi = ((bits >> 2) & 0x0007_FFFF) << 5;
@@ -1476,7 +1478,7 @@ pub fn apply_relocation(
             if delta < min_val || delta > max_val {
                 return Err(CoffError::RelocOverflow { at: at_u32 });
             }
-            let delta_i32 = i32::try_from(delta).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(delta_i32) = i32::try_from(delta) else { return Err(overflow) };
             let bits = i32_to_u32_bits(delta_i32);
             let new_lo = (bits & 0x3) << 29;
             let new_hi = ((bits >> 2) & 0x0007_FFFF) << 5;
@@ -1495,7 +1497,7 @@ pub fn apply_relocation(
             }
             let existing_imm = u64::from((insn >> 10) & 0xFFF);
             let page_off = target.va.checked_add(existing_imm).ok_or(overflow)? & 0xFFF;
-            let imm12 = u32::try_from(page_off).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(imm12) = u32::try_from(page_off) else { return Err(overflow) };
             let encoded = (insn & !(0xFFF << 10)) | (imm12 << 10);
             *field = encoded.to_le_bytes();
             Ok(())
@@ -1514,8 +1516,7 @@ pub fn apply_relocation(
             if (page_off & align_mask) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let scaled = u32::try_from((page_off >> scale) & 0xFFF)
-                .map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let Ok(scaled) = u32::try_from((page_off >> scale) & 0xFFF) else { return Err(overflow) };
             let encoded = (insn & !(0xFFF << 10)) | (scaled << 10);
             *field = encoded.to_le_bytes();
             Ok(())
@@ -1616,7 +1617,7 @@ fn verify_strtab_offset(terminated: usize, offset: u32, field_at: u32) -> Result
     if offset < 4 {
         return Err(CoffError::Malformed { what: "coff string table offset < 4", at: field_at });
     }
-    let off = usize::try_from(offset).map_err(|_| CoffError::Malformed { what: "coff string table offset out of bounds", at: field_at })?;
+    let off = u32_to_usize(offset).ok_or(CoffError::Malformed { what: "coff string table offset out of bounds", at: field_at })?;
     if off >= terminated {
         return Err(CoffError::Malformed { what: "missing or unterminated COFF string", at: field_at });
     }

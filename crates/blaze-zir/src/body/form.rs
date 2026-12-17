@@ -2198,7 +2198,7 @@ impl Pat {
                 P::InferredVariant { name: NameIdx(n.a), kind }
             }
             18 => {
-                let hashes = u8::try_from(n.flags).map_err(|_| err)?;
+                let Ok(hashes) = u8::try_from(n.flags) else { return Err(err) };
                 P::Regex { pattern: NameIdx(n.a), hashes }
             }
             _ => return Err(err),
@@ -2582,6 +2582,7 @@ impl Param {
     pub fn decode(n: Node) -> Result<Param, BadRow> {
         check_tag!(n, ROW_PARAM, "params");
         let is_using = n.flags & (1 << 5) != 0;
+        let Ok(flags) = u8::try_from(n.flags >> 7) else { return Err(bad("params", n.tag)) };
         Ok(Param {
             pat: unopt(n.a).map(PatId),
             ty: unopt(n.b).map(TypeId),
@@ -2600,7 +2601,7 @@ impl Param {
             using_name: if is_using { unopt(n.f).map(NameIdx) } else { None },
             using_mut: n.flags & (1 << 6) != 0,
             view: if is_using { None } else { unopt(n.f).map(RowIdx) },
-            flags: ParamFlags(u8::try_from(n.flags >> 7).map_err(|_| bad("params", n.tag))?),
+            flags: ParamFlags(flags),
         })
     }
 }
@@ -3040,8 +3041,9 @@ impl LocalItem {
         if n.tag != ROW_LOCAL_ITEM && n.tag != ROW_ASSOC {
             return Err(bad("local items", n.tag));
         }
+        let Ok(syntax) = u16::try_from(n.e) else { return Err(bad("local items", n.tag)) };
         Ok(LocalItem {
-            syntax: u16::try_from(n.e).map_err(|_| bad("local items", n.tag))?,
+            syntax,
             name: unopt(n.a).map(NameIdx),
             range: BodyRange::new(Range::new(n.b, n.c), lens),
             scope: unopt(n.d).map(ScopeId),

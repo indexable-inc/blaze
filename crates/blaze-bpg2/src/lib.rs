@@ -762,10 +762,12 @@ impl Bpg2Profile {
         if version != BPG2_VERSION {
             return Err(Bpg2Error::BadVersion(version));
         }
-        let n_br: usize = usize::try_from(read_u32_le(bytes, 8).ok_or(Bpg2Error::TooShort)?)
-            .map_err(|_| Bpg2Error::LengthMismatch)?;
-        let n_val: usize = usize::try_from(read_u32_le(bytes, 12).ok_or(Bpg2Error::TooShort)?)
-            .map_err(|_| Bpg2Error::LengthMismatch)?;
+        let Ok(n_br) = usize::try_from(read_u32_le(bytes, 8).ok_or(Bpg2Error::TooShort)?) else {
+            return Err(Bpg2Error::LengthMismatch);
+        };
+        let Ok(n_val) = usize::try_from(read_u32_le(bytes, 12).ok_or(Bpg2Error::TooShort)?) else {
+            return Err(Bpg2Error::LengthMismatch);
+        };
 
         let expected = record_len(n_br, n_val).ok_or(Bpg2Error::LengthMismatch)?;
         if bytes.len() != expected {
@@ -893,7 +895,7 @@ mod tests {
             alloc,
         );
         let prof: LinearGuard<Bpg2Profile, _> = LinearGuard::new(profile, |p| p.drop_with(alloc));
-        let bytes: blaze_own::Vec<u8, Alloc<'_>> = prof.encode_bytes(alloc);
+        let mut bytes = prof.encode_bytes(alloc);
         let decoded: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
             Bpg2Profile::decode_bytes(&bytes, alloc).expect("valid BPG2 decodes"),
             |p| p.drop_with(alloc),
@@ -915,22 +917,20 @@ mod tests {
         assert!(hints.get(1).is_some_and(|e| !e.should_specialize(DEFAULT_VALUE_SPEC_PERMILLE)));
 
         // Corruption rejection: flipping any payload or digest byte fails BLAKE3 verification.
-        let mut tampered: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
-        tampered.extend_from_slice(&bytes);
-        *tampered.get_mut(20).expect("payload byte") ^= 0x01;
+        *bytes.get_mut(20).expect("payload byte") ^= 0x01;
         assert_eq!(
-            Bpg2Profile::decode_bytes(&tampered, alloc).unwrap_err(),
+            Bpg2Profile::decode_bytes(&bytes, alloc).unwrap_err(),
             Bpg2Error::BadDigest
         );
 
         // Bad magic & truncation checks.
-        let mut bad_magic: blaze_own::Vec<u8, Alloc<'_>> = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
-        bad_magic.extend_from_slice(&bytes);
-        *bad_magic.get_mut(3).expect("magic byte") = b'1';
+        *bytes.get_mut(20).expect("payload byte") ^= 0x01;
+        *bytes.get_mut(3).expect("magic byte") = b'1';
         assert_eq!(
-            Bpg2Profile::decode_bytes(&bad_magic, alloc).unwrap_err(),
+            Bpg2Profile::decode_bytes(&bytes, alloc).unwrap_err(),
             Bpg2Error::BadMagic
         );
+        *bytes.get_mut(3).expect("magic byte") = b'2';
         assert_eq!(
             Bpg2Profile::decode_bytes(bytes.get(..10).expect("short prefix"), alloc).unwrap_err(),
             Bpg2Error::TooShort

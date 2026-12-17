@@ -209,6 +209,7 @@
     "H270 retained the public ExpandedFileItemFors::Expanded(cap::Box<ExpandedItemForSlab>) and DropWith<Alloc> API used by blaze-ladder. Teardown frees the box via into_inner and guards both payload fields. This still requires the original live allocator for the box, source and ZIR columns. Enforcing that requirement by type needs a coordinated change to returned owners and callers (blaze-own H245).",
     "H270 source-only Stage-0 sweep found none of the listed method traps. Replaced each_ref and direct core::mem::offset_of uses. The external blaze-format-core record and field macros still depend on offset_of. No compilation or tests were run.",
     "H299 static review checked 329 syntax mappings across nine tables against the original discriminants. Shared the table builder, kept scratch reservation before expansion publication and checked allocator-backed teardown through LinearGuard. No compilation or tests. The two cross-crate P2 requests remain open.",
-    "H336 zero-production-as-cast sweep across crates/blaze-zir/src/** for blaze::blaze_edition_as_cast = Deny. Static review covered wire discriminants, syntax tables and record offsets. Test-only casts are outside the sweep."
+    "H336 zero-production-as-cast sweep across crates/blaze-zir/src/** for blaze::blaze_edition_as_cast = Deny. Static review covered wire discriminants, syntax tables and record offsets. Test-only casts are outside the sweep.",
+    "H344 static audit. Used cap::BrandedVec for guarded comptime buffers. Replaced wildcard error mappings across lowering, expansion, body decoding, outlining and record validation. Whole-file outline refusal now records a lexer diagnostic. Both cross-crate P2 requests remain open. No compilation or tests."
   ]
 }

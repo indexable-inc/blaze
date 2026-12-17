@@ -368,6 +368,13 @@ pub enum TextAt {
     Row(BadRow),
 }
 
+// The view reports the offending input range or column. UTF-8 offsets would
+// be relative to the selected slice, not to the source of the body.
+fn expansion_utf8(bytes: &[u8], malformed: TextAt) -> Result<&str, TextAt> {
+    let Ok(text) = core::str::from_utf8(bytes) else { return Err(malformed) };
+    Ok(text)
+}
+
 impl From<BadRow> for TextAt {
     fn from(b: BadRow) -> TextAt {
         TextAt::Row(b)
@@ -436,8 +443,7 @@ impl<'b> ZirBodyView<'b> {
         let Some(end) = self.head_opt(head::FN_TEXT_PREFIX) else {
             return Ok(None);
         };
-        let offset = usize::try_from(end)
-            .map_err(|_| TextAt::Malformed(self.range(Range::new(0, end))))?;
+        let offset = crate::wide(end);
         if self.item.as_bytes().get(offset) != Some(&delimiter) {
             return Err(TextAt::Malformed(self.range(Range::new(0, end))));
         }
@@ -464,14 +470,14 @@ impl<'b> ZirBodyView<'b> {
             return Err(malformed);
         }
         if r.end <= item {
-            let start = usize::try_from(r.start).map_err(|_| malformed)?;
-            let end = usize::try_from(r.end).map_err(|_| malformed)?;
+            let start = crate::wide(r.start);
+            let end = crate::wide(r.end);
             return self.item.get(start..end).ok_or(malformed);
         }
-        let start = usize::try_from(r.start.checked_sub(item).ok_or(malformed)?).map_err(|_| malformed)?;
-        let end = usize::try_from(r.end - item).map_err(|_| malformed)?;
+        let start = crate::wide(r.start.checked_sub(item).ok_or(malformed)?);
+        let end = crate::wide(r.end - item);
         let bytes = self.expanded.get(start..end).ok_or(malformed)?;
-        core::str::from_utf8(bytes).map_err(|_| malformed)
+        expansion_utf8(bytes, malformed)
     }
 
     /// `r` as a range of the item's text; `None` inside an expansion, which has no position
@@ -671,7 +677,7 @@ impl<'b> ZirBodyView<'b> {
             return Ok(None);
         }
         let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
-        let exp_str = core::str::from_utf8(self.expanded).map_err(|_| bad)?;
+        let exp_str = expansion_utf8(self.expanded, bad)?;
         let item_len = self.lens.item_len;
         let first = self.mark_starts.partition_point(|&s| s < item_len);
         if first == self.mark_starts.len() { return Ok(None); }
@@ -690,8 +696,7 @@ impl<'b> ZirBodyView<'b> {
 
     /// The concatenated UTF-8 text of all expansions appended to this view.
     pub fn expanded_text(&self) -> Result<&'b str, TextAt> {
-        core::str::from_utf8(self.expanded)
-            .map_err(|_| TextAt::Row(BadRow { column: "expanded", tag: u16::MAX }))
+        expansion_utf8(self.expanded, TextAt::Row(BadRow { column: "expanded", tag: u16::MAX }))
     }
 
     /// The range of the row at `i` of the `rows` column (a list's `start + k`).
@@ -809,13 +814,13 @@ impl<'b> ZirBodyView<'b> {
 
 fn at<T: Copy>(column: &'static str, all: &[T], i: u32) -> Result<T, BadRow> {
     let bad = BadRow { column, tag: u16::MAX };
-    all.get(usize::try_from(i).map_err(|_| bad)?).copied().ok_or(bad)
+    all.get(crate::wide(i)).copied().ok_or(bad)
 }
 
 fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], BadRow> {
     let bad = BadRow { column, tag: u16::MAX };
-    let start = usize::try_from(l.start).map_err(|_| bad)?;
-    let len = usize::try_from(l.len).map_err(|_| bad)?;
+    let start = crate::wide(l.start);
+    let len = crate::wide(l.len);
     let end = start.checked_add(len).ok_or(bad)?;
     all.get(start..end).ok_or(bad)
 }
@@ -928,14 +933,14 @@ impl<'b> ZirBodyView<'b> {
     /// [`crate::body::scope_origin::CallAt::Expansion`] is of this text.
     pub fn expansion_text(&self, j: u32) -> Result<&'b str, TextAt> {
         let bad = TextAt::Row(BadRow { column: "expansion_starts", tag: u16::MAX });
-        let index = usize::try_from(j).map_err(|_| bad)?;
-        let start = usize::try_from(*self.expansion_starts.get(index).ok_or(bad)?).map_err(|_| bad)?;
+        let index = crate::wide(j);
+        let start = crate::wide(*self.expansion_starts.get(index).ok_or(bad)?);
         let end = match self.expansion_starts.get(index.checked_add(1).ok_or(bad)?) {
-            Some(&end) => usize::try_from(end).map_err(|_| bad)?,
+            Some(&end) => crate::wide(end),
             None => self.expanded.len(),
         };
         let bytes = self.expanded.get(start..end).ok_or(bad)?;
-        core::str::from_utf8(bytes).map_err(|_| bad)
+        expansion_utf8(bytes, bad)
     }
 
     /// Where the call that made expansion `j` stands: in the item's own text, or in the text of

@@ -477,7 +477,8 @@ fn placeholder(
         *next = next.saturating_add(1);
         positional(k)?
     } else if arg.bytes().all(|d| d.is_ascii_digit()) {
-        let k = arg.parse::<u32>().map_err(|_| Refusal::Rule(AsmRule::NoSuchPositional, at))?;
+        // A nonempty decimal can fail to parse only by exceeding every positional index.
+        let Ok(k) = arg.parse::<u32>() else { return Err(Refusal::Rule(AsmRule::NoSuchPositional, at)) };
         positional(k)?
     } else if is_ident(arg) {
         let hash = Name::of(arg.strip_prefix("r#").unwrap_or(arg)).0;
@@ -527,7 +528,7 @@ fn template_pieces(
 ) -> Result<(), Refusal> using alloc: Alloc<'_> {
     let malformed = Refusal::Rule(AsmRule::Malformed, Range::new(at, at));
     let offset = |i: usize| {
-        let delta = u32::try_from(i).map_err(|_| malformed)?;
+        let Ok(delta) = u32::try_from(i) else { return Err(malformed) };
         at.checked_add(delta).ok_or(malformed)
     };
     let limit = offset(s.len())?;
@@ -577,7 +578,7 @@ fn template_pieces(
                 let place = Range::new(abs(i)?, end(j + 1)?);
                 let inner = s.get(after..j).ok_or(malformed)?;
                 let (index, modifier) = placeholder(inner, place, named, npos, next)?;
-                let slot = usize::try_from(index).map_err(|_| malformed)?;
+                let slot = crate::wide(index);
                 *used.get_mut(slot).ok_or(malformed)? = true;
                 let piece = AsmPiece::Operand { index, modifier, at: BodyRange::building(place) };
                 pieces.push((piece.encode(), place));
@@ -909,7 +910,8 @@ impl Machine<'_, '_, '_, '_> {
         let mut kept_outputs = false;
         let mut labels = false;
         for (i, &(node, range)) in operands.iter().enumerate() {
-            let op = AsmOperand::decode(node).map_err(|_| Refusal::Rule(AsmRule::Malformed, range))?;
+            let malformed = Refusal::Rule(AsmRule::Malformed, range);
+            let Ok(op) = AsmOperand::decode(node) else { return Err(malformed) };
             if naked && !matches!(op.kind, AsmKind::Sym | AsmKind::Const) {
                 return Err(Refusal::Rule(AsmRule::NakedOperand, range));
             }
@@ -919,10 +921,9 @@ impl Machine<'_, '_, '_, '_> {
                     if explicit {
                         return Err(Refusal::Rule(AsmRule::NamedExplicitRegister, range));
                     }
-                    let malformed = Refusal::Rule(AsmRule::Malformed, range);
-                    let name = usize::try_from(n.0).map_err(|_| malformed)?;
+                    let name = crate::wide(n.0);
                     let hash = *self.out.buffers.0.names.get(name).ok_or(malformed)?;
-                    let index = u32::try_from(i).map_err(|_| Refusal::Rule(AsmRule::Malformed, range))?;
+                    let Ok(index) = u32::try_from(i) else { return Err(malformed) };
                     if named.insert(hash, index).is_some() {
                         return Err(Refusal::Rule(AsmRule::DuplicateName, range));
                     }
@@ -933,7 +934,7 @@ impl Machine<'_, '_, '_, '_> {
                     if past_positional {
                         return Err(Refusal::Rule(AsmRule::PositionalAfterNamed, range));
                     }
-                    npos = npos.checked_add(1).ok_or(Refusal::Rule(AsmRule::Malformed, range))?;
+                    npos = npos.checked_add(1).ok_or(malformed)?;
                 }
             }
             // An explicit register is used by its name in the text, never by a placeholder.
@@ -948,10 +949,9 @@ impl Machine<'_, '_, '_, '_> {
                     AsmKind::In | AsmKind::Out | AsmKind::LateOut | AsmKind::Const
                     | AsmKind::Label | AsmKind::Sym => op.expr,
                 };
-                let malformed = Refusal::Rule(AsmRule::Malformed, range);
-                let index = usize::try_from(place.0).map_err(|_| malformed)?;
+                let index = crate::wide(place.0);
                 let node = *self.out.buffers.0.exprs.get(index).ok_or(malformed)?;
-                let expr = Expr::decode(node).map_err(|_| Refusal::Rule(AsmRule::Malformed, range))?;
+                let Ok(expr) = Expr::decode(node) else { return Err(malformed) };
                 if !matches!(expr, Expr::Underscore) {
                     kept_outputs = true;
                 }
@@ -997,7 +997,8 @@ impl Machine<'_, '_, '_, '_> {
                 return Err(Refusal::Rule(AsmRule::TemplateNotString, tr));
             };
             let offset = lexed.text_start(last).checked_add(cs).ok_or(malformed)?;
-            let at = tr.start.checked_add(u32::try_from(offset).map_err(|_| malformed)?).ok_or(malformed)?;
+            let Ok(offset) = u32::try_from(offset) else { return Err(malformed) };
+            let at = tr.start.checked_add(offset).ok_or(malformed)?;
             let contents = tok.get(cs..ce).ok_or(malformed)?;
             if k > 0 {
                 pieces.push((AsmPiece::Line.encode(), Range::new(at, at)));

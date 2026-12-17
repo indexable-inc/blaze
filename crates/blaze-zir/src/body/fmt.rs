@@ -179,7 +179,7 @@ impl Machine<'_, '_, '_, '_> {
         r: Range,
     ) -> Result<ExprId, Why> {
         let Some((t, tr)) = template else { return Err(Why::NonStringTemplate) };
-        let index = usize::try_from(t.0).map_err(|_| Why::NonStringTemplate)?;
+        let index = crate::wide(t.0);
         let node = *self.out.buffers.0.exprs.get(index).ok_or(Why::NonStringTemplate)?;
         if !matches!(Expr::decode(node), Ok(Expr::Lit(_))) {
             return Err(Why::NonStringTemplate);
@@ -268,13 +268,14 @@ impl Machine<'_, '_, '_, '_> {
         self.close_container(base);
         let expr = expr.ok_or(Why::NonStringTemplate)?;
         if newline {
-            let index = usize::try_from(expr.0).map_err(|_| Why::NonStringTemplate)?;
+            let index = crate::wide(expr.0);
             let node = *self.out.buffers.0.exprs.get(index).ok_or(Why::NonStringTemplate)?;
             if let Ok(Expr::FormatArgs { row }) = Expr::decode(node) {
-                let index = usize::try_from(row.0).map_err(|_| Why::NonStringTemplate)?;
+                let index = crate::wide(row.0);
                 let slot = self.out.buffers.0.rows.get_mut(index).ok_or(Why::NonStringTemplate)?;
-                let mut format = FormatArgs::decode(*slot, crate::body::view::Lens::BUILDING)
-                    .map_err(|_| Why::NonStringTemplate)?;
+                let Ok(mut format) = FormatArgs::decode(*slot, crate::body::view::Lens::BUILDING) else {
+                    return Err(Why::NonStringTemplate);
+                };
                 format.newline = true;
                 *slot = format.encode();
             }
@@ -460,9 +461,9 @@ impl Machine<'_, '_, '_, '_> {
         let mut args = vector::<(Node, Range)>(alloc);
         let mut names = guard(Map::<u64, u32>::new(), alloc);
         for &(node, range) in written {
-            let arg = FmtArg::decode(node).map_err(|_| Why::NonStringTemplate)?;
+            let Ok(arg) = FmtArg::decode(node) else { return Err(Why::NonStringTemplate) };
             if let Some(name) = arg.name {
-                let index = usize::try_from(name.0).map_err(|_| Why::NonStringTemplate)?;
+                let index = crate::wide(name.0);
                 let hash = *self.out.buffers.0.names.get(index).ok_or(Why::NonStringTemplate)?;
                 names.entry(hash).or_insert(idx(args.len()));
             }
@@ -504,7 +505,8 @@ impl Machine<'_, '_, '_, '_> {
                             match count {
                                 Count::Name(word) => {
                                     let start = offset_in(text, word).ok_or(Why::NonStringTemplate)?;
-                                    let ws = usize::try_from(start).map_err(|_| Why::TooMany)?;
+                                    // offset_in measured the byte offset in this very string.
+                                    let ws = crate::wide(start);
                                     let we = ws + word.len();
                                     self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), end(we)));
                                 }
@@ -546,7 +548,7 @@ impl Machine<'_, '_, '_, '_> {
                         }
                         current
                     } else if arg_text.bytes().all(|b| b.is_ascii_digit()) {
-                        let n = arg_text.parse::<u32>().map_err(|_| Why::TooMany)?;
+                        let Ok(n) = arg_text.parse::<u32>() else { return Err(Why::TooMany) };
                         if !positional(n) {
                             self.diag(DiagKind::FormatArgMissing, Range::new(at(i), end(close + 1)));
                         }

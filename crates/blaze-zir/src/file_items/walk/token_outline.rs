@@ -124,9 +124,9 @@ pub fn outline_token_record<'a>(
     tokens: Tokens<'_>,
     verification: parser::VerificationEnabled,
 ) -> Result<TokenOutline<'a>, TokenOutlineRefused> using alloc: Alloc<'a> {
-    let count = u32::try_from(tokens.len()).map_err(|_| {
-        TokenOutlineRefused::Steps { read: 0, tokens: u32::MAX }
-    })?;
+    let Ok(count) = u32::try_from(tokens.len()) else {
+        return Err(TokenOutlineRefused::Steps { read: 0, tokens: u32::MAX });
+    };
     let input = tokens
         .parser_tokens()
         .ok_or(TokenOutlineRefused::NotWhole { offset: tokens.offset(), tokens: count })?;
@@ -148,10 +148,8 @@ pub fn outline_token_record<'a>(
                 let parent = open.last().copied();
                 let entry = match parent.is_some_and(|p| p.list) && !is_error_entry(kind) {
                     true => {
-                        let index =
-                            u32::try_from(out.entries.len()).map_err(|_| refused)?;
-                        let attrs =
-                            u32::try_from(out.attrs.len()).map_err(|_| refused)?;
+                        let Ok(index) = u32::try_from(out.entries.len()) else { return Err(refused) };
+                        let Ok(attrs) = u32::try_from(out.attrs.len()) else { return Err(refused) };
                         out.entries.push(TokenEntry {
                             kind,
                             // An entry's direct parent is the source file or its owner's list.
@@ -195,20 +193,20 @@ pub fn outline_token_record<'a>(
             }
             let range = TokenRange::new(node.start, at);
             if let Some(index) = node.entry {
-                let ends = u32::try_from(out.entries.len()).map_err(|_| refused)?;
-                let index = usize::try_from(index).map_err(|_| refused)?;
+                let Ok(ends) = u32::try_from(out.entries.len()) else { return Err(refused) };
+                let Ok(index) = usize::try_from(index) else { return Err(refused) };
                 let entry = out.entries.get_mut(index).ok_or(refused)?;
                 entry.extent = range;
                 entry.end = ends;
             }
             // A node directly in an entry: its outer attribute, or its name.
             if let Some(owner) = open.last().and_then(|o| o.entry) {
-                let owner = usize::try_from(owner).map_err(|_| refused)?;
+                let Ok(owner) = usize::try_from(owner) else { return Err(refused) };
                 let entry = out.entries.get_mut(owner).ok_or(refused)?;
                 if node.kind == ATTR {
                     out.attrs.push(range);
-                    entry.attrs.end =
-                        u32::try_from(out.attrs.len()).map_err(|_| refused)?;
+                    let Ok(end) = u32::try_from(out.attrs.len()) else { return Err(refused) };
+                    entry.attrs.end = end;
                 } else if is_name_child(entry.kind, node.kind) && !range.is_empty() {
                     entry.name.get_or_insert(range.start);
                 }

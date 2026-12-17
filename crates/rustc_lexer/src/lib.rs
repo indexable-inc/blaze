@@ -1181,8 +1181,10 @@ impl<'a> Cursor<'a> {
         // Scan the whole literal even when the opening fence alone exceeds u32.
         // Otherwise advance_token would re-lex its body as ordinary source.
         let n_start_hashes = self.pos_within_token().saturating_sub(start_pos);
-        let delimiter_count = u32::try_from(n_start_hashes)
-            .map_err(|_| RawStrError::TooManyDelimiters { found: u32::MAX });
+        let delimiter_count = match u32::try_from(n_start_hashes) {
+            Ok(count) => Ok(count),
+            Err(_) => Err(RawStrError::TooManyDelimiters { found: u32::MAX }),
+        };
 
         // Check that string is started.
         match self.bump() {
