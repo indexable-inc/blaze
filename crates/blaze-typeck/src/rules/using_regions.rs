@@ -3259,7 +3259,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut record_owner = |region: ActiveRegion| {
             // Local ids increase in lexical nesting order. Caller regions
             // always outlive locals, regardless of when aliases were added.
-            if owner.is_none_or(|old| (!region.is_caller, region.id) > (!old.is_caller, old.id)) {
+            if owner.map_or(true, |old| (!region.is_caller, region.id) > (!old.is_caller, old.id)) {
                 owner = Some(region);
             }
         };
@@ -3300,7 +3300,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let explicit = expr_owner_region[arg.ix()].and_then(|p| active_regions.by_pat(p));
             let direct = self.peel_local_expr(arg)?.and_then(|p| active_regions.by_pat(p));
             for region in [explicit, direct].into_iter().flatten() {
-                if rty == scalar_rty || explicit.is_none_or(|r| r.id != region.id) {
+                if rty == scalar_rty || explicit.map_or(true, |r| r.id != region.id) {
                     sources.push(region_env.analysis.region_ref(region.id, scalar_rty, None));
                 }
                 record_owner(region);

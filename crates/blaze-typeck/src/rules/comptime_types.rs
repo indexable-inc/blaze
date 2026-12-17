@@ -21,8 +21,8 @@ use blaze_comptime::{
     synthesize_omit, synthesize_partial, synthesize_pick, synthesize_required,
     synthesize_soa_columns,
 };
-use blaze_own::cap::{Box as CapBox, Vec as CapVec};
-use blaze_own::{Alloc, DropWith, LinearGuard, TextHead};
+use blaze_own::cap::{Box as CapBox, BrandedVecIdx, Vec as CapVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, TextHead};
 use blaze_zir::{
     ItemIdx, ItemKind, ZirSlab, ZirView, expand_impl_for_to_slab, extract_comptime_for_blocks,
     extract_comptime_for_template_items, extract_comptime_type_alias, extract_explicit_impl_items,
@@ -254,6 +254,16 @@ pub enum ResolvedComptimeType {
     FieldType(ResolvedFieldType),
 }
 
+impl ResolvedComptimeType {
+    fn from_struct(value: ResolvedComptimeStruct) -> Result<Self, ComptimeTypeError> using alloc: Alloc<'_> {
+        let boxed = CapBox::try_new(value).map_err(|r| {
+            r.value.drop_with(alloc);
+            ComptimeTypeError::AllocFailed
+        })?;
+        Ok(Self::Struct(boxed))
+    }
+}
+
 impl fmt::Debug for ResolvedComptimeType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -267,7 +277,12 @@ impl fmt::Debug for ResolvedComptimeType {
 impl DropWith<Alloc<'_>> for ResolvedComptimeType {
     fn drop_with(self, alloc: Alloc<'_>) {
         match self {
-            Self::Struct(s) => s.drop_with_alloc_inner(alloc),
+            Self::Struct(s) => {
+                // The public result escapes the parser scope. Both the box and the
+                // ZIR slab require the caller's original allocation grant.
+                let value = with alloc = alloc { s.into_inner() };
+                value.drop_with(alloc);
+            }
             Self::KeyOfEnum(_) | Self::FieldType(_) => {}
         }
     }
@@ -711,11 +726,14 @@ impl ComptimeTypeResolver {
         edition: SyntaxEdition,
         extensions: Extensions,
     ) -> Result<ResolvedComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
-        self.eval_type_expr_inner(alias_name, expr, edition, extensions, true)
+        BrandedAlloc::scope(alloc, |cx| {
+            self.eval_type_expr_inner(cx, alias_name, expr, edition, extensions, true)
+        })
     }
 
     fn eval_type_expr_inner(
         &mut self,
+        cx: &BrandedAlloc<'_, Alloc<'_>>,
         alias_name: &str,
         expr: &str,
         edition: SyntaxEdition,
@@ -725,11 +743,8 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled(extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
-        let mut clean_buf = LinearGuard::new(
-            CapVec::<u8>::new(),
-            move |v: CapVec<u8>| with alloc = alloc { v.free() },
-        );
-        strip_rust_comments(expr, &mut clean_buf)?;
+        let mut clean_buf = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
+        strip_rust_comments(cx, expr, &mut clean_buf)?;
         let trimmed = core::str::from_utf8(clean_buf.as_slice()).unwrap_or("").trim();
         if trimmed.is_empty() {
             return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(expr) });
@@ -740,7 +755,7 @@ impl ComptimeTypeResolver {
             let key_name = parse_quoted_key(index_expr).ok_or_else(|| {
                 ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
             })?;
-            let target_ty = self.eval_nested_ty(base_expr, 1)?;
+            let target_ty = self.eval_nested_ty(cx, base_expr, 1)?;
             let field = self.eval_field_type_ty(target_ty, key_name)?;
             if record_non_struct_alias {
                 self.register_alias(alias_name, field.ty)?;
@@ -752,26 +767,20 @@ impl ComptimeTypeResolver {
         let Some((head, inner)) = split_type_app(trimmed) else {
             return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
         };
-        let mut compact_head = LinearGuard::new(
-            CapVec::<u8>::new(),
-            move |v: CapVec<u8>| with alloc = alloc { v.free() },
-        );
-        normalize_path_head(head, &mut compact_head)?;
+        let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
+        normalize_path_head(cx, head, &mut compact_head)?;
         let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
         let short = canonical_builtin_head(norm_head);
 
-        let mut args = LinearGuard::new(
-            CapVec::<&str>::new(),
-            move |v: CapVec<&str>| with alloc = alloc { v.free() },
-        );
-        split_top_level_commas(inner, &mut args)?;
+        let mut args = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+        split_top_level_commas(cx, inner, &mut args)?;
 
         match parse_builtin_head(short) {
             Some(BuiltinHead::KeyOf) => {
                 if args.len() != 1 {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
-                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
+                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
                 let resolved = self.eval_key_of_ty(target_ty)?;
                 if record_non_struct_alias {
                     self.register_alias(alias_name, resolved.ty)?;
@@ -782,7 +791,7 @@ impl ComptimeTypeResolver {
                 if args.len() != 2 {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
-                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
+                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
                 let key_name = parse_quoted_key(args.as_slice()[1]).ok_or_else(|| {
                     ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
                 })?;
@@ -802,7 +811,7 @@ impl ComptimeTypeResolver {
                         });
                     }
                 };
-                let target_ty = self.eval_nested_ty(target_expr, 1)?;
+                let target_ty = self.eval_nested_ty(cx, target_expr, 1)?;
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = synthesize_borrowed(&mut self.arena, target_ty, lifetime)?;
                 let cache_hit = self.arena.cache_hits() > hits_before;
@@ -813,11 +822,7 @@ impl ComptimeTypeResolver {
                     edition,
                     extensions,
                 )?;
-                let boxed = CapBox::try_new(resolved).map_err(|r| {
-                    r.value.drop_with(alloc);
-                    ComptimeTypeError::AllocFailed
-                })?;
-                Ok(ResolvedComptimeType::Struct(boxed))
+                ResolvedComptimeType::from_struct(resolved)
             }
             Some(BuiltinHead::BorrowedExcept) => {
                 let slice = args.as_slice();
@@ -837,12 +842,9 @@ impl ComptimeTypeResolver {
                         }
                         ("'_", slice[0], &slice[1..])
                     };
-                let target_ty = self.eval_nested_ty(target_expr, 1)?;
-                let mut keys = LinearGuard::new(
-                    CapVec::<&str>::new(),
-                    move |v: CapVec<&str>| with alloc = alloc { v.free() },
-                );
-                parse_key_args(key_args, trimmed, &mut keys)?;
+                let target_ty = self.eval_nested_ty(cx, target_expr, 1)?;
+                let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+                parse_key_args(cx, key_args, trimmed, &mut keys)?;
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = synthesize_borrowed_except(
                     &mut self.arena,
@@ -858,23 +860,16 @@ impl ComptimeTypeResolver {
                     edition,
                     extensions,
                 )?;
-                let boxed = CapBox::try_new(resolved).map_err(|r| {
-                    r.value.drop_with(alloc);
-                    ComptimeTypeError::AllocFailed
-                })?;
-                Ok(ResolvedComptimeType::Struct(boxed))
+                ResolvedComptimeType::from_struct(resolved)
             }
             Some(BuiltinHead::Pick | BuiltinHead::Omit) => {
                 let is_pick = matches!(parse_builtin_head(short), Some(BuiltinHead::Pick));
                 if args.len() < 2 {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
-                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
-                let mut keys = LinearGuard::new(
-                    CapVec::<&str>::new(),
-                    move |v: CapVec<&str>| with alloc = alloc { v.free() },
-                );
-                parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
+                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
+                let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+                parse_key_args(cx, &args.as_slice()[1..], trimmed, &mut keys)?;
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = if is_pick {
                     synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?
@@ -884,11 +879,7 @@ impl ComptimeTypeResolver {
                 let cache_hit = self.arena.cache_hits() > hits_before;
                 let resolved =
                     self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)?;
-                let boxed = CapBox::try_new(resolved).map_err(|r| {
-                    r.value.drop_with(alloc);
-                    ComptimeTypeError::AllocFailed
-                })?;
-                Ok(ResolvedComptimeType::Struct(boxed))
+                ResolvedComptimeType::from_struct(resolved)
             }
             None => {
                 let transform = self.lookup_registered_fn(norm_head).ok_or_else(|| {
@@ -897,17 +888,13 @@ impl ComptimeTypeResolver {
                 if args.len() != 1 {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
                 }
-                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
+                let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], 1)?;
                 let hits_before = self.arena.cache_hits();
                 let synth_ty = self.apply_struct_transform(transform, target_ty)?;
                 let cache_hit = self.arena.cache_hits() > hits_before;
                 let resolved =
                     self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)?;
-                let boxed = CapBox::try_new(resolved).map_err(|r| {
-                    r.value.drop_with(alloc);
-                    ComptimeTypeError::AllocFailed
-                })?;
-                Ok(ResolvedComptimeType::Struct(boxed))
+                ResolvedComptimeType::from_struct(resolved)
             }
         }
     }
@@ -917,6 +904,7 @@ impl ComptimeTypeResolver {
     /// inside `Omit<User, "password">["email"]`).
     fn eval_nested_ty(
         &mut self,
+        cx: &BrandedAlloc<'_, Alloc<'_>>,
         expr: &str,
         depth: usize,
     ) -> Result<ComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
@@ -934,23 +922,17 @@ impl ComptimeTypeResolver {
             let key_name = parse_quoted_key(index_expr).ok_or_else(|| {
                 ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
             })?;
-            let base_ty = self.eval_nested_ty(base_expr, depth + 1)?;
+            let base_ty = self.eval_nested_ty(cx, base_expr, depth + 1)?;
             return Ok(self.arena.field_type(base_ty, key_name)?);
         }
 
         if let Some((head, inner)) = split_type_app(trimmed) {
-            let mut compact_head = LinearGuard::new(
-                CapVec::<u8>::new(),
-                move |v: CapVec<u8>| with alloc = alloc { v.free() },
-            );
-            normalize_path_head(head, &mut compact_head)?;
+            let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
+            normalize_path_head(cx, head, &mut compact_head)?;
             let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
             let short = canonical_builtin_head(norm_head);
-            let mut args = LinearGuard::new(
-                CapVec::<&str>::new(),
-                move |v: CapVec<&str>| with alloc = alloc { v.free() },
-            );
-            split_top_level_commas(inner, &mut args)?;
+            let mut args = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+            split_top_level_commas(cx, inner, &mut args)?;
             return match parse_builtin_head(short) {
                 Some(BuiltinHead::KeyOf) => {
                     if args.len() != 1 {
@@ -958,7 +940,7 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     }
-                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
                     Ok(synthesize_key_of(&mut self.arena, target_ty)?)
                 }
                 Some(BuiltinHead::FieldType) => {
@@ -967,7 +949,7 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     }
-                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
                     let key_name = parse_quoted_key(args.as_slice()[1]).ok_or_else(|| {
                         ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
                     })?;
@@ -983,7 +965,7 @@ impl ComptimeTypeResolver {
                             });
                         }
                     };
-                    let target_ty = self.eval_nested_ty(target_expr, depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, target_expr, depth + 1)?;
                     Ok(synthesize_borrowed(&mut self.arena, target_ty, lifetime)?)
                 }
                 Some(BuiltinHead::BorrowedExcept) => {
@@ -1004,12 +986,9 @@ impl ComptimeTypeResolver {
                             }
                             ("'_", slice[0], &slice[1..])
                         };
-                    let target_ty = self.eval_nested_ty(target_expr, depth + 1)?;
-                    let mut keys = LinearGuard::new(
-                        CapVec::<&str>::new(),
-                        move |v: CapVec<&str>| with alloc = alloc { v.free() },
-                    );
-                    parse_key_args(key_args, trimmed, &mut keys)?;
+                    let target_ty = self.eval_nested_ty(cx, target_expr, depth + 1)?;
+                    let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+                    parse_key_args(cx, key_args, trimmed, &mut keys)?;
                     Ok(synthesize_borrowed_except(
                         &mut self.arena,
                         target_ty,
@@ -1023,12 +1002,9 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     }
-                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
-                    let mut keys = LinearGuard::new(
-                        CapVec::<&str>::new(),
-                        move |v: CapVec<&str>| with alloc = alloc { v.free() },
-                    );
-                    parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
+                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
+                    let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+                    parse_key_args(cx, &args.as_slice()[1..], trimmed, &mut keys)?;
                     Ok(synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?)
                 }
                 Some(BuiltinHead::Omit) => {
@@ -1037,12 +1013,9 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     }
-                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
-                    let mut keys = LinearGuard::new(
-                        CapVec::<&str>::new(),
-                        move |v: CapVec<&str>| with alloc = alloc { v.free() },
-                    );
-                    parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
+                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
+                    let mut keys = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+                    parse_key_args(cx, &args.as_slice()[1..], trimmed, &mut keys)?;
                     Ok(synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?)
                 }
                 None => {
@@ -1054,7 +1027,7 @@ impl ComptimeTypeResolver {
                             expr: TextHead::of(trimmed),
                         });
                     }
-                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    let target_ty = self.eval_nested_ty(cx, args.as_slice()[0], depth + 1)?;
                     self.apply_struct_transform(transform, target_ty)
                 }
             };
@@ -1070,26 +1043,22 @@ impl ComptimeTypeResolver {
     fn is_known_comptime_type_expr(&self, rhs: &str) -> Result<bool, ComptimeTypeError>
     using alloc: Alloc<'_>
     {
-        let mut clean_buf = LinearGuard::new(
-            CapVec::<u8>::new(),
-            move |v: CapVec<u8>| with alloc = alloc { v.free() },
-        );
-        strip_rust_comments(rhs, &mut clean_buf)?;
-        let trimmed = core::str::from_utf8(clean_buf.as_slice()).unwrap_or("").trim();
-        if split_indexed_access(trimmed).is_some_and(|(_, idx)| parse_quoted_key(idx).is_some()) {
-            return Ok(true);
-        }
-        let Some((head, _)) = split_type_app(trimmed) else {
-            return Ok(false);
-        };
-        let mut compact_head = LinearGuard::new(
-            CapVec::<u8>::new(),
-            move |v: CapVec<u8>| with alloc = alloc { v.free() },
-        );
-        normalize_path_head(head, &mut compact_head)?;
-        let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
-        let short = canonical_builtin_head(norm_head);
-        Ok(parse_builtin_head(short).is_some() || self.lookup_registered_fn(norm_head).is_some())
+        BrandedAlloc::scope(alloc, |cx| {
+            let mut clean_buf = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
+            strip_rust_comments(cx, rhs, &mut clean_buf)?;
+            let trimmed = core::str::from_utf8(clean_buf.as_slice()).unwrap_or("").trim();
+            if split_indexed_access(trimmed).is_some_and(|(_, idx)| parse_quoted_key(idx).is_some()) {
+                return Ok(true);
+            }
+            let Some((head, _)) = split_type_app(trimmed) else {
+                return Ok(false);
+            };
+            let mut compact_head = LinearGuard::new(BrandedVecIdx::<u8, usize>::new(), |v| v.free(cx));
+            normalize_path_head(cx, head, &mut compact_head)?;
+            let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
+            let short = canonical_builtin_head(norm_head);
+            Ok(parse_builtin_head(short).is_some() || self.lookup_registered_fn(norm_head).is_some())
+        })
     }
 
     /// Resolves any type-position comptime type alias directly from a lowered [`ZirView`],
@@ -1109,7 +1078,9 @@ impl ComptimeTypeResolver {
         if !self.is_known_comptime_type_expr(rhs)? {
             return Err(ComptimeTypeError::NotAComptimeTypeAlias { item: alias_item });
         }
-        self.eval_type_expr_inner(alias_name, rhs, view.edition, view.extensions, true)
+        BrandedAlloc::scope(alloc, |cx| {
+            self.eval_type_expr_inner(cx, alias_name, rhs, view.edition, view.extensions, true)
+        })
     }
 
     /// Resolves a concrete struct-producing comptime type alias (`type UserPatch = Partial(User);`,
@@ -1149,7 +1120,9 @@ impl ComptimeTypeResolver {
         if !self.is_known_comptime_type_expr(rhs)? {
             return Err(ComptimeTypeError::NotAComptimeTypeAlias { item: alias_item });
         }
-        match self.eval_type_expr_inner(alias_name, rhs, view.edition, view.extensions, false)? {
+        match BrandedAlloc::scope(alloc, |cx| {
+            self.eval_type_expr_inner(cx, alias_name, rhs, view.edition, view.extensions, false)
+        })? {
             ResolvedComptimeType::Struct(boxed) => Ok(boxed.into_inner()),
             ResolvedComptimeType::KeyOfEnum(_) | ResolvedComptimeType::FieldType(_) => {
                 Err(ComptimeTypeError::ExpectedStructResult { expr: TextHead::of(rhs) })
@@ -1205,17 +1178,14 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled(view.extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
-        let blocks = LinearGuard::new(
-            extract_comptime_for_blocks(view, impl_item),
-            move |v| with alloc = alloc { v.free() },
-        );
+        let blocks = crate::zir::Guarded::new(extract_comptime_for_blocks(view, impl_item), alloc);
         if blocks.as_slice().is_empty() {
             return Err(ComptimeTypeError::NoComptimeForBlock { impl_item });
         }
 
-        let explicit_items = LinearGuard::new(
+        let explicit_items = crate::zir::Guarded::new(
             extract_explicit_impl_items(view, impl_item, blocks.as_slice()),
-            move |v| with alloc = alloc { v.free() },
+            alloc,
         );
 
         let mut expanded = LinearGuard::new(
@@ -1245,34 +1215,33 @@ impl ComptimeTypeResolver {
                     target_name: TextHead::of(target_name),
                 })?;
 
-            let tmpl_items = LinearGuard::new(
-                extract_comptime_for_template_items(view, block),
-                move |v| with alloc = alloc { v.free() },
-            );
+            let tmpl_items = crate::zir::Guarded::new(extract_comptime_for_template_items(view, block), alloc);
 
-            let mut templates = LinearGuard::new(
-                CapVec::<AssocItemTemplate<'_>>::new(),
-                move |v: CapVec<AssocItemTemplate<'_>>| with alloc = alloc { v.free() },
-            );
-            for item in tmpl_items.as_slice() {
-                templates
-                    .try_push(AssocItemTemplate {
-                        kind: item.kind,
-                        vis: item.vis,
-                        name_template: item.name_template,
-                        body_snippet: item.body_snippet,
-                    })
-                    .map_err(|_| ComptimeTypeError::AllocFailed)?;
-            }
+            BrandedAlloc::scope(alloc, |cx| {
+                let mut templates = LinearGuard::new(
+                    BrandedVecIdx::<AssocItemTemplate<'_>, usize>::new(),
+                    |v| v.free(cx),
+                );
+                for item in tmpl_items.as_slice() {
+                    templates
+                        .try_push(cx, AssocItemTemplate {
+                            kind: item.kind,
+                            vis: item.vis,
+                            name_template: item.name_template,
+                            body_snippet: item.body_snippet,
+                        })
+                        .map_err(|_| ComptimeTypeError::AllocFailed)?;
+                }
 
-            expand_impl_for_into(
-                &self.arena,
-                target_ty,
-                block.loop_var,
-                templates.as_slice(),
-                explicit_items.as_slice(),
-                &mut expanded,
-            )?;
+                expand_impl_for_into(
+                    &self.arena,
+                    target_ty,
+                    block.loop_var,
+                    templates.as_slice(),
+                    explicit_items.as_slice(),
+                    &mut expanded,
+                ).map_err(ComptimeTypeError::from)
+            })?;
         }
 
         recompute_expansion_digest(&mut expanded);
@@ -1299,9 +1268,11 @@ impl DropWith<Alloc<'_>> for ComptimeTypeResolver {
 /// Strips Rust `//...` line comments and nested `/* ... */` block comments from `s` into `out`
 /// while preserving double-quoted string literals verbatim (replacing comments with a space so
 /// neighboring tokens stay separated).
-fn strip_rust_comments(s: &str, out: &mut CapVec<u8>) -> Result<(), ComptimeTypeError>
-using alloc: Alloc<'_>
-{
+fn strip_rust_comments<'id>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
+    s: &str,
+    out: &mut BrandedVecIdx<'id, u8, usize>,
+) -> Result<(), ComptimeTypeError> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut in_str = false;
@@ -1320,7 +1291,7 @@ using alloc: Alloc<'_>
                 block_depth -= 1;
                 i += 2;
                 if block_depth == 0 {
-                    out.try_push(b' ').map_err(|_| ComptimeTypeError::AllocFailed)?;
+                    out.try_push(cx, b' ').map_err(|_| ComptimeTypeError::AllocFailed)?;
                 }
                 continue;
             }
@@ -1328,7 +1299,7 @@ using alloc: Alloc<'_>
             continue;
         }
         if in_str {
-            out.try_push(b).map_err(|_| ComptimeTypeError::AllocFailed)?;
+            out.try_push(cx, b).map_err(|_| ComptimeTypeError::AllocFailed)?;
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -1344,7 +1315,7 @@ using alloc: Alloc<'_>
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-            out.try_push(b' ').map_err(|_| ComptimeTypeError::AllocFailed)?;
+            out.try_push(cx, b' ').map_err(|_| ComptimeTypeError::AllocFailed)?;
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
@@ -1355,7 +1326,7 @@ using alloc: Alloc<'_>
         if b == b'"' {
             in_str = true;
         }
-        out.try_push(b).map_err(|_| ComptimeTypeError::AllocFailed)?;
+        out.try_push(cx, b).map_err(|_| ComptimeTypeError::AllocFailed)?;
         i += 1;
     }
     if block_depth != 0 {
@@ -1366,14 +1337,16 @@ using alloc: Alloc<'_>
 
 /// Normalizes optional whitespace around `::` in a type constructor path head
 /// (`blaze :: comptime :: Partial` -> `blaze::comptime::Partial`).
-fn normalize_path_head(head: &str, out: &mut CapVec<u8>) -> Result<(), ComptimeTypeError>
-using alloc: Alloc<'_>
-{
+fn normalize_path_head<'id>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
+    head: &str,
+    out: &mut BrandedVecIdx<'id, u8, usize>,
+) -> Result<(), ComptimeTypeError> {
     for (idx, seg) in head.split("::").enumerate() {
         if idx > 0 {
-            out.try_extend_from_slice(b"::").map_err(|_| ComptimeTypeError::AllocFailed)?;
+            out.try_extend_from_slice(cx, b"::").map_err(|_| ComptimeTypeError::AllocFailed)?;
         }
-        out.try_extend_from_slice(seg.trim().as_bytes())
+        out.try_extend_from_slice(cx, seg.trim().as_bytes())
             .map_err(|_| ComptimeTypeError::AllocFailed)?;
     }
     Ok(())
@@ -1566,10 +1539,11 @@ fn parse_quoted_key(s: &str) -> Option<&str> {
 
 /// Splits top-level comma-separated arguments inside `<...>` / `(...)` / `[...]`, respecting
 /// nested delimiters and double-quoted string literals.
-fn split_top_level_commas<'a>(
+fn split_top_level_commas<'a, 'id>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
     s: &'a str,
-    out: &mut CapVec<&'a str>,
-) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+    out: &mut BrandedVecIdx<'id, &'a str, usize>,
+) -> Result<(), ComptimeTypeError> {
     let bytes = s.as_bytes();
     let mut in_str = false;
     let mut escaped = false;
@@ -1628,7 +1602,7 @@ fn split_top_level_commas<'a>(
                 if seg.is_empty() {
                     return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
                 }
-                out.try_push(seg).map_err(|_| ComptimeTypeError::AllocFailed)?;
+                out.try_push(cx, seg).map_err(|_| ComptimeTypeError::AllocFailed)?;
                 start = i + 1;
             }
             _ => {}
@@ -1640,31 +1614,29 @@ fn split_top_level_commas<'a>(
     }
     let tail = s[start..].trim();
     if !tail.is_empty() {
-        out.try_push(tail).map_err(|_| ComptimeTypeError::AllocFailed)?;
+        out.try_push(cx, tail).map_err(|_| ComptimeTypeError::AllocFailed)?;
     }
     Ok(())
 }
 
 /// Parses `Pick`/`Omit` key arguments in either variadic form (`"id", "email"`) or bracketed
 /// list form (`["id", "email"]`).
-fn parse_key_args<'a>(
+fn parse_key_args<'a, 'id>(
+    cx: &BrandedAlloc<'id, Alloc<'_>>,
     raw_args: &[&'a str],
     full_expr: &str,
-    out: &mut CapVec<&'a str>,
-) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+    out: &mut BrandedVecIdx<'id, &'a str, usize>,
+) -> Result<(), ComptimeTypeError> {
     if raw_args.len() == 1 {
         let single = raw_args[0].trim();
         if let Some(inner) = single.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-            let mut items = LinearGuard::new(
-                CapVec::<&str>::new(),
-                move |v: CapVec<&str>| with alloc = alloc { v.free() },
-            );
-            split_top_level_commas(inner, &mut items)?;
+            let mut items = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+            split_top_level_commas(cx, inner, &mut items)?;
             for &item in items.as_slice() {
                 let key = parse_quoted_key(item).ok_or_else(|| {
                     ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(full_expr) }
                 })?;
-                out.try_push(key).map_err(|_| ComptimeTypeError::AllocFailed)?;
+                out.try_push(cx, key).map_err(|_| ComptimeTypeError::AllocFailed)?;
             }
             return Ok(());
         }
@@ -1673,7 +1645,7 @@ fn parse_key_args<'a>(
         let key = parse_quoted_key(arg).ok_or_else(|| {
             ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(full_expr) }
         })?;
-        out.try_push(key).map_err(|_| ComptimeTypeError::AllocFailed)?;
+        out.try_push(cx, key).map_err(|_| ComptimeTypeError::AllocFailed)?;
     }
     Ok(())
 }

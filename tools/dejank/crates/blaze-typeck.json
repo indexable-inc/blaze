@@ -175,6 +175,30 @@
         "crates/blaze-typeck/src/rules/row_poly.rs",
         "crates/blaze-typeck/src/suite/checked_record.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H281",
+      "severity": "P1",
+      "summary": "Scope comptime scratch buffers and remove 19 unsupported Stage-0 calls.",
+      "mechanism": "BrandedVecIdx guards cover expression parsing and template expansion. Lacks bounds emit directly. ZIR extraction results use Guarded. Checked record sizing uses checked alignment and solver columns use prefilter::stride_for.",
+      "files": [
+        "crates/blaze-typeck/src/capture_places.rs",
+        "crates/blaze-typeck/src/checked_record.rs",
+        "crates/blaze-typeck/src/infer/facts.rs",
+        "crates/blaze-typeck/src/portable.rs",
+        "crates/blaze-typeck/src/regions.rs",
+        "crates/blaze-typeck/src/rules/call.rs",
+        "crates/blaze-typeck/src/rules/comptime_types.rs",
+        "crates/blaze-typeck/src/rules/out_init.rs",
+        "crates/blaze-typeck/src/rules/pattern_domain.rs",
+        "crates/blaze-typeck/src/rules/pod_check.rs",
+        "crates/blaze-typeck/src/rules/promote.rs",
+        "crates/blaze-typeck/src/rules/record_layout.rs",
+        "crates/blaze-typeck/src/rules/suggest.rs",
+        "crates/blaze-typeck/src/rules/using_regions.rs",
+        "crates/blaze-typeck/src/zir.rs"
+      ]
     }
   ],
   "open": [],
@@ -190,6 +214,7 @@
     "Wave-3 cross-crate tuple pass (#3974, H97, 12 blaze-typeck files paired with 13 blaze-solve files) closed the out_init.rs slice-move unwind panic, migrated all BrandedAlloc::new sites in contracts.rs to BrandedAlloc::scope, finished all 4 #3930 (blaze-solve, blaze-typeck) follow-ups, and fixed env_fields.rs and portable.rs record_schemas P1s.",
     "Downstream blaze-ladder note #1: crates/blaze-ladder/src/front2/heads.rs:7396 and crates/blaze-ladder/src/world_items.rs:1451 still omit variant-level #[non_exhaustive] attributes.",
     "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks.",
-    "H235 preserves blaze_typeck::typed_body and the regex-gated blaze_typeck::regex_dfa through public crate re-exports."
+    "H235 preserves blaze_typeck::typed_body and the regex-gated blaze_typeck::regex_dfa through public crate re-exports.",
+    "H281 reviewed the AIR and regex re-exports, solver traits and ZIR interfaces. As in #4134, ResolvedComptimeType::Struct keeps its public cap::Box and releases it with into_inner before dropping the slab. Returned columns, cached ImplTree storage and ZIR results still require their original allocator. Static review only."
   ]
 }

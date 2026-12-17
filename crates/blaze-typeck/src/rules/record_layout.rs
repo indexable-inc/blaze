@@ -398,7 +398,7 @@ fn validate_row_alignment(
             reason: "row alignment exceeds MAX_RECORD_ALIGNMENT (16 bytes)",
         });
     }
-    if !row_size.is_multiple_of(row_align) {
+    if row_size % row_align != 0 {
         return Err(RecordLayoutError::UnalignedSlice {
             field_index,
             row_size,
@@ -510,7 +510,7 @@ fn classify_field_metrics(
                     reason: "nested POD alignment must be a power of two in 1..=16",
                 });
             }
-            if !size.is_multiple_of(align) {
+            if size % align != 0 {
                 return Err(RecordLayoutError::UnalignedSlice {
                     field_index,
                     row_size: size,

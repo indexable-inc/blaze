@@ -383,8 +383,8 @@ impl PatternDomainCheck {
 
         let mut duplicate: Option<TextHead<64>> = None;
         with alloc = alloc {
-            let laws = extract_trait_laws(view, trait_item);
-            let proofs = extract_impl_proofs(view, impl_item);
+            let laws = crate::zir::Guarded::new(extract_trait_laws(view, trait_item), alloc);
+            let proofs = crate::zir::Guarded::new(extract_impl_proofs(view, impl_item), alloc);
 
             for law in laws.as_slice() {
                 let mut matched: Option<ZirProofKind<'_>> = None;
@@ -414,9 +414,6 @@ impl PatternDomainCheck {
                     missing_laws.push(TextHead::of(law.name));
                 }
             }
-
-            laws.free();
-            proofs.free();
         }
         if let Some(law_name) = duplicate {
             return Err(DomainCheckError::DuplicateProof { law_name });

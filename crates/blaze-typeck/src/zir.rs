@@ -3386,7 +3386,7 @@ pub fn parse_pattern_type(input: &str, range: blaze_surface::Range) -> Result<Pa
         return Ok(out);
     }
     if let Some(rest) = pat.strip_prefix("in") {
-        if rest.as_bytes().first().is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_')) {
+        if rest.as_bytes().first().map_or(true, |&c| !(c.is_ascii_alphanumeric() || c == b'_')) {
             let expr = rest.trim();
             if expr.is_empty() {
                 return Err(refuse("a finite value-set pattern type without a const expression after `in`"));
@@ -3431,7 +3431,7 @@ fn word_at(text: &str, word: &str) -> Option<usize> {
     while let Some(i) = text[from..].find(word) {
         let at = from + i;
         let before = at == 0 || !ident(bytes[at - 1]);
-        let after = bytes.get(at + word.len()).is_none_or(|&c| !ident(c));
+        let after = bytes.get(at + word.len()).map_or(true, |&c| !ident(c));
         if before && after {
             return Some(at);
         }
@@ -3638,6 +3638,14 @@ pub fn lacks_fields_of_bound<'a>(
     bound: Bound,
     out: &mut Vec<&'a str>,
 ) -> Result<bool, Refused> using alloc: Alloc<'_> {
+    visit_lacks_fields(view, bound, |field| out.push(field))
+}
+
+fn visit_lacks_fields<'a>(
+    view: &ZirBodyView<'a>,
+    bound: Bound,
+    mut emit: impl FnMut(&'a str),
+) -> Result<bool, Refused> {
     let Bound::Trait { ty, .. } = bound else { return Ok(false) };
     let TypeRef::Path(path_idx) = view.ty(ty)? else { return Ok(false) };
     let path = view.path(path_idx)?;
@@ -3653,15 +3661,15 @@ pub fn lacks_fields_of_bound<'a>(
             GenericArg::Const(c) => {
                 let raw = view.text_at(view.const_range(c)?)?;
                 if let Some(field) = unquote_str_lit(raw) {
-                    out.push(field);
+                    emit(field);
                 }
             }
             GenericArg::Type(t) => {
                 let raw = view.text_at(view.type_range(t)?)?.trim();
                 if let Some(field) = unquote_str_lit(raw) {
-                    out.push(field);
+                    emit(field);
                 } else if !raw.is_empty() {
-                    out.push(raw);
+                    emit(raw);
                 }
             }
             GenericArg::Lifetime(_) | GenericArg::AssocType { .. }
@@ -3677,34 +3685,24 @@ pub fn extract_lacks_bounds<'a, 'v>(
     view: &ZirBodyView<'v>,
 ) -> Result<Guarded<'a, Vec<LoweredLacks<'v>>>, Refused> using alloc: Alloc<'a> {
     let mut out = Guarded::new(Vec::<LoweredLacks<'v>>::new(), alloc);
-    let mut fields = Guarded::new(Vec::<&'v str>::new(), alloc);
-    let scratch = fields.value_mut();
+    let mut append = |row_name: &'v str, bounds: List| -> Result<(), Refused> {
+        for &brow in view.rows(bounds)? {
+            visit_lacks_fields(view, Bound::decode(brow)?, |field| {
+                out.value_mut().push(LoweredLacks { row_name, field });
+            })?;
+        }
+        Ok(())
+    };
 
     for &row in view.rows(view.list(head::GENERICS))? {
         if let GenericParam::Type { name, bounds, .. } = GenericParam::decode(row)? {
-            let row_name = view.name_text(name)?;
-            for &brow in view.rows(bounds)? {
-                scratch.clear();
-                if lacks_fields_of_bound(view, Bound::decode(brow)?, scratch)? {
-                    for &field in scratch.iter() {
-                        out.value_mut().push(LoweredLacks { row_name, field });
-                    }
-                }
-            }
+            append(view.name_text(name)?, bounds)?;
         }
     }
 
     for &row in view.rows(view.list(head::WHERE))? {
         if let WherePred::Type { ty, bounds, .. } = WherePred::decode(row)? {
-            let row_name = view.text_at(view.type_range(ty)?)?.trim();
-            for &brow in view.rows(bounds)? {
-                scratch.clear();
-                if lacks_fields_of_bound(view, Bound::decode(brow)?, scratch)? {
-                    for &field in scratch.iter() {
-                        out.value_mut().push(LoweredLacks { row_name, field });
-                    }
-                }
-            }
+            append(view.text_at(view.type_range(ty)?)?.trim(), bounds)?;
         }
     }
 

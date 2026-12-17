@@ -79,9 +79,10 @@ pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd16";
 
 /// Alignment of the header end and every column start since `bzchkd13` (zero-padded).
 pub const COL_ALIGN: usize = 8;
+const COL_MASK: usize = COL_ALIGN - 1;
 
 /// Aligned header length: `magic(8) + cols(4) + counts(4 * COLS.len())` rounded up to `COL_ALIGN`.
-pub const HEADER_LEN: usize = (CHECKED_RECORD_MAGIC.len() + 4 + 4 * COLS.len()).next_multiple_of(COL_ALIGN);
+pub const HEADER_LEN: usize = (CHECKED_RECORD_MAGIC.len() + 4 + 4 * COLS.len() + COL_MASK) & !COL_MASK;
 
 /// The record's columns, in the order the header and the body lay them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +257,7 @@ pub enum CheckedRecordError {
     /// The check was not clean: a record is kept only of a body with no diagnostic, stalled
     /// goal or undecided place (`what` names which column was not empty).
     NotClean { what: &'static str, rows: u32 },
-    /// A column longer than a `u32` counts.
+    /// A column exceeds the row count or record size limit.
     TooBig { column: &'static str },
     /// A row's payload past its width: the encoder's own bug.
     Width { column: &'static str, row: u32 },
@@ -286,7 +287,7 @@ impl core::fmt::Display for CheckedRecordError {
         const AT: &str = "checked-body record (blaze-typeck checked_record.rs, rule 26)";
         match *self {
             CheckedRecordError::NotClean { what, rows } => write!(f, "{AT}: the check is not clean ({rows} rows of `{what}`): no record is kept of it"),
-            CheckedRecordError::TooBig { column } => write!(f, "{AT}: column `{column}` has more rows than a u32 counts"),
+            CheckedRecordError::TooBig { column } => write!(f, "{AT}: column `{column}` exceeds the row count or record size limit"),
             CheckedRecordError::Width { column, row } => write!(f, "{AT}: row {row} of `{column}` is wider than its column"),
             CheckedRecordError::Magic => write!(f, "{AT}: the bytes are not a checked-body record of this version"),
             CheckedRecordError::Columns { have } => write!(f, "{AT}: the header names {have} columns, this version {}", COLS.len()),
@@ -1144,7 +1145,7 @@ struct Writer<'o, 'b> {
 
 impl Writer<'_, '_> {
     fn column<T>(&mut self, col: Col, rows: impl Iterator<Item = T>, mut row: impl FnMut(&mut Put, T)) -> Result<(), E> {
-        let aligned = self.out.len().next_multiple_of(COL_ALIGN);
+        let aligned = self.out.len().checked_add(COL_MASK).ok_or(E::TooBig { column: col.name() })? & !COL_MASK;
         self.out.resize(aligned, 0);
         for (i, r) in rows.enumerate() {
             let mut p = Put::new();
@@ -1223,8 +1224,13 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
     ];
     let mut size = HEADER_LEN;
     for col in COLS {
-        size = size.next_multiple_of(COL_ALIGN);
-        size += rows[col.at()] * col.width();
+        let full = E::TooBig { column: col.name() };
+        let aligned = size.checked_add(COL_MASK).ok_or(full)? & !COL_MASK;
+        let bytes = rows[col.at()].checked_mul(col.width()).ok_or(full)?;
+        size = aligned.checked_add(bytes).ok_or(full)?;
+        if size > isize::MAX as usize {
+            return Err(full);
+        }
     }
     let mut out = Vec::with_capacity_in(size, alloc);
     out.extend_from_slice(&CHECKED_RECORD_MAGIC);
@@ -1622,7 +1628,8 @@ impl<'r> CheckedRecord<'r> {
         const { assert!(COLS.len() <= 64); }
         for col in COLS {
             let n = word(magic + 4 + 4 * col.at())?;
-            let aligned = next.next_multiple_of(COL_ALIGN as u64);
+            let mask = COL_MASK as u64;
+            let aligned = next.checked_add(mask).ok_or(E::TooBig { column: col.name() })? & !mask;
             if aligned > bytes.len() as u64 {
                 return Err(E::Length { need: aligned, have: bytes.len() as u64 });
             }

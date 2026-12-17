@@ -224,7 +224,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 None
             };
             // A committed closure adjustment must still identify a capture-free owner.
-            if owner.is_none_or(|id| self.captures.binary_search_by_key(&id, |row| row.0).is_ok()) {
+            if owner.map_or(true, |id| self.captures.binary_search_by_key(&id, |row| row.0).is_ok()) {
                 let target = self.adjust.column::<2>()[i];
                 self.diag(DiagCode::Mismatch, At::Expr(expr), About::types(target, source));
             }

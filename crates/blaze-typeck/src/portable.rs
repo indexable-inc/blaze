@@ -1086,7 +1086,8 @@ impl<'a> NodeIndex<'a> {
     fn with_capacity_in(count: usize, alloc: Alloc<'a>) -> Result<Self, CheckError> {
         let mut slots = Vec::new_in(alloc);
         if count != 0 {
-            let capacity = count.checked_add(count.div_ceil(3)).and_then(usize::checked_next_power_of_two)
+            let spare = count / 3 + usize::from(count % 3 != 0);
+            let capacity = count.checked_add(spare).and_then(usize::checked_next_power_of_two)
                 .ok_or_else(|| table_full(Full))?;
             slots.try_reserve_exact(capacity.max(8)).map_err(|_| table_full(Full))?;
             slots.resize(capacity.max(8), Self::EMPTY);

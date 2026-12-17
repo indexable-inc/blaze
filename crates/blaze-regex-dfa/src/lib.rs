@@ -497,13 +497,18 @@ fn class_ranges<A: Allocator>(
     ast.ranges.as_slice().get(start..end).ok_or(error)
 }
 
+#[blaze::pure]
+fn bitset_words(bits: usize) -> usize {
+    bits / 64 + usize::from(bits % 64 != 0)
+}
+
 fn compile_combined_minterm_nfa<A: Allocator + Copy>(
     asts: &[Ast<A>],
     minterms: &MintermTable<A>,
     limits: RegexDfaLimits,
     alloc: A,
 ) -> Result<MintermNfa<A>, RegexDfaError> {
-    let words_per_class = minterms.len().div_ceil(64);
+    let words_per_class = bitset_words(minterms.len());
     let mut states: Vec<NfaInst, A> = Vec::new_in(alloc);
     let mut class_words: Vec<u64, A> = Vec::new_in(alloc);
     let mut remaining = compile_budget(limits);
@@ -1136,9 +1141,9 @@ fn subset_construct<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Discovery<A>, RegexDfaError> {
     let error = dfa_limit(limit);
-    let width = nfa.states.len().div_ceil(64).max(1);
+    let width = bitset_words(nfa.states.len()).max(1);
     let k = minterms.len();
-    if k == 0 || nfa.words_per_class != k.div_ceil(64) {
+    if k == 0 || nfa.words_per_class != bitset_words(k) {
         return Err(error);
     }
     let mut subsets = Subsets {
@@ -1681,7 +1686,7 @@ pub fn check_regex_match_planted<A: Allocator + Copy>(
     }
 
     // Each arm needs one accept and all but one need a joining split.
-    if arms.len() > limits.max_nfa_states.div_ceil(2) {
+    if arms.len() > limits.max_nfa_states / 2 + limits.max_nfa_states % 2 {
         return Err(nfa_limit(None, limits.max_nfa_states));
     }
     if limits.max_dfa_states == 0 {
