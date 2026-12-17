@@ -14,7 +14,7 @@ use crate::{
     brand::Arena,
     indexed_vec::FrameVecIdx,
     sorted::{Iter, IterMut, NotSorted, first_unsorted, range_of, search},
-    vec::Refused,
+    vec::{Refused, out_of_bounds},
 };
 
 /// A map ordered by key in the arena borrowed for `'a`: one sorted vector of `(key, value)`.
@@ -65,6 +65,18 @@ impl<'a, K, V> FrameSortedMap<'a, K, V> {
     #[inline]
     pub fn as_slice(&self) -> &[(K, V)] {
         self.entries.as_slice()
+    }
+
+    // Only for indices held by an occupied entry or just found/inserted.
+    fn entry_at(&self, at: usize) -> &(K, V) {
+        self.as_slice().get(at).unwrap_or_else(|| out_of_bounds("FrameSortedMap entry", at, self.len()))
+    }
+
+    fn value_mut_at(&mut self, at: usize) -> &mut V {
+        let len = self.len();
+        let entry = self.entries.as_mut_slice().get_mut(at)
+            .unwrap_or_else(|| out_of_bounds("FrameSortedMap entry", at, len));
+        &mut entry.1
     }
 
     /// The entries as the sorted vector.
@@ -128,7 +140,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        Some(&self.entries[at].1)
+        Some(&self.as_slice().get(at)?.1)
     }
 
     pub fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
@@ -136,7 +148,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        let (k, v) = &self.entries[at];
+        let (k, v) = self.as_slice().get(at)?;
         Some((k, v))
     }
 
@@ -145,7 +157,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        Some(&mut self.entries[at].1)
+        Some(&mut self.entries.as_mut_slice().get_mut(at)?.1)
     }
 
     pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
@@ -166,7 +178,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
     /// grow and the arena refuses; the map as it was.
     pub fn try_insert(&mut self, arena: &Arena<'a>, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>> {
         match self.find(&key) {
-            Ok(at) => Ok(Some(mem::replace(&mut self.entries[at].1, value))),
+            Ok(at) => Ok(Some(mem::replace(self.value_mut_at(at), value))),
             Err(at) => self.put(arena, at, (key, value)).map(|()| None),
         }
     }
@@ -199,7 +211,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
         K: Borrow<Q>,
     {
         let at = match self.find(key) {
-            Ok(at) => return Ok(&mut self.entries[at].1),
+            Ok(at) => return Ok(self.value_mut_at(at)),
             Err(at) => at,
         };
         let (owned, value) = make(key);
@@ -207,7 +219,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
             panic!("FrameSortedMap::get_or_insert_with: `make` gave a key not equal to the one looked up");
         }
         self.put(arena, at, (owned, value))?;
-        Ok(&mut self.entries[at].1)
+        Ok(self.value_mut_at(at))
     }
 
     /// [`FrameSortedMap::try_get_or_insert_with`], panicking with a refusal naming the arena.
@@ -263,7 +275,8 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
     where
         K: Borrow<Q>,
     {
-        Iter::over(&self.entries.as_slice()[range_of(self.entries.as_slice(), range)])
+        let entries = self.as_slice();
+        Iter::over(entries.get(range_of(entries, range)).unwrap_or_default())
     }
 }
 
@@ -352,19 +365,19 @@ impl<'m, 'a, K: Ord, V> FrameSortedEntry<'m, 'a, K, V> {
 
 impl<'m, 'a, K, V> OccupiedFrameSortedEntry<'m, 'a, K, V> {
     pub fn key(&self) -> &K {
-        &self.map.entries[self.at].0
+        &self.map.entry_at(self.at).0
     }
 
     pub fn get(&self) -> &V {
-        &self.map.entries[self.at].1
+        &self.map.entry_at(self.at).1
     }
 
     pub fn get_mut(&mut self) -> &mut V {
-        &mut self.map.entries[self.at].1
+        self.map.value_mut_at(self.at)
     }
 
     pub fn into_mut(self) -> &'m mut V {
-        &mut self.map.entries[self.at].1
+        self.map.value_mut_at(self.at)
     }
 
     pub fn insert(&mut self, value: V) -> V {
@@ -393,10 +406,10 @@ impl<'m, 'a, K: Ord, V> VacantFrameSortedEntry<'m, 'a, K, V> {
     /// cannot be refused.
     pub fn insert(self, value: V) -> &'m mut V {
         let VacantFrameSortedEntry { map, at, key, arena } = self;
-        if map.put(&arena, at, (key, value)).is_err() {
-            unreachable!("FrameSortedMap: a vacant entry's room was reserved when it was made");
+        if let Err(refused) = map.put(&arena, at, (key, value)) {
+            arena.fail(refused.why);
         }
-        &mut map.entries[at].1
+        map.value_mut_at(at)
     }
 }
 
@@ -463,7 +476,7 @@ impl<'a, T> FrameSortedSet<'a, T> {
 impl<'a, T: Ord> FrameSortedSet<'a, T> {
     /// Takes over `values` already strictly increasing, checked in `O(n)`.
     pub fn from_sorted(values: FrameVecIdx<'a, T, u32>) -> Result<FrameSortedSet<'a, T>, NotSorted> {
-        match values.as_slice().windows(2).position(|pair| pair[0] >= pair[1]) {
+        match values.iter().zip(values.iter().skip(1)).position(|(a, b)| a >= b) {
             Some(at) => Err(NotSorted { at: at + 1 }),
             None => Ok(FrameSortedSet { values }),
         }
@@ -489,7 +502,7 @@ impl<'a, T: Ord> FrameSortedSet<'a, T> {
         T: Borrow<Q>,
     {
         let at = self.find(value).ok()?;
-        Some(&self.values[at])
+        self.values.as_slice().get(at)
     }
 
     /// [`FrameSortedSet::insert`], the value given back with why when the set must grow and

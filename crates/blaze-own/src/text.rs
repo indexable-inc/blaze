@@ -249,15 +249,11 @@ impl_mut_string_traits!(A: Allocator, String<A>);
 // this crate may write them (the orphan rule); they go when blaze-mem's `PathBuf<A>`/`OsStr`
 // views carry those calls.
 #[cfg(feature = "std")]
-#[allow(blaze::std_use, reason = "the `std` feature's bridge alone (above)")]
 mod std_paths {
-    // The bridge's own `std` (the crate root names it for tests alone).
-    extern crate std;
-
     use core::alloc::Allocator;
 
-    use self::std::{ffi::OsStr, path::Path};
     use super::String;
+    use crate::host::{OsStr, Path};
 
     impl<A: Allocator> AsRef<OsStr> for String<A> {
         fn as_ref(&self) -> &OsStr {

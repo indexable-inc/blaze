@@ -42,28 +42,26 @@ fn prefix_sums<const K: usize>(counts: &[u32; K]) -> Result<([u32; K], [u32; K],
     let mut starts = [0u32; K];
     let mut ends = [0u32; K];
     let mut sum = 0u32;
-    let mut k = 0;
-    while k < K {
-        starts[k] = sum;
-        let Some(next) = sum.checked_add(counts[k]) else {
+    for ((start, end), &count) in starts.iter_mut().zip(&mut ends).zip(counts) {
+        *start = sum;
+        let Some(next) = sum.checked_add(count) else {
             return Err(AllocFailure::CapacityOverflow {
                 what: BUCKETS_WHAT,
                 len: sum as usize,
-                additional: counts[k] as usize,
+                additional: count as usize,
             });
         };
-        ends[k] = next;
+        *end = next;
         sum = next;
-        k += 1;
     }
     Ok((starts, ends, sum as usize))
 }
 
 #[inline]
-fn bucket_range<const K: usize>(ends: &[u32; K], k: usize) -> Range<usize> {
-    let start = if k == 0 { 0 } else { ends[k - 1] as usize };
-    let end = ends[k] as usize;
-    start..end
+pub(crate) fn bucket_range(ends: &[u32], k: usize) -> Option<Range<usize>> {
+    let end = *ends.get(k)? as usize;
+    let start = ends.get(..k)?.last().copied().unwrap_or(0) as usize;
+    Some(start..end)
 }
 
 /// Drops initialized slots `[starts[k]..write_at[k])` for every bucket `k` inside `slots`.
@@ -77,11 +75,11 @@ unsafe fn drop_partial_buckets<T, const K: usize>(
     starts: &[u32; K],
     write_at: &mut [u32; K],
 ) {
-    let drop_bucket = |k: usize| {
-        let start = starts[k] as usize;
-        let written = write_at[k] as usize;
-        write_at[k] = starts[k];
-        let initialized = &mut slots[start..written];
+    let drop_bucket = |(&start, cursor): (&u32, &mut u32)| {
+        let written = core::mem::replace(cursor, start);
+        let len = slots.len();
+        let initialized = slots.get_mut(start as usize..written as usize)
+            .unwrap_or_else(|| out_of_bounds("drop_partial_buckets", written as usize, len));
         // SAFETY: exactly this prefix holds live, exclusively owned Ts. Slice
         // drop also visits the rest of the prefix if a destructor unwinds.
         unsafe {
@@ -92,9 +90,10 @@ unsafe fn drop_partial_buckets<T, const K: usize>(
         }
     };
     // Advancing first leaves only the later buckets for the unwind guard.
-    let mut pending = DropGuard::new((0..K, drop_bucket), |(rest, drop_bucket)| rest.for_each(drop_bucket));
-    while let Some(k) = pending.0.next() {
-        (pending.1)(k);
+    let buckets = starts.iter().zip(write_at);
+    let mut pending = DropGuard::new((buckets, drop_bucket), |(rest, drop_bucket)| rest.for_each(drop_bucket));
+    while let Some(bucket) = pending.0.next() {
+        (pending.1)(bucket);
     }
 }
 
@@ -117,7 +116,7 @@ impl<'a, T, const K: usize> Iterator for BucketsIter<'a, T, K> {
         }
         let k = self.front;
         self.front += 1;
-        Some(&self.items[bucket_range(self.ends, k)])
+        self.items.get(bucket_range(self.ends, k)?)
     }
 
     #[inline]
@@ -134,7 +133,7 @@ impl<'a, T, const K: usize> DoubleEndedIterator for BucketsIter<'a, T, K> {
             return None;
         }
         self.back -= 1;
-        Some(&self.items[bucket_range(self.ends, self.back)])
+        self.items.get(bucket_range(self.ends, self.back)?)
     }
 }
 
@@ -194,17 +193,17 @@ impl<const K: usize> BucketCounts<K> {
     #[track_caller]
     #[inline]
     pub fn try_add(&mut self, bucket: usize, n: u32) -> Result<(), AllocFailure> {
-        if bucket >= K {
+        let Some(count) = self.counts.get_mut(bucket) else {
             out_of_bounds("BucketCounts::add", bucket, K);
-        }
-        let Some(next) = self.counts[bucket].checked_add(n) else {
+        };
+        let Some(next) = count.checked_add(n) else {
             return Err(AllocFailure::CapacityOverflow {
                 what: BUCKETS_WHAT,
-                len: self.counts[bucket] as usize,
+                len: *count as usize,
                 additional: n as usize,
             });
         };
-        self.counts[bucket] = next;
+        *count = next;
         Ok(())
     }
 
@@ -216,22 +215,16 @@ impl<const K: usize> BucketCounts<K> {
     #[track_caller]
     #[inline]
     pub fn add(&mut self, bucket: usize, n: u32) {
-        if bucket >= K {
-            out_of_bounds("BucketCounts::add", bucket, K);
+        if let Err(failure) = self.try_add(bucket, n) {
+            crate::error::fail(failure);
         }
-        self.counts[bucket] = self.counts[bucket]
-            .checked_add(n)
-            .expect("BucketCounts::add: bucket count overflowed u32");
     }
 
     /// Count recorded for bucket `bucket`.
     #[track_caller]
     #[inline]
     pub fn count(&self, bucket: usize) -> u32 {
-        if bucket >= K {
-            out_of_bounds("BucketCounts::count", bucket, K);
-        }
-        self.counts[bucket]
+        self.counts.get(bucket).copied().unwrap_or_else(|| out_of_bounds("BucketCounts::count", bucket, K))
     }
 
     /// Raw counts array.
@@ -245,7 +238,9 @@ impl<const K: usize> BucketCounts<K> {
     pub fn total(&self) -> usize {
         let mut sum = 0usize;
         for &c in &self.counts {
-            sum = sum.checked_add(c as usize).expect("BucketCounts::total overflowed usize");
+            sum = sum.checked_add(c as usize).unwrap_or_else(|| crate::error::fail(
+                AllocFailure::CapacityOverflow { what: "BucketCounts::total", len: sum, additional: c as usize }
+            ));
         }
         sum
     }
@@ -334,19 +329,25 @@ macro_rules! bucket_writer_methods {
         #[track_caller]
         #[inline]
         pub fn push($($attr)* &mut self, bucket: usize, $($attr)* item: T) {
-            if bucket >= K {
+            let (Some(cursor), Some(&end), Some(&start)) =
+                (self.write_at.get_mut(bucket), self.ends.get(bucket), self.starts.get(bucket))
+            else {
                 out_of_bounds($operation, bucket, K);
-            }
-            let pos = self.write_at[bucket];
+            };
+            let pos = *cursor;
             assert!(
-                pos < self.ends[bucket],
+                pos < end,
                 "{}: bucket {} exceeded promised count {}",
                 $operation,
                 bucket,
-                self.ends[bucket] - self.starts[bucket]
+                end - start
             );
-            self.slots[pos as usize].write(item);
-            self.write_at[bucket] = pos + 1;
+            let len = self.slots.len();
+            let Some(slot) = self.slots.as_mut_slice().get_mut(pos as usize) else {
+                out_of_bounds($operation, pos as usize, len);
+            };
+            slot.write(item);
+            *cursor = pos + 1;
         }
 
         /// Returns `true` iff every bucket has received its exact promised count.
@@ -700,20 +701,14 @@ macro_rules! bucket_views {
             /// Zero-copy slice view of bucket `k`, or `None` if `k >= K`.
             #[inline]
             pub fn get(&self, k: usize) -> Option<&[T]> {
-                if k >= K {
-                    return None;
-                }
-                Some(&self.items[bucket_range(&self.ends, k)])
+                self.items.as_slice().get(bucket_range(&self.ends, k)?)
             }
 
             /// Mutable zero-copy slice view of bucket `k`, or `None` if `k >= K`.
             #[inline]
             pub fn get_mut($($attr)* &mut self, k: usize) -> Option<&mut [T]> {
-                if k >= K {
-                    return None;
-                }
-                let range = bucket_range(&self.ends, k);
-                Some(&mut self.items[range])
+                let range = bucket_range(&self.ends, k)?;
+                self.items.as_mut_slice().get_mut(range)
             }
 
             /// Zero-copy O(1) slice view of bucket `k`.
@@ -724,10 +719,7 @@ macro_rules! bucket_views {
             #[track_caller]
             #[inline]
             pub fn bucket(&self, k: usize) -> &[T] {
-                if k >= K {
-                    out_of_bounds(concat!(stringify!($name), "::bucket"), k, K);
-                }
-                &self.items[bucket_range(&self.ends, k)]
+                self.get(k).unwrap_or_else(|| out_of_bounds(concat!(stringify!($name), "::bucket"), k, K))
             }
 
             /// Mutable zero-copy O(1) slice view of bucket `k`.
@@ -738,22 +730,14 @@ macro_rules! bucket_views {
             #[track_caller]
             #[inline]
             pub fn bucket_mut($($attr)* &mut self, k: usize) -> &mut [T] {
-                if k >= K {
-                    out_of_bounds(concat!(stringify!($name), "::bucket_mut"), k, K);
-                }
-                let range = bucket_range(&self.ends, k);
-                &mut self.items[range]
+                self.get_mut(k).unwrap_or_else(|| out_of_bounds(concat!(stringify!($name), "::bucket_mut"), k, K))
             }
 
             /// Number of items in bucket `k`.
             #[track_caller]
             #[inline]
             pub fn bucket_len(&self, k: usize) -> usize {
-                if k >= K {
-                    out_of_bounds(concat!(stringify!($name), "::bucket_len"), k, K);
-                }
-                let range = bucket_range(&self.ends, k);
-                range.end - range.start
+                self.get(k).unwrap_or_else(|| out_of_bounds(concat!(stringify!($name), "::bucket_len"), k, K)).len()
             }
 
             /// Iterates over all `K` bucket slices in order `0..K`.

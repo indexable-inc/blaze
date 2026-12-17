@@ -1,8 +1,6 @@
 //! Chunked bump allocation over the process heap.
 
-extern crate std;
-
-use self::std::alloc::Global;
+use crate::host::Global;
 use core::{
     alloc::{AllocError, Allocator, Layout},
     fmt,
@@ -108,25 +106,26 @@ impl HeapArena {
     /// `&mut self` shows no block is live.
     pub fn reset(&mut self) {
         let count = self.count.get();
-        for at in (1..count).rev() {
-            self.free_chunk(at);
+        for chunk in self.chunks.iter().take(count).skip(1).rev() {
+            self.free_chunk(chunk);
         }
         self.count.set(count.min(1));
         self.before.set(0);
         if count == 0 {
             return;
         }
-        let (base, size) = self.chunks[0].get();
+        let [first, ..] = &self.chunks;
+        let (base, size) = first.get();
         self.held.set(size);
         self.cursor.set(base);
         self.floor.set(base as usize);
         self.end.set(base as usize + size);
     }
 
-    /// Gives chunk `at` back to the process heap and forgets it.
-    fn free_chunk(&self, at: usize) {
-        let (base, size) = self.chunks[at].replace((core::ptr::null_mut(), 0));
-        // SAFETY: chunk `at` was allocated from the process heap with this layout (`chunk_for`),
+    /// Gives a live chunk back to the process heap and forgets it.
+    fn free_chunk(&self, chunk: &core::cell::Cell<(*mut u8, usize)>) {
+        let (base, size) = chunk.replace((core::ptr::null_mut(), 0));
+        // SAFETY: the chunk was allocated from the process heap with this layout (`chunk_for`),
         // and no block of it is live: the caller holds `&mut self` (or is the drop).
         unsafe {
             let layout = Layout::from_size_align_unchecked(size, CHUNK_ALIGN);
@@ -140,16 +139,15 @@ impl HeapArena {
     #[cold]
     fn chunk_for(&self, layout: Layout) -> Result<(), AllocError> {
         let count = self.count.get();
-        if count == HEAP_ARENA_CHUNKS {
-            return Err(AllocError);
-        }
-        let last = if count == 0 { self.first / 2 } else { self.chunks[count - 1].get().1 };
+        let slot = self.chunks.get(count).ok_or(AllocError)?;
+        let live = self.chunks.get(..count).ok_or(AllocError)?;
+        let last = live.last().map_or(self.first / 2, |chunk| chunk.get().1);
         let need = layout.size().checked_add(layout.align()).ok_or(AllocError)?;
         let size = last.saturating_mul(2).max(self.first).max(need);
         let size = crate::raw::checked_align_up(size, CHUNK_ALIGN).ok_or(AllocError)?;
         let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
         let base = Global.allocate(chunk_layout)?.cast::<u8>().as_ptr();
-        self.chunks[count].set((base, size));
+        slot.set((base, size));
         self.count.set(count + 1);
         self.held.set(self.held.get() + size);
         self.before.set(self.used());
@@ -168,8 +166,8 @@ impl Default for HeapArena {
 
 impl Drop for HeapArena {
     fn drop(&mut self) {
-        for at in 0..self.count.get() {
-            self.free_chunk(at);
+        for chunk in self.chunks.iter().take(self.count.get()) {
+            self.free_chunk(chunk);
         }
     }
 }

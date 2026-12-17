@@ -11,6 +11,7 @@ use core::{mem::DropGuard, str};
 
 use crate::{
     brand::Arena,
+    buckets::bucket_range,
     error::AllocFailure,
     indexed_vec::FrameVecIdx,
     vec::out_of_bounds,
@@ -75,13 +76,8 @@ impl<'a> FrameTexts<'a> {
         self.ends.as_slice()
     }
 
-    fn start(&self, i: usize) -> usize {
-        if i == 0 { 0 } else { self.ends[i - 1] as usize }
-    }
-
     pub fn get(&self, i: usize) -> Option<&str> {
-        let end = *self.ends.get(i)? as usize;
-        let run = &self.bytes[self.start(i)..end];
+        let run = self.bytes().get(bucket_range(self.ends(), i)?)?;
         // SAFETY: every run between two ends was pushed from a `&str`.
         Some(unsafe { str::from_utf8_unchecked(run) })
     }
@@ -101,12 +97,14 @@ impl<'a> FrameTexts<'a> {
 
     /// [`FrameTexts::push`], or the refusal with the texts as they were.
     pub fn try_push(&mut self, arena: &Arena<'a>, text: &str) -> Result<usize, AllocFailure> {
-        let end = end_of(TEXTS, self.bytes.len(), text.len())?;
+        let start = self.bytes.len();
+        let end = end_of(TEXTS, start, text.len())?;
         self.ends.try_reserve(arena, 1)?;
         self.bytes.try_extend_from_slice(arena, text.as_bytes())?;
         let i = self.ends.len();
-        if self.ends.try_push(arena, end).is_err() {
-            unreachable!("FrameTexts: the end's room was reserved before the bytes");
+        if let Err(refused) = self.ends.try_push(arena, end) {
+            self.bytes.truncate(start);
+            return Err(refused.why);
         }
         Ok(i)
     }
@@ -223,19 +221,13 @@ impl<'a, T> FrameLists<'a, T> {
         self.ends.as_slice()
     }
 
-    fn start(&self, row: usize) -> usize {
-        if row == 0 { 0 } else { self.ends[row - 1] as usize }
-    }
-
     pub fn get(&self, row: usize) -> Option<&[T]> {
-        let end = *self.ends.get(row)? as usize;
-        Some(&self.items[self.start(row)..end])
+        self.items.as_slice().get(bucket_range(self.ends.as_slice(), row)?)
     }
 
     pub fn get_mut(&mut self, row: usize) -> Option<&mut [T]> {
-        let end = *self.ends.get(row)? as usize;
-        let start = self.start(row);
-        Some(&mut self.items[start..end])
+        let range = bucket_range(self.ends.as_slice(), row)?;
+        self.items.as_mut_slice().get_mut(range)
     }
 
     /// Row `row`.
@@ -258,12 +250,8 @@ impl<'a, T> FrameLists<'a, T> {
     /// When `row >= len()`.
     #[track_caller]
     pub fn row_mut(&mut self, row: usize) -> &mut [T] {
-        if row >= self.len() {
-            out_of_bounds("FrameLists::row_mut", row, self.len());
-        }
-        let start = self.start(row);
-        let end = self.ends[row] as usize;
-        &mut self.items[start..end]
+        let len = self.len();
+        self.get_mut(row).unwrap_or_else(|| out_of_bounds("FrameLists::row_mut", row, len))
     }
 
     /// Appends a row cloned from `slice`, returning its row index; leaves `self` unchanged on
@@ -278,9 +266,7 @@ impl<'a, T> FrameLists<'a, T> {
         let mut cut = DropGuard::new(&mut self.items, |items| items.truncate(start));
         cut.try_extend_from_slice(arena, slice)?;
         let row = self.ends.len();
-        if self.ends.try_push(arena, end).is_err() {
-            unreachable!("FrameLists: the row end's room was reserved before the slice");
-        }
+        self.ends.try_push(arena, end).map_err(|refused| refused.why)?;
         let _ = DropGuard::dismiss(cut);
         Ok(row)
     }
@@ -306,9 +292,7 @@ impl<'a, T> FrameLists<'a, T> {
         cut.try_extend(arena, items)?;
         let end = end_of(LISTS, start, cut.len() - start)?;
         let row = self.ends.len();
-        if self.ends.try_push(arena, end).is_err() {
-            unreachable!("FrameLists: the row end's room was reserved before the items");
-        }
+        self.ends.try_push(arena, end).map_err(|refused| refused.why)?;
         let _ = DropGuard::dismiss(cut);
         Ok(row)
     }

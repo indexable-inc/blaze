@@ -69,7 +69,7 @@ use crate::{
     indexed_vec::RawParts,
     packed,
     planted::{NoPlant, Planted},
-    raw::{checked_align_up, groups_for},
+    raw::groups_for,
     raw_soa::RawSoa,
     segs,
     soa::{CloneColumns, ColumnAt, Columns, Iter as SoaIter},
@@ -223,7 +223,9 @@ impl BitCol {
         let mut words = CompactVec::try_from_elem(fill, word_count)?;
         let tail = len % 64;
         if val && tail != 0 {
-            words.as_mut_slice()[word_count - 1] = u64::MAX >> (64 - tail);
+            if let Some(last) = words.as_mut_slice().last_mut() {
+                *last = u64::MAX >> (64 - tail);
+            }
         }
         Ok(Self { tags: SmallTagCol { words, len: len_idx } })
     }
@@ -479,15 +481,19 @@ impl<const BITS: u32> SmallTagCol<BITS> {
         if i >= self.len() {
             return None;
         }
-        let shift = (i % Self::TAGS_PER_WORD) as u32 * BITS;
-        Some(((self.words[i / Self::TAGS_PER_WORD] >> shift) as u8) & Self::MAX_TAG)
+        let shift = (i % Self::TAGS_PER_WORD) * BITS as usize;
+        let word = *self.words.as_slice().get(i / Self::TAGS_PER_WORD)?;
+        let [tag, ..] = (word >> shift).to_le_bytes();
+        Some(tag & Self::MAX_TAG)
     }
 
     #[inline]
     fn set_in_bounds(&mut self, i: usize, tag: u8) {
-        let shift = (i % Self::TAGS_PER_WORD) as u32 * BITS;
+        let shift = (i % Self::TAGS_PER_WORD) * BITS as usize;
         let mask = u64::from(Self::MAX_TAG) << shift;
-        let word = &mut self.words[i / Self::TAGS_PER_WORD];
+        let Some(word) = self.words.as_mut_slice().get_mut(i / Self::TAGS_PER_WORD) else {
+            out_of_bounds("SmallTagCol", i, self.len());
+        };
         *word = (*word & !mask) | (u64::from(tag) << shift);
     }
 
@@ -573,16 +579,19 @@ impl<const BITS: u32> SmallTagCol<BITS> {
 
     #[inline]
     pub fn truncate(#[blaze::consumes] &mut self, new_len: usize) {
-        if new_len >= self.len() {
+        let Ok(len) = u32::try_from(new_len) else { return };
+        if len >= self.len {
             return;
         }
         let words = groups_for(new_len, Self::TAGS_PER_WORD);
         self.words.truncate(words);
-        let tail_bits = (new_len % Self::TAGS_PER_WORD) as u32 * BITS;
+        let tail_bits = (new_len % Self::TAGS_PER_WORD) * BITS as usize;
         if tail_bits != 0 {
-            self.words[words - 1] &= u64::MAX >> (64 - tail_bits);
+            if let Some(last) = self.words.as_mut_slice().last_mut() {
+                *last &= u64::MAX >> (64 - tail_bits);
+            }
         }
-        self.len = new_len as u32;
+        self.len = len;
     }
 
     #[inline]
@@ -1096,7 +1105,9 @@ impl<T, I: LenIdx> VecIdx<T, I> {
         // Swapping keeps all slots initialized even if a comparison panics.
         let mut kept = 1;
         for read in 1..items.len() {
-            if items[read] != items[kept - 1] {
+            let Some(current) = items.get(read) else { break };
+            let Some(previous) = items.get(kept - 1) else { break };
+            if current != previous {
                 if read != kept {
                     items.swap(read, kept);
                 }
@@ -1104,7 +1115,8 @@ impl<T, I: LenIdx> VecIdx<T, I> {
             }
         }
         while self.len() > kept {
-            teardown(self.pop().expect("duplicate tail is nonempty"));
+            let Some(duplicate) = self.pop() else { break };
+            teardown(duplicate);
         }
     }
 
@@ -1126,7 +1138,10 @@ impl<T, I: LenIdx> VecIdx<T, I> {
                 // SAFETY: the unvisited suffix is initialized and fits over the gap.
                 unsafe { ptr::copy(base.add(read), base.add(write), rest) };
             }
-            self.raw.len = I::from_usize(write + rest).unwrap();
+            // The retained prefix and unvisited suffix fit the original index width.
+            self.raw.len = I::from_usize(write + rest).unwrap_or_else(|| {
+                fail(AllocFailure::CapacityOverflow { what: type_name::<T>(), len: write, additional: rest })
+            });
         });
         while walk.0 < len {
             let (read, write) = *walk;
@@ -1318,8 +1333,11 @@ impl<T, I: LenIdx> VecIdx<T, I> {
 
 impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
     fn try_with_uninit_len(len: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let count = I::from_usize(len).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: 0, additional: len,
+        })?;
         let mut slots = Self::try_with_capacity(len)?;
-        slots.raw.len = I::from_usize(len).expect("length fits reserved capacity");
+        slots.raw.len = count;
         Ok(slots)
     }
 
@@ -1361,7 +1379,9 @@ impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
     ) -> Result<(), Refused<T>> {
         assert!(index <= self.len(), "insertion index exceeds length");
         self.try_push(alloc, value)?;
-        self.as_mut_slice()[index..].rotate_right(1);
+        if let Some(suffix) = self.as_mut_slice().get_mut(index..) {
+            suffix.rotate_right(1);
+        }
         Ok(())
     }
 
@@ -2130,12 +2150,13 @@ impl<C: Columns> Soa<C> {
     where
         C: Copy,
     {
+        let count = RawSoa::<C>::checked_len(len)?;
         let mut soa = Self::try_with_capacity(len)?;
         if len != 0 {
             let cols = soa.raw.cols();
             // SAFETY: `try_with_capacity(len)` ensured `cap >= len`; `C: Copy` cannot panic.
             unsafe { C::fill(row, cols, 0, len) };
-            soa.raw.len = len as u32;
+            soa.raw.len = count;
         }
         Ok(soa)
     }
@@ -2564,10 +2585,11 @@ impl<T> VecDeque<T> {
             len: self.len(),
             additional: wanted.saturating_sub(self.len()),
         };
-        if wanted > DEQUE_MAX_CAP as usize || size_of::<T>() == 0 {
+        let wanted = u32::try_from(wanted).map_err(|_| overflow)?;
+        if wanted > DEQUE_MAX_CAP || size_of::<T>() == 0 {
             return Err(overflow);
         }
-        let new_cap = (wanted as u32).max(DEQUE_MIN_CAP).next_power_of_two();
+        let new_cap = wanted.max(DEQUE_MIN_CAP).next_power_of_two();
         let layout = Layout::array::<T>(new_cap as usize).map_err(|_| overflow)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout };
         let block = alloc.allocate(layout).map_err(|_| refused)?;
@@ -2743,20 +2765,22 @@ impl<T> VecDeque<T> {
 
     #[inline]
     pub fn get(&self, index: usize) -> Option<&T> {
-        if index >= self.len() {
+        let Ok(index) = u32::try_from(index) else { return None };
+        if index >= self.len {
             return None;
         }
         // SAFETY: `index < self.len`, initialized slot borrowed for `&self`.
-        Some(unsafe { &*self.slot(index as u32) })
+        Some(unsafe { &*self.slot(index) })
     }
 
     #[inline]
     pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        if index >= self.len() {
+        let Ok(index) = u32::try_from(index) else { return None };
+        if index >= self.len {
             return None;
         }
         // SAFETY: `index < self.len`, initialized slot uniquely borrowed for `&mut self`.
-        Some(unsafe { &mut *self.slot(index as u32) })
+        Some(unsafe { &mut *self.slot(index) })
     }
 
     /// Returns the front and wrapped back contiguous slices of the ring.
@@ -3724,7 +3748,7 @@ impl_shared_value_traits!(Rc);
 // ThinArc<H, T>, ThinArcSlice<T>, ThinStr — zero-stored-allocator 1-word header + inline slice
 // =================================================================================================
 
-use crate::thin_arc::{IMMORTAL_COUNT, IMMORTAL_MARK, clone_count, is_immortal_count};
+use crate::thin_arc::{IMMORTAL_COUNT, IMMORTAL_MARK, block_layout, clone_count, is_immortal_count};
 
 #[repr(C)]
 struct CapThinPrefix {
@@ -3745,19 +3769,7 @@ static CAP_EMPTY_THIN_STR: CapThinPrefix = CapThinPrefix {
 
 #[inline(always)]
 const fn thin_data_offset<H, T>() -> usize {
-    checked_align_up(size_of::<CapThinHeader<H>>(), align_of::<T>()).expect("valid thin header layout")
-}
-
-#[inline]
-fn thin_block_layout<H, T>(len: usize) -> Option<(Layout, usize)> {
-    if len > u32::MAX as usize {
-        return None;
-    }
-    let header_layout = Layout::new::<CapThinHeader<H>>();
-    let slice_layout = Layout::array::<T>(len).ok()?;
-    let (combined, offset) = header_layout.extend(slice_layout).ok()?;
-    debug_assert_eq!(offset, thin_data_offset::<H, T>());
-    Some((combined.pad_to_align(), offset))
+    crate::arc::header_offset(size_of::<CapThinHeader<H>>(), align_of::<T>())
 }
 
 /// Zero-stored-allocator single-word atomically reference-counted header `H` + inline `[T]` slice
@@ -3802,13 +3814,7 @@ impl<H, T> ThinArc<H, T> {
     {
         let mut iter = items.into_iter();
         let len = iter.len();
-        let Some((layout, offset)) = thin_block_layout::<H, T>(len) else {
-            return Err(AllocFailure::CapacityOverflow {
-                what: type_name::<T>(),
-                len: 0,
-                additional: len,
-            });
-        };
+        let (layout, offset, count) = block_layout::<CapThinHeader<H>, T>(len)?;
         let block = alloc
             .allocate(layout)
             .map_err(|_| AllocFailure::Refused { what: type_name::<Self>(), layout })?
@@ -3837,7 +3843,7 @@ impl<H, T> ThinArc<H, T> {
         // SAFETY: `block` is aligned to `CapThinHeader<H>` and uninitialized in its header prefix.
         unsafe {
             block.as_ptr().cast::<CapThinHeader<H>>().write(CapThinHeader {
-                prefix: CapThinPrefix { strong: AtomicU32::new(1), len: len as u32 },
+                prefix: CapThinPrefix { strong: AtomicU32::new(1), len: count },
                 header,
             });
         }
@@ -3971,7 +3977,7 @@ impl<H, T> ThinArc<H, T> {
 /// `ptr` must point to a live `ThinArc<H, T>` block with an initialized header and
 /// the number of initialized tail elements recorded in its prefix. For a mortal block,
 /// the caller must surrender one strong count and any supplied allocator must own
-/// the block with the layout computed by `thin_block_layout::<H, T>` for that length.
+/// the block with the layout computed by `block_layout::<CapThinHeader<H>, T>` for that length.
 #[inline]
 unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
     // SAFETY: offset 0 is always a live `CapThinPrefix`.
@@ -3985,7 +3991,7 @@ unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
     }
     atomic::fence(Acquire);
     let len = prefix.len as usize;
-    let layout = alloc.map(|_| thin_block_layout::<H, T>(len).expect("invalid ThinArc layout").0);
+    let layout = alloc.map(|_| block_layout::<CapThinHeader<H>, T>(len).unwrap_or_else(|why| fail(why)).0);
     let _dealloc = DropGuard::new((alloc, layout), |(alloc, layout)| {
         if let (Some(a), Some(layout)) = (alloc, layout) {
             // SAFETY: `ptr` was allocated in `a` with `layout`, freed once.
@@ -4346,8 +4352,8 @@ impl<T: Ord> Heap4<T> {
 
     pub fn pop_planted(&mut self, plant: impl Planted<Heap4Plant>) -> Option<T> {
         let mut last = self.data.pop()?;
-        if !self.data.is_empty() {
-            mem::swap(&mut last, &mut self.data[0]);
+        if let Some(top) = self.data.as_mut_slice().first_mut() {
+            mem::swap(&mut last, top);
             // SAFETY: heap is non-empty.
             unsafe { self.sift_down(0, plant) };
         }
@@ -4510,13 +4516,17 @@ impl<T, const K: usize> Buckets<T, K> {
 
     #[track_caller]
     pub fn bucket(&self, k: usize) -> &[T] {
-        &self.items[bucket_bounds(&self.ends, k)]
+        crate::buckets::bucket_range(&self.ends, k)
+            .and_then(|range| self.items.as_slice().get(range))
+            .unwrap_or_else(|| out_of_bounds("Buckets::bucket", k, K))
     }
 
     #[track_caller]
     pub fn bucket_mut(#[blaze::consumes] &mut self, k: usize) -> &mut [T] {
-        let range = bucket_bounds(&self.ends, k);
-        &mut self.items[range]
+        let items = self.items.as_mut_slice();
+        crate::buckets::bucket_range(&self.ends, k)
+            .and_then(|range| items.get_mut(range))
+            .unwrap_or_else(|| out_of_bounds("Buckets::bucket_mut", k, K))
     }
 
     pub fn as_slice(&self) -> &[T] {
@@ -4551,13 +4561,6 @@ impl<T, const K: usize> Buckets<T, K> {
     }
 }
 
-#[track_caller]
-fn bucket_bounds(ends: &[u32], k: usize) -> core::ops::Range<usize> {
-    let end = ends[k] as usize;
-    let start = if k == 0 { 0 } else { ends[k - 1] as usize };
-    start..end
-}
-
 impl<T: core::fmt::Debug, const K: usize> core::fmt::Debug for Buckets<T, K> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -4581,14 +4584,14 @@ impl<T, const K: usize> BucketWriter<T, K> {
         let mut write_at = [0; K];
         let mut ends = [0; K];
         let mut total = 0u32;
-        for (k, &count) in counts.counts().iter().enumerate() {
-            write_at[k] = total;
+        for ((start, end), &count) in write_at.iter_mut().zip(ends.iter_mut()).zip(counts.counts().iter()) {
+            *start = total;
             total = total.checked_add(count).ok_or(AllocFailure::CapacityOverflow {
                 what: "Buckets items",
                 len: total as usize,
                 additional: count as usize,
             })?;
-            ends[k] = total;
+            *end = total;
         }
         let slots = CompactVec::try_with_uninit_len(total as usize)?;
         Ok(Self { slots, write_at, ends })
@@ -4604,10 +4607,15 @@ impl<T, const K: usize> BucketWriter<T, K> {
 
     #[track_caller]
     pub fn push(#[blaze::consumes] &mut self, bucket: usize, #[blaze::consumes] item: T) {
-        let pos = self.write_at[bucket];
-        assert!(pos < self.ends[bucket], "BucketWriter::push: bucket {bucket} is full");
-        self.slots[pos as usize].write(item);
-        self.write_at[bucket] = pos + 1;
+        let (Some(pos), Some(&end)) = (self.write_at.get_mut(bucket), self.ends.get(bucket)) else {
+            out_of_bounds("BucketWriter::push", bucket, K);
+        };
+        assert!(*pos < end, "BucketWriter::push: bucket {bucket} is full");
+        let len = self.slots.len();
+        self.slots.as_mut_slice().get_mut(*pos as usize)
+            .unwrap_or_else(|| out_of_bounds("BucketWriter::push", *pos as usize, len))
+            .write(item);
+        *pos += 1;
     }
 
     pub fn is_complete(&self) -> bool {
@@ -4649,16 +4657,18 @@ impl<T, const K: usize> BucketWriter<T, K> {
             return;
         }
         let ptr = slots.as_mut_ptr().cast::<T>();
-        let drop_bucket = |k| {
-            let start = bucket_bounds(ends, k).start;
-            let len = write_at[k] as usize - start;
+        let drop_bucket = |(start, written): (u32, u32)| {
+            let start = start as usize;
+            let len = written as usize - start;
             // SAFETY: The writer initialized exactly this prefix of bucket k. Each bucket
             // is visited once, and the slice drop also tears down the tail on unwind.
             unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.add(start), len)) };
         };
-        let mut remaining = DropGuard::new(0..K, |rest| rest.for_each(drop_bucket));
-        for k in &mut *remaining {
-            drop_bucket(k);
+        let starts = core::iter::once(0).chain(ends.iter().copied());
+        let prefixes = starts.zip(write_at.iter().copied());
+        let mut remaining = DropGuard::new(prefixes, |rest| rest.for_each(drop_bucket));
+        for prefix in &mut *remaining {
+            drop_bucket(prefix);
         }
     }
 }
@@ -4812,7 +4822,7 @@ impl<K: Ord, V> FlatMap<K, V> {
         K: Borrow<Q>,
     {
         let at = sorted::search(self.as_slice(), key).ok()?;
-        Some(&mut self.entries[at].1)
+        Some(&mut self.entries.as_mut_slice().get_mut(at)?.1)
     }
 
     pub fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
@@ -4820,7 +4830,7 @@ impl<K: Ord, V> FlatMap<K, V> {
         K: Borrow<Q>,
     {
         let at = sorted::search(self.as_slice(), key).ok()?;
-        let (key, value) = &self.entries[at];
+        let (key, value) = self.as_slice().get(at)?;
         Some((key, value))
     }
 
@@ -4835,7 +4845,12 @@ impl<K: Ord, V> FlatMap<K, V> {
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>>
     using alloc: Alloc<'_> {
         match sorted::search(self.as_slice(), &key) {
-            Ok(at) => Ok(Some(mem::replace(&mut self.entries[at].1, value))),
+            Ok(at) => {
+                let len = self.entries.len();
+                let entry = self.entries.as_mut_slice().get_mut(at)
+                    .unwrap_or_else(|| out_of_bounds("FlatMap::try_insert", at, len));
+                Ok(Some(mem::replace(&mut entry.1, value)))
+            }
             Err(at) => self.entries.try_insert_shift(at, (key, value)).map(|()| None),
         }
     }
@@ -4868,7 +4883,7 @@ impl<K: Ord, V> FlatMap<K, V> {
         K: Borrow<Q>,
     {
         let entries = self.as_slice();
-        sorted::Iter::over(&entries[sorted::range_of(entries, range)])
+        sorted::Iter::over(entries.get(sorted::range_of(entries, range)).unwrap_or(&[]))
     }
 }
 
@@ -4962,7 +4977,8 @@ impl<K: Ord> FlatSet<K> {
     pub fn from_sorted(#[blaze::consumes] values: CompactVec<K>) -> Result<Self, NotSorted>
     using alloc: Alloc<'_> {
         let guard = crate::LinearGuard::new(values, |values| values.drop_with(alloc));
-        if let Some(at) = guard.as_slice().windows(2).position(|pair| pair[0] >= pair[1]) {
+        let values = guard.as_slice();
+        if let Some(at) = values.iter().zip(values.iter().skip(1)).position(|(a, b)| a >= b) {
             drop(guard);
             return Err(NotSorted { at: at + 1 });
         }
@@ -4981,7 +4997,7 @@ impl<K: Ord> FlatSet<K> {
         K: Borrow<Q>,
     {
         let at = self.find(value).ok()?;
-        Some(&self.values[at])
+        self.as_slice().get(at)
     }
 
     pub fn contains<Q: Ord + ?Sized>(&self, value: &Q) -> bool
@@ -5037,7 +5053,7 @@ impl<K: Ord> FlatSet<K> {
             Bound::Excluded(value) => values.partition_point(|held| held.borrow() < value),
             Bound::Unbounded => values.len(),
         };
-        values[start..end.max(start)].iter()
+        values.get(start..end).unwrap_or(&[]).iter()
     }
 }
 
@@ -5137,7 +5153,10 @@ impl<T: Pack, const K: usize> Packed<T, K> {
         let mut bytes = DropGuard::new(&mut self.bytes, |bytes| bytes.truncate(start));
         // SAFETY: the reservation above ensured space for the entire encoding.
         unsafe { bytes.extend_elem_unchecked(0u8, size) };
-        value.pack(&mut bytes.as_mut_slice()[start..]);
+        let dst = bytes.as_mut_slice().get_mut(start..).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: start, additional: size,
+        })?;
+        value.pack(dst);
         let _ = DropGuard::dismiss(bytes);
         if checkpoint {
             // SAFETY: `self.index` has room for 1 more element.
@@ -5179,7 +5198,7 @@ impl<T: Pack, const K: usize> Packed<T, K> {
             },
         };
         let first = at - skip;
-        let mut iter = packed::Iter::new(&self.bytes.as_slice()[start..], self.len - first);
+        let mut iter = packed::Iter::new(self.bytes.as_slice().get(start..)?, self.len - first);
         for _ in 0..skip {
             let _ = iter.next();
         }
@@ -5299,7 +5318,7 @@ impl<T> SharedSegs<T> {
             return None;
         }
         let (s, at) = segs::locate(i);
-        let seg = self.segs[s].load(Relaxed);
+        let seg = self.segs.get(s)?.load(Relaxed);
         assert!(!seg.is_null(), "cap::SharedSegs: published index has null segment");
         // SAFETY: `i < published len`, slot initialized before Release store and never mutated again.
         Some(unsafe { &*seg.add(at) })
@@ -5312,12 +5331,12 @@ impl<T> SharedSegs<T> {
         // can never leave dropped slots published (UAF / double-drop on subsequent read or teardown).
         let len = core::mem::replace(self.len.get_mut(), 0);
         let mut detached = [ptr::null_mut::<T>(); segs::SEGMENTS];
-        for (s, slot) in self.segs.iter_mut().enumerate() {
+        for (s, (slot, saved)) in self.segs.iter_mut().zip(detached.iter_mut()).enumerate() {
             let seg = *slot.get_mut();
             if seg.is_null() {
                 break;
             }
-            detached[s] = seg;
+            *saved = seg;
             if s > 0 {
                 *slot.get_mut() = ptr::null_mut();
             }
@@ -5365,13 +5384,17 @@ impl<T> Appender<'_, T> {
             Ok(slot) => slot,
             Err(why) => return Err(Refused { value, why }),
         };
-        let mut seg = self.segs.segs[s].load(Relaxed);
+        let Some(slot) = self.segs.segs.get(s) else {
+            let why = AllocFailure::CapacityOverflow { what: type_name::<T>(), len: i, additional: 1 };
+            return Err(Refused { value, why });
+        };
+        let mut seg = slot.load(Relaxed);
         if seg.is_null() {
             seg = match segs::allocate_segment::<T, _>(&alloc, s, i) {
                 Ok(ptr) => ptr.as_ptr(),
                 Err(why) => return Err(Refused { value, why }),
             };
-            self.segs.segs[s].store(seg, Relaxed);
+            slot.store(seg, Relaxed);
         }
         // SAFETY: slot `at` in segment `s` is past the published length and exclusively ours.
         unsafe { seg.add(at).write(value) };
@@ -5460,13 +5483,17 @@ impl<T> Lists<T> {
 
     #[inline]
     pub fn items(&self) -> &[T] {
-        &self.items.as_slice()[..self.items_len()]
+        let len = self.items_len();
+        self.items.as_slice().get(..len)
+            .unwrap_or_else(|| out_of_bounds("Lists::items", len, self.items.len()))
     }
 
     #[inline]
     pub fn items_mut(#[blaze::consumes] &mut self) -> &mut [T] {
         let len = self.items_len();
-        &mut self.items.as_mut_slice()[..len]
+        let available = self.items.len();
+        self.items.as_mut_slice().get_mut(..len)
+            .unwrap_or_else(|| out_of_bounds("Lists::items_mut", len, available))
     }
 
     #[inline]
@@ -5478,8 +5505,8 @@ impl<T> Lists<T> {
     #[inline]
     pub fn get(&self, row: usize) -> Option<&[T]> {
         let end = *self.ends.get(row)? as usize;
-        let start = if row == 0 { 0 } else { self.ends[row - 1] as usize };
-        Some(&self.items.as_slice()[start..end])
+        let start = if row == 0 { 0 } else { *self.ends.get(row - 1)? as usize };
+        self.items.as_slice().get(start..end)
     }
 
     /// Returns the row at `row`, panicking if the index is out of bounds.
@@ -5674,7 +5701,7 @@ impl<T> OpenRow<'_, T> {
     #[blaze::consumes]
     pub fn try_finish(self) -> Result<usize, AllocFailure> using alloc: Alloc<'_> {
         let row = self.lists.len();
-        let end = self.lists.items.len() as u32;
+        let end = self.lists.items.raw.len;
         self.lists.ends.try_push(end).map_err(|refused| refused.why)?;
         Ok(row)
     }
@@ -5805,19 +5832,11 @@ impl<'a> ByteCursor<'a> {
     pub fn try_fill_bytes(&mut self, byte: u8, count: usize) -> Result<(), AllocFailure>
     using alloc: Alloc<'_>
     {
-        if count == 0 {
-            return Ok(());
-        }
-        self.vec.try_reserve(count)?;
-        let pat = [byte; 64];
-        let mut rem = count;
-        while rem > 0 {
-            let chunk = rem.min(pat.len());
-            // SAFETY: reserved `count` bytes above.
-            unsafe { self.vec.raw.extend_from_slice_unchecked(&pat[..chunk]) };
-            rem -= chunk;
-        }
-        Ok(())
+        let len = self.vec.len();
+        let end = len.checked_add(count).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<u8>(), len, additional: count,
+        })?;
+        self.vec.try_resize(end, byte)
     }
 
     /// Copies an LZ77 back-reference of `match_len` bytes from `self.len() - offset` into spare

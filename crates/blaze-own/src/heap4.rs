@@ -211,8 +211,8 @@ impl<T: Ord, A: Allocator> Heap4<T, A> {
     /// [`Heap4::pop`] with its plant taken through the seam (a control's entry).
     pub fn pop_planted(&mut self, plant: impl Planted<Heap4Plant>) -> Option<T> {
         let mut last = self.data.pop()?;
-        if !self.data.is_empty() {
-            core::mem::swap(&mut last, &mut self.data[0]);
+        if let Some(root) = self.data.first_mut() {
+            core::mem::swap(&mut last, root);
             // SAFETY: the heap is not empty.
             unsafe { self.sift_down(0, plant) };
         }

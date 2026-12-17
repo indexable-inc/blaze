@@ -96,13 +96,12 @@
 // The fast paths of `spec`: one block copy or one byte search where a generic method would go
 // element by element.
 #![feature(min_specialization, trusted_len, trivial_clone)]
-#![allow(internal_features, reason = "`min_specialization`, within the subset std itself uses (`spec`)")]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 // Rule 83's defaulted tunables in an options struct.
 #![feature(default_field_values)]
 #![register_tool(blaze)]
-// Below bstd: core and this crate only. The `std` bridges below each have a named allow.
+// Below bstd: only the host imports below need std.
 #![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
@@ -113,11 +112,15 @@
 #[cfg(test)]
 extern crate std;
 
-// Shipped code sees `std` only in the bridge of the `std` feature, and only inside the
-// modules that are it, each with its own `extern crate std` under its named allow (as
-// blaze-data's `std_types`): `alloc_ref::global` (`Heap`, `Alloc::global()`) and
-// `text::std_paths` (`AsRef<OsStr>`/`AsRef<Path>` for `String`), and the heap-backed
-// bump arena. The root names `std` for tests alone.
+#[cfg(any(test, feature = "std"))]
+#[allow(blaze::std_use, reason = "the process allocator and host path types have no core equivalents")]
+mod host {
+    extern crate std;
+
+    pub(super) use self::std::alloc::Global;
+    #[cfg(feature = "std")]
+    pub(super) use self::std::{ffi::OsStr, path::Path};
+}
 
 // `macro_use`: the crate's own code names `vec_in!` and `soa!` by textual scope; a path
 // (`crate::vec_in!`) to an exported macro is refused in a crate whose root carries a tool
@@ -184,7 +187,6 @@ pub mod spin;
 pub mod sorted_slice;
 pub mod spec;
 #[cfg(any(test, feature = "std"))]
-#[allow(blaze::std_use, reason = "the std feature's heap-backed bump arena")]
 mod heap_arena;
 #[cfg(feature = "std")]
 pub use heap_arena::{HeapArena, HeapArenaOpts};

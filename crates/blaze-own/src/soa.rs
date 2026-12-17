@@ -49,7 +49,6 @@ use core::{
     iter::FusedIterator,
     marker::PhantomData,
     mem::{DropGuard, align_of, size_of},
-    num::NonZero,
     ptr::{self, NonNull},
     slice,
 };
@@ -172,9 +171,12 @@ impl Cols {
     /// sentinel permits a zero offset and an empty slice.
     #[inline]
     unsafe fn at<T>(self, field: usize, row: usize) -> *mut T {
+        let Some(&start) = self.starts.get(field) else {
+            out_of_bounds("Cols::at", field, MOST_FIELDS);
+        };
         // SAFETY: a nonzero byte offset stays within the slab or one past it.
         // Zero offsets, including every ZST offset, need no allocation.
-        unsafe { self.starts[field].cast::<T>().add(row) }
+        unsafe { start.cast::<T>().add(row) }
     }
 }
 
@@ -367,11 +369,10 @@ pub(crate) unsafe fn shift<C: Columns>(cols: Cols, from: usize, to: usize, rows:
     if rows == 0 {
         return;
     }
-    for (field, info) in C::FIELDS.iter().enumerate() {
+    for (info, &start) in C::FIELDS.iter().zip(cols.starts.iter()) {
         if info.size == 0 {
             continue;
         }
-        let start = cols.starts[field];
         // SAFETY: `rows > 0` and `info.size > 0`, so both ranges are in the live column (the
         // caller's promise); `copy` allows the overlap.
         unsafe { ptr::copy(start.add(from * info.size), start.add(to * info.size), rows * info.size) };
@@ -381,11 +382,8 @@ pub(crate) unsafe fn shift<C: Columns>(cols: Cols, from: usize, to: usize, rows:
 /// Dangling non-null base pointer aligned to `C::ALIGN`, used for empty or ZST-only SoA slabs.
 #[inline(always)]
 pub(crate) const fn dangling_for<C: Columns>() -> NonNull<u8> {
-    // `C::ALIGN` is a power of two, so never 0.
-    match NonZero::new(C::ALIGN) {
-        Some(align) => NonNull::without_provenance(align),
-        None => panic!("an alignment is not 0"),
-    }
+    // The sealed tuple type is at least as aligned as each of its fields.
+    NonNull::<C>::dangling().cast()
 }
 
 /// Single-slab [`Layout`] for `cap` rows of `C`, or `None` on size/layout overflow.
@@ -393,6 +391,13 @@ pub(crate) const fn dangling_for<C: Columns>() -> NonNull<u8> {
 pub(crate) fn layout_for<C: Columns>(cap: usize) -> Option<Layout> {
     let size = C::ROW_SIZE.checked_mul(cap)?;
     Layout::from_size_align(size, C::ALIGN).ok()
+}
+
+/// A permutation moves one column at a time through this scratch allocation.
+pub(crate) fn scratch_layout<C: Columns>(len: usize) -> Layout {
+    let overflow = AllocFailure::CapacityOverflow { what: type_name::<C>(), len: 0, additional: len };
+    let Some(bytes) = C::MOST_SIZE.checked_mul(len) else { fail(overflow) };
+    Layout::from_size_align(bytes, C::ALIGN).unwrap_or_else(|_| fail(overflow))
 }
 
 /// Clamp speculative growth to the largest layout, keeping oversized requests
@@ -412,7 +417,10 @@ pub(crate) fn col_start_in<C: Columns>(base: NonNull<u8>, cap: usize, field: usi
     // directly to preserve its provenance across all disjoint columns.
     // A row of fields sized 0 has every prefix 0, so its capacity of `usize::MAX` / `u32::MAX`
     // multiplies to 0; otherwise `prefix * cap <= row_size * cap`, the block's size.
-    base.as_ptr().wrapping_add(C::PREFIX[field].wrapping_mul(cap))
+    let Some(&offset) = C::PREFIX.get(field) else {
+        out_of_bounds("Soa::col_start_in", field, MOST_FIELDS);
+    };
+    base.as_ptr().wrapping_add(offset.wrapping_mul(cap))
 }
 
 /// Computes all column start pointers for a slab at `base` of capacity `cap`.
@@ -788,6 +796,7 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         let additional = new_cap - self.len;
         let overflow = AllocFailure::CapacityOverflow { what, len: self.len, additional };
         let layout = Soa::<C, A>::layout(new_cap).ok_or(overflow)?;
+        let old = Soa::<C, A>::layout(self.cap).ok_or(overflow)?;
         let block = self.alloc.allocate(layout).map_err(|_| AllocFailure::Refused { what, layout })?;
         let base = block.cast::<u8>();
         if self.len != 0 {
@@ -816,7 +825,6 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         self.base = base;
         self.cap = new_cap;
         if old_cap != 0 {
-            let Some(old) = Soa::<C, A>::layout(old_cap) else { unreachable!("the block was made with it") };
             // SAFETY: the old block is `alloc`'s for that layout (the invariant), freed once.
             unsafe { self.alloc.deallocate(old_base, old) };
             #[cfg(test)]
@@ -1023,11 +1031,10 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         self.len = 0;
         let compact = Compact::<C> { len: &mut self.len, cols, read: 0, write: 0, total: len, _rows: PhantomData };
         let mut at = DropGuard::new(compact, Compact::finish);
-        while at.read < len {
-            let read = at.read;
+        for (read, &keep_row) in kept.iter().enumerate() {
             // Counted as gone before its drop, so a panic there does not drop it again.
             at.read += 1;
-            if !kept[read] {
+            if !keep_row {
                 // SAFETY: row `read` holds values no longer counted, read out once; dropping the
                 // tuple drops every field, a panic in one among the ways.
                 drop(unsafe { C::read(cols, read) });
@@ -1103,10 +1110,7 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         let mut order = Vec::with_capacity_in(len, &self.alloc);
         order.extend(keyed.iter().map(|&(_, row)| row));
         drop(keyed);
-        let bytes = C::MOST_SIZE * len;
-        let Ok(layout) = Layout::from_size_align(bytes, C::ALIGN) else {
-            unreachable!("no larger than the block, whose layout was made")
-        };
+        let layout = scratch_layout::<C>(len);
         let Ok(scratch) = self.alloc.allocate(layout) else {
             fail(AllocFailure::Refused { what: type_name::<C>(), layout });
         };
@@ -1133,7 +1137,9 @@ unsafe impl<#[may_dangle] C: Columns, A: Allocator> Drop for Soa<C, A> {
         // The block is freed after the rows, a panicking drop among the ways.
         let _free = DropGuard::new(&self.alloc, move |alloc: &A| {
             if C::ROW_SIZE != 0 && cap != 0 {
-                let Some(layout) = Soa::<C, A>::layout(cap) else { unreachable!("the block was made with it") };
+                let layout = Soa::<C, A>::layout(cap).unwrap_or_else(|| {
+                    fail(AllocFailure::CapacityOverflow { what: type_name::<C>(), len: 0, additional: cap })
+                });
                 // SAFETY: the block is `alloc`'s for that layout (the invariant), freed once.
                 unsafe { alloc.deallocate(base, layout) };
             }

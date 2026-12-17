@@ -346,8 +346,7 @@ impl<T: ?Sized, A: Allocator> Rc<T, A> {
 unsafe fn value_block<T: ?Sized>(value: *const T) -> NonNull<Inner<T>> {
     // SAFETY: the metadata is valid (the caller's promise); only the alignment is read.
     let align = unsafe { Layout::for_value_raw(value) }.align();
-    let offset = crate::raw::checked_align_up(Layout::new::<Inner<()>>().size(), align)
-        .expect("valid Rc header layout");
+    let offset = crate::arc::header_offset(Layout::new::<Inner<()>>().size(), align);
     // SAFETY: the block begins `offset` bytes before its value, in one allocation.
     let block = unsafe { value.byte_sub(offset) } as *mut Inner<T>;
     // SAFETY: inside a block, so not null.

@@ -118,6 +118,7 @@
     "BorrowProgram.uses records only (place, point). Direct access and use through a mutable loan are indistinguishable. Rejecting every use during a loan would reject valid programs. Require explicit access origin and loan ID plus proof of validity on every incoming path before production use. May-live CFG facts alone cannot establish that.",
     "H249 (#4127) aligned fallible push signatures with blaze-own/blaze-qtt and removed Stage-0-incompatible is_sorted (source-only audit; compilation and tests deferred per Horde directive).",
     "H271 static review after #4127 found no remaining .is_aligned(), addr, with_addr, is_sorted or Waker::noop calls in src. No source changes, builds or tests.",
-    "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H315 safe-by-default and Stage-0 static audit. Checked production kernel, proof and game code. No changes needed for the six rules. No source edits, compilation or tests."
   ]
 }

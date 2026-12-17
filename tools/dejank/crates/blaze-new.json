@@ -59,6 +59,7 @@
     "H225 static review found forbid(unsafe_code) already present, no unsafe code, listed Stage-0 traps, narrowing casts, alignment rounding or reachable direct panic sites. The remaining wildcard rejects unknown VCS strings. PackageEdition::of_manifest returns Result<PackageEdition, NoEdition> and rejects invalid Rust years. BlazeEdition::of_manifest returns Result<Option<BlazeEdition>, NoEdition> and accepts any non-Blaze string as Ok(None). No deprecated caller exists here. Builds and tests were not run.",
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H271 static review after #4127 found no remaining .is_aligned(), addr, with_addr, is_sorted or Waker::noop calls in src. No source changes, builds or tests.",
-    "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H315 safe-by-default and Stage-0 static audit. Checked package creation, manifest and workspace handling. The VCS wildcard matches unknown strings. The embedded Rust test template is generated text. No source edits, compilation or tests."
   ]
 }

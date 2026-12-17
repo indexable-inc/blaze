@@ -637,10 +637,13 @@ impl<T, A: Allocator> Vec<T, A> {
         if n <= 20 {
             // Insertion by adjacent swaps: the slice is a permutation of itself after every step.
             for end in 1..n {
-                let mut at = end;
-                while at > 0 && cmp(&values[at], &values[at - 1]) == Ordering::Less {
-                    values.swap(at, at - 1);
-                    at -= 1;
+                for at in (1..=end).rev() {
+                    let (before, after) = values.split_at_mut(at);
+                    let (Some(prev), Some(curr)) = (before.last_mut(), after.first_mut()) else { break };
+                    if cmp(curr, prev) != Ordering::Less {
+                        break;
+                    }
+                    core::mem::swap(prev, curr);
                 }
             }
             return Ok(());
@@ -656,26 +659,25 @@ impl<T, A: Allocator> Vec<T, A> {
         let (mut from, mut into) = (order, spare);
         let mut width = 1;
         while width < n {
-            let mut start = 0;
-            while start < n {
-                let middle = (start + width).min(n);
-                let end = (start + 2 * width).min(n);
-                let (mut left, mut right, mut out) = (start, middle, start);
-                while left < middle && right < end {
+            for (runs, output) in from.chunks(2 * width).zip(into.chunks_mut(2 * width)) {
+                let (mut left, mut right) = runs.split_at(width.min(runs.len()));
+                let mut out = output.iter_mut();
+                while let (Some((&l, ls)), Some((&r, rs))) = (left.split_first(), right.split_first()) {
+                    // Each pass permutes 0..n, so both positions refer to live values.
+                    let (Some(a), Some(b)) = (values.get(l), values.get(r)) else { break };
+                    let Some(slot) = out.next() else { break };
                     // Stable: the right run's value goes first only when strictly less.
-                    if cmp(&values[from[right]], &values[from[left]]) == Ordering::Less {
-                        into[out] = from[right];
-                        right += 1;
+                    if cmp(b, a) == Ordering::Less {
+                        *slot = r;
+                        right = rs;
                     } else {
-                        into[out] = from[left];
-                        left += 1;
+                        *slot = l;
+                        left = ls;
                     }
-                    out += 1;
                 }
-                into[out..out + (middle - left)].copy_from_slice(&from[left..middle]);
-                out += middle - left;
-                into[out..out + (end - right)].copy_from_slice(&from[right..end]);
-                start = end;
+                for (slot, &source) in out.zip(left.iter().chain(right.iter())) {
+                    *slot = source;
+                }
             }
             core::mem::swap(&mut from, &mut into);
             width *= 2;
@@ -684,14 +686,10 @@ impl<T, A: Allocator> Vec<T, A> {
         // swap a step, marking each place done.
         const DONE: usize = usize::MAX;
         for first in 0..n {
-            if from[first] == DONE {
-                continue;
-            }
             let mut at = first;
-            loop {
-                let source = from[at];
-                from[at] = DONE;
-                if source == first {
+            while let Some(slot) = from.get_mut(at) {
+                let source = core::mem::replace(slot, DONE);
+                if source == DONE || source == first {
                     break;
                 }
                 values.swap(at, source);

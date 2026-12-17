@@ -57,7 +57,7 @@ const MAX_REFCOUNT: u32 = 1 << 30;
 
 #[inline(always)]
 pub(crate) const fn is_immortal_count(count: u32) -> bool {
-    (count as i32) < 0
+    count & (1 << 31) != 0
 }
 
 /// A shared borrow allows arbitrarily many concurrent clones. Check and increment in one
@@ -106,22 +106,20 @@ static EMPTY_STR: HeaderPrefix = HeaderPrefix { strong: AtomicU32::new(u32::MAX)
 /// Independent of `len`; matches the offset returned by [`Layout::extend`] in [`block_layout`].
 #[inline(always)]
 const fn data_offset<H, T, A>() -> usize {
-    crate::raw::checked_align_up(size_of::<ThinArcHeader<H, A>>(), align_of::<T>())
-        .expect("valid ThinArc header layout")
+    crate::arc::header_offset(size_of::<ThinArcHeader<H, A>>(), align_of::<T>())
 }
 
-/// Computes the combined `(layout, data_offset)` for a [`ThinArcHeader<H, A>`] followed by
+/// Computes the combined `(layout, data_offset, stored_len)` for either thin header followed by
 /// `[T; len]`, padded to the combined alignment.
 #[inline]
-fn block_layout<H, T, A>(len: usize) -> Option<(Layout, usize)> {
-    if len > u32::MAX as usize {
-        return None;
-    }
-    let header_layout = Layout::new::<ThinArcHeader<H, A>>();
-    let slice_layout = Layout::array::<T>(len).ok()?;
-    let (combined, offset) = header_layout.extend(slice_layout).ok()?;
-    debug_assert_eq!(offset, data_offset::<H, T, A>());
-    Some((combined.pad_to_align(), offset))
+pub(crate) fn block_layout<Header, T>(len: usize) -> Result<(Layout, usize, u32), AllocFailure> {
+    let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len: 0, additional: len };
+    let stored_len = u32::try_from(len).map_err(|_| overflow)?;
+    let header_layout = Layout::new::<Header>();
+    let slice_layout = Layout::array::<T>(len).map_err(|_| overflow)?;
+    let (combined, offset) = header_layout.extend(slice_layout).map_err(|_| overflow)?;
+    debug_assert_eq!(offset, crate::arc::header_offset(header_layout.size(), align_of::<T>()));
+    Ok((combined.pad_to_align(), offset, stored_len))
 }
 
 /// A thin (single-pointer) atomically reference-counted header `H` paired with an inline slice
@@ -130,7 +128,7 @@ fn block_layout<H, T, A>(len: usize) -> Option<(Layout, usize)> {
 /// # Invariants
 ///
 /// - For every public constructor of `ThinArc`, `ptr` points to a live block allocated by `alloc`
-///   with `block_layout::<H, T, A>(len)`, with full-block provenance; its `HeaderPrefix`,
+///   with `block_layout::<ThinArcHeader<H, A>, T>(len)`, with full-block provenance; its `HeaderPrefix`,
 ///   `alloc`, `header`, and `len` trailing `T` values at `data_offset::<H, T, A>()` are
 ///   initialized, and `strong` accounts for this handle (or is immortal). Evidence: [`tests::drop_counts_no_leaks_no_double_drops`].
 /// - For the private empty-string sentinel used exclusively by [`ThinStr`], `ptr` points to
@@ -187,13 +185,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     {
         let mut iter = items.into_iter();
         let len = iter.len();
-        let Some((layout, offset)) = block_layout::<H, T, A>(len) else {
-            return Err(AllocFailure::CapacityOverflow {
-                what: type_name::<T>(),
-                len: 0,
-                additional: len,
-            });
-        };
+        let (layout, offset, stored_len) = block_layout::<ThinArcHeader<H, A>, T>(len)?;
         let block = alloc
             .allocate(layout)
             .map_err(|_| AllocFailure::Refused { what: type_name::<ThinArc<H, T, A>>(), layout })?
@@ -226,7 +218,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         // prefix; `header` and `alloc` move in once.
         unsafe {
             block.as_ptr().cast::<ThinArcHeader<H, A>>().write(ThinArcHeader {
-                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: len as u32 },
+                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: stored_len },
                 alloc,
                 header,
             });
@@ -261,13 +253,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         T: Clone,
     {
         let len = slice.len();
-        let Some((layout, offset)) = block_layout::<H, T, A>(len) else {
-            return Err(AllocFailure::CapacityOverflow {
-                what: type_name::<T>(),
-                len: 0,
-                additional: len,
-            });
-        };
+        let (layout, offset, stored_len) = block_layout::<ThinArcHeader<H, A>, T>(len)?;
         let block = alloc
             .allocate(layout)
             .map_err(|_| AllocFailure::Refused { what: type_name::<ThinArc<H, T, A>>(), layout })?
@@ -292,7 +278,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         // region; `header` and `alloc` move in once.
         unsafe {
             block.as_ptr().cast::<ThinArcHeader<H, A>>().write(ThinArcHeader {
-                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: len as u32 },
+                prefix: HeaderPrefix { strong: AtomicU32::new(1), len: stored_len },
                 alloc,
                 header,
             });
@@ -524,8 +510,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     fn drop_slow(&mut self) {
         let block = self.ptr;
         let len = self.prefix().len as usize;
-        // SAFETY: a live heap block was allocated with `block_layout::<H, T, A>(len)`.
-        let (layout, offset) = unsafe { block_layout::<H, T, A>(len).unwrap_unchecked() };
+        let (layout, offset, _) = block_layout::<ThinArcHeader<H, A>, T>(len).unwrap_or_else(|why| fail(why));
         let hdr = block.as_ptr().cast::<ThinArcHeader<H, A>>();
         // SAFETY: we are the sole owner; move `alloc` out once so it stays available to
         // deallocate the block even if dropping `header` or any `T` panics.

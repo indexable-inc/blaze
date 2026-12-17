@@ -99,9 +99,7 @@ impl<T, A: Allocator> Drop for OneSegDealloc<'_, T, A> {
     fn drop(&mut self) {
         if (self.s > 0 || !self.keep_first) && size_of::<T>() != 0 {
             // `segment_layout` succeeded when the segment was made.
-            let Ok(layout) = segment_layout::<T>(self.s, 0) else {
-                unreachable!("the segment was made with this layout");
-            };
+            let layout = segment_layout::<T>(self.s, 0).unwrap_or_else(|failure| fail(failure));
             // SAFETY: allocated by `self.alloc` with this layout, freed once.
             unsafe { self.alloc.deallocate(NonNull::new_unchecked(self.seg.cast::<u8>()), layout) };
         }
@@ -120,9 +118,8 @@ struct SegsTearDown<'a, T, A: Allocator> {
 
 impl<T, A: Allocator> SegsTearDown<'_, T, A> {
     fn run(&mut self) {
-        while self.next_s < SEGMENTS {
+        while let Some(&seg) = self.segs.get(self.next_s) {
             let s = self.next_s;
-            let seg = self.segs[s];
             if seg.is_null() {
                 self.next_s = SEGMENTS;
                 break;
@@ -274,7 +271,7 @@ impl<T, A: Allocator> SharedSegs<T, A> {
         let (s, at) = locate(i);
         // Relaxed: the segment's pointer was stored before the release store of a length past
         // `i`, which the acquire load above read, so it is visible.
-        let seg = self.segs[s].load(Ordering::Relaxed);
+        let seg = self.segs.get(s)?.load(Ordering::Relaxed);
         assert!(!seg.is_null(), "SharedSegs: index {i} is published but its segment {s} is not visible");
         // SAFETY: below the published length: the slot holds a value, never written again.
         Some(unsafe { &*seg.add(at) })
@@ -287,12 +284,12 @@ impl<T, A: Allocator> SharedSegs<T, A> {
         // can never leave dropped slots published (UAF / double-drop on subsequent read or drop).
         let len = core::mem::replace(self.len.get_mut(), 0);
         let mut detached = [ptr::null_mut::<T>(); SEGMENTS];
-        for (s, slot) in self.segs.iter_mut().enumerate() {
+        for (s, (slot, dst)) in self.segs.iter_mut().zip(detached.iter_mut()).enumerate() {
             let seg = *slot.get_mut();
             if seg.is_null() {
                 break;
             }
-            detached[s] = seg;
+            *dst = seg;
             if s > 0 {
                 *slot.get_mut() = ptr::null_mut();
             }
@@ -344,14 +341,18 @@ impl<T, A: Allocator> Appender<'_, T, A> {
             Ok(slot) => slot,
             Err(why) => return Err(Refused { value, why }),
         };
-        let mut seg = self.segs.segs[s].load(Ordering::Relaxed);
+        let Some(slot) = self.segs.segs.get(s) else {
+            let why = AllocFailure::CapacityOverflow { what: core::any::type_name::<T>(), len: i, additional: 1 };
+            return Err(Refused { value, why });
+        };
+        let mut seg = slot.load(Ordering::Relaxed);
         if seg.is_null() {
             seg = match allocate_segment::<T, A>(&self.segs.alloc, s, i) {
                 Ok(seg) => seg.as_ptr(),
                 Err(why) => return Err(Refused { value, why }),
             };
             // Relaxed: published by the release store of the length below.
-            self.segs.segs[s].store(seg, Ordering::Relaxed);
+            slot.store(seg, Ordering::Relaxed);
         }
         // SAFETY: the slot is inside segment `s`, past the published length: no reader looks
         // at it until the store below.

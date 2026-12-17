@@ -67,9 +67,11 @@ impl<const N: usize> TextHead<N> {
             kept -= 1;
         }
         let mut head = [0u8; N];
-        head[..kept].copy_from_slice(&text.as_bytes()[..kept]);
+        for (dst, byte) in head.iter_mut().zip(text.bytes().take(kept)) {
+            *dst = byte;
+        }
         // `kept <= N <= 255` (the assert above).
-        TextHead { head, kept: kept as u8, cut: kept < text.len() }
+        TextHead { head, kept: u8::try_from(kept).unwrap_or(u8::MAX), cut: kept < text.len() }
     }
 
     /// The first `N` bytes of `value`'s `Display` form (fewer when a char would be split),
@@ -89,9 +91,10 @@ impl<const N: usize> TextHead<N> {
                 while !text.is_char_boundary(take) {
                     take -= 1;
                 }
-                head.head[at..at + take].copy_from_slice(&text.as_bytes()[..take]);
+                let dst = head.head.get_mut(at..at + take).ok_or(fmt::Error)?;
+                dst.copy_from_slice(text.as_bytes().get(..take).ok_or(fmt::Error)?);
                 // `at + take <= M <= 255` (`shown`'s assert).
-                head.kept = (at + take) as u8;
+                head.kept = u8::try_from(at + take).map_err(|_| fmt::Error)?;
                 head.cut = take < text.len();
                 Ok(())
             }
@@ -107,10 +110,8 @@ impl<const N: usize> TextHead<N> {
 
     /// The bytes kept: whole chars of the text, so valid UTF-8 ([`TextHead::of`]).
     pub fn kept(&self) -> &str {
-        match core::str::from_utf8(&self.head[..usize::from(self.kept)]) {
-            Ok(text) => text,
-            Err(_) => unreachable!("a TextHead keeps whole chars of a `str` (TextHead::of)"),
-        }
+        let bytes = self.head.get(..usize::from(self.kept)).unwrap_or_default();
+        core::str::from_utf8(bytes).unwrap_or_default()
     }
 
     /// Whether the text was longer than what is kept.

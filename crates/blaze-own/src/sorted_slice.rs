@@ -72,7 +72,7 @@ impl<'a, K: Ord, V> SortedSlice<'a, K, V> {
     #[blaze::cost(O(n), space = O(1))]
     #[inline]
     pub fn try_from_sorted(slice: &'a [(K, V)]) -> Option<Self> {
-        if slice.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+        if slice.iter().zip(slice.iter().skip(1)).all(|(a, b)| a.0 <= b.0) {
             Some(Self(slice))
         } else {
             None
@@ -102,8 +102,8 @@ impl<'a, K: Ord, V> SortedSlice<'a, K, V> {
     where
         K: Borrow<Q>,
     {
-        let idx = self.0.binary_search_by(|(k, _)| k.borrow().cmp(key)).ok()?;
-        Some(&self.0[idx].1)
+        let Ok(idx) = self.0.binary_search_by(|(k, _)| k.borrow().cmp(key)) else { return None };
+        self.0.get(idx).map(|(_, value)| value)
     }
 
     /// Returns `true` if `key` is present in O(log N).

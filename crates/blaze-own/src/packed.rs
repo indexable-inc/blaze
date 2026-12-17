@@ -28,6 +28,7 @@ pub trait Pack: Sized {
     fn pack(&self, out: &mut [u8]);
     /// Reads a value from the front of `bytes`, which start with what [`Pack::pack`] wrote
     /// (and may go on past it): the value and how many bytes it took, its `packed_len`.
+    /// Integer implementations panic on a truncated encoding.
     fn unpack(bytes: &[u8]) -> (Self, usize);
 }
 
@@ -46,7 +47,8 @@ macro_rules! pack_int {
             #[inline]
             fn unpack(bytes: &[u8]) -> ($t, usize) {
                 let mut word = [0; size_of::<$t>()];
-                word.copy_from_slice(&bytes[..size_of::<$t>()]);
+                // Preserve a short input for copy_from_slice's exact-width check.
+                word.copy_from_slice(bytes.get(..size_of::<$t>()).unwrap_or(bytes));
                 (<$t>::from_le_bytes(word), size_of::<$t>())
             }
         }
@@ -130,7 +132,10 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
         // Roll back partially packed bytes if user code unwinds. Publish the checkpoint last.
         let mut bytes = DropGuard::new(&mut self.bytes, |bytes: &mut Vec<u8, A>| bytes.truncate(start));
         bytes.resize(start + size, 0);
-        value.pack(&mut bytes.as_mut_slice()[start..]);
+        let out = bytes.as_mut_slice().get_mut(start..).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: start, additional: size,
+        })?;
+        value.pack(out);
         if checkpoint {
             self.index.push(start);
         }
@@ -166,7 +171,7 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
             },
         };
         let first = at - skip;
-        let mut iter = Iter { rest: &self.bytes.as_slice()[start..], left: self.len - first, _values: PhantomData };
+        let mut iter = Iter::<T>::new(self.bytes.as_slice().get(start..)?, self.len - first);
         for _ in 0..skip {
             let _passed = iter.next();
         }
