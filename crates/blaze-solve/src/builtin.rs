@@ -640,7 +640,7 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
                 return Ok(Callable::No);
             }
             let io = cx.import_list(sig.portable, sig.inputs_output, args)?;
-            let io = open_assumption(cx, io, None)?;
+            let io = open_assumption(cx, io, Some(self_ty))?;
             split_sig(cx, io)
         }
         // `FnSig::is_fn_trait_compatible`: "!self.c_variadic() && self.safety().is_safe() &&
@@ -649,8 +649,7 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
         TyKind::FnPtr(_, h) if h.c_variadic => Ok(Callable::No),
         TyKind::FnPtr(io, h) => {
             if h.safety == Safety::Safe && h.abi == crate::term::Abi::Rust {
-                let width = u32::from(cx.tys.fn_binder(cx.resolve(self_ty)).bound_vars);
-                let io = open_assumption(cx, io, Some(width))?;
+                let io = open_assumption(cx, io, Some(self_ty))?;
                 split_sig(cx, io)
             } else {
                 Ok(Callable::No)
@@ -683,8 +682,7 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
             {
                 return Ok(Callable::No);
             }
-            let width = u32::from(cx.tys.fn_binder(cx.resolve(sig)).bound_vars);
-            let io = open_assumption(cx, io, Some(width))?;
+            let io = open_assumption(cx, io, Some(sig))?;
             let inputs = cx.arg(io, 0);
             if is_ty_var(cx.kind(inputs)) {
                 return Ok(Callable::Ambiguous);
@@ -724,15 +722,37 @@ pub(crate) fn operand_width<T: Tys, F: Facts>(
     Ok(width)
 }
 
-/// Instantiate an assumption once, sharing each late-bound slot across all operands.
-pub(crate) fn open_assumption<T: Tys, F: Facts>(
-    cx: &mut Cx<'_, '_, T, F>, io: List, declared: Option<u32>,
-) -> Result<List, Stop> {
-    // Even a zero-width signature must not expose undeclared or escaping slots.
-    let width = operand_width(cx, io, None)?;
-    if declared.is_some_and(|count| width > count) {
+/// Even a nullary signature needs a type as its output. Check operand sorts
+/// before opening bound slots or skipping leaves during well-formedness.
+pub(crate) fn signature_width<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>, sig: Ty, io: List,
+) -> Result<u32, Stop> {
+    if io.len == 0 {
         return Err(malformed());
     }
+    let mut width = 0;
+    for i in 0..io.len {
+        let t = cx.arg(io, i);
+        if non_type(cx.kind(t)) {
+            return Err(malformed());
+        }
+        width = width.max(fold::bound_width(cx.tys, cx.scratch, t)?);
+    }
+    if matches!(cx.kind(sig), TyKind::FnPtr(..)) && width > u32::from(cx.tys.fn_binder(cx.resolve(sig)).bound_vars) {
+        return Err(malformed());
+    }
+    Ok(width)
+}
+
+/// Instantiate an assumption once, sharing each late-bound slot across all operands.
+/// Existential arguments can include lifetimes and consts and have no signature.
+pub(crate) fn open_assumption<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>, io: List, signature: Option<Ty>,
+) -> Result<List, Stop> {
+    let width = match signature {
+        Some(sig) => signature_width(cx, sig, io)?,
+        None => operand_width(cx, io, None)?,
+    };
     if width == 0 {
         return Ok(io);
     }
@@ -742,12 +762,10 @@ pub(crate) fn open_assumption<T: Tys, F: Facts>(
 
 /// A signature's inputs (tupled) and output.
 fn split_sig<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, io: List) -> Result<Callable, Stop> {
-    if io.len == 0 {
-        return Err(malformed());
-    }
-    let inputs = cx.mk_list(&cx.list_range_small(io, 0, io.len - 1))?;
+    let output = io.len.checked_sub(1).ok_or_else(malformed)?;
+    let inputs = cx.mk_list(&cx.list_range_small(io, 0, output))?;
     let tupled = cx.mk(TyKind::Tuple(inputs))?;
-    Ok(Callable::Sig(tupled, cx.arg(io, io.len - 1)))
+    Ok(Callable::Sig(tupled, cx.arg(io, output)))
 }
 
 /// `consider_builtin_fn_trait_candidates` (trait_goals.rs): a callable type implements
@@ -1261,18 +1279,16 @@ fn step_auto_pub_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &
     }
     // `bstd::reflect::auto_*` `inline for` hooks take `T: Sized`, so require `Self: Sized`
     // (unsized structs with a DST tail such as `[u8]` / `str` do not get structural auto-impls).
-    if let Some(sized) = cx.lang(Lang::Sized)? {
-        let p = trait_pred(cx, sized, &[cand.a])?;
-        cx.add(GoalSource::ImplWhereBound, p);
-    }
+    let sized = require_lang(cx, Lang::Sized)?;
+    let p = trait_pred(cx, sized, &[cand.a])?;
+    cx.add(GoalSource::ImplWhereBound, p);
     // `Eq: PartialEq<Self>`: enforce the supertrait so `#[blaze::no_auto(PartialEq)]` or
     // `impl !PartialEq for S` also prevents automatic `Eq`, while an explicit `impl PartialEq`
     // still satisfies the supertrait.
     if lang == Lang::Eq {
-        if let Some(peq) = cx.lang(Lang::PartialEq)? {
-            let p = trait_pred(cx, peq, &[cand.a, cand.a])?;
-            cx.add(GoalSource::ImplWhereBound, p);
-        }
+        let peq = require_lang(cx, Lang::PartialEq)?;
+        let p = trait_pred(cx, peq, &[cand.a, cand.a])?;
+        cx.add(GoalSource::ImplWhereBound, p);
     }
     let mut tys = Vec::new_in(cx.alloc);
     adt_fields(cx, def, args, &mut tys)?;
@@ -1937,9 +1953,9 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     // of the portable table, so comparing types would skip it and let `D` change.
     // The masks use type/const ordinals. Lifetimes precede those arguments
     // in each ADT list and must be preserved by the final equality check.
-    let regions = fold::region_prefix(a_args.len, |i| Some(cx.kind(cx.arg(a_args, i)))).ok_or_else(malformed)?;
+    let regions = fold::region_prefix(a_args.len, |i| Some(cx.kind(cx.arg(a_args, i))))?;
     if a_args.len != b_args.len || a_args.len - regions != adt.generics
-        || fold::region_prefix(b_args.len, |i| Some(cx.kind(cx.arg(b_args, i)))) != Some(regions)
+        || fold::region_prefix(b_args.len, |i| Some(cx.kind(cx.arg(b_args, i))))? != regions
     {
         return Ok(Step::No);
     }

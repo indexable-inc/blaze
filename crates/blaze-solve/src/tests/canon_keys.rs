@@ -321,7 +321,7 @@ fn associated_const_predicates_check_the_normalized_value() {
 }
 
 #[test]
-fn invalid_signed_width_cannot_share_an_unsigned_const_key() -> Result<(), SolveError> {
+fn canonical_keys_reject_invalid_integer_and_const_widths() -> Result<(), SolveError> {
     use core::num::NonZeroU8;
     use crate::term::{IntTy, ValTy};
 
@@ -332,10 +332,28 @@ fn invalid_signed_width_cannot_share_an_unsigned_const_key() -> Result<(), Solve
     let signed = ValTy::Int(IntTy::Bits(NonZeroU8::new(129).expect("nonzero")));
     let unsigned = ValTy::Uint(UintTy::bits(1).expect("u1"));
     assert_eq!(signed.code(), unsigned.code());
-    let bad = tys.mk(TyKind::ConstValue(signed, 1))?;
-    let valid = tys.mk(TyKind::ConstValue(unsigned, 1))?;
-    assert!(matches!(canon.term(&tys, &mut words, bad), Err(SolveError::Malformed(_))));
-    canon.clear();
-    words.clear();
-    canon.term(&tys, &mut words, valid)
+    for bits in [8, 128, 129, 255] {
+        let w = NonZeroU8::new(bits).expect("nonzero");
+        for kind in [
+            TyKind::Int(IntTy::Bits(w)),
+            TyKind::Uint(UintTy::Bits(w)),
+            TyKind::ConstValue(ValTy::Int(IntTy::Bits(w)), 1),
+            TyKind::ConstValue(ValTy::Uint(UintTy::Bits(w)), 1),
+        ] {
+            let bad = tys.mk(kind)?;
+            assert!(matches!(canon.term(&tys, &mut words, bad), Err(SolveError::Malformed(_))));
+            assert!(words.is_empty());
+        }
+    }
+    for kind in [
+        TyKind::Int(IntTy::bits(127).expect("i127")),
+        TyKind::Uint(UintTy::bits(127).expect("u127")),
+        TyKind::ConstValue(unsigned, 1),
+    ] {
+        let valid = tys.mk(kind)?;
+        canon.term(&tys, &mut words, valid)?;
+        canon.clear();
+        words.clear();
+    }
+    Ok(())
 }

@@ -485,23 +485,24 @@ pub fn import<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, root: T
     import_at(tys, s, p, root, inst, core::panic::Location::caller())
 }
 
-/// Lifetime prefix of an ordered argument block (excluding a trait Self).
-/// A missing portable row must not be interpreted as a type argument.
-pub(crate) fn region_prefix(len: u32, kind: impl Fn(u32) -> Option<TyKind>) -> Option<u32> {
-    if len == 0 || !is_region(kind(0)?) {
-        return Some(0);
+/// An ADT contributes a single declaration. Validate the whole block before
+/// using a prefix offset, or a late lifetime can redirect a field obligation
+/// to a different argument than the one selected by `import_args`.
+pub(crate) fn region_prefix(len: u32, kind: impl Fn(u32) -> Option<TyKind>) -> Result<u32, SolveError> {
+    if len as usize > MAX_WALK {
+        return Err(SolveError::Limit(Limit::Walk));
     }
-    let mut lo = 1;
-    let mut hi = len;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if is_region(kind(mid)?) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+    let mut regions = 0;
+    for i in 0..len {
+        let k = kind(i).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+        if is_region(k) {
+            if regions != i {
+                return Err(SolveError::Malformed(crate::error::bad_pred()));
+            }
+            regions += 1;
         }
     }
-    Some(lo)
+    Ok(regions)
 }
 
 /// Resolve each ordinal in constant time, even when a GAT adds another
@@ -992,6 +993,18 @@ pub(crate) fn visit_with_fuel<T: Tys>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn adt_prefix_checks_every_argument_within_the_walk_limit() {
+    let args = [TyKind::ReStatic, TyKind::Bool, TyKind::ConstParam(0)];
+    let kind = |i: u32| args.get(i as usize).copied();
+    assert_eq!(region_prefix(0, kind), Ok(0));
+    assert_eq!(region_prefix(1, kind), Ok(1));
+    assert_eq!(region_prefix(3, kind), Ok(1));
+    assert!(matches!(region_prefix(4, kind), Err(SolveError::Malformed(_))));
+    assert_eq!(region_prefix(MAX_WALK as u32 + 1, kind), Err(SolveError::Limit(Limit::Walk)));
 }
 
 #[cfg(test)]

@@ -126,6 +126,30 @@ fn callable_opens_one_shared_slot_for_inputs_and_output() -> Result<(), Stop> {
 }
 
 #[test]
+fn callable_and_wf_require_type_operands_and_an_output() -> Result<(), Stop> {
+    use crate::eval::Solver;
+
+    in_context(|cx| {
+        let world = World::build(&[]).expect("empty world");
+        let ty = cx.mk(TyKind::Bool)?;
+        let region = cx.mk(TyKind::ReStatic)?;
+        let konst = cx.mk(TyKind::ConstParam(0))?;
+        let pred = cx.mk(TyKind::ExAuto(Def(2)))?;
+        for io in [List::EMPTY, cx.mk_list(&[region])?, cx.mk_list(&[konst, ty])?, cx.mk_list(&[ty, pred])?] {
+            let ptr = cx.tys.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder::default())?;
+            assert!(matches!(callable(cx, ptr, ClosureKind::FnOnce), Err(Stop::Error(SolveError::Malformed(_)))));
+            let mut solver = Solver::new_in(cx.alloc);
+            let mut reads = Vec::new_in(cx.alloc);
+            let env = solver.env(cx.tys, &world, &[], &mut reads)?;
+            let goal = Goal { env, pred: Pred::WellFormed(ptr), bound: 0 };
+            assert!(matches!(solver.evaluate(cx.tys, &world, TypingMode::Analysis, goal, &mut reads),
+                Err(Stop::Error(SolveError::Malformed(_)))));
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn projection_probe_and_replay_share_the_shifted_argument() -> Result<(), Stop> {
     in_context(|cx| {
         let obj = cx.mk(TyKind::Bool)?;

@@ -43,7 +43,7 @@ use blaze_own::{Alloc, Vec};
 use crate::assembly::{AStep, BuiltinSource, Cand, Cx, Done, Merger, Rule as CandRule, Source, Step, Via};
 use crate::canon::RespId;
 use crate::error::{Limit, ParamHead, SolveError, Stop, Unsupported};
-use crate::facts::{AssocDef, AssocKind, Facts, ImplFlags, ImplPolarity, Portable};
+use crate::facts::{AssocDef, AssocKind, AssocTy, Facts, ImplFlags, ImplPolarity, Portable, TraitDef};
 use crate::fold;
 use crate::term::{
     AliasKind, Certainty, Children, Def, Flags, GoalSource, Lang, List, Polarity, Pred, Rigid, Ty, TyKind, TypingMode, Var,
@@ -108,10 +108,18 @@ fn unsupported(what: Unsupported) -> Stop {
 #[track_caller]
 fn malformed() -> Stop { Stop::Error(SolveError::Malformed(crate::error::bad_pred())) }
 
-/// `item`'s trait is `trait_`, whose facts hold no member for it: a named gap
-/// ([`Unsupported::MemberNotFiled`]), never an answer.
-pub(crate) fn member_not_filed(trait_: Def, item: Def) -> Stop {
-    unsupported(Unsupported::MemberNotFiled { trait_, item })
+/// Bounds and defaults can ignore every argument. Compare both declared
+/// counts before substitution, even when their sum matches the projection.
+pub(crate) fn checked_member<'w>(
+    trait_: Def, item: Def, assoc: AssocDef, td: TraitDef<'w>,
+) -> Result<&'w AssocTy, Stop> {
+    let Some(member) = td.assoc.iter().find(|m| m.def == item) else {
+        return Err(unsupported(Unsupported::MemberNotFiled { trait_, item }));
+    };
+    if td.generics != assoc.parent_generics || member.own_generics != assoc.own_generics {
+        return Err(malformed());
+    }
+    Ok(member)
 }
 
 /// The parts of an alias term.
@@ -124,8 +132,10 @@ fn alias_parts<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, t: Ty) -> Option<(Rigid,
 /// where no substitution need read the last argument.
 pub(crate) fn checked_projection<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>, item: Def, kind: AliasKind, args: List,
-) -> Result<(Def, u32), Stop> {
-    let mut assoc = cx.assoc(item)?;
+) -> Result<(Def, u32, AssocDef), Stop> {
+    // Keep the declared counts for checks against the trait's member table.
+    let declared = cx.assoc(item)?;
+    let mut assoc = declared;
     // Async-call lowering can erase the receiver lifetime. Accept either
     // representation only for this GAT, with the callable's own shape check.
     if assoc.parent_generics == 2 && assoc.own_generics <= 1 && matches!(args.len, 2 | 3) {
@@ -141,7 +151,8 @@ pub(crate) fn checked_projection<T: Tys, F: Facts>(
         }
     }
     assoc.parent_generics = object_parent_generics(cx, assoc, args);
-    projection_signature(assoc, kind, args.len)
+    let (trait_, parent) = projection_signature(assoc, kind, args.len)?;
+    Ok((trait_, parent, declared))
 }
 
 // Check this before dispatching to the impl, environment, or builtin paths.
@@ -340,7 +351,7 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
     out: &mut Vec<Cand, Alloc<'_>>,
 ) -> Result<AStep, Stop> {
     let Some((_, kind, item, args)) = alias_parts(cx, alias) else { return Err(malformed()) };
-    let (trait_, tgen) = checked_projection(cx, item, kind, args)?;
+    let (trait_, tgen, _) = checked_projection(cx, item, kind, args)?;
     if stage == 0 {
         let targs = prefix(cx, args, tgen)?;
         cx.add_via(Pred::Trait { trait_, args: targs, polarity: Polarity::Positive });
@@ -491,11 +502,10 @@ fn item_bounds<'c, T: Tys, F: Facts>(
             Ok((op.bounds, op.portable))
         }
         AliasKind::Projection => {
-            let (trait_, _) = checked_projection(cx, def, kind, args)?;
+            let (trait_, _, assoc) = checked_projection(cx, def, kind, args)?;
             let td = cx.trait_def(trait_)?;
-            let Some(at) = td.assoc.iter().find(|a| a.def == def) else { return Err(member_not_filed(trait_, def)) };
-            let end = at.bounds_start.checked_add(at.bounds_len).ok_or_else(malformed)?;
-            let bounds = td.item_bounds.get(at.bounds_start as usize..end as usize).ok_or_else(malformed)?;
+            let at = checked_member(trait_, def, assoc, td)?;
+            let bounds = crate::builtin::assoc_bounds(td.item_bounds, at)?;
             Ok((bounds, td.portable))
         }
         AliasKind::Const | AliasKind::Inherent | AliasKind::Free => Err(malformed()),
@@ -853,8 +863,7 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
     let mut work: Vec<(Ty, Ty), Alloc<'_>> = Vec::with_capacity_in(16, cx.alloc);
     let mut assumed: Set<(Ty, Ty), FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(8) });
-    let mut unfolding: Set<(Ty, Ty), FixedState, Alloc<'_>> =
-        Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(8) });
+    let mut unfolding = Vec::with_capacity_in(8, cx.alloc);
     let mut seen_a: Set<Ty, FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(4) });
     let mut seen_b: Set<Ty, FixedState, Alloc<'_>> =
@@ -869,7 +878,7 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
             // The caller already unfolded the right side once.
             let rterm = cx.resolve(term);
             let ralias = cx.resolve(alias);
-            unfolding.insert((rterm, ralias));
+            unfolding.push((rterm, ralias));
             seen_b.insert(ralias);
         }
         loop {
@@ -902,13 +911,13 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
             if oa || ob {
                 if oa && !seen_a.contains(&a) {
                     seen_a.insert(a);
-                    unfolding.insert((a, b));
+                    unfolding.push((a, b));
                     a = reveal_one(cx, a)?;
                     continue;
                 }
                 if ob && !seen_b.contains(&b) {
                     seen_b.insert(b);
-                    unfolding.insert((a, b));
+                    unfolding.push((a, b));
                     b = reveal_one(cx, b)?;
                     continue;
                 }
@@ -1228,7 +1237,7 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage
             // A trait whose facts hold no member for the item: whether it has a default is not
             // known, so neither is this projection's value (never the error type below, which
             // stands for the program's E0046 and silences every use).
-            let Some(member) = td.assoc.iter().find(|a| a.def == item) else { return Err(member_not_filed(trait_, item)) };
+            let member = checked_member(trait_, item, assoc, td)?;
             match member.default {
                 // The trait's default, final because the impl is (`translate_args` from the
                 // trait: the goal's own arguments).
@@ -1375,6 +1384,26 @@ mod tests {
         assert!(projection_signature(item, AliasKind::Const, 3).is_err());
         let overflow = AssocDef { own_generics: u32::MAX, ..item };
         assert!(projection_signature(overflow, AliasKind::Projection, 1).is_err());
+    }
+
+    #[test]
+    fn member_arity_must_agree_even_if_the_total_matches() {
+        let assoc = AssocDef {
+            container: Def(1), trait_: Some(Def(1)), kind: AssocKind::Type,
+            parent_generics: 2, own_generics: 1, digest: 0,
+        };
+        let members = [AssocTy {
+            def: Def(2), own_generics: 1, bounds_start: 0, bounds_len: 0, default: None,
+        }];
+        let td = TraitDef {
+            flags: crate::facts::TraitFlags::default(), generics: 2, lang: None, supertraits: &[],
+            where_clauses: &[], assoc: &members, item_bounds: &[], portable: Portable::EMPTY, digest: 0,
+        };
+        assert!(checked_member(Def(1), Def(2), assoc, td).is_ok());
+        for (parent_generics, own_generics) in [(1, 2), (1, 1), (2, 2)] {
+            let bad = AssocDef { parent_generics, own_generics, ..assoc };
+            assert!(matches!(checked_member(Def(1), Def(2), bad, td), Err(Stop::Error(SolveError::Malformed(_)))));
+        }
     }
 
     #[test]

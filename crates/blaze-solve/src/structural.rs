@@ -337,8 +337,7 @@ fn step_auto_in<T: Tys, F: Facts>(
                     opaque.extend_from_slice(s.opaque);
                 }
                 // Summary parameters are type/const ordinals, not physical argument slots.
-                let start = crate::fold::region_prefix(args.len, |i| Some(cx.kind(cx.arg(args, i))))
-                    .ok_or_else(malformed)?;
+                let start = crate::fold::region_prefix(args.len, |i| Some(cx.kind(cx.arg(args, i))))?;
                 for &i in params.iter() {
                     let i = start.checked_add(i).ok_or_else(malformed)?;
                     if i >= args.len {
@@ -526,11 +525,7 @@ fn step_wf_in<T: Tys, F: Facts>(
         TyKind::FnDef(_, args) => kids.extend_from_slice(&cx.list_small(args)),
         // wf.rs: "ty::FnPtr(..) => {}", then its inputs and output are visited.
         TyKind::FnPtr(l, _) => {
-            // Validate every operand before leaf filtering can hide a region slot.
-            signature_width = crate::builtin::operand_width(cx, l, None)?;
-            if signature_width > u32::from(cx.tys.fn_binder(t).bound_vars) {
-                return Err(malformed());
-            }
+            signature_width = crate::builtin::signature_width(cx, t, l)?;
             kids.extend_from_slice(&cx.list_small(l));
         }
         // wf.rs: "ty::Closure(did, args) => { .. Only check the upvar types for WF, not the
@@ -571,15 +566,15 @@ fn step_wf_in<T: Tys, F: Facts>(
         // alias's own item", D89 (b)): each own clause of the associated type with the
         // projection's whole list substituted (the trait's arguments, then the item's own).
         TyKind::Alias(_, AliasKind::Projection, d, args) => {
-            let (tr, parent) = crate::alias::checked_projection(cx, d, AliasKind::Projection, args)?;
+            let (tr, parent, assoc) = crate::alias::checked_projection(cx, d, AliasKind::Projection, args)?;
             let all = cx.list_small(args);
             let trait_args = cx.mk_list(all.get(..parent as usize).ok_or_else(malformed)?)?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });
             let td = cx.trait_def(tr)?;
+            let at = crate::alias::checked_member(tr, d, assoc, td)?;
             for &p in td.where_clauses {
                 preds.push(cx.import_pred(td.portable, p, trait_args)?);
             }
-            let Some(at) = td.assoc.iter().find(|x| x.def == d) else { return Err(crate::alias::member_not_filed(tr, d)) };
             for &p in assoc_bounds(td.item_bounds, at)? {
                 let p = cx.import_pred(td.portable, p, args)?;
                 if !is_item_bound(cx, p, t)? {
