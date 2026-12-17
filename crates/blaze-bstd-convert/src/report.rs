@@ -1,7 +1,6 @@
 //! Human-readable Markdown/terminal reports and strict JSON reports (`blaze-json`).
 
 use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
-use core::fmt::Write as _;
 
 use blaze_data::{Map, ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions, to_string_in};
@@ -13,6 +12,12 @@ use crate::{
     questions::Question,
     rewrite::ConversionResult,
 };
+
+// Markdown only formats strings, counts and our own refusal messages into a String.
+fn append_line(out: &mut String, args: core::fmt::Arguments<'_>) {
+    blaze_own::text::format_into(out, args);
+    out.push('\n');
+}
 
 /// Render a concise, data-rich Markdown summary of [`WorkspaceAnalysis`].
 pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
@@ -34,25 +39,23 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         .filter(|c| c.can_reach_zero_external_deps_with_decisions())
         .count();
 
-    let _ = writeln!(out, "# blaze-bstd-convert Analysis Report\n");
-    let _ = writeln!(out, "- **Workspace crates**: {total_crates} ({} `.rs` files, {} functions)", analysis.total_rs_files, analysis.total_functions);
-    let _ = writeln!(out, "- **Crates already at 0 external normal deps**: {zero_already} / {total_crates}");
-    let _ = writeln!(out, "- **Crates with direct catalog targets for every external normal dependency**: {zero_direct} / {total_crates}");
-    let _ = writeln!(out, "- **Crates covered when including targets requiring decisions**: {zero_with_decisions} / {total_crates}");
-    let _ = writeln!(out, "- **Direct ambient IO / effect sites**: {}", analysis.total_effect_sites);
-    let _ = writeln!(out, "- **Multi-step IO / async functions to compile into sans-IO state machines**: {}", analysis.total_sm_fn_candidates);
-    let _ = writeln!(out, "- **Implicit-state / mixed-IO structs to split**: {}", analysis.total_sm_struct_candidates);
-    let _ = writeln!(out, "- **Custom proc-macro crates (recommended for `comptime`/`const` reflection)**: {}", analysis.total_proc_macro_crates);
-    let _ = writeln!(
-        out,
+    append_line(&mut out, format_args!("# blaze-bstd-convert Analysis Report\n"));
+    append_line(&mut out, format_args!("- **Workspace crates**: {total_crates} ({} `.rs` files, {} functions)", analysis.total_rs_files, analysis.total_functions));
+    append_line(&mut out, format_args!("- **Crates already at 0 external normal deps**: {zero_already} / {total_crates}"));
+    append_line(&mut out, format_args!("- **Crates with direct catalog targets for every external normal dependency**: {zero_direct} / {total_crates}"));
+    append_line(&mut out, format_args!("- **Crates covered when including targets requiring decisions**: {zero_with_decisions} / {total_crates}"));
+    append_line(&mut out, format_args!("- **Direct ambient IO / effect sites**: {}", analysis.total_effect_sites));
+    append_line(&mut out, format_args!("- **Multi-step IO / async functions to compile into sans-IO state machines**: {}", analysis.total_sm_fn_candidates));
+    append_line(&mut out, format_args!("- **Implicit-state / mixed-IO structs to split**: {}", analysis.total_sm_struct_candidates));
+    append_line(&mut out, format_args!("- **Custom proc-macro crates (recommended for `comptime`/`const` reflection)**: {}", analysis.total_proc_macro_crates));
+    append_line(&mut out, format_args!(
         "- **C/C++ interop crates (`bindgen`/`cc`/`cmake`/`cxx`/`pkg-config`, recommended for `blaze::c::import!` / `blaze::cpp::import!`)**: {}",
         analysis.total_c_interop_crates
-    );
-    let _ = writeln!(
-        out,
+    ));
+    append_line(&mut out, format_args!(
         "- **Bare-primitive domain sites (recommended for `bstd::newtype::newtype!` / `bstd::id::id!`)**: {}\n",
         analysis.total_newtype_candidates
-    );
+    ));
 
     // External dependency table sorted by usage count.
     let mut deps: Vec<(&String, &alloc::collections::BTreeSet<String>)> =
@@ -60,15 +63,15 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     deps.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
 
     if !deps.is_empty() {
-        let _ = writeln!(out, "## External Dependencies ({} unique crates)\n", deps.len());
-        let _ = writeln!(out, "| Crate | Users | Disposition | `bstd` / `blaze-*` Target |");
-        let _ = writeln!(out, "|---|---:|---|---|");
+        append_line(&mut out, format_args!("## External Dependencies ({} unique crates)\n", deps.len()));
+        append_line(&mut out, format_args!("| Crate | Users | Disposition | `bstd` / `blaze-*` Target |"));
+        append_line(&mut out, format_args!("|---|---:|---|---|"));
         for (pkg, users) in deps {
             let (disp, target) = match lookup_crate(pkg) {
                 Some(m) => (disposition_label(m.disposition), m.target),
                 None => ("unknown (ask)", "user decision"),
             };
-            let _ = writeln!(out, "| `{pkg}` | {} | {disp} | {target} |", users.len());
+            append_line(&mut out, format_args!("| `{pkg}` | {} | {disp} | {target} |", users.len()));
         }
         out.push('\n');
     }
@@ -87,13 +90,12 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
     sm_fns.sort_by(|a, b| b.1.direct_effects.len().cmp(&a.1.direct_effects.len()));
 
     if !sm_fns.is_empty() {
-        let _ = writeln!(out, "## Top Sans-IO State-Machine Candidates (showing up to 20 of {})\n", sm_fns.len());
-        let _ = writeln!(out, "| Crate | Function | Location | IO Sites | Async | Effects |");
-        let _ = writeln!(out, "|---|---|---|---:|---|---|");
+        append_line(&mut out, format_args!("## Top Sans-IO State-Machine Candidates (showing up to 20 of {})\n", sm_fns.len()));
+        append_line(&mut out, format_args!("| Crate | Function | Location | IO Sites | Async | Effects |"));
+        append_line(&mut out, format_args!("|---|---|---|---:|---|---|"));
         for (cname, f) in sm_fns.into_iter().take(20) {
             let effs: Vec<&str> = f.transitive_effects.iter().map(|e| e.variant_stem()).collect();
-            let _ = writeln!(
-                out,
+            append_line(&mut out, format_args!(
                 "| `{cname}` | `{}` | `{}:{}` | {} | {} | {} |",
                 f.qualified_name,
                 f.file,
@@ -101,7 +103,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
                 f.direct_effects.len(),
                 if f.is_async { "yes" } else { "no" },
                 effs.join(", ")
-            );
+            ));
         }
         out.push('\n');
     }
@@ -113,20 +115,19 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         .filter(|c| c.is_proc_macro || !c.proc_macro_entries.is_empty())
         .collect();
     if !pm_crates.is_empty() {
-        let _ = writeln!(out, "## Custom Proc-Macro Crates -> `comptime` / `const` Reflection\n");
+        append_line(&mut out, format_args!("## Custom Proc-Macro Crates -> `comptime` / `const` Reflection\n"));
         for c in pm_crates {
-            let _ = writeln!(out, "- **`{}`** (`{}`): {} entry point(s)", c.name, c.manifest_path, c.proc_macro_entries.len());
+            append_line(&mut out, format_args!("- **`{}`** (`{}`): {} entry point(s)", c.name, c.manifest_path, c.proc_macro_entries.len()));
             for e in &c.proc_macro_entries {
                 let label = e.derive_name.as_deref().unwrap_or(&e.fn_name);
-                let _ = writeln!(
-                    out,
+                append_line(&mut out, format_args!(
                     "  - `#[{}({})]` at `{}:{}` -> {}",
                     e.kind.as_str(),
                     label,
                     e.file,
                     e.line,
                     e.pattern.comptime_recommendation()
-                );
+                ));
             }
         }
         out.push('\n');
@@ -139,28 +140,24 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         .filter_map(|c| c.c_interop.as_ref().map(|info| (c, info)))
         .collect();
     if !c_crates.is_empty() {
-        let _ = writeln!(
-            out,
-            "## C / C++ Interop Crates -> `blaze::c::import!` / `blaze::cpp::import!`\n"
-        );
+        append_line(&mut out, format_args!("## C / C++ Interop Crates -> `blaze::c::import!` / `blaze::cpp::import!`\n"));
         for (c, info) in c_crates {
             let tools: Vec<&str> = info.tools.iter().map(String::as_str).collect();
-            let _ = writeln!(
-                out,
+            append_line(&mut out, format_args!(
                 "- **`{}`** (`{}`): tools `{}` -> migration scaffold for `{}` + `[package.metadata.blaze.c]`",
                 c.name,
                 c.manifest_path,
                 tools.join(", "),
                 info.import_macro()
-            );
+            ));
             if !info.headers.is_empty() {
-                let _ = writeln!(out, "  - headers: `{}`", info.headers.join("`, `"));
+                append_line(&mut out, format_args!("  - headers: `{}`", info.headers.join("`, `")));
             }
             if !info.source_files.is_empty() {
-                let _ = writeln!(out, "  - sources: {} file(s)", info.source_files.len());
+                append_line(&mut out, format_args!("  - sources: {} file(s)", info.source_files.len()));
             }
             if !info.out_dir_includes.is_empty() {
-                let _ = writeln!(out, "  - `OUT_DIR` includes: `{}`", info.out_dir_includes.join("`, `"));
+                append_line(&mut out, format_args!("  - `OUT_DIR` includes: `{}`", info.out_dir_includes.join("`, `")));
             }
         }
         out.push('\n');
@@ -173,10 +170,9 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
         .flat_map(|c| c.struct_sm_candidates.iter().map(move |s| (c.name.as_str(), s)))
         .collect();
     if !structs.is_empty() {
-        let _ = writeln!(out, "## Implicit-State / Mixed-IO Structs (showing up to 20 of {})\n", structs.len());
+        append_line(&mut out, format_args!("## Implicit-State / Mixed-IO Structs (showing up to 20 of {})\n", structs.len()));
         for (cname, s) in structs.into_iter().take(20) {
-            let _ = writeln!(
-                out,
+            append_line(&mut out, format_args!(
                 "- `{cname}::{}` (`{}:{}`): {} (IO fields: {}, phase: {}, bools: {}, options: {})",
                 s.name,
                 s.file,
@@ -186,7 +182,7 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
                 s.phase_fields.len(),
                 s.bool_flag_fields.len(),
                 s.option_fields.len()
-            );
+            ));
         }
         out.push('\n');
     }
@@ -197,23 +193,23 @@ pub fn render_analysis_markdown(analysis: &WorkspaceAnalysis) -> String {
 /// Render [`Question`]s as clean Markdown for review by a human or agent.
 pub fn render_questions_markdown(questions: &[Question]) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# Conversion Decisions Needed ({} questions)\n", questions.len());
+    append_line(&mut out, format_args!("# Conversion Decisions Needed ({} questions)\n", questions.len()));
     for (idx, q) in questions.iter().enumerate() {
-        let _ = writeln!(out, "## {}. `{}` [{}]\n", idx + 1, q.id, q.category.as_str());
-        let _ = writeln!(out, "{}\n", q.prompt);
+        append_line(&mut out, format_args!("## {}. `{}` [{}]\n", idx + 1, q.id, q.category.as_str()));
+        append_line(&mut out, format_args!("{}\n", q.prompt));
         if !q.affected.is_empty() {
-            let _ = writeln!(out, "Affected (sample):");
+            append_line(&mut out, format_args!("Affected (sample):"));
             for item in q.affected.iter().take(8) {
-                let _ = writeln!(out, "- {item}");
+                append_line(&mut out, format_args!("- {item}"));
             }
             if q.affected.len() > 8 {
-                let _ = writeln!(out, "- ... and {} more", q.affected.len().saturating_sub(8));
+                append_line(&mut out, format_args!("- ... and {} more", q.affected.len().saturating_sub(8)));
             }
             out.push('\n');
         }
         for opt in &q.options {
             let rec = if opt.recommended { " *(Recommended)*" } else { "" };
-            let _ = writeln!(out, "- **`{}`**{rec}: {} — {}", opt.key, opt.label, opt.impact);
+            append_line(&mut out, format_args!("- **`{}`**{rec}: {} — {}", opt.key, opt.label, opt.impact));
         }
         out.push('\n');
     }
@@ -224,41 +220,32 @@ pub fn render_questions_markdown(questions: &[Question]) -> String {
 pub fn render_conversion_markdown(res: &ConversionResult) -> String {
     let mut out = String::new();
     let total = res.crate_summaries.len();
-    let _ = writeln!(out, "# blaze-bstd-convert Conversion Scoreboard\n");
-    let _ = writeln!(out, "- **Crates converted**: {total}");
-    let _ = writeln!(
-        out,
+    append_line(&mut out, format_args!("# blaze-bstd-convert Conversion Scoreboard\n"));
+    append_line(&mut out, format_args!("- **Crates converted**: {total}"));
+    append_line(&mut out, format_args!(
         "- **Crates at 0 external normal deps**: {} -> **{}** / {total}",
         res.crates_at_zero_before, res.crates_at_zero_after
-    );
-    let _ = writeln!(
-        out,
+    ));
+    append_line(&mut out, format_args!(
         "- **Total external normal dependency edges**: {} -> **{}**",
         res.total_external_edges_before, res.total_external_edges_after
-    );
-    let _ = writeln!(out, "- **Explicit sans-IO state machines compiled**: {}", res.total_lifted_machines);
-    let _ = writeln!(out, "- **Mixed-IO / implicit-state structs split**: {}", res.total_refactored_structs);
-    let _ = writeln!(
-        out,
-        "- **Owned-heap structs parameterized with `bstd::mem::Alloc<'a>`**: {}",
-        res.total_parameterized_structs
-    );
-    let _ = writeln!(
-        out,
+    ));
+    append_line(&mut out, format_args!("- **Explicit sans-IO state machines compiled**: {}", res.total_lifted_machines));
+    append_line(&mut out, format_args!("- **Mixed-IO / implicit-state structs split**: {}", res.total_refactored_structs));
+    append_line(&mut out, format_args!("- **Structs with converted collection fields**: {}", res.total_parameterized_structs));
+    append_line(&mut out, format_args!(
         "- **Cross-crate capability/allocator call sites forwarded**: {}",
         res.total_cross_crate_call_rewrites
-    );
-    let _ = writeln!(out, "- **Custom proc-macro `comptime` scaffolds emitted**: {}", res.total_comptime_scaffolds);
-    let _ = writeln!(
-        out,
+    ));
+    append_line(&mut out, format_args!("- **Custom proc-macro `comptime` scaffolds emitted**: {}", res.total_comptime_scaffolds));
+    append_line(&mut out, format_args!(
         "- **C/C++ `blaze::c::import!` / `blaze::cpp::import!` scaffolds emitted**: {}",
         res.total_c_interop_scaffolds
-    );
-    let _ = writeln!(
-        out,
+    ));
+    append_line(&mut out, format_args!(
         "- **Explicit `bstd::newtype::newtype!` modules emitted**: {}\n",
         res.total_newtype_scaffolds
-    );
+    ));
 
     let changed: Vec<_> = res
         .crate_summaries
@@ -278,12 +265,11 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
         .collect();
 
     if !changed.is_empty() {
-        let _ = writeln!(out, "## Per-Crate Results ({} touched)\n", changed.len());
-        let _ = writeln!(out, "| Crate | Ext Deps | Removed | Kept | AST Edits | Sans-IO SMs | Struct Splits | `no_std` |");
-        let _ = writeln!(out, "|---|---|---|---|---:|---:|---:|---|");
+        append_line(&mut out, format_args!("## Per-Crate Results ({} touched)\n", changed.len()));
+        append_line(&mut out, format_args!("| Crate | Ext Deps | Removed | Kept | AST Edits | Sans-IO SMs | Struct Splits | `no_std` |"));
+        append_line(&mut out, format_args!("|---|---|---|---|---:|---:|---:|---|"));
         for s in changed {
-            let _ = writeln!(
-                out,
+            append_line(&mut out, format_args!(
                 "| `{}` | {} -> {} | {} | {} | {} | {} | {} | {} |",
                 s.crate_name,
                 s.external_deps_before,
@@ -294,7 +280,7 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
                 s.lifted_machines.len(),
                 s.refactored_structs.len(),
                 if s.graduated_no_std { "yes" } else { "-" }
-            );
+            ));
         }
     }
 
@@ -306,11 +292,11 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
         .flat_map(|s| s.refused_lifts.iter().map(move |r| (s.crate_name.as_str(), r)))
         .collect();
     if !refused.is_empty() {
-        let _ = writeln!(out, "\n## Refused Lifts ({})\n", refused.len());
-        let _ = writeln!(out, "| Crate | File | Refusal |");
-        let _ = writeln!(out, "|---|---|---|");
+        append_line(&mut out, format_args!("\n## Refused Lifts ({})\n", refused.len()));
+        append_line(&mut out, format_args!("| Crate | File | Refusal |"));
+        append_line(&mut out, format_args!("|---|---|---|"));
         for (crate_name, r) in refused {
-            let _ = writeln!(out, "| `{crate_name}` | `{}` | {} |", r.file, r.refusal);
+            append_line(&mut out, format_args!("| `{crate_name}` | `{}` | {} |", r.file, r.refusal));
         }
     }
     out

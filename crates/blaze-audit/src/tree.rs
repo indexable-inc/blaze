@@ -226,7 +226,8 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         if skipped(file.path) {
             continue;
         }
-        let len = u64::try_from(file.bytes.len()).map_err(|_| TreeRefused::TooBig { bytes: u64::MAX })?;
+        // Saturate individual lengths like the total. Either overflow exceeds MOST_BYTES.
+        let len = u64::try_from(file.bytes.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
         included.push((file, len));
         if file.kind == Kind::Link {

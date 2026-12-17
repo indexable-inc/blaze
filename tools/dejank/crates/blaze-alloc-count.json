@@ -2,7 +2,7 @@
   "crate": "blaze-alloc-count",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4088,
+  "last_pr": 4193,
   "fixed": [
     {
       "pr": 3914,
@@ -33,6 +33,16 @@
       "files": [
         "crates/blaze-alloc-count/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H358",
+      "severity": "P2",
+      "summary": "Preserve trace reservation failures and handle unavailable thread-local diagnostics.",
+      "mechanism": "Carry the rendered prefix and TryReserveError together. Stop reporting when TLS is unavailable or stderr fails. Keep the original allocator forwarding and budget assertion contracts.",
+      "files": [
+        "crates/blaze-alloc-count/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -49,6 +59,7 @@
     "H253 static review only. Checked all four GlobalAlloc methods, System forwarding, Layout, thread-local cells, OnceLock, Once and test APIs. Saturating counters and fallible TLS access keep accounting non-panicking. A caught trace panic aborts before its payload can unwind through the allocator. No signature changes or stage-0 replacements were needed. No compilation or runtime tests were run.",
     "H291 static Stage-0 review. Scanned the single source file including allocator forwarding, TLS, measurement and trace tests. No listed Stage-0 trap found. Existing Once and OnceLock use is unchanged. No compilation or tests ran.",
     "H329 static six-rule review after #4162. No direct panic sites found in allocation forwarding, counting or trace collection. The public test assertion assert_at_most deliberately panics on budget overrun and is compiled for downstream tests. Documented measure for nonpanicking callers. An unconditional zero-panic sign-off would require changing that assertion contract. No builds or tests ran.",
-    "H341 static review. Trace storage uses std::vec::Vec and the crate has no blaze-own dependency. Request sizes already use u64::try_from with saturation. System receives pointers and layouts unchanged. Production already had zero as casts. No compilation or tests ran."
+    "H341 static review. Trace storage uses std::vec::Vec and the crate has no blaze-own dependency. Request sizes already use u64::try_from with saturation. System receives pointers and layouts unchanged. Production already had zero as casts. No compilation or tests ran.",
+    "H358 static review of one source file and 19 dependent crate manifests. Trace reports retain the rendered prefix and TryReserveError on reservation failure. Five TLS writes stop cleanly during teardown and the panic hook stops on stderr failure. Added a truncation diagnostic regression and checked the caught budget panic. Zero allow attributes, lossy map_err closures, ignored let-underscore results, macro_rules definitions or legacy vector names. Zero production as casts, unwrap/expect calls or unchecked indexes. Counting still forwards all four unsafe GlobalAlloc operations to System. Public APIs and the intentional assert_at_most panic are unchanged. No builds or tests ran."
   ]
 }

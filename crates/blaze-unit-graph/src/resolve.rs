@@ -475,7 +475,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// `for_host_units` pass over the same lock.
     pub fn move_packages_into(&mut self, dst: &mut Resolution<'_, 'a>) -> Result<(), UnitError<'a>> {
         for (idx, slot) in self.answers.iter_mut().enumerate() {
-            let id = u32::try_from(idx).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })?;
+            let id = u32::try_from(idx).map_err(UnitError::IndexOverflow)?;
             match blaze_own::replace_linear(slot, Answer::Pending) {
                 Answer::Pending => {}
                 Answer::Unavailable => dst.package(LockId(id), None)?,
@@ -804,7 +804,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // Snapshot it once per pass, deduplicating equivalent URLs per child.
         let mut patches = scratch(alloc);
         for (index, paths) in self.patch_paths.0.iter().enumerate() {
-            let parent = LockId(u32::try_from(index).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })?);
+            let parent = LockId(u32::try_from(index).map_err(UnitError::IndexOverflow)?);
             for &child in paths.as_slice() {
                 if let Answer::Read(answer) = self.answers.get(child.index()).ok_or(UnitError::RootUnanswered { root: child })? {
                     let locked = self.lock.get_package(child).ok_or(UnitError::RootUnanswered { root: child })?;
@@ -1406,7 +1406,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         // The order: by package (name, version, source), then kind, then configuration; ids
         // are positions in it, so the bytes do not depend on the lock's order or the walk's.
-        let count = u32::try_from(keys.len()).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })?;
+        let count = u32::try_from(keys.len()).map_err(UnitError::IndexOverflow)?;
         let mut order: Scratch<'a, usize> = scratch_capacity(keys.len(), alloc);
         for i in 0..keys.len() {
             order.push(i);
@@ -1429,7 +1429,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let t = tmp.get(old).ok_or(UnitError::RootUnanswered { root: id })?;
             units.push(self.unit(st, key, package, t, new_id.as_slice())?);
         }
-        if let Some(id) = crate::cycle(units.as_slice(), alloc).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })? {
+        if let Some(id) = crate::cycle(units.as_slice(), alloc).map_err(UnitError::Allocation)? {
             let unit = units.get(id.index()).ok_or(UnitError::RootUnanswered { root: LockId(id.0) })?;
             return Err(UnitError::Cycle { package: unit.name.clone() });
         }
@@ -1475,7 +1475,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // `test` by the kind: the library's and a binary's test units, and a harnessed
         // integration test or bench (the one rule, also the record's).
         let cfg = unit_cfg(desc, features.as_slice(), has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc)
-            .map_err(|_| UnitError::RootUnanswered { root: id })?;
+            .map_err(UnitError::Allocation)?;
         let remap = |at: usize| new_id.get(at).copied().map(UnitId).ok_or(UnitError::RootUnanswered { root: id });
         let mut deps = scratch_capacity(t.deps.len(), alloc);
         for (name, cu) in t.deps.iter() {
@@ -1488,11 +1488,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         Ok(Unit {
             package: id,
             name: package.name.clone(),
-            version: {
-                let mut v = String::new_in(alloc);
-                let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", locked.version));
-                v
-            },
+            version: crate::sources::version_text(locked, alloc),
             kind,
             for_host: key.platform == Side::Host,
             feature_side: match key.fside {

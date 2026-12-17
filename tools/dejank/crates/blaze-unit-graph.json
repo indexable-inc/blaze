@@ -2,7 +2,7 @@
   "crate": "blaze-unit-graph",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4088,
+  "last_pr": 4193,
   "fixed": [
     {
       "pr": 3890,
@@ -110,13 +110,29 @@
       "files": [
         "crates/blaze-unit-graph/src/record.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H358",
+      "severity": "P2",
+      "summary": "Preserve cfg planner, resolution and manifest errors and replace the test vector macro",
+      "mechanism": "Propagate allocation and index causes, including refused copyable pushes, while releasing refused owning values with their grant. Report Git lookup positions and manifest UTF-8 errors. Distinguish oversized record allocations and report invalid text at the offending byte. Share version formatting and collect fixture arrays through a plain function.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs",
+        "crates/blaze-unit-graph/src/tests/dev_unify.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), H142 (#4010), H177 (#4058), H226, and H253."
+    "notes": "The no_std resolver and record codec share cap::Vec-backed scratch columns. Scratch::into_vec transfers a buffer to blaze-own with its original grant in one documented unsafe block."
   },
   "conclusions": [
     "Normal/build dependency cycles are rejected iteratively while preserving valid dev-dep cycles, and Resolver 2/3 isolates dev features from host/proc-macro units (#3890).",
@@ -130,6 +146,7 @@
     "H253 P1. Canonicalize target order and align dependency feature and platform cfg handling. Order binaries and extra targets before assigning unit indices. Treat dependency feature requests as child names. Share escaped cfg evaluation with the matrix, constrain single-valued target properties, and reject unsorted or duplicate platform atoms during encoding. Advance the source digest domain to v6 while retaining BUG5. Changed crates/blaze-unit-graph/src/cfg_matrix.rs, crates/blaze-unit-graph/src/input.rs, crates/blaze-unit-graph/src/record.rs, crates/blaze-unit-graph/src/resolve.rs.",
     "H291 static Stage-0 review. Scanned all 13 source files. Replaced all four slice sortedness calls in record.rs. No record format change. No compilation or tests ran.",
     "H329 static six-rule review after #4162. Checked resolver and cfg solver rows, bitsets, ordering and record windows. Capped initial reservations and retained fallible wire-size checks. Scratch preserves its public Index and IndexMut implementations by delegating to the corresponding slice traits. PackageEdition is preserved. Resolver selection still requires lock-local IDs for Lock::package. No builds or tests ran.",
-    "H341 static review. Scratch already stores cap::Vec. Its public into_vec method retains the allocator-owning return type and transfers the buffer with its original grant. Production already had zero as casts. Stage-0 Rust cannot parse the existing Blaze allocation syntax. Scratch::from_iter in src/lib.rs requires `using alloc`, and crates/blaze-cli/src/toolchain/cut.rs supplies it via `with alloc`. No compilation or tests ran."
+    "H341 static review. Scratch already stores cap::Vec. Its public into_vec method retains the allocator-owning return type and transfers the buffer with its original grant. Production already had zero as casts. Stage-0 Rust cannot parse the existing Blaze allocation syntax. Scratch::from_iter in src/lib.rs requires `using alloc`, and crates/blaze-cli/src/toolchain/cut.rs supplies it via `with alloc`. No compilation or tests ran.",
+    "H358 static review of 13 source files. Removed 95 wildcard map_err conversions, three discarded formatting results and one test macro. Test fixtures still use expect and indexing. The public encoder retains NotItsCfg’s reserved u32::MAX for representation and allocation failures. Added allocator refusal and UTF-8 offset cases. This crate has no external test directory. No builds or tests ran."
   ]
 }

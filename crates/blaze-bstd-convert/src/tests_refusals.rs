@@ -58,7 +58,9 @@ pub fn nap(path: &str) -> Result<String, String> {
 }
 "#;
     let machines = compile_file_functions(returns_result, None).expect("nap lifts");
+    assert!(machines[0].sans_io_code.contains("Sleep { duration: core::time::Duration }"));
     let driver = &machines[0].bstd_driver_code;
+    assert!(driver.contains("clock.sleep(cx, duration)"), "{driver}");
     assert!(!driver.contains("let _ = out.line") && !driver.contains("let _ = clock.sleep"), "{driver}");
     assert!(driver.contains("if let Err(e) = out.line(cx, text.as_str()) { return Err(format!(\"write to out: {e}\").into()); }"), "{driver}");
     assert!(driver.contains("return Err(format!(\"sleep: {e}\").into());"), "{driver}");
@@ -73,6 +75,15 @@ pub fn say(path: &str) {
     let machines = compile_file_functions(returns_unit, None).expect("say lifts");
     let driver = &machines[0].bstd_driver_code;
     assert!(driver.contains("panic!(\"Say driver: write to out: {e}\");"), "{driver}");
+}
+
+#[test]
+fn generated_locals_cannot_shadow_source_bindings() {
+    for name in ["__for_items_0", "__for_item_0", "__res", "__effect"] {
+        let source = format!("fn load({name}: &str) -> Result<String, String> {{ std::fs::read_to_string({name}) }}");
+        let refusal = compile_file_functions(&source, None).expect_err("generated name collision");
+        assert!(refusal.is_unsupported(), "{refusal}");
+    }
 }
 
 #[test]

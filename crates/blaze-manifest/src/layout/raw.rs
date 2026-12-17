@@ -43,6 +43,21 @@ pub(super) struct RawWorkspace<'a> {
     pub resolver: Option<(Text<'a>, Span)>,
 }
 
+fn exclusion_pattern<'p, 'a>(pattern: &'p str, at: Span) -> Result<blaze_glob::PathPattern<'p>, LayoutError<'a>> {
+    use blaze_glob::PathPatternError;
+    blaze_glob::PathPattern::new(pattern).map_err(|error| LayoutError::Expected {
+        at,
+        key: "workspace.exclude",
+        kind: match error {
+            PathPatternError::Empty => "a nonempty path pattern",
+            PathPatternError::UnclosedClass { .. } => "a pattern with a closing `]` for each character class",
+            PathPatternError::UnknownClass { .. } => "a pattern with known POSIX character classes",
+            PathPatternError::TrailingEscape { .. } => "a pattern without a trailing escape",
+            PathPatternError::SlashInToken { .. } => "a pattern with unescaped slashes outside character classes",
+        },
+    })
+}
+
 impl<'a> RawWorkspace<'a> {
     pub(super) fn excluded(&self, dir: &str) -> Result<bool, LayoutError<'a>> {
         if self.prefixes.is_empty() && self.globs.is_empty() {
@@ -65,9 +80,7 @@ impl<'a> RawWorkspace<'a> {
                         let tail = dir.strip_prefix(base).ok_or_else(invalid)?.trim_start_matches('/');
                         let direct = subtree.strip_suffix("/**").ok_or_else(invalid)?;
                         // A trailing `/**` requires at least one more segment.
-                        if blaze_glob::PathPattern::new(direct).map_err(|_| invalid())?.matches(tail)
-                            || blaze_glob::PathPattern::new(subtree).map_err(|_| invalid())?.matches(tail)
-                        {
+                        if exclusion_pattern(direct, *at)?.matches(tail) || exclusion_pattern(subtree, *at)?.matches(tail) {
                             excluded = true;
                             break;
                         }
@@ -515,7 +528,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                     }
                     let base = super::join(root, prefix, self.alloc).ok_or(LayoutError::OutsideAnchor { at })?;
                     let pattern = path.strip_prefix(base.as_str()).ok_or_else(invalid)?.trim_start_matches('/');
-                    blaze_glob::PathPattern::new(pattern).map_err(|_| invalid())?;
+                    exclusion_pattern(pattern, at)?;
                     let mut subtree = String::from_str_in(pattern, self.alloc);
                     subtree.push_str("/**");
                     globs.entry(base).or_insert_with(|| Vec::new_in(self.alloc)).push((subtree, at));

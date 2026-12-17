@@ -26,7 +26,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::Entry;
 use blaze_manifest::lock::LockId;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, LinearGuard, String};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, String};
 use edition::{Edition, PackageEdition};
 
 use crate::resolve::unit_cfg;
@@ -78,7 +78,7 @@ impl fmt::Display for NotItsCfg {
 /// whose cfg is other than that is [`NotItsCfg`].
 pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &TargetDesc<'g>, alloc: Alloc<'r>) -> Result<Scratch<'r, u8>, NotItsCfg> {
     let refused = RECORD_FAILURE;
-    let bytes = try_scratch_capacity(1024, alloc).map_err(|_| refused)?;
+    let bytes = try_scratch_capacity(1024, alloc)?;
     let mut w = Writer(bytes);
     w.bytes(MAGIC)?;
     w.u8(resolver_tag(graph.resolver))?;
@@ -94,10 +94,11 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
     }
     w.count(graph.units.len())?;
-    for (at, unit) in graph.units.iter().enumerate() {
+    // count has already established that every position fits a non-sentinel UnitId.
+    for (at, unit) in (0..u32::MAX).zip(graph.units.iter()) {
         let desc = if unit.for_host { host } else { target };
         if !cfg_is(unit, desc) {
-            return Err(NotItsCfg { unit: UnitId(u32::try_from(at).map_err(|_| refused)?) });
+            return Err(NotItsCfg { unit: UnitId(at) });
         }
         w.u32(unit.package.0)?;
         w.text(&unit.name)?;
@@ -129,7 +130,7 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
             }
             None => {
                 w.u8(0)?;
-                w.u16(u16::try_from(unit.edition.syntax.number()).map_err(|_| refused)?)?;
+                w.u16(u16::try_from(unit.edition.syntax.number())?)?;
             }
         }
         w.text(&unit.crate_name)?;
@@ -335,7 +336,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         }
         let edition = r.edition_ref()?;
         let crate_name = r.text()?;
-        let root = String::try_from_str_in(r.root()?, alloc).map_err(|_| RecordRefused { at: r.at, why: "cannot allocate record text" })?;
+        let root = String::try_from_str_in(r.root()?, alloc).map_err(|error| r.allocation(error, "cannot allocate record text"))?;
         let nf = r.count(4)?;
         let mut features: Scratch<'a, Text<'a>> = r.column(nf)?;
         for _ in 0..nf {
@@ -345,7 +346,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         let feature_side = if flags & 2 != 0 { HostFeatureSide::Host } else { HostFeatureSide::Target };
         let desc = if for_host { &host } else { &target };
         let cfg = unit_cfg(desc, features.as_slice(), is_test(&kind), crate::resolve::ignores_profile_panic(&kind), kind == UnitKind::ProcMacro, alloc)
-            .map_err(|_| RecordRefused { at: r.at, why: "cannot allocate unit cfg" })?;
+            .map_err(|error| r.allocation(error, "cannot allocate unit cfg"))?;
         let nd = r.count(8)?;
         let mut deps: Scratch<'a, UnitDep<'a>> = r.column(nd)?;
         for _ in 0..nd {
@@ -422,7 +423,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
     if r.at != bytes.len() {
         return r.refuse("bytes after the record");
     }
-    if crate::cycle(units.as_slice(), alloc).map_err(|_| RecordRefused { at: r.at, why: "cannot allocate cycle walk" })?.is_some() {
+    if crate::cycle(units.as_slice(), alloc).map_err(|error| r.allocation(error, "cannot allocate cycle walk"))?.is_some() {
         return r.refuse("cycle in unit dependencies");
     }
     Ok(Decoded { graph: UnitGraph { units, resolver, meta, left_out }, target, host })
@@ -511,7 +512,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
                 }
                 let nr = r.count(4)?;
                 with alloc = alloc {
-                    req_scratch.try_reserve(nr).map_err(|_| RecordRefused { at: r.at, why: "cannot allocate feature scan" })?;
+                    req_scratch.try_reserve(nr).map_err(|error| r.allocation(error, "cannot allocate feature scan"))?;
                     for _ in 0..nr {
                         let required = r.str_ref()?;
                         // Resolution::required_off already checked dep/feature before
@@ -539,13 +540,13 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         let nf = r.count(4)?;
         let required_features_met = if req_scratch.is_empty() {
             for _ in 0..nf {
-                let _ = r.str_ref()?;
+                r.str_ref()?;
             }
             true
         } else {
             feat_scratch.clear();
             with alloc = alloc {
-                feat_scratch.try_reserve(nf).map_err(|_| RecordRefused { at: r.at, why: "cannot allocate feature scan" })?;
+                feat_scratch.try_reserve(nf).map_err(|error| r.allocation(error, "cannot allocate feature scan"))?;
                 for _ in 0..nf {
                     feat_scratch.push(r.str_ref()?);
                 }
@@ -568,8 +569,8 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         let has_test_cfg = (if for_host { host_has_test } else { target_has_test }) || kind.has_test_cfg();
         let nd = r.count(8)?;
         for _ in 0..nd {
-            let _ = r.str_ref()?;
-            let _ = r.unit(n)?;
+            r.str_ref()?;
+            r.unit(n)?;
         }
         let has_build_script = match r.u32()? {
             u32::MAX => false,
@@ -579,7 +580,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         match r.u8()? {
             0 => {}
             1 => {
-                let _ = r.str_ref()?;
+                r.str_ref()?;
             }
             _ => return r.refuse("a links tag"),
         }
@@ -594,7 +595,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         }
         last_meta = Some(id);
         for _ in 0..8 {
-            let _ = r.str_ref()?;
+            r.str_ref()?;
         }
     }
     let nl = r.count(21)?;
@@ -615,7 +616,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
             return r.refuse("a target left out with no feature off");
         }
         for _ in 0..no {
-            let _ = r.str_ref()?;
+            r.str_ref()?;
         }
         if last_left.is_some_and(|last| last >= (package, kind, name)) {
             return r.refuse("left-out targets not strictly by (package, kind, name)");
@@ -727,10 +728,27 @@ struct Writer<'a>(Scratch<'a, u8>);
 
 const RECORD_FAILURE: NotItsCfg = NotItsCfg { unit: UnitId(u32::MAX) };
 
+// The public encoder reserves one ID for all failures outside a particular
+// unit's cfg. Keep that contract in one place, including allocation overflow.
+impl From<AllocFailure> for NotItsCfg {
+    fn from(error: AllocFailure) -> Self {
+        match error {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => RECORD_FAILURE,
+        }
+    }
+}
+
+impl From<core::num::TryFromIntError> for NotItsCfg {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        RECORD_FAILURE
+    }
+}
+
 impl Writer<'_> {
     fn bytes(&mut self, bytes: &[u8]) -> Result<(), NotItsCfg> {
         with alloc = self.0.alloc() {
-            self.0.values_mut().try_extend_from_slice(bytes).map_err(|_| RECORD_FAILURE)
+            self.0.values_mut().try_extend_from_slice(bytes)?;
+            Ok(())
         }
     }
 
@@ -747,7 +765,7 @@ impl Writer<'_> {
     }
 
     fn count(&mut self, len: usize) -> Result<(), NotItsCfg> {
-        self.u32(u32::try_from(len).map_err(|_| RECORD_FAILURE)?)
+        self.u32(u32::try_from(len)?)
     }
 
     fn text(&mut self, s: &str) -> Result<(), NotItsCfg> {
@@ -789,6 +807,14 @@ impl<'b, 'a> Reader<'b, 'a> {
         Err(RecordRefused { at: self.at, why })
     }
 
+    fn allocation(&self, error: AllocFailure, refused: &'static str) -> RecordRefused {
+        let why = match error {
+            AllocFailure::CapacityOverflow { .. } => "record allocation exceeds addressable capacity",
+            AllocFailure::Refused { .. } => refused,
+        };
+        RecordRefused { at: self.at, why }
+    }
+
     fn take(&mut self, n: usize) -> Result<&'b [u8], RecordRefused> {
         let Some(end) = self.at.checked_add(n) else {
             return self.refuse("record offset overflow");
@@ -801,7 +827,9 @@ impl<'b, 'a> Reader<'b, 'a> {
     }
 
     fn fixed<const N: usize>(&mut self) -> Result<[u8; N], RecordRefused> {
-        self.take(N)?.try_into().map_err(|_| RecordRefused { at: self.at, why: "cut short" })
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
     }
 
     fn u8(&mut self) -> Result<u8, RecordRefused> {
@@ -818,7 +846,7 @@ impl<'b, 'a> Reader<'b, 'a> {
 
     /// Validate the minimum wire size of all elements before reserving a column.
     fn count(&mut self, min_bytes: usize) -> Result<usize, RecordRefused> {
-        let n = usize::try_from(self.u32()?).map_err(|_| RecordRefused { at: self.at, why: "a count past usize" })?;
+        let Ok(n) = usize::try_from(self.u32()?) else { return self.refuse("a count past usize") };
         if n.checked_mul(min_bytes).is_some_and(|size| size <= self.bytes.len().saturating_sub(self.at)) {
             Ok(n)
         } else {
@@ -827,16 +855,16 @@ impl<'b, 'a> Reader<'b, 'a> {
     }
 
     fn column<T>(&self, n: usize) -> Result<Scratch<'a, T>, RecordRefused> {
-        try_scratch_capacity(n, self.alloc).map_err(|_| RecordRefused { at: self.at, why: "cannot allocate record column" })
+        try_scratch_capacity(n, self.alloc).map_err(|error| self.allocation(error, "cannot allocate record column"))
     }
 
     fn str_ref(&mut self) -> Result<&'b str, RecordRefused> {
-        let n = usize::try_from(self.u32()?).map_err(|_| RecordRefused { at: self.at, why: "a string length past usize" })?;
+        let Ok(n) = usize::try_from(self.u32()?) else { return self.refuse("a string length past usize") };
         let at = self.at;
         let bytes = self.take(n)?;
         match core::str::from_utf8(bytes) {
             Ok(s) => Ok(s),
-            Err(_) => Err(RecordRefused { at, why: "text that is not UTF-8" }),
+            Err(error) => Err(RecordRefused { at: at + error.valid_up_to(), why: "text that is not UTF-8" }),
         }
     }
 
@@ -851,7 +879,7 @@ impl<'b, 'a> Reader<'b, 'a> {
 
     fn text(&mut self) -> Result<Text<'a>, RecordRefused> {
         let s = self.str_ref()?;
-        String::try_from_str_in(s, self.alloc).map_err(|_| RecordRefused { at: self.at, why: "cannot allocate record text" })
+        String::try_from_str_in(s, self.alloc).map_err(|error| self.allocation(error, "cannot allocate record text"))
     }
 
     /// Validates a platform section without allocating strings, returning whether the platform's
@@ -942,6 +970,13 @@ mod scan_tests {
     use super::{RecordRefused, ScannedKind, decode, encode, scan_units};
     use crate::resolve::unit_cfg;
     use crate::{CfgAtom, ExtraUnit, HostFeatureSide, Resolver, TargetDesc, Unit, UnitDep, UnitGraph, UnitId, UnitKind, scratch};
+
+    #[test]
+    fn record_text_identifies_the_first_invalid_byte() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reader = super::Reader { bytes: b"\x03\0\0\0ab\xff", at: 0, alloc };
+        assert_eq!(reader.str_ref(), Err(RecordRefused { at: 6, why: "text that is not UTF-8" }));
+    }
 
     #[test]
     fn scan_units_matches_decode_and_refuses_corrupt_records() {

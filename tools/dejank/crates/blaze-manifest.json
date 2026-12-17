@@ -2,7 +2,7 @@
   "crate": "blaze-manifest",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4088,
+  "last_pr": 4193,
   "fixed": [
     {
       "pr": 3890,
@@ -104,6 +104,21 @@
         "crates/blaze-manifest/src/rustflags.rs",
         "crates/blaze-manifest/src/rustflags_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H358",
+      "severity": "P2",
+      "summary": "Distinguish pattern and version parse failures, preserve rustflags offsets and check lock lookups.",
+      "mechanism": "Map each glob and semver error category to a distinct expectation while retaining the CLI's exhaustive LayoutError interface. Keep decoded string offsets separate from TOML spans. Queue missing directory listings directly and route Lock::package through get_package.",
+      "files": [
+        "crates/blaze-manifest/src/layout/mod.rs",
+        "crates/blaze-manifest/src/layout/raw.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/lock.rs",
+        "crates/blaze-manifest/src/rustflags.rs",
+        "crates/blaze-manifest/src/rustflags_tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -123,6 +138,7 @@
     "H253 P1. Validate feature references and inherited dependency keys and remove allocating slice sorts. Check optional aliases across target tables before filtering, validate child feature names, and resolve local references after implicit feature suppression. Check default_features after edition inheritance. Use in-place sorts for targets and refusals and replace is_none_or in patch deduplication. Changed crates/blaze-manifest/src/layout/extra.rs, crates/blaze-manifest/src/layout/mod.rs, crates/blaze-manifest/src/layout/raw.rs.",
     "H291 static Stage-0 review. Scanned all 17 source files including native, layout and lock fixtures. No additional Stage-0 replacements after H253 (#4125). String split_once and Option is_some_and have mblaze resolver support. No compilation or tests ran.",
     "H329 static six-rule review after #4162. Replaced metadata indexing and rustflags slicing, capped external reservations and added Lock::get_package for fallible lookup. The existing Lock::package still indexes by a caller-supplied LockId and can panic on invalid input. Its reference return type is used outside this lane, so zero-panic sign-off is incomplete. The layout already preserves edition::PackageEdition from #4159. Added direct and inherited tests for all six policy queries on blaze-2026.11, blaze-2027 and Rust 2015 through 2024, plus refusals for future and blaze-2028. No builds or tests ran.",
-    "H341 static review. Scoped branded vectors now hold traversal scratch, patch buckets, target and duplicate discovery state, line offsets, native define names and rustflags selections. Removed copied patch and lock dependency lists. Public vectors, layout and raw data shared across calls, lock indexes, configuration and String::from_utf8 inputs retain allocator-owning Vec. Branded vectors cannot escape their scope and growing unbranded cap::Vec requires Blaze syntax. Production already had zero as casts. No compilation or tests ran."
+    "H341 static review. Scoped branded vectors now hold traversal scratch, patch buckets, target and duplicate discovery state, line offsets, native define names and rustflags selections. Removed copied patch and lock dependency lists. Public vectors, layout and raw data shared across calls, lock indexes, configuration and String::from_utf8 inputs retain allocator-owning Vec. Branded vectors cannot escape their scope and growing unbranded cap::Vec requires Blaze syntax. Production already had zero as casts. No compilation or tests ran.",
+    "H358 static review of 17 source files after #4193. Removed seven map_err discards, four ignored directory lookup results and five test casts. Zero allow attributes, macro_rules definitions, legacy vector names, production casts, unwrap/expect calls or unchecked indexing. Lock::package still panics on an out-of-range ID by contract. Added two regression tests for error detail. No builds or tests ran."
   ]
 }

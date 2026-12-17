@@ -32,7 +32,8 @@ fn buffer() -> Buffer {
     fn release(#[blaze::consumes] text: CapString) {
         text.drop_with(a());
     }
-    LinearGuard::new(CapString::new(), release as fn(_))
+    let cleanup: fn(CapString) = release;
+    LinearGuard::new(CapString::new(), cleanup)
 }
 
 /// Test collections keep their cleanup guard across returns and failed assertions.
@@ -44,10 +45,8 @@ impl<T> FromIterator<T> for crate::Scratch<'static, T> {
     }
 }
 
-macro_rules! vec_t {
-    ($($value:expr),+ $(,)?) => {
-        [$($value),+].into_iter().collect::<$crate::tests::Vs<_>>()
-    };
+fn fixture<T, const N: usize>(items: [T; N]) -> Vs<T> {
+    items.into_iter().collect()
 }
 
 fn t(s: &str) -> Txt {
@@ -486,10 +485,10 @@ fn slash_turns_on_the_dependency_and_its_implicit_feature() {
     let got = ok(&world, &opts(Resolver::V2));
     assert_eq!(
         got,
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [default,fast,x] -> x=x".own(),
             "x 1.0.0 lib target [simd] -> ".own(),
-        ]
+        ])
     );
 }
 
@@ -501,13 +500,13 @@ fn batched_root_requests_match_plain_qualified_and_weak_names() {
         pkg("x").feature("simd", &[]),
     ];
     let options = Opts {
-        features: vec_t!["shared".own(), "other/only".own(), "x?/simd".own(), "x".own(), "shared".own()],
+        features: fixture(["shared".own(), "other/only".own(), "x?/simd".own(), "x".own(), "shared".own()]),
         ..opts(Resolver::V2)
     };
     let got = ok(&world, &options);
-    assert_eq!(features_of(&got, "app "), vec_t!["app 1.0.0 lib target [shared,x] -> x=x".own()]);
-    assert_eq!(features_of(&got, "other "), vec_t!["other 1.0.0 lib target [only,shared] -> ".own()]);
-    assert_eq!(features_of(&got, "x "), vec_t!["x 1.0.0 lib target [simd] -> ".own()]);
+    assert_eq!(features_of(&got, "app "), fixture(["app 1.0.0 lib target [shared,x] -> x=x".own()]));
+    assert_eq!(features_of(&got, "other "), fixture(["other 1.0.0 lib target [only,shared] -> ".own()]));
+    assert_eq!(features_of(&got, "x "), fixture(["x 1.0.0 lib target [simd] -> ".own()]));
 }
 
 #[test]
@@ -536,10 +535,10 @@ fn cyclic_defaults_unify_duplicate_weak_and_strong_requests_in_either_order() {
         pkg("x").feature("default", &["simd"]).feature("simd", &["default"]),
     ];
     let options = opts(Resolver::V2);
-    let expected = vec_t![
+    let expected = fixture([
         "app 1.0.0 lib target [default,loop,x] -> x=x".own(),
         "x 1.0.0 lib target [default,simd] -> ".own(),
-    ];
+    ]);
     assert_eq!(ok(&world, &options), expected);
     match solve_by(&world, &options, &mut |_| 0) {
         Ok(g) => assert_eq!(lines(&g), expected),
@@ -568,7 +567,7 @@ fn dep_colon_makes_no_implicit_feature() {
         pkg("lib").feature("tls", &["dep:x"]).dep(dep("x").optional()),
         pkg("x"),
     ];
-    assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "lib "), vec_t!["lib 1.0.0 lib target [tls] -> x=x".own()]);
+    assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "lib "), fixture(["lib 1.0.0 lib target [tls] -> x=x".own()]));
 }
 
 /// A binary whose `required-features` are not all on is no unit (the Cargo Book, "Cargo
@@ -595,14 +594,14 @@ fn required_features_skip_a_binary() {
         ok(&world(required), o).iter().filter(|l| l.contains(" bin:")).cloned().collect()
     };
     let off = opts(Resolver::V2);
-    assert_eq!(bins(&off, &["localnet"]), vec_t!["app 1.0.0 bin:app target [] -> app=app".own()]);
-    let on = Opts { features: vec_t!["localnet".own()], ..opts(Resolver::V2) };
+    assert_eq!(bins(&off, &["localnet"]), fixture(["app 1.0.0 bin:app target [] -> app=app".own()]));
+    let on = Opts { features: fixture(["localnet".own()]), ..opts(Resolver::V2) };
     assert_eq!(
         bins(&on, &["localnet"]),
-        vec_t![
+        fixture([
             "app 1.0.0 bin:app target [localnet] -> app=app,nix=nix".own(),
             "app 1.0.0 bin:app-localnet target [localnet] -> app=app,nix=nix".own(),
-        ]
+        ])
     );
     let all = Opts { all_features: true, ..opts(Resolver::V2) };
     assert_eq!(bins(&all, &["localnet"]).len(), 2, "--all-features turns the required feature on");
@@ -613,7 +612,7 @@ fn required_features_skip_a_binary() {
     }
     // `nix/signal`: nix on (by `localnet`) but without `signal` skips; with it, a unit.
     assert_eq!(bins(&on, &["nix/signal"]).len(), 1, "nix lacks `signal`: the binary is skipped");
-    let signal = Opts { features: vec_t!["localnet".own(), "nix/signal".own()], ..opts(Resolver::V2) };
+    let signal = Opts { features: fixture(["localnet".own(), "nix/signal".own()]), ..opts(Resolver::V2) };
     assert_eq!(bins(&signal, &["nix/signal"]).len(), 2, "nix has `signal`: the binary is a unit");
 }
 
@@ -639,17 +638,17 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
     let tests = Opts { tests: true, ..opts(Resolver::V2) };
     let graph = solve(&world, &tests).unwrap_or_else(|e| panic!("{e}"));
     let extras: Vs<Txt> = lines(&graph).iter().filter(|l| l.contains("integration-test:") || l.contains("example:") || l.contains("bench:")).cloned().collect();
-    assert_eq!(extras, vec_t!["turso 1.0.0 integration-test:plain target [] -> turso=turso".own()], "only the target with nothing required");
+    assert_eq!(extras, fixture(["turso 1.0.0 integration-test:plain target [] -> turso=turso".own()]), "only the target with nothing required");
     let said: Vs<(LeftOutKind, &str, Vs<&str>)> =
         graph.left_out.iter().map(|l| (l.kind, l.name.as_str(), l.off.iter().map(|f| f.as_str()).collect())).collect();
     assert_eq!(
         said,
-        vec_t![
-            (LeftOutKind::Bin, "turso-sync", vec_t!["sync"]),
-            (LeftOutKind::Example, "both", vec_t!["bench", "sync"]),
-            (LeftOutKind::Example, "sync_example", vec_t!["sync"]),
-            (LeftOutKind::Bench, "logical_log_serialization", vec_t!["bench"]),
-        ],
+        fixture([
+            (LeftOutKind::Bin, "turso-sync", fixture(["sync"])),
+            (LeftOutKind::Example, "both", fixture(["bench", "sync"])),
+            (LeftOutKind::Example, "sync_example", fixture(["sync"])),
+            (LeftOutKind::Bench, "logical_log_serialization", fixture(["bench"])),
+        ]),
         "each skip is said, with what is off"
     );
     let note = graph.left_out[3].own();
@@ -660,7 +659,7 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
     let back = record::decode(bytes.as_slice(), a()).expect("the record decodes");
     assert_eq!(back.graph.left_out, graph.left_out, "the record holds the left-out targets");
 
-    let on = Opts { features: vec_t!["bench".own(), "sync".own()], ..tests.clone() };
+    let on = Opts { features: fixture(["bench".own(), "sync".own()]), ..tests.clone() };
     let graph = solve(&world, &on).unwrap_or_else(|e| panic!("{e}"));
     let made: Vs<Txt> = lines(&graph).iter().filter(|l| l.contains("example:") || l.contains("bench:") || l.contains(" bin:")).cloned().collect();
     assert_eq!(made.len(), 4, "TWIN: with the features on every target is a unit: {made:?}");
@@ -681,17 +680,17 @@ fn weak_feature_waits_for_its_dependency() {
         pkg("app").member().feature("default", &["x?/simd"]).dep(dep("x").optional()),
         pkg("x").feature("simd", &[]),
     ];
-    assert_eq!(ok(&off, &opts(Resolver::V2)), vec_t!["app 1.0.0 lib target [default] -> ".own()]);
+    assert_eq!(ok(&off, &opts(Resolver::V2)), fixture(["app 1.0.0 lib target [default] -> ".own()]));
     let planted = Opts { plant: Plant::WeakEnables, ..opts(Resolver::V2) };
     let got = match solve(&off, &planted) {
         Ok(g) => lines(&g),
         Err(e) => panic!("{e}"),
     };
-    assert_ne!(got, vec_t!["app 1.0.0 lib target [default] -> ".own()], "the planted bug went unseen");
+    assert_ne!(got, fixture(["app 1.0.0 lib target [default] -> ".own()]), "the planted bug went unseen");
     // On: the weak value comes before or after the dependency is turned on.
     for order in [["x?/simd", "x"], ["x", "x?/simd"]] {
         let on = [pkg("app").member().feature("default", &order).dep(dep("x").optional()), pkg("x").feature("simd", &[])];
-        assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "x "), vec_t!["x 1.0.0 lib target [simd] -> ".own()]);
+        assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "x "), fixture(["x 1.0.0 lib target [simd] -> ".own()]));
     }
 }
 
@@ -848,9 +847,9 @@ fn integration_tests_examples_and_benches_are_units() {
 fn defaults_and_their_unification() {
     let s = pkg("s").feature("default", &["std"]).feature("std", &[]);
     let alone = [pkg("app").member().dep(dep("s").no_default()), s.clone()];
-    assert_eq!(features_of(&ok(&alone, &opts(Resolver::V2)), "s "), vec_t!["s 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(features_of(&ok(&alone, &opts(Resolver::V2)), "s "), fixture(["s 1.0.0 lib target [] -> ".own()]));
     let both = [pkg("app").member().dep(dep("s").no_default()).dep(dep("b")), pkg("b").dep(dep("s")), s];
-    assert_eq!(features_of(&ok(&both, &opts(Resolver::V2)), "s "), vec_t!["s 1.0.0 lib target [default,std] -> ".own()]);
+    assert_eq!(features_of(&ok(&both, &opts(Resolver::V2)), "s "), fixture(["s 1.0.0 lib target [default,std] -> ".own()]));
 }
 
 /// Rule 4: the command line's flags.
@@ -862,16 +861,16 @@ fn command_line_flags() {
     ];
     let mut o = opts(Resolver::V2);
     o.no_default_features = true;
-    assert_eq!(features_of(&ok(&world, &o), "app "), vec_t!["app 1.0.0 lib target [] -> s=s".own()]);
-    o.features = vec_t!["b".own(), "s/y".own()];
+    assert_eq!(features_of(&ok(&world, &o), "app "), fixture(["app 1.0.0 lib target [] -> s=s".own()]));
+    o.features = fixture(["b".own(), "s/y".own()]);
     let got = ok(&world, &o);
-    assert_eq!(features_of(&got, "app "), vec_t!["app 1.0.0 lib target [b] -> s=s".own()]);
-    assert_eq!(features_of(&got, "s "), vec_t!["s 1.0.0 lib target [x,y] -> ".own()]);
+    assert_eq!(features_of(&got, "app "), fixture(["app 1.0.0 lib target [b] -> s=s".own()]));
+    assert_eq!(features_of(&got, "s "), fixture(["s 1.0.0 lib target [x,y] -> ".own()]));
     let mut all = opts(Resolver::V2);
     all.all_features = true;
-    assert_eq!(features_of(&ok(&world, &all), "app "), vec_t!["app 1.0.0 lib target [a,b,default] -> s=s".own()]);
+    assert_eq!(features_of(&ok(&world, &all), "app "), fixture(["app 1.0.0 lib target [a,b,default] -> s=s".own()]));
     let mut none = opts(Resolver::V2);
-    none.features = vec_t!["nope".own()];
+    none.features = fixture(["nope".own()]);
     assert!(matches!(solve(&world, &none), Err(UnitError::NoRootHasFeature { .. })));
 }
 
@@ -884,7 +883,7 @@ fn diamond_unifies() {
         pkg("c").dep(dep("d").features(&["two"])),
         pkg("d").feature("one", &[]).feature("two", &[]).feature("three", &[]),
     ];
-    assert_eq!(features_of(&ok(&world, &opts(Resolver::V2)), "d "), vec_t!["d 1.0.0 lib target [one,two] -> ".own()]);
+    assert_eq!(features_of(&ok(&world, &opts(Resolver::V2)), "d "), fixture(["d 1.0.0 lib target [one,two] -> ".own()]));
 }
 
 /// Rule 6 and 12: under resolver 1 a build-dependency's features reach the normal dependency
@@ -897,21 +896,21 @@ fn resolver_1_against_2_on_a_build_dependency() {
     ];
     assert_eq!(
         ok(&world, &opts(Resolver::V1)),
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [] -> s=s".own(),
             "app 1.0.0 build host [] -> s=s".own(),
             "s 1.0.0 lib target [std] -> ".own(),
             "s 1.0.0 lib host [std] -> ".own(),
-        ]
+        ])
     );
     assert_eq!(
         ok(&world, &opts(Resolver::V2)),
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [] -> s=s".own(),
             "app 1.0.0 build host [] -> s=s".own(),
             "s 1.0.0 lib target [] -> ".own(),
             "s 1.0.0 lib host [std] -> ".own(),
-        ]
+        ])
     );
     let graph = match solve(&world, &opts(Resolver::V2)) {
         Ok(g) => g,
@@ -930,7 +929,7 @@ fn scriptless_build_dependencies_do_not_enable_proc_macro_features() {
     ];
     for resolver in [Resolver::V2, Resolver::V3] {
         let got = ok(&world, &opts(resolver));
-        assert_eq!(features_of(&got, "shared "), vec_t!["shared 1.0.0 lib host [] -> ".own()]);
+        assert_eq!(features_of(&got, "shared "), fixture(["shared 1.0.0 lib host [] -> ".own()]));
     }
 }
 
@@ -945,12 +944,12 @@ fn proc_macro_dependencies_are_decoupled() {
     let got = ok(&world, &opts(Resolver::V2));
     assert_eq!(
         got,
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [] -> m=m,s=s".own(),
             "m 1.0.0 proc-macro host [] -> s=s".own(),
             "s 1.0.0 lib target [] -> ".own(),
             "s 1.0.0 lib host [full] -> ".own(),
-        ]
+        ])
     );
     let graph = match solve(&world, &opts(Resolver::V2)) {
         Ok(g) => g,
@@ -999,12 +998,12 @@ fn target_specific_dependencies() {
         pkg("s").feature("win", &[]),
         pkg("w"),
     ];
-    assert_eq!(ok(&world, &opts(Resolver::V2)), vec_t!["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
-    assert_eq!(features_of(&ok(&world, &opts(Resolver::V1)), "s "), vec_t!["s 1.0.0 lib target [win] -> ".own()]);
+    assert_eq!(ok(&world, &opts(Resolver::V2)), fixture(["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]));
+    assert_eq!(features_of(&ok(&world, &opts(Resolver::V1)), "s "), fixture(["s 1.0.0 lib target [win] -> ".own()]));
     let on_windows = Opts { target: windows(), ..opts(Resolver::V2) };
     let got = ok(&world, &on_windows);
-    assert_eq!(features_of(&got, "s "), vec_t!["s 1.0.0 lib target [win] -> ".own()]);
-    assert_eq!(features_of(&got, "w "), vec_t!["w 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(features_of(&got, "s "), fixture(["s 1.0.0 lib target [win] -> ".own()]));
+    assert_eq!(features_of(&got, "w "), fixture(["w 1.0.0 lib target [] -> ".own()]));
     // A target name.
     let named = [pkg("app").member().dep(dep("w").on("x86_64-pc-windows-msvc")), pkg("w")];
     assert_eq!(ok(&named, &opts(Resolver::V2)).len(), 1);
@@ -1020,18 +1019,18 @@ fn dev_dependencies_only_with_tests() {
         pkg("t"),
     ];
     let calm = ok(&world, &opts(Resolver::V2));
-    assert_eq!(calm, vec_t!["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(calm, fixture(["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]));
     let leaked = ok(&world, &Opts { plant: Plant::DevLeaks, ..opts(Resolver::V2) });
     assert_ne!(features_of(&leaked, "s "), features_of(&calm, "s "), "the planted leak went unseen");
     let tests = ok(&world, &Opts { tests: true, ..opts(Resolver::V2) });
     assert_eq!(
         tests,
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [] -> s=s".own(),
             "app 1.0.0 test target [] -> s=s,t=t".own(),
             "s 1.0.0 lib target [dev] -> ".own(),
             "t 1.0.0 lib target [] -> ".own(),
-        ]
+        ])
     );
 }
 
@@ -1046,7 +1045,7 @@ fn selected_members_dev_features_stay_out_of_their_host_builds() {
         let got = ok(&world, &Opts { tests: true, ..opts(resolver) });
         assert_eq!(
             features_of(&got, "shared "),
-            vec_t!["shared 1.0.0 lib target [dev] -> ".own(), "shared 1.0.0 lib host [] -> ".own()]
+            fixture(["shared 1.0.0 lib target [dev] -> ".own(), "shared 1.0.0 lib host [] -> ".own()])
         );
     }
 }
@@ -1071,11 +1070,11 @@ fn a_dev_dependency_on_the_tested_library_is_two_units_not_a_cycle() {
     let world = [pkg("app").member().dep(dep("h").dev()), pkg("h").dep(dep("app"))];
     assert_eq!(
         ok(&world, &Opts { tests: true, ..opts(Resolver::V2) }),
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [] -> ".own(),
             "app 1.0.0 test target [] -> h=h".own(),
             "h 1.0.0 lib target [] -> app=app".own(),
-        ]
+        ])
     );
 }
 
@@ -1090,11 +1089,11 @@ fn renamed_and_two_versions() {
     ];
     assert_eq!(
         ok(&world, &opts(Resolver::V2)),
-        vec_t![
+        fixture([
             "app 1.0.0 lib target [] -> s=s,s_two=s".own(),
             "s 1.0.0 lib target [] -> ".own(),
             "s 2.0.0 lib target [new] -> ".own(),
-        ]
+        ])
     );
 }
 
@@ -1147,7 +1146,7 @@ fn large_parent_row_selects_registry_versions_and_git_urls() {
     }
     let lock = Lock::read(text.as_bytes(), a()).expect("fully qualified parent row");
     let target = mac();
-    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     res.member(LockId(0), app).expect("app");
     let Pass::Need(ids) = res.pass().expect("resolve aliases") else { panic!("expected unanswered children") };
@@ -1162,7 +1161,7 @@ fn git_revisions_resolve_both_object_formats_and_refuse_invalid_fragments() {
          [[package]]\nname='foo'\nversion='1.0.0'\nsource='git+https://host/foo?rev={oid}#{oid}'\n"
     );
     let target = mac();
-    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     for oid in [&sha256[..40], sha256] {
         let text = lock_text(oid);
         let lock = Lock::read(text.as_bytes(), a()).expect("full Git object ID");
@@ -1227,7 +1226,7 @@ source = "git+https://host/other#cccccccccccccccccccccccccccccccccccccccc"
 "#;
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
     let target = mac();
-    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     let app = |url: &str| {
         let mut p = pkg("app").member().dep(dep("foo")).facts();
@@ -1252,7 +1251,7 @@ fn registry_ties_are_ambiguous_in_either_order_and_singletons_still_check_requir
         );
         let lock = Lock::read(text.as_bytes(), a()).expect("lock");
         let target = mac();
-        let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+        let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
         let resolve = |name: &str, req: &str| {
             let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
             res.member(LockId(0), pkg("app").member().dep(dep(name).req(req)).facts()).expect("app");
@@ -1287,7 +1286,7 @@ fn registry_selection_agrees_with_semver_on_prereleases_and_builds() {
     }
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
     let target = mac();
-    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    let ask = Ask { roots: fixture([LockId(0)]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     for req in [
         "*", "0.*", "1.3.*", "=1.2.3+mac", "=1.2.3-beta.2", ">=1.2.3-beta.3, <1.2.3",
         ">=1.2.4-alpha, <1.3.1", ">1.2, <=1.3", "=1.3", ">=2, <1", "^0.0.3", "^0.2",
@@ -1316,7 +1315,7 @@ fn bins_depend_on_their_library() {
     };
     assert_eq!(
         lines(&graph),
-        vec_t!["app 1.0.0 lib target [] -> here=here".own(), "app 1.0.0 bin:cli target [] -> app=app,here=here".own(), "here 1.0.0 lib target [] -> ".own()]
+        fixture(["app 1.0.0 lib target [] -> here=here".own(), "app 1.0.0 bin:cli target [] -> app=app,here=here".own(), "here 1.0.0 lib target [] -> ".own()])
     );
 }
 
@@ -1463,7 +1462,7 @@ fn draw_world(tape: &Tape) -> Vs<P> {
         }
         if !world[i].features.is_empty() && tape.bool("has default") {
             let f = tape.one_of(world[i].features.as_slice(), "default").0.clone();
-            world[i].features.push(("default".own(), vec_t![f]));
+            world[i].features.push(("default".own(), fixture([f])));
         }
     }
     world
@@ -1606,7 +1605,7 @@ fn the_record_round_trips_and_is_one_bytes() {
 /// A two-member workspace's files, `a` asking `b` for `features`; `a`'s manifest carries
 /// `extra` (lines that change no resolution: a description, a comment, a key order).
 fn workspace_files(features: &str, extra: &str) -> Vs<(Txt, Txt)> {
-    vec_t![
+    fixture([
         ("Cargo.toml".own(), "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n".own()),
         (
             "a/Cargo.toml".own(),
@@ -1615,7 +1614,7 @@ fn workspace_files(features: &str, extra: &str) -> Vs<(Txt, Txt)> {
         ("a/src/lib.rs".own(), String::new_in(a())),
         ("b/Cargo.toml".own(), "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nx = []\ny = []\n".own()),
         ("b/src/lib.rs".own(), String::new_in(a())),
-    ]
+    ])
 }
 
 /// The layout of in-memory `files` (sorted by path), each read put into `source`.
@@ -1779,18 +1778,18 @@ version = \"0.1.0\"
 
     let app_pkg = empty_pkg(
         "app",
-        vec_t![
+        fixture([
             make_dep("foo", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("1.0")) }),
             make_dep("foo2", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("2.0")) }),
-        ],
+        ]),
     );
     let foo1_pkg = empty_pkg(
         "foo",
-        vec_t![
+        fixture([
             make_dep("helper", "helper", DepKind::Normal, DepSource::Path),
             // Not in Cargo.lock: must be ignored because foo 1.0.0 is NOT a workspace member.
             make_dep("missing_dev", "missing_dev", DepKind::Dev, DepSource::Registry { req: Some(t("1.0")) }),
-        ],
+        ]),
     );
     let foo2_pkg = empty_pkg("foo", scratch(a()));
     let helper_pkg = empty_pkg("helper", scratch(a()));
@@ -1905,7 +1904,7 @@ version = \"0.0.0\"
     let shell = |bgit: DepSource<'static>| {
         pkg(
             "shell",
-            vec_t![line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
+            fixture([line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })]),
         )
     };
     let target = mac();
@@ -2022,11 +2021,11 @@ dependencies = [
         app_id,
         make_pkg(
             "app",
-            vec_t![
+            fixture([
                 dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
                 dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") }),
                 dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
-            ],
+            ]),
         ),
     )
     .expect("app");
@@ -2062,11 +2061,11 @@ dependencies = [
         app_id,
         make_pkg(
             "app",
-            vec_t![
+            fixture([
                 dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
                 dep_line("inner", DepSource::Path),
                 dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
-            ],
+            ]),
         ),
     )
     .expect("app");
@@ -2074,7 +2073,7 @@ dependencies = [
     sec.package(inner_id, Some(make_pkg("inner", scratch(a())))).expect("inner");
     sec.package(
         remote_id,
-        Some(make_pkg("remote", vec_t![dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })])),
+        Some(make_pkg("remote", fixture([dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })]))),
     )
     .expect("remote");
     match sec.pass() {
@@ -2144,10 +2143,10 @@ version = "2.0.0"
     };
     let app_pkg = make_pkg(
         "app",
-        vec_t![
+        fixture([
             make_dep("foo_a", "https://example.com/a/foo.git"),
             make_dep("foo_b", "https://example.com/b/foo"),
-        ],
+        ]),
         None,
     );
     let mut foo1_pkg = make_pkg("foo", scratch(a()), Some("https://example.com/a/foo"));
@@ -2216,7 +2215,7 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
     graph.units[0].cfg = saved.clone();
 
     // Missing cfg atom is rejected.
-    graph.units[0].cfg.values_mut().pop();
+    assert!(graph.units[0].cfg.values_mut().pop().is_some());
     assert!(record::encode(&graph, &target, &host, a()).is_err(), "missing cfg atom rejected");
     graph.units[0].cfg = saved;
 }
@@ -2734,7 +2733,7 @@ fn resolver_one_replays_script_features_only_for_reached_host_libraries() {
         (HostUnitKind::BuildScript, HostFeatureSide::Target, "script"),
         (HostUnitKind::ProcMacro, HostFeatureSide::Host, "host"),
     ] {
-        roots.push(HostUnitAsk { package: LockId(0), kind, side, features: vec_t![t(feature)] });
+        roots.push(HostUnitAsk { package: LockId(0), kind, side, features: fixture([t(feature)]) });
     }
     let mut res = Resolution::for_host_units(&lock, &desc, roots, Resolver::V1, a());
     res.package(LockId(0), Some(ps[0].facts())).expect("pm");

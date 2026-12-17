@@ -571,7 +571,9 @@ pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Result<Option<UnitI
             let edge = deps.next().map(|dep| dep.unit).or_else(|| script.take());
             let Some(child) = edge else {
                 visit.set(Visit::Done);
-                let _ = stack.values_mut().pop();
+                // last_mut established a nonempty stack and this branch completes its top entry.
+                let remaining = stack.len() - 1;
+                stack.values_mut().truncate(remaining);
                 continue;
             };
             let Some((unit, state)) = units.get(child.index()).zip(visits.get(child.index())) else {
@@ -595,6 +597,10 @@ pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Result<Option<UnitI
 /// Why no graph: each names the package and what of it.
 #[derive(Debug)]
 pub enum UnitError<'a> {
+    /// A package or unit index exceeds the graph's representation.
+    IndexOverflow(core::num::TryFromIntError),
+    /// The resolver could not allocate its working data.
+    Allocation(blaze_own::AllocFailure),
     /// A resolved unit depends on itself, directly or transitively.
     Cycle { package: Text<'a> },
     /// A feature value names a feature the package lacks.
@@ -627,6 +633,8 @@ pub enum UnitError<'a> {
 impl fmt::Display for UnitError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UnitError::IndexOverflow(error) => write!(f, "unit graph index out of range: {error}"),
+            UnitError::Allocation(error) => write!(f, "unit graph allocation failed: {error}"),
             UnitError::Cycle { package } => write!(f, "cyclic unit dependency involving package `{package}`"),
             UnitError::NoSuchFeature { package, feature, asked_by } => {
                 write!(f, "package `{package}` has no feature `{feature}` (asked by `{asked_by}`)")

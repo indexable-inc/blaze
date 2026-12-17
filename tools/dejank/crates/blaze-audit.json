@@ -2,7 +2,7 @@
   "crate": "blaze-audit",
   "status": "clean",
   "wave": 4,
-  "last_pr": 4088,
+  "last_pr": 4193,
   "fixed": [
     {
       "pr": 3912,
@@ -68,6 +68,21 @@
         "crates/blaze-audit/src/tests.rs",
         "crates/blaze-audit/src/tree.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H358",
+      "severity": "P2",
+      "summary": "Remove three discarded conversion errors and 27 ignored formatting results across audit output and fixtures.",
+      "mechanism": "Decode ASCII date pairs directly and retain the rejected date text. Saturate file lengths into the existing TooBig refusal before hashing. Propagate report writer errors, append pin fields and test dependencies directly, and cover valid and malformed fixed-width dates.",
+      "files": [
+        "crates/blaze-audit/src/batteries.rs",
+        "crates/blaze-audit/src/date.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/report.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
     }
   ],
   "open": [],
@@ -85,6 +100,7 @@
     "H253 static review only. Checked fetch digests and tree listings, lock packages and Git helpers, semver, TOML, data, JSON, TAB, allocator, battery registry, hex and simulation APIs. Ordered graph traversal, pin and yanked checks, advisory refusals, tree diagnostics and report ties independently of input order. Replaced three is_multiple_of and three is_none_or calls and saturated calendar arithmetic at 9999-12-31. No compilation or runtime tests were run.",
     "H291 static Stage-0 review. Scanned all 14 source files including advisory, date, source, tree and test paths. No additional Stage-0 replacements after the H253 divisibility and optional-value changes (#4125). No C string literal was present. No compilation or tests ran.",
     "H329 static six-rule review after #4162. Replaced five unreachable paths with explicit serialization diagnostics or a conservative empty semver interval. Removed registry indexing and input-sized reservations without changing report order. No remaining direct production panic sites found. No builds or tests ran.",
-    "H341 static review. Advisory, battery and report text lists now share one builder that collects directly into the allocator-owning Vec required by blaze_data::Value::List. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran."
+    "H341 static review. Advisory, battery and report text lists now share one builder that collects directly into the allocator-owning Vec required by blaze_data::Value::List. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran.",
+    "H358 static review of 14 source files after #4193. Zero allow attributes, discarded map_err causes, ignored formatting results, macro_rules definitions or legacy vector names. No production as casts, unwrap/expect calls or unchecked indexing found. Public signatures unchanged. No external tests directory. No compilation or tests ran."
   ]
 }
