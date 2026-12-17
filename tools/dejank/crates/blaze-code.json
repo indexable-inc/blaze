@@ -84,6 +84,19 @@
         "crates/blaze-code/src/image.rs",
         "crates/blaze-code/src/place.rs"
       ]
+    },
+    {
+      "lane": "H580b",
+      "severity": "P2",
+      "summary": "Enumerated all 11 known trap reasons and migrated all three blaze-ladder ByteSink datum encoders to capability-backed cap::Vec<u8>.",
+      "mechanism": "Reason::ALL_KNOWN has a compile-time assertion that codes strictly increase, ruling out duplicates. Table parity tests check code and symbol pairs, unique names, decoding round trips and nonempty descriptions. Each ladder encoder passes the buffer and allocator together.",
+      "files": [
+        "crates/blaze-code/src/lib.rs",
+        "crates/blaze-code/src/trap.rs",
+        "crates/blaze-ladder/src/static_entry.rs",
+        "crates/blaze-ladder/src/run/make_one.rs",
+        "crates/blaze-ladder/src/run/export_lto_all.rs"
+      ]
     }
   ],
   "open": [
@@ -93,26 +106,20 @@
       "files": [
         "crates/blaze-code/src/lib.rs"
       ],
-      "blocked_by": "Legacy datum buffers in blaze-cli, blaze-ladder and blaze-launcher",
+      "blocked_by": "Legacy datum buffers in blaze-cli and blaze-launcher",
       "call_sites": [
-        "crates/blaze-cli/src/test_bins.rs:4644",
-        "crates/blaze-cli/src/native_module_compile.rs:8481",
-        "crates/blaze-cli/src/test_cache.rs:4262",
-        "crates/blaze-cli/src/test_cache.rs:4586",
-        "crates/blaze-cli/src/test_cache.rs:4621",
-        "crates/blaze-ladder/src/static_entry.rs:330",
-        "crates/blaze-ladder/src/run/make_one.rs:9285",
-        "crates/blaze-ladder/src/run/export_lto_all.rs:9326",
+        "crates/blaze-cli/src/native_module_compile.rs:8467",
         "crates/blaze-launcher/tests/run_mode.rs:1033"
       ]
     },
     {
       "severity": "P3",
-      "summary": "Replace the 11 local TRAP_* constants and TrapCode mapping in crates/blaze-core/src/interrupt/fault.rs with the canonical blaze-code trap APIs. This is outside H564c.",
+      "summary": "Replace the local TRAP_* constants and TrapCode mapping with the canonical blaze-code APIs. H580b verified exact 11/11 trap-code parity, added Reason::ALL_KNOWN and compile-time uniqueness checks in trap.rs, and documented and strengthened tests for the mirror in fault.rs.",
       "files": [
-        "crates/blaze-code/src/trap.rs"
+        "crates/blaze-code/src/trap.rs",
+        "crates/blaze-core/src/interrupt/fault.rs"
       ],
-      "blocked_by": "Downstream crate lane (blaze-core)"
+      "blocked_by": "Add blaze-code to crates/blaze-core/Cargo.toml and update Cargo.lock."
     }
   ],
   "placement": {
@@ -125,6 +132,7 @@
     "Canonical Space::wire_byte/from_wire_byte, TrapKind::wire_byte/from_wire_byte, const trap decoding with Reason::symbol_name, and unified MOST_ALIGN are in place with exhaustive unit tests (#3944).",
     "Cross-crate alignment, ABI, and layout seam audit against blaze-ty and blaze-whole-opt confirmed zero mismatches (#3944).",
     "H564c found no duplicate Space/TrapKind wire tag tables in blaze-tier (#4015), blaze-export or blaze-ladder (H228). In blaze-export, export.rs uses Space::wire_byte(). In blaze-ladder, export_lto.rs uses TrapKind::wire_byte and TrapKind::from_wire_byte and has no local Space byte table. Only blaze-core still duplicates the trap code table in interrupt/fault.rs. Static review only. No builds or tests ran.",
-    "H566d Tests distinguish malformed names from hash mismatches and inspect far relocation causes. Static review only. No builds or tests ran."
+    "H566d Tests distinguish malformed names from hash mismatches and inspect far relocation causes. Static review only. No builds or tests ran.",
+    "H580b confirmed all 11 trap codes match and two legacy datum encoders remain. Static review only. No builds or tests ran."
   ]
 }

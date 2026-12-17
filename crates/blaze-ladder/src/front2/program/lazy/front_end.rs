@@ -505,7 +505,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         })
     }
 
-    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<blaze_driver::world_hooks::ConstCallDecision, ItemKey> {
         crate::front2::const_fn_fact::call_decision(self.front.names, &self.store, caller, callee)
     }
 

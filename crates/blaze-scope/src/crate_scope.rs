@@ -201,7 +201,7 @@ pub struct DepScope<'a> {
 
 /// Why a `CrateScope` record was not read ([`Verified::check`]). Each names the table and the
 /// byte offset that broke it (rule 19).
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordRead {
     /// Its bytes do not start on a 16-byte boundary: map or copy them to one.
     Unaligned,

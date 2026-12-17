@@ -86,7 +86,7 @@ pub fn written_module<N: Name, W: World<N>>(world: &W, module: ItemKey, n: u8) -
 }
 
 /// Whether `module` itself binds `name` in `ns`: its own binding, then its glob edges, the
-/// table [`crate::resolve::Names::lookup`] reads, for any module a block's included. Not a
+/// table [`crate::resolve::Names::try_lookup`] reads, for any module a block's included. Not a
 /// written `self::name`: a written `self` passes over a block's module ([`written_up`]), so
 /// that walk never reads the block's own items (the lazy run's "a struct in a block .. in a
 /// local item's body" for every local struct, 2026-11-17). `Ok(false)`: no binding; an error:

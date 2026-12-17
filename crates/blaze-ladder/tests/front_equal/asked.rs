@@ -116,7 +116,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         Some(f)
     }
 
-    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<blaze_driver::world_hooks::ConstCallDecision, ItemKey> {
         let r = self.inner.const_eval_call_decision(caller, callee);
         self.note(format_args!("const_eval_call_decision {caller:?} {callee:?}"), |o| write!(o, "{r:?}"));
         r

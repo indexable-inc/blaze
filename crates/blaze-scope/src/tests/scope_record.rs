@@ -38,7 +38,7 @@ use super::entry::{Texts, input};
 use crate::crate_scope::{Dep, DepScope, Form, Ready, RecordRead, error_record, hand, read_record, resolve_by_records_in};
 use crate::graph::Sysroot;
 use crate::resolve::aligned;
-use crate::scope_record::{CheckedHead, DepRecord, Module, ModuleBitmap, Parts, Verified, write};
+use crate::scope_record::{CheckedHead, DepRecord, Module, ModuleBitmap, Parts, RebindError, Verified, write};
 use crate::task::{MacroBody, MacroSrc, Serial, Variant};
 
 const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
@@ -491,6 +491,32 @@ fn check_or_read(bytes: &[u8]) -> Result<(), RecordRead> {
 }
 
 #[test]
+fn lazy_header_rejects_unsorted_module_keys_before_binary_search() -> Result<(), RecordRead> {
+    let bump = super::SyncFrame::leaked();
+    let root = key("root", 0);
+    let child = key("child", 0);
+    let root_scope = scope_bytes(root, &[], &[], bump.alloc());
+    let child_scope = scope_bytes(child, &[], &[], bump.alloc());
+    let modules = [
+        Module { key: root, scope: &root_scope, chain: None },
+        Module { key: child, scope: &child_scope, chain: None },
+    ];
+    let bytes = record_of(&Parts { modules: &modules, ..base("order", root) }, bump);
+    Verified::check_header(bytes)?;
+    let first = idx(le32(bytes, field(1) + 4));
+    let second = first + 64;
+    let mut bad = bytes.to_vec();
+    for offset in 0..32 {
+        bad.swap(first + offset, second + offset);
+    }
+    assert!(matches!(
+        Verified::check_header(aligned(&bad, bump)),
+        Err(RecordRead::OutOfOrder { table: "module rows", at }) if at == second
+    ));
+    Ok(())
+}
+
+#[test]
 fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
     let g = super::SyncFrame::leaked();
     let inputs = [input("k0", "/k0/lib.rs", &[])];
@@ -589,22 +615,37 @@ fn an_inner_record_without_marks_or_textual_scope_cannot_be_mounted_as_exports()
 }
 
 #[test]
-fn rebind_refuses_invalid_utf8_at_the_same_address() {
+fn rebind_distinguishes_remap_match_header_change_and_corruption() -> Result<(), RecordRead> {
     let bump = super::SyncFrame::leaked();
-    let raw = write(&base("scope", key("root", 0)), bump.alloc()).expect("write record");
+    let Ok(raw) = write(&base("scope", key("root", 0)), bump.alloc()) else { panic!("write record") };
     let mut buf = std::vec![0u8; raw.len() + 15];
     let pad = buf.as_ptr().align_offset(16);
     let bytes = &mut buf[pad..pad + raw.len()];
     bytes.copy_from_slice(&raw);
-    let full = CheckedHead::check(bytes).expect("check");
-    let lazy = CheckedHead::check_header(bytes).expect("header");
+    let heads = [CheckedHead::check(bytes)?, CheckedHead::check_header(bytes)?];
+    for head in heads {
+        let bitmap = ModuleBitmap::<1>::for_bytes(bytes);
+        assert!(matches!(head.try_rebind(&raw), Ok(None)));
+        assert!(matches!(head.try_rebind(&bytes[..0]), Ok(None)));
+        assert!(matches!(head.try_rebind(bytes), Ok(Some(_))));
+        assert!(matches!(head.try_rebind_with_bitmap(bytes, &bitmap), Ok(Some(_))));
+    }
+    // The crate key follows the magic and version. Changing it leaves the layout valid.
+    bytes[8] ^= 1;
+    for head in heads {
+        assert!(matches!(head.try_rebind(bytes), Err(RebindError::HeaderMismatch)));
+    }
+    bytes[8] ^= 1;
     let strings = idx(le32(bytes, field(6) + 4));
     bytes[strings] = 0xff;
     let bitmap = ModuleBitmap::<1>::for_bytes(bytes);
-    for head in [full, lazy] {
+    for head in heads {
+        assert!(matches!(head.try_rebind(bytes), Err(RebindError::Read(RecordRead::Utf8 { .. }))));
+        assert!(matches!(head.try_rebind_with_bitmap(bytes, &bitmap), Err(RebindError::Read(RecordRead::Utf8 { .. }))));
         assert!(head.rebind(bytes).is_none());
         assert!(head.rebind_with_bitmap(bytes, &bitmap).is_none());
     }
+    Ok(())
 }
 
 #[test]

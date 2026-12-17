@@ -912,7 +912,7 @@ impl<P: FrontEnd> ConstWorld for FrontConsts<'_, P> {
     }
 
     fn is_pure_consteval(&self, caller: ItemKey, callee: ItemKey) -> bool {
-        self.program.const_eval_call_decision(caller, callee).is_some_and(|d| d.is_pure_consteval())
+        self.program.const_eval_call_decision(caller, callee).is_ok_and(|d| d.is_pure_consteval())
     }
 
     fn const_purity_denied(&self, caller: ItemKey, callee: ItemKey) -> bool {
@@ -920,9 +920,9 @@ impl<P: FrontEnd> ConstWorld for FrontConsts<'_, P> {
         // Missing edition or signature rows must surface before the machine's
         // NotConstFn refusal can be reported as a user error.
         match self.program.const_eval_call_decision(caller, callee) {
-            Some(decision) => decision.const_purity_denied(),
-            None => {
-                self.missing.set(self.program.fn_index(callee).or_else(|| self.program.fn_index(caller)));
+            Ok(decision) => decision.const_purity_denied(),
+            Err(missing_item) => {
+                self.missing.set(self.program.fn_index(missing_item));
                 true
             }
         }
@@ -4454,7 +4454,7 @@ mod missing_record_retry_tests {
     impl FrontEnd for LazyMissingFront<'_> {
         fn fn_count(&self) -> usize { FrontEnd::fn_count(&self.inner) }
         fn function(&self, i: usize) -> Option<FnFacts<'_>> { FrontEnd::function(&self.inner, i) }
-        fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+        fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<blaze_driver::world_hooks::ConstCallDecision, ItemKey> {
             FrontEnd::const_eval_call_decision(&self.inner, caller, callee)
         }
         fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> { FrontEnd::fn_sig_meta(&self.inner, key) }

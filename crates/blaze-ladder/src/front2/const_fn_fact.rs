@@ -56,11 +56,12 @@ pub(super) fn call_decision<'n>(
     store: &Store<'n>,
     caller: ItemKey,
     callee: ItemKey,
-) -> Option<ConstCallDecision> {
-    let caller_edition = CallerEdition::new(unit_config(names, store.fns.get(&caller)?.module)?);
-    let head = store.fns.get(&callee)?;
-    let callee_edition = CalleeEdition::new(unit_config(names, head.module)?);
-    Some(caller_edition.const_eval_call_decision(callee_edition, head.front_function()))
+) -> Result<ConstCallDecision, ItemKey> {
+    let caller_head = store.fns.get(&caller).ok_or(caller)?;
+    let caller_edition = CallerEdition::new(unit_config(names, caller_head.module).ok_or(caller)?);
+    let head = store.fns.get(&callee).ok_or(callee)?;
+    let callee_edition = CalleeEdition::new(unit_config(names, head.module).ok_or(callee)?);
+    Ok(caller_edition.const_eval_call_decision(callee_edition, head.front_function()))
 }
 
 /// Missing authority to interpret a call is a failed head read. Propagate
@@ -324,6 +325,21 @@ mod tests {
     }
 
     #[test]
+    fn call_decision_names_the_missing_head_on_either_side() {
+        use crate::front2::heads::{Store, Want};
+        use crate::front2::keys::{Keys, checker_of};
+        let (names, sized, frame) = world_of("const fn caller() {} const fn callee() {}");
+        let caller = find_item(names, "caller");
+        let callee = find_item(names, "callee");
+        for (present, missing) in [(callee, caller), (caller, callee)] {
+            let mut keys = Keys::new_in(a());
+            let mut store = Store::new(sized, frame, a());
+            crate::must_ok(store.ensure(names, &mut keys, Want::Fn(present)), "present head");
+            assert_eq!(super::call_decision(names, &store, checker_of(caller), checker_of(callee)), Err(checker_of(missing)));
+        }
+    }
+
+    #[test]
     fn missing_signature_is_retryable_until_its_head_is_filed() {
         use crate::front2::check::{BuildOrder, Records};
         use crate::front2::heads::{HeadError, Store, Want};
@@ -339,7 +355,7 @@ mod tests {
         crate::must_ok(store.ensure(names, &mut keys, Want::Fn(caller)), "const head");
         let key = crate::must_ok(keys.item(callee), "callee key");
         assert_eq!(super::fn_fact(names, &keys, &index, &store, key), FnKind::Missing(Fact::Signature));
-        assert!(super::call_decision(names, &store, checker_of(caller), key).is_none());
+        assert_eq!(super::call_decision(names, &store, checker_of(caller), key), Err(key));
         let mut buckets = None;
         let mut records = Records {
             names, keys: &mut keys, index: &index, store: &mut store, buckets: &mut buckets,
@@ -350,7 +366,7 @@ mod tests {
         assert!(matches!(failure.infra_head_error(), Some(HeadError::Filed { .. })));
         crate::must_ok(store.ensure(names, &mut keys, Want::Fn(callee)), "callee head");
         assert_eq!(super::fn_fact(names, &keys, &index, &store, key), FnKind::Const);
-        assert!(super::call_decision(names, &store, checker_of(caller), key).is_some_and(|d| !d.const_purity_denied()));
+        assert!(super::call_decision(names, &store, checker_of(caller), key).is_ok_and(|d| !d.const_purity_denied()));
     }
 
     #[test]

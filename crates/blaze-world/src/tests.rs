@@ -760,7 +760,7 @@ fn the_world_resolves() {
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
     let app = by_name(&w, "app")[0];
     let Some(at) = w.crates.iter().position(|c| core::ptr::eq(c, app)) else { panic!("app") };
-    let c = names.krate(at);
+    let Some(c) = names.try_krate(at) else { panic!("missing app names at {at}") };
     // Its root, `inner` from its file, `off` cfg'd out.
     assert_eq!(c.tree.modules.len(), 2, "{:?}", c.tree.notes);
     let errors: usize = c.done.values().map(|r| r.scope.errors.len()).sum();
@@ -800,7 +800,7 @@ fn an_include_under_the_crates_own_root_is_served() {
     let inputs = w.inputs(g());
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
     let Some(at) = w.crates.iter().position(|c| c.input.name == "util") else { panic!("util") };
-    let c = names.krate(at);
+    let Some(c) = names.try_krate(at) else { panic!("missing util names at {at}") };
     let made: StdVec<&str> = c.expansions.values().filter_map(|e| e.made.map(|m| m.text)).collect();
     assert!(made.contains(&"pub fn more( ) { }"), "util's include of its own file by CARGO_MANIFEST_DIR: {made:?}; notes: {:?}", c.notes);
     std::println!("D96 P4: util read /package/src/more.rs");
@@ -819,7 +819,7 @@ fn file_in_a_dependency_is_its_name_version_and_path() {
     let inputs = w.inputs(g());
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
     let Some(at) = w.crates.iter().position(|c| c.input.name == "util") else { panic!("util") };
-    let c = names.krate(at);
+    let Some(c) = names.try_krate(at) else { panic!("missing util names at {at}") };
     let made: StdVec<&str> = c.expansions.values().filter_map(|e| e.made.map(|m| m.text)).collect();
     assert!(made.contains(&"pub fn named( ) { }"), "util's include by file!(): {made:?}; notes: {:?}", c.notes);
     std::println!("D96 file!: util-1.0.0/src/lib.rs");
@@ -839,7 +839,7 @@ fn module_path_line_and_column_in_eager_input_are_the_call_s() {
     let inputs = w.inputs(g());
     let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
     let Some(at) = w.crates.iter().position(|c| c.input.name == "util") else { panic!("util") };
-    let c = names.krate(at);
+    let Some(c) = names.try_krate(at) else { panic!("missing util names at {at}") };
     let made: StdVec<&str> = c.expansions.values().filter_map(|e| e.made.map(|m| m.text)).collect();
     assert!(made.contains(&"pub fn placed( ) { }"), "util's include by module_path!/line!/column!: {made:?}; notes: {:?}", c.notes);
     std::println!("D96 place: util-18-20.rs");
@@ -895,7 +895,8 @@ fn a_dependencys_records_are_equal_in_two_workspaces() {
         let at = |w: &World<'static>| w.crates.iter().position(|c| c.input.name == name).unwrap_or_else(|| panic!("no crate `{name}`"));
         let (i, j) = (at(&first), at(&second));
         assert_eq!(first.crates[i].input.key, second.crates[j].input.key, "`{name}`: another key");
-        let (x, y) = (a.krate(i), b.krate(j));
+        let Some(x) = a.try_krate(i) else { panic!("missing `{name}` names in first workspace") };
+        let Some(y) = b.try_krate(j) else { panic!("missing `{name}` names in second workspace") };
         let names = |n| blaze_scope::names_record::encode(blaze_own::testing::arena(), n).unwrap_or_else(|e| panic!("`{name}`'s names record: {e:?}"));
         let items = |n| blaze_scope::items_record::encode(n, g()).unwrap_or_else(|e| panic!("`{name}`'s items record: {e:?}"));
         assert!(names(x).as_slice() == names(y).as_slice(), "`{name}`: the names records differ between the two workspaces");
@@ -955,9 +956,11 @@ version = "0.1.0"
         let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
         let Some(pm2) = w.crate_of_unit[0] else { panic!("pm2") };
         let at = crate::index(pm2);
-        let errors: usize = names.krate(at).done.values().map(|r| r.scope.errors.len()).sum();
+        let Some(c) = names.try_krate(at) else { panic!("missing pm2 names at {at}") };
+        let errors: usize = c.done.values().map(|r| r.scope.errors.len()).sum();
         let bound = names
-            .lookup(names.root(at), blaze_surface::Namespace::Types, "TokenStream")
+            .try_lookup(c.root, blaze_surface::Namespace::Types, "TokenStream")
+            .unwrap_or_else(|e| panic!("pm2 TokenStream lookup failed: {e:?}"))
             .and_then(|b| names.crate_of(b.def.key));
         (errors, bound, pm_id.index())
     };
@@ -1030,10 +1033,12 @@ version = "0.1.0"
         let imp_key = crate::implicit_key(&listed.toolchain, w.crates[blz_at].input.implicit).unwrap_or_else(|e| panic!("{e}"));
         let inputs = w.inputs(g());
         let names = w.resolve(&inputs, &Serial, b()).unwrap_or_else(|e| panic!("{e}"));
+        let Some(c) = names.try_krate(blz_at) else { panic!("missing blz names at {blz_at}") };
         let bound = names
-            .lookup(names.root(blz_at), blaze_surface::Namespace::Types, "TokenStream")
+            .try_lookup(c.root, blaze_surface::Namespace::Types, "TokenStream")
+            .unwrap_or_else(|e| panic!("blz TokenStream lookup failed: {e:?}"))
             .and_then(|b| names.crate_of(b.def.key));
-        let errors: usize = names.krate(blz_at).done.values().map(|r| r.scope.errors.len()).sum();
+        let errors: usize = c.done.values().map(|r| r.scope.errors.len()).sum();
         (w.sysroot.proc_macro.is_some(), blz_key, imp_key, bound, errors)
     };
 

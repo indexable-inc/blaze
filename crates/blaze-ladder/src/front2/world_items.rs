@@ -243,8 +243,7 @@ impl core::fmt::Display for Gap {
 /// Where item `key` is written, as `file:line`: an item a macro made is placed at its call (at
 /// most 16 expansions out); "(no file place)" where the names library holds no place.
 pub fn item_place(names: &Names<'_>, key: LibKey) -> Box<str> {
-    let Some(krate) = names.crate_of(key) else { return "(no crate)".into() };
-    let cn = names.krate(krate);
+    let Some(cn) = names.crate_of(key).and_then(|krate| names.try_krate(krate)) else { return "(no crate)".into() };
     let mut k = key;
     let mut text = names.item_text(k).map_or(0, |t| t.text.as_ptr().addr());
     for _ in 0..16 {

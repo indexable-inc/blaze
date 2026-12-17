@@ -360,7 +360,7 @@ fn internal_symbols_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) 
 /// What `Links(krate)` holds: the crate's `proc_macro` flag, its extern prelude crate roots,
 /// and every `Origin::ExternCrate` binding target across its modules (in deterministic module
 /// and binding order). Covers everything `front2::source::Records::linked_logged` reads.
-fn links_digest(record: &NamesRecord<'_>, items: &ItemsRecord<'_>) -> Result<ContentId, ItemsRecordError> {
+fn links_digest(record: &NamesRecord<'_>, items: &ItemsRecord<'_>) -> Result<ContentId, CellsError> {
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[16, u8::from(items.proc_macro())]);
     let root = record.crate_root();
@@ -371,8 +371,8 @@ fn links_digest(record: &NamesRecord<'_>, items: &ItemsRecord<'_>) -> Result<Con
     }
     let mut count = 0u64;
     for m in 0..items.modules() {
-        let Some(row) = items.module_at(m)? else { break };
-        let Some(scope) = record.scope(row.key) else { continue };
+        let Some(row) = items.module_at(m).map_err(CellsError::Items)? else { break };
+        let Some(scope) = record.try_scope(row.key).map_err(CellsError::Names)? else { continue };
         for entry in scope.bindings() {
             if matches!(entry.binding.origin, blaze_surface::Origin::ExternCrate) {
                 h.id(&entry.binding.def.key.0);
@@ -739,7 +739,7 @@ fn each_ancestry<'m>(
     record: &NamesRecord<'m>,
     alloc: Alloc<'_>,
     mut visit: impl FnMut(ItemKey, bool, Option<Ancestry>, Option<ScopeView<'m>>),
-) {
+) -> Result<(), NamesRecordError> {
     let mut excluded = guard(CapSet::<ItemKey>::new(), alloc);
     let mut memo = with alloc = alloc { guard(Map::<(usize, usize), Option<Ancestry>>::with_capacity(record.modules().len()), alloc) };
     record.index_chains(|module, local, range| {
@@ -772,7 +772,7 @@ fn each_ancestry<'m>(
             parent
         });
         visit(module, anonymous, ancestry, scope);
-    });
+    })
 }
 
 /// What `Module(module)` holds, `None` for a module the record has no row of.
@@ -1016,7 +1016,7 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
         if let Some(digest) = internal_symbols_digest(items, read).map_err(CellsError::Items)? {
             rows.push((NameCell::InternalSymbols { krate }.key(), cell_digest(digest)));
         }
-        rows.push((NameCell::Links { krate }.key(), cell_digest(links_digest(record, items).map_err(CellsError::Items)?)));
+        rows.push((NameCell::Links { krate }.key(), cell_digest(links_digest(record, items)?)));
         if let Some(digest) = impl_rows_digest(items).map_err(CellsError::Items)? {
             rows.push((NameCell::ImplRows { krate }.key(), cell_digest(digest)));
         }
@@ -1044,7 +1044,7 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
                 rows.push((cell.key(), cell_digest(binding_digest(entry.binding))));
             }
         }
-    });
+    }).map_err(CellsError::Names)?;
     for owner in record.enums() {
         if let Some(digest) = variants_digest(record, owner) {
             rows.push((NameCell::Variants { owner }.key(), cell_digest(digest)));
@@ -1323,12 +1323,11 @@ pub fn seen_by_record<'a>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<
     let read_of = || items.map(|(_, read)| read).ok_or(CellsError::NoItemsRecord);
     let out = match cell {
         NameCell::Binding { module, name } => {
-            let Some(view) = record.scope(module) else { return Ok(None) };
-            let view: ScopeView<'_> = view;
+            let Some(view) = record.try_scope(module).map_err(CellsError::Names)? else { return Ok(None) };
             view.bindings().find(|entry| cell_key(entry.ns, entry.name) == name).map(|entry| binding_digest(entry.binding))
         }
-        NameCell::Module { module } => module_digest(Ancestry::read(record, module), record.anonymous(module), record.scope(module)),
-        NameCell::Textual { module } => record.scope(module).map(textual_cell_digest),
+        NameCell::Module { module } => module_digest(Ancestry::read(record, module), record.anonymous(module), record.try_scope(module).map_err(CellsError::Names)?),
+        NameCell::Textual { module } => record.try_scope(module).map_err(CellsError::Names)?.map(textual_cell_digest),
         NameCell::Root { krate } => (krate == record.key().prefix()).then(|| root_digest(record)),
         NameCell::Variants { owner } => variants_digest(record, owner),
         NameCell::Item { key } => item_digest(items_of()?, key, read_of()?).map_err(CellsError::Items)?,
@@ -1361,7 +1360,7 @@ pub fn seen_by_record<'a>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<
         NameCell::Incoherent { .. } => None,
         NameCell::InternalSymbols { krate } if krate == record.key().prefix() => internal_symbols_digest(items_of()?, read_of()?).map_err(CellsError::Items)?,
         NameCell::InternalSymbols { .. } => None,
-        NameCell::Links { krate } if krate == record.key().prefix() => Some(links_digest(record, items_of()?).map_err(CellsError::Items)?),
+        NameCell::Links { krate } if krate == record.key().prefix() => Some(links_digest(record, items_of()?)?),
         NameCell::Links { .. } => None,
         NameCell::ImplRows { krate } if krate == record.key().prefix() => impl_rows_digest(items_of()?).map_err(CellsError::Items)?,
         NameCell::ImplRows { .. } => None,
@@ -1460,18 +1459,36 @@ impl InterfaceCell {
     }
 }
 
-/// Digest of [`InterfaceCell::ModNames`] for `module`, or `None` when `record` holds neither a
-/// chain nor a scope for `module`.
+/// Like [`try_mod_names_digest`], treating scope errors as cache misses.
 pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    interface_digests(module, record.anonymous(module), Ancestry::read(record, module), record.scope(module), InterfacePart::Names).0
+    match try_mod_names_digest(record, module) {
+        Ok(digest) => digest,
+        Err(_) => None,
+    }
+}
+
+/// Digest of [`InterfaceCell::ModNames`] for `module`, or `Ok(None)` when `record` holds neither a
+/// chain nor a scope for `module`.
+pub fn try_mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Result<Option<ContentId>, NamesRecordError> {
+    let scope = record.try_scope(module)?;
+    Ok(interface_digests(module, record.anonymous(module), Ancestry::read(record, module), scope, InterfacePart::Names).0)
+}
+
+/// Like [`try_mod_exports_digest`], treating scope errors as cache misses.
+pub fn mod_exports_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
+    match try_mod_exports_digest(record, module) {
+        Ok(digest) => digest,
+        Err(_) => None,
+    }
 }
 
 /// Digest of [`InterfaceCell::ModExports`] for `module`: covers `record.chain(module)`,
 /// `ScopeView::refused(&view)`, exported globs, anonymous traits, bindings and possible glob shadows,
-/// and `view.macro_exports()`. Returns `None` when `record` holds neither a chain nor a scope for
+/// and `view.macro_exports()`. Returns `Ok(None)` when `record` holds neither a chain nor a scope for
 /// `module`.
-pub fn mod_exports_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    interface_digests(module, record.anonymous(module), Ancestry::read(record, module), record.scope(module), InterfacePart::Exports).1
+pub fn try_mod_exports_digest(record: &NamesRecord<'_>, module: ItemKey) -> Result<Option<ContentId>, NamesRecordError> {
+    let scope = record.try_scope(module)?;
+    Ok(interface_digests(module, record.anonymous(module), Ancestry::read(record, module), scope, InterfacePart::Exports).1)
 }
 
 enum InterfacePart {
@@ -1657,7 +1674,7 @@ fn crate_meta_digest_inner<'a>(
             (None, None) => None,
         };
         hash_opt(15, internal_syms);
-        hash_opt(16, Some(links_digest(record, items).map_err(CellsError::Items)?));
+        hash_opt(16, Some(links_digest(record, items)?));
         hash_opt(18, files_digest(items).map_err(CellsError::Items)?);
         let exts = match (read_opt, cell_table) {
             (Some(read), _) => extensions_digest(items, read).map_err(CellsError::Items)?,
@@ -1720,7 +1737,7 @@ fn interface_table_inner<'a, 'b>(
         if let Some(d) = exports {
             rows.push((InterfaceCell::ModExports { module }.key(), cell_digest(d)));
         }
-    });
+    }).map_err(CellsError::Names)?;
     if let Some((items_rec, _)) = items {
         let impl_mods = mod_impl_rows_all(items_rec, alloc).map_err(CellsError::Items)?;
         for (module, d) in impl_mods.iter() {

@@ -61,6 +61,21 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// All assigned trap reasons in ascending code order.
+    pub const ALL_KNOWN: [Reason; 11] = [
+        Self::Abort,
+        Self::NoMemory,
+        Self::SetFailed,
+        Self::BadRow,
+        Self::KeyCreateFailed,
+        Self::AsyncResumed,
+        Self::NoState,
+        Self::OutOfFuel,
+        Self::DivZero,
+        Self::DivOverflow,
+        Self::Unreachable,
+    ];
+
     pub const fn of(code: u32) -> Reason {
         match code {
             ABORT => Reason::Abort,
@@ -133,6 +148,17 @@ impl Reason {
     }
 }
 
+// Reject duplicate or out-of-order assignments even in builds without tests.
+const _: () = {
+    let mut known: &[Reason] = &Reason::ALL_KNOWN;
+    while let [first, rest @ ..] = known {
+        if let [second, ..] = rest {
+            assert!(first.code() < second.code());
+        }
+        known = rest;
+    }
+};
+
 /// The immediate of `brk #imm16`, when `word` is one.
 pub const fn brk(word: u32) -> Option<u32> {
     if word & 0xffe0_001f == 0xd420_0000 {
@@ -170,6 +196,33 @@ mod tests {
         ABORT, ASYNC_RESUMED, BAD_ROW, DIV_OVERFLOW, DIV_ZERO, KEY_CREATE_FAILED, NO_MEMORY,
         NO_STATE, OUT_OF_FUEL, Reason, SET_FAILED, UNREACHABLE, brk, is_blr, is_ud2,
     };
+
+    #[test]
+    fn known_reasons_match_the_trap_table() {
+        let cases = [
+            (0xfe00, "ABORT"),
+            (0xfe01, "NO_MEMORY"),
+            (0xfe02, "SET_FAILED"),
+            (0xfe03, "BAD_ROW"),
+            (0xfe04, "KEY_CREATE_FAILED"),
+            (0xfe10, "ASYNC_RESUMED"),
+            (0xfe11, "NO_STATE"),
+            (0xfe12, "OUT_OF_FUEL"),
+            (0xff00, "DIV_ZERO"),
+            (0xff01, "DIV_OVERFLOW"),
+            (0xff02, "UNREACHABLE"),
+        ];
+        assert_eq!(Reason::ALL_KNOWN.len(), cases.len());
+        for (i, (&reason, expected)) in Reason::ALL_KNOWN.iter().zip(cases).enumerate() {
+            let name = reason.symbol_name();
+            assert_eq!((reason.code(), name), expected);
+            assert_eq!(Reason::of(reason.code()), reason);
+            assert!(!name.is_empty());
+            assert_ne!(name, "OTHER");
+            assert!(Reason::ALL_KNOWN.iter().take(i).all(|prior| prior.symbol_name() != name));
+            assert!(!reason.says().is_empty());
+        }
+    }
 
     /// `brk #imm`, `blr xN`, and `ud2` are told from other encodings; each named code reads back
     /// as itself and an unnamed one as `Other`.

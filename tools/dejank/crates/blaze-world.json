@@ -183,6 +183,16 @@
         "crates/blaze-world/src/check_scope.rs",
         "crates/blaze-world/src/list.rs"
       ]
+    },
+    {
+      "lane": "H580b",
+      "severity": "P2",
+      "summary": "Use checked name and record queries in the names example and workspace tests.",
+      "mechanism": "Migrated examples/names.rs to RecordNames::try_record, Names::try_krate and Names::try_root. Updated src/tests.rs to use Names::try_krate and Names::try_lookup so lookup errors remain distinct from missing bindings.",
+      "files": [
+        "crates/blaze-world/examples/names.rs",
+        "crates/blaze-world/src/tests.rs"
+      ]
     }
   ],
   "open": [],

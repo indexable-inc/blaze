@@ -254,7 +254,7 @@ pub fn main() {}
         let texts = WithDep { base: &inputs.texts, dep, files: &dep_files };
         let par = crate::crates::ScratchSerial::new();
         let solved = resolve_crates(&crates, sysroot, &texts, &par, erased.bump()).unwrap_or_else(|e| panic!("resolve_crates (two crates): {e}"));
-        let root = solved.root(0);
+        let root = crate::must_some(solved.try_root(0), "user root");
         // `g` and `h` are in the root module: their module is the root.
         let named = names::path(&solved, root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["g"] }, alloc).unwrap_or_else(|e| panic!("`g`: {e}"));
         let early = crate::must_some(named.whole(1), "`g` is named in the user crate").key;

@@ -10,7 +10,7 @@
 //! crates of one wave resolve in parallel. A cycle between crates is a [`GraphError::Cycle`]
 //! naming its crates.
 //!
-//! What a crate has in scope from other crates without naming them ([`CrateGraph::externs`])
+//! What a crate has in scope from other crates without naming them ([`CrateGraph::try_externs`])
 //! follows the package edition, independently of the Rust syntax edition:
 //!
 //! - the extern prelude: every dependency by its extern name; `core` unless `#![no_core]`;
@@ -165,7 +165,7 @@ pub struct PreludePath<N> {
     pub path: [N; 2],
 }
 
-/// What a crate has from other crates without naming them: [`CrateGraph::externs`].
+/// What a crate has from other crates without naming them: [`CrateGraph::try_externs`].
 #[derive(Clone, Debug)]
 pub struct Externs<'a, N> {
     /// The extern prelude (before the root's `extern crate` items), sorted by name.
@@ -370,9 +370,9 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         &self.crates
     }
 
-    /// The ID must come from this graph, for example from [`Self::order`].
-    pub fn get(&self, id: CrateId) -> &GraphCrate<'a, N> {
-        &self.crates[id.index()]
+    /// Returns `None` for an index outside this graph.
+    pub fn get(&self, id: CrateId) -> Option<&GraphCrate<'a, N>> {
+        self.crates.get(id.index())
     }
 
     pub fn sysroot(&self) -> Sysroot {
@@ -403,20 +403,32 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         })
     }
 
-    /// What `id` has from other crates without naming them, its root's attributes being
-    /// `attrs` (Rust's rule, and the blaze edition's: see the module's documentation).
+    /// Like [`Self::try_externs`], but panics for an index outside this graph.
     pub fn externs(&self, id: CrateId, attrs: RootAttrs) -> Externs<'a, N>
     where
         N: NameOf,
     {
-        let c = self.get(id);
+        let Some(e) = self.try_externs(id, attrs) else {
+            panic!("crate {} is outside this graph", id.0);
+        };
+        e
+    }
+
+    /// What `id` has from other crates without naming them, its root's attributes being
+    /// `attrs` (Rust's rule, and the blaze edition's: see the module's documentation).
+    /// Returns `None` for an index outside this graph.
+    pub fn try_externs(&self, id: CrateId, attrs: RootAttrs) -> Option<Externs<'a, N>>
+    where
+        N: NameOf,
+    {
+        let c = self.get(id)?;
         let word = |text: &'static str| c.name.of_static(text);
         let sys = self.sysroot;
         let units = sys.units();
         let implicit = c.implicit;
         let blaze = implicit.std.blaze_edition().filter(|edition| edition.forces_cap_prelude());
         // A sysroot crate is nameable from the crates resolved after it (`sysroot_before`).
-        let built_from = self.built_from[id.index()];
+        let built_from = self.built_from.get(id.index()).copied()?;
         let not_self = |k: Option<CrateId>| {
             k.filter(|k| sys.all().iter().enumerate().all(|(bit, s)| *s != Some(*k) || sysroot_before(built_from, bit)))
         };
@@ -476,7 +488,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
             let path = injected.map(|krate| PreludePath { krate, path: [word("prelude"), word(module)] });
             (injected, path)
         };
-        Externs { prelude, deps, macro_use, std_prelude, dropped }
+        Some(Externs { prelude, deps, macro_use, std_prelude, dropped })
     }
 }
 
@@ -595,6 +607,8 @@ mod tests {
         )
         .expect("no cycle");
         assert_eq!(g.order(), &[CrateId(1), CrateId(3), CrateId(2), CrateId(0)]);
+        assert!(g.get(CrateId(4)).is_none());
+        assert!(g.try_externs(CrateId(4), RootAttrs::default()).is_none());
         assert!(g.waves().eq([&[CrateId(1), CrateId(3)][..], &[CrateId(2)][..], &[CrateId(0)][..]]));
     }
 
@@ -622,6 +636,13 @@ mod tests {
         assert_eq!(error.to_string(), "a cycle of crate dependencies: `core` -> `helper` -> `core`");
     }
 
+    fn fixture_externs(g: &CrateGraph<'static, &'static str>, id: CrateId, attrs: RootAttrs) -> Externs<'static, &'static str> {
+        let Some(ext) = g.try_externs(id, attrs) else {
+            panic!("missing fixture crate {id:?}");
+        };
+        ext
+    }
+
     fn names(list: &[GraphDep<&'static str>]) -> GuardedVec<'static, (&'static str, u32)> {
         let mut names = GuardedVec::with_capacity_in(list.len(), a());
         names.extend(list.iter().map(|d| (d.name, d.krate.0)));
@@ -646,16 +667,16 @@ mod tests {
         )
         .expect("no cycle");
         let app = CrateId(3);
-        let e = g.externs(app, RootAttrs::default());
+        let e = fixture_externs(&g, app, RootAttrs::default());
         assert_eq!(names(&e.prelude).as_slice(), [("core", 0), ("serde_x", 4), ("std", 2)]);
         assert_eq!(names(&e.deps).as_slice(), [("alloc", 1), ("core", 0), ("serde_x", 4), ("std", 2)]);
         assert_eq!(e.macro_use, Some(CrateId(2)));
         assert_eq!(e.std_prelude, Some(PreludePath { krate: CrateId(2), path: ["prelude", "rust_2024"] }));
-        let e = g.externs(app, RootAttrs { no_std: true, ..RootAttrs::default() });
+        let e = fixture_externs(&g, app, RootAttrs { no_std: true, ..RootAttrs::default() });
         assert_eq!(names(&e.prelude).as_slice(), [("core", 0), ("serde_x", 4)]);
         assert_eq!(e.macro_use, Some(CrateId(0)));
         assert_eq!(e.std_prelude, Some(PreludePath { krate: CrateId(0), path: ["prelude", "rust_2024"] }));
-        let e = g.externs(CrateId(0), RootAttrs { no_std: true, no_core: true, ..RootAttrs::default() });
+        let e = fixture_externs(&g, CrateId(0), RootAttrs { no_std: true, no_core: true, ..RootAttrs::default() });
         assert!(e.prelude.is_empty() && e.macro_use.is_none() && e.std_prelude.is_none());
     }
 
@@ -684,21 +705,21 @@ mod tests {
             sys,
         )
         .expect("no cycle");
-        let lib = g.externs(CrateId(4), RootAttrs::default());
+        let lib = fixture_externs(&g, CrateId(4), RootAttrs::default());
         assert_eq!(names(&lib.prelude).as_slice(), [("core", 0), ("std", 2)], "non-proc-macro lib must NOT have `proc_macro` in extern prelude");
         assert_eq!(names(&lib.deps).as_slice(), [("alloc", 1), ("core", 0), ("proc_macro", 3), ("std", 2)], "non-proc-macro lib must have `proc_macro` in deps for `extern crate proc_macro;`");
         assert!(lib.dropped.is_empty(), "{:?}", lib.dropped);
         // `#![no_std]` non-proc-macro lib also gets `proc_macro` in deps (not prelude).
-        let lib_no_std = g.externs(CrateId(4), RootAttrs { no_std: true, ..RootAttrs::default() });
+        let lib_no_std = fixture_externs(&g, CrateId(4), RootAttrs { no_std: true, ..RootAttrs::default() });
         assert_eq!(names(&lib_no_std.prelude).as_slice(), [("core", 0)]);
         assert_eq!(names(&lib_no_std.deps).as_slice(), [("alloc", 1), ("core", 0), ("proc_macro", 3), ("std", 2)]);
         // A proc-macro crate gets `proc_macro` in BOTH prelude and deps.
-        let pm = g.externs(CrateId(5), RootAttrs::default());
+        let pm = fixture_externs(&g, CrateId(5), RootAttrs::default());
         assert_eq!(names(&pm.prelude).as_slice(), [("core", 0), ("proc_macro", 3), ("std", 2)]);
         assert_eq!(names(&pm.deps).as_slice(), [("alloc", 1), ("core", 0), ("proc_macro", 3), ("std", 2)]);
         assert!(pm.dropped.is_empty(), "{:?}", pm.dropped);
         // `std` (built into `proc_macro`) does not name `proc_macro` (no cycle).
-        let std_ext = g.externs(CrateId(2), RootAttrs { no_std: true, ..RootAttrs::default() });
+        let std_ext = fixture_externs(&g, CrateId(2), RootAttrs { no_std: true, ..RootAttrs::default() });
         assert!(std_ext.deps.iter().all(|d| d.name != "proc_macro"), "std must not see proc_macro: {:?}", names(&std_ext.deps));
     }
 
@@ -730,13 +751,13 @@ mod tests {
         )
         .expect("no cycle");
         let libc = CrateId(5);
-        let e = g.externs(libc, RootAttrs { no_std: true, ..RootAttrs::default() });
+        let e = fixture_externs(&g, libc, RootAttrs { no_std: true, ..RootAttrs::default() });
         assert_eq!(e.macro_use, Some(CrateId(3)), "the side's core, its extern prelude's `core`");
         assert_eq!(e.std_prelude, Some(PreludePath { krate: CrateId(3), path: ["prelude", "rust_2024"] }));
-        let e = g.externs(libc, RootAttrs::default());
+        let e = fixture_externs(&g, libc, RootAttrs::default());
         assert_eq!(e.macro_use, Some(CrateId(4)), "the side's std, its extern prelude's `std`");
         assert_eq!(e.std_prelude.map(|p| p.krate), Some(CrateId(4)));
-        let control = g.externs(CrateId(6), RootAttrs::default());
+        let control = fixture_externs(&g, CrateId(6), RootAttrs::default());
         assert_eq!(control.macro_use, Some(CrateId(2)), "the control: the sysroot's std");
         assert_eq!(control.std_prelude.map(|p| p.krate), Some(CrateId(2)));
     }
@@ -762,11 +783,11 @@ mod tests {
         .expect("the implicit edges make no cycle");
         let order = [0, 1, 3, 2, 5, 4, 6].map(CrateId);
         assert!(g.waves().eq(order.chunks(1)));
-        let libc = g.externs(CrateId(3), RootAttrs { no_std: true, ..RootAttrs::default() });
+        let libc = fixture_externs(&g, CrateId(3), RootAttrs { no_std: true, ..RootAttrs::default() });
         assert_eq!(names(&libc.deps).as_slice(), [("alloc", 1), ("core", 0)]);
-        let blaze_core = g.externs(CrateId(5), RootAttrs::default());
+        let blaze_core = fixture_externs(&g, CrateId(5), RootAttrs::default());
         assert_eq!(names(&blaze_core.prelude).as_slice(), [("core", 0), ("std", 2)]);
-        let hello = g.externs(CrateId(6), RootAttrs::default());
+        let hello = fixture_externs(&g, CrateId(6), RootAttrs::default());
         assert_eq!(names(&hello.prelude).as_slice(), [("core", 0), ("std", 4)]);
     }
 
@@ -787,14 +808,14 @@ mod tests {
             sys,
         )
         .unwrap_or_else(|error| panic!("graph: {error:?}"));
-        let e = g.externs(CrateId(5), RootAttrs::default());
+        let e = fixture_externs(&g, CrateId(5), RootAttrs::default());
         assert_eq!(names(&e.prelude).as_slice(), [("core", 0), ("std", 3)]);
         assert!(e.deps.iter().all(|d| d.krate != CrateId(2)), "Rust's std is nameable: {:?}", names(&e.deps));
         assert!(e.deps.iter().all(|d| d.krate != CrateId(4) && d.name != "proc_macro"), "Rust's proc_macro is nameable on a blaze-edition crate: {:?}", names(&e.deps));
         assert_eq!(e.macro_use, None);
         assert_eq!(e.std_prelude, Some(PreludePath { krate: CrateId(3), path: ["prelude", "blaze_2026_11"] }));
         assert!(e.dropped.is_empty(), "{:?}", e.dropped);
-        let bare = g.externs(CrateId(5), RootAttrs { no_std: true, ..RootAttrs::default() });
+        let bare = fixture_externs(&g, CrateId(5), RootAttrs { no_std: true, ..RootAttrs::default() });
         assert_eq!(bare.std_prelude, e.std_prelude);
         assert_eq!(bare.macro_use, None);
         assert_eq!(bare.prelude.as_slice(), e.prelude.as_slice());
@@ -808,7 +829,7 @@ mod tests {
             sys,
         ).unwrap_or_else(|error| panic!("graph: {error:?}"));
         for no_std in [false, true] {
-            let e = g.externs(CrateId(2), RootAttrs { no_std, ..RootAttrs::default() });
+            let e = fixture_externs(&g, CrateId(2), RootAttrs { no_std, ..RootAttrs::default() });
             assert_eq!(names(&e.prelude).as_slice(), [("core", 0)]);
             assert_eq!(e.std_prelude, None);
             assert_eq!(e.macro_use, None);
@@ -834,10 +855,10 @@ mod tests {
             sys,
         )
         .expect("no cycle");
-        let mem = g.externs(CrateId(3), RootAttrs::default());
+        let mem = fixture_externs(&g, CrateId(3), RootAttrs::default());
         assert_eq!(names(&mem.prelude).as_slice(), [("core", 0)]);
         assert_eq!(&mem.dropped[..], &[DroppedExtern { name: "std", why: ExternGone::NotInGraph }]);
-        let bare = g.externs(CrateId(3), RootAttrs { no_std: true, ..RootAttrs::default() });
+        let bare = fixture_externs(&g, CrateId(3), RootAttrs { no_std: true, ..RootAttrs::default() });
         assert!(bare.dropped.is_empty(), "{:?}", bare.dropped);
         let sys = Sysroot { core: Some(CrateId(0)), alloc: Some(CrateId(1)), std: Some(CrateId(2)), proc_macro: None, bstd: None };
         let g = graph(
@@ -845,7 +866,7 @@ mod tests {
             sys,
         )
         .expect("no cycle");
-        let libc = g.externs(CrateId(3), RootAttrs::default());
+        let libc = fixture_externs(&g, CrateId(3), RootAttrs::default());
         assert_eq!(&libc.dropped[..], &[DroppedExtern { name: "std", why: ExternGone::BuiltInto { krate: CrateId(2) } }]);
     }
 }

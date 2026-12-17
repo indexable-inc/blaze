@@ -893,7 +893,8 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 // A miss behind a failed call (D104's implicit `::std::main` that took no arm)
                 // names that call and why (blaze-scope failed_call.rs), never "no `main`"; one
                 // behind an attribute call that wrote no `main` names that call (main_call.rs).
-                let found = names::path(names, names.root(0), Namespace::Values, written, alloc).map_err(|error| {
+                let root = names.try_root(0).ok_or(Front2Refusal::StartFact { krate: 0, what: "its root module" })?;
+                let found = names::path(names, root, Namespace::Values, written, alloc).map_err(|error| {
                     match blaze_scope::failed_call::FailedCall::of(names, &error, "main") {
                         Some(failed) => Front2Refusal::MainNotWritten {
                             call: failed.call,
@@ -1319,7 +1320,8 @@ impl<'a, 'n> MakeState<'a, 'n> {
         // body's own table is a copy of the records' at its lowering, so two bodies' own types
         // would share indices; the records' table never holds a body's type.)
         // A table error names the first root (the crate's root module when a suite has none).
-        let table_item = self.roots.first().copied().unwrap_or_else(|| records.names.root(0));
+        let table_item = self.roots.first().copied().or_else(|| records.names.try_root(0))
+            .ok_or(Front2Refusal::StartFact { krate: 0, what: "its root module" })?;
         let mut tys = records.store.tys.fork_in(alloc).map_err(|error| Front2Refusal::Lower(BodyError::Table { item: table_item, error }))?;
         // A bodied fn is lowered again only when its row path is built; no path, or a body that
         // does not lower again, is that ONE fn's refusal (tabled.rs `lowered_row`), decided
@@ -1557,7 +1559,8 @@ impl<'n> Front2Program<'n> {
                 out.push_str(s);
                 out
             };
-            for note in names.krate(0).tree.notes.iter() {
+            let krate = names.try_krate(0).ok_or(Front2Refusal::StartFact { krate: 0, what: "its crate names" })?;
+            for note in krate.tree.notes.iter() {
                 match note {
                     blaze_scope::task::WalkNote::AmbiguousFiles { name, first, second, .. } => {
                         return Err(Front2Refusal::AmbiguousModule {
@@ -2284,7 +2287,7 @@ impl FrontEnd for Front2Program<'_> {
         })
     }
 
-    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<blaze_driver::world_hooks::ConstCallDecision, ItemKey> {
         super::const_fn_fact::call_decision(self.front.names, &self.store, caller, callee)
     }
 
@@ -2686,7 +2689,7 @@ impl FrontEnd for Front2Program<'_> {
         }
         let (names, lib) = (self.front.names, self.front.keys.library_in(self.front.names, cur)?);
         let name = names.item_text(lib)?.name?;
-        let module = names.krate(names.crate_of(lib)?).path_of(names.module_of(lib)?)?;
+        let module = names.try_krate(names.crate_of(lib)?)?.path_of(names.module_of(lib)?)?;
         let mut out = format!("{module}::{name}");
         if let Some(slice) = members.get(..count) {
             for &member in slice.iter().rev() {

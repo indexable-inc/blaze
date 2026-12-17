@@ -1118,7 +1118,7 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
         self.tables.and_then(|t| t.body_roots.get(&caller)).map_or(caller, |e| e.owner)
     }
 
-    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<ConstCallDecision> {
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<ConstCallDecision, ItemKey> {
         super::const_fn_fact::call_decision(self.names, self.store, self.caller_owner(caller), callee)
     }
 
@@ -1408,11 +1408,11 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
     }
 
     fn is_pure_consteval(&self, caller: ItemKey, callee: ItemKey) -> bool {
-        self.const_eval_call_decision(caller, callee).is_some_and(|d| d.is_pure_consteval())
+        self.const_eval_call_decision(caller, callee).is_ok_and(|d| d.is_pure_consteval())
     }
 
     fn const_purity_denied(&self, caller: ItemKey, callee: ItemKey) -> bool {
-        self.const_eval_call_decision(caller, callee).is_none_or(|d| d.const_purity_denied())
+        self.const_eval_call_decision(caller, callee).map_or(true, |d| d.const_purity_denied())
     }
 
     fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_typeck::Name> {
@@ -2195,9 +2195,8 @@ impl<'n> Consts<'n> {
             let called = match &answer {
                 Err(e) => match e.refusal {
                     Refusal::NotConstFn { item: callee } => {
-                        let caller = world.caller_owner(e.at.map_or(e.constant, |at| at.body));
-                        let decision = super::const_fn_fact::call_decision(world.names, world.store, caller, callee);
-                        Some((callee, Err((caller, decision))))
+                        let caller = e.at.map_or(e.constant, |at| at.body);
+                        Some((callee, Err(world.const_eval_call_decision(caller, callee))))
                     }
                     Refusal::FnFact { item: callee, fact } => Some((callee, Ok(fact))),
                     Refusal::Overflow { .. } | Refusal::DivByZero | Refusal::RemByZero | Refusal::ShiftTooFar { .. } | Refusal::IndexOutOfBounds { .. }
@@ -2292,17 +2291,13 @@ impl<'n> Consts<'n> {
                     }
                     let text = format!("{e}").into_boxed_str();
                     match (called, unknown, no_adt, no_opaque_owner, no_impl) {
-                        (Some((callee, Err((caller, None)))), _, _, _, _) => {
+                        (Some((_, Err(Err(missing)))), _, _, _, _) => {
                             // The machine caches NotConstFn as final. A missing
                             // row must not leave that instruction in this unit.
                             codes = Codes::new_in(alloc);
-                            let missing = match r.store.fns.get(&caller) {
-                                Some(head) if super::const_fn_fact::unit_config(r.names, head.module).is_some() => callee,
-                                Some(_) | None => caller,
-                            };
                             Err(super::const_fn_fact::missing_metadata(r, missing))
                         }
-                        (Some((callee, Err((_, Some(decision))))), _, _, _, _) => {
+                        (Some((callee, Err(Ok(decision)))), _, _, _, _) => {
                             let shown = super::const_fn_fact::shown(r, callee);
                             if decision.const_purity_denied() {
                                 Err(ConstFail::Purity { callee, shown, decision })
