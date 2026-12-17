@@ -153,7 +153,7 @@ impl BootstrapExportRunner {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BootstrapExportRunner, ExportRunner};
 
     #[test]
     fn short_results_still_visit_the_entire_buffer() {

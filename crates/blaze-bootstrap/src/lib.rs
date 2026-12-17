@@ -26,6 +26,24 @@
 
 pub(crate) use blaze_own::blaze_int::idx as index;
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(err) => panic!("{msg}: {err:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}: expected Some"),
+    }
+}
+
 /// Keep counts in hashes and records independent of the host pointer width.
 #[inline]
 pub const fn len64(value: usize) -> u64 {

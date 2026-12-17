@@ -286,7 +286,11 @@ impl DropWith<Alloc<'_>> for ComptimeTypeTable {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ComptimeTypeDef, ComptimeTypeKey, ComptimeTypeTable, ContentId, DropWith, SynthEnumDef,
+        SynthField, SynthRepr, SynthStructDef, SynthTypeError, SynthTypeId, SynthVariant,
+        SynthVariantFields, SynthVisibility,
+    };
     use blaze_own::{LinearGuard, testing::heap};
 
     const KEY: ComptimeTypeKey = ComptimeTypeKey {

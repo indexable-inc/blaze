@@ -148,7 +148,7 @@ fn indexed_positions_round_checkpoints_to_utf8_boundaries() {
     let mut bytes = [b'x'; 600];
     bytes[255..259].copy_from_slice("🦀".as_bytes());
     bytes[520] = b'\n';
-    let text = core::str::from_utf8(&bytes).unwrap();
+    let text = crate::must_ok(core::str::from_utf8(&bytes), "decode source fixture");
     let source = IndexedSource::new(text, arena.alloc());
     assert_eq!(source.col_checkpoints.as_slice(), &[(255, 255), (511, 508)]);
     assert_eq!(source.position(255), Some((1, 256)));
@@ -165,13 +165,13 @@ fn indexed_positions_round_checkpoints_to_utf8_boundaries() {
 fn indexed_positions_bound_long_line_scans() {
     let arena = HeapArena::new();
     let bytes = [b'x'; 1300];
-    let text = core::str::from_utf8(&bytes).unwrap();
+    let text = crate::must_ok(core::str::from_utf8(&bytes), "decode source fixture");
     let short = IndexedSource::new(&text[..COL_CHECKPOINT_STRIDE], arena.alloc());
     assert!(short.col_checkpoints.is_empty());
     let source = IndexedSource::new(text, arena.alloc());
     assert_eq!(source.col_checkpoints.len(), 5);
     for at in 0..=text.len() {
-        assert_eq!(source.position(at), Some((1, u32::try_from(at).unwrap() + 1)));
+        assert_eq!(source.position(at), Some((1, crate::must_ok(u32::try_from(at), "source byte offset") + 1)));
     }
     assert_eq!(source.position(text.len() + 1), None);
 }
@@ -196,20 +196,23 @@ fn mixed_places_preserve_local_order_and_caller_sites() {
     let arena = HeapArena::new();
     let mut world = CompiledWorldBuilder::new_in(arena.alloc());
     for key in [11, 22] {
-        world.push_outline(OutlineRow {
+        crate::must_ok(world.push_outline(OutlineRow {
             item_key: key, parent_item: u32::MAX, span_start: 2, span_len: 3,
             ..OutlineRow::default()
-        }).unwrap();
+        }), "add outline");
     }
     // Two instances of one definition. The position belongs to a different item.
     for id in 0..2 {
-        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+        crate::must_ok(
+            world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]),
+            "add checked body",
+        );
         let air = AirRow { fn_id: id, stage_flags: id, ..AirRow::default() };
         let calls = [WorldFnId(1), WorldFnId(0), WorldFnId(1)];
-        world.push_air(air, &[], if id == 0 { &calls } else { &[] }).unwrap();
+        crate::must_ok(world.push_air(air, &[], if id == 0 { &calls } else { &[] }), "add AIR row");
     }
-    let view = world.view().unwrap();
-    let deps = view.fn_emit_view(WorldFnId(0)).unwrap().air_deps;
+    let view = crate::must_ok(world.view(), "view compiled world");
+    let deps = crate::must_some(view.fn_emit_view(WorldFnId(0)), "function emission row").air_deps;
     let imports = [(0, "a"), (2, "b"), (3, "c"), (6, "d")];
     for (place, name) in imports {
         assert!(matches!(resolve_place(&imports, deps, place), Some(Binding::Foreign(n)) if n == name));
@@ -222,7 +225,7 @@ fn mixed_places_preserve_local_order_and_caller_sites() {
     assert!(matches!(resolve_place(&mixed, deps, 0), Some(Binding::Local(WorldFnId(1)))));
     assert!(matches!(resolve_place(&mixed, deps, 1), Some(Binding::Foreign("external"))));
     assert!(matches!(resolve_place(&mixed, deps, 2), Some(Binding::Local(WorldFnId(0)))));
-    let flags = view.fn_emit_view(WorldFnId(1)).unwrap().air.stage_flags;
+    let flags = crate::must_some(view.fn_emit_view(WorldFnId(1)), "function emission row").air.stage_flags;
     assert_eq!(flags, HAS_TRAPS);
     assert!(!can_inline(FnAttrs::NAKED));
     assert!(can_inline(0));
@@ -350,9 +353,9 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     let alloc = arena.alloc();
     let mut world = CompiledWorldBuilder::new_in(alloc);
     for item_key in [1, 2] {
-        world.push_outline(OutlineRow {
+        crate::must_ok(world.push_outline(OutlineRow {
             item_key, parent_item: u32::MAX, ..OutlineRow::default()
-        }).unwrap();
+        }), "add outline");
     }
     let mut functions = Buffer::new_in(alloc);
     let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
@@ -360,7 +363,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     // Other identities escape via static/vtable (4, 5), export (6), entry (7)
     // or a relocation in the caller's own constant (8).
     for i in 0..9u32 {
-        let symbol = Symbol([u8::try_from(i).unwrap(); 32]);
+        let symbol = Symbol([crate::must_ok(u8::try_from(i), "symbol byte"); 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let params = [Param::of(Ty::PTR)];
         let sig = b.sig(Conv::C, Variadic::No, &params, &params);
@@ -383,20 +386,20 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         functions.push(CompiledFn {
             symbol, display_name: if i == 2 { "other" } else { "id" },
             export_c_name: (i == 6).then_some("public_id"),
-            func: b.finish_verified().unwrap(),
+            func: crate::must_ok(b.finish_verified(), "verify LIR body"),
             traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
         });
         assert!(items.insert(symbol, Definition::Function(WorldFnId(i))).is_none());
         let checked = CheckedBodyRow { fn_item: u32::from(i == 2), ..CheckedBodyRow::default() };
-        world.push_checked_body(checked, &[], &[], &[], &[], &[]).unwrap();
+        crate::must_ok(world.push_checked_body(checked, &[], &[], &[], &[], &[]), "add checked body");
         let deps = [WorldFnId(0), WorldFnId(2), WorldFnId(8)];
         let air = AirRow { fn_id: i, ..AirRow::default() };
-        world.push_air(air, &[], if i == 3 { &deps } else { &[] }).unwrap();
+        crate::must_ok(world.push_air(air, &[], if i == 3 { &deps } else { &[] }), "add AIR row");
     }
     let mut statics = Buffer::new_in(alloc);
     for (space, index) in [(Space::Static, 4usize), (Space::Vtable, 5usize)] {
-        let symbol = Symbol([u8::try_from(index).unwrap() + 5; 32]);
-        let item = ItemKey(u128::try_from(index).unwrap());
+        let symbol = Symbol([crate::must_ok(u8::try_from(index), "symbol byte") + 5; 32]);
+        let item = ItemKey(crate::must_ok(u128::try_from(index), "item key"));
         let target = Target { space: Space::Func, symbol: functions[index].symbol };
         let word = DataWord { at: 0, target: Some(target), addend: 0 };
         statics.push(CompiledStatic {
@@ -406,7 +409,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         });
         assert!(items.insert(symbol, Definition::Data(space, item.0)).is_none());
     }
-    let view = world.view().unwrap();
+    let view = crate::must_ok(world.view(), "view compiled world");
     let program = EmitData {
         entry_symbol: functions[7].symbol, entry_kind: EntryKind::RustMain, functions,
         statics, files: Buffer::new_in(alloc),
@@ -418,7 +421,9 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         files: Buffer::new_in(alloc), items,
         descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
     };
-    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxX86_64).unwrap(); }
+    with alloc = alloc {
+        crate::must_some(runtime.plan_shapes(TargetSpec::LinuxX86_64), "plan function shapes");
+    }
     assert_eq!(runtime.canonical(0), Some(0));
     assert_eq!(runtime.canonical(1), Some(1));
     assert_eq!(runtime.canonical(2), Some(1));
@@ -430,7 +435,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     assert_eq!((stats.address_taken, stats.externally_visible), (4, 2));
     assert_eq!(stats.ineligible, 7);
     assert_eq!(stats.dedup_ratio(), 1.0 / 9.0);
-    let deps = view.fn_emit_view(WorldFnId(3)).unwrap().air_deps;
+    let deps = crate::must_some(view.fn_emit_view(WorldFnId(3)), "function emission row").air_deps;
     let names = BootstrapNames {
         refs: (&program.functions[3], deps), imports: &[], runtime: &runtime,
     };
@@ -1001,10 +1006,10 @@ fn oversized_slot_wrapper_keeps_its_original_body() {
     }
     let output = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
     b.ret(&[output]);
-    let raw = b.finish_verified().unwrap();
-    let (prepared, _) = crate::front::prepare_inline_body(
+    let raw = crate::must_ok(b.finish_verified(), "verify LIR body");
+    let (prepared, _) = crate::must_ok(crate::front::prepare_inline_body(
         raw.verified(), &[], "large", &mut HeapArena::new(), arena.bump(), &mut [],
-    ).unwrap();
+    ), "prepare inline body");
     assert_eq!(prepared.view(), raw.view());
 }
 
@@ -1019,9 +1024,9 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     let arena = HeapArena::new();
     let alloc = arena.alloc();
     let mut world = CompiledWorldBuilder::new_in(alloc);
-    world.push_outline(OutlineRow {
+    crate::must_ok(world.push_outline(OutlineRow {
         item_key: 1, parent_item: u32::MAX, ..OutlineRow::default()
-    }).unwrap();
+    }), "add outline");
     let before = TrapSource { ordinal: 0, kind: TrapKind::LetElse, site: Some((11, 5)), subject: None };
     let between = TrapSource { ordinal: 1, kind: TrapKind::LetElse, site: Some((11, 14)), subject: None };
     let after = TrapSource { ordinal: 2, kind: TrapKind::BodyEnd, site: Some((11, 23)), subject: None };
@@ -1035,8 +1040,8 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     for (i, display_name) in ["caller", "from_raw_parts", "check_language_ub"].into_iter().enumerate() {
         // Isolate the wrapper's remapped trap in the five-copy case.
         let sourced = sourced && (repeated.is_none() || i == 1);
-        let id = WorldFnId(u32::try_from(i).unwrap());
-        let symbol = Symbol([u8::try_from(i).unwrap(); 32]);
+        let id = WorldFnId(crate::must_ok(u32::try_from(i), "function index"));
+        let symbol = Symbol([crate::must_ok(u8::try_from(i), "symbol byte"); 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I8)]);
         b.set_signature(sig);
@@ -1137,13 +1142,13 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
             b.begin(exit);
         }
         b.ret(&[value]);
-        let raw = b.finish_verified().unwrap();
+        let raw = crate::must_ok(b.finish_verified(), "verify LIR body");
         let traps = if sourced { sources[i] } else { &[] };
         let (func, traps) = if repeated.is_some() && i == 1 {
             assert!(!blaze_lir::inline::tiny_body(raw.view()));
-            let (compact, remapped) = crate::front::prepare_inline_body(
+            let (compact, remapped) = crate::must_ok(crate::front::prepare_inline_body(
                 raw.verified(), traps, display_name, &mut HeapArena::new(), arena.bump(), &mut [0; 2],
-            ).unwrap();
+            ), "prepare inline body");
             assert!(blaze_lir::inline::tiny_body(compact.view()));
             assert_eq!(compact.view().head.attrs, raw.view().head.attrs);
             assert_eq!(compact.view().refs, raw.view().refs);
@@ -1164,12 +1169,15 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
             foreign: if i == 1 && open { &[(0, "external")] } else { &[] },
         });
         assert!(items.insert(symbol, Definition::Function(id)).is_none());
-        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+        crate::must_ok(
+            world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]),
+            "add checked body",
+        );
         let dep = [WorldFnId(id.0 + 1)];
         let air = AirRow { fn_id: id.0, stage_flags: if sourced { HAS_TRAPS } else { 0 }, ..AirRow::default() };
-        world.push_air(air, &[], if i == 2 { &[] } else { &dep }).unwrap();
+        crate::must_ok(world.push_air(air, &[], if i == 2 { &[] } else { &dep }), "add AIR row");
     }
-    let view = world.view().unwrap();
+    let view = crate::must_ok(world.view(), "view compiled world");
     let program = EmitData {
         entry_symbol: functions[0].symbol, entry_kind: EntryKind::RustMain, functions,
         statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
@@ -1181,17 +1189,20 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
         view: &view, program: &program, files: Buffer::new_in(alloc), items,
         descriptor: Symbol([3; 32]), getter: Symbol([4; 32]),
     };
-    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxArm64).unwrap(); }
+    with alloc = alloc {
+        crate::must_some(runtime.plan_shapes(TargetSpec::LinuxArm64), "plan function shapes");
+    }
     let caller = &program.functions[0];
-    let row = view.fn_emit_view(WorldFnId(0)).unwrap();
+    let row = crate::must_some(view.fn_emit_view(WorldFnId(0)), "function emission row");
     assert_eq!(emission_tier(caller.func.view().head.attrs), Tier::Optimized);
-    let (result, traps) = inline_mid(caller, &runtime, arena.bump()).unwrap();
+    let (result, traps) = crate::must_ok(inline_mid(caller, &runtime, arena.bump()), "inline wrapper");
     assert_eq!(result.read.as_slice(), &[BodyId([1; 32]), BodyId([2; 32])]);
-    let body = verify_in(result.func.view(), alloc).unwrap().view();
+    let body = crate::must_ok(verify_in(result.func.view(), alloc), "verify inlined body").view();
     if sourced && repeated.is_some() {
         assert_eq!(traps.len(), 5);
         for (index, trap) in traps.iter().enumerate() {
-            assert_eq!(*trap, TrapSource { ordinal: u32::try_from(index).unwrap(), ..wrapper });
+            let ordinal = crate::must_ok(u32::try_from(index), "trap ordinal");
+            assert_eq!(*trap, TrapSource { ordinal, ..wrapper });
         }
     } else if sourced {
         // Each wrapper's unsourced first sink leaves a gap. Its leaf's
@@ -1204,7 +1215,10 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
         ]);
         assert_eq!((0..body.len()).filter(|&i| body.op(i) == Op::Trap && body.data[i] == 1).count(), 2);
         // Reuse the original wrapper as a root with a fresh identity space.
-        let (second, rows) = inline_mid(&program.functions[1], &runtime, arena.bump()).unwrap();
+        let (second, rows) = crate::must_ok(
+            inline_mid(&program.functions[1], &runtime, arena.bump()),
+            "inline wrapper",
+        );
         assert_eq!(second.read.as_slice(), &[BodyId([2; 32])]);
         assert_eq!(rows.as_slice(), &[TrapSource { ordinal: 1, ..leaf }, TrapSource { ordinal: 2, ..wrapper }]);
     } else {
@@ -1428,7 +1442,12 @@ pub fn emit_one_record<'a>(
 
 #[cfg(test)]
 mod cache_tests {
-    use super::*;
+    use super::{
+        Alloc, BootstrapDeclares, Buffer, CompiledFn, Definition, EmitData, EntryKind, FixedState,
+        FnCodeCache, HeapArena, ItemKey, LazyBody, LazyEmitKind, Map, MapOpts, Named, Op, RefKind,
+        ShapeDeduper, Symbol, TargetSpec, Tier, TlsNames, TrapSource, WorldFnId, emit_one,
+        emit_one_record, encode_function, read, try_direct,
+    };
     use crate::cache::{FnCacheKey, FnCacheStats, decode_cache_entry, encode_cache_entry};
     use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
     use blaze_lir::builder::{Param, Variadic};
@@ -1455,7 +1474,7 @@ mod cache_tests {
 
     impl FnCodeCache for MemoryCache {
         fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
-            let mut entry = self.0.try_lock().unwrap();
+            let mut entry = crate::must_some(self.0.try_lock(), "lock test cache");
             let hit = (0..2).find_map(|i| {
                 decode_cache_entry(key, &entry.frames[i][..entry.lengths[i]], alloc)
             });
@@ -1470,8 +1489,8 @@ mod cache_tests {
 
         fn put(&self, key: &FnCacheKey, bytes: &[u8]) {
             let arena = HeapArena::new();
-            let frame = encode_cache_entry(key, bytes, arena.alloc()).unwrap();
-            let mut entry = self.0.try_lock().unwrap();
+            let frame = crate::must_ok(encode_cache_entry(key, bytes, arena.alloc()), "encode cache frame");
+            let mut entry = crate::must_some(self.0.try_lock(), "lock test cache");
             let slot = entry.stats.stores % 2;
             entry.frames[slot][..frame.len()].copy_from_slice(frame.as_slice());
             entry.lengths[slot] = frame.len();
@@ -1479,7 +1498,7 @@ mod cache_tests {
         }
 
         fn stats(&self) -> FnCacheStats {
-            self.0.try_lock().unwrap().stats
+            crate::must_some(self.0.try_lock(), "lock test cache").stats
         }
     }
 
@@ -1488,12 +1507,15 @@ mod cache_tests {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let mut world = CompiledWorldBuilder::new_in(alloc);
-        world.push_outline(OutlineRow {
+        crate::must_ok(world.push_outline(OutlineRow {
             item_key: 1, parent_item: u32::MAX, ..OutlineRow::default()
-        }).unwrap();
-        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
-        world.push_air(AirRow::default(), &[], &[]).unwrap();
-        let view = world.view().unwrap();
+        }), "add outline");
+        crate::must_ok(
+            world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]),
+            "add checked body",
+        );
+        crate::must_ok(world.push_air(AirRow::default(), &[], &[]), "add AIR row");
+        let view = crate::must_ok(world.view(), "view compiled world");
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
@@ -1507,7 +1529,8 @@ mod cache_tests {
         let symbol = Symbol([1; 32]);
         let mut functions = Buffer::new_in(alloc);
         functions.push(CompiledFn {
-            symbol, display_name: "caller", export_c_name: None, func: b.finish_verified().unwrap(),
+            symbol, display_name: "caller", export_c_name: None,
+            func: crate::must_ok(b.finish_verified(), "verify LIR body"),
             traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[(0, "external")],
         });
         let program = EmitData {
@@ -1524,8 +1547,13 @@ mod cache_tests {
             descriptor: Symbol([2; 32]), getter: Symbol([3; 32]),
         };
         let target = TargetSpec::LinuxArm64;
-        with alloc = alloc { runtime.plan_shapes(target).unwrap(); }
-        let (bytes, tier) = emit_one(&runtime, 0, target, arena.bump(), out, cache).unwrap();
+        with alloc = alloc {
+            crate::must_some(runtime.plan_shapes(target), "plan function shapes");
+        }
+        let (bytes, tier) = crate::must_ok(
+            emit_one(&runtime, 0, target, arena.bump(), out, cache),
+            "emit caller",
+        );
         assert_eq!(tier, Tier::Optimized);
         bytes
     }
@@ -1551,7 +1579,7 @@ mod cache_tests {
         LazyBody {
             function: CompiledFn {
                 symbol: Symbol([1; 32]), display_name: "caller", export_c_name: None,
-                func: b.finish_verified().unwrap(), traps: &[], statics: &[],
+                func: crate::must_ok(b.finish_verified(), "verify LIR body"), traps: &[], statics: &[],
                 thread_locals: &[], vtables: &[], foreign: &[],
             },
             functions: Buffer::from_slice_in(&[Named::Symbol(first)], alloc),
@@ -1575,20 +1603,24 @@ mod cache_tests {
             (TargetSpec::LinuxX86_64, LazyEmitKind::FastEmit),
         ] {
             let cache = memory_cache();
-            let emit = |tier| emit_one_record(&body, target, Some(&cache), tier, alloc).unwrap();
+            let emit = |tier| crate::must_ok(
+                emit_one_record(&body, target, Some(&cache), tier, alloc),
+                "emit lazy caller",
+            );
             let (fast, fast_kind) = emit(Tier::Fast);
             let (opt, opt_kind) = emit(Tier::Optimized);
             assert_eq!(fast_kind, expected);
             assert_eq!(opt_kind, LazyEmitKind::OptRequested);
             if fast_kind == LazyEmitKind::FastDirect {
-                let record = read(fast.as_slice()).unwrap();
+                let record = crate::must_ok(read(fast.as_slice()), "read function record");
                 assert!((0..record.relocs()).any(|i| record.reloc(i).kind == blaze_tier::RelocKind::GotPage21));
             }
             for (tier, bytes) in [(Tier::Fast, fast), (Tier::Optimized, opt)] {
                 let (warm, kind) = emit(tier);
                 assert_eq!(kind, LazyEmitKind::CacheHit);
                 assert_eq!(warm.as_slice(), bytes.as_slice());
-                assert_eq!(read(warm.as_slice()).unwrap().declared_of(callee).unwrap().item, 7);
+                let record = crate::must_ok(read(warm.as_slice()), "read cached record");
+                assert_eq!(crate::must_some(record.declared_of(callee), "callee declaration").item, 7);
             }
             assert_eq!(cache.stats(), FnCacheStats { hits: 2, misses: 2, stores: 2, corrupt: 0 });
         }
@@ -1615,14 +1647,14 @@ mod cache_tests {
         b.br(Flags::NONE, again, (header, &[next]), (exit, &[]));
         b.begin(exit);
         b.ret(&[]);
-        let f = b.finish_verified().unwrap();
+        let f = crate::must_ok(b.finish_verified(), "verify LIR body");
         let names = TlsNames(&[]);
-        let (bytes, kind) = encode_function(
+        let (bytes, kind) = crate::must_ok(encode_function(
             f.verified(), &names, &names, Tier::Fast, &[], "loop", TargetSpec::LinuxArm64,
             None, |_, _| panic!("loop has no source positions"), alloc, alloc,
-        ).unwrap();
+        ), "encode loop");
         assert_eq!(kind, LazyEmitKind::FastEmit);
-        assert!(!read(bytes.as_slice()).unwrap().code().is_empty());
+        assert!(!crate::must_ok(read(bytes.as_slice()), "read function record").code().is_empty());
     }
 
     #[test]
@@ -1637,13 +1669,13 @@ mod cache_tests {
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
         b.unreachable();
-        let f = b.finish_verified().unwrap();
+        let f = crate::must_ok(b.finish_verified(), "verify LIR body");
         let names = TlsNames(&[]);
         let source = TrapSource { ordinal: 0, kind: TrapKind::BodyEnd, site: Some((11, 23)), subject: None };
         let emit = |trap| try_direct(
             f.verified(), &names, &[trap], "trap", TargetSpec::LinuxArm64, alloc, alloc,
         );
-        let record = emit(source).unwrap().unwrap();
+        let record = crate::must_some(crate::must_ok(emit(source), "emit trap"), "direct record");
         assert_eq!(record.traps.len(), 1);
         assert_eq!(record.traps[0].site, source.site);
         assert_eq!(record.traps[0].kind, source.kind);
@@ -1659,18 +1691,22 @@ mod cache_tests {
         let second = Symbol([3; 32]);
         let mut body = lazy_caller(first, alloc);
         let emit = |body: &LazyBody<'_>| {
-            emit_one_record(body, TargetSpec::host_default(), Some(&cache), Tier::Fast, alloc).unwrap().0
+            crate::must_ok(
+                emit_one_record(body, TargetSpec::host_default(), Some(&cache), Tier::Fast, alloc),
+                "emit lazy caller",
+            ).0
         };
         let cold = emit(&body);
         let warm = emit(&body);
         assert_eq!(cold.as_slice(), warm.as_slice());
-        assert_eq!(read(warm.as_slice()).unwrap().declared_of(first).unwrap().item, 7);
+        let record = crate::must_ok(read(warm.as_slice()), "read cached record");
+        assert_eq!(crate::must_some(record.declared_of(first), "callee declaration").item, 7);
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 1, stores: 1, corrupt: 0 });
         body.functions[0] = Named::Symbol(second);
         body.items[0] = (second, ItemKey(7));
         let rebound = emit(&body);
-        let record = read(rebound.as_slice()).unwrap();
-        assert_eq!(record.declared_of(second).unwrap().item, 7);
+        let record = crate::must_ok(read(rebound.as_slice()), "read function record");
+        assert_eq!(crate::must_some(record.declared_of(second), "rebound callee declaration").item, 7);
         assert!(record.declared_of(first).is_none());
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 2, stores: 2, corrupt: 0 });
     }
@@ -1685,12 +1721,12 @@ mod cache_tests {
         let warm = emit(2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 1, stores: 1, corrupt: 0 });
         // A fresh encoding would have a different allocation in this live arena.
-        assert_eq!(warm.as_ptr().addr(), cache.0.try_lock().unwrap().hit_address);
+        assert_eq!(warm.as_ptr().addr(), crate::must_some(cache.0.try_lock(), "lock test cache").hit_address);
         assert_eq!(warm.as_slice(), cold.as_slice());
         assert_eq!(warm.as_slice(), emit(2, None, alloc).as_slice());
         assert_eq!(&warm[..8], b"bzcode10");
-        let a = read(cold.as_slice()).unwrap();
-        let b = read(warm.as_slice()).unwrap();
+        let a = crate::must_ok(read(cold.as_slice()), "read function record");
+        let b = crate::must_ok(read(warm.as_slice()), "read function record");
         assert_eq!(a.code(), b.code());
         assert!(a.relocs() > 0);
         assert_eq!(a.relocs(), b.relocs());
@@ -1703,7 +1739,7 @@ mod cache_tests {
             assert_eq!(a.unwind_row(i), b.unwind_row(i));
         }
         let edited = emit(3, Some(&cache), alloc);
-        assert_ne!(a.code(), read(edited.as_slice()).unwrap().code());
+        assert_ne!(a.code(), crate::must_ok(read(edited.as_slice()), "read function record").code());
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 2, stores: 2, corrupt: 0 });
     }
 
@@ -1713,8 +1749,12 @@ mod cache_tests {
         let alloc = arena.alloc();
         let record = emit(2, None, alloc);
         let key = FnCacheKey([7; 32]);
-        let mut frame = encode_cache_entry(&key, record.as_slice(), alloc).unwrap();
-        assert_eq!(decode_cache_entry(&key, &frame, alloc).unwrap().as_slice(), record.as_slice());
+        let mut frame = crate::must_ok(
+            encode_cache_entry(&key, record.as_slice(), alloc),
+            "encode cache frame",
+        );
+        let decoded = crate::must_some(decode_cache_entry(&key, &frame, alloc), "decode cache frame");
+        assert_eq!(decoded.as_slice(), record.as_slice());
         let other = FnCacheKey([8; 32]);
         assert!(decode_cache_entry(&other, &frame, alloc).is_none());
         frame[8..40].copy_from_slice(&other.0);
@@ -1728,7 +1768,10 @@ mod cache_tests {
             assert!(decode_cache_entry(&key, &frame, alloc).is_none());
             frame[i] ^= 1;
         }
-        let invalid = encode_cache_entry(&key, b"invalid record", alloc).unwrap();
+        let invalid = crate::must_ok(
+            encode_cache_entry(&key, b"invalid record", alloc),
+            "encode cache frame",
+        );
         assert!(decode_cache_entry(&key, &invalid, alloc).is_none());
     }
 }

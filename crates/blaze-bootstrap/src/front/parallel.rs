@@ -2,7 +2,13 @@
 //! CTFE, allocate ground IDs or fail, so leave a hole for the coordinator.
 //! Discard the remaining results if filling a hole changes lowering facts.
 
-use super::*;
+use super::{
+    Alloc, BodyBuildAdts, BodyConsts, BootstrapWorld, Buffer, BuildAbi, Built, Bump, FixedState,
+    FnSig, FnTrait, Instance, InstanceKey, ItemKey, LangItem, List, Map, MapOpts, Name, PNode,
+    PTy, PTys, PortableTys, Subst, Vec, VtableRef, build, build_builtin_clone, build_closure,
+    build_ctor_fn, build_drop_glue, build_fn_shim, build_table_helper, closure_of, coroutines,
+    fn_trait_of_item, holds, instance_key, item_symbol_id, pointer_candidate, ready_constants,
+};
 use blaze_own::{Heap, HeapArena};
 
 pub trait BodyRunner {
@@ -577,7 +583,10 @@ fn remap(ty: PTy, base: usize, mapped: &[PTy]) -> Option<PTy> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Batch, BodySlot, Buffer, Delta, HeapArena, Instance, ItemKey, Job, List, Name, Outcome,
+        PNode, PortableTys, VtableRef, instance_key, item_symbol_id,
+    };
 
     #[test]
     fn sparse_batch_keeps_later_aliases_at_their_fifo_rows() {
@@ -594,26 +603,33 @@ mod tests {
             });
         }
         batch.slots.reverse();
-        assert_eq!(batch.pop_at(10).unwrap().index, 0);
+        assert_eq!(crate::must_some(batch.pop_at(10), "first FIFO row").index, 0);
         assert!(batch.pop_at(11).is_none());
         assert!(!batch.can_commit(8));
         assert!(batch.can_commit(7));
-        assert_eq!(batch.pop_at(12).unwrap().index, 1);
+        assert_eq!(crate::must_some(batch.pop_at(12), "FIFO row after the gap").index, 1);
         assert!(!batch.can_commit(7));
     }
 
     fn insert_rows(ground: &mut PortableTys<'_>) -> (Instance, VtableRef) {
-        let flag = ground.intern(PNode::Bool).unwrap();
-        let ch = ground.intern(PNode::Char).unwrap();
+        let flag = crate::must_ok(ground.intern(PNode::Bool), "intern bool");
+        let ch = crate::must_ok(ground.intern(PNode::Char), "intern char");
         // An unreferenced list shares a prefix with the function's arguments.
-        ground.intern_list(&[ch, flag, flag]).unwrap();
-        let args = ground.intern_list(&[ch, flag]).unwrap();
+        crate::must_ok(ground.intern_list(&[ch, flag, flag]), "intern unreferenced list");
+        let args = crate::must_ok(ground.intern_list(&[ch, flag]), "intern callee arguments");
         let schema = blaze_typeck::RecordSchema(42);
-        ground.register_record_schema(schema, &[Name(10), Name(20)]).unwrap();
-        let record = ground.intern_record_with_defaults(schema, args, 99).unwrap();
-        let concrete = ground.intern(PNode::Slice(record)).unwrap();
+        crate::must_ok(
+            ground.register_record_schema(schema, &[Name(10), Name(20)]),
+            "register record schema",
+        );
+        let record = crate::must_ok(
+            ground.intern_record_with_defaults(schema, args, 99),
+            "intern record with defaults",
+        );
+        let concrete = crate::must_ok(ground.intern(PNode::Slice(record)), "intern record slice");
         let table = VtableRef {
-            principal: ItemKey(2), concrete, args: ground.intern_list(&[record]).unwrap(),
+            principal: ItemKey(2), concrete,
+            args: crate::must_ok(ground.intern_list(&[record]), "intern vtable arguments"),
             slot_mask: Some(3),
         };
         (Instance { item: ItemKey(1), args }, table)
@@ -624,25 +640,34 @@ mod tests {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let mut ground = PortableTys::new_in(alloc);
-        ground.intern(PNode::Bool).unwrap();
+        crate::must_ok(ground.intern(PNode::Bool), "seed base table with bool");
         let (delta, mut callee, mut table, key) = {
-            let mut worker = PortableTys::over(&ground, alloc).unwrap();
+            let mut worker = crate::must_ok(PortableTys::over(&ground, alloc), "create worker overlay");
             let (callee, table) = insert_rows(&mut worker);
-            let key = instance_key(item_symbol_id(callee.item), callee.args, worker.view(), alloc).unwrap();
+            let key = crate::must_ok(
+                instance_key(item_symbol_id(callee.item), callee.args, worker.view(), alloc),
+                "compute worker instance key",
+            );
             let delta = with alloc = alloc {
-                Delta::capture(ground.view(), &mut worker, &[callee], &[table]).unwrap()
+                crate::must_some(
+                    Delta::capture(ground.view(), &mut worker, &[callee], &[table]),
+                    "capture worker delta",
+                )
             };
             (delta, [callee], [table], key)
         };
-        let noise = ground.intern(PNode::Str).unwrap();
-        ground.intern_list(&[noise]).unwrap();
-        let ch = ground.intern(PNode::Char).unwrap();
-        ground.intern_list(&[ch]).unwrap();
-        let mut serial = ground.fork_in(alloc).unwrap();
+        let noise = crate::must_ok(ground.intern(PNode::Str), "intern unrelated str");
+        crate::must_ok(ground.intern_list(&[noise]), "intern unrelated list");
+        let ch = crate::must_ok(ground.intern(PNode::Char), "intern overlapping char");
+        crate::must_ok(ground.intern_list(&[ch]), "intern overlapping list");
+        let mut serial = crate::must_ok(ground.fork_in(alloc), "fork serial reference table");
         let expected = insert_rows(&mut serial);
-        delta.commit(&mut ground, &mut callee, &mut table).unwrap();
+        crate::must_some(delta.commit(&mut ground, &mut callee, &mut table), "commit worker delta");
         assert_eq!(ground, serial);
         assert_eq!((callee[0], table[0]), expected);
-        assert_eq!(key, instance_key(item_symbol_id(expected.0.item), expected.0.args, serial.view(), alloc).unwrap());
+        assert_eq!(key, crate::must_ok(
+            instance_key(item_symbol_id(expected.0.item), expected.0.args, serial.view(), alloc),
+            "compute serial instance key",
+        ));
     }
 }

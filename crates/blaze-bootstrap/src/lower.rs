@@ -175,8 +175,12 @@ fn shape_identity_requires_the_complete_definition() {
     let arena = blaze_own::HeapArena::new();
     let text = "impl<const N: usize> C<N> { fn id<T>(x: &T) -> &T { x } } fn yes<T>(x: &T) -> &T { x }";
     let starts = free_function_starts(text, arena.alloc());
-    assert!(starts.get(&u32::try_from(text.find("fn id").unwrap()).unwrap()).is_none());
-    assert!(starts.get(&u32::try_from(text.find("fn yes").unwrap()).unwrap()).is_some());
+    let offset = |position: Option<usize>| {
+        let start = crate::must_some(position, "locate function in fixture");
+        crate::must_ok(u32::try_from(start), "function offset fits u32")
+    };
+    assert!(starts.get(&offset(text.find("fn id"))).is_none());
+    assert!(starts.get(&offset(text.find("fn yes"))).is_some());
     assert_eq!(pointer_identity("fn id<T>(x: *const T) -> *const T { x }"), Some(false));
     assert_eq!(pointer_identity("fn id<A>(p: &A) -> &A { /* } */ p }"), Some(true));
     assert_eq!(pointer_identity("pub fn id<A>(p: &A) -> &A { p }"), None);
@@ -200,7 +204,7 @@ fn shape_identity_requires_the_complete_definition() {
         "m! { fn id<T>(x: &T) -> &T { x } }",
     ] {
         let starts = free_function_starts(text, arena.alloc());
-        assert!(starts.get(&u32::try_from(text.find("fn id").unwrap()).unwrap()).is_none(), "{text}");
+        assert!(starts.get(&offset(text.find("fn id"))).is_none(), "{text}");
     }
 }
 
@@ -1838,9 +1842,9 @@ fn const_u8_does_not_shadow_primitive_u8() {
     let mut tys = PortableTys::new_in(arena.alloc());
     let mut scope = ParamScope::empty(arena.alloc());
     let name = Name::of("u8");
-    let usize_ty = tys.intern(PNode::Uint(UintTy::Usize)).unwrap();
+    let usize_ty = crate::must_ok(tys.intern(PNode::Uint(UintTy::Usize)), "intern usize");
     scope.push_entry(ParamEntry { name, index: 0, is_const: true, const_ty: Some(usize_ty) });
-    assert!(scope.lookup(name).unwrap().is_const);
+    assert!(crate::must_some(scope.lookup(name), "look up const parameter").is_const);
     assert!(scope.type_param(name).is_none());
     let absent = PathError { module: ScopeItemKey(ContentId([0; 32])), at: 0, why: Why::NotFound };
     assert!(matches!(resolved_primitive("u8", Err(absent)), Some(Prim::Uint(UintTy::U8))));
@@ -3011,21 +3015,23 @@ fn typed_receivers_require_one_pointer_to_self_under_pin() {
         arc: Some(ItemKey(4)),
         global_alloc: Some(ItemKey(5)),
     };
-    let this = tys.intern(PNode::Param(0)).unwrap();
-    let borrowed = tys.intern(PNode::Ref(Mutbl::Not, this)).unwrap();
-    let one = tys.intern_list(&[this]).unwrap();
-    let boxed = tys.intern(PNode::Adt(ItemKey(2), one)).unwrap();
-    let boxed_arg = tys.intern_list(&[boxed]).unwrap();
-    let pinned = tys.intern(PNode::Adt(ItemKey(1), boxed_arg)).unwrap();
-    let pinned_self = tys.intern(PNode::Adt(ItemKey(1), one)).unwrap();
-    let empty = tys.intern_list(&[]).unwrap();
-    let global = tys.intern(PNode::Adt(ItemKey(5), empty)).unwrap();
-    let explicit = tys.intern_list(&[this, global]).unwrap();
-    let rc = tys.intern(PNode::Adt(ItemKey(3), explicit)).unwrap();
-    let arc = tys.intern(PNode::Adt(ItemKey(4), one)).unwrap();
-    let custom = tys.intern_list(&[this, boxed]).unwrap();
-    let custom_box = tys.intern(PNode::Adt(ItemKey(2), custom)).unwrap();
-    let classify = |ty: PTy| typed_receiver(tys.view(), ty, this, items).unwrap();
+    let this = crate::must_ok(tys.intern(PNode::Param(0)), "intern Self");
+    let borrowed = crate::must_ok(tys.intern(PNode::Ref(Mutbl::Not, this)), "intern &Self");
+    let one = crate::must_ok(tys.intern_list(&[this]), "intern Self argument");
+    let boxed = crate::must_ok(tys.intern(PNode::Adt(ItemKey(2), one)), "intern Box<Self>");
+    let boxed_arg = crate::must_ok(tys.intern_list(&[boxed]), "intern boxed argument");
+    let pinned = crate::must_ok(tys.intern(PNode::Adt(ItemKey(1), boxed_arg)), "intern Pin<Box<Self>>");
+    let pinned_self = crate::must_ok(tys.intern(PNode::Adt(ItemKey(1), one)), "intern Pin<Self>");
+    let empty = crate::must_ok(tys.intern_list(&[]), "intern empty arguments");
+    let global = crate::must_ok(tys.intern(PNode::Adt(ItemKey(5), empty)), "intern Global");
+    let explicit = crate::must_ok(tys.intern_list(&[this, global]), "intern Self and Global");
+    let rc = crate::must_ok(tys.intern(PNode::Adt(ItemKey(3), explicit)), "intern Rc<Self, Global>");
+    let arc = crate::must_ok(tys.intern(PNode::Adt(ItemKey(4), one)), "intern Arc<Self>");
+    let custom = crate::must_ok(tys.intern_list(&[this, boxed]), "intern custom allocator arguments");
+    let custom_box = crate::must_ok(tys.intern(PNode::Adt(ItemKey(2), custom)), "intern custom Box");
+    let classify = |ty: PTy| {
+        crate::must_ok(typed_receiver(tys.view(), ty, this, items), "classify typed receiver")
+    };
     assert_eq!(classify(this), Receiver::Value);
     assert_eq!(classify(borrowed), Receiver::Ref);
     assert_eq!(classify(boxed), Receiver::Box);
@@ -3041,17 +3047,23 @@ fn typed_receivers_require_one_pointer_to_self_under_pin() {
 fn method_self_exemption_is_limited_to_receiver_and_projection_subject() {
     let arena = blaze_own::HeapArena::new();
     let mut tys = PortableTys::new_in(arena.alloc());
-    let this = tys.intern(PNode::Param(0)).unwrap();
-    let borrowed = tys.intern(PNode::Ref(Mutbl::Not, this)).unwrap();
+    let this = crate::must_ok(tys.intern(PNode::Param(0)), "intern Self");
+    let borrowed = crate::must_ok(tys.intern(PNode::Ref(Mutbl::Not, this)), "intern &Self");
     let name = Name::of("Assoc");
-    let args = tys.intern_list(&[this]).unwrap();
-    let projection = tys.intern(PNode::Alias { trait_: ItemKey(1), name, args }).unwrap();
-    let args = tys.intern_list(&[this, borrowed]).unwrap();
-    let gat = tys.intern(PNode::Alias { trait_: ItemKey(1), name, args }).unwrap();
+    let args = crate::must_ok(tys.intern_list(&[this]), "intern projection subject");
+    let projection = crate::must_ok(
+        tys.intern(PNode::Alias { trait_: ItemKey(1), name, args }),
+        "intern Self::Assoc",
+    );
+    let args = crate::must_ok(tys.intern_list(&[this, borrowed]), "intern GAT arguments");
+    let gat = crate::must_ok(
+        tys.intern(PNode::Alias { trait_: ItemKey(1), name, args }),
+        "intern Self::Assoc<&Self>",
+    );
     let mut shared = projection;
     for _ in 0..32 {
-        let pair = tys.intern_list(&[shared, shared]).unwrap();
-        shared = tys.intern(PNode::Tuple(pair)).unwrap();
+        let pair = crate::must_ok(tys.intern_list(&[shared, shared]), "intern shared elements");
+        shared = crate::must_ok(tys.intern(PNode::Tuple(pair)), "intern shared tuple");
     }
     let outside = |receiver: Receiver, inputs: &[PTy], output: PTy| {
         let member = trait_fn_member_facts(
@@ -3440,7 +3452,7 @@ fn repr_type_attrs(repr: ReprAttrs, mut attrs: TypeAttrs, is_enum: bool) -> Type
 fn repr_layout_and_type_attrs_agree() {
     let parse = |args, is_enum| {
         let mut repr = ReprAttrs::RUST;
-        parse_repr(args, &mut repr).expect("supported repr");
+        crate::must_ok(parse_repr(args, &mut repr), "supported repr");
         (repr, repr_type_attrs(repr, TypeAttrs::default(), is_enum))
     };
     for (args, version) in [("(wire(v1),)", 1), ("(wire(v65535))", 65535)] {
@@ -3498,7 +3510,7 @@ fn malformed_repr_is_refused() {
         assert!(parse_repr(args, &mut repr).is_err(), "accepted {args}");
     }
     let mut repr = ReprAttrs::RUST;
-    parse_repr("(wire(v1))", &mut repr).expect("first version");
+    crate::must_ok(parse_repr("(wire(v1))", &mut repr), "first version");
     assert!(parse_repr("(wire(v2))", &mut repr).is_err());
 }
 

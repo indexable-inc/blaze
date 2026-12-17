@@ -1649,16 +1649,16 @@ fn reflected_closure_tracks_shared_cycles_but_symbols_stay_local() {
         let mut rows = reachable_code(graph, Buffer::from_slice_in(&[root], alloc), alloc, &failed_unit)?;
         blaze_consteval::code_id::closure(ItemKey(7), "fn root() {}", graph[root].key, &mut rows, alloc)
     };
-    let names = reflect(&units, 0).unwrap();
-    let emit = reflect(&units, 1).unwrap();
+    let names = crate::must_some(reflect(&units, 0), "reflect names");
+    let emit = crate::must_some(reflect(&units, 1), "reflect emitted code");
     assert_ne!(names, item_symbol_id(ItemKey(7)));
     units[4].digest = Some(ContentId([25; 32]));
     assert_eq!(reflect(&units, 0), Some(names));
-    let changed = reflect(&units, 1).unwrap();
+    let changed = crate::must_some(reflect(&units, 1), "reflect changed code");
     assert_ne!(changed, emit);
     units[3].digest = Some(ContentId([30; 32]));
-    assert_ne!(reflect(&units, 0).unwrap(), names);
-    assert_ne!(reflect(&units, 1).unwrap(), changed);
+    assert_ne!(crate::must_some(reflect(&units, 0), "reflect updated names"), names);
+    assert_ne!(crate::must_some(reflect(&units, 1), "reflect updated code"), changed);
     units[3].digest = None;
     assert_eq!(reflect(&units, 0), None);
     assert_eq!(failed_unit.take(), Some(3));
@@ -1670,9 +1670,10 @@ fn reflected_closure_tracks_shared_cycles_but_symbols_stay_local() {
     assert_eq!(failed_unit.get(), None);
     assert_eq!(reflect(&units, 1), None);
     assert_eq!(failed_unit.take(), Some(4));
-    units[0].deferred.body(["load", "!", "(", ")"].into_iter()).unwrap();
-    units[2].deferred.alias("read_file", "load").unwrap();
-    units[3].deferred.template("read_file", ["include_bytes", "!", "(", "$", "path", ")"].into_iter()).unwrap();
+    crate::must_some(units[0].deferred.body(["load", "!", "(", ")"].into_iter()), "record deferred body");
+    crate::must_some(units[2].deferred.alias("read_file", "load"), "record deferred alias");
+    let tokens = ["include_bytes", "!", "(", "$", "path", ")"];
+    crate::must_some(units[3].deferred.template("read_file", tokens.into_iter()), "record deferred template");
     assert_eq!(reflect(&units, 0), None);
     assert_eq!(failed_unit.get(), None);
 }
@@ -8387,7 +8388,10 @@ impl<'a> Binding<'a> {
 fn foreign_data_word_uses_the_link_name_without_a_local_function() {
     let arena = blaze_own::HeapArena::new();
     let mut outside = Buffer::new_in(arena.alloc());
-    let target = Binding::Foreign("linked_name").data_target(&[], &mut outside).unwrap();
+    let target = crate::must_ok(
+        Binding::Foreign("linked_name").data_target(&[], &mut outside),
+        "resolve foreign data target",
+    );
     let symbol = Symbol::of_name("linked_name");
     assert_eq!(target, Target { space: Space::Outside, symbol });
     assert_eq!(outside.as_slice(), &[(symbol, "linked_name")]);
@@ -8406,10 +8410,13 @@ fn reused_pointer_body_keeps_distinct_bindings_until_the_escape_scan() {
     let mut functions = Buffer::new_in(alloc);
     let mut ground = PortableTys::new_in(alloc);
     for node in [PNode::Bool, PNode::Char] {
-        let ty = ground.intern(node).unwrap();
-        let args = ground.intern_list(&[ty]).unwrap();
+        let ty = crate::must_ok(ground.intern(node), "intern pointer argument");
+        let args = crate::must_ok(ground.intern_list(&[ty]), "intern type arguments");
         let item = ItemKey(1);
-        let key = instance_key(item_symbol_id(item), args, ground.view(), alloc).unwrap();
+        let key = crate::must_ok(
+            instance_key(item_symbol_id(item), args, ground.view(), alloc),
+            "compute instance key",
+        );
         with alloc = alloc { seen.queue.push((key, Instance { item, args })); }
     }
     let mut builder = Builder::<_, Full>::new_in(64, alloc);
@@ -8424,7 +8431,7 @@ fn reused_pointer_body_keeps_distinct_bindings_until_the_escape_scan() {
     builder.store(Flags::NONE, arg, addr, 0, MemAttrs::aligned(3));
     let result = builder.load(Ty::PTR, Flags::NONE, addr, 0, MemAttrs::aligned(3));
     builder.ret(&[result]);
-    let func = builder.finish_verified().unwrap();
+    let func = crate::must_ok(builder.finish_verified(), "verify pointer template");
     assert!(pointer_template_body(func.verified()));
     let (first, _) = seen.queue[0];
     assert!(seen.finish_local(&mut functions, CompiledFn {
@@ -8448,7 +8455,7 @@ fn reused_pointer_body_keeps_distinct_bindings_until_the_escape_scan() {
     let pointer = other.param(Ty::PTR);
     let loaded = other.load(Ty::PTR, Flags::NONE, pointer, 0, MemAttrs::aligned(3));
     other.ret(&[loaded]);
-    assert!(!pointer_template_body(other.finish_verified().unwrap().verified()));
+    assert!(!pointer_template_body(crate::must_ok(other.finish_verified(), "verify alternate body").verified()));
 }
 
 /// A short path cannot hit the per-item limit. Only materialize counts
@@ -8688,15 +8695,16 @@ fn recursion_limit_counts_ancestors_not_siblings() {
     for chain in [false, true] {
         let mut seen = with alloc = alloc { Reachability::new(items.len()) };
         for i in 0..=MAX_INSTANCE_RECURSION + 1 {
-            let n = ground.usize_value(crate::len64(i)).unwrap();
-            let instance = Instance { item: ItemKey(1), args: ground.intern_list(&[n]).unwrap() };
-            let key = seen.key(instance, ground.view(), alloc).unwrap();
+            let n = crate::must_ok(ground.usize_value(crate::len64(i)), "intern recursion depth");
+            let args = crate::must_ok(ground.intern_list(&[n]), "intern recursion arguments");
+            let instance = Instance { item: ItemKey(1), args };
+            let key = crate::must_ok(seen.key(instance, ground.view(), alloc), "compute recursion key");
             let result = seen.discover(&items, key, instance, alloc);
             assert_eq!(result.is_err(), chain && i > MAX_INSTANCE_RECURSION);
             if result.is_ok() {
                 seen.current = if chain { i } else { 0 };
                 // Rediscovery never extends a path, even at the limit.
-                seen.discover(&items, key, instance, alloc).unwrap();
+                crate::must_ok(seen.discover(&items, key, instance, alloc), "rediscover instance");
                 assert_eq!(seen.queue.len(), i + 1);
             }
         }
@@ -10819,11 +10827,12 @@ fn unused_place_before_relocation_and_asm_symbol_shifts_both_targets() {
     b.asm(asm, Ty::NONE, &[]);
     let ptr = b.data_addr(data);
     b.ret(&[ptr]);
-    let raw = b.finish_verified().unwrap();
+    let raw = crate::must_ok(b.finish_verified(), "verify relocation body");
     let mut places = [0; 3];
-    let (func, _) = prepare_inline_body(
+    let prepared = prepare_inline_body(
         raw.verified(), &[], "relocs", &mut blaze_own::HeapArena::new(), arena.bump(), &mut places,
-    ).unwrap();
+    );
+    let (func, _) = crate::must_ok(prepared, "prepare relocation body for inlining");
     let view = func.view();
     assert_eq!(places, [u32::MAX, 0, 1]);
     assert_eq!(view.refs[crate::index(view.data_relocs[0].target)].place, 0);
@@ -10869,16 +10878,17 @@ fn dead_call_never_reaches_discovery_and_live_places_keep_fifo_order() {
         value = b.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::aligned(0));
     }
     b.ret(&[value]);
-    let raw = b.finish_verified().unwrap();
+    let raw = crate::must_ok(b.finish_verified(), "verify wrapper body");
     let mut seen = with alloc = alloc { Reachability::new(3) };
     let items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(0) });
     let mut ground = PortableTys::new_in(alloc);
-    let args = ground.intern_list(&[]).unwrap();
-    let (func, _) = seen.prepare_edges(raw.verified(), &[], "wrapper", arena.bump(), 3, |seen, place| {
+    let args = crate::must_ok(ground.intern_list(&[]), "intern empty arguments");
+    let prepared = seen.prepare_edges(raw.verified(), &[], "wrapper", arena.bump(), 3, |seen, place| {
         let instance = Instance { item: ItemKey(10 + u128::from(crate::len64(place))), args };
         let key = seen.key(instance, ground.view(), alloc)?;
         seen.discover(&items, key, instance, alloc)
-    }).unwrap();
+    });
+    let (func, _) = crate::must_ok(prepared, "prepare wrapper edges");
     assert_eq!(seen.queue.len(), 2);
     assert_eq!(seen.queue[0].1.item, ItemKey(10));
     assert_eq!(seen.queue[1].1.item, ItemKey(12));

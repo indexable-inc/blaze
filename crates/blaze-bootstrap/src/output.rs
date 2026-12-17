@@ -68,7 +68,7 @@ pub fn write_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(all(test, not(mblaze)))]
 mod tests {
-    use super::*;
+    use super::{fs, io, write_executable};
 
     #[cfg(unix)]
     #[test]

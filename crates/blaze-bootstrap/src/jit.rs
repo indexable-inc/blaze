@@ -681,7 +681,8 @@ static LAST: std::sync::Mutex<Option<Stats>> = std::sync::Mutex::new(None);
 
 #[cfg(all(test, not(mblaze)))]
 pub(super) fn last_stats() -> Stats {
-    LAST.lock().unwrap().unwrap()
+    let stats = crate::must_ok(LAST.lock(), "lock JIT stats");
+    crate::must_some(*stats, "missing JIT stats")
 }
 
 #[derive(Clone, Copy)]
@@ -1456,7 +1457,9 @@ pub(super) fn run<'a>(
                 )));
             }
             #[cfg(all(test, not(mblaze)))]
-            { *LAST.lock().unwrap() = Some(stats); }
+            {
+                *crate::must_ok(LAST.lock(), "lock JIT stats") = Some(stats);
+            }
         }
         // A detached guest thread or atexit callback may still enter a stub.
         // Keep the process-owned compiler world and mappings alive through exit.
@@ -1477,7 +1480,7 @@ fn external_names_index_unique_symbols_and_reject_conflicts() {
     let strlen = Symbol::of_name("strlen");
     let puts = Symbol::of_name("puts");
     let entries = [(strlen, "strlen"), (puts, "puts"), (strlen, "strlen")];
-    let names = external_names(&entries, arena.alloc()).expect("identical names may repeat");
+    let names = crate::must_ok(external_names(&entries, arena.alloc()), "identical names may repeat");
     assert_eq!(names.get(&strlen).copied(), Some("strlen"));
     assert_eq!(names.get(&puts).copied(), Some("puts"));
     assert!(names.get(&Symbol::of_name("absent")).is_none());
@@ -1498,7 +1501,16 @@ fn lookup_name_strips_only_verbatim_macho_prefixes() {
 
 #[cfg(all(test, not(mblaze)))]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, AtomicUsize, BootstrapError, Buffer, EntryKind, FixedState, FnCodeCache, FnState,
+        HeapArena, Imports, JitSession, LazyBody, LazyEmitKind, LazyFront, Map, MapOpts, Ordering,
+        SLOW_ENTRY, Slab, Space, Stats, Symbol, Target, Tier, dispatch, locked, lookup, resolve,
+        resolve_one, stub, veneer,
+    };
+    #[cfg(target_arch = "aarch64")]
+    use super::branch;
+    #[cfg(target_os = "linux")]
+    use super::{TargetSpec, codegen, read};
     use blaze_bootstrap::cache::{FnCacheKey, FnCacheStats};
     use blaze_bootstrap::front::CompiledFn;
     use blaze_lir::builder::Variadic;
@@ -1532,7 +1544,8 @@ mod tests {
             Ok(LazyBody {
                 function: CompiledFn {
                     symbol, display_name: "entry", export_c_name: None,
-                    func: b.finish_verified().unwrap(), traps: &[], statics: &[],
+                    func: crate::must_ok(b.finish_verified(), "verify test function"),
+                    traps: &[], statics: &[],
                     thread_locals: &[], vtables: &[], foreign: &[],
                 },
                 items,
@@ -1557,10 +1570,12 @@ mod tests {
     impl FnCodeCache for PausedCache {
         fn get<'a>(&self, _key: &FnCacheKey, _alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
             if self.misses.fetch_add(1, Ordering::Relaxed) == 0 {
-                self.entered.send(()).unwrap();
+                crate::must_ok(self.entered.send(()), "signal cache lookup");
                 // Let a lock regression fail the waiter assertion instead of
                 // blocking the owner forever or panicking across the guest ABI.
-                let resumed = self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).is_ok();
+                let resumed = crate::must_ok(self.release.lock(), "lock cache receiver")
+                    .recv_timeout(Duration::from_secs(5))
+                    .is_ok();
                 self.resumed.store(resumed, Ordering::Relaxed);
             }
             None
@@ -1593,24 +1608,26 @@ mod tests {
         };
         let mut session = JitSession {
             entry: EntryKind::RustMain, front: &mut front, cache: Some(&cache), tier: Tier::Fast,
-            code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),
+            code: crate::must_ok(Slab::new(1 << 20, true), "map code slab"),
+            data: crate::must_ok(Slab::new(1 << 20, false), "map data slab"),
             common: 0, functions: Buffer::new_in(alloc), pending_statics: Buffer::new_in(alloc), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
                 added: Buffer::new_in(alloc), branches: Buffer::new_in(alloc), ordinal: 0,
             },
         };
-        session.common = session.code.reserve(160, 16).unwrap();
+        session.common = crate::must_ok(session.code.reserve(160, 16), "reserve dispatcher");
         let target = Target { space: Space::Func, symbol: Symbol([1; 32]) };
-        let entry = session.address(target, None).unwrap();
-        session.address(Target { space: Space::Func, symbol: Symbol([2; 32]) }, None).unwrap();
+        let entry = crate::must_ok(session.address(target, None), "allocate entry stub");
+        let other = Target { space: Space::Func, symbol: Symbol([2; 32]) };
+        crate::must_ok(session.address(other, None), "allocate second stub");
         let ctx = &raw mut session;
-        let common = dispatch(ctx as usize, resolve as *const () as usize);
+        let common = dispatch(ctx.expose_provenance(), (resolve as *const ()).expose_provenance());
         // SAFETY: no guest can run yet, and the session stays in place until join.
         unsafe {
             locked(ctx, |s| {
-                s.code.write(s.common, &common).unwrap();
-                s.code.publish().unwrap();
+                crate::must_ok(s.code.write(s.common, &common), "write dispatcher");
+                crate::must_ok(s.code.publish(), "publish dispatcher");
                 // Fail after writing a new stub and recording a veneer. The
                 // retry below must see only the original two functions.
                 let before = (s.code.next, s.data.next);
@@ -1638,21 +1655,21 @@ mod tests {
         let call = unsafe { core::mem::transmute::<usize, extern "C" fn()>(entry) };
         std::thread::scope(|scope| {
             let first = scope.spawn(move || call());
-            lookup.recv_timeout(Duration::from_secs(5)).unwrap();
+            crate::must_ok(lookup.recv_timeout(Duration::from_secs(5)), "wait for cache lookup");
             let second = scope.spawn(move || call());
             // SAFETY: the locked resolver is the only access to the live session.
             // A different function must be able to install and advance the code
             // cursor while the owner of the entry is still inside cache.get.
-            unsafe { resolve_one(ctx, 1) }.unwrap();
+            crate::must_ok(unsafe { resolve_one(ctx, 1) }, "resolve independent function");
             loop {
                 // SAFETY: both guest callers use the same locked session.
                 let stats = unsafe { locked(ctx, |s| s.stats) };
                 if stats.waiters != 0 || stats.compiled_fns >= 2 { break; }
                 std::thread::yield_now();
             }
-            resume.send(()).unwrap();
-            first.join().unwrap();
-            second.join().unwrap();
+            crate::must_ok(resume.send(()), "resume cache lookup");
+            crate::must_ok(first.join(), "join first guest");
+            crate::must_ok(second.join(), "join second guest");
         });
         assert!(cache.resumed.load(Ordering::Relaxed));
         assert_eq!(session.stats.waiters, 1);
@@ -1692,7 +1709,7 @@ mod tests {
         a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64,
         i: f64, j: f64, k: f64, l: f64, m: f64, n: f64, o: f64, p: f64,
     ) -> Answer {
-        Answer(a + b + c + d + e + f + g + h, (i + j + k + l + m + n + o + p) as u64, h)
+        Answer(a + b + c + d + e + f + g + h, (i + j + k + l + m + n + o + p).to_bits(), h)
     }
 
     struct Probe {
@@ -1703,12 +1720,12 @@ mod tests {
 
     // SAFETY: dispatch must supply the live Probe for this test invocation.
     unsafe extern "C" fn probe(ctx: *const Probe, id: u32) -> usize {
-        let body = mixed as *const () as usize;
+        let body = (mixed as *const ()).expose_provenance();
         // SAFETY: the test owns the live context and its aligned slot.
         unsafe {
             let p = &*ctx;
             p.calls.fetch_add(1, Ordering::Relaxed);
-            p.id.store(id as usize, Ordering::Relaxed);
+            p.id.store(blaze_own::blaze_int::idx(id), Ordering::Relaxed);
             (*(p.slot as *const AtomicUsize)).store(body, Ordering::Release);
         }
         body
@@ -1722,17 +1739,22 @@ mod tests {
         // Skip TestFront's deliberately malformed first lowering.
         let mut front = TestFront { alloc, lowered: 1 };
         let symbol = Symbol([3; 32]);
-        let body = front.lower_one(symbol).unwrap();
-        let (bytes, _) = codegen::emit_one_record(
-            &body, TargetSpec::host_default(), None, Tier::Fast, alloc,
-        ).unwrap();
-        let view = read(bytes.as_slice()).unwrap();
-        let align = 1usize.checked_shl(u32::from(view.code_align())).unwrap();
+        let body = crate::must_ok(front.lower_one(symbol), "lower test function");
+        let (bytes, _) = crate::must_ok(
+            codegen::emit_one_record(&body, TargetSpec::host_default(), None, Tier::Fast, alloc),
+            "emit test function",
+        );
+        let view = crate::must_ok(read(bytes.as_slice()), "read emitted record");
+        let align = crate::must_some(
+            1usize.checked_shl(u32::from(view.code_align())),
+            "code alignment exceeds address width",
+        );
         let mask = align.max(16) - 1;
         let stride = (view.code().len() + mask) & !mask;
         let mut session = JitSession {
             entry: EntryKind::RustMain, front: &mut front, cache: None, tier: Tier::Fast,
-            code: Slab::new(1 << 20, true).unwrap(), data: Slab::new(1 << 20, false).unwrap(),
+            code: crate::must_ok(Slab::new(1 << 20, true), "map code slab"),
+            data: crate::must_ok(Slab::new(1 << 20, false), "map data slab"),
             common: 0, functions: Buffer::new_in(alloc), pending_statics: Buffer::new_in(alloc), stats: Stats::default(), tls: None,
             imports: Imports {
                 bindings: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -1743,23 +1765,24 @@ mod tests {
         let mut last = first;
         let count = 8200usize;
         for i in 0..count {
-            last = session.install(symbol, bytes.as_slice()).unwrap();
+            last = crate::must_ok(session.install(symbol, bytes.as_slice()), "install test function");
             assert_eq!(last, first + stride * i);
         }
         let code = &session.code;
         let used = code.next - code.base;
         assert!(used <= count * stride);
         // No fragmented VMAs or writable alias survive publication.
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let maps = crate::must_ok(std::fs::read_to_string("/proc/self/maps"), "read process mappings");
         let mut ranges = Buffer::new_in(alloc);
         let writer_end = code.writer + (code.end - code.base);
         for row in maps.lines() {
             let mut fields = row.split_whitespace();
-            let (lo, hi) = fields.next().unwrap().split_once('-').unwrap();
-            let start = usize::from_str_radix(lo, 16).unwrap();
-            let end = usize::from_str_radix(hi, 16).unwrap();
+            let range = crate::must_some(fields.next(), "missing mapping range");
+            let (lo, hi) = crate::must_some(range.split_once('-'), "invalid mapping range");
+            let start = crate::must_ok(usize::from_str_radix(lo, 16), "parse mapping start");
+            let end = crate::must_ok(usize::from_str_radix(hi, 16), "parse mapping end");
             if (start < code.end && end > code.base) || (start < writer_end && end > code.writer) {
-                ranges.push((start, end, fields.next().unwrap()));
+                ranges.push((start, end, crate::must_some(fields.next(), "missing permissions")));
             }
         }
         assert_eq!(ranges.len(), 2);
@@ -1774,27 +1797,33 @@ mod tests {
 
     #[test]
     fn native_dispatch_preserves_arguments_hidden_result_and_return_address() {
-        let mut code = Slab::new(1 << 20, true).unwrap();
-        let mut data = Slab::new(1 << 20, false).unwrap();
-        let slot = data.reserve(8, 8).unwrap();
+        let mut code = crate::must_ok(Slab::new(1 << 20, true), "map code slab");
+        let mut data = crate::must_ok(Slab::new(1 << 20, false), "map data slab");
+        let slot = crate::must_ok(data.reserve(8, 8), "reserve probe slot");
         let state = Probe { slot, calls: AtomicUsize::new(0), id: AtomicUsize::new(0) };
-        let bytes = dispatch(&state as *const Probe as usize, probe as *const () as usize);
-        let start = code.reserve(bytes.len(), 16).unwrap();
-        code.write(start, &bytes).unwrap();
-        let entry = code.reserve(32, 16).unwrap();
-        data.store(slot, entry + SLOW_ENTRY).unwrap();
-        code.write(entry, &stub(entry, slot, start, 0xfedc1234).unwrap()).unwrap();
+        let bytes = dispatch((&raw const state).expose_provenance(), (probe as *const ()).expose_provenance());
+        let start = crate::must_ok(code.reserve(bytes.len(), 16), "reserve dispatcher");
+        crate::must_ok(code.write(start, &bytes), "write dispatcher");
+        let entry = crate::must_ok(code.reserve(32, 16), "reserve entry stub");
+        crate::must_ok(data.store(slot, entry + SLOW_ENTRY), "initialize probe slot");
+        crate::must_ok(
+            code.write(entry, &crate::must_ok(stub(entry, slot, start, 0xfedc1234), "build stub")),
+            "write entry stub",
+        );
         let strlen = lookup("strlen");
         assert_ne!(strlen, 0);
-        let external = code.reserve(16, 16).unwrap();
-        code.write(external, &veneer(strlen)).unwrap();
-        code.publish().unwrap();
+        let external = crate::must_ok(code.reserve(16, 16), "reserve veneer");
+        crate::must_ok(code.write(external, &veneer(strlen)), "write strlen veneer");
+        crate::must_ok(code.publish(), "publish probe code");
         // SAFETY: probe returns mixed with exactly this ABI, and the veneer
         // tail-jumps to libc strlen. Mappings are live until both calls finish.
         unsafe {
             let call = core::mem::transmute::<usize, Mixed>(entry);
             for _ in 0..2 {
-                assert_eq!(call(1,2,3,4,5,6,7,8, 2.,3.,4.,5.,6.,7.,8.,9.), Answer(36,44,8));
+                assert_eq!(
+                    call(1, 2, 3, 4, 5, 6, 7, 8, 2., 3., 4., 5., 6., 7., 8., 9.),
+                    Answer(36, 44.0_f64.to_bits(), 8),
+                );
             }
             let len = core::mem::transmute::<usize, extern "C" fn(*const u8) -> usize>(external);
             assert_eq!(len(b"native\0".as_ptr()), 6);
@@ -1806,16 +1835,17 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn arm64_branch_limits_and_literal_offsets() {
-        assert_eq!(branch(1 << 27, 0).unwrap(), 0x16000000);
-        assert_eq!(branch(0, (1 << 27) - 4).unwrap(), 0x15ffffff);
+        assert_eq!(crate::must_ok(branch(1 << 27, 0), "backward branch limit"), 0x16000000);
+        assert_eq!(crate::must_ok(branch(0, (1 << 27) - 4), "forward branch limit"), 0x15ffffff);
         let bytes = dispatch(17, 29);
         assert_eq!(&bytes[120..128], &17usize.to_le_bytes());
         assert_eq!(&bytes[128..136], &29usize.to_le_bytes());
-        let stub = stub(4096, 8192, 0, 0).unwrap();
+        let stub = crate::must_ok(stub(4096, 8192, 0, 0), "build arm64 stub");
         assert_eq!(stub.len(), 32);
         #[cfg(target_os = "macos")]
         assert_eq!(&stub[..4], &blaze_code::a64::NOP.to_le_bytes());
         assert_eq!(&stub[SLOW_ENTRY..SLOW_ENTRY + 4], &0x52800010u32.to_le_bytes());
-        assert_eq!(&stub[SLOW_ENTRY + 8..SLOW_ENTRY + 12], &branch(4096 + SLOW_ENTRY + 8, 0).unwrap().to_le_bytes());
+        let jump = crate::must_ok(branch(4096 + SLOW_ENTRY + 8, 0), "branch to dispatcher");
+        assert_eq!(&stub[SLOW_ENTRY + 8..SLOW_ENTRY + 12], &jump.to_le_bytes());
     }
 }

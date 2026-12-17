@@ -466,8 +466,19 @@ const FLOATS: [PortableTy; 4] = [
 ];
 
 pub fn encode_ty(ty: PortableTy) -> TyWords {
-    use PortableTy::*;
-    use ty_tag::*;
+    use PortableTy::{
+        Adt, Alias, Array, ArrayGeneric, BitInt, Bool, Capability, Char, Closure, ConstParam,
+        ConstValue, Coroutine, DynTrait, ExAuto, ExProjection, ExTrait, F16, F32, F64, F128,
+        FnDef, FnPtr, Foreign, Future, I8, I16, I32, I64, I128, Isize, MutRef, Never, Opaque,
+        OutRef, Param, Pattern, RawConst, RawMut, Record, Secret, SharedRef, Slice, Str, Tuple,
+        U8, U16, U32, U64, U128, Union, Unit, Usize,
+    };
+    use ty_tag::{
+        ADT, ALIAS, ARRAY, ARRAY_GENERIC, BIT_INT, BOOL, CAPABILITY, CHAR, CLOSURE, CONST_PARAM,
+        CONST_VALUE, COROUTINE, DYNAMIC, EX_AUTO, EX_PROJ, EX_TRAIT, FLOAT, FN_DEF, FN_PTR,
+        FOREIGN, FUTURE, INT, NEVER, OPAQUE, OUT_REF, PARAM, PAT, PTR, RECORD, REF, SECRET,
+        SLICE, STR, TUPLE, UINT, UNION, UNIT,
+    };
     let (tag, w) = match ty {
         Unit => (UNIT, [0; 4]),
         Bool => (BOOL, [0; 4]),
@@ -537,8 +548,18 @@ pub fn decode_ty(words: TyWords) -> Option<PortableTy> {
 }
 
 fn decode_ty_form(words: TyWords) -> Option<PortableTy> {
-    use PortableTy::*;
-    use ty_tag::*;
+    use PortableTy::{
+        Adt, Alias, Array, ArrayGeneric, BitInt, Bool, Capability, Char, Closure, ConstParam,
+        ConstValue, Coroutine, DynTrait, ExAuto, ExProjection, ExTrait, FnDef, FnPtr, Foreign,
+        Future, MutRef, Never, Opaque, OutRef, Param, Pattern, RawConst, RawMut, Record, Secret,
+        SharedRef, Slice, Str, Tuple, Union, Unit,
+    };
+    use ty_tag::{
+        ADT, ALIAS, ARRAY, ARRAY_GENERIC, BIT_INT, BOOL, CAPABILITY, CHAR, CLOSURE, CONST_PARAM,
+        CONST_VALUE, COROUTINE, DYNAMIC, EX_AUTO, EX_PROJ, EX_TRAIT, FLOAT, FN_DEF, FN_PTR,
+        FOREIGN, FUTURE, INT, NEVER, OPAQUE, OUT_REF, PARAM, PAT, PTR, RECORD, REF, SECRET,
+        SLICE, STR, TUPLE, UINT, UNION, UNIT,
+    };
     let [a, b, c, d] = words.w;
     let range = |start, end| Range { start, end };
     let item = ItemId(a);
@@ -3033,7 +3054,13 @@ impl PortableTy {
         mut list: impl FnMut(Range) -> bool,
         item: impl Fn(ItemId) -> bool,
     ) -> bool {
-        use PortableTy::*;
+        use PortableTy::{
+            Adt, Alias, Array, ArrayGeneric, BitInt, Bool, Capability, Char, Closure, ConstParam,
+            ConstValue, Coroutine, DynTrait, ExAuto, ExProjection, ExTrait, F16, F32, F64, F128,
+            FnDef, FnPtr, Foreign, Future, I8, I16, I32, I64, I128, Isize, MutRef, Never, Opaque,
+            OutRef, Param, Pattern, RawConst, RawMut, Record, Secret, SharedRef, Slice, Str, Tuple,
+            U8, U16, U32, U64, U128, Union, Unit, Usize,
+        };
         match self {
             SharedRef(t) | MutRef(t) | RawConst(t) | RawMut(t) | OutRef(t) | Slice(t)
             | Array(t, _) | Secret(t) => ty(t),
@@ -4013,7 +4040,15 @@ pub fn open_air_record(bytes: &[u8]) -> Result<AirRecordView<'_>, AirBodyRecordE
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AirBody, AirBodyBuilder, AirBodyRecord, AirBodyRecordError, AirRecordView, AirTy,
+        BlockDecl, BlockKind, BodyColumn, BodyError, BorrowKind, ConstDecl, ConstId, ConstKind,
+        DropWith, FormatError, ItemId, LoanDecl, Local, LocalDecl, LocalItemEntry, LocalKind,
+        LoweringView, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range, RefEntry,
+        Rows, Span, Statement, StmtKind, TyWords, Value, Vec, bad_row, decode_ty, encode_air_record,
+        encode_ty, offset_of, open_air_record, ref_flags, ref_kind, verify_local_items,
+        verify_lowering, verify_lowering_in, verify_order, walk_local_items, write_words,
+    };
     use blaze_own::{LinearGuard, testing::heap};
 
     #[test]
