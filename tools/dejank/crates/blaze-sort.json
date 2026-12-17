@@ -70,6 +70,21 @@
         "crates/blaze-sort/src/key.rs",
         "crates/blaze-sort/src/sort.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Remove Stage-0 traps in sorting and SIMD search.",
+      "mechanism": "Use exact chunks and mask bits for SIMD lanes, adjacent comparisons for order, explicit signedness conversions, pointer endpoints and arithmetic selection.",
+      "files": [
+        "crates/blaze-sort/src/compare.rs",
+        "crates/blaze-sort/src/key.rs",
+        "crates/blaze-sort/src/merge.rs",
+        "crates/blaze-sort/src/search.rs",
+        "crates/blaze-sort/src/sort.rs",
+        "crates/blaze-sort/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -82,6 +97,7 @@
     "H85 static review found that signed images and lexicographic tuple significance agree with blaze-radix signed_32, signed_64 and pack helpers. Float images preserve total_cmp order including signed zeros and NaN payloads.",
     "The 256-bucket passes preserve equal-key order. Pair capacity is checked before allocation and the gather reuses scratch only when both size and alignment fit. Allocation failure precedes ownership transfer.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited worst-case O(N log N) bounds, ZST/edge cases, and Stage-0 compatibility."
+    "H214 (#4071) audited worst-case O(N log N) bounds, ZST/edge cases, and Stage-0 compatibility.",
+    "H241 found no workspace API drift in allocation, hashing, byte search, RNG or simulation calls."
   ]
 }

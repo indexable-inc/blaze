@@ -519,8 +519,11 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
         }
         SliceOp::Mul => {
             let res = ua.wrapping_mul(ub) & m;
-            if (flags & FLAG_NUW) != 0 && ua.checked_mul(ub).is_none_or(|p| p > m) {
-                return EvalOutcome::Ub;
+            if (flags & FLAG_NUW) != 0 {
+                match ua.checked_mul(ub) {
+                    Some(p) if p <= m => {}
+                    Some(_) | None => return EvalOutcome::Ub,
+                }
             }
             if (flags & FLAG_NSW) != 0 {
                 match sa.checked_mul(sb) {

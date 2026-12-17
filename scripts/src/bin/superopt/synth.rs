@@ -311,7 +311,10 @@ fn run_ruler_enumerative<C: CostModel>(
         }
         let sig = eval_sig_64(&cand, vecs);
         if refines_64(target_sig, &sig) {
-            let better = best.as_ref().is_none_or(|(_, bc)| c_cost < *bc);
+            let better = match best.as_ref() {
+                None => true,
+                Some((_, old_cost)) => c_cost < *old_cost,
+            };
             if better {
                 *best = Some((cand.clone(), c_cost));
             }

@@ -35,6 +35,7 @@
     "H85 static review found bounded shifts and saturating relax rounds. Pause stops before yielding. SpinWait::until checks readiness first, uses the model scheduler under blaze_check and excludes the native macOS sleep path under mblaze.",
     "The queue acquires publication in its predicates. A spin hint or yield provides no synchronization or fairness guarantee. No further P0 or P1 defect was confirmed.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited ARM64 backoff semantics, synchronization boundaries, and Stage-0 compatibility; clean."
+    "H214 (#4071) audited ARM64 backoff semantics, synchronization boundaries, and Stage-0 compatibility; clean.",
+    "H241 matched Unix and Windows yield and clock calls, Darwin sleep and blaze-check schedule points against origin/main. No listed Stage-0 traps found."
   ]
 }

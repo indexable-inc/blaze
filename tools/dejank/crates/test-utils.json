@@ -37,6 +37,17 @@
       "files": [
         "crates/test-utils/src/expect.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P2",
+      "summary": "Simplify Stage-0 compatibility in diff search and snapshot formatting.",
+      "mechanism": "Round the capped Myers search budget up with quotient and remainder and replace repeat_n with bounded character iterators.",
+      "files": [
+        "crates/test-utils/src/diff.rs",
+        "crates/test-utils/src/expect.rs"
+      ]
     }
   ],
   "open": [],
@@ -48,6 +59,7 @@
   "conclusions": [
     "Diff search bounds, UTF-8 slicing, snapshot patching, and marker extraction are fixed by construction in H54 (#3908).",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited ARM64 atomic ordering, diff/patch complexity, and Stage-0 compatibility."
+    "H214 (#4071) audited ARM64 atomic ordering, diff/patch complexity, and Stage-0 compatibility.",
+    "H241 reviewed all four source files against workspace APIs without compiling or running tests. No signature changes were needed."
   ]
 }

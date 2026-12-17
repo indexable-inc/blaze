@@ -242,7 +242,7 @@ fn a_key_with_seventeen_varying_bytes_orders_the_high_byte_last() {
     keys[0] = Wide(1, 0);
     keys[1] = Wide::ZERO;
     Radix::SERIAL.sort(&mut keys);
-    assert!(keys.is_sorted());
+    assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(keys[0], Wide::ZERO);
     assert_eq!(keys[SMALL + 1], Wide(1, 0));
 }
@@ -259,7 +259,7 @@ fn a_partial_digit_at_the_maximum_key_width_terminates() {
 #[test]
 fn rounded_chunks_cover_a_maximal_zst_slice() {
     let n = usize::MAX;
-    let chunk = n.div_ceil(2);
+    let chunk = n / 2 + n % 2;
     assert_eq!(chunk_range(n, chunk, 0), 0..chunk);
     assert_eq!(chunk_range(n, chunk, 1), chunk..n);
 }

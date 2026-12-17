@@ -199,6 +199,33 @@
         "scripts/src/bin/superopt.rs",
         "scripts/src/bin/thirdparty.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Fix JSON ownership in land, propagate fixture errors and bound KPI updates.",
+      "mechanism": "Borrow parsed JSON lists, propagate Mach-O allocation and signing failures, and replace div_ceil, next_multiple_of, is_none_or, is_multiple_of and extract_if. Validate KPI rows, cap ledger reads and writes at 256 MiB, limit lock waits to 30 seconds and try at most 128 temporary names.",
+      "files": [
+        "scripts/src/bin/ambient/sansio.rs",
+        "scripts/src/bin/bootstrap_fixpoint.rs",
+        "scripts/src/bin/changed.rs",
+        "scripts/src/bin/clang_answers.rs",
+        "scripts/src/bin/corpus.rs",
+        "scripts/src/bin/corpus/driver.rs",
+        "scripts/src/bin/corpus/perses.rs",
+        "scripts/src/bin/domains.rs",
+        "scripts/src/bin/gate.rs",
+        "scripts/src/bin/kb.rs",
+        "scripts/src/bin/land.rs",
+        "scripts/src/bin/perfladder/profile.rs",
+        "scripts/src/bin/perfladder/stats.rs",
+        "scripts/src/bin/superopt/ir.rs",
+        "scripts/src/bin/superopt/synth.rs",
+        "scripts/src/bin/thirdparty.rs",
+        "scripts/src/bin/thirdparty/atomic.rs",
+        "scripts/src/bin/thirdparty/lock.rs"
+      ]
     }
   ],
   "open": [],
@@ -214,6 +241,7 @@
     "Cross-crate follow-up (blaze-script): crates/blaze-script/src/{lib,child}.rs still conflate missing files with read errors, perform unchecked deadline addition, have a Stage-0-incompatible let-chain, and can leave subprocess descendants alive on timeout.",
     "Cross-crate follow-up (blaze-core): crates/blaze-core/src/temp.rs removes predictable pre-existing temporary paths.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited Stage-0 compatibility, script path/symlink security, error propagation, ARM64 atomics, and quadratic scans."
+    "H214 (#4071) audited Stage-0 compatibility, script path/symlink security, error propagation, ARM64 atomics, and quadratic scans.",
+    "H241 reviewed workspace APIs and Stage-0 compatibility by source only. PR #3436 removed swarm.rs and tools/orc. Perfladder still writes KPI tables."
   ]
 }

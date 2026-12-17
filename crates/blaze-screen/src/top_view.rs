@@ -881,7 +881,7 @@ impl TopView {
         }, prefix.as_str().len())?;
 
         let avail = inner.saturating_sub(used + 1);
-        let step = if avail > 0 && cores.len() > avail { cores.len().div_ceil(avail) } else { 1 };
+        let step = if avail > 0 && cores.len() > avail { cores.chunks(avail).len() } else { 1 };
         for chunk in cores.chunks(step) {
             if used >= inner {
                 break;

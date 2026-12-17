@@ -29,7 +29,13 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    // Stale names from a reused PID must not keep a table locked indefinitely.
+    let mut attempts = 128;
     let (tmp, mut file) = loop {
+        if attempts == 0 {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("no free temporary name after 128 attempts for {}", path.display())));
+        }
+        attempts -= 1;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_file_name(format!(".blaze-write-{}-{id}", std::process::id()));
         if tmp == path {

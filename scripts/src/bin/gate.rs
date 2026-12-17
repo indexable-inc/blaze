@@ -424,7 +424,7 @@ fn main_with(it: &Args) {
     {
         let guard = state.lock().unwrap_or_else(|_| fail(SCRIPT, "gate results lock poisoned"));
         for (row, done) in rows.iter().zip(guard.1.iter()) {
-            if done.as_ref().is_none_or(|d| d.why.is_some()) {
+            if done.as_ref().map_or(true, |d| d.why.is_some()) {
                 failed.push(&row.name);
             }
         }

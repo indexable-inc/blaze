@@ -4,7 +4,6 @@
 
 #![blaze::sans_io]
 
-use core::hint::select_unpredictable;
 use core::simd::{Simd, cmp::SimdPartialEq};
 
 use blaze_hash::PlainKey;
@@ -15,8 +14,7 @@ use crate::radix::{Word, image};
 
 /// The first index of the sorted `v` whose key is not below `probe` (`v.len()` when none):
 /// core's `partition_point(|x| x < probe)` by the keys' order. A halving that always runs
-/// `ceil(log2 n)` steps, each one load and one conditional select (`select_unpredictable`),
-/// so a search takes no branch on the data.
+/// `ceil(log2 n)` steps, each advancing by zero or half the range without a data branch.
 pub fn lower_bound<T: RadixKey>(v: &[T], probe: &T) -> usize {
     if const { T::BYTES <= 4 } {
         lower_bound_word::<T, u32>(v, image(probe))
@@ -43,7 +41,7 @@ fn lower_bound_word<T: RadixKey, W: Word>(v: &[T], probe: W) -> usize {
         // SAFETY: `mid = base + half < base + size <= v.len()`: the range `[base, base +
         // size)` stays inside `v`, and `half < size`.
         let below = image::<T, W>(unsafe { v.get_unchecked(mid) }) < probe;
-        base = select_unpredictable(below, mid, base);
+        base += half * usize::from(below);
         size -= half;
         if short && size <= 2 {
             break;
@@ -137,33 +135,36 @@ macro_rules! find_lanes {
         pub(crate) fn $name(hay: &[$t], needle: $t) -> Option<usize> {
             type V = Simd<$t, $lanes>;
             let splat = V::splat(needle);
-            let (blocks, rest) = hay.as_chunks::<{ 4 * $lanes }>();
-            for (b, block) in blocks.iter().enumerate() {
-                let (vectors, _) = block.as_chunks::<$lanes>();
+            let blocks = hay.chunks_exact(4 * $lanes);
+            let rest = blocks.remainder();
+            for (b, block) in blocks.enumerate() {
                 let hits = [
-                    V::from_array(vectors[0]).simd_eq(splat),
-                    V::from_array(vectors[1]).simd_eq(splat),
-                    V::from_array(vectors[2]).simd_eq(splat),
-                    V::from_array(vectors[3]).simd_eq(splat),
+                    V::from_slice(block).simd_eq(splat),
+                    V::from_slice(&block[$lanes..]).simd_eq(splat),
+                    V::from_slice(&block[2 * $lanes..]).simd_eq(splat),
+                    V::from_slice(&block[3 * $lanes..]).simd_eq(splat),
                 ];
                 if (hits[0] | hits[1] | hits[2] | hits[3]).any() {
                     let order: [usize; 4] =
                         if plant::on(Plant::FindSecondVectorFirst) { [1, 0, 2, 3] } else { [0, 1, 2, 3] };
                     for k in order {
-                        if let Some(lane) = hits[k].first_set() {
-                            return Some(b * 4 * $lanes + k * $lanes + lane);
+                        let bits = hits[k].to_bitmask();
+                        if bits != 0 {
+                            return Some(b * 4 * $lanes + k * $lanes + bits.trailing_zeros() as usize);
                         }
                     }
                 }
             }
-            let done = blocks.len() * 4 * $lanes;
-            let (vectors, tail) = rest.as_chunks::<$lanes>();
-            for (k, vector) in vectors.iter().enumerate() {
-                if let Some(lane) = V::from_array(*vector).simd_eq(splat).first_set() {
-                    return Some(done + k * $lanes + lane);
+            let done = hay.len() - rest.len();
+            let vectors = rest.chunks_exact($lanes);
+            let tail = vectors.remainder();
+            for (k, vector) in vectors.enumerate() {
+                let bits = V::from_slice(vector).simd_eq(splat).to_bitmask();
+                if bits != 0 {
+                    return Some(done + k * $lanes + bits.trailing_zeros() as usize);
                 }
             }
-            let done = done + vectors.len() * $lanes;
+            let done = hay.len() - tail.len();
             tail.iter().position(|&x| x == needle).map(|at| done + at)
         }
     };

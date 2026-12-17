@@ -40,7 +40,7 @@ pub fn packed_len(n: usize, w: u8) -> usize {
     // Eight values take exactly w bytes. The bit count can overflow usize
     // on a 32-bit host even when the byte count fits a slice.
     let width = usize::from(w);
-    (n / 8).saturating_mul(width).saturating_add(((n % 8) * width).div_ceil(8))
+    (n / 8).saturating_mul(width).saturating_add(super::groups((n % 8) * width, 8))
 }
 
 /// Value `i` of the values of width `w` packed at the start of `data`.
@@ -120,7 +120,7 @@ pub(crate) fn pack_into(n: usize, w: u8, dst: &mut [u8], value: impl Fn(usize) -
             at += 8;
         }
     }
-    let rest = blaze_int::idx(held.div_ceil(8));
+    let rest = super::groups(blaze_int::idx(held), 8);
     dst[at..at + rest].copy_from_slice(&acc.truncate_to::<u64>().to_le_bytes()[..rest]);
 }
 
@@ -199,7 +199,7 @@ static KERNELS: [Kernel; 65] = {
 /// 16 bytes of `data` from `at`.
 #[inline(always)]
 fn load16(data: &[u8], at: usize) -> Simd<u8, 16> {
-    match data.get(at..).and_then(<[u8]>::first_chunk::<16>) {
+    match super::array_at::<16>(data, at) {
         Some(b) => Simd::from_array(*b),
         None => Simd::splat(0),
     }

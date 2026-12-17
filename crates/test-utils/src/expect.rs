@@ -557,7 +557,7 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
         });
     if let StrLitKind::Raw(n) = kind {
         buf.push_str("[r");
-        buf.extend(core::iter::repeat_n('#', n));
+        buf.extend((0..n).map(|_| '#'));
     }
     buf.push('"');
     if is_multiline {
@@ -567,7 +567,7 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     for line in patch.split_inclusive('\n') {
         if is_multiline && line != "\n" {
             if let Some(indent) = indent {
-                buf.extend(core::iter::repeat_n(' ', indent));
+                buf.extend((0..indent).map(|_| ' '));
                 buf.push_str("    ");
             }
         }
@@ -576,12 +576,12 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     }
     if final_newline {
         if let Some(indent) = indent {
-            buf.extend(core::iter::repeat_n(' ', indent));
+            buf.extend((0..indent).map(|_| ' '));
         }
     }
     buf.push('"');
     if let StrLitKind::Raw(n) = kind {
-        buf.extend(core::iter::repeat_n('#', n));
+        buf.extend((0..n).map(|_| '#'));
         buf.push(']');
     }
     buf

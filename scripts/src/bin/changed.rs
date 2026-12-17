@@ -286,7 +286,7 @@ fn owning_package<'p>(packages: &'p [Package], file: &str) -> Option<&'p Package
     let mut best: Option<&Package> = None;
     for it in packages {
         if (it.dir == "." || file == it.dir || file.strip_prefix(it.dir.as_str()).is_some_and(|tail| tail.starts_with('/')))
-            && best.is_none_or(|b| b.dir == "." || (it.dir != "." && it.dir.len() > b.dir.len()))
+            && best.map_or(true, |b| b.dir == "." || (it.dir != "." && it.dir.len() > b.dir.len()))
         {
             best = Some(it);
         }

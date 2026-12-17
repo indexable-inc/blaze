@@ -181,7 +181,7 @@ impl<T> core::ops::Deref for Padded<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum QueuePlant {
     /// The queues as they are.
-    #[cfg_attr(not(test), expect(dead_code, reason = "named by the model tests alone"))]
+    #[cfg(all(test, blaze_check))]
     None,
     /// [`ArrayQueue`]'s push publishes its slot with a relaxed store: a pop reads the value
     /// with nothing ordering the write before it (a race).

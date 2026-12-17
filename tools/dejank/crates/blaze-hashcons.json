@@ -51,6 +51,7 @@
     "H85 found no remaining P0 or P1 defect by static inspection. Claimed IDs are recomputed before insertion and occupied entries compare values for equality.",
     "The shared HashCons interner was removed. This no_std crate forbids unsafe code, has no shard locks or atomics and delegates capacity and drop handling to blaze-hash and blaze-own.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited hashcons worst-case probes, edge cases, and Stage-0 compatibility; clean within crate scope."
+    "H214 (#4071) audited hashcons worst-case probes, edge cases, and Stage-0 compatibility; clean within crate scope.",
+    "H241 matched MapOpts, Entry, content hashing and allocator APIs against origin/main. Static review found no listed Stage-0 traps."
   ]
 }

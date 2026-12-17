@@ -123,9 +123,24 @@ pub(crate) fn patch32(out: &mut [u8], at: usize, value: u32) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Count complete groups and a possible tail without rounding the input past usize::MAX.
+#[inline]
+pub(crate) fn groups(n: usize, width: usize) -> usize {
+    n / width + usize::from(n % width != 0)
+}
+
+/// Borrow one complete field without adding its width to an unchecked offset.
+#[inline]
+fn array_at<const N: usize>(bytes: &[u8], at: usize) -> Option<&[u8; N]> {
+    match <&[u8; N]>::try_from(bytes.get(at..)?.get(..N)?) {
+        Ok(field) => Some(field),
+        Err(_) => None,
+    }
+}
+
 /// The `u32` at `at`, or why not.
 pub(crate) fn read32(bytes: &[u8], at: usize, what: &'static str) -> Result<u32, EncError> {
-    match bytes.get(at..).and_then(<[u8]>::first_chunk::<4>) {
+    match array_at::<4>(bytes, at) {
         Some(b) => Ok(u32::from_le_bytes(*b)),
         None => Err(EncError::Corrupt { what, at }),
     }
@@ -133,7 +148,7 @@ pub(crate) fn read32(bytes: &[u8], at: usize, what: &'static str) -> Result<u32,
 
 /// The `u64` at `at`, or why not.
 pub(crate) fn read64(bytes: &[u8], at: usize, what: &'static str) -> Result<u64, EncError> {
-    match bytes.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+    match array_at::<8>(bytes, at) {
         Some(b) => Ok(u64::from_le_bytes(*b)),
         None => Err(EncError::Corrupt { what, at }),
     }

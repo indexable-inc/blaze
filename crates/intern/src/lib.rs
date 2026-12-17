@@ -15,10 +15,7 @@ mod arena;
 mod concat;
 mod intern;
 mod intern_slice;
-#[cfg_attr(
-    not(blaze_check),
-    expect(unsafe_code, reason = "space owns the raw region and atomic slot accesses")
-)]
+#[expect(unsafe_code, reason = "space owns raw region accesses and published pointer reads")]
 mod space;
 mod symbol;
 mod sync;

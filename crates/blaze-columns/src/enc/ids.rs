@@ -72,14 +72,15 @@ impl<'a, const W: usize> IdView<'a, W> {
         let Some(table) = bytes.get(6..table_end) else {
             return Err(EncError::Corrupt { what: "a table past the column's end", at: 6 });
         };
-        // Zero-width ids have one possible value and no payload. A zero
-        // chunk size would panic, even for an empty table.
+        // Zero-width ids have one possible value and no payload. The byte
+        // length alone cannot distinguish one such id from an empty table.
         let table: &'a [[u8; W]] = if W != 0 {
-            table.as_chunks::<W>().0
+            blaze_own::pod::cast_slice::<u8, [u8; W]>(table)
+                .map_err(|_| EncError::Corrupt { what: "a partial id in the table", at: 6 })?
         } else if distinct == 0 {
             &[]
         } else if distinct == 1 {
-            core::slice::from_ref(table.first_chunk::<W>().ok_or(EncError::Corrupt {
+            core::slice::from_ref(super::array_at::<W>(table, 0).ok_or(EncError::Corrupt {
                 what: "a missing zero-width id", at: 6,
             })?)
         } else {

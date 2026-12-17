@@ -108,7 +108,7 @@ fn write_blocks(
 ) -> Result<[usize; 5], EncError>
 using alloc: Alloc<'_> {
     let len = len32(values.len(), "an integer column")?;
-    let blocks = values.len().div_ceil(BLOCK);
+    let blocks = super::groups(values.len(), BLOCK);
     out.put(&[KIND_BLOCKS])?;
     out.put(&len.to_le_bytes())?;
     let dir = out.len();
@@ -216,7 +216,7 @@ impl<'a> Blocks<'a> {
             return Err(corrupt("not a column of blocks", 0));
         }
         let len = blaze_int::idx(read32(bytes, 1, "a column's length")?);
-        let blocks = len.div_ceil(BLOCK);
+        let blocks = super::groups(len, BLOCK);
         let data = 5 + ENTRY * blocks;
         let (Some(dir), Some(rest)) = (bytes.get(5..data), bytes.get(data..)) else {
             return Err(corrupt("a directory past the column's end", 5));
@@ -224,7 +224,7 @@ impl<'a> Blocks<'a> {
         let mut end = 0usize;
         for (b, raw) in dir.chunks_exact(ENTRY).enumerate() {
             let place = 5 + ENTRY * b;
-            let raw = raw.first_chunk::<ENTRY>().ok_or(corrupt("a truncated directory entry", place))?;
+            let raw = super::array_at::<ENTRY>(raw, 0).ok_or(corrupt("a truncated directory entry", place))?;
             if raw[ENTRY - 1] != 0 {
                 return Err(corrupt("an entry whose last byte is not zero", place));
             }
@@ -249,7 +249,7 @@ impl<'a> Blocks<'a> {
     /// Block `b`'s entry, `b` below the blocks.
     #[inline(always)]
     fn entry(&self, b: usize) -> Option<Entry> {
-        self.dir.get(b.checked_mul(ENTRY)?..)?.first_chunk::<ENTRY>().map(Entry::read)
+        super::array_at::<ENTRY>(self.dir, b.checked_mul(ENTRY)?).map(Entry::read)
     }
 
     /// Value `i`, below `len`: block `i / BLOCK`'s entry, then, for `For` and `Linear`, one
@@ -366,7 +366,7 @@ impl<'a> IntView<'a> {
     }
 
     pub fn blocks(&self) -> usize {
-        self.len().div_ceil(BLOCK)
+        super::groups(self.len(), BLOCK)
     }
 
     /// Fills `out` (at least [`BLOCK`] long) with block `b`'s values, unpacked by vector;

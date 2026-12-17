@@ -62,6 +62,17 @@
         "crates/blaze-queue/src/array.rs",
         "crates/blaze-queue/src/seg.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Keep segment pointer access and model variants compatible with Stage-0.",
+      "mechanism": "Call as_mut_ptr on the MaybeUninit value and restrict QueuePlant::None to model tests.",
+      "files": [
+        "crates/blaze-queue/src/lib.rs",
+        "crates/blaze-queue/src/seg.rs"
+      ]
     }
   ],
   "open": [],
@@ -74,6 +85,7 @@
     "H85 static review traced release publication to acquire reads, including zero-sized values. The segment READ and DESTROY handoff delegates reclamation to the last outstanding reader.",
     "SpinWait bounds individual publication and admission waits. CAS contention has no per-thread fairness guarantee. No further P0 or P1 defect was confirmed.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited ARM64 atomic ordering, ABA/rollover safety, segment reclamation, and Stage-0 compatibility; clean."
+    "H214 (#4071) audited ARM64 atomic ordering, ABA/rollover safety, segment reclamation, and Stage-0 compatibility; clean.",
+    "H241 matched blaze-own allocation and plant APIs, blaze-spin waits and blaze-check atomics, cells and threads."
   ]
 }

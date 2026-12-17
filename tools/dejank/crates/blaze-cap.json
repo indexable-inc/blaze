@@ -82,6 +82,7 @@
     "blaze-cap and blaze-keyed have no direct dependency. The capability decoder verifies the digest of its canonical payload independently of keyed memo records.",
     "Static review found no remaining BrandedAlloc::new call in blaze-cap. Existing negative controls exercise all four planted faults under cfg(test).",
     "H180 (#4044) adversarial review found no production panics, overflows, unchecked indexing, Stage-0 traps or finite-enum wildcards. No changes needed.",
-    "H214 (#4071) audited worst-case policy/manifest complexity, overflow edge cases, and Stage-0 compatibility."
+    "H214 (#4071) audited worst-case policy/manifest complexity, overflow edge cases, and Stage-0 compatibility.",
+    "H241 static review found no signature drift in blaze-own, blaze-text, blaze-blake3 or blaze-sim calls and no listed Stage-0 traps."
   ]
 }

@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
+    io::Read as _,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -327,6 +328,83 @@ pub(super) fn now_epoch_s() -> Result<u64, String> {
 // blaze_repl::runs::parse_kpis_table derives the extra stratum column at read time.
 const KPI_HEADER: &str = "[[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];";
 
+// Match blaze_tab::Limits::SHIPPED and the canonical subset emitted by this writer.
+// Quoted text and decimal numbers share JSON syntax, including Unicode escapes.
+const MAX_KPI_BYTES: usize = 256 << 20;
+
+fn validate_kpi_rows(rows: &str) -> Result<(), String> {
+    let space = |ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r');
+    let mut body = rows.trim_start_matches(space);
+    let mut row = 0_usize;
+    while !body.is_empty() {
+        row += 1;
+        body = body.strip_prefix('[').ok_or("expected KPI row")?.trim_start_matches(space);
+        for column in 0..16 {
+            if column > 0 {
+                let next = body.trim_start_matches(space);
+                if next.len() == body.len() {
+                    return Err("missing KPI field separator".to_owned());
+                }
+                body = next;
+            }
+            let start = body;
+            if let Some(quoted) = body.strip_prefix('"') {
+                let mut chars = quoted.chars();
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            chars.next().ok_or("incomplete KPI escape")?;
+                        }
+                        Some(_) => {}
+                        None => return Err("unterminated KPI string".to_owned()),
+                    }
+                }
+                body = chars.as_str();
+            } else {
+                let rest = body.trim_start_matches(|c: char| {
+                    !c.is_whitespace() && !matches!(c, '[' | ']' | '"' | ';' | '#')
+                });
+                if rest.is_empty() {
+                    return Err("incomplete KPI row".to_owned());
+                }
+                if rest.len() == body.len() {
+                    return Err("missing KPI field".to_owned());
+                }
+                body = rest;
+            }
+            let field = start.get(..start.len().saturating_sub(body.len()))
+                .ok_or("invalid KPI field boundary")?;
+            let text = matches!(column, 0 | 1 | 13 | 14);
+            if !(text && is_valid_bare_tab_ident(field)) {
+                let location = || format!("KPI row {row}, column {}", column + 1);
+                if !text && field.len() > 100 {
+                    return Err(format!("{}: number exceeds 100 bytes", location()));
+                }
+                let value = json::parse(field).map_err(|err| format!("{}: {err}", location()))?;
+                let valid = if text {
+                    value.as_str().is_some()
+                } else if matches!(column, 2..=5 | 9 | 10) {
+                    value.as_f64().is_some_and(f64::is_finite)
+                } else if matches!(column, 11 | 12) {
+                    value.as_u64().is_some_and(|n| n <= u64::from(u32::MAX))
+                } else {
+                    value.as_i64().is_some_and(|n| n >= 0)
+                };
+                if !valid {
+                    return Err(format!("{}: wrong field type or range", location()));
+                }
+            }
+        }
+        let rest = body.trim_start_matches(space).strip_prefix(']').ok_or("expected end of KPI row")?;
+        body = rest.trim_start_matches(space);
+        if !body.is_empty() && rest.len() == body.len() {
+            return Err("missing KPI row separator".to_owned());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> Result<String, String> {
     if rows.is_empty() {
         return Ok(existing.to_owned());
@@ -362,56 +440,24 @@ pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> Result<Str
         ));
     }
 
-    let trimmed = existing.trim_end();
+    let space = |ch: char| matches!(ch, ' ' | '\t' | '\n' | '\r');
+    let trimmed = existing.trim_end_matches(space);
     let mut out = if trimmed.is_empty() {
         format!("# Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).\n{KPI_HEADER}")
     } else {
         let prefix = trimmed.strip_suffix(']').ok_or("missing closing KPI table bracket")?;
-        let mut table = prefix.trim_start();
+        let mut table = prefix.trim_start_matches(space);
         while table.starts_with('#') {
-            table = table.split_once('\n').ok_or("missing KPI header")?.1.trim_start();
+            table = table.split_once('\n').ok_or("missing KPI header")?.1.trim_start_matches(space);
         }
-        let mut body = table.strip_prefix(KPI_HEADER).ok_or("unexpected KPI column schema")?.trim();
-        while !body.is_empty() {
-            body = body.strip_prefix('[').ok_or("expected KPI row")?.trim_start();
-            for column in 0..16 {
-                if column > 0 {
-                    let next = body.trim_start();
-                    if next.len() == body.len() {
-                        return Err("missing KPI field separator".to_owned());
-                    }
-                    body = next;
-                }
-                if let Some(quoted) = body.strip_prefix('"') {
-                    let mut chars = quoted.chars();
-                    loop {
-                        match chars.next() {
-                            Some('"') => break,
-                            Some('\\') => {
-                                chars.next().ok_or("incomplete KPI escape")?;
-                            }
-                            Some(_) => {}
-                            None => return Err("unterminated KPI string".to_owned()),
-                        }
-                    }
-                    body = chars.as_str();
-                } else {
-                    let rest = body.trim_start_matches(|c: char| {
-                        !c.is_whitespace() && !matches!(c, '[' | ']' | '"' | ';' | '#')
-                    });
-                    if rest.is_empty() {
-                        return Err("incomplete KPI row".to_owned());
-                    }
-                    if rest.len() == body.len() {
-                        return Err("missing KPI field".to_owned());
-                    }
-                    body = rest;
-                }
-            }
-            body = body.trim_start().strip_prefix(']').ok_or("expected end of KPI row")?.trim_start();
-        }
-        prefix.trim_end().to_owned()
+        let body = table.strip_prefix(KPI_HEADER).ok_or("unexpected KPI column schema")?;
+        validate_kpi_rows(body)?;
+        prefix.trim_end_matches(space).to_owned()
     };
+    validate_kpi_rows(&formatted)?;
+    if out.len().saturating_add(formatted.len()).saturating_add(2) > MAX_KPI_BYTES {
+        return Err(format!("KPI table exceeds {MAX_KPI_BYTES} bytes"));
+    }
     out.push_str(&formatted);
     out.push_str("]\n");
     Ok(out)
@@ -425,8 +471,39 @@ pub(super) fn record_kpis_to_file(path: &Path, rows: &[KpiRow]) -> Result<(), St
     fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
     let _guard = super::lock::directory(parent)
         .map_err(|err| format!("lock {}: {err}", parent.display()))?;
-    let existing = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let existing = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_KPI_BYTES as u64 {
+                return Err(format!("{}: expected a regular KPI file of at most {MAX_KPI_BYTES} bytes", path.display()));
+            }
+            #[cfg(unix)]
+            let file = super::lock::open_read(path);
+            #[cfg(not(unix))]
+            let file = fs::File::open(path);
+            let file = file.map_err(|err| format!("open {}: {err}", path.display()))?;
+            let opened = file.metadata()
+                .map_err(|err| format!("inspect opened {}: {err}", path.display()))?;
+            if !opened.is_file() || opened.len() != meta.len() {
+                return Err(format!("{}: KPI file type or size changed during open", path.display()));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+                    return Err(format!("{}: KPI file replaced during open", path.display()));
+                }
+            }
+            let mut text = String::new();
+            file.take(MAX_KPI_BYTES as u64 + 1).read_to_string(&mut text)
+                .map_err(|err| format!("read {}: {err}", path.display()))?;
+            if text.len() > MAX_KPI_BYTES || text.len() as u64 != meta.len() {
+                return Err(format!("{}: KPI file size changed while reading", path.display()));
+            }
+            if text.trim().is_empty() {
+                return Err(format!("{}: existing KPI file has no header", path.display()));
+            }
+            text
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("read {}: {err}", path.display())),
     };

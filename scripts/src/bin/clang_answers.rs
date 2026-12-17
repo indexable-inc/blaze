@@ -316,7 +316,7 @@ fn main() {
         }
         match row.get("answer") {
             Some(Value::Map(answer)) => {
-                if answer.get("code").and_then(Value::as_u64).is_none_or(|code| code > 255)
+                if answer.get("code").and_then(Value::as_u64).map_or(true, |code| code > 255)
                     || answer.get("stdout").and_then(Value::as_str).is_none()
                     || answer.get("stderr").and_then(Value::as_str).is_none()
                 {

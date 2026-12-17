@@ -107,7 +107,7 @@ macro_rules! signed {
             const BYTES: usize = size_of::<$t>();
             #[inline(always)]
             fn image(&self) -> u128 {
-                let bits = self.cast_unsigned();
+                let bits = *self as $u;
                 if plant::on(Plant::SignNotFlipped) {
                     return bits as u128;
                 }
@@ -152,7 +152,8 @@ macro_rules! float {
                     bits = 0;
                 }
                 // All ones when the sign is set, else zero; or the sign bit.
-                let flip = (bits.cast_signed() >> (<$u>::BITS - 1)).cast_unsigned() | (1 << (<$u>::BITS - 1));
+                let sign = bits >> (<$u>::BITS - 1);
+                let flip = sign.wrapping_neg() | (1 << (<$u>::BITS - 1));
                 (bits ^ flip) as u128
             }
         }

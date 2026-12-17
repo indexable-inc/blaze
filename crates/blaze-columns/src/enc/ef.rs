@@ -90,7 +90,7 @@ use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, cap::Vec};
 
 use super::bits::{self, PAD};
-use super::{EncError, Output, len32, patch32};
+use super::{EncError, Output, array_at, groups, len32, patch32};
 
 /// The form number, the column's first byte.
 const KIND_SORTED_IDS: u8 = 4;
@@ -190,10 +190,10 @@ impl Layout {
     /// a size overflows.
     fn of(n: usize, w: u8, upper_bits: usize) -> Option<Layout> {
         let zeros = upper_bits.checked_sub(n)?;
-        let low_bytes = n.checked_mul(usize::from(w))?.div_ceil(8);
-        let upper_bytes = upper_bits.div_ceil(8);
-        let (one_hints, zero_hints) = match upper_bits.div_ceil(64) > SHORT_WORDS {
-            true => (n.div_ceil(QUANTUM), zeros.div_ceil(QUANTUM)),
+        let low_bytes = groups(n.checked_mul(usize::from(w))?, 8);
+        let upper_bytes = groups(upper_bits, 8);
+        let (one_hints, zero_hints) = match groups(upper_bits, 64) > SHORT_WORDS {
+            true => (groups(n, QUANTUM), groups(zeros, QUANTUM)),
             false => (0, 0),
         };
         let upper_at = HEADER;
@@ -211,7 +211,7 @@ impl Layout {
 pub(crate) fn word_at(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0u8; 8];
     if let Some(tail) = bytes.get(at..) {
-        if let Some(full) = tail.first_chunk::<8>() {
+        if let Some(full) = array_at::<8>(tail, 0) {
             return u64::from_le_bytes(*full);
         }
         word[..tail.len()].copy_from_slice(tail);
@@ -222,7 +222,7 @@ pub(crate) fn word_at(bytes: &[u8], at: usize) -> u64 {
 /// The `u32` at byte `at`, if it is inside `bytes`.
 #[inline(always)]
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    bytes.get(at..).and_then(<[u8]>::first_chunk::<4>).map(|b| u32::from_le_bytes(*b))
+    array_at::<4>(bytes, at).map(|b| u32::from_le_bytes(*b))
 }
 
 /// The low `bits` bits set, 0 to 64.
@@ -295,7 +295,7 @@ pub(crate) fn samples<E>(
     mut each: impl FnMut(usize, usize) -> Result<(), E>,
 ) -> Result<(), E> {
     let (mut seen, mut next, mut rank) = (0usize, 0usize, 0usize);
-    for w in 0..upper_bits.div_ceil(64) {
+    for w in 0..groups(upper_bits, 64) {
         let bits = match bit {
             Bit::One => word(w),
             Bit::Zero => zeros_in(word(w), w, upper_bits),
@@ -416,7 +416,7 @@ fn corrupt(what: &'static str, at: usize) -> EncError {
 impl<'a> SortedIds<'a> {
     /// The list that is all of `bytes`, checked whole (see the module).
     pub fn open(bytes: &'a [u8]) -> Result<SortedIds<'a>, EncError> {
-        let Some(header) = bytes.first_chunk::<HEADER>() else {
+        let Some(header) = array_at::<HEADER>(bytes, 0) else {
             return Err(corrupt(SHORT, bytes.len()));
         };
         let [kind, w, n0, n1, n2, n3, u0, u1, u2, u3, u4, u5, u6, u7, b0, b1, b2, b3] = *header;
@@ -486,7 +486,7 @@ impl<'a> SortedIds<'a> {
             }
         }
         let low_bits = self.n * usize::from(self.w);
-        let low_bytes = low_bits.div_ceil(8);
+        let low_bytes = groups(low_bits, 8);
         if low_bits % 8 != 0 {
             if let Some(&last) = self.low.get(low_bytes - 1) {
                 if last >> (low_bits % 8).truncate_to::<u32>() != 0 {
@@ -497,7 +497,7 @@ impl<'a> SortedIds<'a> {
         if let Some(at) = self.low.get(low_bytes..).and_then(|pad| pad.iter().position(|&b| b != 0)) {
             return Err(corrupt(PADDING, layout.low_at + low_bytes + at));
         }
-        let words = self.upper_bits.div_ceil(64);
+        let words = groups(self.upper_bits, 64);
         let found: usize = (0..words).map(|w| ones(self.word(w))).sum();
         if found != self.n {
             return Err(corrupt(ONES, layout.upper_at));
@@ -583,7 +583,7 @@ impl<'a> SortedIds<'a> {
             Bit::One => self.word(w),
             Bit::Zero => zeros_in(self.word(w), w, self.upper_bits),
         };
-        select_from(rank, hints, self.upper_bits.div_ceil(64), bits_of).map(|(at, _)| at)
+        select_from(rank, hints, groups(self.upper_bits, 64), bits_of).map(|(at, _)| at)
     }
 
     /// Id `index`, or `None` at or past `len`.
@@ -667,7 +667,7 @@ impl<'a> Iter<'a> {
         if self.index >= self.ids.n {
             return None;
         }
-        let words = self.ids.upper_bits.div_ceil(64);
+        let words = groups(self.ids.upper_bits, 64);
         // Bounded: the word grows to the last.
         while self.bits == 0 {
             self.word += 1;
@@ -838,7 +838,7 @@ mod tests {
         if encode(ids, universe, alloc)?.as_slice() != bytes.as_slice() {
             return Err(oracle(format!("deterministic: two encodes of {} ids differ", ids.len())));
         }
-        if SortedIds::most_bytes(ids.len(), universe).is_none_or(|most| bytes.len() > most) {
+        if SortedIds::most_bytes(ids.len(), universe).map_or(true, |most| bytes.len() > most) {
             return Err(oracle(format!("most_bytes: {} ids took {} bytes, above the bound", ids.len(), bytes.len())));
         }
         let view = SortedIds::open(&bytes).map_err(|e| oracle(format!("open refused {} ids: {e}", ids.len())))?;
@@ -975,7 +975,7 @@ mod tests {
             ORDER
         );
         // The first one hint (id 0's one, at bit 0), right after the upper bits.
-        let upper_bytes = (n + (ids[n - 1] >> 10).narrow::<usize>().unwrap_or(0) + 1).div_ceil(8);
+        let upper_bytes = groups(n + (ids[n - 1] >> 10).narrow::<usize>().unwrap_or(0) + 1, 8);
         // Pin the original kind-4 wire independently of the shared selector.
         // At indices 0, 256, 512, 768 the high parts are 0, 9, 18, 27.
         // Bucket zero holds indices 0 through 27, so its terminator is at bit 28.

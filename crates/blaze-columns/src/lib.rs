@@ -234,7 +234,7 @@ fn capacity_hint<T>(count: usize) -> usize {
 }
 
 fn row_range(offsets: &[u32], row: usize) -> Option<Range<usize>> {
-    let [start, end] = offsets.get(row..)?.first_chunk::<2>()?;
+    let [start, end, ..] = offsets.get(row..)? else { return None };
     Some(start.widen_to::<usize>()..end.widen_to::<usize>())
 }
 

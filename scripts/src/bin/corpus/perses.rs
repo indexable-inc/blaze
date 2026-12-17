@@ -343,7 +343,7 @@ where
     let mut active: Vec<usize> = (0..len).collect();
     let mut n = 2usize;
     while active.len() >= 2 {
-        let chunk_size = active.len().div_ceil(n);
+        let chunk_size = 1 + (active.len() - 1) / n;
         // First try keeping only one chunk (fast binary jump down).
         if let Some(subset) = active.chunks(chunk_size).find(|chunk| test_keep(chunk)) {
             active = subset.to_vec();

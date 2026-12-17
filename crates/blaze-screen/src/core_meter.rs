@@ -333,15 +333,17 @@ pub(super) fn choose_cores_per_cell<const LIMIT: usize>(core_count: usize, max_c
     if max_cells == 0 || core_count == 0 {
         return 1;
     }
+    // Both counts are positive. Round up without adding to a potentially full-width count.
+    let required = 1 + (core_count - 1) / max_cells;
     for k in [1usize, 2, 4, 8, 16] {
         if k > LIMIT {
             break;
         }
-        if core_count.div_ceil(k) <= max_cells {
+        if k >= required {
             return k;
         }
     }
-    core_count.div_ceil(max_cells).max(1)
+    required
 }
 
 /// Renders one complete live per-core utilization meter row into `out`, strictly bounded to

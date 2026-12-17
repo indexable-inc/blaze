@@ -154,7 +154,7 @@ pub fn encode_front(strs: &[&[u8]], out: &mut Vec<u8>) -> Result<usize, FrontErr
         len32(s.len(), "a front-coded string")?;
         longest = longest.max(s.len());
     }
-    let buckets = n.div_ceil(BUCKET);
+    let buckets = super::groups(n, BUCKET);
     let start = out.len();
     out.put(&[KIND_FRONT])?;
     out.put(&count.to_le_bytes())?;
@@ -225,7 +225,7 @@ impl<'a> FrontView<'a> {
         let count = blaze_int::idx(read32(bytes, 1, "a front-coded column's count")?);
         let longest = blaze_int::idx(read32(bytes, 5, "a front-coded column's longest string")?);
         let data_len = blaze_int::idx(read32(bytes, 9, "a front-coded column's buckets' size")?);
-        let buckets = count.div_ceil(BUCKET);
+        let buckets = super::groups(count, BUCKET);
         let data_at = HEADER + 4 * buckets;
         let size = data_at.checked_add(data_len)
             .ok_or(corrupt("a front-coded column's size exceeds the address space", 9))?;
@@ -235,7 +235,9 @@ impl<'a> FrontView<'a> {
         if bytes.len() > size {
             return Err(corrupt("bytes after the column", size));
         }
-        let view = FrontView { count, longest, starts: bytes[HEADER..data_at].as_chunks::<4>().0, data: &bytes[data_at..] };
+        let starts = blaze_own::pod::cast_slice::<u8, [u8; 4]>(&bytes[HEADER..data_at])
+            .map_err(|_| corrupt("a partial bucket offset", HEADER))?;
+        let view = FrontView { count, longest, starts, data: &bytes[data_at..] };
         if count == 0 && data_len != 0 {
             return Err(corrupt("buckets in a column of no string", 9));
         }

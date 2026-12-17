@@ -84,6 +84,18 @@
         "crates/intern/src/intern_slice.rs",
         "crates/intern/src/space.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H241",
+      "severity": "P1",
+      "summary": "Keep arena rounding and published pointer reads compatible with Stage-0.",
+      "mechanism": "Round bounded chunk sizes with an alignment mask, inspect optional slots directly and cover Published::load under the space module’s unsafe-code expectation.",
+      "files": [
+        "crates/intern/src/arena.rs",
+        "crates/intern/src/lib.rs",
+        "crates/intern/src/space.rs"
+      ]
     }
   ],
   "open": [],
@@ -97,6 +109,7 @@
     "Readers acquire the table and control word before reading a slot. Published values remain in place for the process lifetime. Typed pointer sharing requires Sync.",
     "Static review found no remaining P0 or P1 issue in this pair.",
     "H180 (#4044) audited panic-free paths, checked arithmetic, bounded indexing and Stage-0 compatibility in adversarial review.",
-    "H214 (#4071) audited ARM64 weak-memory ordering, rehash degeneracy, and Stage-0 compatibility."
+    "H214 (#4071) audited ARM64 weak-memory ordering, rehash degeneracy, and Stage-0 compatibility.",
+    "H241 reviewed workspace signatures and found no API drift."
   ]
 }
