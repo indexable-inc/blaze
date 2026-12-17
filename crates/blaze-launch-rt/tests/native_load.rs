@@ -134,7 +134,8 @@ fn lib_system() -> Linked<'static> {
     {
         match source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name: "c" }) {
             Ok(Source::Linked(linked)) => linked,
-            other => panic!("`c` is glibc's: {other:?}"),
+            Ok(Source::Stub(path)) => panic!("expected a glibc soname, got stub {path:?}"),
+            Err(error) => panic!("resolving glibc: {error:?}"),
         }
     }
 }
@@ -210,10 +211,8 @@ fn image() -> Image<'static> using alloc: Alloc<'_> {
 fn filed(test: &str) -> std::path::PathBuf {
     let a = alloc();
     let img = with alloc = a { LinearGuard::new(image(), |v| v.drop_with(a)) };
-    let mut file = blaze_own::Vec::new_in(a);
-    if let Err(e) = write(&img, IDENT, &mut file, a) {
-        panic!("the writer refused the image: {e:?}");
-    }
+    let mut file = LinearGuard::new(CapVec::new(), |v| v.drop_with(a));
+    with alloc = a { write(&img, IDENT, &mut file) }.expect("the writer accepts the image");
     let folder = std::env::temp_dir().join(format!("blaze-native-load-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("{}: {e}", folder.display()));
     let mut path = [0u8; PATH_MOST];
@@ -280,7 +279,8 @@ fn run_inits_invokes_initializers_and_refuses_null_cell() {
         RAN.store(true, Ordering::SeqCst);
     }
 
-    let valid_cells = [mark_ran as *const () as usize as u64];
+    // Match run_inits_with's pointer-sized reads and retain the function pointer's provenance.
+    let valid_cells = [mark_ran as *const ()];
     let loaded = native_lib::Loaded {
         record: LIBRARY,
         base: 0,
@@ -295,7 +295,7 @@ fn run_inits_invokes_initializers_and_refuses_null_cell() {
     assert_eq!(GOT_ARGV.load(Ordering::SeqCst), argv_arr.as_ptr() as usize, "initializer must receive exact argv pointer");
 
     // Control: a null init cell is refused by name rather than called.
-    let null_cells = [0u64];
+    let null_cells = [core::ptr::null::<()>()];
     let bad = native_lib::Loaded {
         record: LIBRARY,
         base: 0,
@@ -359,6 +359,7 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
     use blaze_native::resolve::{Plan, Resolution};
     use blaze_native::synthetic::NonsharedStub;
 
+    // SAFETY: glibc's C declarations use an opaque DSO pointer and void callbacks.
     unsafe extern "C" {
         fn __cxa_finalize(dso_handle: *mut c_void);
         fn pthread_atfork(
@@ -417,8 +418,8 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
     };
     let laid = lay(&plan, &[], Layout::LINUX_ARM64, a).expect("blaze-native layout::lay with nonshared stubs");
     let laid = LinearGuard::new(laid, |v| v.drop_with(a));
-    let mut file = blaze_own::Vec::new_in(a);
-    write(&laid, GUEST_IDENT, &mut file, a).expect("native_so::write");
+    let mut file = LinearGuard::new(CapVec::new(), |v| v.drop_with(a));
+    with alloc = a { write(&laid, GUEST_IDENT, &mut file) }.expect("native_so::write");
 
     let guest_folder = std::env::temp_dir().join(format!("blaze-native-load-{}-guest-nonshared", std::process::id()));
     std::fs::create_dir_all(&guest_folder).expect("create guest folder");
@@ -453,13 +454,14 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
         Option<unsafe extern "C" fn()>,
         Option<unsafe extern "C" fn()>,
     ) -> core::ffi::c_int = unsafe { core::mem::transmute(atfork_addr as usize) };
+    // SAFETY: the guest stays mapped and pthread_atfork permits all three callbacks to be null.
     assert_eq!(unsafe { atfork_fn(None, None, None) }, 0, "calling guest `.so` `pthread_atfork(NULL, NULL, NULL)` succeeds");
 
     // Live `__dso_handle` proof: register an `atexit` handler through the guest `.so`'s stub, then
     // invoke glibc's `__cxa_finalize(guest_base)` to prove the registration used the guest `.so`'s
     // own `__dso_handle` (ELF header at `guest_base`), NOT the launcher's.
     static GUEST_ATEXIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-    unsafe extern "C" fn on_guest_atexit() {
+    extern "C" fn on_guest_atexit() {
         GUEST_ATEXIT_CALLS.fetch_add(1, Ordering::SeqCst);
     }
     let atexit_addr = native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "atexit", false)
@@ -468,6 +470,7 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
     // SAFETY: `atexit_addr` is our AArch64 `atexit` stub in the loaded guest `.so`.
     let atexit_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
         unsafe { core::mem::transmute(atexit_addr as usize) };
+    // SAFETY: the mapped stub receives a process-lifetime C callback touching only a static atomic.
     assert_eq!(unsafe { atexit_fn(on_guest_atexit) }, 0);
     assert_eq!(GUEST_ATEXIT_CALLS.load(Ordering::SeqCst), 0);
 
@@ -480,16 +483,18 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
     // `__cxa_finalize` on it runs and unregisters the callback registered via the guest stub.
     unsafe { __cxa_finalize(guest_base as usize as *mut c_void) };
     assert_eq!(GUEST_ATEXIT_CALLS.load(Ordering::SeqCst), 1, "guest `.so` `__dso_handle` must run guest `atexit` handler");
+    // SAFETY: finalization removes callbacks without unmapping the guest, so the handle remains valid.
     unsafe { __cxa_finalize(guest_base as usize as *mut c_void) };
     assert_eq!(GUEST_ATEXIT_CALLS.load(Ordering::SeqCst), 1, "handler was cleanly removed on first finalize");
 
     // `at_quick_exit` and `__stack_chk_fail_local` also resolve inside the guest `.so`.
-    unsafe extern "C" fn noop_quick_exit() {}
+    extern "C" fn noop_quick_exit() {}
     let quick_addr = native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "at_quick_exit", false)
         .expect("guest `.so` exports `at_quick_exit`");
     // SAFETY: `quick_addr` is our AArch64 `at_quick_exit` stub in the loaded guest `.so`.
     let quick_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
         unsafe { core::mem::transmute(quick_addr as usize) };
+    // SAFETY: the mapped stub receives a non-unwinding C callback valid until process exit.
     assert_eq!(unsafe { quick_fn(noop_quick_exit) }, 0);
     assert!(native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "__stack_chk_fail_local", false).is_ok());
 

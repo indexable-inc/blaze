@@ -102,6 +102,7 @@ fn check(base: &Path, ws: &Path, what: &str, shell: &[(&str, &str)]) -> (Option<
         .arg("check")
         .current_dir(ws)
         .env("HOME", &home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", ws)
         .stdin(Stdio::null())

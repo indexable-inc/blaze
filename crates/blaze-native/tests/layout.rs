@@ -654,12 +654,12 @@ fn elf_start_stop_merges_multi_object_custom_sections_and_handles_empty() {
 /// array, and an empty 0-element custom section resolves cleanly with `start == end`.
 #[test]
 fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty() {
-    let e1: &'static [u8] = Box::leak(0x1122_3344_5566_7788u64.to_le_bytes().to_vec().into_boxed_slice());
-    let e2: &'static [u8] = Box::leak(0x99aa_bbcc_ddee_ff00u64.to_le_bytes().to_vec().into_boxed_slice());
+    const E1: &[u8] = &0x1122_3344_5566_7788u64.to_le_bytes();
+    const E2: &[u8] = &0x99aa_bbcc_ddee_ff00u64.to_le_bytes();
     let obj0 = object(
         [
             section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 48], 0..6),
-            section(b"__DATA", b"__linkme", SectionKind::Data, 3, e1, 6..6),
+            section(b"__DATA", b"__linkme", SectionKind::Data, 3, E1, 6..6),
         ],
         [
             sym(b"\x01section$start$__DATA$__linkme", Def::Undefined, Bind::Global),
@@ -681,7 +681,7 @@ fn macho_section_start_end_merges_multi_object_custom_sections_and_handles_empty
     let obj1 = object(
         [
             section(b"__DATA", b"__data", SectionKind::Data, 3, &[0; 24], 0..0),
-            section(b"__DATA", b"__linkme", SectionKind::Data, 3, e2, 0..0),
+            section(b"__DATA", b"__linkme", SectionKind::Data, 3, E2, 0..0),
         ],
         [],
         [],

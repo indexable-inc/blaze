@@ -41,6 +41,7 @@ enum Failure {
     Span,
     Structure(&'static str),
     Check(&'static str),
+    Checker(blaze_typeck::CheckError),
 }
 
 impl fmt::Display for Failure {
@@ -51,7 +52,8 @@ impl fmt::Display for Failure {
             Self::Convert(path, error) => write!(out, "convert {path}: {error:?}"),
             Self::Structure(column) => write!(out, "different body column {column}"),
             Self::Check(path) => write!(out, "check {path}"),
-            other => write!(out, "{other:?}"),
+            Self::Checker(error) => write!(out, "check body: {error:?}"),
+            Self::Expr | Self::Binding | Self::Using | Self::Macro | Self::Span => write!(out, "{self:?}"),
         }
     }
 }
@@ -203,10 +205,10 @@ impl Types for WrittenTypes {
 
     fn repeat_len(&mut self, view: &ZirBodyView<'_>, len: blaze_zir::body::ExprId) -> Result<u64, Refused> {
         let range = view.expr_range(len)?;
-        view.text_at(range)?.parse().map_err(|_| Refused::Form {
-            what: "expected a test array length",
-            range: view.site(range).unwrap_or_default(),
-        })
+        match view.text_at(range)?.parse() {
+            Ok(value) => Ok(value),
+            Err(_) => Err(Refused::Form { what: "expected a test array length", range: view.site(range)? }),
+        }
     }
 
     fn const_arg(&mut self, view: &ZirBodyView<'_>, arg: ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
@@ -256,8 +258,9 @@ fn cursor<'a>(
     };
     match result {
         Ok(body) => Ok(body),
-        Err(zir::ZirTypeckError::Typeck(error)) => Err(Failure::Convert("cursor", error)),
-        Err(_) => Err(Failure::Lower("cursor")),
+        Err(ZirTypeckError::Typeck(error)) => Err(Failure::Convert("cursor", error)),
+        Err(ZirTypeckError::NoItem(_) | ZirTypeckError::Lower(_) | ZirTypeckError::LoweringDiag { .. }
+            | ZirTypeckError::Unhandled { .. }) => Err(Failure::Lower("cursor")),
     }
 }
 
@@ -289,12 +292,15 @@ fn compare(expected: BodyView<'_>, actual: BodyView<'_>, domain: Domain, source:
         )*};
     }
     columns!(
-        owner, edition, root, stmts, expr_lists, pat_lists, stmt_lists, arms, field_inits,
+        owner, fn_mode, edition, blaze_edition, root, source_exprs, source_pats,
+        stmts, expr_lists, pat_lists, stmt_lists, arms, field_inits,
         field_pats, paths, segments, segment_ranges, type_lists, type_list_ranges,
-        method_name_ranges, opt_types, fmt_uses, coroutine, super_lets, asm_pieces, asm_operands,
+        method_name_ranges, opt_types, fmt_uses, coroutine, super_lets, ghost_lets, ghost_blocks,
+        proof_blocks, asm_pieces, asm_operands,
         asm_clobbers, asm_text, call_arg_ints, legacy_args, unsafe_blocks, synthetic_matches, expr_editions,
         pat_editions, record_expr_schemas, closure_param_regions, loop_marks, for_indices_loops,
-        mut_method_bases, requires, ensures, ensures_ret, region_stmts, pat_regions, expr_regions,
+        mut_method_bases, requires, decreases, recommends, ensures, ensures_ret,
+        region_stmts, pat_regions, expr_regions,
     );
     if expected.types.nodes().ne(actual.types.nodes()) || expected.types.lists().ne(actual.types.lists()) {
         return Err(Failure::Structure("written types"));
@@ -307,7 +313,9 @@ fn checked<'a>(view: BodyView<'_>, world: &Fx, alloc: Alloc<'a>) -> Result<Check
     match blaze_typeck::check(&view, world, &mut cx, &Needs::new_in(alloc), alloc) {
         Ok(Outcome::Done(result)) if result.expr_ty.len() == view.exprs.len()
             && result.pat_ty.len() == view.pats.len() && result.local_ty.len() == view.pats.len() => Ok(result),
-        _ => Err(Failure::Check("body or column lengths")),
+        Ok(Outcome::Done(_)) => Err(Failure::Check("column lengths")),
+        Ok(Outcome::Need(_)) => Err(Failure::Check("missing world facts")),
+        Err(error) => Err(Failure::Checker(error)),
     }
 }
 
@@ -370,7 +378,10 @@ fn exercise(source: &str, domain: Domain, plant: Plant) -> Result<(), Failure> {
         pats = guarded(with alloc = alloc { blaze_own::cap::Vec::from_slice(observed.pats) }, alloc);
         let mut binds = pats.iter_mut().filter_map(|pat| match pat {
             Pat::Bind { name, .. } => Some(name),
-            _ => None,
+            Pat::Missing | Pat::Wild | Pat::Tuple { .. } | Pat::Ref { .. } | Pat::Lit(_)
+            | Pat::NegLit(_) | Pat::Path(_) | Pat::TupleStruct { .. } | Pat::Struct { .. }
+            | Pat::Record { .. } | Pat::Or { .. } | Pat::Slice { .. } | Pat::Range { .. }
+            | Pat::Regex { .. } => None,
         });
         let first = binds.next().ok_or(Failure::Structure("first planted binding"))?;
         let second = binds.find(|name| **name != *first).ok_or(Failure::Structure("distinct planted binding"))?;
@@ -467,7 +478,7 @@ fn special_source(domain: Domain, value: u64) -> FixedString<2048> {
             source,
             "fn probe() using alloc: Alloc<'_> {{ let a = alloc; with alloc = a {{ let _ = (alloc, {value}u32); }} }}"
         ),
-        _ => unreachable!(),
+        Domain::Expr | Domain::Pattern | Domain::Closure | Domain::Arithmetic => unreachable!(),
     }.unwrap();
     source
 }

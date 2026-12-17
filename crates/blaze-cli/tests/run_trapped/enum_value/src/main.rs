@@ -24,6 +24,8 @@ pub trait Sized: MetaSized {}
 #[lang = "copy"]
 pub trait Copy {}
 
+/// # Safety
+/// The types must have equal size and the source bits must be valid for `Dst`.
 #[rustc_intrinsic]
 pub unsafe fn transmute<Src, Dst>(src: Src) -> Dst;
 
@@ -45,8 +47,12 @@ fn three() -> usize {
     3
 }
 
+/// # Safety
+/// `align` must be a valid discriminant of `Two` (1 or 2).
 #[inline(never)]
 unsafe fn make(size: usize, align: usize) -> L {
+    // SAFETY: repr(usize) guarantees equal size. This negative fixture deliberately
+    // violates the discriminant requirement with 3 to exercise the invalid-value trap.
     L { size, align: unsafe { transmute::<usize, Two>(align) } }
 }
 
@@ -68,6 +74,7 @@ fn pass(l: L) -> i32 {
 /// (run_trapped_enum.rs asserts `run` and `main` among them).
 #[inline(never)]
 fn build(size: usize, align: usize) -> L {
+    // SAFETY: run deliberately breaks make's 1-or-2 precondition in this child program.
     unsafe { make(size, align) }
 }
 

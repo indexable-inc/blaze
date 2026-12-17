@@ -192,7 +192,7 @@ fn fills_words_with_thunks() {
 
 /// The image's word count must equal the parent's pairs; a BNL1 descriptor is an old record,
 /// refused by its tag, never read beside BNL2; a pointer row naming a word past the count is
-/// refused before any pointer cell is written. Prints "native_lib: Words { .., image: 2,
+/// refused before any word or pointer cell is written. Prints "native_lib: Words { .., image: 2,
 /// declared: 1 }; Old { tag: 0x424e4c31 }; PointerWord { row: 0, word: 3, words: 1 }".
 #[test]
 fn refuses_word_count_mismatch() {
@@ -221,7 +221,7 @@ fn refuses_word_count_mismatch() {
     let mut past = fake(descriptor(1, 1), &PAST);
     let got = mode.load_native(&mut past, &mut memory);
     assert_eq!(got, Err(RunModeError::Native(NativeError::PointerWord { record: LIBRARY, row: 0, word: 3, words: 1 })));
-    assert_eq!(past.writes.len(), 1, "the word only: no pointer cell written for a refused row");
+    assert!(past.writes.is_empty(), "the entire pointer table must validate before any write");
     assert_eq!(DESCRIPTOR_LEN, core::mem::size_of::<Descriptor>() as u64, "BNL2 is 48 bytes");
     assert_eq!(POINTER_ROW_LEN, core::mem::size_of::<PointerRow>() as u64);
     println!(
@@ -273,8 +273,8 @@ fn record_path_is_folder_slash_hex() {
 #[cfg(target_os = "macos")]
 #[test]
 fn ns_get_args_exist() {
-    // SAFETY: the three return pointers to the process's own argc/argv/environ, set before
-    // any code ran.
+    // SAFETY: dyld initializes these slots before main. This test binary never mutates
+    // the process arguments or environment, and we only copy the three slot values.
     let (argc, argv, envp) = unsafe {
         (
             *blaze_sys::posix::proc::_NSGetArgc(),

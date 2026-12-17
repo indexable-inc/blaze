@@ -19,7 +19,7 @@
 
 mod common;
 
-use common::guard_bytes;
+use common::{guard, guard_bytes};
 use blaze_export::native_so::{SoError, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region, TlsReloc};
@@ -66,94 +66,96 @@ fn put64(bytes: &mut [u8], at: u64, value: u64) {
 /// cell (0x30068); one initializer (`c_entry2`, 0x30070); an 8-byte `.tdata` variable `c_tls`
 /// (0x30080, value 7) and an 8-byte `.tbss` one (0x30088); 16 bytes of zero fill; libraries c, m,
 /// pthread.
-fn image(tp_rel: bool) -> Image<'static> {
-    let a = alloc();
-    let mut regions = blaze_own::Vec::new_in(a);
-    let rows: [(Region, u64, u64, u8); 12] = [
-        (Region::Text, 0x1_0000, 8, 2),
-        (Region::Const, 0x1_0008, 0, 0),
-        (Region::EhFrame, 0x1_0008, 0, 3),
-        (Region::UnwindInfo, 0x1_0008, 0, 2),
-        (Region::Got, 0x2_0000, 0x20, 4),
-        (Region::Data, 0x3_0000, 0x68, 3),
-        (Region::Words, 0x3_0068, 8, 3),
-        (Region::Inits, 0x3_0070, 8, 3),
-        (Region::ThreadVars, 0x3_0078, 0, 3),
-        (Region::ThreadData, 0x3_0080, 8, 3),
-        (Region::ThreadZero, 0x3_0088, 8, 3),
-        (Region::Zero, 0x3_0090, 16, 3),
-    ];
-    for (region, at, len, align_log2) in rows {
-        regions.push(Placed { region, at, len, align_log2 });
-    }
-    let mut bytes = blaze_own::Vec::new_in(a);
-    bytes.resize((0x3_0088 - START) as usize, 0);
-    put32(&mut bytes, 0x1_0000, RET);
-    put32(&mut bytes, 0x1_0004, RET);
-    // The descriptor (BNL2, blaze-native descriptor.rs): tag, words, inits, pointers, word_at,
-    // init_at, pointer_at, name_at; the names table; one pointer row (cell 0x30060, word 0).
-    put32(&mut bytes, 0x3_0000, 0x424e_4c32);
-    put32(&mut bytes, 0x3_0004, 1);
-    put32(&mut bytes, 0x3_0008, 1);
-    put32(&mut bytes, 0x3_000C, 1);
-    put64(&mut bytes, 0x3_0010, 0x3_0068);
-    put64(&mut bytes, 0x3_0018, 0x3_0070);
-    put64(&mut bytes, 0x3_0020, 0x3_0040);
-    put64(&mut bytes, 0x3_0028, 0x3_0030);
-    put32(&mut bytes, 0x3_0030, 8);
-    put32(&mut bytes, 0x3_0034, 8);
-    let i = (0x3_0038 - START) as usize;
-    bytes[i..i + 8].copy_from_slice(b"rust_six");
-    put64(&mut bytes, 0x3_0040, 0x3_0060);
-    put64(&mut bytes, 0x3_0080, 7);
-    // Planted values in the relocated cells: the writer must leave every one 0 (RELA).
-    put64(&mut bytes, 0x3_0050, 0xDEAD);
-    put64(&mut bytes, 0x3_0060, 0xBEEF);
-    let mut fixups = blaze_own::Vec::new_in(a);
-    fixups.push(Fixup { at: 0x2_0000, to: FixTo::Import { index: 0, addend: 0 } });
-    fixups.push(Fixup { at: 0x3_0050, to: FixTo::rebase(0x1_0000) });
-    fixups.push(Fixup { at: 0x3_0058, to: FixTo::Import { index: 1, addend: 8 } });
-    fixups.push(Fixup { at: 0x3_0060, to: FixTo::Word { index: 0 } });
-    fixups.push(Fixup { at: 0x3_0070, to: FixTo::rebase(0x1_0004) });
-    let mut tls = blaze_own::Vec::new_in(a);
-    if tp_rel {
-        tls.push(TlsReloc::TpRel { got_at: 0x2_0008, offset: 0 });
-    }
-    tls.push(TlsReloc::Desc { got_at: 0x2_0010, offset: 8 });
-    let mut imports = blaze_own::Vec::new_in(a);
-    imports.push(Import { name: b"puts", weak: false });
-    imports.push(Import { name: b"weak_hook", weak: true });
-    let mut exports = blaze_own::Vec::new_in(a);
-    exports.push((b"__blaze_native_v1".as_slice(), 0x3_0000));
-    exports.push((b"c_entry".as_slice(), 0x1_0000));
-    exports.push((b"c_entry2".as_slice(), 0x1_0004));
-    exports.push((b"c_tls".as_slice(), 0x3_0080));
-    let mut words = blaze_own::Vec::new_in(a);
-    words.push(b"rust_six".as_slice());
-    let mut libraries = blaze_own::Vec::new_in(a);
-    for name in ["c", "m", "pthread"] {
-        match source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name }) {
-            Ok(Source::Linked(linked)) => libraries.push(linked),
-            other => panic!("`{name}` is glibc's: {other:?}"),
+fn image(tp_rel: bool) -> common::TestGuard<Image<'static>> {
+    with alloc = alloc() {
+        let mut regions = cap::Vec::new();
+        let rows: [(Region, u64, u64, u8); 12] = [
+            (Region::Text, 0x1_0000, 8, 2),
+            (Region::Const, 0x1_0008, 0, 0),
+            (Region::EhFrame, 0x1_0008, 0, 3),
+            (Region::UnwindInfo, 0x1_0008, 0, 2),
+            (Region::Got, 0x2_0000, 0x20, 4),
+            (Region::Data, 0x3_0000, 0x68, 3),
+            (Region::Words, 0x3_0068, 8, 3),
+            (Region::Inits, 0x3_0070, 8, 3),
+            (Region::ThreadVars, 0x3_0078, 0, 3),
+            (Region::ThreadData, 0x3_0080, 8, 3),
+            (Region::ThreadZero, 0x3_0088, 8, 3),
+            (Region::Zero, 0x3_0090, 16, 3),
+        ];
+        for (region, at, len, align_log2) in rows {
+            regions.push(Placed { region, at, len, align_log2 });
         }
-    }
-    Image {
-        platform: Platform::LinuxArm64,
-        regions,
-        bytes,
-        file_start: START,
-        end: 0x3_00A0,
-        fixups,
-        tls,
-        imports,
-        exports,
-        words,
-        inits: 1,
-        descriptor_at: 0x3_0000,
-        libraries,
-        unwind: blaze_own::Vec::new_in(a),
-        frames: blaze_own::Vec::new_in(a),
-        eh_pointers: blaze_own::Vec::new_in(a),
+        let mut bytes = cap::Vec::new();
+        bytes.resize((0x3_0088 - START) as usize, 0);
+        put32(&mut bytes, 0x1_0000, RET);
+        put32(&mut bytes, 0x1_0004, RET);
+        // The descriptor (BNL2, blaze-native descriptor.rs): tag, words, inits, pointers, word_at,
+        // init_at, pointer_at, name_at; the names table; one pointer row (cell 0x30060, word 0).
+        put32(&mut bytes, 0x3_0000, 0x424e_4c32);
+        put32(&mut bytes, 0x3_0004, 1);
+        put32(&mut bytes, 0x3_0008, 1);
+        put32(&mut bytes, 0x3_000C, 1);
+        put64(&mut bytes, 0x3_0010, 0x3_0068);
+        put64(&mut bytes, 0x3_0018, 0x3_0070);
+        put64(&mut bytes, 0x3_0020, 0x3_0040);
+        put64(&mut bytes, 0x3_0028, 0x3_0030);
+        put32(&mut bytes, 0x3_0030, 8);
+        put32(&mut bytes, 0x3_0034, 8);
+        let i = (0x3_0038 - START) as usize;
+        bytes[i..i + 8].copy_from_slice(b"rust_six");
+        put64(&mut bytes, 0x3_0040, 0x3_0060);
+        put64(&mut bytes, 0x3_0080, 7);
+        // Planted values in the relocated cells: the writer must leave every one 0 (RELA).
+        put64(&mut bytes, 0x3_0050, 0xDEAD);
+        put64(&mut bytes, 0x3_0060, 0xBEEF);
+        let mut fixups = cap::Vec::new();
+        fixups.push(Fixup { at: 0x2_0000, to: FixTo::Import { index: 0, addend: 0 } });
+        fixups.push(Fixup { at: 0x3_0050, to: FixTo::rebase(0x1_0000) });
+        fixups.push(Fixup { at: 0x3_0058, to: FixTo::Import { index: 1, addend: 8 } });
+        fixups.push(Fixup { at: 0x3_0060, to: FixTo::Word { index: 0 } });
+        fixups.push(Fixup { at: 0x3_0070, to: FixTo::rebase(0x1_0004) });
+        let mut tls = cap::Vec::new();
+        if tp_rel {
+            tls.push(TlsReloc::TpRel { got_at: 0x2_0008, offset: 0 });
+        }
+        tls.push(TlsReloc::Desc { got_at: 0x2_0010, offset: 8 });
+        let mut imports = cap::Vec::new();
+        imports.push(Import { name: b"puts", weak: false });
+        imports.push(Import { name: b"weak_hook", weak: true });
+        let mut exports = cap::Vec::new();
+        exports.push((b"__blaze_native_v1".as_slice(), 0x3_0000));
+        exports.push((b"c_entry".as_slice(), 0x1_0000));
+        exports.push((b"c_entry2".as_slice(), 0x1_0004));
+        exports.push((b"c_tls".as_slice(), 0x3_0080));
+        let mut words = cap::Vec::new();
+        words.push(b"rust_six".as_slice());
+        let mut libraries = cap::Vec::new();
+        for name in ["c", "m", "pthread"] {
+            match source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name }) {
+                Ok(Source::Linked(linked)) => libraries.push(linked),
+                Ok(Source::Stub(_)) => panic!("unexpected SDK stub for Linux library `{name}`"),
+                Err(error) => panic!("resolve Linux library `{name}`: {error:?}"),
+            }
+        }
+        guard(Image {
+            platform: Platform::LinuxArm64,
+            regions,
+            bytes,
+            file_start: START,
+            end: 0x3_00A0,
+            fixups,
+            tls,
+            imports,
+            exports,
+            words,
+            inits: 1,
+            descriptor_at: 0x3_0000,
+            libraries,
+            unwind: cap::Vec::new(),
+            frames: cap::Vec::new(),
+            eh_pointers: cap::Vec::new(),
+        })
     }
 }
 
@@ -391,6 +393,7 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
 
         const RTLD_NOW: c_int = 0x2;
         const RTLD_LOCAL: c_int = 0x0;
+        // SAFETY: These declarations use the Linux dlfcn.h C ABI and pointer types.
         unsafe extern "C" {
             fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -412,7 +415,8 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
             if err.is_null() {
                 panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: (null)");
             }
-            // SAFETY: non-null `dlerror` string.
+            // SAFETY: The non-null, NUL-terminated diagnostic stays live until the next
+            // dlerror call on this thread. We read it immediately.
             let msg = unsafe { CStr::from_ptr(err) };
             panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: {}", msg.to_string_lossy());
         }
@@ -424,7 +428,9 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
             ptr
         };
 
-        // SAFETY: each resolved symbol matches its standard C99/POSIX `libm` signature.
+        // SAFETY: dlsym returns non-null function addresses with the listed libm C
+        // signatures on Linux AArch64. The handle stays open through the last call
+        // and we close it exactly once.
         unsafe {
             let f_log2: extern "C" fn(f64) -> f64 = core::mem::transmute(lookup(c"log2"));
             let f_log2f: extern "C" fn(f32) -> f32 = core::mem::transmute(lookup(c"log2f"));

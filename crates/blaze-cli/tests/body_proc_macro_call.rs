@@ -17,16 +17,8 @@
 //! blaze-proc-macro's hook, `ProcMacros::run`, keyed by the module's digest, the export, the
 //! edition and the input tokens, running the native shared library directly in-process.
 //!
-//! This test's home has an EMPTY module store, so the runner has the crate registered without a
-//! module: the body's call goes to the hook and is refused there (its finding names the path
-//! `mac::same`), and the `MacroModule` task's failure names the crate and the bootstrap command
-//! (rule 3/19); never `NoDefinition`.
-//! The positive run (the module present, the body checked) is pm-small with the interim
-//! builder's module, key 360b848c.. (leg 2's reproduction): expected "0 errors: blaze check" with
-//! no `types-not-checked` note on app/src/main.rs.
-//!
-//! Expected (`--test body_proc_macro_call`): "test blaze-cli: exit 0; 1 passed, 0 failed", the
-//! test printing "named: mac 0.1.0: no compiled proc-macro module in".
+//! The empty store forces native self-compilation. Check both publication and the
+//! expansion in the application body.
 //! Control: with job_texts.rs's `proc_macro_key` answering `None` again (the trait's default), it
 //! fails with "the body call was looked up as a source definition (NoDefinition)".
 
@@ -73,6 +65,7 @@ fn check(dir: &Path, home: &Path) -> String {
         .arg("check")
         .current_dir(dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", dir)
         .stdin(Stdio::null())
@@ -82,9 +75,9 @@ fn check(dir: &Path, home: &Path) -> String {
         .expect("blaze starts");
     let started = Instant::now();
     // Waiting for: `blaze check` of pm-small, at most DEADLINE.
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > DEADLINE => {
                 let _ = child.kill();
                 let reaped = Instant::now();
@@ -101,8 +94,10 @@ fn check(dir: &Path, home: &Path) -> String {
                 panic!("waiting for `blaze check` in {}: {error}", dir.display());
             }
         }
-    }
-    std::fs::read_to_string(&said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()))
+    };
+    let text = std::fs::read_to_string(&said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()));
+    assert!(status.success(), "`blaze check` in {} exited with {status}:\n{text}", dir.display());
+    text
 }
 
 #[test]
@@ -115,10 +110,11 @@ fn a_body_call_of_a_fn_like_proc_macro_goes_to_the_runner() {
     assert!(!said.contains(NO_DEFINITION), "the body call was looked up as a source definition (NoDefinition):\n{said}");
     assert!(!said.contains("error[macro-call-failed]"), "the self-compiled native proc-macro failed to expand in body position:\n{said}");
     assert!(!said.contains("error[types]"), "type checking failed after expanding `mac::same!(1 + 2)`:\n{said}");
+    assert!(said.lines().any(|line| line == "0 errors: blaze check"), "missing successful check after macro expansion:\n{said}");
     let modules_dir = user_home.join(blaze_paths::home::PROC_MACRO).join("modules");
     let published: Vec<_> = std::fs::read_dir(&modules_dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", modules_dir.display()))
-        .filter_map(Result::ok)
+        .map(|entry| entry.expect("a published module directory entry"))
         .filter(|entry| entry.path().join(blaze_proc_macro::module::NATIVE_MODULE_FILE).is_file())
         .collect();
     assert_eq!(published.len(), 1, "expected 1 self-compiled native proc-macro module in {}:\n{said}", modules_dir.display());

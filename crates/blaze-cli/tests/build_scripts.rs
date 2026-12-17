@@ -1,33 +1,14 @@
 //! `blaze check` runs a workspace member's build script as a `Script` task and its crate reads
 //! the run (decision D115; docs/plan/design/drive.md "Build scripts in the command").
 //!
-//! MOVE: /Volumes/Projects/blaze-int-1112-notes/staging/blaze-cli/tests/build_scripts.rs ->
-//! crates/blaze-cli/tests/build_scripts.rs (after the D115 batch: drive/proc-macro/cli d115-1,
-//! scope/world/cli d115-2, proc-macro/cli d115-4).
-//!
 //! The fixture is one member, `app`, with a `build.rs` and `src/main.rs`. Cargo's rule (The
 //! Cargo Book, "Build Scripts"): a package with a `build.rs` at its root runs it before
 //! building, and the script's `cargo::rustc-cfg=KEY` line "enables the given config option" for
 //! the package's own crates. The Rust Reference, "Conditional compilation": an item under
 //! `#[cfg(KEY)]` exists exactly when that option is set.
 //!
-//! The script's module is written here byte by byte (no rustc, rule 1): a WASI command whose
-//! `_start` writes `cargo:rustc-cfg=from_script\n` to standard output, and its record is put in
-//! the home's module store (`<home>/.blaze/build-script/modules/<dir>/{identity,module.wasm}`,
-//! found by blaze-proc-macro script_unit.rs `module_of` by name, version and features). The
-//! module reads no file, so the run is not a hole (scripts.rs `run`).
-//!
-//! Expected (`lanecheck.sh blaze-cli test '--test build_scripts'`):
-//! "test blaze-cli: exit 0; 2 passed, 0 failed".
-//! - `a_scripts_cfg_reaches_a_cfg_item`. Control: in blaze-world script.rs `joined`, drop
-//!   `cfg.extend(outputs.cfgs())`. It then fails with "the script's cfg did not reach
-//!   #[cfg(from_script)]".
-//! - `a_failed_script_is_a_finding_naming_it_and_its_unit` (no module in the store). Control:
-//!   none needed for the script's line: the failure words are the run's own. The UNIT line
-//!   ("not checked because the build script `build.rs` of crate `app` failed: crate `app`") comes
-//!   with wiring d115-5 (blaze-cli not_checked.rs). Control: without d115-5's main.rs blocks the
-//!   old count line is printed and the test fails with "the unit whose script failed is not
-//!   named as not checked".
+//! Each fresh home starts empty. Let Blaze publish the native module with its actual
+//! producer, build dependencies and include-read sidecar.
 
 mod support;
 
@@ -44,8 +25,6 @@ const REAP: Duration = Duration::from_secs(10);
 
 const MAIN: &str = "#[cfg(from_script)]\nfn made() {}\n\nfn main() {\n    made();\n}\n";
 const BUILD: &str = "fn main() {\n    println!(\"cargo:rustc-cfg=from_script\");\n}\n";
-/// The line the module writes.
-const LINE: &[u8] = b"cargo:rustc-cfg=from_script\n";
 
 fn workspace(dir: &Path) {
     let files: [(&str, &str); 5] = [
@@ -60,30 +39,6 @@ fn workspace(dir: &Path) {
         std::fs::create_dir_all(at.parent().expect("a file's folder")).unwrap_or_else(|error| panic!("making the folder of {}: {error}", at.display()));
         std::fs::write(&at, text).unwrap_or_else(|error| panic!("writing {}: {error}", at.display()));
     }
-}
-
-/// The native module record of `app 0.1.0` with no features in `home`'s module store.
-fn put_module(home: &Path, app_dir: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let record = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join("app-0.1.0-test");
-    std::fs::create_dir_all(&record).unwrap_or_else(|error| panic!("making {}: {error}", record.display()));
-    let files = blaze_proc_macro::script_unit::script_files_digest(app_dir, "build.rs").expect("script files digest");
-    let host = if cfg!(target_os = "macos") {
-        "aarch64-apple-darwin"
-    } else {
-        "aarch64-unknown-linux-gnu"
-    };
-    let identity = format!(
-        "{}\nname app\nversion 0.1.0\nfeatures \ntarget {host}\nfiles {files}\nbuilder test\n",
-        blaze_proc_macro::script_unit::NATIVE_BOOTSTRAP_HEADER,
-    );
-    std::fs::write(record.join("identity"), identity).expect("the module's identity");
-    let bytes = format!("#!/bin/sh\nprintf '{}'\n", std::str::from_utf8(LINE).expect("utf-8")).into_bytes();
-    let digest = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
-    std::fs::write(record.join("bin-sha256"), format!("{digest}\n")).expect("the module's digest");
-    let script_path = record.join("script.bin");
-    std::fs::write(&script_path, bytes).expect("the module's bytes");
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod script.bin");
 }
 
 /// `blaze check` in `dir` with the home `home`: whether it exited 0, and its output.
@@ -107,6 +62,7 @@ fn run_with_args(dir: &Path, home: &Path, word: &str, args: &[&str]) -> (u32, bo
         .args(args)
         .current_dir(dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", dir)
         .env_remove("SDKROOT")
@@ -149,13 +105,10 @@ fn a_scripts_cfg_reaches_a_cfg_item() {
     let base = fresh_home("build_scripts_cfg", true);
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
-    put_module(&home, &at.join("app"));
-    let (_, said) = check(&at, &home);
+    let (ok, said) = check(&at, &home);
     assert!(!said.contains("the build script of app"), "the script did not run:\n{said}");
-    // The status is not read: while the borrow check's findings stay notes, every check ends
-    // "incomplete: NOT checked: borrows" (`BORROWS_ARE_ERRORS`). The type check's own line is.
     assert!(
-        said.contains("0 errors: blaze check") && !said.lines().any(|line| line.contains("`made`")),
+        ok && said.lines().any(|line| line == "0 errors: blaze check") && !said.lines().any(|line| line.contains("`made`")),
         "the script's cfg did not reach #[cfg(from_script)]:\n{said}"
     );
     println!("cfg reached");
@@ -217,10 +170,8 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     let base = fresh_home("build_scripts_engine", true);
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
-    put_module(&home, &at.join("app"));
-    let (_, said) = check(&at, &home);
-    // Not the status: every check ends "incomplete: NOT checked: borrows" for now.
-    assert!(said.contains("0 errors: blaze check") && !said.contains("not checked because"), "check of the fixture failed:\n{said}");
+    let (ok, said) = check(&at, &home);
+    assert!(ok && said.lines().any(|line| line == "0 errors: blaze check") && !said.contains("not checked because"), "check of the fixture failed:\n{said}");
     assert!(!said.contains("runs no build script"), "the engine refused the build script:\n{said}");
     assert!(!said.contains("the build script of app"), "the script did not run:\n{said}");
     assert!(!said.lines().any(|line| line.contains("`made`")), "the script's cfg did not reach #[cfg(from_script)] on the engine:\n{said}");
@@ -233,8 +184,8 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     assert_eq!(scripts, [(0, 1), (1, 1)], "one module lookup, then one run: {phases:?}");
     // The old name is the one command (2026-11-19, check_command.rs): over the stored answer it
     // lists what `check` listed and enters no phase.
-    let (_, again) = run(&at, &home, "engine-check");
-    assert!(again.contains("0 errors: blaze check") && !again.lines().any(|line| line.contains("`made`")), "`engine-check` is `check`'s old name: the same answer over the stored one:\n{again}");
+    let (ok, again) = run(&at, &home, "engine-check");
+    assert!(ok && again.lines().any(|line| line == "0 errors: blaze check") && !again.lines().any(|line| line.contains("`made`")), "`engine-check` is `check`'s old name: the same answer over the stored one:\n{again}");
     let rerun = engine_phases(&at);
     assert!(rerun.is_empty(), "`engine-check` after `check` (one command since 2026-11-19) enters no phase: {rerun:?}");
     println!("engine scripts: {phases:?}");
@@ -250,17 +201,16 @@ fn engine_check_names_a_missing_script_module() {
     let base_ok = fresh_home("build_scripts_engine_self_compile", true);
     let (home_ok, at_ok) = (base_ok.join("home"), base_ok.join("ws"));
     workspace(&at_ok);
-    let (_, said_ok) = run(&at_ok, &home_ok, "engine-check");
+    let (ok, said_ok) = run(&at_ok, &home_ok, "engine-check");
     assert!(
-        said_ok.contains("0 errors: blaze check") && !said_ok.lines().any(|line| line.contains("`made`")),
+        ok && said_ok.lines().any(|line| line == "0 errors: blaze check") && !said_ok.lines().any(|line| line.contains("`made`")),
         "self-compiled build.rs did not reach #[cfg(from_script)]:\n{said_ok}"
     );
     let published = home_ok.join(blaze_paths::home::BUILD_SCRIPT_MODULES);
     assert!(
         std::fs::read_dir(&published)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", published.display()))
+            .map(|entry| entry.expect("a published module directory entry"))
             .any(|e| e.path().join("script.bin").is_file()),
         "expected self-compiled native build-script binary in {}",
         published.display()
@@ -288,19 +238,11 @@ fn engine_check_names_a_missing_script_module() {
 #[cfg(all(feature = "sandbox", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn a_pooled_native_script_sees_the_commands_jobserver() {
-    use std::os::unix::fs::PermissionsExt;
-
-    const PROBE: &str = r#"#!/usr/bin/perl
+    const PROBE: &str = r##"fn main() {
+    const CONSUMER: &str = r#"
 use strict;
 use warnings;
 use Fcntl qw(O_RDWR O_NONBLOCK);
-
-if (!@ARGV) {
-    system($0, 'probe') == 0 or die "jobserver probe failed: $?";
-    # Plant a lost handoff before starting the same consumer again. Keep NUM_JOBS.
-    delete $ENV{CARGO_MAKEFLAGS};
-    exec($0, 'probe') or die "start control: $!";
-}
 
 my $flags = $ENV{CARGO_MAKEFLAGS} // 'unset';
 my $tokens = '';
@@ -315,6 +257,14 @@ open(my $report, '>>', "$ENV{OUT_DIR}/jobs") or die "open jobs report: $!";
 print $report join('|', $ENV{NUM_JOBS} // 'unset', $ENV{MAKEFLAGS} // 'unset', $flags, $tokens), "\n";
 close($report) or die "close jobs report: $!";
 "#;
+    let mut probe = std::process::Command::new("perl");
+    probe.arg("-e").arg(CONSUMER);
+    assert!(probe.status().expect("start jobserver probe").success());
+    // Plant a lost handoff before starting the same consumer again. Keep NUM_JOBS.
+    probe.env_remove("CARGO_MAKEFLAGS");
+    assert!(probe.status().expect("start control").success());
+}
+"##;
 
     for word in ["check"] {
         let base = fresh_home(&format!("native_jobs_{word}"), true);
@@ -347,23 +297,10 @@ dependencies = [\"cc\"]
         std::fs::write(ws.join("cc/Cargo.toml"), "[package]\nname = \"cc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
         std::fs::write(ws.join("cc/src/lib.rs"), "").unwrap();
         std::fs::write(ws.join("src/lib.rs"), "").unwrap();
-        std::fs::write(ws.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.join("build.rs"), PROBE).expect("write jobserver probe");
 
-        let module = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join("sha3-asm-jobs");
-        std::fs::create_dir_all(&module).unwrap();
-        let files = blaze_proc_macro::script_unit::script_files_digest(&ws, "build.rs").expect("sha3-asm files digest");
-        std::fs::write(
-            module.join("identity"),
-            format!("{}\nname sha3-asm\nversion 0.1.0\nfeatures \nfiles {files}\ntarget aarch64-apple-darwin\n", blaze_proc_macro::script_unit::NATIVE_MODULE_HEADER),
-        )
-        .unwrap();
-        let program = module.join("script.bin");
-        std::fs::write(&program, PROBE).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let digest = blaze_hex::Hex(&blaze_sha256::digest(PROBE.as_bytes())).to_string();
-        std::fs::write(module.join("bin-sha256"), digest).unwrap();
-
-        let (pid, _, said) = run_with_args(&ws, &home, word, &["--workers", "16"]);
+        let (pid, ok, said) = run_with_args(&ws, &home, word, &["--workers", "16"]);
+        assert!(ok, "{word}: jobserver probe failed:\n{said}");
         let area = store.join(blaze_build_script::outputs::FILE_AREA);
         let mut files = std::fs::read_dir(&area).unwrap_or_else(|e| panic!("{word}: {}: {e}\n{said}", area.display()));
         let report = files.next().unwrap_or_else(|| panic!("{word}: native probe produced no report\n{said}")).unwrap();
@@ -444,7 +381,7 @@ edition = "2024"
         ),
         (
             "c-dep/src/math.c",
-            "int blaze_issue_2988_add(int a, int b) { return a + b + 42; }\n",
+            "int blaze_issue_2988_add(int a, int b) { return (int)((long long)a + b + 42); }\n",
         ),
         (
             "c-dep/build.rs",
@@ -503,6 +440,8 @@ fn main() {
 }
 
 pub fn add(a: i32, b: i32) -> i32 {
+    // SAFETY: math.c exports this C ABI with 32-bit int arguments and result.
+    // It widens before addition, so all input pairs avoid signed overflow.
     unsafe { blaze_issue_2988_add(a, b) }
 }
 "#,

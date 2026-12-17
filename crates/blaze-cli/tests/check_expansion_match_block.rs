@@ -29,6 +29,8 @@
 //!
 //! Run: `cargo test -p blaze-cli --test check_expansion_match_block -- --ignored`.
 
+#![cfg(target_os = "macos")]
+
 mod support;
 
 use std::path::Path;
@@ -187,6 +189,7 @@ fn blaze(dir: &Path, home: &Path, command: &str, args: &[&str]) -> Said {
         .current_dir(dir)
         .env("PWD", dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&stdout).expect("capture blaze's standard output"))
@@ -228,7 +231,6 @@ fn checks_and_runs(name: &str, dep_lib: &str) {
 
 /// 1. evm2's shape, `_ => unreachable!()` in the match an expansion wrote.
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "class 4 reduction, not yet run: tempo's `unreachable!` 'dependency source not read' (rt-loop a0840 check.out)"]
 fn unreachable_in_a_match_an_expansion_wrote_is_read_at_the_call_site() {
     checks_and_runs("check_expansion_match_block", DEP_LIB);
@@ -236,7 +238,6 @@ fn unreachable_in_a_match_an_expansion_wrote_is_read_at_the_call_site() {
 
 /// 2. TWIN: the same chain with no `unreachable!` arm.
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "class 4 reduction's twin, not yet run"]
 fn twin_the_same_chain_without_unreachable_checks_and_runs() {
     checks_and_runs("check_expansion_match_block_twin", DEP_LIB_NO_UNREACHABLE);

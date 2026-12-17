@@ -137,6 +137,8 @@ fn c_main_shim_passes_argc_and_sigpipe_and_returns_lang_starts_status() {
         Outcome::Returned(values) => {
             assert_eq!(&values[..], &[Val::Int(7)], "the C main returns lang_start's status, truncated to i32")
         }
-        other => panic!("the shim did not return: {other:?}"),
+        other @ (Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel) => {
+            panic!("the shim did not return: {other:?}")
+        }
     }
 }

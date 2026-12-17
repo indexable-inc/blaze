@@ -57,16 +57,18 @@ fn alloc() -> Alloc<'static> {
 
 fn record(platform: Platform, value: u8, min_len: usize) -> RecordBytes<'static> {
     let mut emitted = Emitted::new_in(alloc());
-    if platform.is_x86_64() {
-        emitted.code.extend_from_slice(&[0xB8, value, 0, 0, 0]); // mov eax, imm32
-        emitted.code.resize(min_len.saturating_sub(1).max(5), 0x90);
-        emitted.code.push(0xC3);
-    } else {
-        emitted.code.extend_from_slice(&(0x5280_0000u32 | (u32::from(value) << 5)).to_le_bytes());
-        while emitted.code.len() + 4 < min_len {
-            emitted.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+    with alloc = emitted.allocator() {
+        if platform.is_x86_64() {
+            emitted.code.extend_from_slice(&[0xB8, value, 0, 0, 0]); // mov eax, imm32
+            emitted.code.resize(min_len.saturating_sub(1).max(5), 0x90);
+            emitted.code.push(0xC3);
+        } else {
+            emitted.code.extend_from_slice(&(0x5280_0000u32 | (u32::from(value) << 5)).to_le_bytes());
+            while emitted.code.len() + 4 < min_len {
+                emitted.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+            }
+            emitted.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         }
-        emitted.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
     }
     declare(&mut emitted, &BasicDeclares).unwrap();
     let sealed = if platform.is_x86_64() { seal_x86_64(emitted) } else { seal(emitted) }.unwrap();
@@ -223,7 +225,12 @@ struct Store {
 fn executable_tear_size(fault: Option<StorageFault>) -> Option<usize> {
     match fault {
         Some(StorageFault::TornTail { artifact_slot: 0, keep_bytes, .. }) => Some(keep_bytes),
-        _ => None,
+        Some(StorageFault::TornTail { .. })
+        | Some(StorageFault::MissingArtifact { .. })
+        | Some(StorageFault::StaleManifestRoot { .. })
+        | Some(StorageFault::ReorderedSync { .. })
+        | Some(StorageFault::CrashMidGc { .. })
+        | None => None,
     }
 }
 

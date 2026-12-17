@@ -37,6 +37,7 @@ fn a_bad_discriminant_is_said_by_its_value_and_the_enum() {
         .arg("run")
         .current_dir(&dir)
         .env("HOME", &home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -7,6 +7,8 @@
 //! outside the outer test-runner Seatbelt, allowing `Runtime` to apply a REAL `(deny default)`
 //! Seatbelt SBPL profile to each spawned proc-macro worker child!
 
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt as _,
@@ -33,10 +35,11 @@ use blaze_proc_macro::{
 /// - index 1 (`escape_write`): attempts `open(target, O_WRONLY|O_CREAT|O_TRUNC, 0644)` outside
 ///   the sandbox and emits `const ESCAPE: (&str, i32) = ("blocked"|"ALLOWED", <errno>);`
 /// - index 2 (`crash_abort`): calls `abort()` (`SIGABRT`)
-/// - index 3 (`crash_segv`): writes to NULL (`SIGSEGV`)
+/// - index 3 (`crash_segv`): raises `SIGSEGV` without an undefined null write
 const FIXTURE_C: &str = r#"
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -124,8 +127,7 @@ uint32_t blaze_proc_macro_expand(
         abort();
     }
     if (macro_index == 3) {
-        volatile int* p = (volatile int*)0;
-        *p = 42;
+        raise(SIGSEGV);
         return 0;
     }
     if (macro_index == 1) {
@@ -170,7 +172,7 @@ uint32_t blaze_proc_macro_expand(
     const char* req_var = "BLAZE_TEST_COMPTIME_REQ_HEX";
     ssize_t hex_n = cb->env_var(cb->ctx, (const uint8_t*)req_var, strlen(req_var), (uint8_t*)hex_req, sizeof(hex_req) - 1);
     int comptime_ok = 0;
-    if (hex_n > 0 && cb->comptime_frame != NULL) {
+    if (hex_n > 0 && (size_t)hex_n < sizeof(hex_req) && cb->comptime_frame != NULL) {
         uint8_t raw_req[256];
         size_t raw_len = decode_hex(hex_req, (size_t)hex_n, raw_req, sizeof(raw_req));
         const uint8_t* reply_ptr = NULL;
@@ -615,7 +617,7 @@ fn render_tokens(stream: &blaze_expand::TokenStream<'_>) -> String {
             TokenKind::Close(Delim::Bracket) => out.push(']'),
             TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible) => {}
             TokenKind::Punct { char, .. } => out.push(char),
-            _ => out.push_str(stream.text_of(tok)),
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } => out.push_str(stream.text_of(tok)),
         }
     }
     out

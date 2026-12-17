@@ -127,6 +127,7 @@ fn a_running_check_answers_its_status_and_stops_on_sigterm() {
         .args(["engine-check", "--workers", "1", "--status-every", "1"])
         .current_dir(&ws)
         .env("HOME", &home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", &ws)
         .env_remove("SDKROOT")

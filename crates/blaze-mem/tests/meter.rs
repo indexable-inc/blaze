@@ -25,22 +25,23 @@ unsafe impl GlobalAlloc for Planted {
         if layout.size() == PLANTED_SIZE && PLANT.load(Ordering::Relaxed) {
             blaze_meter::heap_allocated(1);
         }
-        // SAFETY: the caller's contract, passed on.
+        // SAFETY: GlobalAlloc requires a nonzero layout, forwarded unchanged to Counted.
         unsafe { blaze_mem::counted::Counted.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: as above.
+        // SAFETY: all live blocks come from Counted and the caller supplies the original layout.
         unsafe { blaze_mem::counted::Counted.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: as above.
+        // SAFETY: the caller supplies a nonzero layout and Counted zeroes the block on success.
         unsafe { blaze_mem::counted::Counted.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: as above.
+        // SAFETY: Counted owns the live block. The caller supplies its exact layout and a
+        // nonzero new size that fits with the same alignment.
         unsafe { blaze_mem::counted::Counted.realloc(ptr, layout, new_size) }
     }
 }
@@ -110,9 +111,11 @@ fn two_threads_allocations_do_not_bleed() {
             start.wait();
             let before = Meter::now();
             for _ in 0..times {
-                // SAFETY: a non-zero size, freed at once with the same layout; `black_box` prevents
-                // LLVM from eliding the dead alloc/dealloc pair under `opt-level = 2`.
-                unsafe { std::alloc::dealloc(core::hint::black_box(std::alloc::alloc(layout)), layout) }
+                // SAFETY: the two callers request nonzero sizes (24 and 4000 bytes).
+                let ptr = core::hint::black_box(unsafe { std::alloc::alloc(layout) });
+                assert!(!ptr.is_null());
+                // SAFETY: this live block came from the global allocator with this exact layout.
+                unsafe { std::alloc::dealloc(ptr, layout) };
             }
             Meter::now().since(&before).expect("one thread's pair")
         }

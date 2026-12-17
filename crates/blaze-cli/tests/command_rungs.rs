@@ -30,7 +30,7 @@
 //! `PATH`, `TERM=dumb`, `LANG=C.UTF-8`. Children run one at a time, so the lines come in the
 //! same order on any machine (each child peaks at about 2.3 GB). A child still running at its
 //! deadline ([`HELLO_DEADLINE`], 300 s, for the hello world, run first and cold; [`DEADLINE`],
-//! 120 s, for a rung) has its whole group killed and is HUNG. No network, no retry, no sleep.
+//! 120 s, for a rung) has its whole group killed and is HUNG. No network, no retry.
 //!
 //! The test FAILS when a program is WRONG, HUNG or CRASHED, or when a program named in
 //! tests/command_rungs.must-pass is not PASS (a name there covers its `(check)` line too).
@@ -48,24 +48,18 @@
 //! and 101 (the program panicked) among them, is the program's own, and is compared with
 //! `expected` (tests/run_not_run.rs proves the 125).
 //!
-//! Expected today: every rung REFUSED and `hello-blaze` not PASS until `blaze run` and
-//! `blaze check` use the new front end; the must-pass assertion names it. `blaze check` is the
-//! engine (check_command.rs) since 2026-11-18; its line passes at status 0, and at status 3
-//! (the borrows stage, not built yet, the only one NOT checked) only once a root `main` cannot
-//! be silently unchecked (`judge_check`, `ROOT_MAIN_CHECKED`, false today).
+//! A clean check exits 0. An incomplete check is a refusal.
 
 mod support;
-#[path = "support/switch.rs"]
-mod switch;
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use blaze_core::chan::{self, RecvTimeoutError};
+use blaze_sys::posix::signal::{SIGKILL, kill};
 use support::fresh_home;
 
 /// How long one rung's `blaze` child may take before its process group is killed and it is
@@ -88,19 +82,11 @@ const NOT_RUN: u8 = 125;
 /// How long a child killed at its deadline may take to be reaped: the kill is SIGKILL.
 const REAP: Duration = Duration::from_secs(10);
 
-/// `SIGKILL`, the same number on macOS and Linux.
-const SIGKILL: i32 = 9;
-
 /// The old note of a `check` that printed a pass while its stages did not run.
 const HOLLOW_CHECK: &str = "does not read the dependencies";
 
 /// The owner's hello world, the first program.
 const HELLO: &str = "hello-blaze";
-
-unsafe extern "C" {
-    /// POSIX `kill(2)`: `pid_t` is `i32` on macOS and Linux.
-    fn kill(pid: i32, signal: i32) -> i32;
-}
 
 /// The command a child runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,13 +233,12 @@ fn copy_tree(from: &Path, to: &Path) {
 
 /// `blaze <word>` in `dir` as one child leading its own process group, with exactly `HOME`,
 /// `PATH`, `TERM` and `LANG`, no standard input, its outputs to `<logs>/<word>.out` and `.err`.
-/// `blaze` is the release binary [`BIN_VAR`] names. A waiter thread reaps it; at `deadline` the
-/// whole group is killed and it is [`Ended::Hung`].
+/// `blaze` is the release binary [`BIN_VAR`] names. Only this thread reaps it, so its PID cannot
+/// be reused before we signal its group at the deadline.
 fn run_blaze(blaze: &Path, word: Word, dir: &Path, home: &Path, path: &OsStr, logs: &Path, deadline: Duration) -> Ended {
     let out_path = logs.join(format!("{}.out", word.arg()));
     let err_path = logs.join(format!("{}.err", word.arg()));
     let file = |at: &Path| File::create(at).unwrap_or_else(|error| panic!("making {}: {error}", at.display()));
-    #[allow(clippy::disallowed_methods, reason = "the test starts the release `blaze` binary itself, its working directory and whole environment given")]
     let mut command = Command::new(blaze);
     command
         .arg(word.arg())
@@ -269,36 +254,25 @@ fn run_blaze(blaze: &Path, word: Word, dir: &Path, home: &Path, path: &OsStr, lo
         .process_group(0);
     let mut child = command.spawn().unwrap_or_else(|error| panic!("`blaze {}` did not start in {}: {error}", word.arg(), dir.display()));
     let pid = i32::try_from(child.id()).unwrap_or_else(|_| panic!("pid {} is not a pid_t", child.id()));
-    let (sent, got) = chan::bounded(1);
-    let waiter = std::thread::Builder::new()
-        .name("command-rungs: waits for blaze".to_owned())
-        .spawn(move || {
-            let status = child.wait();
-            if sent.send(status).is_err() {
-                panic!("the test stopped waiting for blaze's status");
+    assert!(pid > 1, "invalid child process group {pid}");
+    let started = Instant::now();
+    // Waiting for the child to exit. Never reap it concurrently with signalling its group.
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("waiting for blaze") {
+            break status;
+        }
+        if started.elapsed() >= deadline {
+            kill(-pid, SIGKILL).unwrap_or_else(|error| panic!("killing blaze group {pid}: {error:?}"));
+            let killed = Instant::now();
+            // Waiting for the killed child to be reaped.
+            while child.try_wait().expect("reaping blaze").is_none() {
+                assert!(killed.elapsed() < REAP, "`blaze {}` in {} not reaped within {REAP:?}", word.arg(), dir.display());
+                std::thread::sleep(Duration::from_millis(5));
             }
-        })
-        .unwrap_or_else(|error| panic!("the waiter thread did not start: {error}"));
-    let status = match got.recv_timeout(deadline) {
-        Ok(status) => status,
-        Err(RecvTimeoutError::Timeout) => {
-            // SAFETY: `kill` takes no pointer. `-pid` names the child's process group
-            // (`process_group(0)`: the group's id is the child's pid). The child is reaped only
-            // by the waiter, which had not sent its status at the deadline; if it ended in the
-            // instant since, the group's id is still held by any member left, and an empty
-            // group makes the call fail with ESRCH, which changes nothing: the reap below takes
-            // the status either way, and the run was past its deadline.
-            unsafe { kill(-pid, SIGKILL) };
-            if let Err(error) = got.recv_timeout(REAP) {
-                panic!("`blaze {}` in {} was killed at its deadline and not reaped within {REAP:?}: {error:?}", word.arg(), dir.display());
-            }
-            waiter.join().unwrap_or_else(|_| panic!("the waiter on `blaze {}` panicked", word.arg()));
             return Ended::Hung { after: deadline };
         }
-        Err(RecvTimeoutError::Disconnected) => panic!("the waiter on `blaze {}` in {} ended without its status", word.arg(), dir.display()),
+        std::thread::sleep(Duration::from_millis(10));
     };
-    waiter.join().unwrap_or_else(|_| panic!("the waiter on `blaze {}` panicked", word.arg()));
-    let status = status.unwrap_or_else(|error| panic!("waiting for `blaze {}` in {}: {error}", word.arg(), dir.display()));
     if let Some(signal) = status.signal() {
         return Ended::Signalled { signal };
     }
@@ -348,27 +322,7 @@ fn judge_run(ended: Ended, want: Expected) -> Verdict {
     Verdict::Wrong(Wrong::Answer { status, stdout, want })
 }
 
-/// The closing coverage line (agent view, blaze-report plain.rs `agent_closing`) of a check
-/// whose only stage not checked is the borrows stage this build does not build yet.
-const ONLY_BORROWS_NOT_BUILT: &str = "incomplete: NOT checked: borrows";
-
-/// Whether the engine checks a binary root's `main` whole, so that a status 3 whose only stage
-/// NOT checked is the unbuilt borrows stage cannot hide an unchecked `main`. FALSE today: a
-/// root `main` can be left unchecked with nothing said (lane SW2, Q1), so status 3 is NOT a
-/// pass. THE LINE TO FLIP, to `true`, is this one: once lane BD1's root-main check
-/// (engine_bodies.rs `groups` / `absent_entry`, written 2026-11-18, uncompiled when this was
-/// written) is compiled and a rung run shows a root `main` it cannot check as a note and status
-/// 4, never a quiet status 3.
-const ROOT_MAIN_CHECKED: bool = false;
-
-/// `blaze check`'s verdict: status 0 without the old hollow note passes; so does status 3 when
-/// the ONLY stage its closing line names NOT checked is the borrows stage and this build does not
-/// build it (`BORROWS_ARE_ERRORS` false), once a root `main` cannot be silently unchecked
-/// ([`ROOT_MAIN_CHECKED`]): every stage the build runs ran whole and found nothing, which is all
-/// `check` can do until the flow census is clean (rule 7: the expectation states what is right).
-/// Until then status 3 is the command's refusal, as any other. The note is WRONG whatever the
-/// status; any other status is the command's refusal, named by its error line, else its "NOT
-/// checked" line, else its first line.
+/// A clean check exits 0. Reject the old hollow note regardless of status.
 fn judge_check(ended: Ended) -> Verdict {
     let (status, stdout, stderr) = match ended {
         Ended::Hung { after } => return Verdict::Hung { after },
@@ -379,11 +333,6 @@ fn judge_check(ended: Ended) -> Verdict {
         return Verdict::Wrong(Wrong::HollowCheck { status });
     }
     if status == 0 {
-        return Verdict::Pass { status, stdout_compared: false };
-    }
-    let text = String::from_utf8_lossy(&stdout);
-    let only_borrows_unbuilt = ROOT_MAIN_CHECKED && status == 3 && !switch::borrows_are_errors() && text.lines().filter(|line| line.starts_with("incomplete: ")).all(|line| line == ONLY_BORROWS_NOT_BUILT) && holds(&stdout, ONLY_BORROWS_NOT_BUILT);
-    if only_borrows_unbuilt {
         return Verdict::Pass { status, stdout_compared: false };
     }
     let said = error_line(&stderr)
