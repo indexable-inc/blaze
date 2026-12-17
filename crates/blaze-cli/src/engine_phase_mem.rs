@@ -134,7 +134,7 @@ pub(crate) struct RequestMem {
     /// kernel via `Root::reset`) at each phase's end so hundreds of sequential phases reuse one
     /// virtual reservation instead of issuing `mmap` + `munmap` per phase. `RequestMem::phase`
     /// runs sequentially on the coordinator thread, so a `RefCell` avoids constructing a lock.
-    phase_spare: core::cell::RefCell<Option<Root>>,
+    phase_spare: core::cell::RefCell<Option<std::sync::Arc<Root>>>,
     /// Phases made, phases dropped (ended or not), and the bytes their drops gave back.
     made: AtomicU32,
     dropped: AtomicU32,
@@ -174,10 +174,10 @@ impl RequestMem {
         let reused = self.phase_spare.try_borrow_mut().ok().and_then(|mut slot| slot.take());
         let root = match reused {
             Some(root) => root,
-            None => Root::new(RootOpts { reserve: PHASE_RESERVE, tag: PHASE_TAG, live_at_drop: LiveAtDrop::Refused }).map_err(|error| PhaseMemError::Phase { stage, error })?,
+            None => std::sync::Arc::new(Root::new(RootOpts { reserve: PHASE_RESERVE, tag: PHASE_TAG, live_at_drop: LiveAtDrop::Refused }).map_err(|error| PhaseMemError::Phase { stage, error })?),
         };
         self.made.fetch_add(1, Ordering::AcqRel);
-        Ok(PhaseMem { request: self, stage, root: Some(root), heap_at_start: heap_now() })
+        Ok(PhaseMem { request: self, stage, root, heap_at_start: heap_now() })
     }
 
     /// Its phases' arenas made and dropped so far, and what their drops gave back.
@@ -209,15 +209,15 @@ const CHUNK_TRIM_THRESHOLD: u64 = 16 << 20;
 pub(crate) struct PhaseMem<'r> {
     request: &'r RequestMem,
     stage: Stage,
-    /// Always `Some` until `Drop` takes it to reset and return to `request.phase_spare`.
-    root: Option<Root>,
+    /// The only owner until Drop passes the reset reservation to the spare slot.
+    root: std::sync::Arc<Root>,
     /// The process heap as the phase began ([`heap_now`]).
     heap_at_start: u64,
 }
 
 impl PhaseMem<'_> {
     fn root(&self) -> &Root {
-        self.root.as_ref().expect("the phase owns its query root until PhaseMem::drop")
+        &self.root
     }
 
     /// The phase's handle that may cross threads: for what must live to the phase's END (results
@@ -268,13 +268,13 @@ impl Drop for PhaseMem<'_> {
     /// Ended, stopped or unwound: counted on the request; the root is reset (every committed page
     /// returned to the kernel) and returned to the request's single spare slot for reuse.
     fn drop(&mut self) {
-        if let Some(mut root) = self.root.take() {
+        if let Some(root) = std::sync::Arc::get_mut(&mut self.root) {
             let committed = u64::try_from(root.reset()).unwrap_or(u64::MAX);
             self.request.dropped.fetch_add(1, Ordering::AcqRel);
             self.request.returned.fetch_add(committed, Ordering::AcqRel);
             if let Ok(mut slot) = self.request.phase_spare.try_borrow_mut() {
                 if slot.is_none() {
-                    *slot = Some(root);
+                    *slot = Some(std::sync::Arc::clone(&self.root));
                 }
             }
         }

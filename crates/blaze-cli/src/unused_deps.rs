@@ -1260,22 +1260,24 @@ pub(crate) fn collect<'a>(
     // every such lookup in turn scanned every member to find the owner.
     let mut incomplete: Vec<bool, &Frame> = Vec::with_capacity_in(members.len(), frame);
     incomplete.extend(members.iter().map(|m| m.has_refused_targets));
+    let invalid_owner = || CliError::Text { what: "invalid member index while checking unused dependencies" };
     for &path in skipped_roots {
         if let Some(owner) = owner_member(path, &dirs) {
-            incomplete[owner] = true;
+            *incomplete.get_mut(owner).ok_or_else(invalid_owner)? = true;
         }
     }
     let mut files = Vec::with_capacity_in(outlined.len(), frame);
     for (i, one) in outlined.iter().enumerate() {
         let Ok(path) = core::str::from_utf8(&one.path) else { return Ok(false) };
         let Some(owner) = owner_member(path, &dirs) else { continue };
+        let flag = incomplete.get_mut(owner).ok_or_else(invalid_owner)?;
         match &one.made {
-            Err(_) => incomplete[owner] = true,
+            Err(_) => *flag = true,
             Ok(rec) => {
                 if rec.findings.iter().any(|&(rule, ..)| {
                     rule == crate::work::SYNTAX || rule == crate::work::FILE_NOT_TEXT
                 }) {
-                    incomplete[owner] = true;
+                    *flag = true;
                 }
             }
         }
@@ -1359,9 +1361,10 @@ pub(crate) fn collect<'a>(
             }
         }
 
-        let member_rows = &rows[rows.partition_point(|&(pkg, _)| pkg < member.package)
-            ..rows.partition_point(|&(pkg, _)| pkg <= member.package)];
-        if incomplete[member_idx] || !member_checked_completely(
+        let start = rows.partition_point(|&(pkg, _)| pkg < member.package);
+        let end = rows.partition_point(|&(pkg, _)| pkg <= member.package);
+        let member_rows = rows.get(start..end).ok_or_else(invalid_owner)?;
+        if *incomplete.get(member_idx).ok_or_else(invalid_owner)? || !member_checked_completely(
             member,
             member_rows,
             names,
@@ -1604,8 +1607,8 @@ pub(crate) fn collect<'a>(
             }
             let start = files.partition_point(|&(owner, ..)| owner < member_idx);
             let end = files.partition_point(|&(owner, ..)| owner <= member_idx);
-            for &(_, i, path) in &files[start..end] {
-                let one = &outlined[i];
+            for &(_, i, path) in files.get(start..end).ok_or_else(invalid_owner)? {
+                let one = outlined.get(i).ok_or(CliError::Text { what: "invalid outline index while checking unused dependencies" })?;
                 let is_build_file = member.build_script_path == Some(path);
                 let entry = (one.name, is_build_file);
                 member_files.push(entry);

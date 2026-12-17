@@ -355,7 +355,11 @@ mod live {
             RaceError::TamperedOriginPayload { .. } | RaceError::UntrustedPayload => {
                 StreamDriverError::HeaderDigestMismatch
             }
-            _ => StreamDriverError::TransportFailed,
+            RaceError::SourceLimitExceeded
+            | RaceError::NoHealthySource
+            | RaceError::UnknownRequest { .. }
+            | RaceError::InvalidNamespace
+            | RaceError::SourceBanned { .. } => StreamDriverError::TransportFailed,
         }
     }
 
@@ -365,7 +369,26 @@ mod live {
             | StoreBundleError::Wire { error: WireSegmentError::Alloc(_), .. } => {
                 StoreBundleVerificationError::AllocFailure
             }
-            _ => StoreBundleVerificationError::Tampered(BanReason::ChunkDigestMismatch),
+            StoreBundleError::Manifest(_)
+            | StoreBundleError::BadName(_)
+            | StoreBundleError::TooLarge { .. }
+            | StoreBundleError::Malformed { .. }
+            | StoreBundleError::DigestMismatch { .. }
+            | StoreBundleError::Segment(_)
+            | StoreBundleError::NamespaceMismatch { .. }
+            | StoreBundleError::UnexpectedMeta { .. }
+            | StoreBundleError::Sink(_)
+            | StoreBundleError::Wire {
+                error: WireSegmentError::Segment(_)
+                    | WireSegmentError::NonCanonical { .. }
+                    | WireSegmentError::BadMagic { .. }
+                    | WireSegmentError::UnsupportedVersion { .. }
+                    | WireSegmentError::TooLarge { .. }
+                    | WireSegmentError::Malformed { .. }
+                    | WireSegmentError::Codec { .. }
+                    | WireSegmentError::DigestMismatch { .. },
+                ..
+            } => StoreBundleVerificationError::Tampered(BanReason::ChunkDigestMismatch),
         }
     }
 }

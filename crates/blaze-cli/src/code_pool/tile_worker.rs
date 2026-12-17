@@ -44,6 +44,8 @@ pub(super) enum TileError {
     Identity(usize, ItemReadError),
     Ordinal(usize),
     EmptyBatch,
+    BatchCapacity,
+    InvalidPermutation,
 }
 
 impl core::fmt::Display for TileError {
@@ -53,6 +55,8 @@ impl core::fmt::Display for TileError {
             Self::Identity(index, why) => write!(f, "invalid tile item identity at row {index}: {why:?}"),
             Self::Ordinal(index) => write!(f, "tile item row {index} exceeds u32"),
             Self::EmptyBatch => f.write_str("empty tile batch after receiving a job"),
+            Self::BatchCapacity => f.write_str("tile batch exceeded its capacity"),
+            Self::InvalidPermutation => f.write_str("invalid tile batch permutation"),
         }
     }
 }
@@ -108,7 +112,7 @@ fn cluster<J>(batch: &mut Batch<J>, locality: impl Fn(&J) -> Result<(ItemKey, Op
     for (index, job) in batch.as_slice().iter().enumerate() {
         let (item, location) = locality(job)?;
         let key = (item.0 >> 64, location, index);
-        assert!(keys.push(key).is_ok());
+        keys.push(key).map_err(|_| TileError::BatchCapacity)?;
     }
     // keys[target].2 is the source index of the job wanted at target.
     let keys = keys.as_mut_slice();
@@ -116,13 +120,18 @@ fn cluster<J>(batch: &mut Batch<J>, locality: impl Fn(&J) -> Result<(ItemKey, Op
     let rows = batch.as_mut_slice();
     for target in 0..keys.len() {
         let mut at = target;
-        while keys[at].2 != target {
-            let source = keys[at].2;
+        loop {
+            let key = keys.get_mut(at).ok_or(TileError::InvalidPermutation)?;
+            let source = core::mem::replace(&mut key.2, at);
+            if source == target {
+                break;
+            }
+            if source == at || source >= rows.len() || at >= rows.len() {
+                return Err(TileError::InvalidPermutation);
+            }
             rows.swap(at, source);
-            keys[at].2 = at;
             at = source;
         }
-        keys[at].2 = at;
     }
     Ok(())
 }
@@ -141,10 +150,10 @@ impl<G, B> WalkInbox<'_, G, B> {
                 Some(cx) => self.jobs.recv(cx),
                 None => self.jobs.try_recv(),
             }.map_err(TileError::Receive)?;
-            assert!(self.batch.push(first).is_ok());
+            self.batch.push(first).map_err(|_| TileError::BatchCapacity)?;
             while !self.batch.is_full() {
                 let Ok(job) = self.jobs.try_recv() else { break };
-                assert!(self.batch.push(job).is_ok());
+                self.batch.push(job).map_err(|_| TileError::BatchCapacity)?;
             }
             cluster(&mut self.batch, |job| {
                 let item = job.order.tabled;
@@ -196,7 +205,9 @@ impl<G, B> WalkInbox<'_, G, B> {
 // Read actual bytes from at most two cache lines worth of payload.
 fn probe(bytes: &[u8]) {
     for line in bytes.chunks(64).take(2) {
-        core::hint::black_box(line[0]);
+        if let Some(&byte) = line.first() {
+            core::hint::black_box(byte);
+        }
     }
 }
 

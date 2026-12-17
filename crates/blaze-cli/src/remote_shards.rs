@@ -508,7 +508,7 @@ fn checked_parts(entry: wire::Entry, object: Arc<[u8]>, unit: Unit, frame: &Fram
     } else {
         let digest = ContentId(entry.api_shard_digest);
         let image = part(&object, &mut cursor, ExtentFamily::ApiShard, digest)?;
-        let split = checked_api(unit, &object[image.range.clone()], frame)?;
+        let split = checked_api(unit, object.get(image.range.clone()).ok_or(INVALID)?, frame)?;
         if split.summary.api_digest != digest {
             return Err(Error::Security(Security::DigestMismatch));
         }
@@ -715,7 +715,7 @@ pub(super) fn verify<D: Driver>(
         let unit = *selection.units.get(&identity).ok_or(Error::Security(Security::WrongKey))?;
         let shard = checked_parts(entry, object, unit, frame)?;
         let generation = global::verify_heads(
-            identity, unit.names, selection.tool, &shard.object[shard.sealed.range.clone()],
+            identity, unit.names, selection.tool, shard.object.get(shard.sealed.range.clone()).ok_or(INVALID)?,
         ).map_err(structural)?;
         if generation != shard.generation {
             return Err(Error::Security(Security::DigestMismatch));
@@ -743,7 +743,8 @@ fn admit<D: Driver>(store: &mut Driven<D, StoreAlloc>, part: &Part, object: &[u8
         }
         return Ok(key);
     }
-    let admitted = store.admit_extent(Namespace::LOCAL, part.spec, &object[part.range.clone()]).map_err(local)?;
+    let bytes = object.get(part.range.clone()).ok_or(INVALID)?;
+    let admitted = store.admit_extent(Namespace::LOCAL, part.spec, bytes).map_err(local)?;
     if admitted.key() != key || admitted.payload_at() % STORE_EXTENT_ALIGNMENT != 0 {
         return Err(INVALID);
     }

@@ -2663,8 +2663,13 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     ).map_err(|why| ParentError::Walk { symbol: sym, why })?;
                     match begun {
                         body_ids::Begun::Stepped(one) => {
-                            let body_ids::Stepped::Found(key) = one.stepped else {
-                                unreachable!("Walk::begin on a waiting row can only step a cache hit");
+                            // This pass only admits cache hits. A new record would require
+                            // publication by the maker before it could be served.
+                            let key = match one.stepped {
+                                body_ids::Stepped::Found(key) => key,
+                                body_ids::Stepped::Made(_) | body_ids::Stepped::Unkeyed(_) => {
+                                    return Err(ParentError::NotReady { symbol: sym });
+                                }
                             };
                             with alloc = ahead.get().1 { ahead.push(Ahead::Found { row: WalkRow(at), key }) };
                         }
@@ -2810,7 +2815,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let Some(row) = self.started.as_ref().and_then(|s| s.walk.row_of(&CodeSymbol(parent))) else {
             return;
         };
-        assert!((1..=COLD_SPEC_MAX_DEPTH).contains(&depth), "invalid wave depth");
+        if !(1..=COLD_SPEC_MAX_DEPTH).contains(&depth) {
+            return;
+        }
         self.prefetch_direct_callees(row, depth - 1, PrefetchPolicy::Wave { weights, front, parent, frontier }, limit, shared, jobs, cached);
     }
 
@@ -5884,7 +5891,7 @@ impl<'a> Needs<'a> {
         if self.first_sent.contains(symbol) {
             return None;
         }
-        self.spec_datum_batch.get(symbol).map(|&index| self.spec_batches[index].owner)
+        self.spec_datum_batch.get(symbol).and_then(|&index| self.spec_batches.as_slice().get(index)).map(|batch| batch.owner)
     }
 
     /// An optimized caller can depend on an already published, uncalled
@@ -6070,7 +6077,9 @@ impl<'a> Needs<'a> {
                 if let Some(&batch_idx) = self.spec_datum_batch.get(&sym.0) {
                     if visited.insert(batch_idx) {
                         with alloc = pull_batches.get().1 { pull_batches.push(batch_idx) };
-                        for &dep in self.spec_batches[batch_idx].named.iter() {
+                        let batch = self.spec_batches.as_slice().get(batch_idx)
+                            .ok_or(ParentError::NotReady { symbol: sym.0 })?;
+                        for &dep in batch.named.iter() {
                             with alloc = work.get().1 { work.push(dep) };
                         }
                     }
@@ -6107,12 +6116,14 @@ impl<'a> Needs<'a> {
         let mut combined_named: Covariant<'_, CapVec<Symbol>> = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(direct_named.len()), self.alloc) };
         with alloc = combined_named.get().1 { combined_named.extend_from_slice(direct_named) };
         for &batch_idx in pull_batches.iter() {
-            for &datum in self.spec_batches[batch_idx].data.iter() {
+            let batch = self.spec_batches.as_slice().get(batch_idx)
+                .ok_or(ParentError::NotReady { symbol: row.symbol.0 })?;
+            for &datum in batch.data.iter() {
                 if !self.first_sent.contains(&datum.symbol.0) && seen_in_batch.insert(datum.symbol.0) {
                     with alloc = combined_data.get().1 { combined_data.push(datum) };
                 }
             }
-            with alloc = combined_named.get().1 { combined_named.extend_from_slice(self.spec_batches[batch_idx].named.as_slice()) };
+            with alloc = combined_named.get().1 { combined_named.extend_from_slice(batch.named.as_slice()) };
         }
         for &datum in direct_data {
             if !self.first_sent.contains(&datum.symbol.0) && seen_in_batch.insert(datum.symbol.0) {

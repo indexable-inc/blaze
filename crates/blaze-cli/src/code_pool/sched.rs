@@ -94,7 +94,10 @@ fn join_workers(tasks: &mut Scratch<'_, Task<'_, ()>>, ending: &Cx) -> Result<()
         let name = task.name();
         // Borrow the queue across isolate. Only its callback owns a linear task.
         let outcome = match bstd::task::isolate(ending, |cx| {
-            let Some(task) = tasks.pop() else { unreachable!("the last worker was just observed") };
+            let Some(task) = tasks.pop() else {
+                cx.event("code_pool: worker already removed before join");
+                return Ok(());
+            };
             task.join(cx)
         }) {
             Ok(result) => result,
@@ -613,11 +616,12 @@ impl TierAdmission {
         self.compiling.set(self.compiling.get() + 1);
     }
 
-    fn compile_finished(&self) {
+    fn compile_finished(&self) -> bool {
         let pending = self.compiling.get();
-        assert!(pending > 0, "code_pool: unmatched Tier-0 completion");
-        self.compiling.set(pending - 1);
+        let Some(left) = pending.checked_sub(1) else { return false };
+        self.compiling.set(left);
         self.budget.active.fetch_sub(1, Ordering::Release);
+        true
     }
 
     fn dispatch_opt(
@@ -646,8 +650,8 @@ impl TierAdmission {
         Ok(true)
     }
 
-    fn opt_finished(&self) {
-        assert!(self.optimizing.take().is_some(), "code_pool: unmatched Tier-1 completion");
+    fn opt_finished(&self) -> bool {
+        self.optimizing.take().is_some()
     }
 
     /// Only a short slice timeout is retryable. A cancelled or expired
@@ -819,7 +823,9 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     /// Non-blockingly receives one completed Tier-0 `(JitWorkerId, CompileOutcome<B>)`.
     pub(crate) fn try_recv_compile(&self) -> Option<(JitWorkerId, CompileOutcome<B>)> {
         self.channels.compile_done.try_recv().ok().map(|done| {
-            self.admission.compile_finished();
+            if !self.admission.compile_finished() {
+                self.cx.event("code_pool: unmatched Tier-0 completion");
+            }
             (JitWorkerId(u32::try_from(done.worker).unwrap_or(0)), done.outcome)
         })
     }
@@ -860,7 +866,9 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
     /// Non-blockingly receives one completed Tier-1 [`TierUpOutcome`].
     pub(crate) fn try_recv_tier_up(&self) -> Option<TierUpOutcome<'t>> {
         let outcome = self.channels.tier_up_done.try_recv().ok()?;
-        self.admission.opt_finished();
+        if !self.admission.opt_finished() {
+            self.cx.event("code_pool: unmatched Tier-1 completion");
+        }
         Some(outcome)
     }
 
@@ -994,7 +1002,10 @@ impl TieredJitDriver {
         for w in 0..compile_want {
             let chans = Arc::clone(&channels);
             match scope.must_overlap("blaze code_pool: Tier-0 JIT worker", WORKER_SCRATCH, move |wcx| {
-                let inbox = &chans.compile_inboxes[w];
+                let Some(inbox) = chans.compile_inboxes.get(w) else {
+                    chans.close();
+                    return Err("code_pool: missing Tier-0 worker inbox");
+                };
                 run_walk_worker_loop(
                     w,
                     w,
@@ -1014,7 +1025,7 @@ impl TieredJitDriver {
                     collect_sizes,
                     true,
                     heap,
-                )
+                ).map_err(|never| match never {})
             }) {
                 Ok(task) => {
                     with alloc = heap.alloc() { tasks.push(task) };
@@ -1042,7 +1053,10 @@ impl TieredJitDriver {
                 "blaze code_pool: Tier-1 opt worker",
                 WORKER_SCRATCH,
                 move |wcx| {
-                    let inbox = &chans.tier_up_inboxes[tw];
+                    let Some(inbox) = chans.tier_up_inboxes.get(tw) else {
+                        chans.close();
+                        return Err("code_pool: missing Tier-1 worker inbox");
+                    };
                     run_tier_up_worker_loop(
                         worker_id,
                         relay_slot,
@@ -1060,7 +1074,7 @@ impl TieredJitDriver {
                         blzlir_cache,
                         machine,
                         heap,
-                    )
+                    ).map_err(|never| match never {})
                 },
             ) {
                 Ok(task) => {
@@ -1186,7 +1200,9 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
 
     pub(crate) fn try_recv_tier_up(&self) -> Option<TierUpOutcome<'t>> {
         let outcome = self.channels.done.try_recv().ok()?;
-        self.admission.opt_finished();
+        if !self.admission.opt_finished() {
+            self.cx.event("code_pool: unmatched cached Tier-1 completion");
+        }
         Some(outcome)
     }
 
@@ -1265,7 +1281,10 @@ impl CachedLirTierDriver {
                 "blaze code_pool: cached-LIR Tier-1 worker",
                 WORKER_SCRATCH,
                 move |wcx| {
-                    let inbox = &chans.inboxes[tw];
+                    let Some(inbox) = chans.inboxes.get(tw) else {
+                        chans.close();
+                        return Err("code_pool: missing cached Tier-1 worker inbox");
+                    };
                     run_cached_lir_worker_loop(
                         worker_id,
                         wcx,
@@ -1276,7 +1295,7 @@ impl CachedLirTierDriver {
                         tier_arena,
                         blzlir_cache,
                         machine,
-                    )
+                    ).map_err(|never| match never {})
                 },
             ) {
                 Ok(task) => {
@@ -1639,9 +1658,11 @@ pub(crate) struct SuiteAsker<'r, 's, 'n> {
 impl Drop for SuiteAsker<'_, '_, '_> {
     fn drop(&mut self) {
         // Only asker() constructs a guard, and the slot array never changes length.
-        let result = self.pool.children.borrow_mut()[self.child.0].exit(self.child, || {
-            self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child)
-        });
+        let result = self.pool.children.borrow_mut().get_mut(self.child.0)
+            .ok_or(RelayError::UnknownChild(self.child))
+            .and_then(|slot| slot.exit(self.child, || {
+                self.pool.relay.borrow_mut().exited(self.pool.now_time(), self.child)
+            }));
         if let Err(fault) = result {
             // Relay::exited may already have withdrawn the ask before its pool step
             // fails. Keep the first fault sticky so no caller reuses a partial exit.
@@ -1688,7 +1709,10 @@ impl MultiSuiteDriver {
                 "blaze code_pool: multi-suite worker",
                 WORKER_SCRATCH,
                 move |wcx| {
-                    let inbox = &chans.inboxes[w];
+                    let Some(inbox) = chans.inboxes.get(w) else {
+                        chans.close();
+                        return Err("code_pool: missing multi-suite worker inbox");
+                    };
                     run_suite_worker_loop(
                         Worker(w),
                         wcx,
@@ -1702,7 +1726,7 @@ impl MultiSuiteDriver {
                         inbox,
                         &chans.done,
                         heap,
-                    )
+                    ).map_err(|never| match never {})
                 },
             ) {
                 Ok(task) => with alloc = heap.alloc() { tasks.push(task) },

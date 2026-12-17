@@ -640,11 +640,16 @@ impl Bodies for BlzlirBodies<'_, '_> {
     }
 }
 
-fn put_at_place<T: Copy>(vec: &mut blaze_own::cap::Vec<T>, place: usize, val: T, fill: T) using alloc: Alloc<'_> {
+fn put_at_place<T: Copy>(vec: &mut blaze_own::cap::Vec<T>, place: usize, val: T, fill: T) -> Option<()> using alloc: Alloc<'_> {
     if place >= vec.len() {
-        vec.resize(place + 1, fill);
+        let len = place.checked_add(1)?;
+        if vec.try_reserve(len - vec.len()).is_err() {
+            return None;
+        }
+        vec.resize(len, fill);
     }
-    vec[place] = val;
+    *vec.as_mut_slice().get_mut(place)? = val;
+    Some(())
 }
 
 fn resolve_built_callee<'b, 'a>(
@@ -785,14 +790,14 @@ fn emit_opt_code_record_with_cache_in<'a>(
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut funcs, place, callee, Callee::Symbol(CodeSymbol([0; 32])));
+                            put_at_place(&mut funcs, place, callee, Callee::Symbol(CodeSymbol([0; 32])))?;
                         }
                         RefKind::Static => {
                             let Some(&item) = src_built.statics.get(src_place) else {
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut statics, place, item, ItemKey(0));
+                            put_at_place(&mut statics, place, item, ItemKey(0))?;
                             for cs in src_built.c_statics.iter() {
                                 if cs.item == item && !c_statics.iter().any(|e| e.item == item) {
                                     let Some(st) = usize::try_from(cs.start).ok() else {
@@ -819,14 +824,14 @@ fn emit_opt_code_record_with_cache_in<'a>(
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut vtables, place, vsym, CodeSymbol([0; 32]));
+                            put_at_place(&mut vtables, place, vsym, CodeSymbol([0; 32]))?;
                         }
                         RefKind::Tls => {
                             let Some(&item) = src_built.tls.get(src_place) else {
                                 import_ok = false;
                                 break;
                             };
-                            put_at_place(&mut tls, place, item, ItemKey(0));
+                            put_at_place(&mut tls, place, item, ItemKey(0))?;
                         }
                         RefKind::Data => {
                             import_ok = false;

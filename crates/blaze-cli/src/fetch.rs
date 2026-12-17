@@ -945,7 +945,8 @@ fn adopt_local_crate<'c>(
     let cache = Path::new(CARGO_CACHE_IN_REGISTRY)?;
     for (shown, at) in folders.iter() {
         let place = shown.as_str();
-        let path = cache.join(&Path::new(&place[*at..])?).join(&archive);
+        let folder = place.get(*at..).ok_or(CliError::Text { what: "invalid registry cache folder offset" })?;
+        let path = cache.join(&Path::new(folder)?).join(&archive);
         let len = match registry.stat(cx, &path) {
             Ok(Some(meta)) if !meta.dir => meta.len,
             Ok(_) => {
@@ -1899,7 +1900,7 @@ mod net {
 
     impl FetchIo for Scope<'_, '_> {
         fn now(&self) -> u64 {
-            self.io.clock.now().since_start().as_nanos() as u64
+            u64::try_from(self.io.clock.now().since_start().as_nanos()).unwrap_or(u64::MAX)
         }
 
         /// fetch.md's order of places, each checked against the unit's one key (D78): the sources
@@ -2068,7 +2069,7 @@ mod net {
             };
             match mailbox::answer("a dependency's HTTPS answer", &self.io.answers, wait) {
                 Ok(Some(FetchEvent::Http { key, fetched })) => {
-                    let ask = Ask { unit: (key >> 32) as u32, seq: key as u32 };
+                    let ask = Ask { unit: (key >> 32) as u32, seq: (key & u64::from(u32::MAX)) as u32 };
                     let reply = match fetched {
                         Fetched::Answered { status, body, .. } => {
                             let (_, body) = self.io.last.insert((ask.unit, body));

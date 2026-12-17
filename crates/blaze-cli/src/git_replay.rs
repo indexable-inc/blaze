@@ -349,8 +349,9 @@ fn stat_uncertain(stat: FileStat, entry: &IndexEntry, index: FileStat) -> bool {
         || mtime != (i64::from(entry.mtime_sec), entry.mtime_nsec)
         || ctime != (i64::from(entry.ctime_sec), entry.ctime_nsec)
         || stat.ino == 0
-        || stat.ino as u32 != entry.ino
-        || stat.dev as u32 != entry.dev
+        // Git's index stores only the low 32 bits of the filesystem identifiers.
+        || (stat.ino & u64::from(u32::MAX)) != u64::from(entry.ino)
+        || (stat.dev & u64::from(u32::MAX)) != u64::from(entry.dev)
 }
 
 fn uncertain_files_match(fs: &(impl ReplayFs + ?Sized), files: &[UncertainFile<'_>]) -> bool {
@@ -524,7 +525,7 @@ impl<'a> ReceiptReader<'a> {
     }
 
     fn byte(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
+        self.take(1)?.first().copied()
     }
     fn len(&mut self) -> Option<usize> {
         usize::try_from(u32::from_le_bytes(self.take(4)?.try_into().ok()?)).ok()
@@ -1318,7 +1319,7 @@ fn metadata_stat(metadata: &Metadata) -> io::Result<FileStat> {
         Ok(FileStat {
             kind,
             size: metadata.len(),
-            mtime_sec: stamp.as_secs() as i64,
+            mtime_sec: i64::try_from(stamp.as_secs()).map_err(|_| invalid("replay file date exceeds signed seconds"))?,
             mtime_nsec: stamp.subsec_nanos(),
             ctime_sec: i64::MIN,
             ctime_nsec: 0,

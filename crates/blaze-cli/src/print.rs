@@ -613,11 +613,9 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
     let mut order: Vec<usize, &Frame> = Vec::try_with_capacity_in(prints.len(), frame).map_err(|_| no_room())?;
     order.extend((0..prints.len()).filter(|&i| !is_counted(i) && only(wanted[i].path)));
     order.sort_by_key(|&i| wanted[i].path);
-    let mut at = 0;
-    while at < order.len() {
-        let path = wanted[order[at]].path;
-        let run = &order[at..at + order[at..].iter().take_while(|&&i| wanted[i].path == path).count()];
-        at += run.len();
+    for run in crate::adjacent_runs(order.as_slice(), |&a, &b| wanted[a].path == wanted[b].path) {
+        let Some(&first) = run.first() else { continue };
+        let path = wanted[first].path;
         let Some(path) = path else {
             for &i in run {
                 into[i] = unplaced(wanted[i].words, &prints[i], no_text, scratch.one())?;
@@ -664,7 +662,9 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                     Place::Counted => None,
                     Place::Chain(chain, edition) | Place::Tokens(chain, edition, _) => {
                         // That edition's facts of the file, made the first time a finding asks.
-                        let slot = of_edition[usize::from(edition.byte())].get_or_insert_with(|| OfEdition {
+                        let slot = of_edition.get_mut(usize::from(edition.byte()))
+                            .ok_or(CliError::Text { what: "finding edition outside the outline table" })?;
+                        let slot = slot.get_or_insert_with(|| OfEdition {
                             outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_zir::file_items::outline(text, edition, erased.handle())),
                             chains: None,
                             tokens: None,
@@ -710,7 +710,9 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                     }
                     // A lint unit's own range, given its children's lengths from today's outline.
                     Place::Own(chain, edition) => {
-                        let slot = of_edition[usize::from(edition.byte())].get_or_insert_with(|| OfEdition {
+                        let slot = of_edition.get_mut(usize::from(edition.byte()))
+                            .ok_or(CliError::Text { what: "finding edition outside the outline table" })?;
+                        let slot = slot.get_or_insert_with(|| OfEdition {
                             outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_zir::file_items::outline(text, edition, erased.handle())),
                             chains: None,
                             tokens: None,

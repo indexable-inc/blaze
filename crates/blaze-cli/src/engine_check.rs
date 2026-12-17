@@ -508,6 +508,8 @@ enum Ignore {
     UnreachedOutline,
     /// The global shard transport returns the failed operation as static text.
     ShardRefusal,
+    /// The outline record carries a static refusal naming the failed worker operation.
+    OutlineRefusal,
 }
 
 impl bstd::error::Why for Ignore {
@@ -524,6 +526,7 @@ impl bstd::error::Why for Ignore {
             Ignore::PipelinedHeldScan => "pipelined-held-scan: an unreadable snapshot or incomplete outline walk defers the member to the standard stage",
             Ignore::UnreachedOutline => "unreached-outline: last request's module or placement is absent from today's walk",
             Ignore::ShardRefusal => "shard-refusal: the caller receives a refusal naming the failed shard operation",
+            Ignore::OutlineRefusal => "outline-refusal: the outline reports a worker failure as a static refusal",
         }
     }
 }
@@ -2420,7 +2423,13 @@ fn parse_leading_view<'b, 'a>(
     let base = Name::new(kind, blaze_ids::ContentId(subject_bytes));
     let at = take_u32(&mut rest, total, "a view entry's place")?;
     let count = take_u32(&mut rest, total, "a view entry's unit count")?;
-    let mut units = SVec::with_capacity_in(usize::try_from(count).unwrap_or(0), alloc);
+    // Each unit needs at least a flag and a four-byte name length.
+    let count = usize::try_from(count)
+        .map_err(|_| crate::engine_lines::LinesError::at(total.saturating_sub(rest.len()), "a view entry's unit count"))?;
+    if count > rest.len() / 5 {
+        return Err(crate::engine_lines::LinesError::at(total.saturating_sub(rest.len()), "a view entry's unit count"));
+    }
+    let mut units = SVec::with_capacity_in(count, alloc);
     for _ in 0..count {
         let flag = take(&mut rest, total, 1, "a view entry's unit flag")?
             .first()
@@ -4073,14 +4082,14 @@ impl<'a> SelectionProbe<'a> {
             return Err(EngineCheckError::MissingAnswerPayload { name: Name::unit_graph(), record: graph_key, key: graph_key }.into());
         };
         let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes)
-            .inspect_err(|error| bstd::error::ignored(error, Ignore::OptionalStartAnswer)) else { return Ok(None) };
+            .map_err(|error| { bstd::error::ignored(&error, Ignore::OptionalStartAnswer); error }) else { return Ok(None) };
         if view.name != Name::unit_graph() || view.out != header.facts.out {
             return Ok(None);
         }
         let Ok(sections) = crate::graph_payload::sections(view.payload)
-            .inspect_err(|error| bstd::error::ignored(error, Ignore::OptionalStartAnswer)) else { return Ok(None) };
+            .map_err(|error| { bstd::error::ignored(&error, Ignore::OptionalStartAnswer); error }) else { return Ok(None) };
         let Ok(Some(list)) = sections.crates()
-            .inspect_err(|error| bstd::error::ignored(error, Ignore::OptionalStartAnswer)) else { return Ok(None) };
+            .map_err(|error| { bstd::error::ignored(&error, Ignore::OptionalStartAnswer); error }) else { return Ok(None) };
         let mut members = Vec::new_in(frame);
         for at in 0..list.len() {
             if !list.member(at) {
@@ -4150,10 +4159,10 @@ impl<'a> SelectionProbe<'a> {
             return false;
         }
         let Ok(text) = core::str::from_utf8(bytes.as_slice())
-            .inspect_err(|error| bstd::error::ignored(error, Ignore::OptionalStartAnswer)) else { return false };
+            .map_err(|error| { bstd::error::ignored(&error, Ignore::OptionalStartAnswer); error }) else { return false };
         matches!(blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
             doc.root().get("workspace").and_then(|w| w.get("default-members")).is_none()
-        }).inspect_err(|error| bstd::error::ignored(error, Ignore::OptionalStartAnswer)), Ok(true))
+        }).map_err(|error| { bstd::error::ignored(&error, Ignore::OptionalStartAnswer); error }), Ok(true))
     }
 }
 
@@ -4432,7 +4441,7 @@ fn try_test_target_selection_from_stored<'f>(
         };
         let erased = blaze_own::Erased::new(frame);
         let Ok(units) = blaze_unit_graph::record::scan_units(graph, erased.handle())
-            .inspect_err(|error| bstd::error::ignored(error, Ignore::OptionalStartAnswer)) else {
+            .map_err(|error| { bstd::error::ignored(&error, Ignore::OptionalStartAnswer); error }) else {
             continue;
         };
 
@@ -4727,7 +4736,7 @@ fn try_bin_selection_from_stored<'f>(
         };
         let erased = blaze_own::Erased::new(frame);
         let Ok(decoded) = blaze_unit_graph::record::decode(graph, erased.handle())
-            .inspect_err(|error| bstd::error::ignored(error, Ignore::OptionalStartAnswer)) else { continue };
+            .map_err(|error| { bstd::error::ignored(&error, Ignore::OptionalStartAnswer); error }) else { continue };
         if decoded.graph.left_out.iter().any(|l| l.kind == blaze_unit_graph::LeftOutKind::Bin) {
             return Ok(None);
         }
@@ -6406,7 +6415,7 @@ impl<'a, 'm> Producers<'a, 'm> {
             }
             self.groups.insert(key, group);
         }
-        let group = &self.groups[&key];
+        let group = self.groups.get(&key).ok_or(EngineCheckError::MissingRecord { name })?;
         if group.name == name {
             return Ok(true);
         }
@@ -6424,7 +6433,8 @@ impl<'a, 'm> Producers<'a, 'm> {
             }
             self.shards.insert(shard, view);
         }
-        Ok(self.shards[&shard].lookup_item(item_key_from_content_id(name.subject)).is_some())
+        let view = self.shards.get(&shard).ok_or(EngineCheckError::MissingRecord { name })?;
+        Ok(view.lookup_item(item_key_from_content_id(name.subject)).is_some())
     }
 }
 
@@ -6495,7 +6505,7 @@ fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sh
     } else {
         &[]
     };
-    for (idx, scoped_name) in scoped_names.iter().enumerate() {
+    for scoped_name in scoped_names.iter() {
         let Some(Ok(ptr)) = crate::engine_answer::load_pointer_from_lent(lent, scoped_name.as_str())? else { continue };
         let current = ptr.certifies_under(tools);
         if exclude == Some(ptr.key) || (require_current_tools && !current) {
@@ -6511,11 +6521,10 @@ fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sh
             }).count();
             fallback_rank(requested.len(), overlap, current, dir.serial.0)
         };
-        ranked.push((rank, idx));
+        ranked.push((rank, scoped_name.as_str()));
     }
-    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| scoped_names[a.1].cmp(&scoped_names[b.1])));
-    for (_, idx) in ranked {
-        let scoped_name = scoped_names[idx].as_str();
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    for (_, scoped_name) in ranked {
         if let Some(loaded) = crate::engine_answer::open_named_base(
             cx,
             store,
@@ -7631,8 +7640,9 @@ fn checking<'f, 's: 'f>(
                 }
             }
             let mut pre_files: SVec<'_, (Name, &[Planned])> = SVec::new_in(alloc);
-            for group in planned.chunk_by(|a, b| a.file == b.file) {
-                let file = group[0].file;
+            for group in crate::adjacent_runs(&planned, |a, b| a.file == b.file) {
+                let Some(first) = group.first() else { continue };
+                let file = first.file;
                 if last.files.get(&file).copied().flatten().map_or(false, |was| was == blaze_engine::pages::plan_digest(file, group, &tools, alloc)) {
                     continue;
                 }
@@ -8313,8 +8323,9 @@ fn checking<'f, 's: 'f>(
         let mut files: SVec<'_, (Name, &[Planned])> = SVec::new_in(alloc);
         let mut today: SSet<'_, Name> = SSet::new_in(alloc);
         let mut kept_files: SVec<'_, Name> = SVec::new_in(alloc);
-        for group in planned.chunk_by(|a, b| a.file == b.file) {
-            let file = group[0].file;
+        for group in crate::adjacent_runs(planned, |a, b| a.file == b.file) {
+            let Some(first) = group.first() else { continue };
+            let file = first.file;
             today.insert(file);
             if last_root.map_or(false, |root| root.files.contains_key(&file)) {
                 kept_files.push(file);
@@ -9927,11 +9938,11 @@ fn lines_of<'a, 'f>(
             }
             let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(name)) else {
                 let one = discovered.get(*name)
-                    .or_else(|| names.and_then(|stage| results.latest(*name).map(|at| &stage.results[at])))
+                    .or_else(|| names.and_then(|stage| results.latest(*name).and_then(|at| stage.results.get(at))))
                     .or_else(|| if scripts.results.len() <= 1 {
                         scripts.result(*name)
                     } else {
-                        results.scripts.get(name).map(|&at| &scripts.results[at])
+                        results.scripts.get(name).and_then(|&at| scripts.results.get(at))
                     });
                 let Some(one) = one else {
                     unprinted += 1;
@@ -10771,8 +10782,9 @@ fn prune_lazy_demand_heads(
     let mut crate_aliases: blaze_own::Vec<&[&str], &Frame> =
         blaze_own::Vec::from_elem_in(&[], crate_count, &scratch);
     let mut tmp_aliases: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&scratch);
-    for group in raw_aliases.chunk_by(|a, b| a.0 == b.0) {
-        let c = group[0].0;
+    for group in crate::adjacent_runs(&raw_aliases, |a, b| a.0 == b.0) {
+        let Some(first) = group.first() else { continue };
+        let c = first.0;
         tmp_aliases.clear();
         for &(_, alias) in group.iter() {
             tmp_aliases.push(alias);
@@ -11151,25 +11163,27 @@ impl ReadersByCrate {
             }
             offsets[at] += 1;
         }
-        for at in 1..=crates {
-            let previous = offsets[at - 1];
-            offsets[at] += previous;
+        let mut total = 0usize;
+        for offset in offsets.iter_mut() {
+            total = total.checked_add(*offset).ok_or_else(scope_overflow)?;
+            *offset = total;
         }
         let mut readers = Vec::new_in(alloc);
-        readers.resize(offsets[crates], 0usize);
+        readers.resize(total, 0usize);
         // Fill backwards from the exclusive ends, leaving the row starts in place.
         for (reader, row) in rows.enumerate() {
             for &producer in row {
-                let end = &mut offsets[producer as usize];
-                *end -= 1;
-                readers[*end] = reader;
+                let end = offsets.get_mut(producer as usize).ok_or_else(scope_overflow)?;
+                *end = end.checked_sub(1).ok_or_else(scope_overflow)?;
+                *readers.get_mut(*end).ok_or_else(scope_overflow)? = reader;
             }
         }
         Ok(Self { offsets, readers })
     }
 
-    fn of(&self, producer: usize) -> &[usize] {
-        &self.readers[self.offsets[producer]..self.offsets[producer + 1]]
+    fn of(&self, producer: usize) -> Option<&[usize]> {
+        let &[from, to, ..] = self.offsets.get(producer..)? else { return None };
+        self.readers.get(from..to)
     }
 }
 
@@ -11259,8 +11273,9 @@ impl ScopeIndex {
         // unproved, so it cannot release work ahead of Names.
         let mut pairs = Vec::new_in(frame);
         let mut complete = true;
-        for owners in roots.chunk_by(|a, b| a.0 == b.0) {
-            let root = owners[0].0;
+        for owners in crate::adjacent_runs(&roots, |a, b| a.0 == b.0) {
+            let Some(first) = owners.first() else { continue };
+            let root = first.0;
             let start = found_by_root.partition_point(|edge| edge.unit < root);
             let rest = &found_by_root[start..];
             let extra = &rest[..rest.partition_point(|edge| edge.unit == root)];
@@ -11311,9 +11326,10 @@ impl ScopeIndex {
             },
             planned.iter().map(|one| (one.name, one.file)), &mut pairs, alloc,
         )?;
-        for group in by_path.chunk_by(|a, b| a.0 == b.0) {
-            let physical = Name::file(group[0].0);
-            if group.len() > 1 || group[0].1 != physical {
+        for group in crate::adjacent_runs(&by_path, |a, b| a.0 == b.0) {
+            let Some(first) = group.first() else { continue };
+            let physical = Name::file(first.0);
+            if group.len() > 1 || first.1 != physical {
                 index.add_aliases(physical, group.iter().map(|row| row.1));
             }
         }
@@ -11374,8 +11390,9 @@ impl ScopeIndex {
         let mut file_members_index = Vec::new_in(alloc);
         index(pairs.len())?;
         let mut file_members_flat = Vec::with_capacity_in(pairs.len(), alloc);
-        for group in pairs.chunk_by(|a, b| a.0 == b.0) {
-            file_members_index.push((group[0].0, index(file_members_flat.len())?, index(group.len())?));
+        for group in crate::adjacent_runs(pairs.as_slice(), |a, b| a.0 == b.0) {
+            let Some(first) = group.first() else { continue };
+            file_members_index.push((first.0, index(file_members_flat.len())?, index(group.len())?));
             file_members_flat.extend(group.iter().map(|row| row.1));
         }
         let mut sig_to_file = Vec::new_in(alloc);
@@ -11527,7 +11544,7 @@ impl ScopeIndex {
         self.member_held_scanned[m] = true;
         let scope_name = self.scope_names[m];
         if let Some(at) = results.latest(scope_name) {
-            let row = &stage.results[at];
+            let Some(row) = stage.results.get(at) else { return };
             if let Ok(record) = row.made.as_ref() {
                 for &(read, out) in record.reads.iter() {
                     if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
@@ -11577,7 +11594,7 @@ impl ScopeIndex {
         store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
     ) {
         for m in 0..self.scope_names.len() {
-            if self.is_scoped_member[m] && !self.member_held_scanned[m] && !scope_unsettled[m] {
+            if self.is_scoped_member[m] && !self.member_held_scanned[m] && scope_unsettled.get(m) == Some(&false) {
                 self.ensure_member_held(m, names, snap_cache, store);
             }
         }
@@ -11616,45 +11633,50 @@ impl ScopeIndex {
     ) -> HeadsReadiness<'f> {
         let crate_count = self.scope_names.len();
         let crate_names_settled = frame.alloc_slice_fill_with(crate_count, |c| {
-            self.closure_valid[c] && self.closure_slice(c).iter().all(|&dep| !scope_unsettled[dep as usize])
+            self.closure_valid[c] && self.closure_slice(c).iter().all(|&dep| scope_unsettled.get(dep as usize) == Some(&false))
         });
         let (file_held, file_has_active_sig) = self.signature_activity(unsettled, frame);
         let file_count = file_held.len();
 
-        // Single bounded reverse taint BFS (`wl_len <= crate_count`): any crate whose transitive
+        // Single bounded reverse taint BFS (`worklist.len() <= crate_count`): any crate whose transitive
         // closure or coupled shared active-file component reaches an unsettled crate is blocked.
         let blocked = frame.alloc_slice_fill_with(crate_count, |c| !crate_names_settled[c]);
         let file_tainted = frame.alloc_slice_fill_with(file_count, |_| false);
-        let worklist = frame.alloc_slice_fill_with(crate_count, |_| 0usize);
-        let mut wl_len = 0usize;
-        for c in 0..crate_count {
-            if blocked[c] {
-                worklist[wl_len] = c;
-                wl_len += 1;
+        let mut worklist = Vec::with_capacity_in(crate_count, frame);
+        for (c, &is_blocked) in blocked.iter().enumerate() {
+            if is_blocked {
+                worklist.push(c);
             }
         }
+        // A broken reverse edge cannot certify any early dispatch.
+        let incomplete = || HeadsReadiness {
+            crate_names_settled: &[], file_sig_ready: &[], impl_cursor: 0, sig_cursor: 0,
+        };
         let mut wl_head = 0usize;
-        while wl_head < wl_len {
-            let x = worklist[wl_head];
+        while let Some(&x) = worklist.get(wl_head) {
             wl_head += 1;
-            if self.is_member[x] {
-                for &m in self.consumers.of(x) {
-                    if !blocked[m] {
-                        blocked[m] = true;
-                        worklist[wl_len] = m;
-                        wl_len += 1;
+            let Some(&member) = self.is_member.get(x) else { return incomplete() };
+            if member {
+                let Some(consumers) = self.consumers.of(x) else { return incomplete() };
+                for &m in consumers {
+                    let Some(flag) = blocked.get_mut(m) else { return incomplete() };
+                    if !*flag {
+                        *flag = true;
+                        worklist.push(m);
                     }
                 }
             }
-            for &fi_idx in self.files.of(x) {
-                if file_has_active_sig[fi_idx] && !file_tainted[fi_idx] {
-                    file_tainted[fi_idx] = true;
+            let Some(files) = self.files.of(x) else { return incomplete() };
+            for &fi_idx in files {
+                let Some((&active, tainted)) = file_has_active_sig.get(fi_idx).zip(file_tainted.get_mut(fi_idx)) else { return incomplete() };
+                if active && !*tainted {
+                    *tainted = true;
                     for &u in self.file_members_at(fi_idx).iter() {
                         let u_idx = u as usize;
-                        if u_idx < crate_count && self.is_member[u_idx] && !blocked[u_idx] {
-                            blocked[u_idx] = true;
-                            worklist[wl_len] = u_idx;
-                            wl_len += 1;
+                        let Some((&member, flag)) = self.is_member.get(u_idx).zip(blocked.get_mut(u_idx)) else { return incomplete() };
+                        if member && !*flag {
+                            *flag = true;
+                            worklist.push(u_idx);
                         }
                     }
                 }
@@ -11732,7 +11754,7 @@ impl ScopeIndex {
     ) -> BodiesReadiness<'f> {
         let crate_count = self.scope_names.len();
         let crate_self_heads_settled = frame.alloc_slice_fill_with(crate_count, |c| {
-            !scope_unsettled[c] && !unsettled(self.impl_names[c])
+            scope_unsettled.get(c) == Some(&false) && !unsettled(self.impl_names[c])
         });
         let (file_held, file_has_active_sig) = self.signature_activity(unsettled, frame);
         let file_count = file_held.len();
@@ -12034,7 +12056,7 @@ fn scheduled_consumer(
                 });
                 index.body_ready_from(name, snap) || schedule.added_body_owner(name).map_or(false, |owner| {
                     index.file_members_index.binary_search_by_key(&owner, |&(file, _, _)| file)
-                        .is_ok_and(|at| snap.file_body_ready[at])
+                        .is_ok_and(|at| snap.file_body_ready.get(at) == Some(&true))
                 })
             };
             if ready && probe_heads {
@@ -12587,7 +12609,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             let flags = (if want.module { PLACE_MODULE } else { 0 }) | (if want.external { PLACE_EXTERNAL } else { 0 });
             let place = FilePlace { unit: want.root, edition: want.edition, flags };
             if let Some((old, index)) = new_places.get_mut(&want.name) {
-                let (slot, previous) = &mut probes[*index];
+                let (slot, previous) = probes.get_mut(*index).ok_or(EngineCheckError::MissingIndexedRow { name: want.name })?;
                 if slot.as_slice() != want.slot || previous.2 != probed.2 {
                     return Err(EngineCheckError::FoundTwoOutlines { file: want.name }.into());
                 }
@@ -13116,12 +13138,11 @@ fn lint_priors(
             let mut scratch = match Frame::with_reserve(OUTLINE_FRAME, bstd::mem::Tag::Other) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    publish(&mut slice[0], PriorOut::Frame(error));
+                    if let Some(slot) = slice.first_mut() { publish(slot, PriorOut::Frame(error)); }
                     return Ok(());
                 }
             };
-            for offset in 0..slice.len() {
-                let (name, key) = pairs_slice[base + offset];
+            for (slot, &(name, key)) in slice.iter_mut().zip(pairs_slice.iter().skip(base)) {
                 let item = match snap_ref.get(key) {
                     Err(error) => PriorOut::Snapshot(error),
                     Ok(None) => PriorOut::NeedStore(name, key),
@@ -13130,7 +13151,7 @@ fn lint_priors(
                         Err(why) => PriorOut::OutlineBack(why),
                     },
                 };
-                publish(&mut slice[offset], item);
+                publish(slot, item);
                 scratch.reset();
             }
             Ok(())
@@ -15215,7 +15236,7 @@ impl<'r> NameResults<'r> {
     }
 
     fn extend(&mut self, results: &[crate::engine_units::Published<'_>]) {
-        for row in &results[self.indexed_len..] {
+        for row in results.iter().skip(self.indexed_len) {
             self.by_name.insert(row.name, self.indexed_len);
             self.indexed_len += 1;
         }
@@ -15321,7 +15342,7 @@ fn put_phase<'f: 'm, 'm>(
             entered
         }
         Stage::Scripts => {
-            for row in &rq.scripts.results[results.scripts_indexed..] {
+            for row in rq.scripts.results.iter().skip(results.scripts_indexed) {
                 results.scripts.entry(row.name).or_insert(results.scripts_indexed);
                 results.scripts_indexed += 1;
             }
@@ -15341,8 +15362,8 @@ fn put_phase<'f: 'm, 'm>(
                 continue;
             }
             Stage::Bodies => {
-                let (out, from, to) = facts_at[index];
-                (out, &[][..], &facts_bytes[from..to], None)
+                let &(out, from, to) = facts_at.get(index).ok_or(EngineCheckError::MissingRecord { name })?;
+                (out, &[][..], facts_bytes.get(from..to).ok_or(EngineCheckError::MissingRecord { name })?, None)
             }
             Stage::Lints => {
                 let Some(one) = rq.lints.result(name) else {
@@ -15354,10 +15375,10 @@ fn put_phase<'f: 'm, 'm>(
             Stage::Units | Stage::Scripts | Stage::Names => {
                 let published = match stage {
                     Stage::Units => rq.discovered.get(name),
-                    Stage::Scripts => results.scripts.get(&name).map(|&at| &rq.scripts.results[at]),
+                    Stage::Scripts => results.scripts.get(&name).and_then(|&at| rq.scripts.results.get(at)),
                     Stage::Names => if let Some(names) = rq.names.as_ref() {
                         let slot = results.latest(name).ok_or(EngineCheckError::MissingRecord { name })?;
-                        Some(&names.results[slot])
+                        Some(names.results.get(slot).ok_or(EngineCheckError::MissingRecord { name })?)
                     } else {
                         None
                     },
@@ -15429,9 +15450,9 @@ fn put_phase<'f: 'm, 'm>(
             let freed = match stage {
                 Stage::Names | Stage::Scripts => {
                     let row = if stage == Stage::Names {
-                        results.latest(name).zip(rq.names.as_mut()).map(|(at, names)| &mut names.results[at])
+                        results.latest(name).zip(rq.names.as_mut()).and_then(|(at, names)| names.results.get_mut(at))
                     } else {
-                        results.scripts.get(&name).map(|&at| &mut rq.scripts.results[at])
+                        results.scripts.get(&name).and_then(|&at| rq.scripts.results.get_mut(at))
                     };
                     match row.map(|one| &mut one.made) {
                         Some(Ok(record)) => record.release_handed(),
@@ -15967,24 +15988,25 @@ fn write_causal_provenance(
         }
 
         let mut inputs = crate::guarded::Scratch::with_capacity(n);
-        for i in 0..n {
-            let one = &causes[i];
+        for (i, one) in causes.iter().enumerate() {
+            let missing = || EngineCheckError::MissingIndexedRow { name: one.name };
+            let &(was_digest, now_digest) = digests.get(i).ok_or_else(missing)?;
             inputs.push(blaze_causal::TaskInput {
                 task_id: causal_task_id(one.name),
-                label: labels[i].0.as_str(),
-                crate_name: crate_names[i].0.as_str(),
+                label: labels.get(i).ok_or_else(missing)?.0.as_str(),
+                crate_name: crate_names.get(i).ok_or_else(missing)?.0.as_str(),
                 stage: causal_stage(one.phase.stage),
                 wave: u32::from(one.phase.wave),
                 cause_kind: causal_cause(one.cause),
-                parent_idx: parent_idxs[i],
-                definer_label: definer_labels[i].0.as_str(),
-                cell_kind: cell_kinds[i],
-                was_digest: digests[i].0,
-                now_digest: digests[i].1,
+                parent_idx: *parent_idxs.get(i).ok_or_else(missing)?,
+                definer_label: definer_labels.get(i).ok_or_else(missing)?.0.as_str(),
+                cell_kind: *cell_kinds.get(i).ok_or_else(missing)?,
+                was_digest,
+                now_digest,
                 identical: one.identical,
                 cells_moved: one.cells_moved,
                 start_ns: 0,
-                dur_ns: durs[i],
+                dur_ns: *durs.get(i).ok_or_else(missing)?,
                 worker_id: 0,
                 failed: one.failed,
             });
@@ -16819,7 +16841,7 @@ fn seed_member_modules<'w>(
     for want in wave.iter().filter(|want| !want.external) {
         roots.insert(want.name, want.edition);
     }
-    for group in slots.chunk_by(|a, b| a.0 == b.0) {
+    for group in crate::adjacent_runs(slots, |a, b| a.0 == b.0) {
         let &[(path, (flags, _, _))] = group else { continue };
         let name = Name::file(path.as_bytes());
         let Some(place) = places.get(&name) else { continue };
@@ -17618,7 +17640,7 @@ fn wants<'w>(
     // Record order is not guaranteed. A stable sort preserves the first path
     // for duplicate names while avoiding a fresh scan for each file part.
     let mut sorted = Vec::new_in(scratch);
-    let paths = if paths.is_sorted_by_key(|row| row.0) {
+    let paths = if paths.iter().zip(paths.iter().skip(1)).all(|(a, b)| a.0 <= b.0) {
         paths
     } else {
         sorted.extend_from_slice(paths);
@@ -18542,6 +18564,8 @@ struct FileOutlinePool<'c, 'h> {
     cx: &'c Cx,
     workers: NonZeroU32,
     alloc: SharedAlloc<'h>,
+    // OutlinePar has no error return. Refuse publication after the workers join.
+    refusal: std::sync::OnceLock<&'static str>,
 }
 
 impl blaze_zir::OutlinePar for FileOutlinePool<'_, '_> {
@@ -18551,14 +18575,18 @@ impl blaze_zir::OutlinePar for FileOutlinePool<'_, '_> {
 
     fn for_each_mut<T: Send>(&self, jobs: &mut [T], work: impl Fn(&mut T, blaze_own::Alloc<'_>) + Sync) {
         let grain = crate::par_split::balanced_grain(jobs.len(), self.workers, 1);
-        crate::par_split::for_each_mut_with::<_, _, bstd::task::TaskError, _, _>(
+        if let Err(error) = crate::par_split::for_each_mut_with::<_, _, bstd::task::TaskError, _, _>(
             self.cx,
             self.workers,
             jobs,
             grain,
             "outline huge-file batch",
             64 << 10,
-            || Ok(Frame::new(bstd::mem::Tag::Query).expect("large-file outline worker frame")),
+            || Frame::new(bstd::mem::Tag::Query).map_err(|error| bstd::task::TaskError {
+                scope: "large-file outline",
+                task: "reserve worker frame",
+                why: bstd::task::TaskWhy::Failed(std::format!("{error}")),
+            }),
             |_cx, _, batch, frame| {
                 for job in batch {
                     let scratch = frame.reset_guard(16 << 20);
@@ -18567,8 +18595,10 @@ impl blaze_zir::OutlinePar for FileOutlinePool<'_, '_> {
                 }
                 Ok(())
             },
-        )
-        .expect("large-file outline worker batch");
+        ) {
+            self.refusal.get_or_init(|| error.task);
+            bstd::error::ignored(error, Ignore::OutlineRefusal);
+        }
     }
 }
 
@@ -18589,13 +18619,16 @@ fn outline_source_regions<'h>(
     alloc: SharedAlloc<'h>,
 ) -> (Option<Result<work::Record<SharedAlloc<'h>>, Why>>, Option<RegionWrites<'h>>) {
     let erased = blaze_own::Erased::new(scratch);
-    let par = FileOutlinePool { cx, workers, alloc };
+    let par = FileOutlinePool { cx, workers, alloc, refusal: std::sync::OnceLock::new() };
     let chunks = usize::try_from(workers.get()).unwrap_or(usize::MAX);
     let (whole, ranges) = with alloc = erased.handle() {
         blaze_zir::file_items::outline_parallel_with_ranges(
             text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), chunks, &par,
         )
     };
+    if let Some(&what) = par.refusal.get() {
+        return (Some(Err(Why::Refused { what, rule: "blaze-cli engine_check.rs, large-file outline worker failed" })), None);
+    }
     if ranges.is_empty() {
         return (None, None);
     }

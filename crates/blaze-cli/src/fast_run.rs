@@ -444,7 +444,7 @@ impl<'a> StageBProgram<'a> {
                             return Ok(None);
                         };
                         // Later references use indices, so only the first takes the name.
-                        let (key, bytes) = &mut declared[decl];
+                        let Some((key, bytes)) = declared.get_mut(decl) else { return Ok(None) };
                         let name = core::mem::replace(bytes, blaze_own::Vec::new_in(shared));
                         let index = work.len();
                         with alloc = alloc { work.push((*key, name)); }
@@ -635,12 +635,12 @@ impl FastRunGate {
                 })
             }
             EvalOutcome::ReturnedValues(values, count) => {
-                let checked_count = count.min(values.len());
                 let mut scalar_bits = [0u128; 2];
-                for idx in 0..checked_count {
-                    match values[idx] {
-                        SimVal::Scalar(bits) => scalar_bits[idx] = bits,
-                        SimVal::Poison(ub) => return Err(FastRunError::UndefinedBehavior(ub)),
+                let checked_count = count.min(values.len()).min(scalar_bits.len());
+                for (slot, value) in scalar_bits.iter_mut().zip(values.iter()).take(checked_count) {
+                    match value {
+                        SimVal::Scalar(bits) => *slot = *bits,
+                        SimVal::Poison(ub) => return Err(FastRunError::UndefinedBehavior(*ub)),
                         SimVal::Uninit => {
                             return Err(FastRunError::UndefinedBehavior(UbKind::Uninitialized));
                         }

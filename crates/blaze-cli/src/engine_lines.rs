@@ -1418,8 +1418,9 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                 if let Some(row_view) = view {
                     held_by.push((first, row_view.base, row_view.at));
                 }
-                if prints[first].name != name && !prints[first].also.contains(&name) {
-                    prints[first].also.push(name);
+                let prior = prints.get_mut(first).ok_or(CliError::Text { what: "missing first occurrence of a finding" })?;
+                if prior.name != name && !prior.also.contains(&name) {
+                    prior.also.push(name);
                 }
                 continue;
             }
@@ -1440,8 +1441,8 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // (two bodies' equal findings in one item) names none: no one view is its. Unfolded (the
     // control), each row's line stands alone and names nothing.
     held_by.sort_unstable();
-    for one in held_by.chunk_by(|a, b| a.0 == b.0).filter(|_| VF::FOLDS) {
-        let (print_at, base, _) = one[0];
+    for one in crate::adjacent_runs(&held_by, |a, b| a.0 == b.0).filter(|_| VF::FOLDS) {
+        let Some(&(print_at, base, _)) = one.first() else { continue };
         let Some(view) = views_of.get(&base).copied() else { continue };
         if one.iter().any(|row| row.1 != base) {
             continue;
@@ -1466,6 +1467,9 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     // one file's findings of two bodies could be two runs with another file's between; each
     // file is one run now, the fileless first, a file's in the order they came (the printer
     // then draws a run by place: [`by_place`]).
+    if prints.len() != wanted.len() {
+        return Err(CliError::Text { what: "finding and placement counts differ" });
+    }
     by_file(&mut prints, &mut wanted, &mut runs, &scratch_frame);
     let mut scratch = print::Scratch::new(work::Sizes::USUAL.scratch)?;
     // Where the bodies' own notes are, before the findings.
@@ -1896,8 +1900,8 @@ impl<'m, 'a> Previous<'m, 'a> {
 }
 
 /// `row`'s ids.
-fn ids_of<'i>(ids: &'i [(crate::fix::Id, bool)], row: &FileRow<'_>) -> &'i [(crate::fix::Id, bool)] {
-    &ids[row.ids.0..row.ids.1]
+fn ids_of<'i>(ids: &'i [(crate::fix::Id, bool)], row: &FileRow<'_>) -> Result<&'i [(crate::fix::Id, bool)], CliError> {
+    ids.get(row.ids.0..row.ids.1).ok_or(CliError::Text { what: "stored file section exceeds its id table" })
 }
 
 impl<'m> Rendered<'m> {
@@ -2431,7 +2435,7 @@ impl<'p, 'm, 'a, 'f> Sectioned<'p, 'm, 'a, 'f> {
     fn replay(&mut self, key: ContentId, path: &'f str, row: FileRow<'m>, text: ContentId, shown: &mut print::Shown<'f>, out: &Capture<'m, 'a, '_, 'f>) -> Result<(), CliError> {
         // The witness the file's placing would have made: the sweep's digest of its bytes.
         out.sources.observe_id(path, text)?;
-        let ids = ids_of(self.ids, &row);
+        let ids = ids_of(self.ids, &row)?;
         row.deltas.add_to(shown);
         if row.drew {
             shown.file(path);
@@ -2457,13 +2461,15 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         let mut plans: SVec<'a, Plan<'m, 'f>> = SVec::new_in(alloc);
         let mut read: SSet<'a, &'f str> = SSet::new_in(alloc);
         for &(path, from, past) in runs {
+            let run_prints = prints.get(from..past).ok_or(CliError::Text { what: "file run exceeds its findings" })?;
+            let run_wanted = wanted.get(from..past).ok_or(CliError::Text { what: "file run exceeds its placements" })?;
             let plan = match path {
                 None => Plan::Drawn,
                 Some(path) => match self.texts.and_then(|texts| texts.get(path).copied().flatten()) {
                     None => Plan::Drawn,
-                    Some(_) if prints[from..past].iter().any(print::adds_to_lists) => Plan::Drawn,
+                    Some(_) if run_prints.iter().any(print::adds_to_lists) => Plan::Drawn,
                     Some(text) => {
-                        let key = section_key(self.presentation, path, text, findings_digest(&prints[from..past], &wanted[from..past]));
+                        let key = section_key(self.presentation, path, text, findings_digest(run_prints, run_wanted));
                         match self.files.get(&key) {
                             Some(row) => Plan::Stored { key, path, row: *row, text, at: 0 },
                             None => Plan::Section(key),
@@ -2486,6 +2492,9 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         }
         let first = shown.listed.len();
         print::list_some(cx, root, prints, wanted, scratch, frame, &mut shown.listed, |path, bytes| out.source(path, bytes), |path| path.map_or(true, |path| read.contains(path)))?;
+        if shown.listed.len().checked_sub(first) != Some(prints.len()) {
+            return Err(CliError::Text { what: "listed finding count differs from file runs" });
+        }
         // Each run placed now in its drawing order, as [`Whole`] draws it.
         for &(path, from, past) in runs.iter() {
             if path.map_or(true, |path| read.contains(path)) {
@@ -2500,7 +2509,7 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         for plan in plans.iter_mut() {
             if let Plan::Stored { row, at, .. } = plan {
                 *at = ids.len();
-                for &(id, _) in ids_of(self.ids, row) {
+                for &(id, _) in ids_of(self.ids, row)? {
                     let (full, _) = id.parts();
                     let shortest = crate::fix::Id::of_parts(full, crate::fix::SHORT as u8).ok_or_else(|| CliError::Text { what: "a stored id is not of the id alphabet (engine_lines.rs BER2)" })?;
                     ids.push(stand_in(shortest));
@@ -2508,20 +2517,21 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
             }
         }
         crate::fix::lengths(&mut ids[..], frame);
-        for (at, one) in ids[..listed].iter().enumerate() {
-            shown.listed[first + at].id = one.id;
+        for (entry, one) in shown.listed.iter_mut().skip(first).zip(ids.iter().take(listed)) {
+            entry.id = one.id;
         }
-        for (n, &(path, from, past)) in runs.iter().enumerate() {
+        for (&plan, &(path, from, past)) in plans.iter().zip(runs.iter()) {
             let which = first + from..first + past;
-            match plans[n] {
+            match plan {
                 Plan::Drawn => print::file_findings(cx, root, path, which, shown, scratch, out)?,
                 Plan::Section(key) => {
                     let Some(path) = path else { return Err(CliError::Text { what: "a file section's run has no file (engine_lines.rs `Sectioned`)" }) };
                     self.draw_section(cx, root, key, path, which, scratch, shown, out)?;
                 }
                 Plan::Stored { key, path, row, text, at } => {
-                    let stored = ids_of(self.ids, &row);
-                    let lengths_stand = stored.iter().zip(ids[at..at + stored.len()].iter()).all(|(&(was, _), now)| was == now.id);
+                    let stored = ids_of(self.ids, &row)?;
+                    let today = ids.get(at..).and_then(|tail| tail.get(..stored.len())).ok_or_else(|| print::section_key_missed(path))?;
+                    let lengths_stand = stored.iter().zip(today.iter()).all(|(&(was, _), now)| was == now.id);
                     if lengths_stand && row.gap == print::frame_gap(shown) && !read.contains(path) {
                         self.replay(key, path, row, text, shown, out)?;
                         continue;
@@ -2531,13 +2541,14 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
                     if !read.contains(path) {
                         print::place_listed(cx, root, prints, wanted, scratch, frame, &mut shown.listed[first..], |path, bytes| out.source(path, bytes), |at_path| at_path == Some(path))?;
                         read.insert(path);
-                        for (m, &(of, from, past)) in runs.iter().enumerate() {
+                        for (&plan, &(of, from, past)) in plans.iter().zip(runs.iter()) {
                             if of != Some(path) {
                                 continue;
                             }
-                            let Plan::Stored { row, at, .. } = plans[m] else { continue };
-                            by_place(&mut shown.listed[first + from..first + past]);
-                            take_lengths(&mut shown.listed[first + from..first + past], ids_of(self.ids, &row), &ids[at..], path)?;
+                            let Plan::Stored { row, at, .. } = plan else { continue };
+                            let listed = shown.listed.get_mut(first + from..first + past).ok_or_else(|| print::section_key_missed(path))?;
+                            by_place(listed);
+                            take_lengths(listed, ids_of(self.ids, &row)?, ids.get(at..).ok_or_else(|| print::section_key_missed(path))?, path)?;
                         }
                     }
                     self.draw_section(cx, root, key, path, which, scratch, shown, out)?;

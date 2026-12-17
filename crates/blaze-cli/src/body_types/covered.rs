@@ -719,13 +719,12 @@ impl<T> fmt::Display for Shown<'_, '_, T> {
 /// that agree on it say it once.
 pub(super) fn find_once<A: Allocator + Copy>(made: &mut Record<A>, rule: u16, range: (u32, u32), code: &str, prefix: &str, text: &str) {
     let said = made.findings.iter().any(|&(r, start, end, from, to)| {
-        let words = &made.messages[from..to];
+        let Some(words) = made.messages.get(from..to) else { return false };
         r == rule
             && (start, end) == range
-            && words.len() == code.len() + 1 + prefix.len() + text.len()
-            && words.starts_with(code.as_bytes())
-            && words[code.len() + 1..].starts_with(prefix.as_bytes())
-            && words.ends_with(text.as_bytes())
+            && words.strip_prefix(code.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"\x1f"))
+                .and_then(|rest| rest.strip_prefix(prefix.as_bytes())) == Some(text.as_bytes())
     });
     if !said {
         made.find(rule, range, &[code, "\x1f", prefix, text]);

@@ -750,7 +750,7 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
             // The sequential scheduler skips unusable edges. Ensure every
             // edge is needed to finish, so a skipped edge cannot yield success.
             let edges = deps_count.iter().try_fold(0u32, |sum, &degree| sum.checked_add(degree));
-            if edges != Some(edge_count) || !dependents_offsets.is_sorted() {
+            if edges != Some(edge_count) || !dependents_offsets.windows(2).all(|pair| matches!(pair, [a, b] if a <= b)) {
                 return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG inconsistent edges" });
             }
             return export_lto_run_dag_sequential(

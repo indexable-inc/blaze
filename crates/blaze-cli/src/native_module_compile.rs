@@ -454,7 +454,8 @@ fn encode_native_code_cache(
         return None;
     }
 
-    let mut out = std::vec::Vec::with_capacity(total);
+    let mut out = std::vec::Vec::new();
+    out.try_reserve_exact(total).ok()?;
     out.extend_from_slice(&NATIVE_CODE_CACHE_MAGIC);
     out.extend_from_slice(&u32::try_from(sorted_entries.len()).ok()?.to_le_bytes());
     out.extend_from_slice(&u32::try_from(sorted_pointers.len()).ok()?.to_le_bytes());
@@ -496,7 +497,12 @@ fn decode_native_code_cache(
         return None;
     }
     let mut pos = 16usize;
-    let mut entries: std::vec::Vec<(CodeKey, SharedEntryBytes)> = std::vec::Vec::with_capacity(entry_count);
+    let pointer_bytes = pointer_count.checked_mul(64)?;
+    if body.len().checked_sub(pos)?.checked_sub(pointer_bytes)? < entry_count.checked_mul(36)? {
+        return None;
+    }
+    let mut entries: std::vec::Vec<(CodeKey, SharedEntryBytes)> = std::vec::Vec::new();
+    entries.try_reserve_exact(entry_count).ok()?;
     for _ in 0..entry_count {
         let key_bytes: [u8; 32] = body.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
         if entries.last().map_or(false, |(prev, _)| prev.0.0 >= key_bytes) {
@@ -516,7 +522,11 @@ fn decode_native_code_cache(
         let arc = OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(payload, shared);
         entries.push((CodeKey(ContentId(key_bytes)), arc));
     }
-    let mut pointers: std::vec::Vec<(CodeKey, CodeKey)> = std::vec::Vec::with_capacity(pointer_count);
+    if body.len().checked_sub(pos)? != pointer_bytes {
+        return None;
+    }
+    let mut pointers: std::vec::Vec<(CodeKey, CodeKey)> = std::vec::Vec::new();
+    pointers.try_reserve_exact(pointer_count).ok()?;
     for _ in 0..pointer_count {
         let key_bytes: [u8; 32] = body.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
         if pointers.last().map_or(false, |(prev, _)| prev.0.0 >= key_bytes) {
@@ -612,7 +622,17 @@ fn native_code_hasher(
     let mut h = blaze_ids::Hasher::new(domain);
     h.id(producers_digest);
     for &idx in lang_crates {
-        h.id(&keys[idx].0);
+        match keys.get(idx) {
+            Some(key) => {
+                h.id(&key.0);
+            }
+            // Compilation rejects malformed provider lists before consulting
+            // the cache. Keep a missing provider distinct even in path probes.
+            None => {
+                h.part(b"missing native provider");
+                h.part(&u64::try_from(idx).unwrap_or(u64::MAX).to_le_bytes());
+            }
+        }
     }
     h
 }
@@ -1223,7 +1243,7 @@ fn decode_cached_dep_scope(
     let link_table = OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(take_slice(&mut pos)?, shared);
 
     let file_count = take_u32(&mut pos)?;
-    if file_count > MAX_NATIVE_CODE_CACHE_ENTRIES {
+    if file_count > MAX_NATIVE_CODE_CACHE_ENTRIES || file_count > body.len().checked_sub(pos)? / 8 {
         return None;
     }
     let mut files = OwnVec::with_capacity_in(file_count, shared);
@@ -1236,7 +1256,7 @@ fn decode_cached_dep_scope(
         ));
     }
     let exp_count = take_u32(&mut pos)?;
-    if exp_count > MAX_NATIVE_CODE_CACHE_ENTRIES {
+    if exp_count > MAX_NATIVE_CODE_CACHE_ENTRIES || exp_count > body.len().checked_sub(pos)? / 36 {
         return None;
     }
     let mut expansions = OwnVec::with_capacity_in(exp_count, shared);
@@ -1248,7 +1268,7 @@ fn decode_cached_dep_scope(
         expansions.push((LibKey(ContentId(key_bytes)), blaze_own::String::from_str_in(text, shared)));
     }
     let orig_count = take_u32(&mut pos)?;
-    if orig_count > MAX_NATIVE_CODE_CACHE_ENTRIES {
+    if orig_count > MAX_NATIVE_CODE_CACHE_ENTRIES || orig_count > body.len().checked_sub(pos)? / 36 {
         return None;
     }
     let mut origins = OwnVec::with_capacity_in(orig_count, shared);
@@ -3902,7 +3922,10 @@ fn ensure_proc_macro_unit(
             ReadSet::default(),
         )?;
         probes.verify_before_publish(cx, unit.name.as_str(), heap.alloc())?;
-        for (&pkg_id, digest) in &checkout_digests {
+        // Report the same first changed package regardless of hash-table order.
+        let mut pins: std::vec::Vec<_> = checkout_digests.iter().collect();
+        pins.sort_unstable_by_key(|(pkg, _)| pkg.0);
+        for (&pkg_id, digest) in pins {
             if path_pkg_files_digest(checkout, members, pkg_id)? != digest.as_str() {
                 return Err(SelfCompileError::StoreError(std::format!(
                     "checkout package {pkg_id:?} changed during compilation of proc-macro {}, refusing publication",
@@ -4813,7 +4836,8 @@ fn compute_native_unit_keys<'a>(
                             let dep_key = keys.get(dep_pos).copied().flatten().ok_or_else(|| {
                                 std::format!("missing or cyclic native dependency {} of {}", dep.unit.0, uid.0)
                             })?;
-                            all_deps_shareable &= shareable[dep_pos];
+                            all_deps_shareable &= *shareable.get(dep_pos)
+                                .ok_or_else(|| static_compile_err("missing native dependency sharing flag"))?;
                             dep_entries.push((dep.name.as_str(), dep_key.0.0));
                         }
                     }
@@ -4829,15 +4853,17 @@ fn compute_native_unit_keys<'a>(
                         && !is_member
                         && registry_sha256.is_some()
                         && all_deps_shareable;
-                    shareable[pos] = is_shareable_dep;
-                    keys[pos] = Some(CrateItemKey(ContentId::of("blaze native unit 2", key_buf.as_slice())));
-                    visited[pos] = 2;
+                    *shareable.get_mut(pos).ok_or_else(|| static_compile_err("missing native sharing flag"))? = is_shareable_dep;
+                    *keys.get_mut(pos).ok_or_else(|| static_compile_err("missing native key slot"))? =
+                        Some(CrateItemKey(ContentId::of("blaze native unit 2", key_buf.as_slice())));
+                    *visited.get_mut(pos).ok_or_else(|| static_compile_err("missing native visit slot"))? = 2;
                     continue;
                 }
-                if visited[pos] != 0 {
+                let visit = visited.get_mut(pos).ok_or_else(|| static_compile_err("missing native visit slot"))?;
+                if *visit != 0 {
                     continue;
                 }
-                visited[pos] = 1;
+                *visit = 1;
                 stack.push((pos, true));
                 for dep in u.deps.iter() {
                     let Some(&dep_pos) = unit_to_pos.get(&dep.unit) else { continue };
@@ -5011,7 +5037,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             (NativeArtifact::ProcMacro { shim, crate_key }, shim + 1)
         }
     };
-    let total_crates = tc_base + tc_crates.len();
+    let total_crates = tc_base.checked_add(tc_crates.len()).ok_or_else(|| static_compile_err("native crate count overflow"))?;
 
     let mut crates = with alloc = alloc { crate::guarded::Scratch::with_capacity(total_crates) };
     let mut origins: OwnVec<CrateOrigin<'a>, Bump<'a>> = OwnVec::with_capacity_in(total_crates, bump);
@@ -5228,7 +5254,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
             script: None,
         };
         with alloc = alloc { crates.push(input); }
-        origins.push(CrateOrigin::Toolchain { view: tc_packs[tc_idx], prefix: u.shown_from });
+        let view = *tc_packs.get(tc_idx).ok_or_else(|| static_compile_err("missing native toolchain pack"))?;
+        origins.push(CrateOrigin::Toolchain { view, prefix: u.shown_from });
         env_facts.push(Some(toolchain_env_facts(u.name, u.shown_from)));
         editions.push(u.edition);
     }
@@ -5383,7 +5410,10 @@ fn compile_unit_in<'a, 'tc: 'a>(
             Ok(())
         };
         for (krate, entry) in solved.iter().enumerate() {
-            let tc_pack = (krate >= tc_base).then(|| tc_packs[krate - tc_base]);
+            let tc_pack = match krate.checked_sub(tc_base) {
+                Some(idx) => Some(*tc_packs.get(idx).ok_or_else(|| static_compile_err("missing solved toolchain pack"))?),
+                None => None,
+            };
             kept_tc_packs.push(tc_pack);
             let is_pm = crates.get(krate).map_or(false, |c| c.implicit.proc_macro);
             kept_proc_macros.push(is_pm);
@@ -5556,28 +5586,34 @@ fn compile_unit_in<'a, 'tc: 'a>(
         let linked = blaze_ladder::front2::linked::Linked::closure(
             unit_order.len(), &[0], scope_alloc,
             |at, link| {
-                for &(_, dep) in crates[at].deps {
+                let krate = crates.get(at).ok_or_else(|| static_compile_err("missing native linked crate"))?;
+                for &(_, dep) in krate.deps {
                     if dep < unit_order.len() {
                         link(dep);
                     }
                 }
-                Ok::<(), core::convert::Infallible>(())
+                Ok::<(), SelfCompileError>(())
             },
-            |at| Ok(kept_proc_macros[at]),
-        )
-        .unwrap_or_else(|never| match never {})
+            |at| kept_proc_macros.get(at).copied().ok_or_else(|| static_compile_err("missing native proc-macro flag")),
+        )?
         .map_err(|why| std::format!("native lang providers: {why}"))?;
         for at in linked.crates() {
-            let items = items_record::ItemsRecord::from_verified(kept_items_proofs[at], alloc);
+            let proof = *kept_items_proofs.get(at).ok_or_else(|| static_compile_err("missing native item proof"))?;
+            let items = items_record::ItemsRecord::from_verified(proof, alloc);
             if items.langs() != 0 || items.may_write_incoherent() {
                 providers.push(at);
             }
         }
     }
     let providers: &'a [usize] = providers.into_bump_slice();
-    let toolchain_crates = &providers[..host_count];
-    let no_core = names_record::NamesRecord::open(kept_names_proofs[0]).crate_root().head().no_core;
-    let lang_crates = if no_core { &providers[host_count..] } else { providers };
+    let toolchain_crates = providers.get(..host_count).ok_or_else(|| static_compile_err("missing native host providers"))?;
+    let root_proof = *kept_names_proofs.first().ok_or_else(|| static_compile_err("missing native root names"))?;
+    let no_core = names_record::NamesRecord::open(root_proof).crate_root().head().no_core;
+    let lang_crates = if no_core {
+        providers.get(host_count..).ok_or_else(|| static_compile_err("missing native language providers"))?
+    } else {
+        providers
+    };
 
     let mut keys: OwnVec<CrateItemKey, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut crate_names: OwnVec<&'a str, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
@@ -5982,7 +6018,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
         let idx = crates.binary_search_by_key(&prefix, |&(p, _, _, _, _)| p).ok()?;
         // An ambiguous prefix cannot establish toolchain ownership.
         if crates.get(idx + 1).map_or(false, |r| r.0 == prefix)
-            || (idx > 0 && crates[idx - 1].0 == prefix)
+            || idx.checked_sub(1).and_then(|prev| crates.get(prev)).map_or(false, |r| r.0 == prefix)
         {
             return None;
         }
@@ -6170,7 +6206,7 @@ fn classify_entry_shard(
                 Some((_, true, false, slot)) => {
                     if slot == NO_SHAREABLE_SLOT {
                         self.overflowed_slots = true;
-                    } else if !self.touched_slots[..self.touched_len].contains(&slot) {
+                    } else if !self.touched_slots.iter().take(self.touched_len).any(|&seen| seen == slot) {
                         if let Some(dst) = self.touched_slots.get_mut(self.touched_len) {
                             *dst = slot;
                             self.touched_len += 1;
@@ -6299,7 +6335,7 @@ fn classify_entry_shard(
     if cls.touched_len == 0 {
         return Some(if carries_vtable || cls.contextual { CodeShard::Context } else { CodeShard::Toolchain });
     }
-    match ids.dominator_of_shareable_slots(&cls.touched_slots[..cls.touched_len]) {
+    match ids.dominator_of_shareable_slots(cls.touched_slots.get(..cls.touched_len)?) {
         Some(dom) => Some(CodeShard::Dep(dom)),
         None => Some(CodeShard::WaveOnly),
     }
@@ -6523,6 +6559,7 @@ impl ExportRunner for NativeExportRunner<'_> {
     where
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
+        crate::build::validate_splits(buf.len(), splits, results.len())?;
         let num_parts = splits.len().saturating_sub(1);
         let active = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if active <= 1 || num_parts <= 1 {
@@ -6546,6 +6583,7 @@ impl ExportRunner for NativeExportRunner<'_> {
             let res_len = w_end.saturating_sub(w_start);
             let (buf_head, buf_tail) = rest_buf.split_at_mut(byte_len);
             let (res_head, res_tail) = rest_res.split_at_mut(res_len);
+            // w_start < w_end <= num_parts == splits.len() - 1.
             let part_splits = &splits[w_start..=w_end];
             let base_part = w_start;
             handles.push(scope.may_overlap(
@@ -7060,7 +7098,7 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
         loop {
             let done = with_worker_frame_batch(worker_frame.as_mut(), |wf| {
                 let mut worker = None;
-                while self.step_chunk(cx, wf, &mut worker, row_frame.as_mut(), &mut local, &mut emit) {
+                while self.step_chunk(cx, wf, &mut worker, row_frame.as_mut(), &mut local, &mut emit)? {
                     if cx.check().is_err() {
                         return Err(SelfCompileError::TimedOut(blaze_own::String::from_str_in(
                             "native assemble worker cancelled or timed out",
@@ -7087,20 +7125,26 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
         mut row_frame: Option<&mut Frame>,
         local: &mut Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>,
         mut emit: impl FnMut(usize, NativeRowResult<'r>),
-    ) -> bool {
+    ) -> Result<bool, SelfCompileError> {
         let claim = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let (start, width) = if self.parallel.is_some() && claim < self.position_rows {
             (claim, 1)
         } else {
             let prefix = if self.parallel.is_some() { self.position_rows } else { 0 };
-            (prefix + (claim - prefix) * self.chunk_size, self.chunk_size)
+            (prefix.saturating_add((claim - prefix).saturating_mul(self.chunk_size)), self.chunk_size)
         };
         let end = start.saturating_add(width).min(self.inputs.len());
         for slot in start..end {
-            let idx = self.parallel.map_or(slot, |(order, _)| order[slot]);
+            let idx = match self.parallel {
+                Some((order, _)) => *order.get(slot)
+                    .ok_or_else(|| static_compile_err("missing native assembly dispatch slot"))?,
+                None => slot,
+            };
+            let input = self.inputs.get(idx)
+                .ok_or_else(|| static_compile_err("native assembly row out of range"))?;
             let mut assemble = |scratch: Alloc<'_>| {
                 assemble_one_native_row(
-                    &self.inputs[idx],
+                    input,
                     self.module_name,
                     self.tls_getter_sym,
                     self.tls_desc_sym,
@@ -7137,7 +7181,7 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
             };
             emit(idx, res);
         }
-        start < end
+        Ok(start < end)
     }
 }
 
@@ -7508,6 +7552,9 @@ fn emit_native_from_records<'a, 'p>(
     let mode = artifact.mode();
     let shared_front = wave.shared_front_for(mode);
 
+    if untrusted_count > keys.len() || toolchain_crates.iter().chain(lang_crates).any(|&idx| idx >= keys.len()) {
+        return Err(static_compile_err("native provider outside the crate key table"));
+    }
     let mut walk = Walk::new_in(heap_alloc);
     let ids = NativeToolchainBodyIds::new_with_config(
         &NativeBodyIdsConfig {
@@ -7764,7 +7811,8 @@ fn emit_native_from_records<'a, 'p>(
             let prefix = item_crate_prefix(tabled);
             match untrusted_prefixes.binary_search_by_key(&prefix, |&(p, _)| p) {
                 Ok(at) => {
-                    let (_, krate_idx) = untrusted_prefixes[at];
+                    let &(_, krate_idx) = untrusted_prefixes.get(at)
+                        .ok_or_else(|| static_compile_err("missing untrusted native crate prefix"))?;
                     Some(*crate_names.get(krate_idx).ok_or_else(|| {
                         std::format!("missing untrusted crate name at index {krate_idx} for native row {row}")
                     })?)
@@ -9548,7 +9596,7 @@ mod tests {
                         Some(&mut row_frames[w]),
                         &mut local_caches[w],
                         |idx, row| locals[w].push((idx, row)),
-                    );
+                    ).expect("valid native assembly dispatch");
                     if stepped {
                         progressed = true;
                     }

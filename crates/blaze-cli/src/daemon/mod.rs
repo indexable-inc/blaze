@@ -117,7 +117,8 @@ impl Endpoint {
         let build_id = current_exe_build_id(version)?;
         let mut hash = blaze_blake3::Hasher::new_derive_key("blazed socket v1");
         let id = hex(&hash.update(store_id.as_bytes()).update(build_id.as_bytes()).finalize());
-        let socket = run.join(format!("{}.sock", &id[..ID_LEN]));
+        let prefix = id.get(..ID_LEN).ok_or_else(|| io::Error::other("short daemon socket digest"))?;
+        let socket = run.join(format!("{prefix}.sock"));
         Ok(Self { socket, store, build_id, store_id })
     }
 }

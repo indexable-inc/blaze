@@ -204,7 +204,9 @@ impl<'f> Places<'f> {
         }
         // The later places' time where kept: what the `replays:` line reads the age from.
         let taken = newer.taken_wall_ns().or(older.taken_wall_ns());
-        Stored::encode_units(kept.chain(added()), taken, &mut bytes);
+        if !Stored::encode_units(kept.chain(added()), taken, &mut bytes) {
+            return Err("merged journal places exceed the 16-bit fields");
+        }
         // The helper's place is one moment with ITS side's checkout place (journal_sweep.rs
         // `Stored`'s `helper`): kept only from the side whose checkout place was kept, so the
         // pair is never split. A helper's place is kept only after a `taken`, so `taken` is
@@ -215,8 +217,12 @@ impl<'f> Places<'f> {
         Ok(Places { bytes })
     }
 
+    pub(crate) fn encoded(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub(crate) fn stored(&self) -> Stored<'_> {
-        Stored::of(&self.bytes).expect("places made by Stored::encode_units or copied whole are whole")
+        Stored::from_places(self)
     }
 }
 

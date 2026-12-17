@@ -3144,11 +3144,13 @@ fn scope_cells_of<'f>(
 /// (engine_member_rows.rs `FileHead::Head`, the part its row key reads), else none.
 fn held_entries_now(outlined: &[Outlined<'_>], deferral: Deferral, slot: Name) -> Option<ContentId> {
     let at = outlined.binary_search_by(|one| one.name.cmp(&slot)).ok()?;
-    let one = &outlined[at];
-    match (deferral, crate::engine_member_rows::FileHead::of(one)) {
-        (Deferral::ByText, _) => Some(one.outline_source),
-        (_, crate::engine_member_rows::FileHead::Head(_)) => Some(crate::engine_listing_record::entries_of(one)),
-        (_, crate::engine_member_rows::FileHead::Text(_) | crate::engine_member_rows::FileHead::NotOutlined) => None,
+    let one = outlined.get(at)?;
+    match deferral {
+        Deferral::ByText => Some(one.outline_source),
+        Deferral::Below | Deferral::NeverVisited => match crate::engine_member_rows::FileHead::of(one) {
+            crate::engine_member_rows::FileHead::Head(_) => Some(crate::engine_listing_record::entries_of(one)),
+            crate::engine_member_rows::FileHead::Text(_) | crate::engine_member_rows::FileHead::NotOutlined => None,
+        },
     }
 }
 
@@ -3280,7 +3282,7 @@ impl<'f> WorkspaceScopeSetup<'f> {
     }
 
     fn input_of(&self, ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, '_, '_>, at: usize) -> Option<Input> {
-        *self.inputs[at].get_or_init(|| ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(at))))
+        *self.inputs.get(at)?.get_or_init(|| ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(at))))
     }
 }
 
@@ -3682,7 +3684,7 @@ fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
     ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, '_, 'f, 'snap>,
     state: &mut GroupsStage1State<'f, 'r, 'h, 'snap>,
     visited: VisitedMember<'f, 'r, 'snap>,
-) {
+) -> Result<(), CliError> {
     use crate::engine_members_record as rec;
     let g = ctx.g;
     let VisitedMember {
@@ -3700,7 +3702,7 @@ fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
     if slot.again.is_none() {
         let mut held_slots = blaze_hash::HashSet::new_in(g);
         for &(file, at) in &files {
-            let one = &ctx.handles.outlined[at as usize];
+            let one = ctx.handles.outlined.get(at as usize).ok_or(CliError::Text { what: "held member outline missing" })?;
             held_slots.insert(one.name);
             with alloc = g { held_kept.push(rec::Held { file, slot: one.name, path: one.path.as_slice(), entries: crate::engine_listing_record::entries_of(one) }); }
         }
@@ -3783,12 +3785,12 @@ fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
         if !owed_files.is_empty() {
             let (why, reads) = refused.unwrap_or((RULE, empty));
             for &(_, outline_at) in owed_files.iter() {
-                let file_name = ctx.handles.outlined[outline_at as usize].name;
+                let file_name = ctx.handles.outlined.get(outline_at as usize).ok_or(CliError::Text { what: "owed member outline missing" })?.name;
                 state.member_files.push(FileClaim { file: file_name, unit: slot.unit, is: FileIs::Refused(why), reads });
             }
         }
         state.tally.parts.listing_ns = state.tally.parts.listing_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
-        return;
+        return Ok(());
     }
     let job_idx = state.jobs.len();
     let own_rank = ctx.plan_reach.and_then(|plan| plan.rank_of(slot.own_name));
@@ -3808,6 +3810,7 @@ fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
     if slot.again.is_none() {
         state.deferred_out.push(DeferredMemberOut::FromJob { job_idx, record });
     }
+    Ok(())
 }
 
 /// Visits one non-standing member in Stage 1: resolves reach, opens own records and env, scans
@@ -3973,7 +3976,7 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
             reach,
             member_mark,
         },
-    );
+    )?;
     Ok(Ok(()))
 }
 
@@ -4019,7 +4022,8 @@ fn groups_stage1_collect<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
                 let Some(&(member, unit)) = below.get(below_at) else { break };
                 below_at += 1;
                 let kept = ctx.stood_view.and_then(|view| view.member(u32::try_from(member).unwrap_or(u32::MAX)));
-                let rank = ctx.plan_reach.and_then(|reach| reach.rank_of(state.units[unit as usize].name));
+                let row = state.units.get(unit as usize).ok_or(CliError::Text { what: "deferred member has no unit" })?;
+                let rank = ctx.plan_reach.and_then(|reach| reach.rank_of(row.name));
                 let visit = ctx.deferral != Deferral::NeverVisited && kept.map_or(true, |kept| own_row_entered(kept, ctx.rows_index, rank));
                 if !visit {
                     state.tally.members_stood = state.tally.members_stood.saturating_add(1);
@@ -4076,7 +4080,7 @@ fn run_member_setup_stage2<'f, 'r, 'snap>(
     if worker_count <= 1 {
         let mut member_frame = Frame::with_reserve(SETUP_MEMBER_FRAME, bstd::mem::Tag::Infer)
             .map_err(|_| CliError::Text { what: "the frame of a member's setup could not be reserved (engine_bodies.rs `SETUP_MEMBER_FRAME`)" })?;
-        for (job_idx, job) in jobs.iter().enumerate() {
+        for (slot, job) in results.iter_mut().zip(jobs) {
             member_frame.reset();
             if member_frame.committed() > STRETCH_KEEP {
                 member_frame.trim(STRETCH_KEEP);
@@ -4085,7 +4089,7 @@ fn run_member_setup_stage2<'f, 'r, 'snap>(
                 Ok(out) => out,
                 Err(work::Panicked) => MemberJobOut::empty(MemberJobStatus::Panicked, ctx.heap.shared()),
             };
-            results[job_idx] = Some(out);
+            *slot = Some(out);
         }
     } else {
         let work_order = crate::engine_heads::ready_order(jobs.iter().map(|job| (job.owed_files.len() as u64, false)), g)?;
@@ -4823,7 +4827,9 @@ fn scope_by_need<'f, 'r>(
     let own = Crate { records: own_records, name: CrateGraph::name(list, at), package: list.shown_from(at), world_at: at };
     // The no_core bit is part of the shared own records. A deferred input row may differ
     // from a resolved row because a missing Names input cuts the resolved scope.
-    let slot = &scopes.rows[at][usize::from(defer_inputs)];
+    let slots = scopes.rows.get(at).ok_or(CliError::Text { what: "member scope row missing" })?;
+    let [resolved, deferred] = slots;
+    let slot = if defer_inputs { deferred } else { resolved };
     if let Some(&row) = slot.get() {
         return Ok(Ok(MadeScope::ByNeed { own, row }));
     }
@@ -5109,7 +5115,7 @@ struct Part {
 impl One<'_> {
     fn path<'o>(&self, outlined: &'o [Outlined<'_>]) -> &'o [u8] {
         // Checked when the coordinator creates this run entry.
-        &outlined[self.file as usize].path
+        outlined.get(self.file as usize).map_or(&[], |one| one.path.as_slice())
     }
 }
 
@@ -7095,9 +7101,10 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
         let mut to_open: [Option<&crate::front_load::Unopened>; 8] = [None; 8];
         let mut count = 0usize;
         // prepare sorts by group, so every active member is visited exactly once.
-        for entries in self.ones.chunk_by(|left, right| left.group == right.group) {
-            let group = usize::try_from(entries[0].group).ok().and_then(|at| found.groups.get(at)).ok_or(EngineCheckError::Unplaced {
-                body: entries[0].task.planned.name,
+        for entries in crate::adjacent_runs(&self.ones, |left, right| left.group == right.group) {
+            let first = entries.first().ok_or(CliError::Text { what: "empty member run during lang crate setup" })?;
+            let group = usize::try_from(first.group).ok().and_then(|at| found.groups.get(at)).ok_or(EngineCheckError::Unplaced {
+                body: first.task.planned.name,
                 what: "its member group is missing during lang crate setup",
             })?;
             let GroupCrates::ByNeed { rest, .. } = &group.crates else { continue };
@@ -8139,7 +8146,9 @@ impl<'f> BodiesStage<'f> {
                 }),
                 tiny_batch_max,
             );
-            runs.push(&ones[from..from + len]);
+            let batch = ones.get(from..).and_then(|tail| tail.get(..len)).filter(|batch| !batch.is_empty())
+                .ok_or(CliError::Text { what: "invalid body batch length" })?;
+            runs.push(batch);
             from += len;
         }
         self.runs = u32::try_from(runs.len()).unwrap_or(u32::MAX);
@@ -8180,7 +8189,7 @@ impl<'f> BodiesStage<'f> {
         let shared = runner.over(&view);
         if run_inline {
             // Exactly one run. Use the Ready driver's fixed-slice path without waking a pool.
-            let run = runs[0];
+            let run = *runs.first().ok_or(CliError::Text { what: "inline body run missing" })?;
             let mut out = Buffer::new_in(alloc);
             let mut ran = SVec::new_in(at_phase);
             let mut run_out = RunOut::new(at_phase);
@@ -8202,7 +8211,7 @@ impl<'f> BodiesStage<'f> {
         } else if !runs.is_empty() {
             let mut keyed = Vec::with_capacity_in(runs.len(), heap.alloc());
             for (at, &run) in runs.iter().enumerate() {
-                let first = &run[0];
+                let first = run.first().ok_or(CliError::Text { what: "empty body run" })?;
                 keyed.push(RunPriority {
                     group: first.group,
                     cost: run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum(),
@@ -8213,7 +8222,7 @@ impl<'f> BodiesStage<'f> {
             }
             let mut queues = RunQueues::new(&mut keyed, heap.alloc(), at_phase)?;
             if let Some(roots) = roots {
-                queues.start_demand(&runs, roots, checked_edges, heap.shared());
+                queues.start_demand(&runs, roots, checked_edges, heap.shared())?;
             }
             drop(keyed);
             let worker_count = workers.min(runs.len());
@@ -8259,7 +8268,8 @@ impl<'f> BodiesStage<'f> {
                 } else {
                     let taken = queues.cursor.load(Ordering::Acquire).min(queues.priority.len());
                     for &(_, at) in &queues.priority[taken..] {
-                        unpulled = unpulled.saturating_add(runs[at].len() as u64);
+                        let run = runs.get(at).ok_or(CliError::Text { what: "missing unclaimed body run" })?;
+                        unpulled = unpulled.saturating_add(run.len() as u64);
                     }
                 }
                 if unpulled > 0 {
@@ -8309,8 +8319,8 @@ impl<'f> BodiesStage<'f> {
         for (whole, &(first, end)) in wholes.iter().zip(slice_of.iter()) {
             group.clear();
             group.extend(slices_done.by_ref().take(end - first));
-            for (part, (_, ran, _)) in parts[first..end].iter().zip(group.iter()) {
-                let invalid = || EngineCheckError::Sliced { body: whole.task.planned.name, what: "invalid body slice bounds" };
+            let invalid = || EngineCheckError::Sliced { body: whole.task.planned.name, what: "invalid body slice bounds" };
+            for (part, (_, ran, _)) in parts.get(first..end).ok_or_else(invalid)?.iter().zip(group.iter()) {
                 let name = Name::new(Kind::BodyCheck, part.items.first().ok_or_else(invalid)?.0);
                 for one in ran.iter() {
                     times.push(name, one.ns);
@@ -9802,8 +9812,8 @@ impl<'a> FrozenScope<'a> {
     }
 
     #[inline]
-    fn target(&self, slot: u32) -> FrozenEntry {
-        FrozenEntry { slot, cell: self.targets[slot as usize].cell() }
+    fn target(&self, slot: u32) -> Option<FrozenEntry> {
+        Some(FrozenEntry { slot, cell: self.targets.get(slot as usize)?.cell() })
     }
 
     #[inline]
@@ -9833,7 +9843,7 @@ impl<'a> FrozenScope<'a> {
             TableRead::Signature { key } | TableRead::Text { key } => lookup(key.crate_prefix())?.names,
             TableRead::File { krate, .. } => lookup(krate)?.names,
         };
-        Some(self.target(slot))
+        self.target(slot)
     }
 
     #[inline]
@@ -10152,7 +10162,7 @@ impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
     #[inline]
     fn coarse_binding(&self, module: ItemKey, _ns: blaze_surface::Namespace, _name: &str) -> Option<CoarseRead> {
         let entry = self.lookup_frozen(module.crate_prefix())?;
-        Some(self.frozen.target(entry.names).coarse())
+        Some(self.frozen.target(entry.names)?.coarse())
     }
 
     // Cached slices must depend only on the stretch. Never consult or update a
@@ -10431,16 +10441,17 @@ impl<'p> BodyDemand<'p> {
     }
 
     fn admit(&mut self, run: (u32, usize)) {
-        if !core::mem::replace(&mut self.admitted[run.1], true) {
+        if let Some(false) = self.admitted.get_mut(run.1).map(|slot| core::mem::replace(slot, true)) {
             self.ready.push(run);
         }
     }
 
     fn discover(&mut self, key: blaze_typeck::ItemKey, priority: &[(u32, usize)]) {
         let mut link = self.by_item.remove(&key);
-        while let Some(slot) = link {
-            let (rank, prior) = self.aliases[slot];
-            self.admit(priority[rank]);
+        while let Some(&(rank, prior)) = link.and_then(|slot| self.aliases.get(slot)) {
+            if let Some(&run) = priority.get(rank) {
+                self.admit(run);
+            }
             link = prior;
         }
     }
@@ -10452,7 +10463,7 @@ impl<'p> BodyDemand<'p> {
         if self.next == self.ready.len() {
             while let Some(&run) = priority.get(self.residual) {
                 self.residual += 1;
-                if !self.admitted[run.1] {
+                if !*self.admitted.get(run.1)? {
                     self.admit(run);
                     break;
                 }
@@ -10478,17 +10489,18 @@ impl<'p> RunQueues<'p> {
         let order = crate::engine_heads::ready_order(runs.iter().map(|run| (run.cost, run.reachable)), g)?;
         let mut priority = SVec::with_capacity_in(runs.len(), alloc);
         for at in order {
-            let run = &runs[at];
+            let run = runs.get(at).ok_or(CliError::Text { what: "invalid body dispatch index" })?;
             priority.push((run.group, run.at));
         }
         Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)), demand: None })
     }
 
-    fn start_demand(&mut self, runs: &[&[One<'_>]], roots: &[Name], checked: Option<&CheckedEdges>, alloc: SharedAlloc<'static>) {
+    fn start_demand(&mut self, runs: &[&[One<'_>]], roots: &[Name], checked: Option<&CheckedEdges>, alloc: SharedAlloc<'static>) -> Result<(), CliError> {
         let mut demand = BodyDemand::new(runs.len(), alloc);
         let calls = checked.map(|set| set.pin());
         for (rank, &run) in self.priority.iter().enumerate() {
-            for one in runs[run.1] {
+            let batch = runs.get(run.1).copied().ok_or(CliError::Text { what: "missing body demand run" })?;
+            for one in batch {
                 if roots.binary_search(&one.task.planned.name).is_ok()
                     || calls.as_ref().map_or(false, |set| one.asked.iter().any(|key| set.contains(key)))
                 {
@@ -10500,6 +10512,7 @@ impl<'p> RunQueues<'p> {
             }
         }
         self.demand = Some(blaze_core::lock::Lock::new("engine.bodies.demand", demand));
+        Ok(())
     }
 
     /// A warm stretch can keep its scratch only if the next global run belongs to it.
@@ -10779,7 +10792,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
                 return;
             }
             let Some((_, at)) = queues.claim_priority() else { return };
-            let run = runs[at];
+            let Some(&run) = runs.get(at) else { return };
             let mut item = ItemDone::new(at, run.len(), clock, alloc, at_phase);
             refuse::<R>(run, why, None, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
             item.span.1 = crate::engine_times::ns(clock.now().since_start());
@@ -11089,14 +11102,16 @@ fn join_slices<'a, 'b, 'f>(
         let (mut ns, mut bytes, mut stretch) = (0u64, 0u64, InStretch::No);
         let mut stopped = None;
         for (at, (out, ran, run_out)) in slices.iter_mut().enumerate() {
-            ns = ns.saturating_add(ran[0].ns);
-            bytes = bytes.max(ran[0].bytes);
+            let first = ran.first().ok_or(EngineCheckError::Sliced { body: name, what: "missing slice result" })?;
+            ns = ns.saturating_add(first.ns);
+            bytes = bytes.max(first.bytes);
             if at == 0 {
-                stretch = ran[0].stretch;
+                stretch = first.stretch;
             }
             joined.scratch_most = joined.scratch_most.max(run_out.scratch_most);
             joined.frames.fold(run_out.frames);
-            raw_reads.extend_from_slice(&out.done[0].reads);
+            let done = out.done.first().ok_or(EngineCheckError::Sliced { body: name, what: "missing slice row" })?;
+            raw_reads.extend_from_slice(&done.reads);
             joined.locals.extend(run_out.locals.iter().map(|local| (0, local.1)));
             joined.mod_blooms.extend(run_out.mod_blooms.drain(..).map(|(cell, _, bloom)| (cell, name, bloom)));
             joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
@@ -11138,7 +11153,7 @@ fn join_slices<'a, 'b, 'f>(
             // A stopped slice has no complete masks. A partial mask from an earlier
             // slice could exclude a binding read in the stopped slice's prefix.
             joined.mod_blooms.clear();
-            let (out, _, run_out) = &mut slices[at];
+            let (out, _, run_out) = slices.get_mut(at).ok_or(EngineCheckError::Sliced { body: name, what: "missing stopped slice" })?;
             let Some(mut done) = out.done.pop() else {
                 return Err(EngineCheckError::Sliced { body: name, what: "its stopped slice filed no row" });
             };
@@ -11163,7 +11178,7 @@ fn join_slices<'a, 'b, 'f>(
         let mut seen_calls = blaze_own::BTreeSet::new_in(scratch);
         let (mut noted, mut types_short) = (false, false);
         for (out, _, run_out) in slices.iter() {
-            let done = &out.done[0];
+            let done = out.done.first().ok_or(EngineCheckError::Sliced { body: name, what: "missing joined slice row" })?;
             for out in run_out.outs.iter() {
                 whole.update(&out.0);
             }
@@ -11219,7 +11234,8 @@ fn join_slices<'a, 'b, 'f>(
             merged_semantic_deps.extend_from_slice(&run_out.slice_semantic_deps);
             let mut from = 0;
             for &(_, rule, at, end) in run_out.found.iter() {
-                found.push((at, rule, &run_out.messages[from..end]));
+                let message = run_out.messages.get(from..end).ok_or(EngineCheckError::Sliced { body: name, what: "invalid slice finding message bounds" })?;
+                found.push((at, rule, message));
                 from = end;
             }
         }
@@ -12165,8 +12181,7 @@ where
                         let written = one.place.written.get(at).copied().flatten();
                         for line in body.said.iter() {
                             if let SaidWhat::Type { .. } = line.what {
-                                if let Some(cut) = line.words.as_str().find(blaze_ladder::front2::MACRO_REFUSED) {
-                                    let cause = &line.words.as_str()[cut + blaze_ladder::front2::MACRO_REFUSED.len()..];
+                                if let Some((_, cause)) = line.words.as_str().split_once(blaze_ladder::front2::MACRO_REFUSED) {
                                     types_short = true;
                                     // Each call once, apart from the own causes: the cause is the
                                     // call's failure alone, said once (the miss's words before it only
@@ -12328,7 +12343,7 @@ where
             let mut data_reads = with alloc = w { Scratch::new() };
             let mut data_seen = with alloc = w { Scratch::new() };
             let mut data_unnamed = false;
-            for &(path, _, bytes) in &opened.sources.0.data.borrow()[data_at..] {
+            for &(path, _, bytes) in opened.sources.0.data.borrow().iter().skip(data_at) {
                 let read = data_read(shared.reads, path, bytes);
                 with alloc = w {
                     data_reads.push(read.id);
@@ -12353,7 +12368,7 @@ where
             // same call at item level (the call, the file read, the package), never an error.
             mem.allocating = "the body's left-package warnings";
             let package = group.crates.world_at(0).map(|at| group.list.shown_from(at));
-            for &(from, at, shape, call, path) in &opened.sources.0.left.borrow()[left_at..] {
+            for &(from, at, shape, call, path) in opened.sources.0.left.borrow().iter().skip(left_at) {
                 found.push(left_found((from, at, shape, call, path), package, one.place.item, item_text, sc));
                 findings = findings.saturating_add(1);
             }
@@ -12712,7 +12727,7 @@ where
                             // Each data read as the checked body's ([`data_read`]): a computed
                             // include's file followed too, so its `Given` task's first answer
                             // enters the refused body again; one no cell names refused by name.
-                            let data = log[data_at..].iter().map(|&(path, _, bytes)| {
+                            let data = log.iter().skip(data_at).map(|&(path, _, bytes)| {
                                 let read = data_read(shared.reads, path, bytes);
                                 match read.cell {
                                     DataCell::Planned => {}
@@ -13288,7 +13303,7 @@ impl EvalReads<'_> {
         if evaluated.tally().offered == index_reads {
             return Ok(());
         }
-        for &key in &keys[self.placed..] {
+        for &key in keys.iter().skip(self.placed) {
             if let Some(id) = EvalReadError::place(key, memo, records, subjects, frozen, fine_buckets, interface_own)? {
                 let owner = self.ids.get().1;
                 with alloc = owner { self.ids.push(id); }
@@ -13422,7 +13437,7 @@ fn row_of<'a, R: ?Sized + CellDigests>(mut wide: DistinctIds<'_>, held: &[CellId
     mem.work.cells += (wide.capacity() * (core::mem::size_of::<CellId>() + 1) + ids.capacity() * core::mem::size_of::<CellId>()) as u64;
     ids.extend(wide);
     ids.sort_unstable();
-    let room = if shared.plants.row_at_recorded { (mem.before as usize).max(ids.len()) } else { ids.len() };
+    let room = if shared.plants.row_at_recorded { usize::try_from(mem.before).unwrap_or(ids.len()).max(ids.len()) } else { ids.len() };
     mem.allocating = "the row's cell and content ID list";
     let mut row = SVec::with_capacity_in(room, alloc);
     row.extend(ids.iter().map(|id| (*id, shared.reads.cell(id))));
@@ -13752,8 +13767,11 @@ impl MemberSnapshot for CrateSnapshot<'_, '_, '_> {
         })?;
         let deps = self.scopes.dependencies(arena, self.group.crates.len(), |idx| {
             match &self.group.crates {
-                GroupCrates::Opened(all) => Ok(all[idx].records.exports_proof),
-                GroupCrates::ByNeed { rest, .. } => Ok(self.by_need.open(&rest[idx - 1])?.exports_proof),
+                GroupCrates::Opened(all) => Ok(all.get(idx).ok_or("held scope dependency missing")?.records.exports_proof),
+                GroupCrates::ByNeed { rest, .. } => {
+                    let dep = idx.checked_sub(1).and_then(|at| rest.get(at)).ok_or("held scope dependency missing")?;
+                    Ok(self.by_need.open(dep)?.exports_proof)
+                }
             }
         })?;
         Ok(ScopeInputs { files, deps })

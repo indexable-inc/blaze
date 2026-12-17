@@ -186,8 +186,12 @@ pub(crate) fn changed_at<'h>(
         if !followed.changed(at) {
             continue;
         }
-        let now = &followed.now.rows[at];
-        let was_absent = followed.was[at].0 & crate::sweep::ABSENT != 0;
+        let Some(now) = followed.now.rows.get(at) else {
+            // A stale journal index cannot prove the edit was confined to source files.
+            changed.push(Changed { kind: crate::sweep::LeafKind::Manifest, both: false });
+            continue;
+        };
+        let was_absent = followed.was.get(at).map_or(true, |was| was.0 & crate::sweep::ABSENT != 0);
         changed.push(Changed { kind: now.kind, both: !now.absent() && !was_absent });
     }
     if followed.layout_moved && changed.iter().all(|one| matches!(one.kind, crate::sweep::LeafKind::Slot)) {
@@ -639,8 +643,11 @@ fn changed_questions<'a>(
 ) -> impl Iterator<Item = (Name, ContentId)> + 'a {
     let count = dirty.map_or(followed.now.rows.len(), |ids| ids.len());
     (0..count).filter_map(move |i| {
-        let at = dirty.map_or(i, |ids| ids[i]);
-        let leaf = &followed.now.rows[at];
+        let at = match dirty {
+            Some(ids) => *ids.get(i)?,
+            None => i,
+        };
+        let leaf = followed.now.rows.get(at)?;
         let kind = crate::engine_script_reads::ReadKind::of_leaf(leaf.kind)?;
         followed.changed(at).then(|| (crate::engine_script_reads::cell_name(kind, followed.now.path(leaf)), leaf.id))
     })
@@ -822,7 +829,8 @@ pub(crate) fn moved_cells_masked(
 /// moved (a body added or removed). Linear merge when both slices are sorted by name (always true
 /// for outline records), falling back to a scan otherwise.
 pub(crate) fn keyed(old: &[Part], new: &[Part], into: &mut SVec<'_, (Name, Woken)>) {
-    if old.is_sorted_by_key(|p| p.name) && new.is_sorted_by_key(|p| p.name) {
+    let sorted = |parts: &[Part]| parts.windows(2).all(|w| matches!(w, [a, b] if a.name <= b.name));
+    if sorted(old) && sorted(new) {
         let mut old_it = old.iter().peekable();
         let mut new_it = new.iter().peekable();
         while let (Some(&o), Some(&n)) = (old_it.peek(), new_it.peek()) {

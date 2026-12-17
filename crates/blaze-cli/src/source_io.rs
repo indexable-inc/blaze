@@ -169,7 +169,11 @@ impl WorkspaceSourceLoader {
                     return Err(FsError { op: bstd::fs::FsOp::Read, path: native.root.name().clone(), kind: bstd::fs::FsKind::Moved { stated: len, read: got.bytes_read as u64 } });
                 }
                 let slot = native.pool.slot_slice(0).map_err(|error| bulk_fs_error(error, path.as_str()))?;
-                into.try_extend(&slot[..got.bytes_read]).map_err(|error| FsError { op: bstd::fs::FsOp::Read, path: native.root.name().clone(), kind: bstd::fs::FsKind::Stopped(error) })?;
+                let bytes = slot.get(..got.bytes_read).ok_or_else(|| FsError {
+                    op: bstd::fs::FsOp::Read, path: native.root.name().clone(),
+                    kind: bstd::fs::FsKind::Moved { stated: len, read: slot.len() as u64 },
+                })?;
+                into.try_extend(bytes).map_err(|error| FsError { op: bstd::fs::FsOp::Read, path: native.root.name().clone(), kind: bstd::fs::FsKind::Stopped(error) })?;
                 Ok(got.bytes_read)
             }
             LoaderBackend::Dir(root) => {

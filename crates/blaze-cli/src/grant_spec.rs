@@ -776,7 +776,7 @@ fn parse_net_target_strict(target: &str) -> Result<(&str, Option<u16>), GrantSpe
         });
     }
 
-    match target.find(':') {
+    match target.split_once(':') {
         None => {
             if !is_valid_host(target) {
                 return Err(GrantSpecError::InvalidValue {
@@ -787,10 +787,8 @@ fn parse_net_target_strict(target: &str) -> Result<(&str, Option<u16>), GrantSpe
             }
             Ok((target, None))
         }
-        Some(first) => {
-            if target.rfind(':') == Some(first) {
-                let host = &target[..first];
-                let port_s = &target[first + 1..];
+        Some((host, port_s)) => {
+            if !port_s.contains(':') {
                 if !is_valid_host(host) {
                     return Err(GrantSpecError::InvalidValue {
                         field: "net",
@@ -1019,8 +1017,8 @@ impl<'src, 'a> JsonParser<'src, 'a> {
     }
 
     #[inline]
-    fn rest(&self) -> &'src str {
-        &self.src[self.pos..]
+    fn rest(&self) -> Result<&'src str, GrantSpecError> {
+        self.src.get(self.pos..).ok_or_else(|| self.syntax("invalid JSON cursor"))
     }
 
     /// RFC 8259 §2 whitespace: space, tab, LF, CR only.
@@ -1398,10 +1396,10 @@ impl<'src, 'a> JsonParser<'src, 'a> {
     }
 
     fn parse_bool(&mut self) -> Result<bool, GrantSpecError> {
-        if self.rest().starts_with("true") {
+        if self.rest()?.starts_with("true") {
             self.pos += 4;
             Ok(true)
-        } else if self.rest().starts_with("false") {
+        } else if self.rest()?.starts_with("false") {
             self.pos += 5;
             Ok(false)
         } else {
@@ -1410,7 +1408,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
     }
 
     fn parse_null(&mut self) -> Result<(), GrantSpecError> {
-        if self.rest().starts_with("null") {
+        if self.rest()?.starts_with("null") {
             self.pos += 4;
             Ok(())
         } else {
@@ -1426,7 +1424,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
         while let Some(b) = self.peek() {
             match b {
                 b'"' => {
-                    let tail = &self.src[chunk_start..self.pos];
+                    let tail = self.src.get(chunk_start..self.pos).ok_or_else(|| self.syntax("invalid JSON string range"))?;
                     if out.0.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
                         return Err(GrantSpecError::LimitExceeded {
                             what: "JSON string length",
@@ -1440,7 +1438,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                     return Ok(out);
                 }
                 b'\\' => {
-                    let prefix = &self.src[chunk_start..self.pos];
+                    let prefix = self.src.get(chunk_start..self.pos).ok_or_else(|| self.syntax("invalid JSON string range"))?;
                     if out.0.len().saturating_add(prefix.len()) > MAX_STRING_BYTES {
                         return Err(GrantSpecError::LimitExceeded {
                             what: "JSON string length",
@@ -1492,7 +1490,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                 let first_offset = self.pos;
                 let hi = self.parse_hex4()?;
                 if (0xD800..=0xDBFF).contains(&hi) {
-                    if !self.rest().starts_with("\\u") {
+                    if !self.rest()?.starts_with("\\u") {
                         return Err(self.syntax_at(
                             first_offset,
                             "unpaired UTF-16 high surrogate in JSON string",
@@ -1626,7 +1624,8 @@ impl<'src, 'a> JsonParser<'src, 'a> {
             }
         }
 
-        Ok((&self.src[start..self.pos], is_negative, has_frac_or_exp))
+        let number = self.src.get(start..self.pos).ok_or_else(|| self.syntax("invalid JSON number range"))?;
+        Ok((number, is_negative, has_frac_or_exp))
     }
 
     /// Validates an arbitrary JSON value without allocating and returns its JSON type name

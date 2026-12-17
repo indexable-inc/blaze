@@ -207,7 +207,9 @@ pub(crate) fn compute_elided_proc_macros(
     reverse.resize_with(graph.units.len(), || blaze_own::Vec::new_in(scratch));
     for (at, unit) in graph.units.iter().enumerate() {
         for dep in unit.deps.iter() {
-            reverse[dep.unit.index()].push(at);
+            // A missing dependency prevents proving coverage for any candidate.
+            let Some(consumers) = reverse.get_mut(dep.unit.index()) else { return elided };
+            consumers.push(at);
         }
     }
     let mut declined = blaze_own::Vec::new_in(scratch);
@@ -221,9 +223,13 @@ pub(crate) fn compute_elided_proc_macros(
             continue;
         }
         visited.fill(false);
-        visited[at] = true;
+        let (Some(mark), Some(consumers)) = (visited.get_mut(at), reverse.get(at)) else {
+            elided.clear();
+            return elided;
+        };
+        *mark = true;
         pending.clear();
-        pending.extend_from_slice(&reverse[at]);
+        pending.extend_from_slice(consumers);
         let mut covered = true;
         let label = std::format!("{} {}", unit.name.as_str(), unit.version.as_str());
         let mut check_source = |text: &str, edition: Edition| {
@@ -231,14 +237,18 @@ pub(crate) fn compute_elided_proc_macros(
                 && matches!(check_sources_elision(&label, &[(text, edition)], scratch), ElisionVerdict::Elided { .. })
         };
         while let Some(consumer) = pending.pop() {
-            if core::mem::replace(&mut visited[consumer], true) {
+            let (Some(mark), Some(unit), Some(next)) = (visited.get_mut(consumer), graph.units.get(consumer), reverse.get(consumer)) else {
+                covered = false;
+                break;
+            };
+            if core::mem::replace(mark, true) {
                 continue;
             }
-            if !check_unit_sources(consumer, &graph.units[consumer], &mut check_source) {
+            if !check_unit_sources(consumer, unit, &mut check_source) {
                 covered = false;
                 break;
             }
-            pending.extend_from_slice(&reverse[consumer]);
+            pending.extend_from_slice(next);
         }
         if covered {
             elided.push(subject);

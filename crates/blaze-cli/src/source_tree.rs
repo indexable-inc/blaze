@@ -191,8 +191,11 @@ fn summarize_rust(
     let mut summary = ItemSummary::new();
     for i in 0..file.item_count() {
         if file.item_parent(u32::try_from(i).map_err(|_| parse(blaze_zir::ParseError::TooLarge))?).is_none() {
-            let key = (file.item_kind[i], view.item_name_text(i).to_owned());
-            summary.entry(key).or_default().push((view.item_sig_hash[i], view.item_body_hash[i]));
+            let kind = file.item_kind.get(i).ok_or_else(|| parse(blaze_zir::ParseError::TooLarge))?;
+            let sig = view.item_sig_hash.get(i).ok_or_else(|| parse(blaze_zir::ParseError::TooLarge))?;
+            let body = view.item_body_hash.get(i).ok_or_else(|| parse(blaze_zir::ParseError::TooLarge))?;
+            let key = (*kind, view.item_name_text(i).to_owned());
+            summary.entry(key).or_default().push((*sig, *body));
         }
     }
     for fingerprints in summary.values_mut() {
@@ -478,7 +481,9 @@ fn expand_pack_links(
             return Err(format!("missing Git symlink target {target} at {alias}"));
         }
         for child in children {
-            let path = join_rel(&alias, &child[prefix.len()..]);
+            let suffix = child.strip_prefix(prefix.as_str())
+                .ok_or_else(|| format!("Git symlink child {child} outside {target} at {alias}"))?;
+            let path = join_rel(&alias, suffix);
             if path.len() > usize::from(limits.most_path)
                 || path.matches('/').count() > usize::from(limits.most_depth)
                 || files.len() + aliases.len() + pending.len() >= limits.most_files as usize

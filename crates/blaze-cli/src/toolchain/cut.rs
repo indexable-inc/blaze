@@ -1054,12 +1054,12 @@ fn cut_target<'f>(
             .map_err(|_| CutError::new(String::from("unit count overflows u32")))?;
         let mut index = vec![None; graph.units.len()];
         let mut kept: u32 = 0;
-        for (at, u) in graph.units.iter().enumerate() {
+        for (slot, u) in index.iter_mut().zip(graph.units.iter()) {
             if kind_of(&u.kind).is_some() {
                 let target_idx = base
                     .checked_add(kept)
                     .ok_or_else(|| CutError::new(String::from("unit index overflows u32")))?;
-                index[at] = Some(target_idx);
+                *slot = Some(target_idx);
                 kept = kept
                     .checked_add(1)
                     .ok_or_else(|| CutError::new(String::from("kept unit count overflows u32")))?;
@@ -1269,6 +1269,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
 
     let mut opened: BTreeMap<CrateKey, PackView<'_>> = BTreeMap::new();
     for (t, (triple, units)) in cut.iter_mut().enumerate() {
+        let atoms = target_cfgs.get(t).ok_or_else(|| CutError::new(format!("{triple}: missing target cfg")))?;
         let find_role = |role: Role| -> Result<u32, CutError> {
             for (at, u) in units.iter().enumerate() {
                 if u.kind == UnitKind::Lib && !u.for_host {
@@ -1307,7 +1308,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
                 format!("{}/{}", row.dir, u.root)
             };
             let mut cfg: Vec<(&str, Option<&str>)> =
-                target_cfgs[t].iter().map(|(n, v)| (n.as_str(), v.as_deref())).collect();
+                atoms.iter().map(|(n, v)| (n.as_str(), v.as_deref())).collect();
             cfg.extend(u.features.iter().map(|f| ("feature", Some(f.as_str()))));
             let file = |p: &str| match view.read_str_slice(p, frame_ref) {
                 Ok(text) => text,
@@ -1329,7 +1330,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
         let deps: Vec<Vec<u32>> = units.iter().map(|u| u.deps.iter().map(|(_, d)| *d).collect()).collect();
         let slices: Vec<&[u32]> = deps.iter().map(Vec::as_slice).collect();
         if let Some(at) = first_in_cycle(&slices, alloc).map_err(|e| CutError::new(format!("{e}")))? {
-            let key = units[at].krate;
+            let key = units.get(at).ok_or_else(|| CutError::new(format!("{triple}: invalid cycle index {at}")))?.krate;
             let row = facts
                 .get(&key)
                 .ok_or_else(|| CutError::new(format!("missing facts for {key:?}")))?;
@@ -1353,7 +1354,7 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
     let mut targets_units: Vec<Vec<UnitIn<'_>>> = Vec::with_capacity(cut.len());
     for ((_, units), (features, deps)) in cut.iter().zip(&unit_rows) {
         let mut target_units = Vec::with_capacity(units.len());
-        for (at, u) in units.iter().enumerate() {
+        for ((u, features), deps) in units.iter().zip(features).zip(deps) {
             let sysroot = u
                 .sysroot
                 .ok_or_else(|| CutError::new(String::from("unit missing computed implicit sysroot")))?;
@@ -1362,8 +1363,8 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
                 kind: u.kind,
                 for_host: u.for_host,
                 root: u.root.as_str(),
-                features: features[at].as_slice(),
-                deps: deps[at].as_slice(),
+                features: features.as_slice(),
+                deps: deps.as_slice(),
                 sysroot,
             });
         }

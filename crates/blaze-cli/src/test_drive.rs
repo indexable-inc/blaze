@@ -4804,12 +4804,13 @@ fn drain_pipes(cx: &Cx, pipes: &mut [Option<OutPipe>; 2], output: &mut Output<'_
             let Some(pipe) = slot.as_ref() else { break };
             match pipe.read(&mut chunk, by).map_err(OneError::Pipe)? {
                 Piped::Bytes(n) => {
+                    let bytes = chunk.get(..n).ok_or(OneError::CaptureBounds)?;
                     active = true;
                     if stream == 1 {
-                        output.stderr.push(&chunk[..n]);
-                        stderr.push(cx, &chunk[..n])?;
+                        output.stderr.push(bytes);
+                        stderr.push(cx, bytes)?;
                     } else {
-                        output.push(&chunk[..n]);
+                        output.push(bytes);
                     }
                 }
                 Piped::Closed => {

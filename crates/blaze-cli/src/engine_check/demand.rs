@@ -274,8 +274,8 @@ pub(super) fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a s
                 end += 1;
             }
             if let Some(inner) = lit.get(inner_start..end).filter(|_| end < bytes.len()) {
-                let (arg_part, spec_part) = match inner.find(':') {
-                    Some(colon) => (&inner[..colon], Some(&inner[colon + 1..])),
+                let (arg_part, spec_part) = match inner.split_once(':') {
+                    Some((arg, spec)) => (arg, Some(spec)),
                     None => (inner, None),
                 };
                 // Format captures spell raw identifiers without their r# prefix.
@@ -400,7 +400,7 @@ pub(super) struct ParsedImplHeader<'a> {
 
 #[inline]
 fn is_arrow_gt(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
-    at > 0 && matches!(tokens[at - 1].0, blaze_lex::TokenKind::Minus | blaze_lex::TokenKind::Eq)
+    matches!(at.checked_sub(1).and_then(|i| tokens.get(i)), Some((blaze_lex::TokenKind::Minus | blaze_lex::TokenKind::Eq, _)))
 }
 
 #[inline]
@@ -519,8 +519,7 @@ pub(super) fn parse_impl_header<'a>(
     let trait_name = for_at.and_then(|for_idx| {
         let mut d = 0u32;
         let mut last = None;
-        for at in head_start..for_idx {
-            let (kind, word) = slice[at];
+        for (at, &(kind, word)) in slice.iter().enumerate().take(for_idx).skip(head_start) {
             if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
                 d += 1;
             } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
@@ -528,7 +527,7 @@ pub(super) fn parse_impl_header<'a>(
             } else if matches!(kind, TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace) {
                 d = d.saturating_sub(1);
             } else if kind == TokenKind::Colon && d == 0 {
-                explicit_foreign = !matches!(slice[head_start].1, "crate" | "self" | "super");
+                explicit_foreign = !matches!(slice.get(head_start), Some((_, "crate" | "self" | "super")));
             } else if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) && d == 0 {
                 last = Some(blaze_scope::task::unraw(word));
             }
@@ -549,8 +548,7 @@ pub(super) fn parse_impl_header<'a>(
     if let Some(for_idx) = for_at {
         // Collect concrete type arguments inside trait `<...>` (never module prefixes like `std::fmt`).
         let mut d = 0u32;
-        for at in head_start..for_idx {
-            let (kind, word) = slice[at];
+        for (at, &(kind, word)) in slice.iter().enumerate().take(for_idx).skip(head_start) {
             if matches!(kind, TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace) {
                 d += 1;
             } else if kind == TokenKind::Gt && !is_arrow_gt(slice, at) {
@@ -561,17 +559,11 @@ pub(super) fn parse_impl_header<'a>(
                 push_type_ident(at, word);
             }
         }
-        // Collect concrete type identifiers in the `Self` type (`for_idx + 1 .. head_end`).
-        for at in (for_idx + 1)..head_end {
-            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
-                push_type_ident(at, slice[at].1);
-            }
-        }
-    } else {
-        for at in head_start..head_end {
-            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
-                push_type_ident(at, slice[at].1);
-            }
+    }
+    let self_start = for_at.map_or(head_start, |at| at + 1);
+    for (at, &(kind, word)) in slice.iter().enumerate().take(head_end).skip(self_start) {
+        if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) {
+            push_type_ident(at, word);
         }
     }
     uncertain |= for_at.is_some() && trait_name.is_none();
@@ -641,8 +633,15 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
             let item_idx = ItemIndex(index);
             let item = entry.item;
             let unraw = blaze_scope::task::unraw(entry.name);
-            let parent = item.parent.map(|p| base_node + p.at());
-            let end_node = base_node + item.end.at();
+            let parent = match item.parent {
+                Some(p) => {
+                    let id = base_node.checked_add(p.at())?;
+                    if id >= nodes.len() { return None; }
+                    Some(id)
+                }
+                None => None,
+            };
+            let end_node = base_node.checked_add(item.end.at())?;
             let base_body_name = if !file.body_parts.is_empty()
                 && (crate::work::checked_body_view(file.view, &item).is_some()
                     || crate::work::expansion_entry_view(file.view, &item, file.text))
@@ -767,8 +766,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::with_capacity_in(use_aliases.len() + 1, frame);
     let mut alias_seen = blaze_own::BTreeSet::new_in(frame);
     for &node_id in impl_nodes.iter() {
-        let node = &nodes[node_id];
-        let file = &files[node.file_idx];
+        let node = nodes.get(node_id)?;
+        let file = files.get(node.file_idx)?;
         let sig_slice = node.item.in_file(node.item.signature).get(file.text)?;
         header_types.clear();
         let parsed = parse_impl_header(sig_slice, &mut header_types, frame);
@@ -831,16 +830,17 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
 
     // Each side becomes ready at most once. An impl with no concrete local
     // type (including a blanket impl) has no type event to wait for.
-    let activate_impl = |info: &ImplInfo, visited: &mut [bool], wave: &mut blaze_own::Vec<usize, &'f Frame>| {
+    let activate_impl = |info: &ImplInfo, visited: &mut [bool], wave: &mut blaze_own::Vec<usize, &'f Frame>| -> Option<()> {
         if info.trait_ready && info.type_ready {
             let id = info.node_id;
             seed_node(id, visited, wave);
-            for child in (id + 1)..nodes[id].end_node.min(nodes.len()) {
+            for child in (id + 1)..nodes.get(id)?.end_node.min(nodes.len()) {
                 if nodes[child].base_body_name.is_some() || nodes[child].item.kind() == ItemKind::TypeAlias {
                     seed_node(child, visited, wave);
                 }
             }
         }
+        Some(())
     };
 
     let mut entry_items = blaze_own::Vec::from_slice_in(entry_items, frame);
@@ -848,7 +848,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     let mut entry_file_has_bodies = false;
     let mut entry_fn_seeded = false;
     for (node_id, node) in nodes.iter().enumerate() {
-        let file = &files[node.file_idx];
+        let file = files.get(node.file_idx)?;
         let is_entry_file = file.name == entry_file_name || file.path == entry_root;
         if is_entry_file && node.base_body_name.is_some() {
             entry_file_has_bodies = true;
@@ -897,7 +897,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     }
 
     for info in &impl_infos {
-        activate_impl(info, visited_nodes.as_mut_slice(), &mut frontier);
+        activate_impl(info, visited_nodes.as_mut_slice(), &mut frontier)?;
     }
 
     if frontier.is_empty() && entry_file_has_bodies {
@@ -905,7 +905,11 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     }
 
     let mut root_bases = blaze_own::Vec::new_in(frame);
-    root_bases.extend(frontier.iter().filter_map(|&id| nodes[id].base_body_name));
+    for &id in &frontier {
+        if let Some(name) = nodes.get(id)?.base_body_name {
+            root_bases.push(name);
+        }
+    }
     root_bases.sort_unstable();
     root_bases.dedup();
 
@@ -915,8 +919,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         pending_idents.clear();
 
         for &node_id in frontier.iter() {
-            let node = &nodes[node_id];
-            let file = &files[node.file_idx];
+            let node = nodes.get(node_id)?;
+            let file = files.get(node.file_idx)?;
 
             if let Some(parent_id) = node.parent.filter(|&id| {
                 matches!(nodes[id].item.kind(), ItemKind::Impl | ItemKind::Trait)
@@ -968,10 +972,10 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                     seed_node(target, visited_nodes.as_mut_slice(), &mut next_frontier);
                 }
                 for &(_, idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), ident) {
-                    let info = &mut impl_infos[idx];
+                    let info = impl_infos.get_mut(idx)?;
                     if !info.trait_ready {
                         info.trait_ready = true;
-                        activate_impl(info, visited_nodes.as_mut_slice(), &mut next_frontier);
+                        activate_impl(info, visited_nodes.as_mut_slice(), &mut next_frontier)?;
                     }
                 }
                 if defined_types.contains(ident) {
@@ -991,10 +995,10 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
             }
             if let Some(indices) = impls_by_type.get(name) {
                 for &idx in indices {
-                    let info = &mut impl_infos[idx];
+                    let info = impl_infos.get_mut(idx)?;
                     if !info.type_ready {
                         info.type_ready = true;
-                        activate_impl(info, visited_nodes.as_mut_slice(), &mut next_frontier);
+                        activate_impl(info, visited_nodes.as_mut_slice(), &mut next_frontier)?;
                     }
                 }
             }
@@ -1005,8 +1009,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
 
     // Step D: Collect sorted base `Kind::BodyCheck` names for every reached body-bearing node.
     let mut reachable_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
-    for (node_id, node) in nodes.iter().enumerate() {
-        if let Some(base_name) = node.base_body_name.filter(|_| visited_nodes[node_id]) {
+    for (node, &visited) in nodes.iter().zip(visited_nodes.iter()) {
+        if let Some(base_name) = node.base_body_name.filter(|_| visited) {
             reachable_bases.push(base_name);
         }
     }

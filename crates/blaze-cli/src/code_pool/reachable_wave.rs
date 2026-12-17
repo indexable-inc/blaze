@@ -384,7 +384,10 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
 
     pub(crate) fn started(&mut self, worker: JitWorkerId) {
         if !self.cancelled {
-            self.workers[worker.0 as usize].busy = true;
+            let Some(slot) = self.workers.as_mut_slice().get_mut(worker.0 as usize) else {
+                return self.cancel();
+            };
+            slot.busy = true;
         }
     }
 
@@ -392,7 +395,10 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
         if self.cancelled {
             return;
         }
-        self.workers[worker.0 as usize].busy = false;
+        let Some(slot) = self.workers.as_mut_slice().get_mut(worker.0 as usize) else {
+            return self.cancel();
+        };
+        slot.busy = false;
         self.finish_speculative(symbol, ok);
     }
 
@@ -433,14 +439,18 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
     }
 
     pub(crate) fn pause(&mut self, parent: Key, depth: u8, tail: Tail) {
-        assert!(self.tail.is_none());
+        if self.tail.is_some() {
+            return self.cancel();
+        }
         self.tail = Some((parent, depth, tail));
     }
 
     pub(crate) fn take_tail(&mut self, parent: Key, depth: u8) -> Option<Tail> {
-        let (symbol, level, tail) = self.tail.take()?;
-        assert_eq!((symbol, level), (parent, depth));
-        Some(tail)
+        let &(symbol, level, _) = self.tail.as_ref()?;
+        if (symbol, level) != (parent, depth) {
+            return None;
+        }
+        self.tail.take().map(|(_, _, tail)| tail)
     }
 
     pub(crate) fn next_parent(&mut self, limit: usize) -> Option<(Key, u8)> {
@@ -448,16 +458,15 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
             return None;
         }
         if let Some((symbol, depth, _)) = &self.tail {
-            if self.items.0.get(symbol).expect("paused parent").spec_depth == *depth {
-                return Some((*symbol, *depth + 1));
+            if self.items.0.get(symbol).is_some_and(|item| item.spec_depth == *depth) {
+                return Some((*symbol, depth.checked_add(1)?));
             }
             // Promotion queued a shallower pass with a fresh fanout budget.
             self.tail = None;
         }
         while let Some((symbol, depth)) = self.parents.0.pop_front() {
-            let item = self.items.0.get(&symbol).expect("ready parent");
-            if item.spec_depth == depth {
-                return Some((symbol, depth + 1));
+            if self.items.0.get(&symbol).is_some_and(|item| item.spec_depth == depth) {
+                return Some((symbol, depth.checked_add(1)?));
             }
         }
         None
@@ -465,7 +474,8 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
 
     fn home(&self, location: Locality, workers: u32) -> JitWorkerId {
         let hash = FixedState.hash_one((location.krate, location.module));
-        JitWorkerId((hash % u64::from(workers)) as u32)
+        // Remainder is strictly below the u32 worker count.
+        JitWorkerId((hash % u64::from(workers.max(1))) as u32)
     }
 
     // One coordinator owns all deques. No worker waits on a peer or holds
@@ -489,15 +499,19 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
         while let Some(&(depth, first, _)) = rows.first() {
             let owner = self.home(first, workers);
             let mut cluster = Cluster::default();
-            for &(level, location, key) in rows.iter().take(width) {
+            for (slot, &(level, location, key)) in cluster.keys.iter_mut().zip(rows.iter().take(width)) {
                 if (level, location.krate, location.module) != (depth, first.krate, first.module) {
                     break;
                 }
-                cluster.keys[cluster.len] = key;
+                *slot = key;
                 cluster.len += 1;
             }
-            rows = &rows[cluster.len..];
-            with alloc = alloc { self.workers[owner.0 as usize].local.0.push_back(cluster); }
+            let Some(rest) = rows.get(cluster.len..) else { return self.cancel() };
+            rows = rest;
+            let Some(slot) = self.workers.as_mut_slice().get_mut(owner.0 as usize) else {
+                return self.cancel();
+            };
+            with alloc = alloc { slot.local.0.push_back(cluster); }
         }
         self.staged.clear();
     }
@@ -516,16 +530,16 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
                     // already claimed a stale key at the back.
                     let peer = self.workers.iter_mut().find(|peer| peer.busy && peer.has_tail())?;
                     peer.active.len -= 1;
-                    let key = peer.active.keys[peer.active.len];
+                    let key = *peer.active.keys.get(peer.active.len)?;
                     if self.claim(key) {
                         return Some(key);
                     }
                     continue;
                 };
-                self.workers[index].active = cluster;
+                self.workers.as_mut_slice().get_mut(index)?.active = cluster;
             }
-            let active = &mut self.workers[index].active;
-            let key = active.keys[active.cursor];
+            let active = &mut self.workers.as_mut_slice().get_mut(index)?.active;
+            let key = *active.keys.get(active.cursor)?;
             active.cursor += 1;
             if self.claim(key) {
                 return Some(key);
@@ -558,7 +572,10 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
                 if self.queued == 0 || sched.compile_idle_count() <= reserve {
                     return Ok(());
                 }
-                let slot = &self.workers[id as usize];
+                let Some(slot) = self.workers.as_slice().get(id as usize) else {
+                    self.cancel();
+                    return Ok(());
+                };
                 if slot.busy || (pass == 0 && !slot.has_tail()) || (pass == 1 && slot.local.0.is_empty()) {
                     continue;
                 }
@@ -567,7 +584,10 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
                 let symbol = Symbol(key);
                 // Staging excludes blocked probes. A later demand must have
                 // claimed the queued item before the scheduler can own it.
-                assert!(!sched.is_compile_active(run, symbol), "wave claimed a scheduler-owned symbol {symbol:?}");
+                if sched.is_compile_active(run, symbol) {
+                    self.promote(key);
+                    continue;
+                }
                 if let Err(why) = sched.step_with_affinity(
                     JitEvent::EnqueueSpeculative { run, symbol, weight: 0, now },
                     Some(u64::from(id)),

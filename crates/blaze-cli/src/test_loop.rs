@@ -597,7 +597,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         by_id.sort_unstable();
         for pair in by_id.windows(2) {
             if pair[0].0 == pair[1].0 {
-                return Err(LoopError::TwoIds { suite: owners[pair[0].1 as usize], test: pair[0].0 });
+                let (test, row) = pair[0];
+                let suite = *owners.get(row as usize).ok_or(LoopError::UnknownTest { test })?;
+                return Err(LoopError::TwoIds { suite, test });
             }
         }
         let mut config = self.config.plan;
@@ -1051,7 +1053,8 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             // even a suite with only abandoned passes gets a replacement head.
             let mut decided = with alloc = self.alloc {
                 let mut ids = Scratch::new();
-                ids.extend_from_iter(self.entries[current.first_entry..].iter().map(|entry| entry.test));
+                let entries = self.entries.get(current.first_entry..).ok_or(LoopError::SummaryShape)?;
+                ids.extend_from_iter(entries.iter().map(|entry| entry.test));
                 ids.extend_from_iter(current.changes.iter().map(|change| change.test));
                 ids
             };
@@ -1073,7 +1076,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 changes
             };
             changes.sort_unstable_by_key(|(suite, change)| (*suite, change.test));
-            for group in changes.chunk_by(|a, b| a.0 == b.0) {
+            for group in crate::adjacent_runs(changes.as_slice(), |a, b| a.0 == b.0) {
                 let Some(&(owner, _)) = group.first() else { continue };
                 current.suite = owner;
                 current.head = current.head_of(owner);
@@ -1345,7 +1348,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 }
                 rows.sort_unstable();
                 let mut causes = Scratch::new();
-                for group in rows.chunk_by(|a, b| a.0 == b.0) {
+                for group in crate::adjacent_runs(rows.as_slice(), |a, b| a.0 == b.0) {
                     let Some(&(cause, _)) = group.first() else { continue };
                     causes.push((group.len(), cause, group));
                 }
@@ -1647,7 +1650,11 @@ fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut 
                 (None, None) => break,
             };
             match (change.and_then(|change| change.asks), row) {
-                (Some((from, len)), _) => all.extend_from_slice(&current.pool[from..from + len]),
+                (Some((from, len)), _) => {
+                    let asks = current.pool.get(from..).and_then(|tail| tail.get(..len))
+                        .ok_or(LoopError::UnknownTest { test })?;
+                    all.extend_from_slice(asks);
+                }
                 (None, Some(row)) => {
                     for ask in current.head.asks(row) {
                         all.push(ask);
@@ -1661,7 +1668,7 @@ fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut 
         let mut rows = Scratch::with_capacity(spec.len());
         let mut pairs = Scratch::with_capacity(all.len());
         for (test, last, micros, start, len) in spec.iter().copied() {
-            let asks = &all[start..start + len];
+            let asks = all.get(start..).and_then(|tail| tail.get(..len)).ok_or(LoopError::UnknownTest { test })?;
             rows.push(HeadRow { test, last, micros, asks });
             for ask in asks {
                 pairs.push((*ask, test));

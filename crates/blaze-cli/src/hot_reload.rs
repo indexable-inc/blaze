@@ -187,19 +187,24 @@ pub(crate) fn inspect_source_functions(
 
     let mut out = Covariant::new(Vec::new(), alloc);
     for i in 0..file.item_count() {
-        if file.item_kind[i] != ItemKind::Fn as u8 {
+        let missing_column = || HotReloadError::Syntax {
+            path: path.to_path_buf(), line: 1, diagnostic: "incomplete function fingerprint columns".into(),
+        };
+        if *file.item_kind.get(i).ok_or_else(missing_column)? != ItemKind::Fn as u8 {
             continue;
         }
         let name = view.item_name_text(i);
         if name.is_empty() {
             continue;
         }
+        let sig_hash = FnSigHash(*view.item_sig_hash.get(i).ok_or_else(missing_column)?);
+        let body_hash = *view.item_body_hash.get(i).ok_or_else(missing_column)?;
         with alloc = alloc {
             out.push(ParsedFnSnapshot {
                 key: view.item_identity_key(i).0,
                 name: Covariant::new(String::from_str(name), alloc),
-                sig_hash: FnSigHash(view.item_sig_hash[i]),
-                body_hash: view.item_body_hash[i],
+                sig_hash,
+                body_hash,
             });
         }
     }
@@ -445,7 +450,11 @@ impl LiveReloadSession {
             if n == 0 {
                 break;
             }
-            for &ev in &raw[..n] {
+            let Some(events) = raw.get(..n) else {
+                self.watch_lost = true;
+                return Err(HotReloadError::WatchCoverage { what: "watch event count exceeds its buffer" });
+            };
+            for &ev in events {
                 if ev.needs_rearm {
                     self.rearm_token(ev.token);
                 }
@@ -469,8 +478,12 @@ impl LiveReloadSession {
         if count == 0 {
             return Ok(None);
         }
-        let mut paths = std::vec::Vec::with_capacity(count);
-        for item in &changed[..count] {
+        let Some(ready) = changed.get(..count) else {
+            self.watch_lost = true;
+            return Err(HotReloadError::WatchCoverage { what: "debounced event count exceeds its buffer" });
+        };
+        let mut paths = std::vec::Vec::with_capacity(ready.len());
+        for item in ready {
             if let Some(p) = self.path_of(item.token) {
                 if p.extension().and_then(|e| e.to_str()) == Some("rs") {
                     paths.push(p.to_path_buf());
@@ -706,7 +719,8 @@ impl LiveReloadSession {
             return Ok(DiffOutcome::Deferred);
         }
         let mut binds = with alloc = alloc { Scratch::new() };
-        let mut updates = std::vec::Vec::with_capacity(candidates.len());
+        let mut updates = std::vec::Vec::with_capacity(candidates.len().min(1024));
+        let mut changed = std::vec::Vec::new();
         let mut symbols = BTreeSet::new();
 
         for cand in candidates {
@@ -734,6 +748,7 @@ impl LiveReloadSession {
                 cand.label.clone()
             };
             updates.push((cand.symbol, live.slot, cand.record_id, cand.sig_hash, label));
+            changed.push(cand);
         }
 
         if binds.is_empty() {
@@ -746,11 +761,8 @@ impl LiveReloadSession {
         let mut next = *seq;
         let mut sent = BTreeSet::new();
         let encoded = (|| -> Result<(), WireError> {
-            for cand in candidates {
-                let live = &self.slot_state[&cand.symbol];
-                if (live.record_id == cand.record_id && live.sig_hash == cand.sig_hash)
-                    || self.has_inline_record(cand.record_id) || !sent.insert(cand.record_id.0)
-                {
+            for cand in changed {
+                if self.has_inline_record(cand.record_id) || !sent.insert(cand.record_id.0) {
                     continue;
                 }
                 let mut at = 0;

@@ -541,46 +541,57 @@ impl<'m> Stored<'m> {
     /// No place saved.
     pub(crate) const NONE: Stored<'static> = Stored { bytes: &[0, 0] };
 
+    /// The private Places constructors only copy a validated record or encode whole units.
+    pub(crate) fn from_places(places: &'m crate::journal_checkpoint::Places<'_>) -> Self {
+        Self { bytes: places.encoded() }
+    }
+
+    fn read_unit(bytes: &'m [u8], at: &mut usize) -> Option<(u8, &'m str, Cursor)> {
+        let start = *at;
+        let kind = *bytes.get(start)?;
+        if kind > Where::Home as u8 {
+            return None;
+        }
+        let len = usize::from(u16::from_le_bytes([*bytes.get(start + 1)?, *bytes.get(start + 2)?]));
+        let end = start + UNIT_FIXED + len;
+        let name = core::str::from_utf8(bytes.get(start + 3..start + 3 + len)?).ok()?;
+        let cursor = Cursor::decode(bytes.get(start + 3 + len..end)?)?;
+        *at = end;
+        Some((kind, name, cursor))
+    }
+
     /// The places in `bytes`, all of them: `None` when they are not whole (an older pointer).
     pub(crate) fn of(bytes: &'m [u8]) -> Option<Stored<'m>> {
         let stored = Stored { bytes };
         let mut at = 2;
         let units = usize::from(u16::from_le_bytes([*bytes.first()?, *bytes.get(1)?]));
         for _ in 0..units {
-            let len = usize::from(u16::from_le_bytes([*bytes.get(at + 1)?, *bytes.get(at + 2)?]));
-            let name = bytes.get(at + 3..at + 3 + len)?;
-            core::str::from_utf8(name).ok()?;
-            let cursor = bytes.get(at + 3 + len..at + UNIT_FIXED + len)?;
-            Cursor::decode(cursor)?;
-            if *bytes.get(at)? > Where::Home as u8 {
-                return None;
-            }
-            at += UNIT_FIXED + len;
+            Self::read_unit(bytes, &mut at)?;
         }
         let trailer = bytes.len() - at.min(bytes.len());
         (at <= bytes.len() && (trailer == 0 || trailer == 8 || trailer == 8 + HELPER_PLACE)).then_some(stored)
     }
 
     /// The bytes after the units: `taken`, then `helper` where kept.
-    fn trailer(&self) -> &'m [u8] {
+    fn trailer(&self) -> Option<&'m [u8]> {
         let units = self.unit_count();
         let mut at = 2;
         for _ in 0..units {
             // Checked whole by `of`.
-            at += UNIT_FIXED + usize::from(u16::from_le_bytes([self.bytes[at + 1], self.bytes[at + 2]]));
+            at += UNIT_FIXED + usize::from(u16::from_le_bytes([*self.bytes.get(at + 1)?, *self.bytes.get(at + 2)?]));
         }
-        &self.bytes[at..]
+        self.bytes.get(at..)
     }
 
     /// The wall time the places were taken (the form's `taken`), when kept.
     pub(crate) fn taken_wall_ns(&self) -> Option<u64> {
-        let taken: [u8; 8] = self.trailer().get(..8)?.try_into().ok()?;
+        let taken: [u8; 8] = self.trailer()?.get(..8)?.try_into().ok()?;
         Some(u64::from_le_bytes(taken))
     }
 
     /// The journal helper's place kept beside the checkout unit's (the form's `helper`).
     pub(crate) fn helper_place(&self) -> Option<[u8; HELPER_PLACE]> {
-        self.trailer().get(8..8 + HELPER_PLACE)?.try_into().ok()
+        self.trailer()?.get(8..8 + HELPER_PLACE)?.try_into().ok()
     }
 
     /// `helper` appended to places [`Stored::encode_units`] just wrote WITH a `taken` (the
@@ -597,7 +608,8 @@ impl<'m> Stored<'m> {
 
     /// `units` (where, name, place) appended to `out` in this form, in their order: the one
     /// encoder of it ([`Taken::encode`], and journal_checkpoint.rs's merged places).
-    pub(crate) fn encode_units<'u>(units: impl Iterator<Item = (u8, &'u str, Cursor)>, taken_wall_ns: Option<u64>, out: &mut Vec<u8, &Frame>) {
+    /// On overflow keep no cursors, forcing a full sweep, and report failure to the caller.
+    pub(crate) fn encode_units<'u>(units: impl Iterator<Item = (u8, &'u str, Cursor)>, taken_wall_ns: Option<u64>, out: &mut Vec<u8, &Frame>) -> bool {
         // The count is written once the units are: a place for it first.
         let count_at = out.len();
         out.extend_from_slice(&[0, 0]);
@@ -606,10 +618,13 @@ impl<'m> Stored<'m> {
         for (at, name, cursor) in units {
             // At most two places' units (a pointer's and a checkpoint's), each one unit (the
             // checkout's folder) or a few from an older pointer.
-            count = count.checked_add(1).expect("at most two places of a few units each");
+            let (Some(next), Ok(len)) = (count.checked_add(1), u16::try_from(name.len())) else {
+                out.truncate(count_at + 2);
+                return false;
+            };
+            count = next;
             out.push(at);
-            // A unit's name is one part of a path: under 64 KiB.
-            out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(name.as_bytes());
             cursor_bytes.clear();
             cursor.encode(&mut cursor_bytes);
@@ -619,11 +634,15 @@ impl<'m> Stored<'m> {
         if let Some(taken) = taken_wall_ns {
             out.extend_from_slice(&taken.to_le_bytes());
         }
+        true
     }
 
     /// Count from the complete header validated by `of`.
     pub(crate) fn unit_count(&self) -> usize {
-        usize::from(u16::from_le_bytes([self.bytes[0], self.bytes[1]]))
+        match self.bytes {
+            [lo, hi, ..] => usize::from(u16::from_le_bytes([*lo, *hi])),
+            [] | [_] => 0,
+        }
     }
 
     /// Each unit's (where, name, place), in the order saved.
@@ -631,15 +650,7 @@ impl<'m> Stored<'m> {
         let bytes = self.bytes;
         let units = self.unit_count();
         let mut at = 2;
-        (0..units).map(move |_| {
-            let len = usize::from(u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]));
-            // Checked whole by `of`.
-            let name = core::str::from_utf8(&bytes[at + 3..at + 3 + len]).expect("checked by Stored::of");
-            let cursor = Cursor::decode(&bytes[at + 3 + len..]).expect("checked by Stored::of");
-            let kind = bytes[at];
-            at += UNIT_FIXED + len;
-            (kind, name, cursor)
-        })
+        (0..units).map_while(move |_| Self::read_unit(bytes, &mut at))
     }
 
     fn cursor_of(&self, at: Where, name: &str) -> Option<Cursor> {
@@ -1168,7 +1179,9 @@ impl<'t> Taken<'t> {
     /// The places to save in the pointer (the [`Stored`] form): each unit replayed.
     pub(crate) fn encode(&self, out: &mut Vec<u8, &Frame>) {
         let saved = self.units.iter().filter_map(|unit| unit.cursor.map(|cursor| (unit.at as u8, self.names.text(unit.name), cursor)));
-        Stored::encode_units(saved, Some(self.taken_wall_ns), out);
+        if !Stored::encode_units(saved, Some(self.taken_wall_ns), out) {
+            return;
+        }
         if let Some(helper) = self.helper_place {
             // After the `taken` just written, as the form keeps it.
             Stored::encode_helper(helper, out);

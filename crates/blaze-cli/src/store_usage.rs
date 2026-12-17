@@ -874,8 +874,7 @@ fn proportional_cols(bytes: u64, total: u64, bar_w: usize, is_root: bool) -> usi
     }
     let num = u128::from(bytes).saturating_mul(bar_w as u128);
     let den = u128::from(total);
-    let rounded = ((num + den / 2) / den) as usize;
-    rounded.min(bar_w)
+    usize::try_from(num.saturating_add(den / 2) / den).unwrap_or(bar_w).min(bar_w)
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,9 +1509,13 @@ fn inspect_segment_index(
             let total_drive_bytes: u64 = drive_entries.iter().map(|&(_, l)| u64::from(l)).sum();
             let total_drive_count = drive_entries.len() as u64;
 
+            // Divide first so s * len cannot overflow. Both s and the
+            // remainder are smaller than the 64-probe budget.
+            let stride = drive_entries.len() / seg_budget;
+            let remainder = drive_entries.len() % seg_budget;
             for s in 0..seg_budget {
-                let idx = (s * drive_entries.len()) / seg_budget;
-                let (at, len) = drive_entries[idx];
+                let idx = s * stride + s * remainder / seg_budget;
+                let Some(&(at, len)) = drive_entries.get(idx) else { break };
                 let bucket = peek_drive_bucket(cx, home, seg_path, at, len, peek_buf);
                 sample_bytes[bucket as usize] += u64::from(len);
                 sample_counts[bucket as usize] += 1;
@@ -1531,10 +1534,10 @@ fn inspect_segment_index(
                     largest_bucket = b;
                 }
                 if total_sample_bytes > 0 && sample_bytes[b] > 0 {
-                    let est_b = (u128::from(total_drive_bytes) * u128::from(sample_bytes[b])
-                        / u128::from(total_sample_bytes)) as u64;
-                    let est_c = (u128::from(total_drive_count) * u128::from(sample_counts[b])
-                        / u128::from(total_sample_count)) as u64;
+                    let est_b = u64::try_from(u128::from(total_drive_bytes) * u128::from(sample_bytes[b])
+                        / u128::from(total_sample_bytes)).unwrap_or(total_drive_bytes);
+                    let est_c = u64::try_from(u128::from(total_drive_count) * u128::from(sample_counts[b])
+                        / u128::from(total_sample_count)).unwrap_or(total_drive_count);
                     scan.buckets[b].bytes = scan.buckets[b].bytes.saturating_add(est_b);
                     scan.buckets[b].records = scan.buckets[b].records.saturating_add(est_c);
                     assigned_bytes += est_b;

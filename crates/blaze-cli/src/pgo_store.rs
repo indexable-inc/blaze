@@ -825,7 +825,7 @@ fn encode_pgo_record<'a>(
     encoded.extend_from_slice(&0u32.to_le_bytes());
     encoded.extend_from_slice(flat);
     let mut count = 0u32;
-    for rows in contexts.as_slice().chunk_by(|a, b| a.0 == b.0) {
+    for rows in crate::adjacent_runs(contexts.as_slice(), |a, b| a.0 == b.0) {
         let weight = rows.iter().fold(0u64, |sum, &(_, weight)| sum.saturating_add(weight));
         if weight == 0 {
             continue;
@@ -834,7 +834,7 @@ fn encode_pgo_record<'a>(
         if usize::try_from(count).map_err(|_| PgoRecordError::LimitExceeded)? > MAX_CALL_CONTEXTS {
             return Err(PgoRecordError::LimitExceeded);
         }
-        let key = rows[0].0;
+        let key = rows.first().ok_or(PgoRecordError::MalformedEntry)?.0;
         encoded.extend_from_slice(&key.caller_body_digest.0);
         encoded.extend_from_slice(&key.callee_body_digest.0);
         encoded.extend_from_slice(&key.type_arg_shape_digest.0);

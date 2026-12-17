@@ -99,6 +99,7 @@ pub(crate) enum BinShelfError {
     InvalidSnapshotTarget { link: PathBuf, target: PathBuf },
     MissingSnapshotDir(PathBuf),
     SnapshotConflict(PathBuf),
+    InvalidDigest,
     InvalidHistory { path: PathBuf, line: usize, detail: String },
     Json(String),
     GenerationNotFound(String),
@@ -118,6 +119,7 @@ impl fmt::Display for BinShelfError {
             }
             Self::MissingSnapshotDir(path) => write!(f, "missing or incomplete bin shelf snapshot {}", path.display()),
             Self::SnapshotConflict(path) => write!(f, "bin shelf snapshot {} has different binary contents", path.display()),
+            Self::InvalidDigest => f.write_str("bin shelf binary digest is not lowercase hexadecimal"),
             Self::InvalidHistory { path, line, detail } => write!(f, "{}:{line}: {detail}", path.display()),
             Self::Json(detail) => write!(f, "encoding bin shelf JSON: {detail}"),
             Self::GenerationNotFound(selector) => write!(f, "no generation matches {selector:?}"),
@@ -138,7 +140,7 @@ impl core::error::Error for BinShelfError {
             Self::Io { source, .. } => Some(source),
             Self::InvalidSnapshotTarget { .. } | Self::MissingSnapshotDir(_) | Self::SnapshotConflict(_)
             | Self::InvalidHistory { .. } | Self::Json(_) | Self::GenerationNotFound(_) | Self::AmbiguousSelector { .. }
-            | Self::NoRollbackTarget | Self::GenerationIdExhausted => None,
+            | Self::NoRollbackTarget | Self::GenerationIdExhausted | Self::InvalidDigest => None,
             #[cfg(not(unix))]
             Self::UnsupportedPlatform => None,
         }
@@ -162,11 +164,15 @@ fn digest(bytes: &[u8]) -> [u8; 64] {
 }
 
 fn hash_str(bytes: &[u8]) -> &str {
-    core::str::from_utf8(bytes).expect("digest is ASCII hex")
+    // Only the hex encoder and parse_hash_name produce these bytes. Keep
+    // malformed text distinguishable from every valid snapshot selector.
+    core::str::from_utf8(bytes).unwrap_or("<invalid digest>")
 }
 
+#[cfg(all(test, unix))]
 fn snapshot_hash_of_bytes(bytes: &[u8]) -> ShortHash {
-    digest(bytes)[..SNAPSHOT_HASH_HEX_LEN].try_into().expect("fixed hash prefix")
+    let encoded = digest(bytes);
+    core::array::from_fn(|i| encoded[i])
 }
 
 pub(crate) fn is_snapshot_hash_name(name: &str) -> bool {
@@ -682,7 +688,8 @@ fn promote_generation(root: &ShelfRoot, opts: PromoteOpts<'_>, alloc: Alloc<'_>)
     let shim = opts.fact_shim.map(read_binary).transpose()?;
     let binary_digest = digest(&binary);
     let binary_blake3 = hash_str(&binary_digest);
-    let short_hash = parse_hash_name(&binary_blake3[..SNAPSHOT_HASH_HEX_LEN]).expect("digest is lowercase hex");
+    let short_hash = binary_blake3.get(..SNAPSHOT_HASH_HEX_LEN).and_then(parse_hash_name)
+        .ok_or(BinShelfError::InvalidDigest)?;
     let snapshot = root.snapshot(hash_str(&short_hash));
 
     let _lock = root.lock()?;
@@ -939,7 +946,8 @@ pub(crate) fn run_self_command(
 
     let frame = cx.frame();
     let alloc = frame.arena().alloc();
-    let mut argv = blaze_own::Vec::with_capacity_in(args.len(), frame);
+    let mut argv = blaze_own::Vec::try_with_capacity_in(args.len(), frame)
+        .map_err(|_| CliError::Text { what: "the blaze self arguments exceeded the command frame" })?;
     argv.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
     let help = |command: &bstd::cli::CommandSpec<'_>, path: &[&str]| -> Result<Status, CliError> {
@@ -1101,7 +1109,8 @@ pub(crate) fn run_self_command(
             let (gens, current) = list_generations(&root, alloc).map_err(shelf_error)?;
             let active = current.as_ref().and_then(|hash| latest_for_hash(&gens, hash));
             if json {
-                let mut rows = blaze_own::Vec::with_capacity_in(gens.len(), alloc);
+                let mut rows = blaze_own::Vec::try_with_capacity_in(gens.len(), alloc)
+                    .map_err(|_| CliError::Text { what: "the generation list exceeded the command frame" })?;
                 rows.extend(gens.iter().map(|generation| generation.to_json(alloc)));
                 Some(json_object([
                     ("current_hash", current.as_ref().map_or(Value::Null, |hash| json_text(hash_str(hash), alloc))),
@@ -1150,8 +1159,8 @@ pub(crate) fn run_self_command(
             if json {
                 Some(json_object([
                     ("dry_run", Value::Bool(dry_run)),
-                    ("retained_hashes", json_hashes(&result.retained_hashes, alloc)),
-                    ("evicted_hashes", json_hashes(&result.evicted_hashes, alloc)),
+                    ("retained_hashes", json_hashes(&result.retained_hashes, alloc)?),
+                    ("evicted_hashes", json_hashes(&result.evicted_hashes, alloc)?),
                     ("evicted_generations", json_number(u64::try_from(result.evicted_generations).map_err(|_| CliError::Usage("evicted generation count exceeds u64"))?)),
                 ], alloc))
             } else {
@@ -1176,10 +1185,11 @@ pub(crate) fn run_self_command(
     Ok(Status::OK)
 }
 
-fn json_hashes<'a>(hashes: &[String], alloc: Alloc<'a>) -> Json<'a> {
-    let mut list = blaze_own::Vec::with_capacity_in(hashes.len(), alloc);
+fn json_hashes<'a>(hashes: &[String], alloc: Alloc<'a>) -> Result<Json<'a>, crate::CliError> {
+    let mut list = blaze_own::Vec::try_with_capacity_in(hashes.len(), alloc)
+        .map_err(|_| crate::CliError::Text { what: "the snapshot hash list exceeded the command frame" })?;
     list.extend(hashes.iter().map(|hash| json_text(hash, alloc)));
-    Value::List(list)
+    Ok(Value::List(list))
 }
 
 #[cfg(all(test, unix))]

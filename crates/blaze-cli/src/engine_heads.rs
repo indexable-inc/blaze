@@ -1496,9 +1496,9 @@ impl HeadsStage {
             }
             reads.sort_unstable_by_key(|(id, _)| *id);
             reads.dedup_by_key(|(id, _)| *id);
-            let unique_names = reads.chunk_by(|a, b| a.0.of == b.0.of).count();
+            let unique_names = crate::adjacent_runs(&reads, |a, b| a.0.of == b.0.of).count();
             let mut record_reads: std::vec::Vec<(Name, ContentId), Global> = std::vec::Vec::with_capacity_in(unique_names, Global);
-            for group in reads.chunk_by(|a, b| a.0.of == b.0.of) {
+            for group in crate::adjacent_runs(&reads, |a, b| a.0.of == b.0.of) {
                 if let Some((id, digest)) = group.first() {
                     record_reads.push((id.of, *digest));
                 }
@@ -1552,7 +1552,7 @@ impl HeadsStage {
                     if let Ok(made_at) = self.made.binary_search_by_key(&done.name, |m| m.name) {
                         if let Some(made_row) = self.made.get_mut(made_at) {
                             made_row.reads.clear();
-                            for group in done.reads.chunk_by(|a, b| a.0.of == b.0.of) {
+                            for group in crate::adjacent_runs(&done.reads, |a, b| a.0.of == b.0.of) {
                                 if let Some((id, digest)) = group.first() {
                                     made_row.reads.push((id.of, *digest));
                                 }
@@ -2491,19 +2491,22 @@ fn plan_head_shards<'a, 'p>(
         // Tier sorting separates a file's runs even when neither run
         // crosses an adjacent shard boundary. Count each holder/file once.
         if api_end != 0 && api_end != len {
-            for run in tasks[api_end..].chunk_by(|a, b| a.planned.file == b.planned.file) {
-                let file = run[0].planned.file;
-                if tasks[..api_end].binary_search_by_key(&file, |task| task.planned.file).is_ok() {
+            let (api, rest) = tasks.split_at(api_end);
+            for run in crate::adjacent_runs(rest, |a, b| a.planned.file == b.planned.file) {
+                let Some(first) = run.first() else { continue };
+                let file = first.planned.file;
+                if api.binary_search_by_key(&file, |task| task.planned.file).is_ok() {
                     split_files.insert((job, file));
                 }
             }
         }
         let mut append = |range: core::ops::Range<usize>| -> Result<(), CliError> {
-            let file = tasks[range.start].planned.file;
-            if range.start > 0 && tasks[range.start - 1].planned.file == file {
+            let file = tasks.get(range.start).ok_or(CliError::Text { what: "head shard starts outside its tasks" })?.planned.file;
+            if range.start.checked_sub(1).and_then(|i| tasks.get(i)).is_some_and(|task| task.planned.file == file) {
                 split_files.insert((job, file));
             }
-            let weight = weights[range.clone()].iter().copied().fold(0usize, usize::saturating_add);
+            let weight = weights.get(range.clone()).ok_or(CliError::Text { what: "head shard exceeds its weights" })?
+                .iter().copied().fold(0usize, usize::saturating_add);
             shards.push(HeadShard {
                 merge_index: ordinal(shards.len())?,
                 job,
@@ -2515,7 +2518,7 @@ fn plan_head_shards<'a, 'p>(
             Ok(())
         };
         files.clear();
-        files.extend(tasks.chunk_by(|a, b| a.planned.file == b.planned.file).map(|file| file.len()));
+        files.extend(crate::adjacent_runs(tasks, |a, b| a.planned.file == b.planned.file).map(|file| file.len()));
         let requested = split_count(split, len, len, workers);
         match split {
             HeadSplit::Rule => {
@@ -3448,7 +3451,7 @@ impl Listings {
     }
 
     fn bytes(&self, at: crate::engine_heads_once::SliceRef) -> &[u8] {
-        self.records.get().expect("live listing bytes have a slab").get(at)
+        self.records.get_or_init(|| crate::engine_heads_once::SliceSlab::new(self.heap.shared())).get(at)
     }
 
     /// Records crate `key`'s `CrateScope` CAS key (`Input::at`) so [`Self::list_crate`] can
@@ -3749,6 +3752,8 @@ impl Listings {
                     built.push(bstd::sync::PublishOnce::new());
                 }
                 let built_slice = built.as_slice();
+                let duplicate = core::sync::atomic::AtomicBool::new(false);
+                let duplicate_ref = &duplicate;
                 let run_one = |idx: usize| {
                     let Some(part) = pending_slice.get(idx) else { return };
                     let wg = heap.alloc();
@@ -3763,7 +3768,9 @@ impl Listings {
                         wg,
                         shared,
                     );
-                    assert!(built_slice[idx].set(self.keep_bytes(bytes)).is_ok(), "duplicate head listing assignment");
+                    if built_slice.get(idx).map_or(true, |slot| slot.set(self.keep_bytes(bytes)).is_err()) {
+                        duplicate_ref.store(true, Ordering::Relaxed);
+                    }
                 };
                 let workers = usize::try_from(cx.workers()).unwrap_or(1).max(1);
                 let helpers = workers.saturating_sub(1).min(pending_slice.len().saturating_sub(1));
@@ -3796,6 +3803,9 @@ impl Listings {
                 }
                 if scope.join(cx).is_err() || pool_failed {
                     return Err(ListingError::Said("parallel file-part listing worker failed (engine_heads.rs `Listings::list_crate`)"));
+                }
+                if duplicate.load(Ordering::Relaxed) {
+                    return Err(ListingError::Said("invalid or duplicate head listing assignment"));
                 }
                 for (idx, part) in pending.iter().enumerate() {
                     let Some(bytes) = built_slice.get(idx).and_then(|s| s.get().copied()) else {
@@ -5821,9 +5831,9 @@ impl HeadsStage {
             }
             let mut reads: SVec<'a, (CellId, ContentId)> = SVec::with_capacity_in(made.reads.len(), alloc);
             reads.extend(made.reads.iter().map(|id| (*id, crate::engine_scope_reads::today(&today, id).unwrap_or_else(|| view.cell(id)))));
-            let unique_names = reads.chunk_by(|a, b| a.0.of == b.0.of).count();
+            let unique_names = crate::adjacent_runs(&reads, |a, b| a.0.of == b.0.of).count();
             let mut record_reads: std::vec::Vec<(Name, ContentId), Global> = std::vec::Vec::with_capacity_in(unique_names, Global);
-            for group in reads.chunk_by(|a, b| a.0.of == b.0.of) {
+            for group in crate::adjacent_runs(&reads, |a, b| a.0.of == b.0.of) {
                 if let Some((id, digest)) = group.first() {
                     record_reads.push((id.of, *digest));
                 }
@@ -5856,7 +5866,7 @@ impl HeadsStage {
                 items.sort_unstable();
                 items.dedup();
                 counts.frozen = counts.frozen.saturating_add(u32::try_from(items.len()).unwrap_or(u32::MAX));
-                for run in items.chunk_by(|a, b| a.0 == b.0) {
+                for run in crate::adjacent_runs(&items, |a, b| a.0 == b.0) {
                     counts.items = counts.items.saturating_add(1);
                     let first_unit = run.first().map(|entry| entry.2);
                     if run.iter().any(|entry| Some(entry.2) != first_unit) {
@@ -6649,7 +6659,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                     active_source.set(None);
                     return Ok((shared, sized, pointers));
                 }
-                let one = owner(prefix).inspect_err(|&why| tracked.refuse(why))?;
+                let one = owner(prefix).map_err(|why| { tracked.refuse(why); why })?;
                 active_source.set(Some(&one.scope.opened));
                 let names = Tables::new(TablesOpts {
                     records: one.scope.opened.records, impls: None, lang_crates: one.scope.lang, reads: &freeze_names,
@@ -6664,7 +6674,7 @@ fn heads_of<'e, 'a, 'p, 'r, 'h>(
                 if prefix == job.prefix {
                     return Ok(pointer_reads);
                 }
-                owner(prefix).map(|one| one.pointer_reads).inspect_err(|&why| tracked.refuse(why))
+                owner(prefix).map(|one| one.pointer_reads).map_err(|why| { tracked.refuse(why); why })
             };
             let job_cx = crate::engine_heads_once::JobCx {
                 refusal: &refusal,

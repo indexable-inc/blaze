@@ -1530,8 +1530,8 @@ fn image_in_with_payload<'s, 'w>(
         }
     }
     let mut linked = Vec::with_capacity_in(crates.len(), scratch);
-    for (at, c) in crates.iter().enumerate() {
-        linked.push(ProgramCrate { package: c.package, outputs: outputs[at], links: &tables[at] });
+    for ((c, &output), links) in crates.iter().zip(outputs.iter()).zip(tables.iter()) {
+        linked.push(ProgramCrate { package: c.package, outputs: output, links });
     }
     let resolved = match native_links::program_libraries(&linked, platform, &ask.producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, sdk, ask, scratch)?,

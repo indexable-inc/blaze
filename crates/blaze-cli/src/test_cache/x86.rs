@@ -49,7 +49,7 @@ pub(super) fn proves_call(
     let mut homes = [None; 64];
     while !bytes.is_empty() {
         let pc = code.len() - bytes.len();
-        marks[pc] |= BOUNDARY;
+        *marks.get_mut(pc)? |= BOUNDARY;
         let mut op = take::<1>(&mut bytes)?[0];
         let mut rex = 0;
         if (0x40..=0x4f).contains(&op) {

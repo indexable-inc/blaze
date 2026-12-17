@@ -47,8 +47,8 @@ pub(crate) fn lines(tasks: &[NotRun<'_>], frame: &Frame, each: &mut dyn FnMut(&s
     sorted.extend(tasks.iter().copied());
     sorted.sort_unstable();
     let text = |_: core::fmt::Error| CliError::Text { what: "a not-run line's words" };
-    for group in sorted.as_slice().chunk_by(|a, b| a == b) {
-        let first = group[0];
+    for group in crate::adjacent_runs(sorted.as_slice(), |a, b| a == b) {
+        let Some(first) = group.first() else { continue };
         let mut words = bstd::mem::String::new_in(frame);
         core::fmt::write(&mut words, format_args!("not checked because {} failed: {} {} task(s)", first.cause, group.len(), first.kind)).map_err(text)?;
         each(words.as_str())?;

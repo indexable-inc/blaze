@@ -164,7 +164,7 @@ impl crate::engine_check::EarlyJit {
             }
             let name = {
                 let mut calls = entry.calls.lock();
-                let call = calls.orders.get_mut(&callee).expect("published order");
+                let Some(call) = calls.orders.get_mut(&callee) else { return };
                 if call.claimed {
                     continue;
                 }
@@ -180,7 +180,7 @@ impl crate::engine_check::EarlyJit {
                 })
             });
             let mut calls = entry.calls.lock();
-            let call = calls.orders.get_mut(&callee).expect("claimed order");
+            let Some(call) = calls.orders.get_mut(&callee) else { return };
             call.code = code;
             call.children = Some(children);
             loop {
@@ -552,6 +552,7 @@ pub(super) fn plan_jit_build_pgo_warmup<'a>(
     let weights = with alloc = alloc {
         let mut weights = crate::guarded::Scratch::with_capacity(hot_map.len());
         weights.extend_from_iter(hot_map.iter().map(|(&sym, &weight)| (sym, weight)));
+        weights.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         weights
     };
     Ok(blaze_run::pgo_warmup::plan_pgo_warmup(

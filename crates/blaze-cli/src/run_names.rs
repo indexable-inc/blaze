@@ -569,10 +569,10 @@ fn row_at(rows: &[u8], at: usize, name: Name) -> Option<Input> {
     let (mut low, mut high) = (0, rows.len() / ROW);
     while low < high {
         let mid = low + (high - low) / 2;
-        let here = u32_at(rows, mid * ROW);
+        let here = u32_at(rows, mid * ROW)?;
         if here == want {
             let row = mid * ROW;
-            return Some(Input { name, at: Key(ContentId(word(rows, row + 4))), out: ContentId(word(rows, row + 36)) });
+            return Some(Input { name, at: Key(ContentId(word(rows, row + 4)?)), out: ContentId(word(rows, row + 36)?) });
         }
         if here < want {
             low = mid + 1;
@@ -583,14 +583,18 @@ fn row_at(rows: &[u8], at: usize, name: Name) -> Option<Input> {
     None
 }
 
-fn word(b: &[u8], at: usize) -> [u8; 32] {
-    let mut w = [0u8; 32];
-    w.copy_from_slice(&b[at..at + 32]);
-    w
+fn word(b: &[u8], at: usize) -> Option<[u8; 32]> {
+    b.get(at..at.checked_add(32)?)?.try_into().ok()
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn mapped_unit(bytes: &[u8], index: usize) -> Result<usize, RunNamesError> {
+    let raw = index.checked_mul(4).and_then(|at| u32_at(bytes, at))
+        .ok_or(RunNamesError::TestMap { unit: index, why: "unit outside the crate index map" })?;
+    usize::try_from(raw).map_err(|_| RunNamesError::TestMap { unit: index, why: "crate index exceeds usize" })
 }
 
 impl<'b> Stood<'b> {
@@ -603,7 +607,8 @@ impl<'b> Stood<'b> {
         if bytes[..16] != MAGIC {
             return Err(FormError::Magic);
         }
-        let count = u32_at(bytes, 80) as usize;
+        let short = || FormError::Short { len: bytes.len() };
+        let count = u32_at(bytes, 80).ok_or_else(short)? as usize;
         if count > MOST_ROWS {
             return Err(FormError::Rows { count });
         }
@@ -613,11 +618,15 @@ impl<'b> Stood<'b> {
         }
         let rows = &bytes[HEAD..];
         for row in 1..count {
-            if u32_at(rows, row * ROW) <= u32_at(rows, (row - 1) * ROW) {
+            if u32_at(rows, row * ROW).ok_or_else(short)? <= u32_at(rows, (row - 1) * ROW).ok_or_else(short)? {
                 return Err(FormError::Unsorted { row });
             }
         }
-        let graph = Input { name: Name::unit_graph(), at: Key(ContentId(word(bytes, 16))), out: ContentId(word(bytes, 48)) };
+        let graph = Input {
+            name: Name::unit_graph(),
+            at: Key(ContentId(word(bytes, 16).ok_or_else(short)?)),
+            out: ContentId(word(bytes, 48).ok_or_else(short)?),
+        };
         Ok(Stood { graph, rows, scripts: &[] })
     }
 
@@ -1159,7 +1168,7 @@ pub(crate) fn program_row<'f, 'm>(
                         map_bytes
                     }
                 };
-                usize::try_from(u32_at(map_bytes, index * 4)).unwrap_or(usize::MAX)
+                mapped_unit(map_bytes, index)?
             }
         };
         // `u32::MAX`: a unit that is no crate of the list.
@@ -1374,7 +1383,7 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
                         map_bytes
                     }
                 };
-                usize::try_from(u32_at(map_bytes, index * 4)).unwrap_or(usize::MAX)
+                mapped_unit(map_bytes, index)?
             }
         };
         if at >= CrateGraph::len(&list) || !list.member(at) {
@@ -1466,7 +1475,7 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
                             map_bytes
                         }
                     };
-                    usize::try_from(u32_at(map_bytes, index * 4)).unwrap_or(usize::MAX)
+                    mapped_unit(map_bytes, index)?
                 }
             };
             if at >= CrateGraph::len(&list) || !list.member(at) {

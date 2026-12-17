@@ -180,7 +180,7 @@ pub(crate) fn subject(graph: &UnitGraph<'_>, script: UnitId, side: Side, alloc: 
     if unit.kind != UnitKind::BuildScript {
         return None;
     }
-    let serves = &graph.units[script_unit::served(graph, script)?.index()];
+    let serves = graph.units.get(script_unit::served(graph, script)?.index())?;
     with alloc = alloc {
         let mut features = crate::guarded::Scratch::with_capacity(serves.features.len());
         features.extend_from_iter(serves.features.iter().map(|f| f.as_str()));
@@ -877,7 +877,8 @@ impl<'f> Scripts<'f> {
     }
 
     fn unit_of(&self, name: Name) -> Option<(UnitId, Side)> {
-        self.by_subject.binary_search_by_key(&name.subject, |(subject, _, _)| *subject).ok().map(|at| (self.by_subject[at].1, self.by_subject[at].2))
+        let at = self.by_subject.binary_search_by_key(&name.subject, |(subject, _, _)| *subject).ok()?;
+        self.by_subject.get(at).map(|row| (row.1, row.2))
     }
 }
 
@@ -2214,7 +2215,12 @@ fn files_of<'f: 'j, 'j>(
             Err(Prepared::Said { what: "a build script's package manifests were refused", words: said(jobs, format_args!("the build script of {} {}: {error}", unit.name.as_str(), unit.version.as_str())), hole: true })
         }
         Ok((view, dir)) => {
-            let git = match &lock.packages[unit.package.index()].source {
+            let package = lock.packages.get(unit.package.index()).ok_or_else(|| Prepared::Said {
+                what: "a build script package outside the lock",
+                words: said(jobs, format_args!("{} {}: missing lock package {}", unit.name.as_str(), unit.version.as_str(), unit.package.index())),
+                hole: false,
+            })?;
+            let git = match &package.source {
                 LockSource::Git { commit, .. } => match blaze_build_script::git::Oid::parse_hex(commit.as_bytes()) {
                     Some(oid) => Some(oid),
                     None => {
@@ -2427,7 +2433,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     let cfg: &'j [(&'j str, Option<&'j str>)] = cfg.into_bump_slice();
     // Copied out of `scripts`, which the sources' lookup below borrows mutably.
     let (graph, members, lock) = (scripts.graph, scripts.members, scripts.lock);
-    let unit = &graph.units[script.index()];
+    let unit = graph.units.get(script.index()).ok_or(CliError::Text { what: "build script outside the unit graph" })?;
     // The links closure: each producing script's record (direct and upstream), asked for until
     // handed, and where its package's files are (a path in its metadata may name them).
     let closure = links_closure(graph, script);
@@ -2454,7 +2460,8 @@ pub(crate) fn job<'f: 'j, 'j>(
             None => wants.push(Want { name: dep, home: Name::unit_graph() }),
             Some(handed) => {
                 let bytes = held_bytes(crate::work::payload(&cx, store, handed, jobs)?.payload(), jobs);
-                let files = match files_of(&mut scripts.sources, &mut scripts.files, members, lock, &graph.units[input.index()], frame, jobs) {
+                let producer = graph.units.get(input.index()).ok_or(CliError::Text { what: "links producer outside the unit graph" })?;
+                let files = match files_of(&mut scripts.sources, &mut scripts.files, members, lock, producer, frame, jobs) {
                     Ok(files) => files,
                     Err(refused) => return Ok(refused),
                 };
@@ -2653,7 +2660,9 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         }
     };
     let graph = &decoded.graph;
-    let unit: &Unit<'_> = &graph.units[job.script.index()];
+    let Some(unit) = graph.units.get(job.script.index()) else {
+        return failed("build script outside the decoded unit graph", format_args!("missing build script unit {}", job.script.index()), false);
+    };
     let package = std::format!("{} {}", unit.name.as_str(), unit.version.as_str());
     // Each run of its `links` closure, as its record was handed (read in place) with the tree
     // its package is served: `script_unit::outputs_given` makes the `DEP_<LINKS>_*` pairs and

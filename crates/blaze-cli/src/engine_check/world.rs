@@ -144,9 +144,10 @@ impl<'f> Builder<'f> {
         // Phase merges have already sampled the store. Measure each deferred
         // batch separately so sidecars and global shards stay out of these totals.
         let copies = |stage: Stage, before: crate::store::StoreKept, after: crate::store::StoreKept, ledger: &mut Ledger| {
-            let line = &mut ledger.lines[stage.index()];
-            line.copies += after.copies.saturating_sub(before.copies);
-            line.copy_bytes += after.copy_bytes.saturating_sub(before.copy_bytes);
+            let line = ledger.lines.get_mut(stage.index()).ok_or(CliError::Text { what: "invalid ledger stage" })?;
+            line.copies = line.copies.saturating_add(after.copies.saturating_sub(before.copies));
+            line.copy_bytes = line.copy_bytes.saturating_add(after.copy_bytes.saturating_sub(before.copy_bytes));
+            Ok::<(), CliError>(())
         };
         // Both stages released their result buffers at the wave boundary.
         // These bytes belong to the request, so only count the store write.
@@ -160,7 +161,7 @@ impl<'f> Builder<'f> {
                 ledger.put(Stage::Names, key, &[bytes], 0);
                 count = count.saturating_add(1);
             }
-            copies(Stage::Names, before, store.kept(), ledger);
+            copies(Stage::Names, before, store.kept(), ledger)?;
         }
         let before = store.kept();
         for (&key, &bytes) in self.buckets.iter() {
@@ -168,7 +169,7 @@ impl<'f> Builder<'f> {
             ledger.put(Stage::Heads, key, &[bytes], 0);
             count = count.saturating_add(1);
         }
-        copies(Stage::Heads, before, store.kept(), ledger);
+        copies(Stage::Heads, before, store.kept(), ledger)?;
         Ok(count)
     }
 }
