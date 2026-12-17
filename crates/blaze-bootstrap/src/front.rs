@@ -3,7 +3,7 @@
 //!
 //! Wires complete trait definitions, trait impl buckets (`blaze-impls`), inherent impl buckets,
 //! generic bounds & associated-type normalization, compile-time constant evaluation
-//! (`blaze-consteval`), effect/purity marks (`blaze-effects`), closures, opaque types, `Drop`
+//! (`blaze-consteval`), effect and purity marks (`crate::effects`), closures, opaque types, `Drop`
 //! glue, constructor shims, static initializers, and monomorphization reachability directly in
 //! memory with zero CAS store, zero network, zero JIT, and zero forbidden heavy crates.
 
@@ -20,7 +20,7 @@ use blaze_build::vtable::{VtableKey, VtableRef};
 use blaze_build::{
     Abi as BuildAbi, Adts, BuildError, Built, CallerSite, FnSigMeta, FnTrait, Instance, InstanceKey,
     Intrinsic as BuildIntrinsic, OverflowChecks, Panic as BuildPanic, SiteGap, StaticItem, Subst, UbChecks,
-    build, build_builtin_clone, build_closure, build_ctor_fn, build_drop_glue, build_fn_shim,
+    build_builtin_clone, build_ctor_fn, build_drop_glue, build_fn_shim,
     closure_of, instance_key,
 };
 use blaze_code::record::{Space, Symbol, Target};
@@ -43,7 +43,12 @@ use blaze_scope::resolve::{At, Names, SourceTexts};
 use blaze_scope::units::UnitCrates;
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind, Rename, UseForm, Visibility};
 use blaze_tier::Named;
+use blaze_ty::effect_ty::{EffectRow, EffectSet};
 use blaze_typeck::dyn_compat::{MemberFacts, MemberShape};
+use blaze_typeck::effect_row::const_using_caps;
+use blaze_typeck::typed_body::const_eval_seam::{
+    ConstPurityVerdict, ConstUsingCaps, evaluate_const_call_purity,
+};
 use blaze_typeck::zir::{ArgAt, ConstTerm, PathNs, Refused, TypeckBody, Types, to_typeck};
 use blaze_typeck::{
     Adt, AdtKind, AliasDef, ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent,
@@ -80,13 +85,15 @@ use crate::error::{BootstrapError, append_msg, fmt_msg};
 use crate::graph::ExtraCrateEnvs;
 use crate::lower::{
     CORE_LANG_PATHS, ConstContext, IndexedItem, LowerContext, ParamScope, ReceiverItems, anon_const_key,
-    collect_generic_params, const_path, item_symbol_id, lang_item_attr_name,
+    collect_generic_params, const_path, item_symbol_id, lang_item_attr_name, lower_component,
     lower_fn_output, lower_fn_params, lower_generic_defaults, lower_predicates, lower_supertraits, lower_type_ref,
     parse_adt_attrs, parse_float_bits, parse_fn_abi, parse_fn_meta, parse_int_literal, parse_prim,
     parse_scalar_literal, parse_trait_flags, path_prefix, path_site, resolve_trait_path_key, to_tc_key,
     trait_fn_member_facts,
 };
 
+pub(crate) mod arguments;
+mod callbacks;
 mod coroutines;
 mod literals;
 mod parallel;
@@ -380,6 +387,76 @@ impl<'n> blaze_scope::surface::BodyNames<'n> for ExportSurface<'n, '_> {
     }
 }
 
+/// Some heads defer unresolved types. A lost callback contract must still fail the head.
+fn finish_pointer_bounds<'n>(
+    scope: &mut ParamScope<'n>, item: ItemKey, alloc: Alloc<'n>,
+) -> Result<(), BootstrapError<'n>> {
+    scope.effect_marks.take().unwrap_or_default().finish().map_err(|why| BootstrapError::Front(fmt_msg(
+        format_args!("pointer effects for {item:?}: {why:?}"), alloc,
+    )))
+}
+
+/// Constructor and value signatures have no declaration parameter columns.
+struct ParamLabels<'a> {
+    names: Buffer<'a, Option<Name>>,
+    positional_opt_out: Buffer<'a, bool>,
+}
+
+impl<'a> ParamLabels<'a> {
+    fn from_signature(view: &ZirBodyView<'_>, alloc: Alloc<'a>) -> Result<Self, Refused> {
+        let names = with alloc = alloc { blaze_typeck::extract_param_names_from_zir(view) }?;
+        let names = Buffer::from_cap(names, alloc);
+        let flags = with alloc = alloc { blaze_typeck::extract_param_positional_opt_out_from_zir(view) }?;
+        Ok(Self { names, positional_opt_out: Buffer::from_cap(flags, alloc) })
+    }
+}
+
+/// Pipe rewriting can leave orphaned label lists. Follow the live calls and
+/// use the projected argument IDs the checker will actually see.
+fn call_arg_specs<'a>(
+    zir: &ZirBodyView<'_>,
+    typed: &BodyView<'_>,
+    alloc: Alloc<'a>,
+) -> Result<Buffer<'a, blaze_typeck::CallArgSpec>, Refused> {
+    use blaze_typeck::{CallArgSpec, Expr};
+    let mut specs = Buffer::new_in(alloc);
+    if !zir.has_call_arg_labels() {
+        return Ok(specs);
+    }
+    for (index, expr) in (0u32..).zip(typed.exprs) {
+        let (Expr::Call { args, .. } | Expr::MethodCall { args, .. }) = expr else { continue };
+        let source = typed.source_expr(ExprId(index));
+        if source.ix() >= zir.exprs.len() {
+            continue; // Synthetic expression.
+        }
+        let written = zir.expr(source)?;
+        let list = if let form::Expr::Call { args, .. } = written {
+            args
+        } else if let form::Expr::MethodCall { row, .. } = written {
+            form::MethodCall::decode(zir.row(row)?)?.args
+        } else {
+            continue;
+        };
+        for &node in zir.rows(zir.call_arg_labels(list))? {
+            let label = zir.call_arg_label(node)?;
+            let invalid = Refused::Form {
+                what: "invalid named argument index",
+                range: zir.site(zir.name_range(label.name)?)?,
+            };
+            let slot = crate::index(label.arg_index);
+            let &expr = typed.expr_lists.get(args.range())
+                .and_then(|ids| ids.get(slot)).ok_or(invalid)?;
+            let range = typed.expr_ranges.get(expr.ix()).ok_or(invalid)?;
+            specs.push(CallArgSpec {
+                expr,
+                label: Some(Name(zir.name(label.name)?)),
+                span_start: (range.start < range.end).then_some(range.start),
+            });
+        }
+    }
+    Ok(specs)
+}
+
 struct LoweredFnSig<'a> {
     fn_mode: blaze_typeck::FnMode,
     c_variadic: Option<u32>,
@@ -389,12 +466,18 @@ struct LoweredFnSig<'a> {
     self_param: bool,
     header: FnPtrHeader,
     legacy_const_generics: Buffer<'a, u32>,
+    params: Option<ParamLabels<'a>>,
     inputs: Buffer<'a, PTy>,
     output: PTy,
     using_params: Buffer<'a, UsingParam>,
+    using_caps: ConstUsingCaps,
+    effects: EffectRow,
+    fn_ptr_effects: Buffer<'a, (u32, EffectSet)>,
+    output_pointer_bound: Option<EffectSet>,
     explicit_empty_using: bool,
     has_body: bool,
     is_const: bool,
+    stability: crate::lower::ConstStability<'a>,
     is_intrinsic: bool,
     is_nounwind: bool,
     is_track_caller: bool,
@@ -406,7 +489,7 @@ struct LoweredFnSig<'a> {
 
 impl<'a> LoweredFnSig<'a> {
     /// Constants, statics and ADT constructors have value signatures.
-    fn value(output: PTy, has_body: bool, alloc: Alloc<'a>) -> Self {
+    fn value(output: PTy, output_pointer_bound: Option<EffectSet>, has_body: bool, alloc: Alloc<'a>) -> Self {
         Self {
             fn_mode: blaze_typeck::FnMode::Exec,
             c_variadic: None,
@@ -415,6 +498,7 @@ impl<'a> LoweredFnSig<'a> {
             declared_count: 0,
             self_param: false,
             legacy_const_generics: Buffer::new_in(alloc),
+            params: None,
             header: FnPtrHeader {
                 abi: blaze_typeck::Abi::Rust,
                 safety: blaze_typeck::Safety::Safe,
@@ -423,15 +507,71 @@ impl<'a> LoweredFnSig<'a> {
             inputs: Buffer::new_in(alloc),
             output,
             using_params: Buffer::new_in(alloc),
+            using_caps: ConstUsingCaps::EMPTY,
+            effects: EffectRow::PURE,
+            fn_ptr_effects: Buffer::new_in(alloc),
+            output_pointer_bound,
             explicit_empty_using: false,
             has_body,
             is_const: true,
+            stability: crate::lower::ConstStability::unmarked(alloc),
             is_intrinsic: false,
             is_nounwind: false,
             is_track_caller: false,
             symbol: Ok(None),
             fn_attrs: FnAttrs::default(),
         }
+    }
+
+    /// The portable signature erases these bounds. Outputs flow from the
+    /// override to the trait caller, while inputs flow in the opposite direction.
+    fn check_callback_override(
+        &self, decl: &Self, member: ItemKey, alloc: Alloc<'a>,
+    ) -> Result<(), BootstrapError<'a>> {
+        let produced = self.output_pointer_bound.unwrap_or(EffectSet::HOST_ALL);
+        let promised = decl.output_pointer_bound.unwrap_or(EffectSet::HOST_ALL);
+        if !produced.is_subset_of(promised) {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("output callback contract for {member:?}: {produced:?} exceeds {promised:?}"), alloc,
+            )));
+        }
+
+        // lower_fn_params records marked slots in order. Merge both lists
+        // because even an unmarked host pointer excludes device effects.
+        let mut supplied = decl.fn_ptr_effects.iter().copied().peekable();
+        let mut accepted = self.fn_ptr_effects.iter().copied().peekable();
+        loop {
+            let slot = match (supplied.peek(), accepted.peek()) {
+                (Some(a), Some(b)) => a.0.min(b.0),
+                (Some(row), None) | (None, Some(row)) => row.0,
+                (None, None) => break,
+            };
+            let given = supplied.next_if(|row| row.0 == slot).map_or(EffectSet::HOST_ALL, |row| row.1);
+            let allowed = accepted.next_if(|row| row.0 == slot).map_or(EffectSet::HOST_ALL, |row| row.1);
+            if !given.is_subset_of(allowed) {
+                return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("input callback contract for {member:?} slot {slot}: {given:?} exceeds {allowed:?}"),
+                    alloc,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn const_caps(&self) -> Option<ConstUsingCaps> {
+        // Unsafe calls need a const qualifier, including one inherited from a trait or impl.
+        (self.is_const || self.header.safety == blaze_typeck::Safety::Safe).then_some(self.using_caps)
+    }
+
+    fn call_purity(&self, caller: Option<edition::BlazeEdition>) -> Option<ConstPurityVerdict> {
+        let explicit = caller.is_some_and(edition::BlazeEdition::forces_explicit_effects);
+        let (effects, caps) = if explicit {
+            let EffectRow::Concrete(base) = self.effects else { return None };
+            (base.ctfe_blocking_effects().bits(), self.const_caps()?)
+        } else {
+            (0, ConstUsingCaps::EMPTY)
+        };
+        Some(evaluate_const_call_purity(explicit, self.is_const, effects, caps))
     }
 
     // The checker moves these arguments into the callee's const substitutions.
@@ -444,6 +584,9 @@ impl<'a> LoweredFnSig<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod regressions;
 
 fn extern_block_abi(
     written: &str,
@@ -547,6 +690,7 @@ type HeadMap<'a> = Map<ItemKey, PendingHead<'a>, FixedState, Alloc<'a>>;
 type PendingHeads<'a> = core::cell::RefCell<HeadMap<'a>>;
 
 struct LoweredTypeAlias<'a> {
+    pointer_bound: Option<EffectSet>,
     generics: u32,
     defaults: Buffer<'a, Option<PTy>>,
     ty: PTy,
@@ -1211,6 +1355,9 @@ struct BootstrapWorld<'s, 'n> {
     alloc: Alloc<'n>,
     items: Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>,
     fn_sigs: Map<ItemKey, LoweredFnSig<'n>, FixedState, Alloc<'n>>,
+    has_bounded_fn_ptrs: bool,
+    callback_phase: core::cell::Cell<callbacks::Phase>,
+    needs_call_metadata: bool,
     head_defaults: Map<ItemKey, Buffer<'n, Option<PTy>>, FixedState, Alloc<'n>>,
     pending_signatures: PendingHeads<'n>,
     frozen_heads: Option<HeadMap<'n>>,
@@ -1238,6 +1385,7 @@ struct BootstrapWorld<'s, 'n> {
     export_roots: Option<&'n [ItemKey]>,
     buckets: ImplBuckets<'n>,
     langs_by_name: Map<&'n str, ItemKey, FixedState, Alloc<'n>>,
+    panic_langs: Map<ItemKey, (), FixedState, Alloc<'n>>,
     receivers: ReceiverItems,
     /// Foreign declarations of the weak panic_impl lang item in core.
     panic_declarations: Buffer<'n, ItemKey>,
@@ -1246,6 +1394,7 @@ struct BootstrapWorld<'s, 'n> {
     runtime_declarations: Map<ItemKey, &'n str, FixedState, Alloc<'n>>,
     runtime_definitions: Map<&'n str, ItemKey, FixedState, Alloc<'n>>,
     core_lang_items: Map<LangItem, ItemKey, FixedState, Alloc<'n>>,
+    result_adt: Option<ItemKey>,
     lang_of_item: Map<ItemKey, LangItem, FixedState, Alloc<'n>>,
     tys: PortableTys<'n>,
     // Keep the large checked bodies in place when their index grows.
@@ -1425,7 +1574,7 @@ impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
         Some((defaults.as_slice(), None))
     }
 
-    fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>)> {
+    fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>, Option<EffectSet>)> {
         let Some(a) = self.type_aliases.get(&item) else {
             if self.missing_alias.get().is_none()
                 && self.items.get(&item).map_or(false, |i| i.container.is_none())
@@ -1435,7 +1584,7 @@ impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
             return None;
         };
         self.record_dependency(item);
-        Some((a.generics, a.ty, None))
+        Some((a.generics, a.ty, None, a.pointer_bound))
     }
 
     fn trait_alias(&self, item: ItemKey) -> Option<(u32, &[PClause], Option<PTys<'_>>)> {
@@ -1542,9 +1691,9 @@ impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
         Some(self.tys.view())
     }
 
-    fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>)> {
+    fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>, Option<EffectSet>)> {
         let a = self.type_aliases.get(&item)?;
-        Some((a.generics, a.ty, Some(self.tys.view())))
+        Some((a.generics, a.ty, Some(self.tys.view()), a.pointer_bound))
     }
 
     fn trait_alias(&self, item: ItemKey) -> Option<(u32, &[PClause], Option<PTys<'_>>)> {
@@ -1730,6 +1879,9 @@ fn crate_code_inputs<'n>(
     }
     let mut inputs = blaze_consteval::code_id::CrateInputs::new(c.key.0, c.cfg.atoms())?;
     inputs.edition(c.edition.byte());
+    if let Some(blaze) = c.implicit.std.blaze_edition() {
+        inputs.environment("blaze-edition", blaze.manifest());
+    }
     inputs.environment("crate", c.name);
     inputs.environment("prelude", c.implicit.prelude.module());
     if let Some(runner) = c.proc_key {
@@ -1756,13 +1908,14 @@ fn crate_code_inputs<'n>(
     }
     inputs.expansions(&mut expansions, arena.alloc())?;
     let deferred = &mut code.deferred;
+    let edition = blaze_zir::parser_edition(c.edition);
     for mac in c.tables.macros.values() {
         match mac.body {
             MacroBody::Rules(text) | MacroBody::Macro2 { body: text, .. } => {
                 if !mac.body.accepts_fn_like(c.edition, arena.alloc()) {
                     continue;
                 }
-                let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+                let lexed = parser::LexedStr::new(edition, text);
                 let tokens = (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
                 deferred.template(mac.name, tokens)?;
             }
@@ -1794,7 +1947,7 @@ fn crate_code_inputs<'n>(
     // test modules or unexpanded macro templates. Canonicalize by item key.
     let mut reads = Buffer::new_in(arena.alloc());
     let mut requests = |text: &str| {
-        let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+        let lexed = parser::LexedStr::new(edition, text);
         let tokens = || (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
         deferred.body_with_environment(tokens(), environment)?;
         blaze_consteval::code_id::macro_inputs(tokens(), arena.alloc())
@@ -2097,9 +2250,28 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         extra_envs: &'s ExtraCrateEnvs<'n>,
         bump: Bump<'n>,
     ) -> Result<Self, BootstrapError<'n>> {
+        let mut locations = crate::scope::BodyLocations::new(names);
+        let (linked, code_crates) = linked_crates(
+            names, &mut locations, crates, sources, extra_envs, bin_krate, bump.alloc(),
+        )?;
+        Self::from_linked(names, bin_krate, sources, extra_envs, bump, locations, &linked, code_crates)
+    }
+
+    fn from_linked(
+        names: &'n Names<'n>,
+        bin_krate: usize,
+        sources: &'s dyn SourceTexts<'n>,
+        extra_envs: &'s ExtraCrateEnvs<'n>,
+        bump: Bump<'n>,
+        mut locations: crate::scope::BodyLocations<'n>,
+        linked: &[bool],
+        code_crates: Buffer<'n, CodeCrate<'n>>,
+    ) -> Result<Self, BootstrapError<'n>> {
         let alloc = bump.alloc();
+        let sysroot = names.graph().sysroot();
         let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4096) });
         let mut langs_by_name = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) });
+        let mut panic_langs = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut panic_declarations = Buffer::new_in(alloc);
         let mut core_lang_items = Map::new(MapOpts {
             hasher: FixedState, alloc, capacity: Some(LangItem::ALL.len()),
@@ -2109,13 +2281,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut struct_ctors = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) });
 
         // Pass 1 includes file and expansion rows from the pinned libraries.
-        let mut locations = crate::scope::BodyLocations::new(names);
-        let (linked, code_crates) = linked_crates(names, &mut locations, crates, sources, extra_envs, bin_krate, alloc)?;
         let is_linked = |k: usize| linked.get(k).copied().ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing link status for crate {k}"), alloc,
         )));
         let mut crate_extensions = Buffer::with_capacity_in(names.crates().len(), alloc);
         let mut crate_envs = Buffer::with_capacity_in(names.crates().len(), alloc);
+        let mut needs_call_metadata = false;
         for (k, c) in names.crates().iter().enumerate() {
             let include = is_linked(k)?;
             crate_envs.push(if include { sources.crate_env(k) } else { None });
@@ -2128,8 +2299,17 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             if !include {
                 continue;
             }
+            needs_call_metadata |= c.implicit.std.blaze_edition().is_some();
             for lang in c.tables.langs.iter() {
                 let key = to_tc_key(lang.key);
+                if matches!(
+                    lang.name,
+                    "panic" | "panic_fmt" | "const_panic_fmt" | "panic_display" | "panic_str_2015"
+                        | "panic_nounwind" | "panic_explicit" | "panic_bounds_check"
+                        | "panic_misaligned_pointer_dereference"
+                ) || lang.name.starts_with("panic_const_") {
+                    panic_langs.insert(key, ());
+                }
                 // The builder calls this hook "drop_in_place". The pinned core marks
                 // the compiler-generated helper, not its public raw-pointer wrapper.
                 let name = if lang.name == "drop_glue" { "drop_in_place" } else { lang.name };
@@ -2302,7 +2482,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 lang_of_item.insert(key, item);
             }
         }
-        let linked_core = match crates.sysroot.core {
+        let linked_core = match sysroot.core {
             Some(core) if is_linked(core.index())? => Some(core),
             Some(_) | None => None,
         };
@@ -2327,30 +2507,32 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
         }
 
+        let library_type = |root: ScopeItemKey, segments: &[&str]| -> Result<Option<ItemKey>, BootstrapError<'n>> {
+            let path = Written { kind: PathKind::Crate, segments };
+            match names.path(root, Namespace::Types, path, alloc) {
+                Ok(answer) => Ok(answer.whole(segments.len()).map(|def| to_tc_key(def.key))),
+                Err(err) if err.why == blaze_scope::names::Why::NotFound => Ok(None),
+                Err(err) => Err(BootstrapError::Front(fmt_msg(
+                    format_args!("resolving library type {segments:?}: {err}"), alloc,
+                ))),
+            }
+        };
+        // Result has no constructor lang item. Resolve its identity once in the linked core.
+        let result_adt = match linked_core {
+            Some(core) => library_type(names.root(core.index()), &["result", "Result"])?,
+            None => None,
+        };
         let mut receivers = ReceiverItems {
             pin: langs_by_name.get("pin").copied(),
             owned_box: langs_by_name.get("owned_box").copied(),
             ..ReceiverItems::default()
         };
-        if let Some(library) = crates.sysroot.alloc {
+        if let Some(library) = sysroot.alloc {
             if is_linked(library.index())? {
                 let root = names.root(library.index());
-                let alloc_type = |segments: &[&str]| -> Result<Option<ItemKey>, BootstrapError<'n>> {
-                    let path = Written { kind: PathKind::Crate, segments };
-                    match names.path(root, Namespace::Types, path, alloc) {
-                        Ok(answer) => match answer.whole(segments.len()) {
-                            Some(def) => Ok(Some(to_tc_key(def.key))),
-                            None => Ok(None),
-                        },
-                        Err(err) if err.why == blaze_scope::names::Why::NotFound => Ok(None),
-                        Err(err) => Err(BootstrapError::Front(fmt_msg(
-                            format_args!("resolving alloc receiver {segments:?}: {err}"), alloc,
-                        ))),
-                    }
-                };
-                receivers.rc = alloc_type(&["rc", "Rc"])?;
-                receivers.arc = alloc_type(&["sync", "Arc"])?;
-                receivers.global_alloc = alloc_type(&["alloc", "Global"])?;
+                receivers.rc = library_type(root, &["rc", "Rc"])?;
+                receivers.arc = library_type(root, &["sync", "Arc"])?;
+                receivers.global_alloc = library_type(root, &["alloc", "Global"])?;
             }
         }
 
@@ -2367,6 +2549,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             alloc,
             items,
             fn_sigs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(2048) }),
+            has_bounded_fn_ptrs: false,
+            callback_phase: core::cell::Cell::new(callbacks::Phase::Exact),
+            needs_call_metadata,
             head_defaults: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             settling_signatures: Buffer::new_in(alloc),
             frozen_heads: None,
@@ -2391,11 +2576,13 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             export_roots: None,
             buckets: ImplBuckets::new_in(alloc),
             langs_by_name,
+            panic_langs,
             receivers,
             panic_declarations,
             runtime_declarations: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),
             runtime_definitions: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),
             core_lang_items,
+            result_adt,
             lang_of_item,
             tys: PortableTys::new_in(alloc),
             checked_bodies: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
@@ -2720,6 +2907,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let flags_bits = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing trait flags for {tc_key:?}"), self.alloc,
         )))?;
+        scope.const_container = crate::lower::ConstContainer::read(
+            &view, flags_bits, blaze_zir::parser_edition(self.names.edition(info.krate)), self.bump,
+        ).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("const trait stability for {tc_key:?}: {why:?}"), self.alloc,
+        )))?;
         let trait_flags = parse_trait_flags(&view, flags_bits).map_err(|why| BootstrapError::Front(fmt_msg(
             format_args!("trait attributes for {tc_key:?}: {why:?}"), self.alloc,
         )))?;
@@ -2930,7 +3122,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 )))?;
                                 self.predicates.insert(m_tc, bounds);
                                 if let Some(tid) = m_view.head_opt(head::TY) {
-                                    if let Ok(dt) = lower_type_ref(
+                                    m_scope.begin_pointer_bounds();
+                                    if let Ok(dt) = lower_component(
                                         &m_view,
                                         TypeId(tid),
                                         m_info.module,
@@ -2942,6 +3135,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     ) {
                                         default_ty = Some(dt);
                                     }
+                                    finish_pointer_bounds(&mut m_scope, m_tc, self.alloc)?;
                                 }
                                 self.defer_signature_const(m_tc, &m_scope)?;
                                 self.const_params.insert(m_tc, m_scope.const_params);
@@ -2963,6 +3157,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     // Signature replay can change or remove this method's range.
                     self.method_opaques.remove(&m_tc);
                     let mut m_scope = ParamScope::child_of(&scope, self.alloc);
+                    m_scope.const_container = scope.const_container;
                     if let Some((self_param, receiver, m_flags)) =
                         self.lower_fn_head(m_tc, m_info, &mut m_scope, &member_preds)?
                     {
@@ -3058,6 +3253,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         let mut scope = ParamScope::empty(self.alloc);
         scope.signature_owner = Some(tc_key);
+        scope.begin_pointer_bounds();
         let (defaults, ty) = if info.foreign_abi.is_some() {
             // The outline classifies `extern { type T; }` as an alias with no RHS.
             // Give both signature expansion and body lookup the same nominal
@@ -3092,16 +3288,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             // Like a return type, the alias owns a distinct opaque per written
             // `impl Trait`. Its defining body is named separately by define_opaque.
             scope.return_owner = Some(tc_key);
-            let Ok(ty) = lower_type_ref(
-                &view,
-                TypeId(tid),
-                info.module,
-                &ctx,
-                &mut scope,
-                None,
-                &mut self.tys,
-                self.alloc,
-            ) else {
+            let lowered = lower_type_ref(
+                &view, TypeId(tid), info.module, &ctx, &mut scope, None, &mut self.tys, self.alloc,
+            );
+            finish_pointer_bounds(&mut scope, tc_key, self.alloc)?;
+            let Ok(ty) = lowered else {
                 return Ok(None);
             };
             if let Some(missing) = ctx.missing_alias.get() {
@@ -3116,9 +3307,16 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             self.predicates.insert(*opaque, core::mem::replace(bounds, Buffer::new_in(self.alloc)));
             opaques.push(*opaque);
         }
+        let pointer_bound = scope.alias_pointer_bound(&view, self.tys.view(), ty, &defaults)
+            .map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("alias pointer bound for {tc_key:?}: {why:?}"), self.alloc,
+            )))?;
+        if pointer_bound.is_some() {
+            self.enable_call_metadata()?;
+        }
         self.type_aliases.insert(
             tc_key,
-            LoweredTypeAlias { generics, defaults, ty, opaques },
+            LoweredTypeAlias { generics, defaults, ty, opaques, pointer_bound },
         );
         // Alias::method() allocates fresh arguments before substituting the
         // alias body. An array length must receive a const variable here.
@@ -3196,7 +3394,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut attrs = TypeAttrs::default();
         attrs.0 |= TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER;
         self.item_attrs.insert(tc_key, attrs);
-        let mut sig = LoweredFnSig::value(output, true, self.alloc);
+        let mut sig = LoweredFnSig::value(output, None, true, self.alloc);
         sig.parent_count = parent_count;
         self.fn_sigs.insert(tc_key, sig);
         Ok(())
@@ -3367,7 +3565,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     };
                     let field_ty = {
                         let ctx = head_ctx!(self, marks, tc_key, &[]);
-                        lower_type_ref(
+                        lower_component(
                             &view,
                             f.ty,
                             info.module,
@@ -3445,7 +3643,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             };
                             let fty = {
                                 let ctx = head_ctx!(self, marks, tc_key, &[]);
-                                lower_type_ref(
+                                lower_component(
                                     &view,
                                     f.ty,
                                     info.module,
@@ -3590,7 +3788,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 c_inputs.push(f.ty);
             }
             self.ctor_fns.insert(ckey, (tc_key, vidx));
-            let mut sig = LoweredFnSig::value(adt_out, false, self.alloc);
+            let mut sig = LoweredFnSig::value(adt_out, None, false, self.alloc);
             sig.own_count = generics;
             sig.declared_count = generics;
             sig.inputs = c_inputs;
@@ -3631,6 +3829,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let flags_bits = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing impl flags for {tc_key:?}"), self.alloc,
         )))?;
+        let const_container = crate::lower::ConstContainer::read(
+            &view, flags_bits, blaze_zir::parser_edition(self.names.edition(info.krate)), self.bump,
+        ).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("const impl stability for {tc_key:?}: {why:?}"), self.alloc,
+        )))?;
         let mut polarity = if (flags_bits & sig::NEGATIVE) != 0 {
             ImplPolarity::Negative
         } else {
@@ -3666,7 +3869,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     format_args!("impl parameter bounds {tc_key:?}: {why:?}"), self.alloc,
                 )))?;
             }
-            let Ok(self_ty) = lower_type_ref(
+            scope.begin_pointer_bounds();
+            let lowered = lower_component(
                 &view,
                 TypeId(self_tid),
                 info.module,
@@ -3675,7 +3879,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 None,
                 &mut self.tys,
                 self.alloc,
-            ) else {
+            );
+            finish_pointer_bounds(&mut scope, tc_key, self.alloc)?;
+            let Ok(self_ty) = lowered else {
                 return Ok(());
             };
             scope.self_ty = Some(self_ty);
@@ -3792,7 +3998,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 .map_err(|why| BootstrapError::Front(fmt_msg(
                                     format_args!("associated type parameters for {m_tc:?}: {why:?}"), self.alloc,
                                 )))?;
-                                if let Ok(rhs_ty) = lower_type_ref(
+                                m_scope.begin_pointer_bounds();
+                                if let Ok(rhs_ty) = lower_component(
                                     &m_view,
                                     TypeId(rhs_tid),
                                     m_info.module,
@@ -3804,6 +4011,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 ) {
                                     assoc_types.push((m_name, rhs_ty));
                                 }
+                                finish_pointer_bounds(&mut m_scope, m_tc, self.alloc)?;
                                 self.defer_signature_const(m_tc, &m_scope)?;
                             }
                         } else {
@@ -3820,23 +4028,20 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 }
                 ItemDetail::Fn { .. } => {
                     let mut m_scope = ParamScope::child_of(&scope, self.alloc);
+                    m_scope.const_container = const_container;
                     if let Some((self_param, _, _)) =
                         self.lower_fn_head(m_tc, m_info, &mut m_scope, &preds)?
                     {
-                        // In `const impl Trait for T` the methods have no individual
-                        // `const` token. Both type checking and CTFE need the impl's flag.
                         let alloc = self.alloc;
                         let missing = || BootstrapError::Front(fmt_msg(
                             format_args!("incomplete method metadata for {m_tc:?}"), alloc,
                         ));
-                        if flags_bits & sig::CONST != 0 {
-                            self.fn_sigs.get_mut(&m_tc).ok_or_else(missing)?.is_const = true;
-                            self.item_attrs.get_mut(&m_tc).ok_or_else(missing)?.0 |= TypeAttrs::CONST_BODY;
-                        }
                         // A trait's hidden caller-location parameter is inherited by overrides.
                         if let Some(tr) = trait_key {
                             if let Some(decl) = self.buckets.assoc_items.get(&(tr, m_name)) {
                                 if let Some(signature) = self.fn_sigs.get(&decl.item) {
+                                    let method = self.fn_sigs.get(&m_tc).ok_or_else(missing)?;
+                                    method.check_callback_override(signature, m_tc, alloc)?;
                                     // All trait members are indexed before impls. Each
                                     // synthetic type takes the corresponding part of
                                     // this override's output in the impl's own binder.
@@ -3844,10 +4049,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     if let Some(&(start, end)) = self.method_opaques.get(&decl.item) {
                                         let rows = self.buckets.traits.get(&tr)
                                             .and_then(|t| t.assoc_types.get(start..end)).ok_or_else(missing)?;
-                                        let output = self.fn_sigs.get(&m_tc).ok_or_else(missing)?.output;
                                         for row in rows {
                                             let place = blaze_build::instance::rpitit_place(
-                                                types, signature.output, types, output, row.item, self.alloc,
+                                                types, signature.output, types, method.output, row.item, self.alloc,
                                             ).map_err(|why| BootstrapError::Front(fmt_msg(
                                                 format_args!("impl method {:?} return type: {why}", m_info.name), self.alloc,
                                             )))?;
@@ -3874,8 +4078,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     let mut m_scope = ParamScope::child_of(&scope, self.alloc);
                     self.lower_const_head(m_tc, m_info, &mut m_scope, &preds)?;
                     // A cfg-disabled declaration has neither a signature nor visibility.
-                    if self.fn_sigs.get(&m_tc).is_none() {
-                        continue;
+                    let Some(value) = self.fn_sigs.get(&m_tc) else { continue };
+                    if let Some(signature) = trait_key
+                        .and_then(|tr| self.buckets.assoc_items.get(&(tr, m_name)))
+                        .and_then(|decl| self.fn_sigs.get(&decl.item))
+                    {
+                        value.check_callback_override(signature, m_tc, self.alloc)?;
                     }
                     self.buckets.insert_assoc(
                         tc_key,
@@ -3975,6 +4183,30 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         Ok(())
     }
 
+    // A legacy graph can first reveal a mark on a later declaration, even a
+    // block item. Fill earlier labels once, without taxing unmarked Rust.
+    fn enable_call_metadata(&mut self) -> Result<(), BootstrapError<'n>> {
+        if self.needs_call_metadata {
+            return Ok(());
+        }
+        for (&key, &info) in self.items.iter() {
+            if !matches!(info.detail, ItemDetail::Fn { .. }) || !self.fn_sigs.contains_key(&key) {
+                continue;
+            }
+            let scratch = blaze_own::HeapArena::new();
+            let (zir, _) = self.signature(info, scratch.alloc())?;
+            let params = ParamLabels::from_signature(&zir.view(), self.alloc).map_err(|why| BootstrapError::Front(
+                fmt_msg(format_args!("parameter labels for {key:?}: {why:?}"), self.alloc),
+            ))?;
+            let sig = self.fn_sigs.get_mut(&key).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                format_args!("missing signature for {key:?}"), self.alloc,
+            )))?;
+            sig.params = Some(params);
+        }
+        self.needs_call_metadata = true;
+        Ok(())
+    }
+
     fn lower_fn_head(
         &mut self,
         tc_key: ItemKey,
@@ -3998,7 +4230,17 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 format_args!("invalid function mode in {tc_key:?}"), self.alloc,
             )));
         }
-        let fn_mode = sig::fn_mode(flags);
+        let fn_mode = view.fn_mode();
+        let explicit = self.names.krate(info.krate).implicit.std.blaze_edition()
+            .is_some_and(edition::BlazeEdition::forces_explicit_effects);
+        if explicit && flags & sig::ASYNC != 0 {
+            // Declarations have no body to check. Diagnose before looking up Future.
+            let code = blaze_typeck::DiagCode::BlazeEditionAsyncDenied.code();
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("{code} in {:?}: use the suspend effect in place of async fn", info.name),
+                self.alloc,
+            )));
+        }
         let has_body = (flags & sig::HAS_BODY) != 0;
         // A foreign declaration defaults to unsafe unless it says `safe`.
         let safety = if (flags & sig::UNSAFE) != 0
@@ -4016,7 +4258,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 BootstrapError::Front(fmt_msg(format_args!("ABI of {:?}: {why:?}", info.name), self.alloc))
             })?,
         };
-        let meta = parse_fn_meta(&view, flags, signature.alloc()).map_err(|why| BootstrapError::Front(fmt_msg(
+        scope.begin_pointer_bounds();
+        let meta = parse_fn_meta(
+            &view, flags, signature.alloc(), blaze_zir::parser_edition(self.names.edition(info.krate)),
+            self.bump, scope.const_container,
+        ).map_err(|why| BootstrapError::Front(fmt_msg(
             format_args!("function attributes for {tc_key:?}: {why:?}"), self.alloc,
         )))?;
         if meta.extern_weak {
@@ -4054,7 +4300,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         preds.extend_from_slice(parent_preds);
 
         scope.signature_owner = Some(tc_key);
-        let (inputs, using_params, self_param, receiver, output) = {
+        let (inputs, using_params, self_param, receiver, using_caps, fn_ptr_effects, output) = {
             let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key)?);
             collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc)
                 .map_err(|why| BootstrapError::Front(fmt_msg(
@@ -4075,7 +4321,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 format_args!("function predicates for {tc_key:?}: {why:?}"), self.alloc,
             )))?;
 
-            let (inputs, using_params, self_param, receiver) = lower_fn_params(
+            let (inputs, using_params, self_param, receiver, using_caps, fn_ptr_effects) = lower_fn_params(
                 &view,
                 info.module,
                 &ctx,
@@ -4100,7 +4346,26 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             ).map_err(|err| BootstrapError::Front(fmt_msg(
                 format_args!("return type lowering failed for {:?}: {err:?}", info.name), self.alloc,
             )))?;
-            (inputs, using_params, self_param, receiver, output)
+            (inputs, using_params, self_param, receiver, using_caps, fn_ptr_effects, output)
+        };
+        let output_pointer_bound = scope.output_pointer_bound(&view);
+        let effect_marks = scope.effect_marks.take().unwrap_or_default();
+        let effects = crate::effects::declaration(&view, explicit, flags & sig::PURE != 0, effect_marks)
+            .map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("effect declaration for {tc_key:?}: {why:?}"), self.alloc,
+            )))?;
+        self.has_bounded_fn_ptrs |= !fn_ptr_effects.is_empty() || output_pointer_bound.is_some();
+        if self.has_bounded_fn_ptrs || effects.declared.is_some() || matches!(effects.effective, EffectRow::Poly { .. })
+            || explicit_empty_using || !using_params.is_empty()
+        {
+            self.enable_call_metadata()?;
+        }
+        let params = if self.needs_call_metadata {
+            Some(ParamLabels::from_signature(&view, self.alloc).map_err(|why| BootstrapError::Front(fmt_msg(
+                format_args!("parameter labels for {tc_key:?}: {why:?}"), self.alloc,
+            )))?)
+        } else {
+            None
         };
 
         self.defer_signature_const(tc_key, scope)?;
@@ -4140,12 +4405,18 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     None
                 },
                 legacy_const_generics,
+                params,
                 inputs,
                 output,
                 using_params,
+                using_caps: effects.declared.map_or(using_caps, |row| const_using_caps(row, using_caps)),
+                effects: effects.effective,
+                fn_ptr_effects,
+                output_pointer_bound,
                 explicit_empty_using,
                 has_body,
                 is_const: meta.is_const,
+                stability: meta.stability,
                 // Optional intrinsics supply their semantics in core (for
                 // example is_val_statically_known). Use that body when there
                 // is no table entry. Declarations still require an intrinsic.
@@ -4158,6 +4429,22 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             },
         );
         Ok(Some((self_param, receiver, flags)))
+    }
+
+    fn intrinsic(&self, item: ItemKey) -> Option<BuildIntrinsic> {
+        if self.runtime_declarations.get(&item).copied() == Some("__rust_no_alloc_shim_is_unstable_v2") {
+            return Some(BuildIntrinsic::Table(BuiltinIntrinsic::AllocShimMarker));
+        }
+        let sig = self.fn_sigs.get(&item)?;
+        if sig.header.abi == blaze_typeck::Abi::LlvmIntrinsic {
+            let &Ok(Some(symbol)) = &sig.symbol else { return None };
+            return blaze_build::intrinsics::target::named(symbol.raw).ok().map(BuildIntrinsic::Target);
+        }
+        if !sig.is_intrinsic {
+            return None;
+        }
+        let name = self.items.get(&item)?.name?;
+        BuiltinIntrinsic::named(name).ok().map(BuildIntrinsic::Table)
     }
 
     /// A global allocator expands to the four __rust_* definitions. In its
@@ -4181,7 +4468,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         &mut self,
         key: ItemKey,
         info: IndexedItem<'n>,
-        meta: &crate::lower::ParsedFnMeta<'_>,
+        meta: &crate::lower::ParsedFnMeta<'_, '_>,
         has_body: bool,
     ) -> Result<Result<Option<&'n NativeName<'n>>, Text<'n>>, BootstrapError<'n>> {
         let foreign = info.foreign_abi.is_some();
@@ -4450,12 +4737,25 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let flags = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing constant flags for {tc_key:?}"), self.alloc,
         )))?;
+        let meta = parse_fn_meta(
+            &view, flags, signature.alloc(), blaze_zir::parser_edition(self.names.edition(info.krate)),
+            self.bump, None,
+        ).map_err(|why| BootstrapError::Front(fmt_msg(
+            format_args!("constant attributes for {tc_key:?}: {why:?}"), self.alloc,
+        )))?;
+        attrs.0 |= meta.type_attrs.0 & TypeAttrs::DO_NOT_CONST_CHECK;
         let has_body = (flags & sig::HAS_BODY) != 0;
         self.record_param_names(tc_key, scope);
         self.predicates.insert(tc_key, preds);
         self.const_params.insert(tc_key, cp);
         self.item_attrs.insert(tc_key, attrs);
-        let mut sig = LoweredFnSig::value(value_ty, has_body, self.alloc);
+        let bound = scope.output_pointer_bound(&view);
+        if bound.is_some() {
+            self.has_bounded_fn_ptrs = true;
+            self.enable_call_metadata()?;
+        }
+        let mut sig = LoweredFnSig::value(value_ty, bound, has_body, self.alloc);
+        sig.stability = meta.stability;
         sig.parent_count = scope.parent_count;
         sig.own_count = scope.own_count;
         sig.declared_count = scope.declared_count;
@@ -4479,7 +4779,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         )))?;
         let mutable = (flags & sig::MUT) != 0;
         let has_body = (flags & sig::HAS_BODY) != 0;
-        let meta = parse_fn_meta(&view, flags, signature.alloc()).map_err(|why| BootstrapError::Front(fmt_msg(
+        let meta = parse_fn_meta(
+            &view, flags, signature.alloc(), blaze_zir::parser_edition(self.names.edition(info.krate)),
+            self.bump, None,
+        ).map_err(|why| BootstrapError::Front(fmt_msg(
             format_args!("static attributes for {tc_key:?}: {why:?}"), self.alloc,
         )))?;
         let symbol = self.declaration_symbol(tc_key, info, &meta, has_body)?;
@@ -4507,7 +4810,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
         };
         self.defer_signature_const(tc_key, &scope)?;
-        let mut attrs = TypeAttrs::default();
+        let mut attrs = TypeAttrs(meta.type_attrs.0 & TypeAttrs::DO_NOT_CONST_CHECK);
         if has_body {
             attrs.0 |= TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER;
         }
@@ -4515,8 +4818,19 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         self.statics.insert(tc_key, StaticItem {
             thread_local: meta.thread_local, mutable, extern_weak: meta.extern_weak,
         });
-        let mut sig = LoweredFnSig::value(value_ty, has_body, self.alloc);
+        let bound = scope.output_pointer_bound(&view);
+        if mutable && bound.is_some() {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("cannot enforce callback bounds on writes to mutable static {tc_key:?}"), self.alloc,
+            )));
+        }
+        if bound.is_some() {
+            self.has_bounded_fn_ptrs = true;
+            self.enable_call_metadata()?;
+        }
+        let mut sig = LoweredFnSig::value(value_ty, bound, has_body, self.alloc);
         sig.is_const = has_body;
+        sig.stability = meta.stability;
         sig.symbol = symbol;
         self.fn_sigs.insert(tc_key, sig);
         Ok(())
@@ -4530,6 +4844,83 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
         }
         out
+    }
+
+    fn signature_pending(&self, item: ItemKey) -> bool {
+        match &self.frozen_heads {
+            Some(heads) => heads.get(&item).is_some(),
+            None => self.pending_signatures.borrow().get(&item).is_some(),
+        }
+    }
+
+    fn const_kind(&self, item: ItemKey) -> FnKind {
+        if let Some(&(adt, variant)) = self.ctor_fns.get(&item) {
+            return FnKind::Ctor { adt, variant };
+        }
+        if self.signature_pending(item) {
+            return FnKind::Missing(blaze_consteval::Fact::Signature);
+        }
+        if let Some(sig) = self.fn_sigs.get(&item) {
+            if self.panic_langs.contains_key(&item) {
+                return FnKind::Panic;
+            }
+            // Read the declared marker, including optional intrinsics with a Rust body.
+            if self.item_attrs.get(&item).is_some_and(|a| a.0 & TypeAttrs::INTRINSIC != 0) {
+                let Some(name) = self.items.get(&item).and_then(|i| i.name) else {
+                    return FnKind::Missing(blaze_consteval::Fact::IntrinsicName);
+                };
+                match BuiltinIntrinsic::named(name) {
+                    Ok(which) => return FnKind::Intrinsic(which),
+                    Err(_) if !sig.has_body => return FnKind::UnknownIntrinsic,
+                    Err(_) => {}
+                }
+            }
+            if sig.is_const {
+                return FnKind::Const;
+            }
+        }
+        FnKind::NotConst
+    }
+
+    /// Both the checker and evaluator ask against the caller's crate and signature.
+    fn unstable_feature(&self, owner: ItemKey, callee: ItemKey) -> Option<Name> {
+        let gate = self.fn_sigs.get(&callee)?.stability.unstable?;
+        let feature = Name::of(gate.feature);
+        let caller = self.fn_sigs.get(&owner);
+        if self.item_attrs.get(&owner).is_some_and(|a| a.do_not_const_check()) {
+            return None;
+        }
+        if let Some(sig) = caller {
+            let allowed = &sig.stability.allowed;
+            if allowed.contains(&feature) || gate.implied_by.is_some_and(|by| allowed.contains(&Name::of(by))) {
+                return None;
+            }
+        }
+        let declaration = self.anon_consts.get(&owner).map_or(owner, |&(parent, _)| parent);
+        if let Some(info) = self.items.get(&declaration) {
+            let root = self.names.krate(info.krate).crate_root.as_ref();
+            let enabled = |name: &str| root.features.binary_search(&name).is_ok();
+            if enabled(gate.feature) || gate.implied_by.is_some_and(enabled) {
+                return None;
+            }
+            if enabled("staged_api") {
+                let same_crate = self.items.get(&callee).is_some_and(|i| i.krate == info.krate);
+                let same_gate = caller.and_then(|s| s.stability.unstable).is_some_and(|g| g.feature == gate.feature);
+                if same_crate || same_gate {
+                    return None;
+                }
+            }
+        }
+        Some(feature)
+    }
+
+    // Reads::fn_facts can reuse the rooted signature only if all four
+    // optional metadata columns are absent. Gate before the map lookup.
+    fn call_metadata(&self, item: ItemKey) -> Option<&LoweredFnSig<'n>> {
+        if !self.needs_call_metadata {
+            return None;
+        }
+        self.fn_sigs.get(&item)
     }
 
     fn fn_sig_view(&self, item: ItemKey) -> Option<FnSig<'_>> {
@@ -5499,6 +5890,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let display_name = info.name.unwrap_or("<anon>");
         let mut cfg = self.crate_cfg(krate);
         let names = self.names.krate(krate);
+        let blaze_edition = names.implicit.std.blaze_edition();
         let written = if matches!(source, Some(AnonSource::Expanded { .. })) {
             None
         } else {
@@ -5754,7 +6146,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut conversion_arena = blaze_own::HeapArena::new();
         let mut infer_arena = blaze_own::HeapArena::new();
         let mut pending: Buffer<'n, PendingConst> = Buffer::new_in(self.alloc);
-        let (tc_body, checked) = loop {
+        let (tc_body, checked, arguments) = loop {
             conversion_arena.reset();
             if !pending.is_empty() {
                 // Register the whole batch before evaluating any dependencies.
@@ -5874,16 +6266,20 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
             drop(adapter.copied);
 
+            let specs = call_arg_specs(&zir_view, &tc_body.view(body_tys.view()), conversion_arena.alloc())
+                .map_err(|why| BootstrapError::Front(fmt_msg(
+                    format_args!("argument labels in `{display_name}`: {why:?}"), self.alloc,
+                )))?;
             let mut hints = Needs::new_in(conversion_arena.alloc());
-            let checked = 'settle: {
+            let settled = 'settle: {
                 for _round in 0..MAX_CHECK_ROUNDS {
                     infer_arena.reset();
                     {
                         let zir_view = zir_body.view();
                         self.set_active_body(item, &modules, &zir_view, &tc_body)?;
                     }
-                    let body_view: BodyView<'_> = tc_body.view(body_tys.view());
-                    let mut infer = InferCtx::analysis_in(infer_arena.alloc());
+                    let mut body_view: BodyView<'_> = tc_body.view(body_tys.view());
+                    body_view.blaze_edition = blaze_edition;
                     let requests: core::cell::RefCell<Buffer<'_, PendingConst>> =
                         core::cell::RefCell::new(Buffer::new_in(infer_arena.alloc()));
                     let resolve = |slot: u32, output: PTy| {
@@ -5893,7 +6289,40 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         });
                         Some(arg.key)
                     };
-                    match check_with_const_args(&body_view, self, &mut infer, &hints, &resolve, infer_arena.alloc()).map_err(|err| {
+                    // Only check_with_const_args can suspend on a deferred
+                    // slot. Never retain an unlabelled result for a labelled
+                    // body, even when no slot requested another conversion.
+                    let check_labels = || {
+                        let mut infer = InferCtx::analysis_in(infer_arena.alloc());
+                        let extras = blaze_typeck::CheckExtras {
+                            named_specs: Some(specs.as_slice()),
+                            ..blaze_typeck::CheckExtras::default()
+                        };
+                        blaze_typeck::check_with_extras(
+                            &body_view, self, &mut infer, &hints, extras, infer_arena.alloc(),
+                        ).map(|(outcome, report)| {
+                            let alloc = infer_arena.alloc();
+                            let guard = blaze_own::LinearGuard::new(report, move |report| report.drop_with(alloc));
+                            (outcome, Some(guard))
+                        })
+                    };
+                    let check_callbacks = self.has_bounded_fn_ptrs && deferred.is_empty();
+                    if check_callbacks {
+                        self.callback_phase.set(callbacks::Phase::Shape);
+                    }
+                    let result = if !specs.is_empty() && deferred.is_empty() {
+                        check_labels()
+                    } else {
+                        let mut infer = InferCtx::analysis_in(infer_arena.alloc());
+                        check_with_const_args(
+                            &body_view, self, &mut infer, &hints, &resolve, infer_arena.alloc(),
+                        ).and_then(|outcome| match outcome {
+                            Outcome::Done(_) if !specs.is_empty() => check_labels(),
+                            Outcome::Done(_) | Outcome::Need(_) => Ok((outcome, None)),
+                        })
+                    };
+                    let phase = check_callbacks.then(|| self.callback_phase.replace(callbacks::Phase::Exact));
+                    let (outcome, report) = result.map_err(|err| {
                         let mut message = fmt_msg(
                             format_args!("typeck error in `{display_name}`: {err:?}"), self.alloc,
                         );
@@ -5924,18 +6353,35 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             self.describe_array_length(*array, *length, body_tys.view(), &mut message);
                         }
                         BootstrapError::Typeck(message)
-                    })? {
-                        Outcome::Done(c) => {
+                    })?;
+                    match outcome {
+                        Outcome::Done(mut c) => {
                             if let (true, Some(arg)) = (c.diags.is_empty(), deferred.first()) {
                                 return Err(BootstrapError::Typeck(fmt_msg(
                                     format_args!("unresolved const argument in `{display_name}` at {:?}", arg.range),
                                     self.alloc,
                                 )));
                             }
-                            let kept = c.copy_in(self.alloc).map_err(|err| BootstrapError::Typeck(fmt_msg(
+                            callbacks::check(
+                                self, &body_view, &body_tys, &mut c, &specs,
+                                report.as_deref(), phase, infer_arena.alloc(),
+                            )?;
+                            let mut kept = c.copy_in(self.alloc).map_err(|err| BootstrapError::Typeck(fmt_msg(
                                 format_args!("keeping checked types for `{display_name}`: {err:?}"), self.alloc,
                             )))?;
-                            break 'settle Some(kept);
+                            // Retain the permutation before resetting inference storage.
+                            // AIR reorders operands and CTFE reorders register reads.
+                            let arguments = match report.as_deref() {
+                                Some(plan) if c.diags.is_empty() => {
+                                    arguments::lower(self, &body_view, &mut kept, plan, self.alloc)
+                                        .map_err(|why| BootstrapError::Typeck(fmt_msg(
+                                            format_args!("lowering named arguments in `{display_name}`: {why}"),
+                                            self.alloc,
+                                        )))?
+                                }
+                                Some(_) | None => None,
+                            };
+                            break 'settle Some((kept, arguments));
                         }
                         Outcome::Need(needs) => {
                             if !requests.borrow().is_empty() {
@@ -5945,7 +6391,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             let mut progressed = false;
                             for &q in needs.missing.iter() {
                                 match q {
-                                    Question::FnSig(key) => {
+                                    Question::FnSig(key) | Question::ConstCall(key) => {
                                         self.settle_signature(key, ground, layouts, codes)?;
                                         progressed = true;
                                     }
@@ -5981,7 +6427,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     | Question::AssocGenerics(..) | Question::TypeAlias(..)
                                     | Question::FieldDefaults(..) | Question::MemberVisible(..)
                                     | Question::MemberUnstable(..) | Question::AdtHeader(..)
-                                    | Question::ConstCall(..) | Question::SameCrate(..) => {}
+                                    | Question::SameCrate(..) => {}
                                 }
                             }
                             if !progressed {
@@ -6005,9 +6451,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     self.alloc,
                 )));
             };
-            if let Some(checked) = checked {
+            if let Some((checked, arguments)) = settled {
                 let retained = with alloc = self.alloc { tc_body.copy_in() };
-                break (retained, checked);
+                break (retained, checked, arguments);
             }
         };
 
@@ -6118,10 +6564,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             .map_or(0, |s| s.parent_count.saturating_add(s.own_count));
         let entry = CheckedBodyEntry::new(
             text,
+            blaze_edition,
             zir_body,
             body_tys,
             tc_body,
             checked,
+            arguments.map(|overlay| &*self.bump.alloc_val(overlay)),
             generics,
             self.alloc,
             infer_arena.alloc(),
@@ -6364,6 +6812,13 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 Ok((file, offset, _)) => append_msg(message, format_args!(" in {} at byte {offset}", file.shown)),
                 Err(gap) => append_msg(message, format_args!(" source unavailable: {gap:?}")),
             }
+            if matches!(item.detail, ItemDetail::Fn { .. }) {
+                if let Some(sig) = self.fn_sigs.get(&key) {
+                    for &(index, bound) in sig.fn_ptr_effects.iter() {
+                        append_msg(message, format_args!(" callback input {index} permits {bound:?}"));
+                    }
+                }
+            }
         } else {
             append_msg(message, format_args!("\n  {role} unindexed [{:032x}]", key.0));
         }
@@ -6403,14 +6858,58 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
 impl World for BootstrapWorld<'_, '_> {
     fn fn_sig(&self, _seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
-        let pending = match &self.frozen_heads {
-            Some(heads) => heads.get(&item).is_some(),
-            None => self.pending_signatures.borrow().get(&item).is_some(),
-        };
-        if pending {
+        if self.signature_pending(item) {
             return Err(Missing);
         }
         Ok(self.fn_sig_view(item))
+    }
+
+    fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(self.call_metadata(item).and_then(|sig| sig.params.as_ref()).map(|p| p.names.as_slice()))
+    }
+
+    fn fn_param_positional_opt_out(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[bool]>> {
+        Ok(self.call_metadata(item).and_then(|sig| sig.params.as_ref()).map(|p| p.positional_opt_out.as_slice()))
+    }
+
+    fn fn_effect_row(&self, _: Seal, item: ItemKey) -> Fetch<Option<EffectRow>> {
+        Ok(self.call_metadata(item).map(|sig| callbacks::row(&self.callback_phase, sig.effects)))
+    }
+
+    fn fn_using_caps(&self, _: Seal, item: ItemKey) -> Fetch<Option<ConstUsingCaps>> {
+        Ok(self.call_metadata(item).and_then(|sig| sig.const_caps()))
+    }
+
+    fn const_call(&self, _: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<blaze_typeck::ConstCallStatus> {
+        use blaze_typeck::ConstCallStatus;
+        match self.const_kind(callee) {
+            FnKind::Ctor { .. } | FnKind::Panic => return Ok(ConstCallStatus::Allowed),
+            FnKind::Missing(blaze_consteval::Fact::IntrinsicName) => return Ok(ConstCallStatus::Allowed),
+            FnKind::Missing(_) => return Err(Missing),
+            FnKind::Const | FnKind::Intrinsic(_) => {}
+            FnKind::UnknownIntrinsic => {
+                let sig = self.fn_sigs.get(&callee).ok_or(Missing)?;
+                if !sig.is_const && !sig.stability.stable && sig.stability.unstable.is_none() {
+                    return Ok(ConstCallStatus::NotConst);
+                }
+            }
+            FnKind::NotConst => {
+                if let Some(feature) = self.unstable_feature(caller, callee) {
+                    let owner = self.anon_consts.get(&caller).map_or(caller, |&(parent, _)| parent);
+                    let edition = self.items.get(&owner)
+                        .and_then(|info| self.names.krate(info.krate).implicit.std.blaze_edition());
+                    let purity = self.fn_sigs.get(&callee).and_then(|sig| sig.call_purity(edition));
+                    if purity == Some(ConstPurityVerdict::AllowedByPurity) {
+                        return Ok(ConstCallStatus::Unstable(feature));
+                    }
+                }
+                return Ok(ConstCallStatus::NotConst);
+            }
+        }
+        Ok(match self.unstable_feature(caller, callee) {
+            Some(feature) => ConstCallStatus::Unstable(feature),
+            None => ConstCallStatus::Allowed,
+        })
     }
 
     fn predicates(&self, _seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
@@ -6863,7 +7362,14 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
                 what: "async fn signature missing Future::Output", range: view.site(view.type_range(t)?)?,
             });
         }
-        lower_type_ref(view, t, self.module, self.ctx, self.scope, None, tys, self.alloc)
+        let ty = lower_type_ref(view, t, self.module, self.ctx, self.scope, None, tys, self.alloc)?;
+        if self.scope.pointer_bound(t).is_some() {
+            return Err(Refused::Form {
+                what: "function pointer effect bounds in body annotations are unsupported",
+                range: view.site(view.type_range(t)?)?,
+            });
+        }
+        Ok(ty)
     }
 
     fn name_arg(
@@ -7452,7 +7958,42 @@ impl<'n> BootstrapWorld<'_, 'n> {
     }
 }
 
+impl WorldLayoutFacts<'_, '_, '_> {
+    // Inline constants and promotions share the checked owner's edition and stability.
+    fn caller_owner(&self, caller: ItemKey) -> ItemKey {
+        self.body_root.filter(|root| root.item == caller).map_or(caller, |root| root.owner)
+    }
+
+    fn call_purity(&self, caller: ItemKey, callee: ItemKey) -> Option<ConstPurityVerdict> {
+        let owner = self.caller_owner(caller);
+        let body = self.world.checked_bodies.get(&owner)?;
+        self.world.fn_sigs.get(&callee)?.call_purity(body.blaze_edition)
+    }
+}
+
 impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
+    fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<Name> {
+        self.world.unstable_feature(self.caller_owner(caller), callee)
+    }
+
+    fn option_adt(&self) -> Option<ItemKey> {
+        let variant = self.world.lang_item_raw(LangItem::OptionNone)
+            .or_else(|| self.world.lang_item_raw(LangItem::OptionSome))?;
+        self.world.variant_parents.get(&variant).map(|&(adt, _, _)| adt)
+    }
+
+    fn result_adt(&self) -> Option<ItemKey> {
+        self.world.result_adt
+    }
+
+    fn is_pure_consteval(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        self.call_purity(caller, callee) == Some(ConstPurityVerdict::AllowedByPurity)
+    }
+
+    fn const_purity_denied(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        matches!(self.call_purity(caller, callee), None | Some(ConstPurityVerdict::RejectedImpure { .. }))
+    }
+
     fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
         Some(self)
     }
@@ -7469,7 +8010,7 @@ impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
             return Err(Missing);
         };
         let mut typed = Typed::new(
-            entry.body_view(),
+            entry.ctfe_view(),
             &entry.checked,
             entry.text,
             entry.lits.lend(),
@@ -7484,32 +8025,7 @@ impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
     }
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {
-        if let Some(&(adt, variant)) = self.world.ctor_fns.get(&item) {
-            return FnKind::Ctor { adt, variant };
-        }
-        if let Some(sig) = self.world.fn_sigs.get(&item) {
-            if sig.is_intrinsic {
-                if let Some(name) = self.world.items.get(&item).and_then(|i| i.name) {
-                    return match BuiltinIntrinsic::named(name) {
-                        Ok(which) => FnKind::Intrinsic(which),
-                        Err(_) => FnKind::UnknownIntrinsic,
-                    };
-                }
-                return FnKind::UnknownIntrinsic;
-            }
-            if let Some(info) = self.world.items.get(&item) {
-                if matches!(info.name, Some("panic" | "panic_str" | "panic_display" | "panic_fmt"))
-                    && matches!(self.world.names.krate(info.krate).name, "core" | "std")
-                {
-                    return FnKind::Panic;
-                }
-            }
-            if sig.is_const {
-                return FnKind::Const;
-            }
-            return FnKind::NotConst;
-        }
-        FnKind::NotConst
+        self.world.const_kind(item)
     }
 
     fn resolve(
@@ -7908,19 +8424,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
     }
 
     fn intrinsic(&self, item: ItemKey) -> Option<BuildIntrinsic> {
-        if self.world.runtime_declarations.get(&item).copied() == Some("__rust_no_alloc_shim_is_unstable_v2") {
-            return Some(BuildIntrinsic::Table(BuiltinIntrinsic::AllocShimMarker));
-        }
-        let sig = self.world.fn_sigs.get(&item)?;
-        if sig.header.abi == blaze_typeck::Abi::LlvmIntrinsic {
-            let &Ok(Some(symbol)) = &sig.symbol else { return None };
-            return blaze_build::intrinsics::target::named(symbol.raw).ok().map(BuildIntrinsic::Target);
-        }
-        if !sig.is_intrinsic {
-            return None;
-        }
-        let name = self.world.items.get(&item)?.name?;
-        BuiltinIntrinsic::named(name).ok().map(BuildIntrinsic::Table)
+        self.world.intrinsic(item)
     }
 
     fn static_item(&self, item: ItemKey) -> Option<StaticItem> {
@@ -8028,7 +8532,8 @@ fn body_const_recipe<'n>(
 ) -> Result<BodyConstRecipe<'n>, BootstrapError<'n>> {
     let alloc = bump.alloc();
     let mut roots = Buffer::with_capacity_in(entry.checked.promoted.len(), scratch);
-    for (i, expr) in entry.tc_body.exprs.iter().enumerate() {
+    let body = entry.body_view();
+    for (i, expr) in body.exprs.iter().enumerate() {
         if matches!(expr, blaze_typeck::Expr::ConstBlock { .. }) {
             let block = ExprId(u32::try_from(i).map_err(|_| BootstrapError::Front(fmt_msg(
                 format_args!("const block index {i} exceeds u32 in {owner:?}"), alloc,
@@ -8042,7 +8547,7 @@ fn body_const_recipe<'n>(
     for &borrow in entry.checked.promoted.iter() {
         // An explicit borrow evaluates the operand including its adjustments. For
         // indexing and implicit borrows the builder applies the outer adjustments.
-        let expr = entry.tc_body.exprs.get(crate::index(borrow.0)).ok_or_else(|| BootstrapError::Front(fmt_msg(
+        let expr = body.exprs.get(crate::index(borrow.0)).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("invalid promoted expression {borrow:?} in {owner:?}"), alloc,
         )))?;
         let (root, skip_adjusts) = if let blaze_typeck::Expr::Ref { operand, .. } = expr {
@@ -9026,7 +9531,9 @@ fn pointer_candidate(
     if info.container.is_some() || info.written_by.is_some() || info.local_location.is_some() {
         return None;
     }
-    *candidates.entry(instance.item).or_insert_with(|| crate::lower::pointer_identity(info.text))
+    *candidates.entry(instance.item).or_insert_with(|| {
+        crate::lower::pointer_identity(info.text, world.names.edition(info.krate))
+    })
 }
 
 fn pointer_template_eligible<'s>(
@@ -9036,7 +9543,7 @@ fn pointer_template_eligible<'s>(
     pointee: PTy,
     ground: &mut PortableTys<'_>,
     layouts: &mut Layouts<Alloc<'_>>,
-    starts: &mut Map<ContentId, Map<u32, (), FixedState, Alloc<'s>>, FixedState, Alloc<'s>>,
+    starts: &mut Map<(ContentId, blaze_surface::Edition), Map<u32, (), FixedState, Alloc<'s>>, FixedState, Alloc<'s>>,
     work: Alloc<'s>,
     scratch: Alloc<'_>,
 ) -> Option<()> {
@@ -9062,13 +9569,16 @@ fn pointer_template_eligible<'s>(
         return None;
     }
     let (file, start, fixed) = source_anchor(world.names, &world.locations, &world.items, item).ok()?;
-    let text = world.items.get(&item)?.text;
+    let info = world.items.get(&item)?;
+    let text = info.text;
     let at = crate::index(start);
     let end = at.checked_add(text.len())?;
     if fixed || file.text.get(at..end)? != text {
         return None;
     }
-    let offsets = starts.entry(file.id).or_insert_with(|| crate::lower::free_function_starts(file.text, work));
+    let edition = world.names.edition(info.krate);
+    let offsets = starts.entry((file.id, edition))
+        .or_insert_with(|| crate::lower::free_function_starts(file.text, edition, work));
     offsets.get(&start)?;
     let pointer = if nonnull { PNode::Ref(Mutbl::Not, pointee) } else { PNode::Ptr(Mutbl::Not, pointee) };
     let ty = ground.intern(pointer).ok()?;
@@ -9900,8 +10410,8 @@ fn walk<'a>(
                 let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(0) });
                 let adts = BodyBuildAdts::new(world, target.owner, Some(&zir), &pre_eval, scratch_bump);
                 let mut subst = Subst { args: &[], ground: ground_tys, scratch };
-                let built = blaze_build::build_mono_outline(
-                    &entry.body_view(), &entry.checked, &sig, target, &mut subst, &adts, scratch,
+                let built = arguments::build_mono_outline(
+                    entry, &sig, target, &mut subst, &adts, scratch,
                 ).map_err(|err| BootstrapError::Build(fmt_msg(
                     format_args!("building outline {target:?}: {err:?}"), alloc,
                 )))?;
@@ -9976,7 +10486,6 @@ fn walk<'a>(
                         let entry = world.checked_bodies.get(&cl.owner).ok_or_else(|| BootstrapError::Front(fmt_msg(
                             format_args!("missing checked body for {:?}", cl.owner), alloc,
                         )))?;
-                        let bv = entry.body_view();
                         let zir_view = entry.zir.view();
                         let sig_view = world.fn_sig_view(cl.owner).ok_or_else(|| {
                             BootstrapError::Front(fmt_msg(
@@ -9987,9 +10496,8 @@ fn walk<'a>(
                         let mut subst =
                             Subst { args: &owner_args, ground: ground_tys, scratch };
                         let adts = BodyBuildAdts::new(world, cl.owner, Some(&zir_view), &pre_eval, scratch_bump);
-                        let result = build_closure(
-                            &bv,
-                            &entry.checked,
+                        let result = arguments::build_closure(
+                            entry,
                             cl.ordinal,
                             which,
                             &sig_view,
@@ -10211,7 +10719,6 @@ fn walk<'a>(
                 let entry = world.checked_bodies.get(&instance.item).ok_or_else(|| BootstrapError::Front(fmt_msg(
                     format_args!("missing checked body for {:?}", instance.item), alloc,
                 )))?;
-                let bv = entry.body_view();
                 let zir_view = entry.zir.view();
                 let sig_view = world.fn_sig_view(instance.item).ok_or_else(|| {
                     BootstrapError::Front(fmt_msg(
@@ -10221,7 +10728,7 @@ fn walk<'a>(
                 })?;
                 let mut subst = Subst { args: &args_buf, ground: ground_tys, scratch };
                 let adts = BodyBuildAdts::new(world, instance.item, Some(&zir_view), &pre_eval, scratch_bump);
-                let result = build(&bv, &entry.checked, &sig_view, &mut subst, &adts, scratch);
+                let result = arguments::build(entry, &sig_view, &mut subst, &adts, scratch);
                 if result.is_err() {
                     if let Some(request) = adts.facts.pending.take() {
                         batch.invalidate();

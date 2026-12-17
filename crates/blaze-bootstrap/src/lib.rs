@@ -11,7 +11,7 @@
 //! 5. [`lower`], [`buckets`], [`consteval`], [`front`]: offline `BootstrapWorld` over `Names`
 //!    with full trait impl buckets (`blaze-impls`), trait definitions, inherent impls, generic
 //!    bounds & associated-type normalization (`blaze-solve`/`blaze-typeck`), compile-time
-//!    constant evaluation (`blaze-consteval`), effect/purity marks (`blaze-effects`), closures,
+//!    constant evaluation (`blaze-consteval`), effect rows and call purity (`blaze-typeck` and AIR), closures,
 //!    and monomorphization reachability lowering (`blaze-zir` -> `blaze-typeck` -> `blaze-build`).
 //! 6. [`codegen`]: `blaze-emit` -> `blaze-tier` `bzcode10` sealing -> `blaze-export` standalone
 //!    Mach-O/ELF linking (functions + static data) + `blaze-export::check` structural verification.
@@ -55,6 +55,7 @@ pub mod cache;
 pub mod cli;
 pub mod codegen;
 pub mod consteval;
+mod effects;
 pub mod error;
 pub mod front;
 pub mod graph;
