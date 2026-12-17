@@ -5,6 +5,33 @@ description: "Load before changing the front end, optimizer, LIR, codegen, linke
 
 # Compiler correctness
 
+## prevent-by-construction-invariants
+
+1. **Reflected Keys & Split Transient/Semantic Caching.** Derive cache and record keys by
+   reflecting typed input structs (rule 21). Never hand-assemble `h.part(...)` lists. With
+   `Result<Result<V, SemanticFail>, InfraMiss>`, only the inner result is cacheable. A missing
+   record is a transient `InfraMiss`, never a terminal semantic failure. Construct persisted
+   summaries only via `VerifiedSummary::compute(bytes)` from verified raw bytes, never from
+   independent `(summary, bytes)` fields.
+2. **No Ambient `Default` or `Option<T>` Ambiguity on Authority/Edition/Layout.** Require
+   `using target: TargetLayout` for `Prim::Ptr` layout. Expose no parameterless target defaults
+   or `Default` for authority or edition types (`FnAuthority`, distinct `CallerEdition` and
+   `CalleeEdition`).
+   Where absent metadata must fail closed, replace `Option<T>` with an explicit enum
+   `Known(T) | Unmarked | MissingMetadata` and reject `MissingMetadata`.
+3. **Single Source of Truth, Exhaustive Shared Enums & Linear Gate Tokens.** Share one exhaustive
+   qualifier/IR enum across parser → ZIR → front end. Deny `wildcard-enum-match` on finite enums
+   workspace-wide in every edition. Use typed structural accessors, never flat token
+   scans across attribute trees. Keep edition `HardError` distinct from advisory `LintRule`.
+   Require every path, including bodyless and specialized paths, to consume a linear
+   `EditionChecked` token. Generate stage and workspace graphs from metadata, never mirrored
+   tables. Deny `blaze::test_only` so every production pass, driver and handler has a live
+   non-test caller reachable from its real production entry point (rule 102).
+4. **Lossless Union Errors & Cold Trails.** Propagate structured causes as `ErrA | ErrB` via
+   `?`. Attach context with `expr? with (k: v)` on the cold `TrailId` carried by
+   `Conv::BlazeResult`, leaving the static error type unchanged. Never use `map_err(|_| ...)` or
+   swallow a failed check with `.ok()` or `continue`.
+
 ## no-rustc (rule 1)
 
 blaze never runs rustc: no function, crate, std, build script, proc macro, test or link step goes to
@@ -47,9 +74,8 @@ Verify enforcement independently of the policy flags.
 - Use `OrderMap` for output and hashes. Never depend on unordered `HashMap::iter`
   (`requires_deterministic_collections`). Keep spans item-relative with `RelSpan`.
 - Exclude NaN and infinity with `FiniteF32`/`FiniteF64`. Require `Align` for power-of-two alignment.
-- Name every finite-enum variant (`denies_finite_enum_wildcards`). Independently, the Blaze
-  workspace bans wildcard arms on finite enums for every edition. Mark bootstrap crates
-  `#[blaze::stage0]`.
+- Enforce `denies_finite_enum_wildcards` independently of the workspace ban (invariant 3).
+  Mark bootstrap crates `#[blaze::stage0]`.
 
 See [docs/no-rustc.md](../../../docs/no-rustc.md).
 
@@ -178,7 +204,8 @@ See [docs/contributing.md#where-new-code-goes](../../../docs/contributing.md#whe
 
 Use Blaze's type system first across the stack. Put reusable abstractions in `bstd` and port all
 callers together. When a guarantee needs compiler support, extend the smallest general primitive
-(rule 32). Keep extensions opt-in for plain Rust. Use the same four mechanisms throughout.
+(rule 32). Keep extensions opt-in for plain Rust. Apply the
+[compiler invariants](#prevent-by-construction-invariants) throughout.
 
 1. **Capabilities.** Lower `#[track_caller]` (`using caller: Location`), trait witnesses and
    `using alloc` through one `using` mechanism. Distinguish `Scratch` and `Stretch` by region type
@@ -186,11 +213,9 @@ callers together. When a guarantee needs compiler support, extend the smallest g
    Keep `using fs` and `using env` in drivers. Check `#[blaze::pure]` transforms and sans-IO cores
    at compile time so daemon and test runs depend only on supplied inputs.
 2. **Refinements.** Express bounds and IR subsets as `T is P` (e.g. `u16 is 0..64`). Share
-   pattern types for `Expr`, `Pat`, `Def`, `Op` and `PNode`. Deny `wildcard-enum-match` globally
-   (#3828). Never match finite enums with `_ =>`. Require proof of semantic checks at sinks (rule 74).
-3. **Lossless errors.** Propagate `ErrA | ErrB` and attach context without losing the cause.
-   Never swallow a failed check with `.ok()`, `continue` or `map_err(|_| Generic)`.
-4. **Linear typestate.** Lower `Drop`, `DropWith` and `#[blaze::linear]` through one
+   pattern types for `Expr`, `Pat`, `Def`, `Op` and `PNode`. Require proof of semantic checks at
+   sinks (rule 74).
+3. **Linear typestate.** Lower `Drop`, `DropWith` and `#[blaze::linear]` through one
    `LinearObligation`, and async, actors and generators through one `machine`. Require each
    irreversible transition to consume the prior state. Across `?`, retain the obligation in an
    owner variant (`TxState::Publishing`) or return a progress token (`ReadProgress`). Every path
@@ -343,30 +368,19 @@ prints each indexed item's name and source location when available.
 
 ## failing-e2e-first (rule 102)
 
-**No Unit-Tested Islands & Red-to-Green Vertical E2E Gate (all domains — compiler passes, runtime
-subsystems, transports, CLI, UI):** Building isolated passes, drivers, handlers, or endpoints whose
-crate-local unit tests pass while the live production seam stays unwired (or routing a demo through
-a legacy macro/path to get green output) is a **false completion**. Enforce four structural
-invariants across every domain — (1) language/compiler passes (`parser -> body-build/typeck -> lower
--> IR -> backend`), (2) runtime subsystems, transports, caching/incremental/remote-CAS/protocol
-handlers, and (3) `bstd`/CLI/UI/GPU drivers and apps: (a) **Live non-test caller required
-(`blaze::test_only`):** every new production pass, driver, or handler MUST have a live non-test
-caller wired into its real production entry point — never leave production code reachable only from
-`#[cfg(test)]` (enforce via `blaze::test_only`); (b) **Never silently discard decision/session
-values (`#[blaze::linear]` / `#[must_use]`):** decision structs, session guards, handles, and plan
-outputs returned by cores or builders must be linear/must-use and actually consumed by the caller —
-never dropped unread or replaced with no-op placeholders; (c) **Zero hardcoded stub callbacks
-(`no-fallback`):** never ship production wiring backed by stub closures or placeholder probes (such
-as always-`NotFound` lookups, empty fetchers, or constant-`false` gates) that make tests compile
-while bypassing real behavior; (d) **Trace live callers & write a failing E2E acceptance test
-FIRST:** before writing implementation code or fanning out parallel lanes on any user-facing or
-cross-layer feature/fix, grep/inspect from the real production entry point down to the backend to
-verify every middle seam, write one minimal failing E2E acceptance test exercising the exact
-capability through the real production entry point with zero legacy/macro shortcuts, and observe it
-failing on the missing seam before implementing. Crate-local unit tests are inner-loop diagnostics,
-not completion — a task is NEVER done (and you NEVER stop after a partial "Wave 1" PR) until the E2E
-test passes end-to-end through the real new path and any replaced legacy path is deleted
-(`whole-ports`).
+Apply the live-caller requirement (invariant 3) across compiler passes, runtime, transports,
+incremental caches, remote CAS, protocols, `bstd`, CLI, UI, GPU drivers and apps.
+
+- Before implementing or parallelizing any user-facing or cross-layer feature or fix, trace
+  every stage from the production entry point to the backend (parser → body-build/typeck →
+  lowering → IR → backend for the compiler). Write one minimal E2E acceptance
+  test through that entry point and observe it fail at the missing connection. Never route a
+  test or demo through a legacy path or macro shortcut.
+- Mark decisions, session guards, handles and plans from cores or builders `#[blaze::linear]`
+  or `#[must_use]`. Callers must consume them. Forbid no-op replacements, stub callbacks and
+  placeholder probes in production (`no-fallback`).
+- Use crate-local tests for diagnosis. Continue past partial PRs until the E2E test passes
+  through the new production path and every replaced path is deleted (`whole-ports`).
 
 ## author-lints-vs-optimizer (rule 103)
 
