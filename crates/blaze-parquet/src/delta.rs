@@ -119,9 +119,15 @@ pub(crate) fn decode_i32(bytes: &[u8], most: usize, mut each: impl FnMut(i64)) -
 
 fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl FnMut(i64)) -> Result<(usize, usize), DeltaError> {
     let mut at = 0;
-    let block = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| DeltaError::Corrupt("a block past memory"))?;
-    let minis = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| DeltaError::Corrupt("miniblocks past memory"))?;
-    let total = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| DeltaError::Corrupt("values past memory"))?;
+    let Ok(block) = usize::try_from(read_varint(bytes, &mut at)?) else {
+        return Err(DeltaError::Corrupt("a block past memory"));
+    };
+    let Ok(minis) = usize::try_from(read_varint(bytes, &mut at)?) else {
+        return Err(DeltaError::Corrupt("miniblocks past memory"));
+    };
+    let Ok(total) = usize::try_from(read_varint(bytes, &mut at)?) else {
+        return Err(DeltaError::Corrupt("values past memory"));
+    };
     let mut value = unzigzag(read_varint(bytes, &mut at)?);
     if bits_per_value == 32 && i32::try_from(value).is_err() {
         return Err(DeltaError::Corrupt("first value past INT32"));

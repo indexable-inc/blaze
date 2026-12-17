@@ -315,39 +315,62 @@ fn odd_even_and_ordered_on_drawn_inputs() {
     });
 }
 
-macro_rules! lanes_equal_scalar {
-    ($tape:ident, $n:literal, [$($f:ident),*], [$($g:ident),*]) => {{
-        let xs: [f64; $n] = core::array::from_fn(|_| draw($tape));
-        let ys: [f64; $n] = core::array::from_fn(|_| draw($tape));
-        let v = Simd::<f64, $n>::from_array(xs);
-        let w = Simd::<f64, $n>::from_array(ys);
-        $(
-            let lanes = $f::<Simd<f64, $n>>(v).to_array();
-            for i in 0..$n {
-                let s = $f::<f64>(xs[i]);
-                if !same(lanes[i], s) {
-                    return Err(Broken::Oracle(MathBroken::Differs { what: stringify!($f), x: xs[i], got: lanes[i], want: s }));
-                }
+fn lanes_equal_scalar<const N: usize>(tape: &Tape) -> Result<(), Broken<MathBroken>> {
+    use crate::fns::{abs, copysign};
+
+    let xs = core::array::from_fn(|_| draw(tape));
+    let ys = core::array::from_fn(|_| draw(tape));
+    let v = Simd::<f64, N>::from_array(xs);
+    let w = Simd::<f64, N>::from_array(ys);
+    let unary: [(&'static str, Simd<f64, N>, fn(f64) -> f64); 17] = [
+        ("sin", sin(v), sin),
+        ("cos", cos(v), cos),
+        ("tan", tan(v), tan),
+        ("asin", asin(v), asin),
+        ("acos", acos(v), acos),
+        ("atan", atan(v), atan),
+        ("exp", exp(v), exp),
+        ("exp2", exp2(v), exp2),
+        ("ln", ln(v), ln),
+        ("log2", log2(v), log2),
+        ("cbrt", cbrt(v), cbrt),
+        ("sqrt", sqrt(v), sqrt),
+        ("floor", floor(v), floor),
+        ("ceil", ceil(v), ceil),
+        ("round", round(v), round),
+        ("trunc", trunc(v), trunc),
+        ("abs", abs(v), abs),
+    ];
+    for (what, lanes, scalar) in unary {
+        for (x, got) in xs.into_iter().zip(lanes.to_array()) {
+            let want = scalar(x);
+            if !same(got, want) {
+                return Err(Broken::Oracle(MathBroken::Differs { what, x, got, want }));
             }
-        )*
-        $(
-            let lanes = $g::<Simd<f64, $n>>(v, w).to_array();
-            for i in 0..$n {
-                let s = $g::<f64>(xs[i], ys[i]);
-                if !same(lanes[i], s) {
-                    return Err(Broken::Oracle(MathBroken::Differs { what: stringify!($g), x: xs[i], got: lanes[i], want: s }));
-                }
+        }
+    }
+    let binary: [(&'static str, Simd<f64, N>, fn(f64, f64) -> f64); 4] = [
+        ("atan2", atan2(v, w), atan2),
+        ("pow", pow(v, w), pow),
+        ("hypot", hypot(v, w), hypot),
+        ("copysign", copysign(v, w), copysign),
+    ];
+    for (what, lanes, scalar) in binary {
+        for ((x, y), got) in xs.into_iter().zip(ys).zip(lanes.to_array()) {
+            let want = scalar(x, y);
+            if !same(got, want) {
+                return Err(Broken::Oracle(MathBroken::Differs { what, x, got, want }));
             }
-        )*
-    }};
+        }
+    }
+    Ok(())
 }
 
 fn lanes_case(tape: &Tape) -> Result<(), Broken<MathBroken>> {
-    use crate::fns::{abs, copysign};
-    lanes_equal_scalar!(tape, 1, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
-    lanes_equal_scalar!(tape, 2, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
-    lanes_equal_scalar!(tape, 4, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
-    lanes_equal_scalar!(tape, 8, [sin, cos, tan, asin, acos, atan, exp, exp2, ln, log2, cbrt, sqrt, floor, ceil, round, trunc, abs], [atan2, pow, hypot, copysign]);
+    lanes_equal_scalar::<1>(tape)?;
+    lanes_equal_scalar::<2>(tape)?;
+    lanes_equal_scalar::<4>(tape)?;
+    lanes_equal_scalar::<8>(tape)?;
     // The f32 forms.
     let xs: [f32; 4] = core::array::from_fn(|_| draw(tape) as f32);
     let v = Simd::<f32, 4>::from_array(xs);

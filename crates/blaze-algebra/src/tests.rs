@@ -15,6 +15,13 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+fn oracle_value<T, E: core::fmt::Debug>(operation: &str, result: Result<T, E>) -> Result<T, blaze_sim::Broke> {
+    result.map_err(|cause| {
+        let message = blaze_own::text::format(heap(), format_args!("{operation} failed with {cause:?}"));
+        blaze_sim::Broke::oracle(message.as_str())
+    })
+}
+
 fn close(a: f64, b: f64, tol: f64) -> bool {
     if !a.is_finite() || !b.is_finite() {
         return a == b;
@@ -315,17 +322,16 @@ fn blaze_sim_property_random_exprs_match_dual_oracle_and_egraph_preserves_value(
         let root = pool[count - 1];
         let env = [0.63, -0.41];
 
-        let df = diff(&mut g, root, vx).map_err(|_| blaze_sim::Broke::Oracle("diff failed".into()))?;
-        let simp = simplify(&mut g, df).map_err(|_| blaze_sim::Broke::Oracle("simplify failed".into()))?;
-        let rev = grad_reverse(&mut g, root, &[vx, vy])
-            .map_err(|_| blaze_sim::Broke::Oracle("grad_reverse failed".into()))?;
+        let df = oracle_value("diff", diff(&mut g, root, vx))?;
+        let simp = oracle_value("simplify", simplify(&mut g, df))?;
+        let rev = oracle_value("grad_reverse", grad_reverse(&mut g, root, &[vx, vy]))?;
 
-        let dual_x = eval_dual(&g, root, &env, vx).map_err(|_| blaze_sim::Broke::Oracle("dual x failed".into()))?;
-        let dual_y = eval_dual(&g, root, &env, vy).map_err(|_| blaze_sim::Broke::Oracle("dual y failed".into()))?;
-        let sym_v = g.eval(df, &env).map_err(|_| blaze_sim::Broke::Oracle("eval df failed".into()))?;
-        let simp_v = g.eval(simp, &env).map_err(|_| blaze_sim::Broke::Oracle("eval simp failed".into()))?;
-        let rev_x = g.eval(rev[0], &env).map_err(|_| blaze_sim::Broke::Oracle("eval rev_x failed".into()))?;
-        let rev_y = g.eval(rev[1], &env).map_err(|_| blaze_sim::Broke::Oracle("eval rev_y failed".into()))?;
+        let dual_x = oracle_value("dual x", eval_dual(&g, root, &env, vx))?;
+        let dual_y = oracle_value("dual y", eval_dual(&g, root, &env, vy))?;
+        let sym_v = oracle_value("eval df", g.eval(df, &env))?;
+        let simp_v = oracle_value("eval simp", g.eval(simp, &env))?;
+        let rev_x = oracle_value("eval rev_x", g.eval(rev[0], &env))?;
+        let rev_y = oracle_value("eval rev_y", g.eval(rev[1], &env))?;
 
         if dual_x.deriv.is_finite() {
             if !close(sym_v, dual_x.deriv, 1e-8) {
@@ -604,46 +610,32 @@ fn blaze_sim_property_exact_poly_div_gcd_diff_and_planted_bugs() {
         let r = draw_poly(t.range(1..3, "deg_r") as u32, "cr");
 
         // 1. Exact division round-trip: (p * r) / r == (p, 0).
-        let pr = p.mul(&r).map_err(|_| blaze_sim::Broke::Oracle("mul failed".into()))?;
-        let (quot, rem) = pr
-            .div_rem_univariate(&r, vx)
-            .map_err(|_| blaze_sim::Broke::Oracle("div_rem failed".into()))?;
+        let pr = oracle_value("mul", p.mul(&r))?;
+        let (quot, rem) = oracle_value("div_rem", pr.div_rem_univariate(&r, vx))?;
         if quot != p || !rem.is_zero() {
             return Err(blaze_sim::Broke::Oracle("(p * r) / r != (p, 0)".into()));
         }
 
         // 2. Euclidean GCD: gcd(p * r, q * r) must divide BOTH p*r and q*r and be divisible by r.
-        let qr = q.mul(&r).map_err(|_| blaze_sim::Broke::Oracle("mul qr failed".into()))?;
-        let common = pr
-            .gcd_univariate(&qr, vx)
-            .map_err(|_| blaze_sim::Broke::Oracle("gcd failed".into()))?;
-        let (_, r1) = pr
-            .div_rem_univariate(&common, vx)
-            .map_err(|_| blaze_sim::Broke::Oracle("pr % gcd failed".into()))?;
-        let (_, r2) = qr
-            .div_rem_univariate(&common, vx)
-            .map_err(|_| blaze_sim::Broke::Oracle("qr % gcd failed".into()))?;
-        let (_, r3) = common
-            .div_rem_univariate(&r, vx)
-            .map_err(|_| blaze_sim::Broke::Oracle("gcd % r failed".into()))?;
+        let qr = oracle_value("mul qr", q.mul(&r))?;
+        let common = oracle_value("gcd", pr.gcd_univariate(&qr, vx))?;
+        let (_, r1) = oracle_value("pr % gcd", pr.div_rem_univariate(&common, vx))?;
+        let (_, r2) = oracle_value("qr % gcd", qr.div_rem_univariate(&common, vx))?;
+        let (_, r3) = oracle_value("gcd % r", common.div_rem_univariate(&r, vx))?;
         if !r1.is_zero() || !r2.is_zero() || !r3.is_zero() {
             return Err(blaze_sim::Broke::Oracle("gcd divisibility invariant broke".into()));
         }
 
         // 3. Exact poly_to_expr -> expr_to_poly round-trip + exact Poly::diff == eval_dual!
         let pr_expr = poly_to_expr(&mut g, &pr);
-        let round = expr_to_poly(&g, pr_expr)
-            .map_err(|_| blaze_sim::Broke::Oracle("expr_to_poly failed".into()))?
+        let round = oracle_value("expr_to_poly", expr_to_poly(&g, pr_expr))?
             .ok_or_else(|| blaze_sim::Broke::Oracle("expr_to_poly returned None".into()))?;
         if round != pr {
             return Err(blaze_sim::Broke::Oracle("poly -> expr -> poly mismatch".into()));
         }
-        let d_pr = pr.diff(vx).map_err(|_| blaze_sim::Broke::Oracle("poly diff failed".into()))?;
-        let dual = eval_dual(&g, pr_expr, &[1.5], vx)
-            .map_err(|_| blaze_sim::Broke::Oracle("eval_dual failed".into()))?;
-        let exact_d = d_pr
-            .eval_rat(&[Rat::new(3, 2).unwrap()])
-            .map_err(|_| blaze_sim::Broke::Oracle("eval_rat failed".into()))?
+        let d_pr = oracle_value("poly diff", pr.diff(vx))?;
+        let dual = oracle_value("eval_dual", eval_dual(&g, pr_expr, &[1.5], vx))?;
+        let exact_d = oracle_value("eval_rat", d_pr.eval_rat(&[Rat::new(3, 2).unwrap()]))?
             .to_f64();
         if !close(exact_d, dual.deriv, 1e-10) {
             return Err(blaze_sim::Broke::Oracle("Poly::diff != Dual tangent".into()));
@@ -1017,18 +1009,18 @@ fn declarative_rules_table_drives_egraph_and_exports_lean4_obligations() {
     let mut pat = blaze_own::String::new_in(heap());
     for r in STANDARD_REWRITE_RULES {
         pat.clear();
-        let _ = core::fmt::Write::write_fmt(&mut pat, format_args!("def rule_{} : Prop :=", r.name));
+        blaze_own::text::format_into(&mut pat, format_args!("def rule_{} : Prop :=", r.name));
         assert!(src.contains(pat.as_str()), "missing {pat} in Lean export");
         pat.clear();
-        let _ = core::fmt::Write::write_fmt(&mut pat, format_args!("rule_{0} : rule_{0}", r.name));
+        blaze_own::text::format_into(&mut pat, format_args!("rule_{0} : rule_{0}", r.name));
         assert!(src.contains(pat.as_str()), "missing {pat} in AllSound");
     }
     for d in DERIV_RULES {
         pat.clear();
-        let _ = core::fmt::Write::write_fmt(&mut pat, format_args!("def deriv_{} : Prop :=", d.op));
+        blaze_own::text::format_into(&mut pat, format_args!("def deriv_{} : Prop :=", d.op));
         assert!(src.contains(pat.as_str()), "missing {pat} in Lean export");
         pat.clear();
-        let _ = core::fmt::Write::write_fmt(&mut pat, format_args!("deriv_{0} : deriv_{0}", d.op));
+        blaze_own::text::format_into(&mut pat, format_args!("deriv_{0} : deriv_{0}", d.op));
         assert!(src.contains(pat.as_str()), "missing {pat} in AllSound");
     }
 

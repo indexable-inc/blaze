@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Build, Int, Map, Value};
-use blaze_own::{String, Vec};
+use blaze_own::{Erased, LinearGuard, String, Vec, cap};
 
 use crate::doc::{Document, Item, Kind};
 
@@ -64,7 +64,9 @@ impl Item<'_, '_, '_> {
 
     /// This node and all under it as a value in `alloc`; the walk's stack is in `alloc` too.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut stack = Vec::new_in(alloc.clone());
+        let erased = Erased::new(&alloc);
+        let scratch = erased.handle();
+        let mut stack = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(scratch, drop));
         let mut item = *self;
         loop {
             let mut value = match item.kind() {
@@ -76,7 +78,7 @@ impl Item<'_, '_, '_> {
                     };
                     let mut children = item.children();
                     if let Some(first) = children.next() {
-                        stack.push((item, children, container));
+                        with alloc = scratch { stack.push((item, children, container)); }
                         item = first;
                         continue;
                     }
@@ -108,7 +110,7 @@ impl Item<'_, '_, '_> {
                     Container::Array(list) => list.push(value),
                 }
                 if let Some(next) = children.next() {
-                    stack.push((parent, children, container));
+                    with alloc = scratch { stack.push((parent, children, container)); }
                     item = next;
                     break;
                 }

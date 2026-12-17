@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec, replace_linear};
 
 /// The levels held in place before the stack spills into its allocator.
 pub(crate) const INLINE: usize = 1024;
@@ -15,13 +15,20 @@ pub(crate) struct Stack<S: Allocator> {
     /// Bit set for a map, clear for a list.
     inline: [u64; WORDS],
     /// Levels from [`INLINE`] up, 64 a word.
-    spill: Vec<u64, S>,
+    spill: Vec<u64>,
+    storage: S,
     depth: usize,
+}
+
+impl<S: Allocator> Drop for Stack<S> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.spill, Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<S: Allocator> Stack<S> {
     pub(crate) fn new_in(scratch: S) -> Stack<S> {
-        Stack { inline: [0; WORDS], spill: Vec::new_in(scratch), depth: 0 }
+        Stack { inline: [0; WORDS], spill: Vec::new(), storage: scratch, depth: 0 }
     }
 
     pub(crate) fn depth(&self) -> usize {
@@ -36,9 +43,12 @@ impl<S: Allocator> Stack<S> {
             None => self.inline.get_mut(word)?,
             Some(spilled) => {
                 if spilled == self.spill.len() {
-                    self.spill.push(0);
+                    let storage = Erased::new(&self.storage);
+                    with alloc = storage.handle() {
+                        self.spill.push(0);
+                    }
                 }
-                self.spill.get_mut(spilled)?
+                self.spill.get_mut_at(spilled)?
             }
         };
         match map {

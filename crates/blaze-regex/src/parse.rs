@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BTreeSet, String, Vec};
+use blaze_own::{Alloc, BTreeSet, DropWith, Erased, LinearGuard, String, Vec, cap};
 
 use super::{RegexError, RegexErrorKind, RegexLimits, RegexPlant};
 
@@ -231,7 +231,7 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
     pattern: &str,
     limits: RegexLimits,
     options: ParseOptions,
-    alloc: A,
+    storage: A,
     plant: RegexPlant,
 ) -> Result<Ast<A>, RegexError> {
     if pattern.len() > limits.most_pattern_bytes {
@@ -244,18 +244,29 @@ pub(crate) fn parse_pattern_internal<A: Allocator + Copy>(
         ));
     }
 
+    let scratch = Erased::new(&storage);
+    with alloc = scratch.handle() { parse_with_stacks(pattern, limits, options, storage, plant) }
+}
+
+fn parse_with_stacks<A: Allocator + Copy>(
+    pattern: &str,
+    limits: RegexLimits,
+    options: ParseOptions,
+    storage: A,
+    plant: RegexPlant,
+) -> Result<Ast<A>, RegexError> using alloc: Alloc<'_> {
     let initial_flags = Flags::from_options(options);
 
-    let mut nodes: Vec<Node, A> = Vec::new_in(alloc);
-    let mut children: Vec<NodeId, A> = Vec::new_in(alloc);
-    let mut ranges: Vec<CharRange, A> = Vec::new_in(alloc);
-    let mut named_captures: Vec<NamedCapture, A> = Vec::new_in(alloc);
-    let mut declarations = BTreeSet::new_in(alloc);
-    let mut capture_names: String<A> = String::new_in(alloc);
+    let mut nodes: Vec<Node, A> = Vec::new_in(storage);
+    let mut children: Vec<NodeId, A> = Vec::new_in(storage);
+    let mut ranges: Vec<CharRange, A> = Vec::new_in(storage);
+    let mut named_captures: Vec<NamedCapture, A> = Vec::new_in(storage);
+    let mut declarations = BTreeSet::new_in(storage);
+    let mut capture_names: String<A> = String::new_in(storage);
 
-    let mut frames: Vec<GroupFrame, A> = Vec::new_in(alloc);
-    let mut seq_stack: Vec<NodeId, A> = Vec::new_in(alloc);
-    let mut alt_stack: Vec<NodeId, A> = Vec::new_in(alloc);
+    let mut frames = LinearGuard::new(cap::Vec::<GroupFrame>::new(), move |v| v.drop_with(alloc));
+    let mut seq_stack = LinearGuard::new(cap::Vec::<NodeId>::new(), move |v| v.drop_with(alloc));
+    let mut alt_stack = LinearGuard::new(cap::Vec::<NodeId>::new(), move |v| v.drop_with(alloc));
 
     frames
         .try_push(GroupFrame {
@@ -558,8 +569,10 @@ fn next_capture_group(
     if *explicit_captures > limit {
         return Err(RegexError::new(offset, RegexErrorKind::TooManyCaptures { limit }));
     }
-    u32::try_from(*explicit_captures)
-        .map_err(|_| RegexError::new(offset, RegexErrorKind::TooManyCaptures { limit }))
+    let Ok(group) = u32::try_from(*explicit_captures) else {
+        return Err(RegexError::new(offset, RegexErrorKind::TooManyCaptures { limit }));
+    };
+    Ok(group)
 }
 
 /// Parse `<name>` right after `<` in `(?<name>...)` or `(?P<name>...)`.
@@ -604,10 +617,11 @@ fn parse_capture_name<'p, A: Allocator>(
         return Err(RegexError::new(open_offset, RegexErrorKind::DuplicateCaptureName));
     }
 
-    let name_start = u32::try_from(capture_names.len())
-        .map_err(|_| RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName))?;
-    let name_len = u32::try_from(name.len())
-        .map_err(|_| RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName))?;
+    let (Ok(name_start), Ok(name_len)) =
+        (u32::try_from(capture_names.len()), u32::try_from(name.len()))
+    else {
+        return Err(RegexError::new(open_offset, RegexErrorKind::InvalidCaptureName));
+    };
     capture_names.try_push_str(name).map_err(RegexError::alloc)?;
     named_captures
         .try_push(NamedCapture { group, name_start, name_len })
@@ -615,26 +629,29 @@ fn parse_capture_name<'p, A: Allocator>(
     Ok(())
 }
 
+fn ast_index(value: usize, offset: usize) -> Result<u32, RegexError> {
+    let Ok(index) = u32::try_from(value) else {
+        let limit = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        return Err(RegexError::new(offset, RegexErrorKind::TooManyStates { limit }));
+    };
+    Ok(index)
+}
+
 fn push_node<A: Allocator>(
     nodes: &mut Vec<Node, A>,
     node: Node,
     offset: usize,
 ) -> Result<NodeId, RegexError> {
-    let id = u32::try_from(nodes.len()).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let id = ast_index(nodes.len(), offset)?;
     nodes.try_push(node).map_err(|r| RegexError::alloc(r.why))?;
     Ok(NodeId(id))
 }
 
-fn push_atom<A: Allocator>(
-    frames: &mut Vec<GroupFrame, A>,
-    seq_stack: &mut Vec<NodeId, A>,
+fn push_atom(
+    frames: &mut cap::Vec<GroupFrame>,
+    seq_stack: &mut cap::Vec<NodeId>,
     id: NodeId,
-) -> Result<(), RegexError> {
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     seq_stack.try_push(id).map_err(|r| RegexError::alloc(r.why))?;
     if let Some(frame) = frames.last_mut() {
         frame.can_quantify = true;
@@ -643,14 +660,14 @@ fn push_atom<A: Allocator>(
 }
 
 fn apply_quantifier<A: Allocator>(
-    frames: &mut Vec<GroupFrame, A>,
-    seq_stack: &mut Vec<NodeId, A>,
+    frames: &mut cap::Vec<GroupFrame>,
+    seq_stack: &mut cap::Vec<NodeId>,
     nodes: &mut Vec<Node, A>,
     offset: usize,
     min: u32,
     max: Option<u32>,
     greedy: bool,
-) -> Result<(), RegexError> {
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     let Some(frame) = frames.last_mut() else {
         return Err(RegexError::new(offset, RegexErrorKind::InvalidQuantifier));
     };
@@ -669,7 +686,7 @@ fn apply_quantifier<A: Allocator>(
 fn finish_sequence<A: Allocator>(
     nodes: &mut Vec<Node, A>,
     children: &mut Vec<NodeId, A>,
-    seq_stack: &mut Vec<NodeId, A>,
+    seq_stack: &mut cap::Vec<NodeId>,
     seq_start: usize,
     offset: usize,
 ) -> Result<NodeId, RegexError> {
@@ -683,18 +700,8 @@ fn finish_sequence<A: Allocator>(
         };
         return Ok(single);
     }
-    let children_start = u32::try_from(children.len()).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
-    let children_len = u32::try_from(count).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let children_start = ast_index(children.len(), offset)?;
+    let children_len = ast_index(count, offset)?;
     if let Some(slice) = seq_stack.get(seq_start..) {
         children.try_extend_from_slice(slice).map_err(RegexError::alloc)?;
     }
@@ -705,7 +712,7 @@ fn finish_sequence<A: Allocator>(
 fn finish_alternation<A: Allocator>(
     nodes: &mut Vec<Node, A>,
     children: &mut Vec<NodeId, A>,
-    alt_stack: &mut Vec<NodeId, A>,
+    alt_stack: &mut cap::Vec<NodeId>,
     alt_start: usize,
     offset: usize,
 ) -> Result<NodeId, RegexError> {
@@ -719,18 +726,8 @@ fn finish_alternation<A: Allocator>(
         };
         return Ok(single);
     }
-    let children_start = u32::try_from(children.len()).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
-    let children_len = u32::try_from(count).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let children_start = ast_index(children.len(), offset)?;
+    let children_len = ast_index(count, offset)?;
     if let Some(slice) = alt_stack.get(alt_start..) {
         children.try_extend_from_slice(slice).map_err(RegexError::alloc)?;
     }
@@ -795,6 +792,15 @@ fn parse_counted_repeat(
     open_offset: usize,
     limits: RegexLimits,
 ) -> Result<(u32, Option<u32>, bool), RegexError> {
+    let repeat_count = |count: usize| {
+        let Ok(value) = u32::try_from(count) else {
+            return Err(RegexError::new(
+                open_offset,
+                RegexErrorKind::RepeatTooLarge { count, limit: limits.most_repeat },
+            ));
+        };
+        Ok(value)
+    };
     let min_usize = parse_decimal_digits(cursor, open_offset, limits.most_repeat)?;
     let max_opt = if cursor.eat(',') {
         if cursor.peek() == Some('}') {
@@ -804,33 +810,18 @@ fn parse_counted_repeat(
             if max_usize < min_usize {
                 return Err(RegexError::new(open_offset, RegexErrorKind::InvalidQuantifier));
             }
-            let max_u32 = u32::try_from(max_usize).map_err(|_| {
-                RegexError::new(
-                    open_offset,
-                    RegexErrorKind::RepeatTooLarge { count: max_usize, limit: limits.most_repeat },
-                )
-            })?;
+            let max_u32 = repeat_count(max_usize)?;
             Some(max_u32)
         }
     } else {
-        let min_u32 = u32::try_from(min_usize).map_err(|_| {
-            RegexError::new(
-                open_offset,
-                RegexErrorKind::RepeatTooLarge { count: min_usize, limit: limits.most_repeat },
-            )
-        })?;
+        let min_u32 = repeat_count(min_usize)?;
         Some(min_u32)
     };
 
     if !cursor.eat('}') {
         return Err(RegexError::new(open_offset, RegexErrorKind::InvalidQuantifier));
     }
-    let min_u32 = u32::try_from(min_usize).map_err(|_| {
-        RegexError::new(
-            open_offset,
-            RegexErrorKind::RepeatTooLarge { count: min_usize, limit: limits.most_repeat },
-        )
-    })?;
+    let min_u32 = repeat_count(min_usize)?;
     let greedy = !cursor.eat('?');
     Ok((min_u32, max_opt, greedy))
 }
@@ -908,18 +899,8 @@ fn make_shorthand_node<A: Allocator>(
 ) -> Result<NodeId, RegexError> {
     let start_idx = ranges.len();
     push_shorthand_ranges(kind, ranges)?;
-    let range_start = u32::try_from(start_idx).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
-    let range_len = u32::try_from(ranges.len().saturating_sub(start_idx)).map_err(|_| {
-        RegexError::new(
-            offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let range_start = ast_index(start_idx, offset)?;
+    let range_len = ast_index(ranges.len().saturating_sub(start_idx), offset)?;
     push_node(nodes, Node::Class { range_start, range_len, negated: false }, offset)
 }
 
@@ -1035,12 +1016,7 @@ fn parse_char_class<A: Allocator>(
     }
 
     let range_len = normalize_ranges(ranges, range_start_idx);
-    let range_start = u32::try_from(range_start_idx).map_err(|_| {
-        RegexError::new(
-            open_offset,
-            RegexErrorKind::TooManyStates { limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX) },
-        )
-    })?;
+    let range_start = ast_index(range_start_idx, open_offset)?;
     push_node(nodes, Node::Class { range_start, range_len, negated }, open_offset)
 }
 

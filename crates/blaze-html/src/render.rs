@@ -1,7 +1,7 @@
 //! Sans-IO HTML-to-visual-blocks renderer: lowers a [`Document`] into layout-ready
 //! [`RenderBlock`]s using an explicit stack worklist (zero recursion, zero IO, bounded output).
 
-use blaze_own::cap::{BrandedVecIdx, String, Vec};
+use blaze_own::cap::{BrandedVec, String, Vec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::dom::{ColorScheme, Document, HtmlLimits, NodeId, NodeKind, Tag, TextAlign, parse_html};
@@ -128,10 +128,8 @@ pub fn render_html(
     limits: HtmlLimits,
     max_blocks: usize,
 ) -> Vec<RenderBlock> using alloc: Alloc<'_> {
-    let doc = parse_html(src, limits);
-    let blocks = render_document(&doc, scheme, max_blocks);
-    doc.drop_with(alloc);
-    blocks
+    let doc = LinearGuard::new(parse_html(src, limits), move |doc| doc.drop_with(alloc));
+    render_document(&doc, scheme, max_blocks)
 }
 
 #[derive(Clone, Copy)]
@@ -175,13 +173,13 @@ fn render_document_scoped(
     let mut cur_spans: Vec<RenderSpan> = Vec::new();
     let mut cur_align = TextAlign::Left;
     let mut cur_style = InlineStyle::default();
-    let mut href_stack = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
-    let mut list_stack = LinearGuard::new(BrandedVecIdx::<ListKind, usize>::new(), |v| v.free(cx));
+    let mut href_stack = LinearGuard::new(BrandedVec::<&str>::new(), |v| v.free(cx));
+    let mut list_stack = LinearGuard::new(BrandedVec::<ListKind>::new(), |v| v.free(cx));
     let mut quote_depth: u8 = 0;
     let mut active_heading: Option<u8> = None;
     let mut pending_li_marker: Option<(u8, Option<u32>)> = None;
 
-    let mut work = LinearGuard::new(BrandedVecIdx::<Frame, usize>::new(), |v| v.free(cx));
+    let mut work = LinearGuard::new(BrandedVec::<Frame>::new(), |v| v.free(cx));
     work.push(cx, Frame::Enter(NodeId::ROOT));
 
     while let Some(frame) = work.pop() {
@@ -699,7 +697,7 @@ fn push_children_rev<'id, T>(
     doc: &Document,
     parent: NodeId,
     cx: &BrandedAlloc<'id, Alloc<'_>>,
-    work: &mut BrandedVecIdx<'id, T, usize>,
+    work: &mut BrandedVec<'id, T>,
     frame: impl Fn(NodeId) -> T,
 ) {
     let start = work.len();
@@ -765,7 +763,7 @@ fn collect_pre_code(
 ) -> (String, String) using alloc: Alloc<'_> {
     let mut lang = String::new();
     let mut code = String::new();
-    let mut stack = LinearGuard::new(BrandedVecIdx::<NodeId, usize>::new(), |v| v.free(cx));
+    let mut stack = LinearGuard::new(BrandedVec::<NodeId>::new(), |v| v.free(cx));
     stack.push(cx, pre_id);
 
     while let Some(nid) = stack.pop() {
@@ -812,9 +810,9 @@ fn collect_inline_spans(
 ) -> Vec<RenderSpan> using alloc: Alloc<'_> {
     let mut spans: Vec<RenderSpan> = Vec::new();
     let mut style = InlineStyle::default();
-    let mut href_stack = LinearGuard::new(BrandedVecIdx::<&str, usize>::new(), |v| v.free(cx));
+    let mut href_stack = LinearGuard::new(BrandedVec::<&str>::new(), |v| v.free(cx));
     let mut stack = LinearGuard::new(
-        BrandedVecIdx::<(NodeId, bool, InlineStyle, bool), usize>::new(),
+        BrandedVec::<(NodeId, bool, InlineStyle, bool)>::new(),
         |v| v.free(cx),
     );
 
@@ -896,8 +894,8 @@ fn collect_table(
     let mut rows: Vec<Vec<Vec<RenderSpan>>> = Vec::new();
 
     // Gather `<tr>` elements in document order via an explicit stack.
-    let mut tr_ids = LinearGuard::new(BrandedVecIdx::<NodeId, usize>::new(), |v| v.free(cx));
-    let mut stack = LinearGuard::new(BrandedVecIdx::<NodeId, usize>::new(), |v| v.free(cx));
+    let mut tr_ids = LinearGuard::new(BrandedVec::<NodeId>::new(), |v| v.free(cx));
+    let mut stack = LinearGuard::new(BrandedVec::<NodeId>::new(), |v| v.free(cx));
     stack.push(cx, table_id);
     while let Some(nid) = stack.pop() {
         let Some(node) = doc.node(nid) else {

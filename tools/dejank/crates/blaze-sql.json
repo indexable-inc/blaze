@@ -81,6 +81,14 @@
         "crates/blaze-sql/src/lex.rs",
         "crates/blaze-sql/src/render.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Handle slot conversion overflow explicitly, retain printer errors and replace the refusal test macro with a predicate helper.",
+      "files": [
+        "crates/blaze-sql/src/render.rs",
+        "crates/blaze-sql/src/tests/syntax.rs"
+      ]
     }
   ],
   "open": [],
@@ -96,6 +104,7 @@
     "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. SQL takes UTF-8 str input, rejects non-finite literals, preserves unary minus for -0.0 and i64::MIN, and emits DDL in schema order.",
     "H260 static review only. Added dialect rendering coverage for 0/0, remainder by zero and i64::MIN / -1. PostgreSQL retains NULLIF for zero divisors. Transaction control stays outside the grammar. No builds or tests ran.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static audit of all six rules. SQL span overflow reports TextTooLong and parameter numbering still follows input order. No builds or tests ran."
+    "H330 static audit of all six rules. SQL span overflow reports TextTooLong and parameter numbering still follows input order. No builds or tests ran.",
+    "H376 static review only. No blaze-std dependency. Tests use blaze-own for TestHeap only. NameIndex insertions return previous values, not fallible Results."
   ]
 }

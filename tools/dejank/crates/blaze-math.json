@@ -64,6 +64,16 @@
         "crates/blaze-math/src/single.rs",
         "crates/blaze-math/src/turns.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Remove three internal macros while preserving the scalar and SIMD entry points.",
+      "mechanism": "Share scalar f32 rounding and use a const-generic lane comparison over typed function tables. Static review only. Numeric casts are confined to test modules.",
+      "files": [
+        "crates/blaze-math/src/single.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
     }
   ],
   "open": [],

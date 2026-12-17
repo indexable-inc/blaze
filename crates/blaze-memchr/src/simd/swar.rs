@@ -160,4 +160,7 @@ pub const fn is_hardware_simd_active() -> bool {
     false
 }
 
-scanner_api!(false);
+// Compile the same loops against the portable chunk type.
+#[path = "scan.rs"]
+mod scan;
+pub use scan::*;

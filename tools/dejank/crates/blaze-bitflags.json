@@ -14,6 +14,15 @@
         "crates/blaze-bitflags/src/lib.rs",
         "crates/blaze-bitflags/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Replace the private bits! macro.",
+      "mechanism": "Implement Bits directly for the six unsigned integer types.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -34,6 +43,7 @@
       "summary": "Static audit found no listed Stage-0 calls or flag masking defects. Added coverage of strict conversion, truncation and residual iteration for every u8 pattern. Tests not run."
     },
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static review. The flag macros and iterators required no changes under the six safety rules."
+    "H330 static review. The flag macros and iterators required no changes under the six safety rules.",
+    "H376 static review only. Keep the exported bitflags! API and __flags! because downstream expansions invoke both macros."
   ]
 }

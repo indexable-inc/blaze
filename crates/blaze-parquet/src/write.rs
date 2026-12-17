@@ -16,7 +16,7 @@ use core::{alloc::Allocator, ops::Range};
 use blaze_columns::{Batch, Column, Field, Scalar, Type, Values};
 use blaze_int::Int;
 use blaze_kit::Dict;
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, Erased, String, Vec, cap, replace_linear};
 
 use crate::{
     Compression, MAGIC, ParquetError, column_name, delta,
@@ -198,7 +198,7 @@ fn schema<A: Allocator + Copy>(fields: &[Field<A>], alloc: A) -> Result<Vec<Sche
     };
     let mut out = Vec::with_capacity_in(fields.len().min(1024), alloc);
     let mut root = element("schema");
-    root.num_children = Some(i32::try_from(fields.len()).map_err(|_| too_large("too many schema fields"))?);
+    root.num_children = Some(checked_size(fields.len(), "too many schema fields")?);
     out.push(root);
     for field in fields {
         let leaf = Leaf::of(field.ty, field.nullable);
@@ -336,8 +336,13 @@ fn too_large(what: &'static str) -> ParquetError {
     ParquetError::TooLarge { column: column_name(""), what }
 }
 
+fn checked_size<T: TryFrom<usize>>(count: usize, what: &'static str) -> Result<T, ParquetError> {
+    let Ok(size) = T::try_from(count) else { return Err(too_large(what)) };
+    Ok(size)
+}
+
 pub(crate) fn page_entry_count(count: usize) -> Result<i32, ParquetError> {
-    i32::try_from(count).map_err(|_| too_large("page count exceeds i32"))
+    checked_size(count, "page count exceeds i32")
 }
 
 fn refused(_: Refused) -> ParquetError {
@@ -353,15 +358,15 @@ fn refused_alloc(_: AllocFailure) -> ParquetError {
 struct Chunk<A: Allocator + Copy> {
     leaf: Leaf,
     /// The chunk's finished data pages, each a header and its body.
-    pages: Vec<u8, A>,
+    pages: cap::Vec<u8>,
     /// The page's values: integers and doubles' bits, booleans a byte each, texts end to end
     /// with where each ends.
-    ints: Vec<i64, A>,
-    bools: Vec<u8, A>,
-    text: Vec<u8, A>,
-    ends: Vec<u32, A>,
-    defs: Vec<u8, A>,
-    reps: Vec<u8, A>,
+    ints: cap::Vec<i64>,
+    bools: cap::Vec<u8>,
+    text: cap::Vec<u8>,
+    ends: cap::Vec<u32>,
+    defs: cap::Vec<u8>,
+    reps: cap::Vec<u8>,
     /// The page's level entries (its `num_values`: a value, a null or an empty list each).
     page_values: usize,
     page_rows: usize,
@@ -381,25 +386,37 @@ struct Chunk<A: Allocator + Copy> {
     dict_bytes: usize,
     dict_used: bool,
     /// The encodings the chunk's pages use.
-    encodings: Vec<i32, A>,
+    encodings: cap::Vec<i32>,
     /// A page's body, and its values sized or compressed.
     body: Vec<u8, A>,
     scratch: Vec<u8, A>,
     alloc: A,
 }
 
+impl<A: Allocator + Copy> Drop for Chunk<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.pages, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.ints, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.bools, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.text, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.ends, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.defs, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.reps, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.encodings, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
+}
+
 impl<A: Allocator + Copy> Chunk<A> {
     fn new(leaf: Leaf, alloc: A) -> Chunk<A> {
-        let vec = || Vec::new_in(alloc);
         Chunk {
             leaf,
-            pages: vec(),
-            ints: Vec::new_in(alloc),
-            bools: vec(),
-            text: vec(),
-            ends: Vec::new_in(alloc),
-            defs: vec(),
-            reps: vec(),
+            pages: cap::Vec::new(),
+            ints: cap::Vec::new(),
+            bools: cap::Vec::new(),
+            text: cap::Vec::new(),
+            ends: cap::Vec::new(),
+            defs: cap::Vec::new(),
+            reps: cap::Vec::new(),
             page_values: 0,
             page_rows: 0,
             chunk_values: 0,
@@ -412,15 +429,15 @@ impl<A: Allocator + Copy> Chunk<A> {
             text_dict: Dict::new_in(alloc),
             dict_bytes: 0,
             dict_used: false,
-            encodings: Vec::new_in(alloc),
-            body: vec(),
-            scratch: vec(),
+            encodings: cap::Vec::new(),
+            body: Vec::new_in(alloc),
+            scratch: Vec::new_in(alloc),
             alloc,
         }
     }
 
     /// Value `at` of `values` appended to the page, and to the statistics unless a list's.
-    fn put(&mut self, values: &Values<A>, at: usize, alloc: A) -> Result<(), ParquetError> {
+    fn put(&mut self, values: &Values<A>, at: usize) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         let stats = !self.leaf.list;
         let missing = || ParquetError::Field { column: column_name(""), why: "value beyond the column" };
         match values {
@@ -460,39 +477,39 @@ impl<A: Allocator + Copy> Chunk<A> {
                 if at >= texts.len() {
                     return Err(missing());
                 }
-                self.text(texts.get(at), stats, alloc)?;
+                self.text(texts.get(at), stats)?;
             }
             Values::Dict { keys, values } => {
                 let key = keys.get(at).copied().ok_or_else(missing)?.widen_to::<usize>();
                 if key >= values.len() {
                     return Err(ParquetError::Field { column: column_name(""), why: "key beyond the dictionary" });
                 }
-                self.text(values.get(key), stats, alloc)?;
+                self.text(values.get(key), stats)?;
             }
         }
         Ok(())
     }
 
-    fn int(&mut self, value: i64, stats: bool) {
+    fn int(&mut self, value: i64, stats: bool) using alloc: Alloc<'_> {
         self.ints.push(value);
         if stats {
             self.stats.int(value.into());
         }
     }
 
-    fn text(&mut self, text: &str, stats: bool, alloc: A) -> Result<(), ParquetError> {
+    fn text(&mut self, text: &str, stats: bool) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         let end = self.text.len().checked_add(text.len()).ok_or_else(|| too_large("text offset overflow"))?;
-        let end = i32::try_from(end).map_err(|_| too_large("page text past 2 GiB"))?;
+        let end: i32 = checked_size(end, "page text past 2 GiB")?;
         self.text.extend_from_slice(text.as_bytes());
         self.ends.push(u32::from_ne_bytes(end.to_ne_bytes()));
         if stats {
-            self.stats.text(text.as_bytes(), alloc);
+            self.stats.text(text.as_bytes(), self.alloc);
         }
         Ok(())
     }
 
     /// Rows `rows` of `column` appended, a page ending at each row that fills one.
-    fn push(&mut self, column: &Column<A>, rows: Range<usize>, options: &Options, alloc: A) -> Result<(), ParquetError> {
+    fn push(&mut self, column: &Column<A>, rows: Range<usize>, options: &Options) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         let values = column.buffer();
         let valid = column.validity();
         let present_at = |row: usize| match valid {
@@ -510,7 +527,7 @@ impl<A: Allocator + Copy> Chunk<A> {
                         self.defs.push(u8::from(present));
                     }
                     if present {
-                        self.put(values, row, alloc)?;
+                        self.put(values, row)?;
                     } else {
                         self.stats.nulls += 1;
                     }
@@ -543,7 +560,7 @@ impl<A: Allocator + Copy> Chunk<A> {
                         for at in elements.start..elements.end {
                             self.defs.push(max_def);
                             self.reps.push(u8::from(at != elements.start));
-                            self.put(values, at, alloc)?;
+                            self.put(values, at)?;
                             self.page_values += 1;
                         }
                     }
@@ -653,7 +670,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         // The dictionary: its page and the indices at their width.
         self.push_dict()?;
         let distinct = self.dict_distinct();
-        let last = u32::try_from(distinct.saturating_sub(1)).map_err(|_| too_large("too many dictionary entries"))?;
+        let last = checked_size(distinct.saturating_sub(1), "too many dictionary entries")?;
         let bits = n.saturating_mul(usize::from(levels::bit_width(last)));
         let dict = self.dict_bytes.saturating_add(1).saturating_add(levels::groups_of_eight(bits));
         let dict = if self.dict_bytes <= options.dictionary_bytes { dict } else { usize::MAX };
@@ -703,7 +720,7 @@ impl<A: Allocator + Copy> Chunk<A> {
             (Plan::Plain, Kind::Text) => {
                 for i in 0..n {
                     let bytes = Chunk::<A>::text_at(&self.text, &self.ends, i).ok_or_else(|| too_large("invalid page text offsets"))?;
-                    let len = i32::try_from(bytes.len()).map_err(|_| too_large("text past 2 GiB"))?;
+                    let len: i32 = checked_size(bytes.len(), "text past 2 GiB")?;
                     body.extend_from_slice(&len.to_le_bytes());
                     body.extend_from_slice(bytes);
                 }
@@ -718,14 +735,14 @@ impl<A: Allocator + Copy> Chunk<A> {
                 body.extend_from_slice(&[0; 4]);
                 let bools = &self.bools;
                 levels::try_encode(body, n, 1, |i| bools.get(i).copied().map(u32::from)).map_err(refused)?;
-                let len = i32::try_from(body.len() - at - 4).map_err(|_| too_large("RLE body past 2 GiB"))?;
+                let len: i32 = checked_size(body.len() - at - 4, "RLE body past 2 GiB")?;
                 body.get_mut(at..at + 4).ok_or_else(|| too_large("invalid length offset"))?.copy_from_slice(&len.to_le_bytes());
             }
             (Plan::Dict, Kind::Int | Kind::Float | Kind::Text) => {
                 let before = self.push_dict()?;
                 page_entry_count(self.dict_distinct())?;
                 self.dict_used = true;
-                let last = u32::try_from(self.dict_distinct().saturating_sub(1)).map_err(|_| too_large("too many dictionary entries"))?;
+                let last = checked_size(self.dict_distinct().saturating_sub(1), "too many dictionary entries")?;
                 let width = levels::bit_width(last);
                 body.push(width);
                 let codes = self.dict_codes().get(before..).filter(|it| it.len() == n)
@@ -758,20 +775,25 @@ impl<A: Allocator + Copy> Chunk<A> {
         if self.body.len() > crate::compress::MOST_PAGE {
             return Err(too_large("a page past 1 GiB uncompressed"));
         }
-        let size = self.body.len().narrow::<i32>().map_err(|_| ParquetError::TooLarge {
-            column: column_name("a page"),
-            what: "a page past 2 GiB",
-        })?;
+        let Ok(size) = self.body.len().narrow::<i32>() else {
+            return Err(ParquetError::TooLarge { column: column_name("a page"), what: "a page past 2 GiB" });
+        };
         self.scratch.clear();
         let compressed = options.compression.compress(&self.body, &mut self.scratch)?;
-        let stored = if compressed { &self.scratch } else { &self.body };
+        // Reuse the buffer whose bytes won't be stored for the Thrift header.
+        let body_len = self.body.len();
+        let (stored, head) = if compressed { (&self.scratch, &mut self.body) } else { (&self.body, &mut self.scratch) };
         header.uncompressed_page_size = size;
-        header.compressed_page_size = i32::try_from(stored.len()).map_err(|_| too_large("compressed page past 2 GiB"))?;
-        let at = self.pages.len();
-        meta::write_page_header(&mut self.pages, &header, None);
-        self.uncompressed = self.uncompressed.checked_add(self.pages.len() - at)
-            .and_then(|size| size.checked_add(self.body.len())).ok_or_else(|| too_large("chunk size overflow"))?;
-        self.pages.extend_from_slice(stored);
+        header.compressed_page_size = checked_size(stored.len(), "compressed page past 2 GiB")?;
+        head.clear();
+        meta::write_page_header(head, &header, None);
+        self.uncompressed = self.uncompressed.checked_add(head.len())
+            .and_then(|size| size.checked_add(body_len)).ok_or_else(|| too_large("chunk size overflow"))?;
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() {
+            self.pages.extend_from_slice(head);
+            self.pages.extend_from_slice(stored);
+        }
         Ok(())
     }
 
@@ -806,7 +828,8 @@ impl<A: Allocator + Copy> Chunk<A> {
         }
         let code = plan.code(self.leaf.kind());
         if !self.encodings.contains(&code) {
-            self.encodings.push(code);
+            let storage = Erased::new(&self.alloc);
+            with alloc = storage.handle() { self.encodings.push(code); }
         }
         let header = PageHeader {
             ty: page::DATA_PAGE,
@@ -850,7 +873,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         }
         if self.leaf.kind() == Kind::Text {
             for value in self.text_dict.values() {
-                let len = i32::try_from(value.len()).map_err(|_| too_large("text past 2 GiB"))?;
+                let len: i32 = checked_size(value.len(), "text past 2 GiB")?;
                 self.body.extend_from_slice(&len.to_le_bytes());
                 self.body.extend_from_slice(value);
             }
@@ -860,17 +883,16 @@ impl<A: Allocator + Copy> Chunk<A> {
                 self.body.extend_from_slice(value.to_le_bytes().get(..width).ok_or_else(|| too_large("invalid physical width"))?);
             }
         }
-        let size = self.body.len().narrow::<i32>().map_err(|_| ParquetError::TooLarge {
-            column: column_name("a dictionary page"),
-            what: "a dictionary page past 2 GiB",
-        })?;
+        let Ok(size) = self.body.len().narrow::<i32>() else {
+            return Err(ParquetError::TooLarge { column: column_name("a dictionary page"), what: "a dictionary page past 2 GiB" });
+        };
         self.scratch.clear();
         let compressed = options.compression.compress(&self.body, &mut self.scratch)?;
         let stored = if compressed { &self.scratch } else { &self.body };
         let header = PageHeader {
             ty: page::DICTIONARY_PAGE,
             uncompressed_page_size: size,
-            compressed_page_size: i32::try_from(stored.len()).map_err(|_| too_large("compressed dictionary past 2 GiB"))?,
+            compressed_page_size: checked_size(stored.len(), "compressed dictionary past 2 GiB")?,
             data: None,
             dictionary: Some((count, encoding::PLAIN)),
         };
@@ -900,10 +922,9 @@ fn prefixed<A: Allocator>(out: &mut Vec<u8, A>, values: &[u8], width: u8) -> Res
     let at = out.len();
     out.extend_from_slice(&[0; 4]);
     levels::try_encode(out, values.len(), width, |i| values.get(i).copied().map(u32::from)).map_err(refused)?;
-    let len = (out.len() - at - 4).narrow::<u32>().map_err(|_| ParquetError::TooLarge {
-        column: column_name("a page's levels"),
-        what: "levels past 4 GiB",
-    })?;
+    let Ok(len) = (out.len() - at - 4).narrow::<u32>() else {
+        return Err(ParquetError::TooLarge { column: column_name("a page's levels"), what: "levels past 4 GiB" });
+    };
     out.get_mut(at..at + 4).ok_or_else(|| too_large("invalid length offset"))?.copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
@@ -912,33 +933,43 @@ fn prefixed<A: Allocator>(out: &mut Vec<u8, A>, values: &[u8], width: u8) -> Res
 pub struct Writer<A: Allocator + Copy> {
     alloc: A,
     options: Options,
-    fields: Vec<Field<A>, A>,
-    chunks: Vec<Chunk<A>, A>,
+    fields: cap::Vec<Field<A>>,
+    chunks: cap::Vec<Chunk<A>>,
     out: Vec<u8, A>,
     groups: Vec<RowGroup<A>, A>,
     group_rows: usize,
     rows: i64,
 }
 
+impl<A: Allocator + Copy> Drop for Writer<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.fields, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.chunks, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
+}
+
 impl<A: Allocator + Copy> Writer<A> {
     /// A file of `fields`.
     pub fn new(fields: &[Field<A>], options: Options, alloc: A) -> Writer<A> {
-        let mut chunks = Vec::with_capacity_in(fields.len().min(1024), alloc);
-        for field in fields {
-            chunks.push(Chunk::new(Leaf::of(field.ty, field.nullable), alloc));
-        }
-        let mut out = Vec::new_in(alloc);
-        out.extend_from_slice(&MAGIC);
-        Writer {
-            fields: Vec::from_iter_in(fields.iter().cloned(), alloc),
-            chunks,
-            out,
+        let mut writer = Writer {
+            fields: cap::Vec::new(),
+            chunks: cap::Vec::new(),
+            out: Vec::from_slice_in(&MAGIC, alloc),
             groups: Vec::new_in(alloc),
             group_rows: 0,
             rows: 0,
             options,
             alloc,
+        };
+        let storage = Erased::new(&writer.alloc);
+        with alloc = storage.handle() {
+            writer.chunks.reserve(fields.len().min(1024));
+            for field in fields {
+                writer.chunks.push(Chunk::new(Leaf::of(field.ty, field.nullable), writer.alloc));
+            }
+            writer.fields.extend_from_iter(fields.iter().cloned());
         }
+        writer
     }
 
     /// `batch`'s rows appended: refused unless its fields are the file's.
@@ -958,8 +989,11 @@ impl<A: Allocator + Copy> Writer<A> {
         let mut start = 0;
         while start < rows {
             let take = (rows - start).min(self.options.row_group_rows.max(1) - self.group_rows);
-            for (chunk, column) in self.chunks.iter_mut().zip(batch.columns()) {
-                chunk.push(column, start..start + take, &self.options, self.alloc)?;
+            let storage = Erased::new(&self.alloc);
+            with alloc = storage.handle() {
+                for (chunk, column) in self.chunks.iter_mut().zip(batch.columns()) {
+                    chunk.push(column, start..start + take, &self.options)?;
+                }
             }
             self.group_rows += take;
             start += take;
@@ -979,7 +1013,9 @@ impl<A: Allocator + Copy> Writer<A> {
         let mut group_uncompressed = 0i64;
         for (chunk, field) in self.chunks.iter_mut().zip(self.fields.iter()) {
             chunk.end_page(&self.options)?;
-            let entries = usize::try_from(chunk.chunk_values).map_err(|_| too_large("chunk value count overflow"))?;
+            let Ok(entries) = usize::try_from(chunk.chunk_values) else {
+                return Err(too_large("chunk value count overflow"));
+            };
             let room = crate::read::decoded_room(field.name(), chunk.leaf.scalar, entries, self.group_rows, chunk.leaf.list)?;
             crate::read::text_room(room, chunk.chunk_text_bytes, field.name())?;
             let offset = self.out.len();
@@ -988,7 +1024,7 @@ impl<A: Allocator + Copy> Writer<A> {
             self.out.extend_from_slice(&chunk.pages);
             chunk.pages.clear();
             let size = i64::from_ne_bytes((self.out.len() - offset).widen_to::<u64>().to_ne_bytes());
-            let uncompressed = i64::try_from(chunk.uncompressed).map_err(|_| too_large("chunk size overflow"))?
+            let uncompressed = checked_size::<i64>(chunk.uncompressed, "chunk size overflow")?
                 .checked_add(i64::from_ne_bytes(dictionary.widen_to::<u64>().to_ne_bytes())).ok_or_else(|| too_large("chunk size overflow"))?;
             group_uncompressed = group_uncompressed.checked_add(uncompressed).ok_or_else(|| too_large("group size overflow"))?;
             let leaf = chunk.leaf;
@@ -1031,7 +1067,7 @@ impl<A: Allocator + Copy> Writer<A> {
         let size = i64::from_ne_bytes((self.out.len() - group_start).widen_to::<u64>().to_ne_bytes());
         // The optional ordinal is omitted for groups beyond the signed i16 range.
         let ordinal = (self.groups.len() <= 32767).then(|| self.groups.len().truncate_to::<i16>());
-        let rows = i64::try_from(self.group_rows).map_err(|_| too_large("row count overflow"))?;
+        let rows = checked_size(self.group_rows, "row count overflow")?;
         self.rows = self.rows.checked_add(rows).ok_or_else(|| too_large("row count overflow"))?;
         self.groups.push(RowGroup {
             columns,
@@ -1068,13 +1104,10 @@ impl<A: Allocator + Copy> Writer<A> {
         };
         let start = self.out.len();
         meta::write_file_meta(&mut self.out, &footer);
-        let len = (self.out.len() - start).narrow::<u32>().map_err(|_| ParquetError::TooLarge {
-            column: column_name(""),
-            what: "a footer past 4 GiB",
-        })?;
+        let len: u32 = checked_size(self.out.len() - start, "a footer past 4 GiB")?;
         self.out.extend_from_slice(&len.to_le_bytes());
         self.out.extend_from_slice(&MAGIC);
-        Ok(self.out)
+        Ok(core::mem::replace(&mut self.out, Vec::new_in(alloc)))
     }
 }
 

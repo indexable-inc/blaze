@@ -94,6 +94,22 @@
         "crates/blaze-parquet/src/thrift.rs",
         "crates/blaze-parquet/src/write.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Migrate 12 reader and 10 writer buffers to cap::Vec and remove 66 lossy map_err(|_|) calls.",
+      "mechanism": "Guard scratch buffers and release fields explicitly on drop. Retain stored vectors for public metadata, outputs, column transfers, codec sinks and dictionary keys requiring automatic teardown. Static review only. No blaze-std dependency.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
     }
   ],
   "open": [],

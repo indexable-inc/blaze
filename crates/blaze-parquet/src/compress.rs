@@ -51,8 +51,9 @@ impl Compression {
                     checksum: false,
                 };
                 let start = out.len();
-                let mut encoder = ZstdEncoder::try_new_in(*out.allocator())
-                    .map_err(|_| ParquetError::TooLarge { column: column_name("a page"), what: "a page zstd refused" })?;
+                let Ok(mut encoder) = ZstdEncoder::try_new_in(*out.allocator()) else {
+                    return Err(ParquetError::TooLarge { column: column_name("a page"), what: "a page zstd refused" });
+                };
                 if encoder.compress_into(body, opts, out).is_err() {
                     out.truncate(start);
                     return Err(ParquetError::TooLarge { column: column_name("a page"), what: "a page zstd refused" });
@@ -90,8 +91,9 @@ pub(crate) fn decompress<A: Allocator + Copy>(
                 lz4::walk(body, size, None)
                     .map_err(|lz4::Corrupt(what)| ParquetError::Corrupt { column: column_name(name), what })?;
             }
-            out.try_reserve_exact(size)
-                .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "an LZ4 page allocation refused" })?;
+            if out.try_reserve_exact(size).is_err() {
+                return Err(ParquetError::TooLarge { column: column_name(name), what: "an LZ4 page allocation refused" });
+            }
             out.resize(end, 0);
             let page = out.get_mut(start..).ok_or_else(|| ParquetError::Corrupt {
                 column: column_name(name), what: "invalid LZ4 output offset",

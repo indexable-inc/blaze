@@ -3,13 +3,13 @@
 //!
 //! [`Builder`] writes back to front as flatbuffers does (a child before its parent, so every
 //! offset points forward), into a buffer kept reversed: a position is a distance from the end,
-//! and [`Builder::finish`] turns it around once. [`Tab`] reads a table in place, every offset
+//! and [`Builder::try_finish`] turns it around once. [`Tab`] reads a table in place, every offset
 //! and length held to the buffer.
 
 use core::alloc::Allocator;
 
 use blaze_int::Int;
-use blaze_own::Vec;
+use blaze_own::{Erased, cap, replace_linear};
 
 use crate::IpcError;
 
@@ -23,26 +23,37 @@ pub(crate) struct TableStart {
 
 pub(crate) struct Builder<A: Allocator> {
     /// The bytes so far, last byte first.
-    rev: Vec<u8, A>,
+    rev: cap::Vec<u8>,
+    storage: A,
     error: Option<IpcError>,
+}
+
+impl<A: Allocator> Drop for Builder<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rev, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<A: Allocator> Builder<A> {
     pub(crate) fn new_in(alloc: A) -> Builder<A> {
-        Builder { rev: Vec::new_in(alloc), error: None }
+        Builder { rev: cap::Vec::new(), storage: alloc, error: None }
     }
 
     /// Zeros until `extra` more bytes leave the position a multiple of `align`.
     fn pad(&mut self, align: usize, extra: usize) {
-        while (self.rev.len() + extra) % align != 0 {
-            self.rev.push(0);
+        let erased = Erased::new(&self.storage);
+        with alloc = erased.handle() {
+            while (self.rev.len() + extra) % align != 0 {
+                self.rev.push(0);
+            }
         }
     }
 
     /// `bytes`, in their order, before what is there.
     fn raw(&mut self, bytes: &[u8]) {
-        for byte in bytes.iter().rev() {
-            self.rev.push(*byte);
+        let erased = Erased::new(&self.storage);
+        with alloc = erased.handle() {
+            self.rev.extend_from_iter(bytes.iter().rev().copied());
         }
     }
 
@@ -68,7 +79,7 @@ impl<A: Allocator> Builder<A> {
 
     pub(crate) fn string(&mut self, text: &str) -> usize {
         self.pad(4, text.len() + 1);
-        self.rev.push(0);
+        self.raw(&[0]);
         self.raw(text.as_bytes());
         self.length(text.len())
     }
@@ -149,30 +160,24 @@ impl<A: Allocator> Builder<A> {
     }
 
     /// The buffer, `root` its root table, its length a multiple of 8.
-    pub(crate) fn try_finish(mut self, root: usize, out: &mut Vec<u8, A>) -> Result<(), IpcError> {
+    pub(crate) fn try_finish(&mut self, root: usize) -> Result<&[u8], IpcError> {
         if let Some(error) = self.error {
             return Err(error);
         }
         self.pad(8, 4);
         self.uoffset(root);
-        out.reserve(self.rev.len());
-        for byte in self.rev.iter().rev() {
-            out.push(*byte);
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finish(self, root: usize, out: &mut Vec<u8, A>) {
-        self.try_finish(root, out).unwrap();
+        self.rev.as_mut_slice().reverse();
+        Ok(self.rev.as_slice())
     }
 }
 
 /// `bytes[at..at + N]`, or why not.
 fn take<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], IpcError> {
     let end = at.checked_add(N).ok_or(IpcError::Flatbuffer { what: "an offset past the buffer", at })?;
-    let got = bytes.get(at..end).ok_or(IpcError::Flatbuffer { what: "a field past the buffer", at })?;
-    got.try_into().map_err(|_| IpcError::Flatbuffer { what: "a field past the buffer", at })
+    let bad = IpcError::Flatbuffer { what: "a field past the buffer", at };
+    let field = bytes.get(at..end).ok_or(bad)?;
+    let Ok(value) = field.try_into() else { return Err(bad) };
+    Ok(value)
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<usize, IpcError> {
@@ -300,7 +305,10 @@ impl<'a> Tab<'a> {
         if self.bytes.get(end) != Some(&0) {
             return Err(IpcError::Flatbuffer { what: "a string without a NUL terminator", at: end });
         }
-        core::str::from_utf8(text).map(Some).map_err(|_| IpcError::Flatbuffer { what: "a string that is not UTF-8", at: start })
+        let Ok(text) = core::str::from_utf8(text) else {
+            return Err(IpcError::Flatbuffer { what: "a string that is not UTF-8", at: start });
+        };
+        Ok(Some(text))
     }
 
     /// Slot `slot`'s vector of elements of `size` bytes, with its starting offset.

@@ -59,6 +59,16 @@
       "files": [
         "crates/blaze-glob/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Migrate six private glob buffers to cap::Vec.",
+      "mechanism": "Pattern owns the tokens and a shared class table with explicit teardown. LinearGuard covers parsing, matching and traversal scratch. Keep the public Tree::list and glob_in vector types. Static review only.",
+      "files": [
+        "crates/blaze-glob/src/lib.rs",
+        "crates/blaze-glob/src/tests.rs"
+      ]
     }
   ],
   "open": [],

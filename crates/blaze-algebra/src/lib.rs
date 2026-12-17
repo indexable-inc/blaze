@@ -44,7 +44,7 @@ use core::fmt;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::{Erased, LinearGuard, String as OwnString, Vec as OwnVec, cap, replace_linear};
 
 pub use comptime::{ConstExpr, ConstGraph};
 pub use diff::{
@@ -269,36 +269,77 @@ fn expansion_budget(n: usize) -> impl FnMut(usize) -> Result<(), AlgebraError> {
     }
 }
 
-fn filled_table<T: Copy, A: Allocator + Copy>(
-    len: usize,
-    value: T,
-    alloc: A,
-) -> Result<OwnVec<T, A>, AlgebraError> {
+/// Keep a copy of the allocation grant in the cleanup closure on every exit.
+fn scratch<T, A: Allocator + Copy>(alloc: A) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>)> {
+    LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(&alloc, drop))
+}
+
+fn table_limit<T>(len: usize) -> Result<usize, AlgebraError> {
     let limit = usize::from_ne_bytes(isize::MAX.to_ne_bytes()) / core::mem::size_of::<T>().max(1);
     if len > limit {
         return Err(AlgebraError::SaturationBoundHit { limit });
     }
-    let mut table = OwnVec::try_with_capacity_in(len.min(INITIAL_CAPACITY), alloc)
-        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+    Ok(limit)
+}
+
+fn filled_table<T: Copy, A: Allocator + Copy>(
+    len: usize,
+    value: T,
+    alloc: A,
+) -> Result<LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>)>, AlgebraError> {
+    let limit = table_limit::<T>(len)?;
+    let mut table = scratch(alloc);
+    let storage = Erased::new(alloc);
+    with alloc = storage.handle() {
+        let Ok(()) = table.try_reserve_exact(len.min(INITIAL_CAPACITY)) else {
+            return Err(AlgebraError::SaturationBoundHit { limit });
+        };
+        for _ in 0..len {
+            let Ok(()) = table.try_push(value) else {
+                return Err(AlgebraError::SaturationBoundHit { limit });
+            };
+        }
+    }
+    Ok(table)
+}
+
+/// Public result tables carry the caller's allocator beyond the sweep.
+fn output_table<T: Copy, A: Allocator + Copy>(
+    len: usize,
+    value: T,
+    alloc: A,
+) -> Result<OwnVec<T, A>, AlgebraError> {
+    let limit = table_limit::<T>(len)?;
+    let Ok(mut table) = OwnVec::try_with_capacity_in(len.min(INITIAL_CAPACITY), alloc) else {
+        return Err(AlgebraError::SaturationBoundHit { limit });
+    };
     for _ in 0..len {
-        table.try_push(value).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
+        let Ok(()) = table.try_push(value) else {
+            return Err(AlgebraError::SaturationBoundHit { limit });
+        };
     }
     Ok(table)
 }
 
 /// Hash-consed symbolic expression DAG backed by an explicit caller-provided allocator `A`.
 pub struct ExprGraph<A: Allocator + Copy> {
-    nodes: OwnVec<Op, A>,
+    nodes: cap::Vec<Op>,
     intern_map: Map<Op, ExprId, FixedState, A>,
     var_names: OrderSet<OwnString<A>, FixedState, A>,
     alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for ExprGraph<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.nodes, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy> ExprGraph<A> {
     /// Construct an empty expression graph using allocator `alloc`.
     pub fn new_in(alloc: A) -> Self {
         Self {
-            nodes: OwnVec::new_in(alloc),
+            nodes: cap::Vec::new(),
             intern_map: Map::new(MapOpts {
                 hasher: FixedState,
                 alloc: alloc,
@@ -381,7 +422,8 @@ impl<A: Allocator + Copy> ExprGraph<A> {
         if id.0 == u32::MAX {
             return id;
         }
-        self.nodes.push(normalized);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() { self.nodes.push(normalized); }
         self.intern_map.insert(normalized, id);
         id
     }
@@ -657,13 +699,14 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     /// Results use the same NaN and signed-zero policy as [`canonical_f64_bits`].
     pub fn eval(&self, root: ExprId, env: &[f64]) -> Result<f64, AlgebraError> {
         let n = self.root_len(root)?;
-        let mut cache: OwnVec<Option<f64>, A> = filled_table(n, None, self.alloc)?;
+        let mut cache = filled_table(n, None::<f64>, self.alloc)?;
         let get_v = |cache: &[Option<f64>], e: ExprId| -> f64 {
             cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(f64::NAN)
         };
         // State: 0 = visit, 1 = evaluate op (or select condition), 2 = finalize select branch.
-        let mut stack: OwnVec<(ExprId, u8), A> = OwnVec::new_in(self.alloc);
-        stack.push((root, 0));
+        let storage = Erased::new(self.alloc);
+        let mut stack = scratch::<(ExprId, u8), _>(self.alloc);
+        with alloc = storage.handle() { stack.push((root, 0)); }
         while let Some((id, state)) = stack.pop() {
             let idx = u32_to_usize(id.0);
             if cache.get(idx).copied().flatten().is_some() {
@@ -694,27 +737,20 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                     | Op::Sqrt(a)
                     | Op::Tanh(a)
                     | Op::Abs(a) => {
-                        stack.push((id, 1));
-                        stack.push((a, 0));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (a, 0)]); }
                     }
                     Op::Add(a, b)
                     | Op::Sub(a, b)
                     | Op::Mul(a, b)
                     | Op::Div(a, b)
                     | Op::Pow(a, b) => {
-                        stack.push((id, 1));
-                        stack.push((b, 0));
-                        stack.push((a, 0));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (b, 0), (a, 0)]); }
                     }
                     Op::Select(c, _, _) => {
-                        stack.push((id, 1));
-                        stack.push((c, 0));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (c, 0)]); }
                     }
                     Op::Fma(a, b, c) => {
-                        stack.push((id, 1));
-                        stack.push((c, 0));
-                        stack.push((b, 0));
-                        stack.push((a, 0));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 1), (c, 0), (b, 0), (a, 0)]); }
                     }
                 }
                 continue;
@@ -727,8 +763,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                             *slot = Some(hit);
                         }
                     } else {
-                        stack.push((id, 2));
-                        stack.push((branch, 0));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, 2), (branch, 0)]); }
                     }
                     continue;
                 }
@@ -778,12 +813,13 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     pub fn substitute(&mut self, root: ExprId, var: VarId, replacement: ExprId) -> Result<ExprId, AlgebraError> {
         self.node(replacement)?;
         let n = self.root_len(root)?;
-        let mut cache: OwnVec<Option<ExprId>, A> = filled_table(n, None, self.alloc)?;
+        let mut cache = filled_table(n, None::<ExprId>, self.alloc)?;
         let get_s = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
             cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(e)
         };
-        let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(self.alloc);
-        stack.push((root, false));
+        let storage = Erased::new(self.alloc);
+        let mut stack = scratch::<(ExprId, bool), _>(self.alloc);
+        with alloc = storage.handle() { stack.push((root, false)); }
         while let Some((id, ready)) = stack.pop() {
             let idx = u32_to_usize(id.0);
             if cache.get(idx).copied().flatten().is_some() {
@@ -812,23 +848,17 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                     | Op::Sqrt(a)
                     | Op::Tanh(a)
                     | Op::Abs(a) => {
-                        stack.push((id, true));
-                        stack.push((a, false));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, true), (a, false)]); }
                     }
                     Op::Add(a, b)
                     | Op::Sub(a, b)
                     | Op::Mul(a, b)
                     | Op::Div(a, b)
                     | Op::Pow(a, b) => {
-                        stack.push((id, true));
-                        stack.push((b, false));
-                        stack.push((a, false));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, true), (b, false), (a, false)]); }
                     }
                     Op::Select(a, b, c) | Op::Fma(a, b, c) => {
-                        stack.push((id, true));
-                        stack.push((c, false));
-                        stack.push((b, false));
-                        stack.push((a, false));
+                        with alloc = storage.handle() { stack.extend_from_slice(&[(id, true), (c, false), (b, false), (a, false)]); }
                     }
                 }
                 continue;
@@ -924,12 +954,16 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     /// True if `var` occurs anywhere inside the DAG rooted at `root`.
     pub fn contains_var(&self, root: ExprId, var: VarId) -> bool {
         let Ok(n) = self.root_len(root) else { return false };
-        let mut seen: OwnVec<bool, A> = OwnVec::with_capacity_in(n.min(INITIAL_CAPACITY), self.alloc);
-        for _ in 0..n {
-            seen.push(false);
+        let mut seen = scratch(self.alloc);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            seen.reserve_exact(n.min(INITIAL_CAPACITY));
+            for _ in 0..n {
+                seen.push(false);
+            }
         }
-        let mut stack: OwnVec<ExprId, A> = OwnVec::new_in(self.alloc);
-        stack.push(root);
+        let mut stack = scratch::<ExprId, _>(self.alloc);
+        with alloc = storage.handle() { stack.push(root); }
         while let Some(cur) = stack.pop() {
             let idx = u32_to_usize(cur.0);
             if seen.get(idx).copied().unwrap_or(true) {
@@ -950,15 +984,12 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                 | Op::Ln(a)
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
-                | Op::Abs(a) => stack.push(a),
+                | Op::Abs(a) => with alloc = storage.handle() { stack.push(a); },
                 Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b) | Op::Pow(a, b) => {
-                    stack.push(a);
-                    stack.push(b);
+                    with alloc = storage.handle() { stack.extend_from_slice(&[a, b]); }
                 }
                 Op::Select(c, t, e) | Op::Fma(c, t, e) => {
-                    stack.push(c);
-                    stack.push(t);
-                    stack.push(e);
+                    with alloc = storage.handle() { stack.extend_from_slice(&[c, t, e]); }
                 }
             }
         }

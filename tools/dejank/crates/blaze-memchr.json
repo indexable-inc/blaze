@@ -39,6 +39,19 @@
         "crates/blaze-memchr/src/lib.rs",
         "crates/blaze-memchr/src/simd/x86.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Remove four internal SIMD macros.",
+      "mechanism": "Share scanner functions across native and SWAR modules, retain AVX2 target-feature boundaries in explicit methods and compare test results with typed helpers.",
+      "files": [
+        "crates/blaze-memchr/src/simd/mod.rs",
+        "crates/blaze-memchr/src/simd/scan.rs",
+        "crates/blaze-memchr/src/simd/swar.rs",
+        "crates/blaze-memchr/src/simd/tests.rs",
+        "crates/blaze-memchr/src/simd/x86.rs"
+      ]
     }
   ],
   "open": [],
@@ -59,6 +72,7 @@
       "summary": "Static review of full-width loads, lane masks, reverse scans and scalar tails found no listed Stage-0 calls or parity defects. Existing scalar, SWAR and native comparisons span lengths 0 through 513 at every alignment modulo 64. Tests not run."
     },
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static review. Search bounds are checked and SIMD dispatch is unchanged."
+    "H330 static review. Search bounds are checked and SIMD dispatch is unchanged.",
+    "H376 static review. Test vectors use alloc. No blaze-own or blaze-std dependency."
   ]
 }

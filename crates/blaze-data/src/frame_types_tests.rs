@@ -78,9 +78,7 @@ fn a_frame_sorted_set_writes_its_sorted_vec() {
         for value in [5u8, 1, 9, 1, 3] {
             new.insert(&arena, value);
         }
-        let mut old = Vec::new_in(alloc);
-        old.extend_from_slice(&[1u8, 3, 5, 9]);
-        assert_eq!(new.to_value(alloc), old.to_value(alloc));
+        assert_eq!(new.to_value(alloc), [1u8, 3, 5, 9].to_value(alloc));
     });
 }
 

@@ -10,7 +10,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Erased, Vec as OwnVec};
 
 use crate::{
     AlgebraError, ExprGraph, ExprId, Op, VarId, diff, filled_table, simplify, simplify_poly_expr,
@@ -473,19 +473,24 @@ pub fn solve_linear_system<A: Allocator + Copy>(
         return Ok(None);
     }
     let alloc = g.alloc();
-    let mut mat: OwnVec<ExprId, A> = OwnVec::with_capacity_in(n * n, alloc);
+    let storage = Erased::new(alloc);
+    let mut mat = crate::scratch(alloc);
+    let mut rhs = crate::scratch(alloc);
+    with alloc = storage.handle() {
+        mat.reserve_exact(n * n);
+        rhs.reserve_exact(n);
+    }
     for &e in a_row_major {
         if g.node(e)?.as_const().is_some_and(|v| !v.is_finite()) {
             return Ok(None);
         }
-        mat.push(e);
+        with alloc = storage.handle() { mat.push(e); }
     }
-    let mut rhs: OwnVec<ExprId, A> = OwnVec::with_capacity_in(n, alloc);
     for &e in b {
         if g.node(e)?.as_const().is_some_and(|v| !v.is_finite()) {
             return Ok(None);
         }
-        rhs.push(e);
+        with alloc = storage.handle() { rhs.push(e); }
     }
 
     // Forward elimination with non-zero pivot selection.
@@ -641,10 +646,13 @@ pub fn eval_newton<A: Allocator + Copy>(
     }
     let df = diff(g, f, var)?;
     let df = simplify_poly_expr(g, df)?;
-    let mut cur_env: OwnVec<f64, A> =
-        OwnVec::with_capacity_in(env.len().min(crate::INITIAL_CAPACITY), g.alloc());
-    for &v in env {
-        cur_env.push(v);
+    let storage = Erased::new(g.alloc());
+    let mut cur_env = crate::scratch(g.alloc());
+    with alloc = storage.handle() {
+        cur_env.reserve_exact(env.len().min(crate::INITIAL_CAPACITY));
+        for &v in env {
+            cur_env.push(v);
+        }
     }
     let mut x = initial_guess;
     for iter in 0..opts.max_iters {

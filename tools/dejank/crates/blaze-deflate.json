@@ -54,6 +54,18 @@
         "crates/blaze-deflate/src/tables.rs",
         "crates/blaze-deflate/src/zlib.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Migrate four deflater buffers and the inflate window to cap::Vec. Replace 32 lossy error mappings.",
+      "mechanism": "Each codec tears down its buffers with the original allocator. Keep caller-owned output vectors, including test outputs, at the public API boundary. Explicit conversion failures retain the existing errors.",
+      "files": [
+        "crates/blaze-deflate/src/deflate.rs",
+        "crates/blaze-deflate/src/fast.rs",
+        "crates/blaze-deflate/src/inflate.rs",
+        "crates/blaze-deflate/src/lib.rs",
+        "crates/blaze-deflate/src/zlib.rs"
+      ]
     }
   ],
   "open": [],

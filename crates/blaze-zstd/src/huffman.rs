@@ -9,7 +9,7 @@ use blaze_own::{Int, Pow2Array, RevBitCursor, SliceWriter, Vec};
 
 use crate::ZstdError;
 use crate::fse::{
-    BitWriter, FseDecTable, FseEncTable, normalize_fse_counts, write_fse_header,
+    FwdBitWriter, FseDecTable, FseEncTable, normalize_fse_counts, write_fse_header,
 };
 
 const MAX_HUFF_BITS: u8 = 11;
@@ -1021,7 +1021,6 @@ fn build_huffman_weights(counts: &[u32; 256], weights: &mut [u8; 256]) -> Option
 fn encode_fse_weights<A: Allocator + Copy>(
     explicit_weights: &[u8],
     dst: &mut Vec<u8, A>,
-    alloc: A,
 ) -> Result<bool, ZstdError> {
     let n = explicit_weights.len();
     if n < 2 || n > 255 {
@@ -1035,7 +1034,9 @@ fn encode_fse_weights<A: Allocator + Copy>(
         };
         *slot += 1;
     }
-    let total = u32::try_from(n).map_err(|_| ZstdError::CorruptHuffman)?;
+    let Ok(total) = u32::try_from(n) else {
+        return Err(ZstdError::CorruptHuffman);
+    };
     let acc_log: u8 = 6;
     let mut norm = [0i16; 13];
     let Some(max_w_sym) = normalize_fse_counts(&w_counts, total, acc_log, &mut norm) else {
@@ -1050,9 +1051,6 @@ fn encode_fse_weights<A: Allocator + Copy>(
     let Ok(enc) = FseEncTable::build_from_dec(&dec) else {
         return Ok(false);
     };
-
-    let mut fse_buf = Vec::try_with_capacity_in(128, alloc)?;
-    write_fse_header(norm_slice, acc_log, &mut fse_buf)?;
 
     let (last_even_w, last_odd_w) = if n % 2 == 0 {
         (
@@ -1073,29 +1071,39 @@ fn encode_fse_weights<A: Allocator + Copy>(
         return Ok(false);
     };
 
-    let mut bw = BitWriter::try_with_capacity_in(n, alloc)?;
+    // Reserve the length byte and append both streams directly to the reusable payload.
+    let header = dst.len();
+    dst.try_push(0).map_err(|r| r.why)?;
+    let start = dst.len();
+    write_fse_header(norm_slice, acc_log, dst)?;
+    let mut bw = FwdBitWriter::new(dst);
     for i in (0..(n - 2)).rev() {
         let w = explicit_weights.get(i).copied().unwrap_or(0);
         if i % 2 == 0 {
             let (prev, bits, nb) = enc.encode_step_biased(w, state1);
             state1 = prev;
-            bw.write_bits(bits, nb)?;
+            bw.write(bits, nb)?;
         } else {
             let (prev, bits, nb) = enc.encode_step_biased(w, state2);
             state2 = prev;
-            bw.write_bits(bits, nb)?;
+            bw.write(bits, nb)?;
         }
     }
-    bw.write_bits(enc.finish_state(state2), u32::from(acc_log))?;
-    bw.write_bits(enc.finish_state(state1), u32::from(acc_log))?;
-    bw.finish_into(&mut fse_buf)?;
+    bw.write(enc.finish_state(state2), u32::from(acc_log))?;
+    bw.write(enc.finish_state(state1), u32::from(acc_log))?;
+    // The reverse reader stops at the final one bit.
+    bw.write(1, 1)?;
+    bw.finish()?;
 
-    if fse_buf.is_empty() || fse_buf.len() >= 128 {
+    let len = dst.len() - start;
+    if len == 0 || len >= 128 {
+        dst.truncate(header);
         return Ok(false);
     }
-    let hdr_byte = u8::try_from(fse_buf.len()).map_err(|_| ZstdError::CorruptHuffman)?;
-    dst.try_push(hdr_byte).map_err(|r| r.why)?;
-    dst.try_extend_from_slice(fse_buf.as_slice())?;
+    let Ok(hdr_byte) = u8::try_from(len) else {
+        return Err(ZstdError::CorruptHuffman);
+    };
+    *dst.get_mut(header).ok_or(ZstdError::CorruptHuffman)? = hdr_byte;
     Ok(true)
 }
 
@@ -1257,7 +1265,6 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
     cache: &mut HuffEncCache,
     payload: &mut Vec<u8, A>,
     out: &mut Vec<u8, A>,
-    alloc: A,
 ) -> Result<bool, ZstdError> {
     let lit_len = literals.len();
     if lit_len < 32 {
@@ -1359,7 +1366,9 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
             let v = (lit_len.truncate_to::<u16>() << 4) | 0b0101;
             out.try_extend_from_slice(&v.to_le_bytes())?;
         } else {
-            let len_u32 = u32::try_from(lit_len).map_err(|_| ZstdError::CorruptLiterals)?;
+            let Ok(len_u32) = u32::try_from(lit_len) else {
+                return Err(ZstdError::CorruptLiterals);
+            };
             let v = (len_u32 << 4) | 0b1101;
             let [b0, b1, b2, _] = v.to_le_bytes();
             out.try_extend_from_slice(&[b0, b1, b2])?;
@@ -1456,7 +1465,7 @@ pub(crate) fn encode_huffman_literals_into<A: Allocator + Copy>(
                 payload.try_push((hi << 4) | (lo & 0x0F)).map_err(|r| r.why)?;
                 i += 2;
             }
-        } else if !encode_fse_weights(explicit_slice, payload, alloc)? {
+        } else if !encode_fse_weights(explicit_slice, payload)? {
             return Ok(false);
         }
     }

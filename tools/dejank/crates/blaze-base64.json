@@ -44,6 +44,15 @@
       "files": [
         "crates/blaze-base64/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Widen alphabet indices without a cast.",
+      "mechanism": "Fill the low byte of a zero usize in little-endian order to keep Alphabet::new const.",
+      "files": [
+        "crates/blaze-base64/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -58,6 +67,7 @@
     "H234 static review found canonical padding, trailing-bit checks and workspace calls consistent with their contracts.",
     "H260 static review found no listed Stage-0 incompatibilities. Strict engines reject interior padding, trailing data and lengths congruent to one modulo four. Added unit cases for mixed alphabets and every nonzero pad-bit pattern across all four engines. No tests run.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static review. The public const Alphabet::new contract rejects duplicate symbols, non-ASCII bytes and padding by assertion. Its byte-to-usize cast only widens."
+    "H330 static review. The public const Alphabet::new contract rejects duplicate symbols, non-ASCII bytes and padding by assertion. Its byte-to-usize cast only widens.",
+    "H376 static review only. The decode output and the append test buffer retain the Vec type required by the public API."
   ]
 }

@@ -46,7 +46,7 @@ extern crate std;
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{AllocFailure, Erased, String, Vec, cap, replace_linear};
 
 mod nfa;
 pub mod parse;
@@ -275,9 +275,21 @@ impl Match {
 }
 
 /// Captured group spans from a single regex match (group `0` is always the full match).
-#[derive(Debug)]
 pub struct Captures<A: Allocator> {
-    groups: Vec<Option<Match>, A>,
+    storage: A,
+    groups: cap::Vec<Option<Match>>,
+}
+
+impl<A: Allocator + fmt::Debug> fmt::Debug for Captures<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Captures").field("groups", &self.groups).finish()
+    }
+}
+
+impl<A: Allocator> Drop for Captures<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.groups, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
 }
 
 impl<A: Allocator> Captures<A> {
@@ -321,8 +333,15 @@ pub(crate) enum RegexPlant {
 #[derive(Debug)]
 pub struct Regex<A: Allocator> {
     nfa: Nfa<A>,
-    named_captures: Vec<NamedCapture, A>,
+    named_captures: cap::Vec<NamedCapture>,
     capture_names: String<A>,
+}
+
+impl<A: Allocator> Drop for Regex<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.named_captures, cap::Vec::new())
+            .drop_with_fn(self.capture_names.allocator(), drop);
+    }
 }
 
 impl<A: Allocator> Regex<A> {
@@ -365,17 +384,23 @@ impl<A: Allocator> Regex<A> {
         pattern: &str,
         limits: RegexLimits,
         options: ParseOptions,
-        alloc: A,
+        storage: A,
         plant: RegexPlant,
     ) -> Result<Self, RegexError>
     where
         A: Copy,
     {
-        let mut ast = parse::parse_pattern_internal(pattern, limits, options, alloc, plant)?;
-        let named_captures = core::mem::replace(&mut ast.named_captures, Vec::new_in(alloc));
-        let capture_names = core::mem::replace(&mut ast.capture_names, String::new_in(alloc));
-        let nfa = nfa::compile_ast(ast, limits, alloc, plant)?;
-        Ok(Self { nfa, named_captures, capture_names })
+        let mut ast = parse::parse_pattern_internal(pattern, limits, options, storage, plant)?;
+        let erased = Erased::new(&storage);
+        with alloc = erased.handle() {
+            let nfa = nfa::compile_ast(&mut ast, limits, storage, plant)?;
+            Ok(Self {
+                nfa,
+                named_captures: cap::Vec::try_from_slice(ast.named_captures.as_slice())
+                    .map_err(RegexError::alloc)?,
+                capture_names: ast.capture_names,
+            })
+        }
     }
 
     /// Number of states in the compiled NFA.
@@ -511,8 +536,7 @@ impl<A: Allocator> Regex<A> {
         if !self.nfa.search_from(text, 0, &mut vm, &mut remaining, max_steps)? {
             return Ok(None);
         }
-        let groups = vm.extract_groups(self.nfa.num_groups(), alloc)?;
-        Ok(Some(Captures { groups }))
+        vm.extract_groups(self.nfa.num_groups(), alloc).map(Some)
     }
 
     /// Match the entire string `text` (`0..text.len()`) and return all capturing group spans.
@@ -528,8 +552,7 @@ impl<A: Allocator> Regex<A> {
         if !self.nfa.match_full(text, &mut vm, &mut remaining, max_steps)? {
             return Ok(None);
         }
-        let groups = vm.extract_groups(self.nfa.num_groups(), alloc)?;
-        Ok(Some(Captures { groups }))
+        vm.extract_groups(self.nfa.num_groups(), alloc).map(Some)
     }
 
     /// Replace every non-overlapping match in `text` with `replacement`.

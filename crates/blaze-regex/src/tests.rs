@@ -1,6 +1,6 @@
 use core::alloc::Allocator;
 
-use blaze_own::{String as OwnString, Vec as OwnVec, format_in, testing::heap};
+use blaze_own::{String as OwnString, format_in, testing::heap};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{Match, Regex, RegexError, RegexErrorKind, RegexLimits, RegexPlant};
@@ -58,11 +58,8 @@ fn escapes_and_character_classes() {
     // Shorthands `\D`, `\W`, `\S` both outside and inside `[...]`.
     let non_ws = Regex::compile(r"\S+", lim, a).expect("compile");
     let all = non_ws.find_all("  one\t\ntwo  three ", steps, a).expect("find_all");
-    let mut words = OwnVec::new_in(a);
-    for m in all.as_slice() {
-        words.push(m.as_str("  one\t\ntwo  three "));
-    }
-    assert_eq!(words.as_slice(), &["one", "two", "three"]);
+    let words = all.as_slice().iter().map(|m| m.as_str("  one\t\ntwo  three "));
+    assert!(words.eq(["one", "two", "three"]));
 
     let class_with_shorthand = Regex::compile(r"^[\d_]+$", lim, a).expect("compile");
     assert!(class_with_shorthand.is_match("12_34", steps, a).expect("match"));
@@ -409,13 +406,30 @@ fn property_hostile_patterns_never_panic() {
             most_steps: 2_000,
         };
         if let Ok(re) = Regex::compile(pat.as_str(), limits, a) {
-            let _ = re.is_match(text.as_str(), limits.most_steps, a);
-            let _ = re.find(text.as_str(), limits.most_steps, a);
-            drop(re.captures(text.as_str(), limits.most_steps, a));
-            drop(re.replace_all(text.as_str(), "$0-X", limits.most_steps, a));
-            drop(re.split(text.as_str(), limits.most_steps, a));
-            if let Ok(all) = re.find_all(text.as_str(), limits.most_steps, a) {
-                verify_find_all_invariants(text.as_str(), all.as_slice(), a)?;
+            let text = text.as_str();
+            let steps = limits.most_steps;
+            let matched = re.is_match(text, steps, a);
+            let found = re.find(text, steps, a);
+            if let (Ok(matched), Ok(found)) = (&matched, &found) {
+                if *matched != found.is_some() {
+                    return Err(Broke::Oracle("is_match disagrees with find".into()));
+                }
+            }
+            let all = re.find_all(text, steps, a);
+            for err in [
+                matched.err(),
+                found.err(),
+                re.captures(text, steps, a).err(),
+                re.replace_all(text, "$0-X", steps, a).err(),
+                re.split(text, steps, a).err(),
+                all.as_ref().err().copied(),
+            ].into_iter().flatten() {
+                if !matches!(err.kind, RegexErrorKind::StepLimitExceeded { .. }) {
+                    return Err(Broke::Oracle(format_in!(a, "search failed: {err}").as_str().into()));
+                }
+            }
+            if let Ok(all) = all {
+                verify_find_all_invariants(text, all.as_slice(), a)?;
             }
         }
         Ok(())

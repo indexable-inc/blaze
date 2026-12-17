@@ -223,9 +223,13 @@ fn bytes_into<B: Allocator>(
     // Each full chunk is 16 triples, so only the last can have padding.
     let mut buf = [0u8; 64];
     for chunk in bytes.chunks(48) {
-        let n = engine.encode_into(chunk, &mut buf).map_err(|_| Unwritable::Bytes)?;
+        let Ok(n) = engine.encode_into(chunk, &mut buf) else {
+            return Err(Unwritable::Bytes);
+        };
         let encoded = buf.get(..n).ok_or(Unwritable::Bytes)?;
-        let text = core::str::from_utf8(encoded).map_err(|_| Unwritable::Bytes)?;
+        let Ok(text) = core::str::from_utf8(encoded) else {
+            return Err(Unwritable::Bytes);
+        };
         escape_content(text, out, quote);
     }
     out.push('"');

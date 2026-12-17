@@ -4,7 +4,7 @@
 //! - [`HostPort::parse`] of `host:port` is [`HostPort::new`] of the host and the port: the
 //!   same name, or the same refusal; and a name prints as what parses back to it.
 
-use std::{format, string::String, vec::Vec};
+use std::{format, string::String};
 
 use blaze_sim::{Config, Tape};
 
@@ -12,15 +12,16 @@ use crate::{HostPort, HostPortWhy, Url, UrlWhy};
 
 /// A string of at most `most` bytes, each one of `alphabet`.
 fn word(tape: &Tape, alphabet: &[u8], most: u64) -> String {
-    let bytes: Vec<u8> = (0..tape.int_in(0..=most, "word len")).map(|_| *tape.one_of(alphabet, "byte")).collect();
-    String::from_utf8(bytes).expect("the alphabets are ASCII")
+    (0..tape.int_in(0..=most, "word len"))
+        .map(|_| char::from(*tape.one_of(alphabet, "byte")))
+        .collect()
 }
 
 #[test]
 fn parse_of_host_and_port_is_new_of_them() {
     blaze_sim::check(Config::cases(500), |tape| {
         let host = word(tape, b"a0-.:", 10);
-        let port = tape.int_in(0..=u64::from(u16::MAX), "port") as u16;
+        let port = u16::try_from(tape.int_in(0..=u64::from(u16::MAX), "port")).expect("bounded port");
         let joined = format!("{host}:{port}");
         let new = HostPort::new(&host, port).map_err(|error| error.why);
         let parsed = HostPort::parse(&joined).map_err(|error| error.why);
@@ -29,6 +30,16 @@ fn parse_of_host_and_port_is_new_of_them() {
             assert_eq!(HostPort::parse(&std::string::ToString::to_string(&name)).as_ref(), Ok(&name), "{name} prints as it parses");
         }
     });
+}
+
+#[test]
+fn refused_host_counts_the_entire_port_suffix() {
+    for len in [crate::host::GIVEN_MOST - 1, crate::host::GIVEN_MOST, crate::host::GIVEN_MOST + 1] {
+        let host = "a".repeat(len);
+        let error = HostPort::new(&host, 65535).expect_err("oversized host");
+        assert!(error.given.is_refused());
+        assert_eq!(error.given.needed(), len + ":65535".len());
+    }
 }
 
 #[test]

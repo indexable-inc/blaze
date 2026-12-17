@@ -11,7 +11,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_data::Value;
-use blaze_own::{String, Vec};
+use blaze_own::{Erased, LinearGuard, String, cap::Vec, replace_linear};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 use crate::{
@@ -95,8 +95,14 @@ struct Splice<B: Allocator> {
 /// Edits to one [`Document`], applied together by [`Edit::finish`].
 pub struct Edit<'d, 't, 'id, B: Allocator + Clone> {
     doc: &'d Document<'t, 'id>,
-    splices: Vec<Splice<B>, B>,
+    splices: Vec<Splice<B>>,
     alloc: B,
+}
+
+impl<B: Allocator + Clone> Drop for Edit<'_, '_, '_, B> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.splices, Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 fn blank(b: u8) -> bool {
@@ -119,7 +125,7 @@ fn comma_after(bytes: &[u8], mut at: usize) -> Option<usize> {
 impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     /// No edits yet to `doc`; the edits' texts and the result in `alloc`.
     pub fn new_in(doc: &'d Document<'t, 'id>, alloc: B) -> Edit<'d, 't, 'id, B> {
-        Edit { doc, splices: Vec::new_in(alloc.clone()), alloc }
+        Edit { doc, splices: Vec::new(), alloc }
     }
 
     fn mine(&self, item: &Item<'_, '_, 'id>) -> Result<(), EditError<B>> {
@@ -141,7 +147,8 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
 
     fn splice_entry(&mut self, at: usize, end: usize, text: String<B>, key: Option<(core::ops::Range<usize>, Option<usize>)>) {
         let seq = self.splices.len();
-        self.splices.push(Splice { seq, at, end, text, key });
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() { self.splices.push(Splice { seq, at, end, text, key }); }
     }
 
     /// The value at `item` becomes `value`; `item` must be a value, an inline table or a
@@ -425,20 +432,23 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let invalid = || EditError::<B> { at: item.span().start, what: EditWhat::NotEditable { origin: item.origin() } };
         let top = item.id;
         let mut at = top;
-        let mut ranges = Vec::new_in(self.alloc.clone());
+        let erased = Erased::new(self.alloc.clone());
+        let scratch = erased.handle();
+        let mut ranges = LinearGuard::new(Vec::new(), move |v| v.drop_with_fn(scratch, drop));
         loop {
             let row = nodes.get(widen(at)).ok_or_else(invalid)?;
             let (kind, origin) = (*row.kind, *row.origin);
             let span = row.span.range();
             match origin {
                 Origin::Header if kind == Kind::Table => {
-                    ranges.push((line_start(bytes, span.start).ok_or_else(invalid)?, widen(low(*row.payload))));
+                    let start = line_start(bytes, span.start).ok_or_else(invalid)?;
+                    with alloc = scratch { ranges.push((start, widen(low(*row.payload)))); }
                 }
                 // A key/value starts its line (TOML puts each on its own line), after blanks;
                 // its key's first part is where the line's text starts.
                 Origin::Value | Origin::Inline => {
                     let start = line_start(bytes, row.key_span.range().start).ok_or_else(invalid)?;
-                    ranges.push((start, line_end(bytes, span.end)));
+                    with alloc = scratch { ranges.push((start, line_end(bytes, span.end))); }
                 }
                 Origin::Header | Origin::Implicit | Origin::Dotted => {}
             }
@@ -452,9 +462,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
             }
             loop {
                 if at == top {
-                    ranges.sort_unstable();
+                    ranges.as_mut_slice().sort_unstable();
                     let mut done = 0;
-                    for (start, end) in ranges.iter() {
+                    for (start, end) in ranges.as_slice() {
                         if *start < done {
                             // Inside a section already removed.
                             continue;
@@ -477,14 +487,16 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
 
     /// The text with every edit applied, in the edits' allocator.
     pub fn finish(mut self) -> Result<String<B>, EditError<B>> {
-        self.splices.sort_unstable_by_key(|s| (s.at, s.seq));
+        self.splices.as_mut_slice().sort_unstable_by_key(|s| (s.at, s.seq));
         let source = self.doc.text();
         // Validate ranges and assignments before allocating the result. Two insertions
         // at one position can share bytes but cannot both define the same TOML key.
-        let mut keys = Vec::new_in(self.alloc.clone());
+        let erased = Erased::new(self.alloc.clone());
+        let scratch = erased.handle();
+        let mut keys = LinearGuard::new(Vec::new(), move |v| v.drop_with_fn(scratch, drop));
         let mut done = 0;
         let mut previous = 0..0;
-        for splice in self.splices.iter() {
+        for splice in self.splices.as_slice() {
             if splice.at < done || source.get(splice.at..splice.end).is_none() {
                 return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: done } });
             }
@@ -496,14 +508,14 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 }
                 let key = splice.text.as_str().get(range.clone())
                     .ok_or(EditError { at: splice.at, what: EditWhat::Overlap { at: done } })?;
-                keys.push((splice.at, key));
+                with alloc = scratch { keys.push((splice.at, key)); }
             }
             if splice.at < splice.end {
                 previous = splice.at..splice.end;
             }
             done = splice.end;
         }
-        keys.sort_unstable();
+        keys.as_mut_slice().sort_unstable();
         for pair in keys.as_slice().windows(2) {
             if let [left, right] = pair {
                 if left == right {
@@ -514,7 +526,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         }
         let mut out = String::new_in(self.alloc.clone());
         done = 0;
-        for splice in self.splices.iter() {
+        for splice in self.splices.as_slice() {
             let gap = source.get(done..splice.at).ok_or(EditError { at: splice.at, what: EditWhat::Overlap { at: done } })?;
             out.push_str(gap);
             out.push_str(splice.text.as_str());

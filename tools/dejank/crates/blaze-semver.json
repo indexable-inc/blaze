@@ -47,6 +47,15 @@
       "files": [
         "crates/blaze-semver/src/ident.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Replace the dotted identifier macro with explicit public tuple structs.",
+      "mechanism": "Share validation and empty-identifier ordering on Ident while preserving cross-allocator equality and trait bounds. The comparator vector backs the public VersionReq.comparators field. Static review only.",
+      "files": [
+        "crates/blaze-semver/src/ident.rs"
+      ]
     }
   ],
   "open": [],

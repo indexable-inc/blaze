@@ -421,7 +421,9 @@ pub(crate) fn split_value<'a>(
     field: &'static str,
 ) -> Result<Option<&'a [u8]>, ValueError> {
     let mut reader = Reader::new(*bytes);
-    let len = reader.i32(field).map_err(|_| ValueError::Truncated { field })?;
+    let Ok(len) = reader.i32(field) else {
+        return Err(ValueError::Truncated { field });
+    };
     *bytes = reader.rest();
     if len == -1 {
         return Ok(None);
@@ -446,7 +448,10 @@ pub(crate) fn split_value<'a>(
 pub fn decode_array(storage: Storage, bytes: &[u8]) -> Result<Elements<'_>, ValueError> {
     let mut reader = Reader::new(bytes);
     let mut int = |field: &'static str| -> Result<i32, ValueError> {
-        reader.i32(field).map_err(|_| ValueError::Truncated { field })
+        let Ok(value) = reader.i32(field) else {
+            return Err(ValueError::Truncated { field });
+        };
+        Ok(value)
     };
     let dimensions = int("array's dimensions")?;
     let flag = int("array's has-null flag")?;

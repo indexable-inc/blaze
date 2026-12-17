@@ -10,7 +10,9 @@ use blaze_data::{Int, Map, Value, merge_unknown_into};
 use blaze_ids::ContentId;
 use blaze_machine::{CompiledMachine, DriveOpts, Handler, Perform, drive};
 use blaze_own::testing::heap;
-use blaze_own::{Box as OwnBox, FixedString, FixedVec, String as OwnString, Vec as OwnVec};
+use blaze_own::{
+    Alloc, Box as OwnBox, FixedString, FixedVec, LinearGuard, String as OwnString, Vec as OwnVec, cap,
+};
 use blaze_sim::{Broken, Config, Tape};
 
 use crate::{
@@ -1153,23 +1155,35 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     }
 
     // 5b. Launch `in_flight_count` active turns on V1.
-    let mut active_permits = OwnVec::new_in(alloc);
-    let mut submitted_events = OwnVec::new_in(alloc);
-    let mut executed_events = OwnVec::new_in(alloc);
+    let mut active_permits = LinearGuard::new(
+        cap::Vec::<crate::TurnPermit<Alloc<'_>>>::new(),
+        move |permits| permits.drop_with_fn(&alloc, |permit| {
+            permit.finish();
+        }),
+    );
+    let mut submitted_events = crate::scratch(alloc);
+    let mut executed_events = crate::scratch(alloc);
+    // No growth can unwind between receiving a linear permit and guarding it.
+    with alloc = alloc {
+        active_permits.reserve(in_flight_count.max(queued_count));
+        executed_events.reserve(in_flight_count + queued_count);
+    }
     let mut next_ev_id = 1u32;
 
     for _ in 0..in_flight_count {
         let ev_id = next_ev_id;
         next_ev_id += 1;
-        submitted_events.push(ev_id);
+        with alloc = alloc { submitted_events.push(ev_id) };
         let effs = host
             .step_planted(ReloadEvent::AppEvent(ev_id), plant)
             .map_err(|e| reload_harness_err("app event", e))?;
         for eff in effs {
             match eff {
                 ReloadEffect::RunTurn { permit, event } => {
-                    executed_events.push(event);
-                    active_permits.push(permit);
+                    with alloc = alloc {
+                        executed_events.push(event);
+                        active_permits.push(permit);
+                    }
                 }
                 other => other.discard(),
             }
@@ -1213,7 +1227,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     for _ in 0..queued_count {
         let ev_id = next_ev_id;
         next_ev_id += 1;
-        submitted_events.push(ev_id);
+        with alloc = alloc { submitted_events.push(ev_id) };
         let effs = host
             .step_planted(ReloadEvent::AppEvent(ev_id), plant)
             .map_err(|e| reload_harness_err("queued app event", e))?;
@@ -1312,8 +1326,10 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
                     let _ = permit.finish();
                     return Err(Broken::Oracle(StateBroken::AtomicRollbackPreservesV1StateAndCode));
                 }
-                executed_events.push(event);
-                active_permits.push(permit);
+                with alloc = alloc {
+                    executed_events.push(event);
+                    active_permits.push(permit);
+                }
             }
             ReloadEffect::StageJit { .. } | ReloadEffect::ExecuteMigration { .. } => {
                 return Err(harness_msg("unexpected effect after MigrationDone"));
@@ -2106,14 +2122,16 @@ fn field_type_for_size(size: usize, needs_drop: bool) -> (TypeLayoutId, usize) {
     }
 }
 
-fn build_model_layout<A: Allocator + Copy>(
+fn build_model_layout<'a>(
     name: &str,
     fields: &[ModelField],
-    alloc: A,
-) -> RawStructLayout<A> {
-    let mut specs: OwnVec<(&str, TypeLayoutId, usize, usize, FieldFlags), A> = OwnVec::new_in(alloc);
-    for mf in fields {
-        specs.push((DST_FIELD_NAMES[mf.name_idx], mf.type_id, mf.size, mf.align, mf.flags));
+    alloc: Alloc<'a>,
+) -> RawStructLayout<Alloc<'a>> {
+    let mut specs = crate::scratch(alloc);
+    with alloc = alloc {
+        for mf in fields {
+            specs.push((DST_FIELD_NAMES[mf.name_idx], mf.type_id, mf.size, mf.align, mf.flags));
+        }
     }
     pack_raw_layout(name, LayoutFlags::NONE, specs.as_slice(), alloc)
 }
@@ -2138,7 +2156,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     // Part A: 20+ Generation Raw-Layout Evolution against Pure Reference Model
     // Proves: surviving bytes exact, exact DropRemoved count (0 leaks, 0 double-drops).
     // ------------------------------------------------------------------------
-    let mut model: OwnVec<ModelField, _> = OwnVec::new_in(alloc);
+    let mut model = crate::scratch::<ModelField>(alloc);
     // Start with 4 deterministic fields (mix of POD + NEEDS_DROP).
     for idx in 0..4usize {
         let needs_drop = idx % 2 == 1;
@@ -2153,7 +2171,9 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         for (bi, slot) in bytes[..size].iter_mut().enumerate() {
             *slot = seed_fill.wrapping_add(u8::try_from((idx * 13 + bi * 7) & 0xff).unwrap_or(1));
         }
-        model.push(ModelField { name_idx: idx, type_id, size, align, flags, bytes });
+        with alloc = alloc {
+            model.push(ModelField { name_idx: idx, type_id, size, align, flags, bytes });
+        }
     }
 
     let mut cur_layout = build_model_layout("EvolvingState", model.as_slice(), alloc);
@@ -2164,7 +2184,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     let mut actual_total_drops = 0usize;
 
     for gen_idx in 0..generations {
-        let mut next_model: OwnVec<ModelField, _> = OwnVec::new_in(alloc);
+        let mut next_model = crate::scratch::<ModelField>(alloc);
         let mut removed_needs_drop = 0usize;
 
         // Decide which existing fields survive vs get removed (keep at least 1 field).
@@ -2175,7 +2195,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
                     removed_needs_drop += 1;
                 }
             } else {
-                next_model.push(*mf);
+                with alloc = alloc { next_model.push(*mf) };
             }
         }
 
@@ -2209,14 +2229,15 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
             } else {
                 FieldFlags::POD
             };
-            next_model.push(ModelField {
+            let field = ModelField {
                 name_idx: cand_idx,
                 type_id,
                 size,
                 align,
                 flags,
                 bytes: [0u8; 8],
-            });
+            };
+            with alloc = alloc { next_model.push(field) };
         }
 
         // Shuffle field declaration order to exercise arbitrary reorderings & padding shifts!
@@ -2446,12 +2467,21 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     }
 
     // D4. Active caller frames prevent premature code-page retirement!
-    let mut held_frames = OwnVec::new_in(alloc);
+    // Keep the issuing session available to release outstanding pins on any oracle failure.
+    let mut pinned = LinearGuard::new(
+        (&mut session, cap::Vec::<crate::CallerFrameToken<Alloc<'_>>>::new()),
+        move |(session, frames)| frames.drop_with_fn(&alloc, |token| {
+            session.exit_frame(token).expect("release pinned frame");
+        }),
+    );
+    let (session, held_frames) = &mut *pinned;
+    // Reserve before acquiring any pins so a failed growth cannot strand a token.
+    with alloc = alloc { held_frames.reserve(active_frames_to_hold) };
     for _ in 0..active_frames_to_hold {
         let tok = session
             .enter_slot_frame(SlotId(1))
             .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "enter", error: Some(e) }))?;
-        held_frames.push(tok);
+        with alloc = alloc { held_frames.push(tok) };
     }
 
     let mut ok_delta = ReloadDelta::new_in(alloc);
@@ -2470,9 +2500,6 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         matches!(act, PatchAction::RetireCodePage { page_id, .. } if *page_id == page_a0)
     });
     if retired_a0_early {
-        while let Some(tok) = held_frames.pop() {
-            session.exit_frame(tok).expect("release pinned frame");
-        }
         return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
     }
 
@@ -2492,9 +2519,6 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
             matches!(act, PatchAction::RetireCodePage { page_id, .. } if *page_id == page_a0)
         });
         if remaining > 0 && retired_now {
-            while let Some(rem) = held_frames.pop() {
-                session.exit_frame(rem).expect("release remaining frame");
-            }
             return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
         }
         if remaining == 0 && !retired_now {

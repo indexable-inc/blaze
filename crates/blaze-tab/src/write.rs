@@ -1,7 +1,7 @@
 //! Zero-recursion iterative writer for `blaze-tab`.
 //!
 //! Serializes any [`blaze_data::Value`] losslessly into `blaze-tab` text using an explicit
-//! allocator-backed stack (`Vec<WriteFrame, Alloc<'a>>`). Lists of maps automatically compress
+//! allocator-backed stack (`cap::Vec<WriteFrame>`). Lists of maps automatically compress
 //! into homogeneous or sparse union-schema tables (`[[col1 col2]; [v1 v2] [v3 _]]`) according
 //! to [`TableMode`].
 
@@ -9,7 +9,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Map, Step, Value};
-use blaze_own::{Alloc, BTreeMap, Int as _, String, Vec, btree::Entry};
+use blaze_own::{Alloc, BTreeMap, Int as _, LinearGuard, String, btree::Entry, cap, replace_linear};
 
 use crate::{Limits, append_path_step, is_bare_key, is_bare_value};
 
@@ -139,8 +139,15 @@ pub fn write_with<'a, A: Allocator>(
 }
 
 struct Columns<'v, 'a, A: Allocator> {
+    alloc: Alloc<'a>,
     positions: BTreeMap<&'v str, usize, Alloc<'a>>,
-    cells: Vec<(&'v str, Option<&'v Value<A>>), Alloc<'a>>,
+    cells: cap::Vec<(&'v str, Option<&'v Value<A>>)>,
+}
+
+impl<A: Allocator> Drop for Columns<'_, '_, A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.cells, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 enum WriteFrame<'v, 'a, A: Allocator> {
@@ -168,7 +175,9 @@ pub fn write_into<'a, A: Allocator>(
     options: WriteOptions,
 ) -> Result<(), WriteError<Alloc<'a>>> {
     let alloc = *out.allocator();
-    let mut stack: Vec<WriteFrame<'_, 'a, A>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut stack = LinearGuard::new(cap::Vec::<WriteFrame<'_, 'a, A>>::new(), move |frames| {
+        frames.drop_with_fn(&alloc, drop)
+    });
     let mut pending: Option<&Value<A>> = Some(value);
     let mut depth: usize = 0;
     let mut tables = TableSizes::default();
@@ -210,11 +219,15 @@ pub fn write_into<'a, A: Allocator>(
                             write_key(col, out);
                         }
                         out.push_str("];");
-                        stack.push(WriteFrame::Table { items, cols, row: 0, col: 0, in_row: false });
+                        with alloc = alloc {
+                            stack.push(WriteFrame::Table { items, cols, row: 0, col: 0, in_row: false });
+                        };
                         depth += 1;
                     } else {
                         out.push('[');
-                        stack.push(WriteFrame::List { items, next: 0 });
+                        with alloc = alloc {
+                            stack.push(WriteFrame::List { items, next: 0 });
+                        };
                         depth += 1;
                     }
                 }
@@ -223,7 +236,9 @@ pub fn write_into<'a, A: Allocator>(
                         out.push_str("{}");
                     } else {
                         out.push('{');
-                        stack.push(WriteFrame::Map { map, next: 0 });
+                        with alloc = alloc {
+                            stack.push(WriteFrame::Map { map, next: 0 });
+                        };
                         depth += 1;
                     }
                 }
@@ -251,7 +266,7 @@ pub fn write_into<'a, A: Allocator>(
                     pending = Some(item);
                 } else {
                     depth = depth.saturating_sub(1);
-                    let _ = stack.pop();
+                    drop(stack.pop());
                     if let Style::Pretty { indent } = options.style {
                         write_indent(out, indent, depth);
                     }
@@ -282,7 +297,7 @@ pub fn write_into<'a, A: Allocator>(
                     pending = Some(val);
                 } else {
                     depth = depth.saturating_sub(1);
-                    let _ = stack.pop();
+                    drop(stack.pop());
                     if let Style::Pretty { indent } = options.style {
                         write_indent(out, indent, depth);
                     }
@@ -316,7 +331,7 @@ pub fn write_into<'a, A: Allocator>(
                         depth += 1;
                     } else {
                         depth = depth.saturating_sub(1);
-                        let _ = stack.pop();
+                        drop(stack.pop());
                         out.push(']');
                     }
                 } else {
@@ -414,10 +429,15 @@ fn detect_table<'v, 'a, A: Allocator>(
     if copied_keys > Limits::copied_key_budget(min_bytes) {
         return None;
     }
-    let mut cells = Vec::with_capacity_in(col_count.min(256), alloc);
-    for _ in 0..col_count {
-        cells.push(("", None));
-    }
+    let mut cells = LinearGuard::new(
+        with alloc = alloc { cap::Vec::with_capacity(col_count.min(256)) },
+        move |cells| cells.drop_with_fn(&alloc, drop),
+    );
+    with alloc = alloc {
+        for _ in 0..col_count {
+            cells.push(("", None));
+        }
+    };
     for (sorted, (&name, position)) in positions.iter_mut().enumerate() {
         if options.keys == KeyOrder::Sorted {
             *position = sorted;
@@ -425,7 +445,7 @@ fn detect_table<'v, 'a, A: Allocator>(
         cells.get_mut(*position)?.0 = name;
     }
     *tables = TableSizes { copied_keys, min_bytes };
-    Some(Columns { positions, cells })
+    Some(Columns { alloc, positions, cells: LinearGuard::dismiss(cells) })
 }
 
 pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
@@ -435,7 +455,7 @@ pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_cover
 }
 
 fn format_write_path<'v, 'a, A: Allocator>(
-    stack: &Vec<WriteFrame<'v, 'a, A>, Alloc<'a>>,
+    stack: &[WriteFrame<'v, 'a, A>],
     keys: KeyOrder,
     alloc: Alloc<'a>,
 ) -> String<Alloc<'a>> {

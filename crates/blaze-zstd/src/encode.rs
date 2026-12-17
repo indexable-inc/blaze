@@ -7,8 +7,9 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    FseSeqEncTables, Int, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, SeqOp, Vec,
-    count_seq_symbols_fast, fse_pack_sequences_fast, lz77_scan_default, lz77_scan_fast,
+    Alloc, Erased, FseSeqEncTables, Int, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, LinearGuard, SeqOp, Vec,
+    cap, count_seq_symbols_fast, fse_pack_sequences_fast, lz77_scan_default, lz77_scan_fast,
+    replace_linear,
 };
 
 use crate::dict::ZstdDict;
@@ -31,27 +32,11 @@ const MAX_WINDOW_DEFAULT: usize = 1 << 21;
 const WINDOW_DESC_2M: u8 = 11u8 << 3;
 
 #[inline]
-pub(super) fn ensure_zeroed<T: Copy, A: Allocator>(
-    table: &mut Vec<T, A>,
-    len: usize,
-    zero: T,
-) -> Result<(), ZstdError> {
-    if let Some(s) = table.as_mut_slice().get_mut(..len) {
-        s.fill(zero);
-        return Ok(());
-    }
+fn ensure_zeroed<T: Copy>(table: &mut cap::Vec<T>, len: usize, zero: T) -> Result<(), ZstdError>
+using alloc: Alloc<'_>
+{
     table.clear();
-    table.try_reserve(len)?;
-    let chunk = [zero; 128];
-    let mut rem = len;
-    while rem >= chunk.len() {
-        table.try_extend_from_slice(&chunk)?;
-        rem -= chunk.len();
-    }
-    if rem > 0 {
-        let tail = chunk.get(..rem).ok_or(ZstdError::CorruptSequences)?;
-        table.try_extend_from_slice(tail)?;
-    }
+    table.try_resize(len, zero)?;
     Ok(())
 }
 
@@ -62,9 +47,9 @@ fn write_block_header<A: Allocator>(
     block_type: u32,
     block_size: usize,
 ) -> Result<(), ZstdError> {
-    let size_u32 = u32::try_from(block_size).map_err(|_| ZstdError::BlockTooLarge {
-        size: block_size,
-    })?;
+    let Ok(size_u32) = u32::try_from(block_size) else {
+        return Err(ZstdError::BlockTooLarge { size: block_size });
+    };
     let last_bit: u32 = if last_block { 1 } else { 0 };
     let hdr = (size_u32 << 3) | ((block_type & 0x03) << 1) | last_bit;
     let [b0, b1, b2, _] = hdr.to_le_bytes();
@@ -83,7 +68,9 @@ fn write_raw_literals_header<A: Allocator>(
         let v = (lit_len.truncate_to::<u16>() << 4) | 0b0100;
         out.try_extend_from_slice(&v.to_le_bytes())?;
     } else {
-        let len_u32 = u32::try_from(lit_len).map_err(|_| ZstdError::CorruptLiterals)?;
+        let Ok(len_u32) = u32::try_from(lit_len) else {
+            return Err(ZstdError::CorruptLiterals);
+        };
         let v = (len_u32 << 4) | 0b1100;
         let [b0, b1, b2, _] = v.to_le_bytes();
         out.try_extend_from_slice(&[b0, b1, b2])?;
@@ -101,7 +88,9 @@ fn write_num_sequences<A: Allocator>(out: &mut Vec<u8, A>, n: usize) -> Result<(
         out.try_extend_from_slice(&[hi, lo])?;
     } else {
         let adj = n.checked_sub(0x7F00).ok_or(ZstdError::CorruptSequences)?;
-        let adj_u16 = u16::try_from(adj).map_err(|_| ZstdError::CorruptSequences)?;
+        let Ok(adj_u16) = u16::try_from(adj) else {
+            return Err(ZstdError::CorruptSequences);
+        };
         let [lo, hi] = adj_u16.to_le_bytes();
         out.try_extend_from_slice(&[255u8, lo, hi])?;
     }
@@ -294,9 +283,23 @@ enum BlockFseMode {
 /// and block scratch buffers across calls with zero per-call workspace allocation.
 pub struct ZstdEncoder<A: Allocator + Copy> {
     block: BlockEncState<A>,
-    hash_table: Vec<u32, A>,
-    hash_table_dfast: Vec<u64, A>,
-    dict_work: Vec<u8, A>,
+    hash_table: cap::Vec<u32>,
+    hash_table_dfast: cap::Vec<u64>,
+    dict_work: cap::Vec<u8>,
+}
+
+impl<A: Allocator + Copy> Drop for ZstdEncoder<A> {
+    fn drop(&mut self) {
+        let alloc = &self.block.alloc;
+        let _dict = LinearGuard::new(replace_linear(&mut self.dict_work, cap::Vec::new()), |v| {
+            v.drop_with_fn(alloc, drop);
+        });
+        let _dfast = LinearGuard::new(
+            replace_linear(&mut self.hash_table_dfast, cap::Vec::new()),
+            |v| v.drop_with_fn(alloc, drop),
+        );
+        replace_linear(&mut self.hash_table, cap::Vec::new()).drop_with_fn(alloc, drop);
+    }
 }
 
 impl<A: Allocator + Copy> ZstdEncoder<A> {
@@ -317,9 +320,9 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
                 huff_cache: HuffEncCache::new(),
                 alloc,
             },
-            hash_table: Vec::new_in(alloc),
-            hash_table_dfast: Vec::new_in(alloc),
-            dict_work: Vec::new_in(alloc),
+            hash_table: cap::Vec::new(),
+            hash_table_dfast: cap::Vec::new(),
+            dict_work: cap::Vec::new(),
         })
     }
 
@@ -434,37 +437,40 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         if input.is_empty() {
             write_block_header(out, true, 0, 0)?;
         } else {
-            let dict_len = if let Some((db, ft, dt)) = dict {
-                if self.dict_work.as_slice().get(..db.len()) != Some(db) {
-                    self.dict_work.clear();
-                    self.dict_work.try_reserve(db.len().saturating_add(input.len()))?;
-                    self.dict_work.try_extend_from_slice(db)?;
-                } else {
-                    self.dict_work.truncate(db.len());
-                    self.dict_work.try_reserve(input.len())?;
-                }
-                self.dict_work.try_extend_from_slice(input)?;
-                if fast_mode {
-                    if self.hash_table.len() != LZ77_FAST_HASH_SIZE {
-                        self.hash_table.clear();
-                        self.hash_table.try_extend_from_slice(ft)?;
+            let storage = Erased::new(self.block.alloc);
+            let dict_len = with alloc = storage.handle() {
+                if let Some((db, ft, dt)) = dict {
+                    if self.dict_work.as_slice().get(..db.len()) != Some(db) {
+                        self.dict_work.clear();
+                        self.dict_work.try_reserve(db.len().saturating_add(input.len()))?;
+                        self.dict_work.try_extend_from_slice(db)?;
                     } else {
-                        self.hash_table.as_mut_slice().copy_from_slice(ft);
+                        self.dict_work.truncate(db.len());
+                        self.dict_work.try_reserve(input.len())?;
                     }
-                } else if self.hash_table_dfast.len() != LZ77_DEF_BUCKETS {
-                    self.hash_table_dfast.clear();
-                    self.hash_table_dfast.try_extend_from_slice(dt)?;
+                    self.dict_work.try_extend_from_slice(input)?;
+                    if fast_mode {
+                        if self.hash_table.len() != LZ77_FAST_HASH_SIZE {
+                            self.hash_table.clear();
+                            self.hash_table.try_extend_from_slice(ft)?;
+                        } else {
+                            self.hash_table.as_mut_slice().copy_from_slice(ft);
+                        }
+                    } else if self.hash_table_dfast.len() != LZ77_DEF_BUCKETS {
+                        self.hash_table_dfast.clear();
+                        self.hash_table_dfast.try_extend_from_slice(dt)?;
+                    } else {
+                        self.hash_table_dfast.as_mut_slice().copy_from_slice(dt);
+                    }
+                    db.len()
                 } else {
-                    self.hash_table_dfast.as_mut_slice().copy_from_slice(dt);
+                    if fast_mode {
+                        ensure_zeroed(&mut self.hash_table, LZ77_FAST_HASH_SIZE, 0u32)?;
+                    } else {
+                        ensure_zeroed(&mut self.hash_table_dfast, LZ77_DEF_BUCKETS, 0u64)?;
+                    }
+                    0
                 }
-                db.len()
-            } else {
-                if fast_mode {
-                    ensure_zeroed(&mut self.hash_table, LZ77_FAST_HASH_SIZE, 0u32)?;
-                } else {
-                    ensure_zeroed(&mut self.hash_table_dfast, LZ77_DEF_BUCKETS, 0u64)?;
-                }
-                0
             };
             self.block.huff_cache.reset();
             self.block.committed_fse = SeqMasks::EMPTY;
@@ -473,22 +479,26 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
             // so the per-block loop pays zero slice/array `Option`/`Result` checks.
             let scan_input: &[u8] = if dict_len > 0 { self.dict_work.as_slice() } else { input };
             let mut active_table = if fast_mode {
-                let table_arr: &mut [u32; LZ77_FAST_HASH_SIZE] = self
+                let Ok(table_arr) = self
                     .hash_table
                     .as_mut_slice()
                     .get_mut(..LZ77_FAST_HASH_SIZE)
                     .ok_or(ZstdError::CorruptSequences)?
                     .try_into()
-                    .map_err(|_| ZstdError::CorruptSequences)?;
+                else {
+                    return Err(ZstdError::CorruptSequences);
+                };
                 ActiveTable::Fast(table_arr)
             } else {
-                let table_arr: &mut [u64; LZ77_DEF_BUCKETS] = self
+                let Ok(table_arr) = self
                     .hash_table_dfast
                     .as_mut_slice()
                     .get_mut(..LZ77_DEF_BUCKETS)
                     .ok_or(ZstdError::CorruptSequences)?
                     .try_into()
-                    .map_err(|_| ZstdError::CorruptSequences)?;
+                else {
+                    return Err(ZstdError::CorruptSequences);
+                };
                 ActiveTable::Default(table_arr)
             };
 
@@ -599,7 +609,6 @@ impl<A: Allocator + Copy> BlockEncState<A> {
             &mut self.huff_cache,
             &mut self.huff_payload,
             &mut self.comp_buf,
-            self.alloc,
         )? {
             write_raw_literals_header(&mut self.comp_buf, self.literals_buf.len())?;
             self.comp_buf.try_extend_from_slice(self.literals_buf.as_slice())?;
@@ -645,7 +654,9 @@ impl<A: Allocator + Copy> BlockEncState<A> {
             &FseSeqEncTables,
             SeqMasks,
         ) = {
-            let total = u32::try_from(raw_seqs.len()).map_err(|_| ZstdError::CorruptSequences)?;
+            let Ok(total) = u32::try_from(raw_seqs.len()) else {
+                return Err(ZstdError::CorruptSequences);
+            };
 
             let (ll_log, of_log, ml_log) =
                 if raw_seqs.len() >= 1_024 { (8, 7, 8) } else { (6, 6, 6) };

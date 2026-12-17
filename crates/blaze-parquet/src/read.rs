@@ -10,7 +10,7 @@ use core::alloc::Allocator;
 use blaze_columns::{Batch, Column, Field, Name, Scalar, Texts, Type, Values};
 use blaze_int::Int;
 use blaze_kit::Dict;
-use blaze_own::{String, Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, Vec, cap, replace_linear};
 
 use crate::{
     MAGIC, ParquetError, column_name, delta, levels,
@@ -42,11 +42,17 @@ pub(crate) fn decoded_room(name: &str, scalar: Scalar, entries: usize, rows: usi
         .ok_or_else(|| ParquetError::TooLarge { column: column_name(name), what: "decoded column buffers past 1 GiB" })
 }
 
+fn scratch<'a, T: 'a>(capacity: usize, storage: Alloc<'a>) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + 'a> {
+    with alloc = storage {
+        LinearGuard::new(cap::Vec::with_capacity(capacity), move |v| v.drop_with(storage))
+    }
+}
+
 // Grow only after a run has been decoded. A short page can claim the full expansion limit.
-fn decode_hybrid<T, A: Allocator>(
-    out: &mut Vec<T, A>, bytes: &[u8], width: u8, count: usize, name: &str,
+fn decode_hybrid<T>(
+    out: &mut cap::Vec<T>, bytes: &[u8], width: u8, count: usize, name: &str,
     what: &'static str, mut convert: impl FnMut(u32) -> T,
-) -> Result<usize, ParquetError> {
+) -> Result<usize, ParquetError> using alloc: Alloc<'_> {
     let mut allocation = Ok(());
     let used = levels::decode(bytes, width, count, |value| {
         if allocation.is_ok() && out.try_push(convert(value)).is_err() {
@@ -54,7 +60,8 @@ fn decode_hybrid<T, A: Allocator>(
         }
     });
     allocation?;
-    used.map_err(|_| corrupt(name, what))
+    let Ok(used) = used else { return Err(corrupt(name, what)) };
+    Ok(used)
 }
 
 /// How a top-level column is read: its leaf, its levels and the type it is read as.
@@ -144,12 +151,17 @@ fn scalar_of<A: Allocator>(element: &SchemaElement<A>) -> Result<(i32, Scalar, O
 /// The top-level columns of `schema` (its root first), each a leaf or a 3-level list.
 fn leaves<A: Allocator + Copy>(
     schema: &[SchemaElement<A>],
-    alloc: A,
-) -> Result<(Vec<Leaf, A>, Vec<Field<A>, A>), ParquetError> {
+    storage: A,
+    out: &mut cap::Vec<Leaf>,
+    fields: &mut cap::Vec<Field<A>>,
+) -> Result<(), ParquetError> using alloc: Alloc<'_> {
     let root = schema.first().ok_or_else(|| corrupt("", "a schema without a root"))?;
-    let children = root.num_children.unwrap_or(0).narrow::<usize>().map_err(|_| corrupt("", "a root of negative children"))?;
-    let mut out = Vec::with_capacity_in(children.min(schema.len()).min(INITIAL_CAPACITY), alloc);
-    let mut fields = Vec::with_capacity_in(children.min(schema.len()).min(INITIAL_CAPACITY), alloc);
+    let Ok(children) = root.num_children.unwrap_or(0).narrow::<usize>() else {
+        return Err(corrupt("", "a root of negative children"));
+    };
+    let capacity = children.min(schema.len()).min(INITIAL_CAPACITY);
+    out.reserve_exact(capacity);
+    fields.reserve_exact(capacity);
     let mut at = 1;
     for _ in 0..children {
         let element = schema.get(at).ok_or_else(|| corrupt("", "a schema of fewer elements than its root's children"))?;
@@ -205,13 +217,13 @@ fn leaves<A: Allocator + Copy>(
             Some(_) | None => return Err(unsupported(name, "a nested column (a struct or a map)", 0)),
         };
         let ty = if leaf.list { Type::List(leaf.scalar) } else { Type::One(leaf.scalar) };
-        fields.push(Field { name: Name::Owned(String::from_str_in(name, alloc)), ty, nullable: leaf.nullable });
+        fields.push(Field { name: Name::Owned(String::from_str_in(name, storage)), ty, nullable: leaf.nullable });
         out.push(leaf);
     }
     if at != schema.len() {
         return Err(corrupt("", "a schema of more elements than its root's children hold"));
     }
-    Ok((out, fields))
+    Ok(())
 }
 
 /// The integer statistics of a column chunk.
@@ -228,22 +240,38 @@ pub struct File<'a, A: Allocator + Copy> {
     /// Where the footer begins: no column chunk reaches past it.
     data_end: usize,
     meta: FileMeta<A>,
-    leaves: Vec<Leaf, A>,
-    fields: Vec<Field<A>, A>,
+    schema: Schema<A>,
+}
+
+// Only the decoded schema needs teardown. Keep the file's borrowed bytes out of Drop.
+struct Schema<A: Allocator + Copy> {
+    leaves: cap::Vec<Leaf>,
+    fields: cap::Vec<Field<A>>,
     alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for Schema<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.leaves, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+        replace_linear(&mut self.fields, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
+    }
 }
 
 impl<'a, A: Allocator + Copy> File<'a, A> {
     /// `bytes` as a Parquet file: its framing checked and its footer read.
     pub fn open(bytes: &'a [u8], alloc: A) -> Result<File<'a, A>, ParquetError> {
         let (meta, data_end) = footer(bytes, alloc)?;
-        let (leaves, fields) = leaves(&meta.schema, alloc)?;
+        let mut schema = Schema { leaves: cap::Vec::new(), fields: cap::Vec::new(), alloc };
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            leaves(&meta.schema, schema.alloc, &mut schema.leaves, &mut schema.fields)?;
+        }
         for group in meta.row_groups.iter() {
-            if group.columns.len() != leaves.len() {
+            if group.columns.len() != schema.leaves.len() {
                 return Err(corrupt("", "a row group of another number of columns than the schema's leaves"));
             }
         }
-        Ok(File { bytes, data_end, meta, leaves, fields, alloc })
+        Ok(File { bytes, data_end, meta, schema })
     }
 
     pub fn meta(&self) -> &FileMeta<A> {
@@ -252,7 +280,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
 
     /// The file's columns.
     pub fn fields(&self) -> &[Field<A>] {
-        &self.fields
+        &self.schema.fields
     }
 
     pub fn num_rows(&self) -> i64 {
@@ -270,7 +298,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
 
     /// The column named `name`.
     pub fn column(&self, name: &str) -> Option<usize> {
-        self.fields.iter().position(|it| it.name() == name)
+        self.fields().iter().position(|it| it.name() == name)
     }
 
     /// The value of the footer's key-value metadata `key`.
@@ -280,7 +308,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
 
     /// The statistics of column `column` in row group `group`, for an integer column.
     pub fn int_stats(&self, group: usize, column: usize) -> Option<IntStats> {
-        let leaf = self.leaves.get(column)?;
+        let leaf = self.schema.leaves.get(column)?;
         let meta = self.meta.row_groups.get(group)?.columns.get(column)?.meta.as_ref()?;
         let stats = meta.statistics.as_ref()?;
         let unsigned = matches!(leaf.scalar, Scalar::U16 | Scalar::U32 | Scalar::U64);
@@ -310,19 +338,21 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
     /// Row group `group`'s columns `columns` (by index) as a batch.
     pub fn read_group(&self, group: usize, columns: &[usize]) -> Result<Batch<A>, ParquetError> {
         let group = self.meta.row_groups.get(group).ok_or_else(|| corrupt("", "a row group past the file"))?;
-        let rows = group.num_rows.narrow::<usize>().map_err(|_| corrupt("", "a row group of negative rows"))?;
-        let mut fields = Vec::with_capacity_in(columns.len().min(INITIAL_CAPACITY), self.alloc);
-        let mut out = Vec::with_capacity_in(columns.len().min(INITIAL_CAPACITY), self.alloc);
+        let Ok(rows) = group.num_rows.narrow::<usize>() else {
+            return Err(corrupt("", "a row group of negative rows"));
+        };
+        let mut fields = Vec::with_capacity_in(columns.len().min(INITIAL_CAPACITY), self.schema.alloc);
+        let mut out = Vec::with_capacity_in(columns.len().min(INITIAL_CAPACITY), self.schema.alloc);
         for &column in columns {
-            let field = self.fields.get(column).ok_or(ParquetError::Field { column: column_name(""), why: "a column past the file's" })?;
+            let field = self.fields().get(column).ok_or(ParquetError::Field { column: column_name(""), why: "a column past the file's" })?;
             let meta = group.columns.get(column).ok_or_else(|| corrupt(field.name(), "a missing chunk"))?
                 .local_meta()
                 .ok_or_else(|| unsupported(field.name(), "a column chunk in another file", 0))?;
-            let leaf = self.leaves.get(column).ok_or_else(|| corrupt(field.name(), "a missing leaf"))?;
+            let leaf = self.schema.leaves.get(column).ok_or_else(|| corrupt(field.name(), "a missing leaf"))?;
             let read = self.chunk(field.name(), *leaf, meta, rows)?;
             let name = match &field.name {
                 Name::Static(s) => Name::Static(s),
-                Name::Owned(s) => Name::Owned(s.clone_in(self.alloc)),
+                Name::Owned(s) => Name::Owned(s.clone_in(self.schema.alloc)),
             };
             fields.push(Field { name, ty: field.ty, nullable: field.nullable });
             out.push(read);
@@ -332,7 +362,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
 
     /// Every row group's columns `columns`, a batch each.
     pub fn read(&self, columns: &[usize]) -> Result<Vec<Batch<A>, A>, ParquetError> {
-        let mut out = Vec::with_capacity_in(self.row_groups().min(INITIAL_CAPACITY), self.alloc);
+        let mut out = Vec::with_capacity_in(self.row_groups().min(INITIAL_CAPACITY), self.schema.alloc);
         for group in 0..self.row_groups() {
             out.push(self.read_group(group, columns)?);
         }
@@ -341,33 +371,38 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
 
     /// Every column the file has, a batch a row group.
     pub fn read_all(&self) -> Result<Vec<Batch<A>, A>, ParquetError> {
-        let all: Vec<usize, A> = Vec::from_iter_in(0..self.fields.len(), self.alloc);
+        let storage = Erased::new(self.schema.alloc);
+        let mut all = scratch(self.fields().len(), storage.handle());
+        with alloc = storage.handle() { all.extend_from_iter(0..self.fields().len()); }
         self.read(&all)
     }
 
     /// The columns named `names`, a batch a row group; a name the file lacks is refused.
     pub fn read_named(&self, names: &[&str]) -> Result<Vec<Batch<A>, A>, ParquetError> {
         // Index the projection once and keep the first field matching each requested name.
-        let mut requested = Dict::<u32, &str, A>::new_in(self.alloc);
-        let mut first = Vec::new_in(self.alloc);
+        let mut requested = Dict::<u32, &str, A>::new_in(self.schema.alloc);
+        let storage = Erased::new(self.schema.alloc);
+        let mut first = scratch(0, storage.handle());
         for &name in names {
-            let code = requested.try_push(name)
-                .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "cannot index requested columns" })?;
+            let Ok(code) = requested.try_push(name) else {
+                return Err(ParquetError::TooLarge { column: column_name(name), what: "cannot index requested columns" });
+            };
             if code.widen_to::<usize>() == first.len() {
-                first.push(None);
+                with alloc = storage.handle() { first.push(None); }
             }
         }
-        for (index, field) in self.fields.iter().enumerate() {
+        for (index, field) in self.fields().iter().enumerate() {
             if let Some(code) = requested.code_of(&field.name()) {
                 first.get_mut(code.widen_to::<usize>())
                     .ok_or_else(|| corrupt(field.name(), "invalid projection code"))?
                     .get_or_insert(index);
             }
         }
-        let mut columns = Vec::with_capacity_in(names.len().min(INITIAL_CAPACITY), self.alloc);
+        let mut columns = scratch(names.len().min(INITIAL_CAPACITY), storage.handle());
         for (&name, &code) in names.iter().zip(requested.codes()) {
-            columns.push(first.get(code.widen_to::<usize>()).copied().flatten()
-                .ok_or_else(|| ParquetError::Field { column: column_name(name), why: "a column the file does not have" })?);
+            let index = first.get(code.widen_to::<usize>()).copied().flatten()
+                .ok_or_else(|| ParquetError::Field { column: column_name(name), why: "a column the file does not have" })?;
+            with alloc = storage.handle() { columns.push(index); }
         }
         self.read(&columns)
     }
@@ -377,30 +412,33 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         if meta.ty != leaf.physical {
             return Err(corrupt(name, "a column chunk of another type than its schema's"));
         }
-        let start = meta.start().narrow::<usize>().map_err(|_| corrupt(name, "a chunk at a negative offset"))?;
-        let len = meta.total_compressed_size.narrow::<usize>().map_err(|_| corrupt(name, "a chunk of negative size"))?;
+        let Ok(start) = meta.start().narrow::<usize>() else { return Err(corrupt(name, "a chunk at a negative offset")) };
+        let Ok(len) = meta.total_compressed_size.narrow::<usize>() else { return Err(corrupt(name, "a chunk of negative size")) };
         let end = start.checked_add(len).filter(|&it| it <= self.data_end && start >= MAGIC.len());
         let end = end.ok_or_else(|| corrupt(name, "a chunk past the file's data"))?;
         let bytes = self.bytes.get(start..end).ok_or_else(|| corrupt(name, "a chunk past the file's data"))?;
-        let entries = meta.num_values.narrow::<usize>().map_err(|_| corrupt(name, "a chunk of negative values"))?;
+        let Ok(entries) = meta.num_values.narrow::<usize>() else { return Err(corrupt(name, "a chunk of negative values")) };
         if entries < rows || (!leaf.list && entries != rows) {
             return Err(corrupt(name, "a chunk count inconsistent with the row group"));
         }
-        let data_start = usize::try_from(meta.data_page_offset).map_err(|_| corrupt(name, "an invalid data page offset"))?;
+        let Ok(data_start) = usize::try_from(meta.data_page_offset) else { return Err(corrupt(name, "an invalid data page offset")) };
         if entries > 0 && !(start..end).contains(&data_start) {
             return Err(corrupt(name, "a data page outside its chunk"));
         }
         let room = decoded_room(name, leaf.scalar, entries, rows, leaf.list)?;
-        let mut state = State::new(name, leaf, rows, room, self.alloc);
+        let mut state = State::new(name, leaf, rows, room, self.schema.alloc);
+        let storage = Erased::new(self.schema.alloc);
+        let mut defs = scratch(0, storage.handle());
+        let mut reps = scratch(0, storage.handle());
         let mut at = 0usize;
         let mut saw_data = false;
         let mut dict: Option<Sink<A>> = None;
-        let mut inflated = Vec::new_in(self.alloc);
+        let mut inflated = Vec::new_in(self.schema.alloc);
         // The chunk's byte range includes any index pages after the last value.
         while at < bytes.len() {
             let page = bytes.get(at..).ok_or_else(|| corrupt(name, "a page past its chunk"))?;
             let (header, header_len, counts) = meta::read_page_header(page, name)?;
-            let body_len = header.compressed_page_size.narrow::<usize>().map_err(|_| corrupt(name, "a page of negative size"))?;
+            let Ok(body_len) = header.compressed_page_size.narrow::<usize>() else { return Err(corrupt(name, "a page of negative size")) };
             let page_start = start + at;
             let body_start = at.checked_add(header_len).ok_or_else(|| corrupt(name, "a header past memory"))?;
             let body_end = body_start.checked_add(body_len).ok_or_else(|| corrupt(name, "a page past memory"))?;
@@ -417,13 +455,13 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
                     if how != encoding::PLAIN && how != encoding::PLAIN_DICTIONARY {
                         return Err(unsupported(name, "a dictionary of another encoding than PLAIN", how.into()));
                     }
-                    let count = count.narrow::<usize>().map_err(|_| corrupt(name, "a dictionary of negative values"))?;
+                    let Ok(count) = count.narrow::<usize>() else { return Err(corrupt(name, "a dictionary of negative values")) };
                     let dict_room = decoded_room(name, leaf.scalar, count, 0, false)?;
                     let body = self.inflate(name, meta.codec, &header, stored, &mut inflated)?;
                     if count > body.len().saturating_mul(8) {
                         return Err(corrupt(name, "a dictionary of more values than its bytes hold"));
                     }
-                    let mut sink = Sink::new(leaf.scalar, count, dict_room, self.alloc);
+                    let mut sink = Sink::new(leaf.scalar, count, dict_room, self.schema.alloc);
                     let mut cursor = Plain { bytes: body, at: 0, bit: 0 };
                     for _ in 0..count {
                         cursor.next(&mut sink, leaf, name)?;
@@ -440,7 +478,7 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
                         return Err(corrupt(name, "page offsets disagree with the chunk"));
                     }
                     saw_data = true;
-                    let count = usize::try_from(data.num_values).map_err(|_| corrupt(name, "a negative page count"))?;
+                    let Ok(count) = usize::try_from(data.num_values) else { return Err(corrupt(name, "a negative page count")) };
                     if count > entries - state.entries {
                         return Err(corrupt(name, "more page entries than the chunk declares"));
                     }
@@ -448,7 +486,9 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
                         return Err(ParquetError::TooLarge { column: column_name(name), what: "too many expanded values in one page" });
                     }
                     let body = self.inflate(name, meta.codec, &header, stored, &mut inflated)?;
-                    state.page(body, &data, counts, dict.as_ref())?;
+                    with alloc = storage.handle() {
+                        state.page(body, &data, counts, dict.as_ref(), &mut defs, &mut reps)?;
+                    }
                 }
                 page::INDEX_PAGE => {}
                 other => return Err(unsupported(name, "a page of an unknown type", other.into())),
@@ -471,12 +511,12 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         stored: &'p [u8],
         inflated: &'p mut Vec<u8, A>,
     ) -> Result<&'p [u8], ParquetError> {
-        let size = header.uncompressed_page_size.narrow::<usize>().map_err(|_| corrupt(name, "a page of negative size"))?;
+        let Ok(size) = header.uncompressed_page_size.narrow::<usize>() else { return Err(corrupt(name, "a page of negative size")) };
         let v2 = header.data.as_ref().filter(|_| header.ty == page::DATA_PAGE_V2);
         let codec = if v2.is_some_and(|data| !data.is_compressed) { codec::UNCOMPRESSED } else { codec };
         let levels = if let Some(data) = v2 {
-            let rep = usize::try_from(data.repetition_levels_byte_length).map_err(|_| corrupt(name, "negative repetition length"))?;
-            let def = usize::try_from(data.definition_levels_byte_length).map_err(|_| corrupt(name, "negative definition length"))?;
+            let Ok(rep) = usize::try_from(data.repetition_levels_byte_length) else { return Err(corrupt(name, "negative repetition length")) };
+            let Ok(def) = usize::try_from(data.definition_levels_byte_length) else { return Err(corrupt(name, "negative definition length")) };
             rep.checked_add(def).ok_or_else(|| corrupt(name, "levels past memory"))?
         } else {
             0
@@ -496,8 +536,9 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         if size > crate::compress::MOST_PAGE {
             return Err(ParquetError::TooLarge { column: column_name(name), what: "a page past 1 GiB uncompressed" });
         }
-        inflated.try_reserve_exact(levels)
-            .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "cannot allocate a page's levels" })?;
+        if inflated.try_reserve_exact(levels).is_err() {
+            return Err(ParquetError::TooLarge { column: column_name(name), what: "cannot allocate a page's levels" });
+        }
         inflated.extend_from_slice(level_bytes);
         crate::compress::decompress(name, codec, values, value_size, inflated)?;
         Ok(inflated)
@@ -517,7 +558,8 @@ pub(crate) fn footer<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<(Fil
     let short = || ParquetError::NotParquet { why: "fewer than 12 bytes" };
     let at = rest.len().checked_sub(4).ok_or_else(short)?;
     let (data, len) = rest.split_at(at);
-    let len = u32::from_le_bytes(len.try_into().map_err(|_| short())?).widen_to::<usize>();
+    let Ok(len) = len.try_into() else { return Err(short()) };
+    let len = u32::from_le_bytes(len).widen_to::<usize>();
     let start = data.len().checked_sub(len).filter(|&at| at >= MAGIC.len())
         .ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
     let metadata = data.get(start..).ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
@@ -657,7 +699,8 @@ fn int32<A: Allocator>(sink: &mut Sink<A>, raw: i32, leaf: Leaf, name: &str) -> 
     match sink {
         Sink::I32(it) => it.push(raw),
         Sink::U16(it) => {
-            it.push(u16::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).map_err(|_| corrupt(name, "a 16-bit value past 16 bits"))?);
+            let Ok(value) = u16::try_from(raw) else { return Err(corrupt(name, "a 16-bit value past 16 bits")) };
+            it.push(value);
         }
         Sink::U32(it) => it.push(u32::from_ne_bytes(raw.to_ne_bytes())),
         Sink::F64(it) => it.push(decimal(raw.into(), leaf.scale.unwrap_or(0))),
@@ -692,13 +735,14 @@ fn text<A: Allocator>(sink: &mut Sink<A>, raw: &[u8], name: &str) -> Result<(), 
     let Sink::Text(it, room) = sink else {
         return Err(corrupt(name, "a text in a column of another type"));
     };
-    let text = core::str::from_utf8(raw).map_err(|_| corrupt(name, "a text not UTF-8"))?;
+    let Ok(text) = core::str::from_utf8(raw) else { return Err(corrupt(name, "a text not UTF-8")) };
     append_text(it, room, text, name)
 }
 
 /// A nonnegative length of DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY.
 fn length(raw: i64, name: &str) -> Result<usize, ParquetError> {
-    usize::try_from(raw).map_err(|_| corrupt(name, "a negative delta-encoded length"))
+    let Ok(len) = usize::try_from(raw) else { return Err(corrupt(name, "a negative delta-encoded length")) };
+    Ok(len)
 }
 
 /// `present` values of a page in a delta encoding or RLE, decoded into `sink`.
@@ -709,9 +753,11 @@ fn decode<A: Allocator + Copy>(
     present: usize,
     leaf: Leaf,
     name: &str,
-    alloc: A,
-) -> Result<(), ParquetError> {
-    let bad = |_| corrupt(name, "delta-encoded values that end early or say something impossible");
+) -> Result<(), ParquetError> using alloc: Alloc<'_> {
+    let bad = |error| match error {
+        delta::DeltaError::Truncated => corrupt(name, "truncated delta-encoded values"),
+        delta::DeltaError::Corrupt(what) => corrupt(name, what),
+    };
     let mut failed = None;
     match (how, leaf.physical) {
         (encoding::RLE, physical::BOOLEAN)
@@ -720,7 +766,7 @@ fn decode<A: Allocator + Copy>(
             if present == 0 && values.is_empty() => {}
         (encoding::RLE, physical::BOOLEAN) => {
             let short = || corrupt(name, "a page ends inside its booleans' length");
-            let raw = values.get(..4).ok_or_else(short)?.try_into().map_err(|_| short())?;
+            let Ok(raw) = values.get(..4).ok_or_else(short)?.try_into() else { return Err(short()) };
             let len = u32::from_le_bytes(raw).widen_to::<usize>();
             let bytes = values.get(4..).ok_or_else(short)?;
             if bytes.len() != len {
@@ -730,7 +776,9 @@ fn decode<A: Allocator + Copy>(
                 return Err(corrupt(name, "booleans in a column of another type"));
             };
             let before = out.len();
-            let used = levels::decode(bytes, 1, present, |it| out.push(it == 1)).map_err(|_| corrupt(name, "invalid boolean runs"))?;
+            let Ok(used) = levels::decode(bytes, 1, present, |it| out.push(it == 1)) else {
+                return Err(corrupt(name, "invalid boolean runs"));
+            };
             if used != bytes.len() {
                 return Err(corrupt(name, "trailing bytes in boolean runs"));
             }
@@ -763,7 +811,7 @@ fn decode<A: Allocator + Copy>(
             }
         }
         (encoding::DELTA_LENGTH_BYTE_ARRAY, physical::BYTE_ARRAY) => {
-            let mut lengths = Vec::with_capacity_in(present.min(INITIAL_CAPACITY), alloc);
+            let mut lengths = scratch(present.min(INITIAL_CAPACITY), alloc);
             let (total, used) = delta::decode_i32(values, present, |it| lengths.push(it)).map_err(bad)?;
             if total != present {
                 return Err(corrupt(name, "delta-encoded lengths of another number than the page's values"));
@@ -786,9 +834,9 @@ fn decode<A: Allocator + Copy>(
             }
         }
         (encoding::DELTA_BYTE_ARRAY, physical::BYTE_ARRAY) => {
-            let mut prefixes = Vec::with_capacity_in(present.min(INITIAL_CAPACITY), alloc);
+            let mut prefixes = scratch(present.min(INITIAL_CAPACITY), alloc);
             let (total, used) = delta::decode_i32(values, present, |it| prefixes.push(it)).map_err(bad)?;
-            let mut suffixes = Vec::with_capacity_in(present.min(INITIAL_CAPACITY), alloc);
+            let mut suffixes = scratch(present.min(INITIAL_CAPACITY), alloc);
             let tail = values.get(used..).ok_or_else(|| corrupt(name, "prefix lengths past the page"))?;
             let (rest, more) = delta::decode_i32(tail, present, |it| suffixes.push(it)).map_err(bad)?;
             if total != present || rest != present {
@@ -815,7 +863,7 @@ fn decode<A: Allocator + Copy>(
                     return Err(corrupt(name, "trailing bytes in delta-prefixed text"));
                 }
             }
-            let mut last: Vec<u8, A> = Vec::new_in(alloc);
+            let mut last = scratch::<u8>(0, alloc);
             for (&prefix, &suffix) in prefixes.iter().zip(suffixes.iter()) {
                 let prefix = length(prefix, name)?;
                 if prefix > last.len() {
@@ -862,7 +910,7 @@ impl<'b> Plain<'b> {
     fn take<const N: usize>(&mut self, name: &str) -> Result<[u8; N], ParquetError> {
         let end = self.at.checked_add(N).ok_or_else(|| corrupt(name, "a value past memory"))?;
         let short = || corrupt(name, "a page ends inside a value");
-        let raw = self.bytes.get(self.at..end).ok_or_else(short)?.try_into().map_err(|_| short())?;
+        let Ok(raw) = self.bytes.get(self.at..end).ok_or_else(short)?.try_into() else { return Err(short()) };
         self.at = end;
         Ok(raw)
     }
@@ -884,7 +932,9 @@ impl<'b> Plain<'b> {
             (physical::FLOAT, Sink::F64(it)) => it.push(f64::from(f32::from_le_bytes(self.take::<4>(name)?))),
             (physical::DOUBLE, Sink::F64(it)) => it.push(f64::from_le_bytes(self.take::<8>(name)?)),
             (physical::BYTE_ARRAY, sink @ Sink::Text(_, _)) => {
-                let len = usize::try_from(i32::from_le_bytes(self.take::<4>(name)?)).map_err(|_| corrupt(name, "a negative text length"))?;
+                let Ok(len) = usize::try_from(i32::from_le_bytes(self.take::<4>(name)?)) else {
+                    return Err(corrupt(name, "a negative text length"));
+                };
                 let end = self.at.checked_add(len).ok_or_else(|| corrupt(name, "a page ends inside a text"))?;
                 let raw = self.bytes.get(self.at..end).ok_or_else(|| corrupt(name, "a page ends inside a text"))?;
                 self.at = end;
@@ -899,7 +949,7 @@ impl<'b> Plain<'b> {
 /// How a data page's values are encoded.
 enum Cursor<'b, 'd, A: Allocator> {
     Plain(Plain<'b>),
-    Dict { indices: Vec<u32, A>, at: usize, dict: &'d Sink<A> },
+    Dict { indices: &'d [u32], at: usize, dict: &'d Sink<A> },
     /// Values decoded whole (a delta encoding, RLE booleans), taken in order.
     Decoded { values: Sink<A>, at: usize },
 }
@@ -916,8 +966,6 @@ struct State<'n, A: Allocator + Copy> {
     /// The rows begun (a list's), and the level entries read.
     begun: usize,
     entries: usize,
-    defs: Vec<u8, A>,
-    reps: Vec<u8, A>,
 }
 
 impl<'n, A: Allocator + Copy> State<'n, A> {
@@ -936,13 +984,11 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             offsets,
             begun: 0,
             entries: 0,
-            defs: Vec::new_in(alloc),
-            reps: Vec::new_in(alloc),
         }
     }
 
     /// `count` levels of at most `max` into `out`, from the hybrid in `bytes`.
-    fn levels(&self, bytes: &[u8], max: u8, count: usize, out: &mut Vec<u8, A>) -> Result<(), ParquetError> {
+    fn levels(&self, bytes: &[u8], max: u8, count: usize, out: &mut cap::Vec<u8>) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         out.clear();
         let mut over = false;
         let used = decode_hybrid(out, bytes, levels::bit_width(max.into()), count, self.name,
@@ -966,21 +1012,21 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
         data: &meta::DataHeader,
         counts: Option<(usize, usize)>,
         dict: Option<&Sink<A>>,
-    ) -> Result<(), ParquetError> {
+        defs: &mut cap::Vec<u8>,
+        reps: &mut cap::Vec<u8>,
+    ) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         let name = self.name;
         let leaf = self.leaf;
         let v2 = counts.is_some();
-        let count = data.num_values.narrow::<usize>().map_err(|_| corrupt(name, "a page of negative values"))?;
+        let Ok(count) = data.num_values.narrow::<usize>() else { return Err(corrupt(name, "a page of negative values")) };
         let mut at = 0usize;
-        let mut defs = core::mem::replace(&mut self.defs, Vec::new_in(self.alloc));
-        let mut reps = core::mem::replace(&mut self.reps, Vec::new_in(self.alloc));
-        let mut section = |len: Option<usize>, max: u8, out: &mut Vec<u8, A>, state: &Self| -> Result<(), ParquetError> {
+        let mut section = |len: Option<usize>, max: u8, out: &mut cap::Vec<u8>| -> Result<(), ParquetError> {
             let len = match len {
                 Some(it) => it,
                 None => {
                     let short = || corrupt(name, "a page ends inside its levels' length");
                     let end = at.checked_add(4).ok_or_else(|| corrupt(name, "levels past memory"))?;
-                    let raw = body.get(at..end).ok_or_else(short)?.try_into().map_err(|_| short())?;
+                    let Ok(raw) = body.get(at..end).ok_or_else(short)?.try_into() else { return Err(short()) };
                     at = end;
                     u32::from_le_bytes(raw).widen_to::<usize>()
                 }
@@ -988,7 +1034,7 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             let end = at.checked_add(len).ok_or_else(|| corrupt(name, "levels past memory"))?;
             let bytes = body.get(at..end).ok_or_else(|| corrupt(name, "a page ends inside its levels"))?;
             at = end;
-            state.levels(bytes, max, count, out)
+            self.levels(bytes, max, count, out)
         };
         if !v2 {
             for level in [data.repetition_level_encoding, data.definition_level_encoding] {
@@ -998,15 +1044,19 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             }
         }
         let lens = |len: i32| -> Result<Option<usize>, ParquetError> {
-            if v2 { len.narrow::<usize>().map(Some).map_err(|_| corrupt(name, "levels of negative length")) } else { Ok(None) }
+            if !v2 {
+                return Ok(None);
+            }
+            let Ok(len) = len.narrow::<usize>() else { return Err(corrupt(name, "levels of negative length")) };
+            Ok(Some(len))
         };
         if leaf.max_rep > 0 {
-            section(lens(data.repetition_levels_byte_length)?, leaf.max_rep, &mut reps, self)?;
+            section(lens(data.repetition_levels_byte_length)?, leaf.max_rep, reps)?;
         } else if v2 && data.repetition_levels_byte_length > 0 {
             return Err(corrupt(name, "repetition levels in a column that has none"));
         }
         if leaf.max_def > 0 {
-            section(lens(data.definition_levels_byte_length)?, leaf.max_def, &mut defs, self)?;
+            section(lens(data.definition_levels_byte_length)?, leaf.max_def, defs)?;
         } else if v2 && data.definition_levels_byte_length > 0 {
             return Err(corrupt(name, "definition levels in a column that has none"));
         }
@@ -1018,6 +1068,7 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
                 return Err(corrupt(name, "V2 row or null counts disagree with levels"));
             }
         }
+        let mut indices = scratch::<u32>(0, alloc);
         let mut cursor = match data.encoding {
             encoding::RLE_DICTIONARY | encoding::PLAIN_DICTIONARY
                 if dict.is_some() && present == 0 && values.is_empty() => Cursor::Plain(Plain { bytes: values, at: 0, bit: 0 }),
@@ -1025,7 +1076,6 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             encoding::RLE_DICTIONARY | encoding::PLAIN_DICTIONARY => {
                 let dict = dict.ok_or_else(|| corrupt(name, "dictionary indices before a dictionary page"))?;
                 let (&width, packed) = values.split_first().ok_or_else(|| corrupt(name, "a page of no indices' width"))?;
-                let mut indices = Vec::new_in(self.alloc);
                 let used = decode_hybrid(&mut indices, packed, width, present, name,
                     "dictionary indices that end early or say too much", |it| it)?;
                 if used != packed.len() {
@@ -1045,12 +1095,12 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
                         left = text_room(left, strings.get(index).len(), name)?;
                     }
                 }
-                Cursor::Dict { indices, at: 0, dict }
+                Cursor::Dict { indices: indices.as_slice(), at: 0, dict }
             }
             how => {
                 let room = if let Sink::Text(_, room) = &self.values { *room } else { 0 };
                 let mut decoded = Sink::new(leaf.scalar, present, room, self.alloc);
-                decode(&mut decoded, how, values, present, leaf, name, self.alloc)?;
+                decode(&mut decoded, how, values, present, leaf, name)?;
                 Cursor::Decoded { values: decoded, at: 0 }
             }
         };
@@ -1090,7 +1140,10 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             }
             if rep == 0 {
                 if self.begun > 0 {
-                    self.offsets.push(self.values.len().narrow::<u32>().map_err(|_| corrupt(name, "a list column past 2^32 elements"))?);
+                    let Ok(end) = self.values.len().narrow::<u32>() else {
+                        return Err(corrupt(name, "a list column past 2^32 elements"));
+                    };
+                    self.offsets.push(end);
                 }
                 self.begun += 1;
                 if self.begun > self.rows {
@@ -1116,8 +1169,6 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
         if !leaf.list && self.begun > self.rows {
             return Err(corrupt(name, "a column of more rows than its row group"));
         }
-        self.defs = defs;
-        self.reps = reps;
         Ok(())
     }
 
@@ -1129,7 +1180,9 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
         let wrap = |error| ParquetError::Column { column: column_name(name), error };
         let valid = (self.leaf.nullable && self.valid.contains(&false)).then_some(self.valid);
         if self.leaf.list {
-            let end = self.values.len().narrow::<u32>().map_err(|_| corrupt(name, "a list column past 2^32 elements"))?;
+            let Ok(end) = self.values.len().narrow::<u32>() else {
+                return Err(corrupt(name, "a list column past 2^32 elements"));
+            };
             if self.begun > 0 {
                 self.offsets.push(end);
             }

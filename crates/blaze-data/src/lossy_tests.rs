@@ -547,7 +547,7 @@ struct HistoryBlock {
 
 impl FromValue<Heap> for HistoryBlock {
     fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<HistoryBlock, ShapeError<Heap>> {
-        let _ = decode_versioned_str(c, "version", &["v1"])?;
+        decode_versioned_str(c, "version", &["v1"])?;
         c.fields(|f| {
             Ok(HistoryBlock {
                 version: f.cursor("version")?.text()?.to_string(),

@@ -91,6 +91,20 @@
         "crates/blaze-state/src/root.rs",
         "crates/blaze-state/src/schema.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Guard capability-backed traversal stacks and patch buffers, release the reload queue on drop, replace two primitive implementation macros and handle conversion and insertion errors explicitly.",
+      "files": [
+        "crates/blaze-state/src/diff.rs",
+        "crates/blaze-state/src/lib.rs",
+        "crates/blaze-state/src/migrate.rs",
+        "crates/blaze-state/src/patch.rs",
+        "crates/blaze-state/src/reload.rs",
+        "crates/blaze-state/src/root.rs",
+        "crates/blaze-state/src/schema.rs",
+        "crates/blaze-state/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -106,6 +120,7 @@
     "H234 static audit found no dependency signature mismatches. Canonical CBOR snapshots validate UTF-8, order keys deterministically, normalize NaNs and preserve infinities, signed zero and i64::MIN.",
     "H260 static review only. Added coverage for both mismatches leaving the current generation running. No builds or tests ran.",
     "H288 static Stage-0 sweep found no remaining listed traps.",
-    "H330 Static review covered all six rules. Public signatures and Stage-0 compatibility were reviewed without compilation."
+    "H330 Static review covered all six rules. Public signatures and Stage-0 compatibility were reviewed without compilation.",
+    "H376 static review only. Keep exported state_schema! and its __state_schema_parse! helper for downstream expansion. Public vectors and buffers swapped into them retain their types. No blaze-std dependency."
   ]
 }

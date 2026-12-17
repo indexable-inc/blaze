@@ -6,7 +6,7 @@ use core::alloc::Allocator;
 use blaze_columns::{Batch, Column, Field, Name, Scalar, Texts, Type, Values};
 use blaze_hash::HashMap;
 use blaze_int::Int;
-use blaze_own::{String, Vec};
+use blaze_own::{Erased, LinearGuard, String, Vec, cap, replace_linear, swap_linear};
 
 use crate::{
     IpcError, MAGIC,
@@ -34,11 +34,28 @@ struct Leaf {
 
 /// A stream's schema.
 struct Schema<A: Allocator> {
+    // These buffers move directly into the public Read without copying.
     fields: Vec<Field<A>, A>,
-    leaves: Vec<Leaf, A>,
+    metadata: Vec<(String<A>, String<A>), A>,
+    layout: Layout<A>,
+}
+
+struct Layout<A: Allocator> {
+    leaves: cap::Vec<Leaf>,
+    storage: A,
     // Shared IDs use the first declaring field for diagnostics.
     dicts: HashMap<i64, (usize, Option<Texts<A>>), A>,
-    metadata: Vec<(String<A>, String<A>), A>,
+}
+
+impl<A: Allocator> Drop for Layout<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.leaves, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
+}
+
+fn extent(value: impl TryInto<usize>, error: IpcError) -> Result<usize, IpcError> {
+    let Ok(size) = value.try_into() else { return Err(error) };
+    Ok(size)
 }
 
 fn int_of(table: Tab<'_>, field: usize) -> Result<(usize, bool), IpcError> {
@@ -97,10 +114,15 @@ fn read_schema<A: Allocator + Clone>(schema: Tab<'_>, alloc: &A) -> Result<Schem
     }
     // FlatBuffers can share strings. Allow sharing but bound total UTF-8 work and owned copies.
     let mut remaining = schema.byte_len().saturating_mul(8);
-    let mut dicts = HashMap::new_in(alloc.clone());
     let tables = schema.tables(1)?;
     let mut fields = Vec::with_capacity_in(tables.len().min(256), alloc.clone());
-    let mut leaves = Vec::with_capacity_in(tables.len().min(256), alloc.clone());
+    let mut layout = Layout {
+        dicts: HashMap::new_in(alloc.clone()),
+        storage: alloc.clone(),
+        leaves: cap::Vec::new(),
+    };
+    let storage = Erased::new(&layout.storage);
+    with alloc = storage.handle() { layout.leaves.reserve_exact(tables.len().min(256)); }
     for at in 0..tables.len() {
         let field = tables.nth(at)?;
         let name = Name::Owned(String::from_str_in(field.bounded_string(0, &mut remaining)?.unwrap_or(""), alloc.clone()));
@@ -134,9 +156,9 @@ fn read_schema<A: Allocator + Clone>(schema: Tab<'_>, alloc: &A) -> Result<Schem
         };
         fields.push(Field { name, ty, nullable });
         if let Phys::Dict { id, .. } = leaf.phys {
-            dicts.entry(id).or_insert((at, None));
+            layout.dicts.entry(id).or_insert((at, None));
         }
-        leaves.push(leaf);
+        with alloc = storage.handle() { layout.leaves.push(leaf); }
     }
     let pairs = schema.tables(2)?;
     let mut metadata = Vec::with_capacity_in(pairs.len().min(256), alloc.clone());
@@ -146,7 +168,7 @@ fn read_schema<A: Allocator + Clone>(schema: Tab<'_>, alloc: &A) -> Result<Schem
         let value = String::from_str_in(pair.bounded_string(1, &mut remaining)?.unwrap_or(""), alloc.clone());
         metadata.push((key, value));
     }
-    Ok(Schema { fields, leaves, dicts, metadata })
+    Ok(Schema { fields, layout, metadata })
 }
 
 /// A record batch's field nodes and buffers, taken in order.
@@ -168,7 +190,7 @@ impl<'a> Parts<'a> {
         if record.table(3)?.is_some() {
             return Err(IpcError::Unsupported { field: None, what: "a compressed record batch", code: 0 });
         }
-        let rows = usize::try_from(record.i64(0, 0)?).map_err(|_| IpcError::Corrupt { field: None, what: "a negative row count" })?;
+        let rows = extent(record.i64(0, 0)?, IpcError::Corrupt { field: None, what: "a negative row count" })?;
         Ok(Parts { rows, remaining: body.len(), nodes: record.structs(1, 16)?, buffers: record.structs(2, 16)?, body })
     }
 
@@ -187,8 +209,8 @@ impl<'a> Parts<'a> {
         let (node, rest) = self.nodes.split_at(16);
         self.nodes = rest;
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a negative length or null count" };
-        let rows = usize::try_from(i64_of(node, 0)?).map_err(|_| corrupt)?;
-        let nulls = usize::try_from(i64_of(node, 8)?).map_err(|_| corrupt)?;
+        let rows = extent(i64_of(node, 0)?, corrupt)?;
+        let nulls = extent(i64_of(node, 8)?, corrupt)?;
         if nulls > rows {
             return Err(IpcError::Corrupt { field: Some(field), what: "more nulls than rows" });
         }
@@ -203,8 +225,8 @@ impl<'a> Parts<'a> {
         let (buffer, rest) = self.buffers.split_at(16);
         self.buffers = rest;
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a buffer past its message's body" };
-        let offset = usize::try_from(i64_of(buffer, 0)?).map_err(|_| corrupt)?;
-        let len = usize::try_from(i64_of(buffer, 8)?).map_err(|_| corrupt)?;
+        let offset = extent(i64_of(buffer, 0)?, corrupt)?;
+        let len = extent(i64_of(buffer, 8)?, corrupt)?;
         if len != 0 && offset % 8 != 0 {
             return Err(IpcError::Corrupt { field: Some(field), what: "an unaligned buffer" });
         }
@@ -246,11 +268,15 @@ impl<'a> Parts<'a> {
         Ok(Some(bits))
     }
 
+    fn fixed_bytes(&mut self, count: usize, width: usize, field: usize) -> Result<&'a [u8], IpcError> {
+        let bytes = self.buffer(field)?;
+        count.checked_mul(width).and_then(|len| bytes.get(..len))
+            .ok_or(IpcError::Corrupt { field: Some(field), what: "a buffer shorter than its values" })
+    }
+
     /// The next buffer as `count` values of `N` bytes.
     fn fixed<const N: usize>(&mut self, count: usize, field: usize) -> Result<impl Iterator<Item = [u8; N]> + 'a, IpcError> {
-        let bytes = self.buffer(field)?;
-        let values = count.checked_mul(N).and_then(|len| bytes.get(..len))
-            .ok_or(IpcError::Corrupt { field: Some(field), what: "a buffer shorter than its values" })?;
+        let values = self.fixed_bytes(count, N, field)?;
         Ok(values.chunks_exact(N).map(|it| {
             let mut out = [0; N];
             out.copy_from_slice(it);
@@ -266,9 +292,9 @@ impl<'a> Parts<'a> {
         let mut out = Vec::with_capacity_in(len.min(4096), alloc.clone());
         let mut first = None;
         for raw in offsets {
-            let offset = usize::try_from(i32::from_le_bytes(raw)).map_err(|_| corrupt)?;
+            let offset = extent(i32::from_le_bytes(raw), corrupt)?;
             let base = *first.get_or_insert(offset);
-            let rebased = u32::try_from(offset.checked_sub(base).ok_or(corrupt)?).map_err(|_| corrupt)?;
+            let Ok(rebased) = u32::try_from(offset.checked_sub(base).ok_or(corrupt)?) else { return Err(corrupt) };
             if out.last().is_some_and(|last| *last > rebased) {
                 return Err(corrupt);
             }
@@ -296,16 +322,56 @@ impl<'a> Parts<'a> {
                 let next = end.widen_to::<usize>();
                 if present {
                     let bytes = text.get(start..next).ok_or(invalid)?;
-                    out.try_push_str(core::str::from_utf8(bytes).map_err(|_| invalid)?)
-                        .map_err(|_| IpcError::TooLarge { field, what: "text exceeds the allocation limit" })?;
+                    let Ok(piece) = core::str::from_utf8(bytes) else { return Err(invalid) };
+                    if out.try_push_str(piece).is_err() {
+                        return Err(IpcError::TooLarge { field, what: "text exceeds the allocation limit" });
+                    }
                 }
-                *end = u32::try_from(out.len()).map_err(|_| IpcError::TooLarge { field, what: "text exceeds the offset limit" })?;
+                let Ok(new_end) = u32::try_from(out.len()) else {
+                    return Err(IpcError::TooLarge { field, what: "text exceeds the offset limit" });
+                };
+                *end = new_end;
                 start = next;
             }
             return Texts::from_parts(offsets, out).map_err(|error| IpcError::Column { field, error });
         }
-        let text = core::str::from_utf8(text).map_err(|_| invalid)?;
+        let Ok(text) = core::str::from_utf8(text) else { return Err(invalid) };
         Texts::from_parts(offsets, String::from_str_in(text, alloc.clone())).map_err(|error| IpcError::Column { field, error })
+    }
+
+    /// Decode into the final column buffer, skipping unspecified null dictionary keys.
+    fn integers<T: TryFrom<i128>, A: Allocator + Clone>(
+        &mut self,
+        width: usize,
+        signed: bool,
+        count: usize,
+        field: usize,
+        key_validity: Option<&[bool]>,
+        alloc: &A,
+    ) -> Result<Vec<T, A>, IpcError> {
+        let corrupt = IpcError::Corrupt { field: Some(field), what: "an integer past its column's type" };
+        if !matches!(width, 1 | 2 | 4 | 8) {
+            return Err(corrupt);
+        }
+        let values = self.fixed_bytes(count, width, field)?;
+        let mut out = Vec::with_capacity_in(count.min(4096), alloc.clone());
+        for (row, raw) in values.chunks_exact(width).enumerate() {
+            let present = match key_validity {
+                Some(bits) => *bits.get(row).ok_or(IpcError::Corrupt { field: Some(field), what: "missing dictionary validity bit" })?,
+                None => true,
+            };
+            let value = if present {
+                let negative = signed && raw.last().is_some_and(|it| it & 0x80 != 0);
+                let mut bytes = [if negative { 0xFF } else { 0 }; 16];
+                bytes.get_mut(..width).ok_or(corrupt)?.copy_from_slice(raw);
+                i128::from_le_bytes(bytes)
+            } else {
+                0
+            };
+            let Ok(value) = T::try_from(value) else { return Err(corrupt) };
+            out.push(value);
+        }
+        Ok(out)
     }
 
     /// `count` values of `phys`, as `scalar`'s.
@@ -320,58 +386,21 @@ impl<'a> Parts<'a> {
         alloc: &A,
     ) -> Result<Values<A>, IpcError> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "an integer past its column's type" };
-        let int = |raw: &[u8], signed: bool| -> Result<i128, IpcError> {
-            let negative = signed && raw.last().is_some_and(|it| it & 0x80 != 0);
-            let mut bytes = [if negative { 0xFF } else { 0 }; 16];
-            bytes.get_mut(..raw.len()).ok_or(corrupt)?.copy_from_slice(raw);
-            Ok(i128::from_le_bytes(bytes))
-        };
-        let key_validity = if matches!(phys, Phys::Dict { .. }) { valid } else { None };
-        macro_rules! ints {
-            ($n:literal, $signed:expr, $t:ty, $v:ident) => {{
-                let values = self.fixed::<$n>(count, field)?;
-                let mut out = Vec::with_capacity_in(count.min(4096), alloc.clone());
-                for (row, raw) in values.enumerate() {
-                    // A null dictionary slot has no specified physical index.
-                    let present = match key_validity {
-                        Some(bits) => *bits.get(row).ok_or(IpcError::Corrupt { field: Some(field), what: "missing dictionary validity bit" })?,
-                        None => true,
-                    };
-                    if !present {
-                        out.push(0);
-                    } else {
-                        out.push(<$t>::try_from(int(&raw, $signed)?).map_err(|_| corrupt)?);
-                    }
-                }
-                Values::$v(out)
-            }};
-        }
-        macro_rules! by_width {
-            ($bytes:expr, $signed:expr, $t:ty, $v:ident) => {
-                match $bytes {
-                    1 => ints!(1, $signed, $t, $v),
-                    2 => ints!(2, $signed, $t, $v),
-                    4 => ints!(4, $signed, $t, $v),
-                    8 => ints!(8, $signed, $t, $v),
-                    _ => return Err(corrupt),
-                }
-            };
-        }
         Ok(match phys {
             Phys::Bool => Values::Bool(self.bits(count, field, alloc)?),
             Phys::Int { bytes, signed } => match scalar {
-                Scalar::I32 => by_width!(bytes, signed, i32, I32),
-                Scalar::I64 => by_width!(bytes, signed, i64, I64),
-                Scalar::U16 => by_width!(bytes, signed, u16, U16),
-                Scalar::U32 => by_width!(bytes, signed, u32, U32),
-                Scalar::U64 => by_width!(bytes, signed, u64, U64),
+                Scalar::I32 => Values::I32(self.integers(bytes, signed, count, field, None, alloc)?),
+                Scalar::I64 => Values::I64(self.integers(bytes, signed, count, field, None, alloc)?),
+                Scalar::U16 => Values::U16(self.integers(bytes, signed, count, field, None, alloc)?),
+                Scalar::U32 => Values::U32(self.integers(bytes, signed, count, field, None, alloc)?),
+                Scalar::U64 => Values::U64(self.integers(bytes, signed, count, field, None, alloc)?),
                 Scalar::Bool | Scalar::F64 | Scalar::Text | Scalar::Dict => return Err(corrupt),
             },
             Phys::F32 => Values::F64(Vec::from_iter_in(self.fixed::<4>(count, field)?.map(|it| f64::from(f32::from_le_bytes(it))), alloc.clone())),
             Phys::F64 => Values::F64(Vec::from_iter_in(self.fixed::<8>(count, field)?.map(f64::from_le_bytes), alloc.clone())),
             Phys::Utf8 => Values::Text(self.texts(count, field, valid, alloc)?),
             Phys::Dict { id, bytes, signed } => {
-                let Values::U32(keys) = by_width!(bytes, signed, u32, U32) else { return Err(corrupt) };
+                let keys = self.integers(bytes, signed, count, field, valid, alloc)?;
                 let values = dicts.get(&id).and_then(|it| it.1.as_ref()).ok_or(IpcError::NoDictionary { id })?;
                 // clone: a dictionary's values, once a batch that names it
                 Values::Dict { keys, values: values.clone() }
@@ -392,7 +421,7 @@ fn record<A: Allocator + Clone>(
         return Err(IpcError::Unsupported { field: None, what: "a nonempty batch with no columns", code: 0 });
     }
     let mut columns = Vec::with_capacity_in(schema.fields.len().min(256), alloc.clone());
-    for (at, (field, leaf)) in schema.fields.iter().zip(schema.leaves.iter()).enumerate() {
+    for (at, (field, leaf)) in schema.fields.iter().zip(schema.layout.leaves.iter()).enumerate() {
         let (rows, nulls) = parts.node(at)?;
         if rows != parts.rows {
             return Err(IpcError::Corrupt { field: Some(at), what: "a column of other rows than its batch" });
@@ -409,10 +438,10 @@ fn record<A: Allocator + Clone>(
                 return Err(IpcError::Unsupported { field: Some(at), what: "a list with null elements", code: 0 });
             }
             parts.validity(elements, 0, at, alloc)?;
-            let values = parts.values(leaf.phys, scalar, elements, at, None, &schema.dicts, alloc)?;
+            let values = parts.values(leaf.phys, scalar, elements, at, None, &schema.layout.dicts, alloc)?;
             Column::list(offsets, valid, values)
         } else {
-            let values = parts.values(leaf.phys, scalar, rows, at, valid.as_deref(), &schema.dicts, alloc)?;
+            let values = parts.values(leaf.phys, scalar, rows, at, valid.as_deref(), &schema.layout.dicts, alloc)?;
             Column::try_new(values, valid)
         };
         columns.push(column.map_err(|error| IpcError::Column { field: at, error })?);
@@ -431,7 +460,7 @@ fn dictionary<A: Allocator + Clone>(
 ) -> Result<(), IpcError> {
     let id = batch.i64(0, 0)?;
     let delta = batch.bool(2)?;
-    let (field, slot) = schema.dicts.get_mut(&id).ok_or(IpcError::NoDictionary { id })?;
+    let (field, slot) = schema.layout.dicts.get_mut(&id).ok_or(IpcError::NoDictionary { id })?;
     let field = *field;
     let data = batch.table(1)?.ok_or(IpcError::Corrupt { field: Some(field), what: "a dictionary batch with no data" })?;
     let mut parts = Parts::of(data, body)?;
@@ -477,14 +506,15 @@ fn raw(bytes: &[u8], at: usize) -> Result<(Raw<'_>, usize), IpcError> {
     let word = |at: usize| -> Result<[u8; 4], IpcError> {
         let missing = IpcError::Truncated { what: "a message's length", at };
         let got = bytes.get(at..).and_then(|rest| rest.get(..4)).ok_or(missing)?;
-        got.try_into().map_err(|_| missing)
+        let Ok(word) = got.try_into() else { return Err(missing) };
+        Ok(word)
     };
     let (len, meta) = match word(at)? {
         [0xFF, 0xFF, 0xFF, 0xFF] => (i32::from_le_bytes(word(at + 4)?), at + 8),
         // A stream before the continuation (Arrow before 0.15): the length alone.
         other => (i32::from_le_bytes(other), at + 4),
     };
-    let len = usize::try_from(len).map_err(|_| IpcError::Corrupt { field: None, what: "a negative message length" })?;
+    let len = extent(len, IpcError::Corrupt { field: None, what: "a negative message length" })?;
     if len == 0 {
         return Ok((Raw::End, meta));
     }
@@ -501,7 +531,7 @@ fn raw(bytes: &[u8], at: usize) -> Result<(Raw<'_>, usize), IpcError> {
     }
     let tag = message.u8(1, 0)?;
     let header = message.table(2)?;
-    let body_len = usize::try_from(message.i64(3, 0)?).map_err(|_| IpcError::Corrupt { field: None, what: "a negative body length" })?;
+    let body_len = extent(message.i64(3, 0)?, IpcError::Corrupt { field: None, what: "a negative body length" })?;
     let end = start.checked_add(body_len).ok_or(IpcError::Truncated { what: "a message's body", at: start })?;
     let body = bytes.get(start..end).ok_or(IpcError::Truncated { what: "a message's body", at: start })?;
     if body_len % 8 != 0 {
@@ -652,7 +682,7 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
         return Err(IpcError::NotArrow { why: "it does not begin and end with ARROW1" });
     }
     let len_at = bytes.len() - 10;
-    let len = usize::try_from(i32_of(bytes, len_at)?).map_err(|_| IpcError::NotArrow { why: "a negative footer length" })?;
+    let len = extent(i32_of(bytes, len_at)?, IpcError::NotArrow { why: "a negative footer length" })?;
     let too_long = IpcError::NotArrow { why: "a footer longer than the file" };
     let start = len_at.checked_sub(len).filter(|it| *it >= 8).ok_or(too_long)?;
     let footer = Tab::root(bytes.get(start..len_at).ok_or(too_long)?)?;
@@ -660,26 +690,31 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
     let mut schema = read_schema(schema, &alloc)?;
     let mut batches = Vec::new_in(alloc.clone());
     let bad = IpcError::NotArrow { why: "invalid block lengths or offset" };
-    let mut blocks_in_order = Vec::new_in(alloc.clone());
-    let mut ranges = Vec::new_in(alloc.clone());
+    let storage = &alloc;
+    let erased = Erased::new(storage);
+    let mut blocks_in_order = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(storage, drop));
+    let mut ranges = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(storage, drop));
     for (slot, want) in [(2, header::DICTIONARY), (3, header::RECORD)] {
         let blocks = footer.structs(slot, 24)?;
         for block in blocks.chunks_exact(24) {
-            let offset = usize::try_from(i64_of(block, 0)?).map_err(|_| IpcError::NotArrow { why: "a block at a negative offset" })?;
-            let metadata = usize::try_from(i32_of(block, 8)?).map_err(|_| bad)?;
-            let body_len = usize::try_from(i64_of(block, 16)?).map_err(|_| bad)?;
+            let offset = extent(i64_of(block, 0)?, IpcError::NotArrow { why: "a block at a negative offset" })?;
+            let metadata = extent(i32_of(block, 8)?, bad)?;
+            let body_len = extent(i64_of(block, 16)?, bad)?;
             let end = offset.checked_add(metadata).and_then(|at| at.checked_add(body_len)).ok_or(bad)?;
             if offset < 8 || offset % 8 != 0 || end > start {
                 return Err(bad);
             }
-            blocks_in_order.push((offset, end, body_len, want));
-            ranges.push((offset, end));
+            with alloc = erased.handle() {
+                blocks_in_order.push((offset, end, body_len, want));
+                ranges.push((offset, end));
+            }
         }
     }
     // Validate in physical order without changing footer order for decoding.
     // Stable passes from low to high bytes take at most one pass per offset byte.
     if ranges.windows(2).any(|pair| matches!(pair, [a, b] if a.0 > b.0)) {
-        let mut scratch = ranges.clone();
+        let mut scratch = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with_fn(storage, drop));
+        with alloc = erased.handle() { scratch.extend_from_slice(ranges.as_slice()); }
         let mut upper = start;
         for byte in 0..core::mem::size_of::<usize>() {
             let digit = |offset: usize| offset.to_le_bytes().get(byte).copied().map(usize::from).ok_or(bad);
@@ -698,7 +733,7 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
                 *scratch.get_mut(*index).ok_or(bad)? = range;
                 *index += 1;
             }
-            core::mem::swap(&mut ranges, &mut scratch);
+            swap_linear(&mut *ranges, &mut *scratch);
             upper >>= 8;
             if upper == 0 {
                 break;

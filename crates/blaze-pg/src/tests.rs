@@ -242,8 +242,8 @@ pub(crate) mod server {
             password: &[u8],
             client_final: &[u8],
         ) -> Result<Vec<u8>, String> {
-            let text =
-                core::str::from_utf8(client_final).map_err(|_| "client-final is not UTF-8")?;
+            let text = core::str::from_utf8(client_final)
+                .map_err(|e| format!("client-final is not UTF-8: {e}"))?;
             let (without_proof, proof) =
                 text.rsplit_once(",p=").ok_or("client-final has no proof")?;
             let want = format!("c=biws,r={}", String::from_utf8_lossy(&self.nonce));

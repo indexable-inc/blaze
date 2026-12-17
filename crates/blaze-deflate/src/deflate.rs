@@ -28,7 +28,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_own::{
-    AllocFailure, Vec,
+    AllocFailure, Erased, Vec, cap, replace_linear,
     planted::{NoPlant, Planted},
 };
 
@@ -101,7 +101,10 @@ fn slot<T>(table: &mut [T], index: usize) -> Result<&mut T, AllocFailure> {
 }
 
 fn word(value: usize) -> Result<u32, AllocFailure> {
-    u32::try_from(value).map_err(|_| overflow("deflate word", value))
+    let Ok(word) = u32::try_from(value) else {
+        return Err(overflow("deflate word", value));
+    };
+    Ok(word)
 }
 
 #[derive(Clone, Copy)]
@@ -168,21 +171,33 @@ pub struct PlantedDeflate<A: Allocator, P> {
     level: Level,
     params: Params,
     /// The input kept: the window behind `pos`, the block's span and what is not yet encoded.
-    data: Vec<u8, A>,
-    head: Vec<u32, A>,
-    prev: Vec<u32, A>,
+    data: cap::Vec<u8>,
+    head: cap::Vec<u32>,
+    prev: cap::Vec<u32>,
+    storage: Erased<A>,
     /// The next position to encode.
     pos: usize,
     /// Where the block being gathered starts.
     block_start: usize,
     /// A match already found at `pos`, whose position is already hashed (lazy matching).
     carry: Option<(usize, usize)>,
-    syms: Vec<u32, A>,
+    syms: cap::Vec<u32>,
     lit_freq: [u32; LIT_SYMBOLS],
     dist_freq: [u32; DIST_SYMBOLS],
     bits: Bits,
     stream: Stream,
     plant: P,
+}
+
+impl<A: Allocator, P> Drop for PlantedDeflate<A, P> {
+    fn drop(&mut self) {
+        with alloc = self.storage.handle() {
+            replace_linear(&mut self.data, cap::Vec::new()).free();
+            replace_linear(&mut self.head, cap::Vec::new()).free();
+            replace_linear(&mut self.prev, cap::Vec::new()).free();
+            replace_linear(&mut self.syms, cap::Vec::new()).free();
+        }
+    }
 }
 
 /// The deflater as it ships: [`PlantedDeflate`] with no plant.
@@ -201,13 +216,14 @@ impl<A: Allocator + Clone, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
         PlantedDeflate {
             level,
             params: params(level),
-            data: Vec::new_in(alloc.clone()),
-            head: Vec::new_in(alloc.clone()),
-            prev: Vec::new_in(alloc.clone()),
+            data: cap::Vec::new(),
+            head: cap::Vec::new(),
+            prev: cap::Vec::new(),
+            storage: Erased::new(alloc),
             pos: 0,
             block_start: 0,
             carry: None,
-            syms: Vec::new_in(alloc),
+            syms: cap::Vec::new(),
             lit_freq: [0; LIT_SYMBOLS],
             dist_freq: [0; DIST_SYMBOLS],
             bits: Bits { value: 0, n: 0 },
@@ -246,7 +262,7 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
     fn append<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>, last: bool) -> Result<(), AllocFailure> {
         // Bound the tail moved by slide even on a single multi-gigabyte write.
         for chunk in input.chunks(CHUNK) {
-            self.data.try_extend_from_slice(chunk)?;
+            with alloc = self.storage.handle() { self.data.try_extend_from_slice(chunk)?; }
             while self.data.len() - self.pos >= CHUNK + LOOKAHEAD {
                 let limit = self.pos + CHUNK;
                 self.encode(limit, out)?;
@@ -269,8 +285,10 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
             return Err(overflow("deflate hash input", self.data.len()));
         };
         let v = u32::from_le_bytes([a, b, c, 0]);
-        usize::try_from(v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS))
-            .map_err(|_| overflow("deflate hash", HASH_SIZE))
+        let Ok(hash) = usize::try_from(v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) else {
+            return Err(overflow("deflate hash", HASH_SIZE));
+        };
+        Ok(hash)
     }
 
     /// `pos` added to its chain, if three bytes start there.
@@ -305,7 +323,9 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
         let mut cand = at(&self.head, self.hash(pos)?)?;
         let mut best_dist = 0;
         while cand != NONE && chain > 0 {
-            let c = usize::try_from(cand).map_err(|_| overflow("deflate chain", data.len()))?;
+            let Ok(c) = usize::try_from(cand) else {
+                return Err(overflow("deflate chain", data.len()));
+            };
             if c >= pos || pos - c > WINDOW {
                 break;
             }
@@ -333,7 +353,7 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
 
     fn literal(&mut self, pos: usize) -> Result<(), AllocFailure> {
         let byte = at(&self.data, pos)?;
-        self.syms.push(u32::from(byte));
+        with alloc = self.storage.handle() { self.syms.push(u32::from(byte)); }
         *slot(&mut self.lit_freq, usize::from(byte))? += 1;
         Ok(())
     }
@@ -343,7 +363,8 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
             true => distance + 1,
             false => distance,
         };
-        self.syms.push(MATCH | (word(length - MIN_MATCH)? << 16) | word(distance - 1)?);
+        let symbol = MATCH | (word(length - MIN_MATCH)? << 16) | word(distance - 1)?;
+        with alloc = self.storage.handle() { self.syms.push(symbol); }
         *slot(&mut self.lit_freq, 257 + usize::from(at(&LEN_CODE, length - MIN_MATCH)?))? += 1;
         *slot(&mut self.dist_freq, dist_code(distance))? += 1;
         Ok(())
@@ -359,11 +380,13 @@ impl<A: Allocator, P: Planted<DeflatePlant>> PlantedDeflate<A, P> {
             return Ok(());
         }
         if self.head.is_empty() && self.pos < limit {
-            self.head.try_reserve(HASH_SIZE)?;
-            self.prev.try_reserve(WINDOW)?;
-            self.syms.try_reserve(BLOCK_SYMBOLS)?;
-            self.head.resize(HASH_SIZE, NONE);
-            self.prev.resize(WINDOW, NONE);
+            with alloc = self.storage.handle() {
+                self.head.try_reserve(HASH_SIZE)?;
+                self.prev.try_reserve(WINDOW)?;
+                self.syms.try_reserve(BLOCK_SYMBOLS)?;
+                self.head.resize(HASH_SIZE, NONE);
+                self.prev.resize(WINDOW, NONE);
+            }
         }
         let lazy = self.params.lazy;
         while self.pos < limit {
@@ -635,7 +658,9 @@ fn stored_bits(len: usize, n: u32) -> Result<u64, AllocFailure> {
 fn run_lengths(lens: &[u8], items: &mut [(u8, u8)]) -> Result<usize, AllocFailure> {
     let mut n = 0;
     let mut item = |symbol, extra: usize| -> Result<(), AllocFailure> {
-        let bits = u8::try_from(extra).map_err(|_| overflow("deflate repeat bits", extra))?;
+        let Ok(bits) = u8::try_from(extra) else {
+            return Err(overflow("deflate repeat bits", extra));
+        };
         *slot(items, n)? = (symbol, bits);
         n += 1;
         Ok(())
@@ -704,7 +729,9 @@ fn code_lengths(freq: &[u32], limit: u8, lens: &mut [u8]) -> Result<(), AllocFai
     minimum_redundancy(a)?;
     let mut count = [0u32; 290];
     for &depth in a.iter() {
-        let i = usize::try_from(depth).map_err(|_| overflow("deflate depth", count.len()))?;
+        let Ok(i) = usize::try_from(depth) else {
+            return Err(overflow("deflate depth", count.len()));
+        };
         *slot(&mut count, i)? += 1;
     }
     limit_lengths(&mut count, usize::from(limit))?;
@@ -744,7 +771,9 @@ fn minimum_redundancy(a: &mut [u32]) -> Result<(), AllocFailure> {
     }
     *slot(a, n - 2)? = 0;
     for next in (0..n - 2).rev() {
-        let parent = usize::try_from(at(a, next)?).map_err(|_| overflow("deflate parent", n))?;
+        let Ok(parent) = usize::try_from(at(a, next)?) else {
+            return Err(overflow("deflate parent", n));
+        };
         *slot(a, next)? = at(a, parent)? + 1;
     }
     let (mut avail, mut depth) = (1usize, 0u32);
@@ -808,8 +837,10 @@ fn canonical(lens: &[u8], codes: &mut [u16]) -> Result<(), AllocFailure> {
     for (dest, &l) in codes.iter_mut().zip(lens) {
         if l != 0 {
             let value = slot(&mut next, usize::from(l))?;
-            *dest = u16::try_from(reverse(*value, u32::from(l)))
-                .map_err(|_| overflow("deflate code", usize::from(l)))?;
+            let Ok(reversed) = u16::try_from(reverse(*value, u32::from(l))) else {
+                return Err(overflow("deflate code", usize::from(l)));
+            };
+            *dest = reversed;
             *value += 1;
         }
     }

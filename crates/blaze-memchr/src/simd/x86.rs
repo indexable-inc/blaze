@@ -218,28 +218,6 @@ pub mod avx2 {
     #[derive(Clone, Copy)]
     pub struct ByteChunk(__m256i);
 
-    macro_rules! binary {
-        ($doc:literal, $name:ident, |$a:ident, $b:ident| $body:expr) => {
-            #[doc = $doc]
-            #[inline]
-            pub fn $name(self, other: Self) -> Self {
-                #[inline]
-                #[target_feature(enable = "avx2")]
-                unsafe fn run($a: __m256i, $b: __m256i) -> __m256i {
-                    // SAFETY: Caller proved AVX2 availability and this fn enables `avx2`.
-                    unsafe {
-                        isa_proven();
-                        $body
-                    }
-                }
-
-                // SAFETY: Both chunks were constructed with an AVX2 proof.
-                let lanes = unsafe { run(self.0, other.0) };
-                Self(lanes)
-            }
-        };
-    }
-
     impl ByteChunk {
         /// Number of bytes in a register.
         pub const WIDTH: usize = 32;
@@ -292,22 +270,124 @@ pub mod avx2 {
             Some(Self(lanes))
         }
 
-        binary!(
-            "Compare lanes for equality, returning 0xff for a match and zero otherwise.",
-            eq,
-            |a, b| _mm256_cmpeq_epi8(a, b)
-        );
-        binary!("Compare lanes for unsigned greater-than or equality.", ge, |a, b| {
-            _mm256_cmpeq_epi8(a, _mm256_max_epu8(a, b))
-        });
-        binary!("Compare lanes for unsigned less-than or equality.", le, |a, b| _mm256_cmpeq_epi8(
-            a,
-            _mm256_min_epu8(a, b)
-        ));
-        binary!("Compute the bitwise AND.", and, |a, b| _mm256_and_si256(a, b));
-        binary!("Compute the bitwise OR.", or, |a, b| _mm256_or_si256(a, b));
-        binary!("Clear bits set in `other`.", andnot, |a, b| _mm256_andnot_si256(b, a));
-        binary!("Add each pair of lanes modulo 256.", wrapping_add, |a, b| _mm256_add_epi8(a, b));
+        /// Compare lanes for equality, returning 0xff for a match and zero otherwise.
+        #[inline]
+        pub fn eq(self, other: Self) -> Self {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn run(a: __m256i, b: __m256i) -> __m256i {
+                // SAFETY: This function enables AVX2 and the caller proved availability.
+                unsafe {
+                    isa_proven();
+                    _mm256_cmpeq_epi8(a, b)
+                }
+            }
+
+            // SAFETY: Both chunks were constructed with an AVX2 proof.
+            Self(unsafe { run(self.0, other.0) })
+        }
+
+        /// Compare lanes for unsigned greater-than or equality.
+        #[inline]
+        pub fn ge(self, other: Self) -> Self {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn run(a: __m256i, b: __m256i) -> __m256i {
+                // SAFETY: This function enables AVX2 and the caller proved availability.
+                unsafe {
+                    isa_proven();
+                    _mm256_cmpeq_epi8(a, _mm256_max_epu8(a, b))
+                }
+            }
+
+            // SAFETY: Both chunks were constructed with an AVX2 proof.
+            Self(unsafe { run(self.0, other.0) })
+        }
+
+        /// Compare lanes for unsigned less-than or equality.
+        #[inline]
+        pub fn le(self, other: Self) -> Self {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn run(a: __m256i, b: __m256i) -> __m256i {
+                // SAFETY: This function enables AVX2 and the caller proved availability.
+                unsafe {
+                    isa_proven();
+                    _mm256_cmpeq_epi8(a, _mm256_min_epu8(a, b))
+                }
+            }
+
+            // SAFETY: Both chunks were constructed with an AVX2 proof.
+            Self(unsafe { run(self.0, other.0) })
+        }
+
+        /// Compute the bitwise AND.
+        #[inline]
+        pub fn and(self, other: Self) -> Self {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn run(a: __m256i, b: __m256i) -> __m256i {
+                // SAFETY: This function enables AVX2 and the caller proved availability.
+                unsafe {
+                    isa_proven();
+                    _mm256_and_si256(a, b)
+                }
+            }
+
+            // SAFETY: Both chunks were constructed with an AVX2 proof.
+            Self(unsafe { run(self.0, other.0) })
+        }
+
+        /// Compute the bitwise OR.
+        #[inline]
+        pub fn or(self, other: Self) -> Self {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn run(a: __m256i, b: __m256i) -> __m256i {
+                // SAFETY: This function enables AVX2 and the caller proved availability.
+                unsafe {
+                    isa_proven();
+                    _mm256_or_si256(a, b)
+                }
+            }
+
+            // SAFETY: Both chunks were constructed with an AVX2 proof.
+            Self(unsafe { run(self.0, other.0) })
+        }
+
+        /// Clear bits set in `other`.
+        #[inline]
+        pub fn andnot(self, other: Self) -> Self {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn run(a: __m256i, b: __m256i) -> __m256i {
+                // SAFETY: This function enables AVX2 and the caller proved availability.
+                unsafe {
+                    isa_proven();
+                    _mm256_andnot_si256(b, a)
+                }
+            }
+
+            // SAFETY: Both chunks were constructed with an AVX2 proof.
+            Self(unsafe { run(self.0, other.0) })
+        }
+
+        /// Add each pair of lanes modulo 256.
+        #[inline]
+        pub fn wrapping_add(self, other: Self) -> Self {
+            #[inline]
+            #[target_feature(enable = "avx2")]
+            unsafe fn run(a: __m256i, b: __m256i) -> __m256i {
+                // SAFETY: This function enables AVX2 and the caller proved availability.
+                unsafe {
+                    isa_proven();
+                    _mm256_add_epi8(a, b)
+                }
+            }
+
+            // SAFETY: Both chunks were constructed with an AVX2 proof.
+            Self(unsafe { run(self.0, other.0) })
+        }
 
         /// Extract the top bit of every byte as one bit per lane.
         #[inline]

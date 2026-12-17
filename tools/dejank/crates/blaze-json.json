@@ -49,6 +49,16 @@
         "crates/blaze-json/src/stack.rs",
         "crates/blaze-json/src/write.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "summary": "Move the nesting spill buffer to cap::Vec and handle Base64 and UTF-8 failures explicitly.",
+      "mechanism": "Stack owns scratch for growth and teardown. Tests construct Value payloads directly and retain the allocator-backed vector required by FromValue for typed IDs.",
+      "files": [
+        "crates/blaze-json/src/stack.rs",
+        "crates/blaze-json/src/tests.rs",
+        "crates/blaze-json/src/write.rs"
+      ]
     }
   ],
   "open": [],

@@ -13,7 +13,7 @@ use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
 use blaze_own::{Erased, String as OwnString, TextHead, Vec as OwnVec};
 
-use crate::StateError;
+use crate::{StateError, push_scratch, scratch};
 use crate::schema::{SchemaDesc, StateSchema};
 use crate::vfs_tx::CommittedGen;
 
@@ -246,9 +246,11 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
             .and_then(|map| map.remove("unknown"))
             .and_then(Value::into_map)
             .ok_or_else(|| StateError::invariant("missing snapshot archive"))?;
-        let mut pending = OwnVec::new_in(alloc);
+        let erased = Erased::new(alloc);
+        let storage = erased.handle();
+        let mut pending = scratch(storage);
         for (_, value) in archive.values_mut() {
-            pending.try_push(value).map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut pending, value)?;
         }
         while let Some(value) = pending.pop() {
             match value {
@@ -259,12 +261,12 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
                 }
                 Value::Map(map) => {
                     for (_, child) in map.values_mut() {
-                        pending.try_push(child).map_err(|r| StateError::Alloc(r.why))?;
+                        push_scratch(storage, &mut pending, child)?;
                     }
                 }
                 Value::List(list) => {
                     for child in list.as_mut_slice().iter_mut() {
-                        pending.try_push(child).map_err(|r| StateError::Alloc(r.why))?;
+                        push_scratch(storage, &mut pending, child)?;
                     }
                 }
                 Value::Null | Value::Bool(_) | Value::Int(_) | Value::Text(_) | Value::Bytes(_) => {}
@@ -696,11 +698,13 @@ fn diff_pointer<'a, A: Allocator + Copy>(
                 // Preflight exactly what the infallible fmt writer will append.
                 let escapes = key.bytes().filter(|&b| b == b'~' || b == b'/').count();
                 path.try_reserve(key.len() + escapes)?;
-                pointer::escape_token_into(key, &mut path).map_err(|_| StateError::Shape {
-                    path: TextHead::of(path.as_str()),
-                    shape: Shape::Invalid { ty: "pointer" },
-                    note: TextHead::of("failed to escape key"),
-                })?;
+                let Ok(()) = pointer::escape_token_into(key, &mut path) else {
+                    return Err(StateError::Shape {
+                        path: TextHead::of(path.as_str()),
+                        shape: Shape::Invalid { ty: "pointer" },
+                        note: TextHead::of("failed to escape key"),
+                    });
+                };
             }
             Step::Index(index) => {
                 path.try_push('/')?;
@@ -722,7 +726,9 @@ pub fn diff_state_values<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<OwnVec<ValueDiffEntry<A>, A>, StateError> {
     let mut out = OwnVec::new_in(alloc);
-    let mut stack: OwnVec<DiffFrame<'_, A>, A> = OwnVec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let storage = erased.handle();
+    let mut stack = scratch(storage);
     let mut frame = DiffFrame { step: Step::Root, before, after, next: 0, next_after: 0 };
 
     loop {
@@ -805,7 +811,7 @@ pub fn diff_state_values<A: Allocator + Copy>(
             }
         };
         if let Some((step, before, after)) = child {
-            stack.try_push(frame).map_err(|r| StateError::Alloc(r.why))?;
+            push_scratch(storage, &mut stack, frame)?;
             frame = DiffFrame { step, before, after, next: 0, next_after: 0 };
         } else if let Some(parent) = stack.pop() {
             frame = parent;

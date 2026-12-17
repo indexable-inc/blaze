@@ -23,6 +23,15 @@
       "files": [
         "crates/blaze-int/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Replace four integer edge and conversion test macros with generic functions.",
+      "mechanism": "Keep table expansion for concrete const methods, trait implementations and test dispatch. Test-only casts remain independent oracles. Static review only.",
+      "files": [
+        "crates/blaze-int/src/tests.rs"
+      ]
     }
   ],
   "open": [],

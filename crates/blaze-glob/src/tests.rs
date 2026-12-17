@@ -69,6 +69,15 @@ fn patterns_match_as_glob_s_do() {
 }
 
 #[test]
+fn cloned_class_ranges_outlive_the_original() {
+    let copy = Pattern::new_in("[a-b]*[!x]*[α-γ]", Global).unwrap().clone();
+    assert!(copy.matches("axzβ"));
+    assert!(!copy.matches("axxβ"));
+    assert!(!copy.matches("zxzβ"));
+    assert!(!copy.matches("axzδ"));
+}
+
+#[test]
 fn bad_patterns_are_glob_s_errors() {
     let cases: &[(&str, usize, Refusal)] = &[
         ("***", 2, Refusal::Wildcards),
@@ -106,11 +115,11 @@ fn naive(pattern: &Pattern<'_, Global>, text: &str) -> bool {
         Entire,
     }
     // glob's `follows_separator` is read only under options cargo does not set, but for `**`.
-    fn from(tokens: &[Token<Global>], mut text: std::str::Chars<'_>) -> Got {
+    fn from(tokens: &[Token], classes: &[Class], mut text: std::str::Chars<'_>) -> Got {
         for (at, token) in tokens.iter().enumerate() {
             match token {
                 Token::AnySequence | Token::AnyRecursiveSequence => {
-                    match from(&tokens[at + 1..], text.clone()) {
+                    match from(&tokens[at + 1..], classes, text.clone()) {
                         Got::Sub => {}
                         Got::Match => return Got::Match,
                         Got::Entire => return Got::Entire,
@@ -119,7 +128,7 @@ fn naive(pattern: &Pattern<'_, Global>, text: &str) -> bool {
                         if matches!(token, Token::AnyRecursiveSequence) && !is_separator(c) {
                             continue;
                         }
-                        match from(&tokens[at + 1..], text.clone()) {
+                        match from(&tokens[at + 1..], classes, text.clone()) {
                             Got::Sub => {}
                             Got::Match => return Got::Match,
                             Got::Entire => return Got::Entire,
@@ -131,8 +140,8 @@ fn naive(pattern: &Pattern<'_, Global>, text: &str) -> bool {
                     let takes = match token {
                         Token::Char(it) => *it == c,
                         Token::AnyChar => true,
-                        Token::AnyWithin(classes) => Class::holds(classes, c),
-                        Token::AnyExcept(classes) => !Class::holds(classes, c),
+                        Token::AnyWithin(range) => Class::holds(&classes[range.clone()], c),
+                        Token::AnyExcept(range) => !Class::holds(&classes[range.clone()], c),
                         Token::AnySequence | Token::AnyRecursiveSequence => false,
                     };
                     if !takes {
@@ -143,7 +152,7 @@ fn naive(pattern: &Pattern<'_, Global>, text: &str) -> bool {
         }
         if text.next().is_none() { Got::Match } else { Got::Sub }
     }
-    from(&pattern.tokens, text.chars()) == Got::Match
+    from(&pattern.tokens, &pattern.classes, text.chars()) == Got::Match
 }
 
 const PIECES: &[&str] = &["a", "b", "/", ".", "*", "?", "**/", "[ab]", "[!a]", "[a-b]", "]"];

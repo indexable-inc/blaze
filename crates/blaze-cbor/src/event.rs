@@ -7,7 +7,7 @@
 use core::{alloc::Allocator, cmp::Ordering, fmt};
 
 use blaze_data::Int;
-use blaze_own::Vec;
+use blaze_own::{Erased, Vec, cap, replace_linear};
 
 use crate::{Error, Limits, Reader, major, wide, why, write};
 
@@ -74,6 +74,24 @@ struct Frame {
     prev: (usize, usize),
 }
 
+/// Keep teardown local to the frames so it never borrows the input or output.
+struct Stack<A: Allocator> {
+    frames: cap::Vec<Frame>,
+    storage: A,
+}
+
+impl<A: Allocator> Stack<A> {
+    fn new(storage: A) -> Self {
+        Self { frames: cap::Vec::new(), storage }
+    }
+}
+
+impl<A: Allocator> Drop for Stack<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.frames, cap::Vec::new()).drop_with_fn(&self.storage, drop);
+    }
+}
+
 /// Where a stream is in its one value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -92,7 +110,7 @@ pub struct Decoder<'a, A: Allocator> {
     /// One byte per unread head, including keys and siblings in all ancestors.
     heads_due: usize,
     payload_left: usize,
-    stack: Vec<Frame, A>,
+    stack: Stack<A>,
     place: Place,
 }
 
@@ -122,7 +140,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             values_left: Limits::MOST_VALUES - 1, // the root
             heads_due: 1,
             payload_left: limits.most_bytes.min(Limits::SHIPPED.most_bytes),
-            stack: Vec::new_in(alloc),
+            stack: Stack::new(alloc),
             place: Place::Before,
         })
     }
@@ -139,10 +157,10 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     /// The next event; `None` once the one value has ended where the input does.
     pub fn next(&mut self) -> Result<Option<Item<'a>>, Error> {
         let at = self.reader.at;
-        match self.stack.last() {
+        match self.stack.frames.as_slice().last() {
             Some(top) if top.left == 0 && top.due != Due::Value => {
                 let map = top.due.is_map();
-                self.stack.pop();
+                self.stack.frames.pop();
                 let event = if map { Event::EndMap } else { Event::EndList };
                 return Ok(Some(Item { at, event }));
             }
@@ -156,12 +174,12 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         }
         // Commit the parent only after a successful read. A container value
         // pushes a new frame, so remember the parent's index before reading.
-        let parent = self.stack.len().checked_sub(1);
+        let parent = self.stack.frames.len().checked_sub(1);
         let item = self.value()?;
         self.heads_due -= 1;
         if let Some(index) = parent {
             let error = Error { at, why: why::END_IN_VALUE };
-            let top = self.stack.get_mut(index).ok_or(error)?;
+            let top = self.stack.frames.get_mut_at(index).ok_or(error)?;
             top.left = top.left.checked_sub(1).ok_or(error)?;
             top.due = top.due.after_item();
         } else {
@@ -180,7 +198,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
         let key = self.reader.text(cap, reason)?;
         let end = self.reader.at;
-        let Some(top) = self.stack.last_mut() else {
+        let Some(top) = self.stack.frames.as_mut_slice().last_mut() else {
             self.reader.at = start;
             return self.fail(start, why::NOT_MAP);
         };
@@ -206,7 +224,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     }
 
     fn open(&mut self, start: usize, len: usize, map: bool) -> Result<(), Error> {
-        if self.stack.len() >= self.limits.most_depth {
+        if self.stack.frames.len() >= self.limits.most_depth {
             self.reader.at = start;
             return self.fail(start, why::TOO_DEEP);
         }
@@ -225,7 +243,9 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             return self.fail(start, if map { why::MAP_PAST_INPUT } else { why::ARRAY_PAST_INPUT });
         }
         let frame = Frame { left: len, due: Due::opened(map), prev: (0, 0) };
-        if self.stack.try_push(frame).is_err() {
+        let erased = Erased::new(&self.stack.storage);
+        let pushed = with alloc = erased.handle() { self.stack.frames.try_push(frame) };
+        if pushed.is_err() {
             self.reader.at = start;
             return self.fail(start, why::ALLOCATION);
         }
@@ -403,7 +423,7 @@ impl core::error::Error for StreamError {}
 /// Events to deterministic bytes appended to `out`; its stack in its own allocator.
 pub struct Encoder<'o, A: Allocator, S: Allocator> {
     out: &'o mut Vec<u8, A>,
-    stack: Vec<Frame, S>,
+    stack: Stack<S>,
     count: usize,
     written: Written,
 }
@@ -426,7 +446,7 @@ impl Written {
 
 impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
     pub fn new_in(out: &'o mut Vec<u8, A>, alloc: S) -> Encoder<'o, A, S> {
-        Encoder { out, stack: Vec::new_in(alloc), count: 0, written: Written::Open }
+        Encoder { out, stack: Stack::new(alloc), count: 0, written: Written::Open }
     }
 
     fn fail(&self, what: StreamWhat) -> Result<(), StreamError> {
@@ -445,7 +465,7 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
             return self.fail(StreamWhat::AfterEnd);
         }
         if !matches!(event, Event::Key(_) | Event::EndList | Event::EndMap) {
-            match self.stack.last_mut() {
+            match self.stack.frames.as_mut_slice().last_mut() {
                 Some(top) if top.due == Due::Key => return self.fail(StreamWhat::KeyDue),
                 Some(top) => {
                     let Some(left) = top.left.checked_sub(1) else { return self.fail(StreamWhat::TooMany) };
@@ -458,20 +478,20 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         match *event {
             Event::EndList | Event::EndMap => {
                 let map = matches!(event, Event::EndMap);
-                let Some(top) = self.stack.last() else { return self.fail(StreamWhat::Unbalanced) };
+                let Some(top) = self.stack.frames.as_slice().last() else { return self.fail(StreamWhat::Unbalanced) };
                 if top.due.is_map() != map {
                     return self.fail(StreamWhat::Unbalanced);
                 }
                 if top.left != 0 || top.due == Due::Value {
                     return self.fail(StreamWhat::TooFew);
                 }
-                self.stack.pop();
-                self.written = Written::after(self.stack.is_empty());
+                self.stack.frames.pop();
+                self.written = Written::after(self.stack.frames.is_empty());
                 return Ok(());
             }
             Event::Key(key) => {
                 let start = self.out.len();
-                let Some(top) = self.stack.last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
+                let Some(top) = self.stack.frames.as_mut_slice().last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
                 if top.due != Due::Key {
                     return self.fail(StreamWhat::KeyNotDue);
                 }
@@ -496,16 +516,20 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
             Event::Float(x) => write::float(self.out, x),
             Event::Bytes(b) => write::bytes(self.out, b),
             Event::Text(t) => write::text(self.out, t),
-            Event::StartList { len } => {
-                write::array(self.out, wide(len));
-                self.stack.push(Frame { left: len, due: Due::opened(false), prev: (0, 0) });
-            }
-            Event::StartMap { len } => {
-                write::map(self.out, wide(len));
-                self.stack.push(Frame { left: len, due: Due::opened(true), prev: (0, 0) });
+            Event::StartList { len } | Event::StartMap { len } => {
+                let map = matches!(event, Event::StartMap { .. });
+                if map {
+                    write::map(self.out, wide(len));
+                } else {
+                    write::array(self.out, wide(len));
+                }
+                let erased = Erased::new(&self.stack.storage);
+                with alloc = erased.handle() {
+                    self.stack.frames.push(Frame { left: len, due: Due::opened(map), prev: (0, 0) });
+                }
             }
         }
-        self.written = Written::after(self.stack.is_empty());
+        self.written = Written::after(self.stack.frames.is_empty());
         Ok(())
     }
 

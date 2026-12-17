@@ -71,6 +71,16 @@
       "files": [
         "crates/blaze-html/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Stop parsing on node ID exhaustion and use canonical scratch types.",
+      "mechanism": "Break on either failed append after append_node marks truncation. Use cap::BrandedVec for nine guarded stacks and LinearGuard around render_html document teardown.",
+      "files": [
+        "crates/blaze-html/src/dom.rs",
+        "crates/blaze-html/src/render.rs"
+      ]
     }
   ],
   "open": [
@@ -98,6 +108,7 @@
     "H288 Stage-0 source sweep clean across src/**. No compilation or tests ran.",
     "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",
     "H330 static audit. All six checks passed without source changes. Input-based reservations are capped and wildcard arms match strings.",
-    "H349 static audit found no legacy vectors or production as casts. Tokens, DOM nodes and render outputs already use cap::Vec with explicit DropWith teardown. LinearGuard releases the branded scratch stacks through their original allocator. No source changes, compilation or tests."
+    "H349 static audit found no legacy vectors or production as casts. Tokens, DOM nodes and render outputs already use cap::Vec with explicit DropWith teardown. LinearGuard releases the branded scratch stacks through their original allocator. No source changes, compilation or tests.",
+    "H376 static review only. Stack changes are aliases. The discarded pop values are optional entries. No blaze-std dependency."
   ]
 }

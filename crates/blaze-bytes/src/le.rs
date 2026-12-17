@@ -8,42 +8,93 @@
 //! overflow). [`u32`] and its kin are for bytes already checked to hold the record, and panic
 //! on a read past the end.
 
-macro_rules! at {
-    ($($int:ident $get:ident $len:literal),* $(,)?) => {$(
-        #[doc = concat!("The little-endian `", stringify!($int), "` at `at`, or `None` when fewer than ", stringify!($len), " bytes start there.")]
-        #[inline]
-        pub const fn $get(bytes: &[u8], at: usize) -> Option<$int> {
-            // Keep the public const API on Stage-0 without split_at_checked or first_chunk.
-            if at > bytes.len() || bytes.len() - at < $len {
-                return None;
-            }
-            let mut word = [0; $len];
-            let mut i = 0;
-            while i < $len {
-                // i < $len <= bytes.len() - at bounds both indices and the addition.
-                word[i] = bytes[at + i];
-                i += 1;
-            }
-            Some($int::from_le_bytes(word))
-        }
-
-        #[doc = concat!("The little-endian `", stringify!($int), "` at `at`, of bytes known to hold it. Panics when fewer than ", stringify!($len), " bytes start there.")]
-        #[inline]
-        #[track_caller]
-        pub fn $int(bytes: &[u8], at: usize) -> $int {
-            let word = $get(bytes, at);
-            assert!(
-                word.is_some(),
-                concat!("a ", stringify!($len), "-byte read at {} of {} bytes"),
-                at,
-                bytes.len(),
-            );
-            word.unwrap_or_default()
-        }
-    )*};
+// Keep the public const API on Stage-0 without split_at_checked or first_chunk.
+#[inline]
+const fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    if at > bytes.len() || bytes.len() - at < N {
+        return None;
+    }
+    let mut value = [0; N];
+    let mut i = 0;
+    while i < N {
+        // i < N <= bytes.len() - at bounds both indices and the addition.
+        value[i] = bytes[at + i];
+        i += 1;
+    }
+    Some(value)
 }
 
-at!(u16 get_u16 2, u32 get_u32 4, u64 get_u64 8, u128 get_u128 16);
+#[inline]
+#[track_caller]
+fn required<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    let value = word::<N>(bytes, at);
+    assert!(value.is_some(), "a {}-byte read at {} of {} bytes", N, at, bytes.len());
+    value.unwrap_or([0; N])
+}
+
+/// The little-endian `u16` at `at`, or `None` when fewer than 2 bytes start there.
+#[inline]
+pub const fn get_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    match word::<2>(bytes, at) {
+        Some(value) => Some(u16::from_le_bytes(value)),
+        None => None,
+    }
+}
+
+/// The little-endian `u16` at `at`. Panics when fewer than 2 bytes start there.
+#[inline]
+#[track_caller]
+pub fn u16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(required::<2>(bytes, at))
+}
+
+/// The little-endian `u32` at `at`, or `None` when fewer than 4 bytes start there.
+#[inline]
+pub const fn get_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    match word::<4>(bytes, at) {
+        Some(value) => Some(u32::from_le_bytes(value)),
+        None => None,
+    }
+}
+
+/// The little-endian `u32` at `at`. Panics when fewer than 4 bytes start there.
+#[inline]
+#[track_caller]
+pub fn u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(required::<4>(bytes, at))
+}
+
+/// The little-endian `u64` at `at`, or `None` when fewer than 8 bytes start there.
+#[inline]
+pub const fn get_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    match word::<8>(bytes, at) {
+        Some(value) => Some(u64::from_le_bytes(value)),
+        None => None,
+    }
+}
+
+/// The little-endian `u64` at `at`. Panics when fewer than 8 bytes start there.
+#[inline]
+#[track_caller]
+pub fn u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(required::<8>(bytes, at))
+}
+
+/// The little-endian `u128` at `at`, or `None` when fewer than 16 bytes start there.
+#[inline]
+pub const fn get_u128(bytes: &[u8], at: usize) -> Option<u128> {
+    match word::<16>(bytes, at) {
+        Some(value) => Some(u128::from_le_bytes(value)),
+        None => None,
+    }
+}
+
+/// The little-endian `u128` at `at`. Panics when fewer than 16 bytes start there.
+#[inline]
+#[track_caller]
+pub fn u128(bytes: &[u8], at: usize) -> u128 {
+    u128::from_le_bytes(required::<16>(bytes, at))
+}
 
 #[cfg(test)]
 mod tests {

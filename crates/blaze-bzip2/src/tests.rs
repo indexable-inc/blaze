@@ -19,7 +19,7 @@
 use core::fmt;
 use std::vec::Vec as StdVec;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::{
@@ -81,9 +81,10 @@ fn decode_with(
     splits: &[usize],
     room: usize,
     plant: impl Planted<Bzip2Plant>,
-) -> Result<Vec<u8, Alloc<'static>>, Bzip2Error> {
+) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>)>, Bzip2Error> {
     let mut decoder = PlantedDecoder::new_planted(DecoderOpts { alloc: heap(), limits }, plant);
-    let mut out = Vec::new_in(heap());
+    let storage = heap();
+    let mut out = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(storage));
     let mut piece = std::vec![0u8; room.max(1)];
     let mut at = 0usize;
     let mut k = 0usize;
@@ -103,7 +104,9 @@ fn decode_with(
         }
         assert!(step.consumed > 0 || step.produced > 0 || end == at, "a step made no progress");
         at += step.consumed;
-        out.extend_from_slice(&piece[..step.produced]);
+        with alloc = storage {
+            out.extend_from_slice(&piece[..step.produced]);
+        }
         if step.status != Status::OutputFull && at >= stream.len() {
             break;
         }
@@ -236,7 +239,7 @@ fn every_end_marker_and_crc_bit_is_checked_after_a_stream() {
         let byte = start + 4 + bit / 8;
         let mask = 0x80u8 >> (bit % 8);
         both[byte] ^= mask;
-        let error = decode_with(&both, LOOSE, &[1], 1, NoPlant).expect_err("damaged trailer");
+        let Err(error) = decode_with(&both, LOOSE, &[1], 1, NoPlant) else { panic!("damaged trailer") };
         assert_eq!(error.at.stream, 1);
         if bit < 48 {
             assert_eq!(error.why, Why::BlockMagic { got: crate::decode::END_MAGIC ^ (1u64 << (47 - bit)) });
@@ -655,7 +658,7 @@ fn block_budget_includes_zero_count_bytes() {
     // Eight output bytes require ten BWT entries, including two zero counts.
     for most_out in [0u64, 7, 8, u64::MAX] {
         let limits = Limits { most_level: 9, most_out };
-        let got = why_of(decode_with(&stream, limits, &[1], 1, NoPlant));
+        let got = decode_with(&stream, limits, &[1], 1, NoPlant).map(|out| out.len()).map_err(|e| e.why);
         if most_out < 8 {
             assert_eq!(got, Err(Why::OutputOver { most: most_out }));
         } else {
@@ -676,7 +679,7 @@ fn split_fields_report_their_first_bit() {
     ] {
         let stream = encode(b"a", 1, 6, 0, fault);
         let whole = decode(&stream).expect_err("bad field");
-        let split = decode_with(&stream, LOOSE, &[1], 1, NoPlant).expect_err("bad split field");
+        let Err(split) = decode_with(&stream, LOOSE, &[1], 1, NoPlant) else { panic!("bad split field") };
         assert_eq!(whole, split);
         assert_eq!(whole.at.bit, bit);
     }

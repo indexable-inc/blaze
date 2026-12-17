@@ -8,7 +8,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::Vec as OwnVec;
+use blaze_own::{Erased, LinearGuard, cap::Vec, replace_linear, swap_linear};
 
 use crate::{
     AlgebraError, ExprGraph, ExprId, Op, VarId, canonical_f64_bits, det_tanh, u32_to_usize,
@@ -150,27 +150,46 @@ pub struct SimplifyStats {
 
 /// Minimal zero-dep e-graph over an explicit allocator `A` with O(1) SwissTable hashconsing.
 pub struct EGraph<A: Allocator + Copy> {
-    parent: OwnVec<u32, A>,
-    classes: OwnVec<OwnVec<ENode, A>, A>,
+    parent: Vec<u32>,
+    classes: Vec<Vec<ENode>>,
     /// Canonical e-node -> canonical e-class hashcons table (O(1) lookup & O(E) congruence closure).
     hashcons: Map<ENode, EClassId, FixedState, A>,
     /// Canonical constant value per e-class (if any e-node in the class is `Const`).
-    const_val: OwnVec<Option<f64>, A>,
+    const_val: Vec<Option<f64>>,
     total_enodes: usize,
     alloc: A,
+}
+
+impl<A: Allocator + Copy> Drop for EGraph<A> {
+    fn drop(&mut self) {
+        let storage = &self.alloc;
+        // Keep the other buffers and unvisited classes guarded if deallocation unwinds.
+        let _constants = LinearGuard::new(replace_linear(&mut self.const_val, Vec::new()), |v| {
+            v.drop_with_fn(storage, drop);
+        });
+        let _parents = LinearGuard::new(replace_linear(&mut self.parent, Vec::new()), |v| {
+            v.drop_with_fn(storage, drop);
+        });
+        let mut classes = LinearGuard::new(replace_linear(&mut self.classes, Vec::new()), |v| {
+            v.drop_with_fn(storage, |nodes| nodes.drop_with_fn(storage, drop));
+        });
+        while let Some(nodes) = classes.pop() {
+            nodes.drop_with_fn(storage, drop);
+        }
+    }
 }
 
 impl<A: Allocator + Copy> EGraph<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
-            parent: OwnVec::new_in(alloc),
-            classes: OwnVec::new_in(alloc),
+            parent: Vec::new(),
+            classes: Vec::new(),
             hashcons: Map::new(MapOpts {
                 hasher: FixedState,
                 alloc: alloc,
                 capacity: None,
             }),
-            const_val: OwnVec::new_in(alloc),
+            const_val: Vec::new(),
             total_enodes: 0,
             alloc,
         }
@@ -178,7 +197,7 @@ impl<A: Allocator + Copy> EGraph<A> {
 
     #[inline]
     fn class_nodes(&self, id: EClassId) -> &[ENode] {
-        self.classes.get(u32_to_usize(id.0)).map(OwnVec::as_slice).unwrap_or(&[])
+        self.classes.get(u32_to_usize(id.0)).map(Vec::as_slice).unwrap_or(&[])
     }
 
     #[inline]
@@ -259,12 +278,16 @@ impl<A: Allocator + Copy> EGraph<A> {
         if cid.0 == u32::MAX {
             return cid;
         }
-        self.parent.push(cid.0);
-        let mut list = OwnVec::new_in(self.alloc);
-        list.push(canon);
-        self.classes.push(list);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            let mut list = crate::scratch(self.alloc);
+            list.push(canon);
+            self.classes.reserve(1);
+            self.parent.push(cid.0);
+            self.classes.push(LinearGuard::dismiss(list));
+            self.const_val.push(canon.as_const());
+        }
         self.hashcons.insert(canon, cid);
-        self.const_val.push(canon.as_const());
         self.total_enodes += 1;
         cid
     }
@@ -300,9 +323,11 @@ impl<A: Allocator + Copy> EGraph<A> {
         // Keep the minimum representative but move only the smaller node list.
         // Hashconsing already guarantees unique raw nodes across classes.
         if dst.len() < src.len() {
-            core::mem::swap(dst, src);
+            swap_linear(dst, src);
         }
-        dst.append(src);
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() { dst.extend_from_slice(src.as_slice()) };
+        src.clear();
         true
     }
 
@@ -322,14 +347,15 @@ impl<A: Allocator + Copy> EGraph<A> {
                 self.find_mut(EClassId(usize_to_u32(cid)));
             }
             self.hashcons.clear();
-            let mut merges: OwnVec<(EClassId, EClassId), A> = OwnVec::new_in(self.alloc);
+            let storage = Erased::new(self.alloc);
+            let mut merges = crate::scratch(self.alloc);
 
             for cid in 0..nclasses {
                 if !self.is_canonical_cid(cid) {
                     continue;
                 }
                 let root = EClassId(usize_to_u32(cid));
-                let mut dedup = OwnVec::new_in(self.alloc);
+                let mut dedup = crate::scratch(self.alloc);
                 let len = self.class_len(root);
                 for i in 0..len {
                     let Some(raw) = self.class_node(root, i) else {
@@ -339,15 +365,15 @@ impl<A: Allocator + Copy> EGraph<A> {
                     if let Some(&prev) = self.hashcons.get(&c) {
                         let prev_root = self.find(prev);
                         if prev_root != root {
-                            merges.push((prev_root, root));
+                            with alloc = storage.handle() { merges.push((prev_root, root)) };
                         }
                     } else {
                         self.hashcons.insert(c, root);
-                        dedup.push(c);
+                        with alloc = storage.handle() { dedup.push(c) };
                     }
                 }
                 if let Some(slot) = self.classes.get_mut(cid) {
-                    *slot = dedup;
+                    swap_linear(slot, &mut *dedup);
                 }
             }
             for &(a, b) in merges.iter() {
@@ -368,6 +394,16 @@ impl<A: Allocator + Copy> EGraph<A> {
         self.const_val.get(u32_to_usize(r.0)).copied().flatten()
     }
 
+    // A candidate can add several nodes. Stop before each insertion at the cap
+    // so completed rewrites still get merged.
+    fn add_bounded(&mut self, node: ENode, limit: usize) -> Option<EClassId> {
+        (self.total_enodes < limit).then(|| self.add(node))
+    }
+
+    fn add_const_bounded(&mut self, value: f64, limit: usize) -> Option<EClassId> {
+        self.add_bounded(ENode::Const(canonical_f64_bits(value)), limit)
+    }
+
     /// Run one equality-saturation rewrite pass over all live e-classes.
     fn saturate_once(
         &mut self,
@@ -377,21 +413,15 @@ impl<A: Allocator + Copy> EGraph<A> {
         let SimplifyOpts { max_enodes, mode, cost_model, .. } = opts;
         let fast = mode == RewriteMode::FastMath;
         let fuse_fma = fast && matches!(cost_model, CostModel::CpuFma | CostModel::GpuTranscendental);
-        let mut pending_unions: OwnVec<(EClassId, EClassId), A> = OwnVec::new_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        let mut pending_unions = crate::scratch(self.alloc);
+        let mut queue = |from, to| {
+            with alloc = storage.handle() { pending_unions.push((from, to)) };
+        };
         let nclasses = self.classes.len();
 
         budget.charge(nclasses)?;
         'classes: for cid in 0..nclasses {
-            // One candidate can introduce several nodes. Stop before each insertion
-            // at the cap and still commit all previously completed rewrites.
-            macro_rules! add {
-                ($node:expr) => {{
-                    if self.total_enodes >= max_enodes {
-                        break 'classes;
-                    }
-                    self.add($node)
-                }};
-            }
             if self.total_enodes >= max_enodes {
                 break;
             }
@@ -410,8 +440,10 @@ impl<A: Allocator + Copy> EGraph<A> {
                 match node {
                     ENode::Neg(a) => {
                         if let Some(ca) = self.const_of(a) {
-                            let c = add!(ENode::Const(canonical_f64_bits(-ca)));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(-ca, max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                         // -(-x) = x (IEEE-754 bit-exact)
                         let ra = self.find(a);
@@ -419,33 +451,39 @@ impl<A: Allocator + Copy> EGraph<A> {
                         for j in 0..alen {
                             budget.charge(1)?;
                             if let Some(ENode::Neg(x)) = self.class_node(ra, j) {
-                                pending_unions.push((me, x));
+                                queue(me, x);
                             }
                         }
                     }
                     ENode::Add(a, b) => {
                         if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
-                            let c = add!(ENode::Const(canonical_f64_bits(ca + cb)));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(ca + cb, max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                         // Commutativity: a + b = b + a (IEEE-754 exact for non-NaN payloads)
                         if a != b {
-                            let comm = add!(ENode::Add(b, a));
-                            pending_unions.push((me, comm));
+                            let Some(comm) = self.add_bounded(ENode::Add(b, a), max_enodes) else { break 'classes };
+                            queue(me, comm);
                         }
                         if fast {
                             // x + 0 = x, 0 + x = x (not IEEE-exact for -0.0)
                             if self.is_const(b, 0.0) {
-                                pending_unions.push((me, a));
+                                queue(me, a);
                             }
                             if self.is_const(a, 0.0) {
-                                pending_unions.push((me, b));
+                                queue(me, b);
                             }
                             // x + x = 2 * x
                             if self.find(a) == self.find(b) {
-                                let two = add!(ENode::Const(canonical_f64_bits(2.0)));
-                                let mul = add!(ENode::Mul(two, a));
-                                pending_unions.push((me, mul));
+                                let Some(two) = self.add_const_bounded(2.0, max_enodes) else {
+                                    break 'classes;
+                                };
+                                let Some(mul) = self.add_bounded(ENode::Mul(two, a), max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, mul);
                             }
                             // x + (-x) = 0
                             let rb = self.find(b);
@@ -454,8 +492,10 @@ impl<A: Allocator + Copy> EGraph<A> {
                                 budget.charge(1)?;
                                 if let Some(ENode::Neg(x)) = self.class_node(rb, j) {
                                     if self.find(x) == self.find(a) {
-                                        let z = add!(ENode::Const(canonical_f64_bits(0.0)));
-                                        pending_unions.push((me, z));
+                                        let Some(z) = self.add_const_bounded(0.0, max_enodes) else {
+                                            break 'classes;
+                                        };
+                                        queue(me, z);
                                     }
                                 }
                             }
@@ -491,8 +531,10 @@ impl<A: Allocator + Copy> EGraph<A> {
                                     | ENode::Fma(..) => None,
                                 };
                                 if let Some((x, y)) = fma_mul {
-                                    let f = add!(ENode::Fma(x, y, b));
-                                    pending_unions.push((me, f));
+                                    let Some(f) = self.add_bounded(ENode::Fma(x, y, b), max_enodes) else {
+                                        break 'classes;
+                                    };
+                                    queue(me, f);
                                 }
                                 for bi in 0..blen {
                                     budget.charge(1)?;
@@ -501,24 +543,32 @@ impl<A: Allocator + Copy> EGraph<A> {
                                     };
                                     if let (ENode::Mul(k1, x), ENode::Mul(k2, y)) = (an, bn) {
                                         if self.find(k1) == self.find(k2) {
-                                            let sum = add!(ENode::Add(x, y));
-                                            let fac = add!(ENode::Mul(k1, sum));
-                                            pending_unions.push((me, fac));
+                                            let Some(sum) = self.add_bounded(ENode::Add(x, y), max_enodes) else {
+                                                break 'classes;
+                                            };
+                                            let Some(fac) = self.add_bounded(ENode::Mul(k1, sum), max_enodes) else {
+                                                break 'classes;
+                                            };
+                                            queue(me, fac);
                                         }
                                         if self.find(k1) == self.find(x)
                                             && self.find(k2) == self.find(y)
                                             && self.is_sin_cos_pair(k1, k2, budget)?
                                         {
-                                            let one = add!(ENode::Const(canonical_f64_bits(1.0)));
-                                            pending_unions.push((me, one));
+                                            let Some(one) = self.add_const_bounded(1.0, max_enodes) else {
+                                                break 'classes;
+                                            };
+                                            queue(me, one);
                                         }
                                     } else if let (ENode::Pow(p1, e1), ENode::Pow(p2, e2)) = (an, bn) {
                                         let is_pythag = self.is_const(e1, 2.0)
                                             && self.is_const(e2, 2.0)
                                             && self.is_sin_cos_pair(p1, p2, budget)?;
                                         if is_pythag {
-                                            let one = add!(ENode::Const(canonical_f64_bits(1.0)));
-                                            pending_unions.push((me, one));
+                                            let Some(one) = self.add_const_bounded(1.0, max_enodes) else {
+                                                break 'classes;
+                                            };
+                                            queue(me, one);
                                         }
                                     }
                                 }
@@ -527,29 +577,37 @@ impl<A: Allocator + Copy> EGraph<A> {
                             for ai in 0..alen {
                                 budget.charge(1)?;
                                 if let Some(ENode::Add(x, y)) = self.class_node(ra, ai) {
-                                    let yz = add!(ENode::Add(y, b));
-                                    let assoc = add!(ENode::Add(x, yz));
-                                    pending_unions.push((me, assoc));
+                                    let Some(yz) = self.add_bounded(ENode::Add(y, b), max_enodes) else {
+                                        break 'classes;
+                                    };
+                                    let Some(assoc) = self.add_bounded(ENode::Add(x, yz), max_enodes) else {
+                                        break 'classes;
+                                    };
+                                    queue(me, assoc);
                                 }
                             }
                         }
                     }
                     ENode::Sub(a, b) => {
                         if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
-                            let c = add!(ENode::Const(canonical_f64_bits(ca - cb)));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(ca - cb, max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                         if fast {
                             if self.find(a) == self.find(b) {
-                                let z = add!(ENode::Const(canonical_f64_bits(0.0)));
-                                pending_unions.push((me, z));
+                                let Some(z) = self.add_const_bounded(0.0, max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, z);
                             }
                             if self.is_const(b, 0.0) {
-                                pending_unions.push((me, a));
+                                queue(me, a);
                             }
                             if self.is_const(a, 0.0) {
-                                let nb = add!(ENode::Neg(b));
-                                pending_unions.push((me, nb));
+                                let Some(nb) = self.add_bounded(ENode::Neg(b), max_enodes) else { break 'classes };
+                                queue(me, nb);
                             }
                             // Factoring: (k * x) - (k * y) = k * (x - y)
                             // FMA fusion: (x * y) - b = fma(x, y, -b)
@@ -561,17 +619,25 @@ impl<A: Allocator + Copy> EGraph<A> {
                                 budget.charge(1)?;
                                 if let Some(ENode::Mul(k1, x)) = self.class_node(ra, ai) {
                                     if fuse_fma {
-                                        let nb = add!(ENode::Neg(b));
-                                        let f = add!(ENode::Fma(k1, x, nb));
-                                        pending_unions.push((me, f));
+                                        let Some(nb) = self.add_bounded(ENode::Neg(b), max_enodes) else {
+                                            break 'classes;
+                                        };
+                                        let Some(f) = self.add_bounded(ENode::Fma(k1, x, nb), max_enodes) else {
+                                            break 'classes;
+                                        };
+                                        queue(me, f);
                                     }
                                     for bi in 0..blen {
                                         budget.charge(1)?;
                                         if let Some(ENode::Mul(k2, y)) = self.class_node(rb, bi) {
                                             if self.find(k1) == self.find(k2) {
-                                                let diff_xy = add!(ENode::Sub(x, y));
-                                                let fac = add!(ENode::Mul(k1, diff_xy));
-                                                pending_unions.push((me, fac));
+                                                let Some(diff_xy) = self.add_bounded(ENode::Sub(x, y), max_enodes) else {
+                                                    break 'classes;
+                                                };
+                                                let Some(fac) = self.add_bounded(ENode::Mul(k1, diff_xy), max_enodes) else {
+                                                    break 'classes;
+                                                };
+                                                queue(me, fac);
                                             }
                                         }
                                     }
@@ -581,23 +647,27 @@ impl<A: Allocator + Copy> EGraph<A> {
                     }
                     ENode::Mul(a, b) => {
                         if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
-                            let c = add!(ENode::Const(canonical_f64_bits(ca * cb)));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(ca * cb, max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                         if self.is_const(a, 1.0) {
-                            pending_unions.push((me, b));
+                            queue(me, b);
                         }
                         if self.is_const(b, 1.0) {
-                            pending_unions.push((me, a));
+                            queue(me, a);
                         }
                         if a != b {
-                            let comm = add!(ENode::Mul(b, a));
-                            pending_unions.push((me, comm));
+                            let Some(comm) = self.add_bounded(ENode::Mul(b, a), max_enodes) else { break 'classes };
+                            queue(me, comm);
                         }
                         if fast {
                             if self.is_const(a, 0.0) || self.is_const(b, 0.0) {
-                                let z = add!(ENode::Const(canonical_f64_bits(0.0)));
-                                pending_unions.push((me, z));
+                                let Some(z) = self.add_const_bounded(0.0, max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, z);
                             }
                             // sqrt(x) * sqrt(x) = x
                             let ra = self.find(a);
@@ -606,7 +676,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                                 for ai in 0..alen {
                                     budget.charge(1)?;
                                     if let Some(ENode::Sqrt(x)) = self.class_node(ra, ai) {
-                                        pending_unions.push((me, x));
+                                        queue(me, x);
                                     }
                                 }
                             }
@@ -615,9 +685,13 @@ impl<A: Allocator + Copy> EGraph<A> {
                             for ai in 0..alen {
                                 budget.charge(1)?;
                                 if let Some(ENode::Mul(x, y)) = self.class_node(ra, ai) {
-                                    let yz = add!(ENode::Mul(y, b));
-                                    let assoc = add!(ENode::Mul(x, yz));
-                                    pending_unions.push((me, assoc));
+                                    let Some(yz) = self.add_bounded(ENode::Mul(y, b), max_enodes) else {
+                                        break 'classes;
+                                    };
+                                    let Some(assoc) = self.add_bounded(ENode::Mul(x, yz), max_enodes) else {
+                                        break 'classes;
+                                    };
+                                    queue(me, assoc);
                                 }
                             }
                         }
@@ -625,21 +699,27 @@ impl<A: Allocator + Copy> EGraph<A> {
                     ENode::Div(a, b) => {
                         if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
                             if cb != 0.0 {
-                                let c = add!(ENode::Const(canonical_f64_bits(ca / cb)));
-                                pending_unions.push((me, c));
+                                let Some(c) = self.add_const_bounded(ca / cb, max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, c);
                             }
                         }
                         if self.is_const(b, 1.0) {
-                            pending_unions.push((me, a));
+                            queue(me, a);
                         }
                         if fast {
                             if self.is_const(a, 0.0) {
-                                let z = add!(ENode::Const(canonical_f64_bits(0.0)));
-                                pending_unions.push((me, z));
+                                let Some(z) = self.add_const_bounded(0.0, max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, z);
                             }
                             if self.find(a) == self.find(b) {
-                                let one = add!(ENode::Const(canonical_f64_bits(1.0)));
-                                pending_unions.push((me, one));
+                                let Some(one) = self.add_const_bounded(1.0, max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, one);
                             }
                             // (x * y) / y = x
                             let ra = self.find(a);
@@ -649,9 +729,9 @@ impl<A: Allocator + Copy> EGraph<A> {
                                 budget.charge(1)?;
                                 if let Some(ENode::Mul(x, y)) = self.class_node(ra, ai) {
                                     if self.find(y) == rb {
-                                        pending_unions.push((me, x));
+                                        queue(me, x);
                                     } else if self.find(x) == rb {
-                                        pending_unions.push((me, y));
+                                        queue(me, y);
                                     }
                                 }
                             }
@@ -659,26 +739,32 @@ impl<A: Allocator + Copy> EGraph<A> {
                     }
                     ENode::Pow(a, b) => {
                         if self.is_const(b, 1.0) {
-                            pending_unions.push((me, a));
+                            queue(me, a);
                         }
                         if self.is_const(b, 2.0) {
-                            let sq = add!(ENode::Mul(a, a));
-                            pending_unions.push((me, sq));
+                            let Some(sq) = self.add_bounded(ENode::Mul(a, a), max_enodes) else { break 'classes };
+                            queue(me, sq);
                         }
                         if fast && self.is_const(b, 0.0) {
-                            let one = add!(ENode::Const(canonical_f64_bits(1.0)));
-                            pending_unions.push((me, one));
+                            let Some(one) = self.add_const_bounded(1.0, max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, one);
                         }
                         if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
-                            let c = add!(ENode::Const(canonical_f64_bits(blaze_math::pow(ca, cb))));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(blaze_math::pow(ca, cb), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                     }
                     ENode::Ln(a) => {
                         if let Some(ca) = self.const_of(a) {
                             if ca > 0.0 {
-                                let c = add!(ENode::Const(canonical_f64_bits(blaze_math::ln(ca))));
-                                pending_unions.push((me, c));
+                                let Some(c) = self.add_const_bounded(blaze_math::ln(ca), max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, c);
                             }
                         }
                         if fast {
@@ -688,15 +774,17 @@ impl<A: Allocator + Copy> EGraph<A> {
                             for ai in 0..alen {
                                 budget.charge(1)?;
                                 if let Some(ENode::Exp(x)) = self.class_node(ra, ai) {
-                                    pending_unions.push((me, x));
+                                    queue(me, x);
                                 }
                             }
                         }
                     }
                     ENode::Exp(a) => {
                         if let Some(ca) = self.const_of(a) {
-                            let c = add!(ENode::Const(canonical_f64_bits(blaze_math::exp(ca))));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(blaze_math::exp(ca), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                         if fast {
                             // exp(ln(x)) = x
@@ -705,62 +793,76 @@ impl<A: Allocator + Copy> EGraph<A> {
                             for ai in 0..alen {
                                 budget.charge(1)?;
                                 if let Some(ENode::Ln(x)) = self.class_node(ra, ai) {
-                                    pending_unions.push((me, x));
+                                    queue(me, x);
                                 }
                             }
                         }
                     }
                     ENode::Sin(a) => {
                         if let Some(ca) = self.const_of(a) {
-                            let c = add!(ENode::Const(canonical_f64_bits(blaze_math::sin(ca))));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(blaze_math::sin(ca), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                     }
                     ENode::Cos(a) => {
                         if let Some(ca) = self.const_of(a) {
-                            let c = add!(ENode::Const(canonical_f64_bits(blaze_math::cos(ca))));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(blaze_math::cos(ca), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                     }
                     ENode::Tan(a) => {
                         if let Some(ca) = self.const_of(a) {
-                            let c = add!(ENode::Const(canonical_f64_bits(blaze_math::tan(ca))));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(blaze_math::tan(ca), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                     }
                     ENode::Sqrt(a) => {
                         if let Some(ca) = self.const_of(a) {
                             if ca >= 0.0 {
-                                let c = add!(ENode::Const(canonical_f64_bits(blaze_math::sqrt(ca))));
-                                pending_unions.push((me, c));
+                                let Some(c) = self.add_const_bounded(blaze_math::sqrt(ca), max_enodes) else {
+                                    break 'classes;
+                                };
+                                queue(me, c);
                             }
                         }
                     }
                     ENode::Tanh(a) => {
                         if let Some(ca) = self.const_of(a) {
-                            let c = add!(ENode::Const(canonical_f64_bits(det_tanh(ca))));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(det_tanh(ca), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                     }
                     ENode::Abs(a) => {
                         if let Some(ca) = self.const_of(a) {
-                            let c = add!(ENode::Const(canonical_f64_bits(blaze_math::abs(ca))));
-                            pending_unions.push((me, c));
+                            let Some(c) = self.add_const_bounded(blaze_math::abs(ca), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, c);
                         }
                     }
                     ENode::Select(c, t, e) => {
                         if self.find(t) == self.find(e) {
-                            pending_unions.push((me, t));
+                            queue(me, t);
                         } else if let Some(cv) = self.const_of(c) {
-                            pending_unions.push((me, if cv > 0.0 { t } else { e }));
+                            queue(me, if cv > 0.0 { t } else { e });
                         }
                     }
                     ENode::Fma(a, b, c) => {
                         if let (Some(ca), Some(cb), Some(cc)) =
                             (self.const_of(a), self.const_of(b), self.const_of(c))
                         {
-                            let v = add!(ENode::Const(canonical_f64_bits(blaze_math::mul_add(ca, cb, cc))));
-                            pending_unions.push((me, v));
+                            let Some(v) = self.add_const_bounded(blaze_math::mul_add(ca, cb, cc), max_enodes) else {
+                                break 'classes;
+                            };
+                            queue(me, v);
                         }
                     }
                     ENode::Const(_) | ENode::Var(_) => {}
@@ -802,11 +904,10 @@ impl<A: Allocator + Copy> EGraph<A> {
     }
 
     /// Compute minimum tree-cost e-node for every live e-class via Bellman-Ford relaxation.
-    fn compute_best(&self, model: CostModel) -> Result<OwnVec<Option<ENode>, A>, AlgebraError> {
+    fn compute_best(&self, model: CostModel, best: &mut [Option<ENode>]) -> Result<(), AlgebraError> {
         let n = self.classes.len();
         let inf = u32::MAX / 4;
         let mut costs = crate::filled_table(n, inf, self.alloc)?;
-        let mut best = crate::filled_table(n, None, self.alloc)?;
         let cost_of = |costs: &[u32], id: EClassId| -> u32 {
             costs.get(u32_to_usize(self.find(id).0)).copied().unwrap_or(inf)
         };
@@ -819,7 +920,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                 if !self.is_canonical_cid(cid) {
                     continue;
                 }
-                let class_slice = self.classes.get(cid).map(OwnVec::as_slice).unwrap_or(&[]);
+                let class_slice = self.classes.get(cid).map(Vec::as_slice).unwrap_or(&[]);
                 for &node in class_slice.iter() {
                     let c = node.op_cost(model).saturating_add(match node {
                         ENode::Const(_) | ENode::Var(_) => 0,
@@ -854,7 +955,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                 }
             }
         }
-        Ok(best)
+        Ok(())
     }
 
     fn extract_into(
@@ -869,9 +970,10 @@ impl<A: Allocator + Copy> EGraph<A> {
             Build { idx: usize, node: ENode },
         }
 
-        let mut frames: OwnVec<Frame, A> = OwnVec::new_in(self.alloc);
-        let mut vals: OwnVec<ExprId, A> = OwnVec::new_in(self.alloc);
-        frames.push(Frame::Enter(root));
+        let storage = Erased::new(self.alloc);
+        let mut frames = crate::scratch(self.alloc);
+        let mut vals = crate::scratch(self.alloc);
+        with alloc = storage.handle() { frames.push(Frame::Enter(root)) };
 
         while let Some(frame) = frames.pop() {
             match frame {
@@ -879,7 +981,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     let r = self.find(id);
                     let idx = u32_to_usize(r.0);
                     if let Some(hit) = memo.get(idx).copied().flatten() {
-                        vals.push(hit);
+                        with alloc = storage.handle() { vals.push(hit) };
                         continue;
                     }
                     // Positive node costs strictly decrease along every selected edge.
@@ -891,14 +993,14 @@ impl<A: Allocator + Copy> EGraph<A> {
                             if let Some(slot) = memo.get_mut(idx) {
                                 *slot = Some(eid);
                             }
-                            vals.push(eid);
+                            with alloc = storage.handle() { vals.push(eid) };
                         }
                         ENode::Var(v) => {
                             let eid = g.intern(Op::Var(v));
                             if let Some(slot) = memo.get_mut(idx) {
                                 *slot = Some(eid);
                             }
-                            vals.push(eid);
+                            with alloc = storage.handle() { vals.push(eid) };
                         }
                         ENode::Neg(a)
                         | ENode::Sin(a)
@@ -909,23 +1011,29 @@ impl<A: Allocator + Copy> EGraph<A> {
                         | ENode::Sqrt(a)
                         | ENode::Tanh(a)
                         | ENode::Abs(a) => {
-                            frames.push(Frame::Build { idx, node });
-                            frames.push(Frame::Enter(a));
+                            with alloc = storage.handle() {
+                                frames.push(Frame::Build { idx, node });
+                                frames.push(Frame::Enter(a));
+                            }
                         }
                         ENode::Add(a, b)
                         | ENode::Sub(a, b)
                         | ENode::Mul(a, b)
                         | ENode::Div(a, b)
                         | ENode::Pow(a, b) => {
-                            frames.push(Frame::Build { idx, node });
-                            frames.push(Frame::Enter(b));
-                            frames.push(Frame::Enter(a));
+                            with alloc = storage.handle() {
+                                frames.push(Frame::Build { idx, node });
+                                frames.push(Frame::Enter(b));
+                                frames.push(Frame::Enter(a));
+                            }
                         }
                         ENode::Select(a, b, c) | ENode::Fma(a, b, c) => {
-                            frames.push(Frame::Build { idx, node });
-                            frames.push(Frame::Enter(c));
-                            frames.push(Frame::Enter(b));
-                            frames.push(Frame::Enter(a));
+                            with alloc = storage.handle() {
+                                frames.push(Frame::Build { idx, node });
+                                frames.push(Frame::Enter(c));
+                                frames.push(Frame::Enter(b));
+                                frames.push(Frame::Enter(a));
+                            }
                         }
                     }
                 }
@@ -1010,7 +1118,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     if let Some(slot) = memo.get_mut(idx) {
                         *slot = Some(eid);
                     }
-                    vals.push(eid);
+                    with alloc = storage.handle() { vals.push(eid) };
                 }
             }
         }
@@ -1030,13 +1138,14 @@ pub fn expr_cost_with<A: Allocator + Copy>(
     model: CostModel,
 ) -> Result<u32, AlgebraError> {
     let n = g.root_len(root)?;
-    let mut memo: OwnVec<Option<u32>, A> = crate::filled_table(n, None, g.alloc())?;
+    let mut memo = crate::filled_table(n, None, g.alloc())?;
     let dummy = EClassId(0);
     let get_c = |memo: &[Option<u32>], e: ExprId| -> u32 {
         memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(0)
     };
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, false));
+    let storage = Erased::new(g.alloc());
+    let mut stack = crate::scratch(g.alloc());
+    with alloc = storage.handle() { stack.push((root, false)) };
     while let Some((id, ready)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if memo.get(idx).copied().flatten().is_some() {
@@ -1055,8 +1164,10 @@ pub fn expr_cost_with<A: Allocator + Copy>(
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
                 | Op::Abs(a) => {
-                    stack.push((id, true));
-                    stack.push((a, false));
+                    with alloc = storage.handle() {
+                        stack.push((id, true));
+                        stack.push((a, false));
+                    }
                     continue;
                 }
                 Op::Add(a, b)
@@ -1064,16 +1175,20 @@ pub fn expr_cost_with<A: Allocator + Copy>(
                 | Op::Mul(a, b)
                 | Op::Div(a, b)
                 | Op::Pow(a, b) => {
-                    stack.push((id, true));
-                    stack.push((b, false));
-                    stack.push((a, false));
+                    with alloc = storage.handle() {
+                        stack.push((id, true));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                    }
                     continue;
                 }
                 Op::Select(c, t, e) | Op::Fma(c, t, e) => {
-                    stack.push((id, true));
-                    stack.push((e, false));
-                    stack.push((t, false));
-                    stack.push((c, false));
+                    with alloc = storage.handle() {
+                        stack.push((id, true));
+                        stack.push((e, false));
+                        stack.push((t, false));
+                        stack.push((c, false));
+                    }
                     continue;
                 }
             }
@@ -1132,13 +1247,14 @@ fn insert_expr<A: Allocator + Copy>(
     g: &ExprGraph<A>,
     root: ExprId,
     eg: &mut EGraph<A>,
-    memo: &mut OwnVec<Option<EClassId>, A>,
+    memo: &mut Vec<Option<EClassId>>,
 ) -> Result<EClassId, AlgebraError> {
     let get_cid = |memo: &[Option<EClassId>], e: ExprId| -> EClassId {
         memo.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(EClassId(0))
     };
-    let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
-    stack.push((root, false));
+    let storage = Erased::new(g.alloc());
+    let mut stack = crate::scratch(g.alloc());
+    with alloc = storage.handle() { stack.push((root, false)) };
     while let Some((id, ready)) = stack.pop() {
         let idx = u32_to_usize(id.0);
         if memo.get(idx).copied().flatten().is_some() {
@@ -1157,8 +1273,10 @@ fn insert_expr<A: Allocator + Copy>(
                 | Op::Sqrt(a)
                 | Op::Tanh(a)
                 | Op::Abs(a) => {
-                    stack.push((id, true));
-                    stack.push((a, false));
+                    with alloc = storage.handle() {
+                        stack.push((id, true));
+                        stack.push((a, false));
+                    }
                     continue;
                 }
                 Op::Add(a, b)
@@ -1166,16 +1284,20 @@ fn insert_expr<A: Allocator + Copy>(
                 | Op::Mul(a, b)
                 | Op::Div(a, b)
                 | Op::Pow(a, b) => {
-                    stack.push((id, true));
-                    stack.push((b, false));
-                    stack.push((a, false));
+                    with alloc = storage.handle() {
+                        stack.push((id, true));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                    }
                     continue;
                 }
                 Op::Select(c, t, e) | Op::Fma(c, t, e) => {
-                    stack.push((id, true));
-                    stack.push((e, false));
-                    stack.push((t, false));
-                    stack.push((c, false));
+                    with alloc = storage.handle() {
+                        stack.push((id, true));
+                        stack.push((e, false));
+                        stack.push((t, false));
+                        stack.push((c, false));
+                    }
                     continue;
                 }
             }
@@ -1322,14 +1444,17 @@ impl<A: Allocator + Copy> EGraph<A> {
         pat: &[PatNode],
         pat_idx: usize,
         class_id: EClassId,
-        out: &mut OwnVec<Subst, A>,
+        out: &mut Vec<Subst>,
         budget: &mut RewriteBudget,
     ) -> Result<(), AlgebraError> {
-        let mut goal_pool: OwnVec<(usize, EClassId), A> = OwnVec::new_in(self.alloc);
-        let mut work: OwnVec<(Subst, usize), A> = OwnVec::new_in(self.alloc);
-        let mut scratch: OwnVec<(usize, EClassId), A> = OwnVec::new_in(self.alloc);
-        goal_pool.push((pat_idx, class_id));
-        work.push(([None; MAX_PAT_VARS], 1));
+        let storage = Erased::new(self.alloc);
+        let mut goal_pool = crate::scratch(self.alloc);
+        let mut work = crate::scratch(self.alloc);
+        let mut scratch = crate::scratch(self.alloc);
+        with alloc = storage.handle() {
+            goal_pool.push((pat_idx, class_id));
+            work.push(([None; MAX_PAT_VARS], 1));
+        }
 
         while let Some((cur_subst, n_goals)) = work.pop() {
             if out.len() >= MAX_MATCHES_PER_CLASS {
@@ -1337,7 +1462,7 @@ impl<A: Allocator + Copy> EGraph<A> {
             }
             budget.charge(1)?;
             if n_goals == 0 {
-                out.push(cur_subst);
+                with alloc = storage.handle() { out.push(cur_subst) };
                 continue;
             }
             let Some((p_idx, c_id)) = goal_pool.pop() else {
@@ -1359,7 +1484,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     };
                     match bound {
                         Some(prev) if self.find(prev) == cid => {
-                            work.push((cur_subst, rem));
+                            with alloc = storage.handle() { work.push((cur_subst, rem)) };
                         }
                         Some(_) => {
                             goal_pool.truncate(base);
@@ -1369,13 +1494,13 @@ impl<A: Allocator + Copy> EGraph<A> {
                             if let Some(slot) = next.get_mut(vi) {
                                 *slot = Some(cid);
                             }
-                            work.push((next, rem));
+                            with alloc = storage.handle() { work.push((next, rem)) };
                         }
                     }
                 }
                 PatNode::Const(bits) => {
                     if self.const_of(cid).map(canonical_f64_bits) == Some(bits) {
-                        work.push((cur_subst, rem));
+                        with alloc = storage.handle() { work.push((cur_subst, rem)) };
                     } else {
                         goal_pool.truncate(base);
                     }
@@ -1389,7 +1514,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     scratch.clear();
                     for j in 0..rem {
                         if let Some(&g) = goal_pool.get(base + j) {
-                            scratch.push(g);
+                            with alloc = storage.handle() { scratch.push(g) };
                         }
                     }
                     goal_pool.truncate(base);
@@ -1405,26 +1530,32 @@ impl<A: Allocator + Copy> EGraph<A> {
                             | (PatNode::Tanh(pa), ENode::Tanh(ea))
                             | (PatNode::Abs(pa), ENode::Abs(ea)) = (node_pat, enode) {
                             budget.charge(rem)?;
-                            goal_pool.extend_from_slice(scratch.as_slice());
-                            goal_pool.push((pa, ea));
-                            work.push((cur_subst, rem + 1));
+                            with alloc = storage.handle() {
+                                goal_pool.extend_from_slice(scratch.as_slice());
+                                goal_pool.push((pa, ea));
+                                work.push((cur_subst, rem + 1));
+                            }
                         } else if let (PatNode::Add(pa, pb), ENode::Add(ea, eb))
                             | (PatNode::Sub(pa, pb), ENode::Sub(ea, eb))
                             | (PatNode::Mul(pa, pb), ENode::Mul(ea, eb))
                             | (PatNode::Div(pa, pb), ENode::Div(ea, eb))
                             | (PatNode::Pow(pa, pb), ENode::Pow(ea, eb)) = (node_pat, enode) {
                             budget.charge(rem)?;
-                            goal_pool.extend_from_slice(scratch.as_slice());
-                            goal_pool.push((pb, eb));
-                            goal_pool.push((pa, ea));
-                            work.push((cur_subst, rem + 2));
+                            with alloc = storage.handle() {
+                                goal_pool.extend_from_slice(scratch.as_slice());
+                                goal_pool.push((pb, eb));
+                                goal_pool.push((pa, ea));
+                                work.push((cur_subst, rem + 2));
+                            }
                         } else if let (PatNode::Fma(pa, pb, pc), ENode::Fma(ea, eb, ec)) = (node_pat, enode) {
                             budget.charge(rem)?;
-                            goal_pool.extend_from_slice(scratch.as_slice());
-                            goal_pool.push((pc, ec));
-                            goal_pool.push((pb, eb));
-                            goal_pool.push((pa, ea));
-                            work.push((cur_subst, rem + 3));
+                            with alloc = storage.handle() {
+                                goal_pool.extend_from_slice(scratch.as_slice());
+                                goal_pool.push((pc, ec));
+                                goal_pool.push((pb, eb));
+                                goal_pool.push((pa, ea));
+                                work.push((cur_subst, rem + 3));
+                            }
                         }
                     }
                 }
@@ -1442,17 +1573,18 @@ impl<A: Allocator + Copy> EGraph<A> {
         max_enodes: usize,
     ) -> Option<EClassId> {
         results.fill(None);
-        let mut stack: OwnVec<(usize, bool), A> = OwnVec::new_in(self.alloc);
-        stack.push((root, false));
+        let storage = Erased::new(self.alloc);
+        let mut stack = crate::scratch(self.alloc);
+        with alloc = storage.handle() { stack.push((root, false)) };
         while let Some((idx, ready)) = stack.pop() {
             if results.get(idx).copied().flatten().is_some() {
                 continue;
             }
             let &node = pat.get(idx)?;
             if !ready {
-                stack.push((idx, true));
+                with alloc = storage.handle() { stack.push((idx, true)) };
                 for child in node.children().into_iter().rev().flatten() {
-                    stack.push((child, false));
+                    with alloc = storage.handle() { stack.push((child, false)) };
                 }
                 continue;
             }
@@ -1513,7 +1645,8 @@ impl<A: Allocator + Copy> EGraph<A> {
         if rules.is_empty() || self.total_enodes >= max_enodes {
             return Ok(false);
         }
-        let mut pending: OwnVec<(EClassId, EClassId), A> = OwnVec::new_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        let mut pending = crate::scratch(self.alloc);
         let nclasses = self.classes.len();
         budget.charge(rules.len())?;
         for rule in rules {
@@ -1529,7 +1662,7 @@ impl<A: Allocator + Copy> EGraph<A> {
             let lhs_root = rule.lhs.len() - 1;
             let rhs_root = rule.rhs.len() - 1;
             let mut results = crate::filled_table(rule.rhs.len(), None, self.alloc)?;
-            let mut matches = OwnVec::new_in(self.alloc);
+            let mut matches = crate::scratch(self.alloc);
             budget.charge(nclasses)?;
             for cid in 0..nclasses {
                 if self.total_enodes >= max_enodes {
@@ -1549,7 +1682,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     if let Some(rhs_cid) = self.instantiate_pat(
                         rule.rhs, rhs_root, subst, results.as_mut_slice(), max_enodes,
                     ) {
-                        pending.push((me, rhs_cid));
+                        with alloc = storage.handle() { pending.push((me, rhs_cid)) };
                     }
                 }
             }
@@ -1632,7 +1765,8 @@ pub fn simplify_with_rules<A: Allocator + Copy>(
     let extracted = if invalid {
         root
     } else {
-        let best = eg.compute_best(opts.cost_model)?;
+        let mut best = crate::filled_table(eg.classes.len(), None, eg.alloc)?;
+        eg.compute_best(opts.cost_model, best.as_mut_slice())?;
         let mut extracted_ids = crate::filled_table(best.len(), None, g.alloc())?;
         eg.extract_into(root_cid, best.as_slice(), g, extracted_ids.as_mut_slice()).unwrap_or(root)
     };

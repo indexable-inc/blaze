@@ -93,6 +93,23 @@
         "crates/blaze-algebra/src/solve.rs",
         "crates/blaze-algebra/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H376",
+      "severity": "P2",
+      "summary": "Migrate private graph, polynomial and scratch storage to cap::Vec.",
+      "mechanism": "Guard scratch vectors and release graph and polynomial fields in Drop. Replace the e-graph add! macro and make allocation and conversion failures explicit.",
+      "files": [
+        "crates/blaze-algebra/src/diff.rs",
+        "crates/blaze-algebra/src/egraph.rs",
+        "crates/blaze-algebra/src/emit.rs",
+        "crates/blaze-algebra/src/interval.rs",
+        "crates/blaze-algebra/src/lib.rs",
+        "crates/blaze-algebra/src/poly.rs",
+        "crates/blaze-algebra/src/rules.rs",
+        "crates/blaze-algebra/src/solve.rs",
+        "crates/blaze-algebra/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -113,6 +130,7 @@
       "summary": "Static review found no listed Stage-0 incompatibilities. Reviewed NaN normalization, signed zeros, subnormal powers and division. Added inline rational cancellation, overflow and zero-divisor cases. No builds or tests run."
     },
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 Static review covered graph IDs, const evaluation, rational rounding, allocation bounds and invalid rewrite handling."
+    "H330 Static review covered graph IDs, const evaluation, rational rounding, allocation bounds and invalid rewrite handling.",
+    "H376 static review only. Public output types are unchanged. This crate has no blaze-std dependency."
   ]
 }

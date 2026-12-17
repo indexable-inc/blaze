@@ -226,52 +226,6 @@ pub(crate) fn encode_of(offset_value: u32) -> Option<(u8, u32, u32)> {
 }
 
 // ---------------------------------------------------------------------------
-// Reverse bitstream writer (RFC 8878 §4.1 / §4.2); reader lives in `blaze_own::RevBitCursor`.
-// ---------------------------------------------------------------------------
-
-/// Writes bits LSB-first in bulk 4-byte flushes and appends the RFC 8878 terminating `1` sentinel
-/// bit so that [`blaze_own::RevBitCursor`] pops fields in the exact reverse order they were written.
-pub(crate) struct BitWriter<A: Allocator> {
-    out: Vec<u8, A>,
-    buf: u64,
-    bits: u32,
-}
-
-impl<A: Allocator> BitWriter<A> {
-    pub(crate) fn try_with_capacity_in(cap: usize, alloc: A) -> Result<Self, AllocFailure> {
-        Ok(Self { out: Vec::try_with_capacity_in(cap, alloc)?, buf: 0, bits: 0 })
-    }
-
-    #[inline(always)]
-    pub(crate) fn write_bits(&mut self, val: u32, n: u32) -> Result<(), AllocFailure> {
-        if n == 0 {
-            return Ok(());
-        }
-        let masked = if n >= 32 { u64::from(val) } else { u64::from(val) & ((1u64 << n) - 1) };
-        self.buf |= masked << self.bits;
-        self.bits += n;
-        if self.bits >= 32 {
-            self.out.try_extend_from_slice(&self.buf.truncate_to::<u32>().to_le_bytes())?;
-            self.buf >>= 32;
-            self.bits -= 32;
-        }
-        Ok(())
-    }
-
-    /// Flush into an existing `Vec<u8, A>` (appending the finished reverse bitstream).
-    pub(crate) fn finish_into(mut self, dst: &mut Vec<u8, A>) -> Result<(), AllocFailure> {
-        while self.bits >= 8 {
-            self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
-            self.buf >>= 8;
-            self.bits -= 8;
-        }
-        self.buf |= 1u64 << self.bits;
-        self.out.try_push(self.buf.truncate_to::<u8>()).map_err(|r| r.why)?;
-        dst.try_extend_from_slice(self.out.as_slice())
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Forward bitstream reader & writer for FSE table headers (RFC 8878 §4.1.1)
 // ---------------------------------------------------------------------------
 

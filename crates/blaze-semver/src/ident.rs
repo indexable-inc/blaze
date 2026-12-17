@@ -173,123 +173,169 @@ fn cmp_dotted(a: &str, b: &str, plant: impl Planted<SemverPlant>, mut long: &[Lo
     (a.len() + 1).cmp(&start)
 }
 
-macro_rules! dotted {
-    ($(#[$meta:meta])* $name:ident, $empty_first:expr) => {
-        $(#[$meta])*
-        pub struct $name<A: Allocator>(pub Ident<A>);
-
-        impl<A: Allocator> $name<A> {
-            /// None; allocates nothing.
-            pub const EMPTY: $name<A> = $name(Ident::EMPTY);
-
-            pub fn as_str(&self) -> &str {
-                self.0.as_str()
-            }
-
-            pub fn is_empty(&self) -> bool {
-                self.0.is_empty()
-            }
-
-            /// `Ord`'s order with a planted bug from `plant`: the seam the precedence oracle's
-            /// control drives. `Ord` passes `NoPlant`, and the order is the code as it is.
-            pub fn cmp_planted(&self, other: &$name<A>, plant: impl Planted<SemverPlant>) -> Ordering {
-                match (self.is_empty(), other.is_empty()) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => if $empty_first { Ordering::Less } else { Ordering::Greater },
-                    (false, true) => if $empty_first { Ordering::Greater } else { Ordering::Less },
-                    (false, false) => cmp_dotted(self.as_str(), other.as_str(), plant, &[]),
-                }
-            }
-        }
-
-        impl<A: Allocator + Clone> Clone for $name<A> {
-            fn clone(&self) -> $name<A> {
-                $name(self.0.clone())
-            }
-        }
-
-        impl<A: Allocator, B: Allocator> PartialEq<$name<B>> for $name<A> {
-            fn eq(&self, other: &$name<B>) -> bool {
-                self.0 == other.0
-            }
-        }
-
-        impl<A: Allocator> Eq for $name<A> {}
-
-        impl<A: Allocator> Hash for $name<A> {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.0.hash(state);
-            }
-        }
-
-        impl<A: Allocator> PartialOrd for $name<A> {
-            fn partial_cmp(&self, other: &$name<A>) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        impl<A: Allocator> Ord for $name<A> {
-            fn cmp(&self, other: &$name<A>) -> Ordering {
-                self.cmp_planted(other, NoPlant)
-            }
-        }
-
-        impl<A: Allocator> fmt::Display for $name<A> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-
-        impl<A: Allocator> fmt::Debug for $name<A> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(self.as_str(), f)
-            }
-        }
-    };
-}
-
-dotted!(
-    /// A pre-release (`alpha.1`). The empty one orders after every other: `1.0.0-rc.1 < 1.0.0`.
-    Prerelease,
-    false
-);
-
-dotted!(
-    /// Build metadata (`20260101.sha.5114f85`). Precedence ignores it; `Version`'s `Ord` puts
-    /// the empty one first, then compares as a pre-release's identifiers.
-    BuildMetadata,
-    true
-);
-
-impl<A: Allocator> Prerelease<A> {
-    /// `text` as a pre-release, checked as a version's would be, in `alloc` past [`INLINE`]
-    /// bytes. The empty text is [`Prerelease::EMPTY`].
-    pub fn new_in(text: &str, alloc: A) -> Result<Prerelease<A>, crate::Error> {
+impl<A: Allocator> Ident<A> {
+    fn parse_part(text: &str, part: crate::Part, alloc: A) -> Result<Self, crate::Error> {
         if text.is_empty() {
-            return Ok(Prerelease::EMPTY);
+            return Ok(Self::EMPTY);
         }
         let mut cursor = crate::Cursor::new(text, crate::Limits::CARGO)?;
-        cursor.identifiers(crate::Part::Pre)?;
+        cursor.identifiers(part)?;
         match cursor.at == text.len() {
-            true => Ok(Prerelease(Ident::from_valid(text, alloc))),
-            false => Err(cursor.unexpected(crate::Part::Pre)),
+            true => Ok(Self::from_valid(text, alloc)),
+            false => Err(cursor.unexpected(part)),
+        }
+    }
+
+    fn cmp_with_empty(&self, other: &Self, empty: Ordering, plant: impl Planted<SemverPlant>) -> Ordering {
+        match (self.is_empty(), other.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => empty,
+            (false, true) => empty.reverse(),
+            (false, false) => cmp_dotted(self.as_str(), other.as_str(), plant, &[]),
         }
     }
 }
 
+/// A pre-release (`alpha.1`). The empty one orders after every other: `1.0.0-rc.1 < 1.0.0`.
+pub struct Prerelease<A: Allocator>(pub Ident<A>);
+
+impl<A: Allocator> Prerelease<A> {
+    /// No identifiers. Allocates nothing.
+    pub const EMPTY: Prerelease<A> = Prerelease(Ident::EMPTY);
+
+    /// Validate `text` as a pre-release, storing it in `alloc` past [`INLINE`] bytes.
+    /// Empty text produces [`Prerelease::EMPTY`].
+    pub fn new_in(text: &str, alloc: A) -> Result<Prerelease<A>, crate::Error> {
+        Ident::parse_part(text, crate::Part::Pre, alloc).map(Prerelease)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Compare with the precedence oracle's planted bug. `Ord` passes `NoPlant`.
+    pub fn cmp_planted(&self, other: &Prerelease<A>, plant: impl Planted<SemverPlant>) -> Ordering {
+        self.0.cmp_with_empty(&other.0, Ordering::Greater, plant)
+    }
+}
+
+impl<A: Allocator + Clone> Clone for Prerelease<A> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<A: Allocator, B: Allocator> PartialEq<Prerelease<B>> for Prerelease<A> {
+    fn eq(&self, other: &Prerelease<B>) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<A: Allocator> Eq for Prerelease<A> {}
+
+impl<A: Allocator> Hash for Prerelease<A> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<A: Allocator> PartialOrd for Prerelease<A> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<A: Allocator> Ord for Prerelease<A> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_planted(other, NoPlant)
+    }
+}
+
+impl<A: Allocator> fmt::Display for Prerelease<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl<A: Allocator> fmt::Debug for Prerelease<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// Build metadata (`20260101.sha.5114f85`). Precedence ignores it. `Version`'s `Ord` puts
+/// the empty one first, then compares as a pre-release's identifiers.
+pub struct BuildMetadata<A: Allocator>(pub Ident<A>);
+
 impl<A: Allocator> BuildMetadata<A> {
-    /// `text` as build metadata, checked as a version's would be, in `alloc` past [`INLINE`]
-    /// bytes. The empty text is [`BuildMetadata::EMPTY`].
+    /// No identifiers. Allocates nothing.
+    pub const EMPTY: BuildMetadata<A> = BuildMetadata(Ident::EMPTY);
+
+    /// Validate `text` as build metadata, storing it in `alloc` past [`INLINE`] bytes.
+    /// Empty text produces [`BuildMetadata::EMPTY`].
     pub fn new_in(text: &str, alloc: A) -> Result<BuildMetadata<A>, crate::Error> {
-        if text.is_empty() {
-            return Ok(BuildMetadata::EMPTY);
-        }
-        let mut cursor = crate::Cursor::new(text, crate::Limits::CARGO)?;
-        cursor.identifiers(crate::Part::Build)?;
-        match cursor.at == text.len() {
-            true => Ok(BuildMetadata(Ident::from_valid(text, alloc))),
-            false => Err(cursor.unexpected(crate::Part::Build)),
-        }
+        Ident::parse_part(text, crate::Part::Build, alloc).map(BuildMetadata)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Compare with the precedence oracle's planted bug. `Ord` passes `NoPlant`.
+    pub fn cmp_planted(&self, other: &BuildMetadata<A>, plant: impl Planted<SemverPlant>) -> Ordering {
+        self.0.cmp_with_empty(&other.0, Ordering::Less, plant)
+    }
+}
+
+impl<A: Allocator + Clone> Clone for BuildMetadata<A> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<A: Allocator, B: Allocator> PartialEq<BuildMetadata<B>> for BuildMetadata<A> {
+    fn eq(&self, other: &BuildMetadata<B>) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<A: Allocator> Eq for BuildMetadata<A> {}
+
+impl<A: Allocator> Hash for BuildMetadata<A> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<A: Allocator> PartialOrd for BuildMetadata<A> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<A: Allocator> Ord for BuildMetadata<A> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_planted(other, NoPlant)
+    }
+}
+
+impl<A: Allocator> fmt::Display for BuildMetadata<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl<A: Allocator> fmt::Debug for BuildMetadata<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
     }
 }
 

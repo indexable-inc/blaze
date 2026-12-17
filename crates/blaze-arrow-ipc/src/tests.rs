@@ -92,12 +92,11 @@ fn a_table_of_one_field_is_these_bytes() {
     let mut t = b.start();
     b.i32(&mut t, 0, 7);
     let root = b.end(t);
-    let mut out = Vec::new_in(Global);
-    b.finish(root, &mut out);
+    let out = b.try_finish(root).unwrap();
     // The root offset, padding, the vtable (its size, the table's, field 0 at 4), the table
     // (back 6 to its vtable, then 7).
-    assert_eq!(out.as_slice(), [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 8, 0, 4, 0, 6, 0, 0, 0, 7, 0, 0, 0]);
-    let tab = Tab::root(out.as_slice()).unwrap();
+    assert_eq!(out, [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 8, 0, 4, 0, 6, 0, 0, 0, 7, 0, 0, 0]);
+    let tab = Tab::root(out).unwrap();
     assert_eq!((tab.i32(0, -1).unwrap(), tab.i32(1, -1).unwrap()), (7, -1));
 }
 
@@ -255,9 +254,8 @@ fn flatbuffer_depth_counts_vector_children_too() {
         b.offset(&mut t, 0, children);
         root = b.end(t);
     }
-    let mut bytes = Vec::new_in(Global);
-    b.finish(root, &mut bytes);
-    let mut tab = Tab::root(bytes.as_slice()).unwrap();
+    let bytes = b.try_finish(root).unwrap();
+    let mut tab = Tab::root(bytes).unwrap();
     for _ in 1..8 {
         tab = tab.tables(0).unwrap().nth(0).unwrap();
     }
@@ -314,11 +312,10 @@ fn record_extents_are_validated_before_reserving_rows() {
         b.offset(&mut message, 2, record);
         b.i64(&mut message, 3, i64::try_from(body.len()).unwrap());
         let root = b.end(message);
-        let mut meta = Vec::new_in(Global);
-        b.finish(root, &mut meta);
+        let meta = b.try_finish(root).unwrap();
         bytes.extend_from_slice(&END[..4]);
         bytes.extend_from_slice(&i32::try_from(meta.len()).unwrap().to_le_bytes());
-        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(meta);
         bytes.extend_from_slice(body);
         read_stream(bytes.as_slice(), Global)
     };

@@ -19,7 +19,7 @@
 //! ASCII the bytes start with is skipped 64 bytes at a time.
 
 #![cfg_attr(not(test), no_std)]
-#![feature(allocator_ext)]
+#![feature(allocator_ext, ptr_metadata)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::trust(
@@ -248,12 +248,13 @@ impl Text {
             return None;
         }
         let raw: *const [u8] = Arc::into_raw(Arc::clone(shared));
+        let text = core::ptr::from_raw_parts::<str>(raw.cast::<u8>(), raw.len());
         // SAFETY: `raw` is from `Arc::<[u8]>::into_raw`, and `str` has `[u8]`'s layout (size,
         // alignment and length metadata), which is what `Arc::from_raw` asks of a pointer of
         // another type. The pointer and length check above identifies this text's bytes, which are
         // UTF-8 (`Text`'s invariant), and while it is shared nothing can get them mutably, so
         // they stay UTF-8 for as long as the new `Arc` lives.
-        Some(unsafe { Arc::from_raw(raw as *const str) })
+        Some(unsafe { Arc::from_raw(text) })
     }
 }
 
