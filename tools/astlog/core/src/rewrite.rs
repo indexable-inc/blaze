@@ -20,7 +20,9 @@ pub(crate) fn collect(
     for plan in planned {
         match &plan.action {
             PlannedAction::Text { kind, node, text, .. } => {
-                let info = corpus.node_info(*node);
+                let (_, info, _) = corpus.lookup(*node).ok_or_else(|| Error::Internal {
+                    what: format!("invalid rewrite target {node:?}"),
+                })?;
                 let (start, end) = match kind {
                     TextKind::Replace | TextKind::Delete => (info.start, info.end),
                     TextKind::InsertBefore => (info.start, info.start),

@@ -2,7 +2,7 @@
 //!
 //! All query parsing (`bfind-expr`), multimodal extraction (`bfind-extract`), GPU compute kernels
 //! (`bfind-gpu`), tokenization, NEON/SSE2 SIMD scanning, persistent per-chunk Merkle-verified
-//! trigram + directory indexing (`BFX1` v3), BM25F + MMR ranking, and output formatting live in
+//! trigram + directory indexing (`BFX1` v4), BM25F + MMR ranking, and output formatting live in
 //! the `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]` `bfind` library core.
 //! `driver.rs` handles parallel `getattrlistbulk`/`getdents64` + `pread` over `blaze-sys`, and
 //! this file handles only argv, index lifecycle routing, stdout/stderr, and overflow spill writing.
@@ -158,11 +158,9 @@ fn main() -> ExitCode {
     let root_hash = hash_root_path(canonical_root.as_os_str().as_encoded_bytes());
     let index_path = resolve_index_path(&cli, &root_hash, alloc);
 
-    if cli.index_only {
+    let Some(compiled) = compiled_opt else {
         return run_index_only(&cli, &canonical_root, root_hash, &index_path, t0, alloc);
-    }
-
-    let compiled = compiled_opt.expect("compiled query present when not --index-only");
+    };
     if compiled.is_empty() {
         let _ = writeln!(io::stderr(), "bfind: empty query (run `bfind --help`)");
         return ExitCode::from(2);
@@ -536,7 +534,7 @@ fn main() -> ExitCode {
         populate_winner_snippets(&canonical_root, query, &mut outcome, 30, cli.max_file_size, alloc);
     }
     let snippets_us = elapsed_us(t_snip);
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if env::var_os("BFIND_TIMING").is_some() {
         if let Some(pt) = phase_timings {
@@ -580,8 +578,7 @@ fn main() -> ExitCode {
     let color = resolve_color_support(cli.color);
 
     // Collect positive query terms, phrases & literals for heat-graded crimson highlighting in `Pretty` mode.
-    let mut highlight_terms: Vec<&str> =
-        Vec::with_capacity(query.terms.len() + query.phrases.len() + compiled.positive.literals.len());
+    let mut highlight_terms: Vec<&str> = Vec::new();
     for p in query.phrases.iter() {
         let s = p.as_str();
         if !s.is_empty() && !highlight_terms.contains(&s) {
@@ -777,7 +774,7 @@ fn run_index_only(
         }
     };
 
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let size_mib = stats.index_bytes as f64 / (1024.0 * 1024.0);
     let read_mib = stats.bytes_read as f64 / (1024.0 * 1024.0);
     let mut out = io::stdout().lock();
@@ -1052,8 +1049,8 @@ fn run_multi_branch_search(
         // Preserve accurate corpus scan counts (max across branches rather than N-times sum!).
         total_stats.total_dirs_scanned = total_stats.total_dirs_scanned.max(st.total_dirs_scanned);
         total_stats.total_files_scanned = total_stats.total_files_scanned.max(st.total_files_scanned);
-        total_stats.total_files_read += st.total_files_read;
-        total_stats.total_bytes_read += st.total_bytes_read;
+        total_stats.total_files_read = total_stats.total_files_read.saturating_add(st.total_files_read);
+        total_stats.total_bytes_read = total_stats.total_bytes_read.saturating_add(st.total_bytes_read);
         if total_stats.hit_limit.is_none() {
             total_stats.hit_limit = st.hit_limit;
         }
@@ -1083,7 +1080,7 @@ fn run_multi_branch_search(
         }
     }
 
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let root_display = root_path.display().to_string();
     let query_label = compiled.display_query.as_str();
     let color = resolve_color_support(cli.color);

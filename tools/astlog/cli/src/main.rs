@@ -1,15 +1,18 @@
 //! Thin CLI over `astlog-core`: evaluate a rules file against paths, print
 //! derived relations, emit lint findings, or apply rewrites.
 #![forbid(unsafe_code)]
-#![expect(clippy::print_stdout, clippy::print_stderr, reason = "astlog CLI output")]
 
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{fs, io};
 
-use astlog_core::{Analysis, Finding, Severity, SourceFile, SuppressedFinding, Value, one_line};
+use astlog_core::{
+    Analysis, Finding, NodeInfo, NodeRef, Relation, Severity, SourceFile, SuppressedFinding, Value,
+    one_line,
+};
 use blaze_data::value;
 use blaze_json::{BytesAs, KeyOrder, Style, WriteError, WriteOptions};
 use blaze_own::Alloc;
@@ -215,6 +218,9 @@ enum Error {
 
     Findings { count: usize },
 
+    InvalidOutput(&'static str),
+    Output(io::Error),
+
     /// The `--json` output holds what JSON cannot say: a path that is not UTF-8.
     Json { source: WriteError<Alloc<'static>> },
 }
@@ -235,6 +241,8 @@ impl core::fmt::Display for Error {
             }
             Self::WriteFixed { path, .. } => write!(f, "write {}", path.display()),
             Self::Findings { count } => write!(f, "{count} blocking finding(s)"),
+            Self::InvalidOutput(reason) => write!(f, "invalid analysis output: {reason}"),
+            Self::Output(_) => f.write_str("write command output"),
             Self::Json { source } => write!(f, "write the JSON output: {source}"),
         }
     }
@@ -246,7 +254,9 @@ impl core::error::Error for Error {
             Self::ReadRules { source, .. } | Self::WriteFixed { source, .. } => Some(source),
             // Transparent: the core error displays as this one, so its own source is next.
             Self::Core { source } => core::error::Error::source(source),
-            Self::NoRelation { .. } | Self::Findings { .. } | Self::Json { .. } => None,
+            Self::Output(source) => Some(source),
+            Self::NoRelation { .. } | Self::Findings { .. } | Self::Json { .. }
+            | Self::InvalidOutput(_) => None,
         }
     }
 }
@@ -255,12 +265,14 @@ fn main() -> ExitCode {
     let command = match Args::from_env().and_then(parse) {
         Ok(Parsed::Run(command)) => command,
         Ok(Parsed::Print(text)) => {
-            print!("{text}");
-            return ExitCode::SUCCESS;
+            return error_chain::main("astlog", || io::stdout().lock().write_all(text.as_bytes()));
         }
         Err(error) => {
             // A command line the command refuses exits 2, as a usage error does.
-            eprintln!("astlog: {error}\n\nFor more information, try `astlog --help`.");
+            let _diagnostic = writeln!(
+                io::stderr().lock(),
+                "astlog: {error}\n\nFor more information, try `astlog --help`."
+            );
             return ExitCode::from(2);
         }
     };
@@ -277,7 +289,7 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
             if *json {
                 print_json(&analysis, &selected, alloc)?;
             } else {
-                print_text(&analysis, &selected);
+                print_text(&analysis, &selected)?;
             }
             Ok(())
         }
@@ -288,7 +300,7 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
             if *json {
                 print_findings_json(&findings, alloc)?;
             } else {
-                print_findings_text(&findings);
+                print_findings_text(&findings).map_err(Error::Output)?;
             }
             match blocking_count(&findings, *error) {
                 0 => Ok(()),
@@ -302,7 +314,7 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
             if *json {
                 print_suppressed_json(&suppressed, alloc)?;
             } else {
-                print_suppressed_text(&suppressed);
+                print_suppressed_text(&suppressed).map_err(Error::Output)?;
             }
             Ok(())
         }
@@ -310,9 +322,10 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
             let analysis = load(rules, paths)?;
             if *write {
                 write_rewrites(&analysis)?;
-                eprintln!("astlog: applied {} edit(s)", analysis.edits.len());
+                writeln!(io::stderr().lock(), "astlog: applied {} edit(s)", analysis.edits.len())
+                    .map_err(Error::Output)?;
             } else {
-                print!("{}", analysis.diff());
+                write!(io::stdout().lock(), "{}", analysis.diff()).map_err(Error::Output)?;
             }
             Ok(())
         }
@@ -331,7 +344,8 @@ fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
         let index = files
             .binary_search_by(|file| file.path.cmp(&fixed.path))
             .map_err(|_| fail(io::Error::other("rewrite has no original in the corpus")))?;
-        let original = &files[index];
+        let original = files.get(index)
+            .ok_or_else(|| fail(io::Error::other("invalid original file index")))?;
         let meta = fs::symlink_metadata(&fixed.path).map_err(fail)?;
         check_snapshot(&original.metadata, &meta).map_err(fail)?;
         #[cfg(unix)]
@@ -402,7 +416,7 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 
 /// Waiters on a replaced inode must check the name again after acquiring the lock.
 fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
-    use std::io::{Error, Read, Write};
+    use std::io::{Error, Read};
 
     let path = &original.path;
     let meta = &original.metadata;
@@ -428,13 +442,14 @@ fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
         }
         let mut buffer = [0_u8; 8192];
         for chunk in original.text.as_bytes().chunks(buffer.len()) {
-            let bytes = &mut buffer[..chunk.len()];
+            let bytes = buffer.get_mut(..chunk.len())
+                .ok_or_else(|| Error::other("source chunk exceeds verification buffer"))?;
             locked.read_exact(bytes)?;
             if &*bytes != chunk {
                 return Err(Error::other("source changed after analysis"));
             }
         }
-        if locked.read(&mut buffer[..1])? != 0 {
+        if locked.read(&mut [0_u8; 1])? != 0 {
             return Err(Error::other("source changed after analysis"));
         }
         check_snapshot(&replacement, &fs::symlink_metadata(&temp)?)?;
@@ -471,9 +486,11 @@ fn blocking_count(findings: &[Finding], promote_warnings: bool) -> usize {
         .count()
 }
 
-fn print_findings_text(findings: &[Finding]) {
+fn print_findings_text(findings: &[Finding]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     for finding in findings {
-        println!(
+        writeln!(
+            out,
             "{file}:{line}:{column}: {severity}[{rule}]: {message} `{text}`",
             file = finding.file.display(),
             line = finding.line,
@@ -482,8 +499,9 @@ fn print_findings_text(findings: &[Finding]) {
             rule = finding.rule,
             message = finding.message,
             text = finding.text,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// The `scan --json` contract consumed by CI and sibling repos: an array of
@@ -515,16 +533,17 @@ fn finding_json(finding: &Finding, alloc: Alloc<'static>) -> Json {
 /// `value` as one line of compact JSON on stdout.
 fn print_value(value: &Json, alloc: Alloc<'static>) -> Result<(), Error> {
     let text = blaze_json::to_string_in(value, JSON, alloc).map_err(|source| Error::Json { source })?;
-    println!("{text}");
-    Ok(())
+    writeln!(io::stdout().lock(), "{text}").map_err(Error::Output)
 }
 
-fn print_suppressed_text(suppressed: &[SuppressedFinding]) {
+fn print_suppressed_text(suppressed: &[SuppressedFinding]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     for entry in suppressed {
         let finding = &entry.finding;
         // The suppressing comment is always in the finding's own file, so the
         // location reads `{file}:{commentLine}`.
-        println!(
+        writeln!(
+            out,
             "{file}:{line}:{column}: ignored[{rule}]: {message} `{text}` \
              (by {file}:{comment_line} `{comment_text}`)",
             file = finding.file.display(),
@@ -535,8 +554,9 @@ fn print_suppressed_text(suppressed: &[SuppressedFinding]) {
             text = finding.text,
             comment_line = entry.comment_line,
             comment_text = entry.comment_text,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// The `suppressions --json` shape: the `scan --json` fields plus the
@@ -545,7 +565,9 @@ fn print_suppressed_json(suppressed: &[SuppressedFinding], alloc: Alloc<'static>
     let mut rows = blaze_own::Vec::with_capacity_in(suppressed.len(), alloc);
     for entry in suppressed {
         let mut row = finding_json(&entry.finding, alloc);
-        let Json::Map(map) = &mut row else { unreachable!("a finding's JSON is an object") };
+        let Json::Map(map) = &mut row else {
+            return Err(Error::InvalidOutput("finding JSON must be an object"));
+        };
         map.insert(blaze_own::String::from_str_in("commentLine", alloc), value!(in alloc; entry.comment_line));
         map.insert(blaze_own::String::from_str_in("commentText", alloc), value!(in alloc; entry.comment_text));
         rows.push(row);
@@ -553,53 +575,73 @@ fn print_suppressed_json(suppressed: &[SuppressedFinding], alloc: Alloc<'static>
     print_value(&Json::List(rows), alloc)
 }
 
-fn select(analysis: &Analysis, relation: Option<&str>) -> Result<Vec<String>, Error> {
-    let all: Vec<String> = analysis.database.relations.keys().cloned().collect();
+fn select<'a>(
+    analysis: &'a Analysis,
+    relation: Option<&str>,
+) -> Result<Vec<(&'a str, &'a Relation)>, Error> {
+    let all = &analysis.database.relations;
     match relation {
-        None => Ok(all),
-        Some(name) if all.iter().any(|key| key == name) => Ok(vec![name.to_owned()]),
-        Some(name) => Err(Error::NoRelation { name: name.to_owned(), available: all.join(", ") }),
+        None => Ok(all.iter().map(|(name, relation)| (name.as_str(), relation)).collect()),
+        Some(name) => match all.get_key_value(name) {
+            Some((key, relation)) => Ok(vec![(key.as_str(), relation)]),
+            None => Err(Error::NoRelation {
+                name: name.to_owned(),
+                available: all.keys().cloned().collect::<Vec<_>>().join(", "),
+            }),
+        },
     }
 }
 
-fn render_value(analysis: &Analysis, value: &Value) -> String {
-    match value {
+fn node_parts(analysis: &Analysis, node: NodeRef) -> Result<(&Path, &NodeInfo, &str), Error> {
+    let file = analysis.corpus.files.get(node.file).ok_or(Error::InvalidOutput("invalid file index"))?;
+    let info = file.nodes.get(node.node).ok_or(Error::InvalidOutput("invalid node index"))?;
+    let text = file.text.get(info.start..info.end).ok_or(Error::InvalidOutput("invalid node span"))?;
+    Ok((&file.path, info, text))
+}
+
+fn render_value(analysis: &Analysis, value: &Value) -> Result<String, Error> {
+    Ok(match value {
         Value::Node(node) => {
-            let info = analysis.corpus.node_info(*node);
+            let (path, info, text) = node_parts(analysis, *node)?;
             let at = analysis.corpus.position(node.file, info.start);
-            let path = analysis.corpus.files[node.file].path.display();
-            let text = one_line(analysis.corpus.node_text(*node));
+            let path = path.display();
+            let text = one_line(text);
             format!("{path}:{line}:{column} `{text}`", line = at.line, column = at.column)
         }
         Value::Text(text) => format!("\"{text}\""),
         Value::Int(int) => int.to_string(),
-    }
+    })
 }
 
-fn print_text(analysis: &Analysis, selected: &[String]) {
-    for name in selected {
-        let relation = &analysis.database.relations[name.as_str()];
+fn print_text(analysis: &Analysis, selected: &[(&str, &Relation)]) -> Result<(), Error> {
+    let mut out = io::stdout().lock();
+    for &(name, relation) in selected {
         for row in relation.rows() {
-            let cells: Vec<String> = relation
-                .columns
-                .iter()
-                .zip(row)
-                .map(|(column, value)| format!("{column} = {}", render_value(analysis, value)))
-                .collect();
-            println!("{name}({cells})", cells = cells.join(", "));
+            let mut cells = Vec::new();
+            for (column, value) in relation.columns.iter().zip(row) {
+                cells.push(format!("{column} = {}", render_value(analysis, value)?));
+            }
+            writeln!(out, "{name}({cells})", cells = cells.join(", ")).map_err(Error::Output)?;
         }
     }
+    Ok(())
 }
 
-fn print_json(analysis: &Analysis, selected: &[String], alloc: Alloc<'static>) -> Result<(), Error> {
+fn print_json(
+    analysis: &Analysis,
+    selected: &[(&str, &Relation)],
+    alloc: Alloc<'static>,
+) -> Result<(), Error> {
     let mut output = blaze_data::Map::new_in(alloc);
-    for name in selected {
-        let relation = &analysis.database.relations[name.as_str()];
+    for &(name, relation) in selected {
         let mut rows = blaze_own::Vec::with_capacity_in(relation.rows().len(), alloc);
         for row in relation.rows() {
             let mut cells = blaze_data::Map::new_in(alloc);
             for (column, value) in relation.columns.iter().zip(row) {
-                cells.insert(blaze_own::String::from_str_in(column, alloc), json_value(analysis, value, alloc));
+                cells.insert(
+                    blaze_own::String::from_str_in(column, alloc),
+                    json_value(analysis, value, alloc)?,
+                );
             }
             rows.push(Json::Map(cells));
         }
@@ -608,24 +650,24 @@ fn print_json(analysis: &Analysis, selected: &[String], alloc: Alloc<'static>) -
     print_value(&Json::Map(output), alloc)
 }
 
-fn json_value(analysis: &Analysis, value: &Value, alloc: Alloc<'static>) -> Json {
-    match value {
+fn json_value(analysis: &Analysis, value: &Value, alloc: Alloc<'static>) -> Result<Json, Error> {
+    Ok(match value {
         Value::Node(node) => {
-            let info = analysis.corpus.node_info(*node);
+            let (path, info, text) = node_parts(analysis, *node)?;
             let at = analysis.corpus.position(node.file, info.start);
             value!(in alloc; {
-                "path": analysis.corpus.files[node.file].path,
+                "path": path,
                 "kind": info.kind,
                 "start": info.start,
                 "end": info.end,
                 "line": at.line,
                 "column": at.column,
-                "text": analysis.corpus.node_text(*node),
+                "text": text,
             })
         }
         Value::Text(text) => value!(in alloc; &**text),
         Value::Int(int) => value!(in alloc; *int),
-    }
+    })
 }
 
 #[cfg(test)]

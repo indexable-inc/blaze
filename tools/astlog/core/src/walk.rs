@@ -219,13 +219,9 @@ impl Pattern {
             return None;
         }
         let negated = line.starts_with(b"!");
-        if negated {
-            line = &line[1..];
-        }
+        let line = line.strip_prefix(b"!").unwrap_or(line);
         let dir_only = line.ends_with(b"/");
-        if dir_only {
-            line = &line[..line.len() - 1];
-        }
+        let line = line.strip_suffix(b"/").unwrap_or(line);
         let anchored = line.contains(&b'/');
         let line = line.strip_prefix(b"/").unwrap_or(line);
         if line.is_empty() {
@@ -237,88 +233,88 @@ impl Pattern {
 
 /// git's wildmatch with `**` segments, over bytes: `*` and `?` stop at `/`.
 fn glob(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0, 0);
-    while let Some(&c) = pattern.get(p) {
-        match c {
-            b'*' => {
-                let segment_start = p == 0 || pattern[p - 1] == b'/';
+    // Within a segment the latest star can consume any extra bytes an earlier
+    // star could have covered. Likewise the latest **/ can take any extra
+    // whole segments. Keep both retry points instead of recursing per star.
+    let (mut star, mut directories) = (None, None);
+    let (mut p, mut t) = (0usize, 0usize);
+    loop {
+        match pattern.get(p).copied() {
+            Some(b'*') => {
+                let segment_start = p == 0 || pattern.get(p - 1) == Some(&b'/');
                 let double = pattern.get(p + 1) == Some(&b'*')
                     && segment_start
                     && matches!(pattern.get(p + 2), None | Some(b'/'));
                 if double {
-                    let Some(rest) = pattern.get(p + 3..) else {
+                    if pattern.get(p + 2).is_none() {
                         // A final `**` matches everything below.
                         return true;
-                    };
-                    // Zero or more whole segments, then the rest.
-                    let mut at = t;
-                    loop {
-                        if glob(rest, &text[at..]) {
-                            return true;
-                        }
-                        match text[at..].iter().position(|&c| c == b'/') {
-                            Some(slash) => at += slash + 1,
-                            None => return false,
-                        }
                     }
+                    p += 3;
+                    directories = Some((p, t));
+                    star = None;
+                } else {
+                    while pattern.get(p) == Some(&b'*') {
+                        p += 1;
+                    }
+                    star = Some((p, t));
                 }
-                let mut end = p;
-                while pattern.get(end) == Some(&b'*') {
-                    end += 1;
-                }
-                let rest = &pattern[end..];
-                let mut at = t;
-                loop {
-                    if glob(rest, &text[at..]) {
-                        return true;
-                    }
-                    if at == text.len() || text[at] == b'/' {
-                        return false;
-                    }
-                    at += 1;
+                continue;
+            }
+            Some(b'?') => {
+                if text.get(t).is_some_and(|&c| c != b'/') {
+                    p += 1;
+                    t += 1;
+                    continue;
                 }
             }
-            b'?' => {
-                if text.get(t).is_none_or(|&c| c == b'/') {
-                    return false;
-                }
-                p += 1;
-                t += 1;
-            }
-            b'[' => {
-                let Some(&byte) = text.get(t) else {
-                    return false;
-                };
-                match class(&pattern[p + 1..], byte) {
-                    Some((true, used)) => {
+            Some(b'[') => {
+                if let (Some(body), Some(&byte)) = (pattern.get(p + 1..), text.get(t)) {
+                    if let Some((true, used)) = class(body, byte) {
                         p += 1 + used;
                         t += 1;
+                        continue;
                     }
-                    // Not in the class, or a `[` never closed: git matches nothing then.
-                    Some((false, _)) | None => return false,
                 }
             }
-            b'\\' => {
+            Some(b'\\') => {
                 // A trailing `\` is invalid and matches nothing, as in git.
                 let Some(&literal) = pattern.get(p + 1) else {
                     return false;
                 };
-                if text.get(t) != Some(&literal) {
-                    return false;
+                if text.get(t) == Some(&literal) {
+                    p += 2;
+                    t += 1;
+                    continue;
                 }
-                p += 2;
-                t += 1;
             }
-            literal => {
-                if text.get(t) != Some(&literal) {
-                    return false;
+            Some(literal) => {
+                if text.get(t) == Some(&literal) {
+                    p += 1;
+                    t += 1;
+                    continue;
                 }
-                p += 1;
-                t += 1;
+            }
+            None if t == text.len() => return true,
+            None => {}
+        }
+        if let Some((resume, at)) = star.take() {
+            if text.get(at).is_some_and(|&c| c != b'/') {
+                p = resume;
+                t = at + 1;
+                star = Some((p, t));
+                continue;
             }
         }
+        let Some((resume, at)) = directories else { return false };
+        let Some(slash) = text.get(at..).and_then(|rest| rest.iter().position(|&c| c == b'/'))
+        else {
+            return false;
+        };
+        p = resume;
+        t = at + slash + 1;
+        directories = Some((p, t));
     }
-    t == text.len()
 }
 
 /// Whether `byte` is in the class `body` starts (just after its `[`), and how many bytes of
@@ -344,7 +340,7 @@ fn class(body: &[u8], byte: u8) -> Option<(bool, usize)> {
         at += 1;
         let mut high = low;
         if body.get(at) == Some(&b'-') && body.get(at + 1).is_some_and(|&c| c != b']') {
-            high = body[at + 1];
+            high = *body.get(at + 1)?;
             at += 2;
             if high == b'\\' {
                 high = *body.get(at)?;

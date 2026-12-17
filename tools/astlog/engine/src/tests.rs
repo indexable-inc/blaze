@@ -571,6 +571,23 @@ fn a_negated_builtin_with_an_unbound_variable_or_a_counted_builtin_is_refused() 
 }
 
 #[test]
+fn source_rows_share_the_cap_with_pending_rows_and_bindings() -> Result<(), Error<GraphError>> {
+    let edges = Edges(vec![(1, 2)]);
+    let rewrite = Program::<Graph>::parse("(rewrite remove (edge a b) (delete a))")?;
+    let result = crate::run_with(&rewrite, &edges, crate::Limits { rows: 1 });
+    assert!(matches!(result, Err(Error::TooManyBindings { line: 1, cap: 1 })));
+
+    // The second source adds a cached row even though unification rejects it.
+    let rules = Program::<Graph>::parse(
+        "(rule (first a) (edge a b))
+         (rule (second a) (edge a a))",
+    )?;
+    let result = crate::run_with(&rules, &edges, crate::Limits { rows: 2 });
+    assert!(matches!(result, Err(Error::TooManySourceRows { line: 2, cap: 2 })));
+    Ok(())
+}
+
+#[test]
 fn a_run_past_its_row_cap_stops_naming_the_relation_and_the_rule() -> Result<(), Error<GraphError>> {
     let program = Program::<Graph>::parse(
         "(rule (path a b) (edge a b))

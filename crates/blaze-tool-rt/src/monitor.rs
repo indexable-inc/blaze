@@ -98,15 +98,16 @@ fn format_host_slot_path(
 ) -> Option<usize> {
     let base = live_home(env)?.format_subpath(blaze_paths::home::V2_LIVE, cx.frame());
     // Cleanup must use the exact path, even if a display buffer would truncate it.
-    let end = base.len().checked_add(1)?.checked_add(name.len())?;
+    let start = base.len().checked_add(1)?;
+    let end = start.checked_add(name.len())?;
     if end >= buf.len() || base.as_bytes().contains(&0) || name.as_bytes().contains(&0) {
         return None;
     }
-    buf[..base.len()].copy_from_slice(base.as_bytes());
-    buf[base.len()] = b'/';
-    buf[base.len() + 1..end].copy_from_slice(name.as_bytes());
-    buf[end] = 0;
-    Some(end + 1)
+    buf.get_mut(..base.len())?.copy_from_slice(base.as_bytes());
+    *buf.get_mut(base.len())? = b'/';
+    buf.get_mut(start..end)?.copy_from_slice(name.as_bytes());
+    *buf.get_mut(end)? = 0;
+    end.checked_add(1)
 }
 
 /// RAII guard that publishes `<blaze_home>/v2/live/<pid>.slot` on entry and removes it on drop.
@@ -386,9 +387,10 @@ pub fn load_user_theme<'a>(
         let mut path_buf = [0u8; 512];
         build_theme_config_path(&var, &mut path_buf)
             .and_then(|path| read_bounded_file(path, &mut raw))
-            .map(|len| {
-                core::str::from_utf8(&raw[..len]).map_err(|err| blaze_screen::ThemeParseError {
-                    line: 1 + raw[..err.valid_up_to()].iter().filter(|&&b| b == b'\n').count(),
+            .and_then(|len| raw.get(..len))
+            .map(|bytes| {
+                core::str::from_utf8(bytes).map_err(|err| blaze_screen::ThemeParseError {
+                    line: 1 + bytes.iter().take(err.valid_up_to()).filter(|&&b| b == b'\n').count(),
                     kind: blaze_screen::ThemeParseErrorKind::InvalidValue,
                 })
             })
@@ -412,14 +414,12 @@ fn build_theme_config_path<'a, 'b>(
     } else {
         return None;
     };
-    let total = base.len().saturating_add(suffix.len()).saturating_add(1);
-    if total > buf.len() {
-        return None;
-    }
-    buf[..base.len()].copy_from_slice(base);
-    buf[base.len()..base.len() + suffix.len()].copy_from_slice(suffix);
-    buf[base.len() + suffix.len()] = 0;
-    blaze_sys::Path::from_bytes_with_nul(&buf[..total])
+    let end = base.len().checked_add(suffix.len())?;
+    let path = buf.get_mut(..=end)?;
+    path.get_mut(..base.len())?.copy_from_slice(base);
+    path.get_mut(base.len()..end)?.copy_from_slice(suffix);
+    *path.get_mut(end)? = 0;
+    blaze_sys::Path::from_bytes_with_nul(path)
 }
 
 #[cfg(unix)]
@@ -452,7 +452,7 @@ fn read_complete(
     let mut len = 0usize;
     let mut interrupts = 0;
     while len < buf.len() {
-        match read(&mut buf[len..]) {
+        match read(buf.get_mut(len..).ok_or(Errno::Overflow)?) {
             Ok(0) => return Ok(len),
             Ok(n) => len = len.checked_add(n).ok_or(Errno::Overflow)?,
             Err(Errno::Intr) if interrupts < 16 => interrupts += 1,

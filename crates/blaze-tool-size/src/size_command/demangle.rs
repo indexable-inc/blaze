@@ -278,11 +278,12 @@ fn punycode(name: &str, out: &mut String) -> Option<()> using alloc: Alloc<'_> {
             weight = weight.checked_mul(36 - threshold)?;
             k += 36;
         }
-        let count = (len + 1) as u32;
+        let Ok(count) = u32::try_from(len + 1) else { return None };
         bias = adapt(index - previous, count, previous == 0);
         n = n.checked_add(index / count)?;
         index %= count;
-        let at = index as usize;
+        let Ok(at) = usize::try_from(index) else { return None };
+        // The remainder is at most len, and the full-buffer check left one slot.
         chars.copy_within(at..len, at + 1);
         let ch = char::from_u32(n)?;
         if ch.is_control() {

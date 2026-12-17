@@ -67,9 +67,11 @@ fn read_bounded_line<R: std::io::BufRead>(
         }
         let newline = available.iter().position(|&b| b == b'\n');
         let len = newline.map_or(available.len(), |i| i + 1);
-        let keep = len.min(max_keep - out.len());
+        let keep = len.min(max_keep.saturating_sub(out.len()));
         oversized |= keep < len;
-        out.extend_from_slice(&available[..keep]);
+        let chunk = available.get(..keep)
+            .ok_or_else(|| std::io::Error::other("MCP frame chunk exceeds input buffer"))?;
+        out.extend_from_slice(chunk);
         reader.consume(len);
         if newline.is_some() {
             // Reject header framing before size recovery can dispatch its
@@ -77,7 +79,8 @@ fn read_bounded_line<R: std::io::BufRead>(
             let prefix = out.as_slice().trim_ascii_start();
             if prefix.get(..b"Content-Length".len())
                 .is_some_and(|name| name.eq_ignore_ascii_case(b"Content-Length"))
-                && prefix[b"Content-Length".len()..].trim_ascii_start().starts_with(b":")
+                && prefix.get(b"Content-Length".len()..)
+                    .is_some_and(|rest| rest.trim_ascii_start().starts_with(b":"))
             {
                 return Ok(Frame::UnsupportedHeader);
             }
@@ -424,10 +427,14 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     if blaze_tool_rt::entry::print_version_if_requested(cx, norm.as_slice(), &out)? {
         return Ok(Status::OK);
     }
+    let Some(tool_args) = norm.as_slice().get(1..) else {
+        err.line(cx, "blaze mcp: missing normalized program name")?;
+        return Ok(Status::FAILED);
+    };
     let raw_alloc = heap.alloc();
     match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
-        &norm.as_slice()[1..],
+        tool_args,
         raw_alloc,
     ) {
         Ok(bstd::cli::ParseOutcome::Matched(_)) => {}

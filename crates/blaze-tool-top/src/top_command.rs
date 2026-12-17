@@ -189,25 +189,17 @@ impl FleetSampler {
         let mut curr_cores = [CoreTicks::ZERO; MAX_CORES];
         let n = blaze_sys::sample_per_core_ticks(&mut curr_cores)
             .map_err(|_| CliError::Text { what: "blaze top: cannot sample CPU ticks" })?;
-        if n == 0 || n > MAX_CORES {
-            return Err(CliError::Text { what: "blaze top: invalid CPU count" });
-        }
+        let invalid_count = || CliError::Text { what: "blaze top: invalid CPU count" };
+        let current = curr_cores.get(..n).filter(|ticks| !ticks.is_empty()).ok_or_else(invalid_count)?;
+        let previous = self.prev_cores.get_mut(..n).ok_or_else(invalid_count)?;
+        let mut pcts = [0u8; MAX_CORES];
         if self.has_prev_cores && self.prev_core_count == n {
-            let mut pcts = [0u8; MAX_CORES];
-            let got = blaze_sys::compute_per_core_pct(
-                &self.prev_cores[..n],
-                &curr_cores[..n],
-                &mut pcts,
-            );
-            if got > 0 {
-                host.set_core_busy_pct(&pcts[..got]);
+            if blaze_sys::compute_per_core_pct(previous, current, &mut pcts) != n {
+                return Err(CliError::Text { what: "blaze top: inconsistent CPU sample count" });
             }
-        } else {
-            // First sample: record core count without emitting bogus 0% delta over empty history.
-            let zeros = [0u8; MAX_CORES];
-            host.set_core_busy_pct(&zeros[..n.min(MAX_CORES)]);
         }
-        self.prev_cores[..n].copy_from_slice(&curr_cores[..n]);
+        host.set_core_busy_pct(pcts.get(..n).ok_or_else(invalid_count)?);
+        previous.copy_from_slice(current);
         self.prev_core_count = n;
         self.has_prev_cores = true;
 
@@ -461,11 +453,7 @@ fn run_interactive_tui(
             out.write_all(cx, frame_buf.as_bytes())?;
             out.flush(cx)?;
 
-            let timeout_ms = view.interval_ms();
-            let ts = Timespec {
-                sec: (timeout_ms / 1_000) as i64,
-                nsec: ((timeout_ms % 1_000) * 1_000_000) as i64,
-            };
+            let ts = Timespec::from_duration(core::time::Duration::from_millis(view.interval_ms()));
             let mut fds = [PollFd::new(stdin_fd, PollEvents::IN)];
             match poll(&mut fds, Some(ts)) {
                 Ok(n) if n > 0 => {

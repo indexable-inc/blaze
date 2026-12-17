@@ -327,7 +327,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 self.set_workspace_catalog(cat);
             }
             let Some(catalog) = self.workspace_catalog.as_ref() else {
-                unreachable!("workspace_catalog initialized above");
+                return error_eval_response(self.turn(), "REPL workspace catalog unavailable", "", "", 0);
             };
             let mut resp = crate::repl_command::eval_pipeline_in_process(
                 cx,
@@ -863,14 +863,15 @@ fn append_retained<'a, T: DropWith<Alloc<'a>>>(
         committed.push(cell);
     }
     let mut kept = 0;
-    for (i, &keep) in retained.iter().enumerate() {
+    for (i, &keep) in retained.iter().take(committed.len()).enumerate() {
         if keep {
             committed.as_mut_slice().swap(kept, i);
             kept += 1;
         }
     }
     while committed.len() > kept {
-        committed.pop().expect("nonempty rejected tail").drop_with(alloc);
+        let Some(rejected) = committed.pop() else { break };
+        rejected.drop_with(alloc);
     }
 }
 

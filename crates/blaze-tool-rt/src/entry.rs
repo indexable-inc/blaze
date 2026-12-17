@@ -120,7 +120,8 @@ pub fn detect_caps<'e, E>(
     for (value, name) in values.iter_mut().zip(NAMES) {
         *value = read(env, name)?;
     }
-    let var = |name: &str| NAMES.iter().position(|&n| n == name).and_then(|at| values[at]);
+    let var = |name: &str| NAMES.iter().zip(values.iter())
+        .find_map(|(&n, &value)| if n == name { value } else { None });
     Ok(blaze_report::frame::detect(&var, out.is_terminal(), out.size().map(|size| size.cols), color))
 }
 

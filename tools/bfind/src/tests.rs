@@ -40,7 +40,7 @@ use crate::rank::{
 };
 use crate::signals::{
     ActorKind, EventKind, LedgerError, SignalEvent, SignalLedger, collect_positive_navboost_docs,
-    doc_id_for_rel_path, query_signature,
+    doc_id_for_path, doc_id_for_rel_path, query_signature,
 };
 use crate::simd_scan::{is_likely_binary, scan_content};
 use crate::tokenize::{MatchKind, TokenIter, canonical_stem_into, match_name_term};
@@ -593,6 +593,30 @@ fn index_roundtrip_determinism_and_always_scan_overflow() {
 }
 
 #[test]
+fn postings_decode_adjacent_ids_and_reject_invalid_varints() {
+    // The first ID is absolute. Subsequent values count skipped IDs.
+    let ids = IndexView::decode_postings(&[0, 0, 127, 0x80, 1], 4);
+    assert!(ids.eq([0u32, 1, 129, 258]));
+    assert!(IndexView::decode_postings(&[1, 2], 1).eq([1u32]));
+
+    let malformed: &[&[u8]] = &[
+        &[0x80],                         // truncated
+        &[0x80, 0, 1],                   // redundant high zero
+        &[0xff, 0xff, 0xff, 0xff, 0x10, 1], // exceeds u32
+        &[0x80, 0x80, 0x80, 0x80, 0x80, 1], // sixth byte
+    ];
+    for &bytes in malformed {
+        let mut ids = IndexView::decode_postings(bytes, 2);
+        assert_eq!(ids.next(), None);
+        assert_eq!(ids.next(), None);
+    }
+    let mut ids = IndexView::decode_postings(&[0xff, 0xff, 0xff, 0xff, 0x0f, 0, 1], 3);
+    assert_eq!(ids.next(), Some(u32::MAX));
+    assert_eq!(ids.next(), None);
+    assert_eq!(ids.next(), None);
+}
+
+#[test]
 fn index_rejects_corrupt_truncated_bad_magic_version_and_root_loudly() {
     let alloc = test_alloc();
     let root_hash = hash_root_path(b"/Volumes/Projects/blaze");
@@ -621,13 +645,15 @@ fn index_rejects_corrupt_truncated_bad_magic_version_and_root_loudly() {
         IndexError::BadMagic(*b"XFX1")
     );
 
-    // 3. Wrong format version
+    // 3. Reject both the previous format and an unknown future version.
     let mut bad_ver = bytes.as_slice().to_vec();
-    bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
-    assert_eq!(
-        IndexView::open(&bad_ver, Some(root_hash)).unwrap_err(),
-        IndexError::UnsupportedVersion { found: 99, expected: INDEX_VERSION }
-    );
+    for found in [3u32, 99] {
+        bad_ver[4..8].copy_from_slice(&found.to_le_bytes());
+        assert_eq!(
+            IndexView::open(&bad_ver, Some(root_hash)).unwrap_err(),
+            IndexError::UnsupportedVersion { found, expected: INDEX_VERSION }
+        );
+    }
 
     // 4. Single flipped payload byte -> BLAKE3 checksum mismatch!
     let mut flipped = bytes.as_slice().to_vec();
@@ -1753,6 +1779,11 @@ fn cross_script_folding_diacritics_kana_and_cjk_bigrams() {
     let mut tris = OwnVec::new_in(alloc);
     let out = ext.extract_into("café".as_bytes(), &mut tris);
     assert!(matches!(out, ExtractOutcome::Indexed(n) if n >= 2));
+}
+
+#[test]
+fn signal_id_from_filesystem_root_matches_canonical_path() {
+    assert_eq!(doc_id_for_rel_path("/", "tmp/file"), doc_id_for_path("/tmp/file"));
 }
 
 #[test]

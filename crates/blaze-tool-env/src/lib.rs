@@ -47,22 +47,29 @@ use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
 
-struct EnvText<'a>(Guarded<'a, CapString>);
+struct EnvText<'a> {
+    buffer: Guarded<'a, CapString>,
+    status: Result<(), blaze_own::AllocFailure>,
+}
 
 impl<'a> EnvText<'a> {
     fn new(arena: blaze_own::Arena<'a>) -> Self {
-        Self(guard(CapString::new(), arena.alloc()))
+        Self { buffer: guard(CapString::new(), arena.alloc()), status: Ok(()) }
     }
 
-    fn as_str(&self) -> &str {
-        self.0.0.as_str()
+    fn as_str(&self) -> Result<&str, CliError> {
+        self.status.as_ref().map_err(|_| core_err(EnvError::AllocFailed))?;
+        Ok(self.buffer.as_str())
     }
 }
 
 impl Put for EnvText<'_> {
     fn put_str(&mut self, text: &str) {
-        with alloc = self.0.1 {
-            self.0.0.push_str(text);
+        // Put cannot return errors. Keep the first failure until the caller reads the text.
+        if self.status.is_ok() {
+            with alloc = self.buffer.1 {
+                self.status = self.buffer.0.try_push_str(text);
+            }
         }
     }
 }
@@ -245,7 +252,7 @@ fn artifact_bytes<'a>(
     file.str(path).byte(b'/').str(leaf);
     let mut bytes = Bytes::new_in(scratch, "local artifact");
     const LIMIT: usize = 512 << 20;
-    let count = home.read_range_confined(cx, &Path::new(file.as_str())?, 0, LIMIT + 1, &mut bytes)?;
+    let count = home.read_range_confined(cx, &Path::new(file.as_str()?)?, 0, LIMIT + 1, &mut bytes)?;
     if count != bytes.len() || count > LIMIT {
         return Err(CliError::Usage("inconsistent artifact length or artifact larger than 512 MiB"));
     }
@@ -282,10 +289,10 @@ fn local_artifact<'a>(
     path.str("store/env/").str(pkg.blake3_digest.0.encode_hex_into(&mut hex)).str("/bin");
     let scratch = Frame::with_reserve(513 << 20, Tag::Other)
         .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
-    let bytes = artifact_bytes(cx, home, path.as_str(), pkg.name, spec.bin, &scratch)?;
+    let bytes = artifact_bytes(cx, home, path.as_str()?, pkg.name, spec.bin, &scratch)?;
     let raw = arena.try_put_slice(bytes.as_slice()).map_err(|_| core_err(EnvError::AllocFailed))?;
     let verified = verify_bytes(pkg, raw, arena)?;
-    if verified.as_locked().store_rel_path != path.as_str() {
+    if verified.as_locked().store_rel_path != path.as_str()? {
         return Err(CliError::Usage("verified artifact path differs from the path read"));
     }
     Ok(verified)
@@ -484,7 +491,7 @@ fn run_update(
         }
         let mut line = EnvText::new(arena);
         if render_freshness_banner(&status, err.is_terminal(), &mut line) {
-            err.write(cx, line.as_str())?;
+            err.write(cx, line.as_str()?)?;
             return Ok(Status::FAILED);
         }
         out.line(cx, "blaze is up to date (verified lockfiles current)")?;
@@ -504,7 +511,7 @@ fn run_update(
                 .show(&locked.lock_digest())
                 .byte(b')');
         }
-        out.line(cx, msg.as_str())?;
+        out.line(cx, msg.as_str()?)?;
     } else if let Some(hdir) = home_dir {
         if status != blaze_env::FreshnessStatus::Current {
             return Err(CliError::Usage("a newer release is required but no verified local update is available"));
@@ -556,7 +563,7 @@ fn run_env(
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n        .var(\"BLAZE_ENV_ACTIVE\", \"1\")\n}\n");
             }
-            let text = arena.try_put_str(starter.as_str()).map_err(|_| core_err(EnvError::AllocFailed))?;
+            let text = arena.try_put_str(starter.as_str()?).map_err(|_| core_err(EnvError::AllocFailed))?;
             let locked = lock_repo_env(cx, &root, open_blaze_home_dir(cx, fs, env)?.as_ref(), Some(text), arena)?;
             let mut msg = EnvText::new(arena);
             {
@@ -565,7 +572,7 @@ fn run_env(
                     .show(&locked.lock_digest())
                     .byte(b')');
             }
-            out.line(cx, msg.as_str())?;
+            out.line(cx, msg.as_str()?)?;
             Ok(Status::OK)
         }
         "lock" | "update" => {
@@ -579,7 +586,7 @@ fn run_env(
                     .show(&locked.lock_digest())
                     .byte(b')');
             }
-            out.line(cx, msg.as_str())?;
+            out.line(cx, msg.as_str()?)?;
             Ok(Status::OK)
         }
         "status" => {
@@ -620,7 +627,7 @@ fn run_env(
                                 .str(",\"digest\":\"").show(&lock.lock_digest()).str("\"}");
                         }
                     }
-                    out.line(cx, msg.as_str())?;
+                    out.line(cx, msg.as_str()?)?;
                     return Ok(Status::OK);
                 }
                 match validated {
@@ -643,7 +650,7 @@ fn run_env(
                     }
                 }
             }
-            out.line(cx, msg.as_str())?;
+            out.line(cx, msg.as_str()?)?;
             Ok(Status::OK)
         }
         "hook" => {
@@ -652,7 +659,7 @@ fn run_env(
                 .ok_or(CliError::Usage("`blaze env hook` requires a shell: `bash`, `zsh`, or `fish`"))?;
             let mut hook = EnvText::new(arena);
             render_shell_hook(shell, &mut hook);
-            out.write(cx, hook.as_str())?;
+            out.write(cx, hook.as_str()?)?;
             Ok(Status::OK)
         }
         "apply" => {
@@ -737,7 +744,7 @@ fn run_env(
 
             let mut script = EnvText::new(arena);
             render_shell_delta(&delta, shell, &mut script);
-            out.write(cx, script.as_str())?;
+            out.write(cx, script.as_str()?)?;
             Ok(Status::OK)
         }
         _action => Err(CliError::Usage("unknown `blaze env` action")),
@@ -864,6 +871,7 @@ fn run_home_action(
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n        .shell(\"zsh\")\n}\n");
             }
+            let text = starter.as_str()?;
             if dry_run {
                 if home_dir.stat(cx, &Path::new(HOME_CONFIG_FILE)?)?.is_some() {
                     return Err(CliError::Usage("refusing to overwrite home.rs"));
@@ -871,7 +879,7 @@ fn run_home_action(
                 out.line(cx, "would initialize home.rs")?;
                 return Ok(Status::OK);
             }
-            initialize(cx, &home_dir, HOME_CONFIG_FILE, starter.as_str().as_bytes())?;
+            initialize(cx, &home_dir, HOME_CONFIG_FILE, text.as_bytes())?;
             out.line(cx, "initialized `~/.blaze/home.rs` (standalone HomeSpec)")?;
             Ok(Status::OK)
         }
@@ -918,7 +926,7 @@ fn run_home_action(
                     .show(&sealed.lock_digest())
                     .byte(b')');
             }
-            out.line(cx, msg.as_str())?;
+            out.line(cx, msg.as_str()?)?;
             Ok(Status::OK)
         }
         "diff" | "switch" => {
@@ -931,7 +939,7 @@ fn run_home_action(
 
             let mut summary = EnvText::new(arena);
             render_switch_summary(&plan, &mut summary);
-            out.write(cx, summary.as_str())?;
+            out.write(cx, summary.as_str()?)?;
             if action == "diff" {
                 return Ok(Status::OK);
             }
@@ -958,7 +966,7 @@ fn run_home_action(
                     .show(&rec.system_blake3)
                     .byte(b')');
             }
-            out.line(cx, line.as_str())?;
+            out.line(cx, line.as_str()?)?;
             Ok(Status::OK)
         }
         "rollback" => {
@@ -979,7 +987,7 @@ fn run_home_action(
                     .show(&rec.system_blake3)
                     .byte(b')');
             }
-            out.line(cx, line.as_str())?;
+            out.line(cx, line.as_str()?)?;
             Ok(Status::OK)
         }
         "status" => {
@@ -1006,7 +1014,7 @@ fn run_home_action(
                     line.put_str("blaze home: no active generation (run `blaze home init && blaze home lock && blaze home switch`)");
                 }
             }
-            out.line(cx, line.as_str())?;
+            out.line(cx, line.as_str()?)?;
             Ok(Status::OK)
         }
         _action => Err(CliError::Usage("unknown `blaze home` action")),
@@ -1048,7 +1056,7 @@ fn run_os(
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n}\n");
             }
-            let starter_str = arena.try_put_str(starter.as_str()).map_err(|_| core_err(EnvError::AllocFailed))?;
+            let starter_str = arena.try_put_str(starter.as_str()?).map_err(|_| core_err(EnvError::AllocFailed))?;
             let spec = eval_system_source(starter_str, host, PureEvalBudget::SHIPPED, arena)
                 .map_err(core_err)?;
             let dir = state_dir()?;
@@ -1094,7 +1102,7 @@ fn run_os(
 
             let mut summary = EnvText::new(arena);
             render_switch_summary(&plan, &mut summary);
-            out.write(cx, summary.as_str())?;
+            out.write(cx, summary.as_str()?)?;
             if action == "diff" {
                 return Ok(Status::OK);
             }
@@ -1138,7 +1146,7 @@ fn run_os(
                     .show(&rec.system_blake3)
                     .byte(b')');
             }
-            out.line(cx, line.as_str())?;
+            out.line(cx, line.as_str()?)?;
             Ok(Status::OK)
         }
         "rollback" => {
@@ -1166,7 +1174,7 @@ fn run_os(
                     .show(&rec.system_blake3)
                     .byte(b')');
             }
-            out.line(cx, line.as_str())?;
+            out.line(cx, line.as_str()?)?;
             Ok(Status::OK)
         }
         "generations" => {
@@ -1195,7 +1203,7 @@ fn run_os(
                         .byte(b'\n');
                 }
             }
-            out.write(cx, buf.as_str())?;
+            out.write(cx, buf.as_str()?)?;
             Ok(Status::OK)
         }
         "status" => {
@@ -1217,7 +1225,7 @@ fn run_os(
                     line.put_str("blazeOS: no active generation (run `blaze os init && blaze os switch`)");
                 }
             }
-            out.line(cx, line.as_str())?;
+            out.line(cx, line.as_str()?)?;
             Ok(Status::OK)
         }
         _action => Err(CliError::Usage("unknown `blaze os` action")),

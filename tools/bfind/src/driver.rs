@@ -153,10 +153,18 @@ struct SharedState<'q> {
 impl SharedState<'_> {
     fn record_limit(&self, reason: &'static str) {
         self.stop.store(true, Ordering::Relaxed);
-        let mut guard = self.hit_limit_reason.lock().unwrap();
+        let mut guard = self.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(reason);
         }
+    }
+}
+
+impl EntryMeta {
+    fn name<'a>(&self, pool: &'a [u8]) -> Option<&'a str> {
+        let start = usize::try_from(self.name_start).ok()?;
+        let end = start.checked_add(usize::from(self.name_len))?;
+        core::str::from_utf8(pool.get(start..end)?).ok()
     }
 }
 
@@ -211,15 +219,16 @@ impl WorkerScratch {
         }
     }
 
-    fn read_entries(&mut self, dir_fd: Fd, no_ignore: bool) -> Option<DirMarkers> {
+    fn read_entries(&mut self, dir_fd: Fd, no_ignore: bool) -> Result<DirMarkers, &'static str> {
         self.name_pool.clear();
         self.entries.clear();
         let mut has_project_marker = false;
         let mut has_gitignore = false;
         let mut has_dot_ignore = false;
+        let mut entries_complete = true;
 
         let list_ok = list_dir_entries(dir_fd, &mut self.bulk_buf, |ent| {
-            if ent.name == "." || ent.name == ".." {
+            if !entries_complete || ent.name == "." || ent.name == ".." {
                 return;
             }
             if is_project_marker(ent.name) {
@@ -233,11 +242,17 @@ impl WorkerScratch {
                 }
             }
             let Ok(name_len) = u16::try_from(ent.name.len()) else {
+                entries_complete = false;
                 return;
             };
             let Ok(name_start) = u32::try_from(self.name_pool.len()) else {
+                entries_complete = false;
                 return;
             };
+            if self.name_pool.try_reserve(ent.name.len()).is_err() || self.entries.try_reserve(1).is_err() {
+                entries_complete = false;
+                return;
+            }
             self.name_pool.extend_from_slice(ent.name.as_bytes());
             self.entries.push(EntryMeta {
                 name_start,
@@ -248,7 +263,13 @@ impl WorkerScratch {
                 mtime_secs: ent.mtime_secs,
             });
         });
-        list_ok.then_some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore })
+        if !entries_complete {
+            return Err("directory entry capacity");
+        }
+        if !list_ok {
+            return Err("directory enumeration failed");
+        }
+        Ok(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore })
     }
 }
 
@@ -265,17 +286,11 @@ pub fn parallel_walk(
         .map_err(|e| format!("{}: cannot open directory: {e}", root.display()))?;
     let root_fd = root_owned.fd();
 
-    let num_threads = if cfg.threads > 0 {
-        cfg.threads
-    } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 16)
-    };
+    let num_threads = resolve_threads(cfg.threads);
 
     let timeout_ms = if cfg.timeout_ms == 0 { 30_000 } else { cfg.timeout_ms };
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms))
+        .ok_or("walk timeout exceeds clock range")?;
 
     let mut initial_shallow = VecDeque::with_capacity(64);
     initial_shallow.push_back(DirTask {
@@ -313,32 +328,13 @@ pub fn parallel_walk(
         for _ in 0..num_threads {
             let shared_ref = &shared;
             let results_ref = &worker_results;
-            scope.spawn(move || {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
                 let mut local_cands = OwnVec::new_in(alloc);
                 let mut local_stats = CorpusStats::default();
                 let mut scratch = WorkerScratch::new();
 
                 loop {
-                    let task = {
-                        let mut q = shared_ref.queue.lock().unwrap();
-                        loop {
-                            if shared_ref.stop.load(Ordering::Relaxed) {
-                                q.done = true;
-                                shared_ref.cv.notify_all();
-                                break None;
-                            }
-                            if let Some(t) = q.shallow.pop_front().or_else(|| q.deep.pop_front()) {
-                                q.active_workers += 1;
-                                break Some(t);
-                            }
-                            if q.active_workers == 0 {
-                                q.done = true;
-                                shared_ref.cv.notify_all();
-                                break None;
-                            }
-                            q = shared_ref.cv.wait(q).unwrap();
-                        }
-                    };
+                    let task = pop_work(&shared_ref.queue, &shared_ref.cv, &shared_ref.stop);
 
                     let Some(task) = task else {
                         break;
@@ -354,39 +350,25 @@ pub fn parallel_walk(
                         alloc,
                     );
 
-                    {
-                        let mut q = shared_ref.queue.lock().unwrap();
-                        q.active_workers -= 1;
-                        if !shared_ref.stop.load(Ordering::Relaxed) {
-                            let added = !scratch.child_batch.is_empty();
-                            for child in scratch.child_batch.drain(..) {
-                                if child.depth <= 2 {
-                                    q.shallow.push_back(child);
-                                } else {
-                                    q.deep.push_back(child);
-                                }
-                            }
-                            if added {
-                                shared_ref.cv.notify_all();
-                            }
-                        }
-                        if q.active_workers == 0 && q.shallow.is_empty() && q.deep.is_empty() {
-                            q.done = true;
-                            shared_ref.cv.notify_all();
-                        }
-                    }
+                    push_children(
+                        &shared_ref.queue,
+                        &shared_ref.cv,
+                        &shared_ref.stop,
+                        &mut scratch.child_batch,
+                    );
                 }
 
-                results_ref.lock().unwrap().push((local_cands, local_stats));
-            });
+                results_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((local_cands, local_stats));
+            }).map_err(|e| format!("cannot start walk worker: {e}"))?;
         }
-    });
+        Ok::<(), String>(())
+    })?;
 
     let _ = close(root_owned);
 
     let mut merged_cands = OwnVec::new_in(alloc);
     let mut merged_stats = CorpusStats::default();
-    let batches = worker_results.into_inner().unwrap();
+    let batches = worker_results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     let total_cap: usize = batches.iter().map(|(v, _)| v.len()).sum();
     let _ = merged_cands.try_reserve(total_cap);
     for (cands, stats) in batches {
@@ -395,7 +377,7 @@ pub fn parallel_walk(
             let _ = merged_cands.try_push(c);
         }
     }
-    merged_stats.hit_limit = *shared.hit_limit_reason.lock().unwrap();
+    merged_stats.hit_limit = *shared.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
     Ok((merged_cands, merged_stats))
 }
@@ -457,24 +439,15 @@ fn read_and_extract_snippets(
     pbuf: &mut [u8; 4096],
     alloc: SharedAlloc<'static>,
 ) -> Option<OwnVec<bfind::simd_scan::Snippet<'static>, SharedAlloc<'static>>> {
-    let want = (file_size.min(max_file_size)) as usize;
-    if want == 0 {
-        return None;
-    }
-    let file_fd = open_file_beneath_no_symlinks(root_fd, rel_path, pbuf)?;
-
-    if read_buf.len() < want {
-        read_buf.resize(want, 0);
-    }
-    let filled = pread_exact_into(file_fd.fd(), &mut read_buf[..want]);
-    let _ = close(file_fd);
-    let filled = filled?;
+    let want = usize::try_from(file_size.min(max_file_size)).ok()?;
+    let filled = read_file_at_fd_into(root_fd, rel_path, want, read_buf, pbuf)?;
+    let data = read_buf.get(..filled)?;
     let ext = file_extension(split_path(rel_path).1);
     if is_pdf_ext(ext) {
-        let pdf = extract_pdf(&read_buf[..filled], PdfLimits::standard(), alloc);
+        let pdf = extract_pdf(data, PdfLimits::standard(), alloc);
         return scan_content(pdf.text.as_bytes(), query, 2, alloc).map(|c| c.snippets);
     }
-    scan_content(&read_buf[..filled], query, 2, alloc).map(|c| c.snippets)
+    scan_content(data, query, 2, alloc).map(|c| c.snippets)
 }
 
 fn process_directory(
@@ -512,14 +485,17 @@ fn process_directory(
 
     local_stats.total_dirs_scanned += 1;
 
-    let Some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore }) =
-        scratch.read_entries(dir_fd, shared.cfg.no_ignore)
-    else {
-        if let Some(fd) = owned_dir_fd {
-            let _ = close(fd);
-        }
-        return;
-    };
+    let DirMarkers { has_project_marker, has_gitignore, has_dot_ignore } =
+        match scratch.read_entries(dir_fd, shared.cfg.no_ignore) {
+            Ok(markers) => markers,
+            Err(reason) => {
+                shared.record_limit(reason);
+                if let Some(fd) = owned_dir_fd {
+                    let _ = close(fd);
+                }
+                return;
+            }
+        };
 
     let current_project_bucket: &str = if has_project_marker && !task.rel_path.is_empty() {
         &task.rel_path
@@ -623,15 +599,11 @@ fn process_directory(
     let prefix_len = scratch.path_scratch.len();
     let mut pbuf = [0u8; 4096];
 
-    let entry_count = scratch.entries.len();
-    for idx in 0..entry_count {
+    for ent in scratch.entries.iter().copied() {
         if shared.stop.load(Ordering::Relaxed) {
             break;
         }
-        let ent = scratch.entries[idx];
-        let ns = ent.name_start as usize;
-        let ne = ns + ent.name_len as usize;
-        let Ok(name) = core::str::from_utf8(&scratch.name_pool[ns..ne]) else {
+        let Some(name) = ent.name(&scratch.name_pool) else {
             continue;
         };
 
@@ -747,7 +719,7 @@ fn process_directory(
 fn pread_exact_into(fd: Fd, target: &mut [u8]) -> Option<usize> {
     let mut filled = 0usize;
     while filled < target.len() {
-        match pread(fd, &mut target[filled..], filled as u64) {
+        match pread(fd, target.get_mut(filled..)?, u64::try_from(filled).ok()?) {
             Ok(0) => break,
             Ok(n) => filled = filled.checked_add(n).filter(|&end| end <= target.len())?,
             Err(Errno::Intr) => continue,
@@ -766,11 +738,11 @@ fn read_small_file_at(dir_fd: Fd, name: &core::ffi::CStr, cap: usize) -> Option<
     let mut off = 0u64;
     while out.len() < cap {
         let want = (cap - out.len()).min(chunk.len());
-        match pread(fd.fd(), &mut chunk[..want], off) {
+        match pread(fd.fd(), chunk.get_mut(..want)?, off) {
             Ok(0) => break,
             Ok(n) => {
-                out.extend_from_slice(&chunk[..n]);
-                off += n as u64;
+                out.extend_from_slice(chunk.get(..want)?.get(..n)?);
+                off = off.checked_add(u64::try_from(n).ok()?)?;
             }
             Err(_) => {
                 let _ = close(fd);
@@ -783,16 +755,7 @@ fn read_small_file_at(dir_fd: Fd, name: &core::ffi::CStr, cap: usize) -> Option<
 }
 
 fn record_path_df(stats: &mut CorpusStats, pm: PathMatchSummary, term_count: usize) {
-    let tc = term_count.min(MAX_TERMS);
-    for i in 0..tc {
-        let bit = 1u64 << i;
-        if (pm.exact_term_mask & bit) != 0 {
-            stats.df_exact[i] += 1;
-            stats.df_any[i] += 1;
-        } else if (pm.non_exact_term_mask & bit) != 0 {
-            stats.df_any[i] += 1;
-        }
-    }
+    record_file_df(stats, pm, None, term_count);
 }
 
 fn record_file_df(
@@ -801,8 +764,8 @@ fn record_file_df(
     content: Option<&bfind::simd_scan::ContentScan<'_>>,
     term_count: usize,
 ) {
-    let tc = term_count.min(MAX_TERMS);
-    for i in 0..tc {
+    let frequencies = stats.df_exact.iter_mut().zip(stats.df_any.iter_mut());
+    for (i, (exact, any)) in frequencies.take(term_count.min(MAX_TERMS)).enumerate() {
         let bit = 1u64 << i;
         let path_exact = (pm.exact_term_mask & bit) != 0;
         let path_any = path_exact || (pm.non_exact_term_mask & bit) != 0;
@@ -811,10 +774,10 @@ fn record_file_df(
             None => (false, false),
         };
         if path_exact || cont_exact {
-            stats.df_exact[i] += 1;
-            stats.df_any[i] += 1;
+            *exact = exact.saturating_add(1);
+            *any = any.saturating_add(1);
         } else if path_any || cont_any {
-            stats.df_any[i] += 1;
+            *any = any.saturating_add(1);
         }
     }
 }
@@ -889,14 +852,21 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
             let Some(len_bytes) = buf.get(at..header_end) else {
                 return false;
             };
-            let entry_len = u32::from_ne_bytes(len_bytes.try_into().unwrap()) as usize;
+            let Ok(raw_len) = <[u8; 4]>::try_from(len_bytes) else {
+                return false;
+            };
+            let Ok(entry_len) = usize::try_from(u32::from_ne_bytes(raw_len)) else {
+                return false;
+            };
             let Some(end) = at.checked_add(entry_len) else {
                 return false;
             };
-            if entry_len < MIN_ENTRY || end > buf.len() {
+            if entry_len < MIN_ENTRY || entry_len % 4 != 0 || end > buf.len() {
                 return false;
             }
-            let entry = &buf[at..end];
+            let Some(entry) = buf.get(at..end) else {
+                return false;
+            };
             at = end;
 
             match decode_bulk_entry(entry) {
@@ -968,7 +938,7 @@ fn decode_bulk_entry(entry: &[u8]) -> BulkDecode<'_> {
     let Some(raw_name_off) = read_u32(&mut pos) else {
         return BulkDecode::Malformed;
     };
-    let Ok(name_off) = usize::try_from(raw_name_off as i32) else {
+    let Ok(name_off) = usize::try_from(i32::from_ne_bytes(raw_name_off.to_ne_bytes())) else {
         return BulkDecode::Malformed;
     };
     let Some(raw_name_len) = read_u32(&mut pos) else {
@@ -999,7 +969,7 @@ fn decode_bulk_entry(entry: &[u8]) -> BulkDecode<'_> {
         if read_u64(&mut pos).is_none() {
             return BulkDecode::Malformed;
         }
-        (secs as i64).max(0) as u64
+        u64::try_from(i64::from_ne_bytes(secs.to_ne_bytes())).unwrap_or(0)
     } else {
         0
     };
@@ -1025,7 +995,10 @@ fn decode_bulk_entry(entry: &[u8]) -> BulkDecode<'_> {
     if nul_pos == 0 || nul_pos + 1 != name_raw.len() {
         return BulkDecode::Malformed;
     }
-    let Ok(name) = core::str::from_utf8(&name_raw[..nul_pos]) else {
+    let Some(name_bytes) = name_raw.get(..nul_pos) else {
+        return BulkDecode::Malformed;
+    };
+    let Ok(name) = core::str::from_utf8(name_bytes) else {
         return BulkDecode::Skip;
     };
     BulkDecode::Entry(RawEntry {
@@ -1210,7 +1183,7 @@ pub fn map_index_storage(path: &Path) -> Result<IndexStorage, String> {
     Ok(IndexStorage(IndexStorageInner::Mapped { ptr, len: file_len }))
 }
 
-/// Opens a `BFX1` v3 index with parallel per-1-MiB-chunk Merkle verification!
+/// Opens a `BFX1` v4 index with parallel per-1-MiB-chunk Merkle verification.
 ///
 /// - Verifies the Merkle root over the small chunk-digest table (~10 KiB = < 0.1 ms) + chunk 0 ONCE.
 /// - When `verify_full == false` (default): `madvise(WillNeed)` + parallel BLAKE3 verification runs
@@ -1231,8 +1204,16 @@ pub fn open_index_parallel<'buf>(
     let advise_bytes = if verify_full { info.payload_end } else { info.meta_end };
     storage.advise_willneed_prefix(advise_bytes);
 
-    let payload = &bytes[..info.payload_end];
+    let payload = bytes.get(..info.payload_end).ok_or(IndexError::Truncated)?;
     let chunk_table = info.chunk_table;
+    let verify = |c: usize| -> Result<(), IndexError> {
+        let chunk = payload.chunks(CHECKSUM_CHUNK_SIZE).nth(c).ok_or(IndexError::Truncated)?;
+        let digest = chunk_table.chunks_exact(32).nth(c).ok_or(IndexError::Truncated)?;
+        if blaze_blake3::hash(chunk).as_slice() != digest {
+            return Err(IndexError::ChecksumMismatch);
+        }
+        Ok(())
+    };
 
     // Chunk 0 is already verified by `inspect_merkle_prefix`; verify `1..target_chunks` in parallel!
     if target_chunks > 1 {
@@ -1242,12 +1223,7 @@ pub fn open_index_parallel<'buf>(
 
         if num_threads == 1 || remaining_chunks < 2 {
             for c in 1..target_chunks {
-                let start = c * CHECKSUM_CHUNK_SIZE;
-                let end = (start + CHECKSUM_CHUNK_SIZE).min(payload.len());
-                let actual = blaze_blake3::hash(&payload[start..end]);
-                if actual.as_slice() != &chunk_table[c * 32..(c + 1) * 32] {
-                    return Err(IndexError::ChecksumMismatch);
-                }
+                verify(c)?;
             }
         } else {
             let chunks_per_worker = remaining_chunks.div_ceil(num_threads);
@@ -1259,22 +1235,20 @@ pub fn open_index_parallel<'buf>(
                     if c_start >= c_end {
                         break;
                     }
-                    scope.spawn(move || {
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
                         for c in c_start..c_end {
                             if mismatch_ref.load(Ordering::Relaxed) {
                                 return;
                             }
-                            let start = c * CHECKSUM_CHUNK_SIZE;
-                            let end = (start + CHECKSUM_CHUNK_SIZE).min(payload.len());
-                            let actual = blaze_blake3::hash(&payload[start..end]);
-                            if actual.as_slice() != &chunk_table[c * 32..(c + 1) * 32] {
+                            if verify(c).is_err() {
                                 mismatch_ref.store(true, Ordering::Relaxed);
                                 return;
                             }
                         }
-                    });
+                    }).map_err(|_| IndexError::AllocFailed)?;
                 }
-            });
+                Ok::<(), IndexError>(())
+            })?;
             if mismatch.load(Ordering::Relaxed) {
                 return Err(IndexError::ChecksumMismatch);
             }
@@ -1567,7 +1541,7 @@ struct BuildShared<'q> {
 impl BuildShared<'_> {
     fn record_limit(&self, reason: &'static str) {
         self.stop.store(true, Ordering::Relaxed);
-        let mut guard = self.hit_limit_reason.lock().unwrap();
+        let mut guard = self.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(reason);
         }
@@ -1592,7 +1566,8 @@ pub fn parallel_walk_and_build_index(
 
     let num_threads = resolve_threads(cfg.threads);
     let timeout_ms = if cfg.timeout_ms == 0 { 60_000 } else { cfg.timeout_ms };
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms))
+        .ok_or("walk timeout exceeds clock range")?;
 
     let mut initial_shallow = VecDeque::with_capacity(64);
     initial_shallow.push_back(DirTask {
@@ -1630,7 +1605,7 @@ pub fn parallel_walk_and_build_index(
         for _ in 0..num_threads {
             let shared_ref = &shared;
             let batches_ref = &batches_mu;
-            scope.spawn(move || {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
                 let mut batch = BuildBatch {
                     dirs: Vec::with_capacity(1024),
                     files: Vec::with_capacity(4096),
@@ -1657,14 +1632,15 @@ pub fn parallel_walk_and_build_index(
                     );
                 }
 
-                batches_ref.lock().unwrap().push(batch);
-            });
+                batches_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(batch);
+            }).map_err(|e| format!("cannot start walk worker: {e}"))?;
         }
-    });
+        Ok::<(), String>(())
+    })?;
 
     let _ = close(root_owned);
 
-    let batches = batches_mu.into_inner().unwrap();
+    let batches = batches_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     let total_dirs: usize = batches.iter().map(|b| b.dirs.len()).sum();
     let total_files: usize = batches.iter().map(|b| b.files.len()).sum();
     let total_tris: usize = batches.iter().map(|b| b.trigrams.len()).sum();
@@ -1687,8 +1663,8 @@ pub fn parallel_walk_and_build_index(
 
     for batch in batches {
         merged_stats.merge(&batch.stats);
-        total_files_read += batch.files_read;
-        total_bytes_read += batch.bytes_read;
+        total_files_read = total_files_read.saturating_add(batch.files_read);
+        total_bytes_read = total_bytes_read.saturating_add(batch.bytes_read);
         for c in batch.cands.into_iter() {
             let _ = merged_cands.try_push(c);
         }
@@ -1715,12 +1691,14 @@ pub fn parallel_walk_and_build_index(
                 f.doc_len_approx,
                 f.always_scan,
                 f.content_indexed,
-                &tri_slice[f.tri_start..f.tri_start + f.tri_len],
+                tri_slice.get(f.tri_start..f.tri_start.checked_add(f.tri_len)
+                    .ok_or("worker trigram range overflow")?)
+                    .ok_or("worker trigram range outside batch")?,
             );
         }
     }
 
-    let hit_limit = *shared.hit_limit_reason.lock().unwrap();
+    let hit_limit = *shared.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     merged_stats.hit_limit = hit_limit;
 
     let (index_bytes, header) = builder
@@ -1782,14 +1760,17 @@ fn process_directory_for_build(
 
     batch.stats.total_dirs_scanned += 1;
 
-    let Some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore }) =
-        scratch.read_entries(dir_fd, shared.cfg.no_ignore)
-    else {
-        if let Some(fd) = owned_dir_fd {
-            let _ = close(fd);
-        }
-        return;
-    };
+    let DirMarkers { has_project_marker, has_gitignore, has_dot_ignore } =
+        match scratch.read_entries(dir_fd, shared.cfg.no_ignore) {
+            Ok(markers) => markers,
+            Err(reason) => {
+                shared.record_limit(reason);
+                if let Some(fd) = owned_dir_fd {
+                    let _ = close(fd);
+                }
+                return;
+            }
+        };
 
     let current_project_bucket: &str = if has_project_marker && !task.rel_path.is_empty() {
         &task.rel_path
@@ -1904,15 +1885,11 @@ fn process_directory_for_build(
     let prefix_len = scratch.path_scratch.len();
     let mut pbuf = [0u8; 4096];
 
-    let entry_count = scratch.entries.len();
-    for idx in 0..entry_count {
+    for ent in scratch.entries.iter().copied() {
         if shared.stop.load(Ordering::Relaxed) {
             break;
         }
-        let ent = scratch.entries[idx];
-        let ns = ent.name_start as usize;
-        let ne = ns + ent.name_len as usize;
-        let Ok(name) = core::str::from_utf8(&scratch.name_pool[ns..ne]) else {
+        let Some(name) = ent.name(&scratch.name_pool) else {
             continue;
         };
 
@@ -1991,23 +1968,24 @@ fn process_directory_for_build(
             Some(_) | None => (false, PathMatchSummary::empty()),
         };
 
-        let mut read_filled: Option<usize> = None;
+        let mut read_data = None;
 
         if should_index_content {
-            if let Some(filled) = read_file_at_fd_into(dir_fd, name, ent.size as usize, &mut scratch.read_buf, &mut pbuf)
-            {
-                batch.files_read += 1;
-                batch.bytes_read += filled as u64;
-                batch.stats.total_files_read += 1;
-                batch.stats.total_bytes_read += filled as u64;
-                read_filled = Some(filled);
-
-                let data = &scratch.read_buf[..filled];
+            let read = usize::try_from(ent.size).ok().and_then(|want| {
+                read_file_at_fd_into(dir_fd, name, want, &mut scratch.read_buf, &mut pbuf)
+            });
+            if let Some(data) = read.and_then(|n| scratch.read_buf.get(..n)) {
+                let filled = data.len();
+                batch.files_read = batch.files_read.saturating_add(1);
+                batch.bytes_read = batch.bytes_read.saturating_add(filled as u64);
+                batch.stats.total_files_read = batch.files_read;
+                batch.stats.total_bytes_read = batch.bytes_read;
+                read_data = Some(data);
                 if is_pdf {
                     let pdf_doc = extract_pdf(data, PdfLimits::standard(), alloc);
                     if !pdf_doc.text.is_empty() {
-                        let dl = ((pdf_doc.text.len() / 5).max(1)).min(u32::MAX as usize) as u32;
-                        batch.stats.total_doc_len_sum += dl as u64;
+                        let dl = u32::try_from((pdf_doc.text.len() / 5).max(1)).unwrap_or(u32::MAX);
+                        batch.stats.total_doc_len_sum = batch.stats.total_doc_len_sum.saturating_add(u64::from(dl));
                         doc_len_approx = dl;
                         content_indexed = true;
                         match scratch.extractor.extract_into(pdf_doc.text.as_bytes(), &mut batch.trigrams) {
@@ -2016,8 +1994,8 @@ fn process_directory_for_build(
                         }
                     }
                 } else {
-                    let dl = ((filled / 5).max(1)).min(u32::MAX as usize) as u32;
-                    batch.stats.total_doc_len_sum += dl as u64;
+                    let dl = u32::try_from((filled / 5).max(1)).unwrap_or(u32::MAX);
+                    batch.stats.total_doc_len_sum = batch.stats.total_doc_len_sum.saturating_add(u64::from(dl));
                     if !is_likely_binary(data) {
                         doc_len_approx = dl;
                         content_indexed = true;
@@ -2051,7 +2029,7 @@ fn process_directory_for_build(
 
         if query_eligible {
             if let Some(cq) = shared.compiled {
-                let rich_opt = if let Some(filled) = read_filled {
+                let rich_opt = if let Some(data) = read_data {
                     evaluate_file_rich_with_bytes(
                         dir_fd,
                         name,
@@ -2066,7 +2044,7 @@ fn process_directory_for_build(
                         cq,
                         path_match,
                         shared.cfg,
-                        Some(&scratch.read_buf[..filled]),
+                        Some(data),
                         &mut pbuf,
                         alloc,
                     )
@@ -2146,7 +2124,7 @@ struct RefreshShared<'v> {
 impl RefreshShared<'_> {
     fn record_limit(&self, reason: &'static str) {
         self.stop.store(true, Ordering::Relaxed);
-        let mut guard = self.hit_limit_reason.lock().unwrap();
+        let mut guard = self.hit_limit_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(reason);
         }
@@ -2170,7 +2148,8 @@ pub fn incremental_refresh_index(
     let walk_started_secs = now_unix_secs();
     let num_threads = resolve_threads(cfg.threads);
     let timeout_ms = if cfg.timeout_ms == 0 { 60_000 } else { cfg.timeout_ms };
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms))
+        .ok_or("refresh timeout exceeds the monotonic clock range")?;
 
     let mut initial_shallow = VecDeque::with_capacity(64);
     initial_shallow.push_back(DirTask {
@@ -2205,7 +2184,7 @@ pub fn incremental_refresh_index(
         for _ in 0..num_threads {
             let shared_ref = &shared;
             let batches_ref = &batches_mu;
-            scope.spawn(move || {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
                 let mut batch = RefreshBatch {
                     dirs: OwnVec::new_in(alloc),
                     kept: OwnVec::new_in(alloc),
@@ -2230,14 +2209,15 @@ pub fn incremental_refresh_index(
                     );
                 }
 
-                batches_ref.lock().unwrap().push(batch);
-            });
+                batches_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(batch);
+            }).map_err(|e| format!("cannot start refresh worker: {e}"))?;
         }
-    });
+        Ok::<(), String>(())
+    })?;
 
     let _ = close(root_owned);
 
-    let batches = batches_mu.into_inner().unwrap();
+    let batches = batches_mu.into_inner().map_err(|_| "refresh batch lock poisoned")?;
     let total_dirs: usize = batches.iter().map(|b| b.dirs.len()).sum();
     let total_kept: usize = batches.iter().map(|b| b.kept.len()).sum();
     let total_changed: usize = batches.iter().map(|b| b.changed.len()).sum();
@@ -2253,8 +2233,8 @@ pub fn incremental_refresh_index(
     let mut bytes_read = 0u64;
 
     for batch in batches {
-        files_read += batch.files_read;
-        bytes_read += batch.bytes_read;
+        files_read = files_read.saturating_add(batch.files_read);
+        bytes_read = bytes_read.saturating_add(batch.bytes_read);
         for d in batch.dirs.into_iter() {
             let _ = all_dirs.try_push(d);
         }
@@ -2270,7 +2250,7 @@ pub fn incremental_refresh_index(
     let changed_reindexed = all_changed.len() as u64;
     let old_count = old_view.file_count() as u64;
     let deleted_removed = old_count.saturating_sub(unchanged_reused);
-    let hit_limit = *shared.hit_limit_reason.lock().unwrap();
+    let hit_limit = *shared.hit_limit_reason.lock().map_err(|_| "refresh limit lock poisoned")?;
 
     if let Some(reason) = hit_limit {
         return Err(format!(
@@ -2316,7 +2296,7 @@ fn process_directory_for_refresh(
     batch: &mut RefreshBatch,
     alloc: SharedAlloc<'static>,
 ) {
-    let dcount = shared.dirs_visited.fetch_add(1, Ordering::Relaxed) + 1;
+    let dcount = shared.dirs_visited.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     if dcount > shared.cfg.max_dirs {
         shared.record_limit("max_dirs");
         return;
@@ -2341,14 +2321,17 @@ fn process_directory_for_refresh(
         }
     };
 
-    let Some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore }) =
-        scratch.read_entries(dir_fd, shared.cfg.no_ignore)
-    else {
-        if let Some(fd) = owned_dir_fd {
-            let _ = close(fd);
-        }
-        return;
-    };
+    let DirMarkers { has_project_marker, has_gitignore, has_dot_ignore } =
+        match scratch.read_entries(dir_fd, shared.cfg.no_ignore) {
+            Ok(markers) => markers,
+            Err(reason) => {
+                shared.record_limit(reason);
+                if let Some(fd) = owned_dir_fd {
+                    let _ = close(fd);
+                }
+                return;
+            }
+        };
 
     let current_project_bucket: &str = if has_project_marker && !task.rel_path.is_empty() {
         &task.rel_path
@@ -2398,16 +2381,13 @@ fn process_directory_for_refresh(
     let prefix_len = scratch.path_scratch.len();
     let mut pbuf = [0u8; 4096];
 
-    let entry_count = scratch.entries.len();
-    for idx in 0..entry_count {
+    for &ent in &scratch.entries {
         if shared.stop.load(Ordering::Relaxed) {
             break;
         }
-        let ent = scratch.entries[idx];
-        let ns = ent.name_start as usize;
-        let ne = ns + ent.name_len as usize;
-        let Ok(name) = core::str::from_utf8(&scratch.name_pool[ns..ne]) else {
-            continue;
+        let Some(name) = ent.name(&scratch.name_pool) else {
+            shared.record_limit("invalid entry name");
+            break;
         };
 
         if !shared.cfg.include_hidden && name.starts_with('.') {
@@ -2442,7 +2422,7 @@ fn process_directory_for_refresh(
             continue;
         }
 
-        let fcount = shared.files_visited.fetch_add(1, Ordering::Relaxed) + 1;
+        let fcount = shared.files_visited.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         if fcount > shared.cfg.max_files {
             shared.record_limit("max_files");
             break;
@@ -2495,15 +2475,22 @@ fn process_directory_for_refresh(
             && ent.size > 0
             && ent.size <= shared.cfg.max_file_size
         {
-            if let Some(filled) = read_file_at_fd_into(dir_fd, name, ent.size as usize, &mut scratch.read_buf, &mut pbuf)
+            let Ok(want) = usize::try_from(ent.size) else {
+                shared.record_limit("file size exceeds address space");
+                break;
+            };
+            if let Some(filled) = read_file_at_fd_into(dir_fd, name, want, &mut scratch.read_buf, &mut pbuf)
             {
-                batch.files_read += 1;
-                batch.bytes_read += filled as u64;
-                let data = &scratch.read_buf[..filled];
+                batch.files_read = batch.files_read.saturating_add(1);
+                batch.bytes_read = batch.bytes_read.saturating_add(filled as u64);
+                let Some(data) = scratch.read_buf.get(..filled) else {
+                    shared.record_limit("invalid read length");
+                    break;
+                };
                 if is_pdf {
                     let pdf_doc = extract_pdf(data, PdfLimits::standard(), alloc);
                     if !pdf_doc.text.is_empty() {
-                        doc_len_approx = ((pdf_doc.text.len() / 5).max(1)).min(u32::MAX as usize) as u32;
+                        doc_len_approx = u32::try_from((pdf_doc.text.len() / 5).max(1)).unwrap_or(u32::MAX);
                         content_indexed = true;
                         match scratch.extractor.extract_into(pdf_doc.text.as_bytes(), &mut trigrams) {
                             ExtractOutcome::Indexed(_) => {}
@@ -2511,7 +2498,7 @@ fn process_directory_for_refresh(
                         }
                     }
                 } else if !is_likely_binary(data) {
-                    doc_len_approx = ((filled / 5).max(1)).min(u32::MAX as usize) as u32;
+                    doc_len_approx = u32::try_from((filled / 5).max(1)).unwrap_or(u32::MAX);
                     content_indexed = true;
                     match scratch.extractor.extract_into(data, &mut trigrams) {
                         ExtractOutcome::Indexed(_) => {}
@@ -2602,17 +2589,15 @@ pub fn search_with_index(
         path_hits: Vec<(u32, PathMatchSummary)>,
         excluded_ids: Vec<u32>,
         extra_scan_ids: Vec<u32>,
-        dir_df_exact: [u64; MAX_TERMS],
-        dir_df_any: [u64; MAX_TERMS],
+        dir_stats: CorpusStats,
     }
 
-    let score_chunk = |d_start: usize, d_end: usize, f_start: usize, f_end: usize| -> PathChunkResult {
+    let score_chunk = |d_start: usize, d_end: usize, f_start: usize, f_end: usize| -> Result<PathChunkResult, String> {
         let mut dir_cands = OwnVec::new_in(alloc);
         let mut path_hits = Vec::new();
         let mut excluded_ids = Vec::new();
         let mut extra_scan_ids = Vec::new();
-        let mut dir_df_exact = [0u64; MAX_TERMS];
-        let mut dir_df_any = [0u64; MAX_TERMS];
+        let mut dir_stats = CorpusStats::default();
 
         let term_count = query.terms.len().min(MAX_TERMS);
         let want_dirs = query.type_filter != TypeFilter::FilesOnly && !cfg.content_only;
@@ -2666,15 +2651,7 @@ pub fn search_with_index(
                     pm.any_hit()
                 };
                 if dir_ok {
-                    for ti in 0..term_count {
-                        let bit = 1u64 << ti;
-                        if (pm.exact_term_mask & bit) != 0 {
-                            dir_df_exact[ti] += 1;
-                            dir_df_any[ti] += 1;
-                        } else if (pm.non_exact_term_mask & bit) != 0 {
-                            dir_df_any[ti] += 1;
-                        }
-                    }
+                    record_path_df(&mut dir_stats, pm, term_count);
                     let mut rp = OwnString::new_in(alloc);
                     let _ = rp.try_push_str(d.rel_path);
                     let mut pb = OwnString::new_in(alloc);
@@ -2705,7 +2682,7 @@ pub fn search_with_index(
                 || compiled.required_kinds_mask != 0
                 || needs_extra_file_pool;
             for fi in f_start..f_end {
-                let fid = fi as u32;
+                let fid = u32::try_from(fi).map_err(|_| "file ID exceeds the index format")?;
                 let (rel_path, depth, size, mtime_secs, file_class) = if need_full_rec {
                     let Some(rec) = view.file(fid) else {
                         continue;
@@ -2764,14 +2741,13 @@ pub fn search_with_index(
             }
         }
 
-        PathChunkResult {
+        Ok(PathChunkResult {
             dir_cands,
             path_hits,
             excluded_ids,
             extra_scan_ids,
-            dir_df_exact,
-            dir_df_any,
-        }
+            dir_stats,
+        })
     };
 
     let d_total = view.dir_count();
@@ -2782,19 +2758,27 @@ pub fn search_with_index(
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunks);
             for t in 0..chunks {
-                let ds = (d_total * t) / chunks;
-                let de = (d_total * (t + 1)) / chunks;
-                let fs = (f_total * t) / chunks;
-                let fe = (f_total * (t + 1)) / chunks;
-                handles.push(scope.spawn(move || score_chunk(ds, de, fs, fe)));
+                // Divide before multiplying so even usize::MAX entries can be partitioned.
+                let boundary = |total: usize, part: usize| {
+                    (total / chunks) * part + (total % chunks).min(part)
+                };
+                let ds = boundary(d_total, t);
+                let de = boundary(d_total, t + 1);
+                let fs = boundary(f_total, t);
+                let fe = boundary(f_total, t + 1);
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || score_chunk(ds, de, fs, fe))
+                    .map_err(|e| format!("cannot start scoring worker: {e}"))?;
+                handles.push(worker);
             }
             for (slot, h) in results.iter_mut().zip(handles.into_iter()) {
-                *slot = Some(h.join().unwrap());
+                *slot = Some(h.join().map_err(|_| "path scoring worker failed")??);
             }
-        });
+            Ok::<(), String>(())
+        })?;
         results.into_iter().flatten().collect()
     } else {
-        vec![score_chunk(0, d_total, 0, f_total)]
+        vec![score_chunk(0, d_total, 0, f_total)?]
     };
 
     let mut merged_cands = OwnVec::new_in(alloc);
@@ -2809,10 +2793,7 @@ pub fn search_with_index(
         path_hits.extend(ch.path_hits);
         excluded_ids.extend(ch.excluded_ids);
         extra_scan_ids.extend(ch.extra_scan_ids);
-        for ti in 0..MAX_TERMS {
-            stats.df_exact[ti] += ch.dir_df_exact[ti];
-            stats.df_any[ti] += ch.dir_df_any[ti];
-        }
+        stats.merge(&ch.dir_stats);
     }
 
     // 2. Query trigram inverted index (with on-demand per-1-MiB-chunk Merkle verification!).
@@ -2846,7 +2827,7 @@ pub fn search_with_index(
                         std::thread::scope(|scope| {
                             let mismatch_ref = &mismatch;
                             for chunk_slice in tslice.chunks(per) {
-                                scope.spawn(move || {
+                                std::thread::Builder::new().spawn_scoped(scope, move || {
                                     for &c in chunk_slice {
                                         if mismatch_ref.load(Ordering::Relaxed) {
                                             return;
@@ -2856,9 +2837,10 @@ pub fn search_with_index(
                                             return;
                                         }
                                     }
-                                });
+                                }).map_err(|e| format!("cannot start verification worker: {e}"))?;
                             }
-                        });
+                            Ok::<(), String>(())
+                        })?;
                         if mismatch.load(Ordering::Relaxed) {
                             return Err(
                                 "index verification failed during trigram lookup: index BLAKE3 integrity checksum mismatch (re-run with --reindex)"
@@ -2873,7 +2855,8 @@ pub fn search_with_index(
                         }
                     }
                     for &c in touched.iter() {
-                        verified_bitset[c >> 6] |= 1u64 << (c & 63);
+                        let word = verified_bitset.get_mut(c >> 6).ok_or("posting chunk out of bounds")?;
+                        *word |= 1u64 << (c & 63);
                     }
                     pre_verified_posting_chunks = touched.len();
                 }
@@ -2890,14 +2873,14 @@ pub fn search_with_index(
             )
             .map_err(|err| format!("index verification failed during trigram lookup: {err} (re-run with --reindex)"))?;
             timings.candidates_selected = plan.file_ids.len();
-            timings.posting_chunks_verified = pre_verified_posting_chunks + plan.chunks_verified_on_demand;
+            timings.posting_chunks_verified = pre_verified_posting_chunks.saturating_add(plan.chunks_verified_on_demand);
             truncated_by_budget = plan.truncated_by_budget;
             term_df_upper = plan.term_df_upper;
 
             to_scan.reserve(plan.file_ids.len());
             let mut ex_pos = 0usize;
             for &fid in plan.file_ids.iter() {
-                while ex_pos < excluded_ids.len() && excluded_ids[ex_pos] < fid {
+                while excluded_ids.get(ex_pos).is_some_and(|id| *id < fid) {
                     ex_pos += 1;
                 }
                 if excluded_ids.get(ex_pos) == Some(&fid) {
@@ -2960,7 +2943,8 @@ pub fn search_with_index(
                 }
             }
             if !clause_term_bytes.is_empty() {
-                let mut doc_paths = Vec::with_capacity(to_scan.len());
+                let mut doc_paths = Vec::new();
+                doc_paths.try_reserve(to_scan.len()).map_err(|e| format!("cannot allocate candidate paths: {e}"))?;
                 for &fid in &to_scan {
                     let (path, _) = view.file_rel_path_and_depth(fid)
                         .ok_or_else(|| format!("--gpu-filter: invalid index path for file ID {fid}"))?;
@@ -3017,7 +3001,7 @@ pub fn search_with_index(
                     let next_ref = &next_idx;
                     let mut handles = Vec::with_capacity(worker_count);
                     for _ in 0..worker_count {
-                        handles.push(scope.spawn(move || {
+                        let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
                             let mut hits = Vec::new();
                             let mut read_buf = vec![0u8; INITIAL_READ_BUF];
                             let mut pbuf = [0u8; 4096];
@@ -3027,8 +3011,7 @@ pub fn search_with_index(
                                 if start >= scan_slice_ref.len() {
                                     break;
                                 }
-                                let end = (start + BATCH).min(scan_slice_ref.len());
-                                for &fid in &scan_slice_ref[start..end] {
+                                for &fid in scan_slice_ref.iter().skip(start).take(BATCH) {
                                     scan_one_candidate(
                                         root_fd,
                                         view,
@@ -3046,15 +3029,17 @@ pub fn search_with_index(
                                 }
                             }
                             (hits, local_stats.total_files_read, local_stats.total_bytes_read)
-                        }));
+                        }).map_err(|e| format!("cannot start candidate worker: {e}"))?;
+                        handles.push(worker);
                     }
                     for (slot, h) in outputs.iter_mut().zip(handles.into_iter()) {
-                        *slot = Some(h.join().unwrap());
+                        *slot = Some(h.join().map_err(|_| "candidate scan worker failed")?);
                     }
-                });
+                    Ok::<(), String>(())
+                })?;
                 for (hits, fr, br) in outputs.into_iter().flatten() {
-                    stats.total_files_read += fr;
-                    stats.total_bytes_read += br;
+                    stats.total_files_read = stats.total_files_read.saturating_add(fr);
+                    stats.total_bytes_read = stats.total_bytes_read.saturating_add(br);
                     rich_hits.extend(hits);
                 }
             } else {
@@ -3077,8 +3062,8 @@ pub fn search_with_index(
                         alloc,
                     );
                 }
-                stats.total_files_read += local_stats.total_files_read;
-                stats.total_bytes_read += local_stats.total_bytes_read;
+                stats.total_files_read = stats.total_files_read.saturating_add(local_stats.total_files_read);
+                stats.total_bytes_read = stats.total_bytes_read.saturating_add(local_stats.total_bytes_read);
             }
 
             // Parallel workers and GPU scheduling can both disturb the merge order.
@@ -3106,18 +3091,16 @@ pub fn search_with_index(
     let term_count = query.terms.len();
 
     while pi < path_hits.len() || rich_iter.peek().is_some() {
-        let p_id = path_hits.get(pi).map(|&(id, _)| id);
+        let path_hit = path_hits.get(pi).copied();
         let c_id = rich_iter.peek().map(|&(id, _)| id);
 
-        let (fid, pm, content_opt, extra_score, extra_boost, meta_snippets) = match (p_id, c_id) {
-            (Some(pid), Some(cid)) if pid == cid => {
-                let pm = path_hits[pi].1;
+        let (fid, pm, content_opt, extra_score, extra_boost, meta_snippets) = match (path_hit, c_id) {
+            (Some((pid, pm)), Some(cid)) if pid == cid => {
                 pi += 1;
-                let (_, r) = rich_iter.next().unwrap();
+                let (_, r) = rich_iter.next().ok_or("missing matching content hit")?;
                 (pid, pm, r.content, r.extra_score, r.extra_boost, r.meta_snippets)
             }
-            (Some(pid), Some(cid)) if pid < cid => {
-                let pm = path_hits[pi].1;
+            (Some((pid, pm)), Some(cid)) if pid < cid => {
                 pi += 1;
                 if cfg.content_only || need_rich_scan {
                     continue;
@@ -3125,11 +3108,10 @@ pub fn search_with_index(
                 (pid, pm, None, 0.0, 1.0, OwnVec::new_in(alloc))
             }
             (Some(_), Some(_)) | (None, Some(_)) => {
-                let (cid, r) = rich_iter.next().unwrap();
+                let (cid, r) = rich_iter.next().ok_or("missing content hit")?;
                 (cid, PathMatchSummary::empty(), r.content, r.extra_score, r.extra_boost, r.meta_snippets)
             }
-            (Some(pid), None) => {
-                let pm = path_hits[pi].1;
+            (Some((pid, pm)), None) => {
                 pi += 1;
                 if cfg.content_only || need_rich_scan {
                     continue;
@@ -3166,8 +3148,8 @@ pub fn search_with_index(
 
     // When large-corpus budget trimmed common single-clause terms, keep BM25F IDF corpus-accurate!
     if truncated_by_budget {
-        for ti in 0..query.terms.len().min(MAX_TERMS) {
-            stats.df_any[ti] = stats.df_any[ti].max(term_df_upper[ti]);
+        for (df, upper) in stats.df_any.iter_mut().zip(term_df_upper).take(term_count) {
+            *df = (*df).max(upper);
         }
     }
 
@@ -3195,7 +3177,10 @@ fn scan_one_candidate(
     let (_, basename) = split_path(rec.rel_path);
     let ext = file_extension(basename);
     let pm = match path_hits.binary_search_by_key(&fid, |&(id, _)| id) {
-        Ok(pos) => path_hits[pos].1,
+        Ok(pos) => {
+            let Some(&(_, pm)) = path_hits.get(pos) else { return };
+            pm
+        }
         Err(_) => PathMatchSummary::empty(),
     };
     if let Some(rich) = evaluate_file_rich(
@@ -3230,7 +3215,8 @@ pub fn elapsed_us(since: Instant) -> u64 {
 #[inline]
 fn resolve_threads(requested: usize) -> usize {
     if requested > 0 {
-        requested
+        // Bound the worker pool and per-worker scratch buffers even for hostile CLI counts.
+        requested.min(64)
     } else {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -3240,7 +3226,7 @@ fn resolve_threads(requested: usize) -> usize {
 }
 
 fn pop_work(queue: &Mutex<WorkQueue>, cv: &Condvar, stop: &AtomicBool) -> Option<DirTask> {
-    let mut q = queue.lock().unwrap();
+    let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
         if stop.load(Ordering::Relaxed) {
             q.done = true;
@@ -3256,7 +3242,7 @@ fn pop_work(queue: &Mutex<WorkQueue>, cv: &Condvar, stop: &AtomicBool) -> Option
             cv.notify_all();
             return None;
         }
-        q = cv.wait(q).unwrap();
+        q = cv.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }
 
@@ -3266,7 +3252,7 @@ fn push_children(
     stop: &AtomicBool,
     child_batch: &mut Vec<DirTask>,
 ) {
-    let mut q = queue.lock().unwrap();
+    let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     q.active_workers -= 1;
     if !stop.load(Ordering::Relaxed) {
         let added = !child_batch.is_empty();
@@ -3341,11 +3327,13 @@ fn read_file_at_fd_into(
     if want == 0 {
         return None;
     }
-    let file_fd = open_file_beneath_no_symlinks(dir_fd, rel_or_leaf, pbuf)?;
     if read_buf.len() < want {
+        read_buf.try_reserve_exact(want.checked_sub(read_buf.len())?).ok()?;
         read_buf.resize(want, 0);
     }
-    let filled = pread_exact_into(file_fd.fd(), &mut read_buf[..want]);
+    let target = read_buf.get_mut(..want)?;
+    let file_fd = open_file_beneath_no_symlinks(dir_fd, rel_or_leaf, pbuf)?;
+    let filled = pread_exact_into(file_fd.fd(), target);
     let _ = close(file_fd);
     filled
 }
@@ -3418,27 +3406,27 @@ fn evaluate_file_rich(
     // Bounded read ONLY for the file category needed!
     let mut loaded_len: Option<usize> = None;
     if want_pdf || want_code_sym || want_plain_text {
-        let want = (file_size.min(cfg.max_file_size)) as usize;
+        let want = usize::try_from(file_size.min(cfg.max_file_size)).ok()?;
         if let Some(filled) = read_file_at_fd_into(dir_fd, open_rel, want, read_buf, pbuf) {
             if let Some(ref mut st) = stats_opt {
-                st.total_files_read += 1;
-                st.total_bytes_read += filled as u64;
-                st.total_doc_len_sum += ((filled / 5).max(1)) as u64;
+                st.total_files_read = st.total_files_read.saturating_add(1);
+                st.total_bytes_read = st.total_bytes_read.saturating_add(filled as u64);
+                st.total_doc_len_sum = st.total_doc_len_sum.saturating_add(((filled / 5).max(1)) as u64);
             }
             loaded_len = Some(filled);
         }
     } else if want_image {
-        let want = (file_size.min(MAX_IMAGE_META_BYTES as u64)) as usize;
+        let want = usize::try_from(file_size.min(MAX_IMAGE_META_BYTES as u64)).ok()?;
         if let Some(filled) = read_file_at_fd_into(dir_fd, open_rel, want, read_buf, pbuf) {
             if let Some(ref mut st) = stats_opt {
-                st.total_files_read += 1;
-                st.total_bytes_read += filled as u64;
+                st.total_files_read = st.total_files_read.saturating_add(1);
+                st.total_bytes_read = st.total_bytes_read.saturating_add(filled as u64);
             }
             loaded_len = Some(filled);
         }
     }
 
-    let preloaded = loaded_len.map(|n| &read_buf[..n]);
+    let preloaded = loaded_len.and_then(|n| read_buf.get(..n));
     if want_video {
         return evaluate_video_file(
             dir_fd,
@@ -3705,19 +3693,19 @@ fn evaluate_video_file(
     mut stats_opt: Option<&mut CorpusStats>,
     alloc: SharedAlloc<'static>,
 ) -> Option<RichEvalResult<'static>> {
-    let head_want = (file_size.min(MAX_VIDEO_META_BYTES as u64)) as usize;
+    let head_want = usize::try_from(file_size.min(MAX_VIDEO_META_BYTES as u64)).ok()?;
     let mut video_meta = None;
     if head_want > 0 {
         if let Some(file_fd) = open_file_beneath_no_symlinks(dir_fd, open_rel, pbuf) {
             if read_buf.len() < head_want {
                 read_buf.resize(head_want, 0);
             }
-            if let Some(filled) = pread_exact_into(file_fd.fd(), &mut read_buf[..head_want]) {
+            if let Some(filled) = pread_exact_into(file_fd.fd(), read_buf.get_mut(..head_want)?) {
                 if let Some(ref mut st) = stats_opt {
-                    st.total_files_read += 1;
-                    st.total_bytes_read += filled as u64;
+                    st.total_files_read = st.total_files_read.saturating_add(1);
+                    st.total_bytes_read = st.total_bytes_read.saturating_add(filled as u64);
                 }
-                if let Ok(meta) = extract_video_metadata(&read_buf[..filled], alloc) {
+                if let Ok(meta) = extract_video_metadata(read_buf.get(..filled)?, alloc) {
                     video_meta = Some(meta);
                 }
                 // For non-faststart MP4/MOV files whose `moov` box follows a large `mdat`, walk
@@ -3728,17 +3716,17 @@ fn evaluate_video_file(
                     .is_none_or(|m| m.duration_secs.is_none() && m.width.is_none());
                 if missing_dims && file_size > MAX_VIDEO_META_BYTES as u64 {
                     if let Some((moov_off, moov_len)) = locate_aligned_mp4_moov(file_fd.fd(), file_size) {
-                        let read_len = (moov_len.min(MAX_VIDEO_META_BYTES as u64)) as usize;
+                        let read_len = usize::try_from(moov_len.min(MAX_VIDEO_META_BYTES as u64)).ok()?;
                         if read_len >= 8 {
                             if read_buf.len() < read_len {
                                 read_buf.resize(read_len, 0);
                             }
-                            if let Ok(n) = pread(file_fd.fd(), &mut read_buf[..read_len], moov_off) {
+                            if let Ok(n) = pread(file_fd.fd(), read_buf.get_mut(..read_len)?, moov_off) {
                                 if n >= 8 {
                                     if let Some(ref mut st) = stats_opt {
-                                        st.total_bytes_read += n as u64;
+                                        st.total_bytes_read = st.total_bytes_read.saturating_add(n as u64);
                                     }
-                                    if let Ok(moov_meta) = extract_video_metadata(&read_buf[..n], alloc) {
+                                    if let Ok(moov_meta) = extract_video_metadata(read_buf.get(..n)?, alloc) {
                                         if moov_meta.duration_secs.is_some() || moov_meta.width.is_some() {
                                             video_meta = Some(moov_meta);
                                         }
@@ -3756,15 +3744,15 @@ fn evaluate_video_file(
     // Check for sidecar `.srt` / `.vtt` / `.en.srt` / `.en.vtt` transcript next to the video!
     let mut sub_concat = OwnString::new_in(alloc);
     let mut matched_cue_snippet: Option<Snippet<'static>> = None;
-    if let Some(dot_pos) = open_rel.rfind('.') {
-        let stem_path = &open_rel[..dot_pos];
-        let mut sidecar_path = String::with_capacity(stem_path.len() + 8);
+    if let Some((stem_path, _)) = open_rel.rsplit_once('.') {
+        let mut sidecar_path = String::new();
+        sidecar_path.try_reserve(stem_path.len().checked_add(8)?).ok()?;
         for suffix in [".srt", ".vtt", ".en.srt", ".en.vtt"] {
             sidecar_path.clear();
             sidecar_path.push_str(stem_path);
             sidecar_path.push_str(suffix);
             if let Some(filled) = read_file_at_fd_into(dir_fd, &sidecar_path, MAX_SUBTITLE_BYTES, read_buf, pbuf) {
-                let cues = parse_subtitles(&read_buf[..filled], 2048, alloc);
+                let cues = parse_subtitles(read_buf.get(..filled)?, 2048, alloc);
                 for cue in cues.iter() {
                     if !sub_concat.is_empty() {
                         let _ = sub_concat.try_push('\n');
@@ -3874,16 +3862,15 @@ fn locate_aligned_mp4_moov(fd: Fd, file_size: u64) -> Option<(u64, u64)> {
     let mut hdr = [0u8; 16];
     let mut saw_isobmff = false;
     for _ in 0..64 {
-        if off.saturating_add(8) > file_size {
+        let remaining = file_size.checked_sub(off)?;
+        if remaining < 8 {
             return None;
         }
-        let want = (file_size - off).min(16) as usize;
-        let n = pread(fd, &mut hdr[..want], off).ok()?;
-        if n < 8 {
-            return None;
-        }
-        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
-        let btype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let want = usize::try_from(remaining.min(16)).ok()?;
+        let n = pread(fd, hdr.get_mut(..want)?, off).ok()?;
+        let bytes = hdr.get(..n)?;
+        let size32 = u64::from(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?));
+        let btype: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
         if !btype.iter().all(|&b| b.is_ascii_graphic() || b == b' ') {
             return None;
         }
@@ -3893,26 +3880,24 @@ fn locate_aligned_mp4_moov(fd: Fd, file_size: u64) -> Option<(u64, u64)> {
             return None;
         }
         let box_size = if size32 == 1 {
-            if n < 16 {
-                return None;
-            }
-            let large = u64::from_be_bytes([
-                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-            ]);
+            let large = u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?);
             if large < 16 {
                 return None;
             }
             large
         } else if size32 == 0 {
-            file_size - off
+            remaining
         } else {
             if size32 < 8 {
                 return None;
             }
             size32
         };
+        if box_size > remaining {
+            return None;
+        }
         if &btype == b"moov" {
-            return Some((off, box_size.min(file_size - off)));
+            return Some((off, box_size));
         }
         off = off.checked_add(box_size)?;
         if off >= file_size {
@@ -3979,7 +3964,7 @@ pub fn search_similar_images(
             }
             let (_, base) = split_path(rec.rel_path);
             let ext = file_extension(base);
-            if !is_image_ext(ext) || rec.size == 0 || rec.size > (8 << 20) {
+            if u32::from(rec.depth) > cfg.max_depth || !is_image_ext(ext) || rec.size == 0 || rec.size > (8 << 20) {
                 continue;
             }
             if !compiled.passes_fast_meta(
@@ -3995,11 +3980,11 @@ pub fn search_similar_images(
             ) {
                 continue;
             }
-            let want = (rec.size.min(8 << 20)) as usize;
+            let want = usize::try_from(rec.size.min(8 << 20)).map_err(|_| "image too large")?;
             if let Some(filled) = read_file_at_fd_into(root_fd, rec.rel_path, want, &mut read_buf, &mut pbuf) {
-                stats.total_files_read += 1;
-                stats.total_bytes_read += filled as u64;
-                if let Some(desc) = extract_visual_descriptor(&read_buf[..filled], alloc) {
+                stats.total_files_read = stats.total_files_read.saturating_add(1);
+                stats.total_bytes_read = stats.total_bytes_read.saturating_add(filled as u64);
+                if let Some(desc) = extract_visual_descriptor(read_buf.get(..filled).ok_or("invalid image read size")?, alloc) {
                     img_entries.push(ImgEntry {
                         rel_path: rec.rel_path.to_owned(),
                         project_bucket: rec.project_bucket.to_owned(),
@@ -4017,12 +4002,19 @@ pub fn search_similar_images(
         let mut stack = vec![(root.to_path_buf(), String::new(), 0u16)];
         let mut read_buf = vec![0u8; INITIAL_READ_BUF];
         while let Some((dir, rel_prefix, depth)) = stack.pop() {
-            if img_entries.len() >= MAX_SIMILAR_IMAGES || (depth as u32) > cfg.max_depth {
+            if img_entries.len() >= MAX_SIMILAR_IMAGES {
                 break;
             }
+            if u32::from(depth) >= cfg.max_depth {
+                continue;
+            }
+            let Some(child_depth) = depth.checked_add(1) else { continue };
             let Ok(rd) = fs::read_dir(&dir) else { continue };
-            stats.total_dirs_scanned += 1;
+            stats.total_dirs_scanned = stats.total_dirs_scanned.saturating_add(1);
             for ent in rd.flatten() {
+                if img_entries.len() >= MAX_SIMILAR_IMAGES {
+                    break;
+                }
                 let name_os = ent.file_name();
                 let Some(name) = name_os.to_str() else { continue };
                 if !cfg.include_hidden && name.starts_with('.') {
@@ -4038,9 +4030,9 @@ pub fn search_similar_images(
                     if !cfg.no_ignore && is_default_noise_dir(name) {
                         continue;
                     }
-                    stack.push((ent.path(), child_rel, depth + 1));
+                    stack.push((ent.path(), child_rel, child_depth));
                 } else if ft.is_file() {
-                    stats.total_files_scanned += 1;
+                    stats.total_files_scanned = stats.total_files_scanned.saturating_add(1);
                     let ext = file_extension(name);
                     if !is_image_ext(ext) {
                         continue;
@@ -4060,7 +4052,7 @@ pub fn search_similar_images(
                         &child_rel,
                         name,
                         ext,
-                        (depth + 1) as u32,
+                        u32::from(child_depth),
                         size,
                         mtime_secs,
                         now_secs,
@@ -4069,15 +4061,15 @@ pub fn search_similar_images(
                         continue;
                     }
                     if let Ok(bytes) = fs::read(ent.path()) {
-                        stats.total_files_read += 1;
-                        stats.total_bytes_read += bytes.len() as u64;
+                        stats.total_files_read = stats.total_files_read.saturating_add(1);
+                        stats.total_bytes_read = stats.total_bytes_read.saturating_add(bytes.len() as u64);
                         let _ = &mut read_buf;
                         if let Some(desc) = extract_visual_descriptor(&bytes, alloc) {
                             let proj = bfind::tokenize::default_project_bucket(&child_rel).to_owned();
                             img_entries.push(ImgEntry {
                                 rel_path: child_rel,
                                 project_bucket: proj,
-                                depth: depth + 1,
+                                depth: child_depth,
                                 size,
                                 mtime_secs,
                                 desc,
@@ -4135,7 +4127,7 @@ pub fn search_similar_images(
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -4161,9 +4153,37 @@ pub fn load_signal_ledger(
     if !meta.is_file() {
         return Err(format!("{}: BSG1 signal ledger is not a regular file", path.display()));
     }
+    let len = usize::try_from(meta.len())
+        .map_err(|_| format!("{}: BSG1 file exceeds address space", path.display()))?;
+    // Preflight only the v1/v2 storage layout before allocating for a potentially
+    // sparse file. The decoder below still verifies the header, checksum and records.
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header)
+        .map_err(|e| format!("{}: failed to read BSG1 header: {e}", path.display()))?;
+    let invalid_length = || format!("{}: invalid BSG1 ledger length", path.display());
+    let count_bytes = header.get(8..).ok_or_else(invalid_length)?;
+    let raw_count = u32::from_le_bytes(count_bytes.try_into().map_err(|_| invalid_length())?);
+    let count = usize::try_from(raw_count).map_err(|_| invalid_length())?;
+    let expected = count.checked_mul(28)
+        .and_then(|size| size.checked_add(header.len() + 32))
+        .ok_or_else(invalid_length)?;
+    if expected != len {
+        return Err(invalid_length());
+    }
+    std::alloc::Layout::array::<bfind::signals::SignalEvent>(count)
+        .map_err(|_| format!("{}: BSG1 events exceed address space", path.display()))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    bytes.try_reserve_exact(len)
+        .map_err(|e| format!("{}: cannot allocate BSG1 buffer: {e}", path.display()))?;
+    bytes.extend_from_slice(&header);
+    let remaining = meta.len().checked_sub(header.len() as u64).ok_or_else(invalid_length)?;
+    (&mut file).take(remaining).read_to_end(&mut bytes)
         .map_err(|e| format!("{}: failed to read BSG1 signal ledger: {e}", path.display()))?;
+    let trailing = file.read(&mut [0u8; 1])
+        .map_err(|e| format!("{}: cannot check BSG1 file length: {e}", path.display()))?;
+    if trailing != 0 || bytes.len() != len {
+        return Err(format!("{}: BSG1 file changed during read", path.display()));
+    }
     let ledger = SignalLedger::decode_bsg1(&bytes, alloc)
         .map_err(|e| format!("{}: corrupt BSG1 signal ledger: {e}", path.display()))?;
     Ok(Some(ledger))
@@ -4212,12 +4232,12 @@ where
     )
     .map_err(|e| format!("{}: failed to open signal ledger lock: {e}", lock_path.display()))?;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let lock_started = Instant::now();
     loop {
         match flock(lock_fd.fd(), LockOp::EXCLUSIVE | LockOp::NONBLOCK) {
             Ok(()) => break,
             Err(e) if e == Errno::Again || e == Errno::Intr => {
-                if Instant::now() >= deadline {
+                if lock_started.elapsed() >= Duration::from_secs(10) {
                     let _ = close(lock_fd);
                     return Err(format!(
                         "{}: timed out waiting for signal ledger lock",
@@ -4408,7 +4428,7 @@ pub fn inject_navboost_candidates(
             } else {
                 format!("{rel_dir}/{name}")
             };
-            let child_depth = depth + 1;
+            let Some(child_depth) = depth.checked_add(1) else { break };
             if ft.is_dir() {
                 if !cfg.no_ignore && is_default_noise_dir(name) {
                     continue;

@@ -288,7 +288,10 @@ fn resolve_target_scope<'a>(
         };
         // A single explicit file may have any name, just like a relative
         // target. Only the filesystem can distinguish it from a directory.
-        Path::new(&trimmed[1..])?;
+        let relative = trimmed.strip_prefix('/').ok_or(CliError::Usage(
+            "`blaze codemod`: expected an absolute target",
+        ))?;
+        Path::new(relative)?;
         let open = |base: &str, folder: &Path| {
             fs.home(cx, if base.is_empty() { "/" } else { base }, folder)
         };

@@ -179,15 +179,15 @@ OPTIONS:
 pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcome<'a>, CliError<'a>> {
     // Subcommand dispatch for persistent BSG1 Navboost voting & behavioral signals,
     // while keeping normal `bfind "<query>" [ROOT]` 100% unchanged!
-    if let Some(&first) = args.first() {
-        if first == "vote" && is_vote_subcommand(&args[1..]) {
-            return parse_vote_args(&args[1..], alloc);
+    if let Some((&first, rest)) = args.split_first() {
+        if first == "vote" && is_vote_subcommand(rest) {
+            return parse_vote_args(rest, alloc);
         }
-        if first == "touch" && is_touch_subcommand(&args[1..]) {
-            return parse_touch_args(&args[1..], alloc);
+        if first == "touch" && is_touch_subcommand(rest) {
+            return parse_touch_args(rest, alloc);
         }
-        if first == "signal" && is_signal_subcommand(&args[1..]) {
-            return parse_signal_args(&args[1..], alloc);
+        if first == "signal" && is_signal_subcommand(rest) {
+            return parse_signal_args(rest, alloc);
         }
     }
 
@@ -197,8 +197,7 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
     let mut after_double_dash = false;
     let mut i = 0usize;
 
-    while i < args.len() {
-        let arg = args[i];
+    while let Some(&arg) = args.get(i) {
         if after_double_dash {
             let _ = positionals.try_push(arg);
             i += 1;
@@ -362,76 +361,49 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
         return Ok(CliOutcome::Run(parsed));
     }
 
-    if parsed.index_only {
-        if positionals.len() == 1 {
+    let args = positionals.as_slice();
+    if parsed.index_only || parsed.query_tab.is_some() || parsed.query_json.is_some() {
+        if let [root] = args {
             let mut r = OwnString::new_in(alloc);
-            let _ = r.try_push_str(positionals[0]);
+            let _ = r.try_push_str(root);
             parsed.root = Some(r);
-        } else if positionals.len() > 1 {
+        } else if !args.is_empty() {
             return Err(cli_err(
                 alloc,
-                "--index-only",
+                if parsed.index_only { "--index-only" } else { "--query-tab/--query-json" },
                 "accepts at most one [ROOT] directory argument",
             ));
         }
         return Ok(CliOutcome::Run(parsed));
     }
 
-    if parsed.query_tab.is_some() || parsed.query_json.is_some() {
-        if positionals.len() == 1 {
-            let mut r = OwnString::new_in(alloc);
-            let _ = r.try_push_str(positionals[0]);
-            parsed.root = Some(r);
-        } else if positionals.len() > 1 {
-            return Err(cli_err(
-                alloc,
-                "--query-tab/--query-json",
-                "accepts at most one [ROOT] directory argument",
-            ));
-        }
-        return Ok(CliOutcome::Run(parsed));
-    }
-
-    if positionals.is_empty() {
+    let Some((&last, prefix)) = args.split_last() else {
         let mut h = OwnString::new_in(alloc);
         let _ = h.try_push_str(HELP_TEXT);
         return Ok(CliOutcome::Help(h));
-    }
-
-    // First positional is the query; optional second positional (if 2 positionals, or last positional
-    // if user ran `bfind insta story /Volumes/Projects` — driver checks if last positional is a dir).
-    // Standard form: `bfind <QUERY> [ROOT]`.
-    if positionals.len() == 1 {
-        let _ = parsed.query.try_push_str(positionals[0]);
-    } else if positionals.len() == 2 {
-        let _ = parsed.query.try_push_str(positionals[0]);
+    };
+    // A second positional is always ROOT. Longer queries require a path-like suffix.
+    let has_root = args.len() == 2
+        || (args.len() > 2
+            && (last.starts_with('/')
+                || last == "."
+                || last == ".."
+                || last.starts_with("./")
+                || last.starts_with("../")
+                || last.starts_with("~/")));
+    let words = if has_root {
         let mut r = OwnString::new_in(alloc);
-        let _ = r.try_push_str(positionals[1]);
+        let _ = r.try_push_str(last);
         parsed.root = Some(r);
+        prefix
     } else {
-        // Multi-word unquoted query like `bfind post instagram story /Volumes/Projects` or `bfind post instagram story`:
-        // If the last argument looks like a filesystem path (`/`, `.`, `~`), treat it as ROOT and join the rest as QUERY!
-        let last = positionals[positionals.len() - 1];
-        let last_is_path = last.starts_with('/')
-            || last == "."
-            || last == ".."
-            || last.starts_with("./")
-            || last.starts_with("../")
-            || last.starts_with("~/");
-        let query_end = if last_is_path {
-            let mut r = OwnString::new_in(alloc);
-            let _ = r.try_push_str(last);
-            parsed.root = Some(r);
-            positionals.len() - 1
-        } else {
-            positionals.len()
-        };
-        for (idx, p) in positionals.iter().take(query_end).enumerate() {
-            if idx > 0 {
-                let _ = parsed.query.try_push(' ');
-            }
-            let _ = parsed.query.try_push_str(p);
+        args
+    };
+    for (idx, p) in words.iter().enumerate() {
+        if idx > 0 {
+            let _ = parsed.query.try_push(' ');
         }
+        let _ = parsed.query.try_push_str(p);
     }
 
     Ok(CliOutcome::Run(parsed))
@@ -520,8 +492,7 @@ fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutco
     let mut positionals: OwnVec<&str, SharedAlloc<'a>> = OwnVec::new_in(alloc);
     let mut i = 0usize;
 
-    while i < args.len() {
-        let arg = args[i];
+    while let Some(&arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
             let mut h = OwnString::new_in(alloc);
             let _ = h.try_push_str(HELP_TEXT);
@@ -560,14 +531,14 @@ fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutco
         i += 1;
     }
 
-    if positionals.len() != 3 {
+    let [direction, raw_query, raw_path] = positionals.as_slice() else {
         return Err(cli_err(
             alloc,
             "vote",
             "usage: bfind vote <+1|-1> \"<query>\" <path> [--actor human|llm]",
         ));
-    }
-    let up = match positionals[0] {
+    };
+    let up = match *direction {
         "+1" | "up" | "UP" => true,
         "-1" | "down" | "DOWN" => false,
         other => {
@@ -575,12 +546,12 @@ fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutco
         }
     };
     let mut query = OwnString::new_in(alloc);
-    let _ = query.try_push_str(positionals[1]);
+    let _ = query.try_push_str(raw_query);
     if query.as_str().trim().is_empty() {
         return Err(cli_err(alloc, "vote", "query must not be empty"));
     }
     let mut path = OwnString::new_in(alloc);
-    let _ = path.try_push_str(positionals[2]);
+    let _ = path.try_push_str(raw_path);
 
     Ok(CliOutcome::Vote(VoteArgs { up, query, path, actor, format, signals_path }))
 }
@@ -607,8 +578,7 @@ fn parse_signal_common<'a>(
     let mut positionals: OwnVec<&str, SharedAlloc<'a>> = OwnVec::new_in(alloc);
     let mut i = 0usize;
 
-    while i < args.len() {
-        let arg = args[i];
+    while let Some(&arg) = args.get(i) {
         if arg == "-h" || arg == "--help" {
             let mut h = OwnString::new_in(alloc);
             let _ = h.try_push_str(HELP_TEXT);
@@ -654,24 +624,24 @@ fn parse_signal_common<'a>(
 
     let (kind_raw, path_raw) = match fixed_kind {
         Some(k) => {
-            if positionals.len() != 1 {
+            let [path] = positionals.as_slice() else {
                 return Err(cli_err(
                     alloc,
                     "touch",
                     "usage: bfind touch <path> [--actor human|llm] [--query \"...\"] [--dwell-ms N]",
                 ));
-            }
-            (k, positionals[0])
+            };
+            (k, *path)
         }
         None => {
-            if positionals.len() != 2 {
+            let [kind, path] = positionals.as_slice() else {
                 return Err(cli_err(
                     alloc,
                     "signal",
                     "usage: bfind signal <open|edit|commit|cite|dwell|skip> <path> [--query \"...\"] [--dwell-ms N]",
                 ));
-            }
-            (positionals[0], positionals[1])
+            };
+            (*kind, *path)
         }
     };
 
@@ -711,12 +681,10 @@ fn next_val<'s, 'a>(
     if let Some(v) = inline {
         return Ok(v);
     }
-    if *i + 1 < args.len() {
-        *i += 1;
-        Ok(args[*i])
-    } else {
-        Err(cli_err(alloc, flag, "requires a value"))
-    }
+    let next = i.saturating_add(1);
+    let &value = args.get(next).ok_or_else(|| cli_err(alloc, flag, "requires a value"))?;
+    *i = next;
+    Ok(value)
 }
 
 fn parse_usize<'a>(v: &str, flag: &str, alloc: SharedAlloc<'a>) -> Result<usize, CliError<'a>> {

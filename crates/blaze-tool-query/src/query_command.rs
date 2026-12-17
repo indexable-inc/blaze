@@ -558,7 +558,7 @@ fn format_http_error<'a>(
     let mut rendered = guard(CapString::new(), alloc);
     let msg = &mut rendered.0;
     match (status, code) {
-        (401, _) => {
+        (401, Some(_) | None) => {
             msg.push_str("blaze query: authentication failed (HTTP 401");
             if let Some(code) = code {
                 format_into(msg, format_args!(" {code}"));
@@ -586,7 +586,7 @@ fn format_http_error<'a>(
             }
             msg.push_str(". Your token is not authorized for this organization; verify BLAZE_CODE_DB_URL or run blaze login for the target org.");
         }
-        (403, _) => {
+        (403, Some(_) | None) => {
             msg.push_str("blaze query: access denied (HTTP 403");
             if let Some(code) = code {
                 format_into(msg, format_args!(" {code}"));
@@ -614,7 +614,7 @@ fn format_http_error<'a>(
             }
             msg.push_str(". Filter or cap rows with .where(...) or .take(N).");
         }
-        (422, _) => {
+        (422, Some(_) | None) => {
             msg.push_str("blaze query: query rejected (HTTP 422");
             if let Some(code) = code {
                 format_into(msg, format_args!(" {code}"));
@@ -628,7 +628,7 @@ fn format_http_error<'a>(
                 format_args!(". Narrow the expression or adjust --fuel <N> (max {MAX_EXEC_FUEL})."),
             );
         }
-        (status, _) => {
+        (status, Some(_) | None) => {
             format_into(msg, format_args!("blaze query: Code DB returned HTTP {status}"));
             if let Some(code) = code {
                 format_into(msg, format_args!(" ({code})"));

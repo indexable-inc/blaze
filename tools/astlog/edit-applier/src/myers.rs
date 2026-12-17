@@ -7,7 +7,7 @@
 //! before the inserts, as `diff -u` prints them.
 
 use core::fmt::Write as _;
-use core::ops::{Index, IndexMut, Range};
+use core::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tag {
@@ -27,39 +27,52 @@ struct Op {
 }
 
 /// The minimal edit script that turns `old` into `new`.
-fn diff<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
-    let max_d = (old.len() + new.len()).div_ceil(2) + 1;
-    let mut forward = V::new(max_d);
-    let mut backward = V::new(max_d);
+fn diff<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<Op>> {
+    let max_d = old.len().checked_add(new.len())?.div_ceil(2).checked_add(1)?;
+    let mut forward = V::new(max_d)?;
+    let mut backward = V::new(max_d)?;
     // alloc: the script the caller asked for.
     let mut ops = Vec::new();
-    conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops);
-    ops
+    conquer(old, 0..old.len(), new, 0..new.len(), &mut forward, &mut backward, &mut ops)?;
+    Some(ops)
 }
 
 /// The diagonal-indexed furthest-reaching x of each path, `k` from `-max_d` to `max_d - 1`.
 struct V {
-    offset: isize,
+    offset: usize,
     v: Vec<usize>,
 }
 
 impl V {
-    fn new(max_d: usize) -> Self {
+    fn new(max_d: usize) -> Option<Self> {
         // alloc: the two frontiers of one diff, linear in its input.
-        Self { offset: max_d as isize, v: vec![0; 2 * max_d] }
+        let len = max_d.checked_mul(2)?;
+        let mut v = Vec::new();
+        if v.try_reserve_exact(len).is_err() {
+            return None;
+        }
+        v.resize(len, 0);
+        Some(Self { offset: max_d, v })
     }
-}
 
-impl Index<isize> for V {
-    type Output = usize;
-    fn index(&self, k: isize) -> &usize {
-        &self.v[(k + self.offset) as usize]
+    fn get(&self, k: isize) -> Option<usize> {
+        self.v.get(self.offset.checked_add_signed(k)?).copied()
     }
-}
 
-impl IndexMut<isize> for V {
-    fn index_mut(&mut self, k: isize) -> &mut usize {
-        &mut self.v[(k + self.offset) as usize]
+    fn set(&mut self, k: isize, x: usize) -> Option<()> {
+        *self.v.get_mut(self.offset.checked_add_signed(k)?)? = x;
+        Some(())
+    }
+
+    fn step(&self, k: isize, d: isize) -> Option<(usize, usize)> {
+        let left = k.checked_sub(1)?;
+        let right = k.checked_add(1)?;
+        let x = if k == -d || (k != d && self.get(left)? < self.get(right)?) {
+            self.get(right)?
+        } else {
+            self.get(left)?.checked_add(1)?
+        };
+        Some((x, x.checked_add_signed(k.checked_neg()?)?))
     }
 }
 
@@ -79,23 +92,29 @@ fn conquer<T: PartialEq>(
     forward: &mut V,
     backward: &mut V,
     ops: &mut Vec<Op>,
-) {
-    let head = prefix(&old[o.clone()], &new[n.clone()]);
+) -> Option<()> {
+    let head = prefix(old.get(o.clone())?, new.get(n.clone())?);
     push(ops, Tag::Equal, o.start..o.start + head, n.start..n.start + head);
     o.start += head;
     n.start += head;
-    let tail = suffix(&old[o.clone()], &new[n.clone()]);
+    let tail = suffix(old.get(o.clone())?, new.get(n.clone())?);
     o.end -= tail;
     n.end -= tail;
     if o.is_empty() || n.is_empty() {
         push(ops, Tag::Delete, o.clone(), n.start..n.start);
         push(ops, Tag::Insert, o.end..o.end, n.clone());
     } else {
-        let (x, y) = middle_snake(old, o.clone(), new, n.clone(), forward, backward);
-        conquer(old, o.start..x, new, n.start..y, forward, backward, ops);
-        conquer(old, x..o.end, new, y..n.end, forward, backward, ops);
+        let (x, y) = middle_snake(old, o.clone(), new, n.clone(), forward, backward)?;
+        if !(o.start..=o.end).contains(&x) || !(n.start..=n.end).contains(&y)
+            || (x, y) == (o.start, n.start) || (x, y) == (o.end, n.end)
+        {
+            return None;
+        }
+        conquer(old, o.start..x, new, n.start..y, forward, backward, ops)?;
+        conquer(old, x..o.end, new, y..n.end, forward, backward, ops)?;
     }
     push(ops, Tag::Equal, o.end..o.end + tail, n.end..n.end + tail);
+    Some(())
 }
 
 /// A point on an optimal path through the middle of the edit graph of `old[o]` and `new[n]`,
@@ -107,49 +126,47 @@ fn middle_snake<T: PartialEq>(
     n: Range<usize>,
     forward: &mut V,
     backward: &mut V,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let (rows, cols) = (o.len(), n.len());
-    let delta = rows as isize - cols as isize;
+    let (Ok(height), Ok(width)) = (isize::try_from(rows), isize::try_from(cols)) else {
+        return None;
+    };
+    let delta = height - width;
     let odd = delta & 1 == 1;
-    forward[1] = 0;
-    backward[1] = 0;
+    forward.set(1, 0)?;
+    backward.set(1, 0)?;
     // Both searches meet by d = ceil((rows + cols) / 2), so the loop always returns.
-    for d in 0..=(rows + cols).div_ceil(2) as isize {
+    let Ok(limit) = isize::try_from(rows.checked_add(cols)?.div_ceil(2)) else {
+        return None;
+    };
+    for d in 0..=limit {
         for k in (-d..=d).rev().step_by(2) {
-            let mut x = if k == -d || (k != d && forward[k - 1] < forward[k + 1]) {
-                forward[k + 1]
-            } else {
-                forward[k - 1] + 1
-            };
-            let y = (x as isize - k) as usize;
+            let (mut x, y) = forward.step(k, d)?;
             let start = (x, y);
             if x < rows && y < cols {
-                x += prefix(&old[o.start + x..o.end], &new[n.start + y..n.end]);
+                x += prefix(old.get(o.start + x..o.end)?, new.get(n.start + y..n.end)?);
             }
-            forward[k] = x;
-            if odd && (k - delta).abs() < d && forward[k] + backward[-(k - delta)] >= rows {
-                return (o.start + start.0, n.start + start.1);
+            forward.set(k, x)?;
+            let other = delta.checked_sub(k)?;
+            if odd && other.checked_abs()? < d && x.checked_add(backward.get(other)?)? >= rows {
+                return Some((o.start.checked_add(start.0)?, n.start.checked_add(start.1)?));
             }
         }
         for k in (-d..=d).rev().step_by(2) {
-            let mut x = if k == -d || (k != d && backward[k - 1] < backward[k + 1]) {
-                backward[k + 1]
-            } else {
-                backward[k - 1] + 1
-            };
-            let mut y = (x as isize - k) as usize;
+            let (mut x, mut y) = backward.step(k, d)?;
             if x < rows && y < cols {
-                let run = suffix(&old[o.start..o.end - x], &new[n.start..n.end - y]);
+                let run = suffix(old.get(o.start..o.end - x)?, new.get(n.start..n.end - y)?);
                 x += run;
                 y += run;
             }
-            backward[k] = x;
-            if !odd && (k - delta).abs() <= d && backward[k] + forward[-(k - delta)] >= rows {
-                return (o.end - x, n.end - y);
+            backward.set(k, x)?;
+            let other = delta.checked_sub(k)?;
+            if !odd && other.checked_abs()? <= d && x.checked_add(forward.get(other)?)? >= rows {
+                return Some((o.end.checked_sub(x)?, n.end.checked_sub(y)?));
             }
         }
     }
-    unreachable!("the forward and backward searches of Myers' algorithm always meet")
+    None
 }
 
 /// Append one op, keeping the script canonical: empty ops are dropped, neighbours of one tag
@@ -184,11 +201,23 @@ pub(crate) fn unified(
     new_label: &str,
     context: usize,
 ) {
+    if old == new {
+        return;
+    }
     // alloc: the lines of the two texts, for one diff.
     let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
     // alloc: as above.
     let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
-    let ops = diff(&old_lines, &new_lines);
+    // If the frontier cannot be represented, a full replacement still
+    // describes the exact change without requiring a shortest path.
+    let ops = diff(&old_lines, &new_lines).unwrap_or_else(|| {
+        let mut replacement = Vec::new();
+        let end = old_lines.len();
+        push(&mut replacement, Tag::Delete, 0..end, 0..0);
+        push(&mut replacement, Tag::Insert, end..end, 0..new_lines.len());
+        replacement
+    });
+    let checkpoint = out.len();
     let mut header = false;
     for hunk in hunks(&ops, context) {
         if !header {
@@ -202,12 +231,19 @@ pub(crate) fn unified(
         let (Some(first), Some(last)) = (hunk.first(), hunk.last()) else { continue };
         let old_range = HunkRange(first.old.start..last.old.end);
         let new_range = HunkRange(first.new.start..last.new.end);
-        writeln!(out, "@@ -{old_range} +{new_range} @@").expect("a String takes any write");
+        if writeln!(out, "@@ -{old_range} +{new_range} @@").is_err() {
+            out.truncate(checkpoint);
+            return;
+        }
         for op in hunk {
             let (sign, lines) = match op.tag {
-                Tag::Equal => (' ', &old_lines[op.old.clone()]),
-                Tag::Delete => ('-', &old_lines[op.old.clone()]),
-                Tag::Insert => ('+', &new_lines[op.new.clone()]),
+                Tag::Equal => (' ', old_lines.get(op.old.clone())),
+                Tag::Delete => ('-', old_lines.get(op.old.clone())),
+                Tag::Insert => ('+', new_lines.get(op.new.clone())),
+            };
+            let Some(lines) = lines else {
+                out.truncate(checkpoint);
+                return;
             };
             for line in lines {
                 out.push(sign);
@@ -241,7 +277,7 @@ fn hunks(ops: &[Op], context: usize) -> Vec<Vec<Op>> {
     // alloc: as above.
     let mut current = Vec::new();
     for op in ops {
-        if op.tag == Tag::Equal && op.old.len() > 2 * context {
+        if op.tag == Tag::Equal && op.old.len() > context.saturating_mul(2) {
             // A long equal run ends this hunk and starts the next. Only one between two changes
             // is this long: the first and the last were trimmed to `context` above.
             let (o, n) = (op.old, op.new);

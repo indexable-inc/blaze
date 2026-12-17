@@ -124,14 +124,7 @@ fn contains_ignore_ascii_case(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() || needle.len() > hay.len() {
         return false;
     }
-    let mut i = 0usize;
-    while i + needle.len() <= hay.len() {
-        if eq_ignore_ascii_case(&hay[i..i + needle.len()], needle) {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    hay.windows(needle.len()).any(|win| eq_ignore_ascii_case(win, needle))
 }
 
 /// 24-bit sRGB color triple for TrueColor ANSI formatting (zero heap allocations).
@@ -187,11 +180,9 @@ impl AnsiCode {
 
     #[inline]
     fn from_static(s: &str) -> Self {
-        let mut buf = [0u8; 24];
-        let b = s.as_bytes();
-        let n = b.len().min(buf.len());
-        buf[..n].copy_from_slice(&b[..n]);
-        Self { buf, len: n as u8 }
+        let mut out = Self::EMPTY;
+        out.push_bytes(s.as_bytes());
+        out
     }
 
     #[inline]
@@ -209,39 +200,29 @@ impl AnsiCode {
 
     #[inline]
     fn push_bytes(&mut self, bytes: &[u8]) {
-        let mut idx = self.len as usize;
-        for &b in bytes {
-            if idx < self.buf.len() {
-                self.buf[idx] = b;
-                idx += 1;
-            }
+        for (dst, &b) in self.buf.iter_mut().skip(usize::from(self.len)).zip(bytes) {
+            *dst = b;
+            self.len += 1;
         }
-        self.len = idx as u8;
     }
 
     #[inline]
-    fn push_u8(&mut self, mut v: u8) {
-        let mut digits = [0u8; 3];
-        let mut n = 0usize;
-        if v == 0 {
-            digits[0] = b'0';
-            n = 1;
-        } else {
-            while v > 0 {
-                digits[n] = b'0' + (v % 10);
-                v /= 10;
-                n += 1;
-            }
+    fn push_u8(&mut self, v: u8) {
+        if v >= 100 {
+            self.push_bytes(&[b'0' + v / 100]);
         }
-        while n > 0 {
-            n -= 1;
-            self.push_bytes(&[digits[n]]);
+        if v >= 10 {
+            self.push_bytes(&[b'0' + v / 10 % 10]);
         }
+        self.push_bytes(&[b'0' + v % 10]);
     }
 
     #[inline(always)]
     fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+        let Some(bytes) = self.buf.get(..usize::from(self.len)) else {
+            return "";
+        };
+        core::str::from_utf8(bytes).unwrap_or("")
     }
 }
 
@@ -931,14 +912,14 @@ pub fn collect_highlight_spans<'a>(
         }
         // 1. Direct substring matches (case-insensitive ASCII or case-sensitive).
         if tlen <= hlen {
-            let mut i = 0usize;
-            while i + tlen <= hlen && spans.len() < MAX_SPANS {
-                let win = &hay[i..i + tlen];
+            for (i, win) in hay.windows(tlen).enumerate() {
+                if spans.len() >= MAX_SPANS {
+                    break;
+                }
                 let hit = if case_sensitive { win == tb } else { eq_ignore_ascii_case(win, tb) };
                 if hit && text.is_char_boundary(i) && text.is_char_boundary(i + tlen) {
                     let _ = spans.try_push((i, i + tlen));
                 }
-                i += 1;
             }
         }
         // 2. Cross-style identifier-sequence / phrase matches (e.g. `"this is cool"` or `ThisIsCool`
@@ -987,8 +968,11 @@ pub fn collect_highlight_spans<'a>(
 
     let mut merged: OwnVec<(usize, usize), SharedAlloc<'a>> = OwnVec::new_in(alloc);
     let _ = merged.try_reserve(spans.len());
-    let mut cur = spans[0];
-    for &(s, e) in spans.as_slice().iter().skip(1) {
+    let Some((&first, rest)) = spans.as_slice().split_first() else {
+        return spans;
+    };
+    let mut cur = first;
+    for &(s, e) in rest {
         if s <= cur.1 {
             if e > cur.1 {
                 cur.1 = e;
@@ -1033,7 +1017,9 @@ fn write_highlighted_path<'a>(
         if !match_color.is_empty() {
             let _ = out.try_push_str(match_color);
         }
-        let _ = out.try_push_str(&rel_path[s..e]);
+        if let Some(part) = rel_path.get(s..e) {
+            let _ = out.try_push_str(part);
+        }
         if !match_color.is_empty() {
             let _ = out.try_push_str(ANSI_RESET);
         }
@@ -1061,7 +1047,9 @@ fn push_path_gap<'a>(
         if !parent_color.is_empty() {
             let _ = out.try_push_str(parent_color);
         }
-        let _ = out.try_push_str(&rel_path[start..split]);
+        if let Some(part) = rel_path.get(start..split) {
+            let _ = out.try_push_str(part);
+        }
         if !parent_color.is_empty() {
             let _ = out.try_push_str(ANSI_RESET);
         }
@@ -1069,7 +1057,9 @@ fn push_path_gap<'a>(
             if !basename_color.is_empty() {
                 let _ = out.try_push_str(basename_color);
             }
-            let _ = out.try_push_str(&rel_path[split..end]);
+            if let Some(part) = rel_path.get(split..end) {
+                let _ = out.try_push_str(part);
+            }
             if !basename_color.is_empty() {
                 let _ = out.try_push_str(ANSI_RESET);
             }
@@ -1078,7 +1068,9 @@ fn push_path_gap<'a>(
         if !basename_color.is_empty() {
             let _ = out.try_push_str(basename_color);
         }
-        let _ = out.try_push_str(&rel_path[start..end]);
+        if let Some(part) = rel_path.get(start..end) {
+            let _ = out.try_push_str(part);
+        }
         if !basename_color.is_empty() {
             let _ = out.try_push_str(ANSI_RESET);
         }
@@ -1118,7 +1110,9 @@ fn write_highlighted<'a>(
             if !base_color.is_empty() {
                 let _ = out.try_push_str(base_color);
             }
-            let _ = out.try_push_str(&text[cursor..s]);
+            if let Some(part) = text.get(cursor..s) {
+                let _ = out.try_push_str(part);
+            }
             if !base_color.is_empty() {
                 let _ = out.try_push_str(ANSI_RESET);
             }
@@ -1126,7 +1120,9 @@ fn write_highlighted<'a>(
         if !match_color.is_empty() {
             let _ = out.try_push_str(match_color);
         }
-        let _ = out.try_push_str(&text[s..e]);
+        if let Some(part) = text.get(s..e) {
+            let _ = out.try_push_str(part);
+        }
         if !match_color.is_empty() {
             let _ = out.try_push_str(ANSI_RESET);
         }
@@ -1136,7 +1132,9 @@ fn write_highlighted<'a>(
         if !base_color.is_empty() {
             let _ = out.try_push_str(base_color);
         }
-        let _ = out.try_push_str(&text[cursor..]);
+        if let Some(part) = text.get(cursor..) {
+            let _ = out.try_push_str(part);
+        }
         if !base_color.is_empty() {
             let _ = out.try_push_str(ANSI_RESET);
         }
@@ -1282,7 +1280,7 @@ fn bump_facet<'a>(
     let mut probe = OwnString::new_in(alloc);
     let _ = probe.try_push_str(key);
     if let Some(cnt) = map.get_mut(&probe) {
-        *cnt += 1;
+        *cnt = cnt.saturating_add(1);
     } else {
         let _ = map.insert(probe, 1);
     }
@@ -1413,7 +1411,7 @@ pub fn spill_filename<'a>(query: &str, root: &str, alloc: SharedAlloc<'a>) -> Ow
         }
         let f = crate::tokenize::fold_ascii(b);
         if f.is_ascii_alphanumeric() {
-            let _ = out.try_push(f as char);
+            let _ = out.try_push(char::from(f));
             slug_len += 1;
             last_dash = false;
         } else if !last_dash {
@@ -1425,10 +1423,8 @@ pub fn spill_filename<'a>(query: &str, root: &str, alloc: SharedAlloc<'a>) -> Ow
     if !last_dash {
         let _ = out.try_push('-');
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in &hex_bytes[..4] {
-        let _ = out.try_push(HEX[(b >> 4) as usize] as char);
-        let _ = out.try_push(HEX[(b & 0x0f) as usize] as char);
+    for b in hex_bytes.iter().take(4) {
+        let _ = write!(out, "{b:02x}");
     }
     let _ = out.try_push_str(".txt");
     out

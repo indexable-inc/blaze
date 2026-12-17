@@ -112,16 +112,25 @@ impl Corpus {
         Ok(Self { files })
     }
 
+    pub(crate) fn lookup(&self, node: NodeRef) -> Option<(&SourceFile, &NodeInfo, &str)> {
+        let file = self.files.get(node.file)?;
+        let info = file.nodes.get(node.node)?;
+        let text = file.text.get(info.start..info.end)?;
+        Some((file, info, text))
+    }
+
+    /// An invalid reference has an empty kind and no parent.
     #[must_use]
     pub fn node_info(&self, node: NodeRef) -> &NodeInfo {
-        &self.files[node.file].nodes[node.node]
+        static INVALID: NodeInfo = NodeInfo {
+            kind: "", start: 0, end: 0, parent: None, named: false,
+        };
+        self.lookup(node).map_or(&INVALID, |(_, info, _)| info)
     }
 
     #[must_use]
     pub fn node_text(&self, node: NodeRef) -> &str {
-        let file = &self.files[node.file];
-        let info = &file.nodes[node.node];
-        &file.text[info.start..info.end]
+        self.lookup(node).map_or("", |(_, _, text)| text)
     }
 
     /// Text behind any value: a node's source slice, the text itself, or a count's digits.
@@ -136,9 +145,16 @@ impl Corpus {
 
     #[must_use]
     pub fn position(&self, file: usize, byte: usize) -> LineCol {
-        let line_starts = &self.files[file].line_starts;
+        let Some(file) = self.files.get(file) else {
+            return LineCol { line: 0, column: 0 };
+        };
+        let line_starts = &file.line_starts;
+        let byte = byte.min(file.text.len());
         let line = line_starts.partition_point(|&start| start <= byte);
-        LineCol { line, column: byte - line_starts[line - 1] + 1 }
+        let Some(&start) = line_starts.get(..line).and_then(|lines| lines.last()) else {
+            return LineCol { line: 0, column: 0 };
+        };
+        LineCol { line, column: byte - start + 1 }
     }
 }
 
@@ -170,6 +186,10 @@ fn load_file(
         path: path.clone(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, source.utf8_error()),
     })?;
+    // Tree-sitter represents byte offsets as u32, reserving UINT32_MAX for EOF.
+    if !matches!(u32::try_from(text.len()), Ok(len) if len < u32::MAX) {
+        return Err(SourceError::ParseFile { path }.into());
+    }
     if let Err(source) = parser.set_language(&lang.to_tree_sitter()) {
         return Err(SourceError::Language { path, source }.into());
     }

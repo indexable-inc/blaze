@@ -103,7 +103,7 @@ pub struct Relation<N> {
 /// Row numbers of a relation by the values of some of its columns.
 struct Index<N> {
     columns: Vec<usize>,
-    rows: HashMap<Vec<Value<N>>, Vec<u32>, Global>,
+    rows: HashMap<Vec<Value<N>>, Vec<usize>, Global>,
 }
 
 impl<N: fmt::Debug> fmt::Debug for Relation<N> {
@@ -125,32 +125,36 @@ impl<N: Clone + Eq + Hash> Relation<N> {
         &self.rows
     }
 
-    fn insert(&mut self, row: Row<N>) -> bool {
-        if self.seen.contains(&row) {
-            return false;
+    fn insert(&mut self, row: Row<N>) -> Option<bool> {
+        if row.len() != self.columns.len() {
+            return None;
         }
-        let at = u32::try_from(self.rows.len()).unwrap_or(u32::MAX);
+        if self.seen.contains(&row) {
+            return Some(false);
+        }
+        let at = self.rows.len();
         for index in &mut self.indexes {
-            let key = index.columns.iter().map(|&c| row[c].clone()).collect();
+            let key = index.columns.iter().map(|&c| row.get(c).cloned()).collect::<Option<Vec<_>>>()?;
             index.rows.entry(key).or_default().push(at);
         }
         self.seen.insert(row.clone());
         self.rows.push(row);
-        true
+        Some(true)
     }
 
     /// The index on `columns`, made (over the rows so far) when it is first asked for.
-    fn index(&mut self, columns: &[usize]) -> usize {
+    fn index(&mut self, columns: &[usize]) -> Option<usize> {
         if let Some(at) = self.indexes.iter().position(|index| index.columns == columns) {
-            return at;
+            return Some(at);
         }
         let mut index = Index { columns: columns.to_vec(), rows: HashMap::new_in(Global) };
         for (at, row) in self.rows.iter().enumerate() {
-            let key = columns.iter().map(|&c| row[c].clone()).collect();
-            index.rows.entry(key).or_default().push(u32::try_from(at).unwrap_or(u32::MAX));
+            let key = columns.iter().map(|&c| row.get(c).cloned()).collect::<Option<Vec<_>>>()?;
+            index.rows.entry(key).or_default().push(at);
         }
+        let at = self.indexes.len();
         self.indexes.push(index);
-        self.indexes.len() - 1
+        Some(at)
     }
 }
 
@@ -300,6 +304,25 @@ struct Window {
     rows: Range<usize>,
 }
 
+/// Resume a join without recursing on the number of atoms in the rule.
+enum Rows<'a, N> {
+    Scan(Box<dyn Iterator<Item = &'a Row<N>> + 'a>),
+    Source(Rc<Vec<Row<N>>>, Range<usize>),
+    Owned(alloc::vec::IntoIter<Row<N>>),
+    Test(bool),
+}
+
+impl<N: Clone + PartialEq> Rows<'_, N> {
+    fn advance(&mut self, args: &[Arg<N>], env: &mut Env<N>) -> Option<Vec<usize>> {
+        match self {
+            Self::Scan(rows) => rows.find_map(|row| unify(args, row, env)),
+            Self::Source(rows, ids) => ids.find_map(|id| unify(args, rows.get(id)?, env)),
+            Self::Owned(rows) => rows.find_map(|row| unify(args, &row, env)),
+            Self::Test(passed) => core::mem::take(passed).then(Vec::new),
+        }
+    }
+}
+
 impl<'p, F: Facts> Evaluator<'p, F> {
     /// Compile `program` against `facts`, to run within `limits`.
     ///
@@ -365,13 +388,13 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     atom: &source.value,
                     line: source.line,
                     args: args(&mut names, &source.args, true),
-                    occurrence: self.occurrence(),
+                    occurrence: self.occurrence()?,
                 },
                 BodyAtom::NegatedSource(source) => Step::NotSource {
                     atom: &source.value,
                     line: source.line,
                     args: args(&mut names, &source.args, false),
-                    occurrence: self.occurrence(),
+                    occurrence: self.occurrence()?,
                 },
                 BodyAtom::App(app) => match Builtin::of(&app.name) {
                     Some(builtin) => {
@@ -380,25 +403,27 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     None => {
                         let relation = self.relation(&app.name)?;
                         let args = args(&mut names, &app.args, true);
-                        let index = self.index_of(relation, &args);
+                        let index = self.index_of(relation, &args)?;
                         let recursive = false;
                         Step::Scan { relation, args, index, recursive }
                     }
                 },
-                BodyAtom::Negation(app) if let Some(builtin) = Builtin::of(&app.name) => {
-                    Step::NotBuiltin { builtin, app, args: args(&mut names, &app.args, false) }
-                }
-                BodyAtom::Negation(neg) => {
-                    let relation = self.relation(&neg.name)?;
-                    let args = args(&mut names, &neg.args, false);
-                    let index = self.index_of(relation, &args);
-                    Step::Not { relation, args, index }
+                BodyAtom::Negation(app) => {
+                    let args = args(&mut names, &app.args, false);
+                    match Builtin::of(&app.name) {
+                        Some(builtin) => Step::NotBuiltin { builtin, app, args },
+                        None => {
+                            let relation = self.relation(&app.name)?;
+                            let index = self.index_of(relation, &args)?;
+                            Step::Not { relation, args, index }
+                        }
+                    }
                 }
                 BodyAtom::Count(count) => {
                     let relation = self.relation(&count.inner.name)?;
                     // Local variables get slots that nothing after the count reads.
                     let args = args(&mut names, &count.inner.args, true);
-                    let index = self.index_of(relation, &args);
+                    let index = self.index_of(relation, &args)?;
                     let mut result =
                         crate::eval::args(&mut names, core::slice::from_ref(&count.result), true);
                     let result = result.pop().ok_or_else(|| {
@@ -412,9 +437,12 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         Ok(Body { steps, names })
     }
 
-    fn occurrence(&mut self) -> usize {
-        self.occurrences += 1;
-        self.occurrences - 1
+    fn occurrence(&mut self) -> Result<usize, FError<F>> {
+        let at = self.occurrences;
+        self.occurrences = at.checked_add(1).ok_or_else(|| Error::Internal {
+            what: "source occurrence overflow".to_owned(),
+        })?;
+        Ok(at)
     }
 
     /// The rows of a source atom occurrence for `inputs`: asked of the source the first time,
@@ -425,6 +453,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         atom: &<F::Lang as Language>::Atom,
         line: usize,
         inputs: Vec<Option<Value<F::Node>>>,
+        pending: usize,
     ) -> Result<Rc<Vec<Row<F::Node>>>, FError<F>> {
         let key = (occurrence, inputs);
         if let Some(rows) = self.asked.borrow().get(&key) {
@@ -432,8 +461,12 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         }
         let mut rows = Vec::new();
         self.facts.solve(atom, line, &key.1, &mut rows)?;
-        let held = self.held.get() + rows.len();
-        if held > self.limits.rows {
+        if rows.iter().any(|row| row.len() != key.1.len()) {
+            return Err(Error::Internal { what: format!("invalid source row width at rules:{line}") });
+        }
+        let held = self.held.get().checked_add(rows.len())
+            .ok_or(Error::TooManySourceRows { line, cap: self.limits.rows })?;
+        if held > self.limits.rows.saturating_sub(pending) {
             return Err(Error::TooManySourceRows { line, cap: self.limits.rows });
         }
         self.held.set(held);
@@ -442,10 +475,21 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         Ok(rows)
     }
 
-    fn index_of(&mut self, relation: usize, args: &[Arg<F::Node>]) -> Option<usize> {
+    fn index_of(&mut self, relation: usize, args: &[Arg<F::Node>]) -> Result<Option<usize>, FError<F>> {
         let columns: Vec<usize> =
             args.iter().enumerate().filter(|(_, arg)| arg.is_input()).map(|(at, _)| at).collect();
-        (!columns.is_empty()).then(|| self.relations[relation].index(&columns))
+        let rel = self.relations.get_mut(relation).ok_or_else(|| Error::Internal {
+            what: format!("missing relation {relation}"),
+        })?;
+        if args.len() != rel.columns.len() {
+            return Err(Error::Internal { what: format!("invalid width for relation {relation}") });
+        }
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        rel.index(&columns).map(Some).ok_or_else(|| Error::Internal {
+            what: format!("invalid index columns for relation {relation}"),
+        })
     }
 
     /// Run all rules to a fixpoint.
@@ -461,9 +505,14 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     }
 
     fn stratum(&mut self, stratum: &[usize]) -> Result<(), FError<F>> {
-        let members: Vec<usize> = stratum.iter().map(|&rule| self.rules[rule].relation).collect();
+        let members = stratum.iter().map(|&rule| self.rules.get(rule).map(|r| r.relation))
+            .collect::<Option<Vec<_>>>().ok_or_else(|| Error::Internal {
+                what: "stratum refers to a missing rule".to_owned(),
+            })?;
         for &rule in stratum {
-            for step in &mut self.rules[rule].body.steps {
+            for step in &mut self.rules.get_mut(rule).ok_or_else(|| Error::Internal {
+                what: format!("missing rule {rule}"),
+            })?.body.steps {
                 if let Step::Scan { relation, recursive, .. } = step {
                     *recursive = members.contains(relation);
                 }
@@ -479,9 +528,13 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             let delta_from = before.clone();
             let mut grew = false;
             for (relation, row) in staged.drain(..) {
-                if self.relations[relation].insert(row) {
+                if self.relations.get_mut(relation).and_then(|rel| rel.insert(row))
+                    .ok_or_else(|| Error::Internal { what: format!("invalid row for relation {relation}") })?
+                {
                     grew = true;
-                    self.held.set(self.held.get() + 1);
+                    self.held.set(self.held.get().checked_add(1).ok_or_else(|| Error::Internal {
+                        what: "derived row count overflow".to_owned(),
+                    })?);
                 }
             }
             if !grew {
@@ -489,7 +542,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             }
             before = self.relations.iter().map(|r| r.rows.len()).collect();
             for &rule in stratum {
-                let positions: Vec<usize> = self.rules[rule]
+                let positions: Vec<usize> = self.rules.get(rule).ok_or_else(|| Error::Internal {
+                    what: format!("missing rule {rule}"),
+                })?
                     .body
                     .steps
                     .iter()
@@ -514,18 +569,24 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         to: &[usize],
         staged: &mut Vec<(usize, Row<F::Node>)>,
     ) -> Result<(), FError<F>> {
-        let compiled = &self.rules[rule];
+        let compiled = self.rules.get(rule).ok_or_else(|| Error::Internal {
+            what: format!("missing rule {rule}"),
+        })?;
+        let (relation, name) = self.relations.get(compiled.relation)
+            .zip(self.names.get(compiled.relation)).ok_or_else(|| Error::Internal {
+                what: format!("missing relation for rule {rule}"),
+            })?;
         let mut env: Env<F::Node> = vec![None; compiled.body.names.len()];
         let windows = Windows { delta, from, to };
-        self.solve(&compiled.body, 0, &windows, &mut env, &mut |env| {
-            let row = compiled.head.iter().map(|&slot| env[slot].clone()).collect::<Option<_>>();
+        self.solve(&compiled.body, &windows, &mut env, staged, &mut |env, staged| {
+            let row = compiled.head.iter().map(|&slot| env.get(slot).cloned().flatten()).collect::<Option<_>>();
             match row {
                 // A row the relation has already costs nothing to make again.
-                Some(row) if self.relations[compiled.relation].seen.contains(&row) => Ok(()),
+                Some(row) if relation.seen.contains(&row) => Ok(()),
                 Some(row) => {
-                    if self.held.get() + staged.len() >= self.limits.rows {
+                    if self.held.get().saturating_add(staged.len()) >= self.limits.rows {
                         return Err(Error::TooManyRows {
-                            relation: self.names[compiled.relation].clone(),
+                            relation: name.clone(),
                             line: compiled.line,
                             cap: self.limits.rows,
                         });
@@ -536,95 +597,115 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 None => Err(Error::Internal {
                     what: format!(
                         "rule for `{}` left a head slot unbound",
-                        self.names[compiled.relation]
+                        name
                     ),
                 }),
             }
         })
     }
 
-    fn solve(
+    fn solve<T>(
         &self,
         body: &Body<'p, <F::Lang as Language>::Atom, F::Node>,
+        windows: &Windows<'_>,
+        env: &mut Env<F::Node>,
+        out: &mut Vec<T>,
+        emit: &mut dyn FnMut(&Env<F::Node>, &mut Vec<T>) -> Result<(), FError<F>>,
+    ) -> Result<(), FError<F>> {
+        let mut stack = Vec::new();
+        loop {
+            let at = stack.len();
+            if let Some(step) = body.steps.get(at) {
+                let (args, rows) = self.step_rows(step, at, windows, env, out.len())?;
+                stack.push((args, rows, Vec::<usize>::new()));
+            } else {
+                emit(env, out)?;
+            }
+            loop {
+                let Some((args, rows, bound)) = stack.last_mut() else {
+                    return Ok(());
+                };
+                clear(env, bound);
+                if let Some(set) = rows.advance(args, env) {
+                    *bound = set;
+                    break;
+                }
+                stack.pop();
+            }
+        }
+    }
+
+    fn step_rows<'a>(
+        &'a self,
+        step: &'a Step<'p, <F::Lang as Language>::Atom, F::Node>,
         at: usize,
         windows: &Windows<'_>,
         env: &mut Env<F::Node>,
-        emit: &mut dyn FnMut(&Env<F::Node>) -> Result<(), FError<F>>,
-    ) -> Result<(), FError<F>> {
-        let Some(step) = body.steps.get(at) else {
-            return emit(env);
+        pending: usize,
+    ) -> Result<(&'a [Arg<F::Node>], Rows<'a, F::Node>), FError<F>> {
+        let lookup = |id: usize| -> Result<&'a Relation<F::Node>, FError<F>> {
+            self.relations.get(id).ok_or_else(|| Error::Internal {
+                what: format!("missing relation {id}"),
+            })
         };
-        match step {
+        Ok(match step {
             Step::Scan { relation, args, index, .. } => {
-                let window = windows.of(at, *relation);
-                let rel = &self.relations[*relation];
-                let candidates = candidates(rel, *index, args, env, window);
-                for row in candidates {
-                    if let Some(set) = unify(args, row, env) {
-                        self.solve(body, at + 1, windows, env, emit)?;
-                        clear(env, &set);
-                    }
-                }
+                let window = windows.of(at, *relation).ok_or_else(|| Error::Internal {
+                    what: format!("missing window for relation {relation}"),
+                })?;
+                let rows = candidates::<_, <F::Lang as Language>::Error>(
+                    lookup(*relation)?, *index, args, env, window,
+                )?;
+                (args.as_slice(), Rows::Scan(rows))
             }
             Step::Not { relation, args, index } => {
-                let rel = &self.relations[*relation];
+                let rel = lookup(*relation)?;
                 let window = Window { rows: 0..rel.rows.len() };
                 let mut found = false;
-                for row in candidates(rel, *index, args, env, window) {
+                for row in candidates::<_, <F::Lang as Language>::Error>(
+                    rel, *index, args, env, window,
+                )? {
                     if let Some(set) = unify(args, row, env) {
                         clear(env, &set);
                         found = true;
                         break;
                     }
                 }
-                if !found {
-                    self.solve(body, at + 1, windows, env, emit)?;
-                }
+                (args.as_slice(), Rows::Test(!found))
             }
             Step::Count { relation, args, index, result } => {
-                let rel = &self.relations[*relation];
+                let rel = lookup(*relation)?;
                 let window = Window { rows: 0..rel.rows.len() };
                 let mut count = 0i64;
-                for row in candidates(rel, *index, args, env, window) {
+                for row in candidates::<_, <F::Lang as Language>::Error>(
+                    rel, *index, args, env, window,
+                )? {
                     if let Some(set) = unify(args, row, env) {
                         clear(env, &set);
-                        count += 1;
+                        count = count.checked_add(1).ok_or_else(|| Error::Internal {
+                            what: format!("count overflow for relation {relation}"),
+                        })?;
                     }
                 }
-                let value = [Value::Int(count)];
-                if let Some(set) = unify(core::slice::from_ref(result), &value, env) {
-                    self.solve(body, at + 1, windows, env, emit)?;
-                    clear(env, &set);
-                }
+                (core::slice::from_ref(result), Rows::Owned(vec![vec![Value::Int(count)]].into_iter()))
             }
             Step::Source { atom, line, args, occurrence } => {
                 let inputs = args.iter().map(|arg| input(arg, env)).collect();
-                let rows = self.source_rows(*occurrence, atom, *line, inputs)?;
-                for row in rows.iter() {
-                    if let Some(set) = unify(args, row, env) {
-                        self.solve(body, at + 1, windows, env, emit)?;
-                        clear(env, &set);
-                    }
-                }
+                let rows = self.source_rows(*occurrence, atom, *line, inputs, pending)?;
+                let ids = 0..rows.len();
+                (args.as_slice(), Rows::Source(rows, ids))
             }
             Step::NotSource { atom, line, args, occurrence } => {
                 let inputs: Vec<Option<Value<F::Node>>> =
                     args.iter().map(|arg| input(arg, env)).collect();
-                let rows = self.source_rows(*occurrence, atom, *line, inputs.clone())?; // clone: the key keeps one
+                let rows = self.source_rows(*occurrence, atom, *line, inputs.clone(), pending)?;
                 let any = rows.iter().any(|row| {
                     row.iter().zip(&inputs).all(|(value, input)| input.as_ref().is_none_or(|it| it == value))
                 });
-                if !any {
-                    self.solve(body, at + 1, windows, env, emit)?;
-                }
+                (args.as_slice(), Rows::Test(!any))
             }
             Step::Builtin { builtin, app, args } => {
-                for row in self.builtin(*builtin, app, args, env)? {
-                    if let Some(set) = unify(args, &row, env) {
-                        self.solve(body, at + 1, windows, env, emit)?;
-                        clear(env, &set);
-                    }
-                }
+                (args.as_slice(), Rows::Owned(self.builtin(*builtin, app, args, env)?.into_iter()))
             }
             Step::NotBuiltin { builtin, app, args } => {
                 let rows = self.builtin(*builtin, app, args, env)?;
@@ -636,12 +717,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                         break;
                     }
                 }
-                if !held {
-                    self.solve(body, at + 1, windows, env, emit)?;
-                }
+                (args.as_slice(), Rows::Test(!held))
             }
-        }
-        Ok(())
+        })
     }
 
     /// The rows a builtin holds for, given its inputs.
@@ -658,8 +736,8 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 Error::Internal { what: format!("{} at rules:{} has no regex", app.name, app.line) }
             })
         };
-        let value = |at: usize| {
-            input(&args[at], env).ok_or_else(|| {
+        let value = |at: usize| -> Result<Value<F::Node>, FError<F>> {
+            args.get(at).and_then(|arg| input(arg, env)).ok_or_else(|| {
                 Error::Internal {
                     what: format!(
                         "builtin `{}` at rules:{} ran with an input unbound",
@@ -668,13 +746,16 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 }
             })
         };
+        let display = |at: usize| {
+            app.args.get(at).map_or_else(|| format!("argument {at}"), crate::program::term_display)
+        };
         let node = |at: usize| -> Result<F::Node, FError<F>> {
             match value(at)? {
                 Value::Node(node) => Ok(node),
-                other => Err(Error::BuiltinNotNode {
+                other @ (Value::Text(_) | Value::Int(_)) => Err(Error::BuiltinNotNode {
                     line: app.line,
                     name: app.name.clone(),
-                    arg: crate::program::term_display(&app.args[at]),
+                    arg: display(at),
                     what: other.what(),
                 }),
             }
@@ -685,7 +766,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 Error::BuiltinNotNode {
                     line: app.line,
                     name: app.name.clone(),
-                    arg: crate::program::term_display(&app.args[at]),
+                    arg: display(at),
                     what: "not syntax",
                 }
             })
@@ -693,10 +774,10 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         let int = |at: usize| -> Result<i64, FError<F>> {
             match value(at)? {
                 Value::Int(int) => Ok(int),
-                other => Err(Error::BuiltinNotNumber {
+                other @ (Value::Text(_) | Value::Node(_)) => Err(Error::BuiltinNotNumber {
                     line: app.line,
                     name: app.name.clone(),
-                    arg: crate::program::term_display(&app.args[at]),
+                    arg: display(at),
                     what: other.what(),
                 }),
             }
@@ -714,8 +795,13 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             Builtin::Ancestor => {
                 let descendant = node(1)?;
                 let mut rows = Vec::new();
+                let mut seen: HashSet<F::Node, Global> = HashSet::new_in(Global);
+                seen.insert(descendant);
                 let mut current = facts.parent(descendant);
                 while let Some(up) = current {
+                    if !seen.insert(up) {
+                        return Err(Error::Internal { what: format!("parent cycle at rules:{}", app.line) });
+                    }
                     rows.push(vec![Value::Node(up), Value::Node(descendant)]);
                     current = facts.parent(up);
                 }
@@ -763,7 +849,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 // The first match; a group that took no part in it binds empty text, as `$n`
                 // of a replacement writes it.
                 let row = regex()?.captures(&text).map(|groups| {
-                    let mut row = Vec::with_capacity(groups.len() + 1);
+                    let mut row = Vec::with_capacity(args.len());
                     row.push(subject.clone());
                     row.push(pattern.clone());
                     row.extend(groups.iter().skip(1).map(|group| {
@@ -825,9 +911,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         let ends: Vec<usize> = self.relations.iter().map(|r| r.rows.len()).collect();
         let windows = Windows { delta: None, from: &ends, to: &ends };
         let mut env: Env<F::Node> = vec![None; body.names.len()];
-        let (held, cap) = (self.held.get(), self.limits.rows);
-        self.solve(&body, 0, &windows, &mut env, &mut |env| {
-            if held + out.len() >= cap {
+        let cap = self.limits.rows;
+        self.solve(&body, &windows, &mut env, &mut out, &mut |env, out| {
+            if self.held.get().saturating_add(out.len()) >= cap {
                 return Err(Error::TooManyBindings { line, cap });
             }
             let binding = body
@@ -858,13 +944,10 @@ struct Windows<'a> {
 }
 
 impl Windows<'_> {
-    fn of(&self, step: usize, relation: usize) -> Window {
-        let end = self.to[relation];
-        if self.delta == Some(step) {
-            Window { rows: self.from[relation]..end }
-        } else {
-            Window { rows: 0..end }
-        }
+    fn of(&self, step: usize, relation: usize) -> Option<Window> {
+        let end = *self.to.get(relation)?;
+        let start = if self.delta == Some(step) { *self.from.get(relation)? } else { 0 };
+        Some(Window { rows: start..end })
     }
 }
 
@@ -881,8 +964,8 @@ fn args<N>(names: &mut Vec<String>, terms: &[Term], binds: bool) -> Vec<Arg<N>> 
                 Some(slot) if slot < before => Arg::In(slot),
                 Some(slot) => Arg::Check(slot),
                 None => {
+                    let slot = names.len();
                     names.push(var.clone());
-                    let slot = names.len() - 1;
                     if binds { Arg::Out(slot) } else { Arg::Check(slot) }
                 }
             },
@@ -893,37 +976,42 @@ fn args<N>(names: &mut Vec<String>, terms: &[Term], binds: bool) -> Vec<Arg<N>> 
 fn input<N: Clone>(arg: &Arg<N>, env: &Env<N>) -> Option<Value<N>> {
     match arg {
         Arg::Const(value) => Some(value.clone()),
-        Arg::In(slot) => env[*slot].clone(),
+        Arg::In(slot) => env.get(*slot).cloned().flatten(),
         Arg::Out(_) | Arg::Check(_) => None,
     }
 }
 
 /// The rows of `window` that may agree with the bound arguments: through the index when there is
 /// one, else every row.
-fn candidates<'r, N: Clone + Eq + Hash>(
+fn candidates<'r, N: Clone + Eq + Hash, E: core::error::Error + 'static>(
     relation: &'r Relation<N>,
     index: Option<usize>,
     args: &[Arg<N>],
     env: &Env<N>,
     window: Window,
-) -> Box<dyn Iterator<Item = &'r Row<N>> + 'r> {
+) -> Result<Box<dyn Iterator<Item = &'r Row<N>> + 'r>, Error<E>> {
+    let rows = relation.rows.get(window.rows.clone()).ok_or_else(|| Error::Internal {
+        what: format!("invalid scan window {:?}", window.rows),
+    })?;
     let Some(index) = index else {
-        return Box::new(relation.rows[window.rows].iter());
+        return Ok(Box::new(rows.iter()));
     };
-    let index = &relation.indexes[index];
-    let key: Option<Vec<Value<N>>> = index.columns.iter().map(|&c| input(&args[c], env)).collect();
+    let index = relation.indexes.get(index).ok_or_else(|| Error::Internal {
+        what: format!("missing relation index {index}"),
+    })?;
+    let key = index.columns.iter().map(|&c| args.get(c).and_then(|arg| input(arg, env)))
+        .collect::<Option<Vec<_>>>();
     let Some(ids) = key.and_then(|key| index.rows.get(&key)) else {
-        return Box::new(core::iter::empty());
+        return Ok(Box::new(core::iter::empty()));
     };
-    let start = ids.partition_point(|&id| (id as usize) < window.rows.start);
+    let start = ids.partition_point(|&id| id < window.rows.start);
     let rows = &relation.rows;
     let end = window.rows.end;
-    Box::new(
-        ids[start..]
-            .iter()
-            .take_while(move |&&id| (id as usize) < end)
-            .map(move |&id| &rows[id as usize]),
-    )
+    Ok(Box::new(
+        ids.iter().skip(start)
+            .take_while(move |&&id| id < end)
+            .filter_map(move |&id| rows.get(id)),
+    ))
 }
 
 /// Unify a row with the arguments, binding `Out` slots. Returns the slots it set, or `None` when
@@ -933,16 +1021,22 @@ fn unify<N: Clone + PartialEq>(
     row: &[Value<N>],
     env: &mut Env<N>,
 ) -> Option<Vec<usize>> {
+    if args.len() != row.len() {
+        return None;
+    }
     let mut set = Vec::new();
     for (arg, value) in args.iter().zip(row) {
         let ok = match arg {
             Arg::Const(expected) => expected == value,
-            Arg::In(slot) | Arg::Check(slot) => env[*slot].as_ref() == Some(value),
-            Arg::Out(slot) => {
-                env[*slot] = Some(value.clone());
-                set.push(*slot);
-                true
-            }
+            Arg::In(slot) | Arg::Check(slot) => env.get(*slot).and_then(Option::as_ref) == Some(value),
+            Arg::Out(slot) => match env.get_mut(*slot) {
+                Some(binding) => {
+                    *binding = Some(value.clone());
+                    set.push(*slot);
+                    true
+                }
+                None => false,
+            },
         };
         if !ok {
             clear(env, &set);
@@ -954,7 +1048,9 @@ fn unify<N: Clone + PartialEq>(
 
 fn clear<N>(env: &mut Env<N>, set: &[usize]) {
     for &slot in set {
-        env[slot] = None;
+        if let Some(binding) = env.get_mut(slot) {
+            *binding = None;
+        }
     }
 }
 
@@ -970,54 +1066,51 @@ pub(crate) fn recase(text: &str, case: &str) -> Option<String> {
     if !text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return None;
     }
-    let core = text.trim_matches('_');
-    let (lead, trail) = if core.is_empty() {
-        (text, "")
-    } else {
-        let start = text.len() - text.trim_start_matches('_').len();
-        let end = text.trim_end_matches('_').len();
-        (&text[..start], &text[end..])
-    };
-    let mut words: Vec<String> = Vec::new();
-    for chunk in core.split(['_', '-']).filter(|it| !it.is_empty()) {
-        let chars: Vec<char> = chunk.chars().collect();
-        let mut word = String::new();
-        for (at, &c) in chars.iter().enumerate() {
-            let before = at.checked_sub(1).map(|it| chars[it]);
-            let after = chars.get(at + 1);
-            let boundary = c.is_ascii_uppercase()
-                && before.is_some_and(|b| {
-                    b.is_ascii_lowercase()
-                        || b.is_ascii_digit()
-                        || (b.is_ascii_uppercase() && after.is_some_and(char::is_ascii_lowercase))
-                });
-            if boundary && !word.is_empty() {
-                words.push(core::mem::take(&mut word));
-            }
-            word.push(c);
-        }
-        words.push(word);
-    }
-    let capital = |word: &str| {
-        let mut chars = word.chars();
-        chars.next().map_or_else(String::new, |first| {
-            first.to_ascii_uppercase().to_string() + &chars.as_str().to_ascii_lowercase()
-        })
-    };
-    let lower = |join: &str| words.iter().map(|it| it.to_ascii_lowercase()).collect::<Vec<_>>().join(join);
-    let joined = match case {
-        "snake" => lower("_"),
-        "kebab" => lower("-"),
-        "upper-snake" => words.iter().map(|it| it.to_ascii_uppercase()).collect::<Vec<_>>().join("_"),
-        "pascal" => words.iter().map(|it| capital(it)).collect(),
-        "camel" => words
-            .iter()
-            .enumerate()
-            .map(|(at, it)| if at == 0 { it.to_ascii_lowercase() } else { capital(it) })
-            .collect(),
+    let separator = match case {
+        "snake" | "upper-snake" => Some('_'),
+        "kebab" => Some('-'),
+        "pascal" | "camel" => None,
         _ => return None,
     };
-    Some(format!("{lead}{joined}{trail}"))
+    let rest = text.trim_start_matches('_');
+    let lead = text.strip_suffix(rest)?;
+    let core = rest.trim_end_matches('_');
+    let trail = rest.strip_prefix(core)?;
+    let mut out = String::new();
+    if out.try_reserve(text.len()).is_err() {
+        return None;
+    }
+    out.push_str(lead);
+    let mut first_word = true;
+    for chunk in core.split(['_', '-']).filter(|it| !it.is_empty()) {
+        let mut chars = chunk.chars().peekable();
+        let mut before: Option<char> = None;
+        while let Some(c) = chars.next() {
+            let start = before.is_none_or(|b| {
+                c.is_ascii_uppercase()
+                    && (b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || (b.is_ascii_uppercase() && chars.peek().is_some_and(char::is_ascii_lowercase)))
+            });
+            let sep = separator.filter(|_| start && !first_word);
+            if out.try_reserve(1 + usize::from(sep.is_some())).is_err() {
+                return None;
+            }
+            if let Some(sep) = sep {
+                out.push(sep);
+            }
+            let upper = case == "upper-snake"
+                || (start && (case == "pascal" || (case == "camel" && !first_word)));
+            out.push(if upper { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() });
+            before = Some(c);
+            first_word = false;
+        }
+    }
+    if out.try_reserve(trail.len()).is_err() {
+        return None;
+    }
+    out.push_str(trail);
+    Some(out)
 }
 
 /// Canonical underscore digit grouping for a numeric-literal text, following the Rust convention:
@@ -1032,11 +1125,14 @@ fn regroup_digits(text: &str) -> Option<String> {
     /// Longest digit run that may stay bare; five or more digits must group.
     const MAX_UNGROUPED: usize = 4;
     // Split off an exponent (`e`/`E`, optional sign), then the fraction.
-    let (mantissa, exponent) =
-        text.find(['e', 'E']).map_or((text, None), |at| (&text[..at], Some(&text[at..])));
-    let (int_part, frac_part) = mantissa
-        .find('.')
-        .map_or((mantissa, None), |at| (&mantissa[..at], Some(&mantissa[at + 1..])));
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => (text.get(..at)?, Some(text.get(at..)?)),
+        None => (text, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (mantissa, None),
+    };
     // A digit run is digits with underscores strictly between digits. The integer part may be
     // absent (`.5`) and the fraction empty (`1.`), but the mantissa needs at least one digit.
     let run_ok = |run: &str| {
@@ -1057,7 +1153,7 @@ fn regroup_digits(text: &str) -> Option<String> {
     let exp_run = match exponent {
         None => None,
         Some(exp) => {
-            let body = &exp[1..];
+            let body = exp.strip_prefix(['e', 'E'])?;
             let run = body.strip_prefix(['+', '-']).unwrap_or(body);
             if !run_ok(run) {
                 return None;
@@ -1072,37 +1168,49 @@ fn regroup_digits(text: &str) -> Option<String> {
         if run.contains('_') || digits.len() > MAX_UNGROUPED {
             group_digits(&digits, from_left)
         } else {
-            digits
+            Some(digits)
         }
     };
-    let mut fixed = canonical(int_part, false);
+    let mut fixed = canonical(int_part, false)?;
     if let Some(frac) = frac_part {
+        let fraction = canonical(frac, true)?;
+        if fixed.try_reserve(fraction.len().checked_add(1)?).is_err() {
+            return None;
+        }
         fixed.push('.');
-        fixed.push_str(&canonical(frac, true));
+        fixed.push_str(&fraction);
     }
     if let (Some(exp), Some(run)) = (exponent, exp_run) {
-        let marker_and_sign = &exp[..exp.len() - run.len()];
+        let marker_and_sign = exp.strip_suffix(run)?;
+        let digits = canonical(run, false)?;
+        if fixed.try_reserve(marker_and_sign.len().checked_add(digits.len())?).is_err() {
+            return None;
+        }
         fixed.push_str(marker_and_sign);
-        fixed.push_str(&canonical(run, false));
+        fixed.push_str(&digits);
     }
     (fixed != text).then_some(fixed)
 }
 
 /// Insert `_` group separators into a bare digit string, every three digits counted from the
 /// right (integer part, exponent) or from the left of the decimal point (fractional part).
-fn group_digits(digits: &str, from_left: bool) -> String {
+fn group_digits(digits: &str, from_left: bool) -> Option<String> {
     const GROUP: usize = 3;
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / GROUP);
+    let separators = digits.len().saturating_sub(1) / GROUP;
+    let mut grouped = String::new();
+    if grouped.try_reserve(digits.len().checked_add(separators)?).is_err() {
+        return None;
+    }
     for (index, c) in digits.chars().enumerate() {
         let at_boundary = if from_left {
             index.is_multiple_of(GROUP)
         } else {
-            (digits.len() - index).is_multiple_of(GROUP)
+            (digits.len() % GROUP) == (index % GROUP)
         };
         if index > 0 && at_boundary {
             grouped.push('_');
         }
         grouped.push(c);
     }
-    grouped
+    Some(grouped)
 }
