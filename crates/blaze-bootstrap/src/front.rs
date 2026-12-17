@@ -2159,7 +2159,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             // Foreign declaration validation reports the first malformed item.
             // Sort references so this is independent of the text table's layout.
             let item_arena = blaze_own::HeapArena::new();
-            let mut declarations = Buffer::with_capacity_in(c.tables.texts.len(), item_arena.alloc());
+            let mut declarations: Buffer<'_, &(blaze_scope::task::ItemText<'_>, At)> =
+                Buffer::with_capacity_in(c.tables.texts.len(), item_arena.alloc());
             for declaration in c.tables.texts.values() {
                 declarations.push(declaration);
             }
@@ -2409,7 +2410,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             buckets: ImplBuckets::new_in(alloc),
             langs_by_name,
             receivers,
-            std_linked: crates.sysroot.std.is_some_and(|id| linked[id.index()]),
+            std_linked: match crates.sysroot.std {
+                Some(id) => is_linked(id.index())?,
+                None => false,
+            },
             panic_declarations,
             runtime_declarations: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),
             runtime_definitions: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),

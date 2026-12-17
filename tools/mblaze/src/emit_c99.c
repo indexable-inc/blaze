@@ -10310,6 +10310,9 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     cval = emit_value_temp(em, e->callee->resolved_ty, cval);
                 }
                 arg_strs = emit_call_args(em, e, fn);
+                /* An argument can return early through '?'. Keep the caller's
+                 * owner armed until evaluation reaches the call. */
+                emit_drop_flag(em, owner, false);
                 MbStr receiver = emit_closure_receiver(em, fn, e->callee->resolved_ty, cval);
                 mb_strbuf_init(&sb);
                 push_fn_c_name(em, &sb, fn);
@@ -14939,7 +14942,9 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 return out;
             }
             if (e->rt_method == MB_RT_INT_DIV_CEIL || e->rt_method == MB_RT_INT_IS_MULTIPLE_OF ||
+                e->rt_method == MB_RT_INT_CHECKED_ADD_SIGNED ||
                 e->rt_method == MB_RT_INT_NEXT_MULTIPLE_OF || e->rt_method == MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF) {
+                bool signed_add = e->rt_method == MB_RT_INT_CHECKED_ADD_SIGNED;
                 const MbType *ty;
                 MbStr value = pat_deref_all_refs(em, recv, e->lhs->resolved_ty, &ty);
                 MbStr lhs = em_fresh_tmp(em, "_mb_lhs");
@@ -14948,13 +14953,14 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                                  e->rt_method == MB_RT_INT_IS_MULTIPLE_OF ? "is_multiple_of" : "next_multiple_of";
                 iter_decl(em, ty, lhs, mb_arena_strdup(em->arena, value));
                 rhs = emit_expr(em, e->args[0]);
-                rhs = emit_coerce(em, rhs, e->args[0]->resolved_ty, ty);
-                if (e->rt_method == MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF) {
+                if (!signed_add) { rhs = emit_coerce(em, rhs, e->args[0]->resolved_ty, ty); }
+                if (signed_add || e->rt_method == MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF) {
                     MbStr name = em->prog->enums[e->resolved_enum_idx]->name;
-                    MbStr out = em_fresh_tmp(em, "_mb_multiple");
+                    MbStr out = em_fresh_tmp(em, "_mb_checked");
                     iter_line(em, iter_format(em, "%s %s;", prim_c_name(ty->prim), out.ptr));
-                    return iter_format(em, "(mb_next_multiple_checked_%s(%s, (%.*s), &%s) ? "
+                    return iter_format(em, "(mb_%s_%s(%s, (%.*s), &%s) ? "
                                        "%.*s__make_Some(%s) : %.*s__make_None())",
+                                       signed_add ? "checked_add_signed" : "next_multiple_checked",
                                        prim_slice_suffix(ty->prim), lhs.ptr, (int)rhs.len, rhs.ptr, out.ptr,
                                        (int)name.len, name.ptr, out.ptr, (int)name.len, name.ptr);
                 }
@@ -14997,7 +15003,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 e->rt_method == MB_RT_INT_ABS_DIFF ||
                 e->rt_method == MB_RT_INT_WRAPPING_DIV ||
                 e->rt_method == MB_RT_INT_WRAPPING_REM ||
-                e->rt_method == MB_RT_INT_WRAPPING_ADD_SIGNED) {
+                e->rt_method == MB_RT_INT_WRAPPING_ADD_SIGNED || e->rt_method == MB_RT_INT_SATURATING_ADD_SIGNED) {
                 const MbType *rt = e->lhs->resolved_ty;
                 bool is_ref = rt->kind == MB_TY_REF;
                 MbPrimKind pk = is_ref ? rt->inner->prim : rt->prim;
@@ -15008,6 +15014,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                                      e->rt_method == MB_RT_INT_ABS_DIFF ? "mb_abs_diff_" :
                                      e->rt_method == MB_RT_INT_WRAPPING_DIV ? "mb_wrapping_div_" :
                                      e->rt_method == MB_RT_INT_WRAPPING_REM ? "mb_wrapping_rem_" :
+                                     e->rt_method == MB_RT_INT_SATURATING_ADD_SIGNED ? "mb_saturating_add_signed_" :
                                      "mb_wrapping_add_signed_";
                 MbStr rv = is_ref ? pat_deref_if_ref(em, recv, rt) : recv;
                 MbStr args[2];

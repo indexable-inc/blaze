@@ -76,12 +76,18 @@ impl<'a> PackagePath<'a> {
                 0
             };
             let up = (dir.len() - common).saturating_add(extra_up);
-            let rest = file.iter().skip(common);
-            let len = rest.clone().fold(up.saturating_mul(3), |n, s| n.saturating_add(s.len()).saturating_add(1)).saturating_sub(1);
+            let rest = file.get(common..).unwrap_or_default();
+            let len = rest.iter().fold(up.saturating_mul(3), |n, s| n.saturating_add(s.len()).saturating_add(1)).saturating_sub(1);
             let bump = alloc;
             with alloc = bump.alloc() {
                 let mut out = guard(String::with_capacity(len), alloc);
-                for segment in core::iter::repeat("..").take(up).chain(rest.copied()) {
+                for i in 0..up {
+                    if i != 0 {
+                        out.0.push('/');
+                    }
+                    out.0.push_str("..");
+                }
+                for &segment in rest {
                     if !out.0.is_empty() {
                         out.0.push('/');
                     }
