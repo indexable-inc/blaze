@@ -1191,14 +1191,14 @@ using alloc: Alloc<'a> {
                     self.borrow(tmp, place, Self::borrow_kind(mutbl), self.span(expr))?;
                     self.consume(tmp)?
                 }
-                UsingPassMode::Unsize { reborrow } => {
+                UsingPassMode::Unsize { reborrow } | UsingPassMode::Convert { reborrow, .. } => {
                     let place = self.binding(row.binding)?;
                     let source = if reborrow {
                         let PNode::Ref(_, pointee) =
                             self.node(self.place_row(place)?.ty)?
                         else {
                             return Err(malformed(
-                                "an implicit scoped-trait unsize reborrow of a non-reference",
+                                "an implicit capability conversion reborrow of a non-reference",
                             ));
                         };
                         let pointee = self.air_type(pointee)?;
@@ -1208,22 +1208,25 @@ using alloc: Alloc<'a> {
                     };
                     let source_ground =
                         self.ground_row(self.place_row(source)?.ty)?;
-                    let ref_ground = self
-                        .subst
-                        .ground
-                        .intern(PNode::Ref(Mutbl::Not, source_ground))
-                        .map_err(|_| malformed("scoped-trait unsize reference type"))?;
-                    let ref_ty = self.air_type(ref_ground)?;
+                    let ref_ty = self.new_type(PNode::Ref(Mutbl::Not, source_ground))?;
                     let tmp = self.temp(ref_ty, expr)?;
                     self.borrow(tmp, source, BorrowKind::Shared, self.span(expr))?;
                     let ref_op = self.consume(tmp)?;
-                    self.cast_value(expr, ref_op, target, CastKind::Unsize)?
+                    if let UsingPassMode::Convert { fn_key, .. } = row.pass {
+                        // Match typeck's Provide<C> obligation: [Self, C] and one &Self receiver.
+                        let capability = self.ground_row(target)?;
+                        let args = self.subst.ground.intern_list(&[source_ground, capability])
+                            .map_err(|_| malformed("Provide method arguments"))?;
+                        let provide = self.direct_callee(fn_key, args, true)?;
+                        let output = self.temp(target, expr)?;
+                        self.emit_call(provide, &[ref_op], &[], Some(output), expr)?;
+                        self.consume(output)?
+                    } else {
+                        self.cast_value(expr, ref_op, target, CastKind::Unsize)?
+                    }
                 }
                 UsingPassMode::CanonicalDefault { witness_adt, by_ref } => {
                     self.lower_canonical_default_using(expr, target, witness_adt, by_ref)?
-                }
-                UsingPassMode::Convert { .. } => {
-                    return Err(self.unsupported(expr, "a converted implicit capability argument"));
                 }
             };
             self.expr_scratch.operands.push(operand);

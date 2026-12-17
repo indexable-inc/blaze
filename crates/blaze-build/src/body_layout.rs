@@ -724,9 +724,14 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         };
         let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
         let mut layouts = Layouts::new_in(alloc);
-        let coroutine_state = coroutine
-            .filter(|c| c.plan.do_machine.is_none())
-            .map(|c| Local(c.plan.state_param + 1));
+        let coroutine_state = match coroutine {
+            Some(c) if c.plan.do_machine.is_none() => {
+                let local = c.plan.state_param.checked_add(1)
+                    .ok_or(BuildError::AirStageB(StageBError::CoroutineLayout))?;
+                Some(Local(local))
+            }
+            Some(_) | None => None,
+        };
         let DirectHints { hints, ground_to_air, array_literal_tys, drop_answers } =
             match direct {
                 Some(hints) => hints,
@@ -1174,10 +1179,10 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
 
         match (self.ground_node(from)?, self.ground_node(to)?) {
             (PNode::Array(_, len), PNode::Slice(_)) => {
-                let PNode::ConstValue { bits, .. } = self.ground_node(len)? else {
-                    return Err(BuildError::Malformed { what: "an array unsizing without a ground length" });
-                };
-                Ok(UnsizeMetadata::Length(bits))
+                let count = self.layout_cx.ground.view().value_u64(len).ok_or(BuildError::Malformed {
+                    what: "an array unsizing without a ground length that fits in 64 bits",
+                })?;
+                Ok(UnsizeMetadata::Length(u128::from(count)))
             }
             (PNode::Dynamic(_), PNode::Dynamic(_)) => {
                 let Some((target, _)) = self.object_principal(to)? else {

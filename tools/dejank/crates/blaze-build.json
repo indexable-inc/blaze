@@ -1,8 +1,8 @@
 {
   "crate": "blaze-build",
   "status": "dirty",
-  "wave": 5,
-  "last_pr": 4064,
+  "wave": 6,
+  "last_pr": 4094,
   "fixed": [
     {
       "pr": 3865,
@@ -178,6 +178,36 @@
         "crates/blaze-build/src/vtable.rs",
         "crates/blaze-build/src/vtable/tests.rs"
       ]
+    },
+    {
+      "pr": 4094,
+      "lane": "H232",
+      "severity": "P0",
+      "summary": "Align shim and capability calls with typeck and harden ABI, layout, SIMD, and drop lowering across 21 files",
+      "mechanism": "Used FnSig::call_inputs and caller tracking in shims, lowered Provide<C> conversions with &Self, and dropped untransferred results on cleanup. Checked LIR signature rows, witness indices and concrete layouts, unsized tails, SIMD lane types and immediate casts. Replaced recursive split-result traversal with a worklist and rejected projected DropWith contexts.",
+      "files": [
+        "crates/blaze-build/src/abi_split_result.rs",
+        "crates/blaze-build/src/body_layout.rs",
+        "crates/blaze-build/src/body_lower.rs",
+        "crates/blaze-build/src/body_lower/expr.rs",
+        "crates/blaze-build/src/body_lower/place.rs",
+        "crates/blaze-build/src/cabi.rs",
+        "crates/blaze-build/src/drop_lower.rs",
+        "crates/blaze-build/src/hot_sig.rs",
+        "crates/blaze-build/src/instance.rs",
+        "crates/blaze-build/src/intrinsics/simd_vec.rs",
+        "crates/blaze-build/src/intrinsics/target/neon.rs",
+        "crates/blaze-build/src/intrinsics/target/sha3.rs",
+        "crates/blaze-build/src/layout.rs",
+        "crates/blaze-build/src/layout/simd.rs",
+        "crates/blaze-build/src/lib.rs",
+        "crates/blaze-build/src/lower_lir.rs",
+        "crates/blaze-build/src/mono_outline.rs",
+        "crates/blaze-build/src/object_reads.rs",
+        "crates/blaze-build/src/shims.rs",
+        "crates/blaze-build/src/type_name.rs",
+        "crates/blaze-build/src/vtable.rs"
+      ]
     }
   ],
   "open": [],
@@ -335,7 +365,7 @@
         ]
       }
     },
-    "notes": "Zero open in-crate P0/P1 findings remain after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064). Status remains dirty solely because placement.optimal is false pending 1-PR extraction of crates/blaze-air-lower (lower_lir.rs has zero upward crate:: edges over StageBLowerCx; body_lower/** consolidated its remaining upward crate:: boundary in body_lower.rs)."
+    "notes": "Zero open in-crate P0/P1 findings remain after H36 (#3950), H114 (#4014), H181 (#4043), H212 (#4064), and H232 (#4094). Status remains dirty solely because placement.optimal is false pending 1-PR extraction of crates/blaze-air-lower (lower_lir.rs has zero upward crate:: edges over StageBLowerCx; body_lower/** consolidated its remaining upward crate:: boundary in body_lower.rs)."
   },
   "conclusions": [
     "Volatile memory operations are never lowered to libc bulk routines in lower_lir.rs (#3865).",
@@ -343,6 +373,7 @@
     "u128 discriminants > i128::MAX, O(W + C) indexed coroutines_in/coroutine_expr, VerifiedAbiProjection (Tuple #1), and SealedShardView<'a, DependencyHeads> (Tuple #4) landed in H114 (#4014).",
     "H181 (#4043) verified zero upward crate:: dependencies in lower_lir.rs (1-PR blaze-air-lower extractable over StageBLowerCx), severed crate::layout::BuildEnv -> blaze_typeck::Places and consolidated Stage A boundary imports in body_lower.rs, enforced unconditional #![deny(unsafe_code)] with Miri-audited l1_tile.rs/read_back.rs expectations, and completed a full Stage-0/wildcard/narrowing/align/panic-free sweep across 58 files.",
     "H212 (#4064) closed deep AIR->LIR lowering, 32-bit niche/trait-object metadata/vtable word width, packed alignment, scrutinee temporary-lifetime & branch cleanup-link, coroutine niche/flag, narrow-cast/fill, read-back, hot_schema, and fallible-reservation bugs across 23 files while preserving all #4043 decoupling and Stage-0 invariants.",
-    "Downstream adoption follow-ups (outside blaze-build): blaze-ladder (H82) can adopt VerifiedAbiProjection in front2/poly_canon.rs and accept u128 discriminants > i128::MAX in front2/heads.rs; blaze-consteval can update signed discriminant successor arithmetic in machine.rs; blaze-cli (H98) can adopt SealedShardView::classify_dependency_heads / SealedShardView<'a, DependencyHeads>::from_bytes_with in engine_check/global.rs."
+    "Downstream adoption follow-ups (outside blaze-build): blaze-ladder (H82) can adopt VerifiedAbiProjection in front2/poly_canon.rs and accept u128 discriminants > i128::MAX in front2/heads.rs; blaze-consteval can update signed discriminant successor arithmetic in machine.rs; blaze-cli (H98) can adopt SealedShardView::classify_dependency_heads / SealedShardView<'a, DependencyHeads>::from_bytes_with in engine_check/global.rs.",
+    "H232 (#4094) aligned call lowering with typeck and tightened ABI, layout, and cleanup checks. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
   ]
 }

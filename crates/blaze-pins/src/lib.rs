@@ -619,6 +619,20 @@ pub const fn json_str(path: &str, text: &'static str, indent: usize, key: &str, 
     if end >= bytes.len() {
         Msg::new().s(path).s(": `").s(key).s("` has no closing quote").fail()
     }
+    // The key search only sees one member per line. Reject a second
+    // member on this line instead of silently returning the first value.
+    let mut next = end + 1;
+    let mut comma = false;
+    loop {
+        match at(bytes, next) {
+            b'\n' if comma => break,
+            b'}' if !comma => break,
+            b',' if !comma => comma = true,
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => bad(path, line_of(bytes, end), "unexpected text after JSON pin"),
+        }
+        next += 1;
+    }
     slice(path, text, start, end)
 }
 

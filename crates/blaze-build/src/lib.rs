@@ -1940,6 +1940,15 @@ pub fn build_closure<A: Allocator + Copy>(
             what: "a closure called through a stronger trait than it implements",
         });
     }
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a closure owner generic count past u32" })?;
+    if subst.args.len() != generics as usize {
+        return Err(BuildError::Malformed {
+            what: "a closure instance with the wrong owner argument count",
+        });
+    }
     if which > facts.kind {
         let full = |_| BuildError::Malformed { what: "the closure instance type table is full" };
         let args = subst.ground.intern_list(subst.args).map_err(full)?;
@@ -1950,15 +1959,6 @@ pub fn build_closure<A: Allocator + Copy>(
                 what: "the closure instance type table is full",
             })?;
         return shims::build_closure_shim(ty, which, subst, adts, alloc);
-    }
-    let generics = sig
-        .parent_count
-        .checked_add(sig.own_count)
-        .ok_or(BuildError::Malformed { what: "a closure owner generic count past u32" })?;
-    if subst.args.len() != generics as usize {
-        return Err(BuildError::Malformed {
-            what: "a closure instance with the wrong owner argument count",
-        });
     }
     let air = body_lower::lower_closure_direct(&exec, closure, which, subst, adts, alloc)?;
     body_layout::build_direct(air, None, subst, adts, alloc)

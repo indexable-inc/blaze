@@ -1,8 +1,8 @@
 {
   "crate": "blaze-world",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4064,
+  "wave": 6,
+  "last_pr": 4094,
   "fixed": [
     {
       "pr": 3950,
@@ -70,18 +70,31 @@
       "files": [
         "crates/blaze-world/src/checkout.rs"
       ]
+    },
+    {
+      "pr": 4094,
+      "lane": "H232",
+      "severity": "P0",
+      "summary": "Restore linear fetch signature parity and reject inconsistent package roots and proc-macro editions",
+      "mechanism": "Marked perform output linear and both arguments consumed in machine.rs. Validated external path roots and rejected registry subdirectories that could select different files under one crate key in list.rs. Rejected Blaze-edition proc macros before opening shelf entries in toolchain.rs.",
+      "files": [
+        "crates/blaze-world/src/list.rs",
+        "crates/blaze-world/src/machine.rs",
+        "crates/blaze-world/src/toolchain.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064)."
+    "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), H212 (#4064), and H232 (#4094)."
   },
   "conclusions": [
     "Stored-file SHA-256 verification, short-read accumulation, framed crate keys, and checkout/script/panic-strategy hardening landed in H36 (#3950).",
     "list.rs uses indexed UnitCrates::package_bins directly and toolchain pack replay/opening binds both pack digest and kind to the opened slice (#4014).",
     "H181 (#4043) eliminated the sole unsafe in checkout.rs via SharedSegs, enforced #![forbid(unsafe_code)], and hardened all untrusted index/table/manifest/lockfile paths with zero Stage-0 traps or finite-enum wildcards.",
-    "H212 (#4064) replaced the remaining wildcard error arm in Checkout::source with explicit guarded arms and re-verified SHA-256 publication, bounded capacities, path checks, and Stage-0 cleanliness."
+    "H212 (#4064) replaced the remaining wildcard error arm in Checkout::source with explicit guarded arms and re-verified SHA-256 publication, bounded capacities, path checks, and Stage-0 cleanliness.",
+    "H232 (#4094) aligned perform with the linear fetch contract and closed package-root and proc-macro validation gaps. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
   ]
 }

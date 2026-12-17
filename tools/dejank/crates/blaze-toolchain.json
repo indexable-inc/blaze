@@ -1,8 +1,8 @@
 {
   "crate": "blaze-toolchain",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4064,
+  "wave": 6,
+  "last_pr": 4094,
   "fixed": [
     {
       "pr": 3950,
@@ -42,18 +42,29 @@
         "crates/blaze-toolchain/src/shelf.rs",
         "crates/blaze-toolchain/src/side.rs"
       ]
+    },
+    {
+      "pr": 4094,
+      "lane": "H232",
+      "severity": "P1",
+      "summary": "Preserve item cfg across generic and where-clause commas in implied dependency scanning",
+      "mechanism": "Kept module items active across commas in implied.rs and isolated parameter cfg attributes from item bodies. Added regression coverage for conditional std and alloc imports.",
+      "files": [
+        "crates/blaze-toolchain/src/implied.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical toolchain manifest, shelf, and implied-cfg crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), and H212 (#4064)."
+    "notes": "Canonical toolchain manifest, shelf, and implied-cfg crate; enforces #![forbid(unsafe_code)] with zero open P0/P1 findings after H36 (#3950), H114 (#4014), H181 (#4043), H212 (#4064), and H232 (#4094)."
   },
   "conclusions": [
     "Checked manifest structural validation, canonical sorted target lookup, unique sysroot roles, and bounded implied-cfg resolution landed in H36 (#3950).",
     "Canonical source pack-kind decoding is centralized in record::source_pack_kind and shared with blaze-world (#4014).",
     "H181 (#4043) enforced #![forbid(unsafe_code)], hardened implied.rs/record.rs/shelf.rs/side.rs against panics and narrowing casts, and verified zero Stage-0 traps or finite-enum wildcards.",
-    "H212 (#4064) re-verified manifest/pack size caps and BLAKE3/footer verification before trust in shelf.rs, #[path] normalization & backslash/escape rejection in implied.rs, fallible try_reserve allocations, #![forbid(unsafe_code)], and zero Stage-0 traps."
+    "H212 (#4064) re-verified manifest/pack size caps and BLAKE3/footer verification before trust in shelf.rs, #[path] normalization & backslash/escape rejection in implied.rs, fallible try_reserve allocations, #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H232 (#4094) corrected item and parameter cfg scope in implied dependency scanning. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps."
   ]
 }

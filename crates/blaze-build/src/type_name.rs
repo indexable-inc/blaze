@@ -24,7 +24,7 @@ use core::fmt::{self, Write as _};
 use blaze_own::String;
 use blaze_own::cap::Vec;
 use crate::guarded::guard;
-use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
+use blaze_typeck::{Abi, FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, Safety, UintTy};
 
 /// The longest name printed: 1 MiB.
 pub const MAX_TEXT: usize = 1 << 20;
@@ -243,19 +243,13 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
         PNode::FnPtr(l, header) => {
             let parts = list(l)?;
             let (&output, inputs) = parts.split_last().ok_or(past)?;
-            let bits = header.bits();
-            if bits & 0x80 != 0 {
+            if header.safety == Safety::Unsafe {
                 text(seq, "unsafe ");
             }
-            // `FnPtrHeader::bits`'s ABI numbering (blaze-solve term.rs).
-            match bits & 0x3f {
-                0 => {}
-                1 => text(seq, "extern \"C\" "),
-                2 => text(seq, "extern \"C-unwind\" "),
-                3 => text(seq, "extern \"system\" "),
-                4 => text(seq, "extern \"system-unwind\" "),
-                5 => text(seq, "extern \"rust-call\" "),
-                _ => return not("a fn pointer of an ABI the printer does not name"),
+            if header.abi != Abi::Rust {
+                text(seq, "extern \"");
+                text(seq, header.abi.name());
+                text(seq, "\" ");
             }
             text(seq, "fn(");
             for (k, &p) in inputs.iter().enumerate() {

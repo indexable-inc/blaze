@@ -843,8 +843,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         &mut self,
         callee: Instance,
         site_item: ItemKey,
+        sig: Option<&FnSig<'_>>,
     ) -> Result<Option<Value>, BuildError> {
-        if !self.adts.using_caps(callee, self.subst.ground)?.tracks_caller() {
+        if !sig.is_some_and(FnSig::tracks_caller)
+            && !self.adts.using_caps(callee, self.subst.ground)?.tracks_caller()
+        {
             return Ok(None);
         }
         self.def_site_location(callee.item, site_item).map(Some)
@@ -900,7 +903,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .lang_fn("panic_cannot_unwind")
             .ok_or(self.malformed("program declares no `panic_cannot_unwind` lang fn"))?;
         let inst = Instance { item, args: List::EMPTY };
-        let loc = self.def_site_caller_arg(inst, item)?;
+        let loc = self.def_site_caller_arg(inst, item, None)?;
         let r = self.func_ref(inst)?;
         let mut ps: Vec<Param, A> = Vec::with_capacity_in(1, self.alloc);
         let mut vs: Vec<Value, A> = Vec::with_capacity_in(1, self.alloc);
@@ -1975,6 +1978,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 self.b.jump((after, &[]));
                 self.b.begin(pad);
                 let exn = self.b.param(Ty::PTR);
+                // The body returned successfully, but the shim has not transferred
+                // ownership of its result to the caller yet.
+                if self.needs_drop_of(output)? {
+                    let (ptr, off) = self.in_memory(result, ret_lay)?;
+                    let _ = self.emit_drop_sized_call(output, ptr, off, true)?;
+                }
                 self.b.resume(exn);
                 self.b.begin(after);
             }
@@ -2346,11 +2355,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .intern_list(self.subst.args)
             .map_err(|_| self.malformed("the ground table is full"))?;
         let target_inst = Instance { item: callee, args };
-        let loc = if sig.tracks_caller() {
-            Some(self.def_site_location(callee, callee)?)
-        } else {
-            self.def_site_caller_arg(target_inst, callee)?
-        };
+        let loc = self.def_site_caller_arg(target_inst, callee, Some(sig))?;
         if loc.is_none() {
             return Err(BuildError::TrackCaller {
                 expr: None,
@@ -2479,9 +2484,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         } else {
             let sig = sig.ok_or(self.malformed("a vtable shim without its target's signature"))?;
             let abi = self.adts.abi(target.item).ok_or(BuildError::NoAbi { item: target.item })?;
-            let (&first, rest) = sig
-                .inputs
-                .split_first()
+            let mut inputs = sig.call_inputs();
+            let first = inputs
+                .next()
                 .ok_or(self.malformed("a by-value vtable shim target without `self`"))?;
             let self_ty = ground(
                 sig.types,
@@ -2499,27 +2504,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 self.subst.scratch,
                 self.adts.facts(),
             )?;
+            for t in inputs {
+                arg_tys.push(self.ground_sig(sig.types, t)?);
+            }
             if abi == Abi::RustCall {
-                let (&last, mid) = rest.split_last().ok_or(
+                let tuple_ty = arg_tys.pop().ok_or(
                     self.malformed("a \"rust-call\" vtable shim target without its tuple"),
-                )?;
-                for &t in mid {
-                    arg_tys.push(ground(
-                        sig.types,
-                        t,
-                        self.subst.args,
-                        self.subst.ground,
-                        self.subst.scratch,
-                        self.adts.facts(),
-                    )?);
-                }
-                let tuple_ty = ground(
-                    sig.types,
-                    last,
-                    self.subst.args,
-                    self.subst.ground,
-                    self.subst.scratch,
-                    self.adts.facts(),
                 )?;
                 let PNode::Tuple(tl) = self.node(tuple_ty)? else {
                     return Err(self.malformed(
@@ -2533,17 +2523,6 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         .list(tl)
                         .map_err(|_| self.malformed("tuple list past ground table"))?,
                 );
-            } else {
-                for &t in rest {
-                    arg_tys.push(ground(
-                        sig.types,
-                        t,
-                        self.subst.args,
-                        self.subst.ground,
-                        self.subst.scratch,
-                        self.adts.facts(),
-                    )?);
-                }
             }
             (self_ty, output, abi, true)
         };
@@ -2594,7 +2573,11 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             call_lays.push(l);
             call_passes.push(p);
         }
-        let loc = if has_site { self.def_site_caller_arg(target, target.item)? } else { None };
+        let loc = if has_site {
+            self.def_site_caller_arg(target, target.item, sig)?
+        } else {
+            None
+        };
         let target_ref = self.func_ref(target)?;
         let res = self.call_value(
             ShimTarget::Direct(target_ref),
@@ -2667,7 +2650,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .intern_list(&[ft])
             .map_err(|_| self.malformed("the ground table is full"))?;
         let inst = Instance { item: clone, args };
-        let loc = self.def_site_caller_arg(inst, clone)?;
+        let loc = self.def_site_caller_arg(inst, clone, None)?;
         let target_ref = self.func_ref(inst)?;
         let may_unwind = self.adts.nounwind(clone) != Some(true);
         if !(need_pad && self.panic == Panic::Unwind && may_unwind) {
@@ -3254,7 +3237,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         if generics != 0 || !self.subst.args.is_empty() {
             return Err(self.malformed("a test report shim whose test fn has generic parameters"));
         }
-        if !test_sig.inputs.is_empty() {
+        if test_sig.call_inputs().next().is_some() {
             return Err(self.malformed("a test report shim whose test fn takes parameters"));
         }
         let test_abi = self.adts.abi(test).ok_or(BuildError::NoAbi { item: test })?;
@@ -3282,7 +3265,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let _argv = self.b.param(Ty::PTR);
 
         let test_inst = Instance { item: test, args: List::EMPTY };
-        let test_loc = self.def_site_caller_arg(test_inst, test)?;
+        let test_loc = self.def_site_caller_arg(test_inst, test, Some(test_sig))?;
         let test_ref = self.func_ref(test_inst)?;
         let r_val = self.call_value(
             ShimTarget::Direct(test_ref),
@@ -3318,7 +3301,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .intern_list(&[output])
             .map_err(|_| self.malformed("the ground table is full"))?;
         let report_inst = Instance { item: report_fn, args: report_args };
-        let report_loc = self.def_site_caller_arg(report_inst, report_fn)?;
+        let report_loc = self.def_site_caller_arg(report_inst, report_fn, Some(report_sig))?;
         let report_ref = self.func_ref(report_inst)?;
         let exit_val = self.call_value(
             ShimTarget::Direct(report_ref),

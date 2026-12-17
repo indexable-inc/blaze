@@ -9,7 +9,7 @@ use blaze_typeck::{
 use crate::checked_lookup::adjustments;
 use crate::layout::{LayoutCx, Layouts};
 use crate::vtable::{ObjectRead, Shape, Upcast, VtableError, Word};
-use crate::{Adts, BuildError, Subst, ground, ground_own};
+use crate::{Adts, BuildError, Subst, ground_own};
 
 pub(crate) fn read<A: Allocator + Copy>(
     body: &BodyView<'_>,

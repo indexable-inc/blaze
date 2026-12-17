@@ -3917,7 +3917,18 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let count = match self.view.consts.get(count.index())
             .ok_or(StageBError::MissingScalarConstant { constant: count })?.kind {
             ConstKind::Scalar { bits } => u64::try_from(bits).map_err(|_| StageBError::Layout { ty })?,
-            ConstKind::Param(_) => array_count,
+            ConstKind::Param(index) => {
+                // A specialized array may no longer carry the parameter's identity.
+                // When both are still symbolic, the layout must resolve this parameter.
+                if let Some(PortableTy::ArrayGeneric(_, length)) = self.tys.get(ty) {
+                    if let Some(PortableTy::ConstParam(expected)) = self.tys.get(length) {
+                        if expected != index {
+                            return Err(StageBError::Layout { ty });
+                        }
+                    }
+                }
+                array_count
+            }
             ConstKind::Bytes(_)
             | ConstKind::Item { .. }
             | ConstKind::Promoted(_)
@@ -4716,7 +4727,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         self.call_args.clear();
         self.call_args.push(data);
         if call.target.tracks_caller {
-            let location = self.cx.caller_location_at(&mut self.builder, self.statement)?;
+            let location = self.caller_location_argument()?;
             self.call_args.push(location);
         }
         self.call_target(Target::Direct(reference), call.target.conv, unwind);

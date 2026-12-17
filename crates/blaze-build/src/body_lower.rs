@@ -1386,7 +1386,13 @@ using alloc: Alloc<'a> {
             None
         };
         let drop = if let Some(context) = context {
-            let binding = self.place_row(context)?.local;
+            let context = self.place_row(context)?;
+            // DropWith carries a Local. A captured owner can be a field of the
+            // closure or coroutine, whose root has a different type and value.
+            if context.parent.is_some() {
+                return Err(BuildError::UnsupportedSig { what: "an AIR DropWith context in a projected place" });
+            }
+            let binding = context.local;
             self.air.0.locals.get_mut(local.index()).ok_or(malformed("an AIR drop local"))?.drop_context =
                 Some(DropContext { binding, slot: binding.0 });
             self.air.0.locals.get_mut(binding.index()).ok_or(malformed("an AIR region binding"))?.region_alloc = true;

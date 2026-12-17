@@ -95,7 +95,10 @@ fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, 
             | PNode::ConstValue { .. } | PNode::Dynamic(_) | PNode::ExTrait(..)
             | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {}
         }
-        if each_child(tys, node, &mut pending).is_err() {
+        let start = pending.len();
+        if each_child(tys, node, &mut pending).is_err()
+            || pending[start..].iter().any(|child| child.0 >= ty.0)
+        {
             return false;
         }
         if pending.is_empty() {

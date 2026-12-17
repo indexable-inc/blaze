@@ -96,7 +96,7 @@ pub struct SplitColdVariantPlan<A: Allocator> {
 // must agree across arms so the LIR signature keeps their provenance.
 fn hot_field<A: Allocator + Copy>(
     layouts: &mut Layouts<A>, cx: &mut LayoutCx<'_, '_>, ty: PTy, at: u64,
-    initialized: &mut u16, lanes: &mut [Option<Ty>; 2],
+    initialized: &mut u16, lanes: &mut [Option<Ty>; 2], pending: &mut Vec<(PTy, u64), A>,
 ) -> Result<bool, BuildError> {
     let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
     let field = *layouts.get(id);
@@ -120,9 +120,7 @@ fn hot_field<A: Allocator + Copy>(
                 let Some(offset) = i.checked_mul(stride).and_then(|n| at.checked_add(n)) else {
                     return Ok(false);
                 };
-                if !hot_field(layouts, cx, element, offset, initialized, lanes)? {
-                    return Ok(false);
-                }
+                pending.push((element, offset));
             }
             return Ok(true);
         }
@@ -142,11 +140,10 @@ fn hot_field<A: Allocator + Copy>(
             let Some(offset) = layouts.field_offset(id, i).and_then(|n| at.checked_add(n)) else {
                 return Ok(false);
             };
-            if layouts.field_bit_layout(id, i).is_some()
-                || !hot_field(layouts, cx, child, offset, initialized, lanes)?
-            {
+            if layouts.field_bit_layout(id, i).is_some() {
                 return Ok(false);
             }
+            pending.push((child, offset));
         }
         return Ok(true);
     }
@@ -207,6 +204,8 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
         layouts.field_types(result, cx, &mut types).map_err(crate::shims::layout_error)?;
         let mut arms = Vec::with_capacity_in(adt.variants.len(), layouts.alloc());
         let mut lanes = [None; 2];
+        // The byte budget does not bound the depth of nested one-field wrappers.
+        let mut pending = Vec::new_in(layouts.alloc());
         let mut max_hot = 0;
         let mut cold_size = 0;
         let mut cold_align = 0;
@@ -260,8 +259,11 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
                         continue;
                     }
                     let at = layouts.field_offset(variant, n as u32).ok_or_else(malformed)? - start;
-                    if !hot_field(layouts, cx, ty, at, &mut initialized, &mut lanes)? {
-                        return Ok(None);
+                    pending.push((ty, at));
+                    while let Some((child, offset)) = pending.pop() {
+                        if !hot_field(layouts, cx, child, offset, &mut initialized, &mut lanes, &mut pending)? {
+                            return Ok(None);
+                        }
                     }
                 }
             } else {

@@ -454,6 +454,11 @@ impl<A: Allocator + Copy> Vtable<A> {
             return Err(BuildError::Malformed { what: "a vtable with invalid concrete size or alignment" });
         }
         if let Some((_, layout)) = witness {
+            // Equal size and alignment do not imply equal niches (e.g. bool and u8).
+            // An unsized row only describes its prefix, never the complete payload.
+            if layout.ty != concrete || layout.tail != crate::layout::Tail::Sized {
+                return Err(BuildError::Malformed { what: "a witness without the concrete type's sized layout" });
+            }
             if layout.size != size || u32::from(layout.align) != align.trailing_zeros() {
                 return Err(BuildError::Malformed { what: "a witness layout inconsistent with its vtable header" });
             }

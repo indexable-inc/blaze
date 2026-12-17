@@ -45,15 +45,15 @@ fn mixed_double_star(segment: &str) -> bool {
     if segment == "**" || !segment.contains("**") {
         return false;
     }
-    let mut chars = segment.chars().peekable();
+    let mut chars = segment.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '*' if chars.peek() == Some(&'*') => return true,
+            '*' if chars.as_str().starts_with('*') => return true,
             '\\' => {
                 chars.next();
             }
             '[' => {
-                if matches!(chars.peek(), Some('!' | '^')) {
+                if chars.as_str().starts_with(['!', '^']) {
                     chars.next();
                 }
                 let mut first = true;
@@ -62,17 +62,24 @@ fn mixed_double_star(segment: &str) -> bool {
                         break;
                     }
                     first = false;
-                    if item == '[' && chars.peek() == Some(&':') {
+                    if item == '[' && chars.as_str().starts_with(':') {
                         // A validated POSIX class ends at its own ":]".
                         chars.by_ref().any(|c| c == ']');
                     } else {
                         if item == '\\' {
                             chars.next();
                         }
-                        if chars.peek() == Some(&'-') {
-                            chars.next();
-                            if chars.peek() != Some(&']') && chars.next() == Some('\\') {
+                        if let Some(high) = chars.as_str().strip_prefix('-') {
+                            // As in blaze_glob's class_item, a POSIX name cannot be
+                            // a range endpoint. Leave the dash and name as separate items.
+                            let named = high.strip_prefix("[:").is_some_and(|rest| {
+                                rest.split_inclusive(['[', ']']).next().is_some_and(|part| part.ends_with(":]"))
+                            });
+                            if !high.starts_with(']') && !named {
                                 chars.next();
+                                if chars.next() == Some('\\') {
+                                    chars.next();
+                                }
                             }
                         }
                     }

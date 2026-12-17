@@ -249,6 +249,11 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             let name = bump.alloc_str(krate.lib);
             let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
                 .map_err(|_| WorldError::ToolchainEdition { krate: name, written: bump.alloc_str(krate.edition) })?;
+            // Shelf rows bypass manifest layout. A proc macro's implicit prelude is
+            // always Rust, so check the validated package spelling before opening it.
+            if proc_macro && krate.edition.starts_with("blaze-") {
+                return Err(WorldError::BlazeEditionProcMacro { package: bump.alloc_str(krate.name) });
+            }
             let pack_idx = if load_packs {
                 let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(WorldError::Toolchain)?;
                 let idx = packs.len();

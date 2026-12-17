@@ -28,6 +28,7 @@ use core::alloc::Allocator;
 use blaze_lir::builder::{Makes, MemAttrs};
 use blaze_lir::func::{RefId, SlotKind};
 use blaze_lir::{Flags, IntCond, Op, Scalar, Sink, Ty, Value};
+use blaze_typeck::{PNode, UintTy};
 
 use super::simd::{Kind, SimdOp, kind, lanes};
 use super::{Arg, B, Call, IntrinsicError, Out, lir, ty_arg};
@@ -527,9 +528,14 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         // type as `T` and the same length as `U`."
         SimdOp::Shuffle => {
             let l = lanes(s, ty(0)?)?;
+            let indices = lanes(s, ty(1)?)?;
             let r = lanes(s, ty(2)?)?;
-            if r.elem != l.elem {
+            if r.elem_ty != l.elem_ty {
                 return Err(shape("`V` must be a vector with the same element type as `T`"));
+            }
+            // The data row can include tail padding, which is not another index.
+            if indices.count != r.count || s.node(indices.elem_ty) != Some(PNode::Uint(UintTy::U32)) {
+                return Err(shape("`U` must be a vector of `u32` with the same length as `V`"));
             }
             let count = r.count as usize;
             let (x, y, idx) = (place(0)?, place(1)?, place(2)?);
@@ -697,13 +703,18 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             match ret_scalar {
                 Some(sc) => {
                     let (int, _) = lir(sc.prim);
-                    if !matches!(sc.prim, Prim::Int { .. }) || u64::from(int.bits(64)) < l.count {
+                    if !matches!(s.node(c.ret), Some(PNode::Uint(u)) if u64::from(u.bit_width(s.cx.layouts.ptr_bytes() * 8)) >= l.count) {
                         return Err(shape("`U` must be an unsigned integer with at least as many bits as the length of `T`"));
                     }
                     Out::Scalar(s.b.convert(Op::Bitmask, Flags::NONE, int, bits))
                 }
                 None => {
                     // `[u8; k]`: its k bytes are the integer's, little endian.
+                    if !matches!(s.node(c.ret), Some(PNode::Array(elem, _)) if s.node(elem) == Some(PNode::Uint(UintTy::U8)))
+                        || ret_size != l.count.div_ceil(8)
+                    {
+                        return Err(shape("`U` must be the smallest array of `u8` with enough bits for the lanes of `T`"));
+                    }
                     let int = match ret_size {
                         1 => Ty::I8,
                         2 => Ty::I16,
@@ -716,9 +727,6 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                             });
                         }
                     };
-                    if ret_size * 8 < l.count {
-                        return Err(shape("`U` must have at least as many bits as the length of `T`"));
-                    }
                     let packed = s.b.convert(Op::Bitmask, Flags::NONE, int, bits);
                     let slot = s.b.slot(ret_size as u32, ret_align, SlotKind::Temp);
                     let at = s.b.slot_addr(slot);

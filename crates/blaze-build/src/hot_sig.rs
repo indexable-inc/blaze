@@ -32,7 +32,7 @@ use core::fmt;
 use blaze_ids::Hasher;
 use blaze_lir::{
     Ty as LirTy, Verified, View,
-    func::{Conv, Ext, FnAttrs, ParamFactsRec, ParamRec, SigId, SigRec},
+    func::{Conv, Ext, FnAttrs, ParamFactsRec, ParamKind, ParamRec, SigId, SigRec},
     ty::Form,
 };
 use blaze_own::{Alloc, Vec};
@@ -397,11 +397,11 @@ pub fn fn_sig_hash_from_lir(func: Verified<'_>) -> Result<FnSigHash, HotSigError
 pub fn fn_sig_hash_from_view(view: View<'_>) -> Result<FnSigHash, HotSigError> {
     let sig_idx = usize::try_from(view.head.sig)
         .map_err(|_| HotSigError::MissingSig { sig: view.head.sig })?;
-    if sig_idx >= view.sigs.len() {
-        return Err(HotSigError::MissingSig { sig: view.head.sig });
-    }
-    let sig = view.sig(SigId(view.head.sig));
-    let conv = Conv::from_byte(sig.conv).ok_or(HotSigError::UnknownConv { raw: sig.conv })?;
+    let row = view.sigs.get(sig_idx).ok_or(HotSigError::MissingSig { sig: view.head.sig })?;
+    let conv = Conv::from_byte(row.conv).ok_or(HotSigError::UnknownConv { raw: row.conv })?;
+    let sig = view.try_sig(SigId(view.head.sig)).ok_or(HotSigError::LayoutFailed {
+        what: "invalid LIR signature flags, padding or parameter span",
+    })?;
     let abi_attrs = view.head.attrs & ABI_SIGNIFICANT_FN_ATTRS;
     let variadic = (sig.bits & SigRec::VARIADIC) != 0;
 
@@ -431,9 +431,15 @@ fn hash_lir_param(
     param: &ParamRec,
     steps: &mut usize,
 ) -> Result<(), HotSigError> {
+    if Ext::from_byte(param.ext).is_none() || ParamKind::from_byte(param.kind).is_none() {
+        return Err(HotSigError::LayoutFailed { what: "invalid LIR parameter extension or kind" });
+    }
     hash_lir_ty_iterative(h, view, LirTy(param.ty), steps)?;
     h.update(&[param.ext, param.kind]);
     match view.facts(param) {
+        None if param.facts != 0 => {
+            return Err(HotSigError::LayoutFailed { what: "LIR parameter facts row out of range" });
+        }
         None => {
             h.update(&[0]);
         }
@@ -474,8 +480,13 @@ fn hash_lir_ty_iterative(
         if *steps > MAX_SIG_WALK {
             return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
         }
+        if !ty.is_valid() {
+            return Err(HotSigError::LayoutFailed { what: "invalid LIR type encoding" });
+        }
         if ty.form() == Form::Compound {
-            let members = view.members(ty);
+            let members = view.try_members(ty).ok_or(HotSigError::LayoutFailed {
+                what: "invalid LIR compound row or member span",
+            })?;
             h.update(&[LIR_TY_COMPOUND]);
             h.update(&(members.len() as u64).to_le_bytes());
             if sp.saturating_add(members.len()) > stack.len() {

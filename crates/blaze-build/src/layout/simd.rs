@@ -40,6 +40,8 @@ mod tests;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Lanes {
     pub count: u64,
+    /// Ground element type. Distinct integer widths can share one machine primitive.
+    pub elem_ty: PTy,
     /// The element's primitive (an integer, `f16`/`f32`/`f64` or a thin pointer).
     pub elem: Prim,
     /// The element's size: the bytes from one lane to the next.
@@ -64,7 +66,10 @@ impl<A: Allocator + Clone> Layouts<A> {
             return Ok(None);
         }
         let adt = facts.adt(key).ok_or(refuse(Refusal::NoAdt(key)))?;
-        let field = adt.fields.first().ok_or(refuse(Refusal::Malformed("a `repr(simd)` type without a field")))?;
+        let [variant] = adt.variants else { return Err(refuse(Refusal::Malformed("a struct without exactly one variant"))) };
+        let fields = crate::checked_lookup::list(adt.fields, variant.fields)
+            .ok_or(refuse(Refusal::Malformed("a struct's fields past their column")))?;
+        let [field] = fields else { return Err(refuse(Refusal::Malformed("a laid-out vector without exactly one field"))) };
         let list = view.list(l).map_err(|_| refuse(Refusal::Malformed("a list past the ground table")))?;
         let args = with alloc = cx.scratch {
             crate::guarded::guard(blaze_own::cap::Vec::from_slice(list), cx.scratch)
@@ -74,9 +79,10 @@ impl<A: Allocator + Clone> Layouts<A> {
         let Fields::Array { elem, stride, count } = self.get(array).fields else {
             return Err(refuse(Refusal::Malformed("a laid-out vector whose field is not an array")));
         };
-        let elem = self.get(elem).scalar.ok_or(refuse(Refusal::Malformed("a laid-out vector whose element is not a scalar")))?.prim;
+        let lane = self.get(elem);
+        let elem = lane.scalar.ok_or(refuse(Refusal::Malformed("a laid-out vector whose element is not a scalar")))?.prim;
         let v = *self.get(id);
-        Ok(Some(Lanes { count, elem, stride, size: v.size, align: v.align }))
+        Ok(Some(Lanes { count, elem_ty: lane.ty, elem, stride, size: v.size, align: v.align }))
     }
 
     /// The layout of `t`, a `repr(simd)` ADT `adt` with `attrs`, its fields' ground types
