@@ -134,8 +134,10 @@ impl<'a> ReadList<'a> {
     /// refused. Sorted is one valid read order (engine.rs invariant 9).
     fn sorted(name: Name, mut reads: SVec<'a, (CellId, ContentId)>) -> Result<ReadList<'a>, Refusal> {
         reads.sort_unstable_by_key(|(id, _)| *id);
-        if let Some(pair) = reads.windows(2).find(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1) {
-            return Err(Refusal::ReadTwoDigests { name, read: pair[0].0 });
+        for (a, b) in reads.iter().zip(reads.iter().skip(1)) {
+            if a.0 == b.0 && a.1 != b.1 {
+                return Err(Refusal::ReadTwoDigests { name, read: a.0 });
+            }
         }
         reads.dedup_by_key(|(id, _)| *id);
         Ok(ReadList { reads })
@@ -164,8 +166,10 @@ impl<'a> Defines<'a> {
     /// The one constructor: sorted by cell; a cell twice is refused, whatever its digests.
     pub fn sorted(name: Name, mut cells: SVec<'a, (Cell, ContentId)>) -> Result<Defines<'a>, Refusal> {
         cells.sort_unstable_by_key(|(cell, _)| *cell);
-        if let Some(pair) = cells.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(Refusal::DefinedTwice { name, cell: pair[0].0 });
+        for (a, b) in cells.iter().zip(cells.iter().skip(1)) {
+            if a.0 == b.0 {
+                return Err(Refusal::DefinedTwice { name, cell: a.0 });
+            }
         }
         Ok(Defines { cells })
     }
@@ -275,6 +279,7 @@ impl<'a> Outcome<'a> {
 /// [`NEEDS_CAP`].
 #[derive(PartialEq, Eq, Debug)]
 pub struct Needs<'a> {
+    first: CellId,
     cells: SVec<'a, CellId>,
 }
 
@@ -283,7 +288,7 @@ impl<'a> Needs<'a> {
     pub fn new(first: CellId, alloc: SharedAlloc<'a>) -> Needs<'a> {
         let mut cells = Vec::new_in(alloc);
         cells.push(first);
-        Needs { cells }
+        Needs { first, cells }
     }
 
     /// Adds `cell`; a cell already held is held once. `Err` when [`NEEDS_CAP`] are held.
@@ -293,6 +298,9 @@ impl<'a> Needs<'a> {
             Err(_) if self.cells.len() >= NEEDS_CAP => Err(NeedsFull),
             Err(at) => {
                 self.cells.insert_shift(at, cell);
+                if at == 0 {
+                    self.first = cell;
+                }
                 Ok(())
             }
         }
@@ -304,7 +312,7 @@ impl<'a> Needs<'a> {
 
     /// The first cell, by cell order: every `Needs` has one.
     pub fn first(&self) -> CellId {
-        self.cells[0]
+        self.first
     }
 }
 
@@ -574,6 +582,8 @@ pub trait TaskKind<'a, C: ?Sized = ()>: Sync {
 /// A registry refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KindsError {
+    /// The wire id has no slot in the registry.
+    OutOfRange { kind: Kind },
     /// K4: a kind registered twice.
     Twice { kind: Kind },
 }
@@ -581,6 +591,7 @@ pub enum KindsError {
 impl fmt::Display for KindsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            KindsError::OutOfRange { kind } => write!(f, "K4: kind {} has no registry slot", kind.name()),
             KindsError::Twice { kind } => write!(f, "K4: kind {} is registered twice", kind.name()),
         }
     }
@@ -602,7 +613,7 @@ impl KindTable {
     pub fn new(facts: &[KindFacts]) -> Result<KindTable, KindsError> {
         let mut table = KindTable { facts: [None; key::KINDS], stood: [false; key::KINDS] };
         for one in facts.iter() {
-            let slot = &mut table.facts[one.kind.index()];
+            let slot = table.facts.get_mut(one.kind.index()).ok_or(KindsError::OutOfRange { kind: one.kind })?;
             if slot.is_some() {
                 return Err(KindsError::Twice { kind: one.kind });
             }
@@ -613,7 +624,7 @@ impl KindTable {
 
     /// The facts of `kind`, `None` when no kind of it is registered.
     pub fn of(&self, kind: Kind) -> Option<KindFacts> {
-        self.facts[kind.index()]
+        self.facts.get(kind.index()).copied().flatten()
     }
 
     /// The table with `kinds` STOOD: kinds the request's plan holds (the caller's planner makes
@@ -625,14 +636,17 @@ impl KindTable {
     /// Need of it stays unmeetable (R5). A kind registered too is run, never stood.
     pub fn stood(mut self, kinds: &[Kind]) -> KindTable {
         for kind in kinds.iter() {
-            self.stood[kind.index()] = self.facts[kind.index()].is_none();
+            let absent = self.of(*kind).is_none();
+            if let Some(slot) = self.stood.get_mut(kind.index()) {
+                *slot = absent;
+            }
         }
         self
     }
 
     /// Whether `kind` is stood ([`KindTable::stood`]).
     pub fn is_stood(&self, kind: Kind) -> bool {
-        self.stood[kind.index()]
+        matches!(self.stood.get(kind.index()), Some(true))
     }
 
     /// Whether a task of `kind`, merged, may grow tasks at `stage` or a stage preceding `stage`.
@@ -686,7 +700,7 @@ impl<'k, 'a, C: ?Sized> Kinds<'k, 'a, C> {
         let mut by: [Option<&'k dyn TaskKind<'a, C>>; key::KINDS] = [None; key::KINDS];
         for one in kinds.iter() {
             let kind = one.facts().kind;
-            let slot = &mut by[kind.index()];
+            let slot = by.get_mut(kind.index()).ok_or(KindsError::OutOfRange { kind })?;
             if slot.is_some() {
                 return Err(KindsError::Twice { kind });
             }
@@ -697,7 +711,7 @@ impl<'k, 'a, C: ?Sized> Kinds<'k, 'a, C> {
 
     /// The kind of `kind`'s tasks, `None` when none is registered.
     pub fn get(&self, kind: Kind) -> Option<&'k dyn TaskKind<'a, C>> {
-        self.by[kind.index()]
+        self.by.get(kind.index()).copied().flatten()
     }
 
     /// Their facts, for the driver.
@@ -705,7 +719,7 @@ impl<'k, 'a, C: ?Sized> Kinds<'k, 'a, C> {
         let mut table = KindTable { facts: [None; key::KINDS], stood: [false; key::KINDS] };
         for one in self.by.iter().flatten() {
             let facts = one.facts();
-            let slot = &mut table.facts[facts.kind.index()];
+            let slot = table.facts.get_mut(facts.kind.index()).ok_or(KindsError::OutOfRange { kind: facts.kind })?;
             if slot.is_some() {
                 return Err(KindsError::Twice { kind: facts.kind });
             }

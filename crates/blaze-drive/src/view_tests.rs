@@ -154,6 +154,16 @@ fn full_plans_the_first_holder_as_base_and_each_other_at_its_own_view() {
     assert_eq!(Full::view_of(&holders, 2), UnitView::At(view(2)));
 }
 
+#[test]
+fn missing_holders_never_select_a_planned_row() {
+    let holders = [view(3), view(1)];
+    let missing = Full::view_of(&holders, holders.len());
+    assert_ne!(Full::view_of(&[], 0), UnitView::Base);
+    assert_ne!(missing, UnitView::Base);
+    assert_ne!(missing, UnitView::At(holders[1]));
+    assert_ne!(missing, Full::view_of(&holders, usize::MAX));
+}
+
 /// How the model plans rows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Plan {

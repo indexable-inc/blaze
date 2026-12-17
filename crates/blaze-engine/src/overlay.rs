@@ -93,6 +93,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 use crate::cell_table::CellTable;
 use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
 use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, guard_column};
+use crate::pages::bep7::{sat_u32, sat_u64};
 use crate::readers::{NameKey, ReaderEdits, canonicalize, merge_readers, name_order};
 
 /// 128-bit Bloom filter over looked-up `(namespace, ident)` hashes inside a `ModNames` or
@@ -129,17 +130,15 @@ impl ModBloom {
         hash ^= hash >> 27;
         hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
         hash ^= hash >> 31;
-        #[expect(clippy::cast_lossless, reason = "const fn: u32::from(u8) is not const-stable on pinned nightly")]
-        let shift = (hash.to_le_bytes()[0] & 127) as u32;
-        Self(1u128 << shift)
+        Self(1u128 << (hash & 127))
     }
 
     /// Maps a domain-separated identifier payload into one bit in `0..128`.
     #[inline]
     pub fn from_bytes(domain: &'static str, bytes: &[u8]) -> Self {
         let digest = ContentId::of(domain, bytes);
-        let shift = u32::from(digest.0[0] & 127);
-        Self(1u128 << shift)
+        let [low, ..] = digest.0;
+        Self(1u128 << (low & 127))
     }
 
     /// Bitwise union of two filters.
@@ -330,7 +329,9 @@ impl<'a> ReadAudit<'a> {
         let mut audit = Self { missing: BTreeSet::new_in(alloc), signatures: 0, heads: 0, examples: [None; 8], examples_changed: false };
         answer.visit_rows(|reader| {
             if answer.row_facts(reader)?.is_some_and(|row| row.phase.stage == Stage::Heads) {
-                audit.heads += 1;
+                audit.heads = audit.heads.checked_add(1).ok_or(LastError::CertificateCount {
+                    task: reader, column: "heads", previous: u32::MAX,
+                })?;
             }
             for cell in answer.read_cells(reader)?.into_iter().flatten() {
                 if answer.row_facts(cell.of)?.is_none() && !answer.has_cell(&cell)? {
@@ -347,7 +348,7 @@ impl<'a> ReadAudit<'a> {
     }
 
     pub fn record(&self, base: Key) -> ReadAuditRecord<impl Iterator<Item = (Name, CellId)> + '_> {
-        ReadAuditRecord { base, heads: self.heads as u64, signatures: self.signatures, missing: self.missing.iter().copied() }
+        ReadAuditRecord { base, heads: sat_u64(self.heads), signatures: self.signatures, missing: self.missing.iter().copied() }
     }
 
     pub(crate) fn from_answer(answer: &Answer<'_>, alloc: SharedAlloc<'a>) -> Self {
@@ -360,7 +361,8 @@ impl<'a> ReadAudit<'a> {
                 continue;
             }
             if id.of.kind == Kind::Signature {
-                audit.signatures += readers.len() as u64;
+                // These disjoint, resident reader lists together fit in the address space.
+                audit.signatures = audit.signatures.saturating_add(sat_u64(readers.len()));
             } else {
                 for &reader in readers.iter() {
                     audit.ordinary_membership(reader, id, true);
@@ -372,12 +374,12 @@ impl<'a> ReadAudit<'a> {
     }
 
     pub fn heads(&self) -> u32 {
-        u32::try_from(self.heads).unwrap_or(u32::MAX)
+        sat_u32(self.heads)
     }
 
     /// Missing memberships, excluding signatures, followed by missing signature memberships.
     pub fn undefined_counts(&self) -> (u32, u32) {
-        (u32::try_from(self.missing.len()).unwrap_or(u32::MAX), u32::try_from(self.signatures).unwrap_or(u32::MAX))
+        (sat_u32(self.missing.len()), u32::try_from(self.signatures).unwrap_or(u32::MAX))
     }
 
     /// The first eight ordinary missing memberships in the exhaustive audit's order.
@@ -433,7 +435,7 @@ impl<'a> ReadAudit<'a> {
     fn ordinary_membership(&mut self, reader: Name, id: CellId, missing: bool) {
         let changed = if missing { self.missing.insert((reader, id)) } else { self.missing.remove(&(reader, id)) };
         // A failure after all eight reported readers cannot change their examples.
-        self.examples_changed |= changed && !matches!(self.examples[7], Some((last, _)) if reader > last);
+        self.examples_changed |= changed && !matches!(self.examples.last(), Some(Some((last, _))) if reader > *last);
     }
 
     /// First reclassify standing memberships whose definer or cell changed presence.
@@ -446,7 +448,8 @@ impl<'a> ReadAudit<'a> {
             let old = before.rows.get(&name);
             self.heads = self.heads.checked_sub(usize::from(old.is_some_and(|r| r.phase.stage == Stage::Heads)))
                 .ok_or(LastError::CertificateCount { task: name, column: "heads", previous: 0 })?;
-            self.heads += usize::from(row.as_ref().is_some_and(|r| r.phase.stage == Stage::Heads));
+            self.heads = self.heads.checked_add(usize::from(row.as_ref().is_some_and(|r| r.phase.stage == Stage::Heads)))
+                .ok_or(LastError::CertificateCount { task: name, column: "heads", previous: u32::MAX })?;
             if old.is_some() == row.is_some() || work.plant == Plant::SkipDefinerReaders {
                 continue;
             }
@@ -501,7 +504,7 @@ impl<'a> ReadAudit<'a> {
 
     fn advance_cold_impl<const SKIP_CELL_CHECK: bool>(&mut self, work: &Work<'_>) -> Result<(), LastError> {
         self.examples_changed |= self.examples.iter().flatten().any(|(reader, _)| work.rows.contains_key(reader));
-        self.heads += work.rows.values().flatten().filter(|r| r.phase.stage == Stage::Heads).count();
+        self.heads = work.rows.values().flatten().filter(|r| r.phase.stage == Stage::Heads).count();
         let mut last_of: Option<(Name, bool)> = None;
         for (id, edits) in work.readers.iter() {
             let row_exists = match last_of {
@@ -589,12 +592,17 @@ impl<'a> Answer<'a> {
         }
         let rows = if self.stored.is_some() {
             let mut count = 0u64;
-            self.visit_rows(|_| { count += 1; Ok(()) })?;
+            self.visit_rows(|task| {
+                count = count.checked_add(1).ok_or(LastError::CertificateCount {
+                    task, column: "rows", previous: u32::MAX,
+                })?;
+                Ok(())
+            })?;
             count
         } else {
-            self.rows.len() as u64
+            sat_u64(self.rows.len())
         };
-        let edges = rows.saturating_mul(crate::READS_CAP as u64);
+        let edges = rows.saturating_mul(sat_u64(crate::READS_CAP));
         for (field, count, limit) in [("heads", record.heads, rows), ("undefined signature reads", record.signatures, edges)] {
             if count > limit {
                 return Err(EngineError::AuditCount { base, field, count, limit });
@@ -602,7 +610,7 @@ impl<'a> Answer<'a> {
         }
         let mut audit = ReadAudit {
             heads: usize::try_from(record.heads).map_err(|_| EngineError::AuditCount {
-                base, field: "heads", count: record.heads, limit: usize::MAX as u64,
+                base, field: "heads", count: record.heads, limit: sat_u64(usize::MAX),
             })?, signatures: record.signatures,
             missing: BTreeSet::new_in(alloc), examples: [None; 8], examples_changed: false,
         };
@@ -919,7 +927,7 @@ impl<'a> Fold<'a> for Answer<'a> {
 
 /// The walk `Plant::LinearSaw` restores: what the first read matching `is` holds, and the reads
 /// compared to reach it (all of them when none matches).
-fn walked<C, T>(reads: impl Iterator<Item = (C, T)>, mut is: impl FnMut(&C) -> bool) -> (Option<T>, u32) {
+pub(crate) fn walked<C, T>(reads: impl Iterator<Item = (C, T)>, mut is: impl FnMut(&C) -> bool) -> (Option<T>, u32) {
     let mut compared = 0u32;
     for (read, what) in reads {
         compared = compared.saturating_add(1);
@@ -1232,15 +1240,15 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                         continue;
                     }
                     let (saw, compared) = self.saw(name, *id, self.digest(id))?;
-                    self.saw_calls += 1;
-                    self.compared += u64::from(compared);
+                    self.saw_calls = self.saw_calls.saturating_add(1);
+                    self.compared = self.compared.saturating_add(u64::from(compared));
                     if saw == Some(false) {
                         self.unstale(*id)?;
                     }
                 }
             } else if has_seen {
                 for &(id, seen) in stale_seen.iter() {
-                    self.saw_calls += 1;
+                    self.saw_calls = self.saw_calls.saturating_add(1);
                     if seen != self.digest(&id) {
                         self.unstale(id)?;
                     }
@@ -1251,7 +1259,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                     if !self.stale.contains_key(id) {
                         continue;
                     }
-                    self.saw_calls += 1;
+                    self.saw_calls = self.saw_calls.saturating_add(1);
                     let saw = match self.last.cell(id) {
                         None => false,
                         Some(cell) if self.plant == Plant::GenSawIgnoresRequest => {
@@ -1323,7 +1331,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             let Some(row) = slot else { return Ok((None, 0)) };
             let mut compared = 0u32;
             let mut moved = |(id, seen): &(CellId, ContentId)| {
-                compared += 1;
+                compared = compared.saturating_add(1);
                 let now = self.digest(id);
                 (now != *seen).then_some(Cause::ReadMoved { read: *id, was: *seen, now })
             };
@@ -1354,7 +1362,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                 all.push(one);
             }
             for (cell, saw) in all.iter().rev() {
-                compared += 1;
+                compared = compared.saturating_add(1);
                 if let Some(cause) = self.moved_read(name, serial, *cell, *saw)? {
                     return Ok((Some(cause), compared));
                 }
@@ -1362,7 +1370,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             return Ok((None, compared));
         }
         for (cell, saw) in reads {
-            compared += 1;
+            compared = compared.saturating_add(1);
             if let Some(cause) = self.moved_read(name, serial, cell, saw)? {
                 return Ok((Some(cause), compared));
             }
@@ -1430,7 +1438,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(slot) = self.work.rows.get(&reader) {
             let Some(row) = slot else { return Ok(BatchRow::Missing) };
             for &(id, seen) in row.reads.iter() {
-                *compared += 1;
+                *compared = compared.saturating_add(1);
                 if target(&id) == Some(seen) {
                     matches.insert(id);
                 }
@@ -1444,7 +1452,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             BatchReads::Missing => return Ok(BatchRow::Missing),
             BatchReads::Seen(plan, seen) => {
                 for (cell, digest) in seen {
-                    *compared += 1;
+                    *compared = compared.saturating_add(1);
                     if owed.is_none() && digest != ABSENT {
                         continue;
                     }
@@ -1457,7 +1465,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             }
             BatchReads::Generation(plan, serial, reads) => {
                 for cell in reads {
-                    *compared += 1;
+                    *compared = compared.saturating_add(1);
                     let id = self.id_of(cell, reader)?;
                     if target(&id).is_some() {
                         matches.insert(id);
@@ -1480,7 +1488,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         match row {
             BatchRow::Point => {
                 let (saw, probes) = self.saw_prepared(reader, cell)?;
-                *compared += u64::from(probes);
+                *compared = compared.saturating_add(u64::from(probes));
                 Ok(saw)
             }
             BatchRow::Missing => Ok(None),
@@ -1501,7 +1509,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             let Some(row) = slot else { return Ok((None, 0)) };
             let (seen, compared) = match linear {
                 true => walked(row.reads.iter().map(|(read, seen)| (*read, *seen)), |read| *read == cell.id),
-                false => row.read_of(&cell.id),
+                false => row.try_read_of(&cell.id)?,
             };
             return Ok((Some(seen == Some(cell.now)), compared));
         }
@@ -1560,7 +1568,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             let Some(row) = slot else { return Ok((None, 0)) };
             let (seen, compared) = match linear {
                 true => walked(row.reads.iter().map(|(read, seen)| (*read, *seen)), |read| *read == id),
-                false => row.read_of(&id),
+                false => row.try_read_of(&id)?,
             };
             return Ok((Some(seen == Some(now)), compared));
         }
@@ -1660,9 +1668,9 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(cell) = self.last.cell(&effective.id) {
             let mut query_tasks: SVec<'a, L::Task> = Vec::with_capacity_in(candidates.len(), alloc);
             let mut query_indices: SVec<'a, usize> = Vec::with_capacity_in(candidates.len(), alloc);
-            for (index, &reader) in candidates.iter().enumerate() {
+            for (index, (&reader, slot)) in candidates.iter().zip(blooms.iter_mut()).enumerate() {
                 if let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader)) {
-                    blooms[index] = overridden;
+                    *slot = overridden;
                     continue;
                 }
                 if self.work.rows.contains_key(&reader) {
@@ -1675,8 +1683,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             }
             if !query_tasks.is_empty() {
                 self.last.for_each_reader_bloom(cell, &query_tasks, |t_idx, bloom| {
-                    if let Some(&c_idx) = query_indices.get(t_idx) {
-                        blooms[c_idx] = Some(bloom);
+                    if let Some(slot) = query_indices.get(t_idx).and_then(|&index| blooms.get_mut(index)) {
+                        *slot = Some(bloom);
                     }
                 });
             }
@@ -1947,6 +1955,26 @@ mod cold_apply_tests {
             inline: false,
             failed: false,
         }
+    }
+
+    #[test]
+    fn a_broken_read_rank_cannot_prove_absence() {
+        let alloc = blaze_own::testing::heap().shared();
+        let name = mk_name(Kind::BodyCheck, 1);
+        let id = mk_cell(mk_name(Kind::Signature, 2), 0);
+        let digest = ContentId([42; 32]);
+        let mut reads = Vec::new_in(alloc);
+        reads.push((id, digest));
+        let mut row = mk_row(name, Stage::Bodies, mk_name(Kind::FileItems, 3), reads, alloc);
+        assert_eq!(row.try_read_of(&id), Ok((Some(digest), 1)));
+        row.by_cell.clear();
+        let invalid = crate::readers::ReaderIndexOverflow::InvalidEdge(0);
+        assert_eq!(row.try_read_of(&id), Err(invalid));
+        row.by_cell.push(u32::MAX);
+        assert_eq!(row.read_of(&id).0, Some(digest));
+        let mut answer = Answer::new_in(alloc);
+        answer.rows.insert(name, row);
+        assert!(matches!(answer.read_of(name, id), Err(LastError::ReaderIndex(error)) if error == invalid));
     }
 
     /// Deterministically builds a cold `Work` from `seed` with mixed `Some`/`None` rows,

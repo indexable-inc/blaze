@@ -53,11 +53,12 @@ impl core::error::Error for WireError {}
 pub(crate) struct Writer<F> {
     append: F,
     at: usize,
+    pub(crate) error: Option<crate::record::EncodeError>,
 }
 
 impl<F: FnMut(&[u8])> Writer<F> {
     pub(crate) fn new(magic: &[u8; 4], append: F) -> Self {
-        let mut w = Writer { append, at: 0 };
+        let mut w = Writer { append, at: 0, error: None };
         w.raw(magic);
         w
     }
@@ -76,7 +77,12 @@ impl<F: FnMut(&[u8])> Writer<F> {
 
     /// See the public record writers' BDR4 size precondition.
     pub(crate) fn count(&mut self, len: usize) {
-        self.u32(u32::try_from(len).expect("BDR4 list or payload length exceeds u32::MAX"));
+        match u32::try_from(len) {
+            Ok(n) => self.u32(n),
+            Err(_) => {
+                self.error.get_or_insert(crate::record::EncodeError::Count(len));
+            }
+        }
     }
 
     pub(crate) fn id(&mut self, id: &ContentId) {
@@ -99,14 +105,26 @@ impl<F: FnMut(&[u8])> Writer<F> {
 
     /// Bytes whose length was written before them.
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        (self.append)(bytes);
-        self.at += bytes.len();
+        if self.error.is_some() {
+            return;
+        }
+        match self.at.checked_add(bytes.len()) {
+            Some(end) => {
+                (self.append)(bytes);
+                self.at = end;
+            }
+            None => self.error = Some(crate::record::EncodeError::Size),
+        }
     }
 
     /// Zero bytes up to the next multiple of `align` from the record's start: a payload that is a
     /// blaze-format buffer starts aligned in a store buffer aligned the same.
     pub(crate) fn pad_to(&mut self, align: usize) {
-        while self.at % align != 0 {
+        if align == 0 {
+            self.error.get_or_insert(crate::record::EncodeError::Alignment);
+            return;
+        }
+        while self.error.is_none() && self.at % align != 0 {
             self.u8(0);
         }
     }
@@ -148,42 +166,42 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
-        let end = self.at.checked_add(n).filter(|end| *end <= self.bytes.len()).ok_or(self.error(WireWhy::Short))?;
-        let taken = &self.bytes[self.at..end];
+        let end = self.at.checked_add(n).ok_or(self.error(WireWhy::Short))?;
+        let taken = self.bytes.get(self.at..end).ok_or(self.error(WireWhy::Short))?;
         self.at = end;
         Ok(taken)
     }
 
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        self.take(N)?.try_into().map_err(|_| self.error(WireWhy::Short))
+    }
+
     pub(crate) fn u8(&mut self) -> Result<u8, WireError> {
-        Ok(self.take(1)?[0])
+        Ok(u8::from_le_bytes(self.array()?))
     }
 
     pub(crate) fn u16(&mut self) -> Result<u16, WireError> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        Ok(u16::from_le_bytes(self.array()?))
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32, WireError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(self.array()?))
     }
 
     /// A count of a list whose entries are at least `least` bytes each: refused when the bytes
     /// left cannot hold it, so a corrupt count never sizes an allocation.
     pub(crate) fn count(&mut self, least: usize) -> Result<usize, WireError> {
         let n = self.u32()?;
-        let left = self.bytes.len() - self.at;
-        match (n as usize).checked_mul(least.max(1)).is_some_and(|need| need <= left) {
-            true => Ok(n as usize),
+        let left = self.bytes.len().checked_sub(self.at).ok_or(self.error(WireWhy::Short))?;
+        let count = usize::try_from(n).map_err(|_| self.error(WireWhy::Count(n)))?;
+        match count <= left / least.max(1) {
+            true => Ok(count),
             false => Err(self.error(WireWhy::Count(n))),
         }
     }
 
     pub(crate) fn id(&mut self) -> Result<ContentId, WireError> {
-        let b = self.take(32)?;
-        let mut id = [0; 32];
-        id.copy_from_slice(b);
-        Ok(ContentId(id))
+        Ok(ContentId(self.array()?))
     }
 
     pub(crate) fn name(&mut self) -> Result<Name, WireError> {
@@ -204,6 +222,9 @@ impl<'a> Reader<'a> {
 
     /// The zero bytes [`Writer::pad_to`] wrote; a nonzero one is refused (one encoding).
     pub(crate) fn pad_to(&mut self, align: usize) -> Result<(), WireError> {
+        if align == 0 {
+            return Err(self.error(WireWhy::Pad));
+        }
         while self.at % align != 0 {
             if self.u8()? != 0 {
                 return Err(self.error(WireWhy::Pad));

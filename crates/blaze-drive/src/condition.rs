@@ -77,7 +77,8 @@ impl Condition {
     pub const ANY: Condition = Condition { len: 0, atoms: [(0, 0); MOST_ATOMS] };
 
     pub fn atoms(&self) -> &[(Var, Value)] {
-        &self.atoms[..self.len as usize]
+        // The length is private and only grows when a free slot exists.
+        self.atoms.get(..usize::from(self.len)).unwrap_or(&[])
     }
 
     /// The variables fixed, in order (`OverCap`'s list).
@@ -87,22 +88,25 @@ impl Condition {
 
     pub fn get(&self, var: Var) -> Option<Value> {
         let atoms = self.atoms();
-        atoms.binary_search_by_key(&var, |(v, _)| *v).ok().map(|at| atoms[at].1)
+        match atoms.binary_search_by_key(&var, |(v, _)| *v) {
+            Ok(at) => atoms.get(at).map(|atom| atom.1),
+            Err(_) => None,
+        }
     }
 
     /// This condition with `var` fixed at `value`; `None` if it fixes `var` otherwise.
     pub fn with(&self, var: Var, value: Value) -> Result<Option<Condition>, ConditionError> {
         let atoms = self.atoms();
         match atoms.binary_search_by_key(&var, |(v, _)| *v) {
-            Ok(at) => Ok((atoms[at].1 == value).then_some(*self)),
+            Ok(at) => Ok((atoms.get(at) == Some(&(var, value))).then_some(*self)),
             Err(at) => {
-                if self.len as usize == MOST_ATOMS {
-                    return Err(ConditionError::TooManyAtoms { var });
-                }
+                let full = ConditionError::TooManyAtoms { var };
                 let mut next = *self;
-                next.atoms.copy_within(at..self.len as usize, at + 1);
-                next.atoms[at] = (var, value);
-                next.len += 1;
+                next.len = self.len.checked_add(1).ok_or(full)?;
+                let used = next.atoms.get_mut(..usize::from(next.len)).ok_or(full)?;
+                let tail = used.get_mut(at..).ok_or(full)?;
+                tail.rotate_right(1);
+                *tail.first_mut().ok_or(full)? = (var, value);
                 Ok(Some(next))
             }
         }
@@ -117,7 +121,7 @@ impl Condition {
     pub fn and(&self, other: &Condition) -> Result<Option<Condition>, ConditionError> {
         // A new variable can sort before a conflict. Only compatible unions need to fit.
         for (var, value) in other.atoms() {
-            if self.get(*var).is_some_and(|current| current != *value) {
+            if matches!(self.get(*var), Some(current) if current != *value) {
                 return Ok(None);
             }
         }
@@ -156,7 +160,7 @@ impl Space<'_> {
     /// alone, so the cap ([`MOST_CONDITIONS`]) refuses the same node in every order the jobs
     /// settle in (rule 25), never the one that happened to fork last.
     pub fn span(&self, condition: &Condition, var: Var) -> u32 {
-        let count = |v: Var| u32::from(self.values.get(v as usize).copied().unwrap_or(1)).max(1);
+        let count = |v: Var| self.values.get(usize::from(v)).map_or(1, |&n| u32::from(n).max(1));
         let fixed = condition.vars().filter(|v| *v != var).fold(1u32, |n, v| n.saturating_mul(count(v)));
         fixed.saturating_mul(count(var))
     }
@@ -165,74 +169,29 @@ impl Space<'_> {
     /// implications are closed: setting each unfixed boolean to 1 only where an implication from
     /// a fixed 1 forces it satisfies every other implication.
     pub fn allows(&self, condition: &Condition) -> bool {
-        let atoms = condition.atoms();
-        let mut ones = [0 as Var; MOST_ATOMS];
-        let mut zeros = [0 as Var; MOST_ATOMS];
-        let mut n_ones = 0usize;
-        let mut n_zeros = 0usize;
-        let mut max_var = 0 as Var;
-        for &(var, value) in atoms {
-            if !self.values.get(var as usize).is_some_and(|n| value < *n) {
+        // The two masks reject impossible conflicts without a binary search.
+        // A hit must still match the full variable, including bits above bit 5.
+        let mut ones = 0u64;
+        let mut zeros = 0u64;
+        for &(var, value) in condition.atoms() {
+            if !matches!(self.values.get(usize::from(var)), Some(&n) if value < n) {
                 return false;
             }
+            let bit = 1u64 << (var & 63);
             if value == 1 {
-                ones[n_ones] = var;
-                n_ones += 1;
-                max_var = max_var.max(var);
+                ones |= bit;
             } else if value == 0 {
-                zeros[n_zeros] = var;
-                n_zeros += 1;
-                max_var = max_var.max(var);
+                zeros |= bit;
             }
         }
-        if n_ones == 0 || n_zeros == 0 || self.implications.is_empty() {
+        if ones == 0 || zeros == 0 {
             return true;
         }
-        // Exact O(1) stack bitset when every fixed 0/1 variable fits under 256.
-        if max_var < 256 {
-            let mut one_bits = [0u64; 4];
-            let mut zero_bits = [0u64; 4];
-            for &v in &ones[..n_ones] {
-                let u = usize::from(v);
-                one_bits[u >> 6] |= 1u64 << (u & 63);
-            }
-            for &v in &zeros[..n_zeros] {
-                let u = usize::from(v);
-                zero_bits[u >> 6] |= 1u64 << (u & 63);
-            }
-            for &(a, b) in self.implications {
-                if a < 256 && b < 256 {
-                    let au = usize::from(a);
-                    let bu = usize::from(b);
-                    if (one_bits[au >> 6] & (1u64 << (au & 63))) != 0
-                        && (zero_bits[bu >> 6] & (1u64 << (bu & 63))) != 0
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        // Fallback for large variable indices: 64-bit bloom mask + binary search on sorted slices.
-        let mut one_mask = 0u64;
-        let mut zero_mask = 0u64;
-        for &v in &ones[..n_ones] {
-            one_mask |= 1u64 << (v & 63);
-        }
-        for &v in &zeros[..n_zeros] {
-            zero_mask |= 1u64 << (v & 63);
-        }
-        let ones = &ones[..n_ones];
-        let zeros = &zeros[..n_zeros];
-        for &(a, b) in self.implications {
-            if ((one_mask >> (a & 63)) & (zero_mask >> (b & 63)) & 1) != 0
-                && ones.binary_search(&a).is_ok()
-                && zeros.binary_search(&b).is_ok()
-            {
-                return false;
-            }
-        }
-        true
+        !self.implications.iter().any(|&(a, b)| {
+            ((ones >> (a & 63)) & (zeros >> (b & 63)) & 1) != 0
+                && condition.get(a) == Some(1)
+                && condition.get(b) == Some(0)
+        })
     }
 
     /// Whether the implications are closed: `a -> b` and `b -> c` give `a -> c`.
@@ -244,34 +203,28 @@ impl Space<'_> {
         // Fast path when `implications` is sorted (the standard canonical order): group by `a`,
         // binary-search `b`'s outgoing slice, and merge-check that every `c != a` in `b`'s slice
         // is present in `a`'s slice.
-        if imps.windows(2).all(|w| w[0] <= w[1]) {
-            let mut a_start = 0usize;
-            while a_start < imps.len() {
-                let a = imps[a_start].0;
-                let mut a_end = a_start + 1;
-                while a_end < imps.len() && imps[a_end].0 == a {
-                    a_end += 1;
-                }
-                let a_edges = &imps[a_start..a_end];
+        if imps.iter().zip(imps.iter().skip(1)).all(|(left, right)| left <= right) {
+            let mut rest = imps;
+            while let Some(&(a, _)) = rest.first() {
+                let count = rest.iter().take_while(|edge| edge.0 == a).count();
+                let Some(a_edges) = rest.get(..count) else { return false };
                 for &(_, b) in a_edges {
-                    let b_start = imps.partition_point(|&(x, _)| x < b);
-                    let mut b_idx = b_start;
-                    let mut a_idx = 0usize;
-                    while b_idx < imps.len() && imps[b_idx].0 == b {
-                        let c = imps[b_idx].1;
-                        b_idx += 1;
-                        if c == a {
-                            continue;
-                        }
-                        while a_idx < a_edges.len() && a_edges[a_idx].1 < c {
-                            a_idx += 1;
-                        }
-                        if a_idx == a_edges.len() || a_edges[a_idx].1 != c {
-                            return false;
+                    let start = imps.partition_point(|edge| edge.0 < b);
+                    let Some(outgoing) = imps.get(start..) else { return false };
+                    let mut edges = a_edges.iter().peekable();
+                    for &(_, c) in outgoing.iter().take_while(|edge| edge.0 == b) {
+                        if c != a {
+                            while matches!(edges.peek(), Some(edge) if edge.1 < c) {
+                                edges.next();
+                            }
+                            if !matches!(edges.peek(), Some(edge) if edge.1 == c) {
+                                return false;
+                            }
                         }
                     }
                 }
-                a_start = a_end;
+                let Some(next) = rest.get(count..) else { return false };
+                rest = next;
             }
             return true;
         }
@@ -284,12 +237,22 @@ impl Space<'_> {
     /// The narrower conditions a task re-entered on `Need(Cfg(var))` runs under: one per value
     /// of `var` the space still allows under `condition`, in value order.
     pub fn fork(&self, condition: &Condition, var: Var) -> Result<impl Iterator<Item = Condition> + '_, ConditionError> {
-        let count = *self.values.get(var as usize).ok_or(ConditionError::UnknownVar { var })?;
-        let condition = *condition;
-        if condition.len as usize == MOST_ATOMS && condition.get(var).is_none() {
-            return Err(ConditionError::TooManyAtoms { var });
-        }
-        Ok((0..count).filter_map(move |value| condition.with(var, value).ok().flatten()).filter(move |next| self.allows(next)))
+        let count = *self.values.get(usize::from(var)).ok_or(ConditionError::UnknownVar { var })?;
+        // Reserve the atom once so every branch can be emitted infallibly.
+        let fixed = condition.get(var);
+        let Some(template) = condition.with(var, fixed.unwrap_or(0))? else {
+            return Err(ConditionError::UnknownVar { var });
+        };
+        let slot = template.atoms().iter().position(|atom| atom.0 == var)
+            .ok_or(ConditionError::UnknownVar { var })?;
+        Ok((0..count).filter_map(move |value| {
+            if matches!(fixed, Some(current) if current != value) {
+                return None;
+            }
+            let mut next = template;
+            next.atoms.get_mut(slot)?.1 = value;
+            self.allows(&next).then_some(next)
+        }))
     }
 }
 

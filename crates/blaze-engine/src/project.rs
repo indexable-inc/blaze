@@ -100,7 +100,7 @@ pub fn project_kept_base<'a>(
     // Re-reading the immutable pages after a fold would resurrect retired rows
     // and discard replacements. Always use the store attached to the answer.
     let source = base.stored().ok_or(PagesError::Base { serial: base.serial })?;
-    if !core::ptr::addr_eq(source, stored)
+    if !core::ptr::eq(core::ptr::addr_of!(*source).cast::<()>(), core::ptr::addr_of!(*stored).cast::<()>())
         || base.work().is_some()
         || !base.rows.is_empty()
         || !base.cells.is_empty()
@@ -121,10 +121,7 @@ pub fn project_kept_base<'a>(
     answer.serial = base.serial;
     let mut records: SMap<'a, Name, Key> = BTreeMap::new_in(alloc);
     let mut causes: SMap<'a, Name, (Gen, Cause)> = BTreeMap::new_in(alloc);
-    let mut stats = ProjectStats {
-        kept_files: u32::try_from(kept_files.len()).unwrap_or(u32::MAX),
-        ..ProjectStats::default()
-    };
+    let mut stats = ProjectStats::default();
 
     if kept_files.is_empty() {
         return Ok(ProjectedBase { answer, records, causes, stats });
@@ -134,29 +131,30 @@ pub fn project_kept_base<'a>(
     kept_sorted.extend_from_slice(kept_files);
     kept_sorted.sort_unstable();
     kept_sorted.dedup();
-    stats.kept_files = u32::try_from(kept_sorted.len()).unwrap_or(u32::MAX);
+    stats.kept_files = u32::try_from(kept_sorted.len())
+        .map_err(|_| PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected files" })?;
 
     let mut visited: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
         hasher: DigestState,
         alloc,
-        capacity: Some(kept_sorted.len().saturating_mul(8)),
+        capacity: Some(kept_sorted.len()),
     });
     let mut kept_rows: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
         hasher: DigestState,
         alloc,
-        capacity: Some(kept_sorted.len().saturating_mul(8)),
+        capacity: Some(kept_sorted.len()),
     });
     let mut gen_reads_rows: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
         hasher: DigestState,
         alloc,
-        capacity: Some(kept_sorted.len().saturating_mul(4)),
+        capacity: Some(kept_sorted.len()),
     });
     let mut checked_external: Set<NameKey, DigestState, SharedAlloc<'a>> = Set::new(SetOpts {
         hasher: DigestState,
         alloc,
         capacity: None,
     });
-    let mut worklist: SVec<'a, Name> = Vec::with_capacity_in(kept_sorted.len().saturating_mul(4), alloc);
+    let mut worklist: SVec<'a, Name> = Vec::with_capacity_in(kept_sorted.len(), alloc);
 
     // 1. Seed from `FILES` entries of every kept file.
     for &file in kept_sorted.iter() {
@@ -265,7 +263,8 @@ pub fn project_kept_base<'a>(
                     grown.dedup();
                     for &child in grown.iter() {
                         if visited.insert(NameKey(child)) {
-                            stats.grown_tasks = stats.grown_tasks.saturating_add(1);
+                            stats.grown_tasks = stats.grown_tasks.checked_add(1)
+                                .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "grown_tasks" })?;
                             worklist.push(child);
                         }
                     }
@@ -276,8 +275,10 @@ pub fn project_kept_base<'a>(
                 let _ = gen_reads_rows.insert(NameKey(name));
             }
             let _ = kept_rows.insert(NameKey(name));
-            total_reads = total_reads.saturating_add(row.reads.len());
-            stats.kept_tasks = stats.kept_tasks.saturating_add(1);
+            total_reads = total_reads.checked_add(row.reads.len())
+                .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected reads" })?;
+            stats.kept_tasks = stats.kept_tasks.checked_add(1)
+                .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "kept_tasks" })?;
             answer.rows.insert(name, row);
             scan_reads_queue.push(name);
         }
@@ -307,8 +308,9 @@ pub fn project_kept_base<'a>(
                     None
                 };
                 let ext_row = page.try_row(cid.of, tasks)?;
-                if ext_row.is_some_and(|ext| ext.facts.inline) && visited.insert(def_key) {
-                    stats.inline_tasks = stats.inline_tasks.saturating_add(1);
+                if matches!(ext_row, Some(ext) if ext.facts.inline) && visited.insert(def_key) {
+                    stats.inline_tasks = stats.inline_tasks.checked_add(1)
+                        .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "inline_tasks" })?;
                     worklist.push(cid.of);
                     found_inline = true;
                 }
@@ -335,6 +337,8 @@ pub fn project_kept_base<'a>(
     // 3. Populate `seen` digests for generation-checked (`BEP9`) rows, collect cross-boundary
     //    `owed_cells` for reads whose definer was dropped, and build the CSR `Readers` index
     //    directly from kept rows' reads (ZERO `READERS` pages read!).
+    core::alloc::Layout::array::<(CellId, Name)>(total_reads)
+        .map_err(|_| PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected reader bytes" })?;
     let mut reader_pairs: SVec<'a, (CellId, Name)> = Vec::with_capacity_in(total_reads, alloc);
     let mut dropped_cell_cache: Map<CellId, Option<(ContentId, Gen)>, DigestState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
@@ -396,7 +400,8 @@ pub fn project_kept_base<'a>(
                     } else if let Some((dig, _)) = old.filter(|(dig, _)| *dig != ABSENT) {
                         *seen = dig;
                         if answer.owed_cells.insert(*cid, base.serial).is_none() {
-                            stats.cross_boundary_owed = stats.cross_boundary_owed.saturating_add(1);
+                            stats.cross_boundary_owed = stats.cross_boundary_owed.checked_add(1)
+                                .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cross_boundary_owed" })?;
                         }
                     } else {
                         *seen = ABSENT;
@@ -405,7 +410,8 @@ pub fn project_kept_base<'a>(
             } else if !kept_rows.contains(&NameKey(cid.of)) {
                 if *seen != ABSENT {
                     if answer.owed_cells.insert(*cid, base.serial).is_none() {
-                        stats.cross_boundary_owed = stats.cross_boundary_owed.saturating_add(1);
+                        stats.cross_boundary_owed = stats.cross_boundary_owed.checked_add(1)
+                            .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cross_boundary_owed" })?;
                     }
                 } else if let Some(at) = base.owed_cells.get(cid).copied().filter(|at| *at > row.serial) {
                     answer.owed_cells.entry(*cid).or_insert(at);

@@ -74,8 +74,9 @@ fn exercise(tape: &Tape, sizes: &[usize], how: Compare) -> Result<(), Broke> {
         let serial = Gen(1);
         let mut overlay = Overlay::new_in(Answer::new_in(alloc()), serial, Plant::None, alloc()).expect("the empty answer opens");
         let mut tree = SMap::new_in(alloc());
-        for step in 0..size {
-            let i = (if reverse { size - 1 - step } else { step }) as u64;
+        let count = u64::try_from(size).expect("simulation size fits u64");
+        for step in 0..count {
+            let i = if reverse { count - 1 - step } else { step };
             let id = key(seed, i);
             let mut digest = id.of.subject;
             digest.0[24..32].copy_from_slice(&i.to_le_bytes());
@@ -84,7 +85,7 @@ fn exercise(tape: &Tape, sizes: &[usize], how: Compare) -> Result<(), Broke> {
             tree.insert(id, digest.map(|digest| (digest, serial)));
         }
         let view = View::from_overlay(&overlay);
-        let missing = key(seed, size as u64 + 6);
+        let missing = key(seed, count + 6);
         assert_eq!(view.cell(&missing), ABSENT);
         for (id, value) in tree.iter() {
             assert_eq!(view.cell(id), value.map_or(ABSENT, |(digest, _)| digest));
@@ -108,9 +109,11 @@ fn exercise(tape: &Tape, sizes: &[usize], how: Compare) -> Result<(), Broke> {
             compare(&table, &tree, absent, how)?;
         }
         assert!(table.iter().eq(tree.iter()));
+        assert_eq!(table.iter().len(), size);
+        assert!(table.iter().rev().eq(tree.iter().rev()));
         // Move a cell again or retire it. Removal repairs wrapped probe chains and can
         // relocate the last dense row. A subsequent insertion may reuse either location.
-        for i in (0..size as u64).step_by(3) {
+        for i in (0..count).step_by(3) {
             let id = key(seed, i);
             assert_eq!(table.remove(&id), tree.remove(&id));
             if i % 2 != 0 {
@@ -123,7 +126,7 @@ fn exercise(tape: &Tape, sizes: &[usize], how: Compare) -> Result<(), Broke> {
             assert_eq!(table.insert(*id, None), Some(*value));
             *value = None;
         }
-        for i in 0..size as u64 {
+        for i in 0..count {
             compare(&table, &tree, key(seed, i), how)?;
         }
         assert!(table.iter().eq(tree.iter()));
@@ -145,7 +148,7 @@ fn control_skipping_the_full_key_is_caught() {
 fn a_retired_cell_shadows_the_last_answer_across_growth() {
     check(Config::cases(12), |tape| {
         let seed = tape.next_u64("previous answer");
-        let [removed, standing, replaced, missing] = core::array::from_fn(|i| key(seed, i as u64));
+        let [removed, standing, replaced, missing] = [key(seed, 0), key(seed, 1), key(seed, 2), key(seed, 3)];
         let old = ContentId([41; 32]);
         let new = ContentId([73; 32]);
         let zero = CellId { of: Name::new(Kind::Units, ABSENT), cell: Cell([0; 16]) };

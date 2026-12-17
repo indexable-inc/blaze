@@ -47,18 +47,32 @@ pub type Index<'a> = Vec<(ContentId, u32), Alloc<'a>>;
 
 /// `units`' keys, sorted, each with its unit.
 ///
-/// # Panics
-/// Panics before allocation if the last position cannot fit in the fetch machine's
-/// `u32` unit ID. The lock reader caps input at 64 MiB and the planner emits at
-/// most one unit per package, so a plan from a parsed lock always fits.
+/// A refused plan exposes no keys, so the driver refuses every lookup.
+/// Use [`try_index`] to distinguish a refusal from an empty plan.
 pub fn index<'a>(units: &[Unit<'_, '_>], alloc: Alloc<'a>) -> Index<'a> {
-    assert!(u32::try_from(units.len().saturating_sub(1)).is_ok(), "fetch unit index exceeds u32::MAX");
-    let mut index = Vec::with_capacity_in(units.len(), alloc);
+    match try_index(units, alloc) {
+        Ok(index) => index,
+        Err(IndexError::TooManyUnits(_) | IndexError::Alloc(_)) => Vec::new_in(alloc),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexError {
+    TooManyUnits(usize),
+    Alloc(blaze_own::AllocFailure),
+}
+
+/// Check every position fits a fetch machine unit ID before allocating.
+pub fn try_index<'a>(units: &[Unit<'_, '_>], alloc: Alloc<'a>) -> Result<Index<'a>, IndexError> {
+    if u32::try_from(units.len().saturating_sub(1)).is_err() {
+        return Err(IndexError::TooManyUnits(units.len()));
+    }
+    let mut index = Vec::try_with_capacity_in(units.len(), alloc).map_err(IndexError::Alloc)?;
     for (at, unit) in (0..=u32::MAX).zip(units.iter()) {
         index.push((unit.key(), at));
     }
     index.sort_unstable();
-    index
+    Ok(index)
 }
 
 /// The first plan unit whose key is the `Fetch` name's subject. `None` for another
@@ -69,7 +83,7 @@ pub fn unit_of(index: &[(ContentId, u32)], name: Name) -> Option<u32> {
     }
     let at = index.partition_point(|(key, _)| *key < name.subject);
     let &(key, unit) = index.get(at)?;
-    (key == name.subject).then_some(unit)
+    if key == name.subject { Some(unit) } else { None }
 }
 
 /// What a `Fetch` task made of its unit's outcome.
@@ -145,6 +159,7 @@ mod tests {
             Unit::Git { repo: "https://example.test/a.git", commit: Oid([2; 20]), packages: 3 },
         ];
         let index = index(&units, alloc);
+        assert_eq!(unit_of(&[], name(&units[0])), None);
         for (at, unit) in units.iter().enumerate() {
             assert_eq!(unit_of(&index, name(unit)), Some(at as u32), "unit {at}");
         }

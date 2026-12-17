@@ -106,6 +106,8 @@ pub struct ReadOf {
 pub fn search(n: usize, mut probe: impl FnMut(usize) -> core::cmp::Ordering) -> (Option<usize>, u32) {
     let (mut lo, mut hi, mut compared) = (0usize, n, 0u32);
     while lo < hi {
+        // lo <= mid < hi even for n == usize::MAX, so mid + 1 fits.
+        // Each miss halves the remaining range, bounding probes by usize::BITS.
         let mid = lo + (hi - lo) / 2;
         compared += 1;
         match probe(mid) {

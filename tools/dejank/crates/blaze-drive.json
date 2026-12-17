@@ -63,15 +63,44 @@
         "crates/blaze-drive/src/not_run.rs",
         "crates/blaze-drive/src/not_run_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H301",
+      "severity": "P2",
+      "summary": "Reject invalid records, fetch plans and holder ranks in the safe-by-default sweep",
+      "mechanism": "Expose encoding failures through Encoded::try_as_slice. The infallible slice and Deref interfaces stop on refusal before the CLI can publish invalid bytes. Match cell registration and profile slots exhaustively. Report unit ID overflow and allocation errors through try_index. The existing index returns no keys on refusal. Bound table probes and check condition and unit graph indices.",
+      "files": [
+        "crates/blaze-drive/src/cells.rs",
+        "crates/blaze-drive/src/condition.rs",
+        "crates/blaze-drive/src/fetch_task.rs",
+        "crates/blaze-drive/src/key.rs",
+        "crates/blaze-drive/src/not_run.rs",
+        "crates/blaze-drive/src/profile.rs",
+        "crates/blaze-drive/src/record.rs",
+        "crates/blaze-drive/src/table.rs",
+        "crates/blaze-drive/src/unit_graph_task.rs",
+        "crates/blaze-drive/src/view.rs",
+        "crates/blaze-drive/src/view_tests.rs",
+        "crates/blaze-drive/src/wire.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Handle Encoded::try_as_slice before publication and retire the infallible byte accessor",
+      "files": ["crates/blaze-drive/src/record.rs"],
+      "blocked_by": "CLI callers in units.rs and engine_store.rs consume record bytes directly."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
     "notes": "H13 (#3879) and H45 (#3902) fixes landed, Wave-3 clean sign-off recorded (#3943), and H204 hardened verification bypass gating, unit-graph session/lock validation, cycle reporting, saturating profile counters, view holder bounds, and exhaustive Stage-0-clean matches."
   },
   "conclusions": [
+    "H301 reserves Base for a present holder at rank zero. A missing rank, including zero in an empty plan, hashes the rank and holder list in a separate domain so lookups miss planned rows. Callers need try_index to distinguish refusal from an empty plan. Static review only. No builds, compiler checks or tests ran.",
     "H273 static audit found no unordered hash or worker collection feeding dependency records, key digests or persisted output. Ordered slice inputs retain caller order. No listed Stage-0 methods were present. No compilation or tests ran.",
     "Condition::and is order-independent (#3879).",
     "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943).",

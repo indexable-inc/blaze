@@ -211,6 +211,35 @@ impl Kind {
         usize::from(self.wire_byte()) - 1
     }
 
+    /// Select a slot exhaustively so a new kind cannot silently lose registrations.
+    pub(crate) fn slot_mut<T>(self, slots: &mut [T; KINDS]) -> &mut T {
+        let [units, graph, fetch, items, module, group, expansion, signature, bucket, body,
+            code, test, scope, macros, surface, owners, script, links, native, given, lint] = slots;
+        match self {
+            Kind::Units => units,
+            Kind::UnitGraph => graph,
+            Kind::Fetch => fetch,
+            Kind::FileItems => items,
+            Kind::ModuleScope => module,
+            Kind::Group => group,
+            Kind::Expansion => expansion,
+            Kind::Signature => signature,
+            Kind::ImplBucket => bucket,
+            Kind::BodyCheck => body,
+            Kind::Code => code,
+            Kind::Test => test,
+            Kind::CrateScope => scope,
+            Kind::MacroModule => macros,
+            Kind::Surface => surface,
+            Kind::Owners => owners,
+            Kind::Script => script,
+            Kind::Links => links,
+            Kind::Native => native,
+            Kind::Given => given,
+            Kind::Lint => lint,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Kind::Units => "Units",
@@ -313,7 +342,8 @@ impl Name {
 
 impl core::fmt::Display for Name {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}({})", self.kind.name(), blaze_hex::Hex(&self.subject.0[..6]))
+        let prefix = self.subject.0.get(..6).ok_or(core::fmt::Error)?;
+        write!(f, "{}({})", self.kind.name(), blaze_hex::Hex(prefix))
     }
 }
 
@@ -334,7 +364,8 @@ impl blaze_hash::DigestKey for Key {
 
 impl core::fmt::Display for Key {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&blaze_hex::Hex(&self.0.0[..8]), f)
+        let prefix = self.0.0.get(..8).ok_or(core::fmt::Error)?;
+        core::fmt::Display::fmt(&blaze_hex::Hex(prefix), f)
     }
 }
 
@@ -380,11 +411,21 @@ pub fn fact_of(what: &[u8]) -> Name {
     Name { kind: Kind::Given, subject: ContentId::of(FACT_DOMAIN, what) }
 }
 
+/// Lengths always occupy one little-endian word, including on 32-bit hosts.
+#[blaze::pure]
+pub(crate) fn count_bytes(count: usize) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    for (dest, byte) in bytes.iter_mut().zip(count.to_le_bytes()) {
+        *dest = byte;
+    }
+    bytes
+}
+
 /// The digest of the ask's facts (sorted by name): part of the certificate's key, so a moved
 /// fact misses the certificate and its readers are walked.
 pub fn facts_digest(facts: &[(Name, ContentId)]) -> ContentId {
     let mut h = Hasher::new(FACTS_DOMAIN);
-    h.update(&(facts.len() as u64).to_le_bytes());
+    h.update(&count_bytes(facts.len()));
     for (name, value) in facts {
         h.update(&[name.kind.wire_byte()]).id(&name.subject).id(value);
     }
@@ -424,7 +465,7 @@ pub fn space_name() -> Name {
 /// What a read of [`space_name`] sees: every variable's value count and every implication.
 pub fn space_digest(space: &Space<'_>) -> ContentId {
     let mut h = Hasher::new(SPACE_DOMAIN);
-    h.update(&(space.values.len() as u64).to_le_bytes());
+    h.update(&count_bytes(space.values.len()));
     for count in space.values {
         h.update(&count.to_le_bytes());
     }
@@ -556,7 +597,9 @@ mod tests {
     #[test]
     fn kind_wire_bytes_are_dense_and_round_trip() {
         assert_eq!(Kind::ALL.len(), 21);
+        let mut slots = Kind::ALL;
         for (kind, expected) in Kind::ALL.into_iter().zip(1u8..=21) {
+            assert_eq!(*kind.slot_mut(&mut slots), kind);
             let byte = kind.wire_byte();
             assert_eq!(byte, expected);
             assert_eq!(usize::from(byte), kind.index() + 1);

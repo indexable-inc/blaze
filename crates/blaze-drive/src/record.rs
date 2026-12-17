@@ -16,10 +16,9 @@
 //! # Writer limits
 //!
 //! BDR4 stores every count and byte length in a u32, including a separately
-//! supplied payload length. The CLI consumes the four write functions as
-//! infallible byte buffers. Until it can handle a refusal before publishing,
-//! an oversized field panics at the count conversion to prevent a truncated
-//! record from reaching the store.
+//! supplied payload length. Use [`Encoded::try_as_slice`] before publication.
+//! The CLI also publishes records by dereferencing them directly. That
+//! infallible path must stop on refusal before any bytes reach the store.
 
 use blaze_id::ContentId;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
@@ -114,10 +113,20 @@ pub(crate) struct Whole<'a> {
 
 type ReleaseBytes = for<'a> fn((Vec<u8>, Alloc<'a>));
 
+/// Why the record could not be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    Count(usize),
+    Size,
+    Alignment,
+    Alloc(blaze_own::AllocFailure),
+}
+
 /// A record or split header that releases its buffer before the allocator can reset.
 /// Readers can borrow the bytes without taking the vector out of its guard.
 pub struct Encoded<'a> {
     bytes: LinearGuard<(Vec<u8>, Alloc<'a>), ReleaseBytes>,
+    error: Option<EncodeError>,
 }
 
 impl<'a> Encoded<'a> {
@@ -125,17 +134,39 @@ impl<'a> Encoded<'a> {
         fn release(#[blaze::consumes] (bytes, alloc): (Vec<u8>, Alloc<'_>)) {
             bytes.drop_with(alloc);
         }
-        Self { bytes: LinearGuard::new((Vec::with_capacity(capacity), alloc), release as ReleaseBytes) }
+        let (bytes, error) = match Vec::try_with_capacity(capacity) {
+            Ok(bytes) => (bytes, None),
+            Err(cause) => (Vec::new(), Some(EncodeError::Alloc(cause))),
+        };
+        let release: ReleaseBytes = release;
+        Self { bytes: LinearGuard::new((bytes, alloc), release), error }
     }
 
     fn append(&mut self, chunk: &[u8]) {
         let alloc = self.bytes.1;
-        with alloc = alloc { self.bytes.0.extend_from_slice(chunk) }
+        if self.error.is_none() {
+            let result = with alloc = alloc { self.bytes.0.try_extend_from_slice(chunk) };
+            if let Err(cause) = result {
+                self.error = Some(EncodeError::Alloc(cause));
+            }
+        }
     }
 
-    /// Borrow the encoded bytes for as long as this record is held.
+    /// Borrow the complete record or return the reason it could not be written.
+    pub fn try_as_slice(&self) -> Result<&[u8], EncodeError> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.bytes.0.as_slice()),
+        }
+    }
+
+    /// Borrow a record for callers that require a complete encoding.
+    ///
+    /// # Panics
+    /// A refused record has no publishable byte representation. Returning a
+    /// sentinel would let infallible callers cache it under a valid task key.
     pub fn as_slice(&self) -> &[u8] {
-        self.bytes.0.as_slice()
+        self.try_as_slice().expect("cannot publish a refused BDR4 record")
     }
 }
 
@@ -211,19 +242,39 @@ pub fn write_plain_head<'a>(name: Name, source: ContentId, out: ContentId, reads
 /// The public result buffer is also the writer's destination. For a split record,
 /// `payload_len` describes the separately supplied bytes and `whole.payload` is empty.
 fn write_whole<'a>(whole: &Whole<'_>, payload_len: usize) -> Encoded<'a> using alloc: Alloc<'a> {
+    // Reject unrepresentable lists before reserving storage or walking their entries.
+    let refused = |len| {
+        let mut encoded = Encoded::with_capacity(0);
+        encoded.error = Some(EncodeError::Count(len));
+        encoded
+    };
+    for len in [payload_len, whole.reads.len(), whole.cells.len(), whole.parts.len(), whole.paths.len(), whole.findings.len()] {
+        if u32::try_from(len).is_err() {
+            return refused(len);
+        }
+    }
     let mut head_len = 130usize
         .saturating_add(whole.reads.len().saturating_mul(READ_BYTES))
         .saturating_add(whole.cells.len().saturating_mul(CELL_READ_BYTES))
         .saturating_add(whole.parts.len().saturating_mul(PART_BYTES));
     for path in whole.paths {
+        if u32::try_from(path.path.len()).is_err() {
+            return refused(path.path.len());
+        }
         head_len = head_len.saturating_add(PATH_LEAST.saturating_add(path.path.len()));
     }
     for finding in whole.findings {
+        if u32::try_from(finding.message.len()).is_err() {
+            return refused(finding.message.len());
+        }
         head_len = head_len.saturating_add(FINDING_LEAST.saturating_add(finding.message.len()));
     }
     let aligned_head = head_len.saturating_add(PAYLOAD_ALIGN - 1) & !(PAYLOAD_ALIGN - 1);
     let cap = aligned_head.saturating_add(whole.payload.len());
     let mut encoded = Encoded::with_capacity(cap);
+    if encoded.error.is_some() {
+        return encoded;
+    }
     let mut w = Writer::new(MAGIC, |chunk| encoded.append(chunk));
     w.u8(WHOLE);
     w.name(whole.name);
@@ -251,9 +302,8 @@ fn write_whole<'a>(whole: &Whole<'_>, payload_len: usize) -> Encoded<'a> using a
             }
             Locate::File { edition } => {
                 w.u8(1);
-                let mut id = [0; 32];
-                id[0] = edition;
-                w.id(&ContentId(id));
+                w.u8(edition);
+                w.raw(&[0; 31]);
             }
             Locate::Key(key) => {
                 w.u8(2);
@@ -278,6 +328,8 @@ fn write_whole<'a>(whole: &Whole<'_>, payload_len: usize) -> Encoded<'a> using a
     w.count(payload_len);
     w.pad_to(PAYLOAD_ALIGN);
     w.raw(whole.payload);
+    let error = w.error;
+    encoded.error = encoded.error.or(error);
     encoded
 }
 
@@ -304,6 +356,8 @@ fn write_shape<'a>(name: Name, reads: &[(Name, ContentId)], cells: &[CellRead]) 
         w.name(read.name);
         write_cell(&mut w, read.cell);
     }
+    let error = w.error;
+    encoded.error = encoded.error.or(error);
     encoded
 }
 
@@ -374,7 +428,7 @@ fn open_in<'a>(bytes: &'a [u8], payload: Option<&'a [u8]>) -> Result<Stored<'a>,
                 // The head ends where the payload starts: its length said, its padding read.
                 Some(payload) => {
                     let len = r.u32()?;
-                    if len as usize != payload.len() {
+                    if usize::try_from(len) != Ok(payload.len()) {
                         return Err(r.error(WireWhy::Count(len)));
                     }
                     r.pad_to(PAYLOAD_ALIGN)?;
@@ -389,7 +443,7 @@ fn open_in<'a>(bytes: &'a [u8], payload: Option<&'a [u8]>) -> Result<Stored<'a>,
             let names = Rows::read(&mut r, bytes)?;
             let cells = Rows::read(&mut r, bytes)?;
             r.done()?;
-            if payload.is_some_and(|payload| !payload.is_empty()) {
+            if matches!(payload, Some(bytes) if !bytes.is_empty()) {
                 return Err(r.error(WireWhy::Trailing));
             }
             Ok(Stored::Shape(ShapeView { name, names, cells }))
@@ -445,11 +499,11 @@ impl<'a> Row<'a> for Part {
         let locate = match r.u8()? {
             0 => Locate::Source(r.id()?),
             1 => {
-                let id = r.id()?;
-                if id.0[1..].iter().any(|&byte| byte != 0) {
+                let edition = r.u8()?;
+                if r.take_bytes(31)?.iter().any(|&byte| byte != 0) {
                     return Err(r.error(WireWhy::Pad));
                 }
-                Locate::File { edition: id.0[0] }
+                Locate::File { edition }
             }
             2 => Locate::Key(Key(r.id()?)),
             tag => return Err(r.error(WireWhy::Tag(tag))),
@@ -496,7 +550,8 @@ impl<'a, T: Row<'a>> Rows<'a, T> {
         for _ in 0..left {
             T::read(r)?;
         }
-        Ok(Self { bytes: &bytes[start..r.position()], left, item: core::marker::PhantomData })
+        let rows = bytes.get(start..r.position()).ok_or(r.error(WireWhy::Short))?;
+        Ok(Self { bytes: rows, left, item: core::marker::PhantomData })
     }
 }
 
@@ -510,9 +565,15 @@ impl<'a, T: Row<'a>> Iterator for Rows<'a, T> {
         let mut r = Reader::raw(self.bytes, "drive record");
         // Rows::read validated these immutable bytes with this decoder. Only
         // exhausting the advertised count can end an ExactSizeIterator.
-        let item = T::read(&mut r).expect("drive record row failed replay after validation at open");
-        self.bytes = &self.bytes[r.position()..];
-        self.left -= 1;
+        let (item, remaining) = match T::read(&mut r) {
+            Ok(item) => (item, self.bytes.get(r.position()..)),
+            Err(_) => {
+                self.left = 0;
+                return None;
+            }
+        };
+        self.bytes = remaining?;
+        self.left = self.left.checked_sub(1)?;
         Some(item)
     }
 
@@ -579,6 +640,18 @@ impl<'a> Iterator for Findings<'a> {
 #[cfg(test)]
 mod head_tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    #[should_panic(expected = "cannot publish a refused BDR4 record")]
+    fn oversized_head_cannot_be_published_as_bytes() {
+        let heap = blaze_own::testing::heap();
+        let zero = ContentId([0; 32]);
+        let name = Name::units();
+        let head = write_plain_head(name, zero, zero, &[], usize::MAX, heap.alloc());
+        assert_eq!(head.try_as_slice(), Err(EncodeError::Count(usize::MAX)));
+        let _bytes: &[u8] = &head;
+    }
 
     #[test]
     fn file_part_requires_zero_padding_after_edition() {

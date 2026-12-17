@@ -110,22 +110,24 @@ pub(super) const RECORD_V7: usize = IDX + IDX;
 #[inline]
 pub fn digest_prefix16(digest: &ContentId) -> [u8; CELL_PREFIX_LEN] {
     let mut prefix = [0; CELL_PREFIX_LEN];
-    prefix.copy_from_slice(&digest.0[..CELL_PREFIX_LEN]);
+    for (dst, &src) in prefix.iter_mut().zip(digest.0.iter()) {
+        *dst = src;
+    }
     prefix
 }
 
 /// Encodes unsigned `v` as LEB128 into `out` (1 byte for `0..128`, 2 bytes for `128..16384`).
 #[inline(always)]
 pub(super) fn put_varint<A: Allocator>(out: &mut Vec<u8, A>, mut v: u32) {
-    if v < 0x80 {
-        out.push(v.to_le_bytes()[0]);
-        return;
-    }
-    while v >= 0x80 {
-        out.push(v.to_le_bytes()[0] | 0x80);
+    loop {
+        let [low, ..] = v.to_le_bytes();
+        if v < 0x80 {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
         v >>= 7;
     }
-    out.push(v.to_le_bytes()[0]);
 }
 
 /// Saturating `usize -> u32` without `as` casts.
@@ -191,9 +193,9 @@ pub(crate) fn opt_u32(n: usize) -> Option<u32> {
 /// Decodes one unsigned LEB128 `u32` from `bytes`, advancing the slice. Fast-paths 1-byte deltas.
 #[inline(always)]
 pub(super) fn decode_varint(bytes: &mut &[u8]) -> Option<u32> {
-    let b0 = *bytes.first()?;
+    let (&b0, tail) = bytes.split_first()?;
     if b0 < 0x80 {
-        *bytes = bytes.get(1..).unwrap_or(&[]);
+        *bytes = tail;
         return Some(u32::from(b0));
     }
     decode_varint_slow(bytes)
@@ -203,19 +205,19 @@ pub(super) fn decode_varint(bytes: &mut &[u8]) -> Option<u32> {
 #[inline(never)]
 fn decode_varint_slow(bytes: &mut &[u8]) -> Option<u32> {
     let mut val = 0u32;
-    let mut shift = 0u32;
-    for i in 0..5usize {
-        let b = *bytes.get(i)?;
+    let mut remaining = *bytes;
+    for shift in [0, 7, 14, 21, 28] {
+        let (&b, rest) = remaining.split_first()?;
         // Reject redundant leading zero groups and bits beyond u32.
-        if (i > 0 && b == 0) || (i == 4 && (b & 0xF0) != 0) {
+        if (shift > 0 && b == 0) || (shift == 28 && (b & 0xF0) != 0) {
             return None;
         }
         val |= u32::from(b & 0x7F) << shift;
         if b < 0x80 {
-            *bytes = bytes.get(i + 1..).unwrap_or(&[]);
+            *bytes = rest;
             return Some(val);
         }
-        shift += 7;
+        remaining = rest;
     }
     None
 }
@@ -687,7 +689,7 @@ fn pre_encode_compact_row<A: Allocator + Copy>(
     };
     let (v_start, v_end, b_start, b_count) = if !has_any_bloom {
         u32_buf.clear();
-        u32_buf.reserve(row.reads.len());
+        u32_buf.try_reserve(row.reads.len()).map_err(|_| "row read allocation")?;
         let mut sorted = true;
         let mut prev = 0u32;
         for (i, &(cid, _)) in row.reads.iter().enumerate() {
@@ -705,7 +707,7 @@ fn pre_encode_compact_row<A: Allocator + Copy>(
         (vs, ve, 0usize, 0u16)
     } else {
         pair_buf.clear();
-        pair_buf.reserve(row.reads.len());
+        pair_buf.try_reserve(row.reads.len()).map_err(|_| "row bloom allocation")?;
         let mut bc = 0usize;
         let mut sorted = true;
         let mut prev = 0u32;
@@ -749,7 +751,8 @@ fn pre_encode_compact_row<A: Allocator + Copy>(
             (vs, ve, bs, emitted)
         }
     };
-    let len = row_len_v8_compact(row.defines.len(), v_end - v_start, usize::from(b_count));
+    let bytes = v_end.checked_sub(v_start).ok_or("row varint range")?;
+    let len = row_len_v8_compact(row.defines.len(), bytes, usize::from(b_count));
     Ok((
         len,
         PreEncoded::RowReads {
@@ -775,7 +778,7 @@ fn pre_encode_compact_readers_names<A: Allocator + Copy>(
     let (v_start, v_end, rflags, b_start, b_end) = match blooms {
         None => {
             u32_buf.clear();
-            u32_buf.reserve(count);
+            u32_buf.try_reserve(count).map_err(|_| "reader ID allocation")?;
             let mut sorted = true;
             let mut prev = 0u32;
             for (i, &name) in names.iter().enumerate() {
@@ -794,7 +797,7 @@ fn pre_encode_compact_readers_names<A: Allocator + Copy>(
         }
         Some(bs) => {
             pair_buf.clear();
-            pair_buf.reserve(count);
+            pair_buf.try_reserve(count).map_err(|_| "reader bloom allocation")?;
             let mut non_all = 0usize;
             let mut sorted = true;
             let mut prev = 0u32;
@@ -804,7 +807,7 @@ fn pre_encode_compact_readers_names<A: Allocator + Copy>(
                     sorted = false;
                 }
                 prev = tid;
-                let b = bs.get(i).copied().unwrap_or(ModBloom::ALL);
+                let b = *bs.get(i).ok_or("reader bloom count")?;
                 let opt = if b != ModBloom::ALL {
                     non_all = non_all.saturating_add(1);
                     Some(b)
@@ -837,8 +840,8 @@ fn pre_encode_compact_readers_names<A: Allocator + Copy>(
         }
     };
     let len = READER_HEAD_V8_DELTA
-        .saturating_add(v_end - v_start)
-        .saturating_add(b_end - b_start);
+        .saturating_add(v_end.checked_sub(v_start).ok_or("reader varint range")?)
+        .saturating_add(b_end.checked_sub(b_start).ok_or("reader bloom range")?);
     Ok((
         len,
         PreEncoded::Readers {
@@ -882,8 +885,8 @@ fn pre_encode_compact_readers_ids<A: Allocator + Copy>(
         }
     };
     let len = READER_HEAD_V8_DELTA
-        .saturating_add(ve - vs)
-        .saturating_add(b_end - b_start);
+        .saturating_add(ve.checked_sub(vs).ok_or("reader varint range")?)
+        .saturating_add(b_end.checked_sub(b_start).ok_or("reader bloom range")?);
     Ok((
         len,
         PreEncoded::Readers {
@@ -921,7 +924,7 @@ fn collect_entry_v8<A: Allocator + Copy>(
             dicts.add_id(row.out);
             let mut previous = None;
             for &(cell, digest) in row.defines.iter() {
-                if previous.is_some_and(|last| last >= cell) {
+                if previous.map_or(false, |last| last >= cell) {
                     return Err("strictly increasing row definitions");
                 }
                 previous = Some(cell);
@@ -951,7 +954,7 @@ fn collect_entry_v8<A: Allocator + Copy>(
             let mut previous = None;
             for &at in row.by_cell.iter() {
                 let &(id, digest) = row.reads.get(sat_usize(at)).ok_or("row index")?;
-                if previous.is_some_and(|last| last >= id) {
+                if previous.map_or(false, |last| last >= id) {
                     return Err("strictly increasing row index");
                 }
                 previous = Some(id);
@@ -987,18 +990,21 @@ fn collect_entry_v8<A: Allocator + Copy>(
             (OWED_TASK_V7, PreEncoded::None)
         }
         EntrySource::FileFlat(b) => {
-            dicts.add_name(view::name(b));
-            let members = b.get(NAME + 4..).unwrap_or(&[]);
-            let mut count = 0usize;
+            dicts.add_name(view::name(b).ok_or("file name")?);
+            let members = b.get(NAME + 4..).ok_or("file header")?;
+            let count = members.len() / FILE_MEMBER;
+            if members.len() % FILE_MEMBER != 0 || sat_usize(view::word(b.get(NAME..).ok_or("file count")?)) != count {
+                return Err("file member count");
+            }
             for m in members.chunks_exact(FILE_MEMBER) {
-                count = count.saturating_add(1);
-                dicts.add_name(view::name(m));
+                dicts.add_name(view::name(m).ok_or("file member name")?);
                 if m.get(NAME).copied() == Some(1) {
                     dicts.add_id(view::id(m.get(NAME + 1..).unwrap_or(&[])));
                     dicts.add_id(view::id(m.get(NAME + 1 + ID + 3..).unwrap_or(&[])));
                 }
             }
-            (IDX + 4 + count * FILE_MEMBER_V7, PreEncoded::None)
+            let size = count.checked_mul(FILE_MEMBER_V7).and_then(|n| n.checked_add(IDX + 4)).ok_or("file size")?;
+            (size, PreEncoded::None)
         }
         EntrySource::CauseVal { name, cause, .. } => {
             dicts.add_name(name);
@@ -1015,7 +1021,7 @@ fn collect_entry_v8<A: Allocator + Copy>(
             (RECORD_V7, PreEncoded::None)
         }
         EntrySource::ReadersNames { id, names, blooms } => {
-            if blooms.is_some_and(|bs| bs.len() != names.len()) { return Err("reader bloom count"); }
+            if blooms.map_or(false, |bs| bs.len() != names.len()) { return Err("reader bloom count"); }
             if global_delta {
                 let t = tasks.ok_or("compact task table")?;
                 return pre_encode_compact_readers_names(
@@ -1035,7 +1041,7 @@ fn collect_entry_v8<A: Allocator + Copy>(
             (readers_len_v7(names.len(), blooms.is_some()), PreEncoded::None)
         }
         EntrySource::ReadersIds { ids, blooms, .. } => {
-            if blooms.is_some_and(|bs| bs.len() != ids.len()) { return Err("reader bloom count"); }
+            if blooms.map_or(false, |bs| bs.len() != ids.len()) { return Err("reader bloom count"); }
             // Raw TaskIds cannot index a page-local name dictionary.
             if !global_delta { return Err("compact reader IDs"); }
             return pre_encode_compact_readers_ids(ids, blooms, varint_arena, bloom_arena);
@@ -1046,7 +1052,10 @@ fn collect_entry_v8<A: Allocator + Copy>(
             if old_flags != page_flags {
                 return Err("carried page format");
             }
-            (collect_existing_entry(section, old, old_flags, b, page_flags, dicts), PreEncoded::None)
+            let len = collect_existing_entry(section, old, old_flags, b, page_flags, dicts)
+                .ok_or("invalid carried entry")?;
+            if len != b.len() { return Err("carried entry size"); }
+            (len, PreEncoded::None)
         }
     })
 }
@@ -1089,13 +1098,13 @@ fn write_entry_v8<A: Allocator + Copy>(
                     out.extend_from_slice(&cell.0);
                     put_idx(out, dicts.id_idx(&digest)?);
                 }
-                let vslice = varint_arena.get(varint_start..varint_end).unwrap_or(&[]);
+                let vslice = varint_arena.get(varint_start..varint_end).ok_or("row varints")?;
                 put_u32(out, vslice.len())?;
                 out.extend_from_slice(vslice);
                 if bloom_count > 0 {
                     out.extend_from_slice(&bloom_count.to_le_bytes());
                     let bend = bloom_start.saturating_add(usize::from(bloom_count).saturating_mul(BLOOM_RUN_V7));
-                    out.extend_from_slice(bloom_arena.get(bloom_start..bend).unwrap_or(&[]));
+                    out.extend_from_slice(bloom_arena.get(bloom_start..bend).ok_or("row blooms")?);
                 }
                 return Ok(None);
             }
@@ -1126,13 +1135,14 @@ fn write_entry_v8<A: Allocator + Copy>(
             None
         }
         EntrySource::FileFlat(b) => {
-            put_idx(out, dicts.name_idx(view::name(b))?);
-            let members = b.get(NAME + 4..).unwrap_or(&[]);
+            put_idx(out, dicts.name_idx(view::name(b).ok_or("file name")?)?);
+            let members = b.get(NAME + 4..).ok_or("file header")?;
             put_u32(out, members.len() / FILE_MEMBER)?;
             if dicts.is_task_table() {
-                let mut rows: Vec<(u32, &[u8]), A> = Vec::with_capacity_in(members.len() / FILE_MEMBER, scratch);
+                let mut rows: Vec<(u32, &[u8]), A> = Vec::try_with_capacity_in(members.len() / FILE_MEMBER, scratch)
+                    .map_err(|_| "file member allocation")?;
                 for m in members.chunks_exact(FILE_MEMBER) {
-                    rows.push((dicts.name_idx(view::name(m))?, m));
+                    rows.push((dicts.name_idx(view::name(m).ok_or("file member name")?)?, m));
                 }
                 rows.sort_unstable_by_key(|&(tid, _)| tid);
                 for (tid, m) in rows {
@@ -1149,7 +1159,7 @@ fn write_entry_v8<A: Allocator + Copy>(
                 }
             } else {
                 for m in members.chunks_exact(FILE_MEMBER) {
-                    put_idx(out, dicts.name_idx(view::name(m))?);
+                    put_idx(out, dicts.name_idx(view::name(m).ok_or("file member name")?)?);
                     let standing = m.get(NAME).copied().unwrap_or(0);
                     out.push(standing);
                     if standing == 1 {
@@ -1192,10 +1202,10 @@ fn write_entry_v8<A: Allocator + Copy>(
                 put_u32(out, names.len())?;
                 out.push(rflags);
                 out.extend_from_slice(&[0u8; 3]);
-                let vslice = varint_arena.get(varint_start..varint_end).unwrap_or(&[]);
+                let vslice = varint_arena.get(varint_start..varint_end).ok_or("reader varints")?;
                 put_u32(out, vslice.len())?;
                 out.extend_from_slice(vslice);
-                out.extend_from_slice(bloom_arena.get(bloom_start..bloom_end).unwrap_or(&[]));
+                out.extend_from_slice(bloom_arena.get(bloom_start..bloom_end).ok_or("reader blooms")?);
                 return Ok(None);
             }
             put_idx(out, dicts.cell_idx(&id)?);
@@ -1299,7 +1309,7 @@ fn collect_existing_entry<A: Allocator + Copy>(
     b: &[u8],
     new_flags: u8,
     dicts: &mut DictBuilder<'_, '_, A>,
-) -> usize {
+) -> Option<usize> {
     let old_global = (old_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let new_global = (new_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let old_gen_reads = (old_flags & PAGE_FLAG_GEN_READS) != 0;
@@ -1312,150 +1322,152 @@ fn collect_existing_entry<A: Allocator + Copy>(
     if old_global && new_global {
         match section {
             ROWS => {
-                dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
-                dicts.add_id(old.id(view::word(b.get(15..).unwrap_or(&[]))));
-                dicts.add_id(old.id(view::word(b.get(19..).unwrap_or(&[]))));
+                dicts.add_id(old.get_id(view::word(b.get(4..)?))?);
+                dicts.add_id(old.get_id(view::word(b.get(15..)?))?);
+                dicts.add_id(old.get_id(view::word(b.get(19..)?))?);
                 let defs = sat_usize(view::word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[])));
-                let def_bytes = b.get(ROW_FIXED_V7..ROW_FIXED_V7 + defs * DEFINE_V8_COMPACT).unwrap_or(&[]);
+                let def_bytes = b.get(ROW_FIXED_V7..)?.get(..defs.checked_mul(DEFINE_V8_COMPACT)?)?;
                 for chunk in def_bytes.chunks_exact(DEFINE_V8_COMPACT) {
-                    dicts.add_id(old.id(view::word(chunk.get(CELL..).unwrap_or(&[]))));
+                    dicts.add_id(old.get_id(view::word(chunk.get(CELL..)?))?);
                 }
-                return b.len();
+                return Some(b.len());
             }
-            CELLS => return CELL_ENTRY_V7_COMPACT,
-            OWED_CELLS => return OWED_CELL_V7,
+            CELLS => return Some(CELL_ENTRY_V7_COMPACT),
+            OWED_CELLS => return Some(OWED_CELL_V7),
             OWED_TASKS => {
-                dicts.add_id(old.id(view::word(b.get(7..).unwrap_or(&[]))));
-                return OWED_TASK_V7;
+                dicts.add_id(old.get_id(view::word(b.get(7..)?))?);
+                return Some(OWED_TASK_V7);
             }
             FILES => {
-                let members = b.get(8..).unwrap_or(&[]);
+                let members = b.get(8..)?;
+                if members.len() % FILE_MEMBER_V7 != 0 { return None; }
                 for m in members.chunks_exact(FILE_MEMBER_V7) {
                     if m.get(4).copied() == Some(1) {
-                        dicts.add_id(old.id(view::word(m.get(5..).unwrap_or(&[]))));
-                        dicts.add_id(old.id(view::word(m.get(12..).unwrap_or(&[]))));
+                        dicts.add_id(old.get_id(view::word(m.get(5..)?))?);
+                        dicts.add_id(old.get_id(view::word(m.get(12..)?))?);
                     }
                 }
-                return b.len();
+                return Some(b.len());
             }
             CAUSES => {
                 if b.get(12).copied() == Some(2) {
-                    dicts.add_id(old.id(view::word(b.get(17..).unwrap_or(&[]))));
-                    dicts.add_id(old.id(view::word(b.get(21..).unwrap_or(&[]))));
-                    return CAUSE_READ_MOVED_V7;
+                    dicts.add_id(old.get_id(view::word(b.get(17..)?))?);
+                    dicts.add_id(old.get_id(view::word(b.get(21..)?))?);
+                    return Some(CAUSE_READ_MOVED_V7);
                 }
-                return CAUSE_SHORT_V7;
+                return Some(CAUSE_SHORT_V7);
             }
             RECORDS => {
-                dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
-                return RECORD_V7;
+                dicts.add_id(old.get_id(view::word(b.get(4..)?))?);
+                return Some(RECORD_V7);
             }
-            READERS => return b.len(),
-            _ => return 0,
+            READERS => return Some(b.len()),
+            _ => return None,
         }
     }
 
     // Self-contained `BEP9` -> self-contained `BEP9`.
-    match section {
+    Some(match section {
         ROWS => {
-            dicts.add_name(old.name(view::word(b)));
-            dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
-            dicts.add_name(old.name(view::word(b.get(11..).unwrap_or(&[]))));
-            dicts.add_id(old.id(view::word(b.get(15..).unwrap_or(&[]))));
-            dicts.add_id(old.id(view::word(b.get(19..).unwrap_or(&[]))));
+            dicts.add_name(old.name(view::word(b))?);
+            dicts.add_id(old.get_id(view::word(b.get(4..)?))?);
+            dicts.add_name(old.name(view::word(b.get(11..)?))?);
+            dicts.add_id(old.get_id(view::word(b.get(15..)?))?);
+            dicts.add_id(old.get_id(view::word(b.get(19..)?))?);
             let flags = b.get(ROW_FIXED_V7 - 9).copied().unwrap_or(0);
             let defs = usize::try_from(view::word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[]))).unwrap_or(0);
             let reads = usize::try_from(view::word(b.get(ROW_FIXED_V7 - 4..).unwrap_or(&[]))).unwrap_or(0);
-            let def_bytes = b.get(ROW_FIXED_V7..ROW_FIXED_V7 + defs * DEFINE_V7).unwrap_or(&[]);
+            let read_off = ROW_FIXED_V7.checked_add(defs.checked_mul(DEFINE_V7)?)?;
+            let def_bytes = b.get(ROW_FIXED_V7..read_off)?;
             for chunk in def_bytes.chunks_exact(DEFINE_V7) {
-                dicts.add_cell(old.cell_id(view::word(chunk)));
-                dicts.add_id(old.id(view::word(chunk.get(4..).unwrap_or(&[]))));
+                dicts.add_cell(old.cell_id(view::word(chunk))?);
+                dicts.add_id(old.get_id(view::word(chunk.get(4..)?))?);
             }
-            let read_off = ROW_FIXED_V7 + defs * DEFINE_V7;
             let read_stride = if old_gen_reads { READ_V7_GEN } else { READ_V7_FULL };
-            let read_bytes = b.get(read_off..read_off + reads * read_stride).unwrap_or(&[]);
+            let read_end = read_off.checked_add(reads.checked_mul(read_stride)?)?;
+            let read_bytes = b.get(read_off..read_end)?;
             for chunk in read_bytes.chunks_exact(read_stride) {
-                dicts.add_cell(old.cell_id(view::word(chunk)));
+                dicts.add_cell(old.cell_id(view::word(chunk))?);
                 if !old_gen_reads && !new_gen_reads {
-                    dicts.add_id(old.id(view::word(chunk.get(4..).unwrap_or(&[]))));
+                    dicts.add_id(old.get_id(view::word(chunk.get(4..)?))?);
                 }
             }
-            let after_reads = read_off
-                + reads * read_stride
-                + if !old_gen_reads && (flags & INDEXED) != 0 { reads * IDX } else { 0 };
+            let after_reads = if !old_gen_reads && (flags & INDEXED) != 0 {
+                read_end.checked_add(reads.checked_mul(IDX)?)?
+            } else {
+                read_end
+            };
             let bloom_runs = if (flags & HAS_BLOOMS) != 0 {
-                let raw = b.get(after_reads..after_reads + 2).unwrap_or(&[0, 0]);
-                usize::from(u16::from_le_bytes([raw.first().copied().unwrap_or(0), raw.get(1).copied().unwrap_or(0)]))
+                usize::from(view::u16_le(b.get(after_reads..)?.get(..2)?))
             } else {
                 0
             };
             row_len_v7(defs, reads, (flags & INDEXED) != 0 && !new_gen_reads, new_gen_reads, bloom_runs)
         }
         CELLS => {
-            dicts.add_cell(old.cell_id(view::word(b)));
+            dicts.add_cell(old.cell_id(view::word(b))?);
             if new_prefix16 {
                 CELL_ENTRY_V7_COMPACT
             } else {
                 if !old_prefix16 {
-                    dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
+                    dicts.add_id(old.get_id(view::word(b.get(4..)?))?);
                 }
                 CELL_ENTRY_V7_FULL
             }
         }
         OWED_CELLS => {
-            dicts.add_cell(old.cell_id(view::word(b)));
+            dicts.add_cell(old.cell_id(view::word(b))?);
             OWED_CELL_V7
         }
         OWED_TASKS => {
-            dicts.add_name(old.name(view::word(b)));
-            dicts.add_id(old.id(view::word(b.get(7..).unwrap_or(&[]))));
-            dicts.add_name(old.name(view::word(b.get(11..).unwrap_or(&[]))));
+            dicts.add_name(old.name(view::word(b))?);
+            dicts.add_id(old.get_id(view::word(b.get(7..)?))?);
+            dicts.add_name(old.name(view::word(b.get(11..)?))?);
             OWED_TASK_V7
         }
         FILES => {
-            dicts.add_name(old.name(view::word(b)));
-            let members = b.get(8..).unwrap_or(&[]);
-            let mut count = 0usize;
+            dicts.add_name(old.name(view::word(b))?);
+            let members = b.get(8..)?;
+            if members.len() % FILE_MEMBER_V7 != 0 { return None; }
             for m in members.chunks_exact(FILE_MEMBER_V7) {
-                count = count.saturating_add(1);
-                dicts.add_name(old.name(view::word(m)));
+                dicts.add_name(old.name(view::word(m))?);
                 if m.get(4).copied() == Some(1) {
-                    dicts.add_id(old.id(view::word(m.get(5..).unwrap_or(&[]))));
-                    dicts.add_id(old.id(view::word(m.get(12..).unwrap_or(&[]))));
+                    dicts.add_id(old.get_id(view::word(m.get(5..)?))?);
+                    dicts.add_id(old.get_id(view::word(m.get(12..)?))?);
                 }
             }
-            IDX + 4 + count * FILE_MEMBER_V7
+            b.len()
         }
         CAUSES => {
-            dicts.add_name(old.name(view::word(b)));
+            dicts.add_name(old.name(view::word(b))?);
             let tag = b.get(12).copied().unwrap_or(0);
             if tag == 2 {
-                dicts.add_cell(old.cell_id(view::word(b.get(13..).unwrap_or(&[]))));
-                dicts.add_id(old.id(view::word(b.get(17..).unwrap_or(&[]))));
-                dicts.add_id(old.id(view::word(b.get(21..).unwrap_or(&[]))));
+                dicts.add_cell(old.cell_id(view::word(b.get(13..)?))?);
+                dicts.add_id(old.get_id(view::word(b.get(17..)?))?);
+                dicts.add_id(old.get_id(view::word(b.get(21..)?))?);
                 CAUSE_READ_MOVED_V7
             } else {
                 CAUSE_SHORT_V7
             }
         }
         RECORDS => {
-            dicts.add_name(old.name(view::word(b)));
-            dicts.add_id(old.id(view::word(b.get(4..).unwrap_or(&[]))));
+            dicts.add_name(old.name(view::word(b))?);
+            dicts.add_id(old.get_id(view::word(b.get(4..)?))?);
             RECORD_V7
         }
         READERS => {
-            dicts.add_cell(old.cell_id(view::word(b)));
+            dicts.add_cell(old.cell_id(view::word(b))?);
             let count = usize::try_from(view::word(b.get(4..).unwrap_or(&[]))).unwrap_or(0);
             let rflags = b.get(8).copied().unwrap_or(0);
             let has_blooms = (rflags & READER_FLAG_BLOOMS) != 0;
-            let ids_bytes = b.get(READER_HEAD_V7..READER_HEAD_V7 + count * IDX).unwrap_or(&[]);
+            let ids_bytes = b.get(READER_HEAD_V7..)?.get(..count.checked_mul(IDX)?)?;
             for chunk in ids_bytes.chunks_exact(IDX) {
-                dicts.add_name(old.name(view::word(chunk)));
+                dicts.add_name(old.name(view::word(chunk))?);
             }
             if rflags & READER_FLAG_SPARSE_BLOOMS != 0 { b.len() } else { readers_len_v7(count, has_blooms) }
         }
-        _ => 0,
-    }
+        _ => return None,
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "BEP9 existing-entry transcode: old/new page descriptors and output")]
@@ -1487,8 +1499,9 @@ fn write_existing_entry<A: Allocator + Copy>(
                 put_idx(out, dicts.id_idx(&old.id(view::word(b.get(19..).unwrap_or(&[]))))?);
                 out.extend_from_slice(b.get(23..ROW_FIXED_V7).unwrap_or(&[]));
                 let defs = sat_usize(view::word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[])));
-                let def_end = ROW_FIXED_V7 + defs * DEFINE_V8_COMPACT;
-                let def_bytes = b.get(ROW_FIXED_V7..def_end).unwrap_or(&[]);
+                let def_end = defs.checked_mul(DEFINE_V8_COMPACT).and_then(|n| ROW_FIXED_V7.checked_add(n))
+                    .ok_or("compact definition count")?;
+                let def_bytes = b.get(ROW_FIXED_V7..def_end).ok_or("compact definitions")?;
                 for chunk in def_bytes.chunks_exact(DEFINE_V8_COMPACT) {
                     out.extend_from_slice(chunk.get(..CELL).unwrap_or(&[0; CELL]));
                     put_idx(out, dicts.id_idx(&old.id(view::word(chunk.get(CELL..).unwrap_or(&[]))))?);
@@ -1547,38 +1560,43 @@ fn write_existing_entry<A: Allocator + Copy>(
     }
 
     // Self-contained `BEP9` -> self-contained `BEP9`.
+    let name = |bytes: &[u8]| old.name(view::word(bytes)).ok_or("carried name");
+    let cell = |bytes: &[u8]| old.cell_id(view::word(bytes)).ok_or("carried cell");
     Ok(match section {
         ROWS => {
-            put_idx(out, dicts.name_idx(old.name(view::word(b)))?);
+            put_idx(out, dicts.name_idx(name(b)?)?);
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(4..).unwrap_or(&[]))))?);
             out.extend_from_slice(b.get(8..11).unwrap_or(&[0; 3]));
-            put_idx(out, dicts.name_idx(old.name(view::word(b.get(11..).unwrap_or(&[]))))?);
+            put_idx(out, dicts.name_idx(name(b.get(11..).ok_or("row file")?)?)?);
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(15..).unwrap_or(&[]))))?);
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(19..).unwrap_or(&[]))))?);
             out.extend_from_slice(b.get(23..ROW_FIXED_V7).unwrap_or(&[]));
             let flags = b.get(ROW_FIXED_V7 - 9).copied().unwrap_or(0);
             let defs = usize::try_from(view::word(b.get(ROW_FIXED_V7 - 8..).unwrap_or(&[]))).unwrap_or(0);
             let reads = usize::try_from(view::word(b.get(ROW_FIXED_V7 - 4..).unwrap_or(&[]))).unwrap_or(0);
-            let def_bytes = b.get(ROW_FIXED_V7..ROW_FIXED_V7 + defs * DEFINE_V7).unwrap_or(&[]);
+            let read_off = defs.checked_mul(DEFINE_V7).and_then(|n| ROW_FIXED_V7.checked_add(n))
+                .ok_or("definition count")?;
+            let def_bytes = b.get(ROW_FIXED_V7..read_off).ok_or("row definitions")?;
             for chunk in def_bytes.chunks_exact(DEFINE_V7) {
-                put_idx(out, dicts.cell_idx(&old.cell_id(view::word(chunk)))?);
+                put_idx(out, dicts.cell_idx(&cell(chunk)?)?);
                 put_idx(out, dicts.id_idx(&old.id(view::word(chunk.get(4..).unwrap_or(&[]))))?);
             }
-            let read_off = ROW_FIXED_V7 + defs * DEFINE_V7;
             let read_stride = if old_gen_reads { READ_V7_GEN } else { READ_V7_FULL };
-            let read_bytes = b.get(read_off..read_off + reads * read_stride).unwrap_or(&[]);
+            let mut cursor = reads.checked_mul(read_stride).and_then(|n| read_off.checked_add(n))
+                .ok_or("read count")?;
+            let read_bytes = b.get(read_off..cursor).ok_or("row reads")?;
             for chunk in read_bytes.chunks_exact(read_stride) {
-                put_idx(out, dicts.cell_idx(&old.cell_id(view::word(chunk)))?);
+                put_idx(out, dicts.cell_idx(&cell(chunk)?)?);
                 if !old_gen_reads && !new_gen_reads {
                     put_idx(out, dicts.id_idx(&old.id(view::word(chunk.get(4..).unwrap_or(&[]))))?);
                 }
             }
-            let mut cursor = read_off + reads * read_stride;
             if !old_gen_reads && (flags & INDEXED) != 0 {
+                let end = reads.checked_mul(IDX).and_then(|n| cursor.checked_add(n)).ok_or("row index size")?;
                 if !new_gen_reads {
-                    out.extend_from_slice(b.get(cursor..cursor + reads * IDX).ok_or("row index")?);
+                    out.extend_from_slice(b.get(cursor..end).ok_or("row index")?);
                 }
-                cursor = cursor.saturating_add(reads * IDX);
+                cursor = end;
             }
             if (flags & HAS_BLOOMS) != 0 {
                 out.extend_from_slice(b.get(cursor..).ok_or("row blooms")?);
@@ -1586,7 +1604,7 @@ fn write_existing_entry<A: Allocator + Copy>(
             None
         }
         CELLS => {
-            put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b)))?);
+            put_idx(out, dicts.cell_idx(&cell(b)?)?);
             if new_prefix16 {
                 if old_prefix16 {
                     out.extend_from_slice(b.get(4..4 + CELL_PREFIX_LEN + 8).unwrap_or(&[0; CELL_PREFIX_LEN + 8]));
@@ -1602,23 +1620,23 @@ fn write_existing_entry<A: Allocator + Copy>(
             None
         }
         OWED_CELLS => {
-            put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b)))?);
+            put_idx(out, dicts.cell_idx(&cell(b)?)?);
             out.extend_from_slice(b.get(4..12).unwrap_or(&[0; 8]));
             None
         }
         OWED_TASKS => {
-            put_idx(out, dicts.name_idx(old.name(view::word(b)))?);
+            put_idx(out, dicts.name_idx(name(b)?)?);
             out.extend_from_slice(b.get(4..7).unwrap_or(&[0; 3]));
             put_idx(out, dicts.id_idx(&old.id(view::word(b.get(7..).unwrap_or(&[]))))?);
-            put_idx(out, dicts.name_idx(old.name(view::word(b.get(11..).unwrap_or(&[]))))?);
+            put_idx(out, dicts.name_idx(name(b.get(11..).ok_or("owed file")?)?)?);
             None
         }
         FILES => {
-            put_idx(out, dicts.name_idx(old.name(view::word(b)))?);
+            put_idx(out, dicts.name_idx(name(b)?)?);
             let members = b.get(8..).unwrap_or(&[]);
             put_u32(out, members.len() / FILE_MEMBER_V7)?;
             for m in members.chunks_exact(FILE_MEMBER_V7) {
-                put_idx(out, dicts.name_idx(old.name(view::word(m)))?);
+                put_idx(out, dicts.name_idx(name(m)?)?);
                 let standing = m.get(4).copied().unwrap_or(0);
                 out.push(standing);
                 if standing == 1 {
@@ -1632,35 +1650,36 @@ fn write_existing_entry<A: Allocator + Copy>(
             None
         }
         CAUSES => {
-            put_idx(out, dicts.name_idx(old.name(view::word(b)))?);
+            put_idx(out, dicts.name_idx(name(b)?)?);
             out.extend_from_slice(b.get(4..12).unwrap_or(&[0; 8]));
             let tag = b.get(12).copied().unwrap_or(0);
             out.push(tag);
             if tag == 2 {
-                put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b.get(13..).unwrap_or(&[]))))?);
+                put_idx(out, dicts.cell_idx(&cell(b.get(13..).ok_or("cause cell")?)?)?);
                 put_idx(out, dicts.id_idx(&old.id(view::word(b.get(17..).unwrap_or(&[]))))?);
                 put_idx(out, dicts.id_idx(&old.id(view::word(b.get(21..).unwrap_or(&[]))))?);
             }
             None
         }
         RECORDS => {
-            let n = old.name(view::word(b));
+            let n = name(b)?;
             let rec_id = old.id(view::word(b.get(4..).unwrap_or(&[])));
             put_idx(out, dicts.name_idx(n)?);
             put_idx(out, dicts.id_idx(&rec_id)?);
             Some((n, Key(rec_id)))
         }
         READERS => {
-            put_idx(out, dicts.cell_idx(&old.cell_id(view::word(b)))?);
+            put_idx(out, dicts.cell_idx(&cell(b)?)?);
             let count = usize::try_from(view::word(b.get(4..).unwrap_or(&[]))).unwrap_or(0);
             let rflags = b.get(8).copied().unwrap_or(0);
             put_u32(out, count)?;
             out.push(rflags);
             out.extend_from_slice(&[0u8; 3]);
-            let ids_end = READER_HEAD_V7 + count * IDX;
-            let ids_bytes = b.get(READER_HEAD_V7..ids_end).unwrap_or(&[]);
+            let ids_end = count.checked_mul(IDX).and_then(|n| READER_HEAD_V7.checked_add(n))
+                .ok_or("reader count")?;
+            let ids_bytes = b.get(READER_HEAD_V7..ids_end).ok_or("reader IDs")?;
             for chunk in ids_bytes.chunks_exact(IDX) {
-                put_idx(out, dicts.name_idx(old.name(view::word(chunk)))?);
+                put_idx(out, dicts.name_idx(name(chunk)?)?);
             }
             if (rflags & (READER_FLAG_BLOOMS | READER_FLAG_SPARSE_BLOOMS)) != 0 {
                 out.extend_from_slice(b.get(ids_end..).ok_or("reader blooms")?);
@@ -1681,19 +1700,26 @@ pub(super) fn write_flat_file_member_from_v7(
     let raw_id = view::word(m);
     let member_name = match tasks {
         Some(t) => t.name_of(TaskId(raw_id)).ok_or(raw_id)?,
-        None => dicts.name(raw_id),
+        None => dicts.name(raw_id).ok_or(raw_id)?,
     };
-    put_name(out, member_name);
-    let standing = m.get(4).copied().unwrap_or(0);
-    out.push(standing);
+    let standing = *m.get(4).ok_or(raw_id)?;
     if standing == 1 {
-        put_id(out, &dicts.id(view::word(m.get(5..).unwrap_or(&[]))));
-        out.extend_from_slice(m.get(9..12).unwrap_or(&[0; 3]));
-        put_id(out, &dicts.id(view::word(m.get(12..).unwrap_or(&[]))));
+        let key = dicts.get_id(view::word(m.get(5..).ok_or(raw_id)?)).ok_or(raw_id)?;
+        let phase = m.get(9..12).ok_or(raw_id)?;
+        let source = dicts.get_id(view::word(m.get(12..).ok_or(raw_id)?)).ok_or(raw_id)?;
+        put_name(out, member_name);
+        out.push(standing);
+        put_id(out, &key);
+        out.extend_from_slice(phase);
+        put_id(out, &source);
         Ok(true)
-    } else {
+    } else if standing == 0 {
+        put_name(out, member_name);
+        out.push(standing);
         out.extend_from_slice(&[0u8; ID + 3 + ID]);
         Ok(false)
+    } else {
+        Err(raw_id)
     }
 }
 
@@ -1725,7 +1751,8 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
         return Err(PagesError::Magic { page: index });
     }
     let counts = sections.map(|s| s.len());
-    let entries: usize = counts.iter().sum();
+    let entries = counts.iter().try_fold(0usize, |n, &count| n.checked_add(count))
+        .ok_or_else(|| invalid("page entry count"))?;
     if entries == 0 {
         return Ok((SVec::new_in(out_alloc), SVec::new_in(out_alloc)));
     }
@@ -1734,8 +1761,10 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
     let mut bloom_arena: Vec<u8, A> = Vec::new_in(scratch);
     let mut u32_buf: Vec<u32, A> = Vec::new_in(scratch);
     let mut pair_buf: Vec<(u32, Option<ModBloom>), A> = Vec::new_in(scratch);
-    let mut lengths: Vec<usize, A> = Vec::with_capacity_in(entries, scratch);
-    let mut pre_encoded: Vec<PreEncoded, A> = Vec::with_capacity_in(entries, scratch);
+    let mut lengths: Vec<usize, A> = Vec::try_with_capacity_in(entries, scratch)
+        .map_err(|_| invalid("page length allocation"))?;
+    let mut pre_encoded: Vec<PreEncoded, A> = Vec::try_with_capacity_in(entries, scratch)
+        .map_err(|_| invalid("page entry allocation"))?;
     let mut body_len = 0usize;
     for (section, items) in sections.iter().enumerate() {
         for &src in items.iter() {
@@ -1757,7 +1786,7 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
             ).map_err(invalid)?;
             lengths.push(len);
             pre_encoded.push(pre);
-            body_len = body_len.saturating_add(len);
+            body_len = body_len.checked_add(len).ok_or_else(|| invalid("page body size"))?;
         }
     }
     // Every offset, dictionary index and section count must fit the u32 start table.
@@ -1765,22 +1794,23 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
     let total_len = body_at.checked_add(body_len).filter(|&n| u32::try_from(n).is_ok() && isize::try_from(n).is_ok())
         .ok_or_else(|| invalid("page byte count"))?;
     dicts.finalize().map_err(invalid)?;
-    let mut page: SVec<'a, u8> = Vec::with_capacity_in(total_len, out_alloc);
+    let mut page: SVec<'a, u8> = Vec::try_with_capacity_in(total_len, out_alloc)
+        .map_err(|_| invalid("page allocation"))?;
     write_header_v7(&mut page, bits, index, page_flags, &dicts, counts).map_err(invalid)?;
     let mut at = body_at;
     for &len in lengths.iter() {
         put_u32(&mut page, at).map_err(invalid)?;
-        at = at.saturating_add(len);
+        at = at.checked_add(len).ok_or_else(|| invalid("page offset"))?;
     }
     put_u32(&mut page, total_len).map_err(invalid)?;
     dicts.write_dicts(&mut page).map_err(invalid)?;
-    let mut records: SVec<'a, (Name, Key)> =
-        Vec::with_capacity_in(counts.get(RECORDS).copied().unwrap_or(0), out_alloc);
-    let mut entry_idx = 0usize;
+    let record_count = *counts.get(RECORDS).ok_or_else(|| invalid("record section"))?;
+    let mut records: SVec<'a, (Name, Key)> = Vec::try_with_capacity_in(record_count, out_alloc)
+        .map_err(|_| invalid("record allocation"))?;
+    let mut prepared = pre_encoded.iter().copied();
     for (section, items) in sections.iter().enumerate() {
         for &src in items.iter() {
-            let pre = pre_encoded.get(entry_idx).copied().unwrap_or(PreEncoded::None);
-            entry_idx += 1;
+            let pre = prepared.next().ok_or_else(|| invalid("missing prepared entry"))?;
             if let Some(rec) = write_entry_v8(
                 section,
                 src,
@@ -1797,7 +1827,7 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
             }
         }
     }
-    if records.len() != counts[RECORDS] { return Err(invalid("record count")); }
+    if records.len() != record_count { return Err(invalid("record count")); }
     if page.len() != total_len { return Err(invalid("page byte count")); }
     Ok((page, records))
 }
@@ -1805,6 +1835,30 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    #[test]
+    fn invalid_first_reader_is_rejected_before_zipping_blooms() {
+        use blaze_drive::cells::Cell;
+        use blaze_drive::key::{Kind, content_key};
+        use crate::pages::{Sealed, readers_page_of};
+
+        let alloc = blaze_own::testing::heap().shared();
+        let id = CellId { of: Name::new(Kind::Units, ContentId([5; 32])), cell: Cell([6; 16]) };
+        let names = [Name::new(Kind::BodyCheck, ContentId([7; 32])), Name::new(Kind::BodyCheck, ContentId([8; 32]))];
+        let blooms = [ModBloom(1), ModBloom(2)];
+        let index = readers_page_of(&id, 1);
+        let rows = [EntrySource::ReadersNames { id, names: &names, blooms: Some(&blooms) }];
+        let mut sections: [&[EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+        sections[READERS] = &rows;
+        let (mut bytes, _) = encode_page_from_sources(1, index, 0, None, sections, alloc, alloc).expect("reader page");
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open(sealed, index, 1).expect("valid reader names");
+        assert!(page.readers(&id).eq(names.iter().copied()));
+        let at = sat_usize(view::word(&bytes[HEAD_V7..])) + READER_HEAD_V7;
+        bytes[at..at + IDX].copy_from_slice(&u32::MAX.to_le_bytes());
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("resealed");
+        assert!(matches!(VerifiedPage::open(sealed, index, 1), Err(PagesError::Count { count: u32::MAX, .. })));
+    }
 
     #[test]
     fn self_contained_rewrite_preserves_sparse_reader_blooms() {

@@ -206,7 +206,32 @@ pub struct Tools(pub [Tool; key::KINDS]);
 impl Tools {
     /// The tool `name`'s kind is made by.
     pub fn of(&self, name: Name) -> Tool {
-        self.0[name.kind.index()]
+        use blaze_drive::key::Kind;
+        let [units, graph, fetch, items, module, group, expansion, signature, bucket, body,
+            code, test, scope, macros, surface, owners, script, links, native, given, lint] = &self.0;
+        *match name.kind {
+            Kind::Units => units,
+            Kind::UnitGraph => graph,
+            Kind::Fetch => fetch,
+            Kind::FileItems => items,
+            Kind::ModuleScope => module,
+            Kind::Group => group,
+            Kind::Expansion => expansion,
+            Kind::Signature => signature,
+            Kind::ImplBucket => bucket,
+            Kind::BodyCheck => body,
+            Kind::Code => code,
+            Kind::Test => test,
+            Kind::CrateScope => scope,
+            Kind::MacroModule => macros,
+            Kind::Surface => surface,
+            Kind::Owners => owners,
+            Kind::Script => script,
+            Kind::Links => links,
+            Kind::Native => native,
+            Kind::Given => given,
+            Kind::Lint => lint,
+        }
     }
 
     /// The key of the task `name` over `source`.
@@ -236,7 +261,20 @@ impl Stage {
     pub const ALL: [Stage; STAGES] = [Stage::Units, Stage::Scripts, Stage::Outlines, Stage::Names, Stage::Heads, Stage::Bodies, Stage::Lints];
 
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Stage::Units => 0,
+            Stage::Scripts => 1,
+            Stage::Outlines => 2,
+            Stage::Names => 3,
+            Stage::Heads => 4,
+            Stage::Bodies => 5,
+            Stage::Lints => 6,
+        }
+    }
+
+    pub(crate) const fn wire_byte(self) -> u8 {
+        let [byte, ..] = self.index().to_le_bytes();
+        byte
     }
 }
 
@@ -509,15 +547,40 @@ impl Row<'_> {
     }
 
     /// What this row saw of `id`, `None` when it did not read it, and the reads compared: a
-    /// binary search over [`Row::by_cell`], at most `floor(log2 reads) + 1`.
+    /// binary search over [`Row::by_cell`], at most `floor(log2 reads) + 1` for a valid row.
+    /// A caller supplying a broken index still gets the answer from the forward reads.
     pub fn read_of(&self, id: &CellId) -> (Option<ContentId>, u32) {
-        let (at, compared) = crate::last::search(self.by_cell.len(), |i| self.reads[self.by_cell[i] as usize].0.cmp(id));
-        (at.map(|i| self.reads[self.by_cell[i] as usize].1), compared)
+        match self.try_read_of(id) {
+            Ok(found) => found,
+            Err(_) => crate::overlay::walked(self.reads.iter().copied(), |cell| cell == id),
+        }
+    }
+
+    /// A broken rank cannot certify absence when deciding whether a reader stands.
+    pub(crate) fn try_read_of(&self, id: &CellId) -> Result<(Option<ContentId>, u32), ReaderIndexOverflow> {
+        if self.by_cell.len() != self.reads.len() {
+            return Err(ReaderIndexOverflow::InvalidEdge(self.by_cell.len().min(self.reads.len())));
+        }
+        let probe = |i: usize| read_at(&self.reads, *self.by_cell.get(i)?);
+        // Stop at a missing rank so the checked lookup below reports it.
+        let (at, compared) = crate::last::search(self.by_cell.len(), |i| {
+            probe(i).map_or(core::cmp::Ordering::Equal, |(cell, _)| cell.cmp(id))
+        });
+        let digest = match at {
+            Some(i) => Some(probe(i).ok_or(ReaderIndexOverflow::InvalidEdge(i))?.1),
+            None => None,
+        };
+        Ok((digest, compared))
     }
 }
 
 /// The most reads one row holds (rule 18): the rows form's cap, so every form refuses alike.
 pub const READS_CAP: usize = blaze_answer::MAX_READS_PER_ROW;
+
+pub(crate) fn read_at(reads: &[(CellId, ContentId)], at: u32) -> Option<&(CellId, ContentId)> {
+    let Ok(pos) = usize::try_from(at) else { return None };
+    reads.get(pos)
+}
 
 /// The positions of `reads` sorted by cell: the order [`Row::read_of`] searches, built once
 /// where a row is made (`Engine::apply`) or read back (pages.rs `decode`). `name`'s list past
@@ -533,12 +596,18 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
     }
     // A row already in canonical order (strictly ascending: the body writer sorts its distinct
     // ids once, lane BD4) is its own index: no second sort, and strict order proves no cell twice.
-    if reads.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+    if reads.iter().zip(reads.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
         return Ok(order);
     }
-    order.sort_unstable_by_key(|at| reads[*at as usize].0);
-    if let Some(pair) = order.windows(2).find(|pair| reads[pair[0] as usize].0 == reads[pair[1] as usize].0) {
-        return Err(EngineError::ReadTwice { name, read: reads[pair[0] as usize].0 });
+    let cell = |&at: &u32| read_at(reads, at).map(|&(id, _)| id);
+    order.sort_unstable_by_key(cell);
+    let mut previous = None;
+    for at in order.iter() {
+        let read = cell(at).ok_or(ReaderIndexOverflow::MissingRank(*at))?;
+        if previous == Some(read) {
+            return Err(EngineError::ReadTwice { name, read });
+        }
+        previous = Some(read);
     }
     Ok(order)
 }
@@ -565,7 +634,10 @@ impl<'a> IndexVec<'a> {
     #[inline]
     fn get(&self, idx: usize) -> Option<usize> {
         match self {
-            Self::U32(v) => v.get(idx).map(|&n| n as usize),
+            Self::U32(v) => match usize::try_from(*v.get(idx)?) {
+                Ok(n) => Some(n),
+                Err(_) => None,
+            },
             Self::Usize(v) => v.get(idx).copied(),
         }
     }
@@ -576,8 +648,9 @@ impl<'a> IndexVec<'a> {
             Self::U32(v) => match u32::try_from(end) {
                 Ok(n) => v.push(n),
                 Err(_) => {
-                    let mut wide = Vec::with_capacity_in(v.capacity().max(v.len() + 1), *v.allocator());
-                    wide.extend(v.iter().map(|&n| n as usize));
+                    // Only a host wider than u32 can reach this arm.
+                    let mut wide = Vec::with_capacity_in(v.len().saturating_add(1), *v.allocator());
+                    wide.extend(v.iter().map(|&n| usize::try_from(n).unwrap_or(usize::MAX)));
                     wide.push(end);
                     *self = Self::Usize(wide);
                 }
@@ -617,7 +690,7 @@ impl<'a> Readers<'a> {
     /// At least half the slots stay empty. A CellId occupies more than four
     /// bytes, so even rounding twice the key count up to a power of two fits.
     fn reindex(&mut self) {
-        let compact = self.keys.len() < u32::MAX as usize;
+        let compact = u32::try_from(self.keys.len()).map_or(false, |len| len < u32::MAX);
         if compact != matches!(&self.slots, IndexVec::U32(_)) {
             self.slots = if compact {
                 IndexVec::compact(0, self.alloc)
@@ -636,14 +709,18 @@ impl<'a> Readers<'a> {
         if keys.is_empty() {
             return;
         }
-        let size = (2 * keys.len()).next_power_of_two();
+        let Some(size) = keys.len().checked_mul(2).and_then(usize::checked_next_power_of_two) else {
+            return;
+        };
         slots.resize(size, empty);
         for (id, row) in keys.iter().zip(rows) {
-            let (before, after) = slots.split_at_mut(Self::home(id, size));
-            for slot in after.iter_mut().chain(before.iter_mut()) {
-                if *slot == empty {
-                    *slot = row;
-                    break;
+            let home = Self::home(id, size);
+            for at in (home..size).chain(0..home) {
+                if let Some(slot) = slots.get_mut(at) {
+                    if *slot == empty {
+                        *slot = row;
+                        break;
+                    }
                 }
             }
         }
@@ -652,7 +729,8 @@ impl<'a> Readers<'a> {
     #[inline]
     fn home(id: &CellId, size: usize) -> usize {
         // Only the low log2(size) bits select a slot, including on 32-bit hosts.
-        (blaze_hash::DigestKey::digest_word(id) as usize) & (size - 1)
+        let mask = u64::try_from(size.saturating_sub(1)).unwrap_or(u64::MAX);
+        usize::try_from(blaze_hash::DigestKey::digest_word(id) & mask).unwrap_or(0)
     }
 
     #[inline]
@@ -661,7 +739,7 @@ impl<'a> Readers<'a> {
         let start = if idx == 0 {
             0
         } else {
-            self.ends.get(idx - 1)?
+            self.ends.get(idx.checked_sub(1)?)?
         };
         self.items.get(start..end)
     }
@@ -691,7 +769,8 @@ impl<'a> Readers<'a> {
     pub fn get(&self, id: &CellId) -> Option<&[Name]> {
         let size = self.slots.len();
         if size == 0 {
-            return None;
+            let Ok(row) = self.keys.binary_search(id) else { return None };
+            return self.row(row);
         }
         let home = Self::home(id, size);
         for slot in (home..size).chain(0..home) {
@@ -731,21 +810,25 @@ impl<'a> Readers<'a> {
         }
         crate::readers::canonicalize_in_place(&mut pairs);
         pairs.dedup();
-        let distinct_cells = pairs.chunk_by(|a, b| a.0 == b.0).count();
+        let distinct_cells = pairs.iter().zip(pairs.iter().skip(1))
+            .filter(|(a, b)| a.0 != b.0).count().saturating_add(1);
         let mut keys = Vec::with_capacity_in(distinct_cells, alloc);
         let mut items = Vec::with_capacity_in(pairs.len(), alloc);
-        let mut ends = if pairs.len() > u32::MAX as usize {
+        let mut ends = if u32::try_from(pairs.len()).is_err() {
             IndexVec::Usize(Vec::with_capacity_in(distinct_cells, alloc))
         } else {
             IndexVec::compact(distinct_cells, alloc)
         };
-        for run in pairs.chunk_by(|a, b| a.0 == b.0) {
-            if let Some(&(cell, _)) = run.first() {
+        for &(cell, reader) in pairs.iter() {
+            if keys.last() != Some(&cell) {
+                if !keys.is_empty() {
+                    ends.push_end(items.len());
+                }
                 keys.push(cell);
-                items.extend(run.iter().map(|&(_, reader)| reader));
-                ends.push_end(items.len());
             }
+            items.push(reader);
         }
+        ends.push_end(items.len());
         let mut readers = Readers { keys, items, ends, slots: IndexVec::compact(0, alloc), alloc };
         readers.reindex();
         readers
@@ -753,7 +836,7 @@ impl<'a> Readers<'a> {
 
     /// Rebuilds a canonical CSR reverse index from every row's reads in `rows`.
     pub fn from_rows(rows: &SMap<'a, Name, Row<'a>>, alloc: SharedAlloc<'a>) -> Readers<'a> {
-        let total: usize = rows.values().map(|row| row.reads.len()).sum();
+        let total = rows.values().fold(0usize, |n, row| n.saturating_add(row.reads.len()));
         let mut pairs = Vec::with_capacity_in(total, alloc);
         for (&name, row) in rows.iter() {
             for &(id, _) in row.reads.iter() {
@@ -787,7 +870,7 @@ impl<'a> Readers<'a> {
             // pre-sizing `items` to `edits.len()` avoids reallocating the 33-byte `Name`
             // column.
             let total = edits.len();
-            let est_cells = total / 4 + usize::from(total % 4 != 0);
+            let est_cells = (total / 4).saturating_add(usize::from(total % 4 != 0));
             let mut keys = Vec::with_capacity_in(est_cells, alloc);
             let mut items = Vec::with_capacity_in(total, alloc);
             let mut ends = IndexVec::compact(est_cells, alloc);
@@ -1060,14 +1143,8 @@ impl<'a> Answer<'a> {
     }
 }
 
-/// The first cell `reads` holds twice, if any (invariant 9: each cell once, at its first read).
-fn read_twice(reads: &[(CellId, ContentId)], alloc: SharedAlloc<'_>) -> Option<CellId> {
-    let mut ids: SVec<'_, CellId> = Vec::with_capacity_in(reads.len(), alloc);
-    for (id, _) in reads.iter() {
-        ids.push(*id);
-    }
-    ids.sort_unstable();
-    ids.windows(2).find(|pair| pair[0] == pair[1]).map(|pair| pair[0])
+fn repeated_name(names: &[Name]) -> Option<Name> {
+    names.iter().zip(names.iter().skip(1)).find_map(|(&a, &b)| (a == b).then_some(a))
 }
 
 /// Whether `row` holds exactly the result `done` (rule 21: two records under one name are equal
@@ -1075,8 +1152,8 @@ fn read_twice(reads: &[(CellId, ContentId)], alloc: SharedAlloc<'_>) -> Option<C
 fn same(row: &Row<'_>, done: &Done<'_>) -> bool {
     row.key == done.key
         && row.out == done.out
-        && row.defines[..] == done.defines[..]
-        && row.reads[..] == done.reads[..]
+        && row.defines.as_slice() == done.defines.as_slice()
+        && row.reads.as_slice() == done.reads.as_slice()
         && row.findings == done.findings
         && row.failed == done.failed
 }
@@ -1565,8 +1642,11 @@ impl<'a> ReaderBatch<'a> {
 /// including duplicate seeds, without searching the new plan per member.
 fn removed_members<'s>(old: &'s [Name], mut current: &'s [Name]) -> impl Iterator<Item = Name> + 's {
     old.iter().copied().filter(move |name| {
-        while current.first().is_some_and(|next| next < name) {
-            current = &current[1..];
+        while let Some((next, rest)) = current.split_first() {
+            if next >= name {
+                break;
+            }
+            current = rest;
         }
         current.first() != Some(name)
     })
@@ -1741,10 +1821,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let mut batch = ReaderBatch::new_in(alloc);
         if engine.plant == Plant::None {
             let mut retire_stack: SVec<'a, Name> = Vec::new_in(alloc);
-            let mut file_entries: SVec<'a, (Name, Option<crate::overlay::StandingKeys<'a>>, SVec<'a, Name>, usize)> =
+            let mut file_entries: SVec<'a, (Name, Option<crate::overlay::StandingKeys<'a>>, SVec<'a, Name>, &[Planned])> =
                 Vec::with_capacity_in(edit.files.len(), alloc);
-            for (file_idx, (file, plan)) in edit.files.iter().enumerate() {
-                let owed = owed_before.get(&NameKey(*file)).map_or(&[][..], |names| names.as_slice());
+            for (file, plan) in edit.files.iter() {
+                let owed: &[Name] = owed_before.get(&NameKey(*file)).map_or(&[], |names| names.as_slice());
                 if plan.is_empty() {
                     let old_names = engine.view.take_file(*file)?;
                     if !old_names.is_empty() {
@@ -1773,15 +1853,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     engine.view.unowe(name);
                     retire_stack.push(name);
                 }
-                file_entries.push((*file, old.standing, names, file_idx));
+                file_entries.push((*file, old.standing, names, *plan));
             }
             batch.detached = Some(Set::new(SetOpts { hasher: DigestState, alloc, capacity: None }));
             engine.retire_batch(retire_stack, None, Some((&mut batch, &cells)))?;
             // An owed cell retired above already visited the final reader set.
             // Publishing file membership below changes neither rows nor edges.
             cells.retain(|id| !engine.moved.contains_key(id));
-            for (file, standing, names, file_idx) in file_entries.into_iter() {
-                let Some((_, plan)) = edit.files.get(file_idx) else { continue };
+            for (file, standing, names, plan) in file_entries.into_iter() {
                 let standing_ref = standing.as_ref();
                 for planned in plan.iter() {
                     let key = tools.key(planned.name, &planned.source);
@@ -1804,7 +1883,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     names.push(planned.name);
                 }
                 names.sort_unstable();
-                let owed = owed_before.get(&NameKey(*file)).map_or(&[][..], |names| names.as_slice());
+                let owed: &[Name] = owed_before.get(&NameKey(*file)).map_or(&[], |names| names.as_slice());
                 for name in removed_members(&old.names, &names).chain(removed_members(owed, &names)) {
                     engine.view.unowe(name);
                     engine.report.retired = engine.report.retired.saturating_add(u32::from(engine.view.row(name)?.is_some()));
@@ -1940,7 +2019,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     self.merge_error = Some(error);
                     return Err(error);
                 }
-                *self.saved_files.entry(task.planned.file).or_insert(0) += 1;
+                let count = self.saved_files.entry(task.planned.file).or_insert(0);
+                *count = count.checked_add(1).ok_or(EngineError::OutOfTurn)?;
             }
             self.merge_error = None;
         }
@@ -2092,7 +2172,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 if phase.wave >= WAVE_CAP {
                     return Err(EngineError::WaveTooDeep { reader: name, read, wave: phase.wave });
                 }
-                self.pending.entry(Phase::new(phase.stage, phase.wave + 1)).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
+                self.pending.entry(Phase::new(phase.stage, phase.wave.saturating_add(1))).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
                 return Ok(Some(read.of));
             }
         }
@@ -2386,7 +2466,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// The names the last merge filed, its tasks then its made records: after its merge,
     /// the results a driver grows from ([`Engine::grow`]).
     pub fn merged(&self) -> &[Name] {
-        &self.entered[self.merged_from..]
+        self.entered.get(self.merged_from..).unwrap_or(&[])
     }
 
     /// Plans the tasks `by`'s result names (invariant 11): `by` was merged this request, and
@@ -2435,8 +2515,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             names.push(one.name);
         }
         names.sort_unstable();
-        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(EngineError::TwoValues { name: pair[0] });
+        if let Some(name) = repeated_name(&names) {
+            return Err(EngineError::TwoValues { name });
         }
         let old = self.view.take_file_members(by)?;
         self.merge_error = Some(EngineError::OutOfTurn);
@@ -2605,8 +2685,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             names.push(one.name);
         }
         names.sort_unstable();
-        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(EngineError::TwoValues { name: pair[0] });
+        if let Some(name) = repeated_name(&names) {
+            return Err(EngineError::TwoValues { name });
         }
         // As a changed file's plan at the request's start (`with_index_in`): what the last answer
         // planned of the file and this plan does not is retired.
@@ -2843,8 +2923,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         names.extend(buffers.iter().flat_map(|buffer| buffer.done.iter().map(|done| done.name)));
         names.sort_unstable();
         let Some(first) = names.first().copied() else { return Err(EngineError::OutOfTurn) };
-        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
-            return Err(EngineError::TwoValues { name: pair[0] });
+        if let Some(name) = repeated_name(&names) {
+            return Err(EngineError::TwoValues { name });
         }
         self.save_open()?;
         let saved = self.saved.get_mut(&phase).ok_or(EngineError::Unplanned { name: first })?;
@@ -2916,17 +2996,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         if !cell_masks.is_empty() {
             cell_masks.sort_unstable_by_key(|(id, _)| *id);
-            let mut write = 0usize;
-            for read in 0..cell_masks.len() {
-                let (id, bits) = cell_masks[read];
-                if write > 0 && cell_masks[write - 1].0 == id {
-                    cell_masks[write - 1].1 |= bits;
-                } else {
-                    cell_masks[write] = (id, bits);
-                    write += 1;
+            cell_masks.dedup_by(|next, kept| {
+                if next.0 != kept.0 {
+                    return false;
                 }
-            }
-            cell_masks.truncate(write);
+                kept.1 |= next.1;
+                true
+            });
         }
         done.sort_unstable_by_key(|d| d.name);
         made.sort_unstable_by_key(|m| m.planned.name);
@@ -2952,7 +3028,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             match (tasks.get(at), done.get(at)) {
                 (Some(task), Some(result)) if task.planned.name == result.name => {
                     // Reject ties before inspecting either worker's key or payload.
-                    if done.get(at + 1).is_some_and(|next| next.name == result.name) {
+                    if done.get(at.saturating_add(1)).is_some_and(|next| next.name == result.name) {
                         return Err(EngineError::TwoValues { name: result.name });
                     }
                     if result.key != task.key {
@@ -2973,10 +3049,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         }
         // Validate ties before a binary search can select an arbitrary maker.
-        if let Some(pair) = made.windows(2).find(|pair| {
-            pair[0].planned.name == pair[1].planned.name && !pair[0].same_record(&pair[1])
-        }) {
-            return Err(EngineError::TwoValues { name: pair[0].planned.name });
+        for (a, b) in made.iter().zip(made.iter().skip(1)) {
+            if a.planned.name == b.planned.name && !a.same_record(b) {
+                return Err(EngineError::TwoValues { name: a.planned.name });
+            }
         }
         if !made.is_empty() {
             self.audit_makers(&done, &made)?;
@@ -3006,7 +3082,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let name = one.planned.name;
             match tasks.binary_search_by_key(&name, |task| task.planned.name) {
                 Ok(at) => {
-                    if tasks[at].planned != one.planned || done[at] != one.done {
+                    if tasks.get(at).map(|task| task.planned) != Some(one.planned) || done.get(at) != Some(&one.done) {
                         return Err(EngineError::TwoValues { name });
                     }
                 }
@@ -3017,14 +3093,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     }) {
                         return Err(EngineError::TwoValues { name });
                     }
-                }
-            }
-        }
-        // Each result's read list: each cell once (invariant 9).
-        for result in done.iter().chain(kept.iter().map(|one| &one.done)) {
-            if cfg!(debug_assertions) {
-                if let Some(read) = read_twice(&result.reads, self.alloc) {
-                    return Err(EngineError::ReadTwice { name: result.name, read });
                 }
             }
         }
@@ -3040,7 +3108,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let result = done_iter.next().ok_or(EngineError::NoResult { name: task.planned.name })?;
             let name = task.planned.name;
             while owed.get(owed_at).is_some_and(|one| *one < name) {
-                owed_at += 1;
+                owed_at = owed_at.saturating_add(1);
             }
             // Owed only as its stage said (invariant 7): a name on the list. Anything else stands on
             // its key and its read list, as before owed rows existed; the engine never guesses one
@@ -3095,10 +3163,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         }
         for (id, digest) in changes.iter() {
-            let mask = if cell_masks.is_empty() {
-                None
-            } else {
-                cell_masks.binary_search_by_key(id, |(c, _)| *c).ok().map(|at| cell_masks[at].1)
+            let mask = match cell_masks.binary_search_by_key(id, |(c, _)| *c) {
+                Ok(at) => Some(cell_masks.get(at).ok_or(EngineError::OutOfTurn)?.1),
+                Err(_) => None,
             };
             self.move_cell_masked(*id, *digest, mask, phase)?;
         }
@@ -3144,13 +3211,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         for (reader, record) in claims {
             if previous != Some(reader) {
                 let reads = match done.binary_search_by_key(&reader, |result| result.name) {
-                    Ok(at) => &done[at].reads,
+                    Ok(at) => &done.get(at).ok_or(EngineError::Unplanned { name: reader })?.reads,
                     Err(_) => {
                         let at = made.binary_search_by_key(&reader, |other| other.planned.name)
                             .map_err(|_| EngineError::Unplanned { name: reader })?;
-                        &made[at].done.reads
+                        &made.get(at).ok_or(EngineError::Unplanned { name: reader })?.done.reads
                     }
                 };
+                if reads.len() > READS_CAP {
+                    return Err(EngineError::ReadsTooMany { name: reader, count: reads.len() });
+                }
                 owners.clear();
                 owners.extend(reads.iter().map(|(id, _)| id.of));
                 owners.sort_unstable();
@@ -3174,7 +3244,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             cells_moved,
             dur_ns: 0,
         });
-        let stage = &mut self.report.stages[planned.phase.stage.index()];
+        let [units, scripts, outlines, names, heads, bodies, lints] = &mut self.report.stages;
+        let stage = match planned.phase.stage {
+            Stage::Units => units,
+            Stage::Scripts => scripts,
+            Stage::Outlines => outlines,
+            Stage::Names => names,
+            Stage::Heads => heads,
+            Stage::Bodies => bodies,
+            Stage::Lints => lints,
+        };
         stage.entered = stage.entered.saturating_add(1);
         stage.identical = stage.identical.saturating_add(u32::from(identical));
     }
@@ -3210,7 +3289,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 // The planted bug: the reader is dropped, its row left on the old digest.
                 return Ok(());
             }
-            at = Phase::new(phase.stage, phase.wave + 1);
+            at = Phase::new(phase.stage, phase.wave.saturating_add(1));
         }
         let alloc = self.alloc;
         self.pending.entry(at).or_insert_with(|| BTreeSet::new_in(alloc)).insert(planned.name);
@@ -3312,7 +3391,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let is_woken = match effective_mask {
                 Some(_) => {
                     if woken.get(woken_at) == Some(reader) {
-                        woken_at += 1;
+                        woken_at = woken_at.saturating_add(1);
                         true
                     } else {
                         false
@@ -3339,10 +3418,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 (saw, Some((row, queued)))
             } else {
                 let (saw, compared) = self.view.saw_prepared(*reader, &saw_cell)?;
-                self.report.settle.compared += u64::from(compared);
+                self.report.settle.compared = self.report.settle.compared.saturating_add(u64::from(compared));
                 (saw, None)
             };
-            self.report.settle.saw_calls += 1;
+            self.report.settle.saw_calls = self.report.settle.saw_calls.saturating_add(1);
             match saw {
                 Some(true) => continue,
                 Some(false) => stale = stale.checked_add(1).ok_or(EngineError::StaleCount { cell: id })?,
@@ -3545,7 +3624,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// retain both their order and their digests. Only the detached old list is scratch.
     fn replace_reads(&mut self, reader: Name, old: &mut [CellId], reads: &[(CellId, ContentId)], order: &[u32]) -> Result<(), EngineError> {
         if old.is_empty() || reads.is_empty() || self.plant == Plant::RewriteAllMemberships {
-            self.index.reserve(old.len() + reads.len());
+            self.index.reserve(old.len().saturating_add(reads.len()));
             for &id in old.iter() {
                 self.unread(id, reader)?;
             }
@@ -3558,30 +3637,32 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Ok(());
         }
         crate::readers::canonicalize_in_place(old);
-        let (mut i, mut j) = (0, 0);
-        while i < old.len() && j < order.len() {
-            let now = reads[order[j] as usize].0;
-            match old[i].cmp(&now) {
+        let cell = |at: u32| read_at(reads, at).map(|&(id, _)| id).ok_or(ReaderIndexOverflow::MissingRank(at));
+        let mut old = old.iter().copied().peekable();
+        let mut new = order.iter().copied().peekable();
+        while let (Some(&before), Some(&at)) = (old.peek(), new.peek()) {
+            let now = cell(at)?;
+            match before.cmp(&now) {
                 core::cmp::Ordering::Less => {
-                    self.unread(old[i], reader)?;
-                    i += 1;
+                    self.unread(before, reader)?;
+                    let _ = old.next();
                 }
                 core::cmp::Ordering::Greater => {
                     self.index.try_write(now, reader, true)?;
-                    j += 1;
+                    let _ = new.next();
                 }
                 core::cmp::Ordering::Equal => {
-                    i += 1;
-                    j += 1;
+                    let _ = old.next();
+                    let _ = new.next();
                 }
             }
         }
-        self.index.reserve((old.len() - i) + (order.len() - j));
-        for &id in &old[i..] {
+        self.index.reserve(old.len().saturating_add(new.len()));
+        for id in old {
             self.unread(id, reader)?;
         }
-        for &at in &order[j..] {
-            self.index.try_write(reads[at as usize].0, reader, true)?;
+        for at in new {
+            self.index.try_write(cell(at)?, reader, true)?;
         }
         Ok(())
     }
@@ -3592,12 +3673,15 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     fn apply(&mut self, planned: Planned, mut done: Done<'a>, phase: Phase, inline: bool, moved: &mut SVec<'a, (CellId, Option<ContentId>)>) -> Result<bool, EngineError> {
         let name = planned.name;
         // The two-way diff below must see each selector exactly once in ascending order.
-        if !done.defines.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        if !done.defines.iter().zip(done.defines.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
             done.defines.sort_unstable_by_key(|&(cell, _)| cell);
-            if done.defines.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            if done.defines.iter().zip(done.defines.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
                 return Err(EngineError::TwoValues { name });
             }
         }
+        // Refuse excessive or duplicate reads before changing the row or its owed mark.
+        let alloc = self.alloc;
+        let by_cell = by_cell(name, &done.reads, alloc)?;
         let identical = self.view.row(name)?.is_some_and(|old| old.out == done.out);
         if done.failed {
             self.report.failed = self.report.failed.saturating_add(1);
@@ -3607,9 +3691,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         }
         self.view.unowe(name);
-        let alloc = self.alloc;
-        // Refused before anything is written: a list past the cap, or one holding a cell twice.
-        let by_cell = by_cell(name, &done.reads, alloc)?;
         let mut old = self.view.take_row(name)?;
         self.clear_bloom_skipped_for_reader(name);
         let old_reads = old.as_mut().map(|row| row.reads.as_mut_slice()).unwrap_or(&mut []);
@@ -3622,9 +3703,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let before = old.as_ref().map_or(empty, |old| old.defines.as_slice());
         let old_from_last = old.as_ref().is_some_and(|old| old.from_last);
         let absent_digest = CellDigest::of(&ABSENT);
-        let (mut i, mut j) = (0, 0);
-        while i < before.len() || j < done.defines.len() {
-            match (before.get(i), done.defines.get(j)) {
+        let mut previous = before.iter().peekable();
+        let mut current = done.defines.iter().peekable();
+        loop {
+            match (previous.peek().copied(), current.peek().copied()) {
                 (Some(b), Some(n)) if b.0 == n.0 => {
                     let id = CellId { of: name, cell: n.0 };
                     // When `old` came from `self.last` with a non-ABSENT digest, every cell in
@@ -3639,20 +3721,20 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     if changed {
                         changes.push((id, Some(n.1)));
                     }
-                    i += 1;
-                    j += 1;
+                    let _ = previous.next();
+                    let _ = current.next();
                 }
                 (Some(b), Some(n)) if b.0 < n.0 => {
                     changes.push((CellId { of: name, cell: b.0 }, None));
-                    i += 1;
+                    let _ = previous.next();
                 }
                 (Some(b), None) => {
                     changes.push((CellId { of: name, cell: b.0 }, None));
-                    i += 1;
+                    let _ = previous.next();
                 }
                 (Some(_) | None, Some(n)) => {
                     changes.push((CellId { of: name, cell: n.0 }, Some(n.1)));
-                    j += 1;
+                    let _ = current.next();
                 }
                 (None, None) => break,
             }
@@ -3730,8 +3812,8 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.view.forget_owed_cells();
             }
             let (saw_calls, compared) = self.view.take_cost();
-            self.report.settle.saw_calls += saw_calls;
-            self.report.settle.compared += compared;
+            self.report.settle.saw_calls = self.report.settle.saw_calls.saturating_add(saw_calls);
+            self.report.settle.compared = self.report.settle.compared.saturating_add(compared);
             self.report.settle.owed = owed_count;
             self.report.settle.settled = owed_count.saturating_sub(still_owed);
         } else if self.plant == Plant::None {
@@ -3777,8 +3859,8 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.view.settle(*id);
             }
             let (saw_calls, compared) = self.view.take_cost();
-            self.report.settle.saw_calls += saw_calls;
-            self.report.settle.compared += compared;
+            self.report.settle.saw_calls = self.report.settle.saw_calls.saturating_add(saw_calls);
+            self.report.settle.compared = self.report.settle.compared.saturating_add(compared);
             self.report.settle.owed = owed_count;
             self.report.settle.settled = settled_count;
         } else {
@@ -3799,8 +3881,8 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
             }
             let (saw_calls, compared) = self.view.take_cost();
-            self.report.settle.saw_calls += saw_calls;
-            self.report.settle.compared += compared;
+            self.report.settle.saw_calls = self.report.settle.saw_calls.saturating_add(saw_calls);
+            self.report.settle.compared = self.report.settle.compared.saturating_add(compared);
             self.report.settle.owed = u32::try_from(owed.len()).unwrap_or(u32::MAX);
             self.report.settle.settled = u32::try_from(settled.len()).unwrap_or(u32::MAX);
             for id in settled.iter() {
@@ -4215,7 +4297,7 @@ mod readers_csr_tests {
     fn readers_csr_widens_only_past_the_last_compact_end() {
         let alloc = blaze_own::testing::heap().shared();
         let mut ends = IndexVec::compact(2, alloc);
-        let last = u32::MAX as usize;
+        let last = usize::try_from(u32::MAX).expect("64-bit host");
         ends.push_end(last);
         assert!(matches!(&ends, IndexVec::U32(_)));
         ends.push_end(last + 1);
@@ -4233,7 +4315,7 @@ mod readers_csr_tests {
         // Step 1: cold apply_edits fast path (empty -> populated, with a no-op removal ignored).
         let mut cold_raw = Vec::new_in(alloc);
         for c in 0..8u32 {
-            let cid = cell(c, (c % 3) as u8);
+            let cid = cell(c, u8::try_from(c % 3).expect("remainder below 3"));
             for r in 0..6u32 {
                 if (c + r) % 2 == 0 {
                     cold_raw.push(((cid, reader(r)), true));

@@ -263,6 +263,10 @@ impl ChaseLevDeque {
     /// Allocates a fixed power-of-two ring of at least `min_capacity` slots (`>= 2`).
     pub fn try_with_capacity(min_capacity: usize) -> Result<Self, SchedError>
     using alloc: Alloc<'_> {
+        // A graph cannot contain more distinct actions than its u32 identifiers.
+        if u32::try_from(min_capacity).is_err() {
+            return Err(SchedError::InvalidDequeCapacity { requested: min_capacity });
+        }
         let Some(cap) = min_capacity.max(2).checked_next_power_of_two() else {
             return Err(SchedError::InvalidDequeCapacity { requested: min_capacity });
         };
@@ -292,8 +296,9 @@ impl ChaseLevDeque {
     }
 
     #[inline]
-    fn slot_index(&self, cursor: i64) -> usize {
-        usize::try_from(cursor & self.mask_i64).unwrap_or(0)
+    fn slot(&self, cursor: i64) -> Option<&AtomicU32> {
+        let Ok(index) = usize::try_from(cursor & self.mask_i64) else { return None };
+        self.slots.as_slice().get(index)
     }
 
     /// Owner-only LIFO push. Returns `Err(action)` if full or the next cursor would overflow.
@@ -310,12 +315,12 @@ impl ChaseLevDeque {
         let t = self.top.value.load(Ordering::Acquire);
         // Both cursors are nonnegative between owner calls. Never recycle a top value
         // while a suspended thief might still hold it. A run has at most u32::MAX pushes.
-        if b == i64::MAX || b - t >= self.cap_i64 {
+        let next = b.checked_add(1).ok_or(action)?;
+        if b.checked_sub(t).ok_or(action)? >= self.cap_i64 {
             return Err(action);
         }
-        let idx = self.slot_index(b);
-        self.slots[idx].store(action.0, Ordering::Relaxed);
-        self.bottom.value.store(b + 1, Ordering::Release);
+        self.slot(b).ok_or(action)?.store(action.0, Ordering::Relaxed);
+        self.bottom.value.store(next, Ordering::Release);
         Ok(())
     }
 
@@ -331,8 +336,10 @@ impl ChaseLevDeque {
         // 3. On single-element contention (`t == b`), `top.compare_exchange(SeqCst, Acquire)`
         //    arbitrates the unique winner, and `bottom` is unconditionally restored to `b + 1`
         //    (`== t + 1`) so the deque returns to the canonical empty state `top == bottom`.
-        // Only an empty pop at zero can reach -1. It restores zero without indexing.
-        let b = self.bottom.value.load(Ordering::Relaxed) - 1;
+        // Only an empty pop at zero can reach -1. It restores zero without loading a slot.
+        let bottom = self.bottom.value.load(Ordering::Relaxed);
+        let b = bottom.checked_sub(1)?;
+        let slot = self.slot(b)?;
         self.bottom.value.store(b, Ordering::Release);
         atomic::fence(Ordering::SeqCst);
         // An idle scan may see our temporary decrement hide the last item. If a thief
@@ -340,26 +347,25 @@ impl ChaseLevDeque {
         // the owner's subsequent deactivation publishes it to the scan's second read.
         let t = self.top.value.load(Ordering::Acquire);
         if t <= b {
-            let idx = self.slot_index(b);
-            let val = self.slots[idx].load(Ordering::Relaxed);
+            let val = slot.load(Ordering::Relaxed);
             if t == b {
                 let won = self
                     .top
                     .value
                     .compare_exchange(
                         t,
-                        t + 1,
+                        bottom,
                         Ordering::SeqCst,
                         Ordering::Acquire,
                     )
                     .is_ok();
-                self.bottom.value.store(b + 1, Ordering::Release);
+                self.bottom.value.store(bottom, Ordering::Release);
                 if won { Some(ActionId(val)) } else { None }
             } else {
                 Some(ActionId(val))
             }
         } else {
-            self.bottom.value.store(b + 1, Ordering::Release);
+            self.bottom.value.store(bottom, Ordering::Release);
             None
         }
     }
@@ -380,8 +386,8 @@ impl ChaseLevDeque {
         atomic::fence(Ordering::SeqCst);
         let b = self.bottom.value.load(Ordering::Acquire);
         if t < b {
-            let idx = self.slot_index(t);
-            let val = self.slots[idx].load(Ordering::Relaxed);
+            let Some(slot) = self.slot(t) else { return Steal::Empty };
+            let val = slot.load(Ordering::Relaxed);
             if self
                 .top
                 .value
@@ -409,10 +415,8 @@ impl ChaseLevDeque {
         let t = self.top.value.load(Ordering::Acquire);
         let b = self.bottom.value.load(Ordering::Acquire);
         if t < b {
-            let idx = self.slot_index(t);
-            let raw_id = self.slots[idx].load(Ordering::Relaxed);
-            let node_idx = usize::try_from(raw_id).ok()?;
-            nodes.get(node_idx).map(|n| n.weight_bytes)
+            let raw_id = self.slot(t)?.load(Ordering::Relaxed);
+            action_weight(nodes, ActionId(raw_id))
         } else {
             None
         }
@@ -481,14 +485,15 @@ impl GlobalInjector {
     }
 
     #[inline]
-    fn slot_index(&self, pos: u64) -> usize {
-        usize::try_from(pos & self.mask_u64).unwrap_or(0)
+    fn slot(&self, pos: u64) -> Option<&MpmcSlot> {
+        let Ok(index) = usize::try_from(pos & self.mask_u64) else { return None };
+        self.slots.as_slice().get(index)
     }
 
     fn try_push(&self, action: ActionId) -> Result<(), ActionId> {
         let mut pos = self.tail.value.load(Ordering::Relaxed);
         loop {
-            let slot = &self.slots[self.slot_index(pos)];
+            let slot = self.slot(pos).ok_or(action)?;
             let seq = slot.seq.load(Ordering::Acquire);
             match seq.cmp(&pos) {
                 core::cmp::Ordering::Equal => match self.tail.value.compare_exchange_weak(
@@ -515,7 +520,7 @@ impl GlobalInjector {
     fn try_pop(&self) -> Option<ActionId> {
         let mut pos = self.head.value.load(Ordering::Relaxed);
         loop {
-            let slot = &self.slots[self.slot_index(pos)];
+            let slot = self.slot(pos)?;
             let seq = slot.seq.load(Ordering::Acquire);
             let expected = pos.wrapping_add(1);
             match seq.cmp(&expected) {
@@ -544,7 +549,7 @@ impl GlobalInjector {
     #[inline]
     fn is_approx_empty(&self) -> bool {
         let pos = self.head.value.load(Ordering::Acquire);
-        let slot = &self.slots[self.slot_index(pos)];
+        let Some(slot) = self.slot(pos) else { return true };
         slot.seq.load(Ordering::Acquire) < pos.wrapping_add(1)
     }
 }
@@ -650,138 +655,59 @@ impl ActionGraphBuilder {
         raw_edges
             .as_mut_slice()
             .sort_unstable_by_key(|&(p, c)| (p.0, c.0));
-        let unique_edges = dedup_edges_in_place(&mut raw_edges);
-        let Ok(unique_edges_u32) = u32::try_from(unique_edges) else {
-            nodes.drop_with(alloc);
-            raw_edges.drop_with(alloc);
-            return Err(SchedError::TooManyEdges);
-        };
+        raw_edges.dedup();
+        let nodes = LinearGuard::new(nodes, |v: Vec<ActionNode>| v.drop_with(alloc));
+        let raw_edges = LinearGuard::new(raw_edges, |v: Vec<(ActionId, ActionId)>| v.drop_with(alloc));
+        let unique_edges = raw_edges.len();
+        let edge_count = u32::try_from(unique_edges).map_err(|_| SchedError::TooManyEdges)?;
 
-        // 3. Allocate CSR `offsets`, `edges`, and `initial_in_degree`.
-        let mut offsets = match Vec::try_with_capacity(node_count + 1) {
-            Ok(v) => v,
-            Err(_) => {
-                nodes.drop_with(alloc);
-                raw_edges.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
-            }
-        };
-        let mut edges = match Vec::try_with_capacity(unique_edges) {
-            Ok(v) => v,
-            Err(_) => {
-                nodes.drop_with(alloc);
-                raw_edges.drop_with(alloc);
-                offsets.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
-            }
-        };
-        let mut initial_in_degree = match Vec::try_with_capacity(node_count) {
-            Ok(v) => v,
-            Err(_) => {
-                nodes.drop_with(alloc);
-                raw_edges.drop_with(alloc);
-                offsets.drop_with(alloc);
-                edges.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
-            }
-        };
-
+        // 3. Emit one sorted row per producer, including producers without outgoing edges.
+        let offsets_cap = node_count.checked_add(1).ok_or(SchedError::TooManyNodes)?;
+        let offsets = Vec::try_with_capacity(offsets_cap).map_err(|_| SchedError::AllocFailed)?;
+        let mut offsets = LinearGuard::new(offsets, |v: Vec<u32>| v.drop_with(alloc));
+        let edges = Vec::try_with_capacity(unique_edges).map_err(|_| SchedError::AllocFailed)?;
+        let mut edges = LinearGuard::new(edges, |v: Vec<ActionId>| v.drop_with(alloc));
+        let degrees = Vec::try_with_capacity(node_count).map_err(|_| SchedError::AllocFailed)?;
+        let mut degrees = LinearGuard::new(degrees, |v: Vec<u32>| v.drop_with(alloc));
         for _ in 0..node_count {
-            if initial_in_degree.try_push(0u32).is_err() {
-                nodes.drop_with(alloc);
-                raw_edges.drop_with(alloc);
-                offsets.drop_with(alloc);
-                edges.drop_with(alloc);
-                initial_in_degree.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
-            }
+            degrees.try_push(0).map_err(|_| SchedError::AllocFailed)?;
         }
 
-        let mut cursor: usize = 0;
-        let raw_slice = raw_edges.as_slice();
-        for producer_idx in 0..node_count {
-            let Ok(start_u32) = u32::try_from(edges.len()) else {
-                nodes.drop_with(alloc);
-                raw_edges.drop_with(alloc);
-                offsets.drop_with(alloc);
-                edges.drop_with(alloc);
-                initial_in_degree.drop_with(alloc);
-                return Err(SchedError::TooManyEdges);
-            };
-            if offsets.try_push(start_u32).is_err() {
-                nodes.drop_with(alloc);
-                raw_edges.drop_with(alloc);
-                offsets.drop_with(alloc);
-                edges.drop_with(alloc);
-                initial_in_degree.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
-            }
-            let Ok(producer_u32) = u32::try_from(producer_idx) else {
-                nodes.drop_with(alloc);
-                raw_edges.drop_with(alloc);
-                offsets.drop_with(alloc);
-                edges.drop_with(alloc);
-                initial_in_degree.drop_with(alloc);
-                return Err(SchedError::TooManyNodes);
-            };
-            let slice_start = edges.len();
-            while cursor < raw_slice.len() && raw_slice[cursor].0.0 == producer_u32 {
-                let consumer = raw_slice[cursor].1;
-                let Ok(consumer_idx) = usize::try_from(consumer.0) else {
-                    nodes.drop_with(alloc);
-                    raw_edges.drop_with(alloc);
-                    offsets.drop_with(alloc);
-                    edges.drop_with(alloc);
-                    initial_in_degree.drop_with(alloc);
-                    return Err(SchedError::TooManyNodes);
-                };
-                initial_in_degree[consumer_idx] = initial_in_degree[consumer_idx].saturating_add(1);
-                if edges.try_push(consumer).is_err() {
-                    nodes.drop_with(alloc);
-                    raw_edges.drop_with(alloc);
-                    offsets.drop_with(alloc);
-                    edges.drop_with(alloc);
-                    initial_in_degree.drop_with(alloc);
-                    return Err(SchedError::AllocFailed);
+        let mut pending = raw_edges.as_slice();
+        for producer in nodes.as_slice() {
+            let start = edges.len();
+            let offset = u32::try_from(start).map_err(|_| SchedError::TooManyEdges)?;
+            offsets.try_push(offset).map_err(|_| SchedError::AllocFailed)?;
+            while let Some((&(id, consumer), rest)) = pending.split_first() {
+                if id != producer.id {
+                    break;
                 }
-                cursor += 1;
+                let idx = usize::try_from(consumer.0).map_err(|_| SchedError::TooManyNodes)?;
+                let degree = degrees.get_mut_at(idx).ok_or(SchedError::InvalidEndpoint {
+                    producer: id, consumer, node_count: node_count_u32,
+                })?;
+                *degree = degree.checked_add(1).ok_or(SchedError::TooManyEdges)?;
+                edges.try_push(consumer).map_err(|_| SchedError::AllocFailed)?;
+                pending = rest;
             }
-            // Order each producer's dependents ascending by `weight_bytes` so pushing them in
-            // order onto the local LIFO deque places the heaviest dependent on top!
-            let node_slice = nodes.as_slice();
-            edges.as_mut_slice()[slice_start..].sort_unstable_by_key(|&c| {
-                let w = usize::try_from(c.0)
-                    .ok()
-                    .and_then(|i| node_slice.get(i))
-                    .map_or(0, |n| n.weight_bytes);
-                (w, c.0)
-            });
+            // Push heaviest last so a local LIFO pop takes it first.
+            let row = edges.as_mut_slice().get_mut(start..).ok_or(SchedError::TooManyEdges)?;
+            row.sort_unstable_by_key(|&c| (action_weight(nodes.as_slice(), c), c.0));
         }
-        if offsets.try_push(unique_edges_u32).is_err() {
-            nodes.drop_with(alloc);
-            raw_edges.drop_with(alloc);
-            offsets.drop_with(alloc);
-            edges.drop_with(alloc);
-            initial_in_degree.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
+        if !pending.is_empty() {
+            return Err(SchedError::TooManyEdges);
         }
-        raw_edges.drop_with(alloc);
+        offsets.try_push(edge_count).map_err(|_| SchedError::AllocFailed)?;
+        drop(raw_edges);
 
         // 4. Prevent-by-construction acyclicity proof via O(V + E) Kahn's walk.
-        if let Err(err) = verify_acyclic(
-            node_count,
-            offsets.as_slice(),
-            edges.as_slice(),
-            initial_in_degree.as_slice(),
-        ) {
-            nodes.drop_with(alloc);
-            offsets.drop_with(alloc);
-            edges.drop_with(alloc);
-            initial_in_degree.drop_with(alloc);
-            return Err(err);
-        }
-
-        Ok(ActionGraph { nodes, offsets, edges, initial_in_degree })
+        verify_acyclic(node_count, offsets.as_slice(), edges.as_slice(), degrees.as_slice())?;
+        Ok(ActionGraph {
+            nodes: LinearGuard::dismiss(nodes),
+            offsets: LinearGuard::dismiss(offsets),
+            edges: LinearGuard::dismiss(edges),
+            initial_in_degree: LinearGuard::dismiss(degrees),
+        })
     }
 }
 
@@ -800,21 +726,19 @@ impl DropWith<Alloc<'_>> for ActionGraphBuilder {
     }
 }
 
-#[blaze::max_complexity(O(N))]
-fn dedup_edges_in_place(edges: &mut Vec<(ActionId, ActionId)>) -> usize {
-    let slice = edges.as_mut_slice();
-    if slice.is_empty() {
-        return 0;
-    }
-    let mut write: usize = 1;
-    for read in 1..slice.len() {
-        if slice[read] != slice[write - 1] {
-            slice[write] = slice[read];
-            write += 1;
-        }
-    }
-    edges.truncate(write);
-    write
+#[inline]
+fn action_weight(nodes: &[ActionNode], id: ActionId) -> Option<u32> {
+    let Ok(idx) = usize::try_from(id.0) else { return None };
+    nodes.get(idx).map(|node| node.weight_bytes)
+}
+
+#[inline]
+fn dependent_row<'a>(offsets: &[u32], edges: &'a [ActionId], id: ActionId) -> Option<&'a [ActionId]> {
+    let Ok(idx) = usize::try_from(id.0) else { return None };
+    let [start, end, ..] = offsets.get(idx..)? else { return None };
+    let Ok(start) = usize::try_from(*start) else { return None };
+    let Ok(end) = usize::try_from(*end) else { return None };
+    edges.get(start..end)
 }
 
 fn verify_acyclic(
@@ -824,66 +748,31 @@ fn verify_acyclic(
     initial_in_degree: &[u32],
 ) -> Result<(), SchedError>
 using alloc: Alloc<'_> {
-    let mut deg = Vec::try_from_slice(initial_in_degree).map_err(|_| SchedError::AllocFailed)?;
-    let mut queue = match Vec::try_with_capacity(node_count) {
-        Ok(q) => q,
-        Err(_) => {
-            deg.drop_with(alloc);
-            return Err(SchedError::AllocFailed);
-        }
-    };
+    let deg = Vec::try_from_slice(initial_in_degree).map_err(|_| SchedError::AllocFailed)?;
+    let mut deg = LinearGuard::new(deg, |v: Vec<u32>| v.drop_with(alloc));
+    let queue = Vec::try_with_capacity(node_count).map_err(|_| SchedError::AllocFailed)?;
+    let mut queue = LinearGuard::new(queue, |v: Vec<ActionId>| v.drop_with(alloc));
     for (idx, &d) in deg.as_slice().iter().enumerate() {
         if d == 0 {
-            let Ok(id_u32) = u32::try_from(idx) else {
-                deg.drop_with(alloc);
-                queue.drop_with(alloc);
-                return Err(SchedError::TooManyNodes);
-            };
-            if queue.try_push(id_u32).is_err() {
-                deg.drop_with(alloc);
-                queue.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
+            let id = u32::try_from(idx).map_err(|_| SchedError::TooManyNodes)?;
+            queue.try_push(ActionId(id)).map_err(|_| SchedError::AllocFailed)?;
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(&u) = queue.as_slice().get(visited) {
+        visited += 1;
+        let row = dependent_row(offsets, edges, u).ok_or(SchedError::TooManyEdges)?;
+        for &dep in row {
+            let idx = usize::try_from(dep.0).map_err(|_| SchedError::TooManyNodes)?;
+            let d = deg.get_mut_at(idx).ok_or(SchedError::TooManyNodes)?;
+            *d = d.checked_sub(1).ok_or(SchedError::TooManyEdges)?;
+            if *d == 0 {
+                queue.try_push(dep).map_err(|_| SchedError::AllocFailed)?;
             }
         }
     }
-    let mut head: usize = 0;
-    while head < queue.len() {
-        let u = queue[head];
-        head += 1;
-        let Ok(u_idx) = usize::try_from(u) else {
-            deg.drop_with(alloc);
-            queue.drop_with(alloc);
-            return Err(SchedError::TooManyNodes);
-        };
-        let Ok(start) = usize::try_from(offsets[u_idx]) else {
-            deg.drop_with(alloc);
-            queue.drop_with(alloc);
-            return Err(SchedError::TooManyEdges);
-        };
-        let Ok(end) = usize::try_from(offsets[u_idx + 1]) else {
-            deg.drop_with(alloc);
-            queue.drop_with(alloc);
-            return Err(SchedError::TooManyEdges);
-        };
-        for &dep in &edges[start..end] {
-            let Ok(v_idx) = usize::try_from(dep.0) else {
-                deg.drop_with(alloc);
-                queue.drop_with(alloc);
-                return Err(SchedError::TooManyNodes);
-            };
-            deg[v_idx] = deg[v_idx].saturating_sub(1);
-            if deg[v_idx] == 0 && queue.try_push(dep.0).is_err() {
-                deg.drop_with(alloc);
-                queue.drop_with(alloc);
-                return Err(SchedError::AllocFailed);
-            }
-        }
-    }
-    let visited = head;
-    deg.drop_with(alloc);
-    queue.drop_with(alloc);
     if visited < node_count {
-        let remaining_nodes = u32::try_from(node_count - visited).unwrap_or(u32::MAX);
+        let remaining_nodes = u32::try_from(node_count - visited).map_err(|_| SchedError::TooManyNodes)?;
         return Err(SchedError::CycleDetected { remaining_nodes });
     }
     Ok(())
@@ -937,19 +826,10 @@ impl ActionGraph {
     /// Outgoing dependent slice for `action`.
     #[inline]
     pub fn dependents_of(&self, action: ActionId) -> &[ActionId] {
-        let Ok(idx) = usize::try_from(action.0) else {
-            return &[];
-        };
-        if idx >= self.nodes.len() {
-            return &[];
+        match dependent_row(self.offsets(), self.edges(), action) {
+            Some(row) => row,
+            None => &[],
         }
-        let Ok(start) = usize::try_from(self.offsets[idx]) else {
-            return &[];
-        };
-        let Ok(end) = usize::try_from(self.offsets[idx + 1]) else {
-            return &[];
-        };
-        &self.edges.as_slice()[start..end]
     }
 }
 
@@ -988,8 +868,8 @@ impl WorkerDeltaSlab {
     /// Borrows the raw payload bytes for `slice` in O(1).
     #[inline]
     pub fn payload_slice(&self, slice: PayloadSlice) -> Option<&[u8]> {
-        let start = usize::try_from(slice.offset).ok()?;
-        let len = usize::try_from(slice.len).ok()?;
+        let Ok(start) = usize::try_from(slice.offset) else { return None };
+        let Ok(len) = usize::try_from(slice.len) else { return None };
         let end = start.checked_add(len)?;
         self.payload_bytes.as_slice().get(start..end)
     }
@@ -1008,7 +888,7 @@ impl DropWith<Alloc<'_>> for WorkerDeltaSlab {
 pub struct FinalizedDeltas {
     slabs: Vec<WorkerDeltaSlab>,
     slab_offsets: Vec<u32>,
-    total_entries: u32,
+    total_entries: usize,
 }
 
 impl FinalizedDeltas {
@@ -1017,7 +897,11 @@ impl FinalizedDeltas {
     pub fn finalize(slabs: Vec<WorkerDeltaSlab>) -> Result<Self, SchedError>
     using alloc: Alloc<'_> {
         let p = slabs.len();
-        let mut slab_offsets = match Vec::try_with_capacity(p + 1) {
+        let Some(capacity) = p.checked_add(1) else {
+            slabs.drop_with_alloc_elems(alloc);
+            return Err(SchedError::TooManyNodes);
+        };
+        let mut slab_offsets = match Vec::try_with_capacity(capacity) {
             Ok(v) => v,
             Err(_) => {
                 slabs.drop_with_alloc_elems(alloc);
@@ -1048,7 +932,12 @@ impl FinalizedDeltas {
             slab_offsets.drop_with(alloc);
             return Err(SchedError::AllocFailed);
         }
-        Ok(Self { slabs, slab_offsets, total_entries: total })
+        let Ok(total_entries) = usize::try_from(total) else {
+            slabs.drop_with_alloc_elems(alloc);
+            slab_offsets.drop_with(alloc);
+            return Err(SchedError::TooManyNodes);
+        };
+        Ok(Self { slabs, slab_offsets, total_entries })
     }
 
     /// Number of worker slabs merged (`== config.workers`).
@@ -1072,7 +961,7 @@ impl FinalizedDeltas {
     /// Total number of completed delta entries across all slabs.
     #[inline]
     pub fn total_entries(&self) -> usize {
-        usize::try_from(self.total_entries).unwrap_or(0)
+        self.total_entries
     }
 
     /// Zero-copy slice view iterator over each worker's `(entries, payload_bytes)`.
@@ -1087,8 +976,8 @@ impl FinalizedDeltas {
     /// Resolves a [`DeltaRef`] to its [`DeltaEntry`] in O(1).
     #[inline]
     pub fn entry_by_ref(&self, r: DeltaRef) -> Option<&DeltaEntry> {
-        let w = usize::try_from(r.worker_id).ok()?;
-        let i = usize::try_from(r.entry_index).ok()?;
+        let Ok(w) = usize::try_from(r.worker_id) else { return None };
+        let Ok(i) = usize::try_from(r.entry_index) else { return None };
         self.slabs.as_slice().get(w)?.entries.as_slice().get(i)
     }
 
@@ -1102,6 +991,7 @@ impl FinalizedDeltas {
     /// O(N) pass without sorting.
     pub fn build_action_index(&self, action_count: usize) -> Result<Vec<Option<DeltaRef>>, SchedError>
     using alloc: Alloc<'_> {
+        u32::try_from(action_count).map_err(|_| SchedError::TooManyNodes)?;
         let mut index = Vec::try_with_capacity(action_count).map_err(|_| SchedError::AllocFailed)?;
         for _ in 0..action_count {
             if index.try_push(None).is_err() {
@@ -1120,8 +1010,11 @@ impl FinalizedDeltas {
                     return Err(SchedError::TooManyNodes);
                 };
                 let action = entry.action;
-                let action_idx = usize::try_from(action.0).unwrap_or(usize::MAX);
-                let Some(slot) = index.as_mut_slice().get_mut(action_idx) else {
+                let Ok(action_idx) = usize::try_from(action.0) else {
+                    index.drop_with(alloc);
+                    return Err(SchedError::InvalidDelta { action, action_count });
+                };
+                let Some(slot) = index.get_mut_at(action_idx) else {
                     index.drop_with(alloc);
                     return Err(SchedError::InvalidDelta { action, action_count });
                 };
@@ -1431,7 +1324,7 @@ impl WorkerExit<'_> {
             let delta = (1u64 << 32) - 1;
             self.state.active_state.value.fetch_add(delta, Ordering::SeqCst).wrapping_add(delta)
         } else {
-            self.state.active_state.value.fetch_sub(1, Ordering::SeqCst) - 1
+            self.state.active_state.value.fetch_sub(1, Ordering::SeqCst).wrapping_sub(1)
         }
     }
 }
@@ -1694,14 +1587,15 @@ impl ActionScheduler {
 
         let exec_ctx = ExecCtx { graph, executor, clock, state, plant };
         let mut consecutive_misses: u64 = 0;
-        let stall_limit = cfg.max_idle_rounds.max(u64::try_from(p).unwrap_or(1).saturating_mul(4));
+        let workers = u64::try_from(p).map_err(|_| SchedError::TooManyNodes)?;
+        let stall_limit = cfg.max_idle_rounds.max(workers.saturating_mul(4));
 
         while !state.aborted.load(Ordering::Acquire)
             && state.remaining.value.load(Ordering::Acquire) > 0
         {
             let worker_id = picker.pick_worker(p) % p;
-            let slot = &mut slots.as_mut_slice()[worker_id];
-            let rng = &mut rngs.as_mut_slice()[worker_id];
+            let slot = slots.get_mut_at(worker_id).ok_or(SchedError::TooManyNodes)?;
+            let rng = rngs.get_mut_at(worker_id).ok_or(SchedError::TooManyNodes)?;
 
             match claim_next_action(worker_id, p, rng, state, nodes, slot) {
                 Some(action) => {
@@ -1726,7 +1620,8 @@ impl ActionScheduler {
                         for s in slots.as_slice() {
                             total_exec = total_exec.saturating_add(s.actions_executed);
                         }
-                        slots.as_mut_slice()[worker_id].error = Some(SchedError::Stalled {
+                        let stalled = slots.get_mut_at(worker_id).ok_or(SchedError::TooManyNodes)?;
+                        stalled.error = Some(SchedError::Stalled {
                             remaining: rem,
                             executed: total_exec,
                         });
@@ -1748,10 +1643,9 @@ impl ActionScheduler {
 fn init_rngs(p: usize, seed: u64) -> Result<Vec<u64>, SchedError>
 using alloc: Alloc<'_> {
     let mut v = Vec::try_with_capacity(p).map_err(|_| SchedError::AllocFailed)?;
-    for w in 0..p {
+    for w in (0u64..).take(p) {
         let s = splitmix64(
-            seed ^ u64::try_from(w)
-                .unwrap_or(0)
+            seed ^ w
                 .wrapping_add(1)
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15),
         );
@@ -1767,7 +1661,7 @@ fn empty_run_output(workers: usize, wall_ns: u64) -> Result<RunOutput, SchedErro
 using alloc: Alloc<'_> {
     // Empty graphs bypass init_run_state. Reject unrepresentable worker counts
     // before reserving or touching a slab for each worker.
-    if workers >= u32::MAX as usize {
+    if u32::try_from(workers).map_err(|_| SchedError::TooManyNodes)? == u32::MAX {
         return Err(SchedError::TooManyNodes);
     }
     let mut slabs = Vec::try_with_capacity(workers).map_err(|_| SchedError::AllocFailed)?;
@@ -1804,7 +1698,7 @@ fn init_run_state(
 ) -> Result<(SharedState, Vec<WorkerSlot>), SchedError>
 using alloc: Alloc<'_> {
     let p = cfg.workers;
-    if p >= u32::MAX as usize {
+    if u32::try_from(p).map_err(|_| SchedError::TooManyNodes)? == u32::MAX {
         return Err(SchedError::TooManyNodes);
     }
     let n = graph.len();
@@ -1814,10 +1708,13 @@ using alloc: Alloc<'_> {
 
     let deque_cap = if cfg.deque_capacity == 0 {
         n.clamp(DEFAULT_MIN_DEQUE_CAPACITY, DEFAULT_MAX_DEQUE_CAPACITY)
-    } else if cfg.deque_capacity < 2 {
+    } else if cfg.deque_capacity < 2 || u32::try_from(cfg.deque_capacity).is_err()
+        || cfg.deque_capacity.checked_next_power_of_two().is_none()
+    {
         return Err(SchedError::InvalidDequeCapacity { requested: cfg.deque_capacity });
     } else {
-        cfg.deque_capacity
+        // At most n actions can coexist in a queue, even with maximal fan-out.
+        cfg.deque_capacity.min(n.max(2))
     };
 
     let mut deques = Vec::try_with_capacity(p).map_err(|_| SchedError::AllocFailed)?;
@@ -1896,32 +1793,19 @@ using alloc: Alloc<'_> {
 
     let nodes = graph.nodes();
     roots.as_mut_slice().sort_unstable_by(|&a, &b| {
-        let wa = usize::try_from(a.0)
-            .ok()
-            .and_then(|i| nodes.get(i))
-            .map_or(0, |node| node.weight_bytes);
-        let wb = usize::try_from(b.0)
-            .ok()
-            .and_then(|i| nodes.get(i))
-            .map_or(0, |node| node.weight_bytes);
+        let wa = action_weight(nodes, a);
+        let wb = action_weight(nodes, b);
         wb.cmp(&wa).then_with(|| a.0.cmp(&b.0))
     });
 
     let top_p = roots.len().min(p);
-    // Push remaining roots (`top_p..`) in descending weight order round-robin so FIFO top stays heavy.
-    for (offset, &root) in roots.as_slice()[top_p..].iter().enumerate() {
-        let target_w = offset % p;
-        if deques[target_w].push(root).or_else(|id| global.try_push(id)).is_err() {
-            roots.drop_with(alloc);
-            deques.drop_with_alloc_elems(alloc);
-            global.drop_with(alloc);
-            in_degree.drop_with(alloc);
-            return Err(SchedError::TooManyNodes);
-        }
-    }
-    // Push top-`p` heaviest roots LAST onto each worker's LIFO end so each worker pops one first.
-    for (w, &root) in roots.as_slice()[..top_p].iter().enumerate() {
-        if deques[w].push(root).or_else(|id| global.try_push(id)).is_err() {
+    // Round-robin overflow roots, then give each worker its heaviest LIFO root last.
+    let queues = deques.as_slice();
+    let ordered = roots.as_slice();
+    let overflow = ordered.iter().skip(top_p).zip(queues.iter().cycle());
+    let heaviest = ordered.iter().take(top_p).zip(queues.iter());
+    for (&root, deque) in overflow.chain(heaviest) {
+        if deque.push(root).or_else(|id| global.try_push(id)).is_err() {
             roots.drop_with(alloc);
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
@@ -2002,7 +1886,7 @@ fn claim_next_action(
     slot: &mut WorkerSlot,
 ) -> Option<ActionId> {
     // 1. Hot path: pop own local LIFO deque (L1/L2 cache-warm producer -> consumer locality).
-    if let Some(action) = state.deques[worker_id].pop() {
+    if let Some(action) = state.deques.as_slice().get(worker_id)?.pop() {
         slot.local_lifo_hits = slot.local_lifo_hits.saturating_add(1);
         return Some(action);
     }
@@ -2037,12 +1921,12 @@ fn try_steal_heaviest_first(
     nodes: &[ActionNode],
     failed_steals: &mut u64,
 ) -> Option<ActionId> {
-    let others = p - 1;
-    let first_victim = pick_other_worker(worker_id, p, rng);
+    let others = p.checked_sub(1)?;
+    let first_victim = pick_other_worker(worker_id, p, rng)?;
     let best_victim = if others >= 2 {
-        let second_victim = pick_other_worker(worker_id, p, rng);
-        let w1 = deques[first_victim].peek_top_weight(nodes);
-        let w2 = deques[second_victim].peek_top_weight(nodes);
+        let second_victim = pick_other_worker(worker_id, p, rng)?;
+        let w1 = deques.get(first_victim)?.peek_top_weight(nodes);
+        let w2 = deques.get(second_victim)?.peek_top_weight(nodes);
         // Option orders an empty deque below every weight, including zero.
         if w2 > w1 {
             second_victim
@@ -2056,12 +1940,13 @@ fn try_steal_heaviest_first(
     // Probe the heaviest choice first, then sweep remaining peers cyclically without repeating.
     let mut victim = best_victim;
     for _ in 0..others {
-        match deques[victim].steal() {
+        let deque = deques.get(victim)?;
+        match deque.steal() {
             Steal::Success(action) => return Some(action),
             Steal::Retry => {
                 *failed_steals = failed_steals.saturating_add(1);
                 // Immediate retry on contended non-empty victim once before moving on.
-                match deques[victim].steal() {
+                match deque.steal() {
                     Steal::Success(action) => return Some(action),
                     Steal::Retry | Steal::Empty => {
                         *failed_steals = failed_steals.saturating_add(1);
@@ -2081,15 +1966,15 @@ fn try_steal_heaviest_first(
 }
 
 #[inline]
-fn pick_other_worker(worker_id: usize, p: usize, rng: &mut u64) -> usize {
+fn pick_other_worker(worker_id: usize, p: usize, rng: &mut u64) -> Option<usize> {
     *rng = splitmix64(*rng);
-    let span = u64::try_from(p - 1).unwrap_or(1);
-    let pick = usize::try_from(*rng % span).unwrap_or(0);
-    if pick >= worker_id { pick + 1 } else { pick }
+    let Ok(span) = u64::try_from(p.checked_sub(1)?) else { return None };
+    let Ok(pick) = usize::try_from(rng.checked_rem(span)?) else { return None };
+    if pick >= worker_id { pick.checked_add(1) } else { Some(pick) }
 }
 
 fn push_local_or_global(worker_id: usize, action: ActionId, state: &SharedState) -> Result<(), SchedError> {
-    state.deques[worker_id].push(action)
+    state.deques.as_slice().get(worker_id).ok_or(SchedError::TooManyNodes)?.push(action)
         .or_else(|id| state.global.try_push(id))
         .map_err(|_| SchedError::TooManyNodes)
 }
@@ -2161,7 +2046,15 @@ where
         };
         // MEMORY ORDERING: AcqRel ensures all producer delta writes happen-before the sole
         // worker observing `prev == 1` (transition 1 -> 0) pushes `dep` onto its LIFO deque.
-        let prev = ctx.state.in_degree[dep_idx].fetch_sub(1, Ordering::AcqRel);
+        let degree = ctx.state.in_degree.as_slice().get(dep_idx).ok_or(SchedError::TooManyNodes)?;
+        let prev = if ctx.plant.has(SchedPlant::DuplicateClaim) {
+            // A repeated producer can visit a dependent that already reached zero.
+            match degree.fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1)) {
+                Ok(d) | Err(d) => d,
+            }
+        } else {
+            degree.fetch_sub(1, Ordering::AcqRel)
+        };
         if prev == 1 {
             if ctx.plant.has(SchedPlant::LostWake)
                 && !ctx.state.planted_once.swap(true, Ordering::AcqRel)
@@ -2203,7 +2096,8 @@ fn has_work_o1_probe(
     rng: &mut u64,
     state: &SharedState,
 ) -> bool {
-    if !state.deques[worker_id].is_approx_empty() || !state.global.is_approx_empty() {
+    let busy = |id: usize| state.deques.as_slice().get(id).map_or(false, |q| !q.is_approx_empty());
+    if busy(worker_id) || !state.global.is_approx_empty() {
         return true;
     }
     if p > 1 {
@@ -2212,11 +2106,11 @@ fn has_work_o1_probe(
             peer = (peer + 1) % p;
         }
         *probe_cursor = (peer + 1) % p;
-        if !state.deques[peer].is_approx_empty() {
+        if busy(peer) {
             return true;
         }
-        let rand_peer = pick_other_worker(worker_id, p, rng);
-        if rand_peer != peer && !state.deques[rand_peer].is_approx_empty() {
+        let Some(rand_peer) = pick_other_worker(worker_id, p, rng) else { return false };
+        if rand_peer != peer && busy(rand_peer) {
             return true;
         }
     }
@@ -2330,8 +2224,9 @@ fn splitmix64(mut x: u64) -> u64 {
 #[inline]
 fn u64_to_f64(v: u64) -> f64 {
     const TWO_POW_32: f64 = 4_294_967_296.0;
-    let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
-    let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(u32::MAX);
+    let [a, b, c, d, e, f, g, h] = v.to_le_bytes();
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    let lo = u32::from_le_bytes([a, b, c, d]);
     f64::from(hi) * TWO_POW_32 + f64::from(lo)
 }
 

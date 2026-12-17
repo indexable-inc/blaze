@@ -152,9 +152,20 @@ impl ViewPlan for Full {
     const NAME: &'static str = "full";
 
     fn view_of(holders: &[ViewKey], at: usize) -> UnitView {
-        // Validate the holder even at rank zero. An empty plan has no base.
-        let holder = holders[at];
-        if at == 0 { UnitView::Base } else { UnitView::At(holder) }
+        match holders.get(at) {
+            Some(_) if at == 0 => UnitView::Base,
+            Some(&holder) => UnitView::At(holder),
+            None => {
+                // No producer writes rows in this domain. Lookup will report a
+                // missing row, even for rank zero in an empty plan.
+                let mut h = Hasher::new("blaze-drive missing holder 1");
+                h.update(&crate::key::count_bytes(at));
+                for holder in holders {
+                    h.id(&holder.0);
+                }
+                UnitView::At(ViewKey(h.finish()))
+            }
+        }
     }
 }
 

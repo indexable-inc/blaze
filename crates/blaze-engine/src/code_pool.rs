@@ -139,6 +139,9 @@ pub enum Wait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     NoWorkers,
+    Capacity(&'static str),
+    InvalidRow(usize),
+    TicketExhausted,
     UnknownChild(Child),
     ExitedChild(Child),
     ChildAlreadyLive(Child),
@@ -154,6 +157,9 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Capacity(what) => write!(f, "Code pool capacity exceeded for {what}"),
+            Self::InvalidRow(id) => write!(f, "inconsistent Code pool row {id}"),
+            Self::TicketExhausted => f.write_str("Code pool enqueue ticket exhausted"),
             Self::NoWorkers => f.write_str("the Code pool requires at least one worker"),
             Self::UnknownChild(child) => write!(f, "child {} is outside this Code pool", child.0),
             Self::ExitedChild(child) => write!(f, "child {} has already exited", child.0),
@@ -280,7 +286,14 @@ impl<'a> CodePool<'a> {
             return Err(Error::NoWorkers);
         }
         let a = opts.alloc;
-        let mut children = SVec::with_capacity_in(opts.children, a);
+        let mut children = SVec::new_in(a);
+        let mut workers = SVec::new_in(a);
+        let mut worker_affinity = SVec::new_in(a);
+        children.try_reserve_exact(opts.children).map_err(|_| Error::Capacity("children"))?;
+        workers.try_reserve_exact(opts.workers).map_err(|_| Error::Capacity("workers"))?;
+        worker_affinity.try_reserve_exact(opts.workers).map_err(|_| Error::Capacity("affinity"))?;
+        workers.resize(opts.workers, WorkerState::Unavailable { warm: false });
+        worker_affinity.resize(opts.workers, [None; WORKER_AFFINITY_SLOTS]);
         children.resize_with(opts.children, || ChildState { slots: SMap::new_in(a), pending: VecDeque::new_in(a) });
         let mut live = SSet::new_in(a);
         for i in 0..opts.children {
@@ -289,8 +302,7 @@ impl<'a> CodePool<'a> {
         Ok(Self {
             opts, index: Table::new_in(a), rows: SVec::new_in(a), children,
             live, waiting: SSet::new_in(a), outstanding: SSet::new_in(a),
-            workers: SVec::from_elem_in(WorkerState::Unavailable { warm: false }, opts.workers, a),
-            worker_affinity: SVec::from_elem_in([None; WORKER_AFFINITY_SLOTS], opts.workers, a),
+            workers, worker_affinity,
             idle: VecDeque::new_in(a),
             queue: SSet::new_in(a), next_ticket: 0, frontier: SSet::new_in(a),
             background: 0, demands: 0, spec_claims: 0,
@@ -302,7 +314,7 @@ impl<'a> CodePool<'a> {
     /// The first child's head demand names the critical wait. With no waiter, outstanding
     /// operations still need draining, including builds whose last interested child has exited.
     pub fn next_wait(&self) -> Option<(Wait, Time)> {
-        let waiting = self.waiting.first().and_then(|child| self.children[child.0].pending.front()).and_then(|(id, _)| self.row_wait(*id))
+        let waiting = self.waiting.first().and_then(|child| self.children.get(child.0)?.pending.front()).and_then(|(id, _)| self.row_wait(*id))
             .or_else(|| self.frontier.first().and_then(|&id| self.row_wait(id)))
             .or_else(|| self.live.first().copied().map(Wait::Child))
             .or_else(|| self.outstanding.first().and_then(|&id| self.row_wait(id)))?;
@@ -310,7 +322,7 @@ impl<'a> CodePool<'a> {
     }
 
     fn row_wait(&self, id: RowId) -> Option<Wait> {
-        let row = &self.rows[id];
+        let row = self.rows.get(id)?;
         let key = row.key;
         Some(match row.state {
             State::Lookup => Wait::Lookup(key),
@@ -327,19 +339,22 @@ impl<'a> CodePool<'a> {
 
     /// The relay must leave a ready row in place until its last pending delivery.
     fn can_evict(&self, id: RowId) -> bool {
-        matches!(self.rows[id].state, State::Ready { .. })
-            && !self.rows[id].callers.iter().any(|c| self.children[c.0].pending.iter().any(|&(row, _)| row == id))
+        let Some(row) = self.rows.get(id) else { return false };
+        matches!(row.state, State::Ready { .. }) && row.callers.iter().all(|c| {
+            self.children.get(c.0).is_some_and(|child| !child.pending.iter().any(|&(row, _)| row == id))
+        })
     }
 
     /// Commit the relay's eviction after it has taken the matching queue slot.
     fn evict_ready(&mut self, id: RowId) -> Option<()> {
-        let key = self.rows[id].key;
+        let row = self.rows.get_mut(id)?;
+        let key = row.key;
         let removed = self.index.remove(&Probe { key, seed: self.opts.hash_seed });
         if removed != Some(id) {
             return None;
         }
-        self.rows[id].callers.clear();
-        self.rows[id].state = State::Dormant(None);
+        row.callers.clear();
+        row.state = State::Dormant(None);
         Some(())
     }
 
@@ -399,12 +414,12 @@ impl<'a> CodePool<'a> {
                 Some(WorkerState::Busy { .. } | WorkerState::Free) | None => return Err(Error::WorkerNotAvailable(worker)),
             },
             Event::Looked { key, result } => {
-                let id = self.find(key).filter(|&id| self.rows[id].state == State::Lookup)
+                let id = self.find(key).filter(|&id| self.rows.get(id).is_some_and(|r| r.state == State::Lookup))
                     .ok_or(Error::UnexpectedLookup(key))?;
                 match result {
                     Ok(Some(record)) => self.record(id, record, Source::Hit, out)?,
-                    Ok(None) => self.queue_miss(id),
-                    Err(cause) => self.settle(id, State::Refused(cause), out),
+                    Ok(None) => self.queue_miss(id)?,
+                    Err(cause) => self.settle(id, State::Refused(cause), out)?,
                 }
             }
             Event::Direct { key, worker, callees } => {
@@ -415,43 +430,44 @@ impl<'a> CodePool<'a> {
                 let (id, speculative) = self.owner(worker, key)?;
                 match result {
                     Finished::Made(record) => self.record(id, record, Source::Made, out)?,
-                    Finished::Refused(cause) => self.settle(id, State::Refused(cause), out),
+                    Finished::Refused(cause) => self.settle(id, State::Refused(cause), out)?,
                     Finished::Need(producer) => {
-                        if self.rows[id].demanded || !self.rows[id].sponsors.is_empty() {
-                            self.await_producer(id, producer, out);
+                        let row = self.rows.get(id).ok_or(Error::InvalidRow(id))?;
+                        if row.demanded || !row.sponsors.is_empty() {
+                            self.await_producer(id, producer, out)?;
                         } else {
-                            self.rows[id].state = State::Dormant(Some(producer));
+                            self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.state = State::Dormant(Some(producer));
                             self.frontier.remove(&id);
                             out.push(Action::Cancel(key));
                         }
                     }
                 }
-                self.workers[worker.0] = WorkerState::Unavailable { warm: true };
-                self.background -= usize::from(speculative);
+                *self.workers.get_mut(worker.0).ok_or(Error::WorkerNotAvailable(worker))? = WorkerState::Unavailable { warm: true };
+                self.background = self.background.checked_sub(usize::from(speculative)).ok_or(Error::InvalidRow(id))?;
             }
             Event::Produced { key, producer, result } => {
-                let id = self.find(key).filter(|&id| self.rows[id].state == State::WaitingForProducer(producer))
+                let id = self.find(key).filter(|&id| self.rows.get(id).is_some_and(|r| r.state == State::WaitingForProducer(producer)))
                     .ok_or(Error::UnexpectedProducer { key, producer })?;
                 match result {
-                    Ok(()) => self.queue_miss(id),
-                    Err(diagnostic) => self.settle(id, State::Refused(Cause::Producer { producer, diagnostic }), out),
+                    Ok(()) => self.queue_miss(id)?,
+                    Err(diagnostic) => self.settle(id, State::Refused(Cause::Producer { producer, diagnostic }), out)?,
                 }
             }
             Event::Tick => {}
         }
-        self.dispatch(out);
+        self.dispatch(out)?;
         Ok(())
     }
 
     fn owner(&self, worker: Worker, key: CodeKey) -> Result<(RowId, bool), Error> {
         match self.workers.get(worker.0).copied() {
-            Some(WorkerState::Busy { row, speculative }) if self.rows[row].key == key => Ok((row, speculative)),
+            Some(WorkerState::Busy { row, speculative }) if self.rows.get(row).is_some_and(|r| r.key == key) => Ok((row, speculative)),
             Some(WorkerState::Busy { .. } | WorkerState::Free | WorkerState::Unavailable { .. }) | None => Err(Error::NotOwner { key, worker }),
         }
     }
 
     fn check_demand_limit(&self, child: Child, key: CodeKey) -> Result<(), Error> {
-        if self.demands == self.opts.demands {
+        if self.demands >= self.opts.demands {
             return Err(Error::DemandLimit { child, key, limit: self.opts.demands });
         }
         Ok(())
@@ -462,14 +478,14 @@ impl<'a> CodePool<'a> {
         self.check_demand_limit(child, key)?;
         self.demands += 1;
         let id = self.find(key).unwrap_or_else(|| self.claim(key, out));
-        let state = &mut self.children[child.0];
+        let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
         let next = Slot(state.slots.len());
         let slot = *state.slots.entry(key).or_insert(next);
         if state.pending.is_empty() {
             self.waiting.insert(child);
         }
         state.pending.push_back((id, Demand { child, thread, key, slot }));
-        let row = &mut self.rows[id];
+        let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
         if row.affinity.is_none() {
             row.affinity = Some(affinity);
         }
@@ -482,28 +498,28 @@ impl<'a> CodePool<'a> {
             }
             if let State::Queued(ticket) = row.state {
                 self.queue.remove(&(true, ticket, id));
-                self.queue_miss(id);
+                self.queue_miss(id)?;
             }
         }
         #[cfg(test)]
-        if self.plant == Plant::DoubleOwner && matches!(self.rows[id].state, State::Building(_)) {
-            self.queue_miss(id);
+        if self.plant == Plant::DoubleOwner && matches!(self.rows.get(id).ok_or(Error::InvalidRow(id))?.state, State::Building(_)) {
+            self.queue_miss(id)?;
         }
-        if self.rows[id].callers.insert(child) {
-            self.resume(id, out);
-            self.expand(id, child, out);
+        if self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.callers.insert(child) {
+            self.resume(id, out)?;
+            self.expand(id, child, out)?;
         }
-        if self.rows[id].state.outcome().is_some() {
-            self.deliver(id, Some(child), out);
+        if self.rows.get(id).ok_or(Error::InvalidRow(id))?.state.outcome().is_some() {
+            self.deliver(id, Some(child), out)?;
         }
         Ok(())
     }
 
     fn edges(&mut self, id: RowId, direct: &[CodeKey], out: &mut SVec<'_, Action>) -> Result<(), Error> {
-        if direct.windows(2).any(|pair| pair[0] > pair[1]) {
-            return Err(Error::UnsortedDirect(self.rows[id].key));
+        if direct.iter().zip(direct.iter().skip(1)).any(|(a, b)| a > b) {
+            return Err(Error::UnsortedDirect(self.rows.get(id).ok_or(Error::InvalidRow(id))?.key));
         }
-        let row = &mut self.rows[id];
+        let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
         row.direct.clear();
         if self.opts.workers > 1 {
             for &callee in direct {
@@ -516,18 +532,16 @@ impl<'a> CodePool<'a> {
             }
         }
         let callers = core::mem::replace(&mut row.callers, SSet::new_in(self.opts.alloc));
-        for &child in callers.iter() {
-            self.expand(id, child, out);
-        }
-        self.rows[id].callers = callers;
-        Ok(())
+        let expanded = callers.iter().try_for_each(|&child| self.expand(id, child, out));
+        self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.callers = callers;
+        expanded
     }
 
-    fn expand(&mut self, caller: RowId, child: Child, out: &mut SVec<'_, Action>) {
-        for i in 0..self.rows[caller].direct.len() {
-            let key = self.rows[caller].direct[i];
+    fn expand(&mut self, caller: RowId, child: Child, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+        for i in 0..self.rows.get(caller).ok_or(Error::InvalidRow(caller))?.direct.len() {
+            let key = *self.rows.get(caller).ok_or(Error::InvalidRow(caller))?.direct.get(i).ok_or(Error::InvalidRow(caller))?;
             let known = self.find(key);
-            if known.is_some_and(|id| self.rows[id].demanded || self.rows[id].state.outcome().is_some()) {
+            if known.and_then(|id| self.rows.get(id)).is_some_and(|row| row.demanded || row.state.outcome().is_some()) {
                 continue;
             }
             if !known.is_some_and(|id| self.frontier.contains(&id)) && self.frontier.len() == self.opts.frontier {
@@ -542,34 +556,38 @@ impl<'a> CodePool<'a> {
                 None => continue,
             };
             self.frontier.insert(id);
-            let row = &mut self.rows[id];
+            let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
             row.sponsors.insert(child);
             #[cfg(test)]
             if self.plant == Plant::EnterHint {
                 row.demanded = true;
             }
-            self.resume(id, out);
+            self.resume(id, out)?;
         }
+        Ok(())
     }
 
-    fn resume(&mut self, id: RowId, out: &mut SVec<'_, Action>) {
-        match self.rows[id].state {
-            State::Dormant(Some(producer)) => self.await_producer(id, producer, out),
-            State::Dormant(None) => self.queue_miss(id),
+    fn resume(&mut self, id: RowId, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+        match self.rows.get(id).ok_or(Error::InvalidRow(id))?.state {
+            State::Dormant(Some(producer)) => self.await_producer(id, producer, out)?,
+            State::Dormant(None) => self.queue_miss(id)?,
             State::Lookup | State::Queued(_) | State::Building(_) | State::WaitingForProducer(_) | State::Ready { .. } | State::Refused(_) => {}
         }
+        Ok(())
     }
 
-    fn await_producer(&mut self, id: RowId, producer: Producer, out: &mut SVec<'_, Action>) {
-        self.rows[id].state = State::WaitingForProducer(producer);
-        out.push(Action::AwaitProducer { key: self.rows[id].key, producer });
+    fn await_producer(&mut self, id: RowId, producer: Producer, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+        let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
+        row.state = State::WaitingForProducer(producer);
+        out.push(Action::AwaitProducer { key: row.key, producer });
+        Ok(())
     }
 
-    fn queue_miss(&mut self, id: RowId) {
-        let row = &mut self.rows[id];
+    fn queue_miss(&mut self, id: RowId) -> Result<(), Error> {
+        let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
         if row.demanded || !row.sponsors.is_empty() {
             let ticket = self.next_ticket;
-            self.next_ticket = ticket.checked_add(1).expect("code pool enqueue ticket exhausted");
+            self.next_ticket = ticket.checked_add(1).ok_or(Error::TicketExhausted)?;
             row.state = State::Queued(ticket);
             row.affinity_skips = 0;
             self.queue.insert((!row.demanded, ticket, id));
@@ -577,19 +595,22 @@ impl<'a> CodePool<'a> {
             row.state = State::Dormant(None);
             self.frontier.remove(&id);
         }
+        Ok(())
     }
 
-    fn settle(&mut self, id: RowId, state: State, out: &mut SVec<'_, Action>) {
-        self.rows[id].state = state;
-        self.rows[id].sponsors.clear();
+    fn settle(&mut self, id: RowId, state: State, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+        let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
+        row.state = state;
+        row.sponsors.clear();
         self.frontier.remove(&id);
         self.outstanding.remove(&id);
-        self.deliver(id, None, out);
+        self.deliver(id, None, out)?;
+        Ok(())
     }
 
     fn record(&mut self, id: RowId, record: Record<'_>, source: Source, out: &mut SVec<'_, Action>) -> Result<(), Error> {
         self.edges(id, record.direct, out)?;
-        self.settle(id, State::Ready { record: record.identity, source }, out);
+        self.settle(id, State::Ready { record: record.identity, source }, out)?;
         Ok(())
     }
 
@@ -637,7 +658,7 @@ impl<'a> CodePool<'a> {
         self.idle.pop_front()
     }
 
-    fn dispatch(&mut self, out: &mut SVec<'_, Action>) {
+    fn dispatch(&mut self, out: &mut SVec<'_, Action>) -> Result<(), Error> {
         while let Some(&first) = self.queue.first() {
             let (speculative, _, head_id) = first;
             if speculative && self.background >= self.opts.workers - 1 {
@@ -647,7 +668,7 @@ impl<'a> CodePool<'a> {
                 break;
             }
             let mut selected = first;
-            let head = &self.rows[head_id];
+            let head = self.rows.get(head_id).ok_or(Error::InvalidRow(head_id))?;
             if !speculative && head.affinity_skips < MAX_AFFINITY_SKIPS
                 && head.affinity.is_some_and(|aff| !self.idle.iter().any(|&w| self.worker_has_affinity(w, aff) || self.worker_is_cold(w)))
             {
@@ -658,45 +679,47 @@ impl<'a> CodePool<'a> {
                     if is_spec {
                         break;
                     }
-                    if self.rows[cand_id].affinity.is_some_and(|aff| self.idle.iter().any(|&w| self.worker_has_affinity(w, aff))) {
-                        self.rows[head_id].affinity_skips += 1;
+                    if self.rows.get(cand_id).ok_or(Error::InvalidRow(cand_id))?.affinity.is_some_and(|aff| self.idle.iter().any(|&w| self.worker_has_affinity(w, aff))) {
+                        self.rows.get_mut(head_id).ok_or(Error::InvalidRow(head_id))?.affinity_skips += 1;
                         selected = candidate;
                         break;
                     }
                 }
             }
             let (_, _, id) = selected;
-            let affinity = self.rows[id].affinity;
+            let affinity = self.rows.get(id).ok_or(Error::InvalidRow(id))?.affinity;
             let Some(worker) = self.pick_worker(affinity) else { break };
             self.queue.remove(&selected);
-            self.workers[worker.0] = WorkerState::Busy { row: id, speculative };
+            *self.workers.get_mut(worker.0).ok_or(Error::WorkerNotAvailable(worker))? = WorkerState::Busy { row: id, speculative };
             self.record_worker_affinity(worker, affinity);
-            self.background += usize::from(speculative);
-            self.rows[id].state = State::Building(worker);
-            out.push(Action::Build { worker, key: self.rows[id].key, speculative });
+            self.background = self.background.checked_add(usize::from(speculative)).ok_or(Error::Capacity("background workers"))?;
+            let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
+            row.state = State::Building(worker);
+            out.push(Action::Build { worker, key: row.key, speculative });
         }
+        Ok(())
     }
 
     /// Only a new demand on a settled key or settlement itself can unblock a head.
-    fn deliver(&mut self, id: RowId, new_caller: Option<Child>, out: &mut SVec<'_, Action>) {
+    fn deliver(&mut self, id: RowId, new_caller: Option<Child>, out: &mut SVec<'_, Action>) -> Result<(), Error> {
         #[cfg(test)]
         let plant = self.plant;
         let rows = &self.rows;
-        let mut drain = |caller: Child| {
-            let child = &mut self.children[caller.0];
+        let mut drain = |caller: Child| -> Result<(), Error> {
+            let child = self.children.get_mut(caller.0).ok_or(Error::UnknownChild(caller))?;
             #[cfg(test)]
             if plant == Plant::CompletionOrder {
-                child.pending.retain(|&(id, demand)| match rows[id].state.outcome() {
+                child.pending.retain(|&(id, demand)| match rows.get(id).and_then(|row| row.state.outcome()) {
                     Some(result) => { Self::reply(demand, result, out); false }
                     None => true,
                 });
                 if child.pending.is_empty() {
                     self.waiting.remove(&caller);
                 }
-                return;
+                return Ok(());
             }
             while let Some(&(id, demand)) = child.pending.front() {
-                let Some(result) = rows[id].state.outcome() else { break };
+                let Some(result) = rows.get(id).ok_or(Error::InvalidRow(id))?.state.outcome() else { break };
                 #[cfg(test)]
                 if plant == Plant::LostRefusal && result.is_err() {
                     break;
@@ -707,14 +730,16 @@ impl<'a> CodePool<'a> {
             if child.pending.is_empty() {
                 self.waiting.remove(&caller);
             }
+            Ok(())
         };
         if let Some(child) = new_caller {
-            drain(child);
+            drain(child)?;
         } else {
-            for &child in rows[id].callers.iter() {
-                drain(child);
+            for &child in rows.get(id).ok_or(Error::InvalidRow(id))?.callers.iter() {
+                drain(child)?;
             }
         }
+        Ok(())
     }
 
     fn reply(demand: Demand, result: Outcome, out: &mut SVec<'_, Action>) {
@@ -728,19 +753,24 @@ impl<'a> CodePool<'a> {
         self.live(child)?;
         self.live.remove(&child);
         self.waiting.remove(&child);
-        self.children[child.0].pending.clear();
-        for key in self.children[child.0].slots.keys() {
+        let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
+        state.pending.clear();
+        for key in state.slots.keys() {
             if let Some(&id) = self.index.get(&Probe { key: *key, seed: self.opts.hash_seed }) {
-                self.rows[id].callers.remove(&child);
+                self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.callers.remove(&child);
             }
         }
-        self.children[child.0].slots.clear();
+        state.slots.clear();
         #[cfg(test)]
         if self.plant == Plant::KeepOrphans {
             return Ok(());
         }
+        let mut valid = Ok(());
         self.frontier.retain(|&id| {
-            let row = &mut self.rows[id];
+            let Some(row) = self.rows.get_mut(id) else {
+                valid = Err(Error::InvalidRow(id));
+                return true;
+            };
             if !row.sponsors.remove(&child) || !row.sponsors.is_empty() || matches!(row.state, State::Building(_)) {
                 return true;
             }
@@ -753,7 +783,7 @@ impl<'a> CodePool<'a> {
             // An issued lookup/subscription keeps its permit until its answer arrives.
             true
         });
-        Ok(())
+        valid
     }
 
     fn reopen(&mut self, child: Child) -> Result<(), Error> {

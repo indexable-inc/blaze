@@ -19,6 +19,7 @@ use blaze_own::{Alloc, LinearGuard, SharedAlloc};
 use crate::engine::{Answer, CellId, Gen, Planned, Row, SMap};
 use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column};
 use crate::overlay::{RowFacts, Work};
+use crate::pages::bep7::sat_u32;
 use crate::pages::{Header, PagesError, StoredDefines, StoredGenReads, StoredReads, StoredRow, VerifiedPage};
 
 pub(crate) fn compact_tasks<S: StoredPages + ?Sized>(stored: &S) -> Result<&crate::TaskTable<'_>, PagesError> {
@@ -68,8 +69,9 @@ pub trait StoredPages: Sync {
             };
             return Ok(Some(Header {
                 facts: row.facts,
-                reads: u32::try_from(row.reads_len()).unwrap_or(u32::MAX),
-                defines: u32::try_from(row.defines().len()).unwrap_or(u32::MAX),
+                // Both lengths originate in u32 fields of the verified page.
+                reads: sat_u32(row.reads_len()),
+                defines: sat_u32(row.defines().len()),
                 record: page.try_record(name, Some(tasks))?,
             }));
         }
@@ -198,16 +200,16 @@ impl<'a> Answer<'a> {
     }
 
     fn row_header(&self, name: Name) -> Result<Option<(RowFacts, u32, u32)>, LastError> {
-        let owned = |row: &Row<'_>| (
-            RowFacts::of(row),
-            u32::try_from(row.reads.len()).unwrap_or(u32::MAX),
-            u32::try_from(row.defines.len()).unwrap_or(u32::MAX),
-        );
+        let owned = |row: &Row<'_>| {
+            let count = |len: usize, column| u32::try_from(len)
+                .map_err(|_| LastError::CertificateCount { task: name, column, previous: u32::MAX });
+            Ok((RowFacts::of(row), count(row.reads.len(), "reads")?, count(row.defines.len(), "defines")?))
+        };
         if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&name)) {
-            return Ok(slot.as_ref().map(owned));
+            return slot.as_ref().map(owned).transpose();
         }
         if let Some(row) = self.rows.get(&name) {
-            return Ok(Some(owned(row)));
+            return owned(row).map(Some);
         }
         let Some(source) = self.stored else { return Ok(None) };
         Ok(source.header(name).map_err(|error| self.page_refusal(error))?.map(|header| (header.facts, header.reads, header.defines)))
@@ -608,14 +610,14 @@ impl<'a> LastAnswer for Answer<'a> {
         if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&task)) {
             return Ok(match slot {
                 Some(row) => {
-                    let (seen, compared) = row.read_of(&cell);
+                    let (seen, compared) = row.try_read_of(&cell)?;
                     ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared }
                 }
                 None => ReadOf { found: Found::NotRead, compared: 0 },
             });
         }
         if let Some(row) = self.rows.get(&task) {
-            let (seen, compared) = row.read_of(&cell);
+            let (seen, compared) = row.try_read_of(&cell)?;
             return Ok(ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared });
         }
         let Some(page) = self.page(task, Ask::Row)? else {
@@ -740,7 +742,7 @@ impl<'a> LastAnswer for Answer<'a> {
             }
         }
         crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
-        crate::readers::dedup_sorted_copy(&mut out);
+        out.dedup();
         if let Some(delta) = self.work.as_ref().and_then(|work| work.readers.edits_of(cell)) {
             crate::readers::merge_readers(&mut *out, delta.iter(), |v, len, value| v.resize(len, value));
         }
