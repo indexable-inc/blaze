@@ -1,6 +1,6 @@
-//! The baseline tier's tests: each instruction form against the assembler's word, then
-//! functions emitted, run as machine code in this process and compared with the reference
-//! evaluator (`blaze_lir::eval`) on the same arguments, hand-built and random.
+//! Baseline tests run emitted machine code in this process and compare its results with
+//! the reference evaluator (`blaze_lir::eval`) on the same hand-built and random inputs.
+//! The assembler word comparisons live in `blaze-enc-a64/src/enc_tests.rs`.
 
 use std::alloc::Global;
 
@@ -13,7 +13,7 @@ use blaze_lir::{
 
 use crate::{
     Code, EmitError, Isa, Os, Via, emit,
-    enc::{self, Cond, Size},
+    enc::{self, Size},
 };
 
 /// The host OS the tests emit and run on (`Os::MacOs` on macOS, `Os::Linux` on Linux).
@@ -623,113 +623,6 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
             assert_eq!(compare(tagged_ptr, core::ptr::null(), &raw mut out), 42);
         }
     }
-}
-
-/// The forms, each against the word `clang -c -arch arm64` assembles for it (the text in the
-/// comment), and the patched fields against the assembler's PC-relative words.
-#[test]
-fn encodings() {
-    let cases: &[(u32, u32, &str)] = &[
-        (enc::movz(9, 0x1234, 1), 0xd2a2_4689, "movz x9, #0x1234, lsl #16"),
-        (enc::movk(10, 0xbeef, 3), 0xf2f7_ddea, "movk x10, #0xbeef, lsl #48"),
-        (enc::movn(11, 5, 0), 0x9280_00ab, "movn x11, #5"),
-        (enc::movz_w(0, 42), 0x5280_0540, "mov w0, #42"),
-        (enc::add(9, 9, 10), 0x8b0a_0129, "add x9, x9, x10"),
-        (enc::sub(9, 9, 10), 0xcb0a_0129, "sub x9, x9, x10"),
-        (enc::add_imm(9, 31, 0x123, false), 0x9104_8fe9, "add x9, sp, #0x123"),
-        (enc::add_imm(12, 31, 5, true), 0x9140_17ec, "add x12, sp, #5, lsl #12"),
-        (enc::add_imm(12, 12, 0x10, false), 0x9100_418c, "add x12, x12, #0x10"),
-        (enc::sub_imm(31, 31, 0x10, false), 0xd100_43ff, "sub sp, sp, #0x10"),
-        (enc::sub_imm(31, 31, 2, true), 0xd140_0bff, "sub sp, sp, #2, lsl #12"),
-        (enc::cmp_imm(9, 7), 0xf100_1d3f, "cmp x9, #7"),
-        (enc::cmn_imm(10, 1), 0xb100_055f, "cmn x10, #1"),
-        (enc::cmp(9, 10), 0xeb0a_013f, "cmp x9, x10"),
-        (enc::adcs(9, 9, 10), 0xba0a_0129, "adcs x9, x9, x10"),
-        (enc::mul(9, 9, 10), 0x9b0a_7d29, "mul x9, x9, x10"),
-        (enc::sdiv(11, 9, 10), 0x9aca_0d2b, "sdiv x11, x9, x10"),
-        (enc::udiv(11, 9, 10), 0x9aca_092b, "udiv x11, x9, x10"),
-        (enc::msub(9, 11, 10, 9), 0x9b0a_a569, "msub x9, x11, x10, x9"),
-        (enc::and(9, 9, 10), 0x8a0a_0129, "and x9, x9, x10"),
-        (enc::orr(9, 9, 10), 0xaa0a_0129, "orr x9, x9, x10"),
-        (enc::eor(9, 9, 10), 0xca0a_0129, "eor x9, x9, x10"),
-        (enc::lslv(9, 9, 10), 0x9aca_2129, "lsl x9, x9, x10"),
-        (enc::lsrv(9, 9, 10), 0x9aca_2529, "lsr x9, x9, x10"),
-        (enc::asrv(9, 9, 10), 0x9aca_2929, "asr x9, x9, x10"),
-        (enc::rorv(9, 9, 10), 0x9aca_2d29, "ror x9, x9, x10"),
-        (enc::mvn(9, 10), 0xaa2a_03e9, "mvn x9, x10"),
-        (enc::neg(9, 10), 0xcb0a_03e9, "neg x9, x10"),
-        (enc::mov(9, 0), 0xaa00_03e9, "mov x9, x0"),
-        (enc::cset(9, Cond::Lt), 0x9a9f_a7e9, "cset x9, lt"),
-        (enc::csel(9, 10, 11, Cond::Ne), 0x9a8b_1149, "csel x9, x10, x11, ne"),
-        (enc::sxtb(9, 9), 0x9340_1d29, "sxtb x9, w9"),
-        (enc::sxth(9, 9), 0x9340_3d29, "sxth x9, w9"),
-        (enc::sxtw(9, 9), 0x9340_7d29, "sxtw x9, w9"),
-        (enc::uxtb(9, 9), 0xd340_1d29, "ubfx x9, x9, #0, #8"),
-        (enc::uxth(9, 9), 0xd340_3d29, "ubfx x9, x9, #0, #16"),
-        (enc::zext(9, 9, 32), 0xd340_7d29, "ubfx x9, x9, #0, #32"),
-        (enc::zext(10, 10, 1), 0xd340_014a, "ubfx x10, x10, #0, #1"),
-        (enc::sext(9, 9, 1), 0x9340_0129, "sbfx x9, x9, #0, #1"),
-        (enc::lsr_imm(16, 16, 6), 0xd346_fe10, "lsr x16, x16, #6"),
-        (enc::lsl_imm(16, 16, 6), 0xd37a_e610, "lsl x16, x16, #6"),
-        (enc::ldr(Size::B, 9, 10, 3), 0x3940_0d49, "ldrb w9, [x10, #3]"),
-        (enc::ldr(Size::H, 9, 10, 3), 0x7940_0d49, "ldrh w9, [x10, #6]"),
-        (enc::ldr(Size::W, 9, 10, 3), 0xb940_0d49, "ldr w9, [x10, #12]"),
-        (enc::ldr(Size::X, 9, 31, 511), 0xf947_ffe9, "ldr x9, [sp, #4088]"),
-        (enc::str(Size::B, 9, 10, 3), 0x3900_0d49, "strb w9, [x10, #3]"),
-        (enc::str(Size::H, 9, 10, 3), 0x7900_0d49, "strh w9, [x10, #6]"),
-        (enc::str(Size::W, 9, 10, 3), 0xb900_0d49, "str w9, [x10, #12]"),
-        (enc::str(Size::X, 9, 31, 2), 0xf900_0be9, "str x9, [sp, #16]"),
-        (enc::str(Size::X, 31, 31, 4), 0xf900_13ff, "str xzr, [sp, #32]"),
-        (enc::ldur(Size::B, 9, 10, -1), 0x385f_f149, "ldurb w9, [x10, #-1]"),
-        (enc::ldur(Size::H, 9, 10, -2), 0x785f_e149, "ldurh w9, [x10, #-2]"),
-        (enc::ldur(Size::W, 9, 10, -4), 0xb85f_c149, "ldur w9, [x10, #-4]"),
-        (enc::ldur(Size::X, 9, 10, -8), 0xf85f_8149, "ldur x9, [x10, #-8]"),
-        (enc::stur(Size::B, 9, 10, -1), 0x381f_f149, "sturb w9, [x10, #-1]"),
-        (enc::stur(Size::H, 9, 10, -2), 0x781f_e149, "sturh w9, [x10, #-2]"),
-        (enc::stur(Size::W, 9, 10, -4), 0xb81f_c149, "stur w9, [x10, #-4]"),
-        (enc::stur(Size::X, 9, 10, -8), 0xf81f_8149, "stur x9, [x10, #-8]"),
-        (enc::ldr_reg(Size::B, 9, 10, 11), 0x386b_6949, "ldrb w9, [x10, x11]"),
-        (enc::ldr_reg(Size::X, 9, 10, 11), 0xf86b_6949, "ldr x9, [x10, x11]"),
-        (enc::str_reg(Size::H, 9, 10, 11), 0x782b_6949, "strh w9, [x10, x11]"),
-        (enc::str_reg(Size::X, 9, 10, 11), 0xf82b_6949, "str x9, [x10, x11]"),
-        (enc::fp_access(enc::ldr(Size::X, 9, 10, 3)), 0xfd40_0d49, "ldr d9, [x10, #24]"),
-        (enc::fp_access(enc::ldr(Size::W, 9, 10, 3)), 0xbd40_0d49, "ldr s9, [x10, #12]"),
-        (enc::fp_access(enc::str(Size::W, 9, 10, 3)), 0xbd00_0d49, "str s9, [x10, #12]"),
-        (enc::fp_access(enc::ldur(Size::X, 9, 10, -8)), 0xfc5f_8149, "ldur d9, [x10, #-8]"),
-        (enc::fp_access(enc::stur(Size::W, 9, 10, -4)), 0xbc1f_c149, "stur s9, [x10, #-4]"),
-        (enc::fp_access(enc::ldr_reg(Size::X, 9, 10, 11)), 0xfc6b_6949, "ldr d9, [x10, x11]"),
-        (enc::fp_access(enc::str_reg(Size::W, 9, 10, 11)), 0xbc2b_6949, "str s9, [x10, x11]"),
-        (enc::stp_pre(29, 30, 31, -16), 0xa9bf_7bfd, "stp x29, x30, [sp, #-16]!"),
-        (enc::ldp_post(29, 30, 31, 16), 0xa8c1_7bfd, "ldp x29, x30, [sp], #16"),
-        (enc::add_imm(29, 31, 0, false), 0x9100_03fd, "mov x29, sp"),
-        (enc::add_imm(31, 29, 0, false), 0x9100_03bf, "mov sp, x29"),
-        (enc::ldr_lit(16, 4), 0x5800_0090, "ldr x16, . + 16"),
-        (enc::adr(9, 20), 0x1000_00a9, "adr x9, . + 20"),
-        (enc::b(2), 0x1400_0002, "b . + 8"),
-        (enc::b_cond(Cond::Ne, -2), 0x54ff_ffc1, "b.ne . - 8"),
-        (enc::cbz(9, 3), 0xb400_0069, "cbz x9, . + 12"),
-        (enc::cbnz(9, -1), 0xb5ff_ffe9, "cbnz x9, . - 4"),
-        (enc::br(16), 0xd61f_0200, "br x16"),
-        (enc::blr(16), 0xd63f_0200, "blr x16"),
-        (enc::ret(), 0xd65f_03c0, "ret"),
-        (enc::brk(0xff00), 0xd43f_e000, "brk #0xff00"),
-    ];
-    for &(got, want, text) in cases {
-        assert_eq!(got, want, "{text}: {got:#010x}, the assembler's is {want:#010x}");
-    }
-    let patched: &[(enc::Field, u32, i64, u32)] = &[
-        (enc::Field::Imm26, enc::b(0), 8, 0x1400_0002),
-        (enc::Field::Imm19, enc::b_cond(Cond::Ne, 0), -8, 0x54ff_ffc1),
-        (enc::Field::Imm19, enc::cbnz(9, 0), -4, 0xb5ff_ffe9),
-        (enc::Field::Imm19, enc::ldr_lit(16, 0), 16, 0x5800_0090),
-        (enc::Field::Adr, enc::adr(9, 0), 20, 0x1000_00a9),
-        (enc::Field::Adr, enc::adr(9, 0), -3, enc::adr(9, -3)),
-    ];
-    for &(field, word, bytes, want) in patched {
-        assert_eq!(field.patch(word, bytes), Some(want), "{field:?} by {bytes}");
-    }
-    assert_eq!(enc::Field::Imm19.patch(enc::cbz(9, 0), 1 << 20), None, "past ±1 MiB");
-    assert_eq!(enc::Field::Imm26.patch(enc::b(0), 6), None, "not a whole word");
 }
 
 /// Emitting refuses what is outside the subset, naming the instruction.

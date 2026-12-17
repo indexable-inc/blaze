@@ -5,6 +5,7 @@
 # by scripts/src/bin/thirdparty.rs (`{"command": "write"}`), and its `check` refuses a
 # list that is not as `write` writes it; read by the ambient tool's no_std check (D173).
 # crate	third_party	depends_on
+crates/blaze-abi	0	crates/blaze-lir,crates/blaze-own,crates/blaze-tier
 crates/blaze-air	0	crates/blaze-flow,crates/blaze-format,crates/blaze-ids,crates/blaze-lir,crates/blaze-own,crates/blaze-zir
 crates/blaze-algebra	0	crates/blaze-hash,crates/blaze-math,crates/blaze-own
 crates/blaze-alloc-count	0	-
@@ -54,7 +55,9 @@ crates/blaze-drive	0	crates/blaze-fetch,crates/blaze-hash,crates/blaze-hex,crate
 crates/blaze-ecs	0	crates/blaze-comptime,crates/blaze-data,crates/blaze-int,crates/blaze-json,crates/blaze-own
 crates/blaze-ed25519	0	crates/blaze-int,crates/blaze-own
 crates/blaze-effects	0	crates/blaze-air,crates/blaze-cap,crates/blaze-ids,crates/blaze-int,crates/blaze-own,crates/blaze-ty
-crates/blaze-emit	0	crates/blaze-bpg2,crates/blaze-code,crates/blaze-lir,crates/blaze-own,crates/blaze-sfi-verify,crates/blaze-tier
+crates/blaze-emit	0	crates/blaze-abi,crates/blaze-bpg2,crates/blaze-code,crates/blaze-enc-a64,crates/blaze-enc-x64,crates/blaze-lir,crates/blaze-own,crates/blaze-sfi-verify,crates/blaze-tier
+crates/blaze-enc-a64	0	crates/blaze-own
+crates/blaze-enc-x64	0	crates/blaze-code,crates/blaze-own
 crates/blaze-engine	0	crates/blaze-answer,crates/blaze-drive,crates/blaze-hash,crates/blaze-id,crates/blaze-own,crates/blaze-sort
 crates/blaze-env	0	crates/blaze-blake3,crates/blaze-hex,crates/blaze-lex,crates/blaze-own,crates/blaze-sha256,crates/blaze-text
 crates/blaze-expand	0	crates/blaze-format,crates/blaze-id,crates/blaze-ids,crates/blaze-leb128,crates/blaze-mem,crates/blaze-own,crates/blaze-pins,crates/blaze-surface,crates/blaze-tokens,crates/parser,crates/rustc_lexer

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-emit",
-  "status": "clean",
+  "status": "dirty",
   "wave": 3,
-  "last_pr": 4096,
+  "last_pr": 4130,
   "fixed": [
     {
       "pr": 3865,
@@ -221,6 +221,7 @@
       "lane": "H160",
       "severity": "P0",
       "summary": "Eliminate finite-enum wildcards, #[allow] attributes and production panics across 37 files in blaze-emit.",
+      "mechanism": "Match finite enum variants explicitly and return errors for unsupported operations and invalid slot fixups in direct instruction selection.",
       "files": [
         "crates/blaze-emit/src/asm/table.rs",
         "crates/blaze-emit/src/opt/direct_isel.rs",
@@ -262,6 +263,7 @@
       ]
     },
     {
+      "pr": 4096,
       "lane": "H200",
       "severity": "P0",
       "summary": "Prevent stale high bits, reject unsupported targets and C returns, preserve live registers, enforce SFI confinement and load fault order, and fix x86-64 inline asm! operands.",
@@ -284,7 +286,9 @@
       ]
     },
     {
+      "pr": 4130,
       "lane": "H263",
+      "severity": "P1",
       "summary": "Make x86-64 spill-copy selection and co-located AArch64 OSR header selection deterministic, scope the wide-atomic test override and remove 215 unsupported Stage-0 calls.",
       "mechanism": "Order copies by physical start, destination and source before deduplication. Order OSR headers by byte offset and discovery index. Restore the previous thread-local setting on unwind. Use checked alignment, bounded padding, quotient and remainder arithmetic, width-preserving casts, pointer offsets and map_or.",
       "files": [
@@ -337,13 +341,10 @@
   "placement": {
     "optimal": false,
     "split_candidates": [
-      "blaze-enc-a64",
-      "blaze-enc-x64",
-      "blaze-abi",
       "blaze-ra",
       "blaze-cfg-layout"
     ],
-    "notes": "H200 verified that blaze-enc-a64 and blaze-enc-x64 are structurally ready. blaze-abi is ready as a group (abi, soft_fp_abi and plans). blaze-cfg-layout needs minor extraction work because layout uses sibling pgo and emitter scalar helpers. Only two dependencies block blaze-ra extraction. Split the MFunc IR representation from SME2/SFI encoding (mfunc.rs:3357-3367,3401,4098-4110) and separate the scratch_vec dependency in mra_chordal. Native execution and selector integration tests stay in blaze-emit."
+    "notes": "H318 extracted both encoders and ABI planning. blaze-ra still needs MFunc separated from SME2 and SFI emission and mra_chordal detached from scratch_vec. blaze-cfg-layout still needs the PGO successor walk and scalar helpers used by layout."
   },
   "conclusions": [
     "H138 audited production and test sources. Production has zero unsafe constructs and lib.rs enforces #![cfg_attr(not(test), forbid(unsafe_code))]. This was a source audit only. Compilation, Miri and native execution were not run.",
@@ -364,6 +365,7 @@
     "x86-64 rdtsc/rdtscp/rdrand/rdseed/syscall, dynamic/nonzero xgetbv, and non-PURE inline asm emit unreferenced Space::WeakOutside purity markers so test_cache::check_record_purity_with_grant never misclassifies timing/RNG/impure asm reads (#3942).",
     "H200 found no issues in ARM64 encoding bounds (B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ/ADR/ADRP/LDR/STR/LDUR/STUR/LDP/STP/ADD/SUB) or x86-64 encoding bounds (disp8/disp32/rel32/REX/ModRM/SIB/EVEX). The static audit also found ABI, stack, shrink-wrap, parallel-move, swap-cycle, division, shift and FP-conversion paths clean.",
     "H200 swept 62 production and test files (29,771 lines) for Stage-0 compatibility and finite-enum wildcards. Found 0 if let/while let chains, 0 + use<, 0 #[allow(], 0 split_at_checked/first_chunk*/last_chunk*, 5 Stage-0-supported checked_next_multiple_of calls and 0 forbidden finite-enum _ => arms. H200 used static source audit only, with no local builds or tests per Horde policy.",
-    "H263 reviewed 100 Rust files against the sibling sources at local origin/main, including test and SFI paths. No signature mismatch or remaining listed Stage-0 construct was found. All five checked alignments now reject zero and overflow. Static audit only. Stage 3 and Stage 4 bytes were not compared."
+    "H263 reviewed 100 Rust files against the sibling sources at local origin/main, including test and SFI paths. No signature mismatch or remaining listed Stage-0 construct was found. All five checked alignments now reject zero and overflow. Static audit only. Stage 3 and Stage 4 bytes were not compared.",
+    "H318 moved instruction encoding and ABI planning into blaze-enc-a64, blaze-enc-x64 and blaze-abi. blaze-emit re-exports the existing module paths and retains LIR Spectre policy, SFI verification, selector integration and native execution tests. Static review only."
   ]
 }

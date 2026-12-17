@@ -34,6 +34,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-abi"
+version = "0.0.0"
+dependencies = [
+ "blaze-lir",
+ "blaze-own",
+ "blaze-tier",
+]
+
+[[package]]
 name = "blaze-air"
 version = "0.0.0"
 dependencies = [
@@ -795,9 +804,12 @@ dependencies = [
 name = "blaze-emit"
 version = "0.0.0"
 dependencies = [
+ "blaze-abi",
  "blaze-bpg2",
  "blaze-code",
  "blaze-emit",
+ "blaze-enc-a64",
+ "blaze-enc-x64",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
@@ -805,6 +817,21 @@ dependencies = [
  "blaze-sim",
  "blaze-sys",
  "blaze-tier",
+]
+
+[[package]]
+name = "blaze-enc-a64"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-enc-x64"
+version = "0.0.0"
+dependencies = [
+ "blaze-code",
+ "blaze-own",
 ]
 
 [[package]]

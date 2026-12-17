@@ -24,7 +24,7 @@ pub const fn scalar_soft_width(ty: Ty) -> Option<RegWidth> {
     }
 }
 
-pub(super) fn has_scalar_soft_fp(view: &View<'_>) -> bool {
+pub fn has_scalar_soft_fp(view: &View<'_>) -> bool {
     view.tys.iter().chain(view.compound_tys).chain(view.sig_params.iter().map(|p| &p.ty))
         .any(|&bits| scalar_soft_width(Ty(bits)).is_some())
 }
@@ -72,7 +72,7 @@ impl FpAbiTarget {
         }
     }
 
-    pub(crate) const fn stack_slot(self, natural: u32) -> u32 {
+    pub const fn stack_slot(self, natural: u32) -> u32 {
         match self {
             Self::Aapcs64 { apple: true } => natural,
             Self::Aapcs64 { apple: false } | Self::SysVAmd64 => {
@@ -84,7 +84,7 @@ impl FpAbiTarget {
 
 /// A value's natural size in bytes, which is also its alignment: every scalar LIR type a
 /// signature takes; `None` for any other.
-pub(crate) const fn natural(ty: Ty) -> Option<u32> {
+pub const fn natural(ty: Ty) -> Option<u32> {
     if !ty.is_scalar() {
         return None;
     }
@@ -98,7 +98,7 @@ pub(crate) const fn natural(ty: Ty) -> Option<u32> {
     }
 }
 
-pub(crate) const fn fp_width(ty: Ty) -> Option<RegWidth> {
+pub const fn fp_width(ty: Ty) -> Option<RegWidth> {
     if !ty.is_scalar() {
         return None;
     }

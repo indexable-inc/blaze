@@ -237,8 +237,7 @@ using alloc: blaze_own::Alloc<'a> {
     guard_scratch(vec, alloc)
 }
 
-#[path = "aarch64_spectre.rs"]
-mod spectre_encoding;
+use blaze_enc_a64::{enc, enc_probe, enc_tls};
 
 /// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
 pub mod aarch64_spectre {
@@ -247,7 +246,7 @@ pub mod aarch64_spectre {
     use blaze_lir::tenant_cert::SpectrePolicy;
     use blaze_own::Vec;
 
-    pub use super::spectre_encoding::{
+    pub use blaze_enc_a64::aarch64_spectre::{
         BTI_C, BTI_J, BTI_JC, COND_HS, COND_LO, CSDB, MSR_SSBS_0, MSR_SSBS_1, SB,
         SFI_SLICE_BASE_REG, SFI_SLICE_LEN_REG, SFI_SLICE_MASK_REG, SpectreMitigationMode,
         UxtwAccessWidth, emit_and_mask_pht_load, emit_and_mask_pht_store, emit_tenant_load,
@@ -344,9 +343,6 @@ pub mod aarch64_spectre {
 
 /// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
 mod asm;
-mod enc;
-mod enc_probe;
-mod enc_tls;
 mod pass;
 mod record;
 mod record_check;
@@ -433,9 +429,6 @@ mod tls_tests;
 
 #[cfg(test)]
 mod tls_index_tests;
-
-#[cfg(test)]
-mod enc_tls_tests;
 
 #[cfg(test)]
 mod probe_tests;

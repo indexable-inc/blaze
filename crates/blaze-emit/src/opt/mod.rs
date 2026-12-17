@@ -33,13 +33,15 @@
 //!    runs. The chosen selector's refusal is [`crate::EmitError::Selector`] (a bug of its subset
 //!    check), never a second selector or the Reference tier.
 
-pub mod abi;
+use blaze_abi::plans;
+pub use blaze_abi::{abi, soft_fp_abi};
+pub use blaze_enc_a64::sme2;
+pub(crate) use blaze_enc_x64::enc_x64;
+
 pub mod direct_isel;
 pub mod edge_csel;
-pub(crate) mod enc_x64;
 pub mod facile;
 mod frame;
-mod plans;
 mod layout;
 mod lir_helpers;
 pub mod mfmt;
@@ -55,8 +57,6 @@ mod release_opts;
 #[cfg(feature = "sfi")]
 mod sfi_meter;
 pub mod shrink_wrap;
-pub mod sme2;
-pub mod soft_fp_abi;
 pub mod stack_protect;
 pub(crate) mod x86_64;
 

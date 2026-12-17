@@ -215,7 +215,10 @@ blaze-consteval.opt-level = 2
 blaze-build.opt-level = 2
 blaze-lir.opt-level = 2
 blaze-portable-pgo.opt-level = 2
+blaze-abi.opt-level = 2
 blaze-emit.opt-level = 2
+blaze-enc-a64.opt-level = 2
+blaze-enc-x64.opt-level = 2
 blaze-ed25519.opt-level = 2
 blaze-pqc.opt-level = 2
 blaze-bzip2.opt-level = 2
@@ -343,6 +346,7 @@ codegen-units = 1
 [workspace.dependencies]
 # Workspace 1 local crates + W1-only third-party crates (byte-sorted).
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
+blaze-abi = { path = "crates/blaze-abi" }
 blaze-air = { path = "crates/blaze-air" }
 blaze-algebra = { path = "crates/blaze-algebra" }
 blaze-alloc-count = { path = "crates/blaze-alloc-count" }
@@ -401,6 +405,8 @@ blaze-ecs-explorer = { path = "crates/blaze-ecs-explorer" }
 blaze-ed25519 = { path = "crates/blaze-ed25519" }
 blaze-effects = { path = "crates/blaze-effects", features = ["cap"] }
 blaze-emit = { path = "crates/blaze-emit", features = ["sfi"] }
+blaze-enc-a64 = { path = "crates/blaze-enc-a64" }
+blaze-enc-x64 = { path = "crates/blaze-enc-x64" }
 blaze-engine = { path = "crates/blaze-engine" }
 blaze-env = { path = "crates/blaze-env", default-features = false }
 blaze-expand = { path = "crates/blaze-expand", features = ["mem", "pins"] }
