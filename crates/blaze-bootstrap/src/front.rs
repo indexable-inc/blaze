@@ -2251,6 +2251,20 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         Some(())
     }
 
+    /// Only explicit raw imports bind individual symbols to a DLL.
+    fn foreign_name(&self, item: ItemKey, symbol: &'n str) -> Result<&'n str, BootstrapError<'n>> {
+        let Some(&declaration) = self.raw_dylibs.get(&item) else { return Ok(symbol) };
+        let invalid = |why: &str| BootstrapError::Front(fmt_msg(
+            format_args!("raw-dylib import `{symbol}`: {why}"), self.alloc,
+        ));
+        let dll = blaze_scope::attr_values::raw_dylib_name(declaration, self.bump).map_err(invalid)?;
+        if symbol.is_empty() {
+            return Err(invalid("expected a nonempty symbol"));
+        }
+        let qualified = fmt_msg(format_args!("{dll}!{symbol}"), self.alloc);
+        Ok(self.bump.alloc_str(qualified.as_str()))
+    }
+
     fn build(
         names: &'n Names<'n>,
         crates: &'n UnitCrates<'n>,
@@ -4574,6 +4588,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         for &(key, range, _, output) in scope.pending_exprs.iter() {
             let output = self.const_output(owner, output)?;
             self.register_anon_const(key, owner, AnonSource::Written(range.raw()), output, 0)?;
+            // A bound in a local item's signature is checked as a separate body.
+            // It sees the declaration block, including sibling constants and imports.
+            if let Some(block) = scope.signature_block {
+                self.enclosing_blocks.insert(key, block);
+            }
             keys.push(key);
         }
         if let Some(key) = scope.pending_bound {
@@ -6910,6 +6929,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             .map(|f| self.tys.view().node(f.ty));
         self.describe_item("ADT", adt, message);
         append_msg(message, format_args!(" field {field} {ty:?}"));
+        if let Some(why) = self.field_errors.get(&(adt, field)) {
+            append_msg(message, format_args!(" (lowering: {why:?})"));
+        }
     }
 
     /// Evaluates a variant using the enum representation as its expected type.
@@ -9159,7 +9181,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
     fn path_root(&mut self, row: usize) -> Option<usize> {
         if row == usize::MAX { return Some(usize::MAX); }
         match *self.paths.get(row)? {
-            DiscoveryPath::Counted(root) => Some(root),
+            DiscoveryPath::Counted { root, .. } => Some(root),
             DiscoveryPath::Short { parent, .. } => {
                 let root = self.path_root(parent)?;
                 let item = self.queue.get(row)?.1.item;
@@ -9852,10 +9874,17 @@ pub fn with_lazy_front<'a, T>(
 ) -> Result<T, BootstrapError<'a>> {
     let traversal = blaze_own::HeapArena::new();
     let work = traversal.alloc();
-    let state = prepare_lowering(names, crates, sources, extra_envs, bin_krate, persistent, None, work, true,
+    let state = prepare_lowering(names, crates, sources, extra_envs, bin_krate, persistent, heap, None, work, true,
         &mut |_| Ok(()))?.ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing JIT entry point"), persistent.alloc(),
         )))?;
+    let (main, kind) = match state.entry {
+        Entry::RustMain { main } => (main, EntryKind::RustMain),
+        Entry::CMain { main } => (main, EntryKind::CMain),
+        Entry::LangStart { .. } | Entry::Hosted { .. } => return Err(BootstrapError::Front(fmt_msg(
+            format_args!("lazy lowering requires a direct entry"), persistent.alloc(),
+        ))),
+    };
     let mut front = OnDemand {
         state, crates, persistent, heap, runner,
         files: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None }),
@@ -10105,14 +10134,15 @@ fn prepare_lowering<'s, 'a>(
     })?;
     let entry_instance = Instance { item: main_item, args: empty_args };
     use blaze_typeck::Abi;
-    let c_main = matches!(world.fn_sigs[&main_item].header.abi, Abi::C | Abi::CUnwind | Abi::System | Abi::SystemUnwind);
+    let missing_main = || BootstrapError::Front(fmt_msg(format_args!("missing main signature"), alloc));
+    let abi = world.fn_sigs.get(&main_item).ok_or_else(missing_main)?.header.abi;
+    let c_main = matches!(abi, Abi::C | Abi::CUnwind | Abi::System | Abi::SystemUnwind);
     let windows = !lazy && names.krate(bin_krate).cfg.atoms().binary_search(&("target_os", Some("windows"))).is_ok();
     let output = if windows || !c_main {
         world.settle_signature(main_item, &mut ground_tys, &mut layouts, &mut codes)?;
-        let missing_main = || BootstrapError::Front(fmt_msg(format_args!("missing main signature"), alloc));
         let sig = world.fn_sigs.get(&main_item).ok_or_else(missing_main)?;
-        if !sig.inputs.is_empty() || sig.own_count != 0 || !sig.using_params.is_empty()
-            || sig.is_track_caller || sig.sig_meta().c_variadic.is_some()
+        if !c_main && (!sig.inputs.is_empty() || sig.own_count != 0 || !sig.using_params.is_empty()
+            || sig.is_track_caller || sig.sig_meta().c_variadic.is_some())
         {
             return Err(BootstrapError::Front(fmt_msg(format_args!("expected a monomorphic main() without parameters"), alloc)));
         }
@@ -10170,7 +10200,7 @@ fn prepare_lowering<'s, 'a>(
     };
     let mut seen = with alloc = work { Reachability::new(instance_capacity) };
     let entry = if windows {
-        world.windows_entry(main_item, output.expect("grounded Windows main"), &mut ground_tys, &mut seen, alloc)?
+        world.windows_entry(main_item, output.ok_or_else(missing_main)?, &mut ground_tys, &mut seen, alloc)?
     } else {
         let root = match status {
             None => entry_instance,
@@ -10914,6 +10944,43 @@ fn walk<'a>(
                         match source_anchor(names, &world.locations, &world.items, instance.item) {
                             Ok((file, offset, _)) => append_msg(&mut message, format_args!(" in {} at byte {offset}", file.shown)),
                             Err(gap) => append_msg(&mut message, format_args!(" source unavailable: {gap:?}")),
+                        }
+                        if matches!(err, BuildError::AirStageB(_) | BuildError::AirLayout { .. }) {
+                            // Report the concrete instantiation and the first path that reached it,
+                            // including paths promoted to shared counts at the recursion limit.
+                            let ground = subst.ground.view();
+                            if let BuildError::AirLayout { ground: Some(ty), .. } = &err {
+                                let mut types = Buffer::new_in(alloc);
+                                types.push(*ty);
+                                let mut at = 0;
+                                while at < types.len() && at < 24 {
+                                    let ty = types[at];
+                                    at += 1;
+                                    if types[..at - 1].contains(&ty) { continue; }
+                                    let Ok(node) = ground.node(ty) else { continue };
+                                    append_msg(&mut message, format_args!("\n  layout {ty:?} {node:?}"));
+                                    if let PNode::Adt(item, _) = node {
+                                        world.describe_item("ADT", item, &mut message);
+                                    }
+                                    if ground.children_of(node, &mut types).is_err() { break; }
+                                }
+                            }
+                            let mut ancestor = seen.current;
+                            for _ in 0..8 {
+                                let Some(&(_, caller)) = seen.queue.get(ancestor) else { break };
+                                world.describe_item("instance", caller.item, &mut message);
+                                if let Ok(args) = ground.list(caller.args) {
+                                    for &ty in args.iter().take(12) {
+                                        append_msg(&mut message, format_args!(" {ty:?}={:?}", ground.node(ty)));
+                                    }
+                                }
+                                let Some(&path) = seen.paths.get(ancestor) else { break };
+                                ancestor = match path {
+                                    DiscoveryPath::Short { parent, .. } => parent,
+                                    DiscoveryPath::Counted { parent, .. } => parent,
+                                };
+                            }
+                            describe_checked_types(entry, &sig_view, alloc, &mut message);
                         }
                         if matches!(err, BuildError::Malformed { .. }) {
                             describe_checked_types(entry, &sig_view, alloc, &mut message);

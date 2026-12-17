@@ -440,7 +440,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     assert_eq!(runtime.canonical(0), Some(0));
     assert_eq!(runtime.canonical(1), Some(1));
     assert_eq!(runtime.canonical(2), Some(1));
-    for index in 3..9 {
+    for index in 3..10 {
         assert_eq!(runtime.canonical(index), Some(index));
     }
     let stats = runtime.shapes.stats();

@@ -4075,10 +4075,15 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         got_overrides
             .try_reserve(laid.imports.len())
             .map_err(|cause| ExportError::PeEmit(PeEmitError::Alloc(cause)))?;
-        for &slot_idx in import_slot_idx.iter() {
-            let byte_off = usize_to_u64(slot_idx).checked_mul(8)
+        for (k, &slot_idx) in import_slot_idx.iter().enumerate() {
+            let (base, index) = if text_plan.arm64_runtime.address(k).is_some() {
+                (laid.got_at, k)
+            } else {
+                (u64::from(iat_rva), slot_idx)
+            };
+            let byte_off = usize_to_u64(index).checked_mul(8)
                 .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
-            let slot_rva = u64::from(iat_rva)
+            let slot_rva = base
                 .checked_add(byte_off)
                 .ok_or(ExportError::PeEmit(PeEmitError::ImageTooLarge))?;
             got_overrides.push(slot_rva);
