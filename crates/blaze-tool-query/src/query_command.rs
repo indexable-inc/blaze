@@ -65,10 +65,8 @@ struct ExecRequestSpec<'a> {
 }
 
 fn is_valid_branch_name(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 128
-        && !branch.starts_with('/')
-        && !branch.ends_with('/')
+    branch.len() <= 128
+        && branch.split('/').all(|part| !part.is_empty() && part != ".")
         && !branch.contains("..")
         && branch
             .bytes()
@@ -385,7 +383,11 @@ fn validate_ok_response<'a>(
             let limits = Limits { most_bytes, ..Limits::DEFAULT };
             let mut reader = Reader::new_in(bytes, limits, alloc).map_err(|_| invalid_json)?;
             let text = reader.text();
-            if token.appears_in(text) || has_unsafe_control(text) {
+            // JSON permits bare CR as whitespace, but stdout would overwrite the current line.
+            if token.appears_in(text)
+                || has_unsafe_control(text)
+                || text.split('\r').skip(1).any(|tail| !tail.starts_with('\n'))
+            {
                 return Err(invalid_json);
             }
             let Some(first) = reader.next().map_err(|_| invalid_json)? else {
@@ -394,7 +396,6 @@ fn validate_ok_response<'a>(
             if !matches!(first.event, Event::StartMap) {
                 return Err(invalid_json);
             }
-            let mut depth: usize = 1;
             let mut pending_ok = false;
             let mut saw_ok_true = false;
             // Str::decode_into takes the JSON crate's allocator-backed output buffer.
@@ -409,19 +410,14 @@ fn validate_ok_response<'a>(
                 }
                 pending_ok = false;
                 match item.event {
-                    Event::StartMap | Event::StartList => {
-                        depth = depth.saturating_add(1);
-                    }
-                    Event::EndMap | Event::EndList => {
-                        depth = depth.saturating_sub(1);
-                    }
+                    Event::StartMap | Event::StartList | Event::EndMap | Event::EndList => {}
                     Event::Key(value) => {
                         decoded.clear();
                         value.decode_into(&mut decoded);
                         if token.appears_in(decoded.as_str()) || has_unsafe_control(decoded.as_str()) {
                             return Err(invalid_json);
                         }
-                        pending_ok = depth == 1 && decoded.as_str() == "ok";
+                        pending_ok = reader.depth() == 1 && decoded.as_str() == "ok";
                     }
                     Event::Text(value) => {
                         if value.has_escapes() {
@@ -474,7 +470,6 @@ fn parse_server_error<'a>(
         Detail,
     }
 
-    let mut depth: usize = 1;
     let mut pending = Field::None;
     let mut code = None;
     let mut detail = None;
@@ -487,15 +482,10 @@ fn parse_server_error<'a>(
             Err(_) => return empty(),
         };
         match item.event {
-            Event::StartMap | Event::StartList => {
-                depth = depth.saturating_add(1);
+            Event::StartMap | Event::StartList | Event::EndMap | Event::EndList => {
                 pending = Field::None;
             }
-            Event::EndMap | Event::EndList => {
-                depth = depth.saturating_sub(1);
-                pending = Field::None;
-            }
-            Event::Key(key) if depth == 1 => {
+            Event::Key(key) if reader.depth() == 1 => {
                 decoded.clear();
                 key.decode_into(&mut decoded);
                 if token.appears_in(decoded.as_str()) {
@@ -507,7 +497,7 @@ fn parse_server_error<'a>(
                     _ => Field::None,
                 };
             }
-            Event::Text(value) if depth == 1 => {
+            Event::Text(value) if reader.depth() == 1 => {
                 decoded.clear();
                 value.decode_into(&mut decoded);
                 if token.appears_in(decoded.as_str()) {

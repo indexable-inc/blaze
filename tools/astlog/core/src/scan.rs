@@ -16,7 +16,7 @@ use std::alloc::Global;
 use astlog_engine::{Lint, Segment, Severity};
 
 use crate::corpus::{Corpus, Value};
-use crate::error::Error;
+use crate::error::{Error, SourceError};
 use crate::program::Program;
 use crate::{Database, Row};
 
@@ -133,6 +133,9 @@ fn for_each_candidate(
     db: &Database,
     mut sink: impl FnMut(Candidate) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    // Charge before cloning paths, snippets and messages. One large template
+    // can otherwise be copied for every row in a relation.
+    let mut remaining = 128 * 1024 * 1024usize;
     for lint in &program.lints {
         let relation = db.relations.get(&lint.relation).ok_or_else(|| {
             Error::Internal {
@@ -152,13 +155,21 @@ fn for_each_candidate(
             let (file, info, text) = corpus.lookup(node).ok_or_else(|| Error::Internal {
                 what: format!("invalid node {node:?} for lint `{}`", lint.relation),
             })?;
+            // Include the finding header and both bounded snippets, even for
+            // candidates that ultimately get filtered out.
+            let cost = 768usize.saturating_add(lint.relation.len())
+                .saturating_add(text.len())
+                .saturating_add(file.path.as_os_str().len());
+            remaining = remaining.checked_sub(cost).ok_or_else(|| Error::Dsl {
+                line: lint.line, message: "lint finding storage limit exceeded".to_owned(),
+            })?;
             let start = corpus.position(node.file, info.start);
             let end = corpus.position(node.file, info.end);
             sink(Candidate {
                 finding: Finding {
                     rule: lint.relation.clone(),
                     severity: lint.severity,
-                    message: render_message(lint, &relation.columns, row, corpus)?,
+                    message: render_message(lint, &relation.columns, row, corpus, &mut remaining)?,
                     file: file.path.clone(),
                     line: start.line,
                     column: start.column,
@@ -180,11 +191,13 @@ fn render_message(
     columns: &[String],
     row: &Row,
     corpus: &Corpus,
+    remaining: &mut usize,
 ) -> Result<String, Error> {
     let mut message = String::new();
     for segment in &lint.message.segments {
-        match segment {
-            Segment::Lit(lit) => message.push_str(lit),
+        let rendered;
+        let part: &str = match segment {
+            Segment::Lit(lit) => lit,
             Segment::Var(var) => {
                 let index = columns.iter().position(|column| column == var).ok_or_else(|| {
                     Error::Internal {
@@ -198,9 +211,19 @@ fn render_message(
                 let value = row.get(index).ok_or_else(|| Error::Internal {
                     what: format!("lint `{}` row lacks column `{var}`", lint.relation),
                 })?;
-                message.push_str(&one_line(&corpus.value_text(value)));
+                let text = corpus.value_text(value);
+                *remaining = remaining.checked_sub(text.len()).ok_or_else(|| Error::Dsl {
+                    line: lint.line, message: "lint message work limit exceeded".to_owned(),
+                })?;
+                rendered = one_line(&text);
+                &rendered
             }
-        }
+        };
+        // Even an empty substitution costs a column lookup.
+        *remaining = remaining.checked_sub(part.len().max(columns.len())).ok_or_else(|| Error::Dsl {
+            line: lint.line, message: "lint message limit exceeded".to_owned(),
+        })?;
+        message.push_str(part);
     }
     Ok(message)
 }
@@ -208,9 +231,11 @@ fn render_message(
 /// Collapse a node's source text to one bounded line for terminal output.
 #[must_use]
 pub fn one_line(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = flat.chars().take(60).collect();
-    if out.chars().count() < flat.chars().count() {
+    let mut flat = text.split_whitespace().enumerate().flat_map(|(index, word)| {
+        (index > 0).then_some(' ').into_iter().chain(word.chars())
+    });
+    let mut out: String = flat.by_ref().take(60).collect();
+    if flat.next().is_some() {
         out.push('…');
     }
     out
@@ -239,12 +264,19 @@ struct Suppressions {
 
 impl Suppressions {
     fn collect(corpus: &Corpus) -> Result<Self, Error> {
+        let mut remaining = 128 * 1024 * 1024usize;
         let by_file = corpus
             .files
             .iter()
             .enumerate()
             .map(|(file_index, file)| {
                 let mut lines: HashMap<usize, LineSuppression, Global> = HashMap::new_in(Global);
+                let mut charge = |bytes: usize| -> Result<(), Error> {
+                    remaining = remaining.checked_sub(bytes).ok_or_else(|| SourceError::CorpusLimit {
+                        path: file.path.clone(), resource: "suppression",
+                    })?;
+                    Ok(())
+                };
                 for info in &file.nodes {
                     if !info.kind.contains("comment") {
                         continue;
@@ -252,7 +284,8 @@ impl Suppressions {
                     let text = file.text.get(info.start..info.end).ok_or_else(|| Error::Internal {
                         what: format!("invalid comment span in {}", file.path.display()),
                     })?;
-                    let Some(directive) = parse_directive(text) else {
+                    charge(text.len())?;
+                    let Some(directive) = parse_directive(text, &mut charge)? else {
                         continue;
                     };
                     let first = corpus.position(file_index, info.start).line;
@@ -260,17 +293,19 @@ impl Suppressions {
                     // of its final byte, and suppression extends one further.
                     let last = corpus.position(file_index, info.end.saturating_sub(1)).line;
                     let source = Source { line: first, text: one_line(text) };
-                    for line in first..=last + 1 {
+                    for line in first..=last.saturating_add(1) {
+                        charge(512)?;
                         let entry = lines.entry(line).or_default();
                         match &directive {
                             Directive::All => {
                                 entry.all.get_or_insert_with(|| source.clone());
                             }
                             Directive::Rules(rules) => {
-                                for rule in rules {
+                                for &rule in rules {
+                                    charge(384usize.saturating_add(rule.len()))?;
                                     entry
                                         .rules
-                                        .entry(rule.clone())
+                                        .entry(rule.to_owned())
                                         .or_insert_with(|| source.clone());
                                 }
                             }
@@ -291,9 +326,9 @@ impl Suppressions {
     }
 }
 
-enum Directive {
+enum Directive<'a> {
     All,
-    Rules(Vec<String>),
+    Rules(Vec<&'a str>),
 }
 
 /// Parse a comment's text into a suppression directive. `astlog-ignore`
@@ -301,23 +336,34 @@ enum Directive {
 /// limits suppression to those rule names. Name tokens stop at the first
 /// character outside `[A-Za-z0-9_-]` so block-comment terminators never leak
 /// into a name.
-fn parse_directive(comment: &str) -> Option<Directive> {
-    let (_, rest) = comment.split_once("astlog-ignore")?;
+fn parse_directive<'a>(
+    comment: &'a str,
+    charge: &mut impl FnMut(usize) -> Result<(), Error>,
+) -> Result<Option<Directive<'a>>, Error> {
+    let Some((_, rest)) = comment.split_once("astlog-ignore") else {
+        return Ok(None);
+    };
     let rest = rest.trim_start();
     let Some(names) = rest.strip_prefix(':') else {
-        return Some(Directive::All);
+        return Ok(Some(Directive::All));
     };
-    let rules: Vec<String> = names
-        .split(',')
-        .filter_map(|token| {
-            let name: String = token
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-                .collect();
-            (!name.is_empty()).then_some(name)
-        })
-        .collect();
+    let mut rules = Vec::new();
+    for token in names.split(',') {
+        let name = token.trim_start()
+            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_')))
+            .next().unwrap_or_default();
+        if !name.is_empty() {
+            charge(32)?;
+            rules.push(name);
+        }
+    }
     // A malformed named directive must never silently suppress every rule.
-    if rules.is_empty() { None } else { Some(Directive::Rules(rules)) }
+    Ok((!rules.is_empty()).then_some(Directive::Rules(rules)))
+}
+
+#[test]
+fn snippets_count_unicode_and_collapsed_whitespace() {
+    let word = "é".repeat(58);
+    assert_eq!(one_line(&format!(" {word}\n  x ")), format!("{word} x"));
+    assert_eq!(one_line(&format!(" {word}\n  xy ")), format!("{word} x…"));
 }

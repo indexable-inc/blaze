@@ -55,8 +55,9 @@ fn decimal(input: &mut &str) -> Option<usize> {
 }
 
 fn take<'s>(input: &mut &'s str, bytes: usize) -> Option<&'s str> {
-    let (left, right) = input.split_at_checked(bytes)?;
-    *input = right;
+    let source = *input;
+    let left = source.get(..bytes)?;
+    *input = source.get(bytes..)?;
     Some(left)
 }
 

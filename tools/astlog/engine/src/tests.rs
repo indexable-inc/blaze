@@ -607,3 +607,36 @@ fn a_run_past_its_row_cap_stops_naming_the_relation_and_the_rule() -> Result<(),
     assert!(matches!(error, Error::TooManySourceRows { line: 1, cap: 3 }), "{error}");
     Ok(())
 }
+
+#[test]
+fn rejected_cross_product_spends_work_even_without_derived_rows() -> Result<(), Error<GraphError>> {
+    let program = Program::<Graph>::parse(
+        "(rule (empty a) (edge a b) (edge c d) (lt 1 0))",
+    )?;
+    let edges = Edges(vec![(1, 2); 32]);
+    let mut evaluator = crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?;
+    evaluator.budget.0.set(32 * 1024);
+    assert!(matches!(evaluator.fixpoint(), Err(Error::Dsl { line: 1, .. })));
+    Ok(())
+}
+
+#[test]
+fn recursive_replacement_is_bounded_before_expansion() -> Result<(), Error<GraphError>> {
+    let program = Program::<Graph>::parse(
+        "(rule (r t) (edge a b) (text a t))
+         (rule (r u) (r t) (text-replace t \"^(.+)$\" \"$1$1\" u))",
+    )?;
+    let edges = Edges(vec![(1, 2)]);
+    let mut evaluator = crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?;
+    evaluator.budget.0.set(32 * 1024);
+    assert!(matches!(evaluator.fixpoint(), Err(Error::Dsl { .. })));
+    Ok(())
+}
+
+#[test]
+fn out_of_range_integer_and_oversized_rule_body_are_refused() {
+    let overflow = Program::<Graph>::parse("(rule (r a) (edge a 9223372036854775808))");
+    assert!(matches!(overflow, Err(Error::Dsl { line: 1, .. })));
+    let wide = format!("(rule (r a) {})", "(edge a b)".repeat(129));
+    assert!(matches!(Program::<Graph>::parse(&wide), Err(Error::Dsl { line: 1, .. })));
+}

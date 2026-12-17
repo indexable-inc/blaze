@@ -19,7 +19,7 @@ use blaze_mcp::{
     format_rpc_summary_in,
 };
 use blaze_own::{Alloc, BrandedAlloc, Heap, LinearGuard, String as OwnString, Vec as OwnVec};
-use blaze_tool_repl::host::{CliError, Phases, locate_sibling_blaze, parse_error_to_cli};
+use blaze_tool_repl::host::{CliError, Phases, capture_sibling, locate_sibling_blaze, parse_error_to_cli};
 use blaze_tool_repl::repl_driver::ReplDriver;
 use blaze_tool_rt::guarded;
 use blaze_tool_rt::sibling::normalize_tool_argv;
@@ -56,6 +56,9 @@ fn read_bounded_line<R: std::io::BufRead>(
     out.clear();
     let max_keep = MAX_MESSAGE_BYTES + 2;
     let mut oversized = false;
+    let header = b"Content-Length";
+    let mut matched = Some(0usize);
+    let mut unsupported_header = false;
     loop {
         let available = match reader.fill_buf() {
             Ok(b) => b,
@@ -67,6 +70,20 @@ fn read_bounded_line<R: std::io::BufRead>(
         }
         let newline = available.iter().position(|&b| b == b'\n');
         let len = newline.map_or(available.len(), |i| i + 1);
+        // Check even discarded bytes. Padding can push the header or colon
+        // beyond max_keep and leave its body looking like a second request.
+        for &byte in available.iter().take(len) {
+            let Some(n) = matched else { break };
+            if (n == 0 || n == header.len()) && byte.is_ascii_whitespace() {
+                continue;
+            }
+            if header.get(n).is_some_and(|next| next.eq_ignore_ascii_case(&byte)) {
+                matched = Some(n + 1);
+            } else {
+                unsupported_header = n == header.len() && byte == b':';
+                matched = None;
+            }
+        }
         let keep = len.min(max_keep.saturating_sub(out.len()));
         oversized |= keep < len;
         let chunk = available.get(..keep)
@@ -74,14 +91,7 @@ fn read_bounded_line<R: std::io::BufRead>(
         out.extend_from_slice(chunk);
         reader.consume(len);
         if newline.is_some() {
-            // Reject header framing before size recovery can dispatch its
-            // following body as an independent newline-delimited request.
-            let prefix = out.as_slice().trim_ascii_start();
-            if prefix.get(..b"Content-Length".len())
-                .is_some_and(|name| name.eq_ignore_ascii_case(b"Content-Length"))
-                && prefix.get(b"Content-Length".len()..)
-                    .is_some_and(|rest| rest.trim_ascii_start().starts_with(b":"))
-            {
+            if unsupported_header {
                 return Ok(Frame::UnsupportedHeader);
             }
             let suffix = if out.as_slice().ends_with(b"\r\n") { 2 } else { 1 };
@@ -121,102 +131,13 @@ fn execute_rpc_via_sibling_blaze<'a>(
         Ok(path) => path,
         Err(msg) => return rpc_err_response("sibling_blaze_unavailable", msg.as_str(), alloc),
     };
-    match capture_rpc(exe.as_str(), encoded.as_bytes()) {
+    match capture_sibling(exe.as_str(), &["rpc"], Some(encoded.as_bytes()), MAX_MESSAGE_BYTES) {
         Ok((status, stdout, stderr)) => decode_sibling_reply(status, &stdout, &stderr, alloc),
         Err(err) => {
             let msg = blaze_own::format_in!(alloc, "blaze rpc transport failed: {err}");
             rpc_err_response("rpc_transport", msg.as_str(), alloc)
         }
     }
-}
-
-fn read_rpc_pipe(pipe: impl std::io::Read, name: &str) -> std::io::Result<std::string::String> {
-    use std::io::{Error, Read};
-
-    let mut text = std::string::String::new();
-    let limit = u64::try_from(MAX_MESSAGE_BYTES).map_err(Error::other)?;
-    let mut bounded = pipe.take(limit + 1);
-    bounded.read_to_string(&mut text)
-        .map_err(|e| Error::other(format!("reading {name}: {e}")))?;
-    if text.len() > MAX_MESSAGE_BYTES {
-        return Err(Error::other(format!("{name} exceeds {MAX_MESSAGE_BYTES} bytes")));
-    }
-    Ok(text)
-}
-
-// Unlike wait_with_output, stop the child on the first failed or overlong
-// pipe. All three pipes must progress independently, including during stdin.
-fn capture_rpc(
-    exe: &str,
-    input: &[u8],
-) -> std::io::Result<(i32, std::string::String, std::string::String)> {
-    use std::io::{Error, Write};
-    use std::process::{Command, Stdio};
-    use std::thread::Builder;
-
-    enum Pipe {
-        Written,
-        Stdout(std::string::String),
-        Stderr(std::string::String),
-    }
-
-    let mut child = Command::new(exe)
-        .arg("rpc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let result = std::thread::scope(|scope| {
-        let exchange = (|| {
-            let mut stdin = child.stdin.take().ok_or_else(|| Error::other("missing stdin"))?;
-            let stdout = child.stdout.take().ok_or_else(|| Error::other("missing stdout"))?;
-            let stderr = child.stderr.take().ok_or_else(|| Error::other("missing stderr"))?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            let out_tx = tx.clone();
-            let err_tx = tx.clone();
-            let out = Builder::new().spawn_scoped(scope, move || {
-                out_tx.send(read_rpc_pipe(stdout, "stdout").map(Pipe::Stdout))
-            })?;
-            let err = Builder::new().spawn_scoped(scope, move || {
-                err_tx.send(read_rpc_pipe(stderr, "stderr").map(Pipe::Stderr))
-            })?;
-            let writer = Builder::new().spawn_scoped(scope, move || {
-                let written = stdin.write_all(input);
-                drop(stdin);
-                tx.send(written.map(|()| Pipe::Written))
-            })?;
-            let mut output = None;
-            let mut diagnostic = None;
-            for _ in 0..3 {
-                let result = rx.recv().map_err(Error::other)?;
-                match result? {
-                    Pipe::Written => {}
-                    Pipe::Stdout(s) => output = Some(s),
-                    Pipe::Stderr(s) => diagnostic = Some(s),
-                }
-            }
-            for worker in [out, err, writer] {
-                worker.join().map_err(|_| Error::other("RPC pipe worker panicked"))?
-                    .map_err(|_| Error::other("RPC pipe receiver closed"))?;
-            }
-            Ok::<_, Error>((
-                output.ok_or_else(|| Error::other("missing stdout result"))?,
-                diagnostic.ok_or_else(|| Error::other("missing stderr result"))?,
-            ))
-        })();
-        // Kill before scope joins blocked workers, then always reap below.
-        match exchange {
-            Err(cause) => match child.kill() {
-                Ok(()) => Err(cause),
-                Err(kill) => Err(Error::other(format!("{cause}; stopping sibling: {kill}"))),
-            },
-            Ok(pair) => Ok(pair),
-        }
-    });
-    let status = child.wait()?;
-    let (stdout, stderr) = result?;
-    let code = status.code().ok_or_else(|| Error::other(format!("sibling terminated: {status}")))?;
-    Ok((code, stdout, stderr))
 }
 
 fn decode_sibling_reply<'a>(
@@ -264,13 +185,16 @@ fn run_over_reader<R: std::io::BufRead>(
     let session_rel =
         guarded::format_scratch(raw_alloc, format_args!(".blaze/mcp-sessions/s-{session_id}"));
 
-    let mut attempted_eval = false;
+    let mut owns_workspace = false;
     let outcome: Result<Status, CliError> = BrandedAlloc::scope(raw_alloc, |brand_alloc| with alloc = raw_alloc {
         let mut core = McpCore::new();
         let session = blaze_own::cap::String::from_str(session_rel.0.as_str());
         let mut repl = LinearGuard::new(
             ReplDriver::new(guarded::guard(session, raw_alloc), raw_alloc),
-            |r: ReplDriver<'_, '_>| r.free(brand_alloc),
+            |r: ReplDriver<'_, '_>| {
+                owns_workspace = r.owns_workspace();
+                r.free(brand_alloc);
+            },
         );
         let mut line_buf = guarded::Scratch::with_capacity(4096);
 
@@ -324,7 +248,6 @@ fn run_over_reader<R: std::io::BufRead>(
                     res?;
                 }
                 Step::CallEval { id, code, reset, edition } => {
-                    attempted_eval = true;
                     let eval_resp = repl.eval(
                         cx,
                         code.as_str(),
@@ -375,11 +298,14 @@ fn run_over_reader<R: std::io::BufRead>(
         }
     });
 
-    if attempted_eval {
-        // Removing an absent directory is already a success (meta commands
-        // may never create it). Real cleanup failures must reach the caller.
+    if owns_workspace {
+        // Reject links anywhere in the session path after evaluation.
+        let root = fs.root();
         let path = Path::new(session_rel.0.as_str())?;
-        if let Err(e) = fs.root().remove_dir_all_unsynced(
+        if root.entries_confined(cx, &path)?.is_none() {
+            return outcome;
+        }
+        if let Err(e) = root.remove_dir_all_unsynced(
             cx,
             &path,
             RemoveAllOpts {
@@ -503,11 +429,19 @@ mod tests {
     }
 
     #[test]
-    fn rpc_pipe_rejects_invalid_utf8_and_excess_bytes() {
-        assert!(read_rpc_pipe(&b"bad\xfe"[..], "stdout").is_err());
-        let oversized = std::vec![b' '; MAX_MESSAGE_BYTES + 1];
-        assert!(read_rpc_pipe(oversized.as_slice(), "stderr").is_err());
-        assert!(read_rpc_pipe(&oversized[..MAX_MESSAGE_BYTES], "stdout").is_ok());
+    fn oversized_header_padding_cannot_hide_a_framed_body() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut bytes = std::vec![b' '; MAX_MESSAGE_BYTES];
+        bytes.extend_from_slice(b"Content-Length: 2\r\n{}\n");
+        let mut reader = bytes.as_slice();
+        with alloc = alloc {
+            let mut line = guarded::Scratch::new();
+            bstd::test::assert_eq!(
+                read_bounded_line(&mut reader, &mut line).expect("read"),
+                Frame::UnsupportedHeader,
+            );
+        }
     }
 
     #[test]

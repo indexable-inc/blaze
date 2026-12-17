@@ -4,7 +4,7 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 //! 100% deterministic output: identical tie-breaking independent of parallel walk order.
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_search::graph::{EntityGraph, authority_boost};
 use blaze_search::model::{DocId, Edge, EdgeKind};
@@ -18,8 +18,8 @@ use crate::query::{MAX_TERMS, Query};
 use crate::signals::doc_id_for_rel_path;
 use crate::simd_scan::{ContentScan, Snippet};
 use crate::tokenize::{
-    MatchKind, TokenMatch, basename_stem, canonical_stem_into, contains_ignore_ascii_case,
-    default_project_bucket, find_token_sequence_span, match_name_term_cased, split_path,
+    MatchKind, TokenMatch, basename_stem, canonical_stem_into, default_project_bucket, find_literal,
+    find_token_sequence_span, match_name_term_cased, split_path,
 };
 
 /// Maximum candidate nodes included in `EntityGraph` PageRank (bounds authority compute to < 0.2 ms).
@@ -191,11 +191,8 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
             candidate_term_mask |= 1u64 << ti;
         }
     }
-    if candidate_term_mask == 0 {
-        return summary;
-    }
 
-    // Check `-excluded` terms against path.
+    // Content-only hits must also respect path exclusions.
     for ex in query.excludes.iter() {
         if has_term_in_path_simd(rel_bytes, ex, case_sensitive) {
             let ex_bytes = if case_sensitive || ex.is_compound_ident {
@@ -211,6 +208,9 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
         }
     }
 
+    if candidate_term_mask == 0 && query.phrases.is_empty() {
+        return summary;
+    }
     let (parent, basename) = split_path(rel_path);
 
     for (ti, term) in query.terms.iter().take(term_count).enumerate() {
@@ -245,11 +245,8 @@ fn path_matches_phrase(path_bytes: &[u8], phrase: &[u8], case_sensitive: bool) -
     if phrase.is_empty() {
         return false;
     }
-    if case_sensitive {
-        return blaze_memchr::memmem::find(path_bytes, phrase).is_some();
-    }
-    contains_ignore_ascii_case(path_bytes, phrase)
-        || find_token_sequence_span(path_bytes, phrase).is_some()
+    find_literal(path_bytes, phrase, case_sensitive).is_some()
+        || (!case_sensitive && find_token_sequence_span(path_bytes, phrase).is_some())
 }
 
 /// Zero-allocation cross-script path matcher using `blaze_search::normalize::for_each_token`.
@@ -1016,6 +1013,7 @@ fn diversify_ranked_hits<'a>(
     let mut top_dirs = OwnVec::new_in(alloc);
     let mut dir_stem_counts: Map<OwnString<SharedAlloc<'a>>, u32, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) });
+    let mut featured_dirs = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     for hit in scored.iter() {
         if top_dirs.len() >= cfg.max_top_dirs {
             break;
@@ -1031,7 +1029,9 @@ fn diversify_ranked_hits<'a>(
         let mut sk = OwnString::new_in(alloc);
         let _ = sk.try_push_str(hit.canonical_stem.as_str());
         let _ = dir_stem_counts.insert(sk, sc.saturating_add(1));
-        let _ = top_dirs.try_push(clone_hit(hit, alloc));
+        if top_dirs.try_push(clone_hit(hit, alloc)).is_ok() {
+            let _ = featured_dirs.insert(hit.rel_path.as_str());
+        }
     }
 
     // 2. Select diversified top results (files + directories not already shown, or files primarily)
@@ -1049,14 +1049,9 @@ fn diversify_ranked_hits<'a>(
     let mut stem_first_idx: Map<OwnString<SharedAlloc<'a>>, usize, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
 
-    // Track indices skipped in pass 1 (in case total distinct items < display_limit, we can backfill cleanly).
-    let mut deferred_indices = OwnVec::new_in(alloc);
-
-    for (idx, hit) in scored.iter().enumerate() {
+    for hit in scored.iter() {
         // Don't duplicate directories already featured in `top_dirs`.
-        if hit.kind == EntryKind::Dir
-            && top_dirs.iter().any(|d| d.rel_path.as_str() == hit.rel_path.as_str())
-        {
+        if hit.kind == EntryKind::Dir && featured_dirs.contains(&hit.rel_path.as_str()) {
             continue;
         }
 
@@ -1076,12 +1071,10 @@ fn diversify_ranked_hits<'a>(
                         first.folded_similar = first.folded_similar.saturating_add(1);
                     }
                 }
-                let _ = deferred_indices.try_push(idx);
                 continue;
             }
             if pc >= cfg.max_per_project {
                 increment_map(&mut proj_omitted, hit.project_bucket.as_str(), alloc);
-                let _ = deferred_indices.try_push(idx);
                 continue;
             }
 
@@ -1103,6 +1096,8 @@ fn diversify_ranked_hits<'a>(
             }
         }
     }
+
+    drop(featured_dirs);
 
     // Build deterministic sorted list of folded clusters (largest omitted count first).
     let mut folded_clusters = OwnVec::new_in(alloc);
@@ -1338,6 +1333,7 @@ fn score_one(
 /// Standard Okapi BM25 smoothed IDF: `ln(1 + (N - df + 0.5) / (df + 0.5))`.
 #[inline]
 pub fn bm25_idf(total_docs: f32, df: f32) -> f32 {
+    let df = df.max(0.0);
     let ratio = (total_docs - df + 0.5).max(0.5) / (df + 0.5);
     ln_f32(1.0 + ratio).max(0.25)
 }

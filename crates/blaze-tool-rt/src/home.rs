@@ -6,7 +6,7 @@ use bstd::bridge::{StdPath, StdPathBuf};
 
 use blaze_paths::ROOT as HOME_FOLDER;
 use bstd::cx::Cx;
-use bstd::fs::{Dir, Fs, ReadWrite};
+use bstd::fs::{Confined, Dir, EntryKind, Fs, FsError, FsKind, FsOp, HomeError, HomeWhy, ReadWrite};
 use bstd::path::Path;
 
 use crate::cli_util::{EnvReadError, blaze_home, user_home};
@@ -100,13 +100,39 @@ impl<'a> HomeRoot<'a> {
     /// Private credentials and store data require an owner-only home.
     pub fn open_private(self, cx: &Cx, fs: &Fs) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
         let (parent, path) = self.parent_and_path()?;
-        fs.private_home(cx, parent, &path)
+        self.checked_dir(cx, fs.private_home(cx, parent, &path)?)
     }
 
     /// Open the home directory for operations that do not require a private home.
     pub fn open_dir(self, cx: &Cx, fs: &Fs) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
         let (parent, path) = self.parent_and_path()?;
-        fs.home(cx, parent, &path)
+        self.checked_dir(cx, fs.home(cx, parent, &path)?)
+    }
+
+    // Fs::home checks directory metadata through links. Inspect each component
+    // beneath its actual driver root before handing the grant to a caller.
+    // Missing directories are created lazily by the first publication.
+    fn checked_dir(self, cx: &Cx, dir: Dir<ReadWrite>) -> Result<Dir<ReadWrite>, HomeError> {
+        let refused = |why| HomeError { home: self.anchor_for_fs().into(), why };
+        let fs = dir.world().fs().ok_or_else(|| refused(HomeWhy::NoSecondTree))?;
+        let mut parent = fs.root();
+        let name = dir.name().name().ok_or_else(|| refused(HomeWhy::Dotted))?;
+        for part in name.as_str().split('/') {
+            let path = Path::new(part).map_err(|_| refused(HomeWhy::Dotted))?;
+            let stamp = parent.look(cx, &path).map_err(|err| refused(HomeWhy::Fs(err)))?;
+            match stamp.look.kind {
+                EntryKind::Gone => break,
+                EntryKind::Dir => parent = parent.subdir(&path),
+                EntryKind::Link | EntryKind::File | EntryKind::Other | EntryKind::Unknown => {
+                    return Err(refused(HomeWhy::Fs(FsError {
+                        op: FsOp::OpenDir,
+                        path: dir.name().clone(),
+                        kind: FsKind::Confined(Confined::NotADirectory),
+                    })));
+                }
+            }
+        }
+        Ok(dir)
     }
 
     /// Strips a leading `.blaze/` (or `.blaze`) prefix from a `blaze_paths::home::*` constant so
@@ -135,6 +161,9 @@ impl<'a> HomeRoot<'a> {
         frame: &bstd::mem::Frame,
     ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
         let (parent, folder) = self.split_for_fs()?;
+        if rel.starts_with(['/', '\\']) || rel.contains(':') {
+            return Err(HomeError { home: self.anchor_for_fs().into(), why: HomeWhy::Dotted });
+        }
         let rel = Self::strip_root_prefix(rel);
         let joined = if rel.is_empty() {
             bstd::mem::format_in!(frame, "{folder}")
@@ -145,7 +174,7 @@ impl<'a> HomeRoot<'a> {
             home: self.anchor_for_fs().into(),
             why: bstd::fs::HomeWhy::Dotted,
         })?;
-        fs.home(cx, parent, &path)
+        self.checked_dir(cx, fs.home(cx, parent, &path)?)
     }
 
     /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`. Accepts either
@@ -189,6 +218,21 @@ impl<'a> HomeRoot<'a> {
 mod tests {
     use super::HomeRoot;
     use bstd::fs::HomeWhy;
+
+    #[test]
+    fn home_requires_relative_subpaths_and_no_linked_components() {
+        let io = bstd::Io::sim(42);
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("filesystem");
+        let home = HomeRoot::BlazeHome("/home");
+        for path in ["/outside", "../outside", r"\outside", "C:/outside", "run/../outside"] {
+            assert!(home.open_subpath(&cx, &fs, path, cx.frame()).is_err(), "{path}");
+        }
+        let dir = home.open_dir(&cx, &fs).expect("lazy home");
+        let link = dir.name().child("run").expect("child");
+        io.with_sim(|sim| sim.symlink(&link, "/outside")).expect("simulation");
+        assert!(home.open_subpath(&cx, &fs, "run/live", cx.frame()).is_err());
+    }
 
     #[test]
     fn validate_both_home_sources_before_splitting() {

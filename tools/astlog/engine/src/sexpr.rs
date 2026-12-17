@@ -14,6 +14,10 @@ use crate::error::Error;
 /// handful of levels.
 pub(crate) const MAX_DEPTH: usize = 64;
 
+/// Maximum size of a rules file. Count forms separately to bound many tiny atoms.
+pub const MAX_RULE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FORMS: usize = 65_536;
+
 /// One form as read: a fact source parses its own atoms from these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sexpr {
@@ -34,6 +38,7 @@ impl Sexpr {
 struct Reader<'a> {
     chars: core::iter::Peekable<core::str::Chars<'a>>,
     line: usize,
+    remaining: usize,
 }
 
 impl Reader<'_> {
@@ -95,7 +100,7 @@ impl Reader<'_> {
         }
     }
 
-    fn read_atom(&mut self) -> Sexpr {
+    fn read_atom<S: core::error::Error + 'static>(&mut self) -> Result<Sexpr, Error<S>> {
         let line = self.line;
         let mut text = String::new();
         while let Some(&c) = self.chars.peek() {
@@ -103,9 +108,12 @@ impl Reader<'_> {
                 break;
             }
             text.push(c);
+            if text.len() > 256 {
+                return Err(Error::Dsl { line, message: "bare atom exceeds 256 bytes".to_owned() });
+            }
             self.bump();
         }
-        Sexpr::Atom { text, line }
+        Ok(Sexpr::Atom { text, line })
     }
 
     /// The next form, itself inside `depth` lists.
@@ -117,6 +125,10 @@ impl Reader<'_> {
         let Some(&c) = self.chars.peek() else {
             return Ok(None);
         };
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| Error::Dsl {
+            line: self.line,
+            message: format!("more than {MAX_FORMS} forms in rules file"),
+        })?;
         match c {
             '(' => {
                 let line = self.line;
@@ -139,7 +151,7 @@ impl Reader<'_> {
             }
             ')' => Err(Error::Dsl { line: self.line, message: "unexpected `)`".to_owned() }),
             '"' => self.read_string().map(Some),
-            _ => Ok(Some(self.read_atom())),
+            _ => self.read_atom().map(Some),
         }
     }
 }
@@ -151,7 +163,13 @@ impl Reader<'_> {
 /// Returns [`Error::Dsl`] on unbalanced parentheses, unterminated strings, or
 /// unknown string escapes, and [`Error::TooDeep`] on lists nested past [`MAX_DEPTH`].
 pub(crate) fn parse<S: core::error::Error + 'static>(src: &str) -> Result<Vec<Sexpr>, Error<S>> {
-    let mut reader = Reader { chars: src.chars().peekable(), line: 1 };
+    if src.len() > MAX_RULE_BYTES {
+        return Err(Error::Dsl {
+            line: 1,
+            message: format!("rules file exceeds {MAX_RULE_BYTES} bytes"),
+        });
+    }
+    let mut reader = Reader { chars: src.chars().peekable(), line: 1, remaining: MAX_FORMS };
     let mut forms = Vec::new();
     while let Some(form) = reader.read_form(0)? {
         forms.push(form);

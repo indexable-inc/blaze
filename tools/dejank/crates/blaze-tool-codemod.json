@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-codemod",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -34,6 +34,15 @@
         "crates/blaze-tool-codemod/src/codemod_command.rs",
         "crates/blaze-tool-codemod/src/main.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Bound rewrite planning and protect source replacements.",
+      "mechanism": "Limit confined traversal and reserve 512 MiB for planning and previews. Refuse executable rewrites and recheck each source under its replacement lock before synced publication.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -45,6 +54,7 @@
   "conclusions": [
     "All H41 P1 target, walk, UTF-8, atomic-write, and help issues fixed (#3924).",
     "Absolute file/directory detection and trailing-slash file-target rejection closed in H91 (#3948); zero open P0/P1 findings.",
-    "Wave-4 H176 production panic-free and Stage-0 audit closed remaining unchecked slicing and finite-enum wildcard matching (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit closed remaining unchecked slicing and finite-enum wildcard matching (#4048).",
+    "H216 covered source discovery, planning and apply. No P0 or P1 findings remain."
   ]
 }

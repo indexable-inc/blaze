@@ -17,12 +17,52 @@ use blaze_search::signals::query_signature;
 use crate::ignore::FileClass;
 use crate::query::{MAX_TERMS, Query, QueryTerm, TypeFilter};
 use crate::tokenize::{
-    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_token_sequence_span,
+    TokenIter, contains_ignore_ascii_case, eq_ignore_ascii_case, find_literal, find_token_sequence_span,
     fold_ascii, is_compound_identifier, to_ascii_lowercase_in,
 };
 
-/// Maximum regex matching steps before aborting backtracking cleanly (rule 18: bounded progress).
-const MAX_REGEX_STEPS: usize = 50_000;
+/// Bound the aggregate work per document, including all alternations and predicates.
+const MAX_REGEX_BYTES: usize = 1024;
+
+/// Bound allocations and repeated NEAR phrase merging before the AST exists.
+fn check_query_input<'a>(text: &str, alloc: SharedAlloc<'a>) -> Result<(), QueryCompileError<'a>> {
+    if text.len() > 64 * 1024 {
+        let mut message = OwnString::new_in(alloc);
+        let _ = message.try_push_str("query exceeds 64 KiB");
+        return Err(QueryCompileError { message });
+    }
+    Ok(())
+}
+
+/// The parser bounds nesting, but AND/OR and structured queries can introduce
+/// additional levels. Bound the resulting tree before DNF expansion and evaluation.
+fn check_expr(
+    expr: &QueryExpr<'_>,
+    depth: usize,
+    nodes: &mut usize,
+    regex_bytes: &mut usize,
+) -> Result<(), &'static str> {
+    if depth > 2 * bfind_expr::MAX_PARSE_DEPTH {
+        return Err("query expression is too deeply nested");
+    }
+    *nodes = nodes.checked_sub(1).ok_or("query has too many expressions")?;
+    match expr {
+        QueryExpr::And(items) | QueryExpr::Or(items) => {
+            for item in items.iter() {
+                check_expr(item, depth + 1, nodes, regex_bytes)?;
+            }
+        }
+        QueryExpr::Not(inner) | QueryExpr::Field { inner, .. } => {
+            check_expr(inner, depth + 1, nodes, regex_bytes)?;
+        }
+        QueryExpr::Regex { pattern, .. } => {
+            *regex_bytes = regex_bytes.checked_sub(pattern.len()).ok_or("regex byte limit exceeded")?;
+        }
+        QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Range(_)
+        | QueryExpr::SimilarTo { .. } => {}
+    }
+    Ok(())
+}
 
 /// Maximum words scanned during sloppy proximity phrase matching (`"a b"~5`).
 const MAX_PROX_WORDS: usize = 65_536;
@@ -49,8 +89,8 @@ pub struct CompiledBranch<'a> {
 pub struct CompiledQuery<'a> {
     /// Display/canonical query label for headers and spill files.
     pub display_query: OwnString<SharedAlloc<'a>>,
-    /// Full `bfind-expr` AST.
-    pub expr: QueryExpr<'a>,
+    /// Only the compiler may install a tree after checking its size and depth.
+    expr: QueryExpr<'a>,
     /// Boost weights and case-sensitivity hints.
     pub hints: QueryHints,
     /// Positive literals, sorted unique trigrams, and bounded DNF clauses.
@@ -102,19 +142,20 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
+        check_query_input(input, alloc)?;
         let expr = parse_query_str(input, alloc).map_err(|err| {
             let mut message = OwnString::new_in(alloc);
             let _ = write!(message, "query syntax error: {err}");
             QueryCompileError { message }
         })?;
         let hints = QueryHints { case_sensitive, ..QueryHints::DEFAULT };
-        Ok(Self::from_parsed(
+        Self::from_parsed(
             Some(input),
             ParsedQuery::single(expr, hints, alloc),
             case_sensitive,
             extra_exts,
             alloc,
-        ))
+        )
     }
 
     /// Compiles an LLM-first `--query-tab` structured query via `bfind_expr::parse_query_tab`.
@@ -124,12 +165,13 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
+        check_query_input(tab_text, alloc)?;
         let parsed = parse_query_tab(tab_text.as_bytes(), alloc).map_err(|err| {
             let mut message = OwnString::new_in(alloc);
             let _ = write!(message, "--query-tab error: {err}");
             QueryCompileError { message }
         })?;
-        Ok(Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc))
+        Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc)
     }
 
     /// Compiles an LLM-first `--query-json` structured query via `bfind_expr::parse_query_json`.
@@ -139,12 +181,13 @@ impl<'a> CompiledQuery<'a> {
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, QueryCompileError<'a>> {
+        check_query_input(json_text, alloc)?;
         let parsed = parse_query_json(json_text.as_bytes(), alloc).map_err(|err| {
             let mut message = OwnString::new_in(alloc);
             let _ = write!(message, "--query-json error: {err}");
             QueryCompileError { message }
         })?;
-        Ok(Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc))
+        Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc)
     }
 
     fn from_parsed(
@@ -153,7 +196,20 @@ impl<'a> CompiledQuery<'a> {
         cli_case_sensitive: bool,
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
-    ) -> Self {
+    ) -> Result<Self, QueryCompileError<'a>> {
+        let mut nodes = 4 * MAX_TERMS;
+        let mut regex_bytes = MAX_REGEX_BYTES;
+        let compile_error = |reason: &'static str| {
+            let mut message = OwnString::new_in(alloc);
+            let _ = message.try_push_str(reason);
+            QueryCompileError { message }
+        };
+        // Every branch is searched. Charge their combined work before extracting
+        // positive terms or copying inherited filters into any branch.
+        for expr in core::iter::once(&parsed.expr).chain(parsed.branches.iter().map(|b| &b.expr)) {
+            check_expr(expr, 1, &mut nodes, &mut regex_bytes).map_err(compile_error)?;
+        }
+        let allocation_error = || compile_error("insufficient memory compiling query");
         let case_sensitive = cli_case_sensitive || parsed.hints.case_sensitive;
         let hints = QueryHints { case_sensitive, ..parsed.hints };
         let rrf_k = if parsed.rrf_k.is_finite() && parsed.rrf_k > 0.0 {
@@ -166,7 +222,7 @@ impl<'a> CompiledQuery<'a> {
         let (display_query, force_strict) = match raw_input {
             Some(input) => {
                 let mut display = OwnString::new_in(alloc);
-                let _ = display.try_push_str(input);
+                display.try_push_str(input).map_err(|_| allocation_error())?;
                 (display, raw_uses_strict_boolean_syntax(input))
             }
             None => (format_parsed_display(&parsed, alloc), parsed.branches.is_empty()),
@@ -175,8 +231,8 @@ impl<'a> CompiledQuery<'a> {
         let mut acc = BridgeAcc::new(display_str, case_sensitive, hints, alloc);
         for ext in extra_exts {
             let mut s = OwnString::new_in(alloc);
-            let _ = s.try_push_str(ext.as_str());
-            let _ = acc.ext_filters.try_push(s);
+            s.try_push_str(ext.as_str()).map_err(|_| allocation_error())?;
+            acc.ext_filters.try_push(s).map_err(|_| allocation_error())?;
         }
 
         acc.scan_ast(&parsed.expr, None, false, true);
@@ -184,24 +240,18 @@ impl<'a> CompiledQuery<'a> {
         // Compile each weighted RRF branch cleanly, inheriting top-level extension & path filters.
         let mut compiled_branches = OwnVec::new_in(alloc);
         for QueryBranch { terms, expr, lang, weight } in parsed.branches.into_iter() {
-            let mut branch_exts = OwnVec::new_in(alloc);
-            for ext in acc.ext_filters.iter() {
-                let mut copy = OwnString::new_in(alloc);
-                let _ = copy.try_push_str(ext.as_str());
-                let _ = branch_exts.try_push(copy);
-            }
             let mut b_compiled = Self::from_parsed(
                 Some(terms.as_str()),
                 ParsedQuery::single(expr, hints, alloc),
                 case_sensitive,
-                branch_exts.as_slice(),
+                acc.ext_filters.as_slice(),
                 alloc,
-            );
+            )?;
             // Propagate top-level path/kind/size/mtime/depth filters onto every branch.
             for pf in acc.path_filters.iter() {
                 let mut copy = OwnString::new_in(alloc);
-                let _ = copy.try_push_str(pf.as_str());
-                let _ = b_compiled.legacy.path_filters.try_push(copy);
+                copy.try_push_str(pf.as_str()).map_err(|_| allocation_error())?;
+                b_compiled.legacy.path_filters.try_push(copy).map_err(|_| allocation_error())?;
             }
             if b_compiled.required_kinds_mask == 0 {
                 b_compiled.required_kinds_mask = acc.required_kinds_mask;
@@ -215,12 +265,12 @@ impl<'a> CompiledQuery<'a> {
             if b_compiled.depth_filter.is_none() {
                 b_compiled.depth_filter = acc.depth_filter;
             }
-            let _ = compiled_branches.try_push(CompiledBranch {
+            compiled_branches.try_push(CompiledBranch {
                 terms,
                 lang,
                 weight,
                 compiled: b_compiled,
-            });
+            }).map_err(|_| allocation_error())?;
         }
 
         // If ALL terms were stopwords, un-mark them so literal stopword searches work!
@@ -255,7 +305,7 @@ impl<'a> CompiledQuery<'a> {
             hints,
         };
 
-        Self {
+        Ok(Self {
             display_query,
             expr: parsed.expr,
             hints,
@@ -277,7 +327,7 @@ impl<'a> CompiledQuery<'a> {
             lang_filters: acc.lang_filters,
             allows_termless_match,
             has_termless_branch,
-        }
+        })
     }
 
     /// True if the query has no terms AND no filters/predicates/branches.
@@ -606,8 +656,7 @@ impl<'a> BridgeAcc<'a> {
         if let Some(qt) =
             QueryTerm::new_with_boost_and_fuzzy(raw, clause_id, boost, fuzzy_max_dist, self.alloc)
         {
-            let _ = self.terms.try_push(qt);
-            return true;
+            return self.terms.try_push(qt).is_ok();
         }
         false
     }
@@ -1610,7 +1659,7 @@ fn match_text_bytes(
     }
     if fuzzy_max_dist == 0 {
         if case_sensitive {
-            return blaze_memchr::memmem::find(haystack, raw.as_bytes()).is_some();
+            return find_literal(haystack, raw.as_bytes(), true).is_some();
         }
         if contains_ignore_ascii_case(haystack, lower.as_bytes()) {
             return true;
@@ -1719,39 +1768,84 @@ fn phrase_words_within_slop(
     false
 }
 
-/// Bounded pure `#![no_std]` regex matcher over line-split UTF-8/byte text.
-/// A match attempt fails closed above 128 simultaneous backtracking choices.
-/// Supports `.`, `*`, `+`, `?`, `^`, `$`, `\d`, `\w`, `\s`, escaped literals, `[abc]`/`[^a-z]`, and `|`.
+/// Byte-oriented regex matcher. Each atom has one active bit for its entire
+/// prefix, independent of how many paths reached it. The total pattern size
+/// bounds the work per byte, including character classes and alternation.
 pub fn regex_matches_any_line(pattern: &str, haystack: &[u8], case_insensitive: bool) -> bool {
-    if pattern.is_empty() {
-        return true;
+    if pattern.len() > MAX_REGEX_BYTES {
+        return false;
     }
-    // Parse whole atoms so escaped pipes and pipes in classes such as []|]
-    // are never mistaken for branch separators.
-    let mut branch = pattern.as_bytes();
-    let mut cursor = branch;
+    let mut states = [RegexState {
+        atom: AtomKind::Any,
+        optional: false,
+        repeat: false,
+        active: false,
+    }; MAX_REGEX_BYTES];
+    let mut pat = pattern.as_bytes();
     let mut classes_exhausted = false;
-    while let Some((&byte, tail)) = cursor.split_first() {
-        if byte == b'|' {
-            let Some(len) = branch.len().checked_sub(cursor.len()) else { return false };
-            let Some(prefix) = branch.get(..len) else { return false };
-            if regex_branch_matches_lines(prefix, haystack, case_insensitive) {
+    loop {
+        let anchored = pat.starts_with(b"^");
+        pat = pat.strip_prefix(b"^").unwrap_or(pat);
+        let mut count = 0;
+        // Consume complete atoms so escaped pipes and pipes in []|] stay literal.
+        while !pat.is_empty() && !pat.starts_with(b"|") && pat != b"$" && !pat.starts_with(b"$|") {
+            let Some((atom, tail)) = parse_regex_atom(pat, &mut classes_exhausted) else { return false };
+            let (rest, optional, repeat) = match tail {
+                [b'*', rest @ ..] => (rest, true, true),
+                [b'+', rest @ ..] => (rest, false, true),
+                [b'?', rest @ ..] => (rest, true, false),
+                rest => (rest, false, false),
+            };
+            let Some(slot) = states.get_mut(count) else { return false };
+            *slot = RegexState { atom, optional, repeat, active: false };
+            count += 1;
+            pat = rest;
+        }
+        let end_anchor = pat.starts_with(b"$");
+        pat = pat.strip_prefix(b"$").unwrap_or(pat);
+        let Some(branch) = states.get_mut(..count) else { return false };
+        for line in haystack.split(|&b| b == b'\n') {
+            let mut matched = true;
+            for state in branch.iter_mut() {
+                matched &= state.optional;
+                state.active = matched;
+            }
+            if matched && (!end_anchor || line.is_empty()) {
                 return true;
             }
-            branch = tail;
-            cursor = tail;
-        } else if byte == b'\\' || (byte == b'[' && !classes_exhausted) {
-            let Some((atom, rest)) = parse_regex_atom(cursor) else { return false };
-            // An unmatched opener already scanned to the end for a closing bracket.
-            if byte == b'[' && matches!(atom, AtomKind::Lit(b'[')) {
-                classes_exhausted = true;
+            let mut start = true;
+            for &byte in line {
+                // Carry the old diagonal for consumption and the new left
+                // neighbor for a zero-length transition over '?' or '*'.
+                let mut prev = start;
+                start = !anchored;
+                matched = start;
+                for state in branch.iter_mut() {
+                    let consume = prev || (state.repeat && state.active);
+                    prev = state.active;
+                    matched = (matched && state.optional)
+                        || (consume && atom_matches(state.atom, byte, case_insensitive));
+                    state.active = matched;
+                }
+                if matched && !end_anchor {
+                    return true;
+                }
             }
-            cursor = rest;
-        } else {
-            cursor = tail;
+            if matched {
+                return true;
+            }
         }
+        let Some(next) = pat.strip_prefix(b"|") else { return false };
+        pat = next;
     }
-    regex_branch_matches_lines(branch, haystack, case_insensitive)
+}
+
+#[derive(Clone, Copy)]
+struct RegexState<'a> {
+    atom: AtomKind<'a>,
+    optional: bool,
+    repeat: bool,
+    active: bool,
 }
 
 #[test]
@@ -1761,92 +1855,36 @@ fn regex_alternation_respects_class_and_escape_boundaries() {
     assert!(!regex_matches_any_line(r"^[]|]+x$|^a\|b$", b"a", false));
 }
 
-fn regex_branch_matches_lines(pat: &[u8], haystack: &[u8], ci: bool) -> bool {
-    let mut steps = 0usize;
-    let mut choices: [(&[u8], &[u8], usize); 128] = [(&[], &[], 0); 128];
-    for line in haystack.split(|&b| b == b'\n') {
-        if regex_match_line(pat, line, ci, &mut steps, &mut choices) {
-            return true;
-        }
-        if steps >= MAX_REGEX_STEPS {
-            break;
-        }
+#[test]
+fn regex_keeps_all_reachable_prefixes_without_backtracking() {
+    let pattern = "^a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*ab?$";
+    assert!(!regex_matches_any_line(pattern, b"aaaaaaaaaaaaaaaaaaaaac", false));
+    assert!(regex_matches_any_line(pattern, b"aaaaaaaaaaaaaaaaaaaaac\nAAB", true));
+    assert!(!regex_matches_any_line("^a+b?$", b"b", false));
+    assert!(regex_matches_any_line(r"\d+\$$", b"a12$", false));
+    assert!(regex_matches_any_line("^a?$", b"ab\n\ncd", false));
+    let mut late = [b'x'; 60_000];
+    if let Some(last) = late.last_mut() {
+        *last = b'y';
     }
-    false
+    assert!(regex_matches_any_line("y$", &late, false));
 }
 
-fn regex_match_line<'a>(
-    pat: &'a [u8],
-    mut line: &'a [u8],
-    ci: bool,
-    steps: &mut usize,
-    choices: &mut [(&'a [u8], &'a [u8], usize)],
-) -> bool {
-    if let Some(anchored) = pat.strip_prefix(b"^") {
-        return regex_here(anchored, line, ci, steps, choices);
-    }
-    while *steps < MAX_REGEX_STEPS {
-        if regex_here(pat, line, ci, steps, choices) {
-            return true;
-        }
-        let Some((_, tail)) = line.split_first() else { break };
-        line = tail;
-    }
-    false
-}
-
-fn regex_here<'a>(
-    mut pat: &'a [u8],
-    mut text: &'a [u8],
-    ci: bool,
-    steps: &mut usize,
-    choices: &mut [(&'a [u8], &'a [u8], usize)],
-) -> bool {
-    // Each live choice stores the remaining pattern, longest allowed suffix
-    // and next greedy candidate. Literal runs consume no backtracking space.
-    let mut depth = 0usize;
-    while *steps < MAX_REGEX_STEPS {
-        *steps += 1;
-        if *steps >= MAX_REGEX_STEPS {
-            return false;
-        }
-        if pat.is_empty() || (pat == b"$" && text.is_empty()) {
-            return true;
-        }
-        if pat != b"$" {
-            let Some((atom, tail)) = parse_regex_atom(pat) else { return false };
-            let (rest, min, max) = match tail {
-                [b'*', rest @ ..] => (rest, 0, text.len()),
-                [b'+', rest @ ..] => (rest, 1, text.len()),
-                [b'?', rest @ ..] => (rest, 0, 1),
-                rest => (rest, 1, 1),
-            };
-            let matched = text.iter().take(max).take_while(|&&b| atom_matches(atom, b, ci)).count();
-            if matched >= min {
-                if matched > min {
-                    let Some(slot) = choices.get_mut(depth) else { return false };
-                    let Some(base) = text.get(min..) else { return false };
-                    *slot = (rest, base, matched - min);
-                    depth += 1;
-                }
-                let Some(next) = text.get(matched..) else { return false };
-                text = next;
-                pat = rest;
-                continue;
-            }
-        }
-        let Some(index) = depth.checked_sub(1) else { return false };
-        let Some((rest, base, remaining)) = choices.get_mut(index) else { return false };
-        let Some(candidate) = remaining.checked_sub(1) else { return false };
-        *remaining = candidate;
-        let Some(next) = (*base).get(*remaining..) else { return false };
-        text = next;
-        pat = *rest;
-        if *remaining == 0 {
-            depth = index;
-        }
-    }
-    false
+#[test]
+fn query_limits_are_checked_before_evaluation() {
+    let alloc = blaze_own::Heap::process().shared();
+    let deeply_nested = std::format!("{}x{}", "(".repeat(1000), ")".repeat(1000));
+    assert!(CompiledQuery::from_cli_str(&deeply_nested, false, &[], alloc).is_err());
+    let containers = std::format!("{}0{}", "[".repeat(1000), "]".repeat(1000));
+    assert!(CompiledQuery::from_json(&containers, false, &[], alloc).is_err());
+    assert!(CompiledQuery::from_tab(&containers, false, &[], alloc).is_err());
+    let pattern = std::format!("/{}/", "a".repeat(MAX_REGEX_BYTES + 1));
+    assert!(CompiledQuery::from_cli_str(&pattern, false, &[], alloc).is_err());
+    let half = "a".repeat(MAX_REGEX_BYTES / 2 + 1);
+    let branches = std::format!(r#"{{branches: [{{terms: "/{half}/"}}, {{terms: "/{half}/"}}]}}"#);
+    assert!(CompiledQuery::from_tab(&branches, false, &[], alloc).is_err());
+    let wide = "x ".repeat(4 * MAX_TERMS + 1);
+    assert!(CompiledQuery::from_cli_str(&wide, false, &[], alloc).is_err());
 }
 
 #[derive(Clone, Copy)]
@@ -1859,7 +1897,10 @@ enum AtomKind<'a> {
     Class(&'a [u8]),
 }
 
-fn parse_regex_atom(pat: &[u8]) -> Option<(AtomKind<'_>, &[u8])> {
+fn parse_regex_atom<'a>(
+    pat: &'a [u8],
+    classes_exhausted: &mut bool,
+) -> Option<(AtomKind<'a>, &'a [u8])> {
     let (&byte, tail) = pat.split_first()?;
     match (byte, tail) {
         (b'.', _) => Some((AtomKind::Any, tail)),
@@ -1872,7 +1913,7 @@ fn parse_regex_atom(pat: &[u8]) -> Option<(AtomKind<'_>, &[u8])> {
             };
             Some((atom, rest))
         }
-        (b'[', _) => {
+        (b'[', _) if !*classes_exhausted => {
             let body = tail.strip_prefix(b"^").unwrap_or(tail);
             let scan = body.strip_prefix(b"]").unwrap_or(body);
             if let Some(end) = scan.iter().position(|&b| b == b']') {
@@ -1880,6 +1921,8 @@ fn parse_regex_atom(pat: &[u8]) -> Option<(AtomKind<'_>, &[u8])> {
                 let class = tail.get(..tail.len().checked_sub(rest.len())?.checked_sub(1)?)?;
                 return Some((AtomKind::Class(class), rest));
             }
+            // The entire remaining suffix has no closing bracket.
+            *classes_exhausted = true;
             Some((AtomKind::Lit(byte), tail))
         }
         (other, _) => Some((AtomKind::Lit(other), tail)),

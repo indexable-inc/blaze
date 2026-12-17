@@ -19,6 +19,7 @@ use core::ops::Range;
 
 use blaze_hash::{HashMap, HashSet};
 
+use crate::Budget;
 use crate::error::Error;
 use crate::program::{AppAtom, BodyAtom, CASES, Language, Program, Term};
 
@@ -33,6 +34,13 @@ pub enum Value<N> {
 }
 
 impl<N> Value<N> {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len().saturating_add(32),
+            Self::Int(_) | Self::Node(_) => 32,
+        }
+    }
+
     /// What kind of value this is, for errors.
     #[must_use]
     pub const fn what(&self) -> &'static str {
@@ -45,6 +53,10 @@ impl<N> Value<N> {
 }
 
 pub type Row<N> = Vec<Value<N>>;
+
+fn row_cost<N>(row: &[Value<N>]) -> usize {
+    row.iter().fold(32usize, |cost, value| cost.saturating_add(value.cost()))
+}
 
 /// One binding of a body's variables, by name.
 pub type Binding<N> = HashMap<String, Value<N>, Global>;
@@ -285,9 +297,11 @@ pub struct Evaluator<'p, F: Facts> {
     program: &'p Program<F::Lang>,
     facts: &'p F,
     limits: Limits,
+    pub(super) budget: Budget<<F::Lang as Language>::Error>,
     /// Rows stored: derived, and kept in `asked`.
     held: Cell<usize>,
     names: Vec<String>,
+    relation_ids: BTreeMap<&'p str, usize>,
     rules: Vec<CompiledRule<'p, <F::Lang as Language>::Atom, F::Node>>,
     relations: Vec<Relation<F::Node>>,
     /// Each source atom's rows by the inputs it was asked with, for the run: a recursive rule
@@ -313,12 +327,24 @@ enum Rows<'a, N> {
 }
 
 impl<N: Clone + PartialEq> Rows<'_, N> {
-    fn advance(&mut self, args: &[Arg<N>], env: &mut Env<N>) -> Option<Vec<usize>> {
+    fn advance<S: core::error::Error + 'static>(
+        &mut self,
+        args: &[Arg<N>],
+        env: &mut Env<N>,
+        budget: &Budget<S>,
+        line: usize,
+    ) -> Result<Option<Vec<usize>>, Error<S>> {
+        let mut attempt = |row: &Row<N>| {
+            if let Err(error) = budget.charge(line, row_cost(row)) {
+                return Some(Err(error));
+            }
+            unify(args, row, env).map(Ok)
+        };
         match self {
-            Self::Scan(rows) => rows.find_map(|row| unify(args, row, env)),
-            Self::Source(rows, ids) => ids.find_map(|id| unify(args, rows.get(id)?, env)),
-            Self::Owned(rows) => rows.find_map(|row| unify(args, &row, env)),
-            Self::Test(passed) => core::mem::take(passed).then(Vec::new),
+            Self::Scan(rows) => rows.find_map(attempt).transpose(),
+            Self::Source(rows, ids) => ids.find_map(|id| attempt(rows.get(id)?)).transpose(),
+            Self::Owned(rows) => rows.find_map(|row| attempt(&row)).transpose(),
+            Self::Test(passed) => Ok(core::mem::take(passed).then(Vec::new)),
         }
     }
 }
@@ -335,9 +361,13 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         limits: Limits,
     ) -> Result<Self, FError<F>> {
         let mut names: Vec<String> = Vec::new();
+        let mut relation_ids = BTreeMap::new();
         let mut relations = Vec::new();
         for rule in &program.rules {
-            if !names.contains(&rule.name) {
+            if let alloc::collections::btree_map::Entry::Vacant(entry) =
+                relation_ids.entry(rule.name.as_str())
+            {
+                entry.insert(names.len());
                 names.push(rule.name.clone());
                 relations.push(Relation::new(rule.head_vars.clone()));
             }
@@ -346,8 +376,10 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             program,
             facts,
             limits,
+            budget: Budget::new(),
             held: Cell::new(0),
             names,
+            relation_ids,
             rules: Vec::new(),
             relations,
             asked: RefCell::new(HashMap::new_in(Global)),
@@ -371,7 +403,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
     }
 
     fn relation(&self, name: &str) -> Result<usize, FError<F>> {
-        self.names.iter().position(|n| n == name).ok_or_else(|| {
+        self.relation_ids.get(name).copied().ok_or_else(|| {
             Error::Internal { what: format!("relation `{name}` missing from the program") }
         })
     }
@@ -403,7 +435,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     None => {
                         let relation = self.relation(&app.name)?;
                         let args = args(&mut names, &app.args, true);
-                        let index = self.index_of(relation, &args)?;
+                        let index = self.index_of(relation, &args, app.line)?;
                         let recursive = false;
                         Step::Scan { relation, args, index, recursive }
                     }
@@ -414,7 +446,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                         Some(builtin) => Step::NotBuiltin { builtin, app, args },
                         None => {
                             let relation = self.relation(&app.name)?;
-                            let index = self.index_of(relation, &args)?;
+                            let index = self.index_of(relation, &args, app.line)?;
                             Step::Not { relation, args, index }
                         }
                     }
@@ -423,7 +455,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     let relation = self.relation(&count.inner.name)?;
                     // Local variables get slots that nothing after the count reads.
                     let args = args(&mut names, &count.inner.args, true);
-                    let index = self.index_of(relation, &args)?;
+                    let index = self.index_of(relation, &args, count.inner.line)?;
                     let mut result =
                         crate::eval::args(&mut names, core::slice::from_ref(&count.result), true);
                     let result = result.pop().ok_or_else(|| {
@@ -455,6 +487,11 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         inputs: Vec<Option<Value<F::Node>>>,
         pending: usize,
     ) -> Result<Rc<Vec<Row<F::Node>>>, FError<F>> {
+        // A miss retains a key even if the source returns no rows.
+        let cost = inputs.iter().fold(128usize, |sum, input| {
+            sum.saturating_add(input.as_ref().map_or(32, Value::cost))
+        });
+        self.budget.charge(line, cost)?;
         let key = (occurrence, inputs);
         if let Some(rows) = self.asked.borrow().get(&key) {
             return Ok(Rc::clone(rows));
@@ -469,13 +506,16 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         if held > self.limits.rows.saturating_sub(pending) {
             return Err(Error::TooManySourceRows { line, cap: self.limits.rows });
         }
+        for row in &rows {
+            self.budget.charge(line, row_cost(row))?;
+        }
         self.held.set(held);
         let rows = Rc::new(rows);
         self.asked.borrow_mut().insert(key, Rc::clone(&rows));
         Ok(rows)
     }
 
-    fn index_of(&mut self, relation: usize, args: &[Arg<F::Node>]) -> Result<Option<usize>, FError<F>> {
+    fn index_of(&mut self, relation: usize, args: &[Arg<F::Node>], line: usize) -> Result<Option<usize>, FError<F>> {
         let columns: Vec<usize> =
             args.iter().enumerate().filter(|(_, arg)| arg.is_input()).map(|(at, _)| at).collect();
         let rel = self.relations.get_mut(relation).ok_or_else(|| Error::Internal {
@@ -486,6 +526,12 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         }
         if columns.is_empty() {
             return Ok(None);
+        }
+        // Rewrites may request a new index after fixpoint, over an already full table.
+        if !rel.indexes.iter().any(|index| index.columns == columns) {
+            for row in &rel.rows {
+                self.budget.charge(line, row_cost(row).saturating_add(128))?;
+            }
         }
         rel.index(&columns).map(Some).ok_or_else(|| Error::Internal {
             what: format!("invalid index columns for relation {relation}"),
@@ -506,7 +552,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
 
     fn stratum(&mut self, stratum: &[usize]) -> Result<(), FError<F>> {
         let members = stratum.iter().map(|&rule| self.rules.get(rule).map(|r| r.relation))
-            .collect::<Option<Vec<_>>>().ok_or_else(|| Error::Internal {
+            .collect::<Option<alloc::collections::BTreeSet<_>>>().ok_or_else(|| Error::Internal {
                 what: "stratum refers to a missing rule".to_owned(),
             })?;
         for &rule in stratum {
@@ -518,6 +564,10 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 }
             }
         }
+        let Some(first) = stratum.first().and_then(|&id| self.rules.get(id)) else {
+            return Ok(());
+        };
+        let line = first.line;
         // Round 0: everything known.
         let mut before: Vec<usize> = self.relations.iter().map(|r| r.rows.len()).collect();
         let mut staged = Vec::new();
@@ -525,6 +575,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             self.run_rule(rule, None, &before, &before, &mut staged)?;
         }
         loop {
+            self.budget.charge(line, before.len().saturating_mul(16))?;
             let delta_from = before.clone();
             let mut grew = false;
             for (relation, row) in staged.drain(..) {
@@ -542,12 +593,11 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             }
             before = self.relations.iter().map(|r| r.rows.len()).collect();
             for &rule in stratum {
-                let positions: Vec<usize> = self.rules.get(rule).ok_or_else(|| Error::Internal {
+                let body = &self.rules.get(rule).ok_or_else(|| Error::Internal {
                     what: format!("missing rule {rule}"),
-                })?
-                    .body
-                    .steps
-                    .iter()
+                })?.body;
+                self.budget.charge(line, body.steps.len())?;
+                let positions: Vec<usize> = body.steps.iter()
                     .enumerate()
                     .filter(|(_, step)| matches!(step, Step::Scan { recursive: true, .. }))
                     .map(|(at, _)| at)
@@ -576,14 +626,20 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             .zip(self.names.get(compiled.relation)).ok_or_else(|| Error::Internal {
                 what: format!("missing relation for rule {rule}"),
             })?;
+        self.budget.charge(compiled.line, compiled.body.names.len().saturating_mul(32))?;
         let mut env: Env<F::Node> = vec![None; compiled.body.names.len()];
-        let windows = Windows { delta, from, to };
+        let windows = Windows { delta, from, to, line: compiled.line };
         self.solve(&compiled.body, &windows, &mut env, staged, &mut |env, staged| {
-            let row = compiled.head.iter().map(|&slot| env.get(slot).cloned().flatten()).collect::<Option<_>>();
+            let row: Option<Row<F::Node>> = compiled.head.iter().map(|&slot| env.get(slot).cloned().flatten()).collect::<Option<_>>();
             match row {
-                // A row the relation has already costs nothing to make again.
-                Some(row) if relation.seen.contains(&row) => Ok(()),
                 Some(row) => {
+                    let cost = row_cost(&row);
+                    self.budget.charge(compiled.line, cost)?;
+                    if relation.seen.contains(&row) {
+                        return Ok(());
+                    }
+                    let copies = relation.indexes.len().saturating_add(1);
+                    self.budget.charge(compiled.line, cost.saturating_add(128).saturating_mul(copies))?;
                     if self.held.get().saturating_add(staged.len()) >= self.limits.rows {
                         return Err(Error::TooManyRows {
                             relation: name.clone(),
@@ -616,6 +672,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         loop {
             let at = stack.len();
             if let Some(step) = body.steps.get(at) {
+                self.budget.charge(windows.line, 32)?;
                 let (args, rows) = self.step_rows(step, at, windows, env, out.len())?;
                 stack.push((args, rows, Vec::<usize>::new()));
             } else {
@@ -626,7 +683,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                     return Ok(());
                 };
                 clear(env, bound);
-                if let Some(set) = rows.advance(args, env) {
+                if let Some(set) = rows.advance(args, env, &self.budget, windows.line)? {
                     *bound = set;
                     break;
                 }
@@ -643,6 +700,15 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         env: &mut Env<F::Node>,
         pending: usize,
     ) -> Result<(&'a [Arg<F::Node>], Rows<'a, F::Node>), FError<F>> {
+        // Charge argument construction and key hashing even when an index lookup misses.
+        let args = match step {
+            Step::Scan { args, .. } | Step::Not { args, .. } | Step::Count { args, .. }
+            | Step::Source { args, .. } | Step::NotSource { args, .. }
+            | Step::Builtin { args, .. } | Step::NotBuiltin { args, .. } => args,
+        };
+        for arg in args {
+            self.budget.charge(windows.line, input(arg, env).as_ref().map_or(16, Value::cost))?;
+        }
         let lookup = |id: usize| -> Result<&'a Relation<F::Node>, FError<F>> {
             self.relations.get(id).ok_or_else(|| Error::Internal {
                 what: format!("missing relation {id}"),
@@ -665,6 +731,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 for row in candidates::<_, <F::Lang as Language>::Error>(
                     rel, *index, args, env, window,
                 )? {
+                    self.budget.charge(windows.line, row_cost(row))?;
                     if let Some(set) = unify(args, row, env) {
                         clear(env, &set);
                         found = true;
@@ -680,6 +747,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 for row in candidates::<_, <F::Lang as Language>::Error>(
                     rel, *index, args, env, window,
                 )? {
+                    self.budget.charge(windows.line, row_cost(row))?;
                     if let Some(set) = unify(args, row, env) {
                         clear(env, &set);
                         count = count.checked_add(1).ok_or_else(|| Error::Internal {
@@ -699,9 +767,14 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let inputs: Vec<Option<Value<F::Node>>> =
                     args.iter().map(|arg| input(arg, env)).collect();
                 let rows = self.source_rows(*occurrence, atom, *line, inputs.clone(), pending)?;
-                let any = rows.iter().any(|row| {
-                    row.iter().zip(&inputs).all(|(value, input)| input.as_ref().is_none_or(|it| it == value))
-                });
+                let mut any = false;
+                for row in rows.iter() {
+                    self.budget.charge(*line, row_cost(row))?;
+                    if row.iter().zip(&inputs).all(|(value, input)| input.as_ref().is_none_or(|it| it == value)) {
+                        any = true;
+                        break;
+                    }
+                }
                 (args.as_slice(), Rows::Test(!any))
             }
             Step::Builtin { builtin, app, args } => {
@@ -711,6 +784,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let rows = self.builtin(*builtin, app, args, env)?;
                 let mut held = false;
                 for row in &rows {
+                    self.budget.charge(app.line, row_cost(row))?;
                     if let Some(set) = unify(args, row, env) {
                         clear(env, &set);
                         held = true;
@@ -735,6 +809,19 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             app.regex.as_ref().ok_or_else(|| {
                 Error::Internal { what: format!("{} at rules:{} has no regex", app.name, app.line) }
             })
+        };
+        // Counted repetitions can compile to far more instructions than their spelling.
+        // Otherwise charge the pattern length and the number of live capture groups.
+        let search_cost = |bytes: usize, groups: usize| -> Result<usize, FError<F>> {
+            let Some(Term::Text(pattern)) = app.args.get(1) else {
+                return Err(Error::Internal { what: format!("missing pattern at rules:{}", app.line) });
+            };
+            let width = if pattern.contains('{') {
+                crate::program::MAX_REGEX_INSTRUCTIONS
+            } else {
+                pattern.len().saturating_add(1)
+            };
+            Ok(bytes.saturating_add(8).saturating_mul(width).saturating_mul(groups))
         };
         let value = |at: usize| -> Result<Value<F::Node>, FError<F>> {
             args.get(at).and_then(|arg| input(arg, env)).ok_or_else(|| {
@@ -782,6 +869,10 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 }),
             }
         };
+        let copied = |text: Cow<'_, str>| -> Result<Value<F::Node>, FError<F>> {
+            self.budget.charge(app.line, text.len())?;
+            Ok(Value::Text(Arc::from(text.as_ref())))
+        };
         let holds = |yes: bool, row: Row<F::Node>| if yes { vec![row] } else { Vec::new() };
         Ok(match builtin {
             Builtin::Parent => {
@@ -799,6 +890,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 seen.insert(descendant);
                 let mut current = facts.parent(descendant);
                 while let Some(up) = current {
+                    self.budget.charge(app.line, 128)?;
                     if !seen.insert(up) {
                         return Err(Error::Internal { what: format!("parent cycle at rules:{}", app.line) });
                     }
@@ -817,15 +909,18 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             }
             Builtin::Text => {
                 let n = node(0)?;
-                vec![vec![Value::Node(n), Value::Text(Arc::from(facts.text(n).as_ref()))]]
+                vec![vec![Value::Node(n), copied(facts.text(n))?]]
             }
             Builtin::Kind => {
                 let n = node(0)?;
-                vec![vec![Value::Node(n), Value::Text(Arc::from(facts.kind(n).as_ref()))]]
+                vec![vec![Value::Node(n), copied(facts.kind(n))?]]
             }
             Builtin::SameText => {
                 let (first, second) = (value(0)?, value(1)?);
-                let equal = facts.value_text(&first) == facts.value_text(&second);
+                let left = facts.value_text(&first);
+                let right = facts.value_text(&second);
+                self.budget.charge(app.line, left.len().min(right.len()))?;
+                let equal = left == right;
                 holds(equal, vec![first, second])
             }
             Builtin::SameFile => {
@@ -835,11 +930,14 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             }
             Builtin::FilePath => {
                 let (file, _) = span(0)?;
-                vec![vec![value(0)?, Value::Text(Arc::from(facts.path(file).as_ref()))]]
+                vec![vec![value(0)?, copied(facts.path(file))?]]
             }
             Builtin::TextMatch => {
                 let subject = value(0)?;
-                let matched = regex()?.is_match(&facts.value_text(&subject));
+                let text = facts.value_text(&subject);
+                let regex = regex()?;
+                self.budget.charge(app.line, search_cost(text.len(), 1)?)?;
+                let matched = regex.is_match(&text);
                 holds(matched, vec![subject, value(1)?])
             }
             Builtin::TextCapture => {
@@ -848,8 +946,10 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let text = facts.value_text(&subject);
                 // The first match; a group that took no part in it binds empty text, as `$n`
                 // of a replacement writes it.
-                let row = regex()?.captures(&text).map(|groups| {
-                    let mut row = Vec::with_capacity(args.len());
+                let regex = regex()?;
+                self.budget.charge(app.line, search_cost(text.len(), regex.captures_len())?)?;
+                let row = regex.captures(&text).map(|groups| {
+                    let mut row = Vec::new();
                     row.push(subject.clone());
                     row.push(pattern.clone());
                     row.extend(groups.iter().skip(1).map(|group| {
@@ -863,9 +963,33 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                 let subject = value(0)?;
                 let replacement = value(2)?;
                 let text = facts.value_text(&subject);
-                // The replacement's every `$` was checked against the pattern's groups at load.
-                let replaced = regex()?.replace_all(&text, facts.value_text(&replacement).as_ref());
-                let replaced = Value::Text(Arc::from(replaced.as_ref()));
+                let regex = regex()?;
+                let expansion = facts.value_text(&replacement);
+                let mut out = String::new();
+                let mut last = 0;
+                let invalid = || -> FError<F> {
+                    Error::Internal { what: format!("invalid regex span at rules:{}", app.line) }
+                };
+                let mut matches = regex.captures_iter(&text);
+                loop {
+                    // A search can read the entire remaining suffix even on a short match.
+                    let tail = text.get(last..).ok_or_else(invalid)?;
+                    let cost = search_cost(tail.len(), regex.captures_len())?;
+                    self.budget.charge(app.line, cost)?;
+                    let Some(groups) = matches.next() else {
+                        out.push_str(tail);
+                        break;
+                    };
+                    let whole = groups.get(0).ok_or_else(invalid)?;
+                    // Every reference expands to at most the length of the whole match.
+                    let upper = expansion.len().saturating_mul(whole.as_str().len().max(1));
+                    self.budget.charge(app.line, upper)?;
+                    out.push_str(text.get(last..whole.start()).ok_or_else(invalid)?);
+                    groups.expand(&expansion, &mut out);
+                    last = whole.end();
+                }
+                drop(matches);
+                let replaced = copied(Cow::Borrowed(&out))?;
                 vec![vec![subject, value(1)?, replacement, replaced]]
             }
             Builtin::Case => {
@@ -877,6 +1001,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
                         what: format!("case at rules:{} ran with a style load did not check", app.line),
                     });
                 };
+                self.budget.charge(app.line, text.len().saturating_mul(4))?;
                 let cased = recase(&text, case).ok_or_else(|| {
                     Error::CaseNotIdentifier { line: app.line, text: text.to_string() }
                 })?;
@@ -884,7 +1009,9 @@ impl<'p, F: Facts> Evaluator<'p, F> {
             }
             Builtin::MisgroupedDigits => {
                 let subject = value(0)?;
-                let fixed = regroup_digits(&facts.value_text(&subject));
+                let text = facts.value_text(&subject);
+                self.budget.charge(app.line, text.len().saturating_mul(4))?;
+                let fixed = regroup_digits(&text);
                 fixed
                     .map(|fixed| vec![subject, Value::Text(Arc::from(fixed.as_str()))])
                     .into_iter()
@@ -909,12 +1036,15 @@ impl<'p, F: Facts> Evaluator<'p, F> {
         let body = self.compile(atoms)?;
         let mut out = Vec::new();
         let ends: Vec<usize> = self.relations.iter().map(|r| r.rows.len()).collect();
-        let windows = Windows { delta: None, from: &ends, to: &ends };
+        let windows = Windows { delta: None, from: &ends, to: &ends, line };
         let mut env: Env<F::Node> = vec![None; body.names.len()];
         let cap = self.limits.rows;
         self.solve(&body, &windows, &mut env, &mut out, &mut |env, out| {
             if self.held.get().saturating_add(out.len()) >= cap {
                 return Err(Error::TooManyBindings { line, cap });
+            }
+            for name in &body.names {
+                self.budget.charge(line, name.len().saturating_add(128))?;
             }
             let binding = body
                 .names
@@ -938,6 +1068,7 @@ impl<'p, F: Facts> Evaluator<'p, F> {
 
 /// Which rows each scan of the rule being run reads.
 struct Windows<'a> {
+    line: usize,
     delta: Option<usize>,
     from: &'a [usize],
     to: &'a [usize],

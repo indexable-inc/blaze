@@ -398,11 +398,18 @@ fn ignore_rules_and_file_classifier() {
     assert_eq!(classify_file("README.md"), FileClass::Doc);
 
     let mut stack = IgnoreStack::new(alloc);
-    stack.push_gitignore_bytes("", b"*.log\n!important.log\nbuild/\n", alloc);
+    assert!(stack.push_gitignore_bytes("", b"*.log\n!important.log\nbuild/\n", alloc));
     assert!(stack.is_ignored("app.log", "app.log", false, alloc));
     assert!(!stack.is_ignored("important.log", "important.log", false, alloc));
     assert!(stack.is_ignored("build", "build", true, alloc));
     assert!(!stack.is_ignored("build", "build", false, alloc));
+
+    let mut anchored = IgnoreStack::new(alloc);
+    assert!(anchored.push_gitignore_bytes("", b"/*.log\n\xff\n**/a?c\n", alloc));
+    assert!(anchored.is_ignored("app.log", "app.log", false, alloc));
+    assert!(!anchored.is_ignored("sub/app.log", "app.log", false, alloc));
+    assert!(anchored.is_ignored("sub/dir/abc", "abc", false, alloc));
+    assert!(!anchored.is_ignored("sub/dir/abbc", "abbc", false, alloc));
 }
 
 #[test]
@@ -422,7 +429,9 @@ fn structured_tab_json_and_cli_parsing() {
             assert_eq!(a.limit, 15);
             assert_eq!(a.format, OutputFormat::Tab);
         }
-        other => panic!("expected Run, got {other:?}"),
+        other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Run, got {other:?}")
+        }
     }
 
     assert!(parse_args(&["--nonexistent-flag", "foo"], alloc).is_err());
@@ -682,6 +691,77 @@ fn index_rejects_corrupt_truncated_bad_magic_version_and_root_loudly() {
 }
 
 #[test]
+fn v4_rejects_forged_layout_paths_and_postings_with_valid_checksums() {
+    use crate::index::{HEADER_LEN, inspect_merkle_prefix, validate_index_header};
+
+    let root = [7; 32];
+    let mut builder = IndexBuilder::new(root, default_test_index_cfg(), 100, test_alloc());
+    builder.add_dir("src", "demo", 1, false, 100);
+    builder.add_file_with_trigrams(code_input("src/a", "demo", 3, 100), 1, false, true, &[0]);
+    builder.add_file_with_trigrams(code_input("src/b", "demo", 3, 100), 0, false, false, &[]);
+    builder.add_file_with_trigrams(code_input("src/c", "demo", 3, 100), 1, true, true, &[]);
+    let (bytes, _) = builder.finish_to_bytes().unwrap();
+    let original = bytes.as_slice();
+    assert_eq!(INDEX_VERSION, 4);
+    validate_index_header(&original[..HEADER_LEN], original.len()).unwrap();
+    IndexView::open(original, Some(root)).unwrap();
+    let info = inspect_merkle_prefix(original).unwrap();
+    assert_eq!(info.chunk_count, 1);
+    assert_eq!(&original[info.meta_end..info.payload_end], &[0]);
+    for end in 0..original.len() {
+        assert!(IndexView::open(&original[..end], Some(root)).is_err());
+    }
+
+    // In a single-chunk index the chunk digest and Merkle root are identical.
+    let reject = |offset: usize, replacement: &[u8]| {
+        let mut forged = original.to_vec();
+        forged[offset..offset + replacement.len()].copy_from_slice(replacement);
+        if (64..88).contains(&offset) || (104..136).contains(&offset) {
+            assert!(validate_index_header(&forged[..HEADER_LEN], forged.len()).is_err());
+        }
+        let end = info.payload_end;
+        let digest = blaze_blake3::hash(&forged[..end]);
+        forged[end..end + 32].copy_from_slice(&digest);
+        forged[end + 36..].copy_from_slice(&digest);
+        for result in [IndexView::open(&forged, Some(root)), IndexView::open_lazy(&forged, Some(root))] {
+            assert!(
+                matches!(result, Err(IndexError::CorruptLayout(_) | IndexError::InvalidUtf8(_))),
+                "unexpected result at offset {offset} for {replacement:?}: {result:?}"
+            );
+        }
+    };
+
+    // Table counts, chunk count, aggregate counters, and arena lengths.
+    for offset in [64, 68, 72, 76, 80, 84] {
+        reject(offset, &u32::MAX.to_le_bytes());
+    }
+    for offset in [88, 96, 104, 112, 120, 128] {
+        reject(offset, &u64::MAX.to_le_bytes());
+    }
+    let dir = HEADER_LEN + 8 + "demo".len();
+    let file = dir + 24 + "src".len();
+    let path = file + 3 * 36;
+    assert_eq!(&original[path..path + 5], b"src/a");
+    reject(dir + 6, &0u16.to_le_bytes());
+    reject(file + 6, &1u16.to_le_bytes());
+    reject(dir + 24, b"../");
+    reject(file + 8, &u32::MAX.to_le_bytes()); // bucket id
+    reject(file + 4, &u16::MAX.to_le_bytes()); // path length
+    for bad in [b"../aa", b"/root", b"a//bb", b"a/./b", b"a/\0bb", b"a/\xffbb"] {
+        reject(path, bad);
+    }
+    let trigram = info.meta_end - 20;
+    reject(trigram - 4, &u32::MAX.to_le_bytes()); // always-scan id
+    reject(trigram + 4, &u32::MAX.to_le_bytes()); // posting count
+    reject(trigram + 8, &u64::MAX.to_le_bytes()); // posting offset
+    reject(trigram + 16, &u32::MAX.to_le_bytes()); // posting length
+    // Non-indexed, always-scan, out-of-range, and truncated varint.
+    for id in [1, 2, 3, 0x80] {
+        reject(info.meta_end, &[id]);
+    }
+}
+
+#[test]
 fn trigram_candidate_set_is_100_percent_superset_of_brute_force() {
     let alloc = test_alloc();
     let root_hash = hash_root_path(b"/Volumes/Projects/recall-test");
@@ -915,7 +995,9 @@ fn cli_parses_index_flags() {
             assert!(a.query.is_empty());
             assert_eq!(a.root.as_ref().unwrap().as_str(), "/Volumes/Projects");
         }
-        other => panic!("expected Run, got {other:?}"),
+        other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Run, got {other:?}")
+        }
     }
 
     match parse_args(&["--reindex", "--index-path", "/tmp/custom.bidx", "insta story", "/Volumes/Projects"], alloc).unwrap() {
@@ -925,7 +1007,9 @@ fn cli_parses_index_flags() {
             assert_eq!(a.query.as_str(), "insta story");
             assert_eq!(a.root.as_ref().unwrap().as_str(), "/Volumes/Projects");
         }
-        other => panic!("expected Run, got {other:?}"),
+        other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Run, got {other:?}")
+        }
     }
 
     match parse_args(&["--no-index", "foo"], alloc).unwrap() {
@@ -933,7 +1017,9 @@ fn cli_parses_index_flags() {
             assert!(a.no_index);
             assert_eq!(a.query.as_str(), "foo");
         }
-        other => panic!("expected Run, got {other:?}"),
+        other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Run, got {other:?}")
+        }
     }
 
     assert!(parse_args(&["--index-only", "--no-index"], alloc).is_err());
@@ -991,6 +1077,17 @@ fn expressive_queries_tab_json_explain_and_boolean_eval() {
     };
     assert!(!eval_query_on_doc(&cq, &ctx_excl), "!install must exclude matching doc");
 
+    let content_only = DocEvalContext {
+        rel_path: "docs/readme.md",
+        basename: "readme.md",
+        parent: "docs",
+        ext: Some("md"),
+        ..ctx_hit
+    };
+    assert!(eval_query_on_doc(&cq, &content_only));
+    let excluded_body = DocEvalContext { content_bytes: ctx_excl.content_bytes, ..content_only };
+    assert!(!eval_query_on_doc(&cq, &excluded_body));
+
     // Proximity phrase `"post story"~5` matches within 5 words, rejects beyond 5 words!
     let cq_prox = CompiledQuery::from_cli_str("\"post story\"~3", false, &[], alloc).unwrap();
     let ctx_near = DocEvalContext { content_bytes: Some(b"post an instagram story today"), ..ctx_hit };
@@ -1031,14 +1128,18 @@ fn expressive_queries_tab_json_explain_and_boolean_eval() {
             assert!(a.explain);
             assert_eq!(a.query.as_str(), "(insta OR instagram) AND story !install");
         }
-        other => panic!("expected Run, got {other:?}"),
+        other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Run, got {other:?}")
+        }
     }
     match parse_args(&["--query-tab", "{must: [\"story\"]}", "/tmp"], alloc).unwrap() {
         CliOutcome::Run(a) => {
             assert_eq!(a.query_tab.as_ref().unwrap().as_str(), "{must: [\"story\"]}");
             assert_eq!(a.root.as_ref().unwrap().as_str(), "/tmp");
         }
-        other => panic!("expected Run, got {other:?}"),
+        other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Run, got {other:?}")
+        }
     }
     assert!(parse_args(&["--query-tab", "{}", "--query-json", "{}"], alloc).is_err());
     assert!(matches!(parse_args(&["--emit-msl"], alloc).unwrap(), CliOutcome::Run(a) if a.emit_msl));
@@ -1329,6 +1430,7 @@ fn on_demand_per_chunk_merkle_verification_catches_corrupt_touched_chunk() {
 
     let corrupt_view = IndexView::open_lazy(&corrupt, Some(root_hash))
         .expect("open_lazy skips untouched tail posting chunk");
+    assert!(corrupt_view.trigram_entry(corrupt_view.trigram_count() - 1).is_none());
     assert_eq!(
         query_candidates(&corrupt_view, &q_hi, usize::MAX, &[], alloc).unwrap_err(),
         IndexError::ChecksumMismatch,
@@ -1394,8 +1496,7 @@ fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
 
     let my_pid = std::process::id();
     let dir = std::env::temp_dir().join(std::format!("bfind-lock-test-{my_pid}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    std::fs::create_dir(&dir).expect("create exclusive temp dir");
     let lock_path = dir.join("test.bidx.refresh.lock");
     let cpath = CString::new(lock_path.as_os_str().as_bytes()).expect("cstring");
     let sys_path = SysPath::new(cpath.as_c_str());
@@ -1450,7 +1551,8 @@ fn refresh_lock_atomic_excl_and_stale_pid_reaping() {
         my_pid
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_file(&lock_path).expect("remove test lock");
+    std::fs::remove_dir(&dir).expect("remove empty test dir");
 }
 
 #[test]
@@ -1514,6 +1616,9 @@ fn pretty_color_highlights_paths_snippets_stems_and_merges_overlaps() {
         alloc,
     );
     assert_eq!(merged.as_slice(), [(0, 9), (10, 15)]);
+
+    let overlapping = collect_highlight_spans("🚀ééé!", &["éé"], true, alloc);
+    assert_eq!(overlapping.as_slice(), [(4, 10)]);
 
     // 2. Non-ASCII UTF-8 text highlights cleanly without panics!
     let utf8_spans = collect_highlight_spans("孫志邈 Instagram ストーリー story", &["instagram", "story"], false, alloc);
@@ -2011,21 +2116,27 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
             assert_eq!(v.actor, ActorKind::Llm);
             assert_eq!(v.format, OutputFormat::Tab);
         }
-        other => panic!("expected Vote, got {other:?}"),
+        other @ (CliOutcome::Run(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Vote, got {other:?}")
+        }
     }
     match parse_args(&["vote", "-1", "old query", "bad.md"], alloc).unwrap() {
         CliOutcome::Vote(v) => {
             assert!(!v.up);
             assert_eq!(v.actor, ActorKind::Human);
         }
-        other => panic!("expected Vote, got {other:?}"),
+        other @ (CliOutcome::Run(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Vote, got {other:?}")
+        }
     }
     match parse_args(&["touch", "src/main.rs", "--dwell-ms", "12000"], alloc).unwrap() {
         CliOutcome::Signal(sig) => {
             assert_eq!(sig.kind, EventKind::DwellMs(12_000));
             assert_eq!(sig.path.as_str(), "src/main.rs");
         }
-        other => panic!("expected Signal, got {other:?}"),
+        other @ (CliOutcome::Run(_) | CliOutcome::Vote(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Signal, got {other:?}")
+        }
     }
     match parse_args(&["signal", "cite", "README.md", "--query", "architecture", "--actor", "llm"], alloc).unwrap() {
         CliOutcome::Signal(sig) => {
@@ -2033,7 +2144,9 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
             assert_eq!(sig.actor, ActorKind::Llm);
             assert_eq!(sig.query.as_ref().unwrap().as_str(), "architecture");
         }
-        other => panic!("expected Signal, got {other:?}"),
+        other @ (CliOutcome::Run(_) | CliOutcome::Vote(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected Signal, got {other:?}")
+        }
     }
     // Normal `bfind "vote" /tmp` must still parse as a normal search!
     match parse_args(&["vote", "/tmp"], alloc).unwrap() {
@@ -2041,7 +2154,9 @@ fn graph_authority_cochange_and_cli_vote_touch_signal_parsing() {
             assert_eq!(r.query.as_str(), "vote");
             assert_eq!(r.root.as_ref().unwrap().as_str(), "/tmp");
         }
-        other => panic!("expected normal Run for `bfind vote /tmp`, got {other:?}"),
+        other @ (CliOutcome::Vote(_) | CliOutcome::Signal(_) | CliOutcome::Help(_) | CliOutcome::Version(_)) => {
+            panic!("expected normal Run for `bfind vote /tmp`, got {other:?}")
+        }
     }
 }
 

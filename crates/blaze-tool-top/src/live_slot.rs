@@ -3,9 +3,9 @@
 use blaze_own::Vec;
 use blaze_screen::{LiveSlot, MAX_TOP_PROCS, SLOT_BYTES};
 use blaze_tool_rt::entry::CliError;
-use blaze_tool_rt::monitor::{LIVE_SLOT_LOCK, valid_slot_name, with_live_slot_lock};
+use blaze_tool_rt::monitor::{LIVE_SLOT_LOCK, LiveDirectory, valid_slot_name, valid_slot_text};
 use bstd::Cx;
-use bstd::fs::{Dir, FsKind, ReadWrite, Unsynced};
+use bstd::fs::FsKind;
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
@@ -17,11 +17,14 @@ const MAX_SCAN_ENTRIES: usize = 256;
 /// returns all verified live slots.
 pub(crate) fn scan_and_reap_live_slots<'f>(
     cx: &Cx,
-    dir: &Dir<ReadWrite>,
+    directory: &LiveDirectory<'_>,
     frame: &'f Frame,
 ) -> Result<(Vec<LiveSlot, &'f Frame>, usize), CliError> {
     // Fs::open_dir also returns a handle before the first publisher creates the directory.
-    let Some(entries) = dir.own_entries_if_there(cx)? else {
+    let dir = directory.dir();
+    let name = dir.name().name().ok_or(CliError::Text { what: "blaze top: missing live directory name" })?;
+    let folder = Path::new(name.as_str())?;
+    let Some(entries) = dir.world().need_fs()?.root().entries_confined(cx, &folder)? else {
         return Ok((Vec::new_in(frame), 0));
     };
     let limit = MAX_SCAN_ENTRIES + usize::from(entries.find(LIVE_SLOT_LOCK).is_some());
@@ -55,9 +58,7 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
         if !valid_slot_name(name, slot.pid) {
             return Err(CliError::Text { what: "blaze top: invalid live slot PID or filename" });
         }
-        if [slot.phase_str(), slot.target_str(), slot.workspace_str()]
-            .iter().any(|text| text.chars().any(char::is_control))
-        {
+        if !valid_slot_text(&slot) {
             return Err(CliError::Text { what: "blaze top: control character in live slot" });
         }
         if blaze_sys::process_identity_matches(slot.pid, slot.start_time_ns) {
@@ -70,7 +71,7 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
             // published a new record while we queried the old identity.
             let mut original = [0u8; SLOT_BYTES];
             original.copy_from_slice(raw.as_slice());
-            if reap_if_unchanged(cx, dir, &rel, &original, &mut raw)? {
+            if directory.reap_if_unchanged(cx, &rel, &original, &mut raw)? {
                 reaped += 1;
             }
         }
@@ -79,33 +80,13 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
     Ok((live, reaped))
 }
 
-fn reap_if_unchanged(
-    cx: &Cx,
-    dir: &Dir<ReadWrite>,
-    rel: &Path,
-    original: &[u8; SLOT_BYTES],
-    raw: &mut Bytes<'_>,
-) -> Result<bool, CliError> {
-    with_live_slot_lock(cx, dir, |_| {
-        raw.clear();
-        match dir.read_range_confined(cx, rel, 0, SLOT_BYTES + 1, raw) {
-            Ok(_) if raw.as_slice() != original.as_slice() => return Ok(false),
-            Ok(_) => {}
-            Err(err) if err.kind == FsKind::NotFound => return Ok(false),
-            Err(err) => return Err(err.into()),
-        }
-        dir.remove_unsynced(cx, rel, Unsynced::No)?;
-        Ok(true)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::fmt::Write as _;
     use blaze_screen::{LIVE_FLAG_JIT, LiveKind};
-    use blaze_tool_rt::monitor::write_slot_file;
-    use bstd::fs::Content;
+    use blaze_tool_rt::monitor::{with_live_slot_lock, write_slot_file};
+    use bstd::fs::{Content, Unsynced};
     use bstd::io::{Io, Limits, SimWorld};
 
     #[test]
@@ -113,9 +94,15 @@ mod tests {
         let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
         let fs = io.need_fs().expect("fs");
-        let dir = fs.open_dir(&cx, &Path::new("live").unwrap()).expect("live dir");
+        let vars = bstd::env::Vars::from_pairs_in(
+            &[("BLAZE_HOME", "/blaze-home")],
+            blaze_own::testing::heap().shared(),
+        );
+        let env = bstd::env::Env::from_vars(vars);
+        let directory = LiveDirectory::open(&cx, &fs, Some(&env)).expect("live dir");
+        let dir = directory.dir();
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let (initial, reaped) = scan_and_reap_live_slots(&cx, &dir, &frame).expect("initial scan");
+        let (initial, reaped) = scan_and_reap_live_slots(&cx, &directory, &frame).expect("initial scan");
         assert!(initial.is_empty());
         assert_eq!(reaped, 0);
 
@@ -142,9 +129,12 @@ mod tests {
             ("2147483648.slot", 2_147_483_648), ("1.slot", 2),
         ] {
             let invalid_slot = LiveSlot { pid, ..live_slot };
-            assert!(write_slot_file(&cx, &dir, invalid, &invalid_slot).is_err());
+            assert!(write_slot_file(&cx, dir, invalid, &invalid_slot).is_err());
         }
-        write_slot_file(&cx, &dir, self_name.as_str(), &live_slot).expect("write self slot");
+        let mut invalid = live_slot;
+        invalid.set_target("bad\x1b[31m");
+        assert!(write_slot_file(&cx, dir, self_name.as_str(), &invalid).is_err());
+        write_slot_file(&cx, dir, self_name.as_str(), &live_slot).expect("write self slot");
 
         // A new publisher won the race after the scan read the old bytes.
         // The reaper must leave the replacement available for the next scan.
@@ -154,9 +144,9 @@ mod tests {
         old.encode(&mut original);
         let rel = Path::new(self_name.as_str()).expect("slot path");
         let mut raw = Bytes::new_in(&frame, "slot recheck");
-        assert!(!reap_if_unchanged(&cx, &dir, &rel, &original, &mut raw).expect("changed slot"));
-        with_live_slot_lock(&cx, &dir, |_| {
-            assert!(write_slot_file(&cx, &dir, self_name.as_str(), &old).is_err());
+        assert!(!directory.reap_if_unchanged(&cx, &rel, &original, &mut raw).expect("changed slot"));
+        with_live_slot_lock(&cx, dir, |_| {
+            assert!(write_slot_file(&cx, dir, self_name.as_str(), &old).is_err());
             Ok(())
         }).expect("reaper excludes publisher");
 
@@ -166,23 +156,23 @@ mod tests {
             kind: LiveKind::Check,
             ..LiveSlot::EMPTY
         };
-        write_slot_file(&cx, &dir, "2147483647.slot", &dead_slot).expect("write dead slot");
+        write_slot_file(&cx, dir, "2147483647.slot", &dead_slot).expect("write dead slot");
 
-        let (found, reaped) = scan_and_reap_live_slots(&cx, &dir, &frame).expect("scan");
+        let (found, reaped) = scan_and_reap_live_slots(&cx, &directory, &frame).expect("scan");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].pid, self_pid);
         assert_eq!(found[0].target_str(), "blaze-cli");
         assert_eq!(reaped, 1);
 
         // Second scan sees zero stale slots left to reap.
-        let (found2, reaped2) = scan_and_reap_live_slots(&cx, &dir, &frame).expect("scan");
+        let (found2, reaped2) = scan_and_reap_live_slots(&cx, &directory, &frame).expect("scan");
         assert_eq!(found2.len(), 1);
         assert_eq!(reaped2, 0);
 
         if self_start != 0 {
             live_slot.start_time_ns = if self_start == 1 { 2 } else { 1 };
-            write_slot_file(&cx, &dir, self_name.as_str(), &live_slot).expect("write reused slot");
-            let (remaining, count) = scan_and_reap_live_slots(&cx, &dir, &frame).expect("scan");
+            write_slot_file(&cx, dir, self_name.as_str(), &live_slot).expect("write reused slot");
+            let (remaining, count) = scan_and_reap_live_slots(&cx, &directory, &frame).expect("scan");
             assert!(remaining.is_empty());
             assert_eq!(count, 1);
         }
@@ -195,8 +185,8 @@ mod tests {
         for bytes in [&b"bad"[..], oversized.as_slice()] {
             dir.publish_unsynced(&cx, &corrupt, Content::bytes(bytes), Unsynced::No)
                 .expect("write corrupt slot");
-            assert!(scan_and_reap_live_slots(&cx, &dir, &frame).is_err());
-            assert!(scan_and_reap_live_slots(&cx, &dir, &frame).is_err());
+            assert!(scan_and_reap_live_slots(&cx, &directory, &frame).is_err());
+            assert!(scan_and_reap_live_slots(&cx, &directory, &frame).is_err());
         }
     }
 }

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-env",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -33,6 +33,15 @@
       "files": [
         "crates/blaze-tool-env/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Keep environment state readable and bind verification to active locks.",
+      "mechanism": "Check encoded sizes before publication, use synced replacements for repository and home locks, validate Git markers and ignore unlocked local package selections during global verification. Escape plan output.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +53,7 @@
   "conclusions": [
     "Synthetic artifact receipts were removed in H41 (#3924); H91 closed remaining full-digest store path, capability/platform binding, bounded read, stored-byte verification, and generation/unlock seam gaps (#3948).",
     "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects.",
-    "Wave-4 H176 production panic-free and Stage-0 audit hardened EnvText allocation error propagation across all commands (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened EnvText allocation error propagation across all commands (#4048).",
+    "H216 covered lock publication, package selection and plan output. No P0 or P1 findings remain."
   ]
 }

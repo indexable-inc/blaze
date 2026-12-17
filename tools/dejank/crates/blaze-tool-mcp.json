@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-mcp",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -33,6 +33,15 @@
       "files": [
         "crates/blaze-tool-mcp/src/main.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Reject hidden framing headers and restrict session cleanup.",
+      "mechanism": "Scan discarded line bytes for padded Content-Length headers, use bounded sibling RPC capture and check confined paths before removing driver-owned workspaces.",
+      "files": [
+        "crates/blaze-tool-mcp/src/main.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +53,7 @@
   "conclusions": [
     "Zero BrandedAlloc::new or with_brand callers remain in blaze-tool-mcp (#3948).",
     "Stdio framing, McpCore::step dispatch, help/version output, and RPC exit codes verified clean (#3924, #3948).",
-    "Wave-4 H176 production panic-free and Stage-0 audit hardened framing bounds and CLI argument access (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened framing bounds and CLI argument access (#4048).",
+    "H216 covered request framing, RPC capture and workspace cleanup. No P0 or P1 findings remain."
   ]
 }

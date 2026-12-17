@@ -25,6 +25,35 @@ use std::path::{Path, PathBuf};
 
 use crate::error::SourceError;
 
+/// Check every component, including explicit roots and queued directories.
+/// A leaf-only no-follow open still follows symlinks in parent components.
+pub(crate) fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let mut prefix = PathBuf::new();
+    let mut last = None;
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            return Err(io::Error::other("parent traversal in input path"));
+        }
+        prefix.push(part);
+        if matches!(part, std::path::Component::Prefix(_)) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&prefix)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(io::Error::other("reparse point in input path"));
+            }
+        }
+        if meta.is_symlink() {
+            return Err(io::Error::other("symbolic link in input path"));
+        }
+        last = Some(meta);
+    }
+    last.ok_or_else(|| io::Error::other("empty input path"))
+}
+
 pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs::Metadata)> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(write);
@@ -34,7 +63,7 @@ pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs
         // O_NONBLOCK | O_NOFOLLOW, from blaze-sys's OpenFlags in posix/io/fd.rs
         // and linux/fs.rs. Linux's O_NOFOLLOW differs between supported ABIs.
         let flags = if cfg!(target_os = "macos") {
-            0x0004 | 0x0100
+            0x0004 | 0x2000_0000 // O_NOFOLLOW_ANY
         } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             0o4000 | 0o400000
         } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
@@ -49,7 +78,7 @@ pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs
     }
     // Avoid opening known devices. Only the descriptor check below establishes
     // what we actually opened if the directory entry changed in the meantime.
-    if !fs::symlink_metadata(path)?.is_file() {
+    if !checked_metadata(path)?.is_file() {
         return Err(io::Error::other("expected a regular file"));
     }
     let file = options.open(path)?;
@@ -57,23 +86,48 @@ pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs
     if !metadata.is_file() {
         return Err(io::Error::other("expected a regular file"));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = checked_metadata(path)?;
+        if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+            return Err(io::Error::other("file changed while opening"));
+        }
+    }
     Ok((file, metadata))
 }
 
-pub(crate) fn read_regular(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
+pub(crate) fn read_regular(path: &Path, limit: usize) -> io::Result<(Vec<u8>, fs::Metadata)> {
     let (file, metadata) = open_regular(path, false)?;
-    // Tree-sitter offsets are 32-bit. Probe one extra byte to detect growth
-    // without accepting an input silently truncated at the limit.
-    let limit = u64::from(u32::MAX);
-    if metadata.len() > limit {
-        return Err(io::Error::other("input exceeds the 32-bit byte limit"));
+    let limit64 = u64::try_from(limit).map_err(io::Error::other)?;
+    if metadata.len() > limit64 {
+        return Err(io::Error::other("input exceeds byte budget"));
     }
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if u32::try_from(bytes.len()).is_err() {
-        return Err(io::Error::other("input exceeds the 32-bit byte limit"));
+    file.take(limit64.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other("input grew beyond byte budget"));
     }
     Ok((bytes, metadata))
+}
+
+/// Shared across roots so repeated directory arguments cannot reset the limits.
+pub(crate) struct Budget {
+    paths: usize,
+    ignore: usize,
+    steps: usize,
+}
+
+impl Budget {
+    pub const fn new() -> Self {
+        Self { paths: 64 << 20, ignore: 4 << 20, steps: 128 << 20 }
+    }
+
+    pub fn entry(&mut self, path: &Path) -> Result<(), SourceError> {
+        self.paths = self.paths.checked_sub(128 + path.as_os_str().len())
+            .ok_or_else(|| walk_error(path, io::Error::other("path budget exceeded")))?;
+        Ok(())
+    }
 }
 
 /// Push every file below `root` that the walk keeps onto `out`, each as `root` joined with its
@@ -83,7 +137,7 @@ pub(crate) fn read_regular(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
 ///
 /// [`SourceError::Walk`] naming the directory that could not be listed or the `.gitignore` that
 /// could not be read.
-pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), SourceError> {
+pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>, budget: &mut Budget) -> Result<(), SourceError> {
     let absolute = std::path::absolute(root).map_err(|source| walk_error(root, source))?;
     let mut layers: Vec<Layer> = Vec::new_in(Global);
     let checkout = checkout_top(&absolute)?;
@@ -93,7 +147,7 @@ pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), SourceErr
         let mut above: Vec<&Path> = Vec::new_in(Global);
         above.extend(absolute.ancestors().skip(1).take_while(|dir| dir.starts_with(top)));
         for dir in above.into_iter().rev() {
-            layers.extend(Layer::read(dir)?);
+            layers.extend(Layer::read(dir, budget)?);
         }
     }
     // Each directory waiting to be listed, with how many layers its parent had.
@@ -101,12 +155,16 @@ pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), SourceErr
     pending.push((root.to_path_buf(), absolute, layers.len()));
     while let Some((dir, absolute, depth)) = pending.pop() {
         layers.truncate(depth);
+        if !checked_metadata(&absolute).map_err(|source| walk_error(&dir, source))?.is_dir() {
+            return Err(walk_error(&dir, io::Error::other("directory changed during walk")));
+        }
         if checkout.is_some() {
-            layers.extend(Layer::read(&absolute)?);
+            layers.extend(Layer::read(&absolute, budget)?);
         }
         let mut entries: Vec<(std::ffi::OsString, fs::FileType)> = Vec::new_in(Global);
         for entry in fs::read_dir(&absolute).map_err(|source| walk_error(&dir, source))? {
             let entry = entry.map_err(|source| walk_error(&dir, source))?;
+            budget.entry(&entry.path())?;
             let kind = entry.file_type().map_err(|source| walk_error(&entry.path(), source))?;
             entries.push((entry.file_name(), kind));
         }
@@ -118,7 +176,9 @@ pub(crate) fn files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), SourceErr
             }
             let is_dir = kind.is_dir();
             let entry_absolute = absolute.join(&name);
-            if excluded(&layers, &entry_absolute, is_dir) {
+            if excluded(&layers, &entry_absolute, is_dir, &mut budget.steps)
+                .ok_or_else(|| walk_error(&entry_absolute, io::Error::other("glob work limit exceeded")))?
+            {
                 continue;
             }
             if is_dir {
@@ -151,25 +211,27 @@ fn checkout_top(dir: &Path) -> Result<Option<PathBuf>, SourceError> {
 }
 
 /// Whether the last pattern of `layers`, shallowest file first, that matches `path` excludes it.
-fn excluded(layers: &[Layer], path: &Path, is_dir: bool) -> bool {
+fn excluded(layers: &[Layer], path: &Path, is_dir: bool, steps: &mut usize) -> Option<bool> {
     let mut verdict = false;
     for layer in layers {
+        *steps = steps.checked_sub(path.as_os_str().len())?;
         let Ok(relative) = path.strip_prefix(&layer.base) else {
             continue;
         };
         let relative = relative.as_os_str().as_encoded_bytes();
         let name = relative.rsplit(|&c| c == b'/').next().unwrap_or(relative);
         for pattern in &layer.patterns {
+            *steps = steps.checked_sub(1)?;
             if pattern.dir_only && !is_dir {
                 continue;
             }
             let subject = if pattern.anchored { relative } else { name };
-            if glob(&pattern.glob, subject) {
+            if glob(&pattern.glob, subject, steps)? {
                 verdict = !pattern.negated;
             }
         }
     }
-    verdict
+    Some(verdict)
 }
 
 /// One directory's `.gitignore`.
@@ -187,7 +249,7 @@ struct Pattern {
 
 impl Layer {
     /// `dir`'s `.gitignore`, if it has one.
-    fn read(dir: &Path) -> Result<Option<Self>, SourceError> {
+    fn read(dir: &Path, budget: &mut Budget) -> Result<Option<Self>, SourceError> {
         let path = dir.join(".gitignore");
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_symlink() => return Ok(None),
@@ -198,7 +260,11 @@ impl Layer {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(SourceError::Walk { path, source }),
         }
-        let (text, _) = read_regular(&path).map_err(|source| walk_error(&path, source))?;
+        let (text, _) = read_regular(&path, budget.ignore).map_err(|source| walk_error(&path, source))?;
+        budget.ignore -= text.len();
+        let lines = text.iter().filter(|&&c| c == b'\n').count();
+        budget.ignore = budget.ignore.checked_sub(lines * 32)
+            .ok_or_else(|| walk_error(&path, io::Error::other("ignore pattern budget exceeded")))?;
         let patterns = text.split(|&c| c == b'\n').filter_map(Pattern::parse).collect();
         Ok(Some(Self { base: dir.to_path_buf(), patterns }))
     }
@@ -232,13 +298,14 @@ impl Pattern {
 }
 
 /// git's wildmatch with `**` segments, over bytes: `*` and `?` stop at `/`.
-fn glob(pattern: &[u8], text: &[u8]) -> bool {
+fn glob(pattern: &[u8], text: &[u8], steps: &mut usize) -> Option<bool> {
     // Within a segment the latest star can consume any extra bytes an earlier
     // star could have covered. Likewise the latest **/ can take any extra
     // whole segments. Keep both retry points instead of recursing per star.
     let (mut star, mut directories) = (None, None);
     let (mut p, mut t) = (0usize, 0usize);
     loop {
+        *steps = steps.checked_sub(1)?;
         match pattern.get(p).copied() {
             Some(b'*') => {
                 let segment_start = p == 0 || pattern.get(p - 1) == Some(&b'/');
@@ -248,13 +315,14 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
                 if double {
                     if pattern.get(p + 2).is_none() {
                         // A final `**` matches everything below.
-                        return true;
+                        return Some(true);
                     }
                     p += 3;
                     directories = Some((p, t));
                     star = None;
                 } else {
                     while pattern.get(p) == Some(&b'*') {
+                        *steps = steps.checked_sub(1)?;
                         p += 1;
                     }
                     star = Some((p, t));
@@ -270,6 +338,7 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
             }
             Some(b'[') => {
                 if let (Some(body), Some(&byte)) = (pattern.get(p + 1..), text.get(t)) {
+                    *steps = steps.checked_sub(body.len())?;
                     if let Some((true, used)) = class(body, byte) {
                         p += 1 + used;
                         t += 1;
@@ -280,7 +349,7 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
             Some(b'\\') => {
                 // A trailing `\` is invalid and matches nothing, as in git.
                 let Some(&literal) = pattern.get(p + 1) else {
-                    return false;
+                    return Some(false);
                 };
                 if text.get(t) == Some(&literal) {
                     p += 2;
@@ -295,7 +364,7 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
                     continue;
                 }
             }
-            None if t == text.len() => return true,
+            None if t == text.len() => return Some(true),
             None => {}
         }
         if let Some((resume, at)) = star.take() {
@@ -306,10 +375,11 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
                 continue;
             }
         }
-        let Some((resume, at)) = directories else { return false };
+        let Some((resume, at)) = directories else { return Some(false) };
+        *steps = steps.checked_sub(text.len().saturating_sub(at))?;
         let Some(slash) = text.get(at..).and_then(|rest| rest.iter().position(|&c| c == b'/'))
         else {
-            return false;
+            return Some(false);
         };
         p = resume;
         t = at + slash + 1;
@@ -359,7 +429,14 @@ mod tests {
         let pattern = Pattern::parse(line.as_bytes()).expect("a pattern");
         let name = path.rsplit('/').next().unwrap_or(path);
         let subject = if pattern.anchored { path } else { name };
-        glob(&pattern.glob, subject.as_bytes())
+        let mut steps = usize::MAX;
+        glob(&pattern.glob, subject.as_bytes(), &mut steps) == Some(true)
+    }
+
+    #[test]
+    fn exhausted_glob_is_distinct_from_no_match() {
+        let mut steps = 8;
+        assert_eq!(glob(b"*aaaaab", b"aaaaaaaaaaaa", &mut steps), None);
     }
 
     #[test]

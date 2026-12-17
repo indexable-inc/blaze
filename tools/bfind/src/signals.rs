@@ -6,6 +6,7 @@
 use core::fmt::Write as _;
 
 use blaze_data::{Int, Map as DataMap, Value};
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 pub use blaze_search::model::{ActorKind, DocId, EventKind, SignalEvent};
 pub use blaze_search::signals::{
@@ -115,13 +116,16 @@ pub fn collect_positive_navboost_docs<'a>(
     if query_sigs.is_empty() || ledger.is_empty() {
         return out;
     }
+    // Score a document only once, even if its votes cancel or are all negative.
+    let mut seen = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     for ev in ledger.events() {
         let Some(sig) = ev.query_sig else {
             continue;
         };
-        if !query_sigs.contains(&sig) || out.as_slice().contains(&ev.doc_id) {
+        if !query_sigs.contains(&sig) || seen.contains(&ev.doc_id) {
             continue;
         }
+        let _ = seen.insert(ev.doc_id);
         let mut total = 0.0f32;
         for &qs in query_sigs {
             total += ledger.navboost_score(qs, ev.doc_id, now_ms, DEFAULT_NAVBOOST_HALF_LIFE_MS);

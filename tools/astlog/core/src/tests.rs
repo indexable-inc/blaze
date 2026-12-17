@@ -12,12 +12,25 @@ struct TempDir {
 impl TempDir {
     fn new() -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("astlog-core-test-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        let base = std::env::temp_dir().canonicalize()?;
+        for _ in 0..64 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("astlog-core-test-{}-{id}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
     }
 
     fn path(&self) -> &Path {
@@ -805,6 +818,37 @@ fn a_negated_match_filters_rows_it_holds_for() -> TestResult {
 "#;
     let text = only_node_text("sample.rs", "fn a() { b(); }\nfn b() {}\n", rules, "calls-nothing")?;
     assert_eq!(text, "fn b() {}");
+    Ok(())
+}
+
+#[test]
+fn explicit_source_rejects_parent_traversal() -> TestResult {
+    let dir = TempDir::new()?;
+    std::fs::create_dir(dir.path().join("child"))?;
+    write_sample(&dir, "outside.rs", "fn outside() {}")?;
+    assert!(crate::Corpus::load(&[dir.path().join("child/../outside.rs")]).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn walk_skips_symlink_loops_and_rejects_explicit_symlink_parents() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new()?;
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root)?;
+    write_sample(&dir, "outside.rs", "fn outside() {}")?;
+    write_sample(&dir, "root/inside.rs", "fn inside() {}")?;
+    symlink(".", root.join("cycle"))?;
+    symlink("..", root.join("escape"))?;
+    symlink("../outside.rs", root.join("alias.rs"))?;
+
+    let corpus = crate::Corpus::load(std::slice::from_ref(&root))?;
+    assert_eq!(corpus.files.len(), 1);
+    assert_eq!(corpus.files[0].path, root.join("inside.rs"));
+    assert!(crate::Corpus::load(&[root.join("escape/outside.rs")]).is_err());
+    assert!(crate::Corpus::load(&[root.join("alias.rs")]).is_err());
     Ok(())
 }
 

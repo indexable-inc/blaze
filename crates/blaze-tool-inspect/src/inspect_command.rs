@@ -16,11 +16,12 @@ use blaze_ladder::front2::inspect_view::{
     render_llm_json, render_llm_view,
 };
 use blaze_own::{Box as OwnBox, String as OwnString, Vec as OwnVec};
+use blaze_tool_rt::checkout::checked_path;
 use bstd::args::Args;
 use bstd::cli::ParseOutcome;
 use bstd::cx::Cx;
 use bstd::entry::Status;
-use bstd::fs::{Dir, Fs, FsKind, ReadWrite};
+use bstd::fs::{Dir, EntryKind, Fs, FsKind, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -32,6 +33,29 @@ const MAX_CONTEXT_FILES: usize = 32;
 
 /// Maximum combined bytes across all loaded context files (rule 18 bounded work).
 const MAX_CONTEXT_BYTES: usize = 2 * 1024 * 1024;
+
+// Leave space in the request frame for indexes, import hints and rendering.
+const MAX_SOURCE_BYTES: usize = 8 << 20;
+const MAX_CONTEXT_HINTS: usize = 256;
+
+fn read_source(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, out: &mut Bytes<'_>) -> Result<(), CliError> {
+    let before = dir.look(cx, path)?;
+    if before.look.kind != EntryKind::File {
+        return Err(CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+            &format_args!("expected regular inspect source `{}`, found {:?}", path.as_str(), before.look.kind),
+        )));
+    }
+    let len = match usize::try_from(before.look.len) {
+        Ok(n) if n <= MAX_SOURCE_BYTES => n,
+        Ok(_) | Err(_) => return Err(CliError::Text { what: "inspect source exceeds the 8 MiB input limit" }),
+    };
+    if dir.read_range_confined(cx, path, 0, len + 1, out)? != len
+        || out.len() != len || dir.look(cx, path)? != before
+    {
+        return Err(CliError::Text { what: "inspect source file changed during read" });
+    }
+    Ok(())
+}
 
 /// Splits `<path[::item_filter]>` or `<path:line-range>` into `(path, target_slice)`.
 fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a str, InspectTarget<'a>), CliError> {
@@ -67,9 +91,8 @@ fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a 
 fn read_dir_entry(cx: &Cx, dir: &Dir<ReadWrite>, out: &mut Bytes<'_>) -> Result<&'static str, CliError> {
     let exists = |rel: &str| -> Result<bool, CliError> {
         let p = Path::new(rel)?;
-        match dir.stat(cx, &p) {
-            Ok(Some(meta)) => Ok(!meta.dir),
-            Ok(None) => Ok(false),
+        match dir.look(cx, &p) {
+            Ok(stamp) => Ok(!matches!(stamp.look.kind, EntryKind::Gone | EntryKind::Dir)),
             Err(e) if matches!(e.kind, FsKind::NotFound) => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -79,11 +102,11 @@ fn read_dir_entry(cx: &Cx, dir: &Dir<ReadWrite>, out: &mut Bytes<'_>) -> Result<
         return Err(CliError::Text { what: "ambiguous package entry: both `src/main.bl` and `src/main.rs` exist" });
     }
     if main_bl {
-        dir.read_all(cx, &Path::new("src/main.bl")?, out)?;
+        read_source(cx, dir, &Path::new("src/main.bl")?, out)?;
         return Ok("src/main.bl");
     }
     if main_rs {
-        dir.read_all(cx, &Path::new("src/main.rs")?, out)?;
+        read_source(cx, dir, &Path::new("src/main.rs")?, out)?;
         return Ok("src/main.rs");
     }
     let (lib_bl, lib_rs) = (exists("src/lib.bl")?, exists("src/lib.rs")?);
@@ -91,10 +114,10 @@ fn read_dir_entry(cx: &Cx, dir: &Dir<ReadWrite>, out: &mut Bytes<'_>) -> Result<
         return Err(CliError::Text { what: "ambiguous package entry: both `src/lib.bl` and `src/lib.rs` exist" });
     }
     if lib_bl {
-        dir.read_all(cx, &Path::new("src/lib.bl")?, out)?;
+        read_source(cx, dir, &Path::new("src/lib.bl")?, out)?;
         return Ok("src/lib.bl");
     }
-    dir.read_all(cx, &Path::new("src/lib.rs")?, out)?;
+    read_source(cx, dir, &Path::new("src/lib.rs")?, out)?;
     Ok("src/lib.rs")
 }
 
@@ -111,20 +134,13 @@ fn read_absolute<'f>(
         return Err(CliError::Text { what: "inspect target path has no folder" });
     };
     if edition::is_source_path(leaf) {
-        let Some((parent, name)) = folder.rsplit_once('/') else {
-            return Err(CliError::Text { what: "inspect target folder is not beneath a directory" });
-        };
-        let parent = if parent.is_empty() { "/" } else { parent };
-        let dir = fs.home(cx, parent, &Path::new(name)?).map_err(|_| CliError::Text {
-            what: "inspect target directory could not be opened",
-        })?;
-        dir.read_all(cx, &Path::new(leaf)?, out)?;
+        let dir = fs.home(cx, "/", &checked_path(folder.trim_start_matches('/'))?)
+            .map_err(|e| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&e)))?;
+        read_source(cx, &dir, &checked_path(leaf)?, out)?;
         Ok(OwnString::from_str_in(trimmed, frame))
     } else {
-        let parent = if folder.is_empty() { "/" } else { folder };
-        let dir = fs.home(cx, parent, &Path::new(leaf)?).map_err(|_| CliError::Text {
-            what: "inspect target directory could not be opened",
-        })?;
+        let dir = fs.home(cx, "/", &checked_path(trimmed.trim_start_matches('/'))?)
+            .map_err(|e| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&e)))?;
         let entry = read_dir_entry(cx, &dir, out)?;
         let mut display = OwnString::with_capacity_in(trimmed.len() + 1 + entry.len(), frame);
         display.push_str(trimmed);
@@ -164,16 +180,16 @@ fn read_target_source<'f>(
         let entry = read_dir_entry(cx, &root, out)?;
         return Ok((OwnString::from_str_in(entry, frame), true));
     }
-    let rel_path = Path::new(clean.as_str())?;
+    let rel_path = checked_path(clean.as_str())?;
     let root = fs.root();
-    if matches!(root.stat(cx, &rel_path)?, Some(meta) if meta.dir) {
+    if root.look(cx, &rel_path)?.look.kind == EntryKind::Dir {
         let sub = root.subdir(&rel_path);
         let entry = read_dir_entry(cx, &sub, out)?;
         clean.push('/');
         clean.push_str(entry);
         return Ok((clean, true));
     }
-    root.read_all(cx, &rel_path, out)?;
+    read_source(cx, &root, &rel_path, out)?;
     Ok((clean, true))
 }
 
@@ -217,39 +233,42 @@ fn load_workspace_context<'f>(
         if cleaned.is_empty() || !seen.insert(OwnString::from_str_in(cleaned.as_str(), frame)) {
             return Ok(());
         }
-        let path = Path::new(cleaned.as_str())?;
-        let meta = match root.stat(cx, &path) {
-            Ok(Some(meta)) if !meta.dir => meta,
-            Ok(Some(_)) | Ok(None) => return Ok(()),
+        let path = checked_path(cleaned.as_str())?;
+        let stamp = match root.look(cx, &path) {
+            Ok(stamp) => match stamp.look.kind {
+                EntryKind::File => stamp,
+                EntryKind::Dir | EntryKind::Gone => return Ok(()),
+                EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {
+                    return Err(CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+                        &format_args!("expected regular inspect context `{}`", path.as_str()),
+                    )));
+                }
+            },
             // These are speculative candidates, e.g. both foo.rs and foo/mod.rs.
             Err(e) if matches!(e.kind, FsKind::NotFound | FsKind::NotADirectory | FsKind::IsADirectory) => {
                 return Ok(());
             }
             Err(e) => return Err(e.into()),
         };
-        let Ok(len) = usize::try_from(meta.len) else {
+        let Ok(len) = usize::try_from(stamp.look.len) else {
             return Ok(()); // Larger than the address space and thus the context budget.
         };
         if len > MAX_CONTEXT_BYTES - total_bytes {
             return Ok(());
         }
-        let file = root.open_read(cx, &path)?;
         // Read one sentinel byte beyond the stated length, bounding even a growing file.
         let mut buf = Bytes::new_in(frame, "inspect context");
-        while buf.as_slice().len() <= len {
-            let offset = buf.as_slice().len();
-            let file_offset = u64::try_from(offset).map_err(|_| CliError::Text {
-                what: "inspect context read offset exceeds u64",
-            })?;
-            let read = file.read_at(cx, file_offset, len + 1 - offset, &mut buf)?;
-            if read == 0 {
-                break;
+        match root.read_range_confined(cx, &path, 0, len + 1, &mut buf) {
+            Ok(_) => {}
+            Err(e) if matches!(e.kind, FsKind::NotFound | FsKind::NotADirectory | FsKind::IsADirectory) => {
+                return Ok(());
             }
-            if buf.as_slice().len() <= offset {
-                return Err(CliError::Text { what: "inspect context read made no progress" });
-            }
+            Err(e) => return Err(e.into()),
         }
         let text_str = context_text(buf.as_slice(), len)?;
+        if root.look(cx, &path)? != stamp {
+            return Err(CliError::Text { what: "inspect context file changed during read" });
+        }
         total_bytes += len;
         loaded.push(LoadedContext {
             path: cleaned,
@@ -273,7 +292,8 @@ fn load_workspace_context<'f>(
     } else {
         join_rel(target_dir, target_stem, frame)
     };
-    for (mod_name, explicit_path) in hints.mods.iter() {
+    // Missing candidates also consume path storage and filesystem probes.
+    for (mod_name, explicit_path) in hints.mods.iter().take(MAX_CONTEXT_HINTS) {
         if let Some(explicit) = explicit_path {
             if explicit.as_str().starts_with('/') {
                 continue;
@@ -296,7 +316,7 @@ fn load_workspace_context<'f>(
 
     // 2. Expanded `use` paths (`crate::...`, `super::...`, and workspace crates `crates/<kebab>/src/...`).
     let mut saw_crate_or_super = false;
-    for path_segs in hints.use_paths.iter() {
+    for path_segs in hints.use_paths.iter().take(MAX_CONTEXT_HINTS) {
         let Some(first) = path_segs.first().map(OwnString::as_str) else { continue };
         let second = path_segs.get(1).map(OwnString::as_str);
         let third = path_segs.get(2).map(OwnString::as_str);
@@ -442,22 +462,16 @@ fn join_rel<'f>(dir: &str, leaf: &str, frame: &'f Frame) -> OwnString<&'f Frame>
 }
 
 fn clean_rel_path<'f>(raw: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
-    let mut parts: OwnVec<&str, &'f Frame> = OwnVec::new_in(frame);
+    // Source-provided paths must never redirect a probe through a parent.
+    if raw.starts_with('/') || raw.contains('\\') || raw.split('/').any(|seg| seg == "..") {
+        return OwnString::new_in(frame);
+    }
+    let mut out = OwnString::with_capacity_in(raw.len(), frame);
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if seg == ".." {
-            if parts.pop().is_none() {
-                return OwnString::new_in(frame);
-            }
-        } else {
-            parts.push(seg);
-        }
-    }
-    let mut out = OwnString::with_capacity_in(raw.len(), frame);
-    for (i, seg) in parts.iter().enumerate() {
-        if i > 0 {
+        if !out.is_empty() {
             out.push('/');
         }
         out.push_str(seg);
@@ -558,7 +572,16 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{LineRange, context_text, split_target};
+    use super::{LineRange, clean_rel_path, context_text, split_target};
+
+    #[test]
+    fn context_paths_reject_parent_and_root_components() {
+        let frame = bstd::mem::Frame::with_reserve(64 << 10, bstd::mem::Tag::Other).expect("frame");
+        for path in ["/absolute.rs", "../escape.rs", "src/../sibling.rs", r"src\..\escape.rs"] {
+            assert!(clean_rel_path(path, &frame).is_empty());
+        }
+        assert_eq!(clean_rel_path("src/./a//é.rs", &frame).as_str(), "src/a/é.rs");
+    }
 
     #[test]
     fn invalid_slices_do_not_select_the_current_project_or_drop_an_item() {

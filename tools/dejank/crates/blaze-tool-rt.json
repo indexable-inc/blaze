@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-rt",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -50,6 +50,20 @@
         "crates/blaze-tool-rt/src/pkg_index.rs",
         "crates/blaze-tool-rt/src/sibling.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Centralize confined traversal, synced replacement and live slot handling.",
+      "mechanism": "Check checkout and home paths, bound directory walks and verify stable credential, environment and index reads. Lock synced replacements, verify native credential permissions, pin monitor directories, validate slot text and recheck records before reaping.",
+      "files": [
+        "crates/blaze-tool-rt/src/auth.rs",
+        "crates/blaze-tool-rt/src/checkout.rs",
+        "crates/blaze-tool-rt/src/env_files.rs",
+        "crates/blaze-tool-rt/src/home.rs",
+        "crates/blaze-tool-rt/src/monitor.rs",
+        "crates/blaze-tool-rt/src/pkg_index.rs"
+      ]
     }
   ],
   "open": [],
@@ -61,6 +75,7 @@
   "conclusions": [
     "Auth/endpoint security, confined I/O, linear sibling discovery, and bounded reads landed in H41 (#3924).",
     "Env-file confinement, Unix path splitting, and canonical synchronized live-slot publication closed in H91 (#3948); zero open P0/P1 findings.",
-    "Wave-4 H176 production panic-free and Stage-0 audit hardened shared tool runtime helpers (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened shared tool runtime helpers (#4048).",
+    "H216 covered shared filesystem operations, credentials and monitoring. No P0 or P1 findings remain."
   ]
 }

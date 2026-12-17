@@ -31,7 +31,8 @@ use blaze_tool_rt::cli_util::{env_var, format_usage_text};
 use blaze_tool_rt::home::HomeRoot;
 use blaze_tool_rt::entry;
 use blaze_tool_rt::env_files::{
-    GLOBAL_LOCK_FILE, LATEST_STABLE_FILE, REPO_LOCK_FILE, read_opt_file,
+    GLOBAL_LOCK_FILE, LATEST_STABLE_FILE, MAX_ENV_FILE_BYTES, REPO_LOCK_FILE, read_opt_file,
+    replace_synced,
 };
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 use blaze_tool_rt::sibling::SiblingTool;
@@ -42,7 +43,7 @@ use bstd::cli::{Matches, ParseOutcome};
 use bstd::clock::Clock;
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Content, Dir, Durable, Fs, ReadWrite};
+use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -137,17 +138,6 @@ fn host_platform() -> Result<HostPlatform, CliError> {
     }
 }
 
-fn write_file_synced(
-    cx: &Cx,
-    dir: &Dir<ReadWrite>,
-    rel_name: &str,
-    data: &[u8],
-) -> Result<(), CliError> {
-    let path = Path::new(rel_name)?;
-    let _published = dir.publish_synced(cx, &path, Content::bytes(data))?;
-    Ok(())
-}
-
 fn open_blaze_home_dir(
     cx: &Cx, fs: &Fs, env: Option<&Env>,
 ) -> Result<Option<Dir<ReadWrite>>, CliError> {
@@ -155,6 +145,14 @@ fn open_blaze_home_dir(
         .map(|root| root.open_private(cx, fs)
             .map_err(|err| CliError::UsageText(format_usage_text(&err))))
         .transpose()
+}
+
+// Never replace readable state with a file that read_opt_file would refuse.
+fn env_file_bytes(text: &str) -> Result<&[u8], CliError> {
+    if text.len() > MAX_ENV_FILE_BYTES {
+        return Err(CliError::Usage("encoded environment file exceeds the read limit"));
+    }
+    Ok(text.as_bytes())
 }
 
 fn initialize(cx: &Cx, dir: &Dir<ReadWrite>, name: &str, data: &[u8]) -> Result<(), CliError> {
@@ -165,11 +163,13 @@ fn initialize(cx: &Cx, dir: &Dir<ReadWrite>, name: &str, data: &[u8]) -> Result<
 }
 
 fn detect_repo_kind(cx: &Cx, root: &Dir<ReadWrite>) -> Result<RepoKind, CliError> {
-    Ok(if root.stat(cx, &Path::new(".git")?)?.is_some() {
-        RepoKind::GitRepo
-    } else {
-        RepoKind::NonGitDir
-    })
+    match root.look(cx, &Path::new(".git")?)?.look.kind {
+        EntryKind::File | EntryKind::Dir => Ok(RepoKind::GitRepo),
+        EntryKind::Gone => Ok(RepoKind::NonGitDir),
+        EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {
+            Err(CliError::Usage("expected .git to be a readable directory or worktree file"))
+        }
+    }
 }
 
 fn parse_u64_id(raw: &str) -> Option<u64> {
@@ -376,14 +376,15 @@ fn lock_repo_env<'a>(
 
     check_repo_lock(&plan.next_lock)?;
     let encoded = encode_lock(&plan.next_lock, arena).map_err(core_err)?;
+    let bytes = env_file_bytes(encoded.as_str())?;
     if let Some(text) = starter {
         if current_lock.is_some() {
             return Err(CliError::Usage("refusing to overwrite blaze.lock"));
         }
         initialize(cx, root, REPO_CONFIG_FILE, text.as_bytes())?;
-        initialize(cx, root, REPO_LOCK_FILE, encoded.as_str().as_bytes())?;
+        initialize(cx, root, REPO_LOCK_FILE, bytes)?;
     } else {
-        write_file_synced(cx, root, REPO_LOCK_FILE, encoded.as_str().as_bytes())?;
+        replace_synced(cx, root, &Path::new(REPO_LOCK_FILE)?, bytes)?;
     }
     Ok(plan.next_lock)
 }
@@ -721,12 +722,16 @@ fn run_env(
                 let dir = home_dir.as_ref().ok_or(CliError::Usage("missing private Blaze home"))?;
                 let platform = host_platform()?;
                 check_global_toolchain(pins, platform)?;
-                let packages = manifest_opt.as_ref().map(|m| m.packages.as_slice()).unwrap_or(&[]);
-                if let (Some(lock), Some(manifest)) = (active_repo_lock, manifest_opt.as_ref()) {
+                // An unlocked local manifest cannot select which global binary we verify.
+                let packages = if let (Some(lock), Some(manifest)) = (active_repo_lock, manifest_opt.as_ref()) {
                     check_repo_lock(lock)?;
                     let toolchain = PkgSpec::attested("blaze", lock.lock().blaze_pin.exact_version, platform);
+                    let packages = manifest.packages.as_slice();
                     check_bound_lock(cx, dir, pins, lock, toolchain, packages, manifest.vars.as_slice())?;
-                }
+                    packages
+                } else {
+                    &[]
+                };
                 check_global_artifacts(cx, dir, pins, platform, active_repo_lock, packages)?;
             } else if active_repo_lock.is_some() {
                 return Err(CliError::Usage("missing private env.lock to verify repository artifacts"));
@@ -826,8 +831,9 @@ fn change_generation<'a>(
         let mut ledger = load_ledger(cx, dir, name, layer, arena)?;
         let rec = change(&mut ledger).map_err(core_err)?;
         let encoded = encode_ledger(&ledger, arena).map_err(core_err)?;
+        let bytes = env_file_bytes(encoded.as_str())?;
         if let Some(guard) = lock.as_ref() {
-            guard.publish_synced(cx, &Path::new(name)?, encoded.as_str().as_bytes())?;
+            guard.publish_synced(cx, &Path::new(name)?, bytes)?;
         }
         Ok(rec)
     })();
@@ -873,7 +879,7 @@ fn run_home_action(
             }
             let text = starter.as_str()?;
             if dry_run {
-                if home_dir.stat(cx, &Path::new(HOME_CONFIG_FILE)?)?.is_some() {
+                if home_dir.look(cx, &Path::new(HOME_CONFIG_FILE)?)?.look.kind != EntryKind::Gone {
                     return Err(CliError::Usage("refusing to overwrite home.rs"));
                 }
                 out.line(cx, "would initialize home.rs")?;
@@ -914,11 +920,12 @@ fn run_home_action(
             let sealed = VerifiedEnvLock::seal(lock, arena).map_err(core_err)?;
             check_shell_lock(&sealed, LayerKind::Home)?;
             let encoded = encode_lock(&sealed, arena).map_err(core_err)?;
+            let bytes = env_file_bytes(encoded.as_str())?;
             if dry_run {
                 out.line(cx, "would seal home.lock")?;
                 return Ok(Status::OK);
             }
-            write_file_synced(cx, &home_dir, HOME_LOCK_FILE, encoded.as_str().as_bytes())?;
+            replace_synced(cx, &home_dir, &Path::new(HOME_LOCK_FILE)?, bytes)?;
             let mut msg = EnvText::new(arena);
             {
                 let s = &mut msg;
@@ -1077,18 +1084,19 @@ fn run_os(
             .map_err(core_err)?;
             check_shell_lock(&sealed, LayerKind::System)?;
             let lock_wire = encode_lock(&sealed, arena).map_err(core_err)?;
-            if root.stat(cx, &Path::new(SYSTEM_LOCK_FILE)?)?.is_some() {
+            let bytes = env_file_bytes(lock_wire.as_str())?;
+            if root.look(cx, &Path::new(SYSTEM_LOCK_FILE)?)?.look.kind != EntryKind::Gone {
                 return Err(CliError::Usage("refusing to overwrite system.lock"));
             }
             if dry_run {
-                if root.stat(cx, &Path::new(SYSTEM_CONFIG_FILE)?)?.is_some() {
+                if root.look(cx, &Path::new(SYSTEM_CONFIG_FILE)?)?.look.kind != EntryKind::Gone {
                     return Err(CliError::Usage("refusing to overwrite system.rs"));
                 }
                 out.line(cx, "would initialize system.rs and seal system.lock")?;
                 return Ok(Status::OK);
             }
             initialize(cx, &root, SYSTEM_CONFIG_FILE, starter_str.as_bytes())?;
-            initialize(cx, &root, SYSTEM_LOCK_FILE, lock_wire.as_str().as_bytes())?;
+            initialize(cx, &root, SYSTEM_LOCK_FILE, bytes)?;
             out.line(cx, "initialized `system.rs` and sealed `system.lock`")?;
             Ok(Status::OK)
         }
@@ -1246,23 +1254,23 @@ fn render_switch_summary<P: blaze_text::Put + ?Sized>(
     for d in plan.dotfiles.as_slice() {
         match d {
             DotfileChange::Write { rel_path, mode, .. } => {
-                out.str("  + dotfile ").str(rel_path).str(" (").show(mode).str(")\n");
+                out.str("  + dotfile ").escaped(rel_path).str(" (").show(mode).str(")\n");
             }
             DotfileChange::Remove { rel_path } => {
-                out.str("  - dotfile ").str(rel_path).byte(b'\n');
+                out.str("  - dotfile ").escaped(rel_path).byte(b'\n');
             }
         }
     }
     for svc in plan.services.as_slice() {
         match svc {
             ServiceChange::Start { name, exec_path } => {
-                out.str("  + service start ").str(name).str(" -> ").str(exec_path).byte(b'\n');
+                out.str("  + service start ").escaped(name).str(" -> ").escaped(exec_path).byte(b'\n');
             }
             ServiceChange::Reload { name, exec_path } => {
-                out.str("  ~ service reload ").str(name).str(" -> ").str(exec_path).byte(b'\n');
+                out.str("  ~ service reload ").escaped(name).str(" -> ").escaped(exec_path).byte(b'\n');
             }
             ServiceChange::Stop { name } => {
-                out.str("  - service stop ").str(name).byte(b'\n');
+                out.str("  - service stop ").escaped(name).byte(b'\n');
             }
         }
     }
@@ -1270,22 +1278,22 @@ fn render_switch_summary<P: blaze_text::Put + ?Sized>(
         match def {
             DefaultChange::Set { domain, key, value } => {
                 out.str("  ~ default ")
-                    .str(domain)
+                    .escaped(domain)
                     .byte(b' ')
-                    .str(key)
+                    .escaped(key)
                     .str(" = ")
-                    .str(value)
+                    .escaped(value)
                     .byte(b'\n');
             }
             DefaultChange::Delete { domain, key } => {
-                out.str("  - default ").str(domain).byte(b' ').str(key).byte(b'\n');
+                out.str("  - default ").escaped(domain).byte(b' ').escaped(key).byte(b'\n');
             }
         }
     }
     for sys in plan.linux_sysctls.as_slice() {
         match sys {
             SysctlChange::Set { key, value } => {
-                out.str("  ~ sysctl ").str(key).str(" = ").str(value).byte(b'\n');
+                out.str("  ~ sysctl ").escaped(key).str(" = ").escaped(value).byte(b'\n');
             }
         }
     }

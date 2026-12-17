@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tool-repl",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4048,
   "fixed": [
     {
@@ -38,6 +38,17 @@
         "crates/blaze-tool-repl/src/repl_command.rs",
         "crates/blaze-tool-repl/src/repl_driver.rs"
       ]
+    },
+    {
+      "lane": "H216",
+      "severity": "P1",
+      "summary": "Bound REPL work and protect generated session files.",
+      "mechanism": "Drain sibling pipes concurrently with byte and UTF-8 checks. Budget workspace globbing, input frames and batches, validate session and socket paths, track workspace ownership and lock staging with post-execution checks.",
+      "files": [
+        "crates/blaze-tool-repl/src/host.rs",
+        "crates/blaze-tool-repl/src/repl_command.rs",
+        "crates/blaze-tool-repl/src/repl_driver.rs"
+      ]
     }
   ],
   "open": [],
@@ -49,6 +60,7 @@
   "conclusions": [
     "Zero BrandedAlloc::new or with_brand callers remain in blaze-tool-repl (#3948).",
     "Subprocess I/O, workspace confinement, JSON session framing, catalog completeness, and turn accounting verified clean (#3924, #3948).",
-    "Wave-4 H176 production panic-free and Stage-0 audit closed remaining REPL command/driver panics (#4048)."
+    "Wave-4 H176 production panic-free and Stage-0 audit closed remaining REPL command/driver panics (#4048).",
+    "H216 covered sibling IO, workspace discovery and session staging. No P0 or P1 findings remain."
   ]
 }

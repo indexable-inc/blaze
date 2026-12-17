@@ -100,17 +100,193 @@ pub fn is_compound_identifier(raw: &[u8]) -> bool {
     iter.next().is_some() && iter.next().is_some()
 }
 
-/// Number of tokens cached on the stack for anchor selection. Verify the rest lazily.
-const MAX_SEQ_TOKENS: usize = 16;
+/// Keep SIMD candidate verification bounded even on repeated anchor bytes.
+const MAX_ANCHORED_BYTES: usize = 64;
+
+// Two-Way string search over cloneable cursors. Each symbol keeps its source byte
+// offset so the same search works on literals and on folded identifier streams.
+fn maximal_suffix<I>(pattern: I, reverse: bool) -> Option<(usize, usize)>
+where
+    I: Iterator<Item = (usize, u16)> + Clone,
+{
+    let mut best = pattern;
+    let mut candidate = best.clone();
+    candidate.next()?;
+    let mut left = best.clone();
+    let mut right = candidate.clone();
+    let (mut cut, mut j, mut k, mut period) = (0usize, 1usize, 0usize, 1usize);
+    while let Some((_, b)) = right.next() {
+        let (_, a) = left.next()?;
+        if a == b {
+            k += 1;
+            if k < period {
+                continue;
+            }
+            j += period;
+            candidate = right.clone();
+        } else if (a > b) != reverse {
+            j += k + 1;
+            candidate = right.clone();
+            period = j - cut;
+        } else {
+            cut = j;
+            best = candidate.clone();
+            candidate.next()?;
+            j += 1;
+            right = candidate.clone();
+            period = 1;
+        }
+        left = best.clone();
+        k = 0;
+    }
+    Some((cut, period))
+}
+
+fn two_way<H, N>(mut window: H, pattern: N) -> Option<TokenSpan>
+where
+    H: Iterator<Item = (usize, u16)> + Clone,
+    N: Iterator<Item = (usize, u16)> + Clone,
+{
+    let a = maximal_suffix(pattern.clone(), false)?;
+    let b = maximal_suffix(pattern.clone(), true)?;
+    let (cut, period) = if a.0 >= b.0 { a } else { b };
+    let len = pattern.clone().count();
+    let periodic = pattern.clone().take(cut).map(|(_, s)| s)
+        .eq(pattern.clone().skip(period).take(cut).map(|(_, s)| s));
+    let shift = if periodic { period } else { cut.max(len - cut) + 1 };
+    let mut suffix = pattern.clone();
+    let mut right = window.clone();
+    if cut != 0 {
+        suffix.nth(cut - 1)?;
+        right.nth(cut - 1)?;
+    }
+    // After a periodic shift the suffix overlap is already verified.
+    let mut tail = suffix.clone();
+    let overlap = if periodic { len - period } else { 0 };
+    if overlap > cut {
+        tail.nth(overlap - cut - 1)?;
+    }
+    let mut resume = None;
+    loop {
+        let (mut scan, mut i, needle) = match resume.take() {
+            Some(scan) => (scan, overlap, tail.clone()),
+            None => (right.clone(), cut, suffix.clone()),
+        };
+        let mut end = 0;
+        for (_, expected) in needle {
+            let (at, actual) = scan.next()?;
+            if actual != expected {
+                break;
+            }
+            i += 1;
+            end = at + 1;
+        }
+        let step = if i < len {
+            i - cut + 1
+        } else {
+            // cut <= shift, so even a full left comparison costs at most
+            // the distance advanced on failure.
+            if window.clone().take(cut).map(|(_, s)| s)
+                .eq(pattern.clone().take(cut).map(|(_, s)| s))
+            {
+                return Some(TokenSpan { start: window.next()?.0, end });
+            }
+            if overlap > cut {
+                resume = Some(scan);
+            }
+            shift
+        };
+        window.nth(step - 1)?;
+        right.nth(step - 1)?;
+    }
+}
+
+/// Linear-time byte substring search, optionally folding ASCII case.
+pub fn find_literal(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let anchor = if needle.len() <= MAX_ANCHORED_BYTES { pick_rarest_byte_index(needle) } else { 0 };
+    find_literal_anchored(haystack, needle, case_sensitive, anchor)
+}
+
+pub(crate) fn find_literal_anchored(
+    haystack: &[u8],
+    needle: &[u8],
+    case_sensitive: bool,
+    anchor: usize,
+) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    if needle.len() <= MAX_ANCHORED_BYTES {
+        let anchor = anchor.min(needle.len() - 1);
+        let b = *needle.get(anchor)?;
+        let lo = if case_sensitive { b } else { b.to_ascii_lowercase() };
+        let hi = if case_sensitive { b } else { b.to_ascii_uppercase() };
+        let last = haystack.len() - (needle.len() - anchor);
+        let mut from = anchor;
+        while from <= last {
+            let rest = haystack.get(from..=last)?;
+            let pos = from + if lo == hi {
+                blaze_memchr::memchr(lo, rest)?
+            } else {
+                blaze_memchr::memchr2(lo, hi, rest)?
+            };
+            let start = pos - anchor;
+            let w = haystack.get(start..start + needle.len())?;
+            let matches = if case_sensitive { w == needle } else { w.eq_ignore_ascii_case(needle) };
+            if matches {
+                return Some(start);
+            }
+            from = pos + 1;
+        }
+        return None;
+    }
+    let symbol = |&b: &u8| u16::from(if case_sensitive { b } else { fold_ascii(b) });
+    two_way(haystack.iter().map(symbol).enumerate(), needle.iter().map(symbol).enumerate())
+        .map(|span| span.start)
+}
 
 /// Maximum separator bytes permitted between adjacent tokens in a phrase / compound match
 /// (covers `""` in `ThisIsCool`, `"_"` in `this_is_cool`, `"-"` in `this-is-cool`, `" "` /
 /// `"  "` in prose, `"::"`, `", "`, `"/"`, `"."`, while blocking cross-statement / multi-line gaps).
 const MAX_PHRASE_SEP_BYTES: usize = 4;
+const MAX_SEQ_TOKENS: usize = 16;
 
 #[inline(always)]
 const fn is_phrase_sep_byte(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'_' | b'-' | b'.' | b'/' | b':' | b',')
+}
+
+// Encode both boundaries so matching cannot start or end inside a token.
+// A barrier interrupts adjacency and bounds work per cursor step, including
+// on long runs of punctuation. Query separators may differ from source ones.
+fn identifier_symbols(
+    bytes: &[u8],
+    start: usize,
+    query: bool,
+) -> impl Iterator<Item = (usize, u16)> + Clone + '_ {
+    let mut gap = 0usize;
+    bytes.iter().enumerate().skip(start).filter_map(move |(i, &b)| {
+        if !is_word_byte(b) {
+            gap += 1;
+            if query {
+                return (gap > MAX_ANCHORED_BYTES).then_some((i, 0x8000));
+            }
+            return (gap > MAX_PHRASE_SEP_BYTES || !is_phrase_sep_byte(b)).then_some((i, 0x4000));
+        }
+        gap = 0;
+        let left = u16::from(is_token_start_boundary(bytes, i));
+        let right = u16::from(is_token_end_boundary(bytes, i + 1));
+        Some((i, u16::from(fold_ascii(b)) | (left << 8) | (right << 9)))
+    })
 }
 
 /// Returns the next identifier token starting at or after `cur` provided every intervening byte
@@ -173,8 +349,8 @@ fn prev_adjacent_token(bytes: &[u8], cur: usize) -> Option<TokenSpan> {
 /// Finds the first contiguous identifier-token sequence in `haystack` (starting at byte offset
 /// `>= start_at`) matching every identifier token of `query_bytes` (case-insensitively).
 ///
-/// Anchored via SIMD `blaze_memchr::memchr2` on the rarest byte of the longest/rarest query token
-/// so non-matching buffers reject at memory bandwidth with zero heap allocations.
+/// Short queries use a SIMD anchor. Longer ones use a linear search on folded
+/// symbols. Runs of more than 64 query separator bytes require literal matching.
 ///
 /// Matches across all identifier conventions:
 /// `"this is cool"`, `ThisIsCool`, `thisIsCool`, `this_is_cool`, `THIS_IS_COOL`, `this-is-cool`.
@@ -185,6 +361,15 @@ pub fn find_token_sequence_span_from(
 ) -> Option<TokenSpan> {
     if start_at >= haystack.len() || query_bytes.is_empty() {
         return None;
+    }
+    if query_bytes.len() > MAX_ANCHORED_BYTES {
+        let mut spans = TokenIter::new(query_bytes);
+        let first = spans.next()?;
+        let last = spans.last()?;
+        return two_way(
+            identifier_symbols(haystack, start_at, false),
+            identifier_symbols(query_bytes.get(first.start..last.end)?, 0, true),
+        );
     }
 
     let mut q_toks: [&[u8]; MAX_SEQ_TOKENS] = [&[]; MAX_SEQ_TOKENS];
@@ -288,6 +473,36 @@ pub fn find_token_sequence_span_from(
 #[inline]
 pub fn find_token_sequence_span(haystack: &[u8], query_bytes: &[u8]) -> Option<TokenSpan> {
     find_token_sequence_span_from(haystack, 0, query_bytes)
+}
+
+#[test]
+fn two_way_agrees_with_direct_search() {
+    // Cover periodic suffixes, overlaps, and mismatches on either side of the cut.
+    for h in 0..=255u8 {
+        let text = core::array::from_fn::<_, 8, _>(|i| (h >> i) & 1);
+        for len in 1..=6 {
+            for p in 0..(1u8 << len) {
+                let pat = core::array::from_fn::<_, 6, _>(|i| (p >> i) & 1);
+                let needle = &pat[..len];
+                let expected = text.windows(len).position(|w| w == needle);
+                let found = two_way(
+                    text.iter().copied().map(u16::from).enumerate(),
+                    needle.iter().copied().map(u16::from).enumerate(),
+                );
+                assert_eq!(found, expected.map(|start| TokenSpan { start, end: start + len }));
+            }
+        }
+    }
+}
+
+#[test]
+fn long_compounds_preserve_offsets_and_boundaries() {
+    let q = b"alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa_lambda_mu";
+    let text = b"!AlphaBetaGammaDeltaEpsilonZetaEtaThetaIotaKappaLambdaMu.";
+    assert_eq!(find_token_sequence_span(text, q), Some(TokenSpan { start: 1, end: text.len() - 1 }));
+    assert_eq!(find_token_sequence_span_from(text, 2, q), None);
+    assert_eq!(find_token_sequence_span(b"AlphaBetaGammaDeltaEpsilonZetaEtaThetaIotaKappaLambdaMux", q), None);
+    assert_eq!(find_token_sequence_span(b"AlphaBetaGammaDeltaEpsilon\nZetaEtaThetaIotaKappaLambdaMu", q), None);
 }
 
 #[test]
@@ -468,17 +683,7 @@ pub fn match_name_term_cased(
             starts_with_ignore_ascii_case(hay, prefix)
         }
     };
-    let find_sub = |hay: &[u8], needle: &[u8]| -> Option<usize> {
-        if case_sensitive {
-            if needle.is_empty() {
-                Some(0)
-            } else {
-                hay.windows(needle.len()).position(|w| w == needle)
-            }
-        } else {
-            find_ignore_ascii_case(hay, needle)
-        }
-    };
+    let find_sub = |hay: &[u8], needle: &[u8]| find_literal(hay, needle, case_sensitive);
 
     // 1. Exact whole name or stem match (e.g., `story` matching `story.mjs`, `insta-story` == `insta-story`).
     if eq(name_bytes, term) || eq(stem, term) {
@@ -551,15 +756,10 @@ pub fn match_name_term_cased(
     best
 }
 
-/// Case-insensitive substring search in a small slice using bounds-check-free `windows`.
+/// Case-insensitive substring search.
 #[inline]
 pub fn find_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.is_empty() {
-        return Some(0);
-    }
-    haystack
-        .windows(needle_lower.len())
-        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+    find_literal(haystack, needle_lower, false)
 }
 
 #[inline]

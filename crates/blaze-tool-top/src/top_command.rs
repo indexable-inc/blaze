@@ -31,14 +31,14 @@ use bstd::cli::ParseOutcome;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, Fs, ReadWrite};
+use bstd::fs::Fs;
 use bstd::mem::Frame;
 use bstd::out::Out;
 
 use blaze_tool_rt::entry::CliError;
 #[cfg(unix)]
 use blaze_tool_rt::entry::check_cancelled;
-use blaze_tool_rt::monitor::{load_user_theme, open_live_dir};
+use blaze_tool_rt::monitor::{LiveDirectory, load_user_theme};
 
 use crate::live_slot::scan_and_reap_live_slots;
 
@@ -106,7 +106,7 @@ impl FleetSampler {
     fn sample(
         &mut self,
         cx: &Cx,
-        live_dir: &Dir<ReadWrite>,
+        live_dir: &LiveDirectory<'_>,
         frame: &Frame,
     ) -> Result<TopSnapshot, CliError> {
         let now_ms = blaze_sys::wall_clock_ms();
@@ -244,8 +244,7 @@ pub(crate) fn command(
     if let Some(err) = env_error.take() {
         return Err(err.into());
     }
-    let live_dir = open_live_dir(cx, fs, env)
-        .ok_or(CliError::Text { what: "blaze top: cannot open live directory, check BLAZE_HOME or HOME" })?;
+    let live_dir = LiveDirectory::open(cx, fs, env)?;
     let mut sampler = FleetSampler::new();
 
     if opts.once || opts.format != TopFormat::Tui {
@@ -399,7 +398,7 @@ fn run_interactive_tui(
     terminal: Terminal,
     unicode: bool,
     out: &Out,
-    live_dir: &Dir<ReadWrite>,
+    live_dir: &LiveDirectory<'_>,
     sampler: &mut FleetSampler,
     theme: Theme,
     preset: ThemePreset,

@@ -149,12 +149,18 @@ fn main() -> ExitCode {
         },
     };
 
-    if !root_path.is_dir() {
+    let canonical_root = match fs::canonicalize(&root_path) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "bfind: cannot resolve {}: {e}", root_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if !canonical_root.is_dir() {
         let _ = writeln!(io::stderr(), "bfind: {}: not a directory", root_path.display());
         return ExitCode::FAILURE;
     }
 
-    let canonical_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
     let root_hash = hash_root_path(canonical_root.as_os_str().as_encoded_bytes());
     let index_path = resolve_index_path(&cli, &root_hash, alloc);
 
@@ -186,7 +192,7 @@ fn main() -> ExitCode {
     };
 
     let query = &compiled.legacy;
-    let query_max_depth = query.inline_max_depth.unwrap_or(cli.max_depth);
+    let query_max_depth = query.inline_max_depth.unwrap_or(cli.max_depth).min(cli.max_depth);
 
     let walk_cfg = WalkConfig {
         max_depth: query_max_depth,
@@ -255,7 +261,7 @@ fn main() -> ExitCode {
     let mut bg_refresh_spawned = false;
     let mut index_freshness = IndexFreshness::Unindexed;
 
-    let direct_walk = || parallel_walk(&root_path, &compiled, walk_cfg, alloc);
+    let direct_walk = || parallel_walk(&canonical_root, &compiled, walk_cfg, alloc);
     let cold_build = || {
         parallel_walk_and_build_index(
             &canonical_root,
@@ -290,12 +296,15 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            index_freshness = IndexFreshness::Fresh;
+            let usable = compatible_index(&view, walk_cfg);
+            if usable {
+                index_freshness = IndexFreshness::Fresh;
+            }
             search_similar_images(
                 &canonical_root,
                 target_img.as_str(),
                 &compiled,
-                Some(&view),
+                usable.then_some(&view),
                 walk_cfg,
                 alloc,
             )
@@ -323,11 +332,14 @@ fn main() -> ExitCode {
         match opened {
             Ok(view) => {
                 let hdr = view.header();
-                let compatible = hdr.config.include_hidden == cli.include_hidden
-                    && hdr.config.no_ignore == cli.no_ignore
-                    && cli.max_file_size <= hdr.config.max_file_size
-                    && query_max_depth <= hdr.config.max_depth;
-                if !compatible {
+                // A wider index can answer narrower searches, but its untrusted header
+                // must never raise the walk limits for a foreground or detached refresh.
+                let wider = hdr.config.max_file_size > cli.max_file_size
+                    || hdr.config.max_depth > cli.max_depth;
+                if cli.refresh_index && (wider || !compatible_index(&view, build_cfg)) {
+                    index_freshness = IndexFreshness::ColdBuilt;
+                    cold_build()
+                } else if !compatible_index(&view, walk_cfg) {
                     let _ = writeln!(
                         io::stderr(),
                         "bfind: note: cached index flags differ from request; running direct walk"
@@ -358,17 +370,10 @@ fn main() -> ExitCode {
                             );
                             return ExitCode::FAILURE;
                         }
-                        let refresh_cfg = WalkConfig {
-                            max_depth: hdr.config.max_depth,
-                            max_file_size: hdr.config.max_file_size,
-                            include_hidden: hdr.config.include_hidden,
-                            no_ignore: hdr.config.no_ignore,
-                            ..walk_cfg
-                        };
                         match incremental_refresh_index(
                             &canonical_root,
                             &view,
-                            refresh_cfg,
+                            build_cfg,
                             &index_path,
                             alloc,
                         ) {
@@ -422,7 +427,7 @@ fn main() -> ExitCode {
                         };
 
                         if age_secs >= auto_ttl {
-                            if cli.no_refresh {
+                            if cli.no_refresh || wider {
                                 index_freshness = IndexFreshness::Cached;
                             } else {
                                 let bg = spawn_detached_refresh(
@@ -430,7 +435,7 @@ fn main() -> ExitCode {
                                     &canonical_root,
                                     cli.index_path.as_ref().map(|s| s.as_str()),
                                     hdr.config,
-                                    cli.threads,
+                                    build_cfg,
                                 );
                                 bg_refresh_spawned = bg == BgRefreshOutcome::Spawned;
                                 index_freshness = match bg {
@@ -505,7 +510,7 @@ fn main() -> ExitCode {
                 &root_prefix,
                 navboost_doc_ids.as_slice(),
                 &compiled,
-                Some(&view),
+                compatible_index(&view, walk_cfg).then_some(&view),
                 walk_cfg,
                 &mut candidates,
                 alloc,
@@ -619,6 +624,14 @@ fn main() -> ExitCode {
     };
 
     write_search_output(&cli, &compiled, &outcome, &stats, meta, alloc)
+}
+
+fn compatible_index(view: &IndexView<'_>, cfg: WalkConfig) -> bool {
+    let indexed = view.header().config;
+    indexed.include_hidden == cfg.include_hidden
+        && indexed.no_ignore == cfg.no_ignore
+        && cfg.max_file_size <= indexed.max_file_size
+        && cfg.max_depth <= indexed.max_depth
 }
 
 fn write_search_output(
@@ -774,6 +787,10 @@ fn run_index_only(
         }
     };
 
+    if let Some(reason) = stats.hit_limit {
+        let _ = writeln!(io::stderr(), "bfind: {}: incomplete walk, index not published: {reason}", index_path.display());
+        return ExitCode::FAILURE;
+    }
     let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     let size_mib = stats.index_bytes as f64 / (1024.0 * 1024.0);
     let read_mib = stats.bytes_read as f64 / (1024.0 * 1024.0);
@@ -797,10 +814,7 @@ fn run_index_only(
         read_mib,
         elapsed_ms,
     );
-    stdout_status(summary.and_then(|()| match stats.hit_limit {
-        Some(lim) => writeln!(out, "  warning:   walk stopped at bound ({lim})"),
-        None => Ok(()),
-    }))
+    stdout_status(summary)
 }
 
 fn resolve_index_path(
@@ -826,7 +840,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
         }
     } else if let Some(rest) = raw.strip_prefix("~/") {
         if let Ok(home) = env::var("HOME") {
-            return Path::new(&home).join(rest);
+            return Path::new(&home).join(rest.trim_start_matches('/'));
         }
     }
     PathBuf::from(raw)
@@ -996,18 +1010,16 @@ fn run_multi_branch_search(
         None => None,
     };
 
-    let use_view = index_view.as_ref().filter(|view| {
-        let hdr = view.header();
-        hdr.config.include_hidden == cli.include_hidden
-            && hdr.config.no_ignore == cli.no_ignore
-            && cli.max_file_size <= hdr.config.max_file_size
-            && walk_cfg.max_depth <= hdr.config.max_depth
-    });
+    let use_view = index_view.as_ref().filter(|view| compatible_index(view, walk_cfg));
     if use_view.is_some() {
         index_freshness = IndexFreshness::Fresh;
     }
 
     for branch in compiled.branches.iter() {
+        let mut walk_cfg = walk_cfg;
+        if let Some(depth) = branch.compiled.legacy.inline_max_depth {
+            walk_cfg.max_depth = walk_cfg.max_depth.min(depth);
+        }
         let (mut cands, st) = if let Some(view) = use_view {
             match search_with_index(
                 canonical_root,
@@ -1024,7 +1036,7 @@ fn run_multi_branch_search(
                 }
             }
         } else {
-            match parallel_walk(root_path, &branch.compiled, walk_cfg, alloc) {
+            match parallel_walk(canonical_root, &branch.compiled, walk_cfg, alloc) {
                 Ok(res) => res,
                 Err(msg) => {
                     let _ = writeln!(io::stderr(), "bfind: {msg}");
