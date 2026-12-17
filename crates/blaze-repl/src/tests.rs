@@ -20,7 +20,7 @@ use crate::{
     ReplDefKey, ReplEdition, ReplError, ReplSession, ReplStateTable, SlotAddr, Snippet,
     StagedCell, StateError, VarAccess, classify_snippet, compute_type_layout_hash,
     decode_eval_response_json, encode_eval_response_json, infer_rhs_type_hint,
-    render_session_main_rs, split_repl_output, split_snippet_units,
+    needs_continuation, render_session_main_rs, split_repl_output, split_snippet_units,
 };
 
 fn unexpected(#[blaze::consumes] message: CompactString, context: &str) -> ! using alloc: Alloc<'_> {
@@ -192,6 +192,19 @@ fn infer_borrow_borrow_mut_and_move_precisely() {
         assert_eq!(st_len.var_uses.len(), 1);
         assert_eq!(st_len.var_uses[0].access, VarAccess::Borrow);
         session.rollback(st_len);
+
+        for (raw, access) in [
+            ("buf |> consume", VarAccess::Move),
+            ("let y = buf |> f(_, 2);", VarAccess::Move),
+            ("buf.match { _ => 1 } |> g", VarAccess::Borrow),
+            ("&buf |> inspect", VarAccess::Borrow),
+            ("&mut buf |> update", VarAccess::BorrowMut),
+        ] {
+            let staged = stage_ok(&session, raw);
+            assert_eq!(staged.var_uses.len(), 1, "{raw}");
+            assert_eq!(staged.var_uses.first().map(|u| u.access), Some(access));
+            session.rollback(staged);
+        }
 
         // 4. Combined read + move (`buf.len()` then `drop(buf)`) joins to `Move`.
         let st_move = stage_ok(&session, "let n = buf.len(); drop(buf); n");
@@ -438,6 +451,7 @@ fn meta_commands_and_unknown_refusal() {
         assert_eq!(session.edition(), ReplEdition::Rust2024);
 
         let bind = stage_ok(&session, "let a: i64 = 1;");
+        assert!(bind.rendered.as_ref().expect("cell").cargo_toml.as_str().contains("edition = \"2024\""));
         session.commit_with_slot(bind, SlotAddr(0x11), DropFnAddr(0x22), None).drop_with(alloc);
         let reset = stage_ok(&session, ":reset");
         let out = session.commit(reset);
@@ -681,6 +695,27 @@ fn property_multi_turn_session_invariants_across_500_random_ops() {
 }
 
 #[test]
+fn pipe_and_postfix_match_continuation_uses_tokens() {
+    for src in [
+        "x|>", "x |> // target", "let y = x |> /* next */", "x |> f |>",
+        "x.match", "x. /* arms */ match", "x.match {", "x.match { _ => { 1 }",
+        "x |> match", "x |> f.match { Some(v) => v,",
+    ] {
+        assert!(needs_continuation(src), "{src}");
+    }
+    for src in [
+        "x |> f", "x\n  |> f\n  |> g", "x.match { _ => 0 }", "x.r#match()",
+        "x // |>", "x /* .match { */", r#""|>""#, r##"r#"x.match {"#"##,
+        "|x| > 0", "|x| x > 0", "x | > f", "x |/**/> f", ":help",
+    ] {
+        assert!(!needs_continuation(src), "{src}");
+    }
+    let mut tokens = crate::syntax::TokenIter::new("x|>f(_, 2)").map(|tok| tok.text);
+    assert_eq!(tokens.nth(1), Some("|>"));
+    assert_eq!(tokens.nth(2), Some("_"));
+}
+
+#[test]
 fn split_snippet_units_and_session_main_helpers() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -707,6 +742,48 @@ fn split_snippet_units_and_session_main_helpers() {
         assert_eq!(u_meta[0].as_str(), ":reset");
         u_meta.drop_with_alloc_elems(alloc);
 
+        let session = ReplSession::default();
+        for raw in ["x |>", "x.match", "let y = x.match {"] {
+            let error = stage_err(&session, raw);
+            assert!(matches!(&error, ReplError::Incomplete));
+            error.free();
+        }
+        for raw in [
+            "x |> f", "x |> f(_, 2)", "x |> f |> g", "x\n  |> f\n  |> g",
+            "x.match { _ => 1 }", "x |> f.match { Some(v) => v, None => 0 }",
+            "(x |> f).match { Some(v) => v, None => 0 }", "x.match { a => a } |> g",
+            "x |> match { _ => 1 }", "x |> f // done",
+        ] {
+            let units = split_snippet_units(raw);
+            assert_eq!(units.len(), 1, "{raw}");
+            units.drop_with_alloc_elems(alloc);
+            let staged = stage_ok(&session, raw);
+            assert!(matches!(&staged.snippet, Snippet::Expr { src } if src.as_str() == raw));
+            let cell = staged.rendered.as_ref().expect("expression cell");
+            assert!(cell.cargo_toml.as_str().contains("edition = \"blaze-2026.11\""));
+            assert!(cell.cargo_toml.as_str().contains("default = [\"blaze_entry\"]"));
+            assert!(cell.main_rs.as_str().contains("fn main(cx: &Cx, out: Out, host: Host)"));
+            assert!(cell.main_rs.as_str().contains("extern crate alloc;"));
+            assert!(cell.state_rt_rs.as_str().contains("::alloc::boxed::Box::new(value)"));
+            let body = cell.cell_rs.as_str().split_once("let __val = { ").expect("value").1;
+            assert!(body.strip_prefix(raw).is_some_and(|s| s.starts_with("\n    };")));
+            assert!(body.contains("Option::Some(::alloc::fmt::format(::core::format_args!(\"{:?}\", &__val)))"));
+            session.rollback(staged);
+        }
+        for (raw, expected) in [
+            ("let y = x |> f;", "x |> f"),
+            ("let y = x.match { a => a } |> g;", "x.match { a => a } |> g"),
+            ("let y = (x |> f).match { _ => 1 };", "(x |> f).match { _ => 1 }"),
+        ] {
+            let staged = stage_ok(&session, raw);
+            assert!(matches!(&staged.snippet, Snippet::Binding { name, rhs, .. }
+                if name.as_str() == "y" && rhs.as_str() == expected));
+            let cell = staged.rendered.as_ref().expect("binding cell");
+            assert!(cell.cell_rs.as_str().contains("state.store(\"y\""));
+            session.rollback(staged);
+        }
+        session.free();
+
         let hint_int = infer_rhs_type_hint("40 + 2", &[]);
         assert_eq!(hint_int.as_str(), "i64");
         hint_int.free();
@@ -724,6 +801,9 @@ fn split_snippet_units_and_session_main_helpers() {
             ("1 << 2u8", "i64"),
             ("b\".\"", "_"),
             ("br\"a\"", "_"),
+            ("Some(1).match { _ => 0 }", "_"),
+            ("Thing::new() |> f", "_"),
+            ("Thing(x |> f)", "Thing"),
         ] {
             let hint = infer_rhs_type_hint(rhs, &[]);
             assert_eq!(hint.as_str(), expected);
@@ -741,8 +821,14 @@ fn split_snippet_units_and_session_main_helpers() {
         assert!(main_rs.as_str().contains("mod cell_2;"));
         assert!(main_rs.as_str().contains("mod cell_3;"));
         assert!(main_rs.as_str().contains("cell_1::cell_1(&mut state)"));
-        assert!(main_rs.as_str().contains("print!(\"<<TURN>>\")"));
-        assert!(main_rs.as_str().contains("print!(\"<<VAL>>{val}\")"));
+        assert!(main_rs.as_str().contains("emit(\"<<TURN>>\")?"));
+        // Keep the driver splice point for draining state and appending its final marker.
+        let (_, tail) = main_rs.as_str().strip_suffix("}\n").expect("run body")
+            .rsplit_once("    match res {\n").expect("driver splice");
+        assert!(tail.contains("emit(\"<<VAL>>\")?;\n            emit(&val)?;"));
+        assert!(tail.ends_with("    use ::core::concat as print;\n    return ..\n"));
+        assert!(tail.contains("Bound::Excluded(text) => emit(text)?"));
+        assert!(!main_rs.as_str().contains("macro_rules!"));
         main_rs.free();
 
         assert_eq!(
@@ -774,11 +860,13 @@ fn user_prelude_names_do_not_shadow_generated_cell_results() {
         let rendered = expr.rendered.as_ref().unwrap();
         assert!(rendered.defs_rs.as_str().contains("struct Option;"));
         assert!(rendered.defs_rs.as_str().contains("struct String;"));
+        assert!(rendered.cargo_toml.as_str().contains("edition = \"2024\""));
+        assert!(!rendered.cargo_toml.as_str().contains("default = [\"blaze_entry\"]"));
         let cell = rendered.cell_rs.as_str();
-        assert!(cell.contains("-> ::core::option::Option<::std::string::String>"));
-        assert!(cell.contains("::core::option::Option::Some(::std::format!("));
+        assert!(cell.contains("-> ::core::option::Option<::alloc::string::String>"));
+        assert!(cell.contains("::core::option::Option::Some(::alloc::fmt::format(::core::format_args!("));
         let main = render_session_main_rs(&[], &[5], "TURN", "VALUE");
-        assert!(main.as_str().contains("::core::option::Option<::std::string::String> = ::core::option::Option::None"));
+        assert!(main.as_str().contains("core::option::Option<::alloc::string::String> = ::core::option::Option::None"));
         main.free();
         session.rollback(expr);
         session.free();
@@ -793,17 +881,17 @@ fn staged_definitions_reserve_cell_module_names_for_both_harnesses() {
     let alloc = erased.handle();
     with alloc = alloc {
         let mut session = ReplSession::new(ReplEdition::Rust2024);
-        let first = stage_ok(&session, "struct __blaze_cells;");
+        let first = stage_ok(&session, "struct cell;");
         session.commit(first).drop_with(alloc);
-        let second = stage_ok(&session, "struct __blaze_cells_1;");
+        let second = stage_ok(&session, "struct cell_1;");
         let rendered = second.rendered.as_ref().unwrap();
         let defs = rendered.defs_rs.as_str();
-        assert!(defs.contains("pub mod __blaze_cells_2 {"));
-        assert!(defs.contains("use defs::__blaze_cells_2::*;"));
+        assert!(defs.contains("struct cell;"));
+        assert!(defs.contains("struct cell_1;"));
         let main = render_session_main_rs(&[1], &[2], "TURN", "VALUE");
         for source in [rendered.main_rs.as_str(), main.as_str()] {
-            assert!(source.contains("::core::include!(\"defs.rs\");"));
-            assert!(!source.contains("__blaze_cells"));
+            assert!(source.contains("::core::include!(\"defs.rs\");\n    const _: () = {"));
+            assert!(source.contains("impl crate::Runner {"));
         }
         main.free();
         session.rollback(second);
@@ -825,20 +913,16 @@ fn private_definitions_are_ancestors_of_isolated_replayed_and_active_cells() {
         let rendered = binding.rendered.as_ref().unwrap();
         assert!(rendered.defs_rs.as_str().contains("struct Point { x: u32 }"));
         assert!(rendered.cell_rs.as_str().contains("use crate::defs::*;"));
-        let defs = rendered.defs_rs.as_str();
-        assert!(defs.contains("#[path = \"\"]\nmod defs {"));
-        assert!(defs.contains(
-            "    #[path = \"\"]\n    pub mod __blaze_cells {\n        crate::__blaze_declare_cells!();\n    }\n}\nuse defs::__blaze_cells::*;"
-        ));
-        let mount = "    };\n}\npub(crate) use __blaze_declare_cells;\n::core::include!(\"defs.rs\");";
+        let mount = "#[path = \"\"]\nmod defs {\n    ::core::include!(\"defs.rs\");\n    const _: () = {";
         assert!(rendered.main_rs.as_str().contains(mount));
-        assert!(rendered.main_rs.as_str().contains("pub mod cell;"));
+        assert!(rendered.main_rs.as_str().contains("#[path = \"cell.rs\"] mod cell;"));
         session.commit(binding).drop_with(alloc);
         let read = stage_ok(&session, "p.x");
         assert!(read.rendered.as_ref().unwrap().cell_rs.as_str().contains("p.x"));
         let main = render_session_main_rs(&[2], &[3], "TURN", "VALUE");
         assert!(main.as_str().contains(mount));
-        assert!(main.as_str().contains("pub mod cell_2;\n        pub mod cell_3;"));
+        assert!(main.as_str().contains("#[path = \"cell_2.rs\"] mod cell_2;"));
+        assert!(main.as_str().contains("#[path = \"cell_3.rs\"] mod cell_3;"));
         main.free();
         session.rollback(read);
         session.free();
@@ -2288,6 +2372,10 @@ fn pipeline_detection_walks_nested_let_prefixes_iteratively() {
     let alloc = erased.handle();
     with alloc = alloc {
         let env = crate::PipelineEnv::new();
+        for src in ["crates |> f", "store.match { _ => 0 }", "let x = runs |> g(_, 2);"] {
+            assert!(!crate::is_pipeline_snippet(src, &env), "{src}");
+        }
+        assert!(crate::is_pipeline_snippet(r#"crates.package("|>") /* .match */"#, &env));
         let mut src = CompactString::new();
         for _ in 0..8192 {
             src.push_str("let x = ");
@@ -2454,7 +2542,7 @@ fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
             let staged = stage_ok(&session, src);
             let runtime = staged.rendered.as_ref().unwrap().state_rt_rs.as_str();
             assert!(runtime.contains("if ty != ::core::any::TypeId::of::<T>() || slot.layout_hash != layout_hash"));
-            assert_eq!(runtime.matches("check_slot::<T>(slot, *ty, layout_hash)").count(), 3);
+            assert_eq!(runtime.matches("check_slot::<T>(").count(), 3);
             session.commit(staged).free();
         }
         let mut oversized = CompactString::new();

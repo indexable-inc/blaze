@@ -145,33 +145,36 @@ fn headless_repl() -> std::io::Result<()> {
     // Match the lexer budget, allowing a trailing CRLF. Never execute a partial line.
     const MAX_LINE: u32 = 8 << 20;
     let read_limit = u64::from(MAX_LINE + 2);
-    'commands: loop {
-        // The byte limit may split a UTF-8 character in an oversized command.
-        let mut bytes = Vec::new();
-        if input.by_ref().take(read_limit).read_until(b'\n', &mut bytes)? == 0 {
-            break;
+    let mut bytes = Vec::new();
+    loop {
+        // Keep incomplete cells together under the same byte limit as the editor.
+        let used = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let remaining = read_limit.saturating_sub(used);
+        if input.by_ref().take(remaining).read_until(b'\n', &mut bytes)? == 0 {
+            if bytes.is_empty() {
+                break;
+            }
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete shell command"));
         }
         let line = bytes.strip_suffix(b"\r\n")
             .or_else(|| bytes.strip_suffix(b"\n"))
             .unwrap_or(&bytes);
-        if line.len() > usize::try_from(MAX_LINE).unwrap_or(usize::MAX) {
-            eprintln!("blaze-shell: command exceeds {MAX_LINE} bytes");
-            // Reuse the bounded buffer until the entire command has been discarded.
-            while !bytes.ends_with(b"\n") {
-                bytes.clear();
-                if input.by_ref().take(read_limit).read_until(b'\n', &mut bytes)? == 0 {
-                    break 'commands;
-                }
-            }
-            continue;
+        // At the editor limit is_incomplete stops scanning. Even the first
+        // line could open a cell whose remaining lines must never run as shell.
+        if line.len() >= usize::try_from(MAX_LINE).unwrap_or(usize::MAX) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shell command reached byte limit"));
         }
         let src = std::str::from_utf8(line)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let trimmed = src.trim();
+        if blaze_sh::is_incomplete(src) {
+            continue;
+        }
         if trimmed == "exit" || trimmed == "quit" {
             break;
         }
         if trimmed.is_empty() {
+            bytes.clear();
             continue;
         }
         let res = run_command_line(
@@ -179,6 +182,7 @@ fn headless_repl() -> std::io::Result<()> {
             state.fork(),
             RunOpts { allow_interactive_pty: false, watch: None, capture_deadline },
         );
+        bytes.clear();
         if let Some(out) = stdout.as_mut() {
             let result = (|| -> io::Result<()> {
                 for line in &res.streamed_lines {

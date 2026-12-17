@@ -1445,8 +1445,19 @@ fn decode_tab<'a, T: FromValue<Alloc<'a>>>(
 #[derive(Debug)]
 pub enum ApiEncodeError<E> {
     Write(E),
-    Alloc(blaze_own::AllocFailure),
+    Alloc(AllocFailure),
 }
+
+impl<E: fmt::Display> fmt::Display for ApiEncodeError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(error) => write!(f, "cannot encode API value: {error}"),
+            Self::Alloc(error) => write!(f, "cannot allocate encoded API text: {error}"),
+        }
+    }
+}
+
+impl<E: core::error::Error> core::error::Error for ApiEncodeError<E> {}
 
 pub type JsonEncoding<'a> = Result<cap::String, ApiEncodeError<blaze_json::WriteError<Alloc<'a>>>>;
 pub type TabEncoding<'a> = Result<cap::String, ApiEncodeError<blaze_tab::WriteError<Alloc<'a>>>>;

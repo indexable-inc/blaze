@@ -440,6 +440,16 @@
         "crates/blaze-shell/src/sysmon_driver.rs",
         "crates/blaze-shell/src/term_server.rs"
       ]
+    },
+    {
+      "lane": "H413",
+      "severity": "P2",
+      "summary": "Select blaze-2026.11 for generated shell Rust cells.",
+      "mechanism": "Accumulate headless commands across lines and stop on incomplete EOF or at the 8 MiB editor limit. Emit edition frontmatter and evaluate the cell in a block so ? propagates to main while the tail expression supplies the value. Write the result on its own line using Blaze output and JSON APIs.",
+      "files": [
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/rust_cell.rs"
+      ]
     }
   ],
   "open": [],
@@ -459,6 +469,7 @@
     "H335 removed 54 production casts. A multiline source scan found only test-module casts remaining. Static verification only.",
     "H342 static audit found no remaining stored-allocator vector or string constructors. Public APIs and wire values are unchanged.",
     "H361 static audit. Kept four private macros. content_actions and non_shortcut_keys supply exhaustive match patterns, styled_text generates eight public methods and intellij_dark builds literal paths for include_str!. No allow attributes. Remaining discards include diagnostic writes, formatting, prefetch, teardown and UI return values.",
-    "H392 static audit found no outside callers for the changed PTY and render errors. Updated the shell for fallible config parsing. No legacy blaze-own containers found. Kept host std buffers and four syntax-generating macros. No blaze-std dependency."
+    "H392 static audit found no outside callers for the changed PTY and render errors. Updated the shell for fallible config parsing. No legacy blaze-own containers found. Kept host std buffers and four syntax-generating macros. No blaze-std dependency.",
+    "H413 Non-finite numeric results now surface a JSON encoding error instead of silently becoming null. The shell host remains on Rust 2024 without adding a blaze-std dependency."
   ]
 }

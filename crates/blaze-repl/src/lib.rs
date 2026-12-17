@@ -81,7 +81,7 @@ pub use state::{
 };
 pub use syntax::{
     ItemKind, MetaCommand, ReplDefKey, Snippet, VarUseIndex, classify_snippet, infer_rhs_type_hint,
-    infer_var_accesses, split_snippet_units,
+    infer_var_accesses, needs_continuation, split_snippet_units,
 };
 
 /// Edition used when compiling REPL session cells.
@@ -138,22 +138,19 @@ impl<B: Allocator + Clone> ToValue<B> for ReplEdition {
 /// Typed staging error returned by [`ReplSession::stage`] (zero stored allocator).
 #[blaze::linear]
 pub enum ReplError {
+    /// A multi-line cell still needs input before it can be staged.
+    Incomplete,
+    /// The cell or the accumulated session exceeded a staging limit.
+    SessionLimit,
     /// Unknown or malformed `:...` meta-command.
     UnknownMetaCommand(CompactString),
 }
 
 impl ReplError {
-    // Parsed meta-commands always start with ':'. Keep the public exhaustive
-    // error shape while reserving a distinct diagnostic for refused staging.
-    const SESSION_LIMIT: &'static str = "REPL input or session limit exceeded";
-
-    pub(crate) fn session_limit() -> Self using alloc: Alloc<'_> {
-        Self::UnknownMetaCommand(CompactString::from_str(Self::SESSION_LIMIT))
-    }
-
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
         match self {
+            Self::Incomplete | Self::SessionLimit => {}
             Self::UnknownMetaCommand(cmd) => cmd.free(),
         }
     }
@@ -170,9 +167,8 @@ impl<'a> DropWith<Alloc<'a>> for ReplError {
 impl fmt::Display for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownMetaCommand(cmd) if cmd.as_str() == Self::SESSION_LIMIT => {
-                f.write_str(Self::SESSION_LIMIT)
-            }
+            Self::Incomplete => f.write_str("incomplete REPL cell, continue on the next line"),
+            Self::SessionLimit => f.write_str("REPL input or session limit exceeded"),
             Self::UnknownMetaCommand(cmd) => write!(
                 f,
                 "unknown REPL meta-command `{}` (expected :help, :reset, :items, :bindings, :edition <blaze-2026.11|2024>, :quit)",
@@ -185,6 +181,8 @@ impl fmt::Display for ReplError {
 impl fmt::Debug for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Incomplete => f.write_str("Incomplete"),
+            Self::SessionLimit => f.write_str("SessionLimit"),
             Self::UnknownMetaCommand(cmd) => {
                 f.debug_tuple("UnknownMetaCommand").field(&cmd.as_str()).finish()
             }

@@ -4,10 +4,11 @@
 //! dotted error paths, `CompileMode` `--opts` decoding, `Response` round-trips, and `blaze-tab`.
 
 use blaze_data::{Kind, Shape};
-use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap, format_in};
+use blaze_own::testing::FailAt;
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap, format_in};
 
 use crate::{
-    ApiDecodeError, BuildSpec, CfgMatrixMode, CheckSpec, CommandStats, CompileMode,
+    ApiDecodeError, ApiEncodeError, BuildSpec, CfgMatrixMode, CheckSpec, CommandStats, CompileMode,
     DEFAULT_WHY_LIMIT, DebugOpts, Diagnostic, DiagnosticSeverity, EmitMode, LinkMode, LtoMode,
     Profile, Request, Response, ResponseError, RunSpec, SafetyPolicy, Target, TestSpec, WhyQuery,
     decode_build_spec_json, decode_build_spec_tab, decode_check_spec_json, decode_check_spec_tab,
@@ -42,6 +43,70 @@ fn encoded<'a, E: core::fmt::Debug>(
     #[blaze::consumes] result: Result<cap::String, E>,
 ) -> LinearGuard<cap::String, impl FnOnce(cap::String) + 'a> {
     LinearGuard::new(result.expect("encode"), move |text| text.drop_with(alloc))
+}
+
+// ToValue builds allocator-bound scratch data infallibly. Measure a successful
+// encoding, then refuse only its final copy into cap::String on the replay.
+fn refuse_output<'a, E: core::fmt::Debug>(
+    allocator: &'a Erased<FailAt<Alloc<'static>>>,
+    encode: impl Fn(Alloc<'a>) -> Result<cap::String, ApiEncodeError<E>>,
+) {
+    let a = allocator.handle();
+    let fail = allocator.inner();
+    let start = fail.seen();
+    drop(encoded(a, encode(a)));
+    let events = fail.seen() - start;
+    assert!(events > 0);
+    fail.fail_at(fail.seen() + events - 1);
+    match encode(a) {
+        Err(ApiEncodeError::Alloc(AllocFailure::Refused { .. })) => {}
+        Err(other) => panic!("wrong encoding error: {other:?}"),
+        Ok(text) => {
+            text.drop_with(a);
+            panic!("output allocation refusal was swallowed");
+        }
+    }
+}
+
+#[test]
+fn capability_encoders_propagate_output_refusals() {
+    let failing = Erased::new(FailAt::never(heap()));
+    let build = BuildSpec::default_in(heap());
+    let check = CheckSpec::default_in(heap());
+    let test = TestSpec::default_in(heap());
+    let run = decode_run_spec_json("{}", heap()).expect("run");
+    let request = build.to_request_in(heap()).expect("request");
+    let response = decode_response_json(
+        r#"{"status":"error","error":{"code":"eval_error","message":"missing arm","path":"code"},"diagnostics":[]}"#,
+        heap(),
+    ).expect("response");
+    let mode = CompileMode::Jit { eager: true };
+    refuse_output(&failing, |a| with alloc = a { encode_compile_mode_json(mode) });
+    refuse_output(&failing, |a| with alloc = a { encode_emit_mode_json(EmitMode::Jit) });
+    refuse_output(&failing, |a| with alloc = a { encode_request_tab(&request) });
+    refuse_output(&failing, |a| with alloc = a { encode_response_tab(&response) });
+    refuse_output(&failing, |a| with alloc = a { encode_build_spec_json(&build) });
+    refuse_output(&failing, |a| with alloc = a { encode_build_spec_tab(&build) });
+    refuse_output(&failing, |a| with alloc = a { encode_check_spec_json(&check) });
+    refuse_output(&failing, |a| with alloc = a { encode_check_spec_tab(&check) });
+    refuse_output(&failing, |a| with alloc = a { encode_test_spec_json(&test) });
+    refuse_output(&failing, |a| with alloc = a { encode_test_spec_tab(&test) });
+    refuse_output(&failing, |a| with alloc = a { encode_run_spec_json(&run) });
+}
+
+#[test]
+fn codec_refusal_preserves_the_writer_error() {
+    let a = heap();
+    match with alloc = a { crate::encode_json(&f64::INFINITY) } {
+        Err(ApiEncodeError::Write(error)) => {
+            assert!(matches!(error.what, blaze_json::Unwritable::NonFinite(_)));
+        }
+        Err(other) => panic!("wrong encoding error: {other:?}"),
+        Ok(text) => {
+            text.drop_with(a);
+            panic!("non-finite number encoded as JSON");
+        }
+    }
 }
 
 fn round_trip_request(req: &Request<Alloc<'static>>) -> String<Alloc<'static>> {
@@ -284,6 +349,8 @@ fn decode_compile_mode_json_for_build_opts() {
     let jit_eager =
         decode_compile_mode_json(r#"{"kind":"jit","eager":true}"#, a).expect("jit eager");
     assert_eq!(jit_eager, CompileMode::Jit { eager: true });
+    let json = encoded(a, with alloc = a { encode_compile_mode_json(jit_eager) });
+    assert_eq!(decode_compile_mode_json(json.as_str(), a).expect("mode"), jit_eager);
 
     let aot_opt = decode_compile_mode_json(r#"{"kind":"experimental_aot","opt_all":true}"#, a)
         .expect("aot opt_all");
@@ -493,6 +560,11 @@ fn response_json_and_tab_round_trip() {
     let err_json = encode_response_json(&err_resp, a);
     let err_back = decode_response_json(err_json.as_str(), a).expect("decode err response");
     assert_eq!(err_back, err_resp);
+    let tab = encoded(a, with alloc = a { encode_response_tab(&err_resp) });
+    let decoded: Response<Alloc<'_>> =
+        blaze_tab::read_typed(tab.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, a)
+            .expect("decode typed TAB error");
+    assert_eq!(decoded, err_resp);
 }
 
 #[test]

@@ -824,6 +824,68 @@ fn strings_parse_formats_and_builtins() {
 }
 
 #[test]
+fn rust_operators_reach_the_host_as_one_cell() {
+    let mut host = FakeHost::new();
+    for code in [
+        "x |> f(_, 2) |> g",
+        "x |> f.match { Some(v) => v, None => 0 }",
+        "x.match { a => a } |> g",
+        "x\n  |> f\n  |> g",
+        "(x |> Some)\n  .match { Some(n) => n, None => 0 }",
+        "(x |> f(_, 2)).match\n {\n v => v,\n }",
+        "x |> // first stage\n match\n { v => v }",
+        "x.match { a => a.match { v => v } };",
+        r##"r#" } |> .match "# |> f"##,
+        r"('\\', '{', '\'', '}') /* { /* |> */ } */ |> f",
+        "x |> f(\n [1, 2], // )\n 3)",
+    ] {
+        for (prefix, suffix) in [("rust { ", " }"), (":rs ", "")] {
+            let mut src = StdString::from(prefix);
+            src.push_str(code);
+            src.push_str(suffix);
+            assert!(!is_incomplete(&src), "{src}");
+            let before = host.rust_calls.len();
+            let result = host.run(&src, base_state());
+            assert_eq!(result.exit_code, 0, "{src}: {:?}", result.value);
+            assert_eq!(host.rust_calls.len(), before + 1);
+            assert_eq!(host.rust_calls.last().unwrap().1, code);
+            assert!(highlight(&src, alloc()).iter().any(|part| {
+                part.kind == crate::lex::HighlightKind::RustCode && part.span.slice(&src).trim() == code
+            }), "{src}");
+        }
+    }
+}
+
+#[test]
+fn shorthand_continuation_stops_before_the_next_shell_command() {
+    use crate::lex::TokKind;
+
+    for src in [":rs x |>", ":rs x |> /* ... */", ":rs x |> match", ":rs x.match", ":rs x.match {"] {
+        assert!(is_incomplete(src), "{src}");
+    }
+    for src in [
+        r#":rs "|>""#, ":rs x // |>", ":rs |x| x > 0", ":rs x.matches()",
+        ":rs x.match_foo()", ":rs x /* .match */", ":rs x | y > 0",
+    ] {
+        assert!(!is_incomplete(src), "{src}");
+    }
+    for src in [":rs [x)", ":rs x }", "rust { (x }", "rust { [x) }"] {
+        assert!(!is_incomplete(src), "{src}");
+        assert_eq!(crate::lex::tokenize(src, alloc()).unwrap_err().kind, ErrorKind::Lex);
+    }
+    for src in [":rs x // |>\recho 1", ":rs x\n.match.name", ":rs x\n.match_foo"] {
+        let tokens = crate::lex::tokenize(src, alloc()).unwrap();
+        assert!(matches!(&tokens[1].kind, TokKind::Newline), "{src}");
+    }
+    let src = ":rs x |>\n f\necho 1 | where $it > 0";
+    let tokens = crate::lex::tokenize(src, alloc()).unwrap();
+    assert!(matches!(&tokens[0].kind, TokKind::RustCell(code) if code.as_str() == "x |>\n f"));
+    assert!(matches!(&tokens[1].kind, TokKind::Newline));
+    assert_eq!(tokens.iter().filter(|t| matches!(&t.kind, TokKind::Pipe)).count(), 1);
+    assert_eq!(tokens.iter().filter(|t| matches!(&t.kind, TokKind::Gt)).count(), 1);
+}
+
+#[test]
 fn rust_cell_and_fork_preserve_session_history() {
     let mut host = FakeHost::new();
     let st = base_state();

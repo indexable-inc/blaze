@@ -2009,7 +2009,8 @@ const REPL_OPTS: &[OptSpec<'static>] = &[
     OptSpec {
         long: "edition",
         value_name: "EDITION",
-        help: "REPL edition (`blaze-2026.11` or `2024`)",
+        help: "Edition for this invocation, including named sessions. Use blaze-2026.11 for |> and .match or 2024 for standard Rust",
+        default: Some("blaze-2026.11"),
         possible_values: REPL_EDITION_VALUES,
         ..
     },
@@ -2038,6 +2039,7 @@ const REPL_CMD: CommandSpec<'static> = CommandSpec {
     opts: REPL_OPTS,
     examples: &[
         "blaze repl",
+        "blaze repl -e '42 |> Some |> Option::unwrap_or(_, 0)'",
         "blaze repl -e 'crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
         "blaze repl -e 'fixpoint(crates.package(\"blaze-flow\"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).inspect()'",
     ],
@@ -2059,6 +2061,8 @@ const EVAL_CMD: CommandSpec<'static> = CommandSpec {
     opts: REPL_OPTS,
     positionals: EVAL_POSITIONALS,
     examples: &[
+        "blaze eval 'Some(42).match { Some(v) => v, None => 0 }'",
+        "blaze eval --edition 2024 '1 + 2'",
         "blaze eval --session dev 'let core = crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro)'",
         "blaze eval --session dev 'core.build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
         "blaze eval --sessions",
@@ -4345,6 +4349,7 @@ mod tests {
             panic!("expected Matched for `blaze repl -e ... --session dev --json`");
         };
         assert_eq!(repl.opt("eval"), Some("crates.inspect()"));
+        assert_eq!(repl.opt("edition"), Some("blaze-2026.11"));
         assert_eq!(repl.opt("session"), Some("dev"));
         assert!(repl.flag("json"));
 
@@ -4356,10 +4361,20 @@ mod tests {
             panic!("expected Matched for `blaze eval --session ci ...`");
         };
         assert_eq!(ev.opt("session"), Some("ci"));
+        assert_eq!(ev.opt("edition"), Some("blaze-2026.11"));
         assert_eq!(
             ev.positional(0),
             Some("crates.rdeps(\"blaze-flow\").build(.{ emit: Precompiled })")
         );
+
+        for command in ["repl", "eval"] {
+            let Ok(ParseOutcome::Matched(standard)) =
+                parse_in(&BLAZE_APP, &[command, "--edition", "2024", "-e", "1 + 2"], alloc)
+            else {
+                panic!("expected Rust 2024 override");
+            };
+            assert_eq!(standard.opt("edition"), Some("2024"));
+        }
 
         let Ok(ParseOutcome::Matched(sess)) = parse_in(&BLAZE_APP, &["eval", "--sessions"], alloc) else {
             panic!("expected Matched for `blaze eval --sessions`");
