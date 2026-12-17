@@ -123,6 +123,13 @@ pub enum PeArch {
 }
 
 impl PeArch {
+    fn valid_entry(self, offset: u32, len: u32) -> bool {
+        match self {
+            Self::X86_64 => offset < len,
+            Self::Aarch64 => offset & 3 == 0 && offset <= len && len - offset >= 4,
+        }
+    }
+
     pub const fn of_platform(platform: Platform) -> Option<Self> {
         match platform {
             Platform::WindowsX86_64 => Some(Self::X86_64),
@@ -523,7 +530,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         return Err(PeEmitError::MissingEntryForExecutable);
     }
     if let Some(entry_off) = spec.entry_offset {
-        if entry_off >= text_len {
+        if !spec.arch.valid_entry(entry_off, text_len) {
             return Err(PeEmitError::EntryOutOfBounds);
         }
     }
@@ -1138,6 +1145,11 @@ fn build_idata(
     let idt_off: usize = iat_bytes;
     let ilt_off: usize = align_up_usize(idt_off.checked_add(idt_bytes).ok_or(PeEmitError::ImageTooLarge)?, 8)?;
     let strings_start: usize = ilt_off.checked_add(iat_bytes).ok_or(PeEmitError::ImageTooLarge)?;
+    // Multiple descriptors can borrow the same symbol slice. Check the expanded
+    // tables fit the RVA space before reserving any per-slot storage.
+    let tables_size = u32::try_from(strings_start)
+        .map_err(|cause| PeEmitError::Integer { what: "import tables size", cause })?;
+    idata_rva.checked_add(tables_size).ok_or(PeEmitError::ImageTooLarge)?;
 
     // Pre-build Hint/Name table and DLL name strings to know exact RVAs.
     let mut tail = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
@@ -1738,9 +1750,10 @@ pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
             what: "opt.entry_rva",
             at: entry_rva,
         })?;
-        if entry_rva - entry_sec.virtual_address >= entry_sec.virtual_size
-            || rva_range_to_file_offset(secs, entry_rva, 1).is_none()
-        {
+        if !arch.valid_entry(
+            entry_rva - entry_sec.virtual_address,
+            entry_sec.virtual_size.min(entry_sec.size_of_raw_data),
+        ) {
             return Err(PeVerifyError::Bounds { what: "opt.entry_rva", at: entry_rva });
         }
         if (entry_sec.characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 {
@@ -2469,7 +2482,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
                 .ok_or(ExportError::PeEmit(PeEmitError::EntryOutOfBounds))?;
             let off = u32::try_from(off_u64)
                 .map_err(|cause| ExportError::PeEmit(PeEmitError::Integer { what: "entry offset", cause }))?;
-            if off >= text_len {
+            if !arch.valid_entry(off, text_len) {
                 return Err(ExportError::PeEmit(PeEmitError::EntryOutOfBounds));
             }
             Some(off)
@@ -3281,7 +3294,7 @@ fn rva_range_to_file_offset(secs: &[VerifiedSection], rva: u32, len: u32) -> Opt
     let sec = find_section_for_rva_range(secs, rva, len)?;
     let rel = rva.checked_sub(sec.virtual_address)?;
     let rel_end = rel.checked_add(len)?;
-    if rel_end > sec.size_of_raw_data {
+    if rel_end > sec.size_of_raw_data.min(sec.virtual_size) {
         return None;
     }
     sec.pointer_to_raw_data.checked_add(rel)
@@ -3292,11 +3305,12 @@ fn read_ascii_cstr_at_rva<'a>(
 ) -> Option<&'a [u8]> {
     let sec = find_section_for_rva_range(secs, rva, 1)?;
     let rel = rva.checked_sub(sec.virtual_address)?;
-    if rel >= sec.size_of_raw_data {
+    let initialized = sec.size_of_raw_data.min(sec.virtual_size);
+    if rel >= initialized {
         return None;
     }
     let Ok(start) = usize::try_from(sec.pointer_to_raw_data.checked_add(rel)?) else { return None };
-    let Ok(limit) = usize::try_from(sec.pointer_to_raw_data.checked_add(sec.size_of_raw_data)?) else {
+    let Ok(limit) = usize::try_from(sec.pointer_to_raw_data.checked_add(initialized)?) else {
         return None;
     };
     let slice = file.get(start..limit)?;
@@ -3323,6 +3337,23 @@ mod tests {
             Ok(v) => v,
             Err(_) => panic!("unexpected Err"),
         }
+    }
+
+    #[test]
+    fn entry_and_directory_ranges_exclude_file_padding() {
+        assert!(PeArch::Aarch64.valid_entry(4, 8));
+        assert!(!PeArch::Aarch64.valid_entry(1, 8));
+        assert!(!PeArch::Aarch64.valid_entry(4, 7));
+        assert!(PeArch::X86_64.valid_entry(6, 7));
+        let sections = [VerifiedSection {
+            virtual_address: SECTION_ALIGNMENT,
+            virtual_size: 7,
+            size_of_raw_data: FILE_ALIGNMENT,
+            pointer_to_raw_data: FILE_ALIGNMENT,
+            characteristics: IMAGE_SCN_MEM_READ,
+        }];
+        assert_eq!(rva_range_to_file_offset(&sections, SECTION_ALIGNMENT, 7), Some(FILE_ALIGNMENT));
+        assert_eq!(rva_range_to_file_offset(&sections, SECTION_ALIGNMENT, 8), None);
     }
 
     #[test]

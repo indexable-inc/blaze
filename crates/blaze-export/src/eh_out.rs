@@ -57,7 +57,7 @@ use blaze_code::eh::{
     CFA_OFFSET, CFA_OFFSET_EXTENDED, CODE_ALIGN, DATA_ALIGN, OMIT,
 };
 use blaze_code::record::Symbol;
-use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, UnwindError, reg};
+use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, reg};
 use blaze_leb128::len_u64 as uleb_len;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 use blaze_unwind::{self as native_unwind, Row};
@@ -180,14 +180,38 @@ pub struct Outside<'o, 'n> {
 
 #[cfg(feature = "native")]
 impl Outside<'_, '_> {
+    fn fde_offset(base: u64, bytes: &[u8], frame: &blaze_native::image::Frame) -> Result<u64, ExportError> {
+        let invalid = ExportError::Native(MergeError::Shape { what: "invalid native FDE extent", at: frame.at });
+        let offset = frame.at.checked_sub(base).ok_or(invalid)?;
+        let start = usize_of(offset, "native FDE offset")?;
+        let len = usize_of(u64::from(frame.len), "native FDE length")?;
+        // At least the length, CIE pointer, initial location and range. The
+        // metadata includes the length word, while the encoded value does not.
+        if len < 16 || bytes.get(start..).and_then(|tail| tail.get(..len)).is_none()
+            || crate::bytes::rd_u32(bytes, start) != Some(frame.len - 4)
+        {
+            return Err(invalid);
+        }
+        Ok(offset)
+    }
+
     fn append_rows(&self, native_at: usize, rows: &mut Vec<Row>) -> Result<(), ExportError> using alloc: Alloc<'_> {
         let moved = u64_of(native_at, "native FDE offset")?;
+        let (base, bytes) = self.eh_frame()?;
         let shift = |at: u64| at.checked_add(self.shift)
             .ok_or(ExportError::TooLarge { what: "native unwind address", len: u64::MAX });
         for r in self.image.unwind.iter() {
             let mut encoding = r.encoding;
             if encoding & MODE_MASK == COMPACT_DWARF {
-                let fde = u64::from(encoding & DWARF_OFFSET) + moved;
+                let offset = u64::from(encoding & DWARF_OFFSET);
+                let at = table_end(base, offset, 1)?;
+                let invalid = ExportError::Native(MergeError::Shape { what: "compact unwind offset names no native FDE", at });
+                let index = self.image.frames.binary_search_by_key(&at, |frame| frame.at).map_err(|_| invalid)?;
+                let frame = self.image.frames.get(index).ok_or(invalid)?;
+                if frame.start != r.start {
+                    return Err(invalid);
+                }
+                let fde = table_end(moved, Self::fde_offset(base, bytes, frame)?, 1)?;
                 if fde > u64::from(DWARF_OFFSET) {
                     return Err(ExportError::TooLarge { what: "an FDE's offset in __unwind_info's DWARF mode (24 bits)", len: fde });
                 }
@@ -226,10 +250,15 @@ impl Outside<'_, '_> {
             };
             moved.ok_or(ExportError::Native(MergeError::Shape { what: "native eh_frame address overflow", at: x }))
         };
+        let mut previous_end = 0;
         for p in self.image.eh_pointers.iter() {
             let invalid = ExportError::Native(MergeError::Shape { what: "invalid native eh_frame pointer field", at: p.at });
             let offset = usize_of(p.at.checked_sub(was).ok_or(invalid)?, "native eh_frame pointer offset")?;
+            if offset < previous_end {
+                return Err(invalid);
+            }
             let field = dst.get_mut(offset..).and_then(|tail| tail.get_mut(..usize::from(p.width))).ok_or(invalid)?;
+            previous_end = offset + field.len();
             let to = map(p.to)?;
             let minus = map(p.minus)?;
             match p.width {
@@ -745,7 +774,7 @@ fn fde_size(frame: Frame, platform: Platform, lands: bool) -> Option<usize> {
     }
     let header = if lands { 21usize } else { 17usize };
     let raw = header.checked_add(frame_program_len(frame, platform))?;
-    raw.checked_next_multiple_of(8)
+    raw.checked_add(7).map(|n| n & !7)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -809,7 +838,7 @@ fn tables_par<R: ExportRunner>(
             if personality_at.is_none() {
                 return Err(ExportError::NoPersonality { symbol: c.symbol });
             }
-            let padded = except_len.checked_next_multiple_of(4)
+            let padded = except_len.checked_add(3).map(|n| n & !3)
                 .ok_or(ExportError::TooLarge { what: "except_tab offset", len: u64::MAX })?;
             let offset = u64_of(padded, "except_tab offset")?;
             let len = m.lsda_len;
@@ -1334,12 +1363,8 @@ fn write_eh_frame_hdr(
         let (was, bytes) = o.eh_frame()?;
         let native_off = u64_of(native_at, "native eh_frame offset")?;
         let native_base = eh_frame_at + native_off;
-        let native_len = u64_of(bytes.len(), "native eh_frame length")?;
         for frame in o.image.frames.iter() {
-            let fde_off = frame.at.checked_sub(was).ok_or(ExportError::Native(MergeError::NoRegion { region: NativeRegion::EhFrame }))?;
-            if frame.len < 8 || fde_off >= native_len || u64::from(frame.len) > native_len - fde_off {
-                return Err(ExportError::Native(MergeError::Shape { what: "native FDE outside eh_frame", at: frame.at }));
-            }
+            let fde_off = Outside::fde_offset(was, bytes, frame)?;
             let fde_at = native_base + fde_off;
             let initial = frame.start.checked_add(o.shift)
                 .ok_or(ExportError::TooLarge { what: "native FDE initial location", len: u64::MAX })?;
@@ -1392,58 +1417,15 @@ fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow], platform: Platform) 
     if frame.is_some() && !platform.is_windows() && (platform != Platform::MacosArm64 || rows.iter().any(|row| row.action != Action::Continue)) {
         i32::try_from(code_len).map_err(|cause| ExportError::Integer { cause, what: "FDE address range", len: u64::from(code_len) })?;
     }
-    if platform.is_x86_64() {
-        let Some(fr) = frame else {
-            if !rows.is_empty() {
-                let pads = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-                return Err(ExportError::UnwindRows { symbol: m.symbol, error: UnwindError::PadsWithoutFrame { pads } });
-            }
-            return Ok(MemberUnwind { frame: None, rows, code_len });
-        };
-        let prologue = 4 + u32::from(fr.x_pairs & 1) + 2 * (fr.x_pairs >> 1).count_ones();
-        let mut end = 0u64;
-        for row in rows {
-            if row.len == 0 {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadShape { start: row.start, len: row.len },
-                });
-            }
-            if row.start < prologue {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadInPrologue { start: row.start, prologue },
-                });
-            }
-            let past = u64::from(row.start) + u64::from(row.len);
-            if past > u64::from(code_len) {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadOutside { start: row.start, len: row.len, code: code_len },
-                });
-            }
-            if u64::from(row.start) < end {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadsOverlap { start: row.start },
-                });
-            }
-            end = past;
-            let landing_ok = match row.action {
-                Action::Continue => row.landing == 0,
-                Action::Cleanup | Action::Catch | Action::Terminate => row.landing >= prologue && row.landing < code_len,
-            };
-            if !landing_ok {
-                return Err(ExportError::UnwindRows {
-                    symbol: m.symbol,
-                    error: UnwindError::PadLanding { start: row.start, landing: row.landing, action: row.action },
-                });
-            }
+    match platform {
+        Platform::LinuxX86_64 => unwind::of_rows_x86_64(frame, rows, code_len),
+        Platform::WindowsX86_64 => {
+            // Win64 uses d_pairs for extra saves. Only validate the shared GPR prologue here.
+            let gprs = frame.map(|fr| Frame { d_pairs: 0, ..fr });
+            unwind::of_rows_x86_64(gprs, rows, code_len)
         }
-        return Ok(MemberUnwind { frame, rows, code_len });
-    }
-    unwind::of_rows(frame, rows, code_len)
-        .map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })?;
+        Platform::LinuxArm64 | Platform::MacosArm64 | Platform::WindowsArm64 => unwind::of_rows(frame, rows, code_len),
+    }.map_err(|error| ExportError::UnwindRows { symbol: m.symbol, error })?;
     Ok(MemberUnwind { frame, rows, code_len })
 }
 
@@ -1560,7 +1542,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
                 return Err(ExportError::NoPersonality { symbol: sym });
             }
             let len = u64_of(m.lsda_len, "LSDA length")?;
-            except_len = except_len.checked_next_multiple_of(4).and_then(|at| at.checked_add(len))
+            except_len = crate::error::aligned(except_len, TABLE_ALIGN).and_then(|at| at.checked_add(len))
                 .ok_or(ExportError::TooLarge { what: "except_tab length", len: u64::MAX })?;
             landing += 1;
         }
@@ -1882,6 +1864,34 @@ mod par_tests {
         encoded(&seal(r).unwrap(), alloc).into_vec()
     }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_fde_extent_includes_the_length_word() {
+        let frame = blaze_native::image::Frame { at: 0x1008, len: 16, start: 0, range: 4 };
+        let mut bytes = [0; 24];
+        bytes[8..12].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(Outside::fde_offset(0x1000, &bytes, &frame), Ok(8));
+        assert!(Outside::fde_offset(0x1000, &bytes[..23], &frame).is_err());
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Outside::fde_offset(0x1000, &bytes, &frame).is_err());
+    }
+
+    #[test]
+    fn sysv_rejects_win64_only_saved_registers() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut r = Emitted::new_in(alloc);
+            r.is_x86_64 = true;
+            r.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0xc3]);
+            r.unwind_frame = Some(Frame { x_pairs: 0, d_pairs: 1 });
+            let bytes = LinearGuard::new(encode_v2(r), |v| v.free());
+            let m = Member { symbol: Symbol::of_name("frame"), record: read_v2(bytes.as_slice()).unwrap(), tier: Some(Tier::Fast) };
+            assert!(matches!(member_unwind(&m, &[], Platform::LinuxX86_64),
+                Err(ExportError::UnwindRows { error: unwind::UnwindError::FrameBits { .. }, .. })));
+            assert!(member_unwind(&m, &[], Platform::WindowsX86_64).is_ok());
+        }
+    }
+
     #[test]
     fn eh_sections_with_par_is_byte_identical_to_serial_tables_across_platforms_and_workers() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -1946,11 +1956,11 @@ mod par_tests {
 
                     match idx % 5 {
                         0 => {
-                            r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
+                            r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: if platform.is_x86_64() { 0 } else { 0b0011 } });
                             r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
                         }
                         1 => {
-                            r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
+                            r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: if platform.is_x86_64() { 0 } else { 0b1111 } });
                             r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
                             r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
                         }
@@ -2112,11 +2122,11 @@ mod par_tests {
                 r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
                 match idx % 5 {
                     0 => {
-                        r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0011 });
+                        r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0 });
                         r.unwind.push(UnwindRow { start: 48, len: 12, landing: 68, action: Action::Cleanup });
                     }
                     1 => {
-                        r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0b1111 });
+                        r.unwind_frame = Some(Frame { x_pairs: 0b11111, d_pairs: 0 });
                         r.unwind.push(UnwindRow { start: 48, len: 8, landing: 68, action: Action::Catch });
                         r.unwind.push(UnwindRow { start: 56, len: 4, landing: 68, action: Action::Terminate });
                     }

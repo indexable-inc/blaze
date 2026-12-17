@@ -21,7 +21,7 @@
 //! Supply the plan produced by resolve::plan for these inputs. Layout checks object, input
 //! and section indices before using them.
 
-use blaze_code::a64::{BR_X16, adrp_to, lo12};
+use blaze_code::a64::{BR_X16, B_COND, B_OR_BL, CB, adrp_to, lo12};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard, swap_linear};
 
@@ -45,7 +45,8 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// 5: ELF initializer sections follow numeric priority across objects.
 /// 6: invalidate images that accepted misaligned branches or truncated unwind records.
 /// 7: invalidate images with overlapping relocations, invalid TLS offsets or split EH fields.
-pub const LAYOUT_VERSION: u32 = 7;
+/// 8: invalidate images with wrapped addends or invalid instruction relocations.
+pub const LAYOUT_VERSION: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS arm64: 0x4000; Linux arm64: 0x10000; Linux x86-64: 0x1000
@@ -418,6 +419,9 @@ const MOVZ_X1_0: u32 = 0xD280_0001; // mov x1, #0
 /// `to`, written into `insn`, or why it cannot hold it. A kind with no such field is never
 /// asked (`apply` matches each to its own arm): it is refused as the layout's own bug.
 fn page_field(kind: RelocKind, insn: u32, place: u64, to: u64) -> Result<u32, Reach> {
+    if place & 3 != 0 {
+        return Err(Reach::Distance { place, to });
+    }
     let scale_log2 = match kind {
         RelocKind::Page21 | RelocKind::GotPage21 | RelocKind::TlvPage21 | RelocKind::TlsDescPage21 | RelocKind::TlsIePage21 => {
             return adrp_to(insn, place, to).map_err(|_| Reach::Distance { place, to });
@@ -465,7 +469,7 @@ fn unreached(t: Target) -> Reach {
 /// Computes `to + addend - place` as a signed 32-bit PC-relative displacement (`u32` bits).
 fn pc_rel32(place: u64, to: u64, addend: i64) -> Option<u32> {
     let delta = i128::from(to) + i128::from(addend) - i128::from(place);
-    i32::try_from(delta).ok().map(i32::cast_unsigned)
+    i32::try_from(delta).ok().map(|value| u32::from_ne_bytes(value.to_ne_bytes()))
 }
 
 /// A branch's word offset into a field of `bits` at bit `shift`.
@@ -479,7 +483,7 @@ fn branch(insn: u32, place: u64, to: u64, bits: u32, shift: u32) -> Option<u32> 
         return None;
     }
     let mask = 1u32.checked_shl(bits)? - 1;
-    let words = i32::try_from(d >> 2).ok()?.cast_unsigned();
+    let words = u32::from_ne_bytes(i32::try_from(d >> 2).ok()?.to_ne_bytes());
     Some((insn & !mask.checked_shl(shift)?) | (words & mask).checked_shl(shift)?)
 }
 
@@ -599,7 +603,7 @@ impl<'p, 'a> Lay<'p, 'a> {
             Resolution::Defined { object, symbol } => {
                 let pulled = self.plan.objects.get(slot(object)?).ok_or_else(unplaced)?;
                 let def = pulled.object.symbols.get(slot(symbol)?).ok_or_else(unplaced)?.def;
-                Self::def_target(object, def, 0).ok_or_else(unplaced)
+                Self::def_target(object, def, 0)?.ok_or_else(unplaced)
             }
             Resolution::Common { .. } => Ok(Target::Common { entry, offset: 0 }),
             Resolution::Rust { word } => Ok(Target::Rust { word }),
@@ -707,6 +711,11 @@ impl<'p, 'a> Lay<'p, 'a> {
                 if class == Class::Lay(Region::Inits) && (sec.size % 8 != 0 || sec.align_log2 > 3) {
                     return Err(LayoutError::Section { from: self.origin(index32(o)?)?, segment: sec.segment, name: sec.name });
                 }
+                if !matches!(class, Class::Lay(Region::Zero | Region::ThreadZero) | Class::Skip)
+                    && sec.bytes.len() as u64 != sec.size
+                {
+                    return Err(LayoutError::Section { from: self.origin(index32(o)?)?, segment: sec.segment, name: sec.name });
+                }
                 push(&mut self.secs, Sec { class, at: NOT_PLACED })?;
             }
         }
@@ -750,13 +759,15 @@ impl<'p, 'a> Lay<'p, 'a> {
         }
     }
 
-    // In-place relocation addends are modulo 2^64 and may carry a high-byte tag.
-    fn def_target(o: u32, def: Def, addend: i64) -> Option<Target> {
-        match def {
-            Def::In { section, offset } => Some(Target::Place { object: o, section, offset: offset.cast_signed().wrapping_add(addend) }),
-            Def::Absolute(v) => Some(Target::Absolute(v.wrapping_add(addend.cast_unsigned()))),
+    // Section offsets are unsigned, but the resulting relative offset is signed.
+    fn def_target(o: u32, def: Def, addend: i64) -> Result<Option<Target>, LayoutError<'a>> {
+        Ok(match def {
+            Def::In { section, offset } => Some(Target::Place {
+                object: o, section, offset: addend.checked_add_unsigned(offset).ok_or(LayoutError::Overflow)?,
+            }),
+            Def::Absolute(v) => Some(Target::Absolute(v.checked_add_signed(addend).ok_or(LayoutError::Overflow)?)),
             Def::Undefined | Def::Common { .. } => None,
-        }
+        })
     }
 
     /// The target `to + addend` of object `o`, and the name it goes by (for errors); a local
@@ -776,7 +787,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 };
                 let name = sym.name;
                 if sym.bind == Bind::Local {
-                    return Self::def_target(o, sym.def, addend).map(|t| (t, name)).ok_or(LayoutError::Unplaced { name, from });
+                    return Self::def_target(o, sym.def, addend)?.map(|t| (t, name)).ok_or(LayoutError::Unplaced { name, from });
                 }
                 let Ok(k) = plan.names.binary_search_by(|(n, _)| n.cmp(&name)) else {
                     return Err(LayoutError::Unplaced { name, from });
@@ -785,7 +796,8 @@ impl<'p, 'a> Lay<'p, 'a> {
                     Resolution::Defined { object, symbol } => {
                         let symbol = slot(symbol)?;
                         let def = plan.objects.get(slot(object)?).and_then(|p| p.object.symbols.get(symbol)).map(|s| s.def);
-                        def.and_then(|d| Self::def_target(object, d, addend)).ok_or(LayoutError::Unplaced { name, from })?
+                        let def = def.ok_or(LayoutError::Unplaced { name, from })?;
+                        Self::def_target(object, def, addend)?.ok_or(LayoutError::Unplaced { name, from })?
                     }
                     Resolution::Common { .. } => Target::Common { entry: index32(k)?, offset: addend },
                     Resolution::Rust { word } if addend == 0 => Target::Rust { word },
@@ -1251,6 +1263,10 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// The image address of a target that has one (a place or a common).
     fn address(&self, t: Target, o: u32, name: &'a [u8]) -> Result<u64, LayoutError<'a>> {
+        self.address_with(t, o, name, u64::checked_add_signed)
+    }
+
+    fn address_with(&self, t: Target, o: u32, name: &'a [u8], add: impl Fn(u64, i64) -> Option<u64>) -> Result<u64, LayoutError<'a>> {
         let from = self.origin(o)?;
         let none = || LayoutError::Unplaced { name, from };
         match t {
@@ -1262,20 +1278,19 @@ impl<'p, 'a> Lay<'p, 'a> {
                         self.region_at(Region::EhFrame).checked_add(u64::from(p.out))
                             .and_then(|at| at.checked_add(inside)).ok_or(LayoutError::Overflow)
                     }
-                    // Relocation addends operate modulo 2^64, including tagged pointers.
-                    Class::Lay(_) if sec.at != NOT_PLACED => Ok(sec.at.wrapping_add(offset.cast_unsigned())),
+                    Class::Lay(_) if sec.at != NOT_PLACED => add(sec.at, offset).ok_or(LayoutError::Overflow),
                     Class::Lay(_) | Class::Skip | Class::Dropped => Err(none()),
                 }
             }
             Target::Common { entry, offset } => {
                 let k = self.commons.binary_search_by_key(&entry, |c| c.0).map_err(|_| none())?;
-                Ok(self.commons[k].1.wrapping_add(offset.cast_unsigned()))
+                add(self.commons[k].1, offset).ok_or(LayoutError::Overflow)
             }
-            Target::Linker { entry, offset } => Ok(self.linker_at(entry, o)?.wrapping_add(offset.cast_unsigned())),
-            Target::Nonshared { stub, offset } => self
-                .nonshared_addr(stub)
-                .map(|a| a.wrapping_add(offset.cast_unsigned()))
-                .ok_or(LayoutError::Unplaced { name, from: NONSHARED_ORIGIN }),
+            Target::Linker { entry, offset } => add(self.linker_at(entry, o)?, offset).ok_or(LayoutError::Overflow),
+            Target::Nonshared { stub, offset } => {
+                let at = self.nonshared_addr(stub).ok_or(LayoutError::Unplaced { name, from: NONSHARED_ORIGIN })?;
+                add(at, offset).ok_or(LayoutError::Overflow)
+            }
             Target::Absolute(_) | Target::Rust { .. } | Target::Import { .. } => Err(none()),
         }
     }
@@ -1689,7 +1704,8 @@ impl<'p, 'a> Lay<'p, 'a> {
                     // A linker name's pointer is an image address too: `___dso_handle` / `__dso_handle`
                     // (at offset 0) is the enclosing image's header (`FixTo::DsoHandle`).
                     Target::Place { .. } | Target::Common { .. } | Target::Linker { .. } | Target::Nonshared { .. } => {
-                        let v = self.address(t, o, name)?;
+                        // Only an absolute pointer can carry a tag in the sign bit.
+                        let v = self.address_with(t, o, name, |base, offset| Some(base.wrapping_add_signed(offset)))?;
                         // The top byte is a tag the program keeps in the pointer: the one known
                         // producer is Apple arm64's non-unique RTTI, where clang writes a
                         // typeinfo's name field as `.quad __ZTS… + 0x8000000000000000` (libc++
@@ -1725,6 +1741,17 @@ impl<'p, 'a> Lay<'p, 'a> {
             }
             // A 32-bit absolute address cannot hold a position-independent image's addresses.
             RelocKind::Abs32 => return Err(far(self, Reach::Abs32)),
+            // Keep the signed PC bias in the displacement calculation. For example,
+            // __dso_handle - 4 - P is valid even though __dso_handle is image address 0.
+            RelocKind::Rel32 if self.image.platform.is_x86_64() && sec.class != Class::EhFrame => {
+                let (t, name) = self.target(o, r.to, 0)?;
+                if let Target::Rust { .. } = t {
+                    return Err(LayoutError::RustDirectAddress { name, from });
+                }
+                let to = self.reached(t, o, s, r, name)?;
+                let value = pc_rel32(place, to, r.addend).ok_or_else(|| far(self, Reach::Distance { place, to }))?;
+                self.put32(place, value).ok_or(LayoutError::Overflow)?;
+            }
             RelocKind::Rel32 | RelocKind::Rel64 | RelocKind::Delta32 { .. } | RelocKind::Delta64 { .. } => {
                 let in_eh = matches!(sec.class, Class::EhFrame);
                 let (to, minus) = match self.eh_delta(o, r)? {
@@ -1756,7 +1783,7 @@ impl<'p, 'a> Lay<'p, 'a> {
                 } else {
                     let delta = i64::try_from(i128::from(to) - i128::from(minus))
                         .map_err(|_| far(self, Reach::Distance { place: minus, to }))?;
-                    self.put64(place, delta.cast_unsigned()).ok_or(LayoutError::Overflow)?;
+                    self.put64(place, u64::from_ne_bytes(delta.to_ne_bytes())).ok_or(LayoutError::Overflow)?;
                     8
                 };
                 // Kept as data (Image::eh_pointers): an executable writer that moves the
@@ -1767,14 +1794,24 @@ impl<'p, 'a> Lay<'p, 'a> {
             }
             RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14 => {
                 let dest = self.branch_dest(o, s, r, place)?;
+                let i = insn(self)?;
                 let (bits, shift) = if r.kind == RelocKind::Branch26 {
+                    if i & B_OR_BL.0 != B_OR_BL.1 {
+                        return Err(refuse_section);
+                    }
                     (26, 0)
                 } else if r.kind == RelocKind::CondBranch19 {
+                    // Bit 4 distinguishes B.cond and BC.cond, both use imm19.
+                    if i & (B_COND.0 & !0x10) != B_COND.1 && i & CB.0 != CB.1 {
+                        return Err(refuse_section);
+                    }
                     (19, 5)
                 } else {
+                    if i & 0x7e00_0000 != 0x3600_0000 { // TBZ or TBNZ
+                        return Err(refuse_section);
+                    }
                     (14, 5)
                 };
-                let i = insn(self)?;
                 let patched = match branch(i, place, dest, bits, shift) {
                     Some(p) => p,
                     None if r.kind == RelocKind::Branch26 => {
@@ -1818,7 +1855,11 @@ impl<'p, 'a> Lay<'p, 'a> {
                 self.put32(place, patched).ok_or(LayoutError::Overflow)?;
             }
             // The `blr` of a TLS descriptor sequence: nothing to patch (no relaxation).
-            RelocKind::TlsDescCall => {}
+            RelocKind::TlsDescCall => {
+                if !self.image.platform.is_x86_64() && place & 3 != 0 {
+                    return Err(far(self, Reach::Misaligned { to: place, scale_log2: 2 }));
+                }
+            }
             RelocKind::TlsIePage21 | RelocKind::TlsIeLo12 => {
                 let (t, _) = self.target(o, r.to, r.addend)?;
                 let cell = self.cell(Cell::TlsIe(t)).ok_or_else(|| far(self, Reach::NoCell))?;
@@ -1991,7 +2032,9 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     at = me.set_region(Region::UnwindInfo, align(at, 2)?, unwind_len, 2)?;
 
     // The writable segment, on a new page.
-    let got_at = at.checked_next_multiple_of(layout.page).ok_or(LayoutError::Overflow)?;
+    // Layout::platform admitted only the three known power-of-two page sizes.
+    let page_log2 = u8::try_from(layout.page.trailing_zeros()).map_err(|_| LayoutError::Overflow)?;
+    let got_at = align(at, page_log2)?;
     let mut cell = got_at;
     let mut k = 0;
     while k < me.cells.len() {
@@ -2008,7 +2051,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     // bound: W4's `__DATA_CONST`, W5's `PT_GNU_RELRO`), the descriptor first, then the members'
     // data. An empty Got leaves `at` on its page already.
     let data_log2 = me.region_align(Region::Data)?;
-    let data_page = at.checked_next_multiple_of(layout.page).ok_or(LayoutError::Overflow)?;
+    let data_page = align(at, page_log2)?;
     let descriptor_at = align(data_page, data_log2.max(3))?;
     me.regions[ri(Region::Data)].2 = data_log2.max(3);
     // BNL2 (descriptor.rs): the descriptor, its names table (word order: rows, then the
@@ -2061,7 +2104,15 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
     // The file bytes, from the end of the header to the end of initialized data.
     let file_len = init_end.checked_sub(layout.header_reserve).ok_or(LayoutError::Overflow)?;
     let file_len = usize::try_from(file_len).map_err(|_| LayoutError::Overflow)?;
-    if isize::try_from(file_len).is_err() {
+    // Even a tiny object can demand gigabytes of padding through sh_addralign.
+    // Budget for page gaps and generated tables, then grow with actual input bytes.
+    // Virtual zero-fill is deliberately outside this initialized-file budget.
+    // A budget above usize::MAX admits every representable length. The separate
+    // isize check still bounds the allocation on narrower hosts.
+    let budget = inputs.iter().fold(16usize << 20, |limit, input| {
+        limit.saturating_add(input.bytes.len().saturating_mul(4))
+    });
+    if file_len > budget || isize::try_from(file_len).is_err() {
         return Err(LayoutError::Overflow);
     }
     me.image.bytes.try_reserve_exact(file_len).map_err(|_| Full)?;
@@ -2073,9 +2124,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
             let s = index32(s)?;
             let x = me.sec(o, s).ok_or(LayoutError::Overflow)?;
             if matches!(x.class, Class::Lay(region) if !matches!(region, Region::ThreadZero | Region::Zero)) {
-                let size = usize::try_from(sec.size).map_err(|_| LayoutError::Overflow)?;
-                let n = sec.bytes.len().min(size);
-                me.put_bytes(x.at, &sec.bytes[..n]).ok_or(LayoutError::Overflow)?;
+                me.put_bytes(x.at, sec.bytes).ok_or(LayoutError::Overflow)?;
             }
         }
     }
@@ -2291,7 +2340,7 @@ fn lay_image<'a>(plan: &Plan<'a>, inputs: &[Input<'a>], layout: Layout) -> Resul
                 let obj = &plan.objects.get(slot(object)?).ok_or(LayoutError::Overflow)?.object;
                 let def = obj.symbols.get(slot(symbol)?)
                     .ok_or(LayoutError::Overflow)?.def;
-                let Some(t @ Target::Place { .. }) = Lay::def_target(object, def, 0) else {
+                let Some(t @ Target::Place { .. }) = Lay::def_target(object, def, 0)? else {
                     continue;
                 };
                 t
@@ -2463,7 +2512,7 @@ mod x86_64_tests {
             out.extend_from_slice(&9u16.to_le_bytes()); // e_shstrndx
 
             let append = |out: &mut std::vec::Vec<u8>, data: &[u8], align: usize| -> (u64, u64) {
-                while !out.len().is_multiple_of(align) {
+                while out.len() % align != 0 {
                     out.push(0);
                 }
                 let off = u64::try_from(out.len()).expect("off");
@@ -2493,7 +2542,7 @@ mod x86_64_tests {
             }
             let (shstr_off, shstr_len) = append(&mut out, &shstrtab, 1);
 
-            while !out.len().is_multiple_of(8) {
+            while out.len() % 8 != 0 {
                 out.push(0);
             }
             let shoff = u64::try_from(out.len()).expect("shoff");
@@ -2528,6 +2577,38 @@ mod x86_64_tests {
             }
             out
         }
+    }
+
+    #[test]
+    fn oversized_section_padding_is_refused_before_materializing() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = ElfObjBuilder::new(EM_X86_64);
+        b.text.push(0xc3);
+        let bytes = b.build();
+        let inputs = [Input { from: Origin { package: "test", file: "padding.o" }, kind: InputKind::Object, bytes: &bytes }];
+        let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
+        let resolved = plan(Platform::LinuxX86_64, &inputs, wanted, FixedState, alloc).expect("resolve");
+        let mut resolved = LinearGuard::new(resolved, |value| value.drop_with(alloc));
+        resolved.objects.get_mut(0).expect("object").object.sections.get_mut(1).expect("text").align_log2 = 25;
+        match lay(&resolved, &inputs, Layout::LINUX_X86_64, alloc) {
+            Ok(image) => {
+                image.drop_with(alloc);
+                panic!("32 MiB padding for a one-byte section");
+            }
+            Err(error) => assert_eq!(error, LayoutError::Overflow),
+        }
+    }
+
+    #[test]
+    fn relocation_fields_reject_overflow_and_unaligned_instruction_sites() {
+        assert_eq!(pc_rel32(0x1000, 0, -4), Some(u32::from_ne_bytes((-0x1004i32).to_ne_bytes())));
+        let def = Def::In { section: 1, offset: 1 };
+        assert_eq!(Lay::def_target(0, def, i64::MAX), Err(LayoutError::Overflow));
+        assert_eq!(Lay::def_target(0, Def::Absolute(u64::MAX), 1), Err(LayoutError::Overflow));
+        assert_eq!(Lay::def_target(0, def, -1), Ok(Some(Target::Place { object: 0, section: 1, offset: 0 })));
+        let low = RelocKind::PageOff12 { scale_log2: 0 };
+        assert_eq!(page_field(low, X16_ADD, 2, 0), Err(Reach::Distance { place: 2, to: 0 }));
+        assert_eq!(page_field(low, X16_ADD, 4, 0), Ok(X16_ADD));
     }
 
     #[test]

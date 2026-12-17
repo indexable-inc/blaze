@@ -122,8 +122,10 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         let (name, body) = if let Some(len) = raw.strip_prefix(b"#1/") {
             // BSD long name: the data's first `len` bytes, NUL-padded.
             let len = decimal(len).ok_or(ArError::Header { at: at32, why: "a BSD `#1/` name length is not a decimal number" })?;
-            let (name, body) = data.split_at_checked(len)
-                .ok_or(ArError::Header { at: at32, why: "a BSD `#1/` name is longer than its member" })?;
+            if len > data.len() {
+                return Err(ArError::Header { at: at32, why: "a BSD `#1/` name is longer than its member" });
+            }
+            let (name, body) = data.split_at(len);
             (trim_end(name, 0), body)
         } else if let Some(offset) = raw.strip_prefix(b"/") {
             // GNU long name: `/<offset>` into the `//` table, ended by `\n` (after a `/`).

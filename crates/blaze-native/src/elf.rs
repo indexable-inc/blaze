@@ -178,8 +178,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     let shentsize = u16_at(bytes, 58)?;
     let e_shnum = u16_at(bytes, 60)?;
     let e_shstrndx = u16_at(bytes, 62)?;
-    if shoff == 0 {
-        return Err(ReadError::Malformed { what: "an elf object without section headers (e_shoff 0)", at: 40 });
+    if shoff < 64 || shoff % 8 != 0 {
+        return Err(ReadError::Malformed { what: "missing, overlapping or misaligned elf section headers", at: 40 });
     }
     if usize::from(shentsize) != SHDR_LEN {
         return Err(ReadError::Malformed { what: "e_shentsize is not sizeof(Elf64_Shdr)", at: 58 });
@@ -191,7 +191,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     }
     let shnum = if e_shnum == 0 { index(first.size, shoff + 32)? } else { usize::from(e_shnum) };
     let shstrndx = if e_shstrndx == SHN_XINDEX { index(u64::from(first.link), shoff + 40)? } else { usize::from(e_shstrndx) };
-    slice(bytes, shoff, offset(0, shnum, SHDR_LEN, 60)?)?;
+    let table = slice(bytes, shoff, offset(0, shnum, SHDR_LEN, 60)?)?;
 
     let mut headers = LinearGuard::new(Vec::<Shdr>::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?, move |v| v.drop_with(alloc));
     for n in 0..shnum {
@@ -213,6 +213,8 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     let Object { sections, symbols, relocs, groups, .. } = &mut *object;
     let mut symtab: Option<usize> = None;
     let mut ranges = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+    push(&mut ranges, (0, 64, 0))?;
+    push(&mut ranges, (shoff as u64, (shoff + table.len()) as u64, 40))?;
     for (n, h) in headers.iter().enumerate() {
         let name = names.at(index(u64::from(h.name), h.at)?, h.at)?;
         let kind = kind_of(name, h)?;
@@ -231,6 +233,9 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
             _ => return Err(ReadError::Malformed { what: "an elf section's sh_addralign is not a power of two", at: at32(h.at + 48) }),
         };
         let section_bytes = if h.kind == SHT_NOBITS || h.kind == SHT_NULL { &[][..] } else { contents(bytes, h)? };
+        if h.align > 1 && u64_at(bytes, h.at + 16)? % h.align != 0 {
+            return Err(ReadError::Malformed { what: "misaligned elf section address", at: at32(h.at + 16) });
+        }
         if !section_bytes.is_empty() {
             // contents checked this sum. Overlapping tables can otherwise expand
             // one set of RELA or GROUP bytes once per section header.
@@ -554,7 +559,7 @@ fn read_relas(platform: Platform, bytes: &[u8], h: &Shdr, symtab: Option<usize>,
         // ELF64 little-endian r_info stores the relocation type below the symbol index.
         let code = u32_at(bytes, at + 8)?;
         let symbol = u32_at(bytes, at + 12)?;
-        let addend = u64_at(bytes, at + 16)?.cast_signed();
+        let addend = i64::from_ne_bytes(u64_at(bytes, at + 16)?.to_ne_bytes());
         let symbol_index = index(u64::from(symbol), at + 12)?;
         let kind = reloc_kind_for(platform, code).ok_or(ReadError::Unsupported { what: "elf reloc", value: code, at: at32(at + 8) })?;
         let entry = symbols.get(symbol_index).filter(|_| symbol != 0)

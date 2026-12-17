@@ -1484,7 +1484,7 @@ impl<'a> MachoCommands<'a> {
         self.count = self.count.checked_sub(1)?;
         let kind = rd_u32(self.rest, 0)?;
         let len = usize::try_from(rd_u32(self.rest, 4)?).ok()?;
-        if len < 8 || !len.is_multiple_of(8) {
+        if len < 8 || len % 8 != 0 {
             return None;
         }
         let command = self.rest.get(..len)?;
@@ -1503,8 +1503,10 @@ fn producer_at(bytes: &[u8], offset: usize, len: usize) -> Option<&str> {
 /// image. Returns `None` if `bytes` is not a recognized image or carries no valid UTF-8 stamp.
 pub fn read_producer(bytes: &[u8]) -> Option<&str> {
     if let Some(mut commands) = MachoCommands::new(bytes) {
-        while let Some((kind, command)) = commands.next() {
-            if kind != macho::LC_SEGMENT_64 || command.len() < 72 || !eq_name16(command.get(8..24)?, b"__TEXT") {
+        let mut producer = None;
+        while commands.count != 0 {
+            let (kind, command) = commands.next()?;
+            if kind != macho::LC_SEGMENT_64 {
                 continue;
             }
             let count = usize::try_from(rd_u32(command, 64)?).ok()?;
@@ -1512,15 +1514,26 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
             if sections.len() != count.checked_mul(80)? {
                 return None;
             }
+            if !eq_name16(command.get(8..24)?, b"__TEXT") {
+                continue;
+            }
             for section in sections.chunks_exact(80) {
                 if eq_name16(section.get(..16)?, macho::BLAZE_VER_SECTION.as_bytes()) {
                     let size = usize::try_from(rd_u64(section, 40)?).ok()?;
                     let offset = usize::try_from(rd_u32(section, 48)?).ok()?;
-                    return producer_at(bytes, offset, size);
+                    let file = usize::try_from(rd_u64(command, 40)?).ok()?;
+                    let span = usize::try_from(rd_u64(command, 48)?).ok()?;
+                    if producer.is_some() || !eq_name16(section.get(16..32)?, b"__TEXT")
+                        || file.checked_add(span)? > bytes.len()
+                        || offset.checked_sub(file)?.checked_add(size)? > span
+                    {
+                        return None;
+                    }
+                    producer = Some(producer_at(bytes, offset, size)?);
                 }
             }
         }
-        return None;
+        return if commands.rest.is_empty() { producer } else { None };
     }
 
     if bytes.get(..6) == Some(&[0x7F, b'E', b'L', b'F', 2, 1][..]) {
@@ -1531,20 +1544,20 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
         if shoff == 0 || shentsize < 64 || shnum == 0 || shstrndx >= shnum {
             return None;
         }
-        let shstr_hdr = shoff.checked_add(shstrndx.checked_mul(shentsize)?)?;
-        let shstr_off = usize::try_from(rd_u64(bytes, shstr_hdr.checked_add(24)?)?).ok()?;
-        let shstr_size = usize::try_from(rd_u64(bytes, shstr_hdr.checked_add(32)?)?).ok()?;
+        let sections = bytes.get(shoff..)?.get(..shnum.checked_mul(shentsize)?)?;
+        let shstr_hdr = sections.chunks_exact(shentsize).nth(shstrndx)?;
+        let shstr_off = usize::try_from(rd_u64(shstr_hdr, 24)?).ok()?;
+        let shstr_size = usize::try_from(rd_u64(shstr_hdr, 32)?).ok()?;
         let shstrtab = bytes.get(shstr_off..shstr_off.checked_add(shstr_size)?)?;
         if shstrtab.last() != Some(&0) {
             return None;
         }
-        for k in 0..shnum {
-            let hdr = shoff.checked_add(k.checked_mul(shentsize)?)?;
-            let name_off = usize::try_from(rd_u32(bytes, hdr)?).ok()?;
+        for hdr in sections.chunks_exact(shentsize) {
+            let name_off = usize::try_from(rd_u32(hdr, 0)?).ok()?;
             let tail = shstrtab.get(name_off..)?;
             if tail.starts_with(b".comment\0") {
-                let off = usize::try_from(rd_u64(bytes, hdr.checked_add(24)?)?).ok()?;
-                let size = usize::try_from(rd_u64(bytes, hdr.checked_add(32)?)?).ok()?;
+                let off = usize::try_from(rd_u64(hdr, 24)?).ok()?;
+                let size = usize::try_from(rd_u64(hdr, 32)?).ok()?;
                 return producer_at(bytes, off, size);
             }
         }
@@ -1556,12 +1569,33 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
 /// `bytes` is malformed or lacks a valid `LC_UUID` load command.
 pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
     let mut commands = MachoCommands::new(bytes)?;
-    while let Some((kind, command)) = commands.next() {
-        if kind == macho::LC_UUID && command.len() == 24 {
-            return command.get(8..)?.try_into().ok();
+    let mut uuid = None;
+    while commands.count != 0 {
+        let (kind, command) = commands.next()?;
+        if kind == macho::LC_UUID {
+            if uuid.is_some() {
+                return None;
+            }
+            uuid = Some(command.get(8..)?.try_into().ok()?);
         }
     }
-    None
+    if commands.rest.is_empty() { uuid } else { None }
+}
+
+#[test]
+fn uuid_requires_one_complete_command_table() {
+    let mut image = [0u8; 80];
+    image[..4].copy_from_slice(&macho::MH_MAGIC_64.to_le_bytes());
+    image[16..20].copy_from_slice(&1u32.to_le_bytes());
+    image[20..24].copy_from_slice(&24u32.to_le_bytes());
+    image[32..36].copy_from_slice(&macho::LC_UUID.to_le_bytes());
+    image[36..40].copy_from_slice(&24u32.to_le_bytes());
+    assert_eq!(read_macho_uuid(&image), Some([0; 16]));
+    image[16..20].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(read_macho_uuid(&image), None);
+    image[20..24].copy_from_slice(&48u32.to_le_bytes());
+    image.copy_within(32..56, 56);
+    assert_eq!(read_macho_uuid(&image), None);
 }
 
 const DELTA_INPUTS_DOMAIN: &str = "blaze-export delta program inputs 2";
@@ -2169,7 +2203,7 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
         if let Err(reason) = crate::inplace_patch::validate_fixed_relocations(prev_slots, symbol, record) {
             return Ok(DeltaResult::RequiresFullLink(reason));
         }
-        if !(new_len | prev_slot.code_len | prev_slot.at).is_multiple_of(4) {
+        if (new_len | prev_slot.code_len | prev_slot.at) % 4 != 0 {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
         }
         if crate::inplace_patch::image_range(prev_binary, prev_slot.at, prev_slot.code_len)

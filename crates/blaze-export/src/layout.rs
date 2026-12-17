@@ -34,7 +34,7 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
-use crate::error::ExportError;
+use crate::error::{ExportError, aligned};
 use crate::icf::{self, DataDedupPlan, IcfStats};
 use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, RecordsProgramIn, SectionStatic, Tier};
 use crate::par::{
@@ -205,7 +205,7 @@ impl SlotPadding {
                 // Widen before multiplying so that only the final size can overflow.
                 let extra = (u128::from(len) * u128::from(percent)).div_ceil(100);
                 let need = len.checked_add(u64::try_from(extra).ok()?)?;
-                need.max(u64::from(min_bytes)).checked_next_multiple_of(CODE_ALIGN_BYTES)
+                aligned(need.max(u64::from(min_bytes)), CODE_ALIGN_BYTES)
             }
         }
     }
@@ -254,7 +254,7 @@ impl IncrementalLayoutConfig {
         };
         capacity.and_then(|n| {
             let need = if self.enabled { n.max(STUB_LEN) } else { n };
-            need.checked_next_multiple_of(self.slot_alignment(record))
+            aligned(need, self.slot_alignment(record))
         }).unwrap_or(u64::MAX)
     }
 
@@ -410,9 +410,13 @@ impl Laid<'_, '_> {
                             }
                             ("__DATA_CONST", "__mod_init_func") => self.inits.and_then(|(at, len)| Some((at, at.checked_add(len)?))),
                             ("__DATA_CONST", "__const") => {
-                                let got_end = self.got_at.checked_add(8 * usize_to_u64(self.imports.len()))?;
+                                let got_end = if self.fn_got_count > 0 {
+                                    self.fn_got_at.checked_add(usize_to_u64(self.fn_got_count).checked_mul(8)?)?
+                                } else {
+                                    self.got_at.checked_add(usize_to_u64(self.imports.len()).checked_mul(8)?)?
+                                };
                                 let cursor = self.inits.map_or(Some(got_end), |(at, len)| at.checked_add(len))?;
-                                let start = cursor.checked_next_multiple_of(16)?;
+                                let start = aligned(cursor, 16)?;
                                 (self.regular_const_end > start).then_some((start, self.regular_const_end))
                             }
                             ("__DATA", "__data") if self.regular_data_end > self.data_at => {
@@ -529,6 +533,9 @@ fn x64_disp32(pc: u64, to: u64, addend: i64, symbol: Symbol) -> Result<u32, Expo
 pub(crate) fn emit_got_stub(
     bytes: &mut [u8], offset: u64, at: u64, got: u64, symbol: Symbol, x86: bool,
 ) -> Result<(), ExportError> {
+    if !x86 && (at % 4 != 0 || got % 8 != 0) {
+        return Err(ExportError::Patch(ImageError::OutOfReach { symbol, at, what: "unaligned ARM64 GOT stub or word" }));
+    }
     let len = if x86 { 6 } else { 12 };
     let start = usize::try_from(offset).ok();
     let slot = start.and_then(|start| bytes.get_mut(start..start.checked_add(len)?))
@@ -549,13 +556,13 @@ pub(crate) fn emit_got_stub(
 #[inline]
 fn branch_in_reach(pc: u64, to: u64) -> bool {
     let delta = i128::from(to) - i128::from(pc);
-    delta % 4 == 0 && (-(1i128 << 27)..(1i128 << 27)).contains(&delta)
+    (pc | to) % 4 == 0 && (-(1i128 << 27)..(1i128 << 27)).contains(&delta)
 }
 
 /// `inst`, an AArch64 `b` or `bl` at `pc`, made to reach `to`.
 fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportError> {
     let delta = i128::from(to) - i128::from(pc);
-    if delta % 4 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&delta) {
+    if !branch_in_reach(pc, to) {
         return Err(ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }));
     }
     let shifted = i32::try_from(delta >> 2)
@@ -995,7 +1002,7 @@ fn plan_datum_sections<'r>(
             if matches!(datum.place, DataPlace::Zeroed { .. }) {
                 return Err(ExportError::InitBadDatum { symbol: init.symbol, why: "zeroed initializer static has no function pointers" });
             }
-            if datum.bytes.is_empty() || !datum.bytes.len().is_multiple_of(8) {
+            if datum.bytes.is_empty() || datum.bytes.len() % 8 != 0 {
                 return Err(ExportError::InitBadDatum { symbol: init.symbol, why: "initializer static length must be a non-zero multiple of 8 bytes" });
             }
             let d_u32 = u32::try_from(d).map_err(|cause| ExportError::Integer { cause, what: "an initializer datum index", len: u64::try_from(d).unwrap_or(u64::MAX) })?;
@@ -1007,7 +1014,7 @@ fn plan_datum_sections<'r>(
         }
     }
     let native_tail_len = init_plan.native_tail_len();
-    if !native_tail_len.is_multiple_of(8) {
+    if native_tail_len % 8 != 0 {
         return Err(ExportError::TooLarge { what: "unaligned native Inits tail", len: native_tail_len });
     }
     let total_inits_bytes = init_plan.fixed_slot_bytes()
@@ -1976,7 +1983,7 @@ fn image_end(at: u64, len: u64, align: u64) -> Result<u64, ExportError> {
     if !align.is_power_of_two() {
         return Err(ExportError::TooLarge { what: "a power-of-two image alignment", len: align });
     }
-    let end = at.checked_add(len).and_then(|n| n.checked_next_multiple_of(align))
+    let end = at.checked_add(len).and_then(|n| aligned(n, align))
         .ok_or(ExportError::TooLarge { what: "an aligned image offset", len: u64::MAX })?;
     if end > IMAGE_LIMIT {
         return Err(ExportError::TooLarge { what: "adrp's 4 GiB and a chained fixup's 36-bit target", len: end });
@@ -2116,8 +2123,7 @@ fn pack_tier_ext_tsp(
     for (i, &raw) in tier.iter().enumerate() {
         let u = to_idx(raw);
         slot[u] = i;
-        let bytes = incremental.placement_bytes(members[u].record)
-            .checked_next_multiple_of(CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
+        let bytes = aligned(incremental.placement_bytes(members[u].record), CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
         // Oversized records cannot merge. The placement pass checks the actual u64 extent.
         sizes.push(u32::try_from(bytes).unwrap_or(u32::MAX));
         // Profile.hot supplies ranks, not counts. Retain the exporter's squared
@@ -2850,9 +2856,10 @@ impl<'id> TextEmitPlan<'id> {
         let slot = dst.get_mut(start..end).ok_or(ExportError::TooLarge {
             what: "partition code slot", len: usize_to_u64(end),
         })?;
-        let (code, padding) = slot.split_at_mut_checked(len).ok_or(ExportError::TooLarge {
-            what: "code in partition slot", len: usize_to_u64(len),
-        })?;
+        if len > slot.len() {
+            return Err(ExportError::TooLarge { what: "code in partition slot", len: usize_to_u64(len) });
+        }
+        let (code, padding) = slot.split_at_mut(len);
         let indices = self.indices.view();
         let sites = RelocationSites {
             target: &|t| indices.target_home(self.home.as_slice(), self.data_home.as_slice(), self.tls_desc, t),
@@ -3425,7 +3432,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             if member.tier.is_some() && record.is_x86_64() != is_x86_64 {
                 return Err(ExportError::UnsupportedPlatform);
             }
-            if !is_x86_64 && !record.code().len().is_multiple_of(4) {
+            if !is_x86_64 && record.code().len() % 4 != 0 {
                 return Err(ExportError::TooLarge {
                     what: "unaligned AArch64 code slot", len: usize_to_u64(record.code().len()),
                 });
@@ -3501,14 +3508,13 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             let pos = start + k;
             if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos) {
                 if let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx))) {
-                    *slot = incremental.placement_bytes(m.record)
-                        .checked_next_multiple_of(CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
+                    *slot = aligned(incremental.placement_bytes(m.record), CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
                 }
             }
         }
     }).map_err(|error| ExportError::Runner { what: "aligned function sizes", error })?;
     let mut aligned_offsets = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
-    let first_at = plan.text_at.checked_next_multiple_of(CODE_ALIGN_BYTES)
+    let first_at = aligned(plan.text_at, CODE_ALIGN_BYTES)
         .filter(|&at| at <= IMAGE_LIMIT)
         .ok_or(ExportError::TooLarge { what: "text start", len: plan.text_at })?;
     let total_aligned = if stronger_alignment {
@@ -3520,7 +3526,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 continue;
             }
             let align = incremental.slot_alignment(members[to_idx(idx)].record);
-            cursor = cursor.checked_next_multiple_of(align).unwrap_or(u64::MAX);
+            cursor = aligned(cursor, align).unwrap_or(u64::MAX);
             aligned_offsets[pos] = cursor - first_at;
             cursor = cursor.saturating_add(aligned_sizes[pos]);
         }
@@ -6183,7 +6189,7 @@ impl<'a> DeltaPlan<'a> {
             if prev_slot.shared_slot {
                 return Err(PatchSkipReason::RelocLayoutChanged);
             }
-            if !p.len.is_multiple_of(4) || !prev_slot.code_len.is_multiple_of(4) {
+            if p.len % 4 != 0 || prev_slot.code_len % 4 != 0 {
                 return Err(PatchSkipReason::RelocLayoutChanged);
             }
             let write_len = p.len.max(prev_slot.code_len);
@@ -6263,7 +6269,7 @@ impl<'a> DeltaPlan<'a> {
                     have: prev_slot.slot_cap,
                 });
             }
-            if !new_len.is_multiple_of(4) || !prev_slot.code_len.is_multiple_of(4) {
+            if new_len % 4 != 0 || prev_slot.code_len % 4 != 0 {
                 return Err(PatchSkipReason::RelocLayoutChanged);
             }
             let write_len = new_len.max(prev_slot.code_len);
@@ -6421,7 +6427,7 @@ fn relocate_a64_record_in_slot(
     code_dst.copy_from_slice(raw_code);
     let nop_le = NOP.to_le_bytes();
     if let Some(pad_dst) = dst.get_mut(raw_code.len()..) {
-        if !pad_dst.len().is_multiple_of(4) {
+        if pad_dst.len() % 4 != 0 {
             return Err(DeltaSlotRelocError::BadInstructionOrSite);
         }
         for chunk in pad_dst.chunks_exact_mut(4) {
@@ -6693,6 +6699,16 @@ mod bolt_tests {
         assert!(super::image_end(0, 1, 3).is_err());
         assert!(super::image_end(u64::MAX, 0, 16).is_err());
         assert!(super::image_end(super::IMAGE_LIMIT, 1, 16).is_err());
+    }
+
+    #[test]
+    fn arm64_stub_and_branch_require_aligned_addresses() {
+        let symbol = sym("stub");
+        assert!(super::branch(a64::BL.1, 1, 5, symbol).is_err());
+        let mut stub = [0u8; 12];
+        assert!(super::emit_got_stub(&mut stub, 0, 0, 9, symbol, false).is_err());
+        assert_eq!(stub, [0; 12]);
+        assert!(super::emit_got_stub(&mut stub, 0, 0, 16, symbol, false).is_ok());
     }
 
     fn sym(name: &str) -> Symbol {

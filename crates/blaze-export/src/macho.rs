@@ -34,7 +34,7 @@ use blaze_own::cap::{String, Vec as CapVec};
 use crate::bytes::{self, eq_name16, rd_u32, rd_u64};
 use crate::commands::{self, Command, Commands, CommandsError, Header, Section, Segment, segment_size};
 use crate::eh_out::EhSections;
-use crate::error::{ExportError, u64_of, up, usize_of};
+use crate::error::{ExportError, aligned, u64_of, up, usize_of};
 use crate::input::DEFAULT_PRODUCER;
 pub use crate::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, dedup_by};
@@ -156,7 +156,7 @@ pub fn plan_for(native_libraries: Option<&[String]>) -> Plan {
 /// [`plan_for`] reserving header room for `extra_const_sections` custom `section_64` headers in
 /// `__DATA_CONST` and `extra_data_sections` in `__DATA`.
 pub fn plan_for_with_sections(native_libraries: Option<&[String]>, extra_const_sections: usize, extra_data_sections: usize) -> Plan {
-    Plan { page: PAGE, text_at: command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections).checked_next_multiple_of(16).unwrap_or(u64::MAX), const_head: 0 }
+    Plan { page: PAGE, text_at: aligned(command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections), 16).unwrap_or(u64::MAX), const_head: 0 }
 }
 
 /// Reserve the additional segment and section commands before assigning function addresses.
@@ -166,7 +166,7 @@ pub(crate) fn plan_for_with_debug_lines(
     extra_data_sections: usize,
 ) -> Plan {
     let room = command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections);
-    Plan { page: PAGE, text_at: room.saturating_add(segment_size(1)).checked_next_multiple_of(16).unwrap_or(u64::MAX), const_head: 0 }
+    Plan { page: PAGE, text_at: aligned(room.saturating_add(segment_size(1)), 16).unwrap_or(u64::MAX), const_head: 0 }
 }
 
 /// The layout plan for a Mach-O `MH_DYLIB` whose `LC_ID_DYLIB` carries `install_name`.
@@ -183,7 +183,7 @@ pub fn plan_for_dylib_with_sections(
 ) -> Plan {
     Plan {
         page: PAGE,
-        text_at: command_room_dylib_with_sections(install_name, native_libraries, extra_const_sections, extra_data_sections).checked_next_multiple_of(16).unwrap_or(u64::MAX),
+        text_at: aligned(command_room_dylib_with_sections(install_name, native_libraries, extra_const_sections, extra_data_sections), 16).unwrap_or(u64::MAX),
         const_head: 0,
     }
 }
@@ -471,7 +471,7 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
             let k = start + i;
             let Some(item) = fixups.get(k) else { continue };
             let (at, to) = slot_ref(item);
-            if !at.is_multiple_of(STRIDE) {
+            if at % STRIDE != 0 {
                 *out_slot = Some(Err(ChainTooLarge { cause: None, what: "a misaligned chained pointer", len: STRIDE, at: Some(at) }));
                 continue;
             }
@@ -549,14 +549,14 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         if !seg.fixups {
             continue;
         }
-        let aligned = cursor.checked_next_multiple_of(8).ok_or(alignment)?;
+        let aligned = cursor.checked_add(7).ok_or(alignment)? & !7;
         let pad_lead = aligned - cursor;
         let rel = u32::try_from(aligned - starts_at)
             .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a chained segment info offset", len: usize_to_u64(aligned - starts_at), at: None })?;
         bytes::set32(&mut blob, infos_at + 4 * s, rel);
         let end = seg.vm.checked_add(seg.vm_size)
             .ok_or(ChainTooLarge { cause: None, what: "a chained segment end", len: seg.vm_size, at: Some(seg.vm) })?;
-        if !seg.vm.is_multiple_of(PAGE) {
+        if seg.vm % PAGE != 0 {
             return Err(ChainTooLarge { cause: None, what: "a misaligned chained segment", len: seg.vm_size, at: Some(seg.vm) }.into());
         }
         let pages = usize::try_from(seg.vm_size.div_ceil(PAGE))
@@ -675,12 +675,20 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         }
     }
     let symbols_at = blob.len();
+    let pool_error = ChainTooLarge { cause: None, what: "chained symbol pool end", len: name_at, at: None };
+    let pool_bytes = usize::try_from(name_at).map_err(|cause| ChainTooLarge { cause: Some(cause), ..pool_error })?;
+    let pool_end = symbols_at.checked_add(pool_bytes).ok_or(pool_error)?;
+    let padded_end = aligned(usize_to_u64(pool_end), 8)
+        .filter(|&n| n <= u64::from(u32::MAX))
+        .ok_or(pool_error)?;
+    let padded_end = usize::try_from(padded_end).map_err(|cause| ChainTooLarge { cause: Some(cause), ..pool_error })?;
+    blob.try_reserve_exact(padded_end - symbols_at).map_err(|_| pool_error)?;
     for row in imports.iter() {
         blob.extend_from_slice(row.lead);
         blob.extend_from_slice(row.name);
         blob.push(0);
     }
-    bytes::pad(&mut blob, 8).ok_or(alignment)?;
+    blob.resize(padded_end, 0);
     let imports_count = u32::try_from(imports.len())
         .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "the chained import count", len: usize_to_u64(imports.len()), at: None })?;
     let starts_at_u32 = u32::try_from(starts_at).map_err(|cause| ChainTooLarge { cause: Some(cause), what: "chained fixups starts offset", len: usize_to_u64(starts_at), at: None })?;
@@ -1263,6 +1271,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         return Err(outside);
     }
     let is_dylib = matches!(kind, OutputKind::Dylib { .. });
+    if !is_dylib && (laid.entry % 4 != 0 || laid.entry < laid.text_at
+        || laid.text_end().checked_sub(laid.entry).is_none_or(|n| n < 4))
+    {
+        return Err(ExportError::TooLarge { what: "misaligned LC_MAIN or entry outside __text", len: laid.entry });
+    }
     let base = if is_dylib { 0 } else { BASE };
     let has_const = !laid.konst.is_empty();
     let has_data = !laid.data.is_empty() || laid.zero_len > 0;
@@ -2108,6 +2121,9 @@ pub(crate) fn inspect_macho_for_patch(
     let mut uuid_off: Option<usize> = None;
     let mut sig_cmd: Option<(usize, usize)> = None;
     let mut linkedit_start = None;
+    let mut ends = commands::SegmentEnds::default();
+    let mut tables_start = u64::MAX;
+    let mut tables_end = 0u64;
 
     let mut at = 32usize;
     for _ in 0..ncmds {
@@ -2119,23 +2135,27 @@ pub(crate) fn inspect_macho_for_patch(
         let next = at
             .checked_add(cmdsize)
             .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-        if cmdsize < 8 || !cmdsize.is_multiple_of(8) || next > cmds_end {
+        if cmdsize < 8 || cmdsize % 8 != 0 || next > cmds_end {
             return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
         }
 
         let command = image.get(at..next).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        let span = commands::table_span(command).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        tables_start = tables_start.min(span.start);
+        tables_end = tables_end.max(span.end);
         match cmd {
             LC_SEGMENT_64 => {
-                let sections = command.get(72..).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                let (sections, remainder) = sections.as_chunks::<80>();
-                if !remainder.is_empty() || rd_u32(command, 64) != u32::try_from(sections.len()).ok() {
+                if linkedit_start.is_some() {
                     return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
                 }
+                let sections = ends.accept(command, usize_to_u64(cmds_end))
+                    .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
                 let name = &command[8..24];
                 let fileoff = bytes::get64(command, 40);
                 let filesize = bytes::get64(command, 48);
                 if eq_name16(name, b"__LINKEDIT") {
-                    if linkedit_start.replace(fileoff).is_some()
+                    linkedit_start = Some(fileoff);
+                    if !sections.is_empty()
                         || fileoff.checked_add(filesize) != Some(usize_to_u64(image.len()))
                     {
                         return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
@@ -2148,11 +2168,13 @@ pub(crate) fn inspect_macho_for_patch(
                     {
                         return Err(PatchSkipReason::TextOffsetMismatch);
                     }
-                    for section in sections {
+                    for section in sections.chunks_exact(80) {
                         if eq_name16(&section[..16], b"__text") {
                             let size = bytes::get64(section, 40);
                             let offset = u64::from(bytes::get32(section, 48));
                             if text_sect.replace((offset, size)).is_some()
+                                || bytes::get32(section, 64) != S_CODE
+                                || offset % 4 != 0
                                 || !eq_name16(&section[16..32], b"__TEXT")
                                 || rd_u64(section, 32) != Some(BASE + offset)
                             {
@@ -2160,6 +2182,12 @@ pub(crate) fn inspect_macho_for_patch(
                             }
                         }
                     }
+                }
+            }
+            LC_DYSYMTAB => {
+                // This writer emits only the indirect symbol table.
+                if cmdsize != 80 || command[32..56].iter().chain(command[64..].iter()).any(|&b| b != 0) {
+                    return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
                 }
             }
             LC_UUID => {
@@ -2200,13 +2228,14 @@ pub(crate) fn inspect_macho_for_patch(
     // Validate `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` SHA-256 slot table).
     let (sig_off, sig_size) = sig_cmd.ok_or(PatchSkipReason::SignatureMissing)?;
     let sig_end = sig_off.checked_add(sig_size).ok_or(PatchSkipReason::SignatureMissing)?;
-    if !sig_off.is_multiple_of(sign::ALIGNMENT) || sig_end != image.len()
-        || linkedit_start.is_none_or(|start| start < text_seg_len || start > usize_to_u64(sig_off))
+    if sig_off % sign::ALIGNMENT != 0 || sig_end != image.len()
+        || tables_end > usize_to_u64(sig_off)
+        || linkedit_start.is_none_or(|start| start < text_seg_len || start > usize_to_u64(sig_off) || start > tables_start)
     {
         return Err(PatchSkipReason::SignatureMissing);
     }
     let sig_blob = image.get(sig_off..sig_end).ok_or(PatchSkipReason::SignatureMissing)?;
-    let hashes = sign::executable_hash_offset(sig_blob, sig_off, text_seg_len)
+    let hashes = sign::hash_offset(sig_blob, sig_off, text_seg_len, true)
         .ok_or(PatchSkipReason::SignatureMissing)?;
 
     Ok(ParsedMachoPatchLayout {
@@ -2714,6 +2743,25 @@ mod par_tests {
         let (base_laid, base_aux, base_img) = build_full(&syms, &base_recs, &data_items, main_sym, &sym_names, &seed);
         let base_facts = check::macho(&base_img).expect("baseline Mach-O valid");
         assert!(base_facts.pages >= 10, "expected >= 10 4 KiB code-signature pages (got {})", base_facts.pages);
+
+        // Repoint the function-starts table into the signature. A patch must
+        // refuse this image even though the CodeDirectory itself is unchanged.
+        let mut overlap = CapVec::from_slice(base_img.as_slice());
+        let parsed = inspect_macho_for_patch(&overlap, base_laid.text_at, base_laid.text_len_bytes()).unwrap();
+        let mut command = 32usize;
+        for _ in 0..bytes::get32(&overlap, 16) {
+            if bytes::get32(&overlap, command) == LC_FUNCTION_STARTS {
+                break;
+            }
+            command += usize::try_from(bytes::get32(&overlap, command + 4)).unwrap();
+        }
+        assert_eq!(bytes::get32(&overlap, command), LC_FUNCTION_STARTS);
+        bytes::set32(&mut overlap, command + 8, u32::try_from(parsed.code_limit).unwrap());
+        assert!(matches!(
+            inspect_macho_for_patch(&overlap, base_laid.text_at, base_laid.text_len_bytes()),
+            Err(PatchSkipReason::SignatureMissing)
+        ));
+        overlap.free();
 
         let prev_slots = SlotTable::from_laid(&base_laid, base_aux, alloc).expect("baseline SlotTable");
         base_laid.free();

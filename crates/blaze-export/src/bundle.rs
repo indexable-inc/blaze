@@ -145,6 +145,7 @@ struct Signature {
 struct MachoLayout {
     arm64: bool,
     commands_end: u64,
+    tables_end: u64,
     text: Option<Segment>,
     linkedit: Option<Segment>,
     signature: Option<Signature>,
@@ -155,7 +156,7 @@ impl MachoLayout {
         let text = self.text.ok_or(BundleError::MachoSignature)?;
         let linkedit = self.linkedit.ok_or(BundleError::MachoSignature)?;
         if text.offset != 0 || text.size < self.commands_end || text.size > linkedit.offset
-            || signature.offset < linkedit.offset || !signature.offset.is_multiple_of(sign::ALIGNMENT as u64)
+            || signature.offset < linkedit.offset.max(self.tables_end) || signature.offset % sign::ALIGNMENT as u64 != 0
             || signature.size == 0 || signature.offset.checked_add(signature.size) != Some(file_len)
             || linkedit.offset.checked_add(linkedit.size) != Some(file_len)
         {
@@ -195,8 +196,10 @@ fn macho_layout<E>(
     let mut buffer = [0; 4096];
     let mut buffer_at = 0;
     let mut buffer_len = 0;
+    let mut file_end = 0;
+    let mut vm_end = 0;
     for _ in 0..count {
-        let peek_len = (commands_end - command_offset).min(commands::SEGMENT);
+        let peek_len = (commands_end - command_offset).min(commands::TABLE_PREFIX);
         if peek_len < 8 {
             return Err(bad_commands);
         }
@@ -215,9 +218,11 @@ fn macho_layout<E>(
         let command = buffer.get(start..start + len).ok_or(LocateError::Format(BundleError::MachoCommands))?;
         let size = u64::from(bytes::get32(command, 4));
         let next = command_offset + size;
-        if size < 8 || !size.is_multiple_of(8) || next > commands_end {
+        if size < 8 || size % 8 != 0 || next > commands_end {
             return Err(bad_commands);
         }
+        let span = commands::table_span(command).ok_or(LocateError::Format(BundleError::MachoCommands))?;
+        layout.tables_end = layout.tables_end.max(span.end);
         match bytes::get32(command, 0) {
             macho::LC_SEGMENT_64 => {
                 if size < commands::SEGMENT || size != commands::segment_size(u64::from(bytes::get32(command, 64))) {
@@ -230,10 +235,15 @@ fn macho_layout<E>(
                     size: bytes::get64(command, 48),
                 };
                 let vm_size = bytes::get64(command, 32);
-                if segment.size > vm_size || segment.vmaddr.checked_add(vm_size).is_none()
+                if layout.linkedit.is_some() || segment.vmaddr < vm_end || (segment.size != 0 && segment.offset < file_end)
+                    || segment.size > vm_size || segment.vmaddr.checked_add(vm_size).is_none()
                     || segment.offset.checked_add(segment.size).is_none_or(|end| end > file_len)
                 {
                     return Err(bad_commands);
+                }
+                vm_end = segment.vmaddr + vm_size;
+                if segment.size != 0 {
+                    file_end = segment.offset + segment.size;
                 }
                 let name = command.get(8..24).ok_or(LocateError::Format(BundleError::MachoCommands))?;
                 let field = match name {
@@ -291,8 +301,11 @@ pub fn locate<E>(
         Ok(Some(trailer))
     };
     if let Some(signature) = layout.signature {
-        layout.signed_segments(signature, file_len).map_err(LocateError::Format)?;
+        let (_, linkedit) = layout.signed_segments(signature, file_len).map_err(LocateError::Format)?;
         if let Some(trailer) = trailer_at(signature.offset)? {
+            if trailer.payload_offset < linkedit.offset.max(layout.tables_end) {
+                return Err(LocateError::Format(BundleError::Bounds));
+            }
             return Ok(Some(trailer));
         }
     } else if let Some(trailer) = trailer_at(file_len)? {
@@ -331,7 +344,7 @@ pub fn assemble(
 
     let signature = if let Some(signature) = layout.signature {
         let (text, linkedit) = layout.signed_segments(signature, file_len)?;
-        code_limit = code_limit.checked_next_multiple_of(sign::ALIGNMENT as u64).ok_or(BundleError::TooLarge)?;
+        code_limit = crate::error::up(code_limit, sign::ALIGNMENT as u64).map_err(|_| BundleError::TooLarge)?;
         let dataoff = u32::try_from(code_limit)
             .map_err(|cause| BundleError::Integer { what: "signature offset", cause })?;
         let datasize = u32::try_from(sign::len(SIGNATURE_ID, code_limit))
@@ -339,7 +352,7 @@ pub fn assemble(
         let file_end = dataoff.checked_add(datasize).ok_or(BundleError::TooLarge)?;
         let filesize = u64::from(file_end).checked_sub(linkedit.offset).ok_or(BundleError::MachoSignature)?;
         let page = if layout.arm64 { macho::PAGE } else { 4096 };
-        let vmsize = filesize.checked_next_multiple_of(page).ok_or(BundleError::TooLarge)?;
+        let vmsize = crate::error::up(filesize, page).map_err(|_| BundleError::TooLarge)?;
         linkedit.vmaddr.checked_add(vmsize).ok_or(BundleError::TooLarge)?;
         Some((signature, text, linkedit, dataoff, datasize, filesize, vmsize))
     } else {
@@ -487,6 +500,7 @@ mod tests {
             bytes::set32(&mut launcher, command, macho::LC_SEGMENT_64);
             bytes::set32(&mut launcher, command + 4, commands::SEGMENT as u32);
             launcher[command + 8..command + 8 + name.len()].copy_from_slice(name);
+            bytes::set64(&mut launcher, command + 24, offset as u64);
             bytes::set64(&mut launcher, command + 32, (size as u64).next_multiple_of(macho::PAGE));
             bytes::set64(&mut launcher, command + 40, offset as u64);
             bytes::set64(&mut launcher, command + 48, size as u64);
@@ -502,6 +516,9 @@ mod tests {
         assert_eq!(locate_bytes(&launcher, false).unwrap(), None);
 
         let payload = [0x51; macho::PAGE as usize + 1];
+        bytes::set64(&mut launcher, link_cmd + 24, 0);
+        assert!(matches!(locate_bytes(&launcher, true), Err(LocateError::Format(BundleError::MachoCommands))));
+        bytes::set64(&mut launcher, link_cmd + 24, linkoff as u64);
         let bytes = with alloc = alloc { assemble(&launcher, &payload).expect("replace signature") };
         let mut file = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
         let code_limit = bytes::get32(&file, sig_cmd + 8) as usize;
@@ -537,6 +554,9 @@ mod tests {
         file.push(0);
         assert!(matches!(locate_bytes(&file, true), Err(LocateError::Format(BundleError::MachoSignature))));
         file.pop();
+        bytes::set64(&mut file, trailer_at + 8, 1);
+        assert!(matches!(locate_bytes(&file, true), Err(LocateError::Format(BundleError::Bounds))));
+        bytes::set64(&mut file, trailer_at + 8, old_limit as u64);
         bytes::set64(&mut file, trailer_at + 16, u64::MAX);
         assert!(matches!(locate_bytes(&file, true), Err(LocateError::Format(BundleError::Bounds))));
     }

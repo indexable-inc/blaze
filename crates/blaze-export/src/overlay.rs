@@ -611,6 +611,21 @@ pub fn measure_overlay_slab(
     let mut max_veneers: usize = 0;
 
     for entry in manifest.entries() {
+        // The manifest's platform is public. Recheck even leaf records that
+        // have no relocation to expose an ISA mismatch. Empty bodies would
+        // alias the next function or veneer.
+        let symbol = entry.symbol;
+        if entry.record.is_x86_64() != manifest.platform.is_x86_64() {
+            return Err(OverlayApplyError::RelocationFailed { symbol, error: ExportError::UnsupportedPlatform });
+        }
+        let need = if manifest.platform.is_x86_64() { 1 } else { 4 };
+        let have = usize_to_u64(entry.record.code().len());
+        if have < need {
+            return Err(OverlayApplyError::RelocationFailed {
+                symbol,
+                error: ExportError::Record { symbol, error: FormError::Length { need, have } },
+            });
+        }
         let idx = slots
             .slot_index(entry.symbol)
             .ok_or(OverlayApplyError::SymbolNotInBaseline { symbol: entry.symbol })?;
@@ -711,14 +726,14 @@ pub fn measure_overlay_slab(
         }
 
         let align = u64::from(entry.code_align).max(16);
-        cursor = cursor.checked_next_multiple_of(align)
+        cursor = crate::error::aligned(cursor, align)
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay alignment" })?;
         cursor = cursor
             .checked_add(usize_to_u64(entry.record.code().len()))
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay code slab" })?;
     }
 
-    let code_end = cursor.checked_next_multiple_of(16)
+    let code_end = crate::error::aligned(cursor, 16)
         .ok_or(OverlayApplyError::AddressOverflow { what: "overlay code end" })?;
     let veneer_bytes = usize_to_u64(max_veneers)
         .checked_mul(OVERLAY_VENEER_LEN)
@@ -765,11 +780,18 @@ fn plan_overlay<'a>(
     let view = slots.view();
 
     // Pass 1: assign deterministic offsets for each overlay entry inside the slab.
-    let mut entry_offsets = LinearGuard::new(CapVec::with_capacity(entries.len()), move |v| v.drop_with(alloc));
+    // SlotTable validates the image-relative GOT offsets. The runtime slide
+    // must preserve alignment for each atomic 64-bit pointer swap.
+    if !entries.is_empty() && image_base_addr % 8 != 0 {
+        return Err(OverlayApplyError::AddressOverflow { what: "unaligned GOT base" });
+    }
+    let mut entry_offsets = LinearGuard::new(CapVec::try_with_capacity(entries.len())
+        .map_err(|_| OverlayApplyError::AddressOverflow { what: "entry offset capacity" })?,
+        move |v| v.drop_with(alloc));
     let mut cursor: u64 = 0;
     for entry in entries {
         let align = u64::from(entry.code_align).max(16);
-        cursor = cursor.checked_next_multiple_of(align)
+        cursor = crate::error::aligned(cursor, align)
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay alignment" })?;
         if overlay_exec_base % align != 0 {
             return Err(OverlayApplyError::AddressOverflow { what: "unaligned overlay base" });
@@ -852,7 +874,8 @@ fn plan_overlay<'a>(
                         symbol: entry.symbol, at: pc, what: "invalid veneer destination", cause: None,
                     });
                 }
-                veneer_targets.push((target_abs, target.symbol));
+                veneer_targets.try_push((target_abs, target.symbol))
+                    .map_err(|_| OverlayApplyError::AddressOverflow { what: "veneer target capacity" })?;
             }
         }
     }
@@ -869,7 +892,9 @@ fn plan_overlay<'a>(
     overlay_exec_base.checked_add(total_slab_u64)
         .ok_or(OverlayApplyError::AddressOverflow { what: "overlay slab address" })?;
 
-    let mut placed_veneers = LinearGuard::new(CapVec::with_capacity(veneer_count), move |v| v.drop_with(alloc));
+    let mut placed_veneers = LinearGuard::new(CapVec::try_with_capacity(veneer_count)
+        .map_err(|_| OverlayApplyError::AddressOverflow { what: "veneer capacity" })?,
+        move |v| v.drop_with(alloc));
     for (i, &(target_addr, symbol)) in veneer_targets.iter().enumerate() {
         let off = code_end + usize_to_u64(i) * OVERLAY_VENEER_LEN;
         placed_veneers.push(PlacedVeneer {
@@ -948,8 +973,10 @@ fn plan_overlay<'a>(
             .code_bytes
             .as_mut_slice()
             .get_mut(off..)
-            .and_then(|tail| tail.first_chunk_mut::<16>())
+            .and_then(|tail| tail.get_mut(..16))
             .ok_or(OverlayApplyError::AddressOverflow { what: "veneer slice" })?;
+        let slice = <&mut [u8; 16]>::try_from(slice)
+            .map_err(|_| OverlayApplyError::AddressOverflow { what: "veneer length" })?;
         emit_abs64_veneer(slice, veneer.target_addr, x86);
     }
 

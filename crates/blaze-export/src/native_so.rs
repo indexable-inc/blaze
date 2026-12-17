@@ -211,7 +211,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let rel_tls_tprel = arch.rel_tls_tprel();
     let rel_tlsdesc = arch.rel_tlsdesc();
     let add = |at: u64, len: u64| at.checked_add(len).ok_or(shape("an ELF range exceeds 64 bits", at));
-    let up = |at: u64, to: u64| at.checked_next_multiple_of(to).ok_or(shape("ELF alignment exceeds 64 bits", at));
+    let up = |at: u64, to: u64| crate::error::aligned(at, to).ok_or(shape("ELF alignment exceeds 64 bits", at));
     let index_of = |len: u64| usize::try_from(len).map_err(|cause| SoError::Integer {
         what: "an ELF file offset or table index", len, at: None, cause,
     });
@@ -234,14 +234,32 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     // The loads' bounds (image.rs: the writable segment starts on a new page; Data on the page
     // after a non-empty Got).
     let init_end = add(image.file_start, image.bytes.len() as u64)?;
+    // The image lists exactly one placement per region in address order.
+    // Check the full sequence before a by-name lookup can hide a duplicate.
+    if image.regions.len() != REGION_SECTIONS.len() + 1 {
+        return Err(shape("wrong number of native regions", image.regions.len() as u64));
+    }
+    let mut previous_end = image.file_start;
+    for p in image.regions.iter() {
+        let align = alignment(p.align_log2, p.at)?;
+        if p.at < previous_end || (p.len != 0 && p.at % align != 0) {
+            return Err(shape("overlapping or misaligned native region", p.at));
+        }
+        previous_end = add(p.at, p.len)?;
+        if previous_end > image.end {
+            return Err(shape("native region past the image", p.at));
+        }
+    }
     let text_end = add(unwind.at, unwind.len)?;
     if got.at != up(text_end, page)? {
         return Err(shape("the Got does not start the page after UnwindInfo", got.at));
     }
     let got_end = add(got.at, got.len)?;
-    let data_at = if got.len > 0 { up(got_end, page)? } else { got.at };
+    // layout::lay aligns the descriptor to the strongest Data alignment,
+    // which can exceed the page size.
+    let data_at = up(got_end, page.max(alignment(data.align_log2, data.at)?))?;
     if data.at != data_at {
-        return Err(shape("Data does not start the page after the Got", data.at));
+        return Err(shape("Data does not start at the aligned address after the Got", data.at));
     }
     if init_end <= data_at || image.end < init_end {
         return Err(shape("the image's file bytes end outside its writable regions", init_end));
@@ -273,7 +291,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
             return Err(shape("fixups not sorted by address, or two at one address", f.at));
         }
         last = Some(f.at);
-        if !f.at.is_multiple_of(8) || f.at < got.at || add(f.at, 8)? > init_end {
+        if f.at % 8 != 0 || f.at < got.at || add(f.at, 8)? > init_end {
             return Err(shape("a fixup outside the writable file bytes, or not 8-aligned", f.at));
         }
         match f.to {
@@ -291,7 +309,12 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
                 other.push(Rela { at: f.at, info: (add(u64::from(index), 1)? << 32) | kind, addend });
             }
             // The launcher's cell (the descriptor's pointer rows): no dynamic relocation.
-            FixTo::Word { .. } => launcher_cells.push(f.at),
+            FixTo::Word { index } => {
+                if index_of(u64::from(index))? >= image.words.len() {
+                    return Err(shape("a fixup's word index past the image's words", f.at));
+                }
+                launcher_cells.push(f.at);
+            }
         }
     }
     let mut static_tls = false;
@@ -303,7 +326,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
                 (got_at, offset, rel_tls_tprel, 8)
             }
         };
-        if !at.is_multiple_of(8) || at < got.at || add(at, len)? > got_end {
+        if at % 8 != 0 || at < got.at || add(at, len)? > got_end {
             return Err(shape("a TLS relocation's cell outside the Got, or not 8-aligned", at));
         }
         let first = image.fixups.partition_point(|f| f.at < at);

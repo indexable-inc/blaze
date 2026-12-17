@@ -1377,6 +1377,8 @@ fn macho_emits_local_n_sect_function_symbols() {
         };
         let indirect_off = usize::try_from(dysym[12]).unwrap();
         let indirect_n = usize::try_from(dysym[13]).unwrap();
+        assert!(indirect_n <= file.len().checked_sub(indirect_off).unwrap() / 4);
+        assert!(nsyms <= file.len().checked_sub(symoff).unwrap() / 16);
         let alloc = blaze_own::testing::heap().alloc();
         let (indirect, entries) = with alloc = alloc {
             let mut indirect = LinearGuard::new(CapVec::with_capacity(indirect_n), move |v| v.drop_with(alloc));

@@ -420,13 +420,21 @@ fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blo
     let got_end = checked_offset(got.at, got.len, "the native GOT end")?;
     let file_end = checked_offset(init_end, shift, "the shifted native file end")?;
     let shifted_end = checked_offset(image.end, shift, "the shifted native image end")?;
-    let end = shifted_end.checked_next_multiple_of(page)
+    let end = crate::error::aligned(shifted_end, page)
         .ok_or(MergeError::TooLarge { what: "the page-aligned native image end", len: shifted_end })?;
     if got.at < image.file_start || got_end > init_end || init_end > image.end {
         return Err(MergeError::Shape { what: "native GOT or file bytes outside the image", at: got.at });
     }
     let mut previous_end = image.file_start;
-    for p in image.regions.iter().filter(|p| p.len != 0) {
+    for (index, p) in image.regions.iter().enumerate() {
+        // Image::region returns the first match, including empty rows. At most
+        // twelve distinct regions can precede the first duplicate.
+        if image.regions[..index].iter().any(|other| other.region == p.region) {
+            return Err(MergeError::Shape { what: "duplicate native region", at: p.at });
+        }
+        if p.len == 0 {
+            continue;
+        }
         let (start, limit) = match p.region {
             Region::Text | Region::Const | Region::EhFrame | Region::UnwindInfo => (image.file_start, got.at),
             Region::Got | Region::Data | Region::Words | Region::Inits | Region::ThreadVars | Region::ThreadData => (got.at, init_end),
@@ -436,14 +444,20 @@ fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blo
         if p.at < previous_end || p.at < start || region_end > limit {
             return Err(MergeError::Shape { what: "overlapping native regions or a region outside its segment", at: p.at });
         }
+        // A page-sized shift can break a region's stronger alignment.
+        let align = 1u64.checked_shl(u32::from(p.align_log2))
+            .ok_or(MergeError::Shape { what: "native region alignment exponent", at: p.at })?;
+        if p.at % align != 0 || shift % align != 0 {
+            return Err(MergeError::Shape { what: "misaligned original or shifted native region", at: p.at });
+        }
         previous_end = region_end;
     }
     let words = image.region(Region::Words).ok_or(MergeError::NoRegion { region: Region::Words })?;
-    if words.len != word_cell(0, image.words.len())? || (words.len != 0 && !words.at.is_multiple_of(8)) {
+    if words.len != word_cell(0, image.words.len())? || (words.len != 0 && words.at % 8 != 0) {
         return Err(MergeError::Shape { what: "native word table size or alignment", at: words.at });
     }
     let inits = image.region(Region::Inits).ok_or(MergeError::NoRegion { region: Region::Inits })?;
-    if inits.len != u64::from(image.inits) * 8 || (inits.len != 0 && !inits.at.is_multiple_of(8)) {
+    if inits.len != u64::from(image.inits) * 8 || (inits.len != 0 && inits.at % 8 != 0) {
         return Err(MergeError::Shape { what: "native initializer table size or alignment", at: inits.at });
     }
     for pair in image.exports.windows(2) {
@@ -598,7 +612,7 @@ pub fn merge<'i>(
             }
         };
         let at = checked_offset(f.at, shift, "a shifted native fixup")?;
-        if !at.is_multiple_of(4) || at < blocks.data_at || checked_offset(at, 8, "a shifted native fixup end")? > blocks.file_end {
+        if at % 4 != 0 || at < blocks.data_at || checked_offset(at, 8, "a shifted native fixup end")? > blocks.file_end {
             return Err(MergeError::Shape { what: "a fixup outside writable file bytes or not 4-aligned", at: f.at });
         }
         fixups.push((at, to));
@@ -734,7 +748,7 @@ pub fn merge_elf<'i>(
         };
         let dest_end = checked_offset(dest, inits_reg.len, "the native Inits destination end")?;
         let laid_end = checked_offset(laid_at, laid_len, "the reserved initializer array end")?;
-        if inits_reg.len == 0 || !dest.is_multiple_of(8) || dest < laid_at || dest_end != laid_end || laid_end > laid.end {
+        if inits_reg.len == 0 || dest % 8 != 0 || dest < laid_at || dest_end != laid_end || laid_end > laid.end {
             return Err(MergeError::Shape { what: "native Inits past reserved laid.inits tail", at: dest });
         }
     }
@@ -760,7 +774,7 @@ pub fn merge_elf<'i>(
     let mut relative = LinearGuard::new(Vec::try_with_capacity(count).map_err(MergeError::Alloc)?, |v| v.free());
     let mut other = LinearGuard::new(Vec::new(), |v| v.free());
     for f in image.fixups.iter() {
-        if !f.at.is_multiple_of(8) || f.at < got_at || checked_offset(f.at, 8, "a native fixup end")? > init_end {
+        if f.at % 8 != 0 || f.at < got_at || checked_offset(f.at, 8, "a native fixup end")? > init_end {
             return Err(MergeError::Shape { what: "a fixup outside writable file bytes, or not 8-aligned", at: f.at });
         }
         let target_at = fixup_vaddr(f.at)?;
@@ -790,7 +804,7 @@ pub fn merge_elf<'i>(
     }
     for (k, &at) in word_at.iter().enumerate() {
         let cell = word_cell(words_reg.at, k)?;
-        if !cell.is_multiple_of(8) || cell < got_at || checked_offset(cell, 8, "a native word cell end")? > init_end {
+        if cell % 8 != 0 || cell < got_at || checked_offset(cell, 8, "a native word cell end")? > init_end {
             return Err(MergeError::Shape { what: "a word cell outside writable file bytes", at: cell });
         }
         relative.push((checked_offset(cell, shift, "a shifted native word cell")?, at));
@@ -804,7 +818,7 @@ pub fn merge_elf<'i>(
                 (cell, offset, 8u64, ElfRelaKind::TlsTpRel { offset })
             }
         };
-        if !at.is_multiple_of(8) || at < got_at || checked_offset(at, len, "a native TLS relocation end")? > got_end {
+        if at % 8 != 0 || at < got_at || checked_offset(at, len, "a native TLS relocation end")? > got_end {
             return Err(MergeError::Shape { what: "a TLS relocation's cell outside the Got, or not 8-aligned", at });
         }
         if offset >= tls_len {
@@ -1020,6 +1034,24 @@ mod tests {
             has_tls: false,
             tls_count: 0,
             veneers: 0,
+        }
+    }
+
+    #[test]
+    fn native_regions_must_be_unique_and_stay_aligned() {
+        let alloc = alloc();
+        with alloc = alloc {
+            let mut img = LinearGuard::new(image(false), |i| i.drop_with(alloc));
+            let program = LinearGuard::new(laid(&[]), |v| v.free());
+            assert!(super::place_blocks(&program, &img, PAGE).is_ok());
+            // The GOT at 0x8000 moves to 0x14000.
+            img.regions[4].align_log2 = 15;
+            assert!(super::place_blocks(&program, &img, PAGE).is_err());
+            img.regions[4].align_log2 = 64;
+            assert!(super::place_blocks(&program, &img, PAGE).is_err());
+            img.regions[4].align_log2 = 3;
+            img.regions[1].region = Region::Text;
+            assert!(super::place_blocks(&program, &img, PAGE).is_err());
         }
     }
 
