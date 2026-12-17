@@ -774,9 +774,7 @@ fn open_adt_node<'a, 'w, W: World>(
                 }
                 return Ok(Ok(Some(z)));
             };
-            let Some(fields) = def.fields.get(variant.fields.range()) else {
-                return Ok(Err(PodCheckError::MissingWorldData { adt: Some(adt) }));
-            };
+            let fields = def.checked_fields(variant)?;
             if fields.is_empty() {
                 let mut z = LayoutByteMap::zst(min_align, alloc);
                 if invalid_repr {
@@ -1080,7 +1078,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         // 1. Check ADTs named in parameter patterns (even if unused in the body).
         for &p in self.body.params {
-            let t = self.pat_ty[p.ix()];
+            let t = self.checked_pat_ty(p)?;
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
@@ -1094,7 +1092,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // 2. Check ADTs appearing as expression types (struct literals, tuple ctors, locals, returns).
         for i in 0..self.body.exprs.len() {
             let e = ExprId(i as u32);
-            let t = self.expr_ty[e.ix()];
+            let t = self.checked_expr_ty(e)?;
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
@@ -1124,7 +1122,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Malformed(crate::error::Malformed::NoRecord(question)).into());
             }
             Err(PodCheckError::AllocFailed) => return Err(CheckError::Limit(crate::error::Limit::Table).into()),
-            Err(PodCheckError::Transmute(_)) => unreachable!("building an ADT layout never compares two layouts"),
+            Err(PodCheckError::Transmute(_)) => {
+                return Err(CheckError::Unported("ADT layout returned a transmute violation").into());
+            }
         };
         for (enabled, kind) in [(attrs.is_pod(), PodAttrKind::Pod), (attrs.is_zeroable(), PodAttrKind::Zeroable)] {
             if !enabled {

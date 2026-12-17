@@ -252,7 +252,7 @@ impl<'a> TraitBitMatrix<'a> {
         let mut bases = Vec::with_capacity_in(heads.len(), alloc);
         let mut impls = Vec::new_in(alloc);
         for &shape in heads.iter() {
-            bases.push(u32::try_from(impls.len()).expect("trait matrix ordinal overflow"));
+            bases.push(u32::try_from(impls.len()).map_err(|_| crate::CheckError::Limit(crate::Limit::Table))?);
             let mut masks = Masks::default();
             for (slot, column) in columns.iter().enumerate() {
                 if !column.eligible {
@@ -260,7 +260,9 @@ impl<'a> TraitBitMatrix<'a> {
                 }
                 let bucket = reads.impls_of(column.key, shape)?;
                 if let Some(imp) = masks.record(&mut reads, column.key, shape, bucket, slot)? {
-                    assert!(impls.len() < u32::MAX as usize, "trait matrix ordinal overflow");
+                    if impls.len() >= u32::MAX as usize {
+                        return Err(crate::CheckError::Limit(crate::Limit::Table).into());
+                    }
                     impls.push(imp);
                 }
             }

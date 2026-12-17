@@ -80,7 +80,7 @@ impl<'a> Suggests<'a> {
     /// `hole`'s candidates.
     pub fn cands_of(&self, hole: &Hole) -> &[Cand] {
         let start = hole.first as usize;
-        self.cands.get(start..start + hole.len as usize).unwrap_or(&[])
+        self.cands.get(start..).and_then(|tail| tail.get(..hole.len as usize)).unwrap_or(&[])
     }
 }
 
@@ -355,7 +355,8 @@ pub(crate) fn collect<'a>(f: &Facts<'_, 'a>) -> Result<Suggests<'a>, CheckError>
         // Ancestors, innermost first: each scope's bindings visible at `child`.
         loop {
             steps += 1;
-            let p = parent[child.ix()];
+            let &p = parent.get(child.ix())
+                .ok_or(CheckError::Malformed(crate::error::Malformed::Expr(child)))?;
             if p == NONE {
                 break;
             }

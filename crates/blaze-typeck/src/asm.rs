@@ -515,7 +515,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         // `repr(simd)`: one array field (blaze-build layout.rs `ReprAttrs::simd`).
         let Some(adt) = self.reads.adt(k)? else { return Ok(None) };
         let Some(v) = adt.variants.first() else { return Ok(None) };
-        let Some(&field) = adt.fields.get(v.fields.range()).and_then(|f| f.first()) else { return Ok(None) };
+        let Some(&field) = adt.checked_fields(v)?.first() else { return Ok(None) };
         let ft = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))?;
         let ft = self.ty.resolve(ft)?;
         let TyView::Array(elem, len) = self.view(ft) else { return Ok(None) };

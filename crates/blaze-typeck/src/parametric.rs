@@ -235,7 +235,7 @@ pub fn check_parametric_body(
     let invalid = (decl.required.0 | decl.nominal.0) & !valid;
     if invalid != 0 {
         return Err(ParametricViolation::ParamIndexOutOfRange {
-            param_index: usize::try_from(invalid.trailing_zeros()).expect("a bit index fits usize"),
+            param_index: invalid.trailing_zeros() as usize,
         });
     }
     let ParametricBodyEvidence::Complete(uses) = evidence else {

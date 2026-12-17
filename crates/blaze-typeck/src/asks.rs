@@ -358,9 +358,10 @@ pub fn restarts(log: &AskLog<'_>, order: Order, alloc: Alloc<'_>) -> Restarts {
 /// takes the rest).
 pub fn entries_histogram<const N: usize>(all: &[Restarts]) -> [u32; N] {
     let mut counts = [0u32; N];
+    let Some(last) = N.checked_sub(1) else { return counts };
     for r in all {
-        let n = (r.entries.saturating_sub(1) as usize).min(N - 1);
-        counts[n] += 1;
+        let n = (r.entries.saturating_sub(1) as usize).min(last);
+        counts[n] = counts[n].saturating_add(1);
     }
     counts
 }

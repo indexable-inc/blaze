@@ -25,13 +25,13 @@
 
 use core::cmp::Ordering;
 use core::fmt;
-use core::hash::Hash;
 
 use blaze_hash::cap::{OrderMap, OrderSet, Set};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 pub use crate::dbsp_impls::SelfHeadKey;
+use crate::dbsp_impls::update_bucket;
 use crate::coherence::Permit;
 use crate::eval::Answer;
 use crate::facts::{ImplFlags, ImplHeader, ImplPolarity, TraitDef, TraitFlags};
@@ -54,6 +54,8 @@ pub type TraitId = Def;
 /// Errors returned when validating or consolidating DBSP Z-set operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraitDbspError {
+    /// A transaction requested a different allocator from the one owning the solver.
+    StorageAllocatorMismatch,
     /// A weight addition, negation, or multiplication overflowed `i32` (or `i128` during merge).
     WeightOverflow,
     /// A consolidated value cannot be represented by a signed 32-bit weight.
@@ -263,17 +265,15 @@ impl<K: Copy + Ord> ZSet<K> {
                 wide.push((k, w));
             }
         }
-        if wide.is_empty() {
-            return Ok(Self::new());
-        }
         wide.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let Some((&(mut cur_key, mut acc), rest)) = wide.as_slice().split_first() else {
+            return Ok(Self::new());
+        };
         let mut out = LinearGuard::new(
             Vec::<(K, ZWeight)>::with_capacity(wide.len()),
             move |v: Vec<(K, ZWeight)>| v.drop_with(alloc),
         );
-        let mut cur_key = wide.as_slice()[0].0;
-        let mut acc: i128 = wide.as_slice()[0].1;
-        for &(key, weight) in &wide.as_slice()[1..] {
+        for &(key, weight) in rest {
             if key == cur_key {
                 acc = acc.checked_add(weight).ok_or(TraitDbspError::WeightOverflow)?;
             } else {
@@ -840,8 +840,9 @@ impl<'storage> TraitImplBucket<'storage> {
     }
 
     fn insert(&mut self, entry: ImplEntry) using alloc: Alloc<'storage> {
-        let bucket = insert_if_absent(&mut self.by_head, entry.self_head, OrderMap::new);
-        let _ = bucket.insert(entry.impl_id, entry);
+        update_bucket(&mut self.by_head, entry.self_head, OrderMap::new, |bucket| {
+            let _ = bucket.insert(entry.impl_id, entry);
+        });
         if matches!(entry.self_head.0, Shape::Int(_) | Shape::Uint(_)) {
             let _ = self.int_heads.insert(entry.self_head);
         } else if matches!(entry.self_head.0, Shape::Float(_)) {
@@ -905,17 +906,6 @@ impl<'a> DropWith<Alloc<'a>> for TraitImplBucket<'_> {
     }
 }
 
-fn insert_if_absent<'m, 'storage, K: Copy + Eq + Hash, #[blaze::linear] V: for<'a> DropWith<Alloc<'a>>>(
-    map: &'m mut OrderMap<K, Guarded<'storage, V>>,
-    key: K,
-    make: impl FnOnce() -> V,
-) -> &'m mut V using alloc: Alloc<'storage> {
-    if !map.contains_key(&key) {
-        let _ = map.insert(key, guard(make(), alloc));
-    }
-    &mut map.get_mut(&key).expect("key was inserted").0
-}
-
 /// Incremental DBSP differential trait & coherence solver.
 ///
 /// Maintains four synchronized indexed relations:
@@ -926,8 +916,8 @@ fn insert_if_absent<'m, 'storage, K: Copy + Eq + Hash, #[blaze::linear] V: for<'
 ///
 /// Plus head-indexed coherence conflicts (`conflicts`, `impl_conflicts`, `trait_conflicts`,
 /// `head_conflicts`) so adding, editing, or removing an impl touches only the overlapping buckets
-/// and affected goals. All mutating operations and teardown must use one consistent allocator
-/// identity (enforced on every mutation and teardown via [`Alloc::same`]).
+/// and affected goals. Transactions must use the original storage allocator. Goal registration
+/// and teardown reuse the allocator bound on the first mutation.
 #[blaze::linear]
 pub struct IncrementalTraitSolver<'storage> {
     // ImplTable + exact integrated Z-set weights.
@@ -980,13 +970,13 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         }
     }
 
-    fn check_storage_alloc(&self, alloc: Alloc<'_>) {
+    fn check_storage_alloc(&self, alloc: Alloc<'_>) -> Result<(), TraitDbspError> {
         if let Some(meta) = &self.trait_meta {
-            assert!(
-                meta.1.same(alloc),
-                "IncrementalTraitSolver must use the same storage allocator across mutations and teardown"
-            );
+            if !meta.1.same(alloc) {
+                return Err(TraitDbspError::StorageAllocatorMismatch);
+            }
         }
+        Ok(())
     }
 
     fn bind_storage(&mut self, alloc: Alloc<'storage>) -> &mut OrderMap<TraitId, TraitMeta> {
@@ -1053,7 +1043,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         meta: TraitMeta,
         plant: TraitDbspPlant,
     ) -> Result<DeltaReport, TraitDbspError> using alloc: Alloc<'storage> {
-        self.check_storage_alloc(alloc);
+        self.check_storage_alloc(alloc)?;
         let prev = self.trait_meta_of(meta.trait_id);
         if prev == meta {
             return Ok(DeltaReport::empty(self.active_goals.len()));
@@ -1124,23 +1114,23 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     /// Registers a goal in `ActiveGoalTable` and `GoalDepIndex` (or returns its cached answer if
     /// already tracked).
     pub fn register_goal(&mut self, goal: GoalKey) -> SolveOutcome using alloc: Alloc<'storage> {
-        self.check_storage_alloc(alloc);
         if let Some(&cached) = self.active_goals.get(&goal) {
             return cached;
         }
-        self.bind_storage(alloc);
-        let outcome = match self.goal_deps.get(&(goal.trait_id, goal.self_head)) {
-            Some(goals) => {
-                let first = goals.0.iter().next().expect("nonempty goal bucket");
-                *self.active_goals.get(first).expect("indexed goal")
-            }
-            None => self.evaluate_goal_fresh(goal),
-        };
-        let _ = self.active_goals.insert(goal, outcome);
-        let _ = insert_if_absent(&mut self.goal_deps, (goal.trait_id, goal.self_head), OrderSet::new)
-            .insert(goal);
-        let _ = insert_if_absent(&mut self.trait_goals, goal.trait_id, OrderSet::new).insert(goal);
-        outcome
+        let storage = self.trait_meta.as_ref().map_or(alloc, |meta| meta.1);
+        with alloc = storage {
+            self.bind_storage(storage);
+            let pair = (goal.trait_id, goal.self_head);
+            let outcome = self.goal_deps.get(&pair)
+                .and_then(|goals| goals.0.iter().next())
+                .and_then(|first| self.active_goals.get(first))
+                .copied()
+                .unwrap_or_else(|| self.evaluate_goal_fresh(goal));
+            let _ = self.active_goals.insert(goal, outcome);
+            update_bucket(&mut self.goal_deps, pair, OrderSet::new, |goals| goals.insert(goal));
+            update_bucket(&mut self.trait_goals, goal.trait_id, OrderSet::new, |goals| goals.insert(goal));
+            outcome
+        }
     }
 
     /// Removes a goal from `ActiveGoalTable` and `GoalDepIndex`.
@@ -1177,7 +1167,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         delta: ImplDelta<'_>,
         plant: TraitDbspPlant,
     ) -> Result<DeltaReport, TraitDbspError> using alloc: Alloc<'storage> {
-        self.check_storage_alloc(alloc);
+        self.check_storage_alloc(alloc)?;
         let batch = ZSet::from_entries(delta.as_slice().iter().copied())?;
         let batch = LinearGuard::new(batch, move |v: ZSet<ImplEntry>| v.drop_with(alloc));
         if batch.is_empty() {
@@ -1336,7 +1326,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         delta: SuperTraitDelta<'_>,
         plant: TraitDbspPlant,
     ) -> Result<DeltaReport, TraitDbspError> using alloc: Alloc<'storage> {
-        self.check_storage_alloc(alloc);
+        self.check_storage_alloc(alloc)?;
         let batch = ZSet::from_entries(delta.as_slice().iter().copied())?;
         let batch = LinearGuard::new(batch, move |v: ZSet<SuperTraitEdge>| v.drop_with(alloc));
         if batch.is_empty() {
@@ -1365,10 +1355,12 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 let _ = self.super_weights.insert(edge, next);
             }
             if old == 0 && next > 0 {
-                let _ = insert_if_absent(&mut self.supers_of, edge.sub_trait, OrderSet::new)
-                    .insert(edge.super_trait);
-                let _ = insert_if_absent(&mut self.subs_of, edge.super_trait, OrderSet::new)
-                    .insert(edge.sub_trait);
+                update_bucket(&mut self.supers_of, edge.sub_trait, OrderSet::new, |supers| {
+                    supers.insert(edge.super_trait)
+                });
+                update_bucket(&mut self.subs_of, edge.super_trait, OrderSet::new, |subs| {
+                    subs.insert(edge.sub_trait)
+                });
                 let _ = seed_traits.insert(edge.sub_trait);
             } else if old > 0 && next == 0 {
                 let remove_sub = self.supers_of.get_mut(&edge.sub_trait).is_some_and(|supers| {
@@ -1460,12 +1452,6 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         false
     }
 
-    fn insert_active_impl(&mut self, entry: ImplEntry) using alloc: Alloc<'storage> {
-        let _ = self.active_impls.insert(entry.impl_id, entry);
-        let classes = insert_if_absent(&mut self.impl_table, entry.trait_id, OrderMap::new);
-        insert_if_absent(classes, impl_class(entry), TraitImplBucket::new).insert(entry);
-    }
-
     fn retract_active_impl(&mut self, entry: ImplEntry) {
         self.remove_conflicts_for_impl(entry.impl_id);
         let _ = self.active_impls.swap_remove(&entry.impl_id);
@@ -1484,33 +1470,41 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     }
 
     fn record_conflict(&mut self, conflict: CoherenceConflict) using alloc: Alloc<'storage> {
+        let Some(key) = self.conflict_head(conflict) else {
+            return;
+        };
         if !self.conflicts.insert(conflict) {
             return;
         }
         let tr = conflict.trait_id();
-        let _ = insert_if_absent(&mut self.trait_conflicts, tr, OrderSet::new).insert(conflict);
+        update_bucket(&mut self.trait_conflicts, tr, OrderSet::new, |set| set.insert(conflict));
         let (a, b) = conflict.impl_ids();
-        let _ = insert_if_absent(&mut self.impl_conflicts, a, OrderSet::new).insert(conflict);
+        update_bucket(&mut self.impl_conflicts, a, OrderSet::new, |set| set.insert(conflict));
         if let Some(b_id) = b {
-            let _ = insert_if_absent(&mut self.impl_conflicts, b_id, OrderSet::new).insert(conflict);
+            update_bucket(&mut self.impl_conflicts, b_id, OrderSet::new, |set| set.insert(conflict));
         }
-        let key = self.conflict_head(conflict);
-        let _ = insert_if_absent(&mut self.head_conflicts, key, OrderSet::new).insert(conflict);
+        update_bucket(&mut self.head_conflicts, key, OrderSet::new, |set| set.insert(conflict));
     }
 
     // Every conflict has at most one concrete head. Keep mixed pairs there
     // only, so unrelated concrete edits needn't rescan all blanket matches.
-    fn conflict_head(&self, conflict: CoherenceConflict) -> (TraitId, SelfHeadKey) {
+    fn conflict_head(&self, conflict: CoherenceConflict) -> Option<(TraitId, SelfHeadKey)> {
         let (a, b) = conflict.impl_ids();
-        let head = |id: ImplId| self.active_impls.get(&id).expect("live conflict endpoint").self_head;
-        let first = head(a);
-        let key = if first == SelfHeadKey::BLANKET { b.map_or(first, head) } else { first };
-        (conflict.trait_id(), key)
+        let first = self.active_impls.get(&a)?.self_head;
+        let key = match b {
+            Some(id) if first == SelfHeadKey::BLANKET => self.active_impls.get(&id)?.self_head,
+            Some(_) | None => first,
+        };
+        Some((conflict.trait_id(), key))
     }
 
     fn remove_conflict_from_head(&mut self, conflict: CoherenceConflict) {
-        let key = self.conflict_head(conflict);
-        let set = self.head_conflicts.get_mut(&key).expect("indexed conflict");
+        let Some(key) = self.conflict_head(conflict) else {
+            return;
+        };
+        let Some(set) = self.head_conflicts.get_mut(&key) else {
+            return;
+        };
         let _ = set.0.swap_remove(&conflict);
         if set.0.is_empty() {
             let _ = self.head_conflicts.swap_remove(&key);
@@ -1549,15 +1543,16 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     fn check_coherence_for_impl(&mut self, entry: ImplEntry, coherent: bool)
     using alloc: Alloc<'storage> {
         // Both endpoints must be live before indexing a conflict by its head.
-        self.insert_active_impl(entry);
+        let _ = self.active_impls.insert(entry.impl_id, entry);
+        let flags = self.trait_meta_of(entry.trait_id).flags;
         let mut discovered = LinearGuard::new(
             Vec::<CoherenceConflict>::new(),
             move |v: Vec<CoherenceConflict>| v.drop_with(alloc),
         );
-        let classes = &self.impl_table.get(&entry.trait_id).expect("inserted trait").0;
-        Self::collect_conflicts(
-            classes, entry, self.trait_meta_of(entry.trait_id).flags, coherent, false, &mut discovered,
-        );
+        update_bucket(&mut self.impl_table, entry.trait_id, OrderMap::new, |classes| {
+            update_bucket(classes, impl_class(entry), TraitImplBucket::new, |rows| rows.insert(entry));
+            Self::collect_conflicts(classes, entry, flags, coherent, false, &mut discovered);
+        });
         for &conflict in discovered.as_slice() {
             self.record_conflict(conflict);
         }
@@ -1751,8 +1746,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             }
         }
 
-        let goals_recomputed = affected_goals.len();
-        let goals_untouched = self.active_goals.len().saturating_sub(goals_recomputed);
+        let mut goals_recomputed = 0;
         let mut dirty_answers = LinearGuard::new(
             Vec::<DirtyAnswer>::new(),
             move |v: Vec<DirtyAnswer>| v.drop_with(alloc),
@@ -1773,14 +1767,16 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                     answer
                 }
             };
-            let before = self
-                .active_goals
-                .insert(goal, after)
-                .expect("goal in GoalDepIndex must be present in ActiveGoalTable");
-            if before != after {
-                dirty_answers.push(DirtyAnswer { goal, before, after });
+            if let Some(cached) = self.active_goals.get_mut(&goal) {
+                goals_recomputed += 1;
+                let before = *cached;
+                if before != after {
+                    *cached = after;
+                    dirty_answers.push(DirtyAnswer { goal, before, after });
+                }
             }
         }
+        let goals_untouched = self.active_goals.len().saturating_sub(goals_recomputed);
         dirty_answers.as_mut_slice().sort_unstable();
 
         // Collect active conflicts strictly from touched buckets (O(conflicts in touched heads)).
@@ -1954,7 +1950,7 @@ fn record_touched_impl(
 impl<'a> DropWith<Alloc<'a>> for IncrementalTraitSolver<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.check_storage_alloc(alloc);
+        let alloc = self.trait_meta.as_ref().map_or(alloc, |meta| meta.1);
         let Self {
             impl_weights,
             active_impls,

@@ -362,10 +362,11 @@ impl<'storage> TraitImpls<'storage> {
     }
 
     fn set_weight(&mut self, head: SelfHeadKey, row: ImplRow, weight: ZWeight) using alloc: Alloc<'storage> {
-        let entries = insert_if_absent(&mut self.rows, head, ZSet::new);
-        let was_empty = entries.is_empty();
-        entries.set_weight(row, weight);
-        let empty = entries.is_empty();
+        let (was_empty, empty) = update_bucket(&mut self.rows, head, ZSet::new, |entries| {
+            let was_empty = entries.is_empty();
+            entries.set_weight(row, weight);
+            (was_empty, entries.is_empty())
+        });
         if empty {
             let _ = self.rows.swap_remove(&head);
         }
@@ -393,7 +394,10 @@ impl<'storage> TraitImpls<'storage> {
         if self.blankets.is_empty() {
             let _ = self.buckets.swap_remove(&SelfHeadKey::BLANKET);
         } else {
-            insert_if_absent(&mut self.buckets, SelfHeadKey::BLANKET, Bucket::new).write(self.blankets.as_slice());
+            let rows = self.blankets.as_slice();
+            update_bucket(&mut self.buckets, SelfHeadKey::BLANKET, Bucket::new, |bucket| {
+                bucket.write(rows);
+            });
         }
     }
 
@@ -426,7 +430,7 @@ impl<'storage> TraitImpls<'storage> {
         }
         rows.sort_unstable_by_key(|row| row.impl_def);
         rows.extend_from_slice(self.blankets.as_slice());
-        insert_if_absent(&mut self.buckets, head, Bucket::new).write(rows.as_slice());
+        update_bucket(&mut self.buckets, head, Bucket::new, |bucket| bucket.write(rows.as_slice()));
     }
 }
 
@@ -441,16 +445,20 @@ impl<'a> DropWith<Alloc<'a>> for TraitImpls<'_> {
     }
 }
 
-// Store a teardown guard with each value so the map can safely replace or drop entries.
-fn insert_if_absent<'m, 'storage, K: Copy + Eq + Hash, #[blaze::linear] V: for<'a> DropWith<Alloc<'a>>>(
-    map: &'m mut OrderMap<K, Guarded<'storage, V>>,
+// OrderMap has no entry API. Populate a missing bucket before publishing it.
+pub(crate) fn update_bucket<'storage, K: Eq + Hash, #[blaze::linear] V: for<'a> DropWith<Alloc<'a>>, R>(
+    map: &mut OrderMap<K, Guarded<'storage, V>>,
     key: K,
     make: impl FnOnce() -> V,
-) -> &'m mut V using alloc: Alloc<'storage> {
-    if !map.contains_key(&key) {
-        let _ = map.insert(key, guard(make(), alloc));
+    update: impl FnOnce(&mut V) -> R,
+) -> R using alloc: Alloc<'storage> {
+    if let Some(bucket) = map.get_mut(&key) {
+        return update(&mut bucket.0);
     }
-    &mut map.get_mut(&key).expect("key was inserted").0
+    let mut bucket = guard(make(), alloc);
+    let result = update(&mut bucket.0);
+    let _ = map.insert(key, bucket);
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -523,7 +531,7 @@ impl<'storage> DbspImplIndex<'storage> {
     }
 
     fn record_read(&mut self, digest: u128, dep: Dependency) using alloc: Alloc<'storage> {
-        if insert_if_absent(&mut self.reads, digest, OrderSet::new).insert(dep) {
+        if update_bucket(&mut self.reads, digest, OrderSet::new, |deps| deps.insert(dep)) {
             self.apply_read_delta(digest, dep, 1);
         }
     }
@@ -538,7 +546,7 @@ impl<'storage> DbspImplIndex<'storage> {
 
     fn apply_read_delta(&mut self, digest: u128, dep: Dependency, weight: ZWeight) using alloc: Alloc<'storage> {
         if weight > 0 {
-            insert_if_absent(&mut self.readers, dep, OrderSet::new).insert(digest);
+            update_bucket(&mut self.readers, dep, OrderSet::new, |readers| readers.insert(digest));
         } else if let Some(readers) = self.readers.get_mut(&dep) {
             readers.0.swap_remove(&digest);
             if readers.0.is_empty() {
@@ -554,9 +562,10 @@ impl<'storage> DbspImplIndex<'storage> {
     fn apply_trait_read_delta(&mut self, change: ZEntry<GoalDepKey>) using alloc: Alloc<'storage> {
         let key = change.key;
         if change.weight > 0 {
-            let readers = insert_if_absent(&mut self.trait_readers, key.trait_id, OrderMap::new);
-            let count = readers.get(&key.goal_digest).copied().unwrap_or(0);
-            let _ = readers.insert(key.goal_digest, count + 1);
+            update_bucket(&mut self.trait_readers, key.trait_id, OrderMap::new, |readers| {
+                let count = readers.get(&key.goal_digest).copied().unwrap_or(0);
+                let _ = readers.insert(key.goal_digest, count + 1);
+            });
         } else if let Some(readers) = self.trait_readers.get_mut(&key.trait_id) {
             if let Some(count) = readers.0.get_mut(&key.goal_digest) {
                 *count -= 1;
@@ -634,7 +643,9 @@ impl<'storage> DbspImplIndex<'storage> {
         for ZEntry { key, weight } in batch.entries() {
             let old = self.impl_weight(key.trait_id, key.head, &key.row);
             let next = old + weight;
-            insert_if_absent(&mut self.impls, key.trait_id, TraitImpls::new).set_weight(key.head, key.row, next);
+            update_bucket(&mut self.impls, key.trait_id, TraitImpls::new, |rows| {
+                rows.set_weight(key.head, key.row, next);
+            });
             if old == 0 || next == 0 {
                 for head in key.head.query_heads() {
                     touched.insert((key.trait_id, head));

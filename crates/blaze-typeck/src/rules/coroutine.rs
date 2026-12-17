@@ -220,9 +220,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if let Some(s) = seen_expr.get_mut(x.ix()) {
                     *s = true;
                 }
-                held.push(self.expr_ty[x.ix()]);
+                let expr_ty = self.checked_expr_ty(x)?;
+                held.push(expr_ty);
                 if let Expr::Local(p) = self.body.expr(x)? {
-                    locals.push((p, self.expr_ty[x.ix()]));
+                    locals.push((p, expr_ty));
                 }
                 pats.clear();
                 self.expr_children(x, &mut exprs, &mut pats)?;
@@ -235,8 +236,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let Some(b) = bound.get_mut(p.ix()) {
                         *b = true;
                     }
-                    held.push(self.pat_ty[p.ix()]);
-                    held.push(self.local_ty[p.ix()]);
+                    held.push(self.checked_pat_ty(p)?);
+                    held.push(self.checked_local_ty(p)?);
                     self.pat_children(p, &mut pats)?;
                 }
             }
@@ -300,7 +301,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let args = match self.body.expr(operand)? {
                         Expr::Local(_) | Expr::AsyncBlock { .. } => &[][..],
                         Expr::Call { callee, args } => {
-                            let callee_ty = self.ty.shallow_resolve(self.expr_ty[callee.ix()]);
+                            let callee_ty = self.checked_expr_ty(callee)?;
+                            let callee_ty = self.ty.shallow_resolve(callee_ty);
                             if !matches!(self.body.expr(callee)?, Expr::Path(_)) || !matches!(self.view(callee_ty), TyView::FnDef(..)) {
                                 return Ok(None);
                             }
@@ -366,8 +368,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     pub(super) fn stored_capture(&mut self, row: usize) -> Result<Ty, Stop> {
-        let (_, p, kind) = self.captures[row];
-        let t = self.local_ty[p.ix()];
+        let &(_, p, kind) = self.captures.get(row).ok_or(CheckError::Malformed(Malformed::List {
+            column: "captures", start: u32::try_from(row).unwrap_or(u32::MAX), len: 1,
+        }))?;
+        let t = self.checked_local_ty(p)?;
         match kind {
             CaptureKind::ByValue => Ok(t),
             CaptureKind::ByRef => self.mk(TyView::Ref(Mutbl::Not, t)),
@@ -570,7 +574,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 && matches!(rev_steps.last(), Some(crate::columns::AdjustKind::Deref { overloaded: Some(Mutbl::Not) }))
         };
         if is_deref_borrow && borrow.is_none() {
-            let ty = self.ty.shallow_resolve(self.local_ty[p.ix()]);
+            let local = self.checked_local_ty(p)?;
+            let ty = self.ty.shallow_resolve(local);
             if let TyView::Adt(adt, _) = self.view(ty) {
                 if self.lang(LangItem::OwnedBox)? != Some(adt) && self.captures[rows.start + i].2 == CaptureKind::ByRef {
                     whole.insert(p);

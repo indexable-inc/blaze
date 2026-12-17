@@ -31,7 +31,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::assembly::{BuiltinSource, Cand, Cx, Rule as CandRule, Step};
 use crate::builtin::{
-    adt_fields, cand, certain, malformed, require_lang, seeded, trait_pred, usize_ty,
+    adt_fields, assoc_bounds, cand, certain, malformed, require_lang, seeded, trait_pred, usize_ty,
 };
 use crate::why_no::Reach;
 use crate::error::{ParamHead, Stop};
@@ -332,7 +332,7 @@ fn step_auto_in<T: Tys, F: Facts>(
                 // The fields by the ADT's summary (auto_summary.rs): its parameters' goals,
                 // and the goals of the fields it does not see through.
                 {
-                    let s = cx.scratch.auto.get(row);
+                    let s = cx.scratch.auto.get(row).ok_or_else(malformed)?;
                     params.extend_from_slice(s.params);
                     opaque.extend_from_slice(s.opaque);
                 }
@@ -566,16 +566,14 @@ fn step_wf_in<T: Tys, F: Facts>(
                 return Err(malformed());
             }
             let all = cx.list_small(args);
-            let trait_args = cx.mk_list(&all[..parent as usize])?;
+            let trait_args = cx.mk_list(all.get(..parent as usize).ok_or_else(malformed)?)?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });
             let td = cx.trait_def(tr)?;
             for &p in td.where_clauses {
                 preds.push(cx.import_pred(td.portable, p, trait_args)?);
             }
             let Some(at) = td.assoc.iter().find(|x| x.def == d) else { return Err(crate::alias::member_not_filed(tr, d)) };
-            let (start, len) = (at.bounds_start as usize, at.bounds_len as usize);
-            let Some(bounds) = td.item_bounds.get(start..start + len) else { return Err(malformed()) };
-            for &p in bounds {
+            for &p in assoc_bounds(td.item_bounds, at)? {
                 let p = cx.import_pred(td.portable, p, args)?;
                 if !is_item_bound(cx, p, t)? {
                     preds.push(p);

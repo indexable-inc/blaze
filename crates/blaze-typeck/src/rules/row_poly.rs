@@ -232,7 +232,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let names = if list.len == 0 {
                 &[][..]
             } else {
-                let Some(slice) = self.record_names.get(list.range()) else { continue };
+                let Ok(slice) = crate::body::slice("record_names", &self.record_names, list) else { continue };
                 slice
             };
             let expected_schema = if open {

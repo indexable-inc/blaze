@@ -2041,22 +2041,27 @@ fn rebuild_in(out: &mut PortableTys<'_>, node: PNode, record_defaults_tag: u64, 
             return out.intern_record_with_defaults(s, list, record_defaults_tag);
         }
     }
+    let missing = |start| CheckError::Malformed(Malformed::List { column: "portable children", start, len: 1 });
+    let child = |i: u32| kids.get(i as usize).copied().ok_or(missing(i));
     let node = match node {
-        PNode::ConstValue { bits, .. } => PNode::ConstValue { ty: kids[0], bits },
+        PNode::ConstValue { bits, .. } => PNode::ConstValue { ty: child(0)?, bits },
         PNode::Tuple(_) => PNode::Tuple(out.intern_list(kids)?),
         PNode::Record(s, _) => PNode::Record(s, out.intern_list(kids)?),
         PNode::Union(_) => PNode::Union(out.intern_list(kids)?),
-        PNode::Ref(m, _) => PNode::Ref(m, kids[0]),
-        PNode::OutRef(_) => PNode::OutRef(kids[0]),
-        PNode::Ptr(m, _) => PNode::Ptr(m, kids[0]),
-        PNode::Array(..) => PNode::Array(kids[0], kids[1]),
-        PNode::Slice(_) => PNode::Slice(kids[0]),
-        PNode::Pat(..) => PNode::Pat(kids[0], out.intern_list(&kids[1..])?),
+        PNode::Ref(m, _) => PNode::Ref(m, child(0)?),
+        PNode::OutRef(_) => PNode::OutRef(child(0)?),
+        PNode::Ptr(m, _) => PNode::Ptr(m, child(0)?),
+        PNode::Array(..) => PNode::Array(child(0)?, child(1)?),
+        PNode::Slice(_) => PNode::Slice(child(0)?),
+        PNode::Pat(..) => {
+            let (&base, ranges) = kids.split_first().ok_or(missing(0))?;
+            PNode::Pat(base, out.intern_list(ranges)?)
+        }
         PNode::Adt(k, _) => PNode::Adt(k, out.intern_list(kids)?),
         PNode::FnDef(k, _) => PNode::FnDef(k, out.intern_list(kids)?),
         PNode::FnPtr(_, h) => PNode::FnPtr(out.intern_list(kids)?, h),
         PNode::Closure { owner, ordinal, .. } => PNode::Closure { owner, ordinal, args: out.intern_list(kids)? },
-        PNode::Future(e, ..) => PNode::Future(e, kids[0], kids[1]),
+        PNode::Future(e, ..) => PNode::Future(e, child(0)?, child(1)?),
         PNode::Coroutine { owner, ordinal, .. } => PNode::Coroutine { owner, ordinal, args: out.intern_list(kids)? },
         PNode::Alias { trait_, name, .. } => PNode::Alias { trait_, name, args: out.intern_list(kids)? },
         PNode::Opaque(k, _) => PNode::Opaque(k, out.intern_list(kids)?),
@@ -2064,8 +2069,11 @@ fn rebuild_in(out: &mut PortableTys<'_>, node: PNode, record_defaults_tag: u64, 
         PNode::Dynamic(_) => PNode::Dynamic(out.intern_list(kids)?),
         PNode::ExTrait(k, _) => PNode::ExTrait(k, out.intern_list(kids)?),
         PNode::ExProj { trait_, name, args, .. } => {
-            let n = args.len as usize;
-            PNode::ExProj { trait_, name, args: out.intern_list(&kids[..n])?, term: kids[n] }
+            let (&term, inputs) = kids.split_last().ok_or(missing(args.len))?;
+            if inputs.len() != args.len as usize {
+                return Err(missing(args.len));
+            }
+            PNode::ExProj { trait_, name, args: out.intern_list(inputs)?, term }
         }
         PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
         | PNode::Never | PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::ExAuto(_)

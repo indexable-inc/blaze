@@ -601,7 +601,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     } else {
                         return Err(INVALID);
                     };
-                    let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
+                    let elems = self.body.pat_list(elems).map_err(|_| INVALID)?;
                     let base = work.len();
                     for (i, &child) in elems.iter().enumerate() {
                         let mut field = i as u32;
@@ -618,7 +618,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let (source, ty) = self.pattern_base(source, incoming)?;
                     let (source, variant) = self.variant(p, source, ty)?;
-                    let fields = self.body.field_pats.get(fields.range()).ok_or(INVALID)?;
+                    let fields = self.body.field_pat_list(fields).map_err(|_| INVALID)?;
                     let base = work.len();
                     for field in fields {
                         let index = if let PNode::Adt(key, _) = self.node(ty)? {
@@ -641,7 +641,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     let (PNode::Array(element, _) | PNode::Slice(element)) = self.node(ty)? else {
                         return Err(INVALID);
                     };
-                    let elems = self.body.pat_lists.get(elems.range()).ok_or(INVALID)?;
+                    let elems = self.body.pat_list(elems).map_err(|_| INVALID)?;
                     let len = elems.len() as u32;
                     let min_length =
                         len.checked_sub(u32::from(rest.is_some())).ok_or(INVALID)?;
@@ -667,7 +667,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 }
                 Pat::Or { alts } => {
                     alternatives = true;
-                    let alts = self.body.pat_lists.get(alts.range()).ok_or(INVALID)?;
+                    let alts = self.body.pat_list(alts).map_err(|_| INVALID)?;
                     let on = source.ok_or(INVALID)?;
                     if alts.is_empty() {
                         return Err(INVALID);
@@ -783,7 +783,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
 
     fn block(&mut self, stmts: List, tail: Option<ExprId>, dest: Place, span: Span) -> Emit<()> {
         let mark = self.cleanup.len();
-        for &id in self.body.stmt_lists.get(stmts.range()).ok_or(INVALID)? {
+        for &id in self.body.stmt_list(stmts).map_err(|_| INVALID)? {
             if !self.open {
                 break;
             }
@@ -857,7 +857,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
     fn match_expr(&mut self, scrutinee: ExprId, arms: List, dest: Place, span: Span) -> Emit<()> {
         let mark = self.cleanup.len();
         let Some((on, ty)) = self.place(scrutinee)? else { return self.leave(mark) };
-        let arms = self.body.arms.get(arms.range()).ok_or(INVALID)?;
+        let arms = self.body.arm_list(arms).map_err(|_| INVALID)?;
         let join = self.builder.block();
         let mut live = false;
         for arm in arms {
@@ -1029,7 +1029,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 self.builder.assign(dest, Operand::Const, span);
             }
             Expr::Call { callee, args } | Expr::MethodCall { receiver: callee, args, .. } => {
-                let args = self.body.expr_lists.get(args.range()).ok_or(INVALID)?;
+                let args = self.body.expr_list(args).map_err(|_| INVALID)?;
                 let mut ops = Vec::new_in(self.alloc);
                 self.inputs(&[callee], &mut ops)?;
                 self.inputs(args, &mut ops)?;
@@ -1044,12 +1044,12 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             Expr::Tuple { elems }
             | Expr::Array { elems }
             | Expr::FormatArgs { args: elems, .. } => {
-                let elems = self.body.expr_lists.get(elems.range()).ok_or(INVALID)?;
+                let elems = self.body.expr_list(elems).map_err(|_| INVALID)?;
                 self.aggregate(elems, dest, span)?;
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                 let mut ops = Vec::new_in(self.alloc);
-                for field in self.body.field_inits.get(fields.range()).ok_or(INVALID)? {
+                for field in self.body.field_init_list(fields).map_err(|_| INVALID)? {
                     self.inputs(&[field.expr], &mut ops)?;
                 }
                 if let Some(base) = base.expr() {

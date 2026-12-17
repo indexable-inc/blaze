@@ -267,7 +267,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Expr::Closure { params, .. } = self.body.expr(f.expr)? {
                 // Every argument is moved into the call future, even if unused.
                 for &p in self.body.pat_list(params)? {
-                    held.push(self.pat_ty[p.ix()]);
+                    held.push(self.checked_pat_ty(p)?);
                 }
             }
             if let Some(env) = f.initial {
@@ -324,7 +324,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// known `Copy`: a use by value moves (rules/closure.rs `moved_out` decides the same).
     pub(super) fn local_may_be_copy(&mut self, p: PatId) -> Result<bool, Stop> {
         let Some(copy) = self.lang(LangItem::Copy)? else { return Ok(false) };
-        let t = self.ty.resolve(self.local_ty[p.ix()])?;
+        let local = self.checked_local_ty(p)?;
+        let t = self.ty.resolve(local)?;
         let args = self.mk_list(&[t])?;
         Ok(self.ty.may_hold(Goal::Trait { trait_: copy, args }, &mut self.reads)?)
     }
@@ -333,7 +334,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// An open goal cannot establish a borrow for a value that might move.
     pub(super) fn copied_into_child(&mut self, p: PatId, child: ExprId) -> Result<bool, Stop> {
         let Some(copy) = self.lang(LangItem::Copy)? else { return Ok(false) };
-        let t = self.ty.resolve(self.local_ty[p.ix()])?;
+        let local = self.checked_local_ty(p)?;
+        let t = self.ty.resolve(local)?;
         let args = self.mk_list(&[t])?;
         let goal = Goal::Trait { trait_: copy, args };
         if !self.ty.may_hold(goal, &mut self.reads)? {

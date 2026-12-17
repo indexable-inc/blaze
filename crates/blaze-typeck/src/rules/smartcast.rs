@@ -2218,7 +2218,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let Some(crate::columns::UnionPat::Variant(v)) = tag else {
                             return Ok(arena.push(CondNode::Unknown));
                         };
-                        let raw = self.pat_ty[pat.ix()];
+                        let Some(&raw) = self.pat_ty.get(pat.ix()) else {
+                            return Ok(arena.push(CondNode::Unknown));
+                        };
                         let mut ty = self.try_structurally_resolve(raw)?;
                         for _ in 0..MAX_PLACE_PEEL_DEPTH {
                             if let TyView::Ref(Mutbl::Not, inner) = self.view(ty) {

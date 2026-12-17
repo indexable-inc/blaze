@@ -255,10 +255,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             return self.fresh_generic_args(item, from, count);
         }
+        let end = from.checked_add(declared).ok_or(CheckError::Limit(Limit::Table))?;
         let consts = if count == 0 { None } else { Some(self.reads.const_params(item)?) };
         let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(count as usize, self.alloc);
-        for (i, &t) in written.iter().enumerate() {
-            let declared = consts.and_then(|c| c.type_of(from + i as u32).map(|d| (d, c.types)));
+        for (i, (param, &t)) in (from..end).zip(written.iter()).enumerate() {
+            let declared = consts.and_then(|c| c.type_of(param).map(|d| (d, c.types)));
             if let (Some((ty, _)), Some(deferred)) = (declared, self.reads.deferred_const) {
                 if matches!(self.body.types.node(t)?, PNode::Infer) {
                     if let Some(key) = deferred(seg.generic_args.start + i as u32, ty) {
@@ -430,6 +431,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
             return self.value_def(at, cause, res.def, segs);
+        }
+        if consumed > segs.len() {
+            return Err(CheckError::Malformed(Malformed::List {
+                column: "resolved path prefix",
+                start: bp.segments.start,
+                len: res.consumed,
+            }).into());
         }
         if consumed == 0 {
             self.diag(DiagCode::UnresolvedPath, at, About::path(last_name));

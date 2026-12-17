@@ -241,7 +241,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                         }
                     }
                 }
-                if self.expr_ty(operand) == self.expr_ty(e) {
+                if self.expr_ty(operand)? == self.expr_ty(e)? {
                     if enabled(mask, TrivialNumericCasts) && numeric(from) {
                         self.report_expr(TrivialNumericCasts, e);
                     }
@@ -262,7 +262,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             Expr::Binary { op, lhs, rhs } => {
                 if enabled(mask, UnconditionalPanic) && matches!(op, BinOp::Div | BinOp::Rem)
                     && matches!(self.view(lhs), TyView::Int(_) | TyView::Uint(_))
-                    && self.expr_ty(lhs) == self.expr_ty(rhs) && self.uint_literal(rhs) == Some(0)
+                    && self.expr_ty(lhs)? == self.expr_ty(rhs)? && self.uint_literal(rhs) == Some(0)
                 {
                     self.report_expr(UnconditionalPanic, e);
                 }
@@ -286,7 +286,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             Expr::If { cond, then, else_: Some(other) } if enabled(mask, InvertedSaturatingSub) => {
                 let Expr::Binary { op: BinOp::Lt, lhs: a, rhs: b } = body.expr(cond)? else { return Ok(()) };
-                if !matches!(self.view(a), TyView::Uint(_)) || self.expr_ty(a) != self.expr_ty(b) { return Ok(()); }
+                if !matches!(self.view(a), TyView::Uint(_)) || self.expr_ty(a)? != self.expr_ty(b)? { return Ok(()); }
                 let Some(then) = self.wave2_tail(then)? else { return Ok(()) };
                 let Some(other) = self.wave2_tail(other)? else { return Ok(()) };
                 if self.uint_literal(other) != Some(0) { return Ok(()); }
@@ -337,7 +337,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             Expr::Struct { fields, base: StructBase::Expr(base), .. }
                 if enabled(mask, UnnecessaryStructInitialization) && fields.len == 0
-                    && self.expr_ty(base) == self.expr_ty(e) =>
+                    && self.expr_ty(base)? == self.expr_ty(e)? =>
             {
                 self.report_expr(UnnecessaryStructInitialization, e);
             }
@@ -681,7 +681,9 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         }
         self.raw_ptr_params.resize(body.pats.len(), false);
         for &param in body.params {
-            self.raw_ptr_params[param.ix()] = true;
+            let slot = self.raw_ptr_params.get_mut(param.ix())
+                .ok_or(crate::error::CheckError::Malformed(crate::error::Malformed::Pat(param)))?;
+            *slot = true;
         }
         Ok(())
     }
@@ -840,7 +842,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let body = self.machine.body;
         let Expr::Binary { op, lhs, rhs } = body.expr(e)? else { return Ok(None) };
         let Expr::Local(local) = body.expr(lhs)? else { return Ok(None) };
-        if !matches!(self.view(lhs), TyView::Uint(_)) || self.expr_ty(lhs) != self.expr_ty(rhs) {
+        if !matches!(self.view(lhs), TyView::Uint(_)) || self.expr_ty(lhs)? != self.expr_ty(rhs)? {
             return Ok(None);
         }
         let Some(n) = self.uint_literal(rhs) else { return Ok(None) };

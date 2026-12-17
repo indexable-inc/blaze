@@ -28,7 +28,7 @@ use blaze_ty::effect_ty::EffectSet;
 
 use crate::body::{Expr, Pat};
 use crate::diag::{At, Because, DiagCode, PendingDiag};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
@@ -262,13 +262,26 @@ impl<'a> UniformityTracker<'a> {
         self.expr_u.get(e.ix()).copied().unwrap_or(Uniformity::Uniform)
     }
 
-    /// Records the uniformity of expression `e`.
-    pub fn set_expr_uniformity(&mut self, e: ExprId, u: Uniformity) {
-        let ix = e.ix();
-        if self.expr_u.len() <= ix {
-            self.expr_u.resize(ix + 1, Uniformity::Uniform);
+    fn write_slot<'b>(
+        table: &'b mut Vec<Uniformity, Alloc<'a>>,
+        ix: usize,
+    ) -> Result<&'b mut Uniformity, CheckError> {
+        if ix >= u32::MAX as usize {
+            return Err(CheckError::Limit(Limit::Table));
         }
-        self.expr_u[ix] = u;
+        if table.len() <= ix {
+            let len = ix + 1;
+            let additional = len - table.len();
+            table.try_reserve(additional).map_err(|_| CheckError::Limit(Limit::Table))?;
+            table.resize(len, Uniformity::Uniform);
+        }
+        table.get_mut(ix).ok_or(CheckError::Limit(Limit::Table))
+    }
+
+    /// Records the uniformity of expression `e`.
+    pub fn set_expr_uniformity(&mut self, e: ExprId, u: Uniformity) -> Result<(), CheckError> {
+        *Self::write_slot(&mut self.expr_u, e.ix())? = u;
+        Ok(())
     }
 
     /// Looks up the recorded uniformity of local `local_ix` (defaults to [`Uniformity::Uniform`]).
@@ -278,12 +291,10 @@ impl<'a> UniformityTracker<'a> {
     }
 
     /// Joins a write of `rhs_u` into local `local_ix` with the current control-flow uniformity.
-    pub fn record_local_write(&mut self, local_ix: usize, rhs_u: Uniformity) {
-        if self.local_u.len() <= local_ix {
-            self.local_u.resize(local_ix + 1, Uniformity::Uniform);
-        }
-        let joined = self.local_u[local_ix].join(rhs_u).join(self.current_level);
-        self.local_u[local_ix] = joined;
+    pub fn record_local_write(&mut self, local_ix: usize, rhs_u: Uniformity) -> Result<(), CheckError> {
+        let slot = Self::write_slot(&mut self.local_u, local_ix)?;
+        *slot = slot.join(rhs_u).join(self.current_level);
+        Ok(())
     }
 
     /// Verifies that calling a callee requiring `required` uniformity (or carrying
@@ -419,7 +430,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Expr::Assign { lhs, rhs } | Expr::AssignOp { lhs, rhs, .. } => {
                 let rhs_u = self.uniformity.expr_uniformity(rhs);
                 if let Expr::Local(p) = self.body.expr(lhs)? {
-                    self.uniformity.record_local_write(p.ix(), rhs_u);
+                    self.body.pat(p)?;
+                    self.uniformity.record_local_write(p.ix(), rhs_u)?;
                 }
             }
             Expr::If { cond, then, else_ } => {
@@ -466,7 +478,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if self.uniformity_wrapper(ty)?.is_none() {
             u = u.join(self.uniformity.current());
         }
-        self.uniformity.set_expr_uniformity(e, u);
+        self.uniformity.set_expr_uniformity(e, u)?;
         Ok(())
     }
 
@@ -483,7 +495,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             u = u.join(self.uniformity.expr_uniformity(init_e));
         }
         if matches!(self.body.pat(p)?, Pat::Bind { .. }) {
-            self.uniformity.record_local_write(p.ix(), u);
+            self.uniformity.record_local_write(p.ix(), u)?;
         }
         Ok(())
     }

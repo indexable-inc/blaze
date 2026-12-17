@@ -272,7 +272,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Check after numeric fallback so an unsuffixed literal is an integer measure.
     pub(crate) fn check_decreases(&mut self) -> Result<(), Stop> {
         for &e in self.body.decreases {
-            let ty = self.ty.resolve(self.expr_ty[e.ix()])?;
+            let expr_ty = self.checked_expr_ty(e)?;
+            let ty = self.ty.resolve(expr_ty)?;
             let view = self.ty.view(ty);
             let valid = if let TyView::Tuple(parts) = view {
                 let len = self.ty.list_len(parts);
@@ -695,7 +696,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             3 => {
                 // The arm's guard is done (or there was none): its body.
-                let arm = arm_list[f.a as usize];
+                let &arm = arm_list.get(f.a as usize).ok_or(CheckError::Malformed(Malformed::List {
+                    column: "arms", start: arms.start, len: arms.len,
+                }))?;
                 self.diverges = false;
                 self.resume(f, 4)?;
                 self.push_expr(arm.body, f.expect, Then::CoerceMany(f.b))?;
@@ -876,7 +879,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.uniformity.taint_enclosing_on_early_exit(e, false);
         }
         if !self.diverges {
-            self.breaks[f.a as usize].may_break = true;
+            let context = self.breaks.get_mut(f.a as usize).ok_or(CheckError::Malformed(Malformed::BreakTarget(target)))?;
+            context.may_break = true;
         }
         Ok(Flow::Done(self.common.never))
     }

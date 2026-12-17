@@ -35,7 +35,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             Expr::Cast { operand, .. } => {
                 if enabled(mask, Rule::UnnecessaryCast)
-                    && self.expr_ty(e) == self.expr_ty(operand)
+                    && self.expr_ty(e)? == self.expr_ty(operand)?
                     && matches!(body.expr(operand)?, Expr::Local(_))
                     && matches!(self.view(e), TyView::Int(_) | TyView::Uint(_) | TyView::Float(_))
                 {
@@ -222,7 +222,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         {
             self.report_expr(Rule::BoolComparison, e);
         }
-        if !integer(left_ty) || !integer(right_ty) || self.expr_ty(lhs) != self.expr_ty(rhs) {
+        if !integer(left_ty) || !integer(right_ty) || self.expr_ty(lhs)? != self.expr_ty(rhs)? {
             return Ok(());
         }
         let (left_num, right_num) = (self.uint_literal(lhs), self.uint_literal(rhs));
@@ -279,7 +279,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         if mask & (Rule::OrThenUnwrap.bit() | Rule::OrFunCall.bit() | Rule::ExpectFunCall.bit()) != 0 {
             self.lint_option_method(e, receiver, callee, mask)?;
         }
-        if tag != MethodTag::Clone || self.expr_ty(e) != self.expr_ty(receiver) {
+        if tag != MethodTag::Clone || self.expr_ty(e)? != self.expr_ty(receiver)? {
             return Ok(());
         }
         let view = self.view(receiver);
@@ -335,7 +335,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                     }
                     writes += 1;
                 }
-                if writes != 0 && self.used[pat.ix()] == writes {
+                if writes != 0 && self.used.get(pat.ix()) == Some(&writes) {
                     self.report(Rule::CollectionIsNeverRead, body.pat_range(pat));
                 }
             }
@@ -555,7 +555,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let [index] = body.pat_list(elems)? else { return Ok(false) };
         let Some(assign) = self.only_block_expr(some.body)? else { return Ok(false) };
         let Expr::Assign { lhs, rhs } = body.expr(assign)? else { return Ok(false) };
-        if end > 0 && scalar(self.view(lhs)) && self.expr_ty(lhs) == self.expr_ty(rhs) {
+        if end > 0 && scalar(self.view(lhs)) && self.expr_ty(lhs)? == self.expr_ty(rhs)? {
             if let (Some(a), Some(b)) = (self.array_copy_base(lhs, *index, end)?, self.array_copy_base(rhs, *index, end)?) {
                 return Ok(a != b);
             }
@@ -669,9 +669,9 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         let Expr::MethodCall { receiver, name, args, .. } = body.expr(tail)? else { return Ok(()) };
         if method_tag(name) != Some(MethodTag::Clone) || args.len != 0 { return Ok(()); }
         let Expr::Local(local) = body.expr(receiver)? else { return Ok(()) };
-        if self.used[local.ix()] != 1
+        if self.used.get(local.ix()) != Some(&1)
             || !matches!(self.view(receiver), TyView::Adt(..))
-            || self.expr_ty(tail) != self.expr_ty(receiver) { return Ok(()); }
+            || self.expr_ty(tail)? != self.expr_ty(receiver)? { return Ok(()); }
         let Some(clone) = self.machine.reads.lang_item(LangItem::Clone)? else { return Ok(()) };
         if self.machine.reads.assoc_item(clone, name)?.is_some_and(|item| Some(item.item) == self.callee(tail)) {
             for &stmt in stmts {

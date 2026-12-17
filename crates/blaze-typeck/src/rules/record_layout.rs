@@ -882,7 +882,7 @@ fn check_adt_layout_core<'a, 'w, W: World>(
             reason: "struct has no variant",
         }));
     };
-    let Some(fields) = def.fields.get(variant.fields.range()) else {
+    let Ok(fields) = def.checked_fields(variant) else {
         return Ok(Err(RecordLayoutError::NotConcreteStruct {
             adt,
             reason: "struct field range is out of bounds",
@@ -1307,7 +1307,7 @@ fn open_nested_frame<'a, 'w, W: World>(
             reason: "nested struct has no variant",
         }));
     };
-    let Some(fields) = def.fields.get(variant.fields.range()) else {
+    let Ok(fields) = def.checked_fields(variant) else {
         return Ok(Err(RecordLayoutError::NotConcreteStruct {
             adt,
             reason: "nested struct field range is out of bounds",

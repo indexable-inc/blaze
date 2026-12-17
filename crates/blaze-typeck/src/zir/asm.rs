@@ -14,9 +14,9 @@
 
 use crate as tc;
 
-use super::{Alloc, Conv, Refused, String, len};
+use super::{Alloc, Conv, Refused, String, len, list_span};
 use blaze_zir::body::asm::{AsmArch, AsmKind, AsmPiece, AsmReg};
-use blaze_zir::body::form::{BodyRange, List, NameIdx, RowIdx};
+use blaze_zir::body::form::{BodyRange, NameIdx, RowIdx};
 
 /// `text` with its string escapes applied, pushed onto `out`; `None` for an escape the lexer
 /// would not have accepted.
@@ -73,15 +73,15 @@ fn cook(text: &str, out: &mut String) -> Option<()> using alloc: Alloc<'_> {
 
 impl Conv<'_, '_, '_, '_, '_> {
     /// `text` appended to the body's `asm_text`: its range there.
-    pub(super) fn asm_text_push(&mut self, text: &str) -> (u32, u32) using alloc: Alloc<'_> {
-        let first = len(self.out.asm_text.len());
+    pub(super) fn asm_text_push(&mut self, text: &str) -> Result<(u32, u32), Refused> using alloc: Alloc<'_> {
+        let first = len(self.out.asm_text.len())?;
         self.out.asm_text.push_str(text);
-        (first, len(self.out.asm_text.len()) - first)
+        Ok((first, len(self.out.asm_text.len())? - first))
     }
 
     fn asm_name(&mut self, n: NameIdx) -> Result<(u32, u32), Refused> using alloc: Alloc<'_> {
         let text = self.v.name_text(n)?;
-        Ok(self.asm_text_push(text))
+        self.asm_text_push(text)
     }
 
     /// `Expr::Asm { row }` as blaze-typeck's `Expr::Asm`.
@@ -94,12 +94,12 @@ impl Conv<'_, '_, '_, '_, '_> {
             AsmArch::Aarch64 => tc::AsmArch::Aarch64,
             AsmArch::X86_64 => tc::AsmArch::X86_64,
         };
-        let pieces_start = len(self.out.asm_pieces.len());
+        let pieces = list_span(self.out.asm_pieces.len(), form.pieces.len)?;
         for &n in self.v.rows(form.pieces)? {
             let piece = match self.v.asm_piece(n)? {
                 AsmPiece::Text { text, cooked } => {
                     let raw = self.v.text_at(text)?;
-                    let first = len(self.out.asm_text.len());
+                    let first = len(self.out.asm_text.len())?;
                     if cooked {
                         if cook(raw, &mut self.out.asm_text).is_none() {
                             return self.refuse(
@@ -110,7 +110,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     } else {
                         self.out.asm_text.push_str(raw);
                     }
-                    tc::AsmPiece::Text { first, len: len(self.out.asm_text.len()) - first }
+                    tc::AsmPiece::Text { first, len: len(self.out.asm_text.len())? - first }
                 }
                 AsmPiece::Operand { index, modifier, .. } => {
                     tc::AsmPiece::Operand { index, modifier }
@@ -119,7 +119,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             };
             self.out.asm_pieces.push(piece);
         }
-        let operands_start = len(self.out.asm_operands.len());
+        let operands = list_span(self.out.asm_operands.len(), form.operands.len)?;
         for &n in self.v.rows(form.operands)? {
             let o = self.v.asm_operand(n)?;
             let kind = match o.kind {
@@ -150,16 +150,16 @@ impl Conv<'_, '_, '_, '_, '_> {
                 out_expr: o.out_expr,
             });
         }
-        let clobbers_start = len(self.out.asm_clobbers.len());
+        let clobber_abis = list_span(self.out.asm_clobbers.len(), form.clobber_abis.len)?;
         for &id in self.v.ids(form.clobber_abis)? {
             let range = self.asm_name(NameIdx(id))?;
             self.out.asm_clobbers.push(range);
         }
         Ok(tc::Expr::Asm {
-            pieces: List { start: pieces_start, len: form.pieces.len },
-            operands: List { start: operands_start, len: form.operands.len },
+            pieces,
+            operands,
             options: form.options,
-            clobber_abis: List { start: clobbers_start, len: form.clobber_abis.len },
+            clobber_abis,
             arch,
         })
     }

@@ -647,7 +647,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(variant) = adt.variants.first() else {
             return Ok(());
         };
-        let fields = adt.fields.get(variant.fields.range()).unwrap_or(&[]);
+        let fields = adt.checked_fields(variant)?;
         let has_bit_int = fields.iter().any(|f| {
             matches!(
                 adt.types.get(f.ty).copied(),

@@ -15,6 +15,24 @@ struct Remap<'a> {
     units: Vec<ExprId, Alloc<'a>>,
 }
 
+impl Remap<'_> {
+    fn expr(&self, id: ExprId) -> Result<Option<ExprId>, CheckError> {
+        self.exprs.get(id.ix()).copied().ok_or(CheckError::Malformed(Malformed::Expr(id)))
+    }
+
+    fn operation(&self, id: ExprId) -> Result<Option<ExprId>, CheckError> {
+        Ok(self.expr(id)?.filter(|_| self.units.binary_search(&id).is_err()))
+    }
+
+    fn pat(&self, id: PatId) -> Result<Option<PatId>, CheckError> {
+        self.pats.get(id.ix()).copied().ok_or(CheckError::Malformed(Malformed::Pat(id)))
+    }
+
+    fn stmt(&self, id: StmtId) -> Result<Option<StmtId>, CheckError> {
+        self.stmts.get(id.ix()).copied().ok_or(CheckError::Malformed(Malformed::Stmt(id)))
+    }
+}
+
 /// The verifier reads original IDs, clauses, diagnostics and logical locals together.
 #[derive(Clone, Copy)]
 pub struct VerificationBody<'a> {
@@ -34,8 +52,14 @@ pub struct CheckedExecBody<'a> {
     compact: Option<Box<Compact<'a>, Alloc<'a>>>,
 }
 
+fn valid_source(body: &BodyView<'_>) -> bool {
+    body.root.ix() < body.exprs.len()
+        && (body.source_exprs.is_empty() || body.source_exprs.len() == body.exprs.len())
+        && (body.source_pats.is_empty() || body.source_pats.len() == body.pats.len())
+}
+
 fn clean(body: &BodyView<'_>, checked: &Checked<'_>) -> bool {
-    checked.diags.is_empty() && body.exprs.len() == checked.expr_ty.len()
+    valid_source(body) && checked.diags.is_empty() && body.exprs.len() == checked.expr_ty.len()
         && body.pats.len() == checked.pat_ty.len() && body.pats.len() == checked.local_ty.len()
 }
 
@@ -45,9 +69,7 @@ impl<'a> CheckedExecBody<'a> {
         if body.fn_mode != FnMode::Exec || body.needs_erasure() || !clean(body, checked) {
             return None;
         }
-        with alloc = checked.types.alloc() {
-            project_exec(body, checked).expect("published pair requires no compaction")
-        }
+        Some(Self { source: VerificationBody { body: *body, checked }, compact: None })
     }
 
     /// The pair supplied to this projection, with logical code intact on a fresh check.
@@ -98,7 +120,7 @@ using alloc: Alloc<'a> {
     if !body.needs_erasure() {
         return Ok(None);
     }
-    let (runtime, ids) = nodes::compact(body, original);
+    let (runtime, ids) = nodes::compact(body, original)?;
     let checked = metadata::compact(body, checked, &ids)?;
     Ok(Some(Compact { body: runtime, checked, ids }))
 }
@@ -141,8 +163,12 @@ pub fn project_owned_body<'a>(body: &mut Guarded<'a, TypeckBody>, alloc: Alloc<'
         return false;
     }
     let view = body.view(PTys::EMPTY);
+    if !valid_source(&view) {
+        return false;
+    }
     if view.needs_erasure() {
-        let (runtime, _) = with alloc = alloc { nodes::compact(&view, Some(body)) };
+        let projected = with alloc = alloc { nodes::compact(&view, Some(body)) };
+        let Ok((runtime, _)) = projected else { return false };
         *body = runtime;
     }
     true

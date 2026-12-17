@@ -100,7 +100,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if self.has_logical_code() && self.expr_mode(e) != FnMode::Exec
                 && matches!(self.adjust.column::<1>()[i], AdjustKind::Borrow { mutbl: crate::Mutbl::Mut, .. })
             {
-                self.diag(DiagCode::ModeMutation, At::Expr(e), About::found(self.expr_ty[e.ix()]));
+                self.diag(DiagCode::ModeMutation, At::Expr(e), About::found(self.checked_expr_ty(e)?));
             }
         }
         Ok(())
@@ -172,9 +172,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // One row per trait reference (or projection) at a call: a projection row of the
             // same trait at the same arguments (`T: Tr` beside `T::Out`) is this bound's row too,
             // since a projection is proven through its trait reference's source.
+            let projections = self.projected.get(first..)
+                .ok_or(crate::CheckError::Malformed(crate::error::Malformed::Expr(call)))?;
             let dup = match name {
-                None => self.projected[first..].iter().any(|&(e, tr, _, a)| e == call && tr == trait_ && a == actual),
-                Some(n) => self.projected[first..].iter().any(|&(e, tr, m, a)| e == call && tr == trait_ && m == Some(n) && a == actual),
+                None => projections.iter().any(|&(e, tr, _, a)| e == call && tr == trait_ && a == actual),
+                Some(n) => projections.iter().any(|&(e, tr, m, a)| e == call && tr == trait_ && m == Some(n) && a == actual),
             };
             if !dup {
                 self.projected.push((call, trait_, name, actual));
@@ -203,7 +205,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let expr = self.adjust.column::<0>()[i];
             let source = self.adjust.rows_rev(expr).find(|&row| row < i)
-                .map_or(self.expr_ty[expr.ix()], |row| self.adjust.column::<2>()[row]);
+                .map_or(self.checked_expr_ty(expr)?, |row| self.adjust.column::<2>()[row]);
             // Coercion can see a closure behind an associated type while expr_ty
             // still records the projection. Replay only that normalization in a
             // probe: keep the expression id, never a speculative type or obligation.

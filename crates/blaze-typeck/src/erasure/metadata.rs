@@ -14,17 +14,12 @@ use crate::portable::{PNode, PTy, PTys, PortableTys};
 use crate::selected::Selected;
 use crate::world::{Needs, ReadList};
 
-fn operation(map: &Remap<'_>, old: ExprId) -> Option<ExprId> {
-    let new = map.exprs[old.ix()]?;
-    map.units.binary_search(&old).is_err().then_some(new)
-}
-
 fn signature(map: &Remap<'_>, mut from: SigFrom) -> Result<SigFrom, CheckError> {
     match &mut from {
         SigFrom::Clause { expr, .. }
         | SigFrom::Supertrait { origin: SupertraitOrigin::Clause { expr, .. }, .. }
         | SigFrom::Supertrait { origin: SupertraitOrigin::Object { expr }, .. } => {
-            *expr = operation(map, *expr).ok_or(CheckError::Malformed(Malformed::Expr(*expr)))?;
+            *expr = map.operation(*expr)?.ok_or(CheckError::Malformed(Malformed::Expr(*expr)))?;
         }
         SigFrom::Supertrait { origin: SupertraitOrigin::Other, .. }
         | SigFrom::Written | SigFrom::Inferred | SigFrom::Object | SigFrom::FnPtr => {}
@@ -53,7 +48,9 @@ impl Types<'_, '_> {
         self.stack.push((root, false));
         while let Some((at, expanded)) = self.stack.pop() {
             let mut node = self.src.node(at)?;
-            if self.mapped[at.0 as usize].is_none() {
+            if self.mapped.get(at.0 as usize).ok_or(CheckError::Malformed(
+                Malformed::UnseenBodyType { node: at.0 },
+            ))?.is_none() {
                 self.children.clear();
                 self.src.children_of(node, &mut self.children)?;
                 if !expanded && !self.children.is_empty() {
@@ -66,7 +63,7 @@ impl Types<'_, '_> {
                     }
                 } else {
                     for child in self.children.iter_mut() {
-                        *child = self.mapped[child.0 as usize].ok_or(CheckError::Malformed(
+                        *child = self.mapped.get(child.0 as usize).copied().flatten().ok_or(CheckError::Malformed(
                             Malformed::TypeOrder { node: at.0, child: child.0 },
                         ))?;
                     }
@@ -90,7 +87,7 @@ impl Types<'_, '_> {
                         if owner == self.owner {
                             let new = if *ordinal >= CLOSURE_BASE {
                                 self.closures.get((*ordinal - CLOSURE_BASE) as usize).copied().flatten()
-                                    .map(|n: u32| CLOSURE_BASE + n)
+                                    .and_then(|n: u32| CLOSURE_BASE.checked_add(n))
                             } else {
                                 self.blocks.get(*ordinal as usize).copied().flatten()
                             };
@@ -98,11 +95,15 @@ impl Types<'_, '_> {
                         }
                     }
                     let tag = self.src.record_defaults_tag(at);
-                    self.mapped[at.0 as usize] = Some(self.dst.rebuild(node, &self.children, tag)?);
+                    let ty = self.dst.rebuild(node, &self.children, tag)?;
+                    *self.mapped.get_mut(at.0 as usize).ok_or(CheckError::Malformed(
+                        Malformed::UnseenBodyType { node: at.0 },
+                    ))? = Some(ty);
                 }
             }
         }
-        self.mapped[root.0 as usize].ok_or(CheckError::Malformed(Malformed::UnseenBodyType { node: root.0 }))
+        self.mapped.get(root.0 as usize).copied().flatten()
+            .ok_or(CheckError::Malformed(Malformed::UnseenBodyType { node: root.0 }))
     }
 
     fn list(&mut self, old: List) -> Result<List, CheckError> {
@@ -147,8 +148,8 @@ pub(super) fn compact<'a>(
     let mut closures = 0u32;
     let mut blocks = 0u32;
     let mut suspends = false;
-    for (i, expr) in body.exprs.iter().enumerate() {
-        let kept = map.exprs[i].is_some();
+    for (expr, mapped) in body.exprs.iter().zip(map.exprs.iter()) {
+        let kept = mapped.is_some();
         if matches!(expr, Expr::Closure { .. }) {
             types.closures.push(kept.then_some(closures));
             closures += u32::from(kept);
@@ -221,53 +222,54 @@ pub(super) fn compact<'a>(
         }
     }
     for (&old, &kind, &ty) in checked.adjusts.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.adjusts.push((e, kind, types.ty(ty)?));
         }
     }
     for (&old, &key, &args) in checked.callees.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.callees.push((e, key, types.list(args)?));
         }
     }
     for (&old, &def) in checked.expr_defs.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.expr_defs.push((e, def));
         }
     }
     for (&old, &args) in checked.const_args.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.const_args.push((e, types.list(args)?));
         }
     }
     for (&old, &args) in checked.pat_const_args.iter() {
-        if let Some(p) = map.pats[old.ix()] {
+        if let Some(p) = map.pat(old)? {
             out.pat_const_args.push((p, types.list(args)?));
         }
     }
     for (&old, &def) in checked.pat_defs.iter() {
-        if let Some(p) = map.pats[old.ix()] {
+        if let Some(p) = map.pat(old)? {
             out.pat_defs.push((p, def));
         }
     }
     for (&old, &kind) in checked.union_pats.iter() {
-        if let Some(p) = map.pats[old.ix()] {
+        if let Some(p) = map.pat(old)? {
             out.union_pats.push((p, kind));
         }
     }
     for (&old, &variant, &index) in checked.fields.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.fields.push((e, variant, index));
         }
     }
     for (&old, &binding, &kind) in checked.captures.iter() {
-        if let (Some(e), Some(p)) = (operation(map, old), map.pats[binding.ix()]) {
+        if let (Some(e), Some(p)) = (map.operation(old)?, map.pat(binding)?) {
             out.captures.push((e, p, kind));
         }
     }
     for (&old, &binding, &start, &len, &kind, &ty) in checked.capture_places.iter() {
-        if let (Some(e), Some(p)) = (operation(map, old), map.pats[binding.ix()]) {
-            let new_start = out.capture_projs.len() as u32;
+        if let (Some(e), Some(p)) = (map.operation(old)?, map.pat(binding)?) {
+            let new_start = u32::try_from(out.capture_projs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            new_start.checked_add(len).ok_or(CheckError::Limit(Limit::Table))?;
             let bad = CheckError::Malformed(Malformed::List { column: "capture_projs", start, len });
             let end = start.checked_add(len).ok_or(bad)?;
             for i in start..end {
@@ -278,7 +280,7 @@ pub(super) fn compact<'a>(
         }
     }
     for (&old, &kind, &sig, &env, &from) in checked.closures.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             let env = env.map(|t: PTy| types.ty(t)).transpose()?;
             out.closures.push((e, kind, types.ty(sig)?, env, signature(map, from)?));
         }
@@ -287,18 +289,18 @@ pub(super) fn compact<'a>(
         out.hidden.push((key, types.ty(ty)?));
     }
     for &old in checked.promoted.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.promoted.push(e);
         }
     }
     for mut row in checked.stalled.iter().copied() {
         let keep = match row.diag.node {
             Some(Node::Expr(old)) => {
-                row.diag.node = operation(map, old).map(Node::Expr);
+                row.diag.node = map.operation(old)?.map(Node::Expr);
                 row.diag.node.is_some()
             }
             Some(Node::Pat(old)) => {
-                row.diag.node = map.pats[old.ix()].map(Node::Pat);
+                row.diag.node = map.pat(old)?.map(Node::Pat);
                 row.diag.node.is_some()
             }
             None => true,
@@ -317,17 +319,17 @@ pub(super) fn compact<'a>(
         }
     }
     for &(old, witness) in checked.coroutine_witnesses.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.coroutine_witnesses.push((e, witness));
         }
     }
     for &(old, ty) in checked.awaited.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.awaited.push((e, types.ty(ty)?));
         }
     }
     for mut row in checked.selected.iter().copied() {
-        if let Some(e) = operation(map, row.expr) {
+        if let Some(e) = map.operation(row.expr)? {
             row.expr = e;
             row.args = types.list(row.args)?;
             if let Selected::Impl { args, .. } = &mut row.selected {
@@ -337,37 +339,37 @@ pub(super) fn compact<'a>(
         }
     }
     for (&old, &field, &ty) in checked.fru_fields.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.fru_fields.push((e, field, types.ty(ty)?));
         }
     }
     for (&old, &field, &key) in checked.default_fields.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.default_fields.push((e, field, key));
         }
     }
     for &old in checked.index_mut.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.index_mut.push(e);
         }
     }
     for &old in checked.bounds_elided.iter() {
-        if let Some(e) = operation(map, old) {
+        if let Some(e) = map.operation(old)? {
             out.bounds_elided.push(e);
         }
     }
     for mut arg in checked.call_using_args.iter().copied() {
-        if let Some(e) = operation(map, arg.call) {
+        if let Some(e) = map.operation(arg.call)? {
             arg.call = e;
             if !matches!(arg.pass, UsingPassMode::CanonicalDefault { .. }) {
-                arg.binding = map.pats[arg.binding.ix()].ok_or(CheckError::Malformed(Malformed::Pat(arg.binding)))?;
+                arg.binding = map.pat(arg.binding)?.ok_or(CheckError::Malformed(Malformed::Pat(arg.binding)))?;
             }
             arg.target_ty = types.ty(arg.target_ty)?;
             out.call_using_args.push(arg);
         }
     }
     for &(value, region) in checked.local_region_owners.iter() {
-        if let (Some(v), Some(r)) = (map.pats[value.ix()], map.pats[region.ix()]) {
+        if let (Some(v), Some(r)) = (map.pat(value)?, map.pat(region)?) {
             out.local_region_owners.push((v, r));
         }
     }

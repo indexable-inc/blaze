@@ -95,6 +95,9 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                         let fields = adt.checked_fields(v)?;
                         match self.find_adt_field(k, 0, fields, want).map(|idx| idx as usize) {
                             Some(at) => {
+                                let &field = fields.get(at).ok_or(CheckError::Malformed(Malformed::List {
+                                    column: "ADT fields", start: at as u32, len: 1,
+                                }))?;
                                 // Skip inaccessible fields of wrapper structs (e.g.
                                 // `ManuallyDrop<ScopeGuard<T, F>>::value` is private in `core`, so
                                 // autoderef must continue to `ScopeGuard::value: T`). Remember the
@@ -102,11 +105,10 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                                 // field of that name, it is E0616 there.
                                 if !self.reads.member_visible(k, want)? {
                                     if first_private.is_none() {
-                                        first_private = Some((i, k, args, at, adt, fields[at]));
+                                        first_private = Some((i, k, args, at, adt, field));
                                     }
                                     None
                                 } else {
-                                    let field = fields[at];
                                     let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e)).map_err(|err| match err {
                                         Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site: ParamSite::Lower { at: Some(at) } })) => {
                                             let site = ParamSite::Field { owner: self.body.owner, expr: e, adt: k, field: field.name, at };
@@ -237,7 +239,10 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             }
                             Some(i) => {
                                 variant = None;
-                                Some(self.lower(adt.types, fs[i].ty, Lower::Args(args), Cause::Expr(e))?)
+                                let field = fs.get(i).ok_or(CheckError::Malformed(Malformed::List {
+                                    column: "ADT fields", start: i as u32, len: 1,
+                                }))?;
+                                Some(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))?)
                             }
                             None => None,
                         }

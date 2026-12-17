@@ -72,7 +72,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let mut tys: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(ids.len(), self.alloc);
         for (i, &el) in ids.iter().enumerate() {
-            tys.push(if i < n { self.ty.list_get(f.l, i as u32) } else { self.expr_ty[el.ix()] });
+            tys.push(if i < n { self.ty.list_get(f.l, i as u32) } else { self.checked_expr_ty(el)? });
         }
         let l = self.mk_list(&tys)?;
         Ok(Flow::Done(self.mk(TyView::Tuple(l))?))
@@ -490,7 +490,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         };
         let found = match adt.kind {
-            AdtKind::Enum => self.find_adt_variant(k, adt.variants, seg.name).map(|i| (i, adt.variants[i as usize].ctor)),
+            AdtKind::Enum => self.find_adt_variant(k, adt.variants, seg.name)
+                .and_then(|i| adt.variants.get(i as usize).map(|v| (i, v.ctor))),
             AdtKind::Struct | AdtKind::Union => None,
         };
         let Some((i, ctor)) = found else {

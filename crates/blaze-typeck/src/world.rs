@@ -592,10 +592,7 @@ pub struct Adt<'w> {
 impl<'w> Adt<'w> {
     /// A corrupt declaration must never appear to describe an empty constructor.
     pub(crate) fn checked_fields(self, v: &Variant) -> Result<&'w [Field], CheckError> {
-        let List { start, len } = v.fields;
-        let malformed = CheckError::Malformed(Malformed::List { column: "variant fields", start, len });
-        let end = start.checked_add(len).ok_or(malformed)?;
-        self.fields.get(start as usize..end as usize).ok_or(malformed)
+        crate::body::slice("variant fields", self.fields, v.fields)
     }
 }
 
@@ -1876,8 +1873,7 @@ impl<'a> Hashes<'a> {
                     Root::Ty(p) => h.u64(self.term(tab, t, p.0)?),
                     Root::List(l) => {
                         h.u32(l.len);
-                        for i in l.range() {
-                            let p = t.list_slot(i).ok_or(CheckError::Malformed(Malformed::TypeOrder { node: i as u32, child: i as u32 }))?;
+                        for &p in t.list(l)? {
                             h.u64(self.term(tab, t, p.0)?);
                         }
                     }

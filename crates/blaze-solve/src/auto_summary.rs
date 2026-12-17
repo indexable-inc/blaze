@@ -78,10 +78,15 @@ impl<'a> Summaries<'a> {
         }
     }
 
-    pub fn get(&self, row: u32) -> Summary<'_> {
-        let r = self.rows[row as usize];
+    pub fn get(&self, row: u32) -> Option<Summary<'_>> {
+        let r = self.rows.get(row as usize)?;
+        // Both components are bounded by error::row (less than u32::MAX / 2).
         let range = |(a, l): (u32, u32)| a as usize..(a + l) as usize;
-        Summary { params: &self.params[range(r.params)], opaque: &self.opaque[range(r.opaque)], reads: &self.reads[range(r.reads)] }
+        Some(Summary {
+            params: self.params.get(range(r.params))?,
+            opaque: self.opaque.get(range(r.opaque))?,
+            reads: self.reads.get(range(r.reads))?,
+        })
     }
 }
 
@@ -91,8 +96,8 @@ impl<'a> Summaries<'a> {
 pub fn summary<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, d: Def, trait_: Def) -> Result<Option<u32>, Stop> {
     if let Some(&row) = cx.scratch.auto.by.get(&(d, trait_)) {
         let lo = cx.reads.lo;
-        let Row { reads: (a, l), .. } = cx.scratch.auto.rows[row as usize];
-        cx.reads.seg.extend(lo, &cx.scratch.auto.reads[a as usize..(a + l) as usize])?;
+        let cached = cx.scratch.auto.get(row).ok_or_else(crate::builtin::malformed)?;
+        cx.reads.seg.extend(lo, cached.reads)?;
         return Ok(Some(row));
     }
     if cx.scratch.auto.stack.contains(&d) || cx.scratch.auto.stack.len() >= MAX_NEST {
@@ -288,7 +293,7 @@ fn walk_field<T: Tys, F: Facts>(
                     return Ok(false);
                 }
                 let Some(row) = summary(cx, d2, trait_)? else { return Ok(false) };
-                let s = cx.scratch.auto.get(row);
+                let s = cx.scratch.auto.get(row).ok_or_else(crate::builtin::malformed)?;
                 if !s.opaque.is_empty() {
                     return Ok(false);
                 }

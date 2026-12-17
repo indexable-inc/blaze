@@ -60,7 +60,8 @@ pub struct Columns<'w> {
 impl Columns<'_> {
     pub const EMPTY: Columns<'static> = Columns { bytes: &[], stride: 0, len: 0 };
 
-    pub(crate) fn valid_layout(self) -> bool {
+    /// Whether every row, including SIMD padding, fits the backing buffer.
+    pub fn valid_layout(self) -> bool {
         self.stride >= self.len
             && self.stride % 32 == 0
             && WIDTH.checked_mul(self.stride as usize) == Some(self.bytes.len())

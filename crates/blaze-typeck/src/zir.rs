@@ -436,7 +436,8 @@ impl GapText {
     /// The text kept.
     pub fn text(&self) -> &str {
         // The bytes are a prefix of a `str` cut at a char boundary (`of`).
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("GapText contains a UTF-8 prefix")
+        self.bytes.get(..usize::from(self.len))
+            .map_or("", |bytes| core::str::from_utf8(bytes).unwrap_or(""))
     }
 
     /// Whether the text was cut at [`GapText::MOST`] bytes.
@@ -566,24 +567,18 @@ pub enum PathNs {
 
 /// An owned conversion result paired with one teardown capability for all its columns.
 pub struct Guarded<'a, T: DropWith<Alloc<'a>>> {
-    value: Option<T>,
-    alloc: Alloc<'a>,
+    inner: LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>,
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
     pub(crate) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
-        Self { value: Some(value), alloc }
+        let release: fn((T, Alloc<'a>)) = |(value, alloc)| value.drop_with(alloc);
+        Self { inner: LinearGuard::new((value, alloc), release) }
     }
 
     // A public mutable reference would let callers swap storage independently of its allocator.
     pub(crate) fn value_mut(&mut self) -> &mut T {
-        self.value.as_mut().expect("guard holds its value until drop")
-    }
-}
-
-impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
-    fn drop(&mut self) {
-        blaze_own::take_option(&mut self.value).drop_with(self.alloc);
+        &mut self.inner.0
     }
 }
 
@@ -591,7 +586,7 @@ impl<'a, T: DropWith<Alloc<'a>>> core::ops::Deref for Guarded<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.value.as_ref().expect("guard holds its value until drop")
+        &self.inner.0
     }
 }
 
@@ -1162,8 +1157,15 @@ fn const_literal(text: &str) -> Option<ConstLit> {
 /// `asm!` converted (INTRINSICS.md P9b).
 mod asm;
 
-fn len(n: usize) -> u32 {
-    u32::try_from(n).expect("a body's column under 4G rows")
+fn len(n: usize) -> Result<u32, Refused> {
+    u32::try_from(n).map_err(|_| Refused::Check(CheckError::Limit(tc::Limit::Table)))
+}
+
+/// The exclusive end must fit the same index type as the start and count.
+fn list_span(offset: usize, count: u32) -> Result<List, Refused> {
+    let start = len(offset)?;
+    start.checked_add(count).ok_or(CheckError::Limit(tc::Limit::Table))?;
+    Ok(List { start, len: count })
 }
 
 /// Sentinel [`tc::RecordSchema`] recorded in [`tc::BodyView::record_expr_schemas`] when an
@@ -1189,7 +1191,7 @@ pub fn multi_spread_bases<'a>(
     let tc::Expr::Tuple { elems } = body.exprs.get(base_id.ix()).copied()? else {
         return None;
     };
-    let slice = body.expr_lists.get(elems.range())?;
+    let Ok(slice) = body.expr_list(elems) else { return None };
     (slice.len() >= 2).then_some(slice)
 }
 
@@ -1526,7 +1528,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             if own {
                 continue;
             }
-            let Some(term) = self.types.legacy_term(self.v, path, len(position), arg, self.tys)? else { continue };
+            let Some(term) = self.types.legacy_term(self.v, path, len(position)?, arg, self.tys)? else { continue };
             let r = self.v.expr_range(arg)?;
             let t = self.term(term, ConstSite::LegacyArg, r)?;
             self.out.legacy_args.push((arg, t));
@@ -1536,23 +1538,23 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     fn exprs(&mut self, l: List) -> Result<List, Refused> using alloc: Alloc<'_> {
         let ids = self.v.ids(l)?;
-        let start = len(self.out.expr_lists.len());
+        let list = list_span(self.out.expr_lists.len(), l.len)?;
         self.out.expr_lists.extend_from_iter(ids.iter().map(|&i| ExprId(i)));
-        Ok(List { start, len: l.len })
+        Ok(list)
     }
 
     fn pats(&mut self, l: List) -> Result<List, Refused> using alloc: Alloc<'_> {
         let ids = self.v.ids(l)?;
-        let start = len(self.out.pat_lists.len());
+        let list = list_span(self.out.pat_lists.len(), l.len)?;
         self.out.pat_lists.extend_from_iter(ids.iter().map(|&i| PatId(i)));
-        Ok(List { start, len: l.len })
+        Ok(list)
     }
 
     fn stmts(&mut self, l: List) -> Result<List, Refused> using alloc: Alloc<'_> {
         let ids = self.v.ids(l)?;
-        let start = len(self.out.stmt_lists.len());
+        let list = list_span(self.out.stmt_lists.len(), l.len)?;
         self.out.stmt_lists.extend_from_iter(ids.iter().map(|&i| StmtId(i)));
-        Ok(List { start, len: l.len })
+        Ok(list)
     }
 
     /// Generic arguments of a segment or a method call, and whether any is not a lifetime.
@@ -1570,7 +1572,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         for &n in rows {
             // The argument's place among the segment's type and const arguments: `at` holds
             // exactly those made before it.
-            let index = len(at.len());
+            let index = len(at.len())?;
             match GenericArg::decode(n)? {
                 // One plain name (`foo::<N>()`, `W::<SIZE>`) parses as a type and is a type
                 // or a constant by what it resolves to: the caller's ([`Types::name_arg`]).
@@ -1594,12 +1596,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                 GenericArg::AssocType { .. } | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => return self.refuse("an associated item constraint", r),
             }
         }
-        let start = len(self.out.type_lists.len());
+        let args = list_span(self.out.type_lists.len(), len(at.len())?)?;
         self.out.type_lists.extend_from_slice(&at);
         // Nested types can append lists during conversion. Only now is the
         // segment's start known. Count slots after erasing lifetimes.
         if has_const {
-            let mut slot = start;
+            let mut slot = args.start;
             for &n in rows {
                 match GenericArg::decode(n)? {
                     GenericArg::Lifetime(_) => continue,
@@ -1607,13 +1609,13 @@ impl Conv<'_, '_, '_, '_, '_> {
                     GenericArg::Type(_) => {}
                     GenericArg::AssocType { .. } | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => return self.refuse("an associated item constraint", r),
                 }
-                slot += 1;
+                slot = slot.checked_add(1).ok_or(CheckError::Limit(tc::Limit::Table))?;
             }
         }
         // Pad over lists pushed with no ranges (a type alias's expansion), then align.
-        self.out.type_list_ranges.resize(start as usize, tc::Range::default());
+        self.out.type_list_ranges.resize(args.start as usize, tc::Range::default());
         self.out.type_list_ranges.extend_from_slice(&ranges);
-        Ok((List { start, len: len(at.len()) }, !at.is_empty()))
+        Ok((args, !at.is_empty()))
     }
 
     /// The caller's answer for a const term written at `r`: its type, or a hole (`_`, which
@@ -1681,7 +1683,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         let path = self.v.path(p)?;
         if let Some(l) = path.lang {
             let Some(scope) = path.scope else { return self.refuse("a path with no scope", r) };
-            let at = PathIdx(len(self.out.paths.len()));
+            let at = PathIdx(len(self.out.paths.len())?);
             self.out.paths.push(tc::BodyPath { scope, segments: List::EMPTY, lang: Some(lang(l)), anchor: None, inferred_enum: false });
             self.out.path_marks.push(None);
             self.out.path_ns.push(ns);
@@ -1738,28 +1740,27 @@ impl Conv<'_, '_, '_, '_, '_> {
             let named = {
                 let mut written = scratch_vec::<&[PTy]>(0);
                 for s in &segs[lead..] {
-                    let (from, to) = (s.generic_args.start as usize, s.generic_args.start as usize + s.generic_args.len as usize);
-                    let Some(args) = self.out.type_lists.get(from..to) else { return self.refuse("a segment's arguments past the body's lists", r) };
+                    let args = tc::body::slice("type_lists", &self.out.type_lists, s.generic_args)?;
                     written.push(args);
                 }
                 self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| expanded.push(t))?
             };
             if let Some(i) = named {
-                let Some(seg) = segs.get_mut(lead + i as usize) else { return self.refuse("a type alias's segment past its path", r) };
-                let start = len(self.out.type_lists.len());
+                let Some(seg) = lead.checked_add(i as usize).and_then(|at| segs.get_mut(at)) else {
+                    return self.refuse("a type alias's segment past its path", r);
+                };
+                let new = list_span(self.out.type_lists.len(), len(expanded.len())?)?;
                 self.out.type_lists.extend_from_slice(&expanded);
-                let new = List { start, len: len(expanded.len()) };
                 self.types.copy_arg_slots(seg.generic_args, new);
                 seg.generic_args = new;
                 seg.has_args = !expanded.is_empty();
             }
         }
-        let start = len(self.out.segments.len());
+        let segments = list_span(self.out.segments.len(), len(segs.len())?)?;
         self.out.segments.extend_from_slice(&segs);
-        self.out.segment_ranges.resize(start as usize, tc::Range::default());
+        self.out.segment_ranges.resize(segments.start as usize, tc::Range::default());
         self.out.segment_ranges.extend_from_slice(&seg_ranges);
-        let at = PathIdx(len(self.out.paths.len()));
-        let segments = List { start, len: len(segs.len()) };
+        let at = PathIdx(len(self.out.paths.len())?);
         let mark = self.v.mark_of_path(p)?;
         self.out.paths.push(tc::BodyPath { scope, segments, lang: None, anchor, inferred_enum: false });
         self.out.path_marks.push(mark);
@@ -1782,12 +1783,11 @@ impl Conv<'_, '_, '_, '_, '_> {
         }
         let rows = self.v.segments(path)?;
         self.push_segments(p, rows, r, &mut segs, &mut seg_ranges)?;
-        let start = len(self.out.segments.len());
+        let segments = list_span(self.out.segments.len(), len(segs.len())?)?;
         self.out.segments.extend_from_slice(&segs);
-        self.out.segment_ranges.resize(start as usize, tc::Range::default());
+        self.out.segment_ranges.resize(segments.start as usize, tc::Range::default());
         self.out.segment_ranges.extend_from_slice(&seg_ranges);
-        let at = PathIdx(len(self.out.paths.len()));
-        let segments = List { start, len: len(segs.len()) };
+        let at = PathIdx(len(self.out.paths.len())?);
         let mark = self.v.mark_of_path(p)?;
         self.out.paths.push(tc::BodyPath { scope: path.scope.unwrap_or(scope), segments, lang: None, anchor: None, inferred_enum: false });
         self.out.path_marks.push(mark);
@@ -1802,16 +1802,15 @@ impl Conv<'_, '_, '_, '_, '_> {
     fn inferred_variant_path(&mut self, name: NameIdx, ns: PathNs) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let variant_name = self.name(name)?;
         let written = range(self.v.site(self.v.name_range(name)?)?);
-        let start = len(self.out.segments.len());
+        let segments = list_span(self.out.segments.len(), 1)?;
         self.out.segments.push(tc::Segment {
             name: variant_name,
             generic_args: List::EMPTY,
             has_args: false,
         });
-        self.out.segment_ranges.resize(start as usize, tc::Range::default());
+        self.out.segment_ranges.resize(segments.start as usize, tc::Range::default());
         self.out.segment_ranges.push(written);
-        let at = PathIdx(len(self.out.paths.len()));
-        let segments = List { start, len: 1 };
+        let at = PathIdx(len(self.out.paths.len())?);
         self.out.paths.push(tc::BodyPath {
             scope: ScopeId(0),
             segments,
@@ -1840,7 +1839,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         let all = self.v.segments(self.v.path(p)?)?.len();
         let Some(skip) = all.checked_sub(rows.len()) else { return self.refuse("a path's segments past its rows", r) };
         for (k, &n) in rows.iter().enumerate() {
-            let segment = len(skip + k);
+            let segment = len(skip + k)?;
             let s = Segment::decode(n)?;
             let written = if let (SegKind::Ident, Some(n)) = (s.kind, s.name) {
                 range(self.v.site(self.v.name_range(n)?)?)
@@ -1914,12 +1913,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                 if source != MatchSource::Normal || r.in_expansion() || macro_written {
                     self.out.synthetic_matches.push(e);
                 }
-                let start = len(self.out.arms.len());
+                let list = list_span(self.out.arms.len(), arms.len)?;
                 for &n in self.v.rows(arms)? {
                     let a = Arm::decode(n)?;
                     self.out.arms.push(tc::Arm { pat: a.pat, guard: a.guard, body: a.body });
                 }
-                tc::Expr::Match { scrutinee, arms: List { start, len: arms.len } }
+                tc::Expr::Match { scrutinee, arms: list }
             }
             Expr::Loop { body, source, cost } => {
                 if cost != tc::LoopCost::Normal {
@@ -2024,13 +2023,13 @@ impl Conv<'_, '_, '_, '_, '_> {
                     }
                 };
                 let path = self.path(path, false, PathNs::Type)?;
-                let start = len(self.out.field_inits.len());
+                let list = list_span(self.out.field_inits.len(), fields.len)?;
                 for &n in self.v.rows(fields)? {
                     let f = FieldInit::decode(n)?;
                     let name = self.name(f.name)?;
                     self.out.field_inits.push(tc::FieldInit { name, expr: f.expr });
                 }
-                tc::Expr::Struct { path, fields: List { start, len: fields.len }, base }
+                tc::Expr::Struct { path, fields: list, base }
             }
             Expr::Record { fields, base } => {
                 let mut is_multi_spread = false;
@@ -2043,19 +2042,20 @@ impl Conv<'_, '_, '_, '_, '_> {
                         if spread_ids.len() < 2 {
                             return self.refuse("a multi-spread record literal with fewer than two spreads", r);
                         }
-                        let elems_start = len(self.out.expr_lists.len());
+                        let elems = list_span(self.out.expr_lists.len(), len(spread_ids.len())?)?;
                         for &id in spread_ids {
                             self.out.expr_lists.push(ExprId(id));
                         }
-                        let elems = List { start: elems_start, len: len(spread_ids.len()) };
-                        let synth_id = ExprId(len(self.v.exprs.len() + self.synth_spread_tuples.len()));
+                        let synth_index = self.v.exprs.len().checked_add(self.synth_spread_tuples.len())
+                            .ok_or(CheckError::Limit(tc::Limit::Table))?;
+                        let synth_id = ExprId(len(synth_index)?);
                         let ed = self.v.mark_of_expr(e)?.map_or(self.out.edition, |m| edition(m.edition));
                         self.synth_spread_tuples.push((synth_id, elems, range(self.v.site(r)?), ed));
                         is_multi_spread = true;
                         tc::StructBase::Expr(synth_id)
                     }
                 };
-                let start = len(self.out.field_inits.len());
+                let list = list_span(self.out.field_inits.len(), fields.len)?;
                 let rows = self.v.rows(fields)?;
                 let scratch = self.tys.alloc();
                 let mut named = with alloc = scratch { scratch_vec::<(&str, usize, Name)>(rows.len()) };
@@ -2088,7 +2088,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                         .map_err(|_| Refused::Check(tc::CheckError::Limit(tc::Limit::Table)))?;
                     self.out.record_expr_schemas.push((e, schema));
                 }
-                tc::Expr::Record { fields: List { start, len: fields.len }, base }
+                tc::Expr::Record { fields: list, base }
             }
             Expr::Index { base, index } => tc::Expr::Index { base, index },
             Expr::ReflectedField { base, field } => {
@@ -2108,14 +2108,14 @@ impl Conv<'_, '_, '_, '_, '_> {
                         return self.refuse("a `gen` coroutine", r);
                     }
                 };
-                let pstart = len(self.out.pat_lists.len());
-                let tstart = len(self.out.opt_types.len());
+                let params = list_span(self.out.pat_lists.len(), c.params.len)?;
+                let param_tys = list_span(self.out.opt_types.len(), c.params.len)?;
                 for (pi, &n) in self.v.rows(c.params)?.iter().enumerate() {
                     let p = Param::decode(n)?;
                     let Some(pat) = p.pat else { return self.refuse("a closure parameter with no pattern", r) };
                     let ty = self.opt_ty(p.ty)?;
                     if let Some(tid) = p.ty {
-                        let p_idx = len(pi);
+                        let p_idx = len(pi)?;
                         let before = self.out.closure_param_regions.len();
                         let handled = self.types.closure_param_regions(self.v, tid, self.tys, e, p_idx, &mut |r| {
                             self.out.closure_param_regions.push(r);
@@ -2130,8 +2130,8 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 let ret = self.opt_ty(c.ret)?;
                 tc::Expr::Closure {
-                    params: List { start: pstart, len: c.params.len },
-                    param_tys: List { start: tstart, len: c.params.len },
+                    params,
+                    param_tys,
                     ret,
                     body: c.body,
                     is_async,
@@ -2143,13 +2143,13 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::Asm { row } => self.asm(row, r)?,
             Expr::OffsetOf { ty, fields } => {
                 let ty = self.ty(ty)?;
-                let start = len(self.out.segments.len());
+                let list = list_span(self.out.segments.len(), fields.len)?;
                 for &n in self.v.ids(fields)? {
                     // A tuple's field is named by its digits (`Name::of_index`).
                     let name = self.name(NameIdx(n))?;
                     self.out.segments.push(tc::Segment { name, generic_args: List::EMPTY, has_args: false });
                 }
-                tc::Expr::OffsetOf { ty, fields: List { start, len: fields.len } }
+                tc::Expr::OffsetOf { ty, fields: list }
             }
             Expr::Underscore => tc::Expr::Underscore,
             Expr::Await(e) => tc::Expr::Await(e),
@@ -2183,13 +2183,13 @@ impl Conv<'_, '_, '_, '_, '_> {
                     }
                 };
                 let path = self.inferred_variant_path(name, PathNs::Type)?;
-                let start = len(self.out.field_inits.len());
+                let list = list_span(self.out.field_inits.len(), fields.len)?;
                 for &n in self.v.rows(fields)? {
                     let f = FieldInit::decode(n)?;
                     let field_name = self.name(f.name)?;
                     self.out.field_inits.push(tc::FieldInit { name: field_name, expr: f.expr });
                 }
-                tc::Expr::Struct { path, fields: List { start, len: fields.len }, base }
+                tc::Expr::Struct { path, fields: list, base }
             }
         })
     }
@@ -2199,12 +2199,11 @@ impl Conv<'_, '_, '_, '_, '_> {
     fn format_args(&mut self, row: RowIdx, r: BodyRange) -> Result<tc::Expr, Refused> using alloc: Alloc<'_> {
         let f = self.v.format_args(self.v.row(row)?)?;
         let arg_rows = self.v.rows(f.args)?;
-        let start = len(self.out.expr_lists.len());
+        let args = list_span(self.out.expr_lists.len(), f.args.len)?;
         for &n in arg_rows {
             self.out.expr_lists.push(FmtArg::decode(n)?.expr);
         }
-        let args = List { start, len: f.args.len };
-        let uses_start = len(self.out.fmt_uses.len());
+        let uses_start = self.out.fmt_uses.len();
         for &n in self.v.rows(f.pieces)? {
             let FmtPiece::Arg { arg, spec: spec_r } = self.v.fmt_piece(n)? else { continue };
             let spec = self.v.text_at(spec_r)?;
@@ -2221,7 +2220,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     // does not keep: refused by name, never guessed.
                     Count::Star => {
                         let template = self.v.text_at(f.template)?;
-                        let colon = spec_r.raw().start.saturating_sub(f.template.raw().start + 1) as usize;
+                        let colon = spec_r.raw().start.saturating_sub(f.template.raw().start).saturating_sub(1) as usize;
                         let open = template.get(..colon).and_then(|t| t.rfind('{'));
                         let implicit = open.and_then(|o| template.get(o + 1..colon)).is_some_and(|a| a.trim().is_empty());
                         if !implicit {
@@ -2238,7 +2237,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
             self.out.fmt_uses.push(tc::FmtUse { arg, trait_: fmt_trait(parsed.presentation) });
         }
-        let uses = List { start: uses_start, len: len(self.out.fmt_uses.len()) - uses_start };
+        let uses = list_span(uses_start, len(self.out.fmt_uses.len() - uses_start)?)?;
         Ok(tc::Expr::FormatArgs { args, uses })
     }
 
@@ -2247,7 +2246,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         for (i, &n) in rows.iter().enumerate() {
             if let Some(nm) = FmtArg::decode(n)?.name {
                 if self.v.name_text(nm)? == name {
-                    return Ok(Some(len(i)));
+                    return Ok(Some(len(i)?));
                 }
             }
         }
@@ -2270,22 +2269,22 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
             Pat::Struct { path, fields, rest } => {
                 let path = self.path(path, true, PathNs::Type)?;
-                let start = len(self.out.field_pats.len());
+                let list = list_span(self.out.field_pats.len(), fields.len)?;
                 for &n in self.v.rows(fields)? {
                     let f = FieldPat::decode(n)?;
                     let name = self.name(f.name)?;
                     self.out.field_pats.push(tc::FieldPat { name, pat: f.pat });
                 }
-                tc::Pat::Struct { path, fields: List { start, len: fields.len }, rest }
+                tc::Pat::Struct { path, fields: list, rest }
             }
             Pat::Record { fields, rest } => {
-                let start = len(self.out.field_pats.len());
+                let list = list_span(self.out.field_pats.len(), fields.len)?;
                 for &n in self.v.rows(fields)? {
                     let f = FieldPat::decode(n)?;
                     let name = self.name(f.name)?;
                     self.out.field_pats.push(tc::FieldPat { name, pat: f.pat });
                 }
-                tc::Pat::Record { fields: List { start, len: fields.len }, rest }
+                tc::Pat::Record { fields: list, rest }
             }
             Pat::Or { alts } => tc::Pat::Or { alts: self.pats(alts)? },
             Pat::Slice { elems, rest } => tc::Pat::Slice { elems: self.pats(elems)?, rest },
@@ -2310,17 +2309,17 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
             Pat::InferredVariant { name, kind: InferredVariantPat::Struct { fields, rest } } => {
                 let path = self.inferred_variant_path(name, PathNs::Type)?;
-                let start = len(self.out.field_pats.len());
+                let list = list_span(self.out.field_pats.len(), fields.len)?;
                 for &n in self.v.rows(fields)? {
                     let f = FieldPat::decode(n)?;
                     let field_name = self.name(f.name)?;
                     self.out.field_pats.push(tc::FieldPat { name: field_name, pat: f.pat });
                 }
-                tc::Pat::Struct { path, fields: List { start, len: fields.len }, rest }
+                tc::Pat::Struct { path, fields: list, rest }
             }
             Pat::Regex { pattern, .. } => {
                 let raw = self.v.name_text(pattern)?;
-                let (first, len) = self.asm_text_push(raw);
+                let (first, len) = self.asm_text_push(raw)?;
                 tc::Pat::Regex { first, len }
             }
         })
@@ -2772,17 +2771,17 @@ pub fn to_typeck<'a>(
         ..TypeckBody::empty(owner, edition(ed), root)
     }, alloc);
     for i in 0..view.exprs.len() {
-        out.value_mut().expr_ranges.push(range(view.site(view.expr_range(ExprId(len(i)))?)?));
+        out.value_mut().expr_ranges.push(range(view.site(view.expr_range(ExprId(len(i)?))?)?));
     }
     for i in 0..view.pats.len() {
-        out.value_mut().pat_ranges.push(range(view.site(view.pat_range(PatId(len(i)))?)?));
+        out.value_mut().pat_ranges.push(range(view.site(view.pat_range(PatId(len(i)?))?)?));
     }
     let mut slice_rest = scratch_vec::<bool>(view.pats.len());
     slice_rest.resize(view.pats.len(), false);
     for i in 0..view.pats.len() {
-        let Pat::Slice { elems, rest: Some(at) } = view.pat(PatId(len(i)))? else { continue };
+        let Pat::Slice { elems, rest: Some(at) } = view.pat(PatId(len(i)?))? else { continue };
         let Some(&id) = view.ids(elems)?.get(at as usize) else {
-            return Err(Refused::Form { what: "a slice pattern's `..` past its list", range: view.site(view.pat_range(PatId(len(i)))?)? });
+            return Err(Refused::Form { what: "a slice pattern's `..` past its list", range: view.site(view.pat_range(PatId(len(i)?))?)? });
         };
         let under = if let Pat::Bind { sub: Some(s), .. } = view.pat(PatId(id))? {
             Some(s.0 as usize)
@@ -2838,7 +2837,7 @@ pub fn to_typeck<'a>(
     // tracing's `valueset!` (2018) in a 2024 body. Ids ascend here, so the runs do.
     let body_edition = c.out.edition;
     for i in 0..view.exprs.len() {
-        let id = ExprId(len(i));
+        let id = ExprId(len(i)?);
         let mark = view.mark_of_expr(id)?;
         let ed = mark.map_or(body_edition, |m| edition(m.edition));
         push_run(&mut c.out.expr_editions, id, ed, body_edition);
@@ -2846,7 +2845,9 @@ pub fn to_typeck<'a>(
         c.out.exprs.push(e);
     }
     for &(synth_id, elems, synth_range, synth_ed) in c.synth_spread_tuples.iter() {
-        debug_assert_eq!(synth_id.ix(), c.out.exprs.len());
+        if synth_id.ix() != c.out.exprs.len() {
+            return Err(CheckError::Malformed(tc::Malformed::Expr(synth_id)).into());
+        }
         push_run(&mut c.out.expr_editions, synth_id, synth_ed, body_edition);
         c.out.exprs.push(tc::Expr::Tuple { elems });
         c.out.expr_ranges.push(synth_range);
@@ -2858,7 +2859,7 @@ pub fn to_typeck<'a>(
     // orphans is (blaze-typeck writeback.rs, `Recs::holes`).
     for i in 0..view.exprs.len() {
         if let Some(tc::Expr::Repeat { count: None, .. }) = c.out.exprs.get(i) {
-            if let Expr::Repeat { len: at, .. } = view.expr(ExprId(len(i)))? {
+            if let Expr::Repeat { len: at, .. } = view.expr(ExprId(len(i)?))? {
                 if let Some(slot) = c.out.exprs.get_mut(at.0 as usize) {
                     *slot = tc::Expr::Missing;
                 }
@@ -2873,28 +2874,28 @@ pub fn to_typeck<'a>(
     // one call's, so no id repeats.
     c.out.legacy_args.sort_unstable_by_key(|&(x, _)| x);
     for i in 0..view.pats.len() {
-        let id = PatId(len(i));
+        let id = PatId(len(i)?);
         let ed = view.mark_of_pat(id)?.map_or(body_edition, |m| edition(m.edition));
         push_run(&mut c.out.pat_editions, id, ed, body_edition);
         let p = c.pat(id)?;
         c.out.pats.push(p);
     }
     for i in 0..view.stmts.len() {
-        let s = c.stmt(StmtId(len(i)))?;
+        let s = c.stmt(StmtId(len(i)?))?;
         c.out.stmts.push(s);
     }
     c.out.closure_param_regions.sort_unstable();
     sort_regions(&mut c.out.pat_regions);
     sort_regions(&mut c.out.expr_regions);
     if !c.out.inline_fors.is_empty() {
-        wire_inline_fors(c.out);
+        wire_inline_fors(c.out)?;
     }
     if c.has_reflected_field {
         for i in 0..view.exprs.len() {
-            if matches!(view.expr(ExprId(len(i)))?, Expr::ReflectedField { .. })
+            if matches!(view.expr(ExprId(len(i)?))?, Expr::ReflectedField { .. })
                 && !matches!(c.out.exprs.get(i), Some(tc::Expr::Missing))
             {
-                let r = view.expr_range(ExprId(len(i)))?;
+                let r = view.expr_range(ExprId(len(i)?))?;
                 return c.refuse("a reflected field access `x.[f]` outside a `for const` / `inline for` loop", r);
             }
         }
@@ -3063,7 +3064,7 @@ fn fields_call(v: &ZirBodyView<'_>, iter: ExprId) -> Result<Option<TypeId>, Refu
 /// `variants::<T>()` site with `{}` (blanking the synthetic `variants::<T>()` call and callee),
 /// and blanks every unreachable expression and pattern inside `body` and `pat` to `Missing` so
 /// writeback never reports `Unreached`.
-fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
+fn wire_inline_fors(out: &mut TypeckBody) -> Result<(), Refused> using alloc: Alloc<'_> {
     enum Work {
         Expr(ExprId),
         Pat(PatId),
@@ -3075,23 +3076,23 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
         match site.kind {
             InlineForKind::Single { iter } => {
                 let site_range = out.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
-                let loop_body_id = ExprId(len(out.exprs.len()));
+                let loop_body_id = ExprId(len(out.exprs.len())?);
                 out.exprs.push(tc::Expr::Block {
                     stmts: List::EMPTY,
                     tail: None,
                     scope: ScopeId(0),
                 });
                 out.expr_ranges.push(site_range);
-                let loop_id = ExprId(len(out.exprs.len()));
+                let loop_id = ExprId(len(out.exprs.len())?);
                 out.exprs.push(tc::Expr::Loop { body: loop_body_id });
                 out.expr_ranges.push(site_range);
-                let stmt_id = StmtId(len(out.stmts.len()));
+                let stmt_id = StmtId(len(out.stmts.len())?);
                 out.stmts.push(tc::Stmt::Expr { expr: iter, semi: true });
-                let start = len(out.stmt_lists.len());
+                let stmts = list_span(out.stmt_lists.len(), 1)?;
                 out.stmt_lists.push(stmt_id);
                 if let Some(slot) = out.exprs.get_mut(site.expr.ix()) {
                     *slot = tc::Expr::Block {
-                        stmts: List { start, len: 1 },
+                        stmts,
                         tail: Some(loop_id),
                         scope: ScopeId(0),
                     };
@@ -3106,16 +3107,16 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
                         }
                     }
                 }
-                let lhs_stmt = StmtId(len(out.stmts.len()));
+                let lhs_stmt = StmtId(len(out.stmts.len())?);
                 out.stmts.push(tc::Stmt::Expr { expr: lhs, semi: true });
-                let rhs_stmt = StmtId(len(out.stmts.len()));
+                let rhs_stmt = StmtId(len(out.stmts.len())?);
                 out.stmts.push(tc::Stmt::Expr { expr: rhs, semi: true });
-                let start = len(out.stmt_lists.len());
+                let stmts = list_span(out.stmt_lists.len(), 2)?;
                 out.stmt_lists.push(lhs_stmt);
                 out.stmt_lists.push(rhs_stmt);
                 if let Some(slot) = out.exprs.get_mut(site.expr.ix()) {
                     *slot = tc::Expr::Block {
-                        stmts: List { start, len: 2 },
+                        stmts,
                         tail: None,
                         scope: ScopeId(0),
                     };
@@ -3180,10 +3181,8 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
                     }
                     tc::Expr::Become { value } => work.push(Work::Expr(value)),
                     tc::Expr::Block { stmts, tail, .. } | tc::Expr::ConstBlock { stmts, tail, .. } => {
-                        if let Some(slice) = out.stmt_lists.get(stmts.range()) {
-                            for &s in slice {
-                                work.push(Work::Stmt(s));
-                            }
+                        for &s in tc::body::slice("stmt_lists", &out.stmt_lists, stmts)? {
+                            work.push(Work::Stmt(s));
                         }
                         if let Some(t) = tail {
                             work.push(Work::Expr(t));
@@ -3202,30 +3201,24 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
                     }
                     tc::Expr::Match { scrutinee, arms } => {
                         work.push(Work::Expr(scrutinee));
-                        if let Some(slice) = out.arms.get(arms.range()) {
-                            for arm in slice {
-                                work.push(Work::Pat(arm.pat));
-                                if let Some(g) = arm.guard {
-                                    work.push(Work::Expr(g));
-                                }
-                                work.push(Work::Expr(arm.body));
+                        for arm in tc::body::slice("arms", &out.arms, arms)? {
+                            work.push(Work::Pat(arm.pat));
+                            if let Some(g) = arm.guard {
+                                work.push(Work::Expr(g));
                             }
+                            work.push(Work::Expr(arm.body));
                         }
                     }
                     tc::Expr::Call { callee, args } => {
                         work.push(Work::Expr(callee));
-                        if let Some(slice) = out.expr_lists.get(args.range()) {
-                            for &a in slice {
-                                work.push(Work::Expr(a));
-                            }
+                        for &a in tc::body::slice("expr_lists", &out.expr_lists, args)? {
+                            work.push(Work::Expr(a));
                         }
                     }
                     tc::Expr::MethodCall { receiver, args, .. } => {
                         work.push(Work::Expr(receiver));
-                        if let Some(slice) = out.expr_lists.get(args.range()) {
-                            for &a in slice {
-                                work.push(Work::Expr(a));
-                            }
+                        for &a in tc::body::slice("expr_lists", &out.expr_lists, args)? {
+                            work.push(Work::Expr(a));
                         }
                     }
                     tc::Expr::Binary { lhs, rhs, .. }
@@ -3238,10 +3231,8 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
                     tc::Expr::Tuple { elems }
                     | tc::Expr::Array { elems }
                     | tc::Expr::FormatArgs { args: elems, .. } => {
-                        if let Some(slice) = out.expr_lists.get(elems.range()) {
-                            for &x in slice {
-                                work.push(Work::Expr(x));
-                            }
+                        for &x in tc::body::slice("expr_lists", &out.expr_lists, elems)? {
+                            work.push(Work::Expr(x));
                         }
                     }
                     tc::Expr::Repeat { elem, count, .. } => {
@@ -3251,30 +3242,24 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
                         }
                     }
                     tc::Expr::Struct { fields, base, .. } | tc::Expr::Record { fields, base } => {
-                        if let Some(slice) = out.field_inits.get(fields.range()) {
-                            for fi in slice {
-                                work.push(Work::Expr(fi.expr));
-                            }
+                        for fi in tc::body::slice("field_inits", &out.field_inits, fields)? {
+                            work.push(Work::Expr(fi.expr));
                         }
                         if let Some(b) = base.expr() {
                             work.push(Work::Expr(b));
                         }
                     }
                     tc::Expr::Closure { params, body, .. } => {
-                        if let Some(slice) = out.pat_lists.get(params.range()) {
-                            for &p in slice {
-                                work.push(Work::Pat(p));
-                            }
+                        for &p in tc::body::slice("pat_lists", &out.pat_lists, params)? {
+                            work.push(Work::Pat(p));
                         }
                         work.push(Work::Expr(body));
                     }
                     tc::Expr::Asm { operands, .. } => {
-                        if let Some(slice) = out.asm_operands.get(operands.range()) {
-                            for op in slice {
-                                work.push(Work::Expr(op.expr));
-                                if let Some(o) = op.out_expr {
-                                    work.push(Work::Expr(o));
-                                }
+                        for op in tc::body::slice("asm_operands", &out.asm_operands, operands)? {
+                            work.push(Work::Expr(op.expr));
+                            if let Some(o) = op.out_expr {
+                                work.push(Work::Expr(o));
                             }
                         }
                     }
@@ -3300,17 +3285,13 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
                     | tc::Pat::TupleStruct { elems, .. }
                     | tc::Pat::Or { alts: elems }
                     | tc::Pat::Slice { elems, .. } => {
-                        if let Some(slice) = out.pat_lists.get(elems.range()) {
-                            for &p in slice {
-                                work.push(Work::Pat(p));
-                            }
+                        for &p in tc::body::slice("pat_lists", &out.pat_lists, elems)? {
+                            work.push(Work::Pat(p));
                         }
                     }
                     tc::Pat::Struct { fields, .. } | tc::Pat::Record { fields, .. } => {
-                        if let Some(slice) = out.field_pats.get(fields.range()) {
-                            for fp in slice {
-                                work.push(Work::Pat(fp.pat));
-                            }
+                        for fp in tc::body::slice("field_pats", &out.field_pats, fields)? {
+                            work.push(Work::Pat(fp.pat));
                         }
                     }
                     tc::Pat::Range { lo, hi, .. } => {
@@ -3341,6 +3322,7 @@ fn wire_inline_fors(out: &mut TypeckBody) using alloc: Alloc<'_> {
             }
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3544,6 +3526,9 @@ pub fn pattern_type(
 ) -> Result<PTy, Refused> {
     use crate::{IntTy, PNode, UintTy};
     let refuse = |what: &'static str| Refused::Form { what, range };
+    if !(1..=128).contains(&pointer_bits) {
+        return Err(refuse("a target pointer width outside 1..=128 bits"));
+    }
     let width = |i: Option<IntTy>, u: Option<UintTy>| match (i, u) {
         (Some(IntTy::I8), _) | (_, Some(UintTy::U8)) => 8,
         (Some(IntTy::I16), _) | (_, Some(UintTy::U16)) => 16,

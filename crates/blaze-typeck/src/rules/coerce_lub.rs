@@ -134,9 +134,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // Every earlier source of this site had the merged type with no adjustment of its own
         // (a `!` source keeps its `NeverToAny` and is not listed: rustc's `apply_adjustments`
         // keeps a `NeverToAny`); each now reifies to the pointer.
-        let mut cur = self.coerce_many[site as usize].first_source;
+        let mut cur = self.checked_coerce_site(site)?.first_source;
         while cur != u32::MAX {
-            let (src, next) = self.coerce_sources[cur as usize];
+            let (src, next) = self.checked_coerce_source(cur)?;
             self.adjust.push((src, ka, pa));
             cur = next;
         }
@@ -187,8 +187,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     /// The first source of site `site` that is listed (not `!`), if any.
     fn first_source(&self, site: u32) -> Option<ExprId> {
-        let head = self.coerce_many[site as usize].first_source;
-        (head != u32::MAX).then(|| self.coerce_sources[head as usize].0)
+        let head = self.coerce_many.get(site as usize)?.first_source;
+        self.coerce_sources.get(head as usize).map(|row| row.0)
     }
 
     /// Whether the `unsafe` fn pointer `gated` would unify with `other` were it safe (asked in a
@@ -223,7 +223,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let (k0, k1) = (ks[r0], ks[r1]);
         let AdjustKind::Deref { overloaded: None } = k0 else { return Ok(Earlier::Other) };
         let AdjustKind::Borrow { mutbl, raw: false, .. } = k1 else { return Ok(Earlier::Other) };
-        let own = self.ty.shallow_resolve(self.expr_ty[src.ix()]);
+        let source_ty = self.checked_expr_ty(src)?;
+        let own = self.ty.shallow_resolve(source_ty);
         Ok(if matches!(self.view(own), TyView::Ref(m, _) if m == mutbl) {
             Earlier::Reborrow(r0, r1)
         } else {
@@ -246,11 +247,11 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let reborrow_on = true;
         let mut first = None;
         let mut reborrows = false;
-        let cm = self.coerce_many[site as usize];
+        let cm = self.checked_coerce_site(site)?;
         let mut cur = cm.first_source;
         let mut expressions = 0;
         while cur != u32::MAX {
-            let (src, next) = self.coerce_sources[cur as usize];
+            let (src, next) = self.checked_coerce_source(cur)?;
             expressions += 1;
             match self.earlier_adjust(src)? {
                 Earlier::Plain => {}
@@ -291,9 +292,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(None);
         }
         let n = self.adj_scratch.len();
-        let mut cur = self.coerce_many[site as usize].first_source;
+        let mut cur = self.checked_coerce_site(site)?.first_source;
         while cur != u32::MAX {
-            let (src, next) = self.coerce_sources[cur as usize];
+            let (src, next) = self.checked_coerce_source(cur)?;
             let mut from = 0;
             if let Earlier::Reborrow(d, b) = self.earlier_adjust(src)? {
                 // The two rows are overwritten in place (the module doc says why that is sound).
@@ -335,9 +336,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             return Ok(None);
         }
         if ua < target_u {
-            let mut cur = self.coerce_many[site as usize].first_source;
+            let mut cur = self.checked_coerce_site(site)?.first_source;
             while cur != u32::MAX {
-                let (src, next) = self.coerce_sources[cur as usize];
+                let (src, next) = self.checked_coerce_source(cur)?;
                 self.adjust.push((src, AdjustKind::UniformityWiden, target_ty));
                 cur = next;
             }
