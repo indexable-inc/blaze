@@ -1,6 +1,6 @@
 //! Deterministic, self-contained synthetic Rust workspace generators for `perfladder`.
 //!
-//! Zero external crates, zero network, `edition = "2024"`, zero `unsafe`.
+//! Zero external crates, zero network, `edition = "2024"`, safe Rust.
 //! Parameterized by size `N` along four orthogonal compiler axes:
 //! - [`Stressor::Breadth`]: `N` functions across modules (lex/ZIR/Wave-0/Names/store commit).
 //! - [`Stressor::CfgBorrow`]: single hotspot with `N` diamond CFG blocks, `Drop`-origin locals,
@@ -9,11 +9,7 @@
 //! - [`Stressor::IncStore`]: `N` prior items in `seed_crate` + 1-line edit in `leaf_crate`
 //!   with scoped `-p leaf_crate` rebuild (catches bulk store retirement / scan regressions).
 
-use std::{
-    fmt::Write as _,
-    fs,
-    path::Path,
-};
+use std::{fmt::Write as _, fs, path::Path};
 
 use super::check_format;
 
@@ -142,8 +138,7 @@ fn generate_breadth(n: usize) -> GeneratedWorkspace {
     let mut files = Vec::with_capacity(num_mods + 2);
     files.push((
         "Cargo.toml".to_owned(),
-        "[package]\nname = \"bench_breadth\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
-            .to_owned(),
+        "[package]\nname = \"bench_breadth\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
     ));
 
     let mut main_rs = String::with_capacity(num_mods * 36 + 256);
@@ -165,8 +160,8 @@ fn generate_breadth(n: usize) -> GeneratedWorkspace {
         let mut src = String::with_capacity(count * 120 + 256);
         check_format(writeln!(
             src,
-            "pub struct Bag{m} {{\n    pub a: u64,\n    pub b: u64,\n}}\n\n\
-             impl Bag{m} {{\n    #[inline(never)]\n    pub fn mix(self, k: u64) -> u64 {{\n\
+            "struct Bag{m} {{\n    a: u64,\n    b: u64,\n}}\n\n\
+             impl Bag{m} {{\n    #[inline(never)]\n    fn mix(self, k: u64) -> u64 {{\n\
              \x20       self.a.wrapping_mul(31).wrapping_add(self.b ^ k)\n    }}\n}}\n"
         ));
         let start = global_idx;
@@ -176,13 +171,16 @@ fn generate_breadth(n: usize) -> GeneratedWorkspace {
             let k2 = (idx % 13) + 1;
             check_format(writeln!(
                 src,
-                "#[inline(never)]\npub fn f_{idx}(x: u64) -> u64 {{\n\
+                "#[inline(never)]\nfn f_{idx}(x: u64) -> u64 {{\n\
                  \x20   let bag = Bag{m} {{ a: x.rotate_left({k2}), b: x ^ {k1} }};\n\
                  \x20   bag.mix({idx})\n}}"
             ));
             global_idx += 1;
         }
-        check_format(writeln!(src, "\npub fn sum_mod(seed: u64) -> u64 {{\n    let mut acc = seed;"));
+        check_format(writeln!(
+            src,
+            "\npub(super) fn sum_mod(seed: u64) -> u64 {{\n    let mut acc = seed;"
+        ));
         for idx in start..global_idx {
             check_format(writeln!(src, "    acc = acc.wrapping_add(f_{idx}(acc));"));
         }
@@ -217,25 +215,39 @@ fn generate_cfg_borrow(n: usize) -> GeneratedWorkspace {
          fn cfg_borrow_hotspot(mut acc: u64) -> u64 {\n",
     );
     for k in 0..locals {
-        check_format(writeln!(main_rs, "    let mut g{k} = Guard(acc.wrapping_add({}));", k + 1));
+        let qualifier = if k <= n { "mut " } else { "" };
+        check_format(writeln!(
+            main_rs,
+            "    let {qualifier}g{k} = Guard(acc.wrapping_add({}));",
+            k + 1
+        ));
     }
+    let mut xor = String::new();
     for i in 0..n {
         let a = i % locals;
         let b = (i + 1) % locals;
         let shift = i & 31;
+        if shift == 0 {
+            main_rs.push_str("    if (acc & 1) == 0 {\n");
+        } else {
+            check_format(writeln!(main_rs, "    if ((acc >> {shift}) & 1) == 0 {{"));
+        }
+        if i != 0 {
+            xor.clear();
+            check_format(write!(xor, " ^ {i}"));
+        }
         check_format(writeln!(
             main_rs,
-            "    if ((acc >> {shift}) & 1) == 0 {{\n\
-             \x20       let ra = &mut g{a};\n\
+            "        let ra = &mut g{a};\n\
              \x20       let rb = &g{b};\n\
              \x20       let step = |v: u64| v.wrapping_add(rb.0).rotate_left(3);\n\
-             \x20       ra.0 = step(ra.0 ^ {i});\n\
+             \x20       ra.0 = step(ra.0{xor});\n\
              \x20       acc = acc.wrapping_add(ra.0);\n\
              \x20   }} else {{\n\
              \x20       let ra = &g{a};\n\
              \x20       let rb = &mut g{b};\n\
              \x20       let step = |v: u64| v.wrapping_mul(3).wrapping_add(ra.0);\n\
-             \x20       rb.0 = step(rb.0 ^ {i});\n\
+             \x20       rb.0 = step(rb.0{xor});\n\
              \x20       acc ^= rb.0;\n\
              \x20   }}"
         ));
@@ -297,10 +309,7 @@ fn generate_dag(n_crates: usize) -> GeneratedWorkspace {
         let mut lib = if deps.is_empty() {
             format!("pub fn layer(x: u64) -> u64 {{\n    let v = x.wrapping_add({});\n", k + 1)
         } else {
-            format!(
-                "pub fn layer(x: u64) -> u64 {{\n    let mut v = x.wrapping_add({});\n",
-                k + 1
-            )
+            format!("pub fn layer(x: u64) -> u64 {{\n    let mut v = x.wrapping_add({});\n", k + 1)
         };
         for &d in &deps {
             check_format(writeln!(lib, "    v = v.wrapping_add(c{d}::layer(v ^ {k}));"));
@@ -426,8 +435,8 @@ pub(super) fn apply_one_line_edit(
     generation: usize,
 ) -> Result<(), String> {
     let path = root.join(&spec.rel_path);
-    let text = fs::read_to_string(&path)
-        .map_err(|err| format!("read {}: {err}", path.display()))?;
+    let text =
+        fs::read_to_string(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
     // Allow for a full u64, semicolon and final newline even on a truncated anchor.
     let mut out = String::new();
     out.try_reserve_exact(text.len().saturating_add(22))
@@ -450,5 +459,58 @@ pub(super) fn apply_one_line_edit(
             path.display()
         ));
     }
-    super::atomic::write(&path, out.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))
+    super::atomic::write(&path, out.as_bytes())
+        .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cfg_borrow_omits_identity_operations_at_shift_wraparound() -> Result<(), String> {
+        let workspace = super::generate_cfg_borrow(33);
+        let (_, source) = workspace
+            .files
+            .iter()
+            .find(|(path, _)| path == "src/main.rs")
+            .ok_or("missing cfg-borrow source")?;
+        assert_eq!(source.matches("if (acc & 1) == 0").count(), 2);
+        assert!(source.contains("if ((acc >> 31) & 1) == 0"));
+        for guard in ["ra", "rb"] {
+            assert!(source.contains(&format!("step({guard}.0);")));
+            assert!(source.contains(&format!("step({guard}.0 ^ 32);")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn breadth_only_exposes_the_module_sum_to_main() {
+        let workspace = super::generate_breadth(32);
+        let mut modules = 0;
+        for (path, source) in workspace.files {
+            if path.starts_with("src/m") && path != "src/main.rs" {
+                modules += 1;
+                assert_eq!(source.matches("pub").count(), 1);
+                assert!(source.contains("pub(super) fn sum_mod("));
+            }
+        }
+        assert_eq!(modules, 2);
+    }
+
+    #[test]
+    fn small_cfg_borrow_only_marks_mutably_borrowed_guards_mutable() -> Result<(), String> {
+        for n in [1, 2] {
+            let workspace = super::generate_cfg_borrow(n);
+            let (_, source) = workspace
+                .files
+                .iter()
+                .find(|(path, _)| path == "src/main.rs")
+                .ok_or("missing cfg-borrow source")?;
+            for k in 0..4 {
+                let borrowed = source.contains(&format!("&mut g{k};"));
+                assert_eq!(source.contains(&format!("let mut g{k} = Guard(")), borrowed);
+                assert_eq!(source.contains(&format!("let g{k} = Guard(")), !borrowed);
+            }
+        }
+        Ok(())
+    }
 }

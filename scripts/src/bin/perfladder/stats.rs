@@ -1,6 +1,6 @@
 //! Pure `#![blaze::sans_io]` statistical & empirical algorithmic-complexity engine for `perfladder`.
 //!
-//! Zero IO, zero `unsafe`, zero ambient RNG, zero panics:
+//! No I/O, ambient RNG or panics:
 //! - [`fit_scaling`]: Theil-Sen robust median log-log slope with tie-adjusted Sen 95% CI,
 //!   MAD outlier masking, AICc/BIC model selection across `O(1)`..`O(N^3)` + power-law `O(N^α)`,
 //!   `N = 100_000` wall-time extrapolation, and `SUPER-LINEAR TRAP` detection.
@@ -15,15 +15,14 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
+use super::MAX_QUADRATIC_SAMPLES;
 use blaze_own::Int;
 use blaze_script::json::{self, Value};
-use super::MAX_QUADRATIC_SAMPLES;
 
 const Z_975: f64 = 1.959_963_984_540_054;
 const BOOTSTRAP_RESAMPLES: usize = 2_000;
 const EXTRAPOLATION_N: f64 = 100_000.0;
-const SUPERLINEAR_ALPHA_THRESHOLD: f64 = 1.35;
-const SUPERLINEAR_CI_LOW_THRESHOLD: f64 = 1.25;
+pub(super) const SUPERLINEAR_ALPHA_THRESHOLD: f64 = 1.35;
 const JZS_CAUCHY_SCALE: f64 = FRAC_1_SQRT_2;
 const BF10_STRONG_H1: f64 = 10.0;
 const BF10_STRONG_H0: f64 = 0.1;
@@ -34,6 +33,13 @@ pub(super) fn u64_to_f64(value: u64) -> f64 {
     let lo = u32::from_le_bytes([a, b, c, d]);
     let hi = u32::from_le_bytes([e, f, g, h]);
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+fn u128_to_f64(value: u128) -> f64 {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = value.to_le_bytes();
+    let lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    let hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
+    u64_to_f64(hi) * 18_446_744_073_709_551_616.0 + u64_to_f64(lo)
 }
 
 pub(super) fn count_f64(count: usize) -> f64 {
@@ -101,6 +107,24 @@ pub(super) fn interleaved_schedule(max_pairs: usize, seed: u64) -> Vec<bool> {
 // Distribution summaries & helpers
 // ---------------------------------------------------------------------------
 
+/// Return twice the median in nanoseconds and the nearest-rank p99 observation.
+/// Widen before addition to preserve half nanoseconds across the full u64 range.
+pub(super) fn exact_percentiles_ns<T: Copy>(
+    samples: &mut [T],
+    ns: impl Fn(T) -> u64,
+) -> Option<(u128, T)> {
+    samples.sort_by_key(|&sample| ns(sample));
+    let lower = samples.len().checked_sub(1)? / 2;
+    let upper = samples.len() / 2;
+    let twice_median = u128::from(ns(*samples.get(lower)?)) + u128::from(ns(*samples.get(upper)?));
+    Some((twice_median, nearest_rank_p99(samples)?))
+}
+
+pub(super) fn nearest_rank_p99<T: Copy>(sorted: &[T]) -> Option<T> {
+    // Nearest rank ceil(0.99 * n) is floor(n / 100) positions below the maximum.
+    sorted.iter().nth_back(sorted.len() / 100).copied()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SampleSummary {
     pub(super) n: usize,
@@ -148,7 +172,7 @@ pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
     };
     let p50 = percentile_sorted(&sorted, 0.50);
     let p95 = percentile_sorted(&sorted, 0.95);
-    let p99 = percentile_sorted(&sorted, 0.99);
+    let p99 = nearest_rank_p99(&sorted).unwrap_or(f64::NAN);
     let q1 = percentile_sorted(&sorted, 0.25);
     let q3 = percentile_sorted(&sorted, 0.75);
     let iqr = (q3 - q1).max(0.0);
@@ -164,17 +188,7 @@ pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
     let p95_over_p50 = if p50 > 0.0 { (p95 / p50).min(f64::MAX) } else { 1.0 };
     let bimodal_or_noisy = p95_over_p50 > 1.5 || outlier_fraction > 0.15;
 
-    SampleSummary {
-        n,
-        min,
-        p50,
-        p95,
-        p99,
-        mad,
-        outlier_fraction,
-        p95_over_p50,
-        bimodal_or_noisy,
-    }
+    SampleSummary { n, min, p50, p95, p99, mad, outlier_fraction, p95_over_p50, bimodal_or_noisy }
 }
 
 fn sorted_finite(xs: &[f64]) -> Vec<f64> {
@@ -184,7 +198,7 @@ fn sorted_finite(xs: &[f64]) -> Vec<f64> {
 }
 
 /// Convert a rank only after rounding and bounding it to an existing sample index.
-/// The upper bound is a slice index or an exact-test count (at most 400).
+/// The upper bound is a slice index, exact-test count or quadrature step limit.
 fn bounded_rank(rank: f64, max: usize) -> usize {
     if rank.is_nan() || rank < 1.0 {
         return 0;
@@ -197,11 +211,8 @@ fn bounded_rank(rank: f64, max: usize) -> usize {
     let bits = rank.to_bits();
     let exponent = (bits >> 52) - 1023;
     let significand = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
-    let whole = if exponent < 52 {
-        significand >> (52 - exponent)
-    } else {
-        significand << (exponent - 52)
-    };
+    let whole =
+        if exponent < 52 { significand >> (52 - exponent) } else { significand << (exponent - 52) };
     usize::try_from(whole).unwrap_or(max)
 }
 
@@ -294,17 +305,28 @@ impl ComplexityClass {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ModelFit {
     pub(super) class: ComplexityClass,
+    // Power laws use c0 = ln(n_ref) and c1 = T(n_ref) to avoid underflow at n = 1.
     pub(super) c0: f64,
     pub(super) c1: f64,
     pub(super) exponent: f64,
     pub(super) k_params: usize,
     pub(super) rss_log: f64,
     pub(super) r_squared: f64,
-    pub(super) aicc: f64,
+    pub(super) aicc: Option<f64>,
     pub(super) bic: f64,
 }
 
 impl ModelFit {
+    fn preferred_to(&self, other: &Self, use_aicc: bool) -> bool {
+        if use_aicc
+            && let (Some(a), Some(b)) = (self.aicc, other.aicc)
+            && (a - b).abs() > 1e-9
+        {
+            return a < b;
+        }
+        self.bic + 1e-9 < other.bic
+    }
+
     pub(super) fn predict(&self, n: f64) -> f64 {
         let n_pos = n.max(1.0);
         let raw = match self.class {
@@ -314,7 +336,9 @@ impl ModelFit {
             | ComplexityClass::NLogN
             | ComplexityClass::Quadratic
             | ComplexityClass::Cubic => self.c0 + self.c1 * self.class.basis(n_pos),
-            ComplexityClass::PowerLaw => (self.c1.ln() + self.exponent * n_pos.ln()).exp(),
+            ComplexityClass::PowerLaw => {
+                (self.c1.ln() + self.exponent * (n_pos.ln() - self.c0)).exp()
+            }
         };
         finite_or(raw.max(0.0), 1e18).min(1e18)
     }
@@ -328,7 +352,7 @@ impl ModelFit {
             ("k_params", json::of(&self.k_params)),
             ("rss_log", json::of(&finite_or(self.rss_log, 0.0))),
             ("r_squared", json::of(&finite_or(self.r_squared, 0.0))),
-            ("aicc", json::of(&finite_or(self.aicc, 0.0))),
+            ("aicc", json::of(&self.aicc)),
             ("bic", json::of(&finite_or(self.bic, 0.0))),
         ])
     }
@@ -343,7 +367,7 @@ pub(super) struct ScalingReport {
     pub(super) alpha_ci_high: f64,
     pub(super) best_class: ComplexityClass,
     pub(super) best_r_squared: f64,
-    pub(super) best_aicc: f64,
+    pub(super) best_aicc: Option<f64>,
     pub(super) best_bic: f64,
     pub(super) extrapolated_100k_ms: f64,
     pub(super) superlinear_trap: bool,
@@ -357,10 +381,7 @@ impl ScalingReport {
     }
 
     pub(super) fn snapshot(&self) -> Value {
-        let warning = self
-            .residual_warning
-            .as_deref()
-            .map_or(Value::Null, json::text);
+        let warning = self.residual_warning.as_deref().map_or(Value::Null, json::text);
         json::object([
             ("n_points", json::of(&self.n_points)),
             ("outlier_count", json::of(&self.outlier_count)),
@@ -369,7 +390,7 @@ impl ScalingReport {
             ("alpha_ci_high", json::of(&finite_or(self.alpha_ci_high, 0.0))),
             ("best_class", json::text(self.best_class.label())),
             ("best_r_squared", json::of(&finite_or(self.best_r_squared, 0.0))),
-            ("best_aicc", json::of(&finite_or(self.best_aicc, 0.0))),
+            ("best_aicc", json::of(&self.best_aicc)),
             ("best_bic", json::of(&finite_or(self.best_bic, 0.0))),
             ("extrapolated_100k_ms", json::of(&finite_or(self.extrapolated_100k_ms, 0.0))),
             ("superlinear_trap", json::of(&self.superlinear_trap)),
@@ -411,7 +432,8 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
         let tail = remaining.as_slice();
         let tied = tail.partition_point(|&(x, _)| x - x_i <= 1e-12);
         let distinct = tail.get(tied..).ok_or("fit_scaling: invalid tie boundary")?;
-        slopes.try_reserve(distinct.len())
+        slopes
+            .try_reserve(distinct.len())
             .map_err(|err| format!("fit_scaling: cannot allocate slope pairs: {err}"))?;
         for &(x_j, y_j) in distinct {
             slopes.push((y_j - y_i) / (x_j - x_i));
@@ -442,17 +464,13 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     let &alpha_ci_high = slopes.get(hi_idx).ok_or("fit_scaling: invalid upper rank")?;
 
     // 2. Robust residual MAD outlier filter so 10% GC/OS spikes do not poison AICc/BIC.
-    let mut intercepts: Vec<f64> = log2_pts
-        .iter()
-        .map(|&(lx, ly)| ly - alpha_theil_sen * lx)
-        .collect();
+    let mut intercepts: Vec<f64> =
+        log2_pts.iter().map(|&(lx, ly)| ly - alpha_theil_sen * lx).collect();
     intercepts.sort_by(f64::total_cmp);
     let b_hat = median_sorted(&intercepts);
 
-    let residuals: Vec<f64> = log2_pts
-        .iter()
-        .map(|&(lx, ly)| ly - (b_hat + alpha_theil_sen * lx))
-        .collect();
+    let residuals: Vec<f64> =
+        log2_pts.iter().map(|&(lx, ly)| ly - (b_hat + alpha_theil_sen * lx)).collect();
     let mut sorted_res = residuals.clone();
     sorted_res.sort_by(f64::total_cmp);
     let med_res = median_sorted(&sorted_res);
@@ -479,7 +497,9 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     let mut candidates = Vec::with_capacity(ComplexityClass::ALL.len());
     for class in ComplexityClass::ALL {
         let fit = fit_candidate_class(class, fit_pts);
-        if !fit.c0.is_finite() || !fit.c1.is_finite() || !fit.rss_log.is_finite()
+        if !fit.c0.is_finite()
+            || !fit.c1.is_finite()
+            || !fit.rss_log.is_finite()
             || (class != ComplexityClass::Constant && fit.c1 <= 0.0)
         {
             return Err(format!("fit_scaling: {} model outside numeric range", class.label()));
@@ -487,11 +507,11 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
         candidates.push(fit);
     }
 
+    // Rank the entire set on one scale, even when only the larger models lack AICc.
+    let use_aicc = candidates.iter().all(|fit| fit.aicc.is_some());
     let (mut best, rest) = candidates.split_first().ok_or("fit_scaling: no candidate models")?;
     for cand in rest {
-        let better_aicc = cand.aicc + 1e-9 < best.aicc;
-        let tie_better_bic = (cand.aicc - best.aicc).abs() <= 1e-9 && cand.bic + 1e-9 < best.bic;
-        if better_aicc || tie_better_bic {
+        if cand.preferred_to(best, use_aicc) {
             best = cand;
         }
     }
@@ -500,8 +520,7 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     let best_aicc = best.aicc;
     let best_bic = best.bic;
     let extrapolated_100k_ms = best.predict(EXTRAPOLATION_N);
-    let superlinear_trap = alpha_theil_sen > SUPERLINEAR_ALPHA_THRESHOLD
-        && alpha_ci_low > SUPERLINEAR_CI_LOW_THRESHOLD;
+    let superlinear_trap = alpha_theil_sen > SUPERLINEAR_ALPHA_THRESHOLD;
 
     let mut warnings: Vec<String> = Vec::new();
     if outlier_count > 0 {
@@ -513,10 +532,12 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     if best_r_squared < 0.90 {
         warnings.push(format!("weak log-space fit R^2={best_r_squared:.3}"));
     }
-    if !superlinear_trap && matches!(best_class, ComplexityClass::Quadratic | ComplexityClass::Cubic)
+    if !superlinear_trap
+        && matches!(best_class, ComplexityClass::Quadratic | ComplexityClass::Cubic)
     {
+        let criterion = if use_aicc { "AICc" } else { "BIC" };
         warnings.push(format!(
-            "AICc favors {} (fixed startup overhead may mask small-N slope alpha={alpha_theil_sen:.2})",
+            "{criterion} favors {} (fixed startup overhead may mask small-N slope alpha={alpha_theil_sen:.2})",
             best_class.label()
         ));
     }
@@ -612,12 +633,11 @@ fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit
                 sxy += dx * (y - mean_y);
             }
             let alpha = if sxx > 1e-15 { sxy / sxx } else { 0.0 };
-            let ln_c1 = mean_y - alpha * mean_x;
             let rss: f64 = log_n
                 .iter()
                 .zip(&log_y)
                 .map(|(&x, &y)| {
-                    let err = y - (ln_c1 + alpha * x);
+                    let err = y - (mean_y + alpha * (x - mean_x));
                     err * err
                 })
                 .sum();
@@ -625,8 +645,8 @@ fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit
             let r2 = r_squared_from(rss, tss);
             ModelFit {
                 class,
-                c0: 0.0,
-                c1: ln_c1.exp(),
+                c0: mean_x,
+                c1: mean_y.exp(),
                 exponent: alpha,
                 k_params: 3,
                 rss_log: rss,
@@ -682,7 +702,7 @@ fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit
                 bic: aff_bic,
             };
 
-            if aff_fit.aicc + 1e-9 < pure_fit.aicc { aff_fit } else { pure_fit }
+            if aff_fit.preferred_to(&pure_fit, aff_aicc.is_some()) { aff_fit } else { pure_fit }
         }
     }
 }
@@ -749,32 +769,35 @@ fn optimize_lambda(basis: &[f64], log_y: &[f64], lo_pos: f64, hi_pos: f64) -> (f
     (best_lam, c1, rss)
 }
 
-fn info_criteria(m: usize, k: usize, rss: f64) -> (f64, f64) {
+fn info_criteria(m: usize, k: usize, rss: f64) -> (Option<f64>, f64) {
     let m_f = count_f64(m.max(1));
     let k_f = count_f64(k);
     let sigma2 = (rss / m_f).max(1e-12);
     let ll_term = m_f * sigma2.ln();
     let aic = ll_term + 2.0 * k_f;
-    let aicc = if m > k + 1 {
-        aic + (2.0 * k_f * (k_f + 1.0)) / (m_f - k_f - 1.0)
-    } else {
-        aic + 2.0 * k_f * (k_f + 1.0)
-    };
+    let aicc =
+        if m > k + 1 { Some(aic + (2.0 * k_f * (k_f + 1.0)) / (m_f - k_f - 1.0)) } else { None };
     let bic = ll_term + k_f * m_f.ln();
     (aicc, bic)
 }
 
 fn r_squared_from(rss: f64, tss: f64) -> f64 {
-    if tss <= 1e-15 {
-        if rss <= 1e-12 { 1.0 } else { 0.0 }
-    } else {
-        (1.0 - rss / tss).clamp(-1.0, 1.0)
-    }
+    if tss <= 1e-15 { if rss <= 1e-12 { 1.0 } else { 0.0 } } else { (1.0 - rss / tss).min(1.0) }
 }
 
 // ---------------------------------------------------------------------------
 // 2. Empirical Amdahl Law & Core-Scaling Fitter (`fit_amdahl`)
 // ---------------------------------------------------------------------------
+
+/// Single-run estimate using observed concurrency as effective speedup.
+pub(super) fn estimate_amdahl_serial_fraction(avg_cores: f64, effective_cores: u32) -> Option<f64> {
+    if effective_cores <= 1 || avg_cores <= 0.0 || !avg_cores.is_finite() {
+        return None;
+    }
+    let p = f64::from(effective_cores);
+    let s_eff = avg_cores.clamp(1.0, p);
+    Some(((1.0 / s_eff - 1.0 / p) / (1.0 - 1.0 / p)).clamp(0.0, 1.0))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct CorePoint {
@@ -802,9 +825,7 @@ impl AmdahlReport {
     }
 
     pub(super) fn snapshot(&self) -> Value {
-        let ceiling = self
-            .amdahl_ceiling
-            .map_or(Value::Null, |v| json::of(&finite_or(v, 0.0)));
+        let ceiling = self.amdahl_ceiling.map_or(Value::Null, |v| json::of(&finite_or(v, 0.0)));
         json::object([
             ("n_points", json::of(&self.n_points)),
             ("max_cores", json::of(&self.max_cores)),
@@ -948,6 +969,42 @@ pub(super) struct AbPair {
     pub(super) order_ab: bool,
     pub(super) baseline_ms: f64,
     pub(super) candidate_ms: f64,
+    exact_ns: Option<(u64, u64)>,
+}
+
+impl AbPair {
+    pub(super) fn from_ns(
+        pair_index: usize,
+        order_ab: bool,
+        baseline_ns: u64,
+        candidate_ns: u64,
+    ) -> Self {
+        Self {
+            pair_index,
+            order_ab,
+            baseline_ms: u64_to_f64(baseline_ns) / 1_000_000.0,
+            candidate_ms: u64_to_f64(candidate_ns) / 1_000_000.0,
+            exact_ns: Some((baseline_ns, candidate_ns)),
+        }
+    }
+
+    pub(super) fn from_ms(
+        pair_index: usize,
+        order_ab: bool,
+        baseline_ms: f64,
+        candidate_ms: f64,
+    ) -> Self {
+        Self { pair_index, order_ab, baseline_ms, candidate_ms, exact_ns: None }
+    }
+
+    fn log_delta(&self) -> f64 {
+        let (a, b) = match self.exact_ns {
+            Some((a, b)) => (u64_to_f64(a), u64_to_f64(b)),
+            None => (self.baseline_ms, self.candidate_ms),
+        };
+        let quotient = a / b;
+        if quotient.is_normal() { quotient.ln() } else { a.ln() - b.ln() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1004,10 +1061,29 @@ impl AbReport {
     }
 }
 
-pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Result<AbReport, String> {
-    if pairs.is_empty() {
+pub(super) fn compare_ab(
+    pairs: &[AbPair],
+    min_pairs: usize,
+    seed: u64,
+) -> Result<AbReport, String> {
+    let Some((first, rest)) = pairs.split_first() else {
         return Err("compare_ab requires at least 1 pair".to_owned());
-    }
+    };
+    // Conversion to f64 can round even exact nanoseconds above 2^53.
+    let common_delta = first
+        .exact_ns
+        .filter(|&(a, b)| {
+            a > 0
+                && b > 0
+                && rest.iter().all(|p| {
+                    p.exact_ns.is_some_and(|(x, y)| {
+                        x > 0
+                            && y > 0
+                            && u128::from(x) * u128::from(b) == u128::from(a) * u128::from(y)
+                    })
+                })
+        })
+        .map(|_| first.log_delta());
     let mut a_vals = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
     let mut b_vals = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
     let mut deltas = Vec::with_capacity(pairs.len().min(MAX_QUADRATIC_SAMPLES));
@@ -1020,32 +1096,51 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
         }
         a_vals.push(p.baseline_ms);
         b_vals.push(p.candidate_ms);
-        deltas.push(p.baseline_ms.ln() - p.candidate_ms.ln());
+        deltas.push(common_delta.unwrap_or_else(|| p.log_delta()));
     }
 
     let baseline = summarize_samples(&a_vals);
     let candidate = summarize_samples(&b_vals);
     // All bootstrap and leave-one-out samples have at most this many Walsh averages.
     let n = deltas.len();
-    let capacity = n.checked_add(1).and_then(|next| n.checked_mul(next))
-        .ok_or_else(|| format!("compare_ab: Walsh pair count overflow for {n} samples"))? / 2;
+    let capacity = n
+        .checked_add(1)
+        .and_then(|next| n.checked_mul(next))
+        .ok_or_else(|| format!("compare_ab: Walsh pair count overflow for {n} samples"))?
+        / 2;
     let mut walsh = Vec::new();
-    walsh.try_reserve_exact(capacity)
+    walsh
+        .try_reserve_exact(capacity)
         .map_err(|err| format!("compare_ab: cannot allocate Walsh averages: {err}"))?;
     let hl_delta = walsh_median(&deltas, &mut walsh);
     let speedup_hl = hl_delta.exp();
     let (ci_lo_delta, ci_hi_delta) = bca_bootstrap_ci(&deltas, hl_delta, seed, &mut walsh)?;
     let speedup_ci_low = ci_lo_delta.exp();
     let speedup_ci_high = ci_hi_delta.exp();
-    if [speedup_hl, speedup_ci_low, speedup_ci_high]
-        .iter()
-        .any(|&x| !x.is_finite() || x <= 0.0)
-    {
+    if [speedup_hl, speedup_ci_low, speedup_ci_high].iter().any(|&x| !x.is_finite() || x <= 0.0) {
         return Err("compare_ab: speedup or confidence limits outside numeric range".to_owned());
     }
     let mann_whitney_p = mann_whitney_u_p_value(&a_vals, &b_vals);
     let wilcoxon_p = wilcoxon_signed_rank_p_value(&deltas);
-    let bf10 = jzs_paired_bf10(&deltas);
+    let bf10 = if common_delta.is_some() {
+        1.0
+    } else if let Some((a0, b0)) = first.exact_ns
+        && pairs.iter().all(|p| p.exact_ns.is_some_and(|(a, b)| a > 0 && b > 0))
+    {
+        // Subtract before rounding: distinct raw ratios can have identical f64 logs.
+        // Wilcoxon was the last consumer of the uncentered deltas.
+        let delta0 = first.log_delta();
+        for (delta, (a, b)) in deltas.iter_mut().zip(pairs.iter().filter_map(|p| p.exact_ns)) {
+            let lhs = u128::from(a) * u128::from(b0);
+            let rhs = u128::from(a0) * u128::from(b);
+            let magnitude = u128_to_f64(lhs.abs_diff(rhs)) / u128_to_f64(rhs);
+            let eps = if lhs >= rhs { magnitude } else { -magnitude };
+            *delta = if eps > -1.0 && eps.is_finite() { eps.ln_1p() } else { *delta - delta0 };
+        }
+        jzs_centered_bf10(delta0, deltas.iter().copied())
+    } else {
+        jzs_paired_bf10(&deltas)
+    };
 
     let min_req = min_pairs.max(2);
     let decision = if pairs.len() >= min_req && speedup_ci_low > 1.0 && bf10 > BF10_STRONG_H1 {
@@ -1271,12 +1366,8 @@ fn binomial_f64(n: usize, k: usize) -> f64 {
 /// Two-sided paired Wilcoxon signed-rank p-value (exact DP for `m <= 20` without ties,
 /// normal approximation otherwise).
 fn wilcoxon_signed_rank_p_value(deltas: &[f64]) -> f64 {
-    let mut non_zero: Vec<(f64, bool)> = deltas
-        .iter()
-        .copied()
-        .filter(|d| d.abs() > 1e-12)
-        .map(|d| (d.abs(), d > 0.0))
-        .collect();
+    let mut non_zero: Vec<(f64, bool)> =
+        deltas.iter().copied().filter(|d| d.abs() > 1e-12).map(|d| (d.abs(), d > 0.0)).collect();
     let m = non_zero.len();
     if m == 0 {
         return 1.0;
@@ -1316,53 +1407,65 @@ fn wilcoxon_signed_rank_p_value(deltas: &[f64]) -> f64 {
 /// (Cauchy prior scale `r = sqrt(2)/2`), evaluated via composite Simpson quadrature
 /// in log-sum-exp space so large `|t|` never overflows.
 fn jzs_paired_bf10(deltas: &[f64]) -> f64 {
-    let n = deltas.len();
-    if n < 2 {
+    let Some(&first) = deltas.first() else {
+        return 1.0;
+    };
+    jzs_centered_bf10(first, deltas.iter().map(|&d| d - first))
+}
+
+fn jzs_centered_bf10(delta0: f64, residuals: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
+    if residuals.len() < 2 {
         return 1.0;
     }
-    let n_f = count_f64(n);
+    let n_f = count_f64(residuals.len());
     let nu = n_f - 1.0;
-    let mean = deltas.iter().sum::<f64>() / n_f;
-    let var = deltas
-        .iter()
-        .map(|&d| {
-            let diff = d - mean;
+    let mean_res = residuals.clone().sum::<f64>() / n_f;
+    let mean = delta0 + mean_res;
+    let var = residuals
+        .map(|d| {
+            let diff = d - mean_res;
             diff * diff
         })
         .sum::<f64>()
         / nu;
     let sd = var.sqrt();
-    let t_stat = if sd <= 1e-12 {
-        if mean.abs() <= 1e-12 { 0.0 } else { 1e6 }
-    } else {
-        mean / (sd / n_f.sqrt())
-    };
-    let t2 = t_stat * t_stat;
+    if sd == 0.0 || !sd.is_finite() {
+        // An undefined t-statistic supplies no evidence for either hypothesis.
+        return 1.0;
+    }
+    let t_stat = (mean / sd) * n_f.sqrt();
+    // Write the likelihood ratio as (1 + ng / (1 + (1 + ng) * nu/t²))^(n/2).
+    // Keep both nested sums in log space so neither t² nor ng needs to fit in f64.
+    let log_abs_t = t_stat.abs().ln();
+    let log_nu_over_t2 = nu.ln() - 2.0 * log_abs_t;
     let r2 = JZS_CAUCHY_SCALE * JZS_CAUCHY_SCALE;
-    let log_denom = -0.5 * (nu + 1.0) * (1.0 + t2 / nu).ln();
+    let log_nr2 = (n_f * r2).ln();
 
-    // Substitute u = r / sqrt(g) on u in (0, 10] with 128 Simpson intervals (129 nodes).
-    let steps = 128_usize;
-    let u_max = 10.0_f64;
-    let h = u_max / count_f64(steps);
-    let mut log_terms = Vec::with_capacity(steps);
+    // Resolve the mass near zero at large |t| with u = r / sqrt(g) = exp(z).
+    // The Jacobian du = exp(z) dz contributes z to the log integrand.
+    let z_min = (-log_abs_t - 30.0).clamp(-700.0, -30.0);
+    let z_max = 2.5_f64;
+    // Each pair of Simpson panels spans at most 0.25 over a width of at most 702.5.
+    let steps = 2 * bounded_rank(((z_max - z_min) / 0.25).ceil(), 2810).max(128);
+    let h = (z_max - z_min) / count_f64(steps);
+    let mut log_terms = Vec::with_capacity(steps + 1);
     let mut max_log = f64::NEG_INFINITY;
 
-    for i in 1..=steps {
-        let u = count_f64(i) * h;
-        let w = if i == steps {
+    for i in 0..=steps {
+        let z = z_min + count_f64(i) * h;
+        let w = if i == 0 || i == steps {
             1.0
         } else if i & 1 != 0 {
             4.0
         } else {
             2.0
         };
-        let ng = n_f * r2 / (u * u);
-        let one_plus_ng = 1.0 + ng;
-        let log_f = -0.5 * one_plus_ng.ln()
-            - 0.5 * (nu + 1.0) * (1.0 + t2 / (one_plus_ng * nu)).ln()
-            - 0.5 * u * u;
-        let log_term = (w * h / 3.0).ln() + (log_f - log_denom);
+        let log_ng = log_nr2 - 2.0 * z;
+        let log_one_plus_ng = softplus(log_ng);
+        let log_denom = softplus(log_one_plus_ng + log_nu_over_t2);
+        let log_ratio = 0.5 * n_f * softplus(log_ng - log_denom);
+        let log_f = -0.5 * log_one_plus_ng + log_ratio - 0.5 * (2.0 * z).exp() + z;
+        let log_term = (w * h / 3.0).ln() + log_f;
         if log_term > max_log {
             max_log = log_term;
         }
@@ -1372,6 +1475,17 @@ fn jzs_paired_bf10(deltas: &[f64]) -> f64 {
     let sum_exp: f64 = log_terms.iter().map(|&lt| (lt - max_log).exp()).sum();
     let log_bf = 0.5 * (2.0 / PI).ln() + max_log + sum_exp.max(1e-300).ln();
     log_bf.clamp(-300.0, 300.0).exp()
+}
+
+/// ln(1 + exp(x)) without overflow or cancellation in the tails.
+fn softplus(x: f64) -> f64 {
+    if x > 40.0 {
+        x
+    } else if x < -40.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1581,7 +1695,11 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
             }
             Err(err) => (false, err),
         };
-        cases.push(SelftestCase { name: "scaling_quadratic_trap_with_outlier", passed: ok, detail });
+        cases.push(SelftestCase {
+            name: "scaling_quadratic_trap_with_outlier",
+            passed: ok,
+            detail,
+        });
     }
 
     // 4. O(N^3) with 10% outlier spike -> must recover alpha in [2.95, 3.05] & SUPER-LINEAR TRAP.
@@ -1681,7 +1799,7 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
                 step += 1;
                 (a, b)
             };
-            pairs.push(AbPair { pair_index: idx, order_ab, baseline_ms: a_ms, candidate_ms: b_ms });
+            pairs.push(AbPair::from_ms(idx, order_ab, a_ms, b_ms));
             naive_a_sum += 135.0 * (1.0 + drift_per_run * count_f64(idx));
             naive_b_sum += 100.0 * (1.0 + drift_per_run * count_f64(idx + schedule.len()));
         }
@@ -1725,7 +1843,7 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
             let a_ms = 100.0 * drift * (1.0 + eps);
             let b_ms = 100.0 * drift * (1.0 - eps);
             step += 2;
-            pairs.push(AbPair { pair_index: idx, order_ab, baseline_ms: a_ms, candidate_ms: b_ms });
+            pairs.push(AbPair::from_ms(idx, order_ab, a_ms, b_ms));
         }
         let res = compare_ab(&pairs, 3, 42);
         let (ok, detail) = match res {
@@ -1773,7 +1891,194 @@ pub(super) fn run_stats_selftest() -> Vec<SelftestCase> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_rank, u64_to_f64};
+    use super::{
+        AbPair, ComplexityClass, ScalingPoint, StopDecision, bounded_rank, compare_ab,
+        exact_percentiles_ns, fit_scaling, info_criteria, jzs_paired_bf10, summarize_samples,
+        u64_to_f64,
+    };
+
+    #[test]
+    fn p99_uses_the_nearest_observed_rank() {
+        assert_eq!(summarize_samples(&[10.0, 10.0, 100.0]).p99, 100.0);
+        let samples = (1..=100).map(f64::from).collect::<Vec<_>>();
+        assert_eq!(summarize_samples(&samples).p99, 99.0);
+        let mut nanos = (1..=100).rev().collect::<Vec<_>>();
+        assert_eq!(exact_percentiles_ns(&mut nanos, |ns| ns), Some((101, 99)));
+        assert_eq!(
+            exact_percentiles_ns(&mut [u64::MAX], |ns| ns),
+            Some((2 * u128::from(u64::MAX), u64::MAX))
+        );
+        assert_eq!(exact_percentiles_ns(&mut [], |ns| ns), None);
+    }
+
+    #[test]
+    fn nearly_identical_positive_log_ratios_resolve_the_jzs_tail() {
+        let bf10 = jzs_paired_bf10(&[0.299999, 0.300001]);
+        assert!((10.419..=10.420).contains(&bf10), "BF10 = {bf10}");
+    }
+
+    #[test]
+    fn extreme_t_resolves_the_three_pair_jzs_asymptote() {
+        let [a, b, c] = [1.5, 1.5, 1.500000000000002].map(f64::ln);
+        let bf10 = jzs_paired_bf10(&[a, b, c]);
+        // For n=3, scaling u by sqrt(3*r²*nu)/|t| leaves the limiting integral
+        // of x/(1+x²)^(3/2) over [0, infinity), which equals one.
+        let abs_t = (a + b + c) / (c - a);
+        let expected = (1.5 / std::f64::consts::PI).sqrt() * abs_t;
+        assert!(bf10.is_finite() && (bf10 / expected - 1.0).abs() < 0.02, "{bf10} vs {expected}");
+    }
+
+    #[test]
+    fn distinct_raw_ratios_that_round_to_the_same_float_stop_faster() -> Result<(), String> {
+        let pairs = [
+            AbPair::from_ns(0, true, 1_500_000_001, 1_000_000_000),
+            AbPair::from_ns(1, false, 1_500_000_004, 1_000_000_002),
+            AbPair::from_ns(2, true, 1_500_000_007, 1_000_000_004),
+        ];
+        let report = compare_ab(&pairs, 3, 42)?;
+        assert!(report.bf10.is_finite() && report.bf10 > 10.0, "BF10 = {}", report.bf10);
+        assert_eq!(report.decision, StopDecision::StopFaster);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_nanosecond_pairs_retain_small_log_ratio_variance() -> Result<(), String> {
+        let pairs = [(0, 1_333_333, 1_000_000), (1, 1_333_337, 1_000_003)].map(
+            |(pair_index, baseline_ns, candidate_ns)| {
+                AbPair::from_ns(pair_index, pair_index == 0, baseline_ns, candidate_ns)
+            },
+        );
+        let report = compare_ab(&pairs, 2, 42)?;
+        assert!(report.bf10.is_finite() && report.bf10 > 1.0, "BF10 = {}", report.bf10);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_three_to_two_speedups_are_inconclusive() -> Result<(), String> {
+        let pairs = [
+            AbPair::from_ns(0, true, 3_000_000, 2_000_000),
+            AbPair::from_ns(1, false, 300_000, 200_000),
+            AbPair::from_ns(2, true, 6_000_000, 4_000_000),
+        ];
+        let report = compare_ab(&pairs, 3, 42)?;
+        assert_eq!(report.bf10, 1.0);
+        assert_eq!(report.decision, StopDecision::Continue);
+
+        // Scaling by 2^53 + 1 defeats even a direct f64 nanosecond quotient.
+        let scale = (1_u64 << 53) + 1;
+        let mut extended = pairs.to_vec();
+        extended.push(AbPair::from_ns(3, false, 3 * scale, 2 * scale));
+        let report = compare_ab(&extended, 3, 42)?;
+        assert_eq!(report.bf10, 1.0);
+        assert_eq!(report.decision, StopDecision::Continue);
+        Ok(())
+    }
+
+    #[test]
+    fn equal_speedups_at_different_scales_are_inconclusive() -> Result<(), String> {
+        let pairs = [(0, 2.0, 1.0), (1, 8.0, 4.0), (2, 10.0, 5.0)].map(
+            |(pair_index, baseline_ms, candidate_ms)| {
+                AbPair::from_ms(pair_index, pair_index.is_multiple_of(2), baseline_ms, candidate_ms)
+            },
+        );
+        let report = compare_ab(&pairs, 3, 42)?;
+        assert!(report.speedup_hl > 1.0);
+        assert_eq!(report.bf10, 1.0);
+        assert_eq!(report.decision, StopDecision::Continue);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_variance_is_inconclusive() -> Result<(), String> {
+        assert_eq!(jzs_paired_bf10(&[0.3, 0.3]), 1.0);
+        assert_eq!(jzs_paired_bf10(&[0.1; 3]), 1.0);
+        let pairs = [0, 1]
+            .map(|pair_index| AbPair::from_ms(pair_index, pair_index == 0, 0.3_f64.exp(), 1.0));
+        let report = compare_ab(&pairs, 2, 42)?;
+        assert_eq!(report.bf10, 1.0);
+        assert_eq!(report.decision, StopDecision::Continue);
+        Ok(())
+    }
+
+    #[test]
+    fn poor_linear_fit_reports_r_squared_below_negative_one() -> Result<(), String> {
+        let points = [(2.0, 1.002), (4.0, 1.001), (8.0, 1.000)]
+            .map(|(n, wall_ms)| ScalingPoint { n, wall_ms });
+        let report = fit_scaling(&points)?;
+        let linear = report
+            .candidates
+            .iter()
+            .find(|fit| fit.class == ComplexityClass::Linear)
+            .ok_or("missing linear model")?;
+        assert!(linear.r_squared.is_finite() && linear.r_squared < -1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn small_samples_rank_by_bic_and_serialize_undefined_aicc_as_null() -> Result<(), String> {
+        assert_eq!(info_criteria(3, 3, 1.0).0, None);
+        assert_eq!(info_criteria(4, 3, 1.0).0, None);
+        assert!(info_criteria(5, 3, 1.0).0.is_some());
+
+        let points = [2.0, 4.0, 8.0, 16.0].map(|n| ScalingPoint { n, wall_ms: 10.0 + n });
+        let three = fit_scaling(points.first_chunk::<3>().ok_or("missing three points")?)?;
+        assert!(three.candidates.iter().all(|fit| fit.aicc.is_none()));
+        assert!(three.candidates.iter().all(|fit| fit.bic >= three.best_bic));
+
+        let report = fit_scaling(&points)?;
+        assert_eq!(report.outlier_count, 0);
+        assert!(report.candidates.iter().any(|fit| fit.aicc.is_some()));
+        assert!(report.candidates.iter().all(|fit| fit.bic >= report.best_bic));
+        assert_eq!(report.best_class, ComplexityClass::Linear);
+        assert_eq!(report.best_aicc, None);
+        assert!(report.snapshot().get("best_aicc").is_some_and(|v| v.is_null()));
+        let linear = report
+            .candidates
+            .iter()
+            .find(|fit| fit.class == ComplexityClass::Linear)
+            .ok_or("missing linear model")?;
+        assert_eq!(linear.k_params, 3);
+        assert!(linear.snapshot().get("aicc").is_some_and(|v| v.is_null()));
+        Ok(())
+    }
+
+    #[test]
+    fn steep_power_law_stays_centered_on_observed_sizes() -> Result<(), String> {
+        let points = [
+            ScalingPoint { n: 1000.0, wall_ms: 1.0 },
+            ScalingPoint { n: 1001.0, wall_ms: 2.0 },
+            ScalingPoint { n: 1002.0, wall_ms: 4.0 },
+        ];
+        let report = fit_scaling(&points)?;
+        let fit = report
+            .candidates
+            .iter()
+            .find(|fit| fit.class == ComplexityClass::PowerLaw)
+            .ok_or("missing power-law model")?;
+        assert!(fit.c1.is_finite() && fit.c1 > 0.0);
+        assert!((fit.c1 - 2.0).abs() < 1e-12);
+        for point in points {
+            let predicted = fit.predict(point.n);
+            assert!(
+                (predicted / point.wall_ms - 1.0).abs() < 1e-3,
+                "{point:?} predicted {predicted}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn superlinear_slope_trips_even_with_linear_lower_bound() -> Result<(), String> {
+        let report = fit_scaling(&[
+            ScalingPoint { n: 2.0, wall_ms: 1.0 },
+            ScalingPoint { n: 4.0, wall_ms: 2.0 },
+            ScalingPoint { n: 8.0, wall_ms: 8.0 },
+        ])?;
+        assert_eq!(report.alpha_ci_low, 1.0);
+        assert_eq!(report.alpha_theil_sen, 1.5);
+        assert!(report.superlinear_trap);
+        Ok(())
+    }
 
     #[test]
     fn counters_round_once_and_ranks_truncate_within_bounds() {
