@@ -82,6 +82,24 @@ struct MbType {
     int32_t dyn_trait_idx;  /* >= 0 for MB_TY_DYN_TRAIT */
 };
 
+/* Reserve both the type tags and their escapes. Neither a function
+ * signature nor an unsized slice can start with the "named" component. */
+static inline void mb_mangle_named_prefix(MbStrBuf *sb, MbStr name) {
+    if (name.ptr == NULL) { return; }
+    if (name.len >= 6u && memcmp(name.ptr, "fnptr_", 6u) == 0) {
+        mb_strbuf_push_cstr(sb, "fnptr_named_");
+    } else if (name.len >= 8u && memcmp(name.ptr, "unsized_", 8u) == 0) {
+        mb_strbuf_push_cstr(sb, "unsized_named_");
+    }
+}
+
+/* [T] and &[T] share an AST kind, but generic pointers to them have
+ * different layouts. Keep the existing slice_ ABI for borrowed slices. */
+static inline const char *mb_slice_mangle_prefix(const MbType *ty) {
+    if (ty->kind == MB_TY_SLICE && ty->is_unsized_slice) { return "unsized_slice_"; }
+    return ty->is_mut ? "mutslice_" : "slice_";
+}
+
 typedef struct MbPathRef {
     MbStr *segs;
     size_t seg_count;
@@ -610,6 +628,8 @@ typedef enum MbRtMethodKind {
     MB_RT_FLOAT_TO_BITS,
     MB_RT_FLOAT_FROM_BITS,
     MB_RT_UNWRAP_OR_DEFAULT,
+    MB_RT_SLICE_DEFAULT,
+    MB_RT_ARRAY_DEFAULT,
     MB_RT_INT_NEXT_POW2,
     MB_RT_ITER_RPOSITION,
     MB_RT_SLICE_SPLIT_FIRST_CHUNK,
@@ -705,6 +725,7 @@ typedef enum MbRtMethodKind {
     MB_RT_PTR_WRITE_BYTES,
     MB_RT_PTR_DROP_IN_PLACE,
     MB_RT_PTR_EQ,
+    MB_RT_PTR_ADDR_EQ,
     MB_RT_SLICE_FROM_RAW_PARTS,
     MB_RT_SLICE_FROM_REF,
     MB_RT_INT_WRAPPING_SHL,
@@ -1110,6 +1131,7 @@ struct MbExpr {
     bool is_compound_assign; /* Trait assignment call: capture the receiver place before RHS. */
     bool receiver_is_ptr;
     bool projection_moves; /* A value read of this source projection moves its referent. */
+    bool clear_moved_place; /* Consumed local or direct field chain, safe to zero after transfer. */
     bool projection_reborrow_mut; /* The containing place permits exclusive access. */
     bool is_slice_len;
     bool is_array_index;

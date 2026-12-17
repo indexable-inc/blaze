@@ -76,13 +76,7 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             mb_strbuf_push_cstr(sb, prim_mangle_name(ty->prim));
             return;
         case MB_TY_NAMED:
-            /* Preserve the Stage-1 signature spelling. The first signature
-             * part cannot be "named" (primitive, reference, length or ret).
-             * Escape even user names that already start with fnptr_named_. */
-            if (ty->name.ptr != NULL && ty->name.len >= 6u &&
-                memcmp(ty->name.ptr, "fnptr_", 6u) == 0) {
-                mb_strbuf_push_cstr(sb, "fnptr_named_");
-            }
+            mb_mangle_named_prefix(sb, ty->name);
             mb_strbuf_push_str(sb, ty->name);
             for (i = 0u; i < ty->type_arg_count; i += 1u) {
                 mb_strbuf_push_cstr(sb, "__");
@@ -102,7 +96,7 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             return;
         case MB_TY_REF:
             if (ty->inner != NULL && ty->inner->kind == MB_TY_SLICE && ty->inner->is_unsized_slice) {
-                mb_strbuf_push_cstr(sb, ty->is_mut ? "mutslice_" : "slice_");
+                mb_strbuf_push_cstr(sb, mb_slice_mangle_prefix(ty));
                 mb_mangle_type_into(sb, ty->inner->inner);
                 return;
             }
@@ -114,7 +108,7 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             mb_mangle_type_into(sb, ty->inner);
             return;
         case MB_TY_SLICE:
-            mb_strbuf_push_cstr(sb, ty->is_mut ? "mutslice_" : "slice_");
+            mb_strbuf_push_cstr(sb, mb_slice_mangle_prefix(ty));
             mb_mangle_type_into(sb, ty->inner);
             return;
         case MB_TY_ARRAY:

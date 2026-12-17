@@ -38,10 +38,25 @@ failure stops the check. This skips the workspace graph and Stage-1 build.
 Use `test-ladder` for external crates and expected stdout, and `test-host`
 for host and exit-code fixtures.
 
+Before `stage1-blaze-bootstrap`, quickly check emitted C99 and ownership of argv strings after iteration.
+Run `make -C tools/mblaze test-stage0-case CASE=93_emit_c99_stage1 OUT=/tmp/mblaze-fast`
+then `make -C tools/mblaze test-host OUT=/tmp/mblaze-fast`.
+
+On macOS, `LEAKS=1` also runs each fixture under `leaks --atExit` and fails
+if any allocation leaks. When sanitizers are enabled, the target builds a
+separate unsanitized `-O0` executable for this check.
+
+```sh
+make -C tools/mblaze test-stage0-case OUT=/tmp/mblaze LEAKS=1 \
+  CASE="93_emit_c99_stage1 borrow_drop"
+```
+
 Use Make's job slots to compile the C sources in parallel. Give concurrent builds
 different `OUT` paths so each uses its own object directory. Make tracks source
 and header changes. Changing `CC`, `CFLAGS` or `SANFLAGS` updates
 `$OUT.obj/flags.stamp` and rebuilds all parallel objects.
+With the same `OUT` and flags, `test-diag` and `test-ladder` reuse the
+`mblaze-parallel` build. Pass `-j` to either test target for a cold build.
 
 ```sh
 make -C tools/mblaze -j4 mblaze-parallel CC=clang SANFLAGS= OUT=/tmp/mblaze-fast
@@ -191,6 +206,8 @@ sh tools/mblaze/tests/test_parallel.sh /tmp/mblaze-fast /tmp/mblaze-fast-bootstr
 
 Run `make -j2 -C tools/mblaze test-host CC=clang OUT=/tmp/mblaze` against a built
 compiler to check native exit statuses, path operations, file reads and map lookups.
+On macOS, add `LEAKS=1` to compile the host fixtures without sanitizers and run
+`65_host` under `leaks --atExit`, including the argument vector and file buffers.
 The host fixture also calls the bootstrap executable writer on a hard link to its
 running image, checks for a fresh inode, and runs the replacement. Rebuild
 `mblaze` after editing its host prelude before running this check.

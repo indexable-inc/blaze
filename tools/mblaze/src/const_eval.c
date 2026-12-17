@@ -8291,6 +8291,7 @@ void mb_const_mangle_type_into(MbConstEnv *env, MbStrBuf *sb, const MbType *ty) 
                     return;
                 }
             }
+            mb_mangle_named_prefix(sb, ty->name);
             mangle_ident_sanitized(sb, ty->name);
             for (i = 0u; i < ty->type_arg_count; i += 1u) {
                 mb_strbuf_push_cstr(sb, "__");
@@ -8299,6 +8300,11 @@ void mb_const_mangle_type_into(MbConstEnv *env, MbStrBuf *sb, const MbType *ty) 
             return;
         }
         case MB_TY_REF:
+            if (ty->inner != NULL && ty->inner->kind == MB_TY_SLICE && ty->inner->is_unsized_slice) {
+                mb_strbuf_push_cstr(sb, mb_slice_mangle_prefix(ty));
+                mb_const_mangle_type_into(env, sb, ty->inner->inner);
+                return;
+            }
             if (ty->inner != NULL && ty->inner->kind == MB_TY_PRIM && ty->inner->prim == MB_PRIM_STR) {
                 mb_strbuf_push_cstr(sb, "str");
                 return;
@@ -8311,7 +8317,7 @@ void mb_const_mangle_type_into(MbConstEnv *env, MbStrBuf *sb, const MbType *ty) 
             mb_const_mangle_type_into(env, sb, ty->inner);
             return;
         case MB_TY_SLICE:
-            mb_strbuf_push_cstr(sb, ty->is_mut ? "mutslice_" : "slice_");
+            mb_strbuf_push_cstr(sb, mb_slice_mangle_prefix(ty));
             mb_const_mangle_type_into(env, sb, ty->inner);
             return;
         case MB_TY_ARRAY: {

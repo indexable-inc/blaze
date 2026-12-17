@@ -303,8 +303,22 @@ impl<T> Scratch<T> {
     fn push(&mut self, value: T) { self.0.push(value); }
 }
 
+fn guarded_words() -> Result<(), u8> {
+    let chunks = [[0u8, 0, 0, 53]];
+    let buffer = with alloc = 0u8 { Buffer::try_with_capacity(chunks.len()) };
+    let buffer = buffer.map_err(|_| 1u8)?;
+    let mut out = protect(buffer, 0);
+    for chunk in chunks {
+        out.push(u32::from_be_bytes(chunk));
+    }
+    assert_eq!(out.0.first(), 53u32);
+    Ok(())
+}
+
 fn fallible_scratch() {
-    // LIR hex_words shadows its Result before passing the owner into a guard.
+    assert!(guarded_words().is_ok());
+
+    // Destructuring a Result can also shadow the original binding.
     let buffer = with alloc = 0u8 { Buffer::try_with_capacity(1) };
     let Ok(buffer) = buffer else { panic!("allocation") };
     let mut words = protect(buffer, 0);

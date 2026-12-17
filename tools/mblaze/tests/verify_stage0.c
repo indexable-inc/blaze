@@ -435,6 +435,12 @@ static const Stage0Case CASES[] = {
         "",
         0
     },
+    {
+        "93_emit_c99_stage1",
+        "tests/93_emit_c99_stage1.rs",
+        "",
+        0
+    },
     { "nonzero_add", "tests/nonzero_add.rs", "", 0 },
     { "ascii_mut", "tests/ascii_mut.rs", "", 0 },
     { "opaque_early", "tests/opaque_early.rs", "", 0 },
