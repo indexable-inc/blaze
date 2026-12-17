@@ -6,7 +6,8 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_own::{DefaultIn, String, Vec};
+use blaze_own::{DefaultIn, String};
+use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
 
 use crate::wire::{self, Out, float, float_opt, names, or_default, record, tag, unknown_tag, value_or_null};
@@ -39,7 +40,7 @@ pub enum Body<A: Allocator> {
     /// The models the agent offers, each with the efforts it takes, in its own order: its own list (claude's
     /// `list_models` control request, codex's `model/list`), asked for as it starts. What the composer's pickers list
     /// and what a [`Body::Choice`] is checked against.
-    Models { models: Vec<ModelChoice<A>, A> },
+    Models { models: OwnedVec<ModelChoice<A>, A> },
     /// The person chose the model (a [`ModelChoice::id`]) and/or the effort the turns from here on run with (written by
     /// the daemon as it asks the agent for it, before the agent's `session` event confirms it). A resume starts the agent
     /// with the latest of each. Each left out when None.
@@ -49,10 +50,10 @@ pub enum Body<A: Allocator> {
     /// How much of the person's plan with the agent's maker is used, as the agent last said (claude's
     /// `rate_limit_event`, codex's `account/rateLimits/updated`): each of the plan's windows (the five-hour one, the
     /// weekly one). The account's, not the chat's: every chat of the agent's kind shares it.
-    Plan { windows: Vec<PlanWindow<A>, A> },
+    Plan { windows: OwnedVec<PlanWindow<A>, A> },
     /// The person's message (written by the daemon as it sends it): its words and the pictures sent with it (absolute
     /// paths of PNG or JPEG files, a pasted picture's as the app saved it; left out when none).
-    User { text: String<A>, images: Vec<String<A>, A> },
+    User { text: String<A>, images: OwnedVec<String<A>, A> },
     /// A turn started (true) or ended (false).
     Busy { busy: bool },
     /// A block began streaming (partial).
@@ -101,14 +102,14 @@ pub struct ContextUse<A: Allocator> {
     /// What the context holds, part by part, each the agent's own count or harness's named estimate (the meter's
     /// popover; harness/src/chat/context.rs). Empty when nothing split it, and in a log from before parts existed
     /// (left out when empty).
-    pub parts: Vec<ContextPart<A>, A>,
+    pub parts: OwnedVec<ContextPart<A>, A>,
 }
 
 impl<A: Allocator> ContextUse<A> {
     /// `used` of `window`, with no split and no parts (what the NDJSON of before schema 1 said).
     #[must_use]
     pub fn new_in(used: u64, window: u64, alloc: A) -> Self {
-        Self { used, window, last: None, parts: Vec::new_in(alloc) }
+        Self { used, window, last: None, parts: OwnedVec::new_in(alloc) }
     }
 }
 
@@ -213,7 +214,7 @@ pub struct ModelChoice<A: Allocator> {
     /// The agent's line about it.
     pub about: String<A>,
     /// The reasoning efforts it takes, lowest first; none when it takes no effort.
-    pub efforts: Vec<String<A>, A>,
+    pub efforts: OwnedVec<String<A>, A>,
     /// The effort it runs with when none is chosen, when the agent says (left out when None).
     pub effort: Option<String<A>>,
 }
@@ -247,7 +248,7 @@ impl<A: Allocator + Clone> DefaultIn<A> for ModelChoice<A> {
             model: String::new_in(alloc.clone()),
             name: String::new_in(alloc.clone()),
             about: String::new_in(alloc.clone()),
-            efforts: Vec::new_in(alloc),
+            efforts: OwnedVec::new_in(alloc),
             effort: None,
         })
     }
@@ -264,7 +265,7 @@ pub struct Detail<A: Allocator> {
     /// Left out when None.
     pub ms: Option<u64>,
     pub code: String<A>,
-    pub effects: Vec<Effect<A>, A>,
+    pub effects: OwnedVec<Effect<A>, A>,
     /// Steps past the kernel's cap, not kept.
     pub effects_dropped: u64,
     /// The cell's value as the app shows it (shown.ts), or null.
@@ -283,7 +284,7 @@ impl<A: Allocator + Clone> DefaultIn<A> for Detail<A> {
             status: String::new_in(alloc.clone()),
             ms: None,
             code: String::new_in(alloc.clone()),
-            effects: Vec::new_in(alloc.clone()),
+            effects: OwnedVec::new_in(alloc.clone()),
             effects_dropped: 0,
             value: Value::Null,
             ui: Value::Null,
@@ -333,8 +334,10 @@ impl<A: Allocator + Clone> DefaultIn<A> for Effect<A> {
 impl<A: Allocator + Clone> Event<A> {
     /// This event as its [`crate::frame::T_EVENT`] frame's bytes in `alloc`: what a chat attach sends and its log holds.
     /// Replace an oversized event with a bounded error at the same timestamp so later records remain readable.
-    #[must_use]
-    pub fn frame<B: Allocator + Clone>(&self, alloc: B) -> Vec<u8, B> {
+    ///
+    /// # Errors
+    /// The frame buffer could not be allocated or its header was rejected.
+    pub fn frame<B: Allocator + Clone>(&self, alloc: B) -> Result<crate::frame::Bytes<B>, crate::frame::FrameError> {
         let mut payload = crate::cbor::encode(self, alloc.clone());
         if payload.len() > crate::frame::MAX_FRAME {
             let text = text_in(alloc.clone(), |out| {
@@ -410,10 +413,10 @@ impl<A: Allocator + Clone> Event<A> {
             },
             "models" => {
                 let list = o.list("models");
-                let mut models = Vec::with_capacity_in(list.len().min(wire::INITIAL_ENTRIES), a());
+                let mut models = OwnedVec::with_capacity_in(list.len().min(wire::INITIAL_ENTRIES), a());
                 for m in list {
                     let m = Old::of(m);
-                    let mut efforts = Vec::new_in(a());
+                    let mut efforts = OwnedVec::new_in(a());
                     for e in m.list("efforts").iter().filter_map(Value::as_str) {
                         efforts.push(wire::text(e, a()));
                     }
@@ -431,7 +434,7 @@ impl<A: Allocator + Clone> Event<A> {
             "choice" => Body::Choice { model: maybe("model"), effort: maybe("effort") },
             // The NDJSON of before schema 1 had no split and no parts.
             "context" => Body::Context(ContextUse::new_in(o.u64("used").unwrap_or(0), o.u64("window").unwrap_or(0), a())),
-            "user" => Body::User { text: s("text"), images: Vec::new_in(a()) },
+            "user" => Body::User { text: s("text"), images: OwnedVec::new_in(a()) },
             "busy" => Body::Busy { busy: o.bool("busy") },
             "block_start" => Body::BlockStart { block: block(), kind: kind() },
             "delta" => Body::Delta { block: block(), text: s("text") },
@@ -488,8 +491,8 @@ impl<A: Allocator + Clone> Effect<A> {
         }
     }
 
-    fn list_from_json<B: Allocator>(list: &[Value<B>], alloc: A) -> Vec<Self, A> {
-        let mut out = Vec::with_capacity_in(list.len().min(wire::INITIAL_ENTRIES), alloc.clone());
+    fn list_from_json<B: Allocator>(list: &[Value<B>], alloc: A) -> OwnedVec<Self, A> {
+        let mut out = OwnedVec::with_capacity_in(list.len().min(wire::INITIAL_ENTRIES), alloc.clone());
         for e in list {
             out.push(Self::from_json(e, alloc.clone()));
         }

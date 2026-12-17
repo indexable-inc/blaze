@@ -14,10 +14,10 @@ pub use harness_proto::{cbor::encode, opt_text, text, texts};
 pub type H = SharedAlloc<'static>;
 /// Text in [`H`].
 pub type Str = blaze_own::String<H>;
-/// The owned list required by `blaze_data::Value::List` and protocol records.
-pub type List<T> = blaze_own::Vec<T, H>;
+/// Protocol records own their lists across thread handoffs.
+pub type List<T> = harness_proto::OwnedVec<T, H>;
 /// The wire encoder's output in [`H`].
-pub type Bytes = List<u8>;
+pub type Bytes = harness_proto::frame::Bytes<H>;
 
 pub type Up = harness_proto::msg::Up<H>;
 pub type Down = harness_proto::msg::Down<H>;

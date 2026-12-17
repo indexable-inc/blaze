@@ -9,9 +9,11 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_own::{AllocFailure, Erased, String, Vec};
+use blaze_own::{AllocFailure, Erased, String};
 use blaze_sys::Errno;
-use blaze_text::{Put, Show, Writes};
+use blaze_text::{Put, PutDisplay, Show, Writes};
+use bstd::safety::key_runs;
+use harness_proto::OwnedVec;
 use harness_proto::event::Event;
 
 use crate::Scratch;
@@ -148,7 +150,7 @@ pub struct Source<A: Allocator> {
 /// A transcript read: its session, its events, and the text search indexes.
 pub struct Parsed<A: Allocator> {
     pub session: Session<A>,
-    pub events: Vec<Event<A>, A>,
+    pub events: OwnedVec<Event<A>, A>,
     pub text: String<A>,
 }
 
@@ -303,6 +305,8 @@ pub struct SourceError<A: Allocator> {
 
 /// Why a source failed.
 pub enum SourceWhy<A: Allocator> {
+    /// Growing the discovered source list.
+    Catalogue(AllocFailure),
     /// Listing the directory.
     List(Os),
     /// Its kind, length or modification time.
@@ -354,6 +358,7 @@ impl<A: Allocator> Show for SourceError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let path = self.path.as_str();
         match &self.why {
+            SourceWhy::Catalogue(error) => _ = out.str("listing chat source ").str(path).str(": ").put_display(error),
             SourceWhy::List(os) => _ = out.str("chat discovery ").str(path).str(": ").show(os),
             SourceWhy::Stat(os) => _ = out.str("chat source ").str(path).str(": ").show(os),
             SourceWhy::Open(os) => _ = out.str("chat source ").str(path).str(": ").show(os),
@@ -413,6 +418,9 @@ impl<A: Allocator> core::fmt::Debug for SourceError<A> {
 
 impl<A: Allocator> core::error::Error for SourceError<A> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let SourceWhy::Catalogue(error) = &self.why {
+            return Some(error);
+        }
         if let SourceWhy::BeforeEpoch(error) = &self.why {
             return Some(error);
         }
@@ -445,9 +453,10 @@ fn modified<A: Allocator + Copy>(m: &std::fs::Metadata, path: &str, alloc: A) ->
 /// Discover only transcript files. Symlinks are not traversed; credentials are never opened.
 ///
 /// # Errors
-/// A directory that cannot be listed (a missing root is none), a name that is not UTF-8, a tree past the limits.
-pub fn discover<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Vec<Source<A>, A>, SourceError<A>> {
-    let mut out = Vec::new_in(alloc); // the worker's source catalogue, bounded by MAX_FILES
+/// A directory that cannot be listed (a missing root is none), a name that is not UTF-8,
+/// a tree past the limits, or a catalogue that cannot grow.
+pub fn discover<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<OwnedVec<Source<A>, A>, SourceError<A>> {
+    let mut out = OwnedVec::new_in(alloc); // the worker's source catalogue, bounded by MAX_FILES
     for (root, under, provider) in [
         (&roots.claude, "projects", Provider::Claude),
         (&roots.codex, "sessions", Provider::Codex),
@@ -459,7 +468,16 @@ pub fn discover<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Vec<S
         walk(&root, provider, 0, &mut out, alloc)?;
     }
     out.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-    out.dedup_by(|a, b| a.path == b.path);
+    // Overlapping roots can name the same transcript. Keep the first stamp in each run.
+    let mut kept = 0;
+    let mut read = 0;
+    while let Some(run) = out.get(read..).and_then(|rest| key_runs(rest, |s| s.path.as_str()).next()) {
+        let first = read;
+        read += run.len();
+        out.swap(kept, first);
+        kept += 1;
+    }
+    out.truncate(kept);
     Ok(out)
 }
 
@@ -468,7 +486,7 @@ fn object_number(name: &str) -> Option<u64> {
     name.strip_prefix('s')?.parse().ok()
 }
 
-fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: &mut Vec<Source<A>, A>, alloc: A) -> Result<(), SourceError<A>> {
+fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: &mut OwnedVec<Source<A>, A>, alloc: A) -> Result<(), SourceError<A>> {
     use std::os::unix::ffi::OsStrExt;
     let entries = match std::fs::read_dir(root) {
         Ok(e) => e,
@@ -513,7 +531,8 @@ fn walk<A: Allocator + Copy>(root: &str, provider: Provider, depth: usize, out: 
         let meta = entry.metadata().map_err(|e| fail(&path, SourceWhy::Stat(Os::of(&e)), alloc))?;
         let harness_id = if provider == Provider::Harness { object_number(file_name(root)) } else { None };
         let modified_ms = modified(&meta, &path, alloc)?;
-        out.push(Source { path, provider, modified_ms, len: meta.len(), harness_id });
+        out.try_push(Source { path, provider, modified_ms, len: meta.len(), harness_id })
+            .map_err(|refused| SourceError { path: refused.value.path, why: SourceWhy::Catalogue(refused.why) })?;
     }
     Ok(())
 }

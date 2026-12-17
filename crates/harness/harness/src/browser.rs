@@ -122,11 +122,13 @@ fn browser_dir(home: &Path, a: H) -> PathBuf {
 fn reply(pid: u32, a: H) -> Result<Reply> {
     let home = paths::home();
     let dir = harness_proto::browser::dir(host_path(&home), a);
-    let mut sock = Str::from_utf8(dir).map_err(|e| {
+    let dir = core::str::from_utf8(&dir).map_err(|e| {
         err!("harness browser: the state directory under HARNESS_HOME {} is not UTF-8 ({e}), so a reply cannot name its socket", home.display())
     })?;
-    sock.push('/');
-    sock.push_str(harness_proto::browser::SOCK);
+    let mut sock = Str::try_with_capacity_in(dir.len() + 1 + harness_proto::browser::SOCK.len(), a)?;
+    sock.try_push_str(dir)?;
+    sock.try_push('/')?;
+    sock.try_push_str(harness_proto::browser::SOCK)?;
     Ok(Reply::Browser { pid, sock, service: harness_proto::browser::service_name(host_path(&home), a) })
 }
 

@@ -35,11 +35,14 @@ pub fn filter<'a>(chunk: &[u8], term: &mut harness_vt::Term, alloc: Alloc<'a>) -
                 let seg = chunk.get(start..i).unwrap_or_default();
                 term.feed(seg);
                 with alloc = alloc { filtered.out.try_extend_from_slice(seg) }?;
-                let r = term.query(q);
-                // No kitty keyboard protocol: clients send legacy keys, so apps must fall back (after the DA1 reply).
-                if q != b"\x1b[?u" {
-                    with alloc = alloc { filtered.replies.try_extend_from_slice(&r) }?;
-                }
+                term.query(q, |reply| {
+                    // Clients send legacy keys. Suppress the kitty keyboard reply.
+                    if q == b"\x1b[?u" {
+                        Ok(())
+                    } else {
+                        with alloc = alloc { filtered.replies.try_extend_from_slice(reply) }
+                    }
+                })?;
                 i += q.len();
                 start = i;
                 continue;

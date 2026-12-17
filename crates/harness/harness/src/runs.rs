@@ -549,7 +549,11 @@ fn start(
             Ok(Err(e)) => eprintln!("capture run {id2} stderr: {e}"),
             Err(_) => {
                 capture.abort();
-                let _ = capture.await;
+                if let Err(e) = capture.await {
+                    if !e.is_cancelled() {
+                        eprintln!("capture run {id2} stderr during cancellation: {e}");
+                    }
+                }
             }
         }
         use std::os::unix::process::ExitStatusExt;
@@ -573,13 +577,16 @@ fn start(
         }
         store().live.lock().remove(&id2);
         let id3 = id2.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
             index(&id3, a);
             archive::compact_bg(id3);
         })
-        .await;
+        .await
+        {
+            eprintln!("index and compact run {id2}: {e}");
+        }
         crate::daemon::changed();
-        let _ = tx.send(true);
+        tx.send_replace(true);
     });
     Ok(value!(in a; { "id": id, "pid": pid }))
 }
@@ -1011,14 +1018,14 @@ async fn wait(id: &str, timeout_ms: Option<u64>, a: H) -> Result<Value> {
     if let Some(l) = live {
         let mut done = l.done.clone();
         let fut = done.wait_for(|d| *d);
-        match timeout_ms {
-            Some(t) => {
-                let _ = tokio::time::timeout(Duration::from_millis(t), fut).await;
-            }
-            None => {
-                let _ = fut.await;
-            }
-        }
+        let completed = match timeout_ms {
+            Some(t) => match tokio::time::timeout(Duration::from_millis(t), fut).await {
+                Ok(completed) => completed,
+                Err(_) => return status(id, false, a),
+            },
+            None => fut.await,
+        };
+        drop(completed.with_context(|| format!("waiting for run {id} to finish"))?);
     }
     status(id, false, a)
 }

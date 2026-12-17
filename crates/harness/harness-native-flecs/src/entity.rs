@@ -371,8 +371,14 @@ impl<'a> EntityView<'a> {
         // Snapshot the path while the world is borrowed. A caller's
         // Put implementation can rename or delete entities while writing.
         let core = self.core.borrow();
-        let mut path = blaze_own::String::new_in(core.alloc);
-        core.entity_path_into(self.id, &mut path);
+        let alloc = core.alloc;
+        let path = with alloc = alloc {
+            blaze_text::frame_text_in(|out| {
+                core.entity_path_into(self.id, out);
+                out
+            })
+        };
+        let path = blaze_own::LinearGuard::new(path, |s| blaze_own::DropWith::drop_with(s, alloc));
         drop(core);
         out.put_str(path.as_str());
     }

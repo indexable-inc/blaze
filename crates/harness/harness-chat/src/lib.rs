@@ -26,8 +26,11 @@ pub mod group;
 use core::alloc::{Allocator, AllocatorClone};
 
 use blaze_data::Value;
-use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, DropWith, Erased, String, Vec, VecDeque, cap, replace_linear};
-use blaze_text::{Put, Show, Writes, text_in};
+use blaze_own::{AllocFailure, Arc, BTreeMap, DefaultIn, String, VecDeque};
+use harness_proto::OwnedVec;
+use blaze_text::{Put, Show, Writes};
+#[cfg(test)]
+use blaze_text::text_in;
 use harness_proto::cbor;
 use harness_proto::event::{self as ev, Body, Event, Kind};
 use harness_proto::frame::{self, FrameError};
@@ -36,7 +39,7 @@ use harness_proto::frame::{self, FrameError};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item<A: Allocator> {
     /// What the person sent: their words and the pictures with them (absolute paths).
-    User { text: String<A>, images: Vec<String<A>, A> },
+    User { text: String<A>, images: OwnedVec<String<A>, A> },
     /// The agent's words (markdown), streaming until `done`.
     Text { block: String<A>, text: String<A>, done: bool },
     /// The agent's reasoning, streaming until `done`.
@@ -69,7 +72,7 @@ pub struct Detail<A: Allocator> {
     pub status: String<A>,
     pub ms: Option<u64>,
     pub code: String<A>,
-    pub effects: Vec<Effect<A>, A>,
+    pub effects: OwnedVec<Effect<A>, A>,
     /// Steps past the kernel's cap, not kept.
     pub dropped: u64,
     pub value: Arc<Value<A>, A>,
@@ -139,7 +142,7 @@ impl<A: Allocator + Copy> DefaultIn<A> for Detail<A> {
             status: String::new_in(alloc),
             ms: None,
             code: String::new_in(alloc),
-            effects: Vec::new_in(alloc),
+            effects: OwnedVec::new_in(alloc),
             dropped: 0,
             value: Arc::try_new_in(Value::Null, alloc).map_err(|r| r.why)?,
             ui: Arc::try_new_in(Value::Null, alloc).map_err(|r| r.why)?,
@@ -168,7 +171,7 @@ impl<A: Allocator + Copy> DefaultIn<A> for Effect<A> {
 impl<A: Allocator + Copy> Detail<A> {
     /// The event's detail copied into `alloc`, its values shared from here on.
     fn of<B: Allocator>(d: &ev::Detail<B>, alloc: A) -> Self {
-        let mut effects = Vec::with_capacity_in(d.effects.len().min(256), alloc);
+        let mut effects = OwnedVec::with_capacity_in(d.effects.len().min(256), alloc);
         effects.extend(d.effects.iter().map(|e| Effect {
             kind: e.kind.clone_in(alloc),
             doing: e.doing.clone_in(alloc),
@@ -196,7 +199,7 @@ impl<A: Allocator + Copy> Detail<A> {
 
 /// A session's transcript and what the status line shows, all of it in one allocator.
 pub struct Transcript<A: Allocator> {
-    pub items: Vec<Item<A>, A>,
+    pub items: OwnedVec<Item<A>, A>,
     /// A turn is in flight.
     pub busy: bool,
     /// When the turn in flight began, and when its newest item (a block, a call, a message) began (ms since the epoch,
@@ -211,7 +214,7 @@ pub struct Transcript<A: Allocator> {
     /// log never said (a chat recorded before `session` events carried it).
     pub session_id: String<A>,
     /// The models the agent offers (its latest `models` event); empty when it never listed them.
-    pub models: Vec<ev::ModelChoice<A>, A>,
+    pub models: OwnedVec<ev::ModelChoice<A>, A>,
     /// The person's latest choice of model (a [`ev::ModelChoice::id`]) and of effort (`choice` events); empty when they
     /// never chose. What a resume starts the agent with.
     pub chosen_model: String<A>,
@@ -222,7 +225,7 @@ pub struct Transcript<A: Allocator> {
     /// How much of the person's plan is used, window by window, as the agent last said in this chat (its latest `plan`
     /// event), and when it said it (the event's stamp, ms since the epoch): the account's, so the app shows the latest of
     /// any chat of the same agent kind. Empty before it said.
-    pub plan: Vec<ev::PlanWindow<A>, A>,
+    pub plan: OwnedVec<ev::PlanWindow<A>, A>,
     pub plan_at: u64,
     /// What the conversation has cost so far (the sum of its turns' `cost_usd`); None while no turn said.
     pub cost_usd: Option<f64>,
@@ -241,31 +244,7 @@ pub struct Transcript<A: Allocator> {
     /// The item each block id is, for its deltas and its final form.
     at: BTreeMap<String<A>, usize, A>,
     /// Bytes of a frame not finished yet.
-    buf: FrameBuffer<A>,
-}
-
-// Keep cleanup on the buffer so callers can still move public fields out of a transcript.
-struct FrameBuffer<A: Allocator> {
-    bytes: cap::Vec<u8>,
-    alloc: A,
-}
-
-impl<A: Allocator> FrameBuffer<A> {
-    fn new(alloc: A) -> Self {
-        Self { bytes: cap::Vec::new(), alloc }
-    }
-
-    fn append(&mut self, part: &[u8]) {
-        let storage = Erased::new(&self.alloc);
-        with alloc = storage.handle() { self.bytes.extend_from_slice(part); }
-    }
-}
-
-impl<A: Allocator> Drop for FrameBuffer<A> {
-    fn drop(&mut self) {
-        let storage = Erased::new(&self.alloc);
-        replace_linear(&mut self.bytes, cap::Vec::new()).drop_with(storage.handle());
-    }
+    buf: frame::Bytes<A>,
 }
 
 /// Two transcripts are equal when they hold the same conversation: the redraw counter, a part frame not finished yet and
@@ -334,8 +313,8 @@ fn set<A: Allocator>(to: &mut String<A>, text: &str) {
 #[must_use]
 pub struct Fed<A: Allocator> {
     /// Each event frame that is not an event (why, as harness-proto's decoder says), in order; each was skipped.
-    pub skipped: Vec<cbor::Error<A>, A>,
-    /// The header that was refused, when one was: the rest of the bytes it came with were dropped.
+    pub skipped: OwnedVec<cbor::Error<A>, A>,
+    /// A refused header or allocation. The remaining bytes in this feed were dropped.
     pub dropped: Option<FrameError>,
 }
 
@@ -363,7 +342,7 @@ impl<A: Allocator + Copy> Transcript<A> {
     #[must_use]
     pub fn new_in(alloc: A) -> Self {
         Self {
-            items: Vec::new_in(alloc),
+            items: OwnedVec::new_in(alloc),
             busy: false,
             turn_since: None,
             step_since: None,
@@ -371,11 +350,11 @@ impl<A: Allocator + Copy> Transcript<A> {
             model: String::new_in(alloc),
             effort: String::new_in(alloc),
             session_id: String::new_in(alloc),
-            models: Vec::new_in(alloc),
+            models: OwnedVec::new_in(alloc),
             chosen_model: String::new_in(alloc),
             chosen_effort: String::new_in(alloc),
             context: None,
-            plan: Vec::new_in(alloc),
+            plan: OwnedVec::new_in(alloc),
             plan_at: 0,
             cost_usd: None,
             title: String::new_in(alloc),
@@ -384,14 +363,14 @@ impl<A: Allocator + Copy> Transcript<A> {
             started: BTreeMap::new_in(alloc),
             queued: VecDeque::new_in(alloc),
             at: BTreeMap::new_in(alloc),
-            buf: FrameBuffer::new(alloc),
+            buf: frame::Bytes::new_in(alloc),
         }
     }
 
     /// What it holds its state in.
     #[must_use]
     pub fn allocator(&self) -> A {
-        self.buf.alloc
+        *self.buf.allocator()
     }
 
     /// Whether item `n` is a message of the person's the agent has not taken yet ([`Transcript::queued`]).
@@ -427,43 +406,57 @@ impl<A: Allocator + Copy> Transcript<A> {
 
     /// Bytes of a chat attach stream: its whole event frames are applied, a part frame waits for the rest. A frame that
     /// is not an event (a schema bug, never a torn write: the socket carries whole frames) is skipped, and a header this
-    /// schema refuses drops the rest of the bytes it came with; both come back in the [`Fed`] for the driver to say.
+    /// schema refuses or a frame buffer that cannot grow drops the remaining bytes. [`Fed`] reports both.
     pub fn feed(&mut self, mut bytes: &[u8]) -> Fed<A> {
-        let mut fed = Fed { skipped: Vec::new_in(self.allocator()), dropped: None };
+        let mut fed = Fed { skipped: OwnedVec::new_in(self.allocator()), dropped: None };
         while !bytes.is_empty() {
             // Validate the header before copying payload bytes. An attach may replay many frames in one slice.
-            if self.buf.bytes.len() < frame::HEAD {
-                let take = (frame::HEAD - self.buf.bytes.len()).min(bytes.len());
+            if self.buf.len() < frame::HEAD {
+                let take = (frame::HEAD - self.buf.len()).min(bytes.len());
                 let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
-                self.buf.append(part);
+                if let Err(error) = self.buf.try_extend_from_slice(part) {
+                    fed.dropped = Some(FrameError::Allocation(error));
+                    self.buf.clear();
+                    break;
+                }
                 bytes = rest;
             }
-            let Some(prefix) = self.buf.bytes.get(..frame::HEAD) else { break };
+            let Some(prefix) = self.buf.get(..frame::HEAD) else { break };
             let Ok(header) = <&[u8; frame::HEAD]>::try_from(prefix) else { break };
             let (t, len) = match frame::check(header) {
                 Ok(head) => head,
                 Err(e) => {
                     fed.dropped = Some(e);
-                    self.buf.bytes.clear();
+                    self.buf.clear();
                     break;
                 }
             };
-            let needed = frame::HEAD + len - self.buf.bytes.len();
+            let needed = frame::HEAD + len - self.buf.len();
             let take = needed.min(bytes.len());
             let (Some(part), Some(rest)) = (bytes.get(..take), bytes.get(take..)) else { break };
-            self.buf.append(part);
+            if let Err(error) = self.buf.try_extend_from_slice(part) {
+                fed.dropped = Some(FrameError::Allocation(error));
+                self.buf.clear();
+                break;
+            }
             bytes = rest;
             if take < needed {
                 break;
             }
             if t == frame::T_EVENT {
-                let Some(payload) = self.buf.bytes.get(frame::HEAD..) else { break };
+                let Some(payload) = self.buf.get(frame::HEAD..) else { break };
                 match cbor::decode::<Event<A>, A>(payload, self.allocator()) {
                     Ok(e) => self.apply(&e),
-                    Err(e) => fed.skipped.push(e),
+                    Err(e) => {
+                        if let Err(refused) = fed.skipped.try_push(e) {
+                            fed.dropped = Some(FrameError::Allocation(refused.why));
+                            self.buf.clear();
+                            break;
+                        }
+                    }
                 }
             }
-            self.buf.bytes.clear();
+            self.buf.clear();
         }
         fed
     }
@@ -660,16 +653,24 @@ impl<A: Allocator + Copy> Transcript<A> {
 /// The keys a tool call's main argument is under, the one a person reads first first.
 const MAIN_KEYS: [&str; 9] = ["command", "code", "file_path", "path", "pattern", "query", "url", "prompt", "description"];
 
-/// A tool call's main argument, as one line in `alloc`: what a person reads first (a command, a path, the code's first
-/// line); else the first text in the input (in its map's order), else empty.
+/// Format the tool's command, path or query directly into the caller's output.
+/// If none is present, use the first text value in map order.
 #[must_use]
-pub fn main_arg<A: Allocator, B: Allocator>(input: &Value<B>, alloc: A) -> String<A> {
+pub fn main_arg<B: Allocator>(input: &Value<B>) -> impl core::fmt::Display + '_ {
     let first = MAIN_KEYS
         .iter()
         .find_map(|k| input.get(k).and_then(Value::as_str))
         .or_else(|| input.as_map().and_then(|o| o.iter().find_map(|(_, v)| v.as_str())))
         .unwrap_or("");
-    text_in(alloc, |out| out.join(first.split_whitespace(), " "))
+    core::fmt::from_fn(move |out| {
+        for (index, word) in first.split_whitespace().enumerate() {
+            if index != 0 {
+                out.write_str(" ")?;
+            }
+            out.write_str(word)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -722,13 +723,13 @@ mod tests {
             r#"{"ev":"turn_end","ok":true,"stop":"end_turn","duration_ms":1200,"cost_usd":0.01}"#,
             r#"{"ev":"busy","busy":false}"#,
         ];
-        let mut all = FrameBuffer::new(TestHeap);
+        let mut all = frame::Bytes::new_in(TestHeap);
         for l in lines {
-            all.append(&event(l).frame(TestHeap));
+            all.extend_from_slice(&event(l).frame(TestHeap).unwrap());
         }
         // Fed in two pieces cut mid-frame.
         let mut t = Transcript::new_in(TestHeap);
-        let (a, b) = all.bytes.split_at(57);
+        let (a, b) = all.split_at(57);
         assert!(t.feed(a).is_clean());
         assert!(t.feed(b).is_clean());
         assert_eq!(t.items.len(), 4);
@@ -736,19 +737,34 @@ mod tests {
         assert!(matches!(&t.items[2], Item::Tool { result: Some(r), done: true, .. } if r.text == "2"));
         assert!(!t.busy);
         assert_eq!(t.details["t1"].effects[0].done, "Read a");
-        assert_eq!(main_arg(&blaze_data::value!(in TestHeap; {"code": "1 +\n 1"}), TestHeap), "1 + 1");
+        use blaze_text::PutDisplay;
+        let input = blaze_data::value!(in TestHeap; {"code": "1 +\n 1"});
+        assert_eq!(text_in(TestHeap, |out| out.put_display(&main_arg(&input))), "1 + 1");
+    }
+
+    #[test]
+    fn attach_discards_partial_buffer_on_allocation_failure() {
+        let bytes = frame::frame(frame::T_DATA, &[1; 1024], TestHeap).unwrap();
+        for fail_at in [0, 1] {
+            let failing = blaze_own::testing::FailAt::at(TestHeap, fail_at);
+            let mut transcript = Transcript::new_in(&failing);
+            let fed = transcript.feed(&bytes);
+            assert!(matches!(fed.dropped, Some(FrameError::Allocation(AllocFailure::Refused { .. }))));
+            assert!(transcript.buf.is_empty());
+            assert!(transcript.feed(&bytes).is_clean());
+        }
     }
 
     #[test]
     fn attach_handles_split_headers_and_empty_frames() {
-        let mut bytes = frame::frame(frame::T_DATA, &[], TestHeap);
-        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap));
+        let mut bytes = frame::frame(frame::T_DATA, &[], TestHeap).unwrap();
+        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap).unwrap());
         for cut in 0..=bytes.len() {
             let mut t = Transcript::new_in(TestHeap);
             assert!(t.feed(&bytes[..cut]).is_clean());
             assert!(t.feed(&bytes[cut..]).is_clean());
             assert_eq!(t.items.len(), 1);
-            assert!(t.buf.bytes.is_empty());
+            assert!(t.buf.is_empty());
         }
     }
 
@@ -756,8 +772,8 @@ mod tests {
     /// protocol drops the rest.
     #[test]
     fn a_bad_frame_is_reported_not_printed() {
-        let mut bytes = frame::frame(frame::T_EVENT, &[0xff], TestHeap);
-        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap));
+        let mut bytes = frame::frame(frame::T_EVENT, &[0xff], TestHeap).unwrap();
+        bytes.extend_from_slice(&event(r#"{"ev":"user","text":"hi"}"#).frame(TestHeap).unwrap());
         let mut t = Transcript::new_in(TestHeap);
         let fed = t.feed(&bytes);
         assert!(fed.skipped.len() == 1 && fed.dropped.is_none());

@@ -1,6 +1,6 @@
 //! The paint pass's host half, shared by every host of a flecs UI world (the harness app, harness-video): measure the
 //! words layout asks about ([`Painter::typeset`]), then turn each node the draw pass painted
-//! (`harness_native_ui_draw::painted`) into panels and glyphs of a [`Draw`] from the node's own look and content
+//! (`harness_native_ui_draw::painted_in`) into panels and glyphs of a [`Draw`] from the node's own look and content
 //! components ([`Painter::node`]). What only one host draws (the app's terminals, its sparkline, its tree's fades) stays in
 //! that host, which handles those nodes itself and hands the rest here.
 use std::collections::HashMap;
@@ -1271,8 +1271,7 @@ impl Painter {
         } else if let Some(s) = self.paths.get(v.d.as_str()) {
             Some(s.clone())
         } else {
-            let mut parsed = crate::vector::Scratch::new(self.alloc);
-            crate::vector::read_segments(v.d.as_str(), |seg| parsed.push(seg))
+            let parsed = crate::vector::segments(v.d.as_str(), self.alloc)
                 .map_err(|err| format!("{}: Vector path data: {err}", e.path()))?;
             let segs: Rc<[crate::vector::Seg]> = Rc::from(parsed.as_slice());
             if self.paths.len() > 4096 {

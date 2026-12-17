@@ -69,8 +69,21 @@ fn derived(t: &term::Theme) -> [term::Rgba; 1] {
 
 /// Token `token`'s value (`export mut`), None when the scene has no such token or it is not a Fill.
 fn token(w: WorldRef<'_>, token: &str, alloc: blaze_own::Alloc<'_>) -> Option<Fill> {
-    let text = w.var_json_in(token, alloc)?;
-    fill_of(&blaze_json::read_in(text.as_str().as_bytes(), super::world::FLECS_JSON, alloc).ok()?)
+    let text = match w.var_json_in(token, alloc)? {
+        Ok(text) => text,
+        Err(cause) => {
+            eprintln!("harness-native: reading scene token {token}: {cause}");
+            return None;
+        }
+    };
+    let text = blaze_own::LinearGuard::new(text, |s| blaze_own::DropWith::drop_with(s, alloc));
+    match blaze_json::read_in(text.as_bytes(), super::world::FLECS_JSON, alloc) {
+        Ok(value) => fill_of(&value),
+        Err(cause) => {
+            eprintln!("harness-native: invalid JSON for scene token {token}: {cause}");
+            None
+        }
+    }
 }
 
 /// `v` as a Fill, when it is one as flecs writes it (`{dark: {r, g, b, a}, light: {...}}`).

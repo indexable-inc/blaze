@@ -17,7 +17,7 @@ use core::alloc::Allocator;
 use blaze_data::{Int, Kind, Map, Value};
 use blaze_json::{Duplicates, Event, Limits, Reader, Unwritable, WriteError, WriteOptions};
 use blaze_own::{BTreeMap, String};
-use crate::extensions::{Scratch, ScratchAlloc};
+use harness_proto::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
 /// The limits every CDP message is read under: the shipped bounds, a later duplicate key winning as serde_json's did.
@@ -412,8 +412,8 @@ impl<A: Allocator + Clone> CdpIds<A> {
     }
 
     /// Drop every request pending on view `view` (it closed): the askers, for the driver to answer, in host id order.
-    pub fn forget_view(&mut self, view: u64) -> Scratch<Asker, A> where A: ScratchAlloc {
-        let mut askers = Scratch::new(self.alloc);
+    pub fn forget_view(&mut self, view: u64) -> OwnedVec<Asker, A> where A: Allocator + Copy {
+        let mut askers = OwnedVec::new_in(self.alloc);
         self.pending.retain(|_, (v, a)| {
             if *v != view {
                 return true;

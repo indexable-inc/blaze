@@ -10,7 +10,7 @@ use super::*;
 use super::chat::Draft;
 
 mod page;
-use blaze_own::{DefaultIn, DropWith, cap, replace_linear};
+use blaze_own::{DefaultIn, DropWith, LinearGuard, cap, replace_linear};
 use harness_learn::{Input, Mark, tutor};
 use harness_native_ui_layout_api::{Size, SizeKind, Sizing};
 
@@ -483,21 +483,35 @@ impl App {
             return;
         };
         let (inbox, ask) = (l.inbox.clone(), l.ask);
-        match want {
-            Want::Outline { topic } => {
-                self.link.chat_aside(tutor, &tutor::outline(&topic, l.saved.a), move |answer| {
-                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(Arrived::Outline { ask, answer });
-                });
-            }
+        let heap = l.saved.a.local();
+        let prompt = match &want {
+            Want::Outline { topic } => with alloc = heap { tutor::outline(topic) },
             Want::Steps { course, lesson } => {
-                let Some(c) = l.course(&course) else { return };
-                let Some(outline) = c.lesson(&lesson) else { return };
-                let prompt = tutor::steps(c, outline, &l.saved.progress.shaky(c), l.saved.a);
-                self.link.chat_aside(tutor, &prompt, move |answer| {
-                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(Arrived::Steps { ask, course, lesson, answer });
-                });
+                let Some(c) = l.course(course) else { return };
+                let Some(outline) = c.lesson(lesson) else { return };
+                let shaky = with alloc = heap { l.saved.progress.shaky(c) };
+                shaky.and_then(|checks| {
+                    let checks = LinearGuard::new(checks, |v| v.drop_with(heap));
+                    with alloc = heap { tutor::steps(c, outline, &checks) }
+                })
             }
-        }
+        };
+        let prompt = match prompt {
+            Ok(text) => LinearGuard::new(text, |s| s.drop_with(heap)),
+            Err(why) => {
+                l.want = None;
+                l.note = format!("Preparing the tutor prompt: {why}");
+                l.screen = Screen::Home;
+                return;
+            }
+        };
+        self.link.chat_aside(tutor, &prompt, move |answer| {
+            let arrived = match want {
+                Want::Outline { .. } => Arrived::Outline { ask, answer },
+                Want::Steps { course, lesson } => Arrived::Steps { ask, course, lesson, answer },
+            };
+            inbox.lock().unwrap_or_else(|e| e.into_inner()).push(arrived);
+        });
     }
 
     /// Open `lesson` of `course`: walk it if it is written, else ask the tutor to write it.
@@ -516,8 +530,17 @@ impl App {
     /// Continue `course` (the home's card): what is due first, as a review, then its next lesson.
     fn learn_continue(&self, l: &mut Learn, course: &str) {
         let Some(c) = l.course(course) else { return };
-        let due = l.saved.progress.due(c, today());
-        if let Some(run) = Run::review(c, &due, model::now_ms(), l.saved.a) {
+        let heap = l.saved.a.local();
+        let due = match with alloc = heap { l.saved.progress.due(c, today()) } {
+            Ok(checks) => LinearGuard::new(checks, |v| v.drop_with(heap)),
+            Err(why) => {
+                l.note = format!("Preparing the review queue: {why}");
+                return;
+            }
+        };
+        let review = Run::review(c, &due, model::now_ms(), l.saved.a);
+        drop(due);
+        if let Some(run) = review {
             l.run = Some(run);
             l.screen = Screen::Step;
             return;
@@ -914,7 +937,7 @@ not the transcript.\n\nThe conversation:\n{}",
         view::for_each_of(list, rows, |row, c, _| {
             row.action(&format!("learn:course:{}", c.id));
             set_text(row, "title", &c.title);
-            let due = l.saved.progress.due(c, day).len();
+            let due = l.saved.progress.due_count(c, day);
             set_text(row, "due", &if due == 0 { String::new() } else { due.to_string() });
         });
     }
@@ -981,7 +1004,7 @@ not the transcript.\n\nThe conversation:\n{}",
                 set_text(v, "score", score);
                 set_text(v, "next", next);
                 let more = l.course(course).is_some_and(|c| {
-                    l.saved.progress.next_lesson(c).is_some() || !l.saved.progress.due(c, today()).is_empty()
+                    l.saved.progress.next_lesson(c).is_some() || l.saved.progress.due_count(c, today()) != 0
                 });
                 if let Some(go) = v.part("row").and_then(|r| r.part("go")) {
                     if more {
@@ -1057,7 +1080,7 @@ fn fill_home(v: View<'_>, l: &Learn) {
             row.action(&format!("learn:course:{}", c.id));
             if let Some(head) = row.part("head") {
                 set_text(head, "title", &c.title);
-                let due = l.saved.progress.due(c, day).len();
+                let due = l.saved.progress.due_count(c, day);
                 set_text(head, "due", &match due {
                     0 => String::new(),
                     n => format!("{n} to review"),
@@ -1089,7 +1112,7 @@ fn fill_path(v: View<'_>, l: &Learn, c: &Course) {
     let p = &l.saved.progress;
     let done = c.lessons.iter().filter(|x| p.finished(&c.id, &x.id)).count();
     let next = p.next_lesson(c).map(|x| x.id.as_str());
-    let due = p.due(c, day).len();
+    let due = p.due_count(c, day);
     let kicker = match (next, due) {
         (Some(_), _) => format!("Lesson {} of {}", done + 1, c.lessons.len()),
         (None, 0) => "Course finished".to_owned(),

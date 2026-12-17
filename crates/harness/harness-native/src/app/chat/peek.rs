@@ -43,7 +43,7 @@ use blaze_own::{ABTreeMap, ABTreeSet, Alloc, DropWith, LinearGuard, cap::{String
 use blaze_text::{Put, PutDisplay, Writes};
 
 /// Render into the card's capability string while the writer has the app's grant.
-struct CardWriter<'a, 'grant> {
+pub(super) struct CardWriter<'a, 'grant> {
     text: &'a mut Said,
     alloc: Alloc<'grant>,
 }
@@ -54,7 +54,7 @@ impl Put for CardWriter<'_, '_> {
     }
 }
 
-fn text_in<'grant>(
+pub(super) fn text_in<'grant>(
     alloc: Alloc<'grant>,
     write: impl for<'a, 'b> FnOnce(&'a mut CardWriter<'b, 'grant>) -> &'a mut CardWriter<'b, 'grant>,
 ) -> Said {
@@ -827,14 +827,14 @@ fn check_rows(c: &GhChecks, now: i64) -> CheckRows using alloc: Alloc<'_> {
         let row = CheckRow::Check {
             name: said(&k.name, alloc),
             step: said(step, alloc),
-            time: checks::elapsed(k, now).map_or_else(Said::new, |s| said(&checks::clock(s, alloc), alloc)),
+            time: checks::elapsed(k, now).map_or_else(Said::new, |s| checks::clock(s, alloc)),
             tip,
             action: if k.url.is_empty() { Said::new() } else { text_in(alloc, |o| o.str("web:open:").str(&k.url)) },
         };
         rows.push((text_in(alloc, |o| o.str("c").int(*j)), check_prefab(k.state), row));
     }
     if let Some(words) = checks::folded(&c.checks, c.total, alloc) {
-        rows.push((said("rest", alloc), "hn.PeekChecksFolded", CheckRow::Folded(said(&words, alloc))));
+        rows.push((said("rest", alloc), "hn.PeekChecksFolded", CheckRow::Folded(words)));
     }
     rows
 }
@@ -996,7 +996,7 @@ fn gh_lines(w: WorldRef<'_>, tag: &Tag, r: &GhRef, it: Option<&GhItem>, at: &Che
         // One by one once the daemon has them (asked only while some run or failed); until then the rollup's word.
         let known = at.known.filter(|_| matches!(it.ci, Some(GhCi::Pending | GhCi::Failure)));
         let checks = match (known.filter(|c| c.error.is_empty()), it.ci) {
-            (Some(c), _) => said(&checks::summary(&c.checks, c.total, at.now, alloc), alloc),
+            (Some(c), _) => checks::summary(&c.checks, c.total, at.now, alloc),
             (None, Some(GhCi::Success)) => said("All checks passed", alloc),
             (None, Some(GhCi::Failure)) => said("Checks failed", alloc),
             (None, Some(GhCi::Pending)) => said("Checks running", alloc),

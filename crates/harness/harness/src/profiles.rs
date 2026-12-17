@@ -4,7 +4,7 @@
 use crate::err::{Result, bail, err};
 use crate::json::{self, J};
 use crate::paths;
-use crate::proto::{self, H, List, Map, Value};
+use crate::proto::{self, H, Map, Value};
 use blaze_data::{ToValue, value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -309,15 +309,16 @@ fn codex_catalog(home: &std::path::Path, a: H) -> Result<Option<PathBuf>> {
     let path = home.join("models_cache.json");
     let Some(raw) = read_config(&path)? else { return Ok(None) };
     let mut doc = json::read(&raw, a).map_err(|e| err!("codex's model catalog {}: {e}", path.display()))?;
-    let Some(models) = doc.get_mut("models").and_then(Value::as_list_mut) else { return Ok(None) };
-    for m in models.iter_mut().filter_map(Value::as_map_mut) {
+    let Some(models) = doc.get_mut("models") else { return Ok(None) };
+    let Value::List(entries) = models else { return Ok(None) };
+    for m in entries.iter_mut().filter_map(Value::as_map_mut) {
         m.insert(proto::text("tool_mode", a), "direct_model_only".to_value(a));
         m.remove("multi_agent_version");
         m.insert(proto::text("apply_patch_tool_type", a), Value::Null);
-        m.insert(proto::text("experimental_supported_tools", a), Value::List(List::new_in(a)));
+        m.insert(proto::text("experimental_supported_tools", a), value!(in a; []));
         m.insert(proto::text("supports_search_tool", a), Value::Bool(false));
     }
-    let models = Value::List(core::mem::replace(models, List::new_in(a)));
+    let models = core::mem::replace(models, Value::Null);
     let out = home.join("catalog.locked.json");
     std::fs::write(&out, json::line(&value!(in a; { "models": models }), a))?;
     Ok(Some(out))

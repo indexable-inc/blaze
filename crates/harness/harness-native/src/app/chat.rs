@@ -1077,12 +1077,6 @@ fn tool_input(v: &wire::Value, al: wire::Al) -> String {
     }
 }
 
-/// A tool call's main argument ([`harness_native_model::chat::main_arg`]: its command, path or query), as a std
-/// `String` for the rows still on std.
-fn main_arg(input: &wire::Value, al: wire::Al) -> String {
-    model::chat::main_arg(input, al).as_str().to_owned()
-}
-
 /// The key in a chat's `open` set that shows card `block`'s code.
 fn code_key(block: &str) -> String {
     format!("{block}#code")
@@ -1210,11 +1204,7 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
             Some(&k) => {
                 // A whole block can replace streamed bytes or reuse a block ID.
                 // Only the current text determines which byte offsets are UTF-8 boundaries.
-                let mut end = k.min(text.len());
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                blocks(text.as_str().get(..end).unwrap_or_default(), true, &mut part, shows.fx);
+                blocks(bstd::safety::truncate_utf8(text.as_str(), k), true, &mut part, shows.fx);
             }
             None => blocks(text, !done, &mut part, shows.fx),
         },
@@ -1240,7 +1230,7 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
                 part.push(Row::Tool {
                     block: block.as_str().to_owned(),
                     name: name.as_str().to_owned(),
-                    arg: main_arg(input, t.allocator()),
+                    arg: model::chat::main_arg(input).to_string(),
                     state,
                     shown: Shown::of(fold, block),
                     failed,
@@ -2925,7 +2915,7 @@ impl App {
                 drop(drafts.remove(&key));
             } else {
                 // Each mention a pair `[at, path]`, as serde_json wrote a `(usize, String)`.
-                let mut pairs = crate::proto::List::with_capacity_in(mentions.len().min(256), a);
+                let mut pairs = blaze_own::Vec::with_capacity_in(mentions.len().min(256), a);
                 for (at, path) in &mentions {
                     pairs.push(blaze_data::value!(in a; [at, path]));
                 }
@@ -3731,7 +3721,7 @@ fn turn_chip(t: &Transcript, now: u64, home: &str) -> Chip {
                         None => words = "Running code".to_owned(),
                     },
                     None => {
-                        let arg = main_arg(input, t.allocator());
+                        let arg = model::chat::main_arg(input).to_string();
                         let bash = ["bash", "shell", "exec", "command"].iter().any(|k| name.to_ascii_lowercase().contains(k));
                         words = match (bash, arg.is_empty()) {
                             (true, false) => super::short_cmd(&arg),
@@ -3904,7 +3894,7 @@ fn turn_chip_words(t: &Transcript) -> Option<String> {
         Item::Tool { block, input, name, result: None, .. } => Some(match t.details.get(block).and_then(|d| d.effects.iter().rev().find(|e| e.status == "running")) {
             Some(e) => step_words(e),
             None => {
-                let arg = main_arg(input, t.allocator());
+                let arg = model::chat::main_arg(input).to_string();
                 if arg.is_empty() { name.as_str().to_owned() } else { arg }
             }
         }),

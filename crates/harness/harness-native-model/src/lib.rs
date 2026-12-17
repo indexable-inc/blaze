@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 
 use blaze_data::Value;
 use blaze_hash::{FixedState, Fnv1a64, MapOpts, SetOpts};
-use blaze_own::{Alloc, DropWith, SharedAlloc, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, SharedAlloc, cap, replace_linear};
 use harness_native_api::APP;
 use harness_native_flecs::prelude::*;
 
@@ -55,7 +55,7 @@ pub type Record = Value<Alloc<'static>>;
 
 /// The inbox can skip a duplicate answer or return during reconciliation. Keep the
 /// grant with the guard so all scratch buffers are released on either path.
-struct Scratch<'a, T> {
+pub struct Scratch<'a, T> {
     values: cap::Vec<T>,
     grant: Alloc<'a>,
 }
@@ -68,6 +68,14 @@ impl<'a, T> Scratch<'a, T> {
 
     fn push(&mut self, value: T) {
         with alloc = self.grant { self.values.push(value) }
+    }
+
+    fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
+        with alloc = self.grant { self.values.try_push(value).map_err(|r| r.why) }
+    }
+
+    fn empty(grant: Alloc<'a>) -> Self {
+        Self { values: cap::Vec::new(), grant }
     }
 
     fn as_slice(&self) -> &[T] {
@@ -480,42 +488,73 @@ impl blaze_text::DebugForm for Answer {
 }
 
 /// A daemon answer's records: a blaze-data list in the link's heap, checked to be one by [`Msg::rows`].
-pub struct Rows(blaze_own::Vec<Value<SharedAlloc<'static>>, SharedAlloc<'static>>);
+pub struct Rows {
+    records: cap::Vec<Value<SharedAlloc<'static>>>,
+    heap: SharedAlloc<'static>,
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        replace_linear(&mut self.records, cap::Vec::new()).drop_with(self.heap.local());
+    }
+}
 
 impl Rows {
     /// The records, in the order the daemon sent them.
     #[must_use]
     pub fn as_slice(&self) -> &[Value<SharedAlloc<'static>>] {
-        self.0.as_slice()
+        self.records.as_slice()
     }
 }
 
-/// [`Msg::rows`] was handed something other than a list for an answer's records.
+/// Why the daemon's answer could not enter the mailbox.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct NotAList {
-    pub answer: Answer,
+pub enum RowsError {
+    NotAList { answer: Answer },
+    Storage { answer: Answer, cause: AllocFailure },
 }
 
-impl blaze_text::Show for NotAList {
+impl blaze_text::Show for RowsError {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
         use blaze_text::Writes;
-        let answer = match self.answer {
+        let answer = match self {
+            Self::NotAList { answer } | Self::Storage { answer, .. } => answer,
+        };
+        let answer = match answer {
             Answer::List => "list",
             Answer::Runs => "runs",
             Answer::RunsPage { .. } => "runs (a page before a run)",
             Answer::RunsFound => "runs (a search)",
         };
-        out.str("harness-native-model: the daemon's ").str(answer).str(" answer's records are not a list");
+        out.str("harness-native-model: the daemon's ").str(answer);
+        match self {
+            Self::NotAList { .. } => { out.str(" answer's records are not a list"); }
+            Self::Storage { cause, .. } => { out.str(&format!(" answer could not be stored: {cause}")); }
+        }
     }
 }
 
 impl Msg {
     /// `answer`'s records as the world reads them: `list` must be a blaze-data list (one record per session or run).
-    pub fn rows(answer: Answer, mut list: Value<SharedAlloc<'static>>) -> Result<Msg, NotAList> {
-        let records = list.as_list_mut().ok_or(NotAList { answer })?;
-        // Value has a destructor. Transfer the backing allocation without copying the records.
-        let empty = blaze_own::Vec::new_in(*records.allocator());
-        Ok(Msg::Rows { answer, rows: Rows(core::mem::replace(records, empty)) })
+    pub fn rows(answer: Answer, mut list: Value<SharedAlloc<'static>>) -> Result<Msg, RowsError> {
+        let records = list.as_list_mut().ok_or(RowsError::NotAList { answer })?;
+        let heap = *records.allocator();
+        Self::from_records(answer, records.drain(..), heap)
+    }
+
+    /// Build the mailbox payload directly when the producer already has a sequence of records.
+    ///
+    /// # Errors
+    /// Returns the storage failure together with the answer that could not be posted.
+    pub fn from_records(
+        answer: Answer,
+        records: impl IntoIterator<Item = Value<SharedAlloc<'static>>>,
+        heap: SharedAlloc<'static>,
+    ) -> Result<Msg, RowsError> {
+        let mut rows = Rows { records: cap::Vec::new(), heap };
+        with alloc = heap.local() { rows.records.try_extend_from_iter(records) }
+            .map_err(|cause| RowsError::Storage { answer, cause })?;
+        Ok(Msg::Rows { answer, rows })
     }
 
     /// Which waiting slot of the [`Mailbox`] this replaces: a whole-tree answer (`list`, `runs`), or none.
@@ -1314,9 +1353,15 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
         if let Some(code) = int(s, "exit") {
             set_code(e, Some(code));
         }
-        let name = session_name(s, alloc);
-        if e.try_cloned::<&Name>().map_or(true, |n| n.s.as_str() != name.as_str()) {
-            e.set(Name { s: name.as_str().into() });
+        let name = with alloc = alloc { session_name(s) };
+        match name {
+            Ok(name) => {
+                let name = LinearGuard::new(name, |s| s.drop_with(alloc));
+                set_name(e, name.as_str());
+            }
+            Err(cause) => {
+                e.set(LinkError { text: format!("session name: {cause}").as_str().into() });
+            }
         }
         let title = text(s, "title").unwrap_or("");
         if e.try_cloned::<&Title>().map_or(true, |n| n.s.as_str() != title) {
@@ -1404,7 +1449,7 @@ pub const UNTITLED_CHAT: &str = "New chat";
 /// `title_of`); else its spawn name, else the title its program gave its terminal; else what it is ("New chat",
 /// "Shell"). Never its kind and number: the row's icon says the kind, and its tooltip the number.
 #[must_use]
-pub fn session_name<'a, A: core::alloc::Allocator>(s: &Value<A>, alloc: Alloc<'a>) -> blaze_own::String<Alloc<'a>> {
+pub fn session_name<A: core::alloc::Allocator>(s: &Value<A>) -> Result<cap::String, AllocFailure> using alloc: Alloc<'_> {
     let named = |k: &str| text(s, k).map(str::trim).filter(|v| !v.is_empty());
     let chat = text(s, "mode") == Some("chat");
     let sub = uint(s, "parent").is_some();
@@ -1415,14 +1460,14 @@ pub fn session_name<'a, A: core::alloc::Allocator>(s: &Value<A>, alloc: Alloc<'a
     };
     if let Some(n) = order.into_iter().find_map(named) {
         // Its words, each run of white space one space.
-        let mut out = blaze_own::String::with_capacity_in(n.len().min(4096), alloc);
+        let mut out = LinearGuard::new(cap::String::try_with_capacity(n.len().min(4096))?, |s| s.drop_with(alloc));
         for (i, word) in n.split_whitespace().enumerate() {
             if i > 0 {
-                out.push_str(" ");
+                out.try_push_str(" ")?;
             }
-            out.push_str(word);
+            out.try_push_str(word)?;
         }
-        return out;
+        return Ok(LinearGuard::dismiss(out));
     }
     let kind = text(s, "kind").unwrap_or("");
     let name = match kind {
@@ -1433,33 +1478,36 @@ pub fn session_name<'a, A: core::alloc::Allocator>(s: &Value<A>, alloc: Alloc<'a
         "shell" => "Shell",
         _ => "Session",
     };
-    blaze_own::String::from_str_in(name, alloc)
+    cap::String::try_from_str(name)
 }
 
 /// The objects in tree order (depth first, siblings by creation), each with its depth under the device.
 ///
 /// `alloc` holds the answer and the walk's per-level scratch.
 #[must_use]
-pub fn tree_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> blaze_own::Vec<(u64, usize), Alloc<'b>> {
-    fn walk<'b>(w: WorldRef<'_>, e: EntityView<'_>, depth: usize, out: &mut blaze_own::Vec<(u64, usize), Alloc<'b>>, alloc: Alloc<'b>) {
-        let mut kids = Scratch::new(0, alloc);
+pub fn tree_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> Result<Scratch<'b, (u64, usize)>, AllocFailure> {
+    fn walk(w: WorldRef<'_>, e: EntityView<'_>, depth: usize, out: &mut Scratch<'_, (u64, usize)>) -> Result<(), AllocFailure> {
+        let mut kids = Scratch::empty(out.grant);
+        let mut status = Ok(());
         each_live_kid(e, &mut |c| {
             if c.has(Object::id()) {
-                kids.push((c.try_cloned::<&Created>().map_or(0, |c| c.ms), *c.id()));
+                status = kids.try_push((c.try_cloned::<&Created>().map_or(0, |c| c.ms), *c.id()));
             }
-            true
+            status.is_ok()
         });
+        status?;
         for &(_, k) in kids.sorted() {
-            out.push((k, depth));
-            walk(w, w.entity_from_id(k), depth + 1, out, alloc);
+            out.try_push((k, depth))?;
+            walk(w, w.entity_from_id(k), depth + 1, out)?;
         }
+        Ok(())
     }
-    let mut out = blaze_own::Vec::new_in(alloc);
+    let mut out = Scratch::empty(alloc);
     let dev = world.lookup(LOCAL);
     if dev.is_alive() && *dev.id() != 0 {
-        walk(world, dev, 0, &mut out, alloc);
+        walk(world, dev, 0, &mut out)?;
     }
-    out
+    Ok(out)
 }
 
 /// The tree's walk ([`rows_in`]): what is selected, which status is running and since when a finished child lingers.
@@ -1496,13 +1544,14 @@ impl<'a> Walk<'a> {
             || self.active(c)
             || c.try_cloned::<&Ended>().is_some_and(|t| t.ms > self.since)
     }
-    fn walk<'b>(&self, e: EntityView<'_>, depth: usize, out: &mut blaze_own::Vec<Row, Alloc<'b>>, alloc: Alloc<'b>) {
+    fn walk(&self, e: EntityView<'_>, depth: usize, out: &mut Scratch<'_, Row>) -> Result<(), AllocFailure> {
         // A device's fold hides the whole group, including the selected session and its agents. Its own header is
         // outside this walk, and all objects keep their individual fold and runtime state.
-        if e.has(Device::id()) && folded(e) { return; }
+        if e.has(Device::id()) && folded(e) { return Ok(()); }
         let all = depth == 0;
         let folded = !all && !e.has(Unfolded::id());
-        let mut kids = Scratch::new(0, alloc);
+        let mut kids = Scratch::empty(out.grant);
+        let mut status = Ok(());
         each_live_kid(e, &mut |c| {
             let id = Some(*c.id());
             let shown = if folded { self.sel == id || self.sel_parent == id } else { all || self.live(c) };
@@ -1512,14 +1561,16 @@ impl<'a> Walk<'a> {
                     None => c.try_cloned::<&Created>().map_or(0, |c| c.ms),
                 };
                 // A sub-agent that is up but idle ([`sleeping`]) goes after the ones at work.
-                kids.push((u8::from(depth > 0 && sleeping(c, self.running)), key, *c.id()));
+                status = kids.try_push((u8::from(depth > 0 && sleeping(c, self.running)), key, *c.id()));
             }
-            true
+            status.is_ok()
         });
+        status?;
         for &(_, _, k) in kids.sorted() {
-            out.push(Row { e: k, depth });
-            self.walk(self.w.entity_from_id(k), depth + 1, out, alloc);
+            out.try_push(Row { e: k, depth })?;
+            self.walk(self.w.entity_from_id(k), depth + 1, out)?;
         }
+        Ok(())
     }
 }
 
@@ -1539,14 +1590,14 @@ pub struct Row {
 ///
 /// `now_ms` is the wall clock ([`now_ms`]); `alloc` holds the rows and the walk's per-level scratch.
 #[must_use]
-pub fn rows_in<'b>(world: WorldRef<'_>, now_ms: u64, alloc: Alloc<'b>) -> blaze_own::Vec<Row, Alloc<'b>> {
+pub fn rows_in<'b>(world: WorldRef<'_>, now_ms: u64, alloc: Alloc<'b>) -> Result<Scratch<'b, Row>, AllocFailure> {
     let walk = Walk::new(world, now_ms);
-    let mut out = blaze_own::Vec::new_in(alloc);
+    let mut out = Scratch::empty(alloc);
     let dev = world.lookup(LOCAL);
     if dev.is_alive() && *dev.id() != 0 {
-        walk.walk(dev, 0, &mut out, alloc);
+        walk.walk(dev, 0, &mut out)?;
     }
-    out
+    Ok(out)
 }
 
 /// A session that is up (running) but not at work (no [`Busy`]): a sub-agent done with its turn, waiting.
@@ -1605,18 +1656,18 @@ fn any_live_kid(e: EntityView<'_>, mut pred: impl FnMut(EntityView<'_>) -> bool)
 
 /// The sessions and runs in the Archive (not stages), oldest first by when they ended (else began), in `alloc`.
 #[must_use]
-pub fn archived_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> blaze_own::Vec<u64, Alloc<'b>> {
-    let mut by_end = Scratch::new(0, alloc);
+pub fn archived_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> Result<Scratch<'b, u64>, AllocFailure> {
+    let mut by_end = Scratch::empty(alloc);
+    let mut status = Ok(());
     world.query::<&Created>().with(Archived::id()).build().each_entity(|e, c| {
-        if e.has(Object::id()) || e.has(Run::id()) {
-            by_end.push((e.try_cloned::<&Ended>().map_or(c.ms, |t| t.ms), *e.id()));
+        if status.is_ok() && (e.has(Object::id()) || e.has(Run::id())) {
+            status = by_end.try_push((e.try_cloned::<&Ended>().map_or(c.ms, |t| t.ms), *e.id()));
         }
     });
-    let mut out = blaze_own::Vec::with_capacity_in(by_end.len().min(4096), alloc);
-    for &(_, e) in by_end.sorted() {
-        out.push(e);
-    }
-    out
+    status?;
+    let mut out = Scratch::empty(alloc);
+    with alloc = alloc { out.values.try_extend_from_iter(by_end.sorted().iter().map(|&(_, e)| e)) }?;
+    Ok(out)
 }
 
 /// When `e` ended, else when it began (ms since the epoch): where the Archive files it.

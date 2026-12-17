@@ -14,11 +14,11 @@
 //! versions of one name under a granted root), and no thread is spawned through bstd from a
 //! caller with no `Cx` (the report lists them as signatures).
 
-use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc, cap};
+use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
 use bstd::env::Env;
 
-use crate::Scratch;
+use crate::OwnedVec;
 use crate::config::{Cadence, Config, Forced, Places, Sources};
 use crate::load::{Event, Load, LoadError, Loaded, Need};
 
@@ -209,24 +209,24 @@ pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveE
 /// What a watched file looked like: where its links led, when it changed and how long it was.
 #[derive(PartialEq, Eq)]
 pub struct Stat<'a> {
-    real: Scratch<'a, u8>,
+    real: OwnedVec<'a, u8>,
     modified: std::time::SystemTime,
     len: u64,
 }
 
 /// Each watched file's [`Stat`], `None` where it is not there.
-type Prints<'a> = Scratch<'a, Option<Stat<'a>>>;
+type Prints<'a> = OwnedVec<'a, Option<Stat<'a>>>;
 
 fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, AllocFailure> {
     use std::os::unix::ffi::OsStrExt;
-    let mut out = Scratch::new(alloc);
+    let mut out = OwnedVec::new(alloc);
     with alloc = alloc { out.values.try_reserve_exact(config.watched.len().min(1024)) }?;
     for p in config.watched() {
         let stat = match std::fs::canonicalize(host(p)) {
             Ok(real) => match std::fs::metadata(&real).and_then(|m| Ok((m.modified()?, m.len()))) {
                 Ok((modified, len)) => {
-                    let values = with alloc = alloc { cap::Vec::try_from_slice(real.as_os_str().as_bytes()) }?;
-                    Some(Stat { real: Scratch { alloc, values }, modified, len })
+                    let real = OwnedVec::try_from_bytes(real.as_os_str().as_bytes(), alloc)?;
+                    Some(Stat { real, modified, len })
                 }
                 Err(_) => None,
             },
@@ -441,15 +441,7 @@ mod mac {
     }
     const UTF8: u32 = 0x0800_0100;
 
-    struct OwnedCF(*const c_void);
-
-    impl Drop for OwnedCF {
-        fn drop(&mut self) {
-            // SAFETY: both construction sites check for null. This non-Copy guard
-            // releases the sole +1 Create/Copy reference exactly once on every exit.
-            unsafe { CFRelease(self.0) }
-        }
-    }
+    use bstd::safety::ScopeGuard;
 
     /// True when the global `AppleInterfaceStyle` is "Dark", false when it is unset (light) or
     /// anything else.
@@ -471,17 +463,18 @@ mod mac {
             if key.is_null() {
                 return Err(AppearanceError::KeyString);
             }
-            let key = OwnedCF(key);
-            let v = CFPreferencesCopyValue(key.0, any, user, host);
+            // Each non-null Create/Copy result owns one reference until scope exit.
+            let key = ScopeGuard::new(key, |p| CFRelease(p));
+            let v = CFPreferencesCopyValue(*key, any, user, host);
             if v.is_null() {
                 return Ok(false);
             }
-            let value = OwnedCF(v);
+            let value = ScopeGuard::new(v, |p| CFRelease(p));
             let mut buf = [0u8; 5];
             let capacity = isize::try_from(buf.len()).unwrap_or(0);
-            Ok(CFGetTypeID(value.0) == CFStringGetTypeID()
-                && CFStringGetLength(value.0) == 4
-                && CFStringGetCString(value.0, buf.as_mut_ptr().cast(), capacity, UTF8) != 0
+            Ok(CFGetTypeID(*value) == CFStringGetTypeID()
+                && CFStringGetLength(*value) == 4
+                && CFStringGetCString(*value, buf.as_mut_ptr().cast(), capacity, UTF8) != 0
                 && &buf == b"Dark\0")
         }
     }

@@ -18,7 +18,10 @@ pub fn write<W: Write + ?Sized>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> i
 
 /// Validate before allocating a frame, including when batching the hello with a request.
 pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
-    frame::try_frame(t, payload, alloc).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    frame::frame(t, payload, alloc).map_err(|e| {
+        let kind = if matches!(e, frame::FrameError::Allocation(_)) { io::ErrorKind::OutOfMemory } else { io::ErrorKind::InvalidInput };
+        io::Error::new(kind, e)
+    })
 }
 
 /// Read one frame: its type and payload; `Ok(None)` on a clean end before its first byte.
@@ -28,12 +31,7 @@ pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
 /// header `frame::check` refuses (`InvalidData`, with its reason).
 pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, impl Deref<Target = cap::Vec<u8>> + use<R>)>> {
     let mut h = [0u8; HEAD];
-    let n = loop {
-        match r.read(&mut h) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            result => break result?,
-        }
-    };
+    let n = bstd::safety::eintr_retry(usize::MAX, || r.read(&mut h), |e| e.kind() == io::ErrorKind::Interrupted)?;
     if n == 0 {
         return Ok(None);
     }

@@ -11,7 +11,7 @@
 //! name through the Objective-C runtime, as location.rs calls Core Location.
 //!
 //! [`KernelUp::Places`]: harness_proto::browser::KernelUp::Places
-use blaze_own::Vec;
+use harness_proto::OwnedVec;
 use blaze_text::{Put, Show, Writes};
 use block2::RcBlock;
 use harness_proto::browser::{KernelDown, Place};
@@ -206,7 +206,7 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
             let (code, domain): (isize, Text) = unsafe { (msg_send![&*error, code], text(&*error, objc2::sel!(domain), alloc)) };
             // MKErrorPlacemarkNotFound (4): nothing matched, which is an answer, not a failure.
             if domain.as_str() == "MKErrorDomain" && code == 4 {
-                return KernelDown::Places { req, places: Vec::new_in(alloc) };
+                return KernelDown::Places { req, places: OwnedVec::new_in(alloc) };
             }
             let why = match (domain.as_str(), code) {
                 ("MKErrorDomain", 2) => Why::Network,
@@ -222,7 +222,7 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
         let places = unsafe {
             let items: Retained<AnyObject> = msg_send![&*response, mapItems];
             let n: usize = msg_send![&*items, count];
-            let mut out = Vec::with_capacity_in(n.min(limit), alloc);
+            let mut out = OwnedVec::with_capacity_in(n.min(limit), alloc);
             for i in 0..n.min(limit) {
                 let item: Retained<AnyObject> = msg_send![&*items, objectAtIndex: i];
                 let mark: Option<Retained<AnyObject>> = msg_send![&*item, placemark];

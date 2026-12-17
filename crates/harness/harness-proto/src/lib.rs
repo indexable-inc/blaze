@@ -48,3 +48,244 @@ pub use wire::{opt_text, text, texts};
 /// that an older reader would decode differently bumps it (and the log magic with it, which makes the daemon convert old
 /// logs at start, as [`migrate`] does for NDJSON).
 pub const SCHEMA: u32 = 1;
+
+use core::alloc::Allocator;
+use core::ops::{Deref, DerefMut};
+use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
+use blaze_own::{AllocFailure, CloneIn, DefaultIn, DropWith, Erased, Refused, cap, replace_linear};
+
+/// A protocol list that can outlive the decoding scope or cross a thread boundary.
+/// Its grant travels with it. Only this owner can grow or free the underlying buffer.
+pub struct OwnedVec<T, A: Allocator> {
+    values: cap::Vec<T>,
+    alloc: A,
+}
+
+impl<T, A: Allocator> Drop for OwnedVec<T, A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(storage.handle());
+    }
+}
+
+impl<T, A: Allocator> OwnedVec<T, A> {
+    pub fn new_in(alloc: A) -> Self {
+        Self { values: cap::Vec::new(), alloc }
+    }
+
+    pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Self, AllocFailure> {
+        let storage = Erased::new(&alloc);
+        let values = with alloc = storage.handle() { cap::Vec::try_with_capacity(capacity) }?;
+        Ok(Self { values, alloc })
+    }
+
+    pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
+        let storage = Erased::new(&alloc);
+        let values = with alloc = storage.handle() { cap::Vec::with_capacity(capacity) };
+        Self { values, alloc }
+    }
+
+    pub fn allocator(&self) -> &A {
+        &self.alloc
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.try_reserve(additional) }
+    }
+
+    pub fn remove_shift(&mut self, index: usize) -> Option<T> {
+        (index < self.len()).then(|| self.values.remove_shift(index))
+    }
+
+    pub fn try_push(&mut self, value: T) -> Result<(), Refused<T>> {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.try_push(value) }
+    }
+
+    pub fn push(&mut self, value: T) {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.push(value) }
+    }
+
+    pub fn try_push_front(&mut self, value: T) -> Result<(), Refused<T>> {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.try_insert_shift(0, value) }
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.values.retain_mut(|value| keep(value));
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+    }
+
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> OwnedVec<T::In, B>
+    where
+        T: CloneIn<B>,
+    {
+        let mut copy = OwnedVec::with_capacity_in(self.len(), alloc.clone());
+        copy.extend(self.iter().map(|item| item.clone_in(alloc.clone())));
+        copy
+    }
+}
+
+impl<T: Clone, A: Allocator> OwnedVec<T, A> {
+    pub fn from_slice_in(values: &[T], alloc: A) -> Self {
+        let mut copy = Self::with_capacity_in(values.len(), alloc);
+        copy.extend_from_slice(values);
+        copy
+    }
+
+    pub fn try_extend_from_slice(&mut self, values: &[T]) -> Result<(), AllocFailure> {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.try_extend_from_slice(values) }
+    }
+
+    pub fn extend_from_slice(&mut self, values: &[T]) {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.extend_from_slice(values) }
+    }
+}
+
+impl<T, A: Allocator> Extend<T> for OwnedVec<T, A> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.extend_from_iter(iter) }
+    }
+}
+
+impl<T, A: Allocator> Deref for OwnedVec<T, A> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, A: Allocator> DerefMut for OwnedVec<T, A> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.values.as_mut_slice()
+    }
+}
+
+impl<T, A: Allocator> AsRef<[T]> for OwnedVec<T, A> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Clone, A: Allocator + Clone> Clone for OwnedVec<T, A> {
+    fn clone(&self) -> Self {
+        Self::from_slice_in(self, self.alloc.clone())
+    }
+}
+
+impl<T: core::fmt::Debug, A: Allocator> core::fmt::Debug for OwnedVec<T, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<T: PartialEq, A: Allocator, R: AsRef<[T]> + ?Sized> PartialEq<R> for OwnedVec<T, A> {
+    fn eq(&self, other: &R) -> bool {
+        self.as_slice() == other.as_ref()
+    }
+}
+
+impl<T: Eq, A: Allocator> Eq for OwnedVec<T, A> {}
+
+impl<'a, T, A: Allocator> IntoIterator for &'a OwnedVec<T, A> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Keeps the allocation and any unconsumed elements alive until the iterator drops.
+pub struct IntoItems<T, A: Allocator>(OwnedVec<T, A>);
+
+impl<T, A: Allocator> Iterator for IntoItems<T, A> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.0.values.pop()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.0.len(), Some(self.0.len()))
+    }
+}
+
+impl<T, A: Allocator> IntoIterator for OwnedVec<T, A> {
+    type Item = T;
+    type IntoIter = IntoItems<T, A>;
+    fn into_iter(mut self) -> Self::IntoIter {
+        self.reverse();
+        IntoItems(self)
+    }
+}
+
+impl<T, A: Allocator> DefaultIn<A> for OwnedVec<T, A> {
+    fn try_default_in(alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self::new_in(alloc))
+    }
+}
+
+impl<A: Allocator + Clone, B: Allocator, T: ToValue<A>> ToValue<A> for OwnedVec<T, B> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.as_slice().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone, T: FromValue<A>> FromValue<A> for OwnedVec<T, A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
+        let mut out = Self::with_capacity_in(c.list()?.len().min(wire::INITIAL_ENTRIES), c.alloc().clone());
+        c.each(|item| {
+            out.push(item.get()?);
+            Ok::<(), ShapeError<A>>(())
+        })?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::OwnedVec;
+    use blaze_own::testing::TestHeap;
+    use core::cell::Cell;
+
+    #[test]
+    fn partial_iteration_releases_only_unconsumed_values() {
+        struct Item<'a>(usize, &'a Cell<usize>);
+        impl Drop for Item<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+            }
+        }
+        let drops = Cell::new(0);
+        let mut items = OwnedVec::new_in(TestHeap);
+        items.extend((0..3).map(|index| Item(index, &drops)));
+        let mut iter = items.into_iter();
+        let first = iter.next();
+        assert_eq!(first.as_ref().map(|item| item.0), Some(0));
+        drop(iter);
+        assert_eq!(drops.get(), 2);
+        drop(first);
+        assert_eq!(drops.get(), 3);
+    }
+
+    #[test]
+    fn failed_reserve_preserves_wire_bytes() {
+        let mut bytes = OwnedVec::from_slice_in(b"wire", TestHeap);
+        assert!(bytes.try_reserve(usize::MAX).is_err());
+        assert_eq!(bytes.as_slice(), b"wire");
+    }
+}

@@ -7,7 +7,7 @@ use crate::script::{PropDef, TemplateApplyFn};
 use crate::system::{ObserverBuilder, SystemBuilder};
 use crate::{Access, ComponentId, Entity, EntityView, Get, IntoId, Query, VarValue, host};
 use blaze_ecs::{Entity as EcsEntity, OnInstantiate};
-use blaze_own::{Alloc, Heap};
+use blaze_own::{Alloc, AllocFailure, DropWith, Heap, cap};
 use core::cell::RefCell;
 use std::rc::Rc;
 
@@ -262,19 +262,16 @@ impl<'a> WorldRef<'a> {
     }
 
     /// Serve a Blaze ECS Explorer HTTP request directly against the underlying `blaze_ecs::World`.
-    pub fn handle_explorer_http<'b>(
+    pub fn handle_explorer_http(
         self,
         raw_http: &[u8],
-        alloc: Alloc<'b>,
-    ) -> Result<blaze_own::Vec<u8, Alloc<'b>>, blaze_own::AllocFailure> {
+    ) -> Result<cap::Vec<u8>, AllocFailure> using alloc: Alloc<'_> {
         let (w_alloc, cap) = {
             let mut world = self.core.borrow_mut();
             // The generic Explorer can access any component outside the typed borrow tracker.
             if !world.active_borrows.is_empty() {
                 record_error(-1, "Explorer called during a component borrow");
-                let mut out = blaze_own::Vec::new_in(alloc);
-                out.try_extend_from_slice(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")?;
-                return Ok(out);
+                return cap::Vec::try_from_slice(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
             }
             let w_alloc = world.alloc;
             let cap = with alloc = w_alloc {
@@ -282,14 +279,9 @@ impl<'a> WorldRef<'a> {
             };
             (w_alloc, cap)
         };
-        let mut out = blaze_own::Vec::new_in(alloc);
-        let copied = out.try_extend_from_slice(cap.as_slice());
-        // Release the world's response even if the caller's allocation failed.
-        with alloc = w_alloc {
-            cap.free();
-        }
-        copied?;
-        Ok(out)
+        let copied = cap::Vec::try_from_slice(cap.as_slice());
+        cap.drop_with(w_alloc);
+        copied
     }
 }
 

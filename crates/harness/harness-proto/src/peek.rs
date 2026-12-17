@@ -10,7 +10,8 @@ use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
-use blaze_own::{DefaultIn, String, Vec};
+use blaze_own::{DefaultIn, String};
+use crate::OwnedVec;
 
 use crate::wire::{Out, names, or_default, record};
 
@@ -178,7 +179,7 @@ pub struct GhCheck<A: Allocator> {
 pub struct GhChecks<A: Allocator> {
     pub repo: String<A>,
     pub n: u64,
-    pub checks: Vec<GhCheck<A>, A>,
+    pub checks: OwnedVec<GhCheck<A>, A>,
     /// How many checks the commit has: `checks.len()`, or more past [`CHECKS_MAX`].
     pub total: u64,
     /// Left out of the map when empty.
@@ -192,7 +193,7 @@ impl<A: Allocator + Clone> GhChecks<A> {
         Self {
             repo: String::from_str_in(&r.repo, alloc.clone()),
             n: r.n,
-            checks: Vec::new_in(alloc.clone()),
+            checks: OwnedVec::new_in(alloc.clone()),
             total: 0,
             error: String::new_in(alloc),
         }

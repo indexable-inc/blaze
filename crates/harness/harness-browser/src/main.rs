@@ -313,7 +313,7 @@ fn browser_main(args: &args::Args, alloc: host::Al) -> Result<i32, MainError> {
     let dir_bytes = harness_proto::browser::dir(home_bytes, alloc);
     let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&dir_bytes));
     let service = harness_proto::browser::service_name(home_bytes, alloc);
-    let config = host::Config { service, dir: dir_bytes.into_boxed_slice(), daemon_pid, alloc };
+    let config = host::Config { service, dir: dir_bytes, daemon_pid, alloc };
     std::fs::create_dir_all(&dir).map_err(|error| MainError::CreateDir { path: dir.clone(), error })?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|error| MainError::Chmod { path: dir.clone(), error })?;
     let profile = dir.join("profile");

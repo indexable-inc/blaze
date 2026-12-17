@@ -3,7 +3,8 @@
 //! reads the files as bytes the driver hands in.
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, HostPath, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, HostPath, cap, replace_linear};
+use crate::OwnedVec;
 
 pub type Rgb = [u8; 3];
 
@@ -169,11 +170,40 @@ fn pair(v: &str) -> Option<(f32, f32)> {
     (a.is_finite() && b.is_finite()).then_some((a, b))
 }
 
+/// A font or theme name that can move independently into a warning or config.
+pub struct Name<'a> {
+    text: cap::String,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> Name<'a> {
+    pub fn try_new(value: &str, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let text = with alloc = alloc { cap::String::try_from_str(value) }?;
+        Ok(Self { text, alloc })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl PartialEq for Name<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Drop for Name<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
+    }
+}
+
 /// Font families, in Ghostty's order.
-pub type Families<'a> = Vec<String<Alloc<'a>>, Alloc<'a>>;
+pub type Families<'a> = OwnedVec<'a, Name<'a>>;
 
 /// A host path's bytes, owned (a path as the host spells it: [`HostPath::from_bytes`] reads it).
-pub type PathBytes<'a> = Vec<u8, Alloc<'a>>;
+pub type PathBytes<'a> = OwnedVec<'a, u8>;
 
 /// The user's Ghostty config, as harness reads it.
 #[derive(PartialEq)]
@@ -194,11 +224,11 @@ pub struct Config<'a> {
     pub found: bool,
     /// Every file read or looked for (a theme name's candidates, a missing config), for the
     /// driver's watch.
-    pub watched: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub watched: OwnedVec<'a, PathBytes<'a>>,
 }
 
 /// The theme names a layer's `theme =` line gives: (dark, light).
-pub(crate) type ThemeNames<'a> = (Option<String<Alloc<'a>>>, Option<String<Alloc<'a>>>);
+pub(crate) type ThemeNames<'a> = (Option<Name<'a>>, Option<Name<'a>>);
 
 /// One layer: the main config (with its includes) or the override.
 pub(crate) struct Layer<'a> {
@@ -223,7 +253,7 @@ fn theme_names<'a>(v: &str, alloc: Alloc<'a>) -> Result<ThemeNames<'a>, AllocFai
             both = Some(part);
         }
     }
-    let own = |s: Option<&str>| s.map(|s| String::try_from_str_in(s, alloc)).transpose();
+    let own = |s: Option<&str>| s.map(|s| Name::try_new(s, alloc)).transpose();
     Ok((own(dark.or(both))?, own(light.or(both))?))
 }
 
@@ -234,16 +264,16 @@ impl<'a> Config<'a> {
         Config {
             dark: Colors::UNSET,
             light: Colors::UNSET,
-            font_family: Vec::new_in(alloc),
-            font_family_bold: Vec::new_in(alloc),
-            font_family_italic: Vec::new_in(alloc),
-            font_family_bold_italic: Vec::new_in(alloc),
+            font_family: OwnedVec::new(alloc),
+            font_family_bold: OwnedVec::new(alloc),
+            font_family_italic: OwnedVec::new(alloc),
+            font_family_bold_italic: OwnedVec::new(alloc),
             font_size: None,
             padding_x: None,
             padding_y: None,
             cursor_blink: None,
             found: false,
-            watched: Vec::new_in(alloc),
+            watched: OwnedVec::new(alloc),
         }
     }
 
@@ -254,11 +284,11 @@ impl<'a> Config<'a> {
         }
         let fam = |list: &mut Families<'a>| -> Result<(), AllocFailure> {
             if v.is_empty() {
-                list.clear();
+                list.values.clear();
                 return Ok(());
             }
-            let name = String::try_from_str_in(v, alloc)?;
-            list.try_push(name).map_err(|r| r.why)
+            let name = Name::try_new(v, alloc)?;
+            list.try_push(name)
         };
         match k {
             "theme" => layer.theme = if v.is_empty() { None } else { Some(theme_names(v, alloc)?) },
@@ -351,11 +381,11 @@ pub struct Places<'e> {
 /// Where a layer comes from.
 pub struct Sources<'a> {
     /// Config files, in load order (missing ones skipped).
-    pub configs: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub configs: OwnedVec<'a, PathBytes<'a>>,
     /// Directories a theme name is looked up in, in order.
-    pub theme_dirs: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub theme_dirs: OwnedVec<'a, PathBytes<'a>>,
     /// Applied last: `$HARNESS_HOME/theme`.
-    pub overrides: Vec<PathBytes<'a>, Alloc<'a>>,
+    pub overrides: OwnedVec<'a, PathBytes<'a>>,
     /// What `~/` in an include or a theme path stands for.
     pub home: PathBytes<'a>,
 }
@@ -363,14 +393,14 @@ pub struct Sources<'a> {
 /// `base` joined with `rest` as std's `Path::join` does: `rest` alone when it is rooted.
 pub(crate) fn join_in<'a>(base: &[u8], rest: &[u8], alloc: Alloc<'a>) -> Result<PathBytes<'a>, AllocFailure> {
     let hint = base.len().saturating_add(1).saturating_add(rest.len()).min(4096);
-    let mut out = Vec::try_with_capacity_in(hint, alloc)?;
+    let mut out = OwnedVec::try_with_capacity(hint, alloc)?;
     if rest.first() != Some(&b'/') {
-        out.try_extend_from_slice(base)?;
+        with alloc = alloc { out.values.try_extend_from_slice(base) }?;
         if !base.is_empty() && base.last() != Some(&b'/') {
-            out.try_extend_from_slice(b"/")?;
+            with alloc = alloc { out.values.try_extend_from_slice(b"/") }?;
         }
     }
-    out.try_extend_from_slice(rest)?;
+    with alloc = alloc { out.values.try_extend_from_slice(rest) }?;
     Ok(out)
 }
 
@@ -399,19 +429,19 @@ impl<'a> Sources<'a> {
             Some(h) => join_in(b"", h, alloc)?,
             None => join_in(home, b".harness", alloc)?,
         };
-        let mut theme_dirs = Vec::try_with_capacity_in(3, alloc)?;
-        theme_dirs.push(join_in(&xdg, b"themes", alloc)?);
+        let mut theme_dirs = OwnedVec::try_with_capacity(3, alloc)?;
+        theme_dirs.try_push(join_in(&xdg, b"themes", alloc)?)?;
         if let Some(r) = places.ghostty_resources_dir {
-            theme_dirs.push(join_in(r, b"themes", alloc)?);
+            theme_dirs.try_push(join_in(r, b"themes", alloc)?)?;
         }
-        theme_dirs.push(join_in(b"", b"/Applications/Ghostty.app/Contents/Resources/ghostty/themes", alloc)?);
-        let mut configs = Vec::try_with_capacity_in(4, alloc)?;
-        configs.push(join_in(&xdg, b"config.ghostty", alloc)?);
-        configs.push(join_in(&xdg, b"config", alloc)?);
-        configs.push(join_in(&app, b"config.ghostty", alloc)?);
-        configs.push(join_in(&app, b"config", alloc)?);
-        let mut overrides = Vec::try_with_capacity_in(1, alloc)?;
-        overrides.push(join_in(&harness, b"theme", alloc)?);
+        theme_dirs.try_push(join_in(b"", b"/Applications/Ghostty.app/Contents/Resources/ghostty/themes", alloc)?)?;
+        let mut configs = OwnedVec::try_with_capacity(4, alloc)?;
+        configs.try_push(join_in(&xdg, b"config.ghostty", alloc)?)?;
+        configs.try_push(join_in(&xdg, b"config", alloc)?)?;
+        configs.try_push(join_in(&app, b"config.ghostty", alloc)?)?;
+        configs.try_push(join_in(&app, b"config", alloc)?)?;
+        let mut overrides = OwnedVec::try_with_capacity(1, alloc)?;
+        overrides.try_push(join_in(&harness, b"theme", alloc)?)?;
         Ok(Sources { configs, theme_dirs, overrides, home: join_in(b"", home, alloc)? })
     }
 }

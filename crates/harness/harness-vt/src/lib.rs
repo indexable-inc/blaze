@@ -2,7 +2,7 @@
 //! sans-IO port of Ghostty's) behind the few calls the daemon and the native app make. A core: no IO, every buffer in
 //! the allocator handed in, the theme and the appearance handed in (nothing read from the config or the system here).
 //!
-//! - [`Term::feed`] parses program output; [`Term::query`] parses one terminal query and returns the reply.
+//! - [`Term::feed`] parses program output; [`Term::query`] passes the reply to a reader.
 //! - [`Term::resize`] resizes with reflow (the primary screen rewraps; the alternate screen does not).
 //! - [`Term::rows`] reads the viewport's cells (grapheme, colours, every attribute, wide/spacer, hyperlink) with each
 //!   row's dirty flag; [`Term::cursor`], [`Term::modes`], [`Term::title_in`] and [`Term::pwd_in`] the rest of the state.
@@ -19,7 +19,7 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-use blaze_own::{Alloc, AllocFailure, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, SharedAlloc, cap, replace_linear};
 use blaze_vt::input::key::{EncodeOpts, KeyEvent, OptionAsAlt, Platform};
 use blaze_vt::style::{Color as VtColor, Rgb as VtRgb};
 use blaze_vt::terminal::{DeviceAttributes, Effect, Opts, Terminal, Which};
@@ -75,9 +75,10 @@ impl From<VtColor> for Color {
 
 /// One cell of the grid, its text in the allocator [`Term::rows_in`] was given.
 #[derive(PartialEq, Eq)]
-pub struct Cell<'a> {
+#[blaze::linear]
+pub struct Cell {
     /// Its whole grapheme cluster ("" for a blank or a spacer).
-    pub text: String<Alloc<'a>>,
+    pub text: cap::String,
     pub fg: Color,
     pub bg: Color,
     /// The underline's own colour (SGR 58); `Default` follows the ink.
@@ -96,15 +97,21 @@ pub struct Cell<'a> {
     /// The right half of a wide character, or the pad where one did not fit at a soft-wrapped line's end: draw nothing.
     pub spacer: bool,
     /// The OSC 8 hyperlink it is part of.
-    pub link: Option<String<Alloc<'a>>>,
+    pub link: Option<cap::String>,
 }
 
-impl<'a> Cell<'a> {
+impl<'a> DropWith<Alloc<'a>> for Cell {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        (self.text, self.link).drop_with(alloc);
+    }
+}
+
+impl Cell {
     /// A blank cell in the default style.
     #[must_use]
-    pub fn blank_in(alloc: Alloc<'a>) -> Cell<'a> {
+    pub fn blank() -> Cell {
         Cell {
-            text: String::new_in(alloc),
+            text: cap::String::new(),
             fg: Color::Default,
             bg: Color::Default,
             underline_color: Color::Default,
@@ -125,13 +132,50 @@ impl<'a> Cell<'a> {
 }
 
 /// One viewport row.
-#[derive(PartialEq, Eq)]
 pub struct Row<'a> {
-    pub cells: Vec<Cell<'a>, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    cells: cap::Vec<Cell>,
     /// Changed since the last [`Term::clean`] (conservative: may be set when nothing changed).
     pub dirty: bool,
     /// Soft-wrapped into the next row.
     pub wrapped: bool,
+}
+
+impl Row<'_> {
+    pub fn cells(&self) -> &[Cell] {
+        self.cells.as_slice()
+    }
+}
+
+impl Drop for Row<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.cells, cap::Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
+}
+
+/// Own the viewport while allowing a selected row to outlive the rest.
+pub struct Rows<'a> {
+    alloc: Alloc<'a>,
+    rows: cap::Vec<Row<'a>>,
+}
+
+impl<'a> core::ops::Deref for Rows<'a> {
+    type Target = [Row<'a>];
+    fn deref(&self) -> &Self::Target {
+        self.rows.as_slice()
+    }
+}
+
+impl<'a> Rows<'a> {
+    pub fn take(mut self, index: usize) -> Option<Row<'a>> {
+        (index < self.rows.len()).then(|| self.rows.remove_shift(index))
+    }
+}
+
+impl Drop for Rows<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rows, cap::Vec::new()).drop_with(self.alloc);
+    }
 }
 
 /// The cursor's shape as DECSCUSR sets it.
@@ -355,13 +399,13 @@ impl Term {
         self.note_effects();
     }
 
-    /// Parse `bytes` (normally one terminal query) and return the reply. Set the theme and the appearance first
+    /// Parse `bytes` (normally one terminal query) and pass the reply to `read`. Set the theme and the appearance first
     /// ([`Term::set_theme`], [`Term::set_dark`]) so OSC 4/10/11 follow a theme edit or a light/dark switch.
-    pub fn query(&mut self, bytes: &[u8]) -> Vec<u8, Alloc<'static>> {
+    pub fn query<R>(&mut self, bytes: &[u8], read: impl FnOnce(&[u8]) -> R) -> R {
         drop(self.term.take_replies());
         self.term.feed(bytes);
         self.note_effects();
-        self.term.take_replies()
+        read(&self.term.take_replies())
     }
 
     /// Make `t` the default colours (ink, ground, cursor, the 256-colour palette); colours a program set by OSC stay.
@@ -390,12 +434,12 @@ impl Term {
     }
 
     /// The title, invalid UTF-8 replaced.
-    pub fn title_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+    pub fn title_in<'o>(&self, alloc: Alloc<'o>) -> Result<cap::String, TermError> {
         lossy_in(self.term.title(), alloc)
     }
 
     /// The working directory OSC 7 set, invalid UTF-8 replaced.
-    pub fn pwd_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+    pub fn pwd_in<'o>(&self, alloc: Alloc<'o>) -> Result<cap::String, TermError> {
         lossy_in(self.term.pwd(), alloc)
     }
 
@@ -501,7 +545,7 @@ impl Term {
 
     /// The viewport into `alloc`: its rows of cells (with dirty flags) and the cursor, if it is within the viewport
     /// (check `visible` before drawing it).
-    pub fn rows_in<'o>(&self, alloc: Alloc<'o>) -> Result<(Vec<Row<'o>, Alloc<'o>>, Option<Cursor>), TermError> {
+    pub fn rows_in<'o>(&self, alloc: Alloc<'o>) -> Result<(Rows<'o>, Option<Cursor>), TermError> {
         let s = self.term.screen();
         let back = self.scrollback();
         let top = s.pages.active_top() - back;
@@ -517,17 +561,19 @@ impl Term {
             shape,
             explicit,
         });
-        let mut out = Vec::try_with_capacity_in(nrows, alloc)?;
+        let rows = with alloc = alloc { cap::Vec::try_with_capacity(nrows) }?;
+        let mut out = Rows { alloc, rows };
         for y in 0..nrows {
             let r = top + y;
             let meta = s.pages.row(r);
             let raw = s.pages.cells(r);
-            let mut cells = Vec::try_with_capacity_in(raw.len(), alloc)?;
+            let cells = with alloc = alloc { cap::Vec::try_with_capacity(raw.len()) }?;
+            let mut row = Row { alloc, cells, dirty: meta.dirty || s.all_dirty, wrapped: meta.wrap };
             for &c in raw {
                 let style = s.style(c.style_id());
                 let wide = c.wide();
-                let mut text = String::new_in(alloc);
-                let spacer = self.append_cell(&mut text, c, "")?;
+                let mut text = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+                let spacer = with alloc = alloc { self.append_cell(&mut text, c, "") }?;
                 let link = match s.cell_link(c) {
                     0 => None,
                     id => match s.links.get(id) {
@@ -536,8 +582,8 @@ impl Term {
                     },
                 };
                 let f = style.flags;
-                cells.push(Cell {
-                    text,
+                let cell = Cell {
+                    text: LinearGuard::dismiss(text),
                     fg: style.fg.into(),
                     bg: style.bg.into(),
                     underline_color: style.underline_color.into(),
@@ -553,15 +599,23 @@ impl Term {
                     wide: wide == blaze_vt::page::Wide::Wide,
                     spacer,
                     link,
-                });
+                };
+                let pushed = with alloc = alloc { row.cells.try_push(cell) };
+                if let Err(r) = pushed {
+                    r.value.drop_with(alloc);
+                    return Err(r.why.into());
+                }
             }
-            out.push(Row { cells, dirty: meta.dirty || s.all_dirty, wrapped: meta.wrap });
+            let pushed = with alloc = alloc { out.rows.try_push(row) };
+            if let Err(r) = pushed {
+                return Err(r.why.into());
+            }
         }
         Ok((out, cursor))
     }
 
     /// [`Term::rows_in`] in the terminal's own allocator.
-    pub fn rows(&self) -> Result<(Vec<Row<'static>, Alloc<'static>>, Option<Cursor>), TermError> {
+    pub fn rows(&self) -> Result<(Rows<'static>, Option<Cursor>), TermError> {
         self.rows_in(self.alloc.local())
     }
 
@@ -582,7 +636,7 @@ impl Term {
     }
 
     /// The viewport as text into `alloc`: one line per row, trailing blanks trimmed, trailing empty lines dropped.
-    pub fn text_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+    pub fn text_in<'o>(&self, alloc: Alloc<'o>) -> Result<cap::String, TermError> {
         let pages = &self.term.screen().pages;
         let top = pages.active_top() - self.scrollback();
         let mut out = self.read_text((top, 0), (top + pages.rows() - 1, pages.cols()), false, alloc)?;
@@ -597,7 +651,7 @@ impl Term {
         (r0, c0): (u16, u16),
         (r1, c1): (u16, u16),
         alloc: Alloc<'o>,
-    ) -> Result<String<Alloc<'o>>, TermError> {
+    ) -> Result<cap::String, TermError> {
         let pages = &self.term.screen().pages;
         let top = pages.active_top() - self.scrollback();
         let start = (top + usize::from(r0), usize::from(c0));
@@ -613,12 +667,14 @@ impl Term {
     pub fn selection_text(
         &self,
         ((r0, c0), (r1, c1)): ((i64, u16), (i64, u16)),
-    ) -> Result<String<Alloc<'static>>, TermError> {
+    ) -> Result<LinearGuard<cap::String, impl FnOnce(cap::String)>, TermError> {
+        let alloc = self.alloc.local();
+        let guard = move |s: cap::String| s.drop_with(alloc);
         let pages = &self.term.screen().pages;
         let top = i64::try_from(pages.active_top()).unwrap_or(i64::MAX);
         let last = i64::try_from(pages.rows()).unwrap_or(i64::MAX) - 1;
         if r1 < -top || r0 > last {
-            return Ok(String::new_in(self.alloc.local()));
+            return Ok(LinearGuard::new(cap::String::new(), guard));
         }
         let page_row = |r| usize::try_from(top.saturating_add(r)).unwrap_or(0);
         let start = if r0 < -top { (0, 0) } else { (page_row(r0), usize::from(c0)) };
@@ -627,7 +683,7 @@ impl Term {
         } else {
             (page_row(r1), usize::from(c1) + 1)
         };
-        self.read_text(start, end, true, self.alloc.local())
+        Ok(LinearGuard::new(self.read_text(start, end, true, alloc)?, guard))
     }
 
     /// Read page cells directly. A text query needs neither styles nor hyperlink copies.
@@ -637,16 +693,16 @@ impl Term {
         (r1, c1): (usize, usize),
         join_wraps: bool,
         alloc: Alloc<'o>,
-    ) -> Result<String<Alloc<'o>>, TermError> {
+    ) -> Result<cap::String, TermError> {
         let pages = &self.term.screen().pages;
-        let mut out = String::new_in(alloc);
+        let mut out = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
         for r in r0..=r1 {
             let cells = pages.cells(r);
             let to = if r == r1 { c1.min(cells.len()) } else { cells.len() };
             let from = if r == r0 { c0.min(to) } else { 0 };
             let begin = out.len();
             for &cell in cells.iter().take(to).skip(from) {
-                self.append_cell(&mut out, cell, " ")?;
+                with alloc = alloc { self.append_cell(&mut out, cell, " ") }?;
             }
             if r == r1 || !join_wraps || !pages.row(r).wrap {
                 if let Some(line) = out.as_str().get(begin..) {
@@ -654,20 +710,20 @@ impl Term {
                     out.truncate(end);
                 }
                 if r != r1 {
-                    out.try_push('\n')?;
+                    with alloc = alloc { out.try_push('\n') }?;
                 }
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Append one grapheme and report whether this was a spacer cell.
     fn append_cell(
         &self,
-        out: &mut String<Alloc<'_>>,
+        out: &mut cap::String,
         cell: blaze_vt::page::Cell,
         blank: &str,
-    ) -> Result<bool, AllocFailure> {
+    ) -> Result<bool, AllocFailure> using alloc: Alloc<'_> {
         if matches!(cell.wide(), blaze_vt::page::Wide::SpacerTail | blaze_vt::page::Wide::SpacerHead) {
             return Ok(true);
         }
@@ -682,12 +738,12 @@ impl Term {
         Ok(false)
     }
 
-    /// Escape codes that rebuild this terminal's state on a fresh one of the same size: blaze-vt's canonical
+    /// Lend `read` the escape codes that rebuild this terminal's state on a fresh one of the same size: blaze-vt's canonical
     /// snapshot streams (`snapshot::capture`) joined into the one stream a client feeds itself: the primary screen
     /// with its history, styles, hyperlinks, palette, title and pwd; then, when the alternate screen is shown,
     /// `CSI ? 1049 h` and the alternate screen with the modes, cursor and pen. The snapshot's soft-wrap marks are
     /// not in any stream (a gap: a fresh client rewraps those rows as hard breaks on its next resize).
-    pub fn vt_snapshot_in<'o>(&self, alloc: Alloc<'o>) -> Result<Vec<u8, Alloc<'o>>, TermError> {
+    pub fn vt_snapshot_in<R>(&self, alloc: Alloc<'_>, read: impl FnOnce(&[u8]) -> R) -> Result<R, TermError> {
         let snap = self.term.snapshot_vt(alloc)?;
         let mut out = snap.primary_vt;
         if snap.active_alt {
@@ -696,10 +752,10 @@ impl Term {
                 out.try_extend_from_slice(alt)?;
             }
         }
-        Ok(out)
+        Ok(read(&out))
     }
 
-    /// The bytes a key event sends, encoded the way the program asked (cursor/keypad modes, kitty flags, ...).
+    /// Drop the returned buffer with `alloc`. The bytes a key event sends, encoded the way the program asked (cursor/keypad modes, kitty flags, ...).
     /// `text` is what the key typed (None for none); `unshifted` the key's character without modifiers.
     pub fn encode_key_in<'o>(
         &self,
@@ -709,7 +765,7 @@ impl Term {
         text: Option<&str>,
         unshifted: Option<char>,
         alloc: Alloc<'o>,
-    ) -> Result<Vec<u8, Alloc<'o>>, TermError> {
+    ) -> Result<cap::Vec<u8>, TermError> {
         let event = KeyEvent {
             action,
             key: k,
@@ -722,37 +778,37 @@ impl Term {
         let opts: EncodeOpts = self.term.input_opts(Platform::MacOs, OptionAsAlt::False);
         // Start small even for long input. Only grow after the encoder fills the buffer.
         let mut size = key::max_len(&event).min(4096);
-        let mut out = Vec::try_with_capacity_in(size, alloc)?;
+        let mut out = LinearGuard::new(cap::Vec::new(), |v: cap::Vec<u8>| v.drop_with(alloc));
         loop {
-            out.resize(size, 0);
+            with alloc = alloc { out.try_resize(size, 0) }?;
             // On BufferFull discard the partial escape sequence and retry the whole key.
             match key::encode(&event, &opts, &mut out) {
                 Ok(bytes) => {
                     let n = bytes.len();
                     out.truncate(n);
-                    return Ok(out);
+                    return Ok(LinearGuard::dismiss(out));
                 }
                 Err(_) => {
                     size = size.saturating_mul(2).max(1);
-                    out.try_reserve(size - out.len())?;
                 }
             }
         }
     }
 }
 
-fn push_cp(s: &mut String<Alloc<'_>>, cp: u32) -> Result<(), AllocFailure> {
+fn push_cp(s: &mut cap::String, cp: u32) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     s.try_push(char::from_u32(cp).unwrap_or('\u{fffd}'))
 }
 
 /// `bytes` as text in `alloc`, each invalid sequence as U+FFFD (std's `from_utf8_lossy`).
-fn lossy_in<'o>(bytes: &[u8], alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
-    let mut s = String::try_with_capacity_in(bytes.len().min(4096), alloc)?;
+fn lossy_in<'o>(bytes: &[u8], alloc: Alloc<'o>) -> Result<cap::String, TermError> {
+    let text = with alloc = alloc { cap::String::try_with_capacity(bytes.len().min(4096)) }?;
+    let mut s = LinearGuard::new(text, |s: cap::String| s.drop_with(alloc));
     for chunk in bytes.utf8_chunks() {
-        s.try_push_str(chunk.valid())?;
+        with alloc = alloc { s.try_push_str(chunk.valid()) }?;
         if !chunk.invalid().is_empty() {
-            s.try_push('\u{fffd}')?;
+            with alloc = alloc { s.try_push('\u{fffd}') }?;
         }
     }
-    Ok(s)
+    Ok(LinearGuard::dismiss(s))
 }

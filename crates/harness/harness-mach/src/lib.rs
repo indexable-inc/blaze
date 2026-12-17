@@ -40,24 +40,6 @@ use blaze_text::{Put, Show, Writes};
 pub mod codec;
 pub mod iosurface;
 
-/// A static C string for Apple framework names and loader symbols.
-/// Reject interior NULs at compile time.
-#[macro_export]
-macro_rules! c_str {
-    ($text:literal) => {{
-        const NAME: &::core::ffi::CStr = match ::core::ffi::CStr::from_bytes_with_nul(
-            concat!($text, "\0").as_bytes(),
-        ) {
-            Ok(name) => name,
-            Err(_) => c"",
-        };
-        // An interior NUL can only occur in a nonempty literal. Reject that
-        // case during type checking, before the empty name could escape.
-        const _: [(); concat!($text).len()] = [(); NAME.to_bytes().len()];
-        NAME
-    }};
-}
-
 type MachPort = u32;
 type KernReturn = c_int;
 

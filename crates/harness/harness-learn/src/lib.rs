@@ -38,3 +38,77 @@ pub use intent::Intent;
 pub use course::{Course, CourseError, Lesson, Step};
 pub use memory::{Day, Memory, Progress, Streak, Unread, UnreadEntries};
 pub use run::{Input, Mark, Run, Summary, View};
+
+use core::alloc::Allocator;
+use blaze_own::{AllocFailure, CloneIn, DropWith, Erased, cap, replace_linear};
+
+/// Independently movable course and progress lists. The owner releases partial
+/// lists when an element fails to decode or clone.
+pub struct OwnedVec<T, A: Allocator> {
+    values: cap::Vec<T>,
+    alloc: A,
+}
+
+impl<T, A: Allocator> OwnedVec<T, A> {
+    pub fn new_in(alloc: A) -> Self {
+        Self { values: cap::Vec::new(), alloc }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    pub fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.try_push(value) }.map_err(|r| r.why)
+    }
+
+    fn push(&mut self, value: T) {
+        let storage = Erased::new(&self.alloc);
+        with alloc = storage.handle() { self.values.push(value) }
+    }
+
+    #[cfg(test)]
+    fn from_array_in<const N: usize>(items: [T; N], alloc: A) -> Self {
+        let mut out = Self::new_in(alloc);
+        for item in items {
+            out.push(item);
+        }
+        out
+    }
+}
+
+impl<T, A: Allocator> core::ops::Deref for OwnedVec<T, A> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T, A: Allocator> core::ops::DerefMut for OwnedVec<T, A> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.values.as_mut_slice()
+    }
+}
+
+impl<T, A: Allocator> Drop for OwnedVec<T, A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.values, cap::Vec::new()).drop_with(storage.handle());
+    }
+}
+
+impl<T: CloneIn<B>, A: Allocator, B: Allocator + Copy> CloneIn<B> for OwnedVec<T, A> {
+    type In = OwnedVec<T::In, B>;
+
+    fn try_clone_in(&self, alloc: B) -> Result<Self::In, AllocFailure> {
+        let storage = Erased::new(&alloc);
+        let mut out = OwnedVec::new_in(alloc);
+        with alloc = storage.handle() { out.values.try_reserve_exact(self.len()) }?;
+        for item in self.iter() {
+            out.try_push(item.try_clone_in(alloc)?)?;
+        }
+        Ok(out)
+    }
+}

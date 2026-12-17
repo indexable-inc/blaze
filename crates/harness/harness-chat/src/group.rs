@@ -11,7 +11,8 @@
 use core::alloc::Allocator;
 
 use blaze_data::Value;
-use blaze_own::{String, Vec};
+use blaze_own::String;
+use harness_proto::OwnedVec;
 use blaze_text::{Put, Writes, text_in};
 
 use crate::{Detail, Item, Transcript};
@@ -333,14 +334,14 @@ pub struct Call<A: Allocator> {
     /// The call's block id: the key its fold state is kept by.
     pub block: String<A>,
     /// What it did, one act per step that went well or still runs (a call that edited three files is three edits).
-    pub acts: Vec<Act, A>,
+    pub acts: OwnedVec<Act, A>,
     /// What it could not do: one act per step that failed (a cell that threw with no step of its own: one Cell).
-    pub fails: Vec<Act, A>,
+    pub fails: OwnedVec<Act, A>,
     /// What each act that went well was done to, where it names one ([`name_of`]: a file, a command, a host), in order:
     /// what a run's words say instead of a bare count.
-    pub names: Vec<(Act, String<A>), A>,
+    pub names: OwnedVec<(Act, String<A>), A>,
     /// Each failure in one plain sentence ([`plain`]), in order.
-    pub why: Vec<String<A>, A>,
+    pub why: OwnedVec<String<A>, A>,
     /// It failed: an error result, a cell that threw, a step that failed (a command's non-zero exit).
     pub failed: bool,
     /// Still running.
@@ -383,7 +384,7 @@ fn draws<A: Allocator>(ui: &Value<A>) -> bool {
 pub fn call<A: Allocator + Copy, B: Allocator + Copy>(t: &Transcript<A>, i: usize, alloc: B) -> Option<Call<B>> {
     let Item::Tool { block, name, input, result, done, .. } = t.items.get(i)? else { return None };
     let detail: Option<&Detail<A>> = t.details.get(block.as_str());
-    let (mut acts, mut fails, mut why, mut names) = (Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc));
+    let (mut acts, mut fails, mut why, mut names) = (OwnedVec::new_in(alloc), OwnedVec::new_in(alloc), OwnedVec::new_in(alloc), OwnedVec::new_in(alloc));
     match detail {
         Some(d) => {
             for e in d.effects.iter() {
@@ -491,9 +492,9 @@ fn name_of<A: Allocator>(act: Act, target: &str, alloc: A) -> Option<String<A>> 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Run<A: Allocator> {
     /// Item indices from the run's first call to its last, the reasoning between them included.
-    pub items: Vec<usize, A>,
+    pub items: OwnedVec<usize, A>,
     /// Its calls (item index and call), in order.
-    pub calls: Vec<(usize, Call<A>), A>,
+    pub calls: OwnedVec<(usize, Call<A>), A>,
 }
 
 impl<A: Allocator> Run<A> {
@@ -520,8 +521,8 @@ impl<A: Allocator> Run<A> {
 
     /// Its failures, one plain sentence each, in order, each said once (borrowed from its calls; the list in `alloc`).
     #[must_use]
-    pub fn why<B: Allocator>(&self, alloc: B) -> Vec<&str, B> {
-        let mut out = Vec::new_in(alloc);
+    pub fn why<B: Allocator>(&self, alloc: B) -> OwnedVec<&str, B> {
+        let mut out = OwnedVec::new_in(alloc);
         for w in self.calls.iter().flat_map(|(_, c)| c.why.iter()) {
             if !out.contains(&w.as_str()) {
                 out.push(w.as_str());
@@ -547,7 +548,7 @@ pub enum Piece<A: Allocator> {
 /// The transcript's items as pieces.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Grouped<A: Allocator> {
-    pub pieces: Vec<Piece<A>, A>,
+    pub pieces: OwnedVec<Piece<A>, A>,
 }
 
 /// An item that draws nothing (a block not yet written to, reasoning with no words) or only reasoning: it neither ends a
@@ -563,13 +564,13 @@ fn quiet<A: Allocator>(it: &Item<A>) -> bool {
 /// The calls (and quiet items after each) gathered since the last thing that ends a run, as pieces: a run when there
 /// are two calls or more (the quiet items before its first call and after its last outside it: nothing came after
 /// those yet), else each an item. Leaves the call list empty.
-fn flush<B: Allocator + Copy>(pending: core::ops::Range<usize>, calls: &mut Vec<(usize, Call<B>), B>, pieces: &mut Vec<Piece<B>, B>, alloc: B) {
+fn flush<B: Allocator + Copy>(pending: core::ops::Range<usize>, calls: &mut OwnedVec<(usize, Call<B>), B>, pieces: &mut OwnedVec<Piece<B>, B>, alloc: B) {
     if let [(first, _), .., (last, _)] = calls.as_slice() {
         let (first, last) = (*first, *last);
         pieces.extend((pending.start..first).map(Piece::Item));
-        let mut inside = Vec::new_in(alloc);
+        let mut inside = OwnedVec::new_in(alloc);
         inside.extend(first..=last);
-        let calls = core::mem::replace(calls, Vec::new_in(alloc));
+        let calls = core::mem::replace(calls, OwnedVec::new_in(alloc));
         pieces.push(Piece::Run(Run { items: inside, calls }));
         pieces.extend((last + 1..pending.end).map(Piece::Item));
     } else {
@@ -582,9 +583,9 @@ impl<B: Allocator + Copy> Grouped<B> {
     /// Group a transcript's items, in `alloc`.
     #[must_use]
     pub fn of<A: Allocator + Copy>(t: &Transcript<A>, alloc: B) -> Self {
-        let mut pieces = Vec::new_in(alloc);
+        let mut pieces = OwnedVec::new_in(alloc);
         let mut start = 0;
-        let mut calls = Vec::new_in(alloc);
+        let mut calls = OwnedVec::new_in(alloc);
         for (i, it) in t.items.iter().enumerate() {
             match call(t, i, alloc) {
                 Some(c) if !c.draws => calls.push((i, c)),

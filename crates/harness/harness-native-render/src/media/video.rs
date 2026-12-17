@@ -419,24 +419,17 @@ impl Videos {
     }
 
     /// CoreVideo's Metal texture cache, made once.
-    fn cache(&mut self) -> Result<&CVMetalTextureCache, &str> {
-        let dev = &self.dev;
-        let made = self.cache.get_or_insert_with(|| {
-            let mut out: *mut CVMetalTextureCache = core::ptr::null_mut();
-            // SAFETY: a live device, no attributes, and a valid place for the result (+1, Create rule).
-            let r = unsafe { CVMetalTextureCache::create(None, None, dev, None, NonNull::from(&mut out)) };
-            let cache = NonNull::new(out).map(|c| {
-                // SAFETY: adopt the Create retain immediately, including on a status error.
-                unsafe { CFRetained::from_raw(c) }
-            });
-            match cache.filter(|_| r == kCVReturnSuccess) {
-                Some(c) => Ok(c),
-                None => Err(format!("CoreVideo made no Metal texture cache (CVReturn {r})")),
-            }
+    fn make_cache(dev: &Dev) -> Result<CFRetained<CVMetalTextureCache>, String> {
+        let mut out: *mut CVMetalTextureCache = core::ptr::null_mut();
+        // SAFETY: a live device, no attributes, and a valid place for the result (+1, Create rule).
+        let r = unsafe { CVMetalTextureCache::create(None, None, dev, None, NonNull::from(&mut out)) };
+        let cache = NonNull::new(out).map(|c| {
+            // SAFETY: adopt the Create retain immediately, including on a status error.
+            unsafe { CFRetained::from_raw(c) }
         });
-        match made {
-            Ok(c) => Ok(&**c),
-            Err(why) => Err(why.as_str()),
+        match cache.filter(|_| r == kCVReturnSuccess) {
+            Some(c) => Ok(c),
+            None => Err(format!("CoreVideo made no Metal texture cache (CVReturn {r})")),
         }
     }
 
@@ -445,7 +438,7 @@ impl Videos {
     pub(crate) fn prepare(&mut self, specs: &[&VideoSpec], sampled: &HashSet<u64>, now: Instant, done: u64) {
         let mtm = MainThreadMarker::new();
         if self.cache.is_none() && !specs.is_empty() {
-            let _ = self.cache();
+            self.cache = Some(Self::make_cache(&self.dev));
         }
         if let Some(Ok(c)) = &self.cache {
             // CoreVideo asks for this periodically: it recycles textures no one holds.

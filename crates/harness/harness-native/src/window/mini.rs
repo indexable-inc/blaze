@@ -175,14 +175,8 @@ impl Mini {
             (false, _) => (1.0, 1.0, 1.0, 0.14),
         };
         // No implicit animation: a layer's change lands at once, as everything in the app does.
-        struct Commit;
-        impl Drop for Commit {
-            fn drop(&mut self) {
-                CATransaction::commit();
-            }
-        }
         CATransaction::begin();
-        let _commit = Commit;
+        let _commit = bstd::safety::ScopeGuard::new((), |()| CATransaction::commit());
         CATransaction::setDisableActions(true);
         self.plate.setBorderColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(edge.0, edge.1, edge.2, edge.3).CGColor()));
         self.draw(&block::picture(face, crate::narrow(now - self.since)));

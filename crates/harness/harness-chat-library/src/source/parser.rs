@@ -7,7 +7,8 @@ use core::alloc::Allocator;
 
 use blaze_data::Value;
 use blaze_json::{Limits, Duplicates, WriteError, WriteOptions};
-use blaze_own::{String, Vec};
+use blaze_own::{AllocFailure, String};
+use harness_proto::OwnedVec;
 use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
 use bstd::time::{DateTime, TimeError};
 use harness_proto::event::{Body, Event, Kind};
@@ -28,6 +29,8 @@ pub struct ParseError<A: Allocator> {
 
 /// Why a record is refused.
 pub enum ParseWhy<A: Allocator> {
+    /// The list of normalized events could not grow.
+    Events(AllocFailure),
     /// A snapshot past the in-memory limit (the streaming reader takes it).
     SnapshotTooLarge { len: u64, most: u64 },
     /// One JSONL record past the record limit.
@@ -59,6 +62,7 @@ impl<A: Allocator> Show for ParseError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str("chat source ").str(&self.path);
         match &self.why {
+            ParseWhy::Events(error) => _ = out.show(&self.at).str(": growing event list: ").put_display(error),
             ParseWhy::SnapshotTooLarge { most, .. } => {
                 _ = out.str(" exceeds the ").int(*most).str("-byte in-memory snapshot limit; use its streaming source reader");
             }
@@ -145,7 +149,7 @@ pub(super) struct State<'s, A: Allocator> {
     source: &'s Source<A>,
     alloc: A,
     session: Session<A>,
-    events: Vec<Event<A>, A>,
+    events: OwnedVec<Event<A>, A>,
     text: String<A>,
     title_priority: u8,
     subagent: String<A>,
@@ -171,7 +175,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 path: String::from_str_in(&source.path, alloc),
                 harness_id: source.harness_id,
             },
-            events: Vec::new_in(alloc),  // the selected source's normalized events
+            events: OwnedVec::new_in(alloc),  // the selected source's normalized events
             text: String::new_in(alloc), // the full searchable conversation, owned by this one source parse
             title_priority: 0,
             subagent: empty(),
@@ -181,6 +185,12 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
 
     fn fail(&self, why: ParseWhy<A>) -> ParseError<A> {
         ParseError { path: String::from_str_in(&self.source.path, self.alloc), at: self.at, why }
+    }
+
+    // The parse stops here. Move the path out so reporting exhaustion needs no allocation.
+    fn events_failed(&mut self, error: AllocFailure) -> ParseError<A> {
+        let path = core::mem::replace(&mut self.session.path, String::new_in(self.alloc));
+        ParseError { path, at: self.at, why: ParseWhy::Events(error) }
     }
 
     fn s(&self, text: &str) -> String<A> {
@@ -257,8 +267,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
             | Body::Busy { .. } | Body::BlockStart { .. } | Body::Delta { .. } | Body::ToolStart { .. }
             | Body::ToolDelta { .. } | Body::ToolDetail(_) => {}
         }
-        self.events.push(Event { ts, body });
-        Ok(())
+        self.events.try_push(Event { ts, body }).map_err(|refused| self.events_failed(refused.why))
     }
 
     /// A record's time: its `timestamp` (milliseconds, or RFC 3339 text), else the file's modification time.
@@ -318,7 +327,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 if let Some(said) = content.and_then(Value::as_str) {
                     if ty == "user" {
                         self.title(said, 1);
-                        self.push(ts, Body::User { text: self.s(said), images: Vec::new_in(self.alloc) })?;
+                        self.push(ts, Body::User { text: self.s(said), images: OwnedVec::new_in(self.alloc) })?;
                     } else {
                         self.push(ts, Body::Block { block: id, kind: Kind::Text, text: self.s(said) })?;
                     }
@@ -330,7 +339,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                                 if let Some(said) = text(b, "text") {
                                     if ty == "user" {
                                         self.title(said, 1);
-                                        self.push(ts, Body::User { text: self.s(said), images: Vec::new_in(self.alloc) })?;
+                                        self.push(ts, Body::User { text: self.s(said), images: OwnedVec::new_in(self.alloc) })?;
                                     } else {
                                         self.push(ts, Body::Block { block, kind: Kind::Text, text: self.s(said) })?;
                                     }
@@ -413,7 +422,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                         let said = content_text(p.get("content"), self.alloc);
                         if !said.is_empty() {
                             self.title(&said, 1);
-                            self.push(ts, Body::User { text: said, images: Vec::new_in(self.alloc) })?;
+                            self.push(ts, Body::User { text: said, images: OwnedVec::new_in(self.alloc) })?;
                         }
                     }
                     "message" if role == Some("assistant") => {
@@ -590,7 +599,7 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 effort: (!s.effort.is_empty()).then(|| String::from_str_in(&s.effort, a)),
             };
             let ts = self.events.first().map_or(self.source.modified_ms, |e| e.ts);
-            self.events.insert_shift(0, Event { ts, body });
+            self.events.try_push_front(Event { ts, body }).map_err(|refused| self.events_failed(refused.why))?;
         }
         Ok(Parsed { session: self.session, events: self.events, text: self.text })
     }

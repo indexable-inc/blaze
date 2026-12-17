@@ -10,7 +10,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, CloneIn, DropWith, Erased, String, Vec, VecDeque, cap, replace_linear};
+use blaze_own::{Alloc, CloneIn, DropWith, Erased, LinearGuard, String, cap, replace_linear};
+
+use crate::OwnedVec;
 
 use crate::course::{Course, Lesson, STEPS_MAX, Step, check_key};
 use crate::memory::{Day, Progress, count_f32};
@@ -66,7 +68,7 @@ pub struct Summary<A: Allocator> {
     pub asked: usize,
     pub right_first: usize,
     /// The checks missed at least once, by key.
-    pub missed: Vec<String<A>, A>,
+    pub missed: OwnedVec<String<A>, A>,
 }
 
 struct Item<A: Allocator> {
@@ -88,9 +90,9 @@ pub struct Run<A: Allocator> {
     course: String<A>,
     of: Of<A>,
     items: cap::Vec<Item<A>>,
-    queue: VecDeque<usize, A>,
+    queue: cap::VecDeque<usize>,
     picked: Option<usize>,
-    typed: String<A>,
+    typed: cap::String,
     order: cap::Vec<usize>,
     mark: Option<Mark>,
     seed: u64,
@@ -102,7 +104,9 @@ impl<A: Allocator> Drop for Run<A> {
     fn drop(&mut self) {
         let storage = Erased::new(&self.alloc);
         replace_linear(&mut self.items, cap::Vec::new()).drop_with(storage.handle());
+        replace_linear(&mut self.queue, cap::VecDeque::new()).drop_with(storage.handle());
         replace_linear(&mut self.order, cap::Vec::new()).drop_with(storage.handle());
+        replace_linear(&mut self.typed, cap::String::new()).drop_with(storage.handle());
     }
 }
 
@@ -178,14 +182,16 @@ impl<A: Allocator + Copy> Run<A> {
 
     fn new(course: &Course<A>, of: Of<A>, capacity: usize, seed: u64, alloc: A) -> Run<A> {
         let storage = Erased::new(&alloc);
-        let queue = VecDeque::with_capacity_in(capacity, alloc);
+        let queue = with alloc = storage.handle() { cap::VecDeque::with_capacity(capacity) };
+        // Cloning the id or allocating the items can unwind before Run owns the queue.
+        let queue = LinearGuard::new(queue, |q| q.drop_with(storage.handle()));
         Run {
             course: course.id.clone_in(alloc),
             of,
             items: with alloc = storage.handle() { cap::Vec::with_capacity(capacity) },
-            queue,
+            queue: LinearGuard::dismiss(queue),
             picked: None,
-            typed: String::new_in(alloc),
+            typed: cap::String::new(),
             order: cap::Vec::new(),
             mark: None,
             seed,
@@ -197,9 +203,9 @@ impl<A: Allocator + Copy> Run<A> {
     fn enqueue(&mut self, lesson: &str, step: &Step<A>) {
         let lesson = String::from_str_in(lesson, self.alloc);
         let step = step.clone_in(self.alloc);
-        self.queue.push_back(self.items.len());
         let storage = Erased::new(&self.alloc);
         with alloc = storage.handle() {
+            self.queue.push_back(self.items.len());
             self.items.push(Item { lesson, step, first: None, passed: false, seen: 0 });
         }
     }
@@ -250,7 +256,8 @@ impl<A: Allocator + Copy> Run<A> {
             }
             Input::Type(s) if self.mark.is_none() && matches!(item.step, Step::Fill { .. }) => {
                 self.typed.clear();
-                self.typed.push_str(s);
+                let storage = Erased::new(&self.alloc);
+                with alloc = storage.handle() { self.typed.push_str(s); }
             }
             Input::Move { from, to } if self.mark.is_none() && from < self.order.len() && to < self.order.len() => {
                 let x = self.order.remove_shift(from);
@@ -280,13 +287,19 @@ impl<A: Allocator + Copy> Run<A> {
         let Some(item) = self.items.get_mut(i) else { return };
         self.queue.pop_front();
         if self.mark == Some(Mark::Wrong) {
-            self.queue.insert_shift(AGAIN_AFTER.min(self.queue.len()), i);
+            // Reinsert the miss after at most AGAIN_AFTER steps, shifting only that prefix.
+            let mut front = i;
+            for slot in self.queue.iter_mut().take(AGAIN_AFTER).rev() {
+                core::mem::swap(slot, &mut front);
+            }
+            let storage = Erased::new(&self.alloc);
+            with alloc = storage.handle() { self.queue.push_front(front); }
         } else {
             item.passed = true;
         }
         if self.queue.is_empty() {
             let checks = || self.items.iter().filter(|it| it.step.check_id().is_some());
-            let mut missed = Vec::new_in(self.alloc);
+            let mut missed = OwnedVec::new_in(self.alloc);
             for it in checks().filter(|it| it.first == Some(Mark::Wrong)) {
                 if let Some(id) = it.step.check_id() {
                     missed.push(check_key(&self.course, &it.lesson, id, self.alloc));
@@ -362,19 +375,19 @@ mod tests {
     }
 
     fn course() -> Course<TestHeap> {
-        let steps = Vec::from_array_in(
+        let steps = OwnedVec::from_array_in(
             [
                 Step::Read { title: s("Idea"), body: s("One idea."), code: s("") },
                 Step::Choice {
                     id: s("c"),
                     prompt: s("?"),
                     code: s(""),
-                    options: Vec::from_array_in([s("a"), s("b")], H),
+                    options: OwnedVec::from_array_in([s("a"), s("b")], H),
                     answer: 1,
                     why: s("b"),
                 },
-                Step::Fill { id: s("f"), prompt: s("_"), answer: s("Mutable"), accept: Vec::from_array_in([s("unique")], H), why: s("w") },
-                Step::Order { id: s("o"), prompt: s("order"), items: Vec::from_array_in([s("1"), s("2"), s("3")], H), why: s("w") },
+                Step::Fill { id: s("f"), prompt: s("_"), answer: s("Mutable"), accept: OwnedVec::from_array_in([s("unique")], H), why: s("w") },
+                Step::Order { id: s("o"), prompt: s("order"), items: OwnedVec::from_array_in([s("1"), s("2"), s("3")], H), why: s("w") },
             ],
             H,
         );
@@ -382,7 +395,7 @@ mod tests {
             id: s("k"),
             title: s("K"),
             goal: s("g"),
-            lessons: Vec::from_array_in([Lesson { id: s("l"), title: s("L"), about: s("a"), steps }], H),
+            lessons: OwnedVec::from_array_in([Lesson { id: s("l"), title: s("L"), about: s("a"), steps }], H),
         }
     }
 
@@ -453,7 +466,10 @@ mod tests {
         assert!(missed.len() == 1 && missed[0] == "k/l/c");
         let m = p.checks.get("k/l/c").copied().unwrap();
         assert_eq!((m.recalled, m.missed, m.due), (0, 1, 3), "right on the second look is not a recall");
-        let due = p.due(&c, 3);
+        let heap = blaze_own::testing::heap().alloc();
+        let due = with alloc = heap { p.due(&c, 3) }.unwrap();
+        let due = LinearGuard::new(due, |v| v.drop_with(heap));
+        assert_eq!(due.len(), p.due_count(&c, 3));
         assert!(due.len() == 1 && due[0] == ("l", "c"));
     }
 
@@ -464,8 +480,13 @@ mod tests {
         p.finish_lesson("k", "l", 0);
         p.record("k/l/c", true, 0);
         p.record("k/l/f", true, 0);
-        assert!(Run::review(&c, &p.due(&c, 0), 1, H).is_none(), "nothing is due the day it was learned");
-        let due = p.due(&c, 1);
+        let heap = blaze_own::testing::heap().alloc();
+        let checks = |day| {
+            let due = with alloc = heap { p.due(&c, day) }.unwrap();
+            LinearGuard::new(due, |v| v.drop_with(heap))
+        };
+        assert!(Run::review(&c, &checks(0), 1, H).is_none(), "nothing is due the day it was learned");
+        let due = checks(1);
         let mut run = Run::review(&c, &due, 1, H).unwrap();
         assert!(run.lesson_id().is_none());
         for _ in 0..2 {
@@ -482,7 +503,7 @@ mod tests {
             run.step(Input::Next, &mut p, 1);
         }
         assert!(run.view().is_none());
-        assert!(p.due(&c, 1).is_empty());
+        assert_eq!(p.due_count(&c, 1), 0);
         assert_eq!(p.streak.days, 2);
     }
 }

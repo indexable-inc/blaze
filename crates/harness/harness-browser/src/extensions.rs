@@ -14,125 +14,42 @@ use core::alloc::Allocator;
 
 use blaze_data::{Map, Value};
 use blaze_json::{Duplicates, Limits};
-use blaze_own::{Alloc, AllocFailure, BTreeMap, DropWith, SharedAlloc, String, Vec, cap, replace_linear};
+use blaze_own::{AllocFailure, BTreeMap, FixedString, Full, String};
 use blaze_text::{Put, PutDisplay, Show, Writes};
+use harness_proto::OwnedVec;
 use harness_proto::browser::Extension;
 
-/// The host and the in-memory drivers both hand out a local grant for their own heap.
-pub trait ScratchAlloc: Allocator + Copy {
-    fn grant(&self) -> Alloc<'_>;
-}
-
-impl ScratchAlloc for SharedAlloc<'_> {
-    fn grant(&self) -> Alloc<'_> {
-        self.local()
-    }
-}
-
-#[cfg(test)]
-impl ScratchAlloc for blaze_own::testing::TestHeap {
-    fn grant(&self) -> Alloc<'_> {
-        blaze_own::testing::heap().alloc()
-    }
-}
-
-/// Keep the grant alive across early returns, including inside CEF callbacks.
-/// The vector never leaves this guard, so every growth and teardown uses the same heap.
-#[cfg_attr(test, derive(Debug))]
-pub struct Scratch<T, A: ScratchAlloc> {
-    values: cap::Vec<T>,
-    heap: A,
-}
-
-impl<T, A: ScratchAlloc> Scratch<T, A> {
-    pub fn new(heap: A) -> Self {
-        Self { values: cap::Vec::new(), heap }
-    }
-
-    pub fn with_capacity(capacity: usize, heap: A) -> Self {
-        let values = with alloc = heap.grant() { cap::Vec::with_capacity(capacity) };
-        Self { values, heap }
-    }
-
-    pub fn try_reserve(&mut self, n: usize) -> Result<(), AllocFailure> {
-        with alloc = self.heap.grant() { self.values.try_reserve(n) }
-    }
-
-    pub fn push(&mut self, item: T) {
-        with alloc = self.heap.grant() { self.values.push(item) }
-    }
-
-    pub fn extend(&mut self, items: impl IntoIterator<Item = T>) {
-        with alloc = self.heap.grant() { self.values.extend_from_iter(items) }
-    }
-
-    pub fn extend_from_slice(&mut self, items: &[T]) where T: Clone {
-        with alloc = self.heap.grant() { self.values.extend_from_slice(items) }
-    }
-
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        self.values.retain_mut(|item| keep(item));
-    }
-
-    pub fn truncate(&mut self, n: usize) {
-        self.values.truncate(n);
-    }
-
-    #[cfg(test)]
-    pub fn remove_shift(&mut self, index: usize) -> T {
-        self.values.remove_shift(index)
-    }
-}
-
-impl<T, A: ScratchAlloc> Drop for Scratch<T, A> {
-    fn drop(&mut self) {
-        replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.heap.grant());
-    }
-}
-
-impl<T, A: ScratchAlloc> core::ops::Deref for Scratch<T, A> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        self.values.as_slice()
-    }
-}
-
-impl<T, A: ScratchAlloc> core::ops::DerefMut for Scratch<T, A> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.values.as_mut_slice()
-    }
-}
-
 /// What the listing reads files through: the caller's file system.
-pub trait Disk<A: ScratchAlloc> {
+pub trait Disk<A: Allocator + Copy> {
     /// A failure of the file system, naming the path.
     type Error: Show;
     /// The bytes of the file at `path`, or `None` when nothing is there.
-    fn read(&mut self, path: &[u8], alloc: A) -> Result<Option<Scratch<u8, A>>, Self::Error>;
+    fn read(&mut self, path: &[u8], alloc: A) -> Result<Option<OwnedVec<u8, A>>, Self::Error>;
     /// The names in directory `dir`, or `None` when nothing is there.
-    fn names(&mut self, dir: &[u8], alloc: A) -> Result<Option<Scratch<Scratch<u8, A>, A>>, Self::Error>;
+    fn names(&mut self, dir: &[u8], alloc: A) -> Result<Option<OwnedVec<OwnedVec<u8, A>, A>>, Self::Error>;
     /// Whether a plain file is at `path`.
     fn is_file(&mut self, path: &[u8]) -> bool;
     /// `path` absolute, every link resolved.
-    fn canonical(&mut self, path: &[u8], alloc: A) -> Result<Scratch<u8, A>, Self::Error>;
+    fn canonical(&mut self, path: &[u8], alloc: A) -> Result<OwnedVec<u8, A>, Self::Error>;
 }
 
 /// JSON files of a profile are read under the shipped bounds, a later duplicate key winning as serde_json's did.
 const LIMITS: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
 
 /// Why the extensions cannot be listed, naming the file or extension.
-pub enum ListError<A: ScratchAlloc, E> {
+pub enum ListError<A: Allocator + Copy, E> {
     Disk(E),
-    NotJson { path: Scratch<u8, A>, error: blaze_json::Error },
-    NotObject { path: Scratch<u8, A> },
-    NoDefaultLocale { root: Scratch<u8, A>, text: String<A> },
-    NoMessages { root: Scratch<u8, A>, text: String<A>, path: Scratch<u8, A> },
-    NoMessage { path: Scratch<u8, A>, root: Scratch<u8, A>, text: String<A> },
-    NoName { id: String<A>, root: Scratch<u8, A> },
-    NoVersion { id: String<A>, root: Scratch<u8, A> },
-    NoManifest { id: String<A>, source: &'static str, prefs: Scratch<u8, A>, root: Scratch<u8, A> },
-    WentAway { path: Scratch<u8, A> },
+    Id(Full<char>),
+    Alloc(AllocFailure),
+    NotJson { path: OwnedVec<u8, A>, error: blaze_json::Error },
+    NotObject { path: OwnedVec<u8, A> },
+    NoDefaultLocale { root: OwnedVec<u8, A>, text: String<A> },
+    NoMessages { root: OwnedVec<u8, A>, text: String<A>, path: OwnedVec<u8, A> },
+    NoMessage { path: OwnedVec<u8, A>, root: OwnedVec<u8, A>, text: String<A> },
+    NoName { id: String<A>, root: OwnedVec<u8, A> },
+    NoVersion { id: String<A>, root: OwnedVec<u8, A> },
+    NoManifest { id: String<A>, source: &'static str, prefs: OwnedVec<u8, A>, root: OwnedVec<u8, A> },
+    WentAway { path: OwnedVec<u8, A> },
 }
 
 /// A path's bytes as text, each byte that is not UTF-8 shown as U+FFFD (as `Path::display` showed it).
@@ -149,10 +66,12 @@ impl Show for Lossy<'_> {
     }
 }
 
-impl<A: ScratchAlloc, E: Show> Show for ListError<A, E> {
+impl<A: Allocator + Copy, E: Show> Show for ListError<A, E> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::Disk(e) => out.show(e),
+            Self::Id(e) => out.str("encoding unpacked extension id: ").put_display(e),
+            Self::Alloc(e) => out.str("listing extensions: ").put_display(e),
             Self::NotJson { path, error } => out.show(&Lossy(path)).str(" is not a JSON object: ").put_display(error),
             Self::NotObject { path } => out.show(&Lossy(path)).str(" is not a JSON object"),
             Self::NoDefaultLocale { root, text } => {
@@ -196,21 +115,21 @@ impl<A: ScratchAlloc, E: Show> Show for ListError<A, E> {
 }
 
 /// `base/name`.
-fn join<A: ScratchAlloc>(base: &[u8], name: &[u8], alloc: A) -> Scratch<u8, A> {
-    let mut p = Scratch::with_capacity(base.len().saturating_add(1).saturating_add(name.len()).min(4096), alloc);
+fn join<A: Allocator + Copy>(base: &[u8], name: &[u8], alloc: A) -> OwnedVec<u8, A> {
+    let mut p = OwnedVec::with_capacity_in(base.len().saturating_add(1).saturating_add(name.len()).min(4096), alloc);
     p.extend_from_slice(base);
     p.push(b'/');
     p.extend_from_slice(name);
     p
 }
 
-fn bytes<A: ScratchAlloc>(b: &[u8], alloc: A) -> Scratch<u8, A> {
-    let mut v = Scratch::with_capacity(b.len().min(4096), alloc);
+fn bytes<A: Allocator + Copy>(b: &[u8], alloc: A) -> OwnedVec<u8, A> {
+    let mut v = OwnedVec::with_capacity_in(b.len().min(4096), alloc);
     v.extend_from_slice(b);
     v
 }
 
-fn text<A: ScratchAlloc>(s: &str, alloc: A) -> String<A> {
+fn text<A: Allocator + Copy>(s: &str, alloc: A) -> String<A> {
     String::from_str_in(s, alloc)
 }
 
@@ -227,28 +146,28 @@ fn source(location: i64) -> Option<&'static str> {
 ///
 /// # Errors
 /// A directory that exists but cannot be read, or an entry that cannot be resolved, naming it.
-pub fn unpacked_dirs<A: ScratchAlloc, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<Scratch<Scratch<u8, A>, A>, ListError<A, D::Error>> {
+pub fn unpacked_dirs<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<OwnedVec<OwnedVec<u8, A>, A>, ListError<A, D::Error>> {
     let root = join(dir, b"extensions", alloc);
-    let mut out = Scratch::new(alloc);
+    let mut out = OwnedVec::new_in(alloc);
     let Some(names) = disk.names(&root, alloc).map_err(ListError::Disk)? else { return Ok(out) };
     for name in names.iter() {
         let p = join(&root, name, alloc);
         if disk.is_file(&join(&p, b"manifest.json", alloc)) {
-            out.push(disk.canonical(&p, alloc).map_err(ListError::Disk)?);
+            out.try_push(disk.canonical(&p, alloc).map_err(ListError::Disk)?).map_err(|r| ListError::Alloc(r.why))?;
         }
     }
     out.sort_unstable_by(|a, b| a[..].cmp(&b[..]));
     Ok(out)
 }
 
-fn read_json<A: ScratchAlloc, D: Disk<A>>(disk: &mut D, path: &[u8], alloc: A) -> Result<Option<Map<A>>, ListError<A, D::Error>> {
+fn read_json<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, path: &[u8], alloc: A) -> Result<Option<Map<A>>, ListError<A, D::Error>> {
     let Some(b) = disk.read(path, alloc).map_err(ListError::Disk)? else { return Ok(None) };
     let v = blaze_json::read_in(&b, LIMITS, alloc).map_err(|error| ListError::NotJson { path: bytes(path, alloc), error })?;
     v.into_map().map(Some).ok_or_else(|| ListError::NotObject { path: bytes(path, alloc) })
 }
 
 /// `__MSG_name__` resolved through the extension's `_locales/<default_locale>/messages.json`, as Chrome shows it.
-fn localized<A: ScratchAlloc, D: Disk<A>>(disk: &mut D, name: &str, root: &[u8], manifest: &Map<A>, alloc: A) -> Result<String<A>, ListError<A, D::Error>> {
+fn localized<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, name: &str, root: &[u8], manifest: &Map<A>, alloc: A) -> Result<String<A>, ListError<A, D::Error>> {
     let Some(key) = name.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")) else { return Ok(text(name, alloc)) };
     let Some(locale) = manifest.get("default_locale").and_then(Value::as_str) else {
         return Err(ListError::NoDefaultLocale { root: bytes(root, alloc), text: text(name, alloc) });
@@ -264,7 +183,7 @@ fn localized<A: ScratchAlloc, D: Disk<A>>(disk: &mut D, name: &str, root: &[u8],
     }
 }
 
-fn popup<A: ScratchAlloc>(manifest: &Map<A>, alloc: A) -> Option<String<A>> {
+fn popup<A: Allocator + Copy>(manifest: &Map<A>, alloc: A) -> Option<String<A>> {
     ["action", "browser_action"]
         .iter()
         .find_map(|k| manifest.get(k)?.get("default_popup")?.as_str())
@@ -272,7 +191,7 @@ fn popup<A: ScratchAlloc>(manifest: &Map<A>, alloc: A) -> Option<String<A>> {
         .map(|s| text(s, alloc))
 }
 
-fn from_manifest<A: ScratchAlloc, D: Disk<A>>(
+fn from_manifest<A: Allocator + Copy, D: Disk<A>>(
     disk: &mut D,
     id: String<A>,
     root: &[u8],
@@ -299,7 +218,7 @@ fn from_manifest<A: ScratchAlloc, D: Disk<A>>(
 }
 
 /// Whether a preferences entry is enabled: `disable_reasons` empty or 0, and `state` (older profiles) not 0.
-fn enabled<A: ScratchAlloc>(entry: &Map<A>) -> bool {
+fn enabled<A: Allocator + Copy>(entry: &Map<A>) -> bool {
     let reasons_clear = match entry.get("disable_reasons") {
         None | Some(Value::Null) => true,
         Some(Value::List(a)) => a.is_empty(),
@@ -314,7 +233,7 @@ fn enabled<A: ScratchAlloc>(entry: &Map<A>) -> bool {
 ///
 /// # Errors
 /// A preferences file or manifest that cannot be read or parsed, naming it.
-pub fn list<A: ScratchAlloc, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<Vec<Extension<A>, A>, ListError<A, D::Error>> {
+pub fn list<A: Allocator + Copy, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<OwnedVec<Extension<A>, A>, ListError<A, D::Error>> {
     let default = join(&join(dir, b"profile", alloc), b"Default", alloc);
     let mut by_id: BTreeMap<String<A>, Extension<A>, A> = BTreeMap::new_in(alloc);
     for file in ["Preferences", "Secure Preferences"] {
@@ -348,30 +267,32 @@ pub fn list<A: ScratchAlloc, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> 
         }
     }
     for root in unpacked_dirs(disk, dir, alloc)?.iter() {
-        let id = unpacked_id(root, alloc);
-        if by_id.contains_key(&id) {
+        let id = unpacked_id(root).map_err(ListError::Id)?;
+        if by_id.contains_key(id.as_str()) {
             continue;
         }
         let mpath = join(root, b"manifest.json", alloc);
         let Some(manifest) = read_json(disk, &mpath, alloc)? else { return Err(ListError::WentAway { path: mpath }) };
-        let key = id.clone_in(alloc);
+        let id = String::try_from_str_in(id.as_str(), alloc).map_err(ListError::Alloc)?;
+        let key = id.try_clone_in(alloc).map_err(ListError::Alloc)?;
         by_id.insert(key, from_manifest(disk, id, root, &manifest, true, "unpacked", alloc)?);
     }
-    let mut out = Vec::with_capacity_in(by_id.len().min(1024), alloc);
-    out.extend(by_id.into_iter().map(|(_, e)| e));
+    let mut out = OwnedVec::try_with_capacity_in(by_id.len().min(1024), alloc).map_err(ListError::Alloc)?;
+    for (_, extension) in by_id {
+        out.try_push(extension).map_err(|r| ListError::Alloc(r.why))?;
+    }
     Ok(out)
 }
 
 /// Chrome's id for an unpacked extension at absolute path `path` (crx_file::id_util::GenerateIdForPath): the SHA-256
 /// of the path's bytes, its first 16 bytes in hex, each hex digit 0-f written a-p.
-#[must_use]
-pub fn unpacked_id<A: Allocator>(path: &[u8], alloc: A) -> String<A> {
+pub fn unpacked_id(path: &[u8]) -> Result<FixedString<32>, Full<char>> {
     let h = blaze_sha256::digest(path);
-    let mut id = String::with_capacity_in(32, alloc);
+    let mut id = FixedString::new();
     for n in h.iter().take(16).flat_map(|b| [b >> 4, b & 0xf]) {
-        id.push(char::from(b'a' + n));
+        id.try_push(char::from(b'a' + n))?;
     }
-    id
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -400,11 +321,11 @@ mod tests {
 
     impl Disk<TestHeap> for Table {
         type Error = Never;
-        fn read(&mut self, path: &[u8], alloc: TestHeap) -> Result<Option<Scratch<u8, TestHeap>>, Never> {
+        fn read(&mut self, path: &[u8], alloc: TestHeap) -> Result<Option<OwnedVec<u8, TestHeap>>, Never> {
             Ok(self.files.get(path).map(|b| bytes(b, alloc)))
         }
-        fn names(&mut self, dir: &[u8], alloc: TestHeap) -> Result<Option<Scratch<Scratch<u8, TestHeap>, TestHeap>>, Never> {
-            let mut out: Scratch<Scratch<u8, TestHeap>, TestHeap> = Scratch::new(alloc);
+        fn names(&mut self, dir: &[u8], alloc: TestHeap) -> Result<Option<OwnedVec<OwnedVec<u8, TestHeap>, TestHeap>>, Never> {
+            let mut out: OwnedVec<OwnedVec<u8, TestHeap>, TestHeap> = OwnedVec::new_in(alloc);
             for (p, _) in self.files.iter() {
                 let Some(rest) = p.strip_prefix(dir).and_then(|r| r.strip_prefix(b"/")) else { continue };
                 let name = rest.split(|c| *c == b'/').next().unwrap_or(rest);
@@ -417,24 +338,24 @@ mod tests {
         fn is_file(&mut self, path: &[u8]) -> bool {
             self.files.contains_key(path)
         }
-        fn canonical(&mut self, path: &[u8], alloc: TestHeap) -> Result<Scratch<u8, TestHeap>, Never> {
+        fn canonical(&mut self, path: &[u8], alloc: TestHeap) -> Result<OwnedVec<u8, TestHeap>, Never> {
             Ok(bytes(path, alloc))
         }
     }
 
     #[test]
     fn ids_are_32_letters_a_to_p() {
-        let id = unpacked_id(b"/Users/a/.harness/browser/extensions/x", TestHeap);
+        let id = unpacked_id(b"/Users/a/.harness/browser/extensions/x").unwrap();
         assert_eq!(id.len(), 32);
         assert!(id.bytes().all(|c| (b'a'..=b'p').contains(&c)));
-        assert_ne!(id, unpacked_id(b"/Users/a/.harness/browser/extensions/y", TestHeap));
+        assert_ne!(id, unpacked_id(b"/Users/a/.harness/browser/extensions/y").unwrap());
     }
 
     /// The id of the empty path is SHA-256("")'s first half, e3b0c442..., in letters: the hand-written hash this
     /// replaced gave the same.
     #[test]
     fn the_id_is_the_sha256_in_letters() {
-        assert_eq!(unpacked_id(b"", TestHeap).as_str(), "odlameecjipmbmbejkplpemijjgpljce");
+        assert_eq!(unpacked_id(b"").unwrap().as_str(), "odlameecjipmbmbejkplpemijjgpljce");
     }
 
     #[test]
@@ -456,7 +377,7 @@ mod tests {
         );
         let u = l.iter().find(|e| e.source == "unpacked").unwrap();
         assert_eq!(u.name, "Mine");
-        assert_eq!(u.id, unpacked_id(b"/d/extensions/mine", TestHeap));
+        assert_eq!(u.id.as_str(), unpacked_id(b"/d/extensions/mine").unwrap().as_str());
     }
 
     #[test]

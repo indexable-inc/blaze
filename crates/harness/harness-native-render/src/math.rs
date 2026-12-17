@@ -12,7 +12,7 @@
 use crate::numeric::to_f32;
 use crate::vector::Scratch;
 use blaze_hash::{Fnv1a64, HashMap};
-use blaze_own::{Alloc, Rc, String};
+use blaze_own::{Alloc, DropWith, Rc, cap, replace_linear};
 use blaze_text::{Put, Show, Shown, Writes};
 use ratex_font::katex_ttf_glyph_char;
 use ratex_layout::{LayoutOptions, layout, to_display_list};
@@ -60,15 +60,69 @@ pub struct Typeset<'a> {
     pub items: Scratch<'a, Item<'a>>,
 }
 
+/// A cache key or diagnostic. Both can outlive a lookup and must drop on eviction.
+pub struct FormulaText<'a> {
+    text: cap::String,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> FormulaText<'a> {
+    fn new(source: &str, alloc: Alloc<'a>) -> Self {
+        Self { text: with alloc = alloc { cap::String::from_str(source) }, alloc }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl Drop for FormulaText<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
+    }
+}
+
+impl Clone for FormulaText<'_> {
+    fn clone(&self) -> Self {
+        Self::new(self.as_str(), self.alloc)
+    }
+}
+
+impl core::fmt::Debug for FormulaText<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl core::borrow::Borrow<str> for FormulaText<'_> {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl core::hash::Hash for FormulaText<'_> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::hash::Hash::hash(self.as_str(), state);
+    }
+}
+
+impl PartialEq for FormulaText<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for FormulaText<'_> {}
+
 /// Why a formula did not typeset.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MathError<'a> {
     /// Its source is empty (or only spaces).
     Empty,
     /// The typesetter could not read it: its own words for why.
-    Unreadable(String<Alloc<'a>>),
+    Unreadable(FormulaText<'a>),
     /// The typesetter panicked on it (where panics do not unwind, the app stops instead).
-    Panicked(String<Alloc<'a>>),
+    Panicked(FormulaText<'a>),
     /// It came out as more marks than [`MAX_ITEMS`].
     TooMany { items: usize },
     /// It came out with no width, or a size that is not a number.
@@ -79,8 +133,8 @@ impl Show for MathError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             MathError::Empty => out.str("nothing to typeset"),
-            MathError::Unreadable(why) => out.str(why),
-            MathError::Panicked(why) => out.str("the typesetter panicked: ").str(why),
+            MathError::Unreadable(why) => out.str(why.as_str()),
+            MathError::Panicked(why) => out.str("the typesetter panicked: ").str(why.as_str()),
             MathError::TooMany { items } => {
                 out.int(*items).str(" marks, more than the ").int(MAX_ITEMS).str(" a formula may draw")
             }
@@ -104,7 +158,7 @@ pub type Formula<'a> = Result<Rc<Typeset<'a>, Alloc<'a>>, MathError<'a>>;
 pub struct Formulas<'a> {
     alloc: Alloc<'a>,
     now: u64,
-    styles: [HashMap<String<Alloc<'a>>, (Formula<'a>, u64), Alloc<'a>>; 2],
+    styles: [HashMap<FormulaText<'a>, (Formula<'a>, u64), Alloc<'a>>; 2],
 }
 
 impl<'a> Formulas<'a> {
@@ -144,7 +198,7 @@ impl<'a> Formulas<'a> {
                 }
             }
             if let Some((_, s, k)) = oldest {
-                let k = String::from_str_in(k, alloc);
+                let k = FormulaText::new(k, alloc);
                 if let Some(set) = self.styles.get_mut(s) {
                     set.remove(k.as_str());
                 }
@@ -152,7 +206,7 @@ impl<'a> Formulas<'a> {
         }
         let [text, big] = &mut self.styles;
         let style = if display { big } else { text };
-        style.insert(String::from_str_in(tex, alloc), (done.clone(), now));
+        style.insert(FormulaText::new(tex, alloc), (done.clone(), now));
         done
     }
 }
@@ -172,15 +226,15 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
     let list = run
         .map_err(|payload| {
             let why = if let Some(message) = payload.downcast_ref::<&str>() {
-                String::from_str_in(message, alloc)
+                FormulaText::new(message, alloc)
             } else if let Some(message) = payload.downcast_ref::<std::string::String>() {
-                String::from_str_in(message, alloc)
+                FormulaText::new(message, alloc)
             } else {
-                String::from_str_in(&format!("non-text panic payload {:?}", payload.as_ref().type_id()), alloc)
+                FormulaText::new(&format!("non-text panic payload {:?}", payload.as_ref().type_id()), alloc)
             };
             MathError::Panicked(why)
         })?
-        .map_err(|why: std::string::String| MathError::Unreadable(String::from_str_in(&why, alloc)))?;
+        .map_err(|why: std::string::String| MathError::Unreadable(FormulaText::new(&why, alloc)))?;
     if list.items.len() > MAX_ITEMS {
         return Err(MathError::TooMany { items: list.items.len() });
     }

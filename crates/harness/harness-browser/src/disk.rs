@@ -8,7 +8,9 @@ use std::path::Path;
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
-use crate::extensions::{Disk, Lossy, Scratch, ScratchAlloc};
+use core::alloc::Allocator;
+use harness_proto::OwnedVec;
+use crate::extensions::{Disk, Lossy};
 
 /// The process's file system.
 pub struct StdDisk;
@@ -34,16 +36,16 @@ fn failed(doing: &'static str, p: &[u8], error: std::io::Error) -> DiskError {
     DiskError { doing, path: path(p).to_path_buf(), error }
 }
 
-fn copy<A: ScratchAlloc>(b: &[u8], alloc: A) -> Scratch<u8, A> {
-    let mut v = Scratch::with_capacity(b.len().min(64 * 1024), alloc);
+fn copy<A: Allocator + Copy>(b: &[u8], alloc: A) -> OwnedVec<u8, A> {
+    let mut v = OwnedVec::with_capacity_in(b.len().min(64 * 1024), alloc);
     v.extend_from_slice(b);
     v
 }
 
-impl<A: ScratchAlloc> Disk<A> for StdDisk {
+impl<A: Allocator + Copy> Disk<A> for StdDisk {
     type Error = DiskError;
 
-    fn read(&mut self, p: &[u8], alloc: A) -> Result<Option<Scratch<u8, A>>, DiskError> {
+    fn read(&mut self, p: &[u8], alloc: A) -> Result<Option<OwnedVec<u8, A>>, DiskError> {
         match std::fs::read(path(p)) {
             Ok(b) => Ok(Some(copy(&b, alloc))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -51,13 +53,13 @@ impl<A: ScratchAlloc> Disk<A> for StdDisk {
         }
     }
 
-    fn names(&mut self, dir: &[u8], alloc: A) -> Result<Option<Scratch<Scratch<u8, A>, A>>, DiskError> {
+    fn names(&mut self, dir: &[u8], alloc: A) -> Result<Option<OwnedVec<OwnedVec<u8, A>, A>>, DiskError> {
         let rd = match std::fs::read_dir(path(dir)) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(failed("reading the directory", dir, e)),
         };
-        let mut out = Scratch::new(alloc);
+        let mut out = OwnedVec::new_in(alloc);
         for entry in rd {
             let entry = entry.map_err(|e| failed("reading the directory", dir, e))?;
             out.push(copy(entry.file_name().as_bytes(), alloc));
@@ -69,7 +71,7 @@ impl<A: ScratchAlloc> Disk<A> for StdDisk {
         path(p).is_file()
     }
 
-    fn canonical(&mut self, p: &[u8], alloc: A) -> Result<Scratch<u8, A>, DiskError> {
+    fn canonical(&mut self, p: &[u8], alloc: A) -> Result<OwnedVec<u8, A>, DiskError> {
         let abs = std::fs::canonicalize(path(p)).map_err(|e| failed("resolving", p, e))?;
         Ok(copy(abs.as_os_str().as_bytes(), alloc))
     }

@@ -17,8 +17,8 @@
 //! but its arguments and the inventory. The inventory (`inventory::collect!`, a link-time registry) is the one registration
 //! there is no blaze home for yet: blaze's Tier-0 comptime reflection would list every `Layout` type at compile time instead.
 use blaze_data::Value;
-use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap};
-use blaze_text::{Put, Show, Shown, Writes, text_in};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
+use blaze_text::{Put, Show, Shown, Writes, frame_text_in};
 use core::{any::Any, fmt};
 use hyperion_layout::layout::{Field, Prim, Recipe};
 
@@ -107,13 +107,13 @@ inventory::collect!(Migration);
 
 /// The registered steps of `component`, lowest `from` first (registration order among equal ones), in `alloc`.
 #[must_use]
-pub fn steps_of<'a>(component: &str, alloc: Alloc<'a>) -> Vec<&'static Migration, Alloc<'a>> {
-    let mut v = Vec::new_in(alloc);
+pub fn steps_of(component: &str) -> Result<cap::Vec<&'static Migration>, AllocFailure> using alloc: Alloc<'_> {
+    let mut steps = LinearGuard::new(cap::Vec::<&'static Migration>::new(), |v| v.drop_with(alloc));
     for m in inventory::iter::<Migration>.into_iter().filter(|m| m.component == component) {
-        v.push(m);
+        let end = steps.as_slice().partition_point(|prior| prior.from <= m.from);
+        steps.try_insert_shift(end, m).map_err(|refused| refused.why)?;
     }
-    v.sort_stable_by(|a, b| a.from.cmp(&b.from), alloc);
-    v
+    Ok(LinearGuard::dismiss(steps))
 }
 
 /// Register a migration step of component `$ty` from version `$from` to `$to`. `$f` is
@@ -141,6 +141,7 @@ macro_rules! migration {
 /// What made a value not convertible.
 #[derive(Clone, Copy)]
 pub enum Why {
+    Allocation(AllocFailure),
     /// The old bytes could not be read as the old type's number.
     Unreadable,
     /// The old number does not fit the new type.
@@ -164,8 +165,21 @@ pub enum Why {
 /// Something went wrong converting a value, in words for the person who changed the layout: the field's path (`a.b`, empty
 /// for the value itself) and why.
 pub struct Problem<'a> {
-    pub at: String<Alloc<'a>>,
+    at: cap::String,
+    alloc: Alloc<'a>,
     pub why: Why,
+}
+
+impl Problem<'_> {
+    pub fn at(&self) -> &str {
+        self.at.as_str()
+    }
+}
+
+impl Drop for Problem<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.at, cap::String::new()).drop_with(self.alloc);
+    }
 }
 
 impl Show for Problem<'_> {
@@ -174,6 +188,7 @@ impl Show for Problem<'_> {
             out.str(self.at.as_str()).str(": ");
         }
         match self.why {
+            Why::Allocation(cause) => out.str("could not allocate ").str(cause.what()),
             Why::Unreadable => out.str("cannot read the old value"),
             Why::DoesNotFit { value, into } => out.str("the old value ").float(value).str(" does not fit ").show(&Named(into)),
             Why::UnreadableTag => out.str("a choice with an unreadable tag"),
@@ -205,7 +220,14 @@ impl fmt::Display for Problem<'_> {
     }
 }
 
-impl core::error::Error for Problem<'_> {}
+impl core::error::Error for Problem<'_> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Why::Allocation(cause) = &self.why {
+            return Some(cause);
+        }
+        None
+    }
+}
 
 /// A [`Problem`] of one of [`convert_all`]'s instances.
 pub struct InstanceProblem<'a> {
@@ -237,20 +259,50 @@ impl Show for Named {
 /// What converting did that a person may want to know. Each name is a field's path from the value (`a.b`).
 pub struct Report<'a> {
     /// `(old, new)` field names matched through `renamed_from`.
-    pub renamed: Vec<(String<Alloc<'a>>, String<Alloc<'a>>), Alloc<'a>>,
+    renamed: cap::Vec<(cap::String, cap::String)>,
+    alloc: Alloc<'a>,
     /// Fields the new type has and the old did not: they keep their default.
-    pub defaulted: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    defaulted: cap::Vec<cap::String>,
     /// Fields the old type had and the new does not: their values are gone.
-    pub dropped: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    dropped: cap::Vec<cap::String>,
     /// Fields whose number type changed (`gap: f32 -> f64`).
-    pub widened: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    widened: cap::Vec<cap::String>,
 }
 
 impl<'a> Report<'a> {
     /// An empty report in `alloc`.
     #[must_use]
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { renamed: Vec::new_in(alloc), defaulted: Vec::new_in(alloc), dropped: Vec::new_in(alloc), widened: Vec::new_in(alloc) }
+        Self { renamed: cap::Vec::new(), alloc, defaulted: cap::Vec::new(), dropped: cap::Vec::new(), widened: cap::Vec::new() }
+    }
+
+    pub fn renamed(&self) -> &[(cap::String, cap::String)] {
+        self.renamed.as_slice()
+    }
+
+    pub fn defaulted(&self) -> &[cap::String] {
+        self.defaulted.as_slice()
+    }
+
+    pub fn dropped(&self) -> &[cap::String] {
+        self.dropped.as_slice()
+    }
+
+    pub fn widened(&self) -> &[cap::String] {
+        self.widened.as_slice()
+    }
+}
+
+impl Drop for Report<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        replace_linear(&mut self.renamed, cap::Vec::new()).drop_with_fn(alloc, |(a, b)| {
+            a.drop_with(alloc);
+            b.drop_with(alloc);
+        });
+        replace_linear(&mut self.defaulted, cap::Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.dropped, cap::Vec::new()).drop_with_alloc_elems(alloc);
+        replace_linear(&mut self.widened, cap::Vec::new()).drop_with_alloc_elems(alloc);
     }
 }
 
@@ -277,19 +329,21 @@ impl Show for Report<'_> {
         for (label, names) in [("new, defaulted: ", &self.defaulted), ("dropped: ", &self.dropped), ("widened: ", &self.widened)] {
             if !names.is_empty() {
                 part(out, label);
-                out.join(names.iter().map(String::as_str), ", ");
+                out.join(names.iter().map(cap::String::as_str), ", ");
             }
         }
     }
 }
 
 /// `path.name`, or `name` at the root, in `alloc`.
-fn join<'a>(path: &str, name: &str, alloc: Alloc<'a>) -> String<Alloc<'a>> {
-    text_in(alloc, |o| if path.is_empty() { o.str(name) } else { o.str(path).str(".").str(name) })
+fn join(path: &str, name: &str, alloc: Alloc<'_>) -> cap::String {
+    with alloc = alloc {
+        frame_text_in(|o| if path.is_empty() { o.str(name) } else { o.str(path).str(".").str(name) })
+    }
 }
 
 fn problem<'a>(at: &str, why: Why, alloc: Alloc<'a>) -> Problem<'a> {
-    Problem { at: String::from_str_in(at, alloc), why }
+    Problem { at: with alloc = alloc { cap::String::from_str(at) }, alloc, why }
 }
 
 // Each 32-bit half is exact. Only the addition rounds to binary64.
@@ -441,12 +495,14 @@ fn convert_value<'a>(
         if !write_num(b, v, wide_integer(a, ob), nb) {
             return Err(problem(path, Why::DoesNotFit { value: v, into: new }, alloc));
         }
-        report.widened.push(text_in(alloc, |o| o.str(path).str(": ").show(&Named(old)).str(" -> ").show(&Named(new))));
+        with alloc = alloc {
+            report.widened.push(frame_text_in(|o| o.str(path).str(": ").show(&Named(old)).str(" -> ").show(&Named(new))));
+        }
         return Ok(());
     }
     if let (Some(of), Some(nf)) = (struct_fields(old), struct_fields(new)) {
         for n in nf {
-            let here = join(path, n.name, alloc);
+            let here = LinearGuard::new(join(path, n.name, alloc), |s| s.drop_with(alloc));
             let renamed = renames.iter().find(|(new_name, _)| *new_name == n.name).map(|(_, o)| *o);
             let found = of
                 .iter()
@@ -456,7 +512,7 @@ fn convert_value<'a>(
             match found {
                 Some((o, was_renamed)) => {
                     if was_renamed {
-                        report.renamed.push((join(path, o.name, alloc), join(path, n.name, alloc)));
+                        with alloc = alloc { report.renamed.push((join(path, o.name, alloc), join(path, n.name, alloc))) }
                     }
                     let ob = ob.get(o.offset..).and_then(|b| b.get(..o.ty.size()))
                         .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
@@ -464,14 +520,14 @@ fn convert_value<'a>(
                         .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
                     convert_value(here.as_str(), (o.ty, n.ty), ob, nb, &[], report, alloc)?;
                 }
-                None => report.defaulted.push(here),
+                None => with alloc = alloc { report.defaulted.push(LinearGuard::dismiss(here)) },
             }
         }
         for o in of {
             let kept = nf.iter().any(|n| n.name == o.name)
                 || renames.iter().any(|(new_name, old_name)| *old_name == o.name && nf.iter().any(|n| n.name == *new_name));
             if !kept {
-                report.dropped.push(join(path, o.name, alloc));
+                with alloc = alloc { report.dropped.push(join(path, o.name, alloc)) }
             }
         }
         return Ok(());
@@ -617,25 +673,36 @@ pub fn convert<'a>(
     default: &[u8],
     bytes: &[u8],
     alloc: Alloc<'a>,
-) -> Result<(Vec<u8, Alloc<'a>>, Report<'a>), Problem<'a>> {
+) -> Result<(cap::Vec<u8>, Report<'a>), Problem<'a>> {
     let Some(source) = bytes.get(..old.size()) else {
         return Err(problem("", Why::Short { bytes: bytes.len(), layout: old.size() }, alloc));
     };
     let Some(initial) = default.get(..new.size()) else {
         return Err(problem("", Why::Short { bytes: default.len(), layout: new.size() }, alloc));
     };
-    let mut out = Vec::from_slice_in(initial, alloc);
+    let bytes_out = with alloc = alloc { cap::Vec::try_from_slice(initial) }
+        .map_err(|cause| problem("", Why::Allocation(cause), alloc))?;
+    let mut out = LinearGuard::new(bytes_out, |v| v.drop_with(alloc));
     let mut report = Report::new_in(alloc);
     convert_value("", (old, new), source, &mut out, renames, &mut report, alloc)?;
     for s in steps {
         (s.step)(&OldValue { recipe: old, bytes }, &mut NewValue { recipe: new, bytes: &mut out })
             .map_err(|error| problem("", Why::Step { component: s.component, from: s.from, to: s.to, error }, alloc))?;
     }
-    Ok((out, report))
+    Ok((LinearGuard::dismiss(out), report))
 }
 
 /// One converted instance of [`convert_all`]: its entity and its new bytes.
-pub type Converted<'a, E> = (E, Vec<u8, Alloc<'a>>);
+pub struct Converted<E> {
+    pub entity: E,
+    pub bytes: cap::Vec<u8>,
+}
+
+impl<'a, E> DropWith<Alloc<'a>> for Converted<E> {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.bytes.drop_with(alloc);
+    }
+}
 
 /// Convert every instance, returning all of them or the first problem: nothing is half done. The report is the first
 /// instance's (every instance of one type changes the same way).
@@ -650,17 +717,23 @@ pub fn convert_all<'a, E: Copy>(
     default: &[u8],
     instances: &[(E, &[u8])],
     alloc: Alloc<'a>,
-) -> Result<(Vec<Converted<'a, E>, Alloc<'a>>, Report<'a>), InstanceProblem<'a>> {
-    let mut out = Vec::with_capacity_in(instances.len().min(4096), alloc);
+) -> Result<(cap::Vec<Converted<E>>, Report<'a>), InstanceProblem<'a>> {
+    let mut out = LinearGuard::new(cap::Vec::<Converted<E>>::new(), |rows| {
+        rows.drop_with_alloc_elems(alloc);
+    });
     let mut report = Report::new_in(alloc);
     for (i, (e, bytes)) in instances.iter().enumerate() {
         let (b, r) = convert(old, new, renames, steps, default, bytes, alloc).map_err(|problem| InstanceProblem { instance: i, problem })?;
         if i == 0 {
             report = r;
         }
-        out.push((*e, b));
+        let pushed = with alloc = alloc { out.try_push(Converted { entity: *e, bytes: b }) };
+        if let Err(refused) = pushed {
+            refused.value.drop_with(alloc);
+            return Err(InstanceProblem { instance: i, problem: problem("", Why::Allocation(refused.why), alloc) });
+        }
     }
-    Ok((out, report))
+    Ok((LinearGuard::dismiss(out), report))
 }
 
 fn json_kind(v: &Value<Alloc<'_>>, r: &Recipe) -> bool {
@@ -686,29 +759,29 @@ fn check_obj<'a>(
     for (new_name, old_name) in renames {
         if obj.get(new_name).is_none() {
             if let Some(v) = obj.remove(old_name) {
-                obj.insert(String::from_str_in(new_name, alloc), v);
-                report.renamed.push((join(path, old_name, alloc), join(path, new_name, alloc)));
+                obj.insert(blaze_own::String::from_str_in(new_name, alloc), v);
+                with alloc = alloc { report.renamed.push((join(path, old_name, alloc), join(path, new_name, alloc))) }
             }
         }
     }
-    let mut unknown = LinearGuard::new(cap::Vec::new(), |keys| keys.drop_with(alloc));
+    let mut unknown = LinearGuard::new(cap::Vec::<cap::String>::new(), |keys| keys.drop_with_alloc_elems(alloc));
     for (k, _) in obj.iter() {
         if !fields.iter().any(|f| f.name == k) {
-            with alloc = alloc { unknown.push(String::from_str_in(k, alloc)) }
+            with alloc = alloc { unknown.push(cap::String::from_str(k)) }
         }
     }
     for k in unknown.as_slice() {
         obj.remove(k.as_str());
-        report.dropped.push(join(path, k.as_str(), alloc));
+        with alloc = alloc { report.dropped.push(join(path, k.as_str(), alloc)) }
     }
     drop(unknown);
     for f in fields {
-        let here = join(path, f.name, alloc);
+        let here = LinearGuard::new(join(path, f.name, alloc), |s| s.drop_with(alloc));
         match obj.get_mut(f.name) {
-            None => report.defaulted.push(here),
+            None => with alloc = alloc { report.defaulted.push(LinearGuard::dismiss(here)) },
             Some(v) => {
                 if !json_kind(v, f.ty) {
-                    return Err(Problem { at: here, why: Why::Expected { wanted: f.ty, found: json_word(v) } });
+                    return Err(Problem { at: LinearGuard::dismiss(here), alloc, why: Why::Expected { wanted: f.ty, found: json_word(v) } });
                 }
                 if let (Some(inner), Some(fs)) = (v.as_map_mut(), struct_fields(f.ty)) {
                     check_obj(here.as_str(), inner, fs, &[], report, alloc)?;
@@ -765,20 +838,20 @@ impl Show for LockError {
 ///
 /// # Errors
 /// Two types of one crate with the same name (the lock keys by `crate::Name`).
-pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'a>>, LockError> {
+pub fn lock_lines() -> Result<cap::Vec<cap::String>, LockError> using alloc: Alloc<'_> {
     let mut layouts = LinearGuard::new(cap::Vec::new(), |items| items.drop_with(alloc));
     for g in goldens() {
-        with alloc = alloc { layouts.push(g) }
+        layouts.push(g);
     }
     layouts.as_mut_slice().sort_unstable_by_key(|g| g.key);
-    let mut out = Vec::with_capacity_in(layouts.as_slice().len(), alloc);
+    let mut out = LinearGuard::new(cap::Vec::<cap::String>::with_capacity(layouts.len()), |v| v.drop_with_alloc_elems(alloc));
     let mut previous = None;
     for &g in layouts.as_slice() {
         if previous == Some(g.key) {
             return Err(LockError { key: g.key });
         }
         previous = Some(g.key);
-        let line = text_in(alloc, |o| {
+        let line = frame_text_in(|o| {
             o.str(g.key).str(" v=").int(g.version).str(" kind=").str(g.kind).str(" size=").int(g.size).str(" align=").int(g.align).str(" f=");
             for (i, f) in g.fields.iter().enumerate() {
                 if i > 0 {
@@ -796,16 +869,18 @@ pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'
     drop(layouts);
     let start = out.len();
     for m in inventory::iter::<Migration> {
-        out.push(text_in(alloc, |o| o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to)));
+        out.reserve(1);
+        out.push(frame_text_in(|o| o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to)));
     }
     let (_, steps) = out.as_mut_slice().split_at_mut(start);
     steps.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_text::text_in;
 
     #[test]
     fn signed_tags_keep_low_bits_in_native_order() {
@@ -873,11 +948,27 @@ mod tests {
     }
 
     #[test]
+    fn batch_conversion_reports_the_first_short_instance() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let bytes = [0; 8];
+        let instances = [(1, bytes.as_slice()), (2, &[][..])];
+        let short = match convert_all(&FLEX, &FLEX2, &[], &[], &bytes, &instances, alloc) {
+            Err(failure) => failure.instance == 1 && matches!(failure.problem.why, Why::Short { bytes: 0, .. }),
+            Ok((rows, _report)) => {
+                rows.drop_with_alloc_elems(alloc);
+                false
+            }
+        };
+        assert!(short);
+    }
+
+    #[test]
     fn bytes_widen_a_field_and_drop_another() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut old = [0u8; 8];
         old[..4].copy_from_slice(&1.5f32.to_ne_bytes());
         let (bytes, report) = convert(&FLEX, &FLEX2, &[], &[], &[0; 8], &old, alloc).unwrap();
+        let bytes = LinearGuard::new(bytes, |v| v.drop_with(alloc));
         assert_eq!(f64::from_ne_bytes(bytes[..8].try_into().unwrap()), 1.5);
         assert!(report.widened.len() == 1 && report.widened[0] == "gap: f32 -> f64");
         assert!(report.dropped.len() == 1 && report.dropped[0] == "grow");

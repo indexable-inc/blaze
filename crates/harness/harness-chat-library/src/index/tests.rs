@@ -31,7 +31,7 @@ fn document(n: u64, title: &str, text: &str, updated: u64) -> (Source<TestHeap>,
         path: path(),
         harness_id: None,
     };
-    (source, Parsed { session, events: Vec::new_in(H), text: s(text) })
+    (source, Parsed { session, events: OwnedVec::new_in(H), text: s(text) })
 }
 
 /// The source number `n` of `/sim/claude-<n>.jsonl`.

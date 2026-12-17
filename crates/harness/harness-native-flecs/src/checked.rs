@@ -71,14 +71,7 @@ pub fn take_error() -> Option<FlecsError> {
 
 /// Isolate errors from `f`, restoring the caller's diagnostic even on unwind.
 pub fn checked<T>(f: impl FnOnce() -> T) -> Result<T, FlecsError> {
-    struct Restore(Option<FlecsError>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LAST_ERROR.set(self.0);
-        }
-    }
-
-    let _restore = Restore(take_error());
+    let _restore = bstd::safety::ScopeGuard::new(take_error(), |previous| LAST_ERROR.set(previous));
     let value = f();
     take_error().map_or(Ok(value), Err)
 }

@@ -152,7 +152,7 @@ pub(super) fn sends(cell: &str, events: &[(String, Value)], a: crate::proto::H) 
     match events {
         [(h, v)] => send(cell, h, v.clone(), a),
         _ => {
-            let mut list = crate::proto::List::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
+            let mut list = blaze_own::Vec::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
             for (h, v) in events {
                 list.push(blaze_data::value!(in a; [cell, h, v]));
             }
@@ -164,7 +164,7 @@ pub(super) fn sends(cell: &str, events: &[(String, Value)], a: crate::proto::H) 
 /// The Action of a press that does more than send `events` (handler, value) to `cell`: opens `open` first (an `open:`
 /// target, src/open.rs; Option shows it in the Finder), and shuts the context menu `shut` here.
 pub(super) fn then(cell: &str, events: &[(String, Value)], open: Option<&str>, shut: Option<u64>, a: crate::proto::H) -> String {
-    let mut send = crate::proto::List::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
+    let mut send = blaze_own::Vec::with_capacity_in(events.len().min(MAX_ELEMENTS), a);
     for (h, v) in events {
         send.push(blaze_data::value!(in a; [cell, h, v]));
     }

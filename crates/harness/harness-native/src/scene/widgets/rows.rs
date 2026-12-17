@@ -77,7 +77,27 @@ fn keep_child_order(parent: EntityView<'_>, preferred: &[&str]) {
             order.push(id);
         }
     });
-    let _ = parent.set_child_order(&order);
+    if !parent.set_child_order(&order) {
+        eprintln!("harness-native: cannot order children of {}", parent.name());
+    }
+}
+
+fn apply_hang(e: EntityView<'_>, obj: u64, depth: i32, props: &PropValues) {
+    let hang = e.child("hang");
+    if let Some(tmpl) = e.world().try_lookup("hn::Hang") {
+        if let Err(error) = hang.set_props(
+            tmpl.id(),
+            &[
+                ("obj", Prop::Uint(obj)),
+                ("depth", Prop::Int(i64::from(depth))),
+                ("kids", Prop::Bool(props.bool("kids"))),
+                ("open", Prop::Bool(props.bool("open"))),
+                ("mark", Prop::Str(props.str("mark"))),
+            ],
+        ) {
+            eprintln!("harness-native: setting tree marker for {obj}: {error}");
+        }
+    }
 }
 
 fn apply_obj_row(e: EntityView<'_>, props: &PropValues) {
@@ -109,11 +129,8 @@ fn apply_obj_row(e: EntityView<'_>, props: &PropValues) {
     let name_str = props.str("name");
     let selected = props.bool("selected");
     let depth = props.i32("depth");
-    let kids = props.bool("kids");
-    let open = props.bool("open");
     let look = props.str("look");
     let under_str = props.str("under");
-    let mark = props.str("mark");
     let meta_str = props.str("meta");
     let why = props.str("why");
     let hint_str = props.str("hint");
@@ -128,19 +145,7 @@ fn apply_obj_row(e: EntityView<'_>, props: &PropValues) {
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(tree_row_h) })
         .set(Padding { l: indent(depth, tree_pad, indent_step) + tree_gutter, r: tree_pad_r, t: 0.0, b: 0.0 });
 
-    let hang = e.child("hang");
-    if let Some(tmpl) = w.try_lookup("hn::Hang") {
-        let _ = hang.set_props(
-            tmpl.id(),
-            &[
-                ("obj", Prop::Uint(obj)),
-                ("depth", Prop::Int(i64::from(depth))),
-                ("kids", Prop::Bool(kids)),
-                ("open", Prop::Bool(open)),
-                ("mark", Prop::Str(mark)),
-            ],
-        );
-    }
+    apply_hang(e, obj, depth, props);
 
     let kind_icon = e.child("kind_icon");
     ensure_is_a(kind_icon, w.lookup("hn::tree::Kind"));
@@ -266,10 +271,7 @@ fn apply_run_row(e: EntityView<'_>, props: &PropValues) {
     let name_str = props.str("name");
     let selected = props.bool("selected");
     let depth = props.i32("depth");
-    let kids = props.bool("kids");
-    let open = props.bool("open");
     let look = props.str("look");
-    let mark = props.str("mark");
     let busy = props.bool("busy");
     let alarm = props.bool("alarm");
     let meta_str = props.str("meta");
@@ -282,19 +284,7 @@ fn apply_run_row(e: EntityView<'_>, props: &PropValues) {
         .set(Size { w: Sizing::GROW, h: Sizing::fixed(tree_run_h) })
         .set(Padding { l: indent(depth, tree_pad, indent_step) + tree_gutter, r: tree_pad_r, t: 0.0, b: 0.0 });
 
-    let hang = e.child("hang");
-    if let Some(tmpl) = w.try_lookup("hn::Hang") {
-        let _ = hang.set_props(
-            tmpl.id(),
-            &[
-                ("obj", Prop::Uint(obj)),
-                ("depth", Prop::Int(i64::from(depth))),
-                ("kids", Prop::Bool(kids)),
-                ("open", Prop::Bool(open)),
-                ("mark", Prop::Str(mark)),
-            ],
-        );
-    }
+    apply_hang(e, obj, depth, props);
 
     let kind_icon = e.child("kind_icon");
     ensure_is_a(kind_icon, w.lookup("hn::tree::CmdKind"));

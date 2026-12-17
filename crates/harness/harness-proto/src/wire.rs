@@ -14,7 +14,8 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Fields, FromValue, Map, Shape, ShapeError, ToValue, Value};
-use blaze_own::{DefaultIn, String, Vec};
+use blaze_own::{DefaultIn, String};
+use crate::OwnedVec;
 
 /// Limit speculative allocation for incoming collections. Grow as entries are decoded.
 pub(crate) const INITIAL_ENTRIES: usize = 256;
@@ -33,8 +34,8 @@ pub fn opt_text<A: Allocator>(s: Option<&str>, alloc: A) -> Option<String<A>> {
 
 /// Copy a list and its strings into `alloc`.
 #[must_use]
-pub fn texts<S: AsRef<str>, A: Allocator + Clone>(v: &[S], alloc: A) -> Vec<String<A>, A> {
-    let mut out = Vec::with_capacity_in(v.len().min(INITIAL_ENTRIES), alloc.clone());
+pub fn texts<S: AsRef<str>, A: Allocator + Clone>(v: &[S], alloc: A) -> OwnedVec<String<A>, A> {
+    let mut out = OwnedVec::with_capacity_in(v.len().min(INITIAL_ENTRIES), alloc.clone());
     for s in v {
         out.push(text(s.as_ref(), alloc.clone()));
     }

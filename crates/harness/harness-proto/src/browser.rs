@@ -20,7 +20,8 @@ use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
 use blaze_hash::Fnv1a64;
-use blaze_own::{DefaultIn, HostPath, String, Vec};
+use blaze_own::{DefaultIn, HostPath, String};
+use crate::OwnedVec;
 use blaze_text::{Writes, text_in};
 
 use crate::wire::{Out, float, names, or_default, pair_field, pair_opt, record, single, tag, unknown_tag};
@@ -35,9 +36,9 @@ pub const DIR: &str = "browser";
 
 /// `home`/[`DIR`]'s bytes in `alloc` (read them back with [`HostPath::from_bytes`]).
 #[must_use]
-pub fn dir<A: Allocator>(home: &HostPath, alloc: A) -> Vec<u8, A> {
+pub fn dir<A: Allocator>(home: &HostPath, alloc: A) -> crate::frame::Bytes<A> {
     let home = home.as_bytes();
-    let mut out = Vec::with_capacity_in(home.len().min(4096) + 1 + DIR.len(), alloc);
+    let mut out = OwnedVec::with_capacity_in(home.len().min(4096) + 1 + DIR.len(), alloc);
     out.extend_from_slice(home);
     if !home.ends_with(b"/") {
         out.push(b'/');
@@ -197,13 +198,13 @@ pub enum KernelDown<A: Allocator> {
     Cdp { view: u64, message: String<A> },
     /// The view is gone (closed by someone, its renderer crashed, the host is stopping): why, in words.
     Closed { view: u64, why: String<A> },
-    Views { req: u64, views: Vec<ViewInfo<A>, A> },
-    Extensions { req: u64, extensions: Vec<Extension<A>, A> },
+    Views { req: u64, views: OwnedVec<ViewInfo<A>, A> },
+    Extensions { req: u64, extensions: OwnedVec<Extension<A>, A> },
     /// Where the Mac is ([`KernelUp::Location`]): degrees, the radius Core Location is sure of in metres, the altitude
     /// in metres when it has one (left out when None), and when the fix was taken (Unix ms).
     Location { req: u64, latitude: f64, longitude: f64, accuracy_m: f64, altitude_m: Option<f64>, at_ms: u64 },
     /// What Apple Maps found ([`KernelUp::Places`]).
-    Places { req: u64, places: Vec<Place<A>, A> },
+    Places { req: u64, places: OwnedVec<Place<A>, A> },
     /// A request with nothing else to say is done.
     Done { req: u64 },
     /// A request refused, naming the thing and why; `req` None (and left out) for the hello or a message that names no
@@ -350,7 +351,7 @@ pub enum AppUp<A: Allocator> {
 pub enum AppDown<A: Allocator> {
     Hello { schema: u32, pid: u32 },
     /// Every view, whole, after the hello and whenever one comes, goes or changes (url, title, loading, size).
-    Views { views: Vec<ViewInfo<A>, A> },
+    Views { views: OwnedVec<ViewInfo<A>, A> },
     /// The view's frames now go to `slots` IOSurfaces (this message's ports, in slot order), `w` by `h` pixels, BGRA8
     /// (sRGB), generation `generation` (`gen` on the wire): the app drops the previous generation's surfaces.
     Ring { view: u64, generation: u32, w: u32, h: u32, slots: u8 },
@@ -364,7 +365,7 @@ pub enum AppDown<A: Allocator> {
     ImeRect { view: u64, x: f32, y: f32, w: f32, h: f32 },
     Opened { req: u64, view: u64 },
     Closed { view: u64, why: String<A> },
-    Extensions { req: u64, extensions: Vec<Extension<A>, A> },
+    Extensions { req: u64, extensions: OwnedVec<Extension<A>, A> },
     /// UI view `view`'s page called `window.harnessPost(msg)` ([`AppUp::Open`]'s `ui`): `msg` exactly as it passed it.
     Message { view: u64, msg: String<A> },
     /// UI view `view`'s page tried to go to `url`, outside its origin (a link, `window.open`, a location change): the

@@ -3,7 +3,7 @@
 //! The host calls [`register`] with the other components and calls [`scene::build_scenes`] after its tokens. The layout, draw and input
 //! passes are modules (`harness-native-ui-layout`, `harness-native-ui-draw`, `harness-native-ui-input`) the host installs with its other built-in modules;
 //! each frame it writes `Viewport` and `PointerState`, runs [`typeset`] with its typesetter, advances `Paint`, `progress`es,
-//! and reads the painted nodes (`harness_native_ui_draw::painted`).
+//! and reads the painted nodes (`harness_native_ui_draw::painted_in`).
 #![no_std]
 #![forbid(unsafe_code)]
 #![feature(register_tool)]

@@ -20,11 +20,12 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, Vec};
-use blaze_text::{Writes, text_in};
+use blaze_own::String;
+use crate::OwnedVec;
+use blaze_text::{PutDisplay, Writes, text_in};
 
 use crate::event::{Body, Event};
-use crate::log::{self, MAGIC, NotALog};
+use crate::log::{self, MAGIC, LogError};
 
 /// The converted log's name while it is written, beside `chat`.
 pub const TMP: &str = "chat.migrating";
@@ -33,7 +34,7 @@ pub const TMP: &str = "chat.migrating";
 #[derive(Clone, PartialEq, Eq)]
 pub enum Step<A: Allocator> {
     /// Create (or truncate) [`TMP`] and write these bytes.
-    WriteTmp(Vec<u8, A>),
+    WriteTmp(crate::frame::Bytes<A>),
     /// fsync [`TMP`].
     SyncTmp,
     /// Rename [`TMP`] over `chat`.
@@ -61,8 +62,8 @@ pub enum Plant {
 /// `alloc` (the converted log, and the events read on the way, which are dropped before it returns).
 ///
 /// # Errors
-/// A `chat` file that is neither log format (named; the daemon reports it and leaves it alone).
-pub fn plan<A: Allocator + Copy>(marked: bool, chat: Option<&[u8]>, alloc: A) -> Result<Vec<Step<A>, A>, NotALog> {
+/// An unrecognized log, a rejected frame, or insufficient storage for the conversion or plan.
+pub fn plan<A: Allocator + Copy>(marked: bool, chat: Option<&[u8]>, alloc: A) -> Result<OwnedVec<Step<A>, A>, LogError> {
     plan_planted(marked, chat, Plant::None, alloc)
 }
 
@@ -72,25 +73,26 @@ pub fn plan_planted<A: Allocator + Copy>(
     chat: Option<&[u8]>,
     plant: Plant,
     alloc: A,
-) -> Result<Vec<Step<A>, A>, NotALog> {
-    let mut steps = Vec::new_in(alloc);
+) -> Result<OwnedVec<Step<A>, A>, LogError> {
+    let mut steps = OwnedVec::new_in(alloc);
     if marked {
         return Ok(steps);
     }
     let Some(bytes) = chat else {
-        steps.push(Step::Mark);
+        steps.try_push(Step::Mark).map_err(|refused| LogError::Allocation(refused.why))?;
         return Ok(steps);
     };
     let ndjson = match log::read(bytes, alloc) {
         Ok(_) => plant == Plant::TrustMark && !bytes.is_empty(),
-        Err(NotALog::Ndjson) => true,
+        Err(LogError::Ndjson) => true,
         Err(e) => return Err(e),
     };
     if !ndjson {
-        steps.push(Step::Mark);
+        steps.try_push(Step::Mark).map_err(|refused| LogError::Allocation(refused.why))?;
         return Ok(steps);
     }
-    let write = Step::WriteTmp(convert(bytes, alloc));
+    let write = Step::WriteTmp(convert(bytes, alloc)?);
+    steps.try_reserve(5).map_err(LogError::Allocation)?;
     match plant {
         Plant::NoSync => steps.extend([write, Step::Rename, Step::SyncDir, Step::Mark]),
         Plant::MarkFirst => steps.extend([write, Step::SyncTmp, Step::Mark, Step::Rename, Step::SyncDir]),
@@ -102,36 +104,44 @@ pub fn plan_planted<A: Allocator + Copy>(
 /// An NDJSON log as frames, in `alloc`: each line that is an event (as [`Event::from_json`] reads it) its frame, in
 /// order; a line that is not (the torn last line a crash mid-append left, or a line naming no event this schema has)
 /// an `error` event in its place naming it, stamped with the time of the event before it.
-#[must_use]
-pub fn convert<A: Allocator + Copy>(ndjson: &[u8], alloc: A) -> Vec<u8, A> {
-    let mut out = Vec::new_in(alloc);
-    out.extend_from_slice(MAGIC);
+///
+/// # Errors
+/// A rejected event frame or insufficient storage for the converted log.
+pub fn convert<A: Allocator + Copy>(ndjson: &[u8], alloc: A) -> Result<crate::frame::Bytes<A>, LogError> {
+    let mut out = OwnedVec::new_in(alloc);
+    out.try_extend_from_slice(MAGIC).map_err(LogError::Allocation)?;
     let mut ts = 0;
     for (i, line) in ndjson.split(|&b| b == b'\n').enumerate() {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let read = blaze_json::read_in(line, blaze_json::Limits::SHIPPED, alloc).ok();
-        let ev = match read.as_ref().and_then(|v| Event::from_json(v, alloc)) {
-            Some(ev) => ev,
-            None => Event { ts, body: Body::Error { text: dropped(i + 1, line.len(), alloc) } },
+        let report = |cause| Event { ts, body: Body::Error { text: dropped(i + 1, line.len(), cause, alloc) } };
+        let ev = match blaze_json::read_in(line, blaze_json::Limits::SHIPPED, alloc) {
+            Ok(value) => Event::from_json(&value, alloc).unwrap_or_else(|| report(None)),
+            Err(error) => report(Some(error)),
         };
         ts = ev.ts;
-        out.extend_from_slice(&ev.frame(alloc));
+        let frame = ev.frame(alloc).map_err(LogError::Frame)?;
+        out.try_extend_from_slice(&frame).map_err(LogError::Allocation)?;
     }
-    out
+    Ok(out)
 }
 
 /// What [`convert`] writes in place of line `n` of `len` bytes that was not an event, in `alloc`.
 #[must_use]
-pub fn dropped<A: Allocator>(n: usize, len: usize, alloc: A) -> String<A> {
+fn dropped<A: Allocator>(n: usize, len: usize, cause: Option<blaze_json::Error>, alloc: A) -> String<A> {
     text_in(alloc, |out| {
         out.str("line ")
             .int(n)
             .str(" of this chat's NDJSON log (")
             .int(len)
-            .str(" bytes) was not a whole event (likely torn by a crash mid-append); it was dropped when the log moved to harness schema ")
+            .str(" bytes) was dropped when the log moved to harness schema ")
             .int(crate::SCHEMA)
+            .str(": ");
+        match cause {
+            Some(error) => out.put_display(&error),
+            None => out.str("unrecognized event"),
+        }
     })
 }
 
@@ -299,14 +309,15 @@ mod tests {
     fn expected() -> Snapshot<Event<TestHeap>> {
         let log = old_log();
         let mut evs = Snapshot::new();
-        for l in log.split(|&b| b == b'\n') {
-            if let Some(ev) = blaze_json::read_in(l, blaze_json::Limits::SHIPPED, H).ok().and_then(|v| Event::from_json(&v, H)) {
-                evs.push(ev);
-            }
+        let mut lines = log.split(|&b| b == b'\n');
+        let last = lines.next_back().unwrap();
+        for line in lines {
+            let value = blaze_json::read_in(line, blaze_json::Limits::SHIPPED, H).unwrap();
+            evs.push(Event::from_json(&value, H).unwrap());
         }
         assert_eq!(evs.len(), 10);
-        let last = log.split(|&b| b == b'\n').last().map_or(0, <[u8]>::len);
-        evs.push(Event { ts: 10, body: Body::Error { text: dropped(11, last, H) } });
+        let error = blaze_json::read_in(last, blaze_json::Limits::SHIPPED, H).unwrap_err();
+        evs.push(Event { ts: 10, body: Body::Error { text: dropped(11, last.len(), Some(error), H) } });
         evs
     }
 
@@ -333,9 +344,9 @@ mod tests {
         }
         let count = log.records.len();
         let mut equal = count == want.len();
-        for (i, r) in log.records.into_iter().enumerate() {
-            let event = r.event.map_err(|e| text_in(H, |o| o.show(&e)))?;
-            equal &= want.get(i) == Some(&event);
+        for (i, r) in log.records.iter().enumerate() {
+            let event = r.event.as_ref().map_err(|e| text_in(H, |o| o.show(e)))?;
+            equal &= want.get(i) == Some(event);
         }
         if !equal {
             return Err(text_in(H, |o| o.int(count).str(" events, want ").int(want.len())));
@@ -428,7 +439,7 @@ mod tests {
             panic!("{}", e.as_str());
         }
         // A log converted before (a crash between the rename and the mark) is marked, not converted again.
-        let mut d = Disk::new(&convert(&old_log(), H));
+        let mut d = Disk::new(&convert(&old_log(), H).unwrap());
         assert!(only_mark(&plan(false, d.chat(), H).unwrap()));
         d.step(&Step::Mark);
         assert!(plan(d.marked, d.chat(), H).unwrap().is_empty());

@@ -32,7 +32,7 @@ fn screen(l: &Learn) -> Value {
             .courses
             .iter()
             .take(3)
-            .map(|c| value!(in a; {"id": c.id.as_str(), "title": c.title.as_str(), "due": p.due(c, day).len(), "mastery": p.mastery(c)}))
+            .map(|c| value!(in a; {"id": c.id.as_str(), "title": c.title.as_str(), "due": p.due_count(c, day), "mastery": p.mastery(c)}))
             .collect();
         value!(in a; {"kind": "start", "note": l.note, "continue": rows})
     };
@@ -56,7 +56,7 @@ fn screen(l: &Learn) -> Value {
                 })
                 .collect();
             value!(in a; {"kind": "course", "id": c.id.as_str(), "title": c.title.as_str(), "goal": c.goal.as_str(), "mastery": p.mastery(c),
-                   "due": p.due(c, day).len(), "lessons": lessons})
+                   "due": p.due_count(c, day), "lessons": lessons})
         }),
         (Screen::Done { kicker, title, score, next: _, course }, _) => {
             let next = l.course(course).and_then(|c| p.next_lesson(c)).map_or(String::new(), |x| x.title.as_str().to_owned());
