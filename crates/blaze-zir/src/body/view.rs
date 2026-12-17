@@ -684,7 +684,7 @@ impl<'b> ZirBodyView<'b> {
             return Err(bad);
         }
         let count = past.checked_sub(first).ok_or(bad)?;
-        let mut out = guard(cap::Vec::with_capacity(count.min(1024)), alloc);
+        let mut out = guard(cap::Vec::<(u32, crate::body::mark_site::TextMark)>::with_capacity(count.min(1024)), alloc);
         for i in first..past {
             let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
             let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
