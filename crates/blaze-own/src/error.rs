@@ -67,9 +67,9 @@ pub(crate) fn fail_in<A: core::alloc::Allocator + ?Sized>(failure: AllocFailure,
     }
 }
 
-/// Stops the process: a reference count about to pass `isize::MAX`. std aborts here too; a
-/// panic would leave the count wrong for every other owner. `core` has no abort, so this
-/// panics while a guard's drop panics again, which the runtime turns into an abort.
+/// Stops the process when a type reaches its supported reference count limit.
+/// Some callers have already incremented the count, so unwinding alone could
+/// leave it wrong. The guard panics during unwinding to force an abort.
 #[cold]
 #[inline(never)]
 pub(crate) fn abort_count_overflow(what: &'static str) -> ! {
@@ -78,11 +78,11 @@ pub(crate) fn abort_count_overflow(what: &'static str) -> ! {
     struct AbortOnUnwind(&'static str);
     impl Drop for AbortOnUnwind {
         fn drop(&mut self) {
-            panic!("blaze_own: the reference count of a `{}` overflowed; aborting", self.0);
+            panic!("blaze_own: aborting at the reference count limit for `{}`", self.0);
         }
     }
     let _abort = AbortOnUnwind(what);
-    panic!("blaze_own: the reference count of a `{what}` passed isize::MAX")
+    panic!("blaze_own: reached the supported reference count limit for `{what}`")
 }
 
 /// The most owners a count holds before [`abort_count_overflow`]: std's bound, so the count can

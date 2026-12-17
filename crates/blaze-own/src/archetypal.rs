@@ -269,6 +269,25 @@ macro_rules! archetypal {
         #[allow(dead_code, non_snake_case)]
         impl<A: $crate::archetypal::Allocator> $Store<A> {
             #[inline]
+            fn __blaze_archetypal_handle(
+                &self,
+                tag: u8,
+                row: usize,
+                variant: &'static str,
+            ) -> $crate::archetypal::ArchetypeHandle {
+                let handle = $crate::archetypal::__make_handle(tag, row, variant);
+                // Only filling the last slot of all 256 variants reaches 2^32 rows.
+                // Reject that insertion before mutation so len() stays representable.
+                if ::core::cfg!(target_pointer_width = "32")
+                    && handle.row() == $crate::archetypal::MAX_ROWS_PER_VARIANT
+                    && self.len() == usize::MAX
+                {
+                    ::core::panic!("archetypal length overflow");
+                }
+                handle
+            }
+
+            #[inline]
             $vis fn len(&self) -> usize {
                 0usize
                     $($( .checked_add(self.$UVariant as usize).expect("archetypal length overflow") )*)?
@@ -312,7 +331,7 @@ macro_rules! archetypal {
                 #[inline]
                 $vis fn $upush(&mut self) -> $crate::archetypal::ArchetypeHandle {
                     let row = self.$UVariant as usize;
-                    let handle = $crate::archetypal::__make_handle(
+                    let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($UVariant)) },
                         row,
                         stringify!($UVariant),
@@ -341,7 +360,7 @@ macro_rules! archetypal {
                 #[inline]
                 $vis fn $tpush(&mut self, value: $tty) -> $crate::archetypal::ArchetypeHandle {
                     let row = self.$TVariant.len();
-                    let handle = $crate::archetypal::__make_handle(
+                    let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($TVariant)) },
                         row,
                         stringify!($TVariant),
@@ -373,7 +392,7 @@ macro_rules! archetypal {
                 #[inline]
                 $vis fn $spush(&mut self, $( $sfield: $sfty ),*) -> $crate::archetypal::ArchetypeHandle {
                     let row = self.$SVariant.len();
-                    let handle = $crate::archetypal::__make_handle(
+                    let handle = self.__blaze_archetypal_handle(
                         const { $Ref::__blaze_archetypal_tag(stringify!($SVariant)) },
                         row,
                         stringify!($SVariant),

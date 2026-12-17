@@ -173,17 +173,14 @@ impl<T, Y: Yield> SpinMutex<T, Y> {
     #[blaze::nonblocking]
     pub const fn new(opts: SpinMutexOpts<T, Y>) -> SpinMutex<T, Y> {
         // A const fn may not run a generic destructor, and the const checker counts a
-        // destructured parameter as one that may still drop (E0493): each field is read out
-        // once and the options are then forgotten whole.
+        // destructured parameter as one that may still drop (E0493). Suppress drop *before*
+        // moving fields out: moving the options to forget afterwards could retag a moved &mut.
         let (name, rounds) = (opts.name, opts.rounds);
-        // SAFETY: `opts` is owned here and forgotten below without being used again, so each
-        // of these two fields is read exactly once and never dropped in place.
-        // (Two statements: a tuple of the two would itself be a generic temporary.)
-        let value = unsafe { core::ptr::read(&opts.value) };
-        // SAFETY: reading `value` left `yielder` intact. Forgetting `opts`
-        // below prevents it from dropping the moved yielder.
-        let yielder = unsafe { core::ptr::read(&opts.yielder) };
-        core::mem::forget(opts);
+        let opts = MaybeUninit::new(opts);
+        // SAFETY: the initialized field moves out once. MaybeUninit never drops the contents.
+        let value = unsafe { (&raw const (*opts.as_ptr()).value).read() };
+        // SAFETY: moving value left the disjoint yielder intact. It too moves out once.
+        let yielder = unsafe { (&raw const (*opts.as_ptr()).yielder).read() };
         SpinMutex { held: AtomicBool::new(false), name, rounds, yielder, value: UnsafeCell::new(value) }
     }
 
@@ -341,10 +338,9 @@ impl<T, Y: Yield> OnceCell<T, Y> {
     pub const fn new(opts: OnceCellOpts<Y>) -> OnceCell<T, Y> {
         // As in `SpinMutex::new`: no destructor of a generic type runs in a const fn (E0493).
         let (name, rounds) = (opts.name, opts.rounds);
-        // SAFETY: `opts` is owned here and forgotten below without being used again, so its
-        // yielder is read exactly once and never dropped in place.
-        let yielder = unsafe { core::ptr::read(&opts.yielder) };
-        core::mem::forget(opts);
+        let opts = MaybeUninit::new(opts);
+        // SAFETY: the initialized yielder moves out once. MaybeUninit never drops the contents.
+        let yielder = unsafe { (&raw const (*opts.as_ptr()).yielder).read() };
         OnceCell {
             state: AtomicU8::new(EMPTY),
             name,
@@ -478,6 +474,32 @@ mod tests {
         fn yield_now(&self) {
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn constructors_preserve_exclusive_references() {
+        struct Borrowed<'a>(&'a mut u32);
+        impl Yield for Borrowed<'_> {
+            fn yield_now(&self) {}
+        }
+
+        let (mut value, mut first, mut second) = (0, 0, 0);
+        let mut lock = SpinMutex::new(SpinMutexOpts {
+            name: "test.spin.borrow",
+            value: &mut value,
+            yielder: Borrowed(&mut first),
+            ..
+        });
+        **lock.get_mut() = 1;
+        *lock.yielder.0 = 2;
+        let cell = OnceCell::<(), _>::new(OnceCellOpts {
+            name: "test.once.borrow",
+            yielder: Borrowed(&mut second),
+            ..
+        });
+        *cell.yielder.0 = 3;
+        drop(cell);
+        assert_eq!((value, first, second), (1, 2, 3));
     }
 
     /// A `static` of each, made as a constant.

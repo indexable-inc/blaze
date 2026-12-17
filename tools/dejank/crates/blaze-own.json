@@ -1,7 +1,7 @@
 {
   "crate": "blaze-own",
-  "status": "clean",
-  "wave": 3,
+  "status": "dirty",
+  "wave": 4,
   "last_pr": 4016,
   "fixed": [
     {
@@ -127,7 +127,16 @@
       ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "H184: Safe cap containers do not prove that their backing blocks remain live or that growth and teardown use the originating allocator. Passing a different allocator to VecIdx::drop_with_fn, VecIdx::drop_with_each or Box::drop_with_alloc_inner can cause undefined behavior.",
+      "files": [
+        "crates/blaze-own/src/cap.rs"
+      ],
+      "blocked_by": "Enforcing allocator identity and lifetime requires compiler support or a coordinated migration of downstream users, including blaze-html, blaze-surface, blaze-zir and blaze-typeck."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -139,6 +148,12 @@
     "BrandedAlloc::scope shipped with all 19 internal blaze-own callers migrated (#3899), and all external workspace callers migrated across Batch 1 and Batch 2.",
     "Exhaustive Miri-grade unsafe soundness, Stacked/Tree Borrows provenance, unwind-safety, ZST, dropck, Send/Sync, and cross-crate seam audit completed in H112 (#3990) with zero undocumented unsafe blocks.",
     "Safe BrandedAlloc::new and unused BrandedAlloc::into_inner are permanently deleted in H157 (#4016), confining BrandedAlloc construction strictly to generative BrandedAlloc::scope so copied Brand<'id> values can never mint a second BrandedAlloc with another allocator.",
-    "Zero-caller cap::Box::drop_with_inner is hardened to pub unsafe fn unified via DeallocGuard with explicit allocator-provenance contracts documented across cap.rs teardown (#4016; H74 #3964 handoff), with zero Stage-0 hazards and zero remaining open P0/P1 findings in blaze-own."
+    "H157 (#4016) made cap::Box::drop_with_inner unsafe and documented the allocator requirements of the safe teardown entry points.",
+    "H184 static sweep after #4016. BrandedAlloc cloning and copying now require AllocatorClone so a brand cannot be duplicated with an unrelated allocator. VecIdx::drop_with_each_mut and its ambient wrapper free_with_each_mut have no downstream callers. Both now require unsafe callers to guarantee allocator ownership and liveness through unwinding.",
+    "H184 shares a checked atomic increment between both ThinArc variants. It leaves immortal counts unchanged and confirms the limit atomically before aborting. The diagnostic now covers the smaller ThinArc limit. SpinMutex and OnceCell suppress destruction before moving fields to avoid retagging moved references. B-tree spare cleanup resumes after a panic following a free.",
+    "H184 qualified the layout assertions in impl_pod! and impl_transparent! so a caller-local macro cannot suppress them. Raw buffer, SoA and B-tree cleanup tests now inject panics after deallocation returns to respect the Allocator no-unwind contract.",
+    "H184 rejects oversized with_soa_cols! bindings with LenMismatch, guards the 32-bit archetype row total before insertion, and returns None for invalid directory IDs in optional PathsView lookups.",
+    "H184 keeps OutSlice initialized elements guarded until generator destruction finishes. ScratchBuf::reserve_patch checks the destination and zeroes it in place to avoid an arbitrarily large stack array.",
+    "H184 corrected Miri failure-point arithmetic, reclaimed immortal test allocations, exercised wrapped deque storage, and strengthened unsafe proofs. Compilation, tests and Miri were excluded. Infallible allocation and caller-contract panics remain intentional."
   ]
 }

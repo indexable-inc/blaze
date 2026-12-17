@@ -54,18 +54,14 @@ fn unwrap(values: &[Plain<u32>]) -> StdVec<u32> {
 
 /// A ring holding `values`, its head moved `turn` slots in so the values may wrap.
 fn ring<'a, T: Clone>(values: &[T], turn: usize, filler: T, alloc: &'a Counting) -> VecDeque<T, &'a Counting> {
-    let mut ring = VecDeque::with_capacity_in(values.len() + turn + 1, alloc);
+    // Advance the head without reserving extra slots that would prevent the wrap.
+    let mut ring = VecDeque::with_capacity_in(values.len().max(1), alloc);
     for _ in 0..turn {
         ring.push_back(filler.clone());
+        let _filler = ring.pop_front();
     }
     for value in values {
         ring.push_back(value.clone());
-        if ring.len() > values.len() {
-            let _filler = ring.pop_front();
-        }
-    }
-    while ring.len() > values.len() {
-        let _filler = ring.pop_front();
     }
     ring
 }

@@ -285,6 +285,8 @@ impl<'a, T> OutSlice<'a, T> {
             let val = make(idx);
             let _ = self.guard.push(val);
         }
+        // A captured destructor can unwind. Keep the initialized prefix guarded until then.
+        drop(make);
         self.guard.finish_prefix()
     }
 
@@ -302,6 +304,8 @@ impl<'a, T> OutSlice<'a, T> {
             let val = make(idx)?;
             let _ = self.guard.push(val);
         }
+        // As in fill_with, release captures before transferring ownership.
+        drop(make);
         Ok(self.guard.finish_prefix())
     }
 
@@ -457,6 +461,37 @@ mod tests {
         }));
         assert!(panicked2.is_err());
         assert_eq!(drops2.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn out_slice_keeps_prefix_guarded_while_dropping_generator() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("generator dropped");
+            }
+        }
+
+        for fallible in [false, true] {
+            let drops = Cell::new(0);
+            let mut storage = [const { MaybeUninit::uninit() }; 2];
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let out = OutSlice::from_uninit_slice(&mut storage);
+                let capture = PanicOnDrop;
+                let drops = &drops;
+                let make = move |id| {
+                    core::hint::black_box(&capture);
+                    Counted { id, drops }
+                };
+                if fallible {
+                    let _ = out.try_fill_with::<()>(move |id| Ok(make(id)));
+                } else {
+                    let _ = out.fill_with(make);
+                }
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(drops.get(), 2);
+        }
     }
 
     #[test]

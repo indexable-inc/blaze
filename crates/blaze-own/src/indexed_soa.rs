@@ -1487,7 +1487,8 @@ impl_bind_col!(['a, 'frame, 'id] FrameBitCol<'frame> =>
 /// and **zero** `usize::try_from` conversions.
 ///
 /// Returns `Result<T, LenMismatch>`: if any column's length disagrees with the shared length, the
-/// body is not entered and the exact mismatch is returned.
+/// body is not entered and the exact mismatch is returned. If the explicit or inferred shared
+/// length exceeds the index width, `expected` is [`MAX_BRANDED_LEN`] and `actual` is that length.
 ///
 /// Two forms are supported:
 /// - Explicit length: `with_soa_cols!(len = n; a = &xs, mut b = &mut ys => { ... })`
@@ -1499,7 +1500,7 @@ macro_rules! with_soa_cols {
         $( $col:pat_param = $expr:expr ),+ $(,)?
         => $body:expr
     ) => {{
-        $crate::indexed_soa::with_shared_len(
+        match $crate::indexed_soa::try_with_shared_len(
             $len_expr,
             |$len| -> ::core::result::Result<_, $crate::indexed_soa::LenMismatch> {
                 $(
@@ -1507,7 +1508,12 @@ macro_rules! with_soa_cols {
                 )+
                 ::core::result::Result::Ok($body)
             },
-        )
+        ) {
+            ::core::result::Result::Ok(result) => result,
+            ::core::result::Result::Err(overflow) => ::core::result::Result::Err(
+                $crate::indexed_soa::LenMismatch { expected: overflow.max, actual: overflow.len },
+            ),
+        }
     }};
     (
         |$len:ident|
@@ -1517,15 +1523,10 @@ macro_rules! with_soa_cols {
     ) => {{
         let __blaze_first_col = $first_expr;
         let __blaze_shared_len = $crate::indexed_soa::BindCol::col_len(&__blaze_first_col);
-        $crate::indexed_soa::with_shared_len(
-            __blaze_shared_len,
-            |$len| -> ::core::result::Result<_, $crate::indexed_soa::LenMismatch> {
-                let $first_col = $crate::indexed_soa::BindCol::bind_to(__blaze_first_col, $len)?;
-                $(
-                    let $col = $crate::indexed_soa::BindCol::bind_to($expr, $len)?;
-                )*
-                ::core::result::Result::Ok($body)
-            },
+        $crate::with_soa_cols!(
+            $len = __blaze_shared_len;
+            $first_col = __blaze_first_col $(, $col = $expr)*
+            => $body
         )
     }};
 }
@@ -1687,6 +1688,11 @@ mod tests {
             let too_big = MAX_BRANDED_LEN + 1;
             let res = try_with_shared_len(too_big, |len| len.len());
             assert_eq!(res, Err(LenOverflow { len: too_big, max: MAX_BRANDED_LEN }));
+
+            let oversized = &[(); MAX_BRANDED_LEN + 1][..];
+            let expected = Err(LenMismatch { expected: MAX_BRANDED_LEN, actual: too_big });
+            assert_eq!(with_soa_cols!(len = too_big; _v = oversized => len.len()), expected);
+            assert_eq!(with_soa_cols!(|len| _v = oversized => len.len()), expected);
         }
         let ok = try_with_shared_len(3, |len| len.len());
         assert_eq!(ok, Ok(3));

@@ -889,6 +889,16 @@ macro_rules! impl_zeroable {
 /// struct Ref(&'static usize);
 /// blaze_own::impl_pod!(Ref(word: usize));
 /// ```
+///
+/// A caller's local macros cannot suppress the padding check.
+///
+/// ```compile_fail
+/// macro_rules! assert { ($($tokens:tt)*) => {} }
+/// #[repr(C, align(4))]
+/// #[derive(Clone, Copy)]
+/// struct Padded(u8);
+/// blaze_own::impl_pod!(Padded(byte: u8));
+/// ```
 #[macro_export]
 macro_rules! impl_pod {
     ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
@@ -906,7 +916,7 @@ macro_rules! impl_pod {
             assert_copy::<$ty>();
             $(assert_pod::<$fty>();)*
             let fields_size: usize = 0 $(+ ::core::mem::size_of::<$fty>())*;
-            assert!(
+            ::core::assert!(
                 ::core::mem::size_of::<$ty>() == fields_size,
                 "impl_pod! refused: struct has hidden padding bytes (size_of != sum of field sizes)"
             );
@@ -935,7 +945,7 @@ macro_rules! impl_pod {
             assert_copy::<$ty>();
             $(assert_pod::<$fty>();)*
             let fields_size: usize = 0 $(+ ::core::mem::size_of::<$fty>())*;
-            assert!(
+            ::core::assert!(
                 ::core::mem::size_of::<$ty>() == fields_size,
                 "impl_pod! refused: struct has hidden padding bytes (size_of != sum of field sizes)"
             );
@@ -983,7 +993,7 @@ macro_rules! impl_transparent {
                 let _: ::core::marker::PhantomData<fn($inner) -> $inner> = witness;
             }
             let _ = assert_inner;
-            assert!(
+            ::core::assert!(
                 ::core::mem::size_of::<$outer>() == ::core::mem::size_of::<$inner>()
                     && ::core::mem::align_of::<$outer>() == ::core::mem::align_of::<$inner>(),
                 "impl_transparent! refused: wrapper layout differs from inner type"

@@ -44,22 +44,38 @@ use crate::{
 
 /// Strong-count value stored by [`ThinArc::make_immortal`].
 ///
-/// Any count with bit 31 set (`(count as i32) < 0`) is treated as immortal. Placing the mark at
-/// `0xC000_0000` leaves over one billion counts of headroom in both directions so any racing
-/// `fetch_add(1)` or `fetch_sub(1)` that passed the relaxed immortal check just before
-/// `make_immortal` wrote the mark still stays strictly inside `[0x8000_0000, 0xFFFF_FFFF]` and
-/// can never wrap to `0` or reach `1`.
-const IMMORTAL_MARK: u32 = 0xC000_0000;
+/// Bit 31 marks an immortal block. At most `MAX_REFCOUNT` counted owners can still decrement
+/// after the mark is stored. Uncounted clones already observed the mark, so atomic coherence
+/// keeps their drops from reading a pre-mark count, even after transfer to another thread.
+pub(crate) const IMMORTAL_MARK: u32 = 0xC000_0000;
 
 /// Public sentinel value reported by `strong_count` for immortal handles.
-const IMMORTAL_COUNT: usize = u32::MAX as usize;
+pub(crate) const IMMORTAL_COUNT: usize = u32::MAX as usize;
 
 /// Maximum mortal strong count before aborting to prevent overflow into the immortal range.
-const MAX_REFCOUNT: u32 = 0x3FFF_FFFF;
+const MAX_REFCOUNT: u32 = 1 << 30;
 
 #[inline(always)]
-const fn is_immortal_count(count: u32) -> bool {
+pub(crate) const fn is_immortal_count(count: u32) -> bool {
     (count as i32) < 0
+}
+
+/// A shared borrow allows arbitrarily many concurrent clones. Check and increment in one
+/// atomic step so none can increment an immortal mark or race past the mortal count limit.
+#[inline]
+pub(crate) fn clone_count<T>(strong: &AtomicU32) {
+    // Relaxed: the borrowed owner keeps the block live. Drop orders access before reclamation.
+    let mut count = strong.load(Relaxed);
+    while !is_immortal_count(count) {
+        // A relaxed read can report a stale limit after a drop or immortalization.
+        // Confirm it in modification order without incrementing past the limit.
+        let next = if count >= MAX_REFCOUNT { count } else { count + 1 };
+        match strong.compare_exchange_weak(count, next, Relaxed, Relaxed) {
+            Ok(_) if count >= MAX_REFCOUNT => abort_count_overflow(type_name::<T>()),
+            Ok(_) => return,
+            Err(now) => count = now,
+        }
+    }
 }
 
 /// Fixed 8-byte prefix at offset 0 of every [`ThinArc`] block (and of [`EMPTY_STR`]).
@@ -357,7 +373,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     }
 
     /// Marks this allocation as immortal so all future [`Clone`] and [`Drop`] calls skip atomic
-    /// RMW instructions (`fetch_add`/`fetch_sub`) and never deallocate the block.
+    /// RMW instructions and never deallocate the block.
     #[inline]
     pub fn make_immortal(&self) {
         if !is_immortal_count(self.strong().load(Relaxed)) {
@@ -472,16 +488,7 @@ impl<A: Allocator> ThinArc<(), u8, A> {
 impl<H, T, A: Allocator> Clone for ThinArc<H, T, A> {
     #[inline]
     fn clone(&self) -> ThinArc<H, T, A> {
-        // Fast path for immortal handles: a single relaxed load, zero atomic RMW.
-        let cur = self.strong().load(Relaxed);
-        if !is_immortal_count(cur) {
-            // Relaxed: the existing handle keeps the allocation alive; Drop's Release/Acquire
-            // synchronizes accesses before deallocation.
-            let old = self.strong().fetch_add(1, Relaxed);
-            if !is_immortal_count(old) && old > MAX_REFCOUNT {
-                abort_count_overflow(type_name::<T>());
-            }
-        }
+        clone_count::<T>(self.strong());
         ThinArc { ptr: self.ptr, _marker: PhantomData }
     }
 }
@@ -977,11 +984,12 @@ mod tests {
             }
         }
 
-        // Intentional leak for an immortal handle, allocated from Global.
         let arc = ThinArc::new_in(Watch(StdArc::clone(&drops)), [1u32, 2, 3, 4], Global);
         assert!(!arc.is_immortal());
         assert_eq!(arc.strong_count(), 1);
+        let before_mark = arc.clone();
         arc.make_immortal();
+        drop(before_mark);
         assert!(arc.is_immortal());
         assert_eq!(arc.strong_count(), u32::MAX as usize);
 
@@ -1001,8 +1009,13 @@ mod tests {
                 });
             }
         });
-        drop(arc);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(arc.strong().load(Ordering::Relaxed), super::IMMORTAL_MARK);
+        // Test-only cleanup: all threads joined and all clones are gone. Restore the sole
+        // owner so Miri can check reclamation without suppressing leak detection.
+        arc.strong().store(1, Ordering::Relaxed);
+        drop(arc);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1128,7 +1141,8 @@ mod tests {
         }
         counting.assert_empty();
 
-        let mut imm = ThinArc::new_in(1u32, [2u32], Global);
+        let storage = crate::Inline::<64>::new();
+        let mut imm = ThinArc::new_in(1u32, [2u32], &storage);
         imm.make_immortal();
         assert!(imm.get_mut().is_none());
     }

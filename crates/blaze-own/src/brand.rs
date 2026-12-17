@@ -4,7 +4,7 @@
 //! See `docs/plan/design/drop-with.md` for the full design.
 
 use core::{
-    alloc::{Allocator, Layout},
+    alloc::{Allocator, AllocatorClone, Layout},
     any::type_name,
     mem::{DropGuard, ManuallyDrop, size_of},
     ops::{Deref, DerefMut},
@@ -27,12 +27,31 @@ use crate::{
 /// teardown to a brand. Use [`BrandedAlloc::scope`] to bind a fresh brand to a live allocator.
 /// Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store it as a field and
 /// must accept `&BrandedAlloc<'id, A>` as a method argument instead.
+///
+/// Cloning the capability requires [`AllocatorClone`]. A plain `Clone` could
+/// create an independent allocator unable to free the original's blocks.
+///
+/// ```compile_fail
+/// use blaze_own::BrandedAlloc;
+/// fn duplicate<'id, A: Clone>(a: &BrandedAlloc<'id, A>) -> BrandedAlloc<'id, A> {
+///     (*a).clone()
+/// }
+/// ```
 #[blaze::capability]
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct BrandedAlloc<'id, A> {
     alloc: A,
     brand: Brand<'id>,
 }
+
+impl<A: AllocatorClone> Clone for BrandedAlloc<'_, A> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { alloc: self.alloc.clone(), brand: self.brand }
+    }
+}
+
+impl<A: AllocatorClone + Copy> Copy for BrandedAlloc<'_, A> {}
 
 impl<A> BrandedAlloc<'_, A> {
     /// Lends a single allocator under a fresh invariant brand for the duration of `f`.
