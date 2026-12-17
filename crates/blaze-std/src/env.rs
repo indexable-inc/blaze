@@ -126,9 +126,19 @@ impl TryFrom<&str> for VarName {
     }
 }
 
+impl core::str::FromStr for VarName {
+    type Err = VarNameError;
+
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::new(raw)
+    }
+}
+
 /// A borrowed, compile-time- or runtime-validated environment variable name (non-empty,
 /// no `=`, no NUL). Macro-free replacement for [`crate::var!`]:
-/// `const HOME: EnvVar<'static> = EnvVar::const_new("HOME");`.
+/// `const HOME: EnvVar<'static> = EnvVar::new("HOME");`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EnvVar<'a>(&'a str);
 
@@ -137,22 +147,11 @@ impl<'a> EnvVar<'a> {
     #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub const fn try_new(raw: &'a str) -> Result<Self, VarNameWhy> {
+    pub const fn parse(raw: &'a str) -> Result<Self, VarNameWhy> {
         match refused(raw) {
             None => Ok(Self(raw)),
             Some(why) => Err(why),
         }
-    }
-
-    /// Macro-free compile-time constructor for literal environment variable names, replacing
-    /// `bstd::var!`. Panics at const-evaluation time if `raw` is empty or contains `=` or NUL.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    #[track_caller]
-    pub const fn const_new(raw: &'a str) -> Self {
-        check_literal(raw);
-        Self(raw)
     }
 
     #[blaze::nopanic]
@@ -167,6 +166,30 @@ impl<'a> EnvVar<'a> {
     #[blaze::nonblocking]
     pub fn to_var_name(&self) -> VarName {
         VarName(Arc::from(self.0))
+    }
+}
+
+impl EnvVar<'static> {
+    /// Validates a name literal. Empty names and names containing `=` or NUL panic,
+    /// so use a constant for compile-time checking and [`EnvVar::parse`] for runtime input.
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    #[track_caller]
+    pub const fn new(raw: &'static str) -> Self {
+        check_literal(raw);
+        Self(raw)
+    }
+}
+
+impl<'a> TryFrom<&'a str> for EnvVar<'a> {
+    type Error = VarNameWhy;
+
+    #[blaze::pure]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn try_from(raw: &'a str) -> Result<Self, Self::Error> {
+        Self::parse(raw)
     }
 }
 
@@ -197,13 +220,11 @@ impl From<EnvVar<'_>> for VarName {
 /// A [`VarName`] from a string literal, checked as the crate compiles: `var!("HOME")`. A bad
 /// literal (`var!("A=B")`) is a compile error saying why.
 ///
-/// Legacy transition. Use [`EnvVar::const_new`] and [`EnvVar::to_var_name`] for an owned name.
-/// Retained temporarily for external callers in `harness-ghostty-config` and
-/// `blaze-bstd-convert` until migrated in the cross-crate cleanup pass.
+/// The macro checks the literal with [`EnvVar::new`] before calling [`EnvVar::to_var_name`].
 #[macro_export]
 macro_rules! var {
     ($raw:literal) => {{
-        const VAR: $crate::env::EnvVar<'static> = $crate::env::EnvVar::const_new($raw);
+        const VAR: $crate::env::EnvVar<'static> = $crate::env::EnvVar::new($raw);
         VAR.to_var_name()
     }};
 }
@@ -690,12 +711,16 @@ mod tests {
     }
 
     #[test]
-    fn env_var_const_new_validates_at_compile_time() {
-        const HOME: EnvVar<'static> = EnvVar::const_new("HOME");
-        const EMPTY: Result<EnvVar<'static>, VarNameWhy> = EnvVar::try_new("");
-        const EQUALS: Result<EnvVar<'static>, VarNameWhy> = EnvVar::try_new("A=B");
-        const NUL: Result<EnvVar<'static>, VarNameWhy> = EnvVar::try_new("A\0B");
+    fn env_var_literal_and_parsers_agree() {
+        const HOME: EnvVar<'static> = EnvVar::new("HOME");
+        const EMPTY: Result<EnvVar<'static>, VarNameWhy> = EnvVar::parse("");
+        const EQUALS: Result<EnvVar<'static>, VarNameWhy> = EnvVar::parse("A=B");
+        const NUL: Result<EnvVar<'static>, VarNameWhy> = EnvVar::parse("A\0B");
         assert_eq!(HOME.as_str(), "HOME");
+        assert_eq!(EnvVar::try_from("HOME"), Ok(HOME));
+        assert_eq!(EnvVar::try_from("A=B"), EQUALS);
+        assert_eq!("HOME".parse::<VarName>(), Ok(HOME.to_var_name()));
+        assert_eq!("A=B".parse::<VarName>().map_err(|err| err.why), Err(VarNameWhy::Equals));
         assert_eq!(EMPTY, Err(VarNameWhy::Empty));
         assert_eq!(EQUALS, Err(VarNameWhy::Equals));
         assert_eq!(NUL, Err(VarNameWhy::Nul));

@@ -26,8 +26,14 @@ pub use narrow::IntNarrowExt;
 pub use slice::{LenMismatch, SliceSafeExt};
 pub use span::{FileOffset, RelSpan};
 pub use term::{SanitizedTermIter, SanitizedTermStr, sanitize_term_str, truncate_utf8};
-pub use url::{SafeUrl, SafeUrlError};
+pub use url::{Url, UrlError};
 pub use wire::WireSlice;
+
+// Compatibility names for callers outside bstd.
+pub type SafeRelPath<'a> = RelPath<'a>;
+pub type SafeRelPathError = RelPathError;
+pub type SafeUrl<'a> = Url<'a>;
+pub type SafeUrlError = UrlError;
 
 pub use crate::sync::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};
 
@@ -39,11 +45,11 @@ pub use crate::secret::SecretBytes as Secret;
 /// normal. Drive names, alternate streams, device stems and ambiguous Windows
 /// suffixes are refused even on Unix. Validation is lexical and does no I/O.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SafeRelPath<'a>(&'a str);
+pub struct RelPath<'a>(&'a str);
 
 /// The reason a borrowed name cannot be used beneath a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafeRelPathError {
+pub enum RelPathError {
     Empty,
     Rooted,
     Backslash,
@@ -60,7 +66,7 @@ pub enum SafeRelPathError {
     Device,
 }
 
-impl fmt::Display for SafeRelPathError {
+impl fmt::Display for RelPathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Empty => "path is empty",
@@ -78,26 +84,15 @@ impl fmt::Display for SafeRelPathError {
     }
 }
 
-impl core::error::Error for SafeRelPathError {}
+impl core::error::Error for RelPathError {}
 
-impl<'a> SafeRelPath<'a> {
+impl<'a> RelPath<'a> {
     /// Validate in one pass without allocating or normalizing the input.
     #[blaze::pure]
-    pub const fn parse(input: &'a str) -> Result<Self, SafeRelPathError> {
+    pub const fn parse(input: &'a str) -> Result<Self, RelPathError> {
         match crate::path::validate_relative(input, true, false) {
             Ok(()) => Ok(Self(input)),
             Err(error) => Err(error),
-        }
-    }
-
-    /// Macro-free compile-time constructor for literal relative paths, replacing `bstd::path!`.
-    /// Panics at const-evaluation time if `input` violates [`SafeRelPath::parse`].
-    #[blaze::pure]
-    #[track_caller]
-    pub const fn const_parse(input: &'a str) -> Self {
-        match Self::parse(input) {
-            Ok(path) => path,
-            Err(_) => panic!("invalid SafeRelPath literal"),
         }
     }
 
@@ -111,13 +106,35 @@ impl<'a> SafeRelPath<'a> {
     }
 }
 
-impl AsRef<str> for SafeRelPath<'_> {
+impl RelPath<'static> {
+    /// Validates a path literal. Invalid paths panic, so use a constant for compile-time
+    /// checking and [`RelPath::parse`] for runtime input.
+    #[blaze::pure]
+    #[track_caller]
+    pub const fn new(input: &'static str) -> Self {
+        match Self::parse(input) {
+            Ok(path) => path,
+            Err(_) => panic!("invalid RelPath literal"),
+        }
+    }
+}
+
+impl<'a> TryFrom<&'a str> for RelPath<'a> {
+    type Error = RelPathError;
+
+    #[blaze::pure]
+    fn try_from(input: &'a str) -> Result<Self, Self::Error> {
+        Self::parse(input)
+    }
+}
+
+impl AsRef<str> for RelPath<'_> {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
 }
 
-impl fmt::Display for SafeRelPath<'_> {
+impl fmt::Display for RelPath<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
     }
@@ -320,8 +337,15 @@ impl<const MAX: u16> Depth<MAX> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Align, CheckedLeb128, Depth, DepthExceeded, FiniteF32, FiniteF64, KeyRuns, RelPath,
+        RelPathError, ScopeGuard, Secret, Url, UrlError, decode_sleb128, decode_uleb128,
+        eintr_retry, encode_sleb128, encode_uleb128, key_runs, sanitize_term_str, truncate_utf8,
+    };
     use core::cell::Cell;
+    use core::cmp::Ordering;
+    use core::fmt;
+    use core::hash::{Hash, Hasher};
 
     #[test]
     fn guard_cleans_up_the_final_value_once_unless_defused() {
@@ -450,17 +474,17 @@ mod tests {
     }
 
     #[test]
-    fn site_urls_preserve_local_colons_and_check_web_authorities() {
+    fn site_urls_preserve_local_colons_and_check_web_authorities() -> Result<(), UrlError> {
         for raw in [
             "", "#chapter:2", "?q=file:", "/docs/a:b", "../é", "notes here",
             "HTTPS://ix.dev", "mailto:team@example.org",
             "tel:+123", "notes%20here", "\u{feff}relative",
         ] {
-            let url = SafeUrl::parse(raw).expect("valid site reference");
+            let url = Url::parse(raw)?;
             assert_eq!(url.as_str(), raw);
-            assert_eq!(format!("{url}"), raw.split(['?', '#']).next().expect("public prefix"));
+            assert_eq!(Some(format!("{url}").as_str()), raw.split(['?', '#']).next());
         }
-        let web = SafeUrl::parse("http://host?q=1&b=2").expect("web query");
+        let web = Url::parse("http://host?q=1&b=2")?;
         assert_eq!(web.as_str(), "http://host?q=1&b=2");
         assert_eq!(format!("{web}"), "http://host");
         for raw in [
@@ -469,8 +493,9 @@ mod tests {
             "FiLe:///a", "a&colon;b", "a&#58b", "%00", "%0d", "%1A", "%7F", "%5c",
             "http:///a", "https:a", "https://", "http://a b/", "http://?q",
         ] {
-            assert!(SafeUrl::parse(raw).is_err(), "{raw:?}");
+            assert!(Url::parse(raw).is_err(), "{raw:?}");
         }
+        Ok(())
     }
 
     #[test]
@@ -523,27 +548,31 @@ mod tests {
     }
 
     #[test]
-    fn portable_paths_borrow_segments_and_join_beneath_a_path() {
+    fn portable_paths_borrow_segments_and_join_beneath_a_path() -> Result<(), RelPathError> {
         for raw in [
             "a", "a/b/c.txt", "foo.bar/baz_1-2", "con_file", "my.con", "com0",
             "com10", "lpt0", "lpt10", ".profile", "a..b", "résumé/日本語",
         ] {
-            let path = crate::SafeRelPath::parse(raw).expect("portable name");
+            let path = crate::RelPath::try_from(raw)?;
             assert_eq!(path.as_str(), raw);
             assert_eq!(path.as_ref(), raw);
             assert_eq!(format!("{path}"), raw);
             assert_eq!(path.join_under(&crate::path!("cache/tree")).as_str(), format!("cache/tree/{raw}"));
         }
-        let mut parts = crate::path::SafeRelPath::parse("a/b/c.txt").expect("three parts").segments();
+        let mut parts = crate::path::RelPath::parse("a/b/c.txt")?.segments();
         assert_eq!(parts.next(), Some("a"));
         assert_eq!(parts.next_back(), Some("c.txt"));
         assert_eq!(parts.next(), Some("b"));
         assert_eq!(parts.next(), None);
+        Ok(())
     }
 
     #[test]
     fn portable_paths_reject_ambiguous_or_escaping_names() {
-        use SafeRelPathError::*;
+        use RelPathError::{
+            Backslash, Colon, Control, CurrentDir, Empty, EmptySegment, Nul, ParentDir, Rooted,
+            TrailingDotOrSpace,
+        };
         for (raw, why) in [
             ("", Empty), ("/a", Rooted), ("//server/share", Rooted),
             (r"\a", Backslash), (r"\\server\share", Backslash), (r"a\b", Backslash),
@@ -555,11 +584,11 @@ mod tests {
             ("a\0b", Nul), ("a\x7fb", Control), ("a./b", TrailingDotOrSpace),
             ("a/b ", TrailingDotOrSpace), (".. /x", TrailingDotOrSpace),
         ] {
-            assert_eq!(SafeRelPath::parse(raw), Err(why), "{raw:?}");
+            assert_eq!(RelPath::parse(raw), Err(why), "{raw:?}");
         }
         for byte in (1u8..=31).chain(0x80..=0x9f) {
             let raw = format!("a{}b", char::from(byte));
-            assert_eq!(SafeRelPath::parse(&raw), Err(Control), "{raw:?}");
+            assert_eq!(RelPath::parse(&raw), Err(Control), "{raw:?}");
         }
     }
 
@@ -568,9 +597,9 @@ mod tests {
         assert!(crate::path::Path::new("").is_err());
         let root = crate::path!("tree");
         for suffix in ["", "/abs", "../outside", "a/..", "a\\b", "a\0b", "C:/file"] {
-            assert!(SafeRelPath::parse(suffix).map(|path| path.join_under(&root)).is_err());
+            assert!(RelPath::parse(suffix).map(|path| path.join_under(&root)).is_err());
         }
-        let suffix = SafeRelPath::parse("link/a\u{a0}b").expect("normal segments");
+        let suffix = RelPath::new("link/a\u{a0}b");
         assert_eq!(suffix.join_under(&root).as_str(), "tree/link/a\u{a0}b");
     }
 
@@ -581,14 +610,14 @@ mod tests {
             "nul.tar.gz", "dir/aux.rs", "dir/NuL  .ext/file", "Com¹", "lpt².txt", "COM³",
             "CONIN$", "dir/cOnOuT$.txt", "ConIn$ .txt", "conout$",
         ] {
-            assert_eq!(SafeRelPath::parse(raw), Err(SafeRelPathError::Device), "{raw}");
+            assert_eq!(RelPath::parse(raw), Err(RelPathError::Device), "{raw}");
         }
         for digit in 1..=9 {
             for prefix in ["COM", "LPT", "cOm", "lPt"] {
                 let name = format!("{prefix}{digit}");
                 let nested = format!("dir/{name}.txt/sub");
                 for raw in [name.as_str(), nested.as_str()] {
-                    assert_eq!(SafeRelPath::parse(raw), Err(SafeRelPathError::Device), "{raw}");
+                    assert_eq!(RelPath::parse(raw), Err(RelPathError::Device), "{raw}");
                 }
             }
         }
@@ -745,14 +774,17 @@ mod tests {
     }
 
     #[test]
-    fn safe_rel_path_const_parse_validates_at_compile_time() {
-        const REL: SafeRelPath<'static> = SafeRelPath::const_parse("src/lib.rs");
-        const ERR_PARENT: Result<SafeRelPath<'static>, SafeRelPathError> = SafeRelPath::parse("../escape");
-        const ERR_WIN: Result<SafeRelPath<'static>, SafeRelPathError> = SafeRelPath::parse("CON.txt");
+    fn rel_path_new_validates_at_compile_time() {
+        const REL: RelPath<'static> = RelPath::new("src/lib.rs");
+        const ERR_PARENT: Result<RelPath<'static>, RelPathError> = RelPath::parse("../escape");
+        const ERR_WIN: Result<RelPath<'static>, RelPathError> = RelPath::parse("CON.txt");
         assert_eq!(REL.as_str(), "src/lib.rs");
-        assert_eq!(ERR_PARENT, Err(SafeRelPathError::ParentDir));
-        assert_eq!(ERR_WIN, Err(SafeRelPathError::Device));
-        assert_eq!(crate::path::Path::from_safe(REL).as_str(), "src/lib.rs");
+        assert_eq!(ERR_PARENT, Err(RelPathError::ParentDir));
+        assert_eq!(ERR_WIN, Err(RelPathError::Device));
+        assert_eq!(crate::path::Path::from_rel(REL).as_str(), "src/lib.rs");
+        assert_eq!("src/lib.rs".parse::<crate::path::Path>(), Ok(REL.into()));
+        assert_eq!(RelPath::try_from("../escape"), ERR_PARENT);
+        assert_eq!("../escape".parse::<crate::path::Path>(), crate::path::Path::new("../escape"));
     }
 
     #[test]

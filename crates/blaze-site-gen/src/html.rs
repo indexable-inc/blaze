@@ -3,12 +3,12 @@
 //! Escapes all text and attribute values by construction and supports Blaze doc inline syntax:
 //! `` `code` ``, `**strong**`, `*emphasis*`, `[label](url)`, `[[ref_key]]`, and `[label][ref_key]`.
 
-#![expect(blaze::std_use, reason = "SafeRelPath is a pure validator from Blaze's std::safety")]
+#![expect(blaze::std_use, reason = "RelPath is a pure validator from Blaze's std::safety")]
 
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
 use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
-use std::safety::SafeRelPath;
+use std::safety::RelPath;
 
 use crate::RenderBuffer;
 use crate::schema::{RefEntry, Served};
@@ -58,7 +58,7 @@ pub fn write_xml_escaped<'a>(out: &mut RenderBuffer<'a>, text: &str) {
 
 /// Generated names are plain path segments, never percent-encoded URL syntax.
 pub(crate) fn site_file(path: &str) -> bool {
-    SafeRelPath::parse(path).map_or(false, |file| {
+    RelPath::parse(path).map_or(false, |file| {
         file.as_str().chars().all(|c| c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'))
     })
 }

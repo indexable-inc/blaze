@@ -33,8 +33,9 @@ pub mod blaze_2026_11 {
         entry::Error,
         fmt::{FmtArgs, FmtSpec, format, format_into},
         mem::Alloc,
+        memo::Memo,
         reflect::{Enum, EnumMeta, FromLowercaseStr, FromSnakeStr, FromVariantStr, UnitEnum},
-        safety::{SafeRelPath, SafeUrl, ScopeGuard, Secret},
+        safety::{RelPath, SafeRelPath, SafeUrl, ScopeGuard, Secret, Url},
     };
 
     // Entry grants are available without an explicit import (D104).
@@ -91,10 +92,11 @@ pub mod v2026_11 {
     pub use crate::fmt::{FmtArgs, FmtSpec, format, format_into};
     pub use crate::fs::Fs;
     pub use crate::mem::Alloc;
+    pub use crate::memo::Memo;
     pub use crate::net::Net;
     pub use crate::out::{Out, print, println};
     pub use crate::rng::Rng;
-    pub use crate::safety::{SafeRelPath, SafeUrl, ScopeGuard, Secret};
+    pub use crate::safety::{RelPath, ScopeGuard, Secret, Url};
 }
 
 #[cfg(test)]
@@ -102,8 +104,8 @@ pub mod v2026_11 {
 fn canonical_prelude() -> Result<(), crate::fmt::FmtError> {
     use crate::prelude::v2026_11::{
         Alloc, AllocFailure, BitCol, Box, Buckets, Clock, Cx, DropWith, Env, EnvVar, FmtArgs,
-        FmtSpec, Fs, Lists, Map, Net, OrderMap, OrderSet, Out, Provide, Rng, SafeRelPath, SafeUrl,
-        ScopeGuard, Secret, Set, Soa, String, Vec, format, format_into, print, println,
+        FmtSpec, Fs, Lists, Map, Memo, Net, OrderMap, OrderSet, Out, Provide, RelPath, Rng,
+        ScopeGuard, Secret, Set, Soa, String, Url, Vec, format, format_into, print, println,
     };
     use crate::io::Io;
     use crate::mem::TASK_FRAME;
@@ -121,8 +123,11 @@ fn canonical_prelude() -> Result<(), crate::fmt::FmtError> {
     )>;
     let _capabilities = PhantomData::<(Clock, Cx, Env, Fs, Net, Out, Rng)>;
     let _safety = PhantomData::<(
-        SafeRelPath<'static>, SafeUrl<'static>, Secret<8>, EnvVar<'static>, ScopeGuard<(), fn(())>,
+        Secret<8>, EnvVar<'static>, ScopeGuard<(), fn(())>,
         AllocFailure,
+    )>;
+    let _: PhantomData<(RelPath<'static>, Url<'static>, Memo<u8, u8>)> = PhantomData::<(
+        crate::safety::RelPath<'static>, crate::safety::Url<'static>, crate::memo::Memo<u8, u8>,
     )>;
 
     let io = Io::sim(11);

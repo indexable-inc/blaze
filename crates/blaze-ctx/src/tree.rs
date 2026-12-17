@@ -642,7 +642,7 @@ impl<'a> CtxIndex<'a> {
             let mut anchors = LinearGuard::new(BTreeMap::<&str, [u8; 32]>::new(), |v| v.drop_with(alloc));
             for &(path, digest) in snapshot.anchor_sha256 {
                 // Direct snapshots can bypass the CLI's anchor scan.
-                if let Ok(rel) = bstd::safety::SafeRelPath::parse(path) {
+                if let Ok(rel) = bstd::safety::RelPath::parse(path) {
                     anchors.insert(rel.as_str(), digest);
                 }
             }
@@ -1664,7 +1664,7 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
                 if let Ok(Value::Map(ref map)) = parsed {
                     if let Some(Value::Map(ph)) = map.get("path_hashes") {
                         for (path, _) in ph.iter() {
-                            if let Ok(rel) = bstd::safety::SafeRelPath::parse(path) {
+                            if let Ok(rel) = bstd::safety::RelPath::parse(path) {
                                 unique.insert(Text::from_str(rel.as_str()));
                             }
                         }

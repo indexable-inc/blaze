@@ -26,7 +26,7 @@ use crate::{
     cx::Cx,
     fs::{Dir, EntryKind, FsError, FsKind, Look, ReadOnly},
     mem::{Bytes, Frame, Tag},
-    path::{Path, SafeRelPath},
+    path::{Path, RelPath},
 };
 
 /// Errors produced by [`Repo::open`] or [`Repo::status`].
@@ -92,9 +92,9 @@ impl Repo {
     /// whose `.git` file points to a relative path beneath `dir`, or bare repo containing `HEAD`
     /// and `objects/`).
     pub fn open(cx: &Cx, dir: &Dir<ReadOnly>) -> Result<Repo, RepoError> {
-        let dot_git = Path::from_safe(SafeRelPath::const_parse(".git"));
-        let head = Path::from_safe(SafeRelPath::const_parse("HEAD"));
-        let objects = Path::from_safe(SafeRelPath::const_parse("objects"));
+        let dot_git = Path::from_rel(RelPath::new(".git"));
+        let head = Path::from_rel(RelPath::new("HEAD"));
+        let objects = Path::from_rel(RelPath::new("objects"));
         let looks = dir.looks(cx, [&dot_git, &head, &objects])?;
 
         match looks.get(0).map(|l| l.kind) {
@@ -114,7 +114,7 @@ impl Repo {
                 let rel_git = Path::new(target).map_err(|_| RepoError::GitDirOutsideGrant)?;
                 let gd = dir.subdir(&rel_git);
                 // Check optional `commondir` file inside `gd`.
-                let common_path = Path::from_safe(SafeRelPath::const_parse("commondir"));
+                let common_path = Path::from_rel(RelPath::new("commondir"));
                 let common = if gd.stat(cx, &common_path)?.is_some() {
                     let mut cb = Bytes::new_in(cx.frame(), "bstd::git");
                     gd.read_all(cx, &common_path, &mut cb)?;

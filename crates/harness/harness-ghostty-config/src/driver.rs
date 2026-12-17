@@ -35,11 +35,11 @@ pub enum Var {
 
 impl Var {
     const fn env_var(self) -> EnvVar<'static> {
-        const HOME: EnvVar<'static> = EnvVar::const_new("HOME");
-        const XDG_CONFIG_HOME: EnvVar<'static> = EnvVar::const_new("XDG_CONFIG_HOME");
-        const HARNESS_HOME: EnvVar<'static> = EnvVar::const_new("HARNESS_HOME");
-        const GHOSTTY_RESOURCES_DIR: EnvVar<'static> = EnvVar::const_new("GHOSTTY_RESOURCES_DIR");
-        const HARNESS_NATIVE_APPEARANCE: EnvVar<'static> = EnvVar::const_new("HARNESS_NATIVE_APPEARANCE");
+        const HOME: EnvVar<'static> = EnvVar::new("HOME");
+        const XDG_CONFIG_HOME: EnvVar<'static> = EnvVar::new("XDG_CONFIG_HOME");
+        const HARNESS_HOME: EnvVar<'static> = EnvVar::new("HARNESS_HOME");
+        const GHOSTTY_RESOURCES_DIR: EnvVar<'static> = EnvVar::new("GHOSTTY_RESOURCES_DIR");
+        const HARNESS_NATIVE_APPEARANCE: EnvVar<'static> = EnvVar::new("HARNESS_NATIVE_APPEARANCE");
 
         match self {
             Var::Home => HOME,

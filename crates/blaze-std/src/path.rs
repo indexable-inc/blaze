@@ -7,7 +7,7 @@ use core::fmt;
 
 use blaze_core::FileName;
 
-pub use crate::safety::{SafeRelPath, SafeRelPathError};
+pub use crate::safety::{RelPath, RelPathError, SafeRelPath, SafeRelPathError};
 
 /// A relative path: `/`-separated parts, each non-empty and none `.` or `..`, with no root, no
 /// `\` and no NUL.
@@ -80,13 +80,13 @@ const fn device_stem(part: &[u8], len: usize) -> bool {
 
 /// Shared lexical scan for native paths and portable extraction names.
 #[blaze::pure]
-pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -> Result<(), SafeRelPathError> {
+pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -> Result<(), RelPathError> {
     let mut rest = raw.as_bytes();
     if rest.is_empty() {
-        return Err(SafeRelPathError::Empty);
+        return Err(RelPathError::Empty);
     }
     if matches!(rest, [b'/', ..]) || (!cfg!(windows) && !portable && matches!(rest, [_, b':', ..])) {
-        return Err(SafeRelPathError::Rooted);
+        return Err(RelPathError::Rooted);
     }
     let mut result = Ok(());
     loop {
@@ -99,23 +99,23 @@ pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -
                 break;
             }
             if byte == 0 {
-                return Err(SafeRelPathError::Nul);
+                return Err(RelPathError::Nul);
             }
             if byte == b'\\' {
-                return Err(SafeRelPathError::Backslash);
+                return Err(RelPathError::Backslash);
             }
             #[cfg(windows)]
             if !portable && byte == b':' {
-                return Err(SafeRelPathError::Colon);
+                return Err(RelPathError::Colon);
             }
             rest = tail;
             if portable {
                 // C1 controls U+0080..=U+009F have a two-byte UTF-8 encoding.
                 if byte < 0x20 || byte == 0x7f || (byte == 0xc2 && matches!(tail, [0x80..=0x9f, ..])) {
-                    return Err(SafeRelPathError::Control);
+                    return Err(RelPathError::Control);
                 }
                 if byte == b':' {
-                    return Err(SafeRelPathError::Colon);
+                    return Err(RelPathError::Colon);
                 }
                 if byte == b'.' {
                     extension = true;
@@ -130,15 +130,15 @@ pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -
         if result.is_ok() {
             let len = part.len() - rest.len();
             if len == 0 {
-                result = Err(SafeRelPathError::EmptySegment);
+                result = Err(RelPathError::EmptySegment);
             } else if len == 1 && matches!(part, [b'.', ..]) {
-                result = Err(SafeRelPathError::CurrentDir);
+                result = Err(RelPathError::CurrentDir);
             } else if len == 2 && matches!(part, [b'.', b'.', ..]) && !parent {
-                result = Err(SafeRelPathError::ParentDir);
+                result = Err(RelPathError::ParentDir);
             } else if portable && (last == b'.' || last == b' ') {
-                return Err(SafeRelPathError::TrailingDotOrSpace);
+                return Err(RelPathError::TrailingDotOrSpace);
             } else if portable && device_stem(part, stem) {
-                return Err(SafeRelPathError::Device);
+                return Err(RelPathError::Device);
             }
         }
         if portable && result.is_err() {
@@ -157,12 +157,12 @@ pub(crate) const fn validate_relative(raw: &str, portable: bool, parent: bool) -
 const fn refused(raw: &str, parent: bool) -> Option<PathWhy> {
     match validate_relative(raw, false, parent) {
         Ok(()) => None,
-        Err(SafeRelPathError::Empty) => Some(PathWhy::Empty),
-        Err(SafeRelPathError::Rooted | SafeRelPathError::Colon) => Some(PathWhy::Rooted),
-        Err(SafeRelPathError::ParentDir) => Some(PathWhy::Parent),
-        Err(SafeRelPathError::EmptySegment | SafeRelPathError::CurrentDir) => Some(PathWhy::NotCanonical),
-        Err(SafeRelPathError::Backslash | SafeRelPathError::Nul | SafeRelPathError::Control
-            | SafeRelPathError::Device | SafeRelPathError::TrailingDotOrSpace) => Some(PathWhy::Forbidden),
+        Err(RelPathError::Empty) => Some(PathWhy::Empty),
+        Err(RelPathError::Rooted | RelPathError::Colon) => Some(PathWhy::Rooted),
+        Err(RelPathError::ParentDir) => Some(PathWhy::Parent),
+        Err(RelPathError::EmptySegment | RelPathError::CurrentDir) => Some(PathWhy::NotCanonical),
+        Err(RelPathError::Backslash | RelPathError::Nul | RelPathError::Control
+            | RelPathError::Device | RelPathError::TrailingDotOrSpace) => Some(PathWhy::Forbidden),
     }
 }
 
@@ -194,7 +194,7 @@ impl<'a> CheckedLiteral<'a> {
 /// A [`Path`] from a string literal, checked as the crate compiles: `path!("data/log")`. A bad
 /// literal (`path!("../x")`) is a compile error saying why.
 ///
-/// Legacy transition. Use [`SafeRelPath::const_parse`] with [`Path::from_safe`] for portable paths.
+/// Legacy transition. Use [`RelPath::new`] with [`Path::from_rel`] for portable paths.
 /// Retained temporarily for external callers in `blaze-proc-macro`, `blaze-ctx`, `blaze-cli`,
 /// and `blaze-consteval` until migrated in the cross-crate cleanup pass.
 #[macro_export]
@@ -206,7 +206,7 @@ macro_rules! path {
     }};
 }
 
-impl SafeRelPath<'_> {
+impl RelPath<'_> {
     /// Appends this name beneath a trusted relative root. Containment is lexical.
     /// Extraction must also prevent symlinks in the destination from redirecting opens.
     pub fn join_under(&self, root: &Path) -> Path {
@@ -215,11 +215,11 @@ impl SafeRelPath<'_> {
 }
 
 impl Path {
-    /// Converts a compile-time- or runtime-validated [`SafeRelPath`] into an owned [`Path`]
+    /// Converts a compile-time- or runtime-validated [`RelPath`] into an owned [`Path`]
     /// without re-running lexical validation.
     #[blaze::pure(trusted = "blaze_core::FileName::new only allocates an immutable name for a pre-validated relative path")]
     #[blaze::nonblocking(trusted = "blaze_core::FileName::new never blocks")]
-    pub fn from_safe(path: SafeRelPath<'_>) -> Path {
+    pub fn from_rel(path: RelPath<'_>) -> Path {
         Self::validated(path.as_str())
     }
 
@@ -409,6 +409,24 @@ impl fmt::Display for Path {
 impl fmt::Debug for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Path({:?})", self.as_str())
+    }
+}
+
+impl From<RelPath<'_>> for Path {
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    fn from(path: RelPath<'_>) -> Self {
+        Self::from_rel(path)
+    }
+}
+
+impl core::str::FromStr for Path {
+    type Err = PathError;
+
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::new(raw)
     }
 }
 
