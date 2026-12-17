@@ -103,13 +103,13 @@ fn number(tape: &Tape) -> u64 {
 }
 
 fn small(tape: &Tape) -> u32 {
-    (number(tape) % (u64::from(u32::MAX) + 1)) as u32
+    u32::try_from(number(tape) & u64::from(u32::MAX)).expect("low word")
 }
 
 fn bytes32(tape: &Tape) -> [u8; 32] {
     let mut out = [0; 32];
     out[..8].copy_from_slice(&number(tape).to_le_bytes());
-    out[31] = tape.below(256, "last byte") as u8;
+    out[31] = u8::try_from(tape.below(256, "last byte")).expect("bounded draw");
     out
 }
 
@@ -124,7 +124,7 @@ fn owned(tape: &Tape) -> Owned {
     match tape.below(11, "message") {
         0 => Owned::Need { need: need(tape), thread: number(tape) },
         1 => {
-            let count = tape.below(5, "pairs") as usize;
+            let count = usize::try_from(tape.below(5, "pairs")).expect("bounded draw");
             let pairs = (0..count).map(|_| Declared { symbol: Symbol(bytes32(tape)), slot: Slot(small(tape)) }).collect();
             Owned::Declare { pairs }
         }
@@ -141,7 +141,7 @@ fn owned(tape: &Tape) -> Owned {
                 [tape.index(5, "hook kind")],
         },
         5 => {
-            let count = tape.below(5, "inlined") as usize;
+            let count = usize::try_from(tape.below(5, "inlined")).expect("bounded draw");
             let inlined = (0..count).map(|_| Slot(small(tape))).collect();
             Owned::Promote {
                 slot: small(tape),
@@ -153,20 +153,20 @@ fn owned(tape: &Tape) -> Owned {
         6 => {
             // A part of shape the decode takes: not empty, within its total, a total within
             // BYTES_RECORD_MOST (wire/bytes.rs).
-            let part: Vec<u8> = (0..tape.range(1..40, "part")).map(|_| tape.below(256, "byte") as u8).collect();
+            let part: Vec<u8> = (0..tape.range(1..40, "part")).map(|_| u8::try_from(tape.below(256, "byte")).expect("bounded draw")).collect();
             let at = tape.below(1 << 20, "at");
-            let total = at + part.len() as u64 + tape.below(1 << 20, "after");
+            let total = at + crate::wide(part.len()) + tape.below(1 << 20, "after");
             Owned::Bytes { record: bytes32(tape), at, total, part }
         }
         7 => {
-            let count = tape.below(5, "slot_sigs") as usize;
+            let count = usize::try_from(tape.below(5, "slot_sigs")).expect("bounded draw");
             let pairs = (0..count)
                 .map(|_| SlotSig { slot: Slot(small(tape)), sig_hash: FnSigHash(bytes32(tape)) })
                 .collect();
             Owned::SlotSig { pairs }
         }
         8 => {
-            let count = tape.below(5, "patch_binds") as usize;
+            let count = usize::try_from(tape.below(5, "patch_binds")).expect("bounded draw");
             let binds = (0..count)
                 .map(|_| PatchBind {
                     slot: Slot(small(tape)),
@@ -178,7 +178,7 @@ fn owned(tape: &Tape) -> Owned {
         }
         9 => {
             let bytes: Vec<u8> =
-                (0..tape.below(40, "blob")).map(|_| tape.below(256, "byte") as u8).collect();
+                (0..tape.below(40, "blob")).map(|_| u8::try_from(tape.below(256, "byte")).expect("bounded draw")).collect();
             Owned::UpdateBlob { asset_id: number(tape), bytes }
         }
         _ => {

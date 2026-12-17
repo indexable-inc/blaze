@@ -672,12 +672,14 @@ fn capture_message(slot: &OnceLock<String>, bytes: &[u8], len: usize) -> Result<
         // The bounded read can end inside a scalar. Four extra bytes ensure that the
         // valid prefix still exceeds the wire limit and PanicPayload records the cut.
         Err(why) if bytes.len() < len && why.error_len().is_none() => {
-            let prefix = bytes.get(..why.valid_up_to()).ok_or("invalid test panic prefix")?;
-            core::str::from_utf8(prefix).map_err(|_| "invalid test panic prefix")?
+            bytes.utf8_chunks().next().ok_or("invalid test panic prefix")?.valid()
         }
         Err(_) => return Err("test panic message was not UTF-8"),
     };
-    slot.set(text.to_owned()).map_err(|_| "test entry reported its panic twice")
+    if slot.set(text.to_owned()).is_err() {
+        return Err("test entry reported its panic twice");
+    }
+    Ok(())
 }
 
 /// # Safety
@@ -699,23 +701,31 @@ unsafe extern "C" fn report_test_panic(ptr: *const u8, len: usize) {
 
 struct TestBind(MarkerMode);
 
+fn panic_callback_address() -> u64 {
+    // SAFETY: on the supported Unix ABIs code and data pointers have
+    // identical representation. Expose the address for the guest call.
+    let ptr = unsafe {
+        core::mem::transmute::<unsafe extern "C" fn(*const u8, usize), *const ()>(report_test_panic)
+    };
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance())
+}
+
+fn return_callback_address() -> u64 {
+    // SAFETY: same Unix code-pointer representation as the panic hook.
+    let ptr = unsafe {
+        core::mem::transmute::<extern "C" fn(), *const ()>(report_test_return)
+    };
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance())
+}
+
 impl Bind for TestBind {
     fn intercept(&mut self, name: &str) -> Option<u64> {
         if self.0 == MarkerMode::Completion {
             if name == "__blaze_test_panic_v1" {
-                // SAFETY: on the supported Unix ABIs code and data pointers have
-                // identical representation. Expose the address for the guest call.
-                let ptr = unsafe {
-                    core::mem::transmute::<unsafe extern "C" fn(*const u8, usize), *const ()>(report_test_panic)
-                };
-                return Some(blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance()));
+                return Some(panic_callback_address());
             }
             if name == "__blaze_test_return_v1" {
-                // SAFETY: same Unix code-pointer representation as the panic hook.
-                let ptr = unsafe {
-                    core::mem::transmute::<extern "C" fn(), *const ()>(report_test_return)
-                };
-                return Some(blaze_own::blaze_int::Cast::<usize, u64>::widen(ptr.expose_provenance()));
+                return Some(return_callback_address());
             }
         }
         Dlsym.intercept(name)
@@ -731,7 +741,7 @@ mod completion_tests {
     use super::{
         Bind, End, MarkerMode, MarkerSink, OnceLock, OsStr, OsStrExt, PANIC_MESSAGE, PANIC_PAYLOAD_MAX,
         PanicPayload, TestBind, TestCompletion, UnixStream, capture_message, marker_target,
-        report_test_panic, report_test_return,
+        panic_callback_address, report_test_panic, return_callback_address,
     };
     use std::io::Read as _;
 
@@ -743,8 +753,8 @@ mod completion_tests {
         assert_eq!(new_fd, fd);
         assert_eq!(new.end(), End::ExitOrReturnUnwound);
         for (symbol, address) in [
-            ("__blaze_test_panic_v1", report_test_panic as *const () as u64),
-            ("__blaze_test_return_v1", report_test_return as *const () as u64),
+            ("__blaze_test_panic_v1", panic_callback_address()),
+            ("__blaze_test_return_v1", return_callback_address()),
         ] {
             assert_eq!(TestBind(old).intercept(symbol), None);
             assert_eq!(TestBind(MarkerMode::Disabled).intercept(symbol), None);
@@ -1612,10 +1622,10 @@ fn read_bundle(
     use blaze_launch_rt::run_mode::{BundleStamp, MmapBundleSlice, VerifiedBundleProof};
     use blaze_sys::posix::{io, proc};
 
-    // SAFETY: `BUNDLE_CAPABILITY_MARKER_INDEX` is statically in bounds of the initialized `'static`
-    // array `BUNDLE_CAPABILITY`. Volatile read observes the byte patched offline by the bundler
-    // without constant folding.
-    let marker = unsafe { core::ptr::read_volatile(&BUNDLE_CAPABILITY[BUNDLE_CAPABILITY_MARKER_INDEX]) };
+    let byte = BUNDLE_CAPABILITY.get(BUNDLE_CAPABILITY_MARKER_INDEX).ok_or(BundleReadError::ReadRange)?;
+    // SAFETY: this byte of the static array is initialized and live. Volatile
+    // read observes the byte patched offline by the bundler without constant folding.
+    let marker = unsafe { core::ptr::read_volatile(byte) };
     if marker != blaze_export::bundle::BUNDLE_REQUIRED_BYTE {
         return Ok(None);
     }

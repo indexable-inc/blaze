@@ -15,9 +15,9 @@ fn arm64() -> Regs {
     for (n, x) in x.iter_mut().enumerate() {
         // Small, middle and full-width words, so every head length of the encoding is met.
         *x = match n % 3 {
-            0 => n as u64,
-            1 => 0x1_0000 + n as u64,
-            _ => u64::MAX - n as u64,
+            0 => crate::wide(n),
+            1 => 0x1_0000 + crate::wide(n),
+            _ => u64::MAX - crate::wide(n),
         };
     }
     Regs::Arm64(Arm64 { x, sp: 0x16f5_ff_e0a0, pc: 0x70_02ae_a76c, pstate: 0x6000_0000 })
@@ -26,7 +26,7 @@ fn arm64() -> Regs {
 fn x86_64() -> Regs {
     let mut gpr = [0u64; 16];
     for (n, g) in gpr.iter_mut().enumerate() {
-        *g = (n as u64) << (4 * n);
+        *g = crate::wide(n) << (4 * n);
     }
     Regs::X86_64(X86_64 { gpr, rip: 0x4010_00, rflags: 0x246 })
 }
@@ -34,7 +34,7 @@ fn x86_64() -> Regs {
 fn around(len: u8) -> Around {
     let mut bytes = [0u8; AROUND];
     for (i, b) in bytes.iter_mut().enumerate().take(usize::from(len)) {
-        *b = 0x40 + i as u8;
+        *b = 0x40 + u8::try_from(i).expect("small index");
     }
     Around { start: 0x70_02ae_a75c, len, bytes }
 }

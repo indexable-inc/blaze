@@ -12,6 +12,12 @@ pub enum IntError {
     Overflow,
 }
 
+impl From<core::num::TryFromIntError> for IntError {
+    fn from(_: core::num::TryFromIntError) -> Self {
+        Self::Overflow
+    }
+}
+
 /// The value of `text` in `radix` (2..=36), within `min..=max`.
 pub(crate) fn parse_int(text: &[u8], radix: u32, min: i64, max: i64) -> Result<i64, IntError> {
     let (negative, body) = match text.split_first() {
@@ -57,18 +63,18 @@ fn digit_of(c: u8, radix: u32) -> Option<i64> {
 
 /// `u32` in decimal.
 pub(crate) fn parse_u32(text: &[u8]) -> Result<u32, IntError> {
-    u32::try_from(parse_int(text, 10, 0, i64::from(u32::MAX))?).map_err(|_| IntError::Overflow)
+    u32::try_from(parse_int(text, 10, 0, i64::from(u32::MAX))?).map_err(IntError::from)
 }
 
 /// `i32` in decimal.
 pub(crate) fn parse_i32(text: &[u8]) -> Result<i32, IntError> {
     let value = parse_int(text, 10, i64::from(i32::MIN), i64::from(i32::MAX))?;
-    i32::try_from(value).map_err(|_| IntError::Overflow)
+    i32::try_from(value).map_err(IntError::from)
 }
 
 /// Zig's `u21` in hexadecimal: a code point as the glyph protocol writes it (`cp=e0a0`).
 pub(crate) fn parse_u21_hex(text: &[u8]) -> Result<u32, IntError> {
-    u32::try_from(parse_int(text, 16, 0, 0x1F_FFFF)?).map_err(|_| IntError::Overflow)
+    u32::try_from(parse_int(text, 16, 0, 0x1F_FFFF)?).map_err(IntError::from)
 }
 
 /// `@round` for the non-negative and negative values a placement computes: half away from zero.

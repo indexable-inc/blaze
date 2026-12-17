@@ -452,11 +452,12 @@ mod tests {
         /// Print `text` on `row` from the left, splitting graphemes at each non-mark.
         fn print(&mut self, row: usize, text: &str, fg: Color, underline: Color) {
             for c in text.chars() {
-                let is_mark = DIACRITICS.binary_search(&(c as u32)).is_ok();
+                let cp = u32::from(c);
+                let is_mark = DIACRITICS.binary_search(&cp).is_ok();
                 let r = &mut self.rows[row];
                 match r.last_mut() {
-                    Some(cell) if is_mark => cell.0.push(c as u32),
-                    Some(_) | None => r.push((alloc::vec![c as u32], fg, underline)),
+                    Some(cell) if is_mark => cell.0.push(cp),
+                    Some(_) | None => r.push((alloc::vec![cp], fg, underline)),
                 }
             }
         }
@@ -467,10 +468,12 @@ mod tests {
             self.cols
         }
         fn row_flagged(&self, row: u64) -> bool {
-            self.rows[row as usize].iter().any(|c| c.0[0] == PLACEHOLDER as u32)
+            self.rows[usize::try_from(row).expect("valid row")]
+                .iter()
+                .any(|c| c.0[0] == u32::from(PLACEHOLDER))
         }
         fn cell(&self, at: ScreenPoint) -> PlaceholderCell<'_> {
-            match self.rows[at.row as usize].get(usize::from(at.col)) {
+            match self.rows[usize::try_from(at.row).expect("valid row")].get(usize::from(at.col)) {
                 Some((cps, fg, ul)) => PlaceholderCell {
                     codepoint: char::from_u32(cps[0]).unwrap_or(' '),
                     fg: *fg,
@@ -488,7 +491,8 @@ mod tests {
     }
 
     fn all(cells: &Cells) -> Vec<VirtualPlacement> {
-        placements(cells, ScreenPoint { row: 0, col: 0 }, cells.rows.len() as u64 - 1).collect()
+        let rows = u64::try_from(cells.rows.len()).expect("row count fits u64");
+        placements(cells, ScreenPoint { row: 0, col: 0 }, rows - 1).collect()
     }
 
     fn one(cells: &Cells) -> VirtualPlacement {

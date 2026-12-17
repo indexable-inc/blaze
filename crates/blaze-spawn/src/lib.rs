@@ -316,7 +316,8 @@ impl<'b> Take<'b> {
         let start = self.at;
         let count = self.u32()?;
         let remaining = self.bytes.len().checked_sub(self.at).ok_or(Malformed::EndsAt(start))?;
-        if usize::try_from(count).map_err(|_| Malformed::EndsAt(start))? > remaining / 4 {
+        let Ok(items) = usize::try_from(count) else { return Err(Malformed::EndsAt(start)) };
+        if items > remaining / 4 {
             return Err(Malformed::EndsAt(start));
         }
         Ok(count)
@@ -340,13 +341,14 @@ impl<'b> Take<'b> {
 
     pub(crate) fn bytes(&mut self) -> Result<&'b [u8], Malformed> {
         let len = self.u32()?;
-        let len = usize::try_from(len).map_err(|_| Malformed::EndsAt(self.at))?;
+        let Ok(len) = usize::try_from(len) else { return Err(Malformed::EndsAt(self.at)) };
         self.slice(len)
     }
 
     pub(crate) fn str(&mut self, field: &'static str) -> Result<&'b str, Malformed> {
         let bytes = self.bytes()?;
-        core::str::from_utf8(bytes).map_err(|_| Malformed::NotUtf8 { field })
+        let Ok(text) = core::str::from_utf8(bytes) else { return Err(Malformed::NotUtf8 { field }) };
+        Ok(text)
     }
 
     /// The end: anything after the last field is refused.

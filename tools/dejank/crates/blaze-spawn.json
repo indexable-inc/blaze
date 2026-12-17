@@ -126,6 +126,23 @@
         "crates/blaze-spawn/src/sentry_tests.rs",
         "crates/blaze-spawn/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Remove the private ByteQueue and ResidentPages Deref implementations and production indexing. Handle allocation and conversion failures at the guest, ELF, digest and wire boundaries.",
+      "mechanism": "Use explicit deque iteration and sparse map views. Access fixed ABI fields with const bounds and register patterns. Explicitly release removed descriptor records and return allocation causes in TreeError::NoRoom and ElfError::Allocation. Guest execve reports ENOMEM for allocation failures during both ELF probing and image construction. ElfError no longer derives Hash because AllocFailure does not implement it.",
+      "files": [
+        "crates/blaze-spawn/src/digest.rs",
+        "crates/blaze-spawn/src/elf64.rs",
+        "crates/blaze-spawn/src/guarded.rs",
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/lib.rs",
+        "crates/blaze-spawn/src/linux_abi.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_vm.rs",
+        "crates/blaze-spawn/src/sentry.rs"
+      ]
     }
   ],
   "open": [
@@ -167,6 +184,9 @@
     "H320 static review of all 13 production files found bounded guest indexing and no other issues under the six rules. External callers can still panic by passing invalid indices to GuardedVec Index or IndexMut. No builds or tests ran.",
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Make the cleanup callback type and Linux constant conversion explicit. No compilation, lint execution or tests ran.",
     "H406 repository-wide source review found no external users of the changed sentry, VM, guarded container or request encoding signatures. SpawnAnswer::decode keeps its signature for blaze-proc-macro in crates/blaze-proc-macro/src/spawn_records.rs:68. SpawnAnswer::new moves invalid paths into errors without allocating. Internal guarded push, extension and copy routines, Clone implementations, VM seeding and private scheduler maps still use infallible allocation. Private frame shares use ARc for ordinary release on removal. No compiler or tests ran.",
-    "H406 supersedes H320's indexing note. GuardedVec has no Index or IndexMut, and the initial-stack test reads a slice. Mapping changes now stage fallible VMA splits and label copies before publication and advance mmap_cursor only after insertion. A refused cross-page write preserves guest bytes. Frames acquired before refusal can remain resident or private, with lazy_allocs and cow_splits reflecting that work."
-  ]
+    "H406 supersedes H320's indexing note. GuardedVec has no Index or IndexMut, and the initial-stack test reads a slice. Mapping changes now stage fallible VMA splits and label copies before publication and advance mmap_cursor only after insertion. A refused cross-page write preserves guest bytes. Frames acquired before refusal can remain resident or private, with lazy_allocs and cow_splits reflecting that work.",
+    "H445 static review. The manifest already selects blaze-2026.11. No remaining edition blockers identified in src or the package. No build script or separate tests directory. Checked H406 changes across unit tests, Windows WHPX, Linux simulation, guard teardown and allocator scopes. The blaze-build-script and blaze-proc-macro callers retain compatible request construction, keying, answer encoding and decoding. Neither consumes the newly typed tree or ELF errors. The two H406 open entries concern infallible allocation in unchanged interfaces, not broken callers. No compiler, lint or test execution."
+  ],
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": []
 }

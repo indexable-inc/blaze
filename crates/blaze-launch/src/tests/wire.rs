@@ -178,21 +178,21 @@ fn number(tape: &Tape) -> u64 {
         [0, 23, 24, 255, 256, 65_535, 65_536, 0xffff_ffff, 0x1_0000_0000, u64::MAX];
     match pick(tape, 2, "number kind") {
         0 => EDGES[pick(tape, EDGES.len() - 1, "edge")],
-        1 => pick(tape, 1000, "number") as u64,
+        1 => crate::wide(pick(tape, 1000, "number")),
         _ => {
-            let high = pick(tape, u32::MAX as usize, "high half") as u64;
-            (high << 32) | pick(tape, u32::MAX as usize, "low half") as u64
+            let high = crate::wide(pick(tape, crate::index(u32::MAX), "high half"));
+            (high << 32) | crate::wide(pick(tape, crate::index(u32::MAX), "low half"))
         }
     }
 }
 
 fn small(tape: &Tape) -> u32 {
-    (number(tape) & u64::from(u32::MAX)) as u32
+    u32::try_from(number(tape) & u64::from(u32::MAX)).expect("low word")
 }
 
 fn id(tape: &Tape) -> [u8; 32] {
     let seed = number(tape).to_le_bytes();
-    core::array::from_fn(|at| seed[at % 8] ^ at as u8)
+    core::array::from_fn(|at| seed[at % 8] ^ u8::try_from(at).expect("small index"))
 }
 
 fn text(tape: &Tape) -> String {
@@ -225,7 +225,7 @@ fn owned(tape: &Tape) -> Owned {
         4 => Owned::Frames { txn: number(tape), held: slots(tape) },
         5 => Owned::Ended {
             domain: number(tape),
-            marks: (0..pick(tape, 300, "marks")).map(|_| pick(tape, 1, "mark") as u8).collect(),
+            marks: (0..pick(tape, 300, "marks")).map(|_| u8::try_from(pick(tape, 1, "mark")).expect("bounded draw")).collect(),
             needs: tape.bool("needs").then(|| text(tape)),
         },
         6 => Owned::Restarting { txn: number(tape) },
@@ -375,7 +375,7 @@ fn impossible_container_counts_fail_at_the_head() {
 
 #[test]
 fn a_direct_decode_enforces_the_frame_limit() {
-    let item = std::vec![0; LONGEST_FRAME as usize + 1];
+    let item = std::vec![0; crate::index(LONGEST_FRAME) + 1];
     let error = WireError::Long { len: u64::from(LONGEST_FRAME) + 1 };
     assert_eq!(Ask::decode(&item), Err(error));
     assert_eq!(Tell::decode(&item), Err(error));

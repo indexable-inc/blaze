@@ -624,7 +624,8 @@ mod tests {
             split.start();
             let mut rest = s;
             while !rest.is_empty() {
-                let n = 1 + tape.below(rest.len() as u64, "split") as usize;
+                let len = u64::try_from(rest.len()).expect("input length fits u64");
+                let n = 1 + usize::try_from(tape.below(len, "split")).expect("split fits input");
                 let (head, tail) = rest.split_at(n);
                 if tape.coin("slice or bytes") {
                     split.feed_slice(head);

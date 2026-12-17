@@ -112,13 +112,13 @@ impl Sim {
         Sim {
             overlay: Observe::planted(SLOTS, alloc, plant),
             out: Vec::new_in(alloc),
-            word: vec![Slotword::Lazy; SLOTS as usize],
-            bodyword: vec![None; SLOTS as usize],
+            word: vec![Slotword::Lazy; crate::index(SLOTS)],
+            bodyword: vec![None; crate::index(SLOTS)],
             pending: VecDeque::new(),
-            published: vec![Vec::new(); SLOTS as usize],
-            fast: vec![None; SLOTS as usize],
-            opt: vec![None; SLOTS as usize],
-            observed: vec![None; SLOTS as usize],
+            published: vec![Vec::new(); crate::index(SLOTS)],
+            fast: vec![None; crate::index(SLOTS)],
+            opt: vec![None; crate::index(SLOTS)],
+            observed: vec![None; crate::index(SLOTS)],
             threads: [Thread::Idle; THREADS],
             next_addr: 1000,
         }
@@ -131,7 +131,7 @@ impl Sim {
         };
         let any_observed = inlined
             .iter()
-            .any(|&c| c as usize != slot && self.observed[c as usize].is_some());
+            .any(|&c| crate::index(c) != slot && self.observed[crate::index(c)].is_some());
         if any_observed { Some(fast) } else { Some(opt_addr) }
     }
 
@@ -146,8 +146,8 @@ impl Sim {
     fn apply_one(&mut self) {
         if let Some(write) = self.pending.pop_front() {
             match write {
-                ObserveWrite::Body { slot, body } => self.bodyword[slot.0 as usize] = Some(body),
-                ObserveWrite::Slot { slot, to } => self.word[slot.0 as usize] = to,
+                ObserveWrite::Body { slot, body } => self.bodyword[crate::index(slot.0)] = Some(body),
+                ObserveWrite::Slot { slot, to } => self.word[crate::index(slot.0)] = to,
             }
         }
     }
@@ -155,15 +155,15 @@ impl Sim {
     fn publish(&mut self, slot: Slot) {
         let body = self.next_addr;
         self.next_addr += 1;
-        self.published[slot.0 as usize].push(body);
-        self.fast[slot.0 as usize] = Some(body);
-        self.opt[slot.0 as usize] = None;
+        self.published[crate::index(slot.0)].push(body);
+        self.fast[crate::index(slot.0)] = Some(body);
+        self.opt[crate::index(slot.0)] = None;
         self.overlay.publish(slot, body, &mut self.out);
         self.queue();
     }
 
     fn publish_optimized(&mut self, slot: Slot, inlined_mask: u8) {
-        if self.fast[slot.0 as usize].is_none() {
+        if self.fast[crate::index(slot.0)].is_none() {
             return;
         }
         let body = self.next_addr;
@@ -176,8 +176,8 @@ impl Sim {
                 callee_slots.push(Slot(c));
             }
         }
-        self.published[slot.0 as usize].push(body);
-        self.opt[slot.0 as usize] = Some((body, callees));
+        self.published[crate::index(slot.0)].push(body);
+        self.opt[crate::index(slot.0)] = Some((body, callees));
         self.overlay.publish_optimized(slot, body, &callee_slots, &mut self.out);
         self.queue();
     }
@@ -186,26 +186,26 @@ impl Sim {
         self.overlay.observe(&[slot], kind, stub_at, &mut self.out);
         self.queue();
         if self.overlay.body(slot).is_some() {
-            self.observed[slot.0 as usize] = Some(kind);
+            self.observed[crate::index(slot.0)] = Some(kind);
         }
     }
 
     fn plain(&mut self, slot: Slot) {
         self.overlay.plain(&[slot], &mut self.out);
         self.queue();
-        self.observed[slot.0 as usize] = None;
+        self.observed[crate::index(slot.0)] = None;
     }
 
     /// A thread loads the slot word, to call through it.
     fn load_word(&mut self, thread: usize, slot: Slot) {
         if let Thread::Idle = self.threads[thread] {
             self.threads[thread] =
-                Thread::InCall { slot, word: self.word[slot.0 as usize], body: None };
+                Thread::InCall { slot, word: self.word[crate::index(slot.0)], body: None };
         }
     }
 
     fn stub_target(&self, thread: usize, slot: Slot) -> Result<u64, Found> {
-        self.bodyword[slot.0 as usize].ok_or_else(|| {
+        self.bodyword[crate::index(slot.0)].ok_or_else(|| {
             found(
                 Broke::Unset,
                 format!("thread {thread} followed a stub of slot {} to an unset body word", slot.0),
@@ -230,7 +230,7 @@ impl Sim {
             return Ok(());
         };
         self.threads[thread] = Thread::Idle;
-        let published = &self.published[slot.0 as usize];
+        let published = &self.published[crate::index(slot.0)];
         let reached = match word {
             // Not yet resolved: a lazy slot's call does not reach a body here.
             Slotword::Lazy => return Ok(()),
@@ -255,7 +255,7 @@ impl Sim {
             self.apply_one();
         }
         for slot in 0..SLOTS {
-            let s = slot as usize;
+            let s = crate::index(slot);
             let Some(expected) = self.expected_body(s) else {
                 continue;
             };
@@ -264,7 +264,7 @@ impl Sim {
             if let Some((opt_addr, ref inlined)) = self.opt[s] {
                 let any_observed = inlined
                     .iter()
-                    .any(|&c| c as usize != s && self.observed[c as usize].is_some());
+                    .any(|&c| crate::index(c) != s && self.observed[crate::index(c)].is_some());
                 if any_observed && self.bodyword[s] == Some(opt_addr) {
                     return Err(found(
                         Broke::InlinedBypass,
@@ -333,11 +333,11 @@ fn pick(tape: &Tape, max: usize, label: &'static str) -> usize {
 }
 
 fn op(tape: &Tape) -> Op {
-    let slot = pick(tape, SLOTS as usize - 1, "slot") as u32;
+    let slot = u32::try_from(pick(tape, crate::index(SLOTS) - 1, "slot")).expect("bounded draw");
     let thread = pick(tape, THREADS - 1, "thread");
     match pick(tape, 10, "op") {
         0 | 1 => Op::Publish(slot),
-        2 => Op::PublishOptimized(slot, pick(tape, (1 << SLOTS) - 1, "inlined") as u8),
+        2 => Op::PublishOptimized(slot, u8::try_from(pick(tape, (1 << SLOTS) - 1, "inlined")).expect("bounded draw")),
         3 => Op::Observe(
             slot,
             match pick(tape, 3, "kind") {

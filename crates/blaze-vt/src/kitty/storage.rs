@@ -485,7 +485,7 @@ impl<'a> ImageStorage<'a> {
                         self.images.retain(|id, img| {
                             let used = image_used(placements, *id);
                             if !used {
-                                *total -= img.data.len();
+                                *total -= img.data.as_slice().len();
                             }
                             used
                         });
@@ -591,7 +591,7 @@ impl<'a> ImageStorage<'a> {
             return;
         }
         if let Some(img) = (with alloc = self.alloc { self.images.remove(&image_id) }) {
-            self.total_bytes -= img.data.len();
+            self.total_bytes -= img.data.as_slice().len();
         }
     }
 
@@ -647,9 +647,9 @@ impl<'a> ImageStorage<'a> {
             used: bool,
         }
         let id = incoming.as_ref().map(|img| img.id);
-        let len = incoming.as_ref().map_or(0, |img| img.data.len());
+        let len = incoming.as_ref().map_or(0, |img| img.data.as_slice().len());
         let budget = limit.0.checked_sub(len).ok_or(OutOfMemory)?;
-        let old = id.and_then(|key| self.images.get(&key)).map_or(0, |img| img.data.len());
+        let old = id.and_then(|key| self.images.get(&key)).map_or(0, |img| img.data.as_slice().len());
         let mut retained = self.total_bytes - old;
         let owner = self.alloc;
         let mut candidates = with alloc = owner {
@@ -658,7 +658,7 @@ impl<'a> ImageStorage<'a> {
             let mut items = LinearGuard::new(items, move |v| v.drop_with(owner));
             if retained > budget {
                 for img in self.images.values() {
-                    if Some(img.id) != id && !img.data.is_empty() {
+                    if Some(img.id) != id && !img.data.as_slice().is_empty() {
                         let used = image_used(&self.placements, img.id);
                         items
                             .try_push(Candidate { id: img.id, generation: img.generation, used })
@@ -684,7 +684,7 @@ impl<'a> ImageStorage<'a> {
             }
             remove_image_placements(&mut self.placements, owner, c.id, screen, |_| true);
             let img = (with alloc = owner { self.images.remove(&c.id) }).ok_or(OutOfMemory)?;
-            retained -= img.data.len();
+            retained -= img.data.as_slice().len();
         }
         self.total_bytes = retained + len;
         self.dirty = true;

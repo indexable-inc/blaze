@@ -12,7 +12,7 @@ use core::cell::{Cell, RefCell};
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_rng::SplitMix64;
 
 /// The test's root allocator capability (D102).
@@ -377,10 +377,10 @@ fn a_full_chain_is_counted_and_stays_correct() {
     assert!(said_full >= full, "a filing hit the bound after a lookup that did not say so");
 }
 
-type Buffer = LinearGuard<CapVec<u8>, fn(CapVec<u8>)>;
+type Buffer = LinearGuard<cap::Vec<u8>, fn(cap::Vec<u8>)>;
 
 fn buffer() -> Buffer {
-    LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(heap()))
+    LinearGuard::new(cap::Vec::new(), |bytes| bytes.drop_with(heap()))
 }
 
 fn list_of(base: &ContentId, read: u8) -> Buffer {
@@ -676,7 +676,7 @@ fn one_filing_places_two_lists_in_two_slots() {
 #[test]
 fn a_failed_note_chunk_cannot_publish_a_partial_list() {
     let failing = blaze_own::Erased::new(blaze_own::testing::FailAt::at(heap(), 1));
-    let mut bytes = LinearGuard::new(CapVec::<u8>::new(), |v| v.drop_with(failing.handle()));
+    let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(failing.handle()));
     with alloc = failing.handle() {
         let result = write_list_with(&mut bytes, &base_key(0), |append| {
             let refused = append(&[0; 4096]);

@@ -91,7 +91,7 @@ impl Owned {
             arch: if self.arm { Arch::Aarch64 } else { Arch::X86_64 },
             what: self.what,
             align: self.align,
-            size: self.zeroed.unwrap_or(self.bytes.len() as u64),
+            size: self.zeroed.unwrap_or(crate::wide(self.bytes.len())),
             bytes: if self.zeroed.is_some() { &[] } else { &self.bytes },
             fixups: List::of(if self.zeroed.is_some() { &[] } else { &self.fixups }),
             places: List::of(&lists.places),
@@ -103,7 +103,7 @@ impl Owned {
                     return_address: *return_address,
                     cie,
                     fde,
-                    personality: first_function.filter(|_| *personality).map(|it| it as u32),
+                    personality: first_function.filter(|_| *personality).map(|it| u32::try_from(it).expect("small index")),
                     lsda: (*lsda && !self.data.is_empty()).then_some(0),
                 },
             ),
@@ -120,20 +120,21 @@ fn owned(tape: &Tape) -> Owned {
     let bytes: Vec<u8> = (0..8 + pick(tape, 300, "bytes")).map(|at| at.to_le_bytes()[0]).collect();
     let places: Vec<(u8, String)> = (0..pick(tape, 6, "places"))
         .map(|at| {
-            let kind = pick(tape, 3, "place kind") as u8;
+            let kind = u8::try_from(pick(tape, 3, "place kind")).expect("bounded draw");
             (kind, ["write", "_NSGetArgv", "λ"][at % 3].repeat(1 + pick(tape, 2, "name repeats")))
         })
         .collect();
     let data: Vec<(u8, u32, Vec<u8>, bool)> = (0..pick(tape, 4, "data"))
         .map(|at| {
             let align: u32 = 1 << pick(tape, 6, "datum align");
-            let bytes = vec![at as u8; 8 + pick(tape, 40, "datum bytes")];
-            (at as u8, align, bytes, tape.bool("writable"))
+            let byte = u8::try_from(at).expect("datum index");
+            let bytes = vec![byte; 8 + pick(tape, 40, "datum bytes")];
+            (byte, align, bytes, tape.bool("writable"))
         })
         .collect();
     let to = |tape: &Tape, data_before: usize, own: bool| match pick(tape, 2, "to") {
-        0 if !places.is_empty() => To::Place(pick(tape, places.len() - 1, "to place") as u32),
-        1 if data_before > 0 => To::Data(pick(tape, data_before - 1, "to datum") as u32),
+        0 if !places.is_empty() => To::Place(u32::try_from(pick(tape, places.len() - 1, "to place")).expect("bounded draw")),
+        1 if data_before > 0 => To::Data(u32::try_from(pick(tape, data_before - 1, "to datum")).expect("bounded draw")),
         _ if own => To::Own,
         _ if !places.is_empty() => To::Place(0),
         _ => To::Data(0),
@@ -141,7 +142,7 @@ fn owned(tape: &Tape) -> Owned {
     let addend = |tape: &Tape| [0, -4, 16, i64::MIN, i64::MAX][pick(tape, 4, "addend")];
     let fixups = (0..pick(tape, 12, "fixups"))
         .map(|_| Fixup {
-            at: pick(tape, bytes.len() - 8, "fixup at") as u32,
+            at: u32::try_from(pick(tape, bytes.len() - 8, "fixup at")).expect("bounded draw"),
             kind: Kind::ALL[pick(tape, Kind::ALL.len() - 1, "fixup kind")],
             to: to(tape, data.len(), true),
             addend: addend(tape),
@@ -159,16 +160,16 @@ fn owned(tape: &Tape) -> Owned {
         what,
         align: 1 << pick(tape, 12, "align"),
         bytes,
-        zeroed: (what != What::Code && tape.bool("zeroed")).then(|| pick(tape, 1 << 20, "zeroed size") as u64),
+        zeroed: (what != What::Code && tape.bool("zeroed")).then(|| crate::wide(pick(tape, 1 << 20, "zeroed size"))),
         fixups,
         places,
         data,
         data_fixups,
         unwind: tape.bool("unwind").then(|| {
             (
-                pick(tape, 4, "code align") as u32,
-                -(pick(tape, 8, "data align") as i32),
-                pick(tape, 30, "return address") as u16,
+                u32::try_from(pick(tape, 4, "code align")).expect("bounded draw"),
+                -i32::try_from(pick(tape, 8, "data align")).expect("bounded draw"),
+                u16::try_from(pick(tape, 30, "return address")).expect("bounded draw"),
                 vec![0x0c; pick(tape, 8, "cie")],
                 vec![0x0e; pick(tape, 40, "fde")],
                 tape.bool("personality"),
@@ -215,7 +216,7 @@ fn code<'a>(
         arch,
         what: What::Code,
         align: 4,
-        size: bytes.len() as u64,
+        size: crate::wide(bytes.len()),
         bytes,
         fixups: List::of(fixups),
         places: List::of(places),
@@ -344,9 +345,9 @@ fn an_aarch64_record_is_placed_against_words_thunks_and_its_own_pool() {
     assert_eq!(out.len(), 56);
     let placed = words(&out[..44]);
     let adrp = |word: u32, at: u64| -> u64 {
-        let pages = (((word >> 5) & 0x7_ffff) << 2 | ((word >> 29) & 3)) as i64;
+        let pages = i64::from(((word >> 5) & 0x7_ffff) << 2 | ((word >> 29) & 3));
         let pages = (pages << 43) >> 43;
-        ((at & !0xfff) as i64 + (pages << 12)) as u64
+        (at & !0xfff).wrapping_add_signed(pages << 12)
     };
     let lo12 = |word: u32| u64::from((word >> 10) & 0xfff);
     // The call: the slot word, through its page and its offset as an 8-byte load scales it.
@@ -360,7 +361,7 @@ fn an_aarch64_record_is_placed_against_words_thunks_and_its_own_pool() {
     // The datum, directly.
     assert_eq!(adrp(placed[7], AT + 28) + lo12(placed[8]), DATUM);
     // A direct branch to a function goes to its thunk; one into the code itself, there.
-    let branch = |word: u32, at: u64| (at as i64 + ((((word & 0x03ff_ffff) as i64) << 38) >> 36)) as u64;
+    let branch = |word: u32, at: u64| at.wrapping_add_signed((i64::from(word & 0x03ff_ffff) << 38) >> 36);
     assert_eq!(branch(placed[9], AT + 36), THUNK);
     assert_eq!(branch(placed[10], AT + 40), AT + 8);
     // No bits but a field's changed: every opcode is as it was.
@@ -408,7 +409,7 @@ fn an_x86_64_record_and_thread_locals_are_placed_through_the_pool() {
     place(&record, &pool, AT, &bounds, &[], &mut out).expect("placed");
     let rel = |at: usize| {
         let field = i32::from_le_bytes([out[at], out[at + 1], out[at + 2], out[at + 3]]);
-        (AT as i64 + at as i64 + 4 + i64::from(field)) as u64
+        (AT + crate::wide(at) + 4).wrapping_add_signed(i64::from(field))
     };
     assert_eq!(rel(2), WORD);
     assert_eq!(rel(9), THUNK);

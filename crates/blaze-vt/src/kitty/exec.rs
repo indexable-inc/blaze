@@ -254,9 +254,9 @@ impl<'a> KittyGraphics<'a> {
     pub fn pending(&self) -> Option<Request<'_>> {
         let p = self.pending.as_ref()?;
         Some(match &p.stage {
-            Stage::Resolve => Request::Resolve { path: &p.path },
-            Stage::Read { real, read } => Request::Read { path: real, read: *read },
-            Stage::SharedMemory => Request::SharedMemory { name: &p.path },
+            Stage::Resolve => Request::Resolve { path: p.path.as_slice() },
+            Stage::Read { real, read } => Request::Read { path: real.as_slice(), read: *read },
+            Stage::SharedMemory => Request::SharedMemory { name: p.path.as_slice() },
         })
     }
 
@@ -519,7 +519,7 @@ impl<'a> KittyGraphics<'a> {
         let storage = self.storage_mut(which);
         if let Some(mut loading) = storage.loading.take() {
             // A failed chunk leaves the load in place, as ghostty does.
-            if let Err(e) = loading.add_data(&cmd.data) {
+            if let Err(e) = loading.add_data(cmd.data.as_slice()) {
                 storage.loading = Some(loading);
                 return Load::Done(Err(e));
             }
@@ -577,7 +577,9 @@ impl<'a> KittyGraphics<'a> {
         let display = loading.display;
         let img = loading.complete_with_limit(png, storage.total_limit().0)?;
         let (id, implicit_id) = (img.id, img.implicit_id);
-        storage.add_image(img, screen, gens).map_err(|_| ImageError::OutOfMemory)?;
+        if let Err(super::storage::OutOfMemory) = storage.add_image(img, screen, gens) {
+            return Err(ImageError::OutOfMemory);
+        }
         Ok(Loaded::Stored { id, implicit_id, display })
     }
 

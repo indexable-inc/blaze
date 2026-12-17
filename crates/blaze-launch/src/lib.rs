@@ -167,14 +167,11 @@ pub const STUB_SLOT_UNPATCHED: &[u8; 16] = b"UNPATCHED_CFG_01";
 pub const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
 /// Combined 32-byte initial unpatched stub slot header (`STUB_SLOT_MAGIC || STUB_SLOT_UNPATCHED`).
 pub const STUB_SLOT_UNPATCHED_HEADER: [u8; 32] = {
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 16 {
-        out[i] = STUB_SLOT_MAGIC[i];
-        out[16 + i] = STUB_SLOT_UNPATCHED[i];
-        i += 1;
-    }
-    out
+    let mut header = [0u8; 32];
+    let (magic, state) = header.split_at_mut(STUB_SLOT_MAGIC.len());
+    magic.copy_from_slice(STUB_SLOT_MAGIC);
+    state.copy_from_slice(STUB_SLOT_UNPATCHED);
+    header
 };
 
 /// Bytes of the code area, by offset from where the driver mapped it.

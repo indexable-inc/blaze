@@ -181,8 +181,9 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
         return Err(invalid_geometry());
     }
     let plant = term.plant();
-    let cols = u16::try_from(term.cols()).map_err(|_| invalid_geometry())?;
-    let rows = u16::try_from(term.rows()).map_err(|_| invalid_geometry())?;
+    let (Ok(cols), Ok(rows)) = (u16::try_from(term.cols()), u16::try_from(term.rows())) else {
+        return Err(invalid_geometry());
+    };
     let active_alt = term.active() == Which::Alternate;
 
     let mut primary_w = Writer::new(alloc.clone());
@@ -757,13 +758,15 @@ fn emit_global_oscs<A: Allocator, P: Planted<VtPlant>>(w: &mut Writer<A>, term: 
 }
 
 fn emit_colors<A: Allocator>(w: &mut Writer<A>, colors: &Colors) {
-    for i in colors.palette.mask.iter() {
-        let c = colors.palette.current[usize::from(i)];
-        w.bytes(b"\x1b]4;");
-        w.dec(usize::from(i));
-        w.byte(b';');
-        w.bytes(&color::rgb8(c));
-        w.bytes(b"\x1b\\");
+    let palette = &colors.palette;
+    for i in palette.mask.iter() {
+        if let Some(&c) = palette.current.get(usize::from(i)) {
+            w.bytes(b"\x1b]4;");
+            w.dec(usize::from(i));
+            w.byte(b';');
+            w.bytes(&color::rgb8(c));
+            w.bytes(b"\x1b\\");
+        }
     }
     if let Some(c) = colors.foreground.override_ {
         w.bytes(b"\x1b]10;");

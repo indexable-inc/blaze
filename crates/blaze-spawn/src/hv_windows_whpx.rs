@@ -100,15 +100,15 @@ impl WhpxLinuxDriver {
         if !cfg!(target_arch = "aarch64") {
             return Err(WhpxDriverError::HypervisorUnavailable);
         }
-        let mask = usize::try_from(HV_PAGE_SIZE_4K - 1).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let Ok(mask) = usize::try_from(HV_PAGE_SIZE_4K - 1) else { return Err(WhpxDriverError::InvalidRamSize) };
         // Stage-2 mappings use WHPX's 4 KiB granule, including the single-page
         // EL1 stub. The guest-visible machine still advertises its own page size.
-        let page = u32::try_from(HV_PAGE_SIZE_4K).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let Ok(page) = u32::try_from(HV_PAGE_SIZE_4K) else { return Err(WhpxDriverError::InvalidRamSize) };
         let policy = HypervisorMemoryPolicy::new(
             HypervisorMemoryPolicy::windows_whpx_v1().backend(),
             Machine { page, ..MACHINE_V1 },
         );
-        let ram_len = u64::try_from(ram_bytes).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let Ok(ram_len) = u64::try_from(ram_bytes) else { return Err(WhpxDriverError::InvalidRamSize) };
         if ram_bytes < EL1_STUB_PAGE_SIZE
             || (ram_bytes & mask) != 0
             || isize::try_from(ram_bytes).is_err()
@@ -116,7 +116,7 @@ impl WhpxLinuxDriver {
         {
             return Err(WhpxDriverError::InvalidRamSize);
         }
-        let stub_len = u64::try_from(EL1_STUB_PAGE_SIZE).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let Ok(stub_len) = u64::try_from(EL1_STUB_PAGE_SIZE) else { return Err(WhpxDriverError::InvalidRamSize) };
         let mut vm = WhpxGuestMemoryVm::create(ram_bytes, 1)?;
         let stub_page = build_el1_stub_page();
         let Some(dst) = vm.ram_mut().get_mut(..EL1_STUB_PAGE_SIZE) else {
@@ -141,7 +141,7 @@ impl WhpxLinuxDriver {
         size_bytes: u64,
         stage2_access: GuestStage2Access,
     ) -> Result<(), WhpxDriverError> {
-        let backing_offset = u64::try_from(host_offset).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let Ok(backing_offset) = u64::try_from(host_offset) else { return Err(WhpxDriverError::InvalidRamSize) };
         let proof = self
             .policy
             .verify_region(GuestRegionRequest {
@@ -156,7 +156,7 @@ impl WhpxLinuxDriver {
             .map_err(WhpxDriverError::Policy)?;
 
         // The allocation may be smaller than the policy's memory limit.
-        let ram_len = u64::try_from(self.vm.ram().len()).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let Ok(ram_len) = u64::try_from(self.vm.ram().len()) else { return Err(WhpxDriverError::InvalidRamSize) };
         let host_end = backing_offset.checked_add(size_bytes).ok_or(WhpxDriverError::InvalidRamSize)?;
         let end = guest_gpa.checked_add(size_bytes).ok_or(WhpxDriverError::InvalidRamSize)?;
         if host_end > ram_len {
@@ -256,8 +256,9 @@ impl WhpxLinuxDriver {
         {
             return Err(WhpxDriverError::InvalidRamSize);
         }
-        let boot = El1BootRegisters::try_for_el0_entry(EL1_STUB_GPA, 0, initial_el0.pc, initial_el0.sp)
-            .map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let Ok(boot) = El1BootRegisters::try_for_el0_entry(EL1_STUB_GPA, 0, initial_el0.pc, initial_el0.sp) else {
+            return Err(WhpxDriverError::InvalidRamSize);
+        };
 
         let mut vcpu = self.vm.create_vcpu(0)?;
         vcpu.set_reg(WHV_ARM64_REG_VBAR_EL1, boot.vbar_el1)?;

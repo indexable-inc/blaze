@@ -87,9 +87,9 @@ impl<A: Allocator> Area<A> {
             return Err(Error::Config { what: "page counts requested outside the remaining area", value: end });
         }
         let pages = end / self.page + u64::from(end % self.page != 0);
-        let count = usize::try_from(pages).map_err(|_| Error::Config {
-            what: "page count exceeds address space", value: pages,
-        })?;
+        let Ok(count) = usize::try_from(pages) else {
+            return Err(Error::Config { what: "page count exceeds address space", value: pages });
+        };
         let additional = count.checked_sub(self.live.len()).ok_or(Error::Config {
             what: "page count would shrink", value: pages,
         })?;
@@ -113,9 +113,9 @@ impl<A: Allocator> Area<A> {
         with alloc = self.alloc.handle() {
             self.live.resize(pages, 0);
         }
-        let first = usize::try_from(at / self.page).map_err(|_| Error::Config {
-            what: "page index exceeds address space", value: at,
-        })?;
+        let Ok(first) = usize::try_from(at / self.page) else {
+            return Err(Error::Config { what: "page index exceeds address space", value: at });
+        };
         let counts = self.live.get_mut(first..pages)
             .ok_or(Error::Config { what: "missing page counts for range", value: at })?;
         for count in counts {

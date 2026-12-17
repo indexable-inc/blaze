@@ -8,7 +8,7 @@
 //! dimensions and the byte count.
 
 use blaze_deflate::{Limits as InflateLimits, MAX_RATIO, Why, ZlibInto};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure};
 
 use super::Payload;
 use super::command::{Command, Compression, Display, Format, Medium, Message, Quiet};
@@ -60,6 +60,14 @@ pub enum ImageError {
     UnsupportedDepth,
     DimensionsRequired,
     DimensionsTooLarge,
+}
+
+impl From<AllocFailure> for ImageError {
+    fn from(error: AllocFailure) -> Self {
+        match error {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Self::OutOfMemory,
+        }
+    }
 }
 
 impl ImageError {
@@ -232,7 +240,7 @@ impl<'a> LoadingImage<'a> {
         };
         let io = match t.medium {
             Medium::Direct => {
-                loading.add_data(&cmd.data)?;
+                loading.add_data(cmd.data.as_slice())?;
                 return Ok(Init::Ready(loading));
             }
             Medium::SharedMemory => NeedsIo::SharedMemory,
@@ -246,10 +254,11 @@ impl<'a> LoadingImage<'a> {
             return Err(ImageError::UnsupportedMedium);
         }
         // realpath asserts on an interior NUL, so ghostty refuses it first.
-        if cmd.data.len() > MAX_PATH_BYTES {
+        let path = cmd.data.as_slice();
+        if path.len() > MAX_PATH_BYTES {
             return Err(ImageError::FilePathTooLong);
         }
-        if cmd.data.is_empty() || cmd.data.contains(&0) {
+        if path.is_empty() || path.contains(&0) {
             return Err(ImageError::InvalidData);
         }
         Ok(Init::Waits(loading, io))
@@ -304,19 +313,19 @@ impl<'a> LoadingImage<'a> {
             return Err(ImageError::InvalidData);
         }
         self.image.data.storage.bytes.clear();
-        self.image.data.try_extend_from_slice(bytes).map_err(|_| ImageError::OutOfMemory)
+        self.image.data.try_extend_from_slice(bytes).map_err(ImageError::from)
     }
 
     /// The whole shared-memory segment the host mapped (its `fstat` size, page padding included).
     pub fn shared_memory(&mut self, segment: &[u8]) -> Result<(), ImageError> {
         // O is a byte offset, S a length relative to it. Only raw pixels have
         // a known wire length independent of the mapping's page padding.
-        let offset = usize::try_from(self.offset).map_err(|_| ImageError::InvalidData)?;
+        let Ok(offset) = usize::try_from(self.offset) else { return Err(ImageError::InvalidData) };
         let tail = segment.get(offset..).ok_or(ImageError::InvalidData)?;
         let available = match self.size {
             0 => tail,
             s => {
-                let len = usize::try_from(s).map_err(|_| ImageError::InvalidData)?;
+                let Ok(len) = usize::try_from(s) else { return Err(ImageError::InvalidData) };
                 tail.get(..len).ok_or(ImageError::InvalidData)?
             }
         };
@@ -337,7 +346,7 @@ impl<'a> LoadingImage<'a> {
             return Err(ImageError::InvalidData);
         }
         self.image.data.storage.bytes.clear();
-        self.image.data.try_extend_from_slice(bytes).map_err(|_| ImageError::OutOfMemory)
+        self.image.data.try_extend_from_slice(bytes).map_err(ImageError::from)
     }
 
     /// A chunk (`addData`): refused past [`MAX_SIZE`].
@@ -345,10 +354,10 @@ impl<'a> LoadingImage<'a> {
         if data.is_empty() {
             return Ok(());
         }
-        if data.len() > MAX_SIZE.saturating_sub(self.image.data.len()) {
+        if data.len() > MAX_SIZE.saturating_sub(self.image.data.as_slice().len()) {
             return Err(ImageError::InvalidData);
         }
-        self.image.data.try_extend_from_slice(data).map_err(|_| ImageError::OutOfMemory)
+        self.image.data.try_extend_from_slice(data).map_err(ImageError::from)
     }
 
     /// The finished image (`complete`): inflated, decoded, and its size checked.
@@ -374,16 +383,17 @@ impl<'a> LoadingImage<'a> {
             None => MAX_SIZE - 1,
         };
         if img.compression == Compression::ZlibDeflate {
-            img.data = inflate_payload(&img.data, expected, img.data.storage.alloc)?;
+            img.data = inflate_payload(img.data.as_slice(), expected, img.data.storage.alloc)?;
             img.compression = Compression::None;
         }
         if img.format == Format::Png {
             let decode = png.ok_or(ImageError::UnsupportedFormat)?;
             // Bound the host's RGBA allocation before it sees an untrusted IHDR.
-            if !img.data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+            let encoded = img.data.as_slice();
+            if !encoded.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
                 return Err(ImageError::InvalidData);
             }
-            let Some(&[a, b, c, d, e, f, g, h]) = img.data.get(16..24) else {
+            let Some(&[a, b, c, d, e, f, g, h]) = encoded.get(16..24) else {
                 return Err(ImageError::InvalidData);
             };
             let width = u32::from_be_bytes([a, b, c, d]);
@@ -393,18 +403,21 @@ impl<'a> LoadingImage<'a> {
                 return Err(ImageError::OutOfMemory);
             }
             let alloc = img.data.storage.alloc;
-            let decoded = decode(&img.data, alloc).map_err(|e| match e {
+            let decoded = decode(encoded, alloc).map_err(|e| match e {
                 PngError::InvalidData => ImageError::InvalidData,
                 PngError::OutOfMemory => ImageError::OutOfMemory,
             })?;
-            if decoded.width != width || decoded.height != height || decoded.rgba.len() != rgba_len {
+            if decoded.width != width
+                || decoded.height != height
+                || decoded.rgba.as_slice().len() != rgba_len
+            {
                 return Err(ImageError::InvalidData);
             }
             img.data = decoded.rgba;
             img.width = decoded.width;
             img.height = decoded.height;
             img.format = Format::Rgba;
-        } else if img.data.len() != expected {
+        } else if img.data.as_slice().len() != expected {
             return Err(ImageError::InvalidData);
         }
         Ok(img)
@@ -419,7 +432,7 @@ fn pixel_bytes(width: u32, height: u32, bpp: u32) -> Result<usize, ImageError> {
         return Err(ImageError::DimensionsTooLarge);
     }
     let len = u64::from(width) * u64::from(height) * u64::from(bpp);
-    let len = usize::try_from(len).map_err(|_| ImageError::DimensionsTooLarge)?;
+    let Ok(len) = usize::try_from(len) else { return Err(ImageError::DimensionsTooLarge) };
     if len > MAX_SIZE {
         return Err(ImageError::DimensionsTooLarge);
     }
@@ -433,25 +446,27 @@ fn inflate_payload<'a>(
     max_out: usize,
     alloc: Alloc<'a>,
 ) -> Result<Payload<'a>, ImageError> {
-    let most_out = u64::try_from(max_out).map_err(|_| ImageError::DimensionsTooLarge)?;
+    let Ok(most_out) = u64::try_from(max_out) else { return Err(ImageError::DimensionsTooLarge) };
     let limits = InflateLimits { most_out, most_ratio: MAX_RATIO, most_header: 0 };
     let mut out = Payload::new(alloc);
     let mut size = input.len().clamp(8, 64 * 1024).min(max_out);
     loop {
         with alloc = alloc {
-            out.storage.bytes.try_resize(size, 0).map_err(|_| ImageError::OutOfMemory)?;
+            out.storage.bytes.try_resize(size, 0)?;
         };
         let mut decoder = ZlibInto::new(limits);
-        if let Err(error) = decoder.feed(input, out.storage.bytes.as_mut_slice()) {
-            if matches!(error.why, Why::OutputOver { .. }) && size < max_out {
+        match decoder.feed(input, out.storage.bytes.as_mut_slice()) {
+            // The decoder sets done only after verifying the Adler-32 trailer.
+            Ok(fed) if fed.done => {}
+            Err(error) if matches!(error.why, Why::OutputOver { .. }) && size < max_out => {
                 size = size.saturating_mul(2).min(max_out);
                 continue;
             }
-            return Err(ImageError::DecompressionFailed);
+            Ok(_) | Err(_) => return Err(ImageError::DecompressionFailed),
         }
-        decoder.finish().map_err(|_| ImageError::DecompressionFailed)?;
-        let written =
-            usize::try_from(decoder.written()).map_err(|_| ImageError::DecompressionFailed)?;
+        let Ok(written) = usize::try_from(decoder.written()) else {
+            return Err(ImageError::DecompressionFailed);
+        };
         out.storage.bytes.truncate(written);
         return Ok(out);
     }
@@ -552,14 +567,15 @@ mod tests {
         let loading = ready(LoadingImage::init(&cmd, Media::DIRECT, None, alloc()));
         let img = loading.complete(None).unwrap();
         assert_eq!(img.compression, Compression::None);
-        assert_eq!(img.data.len(), 128 * 96 * 3);
+        assert_eq!(img.data.as_slice().len(), 128 * 96 * 3);
     }
 
     #[test]
     fn zlib_accepts_trailing_bytes_but_requires_the_checksum() {
         let mut bytes = RGB_ZLIB.to_vec();
         bytes.extend_from_slice(b"trailing");
-        assert_eq!(inflate_payload(&bytes, MAX_SIZE - 1, alloc()).unwrap().len(), 128 * 96 * 3);
+        let inflated = inflate_payload(&bytes, MAX_SIZE - 1, alloc()).unwrap();
+        assert_eq!(inflated.as_slice().len(), 128 * 96 * 3);
         assert_eq!(inflate_payload(&bytes, 3, alloc()).unwrap_err(), ImageError::DecompressionFailed);
         assert_eq!(
             inflate_payload(&RGB_ZLIB[..RGB_ZLIB.len() - 1], MAX_SIZE - 1, alloc()).unwrap_err(),
@@ -652,7 +668,11 @@ mod tests {
         }
         let mut rgba = Payload::new(alloc);
         rgba.try_extend_from_slice(&alloc::vec![7u8; 50 * 76 * 4])
-            .map_err(|_| PngError::OutOfMemory)?;
+            .map_err(|error| match error {
+                AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => {
+                    PngError::OutOfMemory
+                }
+            })?;
         Ok(DecodedPng { width: 50, height: 76, rgba })
     }
 

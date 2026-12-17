@@ -265,7 +265,10 @@ fn compare_terminals<P: Planted<VtPlant>>(
 
 fn round_trip(orig: &Terminal<'static>) -> (VtSnapshot<blaze_own::Alloc<'static>>, Terminal<'static>) {
     let snap = orig.snapshot_vt(heap()).expect("snapshot alloc");
-    let mut restored = term(orig.cols() as u16, orig.rows() as u16);
+    let mut restored = term(
+        u16::try_from(orig.cols()).expect("terminal columns fit u16"),
+        u16::try_from(orig.rows()).expect("terminal rows fit u16"),
+    );
     restored.restore_vt_snapshot(&snap).expect("restore");
     compare_terminals(orig, &restored).expect("restored terminal matches original");
     (snap, restored)

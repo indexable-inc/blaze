@@ -741,25 +741,26 @@ fn kitty(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(),
 
     if flags.contains(KittyFlags::REPORT_ALTERNATES) && !is_control(seq.key) {
         if let Ok(text) = core::str::from_utf8(event.utf8) {
+            let [shifted, layout] = &mut seq.alternates;
             let mut chars = text.chars();
             let base = event.key.codepoint().map(u32::from);
             if let Some(cp1) = chars.next() {
                 let cp1 = u32::from(cp1);
                 // The shifted key.
                 if cp1 != seq.key && !is_control(cp1) && seq.mods.shift() {
-                    seq.alternates[0] = Some(cp1);
+                    *shifted = Some(cp1);
                 }
                 // The base-layout key, when it differs from the key and the text is that one
                 // code point not equal to it.
                 let has_cp2 = chars.next().is_some();
                 if let Some(base) = base {
                     if base != seq.key && cp1 != base && !has_cp2 {
-                        seq.alternates[1] = Some(base);
+                        *layout = Some(base);
                     }
                 }
             } else if let Some(base) = base {
                 if base != seq.key {
-                    seq.alternates[1] = Some(base);
+                    *layout = Some(base);
                 }
             }
         }
@@ -1207,12 +1208,13 @@ impl KittySequence<'_> {
     fn encode_full(&self, w: &mut Out<'_>) -> Result<(), BufferFull> {
         w.bytes(b"\x1B[")?;
         w.dec(self.key)?;
-        if let Some(shifted) = self.alternates[0] {
+        let [shifted, base] = self.alternates;
+        if let Some(shifted) = shifted {
             w.byte(b':')?;
             w.dec(shifted)?;
         }
-        if let Some(base) = self.alternates[1] {
-            w.bytes(if self.alternates[0].is_none() { b"::" } else { b":" })?;
+        if let Some(base) = base {
+            w.bytes(if shifted.is_none() { b"::" } else { b":" })?;
             w.dec(base)?;
         }
 

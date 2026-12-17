@@ -777,7 +777,12 @@ mod tests {
             let coord = |t: &blaze_sim::Tape, l| match t.below(3, l) {
                 0 => f32::MAX,
                 1 => -f32::MAX,
-                _ => t.int_in(-100_000..=100_000i32, l) as f32,
+                _ => {
+                    // Both halves and their sum are exact in f32 over this range.
+                    let [a, b, c, d] = t.int_in(-100_000..=100_000i32, l).to_le_bytes();
+                    f32::from(i16::from_le_bytes([c, d])) * 65536.0
+                        + f32::from(u16::from_le_bytes([a, b]))
+                }
             };
             let e = MouseEvent {
                 action: *tape.pick(&ACTIONS, "action").unwrap_or(&MouseAction::Press),

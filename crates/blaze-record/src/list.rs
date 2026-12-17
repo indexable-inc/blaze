@@ -59,7 +59,9 @@ pub fn write_list_with<R: AsRef<[u8]>>(
         let mut note_len = Ok(0_u32);
         let encoded = note(&mut |chunk| {
             note_len = note_len.and_then(|written| {
-                let len = u32::try_from(chunk.len()).map_err(|_| WriteError::NoteTooLong)?;
+                let Ok(len) = u32::try_from(chunk.len()) else {
+                    return Err(WriteError::NoteTooLong);
+                };
                 let next = written.checked_add(len).ok_or(WriteError::NoteTooLong)?;
                 out.try_extend_from_slice(chunk).map_err(WriteError::Allocation)?;
                 Ok(next)
@@ -72,7 +74,9 @@ pub fn write_list_with<R: AsRef<[u8]>>(
         for read in reads {
             let read = read.as_ref();
             count = count.checked_add(1).ok_or(WriteError::TooManyReads)?;
-            let len = u32::try_from(read.len()).map_err(|_| WriteError::NameTooLong)?;
+            let Ok(len) = u32::try_from(read.len()) else {
+                return Err(WriteError::NameTooLong);
+            };
             out.try_extend_from_slice(&len.to_le_bytes()).map_err(WriteError::Allocation)?;
             out.try_extend_from_slice(read).map_err(WriteError::Allocation)?;
         }
@@ -151,12 +155,14 @@ fn take(bytes: &[u8], len: usize) -> Result<(&[u8], &[u8]), ListError> {
 
 fn take_u32(bytes: &[u8]) -> Result<(u32, &[u8]), ListError> {
     let (word, rest) = take(bytes, 4)?;
-    Ok((u32::from_le_bytes(word.try_into().map_err(|_| ListError::Short)?), rest))
+    let Ok(word) = <[u8; 4]>::try_from(word) else { return Err(ListError::Short) };
+    Ok((u32::from_le_bytes(word), rest))
 }
 
 fn take_name(bytes: &[u8]) -> Result<(&[u8], &[u8]), ListError> {
     let (len, after) = take_u32(bytes)?;
-    take(after, usize::try_from(len).map_err(|_| ListError::Short)?)
+    let Ok(len) = usize::try_from(len) else { return Err(ListError::Short) };
+    take(after, len)
 }
 
 /// A read-list, read in place.
@@ -172,7 +178,8 @@ impl<'a> ListRef<'a> {
     /// is allocated.
     pub fn open(bytes: &'a [u8], base: &ContentId) -> Result<ListRef<'a>, ListError> {
         let (word, rest) = take(bytes, 8)?;
-        let word = u64::from_le_bytes(word.try_into().map_err(|_| ListError::Short)?);
+        let Ok(word) = <[u8; 8]>::try_from(word) else { return Err(ListError::Short) };
+        let word = u64::from_le_bytes(word);
         if word != LAYOUT {
             return Err(ListError::Layout(word));
         }
@@ -182,8 +189,9 @@ impl<'a> ListRef<'a> {
         }
         let (note_len, rest) = take_u32(rest)?;
         let (count, rest) = take_u32(rest)?;
-        let (note, reads) = take(rest, usize::try_from(note_len).map_err(|_| ListError::Short)?)?;
-        let count = usize::try_from(count).map_err(|_| ListError::Short)?;
+        let Ok(note_len) = usize::try_from(note_len) else { return Err(ListError::Short) };
+        let (note, reads) = take(rest, note_len)?;
+        let Ok(count) = usize::try_from(count) else { return Err(ListError::Short) };
         if count > reads.len() / 4 {
             return Err(ListError::Short);
         }

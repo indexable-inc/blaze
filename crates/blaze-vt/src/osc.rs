@@ -15,6 +15,7 @@
 
 use crate::color::{self, Colors, Dynamic, Rgb, Special, zig_parse_int, zig_parse_unsigned};
 pub use crate::parser::Terminator;
+use crate::reply::decimal;
 
 /// The fixed capture buffer (osc.zig `Parser.MAX_BUF`).
 pub const MAX_BUF: usize = 2048;
@@ -722,7 +723,7 @@ impl KittyKey {
 
     fn write(self, out: &mut impl FnMut(&[u8])) {
         match self {
-            KittyKey::Palette(i) => out(Decimal::new(u64::from(i)).as_bytes()),
+            KittyKey::Palette(i) => out(decimal(u64::from(i), &mut [0; 20])),
             KittyKey::Special(s) => out(s.name()),
         }
     }
@@ -782,31 +783,6 @@ fn kitty_request(kv: &[u8]) -> Option<KittyRequest> {
 
 // ---------------------------------------------------------------------------------------------
 // Applying colour operations and replying (stream_terminal.zig:656, 777)
-
-/// A small decimal, for replies.
-struct Decimal {
-    buf: [u8; 20],
-    start: usize,
-}
-
-impl Decimal {
-    fn new(mut n: u64) -> Self {
-        let mut buf = [0u8; 20];
-        let mut start = buf.len();
-        for (index, digit) in buf.iter_mut().enumerate().rev() {
-            start = index;
-            *digit = b'0' + (n % 10).to_le_bytes()[0];
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        Self { buf, start }
-    }
-    fn as_bytes(&self) -> &[u8] {
-        self.buf.get(self.start..).unwrap_or_default()
-    }
-}
 
 /// What a terminal answers for an xterm colour query (Terminal.zig:159 `colorForXterm`): the
 /// cursor falls back to the foreground; special and the other dynamic colours have none.
@@ -905,12 +881,12 @@ pub fn run_colors(
                         match target {
                             Target::Palette(i) => {
                                 reply(b"\x1b]4;");
-                                reply(Decimal::new(u64::from(i)).as_bytes());
+                                reply(decimal(u64::from(i), &mut [0; 20]));
                                 reply(b";");
                             }
                             Target::Dynamic(d) => {
                                 reply(b"\x1b]");
-                                reply(Decimal::new(u64::from(d.code())).as_bytes());
+                                reply(decimal(u64::from(d.code()), &mut [0; 20]));
                                 reply(b";");
                             }
                             Target::Special(_) => continue,

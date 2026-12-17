@@ -105,7 +105,7 @@ impl Kind {
 
     fn of(tag: u64, at: usize) -> Result<Kind, WireError> {
         let unknown = WireError::Range { at, what: "a fixup's kind this layout has not" };
-        let index = usize::try_from(tag).map_err(|_| unknown)?;
+        let Ok(index) = usize::try_from(tag) else { return Err(unknown) };
         Kind::ALL.get(index).copied().ok_or(unknown)
     }
 
@@ -376,8 +376,9 @@ impl<'a> Listed<'a> for Datum<'a> {
     fn read(from: &mut Reader<'a>) -> Result<Datum<'a>, WireError> {
         fields(from, 5, "a datum, an array of 5")?;
         let at = from.at();
-        let id = <[u8; 32]>::try_from(from.bytes()?)
-            .map_err(|_| WireError::Range { at, what: "a datum's id is 32 bytes" })?;
+        let Ok(id) = <[u8; 32]>::try_from(from.bytes()?) else {
+            return Err(WireError::Range { at, what: "a datum's id is 32 bytes" });
+        };
         let align = from.uint32("an alignment past 32 bits")?;
         let bytes = from.bytes()?;
         let fixups = List::read(from)?;
@@ -473,11 +474,13 @@ impl<'a> Record<'a> {
                 fields(&mut from, 7, "an unwind entry, an array of 7")?;
                 let code_align = from.uint32("a code alignment past 32 bits")?;
                 let at = from.at();
-                let data_align = i32::try_from(unzigzag(from.uint()?))
-                    .map_err(|_| WireError::Range { at, what: "a data alignment past 32 bits" })?;
+                let Ok(data_align) = i32::try_from(unzigzag(from.uint()?)) else {
+                    return Err(WireError::Range { at, what: "a data alignment past 32 bits" });
+                };
                 let at = from.at();
-                let return_address = u16::try_from(from.uint()?)
-                    .map_err(|_| WireError::Range { at, what: "a register past 16 bits" })?;
+                let Ok(return_address) = u16::try_from(from.uint()?) else {
+                    return Err(WireError::Range { at, what: "a register past 16 bits" });
+                };
                 let cie = from.bytes()?;
                 let fde = from.bytes()?;
                 let mut index = || match from.null() {

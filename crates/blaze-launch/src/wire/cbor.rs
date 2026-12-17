@@ -133,7 +133,8 @@ impl<'a> Reader<'a> {
 
     fn take_array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
         let at = self.at;
-        self.take(N)?.try_into().map_err(|_| WireError::Short { at })
+        let Ok(bytes) = self.take(N)?.try_into() else { return Err(WireError::Short { at }) };
+        Ok(bytes)
     }
 
     /// The next head: its major type and its value, which must be in its shortest form.
@@ -170,21 +171,25 @@ impl<'a> Reader<'a> {
     /// An unsigned integer that fits a `u32`; `what` names the field for the refusal.
     pub fn uint32(&mut self, what: &'static str) -> Result<u32, WireError> {
         let start = self.at;
-        u32::try_from(self.uint()?).map_err(|_| WireError::Range { at: start, what })
+        let Ok(word) = u32::try_from(self.uint()?) else { return Err(WireError::Range { at: start, what }) };
+        Ok(word)
     }
 
     pub fn bytes(&mut self) -> Result<&'a [u8], WireError> {
         let start = self.at;
         let len = self.read_major(BYTES, "a byte string")?;
-        let len = usize::try_from(len).map_err(|_| WireError::Short { at: start })?;
+        let Ok(len) = usize::try_from(len) else { return Err(WireError::Short { at: start }) };
         self.take(len)
     }
 
     pub fn text(&mut self) -> Result<&'a str, WireError> {
         let start = self.at;
         let len = self.read_major(TEXT, "text")?;
-        let len = usize::try_from(len).map_err(|_| WireError::Short { at: start })?;
-        core::str::from_utf8(self.take(len)?).map_err(|_| WireError::Utf8 { at: start })
+        let Ok(len) = usize::try_from(len) else { return Err(WireError::Short { at: start }) };
+        let Ok(text) = core::str::from_utf8(self.take(len)?) else {
+            return Err(WireError::Utf8 { at: start });
+        };
+        Ok(text)
     }
 
     /// An array's head: how many items follow. More items than bytes are left is refused
@@ -196,7 +201,7 @@ impl<'a> Reader<'a> {
     }
 
     fn item_count(&self, start: usize, items: u64) -> Result<usize, WireError> {
-        let count = usize::try_from(items).map_err(|_| WireError::Short { at: start })?;
+        let Ok(count) = usize::try_from(items) else { return Err(WireError::Short { at: start }) };
         if count > self.input()?.len() - self.at {
             return Err(WireError::Short { at: start });
         }
@@ -265,7 +270,7 @@ impl<'a> Reader<'a> {
         let items = match major {
             UNSIGNED => return Ok(()),
             BYTES | TEXT => {
-                let len = usize::try_from(value).map_err(|_| WireError::Short { at: start })?;
+                let Ok(len) = usize::try_from(value) else { return Err(WireError::Short { at: start }) };
                 return self.take(len).map(|_| ());
             }
             ARRAY => self.item_count(start, value)?,

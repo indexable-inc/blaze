@@ -318,7 +318,7 @@ impl ImageLimits {
 
     /// Check both sections before growing either buffer.
     fn end<'r>(self, end: u64, other: usize, of: &'r str) -> Result<usize, ImageError<'r>> {
-        let end = usize::try_from(end).map_err(|_| ImageError::EndsPastAddressSpace { of })?;
+        let Ok(end) = usize::try_from(end) else { return Err(ImageError::EndsPastAddressSpace { of }) };
         if isize::try_from(end).is_err() {
             return Err(ImageError::EndsPastAddressSpace { of });
         }
@@ -735,7 +735,7 @@ fn aligned_offset(len: usize, align: u64) -> Option<u64> {
 /// Write a placed record into its reserved range, including zero-length records.
 fn write_at<'r>(bytes: &mut [u8], at: u64, src: &[u8], of: &'r str) -> Result<(), ImageError<'r>> {
     let error = ImageError::EndsPastAddressSpace { of };
-    let start = usize::try_from(at).map_err(|_| error)?;
+    let Ok(start) = usize::try_from(at) else { return Err(error) };
     let end = start.checked_add(src.len()).ok_or(error)?;
     bytes.get_mut(start..end).ok_or(error)?.copy_from_slice(src);
     Ok(())
@@ -766,10 +766,9 @@ impl<'c> Layer<'_, '_, 'c> {
         let symbols = &mut self.image.outside;
         let found = symbols.iter().position(|it| it.0 == name && it.1 == weak);
         let at = found.unwrap_or(symbols.len());
-        let index = u32::try_from(at).map_err(|_| ImageError::InvalidField {
-            what: "an outside symbol index",
-            value: wide(at),
-        })?;
+        let Ok(index) = u32::try_from(at) else {
+            return Err(ImageError::InvalidField { what: "an outside symbol index", value: wide(at) });
+        };
         if found.is_none() {
             symbols.push((String::from(name), weak));
         }
@@ -787,7 +786,6 @@ impl<'c> Layer<'_, '_, 'c> {
         }
         let mut numbers = refs.iter();
         let places = record.places.len();
-        let too_many = ImageError::Count { what: "places", count: wide(places) };
         let mut tables = Places {
             alloc: self.alloc,
             bounds: CapVec::new(),
@@ -795,8 +793,9 @@ impl<'c> Layer<'_, '_, 'c> {
             addresses: CapVec::new(),
         };
         with alloc = self.alloc {
-            tables.bounds.try_reserve_exact(places).map_err(|_| too_many)?;
-            tables.classes.try_reserve_exact(places).map_err(|_| too_many)?;
+            if tables.bounds.try_reserve_exact(places).is_err() || tables.classes.try_reserve_exact(places).is_err() {
+                return Err(ImageError::Count { what: "places", count: wide(places) });
+            }
         }
         for named in record.places.iter() {
             let (bound, class) = match named {
@@ -873,8 +872,11 @@ impl<'c> Layer<'_, '_, 'c> {
     /// Place any missing data and record every datum's address.
     fn data_of<'r>(&mut self, record: &Record<'r>, tables: &mut Places<'_>) -> Result<(), ImageError<'r>> {
         let Places { bounds, classes, addresses, .. } = tables;
-        with alloc = self.alloc { addresses.try_reserve_exact(record.data.len()) }
-            .map_err(|_| ImageError::Count { what: "data", count: wide(record.data.len()) })?;
+        with alloc = self.alloc {
+            if addresses.try_reserve_exact(record.data.len()).is_err() {
+                return Err(ImageError::Count { what: "data", count: wide(record.data.len()) });
+            }
+        }
         for datum in record.data.iter() {
             if let Some((_, at)) = self.image.datums.iter().find(|it| it.0 == datum.id) {
                 with alloc = self.alloc { addresses.push(self.bases.data + at); }
@@ -893,8 +895,10 @@ impl<'c> Layer<'_, '_, 'c> {
 
     fn statics<'r>(&mut self, records: &Records<'r>) -> Result<(), ImageError<'r>> {
         let defs = self.input.statics;
-        let statics = with alloc = self.alloc { CapVec::try_with_capacity(defs.len()) }
-            .map_err(|_| ImageError::Count { what: "statics", count: wide(defs.len()) })?;
+        let reserved = with alloc = self.alloc { CapVec::try_with_capacity(defs.len()) };
+        let Ok(statics) = reserved else {
+            return Err(ImageError::Count { what: "statics", count: wide(defs.len()) });
+        };
         let alloc = self.alloc;
         let mut statics = LinearGuard::new(statics, |v| v.drop_with(alloc));
         // Every static's memory first, so that their values may name one another.
@@ -935,9 +939,9 @@ impl<'c> Layer<'_, '_, 'c> {
                     if !var.fits_layout() {
                         return Err(ImageError::PastAddressSpace { of: record.name, size: record.size });
                     }
-                    let index = u32::try_from(self.image.tls.len()).map_err(|_| ImageError::Count {
-                        what: "thread-locals", count: wide(self.image.tls.len()),
-                    })?;
+                    let Ok(index) = u32::try_from(self.image.tls.len()) else {
+                        return Err(ImageError::Count { what: "thread-locals", count: wide(self.image.tls.len()) });
+                    };
                     self.image.tls.push(var);
                     StaticAt::Tls(index)
                 }
@@ -1080,9 +1084,9 @@ impl<'c> Layer<'_, '_, 'c> {
                     if let Some(at) = made.lsda {
                         fixes.push(Fix { data: true, at: entry + wide(at), base: Base::Data });
                     }
-                    let fde = u32::try_from(made.fde).map_err(|_| ImageError::Unwind {
-                        of: record.name, why: FrameError::EntryTooLong,
-                    })?;
+                    let Ok(fde) = u32::try_from(made.fde) else {
+                        return Err(ImageError::Unwind { of: record.name, why: FrameError::EntryTooLong });
+                    };
                     Some((entry, fde))
                 }
             };
@@ -1271,14 +1275,17 @@ impl<'a> In<'a> {
             Ok(_) | Err(_) => return Err(ImageError::Count { what, count }),
         };
         let mut table = Vec::new();
-        table.try_reserve_exact(rows).map_err(|_| ImageError::Count { what, count })?;
+        if table.try_reserve_exact(rows).is_err() {
+            return Err(ImageError::Count { what, count });
+        }
         Ok((rows, table))
     }
 
     /// Text in the image's bytes, borrowed from them.
     fn text(&mut self, what: &'static str) -> Result<&'a str, ImageError<'a>> {
         let bytes = self.bytes(what)?;
-        core::str::from_utf8(bytes).map_err(|_| ImageError::NotText { what })
+        let Ok(text) = core::str::from_utf8(bytes) else { return Err(ImageError::NotText { what }) };
+        Ok(text)
     }
 }
 
@@ -1483,7 +1490,9 @@ impl Image {
                     Some(StaticAt::Data(value))
                 }
                 2 if value < wide(tls.len()) => {
-                    let index = u32::try_from(value).map_err(|_| ImageError::StaticKind { kind, value })?;
+                    let Ok(index) = u32::try_from(value) else {
+                        return Err(ImageError::StaticKind { kind, value });
+                    };
                     Some(StaticAt::Tls(index))
                 }
                 _ => return Err(ImageError::StaticKind { kind, value }),
@@ -1577,7 +1586,7 @@ impl Image {
                     .ok_or(ImageError::FixUnlisted { base: fix.base })?,
             };
             let bytes = if fix.data { &mut self.data } else { &mut self.area };
-            let at = usize::try_from(fix.at).map_err(|_| ImageError::FixPastBytes { at: fix.at })?;
+            let Ok(at) = usize::try_from(fix.at) else { return Err(ImageError::FixPastBytes { at: fix.at }) };
             let field = bytes.get_mut(at..).and_then(|tail| tail.get_mut(..8))
                 .ok_or(ImageError::FixPastBytes { at: fix.at })?;
             let mut word = [0; 8];

@@ -10,7 +10,7 @@ const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01
 
 fn part(tape: &Tape, label: &'static str) -> String {
     let len: usize = tape.int_in(1..=MOST_PART, label);
-    (0..len).map(|_| ALPHABET[tape.int_in(0..=ALPHABET.len() - 1, "byte")] as char).collect()
+    (0..len).map(|_| char::from(ALPHABET[tape.int_in(0..=ALPHABET.len() - 1, "byte")])).collect()
 }
 
 #[test]

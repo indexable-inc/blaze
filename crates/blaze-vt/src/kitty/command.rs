@@ -7,7 +7,8 @@
 //! selectors, which could broaden a delete if skipped). The last of two equal keys wins. The
 //! payload is base64, decoded on [`Parser::complete`] as simdutf's loose decoder does.
 
-use blaze_own::Alloc;
+use blaze_base64::DecodeError;
+use blaze_own::{Alloc, AllocFailure};
 
 use super::{Payload, Wire};
 use super::num::{IntError, parse_i32, parse_u32};
@@ -37,6 +38,14 @@ impl From<IntError> for CommandError {
         match e {
             IntError::InvalidCharacter => CommandError::InvalidCharacter,
             IntError::Overflow => CommandError::Overflow,
+        }
+    }
+}
+
+impl From<AllocFailure> for CommandError {
+    fn from(error: AllocFailure) -> Self {
+        match error {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Self::OutOfMemory,
         }
     }
 }
@@ -153,10 +162,10 @@ impl<'a> Parser<'a> {
                 _ => {}
             },
             State::Data => {
-                if self.data.len() >= self.max_bytes.0 {
+                if self.data.as_slice().len() >= self.max_bytes.0 {
                     return Err(CommandError::OutOfMemory);
                 }
-                self.data.try_extend_from_slice(&[c]).map_err(|_| CommandError::OutOfMemory)?;
+                self.data.try_extend_from_slice(&[c])?;
             }
         }
         Ok(())
@@ -167,10 +176,10 @@ impl<'a> Parser<'a> {
         let mut rem = bytes;
         while let Some((&first, rest)) = rem.split_first() {
             if self.state == State::Data {
-                if rem.len() > self.max_bytes.0.saturating_sub(self.data.len()) {
+                if rem.len() > self.max_bytes.0.saturating_sub(self.data.as_slice().len()) {
                     return Err(CommandError::OutOfMemory);
                 }
-                return self.data.try_extend_from_slice(rem).map_err(|_| CommandError::OutOfMemory);
+                return self.data.try_extend_from_slice(rem).map_err(CommandError::from);
             }
             self.feed(first)?;
             rem = rest;
@@ -216,7 +225,7 @@ impl<'a> Parser<'a> {
         let kv = &self.kv;
         let action = match kv.get(b'a') {
             None => b't',
-            Some(v) => u8::try_from(v).map_err(|_| CommandError::InvalidFormat)?,
+            Some(v) => byte_of(v)?,
         };
         let control = match action {
             b'q' => Control::Query(Transmission::parse(kv)?),
@@ -238,7 +247,13 @@ impl<'a> Parser<'a> {
         // simdutf's loose `base64_to_binary`, as ghostty reads the payload.
         let len = blaze_base64::STANDARD_FORGIVING
             .decode_in_place(self.data.storage.bytes.as_mut_slice())
-            .map_err(|_| CommandError::InvalidData)?;
+            .map_err(|error| match error {
+                DecodeError::NotASymbol { .. }
+                | DecodeError::Length { .. }
+                | DecodeError::Padding { .. }
+                | DecodeError::TrailingBits { .. }
+                | DecodeError::OutputTooSmall(_) => CommandError::InvalidData,
+            })?;
         self.data.storage.bytes.truncate(len);
         Ok(Command { control, quiet, data: self.data })
     }
@@ -404,7 +419,8 @@ impl Default for Transmission {
 }
 
 fn byte_of(v: u32) -> Result<u8, CommandError> {
-    u8::try_from(v).map_err(|_| CommandError::InvalidFormat)
+    let Ok(byte) = u8::try_from(v) else { return Err(CommandError::InvalidFormat) };
+    Ok(byte)
 }
 
 impl Transmission {

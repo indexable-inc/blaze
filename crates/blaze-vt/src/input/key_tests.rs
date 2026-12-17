@@ -1018,7 +1018,7 @@ fn pc_style_runs_expand_like_ghostty() {
         (Key::NumpadBegin, "\x1b[1;{}E"),
     ];
     for (i, &m) in modifiers.iter().enumerate() {
-        assert_eq!(m.legacy_param(), Some(i as u8 + 2));
+        assert_eq!(m.legacy_param(), Some(u8::try_from(i).expect("modifier index") + 2));
         for &(key, fmt) in cases {
             let want = fmt.replace("{}", &alloc::format!("{}", i + 2));
             for cursor_app in [false, true] {

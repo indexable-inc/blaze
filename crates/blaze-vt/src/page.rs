@@ -315,7 +315,8 @@ impl<'a> Page<'a> {
             page.cells.try_resize(count, Cell::BLANK)?;
             page.rows.try_reserve_exact(page_rows)?;
             for i in 0..page_rows {
-                let row = Row::at(u32::try_from(i * cols).map_err(|_| overflow)?);
+                let Ok(offset) = u32::try_from(i * cols) else { return Err(overflow) };
+                let row = Row::at(offset);
                 page.rows.try_push(row).map_err(|refused| refused.why)?;
             }
         };
