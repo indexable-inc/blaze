@@ -70,17 +70,19 @@ fn lexed_toks<'l, 't, 's>(lexed: &'l LexedStr<'t>, base: u32) -> Toks<'l, 't, 's
     Toks::Lexed(Cursor { lexed, pos: 0, offset: 0, base })
 }
 
-/// Feeds `output`, the parse of an item macro's expansion read as words (`ranges`, each
-/// word's range in the machine's text), to `m`, each body macro call in it expanded through
+/// Feeds `output`, the parse of an item macro's expansion, with its original word marks
+/// and ranges in the machine's text, each body macro call in it expanded through
 /// `expand` when there is one: the expansion's `$crate` and its other words are read as the
 /// expander wrote them, never lexed again from text.
-pub(crate) fn feed_words<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, ranges: &[Range], expand: Option<&mut dyn Expand>) {
+pub(crate) fn feed_words<'s>(
+    m: &mut Machine<'_, '_, '_, 's>, output: &Output, item: super::ItemWords<'_>, expand: Option<&mut dyn Expand>,
+) {
     let Ok(end) = u32::try_from(m.text().len()) else {
         m.parse_error();
         return;
     };
     m.expanding = expand.is_some();
-    run(m, output, Toks::Supplied { ranges, pos: 0, end }, expand);
+    run(m, output, Toks::Supplied { item, pos: 0, end }, expand);
     m.expanding = false;
 }
 
@@ -90,7 +92,7 @@ pub(crate) fn feed_words<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, r
 /// between its tokens; what it takes is [`Cursor::take`]'s on the same text (a take of no token
 /// is where the next token starts, or the text's end past the last).
 pub(crate) fn feed_input<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, ranges: Guarded<'s, Vec<Range>>, end: u32) {
-    run(m, output, Toks::Input { ranges, pos: 0, end }, None);
+    run(m, output, Toks::Input { ranges, marked: None, pos: 0, end }, None);
 }
 
 /// Feeds `output`, the parse of `lexed`, to `m`, expanding each body macro call through
@@ -112,9 +114,14 @@ pub(crate) fn feed_expanding(
 enum Toks<'l, 't, 'a> {
     Lexed(Cursor<'l, 't>),
     /// The base parse borrows its caller's words for the duration of the feed.
-    Supplied { ranges: &'l [Range], pos: usize, end: u32 },
+    Supplied { item: super::ItemWords<'l>, pos: usize, end: u32 },
     /// Owned input or expansion words, with their own EOF even after nested appends.
-    Input { ranges: Guarded<'a, Vec<Range>>, pos: usize, end: u32 },
+    Input {
+        ranges: Guarded<'a, Vec<Range>>,
+        marked: Option<blaze_expand::GuardedVec<'l, u32>>,
+        pos: usize,
+        end: u32,
+    },
     Zir(ZirTokens<'t>),
 }
 
@@ -122,8 +129,8 @@ impl Toks<'_, '_, '_> {
     fn take(&mut self, n: u32) -> Option<Range> {
         match self {
             Toks::Lexed(cursor) => cursor.take(n),
-            Toks::Supplied { ranges, pos, end } => take_words(ranges, pos, n, *end),
-            Toks::Input { ranges, pos, end } => take_words(ranges, pos, n, *end),
+            Toks::Supplied { item, pos, end } => take_words(item.ranges, pos, n, *end),
+            Toks::Input { ranges, pos, end, .. } => take_words(ranges, pos, n, *end),
             Toks::Zir(cursor) => cursor.take(n),
         }
     }
@@ -267,16 +274,19 @@ fn run_events<'s>(
                 }
                 let mut adapted = crate::scratch::vector::<u32>(scratch);
                 let tokens = crate::syntax::item_tokens(
-                    &out.words.parser.words, true, parser::Extensions::NONE, &mut adapted,
+                    &out.words.parser.words, true, m.extensions, &mut adapted,
                 ).with_verification(m.verification());
+                let has_marks = !tokens.marked().is_none();
                 let output = request.fragment.entry().parse(tokens);
+                let marked = has_marks.then_some(out.words.parser.words);
                 let Ok(end) = u32::try_from(m.text().len()) else {
                     m.parse_error();
                     return;
                 };
                 with alloc = scratch {
                     levels.reserve(1);
-                    levels.push(Level { caller_end: m.last_end, output, steps: BindingStream::default(), toks: Toks::Input { ranges, pos: 0, end } });
+                    let toks = Toks::Input { ranges, marked, pos: 0, end };
+                    levels.push(Level { caller_end: m.last_end, output, steps: BindingStream::default(), toks });
                 }
             }
             Expansion::Unsupported => m.unexpanded(request, Why::NotExpanded),
@@ -390,9 +400,19 @@ fn strip_trailing_expr_semis(parser: &mut blaze_expand::ParserWords<'_>, ranges:
 fn apply(m: &mut Machine<'_, '_, '_, '_>, step: OutlineStep<'_>, at: &mut Toks<'_, '_, '_>) -> Option<()> {
     match step {
         OutlineStep::Step(Step::Token { kind, n_input_tokens }) => {
+            let word = if kind == SyntaxKind::SLASH {
+                match &*at {
+                    Toks::Supplied { item, pos, .. } => Some(*item.words.get(*pos)?),
+                    Toks::Input { marked: Some(words), pos, .. } => Some(*words.get(*pos)?),
+                    Toks::Zir(tokens) => Some(*tokens.raw.get(tokens.at)?),
+                    Toks::Lexed(_) | Toks::Input { marked: None, .. } => None,
+                }
+            } else {
+                None
+            };
             let range = at.take(u32::from(n_input_tokens))?;
             range.get(m.text())?;
-            m.token(kind, range);
+            m.token(kind, range, word);
         }
         // `x.0.1`: one float token, split into the inner field's name, the inner field's
         // exit, the dot and, past a second field, the outer field's name and exit.
@@ -418,13 +438,13 @@ fn float_split(m: &mut Machine<'_, '_, '_, '_>, whole: Range, ends_in_dot: bool)
     let dot_start = whole.start.checked_add(left)?;
     let dot = Range::new(dot_start, dot_start.checked_add(1)?);
     m.enter(SyntaxKind::NAME_REF);
-    m.token(SyntaxKind::INT_NUMBER, Range::new(whole.start, dot.start));
+    m.token(SyntaxKind::INT_NUMBER, Range::new(whole.start, dot.start), None);
     m.exit();
     m.exit();
-    m.token(SyntaxKind::DOT, dot);
+    m.token(SyntaxKind::DOT, dot, None);
     if !ends_in_dot {
         m.enter(SyntaxKind::NAME_REF);
-        m.token(SyntaxKind::INT_NUMBER, Range::new(dot.end, whole.end));
+        m.token(SyntaxKind::INT_NUMBER, Range::new(dot.end, whole.end), None);
         m.exit();
         m.exit();
     }
@@ -502,9 +522,10 @@ impl<'z> ZirFeed<'z, '_> {
                     match OpaqueEvent::decode(word)? {
                         OpaqueEvent::Enter(kind) => m.enter(kind),
                         OpaqueEvent::Token(kind, width) => {
+                            let word = tokens.raw.get(tokens.at).copied();
                             let range = tokens.take(u32::from(width))?;
                             range.get(m.text())?;
-                            m.token(kind, range);
+                            m.token(kind, range, word);
                         }
                         OpaqueEvent::RawRun(len) => {
                             for _ in 0..len {
@@ -512,7 +533,7 @@ impl<'z> ZirFeed<'z, '_> {
                                 if !valid_word(raw) { return None; }
                                 let range = tokens.take(1)?;
                                 range.get(m.text())?;
-                                m.token(parser::word_kind(raw), range);
+                                m.token(parser::word_kind(raw), range, Some(raw));
                             }
                         }
                         OpaqueEvent::Exit => m.exit(),
@@ -570,10 +591,11 @@ impl<'z> ZirFeed<'z, '_> {
         let kind = instruction_kind(data)?;
         let width = span.end.checked_sub(span.start)?;
         if tag == ZirTag::Token {
-            let range = self.tokens(span)?.take(width)?;
+            let mut tokens = self.tokens(span)?;
+            let range = tokens.take(width)?;
             range.get(m.text())?;
             if data & FLOAT_SPLIT == 0 {
-                m.token(kind, range);
+                m.token(kind, range, tokens.raw.first().copied());
             } else {
                 let ends_in_dot = data & ENDS_IN_DOT != 0;
                 for _ in 0..if ends_in_dot { 1 } else { 2 } {
@@ -813,12 +835,12 @@ impl<'z> ZirView<'z> {
             parser::Edition::Edition2024 => super::Edition::E2024,
         };
         let Some((range, text)) = source else {
-            let mut m = Machine::new("", mode, edition, cfg, values, alloc);
+            let mut m = Machine::new("", mode, edition, self.extensions, cfg, values, alloc);
             m.parse_error();
             return m.finish();
         };
         super::item_end(text, alloc)?;
-        let mut m = Machine::new(text, mode, edition, cfg, values, alloc);
+        let mut m = Machine::new(text, mode, edition, self.extensions, cfg, values, alloc);
         // The item slice has lost the file's leading attributes. Replay the
         // same grammar that produced the slab, including in nested expansions.
         let Some(verification) = m.out.head.get_mut(super::view::head::VERIFICATION) else {

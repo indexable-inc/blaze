@@ -5,6 +5,20 @@
 pub mod assertions;
 #[path = "edition_2026_11/nominal.rs"]
 mod nominal;
+#[path = "edition_2026_11/check.rs"]
+mod check;
+#[path = "edition_2026_11/drop_with.rs"]
+mod drop_with;
+#[path = "edition_2026_11/effects.rs"]
+mod effects;
+#[path = "edition_2026_11/imports.rs"]
+mod imports;
+#[path = "edition_2026_11/named_args.rs"]
+mod named_args;
+#[path = "edition_2026_11/native.rs"]
+mod native;
+#[path = "edition_2026_11/syntax.rs"]
+mod syntax;
 
 #[cfg(all(target_arch = "aarch64", target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]
 mod jit {
@@ -16,7 +30,7 @@ mod jit {
 
     const BLAZE: &str = BlazeEdition::Blaze2026_11.manifest();
 
-    fn execute(edition: &str, items: &str, body: &str) -> Result<u8, RunError> {
+    pub(super) fn execute(edition: &str, items: &str, body: &str) -> Result<u8, RunError> {
         let text = format!(r#"#![feature(no_core, lang_items)]
 #![no_core]
 #![no_main]
@@ -33,12 +47,13 @@ pub extern "C" fn main() -> i32 {{ {body} }}
         run(&files, "src/main.rs", None, front, blaze_own::testing::heap().shared())
     }
 
-    const DIGITS: &str = "fn digits(a: i32, b: i32) -> i32 { a * 10 + b }";
+    const CLEAR_BITS: &str = "fn clear_bits(value: i32, mask: i32) -> i32 { value & !mask }";
 
     #[test]
     fn pipe_insertion_placeholder_and_match() -> Result<(), RunError> {
-        let body = "2 |> digits(3) |> digits(4, _) |> match { 63 => 42, _ => 1 }";
-        assert_eq!(execute(BLAZE, DIGITS, body)?, 42);
+        // Clear bits 0 and 1 from 15, then clear the resulting mask (12) from 46.
+        let body = "15 |> clear_bits(mask: 3) |> clear_bits(value: 46, mask: _) |> match { 34 => 42, _ => 1 }";
+        assert_eq!(execute(BLAZE, CLEAR_BITS, body)?, 42);
         Ok(())
     }
 
@@ -48,11 +63,14 @@ pub extern "C" fn main() -> i32 {{ {body} }}
         let body = r#"
             let pipe: i32 = 3;
             let mut trace: i32 = 0;
-            let result = { trace = trace * 10 + 1; 2 }
-                |> digits({ trace = trace * 10 + 2; pipe + 1 }, _);
-            if trace == 12 { result } else { 1 }
+            let result = { trace = if trace == 0 { 1 } else { 3 }; 4 }
+                |> clear_bits(value: {
+                    trace = if trace == 1 { 2 } else { 3 };
+                    if pipe == 3 { 46 } else { 0 }
+                }, mask: _);
+            if trace == 2 { result } else { 1 }
         "#;
-        assert_eq!(execute(BLAZE, DIGITS, body)?, 42);
+        assert_eq!(execute(BLAZE, CLEAR_BITS, body)?, 42);
         Ok(())
     }
 

@@ -2213,6 +2213,8 @@ impl<'n> Consts<'n> {
         {
             return Err(ConstFail::Eval("a verification function has no executable constant body".into()));
         }
+        super::program::require_source_order(r.store, &lowered, &checked)
+            .map_err(|error| ConstFail::Check { item, error })?;
         let (lits, text) = {
             let view = lowered.lowered.view();
             // A macro-bearing head anonymous constant may carry the enclosing item's generic

@@ -309,14 +309,16 @@ fn hash_token_bytes(hash: &mut Hasher, kind: K, bytes: &[u8], joint: bool) {
     let header = [a, b, c, d, e, f];
     if bytes.len() <= 57 {
         let mut buf = [0u8; 64];
-        let used = 7 + bytes.len();
-        if let Some(frame) = buf.get_mut(..used) {
-            for (slot, byte) in frame.iter_mut().zip(header.into_iter().chain(bytes.iter().copied()).chain([u8::from(joint)])) {
-                *slot = byte;
-            }
-            hash.update(frame);
-            return;
-        }
+        let end = header.len() + bytes.len();
+        let Some(prefix) = buf.get_mut(..header.len()) else { return };
+        prefix.copy_from_slice(&header);
+        let Some(payload) = buf.get_mut(header.len()..end) else { return };
+        payload.copy_from_slice(bytes);
+        let Some(flag) = buf.get_mut(end) else { return };
+        *flag = u8::from(joint);
+        let Some(frame) = buf.get(..=end) else { return };
+        hash.update(frame);
+        return;
     }
     hash.update(&header);
     hash.update(bytes);
@@ -325,6 +327,31 @@ fn hash_token_bytes(hash: &mut Hasher, kind: K, bytes: &[u8], joint: bool) {
 
 fn hash_token(hash: &mut Hasher, kind: K, text: &str, joint: bool) {
     hash_token_bytes(hash, kind, text.as_bytes(), joint);
+}
+
+// Each token feeds the signature, the body, or both in a single pass.
+#[inline]
+fn hash_source_token<const N: usize>(
+    hashes: &mut [&mut Hasher; N], kind: K, bytes: &[u8], joint: bool,
+) {
+    for hash in hashes {
+        hash_token_bytes(hash, kind, bytes, joint);
+    }
+}
+
+#[inline]
+fn hash_expansion_token<const N: usize>(
+    hashes: &mut [&mut Hasher; N], header: &[u8; 13], bytes: &[u8],
+    input_contexts: &[u32], contexts: &[[u8; 32]],
+) -> Option<()> {
+    for hash in hashes {
+        hash.update(header);
+        hash.update(bytes);
+        for &context in input_contexts {
+            hash.update(contexts.get(wide(context))?);
+        }
+    }
+    Some(())
 }
 
 #[blaze::max_complexity(O(N))]
@@ -354,9 +381,7 @@ fn hash_normalized_tokens<const N: usize>(
                 && (preserve || parser::token_key::joined(kind, next_kind))
         });
         if !has_ctx {
-            for hash in &mut hashes {
-                hash_token_bytes(hash, kind, bytes, joint);
-            }
+            hash_source_token(&mut hashes, kind, bytes, joint);
         } else {
             // Rendered expansion words carry incidental joins (e.g. `repr(`).
             // Retain semantic punctuation joins and the parser's float mark.
@@ -373,14 +398,8 @@ fn hash_normalized_tokens<const N: usize>(
             let [e, f, g, h] = range.len().to_le_bytes();
             let [i, j, k, l] = inputs.len().to_le_bytes();
             let header = [a, b, c, d, e, f, g, h, i, j, k, l, u8::from(joint)];
-            for hash in &mut hashes {
-                hash.update(&header);
-                hash.update(bytes);
-                for &context in input_contexts {
-                    let Some(digest) = contexts.get(wide(context)) else { return };
-                    hash.update(digest);
-                }
-            }
+            let Some(()) = hash_expansion_token(&mut hashes, &header, bytes, input_contexts, contexts)
+                else { return };
         }
     }
 }

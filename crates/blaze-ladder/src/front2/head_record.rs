@@ -245,7 +245,11 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 62: `AdtRow` carries the declaration's `#[non_exhaustive]` flag after `soa`.
 /// 63: function qualifiers encode the declaration mode in bits 14–15.
 /// 64: each variant carries its own `#[non_exhaustive]` flag after the cold marker.
-pub const VERSION: u32 = 64;
+/// 65: each function input carries its optional canonical parameter name.
+/// 66: function-pointer parameters retain their explicit effect bounds by input slot.
+/// 67: a type alias retains the explicit effect bound of its resolved function pointer.
+/// 68: a parameter alias retains its default pointer bound for omitted arguments.
+pub const VERSION: u32 = 68;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -529,7 +533,7 @@ pub enum HeadRef<'h, 'n> {
     },
     /// A type alias whose head was made; `slots` its type laid over its own lifetimes
     /// (`Maps::alias_slots`), `None` where its head laid none.
-    Alias { key: LibKey, generics: u32, ty: PTy, defaults: &'h [Option<PTy>], const_params: &'h [(u32, PTy)], slots: Option<&'h AliasRegions> },
+    Alias { key: LibKey, generics: u32, ty: PTy, defaults: &'h [Option<PTy>], const_params: &'h [(u32, PTy)], slots: Option<&'h AliasRegions>, bound: Option<blaze_effects::EffectSet> },
     /// A type alias whose head was refused: its why's text as the store keeps it
     /// (`Maps::alias_gaps`), as bytes (UTF-8, checked where it is filed: heads.rs `file_heads`).
     AliasRefused { key: LibKey, why: &'h [u8] },
@@ -728,7 +732,7 @@ pub enum Head<'n> {
         life: Option<Result<ContainerLife, LifeRefusal>>,
         regions: Option<FiledRegions>,
     },
-    Alias { key: LibKey, generics: u32, ty: PTy, defaults: OwnedVec<'static, Option<PTy>>, const_params: OwnedVec<'static, (u32, PTy)>, slots: Option<AliasRegions> },
+    Alias { key: LibKey, generics: u32, ty: PTy, defaults: OwnedVec<'static, Option<PTy>>, const_params: OwnedVec<'static, (u32, PTy)>, slots: Option<AliasRegions>, bound: Option<blaze_effects::EffectSet> },
     /// Its why's text ([`HeadRef::AliasRefused`]).
     AliasRefused { key: LibKey, why: OwnedVec<'static, u8> },
     /// Its why's text ([`HeadRef::FnRefused`]).
@@ -771,13 +775,14 @@ impl<'n> Head<'n> {
             Head::Impl { key, head, preds, frame, life, regions } => {
                 HeadRef::Impl { key: *key, head, preds: preds.as_deref(), frame: frame.as_ref(), life: life_ref(life), regions: regions.as_ref() }
             }
-            Head::Alias { key, generics, ty, defaults, const_params, slots } => HeadRef::Alias {
+            Head::Alias { key, generics, ty, defaults, const_params, slots, bound } => HeadRef::Alias {
                 key: *key,
                 generics: *generics,
                 ty: *ty,
                 defaults: &defaults[..],
                 const_params: &const_params[..],
                 slots: slots.as_ref(),
+                bound: *bound,
             },
             Head::AliasRefused { key, why } => HeadRef::AliasRefused { key: *key, why: &why[..] },
             Head::FnRefused { key, why } => HeadRef::FnRefused { key: *key, why: GapWhy::Text(&why[..]) },
@@ -997,7 +1002,11 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
             };
             let defaults = store.maps.alias_defaults.get(&lib).map_or(&[][..], |d| &d[..]);
             let const_params = store.maps.const_params.get(&lib).map_or(&[][..], |c| &c[..]);
-            HeadRef::Alias { key: lib, generics, ty, defaults, const_params, slots: store.maps.alias_slots.get(&lib) }
+            HeadRef::Alias {
+                key: lib, generics, ty, defaults, const_params,
+                slots: store.maps.alias_slots.get(&lib),
+                bound: store.maps.alias_effects.get(&lib).copied(),
+            }
         }
         HeadAt::TraitAlias(lib) => HeadRef::TraitAlias { key: lib, head: store.maps.trait_aliases.get(&lib).ok_or_else(none)? },
         HeadAt::Opaque(k) => {
@@ -1059,7 +1068,8 @@ pub fn encode_with_origins<'b>(
 /// out holds what the head MEANS (its terms, keys, names, counts and flags) and nothing of how
 /// it is spelled. A fn's text is its whole item, spacing, comments and body included: it is in
 /// the record only so [`decode`] can check the text it is handed (the body is lowered from
-/// it), and a reader of the head never reads it. Its own body's record is keyed by that text.
+/// it). Callers depend on the parameter names, encoded separately without source offsets.
+/// The function's own body record is keyed by the complete text.
 /// (Before: a reformat of `fn f( _x : u8 )` moved every reader of `f`, blaze-cli test
 /// `a_signature_edit_makes_its_head_and_its_readers_only`, 2026-11-17.) Never decoded.
 ///
@@ -1404,6 +1414,15 @@ fn encode_into_scratch<'b>(
             o.flag(head.self_param);
             o.byte(head.header.bits());
             o.tys_of(&head.inputs, "a fn's inputs")?;
+            if head.input_names.len() != head.inputs.len() {
+                return Err(E::Shape { what: "a fn's input name count" });
+            }
+            for &name in &head.input_names {
+                o.opt(name, |o, name| {
+                    o.name(name);
+                    Ok(())
+                })?;
+            }
             o.ty(head.output)?;
             o.flag(head.has_body);
             o.flag(head.c_variadic);
@@ -1424,6 +1443,11 @@ fn encode_into_scratch<'b>(
             for &(idx, view) in &head.param_views {
                 o.body.extend_from_slice(&idx.to_le_bytes());
                 o.body.extend_from_slice(&view.to_bytes());
+            }
+            o.count(head.fn_ptr_effects.len(), "a fn's pointer effect bounds")?;
+            for &(idx, bound) in &head.fn_ptr_effects {
+                o.u32(idx);
+                o.body.extend_from_slice(&bound.bits().to_le_bytes());
             }
             o.count(head.effect_type_params.len(), "a fn's type-parameter effect bounds")?;
             for &(idx, row) in &head.effect_type_params {
@@ -1735,7 +1759,7 @@ fn encode_into_scratch<'b>(
             o.container_life(life, slot)?;
             K_IMPL
         }
-        HeadRef::Alias { key, generics, ty, defaults, const_params, slots } => {
+        HeadRef::Alias { key, generics, ty, defaults, const_params, slots, bound } => {
             o.lib(key);
             o.u32(generics);
             o.ty(ty)?;
@@ -1761,6 +1785,10 @@ fn encode_into_scratch<'b>(
                         AliasSlot::ObjectDefault => o.byte(3),
                     }
                 }
+                Ok(())
+            })?;
+            o.opt(bound, |o, set| {
+                o.body.extend_from_slice(&set.bits().to_le_bytes());
                 Ok(())
             })?;
             K_ALIAS
@@ -3132,7 +3160,33 @@ impl<'r> In<'r, '_, '_, '_> {
             })?;
             Some(AliasRegions { lifetimes, slots })
         })?;
-        Some(self.box_head(Head::Alias { key, generics, ty, defaults, const_params, slots }))
+        let bound = self.opt("an alias's pointer effect bound", |r| {
+            let pointer = if let Ok(PNode::Param(i)) = r.tys.view().node(ty) {
+                let Ok(slot) = usize::try_from(i) else {
+                    return r.fail(E::TooBig { what: "an alias parameter index" });
+                };
+                let Some(&Some(default)) = defaults.as_slice().get(slot).filter(|_| i < generics) else {
+                    return r.fail(E::Shape { what: "an alias effect bound without a parameter default" });
+                };
+                default
+            } else {
+                ty
+            };
+            if !matches!(r.tys.view().node(pointer), Ok(PNode::FnPtr(..))) {
+                return r.fail(E::Shape { what: "an effect bound on a non-pointer alias" });
+            }
+            r.pointer_bound()
+        })?;
+        Some(self.box_head(Head::Alias { key, generics, ty, defaults, const_params, slots, bound }))
+    }
+
+    fn pointer_bound(&mut self) -> Option<blaze_effects::EffectSet> {
+        let bits = u16::from_le_bytes(self.array("a function-pointer effect bound")?);
+        let bound = blaze_effects::EffectSet::from_bits(bits);
+        if bound.bits() != bits || !bound.device_violations().is_pure() {
+            return self.fail(E::Shape { what: "a function-pointer effect bound" });
+        }
+        Some(bound)
     }
 
     #[inline(never)]
@@ -3824,6 +3878,10 @@ impl<'r> In<'r, '_, '_, '_> {
         let self_param = self.flag("a fn's `self` parameter")?;
         let header = self.tagged("a fn's header", "a fn header", tc::FnPtrHeader::from_bits)?;
         let inputs = self.own("a fn's inputs", |r| r.ty("a fn's input"))?;
+        let mut input_names = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
+        for _ in &inputs {
+            input_names.push_in(self.opt("a fn's input name", |r| r.name("an input name"))?);
+        }
         let output = self.ty("a fn's output")?;
         let has_body = self.flag("a fn's body flag")?;
         let c_variadic = self.flag("a fn's C-variadic flag")?;
@@ -3845,6 +3903,20 @@ impl<'r> In<'r, '_, '_, '_> {
             let idx = u16::from_le_bytes(r.array("a parameter view's index")?);
             let view = tc::FieldView::from_bytes(r.array("a parameter view's field masks")?);
             Some((idx, view))
+        })?;
+        let mut previous = None;
+        let fn_ptr_effects = self.own("a fn's pointer effect bounds", |r| {
+            let idx = r.u32("a function-pointer input slot")?;
+            let Ok(slot) = usize::try_from(idx) else {
+                return r.fail(E::TooBig { what: "a function-pointer input slot" });
+            };
+            if previous.is_some_and(|prev| prev >= idx)
+                || !inputs.as_slice().get(slot).is_some_and(|&ty| matches!(r.tys.view().node(ty), Ok(PNode::FnPtr(..))))
+            {
+                return r.fail(E::Shape { what: "a function-pointer input slot" });
+            }
+            previous = Some(idx);
+            Some((idx, r.pointer_bound()?))
         })?;
         let effect_type_params = self.own("a fn's type-parameter effect bounds", |r| {
             let idx = r.u32("an effect-bounded type parameter's index")?;
@@ -3892,9 +3964,11 @@ impl<'r> In<'r, '_, '_, '_> {
             linear_type_params,
             consumes_params,
             param_views,
+            fn_ptr_effects,
             effect_type_params,
             legacy_const_generics,
             inputs,
+            input_names,
             output,
             using_params,
             explicit_empty_using,
@@ -4373,6 +4447,7 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             require(h1.self_param == h2.self_param, "a fn's `self` parameter")?;
             require(h1.header == h2.header, "a fn's header")?;
             require(h1.inputs[..] == h2.inputs[..], "a fn's inputs")?;
+            require(h1.input_names.as_slice() == h2.input_names.as_slice(), "a fn's input names")?;
             require(h1.output == h2.output, "a fn's output")?;
             require(h1.has_body == h2.has_body, "a fn's body flag")?;
             require(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag")?;
@@ -4384,6 +4459,7 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             require(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters")?;
             require(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters")?;
             require(h1.param_views[..] == h2.param_views[..], "a fn's parameter views")?;
+            require(h1.fn_ptr_effects.as_slice() == h2.fn_ptr_effects.as_slice(), "a fn's pointer effect bounds")?;
             require(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds")?;
             require(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions")?;
             require(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters")?;
@@ -4537,12 +4613,13 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             Ok(())
         }
         (
-            HeadRef::Alias { key: k1, generics: g1, ty: t1, defaults: d1, const_params: c1, slots: s1 },
-            HeadRef::Alias { key: k2, generics: g2, ty: t2, defaults: d2, const_params: c2, slots: s2 },
+            HeadRef::Alias { key: k1, generics: g1, ty: t1, defaults: d1, const_params: c1, slots: s1, bound: b1 },
+            HeadRef::Alias { key: k2, generics: g2, ty: t2, defaults: d2, const_params: c2, slots: s2, bound: b2 },
         ) => {
             require(k1 == k2 && g1 == g2 && t1 == t2, "an alias's head")?;
             require(d1 == d2 && c1 == c2, "an alias's defaults or const parameters")?;
             require(s1 == s2, "an alias's laid regions")?;
+            require(b1 == b2, "an alias's pointer effect bound")?;
             Ok(())
         }
         (HeadRef::TraitAlias { key: k1, head: h1 }, HeadRef::TraitAlias { key: k2, head: h2 }) => {
@@ -7104,14 +7181,51 @@ mod region_tests {
         assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
     }
 
+    #[test]
+    fn pointer_alias_bounds_round_trip_and_change_the_reader_digest() {
+        use blaze_effects::EffectSet;
+        let t = tys();
+        let [unbound, pure, diverging] = [None, Some(EffectSet::PURE), Some(EffectSet::DIVERGE)].map(|bound| {
+            let head = HeadRef::Alias {
+                key: LibKey(ContentId([0x34; 32])),
+                generics: 0,
+                ty: t.f,
+                defaults: &[],
+                const_params: &[],
+                slots: None,
+                bound,
+            };
+            let bytes = crate::must_ok(encode(head, t.tys.view(), a()), "encode pointer alias");
+            let back = crate::must_ok(decode(&bytes, None, &t.tys, a()), "decode pointer alias");
+            assert_eq!(same(head, back.as_ref(), t.tys.view()), None);
+            crate::must_ok(reader_digest(head, t.tys.view(), a()), "digest pointer alias")
+        });
+        assert_ne!(unbound, pure);
+        assert_ne!(unbound, diverging);
+        assert_ne!(pure, diverging);
+        let param = crate::must_ok(t.tys.intern_shared(PNode::Param(0)), "intern alias parameter");
+        let head = HeadRef::Alias {
+            key: LibKey(ContentId([0x35; 32])),
+            generics: 1,
+            ty: param,
+            defaults: &[Some(t.f)],
+            const_params: &[],
+            slots: None,
+            bound: Some(EffectSet::PURE),
+        };
+        let bytes = crate::must_ok(encode(head, t.tys.view(), a()), "encode default pointer bound");
+        let back = crate::must_ok(decode(&bytes, None, &t.tys, a()), "decode default pointer bound");
+        assert_eq!(same(head, back.as_ref(), t.tys.view()), None);
+    }
+
     /// Extended `BZHV` head records expose `FnHead::{effects, linear_type_params, consumes_params,
-    /// effect_type_params}` through their embedded `BZHD` v50 payload with exact round-trip fidelity.
+    /// fn_ptr_effects, effect_type_params}` through their embedded `BZHD` payload.
     #[test]
     fn bzhv_extended_head_exposes_fn_effects_and_param_marks() {
         let t = tys();
         let mut effect_type_params = OwnedVec::new_in(a());
         effect_type_params.push_in((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
-        let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F) {}";
+        let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F, a: fn(&u8) -> S / {}, b: fn(&u8) -> S / {diverge}) {}";
         let fn_key = ItemKey(0xfeed_face);
         let lib_key = LibKey(ContentId([0x33; 32]));
         let head = FnHead {
@@ -7134,9 +7248,14 @@ mod region_tests {
             linear_type_params: 0b01,
             consumes_params: 0b01,
             param_views: OwnedVec::new_in(a()),
+            fn_ptr_effects: OwnedVec::from_slice_in(&[
+                (2, blaze_effects::EffectSet::PURE),
+                (3, blaze_effects::EffectSet::DIVERGE),
+            ], a()),
             effect_type_params,
             legacy_const_generics: OwnedVec::new_in(a()),
-            inputs: OwnedVec::new_in(a()),
+            inputs: OwnedVec::from_slice_in(&[t.r, t.s, t.f, t.f], a()),
+            input_names: OwnedVec::from_slice_in(&[None, None, Some(Name::of("a")), Some(Name::of("b"))], a()),
             output: t.s,
             using_params: OwnedVec::new_in(a()),
             explicit_empty_using: false,
@@ -7175,6 +7294,7 @@ mod region_tests {
         assert_eq!(back.effects, head.effects);
         assert_eq!(back.linear_type_params, 0b01);
         assert_eq!(back.consumes_params, 0b01);
+        assert_eq!(back.fn_ptr_effects.as_slice(), head.fn_ptr_effects.as_slice());
         assert_eq!(back.effect_type_params.as_slice(), head.effect_type_params.as_slice());
     }
 
@@ -7280,8 +7400,8 @@ mod region_tests {
         }
     }
 
-    /// G6 + G3: `FnHead` persists multiple `return_regions` and multiple `param_regions` per
-    /// parameter through `BZHD` v55, and `LinearMarks::bump_alloc()` round-trips cleanly.
+    /// Parameter names and region annotations survive record replay. The name affects
+    /// callers, but moving it by adding whitespace does not.
     #[test]
     fn fn_head_multi_region_return_and_param_round_trip() {
         let t = tys();
@@ -7296,7 +7416,7 @@ mod region_tests {
         let mut param_regions = OwnedVec::new_in(a());
         param_regions.push_in((0u32, r1));
         param_regions.push_in((0u32, r2));
-        let head = FnHead {
+        let mut head = FnHead {
             lib: lib_key,
             text,
             text_prefix: None,
@@ -7316,9 +7436,11 @@ mod region_tests {
             linear_type_params: 0,
             consumes_params: 0,
             param_views: OwnedVec::new_in(a()),
+            fn_ptr_effects: OwnedVec::new_in(a()),
             effect_type_params: OwnedVec::new_in(a()),
             legacy_const_generics: OwnedVec::new_in(a()),
-            inputs: OwnedVec::new_in(a()),
+            inputs: OwnedVec::from_slice_in(&[t.r], a()),
+            input_names: OwnedVec::from_slice_in(&[Some(Name::of("p"))], a()),
             output: t.s,
             using_params: OwnedVec::new_in(a()),
             explicit_empty_using: false,
@@ -7340,7 +7462,20 @@ mod region_tests {
             panic!("expected Head::Fn");
         };
         assert_eq!(back.return_regions.as_slice(), &[r1, r2]);
+        assert_eq!(back.input_names.as_slice(), &[Some(Name::of("p"))]);
         assert_eq!(back.param_regions.as_slice(), &[(0, r1), (0, r2)]);
+
+        head.text_inline = false;
+        let digest = |head: &FnHead<'_>| {
+            let item = HeadRef::Fn { key: fn_key, head, preds: None, static_: None, regions: None, misses: &[] };
+            crate::must_ok(reader_digest(item, t.tys.view(), a()), "parameter name digest")
+        };
+        let original = digest(&head);
+        head.text = "fn pair( p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
+        assert_eq!(digest(&head), original);
+        head.text = "fn pair( q: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { q }";
+        head.input_names = OwnedVec::from_slice_in(&[Some(Name::of("q"))], a());
+        assert_ne!(digest(&head), original);
 
         // Also verify `LinearMarks` bit 3 (`#[blaze::bump_alloc]`) survives byte encoding.
         let mut lm = super::super::heads::LinearMarks::default();

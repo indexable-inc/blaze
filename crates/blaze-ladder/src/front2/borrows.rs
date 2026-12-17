@@ -732,7 +732,7 @@ pub struct BorrowFacts<'a> {
 #[derive(Clone, Copy)]
 pub struct ReadBy<'f, 'a> {
     pub facts: &'f BorrowFacts<'a>,
-    regions: &'f dyn RegionFacts,
+    regions: CallRegions<'f>,
     /// The table `regions`' columns are laid over: the head store's (`Store::tys`, heads.rs
     /// lays each signature there), never the checked record's, whose `PTy`s are a fresh
     /// numbering (blaze-typeck writeback.rs, `PortableTys::new_in`).
@@ -743,7 +743,7 @@ impl<'a> BorrowFacts<'a> {
     /// These facts with `regions`, the head records' region facts, and `tys`, the table their
     /// columns are laid over (`r.store.tys.view()`), as the lowering's [`Facts`].
     pub fn read_by<'f>(&'f self, regions: &'f dyn RegionFacts, tys: tc::PTys<'f>) -> ReadBy<'f, 'a> {
-        ReadBy { facts: self, regions, tys }
+        ReadBy { facts: self, regions: CallRegions { base: regions, calls: &[], omit_fields: false }, tys }
     }
 
     /// The bounds the owner's signature and impl header imply (RFC 1214: a fn assumes its
@@ -873,11 +873,20 @@ fn flag_slice(flags: &[bool], span: Option<(u32, u32)>) -> Option<&[bool]> {
     flags.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
+impl<'f> ReadBy<'f, '_> {
+    fn bind_calls(&mut self, calls: Option<&'f BorrowCalls<'f>>, done: &'f tc::Checked<'f>) -> &'f tc::Checked<'f> {
+        let Some(calls) = calls else { return done };
+        self.regions.calls = calls.rows.as_slice();
+        self.tys = calls.tys.view();
+        &calls.checked
+    }
+}
+
 impl Facts for ReadBy<'_, '_> {
     /// A fn's signature regions (`Facts::sig`, provided over this) and every other head region
     /// fact: the head records', never a text read here (D148).
     fn regions(&self) -> &dyn RegionFacts {
-        self.regions
+        &self.regions
     }
     fn region_tys(&self) -> Option<tc::PTys<'_>> {
         Some(self.tys)
@@ -886,20 +895,29 @@ impl Facts for ReadBy<'_, '_> {
         self.facts.fn_binders
     }
     fn call_bounds(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::CallBounds<'_>> {
-        self.facts.calls.get(item)
+        self.facts.calls.get(self.regions.original(item))
     }
     fn ties(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> {
-        self.facts.ties.get(item)
+        self.facts.ties.get(self.regions.original(item))
     }
     fn adt(&self, adt: tc::ItemKey) -> Option<AdtFacts> {
         let at = self.facts.adts.binary_search_by_key(&adt.0, |&(k, _)| k).ok()?;
         self.facts.adts.as_slice().get(at).map(|&(_, f)| f)
     }
     fn callee(&self, item: tc::ItemKey) -> Option<CalleeFacts> {
+        let item = self.regions.original(item);
         let at = self.facts.callees.binary_search_by_key(&item.0, |&(k, _)| k).ok()?;
         self.facts.callees.as_slice().get(at).map(|&(_, f)| f)
     }
     fn callee_param_view(&self, callee: tc::ItemKey, param: u16) -> Option<tc::FieldView> {
+        let (callee, param) = match self.regions.call(callee) {
+            Some(call) => {
+                let &formal = call.params.as_slice().get(usize::from(param))?;
+                let Ok(formal) = u16::try_from(formal) else { return None };
+                (call.item, formal)
+            }
+            None => (callee, param),
+        };
         let at = self
             .facts
             .callee_param_views
@@ -988,6 +1006,7 @@ impl Facts for ReadBy<'_, '_> {
         self.facts.alias_copy.binary_search(&alias.0).is_ok()
     }
     fn shape(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::Shape<'_>> {
+        let item = self.regions.original(item);
         let at = self.facts.shapes.binary_search_by_key(&item.0, |(k, _)| *k).ok()?;
         self.facts.shapes.as_slice().get(at).map(|(_, s)| s.shape())
     }
@@ -2259,7 +2278,9 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         // The callee's task owns its diagnostics. An unsuccessful inference
         // never grants a split borrow, exactly as for a whole receiver.
         Err(BodyError::Calls { .. }) => return Ok(summary),
-        Err(BodyError::Lowered { findings, .. }) if findings.iter().all(|f| matches!(f, super::body::BodyFinding::Diag { .. })) => return Ok(summary),
+        Err(BodyError::Lowered { findings, .. }) if findings.iter().all(|f| matches!(f,
+            super::body::BodyFinding::Diag { .. } | super::body::BodyFinding::PointerRow { .. }
+        )) => return Ok(summary),
         Err(BodyError::Lowered { .. } | BodyError::Convert { .. } | BodyError::PatternName { .. }
             | BodyError::Generics { .. } | BodyError::Traits { .. } | BodyError::Const { .. }
             | BodyError::Cfg(_) | BodyError::NoBody(_)) => return Err(failed("private receiver lowering was refused")),
@@ -2277,8 +2298,8 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
     let scope = body.scope(&spell);
     #[cfg(test)]
     { r.store.method_views.checks += 1; }
-    let checked = super::check::check_body(r, &body, &scope);
-    let done = match checked {
+    let checked = super::body_reads::check_body_keyed(r, &body, &scope, None, None, None);
+    let (done, mut report) = match checked {
         Ok(done) => done,
         Err(CheckFail::Diags { .. }) => return Ok(summary),
         Err(CheckFail::Gap { .. } | CheckFail::Resolve { .. } | CheckFail::Const { .. }
@@ -2305,7 +2326,28 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
     })? else {
         return Ok(summary);
     };
-    let inf = tc::infer_private_method_view(&exec.body(), exec.checked(), scratch);
+    // Erasure compacts expression IDs. Keep erased plans in the owning report
+    // for teardown, but expose only live calls sorted by their executable IDs.
+    let bindings = if let Some(report) = report.as_mut() {
+        let all = report.bindings.as_mut_slice();
+        let projected = exec.body();
+        let live_call = |binding: &tc::CallArgBinding| exec.expr(binding.call).filter(|id| {
+            matches!(projected.exprs.get(id.ix()), Some(tc::Expr::Call { .. } | tc::Expr::MethodCall { .. }))
+        });
+        all.sort_unstable_by_key(live_call);
+        let first = all.partition_point(|binding| live_call(binding).is_none());
+        let live = all.get_mut(first..).ok_or_else(|| failed("private receiver binding range"))?;
+        for binding in live.iter_mut() {
+            binding.call = exec.expr(binding.call).ok_or_else(|| failed("private receiver call"))?;
+            for slot in binding.plan.source_order.as_mut_slice() {
+                slot.expr = exec.expr(slot.expr).ok_or_else(|| failed("private receiver argument"))?;
+            }
+        }
+        live
+    } else {
+        &mut []
+    };
+    let inf = tc::infer_private_method_view_with_bindings(&exec.body(), exec.checked(), bindings, scratch);
     if !inf.escapes_whole {
         summary.direct = inf.direct;
     }
@@ -4469,8 +4511,10 @@ fn invalidated_words<A: Allocator>(flow: &Flow<A>, at: Point, loan: Loan, return
 }
 
 /// Attach the named ADT or callee and its head refusal when the lowering has one.
-fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowFacts<'_>, refusal: Refusal) -> BorrowRefused {
+fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, lowering: &ReadBy<'_, '_>, refusal: Refusal) -> BorrowRefused {
     use blaze_borrow::lower::Form;
+    let refusal = lowering.regions.original_refusal(refusal);
+    let facts = lowering.facts;
     let (start, end) = (refusal.range.start, refusal.range.end);
     if let Form::RegionsUnread { item: callee, why } = refusal.form {
         let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
@@ -4563,8 +4607,13 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
         if whole {
             if let Ok(tys) = body.tys.view(&r.store.tys) {
                 let reader = r.store.regions.reader(scratch);
-                let lowering = facts.read_by(&reader, r.store.tys.view());
                 let view = tc::BodyView { types: tys, ..exec.body() };
+                let calls = match borrow_arguments(r, &r.store.tys, body, view, done, |id| exec.expr(id), scratch) {
+                    Ok(calls) => calls,
+                    Err(error) => return Decision::Refused(super::project::Refused::Check(error)),
+                };
+                let mut lowering = facts.read_by(&reader, r.store.tys.view());
+                let done = lowering.bind_calls(calls.as_ref(), done);
                 let requirements = Requirements::new_in(scratch);
                 interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), scratch);
             }
@@ -4579,36 +4628,244 @@ fn scratch_refusal(owner: tc::ItemKey, error: blaze_mem::MemError) -> Decision<'
     Decision::Refused(super::project::Refused::Check(super::check::CheckFail::Frame { owner, error }))
 }
 
-/// Control wrapper for [`FactsPlant::NoFieldRegions`]: delegates every head region query except
-/// [`RegionFacts::field`], so `blaze-borrow`'s `field_slot_via_borrow` fallback also receives
-/// no field regions when the control turns field regions off.
-struct NoFieldRegionFacts<'r>(&'r dyn RegionFacts);
+/// Lowering looks up signatures by item, even when two calls to that item
+/// use different argument orders. Only the scratch Checked uses these keys.
+struct BorrowCall<'a> {
+    item: tc::ItemKey,
+    params: crate::guarded::OwnedVec<'a, usize>,
+    col: tc::regions::RegionCol<Alloc<'a>>,
+}
 
-impl RegionFacts for NoFieldRegionFacts<'_> {
+struct BorrowCalls<'a> {
+    checked: tc::Checked<'a>,
+    tys: tc::PortableTys<'a>,
+    rows: crate::guarded::OwnedVec<'a, BorrowCall<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct CallRegions<'a> {
+    base: &'a dyn RegionFacts,
+    calls: &'a [BorrowCall<'a>],
+    omit_fields: bool,
+}
+
+impl CallRegions<'_> {
+    fn call(&self, item: tc::ItemKey) -> Option<&BorrowCall<'_>> {
+        let Ok(index) = usize::try_from(!item.0) else { return None };
+        self.calls.get(index)
+    }
+
+    fn original(&self, item: tc::ItemKey) -> tc::ItemKey {
+        self.call(item).map_or(item, |call| call.item)
+    }
+
+    /// Only call targets in the scratch check are aliased. Restore them before
+    /// looking up diagnostic details or retaining a refusal beyond this body.
+    fn original_refusal(&self, mut refusal: Refusal) -> Refusal {
+        use blaze_borrow::lower::Form;
+        match &mut refusal.form {
+            Form::CallWritesLifetimes { callee, .. }
+            | Form::CallGenericUnaligned { callee, .. }
+            | Form::RegionsUnread { item: callee, .. }
+            | Form::CalleeParamPastArgs { callee, .. }
+            | Form::CallOutlivesUnread { callee, .. }
+            | Form::CallTieUnplaced { callee, .. }
+            | Form::ClosureSigHigherRanked { callee }
+            | Form::OneRule { callee, .. }
+            | Form::AwaitValueUnrelated { callee: Some(callee), .. } => *callee = self.original(*callee),
+            Form::AwaitValueUnrelated { callee: None, .. }
+            | Form::Closure { .. } | Form::ConstBlockBodyUnchecked | Form::ConstBlockResultStatic | Form::AsyncBlock
+            | Form::Await | Form::Coroutine | Form::InlineAsm | Form::AsyncClosure | Form::AwaitOperand
+            | Form::InteriorTable | Form::Union | Form::StaticMut | Form::DestructuringAssign | Form::OrPatternBinding
+            | Form::SlicePatternBinding | Form::PeelUnderAdtField | Form::BindingMode | Form::FieldRegionsUnaligned { .. }
+            | Form::CopyArgsUnaligned { .. } | Form::GuardMovesBinding | Form::CalleeUnknown
+            | Form::CalleeValueUnknown | Form::CapturePlace | Form::ParamOutlivesUnread { .. }
+            | Form::SigUnaligned | Form::SigPositionsUnaligned { .. } | Form::SigColumnRoot
+            | Form::CallOutputUntied { .. } | Form::SigColumnType | Form::AsyncOutputUnread
+            | Form::AsyncFnCapture | Form::RpitCapturesUnread | Form::ElisionAmbiguous | Form::LetOutsideCondition
+            | Form::Missing | Form::UnknownAdt | Form::UnknownLocal | Form::UnknownField | Form::UnknownVariant
+            | Form::BreakTarget | Form::TypeNode | Form::Malformed | Form::Bound | Form::Builder | Form::IdentityTwice
+            | Form::SuperLet | Form::ClosureClauseUnread { .. } | Form::ClosureSigUnaligned { .. }
+            | Form::ClosureCallUnaligned { .. } | Form::ClosureSigErased | Form::ClosureObjectSigUnread
+            | Form::ProjectionUnbound { .. } | Form::Unified { .. } | Form::DropFactUnread { .. }
+            | Form::DropFactUnaligned { .. } => {}
+        }
+        refusal
+    }
+}
+
+impl RegionFacts for CallRegions<'_> {
     fn sig(&self, item: tc::ItemKey) -> Result<tc::region_facts::SigRegions<'_>, tc::region_facts::RegionsUnread> {
-        self.0.sig(item)
+        let Some(call) = self.call(item) else { return self.base.sig(item) };
+        let sig = self.base.sig(call.item)?;
+        Ok(tc::region_facts::SigRegions { col: tc::region_facts::ColView::of(&call.col), ..sig })
     }
     fn clauses(&self, item: tc::ItemKey) -> Result<&[tc::region_facts::ClauseView<'_>], tc::region_facts::RegionsUnread> {
-        self.0.clauses(item)
+        self.base.clauses(self.original(item))
     }
     fn outlives(&self, item: tc::ItemKey) -> Result<&[tc::region_facts::Outlives], tc::region_facts::RegionsUnread> {
-        self.0.outlives(item)
+        self.base.outlives(self.original(item))
     }
-    fn field(&self, adt: tc::ItemKey, _variant: u32, _field: u32) -> Result<tc::region_facts::ColView<'_>, tc::region_facts::RegionsUnread> {
-        Err(tc::region_facts::RegionsUnread { item: adt, why: tc::region_facts::UnreadWhy::NoHead })
+    fn field(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Result<tc::region_facts::ColView<'_>, tc::region_facts::RegionsUnread> {
+        if self.omit_fields {
+            return Err(tc::region_facts::RegionsUnread { item: adt, why: tc::region_facts::UnreadWhy::NoHead });
+        }
+        self.base.field(adt, variant, field)
     }
     fn impl_header(&self, impl_: tc::ItemKey) -> Result<(tc::region_facts::ColView<'_>, Option<tc::region_facts::ColView<'_>>), tc::region_facts::RegionsUnread> {
-        self.0.impl_header(impl_)
+        self.base.impl_header(impl_)
     }
     fn opaque_captures(&self, opaque: tc::ItemKey) -> Result<u32, tc::region_facts::RegionsUnread> {
-        self.0.opaque_captures(opaque)
+        self.base.opaque_captures(opaque)
     }
     fn lifetime_params(&self, item: tc::ItemKey) -> Result<tc::region_facts::ParamsView<'_>, tc::region_facts::RegionsUnread> {
-        self.0.lifetime_params(item)
+        self.base.lifetime_params(self.original(item))
     }
     fn impl_assoc(&self, impl_: tc::ItemKey, name: tc::Name) -> Result<tc::region_facts::ColView<'_>, tc::region_facts::RegionsUnread> {
-        self.0.impl_assoc(impl_, name)
+        self.base.impl_assoc(impl_, name)
     }
+}
+
+/// Replay the checker binder because persisted checks omit the extras report.
+/// Recover non-identity bindings in the projected body. Plan indices exclude
+/// the method receiver and any implicit trailing inputs.
+pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>, body: &Body<'_>, view: tc::BodyView<'_>, done: &tc::Checked<'_>,
+    project: impl Fn(tc::ExprId) -> Option<tc::ExprId>, alloc: Alloc<'_>,
+    mut visit: impl FnMut(tc::ExprId, usize, tc::ItemKey, &tc::ArgBindingPlan) -> Result<(), super::check::CheckFail>,
+) -> Result<(), super::check::CheckFail> {
+    use super::check::CheckFail;
+    use crate::guarded::OwnedVec;
+    if !body.lowered.view().has_call_arg_labels() {
+        return Ok(());
+    }
+    let mut labels = OwnedVec::new_in(alloc);
+    super::check::visit_labels(body, |call, input, spec, _| {
+        if let Some(id) = project(call) {
+            labels.push_in((id, input, spec));
+        }
+        Ok(())
+    })?;
+    let store = &*r.store;
+    let mut specs = OwnedVec::new_in(alloc);
+    for group in labels.as_slice().chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(call, _, _)) = group.first() else { continue };
+        let fail = |error| CheckFail::Check { owner: body.owner, error };
+        let bad = || fail(tc::CheckError::Malformed(tc::Malformed::Expr(call)));
+        let expr = view.exprs.get(call.ix()).ok_or_else(bad)?;
+        let (tc::Expr::Call { args, .. } | tc::Expr::MethodCall { args, .. }) = expr else {
+            continue; // A verification-only call replaced during erasure.
+        };
+        let receiver = usize::from(matches!(expr, tc::Expr::MethodCall { .. }));
+        let ids = view.expr_lists.get(args.range()).ok_or_else(bad)?;
+        let index = done.callees.column::<0>().binary_search(&call).map_err(|_| bad())?;
+        let &key = done.callees.column::<1>().get(index).ok_or_else(bad)?;
+        let end = receiver.checked_add(ids.len()).ok_or_else(bad)?;
+        let names = store.fns.get(&key).and_then(|head| head.input_names.as_slice().get(receiver..end))
+            .ok_or_else(bad)?;
+        specs.clear();
+        specs.extend_in(ids.iter().map(|&expr| tc::CallArgSpec { expr, label: None, span_start: None }));
+        for &(_, input, spec) in group {
+            let source = input.checked_sub(receiver).ok_or_else(bad)?;
+            let arg = specs.as_mut_slice().get_mut(source).ok_or_else(bad)?;
+            if project(spec.expr) != Some(arg.expr) {
+                return Err(bad());
+            }
+            arg.label = spec.label;
+        }
+        let plan = with alloc = alloc { tc::bind_named_call_args(names, specs.as_slice()) }
+            .map_err(|error| match error {
+                tc::ArgBindingError::Alloc(cause) => fail(tc::CheckError::Limit(tc::Limit::Allocation(cause))),
+                tc::ArgBindingError::DuplicateLabel(_) | tc::ArgBindingError::UnknownLabel(_)
+                | tc::ArgBindingError::MissingRequiredParam(_) | tc::ArgBindingError::PositionalAfterNamed(_)
+                | tc::ArgBindingError::ArityMismatch => bad(),
+            })?;
+        let plan = Covariant::new(plan, alloc);
+        if plan.source_order.iter().any(|slot| slot.param_index != slot.source_index) {
+            visit(call, index, key, &plan)?;
+        }
+    }
+    Ok(())
+}
+
+/// schedule_call evaluates expr_lists in source order. Give call_one the same
+/// order by pairing each formal type with its entire subtree of region slots.
+fn borrow_arguments<'a, 'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>, base: &'a tc::PortableTys<'a>, body: &Body<'_>, view: tc::BodyView<'_>,
+    done: &tc::Checked<'_>, project: impl Fn(tc::ExprId) -> Option<tc::ExprId>, alloc: Alloc<'a>,
+) -> Result<Option<BorrowCalls<'a>>, super::check::CheckFail> {
+    use super::check::CheckFail;
+    use crate::guarded::OwnedVec;
+    let store = &*r.store;
+    let reader = store.regions.reader(alloc);
+    let arity = ShapeArity {
+        declared: super::types::HeadsArity { heads: &store.maps, opaques: &[], names: r.names },
+        regions: &reader,
+    };
+    let mut calls: Option<BorrowCalls<'a>> = None;
+    visit_reordered_calls(r, body, view, done, project, alloc, |call, index, key, plan| {
+        let fail = |error| CheckFail::Check { owner: body.owner, error };
+        let bad = || fail(tc::CheckError::Malformed(tc::Malformed::Expr(call)));
+        let expr = view.exprs.get(call.ix()).ok_or_else(bad)?;
+        let receiver = usize::from(matches!(expr, tc::Expr::MethodCall { .. }));
+        let end = receiver.checked_add(plan.source_order.len()).ok_or_else(bad)?;
+        // call_done prefers a function value's own FnDef over the call row.
+        // Never let that path silently use the unpermuted signature.
+        if let tc::Expr::Call { callee, .. } = expr {
+            let defs = done.expr_defs.column::<0>();
+            let row = defs.partition_point(|id| id < callee);
+            if !matches!(view.exprs.get(callee.ix()), Some(tc::Expr::Path(_)))
+                || defs.get(row) != Some(callee)
+                || !matches!(done.expr_defs.column::<1>().get(row), Some(tc::Def::Fn(_)))
+            {
+                return Err(fail(tc::CheckError::Unported("reordered named arguments through a function value")));
+            }
+        }
+        if calls.is_none() {
+            calls = Some(BorrowCalls {
+                checked: done.copy_in(alloc).map_err(fail)?,
+                tys: tc::PortableTys::over(base, alloc).map_err(fail)?,
+                rows: OwnedVec::new_in(alloc),
+            });
+        }
+        let calls = calls.as_mut().ok_or_else(bad)?;
+        // Reserve descending scratch keys only after excluding real heads.
+        let alias = tc::ItemKey(!u128::try_from(calls.rows.len()).map_err(|_| bad())?);
+        if alias == body.owner || store.fns.get(&alias).is_some() || r.keys.origin(alias).is_some()
+            || store.regions.made(alias).is_some()
+        {
+            return Err(bad());
+        }
+        let sig = reader.sig(key).map_err(|_| bad())?;
+        let heads = base.view();
+        let tc::PNode::FnPtr(io, header) = heads.node(sig.col.ty()).map_err(fail)? else { return Err(bad()) };
+        let formal = heads.list(io).map_err(fail)?;
+        if end >= formal.len() || usize::try_from(sig.col.children()).map_err(|_| bad())? != formal.len() {
+            return Err(bad());
+        }
+        // Keep self, trailing using inputs and the output in place.
+        let mut params = OwnedVec::new_in(alloc);
+        params.extend_in(0..receiver);
+        for slot in plan.source_order.iter() {
+            params.push_in(receiver.checked_add(slot.param_index).ok_or_else(bad)?);
+        }
+        params.extend_in(end..formal.len());
+        let mut types = OwnedVec::new_in(alloc);
+        let mut slots = OwnedVec::new_in(alloc);
+        for &param in params.iter() {
+            types.push_in(*formal.get(param).ok_or_else(bad)?);
+            let child = u32::try_from(param).map_err(|_| bad())?;
+            slots.extend_from_slice_in(sig.col.child(child).ok_or_else(bad)?);
+        }
+        let io = calls.tys.intern_list(types.as_slice()).map_err(fail)?;
+        let ty = calls.tys.intern(tc::PNode::FnPtr(io, header)).map_err(fail)?;
+        let col = tc::regions::RegionCol::lay(&calls.tys.view(), ty, &arity, slots.as_slice(), alloc)
+            .map_err(|_| bad())?;
+        calls.rows.push_in(BorrowCall { item: key, params, col });
+        *calls.checked.callees.column_mut::<1>().get_mut(index).ok_or_else(bad)? = alias;
+        Ok(())
+    })?;
+    Ok(calls)
 }
 
 /// The move and borrow check of `body`, whose type check gave `done`: the facts gathered, the
@@ -4630,20 +4887,30 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     }
     let langs = BorrowLangs::of(r.index);
     let facts = gather_facts_planted(r, body.owner, done, langs, plant, alloc);
-    linear::check_body(r, body, done, &facts, langs, reads, &mut verdict, show.as_deref_mut(), alloc);
+    // Gather against real item keys before borrowing the completed head table.
+    let linear = if facts.unknown().is_empty() && facts.unread().is_none() {
+        match linear::summaries(r, body, done, &facts, langs, reads) {
+            Ok(summary) => summary,
+            Err(why) => {
+                verdict.refused = Some(BorrowRefused::FactUnread(why));
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Every fn's signature regions are its head record's, read in place (D148): the lowering's
     // facts are the gathered ones with the head records' reader. The control
     // (`FactsPlant::NoAliases`) gives none: every call carrying a lifetime is then refused.
     // `FactsPlant::NoFieldRegions` suppresses both `Facts::field_regions` and `RegionFacts::field`.
     let reader = r.store.regions.reader(alloc);
-    let no_field_regions = NoFieldRegionFacts(&reader);
     let regions: &dyn RegionFacts = match plant {
         FactsPlant::NoAliases => &NoRegions,
-        FactsPlant::NoFieldRegions => &no_field_regions,
-        FactsPlant::None | FactsPlant::NoCopyArgs | FactsPlant::NoClosureRequirements
+        FactsPlant::NoFieldRegions | FactsPlant::None | FactsPlant::NoCopyArgs | FactsPlant::NoClosureRequirements
         | FactsPlant::NoVariances | FactsPlant::FnBindersFree | FactsPlant::NoTraitCounts => &reader,
     };
-    let lowering = facts.read_by(regions, r.store.tys.view());
+    let mut lowering = facts.read_by(regions, r.store.tys.view());
+    lowering.regions.omit_fields = matches!(plant, FactsPlant::NoFieldRegions);
     if let Some(out) = show.as_deref_mut() {
         let _ = show_facts(lowering, out);
         let (es, ks) = (done.callees.column::<0>(), done.callees.column::<1>());
@@ -4671,7 +4938,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
                     view.expr_ranges.get(view.root.ix()).copied()
                 }).unwrap_or_default();
                 let form = blaze_borrow::lower::Form::RegionsUnread { item: unread.item, why: unread.why };
-                lower_refused(r, &facts, Refusal { form, range })
+                lower_refused(r, &lowering, Refusal { form, range })
             }
             other => BorrowRefused::FactUnread(other),
         });
@@ -4685,6 +4952,25 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let view = body.typeck.view(tys);
+    let calls = match borrow_arguments(r, &r.store.tys, body, view, done, Some, alloc) {
+        Ok(calls) => calls,
+        Err(error) => {
+            verdict.refused = Some(if let super::check::CheckFail::Check { error, .. } = error {
+                BorrowRefused::TypeTable(error)
+            } else {
+                BorrowRefused::FactUnread(FactUnread::Malformed {
+                    item: body.owner, what: "named call parameter mapping",
+                })
+            });
+            return verdict;
+        }
+    };
+    let bound = lowering.bind_calls(calls.as_ref(), done);
+    if let Some(summary) = linear {
+        let mut resolution = r.store.round_scratch.take();
+        linear::check_body(r, &view, bound, lowering, summary, &mut resolution, &mut verdict, show.as_deref_mut(), alloc);
+        r.store.round_scratch = resolution;
+    }
     // Each closure's and nested async block's body first, innermost first (borrows_nested.rs
     // `nested_inner_first`): an outlives result of one between two positions of its value (or
     // `'static`) is a requirement its maker proves at the expression (borrows_nested.rs
@@ -4698,7 +4984,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     let mut coarse: Option<(Refusal, FlowOf)> = None;
     // Each async block's exact interior, when a goal stalled, from its witness lowering, before
     // and apart from the borrow lowerings below (stalled_goals.rs `witness_all`).
-    interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), alloc);
+    interiors.witness_all(&view, bound, &NestedFacts::with_requirements(lowering, &requirements), alloc);
     // Finish all requirements before the owner, inline consts and async fn root.
     let mut next = Some(FlowOf::Owner);
     let outer = core::iter::from_fn(|| {
@@ -4715,12 +5001,12 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         };
         let lowered = {
             let nested = NestedFacts::with_requirements(lowering, &requirements);
-            flow_of(of, closure_usage, &view, done, &nested, alloc)
+            flow_of(of, closure_usage, &view, bound, &nested, alloc)
         };
         let (flow, params, mut externals, flow_coarse) = match lowered {
             Ok(x) => x,
             Err(refusal) => {
-                verdict.refused = Some(lower_refused(r, &facts, refusal));
+                verdict.refused = Some(lower_refused(r, &lowering, refusal));
                 verdict.within = nested_range(&view, of);
                 break;
             }
@@ -4764,7 +5050,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         if verdict.findings.iter().any(reads_regions) {
             verdict.findings.retain_mut(|finding| !reads_regions(finding));
             if verdict.refused.is_none() {
-                verdict.refused = Some(BorrowRefused::Stricter(c));
+                verdict.refused = Some(BorrowRefused::Stricter(lowering.regions.original_refusal(c)));
                 verdict.within = nested_range(&view, of);
             }
         }
@@ -8338,6 +8624,48 @@ fn main() {}
             assert!(types.is_clean(), "{types:?}");
             assert!(bad.refused.is_none() && !bad.findings.is_empty(), "{bad:?}");
         });
+    }
+
+    #[test]
+    fn reordered_receiver_inherits_its_formal_view() {
+        let source = r#"#![no_core]
+#[lang = "pointee_sized"] pub trait PointeeSized {}
+#[lang = "meta_sized"] pub trait MetaSized: PointeeSized {}
+#[lang = "sized"] pub trait Sized: MetaSized {}
+#[lang = "legacy_receiver"] pub trait LegacyReceiver: PointeeSized {}
+impl<T: PointeeSized> LegacyReceiver for &T {}
+pub struct Pair { a: u32, b: u32 }
+fn read(enabled: bool, value: &Pair.{b}) -> u32 { if enabled { value.b } else { 0 } }
+impl Pair {
+    fn relay(&self) -> u32 { read(value: self, enabled: true) }
+}
+fn inferred(p: &Pair) -> u32 { p.relay() }
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let edition = edition::BlazeEdition::Blaze2026_11;
+        let mut krate = input();
+        krate.implicit = Implicit { std: StdIs::Bstd(edition), prelude: Prelude::Blaze(edition), proc_macro: false, entry: false };
+        let names = crate::must_ok(resolve_crates(&[krate], Sysroot::default(), &OneFile(source), &Serial, erased.bump()), "resolve");
+        let sources = [SourceFile { path: "src/lib.rs", text: source }];
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &sources, alloc), "front2");
+        let bodies = world.bodies(alloc);
+        let inferred = bodies.iter().find_map(|&(body, _)| {
+            let BodyRef::Free(key) = body else { return None };
+            (names.item_text(key)?.name == Some("inferred")).then_some(body)
+        });
+        let verdict = world.check_then(crate::must_some(inferred, "private view caller"), super::Stalls::Decide, alloc, |r, lowered, done| {
+            let callee = crate::must_some(done.callees.column::<1>().first(), "relay").0;
+            let mut views = super::Covariant::new(super::Vec::new(), alloc);
+            with alloc = alloc {
+                crate::must_ok(super::gather_callee_param_views(r, lowered.owner, &[callee], &mut views), "receiver view");
+            }
+            let &(key, param, view) = crate::must_some(views.as_slice().first(), "partial receiver view");
+            assert_eq!((key, param), (callee, 0));
+            assert!(view.readable.contains(1) && !view.readable.contains(0));
+        });
+        assert!(verdict.is_clean(), "{verdict:?}");
     }
 
     #[test]

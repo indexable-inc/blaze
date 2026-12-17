@@ -117,16 +117,33 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
             Err(blaze_scope::crate_roots::MarkMiss::NotInText { .. }) => None,
         },
     };
+    let extensions = super::body_host::item_extensions(names, krate, owner);
+    let mut cfg = CrateCfg::of(names, krate, atoms).for_parser();
     let lowered = match marked {
-        Some(item) => blaze_zir::body::lower_type_text_expanding_marked(item, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
-        None => blaze_zir::body::lower_type_text_expanding(text, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
+        Some(item) => blaze_zir::body::lower_type_text_expanding_marked_with_extensions(
+            item, edition, extensions, &mut cfg, &mut expand, alloc,
+        ),
+        None => blaze_zir::body::lower_type_text_expanding_with_extensions(
+            text, edition, extensions, &mut cfg, &mut expand, alloc,
+        ),
     }
     .map_err(|e| Why::TypeMacro(format!("`{text}`: {e}").into_boxed_str(), r))?;
     // Recovery can still produce a type root after a refused nested call.
     if let Some(finding) = expand.findings().iter().find(|m| super::body::call_error(&m.why)) {
         return Err(Why::TypeMacro(format!("`{text}`: {}", finding.why).into_boxed_str(), r));
     }
-    let root = lowered.view().type_root().ok_or_else(|| Why::TypeMacro(format!("`{text}` expanded to no type").into_boxed_str(), r))?;
+    let view = lowered.view();
+    if let Some(diag) = view.diags().next() {
+        let diag = diag?;
+        let word = view.text_at(diag.range)?;
+        let message = if diag.kind == lf::DiagKind::CapabilityInEffectRow {
+            format!("CapabilityInEffectRow: runtime capability `{word}` belongs in `using (...)`")
+        } else {
+            format!("`{text}` expanded with {:?} at `{word}`", diag.kind)
+        };
+        return Err(Why::TypeMacro(message.into_boxed_str(), r));
+    }
+    let root = view.type_root().ok_or_else(|| Why::TypeMacro(format!("`{text}` expanded to no type").into_boxed_str(), r))?;
     let marks_bytes = with alloc = alloc {
         lowered.view().expanded_marks().ok().flatten()
             .and_then(|(exp_str, marked)| blaze_zir::body::mark_site::column_of_copy(exp_str, &marked).ok())

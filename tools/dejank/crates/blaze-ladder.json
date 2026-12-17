@@ -1041,6 +1041,7 @@
     "notes": "H197 closes the hosted-run P1 in run.rs and tests/ladder_rungs/hosted.rs. The BZTI01 codec remains a candidate for extraction."
   },
   "conclusions": [
+    "H533 head v68 preserves parameter names and explicit function-pointer bounds by formal slot for #4397, including bounds inherited through type aliases and generic alias defaults. Unlabeled bodies retain normal, counted and deferring checks. View inference uses argument bindings. Borrow and effect checks share reordered call plans. Borrow refusals restore original item keys. Effect AIR projects frozen operands into formal order only when the callee key and operand count match the plan. Callback bounds propagate through AIR assignments and become unknown on possible mutation through aliases or either raw address kind. Execution rejects reordered calls after projection, including in constants. AIR checks explicit closure rows as separate roots. Body-local function pointer rows are validated by edition. Static review only.",
     "body_ids::record_key and code_records::code_key share KEY_DOMAIN v4 hash_builder_with_producer (#3874).",
     "Union DropNodeClass, StaticSubstEnv UnsafeCell detection, inline_for v2 key, and effects_driver fail-closed behavior are verified (#3874).",
     "Wave-2 front2 (#3886), non-front2 (#3889), H56 (#3917), and H82 (#3967) soundness/LTO/comptime/repr/BrandedAlloc fixes landed.",

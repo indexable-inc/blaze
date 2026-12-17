@@ -27,7 +27,11 @@ pub use self::view::{BodyRange, Columns, Head, TextAt, ZirBody, ZirBodyView, hea
 pub use self::expand::{BodyCall, BodyOut, CallInput, CfgNotKnown, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, Expansions, InputMarks, LocalForm, LocalMacro};
 pub use self::form::*;
 pub use self::machine::Mode;
-pub use self::type_text::{TypeTextRefused, lower_type_text, lower_type_text_expanding, lower_type_text_expanding_marked};
+pub use self::type_text::{
+    TypeTextRefused, lower_type_text, lower_type_text_expanding, lower_type_text_expanding_marked,
+    lower_type_text_expanding_marked_with_extensions, lower_type_text_expanding_with_extensions,
+    lower_type_text_with_extensions,
+};
 
 /// Syntactic context in which a single item's text is parsed.
 ///
@@ -285,7 +289,7 @@ pub fn lower_signature_in_context_with_scratch<'a, 's, 't>(
 /// The parser's words of `lexed` (its tokens that are not trivia, then [`parser::Tokens::PAD`]
 /// `EOF` words: [`parser::LexedStr::to_input`]'s) and each word's range in its text, in one
 /// pass ([`parser::LexedStr::each_input_token`]).
-fn input_columns<'a>(
+pub(super) fn input_columns<'a>(
     lexed: &parser::LexedStr<'_>, pe: parser::Edition,
 ) -> (Guarded<'a, Vec<u32>>, Guarded<'a, Vec<Range>>) using alloc: Alloc<'a> {
     // Trivia has no input row. Grow beyond the initial reservation only for
@@ -355,7 +359,7 @@ pub fn lower_signature_in_context_with_extensions_and_scratch<'a, 's, 't>(
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new_outline(pe, text);
     let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
-    let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
+    let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, extensions, cfg, None, alloc, scratch);
     let mut adapted = crate::scratch::vector::<u32>(scratch);
     let tokens = crate::syntax::item_tokens(&words, true, extensions, &mut adapted);
     let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
@@ -613,7 +617,7 @@ fn lower_body_text<'a, 't>(
         );
     }
     let input = lexed.to_input(pe);
-    let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
+    let mut m = machine::Machine::new(text, Mode::Body, edition, extensions, cfg, Some(values), alloc);
     let tokens = input.tokens().with_extensions(extensions).with_verification(m.verification());
     let output = context.reparser().parse(tokens);
     if let Some(marks) = marks {
@@ -638,6 +642,12 @@ pub struct ItemWords<'w> {
     pub ranges: &'w [Range],
 }
 
+fn word_extensions(word: u32) -> Option<parser::Extensions> {
+    let shift = parser::FRAGMENT.trailing_zeros() + 1;
+    let Ok(bits) = u8::try_from(word >> shift) else { return None };
+    parser::Extensions::from_bits(bits)
+}
+
 // Tokens::new asserts the field encodings. token_word checks both kinds and the
 // edition before reporting extension marks, which have their own validity rule.
 pub(crate) fn valid_word(word: u32) -> bool {
@@ -645,9 +655,7 @@ pub(crate) fn valid_word(word: u32) -> bool {
         Ok(_) => {}
         Err(parser::WordRefused::Kind | parser::WordRefused::Edition) => return false,
         Err(parser::WordRefused::Extensions) => {
-            let shift = parser::FRAGMENT.trailing_zeros() + 1;
-            let Ok(bits) = u8::try_from(word >> shift) else { return false };
-            if parser::Extensions::from_bits(bits).is_none() {
+            if word_extensions(word).is_none() {
                 return false;
             }
         }
@@ -746,11 +754,11 @@ fn lower_signature_from_words<'a, 's, 't>(
     if !words.valid_for(text) {
         return Err(refused_input(alloc));
     }
-    let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
+    let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, extensions, cfg, None, alloc, scratch);
     let mut adapted = crate::scratch::vector::<u32>(scratch);
     let tokens = crate::syntax::item_tokens(words.words, false, extensions, &mut adapted);
     let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
-    feed::feed_words(&mut m, &output, words.ranges, None);
+    feed::feed_words(&mut m, &output, words, None);
     m.finish()
 }
 
@@ -799,7 +807,7 @@ fn lower_body_from_words<'a, 't>(
     if !words.valid_for(text) {
         return Err(refused_input(alloc));
     }
-    let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
+    let mut m = machine::Machine::new(text, Mode::Body, edition, extensions, cfg, Some(values), alloc);
     let mut adapted = crate::scratch::vector::<u32>(alloc);
     let tokens = crate::syntax::item_tokens(words.words, false, extensions, &mut adapted);
     let output = context.reparser().parse(tokens.with_verification(m.verification()));
@@ -809,7 +817,7 @@ fn lower_body_from_words<'a, 't>(
     if let Some(expand) = expand.as_deref_mut() {
         expand.begin_body();
     }
-    feed::feed_words(&mut m, &output, words.ranges, expand);
+    feed::feed_words(&mut m, &output, words, expand);
     m.finish()
 }
 
@@ -823,17 +831,20 @@ pub fn lower_anon_const<'a, 't>(
     values: &mut dyn ValueNames,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    let pe = parser_edition(edition);
-    item_end(text, alloc)?;
-    let sub = range.get(text).ok_or_else(|| refused_input(alloc))?;
-    let lexed = parser::LexedStr::new(pe, sub);
-    let input = lexed.to_input(pe);
-    let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
-    // A syntax error before the first token still belongs to the constant.
-    m.last_end = range.start;
-    let output = parser::TopEntryPoint::Expr.parse(input.tokens().with_verification(m.verification()));
-    feed::feed(&mut m, &lexed, &output, range.start);
-    m.finish()
+    lower_anon_const_with_extensions(text, range, edition, parser::Extensions::NONE, cfg, values, alloc)
+}
+
+/// [`lower_anon_const`] with the enclosing item's syntax extensions.
+pub fn lower_anon_const_with_extensions<'a, 't>(
+    text: &'t str,
+    range: Range,
+    edition: Edition,
+    extensions: parser::Extensions,
+    cfg: &mut dyn Cfg,
+    values: &mut dyn ValueNames,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    lower_const_text(text, range, None, edition, extensions, cfg, values, None, alloc)
 }
 
 /// [`lower_anon_const`] with its macro calls expanded through `expand`, as
@@ -847,7 +858,21 @@ pub fn lower_anon_const_expanding<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    lower_anon_const_expanding_with_marks(text, range, None, edition, cfg, values, expand, alloc)
+    lower_anon_const_expanding_with_extensions(text, range, edition, parser::Extensions::NONE, cfg, values, expand, alloc)
+}
+
+/// [`lower_anon_const_expanding`] with the enclosing item's syntax extensions.
+pub fn lower_anon_const_expanding_with_extensions<'a, 't>(
+    text: &'t str,
+    range: Range,
+    edition: Edition,
+    extensions: parser::Extensions,
+    cfg: &mut dyn Cfg,
+    values: &mut dyn ValueNames,
+    expand: &mut dyn Expand,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    lower_const_text(text, range, None, edition, extensions, cfg, values, Some(expand), alloc)
 }
 
 /// As [`lower_anon_const_expanding`], preserving the text's token origins
@@ -862,19 +887,57 @@ pub fn lower_anon_const_expanding_with_marks<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    lower_anon_const_expanding_with_marks_and_extensions(
+        text, range, marks, edition, parser::Extensions::NONE, cfg, values, expand, alloc,
+    )
+}
+
+/// [`lower_anon_const_expanding_with_marks`] with the enclosing item's syntax extensions.
+pub fn lower_anon_const_expanding_with_marks_and_extensions<'a, 't>(
+    text: &'t str,
+    range: Range,
+    marks: Option<mark_site::ItemMarks<'t>>,
+    edition: Edition,
+    extensions: parser::Extensions,
+    cfg: &mut dyn Cfg,
+    values: &mut dyn ValueNames,
+    expand: &mut dyn Expand,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    lower_const_text(text, range, marks, edition, extensions, cfg, values, Some(expand), alloc)
+}
+
+fn lower_const_text<'a, 't>(
+    text: &'t str,
+    range: Range,
+    marks: Option<mark_site::ItemMarks<'t>>,
+    edition: Edition,
+    extensions: parser::Extensions,
+    cfg: &mut dyn Cfg,
+    values: &mut dyn ValueNames,
+    expand: Option<&mut dyn Expand>,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
     let pe = parser_edition(edition);
     item_end(text, alloc)?;
     let sub = range.get(text).ok_or_else(|| refused_input(alloc))?;
     let lexed = parser::LexedStr::new(pe, sub);
     let input = lexed.to_input(pe);
-    let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
+    let mut m = machine::Machine::new(text, Mode::AnonConst, edition, extensions, cfg, Some(values), alloc);
+    // A syntax error before the first token still belongs to the constant.
     m.last_end = range.start;
-    let output = parser::TopEntryPoint::Expr.parse(input.tokens().with_verification(m.verification()));
+    let tokens = input.tokens().with_extensions(extensions).with_verification(m.verification());
+    let output = parser::TopEntryPoint::Expr.parse(tokens);
     if let Some(marks) = marks {
         m.mark_item(marks);
     }
-    expand.begin_body();
-    feed::feed_expanding(&mut m, &lexed, &output, range.start, expand);
+    match expand {
+        Some(expand) => {
+            expand.begin_body();
+            feed::feed_expanding(&mut m, &lexed, &output, range.start, expand);
+        }
+        None => feed::feed(&mut m, &lexed, &output, range.start),
+    }
     m.finish()
 }
 

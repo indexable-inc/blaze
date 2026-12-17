@@ -134,6 +134,7 @@ fn body_class(e: &BodyError) -> String {
             Some(BodyFinding::Macro { path, .. }) => format!("lower Lowered: Macro `{path}`"),
             Some(BodyFinding::Unhandled { syntax, .. }) => format!("lower Lowered: Unhandled {syntax:?}"),
             Some(BodyFinding::Diag { kind, .. }) => format!("lower Lowered: Diag {kind:?}"),
+            Some(BodyFinding::PointerRow { error, .. }) => format!("lower Lowered: PointerRow {error:?}"),
             Some(BodyFinding::CfgOut) => "lower Lowered: CfgOut".into(),
             None => "lower Lowered: (no finding)".into(),
         },

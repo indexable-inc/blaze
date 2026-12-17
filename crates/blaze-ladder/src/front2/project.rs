@@ -12,7 +12,7 @@ use blaze_effects::{CapSet, EffectCapBridge, EffectSet};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_scope::body_macros::Prepares;
-use blaze_hash::cap::{Map, Set};
+use blaze_hash::cap::{Map, OrderMap, Set};
 use blaze_own::{Alloc, cap::{Box as CapBox, String, Vec}};
 use crate::guarded::{Covariant, ExtendScratch, format_covariant, guard};
 use blaze_scope::resolve::Names;
@@ -36,7 +36,8 @@ use super::world_items::Gap;
 use crate::refusal::SourceFile;
 use blaze_typeck::{ExprId, PatId};
 use blaze_typeck::{ItemKey as Ck, PNode, PTy};
-use super::effects_driver::{EffectAir, EffectCallee, EffectCheckOutcome, EffectInst, EffectNeed, FnEffectSummary, check_body_effects_with_solver};
+pub use super::effects_driver::EffectInst;
+use super::effects_driver::{Callback, EffectAir, EffectCallee, EffectCheckOutcome, EffectNeed, FnEffectSummary, check_body_effects_with_solver};
 
 /// A head as the drive's `Signature` record (D114): the unit, its digest, its place.
 pub mod head_digest;
@@ -171,11 +172,20 @@ impl Refused {
 /// Bytes returned directly by blaze_typeck::checked_record::encode and encode_decided.
 pub type CheckedBytes<'a> = blaze_own::Vec<u8, Alloc<'a>>;
 
+/// The solver's ordered evidence for one effect diagnostic. Each step carries
+/// the body whose item-relative span locates that step.
+#[derive(Debug)]
+pub struct EffectWitness<'a> {
+    pub word: EffectSet,
+    pub steps: Covariant<'a, Vec<blaze_effects::Step<EffectInst>>>,
+}
+
 /// What one body's check gave.
 #[derive(Debug)]
 pub struct BodyVerdict<'a> {
     /// The program's errors, sorted by range.
     pub diagnostics: Covariant<'a, Vec<BodyDiagnostic<'a>>>,
+    pub effect_witnesses: Covariant<'a, Vec<EffectWitness<'a>>>,
     /// The typed lints' findings of a check that finished, sorted by range; none of them makes
     /// the body unclean ([`BodyVerdict::is_clean`]).
     pub findings: Covariant<'a, Vec<BodyLintFinding<'a>>>,
@@ -742,6 +752,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         self.store.goal_hits.clear();
         let mut verdict = BodyVerdict {
             diagnostics: Covariant::new(Vec::new(), alloc),
+            effect_witnesses: Covariant::new(Vec::new(), alloc),
             findings: Covariant::new(Vec::new(), alloc),
             undecided: Covariant::new(Vec::new(), alloc),
             gaps: Covariant::new(Vec::new(), alloc),
@@ -800,7 +811,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             // there, never a refusal ([`lowering_errors`]). A lowering with any other finding
             // (a construct not lowered yet, a macro call not taken, the fn cfg'd out) stays a
             // refusal. As above, `reads` stays `None`.
-            Err(Refused::Lower(BodyError::Lowered { findings, .. })) if findings.iter().all(|f| matches!(f, super::body::BodyFinding::Diag { .. })) => {
+            Err(Refused::Lower(BodyError::Lowered { findings, .. })) if findings.iter().all(|f| matches!(
+                f, super::body::BodyFinding::Diag { .. } | super::body::BodyFinding::PointerRow { .. }
+            )) => {
                 with alloc = alloc { lowering_errors(&findings, &mut verdict); }
                 return verdict;
             }
@@ -897,10 +910,11 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         match checked {
             Ok((mut done, _)) => {
                 for d in done.diags.iter() {
+                    let about = super::check::diag_about(&r, &spell, done.types.view(), &written, d, &done.why);
                     with alloc = alloc {
                         verdict.diagnostics.push(BodyDiagnostic {
                             code: d.code.code(),
-                            text: Covariant::new(String::new(), alloc),
+                            text: Covariant::new(String::from_str(&about), alloc),
                             start: d.at.start,
                             end: d.at.end,
                             notes: Covariant::new(Vec::new(), alloc),
@@ -923,7 +937,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                     // Keep the full type verdict and reads above. Runtime effects,
                     // borrows and the executable cache must see the same dense IDs.
                     match super::program::publish_exec(&mut lowered, &mut done, r.store.tys.alloc()) {
-                        Ok(true) => run_effect_check(&mut r, prepared, &lowered, &done, &mut verdict.diagnostics, alloc),
+                        Ok(true) => check_contracts(&mut r, prepared, &lowered, &done, &mut verdict, alloc),
                         Ok(false) => {}
                         Err(error) => {
                             verdict.refused = Some(Refused::Check(error));
@@ -1052,6 +1066,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         super::opaque_auto::file(&mut r, &lowered, checked).ok()?;
         let mut verdict = BodyVerdict {
             diagnostics: Covariant::new(Vec::new(), alloc),
+            effect_witnesses: Covariant::new(Vec::new(), alloc),
             findings: Covariant::new(Vec::new(), alloc),
             undecided: Covariant::new(Vec::new(), alloc),
             gaps: Covariant::new(Vec::new(), alloc),
@@ -1065,7 +1080,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         for finding in checked.findings.iter() {
             with alloc = alloc { verdict.findings.push(lint_finding(&r, finding)); }
         }
-        run_effect_check(&mut r, prepared, &lowered, checked, &mut verdict.diagnostics, alloc);
+        check_contracts(&mut r, prepared, &lowered, checked, &mut verdict, alloc);
         then(&mut r, &lowered, checked);
         verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
         Some(verdict)
@@ -1385,8 +1400,8 @@ fn lower<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, prepared: &Prepares
 /// the kind and place, not the parser's message.
 pub const SYNTAX_CODE: &str = "syntax";
 
-/// The program's errors of a body whose lowering found only errors of its text (each finding a
-/// `BodyFinding::Diag`), filed in `verdict` sorted by place. A syntax error first: ONE error,
+/// The program's errors of a body whose lowering found only text or pointer row errors,
+/// filed in `verdict` sorted by place. A syntax error first: ONE error,
 /// the first in the text, as the parser's recovery makes whatever follows it (a second
 /// diagnostic after a parse error is the recovery's, not the program's). Without one, each
 /// diagnostic is its own error, with rustc's code where rustc has one and its words. Every
@@ -1396,7 +1411,7 @@ fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut Body
     use super::body::BodyFinding;
     let diags = || findings.iter().filter_map(|f| match f {
         BodyFinding::Diag { kind, range } => Some((*kind, *range)),
-        BodyFinding::Macro { .. } | BodyFinding::Unhandled { .. } | BodyFinding::CfgOut => None,
+        BodyFinding::Macro { .. } | BodyFinding::Unhandled { .. } | BodyFinding::PointerRow { .. } | BodyFinding::CfgOut => None,
     });
     let push = |verdict: &mut BodyVerdict<'a>, code: &'static str, text: Covariant<'a, String>, range: blaze_surface::Range| {
         verdict.diagnostics.push(BodyDiagnostic { code, text, start: range.start, end: range.end, notes: Covariant::new(Vec::new(), alloc) });
@@ -1405,11 +1420,21 @@ fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut Body
         push(verdict, SYNTAX_CODE, Covariant::new(String::from_str("this body's text does not parse here"), alloc), range);
         return;
     }
+    for finding in findings {
+        if let BodyFinding::PointerRow { error, range } = finding {
+            let text = format_covariant(alloc, format_args!("malformed function pointer effect row: {error}"));
+            push(verdict, EFFECT_CODE, text, *range);
+        }
+    }
     for (kind, range) in diags() {
         let mut text = Covariant::new(String::new(), alloc);
         // rustc's code and words for each (the Reference's rule where rustc has no code).
         let code = match kind {
             K::Syntax => SYNTAX_CODE,
+            K::CapabilityInEffectRow => {
+                text.push_str(CAPABILITY_IN_ROW);
+                EFFECT_CODE
+            }
             K::BreakOutsideLoop => {
                 text.push_str("`break` or `continue` outside of a loop");
                 "E0268"
@@ -1462,8 +1487,9 @@ fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut Body
 
 /// Diagnostic code emitted for `blaze-effects` contract violations and malformed effect marks.
 pub const EFFECT_CODE: &str = "effect";
+const CAPABILITY_IN_ROW: &str = "runtime capabilities `alloc`, `fs` and `net` belong in a `using (...)` clause. Reserve `/ {..}` for intrinsic effects";
 
-/// Maximum dependency-materialization rounds in [`run_effect_check`] (rule 18: bounded progress).
+/// Maximum dependency-materialization rounds in [`run_effect_check_inner`] (rule 18: bounded progress).
 const MAX_EFFECT_ROUNDS: usize = 16384;
 
 /// Maximum ADT nesting depth inspected when classifying whether a `static` holds `UnsafeCell`.
@@ -1956,6 +1982,7 @@ impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEf
             return Ok(Answer::Have(Some(FnEffectSummary {
                 declared: head.effects,
                 param_effects: &head.effect_type_params,
+                pointer_bounds: &head.fn_ptr_effects,
                 inputs: &head.inputs,
                 input_tys: self.r.store.tys.view(),
             })));
@@ -2188,7 +2215,7 @@ impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEf
 
 struct ProjectEffectBodies<'b, 'n, 'a> {
     root_inst: super::effects_driver::EffectInst,
-    root_body: Option<&'b EffectAir<'a>>,
+    closure_rows: &'b OrderMap<EffectInst, blaze_effects::ItemRow>,
     cached: &'b Map<super::effects_driver::EffectInst, EffectAir<'a>>,
     failed_bodies: &'b Map<EffectInst, EffectBodyRefusal>,
     store: &'b Store<'n>,
@@ -2210,15 +2237,6 @@ impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
     ) -> Result<blaze_effects::Answer<super::effects_driver::BodyOrSummary<'_>, super::effects_driver::EffectNeed>, super::effects_driver::EffectDriverError> {
         use blaze_effects::{Answer, ItemRow};
         use super::effects_driver::{BodyOrSummary, EffectInst, EffectNeed, FnEffectSummary};
-        if inst == self.root_inst {
-            let Some(ir) = self.root_body else {
-                return Ok(Answer::Need(EffectNeed::Body(inst)));
-            };
-            let Ok(verified) = ir.view() else {
-                return Ok(Answer::Need(EffectNeed::Body(inst)));
-            };
-            return Ok(Answer::Have(BodyOrSummary::RootBody(verified)));
-        }
         let body_key = inst.unspecialized();
         if self.failed_bodies.contains_key(&body_key) {
             let row = match inst {
@@ -2238,11 +2256,15 @@ impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
         let Ok(verified) = entry.view() else {
             return Ok(Answer::Need(EffectNeed::Body(body_key)));
         };
+        if inst == self.root_inst {
+            return Ok(Answer::Have(BodyOrSummary::RootBody(verified)));
+        }
         let summary = match inst {
             EffectInst::Item { key, .. } => match self.store.fns.get(&key) {
                 Some(head) => FnEffectSummary {
                     declared: head.effects,
                     param_effects: &head.effect_type_params,
+                    pointer_bounds: &head.fn_ptr_effects,
                     inputs: &head.inputs,
                     input_tys: self.store.tys.view(),
                 },
@@ -2250,8 +2272,9 @@ impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
             },
             EffectInst::Closure { owner, .. } => match self.store.fns.get(&owner) {
                 Some(head) => FnEffectSummary {
-                    declared: ItemRow::Unmarked,
+                    declared: self.closure_rows.get(&body_key).copied().unwrap_or(ItemRow::Unmarked),
                     param_effects: &head.effect_type_params,
+                    pointer_bounds: &[],
                     inputs: &[],
                     input_tys: self.store.tys.view(),
                 },
@@ -2280,6 +2303,7 @@ fn parse_effect_float<'a>(text: &str, ty: blaze_typeck::PTy, tys: blaze_typeck::
 }
 
 enum EffectLowerError {
+    Binding(CheckFail),
     TypeTable(blaze_typeck::CheckError),
     Lower(blaze_build::BuildError),
     Frame(blaze_mem::MemError),
@@ -2304,6 +2328,7 @@ impl core::fmt::Display for EffectBodyRefusal {
             Self::Spell(error) => write!(f, "spelling failed: {error:?}"),
             Self::Check(error) => write!(f, "callee check failed: {error}"),
             Self::Unavailable(why) => f.write_str(why),
+            Self::Lower(EffectLowerError::Binding(error)) => write!(f, "effect argument binding failed: {error}"),
             Self::Lower(EffectLowerError::Lower(error)) => write!(f, "{error}"),
             Self::Lower(EffectLowerError::TypeTable(error)) => write!(f, "could not read the body type table: {error}"),
             Self::Lower(EffectLowerError::Frame(error)) => write!(f, "could not reserve effect scratch: {error:?}"),
@@ -2505,6 +2530,221 @@ fn ensure_lang_trait_fn<'n, S: NamesSource<'n>>(
     r.keys.filed_member(trait_key, MemberKind::Fn, method)
 }
 
+/// The effect scanner receives only a type for an indirect call and an operand
+/// index for a bound. Preserve the identity of frozen values in its private AIR.
+/// No statement moves, so argument evaluation and unwind edges stay in source order.
+fn project_effect_operands<'a>(
+    air: &mut blaze_build::LoweredAir<Alloc<'a>>,
+    bounds: &[(u32, EffectSet)],
+    orders: &[(blaze_typeck::Range, Ck, crate::guarded::OwnedVec<'_, usize>)],
+    scratch: Alloc<'_>,
+    output: Alloc<'a>,
+) -> Result<crate::guarded::OwnedVec<'a, (blaze_typeck::typed_body::AirTy, Callback)>, blaze_build::BuildError> {
+    use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, CastKind, LocalKind, Operand,
+        PortableTy, PortableTys, StmtKind, Value};
+    use blaze_own::{DropWith, LinearGuard};
+    use crate::guarded::OwnedVec;
+    use blaze_build::BuildError;
+    let bad = || BuildError::Malformed { what: "effect AIR call operand" };
+    let mut callbacks = OwnedVec::new_in(output);
+    let view = air.body.verify().map_err(BuildError::AirBody)?.view();
+    // All writes join regardless of block order. A reification stays exact
+    // only while every definition names the same callable type.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Origin {
+        Unset,
+        Known(EffectSet),
+        Reified(AirTy),
+        Unknown,
+    }
+    impl Origin {
+        fn join(&mut self, incoming: Self) -> bool {
+            let next = match (*self, incoming) {
+                (Self::Unset, x) | (x, Self::Unset) => x,
+                (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+                (Self::Known(a), Self::Known(b)) => Self::Known(a.union(b)),
+                (Self::Reified(a), Self::Reified(b)) if a == b => Self::Reified(a),
+                (Self::Reified(_), Self::Reified(_) | Self::Known(_))
+                | (Self::Known(_), Self::Reified(_)) => Self::Unknown,
+            };
+            let changed = next != *self;
+            *self = next;
+            changed
+        }
+    }
+    let mut sources = OwnedVec::new_in(scratch);
+    let pointer = |ty| matches!(view.tys.get(ty), Some(PortableTy::FnPtr { .. }));
+    if view.locals.iter().any(|local| pointer(local.ty)) {
+        use blaze_typeck::typed_body::{BorrowKind, PlaceId};
+        let place_of = |id: PlaceId| view.places.get(id.index()).ok_or_else(bad);
+        let mut copies = OwnedVec::new_in(scratch);
+        sources.reserve_in(view.locals.len());
+        for local in view.locals {
+            // An unbounded parameter already contains an arbitrary value.
+            let seed = if let LocalKind::Param(slot) = local.kind {
+                match bounds.binary_search_by_key(&slot, |&(i, _)| i) {
+                    Ok(i) => Origin::Known(bounds.get(i).ok_or_else(bad)?.1),
+                    Err(_) => Origin::Unknown,
+                }
+            } else {
+                Origin::Unset
+            };
+            sources.push_in(seed);
+        }
+        let states = sources.as_mut_slice();
+        for &dest in view.asm_outputs.iter().flatten() {
+            *states.get_mut(place_of(dest)?.local.index()).ok_or_else(bad)? = Origin::Unknown;
+        }
+        for stmt in view.statements {
+            if let StmtKind::BorrowPlace { place, kind: BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out, .. }
+                | StmtKind::Assign { value: Value::RawAddress { place, .. }, .. } = stmt.kind
+            {
+                *states.get_mut(place_of(place)?.local.index()).ok_or_else(bad)? = Origin::Unknown;
+            }
+            if let StmtKind::BorrowPlace { dest, .. } | StmtKind::MakeClosure { dest, .. }
+                | StmtKind::CallPoly { dest: Some(dest), .. } | StmtKind::Intrinsic { dest: Some(dest), .. }
+                | StmtKind::SetDiscriminant { place: dest, .. } = stmt.kind
+            {
+                *states.get_mut(place_of(dest)?.local.index()).ok_or_else(bad)? = Origin::Unknown;
+            }
+            let (dest, value) = if let StmtKind::Assign { dest, value } = stmt.kind {
+                (dest, value)
+            } else if let StmtKind::LoadPlace { dest, place } | StmtKind::MovePlace { dest, place } = stmt.kind {
+                (dest, Value::Use(Operand::Copy(place)))
+            } else if let StmtKind::StorePlace { place, value } = stmt.kind {
+                (place, Value::Use(value))
+            } else {
+                continue;
+            };
+            let to = place_of(dest)?;
+            let target = states.get_mut(to.local.index()).ok_or_else(bad)?;
+            if to.parent.is_some() {
+                *target = Origin::Unknown;
+            } else if pointer(to.ty) {
+                if let Value::Use(Operand::Copy(id) | Operand::Move(id)) = value {
+                    let from = place_of(id)?;
+                    if from.parent.is_none() && pointer(from.ty) {
+                        copies.push_in((from.local.index(), to.local.index()));
+                    } else {
+                        *target = Origin::Unknown;
+                    }
+                } else if let Value::Cast { kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, operand, .. } = value {
+                    let ty = match operand {
+                        Operand::Copy(id) | Operand::Move(id) => place_of(id)?.ty,
+                        Operand::Const(id) => view.consts.get(id.index()).ok_or_else(bad)?.ty,
+                    };
+                    target.join(Origin::Reified(ty));
+                } else {
+                    *target = Origin::Unknown;
+                }
+            }
+        }
+        // Every seed reaches every destination along a simple path within
+        // locals.len() rounds, even for reverse-ordered cyclic copies.
+        let mut changed = true;
+        for _ in 0..states.len().saturating_add(2) {
+            changed = false;
+            for &(src, dst) in copies.as_slice() {
+                let incoming = *states.get(src).ok_or_else(bad)?;
+                changed |= states.get_mut(dst).ok_or_else(bad)?.join(incoming);
+            }
+            if !changed { break; }
+        }
+        if changed {
+            states.fill(Origin::Unknown);
+        }
+    }
+    if orders.is_empty() && !sources.iter().any(|s| matches!(s, Origin::Known(_) | Origin::Reified(_))) {
+        return Ok(callbacks);
+    }
+
+    // VerifiedAirBody deliberately exposes immutable columns. Rebuild only
+    // bodies needing a projection, retaining the Stage A reference and asm tables.
+    let mut builder = guard(AirBodyBuilder::new(PortableTys::new()), output);
+    let b = &mut builder.0;
+    b.metadata = view.metadata;
+    b.flags = view.flags;
+    b.origins = view.origins;
+    b.lir.head = view.lir.head;
+    with alloc = output {
+        for &id in view.tys.list_words() {
+            b.tys.push_list(&[AirTy(id)]);
+        }
+        for (index, _) in (0u32..).zip(view.tys.words()) {
+            let ty = view.tys.get(AirTy(index)).ok_or_else(bad)?;
+            let copy = if let PortableTy::ConstValue { ty, bits } = ty {
+                b.tys.push_const(ty, view.tys.const_bits(bits).ok_or_else(bad)?)
+            } else {
+                b.tys.push(ty)
+            };
+            if copy.0 != index { return Err(bad()); }
+        }
+        b.refs.extend_from_slice(view.refs);
+        b.local_items.extend_from_slice(view.local_items);
+        b.data.extend_from_slice(view.data);
+        b.locals.extend_from_slice(view.locals);
+        b.places.extend_from_slice(view.places);
+        b.consts.extend_from_slice(view.consts);
+        b.callees.extend_from_slice(view.callees);
+        b.blocks.extend_from_slice(view.blocks);
+        b.statements.extend_from_slice(view.statements);
+        b.operands.extend_from_slice(view.operands);
+        b.asm_outputs.extend_from_slice(view.asm_outputs);
+        b.cases.extend_from_slice(view.cases);
+        b.loans.extend_from_slice(view.loans);
+        b.subsets.extend_from_slice(view.subsets);
+        b.lir.refs.extend_from_slice(view.lir.refs);
+        b.lir.asms.extend_from_slice(view.lir.asms);
+        b.lir.asm_pieces.extend_from_slice(view.lir.asm_pieces);
+        b.lir.asm_operands.extend_from_slice(view.lir.asm_operands);
+        b.lir.asm_text.extend_from_slice(view.lir.asm_text);
+    }
+    for place in b.places.as_mut_slice() {
+        if place.parent.is_some() || !pointer(place.ty) { continue; }
+        let callback = match sources.as_slice().get(place.local.index()).copied() {
+            Some(Origin::Known(row)) => Callback::Bound(row),
+            Some(Origin::Reified(ty)) => Callback::Reified(ty),
+            Some(Origin::Unknown | Origin::Unset) | None => continue,
+        };
+        // Multiple root places must agree with their single local declaration.
+        let local = b.locals.as_mut_slice().get_mut(place.local.index()).ok_or_else(bad)?;
+        if local.ty != place.ty {
+            place.ty = local.ty;
+            continue;
+        }
+        let ty = with alloc = output { b.tys.push(view.tys.get(place.ty).ok_or_else(bad)?) };
+        if ty.index() != air.ground_types.len() { return Err(bad()); }
+        callbacks.push_in((ty, callback));
+        let ground = *air.ground_types.get(place.ty.index()).ok_or_else(bad)?;
+        air.ground_types.push(ground);
+        place.ty = ty;
+        local.ty = ty;
+    }
+    for stmt in b.statements.as_mut_slice() {
+        if orders.is_empty() || stmt.span.hi != u32::MAX { continue; }
+        let index = usize::try_from(stmt.span.lo).map_err(|_| bad())?;
+        let (span, expected, order) = orders.get(index).ok_or_else(bad)?;
+        stmt.span.lo = span.start;
+        stmt.span.hi = span.end;
+        let (StmtKind::CallPoly { callee, args, .. } | StmtKind::TailCall { callee, args }
+            | StmtKind::Intrinsic { callee, args, .. }) = stmt.kind else { continue };
+        // Synthesized calls such as Provide::provide inherit the enclosing expression's span.
+        let target = air.callees.get(callee.index()).ok_or_else(bad)?;
+        let blaze_build::CalleeTarget::Direct(instance) = target else { continue };
+        if instance.item != *expected || args.range().len() != order.len() { continue; }
+        let source = view.operands.get(args.range()).ok_or_else(bad)?;
+        let formal = b.operands.as_mut_slice().get_mut(args.range()).ok_or_else(bad)?;
+        for (dest, &index) in formal.iter_mut().zip(order.iter()) {
+            *dest = *source.get(index).ok_or_else(bad)?;
+        }
+    }
+    let mut projected = LinearGuard::dismiss(builder).0.finish();
+    let result = projected.check();
+    core::mem::replace(&mut air.body, projected).drop_with(output);
+    result.map_err(BuildError::AirBody)?;
+    Ok(callbacks)
+}
+
 fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'n>,
@@ -2669,6 +2909,38 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             with alloc = alloc { args.push(ty); }
         }
         let mut subst = blaze_build::Subst { args: &args, ground: &mut ground, scratch: alloc };
+        // Multiple calls (especially macro expansions) can share a source
+        // range and a callee. Carry a dense plan index through AIR lowering
+        // and restore every affected statement's real span before scanning.
+        let mut orders = crate::guarded::OwnedVec::new_in(alloc);
+        let mut ranges = crate::guarded::OwnedVec::new_in(alloc);
+        super::borrows::visit_reordered_calls(r, body, view, done, Some, alloc, |call, _, key, plan| {
+            let bad = || CheckFail::Check {
+                owner: body.owner,
+                error: blaze_typeck::CheckError::Malformed(blaze_typeck::Malformed::Expr(call)),
+            };
+            if orders.is_empty() {
+                if view.expr_ranges.iter().chain(view.pat_ranges).any(|r| r.end == u32::MAX) {
+                    return Err(bad());
+                }
+                ranges.extend_from_slice_in(view.expr_ranges);
+            }
+            let range = ranges.as_mut_slice().get_mut(call.ix()).ok_or_else(bad)?;
+            let index = u32::try_from(orders.len()).map_err(|_| bad())?;
+            let receiver = usize::from(matches!(view.exprs.get(call.ix()), Some(blaze_typeck::Expr::MethodCall { .. })));
+            let mut order = crate::guarded::OwnedVec::new_in(alloc);
+            order.extend_in(0..receiver);
+            for &source in plan.param_to_source.iter() {
+                order.push_in(receiver.checked_add(source).ok_or_else(bad)?);
+            }
+            orders.push_in((*range, key, order));
+            *range = blaze_typeck::Range { start: index, end: u32::MAX };
+            Ok(())
+        }).map_err(EffectLowerError::Binding)?;
+        let view = blaze_typeck::BodyView {
+            expr_ranges: if orders.is_empty() { view.expr_ranges } else { ranges.as_slice() },
+            ..view
+        };
         let air = match closure {
             None => blaze_build::lower_checked_to_air(&view, done, &sig, &mut subst, &facts, output),
             Some(expr) => {
@@ -2679,7 +2951,9 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
                 blaze_build::lower_closure_to_air(&view, done, expr, which, &mut subst, &facts, output)
             }
         }?;
-        let air = Covariant::new(air, output);
+        let mut air = Covariant::new(air, output);
+        let bounds = if closure.is_none() { head.fn_ptr_effects.as_slice() } else { &[] };
+        let callbacks = project_effect_operands(&mut air, bounds, orders.as_slice(), alloc, output)?;
         let verified = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
         let view = verified.view();
         use blaze_typeck::typed_body::{Callee, StmtKind};
@@ -2708,7 +2982,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
                 with alloc = output { drops.push(((place, context), args)); }
             }
         }
-        Ok(EffectAir { air, ground, calls, drops })
+        Ok(EffectAir { air, ground, calls, drops, callbacks })
     })()
 }
 
@@ -3127,21 +3401,52 @@ fn effect_scratch_error<'a>(
     }); }
 }
 
-/// Runs the AIR effect solver for a body whose types checked
-/// clean, reporting any effect contract violation or malformed effect mark as a diagnostic.
+/// Check effect contracts for a cleanly typed body.
 ///
 /// Legacy unmarked bodies with no generic effect bounds to check skip AIR lowering.
-fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
+fn check_contracts<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     prepared: &Prepares<'n>,
     body: &Body<'n>,
     done: &blaze_typeck::Checked<'_>,
-    diagnostics: &mut Vec<BodyDiagnostic<'a>>,
+    verdict: &mut BodyVerdict<'a>,
     alloc: Alloc<'a>,
 ) {
+    let diagnostics = &mut verdict.diagnostics;
     r.with_callee_facts(|r| {
-        with alloc = alloc { run_effect_check_inner(r, prepared, body, done, diagnostics); }
+        with alloc = alloc { run_effect_check_inner(r, prepared, body, done, diagnostics, &mut verdict.effect_witnesses); }
     });
+}
+
+/// Read written rows in checked ordinal order. Executable projection can renumber
+/// expressions, so only the source ID may address ZIR.
+fn collect_closure_rows<'n, S: NamesSource<'n>>(
+    names: S,
+    body: &Body<'n>,
+    done: &blaze_typeck::Checked<'_>,
+    rows: &mut OrderMap<EffectInst, blaze_effects::ItemRow>,
+) -> Result<(), Why> using alloc: Alloc<'_> {
+    use blaze_zir::body::form::{Closure, Expr};
+    if done.closures.is_empty() {
+        return Ok(());
+    }
+    let view = body.lowered.view();
+    let typed = body.typeck.view(blaze_typeck::PTys::EMPTY);
+    let edition = super::heads::effect_edition(names.crate_of(body.module).and_then(|id| names.blaze_edition(id)));
+    for (ordinal, &expr) in done.closures.column::<0>().iter().enumerate() {
+        let source = typed.source_expr(expr);
+        let Expr::Closure { row } = view.expr(source)? else {
+            return Err(Why::Unsupported("closure without a ZIR closure row", view.site(view.expr_range(source)?)?));
+        };
+        if let Some(index) = Closure::decode(view.row(row)?)?.effects {
+            let ordinal = u32::try_from(ordinal)
+                .map_err(|_| Why::Unsupported("closure ordinal out of range", blaze_surface::Range::new(0, 0)))?;
+            let mut marks = blaze_effects::MarksReader::for_edition(edition);
+            super::heads::read_effect_row(&view, view.effect_row(index)?, &mut marks)?;
+            rows.insert(EffectInst::closure(body.owner, ordinal), marks.finish());
+        }
+    }
+    Ok(())
 }
 
 fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
@@ -3150,6 +3455,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     body: &Body<'n>,
     done: &blaze_typeck::Checked<'_>,
     diagnostics: &mut Vec<BodyDiagnostic<'a>>,
+    witnesses: &mut Vec<EffectWitness<'a>>,
 ) using alloc: Alloc<'a> {
     let Some(owner_head) = r.store.fns.get(&body.owner) else {
         return;
@@ -3165,16 +3471,34 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
         .callees
         .column::<1>()
         .iter()
-        .any(|k| r.store.fns.get(k).is_some_and(|f| !f.effect_type_params.is_empty()));
+        .any(|k| r.store.fns.get(k).is_some_and(|f| !f.effect_type_params.is_empty() || !f.fn_ptr_effects.is_empty()));
     let all_trusted = matches!(
         declared,
         blaze_effects::ItemRow::Trusted { bound, trusted } if bound.union(trusted).contains(blaze_effects::EffectSet::HOST_ALL)
     );
-    if (declared == blaze_effects::ItemRow::Unmarked || all_trusted) && !has_owner_param_bounds && !has_any_bounded_callee {
+    let mut closure_rows = Covariant::new(OrderMap::new(), alloc);
+    if let Err(error) = collect_closure_rows(r.names, body, done, &mut closure_rows) {
+        diagnostics.push(BodyDiagnostic {
+            code: EFFECT_CODE,
+            text: format_covariant(alloc, format_args!("could not read closure effect row: {error:?}")),
+            start: 0,
+            end: 0,
+            notes: Covariant::new(Vec::new(), alloc),
+        });
+        return;
+    }
+    if (declared == blaze_effects::ItemRow::Unmarked || all_trusted)
+        && !has_owner_param_bounds && !has_any_bounded_callee && closure_rows.is_empty()
+    {
         return;
     }
 
-    let root_inst = EffectInst::item(body.owner);
+    // Check each written contract even if its closure is never invoked. Only
+    // this owner's rows are roots. Foreign rows added during solving are callees.
+    let mut closure_roots = 0..closure_rows.len();
+    let owner_inst = EffectInst::item(body.owner);
+    let mut root_inst = owner_inst;
+    let mut root_row = owner_head.effects;
     let crates = EffectCrates::of(r);
     let unsafe_cell = r.index.lang("unsafe_cell").map(checker_of);
     let owned_box = r.index.lang("owned_box").map(checker_of);
@@ -3188,7 +3512,6 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     ];
     let mut solver = Covariant::new(blaze_effects::Solver::new(), alloc);
     let mut last_need: Option<EffectNeed> = None;
-    let mut root_body: Option<EffectAir<'a>> = None;
     let mut cached_bodies = Covariant::new(Map::new(), alloc);
     let mut failed_heads = Covariant::new(Set::new(), alloc);
     let mut failed_adts = Covariant::new(Set::new(), alloc);
@@ -3205,10 +3528,11 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             let Some(head) = r.store.fns.get(&body.owner) else {
                 return;
             };
-            let owner_summary = FnEffectSummary {
-                declared: head.effects,
+            let root_summary = FnEffectSummary {
+                declared: root_row,
                 param_effects: &head.effect_type_params,
-                inputs: &head.inputs,
+                pointer_bounds: if root_inst == owner_inst { &head.fn_ptr_effects } else { &[] },
+                inputs: if root_inst == owner_inst { &head.inputs } else { &[] },
                 input_tys: r.store.tys.view(),
             };
             let provider = ProjectEffectProvider {
@@ -3230,13 +3554,13 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             };
             let mut bodies = ProjectEffectBodies {
                 root_inst,
-                root_body: root_body.as_ref(),
+                closure_rows: &closure_rows,
                 cached: &cached_bodies,
                 failed_bodies: &failed_bodies,
                 store: &r.store,
             };
             check_body_effects_with_solver(
-                &mut solver, body.owner, done.callees.column::<1>(), owner_summary,
+                &mut solver, root_inst, done.callees.column::<1>(), root_summary,
                 owner_blaze_edition, &provider, &mut bodies,
             )
         };
@@ -3254,19 +3578,53 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             last_need = Some(*need);
         }
         match outcome {
-            EffectCheckOutcome::Clean => return,
+            EffectCheckOutcome::Clean => {
+                let Some(index) = closure_roots.next() else { return };
+                let Some((&inst, &row)) = closure_rows.get_index(index) else {
+                    diagnostics.push(BodyDiagnostic {
+                        code: EFFECT_CODE,
+                        text: Covariant::new(String::from_str("missing closure contract"), alloc),
+                        start: 0,
+                        end: 0,
+                        notes: Covariant::new(Vec::new(), alloc),
+                    });
+                    return;
+                };
+                root_inst = inst;
+                root_row = row;
+                last_need = None;
+            }
             EffectCheckOutcome::Malformed(err) => {
+                let mut at = blaze_surface::Range::new(0, 0);
+                let text = if err == blaze_effects::MarkError::CapabilityEffectInRow {
+                    let span = r.store.fns.get(&body.owner)
+                        .map(|head| super::heads::capability_effect_span(r.names, head)).transpose();
+                    match span {
+                        Ok(range) => {
+                            if let Some(site) = range.flatten() {
+                                at = site;
+                            }
+                            Covariant::new(String::from_str(CAPABILITY_IN_ROW), alloc)
+                        }
+                        Err(error) => format_covariant(alloc, format_args!("{CAPABILITY_IN_ROW} (signature error: {error:?})")),
+                    }
+                } else {
+                    format_covariant(alloc, format_args!("malformed effect attribute: {err}"))
+                };
                 diagnostics.push(BodyDiagnostic {
                     code: EFFECT_CODE,
-                    text: format_covariant(alloc, format_args!("malformed effect attribute: {err}")),
-                    start: 0,
-                    end: 0,
+                    text,
+                    start: at.start,
+                    end: at.end,
                     notes: Covariant::new(Vec::new(), alloc),
                 });
                 return;
             }
             EffectCheckOutcome::Violations(findings) => {
                 for f in findings.into_items() {
+                    if let Some(steps) = f.chain {
+                        witnesses.push(EffectWitness { word: f.word, steps });
+                    }
                     diagnostics.push(BodyDiagnostic {
                         code: EFFECT_CODE,
                         text: f.message,
@@ -3306,11 +3664,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 }
             }
             EffectCheckOutcome::Need(EffectNeed::ResolveCall { caller, callee, args, is_method }) => {
-                let caller_air = if caller == root_inst {
-                    root_body.as_ref()
-                } else {
-                    cached_bodies.get().0.get(&caller.unspecialized())
-                };
+                let caller_air = cached_bodies.get().0.get(&caller.unspecialized());
                 let Some(entry) = with_effect_scratch(r, diagnostics, alloc, |r, scratch| {
                     let mut subst = Covariant::new(Vec::new(), scratch);
                     if let Some(caller_args) = caller.type_args() {
@@ -3368,9 +3722,19 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             }
             EffectCheckOutcome::Need(EffectNeed::Body(inst)) => {
                 let body_key = inst.unspecialized();
-                if body_key == root_inst {
+                if body_key == owner_inst {
                     match lower_effect_ir(r, body, done, None, alloc) {
-                        Ok(ir) => root_body = Some(ir),
+                        Ok(ir) => { cached_bodies.insert(body_key, ir); }
+                        Err(EffectLowerError::Binding(err)) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: format_covariant(alloc, format_args!("effect argument binding failed: {err}")),
+                                start: 0,
+                                end: 0,
+                                notes: Covariant::new(Vec::new(), alloc),
+                            });
+                            return;
+                        }
                         Err(EffectLowerError::Lower(err)) => {
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
@@ -3403,6 +3767,16 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     match closure_expr.map(|expr| lower_effect_ir(r, body, done, Some(expr), alloc)) {
                         Some(Ok(ir)) => {
                             with alloc = alloc { cached_bodies.insert(body_key, ir); }
+                        }
+                        Some(Err(EffectLowerError::Binding(err))) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: format_covariant(alloc, format_args!("effect argument binding failed: {err}")),
+                                start: 0,
+                                end: 0,
+                                notes: Covariant::new(Vec::new(), alloc),
+                            });
+                            return;
                         }
                         Some(Err(EffectLowerError::Lower(err))) => {
                             diagnostics.push(BodyDiagnostic {
@@ -3466,6 +3840,8 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                         if !callee_done.diags.is_empty() {
                             return Err(EffectBodyRefusal::Unavailable("callee typeck produced diagnostics"));
                         }
+                        collect_closure_rows(r.names, &callee_body, &callee_done, &mut closure_rows)
+                            .map_err(EffectBodyRefusal::Spell)?;
                         let closure_expr = match body_key {
                             EffectInst::Item { .. } => None,
                             EffectInst::Closure { ordinal, .. } => {

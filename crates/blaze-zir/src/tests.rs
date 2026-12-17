@@ -1,4 +1,11 @@
-use super::*;
+use super::{
+    Alloc, Bodies, Edition, Extensions, HeaderError, ItemIdx, ItemKind, ItemMetadata, NONE,
+    OutlineScratch, ParseError, RangeU32, RenderedItems, ReprMetadata, SyntaxKind,
+    VerificationEnabled, ZirFile, ZirFlatView, ZirInst, ZirRecord, ZirRecordError, ZirSlab,
+    ZirTag, ZirView, blaze_flags, body, body_paths, detect_verification_enabled, file_items,
+    fingerprint, impl_header, inst_flags, item_flags, lower, lower_file, nested, outline, record,
+    repr_flags, word_kind,
+};
 use crate::scratch::guard;
 
 #[test]
@@ -1931,12 +1938,169 @@ fn record_type_omission_and_multi_spread_lower_to_zir() -> Result<(), std::strin
     Ok(())
 }
 
+mod effects {
+    use super::{Extensions, TestCfg, test_error};
+    use crate::body::{
+        Closure, DiagKind, Edition, EffectEntryKind, EffectRowRef, Expr, NoModule, Param, TypeRef,
+        ZirBodyView, head, lower_body_with_extensions, lower_signature_with_extensions,
+    };
+    use std::string::String;
+
+    fn check_row(view: ZirBodyView<'_>, row: EffectRowRef, syntax: &str, names: &[&str]) -> Result<(), String> {
+        assert_eq!(row.is_slash, syntax.starts_with('/'));
+        assert_eq!(row.is_var, syntax == "/ e");
+        let entries = view.rows(row.entries).map_err(test_error)?;
+        assert_eq!(entries.len(), names.len(), "{syntax}");
+        for (&node, &name) in entries.iter().zip(names) {
+            let entry = view.effect_entry(node).map_err(test_error)?;
+            assert_eq!(view.name_text(entry.name).map_err(test_error)?, name);
+            let kind = if name == "e" || name == "net" && syntax.ends_with("..net}") {
+                EffectEntryKind::RowVar
+            } else {
+                EffectEntryKind::Concrete
+            };
+            assert_eq!(entry.kind, kind);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn function_pointer_and_closure_keep_effect_syntax_and_entries() -> Result<(), String> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cases: &[(&str, &[&str])] = &[
+            ("/ {}", &[]),
+            ("/ {diverge, state, suspend}", &["diverge", "state", "suspend"]),
+            ("/ e", &["e"]),
+            ("/ {diverge, ..e}", &["diverge", "e"]),
+            ("/ {diverge, ..net}", &["diverge", "net"]),
+            ("/ {panic, block, diverge, state, suspend, device, convergent}",
+                &["panic", "block", "diverge", "state", "suspend", "device", "convergent"]),
+            ("! {Alloc, Fs}", &["Alloc", "Fs"]),
+        ];
+        for &(syntax, names) in cases {
+            let src = std::format!("fn f(cb: fn() {syntax}) {syntax} {{ || -> i32 {syntax} {{ 1 }} }}");
+            let sig = lower_signature_with_extensions(
+                &src, Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, alloc,
+            ).map_err(test_error)?;
+            let view = sig.view();
+            assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
+            check_row(view, view.fn_effect_row().map_err(test_error)?.ok_or("function row")?, syntax, names)?;
+            let &[param] = view.rows(view.list(head::PARAMS)).map_err(test_error)? else { return Err(src.clone()) };
+            let ty = Param::decode(param).map_err(test_error)?.ty.ok_or("parameter type")?;
+            let TypeRef::FnPtr { effects: Some(id), .. } = view.ty(ty).map_err(test_error)? else {
+                return Err(std::format!("missing fn pointer row in {src}"));
+            };
+            check_row(view, view.effect_row(id).map_err(test_error)?, syntax, names)?;
+
+            let body = lower_body_with_extensions(
+                &src, Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, &mut NoModule, alloc,
+            ).map_err(test_error)?;
+            let view = body.view();
+            assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
+            let (root, _) = view.body().ok_or("function body")?;
+            let Expr::Block { tail: Some(tail), .. } = view.expr(root).map_err(test_error)? else {
+                return Err("expected tail expression".into());
+            };
+            let Expr::Closure { row } = view.expr(tail).map_err(test_error)? else {
+                return Err("expected closure".into());
+            };
+            let closure = Closure::decode(view.row(row).map_err(test_error)?).map_err(test_error)?;
+            let row = view.effect_row(closure.effects.ok_or("closure row")?).map_err(test_error)?;
+            check_row(view, row, syntax, names)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_slash_rows_diagnose_only_concrete_capabilities() -> Result<(), String> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = Extensions::ALL_BLAZE;
+        let src = "fn f(cb: fn() / {r#AlLoC, allocate}) { || -> i32 / {fS, ..net} { 1 } }";
+        let sig = lower_signature_with_extensions(src, Edition::E2024, ext, &mut TestCfg, alloc)
+            .map_err(test_error)?;
+        let body = lower_body_with_extensions(src, Edition::E2024, ext, &mut TestCfg, &mut NoModule, alloc)
+            .map_err(test_error)?;
+        for (view, word) in [(sig.view(), "r#AlLoC"), (body.view(), "fS")] {
+            let mut diags = view.diags();
+            let diag = diags.next().ok_or("missing nested capability diagnostic")?.map_err(test_error)?;
+            assert_eq!(diag.kind, DiagKind::CapabilityInEffectRow);
+            assert_eq!(view.text_at(diag.range).map_err(test_error)?, word);
+            assert!(diags.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn marked_slash_only_enables_its_own_effect_row() -> Result<(), String> {
+        use crate::body::{self, ItemWords, lower_body_words_expanding, lower_signature_words};
+        use blaze_own::Alloc;
+
+        struct NoCalls;
+        impl body::Expand for NoCalls {
+            fn expand_body<'out>(
+                &mut self, _: body::BodyCall<'_>, _: &mut dyn body::Cfg, _: &mut body::BodyOut<'out>,
+            ) -> body::Expansion using alloc: Alloc<'out> {
+                body::Expansion::Unsupported
+            }
+        }
+
+        let src = "fn f(cb: fn() / {fs}) / {net} { || -> i32 / {alloc} { 1 } }";
+        let alloc = blaze_own::testing::heap().alloc();
+        let pe = crate::parser_edition(Edition::E2024);
+        let lexed = parser::LexedStr::new(pe, src);
+        let mut input = lexed.to_input(pe);
+        let (_, ranges) = with alloc = alloc { body::input_columns(&lexed, pe) };
+        let (start, _) = ranges.iter().enumerate().filter(|(_, range)| range.get(src) == Some("/"))
+            .nth(1).ok_or("missing marked slash")?;
+        input.mark_extensions(start, Extensions::ALL_BLAZE);
+        let item = ItemWords { words: input.words(), ranges: &ranges };
+        let sig = lower_signature_words(src, item, Edition::E2024, &mut TestCfg, alloc).map_err(test_error)?;
+        let body = lower_body_words_expanding(
+            src, item, Edition::E2024, &mut TestCfg, &mut NoModule, &mut NoCalls, alloc,
+        ).map_err(test_error)?;
+        for (view, word) in [(sig.view(), "net"), (body.view(), "alloc")] {
+            let mut diags = view.diags();
+            let diag = diags.next().ok_or("missing marked capability diagnostic")?.map_err(test_error)?;
+            assert_eq!(diag.kind, DiagKind::CapabilityInEffectRow);
+            assert_eq!(view.text_at(diag.range).map_err(test_error)?, word);
+            assert!(diags.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slash_capability_diagnostics_preserve_entries_and_exact_word_spans() -> Result<(), String> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let syntax = "/ {alloc, fs, net, Alloc, Fs, Net, r#AlLoC, panic, ..e}";
+        let src = std::format!("fn f() {syntax} {{}}");
+        let refused = ["alloc", "fs", "net", "Alloc", "Fs", "Net", "r#AlLoC"];
+        for ext in [Extensions::NONE, Extensions::BLAZE_2027] {
+            let sig = lower_signature_with_extensions(&src, Edition::E2024, ext, &mut TestCfg, alloc)
+                .map_err(test_error)?;
+            let view = sig.view();
+            let row = view.fn_effect_row().map_err(test_error)?.ok_or("function row")?;
+            check_row(view, row, syntax, &["alloc", "fs", "net", "Alloc", "Fs", "Net", "r#AlLoC", "panic", "e"])?;
+            let mut diags = view.diags();
+            if ext == Extensions::BLAZE_2027 {
+                for word in refused {
+                    let diag = diags.next().ok_or("missing capability diagnostic")?.map_err(test_error)?;
+                    assert_eq!(diag.kind, DiagKind::CapabilityInEffectRow);
+                    assert_eq!(view.text_at(diag.range).map_err(test_error)?, word);
+                    assert_eq!(crate::wide(diag.range.raw().start), src.find(word).ok_or(word)?);
+                }
+            }
+            assert!(diags.next().is_none());
+        }
+        Ok(())
+    }
+}
+
 mod pipe {
-    use super::{TestCfg, test_error};
+    use super::{Extensions, TestCfg, test_error};
     use std::string::String;
     use crate::body::{
-        DiagKind, Edition, Expr, ExprId, MatchSource, MethodCall, NoModule, Stmt, StmtId,
-        ZirBodyView, lower_body,
+        DiagKind, Edition, Expr, ExprId, List, MatchSource, MethodCall, NoModule, Stmt, StmtId,
+        ZirBodyView, lower_body, lower_body_with_extensions,
     };
 
     fn tail(view: ZirBodyView<'_>) -> Result<ExprId, String> {
@@ -1973,6 +2137,100 @@ mod pipe {
         let ids = view.ids(args).map_err(test_error)?;
         assert!(callee.0 < id.0 && ids.iter().all(|&arg| arg < id.0));
         Ok(ids)
+    }
+
+    fn check_args<'a>(
+        view: ZirBodyView<'a>, args: List, values: &[&str], labels: &[(u32, &str, &str)],
+    ) -> Result<&'a [u32], String> {
+        let ids = view.ids(args).map_err(test_error)?;
+        assert_eq!(ids.len(), values.len(), "{}", view.item());
+        let list = view.call_arg_labels(args);
+        let rows = view.rows(list).map_err(test_error)?;
+        assert_eq!(rows.len(), labels.len());
+        assert_eq!(view.has_named_args(args), !labels.is_empty());
+        assert_eq!(view.call_arg_labels(List { start: args.start, len: 0 }), List::EMPTY);
+        for ((index, &id), &value) in (0..args.len).zip(ids).zip(values) {
+            assert_eq!(text(view, ExprId(id))?, value);
+            let at = view.call_arg_label_at(args, index).map_err(test_error)?;
+            assert_eq!(at.is_some(), labels.iter().any(|label| label.0 == index));
+        }
+        for (i, (&node, &(index, name, field))) in rows.iter().zip(labels).enumerate() {
+            let label = view.call_arg_label(node).map_err(test_error)?;
+            assert_eq!(label.arg_index, index);
+            assert_eq!(view.call_arg_label_at(args, index).map_err(test_error)?, Some(label));
+            assert_eq!(view.name_text(label.name).map_err(test_error)?, name);
+            let spelling = view.name_range(label.name).map_err(test_error)?;
+            let range = view.row_range(list.start + u32::try_from(i).map_err(test_error)?).map_err(test_error)?;
+            assert_eq!(view.text_at(spelling).map_err(test_error)?, name);
+            assert_eq!(view.text_at(range).map_err(test_error)?, field);
+            assert_eq!(spelling.raw().start, range.raw().start);
+        }
+        assert_eq!(view.call_arg_label_at(args, args.len).map_err(test_error)?, None);
+        Ok(ids)
+    }
+
+    #[test]
+    fn named_arguments_keep_values_and_source_ranges_through_pipes() -> Result<(), String> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let offset = (0, "offset", "offset: 1");
+        let len = (1, "len", "len: 2");
+        let cases: &[(&str, &[&str], &[(u32, &str, &str)])] = &[
+            ("fn p() { foo(offset: 1, len: 2) }", &["1", "2"], &[offset, len]),
+            ("fn p() { foo(buf, offset: 1, len: 2) }", &["buf", "1", "2"],
+                &[(1, "offset", "offset: 1"), (2, "len", "len: 2")]),
+            ("fn p() { obj.read(buf, offset: x, len: y) }", &["buf", "x", "y"],
+                &[(1, "offset", "offset: x"), (2, "len", "len: y")]),
+            ("fn p() { x |> foo(offset: _, len: 2) }", &["x", "2"], &[(0, "offset", "offset: _"), len]),
+            ("fn p() { x |> foo(len: 2) }", &["x", "2"], &[len]),
+            ("fn p() { foo(buf, #[cfg(false)] offset: 1, len: 2) }", &["buf", "2"], &[len]),
+            ("fn p() { foo(#[cfg(false)] offset: 1) }", &[], &[]),
+            ("fn p() { foo(buf) }", &["buf"], &[]),
+        ];
+        for &(src, values, labels) in cases {
+            let body = lower_body_with_extensions(
+                src, Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, &mut NoModule, alloc,
+            ).map_err(test_error)?;
+            let view = body.view();
+            let expr = view.expr(clean_tail(view)?).map_err(test_error)?;
+            let args = if src.contains("obj.read") {
+                let Expr::MethodCall { row, .. } = expr else { return Err(src.into()) };
+                let method = MethodCall::decode(view.row(row).map_err(test_error)?).map_err(test_error)?;
+                assert_eq!(text(view, method.receiver)?, "obj");
+                assert_eq!(view.name_text(method.name).map_err(test_error)?, "read");
+                method.args
+            } else {
+                let Expr::Call { callee, args } = expr else { return Err(src.into()) };
+                assert_eq!(text(view, callee)?, "foo");
+                args
+            };
+            check_args(view, args, values, labels)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_named_arguments_have_independent_label_lists() -> Result<(), String> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn p() { f(a: g(b: 1)) }";
+        let body = lower_body_with_extensions(
+            src, Edition::E2024, Extensions::BLAZE_2027, &mut TestCfg, &mut NoModule, alloc,
+        ).map_err(test_error)?;
+        let view = body.view();
+        let Expr::Call { args, .. } = view.expr(clean_tail(view)?).map_err(test_error)? else { return Err(src.into()) };
+        let &[inner] = check_args(view, args, &["g(b: 1)"], &[(0, "a", "a: g(b: 1)")])? else { return Err(src.into()) };
+        let Expr::Call { args, .. } = view.expr(ExprId(inner)).map_err(test_error)? else { return Err(src.into()) };
+        check_args(view, args, &["1"], &[(0, "b", "b: 1")])?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_named_argument_value_reports_syntax_error() -> Result<(), String> {
+        let body = lower_body_with_extensions(
+            "fn p() { foo(offset:) }", Edition::E2024, Extensions::BLAZE_2027,
+            &mut TestCfg, &mut NoModule, blaze_own::testing::heap().alloc(),
+        ).map_err(test_error)?;
+        assert!(body.view().diags().any(|d| matches!(d, Ok(d) if d.kind == DiagKind::Syntax)));
+        Ok(())
     }
 
     #[test]

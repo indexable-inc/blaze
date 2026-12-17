@@ -66,6 +66,25 @@ pub mod lazy;
 pub use lazy::{IntoWorldBridge, WorldBridge, WorldImage};
 pub mod walk_report;
 
+/// Checked records retain resolved callees but not the extras binding plans.
+/// blaze-build currently passes operands in evaluation order. Require an identity
+/// permutation here, including on replay, until it can permute evaluated values.
+pub(super) fn require_source_order(store: &Store<'_>, body: &Body<'_>, checked: &Checked<'_>) -> Result<(), CheckFail> {
+    super::check::visit_labels(body, |call, input, spec, at| {
+        let index = checked.callees.column::<0>().binary_search(&call)
+            .map_err(|_| Why::Unsupported("missing executable call target", at))?;
+        let &key = checked.callees.column::<1>().get(index)
+            .ok_or(Why::Unsupported("missing executable call target", at))?;
+        let param = store.fns.get(&key)
+            .and_then(|head| head.input_names.as_slice().get(input))
+            .ok_or(Why::Unsupported("missing executable call parameter metadata", at))?;
+        if *param != spec.label {
+            return Err(Why::Unsupported("execution of reordered named arguments", at));
+        }
+        Ok(())
+    })
+}
+
 /// Publish the lowered nodes and their checked columns together. Keep the source
 /// lowering for diagnostics and literal lookup, keyed by the original IDs.
 pub(super) fn publish_exec(

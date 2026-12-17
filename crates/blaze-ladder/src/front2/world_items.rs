@@ -804,6 +804,11 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn fn_sig(&self, _: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
         self.again(|| self.fn_sig_once(item))
     }
+    // Reads::fn_facts resolves fn_sig first, including lazy imports. Constructors
+    // have a signature but no source parameter column.
+    fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(self.store.fns.get(&item).map(|head| head.input_names.as_slice()))
+    }
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
         self.again(|| self.predicates_once(item))
     }

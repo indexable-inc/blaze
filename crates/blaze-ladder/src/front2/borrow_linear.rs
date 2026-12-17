@@ -81,7 +81,7 @@ struct Node {
 }
 
 /// The answers the check reads, for one body.
-struct Summaries<'a> {
+pub(super) struct Summaries<'a> {
     nodes: Covariant<'a, Vec<Node>>,
     /// `(key, node)`, sorted by key.
     index: Covariant<'a, Vec<(tc::ItemKey, u32)>>,
@@ -146,6 +146,7 @@ impl<'a> Summaries<'a> {
 /// multi-impl and structural composite `DropWith<C>` patterns cleanly.
 struct LinearView<'a, 's> {
     s: &'a Summaries<'a>,
+    regions: Option<super::CallRegions<'a>>,
     using_params: &'a [tc::UsingParam],
     store_tys: tc::PTys<'s>,
     resolution: RefCell<Option<blaze_mem::Frame>>,
@@ -488,6 +489,7 @@ impl LinearFacts for LinearView<'_, '_> {
     }
 
     fn callee(&self, callee: tc::ItemKey) -> Callee {
+        let callee = self.regions.map_or(callee, |regions| regions.original(callee));
         match self.s.callees.binary_search_by_key(&callee, |&(k, _)| k) {
             Ok(i) => self.s.callees.as_slice().get(i).map_or(Callee::Plain, |row| row.1),
             Err(_) => Callee::Plain,
@@ -656,14 +658,14 @@ fn holds_digest(h: &mut StableHasher, x: Holds) {
 /// expression and pattern types, made and summarised. `Err`: a fact not read (the body is not
 /// checked). `Ok(None)`: the body names no marked type at all (its reads filed). The check's
 /// place rows add theirs later ([`check_body`], `Prepared::cover`).
-fn summaries<'n, 'a, S: NamesSource<'n>>(
+pub(super) fn summaries<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'n>,
     done: &tc::Checked<'_>,
     facts: &BorrowFacts<'_>,
     langs: BorrowLangs,
     reads: &mut Covariant<'a, Vec<Read>>,
-) -> Result<Option<Gather<'a>>, FactUnread> using alloc: Alloc<'a> {
+) -> Result<Option<Summaries<'a>>, FactUnread> using alloc: Alloc<'a> {
     let owner_head = r.store.fns.get(&body.owner);
     let owner_consumes = owner_head.is_some_and(|f| f.qualifiers.consumes());
     let owner_linear_params = owner_head.map_or(0, |f| f.linear_type_params);
@@ -845,7 +847,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         }
     }
     g.s.callees.sort_unstable_by_key(|&(k, _)| k);
-    Ok(Some(g))
+    Ok(Some(g.s))
 }
 
 /// One body's gathering: the ADTs reached so far (in owned positions), each made once and
@@ -1395,68 +1397,36 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
 /// caller files that refusal next) or the body names no marked type. `show` (the borrow
 /// check's `check_borrows_shown`): each flow's rows and their bits per statement, as the pass
 /// saw them (linear.rs `Pass::show_rows`).
-#[expect(clippy::too_many_arguments, reason = "the records, the body and its types, the gathered facts and lang items, the three outputs and the allocator")]
+#[expect(clippy::too_many_arguments, reason = "the records, bound body, summaries, resolution frame, outputs and allocator")]
 pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
-    r: &mut Records<'_, 'n, S>,
-    body: &Body<'n>,
+    r: &Records<'_, 'n, S>,
+    view: &tc::BodyView<'_>,
     done: &tc::Checked<'_>,
-    facts: &BorrowFacts<'a>,
-    langs: BorrowLangs,
-    reads: &mut Covariant<'a, Vec<Read>>,
+    lowering: super::ReadBy<'_, '_>,
+    s: Summaries<'a>,
+    resolution: &mut Option<blaze_mem::Frame>,
     verdict: &mut BorrowVerdict<'a>,
     show: Option<&mut (dyn core::fmt::Write + '_)>,
     alloc: Alloc<'a>,
 ) {
-    if !facts.unknown().is_empty() || facts.unread().is_some() {
-        return;
-    }
-    let gathered = with alloc = alloc {
-        summaries(r, body, done, facts, langs, reads)
-    };
-    let s = match gathered {
-        Ok(Some(g)) => g.s,
-        Ok(None) => return,
-        Err(why) => {
-            if verdict.refused.is_none() {
-                verdict.refused = Some(BorrowRefused::FactUnread(why));
-            }
-            return;
-        }
-    };
     let mut show = show;
     if let Some(w) = show.as_deref_mut() {
         // The dump is a view; a failed write loses only the view, never a finding.
         let _ = show_marked(w, r, &s, alloc);
     }
-    let reader = r.store.regions.reader(alloc);
-    // The owner's flow again, then each closure naming a marked value as its own flow (linear.rs
-    // rule 8), and each nested async block naming one; an `async` closure's body is flagged
-    // by kind (`LinearKind::InAsyncBlock`).
-    // `borrows_of` checks each nested body's borrows in this same verdict, so the lowering lays
-    // their values instead of refusing the body (`Form::Closure { why: BodiesUnchecked }`: 1,031
-    // bodies of check-13, and the one `Form::AsyncBlock`).
-    let lowering = super::super::borrows_nested::NestedFacts::new(facts.read_by(&reader, r.store.tys.view()));
-    let tys = match body.tys.view(&r.store.tys) {
-        Ok(t) => t,
-        Err(e) => {
-            if verdict.refused.is_none() {
-                verdict.refused = Some(BorrowRefused::TypeTable(e));
-            }
-            return;
-        }
-    };
-    let view = body.typeck.view(tys);
     let linear_view = LinearView {
         s: &s,
-        using_params: r.store.fns.get(&body.owner).map(|f| f.using_params.as_slice()).unwrap_or(&[]),
+        regions: Some(lowering.regions),
+        using_params: r.store.fns.get(&view.owner).map(|f| f.using_params.as_slice()).unwrap_or(&[]),
         store_tys: r.store.tys.view(),
-        resolution: RefCell::new(r.store.round_scratch.take()),
+        resolution: RefCell::new(resolution.take()),
     };
-    let outcome = check_linear(&view, done, &lowering, &linear_view, show, alloc);
-    r.store.round_scratch = linear_view.resolution.into_inner();
+    let nested = super::super::borrows_nested::NestedFacts::new(lowering);
+    let outcome = check_linear(view, done, &nested, &linear_view, show, alloc);
+    *resolution = linear_view.resolution.into_inner();
     if let Some(what) = s.scratch_error.get() {
         if verdict.refused.is_none() {
-            verdict.refused = Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: body.owner, what }));
+            verdict.refused = Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: view.owner, what }));
         }
         return;
     }
@@ -1471,7 +1441,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             }
             None
         }
-        Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(refusal)),
+        Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(lowering.regions.original_refusal(refusal))),
         // An ADT asked past what was gathered, or reached only behind a reference and not made
         // (`summaries` refuses an owned one before the check), named by its path and where it
         // was met.
@@ -1481,7 +1451,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             Some(BorrowRefused::LinearUngathered { adt, path, at })
         }
         Err(NotChecked::Bound { what, limit }) => Some(BorrowRefused::Bound(blaze_flow::Bound::Passes { what, limit })),
-        Err(NotChecked::Untyped(_)) => Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: body.owner, what: "a place row the linearity check reads, with no type" })),
+        Err(NotChecked::Untyped(_)) => Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: view.owner, what: "a place row the linearity check reads, with no type" })),
     };
     if verdict.refused.is_none() {
         verdict.refused = refused;
@@ -1560,7 +1530,7 @@ mod tests {
             );
         }
         assert_eq!(!needs.0.is_empty(), direct);
-        let view = LinearView { s: &s, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
         let candidate = DropWithCandidate {
             local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
             initialized: true, borrow: BorrowState::Unborrowed,
@@ -1637,7 +1607,7 @@ mod tests {
                 s.nodes.push(Node { key, adt, variants: Some((start, variants)), inert: false });
             }
         }
-        let view = LinearView { s: &s, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
         let candidates = [DropWithCandidate {
             local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
             initialized: true, borrow: BorrowState::Unborrowed,
@@ -1687,7 +1657,7 @@ mod tests {
         ];
         let lists = [token, tc::PTy(8)];
         let tys = tc::PTys::flat(&nodes, &lists);
-        let view = LinearView { s: &s, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
         let mut stack = guard(Vec::new(), alloc);
         let mut keys = guard(Vec::new(), alloc);
         for i in 2..=10 {
@@ -1723,7 +1693,7 @@ mod tests {
         ];
         let args = [tc::PTy(0); 65];
         let tys = tc::PTys::flat(&nodes, &args);
-        let view = LinearView { s: &s, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
         assert!(!view.ty_holds_linear(tys, tc::PTy(0), 16));
         assert!(view.ty_holds_linear(tys, tc::PTy(0), 17));
         for i in 1..=5 {
