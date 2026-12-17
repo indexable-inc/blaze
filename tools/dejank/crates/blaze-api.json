@@ -64,6 +64,7 @@
     "H217 aligned the canonical request size cap with RPC stdin and tightened decoded text validation. No Stage-0 traps, local enum wildcards, process handling or stream readers were found.",
     "H244 static review found no signature mismatches in allocator, data, JSON or TAB calls or in blaze-cli consumers. The Stage-0 sweep required no source changes.",
     "H267 verified deterministic JSON and TAB encoding, ordered argument lists and local decoding state. No unordered output, persistent mutations or targeted Stage-0 traps found.",
-    "H302 capped initial allocations, checked decimal formatting and removed panic paths in JSON and TAB codecs."
+    "H302 capped initial allocations, checked decimal formatting and removed panic paths in JSON and TAB codecs.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
   ]
 }

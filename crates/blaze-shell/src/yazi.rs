@@ -369,7 +369,7 @@ fn load_rich_preview(path: &Path, name: &str, size: u64) -> YaziPreview {
     };
     let limit = usize::try_from(size).unwrap_or(usize::MAX).min(MAX_PREVIEW_BYTES);
     let mut buf = Vec::with_capacity(limit);
-    if let Err(error) = f.take(limit as u64).read_to_end(&mut buf) {
+    if let Err(error) = f.take(crate::usize_to_u64(limit)).read_to_end(&mut buf) {
         return YaziPreview::Error(format!("{}: {error}", path.display()));
     }
     let alloc = Alloc::global();

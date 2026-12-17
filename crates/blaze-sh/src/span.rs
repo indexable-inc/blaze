@@ -19,9 +19,11 @@ impl Span {
     pub const fn from_usize(start: usize, end: usize) -> Span {
         // TryFrom is not const. Saturate if any byte above the low word is set.
         const fn offset(n: usize) -> u32 {
-            let wide = n as u128;
-            let [a, b, c, d, ..] = wide.to_le_bytes();
-            if wide >> 32 != 0 { u32::MAX } else { u32::from_le_bytes([a, b, c, d]) }
+            if let Some(1..) = n.checked_shr(u32::BITS) {
+                return u32::MAX;
+            }
+            let [a, b, c, d, ..] = n.to_le_bytes();
+            u32::from_le_bytes([a, b, c, d])
         }
         Span::new(offset(start), offset(end))
     }

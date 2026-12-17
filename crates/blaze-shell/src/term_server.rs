@@ -29,6 +29,8 @@ use blaze_term_api::{
     SymbolRecord, SymbolSource, TermRegistry, format_hex_color, parse_hex_color,
 };
 
+const MESSAGE_READ_LIMIT: u64 = crate::usize_to_u64(MAX_MESSAGE_BYTES);
+
 /// Environment variable exported to every spawned PTY & child process pointing to the live socket.
 pub const ENV_TERM_SOCK: &str = "BLAZE_TERM_SOCK";
 /// Environment variable advertising Blaze Terminal Protocol support (`1`).
@@ -292,7 +294,7 @@ impl TermServer {
 
     fn start_with(store_path: PathBuf, socket_path: PathBuf, before_spawn: impl FnOnce(&Path)) -> Arc<Self> {
         let alloc = Alloc::global();
-        let registry = match read_limited(&store_path, MAX_MESSAGE_BYTES as u64) {
+        let registry = match read_limited(&store_path, MESSAGE_READ_LIMIT) {
             Ok(bytes) if !bytes.is_empty() => match TermRegistry::decode_snapshot(&bytes, alloc) {
                 Ok(reg) => reg,
                 Err(e) => {
@@ -694,7 +696,7 @@ fn handle_client(stream: UnixStream, server: &Weak<TermServer>) {
     for _ in 0..256 {
         line.clear();
         // Reserve both CRLF bytes. EOF without LF never commits a partial request.
-        let mut frame = reader.by_ref().take(MAX_MESSAGE_BYTES as u64 + 2);
+        let mut frame = reader.by_ref().take(MESSAGE_READ_LIMIT + 2);
         if frame.read_until(b'\n', &mut line).is_err() {
             return;
         }
@@ -752,7 +754,7 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
         .and_then(|()| stream.flush())
         .map_err(|e| format!("failed writing request to {}: {e}", sock_path.display()))?;
     // Allow CRLF and one extra byte to distinguish overflow from EOF.
-    let mut reader = BufReader::new(stream).take(MAX_MESSAGE_BYTES as u64 + 3);
+    let mut reader = BufReader::new(stream).take(MESSAGE_READ_LIMIT + 3);
     let mut resp = String::new();
     let n = reader
         .read_line(&mut resp)
@@ -1083,7 +1085,7 @@ fn exec_symbol_subcommand(
                         let raw = args.get(i).ok_or("--svg-file requires a path")?;
                         let p = resolve_cli_path(cwd, raw);
                         svg_markup = Some(
-                            read_text_limited(&p, MAX_MESSAGE_BYTES as u64)
+                            read_text_limited(&p, MESSAGE_READ_LIMIT)
                                 .map_err(|e| format!("failed reading {}: {e}", p.display()))?,
                         );
                     }
@@ -1144,7 +1146,7 @@ fn exec_symbol_subcommand(
                     .ok_or("`--font` / `--font-name` requires `--glyph <codepoint|char>`")?;
                 let font_data_b64 = if let Some(ff) = font_file {
                     let p = resolve_cli_path(cwd, &ff);
-                    let bytes = read_limited(&p, MAX_MESSAGE_BYTES as u64)
+                    let bytes = read_limited(&p, MESSAGE_READ_LIMIT)
                         .map_err(|e| format!("failed reading {}: {e}", p.display()))?;
                     Some(CapString::from_str(&encode_b64(&bytes)?))
                 } else {
@@ -1158,7 +1160,7 @@ fn exec_symbol_subcommand(
                 }
             } else if let Some(pf) = png_file {
                 let p = resolve_cli_path(cwd, &pf);
-                let bytes = read_limited(&p, MAX_MESSAGE_BYTES as u64)
+                let bytes = read_limited(&p, MESSAGE_READ_LIMIT)
                     .map_err(|e| format!("failed reading {}: {e}", p.display()))?;
                 SymbolSource::Png {
                     data_b64: CapString::from_str(&encode_b64(&bytes)?),

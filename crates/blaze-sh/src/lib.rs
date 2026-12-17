@@ -35,8 +35,12 @@ fn int_float(n: i64) -> f64 {
         + f64::from(u32::from_le_bytes([a, b, c, d]))
 }
 
+fn wide_len(n: usize) -> u128 {
+    u128::try_from(n).unwrap_or(u128::MAX)
+}
+
 fn len_float(n: usize) -> f64 {
-    unsigned_float(n as u128)
+    unsigned_float(wide_len(n))
 }
 
 fn wide_float(n: i128) -> f64 {

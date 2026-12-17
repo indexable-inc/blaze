@@ -52,7 +52,34 @@ fn u64_to_f64(value: u64) -> f64 {
 #[inline]
 #[blaze::pure]
 fn narrow(value: f64) -> f32 {
-    value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    f64_to_f32(value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)))
+}
+
+/// Round the significand to nearest, ties to even, including subnormals.
+#[inline]
+#[blaze::pure]
+fn f64_to_f32(value: f64) -> f32 {
+    let bits = value.to_bits();
+    let high = u32::try_from(bits >> 32).unwrap_or(u32::MAX);
+    let sign = high & 0x8000_0000;
+    let exp = (high >> 20) & 0x7ff;
+    if value.is_nan() {
+        return f32::NAN;
+    }
+    // 1023 - 150 is half the smallest f32 subnormal. 1023 + 128 overflows.
+    if exp < 873 {
+        return f32::from_bits(sign);
+    }
+    if exp >= 1151 {
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+    let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1 << 52);
+    let shift = 29 + 897u32.saturating_sub(exp);
+    let half = 1u64 << (shift - 1);
+    let odd = (mantissa >> shift) & 1;
+    let rounded = (mantissa + (half - 1) + odd) >> shift;
+    let base = exp.saturating_sub(897) << 23;
+    f32::from_bits(sign | (base + u32::try_from(rounded).unwrap_or(0)))
 }
 
 #[cfg(test)]

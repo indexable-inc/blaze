@@ -104,6 +104,24 @@ pub enum Call {
 pub const CALLS: usize = 13;
 
 impl Call {
+    const fn index(self) -> usize {
+        match self {
+            Self::Open => 0,
+            Self::Stat => 1,
+            Self::Attributes => 2,
+            Self::Read => 3,
+            Self::Pread => 4,
+            Self::Write => 5,
+            Self::Mmap => 6,
+            Self::Munmap => 7,
+            Self::Mprotect => 8,
+            Self::Fsync => 9,
+            Self::Rename => 10,
+            Self::FileEvents => 11,
+            Self::Other => 12,
+        }
+    }
+
     /// Every kind, in the printed order.
     pub const ALL: [Call; CALLS] = [
         Call::Open,
@@ -172,6 +190,29 @@ pub enum Count {
 
 /// How many [`Count`]s.
 pub const COUNTS: usize = 16;
+
+impl Count {
+    const fn index(self) -> usize {
+        match self {
+            Self::HeapBytes => 0,
+            Self::HeapFrees => 1,
+            Self::HeapFreedBytes => 2,
+            Self::Mapped => 3,
+            Self::StoreGets => 4,
+            Self::StoreKeys => 5,
+            Self::StoreRead => 6,
+            Self::StoreCopied => 7,
+            Self::StorePuts => 8,
+            Self::StorePutBytes => 9,
+            Self::Hashed => 10,
+            Self::Digests => 11,
+            Self::LockWaits => 12,
+            Self::LockWaitNs => 13,
+            Self::Parks => 14,
+            Self::ParkNs => 15,
+        }
+    }
+}
 
 /// One thread's cells, as [`Meter::now`] copies them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -282,7 +323,7 @@ pub struct Field {
 
 impl Field {
     fn is_lock_count(self) -> bool {
-        self.group == Group::Counts && (self.index == Count::LockWaits as usize || self.index == Count::LockWaitNs as usize)
+        self.group == Group::Counts && (self.index == Count::LockWaits.index() || self.index == Count::LockWaitNs.index())
     }
 }
 
@@ -808,7 +849,7 @@ impl Tally {
     /// Adds `by` to `count`.
     #[inline(always)]
     pub fn add(&mut self, count: Count, by: u64) {
-        if let Some(cell) = self.cells.counts.get_mut(count as usize) {
+        if let Some(cell) = self.cells.counts.get_mut(count.index()) {
             *cell = cell.wrapping_add(by);
         }
     }
@@ -816,7 +857,7 @@ impl Tally {
     /// One `call` made (its time, if any, by [`Tally::call_took`]).
     #[inline(always)]
     pub fn call(&mut self, call: Call) {
-        if let Some(cell) = self.cells.calls.get_mut(call as usize) {
+        if let Some(cell) = self.cells.calls.get_mut(call.index()) {
             *cell = cell.wrapping_add(1);
         }
     }
@@ -824,7 +865,7 @@ impl Tally {
     /// `ns` of a `call` already counted.
     #[inline(always)]
     pub fn call_took(&mut self, call: Call, ns: u64) {
-        if let Some(cell) = self.cells.call_ns.get_mut(call as usize) {
+        if let Some(cell) = self.cells.call_ns.get_mut(call.index()) {
             *cell = cell.wrapping_add(ns);
         }
     }
@@ -898,8 +939,8 @@ static LOCAL: Local = Local {
 #[inline(never)]
 pub fn lock_waited(lock: &'static str, behind: Behind, ns: u64, holder: Option<LockHolder>) {
     with((), |local| {
-        bump(&local.counts, Count::LockWaits as usize, 1);
-        bump(&local.counts, Count::LockWaitNs as usize, ns);
+        bump(&local.counts, Count::LockWaits.index(), 1);
+        bump(&local.counts, Count::LockWaitNs.index(), ns);
         let mut locks = local.locks.get();
         locks.charge(lock, behind, ns, holder);
         local.locks.set(locks);
@@ -951,7 +992,7 @@ fn bump(cells: &[Cell<u64>], index: usize, by: u64) {
 /// Adds `by` to this thread's `count`.
 #[inline(always)]
 pub fn add(count: Count, by: u64) {
-    with((), |local| bump(&local.counts, count as usize, by));
+    with((), |local| bump(&local.counts, count.index(), by));
 }
 
 /// The size class of an allocation of `bytes`.
@@ -966,7 +1007,7 @@ fn size_class(bytes: usize) -> usize {
 pub fn heap_allocated(bytes: usize) {
     with((), |local| {
         bump(&local.sizes, size_class(bytes), 1);
-        bump(&local.counts, Count::HeapBytes as usize, u64::try_from(bytes).map_or(u64::MAX, |n| n));
+        bump(&local.counts, Count::HeapBytes.index(), u64::try_from(bytes).map_or(u64::MAX, |n| n));
     });
 }
 
@@ -974,8 +1015,8 @@ pub fn heap_allocated(bytes: usize) {
 #[inline(always)]
 pub fn heap_freed(bytes: usize) {
     with((), |local| {
-        bump(&local.counts, Count::HeapFrees as usize, 1);
-        bump(&local.counts, Count::HeapFreedBytes as usize, u64::try_from(bytes).map_or(u64::MAX, |n| n));
+        bump(&local.counts, Count::HeapFrees.index(), 1);
+        bump(&local.counts, Count::HeapFreedBytes.index(), u64::try_from(bytes).map_or(u64::MAX, |n| n));
     });
 }
 
@@ -984,7 +1025,7 @@ pub fn heap_freed(bytes: usize) {
 #[inline(always)]
 pub fn heap_totals() -> (u64, u64) {
     with((0, 0), |local| {
-        let read = |count: Count| local.counts.get(count as usize).map_or(0, Cell::get);
+        let read = |count: Count| local.counts.get(count.index()).map_or(0, Cell::get);
         (read(Count::HeapBytes), read(Count::HeapFreedBytes))
     })
 }
@@ -1002,13 +1043,13 @@ pub fn frame_reset(tag: usize, peak: u64) {
 /// One `call` made on this thread (its time, if any, by [`call_took`]).
 #[inline(always)]
 pub fn call(call: Call) {
-    with((), |local| bump(&local.calls, call as usize, 1));
+    with((), |local| bump(&local.calls, call.index(), 1));
 }
 
 /// `ns` of a `call` already counted.
 #[inline(always)]
 pub fn call_took(call: Call, ns: u64) {
-    with((), |local| bump(&local.call_ns, call as usize, ns));
+    with((), |local| bump(&local.call_ns, call.index(), ns));
 }
 
 /// A copy of this thread's cells.
@@ -1218,7 +1259,7 @@ impl Meter {
     /// snapshot is stopped or not as its epoch says), then the system, then the cells.
     fn read(tally: Option<&Tally>) -> Meter {
         let (stopped, epoch) = testing::state();
-        let whose = Whose { thread: thread_serial(), tally: tally.map_or(0, |tally| core::ptr::from_ref(tally) as usize), epoch };
+        let whose = Whose { thread: thread_serial(), tally: tally.map_or(0, |tally| core::ptr::from_ref(tally).addr()), epoch };
         if stopped {
             return Meter { whose, cells: Cells::ZERO, system: System::none(Why::Stopped), waited: Waited::ZERO, locks: Locks::ZERO };
         }
@@ -1331,7 +1372,7 @@ impl Used {
     }
 
     pub const fn count(&self, count: Count) -> u64 {
-        Self::counter(&self.cells.counts, count as usize)
+        Self::counter(&self.cells.counts, count.index())
     }
 
     /// The bytes the global heap handed out less those it took back: signed, as a stretch on
@@ -1339,7 +1380,11 @@ impl Used {
     /// what an earlier stretch did). The one figure of the meter that can go below zero; its
     /// two columns ([`Count::HeapBytes`], [`Count::HeapFreedBytes`]) never do.
     pub const fn heap_kept(&self) -> i128 {
-        self.count(Count::HeapBytes) as i128 - self.count(Count::HeapFreedBytes) as i128
+        const fn widen(value: u64) -> i128 {
+            let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+            i128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+        }
+        widen(self.count(Count::HeapBytes)) - widen(self.count(Count::HeapFreedBytes))
     }
 
     /// The checked sum of `cells` of `group`, or which add passed `u64`.
@@ -1372,12 +1417,12 @@ impl Used {
     }
 
     pub const fn calls(&self, call: Call) -> (u64, u64) {
-        (Self::counter(&self.cells.calls, call as usize), Self::counter(&self.cells.call_ns, call as usize))
+        (Self::counter(&self.cells.calls, call.index()), Self::counter(&self.cells.call_ns, call.index()))
     }
 
     /// Lock waits and parks together, and their nanoseconds.
     pub fn waits(&self) -> Result<(u64, u64), Overflow> {
-        let field = |count: Count| Field { group: Group::Counts, index: count as usize };
+        let field = |count: Count| Field { group: Group::Counts, index: count.index() };
         let waits = self.count(Count::LockWaits).checked_add(self.count(Count::Parks)).ok_or(Overflow { sum: "waits (lock waits and parks)", at: field(Count::Parks) })?;
         let ns = self.count(Count::LockWaitNs).checked_add(self.count(Count::ParkNs)).ok_or(Overflow { sum: "wait time (lock waits' and parks')", at: field(Count::ParkNs) })?;
         Ok((waits, ns))

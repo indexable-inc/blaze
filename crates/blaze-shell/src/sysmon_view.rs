@@ -355,11 +355,21 @@ pub(crate) fn layout_count(value: f32) -> usize {
 
 /// Convert a count to screen coordinates without truncating large scroll offsets.
 pub(crate) fn count_f32(value: usize) -> f32 {
-    value.to_be_bytes().iter().fold(0.0, |acc, &byte| acc * 256.0 + f32::from(byte))
+    // Keep 32 significant bits. Fold discarded bits into the low bit so
+    // a value just above a midpoint still rounds up in the final addition.
+    let shift = (usize::BITS - value.leading_zeros()).saturating_sub(32);
+    let top = value >> shift;
+    let sticky = usize::from((top << shift) != value);
+    let [a, b, c, d, ..] = (top | sticky).to_le_bytes();
+    let high = f32::from(u16::from_le_bytes([c, d]));
+    let low = f32::from(u16::from_le_bytes([a, b]));
+    (high * 65_536.0 + low) * f32::from_bits((127 + shift) << 23)
 }
 
 fn byte_count_f64(bytes: u64) -> f64 {
-    bytes.to_be_bytes().iter().fold(0.0, |acc, &byte| acc * 256.0 + f64::from(byte))
+    let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
+    f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
+        + f64::from(u32::from_le_bytes([a, b, c, d]))
 }
 
 fn memory_fraction(bytes: u64, total: u64) -> f32 {
@@ -2265,6 +2275,20 @@ fn intersect_clip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_counts_round_once_across_byte_boundaries() {
+        // Both bases have a spacing of 512 in their respective formats.
+        let bytes = 1u64 << 61;
+        assert_eq!(byte_count_f64(bytes + 256), byte_count_f64(bytes));
+        assert_eq!(byte_count_f64(bytes + 257), byte_count_f64(bytes) + 512.0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let count = 1usize << 32;
+            assert_eq!(count_f32(count + 256), count_f32(count));
+            assert_eq!(count_f32(count + 257), count_f32(count) + 512.0);
+        }
+    }
 
     #[test]
     fn format_iec_bytes_covers_all_units() {

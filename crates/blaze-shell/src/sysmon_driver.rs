@@ -776,7 +776,7 @@ mod macos {
     /// kCGImageAlphaPremultipliedLast with the default byte order.
     const K_CG_BITMAP_RGBA8_PREMULTIPLIED: u32 = 1;
     /// Target Retina @2x icon canvas (48×48 device pixels for 24×24 pt slots).
-    const ICON_RETINA_PX: usize = 48;
+    const ICON_RETINA_PX: u16 = 48;
 
     type Properties = CFDictionary<CFString, CFType>;
 
@@ -1334,7 +1334,7 @@ mod macos {
 
             let canvas = NSRect::new(
                 NSPoint::new(0.0, 0.0),
-                NSSize::new(ICON_RETINA_PX as f64, ICON_RETINA_PX as f64),
+                NSSize::new(f64::from(ICON_RETINA_PX), f64::from(ICON_RETINA_PX)),
             );
             let mut proposed = canvas;
             // SAFETY: `proposed` is a valid mutable `NSRect` pointer; `None` context & hints are
@@ -1349,10 +1349,10 @@ mod macos {
             let ctx = unsafe {
                 CGBitmapContextCreate(
                     null_mut(),
-                    ICON_RETINA_PX,
-                    ICON_RETINA_PX,
+                    usize::from(ICON_RETINA_PX),
+                    usize::from(ICON_RETINA_PX),
                     8,
-                    ICON_RETINA_PX * 4,
+                    usize::from(ICON_RETINA_PX) * 4,
                     Some(&cs),
                     K_CG_BITMAP_RGBA8_PREMULTIPLIED,
                 )

@@ -42,7 +42,7 @@ const MAX_UNDO_DEPTH: usize = 256;
 const MAX_PATH_BINS: usize = 4096;
 const MAX_DIRECTORY_ENTRIES: usize = 16_384;
 const MAX_ABBREVIATION_BYTES: u64 = 1024 * 1024;
-const MAX_SSH_BYTES: u64 = blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes as u64;
+const MAX_SSH_BYTES: u64 = crate::usize_to_u64(blaze_ssh::ConfigLimits::SHIPPED.max_file_bytes);
 const MAX_PREVIEW_FIELDS: usize = 1024;
 const MAX_PREVIEW_COPY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INITIAL_TEXT_BYTES: usize = 64 * 1024;
@@ -3447,7 +3447,7 @@ impl Editor {
                             45
                         } else {
                             // Finite score in [220, 900). Truncate before dividing into buckets.
-                            (zm.score as i32) / 20
+                            i32::try_from(crate::pixel_count(zm.score) / 20).unwrap_or(45)
                         };
                         scored.push((
                             rank,

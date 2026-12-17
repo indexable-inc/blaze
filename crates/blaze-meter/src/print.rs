@@ -24,7 +24,7 @@ impl fmt::Display for Field {
             Group::CallNs => "call_ns",
         };
         match self.group {
-            Group::Calls | Group::CallNs => match Call::ALL.iter().find(|call| **call as usize == self.index) {
+            Group::Calls | Group::CallNs => match Call::ALL.iter().find(|call| call.index() == self.index) {
                 Some(call) => write!(f, "{group}[{}]", call.name()),
                 None => write!(f, "{group}[{}]", self.index),
             },

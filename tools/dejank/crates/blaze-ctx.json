@@ -119,6 +119,7 @@
     "H217 hardened CLI text and argument handling. No raw descriptors, child processes or requested Stage-0 blockers found. Generic CBOR materialization still precedes typed schema validation.",
     "H244 static review found no dependency signature mismatches, including the CLI's bstd walk, stat, read_all and publish calls and blaze-tool-rt Scratch usage. No targeted Stage-0 constructs remain in src, including inline tests.",
     "H267 verified ordered maps, total score comparisons with stable tie-breakers and H244 Stage-0 compatibility. Cache publication now rejects duplicate node IDs before replacement.",
-    "H302 static review verified checked cache and source access, direct candidate references and bounded reservations."
+    "H302 static review verified checked cache and source access, direct candidate references and bounded reservations.",
+    "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny."
   ]
 }

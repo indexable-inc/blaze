@@ -12,7 +12,12 @@ use blaze_vt::color::{Colors, DEFAULT_PALETTE, DynamicPalette, DynamicRgb, Rgb a
 /// Convert 8-bit RGB + alpha (`0.0..=1.0`) into `[f32; 4]`.
 #[inline]
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> [f32; 4] {
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a]
+    // At 2^23 adjacent floats differ by one. Insert the byte directly
+    // into the significand so palette definitions remain const.
+    const fn channel(byte: u8) -> f32 {
+        (f32::from_le_bytes([byte, 0, 0, 0x4b]) - 8_388_608.0) / 255.0
+    }
+    [channel(r), channel(g), channel(b), a]
 }
 
 /// Opaque 8-bit RGB color.

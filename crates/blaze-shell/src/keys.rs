@@ -110,7 +110,7 @@ pub fn mods_of(flags: NSEventModifierFlags) -> Mods {
 pub fn text_of(ev: &NSEvent) -> String {
     let s = ev.characters().map(|s| s.to_string()).unwrap_or_default();
     if s.chars()
-        .any(|c| (c as u32) < 0x20 || c == '\u{7f}' || ('\u{F700}'..='\u{F8FF}').contains(&c))
+        .any(|c| c < ' ' || c == '\u{7f}' || ('\u{F700}'..='\u{F8FF}').contains(&c))
     {
         return String::new();
     }
@@ -120,7 +120,7 @@ pub fn text_of(ev: &NSEvent) -> String {
 pub fn unshifted_of(ev: &NSEvent) -> Option<char> {
     let s = ev.charactersIgnoringModifiers()?.to_string();
     let c = s.chars().next()?;
-    if (c as u32) < 0x20 || ('\u{F700}'..='\u{F8FF}').contains(&c) {
+    if c < ' ' || ('\u{F700}'..='\u{F8FF}').contains(&c) {
         None
     } else {
         Some(c.to_ascii_lowercase())

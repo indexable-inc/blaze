@@ -690,7 +690,7 @@ fn profile_value_series<'a>(
                 let len = items.len();
                 list_min_len = list_min_len.min(len);
                 list_max_len = list_max_len.max(len);
-                list_sum_len += len as u128;
+                list_sum_len += crate::wide_len(len);
                 let lf = crate::len_float(len);
                 nums.push(lf);
                 num_min = num_min.min(lf);
@@ -728,8 +728,8 @@ fn profile_value_series<'a>(
         present
     } else {
         // The quotient is at most total, but the product can exceed usize.
-        usize::try_from((present as u128 * total as u128) / samples.len() as u128)
-            .unwrap_or(total)
+        let product = crate::wide_len(present) * crate::wide_len(total);
+        usize::try_from(product / crate::wide_len(samples.len())).unwrap_or(total)
     };
     let nullable = present < samples.len();
 
@@ -880,7 +880,8 @@ fn profile_value_series<'a>(
                     sample.push_str(" .. ");
                     let _ = Value::Size(crate::value::Bytes(int_max)).format_cell(&mut Writer(&mut sample, alloc));
                     sample.push_str(" · avg ");
-                    let avg = i64::try_from(int_sum / nums.len() as i128).unwrap_or(int_max);
+                    let len = i128::try_from(nums.len()).unwrap_or(i128::MAX);
+                    let avg = i64::try_from(int_sum / len).unwrap_or(int_max);
                     let _ = Value::Size(crate::value::Bytes(avg)).format_cell(&mut Writer(&mut sample, alloc));
                 }
             }

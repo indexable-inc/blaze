@@ -97,7 +97,7 @@ impl CellMetrics {
             for ch in text.chars() {
                 let code = u32::from(ch);
                 if (32..=126).contains(&code) {
-                    sum += table.get((code - 32) as usize).copied().unwrap_or(fallback_non_ascii);
+                    sum += table.get(crate::u32_to_usize(code - 32)).copied().unwrap_or(fallback_non_ascii);
                 } else if ch == '·' {
                     sum += advance(table, b'.') * 1.05;
                 } else if ch == '—' || ch == '…' {
@@ -1180,7 +1180,7 @@ impl Scene {
     }
 
     fn clipped_rect(&self, rect: HitRect, clip_id: u32) -> Option<HitRect> {
-        let Some(clip) = self.clips.get(clip_id as usize) else {
+        let Some(clip) = self.clips.get(crate::u32_to_usize(clip_id)) else {
             return Some(rect);
         };
         let [left, top, right, bottom] = clip.rect;
@@ -1308,10 +1308,10 @@ impl Scene {
             }
         }
         let map_clip = |cid: u32| -> u32 {
-            clip_map.get(cid as usize).copied().unwrap_or(pane_clip)
+            clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(pane_clip)
         };
         let map_ov_clip = |cid: u32| -> u32 {
-            overlay_clip_map.get(cid as usize).copied().unwrap_or(0)
+            overlay_clip_map.get(crate::u32_to_usize(cid)).copied().unwrap_or(0)
         };
         let translate_bounds = |[x0, y0, x1, y1]: [f32; 4]| [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
         let xlat_rect = |mut r: RectInst, overlay: bool| -> RectInst {

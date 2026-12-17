@@ -154,7 +154,7 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
         rows.as_mut_slice().sort_unstable_by(|a, b| a.email_key.as_str().cmp(b.email_key.as_str()));
         Scoped::new(format_avatar_index_in(rows.as_slice()), alloc)
     };
-    if encoded.as_str().len() as u64 > MAX_AVATAR_INDEX_BYTES {
+    if crate::usize_to_u64(encoded.as_str().len()) > MAX_AVATAR_INDEX_BYTES {
         eprintln!("blaze-shell: avatar index exceeds {MAX_AVATAR_INDEX_BYTES} bytes");
         return;
     }

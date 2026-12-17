@@ -478,7 +478,7 @@ impl Pty {
     pub fn resize(&self, cols: u16, rows: u16, px: (u16, u16)) {
         let ws = Winsize::new(cols, rows, px);
         // SAFETY: `TIOCSWINSZ` reads one `Winsize` struct from `&ws`.
-        unsafe { ioctl(self.master.as_raw_fd(), TIOCSWINSZ, &ws as *const Winsize) };
+        unsafe { ioctl(self.master.as_raw_fd(), TIOCSWINSZ, core::ptr::from_ref(&ws)) };
     }
 
     /// Non-blocking check for whether the child process has exited, returning its exit code.
@@ -549,7 +549,7 @@ fn open_pty(ws: &Winsize) -> io::Result<(File, File)> {
         .map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
     let slave = open_pty_end(OsStr::from_bytes(path.to_bytes()), 0)?;
     // SAFETY: ws points to the Darwin winsize layout for the live slave.
-    if unsafe { ioctl(slave.as_raw_fd(), TIOCSWINSZ, ws as *const Winsize) } < 0 {
+    if unsafe { ioctl(slave.as_raw_fd(), TIOCSWINSZ, core::ptr::from_ref(ws)) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok((master, slave))
