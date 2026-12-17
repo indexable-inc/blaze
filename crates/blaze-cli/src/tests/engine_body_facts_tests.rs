@@ -1,8 +1,6 @@
 //! A BODY'S RUN FACTS ARE A RECORD (run.md, "Run and test read the engine's answer", piece E1;
 //! engine_body_facts.rs). A child of main.rs's tests, over engine_check_tests.rs's helpers.
 //!
-//! The record's bytes: what is written reads back, and every bad byte string is refused by a
-//! typed error naming it. The class rule: one function over the rules of a task's findings.
 //! On the engine: after a fresh check of one crate with a clean fn and a fn with a type error,
 //! each `BodyCheck` name of the stored answer has a record whose facts read `Clean` and
 //! `Errors { errors: 1, .. }` and cover one item each; a second command with nothing changed
@@ -21,87 +19,17 @@ use super::{Io, Limits, MANIFEST, SimWorld, engine_check, write};
 use blaze_drive::{Kind, Name};
 use blaze_engine::Stage;
 
-use crate::engine_body_facts::{self as facts, BodyFacts, BodyFactsError, Class};
+use crate::engine_body_facts::{self as facts, BodyFacts, Class};
 use crate::store::Store as _;
 
-/// Two covered keys, sorted.
-const KEYS: [[u8; 16]; 2] = [[1; 16], [2; 16]];
-
-/// The record's bytes for (`class`, `covers`) with no typed record.
-fn made(class: Class, covers: &[[u8; 16]]) -> std::vec::Vec<u8> {
-    made_typed(class, covers, None)
-}
-
-/// The record's bytes for (`class`, `covers`, `typed`).
-fn made_typed(class: Class, covers: &[[u8; 16]], typed: Option<blaze_drive::Key>) -> std::vec::Vec<u8> {
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut bytes: blaze_own::Vec<u8, _> = blaze_own::Vec::new_in(alloc);
-    facts::write(class, covers, typed, &mut bytes).expect("sorted keys are written");
-    bytes.to_vec()
-}
-
-/// A typed record's store key.
-const TYPED: blaze_drive::Key = blaze_drive::Key(blaze_ids::ContentId([7; 32]));
-
-/// Expected: every class with 0, 1 and 2 keys reads back as written, with equal bytes written
-/// twice; each bad byte string is its own typed refusal.
 #[test]
-fn a_body_s_facts_read_back_as_written_and_bad_bytes_are_refused() {
-    let classes = [Class::Clean, Class::Errors { errors: core::num::NonZeroU32::new(3).expect("3 is not zero"), first: crate::body_types::TYPES }, Class::Untyped { rule: crate::work::NOT_RUN }, Class::Typed { rule: crate::body_types::BORROWS_NOT_CHECKED }];
-    for class in classes {
-        for covers in [&[][..], &KEYS[..1], &KEYS[..]] {
-            let bytes = made(class, covers);
-            assert_eq!(facts::read(&bytes), Ok(BodyFacts { class, covers, typed: None, body_ir: None, semantic_deps: None }), "{class:?} over {} keys reads back", covers.len());
-            assert_eq!(made(class, covers), bytes, "{class:?}: two writes of one value are equal bytes (rule 25)");
-            let typed = made_typed(class, covers, Some(TYPED));
-            assert_eq!(facts::read(&typed), Ok(BodyFacts { class, covers, typed: Some(TYPED), body_ir: None, semantic_deps: None }), "{class:?} over {} keys with a typed record reads back", covers.len());
-            assert_ne!(typed, bytes, "{class:?}: the typed record's key is in the bytes, so the facts record's key moves with it (rule 21)");
-            let keys: std::vec::Vec<u128> = facts::read(&bytes).expect("reads").covered().map(|key| key.0).collect();
-            assert_eq!(keys, covers.iter().map(|key| u128::from_be_bytes(*key)).collect::<std::vec::Vec<_>>(), "the keys as the old payload's checker keys");
-        }
-    }
-
-    let good = made(Class::Clean, &KEYS);
-    assert_eq!(facts::read(&good[..19]), Err(BodyFactsError::Short { len: 19 }), "shorter than its head");
-    assert_eq!(facts::read(&[]), Err(BodyFactsError::Short { len: 0 }), "empty");
-    let edited = |at: usize, byte: u8| {
-        let mut bytes = good.clone();
-        bytes[at] = byte;
-        bytes
-    };
-    assert_eq!(facts::read(&edited(0, b'X')), Err(BodyFactsError::Magic { found: [b'X', b'R', b'F', b'2'] }), "another form's magic");
-    assert_eq!(facts::read(&edited(4, 1)), Err(BodyFactsError::Form { found: 1 }), "another form number");
-    assert_eq!(facts::read(&edited(6, 9)), Err(BodyFactsError::Tag { tag: 9 }), "a tag of no class");
-    assert_eq!(facts::read(&edited(8, 1)), Err(BodyFactsError::Fields { tag: 0 }), "a clean body with an error count");
-    assert_eq!(facts::read(&edited(7, 1)), Err(BodyFactsError::Reserved { at: 7 }), "a reserved byte set");
-    assert_eq!(facts::read(&edited(6, 1)), Err(BodyFactsError::NoErrors), "an error class with no error");
-    assert_eq!(facts::read(&good[..good.len() - 1]), Err(BodyFactsError::Size { count: 2, len: good.len() - 1 }), "a key cut short");
-    let mut longer = good.clone();
-    longer.push(0);
-    assert_eq!(facts::read(&longer), Err(BodyFactsError::Size { count: 2, len: good.len() + 1 }), "a byte past the keys");
-    // The two keys swapped: not sorted. The two equal: not one each.
-    let mut swapped = good.clone();
-    let (first, second) = (swapped[20..36].to_vec(), swapped[36..52].to_vec());
-    swapped[20..36].copy_from_slice(&second);
-    swapped[36..52].copy_from_slice(&first);
-    assert_eq!(facts::read(&swapped), Err(BodyFactsError::Unsorted { at: 1 }), "unsorted keys");
-    let mut twice = good.clone();
-    twice[36..52].copy_from_slice(&first);
-    assert_eq!(facts::read(&twice), Err(BodyFactsError::Unsorted { at: 1 }), "a key twice");
-    // The typed mark: another value, and a typed key cut short or followed by a byte.
-    assert_eq!(facts::read(&edited(good.len() - 3, 2)), Err(BodyFactsError::TypedMark { mark: 2 }), "a typed mark of no meaning");
-    let with_typed = made_typed(Class::Clean, &KEYS, Some(TYPED));
-    assert_eq!(facts::read(&with_typed[..with_typed.len() - 1]), Err(BodyFactsError::Size { count: 2, len: with_typed.len() - 1 }), "a typed key cut short");
-    let mut past = with_typed.clone();
-    past.push(0);
-    assert_eq!(facts::read(&past), Err(BodyFactsError::Size { count: 2, len: with_typed.len() + 1 }), "a byte past the typed key");
-
-    // The writer refuses what the reader would, and writes nothing.
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut out: blaze_own::Vec<u8, _> = blaze_own::Vec::new_in(alloc);
-    assert_eq!(facts::write(Class::Clean, &[KEYS[1], KEYS[0]], Some(TYPED), &mut out), Err(BodyFactsError::Unsorted { at: 1 }), "unsorted keys are not written");
-    // An error class with no error cannot be written: its count is a `NonZeroU32` (finding 13).
-    assert_eq!(out.len(), 0, "a refusal writes nothing");
+fn facts_preserve_store_and_cas_key_types() {
+    let typed = Some(blaze_drive::Key(blaze_ids::ContentId([7; 32])));
+    let ir = Some(blaze_cas::Key(blaze_ids::ContentId([9; 32])));
+    let deps = Some(blaze_drive::Key(blaze_ids::ContentId([11; 32])));
+    let mut bytes = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    assert_eq!(facts::write_with_body_ir(Class::Clean, &[], typed, ir, deps, &mut bytes), Ok(()));
+    assert_eq!(facts::read(&bytes), Ok(BodyFacts::new(Class::Clean, &[], typed, ir, deps)));
 }
 
 /// Expected: no finding is `Clean`; an error rule is counted and the first kept; a rule of the

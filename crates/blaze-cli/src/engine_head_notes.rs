@@ -21,7 +21,8 @@
 //! When the body's words add a head or constant path, a fourth field keeps the original
 //! reason for grouping across heads.
 
-use bstd::int::{Int, idx};
+pub(crate) use blaze_driver::head_notes::{MOST_GROUPS, RootKind, leak, seed_words};
+use blaze_driver::head_notes as notes;
 use core::fmt;
 
 use blaze_drive::Name;
@@ -41,14 +42,8 @@ use crate::engine_heads::HeadsStage;
 use crate::engine_lines::{Class, Last, Lines, head_notes};
 use crate::{CliError, print};
 
-/// The separator of a note's three parts.
-const SEP: char = '\u{1F}';
 /// The most failed heads one request keeps (rule 18): past it the request is refused by name.
 pub(crate) const MOST_FAILED: usize = 1 << 20;
-/// The most reasons the closing lines print.
-pub(crate) const MOST_GROUPS: usize = 20;
-/// The heads a reason's line names.
-const NAMED: usize = 3;
 
 /// One head that could not be frozen, or a head task that failed whole (`cell: None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -180,30 +175,6 @@ pub(crate) fn is_head_task(name: Name) -> bool {
     matches!(name.kind, blaze_drive::Kind::Signature | blaze_drive::Kind::ImplBucket)
 }
 
-/// The words of the [`Class::Head`] note a body's block holds for a head its seed could not
-/// freeze and no head task keeps (engine_bodies.rs `Ran::head_failed`): no cell (`-`), the head
-/// and its own reason, so [`print_grouped`] groups it with the head tasks'.
-pub(crate) fn seed_words<'f>(head: &'static str, why: &'static str, frame: &'f Frame) -> blaze_own::text::String<&'f Frame> {
-    let mut out = blaze_own::text::String::new_in(frame);
-    out.push('-');
-    push_parts(&mut out, head, why);
-    out
-}
-
-/// A note's head and reason after its cell, each after the separator, kept out of them.
-fn push_parts(out: &mut blaze_own::text::String<&Frame>, head: &str, why: &str) {
-    for part in [head, why] {
-        push_part(out, part);
-    }
-}
-
-fn push_part(out: &mut blaze_own::text::String<&Frame>, part: &str) {
-    out.push(SEP);
-    for ch in part.chars() {
-        out.push(if ch == SEP { ' ' } else { ch });
-    }
-}
-
 /// Whether `name`'s block may hold [`Class::Head`] notes the closing lines group: a head
 /// task's, or a body's for a head its seed could not freeze ([`seed_words`]).
 fn holds_head_notes(name: Name) -> bool {
@@ -212,62 +183,19 @@ fn holds_head_notes(name: Name) -> bool {
 
 /// A note's words (module docs), the separator kept out of its parts.
 fn words<'f>(one: Refused, frame: &'f Frame) -> blaze_own::text::String<&'f Frame> {
-    let mut out = blaze_own::text::String::new_in(frame);
-    out.push_str(one.cause.kind.tag());
-    match one.cell {
-        Some(Cell(bytes)) => {
-            for byte in bytes {
-                out.push(hex(byte >> 4));
-                out.push(hex(byte & 0xf));
-            }
-        }
-        None => out.push('-'),
-    }
-    push_parts(&mut out, one.head, one.cause.words);
-    if one.cause.group != one.cause.words {
-        push_part(&mut out, one.cause.group);
-    }
-    out
+    let Cause { kind, words, group } = one.cause;
+    notes::words(one.cell.map(|cell| cell.0), kind, one.head, words, group, frame)
 }
 
-fn hex(nibble: u8) -> char {
-    char::from(b"0123456789abcdef"[usize::from(nibble & 0xf)])
-}
-
-fn unhex(ch: u8) -> Option<u8> {
-    match ch {
-        b'0'..=b'9' => Some(ch - b'0'),
-        b'a'..=b'f' => Some(ch - b'a' + 10),
-        _ => None,
-    }
-}
-
-/// A note's words read back: its cell, head and reason.
 fn parse(words: &str) -> Option<(Option<Cell>, RootKind, &str, &str, Option<&str>)> {
-    let mut parts = words.split(SEP);
-    let (cell, head, why) = (parts.next()?, parts.next()?, parts.next()?);
-    let (kind, cell) = [RootKind::Constant, RootKind::Engine, RootKind::Head]
-        .into_iter()
-        .find_map(|kind| cell.strip_prefix(kind.tag()).map(|cell| (kind, cell)))?;
-    let cell = match cell.as_bytes() {
-        b"-" => None,
-        digits if digits.len() == 32 => {
-            let mut bytes = [0u8; 16];
-            for (at, pair) in digits.chunks_exact(2).enumerate() {
-                bytes[at] = unhex(pair[0])? << 4 | unhex(pair[1])?;
-            }
-            Some(Cell(bytes))
-        }
-        _ => return None,
-    };
-    let group = parts.next();
-    parts.next().is_none().then_some((cell, kind, head, why, group))
+    let (cell, kind, head, why, group) = notes::parse(words)?;
+    Some((cell.map(Cell), kind, head, why, group))
 }
 
 /// The closing lines (module docs): every head note of `blocks`, grouped by reason.
 pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b [u8])>, shown: &print::Shown<'_>, frame: &Frame, out: &impl print::RenderOutput) -> Result<(), CliError> {
     // (why, head) of every note.
-    let mut all: std::vec::Vec<(&'b str, &'b str), &Frame> = std::vec::Vec::new_in(frame);
+    let mut all: blaze_own::Vec<(&'b str, &'b str), &Frame> = blaze_own::Vec::new_in(frame);
     for (name, block) in blocks {
         if !holds_head_notes(name) {
             continue;
@@ -288,42 +216,9 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
             return Err(CliError::Text { what: "more head notes than a request prints (engine_head_notes.rs `MOST_FAILED`)" });
         }
     }
-    if all.is_empty() {
-        return Ok(());
-    }
-    all.sort_unstable();
-    // A head of two units (its lib and its test harness, engine_heads.rs `head_cell`) has a
-    // note a unit's cell, its path and reason the same: one failed head, counted once.
-    all.dedup();
-    // (count, why, its first heads by name).
-    let mut groups: std::vec::Vec<(usize, &str, &[(&str, &str)]), &Frame> = std::vec::Vec::new_in(frame);
-    for run in crate::adjacent_runs(&all, |a, b| a.0 == b.0) {
-        if let Some(first) = run.first() {
-            groups.push((run.len(), first.0, run));
-        }
-    }
-    groups.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-    for (count, why, run) in groups.iter().take(MOST_GROUPS) {
-        let first = &run[..NAMED.min(run.len())];
-        print::note_from(cx, shown, frame, out, || {
-            let mut h = blaze_ids::Hasher::new("blaze-cli rendered head group 1");
-            h.update(&count.widen_to::<u64>().to_le_bytes()).part(why.as_bytes());
-            for (_, head) in first {
-                h.part(head.as_bytes());
-            }
-            h.finish()
-        }, || {
-            let mut line = blaze_own::text::format(frame, core::format_args!("heads: {count} head(s) failed: {why}: first "));
-            for (i, (_, head)) in first.iter().enumerate() {
-                if i != 0 {
-                    line.push_str(", ");
-                }
-                line.push('`');
-                line.push_str(head);
-                line.push('`');
-            }
-            Ok(line)
-        })?;
+    let groups = notes::groups(&mut all, frame);
+    for group in groups.as_slice().iter().take(MOST_GROUPS) {
+        print::note_from(cx, shown, frame, out, || group.digest(), || Ok(group.line(frame)))?;
     }
     if groups.len() > MOST_GROUPS {
         print::note(cx, blaze_own::text::format(frame, core::format_args!("heads: and {} more reason(s)", groups.len() - MOST_GROUPS)).as_str(), shown, frame, out)?;
@@ -331,28 +226,13 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
     Ok(())
 }
 
-/// `args` as text kept for the request (in the request's heap `g`).
-pub(crate) fn leak(g: Alloc<'static>, args: fmt::Arguments<'_>) -> &'static str {
-    blaze_own::Box::leak_static(blaze_own::text::format(g, args).into_boxed_str())
+/// Only the engine knows the freeze failure that produced a persisted tag.
+pub(crate) trait FreezeRoot {
+    fn of(error: &FreezeError) -> Self;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RootKind {
-    Head,
-    Constant,
-    Engine,
-}
-
-impl RootKind {
-    pub(crate) fn tag(self) -> &'static str {
-        match self {
-            Self::Head => "",
-            Self::Constant => "const/",
-            Self::Engine => "engine/",
-        }
-    }
-
-    pub(crate) fn of(error: &FreezeError) -> Self {
+impl FreezeRoot for RootKind {
+    fn of(error: &FreezeError) -> Self {
         let Some(failure) = error.failure() else { return Self::Engine };
         match failure {
             FreezeFailure::Const { .. } => Self::Constant,
@@ -411,7 +291,7 @@ impl Cause {
     /// Each UTF-8 field has a u64 little-endian byte length. The read observes the
     /// classification, the explanation and the terminal reason used for grouping.
     pub(crate) fn digest(self, domain: &'static str) -> blaze_ids::ContentId {
-        blaze_ids::Hasher::new(domain).part(self.kind.tag().as_bytes()).part(self.words.as_bytes()).part(self.group.as_bytes()).finish()
+        self.kind.digest(domain, self.words, self.group)
     }
 }
 
@@ -454,9 +334,7 @@ fn written_path<'n>(records: &'n Records<'n>, item: blaze_id::ItemKey, start: u3
     if matches!(records.detail_of(item)?, ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::Impl) {
         return None;
     }
-    let text = records.signature_text_of(item)?.text.get(idx(start)..idx(end))?;
-    let spelled = !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '<' | '>' | ',' | ' ' | '$' | '\'' | '&' | '(' | ')' | '[' | ']' | ';' | '=' | '\n'));
-    (spelled && text.split("::").count() > at).then_some(text)
+    notes::written_path(records.signature_text_of(item)?.text, start, end, at)
 }
 
 #[derive(Clone, Copy)]

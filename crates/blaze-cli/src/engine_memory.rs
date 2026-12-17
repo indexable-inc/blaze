@@ -21,11 +21,14 @@
 //! Every number varies by run and machine: it is in the profile alone, never in a key or a
 //! record (rule 25).
 
-
 use blaze_drive::Name;
 use blaze_engine::{STAGES, Stage};
 
+pub(crate) use blaze_driver::memory_frames::{AtEnd, BodyFrames, InStretch, LARGEST};
+
 use crate::engine_names::NamesStage;
+use crate::engine_store::Ledger;
+use crate::names::metered::ScopeBytes;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,10 +71,6 @@ pub(crate) fn keep_upstream_construction() -> bool {
     #[cfg(not(test))]
     false
 }
-use crate::engine_store::Ledger;
-
-/// How many names tasks the profile lists by their scratch.
-pub(crate) const LARGEST: usize = 10;
 
 /// How the names stage reads its dependencies' exports sections (engine_names.rs
 /// `ReadExports`): in place in every command; copied, and each copy counted, only in a test that
@@ -116,25 +115,6 @@ pub(crate) fn with_copying_route<R>(run: impl FnOnce() -> R) -> R {
     run()
 }
 
-/// The process's memory at the end of one stage (its last phase's merge and put), as blaze-mem
-/// counts it.
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct AtEnd {
-    /// A phase of the stage ran.
-    pub(crate) seen: bool,
-    /// blaze-mem's regions committed less what is purged (its part of the footprint), and the
-    /// global heap's live bytes.
-    pub(crate) regions: u64,
-    pub(crate) heap: u64,
-    /// The process's high waters then: regions committed, the frames' regions (`Tag::Frames`:
-    /// every frame's blocks), the global heap outside any tag.
-    pub(crate) regions_most: u64,
-    pub(crate) frames_most: u64,
-    pub(crate) heap_most: u64,
-    /// Which of them rose during one of the stage's phases.
-    pub(crate) raised: [bool; 3],
-}
-
 /// Each stage's [`AtEnd`], sampled at each phase's merge (engine_store.rs `Ledger::merged`).
 pub(crate) struct Memory {
     pub(crate) stages: [AtEnd; STAGES],
@@ -151,184 +131,26 @@ impl Memory {
     pub(crate) fn merged(&mut self, stage: Stage) {
         let s = blaze_mem::tag::snapshot();
         let most = [s.committed_high_water, s.get(blaze_mem::Tag::Frames).high_water, blaze_mem::tag::heap_outside_high_water()];
-        let line = &mut self.stages[stage.index()];
-        line.seen = true;
-        line.regions = s.resident_committed();
-        line.heap = s.heap_outside.saturating_add(s.heap());
-        for ((raised, now), before) in line.raised.iter_mut().zip(most).zip(self.last) {
-            *raised |= now > before;
-        }
-        [line.regions_most, line.frames_most, line.heap_most] = most;
+        self.stages[stage.index()].record(
+            s.resident_committed(),
+            s.heap_outside.saturating_add(s.heap()),
+            most,
+            self.last,
+        );
         self.last = most;
     }
 }
 
-/// What the names phases' frames held: counted at each phase's end (engine_names.rs
-/// `run_phase`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct NamesMemory {
-    pub(crate) waves: u32,
-    /// Tasks resolved, and their scratch committed, summed over every wave.
-    pub(crate) tasks: u64,
-    pub(crate) scratch: u64,
-    /// The most one wave's frame committed, and its wave.
-    pub(crate) wave_frame: (u64, u16),
-    /// The wave whose `workers` largest tasks' scratch summed is the most: that sum (the most its
-    /// tasks' frames could commit at once), how many tasks it sums, its wave.
-    pub(crate) at_once: (u64, u32, u16),
-    /// The largest tasks by scratch committed, the largest first (ties by name; rule 25).
-    pub(crate) largest: [Option<(u64, Name)>; LARGEST],
-    /// The two largest crates' per-stretch scope frame breakdowns (`names::metered::ScopeBytes`).
-    pub(crate) largest_scope: [crate::names::metered::ScopeBytes; 2],
-}
+pub(crate) type NamesMemory = blaze_driver::memory_frames::NamesMemory<Name, ScopeBytes>;
 
-impl NamesMemory {
-    pub(crate) fn new() -> NamesMemory {
-        NamesMemory {
-            waves: 0,
-            tasks: 0,
-            scratch: 0,
-            wave_frame: (0, 0),
-            at_once: (0, 0, 0),
-            largest: [None; LARGEST],
-            largest_scope: [crate::names::metered::ScopeBytes::default(); 2],
-        }
-    }
-
-    pub(crate) fn scope_bytes(&mut self, bytes: crate::names::metered::ScopeBytes) {
-        if bytes.peak() == 0 {
-            return;
-        }
-        if bytes.peak() > self.largest_scope[0].peak() {
-            self.largest_scope[1] = self.largest_scope[0];
-            self.largest_scope[0] = bytes;
-        } else if bytes.peak() > self.largest_scope[1].peak() {
-            self.largest_scope[1] = bytes;
-        }
-    }
-
-    /// One names phase ended: its wave, what its frame committed, each resolved task's scratch
-    /// (bytes, task; sorted here, the largest first), on `workers` workers.
-    pub(crate) fn wave(&mut self, wave: u16, frame: u64, scratch: &mut [(u64, Name)], workers: u32) {
-        self.waves += 1;
-        if frame > self.wave_frame.0 {
-            self.wave_frame = (frame, wave);
-        }
-        scratch.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let at_once = scratch.len().min(bstd::int::idx(workers));
-        let sum = scratch.iter().take(at_once).fold(0u64, |sum, (bytes, _)| sum.saturating_add(*bytes));
-        if sum > self.at_once.0 {
-            self.at_once = (sum, u32::try_from(at_once).unwrap_or(workers), wave);
-        }
-        self.tasks += bstd::int::Cast::<usize, u64>::widen(scratch.len());
-        self.scratch = scratch.iter().fold(self.scratch, |sum, (bytes, _)| sum.saturating_add(*bytes));
-        for &(bytes, name) in scratch.iter().take(LARGEST) {
-            self.keep(bytes, name);
-        }
-    }
-
-    /// `name`'s scratch among the largest kept, if it is.
-    fn keep(&mut self, bytes: u64, name: Name) {
-        let Some(at) = self.largest.iter().position(|kept| kept.map_or(true, |(most, other)| bytes > most || (bytes == most && name < other))) else { return };
-        if let Some(tail) = self.largest.get_mut(at..) {
-            tail.rotate_right(1);
-            if let Some(first) = tail.first_mut() {
-                *first = Some((bytes, name));
-            }
-        }
+impl blaze_driver::memory_frames::ScopePeak for ScopeBytes {
+    fn peak(&self) -> u64 {
+        ScopeBytes::peak(self)
     }
 }
 
-/// Where a body's check stood in its stretch (engine_bodies.rs `run_stretch`): under which part
-/// of [`BodyFrames`] its growth of the stretch's frame is counted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum InStretch {
-    /// Not checked in a stretch: refused before its check (no frame, no records, no group).
-    No,
-    /// Its stretch's first body: its growth holds what a stretch makes once on first use (a
-    /// head frozen on its first read, a list the records make once) beside its own.
-    First,
-    /// A later body of its stretch: its growth is the guard's (rule 54, the class "a per-item
-    /// allocation into a longer-lived frame"): what a question copied into the stretch's frame
-    /// and kept past its body, or what the body keeps there (its local items' rows).
-    Later,
-}
-
-/// How much body checking grew the stretches' frames, body by body (engine_bodies.rs `Ran`'s
-/// `bytes`, one load of the frame's `used` before and after each check): the profile's
-/// `bodies: the stretch frames grew` line. A stretch's frame is never reset under its records,
-/// so what a body leaves there stays to the stretch's end: before the per-question copies went
-/// (front2 source.rs `Records::kept`, `variants`), every path a body resolved and every enum it
-/// matched on was copied there and kept, and tempo's workers used their 1 GiB frames up
-/// (2026-11-17, ten workers panicked at source.rs `kept`).
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct BodyFrames<'l> {
-    /// Bytes summed over every body checked in a stretch, and how many.
-    pub(crate) grew: u64,
-    pub(crate) bodies: u64,
-    /// The most one body grew its frame by, and its label (the first in the rows' order of
-    /// the most: rule 25).
-    pub(crate) most: Option<(u64, &'l str)>,
-    /// The same sum over the bodies past each stretch's first ([`InStretch::Later`]), and how
-    /// many: 0 bytes is the floor for bodies with no local items.
-    pub(crate) later_grew: u64,
-    pub(crate) later: u64,
-}
-
-impl<'l> BodyFrames<'l> {
-    /// Each body's (growth in bytes, where it stood, label), in the stage's order.
-    pub(crate) fn of(rows: impl IntoIterator<Item = (u64, InStretch, &'l str)>) -> BodyFrames<'l> {
-        let mut sum = BodyFrames::default();
-        for (bytes, at, label) in rows {
-            if at == InStretch::No {
-                continue;
-            }
-            sum.grew = sum.grew.saturating_add(bytes);
-            sum.bodies += 1;
-            if sum.most.map_or(true, |(most, _)| bytes > most) {
-                sum.most = Some((bytes, label));
-            }
-            if at == InStretch::Later {
-                sum.later_grew = sum.later_grew.saturating_add(bytes);
-                sum.later += 1;
-            }
-        }
-        sum
-    }
-
-    /// The profile's line (nothing when no body was checked in a stretch).
-    pub(crate) fn line(&self, into: &mut impl core::fmt::Write) {
-        let Some((most, label)) = self.most else { return };
-        let _ = writeln!(
-            into,
-            "bodies: the stretch frames grew {} bytes over {} bodies (most by one body {most}, body `{label}`); past each stretch's first body {} bytes over {} bodies (engine_memory.rs `BodyFrames`: 0 is the floor for bodies with no local items)",
-            self.grew, self.bodies, self.later_grew, self.later
-        );
-    }
-}
-
-/// The profile's `memory (Stage)` lines: one a stage that ran, and for `Names` its frames'
-/// lines, each number in bytes. `names` labels a task by its crate.
-/// A stage's row at its end, no line's end: the profile's and the status's (engine_status.rs
-/// `write_status`) one form of it.
 pub(crate) fn at_end_row(stage: Stage, at: &AtEnd, into: &mut impl core::fmt::Write) -> core::fmt::Result {
-    const RAISED: [&str; 3] = ["regions", "frames", "heap"];
-    write!(
-        into,
-        "memory ({stage:?}) (bytes): at its end regions {} heap {} · the process's most so far regions {} frames {} heap {} (raised in this stage:",
-        at.regions, at.heap, at.regions_most, at.frames_most, at.heap_most
-    )?;
-    let mut any = false;
-    for (raised, what) in at.raised.iter().zip(RAISED) {
-        if *raised {
-            write!(into, " {what}")?;
-            any = true;
-        }
-    }
-    if !any {
-        write!(into, " none")?;
-    }
-    write!(into, ")")
+    blaze_driver::memory_frames::at_end_row(stage, at, into)
 }
 
 pub(crate) fn profile(ledger: &Ledger, names: Option<&NamesStage<'_>>, into: &mut impl core::fmt::Write) {

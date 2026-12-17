@@ -31,9 +31,10 @@
 //!     `CrateItemKey` prefix and are caught and denied by default.
 
 use blaze_drive::{Key, Kind, Name};
+use blaze_driver::unused_deps_lint::{LINT_NAMES, is_unused_dep_lint_name};
+pub(crate) use blaze_driver::unused_deps_lint::{UnusedDepLevel, parse_crate_root_lint_level};
 use blaze_engine::LastAnswer;
 use blaze_ids::ContentId;
-use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_manifest::layout;
 #[cfg(test)]
 use blaze_own::Vec;
@@ -80,35 +81,6 @@ const SEMANTIC_DEPS_PART_DOMAIN: &str = "blaze-cli semantic deps part 1";
 /// manifest edit, byte span shift, and `[lints]` change produces a distinct key.
 const MEMBER_DEPS_DOMAIN: &str = "blaze-cli member deps 2";
 const MEMBER_DEPS_MAGIC: &[u8; 4] = b"BMD1";
-
-/// Effective lint level for `unused-dependency` on a workspace member.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum UnusedDepLevel {
-    Allow,
-    Warn,
-    Deny,
-    Forbid,
-}
-
-impl UnusedDepLevel {
-    /// Applies `next` over `self`, preserving `Forbid` (Rust E0453: `forbid` cannot be lowered).
-    pub(crate) const fn override_with(self, next: UnusedDepLevel) -> UnusedDepLevel {
-        match self {
-            UnusedDepLevel::Forbid => UnusedDepLevel::Forbid,
-            UnusedDepLevel::Allow | UnusedDepLevel::Warn | UnusedDepLevel::Deny => next,
-        }
-    }
-
-    fn from_toml_level(s: &str) -> Option<UnusedDepLevel> {
-        match s {
-            "allow" | "expect" => Some(UnusedDepLevel::Allow),
-            "warn" => Some(UnusedDepLevel::Warn),
-            "deny" => Some(UnusedDepLevel::Deny),
-            "forbid" => Some(UnusedDepLevel::Forbid),
-            _ => None,
-        }
-    }
-}
 
 /// Computes the content-addressed CAS record key for an encoded `BSD1` semantic dependency-prefix
 /// payload (Rule 21 + Rule 25: keyed by its own bytes, so two
@@ -474,39 +446,9 @@ pub(crate) fn crate_ident_in<'f>(key: &str, frame: &'f Frame) -> &'f str {
     frame.alloc_str(out.as_str())
 }
 
-/// Whether `name` (in `[lints.rust]`, `[lints.blaze]`, or `#![allow(...)]`) names Blaze's
-/// unused-dependency lint.
-fn is_unused_dep_lint_name(tool: Option<&str>, name: &str) -> bool {
-    match tool {
-        None => matches!(
-            name,
-            "unused_crate_dependencies"
-                | "unused_dependencies"
-                | "unused-dependencies"
-                | "unused_dependency"
-                | "unused-dependency"
-        ),
-        Some("blaze") => matches!(
-            name,
-            "unused_dependency"
-                | "unused-dependency"
-                | "unused_dependencies"
-                | "unused-dependencies"
-                | "unused_crate_dependencies"
-        ),
-        Some(_) => false,
-    }
-}
-
 /// Reads an unused-dependency lint override from a TOML `[lints]` or `[workspace.lints]` table.
 fn read_lints_table(lints: blaze_toml::Item<'_, '_, '_>) -> Option<UnusedDepLevel> {
     let mut level: Option<UnusedDepLevel> = None;
-    let mut apply = |next: UnusedDepLevel| {
-        level = Some(match level {
-            Some(prev) => prev.override_with(next),
-            None => next,
-        });
-    };
     let read_entry = |entry: blaze_toml::Item<'_, '_, '_>| -> Option<UnusedDepLevel> {
         if let Some(s) = entry.as_str() {
             return UnusedDepLevel::from_toml_level(s);
@@ -517,19 +459,11 @@ fn read_lints_table(lints: blaze_toml::Item<'_, '_, '_>) -> Option<UnusedDepLeve
         let Some(table) = lints.get(table_name) else {
             continue;
         };
-        for key_name in [
-            "unused_crate_dependencies",
-            "unused_dependencies",
-            "unused-dependencies",
-            "unused_dependency",
-            "unused-dependency",
-        ] {
+        for key_name in LINT_NAMES {
             if !is_unused_dep_lint_name(tool, key_name) {
                 continue;
             }
-            if let Some(parsed) = table.get(key_name).and_then(read_entry) {
-                apply(parsed);
-            }
+            level = UnusedDepLevel::resolve(level, table.get(key_name).and_then(read_entry));
         }
     }
     level
@@ -573,124 +507,7 @@ pub(crate) fn parse_manifest_lint_level(
         None
     };
 
-    match (workspace_level, member_level) {
-        (Some(ws), Some(m)) => Some(ws.override_with(m)),
-        (Some(ws), None) => Some(ws),
-        (None, Some(m)) => Some(m),
-        (None, None) => None,
-    }
-}
-
-/// Parses leading crate-root inner lint attributes (`#![allow(...)]`, `#![expect(...)]`,
-/// `#![warn(...)]`, `#![deny(...)]`, `#![forbid(...)]`) for unused-dependency lints.
-pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> {
-    struct Sig<'t> {
-        text: &'t str,
-        pos: usize,
-        tokens: blaze_lex::Tokens<'t>,
-    }
-    impl<'t> Iterator for Sig<'t> {
-        type Item = (TokenKind, &'t str);
-        fn next(&mut self) -> Option<Self::Item> {
-            loop {
-                let token = self.tokens.next()?;
-                let start = self.pos;
-                self.pos = start.saturating_add(bstd::int::idx(token.len));
-                match token.kind {
-                    TokenKind::Whitespace
-                    | TokenKind::LineComment { .. }
-                    | TokenKind::BlockComment { .. } => continue,
-                    TokenKind::Eof => return None,
-                    kind => return Some((kind, self.text.get(start..self.pos).unwrap_or(""))),
-                }
-            }
-        }
-    }
-
-    let depth_of = |kind: TokenKind, depth: usize| -> usize {
-        if matches!(kind, TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace) {
-            depth.saturating_add(1)
-        } else if matches!(kind, TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace) {
-            depth.saturating_sub(1)
-        } else {
-            depth
-        }
-    };
-
-    let mut sig =
-        Sig { text, pos: 0, tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) }
-            .peekable();
-    let mut level: Option<UnusedDepLevel> = None;
-
-    loop {
-        if !matches!(sig.next(), Some((TokenKind::Pound, _)))
-            || !matches!(sig.next(), Some((TokenKind::Bang, _)))
-            || !matches!(sig.next(), Some((TokenKind::OpenBracket, _)))
-        {
-            return level;
-        }
-        let mut depth = 1usize;
-        let head = match sig.next() {
-            Some((TokenKind::Ident, word)) => word,
-            Some((kind, _)) => {
-                depth = depth_of(kind, depth);
-                while depth > 0 {
-                    let Some((k, _)) = sig.next() else { break };
-                    depth = depth_of(k, depth);
-                }
-                continue;
-            }
-            None => return level,
-        };
-        let attr_level = match head {
-            "allow" | "expect" => Some(UnusedDepLevel::Allow),
-            "warn" => Some(UnusedDepLevel::Warn),
-            "deny" => Some(UnusedDepLevel::Deny),
-            "forbid" => Some(UnusedDepLevel::Forbid),
-            _ => None,
-        };
-        if let Some(next_level) = attr_level.filter(|_| matches!(sig.peek(), Some(&(TokenKind::OpenParen, _)))) {
-            sig.next();
-            depth = depth.saturating_add(1);
-            let mut paren_depth = 1usize;
-            while paren_depth > 0 {
-                let Some((kind, word)) = sig.next() else {
-                    return level;
-                };
-                depth = depth_of(kind, depth);
-                paren_depth = depth_of(kind, paren_depth);
-                if paren_depth == 0 {
-                    break;
-                }
-                if paren_depth == 1 && kind == TokenKind::Ident {
-                    let mut matched = false;
-                    if matches!(sig.peek(), Some(&(TokenKind::Colon, _))) {
-                        sig.next();
-                        if matches!(sig.peek(), Some(&(TokenKind::Colon, _))) {
-                            sig.next();
-                            if let Some((TokenKind::Ident, second)) = sig.next() {
-                                matched = is_unused_dep_lint_name(Some(word), second);
-                            }
-                        }
-                    } else if !matches!(sig.peek(), Some(&(TokenKind::Eq, _))) {
-                        matched = is_unused_dep_lint_name(None, word);
-                    }
-                    if matched {
-                        level = Some(match level {
-                            Some(prev) => prev.override_with(next_level),
-                            None => next_level,
-                        });
-                    }
-                }
-            }
-        }
-        while depth > 0 {
-            let Some((kind, _)) = sig.next() else {
-                return level;
-            };
-            depth = depth_of(kind, depth);
-        }
-    }
+    UnusedDepLevel::resolve(workspace_level, member_level)
 }
 
 /// Whether `key` is referenced by any entry of `[features]` in `member`.
@@ -1106,12 +923,7 @@ fn resolve_member_lint_level(
         let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
             continue;
         };
-        if let Some(root_level) = parse_crate_root_lint_level(text) {
-            level = Some(match level {
-                Some(prev) => prev.override_with(root_level),
-                None => root_level,
-            });
-        }
+        level = UnusedDepLevel::resolve(level, parse_crate_root_lint_level(text));
     }
     Ok(level.unwrap_or(UnusedDepLevel::Deny))
 }
@@ -1858,8 +1670,7 @@ mod tests {
         SEMANTIC_DEPS_MAGIC, UnusedDepLevel, Vec, check_bdr4_part_semantic_deps,
         check_body_facts_semantic_deps, decode_member_deps, encode_member_deps,
         encode_semantic_deps, layout, line_deletion_fix, match_semantic_deps, member_deps_key,
-        owner_member, parse_crate_root_lint_level, parse_manifest_lint_level, semantic_deps_key,
-        semantic_deps_part_name,
+        owner_member, parse_manifest_lint_level, semantic_deps_key, semantic_deps_part_name,
     };
 
     #[test]
@@ -1886,45 +1697,6 @@ mod tests {
         let mut bad = [false; 3];
         assert!(!match_semantic_deps(b"BAD1\0\0\0\0", &targets, &mut bad));
         assert!(!match_semantic_deps(&encoded[..encoded.len() - 1], &targets, &mut bad));
-    }
-
-    #[test]
-    fn crate_root_lint_attribute_parsing_covers_allow_warn_deny_forbid_and_aliases() {
-        assert_eq!(parse_crate_root_lint_level("pub fn main() {}"), None);
-        assert_eq!(
-            parse_crate_root_lint_level("#![allow(unused_dependencies)]\npub fn f() {}"),
-            Some(UnusedDepLevel::Allow)
-        );
-        assert_eq!(
-            parse_crate_root_lint_level("#![allow(unused_crate_dependencies)]\npub fn f() {}"),
-            Some(UnusedDepLevel::Allow)
-        );
-        assert_eq!(
-            parse_crate_root_lint_level(
-                "#![allow(blaze::unused_dependency, reason = \"compat\")]\n"
-            ),
-            Some(UnusedDepLevel::Allow)
-        );
-        assert_eq!(
-            parse_crate_root_lint_level("#![expect(blaze::unused_dependencies)]\n"),
-            Some(UnusedDepLevel::Allow)
-        );
-        assert_eq!(
-            parse_crate_root_lint_level("// leading comment\n#![warn(unused_dependencies)]\n"),
-            Some(UnusedDepLevel::Warn)
-        );
-        // Forbid cannot be lowered by a later allow.
-        assert_eq!(
-            parse_crate_root_lint_level(
-                "#![forbid(unused_dependencies)]\n#![allow(unused_dependencies)]\n"
-            ),
-            Some(UnusedDepLevel::Forbid)
-        );
-        // Comments / strings after items do not count as inner attributes.
-        assert_eq!(
-            parse_crate_root_lint_level("pub fn f() {}\n#![allow(unused_dependencies)]\n"),
-            None
-        );
     }
 
     #[test]
