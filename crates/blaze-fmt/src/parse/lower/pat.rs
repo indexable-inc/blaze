@@ -1,7 +1,7 @@
 //! Patterns, with rustc's `parse_pat_with_range_pat` span: the pattern's first token to its
 //! last; an or-pattern starts at its leading `|` when it has one.
 
-use syntax::T;
+use syntax::SyntaxKind;
 use syntax::view::{self as ra, AstNode, HasName as _};
 
 use super::Lower;
@@ -16,7 +16,7 @@ impl Lower<'_> {
     pub(crate) fn pat_val(&self, pat: ra::Pat<'_>) -> ast::Pat {
         let span = self.nsp(pat.syntax());
         if matches!(pat, ra::Pat::IdentPat(_) | ra::Pat::WildcardPat(_))
-            && pat.syntax().child_token(T![:]).is_some()
+            && pat.syntax().child_token(SyntaxKind::COLON).is_some()
         {
             self.unsupported(span, "a typed binding pattern");
         }
@@ -57,9 +57,9 @@ impl Lower<'_> {
                 let Some(op) = super::expr::range_op(p.syntax()) else {
                     return self.pat_err(span);
                 };
-                let end = if op.kind() == T![..=] {
+                let end = if op.kind() == SyntaxKind::DOT2EQ {
                     ast::RangeEnd::Included(ast::RangeSyntax::DotDotEq)
-                } else if op.kind() == T![...] {
+                } else if op.kind() == SyntaxKind::DOT3 {
                     ast::RangeEnd::Included(ast::RangeSyntax::DotDotDot)
                 } else {
                     ast::RangeEnd::Excluded
@@ -109,7 +109,7 @@ impl Lower<'_> {
             ra::Pat::TuplePat(p) => {
                 let fields: ThinVec<ast::Pat> = p.fields().map(|f| self.pat_val(f)).collect();
                 // `(p)` is a parenthesized pattern; `(p,)` and `(..)` are tuples.
-                let trailing_comma = p.syntax().child_token(T![,]).is_some();
+                let trailing_comma = p.syntax().child_token(SyntaxKind::COMMA).is_some();
                 if !trailing_comma
                     && matches!(fields.as_slice(), [field] if !matches!(field.kind, ast::PatKind::Rest))
                 {
@@ -222,7 +222,7 @@ impl Lower<'_> {
                 if p.ref_token().is_none()
                     && p.mut_token().is_none()
                     && p.pat().is_none()
-                    && p.syntax().child_token(T![:]).is_none() =>
+                    && p.syntax().child_token(SyntaxKind::COLON).is_none() =>
             {
                 // `X..=Y` with plain names: rust-analyzer keeps them as bindings.
                 match p.name() {

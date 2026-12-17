@@ -3,7 +3,7 @@ use crate::grammar::attributes::OUTER_ATTR_FIRST;
 use super::*;
 
 pub(super) fn opt_generic_param_list<S: Sink>(p: &mut Parser<'_, S>) {
-    if p.at(T![<]) {
+    if p.at(L_ANGLE) {
         generic_param_list(p);
     }
 }
@@ -20,13 +20,13 @@ pub(super) fn generic_param_list<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn generic_param_list_here<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at(T![<]));
+    assert!(p.at(L_ANGLE));
     let m = p.start();
     delimited(
         p,
-        T![<],
-        T![>],
-        T![,],
+        L_ANGLE,
+        R_ANGLE,
+        COMMA,
         || "expected generic parameter".into(),
         GENERIC_PARAM_FIRST.union(OUTER_ATTR_FIRST),
         |p| {
@@ -41,14 +41,14 @@ fn generic_param_list_here<S: Sink>(p: &mut Parser<'_, S>) {
     m.complete(p, GENERIC_PARAM_LIST);
 }
 
-const GENERIC_PARAM_FIRST: TokenSet = TokenSet::new(&[IDENT, LIFETIME_IDENT, T![const]]);
+const GENERIC_PARAM_FIRST: TokenSet = TokenSet::new(&[IDENT, LIFETIME_IDENT, CONST_KW]);
 
 fn generic_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> bool {
     if p.at(LIFETIME_IDENT) {
         lifetime_param(p, m);
     } else if p.at(IDENT) {
         type_param(p, m);
-    } else if p.at(T![const]) {
+    } else if p.at(CONST_KW) {
         const_param(p, m);
     } else {
         m.abandon(p);
@@ -63,7 +63,7 @@ fn generic_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> bool {
 fn lifetime_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     assert!(p.at(LIFETIME_IDENT));
     lifetime(p);
-    if p.eat(T![:]) {
+    if p.eat(COLON) {
         lifetime_bounds(p);
     }
     m.complete(p, LIFETIME_PARAM);
@@ -74,13 +74,13 @@ fn lifetime_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 fn type_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     assert!(p.at(IDENT));
     name(p);
-    if p.at(T![:]) {
+    if p.at(COLON) {
         bounds(p);
     }
-    if p.at(T![=]) {
+    if p.at(EQ) {
         // test type_param_default
         // struct S<T = i32>;
-        p.bump(T![=]);
+        p.bump(EQ);
         types::type_(p);
     }
     m.complete(p, TYPE_PARAM);
@@ -89,15 +89,15 @@ fn type_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 // test const_param
 // struct S<const N: u32>;
 fn const_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.bump(T![const]);
+    p.bump(CONST_KW);
     name(p);
-    if p.at(T![:]) {
+    if p.at(COLON) {
         types::ascription(p);
     } else {
         p.error("missing type for const parameter");
     }
 
-    if p.eat(T![=]) {
+    if p.eat(EQ) {
         // test const_param_default_literal
         // struct A<const N: i32 = -1>;
 
@@ -115,13 +115,13 @@ fn const_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 fn lifetime_bounds<S: Sink>(p: &mut Parser<'_, S>) {
     let marker = p.start();
     while {
-        if !matches!(p.current(), LIFETIME_IDENT | T![>] | T![,]) {
+        if !matches!(p.current(), LIFETIME_IDENT | R_ANGLE | COMMA) {
             p.error("expected lifetime");
         }
 
         type_bound(p)
     } {
-        if !p.eat(T![+]) {
+        if !p.eat(PLUS) {
             break;
         }
     }
@@ -131,7 +131,7 @@ fn lifetime_bounds<S: Sink>(p: &mut Parser<'_, S>) {
 // test type_param_bounds
 // struct S<T: 'a + ?Sized + (Copy) + [const] Drop>;
 pub(super) fn bounds<S: Sink>(p: &mut Parser<'_, S>) {
-    p.expect_token(T![:]);
+    p.expect_token(COLON);
     bounds_without_colon(p);
 }
 
@@ -142,7 +142,7 @@ pub(super) fn bounds_without_colon<S: Sink>(p: &mut Parser<'_, S>) {
 
 pub(super) fn bounds_without_colon_m<S: Sink>(p: &mut Parser<'_, S>, marker: Marker) -> CompletedMarker {
     while type_bound(p) {
-        if !p.eat(T![+]) {
+        if !p.eat(PLUS) {
             break;
         }
     }
@@ -161,10 +161,10 @@ fn type_bound<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 
 fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     let m = p.start();
-    let has_paren = p.eat(T!['(']);
+    let has_paren = p.eat(L_PAREN);
     if p.at(LIFETIME_IDENT) {
         lifetime(p);
-    } else if p.at(T![use]) && p.nth_at(1, T![<]) {
+    } else if p.at(USE_KW) && p.nth_at(1, L_ANGLE) {
         // test precise_capturing
         // fn captures<'a: 'a, 'b: 'b, T>() -> impl Sized + use<'b, T, Self> {}
 
@@ -174,11 +174,11 @@ fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         let m = p.start();
         delimited(
             p,
-            T![<],
-            T![>],
-            T![,],
+            L_ANGLE,
+            R_ANGLE,
+            COMMA,
             || "expected identifier or lifetime".into(),
-            TokenSet::new(&[T![Self], IDENT, LIFETIME_IDENT]),
+            TokenSet::new(&[SELF_TYPE_KW, IDENT, LIFETIME_IDENT]),
             |p| {
                 if p.at(LIFETIME_IDENT) {
                     lifetime(p);
@@ -190,7 +190,7 @@ fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         );
         m.complete(p, USE_BOUND_GENERIC_ARGS);
     } else {
-        if p.at(T![for]) {
+        if p.at(FOR_KW) {
             // test for_binder_bound
             // fn foo<T: for<'a> [const] async Trait>() {}
             types::for_binder(p);
@@ -201,7 +201,7 @@ fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         }
     }
     if has_paren {
-        p.expect_token(T![')']);
+        p.expect_token(R_PAREN);
     }
     m.complete(p, TYPE_BOUND);
 
@@ -211,16 +211,16 @@ fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 /// rustc's `parse_trait_bound_modifiers` and the path after them. The modifiers' names are
 /// rustc's `as_str`, for its `PolarityAndModifiers` error.
 fn path_type_bound<S: Sink>(p: &mut Parser<'_, S>) -> Result<(), ()> {
-    let constness = if p.eat(T![~]) {
-        p.expect_token(T![const]);
+    let constness = if p.eat(TILDE) {
+        p.expect_token(CONST_KW);
         "[const]"
-    } else if p.eat(T!['[']) {
+    } else if p.eat(L_BRACK) {
         // test maybe_const_trait_bound
         // const fn foo(_: impl [const] Trait) {}
-        p.expect_token(T![const]);
-        p.expect_token(T![']']);
+        p.expect_token(CONST_KW);
+        p.expect_token(R_BRACK);
         "[const]"
-    } else if p.eat(T![const]) {
+    } else if p.eat(CONST_KW) {
         // test const_trait_bound
         // const fn foo(_: impl const Trait) {}
         "const"
@@ -229,15 +229,15 @@ fn path_type_bound<S: Sink>(p: &mut Parser<'_, S>) -> Result<(), ()> {
     };
     // test async_trait_bound
     // fn async_foo(_: impl async Fn(&i32)) {}
-    let asyncness = if p.eat(T![async]) { "async" } else { "" };
+    let asyncness = if p.eat(ASYNC_KW) { "async" } else { "" };
     // test question_for_type_trait_bound
     // fn f<T>() where T: for<> ?Sized {}
 
     // test negative_trait_bound
     // fn f<T: !Copy>() where T: ?Sized + !Send {}
-    let polarity = if p.eat(T![?]) {
+    let polarity = if p.eat(QUESTION) {
         "?"
-    } else if p.eat(T![!]) {
+    } else if p.eat(BANG) {
         "!"
     } else {
         ""
@@ -259,11 +259,11 @@ fn path_type_bound<S: Sink>(p: &mut Parser<'_, S>) -> Result<(), ()> {
         types::path_type_bounds(p, false);
         // test_err type_bounds_macro_call_recovery
         // fn foo<T: T![], T: T!, T: T!{}>() -> Box<T! + T!{}> {}
-        if p.at(T![!]) {
+        if p.at(BANG) {
             let m = p.start();
-            p.bump(T![!]);
+            p.bump(BANG);
             p.error("unexpected `!` in type path, macro calls are not allowed here");
-            if p.at_ts(TokenSet::new(&[T!['{'], T!['['], T!['(']])) {
+            if p.at_ts(TokenSet::new(&[L_CURLY, L_BRACK, L_PAREN])) {
                 items::token_tree(p);
             }
             m.complete(p, ERROR);
@@ -290,22 +290,22 @@ pub(super) fn opt_where_clause_with_delegation<S: Sink>(
     p: &mut Parser<'_, S>,
     can_delegate: bool,
 ) {
-    if !p.at(T![where]) {
+    if !p.at(WHERE_KW) {
         return;
     }
     let m = p.start();
-    p.bump(T![where]);
+    p.bump(WHERE_KW);
 
     let mut at_clause = at_where_tail(p);
     while !at_clause && is_where_predicate(p) {
         where_predicate(p);
 
-        let comma = p.eat(T![,]);
+        let comma = p.eat(COMMA);
         // Without a comma there is no new predicate named `by`. Leave
         // even `by ::path` and `by <T as Trait>::VALUE` to the impl parser.
         if verify::clause_after_predicate(p, comma)
-            || (can_delegate && !comma && p.at_contextual_kw(T![by]))
-            || matches!(p.current(), T!['{'] | T![;] | T![=])
+            || (can_delegate && !comma && p.at_contextual_kw(BY_KW))
+            || matches!(p.current(), L_CURLY | SEMICOLON | EQ)
         {
             break;
         }
@@ -319,34 +319,34 @@ pub(super) fn opt_where_clause_with_delegation<S: Sink>(
 
     fn at_where_tail<S: Sink>(p: &Parser<'_, S>) -> bool {
         items::at_using_clause(p)
-            || (p.at_contextual_kw(T![by])
+            || (p.at_contextual_kw(BY_KW)
                 && expressions::EXPR_FIRST.contains(p.nth(1))
                 && verify::follows_clause_keyword(p))
     }
 
     fn is_where_predicate<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         let kind = p.current();
-        if kind == T![const] {
-            p.nth_at(1, T!['{'])
-        } else if kind == T!['{'] {
+        if kind == CONST_KW {
+            p.nth_at(1, L_CURLY)
+        } else if kind == L_CURLY {
             types::at_record_type_arg(p)
         } else {
-            kind != T![impl] && types::TYPE_FIRST.contains(kind)
-                && (kind != T![type] || !verify::at_type_item(p))
+            kind != IMPL_KW && types::TYPE_FIRST.contains(kind)
+                && (kind != TYPE_KW || !verify::at_type_item(p))
         }
     }
 }
 
 fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
-    if p.at(T![const]) && p.nth_at(1, T!['{']) {
+    if p.at(CONST_KW) && p.nth_at(1, L_CURLY) {
         // `where const { COND }` is checked for the comptime feature during lowering.
         expressions::const_block(p);
     } else {
         if p.at(LIFETIME_IDENT) {
             lifetime(p);
         } else {
-            if p.at(T![for]) {
+            if p.at(FOR_KW) {
                 // test where_pred_for
                 // fn for_trait<F>()
                 // where
@@ -356,7 +356,7 @@ fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
             }
             types::type_(p);
         }
-        if p.at(T![:]) {
+        if p.at(COLON) {
             bounds(p);
         } else {
             p.error("expected colon");

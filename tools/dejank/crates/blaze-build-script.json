@@ -250,6 +250,7 @@
     "notes": "Clean sans-IO #![no_std] crate split between minimal default surface (instr, outputs, cx) and opt-in runner feature; native FileArea rehashing and direct directory runner workspace read tracking belong to crates/blaze-proc-macro. H282 static review found no workspace signature mismatches against local origin/main. Replaced the listed Stage-0 calls. No builds or tests ran."
   },
   "conclusions": [
+    "H511 ScriptCx forwards the CrateItemKey to the inner host’s allows_library_macros method. Added a test for matching and non-matching keys. Static review only. No compilation or tests ran.",
     "H460 static audit and edits only. No local builds, checks or tests ran. No stale #4292 caller found. The unsafe tokens in safety.rs and probe sources in pinned.rs are data.",
     "Hardcoded 32-slot C compile cache was replaced with content-keyed dependency branches (#3881).",
     "Full 48-file sweep completed with zero remaining in-crate P0/P1 findings; preserves #![no_std], both default and runner feature sets, and Stage-0 compatibility (#3941).",

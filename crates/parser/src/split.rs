@@ -9,7 +9,7 @@ pub use lexical::split_top_level_chunks;
 
 use crate::{
     SyntaxKind::{self, EOF, LAZY_BODY, SOURCE_FILE},
-    T, Tokens,
+    Tokens,
     event::EventDrive,
     grammar::entry::top::{source_header, source_items},
     parser::{Parser, closed_curlies},
@@ -49,14 +49,14 @@ fn cuts(input: Tokens<'_>, start: usize, target: usize) -> Vec<usize> {
         if kind == EOF {
             break;
         }
-        let lazy = kind == T!['{'] && input.contextual_kind(at) == LAZY_BODY;
+        let lazy = kind == SyntaxKind::L_CURLY && input.contextual_kind(at) == LAZY_BODY;
         if !lazy {
-            if matches!(kind, T!['('] | T!['['] | T!['{']) {
+            if matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
                 depth += 1;
-            } else if matches!(kind, T![')'] | T![']'] | T!['}']) {
+            } else if matches!(kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
                 depth = depth.saturating_sub(1);
             }
-            if !matches!(kind, T!['}'] | T![;]) {
+            if !matches!(kind, SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON) {
                 continue;
             }
         }
@@ -143,7 +143,7 @@ fn indexed(
         let prior = if i == 0 {
             previous
         } else if input.contextual_kind(start - 1) == LAZY_BODY {
-            Some(T!['}'])
+            Some(SyntaxKind::R_CURLY)
         } else {
             Some(input.kind(start - 1))
         };

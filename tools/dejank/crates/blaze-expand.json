@@ -362,6 +362,7 @@
     "H207 closed remaining Stage-0, finite-enum wildcard, unchecked alignment/cast, allocation/expansion-size DoS, and reachable panic paths across 32 production files; #![forbid(unsafe_code)] remains blocked by external unsafe trait Portable (32 impls) and Checked::atoms.",
     "H452 reviewed all 59 files in #4284 and external callers statically. No confirmed new regression or stale external call was found. No builds or tests ran.",
     "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins.",
-    "H478 covers src and tests for 2026.11. Examples still use std collections and numeric casts. The manifest still inherits Rust 2024. The caller owns depth across successive expansions and the new tests exercise Depth::deeper on returned calls. Static review only. Feature combinations and tests remain uncompiled."
+    "H478 covers src and tests for 2026.11. Examples still use std collections and numeric casts. The manifest still inherits Rust 2024. The caller owns depth across successive expansions and the new tests exercise Depth::deeper on returned calls. Static review only. Feature combinations and tests remain uncompiled.",
+    "H511 Re-exported CrateItemKey for ExpandCx implementors and replaced T! calls in rule input with explicit SyntaxKind variants. Static review only. No compilation or tests ran."
   ]
 }

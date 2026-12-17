@@ -28,7 +28,7 @@ use super::{
     },
     err_to_msg,
 };
-use crate::{Edition, SyntaxKind, T, syntax_kind::keywords};
+use crate::{Edition, SyntaxKind, syntax_kind::keywords};
 
 #[path = "pmull_outline.rs"]
 mod pmull_outline;
@@ -48,31 +48,31 @@ const FIRST: [SyntaxKind; 256] = {
         b += 1;
     }
     let punct: [SyntaxKind; 25] = [
-        T![;],
-        T![,],
-        T![.],
-        T!['('],
-        T![')'],
-        T!['{'],
-        T!['}'],
-        T!['['],
-        T![']'],
-        T![@],
-        T![~],
-        T![?],
-        T![:],
-        T![$],
-        T![=],
-        T![!],
-        T![<],
-        T![>],
-        T![-],
-        T![&],
-        T![|],
-        T![+],
-        T![*],
-        T![^],
-        T![%],
+        SyntaxKind::SEMICOLON,
+        SyntaxKind::COMMA,
+        SyntaxKind::DOT,
+        SyntaxKind::L_PAREN,
+        SyntaxKind::R_PAREN,
+        SyntaxKind::L_CURLY,
+        SyntaxKind::R_CURLY,
+        SyntaxKind::L_BRACK,
+        SyntaxKind::R_BRACK,
+        SyntaxKind::AT,
+        SyntaxKind::TILDE,
+        SyntaxKind::QUESTION,
+        SyntaxKind::COLON,
+        SyntaxKind::DOLLAR,
+        SyntaxKind::EQ,
+        SyntaxKind::BANG,
+        SyntaxKind::L_ANGLE,
+        SyntaxKind::R_ANGLE,
+        SyntaxKind::MINUS,
+        SyntaxKind::AMP,
+        SyntaxKind::PIPE,
+        SyntaxKind::PLUS,
+        SyntaxKind::STAR,
+        SyntaxKind::CARET,
+        SyntaxKind::PERCENT,
     ];
     let mut i = 0;
     while i < punct.len() {
@@ -374,11 +374,11 @@ pub(super) fn special(
                 (kind == SyntaxKind::COMMENT || !classes.bare_cr(bytes, at..end)).then_some((kind, end - at))
             }
             Some(b'*') => block_comment(bytes, at, classes),
-            Some(_) | None => Some((T![/], 1)),
+            Some(_) | None => Some((SyntaxKind::SLASH, 1)),
         },
         b'#' => match byte(at + 1) {
             Some(b'"' | b'#') => None,
-            Some(_) | None => Some((T![#], 1)),
+            Some(_) | None => Some((SyntaxKind::POUND, 1)),
         },
         b'"' => {
             let (close, escaped) = close_quote(bytes, at + 1, classes)?;
@@ -457,7 +457,7 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
                         return Some(start + 2 - at);
                     }
                 }
-                if kind == T![#] {
+                if kind == SyntaxKind::POUND {
                     match next_token_byte(text, start + 1, classes)? {
                         b'[' if brackets < 64 => attributes |= 1 << brackets,
                         b'[' => return None,

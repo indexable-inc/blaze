@@ -14,14 +14,24 @@
 
 use crate::{
     SyntaxKind::{self, EOF, IDENT, OUTER_DOC_COMMENT},
-    T, Tokens,
+    Tokens,
 };
 
 /// The kinds [`lazy_block_len`] watches. Every other token, most of a body,
 /// only moves the scan on, unless it is the one right after an attribute.
 const WATCHED: [bool; SyntaxKind::__LAST.index() + 1] = {
     let mut watched = [false; SyntaxKind::__LAST.index() + 1];
-    let kinds = [EOF, T!['{'], T!['}'], T!['['], T![']'], T![#], T![<], OUTER_DOC_COMMENT, IDENT];
+    let kinds = [
+        EOF,
+        SyntaxKind::L_CURLY,
+        SyntaxKind::R_CURLY,
+        SyntaxKind::L_BRACK,
+        SyntaxKind::R_BRACK,
+        SyntaxKind::POUND,
+        SyntaxKind::L_ANGLE,
+        OUTER_DOC_COMMENT,
+        IDENT
+    ];
     let mut i = 0;
     while i < kinds.len() {
         watched[kinds[i].index()] = true;
@@ -42,7 +52,7 @@ const WATCHED: [bool; SyntaxKind::__LAST.index() + 1] = {
 /// checked by the same rules from the bytes: one token.
 pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<u32> {
     let input = input.into();
-    if start >= input.len() || input.kind(start) != T!['{'] {
+    if start >= input.len() || input.kind(start) != SyntaxKind::L_CURLY {
         return None;
     }
     if input.contextual_kind(start) == SyntaxKind::LAZY_BODY {
@@ -69,12 +79,12 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
         if kind == EOF {
             return None;
         }
-        if kind == T!['{'] {
+        if kind == SyntaxKind::L_CURLY {
             // A nested outline token already includes its matching close.
             if input.contextual_kind(at) != SyntaxKind::LAZY_BODY {
                 depth += 1;
             }
-        } else if kind == T!['}'] {
+        } else if kind == SyntaxKind::R_CURLY {
             if attribute_before {
                 return None;
             }
@@ -82,25 +92,30 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
             if depth == 0 {
                 return u32::try_from(at + 1 - start).ok();
             }
-        } else if kind == T!['['] {
+        } else if kind == SyntaxKind::L_BRACK {
             brackets += 1;
-        } else if kind == T![']'] {
+        } else if kind == SyntaxKind::R_BRACK {
             brackets = brackets.saturating_sub(1);
             let top = if brackets < 64 { 1u64 << brackets } else { 0 };
             if attributes & top != 0 {
                 attributes &= !top;
                 after_attribute = true;
             }
-        } else if kind == T![#] && next == T!['['] {
+        } else if kind == SyntaxKind::POUND && next == SyntaxKind::L_BRACK {
             if brackets >= 64 {
                 return None;
             }
             attributes |= 1 << brackets;
-        } else if matches!(kind, T![#] | T![<]) && matches!(next, T!['{'] | T!['}']) {
+        } else if matches!(kind, SyntaxKind::POUND | SyntaxKind::L_ANGLE)
+            && matches!(next, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY)
+        {
             return None;
         } else if kind == OUTER_DOC_COMMENT {
             after_attribute = true;
-        } else if kind == IDENT && input.contextual_kind(at) == T![builtin] && next == T![#] {
+        } else if kind == IDENT
+            && input.contextual_kind(at) == SyntaxKind::BUILTIN_KW
+            && next == SyntaxKind::POUND
+        {
             return None;
         }
         at += 1;
@@ -117,10 +132,13 @@ mod tests {
     #[test]
     fn a_nested_lazy_body_does_not_take_its_parents_close() {
         let mut input = Input::with_capacity(4);
-        input.push(T!['{'], Edition::CURRENT);
-        input.push_word(crate::word(T!['{'], SyntaxKind::LAZY_BODY, Edition::CURRENT), false);
-        input.push(T!['}'], Edition::CURRENT);
-        input.push(T!['}'], Edition::CURRENT);
+        input.push(SyntaxKind::L_CURLY, Edition::CURRENT);
+        input.push_word(
+            crate::word(SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY, Edition::CURRENT),
+            false
+        );
+        input.push(SyntaxKind::R_CURLY, Edition::CURRENT);
+        input.push(SyntaxKind::R_CURLY, Edition::CURRENT);
         assert_eq!(lazy_block_len(&input, 1), Some(1));
         assert_eq!(lazy_block_len(&input, 0), Some(3));
         assert_eq!(lazy_block_len(&input, usize::MAX), None);
@@ -129,7 +147,7 @@ mod tests {
     /// Reference scan without [`WATCHED`], using an unbounded attribute stack.
     fn reference(input: &Input, start: usize) -> Option<u32> {
         let input = Tokens::from(input);
-        if input.kind(start) != T!['{'] {
+        if input.kind(start) != SyntaxKind::L_CURLY {
             return None;
         }
         let (mut depth, mut brackets) = (0usize, 0usize);
@@ -141,9 +159,9 @@ mod tests {
             let attribute_before = core::mem::replace(&mut after_attribute, false);
             if kind == EOF {
                 return None;
-            } else if kind == T!['{'] {
+            } else if kind == SyntaxKind::L_CURLY {
                 depth += 1;
-            } else if kind == T!['}'] {
+            } else if kind == SyntaxKind::R_CURLY {
                 if attribute_before {
                     return None;
                 }
@@ -151,21 +169,26 @@ mod tests {
                 if depth == 0 {
                     return u32::try_from(at + 1 - start).ok();
                 }
-            } else if kind == T!['['] {
+            } else if kind == SyntaxKind::L_BRACK {
                 brackets += 1;
-            } else if kind == T![']'] {
+            } else if kind == SyntaxKind::R_BRACK {
                 brackets = brackets.saturating_sub(1);
                 if attributes.last() == Some(&brackets) {
                     attributes.pop();
                     after_attribute = true;
                 }
-            } else if kind == T![#] && next == T!['['] {
+            } else if kind == SyntaxKind::POUND && next == SyntaxKind::L_BRACK {
                 attributes.push(brackets);
-            } else if matches!(kind, T![#] | T![<]) && matches!(next, T!['{'] | T!['}']) {
+            } else if matches!(kind, SyntaxKind::POUND | SyntaxKind::L_ANGLE)
+                && matches!(next, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY)
+            {
                 return None;
             } else if kind == OUTER_DOC_COMMENT {
                 after_attribute = true;
-            } else if kind == IDENT && input.contextual_kind(at) == T![builtin] && next == T![#] {
+            } else if kind == IDENT
+                && input.contextual_kind(at) == SyntaxKind::BUILTIN_KW
+                && next == SyntaxKind::POUND
+            {
                 return None;
             }
             at += 1;
@@ -178,13 +201,13 @@ mod tests {
     fn an_attribute_past_the_stack_word_parses_the_body() {
         for (deep, expect_lazy) in [(63, true), (64, false)] {
             let mut input = Input::with_capacity(2 * deep + 8);
-            input.push(T!['{'], Edition::CURRENT);
-            (0..deep).for_each(|_| input.push(T!['['], Edition::CURRENT));
-            input.push(T![#], Edition::CURRENT);
-            input.push(T!['['], Edition::CURRENT);
-            input.push(T![']'], Edition::CURRENT);
-            (0..deep).for_each(|_| input.push(T![']'], Edition::CURRENT));
-            input.push(T!['}'], Edition::CURRENT);
+            input.push(SyntaxKind::L_CURLY, Edition::CURRENT);
+            (0..deep).for_each(|_| input.push(SyntaxKind::L_BRACK, Edition::CURRENT));
+            input.push(SyntaxKind::POUND, Edition::CURRENT);
+            input.push(SyntaxKind::L_BRACK, Edition::CURRENT);
+            input.push(SyntaxKind::R_BRACK, Edition::CURRENT);
+            (0..deep).for_each(|_| input.push(SyntaxKind::R_BRACK, Edition::CURRENT));
+            input.push(SyntaxKind::R_CURLY, Edition::CURRENT);
             assert_eq!(lazy_block_len(&input, 0).is_some(), expect_lazy, "{deep} deep");
             assert!(reference(&input, 0).is_some(), "the reference keeps a stack of any depth");
         }
@@ -197,25 +220,26 @@ mod tests {
     fn skipping_unwatched_tokens_keeps_every_answer() {
         let mut rng = SplitMix64::new(17);
         let kinds = [
-            T!['{'],
-            T!['}'],
-            T!['['],
-            T![']'],
-            T![#],
-            T![<],
+            SyntaxKind::L_CURLY,
+            SyntaxKind::R_CURLY,
+            SyntaxKind::L_BRACK,
+            SyntaxKind::R_BRACK,
+            SyntaxKind::POUND,
+            SyntaxKind::L_ANGLE,
             OUTER_DOC_COMMENT,
             IDENT,
-            T![;],
-            T![fn],
+            SyntaxKind::SEMICOLON,
+            SyntaxKind::FN_KW,
             SyntaxKind::INT_NUMBER,
-            T![,],
-            T![>],
+            SyntaxKind::COMMA,
+            SyntaxKind::R_ANGLE,
         ];
         for _ in 0..4000 {
             let mut input = Input::with_capacity(40);
             for _ in 0..rng.index(40) {
                 match kinds[rng.index(kinds.len())] {
-                    IDENT if rng.index(4) == 0 => input.push_ident(T![builtin], Edition::CURRENT),
+                    IDENT if rng.index(4) == 0 =>
+                        input.push_ident(SyntaxKind::BUILTIN_KW, Edition::CURRENT),
                     IDENT => input.push_ident(IDENT, Edition::CURRENT),
                     kind => input.push(kind, Edition::CURRENT),
                 }

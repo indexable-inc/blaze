@@ -39,22 +39,22 @@ use super::*;
 
 /// The tokens after `uniq` that keep it the name of a type: a path's `<` or `::`, a type macro's
 /// `!`, and a lifetime (no type starts with one).
-const TYPE_GOES_ON: TokenSet = TokenSet::new(&[T![<], T![:], T![!], LIFETIME_IDENT]);
+const TYPE_GOES_ON: TokenSet = TokenSet::new(&[L_ANGLE, COLON, BANG, LIFETIME_IDENT]);
 
 /// The tokens after `uniq` that keep it an expression of its own: a path's `<` or `::`, a macro
 /// call's `!`, a field's, method's or range's `.`, a struct literal's `{`, and an attribute's
 /// `#`.
 const EXPR_GOES_ON: TokenSet =
-    TokenSet::new(&[T![<], T![:], T![!], T![.], T!['{'], T![#]]);
+    TokenSet::new(&[L_ANGLE, COLON, BANG, DOT, L_CURLY, POUND]);
 
 /// The tokens after `uniq` that keep it a pattern of its own: a path's `<` or `::`, a macro
 /// call's `!`, and the `.` of a range from a constant `uniq`.
-const PAT_GOES_ON: TokenSet = TokenSet::new(&[T![<], T![:], T![!], T![.]]);
+const PAT_GOES_ON: TokenSet = TokenSet::new(&[L_ANGLE, COLON, BANG, DOT]);
 
 /// Whether the parser, just past the `&` of a reference pattern, is at the keyword `uniq` of
 /// `&uniq pat`.
 pub(super) fn at_ref_pat<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at_contextual_kw(T![uniq])
+    p.at_contextual_kw(UNIQ_KW)
         && p.uniq_gate(0)
         && !PAT_GOES_ON.contains(p.nth(1))
         && patterns::PATTERN_FIRST.contains(p.nth(1))
@@ -63,7 +63,7 @@ pub(super) fn at_ref_pat<S: Sink>(p: &Parser<'_, S>) -> bool {
 /// Whether the parser, just past the `&` and lifetime of a reference type, is at the keyword
 /// `uniq` of `&uniq T`.
 pub(super) fn at_type<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at_contextual_kw(T![uniq])
+    p.at_contextual_kw(UNIQ_KW)
         && p.uniq_gate(0)
         && !TYPE_GOES_ON.contains(p.nth(1))
         && types::TYPE_FIRST.contains(p.nth(1))
@@ -72,7 +72,7 @@ pub(super) fn at_type<S: Sink>(p: &Parser<'_, S>) -> bool {
 /// Whether the parser, just past the `&` of a borrow, is at the keyword `uniq` of
 /// `&uniq expr`.
 pub(super) fn at_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at_contextual_kw(T![uniq])
+    p.at_contextual_kw(UNIQ_KW)
         && p.uniq_gate(0)
         && !EXPR_GOES_ON.contains(p.nth(1))
         && expressions::EXPR_FIRST.contains(p.nth(1))
@@ -81,11 +81,11 @@ pub(super) fn at_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
 /// Whether token `n` is the `uniq` of a receiver `&uniq self`; the caller checks that an
 /// isolated `self` follows it.
 pub(super) fn nth_at_receiver<S: Sink>(p: &Parser<'_, S>, n: usize) -> bool {
-    p.nth_at_contextual_kw(n, T![uniq]) && p.uniq_gate(n)
+    p.nth_at_contextual_kw(n, UNIQ_KW) && p.uniq_gate(n)
 }
 
 /// Whether the parser, just past the `ref` of a binding, is at the keyword `uniq` of
 /// `ref uniq x`.
 pub(super) fn at_ref_binding<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at_contextual_kw(T![uniq]) && p.uniq_gate(0) && p.nth_at(1, IDENT)
+    p.at_contextual_kw(UNIQ_KW) && p.uniq_gate(0) && p.nth_at(1, IDENT)
 }

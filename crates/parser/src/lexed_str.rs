@@ -41,7 +41,6 @@ use crate::unescape::{
 use crate::{
     Edition, Message,
     SyntaxKind::{self, *},
-    T,
 };
 
 /// The tokens of a text, the last an `EOF` of no length.
@@ -453,7 +452,7 @@ impl<'a> Converter<'a> {
                         .then(|| scan::body_len(text, self.offset, classes));
                     match body {
                         Some(Some(len)) => self.push(LAZY_BODY, len),
-                        Some(None) | None => self.push(T!['{'], 1),
+                        Some(None) | None => self.push(L_CURLY, 1),
                     }
                     continue;
                 }
@@ -670,33 +669,33 @@ impl<'a> Converter<'a> {
                     LIFETIME_IDENT
                 }
 
-                rustc_lexer::TokenKind::Semi => T![;],
-                rustc_lexer::TokenKind::Comma => T![,],
-                rustc_lexer::TokenKind::Dot => T![.],
-                rustc_lexer::TokenKind::OpenParen => T!['('],
-                rustc_lexer::TokenKind::CloseParen => T![')'],
-                rustc_lexer::TokenKind::OpenBrace => T!['{'],
-                rustc_lexer::TokenKind::CloseBrace => T!['}'],
-                rustc_lexer::TokenKind::OpenBracket => T!['['],
-                rustc_lexer::TokenKind::CloseBracket => T![']'],
-                rustc_lexer::TokenKind::At => T![@],
-                rustc_lexer::TokenKind::Pound => T![#],
-                rustc_lexer::TokenKind::Tilde => T![~],
-                rustc_lexer::TokenKind::Question => T![?],
-                rustc_lexer::TokenKind::Colon => T![:],
-                rustc_lexer::TokenKind::Dollar => T![$],
-                rustc_lexer::TokenKind::Eq => T![=],
-                rustc_lexer::TokenKind::Bang => T![!],
-                rustc_lexer::TokenKind::Lt => T![<],
-                rustc_lexer::TokenKind::Gt => T![>],
-                rustc_lexer::TokenKind::Minus => T![-],
-                rustc_lexer::TokenKind::And => T![&],
-                rustc_lexer::TokenKind::Or => T![|],
-                rustc_lexer::TokenKind::Plus => T![+],
-                rustc_lexer::TokenKind::Star => T![*],
-                rustc_lexer::TokenKind::Slash => T![/],
-                rustc_lexer::TokenKind::Caret => T![^],
-                rustc_lexer::TokenKind::Percent => T![%],
+                rustc_lexer::TokenKind::Semi => SEMICOLON,
+                rustc_lexer::TokenKind::Comma => COMMA,
+                rustc_lexer::TokenKind::Dot => DOT,
+                rustc_lexer::TokenKind::OpenParen => L_PAREN,
+                rustc_lexer::TokenKind::CloseParen => R_PAREN,
+                rustc_lexer::TokenKind::OpenBrace => L_CURLY,
+                rustc_lexer::TokenKind::CloseBrace => R_CURLY,
+                rustc_lexer::TokenKind::OpenBracket => L_BRACK,
+                rustc_lexer::TokenKind::CloseBracket => R_BRACK,
+                rustc_lexer::TokenKind::At => AT,
+                rustc_lexer::TokenKind::Pound => POUND,
+                rustc_lexer::TokenKind::Tilde => TILDE,
+                rustc_lexer::TokenKind::Question => QUESTION,
+                rustc_lexer::TokenKind::Colon => COLON,
+                rustc_lexer::TokenKind::Dollar => DOLLAR,
+                rustc_lexer::TokenKind::Eq => EQ,
+                rustc_lexer::TokenKind::Bang => BANG,
+                rustc_lexer::TokenKind::Lt => L_ANGLE,
+                rustc_lexer::TokenKind::Gt => R_ANGLE,
+                rustc_lexer::TokenKind::Minus => MINUS,
+                rustc_lexer::TokenKind::And => AMP,
+                rustc_lexer::TokenKind::Or => PIPE,
+                rustc_lexer::TokenKind::Plus => PLUS,
+                rustc_lexer::TokenKind::Star => STAR,
+                rustc_lexer::TokenKind::Slash => SLASH,
+                rustc_lexer::TokenKind::Caret => CARET,
+                rustc_lexer::TokenKind::Percent => PERCENT,
                 rustc_lexer::TokenKind::Unknown => ERROR,
                 rustc_lexer::TokenKind::UnknownPrefix if token_text == "builtin" => IDENT,
                 // The prefix is the identifier it spells, keyword or not, in every edition.

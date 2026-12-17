@@ -2,7 +2,7 @@ use core::cell::Cell;
 
 use crate::{
     ChunkPar, Edition, LexedStr, Message, SerialChunkPar, SyntaxKind, TopEntryPoint::SourceFile,
-    Sink, T, TreeSink, event, grammar, parser::Parser, sink::EventSink,
+    Sink, TreeSink, event, grammar, parser::Parser, sink::EventSink,
 };
 
 /// Dispatch interleaved lanes backwards, then return each result at its original index.
@@ -165,9 +165,9 @@ fn empty_nodes_retain_the_last_emitted_kind() {
     let input = crate::Input::with_capacity(0);
     let mut sink = EventSink::for_tokens(1);
     let mut output = crate::Output::default();
-    sink.token(T![async], 1);
+    sink.token(SyntaxKind::ASYNC_KW, 1);
     sink.flush(&mut output);
-    for expected in [T![async], T!['}']] {
+    for expected in [SyntaxKind::ASYNC_KW, SyntaxKind::R_CURLY] {
         let mark = sink.start(0);
         let done = sink.complete(mark, SyntaxKind::ERROR, 0);
         assert_eq!(sink.last_token(done.end, (&input).into()), Some(expected));
@@ -188,17 +188,17 @@ fn recovery_matches_stack_pairing_on_broken_braces_and_lazy_bodies() {
             let (kind, context) = match code % 3 {
                 0 => {
                     stack.push(at);
-                    (T!['{'], SyntaxKind::EOF)
+                    (SyntaxKind::L_CURLY, SyntaxKind::EOF)
                 }
                 1 => {
                     if let Some(open) = stack.pop() {
                         expected |= 1u64 << open;
                     }
-                    (T!['}'], SyntaxKind::EOF)
+                    (SyntaxKind::R_CURLY, SyntaxKind::EOF)
                 }
                 _ => {
                     expected |= 1u64 << at;
-                    (T!['{'], SyntaxKind::LAZY_BODY)
+                    (SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY)
                 }
             };
             code /= 3;

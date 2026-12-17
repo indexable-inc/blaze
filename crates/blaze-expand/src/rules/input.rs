@@ -6,7 +6,7 @@ use crate::frame::Frame;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
-use parser::{PrefixEntryPoint, Step, SyntaxKind, T, Tokens};
+use parser::{PrefixEntryPoint, Step, SyntaxKind, Tokens};
 
 use super::{At, CallError, Def, DefTok, Engine, First, Msg, SITE};
 use crate::{
@@ -449,7 +449,7 @@ impl<'c, 'f> View<'c, 'f> {
                 Step::Token { kind, n_input_tokens } => {
                     // `A + B`, `dyn A + B`, `impl A + B`: a `+` of the type's bounds.
                     if depth == 2
-                        && kind == T![+]
+                        && kind == SyntaxKind::PLUS
                         && second == Some(SyntaxKind::TYPE_BOUND_LIST)
                         && matches!(root, Some(SyntaxKind::DYN_TRAIT_TYPE | SyntaxKind::IMPL_TRAIT_TYPE))
                     {
@@ -656,7 +656,7 @@ fn words_range<'s>(
             }
             TokenKind::Ident { raw, .. } => {
                 if text == "_" {
-                    plain(T![_])
+                    plain(SyntaxKind::UNDERSCORE)
                 } else if raw == Raw::Yes {
                     plain(match text.starts_with('\'') {
                         true => SyntaxKind::LIFETIME_IDENT,
@@ -684,16 +684,16 @@ fn words_range<'s>(
                 }
                 word
             }
-            TokenKind::Open(Delim::Paren) => plain(T!['(']),
-            TokenKind::Open(Delim::Brace) => plain(T!['{']),
-            TokenKind::Open(Delim::Bracket) => plain(T!['[']),
+            TokenKind::Open(Delim::Paren) => plain(SyntaxKind::L_PAREN),
+            TokenKind::Open(Delim::Brace) => plain(SyntaxKind::L_CURLY),
+            TokenKind::Open(Delim::Bracket) => plain(SyntaxKind::L_BRACK),
             TokenKind::Open(Delim::Invisible) => {
                 fragment = parser::FRAGMENT;
                 continue;
             }
-            TokenKind::Close(Delim::Paren) => plain(T![')']),
-            TokenKind::Close(Delim::Brace) => plain(T!['}']),
-            TokenKind::Close(Delim::Bracket) => plain(T![']']),
+            TokenKind::Close(Delim::Paren) => plain(SyntaxKind::R_PAREN),
+            TokenKind::Close(Delim::Brace) => plain(SyntaxKind::R_CURLY),
+            TokenKind::Close(Delim::Bracket) => plain(SyntaxKind::R_BRACK),
             TokenKind::Close(Delim::Invisible) => continue,
         };
         lifetime = false;

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use crate::{
     Edition, Message,
     SyntaxKind::{self, EOF, ERROR},
-    T, TokenSet,
+    TokenSet,
     event::Events,
     input::Tokens,
     sink::{EventSink, Sink},
@@ -93,9 +93,9 @@ pub(super) fn closed_curlies(inp: Tokens<'_>) -> Vec<u64> {
         let kind = inp.kind(at);
         if kind == EOF {
             available = 0;
-        } else if kind == T!['}'] {
+        } else if kind == SyntaxKind::R_CURLY {
             available += 1;
-        } else if kind == T!['{'] {
+        } else if kind == SyntaxKind::L_CURLY {
             if inp.contextual_kind(at) != SyntaxKind::LAZY_BODY {
                 if available == 0 {
                     continue;
@@ -368,19 +368,19 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Whether `!` at `self.pos` starts a Blaze 2040 effect row (`! E`, `! {Alloc, Fs}`, `! {}`)
     /// rather than a Rust `MACRO_TYPE` (`m!{u8}`, `m!(u8)`).
     pub(crate) fn at_ret_effect_bang(&self) -> bool {
-        if self.pos >= self.inp.len() || self.inp.kind(self.pos) != T![!] {
+        if self.pos >= self.inp.len() || self.inp.kind(self.pos) != SyntaxKind::BANG {
             return false;
         }
-        if self.inp.is_joint(self.pos) && self.peek_kind(1) == T![=] {
+        if self.inp.is_joint(self.pos) && self.peek_kind(1) == SyntaxKind::EQ {
             return false;
         }
         if self.peek_kind(1) == SyntaxKind::IDENT {
             return true;
         }
-        if !self.ret_type || self.peek_kind(1) != T!['{'] {
+        if !self.ret_type || self.peek_kind(1) != SyntaxKind::L_CURLY {
             return false;
         }
-        if self.pos > 0 && self.inp.kind(self.pos - 1) == T![>] {
+        if self.pos > 0 && self.inp.kind(self.pos - 1) == SyntaxKind::R_ANGLE {
             return true;
         }
         // After a bare path even an empty row is a valid Rust macro token tree.
@@ -395,20 +395,20 @@ impl<'t, S: Sink> Parser<'t, S> {
         let mut offset = brace_offset + 1;
         while self.peek_kind(offset) == SyntaxKind::IDENT {
             offset += 1;
-            if self.peek_kind(offset) != T![,] {
+            if self.peek_kind(offset) != SyntaxKind::COMMA {
                 break;
             }
             offset += 1;
         }
-        if self.peek_kind(offset) == T!['}'] {
+        if self.peek_kind(offset) == SyntaxKind::R_CURLY {
             return true;
         }
-        if self.peek_kind(offset) == T![|] {
+        if self.peek_kind(offset) == SyntaxKind::PIPE {
             offset += 1;
-        } else if self.peek_kind(offset) == T![.]
+        } else if self.peek_kind(offset) == SyntaxKind::DOT
             && self.inp.is_joint(self.pos + offset)
-            && self.peek_kind(offset + 1) == T![.]
-            && (offset == brace_offset + 1 || self.peek_kind(offset - 1) == T![,])
+            && self.peek_kind(offset + 1) == SyntaxKind::DOT
+            && (offset == brace_offset + 1 || self.peek_kind(offset - 1) == SyntaxKind::COMMA)
         {
             offset += 2;
         } else {
@@ -418,10 +418,10 @@ impl<'t, S: Sink> Parser<'t, S> {
             return false;
         }
         offset += 1;
-        if self.peek_kind(offset) == T![,] {
+        if self.peek_kind(offset) == SyntaxKind::COMMA {
             offset += 1;
         }
-        self.peek_kind(offset) == T!['}']
+        self.peek_kind(offset) == SyntaxKind::R_CURLY
     }
 
     /// In an outline, the number of tokens of the `fn` body at the current `{` when it can be
@@ -429,7 +429,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// [`SyntaxKind::LAZY_BODY`] token ([`crate::LexedStr::new_outline`]; a `{` whose contextual
     /// kind says so) has no tokens to parse: it is that one token, lazy in any parse.
     pub(crate) fn lazy_body(&self) -> Option<u32> {
-        if self.inp.kind(self.pos) == T!['{']
+        if self.inp.kind(self.pos) == SyntaxKind::L_CURLY
             && self.inp.contextual_kind(self.pos) == SyntaxKind::LAZY_BODY
         {
             return Some(1);
@@ -484,11 +484,11 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// array length expression cannot mask a following `:`; `->` and `=>` are skipped together
     /// so their `>` does not close an angle pair.
     pub(crate) fn trait2015_param_is_pattern(&self, scan: &mut TraitParamScan) -> bool {
-        if self.inp.kind(self.pos) == T![ref] {
+        if self.inp.kind(self.pos) == SyntaxKind::REF_KW {
             return true;
         }
         if self.pos < scan.boundary {
-            return self.inp.kind(scan.boundary) == T![:];
+            return self.inp.kind(scan.boundary) == SyntaxKind::COLON;
         }
         #[cfg(test)]
         {
@@ -503,53 +503,53 @@ impl<'t, S: Sink> Parser<'t, S> {
             // through every later method. Real delimiters cannot cross these ends.
             let outside = paren == 0 && brack == 0 && brace == 0;
             if kind == EOF
-                || (kind == T![')'] && paren == 0)
-                || (kind == T![']'] && brack == 0)
-                || (kind == T!['}'] && brace == 0)
-                || (kind == T![;] && outside)
+                || (kind == SyntaxKind::R_PAREN && paren == 0)
+                || (kind == SyntaxKind::R_BRACK && brack == 0)
+                || (kind == SyntaxKind::R_CURLY && brace == 0)
+                || (kind == SyntaxKind::SEMICOLON && outside)
             {
                 break;
             }
             if outside && angle == 0 {
-                if kind == T![:] {
-                    if self.inp.is_joint(pos) && self.inp.kind(pos + 1) == T![:] {
+                if kind == SyntaxKind::COLON {
+                    if self.inp.is_joint(pos) && self.inp.kind(pos + 1) == SyntaxKind::COLON {
                         pos += 2;
                         continue;
                     }
                     break;
                 }
-                if kind == T![,] {
+                if kind == SyntaxKind::COMMA {
                     break;
                 }
             }
-            if kind == T!['('] {
+            if kind == SyntaxKind::L_PAREN {
                 paren += 1;
-            } else if kind == T![')'] {
+            } else if kind == SyntaxKind::R_PAREN {
                 paren = paren.saturating_sub(1);
-            } else if kind == T!['['] {
+            } else if kind == SyntaxKind::L_BRACK {
                 brack += 1;
-            } else if kind == T![']'] {
+            } else if kind == SyntaxKind::R_BRACK {
                 brack = brack.saturating_sub(1);
-            } else if kind == T!['{'] {
+            } else if kind == SyntaxKind::L_CURLY {
                 brace += 1;
-            } else if kind == T!['}'] {
+            } else if kind == SyntaxKind::R_CURLY {
                 brace = brace.saturating_sub(1);
-            } else if matches!(kind, T![-] | T![=]) && self.inp.is_joint(pos)
-                && self.inp.kind(pos + 1) == T![>]
+            } else if matches!(kind, SyntaxKind::MINUS | SyntaxKind::EQ) && self.inp.is_joint(pos)
+                && self.inp.kind(pos + 1) == SyntaxKind::R_ANGLE
             {
                 pos += 2;
                 continue;
             } else if outside {
-                if kind == T![<] {
+                if kind == SyntaxKind::L_ANGLE {
                     angle += 1;
-                } else if kind == T![>] {
+                } else if kind == SyntaxKind::R_ANGLE {
                     angle = angle.saturating_sub(1);
                 }
             }
             pos += 1;
         }
         scan.boundary = pos;
-        self.inp.kind(pos) == T![:]
+        self.inp.kind(pos) == SyntaxKind::COLON
     }
 
     pub(crate) fn contextual_fn_modifier(&self, n: usize) -> Option<SyntaxKind> {
@@ -557,7 +557,14 @@ impl<'t, S: Sink> Parser<'t, S> {
             return None;
         }
         let kind = self.inp.contextual_kind(self.pos + n);
-        matches!(kind, T![pure] | T![comptime] | T![spec] | T![proof]).then_some(kind)
+        matches!(
+            kind,
+            SyntaxKind::PURE_KW
+                | SyntaxKind::COMPTIME_KW
+                | SyntaxKind::SPEC_KW
+                | SyntaxKind::PROOF_KW
+        )
+        .then_some(kind)
     }
 
     /// Called immediately after a contextual modifier. The cursor only moves
@@ -567,15 +574,24 @@ impl<'t, S: Sink> Parser<'t, S> {
         let mut pos = (self.pos + start_offset).max(self.modifier_end);
         while pos < limit {
             let kind = self.inp.kind(pos);
-            if kind == T![extern] {
+            if kind == SyntaxKind::EXTERN_KW {
                 pos += 1;
                 if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
                     pos += 1;
                 }
-            } else if matches!(kind, T![const] | T![async] | T![gen] | T![unsafe] | T![final])
-                || (kind == SyntaxKind::IDENT
+            } else if matches!(
+                kind,
+                SyntaxKind::CONST_KW
+                    | SyntaxKind::ASYNC_KW
+                    | SyntaxKind::GEN_KW
+                    | SyntaxKind::UNSAFE_KW
+                    | SyntaxKind::FINAL_KW
+            ) || (kind == SyntaxKind::IDENT
                     && (self.contextual_fn_modifier(pos - self.pos).is_some()
-                        || matches!(self.inp.contextual_kind(pos), T![safe] | T![default])))
+                        || matches!(
+                            self.inp.contextual_kind(pos),
+                            SyntaxKind::SAFE_KW | SyntaxKind::DEFAULT_KW
+                        )))
             {
                 pos += 1;
             } else {
@@ -583,7 +599,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             }
         }
         self.modifier_end = pos;
-        pos < limit && self.inp.kind(pos) == T![fn]
+        pos < limit && self.inp.kind(pos) == SyntaxKind::FN_KW
     }
 
     /// Scans a bounded prefix field-view brace list `{a, mut b}` / `{.. - b}` / `{}` starting at
@@ -592,7 +608,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn prefix_view_end(&self, brace_offset: usize) -> Option<usize> {
         let limit = self.inp.len();
         let start = self.pos.checked_add(brace_offset)?;
-        if start >= limit || self.inp.kind(start) != T!['{'] {
+        if start >= limit || self.inp.kind(start) != SyntaxKind::L_CURLY {
             return None;
         }
         let mut pos = start + 1;
@@ -601,13 +617,20 @@ impl<'t, S: Sink> Parser<'t, S> {
                 return None;
             }
             let kind = self.inp.kind(pos);
-            if kind == T!['}'] {
+            if kind == SyntaxKind::R_CURLY {
                 return Some((pos + 1) - self.pos);
             }
-            if matches!(kind, SyntaxKind::IDENT | SyntaxKind::INT_NUMBER | T![mut] | T![,] | T![-]) {
+            if matches!(
+                kind,
+                SyntaxKind::IDENT
+                    | SyntaxKind::INT_NUMBER
+                    | SyntaxKind::MUT_KW
+                    | SyntaxKind::COMMA
+                    | SyntaxKind::MINUS
+            ) {
                 pos += 1;
-            } else if kind == T![.] && pos + 1 < limit
-                && self.inp.is_joint(pos) && self.inp.kind(pos + 1) == T![.]
+            } else if kind == SyntaxKind::DOT && pos + 1 < limit
+                && self.inp.is_joint(pos) && self.inp.kind(pos + 1) == SyntaxKind::DOT
             {
                 pos += 2;
             } else {
@@ -627,13 +650,13 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn is_isolated_self_at(&self, offset: usize) -> bool {
         let pos = self.pos.saturating_add(offset);
         let limit = self.inp.len();
-        if pos >= limit || self.inp.kind(pos) != T![self] {
+        if pos >= limit || self.inp.kind(pos) != SyntaxKind::SELF_KW {
             return false;
         }
         !(pos + 2 < limit
-            && self.inp.kind(pos + 1) == T![:]
+            && self.inp.kind(pos + 1) == SyntaxKind::COLON
             && self.inp.is_joint(pos + 1)
-            && self.inp.kind(pos + 2) == T![:])
+            && self.inp.kind(pos + 2) == SyntaxKind::COLON)
     }
 
     /// Whether `self.pos + offset` is `<ident_or_wild> :` (single `:`, not `::`).
@@ -644,19 +667,24 @@ impl<'t, S: Sink> Parser<'t, S> {
             return false;
         }
         let name = self.inp.kind(pos);
-        if !(name.is_any_identifier() || name == T![_]) {
+        if !(name.is_any_identifier() || name == SyntaxKind::UNDERSCORE) {
             return false;
         }
-        if self.inp.kind(pos + 1) != T![:] {
+        if self.inp.kind(pos + 1) != SyntaxKind::COLON {
             return false;
         }
-        !(pos + 2 < limit && self.inp.is_joint(pos + 1) && self.inp.kind(pos + 2) == T![:])
+        !(pos + 2 < limit
+            && self.inp.is_joint(pos + 1)
+            && self.inp.kind(pos + 2) == SyntaxKind::COLON)
     }
 
     /// Look past a parenthesized group without rescanning nested `with` calls.
     pub(crate) fn after_paren(&mut self, offset: usize) -> SyntaxKind {
         let open = self.pos.saturating_add(offset);
-        if open < self.paren_base || open >= self.inp.len() || self.inp.kind(open) != T!['('] {
+        if open < self.paren_base
+            || open >= self.inp.len()
+            || self.inp.kind(open) != SyntaxKind::L_PAREN
+        {
             return EOF;
         }
         if open - self.paren_base >= self.paren_closes.len() {
@@ -674,9 +702,9 @@ impl<'t, S: Sink> Parser<'t, S> {
                     break;
                 }
                 self.paren_closes.push(top);
-                if kind == T!['('] {
+                if kind == SyntaxKind::L_PAREN {
                     top = i;
-                } else if kind == T![')'] {
+                } else if kind == SyntaxKind::R_PAREN {
                     let previous = core::mem::replace(&mut self.paren_closes[top - open], i);
                     if top == open {
                         break;
@@ -769,32 +797,35 @@ impl<'t, S: Sink> Parser<'t, S> {
     fn composite(kind: SyntaxKind) -> [SyntaxKind; 3] {
         static PARTS: [[SyntaxKind; 3]; SyntaxKind::__LAST.index() + 1] = {
             let mut parts = [[EOF; 3]; SyntaxKind::__LAST.index() + 1];
-            parts[T![-=].index()] = [T![-], T![=], EOF];
-            parts[T![->].index()] = [T![-], T![>], EOF];
-            parts[T![::].index()] = [T![:], T![:], EOF];
-            parts[T![!=].index()] = [T![!], T![=], EOF];
-            parts[T![..].index()] = [T![.], T![.], EOF];
-            parts[T![*=].index()] = [T![*], T![=], EOF];
-            parts[T![/=].index()] = [T![/], T![=], EOF];
-            parts[T![&&].index()] = [T![&], T![&], EOF];
-            parts[T![&=].index()] = [T![&], T![=], EOF];
-            parts[T![%=].index()] = [T![%], T![=], EOF];
-            parts[T![^=].index()] = [T![^], T![=], EOF];
-            parts[T![+=].index()] = [T![+], T![=], EOF];
-            parts[T![<<].index()] = [T![<], T![<], EOF];
-            parts[T![<=].index()] = [T![<], T![=], EOF];
-            parts[T![==].index()] = [T![=], T![=], EOF];
-            parts[T![=>].index()] = [T![=], T![>], EOF];
-            parts[T![>=].index()] = [T![>], T![=], EOF];
-            parts[T![>>].index()] = [T![>], T![>], EOF];
-            parts[T![|=].index()] = [T![|], T![=], EOF];
-            parts[T![||].index()] = [T![|], T![|], EOF];
-            parts[T![|>].index()] = [T![|], T![>], EOF];
-            parts[T![?:].index()] = [T![?], T![:], EOF];
-            parts[T![...].index()] = [T![.], T![.], T![.]];
-            parts[T![..=].index()] = [T![.], T![.], T![=]];
-            parts[T![<<=].index()] = [T![<], T![<], T![=]];
-            parts[T![>>=].index()] = [T![>], T![>], T![=]];
+            parts[SyntaxKind::MINUSEQ.index()] = [SyntaxKind::MINUS, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::THIN_ARROW.index()] = [SyntaxKind::MINUS, SyntaxKind::R_ANGLE, EOF];
+            parts[SyntaxKind::COLON2.index()] = [SyntaxKind::COLON, SyntaxKind::COLON, EOF];
+            parts[SyntaxKind::NEQ.index()] = [SyntaxKind::BANG, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::DOT2.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, EOF];
+            parts[SyntaxKind::STAREQ.index()] = [SyntaxKind::STAR, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::SLASHEQ.index()] = [SyntaxKind::SLASH, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::AMP2.index()] = [SyntaxKind::AMP, SyntaxKind::AMP, EOF];
+            parts[SyntaxKind::AMPEQ.index()] = [SyntaxKind::AMP, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::PERCENTEQ.index()] = [SyntaxKind::PERCENT, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::CARETEQ.index()] = [SyntaxKind::CARET, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::PLUSEQ.index()] = [SyntaxKind::PLUS, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::SHL.index()] = [SyntaxKind::L_ANGLE, SyntaxKind::L_ANGLE, EOF];
+            parts[SyntaxKind::LTEQ.index()] = [SyntaxKind::L_ANGLE, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::EQ2.index()] = [SyntaxKind::EQ, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::FAT_ARROW.index()] = [SyntaxKind::EQ, SyntaxKind::R_ANGLE, EOF];
+            parts[SyntaxKind::GTEQ.index()] = [SyntaxKind::R_ANGLE, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::SHR.index()] = [SyntaxKind::R_ANGLE, SyntaxKind::R_ANGLE, EOF];
+            parts[SyntaxKind::PIPEEQ.index()] = [SyntaxKind::PIPE, SyntaxKind::EQ, EOF];
+            parts[SyntaxKind::PIPE2.index()] = [SyntaxKind::PIPE, SyntaxKind::PIPE, EOF];
+            parts[SyntaxKind::PIPE_GT.index()] = [SyntaxKind::PIPE, SyntaxKind::R_ANGLE, EOF];
+            parts[SyntaxKind::QUESTION_COLON.index()] =
+                [SyntaxKind::QUESTION, SyntaxKind::COLON, EOF];
+            parts[SyntaxKind::DOT3.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::DOT];
+            parts[SyntaxKind::DOT2EQ.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::EQ];
+            parts[SyntaxKind::SHLEQ.index()] =
+                [SyntaxKind::L_ANGLE, SyntaxKind::L_ANGLE, SyntaxKind::EQ];
+            parts[SyntaxKind::SHREQ.index()] =
+                [SyntaxKind::R_ANGLE, SyntaxKind::R_ANGLE, SyntaxKind::EQ];
             parts
         };
         PARTS[kind.index()]
@@ -810,7 +841,8 @@ impl<'t, S: Sink> Parser<'t, S> {
         }
         // Elvis `?:` must never match `?::` (e.g. `T: ?::core::marker::Sized`).
         self.at_composite2(n, first, second)
-            && (kind != T![?:] || !self.at_composite3(n, first, second, T![:]))
+            && (kind != SyntaxKind::QUESTION_COLON
+                || !self.at_composite3(n, first, second, SyntaxKind::COLON))
     }
 
     /// Consume the next token if `kind` matches.
@@ -835,7 +867,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// This consumes the next token as an identifier, even if it is a strict keyword.
     pub(crate) fn bump_remap_any_ident(&mut self) {
         assert!(self.current().is_any_identifier());
-        self.bump_remap(T![ident]);
+        self.bump_remap(SyntaxKind::IDENT);
     }
 
     fn at_composite2(&self, n: usize, k1: SyntaxKind, k2: SyntaxKind) -> bool {
@@ -985,19 +1017,19 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.error(message);
         // An outline lexer can give us a whole balanced body as one token.
         // Its closing brace is inside the token, even on a recovery path.
-        if self.at(T!['{']) && self.at_contextual_kw(SyntaxKind::LAZY_BODY) {
+        if self.at(SyntaxKind::L_CURLY) && self.at_contextual_kw(SyntaxKind::LAZY_BODY) {
             self.bump_lazy(SyntaxKind::BLOCK_EXPR, 1);
-        } else if self.at(T!['{']) && self.curly_closes(self.pos) {
+        } else if self.at(SyntaxKind::L_CURLY) && self.curly_closes(self.pos) {
             // Every `{` after a closed one is closed before it: a stack pairs them.
             let mut inner = Vec::new(); // alloc: an error path, one marker a nested pair
             self.bump_any();
             loop {
-                if self.at(T!['{']) && self.at_contextual_kw(SyntaxKind::LAZY_BODY) {
+                if self.at(SyntaxKind::L_CURLY) && self.at_contextual_kw(SyntaxKind::LAZY_BODY) {
                     self.bump_lazy(SyntaxKind::BLOCK_EXPR, 1);
-                } else if self.at(T!['{']) {
+                } else if self.at(SyntaxKind::L_CURLY) {
                     inner.push(self.start());
                     self.bump_any();
-                } else if self.at(T!['}']) {
+                } else if self.at(SyntaxKind::R_CURLY) {
                     self.bump_any();
                     match inner.pop() {
                         Some(pair) => {
@@ -1019,7 +1051,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     ///
     /// Returns true if recovery kicked in.
     pub(crate) fn err_recover(&mut self, message: &'static str, recovery: TokenSet) -> bool {
-        if matches!(self.current(), T!['{'] | T!['}']) {
+        if matches!(self.current(), SyntaxKind::L_CURLY | SyntaxKind::R_CURLY) {
             self.error(message);
             return true;
         }
@@ -1167,37 +1199,49 @@ mod tests {
     #[test]
     fn paren_lookahead_indexes_only_the_requested_group() {
         let tokens = input(&[
-            T![,], SyntaxKind::IDENT, T!['('], T!['('], T![')'], T![')'], T![,],
-            SyntaxKind::IDENT, T!['('], T![')'], T!['{'],
+            SyntaxKind::COMMA,
+            SyntaxKind::IDENT,
+            SyntaxKind::L_PAREN,
+            SyntaxKind::L_PAREN,
+            SyntaxKind::R_PAREN,
+            SyntaxKind::R_PAREN,
+            SyntaxKind::COMMA,
+            SyntaxKind::IDENT, SyntaxKind::L_PAREN, SyntaxKind::R_PAREN, SyntaxKind::L_CURLY,
         ]);
         let mut p = Parser::chunk((&tokens).into(), false, 1, EventSink::for_tokens(10), None);
         assert_eq!(p.paren_closes.capacity(), 0);
-        assert_eq!(p.after_paren(1), T![,]);
+        assert_eq!(p.after_paren(1), SyntaxKind::COMMA);
         assert_eq!(p.paren_base, 2);
         assert_eq!(p.paren_closes.len(), 4);
-        assert_eq!(p.after_paren(2), T![')']);
+        assert_eq!(p.after_paren(2), SyntaxKind::R_PAREN);
         assert_eq!(p.paren_base, 2);
-        assert_eq!(p.after_paren(7), T!['{']);
+        assert_eq!(p.after_paren(7), SyntaxKind::L_CURLY);
         assert_eq!(p.paren_base, 8);
         assert_eq!(p.paren_closes.len(), 2);
     }
 
     #[test]
     fn unfinished_parens_keep_completed_inner_matches() {
-        let tokens = input(&[T!['('], T!['('], T!['('], T![')'], T![,]]);
+        let tokens = input(&[
+            SyntaxKind::L_PAREN,
+            SyntaxKind::L_PAREN,
+            SyntaxKind::L_PAREN,
+            SyntaxKind::R_PAREN,
+            SyntaxKind::COMMA
+        ]);
         let mut p = Parser::new(&tokens);
         assert_eq!(p.after_paren(0), EOF);
         assert_eq!(p.after_paren(1), EOF);
-        assert_eq!(p.after_paren(2), T![,]);
+        assert_eq!(p.after_paren(2), SyntaxKind::COMMA);
     }
 
     #[test]
     fn missing_closers_share_one_step_per_position() {
-        let tokens = input(&[T![']'], T!['}']]);
+        let tokens = input(&[SyntaxKind::R_BRACK, SyntaxKind::R_CURLY]);
         let mut p = Parser::new(&tokens);
-        for closer in [T![']'], T!['}']] {
-            p.unwind_closer(T![')']);
-            p.unwind_closer(T![')']);
+        for closer in [SyntaxKind::R_BRACK, SyntaxKind::R_CURLY] {
+            p.unwind_closer(SyntaxKind::R_PAREN);
+            p.unwind_closer(SyntaxKind::R_PAREN);
             assert_eq!(p.steps, 1);
             p.unwind_closer(closer);
             assert_eq!(p.steps, 0);
@@ -1209,8 +1253,16 @@ mod tests {
     #[test]
     fn unclosed_generic_does_not_scan_later_trait_methods() {
         let tokens = input(&[
-            SyntaxKind::IDENT, T![<], SyntaxKind::IDENT, T![')'], T![;],
-            T![fn], SyntaxKind::IDENT, T!['('], SyntaxKind::IDENT, T![:],
+            SyntaxKind::IDENT,
+            SyntaxKind::L_ANGLE,
+            SyntaxKind::IDENT,
+            SyntaxKind::R_PAREN,
+            SyntaxKind::SEMICOLON,
+            SyntaxKind::FN_KW,
+            SyntaxKind::IDENT,
+            SyntaxKind::L_PAREN,
+            SyntaxKind::IDENT,
+            SyntaxKind::COLON,
         ]);
         let parser = Parser::new(&tokens);
         let mut scan = TraitParamScan::default();
@@ -1221,8 +1273,8 @@ mod tests {
     #[test]
     fn missing_commas_share_one_scan_per_trait_parameter_range() {
         let tokens = input(&[
-            SyntaxKind::IDENT, SyntaxKind::IDENT, T![,],
-            SyntaxKind::IDENT, SyntaxKind::IDENT, T![:],
+            SyntaxKind::IDENT, SyntaxKind::IDENT, SyntaxKind::COMMA,
+            SyntaxKind::IDENT, SyntaxKind::IDENT, SyntaxKind::COLON,
         ]);
         let mut parser = Parser::new(&tokens);
         let mut scan = TraitParamScan::default();
@@ -1239,12 +1291,12 @@ mod tests {
     #[test]
     fn recovery_skips_self_closed_bodies_without_waiting_for_another_brace() {
         let mut words = [Tokens::EOF_WORD; 5 + Tokens::PAD];
-        let body = crate::word(T!['{'], SyntaxKind::LAZY_BODY, Edition::CURRENT);
+        let body = crate::word(SyntaxKind::L_CURLY, SyntaxKind::LAZY_BODY, Edition::CURRENT);
         words[0] = body;
-        words[1] = crate::word(T!['{'], EOF, Edition::CURRENT);
+        words[1] = crate::word(SyntaxKind::L_CURLY, EOF, Edition::CURRENT);
         words[2] = body;
-        words[3] = crate::word(T!['}'], EOF, Edition::CURRENT);
-        words[4] = crate::word(T![;], EOF, Edition::CURRENT);
+        words[3] = crate::word(SyntaxKind::R_CURLY, EOF, Edition::CURRENT);
+        words[4] = crate::word(SyntaxKind::SEMICOLON, EOF, Edition::CURRENT);
         let mut parser = Parser::new_outline(Tokens::new(&words, false));
         parser.err_and_bump("bad body");
         assert_eq!(parser.token_index(), 1);
@@ -1252,7 +1304,11 @@ mod tests {
         assert_eq!(parser.token_index(), 4);
 
         let Some(tree) =
-            crate::grammar::reparser::<EventSink>(SyntaxKind::TOKEN_TREE, Some(T!['{']), None)
+            crate::grammar::reparser::<EventSink>(
+                SyntaxKind::TOKEN_TREE,
+                Some(SyntaxKind::L_CURLY),
+                None
+            )
         else {
             panic!("braced token tree reparser");
         };
@@ -1261,12 +1317,12 @@ mod tests {
         assert_eq!(parser.token_index(), 1);
         tree(&mut parser);
         assert_eq!(parser.token_index(), 4);
-        assert!(parser.at(T![;]));
+        assert!(parser.at(SyntaxKind::SEMICOLON));
         assert!(parser.finish().1.is_empty());
 
         // Input::push also accepts an explicit EOF. A close after it cannot
         // be reached by bump_any, so it must not certify the open before it.
-        let tokens = input(&[T!['{'], EOF, T!['}']]);
+        let tokens = input(&[SyntaxKind::L_CURLY, EOF, SyntaxKind::R_CURLY]);
         let mut parser = Parser::new(&tokens);
         parser.err_and_bump("unfinished group");
         assert_eq!(parser.token_index(), 1);
@@ -1275,32 +1331,32 @@ mod tests {
     #[test]
     #[should_panic(expected = "Marker must be either completed or abandoned")]
     fn a_marker_dropped_unfinished_panics() {
-        let input = input(&[T![;]]);
+        let input = input(&[SyntaxKind::SEMICOLON]);
         let mut p = Parser::new(&input);
         let _m = p.start();
     }
 
     #[test]
     fn a_finished_marker_drops_quietly() {
-        let input = input(&[T![;], T![;]]);
+        let input = input(&[SyntaxKind::SEMICOLON, SyntaxKind::SEMICOLON]);
         let mut p = Parser::new(&input);
         let m = p.start();
-        p.bump(T![;]);
+        p.bump(SyntaxKind::SEMICOLON);
         let done = m.complete(&mut p, ERROR);
         p.start().abandon(&mut p);
         let m = done.precede(&mut p);
         let outer = p.start();
-        p.bump(T![;]);
+        p.bump(SyntaxKind::SEMICOLON);
         outer.complete(&mut p, ERROR).extend_to(&mut p, m);
         assert_eq!(p.finish().0.len(), 7);
     }
 
     #[test]
     fn kind_tests_are_not_steps() {
-        let input = input(&[T![;]]);
+        let input = input(&[SyntaxKind::SEMICOLON]);
         let p = Parser::new(&input);
         for _ in 0..=PARSER_STEP_LIMIT {
-            assert_eq!(p.current(), T![;]);
+            assert_eq!(p.current(), SyntaxKind::SEMICOLON);
             assert!(p.nth_at(1, EOF));
         }
     }
@@ -1308,7 +1364,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "the parser seems stuck")]
     fn starting_nodes_without_consuming_a_token_is_stuck() {
-        let input = input(&[T![;]]);
+        let input = input(&[SyntaxKind::SEMICOLON]);
         let mut p = Parser::new(&input);
         loop {
             p.start().abandon(&mut p);
@@ -1328,38 +1384,38 @@ mod tests {
     #[test]
     #[should_panic(expected = "the parser seems stuck")]
     fn failing_to_expect_is_stuck() {
-        let input = input(&[T![;]]);
+        let input = input(&[SyntaxKind::SEMICOLON]);
         let mut p = Parser::new(&input);
         let Ok(limit) = u32::try_from(PARSER_STEP_LIMIT) else {
             panic!("parser step limit exceeds u32");
         };
         p.steps = limit - 1;
-        assert!(!p.expect_token(T![,]));
-        p.expect_token(T![,]);
+        assert!(!p.expect_token(SyntaxKind::COMMA));
+        p.expect_token(SyntaxKind::COMMA);
     }
 
     #[test]
     #[should_panic(expected = "the parser seems stuck")]
     fn recovering_at_the_recovery_set_is_stuck() {
-        let input = input(&[T![;]]);
+        let input = input(&[SyntaxKind::SEMICOLON]);
         let mut p = Parser::new(&input);
         let Ok(limit) = u32::try_from(PARSER_STEP_LIMIT) else {
             panic!("parser step limit exceeds u32");
         };
         p.steps = limit - 1;
-        assert!(p.err_recover("x", TokenSet::new(&[T![;]])));
-        p.err_recover("x", TokenSet::new(&[T![;]]));
+        assert!(p.err_recover("x", TokenSet::new(&[SyntaxKind::SEMICOLON])));
+        p.err_recover("x", TokenSet::new(&[SyntaxKind::SEMICOLON]));
     }
 
     #[test]
     fn a_consumed_token_resets_the_count() {
-        let input = input(&[T![;], T![;]]);
+        let input = input(&[SyntaxKind::SEMICOLON, SyntaxKind::SEMICOLON]);
         let mut p = Parser::new(&input);
         for _ in 0..2 {
             for _ in 1..PARSER_STEP_LIMIT {
                 p.start().abandon(&mut p);
             }
-            p.bump(T![;]);
+            p.bump(SyntaxKind::SEMICOLON);
         }
         assert_eq!(p.current(), EOF);
     }

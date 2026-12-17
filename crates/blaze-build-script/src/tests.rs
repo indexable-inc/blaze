@@ -373,10 +373,16 @@ fn a_record_with_a_bad_kind_or_layout_is_refused() {
 /// The `OUT_DIR` of the tests' records: the shape `env` gives a unit.
 const OUT: &str = "/target/debug/build/x-0123456789abcdef/out";
 
-/// A host that answers nothing: every ask the record does not answer reaches it.
-struct Nothing;
+/// A host with no environment or files that permits library macros in one crate.
+struct TestHost;
 
-impl blaze_expand::ExpandCx for Nothing {
+const LIBRARY: blaze_expand::CrateItemKey = blaze_expand::CrateItemKey(blaze_ids::ContentId([1; 32]));
+
+impl blaze_expand::ExpandCx for TestHost {
+    fn allows_library_macros(&self, krate: blaze_expand::CrateItemKey) -> bool {
+        krate == LIBRARY
+    }
+
     fn env(&self, _: &str) -> Result<Option<&str>, blaze_expand::HostError> {
         Ok(None)
     }
@@ -403,6 +409,20 @@ impl blaze_expand::ExpandCx for Nothing {
     }
 }
 
+#[test]
+fn script_cx_forwards_library_macro_permission_by_crate() -> Result<(), RecordError> {
+    use blaze_expand::ExpandCx;
+
+    let alloc = Alloc::global();
+    let mut bytes = GuardedVec::new_in(alloc);
+    Outputs::new_in(OUT, alloc).encode_into(&mut bytes);
+    let cx = crate::cx::ScriptCx { inner: TestHost, out: OutputsRef::open(&bytes)? };
+    let other = blaze_expand::CrateItemKey(blaze_ids::ContentId([2; 32]));
+    assert!(cx.allows_library_macros(LIBRARY));
+    assert!(!cx.allows_library_macros(other));
+    Ok(())
+}
+
 /// mime_guess 2.0.5 prints `rustc-env=MIME_TYPES_GENERATED_PATH=<OUT_DIR>/mime_types_generated.rs`
 /// and its library reads `include!(env!("MIME_TYPES_GENERATED_PATH"))`: the path the script saw
 /// must name the record's file, and `env!("OUT_DIR")` must be that same folder. (Before the
@@ -416,7 +436,7 @@ fn a_path_the_script_printed_into_out_dir_names_the_records_file() {
     out.add_file("mime_types_generated.rs", b"static X: u8 = 1;", FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let mut bytes = GuardedVec::new_in(alloc);
     out.encode_into(&mut bytes);
-    let cx = crate::cx::ScriptCx { inner: Nothing, out: OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}")) };
+    let cx = crate::cx::ScriptCx { inner: TestHost, out: OutputsRef::open(&bytes).unwrap_or_else(|e| panic!("{e:?}")) };
     assert_eq!(cx.env("OUT_DIR").ok(), Some(Some(OUT)));
     let path = cx.env("MIME_TYPES_GENERATED_PATH").ok().flatten().unwrap_or_else(|| panic!("no MIME_TYPES_GENERATED_PATH"));
     assert!(matches!(cx.include(path, IncludeAs::Str), Ok(Included::Bytes(b"static X: u8 = 1;"))));
@@ -467,10 +487,10 @@ fn a_stored_file_is_read_through_the_area_only_when_asked() {
     assert!(matches!(bindings, OutFileRef::Stored(StoredRef { len: 27, mode: FileMode::Plain, .. })), "{bindings:?}");
     assert_eq!(read.bytes_of(bindings).err().map(|e| e.why), Some(StoredWhy::NoArea));
     let path = format!("{OUT}/bindings.rs");
-    let bare = crate::cx::ScriptCx { inner: Nothing, out: read };
+    let bare = crate::cx::ScriptCx { inner: TestHost, out: read };
     assert!(matches!(bare.include(&path, IncludeAs::Str), Err(blaze_expand::HostError { why: HostWhy::Unreadable, .. })));
     let area = OneFile { sha256, bytes: text };
-    let cx = crate::cx::ScriptCx { inner: Nothing, out: read.with_area(&area) };
+    let cx = crate::cx::ScriptCx { inner: TestHost, out: read.with_area(&area) };
     assert!(matches!(cx.include(&path, IncludeAs::Str), Ok(Included::Bytes(b"pub const BINDINGS: u8 = 7;"))));
     // The area's file of another length than the record's is refused.
     let short = OneFile { sha256, bytes: b"pub" };

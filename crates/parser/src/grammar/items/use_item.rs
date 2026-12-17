@@ -3,9 +3,9 @@ use super::*;
 // test use_item
 // use std::collections;
 pub(super) fn use_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.bump(T![use]);
+    p.bump(USE_KW);
     use_tree(p, true);
-    p.expect_token(T![;]);
+    p.expect_token(SEMICOLON);
     m.complete(p, USE);
 }
 
@@ -23,21 +23,21 @@ fn use_tree<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
 
 fn use_tree_here<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
     let m = p.start();
-    if p.at(T![*]) {
+    if p.at(STAR) {
         // test use_tree_star
         // use *;
         // use std::{*};
-        p.bump(T![*]);
-    } else if p.at(T![::]) && p.nth(2) == T![*] {
+        p.bump(STAR);
+    } else if p.at(COLON2) && p.nth(2) == STAR {
         // test use_tree_abs_star
         // use ::*;
         // use std::{::*};
-        p.bump(T![::]);
-        p.bump(T![*]);
-    } else if p.at(T!['{']) {
+        p.bump(COLON2);
+        p.bump(STAR);
+    } else if p.at(L_CURLY) {
         use_tree_list(p);
-    } else if p.at(T![::]) && p.nth(2) == T!['{'] {
-        p.bump(T![::]);
+    } else if p.at(COLON2) && p.nth(2) == L_CURLY {
+        p.bump(COLON2);
         use_tree_list(p);
     } else if paths::is_use_path_start(p) {
         // test use_tree_path
@@ -48,17 +48,17 @@ fn use_tree_here<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
         // use super::m;
         // use crate::m;
         paths::use_path(p);
-        if p.at(T![as]) {
+        if p.at(AS_KW) {
             // test use_tree_alias
             // use std as stdlib;
             // use Trait as _;
             opt_rename(p);
-        } else if p.eat(T![::]) {
-            if p.at(T![*]) {
+        } else if p.eat(COLON2) {
+            if p.at(STAR) {
                 // test use_tree_path_star
                 // use std::*;
-                p.bump(T![*]);
-            } else if p.at(T!['{']) {
+                p.bump(STAR);
+            } else if p.at(L_CURLY) {
                 // test use_tree_path_use_tree
                 // use std::{collections};
                 use_tree_list(p);
@@ -82,14 +82,14 @@ fn use_tree_here<S: Sink>(p: &mut Parser<'_, S>, top_level: bool) -> bool {
 }
 
 pub(super) const USE_TREE_LIST_RECOVERY_SET: TokenSet =
-    TokenSet::new(&[T![;], T![,], T![.], T![ident]]).union(ITEM_RECOVERY_SET);
+    TokenSet::new(&[SEMICOLON, COMMA, DOT, IDENT]).union(ITEM_RECOVERY_SET);
 
-pub(super) const USE_TREE_LIST_FIRST_SET: TokenSet = TokenSet::new(&[T!['{'], T![ident]]);
+pub(super) const USE_TREE_LIST_FIRST_SET: TokenSet = TokenSet::new(&[L_CURLY, IDENT]);
 
 // test use_tree_list
 // use {a, b, c};
 pub(crate) fn use_tree_list<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at(T!['{']));
+    assert!(p.at(L_CURLY));
     let m = p.start();
 
     // test_err use_tree_list_err_recovery
@@ -100,9 +100,9 @@ pub(crate) fn use_tree_list<S: Sink>(p: &mut Parser<'_, S>) {
     // use {a ,, b};
     delimited(
         p,
-        T!['{'],
-        T!['}'],
-        T![,],
+        L_CURLY,
+        R_CURLY,
+        COMMA,
         || "expected use tree".into(),
         USE_TREE_LIST_FIRST_SET,
         |p: &mut Parser<'_, S>| use_tree(p, false) || p.at_ts(USE_TREE_LIST_RECOVERY_SET),

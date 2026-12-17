@@ -299,6 +299,7 @@
     "notes": "Self-contained rustfmt-compatible formatter crate over rust-analyzer syntax trees. H282 reviewed workspace API parity against origin/main and replaced seven unsupported Stage-0 calls. Static review only."
   },
   "conclusions": [
+    "H511 Replaced T! calls in formatter lowering with explicit SyntaxKind variants. The lowered.txt snapshot is unchanged. Static review only. No compilation or tests ran.",
     "H493 static review only. No builds or tests ran. Refresh src/parse/lower/lowered.txt with every_source_file_lowers_as_recorded when tests are permitted.",
     "H460 static audit and edits only. No local builds, checks or tests ran. No external Rust users of the changed #4292 API found. Regenerate src/parse/lower/lowered.txt with every_source_file_lowers_as_recorded when tests are permitted.",
     "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881).",

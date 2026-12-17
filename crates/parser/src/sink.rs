@@ -16,7 +16,6 @@ use std::borrow::Cow;
 
 use crate::{
     SyntaxKind::{self, TOMBSTONE},
-    T,
     event::{self, Event, Events, MirroredStarts},
     input::Tokens,
 };
@@ -210,7 +209,7 @@ impl EventSink {
             .find_map(|event| match event {
                 Event::Token { kind, .. } => Some(*kind),
                 // A lazy node is a balanced `{ ... }`.
-                Event::Lazy { .. } => Some(T!['}']),
+                Event::Lazy { .. } => Some(SyntaxKind::R_CURLY),
                 Event::Start { .. }
                 | Event::Finish
                 | Event::FloatSplitHack { .. }
