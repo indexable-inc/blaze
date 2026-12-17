@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-cli-ui",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The reporting code groups measurements and formats statistics independently of command dispatch."
+  },
+  "conclusions": [
+    "H519 moved compile statistics and engine timing reports from blaze-cli into this no_std library.",
+    "H519 used static review only. No builds or tests ran."
+  ]
+}

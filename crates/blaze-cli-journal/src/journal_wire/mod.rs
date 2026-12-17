@@ -1,15 +1,14 @@
 //! The checkout journal helper's sans-IO change-watcher core ([`since`]), session and wire
 //! codec ([`helper`]), and monotonic timestamp wrapper ([`Nanos`]).
 //!
-//! Moved out of the deleted `blaze-watch` crate so `blaze-cli` owns the only journal-helper
-//! core and wire directly (keeping `blaze-launch-rt/src/viewer.rs` as the one telemetry viewer).
+//! The CLI drives the helper and supplies its clock and filesystem events.
 
-pub(crate) mod helper;
-pub(crate) mod since;
+pub mod helper;
+pub mod since;
 
 /// A time from the driver's clock, in nanoseconds. Only ever an event's field.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-pub(crate) struct Nanos(pub(crate) u64);
+pub struct Nanos(pub u64);
 
 impl Nanos {
     pub(crate) const fn after(self, by: Nanos) -> Nanos {

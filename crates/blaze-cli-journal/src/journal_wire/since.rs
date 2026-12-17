@@ -75,22 +75,22 @@ use super::Nanos;
 /// The most bytes of one name: Linux's `PATH_MAX`.
 pub(crate) const MOST_NAME: usize = 4096;
 
-/// A place in one helper's stream of changes: a later [`Watcher`] ask from it is answered with
+/// A place in one helper's stream of changes: a later `Watcher` ask from it is answered with
 /// every change made after it, or refused.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct Place {
+pub struct Place {
     /// The helper's instance, random per start: a place of another is refused.
-    pub(crate) instance: u64,
+    pub instance: u64,
     /// The place's number in that instance, from 1, never reused.
-    pub(crate) seq: u64,
+    pub seq: u64,
 }
 
 impl Place {
     /// Bytes of [`Place::encode`].
-    pub(crate) const BYTES: usize = 16;
+    pub const BYTES: usize = 16;
 
     /// Little-endian, as a pointer keeps it.
-    pub(crate) fn encode(&self) -> [u8; Place::BYTES] {
+    pub fn encode(&self) -> [u8; Place::BYTES] {
         let mut out = [0; Place::BYTES];
         out[..8].copy_from_slice(&self.instance.to_le_bytes());
         out[8..].copy_from_slice(&self.seq.to_le_bytes());
@@ -98,7 +98,7 @@ impl Place {
     }
 
     /// Of [`Place::encode`]'s bytes; `None` for fewer than `BYTES` or a seq of 0 (no place).
-    pub(crate) fn decode(bytes: &[u8]) -> Option<Place> {
+    pub fn decode(bytes: &[u8]) -> Option<Place> {
         let instance = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
         let seq = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
         (seq > 0).then_some(Place { instance, seq })
@@ -113,7 +113,7 @@ impl fmt::Display for Place {
 
 /// Why the watch can no longer vouch for anything: the helper is to exit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Fault {
+pub enum Fault {
     /// The system dropped changes (inotify's `IN_Q_OVERFLOW`; the watch's `lost`).
     Overflowed,
     /// The root itself was named: moved, replaced, removed or unmounted.
@@ -144,7 +144,7 @@ impl fmt::Display for Fault {
 
 /// Why the helper ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Death {
+pub enum Death {
     /// Its expiry passed (rule 70).
     Expired,
     /// Its binary was replaced: its file changed, or a blaze of another build asked
@@ -166,10 +166,9 @@ impl fmt::Display for Death {
 
 /// Why an answer cannot name what changed: every path is statted that request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CannotVouch {
+pub enum CannotVouch {
     /// Nothing answered on the helper's socket (none started, expired, killed, a reboot): the
     /// request's side says it, and starts one.
-    #[cfg_attr(not(test), allow(dead_code))]
     NoHelper,
     /// The request saved no place (its first, or the last one could not be vouched for).
     NoPlace,
@@ -178,7 +177,7 @@ pub(crate) enum CannotVouch {
     OtherInstance { asked: u64, here: u64 },
     /// The place was never issued here.
     NotIssued { seq: u64, newest: u64 },
-    /// The place is older than what the names kept reach ([`Watcher`]'s memory).
+    /// The place is older than what the names kept reach (`Watcher`'s memory).
     Forgotten { seq: u64, from: u64 },
     /// The helper is ending, for this.
     Dead(Death),
@@ -208,12 +207,12 @@ impl fmt::Display for CannotVouch {
 
 /// An ask, as the driver numbers it (its connection).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) struct AskId(pub(crate) u64);
+pub struct AskId(pub u64);
 
 /// The answer to an ask.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Answer {
-    /// Every change since `since` is named by [`Watcher::names_since`] (or a folder above it
+pub enum Answer {
+    /// Every change since `since` is named by `Watcher::names_since` (or a folder above it
     /// is); `place` is the place to save, issued after those were heard.
     Vouched { since: Place, place: Place },
     /// Nothing is named; `place` is the place to save where one was issued.
@@ -223,16 +222,16 @@ pub(crate) enum Answer {
 /// What the driver does after a call.
 #[must_use]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) struct Step {
-    /// Ask the watch for a flush now ([`Watcher::flushed`] when it completes).
-    pub(crate) flush: bool,
-    /// Write the answers waiting ([`Watcher::take_answer`]), then exit, for this.
-    pub(crate) exit: Option<Death>,
+pub struct Step {
+    /// Ask the watch for a flush now (`Watcher::flushed` when it completes).
+    pub flush: bool,
+    /// Write the answers waiting (`Watcher::take_answer`), then exit, for this.
+    pub exit: Option<Death>,
 }
 
 /// A call the driver should not have made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SinceError {
+pub enum SinceError {
     /// The tables could not be had when the core was made.
     NoMemory(AllocFailure),
     /// A flush completed that the core did not ask for.
@@ -257,7 +256,7 @@ impl core::error::Error for SinceError {}
 
 /// The core's sizes and times.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Config {
+pub struct Config {
     /// The most names kept.
     pub(crate) most_paths: usize,
     /// The most bytes of names kept (twice this is reserved: compaction copies).
@@ -273,13 +272,12 @@ pub(crate) struct Config {
 impl Config {
     /// An edit loop's pauses are minutes; a request after the expiry costs one full sweep
     /// and a new helper's walk. 64 Ki names of 8 MiB is a rebase's worth of changes.
-    pub(crate) const fn new() -> Config {
-        Config { most_paths: 1 << 16, most_bytes: 8 << 20, most_asks: 64, idle: Nanos::secs(30 * 60), held_most: Nanos::secs(12 * 3600) }
+    pub const fn new() -> Config {
+        Config { most_paths: 1 << 16, most_bytes: 8 << 20, most_asks: 64, idle: super::helper::IDLE, held_most: Nanos::secs(12 * 3600) }
     }
 }
 
 /// A planted bug, for the simulation's controls (rule 53): always compiled, a value passed.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SincePlant {
     None,
@@ -642,8 +640,7 @@ fn name_of<'n, A: Allocator>(names: &'n Vec<u8, A>, kept: &Kept) -> &'n str {
 }
 
 /// Whether `path` is `name` or under it: what a name told covers.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn covers(name: &str, path: &str) -> bool {
+pub fn covers(name: &str, path: &str) -> bool {
     match path.strip_prefix(name) {
         Some(rest) => rest.is_empty() || rest.starts_with('/'),
         None => false,
@@ -1197,7 +1194,7 @@ mod tests {
     fn a_quiet_interval_is_vouched_for_by_name() {
         let heap = Heap::new();
         let config = sim_config();
-        let mut core = Watcher::new_in(config, 7, Nanos(0), &heap).expect("tables in the buffer");
+        let Ok(mut core) = Watcher::new_in(config, 7, Nanos(0), &heap) else { panic!("tables in the buffer") };
         assert_eq!(core.flushed(), Ok(Step::default()));
         assert_eq!(core.asked(AskId(1), None, Nanos(1)), Ok(Step { flush: true, exit: None }));
         assert_eq!(core.flushed(), Ok(Step::default()));
@@ -1228,7 +1225,7 @@ mod tests {
     #[test]
     fn an_overflow_refuses_what_waits_and_says_why() {
         let heap = Heap::new();
-        let mut core = Watcher::new_in(sim_config(), 7, Nanos(0), &heap).expect("tables in the buffer");
+        let Ok(mut core) = Watcher::new_in(sim_config(), 7, Nanos(0), &heap) else { panic!("tables in the buffer") };
         assert_eq!(core.flushed(), Ok(Step::default()));
         assert_eq!(core.asked(AskId(1), None, Nanos(1)), Ok(Step { flush: true, exit: None }));
         let step = core.heard([], true);
