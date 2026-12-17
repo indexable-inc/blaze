@@ -353,7 +353,7 @@ impl<'a> Inputs<'a> {
             (self.answer_epoch.get_mut(crate::index(input)), self.success.get_mut(crate::index(input)))
         else {
             return Err(SolveError::Malformed(crate::error::Malformed::Canonical { at: input }));
-        }
+        };
         // Validate the indexed slot before growing either pool.
         enum Target<'r> {
             Success,

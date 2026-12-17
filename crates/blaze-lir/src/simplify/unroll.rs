@@ -1667,7 +1667,7 @@ enum PreEdge {
 }
 
 /// A loop [`plan_rotation`] proved the rewrite takes, with where its pieces are.
-struct RotatePlan<'a> {
+struct RotatePlan<'a, A: Allocator> {
     preheader: u32,
     pre_edge: PreEdge,
     header: u32,
@@ -1749,7 +1749,7 @@ fn plan_rotation<'a, A: Allocator + Copy>(
     cfg: &RotateCfg<'a, A>,
     alloc: A,
     wave_alloc: Alloc<'a>,
-) -> Result<RotatePlan<'a>, Refusal> {
+) -> Result<RotatePlan<'a, A>, Refusal> {
     let no = |reason: NotRotated| Err(Refusal::Declined(reason));
     let preds = &cfg.preds;
     let inst_block: &[u32] = &cfg.inst_block;
@@ -2050,7 +2050,7 @@ fn plan_rotation<'a, A: Allocator + Copy>(
 /// promoted parameter a new parameter of `exit`. Takes only a plan [`plan_rotation`] made.
 fn rewrite_rotation<A: Allocator + Copy>(
     view: View<'_>,
-    plan: &RotatePlan<'_>,
+    plan: &RotatePlan<'_, A>,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);

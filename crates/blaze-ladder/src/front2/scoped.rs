@@ -271,10 +271,15 @@ fn binds(nested: &blaze_zir::nested::Nested<'_>, b: u32) -> bool {
 }
 
 /// A kept definition as this resolver answers it.
-fn resolved<'d, 'a>(kept: Kept<'d>) -> Resolved<'d, 'a>
+fn resolved<'d, 'a>(kept: Kept<'d>, library: bool) -> Resolved<'d, 'a>
 where
     'd: 'a,
 {
+    // The item key can be shared by graphs with different sysroot slots.
+    let def = kept.def();
+    if def.is_library_macro() != library {
+        return Resolved::Def(def.clone().with_library_macro(library));
+    }
     match kept {
         Kept::Prepared(prepared) => Resolved::Prepared(prepared),
         Kept::Written(def) => Resolved::Def(def.clone()),
@@ -379,9 +384,10 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
         // Reject forbidden named calls before consulting the shared preparation
         // cache. ZIR also forwards the caller's edition for body-local expansion.
         let edition = self.names.crate_of(self.module).and_then(|krate| self.names.blaze_edition(krate));
+        let library = self.names.library_macros(found.krate);
         if blaze_expand::denies_rust_macros(edition) {
             let cause = match found.src.map(|src| src.body) {
-                Some(MacroBody::Rules(_) | MacroBody::Macro2 { .. }) if self.names.library_macros(found.krate) => None,
+                Some(MacroBody::Rules(_) | MacroBody::Macro2 { .. }) if library => None,
                 Some(MacroBody::Rules(_)) => Some("the calling edition forbids `macro_rules!`"),
                 Some(MacroBody::Macro2 { .. }) => Some("the calling edition forbids `macro`"),
                 Some(MacroBody::Proc { .. }) => Some("the calling edition forbids procedural macros"),
@@ -413,13 +419,17 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
         // A `macro_rules!` or `macro` is prepared once, by its defining item's key.
         if let (Some(prepared), MacroBody::Rules(_) | MacroBody::Macro2 { .. }) = (self.prepared, src.body) {
             if let Some(kept) = prepared.get(found.def.key) {
-                return Ok(resolved(kept));
+                return Ok(resolved(kept, library));
             }
-            let def = definition_of(src, found.crate_key, found.proc_key, found.edition, shape, prepared.alloc()).map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))?;
-            return Ok(resolved(prepared.keep(found.def.key, def)));
+            let def = definition_of(src, found.crate_key, found.proc_key, found.edition, shape, prepared.alloc())
+                .map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))?
+                .with_library_macro(library);
+            return Ok(resolved(prepared.keep(found.def.key, def), library));
         }
         let src: MacroSrc<'a> = src;
-        definition_of(src, found.crate_key, found.proc_key, found.edition, shape, alloc).map(Resolved::Def).map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))
+        definition_of(src, found.crate_key, found.proc_key, found.edition, shape, alloc)
+            .map(|def| Resolved::Def(def.with_library_macro(library)))
+            .map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))
     }
 }
 
@@ -481,7 +491,7 @@ mod tests {
         use crate::front2::body::{BodyError, lower_fn};
         use crate::front2::heads::Store;
         use crate::front2::keys::Keys;
-        use blaze_scope::graph::Sysroot;
+        use blaze_scope::graph::{CrateId, Sysroot};
         use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
         use blaze_scope::task::Serial;
         use blaze_zir::body::by_name::{MacroNames, PathAt, Resolved};
@@ -533,6 +543,19 @@ mod tests {
             Err(other) => panic!("unexpected refusal: {other}"),
             Ok(_) => panic!("the Blaze caller expanded the Rust macro"),
         };
+
+        // Give the same dependency the core slot, retaining the old cache as a control.
+        let sysroot = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
+        let library = resolve_crates(&crates, sysroot, &Files, &Serial, erased.bump()).expect("resolve with core");
+        let fresh = super::Prepares::new_in(erased.bump());
+        for cache in [Some(prepared), None, Some(fresh)] {
+            let app = super::ScopedBy { names: &library, module: library.root(0), prepared: cache, blocks: None };
+            match app.resolve("dep::write", PathAt::default(), blaze_expand::ProcKind::FnLike, alloc) {
+                Ok(Resolved::Def(def)) => assert!(def.is_library_macro()),
+                Ok(Resolved::Prepared(p)) => assert!(p.def().is_library_macro()),
+                Ok(Resolved::Failed { .. }) | Err(_) => panic!("core macro should resolve"),
+            }
+        }
     }
 
     fn key(s: &[u8]) -> ContentId {
